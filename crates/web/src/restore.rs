@@ -50,6 +50,35 @@ impl Slot {
     }
 }
 
+/// The import reading a restore's file: a sealed export's, or a plain one's.
+pub(crate) enum Feed {
+    Sealed(moving::Import<'static>),
+    Plain(moving::plain_import::PlainImport<'static>),
+}
+
+impl Feed {
+    fn phase(&self) -> moving::import::Phase {
+        match self {
+            Feed::Sealed(i) => i.phase(),
+            Feed::Plain(i) => i.phase(),
+        }
+    }
+
+    fn received(&self) -> u64 {
+        match self {
+            Feed::Sealed(i) => i.received(),
+            Feed::Plain(i) => i.received(),
+        }
+    }
+
+    fn files_done(&self) -> u64 {
+        match self {
+            Feed::Sealed(i) => i.progress().files_done,
+            Feed::Plain(i) => i.files_done(),
+        }
+    }
+}
+
 /// One restore: the export file, the import reading it, and how it went.
 pub(crate) struct Restore {
     id: String,
@@ -59,7 +88,10 @@ pub(crate) struct Restore {
     started_ms: u64,
     files_total: u64,
     /// `None` once it failed, or after a fault of this server (a `POST` of the same file opens it again).
-    import: Option<moving::Import<'static>>,
+    import: Option<Feed>,
+    /// A plain export's: the first admin's name and password hash (kept in memory only: a `POST` of the same file
+    /// after a restart gives them again).
+    admin: Option<(String, Zeroizing<String>)>,
     /// The problem it failed with (the file is at fault, or no space): nothing of it is kept.
     failed: Option<Value>,
     received: u64,
@@ -112,11 +144,13 @@ fn view(
     speed: Option<u64>,
     problem: Option<Value>,
     result: Option<Value>,
+    plain: bool,
 ) -> Value {
     let eta = speed.filter(|&b| b > 0 && state == "uploading").map(|b| size.saturating_sub(received).div_ceil(b));
     json!({
         "id": id,
         "kind": "restore",
+        "export_kind": if plain { moving::plain::KIND } else { "sealed" },
         "state": state,
         "started_ms": started_ms,
         "from": null,
@@ -163,14 +197,30 @@ fn view_of(app: &AppState, s: &crate::moving::MoveSite, r: &Restore) -> Option<V
         r.bytes_per_s,
         problem,
         result,
+        r.admin.is_some(),
     ))
 }
 
 /// The `result` of a restore that is done.
 fn result_of(app: &AppState, s: &crate::moving::MoveSite, n: &moving::import::Imported) -> Value {
     let cars = app.service::<engine::Engine>().ok().and_then(|e| engine::query::all_cars(&e).ok()).map(|c| c.len());
-    json!({ "at_ms": n.at_ms, "from": null, "file_name": n.name, "forced": false, "same_machine": false,
-            "accounts": app.accounts.count(), "cars": cars, "cert_sha256": cert_sha256(&s.data) })
+    let mut r = json!({ "at_ms": n.at_ms, "from": null, "file_name": n.name, "forced": false, "same_machine": false,
+            "accounts": app.accounts.count(), "cars": cars, "cert_sha256": cert_sha256(&s.data) });
+    if n.kind == moving::plain::KIND {
+        // the first admin made at the restore, and this server's own recovery key while its file is there (shown as
+        // a fresh start shows it, to the browser that holds the claim)
+        let admin = app
+            .accounts
+            .list(None, usize::MAX)
+            .into_iter()
+            .find(|a| a.role == accounts::Role::Admin && !a.password_needed);
+        let key = moving::import::recovery_from_file(&s.recovery_file());
+        r["kind"] = json!(moving::plain::KIND);
+        r["admin"] = json!(admin.map(|a| a.name));
+        r["add_again"] = json!(n.add_again);
+        r["recovery_key"] = json!(key.as_ref().map(|k| k.as_str()));
+    }
+    r
 }
 
 /// SHA-256 of the upload port's certificate (`tls/cert.pem`, the first one in it), lowercase hex.
@@ -201,12 +251,14 @@ pub(crate) fn job(app: &AppState, s: &crate::moving::MoveSite) -> ApiResult<Opti
         };
         let started = (st.started_ms > 0).then_some(st.started_ms);
         let files = (st.files_done, st.files);
-        return Ok(Some(view(&st.export_id, state, started, &st.name, st.size, st.received, files, None, None, None)));
+        let v = view(&st.export_id, state, started, &st.name, st.size, st.received, files, None, None, None, st.plain);
+        return Ok(Some(v));
     }
     let Some(n) = moving::import::imported_note(&s.data, &app.vault) else { return Ok(None) };
     let files = (n.files, n.files);
     let result = Some(result_of(app, s, &n));
-    Ok(Some(view(&n.export_id, "done", None, &n.name, n.size, n.size, files, None, None, result)))
+    let plain = n.kind == moving::plain::KIND;
+    Ok(Some(view(&n.export_id, "done", None, &n.name, n.size, n.size, files, None, None, result, plain)))
 }
 
 /// `DELETE /setup/job` of a restore (`job`: its SetupJob): the staging removed. `409 finished` from `switching` on.
@@ -252,7 +304,7 @@ pub(crate) async fn start(
     headers: HeaderMap,
     body: JsonBody,
 ) -> ApiResult<Response> {
-    body.only(&["name", "size", "recovery_key", "header"])?;
+    body.only(&["name", "size", "recovery_key", "header", "admin_name", "admin_password"])?;
     let mut bad = Fields::new();
     let name: String = match body.get("name") {
         Some(Value::String(n)) if !n.trim().is_empty() => n.trim().chars().take(200).collect(),
@@ -269,12 +321,29 @@ pub(crate) async fn start(
         }
     };
     let key = match body.get("recovery_key") {
-        Some(Value::String(k)) => Zeroizing::new(k.clone()),
+        Some(Value::String(k)) => Some(Zeroizing::new(k.clone())),
+        None | Some(Value::Null) => None,
         _ => {
-            bad.add("recovery_key", "Required: the old server's recovery key.");
-            Zeroizing::new(String::new())
+            bad.add("recovery_key", "Must be text: the old server's recovery key.");
+            None
         }
     };
+    let text = |k: &str, bad: &mut Fields| match body.get(k) {
+        Some(Value::String(v)) => Some(Zeroizing::new(v.clone())),
+        None | Some(Value::Null) => None,
+        _ => {
+            bad.add(k, "Must be text.");
+            None
+        }
+    };
+    let admin_name = text("admin_name", &mut bad);
+    let admin_password = text("admin_password", &mut bad);
+    if !bad.is_empty() && key.is_none() && admin_name.is_none() {
+        bad.add(
+            "recovery_key",
+            "Required: the old server's recovery key (a file without encryption takes admin_name and admin_password instead).",
+        );
+    }
     let head = match body.get("header") {
         Some(Value::String(h)) => h.clone(),
         _ => {
@@ -302,6 +371,25 @@ pub(crate) async fn start(
     if head.len() as u64 != want {
         return Err(ApiError::bad_input("header", &format!("Send the first {want} bytes of the file.")));
     }
+    if moving::plain_import::is_plain(&head) {
+        if key.as_ref().is_some_and(|k| !k.trim().is_empty()) {
+            return Err(ApiError::bad_input(
+                "recovery_key",
+                "This export file is not encrypted: it needs no recovery key. Make the admin account instead.",
+            ));
+        }
+        return start_plain(app, conn, headers, name, size, head, admin_name, admin_password).await;
+    }
+    if admin_name.is_some() || admin_password.is_some() {
+        let f = if admin_name.is_some() { "admin_name" } else { "admin_password" };
+        return Err(ApiError::bad_input(
+            f,
+            "This export file is encrypted: its accounts come across with it. Leave out admin_name and admin_password.",
+        ));
+    }
+    let Some(key) = key else {
+        return Err(Fields::one("recovery_key", "Required: the old server's recovery key.").into_bad_input());
+    };
     if !vault::RecoveryKey::reads(&key) {
         return Err(ApiError::bad_input(
             "recovery_key",
@@ -378,13 +466,13 @@ pub(crate) async fn start(
                             moving::Error::OtherImport | moving::Error::Switching | moving::Error::Unreadable => busy(),
                             e => ApiError::server(format!("beginning a restore: {e}")),
                         })?;
-                    (imp, None, true)
+                    (Feed::Sealed(imp), None, true)
                 }
                 moving::Pending::Reading { .. } => {
                     let st = moving::import::staged(&s.data, &s.keys);
                     match moving::import::resume(&s.data, &s.keys, &ex, opts) {
                         Ok(moving::Resume::Same(imp)) if st.as_ref().is_some_and(|st| st.name == name) => {
-                            (*imp, st.map(|st| st.started_ms).filter(|&t| t > 0), false)
+                            (Feed::Sealed(*imp), st.map(|st| st.started_ms).filter(|&t| t > 0), false)
                         }
                         Ok(_) => return Err(busy()),
                         Err(e) => return Err(ApiError::server(format!("carrying on a restore: {e}"))),
@@ -400,8 +488,9 @@ pub(crate) async fn start(
                 prefix_sha256: ex.prefix_sha256().to_string(),
                 started_ms: started.unwrap_or_else(|| app.now()),
                 files_total: ex.header.files,
-                files_done: imp.progress().files_done,
+                files_done: imp.files_done(),
                 import: Some(imp),
+                admin: None,
                 failed: None,
                 received,
                 since: None,
@@ -467,6 +556,8 @@ pub(crate) async fn chunk(State(app): State<AppState>, req: Request) -> ApiResul
             return Err(ApiError::new(404, "no_such_job", "No restore is under way. Choose the file again."));
         };
         if r.failed.is_none() && r.import.is_none() {
+            // (also a plain one that was read whole but whose last step failed on this server: chosen again, it
+            // carries on from that step)
             // a fault of this server while a chunk was stored (not the file's): the import was let go
             return Err(ApiError::conflict(
                 "not_uploading",
@@ -502,10 +593,20 @@ pub(crate) async fn chunk(State(app): State<AppState>, req: Request) -> ApiResul
         }
         let now = app.now();
         let Some(imp) = r.import.as_mut() else { return Err(ApiError::server("a restore without its import")) };
-        match imp.feed(&bytes) {
-            Ok(p) => {
+        let fed = match imp {
+            Feed::Sealed(i) => i.feed(&bytes).map(|_| ()),
+            Feed::Plain(i) => i.feed(&bytes).and_then(|()| {
+                if !i.complete() {
+                    return Ok(());
+                }
+                let (name, phc) = r.admin.as_ref().map(|(n, p)| (n.clone(), p.clone())).unwrap_or_default();
+                finish_plain(app, i, &name, &phc)
+            }),
+        };
+        match fed {
+            Ok(()) => {
                 r.received = imp.received();
-                r.files_done = p.files_done;
+                r.files_done = imp.files_done();
                 let (t0, b0) = *r.since.get_or_insert((now, offset));
                 if now > t0 && r.received > b0 {
                     r.bytes_per_s = Some((r.received - b0) * 1000 / (now - t0));
@@ -526,4 +627,218 @@ pub(crate) async fn chunk(State(app): State<AppState>, req: Request) -> ApiResul
         Ok(Json(view_of(app, &s, r).unwrap_or(Value::Null)))
     })
     .await
+}
+
+/// `POST /setup/restore` of a plain export file (no recovery key; `admin_name` and `admin_password` make the first
+/// admin, since no password comes across).
+#[allow(clippy::too_many_arguments)]
+async fn start_plain(
+    app: AppState,
+    conn: Conn,
+    headers: HeaderMap,
+    name: String,
+    size: u64,
+    head: Vec<u8>,
+    admin_name: Option<Zeroizing<String>>,
+    admin_password: Option<Zeroizing<String>>,
+) -> ApiResult<Response> {
+    let mut bad = Fields::new();
+    let admin_name = admin_name.filter(|n| !n.trim().is_empty());
+    let admin_password = admin_password.filter(|p| !p.is_empty());
+    if admin_name.is_none() {
+        bad.add("admin_name", "Required: the name of the admin account to make (a plain export holds no password).");
+    }
+    if admin_password.is_none() {
+        bad.add("admin_password", "Required: the admin's password.");
+    }
+    if !bad.is_empty() {
+        return Err(bad.into_invalid());
+    }
+    let (admin_name, admin_password) = (admin_name.unwrap_or_default(), admin_password.unwrap_or_default());
+    let s = site(&app)?;
+    let (out, fresh) = app
+        .blocking(move |app| {
+            claimed(app, &s, &headers)?;
+            let pf = moving::plain_import::PlainFile::from_head(&head, size, &s.app_version)
+                .map_err(header_error)?
+                .named(&name);
+            // the account rules, then the hash (this server's own settings), before anything is begun
+            let phc = app.accounts.hash_new_password(&admin_name, &admin_password).map_err(|e| match e {
+                accounts::Error::BadInput(m) => ApiError::invalid("admin_name", m),
+                accounts::Error::WeakPassword(m) => ApiError::invalid("admin_password", m),
+                e => e.into(),
+            })?;
+            let _gate = s.setup_gate();
+            claimed(app, &s, &headers)?;
+            let busy = || {
+                ApiError::conflict("setup_busy", "A move or a restore into this server is under way. Cancel it first.")
+            };
+            if !matches!(moving::pull::pending(&s.data, &s.keys), moving::pull::Pending::None) {
+                return Err(busy());
+            }
+            let mut held = s.restore.lock();
+            let admin = Some((admin_name.trim().to_string(), phc));
+            if let Some(r) = held.as_mut()
+                && r.failed.is_none()
+                && r.import.as_ref().is_some_and(|i| i.phase() == moving::import::Phase::Reading)
+                && r.id == pf.id
+                && r.prefix_sha256 == pf.prefix_sha256()
+                && r.name == name
+                && r.size == size
+            {
+                // the same file again while it uploads: carry on from where it is
+                r.admin = admin;
+                let v = view_of(app, &s, r).unwrap_or(Value::Null);
+                return Ok((v, false));
+            }
+            let opts = s.import_options();
+            let vault = app.vault.clone();
+            let (imp, started, fresh) = match moving::import::pending(&s.data, &s.keys) {
+                moving::Pending::None => {
+                    let imp = moving::plain_import::begin(&s.data, &s.keys, vault, &pf, opts).map_err(|e| match e {
+                        moving::Error::InUse(_) | moving::Error::KeysInUse => {
+                            ApiError::conflict("not_empty", e.to_string())
+                        }
+                        moving::Error::NoSpace { .. } => ApiError::new(507, "no_space", e.to_string()),
+                        moving::Error::OtherImport | moving::Error::Switching | moving::Error::Unreadable => busy(),
+                        e => ApiError::server(format!("beginning a restore: {e}")),
+                    })?;
+                    (imp, None, true)
+                }
+                moving::Pending::Reading { .. } => {
+                    let st = moving::import::staged(&s.data, &s.keys);
+                    match moving::plain_import::resume(&s.data, &s.keys, vault, &pf, opts) {
+                        Ok(moving::plain_import::Resume::Same(imp))
+                            if st.as_ref().is_some_and(|st| st.name == name) =>
+                        {
+                            (*imp, st.map(|st| st.started_ms).filter(|&t| t > 0), false)
+                        }
+                        Ok(_) => return Err(busy()),
+                        Err(e) => return Err(ApiError::server(format!("carrying on a restore: {e}"))),
+                    }
+                }
+                _ => return Err(busy()),
+            };
+            let received = imp.received();
+            let mut r = Restore {
+                id: pf.id.clone(),
+                name: name.clone(),
+                size,
+                prefix_sha256: pf.prefix_sha256().to_string(),
+                started_ms: started.unwrap_or_else(|| app.now()),
+                files_total: pf.files,
+                files_done: imp.files_done(),
+                import: Some(Feed::Plain(imp)),
+                admin,
+                failed: None,
+                received,
+                since: None,
+                bytes_per_s: None,
+            };
+            // read whole before a restart, its last step not done: done now
+            if let Some(Feed::Plain(i)) = r.import.as_mut()
+                && i.complete()
+                && i.phase() == moving::import::Phase::Reading
+            {
+                let (n, p) = r.admin.clone().unwrap_or_default();
+                finish_plain(app, i, &n, &p).map_err(|e| ApiError::server(format!("restore: {e}")))?;
+            }
+            s.restore.received.store(received, Ordering::SeqCst);
+            let v = view_of(app, &s, &r).unwrap_or(Value::Null);
+            *held = Some(r);
+            drop(held);
+            if fresh {
+                let details = crate::ctx::audit_details(
+                    Some(&crate::moving::job_target(&v)),
+                    &format!("Started restoring {name} ({size} bytes; kind plain_no_secrets: no secrets in it)."),
+                );
+                app.accounts.audit().record(None, Some(conn.ip), "setup-restore-started", &details)?;
+            }
+            Ok((v, fresh))
+        })
+        .await?;
+    let mut out = out;
+    if let Value::Object(m) = &mut out {
+        m.insert("upload_url".into(), json!(UPLOAD_URL));
+        m.insert("chunk_max_bytes".into(), json!(CHUNK_MAX));
+    }
+    let status = if fresh { StatusCode::CREATED } else { StatusCode::OK };
+    Ok((status, Json(out)).into_response())
+}
+
+/// A plain export read whole: what needs this server's own parts goes into the staged data, then it is ready for
+/// the switch. The database's settings (integrations off) and key/value store, written by the database itself so its
+/// file names are this server's; the first admin and the other accounts with "password needed"; the Tesla, TeslaFi
+/// and local TeslaMate inputs paused (their tokens and passwords were left out).
+fn finish_plain(
+    app: &AppState,
+    imp: &mut moving::plain_import::PlainImport<'static>,
+    admin_name: &str,
+    admin_phc: &str,
+) -> Result<(), moving::Error> {
+    if admin_name.is_empty() || admin_phc.is_empty() {
+        return Err(moving::Error::Move("the admin to make is not known: choose the file again".into()));
+    }
+    let vault = app.vault.clone();
+    let now = app.now();
+    imp.finish(|staged, logical| put_in(&vault, staged, logical, admin_name, admin_phc, now).map_err(|e| e.to_string()))
+}
+
+fn put_in(
+    vault: &std::sync::Arc<vault::Vault>,
+    staged: &std::path::Path,
+    logical: &std::path::Path,
+    admin_name: &str,
+    admin_phc: &str,
+    now: u64,
+) -> Result<(), String> {
+    fn e(w: &str) -> impl Fn(&dyn std::fmt::Display) -> String + '_ {
+        move |err| format!("{w}: {err}")
+    }
+    // the database: its settings (the integrations off) and its key/value store
+    {
+        let db = db::Db::open(staged, vault.clone(), db::Options::default()).map_err(|x| e("the database")(&x))?;
+        if let Some(b) =
+            moving::plain_import::read_logical(vault, logical, "settings.json").map_err(|x| e("the settings")(&x))?
+        {
+            let mut all: Value = serde_json::from_slice(&b).map_err(|x| e("the settings")(&x))?;
+            if let Some(on) = all.pointer_mut("/mqtt/settings/enabled") {
+                *on = json!(false);
+            }
+            if let Value::Object(m) = all {
+                for (k, v) in m {
+                    db.set_setting(&k, v).map_err(|x| e("a setting")(&x))?;
+                }
+            }
+        }
+        moving::plain_import::read_kv(vault, logical, |ns, k, v| db.kv().put(ns, k, v).map_err(|x| x.to_string()))
+            .map_err(|x| e("the key/value store")(&x))?;
+    }
+    // the accounts: the first admin, the others with "password needed"
+    accounts::restore_without_secrets(&staged.join("accounts"), vault.clone(), admin_name, admin_phc, now)
+        .map_err(|x| e("the accounts")(&x))?;
+    // the inputs whose secrets were left out: paused until an admin gives them again
+    let pause = |dir: &str, ptr: &str| -> Result<(), String> {
+        let d = staged.join(dir);
+        let Ok(rd) = std::fs::read_dir(&d) else { return Ok(()) };
+        for f in rd.flatten() {
+            let rel = format!("{dir}/{}", f.file_name().to_string_lossy());
+            if !rel.ends_with(".json") {
+                continue;
+            }
+            let label = moving::plain::label_of(&rel);
+            let Some(b) = vault.read_file(&f.path(), &label).map_err(|x| e(&rel)(&x))? else { continue };
+            let mut v: Value = serde_json::from_slice(&b).map_err(|x| e(&rel)(&x))?;
+            if let Some(p) = v.pointer_mut(ptr) {
+                *p = json!(true);
+            }
+            let out = serde_json::to_vec(&v).map_err(|x| e(&rel)(&x))?;
+            vault.write_file(&f.path(), &label, &out).map_err(|x| e(&rel)(&x))?;
+        }
+        Ok(())
+    };
+    pause("tesla/accounts", "/account/paused")?;
+    pause("teslafi/accounts", "/account/paused")?;
+    pause("teslamate-local", "/config/paused")?;
+    Ok(())
 }

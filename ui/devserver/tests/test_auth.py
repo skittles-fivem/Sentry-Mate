@@ -95,7 +95,8 @@ class Accounts(ServerCase):
         lst = c.get("/api/v1/accounts")
         self.assertEqual({a["name"] for a in lst["items"]}, {"admin", "watch", "alex"})
         for a in lst["items"]:
-            self.assertEqual(set(a), {"id", "name", "role", "cars", "two_step", "two_step_required", "created_ms", "version"})
+            self.assertEqual(set(a), {"id", "name", "role", "cars", "two_step", "two_step_required", "created_ms", "version",
+                                "password_needed"})
         st, hd, raw = c.request("POST", "/api/v1/accounts", {"name": "guest", "password": "guest password",
                                                              "role": "watch", "cars": ["c2"], **pw})
         self.assertEqual(st, 201)

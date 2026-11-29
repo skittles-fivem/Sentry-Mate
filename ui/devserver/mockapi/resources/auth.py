@@ -38,7 +38,8 @@ def account_view(a, store):
     # two_step: this account has two-step sign-in on; two_step_required: the server-wide rule `everyone` (the same
     # for every account: the real server has no per-account rule)
     return {"id": a["id"], "name": a["name"], "role": a["role"], "cars": a["cars"], "two_step": bool(a.get("two_step")),
-            "two_step_required": _everyone(store), "created_ms": a["created_ms"], "version": a["version"]}
+            "two_step_required": _everyone(store), "created_ms": a["created_ms"], "version": a["version"],
+            "password_needed": bool(a.get("password_needed"))}
 
 
 def me_view(a, store):
@@ -122,7 +123,7 @@ def post_session(req):
     keys = ("sign-in-name:" + body["name"].strip().lower(), "sign-in-address:" + (req.client_ip or ""))
     _check_strikes(st, keys)
     a = st.account_by_name(body["name"].strip())
-    if a is None or not secrets.compare_digest(a["password"].encode(), body["password"].encode()):
+    if a is None or a.get("password") is None or not secrets.compare_digest(a["password"].encode(), body["password"].encode()):
         _strike(st, keys)
         st.record(a, "sign-in-failed", None, f"Wrong password for {a['name']}." if a else "Wrong name or password.",
                   address=getattr(req, "client_ip", None) or "127.0.0.1")
@@ -535,6 +536,7 @@ def patch_account(req):
             a["cars"] = cars
         if "password" in body:
             a["password"] = body["password"]
+            a.pop("password_needed", None)
         if not (set(body) - {"version", "two_step_required"}):
             return account_view(a, st)
         a["version"] += 1

@@ -8,6 +8,7 @@
 - [Supercharger invoices](#supercharger-invoices)
 - [The local TeslaMate input](#the-local-teslamate-input)
 - [No way back without a backup](#no-way-back-without-a-backup)
+- [The export without encryption](#the-export-without-encryption)
 - [Privacy](#privacy)
 - [When a log fails its check](#when-a-log-fails-its-check)
 - [Pairing and the owner's word](#pairing-and-the-owners-word)
@@ -375,6 +376,47 @@ The server can tell its admins when a newer image is published (Settings → Ser
 This version writes growing files in a newer format (format 2) as soon as it opens them to add to, from its first
 start. Older versions can't open that format, so once it has run on a data folder, going back to an older image
 needs a backup of the data folder made before the upgrade ([Backups](install.md#backups)).
+
+## The export without encryption
+
+Settings → Server and access can make an export file with nothing encrypted and every secret left out
+(`kind: plain_no_secrets`; how and what: [Export without encryption](moving.md#export-without-encryption)). What
+keeps it safe:
+
+- **Where the secrets live, and what the file does with each.** The data folder is the only place it reads.
+  - `accounts/account-<id>.sealed`: the password hash, the two-step secret and the one being set up, the recovery
+    codes' salt and hashes. Left out.
+  - `accounts/sessions.journal` (the sessions' token hashes) and `accounts/setup.sealed` (the set-up code's hash).
+    Left out.
+  - `tls/key.sealed` (the server's TLS private key) and `tls/` with it. Left out.
+  - `vault.json` (the data key, wrapped) and `db/kv/names.key` (the key that names the key/value store's files).
+    Left out; the key file and the recovery key are in the keys folder, which no export ever reads.
+  - `tokens/` and `tokens.json`: the CAN Bridge upload tokens' hashes. Left out.
+  - `tesla/accounts/<id>.json` (`tokens.refresh`, `tokens.access`), `teslafi/accounts/<id>.json` (`token.token`) and
+    `teslamate-local/config.json` (`mqtt_password`, `db_password`): carried with those fields blank.
+  - The database's settings: the MQTT broker's `password`, and the user, password and query of the addresses typed in
+    Settings (`geocode.url`, `tiles.online_url`, the MQTT `ha_url`). Carried with those blank.
+  - `.move/`, `.moving/`, `.importing/`, `.export/` (move codes, a move's session, a restore's state, the export
+    files themselves): never carried, as for every export.
+  - There is no reports-receiver or other inbound API key in the server: the upload tokens are the only one.
+- **What is never guessed.** A file of the data folder this version does not know is left out and named, never
+  carried; the list of what is kept is in the code (`moving::plain::rule`), one rule per path, and a test makes a
+  server with every integration set up with made-up tokens and passwords, accounts with passwords, two-step sign-in,
+  recovery codes and sessions, upload tokens, a TLS key and the database's name key, makes the file, and fails if any
+  token, password, hash or key is in it in any form (as it is, hex, base64).
+- **The audit log is carried.** Its entries never hold a password, token or code (they say what was done, by whom and
+  from which address); the same test checks the file for every secret, the audit's text included.
+- **Who can make it.** Admins only, with their password and two-step code again, over HTTPS only (the pages and the
+  API are on the HTTPS port alone), as the encrypted export. A watch account can make neither kind. One file at a
+  time, kept a day after it was made or last downloaded, a week at most, and the audit log records `export-made` with
+  the kind and each download.
+- **It is still private.** It holds the cars' history and places in the clear. `README.txt` inside says so.
+- **Its restore.** It needs the set-up code (the claim) like every first-run step, and makes the first admin there.
+  Each file is sealed again as it arrives with the new server's own vault: no part of it is written to the disk in
+  the clear, and the staging folder goes at the switch. Each file is checked against its SHA-256 and every path
+  against the same rule (a file it never holds, an account's password file say, is refused), so a changed file is
+  refused rather than restored. The other accounts come across unable to sign in until an admin sets their password;
+  the integrations come across paused.
 
 ## Privacy
 

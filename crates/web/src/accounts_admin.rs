@@ -121,6 +121,7 @@ pub fn account_json(app: &AppState, a: &AccountView, cars: &CarAccess) -> Value 
         "cars": cars_json(cars),
         "two_step": a.two_step,
         "two_step_required": app.accounts.two_step_policy().everyone,
+        "password_needed": a.password_needed,
         "created_ms": a.created_ms,
         "version": version_of(a, cars),
     })

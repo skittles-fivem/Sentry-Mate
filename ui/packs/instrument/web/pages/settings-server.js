@@ -392,7 +392,7 @@ export async function mount(ctx) {
     sort: { key: 'name', dir: 'asc' },
     columns: [
       { key: 'name', label: 'Name', sort: true, render: (a) => h('span', { class: 'row ss-acc' }, h('b', null, a.name),
-        a.id === me.id ? tag('you', 'live') : null, a.id === focusAccount ? tag('from the audit log', 'warm') : null) },
+        a.id === me.id ? tag('you', 'live') : null, a.password_needed ? tag('Password needed', 'warm') : null, a.id === focusAccount ? tag('from the audit log', 'warm') : null) },
       { key: 'role', label: 'Role', sort: true, render: (a) => pill(ROLE[a.role] || a.role, { tone: a.role === 'admin' ? 'warm' : 'plain' }), csv: (a) => ROLE[a.role] || a.role },
       { key: 'cars', label: 'Cars it sees', value: (a) => (a.cars === 'all' ? -1 : a.cars.length), sort: true, render: (a) => carsText(a.cars), csv: (a) => (a.cars === 'all' ? 'all' : a.cars.map((c) => carName.get(c) || c).join('; ')) },
       { key: 'two_step', label: 'Two-step sign-in', sort: true, render: (a) => (a.two_step ? h('span', { class: 'ok' }, 'On') : h('span', { class: 'faint' }, 'Password only')), csv: (a) => (a.two_step ? 'on' : 'no') },
