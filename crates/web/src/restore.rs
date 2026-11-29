@@ -374,6 +374,13 @@ pub(crate) async fn start(
         }
         return start_plain(app, conn, headers, name, size, head, admin_name, admin_password).await;
     }
+    if admin_name.is_some() || admin_password.is_some() {
+        let f = if admin_name.is_some() { "admin_name" } else { "admin_password" };
+        return Err(ApiError::bad_input(
+            f,
+            "This export file is encrypted: its accounts come across with it. Leave out admin_name and admin_password.",
+        ));
+    }
     let Some(key) = key else {
         return Err(Fields::one("recovery_key", "Required: the old server's recovery key.").into_bad_input());
     };
