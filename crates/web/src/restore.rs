@@ -338,6 +338,12 @@ pub(crate) async fn start(
     };
     let admin_name = text("admin_name", &mut bad);
     let admin_password = text("admin_password", &mut bad);
+    if !bad.is_empty() && key.is_none() && admin_name.is_none() {
+        bad.add(
+            "recovery_key",
+            "Required: the old server's recovery key (a file without encryption takes admin_name and admin_password instead).",
+        );
+    }
     let head = match body.get("header") {
         Some(Value::String(h)) => h.clone(),
         _ => {
