@@ -7,6 +7,7 @@ carries its own `at_ms`: while the car sleeps, values keep the time they were la
 from __future__ import annotations
 
 from . import offcan, placing
+from . import healthtests
 from . import sources as S
 from .util import DAY, HOUR, MIN, r
 
@@ -317,6 +318,7 @@ def _now_object(app, car_id, t):
         "climate": None if legacy else W(climate, flags_at),
         "battery_preconditioning": None if legacy else W(False, flags_at),
         "keep_warm": W("keep_warm" in st_reasons, flags_at),
+        "battery_health_test": healthtests.now_flag(app, car_id, t, dl * 1000),
         "accessory_power": None if legacy else W("accessory_power" in st_reasons, flags_at),
         "parking_brake": None if legacy else W(not driving, flags_at),
         "reduced_range": W(bool(reduced), flags_at),
