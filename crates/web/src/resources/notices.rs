@@ -65,7 +65,6 @@ async fn list(State(app): State<AppState>, v: crate::Viewer, q: crate::Params) -
             {
                 let paused = app.service::<moving::old::Offer>().is_ok_and(|o| o.is_paused());
                 out.extend(move_notices(&site.data, &app.vault, now, paused));
-                out.extend(plain_restore_notice(&site.data, &app.vault, now));
             }
             // the Tesla and TeslaFi accounts and the local TeslaMate are for admins only, like `/integrations/*`
             if v.is_admin() {
@@ -126,30 +125,6 @@ pub fn move_notices(data: &Path, vault: &vault::Vault, now_ms: u64, paused: bool
         fix_link: link,
         detail: Some(json!({ "expires_ms": c.expires_ms })),
     }]
-}
-
-/// A plain export's restore is said this long after it.
-pub const PLAIN_RESTORE_NOTICE_MS: u64 = 30 * DAY_MS;
-
-/// After a plain export's restore (for [`PLAIN_RESTORE_NOTICE_MS`]): what was left out of it that the owner adds
-/// again, the integrations' tokens and passwords (`plain_restore_add_again`).
-pub fn plain_restore_notice(data: &Path, vault: &vault::Vault, now_ms: u64) -> Option<Notice> {
-    let n = moving::import::imported_note(data, vault)?;
-    if n.kind != moving::plain::KIND || now_ms.saturating_sub(n.at_ms) >= PLAIN_RESTORE_NOTICE_MS {
-        return None;
-    }
-    let list = if n.add_again.is_empty() { "nothing else".to_string() } else { n.add_again.join("; ") };
-    Some(Notice {
-        code: "plain_restore_add_again",
-        level: "warning",
-        message: format!(
-            "This server was restored from an export without encryption: its secrets were left out, and the \
-             integrations came across turned off. Add again: {list}."
-        ),
-        since_ms: Some(n.at_ms),
-        fix_link: Some("/settings/integrations"),
-        detail: Some(json!({ "items": n.add_again, "at_ms": n.at_ms })),
-    })
 }
 
 fn modified_ms(p: &Path) -> Option<u64> {

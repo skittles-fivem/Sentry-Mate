@@ -13,11 +13,7 @@ export const EXPORT_STEPS = Object.freeze([
   { phase: 'collecting', label: 'Snapshot', sub: 'uploads wait' },
 ]);
 
-/** The fourth step of a file without encryption (`kind: "plain_no_secrets"`, `progress.steps` 4). */
-export const PLAIN_STEP = Object.freeze({ phase: 'decrypting', label: 'Reading', sub: 'every file once' });
-
 const PHASE_WORDS = {
-  decrypting: 'Reading every file once, opened, for its length and checksum',
   counting: 'Counting the files to carry',
   waiting: 'Waiting for the writes under way',
   collecting: 'Taking the snapshot (uploads wait)',
@@ -69,9 +65,9 @@ export function rateWords(perS) {
 const pctText = (p) => `${format(Math.floor(p), 'number', { digits: 0 })} %`;
 const clampPct = (p) => (p == null || !Number.isFinite(p) ? null : Math.max(0, Math.min(100, p)));
 
-/** The three steps (four for a file without encryption), each done, now or later. */
-function stepsOf(step, plain = false) {
-  return (plain ? [...EXPORT_STEPS, PLAIN_STEP] : EXPORT_STEPS).map((s, i) => ({ ...s, n: i + 1, state: step > i + 1 ? 'done' : step === i + 1 ? 'now' : 'later' }));
+/** The three steps, each done, now or later. */
+function stepsOf(step) {
+  return EXPORT_STEPS.map((s, i) => ({ ...s, n: i + 1, state: step > i + 1 ? 'done' : step === i + 1 ? 'now' : 'later' }));
 }
 
 /** The progress lines of a `progress` (or `checksum`) object. */
@@ -112,12 +108,8 @@ export function exportModel(e) {
   const base = {
     kind: 'none', tone: 'info', head: '', sub: '', steps: stepsOf(0), percent: null, percentText: '', amount: '',
     files: '', speed: '', warn: null, problem: null, sha256: null, checksum: '', canCancel: false, canDownload: false,
-    fileKind: 'sealed', plain: false, leftOut: [], addAgain: [],
   };
   if (!e) return { ...base, head: 'No export file yet', sub: 'Make one: the server counts, waits a moment, then takes the snapshot.' };
-  const plain = e.kind === 'plain_no_secrets';
-  base.fileKind = plain ? 'plain_no_secrets' : 'sealed';
-  base.plain = plain;
   if (e.state === 'preparing') {
     const p = e.progress || { step: 1, bytes_done: 0, bytes_total: null, files_done: 0, files_total: null };
     const step = p.step || 1;
@@ -127,8 +119,8 @@ export function exportModel(e) {
     return {
       ...base, ...l, kind: 'busy', tone: warn ? 'warn' : 'busy', warn,
       head: warn ? warn.head : 'Making the export file',
-      sub: `Step ${step} of ${p.steps || (plain ? 4 : 3)}: ${PHASE_WORDS[phase] || phase}`,
-      steps: stepsOf(step, plain), canCancel: true,
+      sub: `Step ${step} of ${p.steps || 3}: ${PHASE_WORDS[phase] || phase}`,
+      steps: stepsOf(step), canCancel: true,
       amount: phase === 'waiting' ? 'uploads under way finish first' : l.amount,
       files: phase === 'waiting' ? 'at most 30 s' : l.files,
       speed: phase === 'waiting' ? '' : l.speed,
@@ -140,7 +132,7 @@ export function exportModel(e) {
     const code = pr.code || 'server_error';
     return {
       ...base, kind: 'failed', tone: 'error', head: 'The export file could not be made',
-      sub: pr.message || e.error || 'The server gave no reason.', steps: stepsOf(0, plain),
+      sub: pr.message || e.error || 'The server gave no reason.', steps: stepsOf(0),
       problem: { code, message: pr.message || e.error || '', todo: pr.what_to_do || TODO[code] || TODO.server_error },
     };
   }
@@ -158,10 +150,9 @@ export function exportModel(e) {
     checksum = `SHA-256: reading the file once${l?.percentText ? `, ${l.percentText}` : ''}${l && leftWords(c.eta_s) ? `, ${leftWords(c.eta_s)}` : ''}… You can download now.`;
   }
   return {
-    ...base, kind: 'ready', tone: 'ok', head: plain ? 'The export file is ready (not encrypted)' : 'The export file is ready',
-    sub: [exportBytes(e.size), e.files != null ? `${format(e.files, 'count')} files` : null, e.kind ? (plain ? 'not encrypted, secrets left out' : 'encrypted') : null].filter(Boolean).join(' · '),
-    steps: stepsOf(plain ? 5 : 4, plain), percent: 100, percentText: '100 %', sha256: e.sha256 || null, checksum, canDownload: !!e.url,
-    leftOut: plain && Array.isArray(e.left_out) ? e.left_out : [], addAgain: plain && Array.isArray(e.add_again) ? e.add_again : [],
+    ...base, kind: 'ready', tone: 'ok', head: 'The export file is ready',
+    sub: [exportBytes(e.size), e.files != null ? `${format(e.files, 'count')} files` : null].filter(Boolean).join(' · '),
+    steps: stepsOf(4), percent: 100, percentText: '100 %', sha256: e.sha256 || null, checksum, canDownload: !!e.url,
   };
 }
 

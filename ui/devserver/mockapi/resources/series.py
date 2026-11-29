@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import bisect
+import hashlib
+
 from .. import series as S
 from .. import gapfill as G
 from .. import sources as SRC
@@ -38,13 +41,19 @@ SIGNALS = [
     ("tpms_rear_right", "0x219", "vehicle", "kPa", "Tyre pressure, rear right", "tyre_rr_kpa"),
     ("lv_battery_voltage", "0x261", "vehicle", "V", "Low-voltage battery", "lv_v"),
 ]
+# Signals with named values: series, message id, bus, unit, what it is, the DBC's whole value table.
 ENUM_SIGNALS = [
     ("gear", "0x118", "vehicle", None, "Gear", {0: "P", 1: "R", 2: "N", 3: "D"}),
     ("sentry_mode", "0x284", "vehicle", None, "Sentry mode", {0: "Off", 1: "On"}),
     ("charge_status", "0x212", "vehicle", None, "Charging status",
      {0: "Disconnected", 1: "No power", 2: "About to charge", 3: "Charging", 4: "Complete", 5: "Stopped"}),
+    ("bms_state", "0x2A4", "vehicle", None, "Battery controller state",
+     {0: "STANDBY", 1: "DRIVE", 2: "SUPPORT", 3: "CHARGE", 4: "FEIM", 5: "CLEAR_FAULT", 6: "FAULT", 7: "WELD",
+      8: "TEST", 9: "SNA", 10: "DIAG"}),
 ]
+ENUM_BY_SERIES = {e[0]: e for e in ENUM_SIGNALS}
 BY_SERIES = {s[0]: s for s in SIGNALS}
+NAMED = {e[0] for e in ENUM_SIGNALS}
 
 
 def _fields(req):
@@ -78,6 +87,8 @@ def _enum_value(name, n, cur):
         f = (n.get("flags") or {}).get("sentry")
         return None if f is None else int(bool(f["value"]))
     st = ((n.get("charge") or {}).get("status") or {}).get("value")
+    if name == "bms_state":
+        return 1 if n.get("driving") else 3 if st == "charging" else 0
     return {"disconnected": 0, "no_power": 1, "about_to_charge": 2, "charging": 3, "complete": 4,
             "stopped": 5}.get(st)
 
@@ -95,12 +106,13 @@ def signals_latest(req):
             if field == "odometer_km" and v is None and n.get("odometer_km"):
                 v = n["odometer_km"]["value"]
             rows.append({"series": name, "message_id": mid, "bus": bus, "value": v, "unit": unit, "value_name": None,
-                         "comment": comment, "at_ms": ts if v is not None else None, "has_series": True})
+                         "comment": comment, "at_ms": ts if v is not None else None, "has_series": True,
+                         "kind": "number"})
         for name, mid, bus, unit, comment, names in ENUM_SIGNALS:
             v = _enum_value(name, n, seg)
             rows.append({"series": name, "message_id": mid, "bus": bus, "value": v, "unit": unit,
                          "value_name": names.get(v) if v is not None else None, "comment": comment,
-                         "at_ms": ts if v is not None else None, "has_series": False})
+                         "at_ms": ts if v is not None else None, "has_series": True, "kind": "named"})
         if search:
             rows = [x for x in rows if search in x["series"] or search in x["comment"].lower()
                     or search in x["message_id"].lower()]
@@ -108,22 +120,130 @@ def signals_latest(req):
     return {"car": req.car, "time_zone": req.tz(), "items": items, "next": nxt}
 
 
+def h01(*parts):
+    """A repeatable number in [0, 1) from the parts."""
+    d = hashlib.blake2b(repr(parts).encode(), digest_size=4).digest()
+    return int.from_bytes(d, "big") / 2 ** 32
+
+
+def _named_runs(h, name, a, b, now):
+    """The named signal over [a, b) as (start, end, raw) spans of what the car was doing, raw None where no frame
+    was seen (asleep, unknown). Made up from the car's own activity, so it is the same every time."""
+    out = []
+    prev = None  # the kind of the piece before
+    for s in S.pieces(h, a - 3_600_000, b, now, "can"):
+        for st, x, y in s.activity():
+            x, y = max(x, a), min(y, b, now)
+            if y <= x:
+                continue
+            if st in ("asleep", "unknown"):
+                out.append((x, y, None))
+            elif name == "gear":
+                out.append((x, y, 3 if st == "driving" else 0))
+            elif name == "sentry_mode":
+                out.append((x, y, 1 if st != "driving" and int(h01(s.start, 3) * 3) == 0 else 0))
+            elif st == "charging":  # a minute of getting ready, then charging
+                cut = min(y, max(x, s.start + 60_000))
+                out.append((x, cut, 2))
+                if y > cut:
+                    out.append((cut, y, 3))
+            elif getattr(s, "ht", None) is not None:  # a battery health test: the heaters drain a car that says "complete"
+                out.append((x, y, s.ht_codes[0] if name == "bms_state" else 4))
+            elif name == "bms_state":
+                out.append((x, y, 1 if st == "driving" else 0))
+            else:  # charge_status
+                out.append((x, y, 4 if st != "driving" and prev == "charge" else 0))
+        prev = s.kind
+    # a battery health test whose CAN Bridge lost its power: no frame of the battery controller from there on
+    for t in getattr(h.car, "health_tests", []) if name in ("bms_state", "charge_status") else []:
+        if t.silent_from is None:
+            continue
+        s0, e0 = t.silent_from, t.end if t.end is not None else b
+        cut = []
+        for x, y, v in out:
+            if y <= s0 or x >= e0:
+                cut.append((x, y, v))
+                continue
+            if x < s0:
+                cut.append((x, s0, v))
+            cut.append((max(x, s0), min(y, e0), None))
+            if y > e0:
+                cut.append((e0, y, v))
+        out = cut
+    out.sort(key=lambda r: r[0])
+    return out
+
+
+def _changes(runs, gap_ms=120_000):
+    """Where the value changes, oldest first, as (t, raw); raw None marks no data from here."""
+    out = []
+    last = "start"
+    end = None
+    for x, y, v in runs:
+        if end is not None and x - end > gap_ms and last is not None:
+            out.append((end, None))
+            last = None
+        if v != last:
+            out.append((x, v))
+            last = v
+        end = y
+    if end is not None and last is not None:
+        out.append((end, None))
+    return out
+
+
+def _thin(changes, a0, bucket):
+    """At most one change per bucket (the last in it); also whether some were left out."""
+    kept, dropped = [], False
+    for c in changes:
+        if kept and (kept[-1]["t_ms"] - a0) // bucket == (c["t_ms"] - a0) // bucket:
+            kept[-1] = c
+            dropped = True
+        else:
+            kept.append(c)
+    return kept, dropped
+
+
 def get_signals(req):
-    names = req.list_param("series", [s[0] for s in SIGNALS])
+    names = req.list_param("series", [s[0] for s in SIGNALS] + [e[0] for e in ENUM_SIGNALS])
     if not names:
         raise bad_input({"series": "Name at least one series (see /signals/latest)."})
     a, b = req.period(HOUR)
     max_points = req.int_param("max_points", 2000, 2, 20000)
     h = req.history()
-    fields = [BY_SERIES[n][5] for n in names]
+    numbers = [n for n in names if n not in NAMED]
     out = {"car": req.car, "time_zone": req.tz(), "series": names,
-           "units": {n: BY_SERIES[n][3] for n in names}}
+           "units": {n: (BY_SERIES[n][3] if n not in NAMED else None) for n in names},
+           "kinds": {n: ("named" if n in NAMED else "number") for n in names}}
     if h is None:
-        out.update({"t_ms": [], "values": {n: [] for n in names}, "bucket_ms": 1000, "coverage_pct": [], "state": []})
+        out.update({"t_ms": [], "values": {n: [] for n in names}, "bucket_ms": 1000, "coverage_pct": [], "state": [],
+                    "min": {n: [] for n in numbers}, "max": {n: [] for n in numbers}, "changes": {}, "thinned": {},
+                    "value_names": {}})
         return out
-    cols = S.build(h, fields, a, b, max_points, ["last"], req.now, "can")
-    out.update({"t_ms": cols["t_ms"], "values": {n: cols["values"][f] for n, f in zip(names, fields)},
-                "bucket_ms": cols["bucket_ms"], "coverage_pct": cols["coverage_pct"], "state": cols["state"]})
+    fields = [BY_SERIES[n][5] for n in numbers] or ["soc_pct"]
+    cols = S.build(h, fields, a, b, max_points, ["mean", "min", "max"], req.now, "can")
+    t_ms, bucket = cols["t_ms"], cols["bucket_ms"]
+    vals, lo, hi, changes, thinned, vnames = {}, {}, {}, {}, {}, {}
+    for n in names:
+        if n not in NAMED:
+            f = BY_SERIES[n][5]
+            vals[n], lo[n], hi[n] = cols["values"][f], cols["values"][f + ".min"], cols["values"][f + ".max"]
+            continue
+        table = ENUM_BY_SERIES[n][5]
+        ch = [{"t_ms": t, "value": v, "name": table.get(v) if v is not None else None}
+              for t, v in _changes(_named_runs(h, n, a, b, req.now))]
+        ch, thinned[n] = _thin(ch, t_ms[0], bucket) if t_ms else (ch, False)
+        changes[n] = ch
+        vnames[n] = {str(k): v for k, v in table.items()}
+        starts = [c["t_ms"] for c in ch]
+        col = []
+        for t in t_ms:  # the raw value of the last frame in the bucket
+            i = bisect.bisect_right(starts, t + bucket - 1) - 1
+            col.append(ch[i]["value"] if i >= 0 else None)
+        vals[n] = col
+    out.update({"t_ms": t_ms, "values": vals, "bucket_ms": bucket, "coverage_pct": cols["coverage_pct"],
+                "state": cols["state"], "min": lo, "max": hi, "changes": changes, "thinned": thinned,
+                "value_names": vnames})
     return out
 
 

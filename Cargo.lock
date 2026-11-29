@@ -2884,7 +2884,6 @@ dependencies = [
  "brotli",
  "bytes",
  "chrono",
- "chrono-tz",
  "crc32fast",
  "db",
  "engine",

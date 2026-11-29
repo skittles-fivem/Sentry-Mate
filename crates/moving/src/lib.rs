@@ -7,8 +7,6 @@
 //! - [`tree`]: what is carried, in what order, and the three kinds of file (one rule for every part).
 //! - [`export`]: the export file, made from a snapshot taken in a pause of the writes ([`gate`]), read again from any
 //!   byte (a resumed download).
-//! - [`plain`]: the export without encryption, secrets left out (a tar file, [`tar`]), and its restore
-//!   ([`plain_import`]).
 //! - [`import`]: an export file into a new server with the recovery key: checked before anything is used, carried on
 //!   after a restart, and switched into place in steps that can each run again.
 //!
@@ -31,15 +29,11 @@ mod format;
 pub mod import;
 pub mod log;
 pub mod old;
-pub mod plain;
-pub mod plain_import;
 pub mod proto;
 pub mod pull;
-pub mod tar;
 pub mod tree;
 
 pub use error::Error;
 pub use export::{Header, Phase, Seen, Snapshot, Watch};
 pub use format::{Entry, size};
 pub use import::{ExportFile, Import, Options, Opts, Outcome, Pending, Progress, Resume, Staged, Switched};
-pub use plain::PlainSnapshot;

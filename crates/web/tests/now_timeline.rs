@@ -165,7 +165,7 @@ async fn live_values_series_and_signals_of_a_decoded_day() {
         assert!(x["message_id"].as_str().unwrap().starts_with("0x"), "{x}");
         assert!(x["has_series"].is_boolean() && x["at_ms"].is_u64() && x["bus"].is_string(), "{x}");
     }
-    let numeric = all.iter().find(|x| x["has_series"] == json!(true) && x["value"].is_number()).unwrap();
+    let numeric = all.iter().find(|x| x["kind"] == json!("number") && x["value"].is_number()).unwrap();
     let series = numeric["series"].as_str().unwrap().to_string();
     let found = ok(&mut admin, &format!("/api/v1/cars/{car}/signals/latest?search={}", series.to_lowercase())).await;
     assert!(found["items"].as_array().unwrap().iter().any(|x| x["series"] == json!(series)), "{found}");
@@ -192,9 +192,41 @@ async fn live_values_series_and_signals_of_a_decoded_day() {
     assert!(csv_lines(&r)[0].split(',').any(|c| c == "t_ms"));
     assert_eq!(code(&mut admin, &format!("/api/v1/cars/{car}/signals?series=NoSuchSignal")).await.0, 400);
     assert_eq!(code(&mut admin, &format!("/api/v1/cars/{car}/signals")).await.0, 400);
-    if let Some(named) = all.iter().find(|x| x["has_series"] == json!(false)) {
-        let p = format!("/api/v1/cars/{car}/signals?series={}", named["series"].as_str().unwrap());
-        assert_eq!(code(&mut admin, &p).await, (400, Some("bad_input".into())), "named values have no series");
+    // every signal has a history now: a number has its extremes, a named one its changes
+    assert!(
+        all.iter()
+            .all(|x| x["has_series"] == json!(true) && ["number", "named"].contains(&x["kind"].as_str().unwrap()))
+    );
+    assert_eq!(sig["kinds"][&series], json!("number"), "{sig}");
+    assert_eq!(sig["min"][&series].as_array().unwrap().len(), t.len(), "{sig}");
+    let (lo, hi) = (&sig["min"][&series], &sig["max"][&series]);
+    assert!(
+        (0..t.len()).all(|i| match (lo[i].as_f64(), vals[i].as_f64(), hi[i].as_f64()) {
+            (Some(l), Some(m), Some(h)) => l <= m + 1e-6 && m <= h + 1e-6,
+            (None, None, None) => true,
+            _ => false,
+        }),
+        "min <= mean <= max: {sig}"
+    );
+    assert!(sig["changes"].as_object().unwrap().is_empty() && sig["thinned"].as_object().unwrap().is_empty());
+    {
+        let named = all.iter().find(|x| x["kind"] == json!("named")).expect("the decoded day has a named signal");
+        let name = named["series"].as_str().unwrap();
+        let at = named["at_ms"].as_u64().unwrap();
+        let p = format!("/api/v1/cars/{car}/signals?series={name}&to_ms={}&max_points=120", at + 1);
+        let sig = ok(&mut admin, &p).await;
+        assert_eq!(sig["kinds"][name], json!("named"), "{sig}");
+        let changes = sig["changes"][name].as_array().unwrap();
+        assert!(!changes.is_empty(), "a named signal with a value has a change: {sig}");
+        assert!(changes.windows(2).all(|w| w[0]["t_ms"].as_u64() < w[1]["t_ms"].as_u64()), "{sig}");
+        assert!(changes[0]["value"].is_number(), "the first frame is a change: {sig}");
+        assert_eq!(changes.last().unwrap()["value"], json!(null), "the read ends: {sig}");
+        assert!(sig["thinned"][name].is_boolean() && sig["value_names"][name].is_object(), "{sig}");
+        assert!(sig["min"].get(name).is_none() && sig["max"].get(name).is_none(), "{sig}");
+        let n = sig["t_ms"].as_array().unwrap().len();
+        assert_eq!(sig["values"][name].as_array().unwrap().len(), n);
+        let r = admin.get(&format!("{p}&format=csv")).await;
+        assert!(csv_lines(&r)[0].split(',').any(|c| c == name), "one column per series");
     }
 
     // awake spans: newest first, in the period by their start

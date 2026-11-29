@@ -479,12 +479,9 @@ impl<S: Sink> Service<S> {
         let http = self.client()?;
         let mut sent = Sent::default();
         let seen = self.check(&http, &token, &mut sent).await?;
-        // the same car as a car whose tag was left behind (a plain export restored here): this account's
-        let untagged = seen.as_ref().is_some_and(|(vin, _)| store::untagged_for(&account.cars, vin).is_some());
         let tag = seen.map(|(vin, _)| self.inner.store.vin_tag(&tesla::FullVin::new(vin)));
         // a token of another TeslaFi account (another car) is not this account's
         if let Some(t) = &tag
-            && !untagged
             && !account.cars.is_empty()
             && !account.cars.iter().any(|c| c.vin_tag.as_ref() == Some(t))
         {

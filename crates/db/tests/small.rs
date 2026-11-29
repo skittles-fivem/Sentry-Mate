@@ -382,8 +382,16 @@ fn bodies_written_before_there_was_a_small_encoder_still_read() {
     let (samples, curve) = (hex::decode(OLD_SAMPLES).unwrap(), hex::decode(OLD_CURVE).unwrap());
     assert!(same_points(&decode::<Sample>(&samples).unwrap(), &fixture_samples()));
     assert!(same_points(&decode::<ChargePoint>(&curve).unwrap(), &fixture_curve()));
-    // days still being written are encoded as they always were, byte for byte
-    assert_eq!(encode(&fixture_samples()), samples);
+    // days still being written are encoded as they always were, byte for byte: but for the columns added since (the
+    // battery health test's ten, tags 31 to 40, none of them in the fixture, so each only says it is never there)
+    // and the count of columns that says so
+    let now = encode(&fixture_samples());
+    let added: Vec<u8> = (31..=40).flat_map(|tag| [tag, 0]).collect();
+    assert_eq!(now.len(), samples.len() + added.len());
+    assert!(now.ends_with(&added));
+    let body = &now[..samples.len()];
+    let differ: Vec<(u8, u8)> = body.iter().zip(&samples).filter(|(a, b)| a != b).map(|(a, b)| (*a, *b)).collect();
+    assert_eq!(differ, vec![(40, 30)], "only the count of columns");
     assert_eq!(encode(&fixture_curve()), curve);
     // and the small encoder makes the same points of them
     let small = encode_small(&decode::<Sample>(&samples).unwrap());

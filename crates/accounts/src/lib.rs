@@ -155,8 +155,6 @@ pub struct AccountView {
     /// The interface (UI pack) it chose for itself (`None`: the one chosen for everyone).
     pub ui_pack: Option<String>,
     pub created_ms: u64,
-    /// It has no password (it came with a plain export's restore): it can't sign in until an admin sets one.
-    pub password_needed: bool,
 }
 
 /// A new account.
@@ -487,86 +485,6 @@ fn new_recovery(salt: &[u8]) -> Result<(RecoveryCodes, Vec<String>)> {
     Ok((shown, kept))
 }
 
-/// What [`restore_without_secrets`] did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RestoredAccounts {
-    /// The first admin's id and name.
-    pub admin: (AccountId, String),
-    /// Whether the admin's name was an account of the export (it is that account now, an admin, with the password).
-    pub admin_was_there: bool,
-    /// The other accounts, each with no password ("password needed").
-    pub others: Vec<String>,
-}
-
-/// After a plain export's restore, in the staged accounts folder `dir` (index, no secrets files): every account gets
-/// a secrets file with no password and no two-step sign-in ("password needed": it can't sign in until an admin sets
-/// a password), and `admin_name` becomes an admin with the password hash `admin_phc` ([`Accounts::hash_new_password`]):
-/// the account of that name if there is one, else a new one. Sealed with `vault`, the new server's own.
-pub fn restore_without_secrets(
-    dir: &Path,
-    vault: Arc<Vault>,
-    admin_name: &str,
-    admin_phc: &str,
-    now_ms: u64,
-) -> Result<RestoredAccounts> {
-    std::fs::create_dir_all(dir)?;
-    let files = Files::new(dir.to_path_buf(), vault.clone());
-    let vault = &*vault;
-    let mut index = Index::open(vault, &dir.join("index.journal"))?;
-    let name = valid_name(admin_name)?;
-    let key = name_key(&name);
-    let blank = |phc: &str| -> Result<Secrets> {
-        Ok(Secrets {
-            password: phc.to_string(),
-            password_changed_ms: now_ms,
-            totp: None,
-            totp_setup: None,
-            recovery_salt: hex::encode(*random::<16>()?),
-            recovery: Vec::new(),
-        })
-    };
-    let mut others = Vec::new();
-    let mut admin = None;
-    let mut all: Vec<Summary> = index.by_id.values().cloned().collect();
-    all.sort_by_key(|s| s.id);
-    for mut s in all {
-        s.two_step = false;
-        if s.key == key {
-            files.save_secrets(s.id, &blank(admin_phc)?)?;
-            s.role = Role::Admin;
-            s.password_needed = false;
-            admin = Some((s.id, s.name.clone()));
-        } else {
-            files.save_secrets(s.id, &blank("")?)?;
-            s.password_needed = true;
-            others.push(s.name.clone());
-        }
-        index.put(vault, s)?;
-    }
-    let admin_was_there = admin.is_some();
-    let admin = match admin {
-        Some(a) => a,
-        None => {
-            let id = index.next_id;
-            files.save_secrets(id, &blank(admin_phc)?)?;
-            let s = Summary {
-                id,
-                name: name.clone(),
-                key,
-                role: Role::Admin,
-                two_step: false,
-                ui_pack: None,
-                cars: None,
-                created_ms: now_ms,
-                password_needed: false,
-            };
-            index.put(vault, s)?;
-            (id, name)
-        }
-    };
-    Ok(RestoredAccounts { admin, admin_was_there, others })
-}
-
 impl Accounts {
     /// Opens the accounts kept in `dir` (made when needed). `audit` is the server's audit log, shared with its other
     /// parts. One `Accounts` per folder at a time (share it with an `Arc`).
@@ -846,7 +764,6 @@ impl Accounts {
             ui_pack: None,
             cars: cars.count().map(|n| n as u64),
             created_ms: now,
-            password_needed: false,
         };
         let mut idx = self.index_mut();
         if idx.by_key.contains_key(&s.key) {
@@ -1310,15 +1227,6 @@ impl Accounts {
         range.take(limit).filter_map(|(_, id)| idx.by_id.get(id).map(Summary::view)).collect()
     }
 
-    /// Checks a new admin's name and password by the account rules and hashes the password with this server's
-    /// settings (for [`restore_without_secrets`]).
-    pub fn hash_new_password(&self, name: &str, password: &str) -> Result<Zeroizing<String>> {
-        let name = valid_name(name)?;
-        check_password(&name, password)?;
-        let _pass = self.hasher.gate.enter()?;
-        Ok(Zeroizing::new(self.hasher.hash(password)?))
-    }
-
     pub fn count(&self) -> usize {
         self.index().by_id.len()
     }
@@ -1416,13 +1324,6 @@ impl Accounts {
             sec.password_changed_ms = now;
             Ok(())
         })?;
-        if s.password_needed {
-            let mut idx = self.index_mut();
-            if let Some(mut now) = idx.by_id.get(&target).cloned() {
-                now.password_needed = false;
-                idx.put(&self.vault, now)?;
-            }
-        }
         // a sign-in waiting for its two-step code was let through by the old password: it ends too
         lock(&self.pending).retain(|_, p| p.account != target);
         let keep = own.then_some(&by.hash);

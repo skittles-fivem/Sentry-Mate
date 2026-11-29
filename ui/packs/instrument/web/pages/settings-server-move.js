@@ -9,9 +9,6 @@
 //     other, or to keep as a backup. It opens only with the recovery key and never holds the key file.
 //     Its progress follows `job` events of kind export (live events, polling GET /system/exports only while the
 //     live stream is down), painted in place.
-//     Two kinds (`kind`): encrypted with the recovery key (default), or a readable .tar with every secret left out
-//     (`plain_no_secrets`: four steps, the fourth reads every file once; it comes back on the first-run restore page
-//     with a new admin, no recovery key).
 // Making a code, undoing a move and making an export ask for the person's own password again.
 
 import { h, replace, setVars } from '../shared/dom.js';
@@ -201,35 +198,12 @@ export async function markKeySaved(ctx) {
 
 /** The panel. tz: the zone for times on the page. */
 export function movePanel(ctx, { tz, zone }) {
-  const S = { move: null, code: null, codeText: null, exp: null, err: null, kind: 'sealed' };
+  const S = { move: null, code: null, codeText: null, exp: null, err: null };
   const moveBox = h('div', { class: 'mv-state', 'aria-live': 'polite' });
   // outside moveBox, which is drawn anew each time: the list keeps its scroll and only gains lines
   const log = moveLog({ tz, file: 'sentry-mate-move-log' });
   log.el.hidden = true;
   const expBox = h('div', { class: 'mv-export', 'aria-live': 'polite' });
-  // the kind of the next file: encrypted (the default) or readable, with every secret left out
-  const kindInputs = {};
-  const kindOpt = (value, title, text) => {
-    const input = h('input', { type: 'radio', name: 'mv-kind', value, id: `mv-kind-${value}`, checked: value === S.kind,
-      onchange: () => { S.kind = value; paintKind(); } });
-    kindInputs[value] = input;
-    return h('label', { class: 'mv-kind-opt', for: input.id }, input, h('span', { class: 'mv-kind-t' }, h('b', null, title), h('span', null, text)));
-  };
-  const kindWarn = h('div', { class: 'mv-kindwarn', role: 'note', hidden: true },
-    icon('warn'),
-    h('div', null,
-      h('p', null, h('b', null, 'Anyone with this file can read it.'), ' It shows your car\'s history and where it has been.'),
-      h('p', null, 'Passwords and tokens are left out, so after you restore it you add your integrations again (Tesla, TeslaFi, MQTT, the CAN Bridge tokens) and the other accounts need a new password. Keep the file somewhere only you can open, and delete it when you are done.')));
-  const kindBox = h('fieldset', { class: 'mv-kind' },
-    h('legend', null, 'Kind of file'),
-    h('div', { class: 'mv-kind-opts' },
-      kindOpt('sealed', 'Encrypted (recovery key)', 'Opens only with this server\'s recovery key. Everything is in it, passwords included.'),
-      kindOpt('plain_no_secrets', 'Without encryption, secrets left out', 'A readable .tar. No passwords, tokens or keys.')),
-    kindWarn);
-  function paintKind() {
-    kindWarn.hidden = S.kind !== 'plain_no_secrets';
-    for (const [v, input] of Object.entries(kindInputs)) { input.checked = v === S.kind; input.disabled = S.exp?.state === 'preparing'; }
-  }
   const t = (ms) => (ms == null ? DASH : dateTime(ms, tz));
 
   /* ---------------------------------------------------------------- polling */
@@ -437,7 +411,6 @@ export function movePanel(ctx, { tz, zone }) {
     if (!ctx.alive()) return;
     const was = S.exp;
     S.exp = e || null; S.expErr = null;
-    if (e?.kind && e.state === 'preparing') S.kind = e.kind;   // one made in another tab: show its kind
     if (e && was?.id === e.id && was.state === 'preparing' && e.state === 'ready' && S.wantDownload) { S.wantDownload = false; download(e); }
     paintExp();
   }
@@ -457,18 +430,13 @@ export function movePanel(ctx, { tz, zone }) {
     flash(`Downloading ${e.file_name}. Your browser shows where it goes.`);
   }
   async function makeExport() {
-    const plain = S.kind === 'plain_no_secrets';
     const r = await askPassword(ctx, {
-      title: plain ? 'Download an export file without encryption' : 'Download an export file', submit: 'Make the file',
+      title: 'Download an export file', submit: 'Make the file',
       intro: h('div', { class: 'mv-intro' },
-        plain
-          ? h('p', null, 'The server makes one readable .tar file with your data in it, in four steps: it counts what goes in, waits for the writes under way, takes a snapshot (uploads wait for that step), then reads every file once for its length and checksum. This page shows how far it got; you can close it and come back. Then your browser downloads the file.')
-          : h('p', null, 'The server makes one file with everything in it, in three steps: it counts what goes in, waits for the writes under way, then takes a snapshot (uploads wait for that step). This page shows how far it got; you can close it and come back. Then your browser downloads the file.'),
-        plain
-          ? h('p', null, h('b', null, 'This file is not encrypted: anyone who has it can read your car\'s history and locations.'), ' Passwords and tokens are left out, so after you restore it you add your integrations again.')
-          : h('p', null, 'The file opens only with this server\'s ', h('b', null, 'recovery key'), ' (the SMRK- line you saved when it was set up). It never holds the key file, so without the recovery key it is useless to anyone who takes it.')),
+        h('p', null, 'The server makes one file with everything in it, in three steps: it counts what goes in, waits for the writes under way, then takes a snapshot (uploads wait for that step). This page shows how far it got; you can close it and come back. Then your browser downloads the file.'),
+        h('p', null, 'The file opens only with this server\'s ', h('b', null, 'recovery key'), ' (the SMRK- line you saved when it was set up). It never holds the key file, so without the recovery key it is useless to anyone who takes it.')),
       // one being made already (another tab, another admin): follow that one
-      run: (cred) => ctx.api.post('system/exports', plain ? { ...cred, kind: 'plain_no_secrets' } : cred).catch(async (e) => {
+      run: (cred) => ctx.api.post('system/exports', cred).catch(async (e) => {
         if (e.code !== 'export_preparing') throw e;
         return (await ctx.api.get('system/exports')).items?.[0] || null;
       }),
@@ -541,26 +509,13 @@ export function movePanel(ctx, { tz, zone }) {
       h('div', { class: ['xp-note', m.tone === 'warn' && 'xp-note--warn', m.tone === 'error' && 'xp-note--error'] }, note),
       h('div', { class: 'row xp-acts' }, acts));
   }
-  // a ready file without encryption: what it left out and what to add again after restoring
-  function plainNote(e) {
-    const out = e.left_out || [], again = e.add_again || [];
-    return h('div', { class: 'xp-plain' },
-      h('p', { class: 'xp-plain-head' }, icon('warn', 'ico--sm'), 'Not encrypted: keep it where only you can open it.'),
-      out.length ? h('p', { class: 'xp-plain-line' }, h('b', null, 'Left out: '), out.map((x) => `${x.what}${x.files != null ? ` (${count(x.files)} ${x.files === 1 ? 'file' : 'files'})` : ''}`).join(', '), '.') : null,
-      again.length ? h('div', { class: 'xp-plain-line' }, h('b', null, 'After restoring, add again:'), h('ul', null, again.map((x) => h('li', null, x)))) : null);
-  }
   function paintExp() {
     const e = S.exp;
-    const plainFile = e?.kind === 'plain_no_secrets';
-    paintKind();
     // only the words and figures that changed are written (an event can come twice a second)
     morphChildren(expBox, [
       expPanel(e),
       e?.state === 'ready' ? skippedNote(e.skipped) : null,
-      e?.state === 'ready' && plainFile ? plainNote(e) : null,
-      plainFile && e?.state === 'ready'
-        ? h('p', { class: 'note' }, h('b', null, 'On the new server:'), ' choose Restore from an export file on its first page and choose this file. No recovery key is needed: you make the first admin there. A cut download carries on when you press Download again.')
-        : h('p', { class: 'note' }, h('b', null, 'On the new server:'), ' choose Restore from an export file on its first page, choose this file and type the recovery key. A cut download carries on when you press Download again.'),
+      h('p', { class: 'note' }, h('b', null, 'On the new server:'), ' choose Restore from an export file on its first page, choose this file and type the recovery key. A cut download carries on when you press Download again.'),
     ]);
   }
 
@@ -577,7 +532,7 @@ export function movePanel(ctx, { tz, zone }) {
     h('section', { class: 'mv-way', 'aria-labelledby': 'mv-file-title' },
       h('h3', { id: 'mv-file-title' }, icon('download', 'ico--sm'), 'With an export file'),
       h('p', { class: 'mv-when' }, h('b', null, 'When:'), ' the two servers can\'t reach each other, this one will be off before the new one starts, or you want a copy to keep as a backup. One file with everything; uploads that arrive after it was made are not in it.'),
-      kindBox, expBox)),
+      expBox)),
   h('p', { class: 'note mv-safe' }, icon('lock', 'ico--sm'), ' Neither way changes this server\'s data. Codes, passwords and recovery keys travel only over HTTPS. Times are in ', zone, '.'));
 
   async function load() {

@@ -1000,12 +1000,7 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         let known = &self.account.cars;
         let changed = list.iter().any(|v| match known.iter().find(|c| c.tesla_id == v.id) {
             None => true,
-            Some(c) => {
-                c.display_name != v.display_name
-                    || (c.tesla_vehicle_id.is_none() && v.vehicle_id.is_some())
-                    // its tag was left behind (a plain export restored here): made again with this server's key
-                    || (c.vin_tag.is_none() && v.vin.is_some())
-            }
+            Some(c) => c.display_name != v.display_name || (c.tesla_vehicle_id.is_none() && v.vehicle_id.is_some()),
         });
         if !changed {
             return;
@@ -1128,25 +1123,10 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
 /// Adds vehicles the account did not have, and keeps names and streaming ids current.
 fn merge_vehicles(cars: &mut Vec<AccountCar>, list: &[Vehicle], tags: &[Option<String>]) {
     for (v, tag) in list.iter().zip(tags) {
-        // the car it is: by Tesla's id, else a car whose tag was left behind (a plain export restored here) with the
-        // same VIN prefix, when exactly one is: it takes this server's tag, its match kept
-        let found = cars.iter().position(|c| c.tesla_id == v.id).or_else(|| {
-            let prefix = v.vin.as_ref().and_then(|x| timeline::decode_vin(x.expose(), 0)).map(|i| i.vin_prefix)?;
-            let mut it = cars
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.vin_tag.is_none() && c.vin_prefix.as_deref() == Some(&*prefix));
-            let (i, _) = it.next()?;
-            it.next().is_none().then_some(i)
-        });
-        if let Some(c) = found.and_then(|i| cars.get_mut(i)) {
-            c.tesla_id.clone_from(&v.id);
+        if let Some(c) = cars.iter_mut().find(|c| c.tesla_id == v.id) {
             c.display_name.clone_from(&v.display_name);
             if v.vehicle_id.is_some() {
                 c.tesla_vehicle_id.clone_from(&v.vehicle_id);
-            }
-            if c.vin_tag.is_none() {
-                c.vin_tag.clone_from(tag);
             }
             continue;
         }
@@ -1466,58 +1446,5 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         let tries = self.inv.pdf_failed.get(key).map_or(0, |(_, n)| *n) + 1;
         let at = if tries >= crate::invoices::PDF_TRIES { u64::MAX } else { now_ms + crate::invoices::PDF_RETRY_MS };
         self.inv.pdf_failed.insert(key.to_string(), (at, tries));
-    }
-}
-
-#[cfg(test)]
-mod merge_tests {
-    #![allow(clippy::unwrap_used)]
-    use super::*;
-
-    const VIN: &str = "5YJ3E1EA0PF000123";
-
-    fn listed(id: &str) -> Vehicle {
-        Vehicle {
-            id: id.into(),
-            vehicle_id: None,
-            vin: Some(crate::FullVin::new(VIN)),
-            display_name: Some("Comet".into()),
-            state: crate::api::CarState::Unknown,
-        }
-    }
-
-    #[test]
-    fn a_car_whose_tag_was_left_behind_takes_the_new_tag_and_keeps_its_match() {
-        let prefix = timeline::decode_vin(VIN, 0).unwrap().vin_prefix;
-        let restored = AccountCar {
-            vehicle: "tv1".into(),
-            tesla_id: "111".into(),
-            tesla_vehicle_id: None,
-            vin_prefix: Some(prefix.clone()),
-            vin_tag: None,
-            model: Some('3'),
-            year: Some(2023),
-            display_name: None,
-            matched: Some(crate::store::Match::Car { car: 7 }),
-        };
-        // the same Tesla id: the tag is made again
-        let mut cars = vec![restored.clone()];
-        merge_vehicles(&mut cars, &[listed("111")], &[Some("new-tag".into())]);
-        assert_eq!(cars.len(), 1);
-        assert_eq!(cars[0].vin_tag.as_deref(), Some("new-tag"));
-        assert_eq!(cars[0].matched, restored.matched);
-        // another Tesla id, the same VIN prefix and no tag: that car, not a new one
-        let mut cars = vec![restored.clone()];
-        merge_vehicles(&mut cars, &[listed("222")], &[Some("new-tag".into())]);
-        assert_eq!(cars.len(), 1, "{cars:?}");
-        assert_eq!((cars[0].tesla_id.as_str(), cars[0].vin_tag.as_deref()), ("222", Some("new-tag")));
-        assert_eq!(cars[0].matched, restored.matched);
-        // two untagged cars of that prefix: neither is guessed
-        let mut two = restored.clone();
-        two.vehicle = "tv2".into();
-        two.tesla_id = "333".into();
-        let mut cars = vec![restored, two];
-        merge_vehicles(&mut cars, &[listed("222")], &[Some("new-tag".into())]);
-        assert_eq!(cars.len(), 3);
     }
 }

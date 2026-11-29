@@ -363,11 +363,6 @@ impl RecordsReader {
         self.plain_len
     }
 
-    /// How many whole records there are (once [`RecordsReader::read_all`] has run: how many it read).
-    pub fn count(&self) -> u64 {
-        self.count
-    }
-
     /// Calls `each` with every record's plaintext, in order, checking each and that each follows the one before.
     ///
     /// Opened to read only, the file may change under it in one way: the writer cuts off records a failed write left

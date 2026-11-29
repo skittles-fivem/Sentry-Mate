@@ -394,8 +394,6 @@ def notices(req):
     if req.is_admin:
         from .moving import move_notices
         items += move_notices(req)
-        from .moving import plain_notices
-        items += plain_notices(req)
         from .tesla import notices as tesla_notices
         items += tesla_notices(req)
         from .teslafi import notices as teslafi_notices

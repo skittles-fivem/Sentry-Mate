@@ -65,10 +65,10 @@ pub(crate) const PLAIN_FORMAT: u16 = 1;
 pub(crate) const END_MAGIC: &[u8; 4] = b"SMXE";
 pub(crate) const CHUNK: usize = chunks::MAX;
 pub(crate) const SEALED_CHUNK: u64 = (chunks::MAX + chunks::OVERHEAD) as u64;
-pub(crate) const FILES: &str = "files";
-pub(crate) const ENTRIES: &str = "entries.sealed";
+const FILES: &str = "files";
+const ENTRIES: &str = "entries.sealed";
 const PLAN: &str = "plan.sealed";
-pub(crate) const LOCK: &str = "lock";
+const LOCK: &str = "lock";
 
 /// An export's header (in the clear, bound to the body).
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -128,7 +128,7 @@ struct Plan {
     prefix_sha256: String,
 }
 
-pub(crate) fn now_ms() -> u64 {
+fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
@@ -144,9 +144,6 @@ pub enum Phase {
     Waiting,
     /// Linking and copying the files into the snapshot (the writes wait).
     Collecting,
-    /// A plain export only: reading every file of the snapshot once, opened, for what goes into the file and its
-    /// checksums (the writes go on).
-    Decrypting,
     /// Reading the whole export once for its SHA-256.
     Checking,
     /// Nothing runs any more.
@@ -154,8 +151,7 @@ pub enum Phase {
 }
 
 impl Phase {
-    const ALL: [Phase; 6] =
-        [Phase::Counting, Phase::Waiting, Phase::Collecting, Phase::Decrypting, Phase::Checking, Phase::Done];
+    const ALL: [Phase; 5] = [Phase::Counting, Phase::Waiting, Phase::Collecting, Phase::Checking, Phase::Done];
 
     /// Its name in the API.
     pub fn name(self) -> &'static str {
@@ -163,7 +159,6 @@ impl Phase {
             Phase::Counting => "counting",
             Phase::Waiting => "waiting",
             Phase::Collecting => "collecting",
-            Phase::Decrypting => "decrypting",
             Phase::Checking => "checking",
             Phase::Done => "done",
         }
@@ -242,7 +237,7 @@ impl Watch {
         self.cancel.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn check(&self) -> Result<(), Error> {
+    fn check(&self) -> Result<(), Error> {
         if self.cancelled() { Err(Error::Cancelled) } else { Ok(()) }
     }
 
@@ -251,7 +246,7 @@ impl Watch {
     }
 
     /// The next phase, with what it will do (0: not known); its counts start again.
-    pub fn begin(&self, phase: Phase, files_total: u64, bytes_total: u64) {
+    pub(crate) fn begin(&self, phase: Phase, files_total: u64, bytes_total: u64) {
         let now = (self.clock)();
         let mut r = self.rate.lock().unwrap_or_else(|e| e.into_inner());
         self.files_done.store(0, Ordering::SeqCst);
@@ -260,12 +255,12 @@ impl Watch {
         self.bytes_total.store(bytes_total, Ordering::SeqCst);
         self.phase_ms.store(now, Ordering::SeqCst);
         self.progress_ms.store(now, Ordering::SeqCst);
-        self.phase.store(Phase::ALL.iter().position(|p| *p == phase).unwrap_or(5) as u8, Ordering::SeqCst);
+        self.phase.store(Phase::ALL.iter().position(|p| *p == phase).unwrap_or(4) as u8, Ordering::SeqCst);
         *r = (now, 0, None);
     }
 
     /// `files` and `bytes` more done.
-    pub fn step(&self, files: u64, bytes: u64) {
+    pub(crate) fn step(&self, files: u64, bytes: u64) {
         self.files_done.fetch_add(files, Ordering::SeqCst);
         self.bytes_done.fetch_add(bytes, Ordering::SeqCst);
         if files > 0 || bytes > 0 {
@@ -306,7 +301,7 @@ impl Watch {
 }
 
 /// Copies `src` to `dst` a MiB at a time, telling `watch` and stopping when it is cancelled.
-pub(crate) fn copy_watched(src: &mut impl Read, dst: &mut impl Write, watch: &Watch) -> Result<u64, Error> {
+fn copy_watched(src: &mut impl Read, dst: &mut impl Write, watch: &Watch) -> Result<u64, Error> {
     let mut buf = vec![0u8; 1 << 20];
     let mut n = 0u64;
     loop {
@@ -345,7 +340,7 @@ pub(crate) fn create_private(path: &Path) -> io::Result<File> {
 }
 
 /// Reads up to `buf.len()` bytes (fewer only at the end of the file).
-pub(crate) fn read_up_to(r: &mut (impl Read + ?Sized), buf: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn read_up_to(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     let mut got = 0;
     while got < buf.len() {
         match r.read(&mut buf[got..]) {
@@ -358,7 +353,7 @@ pub(crate) fn read_up_to(r: &mut (impl Read + ?Sized), buf: &mut [u8]) -> io::Re
     Ok(got)
 }
 
-pub(crate) fn lock_snapshot(dir: &Path) -> io::Result<Option<File>> {
+fn lock_snapshot(dir: &Path) -> io::Result<Option<File>> {
     let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(LOCK))?;
     match flock(&f, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => Ok(Some(f)),
@@ -369,7 +364,7 @@ pub(crate) fn lock_snapshot(dir: &Path) -> io::Result<Option<File>> {
 
 /// The marker file in a snapshot's folder that says it is kept across a restart (plain, nothing secret in it: the
 /// start's upkeep runs before the vault is open and could not read the web side's sealed state file).
-pub(crate) const KEEP: &str = "keep";
+const KEEP: &str = "keep";
 
 /// The web side's state file of the export kept across a restart (and its temporary files): not a snapshot, left
 /// alone.
@@ -628,7 +623,7 @@ type Made = (Header, Vec<u8>, Skips);
 
 /// The files the export will carry and their bytes, looked at once outside the pause (only for the progress: the
 /// snapshot looks again under the pause).
-pub(crate) fn count(data: &Path, watch: &Watch) -> Result<(u64, u64), Error> {
+fn count(data: &Path, watch: &Watch) -> Result<(u64, u64), Error> {
     let (mut files, mut bytes) = (0u64, 0u64);
     let mut skips = Skips::default();
     tree::walk(data, Purpose::Export, &mut skips, |f| -> Result<ControlFlow<()>, Error> {
@@ -641,33 +636,18 @@ pub(crate) fn count(data: &Path, watch: &Watch) -> Result<(u64, u64), Error> {
     Ok((files, bytes))
 }
 
-/// What [`collect`] took into a snapshot's folder.
-pub(crate) struct Collected {
-    pub files: u64,
-    pub bytes: u64,
-    /// Bytes of the encoded entries.
-    pub manifest: u64,
-    pub skips: Skips,
-    pub made_ms: u64,
-}
-
-/// Takes the snapshot into `dir`: pauses the writes, runs `under_pause` (what must be read at that moment too), looks
-/// at every carried file once (linked or copied into `dir/files`, its entry into the sealed `dir/entries.sealed`),
-/// then lets the writes go on. `copy_records`: growing files are copied, never linked (a plain export reads them
-/// whole later, and a linked one may grow meanwhile).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn collect(
+fn take(
     data: &Path,
     dir: &Path,
     hid: &str,
     vault: &Vault,
     gate: &gate::Gate,
+    app: &str,
     wait: Duration,
     watch: &Watch,
     (count_files, count_bytes): (u64, u64),
-    copy_records: bool,
-    under_pause: &mut dyn FnMut() -> Result<(), Error>,
-) -> Result<Collected, Error> {
+) -> Result<Made, Error> {
     let files_dir = dir.join(FILES);
     let entries_label = format!("{SNAPSHOTS}/{hid}/{ENTRIES}");
     let out = create_private(&dir.join(ENTRIES))?;
@@ -677,7 +657,8 @@ pub(crate) fn collect(
     watch.begin(Phase::Waiting, 0, 0);
     let pause = gate.pause(wait)?;
     watch.begin(Phase::Collecting, count_files, count_bytes);
-    under_pause()?;
+    // read under the pause too: what an export opens with is the recovery key of that moment
+    let recovery = Vault::recovery_part(data)?;
     let made_ms = now_ms();
     let mut last_dir: Option<PathBuf> = None;
     let mut enc = Vec::with_capacity(256);
@@ -706,7 +687,7 @@ pub(crate) fn collect(
         let kind = Kind::of(&head[..n]);
         let link = match kind {
             Kind::Sealed => true,
-            Kind::Records => !copy_records && vault::records::whole_end(&src)? == Some(f.len),
+            Kind::Records => vault::records::whole_end(&src)? == Some(f.len),
             Kind::Plain => false,
         };
         let len = if link {
@@ -732,38 +713,6 @@ pub(crate) fn collect(
     drop(pause);
     let out = w.finish()?.into_inner().map_err(|e| e.into_error())?;
     out.sync_all()?;
-    Ok(Collected { files, bytes, manifest, skips, made_ms })
-}
-
-/// The entries of a snapshot's folder, one at a time ([`collect`]'s `entries.sealed`).
-pub(crate) fn open_entries(vault: &Vault, dir: &Path, hid: &str) -> io::Result<vault::OpenReader<BufReader<File>>> {
-    let path = dir.join(ENTRIES);
-    let f = File::open(&path)?;
-    let len = f.metadata()?.len();
-    let label = format!("{SNAPSHOTS}/{hid}/{ENTRIES}");
-    vault.open_reader(&label, BufReader::with_capacity(1 << 16, f), len).map_err(io::Error::other)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn take(
-    data: &Path,
-    dir: &Path,
-    hid: &str,
-    vault: &Vault,
-    gate: &gate::Gate,
-    app: &str,
-    wait: Duration,
-    watch: &Watch,
-    counts: (u64, u64),
-) -> Result<Made, Error> {
-    // read under the pause too: what an export opens with is the recovery key of that moment
-    let mut recovery = None;
-    let c = collect(data, dir, hid, vault, gate, wait, watch, counts, false, &mut || {
-        recovery = Some(Vault::recovery_part(data)?);
-        Ok(())
-    })?;
-    let Collected { files, bytes, manifest, skips, made_ms } = c;
-    let recovery = recovery.ok_or_else(|| Error::Malformed("no recovery part".into()))?;
     let mut header = Header {
         format: FORMAT,
         app: app.to_string(),
@@ -842,7 +791,11 @@ impl<'a> Plain<'a> {
     }
 
     fn open_entries(&self) -> io::Result<vault::OpenReader<BufReader<File>>> {
-        open_entries(self.vault, &self.snap.dir, &self.snap.header.id)
+        let path = self.snap.dir.join(ENTRIES);
+        let f = File::open(&path)?;
+        let len = f.metadata()?.len();
+        let label = format!("{SNAPSHOTS}/{}/{ENTRIES}", self.snap.header.id);
+        self.vault.open_reader(&label, BufReader::with_capacity(1 << 16, f), len).map_err(io::Error::other)
     }
 
     fn next_entry(&mut self) -> io::Result<Option<Entry>> {

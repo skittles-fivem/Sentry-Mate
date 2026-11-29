@@ -36,9 +36,6 @@
 .su-halfway { margin-top: round(0.25rem, var(--e)); }
 
 .su-line { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: round(0.125rem, var(--e)) round(0.75rem, var(--e)); align-items: start; padding: round(0.75rem, var(--e)) round(0.875rem, var(--e)); border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--glass); }
-.su-line[hidden] { display: none; }
-.su-addagain { list-style: disc; margin: round(0.25rem, var(--e)) 0 0; padding-left: round(1.125rem, var(--e)); display: flex; flex-direction: column; gap: round(0.1875rem, var(--e)); }
-.su-keyhead { margin-top: round(0.5rem, var(--e)); }
 .su-line--ok { border-color: var(--live-line); background: var(--live-soft); }
 .su-line--warn { border-color: var(--warm-line); background: var(--warm-soft); }
 .su-line-ic { display: grid; place-items: center; width: round(1.75rem, var(--e)); height: round(1.75rem, var(--e)); border-radius: round(0.5rem, var(--e)); background: var(--glass-2); color: var(--text-3); }

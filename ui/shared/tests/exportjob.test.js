@@ -89,28 +89,3 @@ test('ready: the size, then the SHA-256 once it is worked out', () => {
   assert.equal(m.checksum, '');
   assert.equal(exportPollMs({ ...e, checksum: { state: 'done' } }), null);
 });
-
-test('a file without encryption has a fourth step, decrypting, and says what it left out once ready', () => {
-  const p = { phase: 'decrypting', step: 4, steps: 4, files_done: 100, files_total: 400, bytes_done: 1 * GB, bytes_total: 4 * GB, percent: 25, bytes_per_s: 100e6, eta_s: 30, quiet_ms: 0, stalled: false };
-  const m = exportModel({ ...preparing(p), kind: 'plain_no_secrets' });
-  assert.equal(m.kind, 'busy');
-  assert.equal(m.plain, true);
-  assert.equal(m.steps.length, 4);
-  assert.deepEqual(m.steps.map((s) => s.state), ['done', 'done', 'done', 'now']);
-  assert.equal(m.steps[3].phase, 'decrypting');
-  assert.match(m.sub, /^Step 4 of 4: Reading every file once/);
-  // the same phase of a sealed file is not a thing: three steps stay three
-  assert.equal(exportModel(preparing({ ...p, phase: 'collecting', step: 3, steps: 3 })).steps.length, 3);
-  const ready = exportModel({ id: 'ex1', state: 'ready', kind: 'plain_no_secrets', size: 2e6, files: 40, url: '/f', sha256: 'ab',
-    left_out: [{ what: 'MQTT password', files: 1, why: 'x' }], add_again: ['MQTT password: type it again.'] });
-  assert.equal(ready.kind, 'ready');
-  assert.equal(ready.steps.length, 4);
-  assert.ok(ready.steps.every((s) => s.state === 'done'));
-  assert.deepEqual(ready.addAgain, ['MQTT password: type it again.']);
-  assert.equal(ready.leftOut.length, 1);
-  assert.match(ready.sub, /not encrypted/);
-  const sealed = exportModel({ id: 'ex2', state: 'ready', kind: 'sealed', size: 2e6, files: 40, url: '/f', sha256: 'ab', left_out: null, add_again: null });
-  assert.equal(sealed.steps.length, 3);
-  assert.deepEqual([sealed.leftOut, sealed.addAgain, sealed.plain], [[], [], false]);
-  assert.match(sealed.sub, /encrypted$/);
-});

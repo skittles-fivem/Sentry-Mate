@@ -12,9 +12,6 @@ There are two ways:
   keeps taking uploads while it copies. At the end the new server takes over by itself. Nothing to press.
 - **Export file.** One file with everything in it. It opens on the new server with the recovery key. Use it when the
   two servers can't reach each other, or to keep a copy somewhere.
-- **Export without encryption** (when the recovery key is lost). A plain tar file with the cars' data and every
-  secret left out: no recovery key needed, but the accounts' passwords, the integrations' tokens and the upload tokens
-  are added again after. See [Export without encryption](#export-without-encryption).
 
 The addresses and codes below are made up. Use your own.
 
@@ -30,8 +27,6 @@ the server only: the set-up code, passwords, move codes and recovery keys never 
   new one takes over by itself at the end.
 - **Export file**: the servers can't reach each other, or the old one will be off, or you want a copy to keep. One
   file with everything; it opens only with the recovery key and never holds the key file.
-- **Export without encryption**: you no longer have the recovery key, or you want the data readable elsewhere. It
-  holds no secret, so nothing needs a key; the cost is setting the passwords and integrations up again.
 
 ### On the old server: make a move code
 
@@ -91,83 +86,6 @@ and what to do. Once the file is ready, the page shows its size and, a little la
 `sha256sum` before you rely on it. The file
 is kept for a day after it was made or last downloaded, and a week at most. On the new server, choose **Restore
 from an export file** on the first page.
-
-### Export without encryption
-
-The file for when there is no recovery key to give: **Settings → Server and access → Download export file**, choose
-**Without encryption, secrets left out**, and your password (and two-step code) again. It is made the same way as the
-encrypted one (the same steps, bar, checksum, expiry and resumable download), with one step more: the server reads
-every file once, opened, for its length and checksum. The file is `sentry-mate-2026-11-17-plain.tar`.
-
-**It is private all the same.** Nothing in it is encrypted: anyone who has it can read the cars' history, where they
-drove, parked and charged, the places (home, work), the logbook, the CAN logs, the imports and the audit log. What it
-does not hold is any password, token or key, so it can't be used to sign in to this server, to Tesla, TeslaFi,
-TeslaMate or the MQTT broker, or to send logs as a CAN Bridge. Keep it like a photo album, not like a password list.
-
-**Left out** (its `manifest.json` lists each with how many files and why):
-
-- the accounts' password hashes, two-step secrets, recovery codes and their hashes, and the sign-in sessions;
-- the first-run set-up code and the move codes (the `.move` folder is never carried);
-- the server's TLS private key and certificate, the vault file, and the database's own name-hashing key (the
-  key/value store is carried as what it holds, see below);
-- the Tesla refresh and access tokens, the TeslaFi API token, the local TeslaMate's MQTT and database passwords, the
-  MQTT broker's password, and what follows `?` in the addresses typed in Settings (an API key there, say);
-- the CAN Bridge upload tokens (their hashes) and their last contacts;
-- the files uploaded to import (a TeslaMate backup, a TeslaFi export, a CAN export bundle), plain or packed: a
-  TeslaMate backup holds TeslaMate's own Tesla tokens (sealed only with TeslaMate's encryption key, often the example's
-  `secretkey`, and in the clear in backups of TeslaMate before 1.20), which can control the car. The history each
-  import brought is carried, and so are its job and report; upload the backup again to import it again;
-- the cars' VIN tags (keyed with the old server's own key, so a VIN is never stored): they match nothing on the new
-  server, which makes them again (the manifest's `stripped` says "VIN tags are re-made on the new server");
-- CAN logs still being uploaded (the bridge sends them again), the connections overview's counters, temporary files;
-- any file this version does not know (never carried on a guess: it is named in `unknown`), any file of a kept folder
-  that is in one of the server's own sealed or packed formats but not one this export opens (carried, it would be the
-  old server's ciphertext: named in `not_opened`), and any file that does not open (named in `damaged`).
-
-**Kept**: the CAN logs and their sidecars (with the bridge's public signing key in each), the trust records and the
-pinned keys' fingerprints, the whole history database (cars, drives, charges, states, the time series, places,
-fleet), the settings with their secret fields blank, the key/value store (logbook purposes and notes, rules, the
-engine's records), the integrations' settings with their tokens blank (the Tesla and TeslaFi accounts, their cars and
-matches, the local TeslaMate's hosts and user names), the accounts (names, roles, which cars each sees, preferences),
-the UI packs, the imports' jobs and reports (not their uploads, above), and the audit log.
-
-**What is in the file.** Any tar program opens it (`tar -xf`, Windows' `tar.exe`, 7-Zip):
-
-- `README.txt`: what the file is, in words.
-- `manifest.json`: `kind: "plain_no_secrets"`, the format and the Sentry Mate version, when it was made, how many
-  files and bytes, `left_out`, `stripped` (each file carried with fields blank, which fields), `add_again` (what to
-  set up again after a restore) and `layout`.
-- `logical/settings.json`: the database's settings, secrets blank. `logical/kv.records`: the database's key/value
-  store, each entry three pieces (namespace, key, value), each a 4-byte big-endian length and its bytes.
-- `data/<path>`: the data folder's files at their paths, opened. Each member's pax header says how the server keeps
-  it (`SENTRYMATE.kind`: `sealed` is a file sealed whole, here its plaintext; `records` a file that grows a record at
-  a time, here each record as a 4-byte big-endian length and its bytes; `plain` kept as it is) and its
-  `SENTRYMATE.sha256`.
-
-**Restoring it.** On the new server's first page choose **Restore from an export file** and choose the `.tar`. The
-page sees it is not encrypted: it asks for no recovery key, but for the **admin account** to make (a name and a
-password, as **Start fresh** does), since no password comes across. The upload, the checks and the switch are as for
-an encrypted file (an upload cut short carries on when you choose the file again, with the admin's name and password
-again). Each file is sealed again as it arrives with the new server's own keys, so nothing of the file is ever on its
-disk in the clear, and each is checked against its checksum. At the end:
-
-- sign in with the admin you made; the page shows the new server's **recovery key** once, as Start fresh does: keep it;
-- the other accounts are there with **password needed**: set their passwords in **Settings → Accounts**; two-step
-  sign-in is off for everyone (set it up again);
-- the Tesla, TeslaFi and local TeslaMate inputs are **paused** and MQTT publishing is **off**: give each its token or
-  password again (Settings → Integrations) and turn it back on. The page lists what to add again, and so does a notice
-  for the admins for 30 days;
-- the new server keeps its **own certificate**: make new upload tokens in **Settings → Cars** and put them in the CAN
-  Bridge app with the new server's address and certificate SHA-256.
-
-The cars' VIN tags were left behind: a Tesla or TeslaFi account given its token again finds its car by the VIN's
-prefix (when one car of the account has that prefix and no tag), keeps its match and tags it with the new server's
-key, so its polls go on in the restored car. A later import of the same car goes to the one car with its VIN prefix
-whose tags don't say it is another car, as for a car no import tagged (and tags it then); with two cars of that
-prefix, the import asks which car it is.
-
-From the command line: none. The file is made and restored from the web pages only (it is meant for the owner without
-a shell, who has lost the recovery key).
 
 ### Undo the move
 
