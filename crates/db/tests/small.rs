@@ -382,21 +382,44 @@ fn bodies_written_before_there_was_a_small_encoder_still_read() {
     let (samples, curve) = (hex::decode(OLD_SAMPLES).unwrap(), hex::decode(OLD_CURVE).unwrap());
     assert!(same_points(&decode::<Sample>(&samples).unwrap(), &fixture_samples()));
     assert!(same_points(&decode::<ChargePoint>(&curve).unwrap(), &fixture_curve()));
-    // days still being written are encoded as they always were, byte for byte: but for the columns added since (the
-    // battery health test's ten, tags 31 to 40, none of them in the fixture, so each only says it is never there)
-    // and the count of columns that says so
-    let now = encode(&fixture_samples());
-    let added: Vec<u8> = (31..=40).flat_map(|tag| [tag, 0]).collect();
-    assert_eq!(now.len(), samples.len() + added.len());
-    assert!(now.ends_with(&added));
-    let body = &now[..samples.len()];
-    let differ: Vec<(u8, u8)> = body.iter().zip(&samples).filter(|(a, b)| a != b).map(|(a, b)| (*a, *b)).collect();
-    assert_eq!(differ, vec![(40, 30)], "only the count of columns");
+    // days still being written are encoded as they always were, byte for byte: the columns added since (the battery
+    // health test's ten, tags 31 to 40) are not written for a day with none of their values, so an older server
+    // reads the day
+    assert_eq!(encode(&fixture_samples()), samples);
     assert_eq!(encode(&fixture_curve()), curve);
     // and the small encoder makes the same points of them
     let small = encode_small(&decode::<Sample>(&samples).unwrap());
     assert_ne!(small, samples);
     assert!(same_points(&decode::<Sample>(&small).unwrap(), &fixture_samples()));
+}
+
+#[test]
+fn a_day_without_the_newer_columns_has_none_of_their_tags_and_a_column_not_known_is_skipped() {
+    let points = fixture_samples();
+    let added: Vec<&str> = Sample::columns().iter().filter(|c| c.tag() >= 31).map(|c| c.name()).collect();
+    assert_eq!(added.len(), 10);
+    for body in [encode(&points), encode_small(&points)] {
+        let known = describe::<Sample>(&body).unwrap().1;
+        assert!(known.iter().all(|c| !added.contains(&c.name)));
+        let count = Sample::columns().len() - 10;
+        assert_eq!(known.len(), count);
+        // what an older server meets in a day with a column it does not know and has no values of: skipped
+        let at: Vec<usize> = (0..body.len().min(64))
+            .filter(|&i| usize::from(body[i]) == count)
+            .filter(|&i| {
+                let mut b = body.clone();
+                b[i] += 1;
+                b.extend_from_slice(&[99, 0]);
+                decode::<Sample>(&b).is_ok_and(|back| same_points(&back, &points))
+            })
+            .collect();
+        assert_eq!(at.len(), 1, "{at:?}");
+        // with values it is not: that day is not for this server to read
+        let mut b = body.clone();
+        b[at[0]] += 1;
+        b.extend_from_slice(&[99, 1, 0]);
+        assert!(decode::<Sample>(&b).is_err());
+    }
 }
 
 // ---- a folder an older server left, written again by the pass ----
