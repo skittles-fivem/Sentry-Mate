@@ -266,7 +266,7 @@ for (const pack of packs) {
   for (const theme of ['light', 'dark']) {
     test(`${pack}: in the ${theme} theme the words of tags, of the AC and DC pills, of an empty Logbook total, of a warning, of a problem and of a link reach 4.5:1`, { skip: SKIP, timeout: 240000 }, async () => {
       const browser = await playwright.chromium.launch();
-      const server = await devServer(pack);
+      const server = await devServer(pack, ['--health-test', 'none']);
       try {
         const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
         await context.route(/^https?:\/\/(?!127\.0\.0\.1)/, (r) => r.abort());   // nothing leaves the machine
