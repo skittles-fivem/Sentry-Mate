@@ -372,12 +372,15 @@ fn windows_worked_one_after_the_other_find_the_test_a_whole_pass_finds() {
 }
 
 /// A blip (the charge status CHARGING for a few seconds), two quiet minutes, then the load of a test.
-fn blip_then_load() -> (Scene, u64) {
+fn blip_then_load(with_blip: bool) -> (Scene, u64) {
     let mut s = Scene::new(T0, 60.0);
     s.minutes(20, 0.05, false);
     let blip = s.t;
     for _ in 0..3 {
-        s.push(-9.0, true);
+        match with_blip {
+            true => s.push(-9.0, true),
+            false => s.push(0.05, false),
+        }
     }
     s.minutes(2, 0.05, false);
     s.drain_to(40.0, 6.0);
@@ -388,13 +391,13 @@ fn blip_then_load() -> (Scene, u64) {
 #[test]
 fn a_window_cut_between_the_blip_and_the_pattern_gives_the_id_of_a_whole_pass() {
     let k = kit();
-    let (s, blip) = blip_then_load();
+    let (s, blip) = blip_then_load(true);
     let (from, to) = put(&k, &s);
     k.engine.refresh_health_tests(k.car, from, to).unwrap();
     let whole = json(query::battery::battery(&k.engine, k.car).unwrap())["health_tests"].clone();
     assert_eq!(whole[0]["start_ms"], blip, "{whole}");
     let k = kit();
-    let (s, _) = blip_then_load();
+    let (s, _) = blip_then_load(true);
     let (from, to) = put(&k, &s);
     let cut = blip + 90_000; // after the blip, before the load
     k.engine.refresh_health_tests(k.car, from, cut).unwrap();
@@ -480,4 +483,28 @@ fn the_tesla_api_carries_a_test_on_while_the_can_is_silent() {
     assert_eq!((t["outcome"].as_str(), t["phase"].as_str()), (Some("done"), Some("done")), "{t}");
     assert!(t["charge_start_ms"].as_u64().unwrap() < t["end_ms"].as_u64().unwrap());
     assert_eq!(t["nfp_after_kwh"], NFP - 0.7);
+}
+
+#[test]
+fn the_service_percentage_stays_with_a_test_whose_start_is_worked_out_again() {
+    let k = kit();
+    // first the log without the plug-in blip: the test starts with its load
+    let (s, blip) = blip_then_load(false);
+    let (from, to) = put(&k, &s);
+    k.engine.refresh_health_tests(k.car, from, to).unwrap();
+    let b = json(query::battery::battery(&k.engine, k.car).unwrap());
+    let before = &b["health_tests"][0];
+    assert!(before["start_ms"].as_u64().unwrap() > blip);
+    let id: u64 = before["id"].as_str().unwrap().parse().unwrap();
+    query::health_test::set_service(&k.engine, k.car, id, Some(91.0)).unwrap();
+    // the same stretch again, now with the blip in it (a late log): the test starts earlier, with another id
+    let (s, _) = blip_then_load(true);
+    put(&k, &s);
+    k.engine.refresh_health_tests(k.car, from, to).unwrap();
+    let b = json(query::battery::battery(&k.engine, k.car).unwrap());
+    assert_eq!(b["health_tests"].as_array().unwrap().len(), 1, "{b}");
+    let after = &b["health_tests"][0];
+    assert_eq!(after["start_ms"], blip, "{b}");
+    assert_ne!(after["id"], before["id"]);
+    assert_eq!(after["service_health_pct"], 91.0, "{b}");
 }
