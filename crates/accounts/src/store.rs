@@ -40,6 +40,9 @@ pub(crate) struct Summary {
     /// How many cars it is limited to (`None`: all).
     pub cars: Option<u64>,
     pub created_ms: u64,
+    /// It has no password yet (it came with a plain export's restore): it can't sign in until an admin sets one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub password_needed: bool,
 }
 
 impl Summary {
@@ -52,6 +55,7 @@ impl Summary {
             cars: self.cars,
             ui_pack: self.ui_pack.clone(),
             created_ms: self.created_ms,
+            password_needed: self.password_needed,
         }
     }
 }
@@ -361,6 +365,7 @@ mod tests {
             ui_pack: None,
             cars: None,
             created_ms: 0,
+            password_needed: false,
         };
         idx.put(&v, s(1, Role::Admin)).unwrap();
         idx.put(&v, s(2, Role::WatchOnly)).unwrap();
