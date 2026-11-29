@@ -49,6 +49,7 @@ pub mod firmware;
 pub mod full;
 pub mod gps_fit;
 pub mod gps_fit_runs;
+mod health;
 pub mod history;
 pub mod importer;
 pub mod invoice_prices;

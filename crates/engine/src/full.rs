@@ -412,7 +412,7 @@ fn derived_engine_key(car: CarId, key: &str) -> bool {
     let p = format!("car/{car}");
     let Some(rest) = key.strip_prefix(&p) else { return false };
     rest.is_empty()
-        || ["/dirty", "/rebuild", "/fw/history", "/api_dirty"].contains(&rest)
+        || ["/dirty", "/rebuild", "/fw/history", "/api_dirty", "/health/tests"].contains(&rest)
         || rest.starts_with("/redo/")
         || rest.starts_with("/day/")
         || rest.starts_with("/fw/day/")
@@ -1634,11 +1634,13 @@ mod tests {
             "car/7/fw/history",
             "car/7/api_dirty",
             "car/7/redo/positions",
+            "car/7/health/tests",
         ] {
             assert!(derived_engine_key(c, k), "{k}");
         }
         for k in [
             "car/7/costs/2026-01",
+            "car/7/health/service",
             "car/7/fw/names",
             "car/7/api/20000",
             "car/7/api_meta",
