@@ -398,9 +398,16 @@ keeps it safe:
     Settings (`geocode.url`, `tiles.online_url`, the MQTT `ha_url`). Carried with those blank.
   - `.move/`, `.moving/`, `.importing/`, `.export/` (move codes, a move's session, a restore's state, the export
     files themselves): never carried, as for every export.
+  - `web/imports/<id>/backup*` (the files uploaded to import, plain or packed): left out. A TeslaMate backup holds
+    TeslaMate's own Tesla tokens (sealed only with TeslaMate's encryption key, often a well-known example key, and in
+    the clear in backups before TeslaMate 1.20), which can control the car. The imports' jobs and the history they
+    brought are carried.
+  - The cars' VIN tags (`account.cars[].vin_tag` of the Tesla and TeslaFi accounts, the key/value store's
+    `car/<id>/vin_tags`): keyed hashes made with this server's own key. Left out (the new server makes its own).
   - There is no reports-receiver or other inbound API key in the server: the upload tokens are the only one.
 - **What is never guessed.** A file of the data folder this version does not know is left out and named, never
-  carried; the list of what is kept is in the code (`moving::plain::rule`), one rule per path, and a test makes a
+  carried, and so is a file of a kept folder that starts like one of the server's own sealed or packed formats
+  (`SM` and capitals) without being one the export opens; the list of what is kept is in the code (`moving::plain::rule`), one rule per path, and a test makes a
   server with every integration set up with made-up tokens and passwords, accounts with passwords, two-step sign-in,
   recovery codes and sessions, upload tokens, a TLS key and the database's name key, makes the file, and fails if any
   token, password, hash or key is in it in any form (as it is, hex, base64).

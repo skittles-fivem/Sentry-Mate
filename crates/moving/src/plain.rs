@@ -118,6 +118,8 @@ pub enum Out {
     Uploading,
     Overview,
     Transient,
+    ImportUploads,
+    NotOpened,
     Damaged,
     Unknown,
 }
@@ -151,6 +153,16 @@ impl Out {
             Out::Uploading => ("CAN logs still being uploaded", "not whole yet: the CAN Bridge sends them again"),
             Out::Overview => ("the connections overview's counters", "made again as the server runs"),
             Out::Transient => ("temporary files", "work under way, of no use elsewhere"),
+            Out::ImportUploads => (
+                "the TeslaMate backups and other files uploaded to import",
+                "they can hold TeslaMate's own Tesla tokens: the imported history is carried (and the import's job and \
+                 report); upload the backup again to import it again",
+            ),
+            Out::NotOpened => (
+                "files in one of the server's own formats this export can't open",
+                "carried, they would be the old server's ciphertext, unreadable on the new one: their paths are listed \
+                 in `not_opened`",
+            ),
             Out::Damaged => {
                 ("files that don't open (damaged)", "they can't be read: their paths are listed in `damaged`")
             }
@@ -182,6 +194,7 @@ pub fn rule(path: &str) -> Rule {
         ["db", ..] => Rule::Keep,
         ["web", "overview.sealed"] => Rule::Leave(Out::Overview),
         ["web", "imports", _, "spool"] => Rule::Leave(Out::Transient),
+        ["web", "imports", _, f] if f.starts_with("backup") => Rule::Leave(Out::ImportUploads),
         ["web", "prefs" | "packs" | "imports", ..] => Rule::Keep,
         ["tesla", "accounts", f] if f.ends_with(".json") => Rule::Strip(Strip::Tesla),
         ["teslafi", "accounts", f] if f.ends_with(".json") => Rule::Strip(Strip::TeslaFi),
@@ -218,6 +231,23 @@ pub fn strip(which: Strip, path: &str, plain: &[u8]) -> Result<(Vec<u8>, Strippe
         serde_json::from_slice(plain).map_err(|e| Error::Malformed(format!("{path} does not read: {e}")))?;
     let mut fields = Vec::new();
     let label = v.pointer("/account/label").and_then(Value::as_str).unwrap_or("").to_string();
+    // the cars' VIN tags: keyed with this server's own key, of no use elsewhere (made again on the new server)
+    if matches!(which, Strip::Tesla | Strip::TeslaFi)
+        && let Some(Value::Array(cars)) = v.pointer_mut("/account/cars")
+    {
+        let mut any = false;
+        for c in cars {
+            if let Some(t) = c.get_mut("vin_tag")
+                && !t.is_null()
+            {
+                *t = Value::Null;
+                any = true;
+            }
+        }
+        if any {
+            fields.push("account.cars[].vin_tag".into());
+        }
+    }
     let what = match which {
         Strip::Tesla => {
             set_if(&mut v, "/tokens/refresh", json!(""), &mut fields, "tokens.refresh");
@@ -303,7 +333,18 @@ pub struct LogicalOut<'a> {
     settings: Option<Value>,
     kv: Option<vault::SealWriter<BufWriter<File>>>,
     kv_len: u64,
+    /// Key/value entries of VIN tags left out.
+    vin_tags: u64,
 }
+
+/// A key/value key that holds VIN tags (`car/<id>/vin_tags`).
+pub fn is_vin_tags(key: &str) -> bool {
+    key.ends_with("/vin_tags")
+}
+
+/// What the manifest's `stripped` says of the VIN tags.
+pub const VIN_TAGS_NOTE: &str =
+    "VIN tags are re-made on the new server (keyed with the old server's own key, they match nothing there)";
 
 fn piece(out: &mut (impl Write + ?Sized), b: &[u8]) -> io::Result<u64> {
     let n = u32::try_from(b.len()).map_err(|_| io::Error::other("a piece too long"))?;
@@ -320,6 +361,11 @@ impl LogicalOut<'_> {
 
     /// One entry of the database's key/value store.
     pub fn kv(&mut self, ns: &str, key: &str, value: &[u8]) -> Result<(), Error> {
+        // the VIN tags imports brought: keyed with this server's own key, made again on the new server
+        if is_vin_tags(key) {
+            self.vin_tags += 1;
+            return Ok(());
+        }
         if self.kv.is_none() {
             let label = format!("{SNAPSHOTS}/{}/{LOGICAL}/kv.sealed", self.hid);
             let f = create_private(&self.dir.join(LOGICAL).join("kv.sealed"))?;
@@ -399,8 +445,9 @@ fn readme(app: &str, made_ms: u64) -> String {
          who has the file can read all of that.\n\
          \n\
          It holds no password, token or key: account passwords and two-step secrets, sign-in sessions, the Tesla,\n\
-         TeslaFi and TeslaMate tokens and passwords, the MQTT password, the CAN Bridge upload tokens and the server's\n\
-         own keys were left out (manifest.json, `left_out` and `stripped`, says what and why).\n\
+         TeslaFi and TeslaMate tokens and passwords, the MQTT password, the CAN Bridge upload tokens, the files\n\
+         uploaded to import (a TeslaMate backup holds TeslaMate's own Tesla tokens) and the server's own keys were\n\
+         left out (manifest.json, `left_out` and `stripped`, says what and why).\n\
          \n\
          To use it: install Sentry Mate on a new server, open its first page and choose \"Restore from an export\n\
          file\". It asks for no recovery key; you make the admin account there. The other accounts come across with\n\
@@ -816,6 +863,14 @@ impl PlainSnapshot {
     }
 }
 
+/// Whether a file the server keeps as it is starts like one of its own sealed or packed formats (`SM` and two to four
+/// capitals: `SMENC`, `SMPRT`, `SMKPK`, `SMDB`...): carried as it is, it would be the old server's ciphertext.
+fn server_format(p: &Path) -> bool {
+    let mut head = [0u8; 6];
+    let n = File::open(p).and_then(|mut f| crate::export::read_up_to(&mut f, &mut head)).unwrap_or(0);
+    n >= 4 && head.starts_with(b"SM") && head[2..4].iter().all(u8::is_ascii_uppercase)
+}
+
 fn e_path(_e: &Error, src: &Src) -> String {
     match src {
         Src::Snap(p) | Src::Own(p) => p.clone(),
@@ -835,8 +890,15 @@ fn make(
     counts: (u64, u64),
     logical: &dyn Logical,
 ) -> Result<(PlainPlan, Skips), Error> {
-    let mut lo =
-        LogicalOut { dir: dir.to_path_buf(), hid: hid.to_string(), vault, settings: None, kv: None, kv_len: 0 };
+    let mut lo = LogicalOut {
+        dir: dir.to_path_buf(),
+        hid: hid.to_string(),
+        vault,
+        settings: None,
+        kv: None,
+        kv_len: 0,
+        vin_tags: 0,
+    };
     let mut failed = None;
     let c = collect(data, dir, hid, vault, gate, wait, watch, counts, true, &mut || {
         if let Err(e) = logical.write(&mut lo) {
@@ -868,6 +930,7 @@ fn make(
     let mut left_out: BTreeMap<Out, u64> = BTreeMap::new();
     let mut unknown: Vec<String> = Vec::new();
     let mut damaged: Vec<String> = Vec::new();
+    let mut not_opened: Vec<String> = Vec::new();
     let (mut files, mut bytes, mut members, mut size) = (0u64, 0u64, 0u64, 0u64);
     let mut add = |m: &Member, mw: &mut vault::SealWriter<BufWriter<File>>| -> Result<(), Error> {
         let line = serde_json::to_string(m).map_err(|e| Error::Malformed(e.to_string()))?;
@@ -905,6 +968,14 @@ fn make(
                 *left_out.entry(out).or_default() += 1;
                 if out == Out::Unknown && unknown.len() < 100 {
                     unknown.push(e.path.clone());
+                }
+                watch.step(1, e.len);
+                continue;
+            }
+            Rule::Keep if e.kind == Kind::Plain && server_format(&dir.join(FILES).join(&e.path)) => {
+                *left_out.entry(Out::NotOpened).or_default() += 1;
+                if not_opened.len() < 100 {
+                    not_opened.push(e.path.clone());
                 }
                 watch.step(1, e.len);
                 continue;
@@ -979,6 +1050,14 @@ fn make(
         add_again.push("the CAN Bridge upload tokens: make new ones in Settings, Cars, and put them in the app with the new server's certificate SHA-256".into());
     }
     add_again.dedup();
+    let tags_in_files = stripped.iter().any(|s| s.fields.iter().any(|f| f.ends_with("vin_tag")));
+    if lo.vin_tags > 0 || tags_in_files {
+        stripped.push(Stripped {
+            path: KV.into(),
+            fields: vec!["*/vin_tags".into(), "account.cars[].vin_tag".into()],
+            what: VIN_TAGS_NOTE.into(),
+        });
+    }
     let readme = readme(app, c.made_ms);
     let lo_json: Vec<Value> = left_out
         .iter()
@@ -1003,6 +1082,7 @@ fn make(
         "stripped": stripped,
         "unknown": unknown,
         "damaged": damaged,
+        "not_opened": not_opened,
         "add_again": add_again,
         "layout": layout(),
         "private": "This file holds the cars' history and places, unencrypted: keep it private.",

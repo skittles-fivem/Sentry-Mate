@@ -97,6 +97,8 @@ PLAIN_LEFT_OUT = [
     {"what": "TeslaFi token", "files": 1, "why": "The token reads the car's data from TeslaFi."},
     {"what": "MQTT password", "files": 1, "why": "It opens the broker the live figures go through."},
     {"what": "CAN Bridge upload tokens", "files": 3, "why": "Whoever holds one can send logs to this server."},
+    {"what": "the TeslaMate backups and other files uploaded to import", "files": 2,
+     "why": "they can hold TeslaMate's own Tesla tokens: the imported history is carried; upload the backup again to import it again"},
     {"what": "Accounts' passwords and two-step secrets", "files": 1, "why": "Hashes and secrets of every account are left out."},
     {"what": "The key file and the recovery key", "files": 2, "why": "They open the sealed data of this server."},
 ]

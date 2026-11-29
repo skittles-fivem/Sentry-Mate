@@ -639,6 +639,31 @@ impl<F: Feed, S: Sink> Poller<F, S> {
             }
             return Some(v);
         }
+        // a car whose tag was left behind (a plain export restored here): it takes this server's tag, its match kept
+        if let Some(i) = crate::store::untagged_for(&self.account.cars, vin) {
+            let v = self.account.cars[i].vehicle.clone();
+            let n = name.map(str::to_string);
+            let r = self.store.update(&self.id, None, None, |a| {
+                if let Some(x) = a.cars.iter_mut().find(|x| x.vehicle == v) {
+                    x.vin_tag = Some(tag.clone());
+                    if n.is_some() {
+                        x.display_name.clone_from(&n);
+                    }
+                }
+            });
+            match r {
+                Ok((a, ())) => {
+                    tracing::info!(account = %self.id, vehicle = %v, "a TeslaFi car took this server's VIN tag");
+                    self.account = a;
+                    self.generation = self.store.generation();
+                    return Some(v);
+                }
+                Err(e) => {
+                    tracing::warn!(account = %self.id, error = %e, "the TeslaFi account could not be saved");
+                    return None;
+                }
+            }
+        }
         let car = car_of(&self.store, vin, name.map(str::to_string), next_vehicle(&self.account.cars));
         let v = car.vehicle.clone();
         match self.store.update(&self.id, None, None, |a| a.cars.push(car)) {

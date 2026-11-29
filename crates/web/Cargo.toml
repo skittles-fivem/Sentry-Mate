@@ -61,6 +61,8 @@ hex = "0.4"
 sha2 = "0.10"
 
 [dev-dependencies]
+# a time zone for the TeslaFi poller in the plain export test
+chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
 synth = { path = "../synth" }
 # made-up TeslaFi files (the import crate's test generator)
 chrono = { version = "0.4", default-features = false, features = ["std"] }
