@@ -39,6 +39,10 @@ pub const FIELDS: &[&str] = &[
     "fan_level",
     "climate",
     "heading_deg",
+    "full_pack_kwh",
+    "bms_state",
+    "bms_hv_state",
+    "ptc_kw",
 ];
 
 /// A field's value in a sample. The fields the samples do not hold yet (`usable_soc_pct`, the set points,
@@ -66,6 +70,10 @@ fn get(s: &Sample, f: &str) -> Option<f64> {
         "accuracy_m" => s.gps_accuracy_m,
         "lv_v" => s.lv_voltage_v,
         "charge_power_kw" => s.charge_power_kw,
+        "full_pack_kwh" => s.extra.full_pack_kwh,
+        "bms_state" => s.extra.bms_state.map(f64::from),
+        "bms_hv_state" => s.extra.bms_hv_state.map(f64::from),
+        "ptc_kw" => s.extra.ptc_kw,
         _ => None,
     }
 }
