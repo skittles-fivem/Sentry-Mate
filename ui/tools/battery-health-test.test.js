@@ -51,6 +51,7 @@ test('instrument: the battery health test card', { skip: !playwright && 'Playwri
       const card = await page.locator('#health-test').innerText();
       assert.match(card, /CAN Bridge unpowered: no CAN data since \d{1,2}:\d{2}/);
       assert.match(card, /Discharging/);
+      assert.match(await page.locator('#health-test .ht-tl-note').innerText(), /stop where the CAN Bridge lost power/);
       const load = await page.locator('#health-test .ht-now-side .metric', { hasText: 'Pack load' }).innerText();
       assert.doesNotMatch(load, /\d\s*kW/, load);
       assert.deepEqual(errors, []);
@@ -62,6 +63,10 @@ test('instrument: the battery health test card', { skip: !playwright && 'Playwri
     const [newest, older] = c2.health_tests;
     {
       const { page, errors } = await open(context, server.origin, '/cars/c2/battery');
+      // no CAN gap in this test: a plain footnote, nothing about the CAN Bridge losing power
+      const tlNote = await page.locator('#health-test .ht-tl-note').innerText();
+      assert.match(tlNote, /come from CAN/);
+      assert.doesNotMatch(tlNote, /lost power|CAN Bridge/);
       const input = page.locator('#health-test input[name="service_health_pct"]');
       await input.fill('188');
       await page.locator('#health-test form button[type="submit"]').click();
