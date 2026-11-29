@@ -357,6 +357,7 @@ impl SampleBuilder {
         let num = |f: Field| self.best(f, end_us).map(|(v, _)| v);
         let flag = |f: Field| num(f).map(|v| v >= 0.5);
         let config = |f: Field| self.best_cand(f, end_us).map(|(v, _, i)| self.table.cands[i].label(v));
+        let code = |f: Field| num(f).filter(|v| (0.0..=255.0).contains(v) && v.fract() == 0.0).map(|v| v as u8);
         let word = |f: Field, words: &[&str]| num(f).and_then(|c| words.get(c as usize)).map(|w| w.to_string());
 
         let hvac = num(Field::Hvac);
@@ -415,6 +416,16 @@ impl SampleBuilder {
             energy_at_destination_kwh: num(Field::EnergyAtDest),
             navigating: flag(Field::Navigating),
             update_installing: flag(Field::Ota),
+            // (0x352 comes in pages: held as the energy checks are)
+            full_pack_kwh: self.series("BMS_nominalFullPackEnergy", end_us, PACK_HOLD_MS),
+            bms_state: code(Field::BmsState),
+            bms_hv_state: code(Field::BmsHvState),
+            bms_charge_status: code(Field::ChargeStatus),
+            keep_warm: flag(Field::KeepWarm),
+            ptc_kw: match (num(Field::PtcLeft), num(Field::PtcRight), num(Field::PtcVolts)) {
+                (Some(l), Some(r), Some(v)) => Some((l + r) * v / 1000.0),
+                _ => None,
+            },
         }
     }
 
@@ -771,6 +782,29 @@ mod tests {
             b.value(at(t), "BMS_nominalFullPackEnergy", 78.0);
             b.value(at(t), "BMS_energyBuffer", 3.0);
         }
+    }
+
+    #[test]
+    fn the_values_the_battery_health_test_is_told_by_are_kept_in_the_sample() {
+        let mut b = SampleBuilder::new(dbc::Profile::Tesla3Y, SampleParams::default());
+        b.value(at(0.1), "DI_gear", 1.0); // (the first second is cut)
+        b.value(at(1.1), "BMS_nominalFullPackEnergy", 78.2);
+        b.value(at(1.1), "BMS_state", 8.0);
+        b.value(at(1.1), "BMS_hvState", 6.0);
+        b.value(at(1.1), "BMS_uiChargeStatus", 4.0);
+        b.value(at(1.1), "BMS_keepWarmRequest", 1.0);
+        b.value(at(1.1), "PTC_leftCurrentHV", 6.0);
+        b.value(at(1.1), "PTC_rightCurrentHV", 4.0);
+        b.value(at(1.1), "PTC_voltageHV", 400.0);
+        b.value(at(2.1), "BMS_state", 9.0); // BMS_SNA: not available
+        let (s, _) = b.finish();
+        let x = &s[0].extra;
+        assert_eq!(x.full_pack_kwh, Some(78.2));
+        assert_eq!((x.bms_state, x.bms_hv_state, x.bms_charge_status), (Some(8), Some(6), Some(4)));
+        assert_eq!(x.charge_status.as_deref(), Some("complete"));
+        assert_eq!(x.keep_warm, Some(true));
+        assert_eq!(x.ptc_kw, Some(4.0));
+        assert_eq!(s.get(1).and_then(|y| y.extra.bms_state), None, "SNA clears it");
     }
 
     fn socs(s: &[Sample]) -> Vec<(Option<f64>, Option<SocBasis>)> {

@@ -1930,7 +1930,13 @@ fn overlay(
         tire_recommended_rear_bar,
         energy_at_destination_kwh,
         navigating,
-        update_installing
+        update_installing,
+        full_pack_kwh,
+        bms_state,
+        bms_hv_state,
+        bms_charge_status,
+        keep_warm,
+        ptc_kw
     );
 }
 
