@@ -70,7 +70,8 @@
 .tire-val { font-family: var(--font-display); font-size: 1.3125rem; white-space: nowrap; font-weight: 500; --LH: round(calc(1.1 * 1em), 2px); }
 .tire-val .unit { font-family: var(--font); font-size: max(0.75rem, var(--fs-floor)); color: var(--text-2); margin-left: round(0.1875rem, var(--e)); }
 .tire.is-low .tire-val { color: var(--warm-ink); }
-.tire-val .q-why, .temp-val .q-why { white-space: nowrap; }
+.tire-val .q-why { white-space: nowrap; }
+.temp-val .q-why { white-space: normal; }
 .tire-val .q.is-missing { display: inline-flex; flex-direction: column; align-items: inherit; gap: round(0.125rem, var(--e)); }
 .tire--r .tire-val .q.is-missing { align-items: flex-end; }
 .tire-val .q.is-missing > .q-why { margin-left: 0; }
