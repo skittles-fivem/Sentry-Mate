@@ -67,7 +67,30 @@ fn set_charging(s: &mut Sample, c: u8) -> bool {
     true
 }
 
-static SAMPLE_COLUMNS: [Col<Sample>; 30] = [
+fn set_some(slot: &mut Option<u8>, c: u8) -> bool {
+    *slot = Some(c);
+    true
+}
+
+fn flag_of(c: u8) -> Option<bool> {
+    match c {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+fn set_keep_warm(s: &mut Sample, c: u8) -> bool {
+    s.extra.keep_warm = flag_of(c);
+    s.extra.keep_warm.is_some()
+}
+
+fn set_plugged_in(s: &mut Sample, c: u8) -> bool {
+    s.extra.plugged_in = flag_of(c);
+    s.extra.plugged_in.is_some()
+}
+
+static SAMPLE_COLUMNS: [Col<Sample>; 37] = [
     f64_col!(1, "lat", Sample, lat),
     f64_col!(2, "lon", Sample, lon),
     f64_col!(3, "gps_accuracy_m", Sample, gps_accuracy_m),
@@ -104,6 +127,30 @@ static SAMPLE_COLUMNS: [Col<Sample>; 30] = [
     f64_col!(28, "tpms_fr_bar", Sample, tpms_bar[1]),
     f64_col!(29, "tpms_rl_bar", Sample, tpms_bar[2]),
     f64_col!(30, "tpms_rr_bar", Sample, tpms_bar[3]),
+    // the values the battery health test is told by (the only values of a sample's `extra` that are kept; points
+    // stored before have none of these columns and read without them)
+    f64_col!(31, "full_pack_kwh", Sample, extra.full_pack_kwh),
+    Col::U8 {
+        tag: 32,
+        name: "bms_state",
+        get: |s: &Sample| s.extra.bms_state,
+        set: |s, c| set_some(&mut s.extra.bms_state, c),
+    },
+    Col::U8 {
+        tag: 33,
+        name: "bms_hv_state",
+        get: |s: &Sample| s.extra.bms_hv_state,
+        set: |s, c| set_some(&mut s.extra.bms_hv_state, c),
+    },
+    Col::U8 {
+        tag: 34,
+        name: "bms_charge_status",
+        get: |s: &Sample| s.extra.bms_charge_status,
+        set: |s, c| set_some(&mut s.extra.bms_charge_status, c),
+    },
+    Col::U8 { tag: 35, name: "keep_warm", get: |s: &Sample| s.extra.keep_warm.map(u8::from), set: set_keep_warm },
+    f64_col!(36, "ptc_kw", Sample, extra.ptc_kw),
+    Col::U8 { tag: 37, name: "plugged_in", get: |s: &Sample| s.extra.plugged_in.map(u8::from), set: set_plugged_in },
 ];
 
 impl Point for Sample {
@@ -150,7 +197,16 @@ mod tests {
     #[test]
     fn every_sample_field_round_trips() {
         let full = |t: u64| Sample {
-            extra: Default::default(),
+            extra: model::SampleExtra {
+                full_pack_kwh: Some(1.0 / 3.0 + 70.0),
+                bms_state: Some(8),
+                bms_hv_state: Some(4),
+                bms_charge_status: Some(4),
+                keep_warm: Some(true),
+                ptc_kw: Some(2.5),
+                plugged_in: Some(true),
+                ..Default::default()
+            },
             t_ms: t,
             lat: Some(10.123_456),
             lon: Some(-20.5),
@@ -185,6 +241,9 @@ mod tests {
         pts[2].gear = Some(Gear::D);
         pts[2].charging = Some(false);
         pts[2].charge_kind = Some(ChargeKind::Ac);
+        pts[2].extra.keep_warm = Some(false);
+        pts[2].extra.plugged_in = None;
+        pts[2].extra.bms_state = None;
         pts[3].gear = Some(Gear::N);
         pts[3].lat = Some(f64::MIN_POSITIVE);
         let back: Vec<Sample> = decode(&encode(&pts)).unwrap();
