@@ -127,6 +127,7 @@ export function mountScrub(target, ctx, opts = {}) {
   function sizeStage() {
     stage.style.setProperty('--scrub-n', String(Math.round(totalRem() * 1000) / 1000));
     root.dataset.lanes = String(lanes.length);
+    root.dataset.laneTypes = lanes.map((l) => l.type).join(',');
   }
   function layout() {
     const rem = (n) => rpx(n * 16);
@@ -485,6 +486,13 @@ export function mountScrub(target, ctx, opts = {}) {
   }
   function ingest(res) {
     store.clear();
+    // a lane taken for a line whose data is bands (a named signal the page did not know): drawn as bands
+    let retyped = false;
+    for (const l of lanes) {
+      const d = res[l.id];
+      if (d && l.type !== 'bands' && Array.isArray(d.changes) && !d.t_ms) { l.type = 'bands'; l.kind = null; retyped = true; }
+    }
+    if (retyped) { sizeStage(); layout(); }
     for (const l of lanes) {
       const d = res[l.id];
       if (!d) continue;
