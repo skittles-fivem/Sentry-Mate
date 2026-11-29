@@ -107,9 +107,6 @@ const ROUTES = {
   help: ['/help'],
 };
 
-// Pages of the pack that docs/parity/coverage-matrix.json does not name (yet): { id: { name, route } }
-const EXTRA_PAGES = { 'signals-chart': { name: 'Signals over time', route: '/cars/{car}/signals-chart' } };
-
 // Frame screens: not pages of the matrix. Each gets its own dev server in the state it needs, requires
 // no items, and expects 401 and 404 from /api (signed out, nothing set up yet).
 const FRAME_SCREENS = {
@@ -379,7 +376,6 @@ function loadMatrix(file) {
   for (const [id, page] of itemPage) { if (!byPage.has(page)) byPage.set(page, []); byPage.get(page).push(id); }
   // pages the pack has that the plan (docs/parity) does not list yet: checked all the same, with no items to cover
   const pages = { ...m.pages };
-  for (const [id, p] of Object.entries(EXTRA_PAGES)) if (!pages[id]) pages[id] = p;
   return { file, pages, itemPage, byPage };
 }
 
