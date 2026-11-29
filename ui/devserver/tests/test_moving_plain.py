@@ -80,8 +80,8 @@ class PlainExport(OwnServer):
         self.assertEqual((e["state"], e["checksum"]["state"]), ("ready", "working"))
         self.assertIsNone(e["progress"])
         names = [x["what"] for x in e["left_out"]]
-        self.assertIn("MQTT password", names)
-        self.assertIn("CAN Bridge upload tokens", names)
+        self.assertIn("the MQTT password", names)
+        self.assertIn("the CAN Bridge upload tokens", names)
         for x in e["left_out"]:
             self.assertEqual(set(x), {"what", "files", "why"})
         self.assertEqual(e["add_again"], PLAIN_ADD_AGAIN)
