@@ -47,6 +47,8 @@ def _all_strings(obj, out):
 
 
 class Contract(ServerCase):
+    server_args = {"health_test": "ongoing"}  # c1 has a battery health test going on, c2 one that ran through
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -57,6 +59,7 @@ class Contract(ServerCase):
             "drive": c.get("/api/v1/cars/c1/drives?limit=3")["items"][1]["id"],
             "charge": c.get("/api/v1/cars/c1/charges?limit=3")["items"][1]["id"],
             "update": c.get("/api/v1/cars/c1/updates")["items"][0]["id"],
+            "test": c.get("/api/v1/cars/c1/battery")["current_test"]["id"],
             "place": "p1", "session": "s-older-1", "account": "a2", "token": "t12", "key": "cbk_5b2e9f13",
             "trip": "tr1", "rule": "r1", "import": "im1", "hold": "h1", "index": "0", "tesla_account": "ta1", "sign_in": "si0",
             "teslafi_account": "fa1", "pack": "instrument", "z": "13", "x": "1310", "y": "3166", "stat": "battery",
@@ -280,6 +283,7 @@ class Contract(ServerCase):
              lambda: (None, {"mode": "total", "amount": 5.5, "currency": "USD"}, None)),
             ("DELETE", "/api/v1/cars/{car}/charges/{charge}/cost", lambda: (None, None, None)),
             ("PATCH", "/api/v1/cars/{car}/updates/{update}", lambda: (None, {"version": "2026.2.6"}, None)),
+            ("PUT", "/api/v1/cars/{car}/battery/health-tests/{test}", lambda: (None, {"service_health_pct": 91.5}, None)),
             ("PATCH", "/api/v1/cars/{car}/firmware/history/{row}", lambda: (None, {"version": "2026.2.6"}, None)),
             ("POST", "/api/v1/places/preview", lambda: (None, {"name": "Downtown LA", "lat": 34.0522, "lon": -118.2437,
                                                               "radius_m": 150}, None)),
