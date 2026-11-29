@@ -21,6 +21,7 @@ export const ROUTES = Object.freeze([
   ['fleet', '/'],
   ['car', '/cars/:car'],
   ['timeline', '/cars/:car/timeline'],
+  ['signals-chart', '/cars/:car/signals-chart'],
   ['drives', '/cars/:car/drives'],
   ['drive', '/cars/:car/drives/:drive'],
   ['trip', '/cars/:car/trip'],
@@ -95,7 +96,7 @@ export const PAGE_IDS = Object.freeze([...new Set(ROUTES.map((r) => r.page))]);
 /** Pages that show a period, and the detail pages under them; links to them carry the chosen one. */
 export const PERIOD_PAGES = Object.freeze(['car', 'timeline', 'drives', 'drive', 'trip', 'logbook', 'charges', 'charge', 'battery', 'efficiency', 'statistics', 'travel', 'software', 'health']);
 /** Pages tied to one car: switching car keeps the page. Detail pages go back to their list. */
-export const CAR_PAGES = Object.freeze(['car', 'timeline', 'drives', 'trip', 'logbook', 'charges', 'battery', 'efficiency', 'statistics', 'software', 'settings-cars', 'health']);
+export const CAR_PAGES = Object.freeze(['car', 'timeline', 'drives', 'trip', 'logbook', 'charges', 'battery', 'efficiency', 'statistics', 'software', 'settings-cars', 'health', 'signals-chart']);
 /**
  * Pages with a period of their own, not the tab's: the car overview (live values first, the period below). It
  * opens on its default unless its address names a period (a deep link, or one picked there on this visit);

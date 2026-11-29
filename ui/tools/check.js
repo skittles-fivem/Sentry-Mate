@@ -84,6 +84,7 @@ const ROUTES = {
   fleet: ['/'],
   car: ['/cars/{car}'],
   timeline: ['/cars/{car}/timeline'],
+  'signals-chart': ['/cars/{car}/signals-chart'],
   drives: ['/cars/{car}/drives'],
   drive: ['/cars/{car}/drives/{drive}'],
   trip: ['/cars/{car}/trip'],
@@ -105,6 +106,9 @@ const ROUTES = {
   health: ['/cars/{car}/health', '/system'],
   help: ['/help'],
 };
+
+// Pages of the pack that docs/parity/coverage-matrix.json does not name (yet): { id: { name, route } }
+const EXTRA_PAGES = { 'signals-chart': { name: 'Signals over time', route: '/cars/{car}/signals-chart' } };
 
 // Frame screens: not pages of the matrix. Each gets its own dev server in the state it needs, requires
 // no items, and expects 401 and 404 from /api (signed out, nothing set up yet).
@@ -373,7 +377,10 @@ function loadMatrix(file) {
   for (const it of m.items) if (it && typeof it.id === 'string') itemPage.set(it.id, String(it.page));
   const byPage = new Map();
   for (const [id, page] of itemPage) { if (!byPage.has(page)) byPage.set(page, []); byPage.get(page).push(id); }
-  return { file, pages: m.pages, itemPage, byPage };
+  // pages the pack has that the plan (docs/parity) does not list yet: checked all the same, with no items to cover
+  const pages = { ...m.pages };
+  for (const [id, p] of Object.entries(EXTRA_PAGES)) if (!pages[id]) pages[id] = p;
+  return { file, pages, itemPage, byPage };
 }
 
 // Routes of a page the built-in table does not know, from the matrix text ("/a  and  /b", "/x?from=&to=").
