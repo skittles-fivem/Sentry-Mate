@@ -56,11 +56,15 @@ export function healthTestCard(ctx, bat) {
   const isLive = (t) => t.outcome === 'ongoing' && liveFlag?.value && String(liveFlag.value.start_ms) === t.id;
 
   /* ---------- the test shown */
+  const tlNote = h('p', { class: 'note ht-tl-note' });
   function paint() {
     const t = selected;
     const ongoing = t.outcome === 'ongoing';
     const f = isLive(t) ? liveFlag : null;
     const silent = t.can_silent_since_ms ?? (f?.value?.can_silent_since_ms ?? null);
+    replace(tlNote, 'Drag to move, scroll or pinch to zoom.' + (silent != null
+      ? ' Pack power, battery temperature and full pack energy come from CAN, so they stop where the CAN Bridge lost power; the battery % goes on from the Tesla API.'
+      : ' Pack power, battery temperature and full pack energy come from CAN; the battery % comes from the Tesla API.'));
     const phase = t.phase;
     const soc = ongoing ? (f?.value?.soc_pct ?? t.soc_end_pct) : t.soc_end_pct;
     const socAt = ongoing ? (f?.at_ms ?? t.last_ms) : (t.end_ms ?? t.last_ms);
@@ -199,7 +203,7 @@ export function healthTestCard(ctx, bat) {
     paint();
     paintHistory();
     replace(timeline, h('h3', { class: 'life-h' }, icon('timeline', 'ico--sm'), 'Timeline of the test'), scrubBox,
-      h('p', { class: 'note ht-tl-note' }, 'Drag to move, scroll or pinch to zoom. Pack power, battery temperature and full pack energy come from CAN, so they stop where the CAN Bridge lost power; the battery % goes on from the Tesla API.'));
+      tlNote);
     scrub = mountScrub(scrubBox, ctx, {
       tz, bounds, view: viewOf(selected), lanes, maxSpanMs: 6 * 86400000,
       label: `${car.name}: battery health test`,
