@@ -12,6 +12,7 @@
 use crate::records::{self, CarMeta, DAY_MS};
 use crate::{Engine, Result, lock};
 use model::{CarId, HealthTest, Input, Sample, Stream};
+use std::collections::BTreeMap;
 use timeline::health_test::{BLIP_LEAD_MS, Detector, Rules, might_start};
 
 /// A stored test touches a window when its last second is this close to it or inside it (ms): a test goes on across
@@ -98,7 +99,14 @@ impl Engine {
         all.extend(found);
         all.sort_by_key(|x| x.start_ms);
         if all != stored {
+            // what the owner read for a test whose start was worked out again (a late log with its blip, a rebuild)
+            // goes to the test that took its place
+            let mut service = records::health_service(db, car)?;
+            let moved = carry_service(&stored, &all, &mut service);
             records::put_health_tests(db, car, &all)?;
+            if moved {
+                records::put_health_service(db, car, &service)?;
+            }
         }
         Ok(())
     }
@@ -132,6 +140,37 @@ fn feed_window(
         t = next;
     }
     Ok(t.max(to))
+}
+
+/// A test's time: from its start to its last second (or its end).
+fn span(t: &HealthTest) -> (u64, u64) {
+    (t.start_ms, t.last_ms.max(t.end_ms.unwrap_or(0)).max(t.start_ms))
+}
+
+/// Moves the Service mode % of each of the `old` tests that is no longer there (its id is not among the `new`
+/// tests') to the new test that overlaps it and has none, the nearest start first. Returns whether anything moved.
+fn carry_service(old: &[HealthTest], new: &[HealthTest], service: &mut BTreeMap<u64, f64>) -> bool {
+    let mut moved = false;
+    let mut dropped: Vec<&HealthTest> =
+        old.iter().filter(|o| service.contains_key(&o.id) && !new.iter().any(|n| n.id == o.id)).collect();
+    dropped.sort_by_key(|o| o.start_ms);
+    for o in dropped {
+        let (a, b) = span(o);
+        let target = new
+            .iter()
+            .filter(|n| !service.contains_key(&n.id))
+            .filter(|n| {
+                let (x, y) = span(n);
+                x <= b && y >= a
+            })
+            .min_by_key(|n| n.start_ms.abs_diff(o.start_ms));
+        if let (Some(n), Some(v)) = (target, service.get(&o.id).copied()) {
+            service.remove(&o.id);
+            service.insert(n.id, v);
+            moved = true;
+        }
+    }
+    moved
 }
 
 #[cfg(test)]
@@ -198,5 +237,55 @@ mod tests {
         .unwrap();
         assert_eq!(hi, T0 + 2 * DAY_MS);
         assert_eq!(reads.last().unwrap().1, T0 + 2 * DAY_MS);
+    }
+
+    fn test(id: u64, start: u64, last: u64) -> HealthTest {
+        HealthTest {
+            id,
+            car: 1,
+            start_ms: start,
+            discharge_end_ms: None,
+            charge_start_ms: None,
+            end_ms: None,
+            last_ms: last,
+            phase: model::HealthPhase::Discharge,
+            outcome: model::HealthOutcome::Ongoing,
+            abort_reason: None,
+            soc_start: None,
+            soc_floor: None,
+            soc_end: None,
+            nfp_before_kwh: None,
+            nfp_after_kwh: None,
+            discharged_kwh: None,
+            charged_kwh: None,
+            peak_load_kw: None,
+            mean_load_kw: None,
+            odometer_km: None,
+            load_kw: None,
+            can_silent_since_ms: None,
+            detected_by: model::HealthDetected::Pattern,
+        }
+    }
+
+    #[test]
+    fn the_service_percentage_follows_a_test_whose_start_was_worked_out_again() {
+        // the start moved 15 minutes back (a late log with the blip); another test far away is untouched
+        let old = vec![test(10, 10 * H, 40 * H), test(20, 100 * H, 130 * H)];
+        let new = vec![test(11, 10 * H - 900_000, 40 * H), test(20, 100 * H, 130 * H)];
+        let mut service = BTreeMap::from([(10, 91.5), (20, 88.0)]);
+        assert!(carry_service(&old, &new, &mut service));
+        assert_eq!(service, BTreeMap::from([(11, 91.5), (20, 88.0)]));
+        // nothing dropped, nothing moves
+        assert!(!carry_service(&new, &new, &mut service));
+        // a test that has its own value is not given another's; the nearest start without one is
+        let old = vec![test(1, 10 * H, 30 * H)];
+        let new = vec![test(2, 5 * H, 12 * H), test(3, 9 * H, 14 * H), test(4, 20 * H, 40 * H)];
+        let mut service = BTreeMap::from([(1, 90.0), (3, 80.0)]);
+        assert!(carry_service(&old, &new, &mut service));
+        assert_eq!(service, BTreeMap::from([(2, 90.0), (3, 80.0)]));
+        // nothing overlapping: the value stays where it is
+        let mut service = BTreeMap::from([(1, 90.0)]);
+        assert!(!carry_service(&old, &[test(5, 100 * H, 110 * H)], &mut service));
+        assert_eq!(service, BTreeMap::from([(1, 90.0)]));
     }
 }
