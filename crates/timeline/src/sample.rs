@@ -422,6 +422,8 @@ impl SampleBuilder {
             bms_hv_state: code(Field::BmsHvState),
             bms_charge_status: code(Field::ChargeStatus),
             keep_warm: flag(Field::KeepWarm),
+            battery_heating_active: flag(Field::HeatingActive),
+            waste_heat_type: code(Field::WasteHeat),
             ptc_kw: match (num(Field::PtcLeft), num(Field::PtcRight), num(Field::PtcVolts)) {
                 (Some(l), Some(r), Some(v)) => Some((l + r) * v / 1000.0),
                 _ => None,
