@@ -100,9 +100,11 @@ pub(crate) enum Field {
     PtcLeft,
     PtcRight,
     PtcVolts,
+    HeatingActive,
+    WasteHeat,
 }
 
-pub(crate) const FIELDS: usize = Field::PtcVolts as usize + 1;
+pub(crate) const FIELDS: usize = Field::WasteHeat as usize + 1;
 
 /// How a signal's value is read.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -336,6 +338,9 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     (F::PtcLeft, "PTC_leftCurrentHV", Number(Q::Current, 0.0, 100.0)),
     (F::PtcRight, "PTC_rightCurrentHV", Number(Q::Current, 0.0, 100.0)),
     (F::PtcVolts, "PTC_voltageHV", Number(Q::Voltage, 0.0, 600.0)),
+    // 0x2E1 (multiplexed) and 0x241: the battery is being heated, and the waste heat asked for
+    (F::HeatingActive, "VCFRONT_isActiveHeatingBattery", Flag),
+    (F::WasteHeat, "VCFRONT_wasteHeatRequestType", Number(Q::Plain, 0.0, 2.0)),
 ];
 
 /// The position signals that go together, best first: (latitude, longitude, accuracy) of one message.

@@ -85,12 +85,17 @@ fn set_keep_warm(s: &mut Sample, c: u8) -> bool {
     s.extra.keep_warm.is_some()
 }
 
+fn set_heating(s: &mut Sample, c: u8) -> bool {
+    s.extra.battery_heating_active = flag_of(c);
+    s.extra.battery_heating_active.is_some()
+}
+
 fn set_plugged_in(s: &mut Sample, c: u8) -> bool {
     s.extra.plugged_in = flag_of(c);
     s.extra.plugged_in.is_some()
 }
 
-static SAMPLE_COLUMNS: [Col<Sample>; 37] = [
+static SAMPLE_COLUMNS: [Col<Sample>; 40] = [
     f64_col!(1, "lat", Sample, lat),
     f64_col!(2, "lon", Sample, lon),
     f64_col!(3, "gps_accuracy_m", Sample, gps_accuracy_m),
@@ -151,6 +156,19 @@ static SAMPLE_COLUMNS: [Col<Sample>; 37] = [
     Col::U8 { tag: 35, name: "keep_warm", get: |s: &Sample| s.extra.keep_warm.map(u8::from), set: set_keep_warm },
     f64_col!(36, "ptc_kw", Sample, extra.ptc_kw),
     Col::U8 { tag: 37, name: "plugged_in", get: |s: &Sample| s.extra.plugged_in.map(u8::from), set: set_plugged_in },
+    f64_col!(38, "charge_limit_pct", Sample, extra.charge_limit_pct),
+    Col::U8 {
+        tag: 39,
+        name: "battery_heating_active",
+        get: |s: &Sample| s.extra.battery_heating_active.map(u8::from),
+        set: set_heating,
+    },
+    Col::U8 {
+        tag: 40,
+        name: "waste_heat_type",
+        get: |s: &Sample| s.extra.waste_heat_type,
+        set: |s, c| set_some(&mut s.extra.waste_heat_type, c),
+    },
 ];
 
 impl Point for Sample {
@@ -205,6 +223,9 @@ mod tests {
                 keep_warm: Some(true),
                 ptc_kw: Some(2.5),
                 plugged_in: Some(true),
+                charge_limit_pct: Some(90.0),
+                battery_heating_active: Some(true),
+                waste_heat_type: Some(2),
                 ..Default::default()
             },
             t_ms: t,
