@@ -25,7 +25,7 @@ SERIES_FIELDS = (
     "soc_pct", "usable_soc_pct", "soc_bms_pct", "range_km", "ideal_range_km", "energy_remaining_kwh",
     "speed_kph", "power_kw", "odometer_km", "outside_c", "cabin_c", "battery_c", "setpoint_left_c",
     "setpoint_right_c", "elevation_m", "tyre_fl_kpa", "tyre_fr_kpa", "tyre_rl_kpa", "tyre_rr_kpa",
-    "lat", "lon", "accuracy_m", "heading_deg", "lv_v", "battery_heat_kw", "climate", "fan_level",
+    "lat", "lon", "accuracy_m", "heading_deg", "lv_v", "battery_heat_kw", "climate", "fan_level", "charge_power_kw",
 )
 CURVE_FIELDS = (
     "power_kw", "volts_v", "amps_a", "soc_pct", "usable_soc_pct", "battery_c", "range_km", "outside_c",
@@ -740,6 +740,7 @@ class Charge(Seg):
         legacy = car.profile == "tesla-sx-legacy"
         vals.update({
             "speed_kph": 0.0, "power_kw": round(-c["power_kw"] + c["heater_kw"] if c["heater_kw"] else -c["power_kw"], 2),
+            "charge_power_kw": round(c["power_kw"], 2),
             "odometer_km": _odo(self), "outside_c": c["outside_c"],
             "cabin_c": None if legacy else round(self.outside + 3, 1),
             "battery_c": c["battery_c"], "setpoint_left_c": None, "setpoint_right_c": None,
