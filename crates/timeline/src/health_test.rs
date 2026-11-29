@@ -304,7 +304,9 @@ impl Active {
 
     /// A second of the discharge.
     fn take_discharge(&mut self, p: Pt) {
-        if let Some(e) = self.prev.as_ref().and_then(|a| out_between(a, &p)) {
+        // (energy that went into the pack across a gap was not a discharge: the car was charged while not heard)
+        let across_gap = |a: &Pt| p.t.saturating_sub(a.t) > GAP_MS;
+        if let Some(e) = self.prev.as_ref().and_then(|a| out_between(a, &p).filter(|e| *e >= 0.0 || !across_gap(a))) {
             self.dis_kwh += e;
             self.dis_known = true;
         }
@@ -580,11 +582,8 @@ impl Detector {
             return self.charge(a, s, p, gap);
         }
         // the discharge. Charged to full while the car was not heard: the charge is over
-        if gap
-            && a.last_soc.is_some_and(|x| x >= DONE_SOC)
-            && s.charging != Some(true)
-            && soc_of(s).is_some_and(|x| x >= DONE_SOC)
-        {
+        // (the battery % before the gap is the discharge's, so it is the one after it that says it was charged)
+        if gap && s.charging != Some(true) && soc_of(s).is_some_and(|x| x >= DONE_SOC) {
             a.take_charge(p);
             return self.done(a, s, t);
         }
@@ -1035,5 +1034,48 @@ mod tests {
         }
         assert_eq!(d.tests(), once);
         assert_eq!(once[0].outcome, HealthOutcome::Done);
+    }
+
+    #[test]
+    fn a_charge_that_finishes_while_the_can_is_silent_is_done_with_no_negative_discharge() {
+        let mut s = Scene::new(60.0);
+        s.complete(20, 0.05, false);
+        s.plug_in();
+        s.complete(1, 0.2, false);
+        s.drain_to(40.0, 6.3);
+        let before = s.out.len();
+        s.t += 10 * 3_600_000; // the bridge not heard; the car drained on, charged, and stopped at full
+        s.energy = 100.0 * 0.75;
+        s.nfp = NFP - 1.1;
+        s.complete(30, 0.1, false);
+        let tests = find(5, &s.out, rules());
+        assert_eq!(tests.len(), 1, "{tests:?}");
+        let t = &tests[0];
+        assert_eq!(
+            (t.phase, t.outcome, t.abort_reason.clone()),
+            (HealthPhase::Done, HealthOutcome::Done, None),
+            "{t:?}"
+        );
+        assert_eq!(t.nfp_after_kwh, Some(NFP - 1.1));
+        assert!(t.end_ms.unwrap() >= s.out[before].t_ms);
+        // only what was drained before the gap (20 points of 0.75 kWh), never the gap's gain taken off it
+        let out = t.discharged_kwh.unwrap();
+        assert!((out - 15.0).abs() < 1.5, "{out}");
+        assert!(t.charged_kwh.is_none_or(|c| c > 0.0 && c < 80.0), "{:?}", t.charged_kwh);
+    }
+
+    #[test]
+    fn energy_into_the_pack_across_a_gap_is_not_taken_off_the_discharge() {
+        let mut s = Scene::new(60.0);
+        s.complete(20, 0.05, false);
+        s.drain_to(40.0, 6.3);
+        s.t += 2 * 3_600_000;
+        s.energy = 80.0 * 0.75; // charged in the gap, not to full, and the load again
+        for _ in 0..30 {
+            s.can(6.3, STATUS_COMPLETE, true, true, 2);
+        }
+        let t = &find(5, &s.out, rules())[0];
+        let out = t.discharged_kwh.unwrap();
+        assert!(out > 14.0 && out < 20.0, "{out}");
     }
 }
