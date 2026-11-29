@@ -371,6 +371,56 @@ fn windows_worked_one_after_the_other_find_the_test_a_whole_pass_finds() {
     assert_eq!(parts[0]["nfp_after_kwh"], whole[0]["nfp_after_kwh"]);
 }
 
+/// A blip (the charge status CHARGING for a few seconds), two quiet minutes, then the load of a test.
+fn blip_then_load() -> (Scene, u64) {
+    let mut s = Scene::new(T0, 60.0);
+    s.minutes(20, 0.05, false);
+    let blip = s.t;
+    for _ in 0..3 {
+        s.push(-9.0, true);
+    }
+    s.minutes(2, 0.05, false);
+    s.drain_to(40.0, 6.0);
+    s.minutes(10, 6.0, false);
+    (s, blip)
+}
+
+#[test]
+fn a_window_cut_between_the_blip_and_the_pattern_gives_the_id_of_a_whole_pass() {
+    let k = kit();
+    let (s, blip) = blip_then_load();
+    let (from, to) = put(&k, &s);
+    k.engine.refresh_health_tests(k.car, from, to).unwrap();
+    let whole = json(query::battery::battery(&k.engine, k.car).unwrap())["health_tests"].clone();
+    assert_eq!(whole[0]["start_ms"], blip, "{whole}");
+    let k = kit();
+    let (s, _) = blip_then_load();
+    let (from, to) = put(&k, &s);
+    let cut = blip + 90_000; // after the blip, before the load
+    k.engine.refresh_health_tests(k.car, from, cut).unwrap();
+    k.engine.refresh_health_tests(k.car, cut, to).unwrap();
+    let parts = json(query::battery::battery(&k.engine, k.car).unwrap())["health_tests"].clone();
+    assert_eq!(parts.as_array().unwrap().len(), 1, "{parts}");
+    assert_eq!(parts[0]["start_ms"], whole[0]["start_ms"]);
+    assert_eq!(parts[0]["id"], whole[0]["id"]);
+}
+
+#[test]
+fn a_drain_that_began_at_the_charge_limit_is_no_test_across_a_window_boundary() {
+    let k = kit();
+    let mut s = Scene::new(T0, 90.0);
+    s.minutes(20, 0.05, false);
+    s.drain_to(60.0, 6.0);
+    s.minutes(10, 6.0, false);
+    let (from, to) = put(&k, &s);
+    let cut = s.out.iter().find(|x| x.soc.is_some_and(|v| v <= 75.0)).unwrap().t_ms;
+    assert!(cut > from && cut < to);
+    k.engine.refresh_health_tests(k.car, from, cut).unwrap();
+    k.engine.refresh_health_tests(k.car, cut, to).unwrap();
+    let b = json(query::battery::battery(&k.engine, k.car).unwrap());
+    assert!(b["health_tests"].as_array().unwrap().is_empty(), "{b}");
+}
+
 #[test]
 fn a_test_is_dropped_when_the_data_it_rests_on_is_replaced_by_data_without_it() {
     let k = kit();
