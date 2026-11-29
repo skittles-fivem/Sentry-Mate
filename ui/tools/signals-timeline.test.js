@@ -270,3 +270,34 @@ test('Signals over time on a phone: a pinch zooms, a sideways drag pans, a verti
     await server.stop();
   }
 });
+
+test('Signals over time: a named signal missing from the latest rows still draws bands, and Try again keeps them', { skip: !playwright && 'Playwright is not installed', timeout: 120000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer();
+  try {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    let failLatest = true;
+    await page.route(/\/signals\/latest/, (route) => (failLatest ? route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":{"code":"internal","message":"down"}}' }) : route.continue()));
+    const start = NOW - 36 * 3600000, end = NOW - 12 * 3600000;
+    await page.goto(`${server.origin}/cars/c1/signals-chart?series=bms_state&start=${start}&end=${end}`);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'signals-chart', null, { timeout: 30000 });
+    // the lane was taken for a line; its data is bands, so it is drawn as bands
+    await page.waitForFunction(() => document.querySelector('.scrub')?.dataset.laneTypes === 'bands', null, { timeout: 15000 });
+    assert.equal(await page.locator('.scrub-msg-text').count() ? await page.locator('.scrub-msg-text').first().isVisible() : false, false, 'no error on the chart');
+    // Try again after the list failed: the lane is made from the row, as bands
+    failLatest = false;
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await page.waitForSelector('.sc-row[data-signal="bms_state"].is-on', { timeout: 15000 });
+    await page.waitForTimeout(500);
+    assert.equal(await page.locator('.scrub').getAttribute('data-lane-types'), 'bands');
+    assert.equal(await page.locator('.scrub-chip .scrub-swatch--bands').count(), 1, 'the chip shows bands');
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});
