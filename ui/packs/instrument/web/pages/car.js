@@ -27,6 +27,7 @@ import { srcMark, srcText, inputsLine } from '../core/source.js';
 import { dataNote } from '../shared/teslafi-data.js';
 import { vehicleInfoPanel } from './vehicle-info.js';
 import { batteryRange, batteryHigh, coldSpell, snowVariant, COLD, COLD_BUCKET_MS, COLD_LOOKBACK_MS } from './battery-temp.js';
+import { bannerWords } from './health-test-words.js';
 
 export const id = 'car';
 export const css = true;
@@ -192,6 +193,7 @@ export async function mount(ctx) {
   const head = h('div');
   const inputsSlot = h('div', { class: 'now-inputs' });
   const banner = h('div');
+  const htBanner = h('div'); // while the car runs Tesla's Service mode battery health test
   const gaugeSlot = h('section', { class: 'panel gauge-panel', 'aria-label': 'Battery and range' });
   const mapEl = h('div', { class: 'map', role: 'img', 'aria-label': `Map: where ${car.name} is` });
   const placeCard = h('div', { class: 'glass-card place-card' });
@@ -203,7 +205,7 @@ export async function mount(ctx) {
   const rowMore = h('div', { class: 'now-row now-row--3' });
   const windowSlot = h('div', { class: 'car-window' });
 
-  replace(root, head, inputsSlot, banner,
+  replace(root, head, inputsSlot, banner, htBanner,
     h('div', { class: 'now-hero' }, gaugeSlot, mapPanel, todaySlot),
     h('div', { class: 'now-panels' }, rowLive, rowMore),
     windowSlot, vehicleInfoPanel(ctx));
@@ -273,6 +275,14 @@ export async function mount(ctx) {
       `The newest values are from ${n.at_ms ? formatDateTime(n.at_ms, tz) : 'a while ago'} (${n.at_ms ? ago(n.at_ms) : '—'}). `,
       midDrive ? 'The drive is shown up to there and is finished when later logs arrive. ' : '',
       'Values below are from then; one recorded earlier still shows its own age.')));
+  }
+
+  // Tesla's Service mode battery health test: the car drains its pack on purpose while parked, so the draw is not a fault
+  function paintHealthTest() {
+    const w = bannerWords(now.flags?.battery_health_test, tz);
+    redraw(htBanner, h('div', { class: 'stale-banner ht-banner', role: 'status', hidden: !w },
+      icon('battery'),
+      w ? h('p', null, h('b', null, `${w.lead} `), `${w.text} `, h('a', { class: 'link', href: `${ctx.link('battery')}#health-test` }, 'See the test on Battery')) : null));
   }
 
   /* ---------- the gauge panel */
@@ -936,7 +946,7 @@ export async function mount(ctx) {
     [now, settings] = await Promise.all([nowP, settingsP]);
   } catch (e) { ctx.fail(e); return; }
   if (!ctx.alive()) return;
-  paintHead(); paintInputs(); paintBanner(); paintGauge(); paintPlace(); paintLive();
+  paintHead(); paintInputs(); paintBanner(); paintHealthTest(); paintGauge(); paintPlace(); paintLive();
   ctx.setTitle('Overview');
   const todayP = paintToday();
   await Promise.all([windowP, todayP]);
@@ -959,7 +969,7 @@ export async function mount(ctx) {
     if (plugKey() !== before && !(scheduleHint && scheduleFor === now.location?.place?.id)) learnSchedule();
     if (pend) return;
     // (while the page scrolls the panels wait for it to rest: drawn all at once they took tens of ms of a frame)
-    pend = setTimeout(() => afterScroll(() => { pend = 0; if (!ctx.alive()) return; paintHead(); paintInputs(); paintBanner(); paintGauge(); paintPlace(); paintLive(); placeMarker(); learnCold(); }), 2000);
+    pend = setTimeout(() => afterScroll(() => { pend = 0; if (!ctx.alive()) return; paintHead(); paintInputs(); paintBanner(); paintHealthTest(); paintGauge(); paintPlace(); paintLive(); placeMarker(); learnCold(); }), 2000);
   });
   let rowsT = 0;
   ctx.events('rows', (ev) => {
