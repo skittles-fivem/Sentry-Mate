@@ -147,11 +147,29 @@ def _named_runs(h, name, a, b, now):
                 out.append((x, cut, 2))
                 if y > cut:
                     out.append((cut, y, 3))
+            elif getattr(s, "ht", None) is not None:  # a battery health test: the heaters drain a car that says "complete"
+                out.append((x, y, s.ht_codes[0] if name == "bms_state" else 4))
             elif name == "bms_state":
                 out.append((x, y, 1 if st == "driving" else 0))
             else:  # charge_status
                 out.append((x, y, 4 if st != "driving" and prev == "charge" else 0))
         prev = s.kind
+    # a battery health test whose CAN Bridge lost its power: no frame of the battery controller from there on
+    for t in getattr(h.car, "health_tests", []) if name in ("bms_state", "charge_status") else []:
+        if t.silent_from is None:
+            continue
+        s0, e0 = t.silent_from, t.end if t.end is not None else b
+        cut = []
+        for x, y, v in out:
+            if y <= s0 or x >= e0:
+                cut.append((x, y, v))
+                continue
+            if x < s0:
+                cut.append((x, s0, v))
+            cut.append((max(x, s0), min(y, e0), None))
+            if y > e0:
+                cut.append((e0, y, v))
+        out = cut
     out.sort(key=lambda r: r[0])
     return out
 
