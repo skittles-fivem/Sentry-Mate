@@ -736,6 +736,7 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
                 "battery_preconditioning": can(x.preconditioning_battery, "preconditioning_battery")
                     .or_else(|| m.and_then(|m| v(m.preconditioning, api_at))),
                 "keep_warm": can(x.keep_warm, "keep_warm"),
+                "battery_health_test": super::health_test::now_flag(e, car)?,
                 "accessory_power": null, "parking_brake": null, "reduced_range": null,
                 "doors": {
                     "fl": can(x.door_fl, "door_fl"), "fr": can(x.door_fr, "door_fr"),

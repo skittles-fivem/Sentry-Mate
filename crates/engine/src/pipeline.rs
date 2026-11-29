@@ -1127,6 +1127,10 @@ impl Engine {
         let t = timeline::build(&input, p);
         part(3, &mut mark);
         self.write_timeline(car, meta, from, to, t)?;
+        // (the battery health tests: a failing one never stops the timeline)
+        if let Err(e) = self.health_tests_after(car, meta, from, to, &fused.samples) {
+            tracing::warn!(car, error = %e, "the battery health tests of a window could not be worked out");
+        }
         self.inner.counters.windows.fetch_add(1, Ordering::Relaxed);
         let took = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.inner.counters.rebuild_ms.fetch_add(took, Ordering::Relaxed);
@@ -1936,7 +1940,9 @@ fn overlay(
         bms_hv_state,
         bms_charge_status,
         keep_warm,
-        ptc_kw
+        ptc_kw,
+        battery_heating_active,
+        waste_heat_type
     );
 }
 
