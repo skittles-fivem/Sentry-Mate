@@ -586,10 +586,61 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
     Ok(out)
 }
 
+/// Takes the time `[start, end)` out of the parked rows: a row wholly inside it is dropped, one that runs into it ends
+/// where it starts, one that runs out of it starts where it ends, and one that spans it is both (the part after it a
+/// row of its own, `parked:{end}`). A row still open ends at `open_end` for the counting.
+fn cut_parked(out: &mut Vec<Row>, start: u64, end: u64, open_end: u64) {
+    let mut after = Vec::new();
+    out.retain_mut(|row| {
+        if row.kind != "parked" {
+            return true;
+        }
+        let row_end = row.end_ms.unwrap_or(open_end);
+        if row_end <= start || row.start_ms >= end {
+            return true;
+        }
+        if row.start_ms >= start && row_end <= end {
+            return false;
+        }
+        let old = row_end - row.start_ms;
+        let trim = |row: &mut Row, from: u64, to: u64| {
+            let new = to.saturating_sub(from);
+            row.duration_ms = new;
+            if let Some(p) = row.parked_ms.as_mut() {
+                let scale = |x: u64| (x as f64 * new as f64 / old.max(1) as f64).round() as u64;
+                *p = ParkedMs {
+                    asleep: scale(p.asleep),
+                    awake: scale(p.awake),
+                    awake_vehicle_bus_only: scale(p.awake_vehicle_bus_only),
+                    unknown: scale(p.unknown),
+                };
+            }
+        };
+        if row.start_ms < start && row_end > end {
+            let mut tail = row.clone();
+            tail.id = format!("parked:{end}");
+            tail.start_ms = end;
+            trim(&mut tail, end, row_end);
+            after.push(tail);
+        }
+        if row.start_ms < start {
+            trim(row, row.start_ms, start);
+            row.end_ms = Some(start);
+        } else {
+            trim(row, end, row_end);
+            row.id = format!("parked:{end}");
+            row.start_ms = end;
+        }
+        true
+    });
+    out.extend(after);
+}
+
 /// The battery health tests among the rows: one `health_test` row each, from its start to its end (to its newest
 /// second while it goes on), with its discharge and charge as segments in its flags. The charge stays a charge, its
 /// flags naming the test; the parked time inside the test is the test's: a parked row wholly inside it is left out,
-/// one that runs into it ends where the test starts, one that runs out of it starts where the test ends.
+/// one that runs into it ends where the test starts, one that runs out of it starts where the test ends, one that
+/// spans it is both.
 fn health_test_rows(e: &Engine, car: CarId, now: u64, out: &mut Vec<Row>) -> QResult<()> {
     use model::{HealthOutcome, HealthTest};
     let tests: Vec<(HealthTest, Option<f64>)> = super::health_test::stored(e, car)?;
@@ -604,37 +655,7 @@ fn health_test_rows(e: &Engine, car: CarId, now: u64, out: &mut Vec<Row>) -> QRe
             segments.push(seg("charge", c, end, t.charged_kwh));
         }
         // the parked time inside the test is the test's
-        out.retain_mut(|row| {
-            if row.kind != "parked" {
-                return true;
-            }
-            let row_end = row.end_ms.unwrap_or(now.max(end));
-            if row_end <= t.start_ms || row.start_ms >= end {
-                return true;
-            }
-            let (from, to) = if row.start_ms < t.start_ms { (row.start_ms, t.start_ms) } else { (end, row_end) };
-            if row.start_ms >= t.start_ms && row_end <= end {
-                return false;
-            }
-            let (old, new) = (row_end - row.start_ms, to.saturating_sub(from));
-            if row.start_ms >= t.start_ms {
-                row.id = format!("parked:{from}");
-                row.start_ms = from;
-            } else {
-                row.end_ms = Some(to);
-            }
-            row.duration_ms = new;
-            if let Some(p) = row.parked_ms.as_mut() {
-                let scale = |x: u64| (x as f64 * new as f64 / old.max(1) as f64).round() as u64;
-                *p = ParkedMs {
-                    asleep: scale(p.asleep),
-                    awake: scale(p.awake),
-                    awake_vehicle_bus_only: scale(p.awake_vehicle_bus_only),
-                    unknown: scale(p.unknown),
-                };
-            }
-            true
-        });
+        cut_parked(out, t.start_ms, end, now.max(end));
         // the charge in it stays a charge, and says it is the test's
         let charge_from = t.charge_start_ms.unwrap_or(t.start_ms);
         for row in out.iter_mut().filter(|row| row.kind == "charge") {
@@ -1350,5 +1371,65 @@ mod tests {
         assert_eq!(parse_kinds(Some(" , ")).unwrap(), KINDS.to_vec());
         assert_eq!(parse_kinds(None).unwrap(), KINDS.to_vec());
         assert_eq!(parse_kinds(Some("drive, walk")).unwrap_err().code(), "bad_input");
+    }
+
+    fn parked(a: u64, b: Option<u64>) -> Row {
+        let hours = (b.unwrap_or(a) - a) / 1000;
+        Row {
+            id: format!("parked:{a}"),
+            kind: "parked",
+            start_ms: a,
+            end_ms: b,
+            start: None,
+            end: None,
+            odometer_km: None,
+            distance_km: None,
+            duration_ms: b.map_or(0, |b| b - a),
+            soc_end_pct: None,
+            soc_delta_pct: None,
+            range_end_km: None,
+            range_delta_km: None,
+            energy_delta_kwh: None,
+            energy_basis: None,
+            outside_avg_c: None,
+            cost: None,
+            reference: None,
+            parked_ms: Some(ParkedMs { asleep: hours * 1000, ..ParkedMs::default() }),
+            awake_reasons: Vec::new(),
+            gap_reason: None,
+            from: crate::query::Sources::family(model::Source::Live),
+            value_sources: Default::default(),
+            flags: None,
+            version: None,
+            version_source: None,
+            detected_by: None,
+            changed_modules: None,
+        }
+    }
+
+    #[test]
+    fn a_test_inside_a_parked_row_leaves_the_time_before_and_after_it() {
+        const H: u64 = 3_600_000;
+        let mut rows = vec![parked(8 * H, Some(20 * H))];
+        cut_parked(&mut rows, 10 * H, 11 * H, 30 * H);
+        rows.sort_by_key(|r| r.start_ms);
+        let got: Vec<(&str, u64, Option<u64>, u64, u64)> = rows
+            .iter()
+            .map(|r| (r.id.as_str(), r.start_ms, r.end_ms, r.duration_ms, r.parked_ms.as_ref().unwrap().asleep))
+            .collect();
+        let (a, b) = (format!("parked:{}", 8 * H), format!("parked:{}", 11 * H));
+        assert_eq!(
+            got,
+            vec![(a.as_str(), 8 * H, Some(10 * H), 2 * H, 2 * H), (b.as_str(), 11 * H, Some(20 * H), 9 * H, 9 * H)]
+        );
+        // one still open keeps its end open in the part after
+        let mut rows = vec![parked(8 * H, None)];
+        cut_parked(&mut rows, 10 * H, 11 * H, 30 * H);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].end_ms, rows[1].start_ms, rows[1].end_ms), (Some(10 * H), 11 * H, None));
+        // wholly inside, and only touching: as before
+        let mut rows = vec![parked(10 * H, Some(11 * H)), parked(2 * H, Some(10 * H)), parked(11 * H, Some(12 * H))];
+        cut_parked(&mut rows, 10 * H, 11 * H, 30 * H);
+        assert_eq!(rows.iter().map(|r| r.start_ms).collect::<Vec<_>>(), vec![2 * H, 11 * H]);
     }
 }
