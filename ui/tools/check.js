@@ -1524,6 +1524,9 @@ function parseArgs(argv) {
   if (o.hover && !o.stable && !o.base && !o.serverArgs.includes('--freeze-clock')) o.serverArgs = ['--freeze-clock', ...o.serverArgs];
   // the pace of live updates goes first, so --server-args can still change it
   if (o.stable && !o.base) o.serverArgs = [...STABLE_PACE[o.stableFast ? 'fast' : 'normal'], ...o.serverArgs];
+  // the plain check and --pixel see the battery health test's card, banner and row (the dev server has none by
+  // default, so the other tools keep c1's usual drives and charges)
+  if (!o.base && !o.stable && !o.hover && !o.selfTest && !o.serverArgs.includes('--health-test')) o.serverArgs = ['--health-test', 'ongoing', ...o.serverArgs];
   o.matrixFile = o.fixtureMatrix ? path.resolve(o.fixtureMatrix) : MATRIX_FILE;
   if (o.base) {
     if (o.selfTest) throw new UsageError('--self-test runs on the dev server; leave out --base');
