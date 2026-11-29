@@ -122,10 +122,10 @@ def parse_args(argv=None) -> Config:
     ap.add_argument("--drives", type=int, default=0,
                     help="give car c1 about this many drives in all (short errands from home added each day; "
                          "0: the usual history, about 1150)")
-    ap.add_argument("--health-test", choices=HEALTH_TEST, default="ongoing",
-                    help="Tesla's Service-mode battery health test: ongoing (the default: car c2 has one that ran "
-                         "through, car c1 one in its discharge with the CAN Bridge unpowered), done (the finished "
-                         "one only) or none")
+    ap.add_argument("--health-test", choices=HEALTH_TEST, default="none",
+                    help="Tesla's Service-mode battery health test: ongoing (car c2 has one that ran through, car c1 "
+                         "one in its discharge with the CAN Bridge unpowered), done (the finished one only) or none "
+                         "(the default; ui/tools/check.js asks for ongoing)")
     a = ap.parse_args(argv)
     if a.cars < 0 or a.cars > 5_000_000:
         ap.error("--cars must be between 0 and 5000000")
