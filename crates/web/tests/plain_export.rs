@@ -22,6 +22,9 @@ const TM_MQTT_PASSWORD: &str = "made-up-teslamate-mqtt-password-7731";
 const TM_DB_PASSWORD: &str = "made-up-teslamate-db-password-4402";
 const BROKER_PASSWORD: &str = "made-up-broker-password-9150";
 const GEOCODE_KEY: &str = "madeupgeocodeapikey5521";
+const TM_BACKUP_ACCESS: &str = "made-up-teslamate-backup-access-token-1186";
+const TM_BACKUP_REFRESH: &str = "made-up-teslamate-backup-refresh-token-2297";
+const VIN: &str = "5YJ3E1EA0PF000321";
 
 fn code_now(s: &TestServer, secret: &[u8]) -> String {
     accounts::totp::code_for_step(secret, accounts::totp::step_at(s.clock_ms.load(Ordering::Relaxed)))
@@ -81,12 +84,46 @@ async fn old_server() -> Old {
                 "tokens": { "refresh": TESLA_REFRESH, "access": TESLA_ACCESS, "access_expires_ms": 9 },
                 "pacing": {} }),
     );
-    w(
-        "teslafi/accounts/fa1.json",
-        json!({ "account": { "id": "fa1", "label": "Old logger", "added_ms": 1, "version": 1, "paused": false,
-                             "cars": [] },
-                "token": { "token": TESLAFI_TOKEN }, "pacing": {} }),
-    );
+    // a TeslaFi account whose car is matched to car 7, tagged with this server's key
+    let fi = teslafi::Store::new(&data, v.clone());
+    let car = teslafi::AccountCar {
+        vehicle: "fv1".into(),
+        vin_prefix: Some(VIN[..11].to_string()),
+        vin_tag: Some(fi.vin_tag(&tesla::FullVin::new(VIN))),
+        model: Some('3'),
+        year: Some(2023),
+        display_name: None,
+        matched: Some(teslafi::Match::Car { car: 7 }),
+    };
+    let a = teslafi::Account {
+        id: String::new(),
+        label: "Old logger".into(),
+        added_ms: 1,
+        version: 0,
+        paused: false,
+        time_zone: Some("UTC".into()),
+        state: teslafi::AccountState::Ok,
+        last_ok_ms: None,
+        last_error: None,
+        cars: vec![car],
+    };
+    assert_eq!(fi.add(a, &tesla::Secret::new(TESLAFI_TOKEN)).unwrap().id, "fa1");
+    // a TeslaMate backup uploaded to import: its tokens table, and the same upload packed (the kept-pack format)
+    std::fs::create_dir_all(data.join("web/imports/im1")).unwrap();
+    v.write_file(&data.join("web/imports/im1/job"), "web/imports/im1/job", br#"{"kind":"teslamate","state":"done"}"#)
+        .unwrap();
+    let mut b = v.records(&data.join("web/imports/im1/backup"), "web/imports/im1/backup").unwrap();
+    b.append(
+        format!(
+            "COPY private.tokens (id, access, refresh) FROM stdin;\n1\t{TM_BACKUP_ACCESS}\t{TM_BACKUP_REFRESH}\n\\.\n"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    drop(b);
+    let mut packed = b"SMKPK\x01".to_vec();
+    packed.extend_from_slice(&v.seal("web/imports/im1/backup.pack", TM_BACKUP_REFRESH.as_bytes()).unwrap());
+    std::fs::write(data.join("web/imports/im1/backup.pack"), packed).unwrap();
     w(
         "teslamate-local/config.json",
         json!({ "config": { "version": 1, "added_ms": 1, "paused": false,
@@ -133,9 +170,17 @@ fn secrets_of(o: &Old) -> Vec<(String, Vec<u8>)> {
         assert!(b.len() >= 8, "{what}: too short to look for");
         out.push((what.to_string(), b.to_vec()));
     };
-    for t in
-        [TESLA_REFRESH, TESLA_ACCESS, TESLAFI_TOKEN, TM_MQTT_PASSWORD, TM_DB_PASSWORD, BROKER_PASSWORD, GEOCODE_KEY]
-    {
+    for t in [
+        TESLA_REFRESH,
+        TESLA_ACCESS,
+        TESLAFI_TOKEN,
+        TM_MQTT_PASSWORD,
+        TM_DB_PASSWORD,
+        BROKER_PASSWORD,
+        GEOCODE_KEY,
+        TM_BACKUP_ACCESS,
+        TM_BACKUP_REFRESH,
+    ] {
         add(t, t.as_bytes());
     }
     add("the admin's password", ADMIN_PASSWORD.as_bytes());
@@ -287,6 +332,14 @@ async fn a_plain_export_holds_no_secret_and_restores_on_a_new_server() {
     assert!(find(&file, b"192.0.2.41"), "the MQTT settings, without the password");
     assert!(find(&file, b"Family") && find(&file, b"Old logger"), "the integrations' settings");
     assert!(find(&file, b"export-made") || find(&file, b"two-step"), "the audit log");
+    // the import's job is carried, its uploads are not; the VIN tags are not
+    assert!(find(&file, b"data/web/imports/im1/job"));
+    assert!(!find(&file, b"data/web/imports/im1/backup"), "the TeslaMate backup upload");
+    let old_tag =
+        teslafi::Store::new(&o.s.dir.path().join("data"), o.s.app.vault.clone()).vin_tag(&tesla::FullVin::new(VIN));
+    assert!(!find(&file, old_tag.as_bytes()), "a VIN tag keyed with the old server's key");
+    let left = e["left_out"].to_string();
+    assert!(left.contains("uploaded to import"), "{left}");
     // the audit says which kind was made
     let audit = o.admin.get("/api/v1/audit?action=export-made").await;
     assert!(audit.text().contains("plain_no_secrets"), "{}", audit.text());
@@ -393,6 +446,22 @@ async fn a_plain_export_holds_no_secret_and_restores_on_a_new_server() {
     )
     .unwrap();
     assert_eq!(tesla["account"]["paused"], json!(true), "{tesla}");
+    // the TeslaFi car: its match kept, its tag left behind; the same VIN's next poll lands on it and tags it again
+    let fi = teslafi::Store::new(&data, v.clone());
+    let a = fi.get("fa1").unwrap();
+    assert_eq!((a.cars.len(), a.cars[0].vin_tag.as_ref()), (1, None), "{:?}", a.cars);
+    assert_eq!(a.cars[0].matched, Some(teslafi::Match::Car { car: 7 }));
+    assert!(a.paused);
+    fi.update("fa1", None, Some(&tesla::Secret::new("made-up-new-teslafi-token")), |a| a.paused = false).unwrap();
+    let sink = Arc::new(Points::default());
+    let mut p =
+        teslafi::Poller::new(fi.clone(), "fa1", OnePoll, sink.clone(), teslafi::Cadence::default(), chrono_tz::Tz::UTC)
+            .unwrap();
+    p.tick(clock()).await;
+    let a = fi.get("fa1").unwrap();
+    assert_eq!(a.cars.len(), 1, "no new car: {:?}", a.cars);
+    assert_eq!(a.cars[0].vin_tag, Some(fi.vin_tag(&tesla::FullVin::new(VIN))));
+    assert_eq!(sink.cars.lock().unwrap().as_slice(), [7], "the poll lands on the restored car");
     let n = web::resources::notices::plain_restore_notice(&data, &v, clock()).unwrap();
     assert_eq!(n.code, "plain_restore_add_again");
     assert!(n.message.contains("TeslaFi"), "{}", n.message);
@@ -412,4 +481,37 @@ fn walk(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     }
     go(dir, dir, &mut out);
     out
+}
+
+/// TeslaFi, answering every read with one poll of [`VIN`].
+struct OnePoll;
+
+impl teslafi::Feed for OnePoll {
+    async fn read(&self, _: &tesla::Secret, _: teslafi::Read) -> Result<teslafi::api::Poll, teslafi::FeedError> {
+        let v = json!({ "data_id": "1", "Date": "2027-01-15 08:00:00", "carState": "Idling", "vin": VIN,
+                        "latitude": "1.5", "longitude": "2.5", "battery_level": "70", "odometer": "1000" });
+        match v {
+            Value::Object(o) => Ok(o),
+            _ => Err(teslafi::FeedError::NotData),
+        }
+    }
+}
+
+/// The cars the poller's points went to.
+#[derive(Default)]
+struct Points {
+    cars: std::sync::Mutex<Vec<u32>>,
+}
+
+impl teslafi::Sink for Points {
+    fn new_car(&self, _: &tesla::NewCar) -> Result<u32, tesla::SinkError> {
+        panic!("no new car is made")
+    }
+    fn points(&self, car: u32, _: &[model::Sample], _: &[tesla::ApiFact]) -> Result<(), tesla::SinkError> {
+        self.cars.lock().unwrap().push(car);
+        Ok(())
+    }
+    fn off_can(&self, _: u32, _: u64, _: &model::OffCan) -> Result<(), tesla::SinkError> {
+        Ok(())
+    }
 }

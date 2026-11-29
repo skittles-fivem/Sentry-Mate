@@ -59,6 +59,10 @@ fn fill_more(s: &Server) {
     w("accounts/account-1.sealed", "accounts/1", br#"{"password":"$argon2id$made-up"}"#);
     w("accounts/cars-1.sealed", "accounts/1/cars", b"[1]");
     w("something-new/x.sealed", "something-new/x.sealed", b"who knows");
+    // a file of a kept folder in one of the server's packed formats, kept as it is (no sealing this export opens)
+    let mut packed = b"SMKPK\x01".to_vec();
+    packed.extend_from_slice(&v.seal("db/odd.kpack", b"made-up-packed-secret").unwrap());
+    std::fs::write(s.data.join("db/odd.kpack"), packed).unwrap();
     std::fs::create_dir_all(s.data.join("audit")).unwrap();
     let mut r = v.records(&s.data.join("audit/2026-11.0001.log"), "audit/2026-11.0001").unwrap();
     r.append(b"{\"action\":\"sign-in\"}\n").unwrap();
@@ -105,6 +109,12 @@ async fn a_plain_export_holds_no_secret_reads_back_from_any_byte_and_restores() 
     let m: serde_json::Value = serde_json::from_str(snap.manifest()).unwrap();
     assert_eq!(m["kind"], "plain_no_secrets");
     assert_eq!(m["unknown"], serde_json::json!(["something-new/x.sealed"]));
+    // never the old key's ciphertext, called opened: left out and named
+    assert_eq!(m["not_opened"], serde_json::json!(["db/odd.kpack"]));
+    assert!(!find(&all, b"data/db/odd.kpack"));
+    // the VIN tags imports brought (keyed with this server's key) are left behind, and the manifest says so
+    assert!(!find(&all, b"car/1/vin_tags"));
+    assert!(m["stripped"].to_string().contains("VIN tags are re-made on the new server"), "{m}");
     assert!(m["add_again"].as_array().unwrap().len() >= 4, "{m}");
     // any tar opens it
     let t = old.dir.path().join("x.tar");
@@ -150,7 +160,7 @@ async fn a_plain_export_holds_no_secret_reads_back_from_any_byte_and_restores() 
         Ok(())
     })
     .unwrap();
-    assert_eq!(seen.len(), 2);
+    assert_eq!(seen.len(), 1, "the VIN tags stay behind: {seen:?}");
     assert_eq!(seen[0], ("drives".into(), "c1/purpose/7".into(), b"work".to_vec()));
     drop(imp);
     let sw = moving::import::switch(&new.data, &new.keys).unwrap();

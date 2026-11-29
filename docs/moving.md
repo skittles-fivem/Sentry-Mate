@@ -113,18 +113,23 @@ TeslaMate or the MQTT broker, or to send logs as a CAN Bridge. Keep it like a ph
 - the Tesla refresh and access tokens, the TeslaFi API token, the local TeslaMate's MQTT and database passwords, the
   MQTT broker's password, and what follows `?` in the addresses typed in Settings (an API key there, say);
 - the CAN Bridge upload tokens (their hashes) and their last contacts;
+- the files uploaded to import (a TeslaMate backup, a TeslaFi export, a CAN export bundle), plain or packed: a
+  TeslaMate backup holds TeslaMate's own Tesla tokens (sealed only with TeslaMate's encryption key, often the example's
+  `secretkey`, and in the clear in backups of TeslaMate before 1.20), which can control the car. The history each
+  import brought is carried, and so are its job and report; upload the backup again to import it again;
+- the cars' VIN tags (keyed with the old server's own key, so a VIN is never stored): they match nothing on the new
+  server, which makes them again (the manifest's `stripped` says "VIN tags are re-made on the new server");
 - CAN logs still being uploaded (the bridge sends them again), the connections overview's counters, temporary files;
-- any file this version does not know (never carried on a guess: it is named in `unknown`), and any file that does not
-  open (named in `damaged`).
+- any file this version does not know (never carried on a guess: it is named in `unknown`), any file of a kept folder
+  that is in one of the server's own sealed or packed formats but not one this export opens (carried, it would be the
+  old server's ciphertext: named in `not_opened`), and any file that does not open (named in `damaged`).
 
 **Kept**: the CAN logs and their sidecars (with the bridge's public signing key in each), the trust records and the
 pinned keys' fingerprints, the whole history database (cars, drives, charges, states, the time series, places,
 fleet), the settings with their secret fields blank, the key/value store (logbook purposes and notes, rules, the
 engine's records), the integrations' settings with their tokens blank (the Tesla and TeslaFi accounts, their cars and
 matches, the local TeslaMate's hosts and user names), the accounts (names, roles, which cars each sees, preferences),
-the UI packs, the imports with their uploads, and the audit log. An import's upload is kept as it was uploaded: a
-TeslaMate backup holds TeslaMate's own sealed tokens, sealed with TeslaMate's encryption key, which Sentry Mate never
-had.
+the UI packs, the imports' jobs and reports (not their uploads, above), and the audit log.
 
 **What is in the file.** Any tar program opens it (`tar -xf`, Windows' `tar.exe`, 7-Zip):
 
@@ -155,8 +160,11 @@ disk in the clear, and each is checked against its checksum. At the end:
 - the new server keeps its **own certificate**: make new upload tokens in **Settings → Cars** and put them in the CAN
   Bridge app with the new server's address and certificate SHA-256.
 
-The keyed tags of the cars' VINs (made with the old server's key, so a VIN is never stored) don't match on the new
-server: a later import of the same car may ask which car it is once.
+The cars' VIN tags were left behind: a Tesla or TeslaFi account given its token again finds its car by the VIN's
+prefix (when one car of the account has that prefix and no tag), keeps its match and tags it with the new server's
+key, so its polls go on in the restored car. A later import of the same car goes to the one car with its VIN prefix
+whose tags don't say it is another car, as for a car no import tagged (and tags it then); with two cars of that
+prefix, the import asks which car it is.
 
 From the command line: none. The file is made and restored from the web pages only (it is meant for the owner without
 a shell, who has lost the recovery key).

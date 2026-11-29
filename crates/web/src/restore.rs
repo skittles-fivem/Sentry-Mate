@@ -811,8 +811,14 @@ fn put_in(
                 }
             }
         }
-        moving::plain_import::read_kv(vault, logical, |ns, k, v| db.kv().put(ns, k, v).map_err(|x| x.to_string()))
-            .map_err(|x| e("the key/value store")(&x))?;
+        // the VIN tags (keyed with the old server's key) are left behind: made again here
+        moving::plain_import::read_kv(vault, logical, |ns, k, v| {
+            if moving::plain::is_vin_tags(k) {
+                return Ok(());
+            }
+            db.kv().put(ns, k, v).map_err(|x| x.to_string())
+        })
+        .map_err(|x| e("the key/value store")(&x))?;
     }
     // the accounts: the first admin, the others with "password needed"
     accounts::restore_without_secrets(&staged.join("accounts"), vault.clone(), admin_name, admin_phc, now)
@@ -831,6 +837,14 @@ fn put_in(
             let mut v: Value = serde_json::from_slice(&b).map_err(|x| e(&rel)(&x))?;
             if let Some(p) = v.pointer_mut(ptr) {
                 *p = json!(true);
+            }
+            // the cars' VIN tags were keyed with the old server's key: each car takes this server's at its next poll
+            if let Some(Value::Array(cars)) = v.pointer_mut("/account/cars") {
+                for c in cars {
+                    if let Some(t) = c.get_mut("vin_tag") {
+                        *t = Value::Null;
+                    }
+                }
             }
             let out = serde_json::to_vec(&v).map_err(|x| e(&rel)(&x))?;
             vault.write_file(&f.path(), &label, &out).map_err(|x| e(&rel)(&x))?;
