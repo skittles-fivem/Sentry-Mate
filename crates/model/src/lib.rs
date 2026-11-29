@@ -857,6 +857,12 @@ pub struct SampleExtra {
     /// The power of the pack's PTC heaters, kW (left and right current times the heater voltage).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ptc_kw: Option<f64>,
+    /// The car is actively heating the battery (`VCFRONT_isActiveHeatingBattery`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub battery_heating_active: Option<bool>,
+    /// What the thermal system asks of the waste heat (`VCFRONT_wasteHeatRequestType`: 0 none, 1 partial, 2 full).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waste_heat_type: Option<u8>,
 }
 
 /// The AC phases in use from the phase count the Tesla API gives (`charger_phases`, which TeslaFi and TeslaMate pass

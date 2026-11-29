@@ -77,5 +77,15 @@ pub struct HealthTest {
     pub charged_kwh: Option<f64>,
     pub peak_load_kw: Option<f64>,
     pub mean_load_kw: Option<f64>,
+    /// The odometer at its newest second, km (the car stands still through a test).
+    #[serde(default)]
+    pub odometer_km: Option<f64>,
+    /// What the pack gave at the newest second, kW (positive out of it).
+    #[serde(default)]
+    pub load_kw: Option<f64>,
+    /// While the car's CAN data is not current (the bridge lost power: the car cuts accessory power at a low charge,
+    /// and the Tesla API or TeslaMate carry the test on): the time of the last CAN second, else null.
+    #[serde(default)]
+    pub can_silent_since_ms: Option<u64>,
     pub detected_by: HealthDetected,
 }
