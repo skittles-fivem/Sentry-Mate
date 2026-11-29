@@ -171,7 +171,7 @@ def car_refs(car_id, has_live, has_import, has_teslafi=False):
 def value_ref(car_id, field=None):
     """The input a car's newest value of `field` came from: SMO, except what only the Tesla API sends on the cars
     that have it (the charge limit, the software version)."""
-    if car_id in ("c1", "c2") and field in ("limit_pct", "version", "user_present", "keep_climate"):
+    if car_id in ("c1", "c2") and field in ("limit_pct", "version", "user_present", "keep_climate", "battery_health_test"):
         return ref("tesla_api")
     return ref("smo")
 

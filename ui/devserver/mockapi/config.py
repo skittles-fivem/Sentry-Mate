@@ -24,6 +24,7 @@ RELEASE_CHECK = ("off", "newer", "up_to_date", "error", "never", "checking")
 # --teslamate-trouble: the local TeslaMate starts in this trouble, with its admins' notice (resources/teslamate.py)
 # --full-rebuild: the full rebuild the server starts with (resources/fullrebuild.py)
 FULL_REBUILD = ("none", "running", "failed", "offered", "planned", "paused")
+HEALTH_TEST = ("none", "done", "ongoing")
 GPS_FIT = ("none", "disagree", "running", "done", "history")
 TESLAMATE_TROUBLE = ("none", "connection_refused", "auth_failed", "pin_mismatch", "quiet", "catchup_failed")
 
@@ -57,6 +58,7 @@ class Config:
     teslamate_trouble: str = "none"
     full_rebuild: str = "none"
     drives: int = 0
+    health_test: str = "none"
 
 
 def parse_args(argv=None) -> Config:
@@ -120,6 +122,10 @@ def parse_args(argv=None) -> Config:
     ap.add_argument("--drives", type=int, default=0,
                     help="give car c1 about this many drives in all (short errands from home added each day; "
                          "0: the usual history, about 1150)")
+    ap.add_argument("--health-test", choices=HEALTH_TEST, default="ongoing",
+                    help="Tesla's Service-mode battery health test: ongoing (the default: car c2 has one that ran "
+                         "through, car c1 one in its discharge with the CAN Bridge unpowered), done (the finished "
+                         "one only) or none")
     a = ap.parse_args(argv)
     if a.cars < 0 or a.cars > 5_000_000:
         ap.error("--cars must be between 0 and 5000000")
@@ -148,7 +154,7 @@ def parse_args(argv=None) -> Config:
                   gps_fit=a.gps_fit, verbose=a.verbose,
                   own_certificate=a.own_certificate, map_tiles=a.map_tiles,
                   release_check=a.release_check, teslamate_trouble=a.teslamate_trouble,
-                  full_rebuild=a.full_rebuild, drives=a.drives)
+                  full_rebuild=a.full_rebuild, drives=a.drives, health_test=a.health_test)
 
 
 class Clock:

@@ -16,9 +16,10 @@ import datetime as dt
 import math
 
 from .. import derive
+from .. import healthtests as HT
 from .. import series as S
 from ..conventions import page
-from ..errors import bad_input
+from ..errors import bad_input, invalid, not_found
 from ..live import now_object
 from ..placing import place_obj
 from ..util import DAY, HOUR, h01, local_date, local_midnights, local_ms, median, percentile, r
@@ -158,7 +159,7 @@ def get_battery(req):
                 "band": {"low_pct": 20, "high_pct": 80, "charge_limit_pct": None},
                 "chemistry": {"value": None, "source": None, "confidence": None, "evidence": None},
                 "brick_spread_v": None,
-                "lifetime": None, "notes": ["no_history"], "pack": _pack(req)}
+                "lifetime": None, "health_tests": [], "current_test": None, "notes": ["no_history"], "pack": _pack(req)}
     car = h.car
     n = now_object(req.app, req.car, req.now)
     at = n.get("at_ms") or req.now
@@ -196,6 +197,7 @@ def get_battery(req):
     if pack["replaced_ms"] is not None:
         notes.append("pack_replaced")
     legacy = car.profile == "tesla-sx-legacy"
+    tests, current = HT.battery_part(req.app, req.car, at)
     return {
         "car": req.car, "time_zone": req.tz(), "as_of_ms": at,
         "capacity": {
@@ -214,6 +216,7 @@ def get_battery(req):
         "chemistry": chem,
         "brick_spread_v": None if legacy else r(0.008 + 0.01 * h01("brick", car.id, at // DAY), 3),
         "lifetime": lifetime(req, h),
+        "health_tests": tests, "current_test": current,
         "notes": notes,
         "pack": pack,
     }
@@ -247,6 +250,8 @@ def get_capacity(req):
                          "full_pack_kwh": r(usable + car.buffer_kwh, 2), "usable_kwh": r(usable, 2),
                          "usable_basis": "rated_range", "energy_added_kwh": added, "stored_kwh": r(stored, 3),
                          **SRC.of_seg(c), "method": "charge", "charge": c.id})
+        rows += [q for q in HT.capacity_rows(req.app, req.car, req.now) if a <= q["t_ms"] < end]
+        rows.sort(key=lambda q: q["t_ms"])
     else:
         lo = max(a, h.first_ms)
         d0 = local_date(lo, tz)
@@ -629,8 +634,34 @@ def get_temperatures(req):
     return out
 
 
+def put_health_test(req):
+    """PUT .../battery/health-tests/{test}: the percentage the owner read in the Service mode."""
+    test = next((t for t in HT.tests(req.app, req.car, req.now) if t.id == req.params["test"]), None)
+    if test is None:
+        raise not_found("no_such_health_test", "There is no such battery health test.")
+    body = req.json()
+    if set(body) != {"service_health_pct"}:
+        raise bad_input({k: "Unknown field." for k in body if k != "service_health_pct"}
+                        or {"service_health_pct": "Send { service_health_pct } (a number or null)."})
+    v = body["service_health_pct"]
+    if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or v != v):
+        raise bad_input({"service_health_pct": "Must be a number, or null to take it off."})
+    if v is not None and not 0 <= v <= 100:
+        raise invalid({"service_health_pct": "Must be a percentage between 0 and 100."})
+    with req.store.lock:
+        mine = req.store.health_service.setdefault(req.car, {})
+        if v is None:
+            mine.pop(test.id, None)
+        else:
+            mine[test.id] = round(float(v), 1)
+    req.store.record(req.account, "car-settings-changed", f"car:{req.car}",
+                     "Changed the battery health test's Service mode percentage.")
+    return HT.view(req.store, req.car, test, req.now)
+
+
 def register(router):
     router.add("/api/v1/cars/{car}/battery", GET=get_battery)
+    router.add("/api/v1/cars/{car}/battery/health-tests/{test}", PUT=put_health_test, admin=("PUT",))
     router.add("/api/v1/cars/{car}/battery/capacity", GET=get_capacity)
     router.add("/api/v1/cars/{car}/battery-level", GET=get_battery_level)
     router.add("/api/v1/cars/{car}/projected-range", GET=get_projected_range)

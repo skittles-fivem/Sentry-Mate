@@ -112,6 +112,7 @@ class Store:
             self._seed_accounts(now)
         self.car_over = {}  # car id -> {name, time_zone (the owner's; None: automatic), config: {key: value}, version}
         self.car_settings = {}
+        self.health_service = {}  # car id -> {health test id: the % read in the Service mode}
         self.tokens = {}  # car id -> [token rows]
         self.new_car_tokens = []  # upload tokens for a car that has not uploaded yet
         self.keys = []

@@ -8,9 +8,10 @@ from ..live import delay_s
 from ..placing import drive_pids, eff_pid, piece_pid, place_obj
 from ..rows import in_progress, timeline_row
 from ..util import DAY, r
+from .. import healthtests as HT
 from .. import sources as S
 
-KINDS = ("drive", "charge", "parked", "gap", "update")
+KINDS = ("drive", "charge", "parked", "gap", "update", "health_test")
 ACT_STATE = {"driving": ("online", ("vehicle", "chassis")), "charging": ("online", ("vehicle", "chassis")),
              "online": ("online", ("vehicle", "chassis")), "updating": ("online", ("vehicle", "chassis")),
              "online_vehicle_bus_only": ("online", ("vehicle",)), "asleep": ("asleep", ()),
@@ -19,7 +20,8 @@ ACT_STATE = {"driving": ("online", ("vehicle", "chassis")), "charging": ("online
 
 # The words a page shows for the codes, so that q finds a row by what it reads (docs/ui-api.md, Decisions).
 KIND_TEXT = {"drive": "drive driving", "charge": "charge charging", "parked": "parked",
-             "gap": "gap in the data no data missing", "update": "software update"}
+             "gap": "gap in the data no data missing", "update": "software update",
+             "health_test": "battery health test service mode"}
 GAP_TEXT = {"no_log": "no log arrived for this time", "not_recorded": "not recorded recording was paused",
             "failed_check": "a log failed its check", "unreadable": "a log could not be read",
             "other_vin": "a log names another car", "dropped_frames": "frames were dropped"}
@@ -58,6 +60,24 @@ def _pids(app, s, now):
     return (piece_pid(app, s),)
 
 
+class _Test:
+    """A battery health test among the pieces of the timeline (it pages with them)."""
+    kind = "health_test"
+
+    def __init__(self, test):
+        self.test = test
+        self.start = test.start
+
+
+def _row(app, h, s, now):
+    if s.kind == "health_test":
+        return HT.timeline_row(app, h, s.test, now)
+    row = timeline_row(app, h, s, now)
+    if s.kind == "charge" and getattr(s, "ht", None) is not None and row.get("flags") is not None:
+        row["flags"] = dict(row["flags"], health_test=s.ht.id)  # the charge of a battery health test says so
+    return row
+
+
 def get_timeline(req):
     a, b = req.period()
     kinds = req.list_param("kinds", KINDS)
@@ -71,19 +91,23 @@ def get_timeline(req):
         segs = [s for s in h.segs_between(a, b, req.now) if a <= s.start < b]
         if kinds:
             segs = [s for s in segs if s.kind in kinds]
+        # the parked time inside a battery health test is the test's
+        segs = [s for s in segs if s.kind != "parked" or getattr(s, "ht", None) is None]
         # overlaps: show the chosen side's drives and charges
         segs = [s for s in segs if s.kind not in ("drive", "charge") or h.shown(s)]
+        if not kinds or "health_test" in kinds:
+            segs += [_Test(t) for t in HT.tests(req.app, req.car, req.now) if a <= t.start < b]
         extra = [s for s in h.shadow if a <= s.start < min(b, req.now + 1) and h.shown(s)
                  and (not kinds or s.kind in kinds)]
         # cheap filters before building rows
         if place:
-            segs = [s for s in segs + extra if place in _pids(req.app, s, req.now)]
+            segs = [s for s in segs + extra if s.kind != "health_test" and place in _pids(req.app, s, req.now)]
             extra = []
         if not q:  # page the pieces first, then build only this page's rows
             chunk, nxt = page(req, segs + extra, key=lambda s: (s.start, s.kind), reverse=True)
-            items = [timeline_row(req.app, h, s, req.now) for s in chunk]
+            items = [_row(req.app, h, s, req.now) for s in chunk]
             return {"car": req.car, "time_zone": req.tz(), "items": items, "next": nxt}
-        built = [timeline_row(req.app, h, s, req.now) for s in segs + extra]
+        built = [_row(req.app, h, s, req.now) for s in segs + extra]
         rows = [x for x in built if q in _text(x)]
     items, nxt = page(req, rows, key=lambda x: (x["start_ms"], x["kind"]), reverse=True)
     return {"car": req.car, "time_zone": req.tz(), "items": items, "next": nxt}
