@@ -209,7 +209,8 @@ async fn live_values_series_and_signals_of_a_decoded_day() {
         "min <= mean <= max: {sig}"
     );
     assert!(sig["changes"].as_object().unwrap().is_empty() && sig["thinned"].as_object().unwrap().is_empty());
-    if let Some(named) = all.iter().find(|x| x["kind"] == json!("named")) {
+    {
+        let named = all.iter().find(|x| x["kind"] == json!("named")).expect("the decoded day has a named signal");
         let name = named["series"].as_str().unwrap();
         let at = named["at_ms"].as_u64().unwrap();
         let p = format!("/api/v1/cars/{car}/signals?series={name}&to_ms={}&max_points=120", at + 1);
