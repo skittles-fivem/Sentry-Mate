@@ -499,3 +499,30 @@ async fn a_wrong_zone_raises_the_notice_and_a_change_of_zone_clears_it_at_the_ne
     let pts = sink.points.lock().unwrap().clone();
     assert_eq!(pts.last().unwrap().1[0].t_ms, t - 180_000, "the car's newest data is dated in the right zone");
 }
+
+#[tokio::test]
+async fn a_car_whose_tag_was_left_behind_by_a_plain_restore_takes_a_new_tag_and_waits_for_an_admin() {
+    let (_t, data, v) = vault();
+    let store = Store::new(&data, v);
+    let id = account(&store, true);
+    // a plain export's restore leaves the car with no tag (made with the old server's key), its match kept
+    store.update(&id, None, None, |a| a.cars[0].vin_tag = None).unwrap();
+    let (script, sink) = (Script::default(), Arc::new(MemSink::default()));
+    let mut p = poller(&store, &id, &script, &sink);
+    script.push(Ok(poll(1, "2027-01-15 08:00:00", "Driving", json!({"shift_state": "D"}))));
+    p.tick(NOW).await.unwrap();
+    let a = store.get(&id).unwrap();
+    assert_eq!(a.cars.len(), 1, "no new car: {:?}", a.cars);
+    assert_eq!(a.cars[0].vin_tag, Some(store.vin_tag(&tesla::FullVin::new(VIN))));
+    // TeslaFi has no id of its own for a car: another car of that prefix could be this poll's, so an admin confirms
+    assert_eq!(a.cars[0].matched, None);
+    assert!(sink.points.lock().unwrap().is_empty(), "nothing lands before the admin says which car it is");
+    // confirmed: its polls land on the restored car
+    store.update(&id, None, None, |a| a.cars[0].matched = Some(Match::Car { car: 7 })).unwrap();
+    let mut p = poller(&store, &id, &script, &sink);
+    script.push(Ok(poll(2, "2027-01-15 08:01:00", "Driving", json!({"shift_state": "D"}))));
+    p.tick(NOW + 60_000).await.unwrap();
+    let pts = sink.points.lock().unwrap().clone();
+    assert_eq!(pts.len(), 1);
+    assert_eq!(pts[0].0, 7);
+}

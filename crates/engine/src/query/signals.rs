@@ -32,10 +32,8 @@ pub struct SignalRow {
     pub value_name: Option<String>,
     pub comment: Option<String>,
     pub at_ms: Option<u64>,
-    /// Always true now (every signal has a history); kept for compatibility. `kind` tells the two apart.
+    /// False for enumerations (named values that cover the signal): they have a latest value only.
     pub has_series: bool,
-    /// `number`, or `named` for an enumeration (named values that cover the signal: gear, charge status, ...).
-    pub kind: &'static str,
 }
 
 fn bus_word(dbc_bus: &str) -> String {
@@ -100,7 +98,7 @@ fn raw_of(sig: &dbc::Signal, v: f64) -> i64 {
     ((v - sig.offset) / f).round() as i64
 }
 
-/// Whether a signal is an enumeration (gear, charge status, ...), charted as the times it changed: its named values cover
+/// Whether a signal is an enumeration (gear, charge status, ...), with a latest value only: its named values cover
 /// every raw value it can have, or it has names and is a plain number (no scale, offset or unit). A number that names
 /// only a sentinel or two (`SNA`, ...) is a series, without those values.
 pub(crate) fn enumerated(sig: &dbc::Signal) -> bool {
@@ -112,11 +110,6 @@ pub(crate) fn enumerated(sig: &dbc::Signal) -> bool {
     let (lo, hi) = (raw_of(sig, sig.min), raw_of(sig, sig.max));
     let by_range = if hi > lo { hi.abs_diff(lo).saturating_add(1) } else { by_length };
     names.len() as u64 >= by_length.min(by_range)
-}
-
-/// `named` for an enumeration, else `number`.
-fn kind_of(sig: &dbc::Signal) -> &'static str {
-    if enumerated(sig) { "named" } else { "number" }
 }
 
 /// A value of a series signal that is one of its named sentinels (`SNA`, ...): no reading.
@@ -167,8 +160,7 @@ pub fn latest(e: &Engine, car: CarId, search: Option<&str>, paging: &Paging) -> 
                 value_name: named.and_then(|m| m.get(&raw_of(sig, v)).cloned()),
                 comment: sig.comment.clone().filter(|c| !c.is_empty()),
                 at_ms: Some(t),
-                has_series: true,
-                kind: kind_of(sig),
+                has_series: !enumerated(sig),
             }
         })
         .filter(|row| {
@@ -222,19 +214,7 @@ pub struct SignalColumns {
     pub series: Vec<String>,
     pub units: BTreeMap<String, Option<String>>,
     pub t_ms: Vec<u64>,
-    /// A number series: each bucket's mean. A named series: the raw value of the last frame decoded in the bucket.
     pub values: BTreeMap<String, Vec<Option<f64>>>,
-    /// `number` or `named`, by series.
-    pub kinds: BTreeMap<String, &'static str>,
-    /// Number series only: each bucket's smallest and largest value.
-    pub min: BTreeMap<String, Vec<Option<f64>>>,
-    pub max: BTreeMap<String, Vec<Option<f64>>>,
-    /// Named series only: each time the value changed (or the data ended), oldest first.
-    pub changes: BTreeMap<String, Vec<SignalChange>>,
-    /// Named series only: whether `changes` was thinned to at most one entry per bucket.
-    pub thinned: BTreeMap<String, bool>,
-    /// Named series only: the DBC's whole value table, by raw value.
-    pub value_names: BTreeMap<String, BTreeMap<i64, String>>,
     pub bucket_ms: u64,
     pub coverage_pct: Vec<f64>,
     pub state: Vec<Option<&'static str>>,
@@ -243,154 +223,8 @@ pub struct SignalColumns {
     pub logs_read: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct SignalChange {
-    pub t_ms: u64,
-    /// Null: no data from here.
-    pub value: Option<f64>,
-    pub name: Option<String>,
-}
-
-/// A frame of a named signal further than this after the one before it ends the data of the first.
-const GAP_MS: u64 = 120_000;
-
-#[derive(Debug, Clone, Copy)]
-struct Cell {
-    sum: f64,
-    count: u32,
-    min: f64,
-    max: f64,
-}
-
-/// A number series' buckets: mean, smallest, largest.
-struct NumberAcc {
-    cells: Vec<Cell>,
-}
-
-impl NumberAcc {
-    fn new(n: usize) -> Self {
-        Self { cells: vec![Cell { sum: 0.0, count: 0, min: f64::INFINITY, max: f64::NEG_INFINITY }; n] }
-    }
-
-    fn push(&mut self, i: usize, v: f64) {
-        let c = &mut self.cells[i];
-        c.sum += v;
-        c.count += 1;
-        c.min = c.min.min(v);
-        c.max = c.max.max(v);
-    }
-
-    fn mean(&self) -> Vec<Option<f64>> {
-        self.cells.iter().map(|c| if c.count == 0 { None } else { r(Some(c.sum / f64::from(c.count)), 6) }).collect()
-    }
-
-    fn extreme(&self, max: bool) -> Vec<Option<f64>> {
-        let pick = |c: &Cell| if max { c.max } else { c.min };
-        self.cells.iter().map(|c| if c.count == 0 { None } else { r(Some(pick(c)), 6) }).collect()
-    }
-}
-
-/// The changes, the last value of each bucket, and whether the changes were thinned.
-type Finished = (Vec<(u64, Option<f64>)>, Vec<Option<f64>>, bool);
-
-/// A named series: the last value of each bucket and the changes, bounded in memory.
-struct NamedAcc {
-    first: u64,
-    w: u64,
-    n: usize,
-    max_points: usize,
-    last: Vec<Option<f64>>,
-    /// `(t_ms, value)`; thinned in place once it holds more than `cap`.
-    changes: Vec<(u64, Option<f64>)>,
-    /// Entries ever made, thinned away or not.
-    total: usize,
-    prev_t: Option<u64>,
-    /// The value in force (None: no data, or none yet).
-    cur: Option<f64>,
-}
-
-impl NamedAcc {
-    fn new(first: u64, w: u64, n: usize, max_points: usize) -> Self {
-        Self { first, w, n, max_points, last: vec![None; n], changes: Vec::new(), total: 0, prev_t: None, cur: None }
-    }
-
-    fn bucket(&self, t: u64) -> usize {
-        usize::try_from(t.saturating_sub(self.first) / self.w).unwrap_or(usize::MAX).min(self.n.saturating_sub(1))
-    }
-
-    fn entry(&mut self, t: u64, v: Option<f64>) {
-        self.changes.push((t, v));
-        self.total += 1;
-        if self.changes.len() > 4 * self.max_points + 1000 {
-            self.thin(false);
-        }
-    }
-
-    /// One frame (in time order) of bucket `i`.
-    fn push(&mut self, t: u64, i: usize, v: f64) {
-        let t = t.max(self.prev_t.unwrap_or(0));
-        if let Some(p) = self.prev_t
-            && t - p > GAP_MS
-            && self.cur.is_some()
-        {
-            self.entry(p + 1, None);
-            self.cur = None;
-        }
-        if self.cur != Some(v) {
-            self.entry(t, Some(v));
-            self.cur = Some(v);
-        }
-        self.prev_t = Some(t);
-        self.last[i] = Some(v);
-    }
-
-    /// At most one entry per bucket: the first change's time with the value in force at the bucket's end; equal
-    /// neighbours merged.
-    /// `merge` joins equal neighbours: only for the last pass, as a bucket still open may yet change.
-    fn thin(&mut self, merge: bool) {
-        let mut out: Vec<(u64, Option<f64>)> = Vec::new();
-        let mut at: Option<usize> = None;
-        for &(t, v) in &self.changes {
-            let b = self.bucket(t);
-            if at == Some(b) {
-                if let Some(l) = out.last_mut() {
-                    l.1 = v;
-                }
-            } else {
-                out.push((t, v));
-                at = Some(b);
-            }
-        }
-        let mut merged: Vec<(u64, Option<f64>)> = Vec::with_capacity(out.len());
-        for e in out {
-            if !merge || merged.last().is_none_or(|l| l.1 != e.1) {
-                merged.push(e);
-            }
-        }
-        self.changes = merged;
-    }
-
-    /// The data ends with the last frame: the changes, and whether they were thinned.
-    fn finish(mut self) -> Finished {
-        if let (Some(p), Some(_)) = (self.prev_t, self.cur) {
-            self.entry(p + 1, None);
-        }
-        let thinned = self.total > self.max_points;
-        if thinned {
-            self.thin(true);
-        }
-        (self.changes, self.last, thinned)
-    }
-}
-
-enum Acc {
-    Number(NumberAcc),
-    Named(NamedAcc),
-}
-
-/// `/cars/{car}/signals`: the signals over the period (default the last hour), as columns: each bucket of a number
-/// the mean, smallest and largest of the values in it, of a named signal its last value, and its changes; null where
-/// nothing was decoded.
+/// `/cars/{car}/signals`: the named signals over the period (default the last hour), as columns: each bucket the
+/// mean of the values in it, null where nothing was decoded.
 pub fn signals(e: &Engine, car: CarId, q: &SignalsQuery, now_ms: u64) -> QResult<Scoped<SignalColumns>> {
     let c = car_of(e, car)?;
     let (a, b) = super::Period::new(q.from_ms, q.to_ms).window(DEFAULT_WINDOW_MS, now_ms)?;
@@ -405,30 +239,21 @@ pub fn signals(e: &Engine, car: CarId, q: &SignalsQuery, now_ms: u64) -> QResult
     let dbc = profile.dbc();
     let mut wanted: HashMap<&str, usize> = HashMap::new();
     let mut units = BTreeMap::new();
-    let mut sigs: Vec<&'static dbc::Signal> = Vec::new();
     for (i, name) in q.series.iter().enumerate() {
         let sig = dbc.messages.values().flat_map(|m| m.signals.iter()).find(|s| &s.series == name);
         let Some(sig) = sig else {
             return Err(QueryError::bad("series", &format!("{name} is not a signal of this car")));
         };
-        sigs.push(sig);
+        if enumerated(sig) {
+            return Err(QueryError::bad("series", &format!("{name} has named values: its latest value only")));
+        }
         wanted.insert(sig.series.as_str(), i);
         units.insert(name.clone(), Some(sig.unit.clone()).filter(|u| !u.is_empty()));
     }
     let w = super::series::bucket_for(a, b, max);
     let first = a / w * w;
     let n = usize::try_from((b.saturating_sub(1) / w).saturating_sub(a / w) + 1).unwrap_or(0).min(max as usize);
-    let max_points = max as usize;
-    let mut accs: Vec<Acc> = sigs
-        .iter()
-        .map(|sig| {
-            if enumerated(sig) {
-                Acc::Named(NamedAcc::new(first, w, n, max_points))
-            } else {
-                Acc::Number(NumberAcc::new(n))
-            }
-        })
-        .collect();
+    let mut sums: Vec<Vec<(f64, u32)>> = vec![vec![(0.0, 0); n]; q.series.len()];
     let logs = decoded_logs(e, car, a, b)?;
     let chosen: Vec<&(String, (u64, u64))> = if logs.len() <= MAX_LOGS {
         logs.iter().collect()
@@ -444,49 +269,24 @@ pub fn signals(e: &Engine, car: CarId, q: &SignalsQuery, now_ms: u64) -> QResult
                 return;
             }
             let Some(&k) = wanted.get(sig.series.as_str()) else { return };
-            let numeric = matches!(accs[k], Acc::Number(_));
-            if numeric && sentinel(sig, v) {
+            if sentinel(sig, v) {
                 return;
             }
             let Some(i) = t.checked_sub(first).and_then(|d| usize::try_from(d / w).ok()).filter(|&i| i < n) else {
                 return;
             };
-            match &mut accs[k] {
-                Acc::Number(acc) => acc.push(i, v),
-                Acc::Named(acc) => acc.push(t, i, v),
-            }
+            let cell = &mut sums[k][i];
+            cell.0 += v;
+            cell.1 += 1;
         })?;
     }
     let t_ms: Vec<u64> = (0..n as u64).map(|i| first + i * w).collect();
     let mut values = BTreeMap::new();
-    let (mut kinds, mut min, mut maxes) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
-    let (mut changes, mut thinned, mut value_names) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
-    for ((name, acc), sig) in q.series.iter().zip(accs).zip(&sigs) {
-        kinds.insert(name.clone(), kind_of(sig));
-        match acc {
-            Acc::Number(acc) => {
-                values.insert(name.clone(), acc.mean());
-                min.insert(name.clone(), acc.extreme(false));
-                maxes.insert(name.clone(), acc.extreme(true));
-            }
-            Acc::Named(acc) => {
-                let (list, last, was_thinned) = acc.finish();
-                values.insert(name.clone(), last.into_iter().map(|v| r(v, 6)).collect());
-                let named = sig.values.as_ref();
-                let list = list
-                    .into_iter()
-                    .map(|(t_ms, v)| SignalChange {
-                        t_ms,
-                        value: r(v, 6),
-                        name: v.and_then(|v| named.and_then(|m| m.get(&raw_of(sig, v)).cloned())),
-                    })
-                    .collect();
-                changes.insert(name.clone(), list);
-                thinned.insert(name.clone(), was_thinned);
-                let table = named.map(|m| m.iter().map(|(k, v)| (*k, v.clone())).collect()).unwrap_or_default();
-                value_names.insert(name.clone(), table);
-            }
-        }
+    for (k, name) in q.series.iter().enumerate() {
+        values.insert(
+            name.clone(),
+            sums[k].iter().map(|&(s, c)| if c == 0 { None } else { r(Some(s / f64::from(c)), 6) }).collect(),
+        );
     }
     let (coverage, state) = super::series::coverage_and_state(e, car, &t_ms, w, b, Some(super::SourceFilter::Live))?;
     Ok(scoped(
@@ -496,12 +296,6 @@ pub fn signals(e: &Engine, car: CarId, q: &SignalsQuery, now_ms: u64) -> QResult
             units,
             t_ms,
             values,
-            kinds,
-            min,
-            max: maxes,
-            changes,
-            thinned,
-            value_names,
             bucket_ms: w,
             coverage_pct: coverage,
             state,
@@ -551,104 +345,5 @@ mod tests {
         assert!(enumerated(&signal(0.5, 0.0, "A", 2, &all)));
         // no names: a series
         assert!(!enumerated(&signal(1.0, 0.0, "", 1, &[])));
-    }
-
-    fn named(first: u64, w: u64, n: usize, max_points: usize) -> NamedAcc {
-        NamedAcc::new(first, w, n, max_points)
-    }
-
-    fn feed(acc: &mut NamedAcc, frames: &[(u64, f64)]) {
-        for &(t, v) in frames {
-            let i = acc.bucket(t);
-            acc.push(t, i, v);
-        }
-    }
-
-    #[test]
-    fn changes_are_the_first_value_and_each_difference() {
-        let mut a = named(0, 1000, 100, 50);
-        feed(&mut a, &[(10, 1.0), (20, 1.0), (30, 2.0), (40, 2.0), (50, 1.0)]);
-        let (c, last, thinned) = a.finish();
-        assert_eq!(c, vec![(10, Some(1.0)), (30, Some(2.0)), (50, Some(1.0)), (51, None)]);
-        assert_eq!(last[0], Some(1.0));
-        assert!(!thinned);
-    }
-
-    #[test]
-    fn a_gap_over_two_minutes_ends_the_data_and_the_same_value_after_it_is_a_change() {
-        let mut a = named(0, 1000, 1000, 50);
-        feed(&mut a, &[(0, 3.0), (120_000, 3.0), (240_001, 3.0), (240_002, 4.0)]);
-        let (c, _, _) = a.finish();
-        assert_eq!(
-            c,
-            vec![(0, Some(3.0)), (120_001, None), (240_001, Some(3.0)), (240_002, Some(4.0)), (240_003, None)]
-        );
-        // exactly 120 s is not a gap
-        let mut b = named(0, 1000, 1000, 50);
-        feed(&mut b, &[(0, 3.0), (120_000, 3.0)]);
-        assert_eq!(b.finish().0, vec![(0, Some(3.0)), (120_001, None)]);
-        // no frame: nothing, not even an end
-        assert!(named(0, 1, 1, 2).finish().0.is_empty());
-    }
-
-    #[test]
-    fn many_changes_are_thinned_to_one_per_bucket_with_the_value_at_its_end() {
-        // 10 buckets of 100 ms, max 4 points: values alternate every 10 ms
-        let mut a = named(0, 100, 10, 4);
-        let frames: Vec<(u64, f64)> = (0..100).map(|i| (i * 10, (i % 2) as f64)).collect();
-        feed(&mut a, &frames);
-        let (c, _, thinned) = a.finish();
-        assert!(thinned);
-        assert!(c.len() <= 10);
-        // bucket 0: first change at 0, value at its end (t=90) is 1
-        assert_eq!(c[0], (0, Some(1.0)));
-        assert!(c.windows(2).all(|p| p[0].1 != p[1].1 && p[0].0 < p[1].0));
-        // a calm series is not thinned
-        let mut b = named(0, 100, 10, 4);
-        feed(&mut b, &[(0, 1.0), (500, 2.0)]);
-        assert!(!b.finish().2);
-    }
-
-    #[test]
-    fn incremental_thinning_bounds_memory_and_gives_the_same_answer() {
-        let (n, max) = (20usize, 2usize);
-        let frames: Vec<(u64, f64)> = (0..50_000u64).map(|i| (i, (i % 3) as f64)).collect();
-        let mut a = named(0, 2500, n, max);
-        let mut peak = 0;
-        for &(t, v) in &frames {
-            let i = a.bucket(t);
-            a.push(t, i, v);
-            peak = peak.max(a.changes.len());
-        }
-        assert!(peak <= 4 * max + 1001, "{peak}");
-        let (c, _, thinned) = a.finish();
-        assert!(thinned && c.len() <= n);
-        // one pass of thinning over every change gives the same
-        let mut b = named(0, 2500, n, usize::MAX / 8);
-        feed(&mut b, &frames);
-        b.max_points = max;
-        let (all, _, _) = b.finish();
-        let mut t = named(0, 2500, n, max);
-        t.changes = all;
-        t.thin(true);
-        assert_eq!(c, t.changes);
-    }
-
-    #[test]
-    fn numbers_keep_each_buckets_mean_smallest_and_largest() {
-        let mut a = NumberAcc::new(3);
-        for (i, v) in [(0, 2.0), (0, 6.0), (0, 4.0), (2, -1.0)] {
-            a.push(i, v);
-        }
-        assert_eq!(a.mean(), vec![Some(4.0), None, Some(-1.0)]);
-        assert_eq!(a.extreme(false), vec![Some(2.0), None, Some(-1.0)]);
-        assert_eq!(a.extreme(true), vec![Some(6.0), None, Some(-1.0)]);
-    }
-
-    #[test]
-    fn kinds_and_value_tables() {
-        assert_eq!(kind_of(&signal(1.0, 0.0, "", 3, &[(1, "P"), (2, "R")])), "named");
-        assert_eq!(kind_of(&signal(0.08, -40.0, "kph", 12, &[(4095, "SNA")])), "number");
-        assert_eq!(kind_of(&signal(1.0, 0.0, "", 1, &[])), "number");
     }
 }

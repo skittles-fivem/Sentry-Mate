@@ -50,6 +50,16 @@ async fn add_pause_match_and_remove_with_the_token_sealed_and_never_logged() {
     assert_eq!(s.clients_built(), 2, "one for each check with TeslaFi (the refused one too)");
     // the same car on a second account: refused
     assert_eq!(s.add("again", Secret::new(TOKEN), None, NOW).await.unwrap_err().code(), "account_exists");
+    // after a plain export's restore the car has no tag (it was keyed with the old server's key): still refused,
+    // by its VIN prefix (give that account its token instead), never a second account splitting its history
+    s.store().update("fa1", None, None, |a| a.cars[0].vin_tag = None).unwrap();
+    let e = s.add("again", Secret::new(TOKEN), None, NOW).await.unwrap_err();
+    assert_eq!(e.code(), "account_exists");
+    assert!(e.to_string().contains("give that account its token"), "{e}");
+    assert_eq!(s.store().ids(), vec!["fa1".to_string()]);
+    let tag = s.store().vin_tag(&tesla::FullVin::new(VIN));
+    s.store().update("fa1", None, None, |a| a.cars[0].vin_tag = Some(tag)).unwrap();
+    let a = s.store().get("fa1").unwrap();
 
     // on disk the file is sealed: no token, no VIN, not even the label
     let raw = std::fs::read(data.join("teslafi/accounts/fa1.json")).unwrap();

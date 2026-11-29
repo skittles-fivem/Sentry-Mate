@@ -28,9 +28,7 @@ const KIND = {
   parked: { word: 'Parked', plural: 'Parked', icon: 'park', state: 'parked' },
   gap: { word: 'Gap', plural: 'Gaps', icon: 'question', state: 'unknown' },
   update: { word: 'Update', plural: 'Updates', icon: 'chip', state: 'updating' },
-  health_test: { word: 'Battery health test', plural: 'Battery health tests', icon: 'battery', state: 'charging' },
 };
-const KIND_COUNT = Object.keys(KIND).length;
 const GAP = {
   no_log: 'No log arrived for this time.',
   not_recorded: 'Recording was paused on the CAN Bridge.',
@@ -70,7 +68,6 @@ export function timelineRow(r, { car, tz, compact = false }) {
   const end = r.end_ms;
   const tripHref = state.buildUrl('trip', { car, period: { from: r.start_ms, to: end ?? null } });
   const detailHref = r.ref?.drive ? state.buildUrl('drive', { car, drive: r.ref.drive }) : r.ref?.charge ? state.buildUrl('charge', { car, charge: r.ref.charge })
-    : r.ref?.health_test ? `${state.buildUrl('battery', { car, query: { test: r.ref.health_test } })}#health-test`
     : r.kind === 'update' ? (r.detected_by === 'fingerprint' && r.ref?.update ? `${state.buildUrl('software', { car, period: { from: r.start_ms - 3600000, to: (r.end_ms ?? r.start_ms) + 3600000 } })}#fp-${r.ref.update}` : state.buildUrl('software', { car })) : null;
   const est = r.energy_basis === 'estimated';
   let title, detail;
@@ -78,16 +75,9 @@ export function timelineRow(r, { car, tz, compact = false }) {
   if (r.kind === 'drive') {
     title = [placeLink(r.start), h('span', { class: 'tl-arrow', 'aria-hidden': 'true' }, ' → '), r.end && r.end_ms != null ? placeLink(r.end) : h('span', null, r.end_ms == null ? 'driving now' : '…')];
     bits.push(format(r.distance_km, 'distance'), r.energy_delta_kwh != null ? `${format(-r.energy_delta_kwh, 'energy')} used${est ? ' (estimated)' : ''}` : null);
-  } else if (r.kind === 'health_test') {
-    // the discharge and the charge it is made of, with the energy of each
-    const seg = (r.flags?.segments || []).map((x) => `${x.kind === 'charge' ? 'charge' : 'discharge'} ${formatDuration(x.end_ms - x.start_ms)}${x.energy_kwh != null ? `, ${format(x.energy_kwh, 'energy')} ${x.kind === 'charge' ? 'in' : 'out'}` : ''}`);
-    const out = r.flags?.outcome;
-    title = [h('span', null, out === 'ongoing' ? 'Service mode test, going on' : out === 'aborted' ? 'Service mode test, aborted' : 'Service mode test')];
-    bits.push(...seg, r.flags?.nfp_before_kwh != null && r.flags?.nfp_after_kwh != null ? `full pack ${format(r.flags.nfp_before_kwh, 'energy')} → ${format(r.flags.nfp_after_kwh, 'energy')}` : null,
-      r.flags?.service_health_pct != null ? `${formatNumber(r.flags.service_health_pct, { maximumFractionDigits: 1 })} % in Service mode` : null);
   } else if (r.kind === 'charge') {
     title = [h('span', null, 'Charging at '), placeLink(r.start) || h('span', null, 'an unknown spot')];
-    bits.push(r.flags?.health_test ? 'part of the battery health test' : null, r.energy_delta_kwh != null ? `${format(r.energy_delta_kwh, 'energy')} added${est ? ' (estimated)' : ''}` : null, r.range_delta_km != null ? `${sign(r.range_delta_km, 'range')} range` : null,
+    bits.push(r.energy_delta_kwh != null ? `${format(r.energy_delta_kwh, 'energy')} added${est ? ' (estimated)' : ''}` : null, r.range_delta_km != null ? `${sign(r.range_delta_km, 'range')} range` : null,
       r.cost ? format(r.cost, 'money') : null);
   } else if (r.kind === 'parked') {
     title = [placeLink(r.start) || h('span', null, 'Parked')];
@@ -110,7 +100,7 @@ export function timelineRow(r, { car, tz, compact = false }) {
   } else {
     title = [h('span', null, 'Software update'), r.version ? h('span', { class: 'tl-place' }, ` · ${r.version}`) : null];
   }
-  if (r.soc_end_pct != null && r.kind !== 'gap' && r.kind !== 'update' && r.kind !== 'health_test') bits.push(`${format(r.soc_end_pct - (r.soc_delta_pct || 0), 'percent')} → ${format(r.soc_end_pct, 'percent')}`);
+  if (r.soc_end_pct != null && r.kind !== 'gap' && r.kind !== 'update') bits.push(`${format(r.soc_end_pct - (r.soc_delta_pct || 0), 'percent')} → ${format(r.soc_end_pct, 'percent')}`);
   if (!compact) {
     if (r.range_end_km != null && r.kind !== 'gap') bits.push(`range ${format(r.range_end_km, 'range')}${r.range_delta_km != null && r.kind !== 'charge' ? ` (${sign(r.range_delta_km, 'range')})` : ''}`);
     if (r.outside_avg_c != null) bits.push(`${format(r.outside_avg_c, 'temperature')} outside`);
@@ -139,7 +129,7 @@ export async function mount(ctx) {
   const cid = car.id;
   const from = period.from_ms, to = period.to_ms;
   const q = ctx.query;
-  const kinds = new Set((q.kinds || Object.keys(KIND).join(',')).split(',').filter((x) => KIND[x]));
+  const kinds = new Set((q.kinds || 'drive,charge,parked,gap,update').split(',').filter((x) => KIND[x]));
   let placeId = q.place || '';
   let text = q.q || '';
 
@@ -257,7 +247,7 @@ export async function mount(ctx) {
         const names = [...kinds].map((k) => KIND[k].plural.toLowerCase());
         const kindWords = names.length > 1 ? `${names.slice(0, -1).join(', ')} or ${names[names.length - 1]}` : names[0];
         replace(list, emptyState({ icon: 'timeline', title: 'Nothing to show', text: text ? `No entry in this period contains "${text}".` : placeId ? 'Nothing happened at this place in the period.'
-          : kinds.size < KIND_COUNT ? `No ${kindWords} in this period. Turn more kinds on above, or pick a longer period.` : 'Nothing in this period. Pick a longer one.' }));
+          : kinds.size < 5 ? `No ${kindWords} in this period. Turn more kinds on above, or pick a longer period.` : 'Nothing in this period. Pick a longer one.' }));
       }
     } catch (e) {
       if (my !== gen || e.name === 'AbortError') return;
@@ -275,7 +265,7 @@ export async function mount(ctx) {
   async function reload() {
     const my = ++gen;
     shown = 0; lastDay = null;
-    ctx.setQuery({ kinds: kinds.size === KIND_COUNT ? null : [...kinds].join(','), place: placeId || null, q: text || null });
+    ctx.setQuery({ kinds: kinds.size === 5 ? null : [...kinds].join(','), place: placeId || null, q: text || null });
     pager = ctx.api.pager(`cars/${encodeURIComponent(cid)}/timeline`, params(), { limit: 50 });
     replace(csvSlot, csvButton({ href: ctx.api.csvUrl(`cars/${encodeURIComponent(cid)}/timeline`, params()), filename: csvFilename(car.name, 'timeline', period.label) }));
     list.replaceChildren(...Array.from({ length: 4 }, () => h('div', { class: 'tl-item tl-skel', 'aria-hidden': 'true' }, h('span', { class: 'skel skel--text' }), h('span'), h('span', { class: 'skel skel--text' }))));

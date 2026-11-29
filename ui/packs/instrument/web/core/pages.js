@@ -40,11 +40,6 @@ export const PAGES = Object.freeze([
     words: 'states asleep awake parked gaps history day',
     sections: ['Filters', 'State summary', 'State strip', 'Timeline rows', 'Row links', 'Why the car stayed awake'] },
 
-  { id: 'signals-chart', title: 'Signals over time', nav: 'Signals', group: 'cars', icon: 'signals', car: 'required', period: null,
-    desc: 'Any decoded signal on a timeline you drag and zoom.',
-    purpose: 'Put any signals of the car on one timeline: numbers as lines, named states as coloured bands. Drag to move, scroll or pinch to zoom.',
-    words: 'signals can chart plot graph decoded bms state raw values zoom pan scroll compare',
-    sections: ['Signal picker', 'Timeline', 'Buttons and presets', 'Cursor readout'] },
   { id: 'drives', title: 'Drives', group: 'driving', icon: 'route', car: 'required', period: '30d',
     desc: 'Find and compare drives; driving patterns.',
     purpose: 'Find and compare drives, and see driving patterns.',

@@ -127,8 +127,7 @@ class Parser:
                 if self.peek() == ":":
                     self.take()
                     sub = self.value()
-                # `{ a \| b }` names alternatives: none of them is in every answer
-                if not name.endswith("?") and self.peek() != "\\|":
+                if not name.endswith("?"):
                     keys[name] = sub
                 # anything else up to the next member (unions, notes) is skipped
                 while self.peek() not in (None, ",", "+", end):

@@ -92,10 +92,6 @@
    "name": "Data health and storage",
    "route": "/cars/{car}/health  and  /system"
   },
-  "signals-chart": {
-   "name": "Signals over time",
-   "route": "/cars/{car}/signals-chart"
-  },
   "help": {
    "name": "Help and about",
    "route": "/help"

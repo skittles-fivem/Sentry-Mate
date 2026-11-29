@@ -53,7 +53,7 @@ pub enum ServiceError {
     TooManySignIns,
     #[error("the account was changed meanwhile; read it again")]
     Stale,
-    #[error("these cars are already on another Tesla account here")]
+    #[error("these cars are already on another Tesla account here: give that account its token instead")]
     AccountExists,
     #[error("that car is already matched to another Tesla vehicle")]
     CarTaken,
@@ -457,13 +457,17 @@ impl<S: Sink> Service<S> {
             }
         };
         let cars = poller::account_cars(&list, store);
-        let taken: Vec<String> = store
-            .list()
-            .into_iter()
-            .filter(|a| a.id != account.id)
-            .flat_map(|a| a.cars.into_iter().filter_map(|c| c.vin_tag))
-            .collect();
-        if !cars.is_empty() && cars.iter().all(|c| c.vin_tag.as_ref().is_some_and(|t| taken.contains(t))) {
+        let others: Vec<AccountCar> =
+            store.list().into_iter().filter(|a| a.id != account.id).flat_map(|a| a.cars).collect();
+        // a car on another account here: its tag, or a car whose tag was left behind (a plain export restored here)
+        // of the same VIN prefix (give that account its token instead)
+        let taken = |c: &AccountCar| {
+            others.iter().any(|o| {
+                (c.vin_tag.is_some() && o.vin_tag == c.vin_tag)
+                    || (o.vin_tag.is_none() && o.vin_prefix.is_some() && o.vin_prefix == c.vin_prefix)
+            })
+        };
+        if !cars.is_empty() && cars.iter().all(taken) {
             let _ = store.remove(&account.id);
             return Err(ServiceError::AccountExists);
         }

@@ -181,11 +181,123 @@ struct SiteState {
     pending: Option<SlotFile>,
 }
 
+/// The two kinds of export file: sealed with the recovery key, or plain with every secret left out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExportKind {
+    Sealed,
+    Plain,
+}
+
+impl ExportKind {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            ExportKind::Sealed => "sealed",
+            ExportKind::Plain => moving::plain::KIND,
+        }
+    }
+
+    fn of(name: Option<&str>) -> ExportKind {
+        if name == Some(moving::plain::KIND) { ExportKind::Plain } else { ExportKind::Sealed }
+    }
+}
+
+/// A ready export file's snapshot, of either kind.
+pub(crate) enum Snap {
+    Sealed(moving::Snapshot),
+    Plain(moving::PlainSnapshot),
+}
+
+impl Snap {
+    fn id(&self) -> &str {
+        match self {
+            Snap::Sealed(s) => &s.header().id,
+            Snap::Plain(s) => s.id(),
+        }
+    }
+
+    fn size(&self) -> u64 {
+        match self {
+            Snap::Sealed(s) => s.size(),
+            Snap::Plain(s) => s.size(),
+        }
+    }
+
+    fn files(&self) -> u64 {
+        match self {
+            Snap::Sealed(s) => s.header().files,
+            Snap::Plain(s) => s.files(),
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        match self {
+            Snap::Sealed(s) => s.header().bytes,
+            Snap::Plain(s) => s.bytes(),
+        }
+    }
+
+    fn file_name(&self) -> String {
+        match self {
+            Snap::Sealed(s) => s.file_name(),
+            Snap::Plain(s) => s.file_name(),
+        }
+    }
+
+    fn skips(&self) -> &moving::tree::Skips {
+        match self {
+            Snap::Sealed(s) => s.skips(),
+            Snap::Plain(s) => s.skips(),
+        }
+    }
+
+    fn keep_on_drop(&self, keep: bool) -> std::io::Result<()> {
+        match self {
+            Snap::Sealed(s) => s.keep_on_drop(keep),
+            Snap::Plain(s) => s.keep_on_drop(keep),
+        }
+    }
+
+    fn sha256(&self, vault: &vault::Vault, watch: &moving::Watch) -> Result<String, moving::Error> {
+        match self {
+            Snap::Sealed(s) => s.sha256(vault, watch),
+            Snap::Plain(s) => s.sha256(vault, watch),
+        }
+    }
+
+    /// The manifest of a plain one.
+    fn manifest(&self) -> Option<Value> {
+        match self {
+            Snap::Sealed(_) => None,
+            Snap::Plain(s) => serde_json::from_str(s.manifest()).ok(),
+        }
+    }
+
+    /// Writes `len` bytes from byte `from` on into `out`.
+    fn write_from(
+        &self,
+        vault: &vault::Vault,
+        from: u64,
+        len: u64,
+        out: &mut dyn std::io::Write,
+    ) -> Result<u64, moving::Error> {
+        match self {
+            Snap::Plain(s) => s.write_from(vault, from, Some(len), out),
+            Snap::Sealed(s) => {
+                use std::io::Read;
+                let r = s.reader(vault, from)?;
+                let mut r = r.take(len);
+                std::io::copy(&mut r, out).map_err(moving::Error::Io)
+            }
+        }
+    }
+}
+
 struct ExportSlot {
     id: String,
     made_ms: u64,
+    kind: ExportKind,
     /// `None` while preparing.
-    snapshot: Option<Arc<moving::Snapshot>>,
+    snapshot: Option<Arc<Snap>>,
     error: Option<String>,
     /// Why it failed: a code and what to do.
     problem: Option<(&'static str, &'static str)>,
@@ -537,12 +649,13 @@ fn export_step(p: moving::Phase) -> u64 {
     match p {
         moving::Phase::Counting => 1,
         moving::Phase::Waiting => 2,
+        moving::Phase::Decrypting => 4,
         _ => 3,
     }
 }
 
 /// A watch's progress as the API gives it: done and total, the speed, the time left, and whether it stalled.
-fn progress_view(seen: &moving::Seen, now: u64) -> Value {
+fn progress_view(seen: &moving::Seen, now: u64, kind: ExportKind) -> Value {
     let known = seen.bytes_total > 0 || seen.files_total > 0;
     let percent = known.then(|| {
         if seen.bytes_total > 0 {
@@ -562,7 +675,7 @@ fn progress_view(seen: &moving::Seen, now: u64) -> Value {
     json!({
         "phase": phase,
         "step": export_step(seen.phase),
-        "steps": 3,
+        "steps": if kind == ExportKind::Plain { 4 } else { 3 },
         "files_done": seen.files_done,
         "files_total": known.then_some(seen.files_total),
         "bytes_done": seen.bytes_done,
@@ -629,11 +742,11 @@ fn export_view(e: &ExportSlot, now: u64) -> Value {
     };
     let snap = e.snapshot.as_ref().filter(|_| state == "ready");
     let seen = e.watch.seen();
-    let progress = (state == "preparing").then(|| progress_view(&seen, now));
+    let progress = (state == "preparing").then(|| progress_view(&seen, now, e.kind));
     let checksum = snap.map(|_| {
         let working = e.sha256.is_none() && e.checksum_error.is_none();
         let mut c = if working && seen.phase == moving::Phase::Checking {
-            progress_view(&seen, now)
+            progress_view(&seen, now, e.kind)
         } else {
             json!({ "bytes_done": null, "bytes_total": null, "percent": null, "bytes_per_s": null, "eta_s": null,
                     "quiet_ms": null, "stalled": false })
@@ -652,8 +765,10 @@ fn export_view(e: &ExportSlot, now: u64) -> Value {
         Some(p) => p["phase"].as_str().unwrap_or("counting"),
         None => state,
     };
+    let manifest = snap.and_then(|s| s.manifest());
     json!({
         "id": e.id,
+        "kind": e.kind.name(),
         "state": state,
         "phase": phase,
         "progress": progress,
@@ -664,8 +779,10 @@ fn export_view(e: &ExportSlot, now: u64) -> Value {
         })),
         "now_ms": now,
         "file_name": snap.map(|s| s.file_name()),
-        "files": snap.map(|s| s.header().files),
-        "bytes": snap.map(|s| s.header().bytes),
+        "files": snap.map(|s| s.files()),
+        "bytes": snap.map(|s| s.bytes()),
+        "left_out": manifest.as_ref().map(|m| m["left_out"].clone()),
+        "add_again": manifest.as_ref().map(|m| m["add_again"].clone()),
         "size": snap.map(|s| s.size()),
         "sent_bytes": e.sent_bytes,
         "made_ms": e.made_ms,
@@ -717,6 +834,9 @@ struct SlotFile {
     checksum_error: Option<String>,
     problem_code: Option<String>,
     error: Option<String>,
+    /// `sealed` (also when not said: older state files) or `plain_no_secrets`.
+    #[serde(default)]
+    kind: Option<String>,
 }
 
 /// Why a kept snapshot did not open again.
@@ -727,15 +847,15 @@ enum OpenError {
 }
 
 /// [`moving::Snapshot::reopen`], waiting up to `wait` while the folder is still in use.
-fn reopen_waiting(
-    data: &std::path::Path,
-    vault: &vault::Vault,
-    hid: &str,
-    wait: Duration,
-) -> Result<moving::Snapshot, OpenError> {
+fn reopen_waiting(data: &std::path::Path, vault: &vault::Vault, hid: &str, wait: Duration) -> Result<Snap, OpenError> {
     let end = std::time::Instant::now() + wait;
+    let open = || match moving::PlainSnapshot::reopen(data, vault, hid) {
+        Ok(Some(p)) => Ok(Snap::Plain(p)),
+        Ok(None) => moving::Snapshot::reopen(data, vault, hid).map(Snap::Sealed),
+        Err(e) => Err(e),
+    };
     loop {
-        match moving::Snapshot::reopen(data, vault, hid) {
+        match open() {
             Err(e) if e.to_string().contains("in use") => {
                 if std::time::Instant::now() >= end {
                     return Err(OpenError::InUse);
@@ -767,7 +887,7 @@ impl MoveSite {
             v: 1,
             id: e.id.clone(),
             made_ms: e.made_ms,
-            snapshot: e.snapshot.as_ref().map(|s| s.header().id.clone()),
+            snapshot: e.snapshot.as_ref().map(|s| s.id().to_string()),
             state: state.into(),
             last_download_ms: e.last_download_ms,
             sent_bytes: e.sent_bytes,
@@ -775,6 +895,7 @@ impl MoveSite {
             checksum_error: e.checksum_error.clone(),
             problem_code: e.problem.map(|(code, _)| code.to_string()),
             error: e.error.clone(),
+            kind: Some(e.kind.name().to_string()),
         };
         let json = serde_json::to_vec(&f).map_err(|e| e.to_string())?;
         self.owned(|| vault.write_file(&self.slot_path(), SLOT_LABEL, &json).map_err(|e| e.to_string()))?
@@ -881,7 +1002,7 @@ impl MoveSite {
                 hid
             }
             Taken::Slot(e) => {
-                let hid = e.snapshot.as_ref().map(|s| s.header().id.clone());
+                let hid = e.snapshot.as_ref().map(|s| s.id().to_string());
                 self.save_best_effort(&app.vault, &e);
                 // stored before the checksum thread starts, so that what it finds is there to be kept
                 let todo = e.snapshot.clone().filter(|_| e.sha256.is_none() && e.checksum_error.is_none());
@@ -917,6 +1038,7 @@ impl MoveSite {
         let mut e = ExportSlot {
             id: f.id.clone(),
             made_ms: f.made_ms,
+            kind: ExportKind::of(f.kind.as_deref()),
             snapshot: None,
             error: f.error.clone(),
             problem: f.problem_code.as_deref().map(problem),
@@ -978,13 +1100,7 @@ impl MoveSite {
     /// Works out the SHA-256 on a thread of its own (the export file is ready to download meanwhile). The thread
     /// holds the web side only while it stores the result: a web side that stops is dropped, which cancels the
     /// checksum, and nothing is stored.
-    fn spawn_checksum(
-        self: &Arc<Self>,
-        app: &AppState,
-        snap: Arc<moving::Snapshot>,
-        watch: Arc<moving::Watch>,
-        id: String,
-    ) {
+    fn spawn_checksum(self: &Arc<Self>, app: &AppState, snap: Arc<Snap>, watch: Arc<moving::Watch>, id: String) {
         let (me, pause, vault) = (Arc::downgrade(self), self.pause.clone(), app.vault.clone());
         std::thread::spawn(move || checksum_job(&me, pause.as_ref(), &vault, snap, &watch, &id));
     }
@@ -996,7 +1112,7 @@ fn checksum_job(
     me: &std::sync::Weak<MoveSite>,
     pause: Option<&Pause>,
     vault: &vault::Vault,
-    snap: Arc<moving::Snapshot>,
+    snap: Arc<Snap>,
     watch: &moving::Watch,
     id: &str,
 ) {
@@ -1051,7 +1167,12 @@ async fn exports(State(app): State<AppState>, Admin(_): Admin, q: crate::Params)
 }
 
 async fn make_export(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> ApiResult<Response> {
-    body.only(&["password", "two_step"])?;
+    body.only(&["password", "two_step", "kind"])?;
+    let kind = match body.str("kind")? {
+        None | Some("sealed") => ExportKind::Sealed,
+        Some(k) if k == moving::plain::KIND => ExportKind::Plain,
+        Some(_) => return Err(ApiError::bad_input("kind", "Either sealed or plain_no_secrets.")),
+    };
     confirm(&app, &v, &body).await?;
     let s = site(&app)?;
     retry_pending(&s, &app).await?;
@@ -1070,6 +1191,7 @@ async fn make_export(State(app): State<AppState>, Admin(v): Admin, body: JsonBod
         let new = ExportSlot {
             id: id.clone(),
             made_ms: now,
+            kind,
             snapshot: None,
             error: None,
             problem: None,
@@ -1098,6 +1220,7 @@ async fn make_export(State(app): State<AppState>, Admin(v): Admin, body: JsonBod
     // the job holds the web side only while it stores what it made: a web side that stops cancels it
     let (me, data, version, vault, pause) =
         (Arc::downgrade(&s), s.data.clone(), s.app_version.clone(), app.vault.clone(), s.pause.clone());
+    let engine = app.service::<engine::Engine>().ok();
     let id2 = id.clone();
     tokio::task::spawn_blocking(move || {
         if let Some(f) = &pause {
@@ -1107,9 +1230,16 @@ async fn make_export(State(app): State<AppState>, Admin(v): Admin, body: JsonBod
             moving::export::remove_stale_kept(&data, &[]);
         }
         let gate = gate::Gate::open(&data);
-        let made = gate
-            .map_err(moving::Error::from)
-            .and_then(|g| moving::Snapshot::make_watched(&data, &vault, &g, &version, EXPORT_WAIT, &watch));
+        let made = gate.map_err(moving::Error::from).and_then(|g| match kind {
+            ExportKind::Sealed => {
+                moving::Snapshot::make_watched(&data, &vault, &g, &version, EXPORT_WAIT, &watch).map(Snap::Sealed)
+            }
+            ExportKind::Plain => {
+                let db = DbParts(engine);
+                moving::PlainSnapshot::make_watched(&data, &vault, &g, &version, EXPORT_WAIT, &watch, &db)
+                    .map(Snap::Plain)
+            }
+        });
         let snap = {
             let Some(s2) = me.upgrade() else { return };
             let mut st = s2.lock();
@@ -1145,10 +1275,39 @@ async fn make_export(State(app): State<AppState>, Admin(v): Admin, body: JsonBod
         // ready to download; its SHA-256 comes after, read once from the snapshot (nothing kept in memory)
         checksum_job(&me, pause.as_ref(), &vault, snap, &watch, &id2);
     });
-    v.audit(&app, "export-made", Some(&target("export", None, &id)), "Made an export file of the whole server.")
-        .await?;
+    let words = match kind {
+        ExportKind::Sealed => "Made an export file of the whole server (kind sealed: sealed with the recovery key).",
+        ExportKind::Plain => {
+            "Made an export file of the whole server (kind plain_no_secrets: without encryption, every secret left out)."
+        }
+    };
+    v.audit(&app, "export-made", Some(&target("export", None, &id)), words).await?;
     let view = s.lock().export.as_ref().map(|e| export_view(e, now)).unwrap_or(Value::Null);
     Ok((StatusCode::CREATED, Json(view)).into_response())
+}
+
+/// The database's settings and key/value store, read in the pause of a plain export's snapshot (the files of the
+/// key/value store are named by a keyed hash of this server's own, and its settings hold the MQTT password: both go
+/// into the file as what they mean).
+struct DbParts(Option<Arc<engine::Engine>>);
+
+impl moving::plain::Logical for DbParts {
+    fn write(&self, out: &mut moving::plain::LogicalOut) -> Result<(), moving::Error> {
+        let Some(e) = &self.0 else { return Ok(()) };
+        let bad = |w: &str, err: db::Error| moving::Error::Malformed(format!("{w}: {err}"));
+        let db = e.db();
+        let settings = db.settings().map_err(|err| bad("the settings", err))?;
+        out.settings(serde_json::to_value(settings).map_err(|err| moving::Error::Malformed(err.to_string()))?);
+        let kv = db.kv();
+        for u in kv.usage().map_err(|err| bad("the key/value store", err))? {
+            for k in kv.keys(&u.namespace).map_err(|err| bad("the key/value store", err))? {
+                if let Some(v) = kv.get(&u.namespace, &k).map_err(|err| bad("the key/value store", err))? {
+                    out.kv(&u.namespace, &k, &v)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn the_export<'a>(st: &'a mut SiteState, id: &str) -> ApiResult<&'a mut ExportSlot> {
@@ -1245,7 +1404,7 @@ async fn export_file(
         }
     };
     let size = snap.size();
-    let etag = format!("\"{}\"", snap.header().id);
+    let etag = format!("\"{}\"", snap.id());
     let if_range_ok = headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok()).is_none_or(|v| v.trim() == etag);
     let range = if if_range_ok {
         range_of(&headers, size).map_err(|()| {
@@ -1260,37 +1419,37 @@ async fn export_file(
     let (tx, rx) = tokio::sync::mpsc::channel(4);
     let (vault, s2, id2) = (app.vault.clone(), s.clone(), id.clone());
     tokio::task::spawn_blocking(move || {
-        use std::io::Read;
         // the download's start is saved (it keeps the file a day more), and its end, before the body ends
         s2.persist(&vault, &id2);
         let send = || {
-            let mut r = match snap.reader(&vault, from) {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
-                    return;
-                }
-            };
-            let mut left = len;
-            let mut buf = vec![0u8; 64 * 1024];
-            while left > 0 {
-                let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-                match r.read(&mut buf[..want]) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        left -= n as u64;
-                        if tx.blocking_send(Ok(bytes::Bytes::copy_from_slice(&buf[..n]))).is_err() {
-                            return;
+            /// Sends what is written, a piece at a time, counting it into the export's `sent_bytes`.
+            struct Sender<'a> {
+                tx: &'a tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>,
+                s: &'a MoveSite,
+                id: &'a str,
+                at: u64,
+            }
+            impl std::io::Write for Sender<'_> {
+                fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                    for piece in b.chunks(64 * 1024) {
+                        if self.tx.blocking_send(Ok(bytes::Bytes::copy_from_slice(piece))).is_err() {
+                            return Err(std::io::Error::other("the download stopped"));
                         }
-                        if let Some(e) = s2.lock().export.as_mut().filter(|e| e.id == id2) {
-                            e.sent_bytes = e.sent_bytes.max(from + (len - left));
+                        self.at += piece.len() as u64;
+                        if let Some(e) = self.s.lock().export.as_mut().filter(|e| e.id == self.id) {
+                            e.sent_bytes = e.sent_bytes.max(self.at);
                         }
                     }
-                    Err(e) => {
-                        let _ = tx.blocking_send(Err(e));
-                        return;
-                    }
+                    Ok(b.len())
                 }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut out = std::io::BufWriter::with_capacity(64 * 1024, Sender { tx: &tx, s: &s2, id: &id2, at: from });
+            let r = snap.write_from(&vault, from, len, &mut out).and_then(|_| Ok(std::io::Write::flush(&mut out)?));
+            if let Err(e) = r {
+                let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
             }
         };
         send();
@@ -1310,12 +1469,13 @@ async fn export_file(
     *res.status_mut() = if range.is_some() { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
     let h = res.headers_mut();
     let name = snap_name(&s, &id).unwrap_or_else(|| "sentry-mate.smexport".into());
+    let content_type = if name.ends_with(".tar") { "application/x-tar" } else { "application/octet-stream" };
     let put = |h: &mut HeaderMap, k: header::HeaderName, v: String| {
         if let Ok(v) = HeaderValue::from_str(&v) {
             h.insert(k, v);
         }
     };
-    put(h, header::CONTENT_TYPE, "application/octet-stream".into());
+    put(h, header::CONTENT_TYPE, content_type.into());
     put(h, header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\""));
     put(h, header::CONTENT_LENGTH, len.to_string());
     put(h, header::ETAG, etag);

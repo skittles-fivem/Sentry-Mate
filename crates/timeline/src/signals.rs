@@ -94,17 +94,9 @@ pub(crate) enum Field {
     EnergyAtDest,
     Navigating,
     Ota,
-    BmsState,
-    BmsHvState,
-    KeepWarm,
-    PtcLeft,
-    PtcRight,
-    PtcVolts,
-    HeatingActive,
-    WasteHeat,
 }
 
-pub(crate) const FIELDS: usize = Field::WasteHeat as usize + 1;
+pub(crate) const FIELDS: usize = Field::Ota as usize + 1;
 
 /// How a signal's value is read.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -329,18 +321,6 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     (F::Navigating, "UI_navRouteActive", Flag),
     // 0x343 (model3y-opendbc.dbc)
     (F::Ota, "VCRIGHT_OTAState", Flag),
-    // 0x212 (BMS_status): the controller's state and its high voltage state, as the DBC's codes (the battery health
-    // test may show as BMS_TEST 8 or BMS_DIAG 10: not confirmed), and the pack's request to keep it warm
-    (F::BmsState, "BMS_state", Number(Q::Plain, 0.0, 15.0)),
-    (F::BmsHvState, "BMS_hvState", Number(Q::Plain, 0.0, 7.0)),
-    (F::KeepWarm, "BMS_keepWarmRequest", Flag),
-    // 0x287: the PTC heaters' currents (A) and voltage (V), whose product is the heating power
-    (F::PtcLeft, "PTC_leftCurrentHV", Number(Q::Current, 0.0, 100.0)),
-    (F::PtcRight, "PTC_rightCurrentHV", Number(Q::Current, 0.0, 100.0)),
-    (F::PtcVolts, "PTC_voltageHV", Number(Q::Voltage, 0.0, 600.0)),
-    // 0x2E1 (multiplexed) and 0x241: the battery is being heated, and the waste heat asked for
-    (F::HeatingActive, "VCFRONT_isActiveHeatingBattery", Flag),
-    (F::WasteHeat, "VCFRONT_wasteHeatRequestType", Number(Q::Plain, 0.0, 2.0)),
 ];
 
 /// The position signals that go together, best first: (latitude, longitude, accuracy) of one message.

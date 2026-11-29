@@ -20,7 +20,7 @@ try { playwright = require('playwright'); } catch { /* not installed: skip */ }
 function devServer(pack) {
   return new Promise((resolve, reject) => {
     const child = spawn('python3', [path.join(UI_DIR, 'devserver', 'serve.py'), '--pack', path.join(UI_DIR, 'packs', pack),
-      '--port', '0', '--sse-interval-ms', '500', '--health-test', 'none'], { cwd: REPO_DIR, stdio: ['ignore', 'pipe', 'pipe'] });
+      '--port', '0', '--sse-interval-ms', '500'], { cwd: REPO_DIR, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '', err = '';
     const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`no dev server in 60 s: ${err}`)); }, 60000);
     child.stderr.on('data', (d) => { err = (err + d).slice(-5000); });

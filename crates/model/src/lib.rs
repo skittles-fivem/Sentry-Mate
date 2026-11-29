@@ -9,11 +9,9 @@
 use serde::{Deserialize, Serialize};
 
 pub mod gps;
-pub mod health;
 pub mod off_can;
 pub mod vehicle;
 
-pub use health::{HealthDetected, HealthOutcome, HealthPhase, HealthTest};
 pub use off_can::{OffCan, OffCanNow, Sourced};
 
 pub type CarId = u32;
@@ -835,34 +833,6 @@ pub struct SampleExtra {
     pub navigating: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update_installing: Option<bool>,
-    // The values the battery health test is told by. Unlike the other values here these are kept in the stored
-    // points (as is `plugged_in`), so a test is found from the stored history.
-    /// The battery's nominal full pack energy, kWh (0x352 page 0): what the Service mode's health test measures.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub full_pack_kwh: Option<f64>,
-    /// The battery controller's state, as the DBC's code (`BMS_state`: 0 standby, 1 drive, 2 support, 3 charge, ...
-    /// 8 test, 10 diag).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bms_state: Option<u8>,
-    /// The high voltage state, as the DBC's code (`BMS_hvState`: 0 down ... 4 up for charge, 6 up).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bms_hv_state: Option<u8>,
-    /// The charge status as the DBC's code (`BMS_uiChargeStatus`: 0 disconnected, 1 no power, 2 about to charge, 3
-    /// charging, 4 complete, 5 stopped); [`SampleExtra::charge_status`] is its word.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bms_charge_status: Option<u8>,
-    /// The battery controller asks to keep the pack warm (`BMS_keepWarmRequest`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub keep_warm: Option<bool>,
-    /// The power of the pack's PTC heaters, kW (left and right current times the heater voltage).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ptc_kw: Option<f64>,
-    /// The car is actively heating the battery (`VCFRONT_isActiveHeatingBattery`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub battery_heating_active: Option<bool>,
-    /// What the thermal system asks of the waste heat (`VCFRONT_wasteHeatRequestType`: 0 none, 1 partial, 2 full).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub waste_heat_type: Option<u8>,
 }
 
 /// The AC phases in use from the phase count the Tesla API gives (`charger_phases`, which TeslaFi and TeslaMate pass

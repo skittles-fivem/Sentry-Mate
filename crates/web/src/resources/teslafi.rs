@@ -443,7 +443,8 @@ fn failed(svc: &TeslafiService, id: Option<&str>, e: ServiceError) -> ApiError {
         "stale" => ApiError::stale_version(id.and_then(|i| svc.account(i).ok()).map_or(0, |a| a.version)),
         "account_exists" => ApiError::conflict(
             "account_exists",
-            "This TeslaFi token's car is already on another TeslaFi account here (or the token is another car's).",
+            "This TeslaFi token's car is already on another TeslaFi account here (or the token is another car's): give \
+             that account its token instead.",
         ),
         "car_taken" => ApiError::conflict("car_taken", "That car is already matched to another TeslaFi car."),
         "teslafi_refused" => ApiError::new(

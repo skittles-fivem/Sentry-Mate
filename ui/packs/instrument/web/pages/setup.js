@@ -10,7 +10,10 @@
 //        `log`, newest last, kept by the server: a reload shows it again; pages/move-log.js). Last resort when
 //        the old server is gone for good: POST /setup/move-here/finish with its recovery key.
 //      - Restore from an export file (POST /setup/restore, then PATCH chunks): the file and the recovery key
-//        are checked before the upload; then the upload, the checks and the switch.
+//        are checked before the upload; then the upload, the checks and the switch. A file without encryption
+//        (a .tar that begins with README.txt, found by its first 512 bytes) has no passwords and needs no recovery
+//        key: the page asks for the first admin's name and password instead, and at the end shows the new server's
+//        recovery key once, what to add again, and who to sign in as.
 //   3. After a move or a restore the server has the old server's accounts and nobody is signed in: sign in.
 
 import { h, replace, setVars } from '../shared/dom.js';
@@ -55,6 +58,14 @@ const RESTORE_STEPS = [
   ['switching', 'Switching', 'Takes the data'],
   ['done', 'Done', 'Sign in'],
 ];
+
+/** A file without encryption: a tar whose first entry is README.txt ("README.txt" and a NUL, "ustar" and a NUL at 257). */
+export function isPlainHeader(buf) {
+  const b = new Uint8Array(buf);
+  if (b.length < 263) return false;
+  const at = (o, text) => [...text].every((c, i) => b[o + i] === c.charCodeAt(0));
+  return at(0, 'README.txt') && b[10] === 0 && at(257, 'ustar') && b[262] === 0;
+}
 
 function toBase64(buf) {
   const b = new Uint8Array(buf);
@@ -299,16 +310,21 @@ export async function mount(ctx) {
   function restoreStep(resume = null) {
     let file = null;
     const fileErr = h('p', { class: 'form-error', hidden: true });
-    const fileInfo = h('span', { class: 'su-drop-sub' }, resume ? `Choose ${resume.file_name} (${bytes(resume.size)}) again.` : 'The .smexport file the old server made.');
-    const input = h('input', { class: 'su-file-input', type: 'file', accept: '.smexport,application/octet-stream', 'aria-label': 'Export file',
+    const fileInfo = h('span', { class: 'su-drop-sub' }, resume ? `Choose ${resume.file_name} (${bytes(resume.size)}) again.` : 'The .smexport file (or the .tar without encryption) the old server made.');
+    const input = h('input', { class: 'su-file-input', type: 'file', accept: '.smexport,.tar,application/octet-stream,application/x-tar', 'aria-label': 'Export file',
       onchange: () => { const x = input.files?.[0]; if (x) pick(x); } });
     const drop = h('label', { class: 'su-drop' }, input, h('span', { class: 'su-drop-ic' }, icon('upload')),
       h('span', { class: 'su-drop-main' }, 'Choose the export file, or drop it here'), fileInfo);
-    function pick(x) {
+    let plain = false;
+    async function pick(x) {
       file = x;
       fileErr.hidden = true;
       replace(fileInfo, h('b', { class: 'mono' }, x.name), ` · ${bytes(x.size)}`);
       drop.classList.add('su-drop--chosen');
+      // the first 512 bytes say which kind it is: a tar that begins with README.txt has no secrets and no key
+      let p = false;
+      try { p = isPlainHeader(await x.slice(0, 512).arrayBuffer()); } catch { /* read below, with the upload */ }
+      if (file === x) setPlain(p);
     }
     ctx.on(drop, 'dragover', (e) => { e.preventDefault(); drop.classList.add('su-drop--over'); });
     ctx.on(drop, 'dragleave', () => drop.classList.remove('su-drop--over'));
@@ -318,8 +334,26 @@ export async function mount(ctx) {
     const key = field({ label: 'The old server\'s recovery key', name: 'recovery_key', required: true,
       hint: 'The SMRK- line saved when the old server was set up. It is checked, with the file, before the upload starts.',
       attrs: { autocomplete: 'off', spellcheck: 'false', autocapitalize: 'characters', placeholder: 'SMRK-…', class: 'input mono' } });
+    // a file without encryption: the first admin is made here, because no password came across
+    const aname = field({ label: 'Your name for signing in', name: 'admin_name', required: false, hint: '1 to 64 characters. You type it every time you sign in.',
+      attrs: { autocomplete: 'username', autocapitalize: 'none', spellcheck: 'false', maxlength: '64' } });
+    const apass = field({ label: 'Password', name: 'admin_password', type: 'password', hint: 'A few words in a row are easy to remember and hard to guess.',
+      attrs: { autocomplete: 'new-password' } });
+    const aagain = field({ label: 'Password again', name: 'again', type: 'password', attrs: { autocomplete: 'new-password' } });
+    const plainNote = line('info', 'This file has no passwords in it',
+      'It was made without encryption, with every secret left out, so there is no recovery key to type. Make the first admin account here; the other accounts come across and each needs a new password. After the restore you add your integrations again (Tesla, TeslaFi, MQTT, the CAN Bridge tokens).');
+    plainNote.hidden = true;
+    const adminFields = [aname, apass, aagain];
+    function setPlain(p) {
+      plain = p;
+      key.el.hidden = p; key.input.required = !p;
+      plainNote.hidden = !p;
+      for (const x of adminFields) { x.el.hidden = !p; x.input.required = p; }
+    }
+    key.input.required = true;
+    for (const x of adminFields) x.el.hidden = true;
     const f = form({
-      fields: [key], submit: resume ? 'Check and carry on' : 'Check and upload',
+      fields: [key, ...adminFields], submit: resume ? 'Check and carry on' : 'Check and upload',
       extra: null,
       secondary: resume ? btn('Give up this upload', () => giveUp(resume), { kind: 'ghost', ic: 'x' }) : back(),
       async onSubmit(v) {
@@ -329,10 +363,28 @@ export async function mount(ctx) {
           return;
         }
         let r;
+        let sent;
         try {
           const head = await file.slice(0, Math.min(65536, file.size)).arrayBuffer();
-          r = await ctx.api.post('setup/restore', { name: file.name, size: file.size, recovery_key: v.recovery_key.trim(), header: toBase64(head) });
+          plain = isPlainHeader(head.slice(0, 512));
+          sent = plain;
+          if (plain) {
+            setPlain(true);
+            if (v.admin_password !== v.again) { aagain.setError('The two passwords are not the same.'); aagain.input.focus(); return; }
+            if (!(await passwordOk(v.admin_name.trim(), v.admin_password, apass.input))) return;
+          }
+          const body = { name: file.name, size: file.size, header: toBase64(head) };
+          if (plain) Object.assign(body, { admin_name: v.admin_name.trim(), admin_password: v.admin_password });
+          else body.recovery_key = v.recovery_key.trim();
+          r = await ctx.api.post('setup/restore', body);
         } catch (e) {
+          if (sent && e.status === 422 && (e.fields?.admin_name || e.fields?.admin_password)) {
+            if (e.fields.admin_name) aname.setError(e.fields.admin_name);
+            if (e.fields.admin_password) apass.setError(e.fields.admin_password);
+            (e.fields.admin_name ? aname : apass).input.focus();
+            return;
+          }
+          if (sent && e.status === 400 && e.fields?.recovery_key) { f.setMessage('This file needs no recovery key. Choose the file again.'); return; }
           if (e.code === 'not_an_export') { fileErrSet('This is not a Sentry Mate export file. Choose the .smexport file the old server made (Settings: Server and access, Download export file).'); return; }
           if (e.code === 'export_too_new') { fileErrSet('A newer Sentry Mate made this file. Update this server first (on TrueNAS: Apps, Update), then choose it again.'); return; }
           if (e.code === 'wrong_recovery_key') { key.setError('This key does not open this file. Use the recovery key of the server that made it.'); key.input.select(); return; }
@@ -351,15 +403,16 @@ export async function mount(ctx) {
       },
     });
     f.el.prepend(h('div', { class: 'form-row' }, h('span', { class: 'form-label' }, 'Export file'), drop, fileErr));
+    f.el.insertBefore(plainNote, aname.el);
     paint(true,
       crumbs(2, 'Restore'),
       h('h1', { id: 'auth-title' }, resume ? 'Carry on with the upload' : 'Restore from an export file'),
       resume
         ? line('info', `The upload of ${resume.file_name} stopped at ${bytes(resume.received)} of ${bytes(resume.size)} (${pctText(resume.received, resume.size)}).`,
-          'The part sent is kept. Choose the same file and type the recovery key again: it carries on from there.')
+          'The part sent is kept. Choose the same file and type the recovery key (or the admin\'s name and password) again: it carries on from there.')
         : h('div', { class: 'su-where' },
           h('p', { class: 'su-where-head' }, icon('info', 'ico--sm'), 'Where the file comes from'),
-          h('p', { class: 'su-where-text' }, 'On the old server: ', h('b', null, 'Settings: Server and access'), ', ', h('b', null, 'Download export file'), '. It ends in .smexport and never holds the key file: it opens only with the recovery key.')),
+          h('p', { class: 'su-where-text' }, 'On the old server: ', h('b', null, 'Settings: Server and access'), ', ', h('b', null, 'Download export file'), '. It ends in .smexport and never holds the key file: it opens only with the recovery key. A file made without encryption ends in .tar: it needs no key, you make the first admin here.')),
       f.el,
       h('ul', { class: 'su-rules' },
         h('li', null, 'Your browser sends the file, so keep this page open until the upload is done. The checks after it run on the server.'),
@@ -524,7 +577,16 @@ export async function mount(ctx) {
         ? h('p', { class: 'note su-halfway' }, h('b', null, 'If it stops half way:'), ' nothing on the old server changes. A lost connection is tried again by itself and it carries on where it stopped. Closing this page does not stop it: open the address again and type the set-up code to follow it.')
         : h('p', { class: 'note su-halfway' }, h('b', null, 'If it stops half way:'), ' nothing is used until every part is checked. An upload that stopped carries on when you choose the same file again.');
       const giveBtn = btn(move ? 'Give up the move' : 'Give up the restore', () => giveUp(S.job), { kind: 'ghost', ic: 'x' });
-      if (k === 'done') replace(J.acts, h('div', { class: 'row su-acts' }, btn('Sign in', () => goSignIn(null), { kind: 'primary', ic: 'user' })));
+      if (k === 'done' && j.result?.kind === 'plain_no_secrets') {
+        const saved = h('input', { type: 'checkbox', id: 'su-saved' });
+        const go = btn('Sign in', () => goSignIn(null), { kind: 'primary', ic: 'user' });
+        go.disabled = true;
+        saved.addEventListener('change', () => { go.disabled = !saved.checked; });
+        replace(J.acts,
+          h('label', { class: 'check su-saved', for: 'su-saved' }, saved, h('span', null, 'I have saved the recovery key somewhere safe, away from this server')),
+          h('p', { class: 'note' }, 'Page closed before the tick? Nothing is lost: the server keeps a copy until an admin confirms it in Settings: Server and access (Show the key again).'),
+          h('div', { class: 'row su-acts' }, go));
+      } else if (k === 'done') replace(J.acts, h('div', { class: 'row su-acts' }, btn('Sign in', () => goSignIn(null), { kind: 'primary', ic: 'user' })));
       else if (k === 'failed') replace(J.acts, h('div', { class: 'row su-acts' }, btn('Choose another file', () => clearFailed(() => restoreStep()), { kind: 'primary', ic: 'upload' }), btn('Back to the three choices', () => clearFailed(() => choose()), { kind: 'ghost', ic: 'arrow-l' })));
       else if (k === 'none') replace(J.acts, halfway);
       else if (k === 'resume') replace(J.acts, h('div', { class: 'row su-acts' }, btn('Choose the file again', () => restoreStep(S.job), { kind: 'primary', ic: 'upload' }), giveBtn), halfway);
@@ -621,8 +683,30 @@ export async function mount(ctx) {
         f.el));
   }
 
+  // a restore of a file without encryption: the admin made here, what to add again, the new recovery key (once)
+  function plainResult(j) {
+    const r = j.result || {};
+    const others = Math.max(0, (r.accounts || 1) - 1);
+    return [
+      line('ok', `Your data from ${r.file_name || j.file_name} is here`,
+        `${count(r.accounts)} ${r.accounts === 1 ? 'account' : 'accounts'} and ${count(r.cars)} ${r.cars === 1 ? 'car' : 'cars'}, finished ${dateTime(r.at_ms, tz)}.`),
+      j.skipped?.length ? h('p', { class: 'note' }, `Not carried, because the old server couldn't read ${j.skipped.length === 1 ? 'it' : 'them'}: `, j.skipped.map((s, i) => [i ? ', ' : '', h('span', { class: 'mono' }, s.path)]), '.') : null,
+      h('div', { class: 'su-where' },
+        h('p', { class: 'su-where-head' }, icon('check', 'ico--sm'), 'What is left to do'),
+        h('ol', { class: 'su-howto' },
+          h('li', null, h('b', null, 'Sign in'), ' as ', h('b', { class: 'mono' }, r.admin || DASH), ' with the password you chose here. Nobody is signed in yet.'),
+          others ? h('li', null, `The ${others === 1 ? 'other account needs' : `other ${others} accounts need`} a new password (they show "Password needed"): an admin sets them in Settings: Server and access.`) : null,
+          (r.add_again || []).length ? h('li', null, h('b', null, 'Add again:'), h('ul', { class: 'su-addagain' }, r.add_again.map((x) => h('li', null, x)))) : null,
+          h('li', null, 'Delete the .tar file once this server runs: it is not encrypted and holds your car\'s history.'))),
+      h('p', { class: 'su-where-head su-keyhead' }, icon('lock', 'ico--sm'), 'This server\'s new recovery key'),
+      h('p', { class: 'note' }, h('b', null, 'It is shown only now, once.'), ' It opens this server\'s data if its key file is ever lost, and the encrypted export files it makes. Keep it away from the server.'),
+      r.recovery_key ? keyBox(r.recovery_key, { ms: r.at_ms, tz, why: 'restored' }) : null,
+    ];
+  }
+
   function result(j) {
     const r = j.result || {};
+    if (r.kind === 'plain_no_secrets') return plainResult(j);
     const move = j.kind === 'move_here';
     const here = globalThis.location.hostname;
     return [

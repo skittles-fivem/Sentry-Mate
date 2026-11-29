@@ -382,9 +382,10 @@ fn failed(svc: &TeslaService, id: Option<&str>, e: ServiceError) -> ApiError {
             "Too many sign-ins are open: finish one, or wait ten minutes for them to run out.",
         ),
         "stale" => ApiError::stale_version(id.and_then(|i| svc.account(i).ok()).map_or(0, |a| a.version)),
-        "account_exists" => {
-            ApiError::conflict("account_exists", "The cars of this Tesla account are already on another one here.")
-        }
+        "account_exists" => ApiError::conflict(
+            "account_exists",
+            "The cars of this Tesla account are already on another one here: give that account its token instead.",
+        ),
         "car_taken" => ApiError::conflict("car_taken", "That car is already matched to another Tesla vehicle."),
         "invalid" => ApiError::invalid("pasted_url", &capitalized(&e.to_string())),
         "tesla_refused" => ApiError::new(

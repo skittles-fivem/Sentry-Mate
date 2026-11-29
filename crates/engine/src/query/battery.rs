@@ -359,32 +359,6 @@ fn charge_reading(ch: &Charge, buffer: Option<f64>, pc: PerCharge) -> Option<Rea
     })
 }
 
-/// The readings of the battery health tests that ran through (the pack's full energy after each, at its end): the
-/// usable energy is that less the buffer the pack named, else the full energy itself.
-fn health_readings(e: &Engine, car: CarId, buffer: Option<f64>) -> QResult<Vec<Reading>> {
-    let mut out = Vec::new();
-    for (t, _) in super::health_test::stored(e, car)? {
-        let (Some(end), Some(full)) = (t.end_ms.filter(|_| t.outcome == model::HealthOutcome::Done), t.nfp_after_kwh)
-        else {
-            continue;
-        };
-        out.push(Reading {
-            t_ms: end,
-            odometer_km: r(t.odometer_km, 1),
-            full_pack_kwh: r(Some(full), 2),
-            usable_kwh: r(Some(full - buffer.unwrap_or(0.0)), 2),
-            from: super::Sources::of(model::Source::Live, model::Inputs::SMO),
-            method: "health_test",
-            charge: Some(super::health_test::id_word(t.id)),
-            usable_basis: "health_test",
-            energy_added_kwh: r(t.charged_kwh, 3),
-            stored_kwh: None,
-            readings: None,
-        });
-    }
-    Ok(out)
-}
-
 /// A day's pack reading as a row: usable is the full pack less the day's buffer, else less `recent_buffer` (the
 /// newest one the pack named), else the full pack (`usable_basis` says which).
 fn pack_reading_row(p: &PackReading, recent_buffer: Option<f64>) -> Option<Reading> {
@@ -1034,10 +1008,6 @@ pub struct Battery {
     pub lifetime: Value,
     /// The pack's replacement, when there was one: `{ replaced_ms, source: "owner" | "detected" }` (nulls when not).
     pub pack: Value,
-    /// The battery health tests found in the car's history, newest first ([`super::health_test::view`]).
-    pub health_tests: Vec<Value>,
-    /// The one going on now, else null.
-    pub current_test: Value,
     pub notes: Vec<&'static str>,
 }
 
@@ -1203,7 +1173,6 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
             "regen_kwh": null, "drive_kwh": null, "standing_kwh": null, "equivalent_cycles": null, "basis": null,
         }),
     };
-    let (health_tests, current_test) = super::health_test::battery_part(e, car, crate::now_ms())?;
     Ok(scoped(
         &c,
         Battery {
@@ -1245,8 +1214,6 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
             ),
             lifetime,
             pack: pack_json(swap),
-            health_tests,
-            current_test,
             notes,
         },
     ))
@@ -1427,20 +1394,6 @@ pub fn capacity(
                 }
                 Ok(true)
             })?;
-            // the battery health tests that ran through: the pack's full energy after them, one reading each
-            for rd in health_readings(e, car, buffer)? {
-                if rd.t_ms < a || rd.t_ms >= b {
-                    continue;
-                }
-                if let (Some(o), Some(u)) = (rd.odometer_km, rd.usable_kwh)
-                    && rd.t_ms >= since
-                {
-                    tr.add(o, u, rd.t_ms);
-                }
-                if keep(&rd) {
-                    page.offer(key_of(&rd), rd);
-                }
-            }
             let mut rest: Vec<Reading> = page.rows.into_iter().map(|(_, rd)| rd).collect();
             let more = rest.len() > limit;
             rest.truncate(limit);

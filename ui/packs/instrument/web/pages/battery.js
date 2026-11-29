@@ -30,7 +30,6 @@ import { flash } from '../core/flash.js';
 import { rpx } from '../core/display.js';
 import { srcMark, srcText, srcShort } from '../core/source.js';
 import { onRows } from '../shared/live.js';
-import { healthTestCard } from './battery-health-test.js';
 const CL_IDLE = 'Point at the chart for the values at a time.';
 const LIFE_KINDS = ['smo', 'tesla_api', 'teslafi_api', 'teslamate_local', 'import'];
 const LIFE_WORDS = { smo: 'SMO', tesla_api: 'the Tesla API', teslafi_api: 'TeslaFi', teslamate_local: 'local TeslaMate', import: 'imported history' };
@@ -287,12 +286,6 @@ export async function mount(ctx) {
         vars: { '--w': rng.full_new_km && rng.full_now_km ? `${Math.min(100, (rng.full_now_km / rng.full_new_km) * 100)}%` : '0%' } }, h('i')),
       note('The car’s range estimate scales with its own energy factor, so it drops in step with capacity. Your real range depends on speed, weather and climate; see Efficiency.'));
     capWait.replaceWith(capPanel); rangeWait.replaceWith(rangePanel);
-    // Tesla's Service mode battery health test, when the car has had one
-    htCard = healthTestCard(ctx, bat);
-    if (htCard) {
-      htSlot.replaceWith(htCard.el);
-      await htCard.ready.catch((e) => { if (e?.name !== 'AbortError') htCard.el.append(errorState(e, { compact: true, home: false })); });
-    }
   };
 
   /* ---------- Lifetime totals: GET totals (once per input too) */
@@ -311,8 +304,6 @@ export async function mount(ctx) {
     settings = s;
     refWait.replaceWith(referencePanel());
   };
-  let htCard = null; // the battery health test card (pages/battery-health-test.js), when the car has had a test
-  const htSlot = h('div', { class: 'bat-ht-slot', hidden: true });
   const capWait = waitPanel('Capacity and health', 'battery', 'bat-cap'), rangeWait = waitPanel('Full-charge range', 'gauge', 'bat-range');
   const lifeWait = waitPanel('Lifetime totals', 'odo', 'bat-life'), refWait = waitPanel('Reference values', 'settings', 'bat-ref');
   nowSlot.append(h('div', { class: 'skel skel--block', 'aria-hidden': 'true' }));
@@ -333,7 +324,7 @@ export async function mount(ctx) {
   const vdSlot = h('div', { class: 'vd-slot' });
 
   replace(ctx.view, h('div', { class: 'battery-page' },
-    head, htSlot,
+    head,
     h('div', { class: 'bat-grid' },
       panel({ title: 'Now', icon: 'live', cls: 'bat-nowp', side: nowSide }, nowSlot),
       capWait,
@@ -361,8 +352,7 @@ export async function mount(ctx) {
   onRows(ctx.api, { car: cid, kinds: ['drives', 'charges', 'states', 'visits'], waitMs: 1500, run: () => { if (ctx.alive()) ctx.refresh(); } });
   // ready once every section has its data: the charts and the parked list are part of the first render
   if (ctx.alive()) ctx.ready();
-  // back, forward or a link to the same page with another health test: taken in place
-  return { onQuery: (query) => htCard?.onQuery(query) };
+  return {};
 
   /* ================================================================ sections */
 

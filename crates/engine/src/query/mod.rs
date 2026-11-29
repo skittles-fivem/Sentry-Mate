@@ -23,7 +23,6 @@ pub mod drives;
 pub mod firmware;
 pub mod fleet;
 pub mod gapfill;
-pub mod health_test;
 pub mod imports;
 pub mod keys;
 pub mod logbook;

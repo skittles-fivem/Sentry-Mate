@@ -18,8 +18,10 @@ import base64
 import binascii
 import hashlib
 import json
+import io
 import re
 import secrets
+import tarfile
 import threading
 import time
 
@@ -85,6 +87,30 @@ EXPORT_PROFILES = {
 }
 EXPORT_FAILURE = ("no_space", "not enough space: 18.4 GB are needed (with 2 GB to spare), 6.1 GB are free",
                   "Free some space on the data disk, then make the export again.")
+
+# The second kind of export file: a readable .tar with every secret left out (kind "plain_no_secrets"). It has a
+# fourth step, `decrypting`: the server reads every file once, opened, for its length and checksum.
+EXPORT_KINDS = ("sealed", "plain_no_secrets")
+PLAIN_DECRYPT_MS = {"quick": 1_000, "slow": 60_000, "stall": 60_000, "fail": 60_000}
+PLAIN_LEFT_OUT = [
+    {"what": "the Tesla account sign-in", "files": 2, "why": "A sign-in token lets anyone act as the Tesla account."},
+    {"what": "the TeslaFi token", "files": 1, "why": "The token reads the car's data from TeslaFi."},
+    {"what": "the MQTT password", "files": 1, "why": "It opens the broker the live figures go through."},
+    {"what": "the CAN Bridge upload tokens", "files": 3, "why": "Whoever holds one can send logs to this server."},
+    {"what": "the TeslaMate backups and other files uploaded to import", "files": 2,
+     "why": "they can hold TeslaMate's own Tesla tokens: the imported history is carried; upload the backup again to import it again"},
+    {"what": "accounts' passwords and two-step secrets", "files": 1, "why": "Hashes and secrets of every account are left out."},
+    {"what": "the key file and the recovery key", "files": 2, "why": "They open the sealed data of this server."},
+]
+PLAIN_ADD_AGAIN = [
+    "Tesla account: sign in again in Settings: Integrations.",
+    "TeslaFi token: paste it again in Settings: Integrations.",
+    "MQTT password: type it again in Settings: Integrations.",
+    "CAN Bridge upload tokens: make new ones in Settings: Cars and put them in the CAN Bridge.",
+    "Other accounts' passwords: each person needs a new password (an admin sets it in Settings: Server and access).",
+]
+PLAIN_NOTICE_MS = 30 * DAY  # the notice after a plain restore stays this long
+PLAIN_TAR_NAMES = ("README.txt", "manifest.json", "cars.json", "settings.json", "places.json")
 
 # The first label of the address given to "Move here" picks what the made-up old server does.
 SCENARIOS = {
@@ -576,6 +602,8 @@ def refuses_changes(st, now):
 
 
 def _export_bytes(e):
+    if e.get("_bytes") is None and _plain(e):
+        e["_bytes"] = plain_tar(e["id"])
     if e.get("_bytes") is None:
         head = json.dumps({"export": e["id"], "app": APP_VERSION, "made_ms": e["made_ms"], "files": EXPORT_FILES,
                            "made_up": True}).encode() + b"\n"
@@ -585,12 +613,51 @@ def _export_bytes(e):
     return e["_bytes"]
 
 
-def _export_progress(done, total, files_done, files_total, phase, step, started, phase_ms, progress_ms, per_s, now):
+def plain_tar(eid):
+    """A small made-up .tar (readable, no secrets): README.txt first, as the real file begins."""
+    buf = io.BytesIO()
+    files = {
+        "README.txt": b"Sentry Mate export without encryption.\nEvery secret is left out; add your integrations again.\n",
+        "manifest.json": json.dumps({"export": eid, "app": APP_VERSION, "kind": "plain_no_secrets",
+                                     "made_up": True}).encode() + b"\n",
+        "cars.json": json.dumps([{"id": "c1", "name": "Comet"}]).encode() + b"\n",
+        "settings.json": b"{}\n",
+        "places.json": b"[]\n",
+    }
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+        for name in PLAIN_TAR_NAMES:
+            ti = tarfile.TarInfo(name)
+            ti.size = len(files[name])
+            ti.mtime = 1_700_000_000
+            tf.addfile(ti, io.BytesIO(files[name]))
+    return buf.getvalue()
+
+
+def _plain(e):
+    return e.get("kind") == "plain_no_secrets"
+
+
+def _export_size(e):
+    return len(_export_bytes(e))
+
+
+def _profile(e):
+    """The profile of an export: a plain one has its fourth step and carries its own small tar."""
+    p = EXPORT_PROFILES[e.get("profile", "quick")]
+    if not _plain(e):
+        return p
+    p = dict(p, decrypt_ms=PLAIN_DECRYPT_MS[e.get("profile", "quick")])
+    if e.get("profile", "quick") == "quick":
+        p.update(files=len(PLAIN_TAR_NAMES), bytes=_export_size(e))
+    return p
+
+
+def _export_progress(done, total, files_done, files_total, phase, step, started, phase_ms, progress_ms, per_s, now, steps=3):
     known = total is not None
     pct = None if not known else round(1000 * done / total) / 10 if total else 100.0
     eta = -(-(total - done) // per_s) if known and per_s else None
     quiet = max(0, now - progress_ms)
-    return {"phase": phase, "step": step, "steps": 3, "files_done": files_done, "files_total": files_total,
+    return {"phase": phase, "step": step, "steps": steps, "files_done": files_done, "files_total": files_total,
             "bytes_done": done, "bytes_total": total, "percent": pct, "bytes_per_s": per_s, "eta_s": eta,
             "started_ms": started, "phase_started_ms": phase_ms, "progress_ms": progress_ms, "quiet_ms": quiet,
             "stalled": quiet >= EXPORT_STALL_MS}
@@ -598,7 +665,8 @@ def _export_progress(done, total, files_done, files_total, phase, step, started,
 
 def _export_timeline(e, now):
     """Where an export is at `now`: (phase, progress or None, ready_ms or None, failed_ms or None)."""
-    p = EXPORT_PROFILES[e.get("profile", "quick")]
+    p = _profile(e)
+    steps = 4 if _plain(e) else 3
     t0 = e["made_ms"]
     t = now - t0
     c_end = p["count_ms"]
@@ -608,9 +676,9 @@ def _export_timeline(e, now):
         f = t / c_end
         files = int(p["files"] * f)
         return "counting", _export_progress(int(p["bytes"] * f), None, files, None, "counting", 1, t0, t0,
-                                     now, None, now), None, None
+                                     now, None, now, steps), None, None
     if t < w_end:  # waiting for the writes under way: nothing moves
-        return "waiting", _export_progress(0, 0, 0, 0, "waiting", 2, t0, t0 + c_end, t0 + c_end, None, now), None, None
+        return "waiting", _export_progress(0, 0, 0, 0, "waiting", 2, t0, t0 + c_end, t0 + c_end, None, now, steps), None, None
     rate = p["bytes"] * 1000 // p["collect_ms"]
     stop = p.get("stall_at") or p.get("fail_at")
     stop_ms = w_end + int(p["collect_ms"] * stop) if stop else None
@@ -622,13 +690,21 @@ def _export_timeline(e, now):
         moving = not (stop_ms and t >= stop_ms)
         return "collecting", _export_progress(int(p["bytes"] * f), p["bytes"], int(p["files"] * f), p["files"],
                                        "collecting", 3, t0, t0 + w_end, t0 + at,
-                                       rate if moving else 0, now), None, None
+                                       rate if moving else 0, now, steps), None, None
+    if _plain(e):  # step 4: every file read once, opened, for its length and checksum
+        d_end = k_end + p["decrypt_ms"]
+        if t < d_end:
+            f = (t - k_end) / p["decrypt_ms"]
+            return "decrypting", _export_progress(int(p["bytes"] * f), p["bytes"], int(p["files"] * f), p["files"],
+                                                  "decrypting", 4, t0, t0 + k_end, now, rate, now, steps), None, None
+        return "ready", None, t0 + d_end, None
     return "ready", None, t0 + k_end, None
 
 
 def export_view(e, now):
     phase, progress, ready_ms, failed_ms = _export_timeline(e, now)
-    out = {"id": e["id"], "state": "preparing", "phase": phase, "progress": progress, "checksum": None,
+    out = {"id": e["id"], "kind": e.get("kind", "sealed"), "left_out": None, "add_again": None,
+           "state": "preparing", "phase": phase, "progress": progress, "checksum": None,
            "sha256": None, "problem": None, "now_ms": now, "file_name": e["file_name"], "files": None,
            "bytes": None, "size": None, "sent_bytes": e["sent_bytes"], "made_ms": e["made_ms"], "expires_ms": None,
            "url": None, "skipped": [], "error": None}
@@ -637,7 +713,8 @@ def export_view(e, now):
         out.update(state="failed", phase="failed", error=message,
                    problem={"code": code, "message": message, "what_to_do": what})
     elif ready_ms is not None:
-        p = EXPORT_PROFILES[e.get("profile", "quick")]
+        p = _profile(e)
+        size = _export_size(e) if _plain(e) else EXPORT_SIZE
         expires = min(e["made_ms"] + EXPORT_KEEP_MOST_MS, max(e["made_ms"], e["last_download_ms"] or 0)
                       + (ready_ms - e["made_ms"]) + EXPORT_KEEP_MS)
         state = "expired" if now >= expires else "ready"
@@ -649,13 +726,16 @@ def export_view(e, now):
                             "bytes_per_s": None, "eta_s": None, "quiet_ms": None, "stalled": False, "error": None}
                 out["sha256"] = hashlib.sha256(_export_bytes(e)).hexdigest()
             else:
-                checksum = _export_progress(EXPORT_SIZE * sha_t // p["sha_ms"], EXPORT_SIZE, 0, 0, "checking", 3,
-                                     e["made_ms"], ready_ms, now, EXPORT_SIZE * 1000 // p["sha_ms"], now)
+                checksum = _export_progress(size * sha_t // p["sha_ms"], size, 0, 0, "checking", 3,
+                                     e["made_ms"], ready_ms, now, size * 1000 // p["sha_ms"], now)
                 checksum.update(state="working", error=None)
             out.update(checksum=checksum, files=p["files"],
-                       bytes=EXPORT_SIZE - 4096 if p["bytes"] == EXPORT_SIZE - 4096 else p["bytes"], size=EXPORT_SIZE, expires_ms=expires,
+                       bytes=size - 4096 if p["bytes"] == EXPORT_SIZE - 4096 else p["bytes"], size=size, expires_ms=expires,
                        url=f"/api/v1/system/exports/{e['id']}/file",
                        skipped=[{"path": "lost+found", "why": "this server can't read it (not carried)"}])
+            if _plain(e):
+                out.update(left_out=[dict(x) for x in PLAIN_LEFT_OUT], add_again=list(PLAIN_ADD_AGAIN),
+                           files=len(PLAIN_TAR_NAMES) if e.get("profile", "quick") == "quick" else p["files"])
     return out
 
 
@@ -674,19 +754,27 @@ def list_exports(req):
 def post_export(req):
     st = req.store
     body = req.json(required=False)
-    _only(body, ("password", "two_step"))
+    _only(body, ("password", "two_step", "kind"))
+    kind = body.get("kind", "sealed")
+    if kind is None:
+        kind = "sealed"
+    if kind not in EXPORT_KINDS:
+        raise bad_input({"kind": 'Must be "sealed" or "plain_no_secrets".'})
     _reauth(req, body)
     for e in st.exports.values():
         if export_view(e, req.now)["state"] == "preparing":
             raise conflict("export_preparing", "An export is being prepared. Wait a few seconds for it.")
     eid = st.new_id("ex")
     day = time.strftime("%Y-%m-%d", time.gmtime(req.now / 1000))
-    e = {"id": eid, "made_ms": req.now, "file_name": f"sentry-mate-{day}.smexport", "sent_bytes": 0,
+    plain = kind == "plain_no_secrets"
+    e = {"id": eid, "made_ms": req.now, "kind": kind,
+         "file_name": f"sentry-mate-{day}-plain.tar" if plain else f"sentry-mate-{day}.smexport", "sent_bytes": 0,
          "last_download_ms": None, "_bytes": None, "profile": st.export_profile}
     with st.lock:
         st.exports.clear()  # one export at a time: a new one replaces the one there was
         st.exports[eid] = e
-    st.record(req.account, "export-made", f"export:{eid}", "Made an export file of the whole server.")
+    st.record(req.account, "export-made", f"export:{eid}", "Made an export file of the whole server." if not plain
+              else "Made an export file of the whole server, not encrypted, with every secret left out.")
     out = export_view(e, req.now)
     out["_created"] = True
     return out
@@ -741,7 +829,7 @@ def export_file(req):
         if e["last_download_ms"] is None:
             req.store.record(req.account, "export-downloaded", f"export:{e['id']}", "Downloaded the export file.")
         e["last_download_ms"] = req.now
-    return Response(status, part, "application/octet-stream", headers)
+    return Response(status, part, "application/x-tar" if _plain(e) else "application/octet-stream", headers)
 
 
 def _key_file_there(st):
@@ -840,7 +928,7 @@ def _base(job):
     return {"id": job["id"], "kind": job["kind"], "state": None, "started_ms": job["started_ms"],
             "from": job.get("from"), "file_name": job.get("file_name"), "size": job.get("size"),
             "received": job.get("received"), "progress": None, "problem": None, "result": None, "skipped": [],
-            "log": []}
+            "log": [], "export_kind": job.get("export_kind")}
 
 
 def _copy_lines(t0, t1, files):
@@ -999,9 +1087,13 @@ def _move_here_view(job, now):
 def _result(job, at, forced):
     host = (job.get("host") or "").lower()
     same = host in ("127.0.0.1", "localhost", "::1")
-    return {"at_ms": at, "from": job.get("from"), "file_name": job.get("file_name"), "forced": forced,
-            "same_machine": same, "accounts": 3, "cars": MOVE_CARS,
-            "cert_sha256": DEV_CERT_SHA256}
+    out = {"at_ms": at, "from": job.get("from"), "file_name": job.get("file_name"), "forced": forced,
+           "same_machine": same, "accounts": 3, "cars": MOVE_CARS,
+           "cert_sha256": DEV_CERT_SHA256, "kind": "sealed", "admin": None, "add_again": None, "recovery_key": None}
+    if job.get("export_kind") == "plain_no_secrets":
+        out.update(kind="plain_no_secrets", admin=job["admin_name"], add_again=list(PLAIN_ADD_AGAIN),
+                   recovery_key=job["new_recovery_key"])
+    return out
 
 
 def _restore_view(job, now):
@@ -1045,6 +1137,40 @@ def advance(st, now):
             if st.needs_setup:
                 st.seed_accounts(now)
                 st.needs_setup = False
+                if job.get("export_kind") == "plain_no_secrets":
+                    _plain_restored(st, job, now)
+
+
+def _plain_restored(st, job, now):
+    """A plain file brings no password hashes: the first admin is made here, the others need a password."""
+    at = job["uploaded_ms"] + RESTORE_CHECK_MS + RESTORE_SWITCH_MS
+    for a in st.accounts.values():
+        a["password"] = None
+        a["password_needed"] = True
+        a["two_step"] = False
+        a.pop("recovery_codes", None)
+    admin = st.accounts["a1"]
+    admin.update(name=job["admin_name"], password=job["admin_password"], password_needed=False, role="admin",
+                 cars="all")
+    st.recovery_key = job["new_recovery_key"]
+    st.recovery_key_saved = False
+    if not any(n["code"] == "recovery_key_unsaved" for n in st.notices):
+        st.notices.append({"code": "recovery_key_unsaved", "level": "info",
+                           "message": "Save the vault recovery key file somewhere safe.", "since_ms": at,
+                           "fix_link": "/settings/server"})
+    st.plain_restore = {"at_ms": at, "items": list(PLAIN_ADD_AGAIN)}
+    st.record(None, "setup-restore-plain", None, f"Restored a plain export; {admin['name']} is the first admin.")
+
+
+def plain_notices(req):
+    """The admins' notice for 30 days after a plain restore (/api/v1/notices)."""
+    pr = getattr(req.store, "plain_restore", None)
+    if not pr or req.now - pr["at_ms"] > PLAIN_NOTICE_MS:
+        return []
+    return [{"code": "plain_restore_add_again", "level": "warning",
+             "message": "This server was restored from a file with no secrets. Add your integrations again.",
+             "since_ms": pr["at_ms"], "fix_link": "/settings/integrations",
+             "detail": {"items": list(pr["items"]), "at_ms": pr["at_ms"]}}]
 
 
 def _claim_ok(req):
@@ -1331,21 +1457,27 @@ def delete_job(req):
     return {"deleted": True, "id": job["id"]}
 
 
+def _is_plain(header):
+    """A plain export is a tar whose first entry is README.txt: "README.txt" and a NUL, "ustar" and a NUL at 257."""
+    return header[:11] == b"README.txt\x00" and header[257:263] == b"ustar\x00"
+
+
 def post_restore(req):
-    from .auth import _check_throttle, _fail
+    from .auth import _check_throttle, _fail, _name_password_rules
     st = req.store
     body = req.json()
-    _only(body, ("name", "size", "recovery_key", "header"))
+    _only(body, ("name", "size", "recovery_key", "header", "admin_name", "admin_password"))
     bad = {}
     if not isinstance(body.get("name"), str) or not body["name"].strip():
         bad["name"] = "Required: the file's name."
     size = body.get("size")
     if not isinstance(size, int) or isinstance(size, bool):
         bad["size"] = "Required: the file's size in bytes."
-    if not isinstance(body.get("recovery_key"), str):
-        bad["recovery_key"] = "Required: the old server's recovery key."
     if not isinstance(body.get("header"), str):
         bad["header"] = "Required: the file's first 64 KiB (or all of it when smaller), base64."
+    for k in ("recovery_key", "admin_name", "admin_password"):
+        if body.get(k) is not None and not isinstance(body[k], str):
+            bad[k] = "Must be text."
     if bad:
         raise bad_input(bad)
     _need_claim(req)
@@ -1357,9 +1489,31 @@ def post_restore(req):
         raise bad_input({"header": "Not base64."})
     if len(header) != min(65536, size):
         raise bad_input({"header": f"Send the first {min(65536, size)} bytes of the file."})
-    if _recovery_symbols(body["recovery_key"]) is None:
-        raise bad_input({"recovery_key": "This doesn't read as a recovery key: SMRK- and 13 groups of 4. Check for a "
-                                         "missing group."})
+    plain = _is_plain(header)
+    if plain:
+        # a file with no secrets: no recovery key; the first admin is made here (like Start fresh)
+        if body.get("recovery_key") is not None:
+            raise bad_input({"recovery_key": "A file without encryption needs no recovery key. Leave it out."})
+        errs = {}
+        if not isinstance(body.get("admin_name"), str) or not body["admin_name"].strip():
+            errs["admin_name"] = "Required: the name the first admin signs in with."
+        if not isinstance(body.get("admin_password"), str) or not body["admin_password"]:
+            errs["admin_password"] = "Required: the first admin's password."
+        if not errs:
+            errs = {("admin_" + k): v for k, v in _name_password_rules(st, body["admin_name"], body["admin_password"]).items()}
+            if "admin_name" not in errs and body["admin_name"].strip().lower() in ("watch", "alex"):
+                errs["admin_name"] = "That name is taken."  # an account of the file keeps it
+        if errs:
+            raise invalid(errs)
+    else:
+        if not isinstance(body.get("recovery_key"), str):
+            raise bad_input({"recovery_key": "Required: the old server's recovery key."})
+        if body.get("admin_name") is not None or body.get("admin_password") is not None:
+            raise bad_input({("admin_name" if body.get("admin_name") is not None else "admin_password"):
+                             "Only a file without encryption takes a new admin: its accounts come with their passwords."})
+        if _recovery_symbols(body["recovery_key"]) is None:
+            raise bad_input({"recovery_key": "This doesn't read as a recovery key: SMRK- and 13 groups of 4. Check for "
+                                             "a missing group."})
     name = body["name"].strip()[:200]
     busy = _busy(st, req.now)
     if busy is not None and busy["kind"] == "restore" and busy["state"] == "uploading" and \
@@ -1368,21 +1522,26 @@ def post_restore(req):
                                                      "chunk_max_bytes": CHUNK_MAX}  # carries on: send from received
     if busy is not None:
         raise conflict("setup_busy", "A move or a restore into this server is under way. Cancel it first.")
-    if not header.startswith(EXPORT_MAGIC):
+    if not plain and not header.startswith(EXPORT_MAGIC):
         raise ApiError(422, "not_an_export", "This is not a Sentry Mate export file. Choose the .smexport file the "
                                              "old server made.", fields={"header": "Not an export file."})
     if "newer" in name.lower():
         raise ApiError(422, "export_too_new", "This export was made by a newer Sentry Mate. Update this server first.")
-    key = "recovery:" + (getattr(req, "client_ip", None) or "")
-    _check_throttle(st, key, THROTTLE_KEY_TRIES)
-    if not _same_key(body["recovery_key"], DEV_RECOVERY_KEY):
-        _fail(st, key)
-        raise ApiError(422, "wrong_recovery_key", "That recovery key doesn't open this export. An export opens with "
-                                                  "the recovery key the old server had when it was made.",
-                       fields={"recovery_key": "Doesn't open this file."})
+    if not plain:
+        key = "recovery:" + (getattr(req, "client_ip", None) or "")
+        _check_throttle(st, key, THROTTLE_KEY_TRIES)
+        if not _same_key(body["recovery_key"], DEV_RECOVERY_KEY):
+            _fail(st, key)
+            raise ApiError(422, "wrong_recovery_key", "That recovery key doesn't open this export. An export opens "
+                                                      "with the recovery key the old server had when it was made.",
+                           fields={"recovery_key": "Doesn't open this file."})
     jid = st.new_id("job")
     job = {"id": jid, "kind": "restore", "started_ms": req.now, "from": None, "file_name": name, "size": size,
-           "received": 0, "uploaded_ms": None, "failed": None}
+           "received": 0, "uploaded_ms": None, "failed": None,
+           "export_kind": "plain_no_secrets" if plain else "sealed"}
+    if plain:
+        job.update(admin_name=body["admin_name"].strip(), admin_password=body["admin_password"],
+                   new_recovery_key=make_recovery_key())
     with st.lock:
         st.setup["job"] = job
     st.record(None, "setup-restore-started", None, f"Started restoring {name} ({size} bytes).")
