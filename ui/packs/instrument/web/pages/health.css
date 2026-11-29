@@ -277,3 +277,4 @@
 
 /* the buttons beside the full rebuild (start now, tonight, pause) wrap on a narrow screen */
 .fr-acts { flex-wrap: wrap; }
+.hl-scrub { margin-top: round(0.25rem, var(--e)); }
