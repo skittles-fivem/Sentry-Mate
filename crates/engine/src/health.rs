@@ -86,27 +86,11 @@ impl Engine {
         }
         let lo = touching.iter().map(|t| t.start_ms).min().map_or(from, |m| m.min(from));
         let mut d = Detector::new(car, rules);
-        // (a test that starts in the warm-up is the window's too, when the earlier window could not see it yet: its plug-in
-        // blip was there, the load not. No stored test starts there, one would have been touching the window)
+        // (a test that starts in the warm-up is the window's too, when the earlier window could not see it yet: its
+        // plug-in blip was there, the load not. No stored test starts there, one would have been touching the window)
         let first = lo.saturating_sub(WARMUP_MS);
-        let mut t = first;
-        let mut hi = to;
-        loop {
-            while t < hi {
-                let next = t.saturating_add(DAY_MS).min(hi);
-                for s in self.fused_points(car, t, next)? {
-                    d.feed(&s);
-                }
-                t = next;
-            }
-            // a test still open at the window's end goes on in the data after it, when there is some
-            let newest = meta.newest_ms.map_or(hi, |n| n.saturating_add(1));
-            if d.is_open() && newest > hi {
-                hi = newest;
-                continue;
-            }
-            break;
-        }
+        let newest = meta.newest_ms.map_or(to, |n| n.saturating_add(1));
+        let hi = feed_window(&mut d, first, to, newest, &mut |a, b| self.fused_points(car, a, b))?;
         let mut found = d.tests();
         found.retain(|x| x.start_ms >= first && x.start_ms < hi);
         let mut all: Vec<HealthTest> =
@@ -117,5 +101,102 @@ impl Engine {
             records::put_health_tests(db, car, &all)?;
         }
         Ok(())
+    }
+}
+
+/// Feeds the detector the samples from `first` to `to`, and on while a test is still open there, up to `newest` (the
+/// car's newest data): a window rebuilt in the middle of a test sees its end, and no more than that, so a full rebuild
+/// does not read the rest of the history at every window. `read(a, b)` gives the fused samples of `[a, b)`, a day at
+/// a time. Returns the end of what was looked at.
+fn feed_window(
+    d: &mut Detector,
+    first: u64,
+    to: u64,
+    newest: u64,
+    read: &mut dyn FnMut(u64, u64) -> Result<Vec<Sample>>,
+) -> Result<u64> {
+    let end = newest.max(to);
+    let mut t = first;
+    'days: while t < end {
+        if t >= to && !d.is_open() {
+            break;
+        }
+        let next = t.saturating_add(DAY_MS).min(if t < to { to } else { end });
+        for s in read(t, next)? {
+            d.feed(&s);
+            if s.t_ms >= to && !d.is_open() {
+                t = s.t_ms.saturating_add(1);
+                break 'days;
+            }
+        }
+        t = next;
+    }
+    Ok(t.max(to))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use model::SampleExtra;
+
+    const H: u64 = 3_600_000;
+    const T0: u64 = 1_767_225_600_000;
+
+    /// A car plugged in and loaded (a test's pattern) until `until`, then unplugged and at rest, one second in ten.
+    fn car_at(until: u64, a: u64, b: u64) -> Vec<Sample> {
+        (a.div_ceil(10_000)..b.div_ceil(10_000))
+            .map(|i| i * 10_000)
+            .map(|t| Sample {
+                t_ms: t,
+                soc: Some(50.0),
+                battery_power_kw: Some(if t < until { 6.0 } else { 0.0 }),
+                speed_kmh: Some(0.0),
+                extra: SampleExtra {
+                    plugged_in: Some(t < until),
+                    bms_charge_status: Some(if t < until { 4 } else { 0 }),
+                    battery_heating_active: Some(t < until),
+                    charge_limit_pct: Some(90.0),
+                    ..SampleExtra::default()
+                },
+                ..Sample::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_window_with_a_test_open_at_its_end_reads_on_only_until_the_test_ends() {
+        // a year of history; a test in the second month, loaded from day 40 for two hours, then unplugged
+        let (start, year) = (T0 + 40 * 24 * H, T0 + 365 * 24 * H);
+        let mut read_ms = 0;
+        let mut reads = 0;
+        let mut d = Detector::new(1, Rules::default());
+        let to = start + H; // the window ends in the middle of the test
+        let hi = feed_window(&mut d, start - WARMUP_MS, to, year, &mut |a, b| {
+            read_ms += b - a;
+            reads += 1;
+            Ok(car_at(start + 2 * H, a, b))
+        })
+        .unwrap();
+        let tests = d.tests();
+        assert_eq!(tests.len(), 1, "{tests:?}");
+        assert_eq!(tests[0].outcome, model::HealthOutcome::Aborted);
+        assert_eq!(tests[0].abort_reason.as_deref(), Some("unplugged"));
+        // the end of the test, a day more at most, not the 300 days after it
+        assert!(hi > start + 2 * H && hi <= start + 2 * H + 60_000, "{hi}");
+        assert!(read_ms <= WARMUP_MS + 2 * H + DAY_MS && reads <= 3, "{read_ms} ms in {reads} reads");
+    }
+
+    #[test]
+    fn a_window_with_no_test_open_reads_only_itself() {
+        let mut reads = Vec::new();
+        let mut d = Detector::new(1, Rules::default());
+        let hi = feed_window(&mut d, T0 - WARMUP_MS, T0 + 2 * DAY_MS, T0 + 300 * DAY_MS, &mut |a, b| {
+            reads.push((a, b));
+            Ok(car_at(0, a, b))
+        })
+        .unwrap();
+        assert_eq!(hi, T0 + 2 * DAY_MS);
+        assert_eq!(reads.last().unwrap().1, T0 + 2 * DAY_MS);
     }
 }
