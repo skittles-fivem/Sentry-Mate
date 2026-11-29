@@ -86,7 +86,7 @@ export async function mount(ctx) {
   function paintList() {
     if (rowsError) {
       const w = errorWords(rowsError);
-      replace(list, h('li', { class: 'sc-empty' }, `${w.title}. ${w.text} `, h('button', { class: 'btn btn--sm', type: 'button', onclick: async () => { await loadRows(); if (ctx.alive()) { byName.clear(); rows.forEach((r) => byName.set(r.series, r)); paintList(); } } }, 'Try again')));
+      replace(list, h('li', { class: 'sc-empty' }, `${w.title}. ${w.text} `, h('button', { class: 'btn btn--sm', type: 'button', onclick: async () => { await loadRows(); if (ctx.alive()) { byName.clear(); rows.forEach((r) => byName.set(r.series, r)); if (names.length) setNames(names, { address: false }); else paintList(); } } }, 'Try again')));
       replace(count, '');
       return;
     }
