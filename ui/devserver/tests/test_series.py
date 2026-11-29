@@ -128,3 +128,12 @@ class Series(ServerCase):
     def test_signals_are_the_same_every_time(self):
         q = f"/api/v1/cars/c1/signals?series=bms_state,charge_status,pack_power&from_ms={NOW - 86_400_000}&max_points=200"
         self.assertEqual(self.c.get(q), self.c.get(q))
+
+    def test_charge_power_is_a_series_field(self):
+        charges = self.c.get(f"/api/v1/cars/c1/charges?from_ms={NOW - 10 * 86_400_000}&limit=5")["items"]
+        ch = next(x for x in charges if x["end_ms"])
+        d = self.c.get(f"/api/v1/cars/c1/series?fields=charge_power_kw,power_kw&from_ms={ch['start_ms']}&to_ms={ch['end_ms']}&max_points=60")
+        got = [v for v in d["values"]["charge_power_kw"] if v is not None]
+        self.assertTrue(got)
+        self.assertGreater(max(got), 1)
+        self.assertTrue(all(v >= 0 for v in got))
