@@ -31,7 +31,7 @@ pub struct ParkedMs {
 pub struct Row {
     /// `<kind>:<start_ms>`.
     pub id: String,
-    /// `drive`, `charge`, `parked`, `gap`, `update`.
+    /// `drive`, `charge`, `parked`, `gap`, `update`, `health_test`.
     pub kind: &'static str,
     pub start_ms: u64,
     pub end_ms: Option<u64>,
@@ -106,7 +106,7 @@ pub struct TimelineQuery {
     pub q: Option<String>,
 }
 
-const KINDS: [&str; 5] = ["drive", "charge", "parked", "gap", "update"];
+const KINDS: [&str; 6] = ["drive", "charge", "parked", "gap", "update", "health_test"];
 
 /// Words a row is found by, besides its codes.
 fn words(r: &Row) -> String {
@@ -115,6 +115,7 @@ fn words(r: &Row) -> String {
         "charge" => "charge charging",
         "parked" => "parked",
         "gap" => "gap in the data",
+        "health_test" => "battery health test service mode",
         _ => "software update",
     });
     if let Some(g) = r.gap_reason {
@@ -579,9 +580,122 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
             changed_modules: ev.map(super::firmware::modules_of),
         });
     }
+    health_test_rows(e, car, now, &mut out)?;
     out.retain(|row| row.start_ms >= a && row.start_ms < b);
     out.sort_by_key(|row| row.start_ms);
     Ok(out)
+}
+
+/// The battery health tests among the rows: one `health_test` row each, from its start to its end (to its newest
+/// second while it goes on), with its discharge and charge as segments in its flags. The charge stays a charge, its
+/// flags naming the test; the parked time inside the test is the test's: a parked row wholly inside it is left out,
+/// one that runs into it ends where the test starts, one that runs out of it starts where the test ends.
+fn health_test_rows(e: &Engine, car: CarId, now: u64, out: &mut Vec<Row>) -> QResult<()> {
+    use model::{HealthOutcome, HealthTest};
+    let tests: Vec<(HealthTest, Option<f64>)> = super::health_test::stored(e, car)?;
+    for (t, service) in tests {
+        let id = super::health_test::id_word(t.id);
+        let open = t.outcome == HealthOutcome::Ongoing;
+        let end = t.end_ms.unwrap_or(t.last_ms).max(t.start_ms);
+        let dis_end = t.discharge_end_ms.unwrap_or(end);
+        let seg = |kind: &str, a: u64, b: u64, kwh: Option<f64>| serde_json::json!({ "kind": kind, "start_ms": a, "end_ms": b, "energy_kwh": r(kwh, 2) });
+        let mut segments = vec![seg("discharge", t.start_ms, dis_end, t.discharged_kwh)];
+        if let Some(c) = t.charge_start_ms {
+            segments.push(seg("charge", c, end, t.charged_kwh));
+        }
+        // the parked time inside the test is the test's
+        out.retain_mut(|row| {
+            if row.kind != "parked" {
+                return true;
+            }
+            let row_end = row.end_ms.unwrap_or(now.max(end));
+            if row_end <= t.start_ms || row.start_ms >= end {
+                return true;
+            }
+            let (from, to) = if row.start_ms < t.start_ms { (row.start_ms, t.start_ms) } else { (end, row_end) };
+            if row.start_ms >= t.start_ms && row_end <= end {
+                return false;
+            }
+            let (old, new) = (row_end - row.start_ms, to.saturating_sub(from));
+            if row.start_ms >= t.start_ms {
+                row.id = format!("parked:{from}");
+                row.start_ms = from;
+            } else {
+                row.end_ms = Some(to);
+            }
+            row.duration_ms = new;
+            if let Some(p) = row.parked_ms.as_mut() {
+                let scale = |x: u64| (x as f64 * new as f64 / old.max(1) as f64).round() as u64;
+                *p = ParkedMs {
+                    asleep: scale(p.asleep),
+                    awake: scale(p.awake),
+                    awake_vehicle_bus_only: scale(p.awake_vehicle_bus_only),
+                    unknown: scale(p.unknown),
+                };
+            }
+            true
+        });
+        // the charge in it stays a charge, and says it is the test's
+        let charge_from = t.charge_start_ms.unwrap_or(t.start_ms);
+        for row in out.iter_mut().filter(|row| row.kind == "charge") {
+            let row_end = row.end_ms.unwrap_or(now.max(end));
+            if row.start_ms < end
+                && row_end > charge_from
+                && let Some(f) = row.flags.as_mut().and_then(|f| f.as_object_mut())
+            {
+                f.insert("health_test".into(), serde_json::Value::String(id.clone()));
+            }
+        }
+        let flags = serde_json::json!({
+            "in_progress": open,
+            "phase": t.phase,
+            "outcome": t.outcome,
+            "abort_reason": t.abort_reason,
+            "soc_start_pct": r(t.soc_start, 1),
+            "soc_floor_pct": r(t.soc_floor, 1),
+            "discharged_kwh": r(t.discharged_kwh, 2),
+            "charged_kwh": r(t.charged_kwh, 2),
+            "nfp_before_kwh": r(t.nfp_before_kwh, 2),
+            "nfp_after_kwh": r(t.nfp_after_kwh, 2),
+            "service_health_pct": service,
+            "segments": segments,
+        });
+        out.push(Row {
+            id: format!("health_test:{}", t.start_ms),
+            kind: "health_test",
+            start_ms: t.start_ms,
+            end_ms: t.end_ms,
+            start: None,
+            end: None,
+            odometer_km: r(t.odometer_km, 1),
+            distance_km: None,
+            duration_ms: end - t.start_ms,
+            soc_end_pct: r(t.soc_end, 1),
+            soc_delta_pct: r(t.soc_end.zip(t.soc_start).map(|(x, y)| x - y), 1),
+            range_end_km: None,
+            range_delta_km: None,
+            energy_delta_kwh: r(
+                (t.discharged_kwh.is_some() || t.charged_kwh.is_some())
+                    .then(|| t.charged_kwh.unwrap_or(0.0) - t.discharged_kwh.unwrap_or(0.0)),
+                2,
+            ),
+            energy_basis: Some("measured"),
+            outside_avg_c: None,
+            cost: None,
+            reference: Some(serde_json::json!({ "health_test": id })),
+            parked_ms: None,
+            awake_reasons: vec!["charging"],
+            gap_reason: None,
+            from: super::Sources::family(model::Source::Live),
+            value_sources: Default::default(),
+            flags: Some(flags),
+            version: None,
+            version_source: None,
+            detected_by: Some(t.detected_by.word()),
+            changed_modules: None,
+        });
+    }
+    Ok(())
 }
 
 /// The energy the pack lost over each parked row (negative, `energy_basis` `measured` from its own counter or
@@ -615,7 +729,7 @@ fn parse_kinds(k: Option<&str>) -> QResult<Vec<&'static str>> {
     let mut out = Vec::new();
     for p in parts {
         let Some(k) = KINDS.iter().find(|k| **k == p) else {
-            return Err(QueryError::bad("kinds", &format!("{p}: drive, charge, parked, gap or update")));
+            return Err(QueryError::bad("kinds", &format!("{p}: drive, charge, parked, gap, update or health_test")));
         };
         if !out.contains(k) {
             out.push(*k);
