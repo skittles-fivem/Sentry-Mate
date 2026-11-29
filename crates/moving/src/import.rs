@@ -114,9 +114,9 @@ pub fn recovery_from_file(path: &Path) -> Option<zeroize::Zeroizing<String>> {
     let t = t.trim();
     (!t.is_empty()).then(|| zeroize::Zeroizing::new(t.to_string()))
 }
-const BEING_MADE: &str = ".importing.new";
+pub(crate) const BEING_MADE: &str = ".importing.new";
 const BEING_REMOVED: &str = ".importing.done";
-const STATE: &str = "state.sealed";
+pub(crate) const STATE: &str = "state.sealed";
 const STATE_LABEL: &str = ".importing/state.sealed";
 const IMPORTED_LABEL: &str = ".move/imported.sealed";
 pub(crate) const STAGED: &str = "data";
@@ -409,7 +409,7 @@ enum Section {
     Done,
 }
 
-mod hexed {
+pub(crate) mod hexed {
     pub fn serialize<S: serde::Serializer, T: AsRef<[u8]>>(v: &T, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(&hex::encode(v))
     }
@@ -431,7 +431,7 @@ struct Cur {
 
 /// Where the reading of the plaintext is: saved with the state, so it carries on after a restart.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
-struct Parser {
+pub(crate) struct Parser {
     section: Section,
     count: u64,
     /// Entries done in this section.
@@ -450,31 +450,34 @@ struct Parser {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct State {
-    v: u32,
-    export_id: String,
-    prefix_sha256: String,
-    file_len: u64,
-    app: String,
-    made_ms: u64,
-    files: u64,
-    bytes: u64,
-    phase: Phase,
-    next_chunk: u64,
-    plain_done: u64,
-    parser: Parser,
+pub(crate) struct State {
+    pub(crate) v: u32,
+    pub(crate) export_id: String,
+    pub(crate) prefix_sha256: String,
+    pub(crate) file_len: u64,
+    pub(crate) app: String,
+    pub(crate) made_ms: u64,
+    pub(crate) files: u64,
+    pub(crate) bytes: u64,
+    pub(crate) phase: Phase,
+    pub(crate) next_chunk: u64,
+    pub(crate) plain_done: u64,
+    pub(crate) parser: Parser,
     /// Where the body starts in the file (states saved before it was kept: 0).
     #[serde(default)]
-    prefix_len: u64,
+    pub(crate) prefix_len: u64,
     /// The file's name, as the owner chose it.
     #[serde(default)]
-    name: String,
+    pub(crate) name: String,
     /// When the import began (ms since 1970).
     #[serde(default)]
-    started_ms: u64,
+    pub(crate) started_ms: u64,
     /// [`Options::first_start_also`] when it began: the switch sets them aside.
     #[serde(default)]
-    first_start_also: Vec<String>,
+    pub(crate) first_start_also: Vec<String>,
+    /// A plain export's restore ([`crate::plain_import`]): where it is. `None`: a sealed export's.
+    #[serde(default)]
+    pub(crate) plain: Option<crate::plain_import::PlainState>,
 }
 
 /// How far an import is.
@@ -606,7 +609,7 @@ pub fn tidy(data: &Path, keys: &Path) {
     crate::export::remove_unused_snapshots(data);
 }
 
-fn discard(data: &Path, keys: &Path) -> io::Result<()> {
+pub(crate) fn discard(data: &Path, keys: &Path) -> io::Result<()> {
     if exists(&data.join(STAGING)) {
         // renamed first, so a crash while it is removed never leaves a staging folder without its state
         let gone = data.join(BEING_REMOVED);
@@ -621,7 +624,7 @@ fn discard(data: &Path, keys: &Path) -> io::Result<()> {
 
 /// Reads the staging state with whichever vault opens it (the staging one, or the data folder's part way through a
 /// switch). `None`: no import here.
-fn open_state(data: &Path, keys: &Path) -> Result<Option<(Vault, State)>, Error> {
+pub(crate) fn open_state(data: &Path, keys: &Path) -> Result<Option<(Vault, State)>, Error> {
     let staging = data.join(STAGING);
     if !staging.is_dir() {
         return Ok(None);
@@ -667,7 +670,10 @@ pub fn pending(data: &Path, keys: &Path) -> Pending {
         Ok(None) => Pending::None,
         Ok(Some((_, st))) => match st.phase {
             Phase::Reading => Pending::Reading {
-                percent: (st.next_chunk.saturating_mul(100) / (st.file_len / SEALED_CHUNK).max(1)).min(99) as u8,
+                percent: match &st.plain {
+                    Some(p) => (p.at.saturating_mul(100) / st.file_len.max(1)).min(99) as u8,
+                    None => (st.next_chunk.saturating_mul(100) / (st.file_len / SEALED_CHUNK).max(1)).min(99) as u8,
+                },
             },
             Phase::Ready => Pending::Ready { export_id: st.export_id },
             Phase::Switching => Pending::Switching,
@@ -702,7 +708,11 @@ pub enum Resume<'a> {
 /// Carries on a half-done import of `file`, if there is one (no recovery key needed).
 pub fn resume<'a>(data: &Path, keys: &Path, file: &ExportFile, opts: impl Into<Opts<'a>>) -> Result<Resume<'a>, Error> {
     let Some((vault, state)) = open_state(data, keys)? else { return Ok(Resume::None) };
-    if state.export_id != file.header.id || state.prefix_sha256 != file.prefix_sha256 || state.file_len != file.len {
+    if state.plain.is_some()
+        || state.export_id != file.header.id
+        || state.prefix_sha256 != file.prefix_sha256
+        || state.file_len != file.len
+    {
         return Ok(Resume::Other(state.phase));
     }
     let chunks = vault.chunks(&file.label, &file.id);
@@ -781,6 +791,7 @@ fn stage<'a>(data: &Path, keys: &Path, file: &ExportFile, vault: Vault, opts: Op
         name: file.name.clone(),
         started_ms: now_ms(),
         first_start_also: opts.first_start_also.clone(),
+        plain: None,
     };
     save_state(&vault, &made, &state)?;
     std::fs::rename(&made_keys, keys.join(STAGING))?;
@@ -790,11 +801,11 @@ fn stage<'a>(data: &Path, keys: &Path, file: &ExportFile, vault: Vault, opts: Op
     Ok(Import::new(data, keys, vault, chunks, file, state, opts, 0))
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-fn save_state(vault: &Vault, staging: &Path, state: &State) -> Result<(), Error> {
+pub(crate) fn save_state(vault: &Vault, staging: &Path, state: &State) -> Result<(), Error> {
     let bytes = serde_json::to_vec(state).map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
     vault.write_file(&staging.join(STATE), STATE_LABEL, &bytes)?;
     Ok(())
@@ -1233,6 +1244,8 @@ fn files_done(p: &Parser) -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Staged {
     pub export_id: String,
+    /// A plain export's restore.
+    pub plain: bool,
     /// The file's name, as the owner chose it.
     pub name: String,
     pub phase: Phase,
@@ -1248,13 +1261,14 @@ pub struct Staged {
 /// The import staged here, if any (`None` too when its state can't be read: [`pending`] says so).
 pub fn staged(data: &Path, keys: &Path) -> Option<Staged> {
     let (_, st) = open_state(data, keys).ok()??;
-    let received = if st.phase == Phase::Reading {
-        (st.prefix_len + st.next_chunk * SEALED_CHUNK).min(st.file_len)
-    } else {
-        st.file_len
+    let received = match (&st.plain, st.phase) {
+        (Some(p), Phase::Reading) => p.at,
+        (None, Phase::Reading) => (st.prefix_len + st.next_chunk * SEALED_CHUNK).min(st.file_len),
+        _ => st.file_len,
     };
     Some(Staged {
-        files_done: files_done(&st.parser),
+        plain: st.plain.is_some(),
+        files_done: st.plain.as_ref().map_or_else(|| files_done(&st.parser), |p| p.files_done),
         export_id: st.export_id,
         name: st.name,
         phase: st.phase,
@@ -1298,6 +1312,12 @@ struct ImportedNote {
     files: u64,
     bytes: u64,
     at_ms: u64,
+    /// `plain_no_secrets` for a plain export's restore, else empty.
+    #[serde(default)]
+    kind: String,
+    /// A plain export's restore: what the owner adds again (the manifest's `add_again`).
+    #[serde(default)]
+    add_again: Vec<String>,
 }
 
 /// Renames `staged` to `live`, setting aside what is at `live` (a first start's) in `aside`. Does nothing when
@@ -1354,6 +1374,8 @@ pub fn switch_steps(data: &Path, keys: &Path, steps: u32) -> Result<Switched, Er
         files: st.files,
         bytes: st.bytes,
         at_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
+        kind: if st.plain.is_some() { crate::plain::KIND.to_string() } else { String::new() },
+        add_again: st.plain.as_ref().map(|p| p.add_again.clone()).unwrap_or_default(),
     };
     let note = serde_json::to_vec(&note).map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
     let replaced_first_start = bring_all_in(data, keys, STAGING, IMPORTED, &note, &v, &st.first_start_also, &mut step)?;
@@ -1452,6 +1474,10 @@ pub struct Imported {
     pub bytes: u64,
     /// When the switch wrote the note.
     pub at_ms: u64,
+    /// `plain_no_secrets` for a plain export's restore, else empty.
+    pub kind: String,
+    /// A plain export's restore: what the owner adds again.
+    pub add_again: Vec<String>,
 }
 
 /// The import this data folder took (`.move/imported.sealed`), if any.
@@ -1467,5 +1493,7 @@ pub fn imported_note(data: &Path, vault: &Vault) -> Option<Imported> {
         files: n.files,
         bytes: n.bytes,
         at_ms: n.at_ms,
+        kind: n.kind,
+        add_again: n.add_again,
     })
 }
