@@ -160,11 +160,14 @@ disk in the clear, and each is checked against its checksum. At the end:
 - the new server keeps its **own certificate**: make new upload tokens in **Settings → Cars** and put them in the CAN
   Bridge app with the new server's address and certificate SHA-256.
 
-The cars' VIN tags were left behind: a Tesla or TeslaFi account given its token again finds its car by the VIN's
-prefix (when one car of the account has that prefix and no tag), keeps its match and tags it with the new server's
-key, so its polls go on in the restored car. A later import of the same car goes to the one car with its VIN prefix
-whose tags don't say it is another car, as for a car no import tagged (and tags it then); with two cars of that
-prefix, the import asks which car it is.
+The cars' VIN tags were left behind. A Tesla account given its token again knows its cars by Tesla's own id: each
+keeps its match and takes the new server's tag at the first look. TeslaFi has no id of its own for a car: at its first
+poll, the one car of the account with that VIN prefix and no tag takes the new tag, but its match waits for an admin
+(Settings, Integrations suggests the restored car, the one with that prefix), so another car of the same model, year
+and plant never takes the restored car's history. Adding the same Tesla or TeslaFi account again with **Add** is
+refused ("give that account its token instead"), as before the restore. A later import of the same car goes to the
+one car with its VIN prefix whose tags don't say it is another car, as for a car no import tagged (and tags it
+then); with two cars of that prefix, the import asks which car it is.
 
 From the command line: none. The file is made and restored from the web pages only (it is meant for the owner without
 a shell, who has lost the recovery key).

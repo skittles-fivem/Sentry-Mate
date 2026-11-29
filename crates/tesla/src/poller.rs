@@ -1128,19 +1128,9 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
 /// Adds vehicles the account did not have, and keeps names and streaming ids current.
 fn merge_vehicles(cars: &mut Vec<AccountCar>, list: &[Vehicle], tags: &[Option<String>]) {
     for (v, tag) in list.iter().zip(tags) {
-        // the car it is: by Tesla's id, else a car whose tag was left behind (a plain export restored here) with the
-        // same VIN prefix, when exactly one is: it takes this server's tag, its match kept
-        let found = cars.iter().position(|c| c.tesla_id == v.id).or_else(|| {
-            let prefix = v.vin.as_ref().and_then(|x| timeline::decode_vin(x.expose(), 0)).map(|i| i.vin_prefix)?;
-            let mut it = cars
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.vin_tag.is_none() && c.vin_prefix.as_deref() == Some(&*prefix));
-            let (i, _) = it.next()?;
-            it.next().is_none().then_some(i)
-        });
-        if let Some(c) = found.and_then(|i| cars.get_mut(i)) {
-            c.tesla_id.clone_from(&v.id);
+        // the car it is, by Tesla's id (stable for an account); a car whose tag was left behind (a plain export
+        // restored here) takes this server's tag, its match kept
+        if let Some(c) = cars.iter_mut().find(|c| c.tesla_id == v.id) {
             c.display_name.clone_from(&v.display_name);
             if v.vehicle_id.is_some() {
                 c.tesla_vehicle_id.clone_from(&v.vehicle_id);
@@ -1487,7 +1477,7 @@ mod merge_tests {
     }
 
     #[test]
-    fn a_car_whose_tag_was_left_behind_takes_the_new_tag_and_keeps_its_match() {
+    fn a_car_whose_tag_was_left_behind_takes_the_new_tag_by_its_tesla_id_only() {
         let prefix = timeline::decode_vin(VIN, 0).unwrap().vin_prefix;
         let restored = AccountCar {
             vehicle: "tv1".into(),
@@ -1500,24 +1490,23 @@ mod merge_tests {
             display_name: None,
             matched: Some(crate::store::Match::Car { car: 7 }),
         };
-        // the same Tesla id: the tag is made again
+        // the same Tesla id: the tag is made again, the match kept
         let mut cars = vec![restored.clone()];
-        merge_vehicles(&mut cars, &[listed("111")], &[Some("new-tag".into())]);
+        merge_vehicles(&mut cars, &[listed("111")], &[Some("tag-x".into())]);
         assert_eq!(cars.len(), 1);
-        assert_eq!(cars[0].vin_tag.as_deref(), Some("new-tag"));
+        assert_eq!(cars[0].vin_tag.as_deref(), Some("tag-x"));
         assert_eq!(cars[0].matched, restored.matched);
-        // another Tesla id, the same VIN prefix and no tag: that car, not a new one
-        let mut cars = vec![restored.clone()];
-        merge_vehicles(&mut cars, &[listed("222")], &[Some("new-tag".into())]);
-        assert_eq!(cars.len(), 1, "{cars:?}");
-        assert_eq!((cars[0].tesla_id.as_str(), cars[0].vin_tag.as_deref()), ("222", Some("new-tag")));
-        assert_eq!(cars[0].matched, restored.matched);
-        // two untagged cars of that prefix: neither is guessed
-        let mut two = restored.clone();
-        two.vehicle = "tv2".into();
-        two.tesla_id = "333".into();
-        let mut cars = vec![restored, two];
-        merge_vehicles(&mut cars, &[listed("222")], &[Some("new-tag".into())]);
-        assert_eq!(cars.len(), 3);
+        // another car of the same VIN prefix in the list, before or after it: never given the restored car's row
+        for order in [["333", "111"], ["111", "333"]] {
+            let mut cars = vec![restored.clone()];
+            let list: Vec<Vehicle> = order.iter().map(|id| listed(id)).collect();
+            let tags: Vec<Option<String>> = order.iter().map(|id| Some(format!("tag-{id}"))).collect();
+            merge_vehicles(&mut cars, &list, &tags);
+            assert_eq!(cars.len(), 2, "{order:?}: {cars:?}");
+            let x = cars.iter().find(|c| c.tesla_id == "111").unwrap();
+            assert_eq!((x.vin_tag.as_deref(), x.matched), (Some("tag-111"), restored.matched), "{order:?}");
+            let y = cars.iter().find(|c| c.tesla_id == "333").unwrap();
+            assert_eq!((y.vin_tag.as_deref(), y.matched), (Some("tag-333"), None), "{order:?}");
+        }
     }
 }

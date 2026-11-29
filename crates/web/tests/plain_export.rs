@@ -25,6 +25,9 @@ const GEOCODE_KEY: &str = "madeupgeocodeapikey5521";
 const TM_BACKUP_ACCESS: &str = "made-up-teslamate-backup-access-token-1186";
 const TM_BACKUP_REFRESH: &str = "made-up-teslamate-backup-refresh-token-2297";
 const VIN: &str = "5YJ3E1EA0PF000321";
+const HA_PASSWORD: &str = "madeuphapassword7340";
+const HA_TOKEN: &str = "madeuphatoken5512";
+const TILES_KEY: &str = "madeuptileskey8873";
 
 fn code_now(s: &TestServer, secret: &[u8]) -> String {
     accounts::totp::code_for_step(secret, accounts::totp::step_at(s.clock_ms.load(Ordering::Relaxed)))
@@ -71,19 +74,16 @@ async fn old_server() -> Old {
         let (t, _) = tokens.create(car).await.unwrap();
         upload_tokens.push(t);
     }
-    // the integrations, with made-up tokens and passwords
-    let w = |p: &str, b: Value| {
-        let full = data.join(p);
-        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-        v.write_file(&full, p, &serde_json::to_vec(&b).unwrap()).unwrap();
+    // the integrations, with made-up tokens and passwords, each through the store or the setting's own type, so the shape is the one the server writes
+    let ta: tesla::Account = serde_json::from_value(json!({ "id": "", "label": "Family", "region": "global",
+        "added_ms": 1, "version": 0 }))
+    .unwrap();
+    let creds = tesla::Credentials {
+        refresh: tesla::Secret::new(TESLA_REFRESH),
+        access: Some(tesla::Secret::new(TESLA_ACCESS)),
+        access_expires_ms: 9,
     };
-    w(
-        "tesla/accounts/ta1.json",
-        json!({ "account": { "id": "ta1", "label": "Family", "region": "europe", "added_ms": 1, "version": 1,
-                             "paused": false, "cars": [] },
-                "tokens": { "refresh": TESLA_REFRESH, "access": TESLA_ACCESS, "access_expires_ms": 9 },
-                "pacing": {} }),
-    );
+    assert_eq!(tesla::Store::new(&data, v.clone()).add(ta, &creds).unwrap().id, "ta1");
     // a TeslaFi account whose car is matched to car 7, tagged with this server's key
     let fi = teslafi::Store::new(&data, v.clone());
     let car = teslafi::AccountCar {
@@ -124,22 +124,44 @@ async fn old_server() -> Old {
     let mut packed = b"SMKPK\x01".to_vec();
     packed.extend_from_slice(&v.seal("web/imports/im1/backup.pack", TM_BACKUP_REFRESH.as_bytes()).unwrap());
     std::fs::write(data.join("web/imports/im1/backup.pack"), packed).unwrap();
-    w(
-        "teslamate-local/config.json",
-        json!({ "config": { "version": 1, "added_ms": 1, "paused": false,
-                            "mqtt": { "host": "192.0.2.40", "username": "teslamate", "password_set": true },
-                            "database": { "host": "192.0.2.40", "username": "teslamate", "password_set": true },
-                            "cars": [] },
-                "mqtt_password": TM_MQTT_PASSWORD, "db_password": TM_DB_PASSWORD }),
-    );
-    db.set_setting(
-        "mqtt",
-        json!({ "settings": { "enabled": true, "host": "192.0.2.41", "username": "sentry", "password": BROKER_PASSWORD },
-                "ha_url": "https://192.0.2.42/ha", "version": 1 }),
-    )
-    .unwrap();
-    db.set_setting("server", json!({ "geocode": { "url": format!("https://geo.example/v1?key={GEOCODE_KEY}") } }))
+    let tm = tmlocal::Config {
+        version: 0,
+        added_ms: 0,
+        paused: false,
+        mqtt: tmlocal::MqttConfig {
+            host: "192.0.2.40".into(),
+            username: Some("teslamate".into()),
+            ..Default::default()
+        },
+        database: tmlocal::DbConfig { host: "192.0.2.40".into(), ..Default::default() },
+        cars: Vec::new(),
+    };
+    tmlocal::Store::new(&data, v.clone())
+        .put(
+            0,
+            tm,
+            &tmlocal::Password::Set(tesla::Secret::new(TM_MQTT_PASSWORD)),
+            &tmlocal::Password::Set(tesla::Secret::new(TM_DB_PASSWORD)),
+            1,
+        )
         .unwrap();
+    let broker = web::resources::mqtt::Stored {
+        settings: mqtt::Settings {
+            enabled: true,
+            broker: "192.0.2.41".into(),
+            username: Some("sentry".into()),
+            password: Some(BROKER_PASSWORD.into()),
+            ..Default::default()
+        },
+        ha_url: Some(format!("https://ha-user:{HA_PASSWORD}@192.0.2.42/ha?token={HA_TOKEN}")),
+        no_place_text: String::new(),
+        version: 1,
+    };
+    db.set_setting(web::resources::mqtt::KEY, serde_json::to_value(&broker).unwrap()).unwrap();
+    let mut server = web::resources::settings::ServerSettings::default();
+    server.geocode.url = Some(format!("https://geo.example/v1?key={GEOCODE_KEY}"));
+    server.tiles.online_url = Some(format!("https://tiles.example/{{z}}/{{x}}/{{y}}.png?api_key={TILES_KEY}"));
+    db.set_setting(web::resources::settings::KEY, serde_json::to_value(&server).unwrap()).unwrap();
     db.kv().put("drives", "c1/purpose/7", b"to the office").unwrap();
     db.add_place(model::Place {
         id: 0,
@@ -180,6 +202,9 @@ fn secrets_of(o: &Old) -> Vec<(String, Vec<u8>)> {
         GEOCODE_KEY,
         TM_BACKUP_ACCESS,
         TM_BACKUP_REFRESH,
+        HA_PASSWORD,
+        HA_TOKEN,
+        TILES_KEY,
     ] {
         add(t, t.as_bytes());
     }
@@ -437,8 +462,18 @@ async fn a_plain_export_holds_no_secret_and_restores_on_a_new_server() {
     assert_eq!(list.iter().filter(|a| a.password_needed).count(), 2, "{list:?}");
     assert!(list.iter().all(|a| !a.two_step));
     let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
-    assert_eq!(db.setting("mqtt").unwrap().unwrap()["settings"]["enabled"], json!(false), "MQTT publishing off");
-    assert!(db.setting("mqtt").unwrap().unwrap()["settings"]["password"].is_null());
+    // read back through the setting's own type: publishing off, no password
+    let m: web::resources::mqtt::Stored = serde_json::from_value(db.setting("mqtt").unwrap().unwrap()).unwrap();
+    assert!(!m.settings.enabled, "MQTT publishing off");
+    assert_eq!(m.settings.password, None);
+    assert_eq!(m.settings.broker, "192.0.2.41");
+    assert_eq!(m.ha_url.as_deref(), Some("https://192.0.2.42/ha"));
+    let srv: web::resources::settings::ServerSettings =
+        serde_json::from_value(db.setting("server").unwrap().unwrap()).unwrap();
+    assert_eq!(srv.geocode.url.as_deref(), Some("https://geo.example/v1"));
+    assert_eq!(srv.tiles.online_url.as_deref(), Some("https://tiles.example/{z}/{x}/{y}.png"));
+    let tmc = tmlocal::Store::new(&data, v.clone());
+    assert!(tmc.get().unwrap().paused, "the local TeslaMate paused");
     assert_eq!(db.kv().get("drives", "c1/purpose/7").unwrap().as_deref(), Some(&b"to the office"[..]));
     assert_eq!(db.places().unwrap().len(), 1);
     let tesla: Value = serde_json::from_slice(
@@ -446,7 +481,8 @@ async fn a_plain_export_holds_no_secret_and_restores_on_a_new_server() {
     )
     .unwrap();
     assert_eq!(tesla["account"]["paused"], json!(true), "{tesla}");
-    // the TeslaFi car: its match kept, its tag left behind; the same VIN's next poll lands on it and tags it again
+    // the TeslaFi car: its match kept, its tag left behind; the same VIN's next poll gives it this server's tag, and
+    // the match waits for an admin (TeslaFi has no id of a car: another car of that prefix could be the poll's)
     let fi = teslafi::Store::new(&data, v.clone());
     let a = fi.get("fa1").unwrap();
     assert_eq!((a.cars.len(), a.cars[0].vin_tag.as_ref()), (1, None), "{:?}", a.cars);
@@ -461,6 +497,14 @@ async fn a_plain_export_holds_no_secret_and_restores_on_a_new_server() {
     let a = fi.get("fa1").unwrap();
     assert_eq!(a.cars.len(), 1, "no new car: {:?}", a.cars);
     assert_eq!(a.cars[0].vin_tag, Some(fi.vin_tag(&tesla::FullVin::new(VIN))));
+    assert_eq!(a.cars[0].matched, None, "an admin confirms which car it is");
+    assert!(sink.cars.lock().unwrap().is_empty(), "nothing lands before that");
+    // confirmed (Settings suggests the restored car, same VIN prefix): the polls land on it
+    fi.update("fa1", None, None, |a| a.cars[0].matched = Some(teslafi::Match::Car { car: 7 })).unwrap();
+    let mut p =
+        teslafi::Poller::new(fi.clone(), "fa1", OnePoll, sink.clone(), teslafi::Cadence::default(), chrono_tz::Tz::UTC)
+            .unwrap();
+    p.tick(clock() + 60_000).await;
     assert_eq!(sink.cars.lock().unwrap().as_slice(), [7], "the poll lands on the restored car");
     let n = web::resources::notices::plain_restore_notice(&data, &v, clock()).unwrap();
     assert_eq!(n.code, "plain_restore_add_again");
@@ -483,12 +527,15 @@ fn walk(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-/// TeslaFi, answering every read with one poll of [`VIN`].
+/// TeslaFi, answering every read with a new poll of [`VIN`] (each a minute after the one before).
 struct OnePoll;
+
+static POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl teslafi::Feed for OnePoll {
     async fn read(&self, _: &tesla::Secret, _: teslafi::Read) -> Result<teslafi::api::Poll, teslafi::FeedError> {
-        let v = json!({ "data_id": "1", "Date": "2027-01-15 08:00:00", "carState": "Idling", "vin": VIN,
+        let n = POLLS.fetch_add(1, Ordering::SeqCst) + 1;
+        let v = json!({ "data_id": n.to_string(), "Date": format!("2027-01-15 08:{n:02}:00"), "carState": "Idling", "vin": VIN,
                         "latitude": "1.5", "longitude": "2.5", "battery_level": "70", "odometer": "1000" });
         match v {
             Value::Object(o) => Ok(o),

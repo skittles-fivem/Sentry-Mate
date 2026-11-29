@@ -93,14 +93,14 @@ EXPORT_FAILURE = ("no_space", "not enough space: 18.4 GB are needed (with 2 GB t
 EXPORT_KINDS = ("sealed", "plain_no_secrets")
 PLAIN_DECRYPT_MS = {"quick": 1_000, "slow": 60_000, "stall": 60_000, "fail": 60_000}
 PLAIN_LEFT_OUT = [
-    {"what": "Tesla account sign-in", "files": 2, "why": "A sign-in token lets anyone act as the Tesla account."},
-    {"what": "TeslaFi token", "files": 1, "why": "The token reads the car's data from TeslaFi."},
-    {"what": "MQTT password", "files": 1, "why": "It opens the broker the live figures go through."},
-    {"what": "CAN Bridge upload tokens", "files": 3, "why": "Whoever holds one can send logs to this server."},
+    {"what": "the Tesla account sign-in", "files": 2, "why": "A sign-in token lets anyone act as the Tesla account."},
+    {"what": "the TeslaFi token", "files": 1, "why": "The token reads the car's data from TeslaFi."},
+    {"what": "the MQTT password", "files": 1, "why": "It opens the broker the live figures go through."},
+    {"what": "the CAN Bridge upload tokens", "files": 3, "why": "Whoever holds one can send logs to this server."},
     {"what": "the TeslaMate backups and other files uploaded to import", "files": 2,
      "why": "they can hold TeslaMate's own Tesla tokens: the imported history is carried; upload the backup again to import it again"},
-    {"what": "Accounts' passwords and two-step secrets", "files": 1, "why": "Hashes and secrets of every account are left out."},
-    {"what": "The key file and the recovery key", "files": 2, "why": "They open the sealed data of this server."},
+    {"what": "accounts' passwords and two-step secrets", "files": 1, "why": "Hashes and secrets of every account are left out."},
+    {"what": "the key file and the recovery key", "files": 2, "why": "They open the sealed data of this server."},
 ]
 PLAIN_ADD_AGAIN = [
     "Tesla account: sign in again in Settings: Integrations.",

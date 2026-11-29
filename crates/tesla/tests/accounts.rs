@@ -64,6 +64,22 @@ async fn add_by_refresh_token_seals_the_tokens_and_never_logs_them() {
         .unwrap_err();
     assert_eq!(e.code(), "account_exists");
     assert_eq!(s.store().ids(), vec!["ta1".to_string()]);
+    // After a plain export's restore the cars have no tags (keyed with the old server's key): still refused, by
+    // their VIN prefix (give that account its token instead).
+    let tags: Vec<Option<String>> = a.cars.iter().map(|c| c.vin_tag.clone()).collect();
+    s.store().update("ta1", None, |a, _| a.cars.iter_mut().for_each(|c| c.vin_tag = None)).unwrap();
+    f.add_refresh("made-up-refresh-y");
+    let e = s
+        .add_with_refresh_token("Again", tesla::Region::Global, Secret::new("made-up-refresh-y"), NOW)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), "account_exists");
+    assert!(e.to_string().contains("give that account its token"), "{e}");
+    assert_eq!(s.store().ids(), vec!["ta1".to_string()]);
+    s.store()
+        .update("ta1", None, |a, _| a.cars.iter_mut().zip(&tags).for_each(|(c, t)| c.vin_tag.clone_from(t)))
+        .unwrap();
+    let a = s.store().get("ta1").unwrap();
     // A token Tesla does not take.
     let e = s.add_with_refresh_token("x", tesla::Region::Global, Secret::new("nope"), NOW).await.unwrap_err();
     assert!(matches!(e, ServiceError::Auth(AuthError::Refused)));

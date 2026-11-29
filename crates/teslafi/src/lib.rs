@@ -46,7 +46,9 @@ pub enum ServiceError {
     BadTimeZone,
     #[error("the account was changed meanwhile; read it again")]
     Stale,
-    #[error("this TeslaFi account's car is already on another TeslaFi account here")]
+    #[error(
+        "this TeslaFi account's car is already on another TeslaFi account here: give that account its token instead"
+    )]
     AccountExists,
     #[error("that car is already matched to another TeslaFi car")]
     CarTaken,
@@ -419,7 +421,12 @@ impl<S: Sink> Service<S> {
         let mut cars = Vec::new();
         if let Some((vin, name)) = seen {
             let car = store::car_of(store, &vin, name, "fv1".into());
-            let taken = store.list().into_iter().flat_map(|a| a.cars).any(|c| c.vin_tag == car.vin_tag);
+            // on another account here: its tag, or a car whose tag was left behind (a plain export restored here) of
+            // the same VIN prefix: give that account its token instead
+            let taken = store.list().into_iter().flat_map(|a| a.cars).any(|c| {
+                c.vin_tag == car.vin_tag
+                    || (c.vin_tag.is_none() && c.vin_prefix.is_some() && c.vin_prefix == car.vin_prefix)
+            });
             if taken {
                 return Err(ServiceError::AccountExists);
             }

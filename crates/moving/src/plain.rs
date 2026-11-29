@@ -292,6 +292,9 @@ fn bare_url(u: &str) -> String {
 pub fn strip_settings(settings: &mut Value) -> Vec<Stripped> {
     let mut out = Vec::new();
     let mut fields = Vec::new();
+    // the MQTT setting is stored flat (its settings and the pages' own fields side by side): `/mqtt/password`; the
+    // nested place is looked at too
+    set_if(settings, "/mqtt/password", Value::Null, &mut fields, "mqtt.password");
     set_if(settings, "/mqtt/settings/password", Value::Null, &mut fields, "mqtt.settings.password");
     if !fields.is_empty() {
         out.push(Stripped { path: SETTINGS.into(), fields, what: "MQTT publishing: the broker's password".into() });

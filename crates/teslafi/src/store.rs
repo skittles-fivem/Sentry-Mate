@@ -408,7 +408,7 @@ pub(crate) fn car_of(store: &Store, vin: &str, display_name: Option<String>, veh
 
 /// The car of `cars` a VIN with no car of its tag is, when its tag was dropped: a car with no tag (its tag was made
 /// with another server's key and left behind when a plain export was restored there) and the same VIN prefix, when
-/// exactly one is. Its tag is made again then, and its match kept.
+/// exactly one is. Its tag is made again then; its match waits for an admin to confirm it.
 pub fn untagged_for(cars: &[AccountCar], vin: &str) -> Option<usize> {
     let prefix: String = timeline::decode_vin(vin, 0)?.vin_prefix.chars().take(11).collect();
     let mut found =

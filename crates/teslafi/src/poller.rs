@@ -639,13 +639,16 @@ impl<F: Feed, S: Sink> Poller<F, S> {
             }
             return Some(v);
         }
-        // a car whose tag was left behind (a plain export restored here): it takes this server's tag, its match kept
+        // a car whose tag was left behind (a plain export restored here) and the same VIN prefix: it takes this
+        // server's tag, but its match waits for an admin (TeslaFi has no id of its own for a car: another car of that
+        // prefix on the account would take the restored car's history); Settings suggests that car
         if let Some(i) = crate::store::untagged_for(&self.account.cars, vin) {
             let v = self.account.cars[i].vehicle.clone();
             let n = name.map(str::to_string);
             let r = self.store.update(&self.id, None, None, |a| {
                 if let Some(x) = a.cars.iter_mut().find(|x| x.vehicle == v) {
                     x.vin_tag = Some(tag.clone());
+                    x.matched = None;
                     if n.is_some() {
                         x.display_name.clone_from(&n);
                     }
@@ -653,7 +656,10 @@ impl<F: Feed, S: Sink> Poller<F, S> {
             });
             match r {
                 Ok((a, ())) => {
-                    tracing::info!(account = %self.id, vehicle = %v, "a TeslaFi car took this server's VIN tag");
+                    tracing::info!(
+                        account = %self.id, vehicle = %v,
+                        "a TeslaFi car took this server's VIN tag; an admin confirms which car it is"
+                    );
                     self.account = a;
                     self.generation = self.store.generation();
                     return Some(v);
