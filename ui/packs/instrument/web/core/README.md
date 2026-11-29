@@ -66,7 +66,7 @@ export const mount = placeholder();
 ```
 
 Registering a page: its id, title, menu group, icon, one-line description, finder words, whether it needs a car
-and its default period are in `core/pages.js` (`PAGES`). The route is in `shared/state.js` (`ROUTES`). All 22
+and its default period are in `core/pages.js` (`PAGES`). The route is in `shared/state.js` (`ROUTES`). All 24
 page ids and `sign-in` and `setup` are already registered; a new page only needs its module.
 
 When a page is mounted again: another page, car, drive, charge or period builds it again from scratch. A change of
@@ -417,3 +417,12 @@ Pages are checked with `node ui/tools/check.js --pixel` (see `ui/tools/README.md
 - A box that sits in a line of text (an inline-flex pill or button) is a source of half pixels: in a table cell
   give it `vertical-align: top` or make it a block; in a flex row with `align-items: baseline`, let the words
   give the baseline and centre the icon with `align-self: center`.
+
+### `core/scrub.js`: the scrollable timeline
+
+`mountScrub(el, ctx, { tz, view, bounds, maxSpanMs, lanes, load, onView, label })` draws lanes of signals on one time
+axis (one canvas): `bands` for a signal with named values, `line` for a number (mean line, min/max envelope). Drag,
+wheel, pinch and buttons move and zoom it from what is loaded; `load(from, to, points, signal)` is called again only
+when the view leaves the loaded window or its buckets get coarse. Returns `{ ready, getView, setView, setLanes,
+setBounds, reload, destroy }`. `core/scrubmath.js` is its pure arithmetic; `core/signals.js` makes lanes from `/signals/latest`
+rows or `/series` fields and the `load` for them (`laneLoader`). Used by `pages/signals-chart.js` and Data health.
