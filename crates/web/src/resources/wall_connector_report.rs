@@ -9,8 +9,10 @@
 //! unknown car's until an admin says whose. A session no charge overlaps is an unknown car's.
 //!
 //! **Who sees what.** Every signed-in account reads it, over the cars it may see: those cars' sessions in detail,
-//! the rest (other cars', and an unknown car's for an account that does not see every car) as one "other cars"
-//! total without details. Admins see the unknown car's sessions in detail. An account that is not an admin sees only
+//! nothing of the rest: other cars' sessions (and an unknown car's, for an account that does not see every car) are
+//! left out whole, from the totals, shares, efficiency and days too, so no window it asks for shows one. Nor does
+//! such an account get the lifetime counters of a connector that may charge a car it does not see. Admins (and
+//! accounts that see every car) see the unknown car's sessions in detail. An account that is not an admin sees only
 //! the connectors that charge one of its cars (or name no car), and a connector's place only where the places
 //! allow it (a watch account: the places its cars have used); another connector is `404 no_such_wall_connector`.
 //! No address or serial number is in it.
@@ -200,13 +202,6 @@ fn periods(from: u64, to: u64, group: &str, tz: engine::tz::Tz) -> Option<Vec<(S
     Some(out)
 }
 
-/// Where a session's car stands for this viewer.
-enum Who {
-    Car(CarId),
-    Unknown,
-    Other,
-}
-
 /// Whether `v` may see connector `c`: an admin every one, another account one that charges a car it sees (or names
 /// no car).
 fn sees_connector(v: &Viewer, c: &Connector) -> bool {
@@ -273,38 +268,29 @@ fn build(
     let mut totals = Sum::default();
     let mut by_car: BTreeMap<CarId, Sum> = BTreeMap::new();
     let mut unknown = Sum::default();
-    let mut other = Sum::default();
     // one bucket per day or week (from Monday) of the period, empty ones too: the chart plots them in a row
     let mut buckets: BTreeMap<String, (u64, Map<String, Value>, f64, f64)> =
         periods.into_iter().map(|(k, start)| (k, (start, Map::new(), 0.0, 0.0))).collect();
     let mut items = Vec::new();
     for a in &rows {
+        // another car's session (and an unknown car's, for an account that does not see every car) is left out
+        // whole: no total, share, efficiency, day or item is made from it, which would show a hidden car's
+        let mine = match a.car {
+            Some(car) if v.sees(car) => Some(car),
+            Some(_) => continue,
+            None if sees_all => None,
+            None => continue,
+        };
         let s = &a.session;
         let kwh = s.energy_kwh().unwrap_or(0.0);
         let pack = a.charge.as_ref().and_then(|c| c.energy_added_kwh);
         let c = cost(e, a, kwh);
         totals.add(kwh, pack, c.as_ref());
-        let who = match a.car {
-            Some(car) if v.sees(car) => Who::Car(car),
-            Some(_) => Who::Other,
-            None if sees_all => Who::Unknown,
-            None => Who::Other,
-        };
-        let key = match &who {
-            Who::Car(car) => ids::car(*car),
-            Who::Unknown => "unknown".into(),
-            Who::Other => "other".into(),
-        };
-        match who {
-            Who::Car(car) => by_car.entry(car).or_default().add(kwh, pack, c.as_ref()),
-            Who::Unknown => unknown.add(kwh, pack, c.as_ref()),
-            Who::Other => other.add(kwh, pack, c.as_ref()),
+        match mine {
+            Some(car) => by_car.entry(car).or_default().add(kwh, pack, c.as_ref()),
+            None => unknown.add(kwh, pack, c.as_ref()),
         }
-        // other cars' sessions (and an unknown car's, for an account that does not see every car) are only in the
-        // other_cars total: never in a day's or week's energy or peak, which would show a hidden car's
-        if key == "other" {
-            continue;
-        }
+        let key = mine.map_or_else(|| "unknown".to_string(), ids::car);
         // the period it falls in (its start, in the server's time zone; local midnights, DST or not); a key only
         // for energy drawn
         let (bkey, bstart) = period_of(s.start_ms.max(from), group, tz);
@@ -368,7 +354,8 @@ fn build(
         .iter()
         .filter(|(c, _)| only.is_none_or(|o| o == c.id))
         .map(|(c, st)| {
-            let l = st.lifetime.as_ref();
+            // its lifetime counters count every car it charged: only for an account that sees all of them
+            let l = st.lifetime.as_ref().filter(|_| sees_all || (!c.cars.is_empty() && c.cars.iter().all(|car| v.sees(*car))));
             json!({
                 "id": c.id,
                 "name": c.name,
@@ -408,7 +395,6 @@ fn build(
         "totals": t,
         "cars": cars,
         "unknown": if sees_all && unknown.sessions > 0 { sum_json(&unknown) } else { Value::Null },
-        "other_cars": if other.sessions > 0 { sum_json(&other) } else { Value::Null },
         "buckets": buckets,
         "items": items,
         "source": model::Origin::WallConnector.label(),

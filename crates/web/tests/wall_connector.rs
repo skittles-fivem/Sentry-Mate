@@ -519,17 +519,21 @@ async fn the_report_splits_by_car_hides_other_cars_and_takes_an_admins_word() {
     let audit = admin.get("/api/v1/audit?limit=50").await.json();
     assert!(audit["items"].as_array().unwrap().iter().any(|e| e["action"] == "wall-connector-session-assigned"));
 
-    // a watch account that sees the first car only: its sessions, the rest as one total without details
+    // a watch account that sees the first car only: its sessions, and nothing of the rest
     let mut watch = w.s.watch(&mut admin, &[w.car]).await;
     assert_eq!(watch.put(&path, json!({ "car": null })).await.status, 403);
     let rep = watch.get(&q).await.json();
     assert_eq!(rep["cars"].as_array().unwrap().len(), 1, "{rep}");
     assert_eq!(rep["items"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        (rep["other_cars"]["energy_kwh"].clone(), rep["other_cars"]["sessions"].clone()),
-        (json!(15.0), json!(2))
-    );
+    assert!(rep.get("other_cars").is_none(), "{rep}");
     assert_eq!(rep["unknown"], Value::Null);
+    // the totals are its car's alone: energy, sessions, cost, share and efficiency
+    assert_eq!(
+        (rep["totals"]["energy_kwh"].clone(), rep["totals"]["sessions"].clone(), rep["totals"]["cost"].clone()),
+        (json!(20.0), json!(1), json!(5.0)),
+        "{rep}"
+    );
+    assert_eq!((rep["totals"]["efficiency"].clone(), rep["cars"][0]["share_pct"].clone()), (json!(0.92), json!(100.0)));
     assert!(!rep.to_string().contains("Second Car"), "{rep}");
     // the other cars are in that one total only: never in a day's energy, peak or keys
     let mine = format!("c{}", w.car);
@@ -555,6 +559,86 @@ async fn the_report_splits_by_car_hides_other_cars_and_takes_an_admins_word() {
         .json();
     assert!(ahead["to_ms"].as_u64().unwrap() <= now + 1_000, "{ahead}");
     assert!(ahead["buckets"].as_array().unwrap().len() <= 2, "{ahead}");
+    w.svc.stop();
+}
+
+/// Its session from `start`, still open (the car is charging).
+fn open_session(connector: &str, start: u64, kwh: f64) -> wallconnector::Session {
+    let mut s = wallconnector::Session::start(connector, start);
+    let v = wallconnector::Vitals {
+        contactor_closed: Some(true),
+        vehicle_connected: Some(true),
+        vehicle_current_a: Some(32.0),
+        grid_v: Some(240.0),
+        ..Default::default()
+    };
+    s.add(start, &wallconnector::Vitals { session_energy_wh: Some(0.0), session_s: Some(0), ..v.clone() });
+    s.add(start + 600_000, &wallconnector::Vitals { session_energy_wh: Some(kwh * 1000.0), session_s: Some(600), ..v });
+    s
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_that_sees_some_cars_learns_nothing_of_another_cars_sessions_whatever_the_window() {
+    let w = world().await;
+    let other = second_car(&w);
+    let home = add_home(&w);
+    let day = 1_780_000_000_000u64;
+    let now = (accounts::system_clock())();
+    // one connector that names no car: the first car charges there from `day` (3 hours), the second car from an
+    // hour later (2 hours), and someone is charging now (no charge of it yet: an unknown car's)
+    let c = w
+        .svc
+        .add(wallconnector::Draft {
+            name: "Garage".into(),
+            host: "127.0.0.1".into(),
+            cars: vec![],
+            place: Some(home.id),
+        })
+        .unwrap();
+    w.db.upsert(w.car, &[home_charge(w.car, home.id, day, 3, 18.4)]).unwrap();
+    w.svc.store().put_session(&wall_session(&c.id, day - 60_000, 3, 20.0)).unwrap();
+    let mut admin = w.s.admin().await;
+    let mut watch = w.s.watch(&mut admin, &[w.car]).await;
+    // narrow windows around the second car's session (its start, its end) and up to now
+    let theirs = day + 3_600_000;
+    let windows = [
+        (theirs - 60_000, theirs + 1_800_000),
+        (theirs + 3_600_000, theirs + 2 * 3_600_000 + 60_000),
+        (now - 3_600_000, now),
+    ];
+    async fn ask(watch: &mut web::testkit::Client, windows: &[(u64, u64)]) -> Vec<Value> {
+        let mut out = Vec::new();
+        for (from, to) in windows {
+            let r = watch.get(&format!("/api/v1/wall-connector-report?from_ms={from}&to_ms={to}")).await;
+            assert_eq!(r.status, 200, "{}", r.text());
+            let mut rep = r.json();
+            // (the connectors' live state is the poller's, not the sessions')
+            rep.as_object_mut().unwrap().remove("connectors");
+            out.push(rep);
+        }
+        out
+    }
+    let before = ask(&mut watch, &windows).await;
+    assert_eq!(before[0]["totals"]["sessions"], 1, "{}", before[0]);
+    assert_eq!(before[0]["totals"]["efficiency"], 0.92, "{}", before[0]);
+
+    w.db.upsert(other, &[home_charge(other, home.id, theirs, 2, 9.0)]).unwrap();
+    w.svc.store().put_session(&wall_session(&c.id, theirs, 2, 10.0)).unwrap();
+    w.svc.store().put_session(&open_session(&c.id, now - 1_200_000, 3.0)).unwrap();
+    // an admin sees them
+    let all = admin
+        .get(&format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", windows[0].0, windows[0].1))
+        .await
+        .json();
+    assert_eq!(all["totals"]["sessions"], 2, "{all}");
+    let now_all =
+        admin.get(&format!("/api/v1/wall-connector-report?from_ms={}&to_ms={now}", now - 3_600_000)).await.json();
+    assert_eq!(now_all["items"][0]["in_progress"], true, "{now_all}");
+    // the watch account gets the very same answers: no total, share, efficiency, day or item moved
+    let after = ask(&mut watch, &windows).await;
+    for (b, a) in before.iter().zip(&after) {
+        assert_eq!(b, a);
+    }
     w.svc.stop();
 }
 
@@ -622,7 +706,12 @@ async fn the_report_never_shows_an_account_another_cars_connector_or_a_place_it_
     assert_eq!(ids, [shared.id.as_str()], "{rep}");
     assert_eq!(rep["all_connectors"], json!([{ "id": shared.id, "name": "Carport" }]));
     assert_eq!(rep["connectors"][0]["place"], Value::Null, "a place its cars never used: {rep}");
-    assert_eq!(rep["totals"]["energy_kwh"], 4.0, "{rep}");
+    // the Carport's session is an unknown car's: nothing of it for an account that does not see every car
+    assert_eq!(
+        (rep["totals"]["energy_kwh"].clone(), rep["totals"]["sessions"].clone()),
+        (json!(0.0), json!(0)),
+        "{rep}"
+    );
     assert!(!rep.to_string().contains("Garage") && !rep.to_string().contains("Made-up home"), "{rep}");
     assert_eq!(watch.get(&format!("{q}&connector={}", mine.id)).await.status, 404);
     let one = watch.get(&format!("{q}&connector={}", shared.id)).await.json();

@@ -796,6 +796,9 @@ def report(req):
         e = sum(x["energy_kwh"] for x in rows)
         return e, len(rows), r(sum(x["cost"] for x in rows), 2)
 
+    # as the server: another car's session (and an unknown car's, for an account that does not see every car) is
+    # left out whole: no total, share, efficiency, day or item is made from it
+    items = [x for x in items if mine(x) or (full and x["car"] is None)]
     all_e = sum(x["energy_kwh"] for x in items)
     cars = []
     for c in featured:
@@ -814,13 +817,7 @@ def report(req):
         return {"energy_kwh": r(e, 3), "sessions": n, "share_pct": _share(e, all_e), "cost": cost, "currency": "USD"}
 
     unknown_rows = [x for x in items if x["car"] is None]
-    other_rows = [x for x in items if x["car"] is not None and not st.sees(req.account, x["car"])]
-    unknown = bucket(unknown_rows) if full and unknown_rows else None
-    other = bucket(other_rows) if other_rows else None
-    # a viewer who does not see every car gets nothing of the unknown-car sessions but their share of the total
-    if not full and unknown_rows:
-        other = bucket(other_rows + unknown_rows)
-    visible = [x for x in items if mine(x) or (full and x["car"] is None)]
+    unknown = bucket(unknown_rows) if unknown_rows else None
     tot_pack = sum(x["_pack"] for x in items if mine(x))
     tot_wall_cars = sum(x["energy_kwh"] for x in items if mine(x))
     e_all, n_all, cost_all = tot(items)
@@ -843,10 +840,7 @@ def report(req):
 
     buckets = {}
     for x in items:
-        who = x["car"] if x["car"] is not None and st.sees(req.account, x["car"]) else ("unknown" if x["car"] is None and full else "other")
-        if who == "other":
-            # other cars are in the other_cars total only, never in a day's energy or peak
-            continue
+        who = x["car"] if x["car"] is not None else "unknown"
         k = start_of(x["start_ms"])
         bk = buckets.setdefault(k, _empty_bucket())
         if x["energy_kwh"] > 0:
@@ -875,18 +869,20 @@ def report(req):
         return {"id": wc["place"], "name": p["name"]}
     for wc in shown:
         v = view(app, wc, now)
+        # its lifetime counters count every car it charged: only for an account that sees all of them
+        if not (full or (wc["cars"] and all(st.sees(req.account, c) for c in wc["cars"]))):
+            v = {**v, "lifetime": None}
+            wc = {**wc, "foldbacks": None}
         cons.append({"id": wc["id"], "name": wc["name"], "place": place_of(wc),
                      "state": v["status"]["state"], "last_contact_ms": v["status"]["last_contact_ms"],
                      "lifetime": ({k2: v["lifetime"][k2] for k2 in ("energy_kwh", "charge_starts", "contactor_cycles", "connector_cycles", "thermal_foldbacks", "alert_count", "charging_time_s")} if v["lifetime"] else None),
                      "thermal_foldbacks_since_added": wc["foldbacks"], "alerts": list(v["alerts"])})
     out_items = []
     for x in items:
-        if not (mine(x) or (full and x["car"] is None) or False):
-            continue
         out_items.append({k2: v2 for k2, v2 in x.items() if k2 != "_pack"})
     return {"connector": want, "connectors": cons, "all_connectors": [{"id": w["id"], "name": w["name"]} for w in conns],
             "from_ms": a, "to_ms": b, "group": group, "time_zone": "UTC",
-            "totals": totals, "cars": cars, "unknown": unknown, "other_cars": other, "buckets": out_b,
+            "totals": totals, "cars": cars, "unknown": unknown, "buckets": out_b,
             "items": out_items, "source": "Data from the Wall Connector"}
 
 
