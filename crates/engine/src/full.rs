@@ -208,6 +208,9 @@ pub enum SwitchTest {
     Crash,
     /// It fails there with an error (once).
     Fail,
+    /// At [`SwitchStep::Records`] only: it stops as a stop of the server would, half way through the records (the
+    /// derived keys deleted, the new ones not written).
+    CrashMidway,
 }
 
 /// Why a full rebuild runs.
@@ -666,7 +669,12 @@ impl Engine {
     /// started again by the next look).
     pub fn full_worker_alive(&self) -> Result<Option<bool>> {
         let Some(r) = self.full_get()? else { return Ok(None) };
-        if !r.running() || (r.held(now_ms()) && !r.cancel && r.phase != Phase::Switching) {
+        // (a run held has no worker owed, unless its switch touched the car: that one is finished whatever holds it)
+        if !r.running()
+            || (r.held(now_ms())
+                && !r.cancel
+                && (r.phase != Phase::Switching || self.full_switch_state() == SwitchState::Untouched))
+        {
             return Ok(None);
         }
         Ok(Some(self.full_worker_running()))
@@ -858,6 +866,10 @@ impl Engine {
             if let Some(j) = lock(&self.inner.full).job.clone() {
                 j.cancel_now();
             }
+            // (paused: what its cars owe that was left to it is done in place meanwhile)
+            if when == When::Pause {
+                self.full_left_to_look_at(&r);
+            }
         } else {
             self.full_spawn();
         }
@@ -876,7 +888,9 @@ impl Engine {
                 // way is finished whatever holds it: a car is never left half switched)
                 Some(mut r)
                     if r.running()
-                        && (!r.held(now) || r.cancel || r.phase == Phase::Switching)
+                        && (!r.held(now)
+                            || r.cancel
+                            || (r.phase == Phase::Switching && self.full_switch_state() != SwitchState::Untouched))
                         && !r.retry_waits(now)
                         && now >= lock(&self.inner.full).put_failed_until =>
                 {
@@ -962,6 +976,9 @@ impl Engine {
             self.full_ended(&r);
         }
         self.full_put(&r)?;
+        if !r.running() {
+            self.full_left_to_look_at(&r);
+        }
         if let Some(j) = job {
             j.cancel_now();
         }
@@ -1018,19 +1035,23 @@ impl Engine {
         *lock(&self.inner.full_switch_test) = test;
     }
 
-    /// Whether a full rebuild under way will make `car` again (the car under way, before its switch's records, or
-    /// one after it).
+    /// Whether a full rebuild under way will make `car` again: the car under way until its switch is wholly done
+    /// (a retry's wait or a restart included), or one after it. Not one paused (it may stay so: what the car owes is
+    /// done in place meanwhile) nor one stopping.
     pub(crate) fn full_will_make(&self, car: CarId) -> bool {
         let Ok(Some(r)) = self.full_get() else { return false };
-        if !r.running() || r.cancel {
+        if !r.running() || r.cancel || r.hold.is_some_and(|h| h.kind == HoldKind::Paused && h.holds(now_ms())) {
             return false;
         }
-        let from = if r.phase == Phase::Switching && r.switch_step.is_some_and(|s| s >= SwitchStep::Records) {
-            r.index + 1
-        } else {
-            r.index
-        };
-        r.cars.get(from.min(r.cars.len())..).is_some_and(|left| left.contains(&car))
+        r.cars.get(r.index.min(r.cars.len())..).is_some_and(|left| left.contains(&car))
+    }
+
+    /// The run ended or paused with these cars not switched: each is looked at again, so what it owes that was left
+    /// to the run (a noted rebuild of its positions or inputs) is done in place now.
+    fn full_left_to_look_at(&self, r: &FullRecord) {
+        for &c in r.cars.get(r.index.min(r.cars.len())..).unwrap_or_default() {
+            self.send(Work::Reconcile { car: Some(c) });
+        }
     }
 
     /// Notes a rebuild of the car's positions as a GPS layout change does (tests).
@@ -1137,7 +1158,9 @@ impl Engine {
                 // (planned for this version: the run under way is it)
                 let _ = records::put(&self.inner.db, NS, AUTO_KEY, &now_v);
             }
-            !r.held(now_ms()) || r.cancel || r.phase == Phase::Switching
+            !r.held(now_ms())
+                || r.cancel
+                || (r.phase == Phase::Switching && self.full_switch_state() != SwitchState::Untouched)
         };
         if run {
             self.full_spawn();
@@ -1264,9 +1287,10 @@ impl Engine {
         if self.inner.db.adopt_pending().unwrap_or(true) {
             return SwitchState::Unfinished;
         }
-        match self.inner.db.open_shadow(SHADOW) {
-            Ok(Some(s)) if s.car_folder_exists(car) => SwitchState::Untouched,
-            Ok(Some(_)) => SwitchState::Unfinished,
+        // (from the folders alone: asked every few seconds while a switch is held, never opening the shadow)
+        match self.inner.db.shadow_car_folder(SHADOW, car) {
+            Ok(Some(true)) => SwitchState::Untouched,
+            Ok(Some(false)) => SwitchState::Unfinished,
             Ok(None) => SwitchState::Switched,
             // (can't be told: taken as touched, so it is tried again rather than said kept)
             Err(_) => SwitchState::Unfinished,
@@ -1355,6 +1379,7 @@ impl Engine {
                     lock(&self.inner.full).put_failed_until = now_ms().saturating_add(60_000);
                     return;
                 }
+                self.full_left_to_look_at(&r);
             }
             Ok(_) => {}
             Err(err) => {
@@ -1426,6 +1451,9 @@ impl Engine {
         r.finished_ms = Some(now_ms());
         self.full_ended(&r);
         self.full_put(&r)?;
+        if status != FullStatus::Done {
+            self.full_left_to_look_at(&r);
+        }
         Ok(r)
     }
 
@@ -1697,11 +1725,13 @@ impl Engine {
         // purposes are put back on their drives once the new history is in ([`Engine::finish_repair`])
         {
             let l = self.car_lock(car);
-            let Some(_held) = self.full_car_lock(car, &l, None)? else { return Ok(None) };
+            let Some(_held) = self.full_car_lock(car, &l, None, true)? else { return Ok(None) };
             if matches!(db.count::<model::Drive>(car), Err(ref e) if crate::repair::is_drives_damage(car, e)) {
                 self.repair_drives_locked(car)?;
             }
         }
+        // (what an earlier run's switch of the car kept to carry is not this one's)
+        db.kv().delete(NS, &format!("car/{car}/full_carry"))?;
         let (shadow, bytes) = db.shadow(SHADOW, car)?;
         let real_meta = records::meta(db, car)?;
         // the engine's keys of the car that are not worked out from its logs, and the places' extras
@@ -1835,6 +1865,7 @@ impl Engine {
         car: CarId,
         l: &'a std::sync::Mutex<()>,
         step: Option<SwitchStep>,
+        may_give_up: bool,
     ) -> Result<Option<std::sync::MutexGuard<'a, ()>>> {
         // (a wait of a moment is not noted: the first note after 200 ms, then every NOTE_EVERY_MS)
         let began = now_ms();
@@ -1852,7 +1883,7 @@ impl Engine {
                 return false;
             }
             // a cancel or a pause while it waits (the car not touched yet): it waits no longer
-            if self.full_cancelled() {
+            if may_give_up && self.full_cancelled() {
                 return false;
             }
             let who = self.car_lock_holder(car);
@@ -1899,7 +1930,12 @@ impl Engine {
         let (redo, positions) = {
             self.full_switch_step(SwitchStep::WaitingForLock)?;
             let l = self.car_lock(car);
-            let Some(_held) = self.full_car_lock(car, &l, Some(SwitchStep::WaitingForLock))? else { return Ok(false) };
+            // (a switch whose folder an attempt before swapped is finished whatever is asked meanwhile: its wait for
+            // the car gives up only for a stop of the server)
+            let untouched = sdb.car_folder_exists(car);
+            let Some(_held) = self.full_car_lock(car, &l, Some(SwitchStep::WaitingForLock), untouched)? else {
+                return Ok(false);
+            };
             // the positions' rebuild noted on the history in use, before the switch takes the note away with the rest
             // of the old history's
             let noted = records::redo(db, car, records::Redo::Positions)?;
@@ -1945,11 +1981,6 @@ impl Engine {
                         }
                     }
                 })?;
-                // the car's Now as the new history works it out from its logs, unless a newer one came meanwhile
-                // (an input's): the one kept was worked out with the old decoding (a position of another layout)
-                if let Some(now) = sdb.entry(car)?.and_then(|e| e.summary.now) {
-                    db.set_now(now)?;
-                }
                 if let Some(err) = swap_err.into_inner() {
                     return Err(err);
                 }
@@ -1957,6 +1988,12 @@ impl Engine {
                 // switched by an attempt before this one, which stopped after the renames: the car's folder read
                 // again as it is now (what that attempt did after them may not have been done)
                 db.reload_car(car)?;
+            }
+            // the car's Now as the new history works it out from its logs, unless a newer one came meanwhile (an
+            // input's): the one kept was worked out with the old decoding (a position of another layout). Also when
+            // an attempt before this one swapped the folder (the shadow's record still has it)
+            if let Some(now) = sdb.entry(car)?.and_then(|e| e.summary.now) {
+                db.set_now(now)?;
             }
             self.full_switch_step(SwitchStep::Records)?;
             self.full_switch_records(car, sdb, &seed)?;
@@ -2027,15 +2064,26 @@ impl Engine {
     /// its logs replaced, its kept working values dropped, the rest left as they are.
     fn full_switch_records(&self, car: CarId, sdb: &Db, seed: &Seed) -> Result<()> {
         let db = &self.inner.db;
-        let real_meta = records::meta(db, car)?;
-        let mut dirty = records::api_dirty(db, car)?;
-        dirty.extend(records::api_dirty(sdb, car)?);
-        let lasts = api_lasts(&real_meta);
-        if lasts != seed.api_last {
-            // API data came during the rebuild: built in again from the oldest newest-data then
-            let from = seed.api_last.iter().flatten().min().copied().unwrap_or(0);
-            dirty.push((from.saturating_sub(records::DAY_MS), u64::MAX));
-        }
+        // What the history in use gives the new one (its inputs' part of the record, the API data to build in), kept
+        // before its keys are deleted below: an attempt cut off between them carries these, never the empty record
+        // the deletion left.
+        let carry_key = format!("car/{car}/full_carry");
+        let (real_meta, dirty) = match records::get::<(CarMeta, Vec<(u64, u64)>)>(db, NS, &carry_key)? {
+            Some(kept) => kept,
+            None => {
+                let real_meta = records::meta(db, car)?;
+                let mut dirty = records::api_dirty(db, car)?;
+                dirty.extend(records::api_dirty(sdb, car)?);
+                let lasts = api_lasts(&real_meta);
+                if lasts != seed.api_last {
+                    // API data came during the rebuild: built in again from the oldest newest-data then
+                    let from = seed.api_last.iter().flatten().min().copied().unwrap_or(0);
+                    dirty.push((from.saturating_sub(records::DAY_MS), u64::MAX));
+                }
+                records::put(db, NS, &carry_key, &(real_meta.clone(), dirty.clone()))?;
+                (real_meta, dirty)
+            }
+        };
         for key in db.kv().keys(NS)? {
             if derived_engine_key(car, &key) {
                 db.kv().delete(NS, &key)?;
@@ -2059,6 +2107,10 @@ impl Engine {
                     copy_key(sdb, db, ns, &key)?;
                 }
             }
+        }
+        if lock(&self.inner.full_switch_test).is_some_and(|t| t == (SwitchStep::Records, SwitchTest::CrashMidway)) {
+            *lock(&self.inner.full_switch_test) = None;
+            return Err(crate::Error::Other(CRASHED.into()));
         }
         let mut meta = records::meta(sdb, car)?;
         let inputs = inputs_meta(&real_meta);
@@ -2084,6 +2136,7 @@ impl Engine {
         }
         records::put_api_dirty(db, car, &crate::pipeline::join_spans(dirty))?;
         records::put_rebuild_mark(db, car, None)?;
+        db.kv().delete(NS, &carry_key)?;
         Ok(())
     }
 

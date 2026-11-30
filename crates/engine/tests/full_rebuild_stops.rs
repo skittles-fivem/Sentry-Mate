@@ -734,8 +734,88 @@ fn a_noted_positions_redo_is_done_once_the_full_rebuild_is_cancelled() {
         e.full_rebuild_hold_at(None);
         let r = full_done(&e).await;
         assert_eq!(r.status, FullStatus::Cancelled);
-        e.reconcile(Some(car));
         e.idle().await;
         assert!(!e.positions_redo_noted(car).unwrap(), "the noted rebuild was not done after the cancel");
     });
+}
+
+/// A switch paused before it touched the car (stopped at the start of its phase, then paused): no worker is started
+/// for it again and again, and none is said to be gone.
+#[test]
+fn a_paused_switch_that_never_touched_the_car_waits_quietly() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.full_rebuild_crash_at(Some(Phase::Switching));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        for _ in 0..60_000 {
+            let r = e.full_rebuild_status().unwrap().unwrap();
+            if r.phase == Phase::Switching && !e.full_rebuild_worker() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        e.full_rebuild_when(When::Pause).unwrap();
+        for _ in 0..20 {
+            e.full_rebuild_tick();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            assert!(!e.full_rebuild_worker(), "a worker was started for a paused switch that never touched the car");
+        }
+        assert_eq!(e.full_worker_alive().unwrap(), None);
+        e.full_rebuild_when(When::Now).unwrap();
+        let r = full_done(&e).await;
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+        assert!(switched(&k, &e, car));
+    });
+}
+
+/// A switch stopped after the car's folder was swapped, with a positions rebuild noted on the history it replaces:
+/// the look at the car meanwhile leaves the note to the switch (never redoing every log in place on a car half
+/// switched), and a stop half way through its records carries the history in use's part of them once it goes on.
+#[test]
+fn a_half_switched_car_is_left_to_its_switch_and_its_records_are_carried_across_a_stop() {
+    for at in [SwitchTest::Crash, SwitchTest::CrashMidway] {
+        let rt = rt();
+        rt.block_on(async {
+            let k = kit();
+            send_all(&k).await;
+            k.engine.idle().await;
+            let car = the_car(&k);
+            let e = k.engine.clone();
+            e.note_positions_redo_for_tests(car).unwrap();
+            e.full_rebuild_switch_test(Some((SwitchStep::Records, at)));
+            e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+            for _ in 0..60_000 {
+                let r = e.full_rebuild_status().unwrap().unwrap();
+                if r.switch_step == Some(SwitchStep::Records) && !e.full_rebuild_worker() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let carry = format!("car/{car}/full_carry");
+            assert_eq!(k.db.kv().get("engine", &carry).unwrap().is_some(), at == SwitchTest::CrashMidway, "{at:?}");
+            let before = e.stats().logs_decoded;
+            e.reconcile(Some(car));
+            for _ in 0..60_000 {
+                if e.queued() == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            assert_eq!(
+                e.stats().logs_decoded,
+                before,
+                "{at:?}: the positions were redone in place on a half-switched car"
+            );
+            let r = full_done_ticking(&e).await;
+            assert_eq!(r.status, FullStatus::Done, "{at:?}: {r:#?}");
+            assert!(switched(&k, &e, car), "{at:?}");
+            assert!(!e.positions_redo_noted(car).unwrap(), "{at:?}");
+            assert!(k.db.kv().get("engine", &carry).unwrap().is_none(), "{at:?}: the carried part was left behind");
+        });
+    }
 }
