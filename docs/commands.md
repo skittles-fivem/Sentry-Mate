@@ -481,6 +481,7 @@ The data folder (contents sealed unless said):
 | `accounts/`, `audit/` | The web UI's accounts, sessions and their audit log. |
 | `web/` | The web UI's own files: uploaded UI packs, the pack chosen, preferences. |
 | `web/overview.sealed` | The connections overview's hourly counters (7 days, per connection) and its problem log, saved every few minutes and on a stop. A missing or damaged file just starts them again empty. |
+| `web/stream-deck.sealed` | The Stream Deck link (Settings: Integrations): the SHA-256 of its token, its cars and when it was made, never the token. Gone when the link is turned off; left out of a plain export (the new server's certificate differs: make a new link there). |
 | `*.smexport` | An export file put there to import. Delete it once the new server runs. |
 
 The keys folder:
