@@ -10,11 +10,14 @@ import json
 import unittest
 import zipfile
 
+from mockapi.resources.stream_deck import wall_connector_stats_list
+
 from .helpers import Client, ServerCase
 
 PW = "sentry-mate-dev"
 BASE = "/api/v1/integrations/stream-deck"
 READ = "/api/v1/deck/now"
+WC = "/api/v1/deck/wall-connector"
 
 
 class StreamDeck(ServerCase):
@@ -117,6 +120,80 @@ class StreamDeck(ServerCase):
         self.assertIn("com.sentrymate.stats.sdPlugin/bin/plugin.js", names)
         self.assertEqual(hashlib.sha256(z).hexdigest(), self.c.get(BASE)["plugin"]["sha256"])
         self.assertEqual(z, self.c.request("GET", BASE + "/plugin")[2])
+
+
+class StreamDeckWallConnector(ServerCase):
+    """The Wall Connector readings of the link: only a connector that names cars, all of them the link's. The mock's
+    connectors: wc1 "Garage" names c2, wc2 "Driveway" names c1, wc3 "Old garage" names no car."""
+
+    def make(self, cars):
+        return self.c.json("POST", BASE, {"cars": cars, "confirm_password": PW}, expect=201)["token"]
+
+    def read(self, path, token, expect=200):
+        st, hd, raw = Client(self.server.port).request("GET", path, headers={"Authorization": f"Bearer {token}"})
+        self.assertEqual(st, expect, raw[:300])
+        return hd, raw
+
+    def ids(self, token):
+        _, raw = self.read(WC, token)
+        return [i["connector"]["id"] for i in json.loads(raw)["items"]]
+
+    def test_1_a_link_sees_only_the_connectors_of_its_own_cars(self):
+        tok = self.make(["c1"])
+        self.assertEqual(self.ids(tok), ["wc2"])
+        _, raw = self.read(f"{WC}/wc2", tok)
+        a = json.loads(raw)
+        self.assertEqual(set(a), {"connector", "at_ms", "age_s", "stale", "charging", "stats"})
+        self.assertEqual(a["connector"], {"id": "wc2", "name": "Driveway"})
+        self.assertEqual(set(a["stats"]), {i for i, _ in wall_connector_stats_list()})
+        for s in a["stats"].values():
+            self.assertEqual(set(s), {"label", "value", "unit", "text"})
+        self.assertEqual([a["stats"][k]["unit"] for k in ("power", "amps", "volts", "sessionEnergy")],
+                         ["kW", "A", "V", "kWh"])
+        self.assertEqual(json.loads(self.read(f"{WC}/DRIVEWAY", tok)[1]), a, "by name, any case")
+        # nothing names a car, a serial number, an address or a place
+        everything = json.dumps(json.loads(self.read(WC, tok)[1]))
+        for word in ('"c1"', '"c2"', "192.0.2", "WC-TEST", "place", "serial", "host", '"cars"'):
+            self.assertNotIn(word, everything)
+        # one stat as plain text
+        hd, txt = self.read(f"{WC}/wc2/amps", tok)
+        self.assertTrue(hd["content-type"].startswith("text/plain"))
+        self.assertTrue(txt.decode().endswith(" A"), txt)
+        self.read(f"{WC}/wc2/nope", tok, expect=404)
+
+    def test_2_another_cars_or_two_cars_or_no_cars_connector_is_not_on_the_link(self):
+        tok = self.make(["c1"])
+        anon = Client(self.server.port)
+        auth = {"Authorization": f"Bearer {tok}"}
+        st, _, nothing = anon.request("GET", f"{WC}/wc99", headers=auth)
+        self.assertEqual(st, 404)
+        self.assertEqual(json.loads(nothing)["error"]["code"], "no_such_wall_connector")
+        for hidden in ("wc1", "wc3", "Garage", "old%20garage"):  # another car's, and one that names none
+            st, _, raw = anon.request("GET", f"{WC}/{hidden}", headers=auth)
+            self.assertEqual((st, raw), (404, nothing), hidden)
+            st, _, raw = anon.request("GET", f"{WC}/{hidden}/power", headers=auth)
+            self.assertEqual(st, 404, hidden)
+            self.assertEqual(json.loads(raw)["error"]["code"], "no_such_wall_connector", hidden)
+        # both cars: still not the one that names none
+        both = self.make(["c1", "c2"])
+        self.assertEqual(self.ids(both), ["wc1", "wc2"])
+        st, _, raw = anon.request("GET", f"{WC}/wc3", headers={"Authorization": f"Bearer {both}"})
+        self.assertEqual((st, raw), (404, nothing))
+        # car c2 alone: its connector only
+        only = self.make(["c2"])
+        self.assertEqual(self.ids(only), ["wc1"])
+        st, _, raw = anon.request("GET", f"{WC}/wc2", headers={"Authorization": f"Bearer {only}"})
+        self.assertEqual((st, raw), (404, nothing))
+
+    def test_3_wrong_tokens_and_a_session_read_none_of_it(self):
+        self.make(["c1"])
+        anon = Client(self.server.port)
+        anon.error("GET", f"{WC}?token=smd_wrong", 401, "bad_token")
+        anon.error("GET", f"{WC}/wc2?token=smd_wrong", 401, "bad_token")
+        anon.error("GET", f"{WC}/wc1/power?token=smd_wrong", 401, "bad_token")
+        # a session reads none of them (the token is needed), nor learns which connectors exist
+        self.c.error("GET", WC, 401, "bad_token")
+        self.c.error("GET", f"{WC}/wc1", 401, "bad_token")
 
 
 class StreamDeckWatch(ServerCase):
