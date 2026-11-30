@@ -98,7 +98,8 @@ class Cars(ServerCase):
         self.assertEqual(v["plant"]["value"], "Fremont; California")
         self.assertEqual(v["drive"]["value"], "AWD")
         self.assertEqual(v["steering"]["value"], "left")
-        self.assertEqual(v["nominal_kwh"]["source"], "can")
+        self.assertEqual(v["full_pack_now_kwh"]["source"], "can")
+        self.assertNotEqual(v["nominal_kwh"]["source"], "can", "the pack when new is never its reading now")
         for k in ("disagreements", "unknown_codes", "notes", "trim_candidates", "wheel_options_in"):
             self.assertEqual(v[k], [], k)
         for k, f in v.items():
