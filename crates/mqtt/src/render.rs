@@ -17,6 +17,8 @@ pub struct Message {
     pub topic: String,
     pub payload: String,
     pub retain: bool,
+    /// The car it is about (none: the server's own status).
+    pub car: Option<CarId>,
 }
 
 /// What Home Assistant shows for a car's device.
@@ -660,6 +662,7 @@ pub fn now_messages(layout: &Layout, now: &Now, place: Option<&str>) -> Vec<Mess
                 topic: layout.topics.field(now.car, f.key()),
                 payload,
                 retain: true,
+                car: Some(now.car),
             })
         })
         .collect()
@@ -669,7 +672,12 @@ pub fn now_messages(layout: &Layout, now: &Now, place: Option<&str>) -> Vec<Mess
 pub fn clear_messages(layout: &Layout, car: CarId) -> Vec<Message> {
     Field::ALL
         .iter()
-        .map(|f| Message { topic: layout.topics.field(car, f.key()), payload: String::new(), retain: true })
+        .map(|f| Message {
+            topic: layout.topics.field(car, f.key()),
+            payload: String::new(),
+            retain: true,
+            car: Some(car),
+        })
         .collect()
 }
 
@@ -806,7 +814,12 @@ pub fn event_message(layout: &Layout, event: &Event) -> Message {
             "elevation": u.elevation_unit(),
         }),
     );
-    Message { topic: layout.topics.event(event.car()), payload: Value::Object(o).to_string(), retain: false }
+    Message {
+        topic: layout.topics.event(event.car()),
+        payload: Value::Object(o).to_string(),
+        retain: false,
+        car: Some(event.car()),
+    }
 }
 
 /// `2026-11-16T09:30:00+00:00`: ISO 8601 in UTC, to the second, as Home Assistant's timestamp sensors take it.
