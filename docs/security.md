@@ -398,8 +398,10 @@ network.
   history: it is shown beside a charge (its energy from the wall, the charging efficiency) and on the car's "Charging
   now" card.
 - **One car's charge is never shown to another car's account.** A session goes to a car only by that car's own AC
-  charge at the connector's place, or an admin's word; a DC charge never gets one, and a connector without a place
-  matches no charge and feeds no car's "Charging now". The live block is shown only while the car itself says it is
+  charge (or, while it goes on, its own live values) not at another place than the connector's, by the clear best
+  match when several cars fit, or by an admin's word; a DC charge never gets one, and alike cars leave it an unknown
+  car's (the reason is told only to an account that sees every car). A connector without a place feeds a car's
+  "Charging now" only when its session is found to be that car's. The live block is shown only while the car itself says it is
   plugged in or charging there, and not at all when another car charges there too and the session is not shown to be
   this car's. Reports → Wall Connector shows an account that is not an admin only the connectors that charge one of
   its cars (or name none), their place only where it may see that place, and nothing of other cars' sessions: no
