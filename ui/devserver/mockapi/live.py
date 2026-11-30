@@ -306,8 +306,11 @@ def _now_object(app, car_id, t):
     if "user_present" in st_reasons:
         doors["fl"] = W(True, flags_at)
     sentry = "sentry" in st_reasons
-    reduced = bool(getattr(seg, "reduced_range", False)) if seg.kind == "drive" else (
-        vals.get("battery_c") is not None and vals["battery_c"] < 0)
+    pack_v = pack_a = None
+    if seg.source == "can" and soc is not None:
+        pack_v = r(340 + 0.72 * soc, 1)
+        if vals.get("power_kw") is not None:
+            pack_a = r(-vals["power_kw"] * 1000 / pack_v + 0.0, 1)
     flags = {
         "sentry": None if legacy else W(sentry, flags_at),
         "sentry_event_guess": None if legacy else W(sentry and (ts // MIN) % 37 == 0, flags_at),
@@ -319,7 +322,9 @@ def _now_object(app, car_id, t):
         "keep_warm": W("keep_warm" in st_reasons, flags_at),
         "accessory_power": None if legacy else W("accessory_power" in st_reasons, flags_at),
         "parking_brake": None if legacy else W(not driving, flags_at),
-        "reduced_range": W(bool(reduced), flags_at),
+        # as the real server: no CAN message or API value says the range is reduced by the cold, so the page
+        # estimates a cold battery from its temperature (only a drive's own flag is kept)
+        "reduced_range": None,
         "doors": doors,
         "trunk": W(False, flags_at), "frunk": W(False, flags_at),
         "liftgate_deg": None if car.model != "Model Y" else W(0, flags_at),
@@ -352,6 +357,8 @@ def _now_object(app, car_id, t):
         "battery_c": W(vals.get("battery_c"), ts),
         "setpoint_left_c": W(vals.get("setpoint_left_c"), ts), "setpoint_right_c": W(vals.get("setpoint_right_c"), ts),
         "lv_v": W(vals.get("lv_v"), ts),
+        # the pack's voltage and current (the BMS on the CAN bus; current positive into the pack)
+        "pack_v": W(pack_v, ts), "pack_a": W(pack_a, ts),
         "location": {
             "lat": W(lat, ts), "lon": W(lon, ts), "accuracy_m": W(vals.get("accuracy_m"), ts),
             "elevation_m": W(vals.get("elevation_m"), ts), "heading_deg": W(vals.get("heading_deg"), ts),
