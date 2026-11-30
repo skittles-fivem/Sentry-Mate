@@ -186,7 +186,7 @@ class WallConnectorReport(ServerCase):
         # three cars and one unknown-car session at the home connector, shares that add up to 100 %
         self.assertGreaterEqual(len(d["cars"]), 3)
         self.assertIsNotNone(d["unknown"])
-        self.assertIsNone(d["other_cars"])
+        self.assertNotIn("other_cars", d)
         share = sum(c["share_pct"] for c in d["cars"]) + d["unknown"]["share_pct"]
         self.assertAlmostEqual(share, 100.0, delta=0.5)
         for c in d["cars"]:
@@ -264,16 +264,40 @@ class WallConnectorReport(ServerCase):
         d = w.get(self.REP + "?connector=wc2")
         self.assertEqual([c["car"] for c in d["cars"]], ["c1"])
         self.assertIsNone(d["unknown"])
-        self.assertIsNotNone(d["other_cars"])
-        self.assertGreater(d["other_cars"]["sessions"], 0)
+        self.assertNotIn("other_cars", d)
         self.assertTrue(all(x["car"] == "c1" for x in d["items"]))
-        self.assertEqual(d["totals"]["sessions"], sum(c["sessions"] for c in d["cars"]) + d["other_cars"]["sessions"])
-        # the other cars are in that one total only: never in a day's energy, peak or keys
+        # the totals are its cars' alone: energy, sessions, share and efficiency
+        self.assertEqual(d["totals"]["sessions"], sum(c["sessions"] for c in d["cars"]))
+        self.assertAlmostEqual(d["totals"]["energy_kwh"], d["cars"][0]["energy_kwh"], delta=0.01)
+        self.assertEqual(d["cars"][0]["share_pct"], 100.0)
+        self.assertAlmostEqual(d["totals"]["efficiency"], d["cars"][0]["efficiency"], delta=0.002)
+        # a connector's lifetime counters only where it charges this account's cars alone (wc2 names c1; wc3 none)
+        self.assertIsNotNone(d["connectors"][0]["lifetime"])
+        every = {c["id"]: c for c in w.get(self.REP)["connectors"]}
+        self.assertEqual((every["wc3"]["lifetime"], every["wc3"]["thermal_foldbacks_since_added"]), (None, None))
+        # the other cars are never in a day's energy, peak or keys
         self.assertEqual({k for b in d["buckets"] for k in b["by_car"]}, {"c1"})
         self.assertAlmostEqual(sum(b["energy_kwh"] for b in d["buckets"]), sum(c["energy_kwh"] for c in d["cars"]), delta=0.01)
         self.assertNotIn('"c2"', json.dumps(d))
         self.assertNotIn("Maple", json.dumps(d))
         w.error("PUT", f"{BASE}/wc2/sessions/{d['items'][0]['session']}/car", 403, "not_allowed", body={"car": "c1"})
+
+    def test_5b_a_narrow_window_around_another_cars_session_shows_nothing_of_it(self):
+        full = self.c.get(self.REP + "?connector=wc2")
+        theirs = [x for x in full["items"] if x["car"] not in (None, "c1") and x["end_ms"]]
+        self.assertTrue(theirs, "the made-up data has another car's session at the home connector")
+        w = self.server.client()
+        w.json("POST", "/api/v1/session", {"name": "watch", "password": PW})
+        for x in theirs[:3]:
+            # its start alone, and up to its end: no other session starts in either window
+            for a, b in ((x["start_ms"], x["start_ms"] + 1), (x["start_ms"], x["end_ms"])):
+                if any(y is not x and a <= y["start_ms"] < b for y in full["items"]):
+                    continue
+                d = w.get(self.REP + f"?connector=wc2&from_ms={a}&to_ms={b}")
+                self.assertEqual((d["totals"]["energy_kwh"], d["totals"]["sessions"], d["totals"]["efficiency"]), (0, 0, None), d)
+                self.assertEqual((d["cars"], d["items"], d["unknown"]), ([], [], None))
+                self.assertTrue(all(bk["energy_kwh"] == 0 and bk["power_peak_kw"] == 0 and not bk["by_car"] for bk in d["buckets"]), d)
+                self.assertNotIn("other_cars", d)
 
     def test_6_an_account_sees_only_its_connectors_and_their_places_where_it_may(self):
         # an admin: the chosen connector alone, and every one for the picker

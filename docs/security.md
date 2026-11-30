@@ -394,7 +394,9 @@ network.
   matches no charge and feeds no car's "Charging now". The live block is shown only while the car itself says it is
   plugged in or charging there, and not at all when another car charges there too and the session is not shown to be
   this car's. Reports → Wall Connector shows an account that is not an admin only the connectors that charge one of
-  its cars (or name none), their place only where it may see that place, and other cars' sessions only as one total.
+  its cars (or name none), their place only where it may see that place, and nothing of other cars' sessions: no
+  total, share, efficiency, day or item is made from them (nor from an unknown car's), so no period it asks for, however
+  narrow, shows one, and it gets no lifetime counters of a connector that may charge a car it does not see.
 
 ## The release check
 

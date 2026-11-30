@@ -270,11 +270,11 @@ for (const pack of PACKS) {
         await s.page.close();
         assert.deepEqual(errors, [], `${name}: page errors`);
         await context.close();
-        // a watch account: its own cars, the other cars as one total, nothing to assign
+        // a watch account: its own cars, nothing of the others, nothing to assign
         const wc = await browser.newContext(opts);
         const w = await open(wc, watchServer.origin, '/reports/wall-connector', 'wall-connector-report');
         const wt = await w.page.locator('.wcr-page').innerText();
-        assert.match(wt, /Other cars/, `${name}: the other cars are one total`);
+        assert.doesNotMatch(wt, /Other cars/, `${name}: nothing of the other cars`);
         assert.doesNotMatch(wt, /Unknown car/);
         assert.equal(await w.page.locator('.wcr-assign').count(), 0, `${name}: nothing to assign`);
         assert.equal(await sideways(w.page), 0);

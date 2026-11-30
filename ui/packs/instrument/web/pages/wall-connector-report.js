@@ -3,7 +3,7 @@
 // - filters: a connector (or all), the shared period, one bar per day or week; the sessions as CSV;
 // - totals: energy from the wall, sessions, cost of that energy, charging efficiency (pack energy in / wall energy);
 // - per car: kWh, sessions, share, cost and efficiency, with "Unknown car" (sessions no car could be matched to; admins
-//   and accounts that see every car) and "Other cars" (cars this account may not see: a total, no details);
+//   and accounts that see every car); nothing of the cars this account may not see (the totals are its cars' alone);
 // - a chart of the energy per day or week stacked by car, and the peak power;
 // - the sessions: start, end, car, kWh from the wall and into the pack, efficiency, peak current, phases, hottest handle.
 //   An admin can say which car a session was (PUT .../sessions/{session}/car, no password) or have it worked out again;
@@ -33,9 +33,9 @@ const enc = encodeURIComponent;
 const PATH = 'wall-connector-report';
 const DAY = 86_400_000;
 const GROUPS = [['day', 'Day', 'One bar per day'], ['week', 'Week', 'One bar per week, Monday to Sunday']];
-// one colour per car, in order; the unknown and the other cars have their own
+// one colour per car, in order; the unknown car has its own
 const CAR_COLORS = ['--live', '--c-charge', '--c-power', '--c-soc', '--c-regen', '--warm', '--c-elev'];
-const UNKNOWN_COLOR = '--text-3', OTHER_COLOR = '--line-3';
+const UNKNOWN_COLOR = '--text-3';
 const SETTINGS = () => `${state.buildUrl('settings-integrations')}#wall-connector`;
 
 const pct = (frac, d = 1) => (frac == null ? null : format(wcPercent(frac), 'percent', { digits: d }));
@@ -124,11 +124,9 @@ export async function mount(ctx) {
     const rows = rep.cars.map((c) => ({ key: c.car, name: c.name, kind: 'car', ...c }));
     // (no row for an unknown car without sessions)
     if (rep.unknown?.sessions) rows.push({ key: 'unknown', name: 'Unknown car', kind: 'unknown', car: null, ...rep.unknown });
-    if (rep.other_cars) rows.push({ key: 'other', name: 'Other cars', kind: 'other', car: null, ...rep.other_cars });
-    const swatch = (r) => h('i', { class: 'wcr-swatch', vars: { '--c': `var(${r.kind === 'car' ? carColor.get(r.car) : r.kind === 'unknown' ? UNKNOWN_COLOR : OTHER_COLOR})` } });
+    const swatch = (r) => h('i', { class: 'wcr-swatch', vars: { '--c': `var(${r.kind === 'car' ? carColor.get(r.car) : UNKNOWN_COLOR})` } });
     const t = dataTable(ctx, {
       title: 'Per car', icon: 'car', label: 'Energy from the Wall Connector per car', rows, csv: false,
-      note: rep.other_cars ? 'Cars this account may not see are one total, "Other cars": no details of them are shown.' : null,
       columns: [
         { key: 'name', label: 'Car', sort: true, value: (r) => r.name, render: (r) => h('span', { class: 'wcr-carcell' }, swatch(r), r.kind === 'car'
           ? h('a', { class: 'link', href: state.buildUrl('charges', { car: r.car, period: state.current().period }) }, r.name) : h('span', { class: r.kind === 'unknown' ? 'warn' : 'faint' }, r.name)) },
@@ -147,10 +145,10 @@ export async function mount(ctx) {
   /* ---------- the chart */
   function paintChart() {
     const bs = rep.buckets;
-    const keys = [...rep.cars.map((c) => c.car), ...(rep.unknown?.sessions ? ['unknown'] : []), ...(rep.other_cars ? ['other'] : [])]
+    const keys = [...rep.cars.map((c) => c.car), ...(rep.unknown?.sessions ? ['unknown'] : [])]
       .filter((k) => bs.some((b) => (b.by_car[k] || 0) > 0));
-    const nameOf = (k) => (k === 'unknown' ? 'Unknown car' : k === 'other' ? 'Other cars' : rep.cars.find((c) => c.car === k)?.name || k);
-    const colorOf = (k) => (k === 'unknown' ? UNKNOWN_COLOR : k === 'other' ? OTHER_COLOR : carColor.get(k) || CAR_COLORS[0]);
+    const nameOf = (k) => (k === 'unknown' ? 'Unknown car' : rep.cars.find((c) => c.car === k)?.name || k);
+    const colorOf = (k) => (k === 'unknown' ? UNKNOWN_COLOR : carColor.get(k) || CAR_COLORS[0]);
     const xs = bs.map((_, i) => i);
     const label = (i) => {
       const b = bs[i];
