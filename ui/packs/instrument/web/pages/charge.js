@@ -161,9 +161,9 @@ export async function mount(ctx) {
   const stats = panel({ title: 'Figures', icon: 'stats', cls: 'charge-figures-panel', side: live ? h('span', { class: 'pill pill--warm' }, icon('bolt'), 'so far') : null },
     h('div', { class: 'charge-figures' },
       metric('Charging time', c.charging_ms, 'duration', { cover: 'cd.stat.duration', explain: c.plugged_ms != null ? `plugged in for ${formatDuration(c.plugged_ms)}` : 'first to last charging second' }),
-      metric('Energy added', c.energy_added_kwh, 'energy', { cover: 'cd.stat.energy_added', explain: est ? estWord : "into the pack, the pack's volts × amps", why }),
+      metric('Energy added', c.energy_added_kwh, 'energy', { cover: 'cd.stat.energy_added', explain: est ? estWord : "into the pack, the pack's volts × amps", why: c.energy_note || why }),
       drawn, eff,
-      metric('Average power', c.power_avg_kw, 'power', { cover: 'cd.stat.avg_power', explain: c.power_max_kw != null ? `peak ${format(c.power_max_kw, 'power')}, into the pack` : 'into the pack', why }),
+      metric('Average power', c.power_avg_kw, 'power', { cover: 'cd.stat.avg_power', explain: c.power_max_kw != null ? `peak ${format(c.power_max_kw, 'power')}, into the pack` : 'into the pack', why: c.power_avg_note || why }),
       avgTemp,
       metric('Range per hour', c.range_per_hour_km, 'range_rate', { explain: 'range added per hour of charging', why })),
     h('div', { class: 'charge-soc' },
@@ -310,7 +310,7 @@ export async function mount(ctx) {
       back: null,
       eyebrow: trail,
       title: [placeLabel(c)],
-      titleExtra: live ? h('span', { class: 'pill pill--lg pill--warm' }, icon('bolt'), 'Charging now') : h('span', { class: 'tag' }, KIND_WORDS[c.kind] || 'Charge'),
+      titleExtra: live ? h('span', { class: 'pill pill--lg pill--warm' }, icon('bolt'), 'Charging now') : h('span', { class: 'tag', title: c.kind_inferred ? c.kind_note : null }, KIND_WORDS[c.kind] ? `${KIND_WORDS[c.kind]}${c.kind_inferred ? ' (inferred)' : ''}` : 'Charge'),
       sub: [`${formatDate(t0, tz, { weekday: 'long', month: 'long' })}, ${formatTime(t0, tz)} – ${live ? 'now' : formatTime(t1, tz)} ${zone}`, format(c.energy_added_kwh, 'energy'), formatDuration(c.charging_ms), srcMark(c, { estimated: true })],
       actions: [
         back,
@@ -434,9 +434,9 @@ export async function mount(ctx) {
     replace(selBox, h('span', { class: 'selection-title' }, zoomed ? `Selection ${formatTime(a * 1000, tz)} – ${formatTime(b * 1000, tz)}` : 'The whole session'),
       metric('Duration', zoomed ? (b - a) * 1000 : c.charging_ms, 'duration', { size: 'sm', explain: zoomed ? null : 'charging time' }),
       zoomed ? metric('Energy added', pw.length ? kwh : null, 'energy', { size: 'sm', explain: 'from the 1 Hz curve, power × time', why: 'No power here' })
-        : metric('Energy added', c.energy_added_kwh, 'energy', { size: 'sm', explain: est ? estWord : 'the figure for this charge', why }),
+        : metric('Energy added', c.energy_added_kwh, 'energy', { size: 'sm', explain: est ? estWord : 'the figure for this charge', why: c.energy_note || why }),
       zoomed ? metric('Average power', pw.length ? pw.reduce((s, v) => s + v, 0) / pw.length : null, 'power', { size: 'sm', explain: 'from the 1 Hz curve', why: 'No power here' })
-        : metric('Average power', c.power_avg_kw, 'power', { size: 'sm', explain: c.power_max_kw != null ? `peak ${format(c.power_max_kw, 'power')}` : null, why }),
+        : metric('Average power', c.power_avg_kw, 'power', { size: 'sm', explain: c.power_max_kw != null ? `peak ${format(c.power_max_kw, 'power')}` : null, why: c.power_avg_note || why }),
       zoomed ? metric('Battery', soc.length > 1 ? soc[soc.length - 1] - soc[0] : null, 'percent', { size: 'sm', sign: true, explain: 'from the 1 Hz curve', why: 'No battery % here' })
         : metric('Battery', socAdded, 'percent', { size: 'sm', sign: true, why }));
   }
