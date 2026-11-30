@@ -302,3 +302,17 @@ fn the_builds_pack_when_new_goes_ahead_of_the_earliest_imported_charges() {
     let cap = battery(&k.engine, k.car).unwrap().body.capacity;
     assert_eq!(cap["new_source"], json!("imported_charges"), "{cap}");
 }
+
+/// After a pack replacement (its date typed, the new pack's size not), the build's pack when new is the pack taken
+/// out: the new pack's own charges since tell of the new one.
+#[test]
+fn after_a_replacement_the_builds_pack_is_not_the_new_ones() {
+    let k = kit_vin(LONG_RANGE);
+    let version = crate::query::fleet::car_settings(&k.engine, k.car).unwrap().body.version;
+    let swapped = chrono::DateTime::from_timestamp_millis((DAY0 - 500 * DAY) as i64).unwrap().format("%Y-%m-%d");
+    let body = json!({ "version": version, "pack_replaced_date": swapped.to_string() });
+    let done = crate::query::fleet::patch_settings(&k.engine, k.car, body.as_object().unwrap()).unwrap();
+    assert!(matches!(done, crate::query::fleet::Patched::Done(_)));
+    let cap = battery(&k.engine, k.car).unwrap().body.capacity;
+    assert_eq!(cap["new_source"], json!("imported_charges"), "{cap}");
+}

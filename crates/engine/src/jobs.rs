@@ -200,6 +200,15 @@ impl JobState {
         }
     }
 
+    /// A log the job passes over, said in the job's status beside the failed ones (the first [`MAX_LOG_ERRORS`]) and
+    /// counted as worked on, not as failed: nothing in it could be done, and nothing went wrong.
+    pub(crate) fn log_passed_over(&self, name: &str, said: &str) {
+        let mut v = lock(&self.log_errors);
+        if v.len() < MAX_LOG_ERRORS {
+            v.push((name.to_string(), said.to_string()));
+        }
+    }
+
     /// The logs that could not be worked on.
     pub(crate) fn failed(&self) -> Vec<String> {
         lock(&self.failed_logs).clone()
@@ -617,14 +626,15 @@ impl Engine {
                 let uses = match e.internal_gps {
                     Some(u) => u,
                     None => match self.log_uses_internal_gps(&c, name)? {
-                        Some(u) => {
+                        LogGps::Uses(u) => {
                             learned.push((name.clone(), u));
                             u
                         }
                         // a log that cannot be read now is not noted as one without the Screenmate's GPS: its
-                        // positions stay as they were decoded, and the job says so (the next change looks again)
-                        None => {
-                            unreadable.push(name.clone());
+                        // positions stay as they were decoded, and the job says so (the next change looks again,
+                        // in case the file was put back)
+                        why => {
+                            unreadable.push((name.clone(), why));
                             false
                         }
                     },
@@ -649,24 +659,21 @@ impl Engine {
             tracing::warn!(
                 car,
                 logs = unreadable.len(),
-                first = %unreadable[0],
+                first = %unreadable[0].0,
                 "GPS layout change: stored logs that cannot be read keep the positions they were decoded with"
             );
-            if let Some(j) = job {
-                let why = crate::Error::Store(
-                    "the stored log cannot be read, so its positions are not decoded again with the new layout".into(),
-                );
-                for name in &unreadable {
-                    j.log_failed(name, &why);
-                }
-            }
         }
         if let Some(j) = job {
             let rt = self.handle()?;
             for (key, name) in &wanted {
                 bytes += rt.block_on(self.inner.judge.record(key, name)).and_then(|r| r.length).unwrap_or(0);
             }
-            j.add_total(wanted.len() as u64, bytes);
+            // the logs passed over are counted too, and said: not failures (the change could not touch them)
+            j.add_total((wanted.len() + unreadable.len()) as u64, bytes);
+            for (name, why) in &unreadable {
+                j.log_passed_over(name, why.said());
+                j.step(self, Some(car), 0);
+            }
         }
         // A day of logs at a time ([`crate::Options::positions_by_day`]): the car's lock held over the day's logs,
         // their records, samples, Now and firmware notes held in memory (the car's only) and written before the lock
@@ -721,17 +728,28 @@ impl Engine {
         self.clear_redo_if(car, Redo::Positions, generation)
     }
 
-    /// Whether a stored log's positions come from the Screenmate's own GPS frames (read, nothing written); `None`
-    /// when it cannot be told (the log's bytes are not stored, or do not read): never noted as `false`, which would
-    /// leave its positions as they were decoded through every later layout change.
-    fn log_uses_internal_gps(&self, c: &model::Car, name: &str) -> Result<Option<bool>> {
+    /// Whether a stored log's positions come from the Screenmate's own GPS frames (read, nothing written), or why it
+    /// cannot be told (the log is not stored, or does not read): never noted as `false`, which would leave its
+    /// positions as they were decoded through every later layout change.
+    fn log_uses_internal_gps(&self, c: &model::Car, name: &str) -> Result<LogGps> {
         let rt = self.handle()?;
-        let read = |n: &str| rt.block_on(self.inner.store.read(n)).map_err(|e| crate::Error::Store(e.to_string()));
-        let Some(bytes) = read(name)? else { return Ok(None) };
-        let side: serde_json::Value =
-            read(&format!("{name}.json"))?.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let read = |n: &str| rt.block_on(self.inner.store.read(n));
+        let Ok(Some(bytes)) = read(name) else {
+            return Ok(match read(name) {
+                Ok(None) => LogGps::NotStored,
+                _ => LogGps::Unreadable,
+            });
+        };
+        let side: serde_json::Value = read(&format!("{name}.json"))
+            .ok()
+            .flatten()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         let profile = dbc::Profile::from_name(c.profile().dbc_name());
-        Ok(timeline::read_log(&bytes, &side, profile, self.inner.opts.sample).ok().map(|r| r.internal_gps))
+        Ok(match timeline::read_log(&bytes, &side, profile, self.inner.opts.sample) {
+            Ok(r) => LogGps::Uses(r.internal_gps),
+            Err(_) => LogGps::Unreadable,
+        })
     }
 
     /// The narrow rebuild of a source order's change, when one is noted on the car: every window of its history
@@ -877,5 +895,50 @@ impl Drop for DayHolds<'_> {
         self.e.now_hold(false);
         self.e.fw_hold(false);
         self.e.hold_car(None);
+    }
+}
+
+/// What a GPS layout change learns of a stored log decoded before it noted whether its positions came from the
+/// Screenmate's own GPS frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogGps {
+    Uses(bool),
+    /// The store has no such file (it was never kept, or was removed).
+    NotStored,
+    /// The file is there but does not read or decode.
+    Unreadable,
+}
+
+impl LogGps {
+    /// What the job's status says of a log passed over.
+    fn said(self) -> &'static str {
+        match self {
+            LogGps::NotStored => {
+                "passed over: the log is not stored, so its positions stay as they were decoded (the GPS layout \
+                 change cannot read it again)"
+            }
+            _ => {
+                "passed over: the stored log does not read, so its positions stay as they were decoded (put the \
+                 file back from a backup and change the layout again)"
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_log_a_gps_layout_change_passes_over_is_counted_and_said_not_failed() {
+        let j = JobState::new(1, Some(1), 0, u64::MAX);
+        j.add_total(2, 0);
+        j.log_passed_over("a.log", LogGps::NotStored.said());
+        j.log_passed_over("b.log", LogGps::Unreadable.said());
+        assert!(j.failed().is_empty(), "passed over, not failed");
+        let said = lock(&j.log_errors).clone();
+        assert!(said[0].1.contains("not stored") && said[1].1.contains("does not read"), "{said:?}");
+        assert!(said.iter().all(|(_, s)| !s.contains("damaged or cut short")), "{said:?}");
+        assert_eq!(j.counts().1, 2, "counted in the total");
     }
 }

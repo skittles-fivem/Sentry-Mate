@@ -953,8 +953,11 @@ fn new_capacity(
         }
     }
     // the pack when new of the car's build (its usable kWh, else its full pack): ahead of the charges, which come
-    // from a history that may begin years into the car's life
-    if let Some((v, full)) = super::fleet::vehicle_defaults(e, c.id)?.capacity_new_kwh {
+    // from a history that may begin years into the car's life. Not after a replacement: the build's is the pack
+    // that was taken out, and the new pack's own charges since tell of the new one
+    if swap.is_none()
+        && let Some((v, full)) = super::fleet::vehicle_defaults(e, c.id)?.capacity_new_kwh
+    {
         return Ok((Some(v), Some(super::fleet::VehicleDefaults::SOURCE), full));
     }
     // the earliest ten imported charges' readings, on the same basis as the pack's own (the energy they stored, see
