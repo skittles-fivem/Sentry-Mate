@@ -90,12 +90,26 @@ fn set_heating(s: &mut Sample, c: u8) -> bool {
     s.extra.battery_heating_active.is_some()
 }
 
+/// The charge status words a sample can hold, by code: as the BMS numbers them (0 disconnected ... 5 stopped). A word
+/// not among them is not kept.
+const CHARGE_STATUSES: [&str; 6] = ["disconnected", "no_power", "about_to_charge", "charging", "complete", "stopped"];
+
+fn charge_status_code(s: &Sample) -> Option<u8> {
+    let w = s.extra.charge_status.as_deref()?;
+    CHARGE_STATUSES.iter().position(|x| *x == w).and_then(|i| u8::try_from(i).ok())
+}
+
+fn set_charge_status(s: &mut Sample, c: u8) -> bool {
+    s.extra.charge_status = CHARGE_STATUSES.get(usize::from(c)).map(|w| (*w).to_string());
+    s.extra.charge_status.is_some()
+}
+
 fn set_plugged_in(s: &mut Sample, c: u8) -> bool {
     s.extra.plugged_in = flag_of(c);
     s.extra.plugged_in.is_some()
 }
 
-static SAMPLE_COLUMNS: [Col<Sample>; 42] = [
+static SAMPLE_COLUMNS: [Col<Sample>; 43] = [
     f64_col!(1, "lat", Sample, lat),
     f64_col!(2, "lon", Sample, lon),
     f64_col!(3, "gps_accuracy_m", Sample, gps_accuracy_m),
@@ -132,8 +146,8 @@ static SAMPLE_COLUMNS: [Col<Sample>; 42] = [
     f64_col!(28, "tpms_fr_bar", Sample, tpms_bar[1]),
     f64_col!(29, "tpms_rl_bar", Sample, tpms_bar[2]),
     f64_col!(30, "tpms_rr_bar", Sample, tpms_bar[3]),
-    // the values the battery health test is told by (of a sample's `extra`, these and a charge's time to full are
-    // all that are kept; points stored before have none of these columns and read without them)
+    // the values the battery health test is told by (of a sample's `extra`, these, a charge's time to full and its
+    // status are all that are kept; points stored before have none of these columns and read without them)
     f64_col!(31, "full_pack_kwh", Sample, extra.full_pack_kwh),
     Col::U8 {
         tag: 32,
@@ -173,6 +187,8 @@ static SAMPLE_COLUMNS: [Col<Sample>; 42] = [
     // timeline's states)
     f64_col!(41, "time_to_full_min", Sample, extra.time_to_full_min),
     f64_col!(42, "energy_to_charge_kwh", Sample, extra.energy_to_charge_kwh),
+    // the charge status word, which says whether the car charges, has stopped or is done (the timeline's states)
+    Col::U8 { tag: 43, name: "charge_status", get: charge_status_code, set: set_charge_status },
 ];
 
 impl Point for Sample {
@@ -232,6 +248,7 @@ mod tests {
                 waste_heat_type: Some(2),
                 time_to_full_min: Some(61.0),
                 energy_to_charge_kwh: Some(7.1),
+                charge_status: Some("stopped".into()),
                 ..Default::default()
             },
             t_ms: t,
