@@ -222,7 +222,9 @@ input, or power into the pack) is online with no bus awake, and a charge goes on
 word holds until one says it stopped or the cable is out, and with none for the time to full it gave (the car's figure,
 else the energy still to add at the power then) and 15 minutes, two hours at most; when the first data after the gap
 still says charging, for the whole gap if that time to full and slack reaches its end (a charge the next night is a new
-charge). A `# not recorded` pause or a hole in such a stretch stays unknown, and no charge counts its time as charging.
+charge). A `# not recorded` pause or a hole in such a stretch stays unknown, and no charge counts its time as charging;
+the stretch ends where the pause or hole starts and is not taken up again after it (only a new second that says the car
+charges, from the pause or hole on, counts), so a rebuild of a window that starts at it gives the same.
 The rest of a quiet gap is asleep only when it lasts five minutes (a bus pausing for a minute is no sleep); one that
 ends sooner is online. A sleep that goes on past five minutes is detected as before, from the last frame, or from where
 the last word of charging ran out; a gap with nothing after it yet is asleep from there too. Proof:
