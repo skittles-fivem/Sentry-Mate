@@ -717,7 +717,9 @@ def suggestions(req, holds):
     groups = {}
     for h in holds:
         if h.get("status") != "assigned" and h.get("odometer_km"):
-            groups.setdefault((h.get("import"), h.get("name")), []).append(h)
+            # a lot of no import (rows moved off a car) stands alone: two such lots may be two cars' rows
+            key = (h["import"], h.get("name")) if h.get("import") else (None, h["hold"])
+            groups.setdefault(key, []).append(h)
     out = {}
     for lots in groups.values():
         lots.sort(key=lambda h: h["first_ms"])

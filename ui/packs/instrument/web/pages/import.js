@@ -22,6 +22,7 @@ import { buildUrl, preferredCar } from '../shared/state.js';
 import { toIsoZoned } from '../shared/time.js';
 import { format } from '../shared/units.js';
 import { icon } from '../core/icons.js';
+import { tip } from '../core/tip.js';
 import { soldParts, soldOptions } from '../core/carswitch.js';
 import { pageHead, panel, metric, figures, kv, tag, pill, note, csvButton } from '../core/page.js';
 import { dataTable } from '../core/table.js';
@@ -669,7 +670,7 @@ export async function mount(ctx) {
   const closedCol = { key: 'closed', label: 'Closed', num: true, sort: true, title: 'Never ended in TeslaMate: imported ending at their last reading',
     render: (r) => (r.closed == null ? gap() : r.closed ? num(r.closed) : h('span', { class: 'faint' }, '0')) };
   const tableCols = [
-    { key: 'order', label: 'Table', sort: true, value: (r) => r.order, render: (r) => { const d = (r.tf ? TF_TABLES[r.name]?.[1] : TABLES[r.name]?.[1]) || null; return h('span', { class: d ? 'im-tname' : null, title: d }, h('b', null, r.tf ? TF_TABLES[r.name]?.[0] || tableName(r.name) : tableName(r.name))); }, csv: (r) => r.name },
+    { key: 'order', label: 'Table', sort: true, value: (r) => r.order, render: (r) => { const d = (r.tf ? TF_TABLES[r.name]?.[1] : TABLES[r.name]?.[1]) || null; const n = r.tf ? TF_TABLES[r.name]?.[0] || tableName(r.name) : tableName(r.name); return h('span', { class: 'im-tname' }, h('b', null, n), d ? tip(d, n) : null); }, csv: (r) => r.name },
     { key: 'read', label: 'Read', num: true, sort: true, render: (r) => cnt(r.read) },
     { key: 'imported', label: 'Imported', num: true, sort: true, value: (r) => (S.report?.imported ? r.imported : r.would),
       render: (r) => (S.report?.imported ? cnt(r.imported) : r.would == null ? gap() : h('span', { class: 'faint', title: 'From the check: what the import would store' }, num(r.would), ' to import')), csv: (r) => (S.report?.imported ? r.imported : r.would) },
@@ -711,7 +712,7 @@ export async function mount(ctx) {
     cover: 'web.import.rejected.col-reason', sort: { key: 'n', dir: 'desc' },
     columns: [
       { key: 'table', label: 'Table', sort: true, render: (r) => (r.table === 'polls' ? 'TeslaFi polls' : tableName(r.table)), csv: (r) => r.table },
-      { key: 'reason', label: 'Reason', sort: true, render: (r) => h('span', { class: 'im-tname', title: reasonWords(r.reason)[1] || null }, h('b', null, reasonWords(r.reason)[0])), csv: (r) => reasonWords(r.reason)[0] },
+      { key: 'reason', label: 'Reason', sort: true, render: (r) => h('span', { class: 'im-tname' }, h('b', null, reasonWords(r.reason)[0]), reasonWords(r.reason)[1] ? tip(reasonWords(r.reason)[1], reasonWords(r.reason)[0]) : null), csv: (r) => reasonWords(r.reason)[0] },
       { key: 'code', label: 'Code', render: (r) => h('span', { class: 'mono faint' }, r.reason), csv: (r) => r.reason },
       { key: 'n', label: 'Rows', num: true, sort: true, render: (r) => num(r.n), csv: { label: 'Skipped (rows)', value: (r) => r.n } },
     ],
@@ -886,7 +887,7 @@ export async function mount(ctx) {
     sort: { key: 'name', dir: 'asc' },
     columns: [
       { key: 'name', label: 'Log', sort: true, render: (r) => h('span', { class: 'mono im-name' }, r.name) },
-      { key: 'reason', label: 'Why', sort: true, render: (r) => h('span', { class: 'im-tname', title: canReason(r.reason)[1] || null }, h('b', null, canReason(r.reason)[0])), csv: (r) => canReason(r.reason)[0] },
+      { key: 'reason', label: 'Why', sort: true, render: (r) => h('span', { class: 'im-tname' }, h('b', null, canReason(r.reason)[0]), canReason(r.reason)[1] ? tip(canReason(r.reason)[1], canReason(r.reason)[0]) : null), csv: (r) => canReason(r.reason)[0] },
       { key: 'code', label: 'Code', render: (r) => h('span', { class: 'mono faint' }, r.reason), csv: (r) => r.reason },
     ],
     empty: () => emptyState({ icon: 'check', title: 'No log was refused', text: 'Every log of the zip is signed by its car\'s CAN Bridge and unchanged since.' }),
@@ -1115,8 +1116,8 @@ export async function mount(ctx) {
     const cur = S.groupPick.get(g.key) ?? fits ?? '';
     const n = g.lots.length;
     const what = g.name ? `Named ${g.name}` : 'No name';
-    const apply = h('button', { class: 'btn btn--sm btn--primary', type: 'button', disabled: !cur }, 'Apply');
-    const sel = h('select', { class: 'input select im-select', 'aria-label': `Where all ${num(n)} lots of ${jobName(g.import) || 'this import'} go`,
+    const apply = h('button', { class: 'btn btn--sm btn--primary', type: 'button', 'data-fk': `apply:${g.key}`, disabled: !cur }, 'Apply');
+    const sel = h('select', { class: 'input select im-select', 'data-fk': `sel:${g.key}`, 'aria-label': `Where all ${num(n)} lots of ${jobName(g.import) || 'this import'} go`,
       onchange: (e) => { S.groupPick.set(g.key, e.target.value); apply.disabled = !e.target.value; } },
       h('option', { value: '', selected: !cur, disabled: true }, 'Assign all to…'),
       S.cars.map((c) => h('option', { value: c.id, selected: cur === c.id }, c.id === fits ? `${c.name} (odometer fits)` : c.name)),
@@ -1124,7 +1125,7 @@ export async function mount(ctx) {
     apply.onclick = () => giveGroup(g, sel.value, apply);
     const open = groupOpen.has(g.key);
     const body = h('div', { class: 'im-grp-body', hidden: !open });
-    const toggle = h('button', { class: 'im-grp-toggle', type: 'button', 'aria-expanded': String(open), title: open ? 'Hide the rows one by one' : 'Show the rows one by one',
+    const toggle = h('button', { class: 'im-grp-toggle', type: 'button', 'data-fk': `toggle:${g.key}`, 'aria-expanded': String(open), title: open ? 'Hide the rows one by one' : 'Show the rows one by one',
       onclick: () => { if (groupOpen.has(g.key)) groupOpen.delete(g.key); else groupOpen.add(g.key); paintHolds(); } },
     icon(open ? 'chev-d' : 'chev-r', 'ico--sm'),
     h('span', { class: 'im-grp-main' },
@@ -1137,10 +1138,12 @@ export async function mount(ctx) {
     if (open) { const t = lotTable(g.key); t.setRows(g.lots); body.append(t.el); }
     return h('li', { class: ['im-grp', open && 'is-open'] },
       h('div', { class: 'im-grp-head' }, toggle,
-        fits ? h('span', { class: 'tag tag--live im-fits', title: `Their odometer readings carry on from ${carName(fits)}'s own: its readings before these rows are no higher, after them no lower, and no drive of its own falls in their time. Nothing moves until you press Apply.` }, icon('check', 'ico--sm'), `Odometer fits ${carName(fits)}`) : null,
+        fits ? h('span', { class: 'tag tag--live im-fits' }, icon('check', 'ico--sm'), `Odometer fits ${carName(fits)}`) : null,
+        fits ? tip(`Their odometer readings carry on from ${carName(fits)}'s own: its readings before these rows are no higher, after them no lower, and no drive of its own falls in their time. Nothing moves until you press Apply.`, `why ${carName(fits)} fits`) : null,
         h('span', { class: 'row im-goes' }, sel, apply)),
       body);
   }
+  let groupsSig = null;
   const groupList = h('ul', { class: 'im-grps', 'aria-label': 'Rows that need a car, by import and likely car' });
   const holdsCount = h('span', { class: 'tbl-count' });
   const holdsCsv = csvButton({ onClick: () => downloadCsv(csvFilename('sentry-mate', 'import rows need a car'), waiting(S.holds), [
@@ -1149,8 +1152,9 @@ export async function mount(ctx) {
     { label: 'Rows', value: (x) => x.rows }, { label: 'Odometer first (km)', value: (x) => x.odometer_km?.[0] ?? '' }, { label: 'Odometer last (km)', value: (x) => x.odometer_km?.[1] ?? '' },
     { label: 'Fits (car)', value: (x) => (x.suggest?.car ? carName(x.suggest.car) : '') }, { label: 'State', value: (x) => x.status }]) });
   const holdsHead = h('div', { class: 'im-grps-head' },
-    h('h3', { class: 'panel-title', title: 'Rows an import could not put on a car for sure: they came without a VIN and their odometer or time does not carry on from any car of the file, or an older import put them on a car whose odometer says they are not its own. They are kept, in no car, until you choose one. Nothing is deleted.' },
-      icon('car'), 'Rows that need a car', icon('info', 'ico--sm')), holdsCount, holdsCsv);
+    h('h3', { class: 'panel-title' }, icon('car'), 'Rows that need a car'),
+    tip('Rows an import could not put on a car for sure: they came without a VIN and their odometer or time does not carry on from any car of the file, or an older import put them on a car whose odometer says they are not its own. They are kept, in no car, until you choose one. Nothing is deleted.', 'rows that need a car'),
+    holdsCount, holdsCsv);
   // each import whose rows moved or wait for a car, in one line
   const movedList = h('ul', { class: 'im-moved-list', 'aria-label': 'Rows each import moved' });
   const holdsPanel = panel({ title: 'Imported rows and their cars', icon: 'car', cls: 'im-holds', id: 'needs-car' }, movedList, holdErr, holdsHead, groupList);
@@ -1161,8 +1165,17 @@ export async function mount(ctx) {
     const groups = holdGroups(S.holds);
     const keys = new Set(groups.map((g) => g.key));
     for (const k of [...groupOpen]) if (!keys.has(k)) groupOpen.delete(k);
-    replace(groupList, groups.length ? groups.map(groupEl)
-      : h('li', null, emptyState({ icon: 'check', title: 'Every imported row has a car', text: 'Rows an import could not put on a car for sure would be listed here to choose their car.' })));
+    // drawn again only when what it shows changed (not on every read of a job), so an open choice or the focus stays;
+    // when it is drawn again, the control that had the focus gets it back
+    const sig = JSON.stringify([groups.map((g) => [g.key, g.lots.map((x) => [x.hold, x.status, x.rows, x.suggest?.car])]), [...groupOpen],
+      S.cars.map((c) => [c.id, c.name]), groups.map((g) => jobName(g.import))]);
+    if (sig !== groupsSig) {
+      groupsSig = sig;
+      const kept = groupList.contains(document.activeElement) ? document.activeElement.getAttribute('data-fk') : null;
+      replace(groupList, groups.length ? groups.map(groupEl)
+        : h('li', null, emptyState({ icon: 'check', title: 'Every imported row has a car', text: 'Rows an import could not put on a car for sure would be listed here to choose their car.' })));
+      if (kept) [...groupList.querySelectorAll('[data-fk]')].find((el) => el.getAttribute('data-fk') === kept)?.focus();
+    }
     const lots = groups.reduce((a, g) => a + g.lots.length, 0);
     holdsCount.textContent = `${num(groups.length)} ${groups.length === 1 ? 'group' : 'groups'}, ${num(lots)} ${lots === 1 ? 'lot' : 'lots'}`;
     holdsHead.hidden = !groups.length;

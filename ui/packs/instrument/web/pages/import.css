@@ -163,14 +163,17 @@
 .im-holds { display: grid; gap: round(0.5rem, var(--e)); }
 
 /* the tables of the report: tight rows, each table's or reason's explanation on hover */
-.im-tname[title] { cursor: help; text-decoration: underline dotted var(--text-3); text-underline-offset: 0.2em; }
+/* (a toggletip's text opened in a row of the head takes a line of its own) */
+.im-grps-head, .im-grp-head { flex-wrap: wrap; }
+:is(.im-grps-head, .im-grp-head) > .tip.is-open, :root[data-phone] :is(.im-grps-head, .im-grp-head) > .tip { flex-basis: 100%; order: 9; }
 :root:not([data-phone]) .im .tbl td { height: round(1.5rem, var(--e)); padding-block: round(0.25rem, var(--e)); }
 :root:not([data-phone]) .im .tbl th { height: round(2rem, var(--e)); }
 
 /* rows that need a car: one line per import and likely car, with "Assign all to" and Apply; the rows one by one
    open under it, in a box of fixed height that scrolls */
 .im-grps-head { display: flex; align-items: center; gap: round(0.75rem, var(--e)); margin-top: round(0.25rem, var(--e)); }
-.im-grps-head .panel-title { flex: 1; min-width: 0; cursor: help; }
+.im-grps-head .panel-title { min-width: 0; }
+.im-grps-head .tbl-count { margin-left: auto; }
 .im-grps-head[hidden] { display: none; }
 .im-grps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; border-top: 1px solid var(--line); }
 .im-grps[hidden] { display: none; }
@@ -181,7 +184,7 @@
 .im-grp-toggle:hover .im-name { color: var(--live-ink); }
 .im-grp-main { display: flex; flex-direction: column; min-width: 0; }
 .im-grp-sub { color: var(--text-2); font-size: max(0.8125rem, var(--fs-floor)); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.im-fits { display: inline-flex; align-items: center; gap: round(0.25rem, var(--e)); cursor: help; white-space: nowrap; }
+.im-fits { display: inline-flex; align-items: center; gap: round(0.25rem, var(--e)); white-space: nowrap; }
 .im-grp-head .im-goes { flex-wrap: nowrap; }
 .im-grp-body { padding: 0 0 round(0.625rem, var(--e)) round(1.5rem, var(--e)); }
 .im-grp-body[hidden] { display: none; }

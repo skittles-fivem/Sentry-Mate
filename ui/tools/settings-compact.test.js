@@ -6,7 +6,11 @@
 //   - Import's rows that need a car (the dev server's 47 day-lots of two TeslaFi files, and one named lot) are one
 //     line per file and likely car, with the car their odometer fits chosen already ("Odometer fits Maple"), never
 //     given without Apply; Apply sends one request for the whole group; the lots one by one open under their line,
-//     in a box of fixed height.
+//     in a box of fixed height; the list is not drawn again while nothing in it changed, so a focused choice keeps
+//     its focus;
+//   - every explanation that is no longer on the page is behind a focusable "i" (a toggletip) that the keyboard opens;
+//   - a compaction that failed is not hidden in its closed fold: the fold's line warns and the fold is open;
+//   - a link to #storage while the page is open opens that fold and scrolls to it.
 // Run: node --test ui/tools/settings-compact.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -78,7 +82,48 @@ test('Server and access: no access panel, sessions and audit log side by side, r
     assert.ok(height < 2.5 * 1080, `the page is about two screens high, not ${height} px`);
     await page.evaluate(() => { location.hash = 'full-rebuild'; });
     await page.waitForFunction(() => document.getElementById('full-rebuild')?.closest('details')?.open);
+    // a link to Storage while the page is open: the fold opens and comes into view
+    await page.evaluate(() => { window.scrollTo(0, 0); location.hash = 'storage'; });
+    await page.waitForFunction(() => {
+      const d = document.getElementById('storage')?.closest('details');
+      if (!d?.open) return false;
+      const r = d.getBoundingClientRect();
+      return r.top >= 0 && r.top < innerHeight / 2;
+    }, null, { timeout: 5000 });
+    // the release check's explanation, by keyboard: a focusable "i" that opens its text
+    const relTip = page.locator('#release-check .tip-btn');
+    await relTip.focus();
+    await page.keyboard.press('Enter');
+    assert.equal(await relTip.getAttribute('aria-expanded'), 'true');
+    assert.match(await page.locator('#release-check .tip-text').innerText(), /GitHub/);
+    await page.keyboard.press('Escape');
+    assert.equal(await relTip.getAttribute('aria-expanded'), 'false');
+    assert.ok(await page.locator('.ss-check--quiet .tip-btn').count() >= 1, 'a one-line check keeps its explanation behind an "i"');
   });
+});
+
+test('Server and access: a compaction that failed opens the Storage fold with a warning on its line', { skip: SKIP, timeout: 120000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer();
+  try {
+    const context = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
+    const page = await context.newPage();
+    await page.route('**/api/v1/system/storage/detail', async (route) => {
+      const res = await route.fetch();
+      const d = await res.json();
+      Object.assign(d.compaction, { status: 'failed', step: null, error: 'No space left on the disk (made up).' });
+      await route.fulfill({ response: res, json: d });
+    });
+    await page.goto(`${server.origin}/settings/server`);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-server', null, { timeout: 30000 });
+    const fold = page.locator('details.ss-fold', { has: page.locator('#storage') });
+    assert.equal(await fold.evaluate((d) => d.open), true, 'open');
+    assert.match(await fold.locator('.ss-fold-sum.is-warn').innerText(), /compaction failed/i);
+    await context.close();
+  } finally {
+    await server.stop();
+    await browser.close();
+  }
 });
 
 test('Import: rows that need a car in one line per file and likely car, given a car in one request', { skip: SKIP, timeout: 120000 }, async () => {
@@ -91,6 +136,17 @@ test('Import: rows that need a car in one line per file and likely car, given a 
     assert.equal(await first.locator('.im-grp-head select').inputValue(), 'c2', 'the car the odometer fits, chosen already');
     assert.equal(await groups.filter({ hasText: 'Grey Seal' }).locator('.im-fits').count(), 0, 'no car fits Grey Seal');
     assert.deepEqual(posts, [], 'nothing given a car without Apply');
+    // why the car fits, by keyboard too
+    const fitTip = first.locator('.tip-btn');
+    await fitTip.focus();
+    await page.keyboard.press('Space');
+    assert.match(await first.locator('.tip-text').innerText(), /odometer readings carry on from Maple/);
+    // a focused choice keeps its focus while the page reads its jobs again (the list is not drawn again)
+    const sel = first.locator('.im-grp-head select');
+    await sel.focus();
+    const before = await sel.elementHandle();
+    await page.waitForTimeout(4500);
+    assert.equal(await before.evaluate((e) => e.isConnected && e === document.activeElement), true, 'the same select, still focused');
     // the lots one by one, in a box of fixed height
     await first.locator('.im-grp-toggle').click();
     const box = page.locator('.im-grp.is-open .tbl-box');
