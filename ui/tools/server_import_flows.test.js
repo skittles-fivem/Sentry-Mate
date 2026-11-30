@@ -108,7 +108,7 @@ test('discarding an import while its file is uploading stops the upload quietly'
 });
 
 test('toggling a Storage group keeps the keyboard focus on its head', { skip: SKIP }, async () => {
-  await withPage('/settings/server', async ({ page }) => {
+  await withPage('/settings/server#storage', async ({ page }) => {
     await page.waitForTimeout(800);
     const head = page.locator('.st-group-head').nth(1);
     await head.focus();

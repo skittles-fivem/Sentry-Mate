@@ -334,6 +334,7 @@ class Contract(ServerCase):
             ("DELETE", "/api/v1/imports/{import}",
              lambda: (self.fill("/api/v1/imports/{import}", **{"import": ctx["import"]}), None, None)),
             ("POST", "/api/v1/import-holds/{hold}", lambda: (None, {"match": "c2"}, None)),
+            ("POST", "/api/v1/import-holds", lambda: (None, {"holds": ["h2", "h3"], "match": "c2"}, None)),
             ("PATCH", "/api/v1/integrations/tesla",
              lambda: (None, {"version": c.get("/api/v1/integrations/tesla")["version"], "poll": {"idle_ms": 300_000},
                              "confirm_password": "sentry-mate-dev"}, None)),

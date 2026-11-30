@@ -20,7 +20,9 @@ Rows that need a car (docs/ui-api.md, "Moves and rows that need a car"): the see
 again against the matching by whole VINs: a move of a sold car's rows off Comet (c1) to Maple (c2), and a lot of a
 second car's rows that waits for a car (`h1`, listed in `/import-holds` and in the import's `needs_car`). POST
 `/import-holds/{hold}` gives it a car (the dev server makes no new car for `new`: the lot is marked given to a new
-car named as its rows are), leaves it aside or takes it back; the dataset's rows don't change.
+car named as its rows are), leaves it aside or takes it back; the dataset's rows don't change. Two more seeded TeslaFi
+imports (`im3`, `im4`) have 47 lots of one day each, "No name", whose odometer fits Maple's history: `/import-holds`
+suggests Maple for each (`suggest`), and POST `/import-holds` gives many lots one car in one request.
 
 Several files make one import (`files: [...]` at create, each sent to its own `files/{index}` address): taken for
 TeslaFi only (each the made-up TeslaFi day once, listed in `report.uploads`); several files that are not TeslaFi's
@@ -41,6 +43,7 @@ import zoneinfo
 from ..conventions import page
 from ..dataset import extras
 from ..errors import ApiError, bad_input, conflict, invalid, not_found
+from ..util import DAY
 
 CHECK_MS = 6_000
 IMPORT_MS = 12_000
@@ -673,10 +676,122 @@ def start(req):
 HOLD_WORDS = ("new", "ignore", "wait")
 
 
+# as the real server: a lot's odometer may sit this far below a reading before it (a rounding, a reset trip); between
+# the rows and a car's own drive the odometer may climb at most three times the rows' own pace, and never less than
+# MIN_PACE_KM a day
+ODO_BACK_KM = 2.0
+MIN_PACE_KM = 150.0
+
+
+def _fits(drives, lots):
+    """Whether lots of one import and one name (in time order) fit a car's own drives: none of its drives in their
+    time, its odometer before them no higher and after them no lower, each reached at a pace the rows could keep, and
+    at least one of the two known."""
+    a, z = lots[0]["first_ms"], lots[-1]["last_ms"]
+    lo, hi = lots[0]["odometer_km"][0], lots[-1]["odometer_km"][1]
+    pace = max(MIN_PACE_KM, 3 * (hi - lo) / max(1.0, (z - a) / DAY))
+    before = after = None
+    for d in drives:
+        if d.start <= z and d.data_end >= a:
+            return False
+        if d.start < a:
+            before = d
+        elif after is None:
+            after = d
+    if before is None and after is None:
+        return False
+    if before is not None:
+        b = before.odo0 + getattr(before, "length_m", 0.0) / 1000
+        if lo < b - ODO_BACK_KM or lo - b > pace * max(1.0, (a - before.data_end) / DAY):
+            return False
+    if after is not None:
+        n = after.odo0
+        if n < hi - ODO_BACK_KM or n - hi > pace * max(1.0, (after.start - z) / DAY):
+            return False
+    return True
+
+
+def suggestions(req, holds):
+    """The one car (of those the account sees) each lot's rows fit, as `{car, why}`, by lot: the lots that still have
+    no car are taken together by import and name, so the rows of one file are one stretch of a car's odometer."""
+    groups = {}
+    for h in holds:
+        if h.get("status") != "assigned" and h.get("odometer_km"):
+            groups.setdefault((h.get("import"), h.get("name")), []).append(h)
+    out = {}
+    for lots in groups.values():
+        lots.sort(key=lambda h: h["first_ms"])
+        fits = [cid for cid, hist in sorted(req.ds.featured.items())
+                if req.store.sees(req.account, cid) and _fits(hist.drives, lots)]
+        if len(fits) == 1:
+            for h in lots:
+                out[h["hold"]] = {"car": fits[0], "why": "odometer"}
+    return out
+
+
 def list_holds(req):
-    """`GET /import-holds`: every lot of imported rows that waits for a car (or waited), oldest first."""
-    return {"items": [copy.deepcopy(h) for h in sorted(req.store.holds.values(), key=lambda h: int(h["hold"][1:]))],
-            "next": None}
+    """`GET /import-holds`: every lot of imported rows that waits for a car (or waited), oldest first, each with the
+    car its rows fit (`suggest`)."""
+    holds = sorted(req.store.holds.values(), key=lambda h: int(h["hold"][1:]))
+    sug = suggestions(req, holds)
+    return {"items": [dict(copy.deepcopy(h), suggest=sug.get(h["hold"])) for h in holds], "next": None}
+
+
+MAX_LOTS = 1000
+
+
+def assign_holds(req):
+    """`POST /import-holds` `{ holds: [hold], match: car | "new" | "ignore" | "wait" }`: many lots at once, all or
+    none, one audit entry with the count."""
+    st = req.store
+    body = req.json()
+    ids = body.get("holds")
+    if set(body) - {"holds", "match"} or not isinstance(body.get("match"), str):
+        raise bad_input({"match": 'A car id, "new", "ignore" or "wait".'})
+    if not isinstance(ids, list) or not ids or len(ids) > MAX_LOTS or not all(isinstance(x, str) for x in ids) \
+            or len(set(ids)) != len(ids):
+        raise bad_input({"holds": f"1 to {MAX_LOTS} different lots."})
+    m = body["match"]
+    if m not in HOLD_WORDS and not (req.ds.exists(m) and st.sees(req.account, m)):
+        raise invalid({"match": 'A car id, "new", "ignore" or "wait".'})
+    lots = [st.holds.get(x) for x in ids]
+    if any(h is None for h in lots):
+        raise not_found("no_such_hold", "There is no such lot of rows.")
+    if any(h["status"] == "assigned" for h in lots):
+        raise conflict("already_assigned", "Some of these rows went to a car already.")
+    rows = sum(h["rows"] for h in lots)
+    drives = sum(h["drives"] for h in lots)
+    charges = sum(h["charges"] for h in lots)
+    what = f"{rows} rows ({drives} drives, {charges} charges) in {len(lots)} lots"
+    move = None
+    with st.lock:
+        if m in ("ignore", "wait"):
+            for h in lots:
+                h["status"] = "ignored" if m == "ignore" else "waiting"
+        else:
+            to_name = (lots[0].get("name") or "Imported car") if m == "new" else st.car_meta(m)["name"]
+            for h in lots:
+                h.update(status="assigned", to_car=None if m == "new" else m)
+                one = {"kind": "assigned", "at_ms": req.now, "from_car": None, "from_name": None,
+                       "to_car": h["to_car"], "to_name": to_name, "hold": h["hold"], "rows": h["rows"],
+                       "drives": h["drives"], "charges": h["charges"], "owner_entries": 0,
+                       "first_ms": h["first_ms"], "last_ms": h["last_ms"]}
+                j = st.imports.get(h.get("import") or "")
+                if j is not None:
+                    j.setdefault("moves", []).append(one)
+            move = {"kind": "assigned", "at_ms": req.now, "from_car": None, "from_name": None,
+                    "to_car": None if m == "new" else m, "to_name": to_name, "hold": None, "rows": rows,
+                    "drives": drives, "charges": charges, "owner_entries": 0,
+                    "first_ms": min(h["first_ms"] for h in lots), "last_ms": max(h["last_ms"] for h in lots)}
+    if move:
+        st.record(req.account, "import-rows-moved", None, f"Gave {what} that waited for a car to {move['to_name']}.")
+    elif m == "ignore":  # (the entry names the first lot, as the real server's; its words tell how many)
+        st.record(req.account, "import-rows-ignored", f"import-hold:{lots[0]['hold']}",
+                  f"Left aside {what} that wait for a car (kept).")
+    else:
+        st.record(req.account, "import-rows-ignored", f"import-hold:{lots[0]['hold']}",
+                  f"Took back {what} to wait for a car.")
+    return {"holds": [copy.deepcopy(h) for h in lots], "count": len(lots), "move": move}
 
 
 def assign_hold(req):
@@ -727,5 +842,5 @@ def register(router):
     router.add("/api/v1/imports/{import}/files/{index}", PATCH=patch_file, admin=("PATCH",))
     router.add("/api/v1/imports/{import}/cars", GET=get_cars, PUT=put_cars, admin=("GET", "PUT"))
     router.add("/api/v1/imports/{import}/start", POST=start, admin=("POST",))
-    router.add("/api/v1/import-holds", GET=list_holds, admin=("GET",))
+    router.add("/api/v1/import-holds", GET=list_holds, POST=assign_holds, admin=("GET", "POST"))
     router.add("/api/v1/import-holds/{hold}", POST=assign_hold, admin=("POST",))
