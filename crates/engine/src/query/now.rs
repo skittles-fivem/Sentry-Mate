@@ -622,6 +622,8 @@ type Figure = Option<(f64, At)>;
 
 /// How old the car's own time to full may be by the wall clock before it is not used (ms).
 const CAR_ETA_FRESH_MS: u64 = 600_000;
+/// How far (battery %) past its charge limit a car that goes on charging must be to count as charging to full.
+const PAST_LIMIT_PCT: f64 = 1.0;
 
 /// The time to full from the wall clock now, and when the charge is done, of a figure of `minutes` made at `made`:
 /// the time counts down from the figure's own time, so a Now that stopped (a quiet AC charge, logs that come late)
@@ -647,6 +649,10 @@ fn charge_figures(
     // (a figure worked out here is of the newest sample it was worked out from)
     let mine = At(x.at, model::Origin::Smo);
     let test = super::health_test::ongoing(e, car, x.now)?.is_some_and(|(t, _)| t.phase == model::HealthPhase::Charge);
+    // a car that goes on charging clearly past its limit is charging to full (Service mode's battery test does,
+    // also before the test is found)
+    let past_limit = s.soc.zip(x.limit.as_ref()).is_some_and(|(soc, l)| soc > l.value + PAST_LIMIT_PCT);
+    let test = test || past_limit;
     let learned = charge_eta::learned(e, car, x.current.map(|c| c.id), x.now).ok();
     // the pack's own usable energy (full pack less the buffer), else what this car's charges say it is
     let own = s.extra.full_pack_kwh.zip(s.extra.buffer_kwh).map(|(f, b)| f - b).filter(|u| (10.0..250.0).contains(u));
@@ -669,19 +675,18 @@ fn charge_figures(
     }
     .eta();
     // the energy added since the charge started: the charge row's (the pack's counter, else the charge power added
-    // up) or the Tesla API's count of the session, whichever is more (the row starts when this server first saw the
-    // charge, the API's count when the car did), else the % moved since the start over the pack's usable energy
+    // up), so the card says what the timeline's row says; else the Tesla API's count of the session (its own
+    // measure, from when the car began, which can differ from the pack's), else the % moved since the start over the
+    // pack's usable energy
     let row = x.current.and_then(|c| c.energy_added_kwh.map(|k| (k, At(c.end_ms, charge_origin(c)))));
     let api = x.api_added.as_ref().map(|v| (v.value, At(v.at_ms, v.origin)));
-    let added = match (row, api) {
-        (Some(a), Some(b)) => Some(if b.0 > a.0 { b } else { a }),
-        (a, b) => a.or(b),
-    }
-    .or_else(|| {
-        let (start, soc) = (x.current?.start_soc?, s.soc?);
-        Some((((soc - start).max(0.0) / 100.0 * usable?), mine))
-    })
-    .map(|(k, at)| (((k * 100.0).round() / 100.0), at));
+    let added = row
+        .or(api)
+        .or_else(|| {
+            let (start, soc) = (x.current?.start_soc?, s.soc?);
+            Some((((soc - start).max(0.0) / 100.0 * usable?), mine))
+        })
+        .map(|(k, at)| (((k * 100.0).round() / 100.0), at));
     let to_full_kwh = eta.to_add_kwh.map(|k| match eta.to_add_basis {
         Some(charge_eta::ToAddBasis::Can) => (k, x.to_go_at),
         _ => (k, mine),
