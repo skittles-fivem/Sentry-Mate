@@ -70,11 +70,12 @@ struct Charge {
     limit: f64,
     t0: u64,
     quiet: bool,
+    upto: u64,
 }
 
 impl Charge {
     fn new(to_go: f64, minutes_left: f64, t0: u64) -> Charge {
-        Charge { to_go, minutes_left, status: 3.0, amps: -27.5, soc: 25.0, limit: 90.0, t0, quiet: false }
+        Charge { to_go, minutes_left, status: 3.0, amps: -27.5, soc: 25.0, limit: 90.0, t0, quiet: false, upto: 60 }
     }
 }
 
@@ -84,6 +85,12 @@ fn minute(i: u64, c: &Charge) -> (String, Vec<u8>, Vec<u8>) {
     let mut log = String::from("# canbridge v1 app=test\n");
     for k in 0..60u64 {
         let t = start + 10 + k * 1000;
+        if k >= c.upto {
+            if k == 50 {
+                log += &frame(t + 3, &[("SOCUI292", c.soc)]);
+            }
+            continue;
+        }
         log += &frame(t, &[("BMS_uiChargeStatus", c.status)]);
         // 11 kW into the pack
         // (0x132 is one frame: the pack's volts and amps and the car's own time to full)
@@ -371,5 +378,73 @@ fn a_charge_whose_buses_go_quiet_goes_on_for_the_cars_time_to_full_and_slack_and
         assert_eq!(held.end_ms, Some(last + 76 * 60_000), "{shape:?}");
         let asleep = states.iter().find(|s| s.state == "asleep").expect("then asleep");
         assert_eq!((asleep.start_ms, asleep.end_ms), (last + 76 * 60_000, Some(wake + 10)), "{shape:?}");
+    });
+}
+
+/// Six minutes of an AC charge with 61 min to go, the car's charge frames stopping 20 s into the last log (closed
+/// quiet) and its buses' last frame at 50 s; the Tesla API's samples made by `api` in between, at 30 to 45 s (each
+/// second its own: SMO sent nothing then); the car wakes 5 h later, done. The states, and the second of the buses'
+/// last frame.
+async fn quiet_after(api: impl Fn(u64) -> Sample) -> (Vec<query::timeline::StateItem>, u64) {
+    let k = kit();
+    for i in 0..6 {
+        let c = Charge { quiet: i == 5, upto: if i == 5 { 20 } else { 60 }, ..Charge::new(7.1, 61.0, T0) };
+        let (name, log, side) = minute(i, &c);
+        upload(&k, &name, &log).await;
+        upload(&k, &format!("{name}.json"), &side).await;
+    }
+    let wake = T0 + 5 * 3_600_000;
+    let c = Charge { status: 0.0, amps: 0.5, ..Charge::new(0.0, 0.0, wake - 6 * 60_000) };
+    let (name, log, side) = minute(6, &c);
+    upload(&k, &name, &log).await;
+    upload(&k, &format!("{name}.json"), &side).await;
+    k.engine.idle().await;
+    let car = k.db.car_for_key(KEY).unwrap().expect("a car for the key");
+    let last = T0 + 5 * 60_000 + 50_000;
+    k.engine.api_points(car, (30..=45).step_by(5).map(|s| api(last - 50_000 + s * 1000)).collect(), Vec::new());
+    k.engine.idle().await;
+    assert_eq!(k.engine.stats().failures, 0, "{:?}", k.engine.stats().last_error);
+    (query::timeline::states(&k.engine, car, &Period::all(), &Paging::first(50)).unwrap().body.items, last)
+}
+
+#[test]
+fn a_charge_status_of_charging_alone_holds_a_charge_across_a_quiet_gap_once_stored() {
+    rt().block_on(async {
+        // the API says only its status word and its time to full: no charging flag, no power
+        let (states, last) = quiet_after(|t| Sample {
+            t_ms: t,
+            extra: model::SampleExtra {
+                charge_status: Some("charging".into()),
+                time_to_full_min: Some(45.0),
+                ..Default::default()
+            },
+            ..Sample::default()
+        })
+        .await;
+        let shape: Vec<(&str, u64, Option<u64>, usize)> =
+            states.iter().map(|s| (s.state, s.start_ms, s.end_ms, s.buses.len())).collect();
+        let held = states.iter().find(|s| s.state == "online" && s.buses.is_empty()).expect("the charge held");
+        assert!(held.start_ms.abs_diff(last) < 1_000, "{shape:?}");
+        // the last word, at 45 s: its 45 min and 15 min of slack (not the car's 61 min from 20 s)
+        assert_eq!(held.end_ms, Some(last - 5_000 + 60 * 60_000), "{shape:?}");
+    });
+}
+
+#[test]
+fn a_charge_status_of_complete_just_before_the_quiet_ends_the_charge_there_once_stored() {
+    rt().block_on(async {
+        let (states, last) = quiet_after(|t| Sample {
+            t_ms: t,
+            extra: model::SampleExtra { charge_status: Some("complete".into()), ..Default::default() },
+            ..Sample::default()
+        })
+        .await;
+        let shape: Vec<(&str, u64, Option<u64>, usize)> =
+            states.iter().map(|s| (s.state, s.start_ms, s.end_ms, s.buses.len())).collect();
+        // no charge goes on past the buses' last frame: the car sleeps from there until it wakes
+        assert!(!states.iter().any(|s| s.state == "online" && s.buses.is_empty()), "{shape:?}");
+        let asleep = states.iter().find(|s| s.state == "asleep").expect("asleep");
+        assert!(asleep.start_ms.abs_diff(last) < 1_000, "{shape:?}");
+        assert_eq!(asleep.end_ms, Some(T0 + 5 * 3_600_000 + 10), "{shape:?}");
     });
 }
