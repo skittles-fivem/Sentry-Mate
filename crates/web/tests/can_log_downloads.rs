@@ -143,7 +143,7 @@ async fn can_logs_are_filtered_added_up_and_downloaded_and_feeds_hide_positions(
     assert_eq!(watch.get(&w).await.status, 403);
 
     // a connection's ring: newest first, filtered, a position only for an admin who sees the car
-    let conn = "tesla:tq_test";
+    let conn = "teslamate_mqtt";
     model::feed::push(conn, model::feed::Entry::new(1_000, "vehicle_list").status(Some(200)));
     model::feed::push(
         conn,
@@ -173,6 +173,36 @@ async fn can_logs_are_filtered_added_up_and_downloaded_and_feeds_hide_positions(
     assert_eq!(older["items"].as_array().unwrap().len(), 2);
     assert_eq!(older["items"][1]["kind"], "vehicle_list");
     assert_eq!(watch.get(&format!("/api/v1/integrations/connections/{conn}/feed")).await.status, 403);
+    // an admin of some cars only: an item about another car is not there at all (its values say how that car is),
+    // nor one that names no car but says where a car is; the totals count the whole ring
+    let other = car_id + 1000;
+    model::feed::push(conn, model::feed::Entry::new(5_000, "message").car(Some(other)).field("soc", 81.0));
+    let r = admin
+        .post(
+            "/api/v1/accounts",
+            serde_json::json!({ "name": "fleet", "password": "a long enough password here", "role": "admin",
+                                "cars": [car.as_str()], "confirm_password": web::testkit::ADMIN_PASSWORD }),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let mut some = s.client();
+    let r = some
+        .post("/api/v1/session", serde_json::json!({ "name": "fleet", "password": "a long enough password here" }))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let full = ok(&mut admin, &format!("/api/v1/integrations/connections/{conn}/feed?q=81")).await;
+    assert_eq!(full["items"].as_array().unwrap().len(), 1, "the admin of every car sees it");
+    let f = ok(&mut some, &format!("/api/v1/integrations/connections/{conn}/feed")).await;
+    let seen: Vec<u64> = f["items"].as_array().unwrap().iter().map(|i| i["at_ms"].as_u64().unwrap()).collect();
+    assert_eq!(seen, vec![4_000, 2_000, 1_000], "{f}");
+    assert_eq!(f["matching"], 3);
+    assert_eq!(f["items"][1]["fields"]["lat"], 45.5, "their own car's place");
+    assert_eq!(f["totals"]["count"], 5);
+    let found = ok(&mut some, &format!("/api/v1/integrations/connections/{conn}/feed?q=81")).await;
+    assert_eq!(found["items"].as_array().unwrap().len(), 0);
+    // an account's ring is there only while the account is (ids are used again)
+    let r = admin.get("/api/v1/integrations/connections/tesla:tq_gone/feed").await;
+    assert_eq!((r.status, r.code().as_deref()), (404, Some("no_feed")));
     let r = admin.get(&format!("/api/v1/integrations/connections/{car}/feed")).await;
     assert_eq!(r.status, 404);
     let r = admin.get(&format!("/api/v1/integrations/connections/smo:{car}/feed")).await;
