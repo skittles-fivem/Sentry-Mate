@@ -23,6 +23,14 @@ async fn a_session_from_plug_in_to_unplug_and_only_the_four_gets() {
     assert!(until(|| s.status(&c.id).state == State::Ok).await, "{:?}", s.status(&c.id));
     // what it says it is, and its totals
     assert!(until(|| s.store().get(&c.id).unwrap().identity.serial_number.is_some()).await);
+    // (the version, lifetime and Wi-Fi reads come one after another: wait for the last of them too)
+    assert!(
+        until(|| {
+            let st = s.status(&c.id);
+            st.lifetime.is_some() && st.wifi.is_some() && st.firmware_version.is_some()
+        })
+        .await
+    );
     let st = s.status(&c.id);
     assert_eq!(st.firmware_version.as_deref(), Some("99.1.0-test"));
     assert_eq!(st.lifetime.as_ref().and_then(|l| l.charge_starts), Some(912));
