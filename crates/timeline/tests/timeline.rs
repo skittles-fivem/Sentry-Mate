@@ -836,8 +836,9 @@ fn a_hole_or_a_pause_in_a_charging_quiet_gap_stays_unknown_and_splits_the_charge
         order: Default::default(),
     };
     let t = timeline::build(&input, &Params::default());
+    // the charging stretch ends where the hole starts and is not taken up after it: the rest of the quiet is a sleep
     let unknown: Vec<_> = joined(&t).into_iter().filter(|s| s.0 != State::Online).collect();
-    assert_eq!(unknown, vec![(State::Unknown, 1_500_000, 2_700_000)]);
+    assert_eq!(unknown, vec![(State::Unknown, 1_500_000, 2_700_000), (State::Asleep, 2_700_000, 4_260_000)]);
     assert_eq!(charges_s(&t), vec![(60, 660), (4260, 4860)]);
     // the same with a `# not recorded` pause at the end of the quiet
     let mut car = Car::new(1, T0);
@@ -939,4 +940,84 @@ fn a_charge_shows_the_cars_own_figure_at_its_ends_and_on_its_curve_never_the_est
     assert!(
         t.charge_points.iter().any(|(_, p)| p.soc.is_none()) && t.charge_points.iter().any(|(_, p)| p.soc.is_some())
     );
+}
+
+/// The timeline of `[from, to)` with `holes`, as a rebuild of that window would make it.
+fn build_with_holes(
+    from: u64,
+    to: u64,
+    samples: &[model::Sample],
+    logs: &[timeline::LogFacts],
+    holes: &[(u64, u64)],
+) -> Timeline {
+    let input = timeline::Input {
+        car: 1,
+        from_ms: from,
+        to_ms: to,
+        samples,
+        logs,
+        holes,
+        api: &[],
+        marks: &[],
+        order: Default::default(),
+    };
+    timeline::build(&input, &Params::default())
+}
+
+/// State spans (state, start, end) and charges (start, end).
+type Shape = (Vec<(State, u64, u64)>, Vec<(u64, u64)>);
+
+/// The state spans of `t` from `at` on (cut there), and its charges that start at `at` or later.
+fn from_on(t: &Timeline, at: u64) -> Shape {
+    let spans = t.states.iter().filter(|s| s.end_ms > at).map(|s| (s.state, s.start_ms.max(at), s.end_ms)).fold(
+        Vec::<(State, u64, u64)>::new(),
+        |mut v, s| {
+            match v.last_mut() {
+                Some(l) if l.0 == s.0 && l.2 == s.1 => l.2 = s.2,
+                _ => v.push(s),
+            }
+            v
+        },
+    );
+    let charges = t.charges.iter().filter(|c| c.start_ms >= at).map(|c| (c.start_ms, c.end_ms)).collect();
+    (spans, charges)
+}
+
+#[test]
+fn a_charge_carried_across_a_quiet_gap_ends_at_a_hole_or_a_pause_the_same_in_a_window_that_starts_there() {
+    // the buses go quiet charging (30 minutes to full) and a hole falls ten minutes in, within the carry: the charging
+    // stretch ends at the hole and is not taken up after it, so a window that starts at the hole (which never sees the
+    // charging before it) gives the same states and charges as the whole build
+    let mut car = Car::new(1, T0);
+    car.park(60);
+    car.charge(600, 11.0, ChargeKind::Ac);
+    car.sleep(3 * 3600);
+    car.park(60);
+    let end = car.t;
+    let (mut samples, logs) = car.finish();
+    to_full(&mut samples, 30.0);
+    let hole = (T0 + 1_260_000, T0 + 1_500_000);
+    let full = build_with_holes(T0, end, &samples, &logs, &[hole]);
+    let window = build_with_holes(hole.0, end, &samples, &logs, &[hole]);
+    assert_eq!(from_on(&full, hole.0), from_on(&window, hole.0));
+    let after: Vec<_> = joined(&full).into_iter().filter(|s| s.1 >= 1_260_000).collect();
+    assert_eq!(after[..2], [(State::Unknown, 1_260_000, 1_500_000), (State::Asleep, 1_500_000, after[1].2)]);
+    assert_eq!(charges_s(&full), vec![(60, 660)]);
+    // the same with a `# not recorded` pause ten minutes into the quiet, up to the next frames
+    let mut car = Car::new(1, T0);
+    car.park(60);
+    car.charge(600, 11.0, ChargeKind::Ac);
+    car.sleep(600);
+    car.pause(240, true);
+    car.park(60);
+    car.sleep(3 * 3600);
+    car.park(60);
+    let end = car.t;
+    let (mut samples, logs) = car.finish();
+    to_full(&mut samples, 30.0);
+    let full = build_with_holes(T0, end, &samples, &logs, &[]);
+    let at = T0 + 1_260_000;
+    let window = build_with_holes(at, end, &samples, &logs, &[]);
+    assert_eq!(from_on(&full, at), from_on(&window, at));
+    assert!(from_on(&full, at).0.iter().all(|s| s.0 != State::Online || s.1 >= T0 + 1_500_000), "{:?}", joined(&full));
 }

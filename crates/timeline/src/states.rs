@@ -9,6 +9,8 @@
 //!   chassis buses sleep, and a bus pausing for a minute is no sleep. A last sign of charging holds for its time to
 //!   full and some slack, at most [`MAX_CHARGE_CARRY_MS`] ([`charge_carry_ms`]), unless the first data after the
 //!   gap says the car still charges: then the whole gap is charging. Past that the rest of the gap is a sleep as any.
+//!   A `# not recorded` pause or a hole ends the charging there and it is not taken up again after it (only a new
+//!   sign of charging after its start counts), so a window that starts at the pause or hole gives the same.
 //!   The end of the window (the newest data) within [`Params::join_ms`] of a log's last frame is still online.
 //! - **Unknown**: everything else (no log, a log closed for an update or a stop, the time between logs), and always a
 //!   `# not recorded` pause or a hole the caller knows of, even where it would otherwise be asleep. Never sleep.
@@ -159,6 +161,28 @@ pub(crate) fn charging_in(samples: &[&Sample], a: u64, b: u64, woke_charging: bo
     out.into_iter().map(|(x, y)| (x.max(a), y.min(b))).filter(|(x, y)| y > x).collect()
 }
 
+/// [`charging_in`] over the quiet gap `[a, b)`, each stretch cut at the first of `unknowns` (a pause or a hole) in it
+/// and not resumed after it: past an unknown only the seconds from its start on are looked at, as a window that
+/// starts there sees them, so a window rebuild and a full one agree. `woke` counts for the last part only.
+fn charging_unbroken(samples: &[&Sample], a: u64, b: u64, woke: bool, unknowns: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut cuts: Vec<u64> =
+        unknowns.iter().filter(|(x, y)| y > x && *y > a && *x < b).map(|&(x, _)| x.max(a)).collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut out = Vec::new();
+    let mut from = a;
+    let mut seen = samples;
+    for to in cuts.into_iter().chain([b]) {
+        if to > from {
+            out.extend(charging_in(seen, from, to, woke && to == b));
+        }
+        // (nothing before the unknown is carried past it)
+        seen = &samples[samples.partition_point(|s| s.t_ms < to)..];
+        from = to;
+    }
+    out
+}
+
 /// The first word on charging in the sorted `samples` at `at` or after, within [`MIN_ASLEEP_MS`]: whether the car
 /// still charged when its buses woke.
 fn charging_after(samples: &[&Sample], at: u64) -> bool {
@@ -237,7 +261,7 @@ pub(crate) fn states(
         let woke = !open && until <= to_ms && charging_after(samples, until);
         let mut at = from;
         let mut stretches: Vec<(u64, u64)> = Vec::new();
-        for (a, b) in charging_in(samples, from, end, woke) {
+        for (a, b) in charging_unbroken(samples, from, end, woke, &unknowns) {
             if a > at {
                 stretches.push((at, a));
             }
