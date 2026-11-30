@@ -59,7 +59,7 @@ async function openPage(browser, server) {
 // Where the upload address breaks: the character before each new line.
 function breaksOf(page) {
   return page.evaluate(() => {
-    const el = [...document.querySelectorAll('dt')].find((d) => /upload address/i.test(d.textContent))?.nextElementSibling?.querySelector('code');
+    const el = [...document.querySelectorAll('dt')].find((d) => /^upload (to|address)/i.test(d.textContent))?.nextElementSibling?.querySelector('code');
     if (!el) return null;
     const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
     const chars = [];
