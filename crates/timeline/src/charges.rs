@@ -132,6 +132,15 @@ pub(crate) fn make(car: CarId, s: &[&Sample], before: &[&Sample], params: &Param
         place: None,
         address: None,
         kind,
+        // (what tells the kind when no input said it: read only to infer it, marked as inferred)
+        charger_phases_max: charging
+            .iter()
+            .filter_map(|x| x.extra.charger_phases.filter(|n| (1.0..=3.0).contains(n)))
+            .map(|n| n.round() as u8)
+            .max(),
+        charger_voltage_max_v: max(charging
+            .iter()
+            .filter_map(|x| x.charger_voltage_v.filter(|v| v.is_finite() && *v > 0.0))),
         energy_added_kwh,
         energy_used_kwh,
         energy_spans,

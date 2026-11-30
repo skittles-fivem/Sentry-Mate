@@ -316,6 +316,8 @@ fn charge_of(c: &mut Car0, start: u64, mins: u64, dc: bool, target: f64, step: u
         place: None,
         address: None,
         kind: Some(if dc { ChargeKind::Dc } else { ChargeKind::Ac }),
+        charger_phases_max: None,
+        charger_voltage_max_v: None,
         energy_added_kwh: Some(added),
         energy_used_kwh: Some(added * if dc { 1.04 } else { 1.1 }),
         energy_spans: None,

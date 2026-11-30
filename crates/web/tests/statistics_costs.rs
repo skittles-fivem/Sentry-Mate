@@ -75,6 +75,8 @@ fn charge(car: CarId, n: i64, start_ms: u64, added: f64, grid: Option<f64>) -> m
         place: None,
         address: None,
         kind: Some(model::ChargeKind::Ac),
+        charger_phases_max: None,
+        charger_voltage_max_v: None,
         energy_added_kwh: Some(added),
         energy_used_kwh: grid,
         start_soc: None,

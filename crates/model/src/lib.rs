@@ -996,6 +996,14 @@ pub struct Charge {
     pub place: Option<PlaceId>,
     pub address: Option<String>,
     pub kind: Option<ChargeKind>,
+    /// The most AC phases in use while it charged (1 or 3), as its input gave them: with
+    /// [`Charge::charger_voltage_max_v`], what tells the kind when no input said it ([`crate::charge_kind`]). Only
+    /// read to infer the kind (marked as inferred), never stored as one. Absent: not given (and on older rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charger_phases_max: Option<u8>,
+    /// The highest charger voltage the car reported while it charged, V (a DC charger's is the pack's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charger_voltage_max_v: Option<f64>,
     /// Into the pack (integrated charge power, or the pack's lifetime counter where sent).
     pub energy_added_kwh: Option<f64>,
     /// From the grid, where known (AC: the charger's input); losses = used − added.
@@ -1022,6 +1030,18 @@ pub struct Charge {
 }
 
 impl Charge {
+    /// What is known of the charge that tells its kind when no input said it ([`crate::charge_kind`]): its phases,
+    /// charger voltage, top power and length, and the kind of saved place it was at (`place`).
+    pub fn kind_hints(&self, place: Option<PlaceKind>) -> charge_kind::KindHints {
+        charge_kind::KindHints {
+            phases: self.charger_phases_max.map(f64::from),
+            charger_voltage_v: self.charger_voltage_max_v,
+            power_kw: self.power_max_kw,
+            place,
+            charging_ms: Some(self.end_ms.saturating_sub(self.start_ms)),
+        }
+    }
+
     pub fn duration_min(&self) -> f64 {
         self.end_ms.saturating_sub(self.start_ms) as f64 / 60_000.0
     }

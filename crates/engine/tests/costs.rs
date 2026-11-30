@@ -89,6 +89,8 @@ fn charge(k: &Kit, minutes: u64, kind: ChargeKind, added: Option<f64>, grid: Opt
         place: None,
         address: None,
         kind: Some(kind),
+        charger_phases_max: None,
+        charger_voltage_max_v: None,
         energy_added_kwh: added,
         energy_used_kwh: grid,
         energy_spans: None,

@@ -59,6 +59,10 @@ pub(crate) struct Proc {
     pub kind: u8,
     /// The highest charger power of its points, kW; NaN when none had one.
     pub power_max: f32,
+    /// The most AC phases its points gave (1 or 3; 0: none), and their highest charger voltage (V; NaN: none): what
+    /// tells the kind when no point said it ([`model::charge_kind`], when read).
+    pub phases_max: u8,
+    pub volts_max: f32,
     /// The time of its last charge point (0: none).
     pub last_ms: u64,
 }
@@ -72,6 +76,14 @@ impl Proc {
 
     pub fn power_max_kw(&self) -> Option<f64> {
         (!self.power_max.is_nan()).then_some(f64::from(self.power_max))
+    }
+
+    pub fn phases_max(&self) -> Option<u8> {
+        (self.phases_max > 0).then_some(self.phases_max)
+    }
+
+    pub fn volts_max_v(&self) -> Option<f64> {
+        (!self.volts_max.is_nan()).then_some(f64::from(self.volts_max))
     }
 }
 
@@ -99,7 +111,17 @@ impl Procs {
                 self.over += 1;
                 return None;
             }
-            self.map.insert(id, Proc { car: Proc::NO_CAR, kind: 0, power_max: f32::NAN, last_ms: 0 });
+            self.map.insert(
+                id,
+                Proc {
+                    car: Proc::NO_CAR,
+                    kind: 0,
+                    power_max: f32::NAN,
+                    phases_max: 0,
+                    volts_max: f32::NAN,
+                    last_ms: 0,
+                },
+            );
         }
         self.map.get_mut(&id)
     }

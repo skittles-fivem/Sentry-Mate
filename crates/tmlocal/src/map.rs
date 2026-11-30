@@ -465,8 +465,8 @@ impl Car {
             s.charger_voltage_v = None;
             s.charger_current_a = None;
         }
-        // (TeslaMate publishes no topic for the charger's kind: it stays unknown, and is told from the charge's power
-        // and place when read, said to be inferred)
+        // (TeslaMate publishes no topic for the charger's kind: it stays unknown, and is told from the charge's phases,
+        // charger voltage, power and place when read, said to be inferred)
         let any = s.lat.is_some()
             || s.soc.is_some()
             || s.odometer_km.is_some()

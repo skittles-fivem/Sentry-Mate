@@ -109,6 +109,8 @@ fn charge(car: CarId, start_ms: u64, end_ms: u64, k: f64) -> Charge {
         place: None,
         address: None,
         kind: Some(model::ChargeKind::Ac),
+        charger_phases_max: None,
+        charger_voltage_max_v: None,
         energy_added_kwh: Some(20.0),
         energy_used_kwh: Some(22.0),
         energy_spans: None,

@@ -1049,3 +1049,47 @@ fn a_one_poll_charge_after_a_reset_keeps_its_value() {
     let added = charges[1].energy_added_kwh.unwrap();
     assert!((added - 2.0).abs() < 0.01, "{added} kWh from {:?}", charges[1]);
 }
+
+/// A made-up day with `fast_charger_present` blank on every row: a 20 min charge at 11 kW on three phases somewhere
+/// no place is saved, then a drive and a 20 min charge at 20 kW on a DC charger (the pack's 390 V, no phases).
+fn twenty_minutes_each_with_no_kind_said() -> String {
+    let mut g = Gen::new(VIN1);
+    g.soc = 50.0;
+    let at = |m: i64| local("2023-09-14 10:00:00") + chrono::Duration::minutes(m);
+    g.poll(at(-2), Doing::Parked);
+    for m in 0..20 {
+        g.poll(at(m), Doing::Charge(11.0, false));
+    }
+    g.poll(at(20), Doing::ChargeDone);
+    for m in 30..60 {
+        g.poll(at(m), Doing::Drive(40.0));
+    }
+    g.poll(at(62), Doing::Parked);
+    for m in 64..84 {
+        g.poll(at(m), Doing::Charge(20.0, true));
+    }
+    g.poll(at(84), Doing::ChargeDone);
+    g.poll(at(90), Doing::Parked);
+    g.take_csv().replace(",False,<invalid>,", ",,,").replace(",True,Supercharger,", ",,,")
+}
+
+#[test]
+fn the_phases_and_pack_voltage_are_kept_to_tell_the_kind_and_the_grid_energy_follows_it() {
+    use model::charge_kind::{KindWhy, infer_charge_kind};
+    let mut s = Store::new(&[(VIN1, 4)]);
+    run(&mut s, twenty_minutes_each_with_no_kind_said().as_bytes(), &Options::default());
+    let charges = s.charges_of(4);
+    assert_eq!(charges.len(), 2, "{charges:#?}");
+    let (ac, dc) = (charges[0], charges[1]);
+    // no input said: stored unknown, with what tells it kept (read only to infer it, marked as inferred)
+    assert_eq!((ac.kind, dc.kind), (None, None));
+    assert_eq!((ac.charger_phases_max, dc.charger_phases_max), (Some(3), None), "{ac:?} {dc:?}");
+    assert_eq!(dc.charger_voltage_max_v, Some(390.0), "{dc:?}");
+    // as it is told when read (no saved place here)
+    assert_eq!(infer_charge_kind(&ac.kind_hints(None)), Some((ChargeKind::Ac, KindWhy::AcPhases)));
+    assert_eq!(infer_charge_kind(&dc.kind_hints(None)), Some((ChargeKind::Dc, KindWhy::PackVoltage)));
+    // and the grid energy agrees: the AC one keeps its charger's, the DC one has none
+    assert!(ac.energy_used_kwh.is_some_and(|e| e > 3.0), "{ac:?}");
+    assert_eq!(dc.energy_used_kwh, None, "{dc:?}");
+    assert!(dc.energy_added_kwh.is_some_and(|e| e > 6.0), "{dc:?}");
+}

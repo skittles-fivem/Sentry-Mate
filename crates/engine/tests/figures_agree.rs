@@ -368,6 +368,8 @@ fn trip_does_not_count_a_charge_of_unknown_kind_as_ac() {
         place: None,
         address: None,
         kind: None,
+        charger_phases_max: None,
+        charger_voltage_max_v: None,
         energy_added_kwh: Some(11.0),
         energy_used_kwh: None,
         energy_spans: None,

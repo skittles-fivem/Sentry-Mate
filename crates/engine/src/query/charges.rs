@@ -409,7 +409,7 @@ fn filled_with(
 /// charge, so it is left out rather than counted as an efficiency over 100 %. Nor a charge whose two energies cover
 /// different spans of it ([`Charge::energy_spans`]: its `efficiency_note` says why).
 ///
-/// The kind is the stored one, else the one its power and length tell ([`inferred_kind`] with no place): never AC
+/// The kind is the stored one, else the one its phases, charger voltage, power and length tell ([`inferred_kind`] with no place): never AC
 /// where [`kind_of`] is not (a saved place only adds AC at home or work and DC at a charger, never undoes it).
 pub(crate) fn compared_energies(ch: &Charge) -> Option<(f64, f64)> {
     let ac = ch.kind.or_else(|| inferred_kind(ch, None).map(|(k, _)| k)) == Some(ChargeKind::Ac);
@@ -442,14 +442,11 @@ pub(crate) fn kind_of(ch: &Charge, places: &crate::placing::Places) -> KindOf {
     }
 }
 
-/// The kind `ch`'s power and length (and the kind of saved place it was at) tell, whatever its stored one.
+/// The kind `ch`'s phases, charger voltage, power and length (and the kind of saved place it was at) tell, whatever
+/// its stored one.
 fn inferred_kind(ch: &Charge, place: Option<model::PlaceKind>) -> Option<(ChargeKind, model::charge_kind::KindWhy)> {
-    let hints = model::charge_kind::KindHints {
-        power_kw: ch.power_max_kw.or_else(|| power_avg_of(ch).0),
-        place,
-        charging_ms: Some(ch.end_ms.saturating_sub(ch.start_ms)),
-        ..Default::default()
-    };
+    let mut hints = ch.kind_hints(place);
+    hints.power_kw = hints.power_kw.or_else(|| power_avg_of(ch).0);
     model::charge_kind::infer_charge_kind(&hints)
 }
 
@@ -2195,6 +2192,8 @@ mod tests {
             place: None,
             address: None,
             kind,
+            charger_phases_max: None,
+            charger_voltage_max_v: None,
             energy_added_kwh: added,
             energy_used_kwh: used,
             start_soc: None,
@@ -2263,6 +2262,8 @@ mod tests {
             place: None,
             address: None,
             kind: None,
+            charger_phases_max: None,
+            charger_voltage_max_v: None,
             energy_added_kwh: Some(kwh),
             energy_used_kwh: None,
             energy_spans: None,
@@ -2302,6 +2303,30 @@ mod tests {
         assert_eq!(k(&fast).kind, Some(ChargeKind::Dc));
         let bare = Charge { position: None, power_max_kw: None, energy_added_kwh: None, ..flicker.clone() };
         assert_eq!(k(&bare), KindOf { kind: None, why: None });
+    }
+
+    #[test]
+    fn the_phases_and_pack_voltage_a_charge_kept_tell_its_kind_where_power_and_place_do_not() {
+        use model::charge_kind::KindWhy;
+        let (places, [_, home, _]) = owners_three();
+        let k = |c: &Charge| kind_of(c, &places);
+        // 20 min at 11 kW somewhere unsaved: power and length alone say nothing
+        let short = Charge { position: None, end_ms: home.start_ms + 20 * 60_000, ..home.clone() };
+        assert_eq!(k(&short), KindOf { kind: None, why: None });
+        // ... the three phases it charged on say AC
+        let three = Charge { charger_phases_max: Some(3), charger_voltage_max_v: Some(229.0), ..short.clone() };
+        assert_eq!(k(&three), KindOf { kind: Some(ChargeKind::Ac), why: Some(KindWhy::AcPhases) });
+        // 20 kW at the pack's 390 V with no phases: DC (no AC (inferred) from a slow charge at home either)
+        let dc = Charge { power_max_kw: Some(20.0), charger_voltage_max_v: Some(390.0), ..short.clone() };
+        assert_eq!(k(&dc), KindOf { kind: Some(ChargeKind::Dc), why: Some(KindWhy::PackVoltage) });
+        let slow_dc_at_home = Charge { power_max_kw: Some(9.0), charger_voltage_max_v: Some(388.0), ..home.clone() };
+        assert_eq!(k(&slow_dc_at_home), KindOf { kind: Some(ChargeKind::Dc), why: Some(KindWhy::PackVoltage) });
+        // never compared as an AC charge's energies
+        let with_grid = Charge { energy_used_kwh: Some(8.0), energy_added_kwh: Some(6.5), ..dc.clone() };
+        assert_eq!(compared_energies(&with_grid), None);
+        // what an input said still stands over them
+        let told = Charge { kind: Some(ChargeKind::Ac), ..dc.clone() };
+        assert_eq!(k(&told), KindOf { kind: Some(ChargeKind::Ac), why: None });
     }
 
     #[test]

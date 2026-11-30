@@ -271,7 +271,8 @@ pub(crate) fn charge(
     let kind = match cx.proc.map(|p| p.kind) {
         Some(2) => Some(ChargeKind::Dc),
         Some(1) => Some(ChargeKind::Ac),
-        // no row said: left unknown (told from its power and place when read, and said to be inferred)
+        // no row said: left unknown (told from its phases, voltage, power and place when read, and said to be
+        // inferred)
         _ => None,
     };
     let charge = Charge {
@@ -283,6 +284,8 @@ pub(crate) fn charge(
         place: None,
         address: cx.labels.get(tm.address),
         kind,
+        charger_phases_max: cx.proc.and_then(|p| p.phases_max()),
+        charger_voltage_max_v: cx.proc.and_then(|p| p.volts_max_v()),
         energy_added_kwh: row.f64(Cp::charge_energy_added),
         energy_used_kwh: row.f64(Cp::charge_energy_used),
         energy_spans: None,

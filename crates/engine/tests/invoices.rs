@@ -63,6 +63,8 @@ fn charge(car: u32, id: u64, start: u64, end: u64, kind: ChargeKind, lat: f64) -
         place: None,
         address: None,
         kind: Some(kind),
+        charger_phases_max: None,
+        charger_voltage_max_v: None,
         energy_added_kwh: Some(30.0),
         energy_used_kwh: None,
         start_soc: Some(20.0),
