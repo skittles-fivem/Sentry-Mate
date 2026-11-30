@@ -13,7 +13,7 @@ from .helpers import NOW, ServerCase
 
 VALUES = ["speed_kph", "power_kw", "soc_pct", "soc_bms_pct", "usable_soc_pct", "range_km", "ideal_range_km",
           "est_range_km", "energy_remaining_kwh", "odometer_km", "outside_c", "cabin_c", "battery_c",
-          "setpoint_left_c", "setpoint_right_c", "lv_v", "gear"]
+          "setpoint_left_c", "setpoint_right_c", "lv_v", "pack_v", "pack_a", "gear"]
 FLAGS = ["sentry", "sentry_event_guess", "service_mode", "user_present", "keep_climate", "climate",
          "battery_preconditioning", "keep_warm", "accessory_power", "parking_brake", "reduced_range", "trunk", "frunk",
          "liftgate_deg", "charge_port_open", "display_on"]

@@ -276,6 +276,17 @@ export async function mount(ctx) {
   }
 
   /* ---------- the gauge panel */
+  // the pack's voltage and current (the BMS on the CAN bus), each with the age of its reading; the current named into
+  // or out of the pack; "—" with why while the BMS sent none
+  function packStats(n) {
+    const pa = val(n.pack_a);
+    const why = 'No reading: the battery management system’s voltage and current come only from a CAN log';
+    const dir = pa == null ? 'pack current' : Math.abs(pa) < 0.05 ? 'none into or out of the pack' : pa > 0 ? 'into the pack' : 'out of the pack';
+    return h('div', { class: 'gauge-stats gauge-stats--pack' },
+      metric('Pack voltage', val(n.pack_v) == null ? null : aged(n.pack_v, format(val(n.pack_v), 'voltage'), n.at_ms), null, { size: 'sm', explain: 'high-voltage battery', why }),
+      metric('Pack current', pa == null ? null : aged(n.pack_a, format(Math.abs(pa), 'current'), n.at_ms), null, { size: 'sm', explain: dir, why }));
+  }
+
   function paintGauge() {
     const n = now, c = n.charge || {};
     const soc = val(n.soc_pct), usable = val(n.usable_soc_pct);
@@ -316,6 +327,7 @@ export async function mount(ctx) {
         metric('Charge limit', limit == null ? null : withVia(c.limit_pct, quantity(limit, 'percent')), null, { size: 'sm', cover: ['summary.stat.charge_limit', 'nr.dash.charge-limit'], why: val(c.plugged) ? 'Not sent yet' : 'Not plugged in' }),
         metric('In the pack', val(n.energy_remaining_kwh), 'energy', { size: 'sm', explain: 'energy remaining' }),
         metric('Full charge', full, 'range', { size: 'sm', explain: 'range at 100 %' })),
+      packStats(n),
       h('div', { class: 'gauge-est', cover: ['summary.stat.range_estimated', 'nr.dash.est-range'] },
         h('span', null, "Sentry Mate's estimate: "), h('b', null, format(val(n.est_range_km), 'range')),
         h('span', { class: 'faint' }, n.est_basis === 'wh_per_km_30d' ? ' · energy left over the last 30 days’ consumption' : ' · from energy left and recent consumption')));
@@ -591,29 +603,42 @@ export async function mount(ctx) {
 
     // status flags: each door and lid by name; a pair keeps its label and value together and wraps whole
     const flagPair = ([k, v]) => h('div', { class: 'flag' }, h('dt', null, k), h('dd', null, v));
-    const yes = (pair, on = 'Open', off = 'Closed', warn = true) => { const v = val(pair); return v == null ? '—' : v ? (warn ? h('span', { class: 'warn' }, on) : on) : off; };
+    // "—" only where there is no reading at all, and it says so
+    const NO_READING = 'No reading: the car has not reported this (no CAN message or API value carries it yet).';
+    const dash = (why = NO_READING) => h('span', { class: 'faint', title: why }, '—');
+    const yes = (pair, on = 'Open', off = 'Closed', warn = true) => { const v = val(pair); return v == null ? dash() : v ? (warn ? h('span', { class: 'warn' }, on) : on) : off; };
+    // a cold battery: the car's own flag where it sends one, else the estimate from the pack's temperature (the
+    // Temperatures card's snowflake)
+    const coldCell = () => {
+      const rr = val(f.reduced_range);
+      if (rr != null) return rr ? h('span', { class: 'warn' }, 'Range reduced') : 'No';
+      const bc = val(n.battery_c);
+      if (typeof bc !== 'number') return dash('No reading: neither a cold-battery signal nor a battery temperature has come from the car.');
+      const est = `Estimated from the battery temperature (${format(bc, 'temperature')}): cold below ${format(COLD.on_c, 'temperature')}, warm again above ${format(COLD.off_c, 'temperature')}. The car sends no cold-battery flag of its own.`;
+      return coldNow().cold ? h('span', { class: 'warn', title: est }, 'Cold (estimated)') : h('span', { title: est }, 'No');
+    };
     const doors = f.doors || {};
     const anyDoor = ['fl', 'fr', 'rl', 'rr'].some((k) => val(doors[k])) || val(f.trunk) || val(f.frunk);
     const flags = panel({ title: 'Doors and modes', icon: 'lock', cover: ['summary.flag.doors_open'] },
       h('dl', { class: 'flag-grid' },
         [['Front left door', yes(doors.fl)], ['Front right door', yes(doors.fr)], ['Rear left door', yes(doors.rl)], ['Rear right door', yes(doors.rr)],
-          ['Trunk', yes(f.trunk)], ['Frunk', yes(f.frunk)], ['Liftgate', val(f.liftgate_deg) ? h('span', { class: 'warn' }, `open ${format(val(f.liftgate_deg), 'degrees')}`) : val(f.liftgate_deg) === 0 ? 'Closed' : '—'],
+          ['Trunk', yes(f.trunk)], ['Frunk', yes(f.frunk)], ['Liftgate', val(f.liftgate_deg) ? h('span', { class: 'warn' }, `open ${format(val(f.liftgate_deg), 'degrees')}`) : val(f.liftgate_deg) === 0 ? 'Closed' : dash()],
           ['Charge port', yes(f.charge_port_open)],
-          [h('span', { cover: 'summary.flag.plugged_in' }, 'Cable'), val(c.plugged) == null ? '—' : val(c.plugged) ? h('span', { class: 'warn' }, 'Plugged in') : 'Unplugged'],
-          [h('span', { cover: 'summary.flag.reduced_range', title: 'Part of the charge is locked by a cold battery' }, 'Cold battery'), val(f.reduced_range) == null ? '—' : val(f.reduced_range) ? h('span', { class: 'warn' }, 'Range reduced') : 'No'],
+          [h('span', { cover: 'summary.flag.plugged_in' }, 'Cable'), val(c.plugged) == null ? dash() : val(c.plugged) ? h('span', { class: 'warn' }, 'Plugged in') : 'Unplugged'],
+          [h('span', { cover: 'summary.flag.reduced_range', title: 'Part of the charge is locked by a cold battery' }, 'Cold battery'), coldCell()],
         ].map(flagPair)),
       h('dl', { class: 'flag-grid flag-grid--modes' },
         [[h('span', { cover: 'summary.flag.sentry_mode' }, 'Sentry'), withVia(f.sentry, yes(f.sentry, 'On', 'Off'))],
-          [h('span', { cover: 'summary.flag.sentry_recording', title: 'A guess: the screen and cameras woke while Sentry was on. Not a confirmed event.' }, 'Sentry event (guess)'), val(f.sentry_event_guess) ? h('span', { class: 'warn' }, 'Likely') : 'No'],
-          [h('span', { cover: 'summary.flag.preconditioning' }, 'Climate'), withVia(f.climate, CLIMATE[val(f.climate)] || '—')],
+          [h('span', { cover: 'summary.flag.sentry_recording', title: 'A guess: the screen and cameras woke while Sentry was on. Not a confirmed event.' }, 'Sentry event (guess)'), val(f.sentry_event_guess) ? h('span', { class: 'warn' }, 'Likely') : val(f.sentry_event_guess) === false || val(f.sentry) === false ? 'No' : dash('Not guessed: the screen and cameras have not been read while Sentry was on.')],
+          [h('span', { cover: 'summary.flag.preconditioning' }, 'Climate'), withVia(f.climate, CLIMATE[val(f.climate)] || dash())],
           ['Battery preconditioning', withVia(f.battery_preconditioning, yes(f.battery_preconditioning, 'On', 'Off'))],
-          [h('span', { cover: 'summary.flag.dog_mode' }, 'Keep climate'), withVia(f.keep_climate, KEEP[val(f.keep_climate)] || '—')],
+          [h('span', { cover: 'summary.flag.dog_mode' }, 'Keep climate'), withVia(f.keep_climate, KEEP[val(f.keep_climate)] || dash())],
           ['Battery kept warm', yes(f.keep_warm, 'On', 'Off', false)],
-          [h('span', { cover: 'summary.flag.driver_present' }, 'Someone in the car'), withVia(f.user_present, val(f.user_present) == null ? '—' : val(f.user_present) ? 'Yes' : 'No')],
-          [h('span', { cover: ['summary.flag.service_mode', 'summary.state.in_service'] }, 'Service mode'), val(f.service_mode) ? h('span', { class: 'warn' }, now.location?.place ? `On, at ${now.location.place.name}` : 'On') : val(f.service_mode) === false ? 'Off' : '—'],
+          [h('span', { cover: 'summary.flag.driver_present' }, 'Someone in the car'), withVia(f.user_present, val(f.user_present) == null ? dash() : val(f.user_present) ? 'Yes' : 'No')],
+          [h('span', { cover: ['summary.flag.service_mode', 'summary.state.in_service'] }, 'Service mode'), val(f.service_mode) ? h('span', { class: 'warn' }, now.location?.place ? `On, at ${now.location.place.name}` : 'On') : val(f.service_mode) === false ? 'Off' : dash()],
           ['Accessory power', yes(f.accessory_power, 'On', 'Off')],
           ['Centre display', yes(f.display_on, 'On', 'Off', false)],
-          ['Parking brake', val(f.parking_brake) == null ? '—' : val(f.parking_brake) ? 'On' : 'Off'],
+          ['Parking brake', val(f.parking_brake) == null ? dash() : val(f.parking_brake) ? 'On' : 'Off'],
         ].map(flagPair)),
       h('p', { class: 'note' }, anyDoor ? h('b', null, 'Something is open. ') : null, 'Doors, trunk, frunk and liftgate are read on the CAN bus. Locks and windows are not on it: they come from the Tesla API or TeslaFi, below, when the car has one.'));
 
