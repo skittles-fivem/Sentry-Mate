@@ -11,7 +11,9 @@
 //
 // Admins get two tabs: Overview (every connection the server keeps, pages/conn-overview.js; the default) and
 // Details (everything above). The tab is in the address (?tab=details); a link to a section (#tesla,
-// #si-network, ...) opens the tab that holds it and scrolls there.
+// #si-network, ...) opens the tab that holds it and scrolls there. A row of the Overview opens that connection's
+// own view (pages/conn-detail.js: what came in on it, live) in place of the tabs, ?conn=<id> in the address
+// (and ?key= for a CAN key from Data health); its back link and Back return to the Overview.
 
 import { h, replace } from '../shared/dom.js';
 import { buildUrl, lastCar, preferredCar, rememberCar, isSold } from '../shared/state.js';
@@ -30,6 +32,7 @@ import { teslaSection } from './tesla-account.js';
 import { teslafiSection } from './teslafi-account.js';
 import { teslamateSection } from './teslamate-local.js';
 import { connectionsOverview } from './conn-overview.js';
+import { connectionView } from './conn-detail.js';
 
 export const id = 'settings-integrations';
 export const css = true;
@@ -824,6 +827,38 @@ export async function mount(ctx) {
     return ctx.view.querySelector(`#${CSS.escape(ALIAS[hash] || hash)}`);
   };
   let overview = null, tabs = null, tabBtns = null, overviewPanel = null, tab = 'details';
+  // one connection's own view, opened from a row of the Overview (?conn=<id>)
+  let conn = null;
+  const connPanel = admin ? h('div', { class: 'si-tabpanel si-conn', id: 'si-conn', hidden: true }) : null;
+  function showConn(id, key = null) {
+    if (conn?.id === id) return conn.view.load();
+    conn?.view.destroy();
+    conn = null;
+    if (!admin || !id) {
+      if (connPanel) { connPanel.hidden = true; replace(connPanel); }
+      if (tabs) tabs.hidden = false;
+      return null;
+    }
+    const view = connectionView(ctx, id, { key, onBack: () => closeConn() });
+    conn = { id, view };
+    replace(connPanel, view.el);
+    connPanel.hidden = false;
+    tabs.hidden = true;
+    overviewPanel.hidden = true;
+    details.hidden = true;
+    return view.load();
+  }
+  function openConn(id) {
+    ctx.setQuery({ conn: id, key: null, tab: null }, { push: true });
+    showConn(id);
+    window.scrollTo(0, 0);
+  }
+  function closeConn() {
+    ctx.setQuery({ conn: null, key: null }, { push: true });
+    showConn(null);
+    showTab('overview');
+  }
+  ctx.onCleanup(() => conn?.view.destroy());
   function scrollToEl(el) {
     const bar = document.querySelector('.topbar')?.getBoundingClientRect().height || 0;
     const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
@@ -833,8 +868,8 @@ export async function mount(ctx) {
     tab = next;
     if (!tabs) return;
     for (const [v, b] of Object.entries(tabBtns)) { b.setAttribute('aria-selected', String(v === next)); b.tabIndex = v === next ? 0 : -1; }
-    overviewPanel.hidden = next !== 'overview';
-    details.hidden = next !== 'details';
+    overviewPanel.hidden = next !== 'overview' || !!conn;
+    details.hidden = next !== 'details' || !!conn;
   }
   // a tab chosen here: in the address (replace; a row's link pushes, so Back returns to the overview)
   function openTab(next, { push = false, target = null } = {}) {
@@ -847,7 +882,7 @@ export async function mount(ctx) {
     }
   }
   if (admin) {
-    overview = connectionsOverview(ctx, { onLocal: (hash) => openTab(hash === 'si-overview' ? 'overview' : 'details', { push: true, target: hash }) });
+    overview = connectionsOverview(ctx, { onLocal: (hash) => openTab(hash === 'si-overview' ? 'overview' : 'details', { push: true, target: hash }), onOpen: (id) => openConn(id) });
     overviewPanel = h('div', { class: 'si-tabpanel', id: 'si-overview', role: 'tabpanel', 'aria-labelledby': 'si-tab-overview', tabindex: '-1' }, overview.el);
     const tabBtn = (v, label, ic) => h('button', {
       class: 'seg-btn', type: 'button', role: 'tab', id: `si-tab-${v}`, 'aria-controls': `si-${v}`,
@@ -861,7 +896,7 @@ export async function mount(ctx) {
     icon('lock', 'ico--sm'), ' An admin also sees an overview of every connection the server keeps here: is it live, when it last worked, its errors and problems.');
   replace(ctx.view,
     pageHead({ title: ctx.info.title, purpose: ctx.info.purpose, actions: headSlot }),
-    tabs, notAdmin, overviewPanel, details);
+    tabs, notAdmin, overviewPanel, details, connPanel);
   // the tab: a link to a section of Details opens Details; else the address's (Overview by default)
   const hash = decodeURIComponent(location.hash.slice(1) || '');
   const hashEl = hash ? targetOf(hash) : null;
@@ -869,6 +904,7 @@ export async function mount(ctx) {
   if (admin) {
     const fromHash = hashEl ? (overviewPanel.contains(hashEl) ? 'overview' : details.contains(hashEl) ? 'details' : null) : null;
     showTab(fromHash || (ctx.query.tab === 'details' ? 'details' : 'overview'));
+    if (ctx.query.conn && !fromHash) showConn(ctx.query.conn, ctx.query.key || null);
     if (fromHash === 'details' && ctx.query.tab !== 'details') ctx.setQuery({ tab: 'details' });
     if (fromHash === 'details') try { history.replaceState(history.state, '', `${location.pathname}${location.search}#${encodeURIComponent(hash)}`); } catch { /* kept */ }
   }
@@ -877,7 +913,7 @@ export async function mount(ctx) {
   paintHead(); paintBroker(); paintStatus(); paintTopics(); paintValues(); paintHa(); paintEntities();
   eventsPanel.append(...eventsBody());
   paintEvents(); paintNetwork();
-  await Promise.all([valuesTable?.ready, eventsTable?.ready, paintLog(), tesla.load(), teslafi.load(), teslamate.load(), overview?.load()].filter(Boolean));
+  await Promise.all([valuesTable?.ready, eventsTable?.ready, paintLog(), tesla.load(), teslafi.load(), teslamate.load(), overview?.load(), conn?.view.load()].filter(Boolean));
   if (!ctx.alive()) return;
   overview?.start();
   ctx.ready();
@@ -895,7 +931,9 @@ export async function mount(ctx) {
     // back / forward: another tab is shown in place; another preview car builds the page again
     onQuery(query) {
       if (query.car && query.car !== carId) { ctx.reload(); return; }
-      if (admin) showTab(query.tab === 'details' ? 'details' : 'overview');
+      if (!admin) return;
+      showConn(query.conn || null, query.key || null);
+      showTab(query.tab === 'details' ? 'details' : 'overview');
     },
   };
 }

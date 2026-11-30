@@ -366,3 +366,75 @@
 .inv-list .num { font-variant-numeric: tabular-nums; text-align: right; }
 :root[data-phone] .inv-list li { grid-template-columns: minmax(0, 1fr) auto; }
 :root[data-phone] .inv-list li .faint { grid-column: 1; grid-row: 2; }
+
+/* One connection's own view (pages/conn-detail.js, ?conn=<id>): its head, counts, what came in, and for a CAN
+   Bridge the received logs and the "Download a window" tool. */
+.si-conn { display: flex; flex-direction: column; gap: var(--gap); }
+.cd-wrap { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
+.cd-head { display: flex; flex-direction: column; min-width: 0; }
+.cd-back { margin-bottom: round(0.5rem, var(--e)); }
+.cd-headrow { display: flex; align-items: flex-start; justify-content: space-between; gap: round(1rem, var(--e)); min-width: 0; }
+.cd-name { display: flex; flex-direction: column; gap: round(0.25rem, var(--e)); min-width: 0; }
+.cd-title { margin: 0; font-family: var(--font-display); font-size: 1.375rem; font-weight: 500; overflow-wrap: anywhere; --LH: round(calc(1.25 * 1em), 2px); }
+.cd-st { display: inline-flex; align-items: center; gap: round(0.5rem, var(--e)); color: var(--text-2); font-size: max(0.84375rem, var(--fs-floor)); }
+.cd-st .co-light { align-self: center; }
+.cd-word { font-weight: 600; color: var(--text); }
+.cd-contact { color: var(--text-3); font-size: max(0.78125rem, var(--fs-floor)); }
+.cd-settings { flex: none; }
+.cd-body { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
+.cd-body > .panel { margin: 0; }
+.cd-lede { margin: 0 0 round(0.875rem, var(--e)); color: var(--text-2); --LH: round(calc(1.5 * 1em), 2px); }
+.cd-figs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: round(0.75rem, var(--e)) round(1.25rem, var(--e)); }
+.cd-fig { display: flex; flex-direction: column; gap: round(0.25rem, var(--e)); min-width: 0; padding-left: round(0.75rem, var(--e)); border-left: round(0.1875rem, var(--e)) solid var(--line-2); }
+.cd-fig--live { border-left-color: var(--live); }
+.cd-fig--danger { border-left-color: var(--danger); }
+.cd-fig--warm { border-left-color: var(--warm); }
+.cd-fig-k { font-size: max(0.71875rem, var(--fs-floor)); color: var(--text-3); text-transform: uppercase; letter-spacing: 0.06em; font-weight: 600; }
+.cd-fig-v { font-family: var(--font-display); font-size: 1.25rem; font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cd-fig-s { font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); overflow-wrap: anywhere; }
+.cd-pager { display: inline-flex; align-items: center; gap: round(0.5rem, var(--e)); flex-wrap: wrap; justify-content: flex-end; }
+.cd-shown { color: var(--text-3); font-size: max(0.78125rem, var(--fs-floor)); font-variant-numeric: tabular-nums; }
+.cd-side { display: inline-flex; align-items: center; gap: round(0.5rem, var(--e)); flex-wrap: wrap; }
+.cd-sel { height: round(1.75rem, var(--e)); padding-left: round(0.5rem, var(--e)); border-radius: round(0.5rem, var(--e)); font-size: max(0.78125rem, var(--fs-floor)); background-position: calc(100% - round(1.0625rem, var(--e))) round(0.6875rem, var(--e)), calc(100% - round(0.75rem, var(--e))) round(0.6875rem, var(--e)); }
+.cd-key { max-width: round(14rem, var(--e)); }
+.cd-side .seg-btn { height: round(1.5rem, var(--e)); }
+.cd-live { display: inline-flex; align-items: center; gap: round(0.375rem, var(--e)); color: var(--live-ink); font-size: max(0.75rem, var(--fs-floor)); font-weight: 600; }
+.cd-live .dot { width: round(0.5rem, var(--e)); height: round(0.5rem, var(--e)); border-radius: 50%; background: var(--live); }
+.cd-live.is-down { color: var(--text-3); }
+.cd-live.is-down .dot { background: var(--st-unknown); }
+.cd-table .cell-text { display: flex; flex-direction: column; align-items: flex-start; gap: round(0.125rem, var(--e)); min-width: 0; --LH: round(calc(1.3 * 1em), 2px); }
+.cd-table .is-num .cell-text { align-items: flex-end; }
+.cd-table .cell-text .sub { font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); }
+.cd-table td { vertical-align: top; --LH: round(calc(1.3 * 1em), 2px); }
+.cd-table .tag { vertical-align: top; }
+.cd-table .cd-wide { max-width: round(22rem, var(--e)); }
+.cd-table .cd-key-cell { max-width: round(12rem, var(--e)); }
+.cd-mono-sub .sub { font-family: var(--font-mono); }
+.cd-dls { display: inline-flex; gap: round(0.625rem, var(--e)); }
+.cd-dl { color: var(--live-ink); font-size: max(0.78125rem, var(--fs-floor)); white-space: nowrap; }
+.cd-dl:hover { text-decoration: underline; }
+.cd-err { margin: 0; }
+.cd-window .note { margin: 0 0 round(0.75rem, var(--e)); --LH: round(calc(1.5 * 1em), 2px); }
+.cd-w-row { display: flex; flex-wrap: wrap; gap: round(0.75rem, var(--e)) round(1rem, var(--e)); margin-bottom: round(0.875rem, var(--e)); }
+.cd-w-field { display: flex; flex-direction: column; gap: round(0.375rem, var(--e)); min-width: 0; }
+.cd-w-field .select { min-width: round(14rem, var(--e)); }
+.cd-w-acts { display: flex; flex-wrap: wrap; gap: round(0.5rem, var(--e)); margin-bottom: round(0.5rem, var(--e)); }
+.cd-w-acts .btn.is-disabled { opacity: 0.5; pointer-events: none; }
+.cd-w-msg { margin: 0 !important; }
+@container page (max-width: 85.375rem) {
+  .cd-figs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+:root[data-phone] .cd-headrow { flex-direction: column; align-items: stretch; }
+:root[data-phone] .cd-settings { align-self: flex-start; }
+:root[data-phone] .cd-figs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+:root[data-phone] .cd-side { width: 100%; }
+:root[data-phone] .cd-side .cd-sel { flex: 1 1 100%; width: 100%; max-width: none; height: var(--tap); min-width: 0; font-size: 1rem; }
+:root[data-phone] .cd-fig-v { white-space: normal; overflow-wrap: anywhere; font-size: 1.125rem; }
+:root[data-phone] .cd-side .seg { flex: 1 1 100%; }
+:root[data-phone] .cd-side .seg-btn { flex: 1 1 auto; justify-content: center; height: auto; }
+:root[data-phone] .cd-pager { justify-content: flex-start; }
+:root[data-phone] .cd-dl { display: inline-flex; align-items: center; min-height: var(--tap); }
+:root[data-phone] .cd-w-field { flex: 1 1 100%; }
+:root[data-phone] .cd-w-field .select, :root[data-phone] .cd-w-field .input { width: 100%; min-width: 0; }
+:root[data-phone] .cd-w-acts .btn { flex: 1 1 100%; justify-content: center; }
+:root[data-phone] .cd-table .cd-wide, :root[data-phone] .cd-table .cd-key-cell { max-width: none; }

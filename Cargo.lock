@@ -2901,6 +2901,7 @@ dependencies = [
  "import",
  "ingest",
  "kept",
+ "logfmt",
  "model",
  "moving",
  "mqtt",

@@ -437,6 +437,22 @@ impl Shared {
     }
 
     fn finish(&self, key: RoundedPos, reply: Result<Answer, (OnlineError, Duration)>) {
+        // the connections' ring of what went out (`model::feed`, the overview's `geocoding`): the answer's status,
+        // never the position asked about (it says where a car was)
+        let entry = model::feed::Entry::new(now_ms(), "lookup");
+        let entry = match &reply {
+            Ok(_) => entry.status(Some(200)),
+            Err((e, wait)) => {
+                let (status, code) = match e {
+                    OnlineError::Status(s @ (403 | 429)) => (Some(*s), "rate_limited"),
+                    OnlineError::Status(s) => (Some(*s), "server_error"),
+                    OnlineError::Network(_) => (None, "unreachable"),
+                    _ => (Some(200), "bad_answer"),
+                };
+                entry.ok(false).status(status).code(code).message(e.to_string()).field("retry_s", wait.as_secs())
+            }
+        };
+        model::feed::push("geocoding", entry);
         let mut st = lock(&self.state);
         match reply {
             Ok(a) => {

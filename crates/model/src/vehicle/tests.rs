@@ -569,13 +569,13 @@ fn pure_and_offline() {
         ..VehicleInputs::default()
     };
     assert_eq!(vehicle_info(&inputs), vehicle_info(&inputs), "the same inputs give the same answer");
-    // the code path cannot reach the network: the crate depends on serde alone, and its code names no socket,
-    // process, file or clock
+    // the code path cannot reach the network: the crate depends on serde and serde_json alone (plain data), and
+    // this module's code names no socket, process, file or clock
     let manifest = include_str!("../../Cargo.toml");
     let deps = manifest.split("[dependencies]").nth(1).unwrap().split("[dev-dependencies]").next().unwrap();
     let names: Vec<&str> =
         deps.lines().filter_map(|l| l.split('=').next()).map(str::trim).filter(|n| !n.is_empty()).collect();
-    assert_eq!(names, vec!["serde"]);
+    assert_eq!(names, vec!["serde", "serde_json"]);
     for (name, code) in [("mod.rs", include_str!("mod.rs")), ("tables.rs", include_str!("tables.rs"))] {
         for word in ["std::net", "TcpStream", "UdpSocket", "std::process", "std::fs", "SystemTime", "env::var"] {
             assert!(!code.contains(word), "{name} names {word}");
