@@ -1,0 +1,341 @@
+'use strict';
+
+// Sentry Mate Stats, a Stream Deck plugin run by Stream Deck's own Node.js: each key shows one of a car's live values
+// from Sentry Mate (GET /api/v1/deck/now, docs/ui-api.md, "Stream Deck"). The link, the units, the car and how often
+// to ask are shared by every key (global settings); each key picks its stat. One request for all keys, every few
+// seconds while any key is on the deck; a key press asks again at once.
+//
+// Node, not Stream Deck's browser, so it can trust Sentry Mate's own certificate without installing it: the link
+// carries a pin (pin=cert:<SHA-256 of the server's certificate>). Every connection's certificate is checked against
+// the pin before the token is sent; a connection whose certificate is another is closed with nothing sent. Without a
+// pin (a certificate this computer already trusts): Node's usual checks. HTTPS only: plain http is refused before
+// any connection, except to this computer itself (127.0.0.1 or ::1).
+//
+// No packages: Stream Deck's socket is spoken here (a WebSocket client in a few lines), and the requests use
+// node:tls and node:https.
+
+const crypto = require('crypto');
+const http = require('http');
+const https = require('https');
+const net = require('net');
+const tls = require('tls');
+const { DECK_STATS } = require('../stats.js');
+const { DECK_PATH, pinOf, serverAllowed } = require('../link.js');
+
+const LABEL = Object.fromEntries(DECK_STATS);
+const TIMEOUT_MS = 8000;
+const arg = (name) => { const i = process.argv.indexOf(`-${name}`); return i >= 0 ? process.argv[i + 1] : null; };
+
+// ---- Stream Deck's socket (ws://127.0.0.1:<port>): a minimal WebSocket client
+function streamDeckSocket(port, { onOpen, onMessage, onClose }) {
+  const sock = net.connect(Number(port), '127.0.0.1', () => {
+    const key = crypto.randomBytes(16).toString('base64');
+    sock.write(`GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`);
+  });
+  let buf = Buffer.alloc(0);
+  let open = false;
+  let parts = [];
+  const frame = (op, data) => {
+    const body = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8');
+    const mask = crypto.randomBytes(4);
+    let head;
+    if (body.length < 126) head = Buffer.from([0x80 | op, 0x80 | body.length]);
+    else if (body.length < 65536) { head = Buffer.alloc(4); head[0] = 0x80 | op; head[1] = 0x80 | 126; head.writeUInt16BE(body.length, 2); }
+    else { head = Buffer.alloc(10); head[0] = 0x80 | op; head[1] = 0x80 | 127; head.writeBigUInt64BE(BigInt(body.length), 2); }
+    const masked = Buffer.from(body);
+    for (let k = 0; k < masked.length; k++) masked[k] ^= mask[k & 3];
+    sock.write(Buffer.concat([head, mask, masked]));
+  };
+  sock.on('data', (d) => {
+    buf = Buffer.concat([buf, d]);
+    if (!open) {
+      const end = buf.indexOf('\r\n\r\n');
+      if (end < 0) return;
+      if (!/^HTTP\/1\.1 101/.test(buf.subarray(0, end).toString('latin1'))) { sock.destroy(); return; }
+      buf = buf.subarray(end + 4);
+      open = true;
+      onOpen();
+    }
+    for (;;) {
+      if (buf.length < 2) return;
+      let len = buf[1] & 127;
+      let off = 2;
+      if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
+      else if (len === 127) { if (buf.length < 10) return; len = Number(buf.readBigUInt64BE(2)); off = 10; }
+      let mask = null;
+      if (buf[1] & 128) { if (buf.length < off + 4) return; mask = buf.subarray(off, off + 4); off += 4; }
+      if (buf.length < off + len) return;
+      const payload = Buffer.from(buf.subarray(off, off + len));
+      if (mask) for (let k = 0; k < payload.length; k++) payload[k] ^= mask[k & 3];
+      const fin = buf[0] & 128;
+      const op = buf[0] & 15;
+      buf = buf.subarray(off + len);
+      if (op === 8) { sock.end(); return; }
+      if (op === 9) { frame(10, payload); continue; }
+      if (op === 1 || op === 0) {
+        parts.push(payload);
+        if (fin) { const text = Buffer.concat(parts).toString('utf8'); parts = []; try { onMessage(JSON.parse(text)); } catch { /* not ours */ } }
+      }
+    }
+  });
+  sock.on('close', () => onClose());
+  sock.on('error', () => {});
+  return { send: (o) => { if (open) frame(1, JSON.stringify(o)); } };
+}
+
+// ---- the request, with the pin
+const norm = (fp) => String(fp || '').replace(/[^0-9a-f]/gi, '').toLowerCase();
+const fail = (short, message = short) => Object.assign(new Error(message), { short });
+
+/** Whether a certificate (DER bytes) is the pinned one: its SHA-256 is the pin's. */
+function pinMatches(der, pin) {
+  if (!der || !der.length || !pin) return false;
+  const fp = crypto.createHash('sha256').update(der).digest('hex');
+  const want = norm(pin.fp);
+  return want.length === 64 && crypto.timingSafeEqual(Buffer.from(fp), Buffer.from(want));
+}
+
+/** A TLS socket to the server whose certificate is the pinned one; else an error, with nothing sent. */
+function pinnedSocket(u, pin) {
+  return new Promise((resolve, reject) => {
+    const host = u.hostname.replace(/^\[|\]$/g, '');
+    // (not checked by Node's list of authorities: the pin is the check, before a byte of the request goes out)
+    const s = tls.connect({ host, port: Number(u.port) || 443, servername: net.isIP(host) ? undefined : host, rejectUnauthorized: false, ALPNProtocols: ['http/1.1'] });
+    s.setTimeout(TIMEOUT_MS, () => s.destroy(new Error('timeout')));
+    s.once('secureConnect', () => {
+      const raw = s.getPeerCertificate()?.raw;
+      if (!pinMatches(raw, pin)) { s.destroy(); reject(fail('cert changed', 'not the pinned certificate')); return; }
+      resolve(s);
+    });
+    s.once('error', reject);
+  });
+}
+
+/** GET over an already open (and checked) connection: { status, body }. Written by hand: Node's clients would check
+ * the certificate again by the computer's own list, and refuse the server's own. */
+function getOver(u, path, socket, headers) {
+  return new Promise((resolve, reject) => {
+    let buf = Buffer.alloc(0);
+    const done = () => {
+      const end = buf.indexOf('\r\n\r\n');
+      if (end < 0) { reject(new Error('no answer')); return; }
+      const head = buf.subarray(0, end).toString('latin1');
+      const status = Number((/^HTTP\/1\.[01] (\d{3})/.exec(head) || [])[1]);
+      let body = buf.subarray(end + 4);
+      if (/\r\ntransfer-encoding:\s*chunked/i.test(head)) {
+        const parts = [];
+        let i = 0;
+        for (;;) {
+          const nl = body.indexOf('\r\n', i);
+          if (nl < 0) break;
+          const n = parseInt(body.subarray(i, nl).toString('latin1'), 16);
+          if (!n) break;
+          parts.push(body.subarray(nl + 2, nl + 2 + n));
+          i = nl + 2 + n + 2;
+        }
+        body = Buffer.concat(parts);
+      }
+      resolve({ status, body: body.toString('utf8') });
+    };
+    socket.setTimeout(TIMEOUT_MS, () => socket.destroy(new Error('timeout')));
+    socket.on('data', (d) => { buf = Buffer.concat([buf, d]); if (buf.length > 2_000_000) socket.destroy(new Error('too big')); });
+    socket.on('end', done);
+    socket.on('error', reject);
+    const extra = Object.entries(headers).map(([k, v]) => `${k}: ${v}\r\n`).join('');
+    socket.write(`GET ${path} HTTP/1.1\r\nHost: ${u.host}\r\nAccept: application/json\r\nConnection: close\r\n${extra}\r\n`);
+  });
+}
+
+/** GET with Node's own checks (a certificate this computer trusts; http to this computer only). */
+function getPlain(u, path, headers) {
+  return new Promise((resolve, reject) => {
+    const lib = u.protocol === 'http:' ? http : https;
+    const req = lib.request(new URL(path, u.origin), { method: 'GET', headers: { Accept: 'application/json', ...headers } }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body }));
+    });
+    req.setTimeout(TIMEOUT_MS, () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+/** The short reason a key shows for an answer that is not the values. */
+function answerError(status, body) {
+  let code = null;
+  try { code = JSON.parse(body)?.error?.code || null; } catch { /* not JSON */ }
+  if (status === 401) return 'link token?';
+  if (status === 404 && code === 'no_link') return 'link off?';
+  if (status === 404 && code === 'no_such_car') return 'car?';
+  if (status === 429) return 'busy';
+  if (status === 403 && code === 'https_only') return 'https only';
+  if (status === 503) return 'not ready';
+  return `HTTP ${status}`;
+}
+
+/** The request's path and query: the car and units, never the token (it goes in a header). */
+function nowPath(u, cfg) {
+  const q = new URLSearchParams();
+  if (cfg.units === 'km' || cfg.units === 'mi') q.set('units', cfg.units);
+  if (cfg.car) q.set('car', String(cfg.car).trim());
+  const qs = q.toString();
+  return `${u.pathname.replace(/\/+$/, '')}${DECK_PATH}${qs ? `?${qs}` : ''}`;
+}
+
+/** GET the link's JSON: { data } or { error: a short reason for the key }. */
+async function fetchNow(cfg) {
+  let u;
+  try { u = new URL(String(cfg.server || '').trim()); } catch { return { error: 'bad link' }; }
+  // before any connection: the token never goes over plain http, except to this computer
+  if (!serverAllowed(u.href)) return { error: 'https only' };
+  const pinText = String(cfg.pin || '').trim();
+  const pin = pinText ? pinOf(pinText) : null;
+  if (pinText && !pin) return { error: 'bad link' };
+  const path = nowPath(u, cfg);
+  const headers = { Authorization: `Bearer ${cfg.token}` };
+  try {
+    const r = u.protocol === 'https:' && pin ? await getOver(u, path, await pinnedSocket(u, pin), headers) : await getPlain(u, path, headers);
+    if (r.status !== 200) return { error: answerError(r.status, r.body) };
+    return { data: JSON.parse(r.body) };
+  } catch (err) {
+    return { error: err.short || (/certificate|self[- ]signed|CERT|VERIFY|SIGNATURE/i.test(String(err.code || err.message)) ? 'cert?' : 'can\'t reach') };
+  }
+}
+
+// ---- the keys
+const esc = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+/** How old the values are, for the key's foot. */
+function age(sec) {
+  if (sec == null) return '';
+  if (sec < 90) return 'now';
+  if (sec < 5400) return `${Math.round(sec / 60)} min ago`;
+  if (sec < 172800) return `${Math.round(sec / 3600)} h ago`;
+  return `${Math.round(sec / 86400)} d ago`;
+}
+
+// the Instrument pack's colours
+const INK = { bg: '#070B15', bg2: '#0B1120', line: '#1B2740', live: '#3FE0D0', text: '#E8EEF7', text2: '#A7B4C8', text3: '#8592A9', warm: '#F5B54A', danger: '#FF7A85' };
+const STATE_INK = { Driving: '#3FE0D0', Charging: '#F5B54A', Parked: '#7FA8FF', Asleep: '#8C90F0' };
+
+/** The big value and the small unit of a stat: { value, unit } ('—' without a value). */
+function parts(s) {
+  if (!s || s.value == null) return { value: '—', unit: '' };
+  const text = String(s.text ?? s.value);
+  const unit = String(s.unit || '');
+  if (unit && unit !== '%' && text.endsWith(` ${unit}`)) return { value: text.slice(0, text.length - unit.length - 1), unit };
+  return { value: text, unit: '' };
+}
+
+/** The key's picture: the stat's name, its value big, its unit and age small. */
+function picture({ title, value, unit, foot, dim, warn, error, ink }) {
+  const v = String(value);
+  const size = v.length <= 3 ? 54 : v.length <= 5 ? 42 : v.length <= 7 ? 32 : v.length <= 9 ? 26 : 21;
+  const color = error ? INK.danger : warn ? INK.warm : dim ? INK.text3 : ink || INK.text;
+  const font = 'Inter, Segoe UI, Helvetica, Arial, sans-serif';
+  const tsize = title.length > 13 ? 14 : title.length > 10 ? 16 : 18;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
+    <defs><linearGradient id="b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${INK.bg2}"/><stop offset="1" stop-color="${INK.bg}"/></linearGradient></defs>
+    <rect width="144" height="144" rx="20" fill="url(#b)"/>
+    <rect x="2.5" y="2.5" width="139" height="139" rx="18" fill="none" stroke="${error ? INK.danger : warn ? INK.warm : dim ? INK.line : INK.live}" stroke-opacity="${dim ? 1 : 0.45}" stroke-width="2"/>
+    <text x="72" y="31" text-anchor="middle" font-family="${font}" font-weight="600" font-size="${tsize}" fill="${dim ? INK.text3 : INK.live}">${esc(title)}</text>
+    <text x="72" y="${unit ? 86 : 91}" text-anchor="middle" font-family="${font}" font-weight="600" font-size="${size}" fill="${color}">${esc(v)}</text>
+    ${unit ? `<text x="72" y="111" text-anchor="middle" font-family="${font}" font-size="17" fill="${INK.text2}">${esc(unit)}</text>` : ''}
+    <text x="72" y="133" text-anchor="middle" font-family="${font}" font-size="13" fill="${error ? INK.danger : INK.text3}">${esc(foot)}</text>
+  </svg>`;
+  return `data:image/svg+xml;charset=utf8,${encodeURIComponent(svg)}`;
+}
+
+/** What a key draws, as words: { title, value, unit, foot, dim, warn, error, ink } (its picture: picture()). */
+function keyFace(cfg, stat, last) {
+  const title = LABEL[stat] || stat;
+  if (!cfg.server || !cfg.token) return { title, value: 'Set up', unit: '', foot: 'open this key', warn: true };
+  if (!serverAllowed(cfg.server)) return { title, value: '!', unit: '', foot: 'https only', error: true };
+  if (!last) return { title, value: '…', unit: '', foot: '', dim: true };
+  if (last.error) return { title, value: '!', unit: '', foot: last.error, error: true };
+  const d = last.data || {};
+  const s = d.stats?.[stat];
+  if (!s || s.value == null) return { title, value: '—', unit: '', foot: d.at_ms ? 'no value' : 'no data yet', dim: true };
+  const p = parts(s);
+  return { title, value: p.value, unit: p.unit, foot: age(d.age_s), dim: !!d.stale, ink: stat === 'state' ? STATE_INK[p.value] : null };
+}
+
+function createPlugin({ send, fetch = fetchNow, setTimer = setInterval, clearTimer = clearInterval }) {
+  const DEFAULTS = { server: '', token: '', pin: '', units: '', car: '', every: 5 };
+  let cfg = { ...DEFAULTS };
+  const keys = new Map(); // context -> { stat }
+  let last = null; // { data } | { error }
+  let timer = null;
+  let asking = null;
+  let gen = 0; // the settings' version: an answer to older ones is not shown, and asked again
+
+  function draw(context) {
+    const k = keys.get(context);
+    if (!k) return;
+    send({ event: 'setImage', context, payload: { image: picture(keyFace(cfg, k.stat || 'battery', last)), target: 0 } });
+  }
+  const drawAll = () => { for (const c of keys.keys()) draw(c); };
+  function ask() {
+    if (asking || !cfg.server || !cfg.token || !keys.size) return asking;
+    const mine = gen;
+    asking = Promise.resolve().then(() => fetch(cfg)).catch(() => ({ error: 'can\'t reach' })).then((r) => {
+      asking = null;
+      if (mine !== gen) return ask(); // the link changed meanwhile: ask with the new one
+      last = r;
+      drawAll();
+      return undefined;
+    });
+    return asking;
+  }
+  function schedule() {
+    if (timer) clearTimer(timer);
+    timer = null;
+    if (!keys.size) return;
+    timer = setTimer(ask, Math.max(2, Math.min(300, Number(cfg.every) || 5)) * 1000);
+    ask();
+  }
+  function onMessage(m) {
+    const { event, context, payload } = m || {};
+    if (event === 'didReceiveGlobalSettings') {
+      // (the whole settings each time: what is left out is not kept from before, a pin least of all)
+      cfg = { ...DEFAULTS, ...(payload?.settings || {}) };
+      gen++;
+      last = null;
+      drawAll();
+      schedule();
+    } else if (event === 'willAppear') {
+      keys.set(context, { stat: payload?.settings?.stat || 'battery' });
+      draw(context);
+      if (keys.size === 1) schedule(); else ask();
+    } else if (event === 'willDisappear') {
+      keys.delete(context);
+      if (!keys.size) schedule();
+    } else if (event === 'didReceiveSettings') {
+      keys.set(context, { stat: payload?.settings?.stat || 'battery' });
+      draw(context);
+    } else if (event === 'keyDown') {
+      ask();
+    }
+  }
+  return { onMessage, ask, stop: () => { if (timer) clearTimer(timer); } };
+}
+
+if (require.main === module) {
+  const port = arg('port');
+  const uuid = arg('pluginUUID');
+  const registerEvent = arg('registerEvent');
+  let plugin = null;
+  const sd = streamDeckSocket(port, {
+    onOpen: () => {
+      sd.send({ event: registerEvent, uuid });
+      sd.send({ event: 'getGlobalSettings', context: uuid });
+    },
+    onMessage: (m) => plugin.onMessage(m),
+    onClose: () => process.exit(0)
+  });
+  plugin = createPlugin({ send: sd.send });
+}
+
+module.exports = { createPlugin, fetchNow, nowPath, answerError, pinMatches, parts, keyFace, picture, age, streamDeckSocket };
