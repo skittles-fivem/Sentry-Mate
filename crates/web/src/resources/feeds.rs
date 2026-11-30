@@ -30,7 +30,8 @@ pub fn routes() -> Router<AppState> {
     Router::new().route("/api/v1/integrations/connections/{connection}/feed", get(feed))
 }
 
-/// The overview's kind of a connection id that keeps a ring, `None` for one that keeps none.
+/// The overview's kind of a connection id that keeps a ring, `None` for one that keeps none. A new input that
+/// pushes into [`model::feed`] adds its id here (and its columns to the UI's `COLUMNS`, pages/conn-detail.js).
 pub fn kind_of(id: &str) -> Option<&'static str> {
     let account = |p: &str| id.strip_prefix(p).is_some_and(|a| !a.is_empty() && a.len() <= 64);
     match id {

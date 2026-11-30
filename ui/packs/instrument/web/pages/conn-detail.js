@@ -49,7 +49,9 @@ export function connKind(id) {
   if (s.startsWith('teslafi:')) return { kind: 'teslafi', car: null };
   return { kind: s, car: null };
 }
-const HAS_FEED = new Set(['tesla', 'teslafi', 'teslamate_mqtt', 'mqtt', 'tiles', 'geocoding']);
+// Connections without a ring of what came in (the server answers 404 no_feed for them); any other kind has one, and
+// its columns are COLUMNS[kind] (COLUMNS.other when it has none of its own): a new input only adds its columns there
+const NO_FEED = new Set(['teslamate_db', 'release_check']);
 
 /* ---------------------------------------------------------------------- a list held in the page */
 
@@ -174,6 +176,13 @@ const COLUMNS = {
     { key: 'z', label: 'Zoom', num: true, render: (i) => cell(i.fields.z != null ? String(i.fields.z) : DASH), csv: (i) => i.fields.z },
     resultCol,
   ],
+  // any other connection with a ring (a new input): its kind and its values in one line
+  other: [
+    timeCol,
+    { key: 'kind', label: 'What', render: (i) => cell(kindWord(i.kind), i.car ? `Car ${i.car}` : null), csv: (i) => i.kind },
+    { key: 'fields', label: 'Values', cls: 'cd-wide', render: (i) => cell(Object.entries(i.fields || {}).map(([k, v]) => `${words(k)}: ${Array.isArray(v) ? v.join(', ') : v}`).join(' · ') || DASH, i.location_hidden ? 'Position hidden' : null), csv: (i) => JSON.stringify(i.fields || {}) },
+    resultCol,
+  ],
   geocoding: [
     timeCol,
     { key: 'kind', label: 'What', render: (i) => cell(kindWord(i.kind), i.fields.retry_s != null ? `Next try in ${n0(i.fields.retry_s)} s` : null), csv: (i) => i.kind },
@@ -226,11 +235,11 @@ function feedView(ctx, id, kind, signal) {
   const newBtn = h('button', { class: 'btn btn--sm btn--primary cd-new', type: 'button', hidden: true, onclick: () => putIn() });
   const liveDot = h('span', { class: 'cd-live', title: '' }, h('span', { class: 'dot', 'aria-hidden': 'true' }), h('span', { class: 'cd-live-w' }, 'Live'));
   const side = h('span', { class: 'cd-side' }, kindSel, h('span', { class: 'seg' }, errBtn, pauseBtn), newBtn, liveDot);
-  const csv = csvButton({ label: 'Download CSV', onClick: () => downloadCsv(csvFilename('sentry-mate', id, 'feed'), buf.rows(), COLUMNS[kind].filter((c) => c.csv !== false).map((c) => ({ label: c.label, value: c.csv || ((r) => r[c.key]) }))) });
+  const csv = csvButton({ label: 'Download CSV', onClick: () => downloadCsv(csvFilename('sentry-mate', id, 'feed'), buf.rows(), (COLUMNS[kind] || COLUMNS.other).filter((c) => c.csv !== false).map((c) => ({ label: c.label, value: c.csv || ((r) => r[c.key]) }))) });
   side.append(csv);
   const filters = () => ({ ...(kindSel.value ? { kind: kindSel.value } : {}), ...(errBtn.getAttribute('aria-pressed') === 'true' ? { errors: 'true' } : {}) });
   const table = windowTable(ctx, {
-    title: `What came in`, icon: 'pulse', cls: 'cd-table', columns: COLUMNS[kind] || COLUMNS.tiles, limit: 100, side,
+    title: `What came in`, icon: 'pulse', cls: 'cd-table', columns: COLUMNS[kind] || COLUMNS.other, limit: 100, side,
     search: { label: `Search the ${unitOf(kind, 2)}`, placeholder: SEARCH[kind] || 'Search' },
     boxLabel: `The newest ${unitOf(kind, 2)}`,
     load: async (p) => {
@@ -505,7 +514,7 @@ export function connectionView(ctx, id, { key = null, onBack }) {
   const hd = head(ctx, id, onBack);
   let body = null;
   if (kind === 'smo') body = logsView(ctx, car, { key }, signal);
-  else if (HAS_FEED.has(kind)) body = feedView(ctx, id, kind, signal);
+  else if (!NO_FEED.has(kind)) body = feedView(ctx, id, kind, signal);
   const none = body ? null : h('div', { class: 'cd-body' }, panel({ title: 'What came in', icon: 'pulse' },
     emptyState({ title: 'Nothing kept to show', text: kind === 'teslamate_db' ? 'The local TeslaMate database is read now and then to catch up; its reads are counted in the Overview, not listed one by one.' : 'This connection keeps no list of what came in; its counts are in the Overview.' })));
   const el = h('div', { class: 'cd-wrap', dataset: { kind } }, hd.el, body?.el || none);
