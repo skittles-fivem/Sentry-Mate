@@ -170,7 +170,7 @@ pub enum FullStatus {
 }
 
 /// A step of a car's switch to its new history ([`FullRecord::switch_step`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SwitchStep {
     /// Waiting for the car's lock (held by a job or the car's live work: [`FullRecord::switch_waiting_for`]).
@@ -484,6 +484,35 @@ pub(crate) struct Full {
     switch_noted_ms: u64,
 }
 
+/// The record moves on to the next car (the counts go on adding up over the cars).
+fn next_car(r: &mut FullRecord) {
+    r.index += 1;
+    r.phase = Phase::Queued;
+    r.car_started_ms = now_ms();
+    r.phase_started_ms = now_ms();
+    r.bytes_copied = 0;
+    r.car_base_logs = r.logs_done;
+    r.car_base_bytes = r.bytes_done;
+    r.car_base_failed = r.logs_failed;
+    r.switch_redo = false;
+    r.switch_step = None;
+    r.switch_waiting_for = None;
+    r.switch_bytes = 0;
+    r.switch_attempts = 0;
+    r.retry_at_ms = None;
+}
+
+/// How far the switch under way got, as its folders and shadow tell ([`Engine::full_switch_state`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwitchState {
+    /// Not started, or before the car's folder was swapped: the history in use is as it was.
+    Untouched,
+    /// The car's folder may be swapped and its records not switched yet.
+    Unfinished,
+    /// The shadow is gone: the switch is done, only what follows it is left.
+    Switched,
+}
+
 /// What a worker's run of [`Engine::full_run`] came to.
 enum Outcome {
     Ok,
@@ -720,6 +749,10 @@ impl Engine {
         if let Some(mut r) = self.full_get()?
             && r.running()
         {
+            // one stopping is not joined: the ask would end with it (asked again once it has ended)
+            if r.cancel {
+                return Err(StartError::Running(Box::new(r)));
+            }
             // the cars this run did not do yet (one it did already is made with this server's decoding)
             let done: Vec<CarId> = r.cars[..r.index.min(r.cars.len())].to_vec();
             for c in cars {
@@ -735,8 +768,9 @@ impl Engine {
                 if r.by.is_none() {
                     r.by = by;
                 }
-                // an admin's ask: it goes on now
+                // an admin's ask: it goes on now (a switch waiting to be tried again too)
                 r.hold = None;
+                r.retry_at_ms = None;
             }
             self.full_put(&r)?;
             if !r.held(now_ms()) {
@@ -830,8 +864,10 @@ impl Engine {
         self.full_rebuild_status()
     }
 
-    /// Starts the worker of a full rebuild whose wait ended (called now and then: the web side's watch).
+    /// Starts the worker of a full rebuild whose wait ended (called now and then: the web side's watch). Also logs
+    /// the work that has run long ([`Engine::log_long_work`]).
     pub fn full_rebuild_tick(&self) {
+        self.log_long_work();
         let now = now_ms();
         let due = {
             let _one = lock(&self.inner.full_start);
@@ -911,11 +947,13 @@ impl Engine {
             (f.job.clone(), f.worker)
         };
         let worker = worker && self.full_worker_running();
-        if !worker && r.phase == Phase::Switching {
+        // a switch with no worker that never touched the car is no switch to finish: it ends here as any other
+        let finish = !worker && r.phase == Phase::Switching && self.full_switch_state() != SwitchState::Untouched;
+        if finish {
             // (a switch waiting to be tried again is tried now, to be finished before the run ends)
             r.retry_at_ms = None;
         }
-        if !worker && r.phase != Phase::Switching {
+        if !worker && !finish {
             // no worker on it (stopped, or the engine not started): it ends here; the history in use was never
             // touched (a switch under way is finished first, by a worker: below)
             r.status = FullStatus::Cancelled;
@@ -927,7 +965,7 @@ impl Engine {
         if let Some(j) = job {
             j.cancel_now();
         }
-        if !worker && r.phase == Phase::Switching {
+        if finish {
             // a switch with no worker on it (gone, or waiting to be tried again): finished first, then the run ends
             // cancelled; never a car half switched
             drop(_one);
@@ -978,6 +1016,33 @@ impl Engine {
     #[doc(hidden)]
     pub fn full_rebuild_switch_test(&self, test: Option<(SwitchStep, SwitchTest)>) {
         *lock(&self.inner.full_switch_test) = test;
+    }
+
+    /// Whether a full rebuild under way will make `car` again (the car under way, before its switch's records, or
+    /// one after it).
+    pub(crate) fn full_will_make(&self, car: CarId) -> bool {
+        let Ok(Some(r)) = self.full_get() else { return false };
+        if !r.running() || r.cancel {
+            return false;
+        }
+        let from = if r.phase == Phase::Switching && r.switch_step.is_some_and(|s| s >= SwitchStep::Records) {
+            r.index + 1
+        } else {
+            r.index
+        };
+        r.cars.get(from.min(r.cars.len())..).is_some_and(|left| left.contains(&car))
+    }
+
+    /// Notes a rebuild of the car's positions as a GPS layout change does (tests).
+    #[doc(hidden)]
+    pub fn note_positions_redo_for_tests(&self, car: CarId) -> Result<()> {
+        self.note_redo(car, records::Redo::Positions)
+    }
+
+    /// Whether a rebuild of the car's positions is noted (tests).
+    #[doc(hidden)]
+    pub fn positions_redo_noted(&self, car: CarId) -> Result<bool> {
+        Ok(records::redo(&self.inner.db, car, records::Redo::Positions)?.is_some())
     }
 
     /// Whether a worker of the full rebuild runs now (tests).
@@ -1139,10 +1204,10 @@ impl Engine {
                 }
                 // what a stop in the switch comes to, worked out before the start lock (it opens the shadow): one
                 // that may have touched the car's folder is never ended as if the old history were kept
-                let switch_touched = match &res {
-                    Outcome::Err(err) if left_for_restart(err) => false,
-                    Outcome::Ok => false,
-                    _ => e.full_switch_touched(),
+                let switch = match &res {
+                    Outcome::Err(err) if left_for_restart(err) => SwitchState::Untouched,
+                    Outcome::Ok => SwitchState::Untouched,
+                    _ => e.full_switch_state(),
                 };
                 // Under the lock an ask starts under: the failure noted and the shadow removed, then either this
                 // worker goes (the next ask finds none and starts one) or it takes the run an ask began just now,
@@ -1157,14 +1222,14 @@ impl Engine {
                         Outcome::Panicked(why) => {
                             tracing::error!("full rebuild: {why}");
                             if e.full_get().ok().flatten().is_some_and(|r| r.running() && r.phase == Phase::Switching) {
-                                e.full_retry_later(&why, switch_touched);
+                                e.full_retry_later(&why, switch);
                             } else {
                                 e.full_failed(&why, false);
                             }
                             false
                         }
-                        Outcome::Err(err) if switch_touched => {
-                            e.full_retry_later(&err.to_string(), true);
+                        Outcome::Err(err) if switch != SwitchState::Untouched => {
+                            e.full_retry_later(&err.to_string(), switch);
                             false
                         }
                         Outcome::Err(err) => {
@@ -1190,27 +1255,28 @@ impl Engine {
 
     /// Whether the switch under way may have touched the car's folder: a switch's note is pending, the shadow is
     /// gone, or its car's folder was moved into place. A stop then is never a failure that kept the old history.
-    fn full_switch_touched(&self) -> bool {
-        let Ok(Some(r)) = self.full_get() else { return false };
-        let Some(car) = r.car() else { return false };
+    fn full_switch_state(&self) -> SwitchState {
+        let Ok(Some(r)) = self.full_get() else { return SwitchState::Untouched };
+        let Some(car) = r.car() else { return SwitchState::Untouched };
         if !r.running() || r.phase != Phase::Switching {
-            return false;
+            return SwitchState::Untouched;
         }
         if self.inner.db.adopt_pending().unwrap_or(true) {
-            return true;
+            return SwitchState::Unfinished;
         }
         match self.inner.db.open_shadow(SHADOW) {
-            Ok(Some(s)) => !s.car_folder_exists(car),
-            Ok(None) => true,
+            Ok(Some(s)) if s.car_folder_exists(car) => SwitchState::Untouched,
+            Ok(Some(_)) => SwitchState::Unfinished,
+            Ok(None) => SwitchState::Switched,
             // (can't be told: taken as touched, so it is tried again rather than said kept)
-            Err(_) => true,
+            Err(_) => SwitchState::Unfinished,
         }
     }
 
     /// The switch stopped (a panic of its worker, or an error once the car's folder may be switched; the start lock
     /// held): tried again after a wait that doubles each time, from the next look ([`Engine::full_rebuild_tick`]);
     /// failed after [`SWITCH_ATTEMPTS`].
-    fn full_retry_later(&self, why: &str, touched: bool) {
+    fn full_retry_later(&self, why: &str, state: SwitchState) {
         let Ok(Some(mut r)) = self.full_get() else {
             tracing::error!("full rebuild: its record could not be read after: {why}");
             return;
@@ -1220,11 +1286,25 @@ impl Engine {
         }
         r.switch_attempts = r.switch_attempts.saturating_add(1);
         let car = r.car();
+        if r.switch_attempts >= SWITCH_ATTEMPTS && state == SwitchState::Switched {
+            // the car is on its new history: only what follows its switch failed. The run goes on with the next
+            // car (the car's logs are compared again at the next start, its pages work out the rest as read)
+            r.error(car, None, format!("What follows the car's switch could not be asked for: {why}"));
+            next_car(&mut r);
+            if let Err(err) = self.full_put(&r) {
+                tracing::error!("full rebuild: its record could not be written: {err}");
+                lock(&self.inner.full).put_failed_until = now_ms().saturating_add(60_000);
+            }
+            return;
+        }
         if r.switch_attempts >= SWITCH_ATTEMPTS {
             if let Err(err) = self.full_put(&r) {
                 tracing::error!("full rebuild: its record could not be written: {err}");
             }
-            self.full_failed(&format!("the switch stopped {} times, the last: {why}", r.switch_attempts), touched);
+            self.full_failed(
+                &format!("the switch stopped {} times, the last: {why}", r.switch_attempts),
+                state == SwitchState::Unfinished,
+            );
             return;
         }
         let base = self.inner.full_retry_base_ms.load(Ordering::SeqCst);
@@ -1353,6 +1433,7 @@ impl Engine {
         let r = self.full_edit(|r| {
             r.phase_started_ms = now_ms();
             r.last_progress_ms = now_ms();
+            r.switch_waiting_for = None;
             r.base_logs = r.logs_done;
             r.base_bytes = r.bytes_done;
             // (a restart in the days works out all the car's days again: counted from where the car's began)
@@ -1394,6 +1475,7 @@ impl Engine {
             // once it is done): a car is never left half switched
             if r.phase == Phase::Switching
                 && let Some(car) = r.car()
+                && (!(r.cancel || r.held(now_ms())) || self.full_switch_state() != SwitchState::Untouched)
             {
                 if self.full_car(car, &r)? {
                     self.full_next()?;
@@ -1428,22 +1510,7 @@ impl Engine {
 
     fn full_next(&self) -> Result<()> {
         // (the counts go on adding up over the cars)
-        self.full_edit(|r| {
-            r.index += 1;
-            r.phase = Phase::Queued;
-            r.car_started_ms = now_ms();
-            r.phase_started_ms = now_ms();
-            r.bytes_copied = 0;
-            r.car_base_logs = r.logs_done;
-            r.car_base_bytes = r.bytes_done;
-            r.car_base_failed = r.logs_failed;
-            r.switch_redo = false;
-            r.switch_step = None;
-            r.switch_waiting_for = None;
-            r.switch_bytes = 0;
-            r.switch_attempts = 0;
-            r.retry_at_ms = None;
-        })?;
+        self.full_edit(next_car)?;
         Ok(())
     }
 
@@ -1468,14 +1535,15 @@ impl Engine {
             }
             _ => {
                 self.full_phase(Phase::Copying)?;
-                self.full_seed(car)?
+                // (a cancel or a pause while it waited for the car: stopped)
+                let Some(db) = self.full_seed(car)? else { return Ok(false) };
+                db
             }
         };
         let se = self.shadow_of(shadow)?;
         let r = self.full_get()?.unwrap_or_else(|| r.clone());
         if r.phase == Phase::Switching {
-            self.full_switch(car, &se)?;
-            return Ok(true);
+            return self.full_switch(car, &se);
         }
         if r.phase != Phase::Days {
             self.full_phase(Phase::Decoding)?;
@@ -1524,8 +1592,7 @@ impl Engine {
         }
         self.full_runtime_there()?;
         self.full_phase(Phase::Switching)?;
-        self.full_switch(car, &se)?;
-        Ok(true)
+        self.full_switch(car, &se)
     }
 
     /// Whether a full rebuild's logs (`job`, the first of them starting at `first`, `skipped` done before a restart)
@@ -1623,14 +1690,14 @@ impl Engine {
 
     /// Starts the car's shadow: its folder copied (without SMO's series), its kept keys copied in, then what was
     /// worked out from CAN logs cleared there.
-    fn full_seed(&self, car: CarId) -> Result<Db> {
+    fn full_seed(&self, car: CarId) -> Result<Option<Db>> {
         let db = &self.inner.db;
         // a drives table that does not read is mended first (what it held that nothing else keeps, as far as it
         // reads, and what the imports' kept uploads give back): the shadow is copied from the mended one, and the
         // purposes are put back on their drives once the new history is in ([`Engine::finish_repair`])
         {
             let l = self.car_lock(car);
-            let _held = lock(&l);
+            let Some(_held) = self.full_car_lock(car, &l, None)? else { return Ok(None) };
             if matches!(db.count::<model::Drive>(car), Err(ref e) if crate::repair::is_drives_damage(car, e)) {
                 self.repair_drives_locked(car)?;
             }
@@ -1668,7 +1735,7 @@ impl Engine {
             r.bytes_total = r.car_base_bytes;
             r.logs_failed = r.car_base_failed;
         })?;
-        Ok(shadow)
+        Ok(Some(shadow))
     }
 
     /// The pack's readings of every record day, worked out in the shadow (kept with it, switched in with it).
@@ -1760,10 +1827,19 @@ impl Engine {
         }
     }
 
-    /// The car's lock taken for the switch: counted as live work waiting while it waits (a long job of the car steps
-    /// aside between its steps: [`Engine::let_live_in`]), with what it waits for noted every [`NOTE_EVERY_MS`].
-    fn full_switch_lock<'a>(&self, car: CarId, l: &'a std::sync::Mutex<()>) -> Result<std::sync::MutexGuard<'a, ()>> {
-        let mut last = 0u64;
+    /// The car's lock taken for the copy (`step` none) or the switch: counted as live work waiting while it waits (a
+    /// long job of the car steps aside between its steps: [`Engine::let_live_in`]), with what it waits for noted
+    /// every [`NOTE_EVERY_MS`] ([`FullRecord::switch_waiting_for`]).
+    fn full_car_lock<'a>(
+        &self,
+        car: CarId,
+        l: &'a std::sync::Mutex<()>,
+        step: Option<SwitchStep>,
+    ) -> Result<Option<std::sync::MutexGuard<'a, ()>>> {
+        // (a wait of a moment is not noted: the first note after 200 ms, then every NOTE_EVERY_MS)
+        let began = now_ms();
+        let mut last = began.saturating_sub(NOTE_EVERY_MS).saturating_add(200);
+        let mut noted = false;
         let mut stop = None;
         let held = self.lock_live_with(car, l, || {
             let now = now_ms();
@@ -1775,34 +1851,55 @@ impl Engine {
                 stop = Some(err);
                 return false;
             }
+            // a cancel or a pause while it waits (the car not touched yet): it waits no longer
+            if self.full_cancelled() {
+                return false;
+            }
             let who = self.car_lock_holder(car);
+            tracing::info!("full rebuild: waiting {} s for car {car}, held by {who}", now.saturating_sub(began) / 1000);
+            noted = true;
             if let Err(err) = self.full_edit(|r| {
-                r.switch_step = Some(SwitchStep::WaitingForLock);
+                if step.is_some() {
+                    r.switch_step = step;
+                }
                 r.switch_waiting_for = Some(who);
-                r.last_progress_ms = now;
             }) {
-                tracing::warn!("full rebuild: the switch's wait could not be written: {err}");
+                tracing::warn!("full rebuild: its wait for the car could not be written: {err}");
             }
             true
         });
-        match (held, stop) {
-            (Some(g), _) => Ok(g),
-            (None, Some(err)) => Err(err),
-            (None, None) => Err(crate::Error::Other(STOPPING.into())),
+        let g = match (held, stop) {
+            (Some(g), _) => g,
+            (None, Some(err)) => return Err(err),
+            // (asked to stop while it waited)
+            (None, None) => {
+                if noted {
+                    self.full_edit(|r| r.switch_waiting_for = None)?;
+                }
+                return Ok(None);
+            }
+        };
+        if noted {
+            // (the record's lock after the car's: the lock order kept)
+            self.full_edit(|r| {
+                r.switch_waiting_for = None;
+                r.last_progress_ms = now_ms();
+            })?;
         }
+        Ok(Some(g))
     }
 
     /// Switches the car to its shadow's history, under the car's lock. Each step is noted as it starts
     /// ([`FullRecord::switch_step`]). Lock order: the car's lock, then the record's (`full_start`), never the other
     /// way round (nothing takes a car's lock under the record's).
-    fn full_switch(&self, car: CarId, se: &Engine) -> Result<()> {
+    fn full_switch(&self, car: CarId, se: &Engine) -> Result<bool> {
         let db = &self.inner.db;
         let sdb = &se.inner.db;
         let seed = self.full_get()?.map(|r| r.seed).unwrap_or_default();
         let (redo, positions) = {
             self.full_switch_step(SwitchStep::WaitingForLock)?;
             let l = self.car_lock(car);
-            let _held = self.full_switch_lock(car, &l)?;
+            let Some(_held) = self.full_car_lock(car, &l, Some(SwitchStep::WaitingForLock))? else { return Ok(false) };
             // the positions' rebuild noted on the history in use, before the switch takes the note away with the rest
             // of the old history's
             let noted = records::redo(db, car, records::Redo::Positions)?;
@@ -1868,7 +1965,10 @@ impl Engine {
             // a change of it was still noted (its own rebuild let go or still settling: the Now may keep a position
             // of the old layout). Noted at a later generation than any the history in use had, so a job that began
             // with an older one does not take this note away when it ends.
-            let positions = noted.is_some() || self.gps_layout(car)? != se.gps_layout(car)?;
+            // (a note on the history in use alone owes nothing: the new history's logs were all decoded with the
+            // layout of now, and its Now is the new history's; redoing them in place would decode every log once
+            // more, one at a time, under the car's lock)
+            let positions = self.gps_layout(car)? != se.gps_layout(car)?;
             if positions {
                 let shadow = records::redo(sdb, car, records::Redo::Positions)?;
                 let next = noted.max(shadow).unwrap_or(0).saturating_add(1);
@@ -1895,7 +1995,8 @@ impl Engine {
         if let Ok(now) = crate::query::now::now_view(self, car) {
             self.emit(Event::Now { car, now: Box::new(now) });
         }
-        self.full_after_switch(car, redo, positions)
+        self.full_after_switch(car, redo, positions)?;
+        Ok(true)
     }
 
     /// What follows a car's switch: the logs that came during the rebuild (not recorded in the new history), the API

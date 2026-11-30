@@ -1640,6 +1640,20 @@ impl Engine {
         }
         // a narrow rebuild asked for and not done (a restart came before its job, or its job was cancelled)
         if job.is_none() {
+            // (not while a full rebuild will make the car again: it decodes every log with the car's layout and
+            // order of now, and the redo in place would decode them all once more, one at a time, under the car's
+            // lock, before the rebuild could copy or switch the car; the note stays on the history in use, done
+            // should the rebuild end without switching it)
+            if self.full_will_make(car) {
+                if records::redo(db, car, records::Redo::Positions)?.is_some()
+                    || records::redo(db, car, records::Redo::Inputs)?.is_some()
+                {
+                    tracing::info!(
+                        "car {car}: its noted rebuild of positions or inputs is left to the full rebuild under way"
+                    );
+                }
+                return Ok(());
+            }
             // (not while a job that does them is pending or runs: a full rebuild's switch starts one and asks for
             // this look at the car too, and both would decode every log with the Screenmate's GPS)
             if !self.positions_job_live(car) {

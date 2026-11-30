@@ -134,7 +134,7 @@ pub fn status_json(e: &Engine, r: Option<&FullRecord>, now_ms: u64) -> Value {
             "rate_logs_per_s": null, "rate_days_per_s": null, "eta_ms": null, "speed": null,
             "started_ms": null, "finished_ms": null, "last_progress_ms": null, "stalled": false, "errors": [],
             "error": null, "by": null, "version": version, "causes": [], "hold": null, "cancelling": false, "history": history_json(e),
-            "switch": null, "worker_alive": null, "switch_unfinished": false,
+            "switch": null, "waiting_for": null, "worker_alive": null, "switch_unfinished": false,
         });
     };
     // (one asked to stop is stopping, whatever held it: it says that and nothing else about waiting)
@@ -182,6 +182,8 @@ pub fn status_json(e: &Engine, r: Option<&FullRecord>, now_ms: u64) -> Value {
         "cancelling": cancelling,
         "history": history_json(e),
         "switch": switch_json(r, now_ms),
+        // what the copy or the switch waits for while the car is busy (its live work or a rebuild job)
+        "waiting_for": if running { r.switch_waiting_for.clone() } else { None },
         "worker_alive": if running { e.full_worker_alive().ok().flatten() } else { None },
         "switch_unfinished": r.switch_unfinished,
     })

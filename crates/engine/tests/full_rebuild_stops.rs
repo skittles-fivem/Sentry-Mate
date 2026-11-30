@@ -644,11 +644,11 @@ fn a_job_holding_the_cars_lock_lets_the_switch_in() {
         let car = the_car(&k);
         let e = k.engine.clone();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // a "job" on the car's lock: 300 ms steps, back to back (the lock is not fair), letting live work in between
+        // a "job" on the car's lock: 1.5 s steps, back to back (the lock is not fair), letting live work in between
         let (e2, stop2) = (e.clone(), stop.clone());
         let job = std::thread::spawn(move || {
             while !stop2.load(Ordering::SeqCst) {
-                e2.hold_car_lock_for_tests(car, std::time::Duration::from_millis(300));
+                e2.hold_car_lock_for_tests(car, std::time::Duration::from_millis(1500));
             }
         });
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -673,5 +673,69 @@ fn a_job_holding_the_cars_lock_lets_the_switch_in() {
             waited_for.as_deref().is_some_and(|w| w.contains("live work")),
             "the wait did not say what held the car: {waited_for:?}"
         );
+    });
+}
+
+/// A rebuild of the car's positions noted (a GPS layout change not done yet) while a full rebuild of the car runs:
+/// the look at the car (each start sends one) leaves it to the full rebuild, never decoding every log once more in
+/// place under the car's lock (hours on a long history, the full rebuild waiting behind it); and the switch, its
+/// logs all decoded with the layout of now, owes no such rebuild after.
+#[test]
+fn a_noted_positions_redo_waits_for_the_full_rebuild_and_is_not_owed_after() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.note_positions_redo_for_tests(car).unwrap();
+        e.full_rebuild_hold_at(Some(Phase::Decoding));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        for _ in 0..60_000 {
+            if e.full_rebuild_status().unwrap().unwrap().phase == Phase::Decoding {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let before = e.stats().logs_decoded;
+        e.reconcile(Some(car));
+        // (the full rebuild's worker is outstanding too: the look is done once only it is)
+        for _ in 0..60_000 {
+            if e.queued() <= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(e.stats().logs_decoded, before, "the positions were redone in place while the full rebuild ran");
+        assert!(e.positions_redo_noted(car).unwrap(), "the note stays on the history in use until the switch");
+        e.full_rebuild_hold_at(None);
+        let r = full_done(&e).await;
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+        assert!(!e.positions_redo_noted(car).unwrap(), "a switch with the same layout owes no positions rebuild");
+        assert!(switched(&k, &e, car));
+    });
+}
+
+/// The same note with the full rebuild cancelled: the history in use keeps it, and the look at the car does it then.
+#[test]
+fn a_noted_positions_redo_is_done_once_the_full_rebuild_is_cancelled() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.note_positions_redo_for_tests(car).unwrap();
+        e.full_rebuild_hold_at(Some(Phase::Decoding));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        e.cancel_full_rebuild().unwrap();
+        e.full_rebuild_hold_at(None);
+        let r = full_done(&e).await;
+        assert_eq!(r.status, FullStatus::Cancelled);
+        e.reconcile(Some(car));
+        e.idle().await;
+        assert!(!e.positions_redo_noted(car).unwrap(), "the noted rebuild was not done after the cancel");
     });
 }

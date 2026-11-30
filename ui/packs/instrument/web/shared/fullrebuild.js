@@ -102,8 +102,9 @@ export const whenDone = (when) => ({
 }[when] || '');
 
 /** Whether no worker is on the run under way (gone: its switch is tried again at `switch.retry_at_ms`, or the next
- * look starts one again). Never while it waits or is paused (which have none). */
-export const workerGone = (s) => running(s) && !held(s) && s?.worker_alive === false;
+ * look starts one again). The server says nothing of one that waits or is paused (none is owed then), but a switch
+ * under way is finished whatever holds it. */
+export const workerGone = (s) => running(s) && s?.worker_alive === false;
 
 /** Whether its switch waits to be tried again (a stop of its worker), at the page's clock. */
 export const retryWaits = (s, nowMs = Date.now()) => running(s) && Number.isFinite(s?.switch?.retry_at_ms) && s.switch.retry_at_ms > nowMs;
@@ -114,7 +115,7 @@ export const retryWaits = (s, nowMs = Date.now()) => running(s) && Number.isFini
  * State line says those).
  */
 export function stalledAt(s, nowMs = Date.now()) {
-  if (workerGone(s) || retryWaits(s, nowMs) || s?.switch?.step === 'waiting_for_lock') return false;
+  if (workerGone(s) || retryWaits(s, nowMs) || s?.waiting_for || s?.switch?.step === 'waiting_for_lock') return false;
   return running(s) && Number.isFinite(s.last_progress_ms) && nowMs - s.last_progress_ms > 120000;
 }
 
@@ -136,11 +137,9 @@ function knownCause(s, nowMs) {
       : 'Stopped: its worker ended. It starts again by itself, or start it again now';
   }
   const sw = s?.switch;
-  if (s?.phase === 'switching' && sw?.step === 'waiting_for_lock') {
-    const since = agoText(s.last_progress_ms, nowMs);
-    const who = sw.waiting_for ? `, busy with ${sw.waiting_for}` : '';
-    return `Waiting for the car to be free${who}`.concat(since && since !== 'just now' ? ` (still waiting, checked ${since})` : '');
-  }
+  const who = s?.waiting_for || sw?.waiting_for;
+  if (who) return `Waiting for the car, held by ${who}`;
+  if (s?.phase === 'switching' && sw?.step === 'waiting_for_lock') return 'Waiting for the car to be free';
   return '';
 }
 
@@ -286,14 +285,17 @@ export function lines(s, nowMs = Date.now(), carName = (id) => id) {
   if (known) state = known;
   else if (r && (s.stalled || stalledAt(s, nowMs))) state = 'Running, but no progress for a while';
   if (st === 'failed' && s.switch_unfinished) state = 'Failed during a car’s switch: start it again to make that car whole';
-  if (held(s)) state = holdText(s, nowMs);
+  // (a hold takes effect once a switch under way is done: until then the switch is what it does)
+  const switchFirst = held(s) && s.phase === 'switching';
+  if (switchFirst) state = known || `Finishing the switch, then: ${holdText(s, nowMs).charAt(0).toLowerCase()}${holdText(s, nowMs).slice(1)}`;
+  else if (held(s)) state = holdText(s, nowMs);
   // (a run asked to stop is stopping: nothing else is said of it)
   if (cancelling(s)) state = s.phase === 'switching' ? 'Cancelling once the car under way is switched' : 'Cancelling: the old history is kept';
   const logs = s?.logs || {};
   const days = s?.days || {};
   const bytes = s?.bytes || {};
   const showCounts = r || st === 'done' || st === 'failed' || st === 'cancelled';
-  const idle = held(s) || cancelling(s);
+  const idle = (held(s) && s.phase !== 'switching') || cancelling(s);
   const speed = !r || idle ? '' : [
     Number.isFinite(s.rate_bytes_per_s) ? `${bytesText(s.rate_bytes_per_s)}/s` : '',
     s.phase === 'decoding' ? countRate(s.rate_logs_per_s, 'log', 'logs') : '',

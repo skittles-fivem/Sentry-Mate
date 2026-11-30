@@ -489,6 +489,8 @@ impl Engine {
         let samples = normalize(samples);
         let mut spans: Vec<ApiSpan> = facts.into_iter().filter(|f| f.end_ms > f.start_ms).collect();
         spans.extend(seen(&samples));
+        // (a span that ends where it starts covers no day: never laid, and never a day loop to the end of time)
+        spans.retain(|f| f.end_ms > f.start_ms);
         if samples.is_empty() && spans.is_empty() {
             return Ok(());
         }

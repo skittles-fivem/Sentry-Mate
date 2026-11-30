@@ -119,6 +119,8 @@ pub(crate) struct JobState {
     from_ms: AtomicU64,
     to_ms: AtomicU64,
     started_ms: AtomicU64,
+    /// When it was last logged as running long ([`Engine::log_long_jobs`]).
+    logged_ms: AtomicU64,
     what: Mutex<What>,
     causes: Mutex<Vec<Cause>>,
     /// Started (no longer takes in later asks).
@@ -258,6 +260,7 @@ impl JobState {
             from_ms: AtomicU64::new(from_ms),
             to_ms: AtomicU64::new(to_ms),
             started_ms: AtomicU64::new(now_ms()),
+            logged_ms: AtomicU64::new(0),
             what: Mutex::new(What::WHOLE),
             causes: Mutex::new(Vec::new()),
             started: AtomicBool::new(false),
@@ -499,6 +502,32 @@ impl Engine {
         })
     }
 
+    /// Logs (INFO) each rebuild job running longer than [`crate::LONG_WORK_MS`], every so often while it runs.
+    pub(crate) fn log_long_jobs(&self, now: u64) {
+        let jobs = lock(&self.inner.jobs);
+        for j in jobs.values() {
+            let since = j.started_ms.load(Ordering::SeqCst);
+            if !j.started.load(Ordering::SeqCst) || *lock(&j.status) != JobStatus::Running || since == 0 {
+                continue;
+            }
+            let ran = now.saturating_sub(since);
+            let logged = j.logged_ms.load(Ordering::SeqCst);
+            if ran >= crate::LONG_WORK_MS && now.saturating_sub(logged) >= crate::LONG_WORK_MS {
+                j.logged_ms.store(now, Ordering::SeqCst);
+                let v = j.view();
+                let car = v.car.map_or_else(|| "every car".to_string(), |c| format!("car {c}"));
+                tracing::info!(
+                    "engine: rebuild job {} ({}, {car}) has run for {} min: {} of {} logs",
+                    v.id,
+                    v.kind,
+                    ran / 60_000,
+                    v.done,
+                    v.total
+                );
+            }
+        }
+    }
+
     /// What holds the car's lock while a full rebuild's switch waits for it, in words: a rebuild job of the car (or
     /// of every car) under way, else the car's live work.
     pub(crate) fn car_lock_holder(&self, car: CarId) -> String {
@@ -511,9 +540,12 @@ impl Engine {
         match job {
             Some(j) => {
                 let v = j.view();
-                format!("a rebuild of the car's history (job {}, {}: {} of {} logs)", v.id, v.kind, v.done, v.total)
+                format!("rebuild job {} ({}, {} of {} logs)", v.id, v.kind, v.done, v.total)
             }
-            None => "the car's live work (new logs or an input's data)".into(),
+            None => match self.work_of(car).first() {
+                Some(w) => format!("{}, for {} min", w.what, now_ms().saturating_sub(w.since_ms) / 60_000),
+                None => "its live work (new logs or an input's data)".into(),
+            },
         }
     }
 

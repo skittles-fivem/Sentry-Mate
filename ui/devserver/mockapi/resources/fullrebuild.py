@@ -108,7 +108,7 @@ def seed(store, cfg, now):
         sw = {"step": "waiting_for_lock", "waiting_for": None, "bytes_copied": 0, "attempts": 0, "retry_at_ms": None,
               "since_ms": now - 4 * MIN, "alive": True}
         if mode == "switch-waiting":
-            sw["waiting_for"] = "a rebuild of the car's history (job 7, positions: 3,120 of 9,804 logs)"
+            sw["waiting_for"] = "rebuild job 7 (positions, 3,120 of 9,804 logs)"
             sw["since_ms"] = now - 3 * MIN
         elif mode == "switch-copying":
             sw.update(step="copying_series", bytes_copied=1_840_000_000, since_ms=now - 1500)
@@ -263,6 +263,7 @@ def _view(req, j):
         "switch": ({k: sw[k] for k in ("step", "waiting_for", "bytes_copied", "attempts", "retry_at_ms")}
                    if sw else ({"step": "records", "waiting_for": None, "bytes_copied": 0, "attempts": 0, "retry_at_ms": None}
                                if phase == "switching" else None)),
+        "waiting_for": sw["waiting_for"] if sw else None,
         "worker_alive": (sw["alive"] if sw else True) if state == "running" and not held else None,
         "switch_unfinished": bool(j.get("switch_unfinished")) and state == "failed",
     }
@@ -285,7 +286,7 @@ def status(req, car=None):
             "rate_logs_per_s": None, "rate_days_per_s": None, "eta_ms": None, "speed": None,
             "started_ms": None, "finished_ms": None, "last_progress_ms": None, "stalled": False, "errors": [],
             "error": None, "by": None, "causes": [], "hold": None, "cancelling": False, "switch": None,
-            "worker_alive": None, "switch_unfinished": False}
+            "waiting_for": None, "worker_alive": None, "switch_unfinished": False}
     v = _view(req, j) if j else base
     if j and v["state"] != "running" and not j.get("audited"):
         _audit_end(req, j, v)

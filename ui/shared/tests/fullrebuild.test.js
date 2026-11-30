@@ -117,9 +117,9 @@ test('a switch names its step, a wait for the car says what holds it, and no gen
   assert.equal(F.lines(at('records'), NOW)[1].text, 'Switching to the new history (car 2 of 2: c2): switching the car’s records');
   assert.equal(F.lines(at('copying_series', { bytes_copied: 1.84e9 }), NOW)[1].text,
     'Switching to the new history (car 2 of 2: c2): copying the inputs’ data (1.8 GB so far)');
-  const waiting = { ...at('waiting_for_lock', { waiting_for: 'a rebuild of the car\'s history (job 7, positions: 3 of 9 logs)' }), last_progress_ms: NOW - 4 * 60000, stalled: true };
+  const waiting = { ...at('waiting_for_lock', { waiting_for: 'rebuild job 7 (positions, 3 of 9 logs)' }), last_progress_ms: NOW - 4 * 60000, stalled: true };
   const state = F.lines(waiting, NOW)[0].text;
-  assert.match(state, /^Waiting for the car to be free, busy with a rebuild of the car's history \(job 7/);
+  assert.equal(state, 'Waiting for the car, held by rebuild job 7 (positions, 3 of 9 logs)');
   assert.doesNotMatch(state, /no progress/);
   assert.equal(F.stalledAt(waiting, NOW), false);
   assert.equal(F.whenShown(waiting, 'now'), false, 'a live worker: no Start again');
@@ -142,4 +142,15 @@ test('a worker gone says so, with Start again; a failed switch never says the ol
   assert.equal(F.lines(failed, NOW)[0].text, 'Failed during a car’s switch: start it again to make that car whole');
   const cancelling = { ...gone, worker_alive: true, cancelling: true };
   assert.equal(F.lines(cancelling, NOW)[0].text, 'Cancelling once the car under way is switched');
+});
+
+test('a pause pressed during a switch says the switch is finished first, with its step', () => {
+  const s = {
+    ...running, phase: 'switching', worker_alive: true, hold: { kind: 'paused', until_ms: null },
+    switch: { step: 'records', waiting_for: null, bytes_copied: 0, attempts: 0, retry_at_ms: null },
+  };
+  const ls = F.lines(s, NOW);
+  assert.equal(ls[0].text, 'Finishing the switch, then: paused: starts when you start it');
+  assert.match(ls[1].text, /switching the car’s records$/);
+  assert.equal(F.lines({ ...s, worker_alive: false }, NOW)[0].text.startsWith('Stopped'), true);
 });

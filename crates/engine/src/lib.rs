@@ -417,6 +417,10 @@ pub(crate) struct Inner {
     pub(crate) full_switch_test: Mutex<Option<(full::SwitchStep, full::SwitchTest)>>,
     /// The wait before a stopped switch is tried again the first time ([`full::RETRY_BASE_MS`] unless a test sets it).
     pub(crate) full_retry_base_ms: AtomicU64,
+    /// The work items running now ([`Engine::run`]): what each is, its car when it has one, and since when (a full
+    /// rebuild waiting for a car names them; one running long is logged).
+    pub(crate) working: Mutex<HashMap<u64, Working>>,
+    next_working: AtomicU64,
     /// The windows the full rebuilds' decoding rebuilt beside the history (their own engine's count, added up).
     pub(crate) full_windows: AtomicU64,
     /// The firmware notes of a full rebuild's day of logs, held in memory and written once a day
@@ -686,6 +690,8 @@ impl Engine {
                 full_hold_at: Mutex::new(None),
                 full_switch_test: Mutex::new(None),
                 full_retry_base_ms: AtomicU64::new(full::RETRY_BASE_MS),
+                working: Mutex::new(HashMap::new()),
+                next_working: AtomicU64::new(0),
                 full_windows: AtomicU64::new(0),
                 fw_held: Mutex::new(None),
                 now_held: Mutex::new(None),
@@ -974,6 +980,7 @@ impl Engine {
             self.inner.counters.queued.fetch_add(1, Ordering::Relaxed);
             let rt = tokio::runtime::Handle::current();
             Engine::background(&rt, "engine-work", move || {
+                let _working = WorkingGuard::new(&e, &w);
                 let r = match w {
                     Work::Log { key, name } => e.work_log(&key, &name),
                     Work::Reconcile { car } => e.work_reconcile(car),
@@ -1142,6 +1149,77 @@ impl LiveWait {
         while self.taken.load(Ordering::SeqCst) < target && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+}
+
+/// A work item running now ([`Inner::working`]).
+#[derive(Debug, Clone)]
+pub(crate) struct Working {
+    pub(crate) what: String,
+    pub(crate) car: Option<CarId>,
+    pub(crate) since_ms: u64,
+    /// When it was last logged as running long.
+    pub(crate) logged_ms: u64,
+}
+
+/// A work item noted as running for as long as this lives (its thread's end, a panic too, takes it out).
+struct WorkingGuard {
+    e: Engine,
+    id: u64,
+}
+
+impl WorkingGuard {
+    fn new(e: &Engine, w: &Work) -> Self {
+        let (what, car) = match w {
+            Work::Log { name, .. } => (format!("the log {name}"), None),
+            Work::Reconcile { car } => ("the comparison of the stored logs with the records".to_string(), *car),
+            Work::ApiData { input, car, .. } => (format!("{input:?}'s new data"), Some(*car)),
+            Work::ApiMeta { input, car, .. } => (format!("{input:?}'s values"), Some(*car)),
+            Work::ApiBuild { car } => ("the stored API data built into the timeline".to_string(), Some(*car)),
+            Work::OffCan { input, car, .. } => (format!("{input:?}'s readings"), Some(*car)),
+            Work::InvoicePrices => ("the places' prices from invoices".to_string(), None),
+        };
+        let id = e.inner.next_working.fetch_add(1, Ordering::SeqCst);
+        let now = now_ms();
+        lock(&e.inner.working).insert(id, Working { what, car, since_ms: now, logged_ms: now });
+        WorkingGuard { e: e.clone(), id }
+    }
+}
+
+impl Drop for WorkingGuard {
+    fn drop(&mut self) {
+        lock(&self.e.inner.working).remove(&self.id);
+    }
+}
+
+/// A work item or a rebuild job running this long is logged (and again every [`LONG_WORK_MS`]).
+pub(crate) const LONG_WORK_MS: u64 = 3 * 60_000;
+
+impl Engine {
+    /// The work items of `car` (or of no one car) running now, longest first: what each is and since when.
+    pub(crate) fn work_of(&self, car: CarId) -> Vec<Working> {
+        let mut v: Vec<Working> =
+            lock(&self.inner.working).values().filter(|w| w.car.is_none_or(|c| c == car)).cloned().collect();
+        v.sort_by_key(|w| w.since_ms);
+        v
+    }
+
+    /// Logs (INFO) each work item and rebuild job that has run longer than [`LONG_WORK_MS`]: which, which car, how
+    /// far, every [`LONG_WORK_MS`] while it runs (called now and then: the full rebuild's look).
+    pub fn log_long_work(&self) {
+        let now = now_ms();
+        for w in lock(&self.inner.working).values_mut() {
+            if now.saturating_sub(w.since_ms) >= LONG_WORK_MS && now.saturating_sub(w.logged_ms) >= LONG_WORK_MS {
+                w.logged_ms = now;
+                let car = w.car.map_or_else(|| "every car".to_string(), |c| format!("car {c}"));
+                tracing::info!(
+                    "engine: {} ({car}) has run for {} min",
+                    w.what,
+                    now.saturating_sub(w.since_ms) / 60_000
+                );
+            }
+        }
+        self.log_long_jobs(now);
     }
 }
 
