@@ -122,6 +122,8 @@ impl Tag {
             model::Origin::TeslaApi => Tag { live: model::Inputs::TESLA_API, ..Tag::default() },
             model::Origin::TeslafiApi => Tag { live: model::Inputs::TESLAFI_API, ..Tag::default() },
             model::Origin::TeslamateLocal => Tag { live: model::Inputs::TESLAMATE_LOCAL, ..Tag::default() },
+            // no car's stream
+            model::Origin::WallConnector => Tag::default(),
             model::Origin::Import(site) => {
                 let mut t = Tag::default();
                 t.imported[site.index()] = u64::MAX;

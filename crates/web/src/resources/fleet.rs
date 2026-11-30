@@ -225,6 +225,8 @@ fn linked_inputs(app: &AppState, car: CarId) -> Vec<model::Input> {
             model::Input::TeslaApi => super::tesla::feeds_car(app, car),
             model::Input::TeslafiApi => super::teslafi::feeds_car(app, car),
             model::Input::TeslamateLocal => super::teslamate_local::feeds_car(app, car),
+            // no car's input: its readings stay its own
+            model::Input::WallConnector => false,
         })
         .collect()
 }

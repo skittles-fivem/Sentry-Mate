@@ -34,6 +34,7 @@ export const ROUTES = Object.freeze([
   ['statistics', '/cars/:car/statistics'],
   ['statistics', '/statistics'],
   ['travel', '/travel'],
+  ['wall-connector-report', '/reports/wall-connector'],
   ['software', '/cars/:car/software'],
   ['places', '/places'],
   ['settings-cars', '/settings/cars/:car'],
@@ -94,7 +95,7 @@ export function movedUrl(u) {
 /** Every page id with a route (the frame has none of its own). */
 export const PAGE_IDS = Object.freeze([...new Set(ROUTES.map((r) => r.page))]);
 /** Pages that show a period, and the detail pages under them; links to them carry the chosen one. */
-export const PERIOD_PAGES = Object.freeze(['car', 'timeline', 'drives', 'drive', 'trip', 'logbook', 'charges', 'charge', 'battery', 'efficiency', 'statistics', 'travel', 'software', 'health']);
+export const PERIOD_PAGES = Object.freeze(['car', 'timeline', 'drives', 'drive', 'trip', 'logbook', 'charges', 'charge', 'battery', 'efficiency', 'statistics', 'travel', 'wall-connector-report', 'software', 'health']);
 /** Pages tied to one car: switching car keeps the page. Detail pages go back to their list. */
 export const CAR_PAGES = Object.freeze(['car', 'timeline', 'drives', 'trip', 'logbook', 'charges', 'battery', 'efficiency', 'statistics', 'software', 'settings-cars', 'health', 'signals-chart']);
 /**

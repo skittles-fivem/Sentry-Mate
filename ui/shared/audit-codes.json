@@ -124,5 +124,12 @@
   {"code":"ui-pack-chosen","group":"settings","item":"ui-pack"},
   {"code":"ui-pack-installed","group":"settings","item":"ui-pack"},
   {"code":"ui-pack-removed","group":"settings","item":"ui-pack"},
-  {"code":"update-version","group":"cars","item":"update"}
+  {"code":"update-version","group":"cars","item":"update"},
+  {"code":"wall-connector-added","group":"integrations","item":"wall-connector"},
+  {"code":"wall-connector-changed","group":"integrations","item":"wall-connector"},
+  {"code":"wall-connector-paused","group":"integrations","item":"wall-connector"},
+  {"code":"wall-connector-removed","group":"integrations","item":"wall-connector"},
+  {"code":"wall-connector-resumed","group":"integrations","item":"wall-connector"},
+  {"code":"wall-connector-session-assigned","group":"integrations","item":"wall-connector"},
+  {"code":"wall-connector-tested","group":"integrations","item":null}
 ]
