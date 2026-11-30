@@ -111,7 +111,8 @@ fn a_log_becomes_samples_facts_a_vin_and_a_drive() {
         log += &frame(t + 3000, &[("UI_odometer", odo)]);
         log += &frame(t + 4000, &[("BMS_uiChargeStatus", 0.0)]);
         if k % 10 == 0 {
-            log += &frame(t + 5000, &[("UI_SOC", 80.0), ("UI_Range", 200.0)]);
+            log += &frame(t + 5000, &[("SOCUI292", 80.0)]);
+            log += &frame(t + 5000, &[("UI_Range", 200.0)]);
         }
         if k == 250 {
             log += "# dropped 3 chunks of frames: logger fell behind\n";
