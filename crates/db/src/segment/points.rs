@@ -95,7 +95,7 @@ fn set_plugged_in(s: &mut Sample, c: u8) -> bool {
     s.extra.plugged_in.is_some()
 }
 
-static SAMPLE_COLUMNS: [Col<Sample>; 40] = [
+static SAMPLE_COLUMNS: [Col<Sample>; 42] = [
     f64_col!(1, "lat", Sample, lat),
     f64_col!(2, "lon", Sample, lon),
     f64_col!(3, "gps_accuracy_m", Sample, gps_accuracy_m),
@@ -132,8 +132,8 @@ static SAMPLE_COLUMNS: [Col<Sample>; 40] = [
     f64_col!(28, "tpms_fr_bar", Sample, tpms_bar[1]),
     f64_col!(29, "tpms_rl_bar", Sample, tpms_bar[2]),
     f64_col!(30, "tpms_rr_bar", Sample, tpms_bar[3]),
-    // the values the battery health test is told by (the only values of a sample's `extra` that are kept; points
-    // stored before have none of these columns and read without them)
+    // the values the battery health test is told by (of a sample's `extra`, these and a charge's time to full are
+    // all that are kept; points stored before have none of these columns and read without them)
     f64_col!(31, "full_pack_kwh", Sample, extra.full_pack_kwh),
     Col::U8 {
         tag: 32,
@@ -169,6 +169,10 @@ static SAMPLE_COLUMNS: [Col<Sample>; 40] = [
         get: |s: &Sample| s.extra.waste_heat_type,
         set: |s, c| set_some(&mut s.extra.waste_heat_type, c),
     },
+    // the time to full a charging second gives, which says how long the charge goes on while the buses sleep (the
+    // timeline's states)
+    f64_col!(41, "time_to_full_min", Sample, extra.time_to_full_min),
+    f64_col!(42, "energy_to_charge_kwh", Sample, extra.energy_to_charge_kwh),
 ];
 
 impl Point for Sample {
@@ -226,6 +230,8 @@ mod tests {
                 charge_limit_pct: Some(90.0),
                 battery_heating_active: Some(true),
                 waste_heat_type: Some(2),
+                time_to_full_min: Some(61.0),
+                energy_to_charge_kwh: Some(7.1),
                 ..Default::default()
             },
             t_ms: t,
