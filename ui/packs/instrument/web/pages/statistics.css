@@ -6,11 +6,8 @@
 .stats-page .panel-head { flex-wrap: wrap; gap: round(0.5rem, var(--e)) round(0.75rem, var(--e)); }
 .st-side { font-size: max(0.78125rem, var(--fs-floor)); min-width: 0; overflow-wrap: anywhere; }
 
-/* filters */
-.st-filters .filter-bar { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.625rem, var(--e)) round(0.75rem, var(--e)); }
+/* the "One row per" control, in the period table's head */
 .st-filter { display: inline-flex; align-items: center; gap: round(0.5rem, var(--e)); flex-wrap: wrap; font-size: max(0.8125rem, var(--fs-floor)); }
-.st-precision { display: flex; align-items: flex-start; gap: round(0.5rem, var(--e)); margin-top: round(0.875rem, var(--e)); }
-.st-precision .ico { flex: none; color: var(--live-ink); margin-top: round(0.125rem, var(--e)); }
 
 .st-pick-btn.is-on { border-color: var(--live-line); background: var(--live-soft); }
 .st-pick-text { max-width: round(16rem, var(--e)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

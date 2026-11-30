@@ -1,6 +1,7 @@
 // Reports: Wall Connector (/reports/wall-connector): the energy the Wall Connector gave the cars, the wall side of each
 // charge, which the car cannot measure. For every signed-in account (GET /wall-connector-report):
-// - filters: a connector (or all), the shared period, one bar per day or week; the sessions as CSV;
+// - controls: a connector (or all) in the head, one bar per day or week in the chart's panel, the sessions as CSV in the
+//   sessions panel; the period is the top bar's (no strip of its own);
 // - totals: energy from the wall, sessions, cost of that energy, charging efficiency (pack energy in / wall energy);
 // - per car: kWh, sessions, share, cost and efficiency, with "Unknown car" (sessions no car could be matched to; admins
 //   and accounts that see every car); nothing of the cars this account may not see (the totals are its cars' alone);
@@ -22,7 +23,6 @@ import { dataTable } from '../core/table.js';
 import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
 import { loadUPlot, mountPlot, valueAxis, colors, hexA, chartFont } from '../core/chart.js';
-import { openPeriodPicker } from '../core/period.js';
 import { rpx } from '../core/display.js';
 import { dateTime, ago, dur } from '../core/fmt.js';
 
@@ -63,23 +63,25 @@ export async function mount(ctx) {
   const root = h('div', { class: 'wcr-page' });
   replace(ctx.view, root);
   const subSlot = h('span');
-  const actions = [h('a', { class: 'btn', href: SETTINGS(), title: 'Add, change or pause the Wall Connector (admins)' }, icon('settings', 'ico--sm'), 'Settings')];
-  const head = pageHead({ eyebrow: 'Reports', title: 'Wall Connector', sub: [period.label, subSlot, WC_SOURCE], actions });
-
-  /* ---------- filters */
-  const connSel = h('select', { class: 'select', 'aria-label': 'Which Wall Connector' });
+  /* ---------- the controls, each where it belongs: the connector in the page head, "One bar per" in the chart
+     panel's head, the CSV in the sessions panel's head (the period is the top bar's) */
+  const connSel = h('select', { class: 'select', 'aria-label': 'Which Wall Connector', title: 'Show one Wall Connector or all of them' });
   const groupSeg = h('span', { class: 'seg', role: 'group', 'aria-label': 'One bar per' },
     GROUPS.map(([g, label, help]) => h('button', { class: 'seg-btn', type: 'button', title: help, dataset: { group: g }, 'aria-pressed': String(group === g),
-      onclick: () => { if (group === g) return; group = g; for (const b of groupSeg.children) b.setAttribute('aria-pressed', String(b.dataset.group === g)); ctx.setQuery({ group: g }); load(); } }, label)));
-  const periodBtn = h('button', { class: 'btn', type: 'button', onclick: (e) => openPeriodPicker(e.currentTarget), title: 'The period of the whole page (the same picker as in the top bar)' },
-    icon('calendar', 'ico--sm'), period.label, icon('chev-d', 'ico--sm'));
+      onclick: async () => {
+        if (group === g) return;
+        group = g; for (const b of groupSeg.children) b.setAttribute('aria-pressed', String(b.dataset.group === g)); ctx.setQuery({ group: g });
+        await load();
+        // the chart panel is drawn again with the new bars: the focus stays on the button pressed
+        if (ctx.alive() && !groupSeg.contains(document.activeElement)) groupSeg.querySelector(`[data-group="${g}"]`)?.focus();
+      } }, label)));
   const csvSlot = h('span', { class: 'wcr-csv' });
-  const filters = h('section', { class: 'panel panel-pad wcr-filters', 'aria-label': 'What the page covers' },
-    h('div', { class: 'filter-bar' }, periodBtn, connSel, h('span', { class: 'wcr-filter' }, h('span', { class: 'faint' }, 'One bar per'), groupSeg), csvSlot));
   connSel.addEventListener('change', () => { connector = connSel.value; ctx.setQuery({ connector: connector || null }); load(); });
+  const actions = [connSel, h('a', { class: 'btn', href: SETTINGS(), title: 'Add, change or pause the Wall Connector (admins)' }, icon('settings', 'ico--sm'), 'Settings')];
+  const head = pageHead({ eyebrow: 'Reports', title: 'Wall Connector', sub: [period.label, subSlot, WC_SOURCE], actions });
 
   const totalsSlot = h('div'), carsSlot = h('div'), chartSlot = h('div'), sessionsSlot = h('div'), connSlot = h('div');
-  root.append(head, filters, totalsSlot, carsSlot, chartSlot, sessionsSlot, connSlot);
+  root.append(head, totalsSlot, carsSlot, chartSlot, sessionsSlot, connSlot);
 
   async function load() {
     try { rep = await ctx.api.get(PATH, params()); } catch (e) { if (e?.name !== 'AbortError') flash(errorWords(e).text, { kind: 'error' }); return; }
@@ -162,7 +164,8 @@ export async function mount(ctx) {
     const readPeak = h('p', { class: 'wcr-readout', 'aria-live': 'polite' }, 'Point at a bar for its peak power.');
     const legend = h('div', { class: 'legend', role: 'group', 'aria-label': 'Cars in the chart' },
       keys.map((k) => h('span', { class: 'legend-chip wcr-chip' }, h('i', { class: 'legend-swatch', vars: { '--c': `var(${colorOf(k)})` } }), h('span', { class: 'name-cut' }, nameOf(k)))));
-    replace(chartSlot, panel({ title: `Energy per ${rep.group}`, icon: 'stats', side: h('span', { class: 'faint' }, 'kWh from the wall, by car') },
+    replace(chartSlot, panel({ title: `Energy per ${rep.group}`, icon: 'stats', cls: 'wcr-chart-panel',
+      side: h('span', { class: 'wcr-filter' }, h('span', { class: 'faint' }, 'kWh from the wall, by car. One bar per'), groupSeg) },
       bs.length && keys.length ? [legend, box, read, h('h3', { class: 'wcr-sub' }, 'Peak power'), peakBox, readPeak]
         : emptyState({ icon: 'stats', title: 'Nothing to draw', text: 'No session in this period.' })));
     if (!bs.length || !keys.length) { ctx.ready(); return; }
@@ -237,7 +240,7 @@ export async function mount(ctx) {
   function paintSessions() {
     const many = new Set(rep.items.map((s) => s.connector)).size > 1 || (!connector && rep.connectors.length > 1);
     const t = dataTable(ctx, {
-      title: 'Sessions', icon: 'bolt', label: 'Wall Connector sessions', rows: rep.items, csv: false, box: 'Wall Connector sessions',
+      title: 'Sessions', icon: 'bolt', label: 'Wall Connector sessions', rows: rep.items, csv: false, box: 'Wall Connector sessions', side: csvSlot,
       note: `Each line is one plug-in at a Wall Connector, with what the wall gave and what went into the pack. ${admin ? 'A session no charge could be matched to is "Unknown car": pick the car it was. ' : ''}`,
       columns: [
         { key: 'start', label: 'Start', sort: true, value: (s) => s.start_ms, render: (s) => (s.car && s.charge && !s.in_progress
