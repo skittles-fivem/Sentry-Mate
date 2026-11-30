@@ -23,14 +23,16 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from ..conventions import Response
-from ..errors import ApiError, bad_input, invalid
+from ..errors import ApiError, bad_input, invalid, not_found
 from ..live import now_object
 from .integrations import cert_sha256
+from . import wall_connector
 from .tesla import _only, reconfirm
 
 PLUGIN_DIR = Path(__file__).resolve().parents[3] / "streamdeck" / "com.sentrymate.stats.sdPlugin"
 PLUGIN_FILE = "Sentry Mate Stats.streamDeckPlugin"
 READ_PATH = "/api/v1/deck/now"
+WC_READ_PATH = "/api/v1/deck/wall-connector"
 STALE_S = 300
 WRONG_FREE = 20
 WRONG_WINDOW_MS = 10 * 60_000
@@ -42,6 +44,13 @@ def stats_list():
     """[(id, label)] of the plugin's stats.js, in its order."""
     js = (PLUGIN_DIR / "stats.js").read_text(encoding="utf-8")
     body = js.split("var DECK_STATS = [", 1)[1].split("];", 1)[0]
+    return re.findall(r"\['([A-Za-z0-9]+)', '([^']*)'\]", body)
+
+
+def wall_connector_stats_list():
+    """[(id, label)] of the plugin's Wall Connector values (stats.js, DECK_WALL_CONNECTOR_STATS), in its order."""
+    js = (PLUGIN_DIR / "stats.js").read_text(encoding="utf-8")
+    body = js.split("var DECK_WALL_CONNECTOR_STATS = [", 1)[1].split("];", 1)[0]
     return re.findall(r"\['([A-Za-z0-9]+)', '([^']*)'\]", body)
 
 
@@ -366,9 +375,75 @@ def now_one(req):
     return Response(200, a["stats"][stat]["text"], "text/plain; charset=utf-8")
 
 
+# ---------------------------------------------------------------- the Wall Connector readings
+
+def on_link(wc_cars, mine):
+    """Whether a connector naming `wc_cars` is on a link of `mine`: it names cars, and all of them are the link's."""
+    return bool(wc_cars) and all(c in mine for c in wc_cars)
+
+
+def _wc_item(app, wc, now):
+    """One connector's answer (as the real server's): its vitals as the connector view has them."""
+    v = wall_connector.view(app, wc, now)
+    vit = None if wc["paused"] else v["vitals"]
+    at = vit["at_ms"] if vit else None
+    age = None if at is None else max(0, now - at) // 1000
+
+    session = v["session"] if vit and v["session"] and v["session"]["end_ms"] is None else None
+    return {
+        "connector": {"id": wc["id"], "name": wc["name"]},
+        "at_ms": at, "age_s": age, "stale": age is None or age > STALE_S,
+        "charging": None if vit is None else bool(vit["contactor_closed"]),
+        "stats": {
+            "power": _number("Power", vit and vit["power_kw"], 1, "kW"),
+            "amps": _number("Current", vit and vit["current_a"], 1, "A"),
+            "volts": _number("Voltage", vit and vit["voltage_v"], 0, "V"),
+            "sessionEnergy": _number("Session", session and session["energy_kwh"], 1, "kWh"),
+        },
+    }
+
+
+def _wc_items(req):
+    """The connectors on the link, by id: only one that names cars, all of them the link's (that still exist)."""
+    link = _admit(req)
+    mine = _cars(req, link)
+    items = sorted(wall_connector._t(req)["items"].values(), key=lambda w: w["id"])
+    return [_wc_item(req.app, wc, req.now) for wc in items if on_link(wc["cars"], mine)]
+
+
+def _wc_one(req):
+    want = (req.params.get("connector") or "").strip().lower()
+    hit = [i for i in _wc_items(req) if i["connector"]["id"] == want or i["connector"]["name"].strip().lower() == want]
+    if not hit:
+        # as one that does not exist: whoever it is
+        raise not_found("no_such_wall_connector", "Not found. It may have been removed, or your account may not see it.")
+    return hit[0]
+
+
+def wc_all(req):
+    return {"items": _wc_items(req)}
+
+
+def wc_one(req):
+    return _wc_one(req)
+
+
+def wc_stat(req):
+    a = _wc_one(req)
+    stat = req.params.get("stat", "")
+    stat = stat[:-4] if stat.endswith(".txt") else stat
+    if stat not in a["stats"]:
+        raise ApiError(404, "no_such_stat",
+                       "There is no such stat. Stats: " + ", ".join(i for i, _ in wall_connector_stats_list()) + ".")
+    return Response(200, a["stats"][stat]["text"], "text/plain; charset=utf-8")
+
+
 def register(router):
     admin_all = ("GET", "POST", "DELETE")
     router.add("/api/v1/integrations/stream-deck", GET=get, POST=post, DELETE=delete, admin=admin_all)
     router.add("/api/v1/integrations/stream-deck/plugin", GET=download, admin=("GET",))
     router.add("/api/v1/deck/now", GET=now_all, public=("GET",))
     router.add("/api/v1/deck/now/{stat}", GET=now_one, public=("GET",))
+    router.add("/api/v1/deck/wall-connector", GET=wc_all, public=("GET",))
+    router.add("/api/v1/deck/wall-connector/{connector}", GET=wc_one, public=("GET",))
+    router.add("/api/v1/deck/wall-connector/{connector}/{stat}", GET=wc_stat, public=("GET",))
