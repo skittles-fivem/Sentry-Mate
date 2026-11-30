@@ -189,7 +189,9 @@ fn item(l: &Listed) -> Value {
 }
 
 /// The sessions a request asks for (`source`, the period, `matched`), newest first.
-fn chosen(e: &Engine, p: &Params) -> ApiResult<Vec<Listed>> {
+/// For an admin of some cars only the sessions of cars they see: a session of another car, or of none known, is not
+/// there for them (in the list, the totals, a PDF or the zip).
+fn chosen(e: &Engine, p: &Params, v: &crate::Viewer) -> ApiResult<Vec<Listed>> {
     let source = p.one_of("source", &["tesla", "teslafi"])?.map(str::to_string);
     let matched = p.bool("matched")?;
     let per = period(p)?;
@@ -200,17 +202,24 @@ fn chosen(e: &Engine, p: &Params) -> ApiResult<Vec<Listed>> {
         .into_iter()
         .filter(|l| source.as_deref().is_none_or(|s| l.session.source == s))
         .filter(|l| matched.is_none_or(|m| l.charge.is_some() == m))
+        .filter(|l| sees_session(v, &l.session))
         .collect())
+}
+
+/// Whether `v` may know of a session: an admin of every car of each one, an admin of some cars of one of a car they
+/// see.
+fn sees_session(v: &crate::Viewer, s: &Session) -> bool {
+    v.sees_every_car() || s.car.is_some_and(|c| v.sees(c))
 }
 
 /// `GET /integrations/invoices`: newest first, paged by position (the cursor holds the position of the next item,
 /// signed and bound to the filters like every list's).
-async fn list(State(app): State<AppState>, Admin(_): Admin, p: Params) -> ApiResult<Response> {
+async fn list(State(app): State<AppState>, Admin(v): Admin, p: Params) -> ApiResult<Response> {
     let e = app.service::<Engine>()?;
     let paging = p.paging()?;
     let csv = p.wants_csv()?;
     let start: usize = app.cursor(&p)?.unwrap_or(0);
-    let (all, p) = app.blocking(move |_| Ok((chosen(&e, &p)?, p))).await?;
+    let (all, p) = app.blocking(move |_| Ok((chosen(&e, &p, &v)?, p))).await?;
     let mut money: BTreeMap<String, f64> = BTreeMap::new();
     for l in &all {
         if let (Some(t), Some(c)) = (l.session.total, &l.session.currency) {
@@ -284,11 +293,11 @@ fn no_pdf() -> ApiError {
     ApiError::new(404, "no_pdf", "The invoice's PDF is not downloaded (yet).")
 }
 
-async fn pdf_admin(State(app): State<AppState>, Admin(_): Admin, Path(invoice): Path<String>) -> ApiResult<Response> {
+async fn pdf_admin(State(app): State<AppState>, Admin(v): Admin, Path(invoice): Path<String>) -> ApiResult<Response> {
     let e = app.service::<Engine>()?;
     app.blocking(move |_| {
         let all = e.invoice_sessions().map_err(|err| ApiError::server(format!("invoices: {err}")))?;
-        let s = all.get(&invoice).ok_or_else(no_invoice)?;
+        let s = all.get(&invoice).filter(|s| sees_session(&v, s)).ok_or_else(no_invoice)?;
         let bytes = e.invoice_pdf(&s.key).map_err(|err| ApiError::server(format!("invoices: {err}")))?;
         Ok(pdf_response(&file_name(s), bytes.ok_or_else(no_pdf)?))
     })
@@ -319,9 +328,10 @@ async fn pdf_of_charge(
 /// `GET /integrations/invoices/zip`: every kept PDF of the period (and source) in one zip, with an audit entry.
 async fn zip(State(app): State<AppState>, Admin(v): Admin, p: Params) -> ApiResult<Response> {
     let e = app.service::<Engine>()?;
+    let v2 = v.clone();
     let (n, body) = app
         .blocking(move |_| {
-            let all = chosen(&e, &p)?;
+            let all = chosen(&e, &p, &v2)?;
             let mut files: Vec<(String, Vec<u8>)> = Vec::new();
             for l in all.iter().filter(|l| l.session.pdf) {
                 if let Some(b) =

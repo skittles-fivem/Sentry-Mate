@@ -816,3 +816,190 @@ async fn a_zone_cleared_to_a_default_equal_to_it_is_no_moment_for_a_re_dating() 
     let acts = audit_actions(&mut admin).await;
     assert!(acts.iter().any(|(a, _)| a == "teslafi-account-changed"), "the change is still audited");
 }
+
+fn seed_with(
+    w: &World,
+    label: &str,
+    state: AccountState,
+    cars: &[(&str, &str, &str, Option<teslafi::Match>)],
+) -> Account {
+    let account = Account {
+        id: String::new(),
+        label: label.into(),
+        added_ms: 1_800_000_000_000,
+        version: 0,
+        paused: false,
+        time_zone: Some("America/Chicago".into()),
+        state,
+        last_ok_ms: Some(1_800_000_000_000),
+        last_error: None,
+        cars: cars
+            .iter()
+            .enumerate()
+            .map(|(i, (vehicle, prefix, name, matched))| AccountCar {
+                vehicle: (*vehicle).into(),
+                vin_prefix: Some((*prefix).into()),
+                vin_tag: Some(format!("made-up-tag-{i}")),
+                model: Some('Y'),
+                year: Some(2024),
+                display_name: Some((*name).into()),
+                matched: *matched,
+            })
+            .collect(),
+    };
+    w.svc.store().add(account, &Secret::new(TOKEN)).unwrap()
+}
+
+/// An admin limited to some cars sees only the TeslaFi accounts and cars of cars they see, nothing of a hidden car;
+/// an account of hidden cars only answers as one that does not exist; account-wide changes and re-datings are for an
+/// admin who sees every car; a match touches only their own cars.
+#[tokio::test]
+async fn an_admin_of_some_cars_sees_only_their_cars_teslafi_accounts() {
+    let w = world().await;
+    let mine = w.car;
+    let hidden = w
+        ._engine
+        .api_new_car_for(
+            &tesla::NewCar {
+                vin_prefix: Some("7SAYGDEE1PF".into()),
+                model: Some('Y'),
+                year: Some(2024),
+                display_name: Some("Hidden Y".into()),
+            },
+            model::Input::TeslafiApi,
+        )
+        .unwrap();
+    let car = |c: CarId| teslafi::Match::Car { car: c };
+    let both = seed_with(
+        &w,
+        "Shared TeslaFi",
+        AccountState::Ok,
+        &[
+            ("fv1", PREFIX, "Mine three", Some(car(mine))),
+            ("fv2", "7SAYGDEE1PF", "Hidden Y", Some(car(hidden))),
+            ("fv3", "LRWYGCEK0PC", "Unmatched S", None),
+        ],
+    );
+    let other =
+        seed_with(&w, "Other family", AccountState::Refused, &[("fv1", "7SAYGDEE1PF", "Their Y", Some(car(hidden)))]);
+    let mut admin = w.s.admin().await;
+    let mut some = w.s.admin_of(&mut admin, &[mine]).await;
+    let hid = format!("c{hidden}");
+    let leaks = |r: &web::testkit::Res| {
+        let t = r.text();
+        for s in ["7SAYGDEE1PF", "LRWYGCEK0PC", "Hidden Y", "Unmatched S", "Their Y", "Other family", "fv2", "fv3"] {
+            assert!(!t.contains(s), "{s} in {t}");
+        }
+        assert!(!t.contains(&format!("\"{hid}\"")), "the hidden car's id in {t}");
+        assert!(!t.contains(&other.id), "the other account's id in {t}");
+    };
+    let o = admin.get("/api/v1/integrations/teslafi").await.json();
+    assert_eq!((o["accounts"].clone(), o["cars"].clone()), (json!(2), json!(3)));
+    assert!(admin.get("/api/v1/notices").await.text().contains("teslafi_token_refused"));
+
+    let r = some.get("/api/v1/integrations/teslafi").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    leaks(&r);
+    let o = r.json();
+    assert_eq!((o["enabled"].clone(), o["accounts"].clone(), o["cars"].clone()), (json!(true), json!(1), json!(1)));
+    for k in ["polls_today", "rate_limited_until_ms", "last_error", "clients_built", "invoices"] {
+        assert_eq!(o[k], Value::Null, "{k}");
+    }
+    let r = some.get("/api/v1/integrations/teslafi/accounts").await;
+    leaks(&r);
+    let items = r.json()["items"].clone();
+    assert_eq!(items.as_array().unwrap().len(), 1);
+    assert_eq!(items[0]["cars"].as_array().unwrap().len(), 1);
+    assert_eq!(items[0]["cars"][0]["vehicle"], "fv1");
+    for k in ["mode", "last_ok_ms", "last_error", "polls_today", "rate_limited_until_ms"] {
+        assert_eq!(items[0][k], Value::Null, "{k}");
+    }
+    for path in [
+        format!("/api/v1/integrations/teslafi/accounts/{}", both.id),
+        format!("/api/v1/integrations/teslafi/accounts/{}/cars", both.id),
+        "/api/v1/integrations/teslafi/status".to_string(),
+        "/api/v1/notices".to_string(),
+    ] {
+        let r = some.get(&path).await;
+        assert_eq!(r.status, 200, "{path}");
+        leaks(&r);
+        assert!(!r.text().contains("teslafi_token_refused"), "{path}");
+    }
+    let missing = some.get("/api/v1/integrations/teslafi/accounts/fa99").await;
+    assert_eq!((missing.status, missing.code().as_deref()), (404, Some("no_such_teslafi_account")));
+    let pw = "a long enough password here";
+    for (m, path) in [
+        ("GET", format!("/api/v1/integrations/teslafi/accounts/{}", other.id)),
+        ("GET", format!("/api/v1/integrations/teslafi/accounts/{}/cars", other.id)),
+        ("GET", format!("/api/v1/integrations/teslafi/accounts/{}/redate", other.id)),
+        ("PATCH", format!("/api/v1/integrations/teslafi/accounts/{}", other.id)),
+        ("DELETE", format!("/api/v1/integrations/teslafi/accounts/{}", other.id)),
+        ("PUT", format!("/api/v1/integrations/teslafi/accounts/{}/cars", other.id)),
+        ("POST", format!("/api/v1/integrations/teslafi/accounts/{}/redate", other.id)),
+    ] {
+        let r = match m {
+            "GET" => some.get(&path).await,
+            "PATCH" => some.patch(&path, json!({ "version": 1, "paused": true, "confirm_password": pw })).await,
+            "DELETE" => some.delete(&path, json!({ "confirm_password": pw })).await,
+            "POST" => some.post(&path, json!({ "zone_before": "UTC", "before_ms": 1, "confirm_password": pw })).await,
+            _ => some.put(&path, json!({ "version": 1, "items": [] })).await,
+        };
+        assert_eq!((r.status, r.json()), (404, missing.json()), "{m} {path}");
+    }
+    for (m, path, body) in [
+        (
+            "PATCH",
+            format!("/api/v1/integrations/teslafi/accounts/{}", both.id),
+            json!({ "version": both.version, "paused": true, "confirm_password": pw }),
+        ),
+        ("DELETE", format!("/api/v1/integrations/teslafi/accounts/{}", both.id), json!({ "confirm_password": pw })),
+        ("GET", format!("/api/v1/integrations/teslafi/accounts/{}/redate", both.id), json!(null)),
+        (
+            "POST",
+            format!("/api/v1/integrations/teslafi/accounts/{}/redate", both.id),
+            json!({ "zone_before": "UTC", "before_ms": 1, "confirm_password": pw }),
+        ),
+        (
+            "POST",
+            "/api/v1/integrations/teslafi/accounts".to_string(),
+            json!({ "token": "1111madeup1111aaaabbbbccccdddd", "confirm_password": pw }),
+        ),
+        (
+            "PATCH",
+            "/api/v1/integrations/teslafi".to_string(),
+            json!({ "version": 1, "poll": "gentle", "confirm_password": pw }),
+        ),
+    ] {
+        let r = match m {
+            "GET" => some.get(&path).await,
+            "PATCH" => some.patch(&path, body).await,
+            "DELETE" => some.delete(&path, body).await,
+            _ => some.post(&path, body).await,
+        };
+        assert_eq!((r.status, r.code().as_deref()), (403, Some("not_allowed")), "{m} {path}: {}", r.text());
+    }
+    let cars = format!("/api/v1/integrations/teslafi/accounts/{}/cars", both.id);
+    for item in [
+        json!({ "vehicle": "fv2", "match": null }),
+        json!({ "vehicle": "fv3", "match": format!("c{mine}") }),
+        json!({ "vehicle": "fv1", "match": hid }),
+        json!({ "vehicle": "fv1", "match": "new" }),
+    ] {
+        let r = some.put(&cars, json!({ "version": both.version, "items": [item.clone()] })).await;
+        assert_eq!((r.status, r.code().as_deref()), (422, Some("invalid")), "{item}: {}", r.text());
+        leaks(&r);
+    }
+    let r = some
+        .put(&cars, json!({ "version": both.version, "items": [{ "vehicle": "fv1", "match": "leave_out" }] }))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    leaks(&r);
+    assert_eq!(r.json()["items"], json!([]));
+    let a = w.svc.account(&both.id).unwrap();
+    assert_eq!(
+        a.cars.iter().map(|c| c.matched).collect::<Vec<_>>(),
+        [Some(teslafi::Match::LeaveOut), Some(car(hidden)), None]
+    );
+    assert_eq!(some.get(&format!("/api/v1/integrations/teslafi/accounts/{}", both.id)).await.status, 404);
+    assert_eq!(some.get("/api/v1/integrations/teslafi").await.json()["accounts"], 0);
+}

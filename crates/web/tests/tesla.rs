@@ -467,3 +467,220 @@ async fn settings_saved_before_the_intervals_still_read() {
     assert_eq!(saved["intervals"]["idle_ms"], 600_000);
     assert!(saved.get("poll").is_none(), "{saved}");
 }
+
+/// An account seeded with `cars` (vehicle id, VIN prefix, name, match), as if it had been added and checked.
+fn seed_with(
+    w: &World,
+    label: &str,
+    state: AccountState,
+    cars: &[(&str, &str, &str, Option<tesla::Match>)],
+) -> Account {
+    let account = Account {
+        id: String::new(),
+        label: label.into(),
+        region: Region::Global,
+        redirect: tesla::Redirect::App,
+        added_ms: 1_800_000_000_000,
+        version: 0,
+        paused: false,
+        location: Location::default(),
+        state,
+        last_ok_ms: Some(1_800_000_000_000),
+        last_error: None,
+        cars: cars
+            .iter()
+            .enumerate()
+            .map(|(i, (vehicle, prefix, name, matched))| AccountCar {
+                vehicle: (*vehicle).into(),
+                tesla_id: format!("{}", 2001 + i),
+                tesla_vehicle_id: Some(format!("{}", 601 + i)),
+                vin_prefix: Some((*prefix).into()),
+                vin_tag: Some(format!("made-up-tag-{i}")),
+                model: Some('Y'),
+                year: Some(2024),
+                display_name: Some((*name).into()),
+                matched: *matched,
+            })
+            .collect(),
+    };
+    let creds = Credentials { refresh: Secret::new(TOKEN), access: None, access_expires_ms: 0 };
+    w.svc.store().add(account, &creds).unwrap()
+}
+
+/// An admin limited to some cars sees only the Tesla accounts and vehicles of cars they see, and nothing of a hidden
+/// car (its vehicle, VIN prefix, name, id, how many there are, the accounts' activity); an account of hidden cars only
+/// answers as one that does not exist; account-wide changes are for an admin who sees every car; a match touches
+/// only their own vehicles, with their own cars.
+#[tokio::test]
+async fn an_admin_of_some_cars_sees_only_their_cars_tesla_accounts_and_vehicles() {
+    let w = world().await;
+    let mine = w.car;
+    let hidden = w
+        .engine
+        .api_new_car(&tesla::NewCar {
+            vin_prefix: Some("7SAYGDEE1PF".into()),
+            model: Some('Y'),
+            year: Some(2024),
+            display_name: Some("Hidden Y".into()),
+        })
+        .unwrap();
+    let car = |c: CarId| tesla::Match::Car { car: c };
+    // one account with a vehicle of each car and one not matched yet; one of the hidden car only (in trouble)
+    let both = seed_with(
+        &w,
+        "Shared account",
+        AccountState::Ok,
+        &[
+            ("tv1", PREFIX, "Mine three", Some(car(mine))),
+            ("tv2", "7SAYGDEE1PF", "Hidden Y", Some(car(hidden))),
+            ("tv3", "LRWYGCEK0PC", "Unmatched S", None),
+        ],
+    );
+    let other = seed_with(
+        &w,
+        "Other family",
+        AccountState::SignInNeeded,
+        &[("tv1", "7SAYGDEE1PF", "Their Y", Some(car(hidden)))],
+    );
+    let mut admin = w.s.admin().await;
+    let mut some = w.s.admin_of(&mut admin, &[mine]).await;
+    let hid = format!("c{hidden}");
+    let leaks = |r: &web::testkit::Res| {
+        let t = r.text();
+        for s in ["7SAYGDEE1PF", "LRWYGCEK0PC", "Hidden Y", "Unmatched S", "Their Y", "Other family", "tv2", "tv3"] {
+            assert!(!t.contains(s), "{s} in {t}");
+        }
+        assert!(!t.contains(&format!("\"{hid}\"")), "the hidden car's id in {t}");
+        assert!(!t.contains(&other.id), "the other account's id in {t}");
+    };
+
+    // the admin of every car: both accounts, every vehicle, the input's activity
+    let o = admin.get("/api/v1/integrations/tesla").await.json();
+    assert_eq!((o["accounts"].clone(), o["cars"].clone()), (json!(2), json!(3)));
+    assert!(o["polls_today"].is_number() && o["clients_built"].is_number(), "{o}");
+    let all = admin.get("/api/v1/integrations/tesla/accounts").await.json();
+    assert_eq!(all["items"].as_array().unwrap().len(), 2);
+    assert_eq!(all["items"][0]["cars"].as_array().unwrap().len(), 3);
+    let n = admin.get("/api/v1/notices").await;
+    assert!(n.text().contains("tesla_sign_in_needed"), "{}", n.text());
+
+    // the admin of one car: the shared account with their vehicle alone, none of its activity
+    let r = some.get("/api/v1/integrations/tesla").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    leaks(&r);
+    let o = r.json();
+    assert_eq!((o["enabled"].clone(), o["accounts"].clone(), o["cars"].clone()), (json!(true), json!(1), json!(1)));
+    for k in ["polls_today", "rate_limited_until_ms", "last_error", "clients_built", "invoices"] {
+        assert_eq!(o[k], Value::Null, "{k}");
+    }
+    let r = some.get("/api/v1/integrations/tesla/accounts").await;
+    leaks(&r);
+    let items = r.json()["items"].clone();
+    assert_eq!(items.as_array().unwrap().len(), 1);
+    assert_eq!(items[0]["id"], both.id.as_str());
+    assert_eq!(items[0]["cars"], json!([items[0]["cars"][0].clone()]));
+    assert_eq!(
+        (items[0]["cars"][0]["vehicle"].clone(), items[0]["cars"][0]["match"].clone()),
+        (json!("tv1"), json!(format!("c{mine}")))
+    );
+    for k in ["last_ok_ms", "last_error", "polls_today", "rate_limited_until_ms"] {
+        assert_eq!(items[0][k], Value::Null, "{k}");
+    }
+    let r = some.get(&format!("/api/v1/integrations/tesla/accounts/{}", both.id)).await;
+    assert_eq!(r.status, 200);
+    leaks(&r);
+    let r = some.get(&format!("/api/v1/integrations/tesla/accounts/{}/cars", both.id)).await;
+    leaks(&r);
+    assert_eq!(r.json()["items"].as_array().unwrap().len(), 1);
+    for path in
+        ["/api/v1/integrations/tesla/status", "/api/v1/integrations/tesla/accounts?format=csv", "/api/v1/notices"]
+    {
+        let r = some.get(path).await;
+        assert_eq!(r.status, 200, "{path}");
+        leaks(&r);
+        assert!(!r.text().contains("tesla_sign_in_needed"), "{path}");
+    }
+    // an account of hidden cars only: as one that does not exist, for every route
+    let missing = some.get("/api/v1/integrations/tesla/accounts/ta99").await;
+    assert_eq!((missing.status, missing.code().as_deref()), (404, Some("no_such_tesla_account")));
+    for (m, path) in [
+        ("GET", format!("/api/v1/integrations/tesla/accounts/{}", other.id)),
+        ("GET", format!("/api/v1/integrations/tesla/accounts/{}/cars", other.id)),
+        ("PATCH", format!("/api/v1/integrations/tesla/accounts/{}", other.id)),
+        ("DELETE", format!("/api/v1/integrations/tesla/accounts/{}", other.id)),
+        ("PUT", format!("/api/v1/integrations/tesla/accounts/{}/cars", other.id)),
+    ] {
+        let pw = "a long enough password here";
+        let r = match m {
+            "GET" => some.get(&path).await,
+            "PATCH" => some.patch(&path, json!({ "version": 1, "paused": true, "confirm_password": pw })).await,
+            "DELETE" => some.delete(&path, json!({ "confirm_password": pw })).await,
+            _ => some.put(&path, json!({ "version": 1, "items": [] })).await,
+        };
+        assert_eq!((r.status, r.json()), (404, missing.json()), "{m} {path}");
+    }
+    // account-wide changes: for an admin who sees every car (the account reads cars they do not see)
+    let pw = "a long enough password here";
+    for (m, path, body) in [
+        (
+            "PATCH",
+            format!("/api/v1/integrations/tesla/accounts/{}", both.id),
+            json!({ "version": both.version, "paused": true, "confirm_password": pw }),
+        ),
+        ("DELETE", format!("/api/v1/integrations/tesla/accounts/{}", both.id), json!({ "confirm_password": pw })),
+        (
+            "POST",
+            "/api/v1/integrations/tesla/accounts".to_string(),
+            json!({ "refresh_token": "made-up-refresh-token-0002", "confirm_password": pw }),
+        ),
+        ("POST", "/api/v1/integrations/tesla/sign-in".to_string(), json!({ "region": "global" })),
+        (
+            "POST",
+            "/api/v1/integrations/tesla/sign-in/si1".to_string(),
+            json!({ "pasted_url": "https://auth.tesla.com/void/callback?code=x", "confirm_password": pw }),
+        ),
+        (
+            "PATCH",
+            "/api/v1/integrations/tesla".to_string(),
+            json!({ "version": 1, "poll": { "idle_ms": 120000 }, "confirm_password": pw }),
+        ),
+    ] {
+        let r = match m {
+            "PATCH" => some.patch(&path, body).await,
+            "DELETE" => some.delete(&path, body).await,
+            _ => some.post(&path, body).await,
+        };
+        assert_eq!((r.status, r.code().as_deref()), (403, Some("not_allowed")), "{m} {path}: {}", r.text());
+    }
+    assert!(w.svc.account(&both.id).is_ok_and(|a| !a.paused));
+    // the matches: only their vehicle, only to their car or out; never a hidden one, a hidden car or a new car
+    let cars = format!("/api/v1/integrations/tesla/accounts/{}/cars", both.id);
+    for item in [
+        json!({ "vehicle": "tv2", "match": null }),
+        json!({ "vehicle": "tv3", "match": format!("c{mine}") }),
+        json!({ "vehicle": "tv1", "match": hid }),
+        json!({ "vehicle": "tv1", "match": "new" }),
+    ] {
+        let r = some.put(&cars, json!({ "version": both.version, "items": [item.clone()] })).await;
+        assert_eq!((r.status, r.code().as_deref()), (422, Some("invalid")), "{item}: {}", r.text());
+        leaks(&r);
+    }
+    let r = some
+        .put(&cars, json!({ "version": both.version, "items": [{ "vehicle": "tv1", "match": "leave_out" }] }))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    leaks(&r);
+    assert_eq!(r.json()["items"], json!([]), "their vehicle left out: none of the account's they may know of");
+    let a = w.svc.account(&both.id).unwrap();
+    assert_eq!(
+        a.cars.iter().map(|c| c.matched).collect::<Vec<_>>(),
+        [Some(tesla::Match::LeaveOut), Some(car(hidden)), None]
+    );
+    // and the account is no longer theirs to see
+    let r = some.get(&format!("/api/v1/integrations/tesla/accounts/{}", both.id)).await;
+    assert_eq!(r.status, 404);
+    let o = some.get("/api/v1/integrations/tesla").await.json();
+    assert_eq!((o["enabled"].clone(), o["accounts"].clone(), o["hosts"].clone()), (json!(false), json!(0), json!([])));
+    // the admin of every car still sees it all
+    assert_eq!(admin.get("/api/v1/integrations/tesla/accounts").await.json()["items"].as_array().unwrap().len(), 2);
+}
