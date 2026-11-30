@@ -209,7 +209,7 @@ pub fn service(
             Err(_) => write(),
         }
         if let Ok(v) = serde_json::to_value(&n) {
-            events.publish(Event::Notice { notice: Arc::new(v), admins_only: true });
+            events.publish(Event::Notice { notice: Arc::new(v), admins_only: true, every_car: true });
         }
     });
     let limited: engine::tesla_in::RateLimitHook = Arc::new(move |a: &Account, until_ms: u64| {
@@ -228,7 +228,7 @@ pub fn service(
             Err(_) => write(),
         }
         if let Ok(v) = serde_json::to_value(&n) {
-            events2.publish(Event::Notice { notice: Arc::new(v), admins_only: true });
+            events2.publish(Event::Notice { notice: Arc::new(v), admins_only: true, every_car: true });
         }
     });
     let sink = engine::TeslaSink { engine: engine.clone(), on_account: Some(hook), on_rate_limit: Some(limited) };
@@ -457,6 +457,26 @@ fn last_error(accounts: &[Account]) -> Value {
     )
 }
 
+/// Why an admin of some cars may not change an account or the input's settings.
+const EVERY_CAR: &str = "Only an admin who sees every car can change a Tesla account or how the Tesla API is read: it reads every car of \
+     the account.";
+
+/// Whether `v` may know of an account's vehicle: an admin of every car of each one, an admin of some cars only of one
+/// matched to a car they see (an unmatched one may be any car).
+fn sees_vehicle(v: &Viewer, c: &tesla::AccountCar) -> bool {
+    v.sees_every_car() || matches!(c.matched, Some(Match::Car { car }) if v.sees(car))
+}
+
+/// Whether `v` may know of an account: it reads a car they see. Any other answers as one that does not exist.
+fn sees_account(v: &Viewer, a: &Account) -> bool {
+    v.sees_every_car() || a.cars.iter().any(|c| sees_vehicle(v, c))
+}
+
+/// The accounts `v` may know of.
+fn seen_accounts(svc: &TeslaService, v: &Viewer) -> Vec<Account> {
+    svc.accounts().into_iter().filter(|a| sees_account(v, a)).collect()
+}
+
 /// One vehicle of an account, with what the poller does for it and the car it most likely is (when not matched).
 fn car_json(e: &Engine, c: &tesla::AccountCar, st: Option<&AccountStatus>) -> Value {
     let poll = st.and_then(|s| s.cars.iter().find(|p| p.vehicle == c.vehicle));
@@ -478,10 +498,32 @@ fn car_json(e: &Engine, c: &tesla::AccountCar, st: Option<&AccountStatus>) -> Va
     })
 }
 
-/// An account as the API writes it (no token: `Account` holds none).
-fn account_json(e: &Engine, svc: &TeslaService, a: &Account) -> Value {
+/// An account as the API writes it (no token: `Account` holds none). For an admin of some cars only the vehicles
+/// matched to cars they see, and none of the account's own activity (when it was last read, its last problem, its
+/// requests today, Tesla's rate limit): those are of every car it reads.
+fn account_json(e: &Engine, svc: &TeslaService, a: &Account, v: &Viewer) -> Value {
     let st = svc.status().into_iter().find(|s| s.account == a.id);
-    let cars: Vec<Value> = a.cars.iter().map(|c| car_json(e, c, st.as_ref())).collect();
+    let cars: Vec<Value> = a.cars.iter().filter(|c| sees_vehicle(v, c)).map(|c| car_json(e, c, st.as_ref())).collect();
+    if !v.sees_every_car() {
+        return json!({
+            "id": a.id,
+            "label": a.label,
+            "region": a.region.word(),
+            "redirect": word(&a.redirect),
+            "hosts": tesla::Endpoints::for_region(a.region).hosts(),
+            "added_ms": a.added_ms,
+            "status": status_word(a),
+            "paused": a.paused,
+            "location": word(&a.location),
+            "running": svc.running(&a.id),
+            "last_ok_ms": null,
+            "last_error": null,
+            "polls_today": null,
+            "rate_limited_until_ms": null,
+            "cars": cars,
+            "version": a.version,
+        });
+    }
     json!({
         "id": a.id,
         "label": a.label,
@@ -502,12 +544,27 @@ fn account_json(e: &Engine, svc: &TeslaService, a: &Account) -> Value {
     })
 }
 
-async fn account_answer(app: &AppState, id: String) -> ApiResult<Value> {
+/// An account as `v` may see it: one that reads no car they see answers as one that does not exist.
+async fn account_answer(app: &AppState, id: String, v: &Viewer) -> ApiResult<Value> {
     let s = svc(app)?;
     let e = app.service::<Engine>()?;
+    let v = v.clone();
     app.blocking(move |_| {
         let a = s.account(&id).map_err(|err| failed(&s, Some(&id), err))?;
-        Ok(account_json(&e, &s, &a))
+        if !sees_account(&v, &a) {
+            return Err(ApiError::not_found("no_such_tesla_account"));
+        }
+        Ok(account_json(&e, &s, &a, &v))
+    })
+    .await
+}
+
+/// The account `id` for a change by `v`: `404` as for one that does not exist when it reads no car they see.
+async fn account_for(app: &AppState, s: &Arc<TeslaService>, id: &str, v: &Viewer) -> ApiResult<Account> {
+    let (s, id, v) = (s.clone(), id.to_string(), v.clone());
+    app.blocking(move |_| {
+        let a = s.account(&id).map_err(|e| failed(&s, Some(&id), e))?;
+        if sees_account(&v, &a) { Ok(a) } else { Err(ApiError::not_found("no_such_tesla_account")) }
     })
     .await
 }
@@ -541,14 +598,43 @@ fn token_of(body: &JsonBody, key: &str) -> ApiResult<Option<tesla::Secret>> {
 
 // ---------------------------------------------------------------- the input as a whole
 
-async fn overview(State(app): State<AppState>, Admin(_): Admin) -> ApiResult<Json<Value>> {
+/// For an admin of some cars: the accounts that read a car they see and those cars only, the hosts of those
+/// accounts, and nothing of the input's activity (requests, rate limits, problems, clients, invoices: of every car).
+async fn overview(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<Json<Value>> {
     let s = svc(&app)?;
     let e = app.service::<Engine>()?;
     app.blocking(move |_| {
-        let accounts = s.accounts();
-        let status = s.status();
         let settings = load_settings(&e);
         let c = s.cadence();
+        if !v.sees_every_car() {
+            let accounts = seen_accounts(&s, &v);
+            let mut hosts: Vec<String> = Vec::new();
+            for a in &accounts {
+                for h in tesla::Endpoints::for_region(a.region).hosts() {
+                    let h = h.to_string();
+                    if !hosts.contains(&h) {
+                        hosts.push(h);
+                    }
+                }
+            }
+            let cars = accounts.iter().flat_map(|a| &a.cars).filter(|c| sees_vehicle(&v, c)).count();
+            return Ok(Json(json!({
+                "enabled": !accounts.is_empty(),
+                "accounts": accounts.len(),
+                "cars": cars,
+                "hosts": hosts,
+                "poll": Intervals::of(&c),
+                "poll_limits": poll_limits(),
+                "polls_today": null,
+                "rate_limited_until_ms": null,
+                "last_error": null,
+                "clients_built": null,
+                "invoices": null,
+                "version": settings.version,
+            })));
+        }
+        let accounts = s.accounts();
+        let status = s.status();
         Ok(Json(json!({
             "enabled": !accounts.is_empty(),
             "accounts": accounts.len(),
@@ -576,6 +662,7 @@ async fn change_settings(
     body: JsonBody,
 ) -> ApiResult<Json<Value>> {
     body.only(&["version", "poll", "invoices", "confirm_password", "code"])?;
+    v.every_car(EVERY_CAR)?;
     let version = body.version()?;
     let invoices = body.bool("invoices")?;
     let poll = match body.get("poll") {
@@ -634,12 +721,17 @@ async fn change_settings(
     overview(State(app), Admin(v)).await
 }
 
-async fn status(State(app): State<AppState>, Admin(_): Admin, q: Params) -> ApiResult<Response> {
+/// For an admin of some cars only the cars they see, without the account's requests and rate limit (of every car).
+async fn status(State(app): State<AppState>, Admin(v): Admin, q: Params) -> ApiResult<Response> {
     q.wants_csv()?;
     let s = svc(&app)?;
+    let every = v.sees_every_car();
     let mut items = Vec::new();
     for a in s.status() {
         for c in &a.cars {
+            if !every && !c.car.is_some_and(|car| v.sees(car)) {
+                continue;
+            }
             items.push(json!({
                 "car": c.car.map(ids::car),
                 "account": a.account,
@@ -649,8 +741,8 @@ async fn status(State(app): State<AppState>, Admin(_): Admin, q: Params) -> ApiR
                 "last_poll_ms": c.last_poll_ms,
                 "next_poll_ms": c.next_poll_ms,
                 "last_data_ms": c.last_data_ms,
-                "polls_today": a.polls_today,
-                "rate_limited_until_ms": a.rate_limited_until_ms,
+                "polls_today": if every { json!(a.polls_today) } else { Value::Null },
+                "rate_limited_until_ms": if every { a.rate_limited_until_ms } else { None },
                 "streaming": c.streaming,
                 "last_error": c.last_error.as_ref().map(|e| json!({ "code": e.code, "message": e.message, "at_ms": e.at_ms })),
             }));
@@ -661,19 +753,19 @@ async fn status(State(app): State<AppState>, Admin(_): Admin, q: Params) -> ApiR
 
 // ---------------------------------------------------------------- accounts
 
-async fn list(State(app): State<AppState>, Admin(_): Admin, q: Params) -> ApiResult<Response> {
+async fn list(State(app): State<AppState>, Admin(v): Admin, q: Params) -> ApiResult<Response> {
     q.wants_csv()?;
     let s = svc(&app)?;
     let e = app.service::<Engine>()?;
     app.blocking(move |_| {
-        let items: Vec<Value> = s.accounts().iter().map(|a| account_json(&e, &s, a)).collect();
+        let items: Vec<Value> = seen_accounts(&s, &v).iter().map(|a| account_json(&e, &s, a, &v)).collect();
         crate::csv::answer(&q, "tesla-accounts", json!({ "items": items, "next": null }))
     })
     .await
 }
 
-async fn one(State(app): State<AppState>, Admin(_): Admin, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    account_answer(&app, id).await.map(Json)
+async fn one(State(app): State<AppState>, Admin(v): Admin, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    account_answer(&app, id, &v).await.map(Json)
 }
 
 fn created(v: Value) -> Response {
@@ -684,13 +776,14 @@ async fn added(app: &AppState, v: &Viewer, a: &Account, how: &str) -> ApiResult<
     let n = a.cars.len();
     let summary = format!("Added the Tesla account {} {how} ({n} car{}).", a.label, if n == 1 { "" } else { "s" });
     v.audit(app, "tesla-account-added", Some(&target("tesla", None, &a.id)), &summary).await?;
-    Ok(created(account_answer(app, a.id.clone()).await?))
+    Ok(created(account_answer(app, a.id.clone(), v).await?))
 }
 
 /// `POST /integrations/tesla/accounts` `{ label, region, refresh_token }`: checked with Tesla (one refresh, one
 /// vehicle list) before anything is kept.
 async fn add(State(app): State<AppState>, Admin(v): Admin, headers: HeaderMap, body: JsonBody) -> ApiResult<Response> {
     body.only(&["label", "region", "refresh_token", "confirm_password", "code"])?;
+    v.every_car(EVERY_CAR)?;
     let label = label_of(&body)?.unwrap_or_else(|| "Tesla account".into());
     let region = region_of(&body)?;
     let token = token_of(&body, "refresh_token")?.ok_or_else(|| ApiError::bad_input("refresh_token", "Required."))?;
@@ -704,6 +797,7 @@ async fn add(State(app): State<AppState>, Admin(v): Admin, headers: HeaderMap, b
 /// stored and nothing is sent anywhere: the address is only built.
 async fn sign_in_start(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> ApiResult<Response> {
     body.only(&["region", "redirect"])?;
+    v.every_car(EVERY_CAR)?;
     let region = region_of(&body)?;
     let redirect = match body.str("redirect")? {
         None | Some("app") => tesla::Redirect::App,
@@ -726,6 +820,7 @@ async fn sign_in_finish(
     body: JsonBody,
 ) -> ApiResult<Response> {
     body.only(&["pasted_url", "label", "confirm_password", "code"])?;
+    v.every_car(EVERY_CAR)?;
     let pasted = body.req_str("pasted_url")?.to_string();
     if pasted.len() > 8192 {
         return Err(ApiError::invalid("pasted_url", "Too long for Tesla's callback address."));
@@ -759,11 +854,8 @@ async fn change(
     };
     let token = token_of(&body, "refresh_token")?;
     let s = svc(&app)?;
-    let before = {
-        let s = s.clone();
-        let id = id.clone();
-        app.blocking(move |_| s.account(&id).map_err(|e| failed(&s, Some(&id), e))).await?
-    };
+    let before = account_for(&app, &s, &id, &v).await?;
+    v.every_car(EVERY_CAR)?;
     reconfirm(&app, &v, &body, &headers).await?;
     let change = tesla::Change { label: label.clone(), paused, location };
     let after = {
@@ -804,7 +896,7 @@ async fn change(
     if !audited {
         v.mark_audited();
     }
-    account_answer(&app, id).await.map(Json)
+    account_answer(&app, id, &v).await.map(Json)
 }
 
 /// `DELETE /integrations/tesla/accounts/{account}`: polling stops at once and the sealed file (with the tokens) is
@@ -818,10 +910,8 @@ async fn remove(
 ) -> ApiResult<Json<Value>> {
     body.only(&["confirm_password", "code"])?;
     let s = svc(&app)?;
-    let a = {
-        let (s, id) = (s.clone(), id.clone());
-        app.blocking(move |_| s.account(&id).map_err(|e| failed(&s, Some(&id), e))).await?
-    };
+    let a = account_for(&app, &s, &id, &v).await?;
+    v.every_car(EVERY_CAR)?;
     reconfirm(&app, &v, &body, &headers).await?;
     {
         let (s, id) = (s.clone(), id.clone());
@@ -837,14 +927,14 @@ async fn remove(
 
 // ---------------------------------------------------------------- the cars of an account
 
-async fn cars(State(app): State<AppState>, Admin(_): Admin, Path(id): Path<String>, q: Params) -> ApiResult<Response> {
+async fn cars(State(app): State<AppState>, Admin(v): Admin, Path(id): Path<String>, q: Params) -> ApiResult<Response> {
     q.wants_csv()?;
-    crate::csv::answer(&q, "tesla-account-cars", cars_answer(&app, id).await?)
+    crate::csv::answer(&q, "tesla-account-cars", cars_answer(&app, id, &v).await?)
 }
 
-/// An account's cars as the list `GET .../cars` answers.
-async fn cars_answer(app: &AppState, id: String) -> ApiResult<Value> {
-    let a = account_answer(app, id).await?;
+/// An account's cars as the list `GET .../cars` answers (those `v` may see).
+async fn cars_answer(app: &AppState, id: String, v: &Viewer) -> ApiResult<Value> {
+    let a = account_answer(app, id, v).await?;
     Ok(json!({ "items": a["cars"].clone(), "next": null, "version": a["version"].clone() }))
 }
 
@@ -863,10 +953,7 @@ async fn put_cars(
         return Err(ApiError::bad_input("items", "Required: a list of { vehicle, match }."));
     };
     let s = svc(&app)?;
-    let before = {
-        let (s, id) = (s.clone(), id.clone());
-        app.blocking(move |_| s.account(&id).map_err(|e| failed(&s, Some(&id), e))).await?
-    };
+    let before = account_for(&app, &s, &id, &v).await?;
     let mut changes: Vec<(String, Option<Match>)> = Vec::new();
     let mut bad = Fields::new();
     for (i, item) in items.iter().enumerate() {
@@ -879,7 +966,8 @@ async fn put_cars(
         let Some(vehicle) = m.get("vehicle").and_then(Value::as_str) else {
             return Err(ApiError::bad_input(&format!("items.{i}.vehicle"), "Required: the vehicle id (tv1)."));
         };
-        if !before.cars.iter().any(|c| c.vehicle == vehicle) {
+        // (a vehicle an admin of some cars may not know of answers as one the account does not have)
+        if !before.cars.iter().any(|c| c.vehicle == vehicle && sees_vehicle(&v, c)) {
             bad.add(&format!("items.{i}.vehicle"), "No such vehicle on this account.");
             continue;
         }
@@ -889,7 +977,14 @@ async fn put_cars(
         }
         let m = match m.get("match") {
             None | Some(Value::Null) => None,
-            Some(Value::String(w)) if w == "new" => Some(Match::New),
+            Some(Value::String(w)) if w == "new" => {
+                // (a new car would be one this admin does not see)
+                if !v.sees_every_car() {
+                    bad.add(&format!("items.{i}.match"), "Only an admin who sees every car can make a new car.");
+                    continue;
+                }
+                Some(Match::New)
+            }
             Some(Value::String(w)) if w == "leave_out" => Some(Match::LeaveOut),
             Some(Value::String(w)) => {
                 let Some(car) = ids::parse_car(w) else {
@@ -954,7 +1049,20 @@ async fn put_cars(
     if !audited {
         v.mark_audited();
     }
-    Ok(Json(cars_answer(&app, id).await?))
+    // (an admin of some cars who unmatched the last car of theirs on the account sees none of its vehicles now)
+    let e = app.service::<Engine>()?;
+    let items = app
+        .blocking(move |_| {
+            let st = s.status().into_iter().find(|x| x.account == after.id);
+            Ok(after
+                .cars
+                .iter()
+                .filter(|c| sees_vehicle(&v, c))
+                .map(|c| car_json(&e, c, st.as_ref()))
+                .collect::<Vec<Value>>())
+        })
+        .await?;
+    Ok(Json(json!({ "items": items, "next": null, "version": after.version })))
 }
 
 /// The Supercharger invoices block as `/integrations/tesla` gives it now (`None` without the Tesla API input).
