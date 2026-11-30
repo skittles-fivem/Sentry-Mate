@@ -26,6 +26,7 @@ import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
 import { srcMark, srcText, inputsLine } from '../core/source.js';
 import { dataNote } from '../shared/teslafi-data.js';
 import { vehicleInfoPanel } from './vehicle-info.js';
+import { batteryRange, batteryHigh, coldSpell, snowVariant, COLD, COLD_BUCKET_MS, COLD_LOOKBACK_MS } from './battery-temp.js';
 
 export const id = 'car';
 export const css = true;
@@ -449,13 +450,43 @@ export async function mount(ctx) {
     }
   }
 
+  /* ---------- the cold battery: the spell now, read from the battery's lowest temperatures (battery-temp.js) */
+  let cold = { cold: false, startMs: null, estimated: true }, coldFor = null, coldLearning = false;
+  async function learnCold() {
+    const c = val(now.battery_c), rr = val(now.flags?.reduced_range);
+    // warm and not said to be reduced: no spell, nothing to read
+    if (!(typeof c === 'number' && c <= COLD.off_c) && rr !== true) {
+      if (cold.cold) { cold = { cold: false, startMs: null, estimated: true }; coldFor = null; paintLive(); }
+      return;
+    }
+    const bucket = Math.floor(Date.now() / COLD_BUCKET_MS);
+    if (coldLearning || coldFor === bucket) return;
+    coldLearning = true;
+    try {
+      const to = (bucket + 1) * COLD_BUCKET_MS;
+      const r = await ctx.api.get(`cars/${encodeURIComponent(cid)}/series`, { fields: 'battery_c', agg: 'min', from_ms: to - COLD_LOOKBACK_MS, to_ms: to, max_points: 1000 });
+      if (!ctx.alive()) return;
+      const mins = r.values?.['battery_c.min'] || r.values?.battery_c || [];
+      coldFor = bucket;
+      const next = coldSpell({ tMs: r.t_ms || [], mins, nowC: val(now.battery_c), nowMs: Date.now(), reducedRange: val(now.flags?.reduced_range) });
+      if (next.cold !== cold.cold || next.startMs !== cold.startMs || next.estimated !== cold.estimated) { cold = next; paintLive(); }
+    } catch {
+      // no history: the reading now alone
+      cold = coldSpell({ nowC: val(now.battery_c), nowMs: Date.now(), reducedRange: val(now.flags?.reduced_range) });
+      paintLive();
+    } finally { coldLearning = false; }
+  }
+
   /* ---------- the live panels */
   function paintLive() {
     const n = now, c = n.charge || {}, f = n.flags || {};
     const newest = n.at_ms;
-    // temperatures: one plain 0-40 °C scale, the normal range shaded, set points beside
+    // temperatures: one plain scale (0-40 °C; to 65 °C while the pack is warmed for Supercharging or fast charging,
+    // and longer still to fit a hotter reading), the normal range shaded, set points beside
+    const bc = val(n.battery_c);
+    const br = batteryRange({ preconditioning: val(f.battery_preconditioning) === true, dc: val(c.kind) === 'dc', batteryC: typeof bc === 'number' ? bc : null });
     const scale = (cv, band) => {
-      const p = (x) => clamp(((x - 0) / 40) * 100, 0, 100);
+      const p = (x) => clamp(((x - 0) / br.max) * 100, 0, 100);
       return h('span', { class: 'temp-scale', 'aria-hidden': 'true' },
         band ? h('i', { class: 'temp-band', vars: { '--x': `${p(band[0]).toFixed(1)}%`, '--w': `${(p(band[1]) - p(band[0])).toFixed(1)}%` } }) : null,
         cv != null ? h('i', { class: 'temp-tick', vars: { '--x': `${p(cv).toFixed(1)}%` } }) : null);
@@ -465,12 +496,21 @@ export async function mount(ctx) {
       h('div', { class: 'temp-rows' },
         [['Outside', n.outside_c, null, ['summary.stat.outside_temp', 'overview.stat.outside_temp']],
           ['Cabin', n.cabin_c, [18, 24], ['summary.stat.inside_temp', 'overview.stat.inside_temp']],
-          ['Battery', n.battery_c, [15, 35], null]].map(([l, pair, band, cv]) => {
-          const row = h('div', { class: 'temp-row' }, h('span', { class: 'temp-label' }, l), h('span', { class: 'temp-val' }, aged(pair, quantity(val(pair), 'temperature', { why: val(pair) == null ? (l === 'Cabin' ? 'Not sent by this car' : 'No reading') : null }), newest)), scale(val(pair), band));
+          ['Battery', n.battery_c, br.band, null]].map(([l, pair, band, cv]) => {
+          const battery = l === 'Battery';
+          const high = battery && batteryHigh(val(pair), br);
+          // the snowflake while the battery is cold (only beside its temperature: never on the gauge)
+          const snow = battery && cold.cold && val(pair) != null ? h('span', { class: `temp-snow temp-snow--${snowVariant(cid, cold.startMs)}`, role: 'img',
+            title: cold.estimated ? 'Battery cold (estimated from its temperature): some energy and regen are limited until it warms' : 'Battery cold: some energy and regen are limited until it warms',
+            'aria-label': cold.estimated ? 'Battery cold (estimated)' : 'Battery cold' }, icon(`snow-${snowVariant(cid, cold.startMs)}`, 'ico--sm')) : null;
+          // (the snowflake ends the label's cell, so it sits right before the reading and never pushes it out)
+          const row = h('div', { class: ['temp-row', high && 'is-high'] }, h('span', { class: ['temp-label', snow && 'temp-label--snow'] }, l, snow),
+            h('span', { class: 'temp-val', title: high ? `Above the normal range${br.reason ? ` while ${br.reason}` : ''}` : null }, aged(pair, quantity(val(pair), 'temperature', { why: val(pair) == null ? (l === 'Cabin' ? 'Not sent by this car' : 'No reading') : null }), newest)), scale(val(pair), band));
           if (cv) cover(row, cv);
           return row;
         })),
-      h('div', { class: 'temp-axis', 'aria-hidden': 'true' }, h('span', null, format(0, 'temperature', { digits: 0 })), h('span', { class: 'temp-axis-key' }, h('i'), 'normal range'), h('span', null, format(40, 'temperature', { digits: 0 }))),
+      h('div', { class: 'temp-axis', 'aria-hidden': 'true' }, h('span', null, format(0, 'temperature', { digits: 0 })), h('span', { class: 'temp-axis-key' }, h('i'), 'normal range'), h('span', null, format(br.max, 'temperature', { digits: 0 }))),
+      br.reason ? h('p', { class: 'temp-note' }, `While ${br.reason}, ${format(br.band[0], 'temperature', { digits: 0 })} to ${format(br.band[1], 'temperature', { digits: 0 })} is normal for the battery.`) : null,
       setp(n.setpoint_left_c) == null && setp(n.setpoint_right_c) == null
         ? h('p', { class: 'setpoints', cover: 'overview.stat.driver_temp' }, `Climate ${(CLIMATE[val(f.climate)] || 'not known').toLowerCase()}`, h('span', { class: 'faint' }, val(f.climate) === 'off' ? ' · the car sends no set point while climate is off' : ' · no set point from this car'))
         : h('p', { class: 'setpoints', cover: 'overview.stat.driver_temp' }, 'Climate set to ', h('b', null, setp(n.setpoint_left_c) ?? '—'), ' left, ', h('b', null, setp(n.setpoint_right_c) ?? '—'), ' right', h('span', { class: 'faint' }, ` · climate ${(CLIMATE[val(f.climate)] || '—').toLowerCase()}`)));
@@ -904,6 +944,7 @@ export async function mount(ctx) {
   // in its box of a fixed size with its overlays already there: nothing on the page moves when it comes
   mountMap();
   learnSchedule();
+  learnCold();
 
   // live values: merge `now` deltas, draw again at most every 2 s
   let pend = 0;
@@ -916,7 +957,7 @@ export async function mount(ctx) {
     if (plugKey() !== before && !(scheduleHint && scheduleFor === now.location?.place?.id)) learnSchedule();
     if (pend) return;
     // (while the page scrolls the panels wait for it to rest: drawn all at once they took tens of ms of a frame)
-    pend = setTimeout(() => afterScroll(() => { pend = 0; if (!ctx.alive()) return; paintHead(); paintInputs(); paintBanner(); paintGauge(); paintPlace(); paintLive(); placeMarker(); }), 2000);
+    pend = setTimeout(() => afterScroll(() => { pend = 0; if (!ctx.alive()) return; paintHead(); paintInputs(); paintBanner(); paintGauge(); paintPlace(); paintLive(); placeMarker(); learnCold(); }), 2000);
   });
   let rowsT = 0;
   ctx.events('rows', (ev) => {

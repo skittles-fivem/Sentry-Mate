@@ -44,6 +44,7 @@
   --text-on-live: #03171A;
 
   --live: #3FE0D0;
+  --snow: #5AB6FF;   /* the cold-battery snowflake */
   --live-2: #2BBFCB;
   --live-3: #8CF2E8;
   --live-deep: #1E9FBF;
@@ -180,6 +181,7 @@
   --text-on-live: #FFFFFF;
 
   --live: #0B9488;
+  --snow: #1D78D6;
   --live-2: #0E8794;
   --live-3: #18B3A6;
   --live-deep: #0A6F7E;
