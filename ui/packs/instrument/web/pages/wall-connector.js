@@ -155,8 +155,8 @@ export function wallConnectorSection(ctx, { cars = [] } = {}) {
     const name = field({ label: 'Name', name: 'name', required: true, value: c?.name ?? '', hint: 'Your own name for it, such as Garage.', attrs: { maxlength: '64', autocomplete: 'off' } });
     const host = field({ label: 'Address or name on your network', name: 'host', path: 'host', required: true, value: c?.host ?? '', hint: 'Its IP address (best: give it a fixed one in your router) or a name such as wall-connector.local. No http:// and no port.', attrs: { autocomplete: 'off', spellcheck: 'false', placeholder: '192.0.2.10', inputmode: 'url' } });
     const cs = carsField(cars, c?.cars || []);
-    const place = field({ label: 'Place', name: 'place', path: 'place', type: 'select', value: c?.place ?? '', options: [['', 'Any place'], ...places.map((p) => [p.id, p.name])],
-      hint: 'The saved place where it hangs. With a place, only charges there are matched to it.' });
+    const place = field({ label: 'Place', name: 'place', path: 'place', type: 'select', value: c?.place ?? '', options: [['', 'No place'], ...places.map((p) => [p.id, p.name])],
+      hint: 'The saved place where it hangs. Set a place so its sessions match your cars\' charges; without one they wait as Unknown car.' });
     return { name, host, cars: cs, place, all: [name, host, cs, place] };
   }
   const draftOf = (v) => ({ name: v.name, host: v.host, cars: v.cars, place: v.place });
@@ -291,7 +291,7 @@ export function wallConnectorSection(ctx, { cars = [] } = {}) {
         ['How often', h('span', null, wcPaceText(s), ' · ', `${num(s.reads ?? 0)} reads, ${num(s.errors ?? 0)} failed`), { icon: 'pulse' }],
         ['Last error', err ? h('span', { class: 'warn' }, wcErrorText(err).replace(/\.$/, ''), err.at_ms ? h('span', { title: at(err.at_ms) }, ` (${ago(err.at_ms)})`) : '') : faint('none'), { icon: 'warn' }],
         ['Cars', wcCarsText(c.cars, carName), { icon: 'car' }],
-        ['Place', c.place ? placeName(c.place) : faint('any place'), { icon: 'pin' }],
+        ['Place', c.place ? placeName(c.place) : faint('none: its sessions wait as Unknown car'), { icon: 'pin' }],
         ['Last session', ss ? h('span', null, `${format(ss.energy_kwh, 'energy')} from the wall`, ss.end_ms ? faint(` · ended ${ago(ss.end_ms)}`) : faint(' · under way'), ss.energy_source === 'summed' ? faint(' · summed from the readings') : '') : faint('none yet'), { icon: 'bolt' }],
         ['Added', at(c.added_ms), { icon: 'calendar' }],
       ]),
