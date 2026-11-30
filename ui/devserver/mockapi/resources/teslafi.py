@@ -9,6 +9,12 @@ one that starts with `unreachable` plays TeslaFi being down (`502 teslafi_unreac
 Every change but the car matches asks for the admin's own password again (`confirm_password` or the
 `X-Sentry-Mate-Password` header) and, for an admin with two-step sign-in on, a code (the dev code is 000000), like
 the real server; the car matches take the admin session alone. No answer ever holds a token.
+
+An admin of some cars (`cars` a list, not "all") knows only of the accounts with a car matched to a car they see, and
+of those cars only (any other account is `404 no_such_teslafi_account`, like a missing one). The account's activity
+(its mode, when it was read, its problems, requests today, TeslaFi's rate limit) is every car's: null for them, as
+are the overview's counters. Everything that changes an account or the input as a whole, and the re-dating, is `403
+not_allowed` for them (after the 404); the car matches are theirs, to cars they see, never "new".
 """
 
 from __future__ import annotations
@@ -16,10 +22,10 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from ..errors import ApiError, bad_input, conflict, invalid, not_found
+from ..errors import ApiError, bad_input, conflict, invalid, not_allowed, not_found
 from ..util import DAY, MIN
 from . import invoices
-from .tesla import _only, _str, reconfirm
+from .tesla import _only, _str, every_car, reconfirm
 
 HOST = "www.teslafi.com"
 MAX_LABEL = 64
@@ -99,9 +105,32 @@ def _ask_teslafi(token):
                                                    "again in a few minutes.")
 
 
+EVERY_CAR = ("Only an admin who sees every car can change a TeslaFi account or how TeslaFi is read: it reads every "
+             "car of the account.")
+
+
+def need_every_car(req):
+    if not every_car(req):
+        raise not_allowed(EVERY_CAR)
+
+
+def sees_vehicle(req, c):
+    """An admin of every car knows of every car, an admin of some cars only of one matched to a car they see (an
+    unmatched one may be any car)."""
+    return every_car(req) or (_matched(c) and req.store.sees(req.account, c["match"]))
+
+
+def sees_account(req, a):
+    return every_car(req) or any(sees_vehicle(req, c) for c in a["cars"])
+
+
+def seen_accounts(req):
+    return [a for a in _t(req)["accounts"].values() if sees_account(req, a)]
+
+
 def _account(req):
     a = _t(req)["accounts"].get(req.params["teslafi_account"])
-    if a is None:
+    if a is None or not sees_account(req, a):
         raise not_found("no_such_teslafi_account", "There is no such TeslaFi account.")
     return a
 
@@ -209,11 +238,20 @@ def car_view(req, a, c, car_state):
 
 def account_view(req, a):
     mode, car_state = _mode(req, a)
+    cars = [car_view(req, a, c, car_state) for c in a["cars"] if sees_vehicle(req, c)]
+    if not every_car(req):
+        # the account's own activity is of every car it reads
+        return {
+            "id": a["id"], "label": a["label"], "hosts": [HOST], "added_ms": a["added_ms"],
+            "status": _status_word(a), "paused": a["paused"], "time_zone": a["time_zone"], "running": True,
+            "mode": None, "last_ok_ms": None, "last_error": None, "polls_today": None,
+            "rate_limited_until_ms": None, "tls": "1.3", "cars": cars, "version": a["version"],
+        }
     return {
         "id": a["id"], "label": a["label"], "hosts": [HOST], "added_ms": a["added_ms"], "status": _status_word(a),
         "paused": a["paused"], "time_zone": a["time_zone"], "running": True, "mode": mode,
         "last_ok_ms": a["last_ok_ms"], "last_error": a["last_error"], "polls_today": _polls_today(req, a),
-        "rate_limited_until_ms": limited_until(req, a), "tls": "1.3", "cars": [car_view(req, a, c, car_state) for c in a["cars"]], "version": a["version"],
+        "rate_limited_until_ms": limited_until(req, a), "tls": "1.3", "cars": cars, "version": a["version"],
     }
 
 
@@ -231,6 +269,16 @@ def _last_error(t):
 
 def overview(req):
     t = _t(req)
+    if not every_car(req):
+        # the accounts that read a car they see, those cars only, and none of the input's activity
+        accs = seen_accounts(req)
+        return {
+            "enabled": bool(accs), "accounts": len(accs),
+            "cars": sum(1 for a in accs for c in a["cars"] if sees_vehicle(req, c)),
+            "hosts": [HOST] if accs else [], "poll": _poll(req)["poll"], "polls": dict(PACES[_poll(req)["poll"]]),
+            "polls_today": None, "rate_limited_until_ms": None, "last_error": None, "clients_built": None,
+            "tls": None, "version": _poll(req)["version"], "invoices": None,
+        }
     return {
         "enabled": bool(t["accounts"]), "accounts": len(t["accounts"]), "cars": _n_matched(t),
         "hosts": [HOST] if t["accounts"] else [], "poll": _poll(req)["poll"], "polls": dict(PACES[_poll(req)["poll"]]),
@@ -247,6 +295,7 @@ def patch_overview(req):
     """`PATCH /integrations/teslafi` `{ version, poll }`: how often TeslaFi is read."""
     body = req.json()
     _only(body, ("version", "poll", "invoices", "confirm_password", "code"))
+    need_every_car(req)
     poll = _str(body, "poll")
     if poll is not None and poll not in PACES:
         raise invalid({"poll": "Must be often, normal or gentle."})
@@ -272,12 +321,15 @@ def patch_overview(req):
 
 def status(req):
     items = []
+    every = every_car(req)
     for a in _t(req)["accounts"].values():
+        car = next((c for c in a["cars"] if _matched(c)), None)
+        if not every and not (car and sees_vehicle(req, car)):
+            continue
         mode, car_state = _mode(req, a)
         step = _step(mode, _poll(req)["poll"])
         last = req.now - req.now % step if step else None
         until = limited_until(req, a)
-        car = next((c for c in a["cars"] if _matched(c)), None)
         items.append({
             "account": a["id"], "car": car["match"] if car else None, "vehicle": a["cars"][-1]["vehicle"]
             if a["cars"] else None, "mode": mode, "car_state": car_state, "last_request_ms": last,
@@ -286,9 +338,10 @@ def status(req):
             if mode != "off" else None,
             "last_new_ms": last if mode in ("driving", "charging", "idle") else None,
             "data": data_health(req, a)[0],
-            "polls_today": _polls_today(req, a), "rate_limited_until_ms": until, "tls": "1.3",
-            "last_error": {"code": "rate_limited", "message": "TeslaFi is limiting requests", "at_ms": until - 120_000}
-            if until else a["last_error"],
+            "polls_today": _polls_today(req, a) if every else None,
+            "rate_limited_until_ms": until if every else None, "tls": "1.3",
+            "last_error": ({"code": "rate_limited", "message": "TeslaFi is limiting requests",
+                            "at_ms": until - 120_000} if until else a["last_error"]) if every else None,
         })
     return {"items": items, "next": None}
 
@@ -297,7 +350,7 @@ def status(req):
 
 
 def list_accounts(req):
-    return {"items": [account_view(req, a) for a in _t(req)["accounts"].values()], "next": None}
+    return {"items": [account_view(req, a) for a in seen_accounts(req)], "next": None}
 
 
 def get_account(req):
@@ -307,6 +360,7 @@ def get_account(req):
 def add_account(req):
     body = req.json()
     _only(body, ("label", "token", "time_zone", "confirm_password", "code"))
+    need_every_car(req)
     label = _label(body, required=True)
     token = _token(body)
     if token is None:
@@ -340,6 +394,7 @@ def patch_account(req):
     body = req.json()
     _only(body, ("version", "label", "paused", "time_zone", "token", "confirm_password", "code"))
     a = _account(req)
+    need_every_car(req)
     label = _label(body)
     paused = body.get("paused")
     if paused is not None and not isinstance(paused, bool):
@@ -392,6 +447,7 @@ def delete_account(req):
     body = req.json(required=False)
     _only(body, ("confirm_password", "code"))
     a = _account(req)
+    need_every_car(req)
     reconfirm(req, body)
     st = req.store
     with st.lock:
@@ -408,7 +464,7 @@ def delete_account(req):
 def get_cars(req):
     a = _account(req)
     _, car_state = _mode(req, a)
-    return {"items": [car_view(req, a, c, car_state) for c in a["cars"]], "next": None, "version": a["version"]}
+    return {"items": [car_view(req, a, c, car_state) for c in a["cars"] if sees_vehicle(req, c)], "next": None, "version": a["version"]}
 
 
 def put_cars(req):
@@ -419,7 +475,9 @@ def put_cars(req):
     if not isinstance(rows, list) or not all(isinstance(x, dict) for x in rows):
         raise bad_input({"items": "Required: a list of { vehicle, match }."})
     st = req.store
-    known = {c["vehicle"]: c for c in a["cars"]}
+    # (a car an admin of some cars may not know of is one the account does not have)
+    known = {c["vehicle"]: c for c in a["cars"] if sees_vehicle(req, c)}
+    allowed = every_car(req)
     shape = 'Must be a car id, "new", "leave_out" or null.'
     bad, changes = {}, []
     for i, x in enumerate(rows):
@@ -436,6 +494,9 @@ def put_cars(req):
             continue
         if any(v == c for c, _ in changes):
             bad[f"items.{i}.vehicle"] = "Named twice."
+            continue
+        if m == "new" and not allowed:
+            bad[f"items.{i}.match"] = "Only an admin who sees every car can make a new car."
             continue
         if m not in (None, "new", "leave_out"):
             if not re.fullmatch(r"c\d+", m):
@@ -468,7 +529,10 @@ def put_cars(req):
         if changed:
             a["version"] += 1
             st.rev += 1
-    return get_cars(req)
+    # (an admin of some cars who unmatched the last car of theirs sees none of its cars now)
+    _, car_state = _mode(req, a)
+    return {"items": [car_view(req, a, c, car_state) for c in a["cars"] if sees_vehicle(req, c)], "next": None,
+            "version": a["version"]}
 
 
 # ------------------------------------------------------------------ data stored in a wrong zone, dated again
@@ -494,6 +558,7 @@ def _zone_now(req, a):
 
 def get_redate(req):
     a = _account(req)
+    need_every_car(req)
     ch = _zone_changes(req, a)
     before = (ch[0][2] if ch else None) or (ch[1][1] if len(ch) > 1 else None)
     # (the zone the data is in now, once a re-dating said it)
@@ -508,6 +573,7 @@ def post_redate(req):
     body = req.json()
     _only(body, ("zone_before", "before_ms", "confirm_password", "code"))
     a = _account(req)
+    need_every_car(req)
     zb = body.get("zone_before")
     if not isinstance(zb, str) or zb.strip() not in ZONES:
         raise invalid({"zone_before": "Must be the time zone the times were read in (e.g. UTC)."})
@@ -560,8 +626,10 @@ def post_redate(req):
 
 
 def notices(req):
-    """For admins: an account whose token TeslaFi refuses, or one that keeps failing."""
+    """For admins who see every car: an account whose token TeslaFi refuses, or one that keeps failing."""
     out = []
+    if not every_car(req):
+        return out
     for a in _t(req)["accounts"].values():
         if a["paused"]:
             continue

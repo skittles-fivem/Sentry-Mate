@@ -10,6 +10,12 @@ Every change but starting a sign-in and the car matches asks for the admin's own
 (`confirm_password` or the `X-Sentry-Mate-Password` header) and, for an admin with two-step sign-in on, a code
 (`code` or `X-Sentry-Mate-Code`; the dev code is 000000), like the real server; the car matches take the admin
 session alone. No answer ever holds a token.
+
+An admin of some cars (`cars` a list, not "all") knows only of the accounts with a vehicle matched to a car they see,
+and of those vehicles only (an account of other vehicles is `404 no_such_tesla_account`, like a missing one). The
+account's activity (when it was read, its problems, requests today, Tesla's rate limit) is every car's: null for
+them, as are the overview's counters. Everything that changes an account or the input as a whole is `403
+not_allowed` for them (after the 404); the car matches are theirs, to cars they see, never "new".
 """
 
 from __future__ import annotations
@@ -18,7 +24,7 @@ import re
 import secrets
 from urllib.parse import parse_qs, unquote_to_bytes, urlencode, urlsplit
 
-from ..errors import ApiError, bad_input, conflict, invalid, not_found
+from ..errors import ApiError, bad_input, conflict, invalid, not_allowed, not_found
 from ..store import DEV_PASSWORD, take_code
 from ..util import DAY, MIN
 from . import invoices
@@ -160,9 +166,36 @@ def _ask_tesla(token):
                                                  "in a few minutes.")
 
 
+EVERY_CAR = ("Only an admin who sees every car can change a Tesla account or how the Tesla API is read: it reads "
+             "every car of the account.")
+
+
+def every_car(req):
+    return req.account is not None and req.account["cars"] == "all"
+
+
+def need_every_car(req):
+    if not every_car(req):
+        raise not_allowed(EVERY_CAR)
+
+
+def sees_vehicle(req, c):
+    """An admin of every car knows of every vehicle, an admin of some cars only of one matched to a car they see (an
+    unmatched one may be any car)."""
+    return every_car(req) or (c["match"] not in (None, "new", "leave_out") and req.store.sees(req.account, c["match"]))
+
+
+def sees_account(req, a):
+    return every_car(req) or any(sees_vehicle(req, c) for c in a["cars"])
+
+
+def seen_accounts(req):
+    return [a for a in _t(req)["accounts"].values() if sees_account(req, a)]
+
+
 def _account(req):
     a = _t(req)["accounts"].get(req.params["tesla_account"])
-    if a is None:
+    if a is None or not sees_account(req, a):
         raise not_found("no_such_tesla_account", "There is no such Tesla account.")
     return a
 
@@ -223,13 +256,23 @@ def car_view(req, a, c):
 
 
 def account_view(req, a):
+    cars = [car_view(req, a, c) for c in a["cars"] if sees_vehicle(req, c)]
+    if not every_car(req):
+        # the account's own activity is of every car it reads
+        return {
+            "id": a["id"], "label": a["label"], "region": a["region"], "redirect": a["redirect"],
+            "hosts": list(HOSTS[a["region"]]), "added_ms": a["added_ms"], "status": _status_word(a),
+            "paused": a["paused"], "location": a["location"], "running": True,
+            "last_ok_ms": None, "last_error": None, "polls_today": None, "rate_limited_until_ms": None,
+            "cars": cars, "version": a["version"],
+        }
     return {
         "id": a["id"], "label": a["label"], "region": a["region"], "redirect": a["redirect"],
         "hosts": list(HOSTS[a["region"]]), "added_ms": a["added_ms"], "status": _status_word(a),
         "paused": a["paused"], "location": a["location"], "running": True,
         "last_ok_ms": a["last_ok_ms"], "last_error": a["last_error"], "polls_today": _polls_today(req, a),
         "rate_limited_until_ms": limited_until(req, a),
-        "cars": [car_view(req, a, c) for c in a["cars"]], "version": a["version"],
+        "cars": cars, "version": a["version"],
     }
 
 
@@ -306,6 +349,17 @@ def _utc_minute(ms):
 
 def overview(req):
     t = _t(req)
+    if not every_car(req):
+        # the accounts that read a car they see, those cars only, and none of the input's activity
+        accs = seen_accounts(req)
+        return {
+            "enabled": bool(accs), "accounts": len(accs),
+            "cars": sum(1 for a in accs for c in a["cars"] if sees_vehicle(req, c)),
+            "hosts": sorted({h for a in accs for h in HOSTS[a["region"]]}),
+            "poll": dict(poll(req)), "poll_limits": poll_limits(), "polls_today": None,
+            "rate_limited_until_ms": None, "last_error": None, "clients_built": None,
+            "version": t["settings"]["version"], "invoices": None,
+        }
     return {
         "enabled": bool(t["accounts"]), "accounts": len(t["accounts"]), "cars": _matched(t), "hosts": _hosts(t),
         "poll": dict(poll(req)), "poll_limits": poll_limits(),
@@ -320,6 +374,7 @@ def overview(req):
 def patch_overview(req):
     body = req.json()
     _only(body, ("version", "poll", "invoices", "confirm_password", "code"))
+    need_every_car(req)
     new_poll = None
     if body.get("poll") is not None:
         new_poll = _poll_of(body["poll"], POLL_DEFAULT)  # checked before the password, as the real server does
@@ -347,8 +402,11 @@ def patch_overview(req):
 
 def status(req):
     items = []
+    every = every_car(req)
     for a in _t(req)["accounts"].values():
         for c in a["cars"]:
+            if not sees_vehicle(req, c):
+                continue
             mode, state = _mode(req, a, c)
             q = poll(req)
             step = {"driving": q["driving_ms"], "charging": q["charging_ms"], "online_idle": q["idle_ms"],
@@ -361,7 +419,8 @@ def status(req):
                 "last_poll_ms": last, "next_poll_ms": until or (last + step if step else None),
                 "last_data_ms": last if mode in ("driving", "charging", "online_idle") else a["last_ok_ms"]
                 if mode != "off" else None,
-                "polls_today": _polls_today(req, a), "rate_limited_until_ms": until,
+                "polls_today": _polls_today(req, a) if every else None,
+                "rate_limited_until_ms": until if every else None,
                 "streaming": mode == "driving" and a["region"] == "global",
                 "last_error": {"code": "rate_limited", "message": "Tesla is limiting requests", "at_ms": until - 120_000}
                 if until else None,
@@ -373,7 +432,7 @@ def status(req):
 
 
 def list_accounts(req):
-    return {"items": [account_view(req, a) for a in _t(req)["accounts"].values()], "next": None}
+    return {"items": [account_view(req, a) for a in seen_accounts(req)], "next": None}
 
 
 def get_account(req):
@@ -408,6 +467,7 @@ def _new_account(req, label, region, redirect, token):
 def add_account(req):
     body = req.json()
     _only(body, ("label", "region", "refresh_token", "confirm_password", "code"))
+    need_every_car(req)
     label = _label(body, required=True)
     region = _region(body)
     token = _token(body)
@@ -424,6 +484,7 @@ def add_account(req):
 def sign_in_start(req):
     body = req.json(required=False)
     _only(body, ("region", "redirect"))
+    need_every_car(req)
     region = _region(body)
     redirect = _str(body, "redirect") or "app"
     if redirect not in REDIRECT:
@@ -468,6 +529,7 @@ def _code_from(s, pasted):
 def sign_in_finish(req):
     body = req.json()
     _only(body, ("pasted_url", "label", "confirm_password", "code"))
+    need_every_car(req)
     pasted = _str(body, "pasted_url")
     if pasted is None:
         raise bad_input({"pasted_url": "Required."})
@@ -492,6 +554,7 @@ def patch_account(req):
     body = req.json()
     _only(body, ("version", "label", "paused", "location", "refresh_token", "confirm_password", "code"))
     a = _account(req)
+    need_every_car(req)
     label = _label(body)
     paused = body.get("paused")
     if paused is not None and not isinstance(paused, bool):
@@ -543,6 +606,7 @@ def delete_account(req):
     body = req.json(required=False)
     _only(body, ("confirm_password", "code"))
     a = _account(req)
+    need_every_car(req)
     reconfirm(req, body)
     st = req.store
     with st.lock:
@@ -559,7 +623,7 @@ def delete_account(req):
 
 def get_cars(req):
     a = _account(req)
-    return {"items": [car_view(req, a, c) for c in a["cars"]], "next": None, "version": a["version"]}
+    return {"items": [car_view(req, a, c) for c in a["cars"] if sees_vehicle(req, c)], "next": None, "version": a["version"]}
 
 
 def put_cars(req):
@@ -570,7 +634,9 @@ def put_cars(req):
     if not isinstance(rows, list) or not all(isinstance(x, dict) for x in rows):
         raise bad_input({"items": "Required: a list of { vehicle, match }."})
     st = req.store
-    known = {c["vehicle"]: c for c in a["cars"]}
+    # (a vehicle an admin of some cars may not know of is one the account does not have)
+    known = {c["vehicle"]: c for c in a["cars"] if sees_vehicle(req, c)}
+    allowed = every_car(req)
     bad, changes = {}, []
     for i, x in enumerate(rows):
         extra = set(x) - {"vehicle", "match"}
@@ -586,6 +652,9 @@ def put_cars(req):
             continue
         if any(v == c for c, _ in changes):
             bad[f"items.{i}.vehicle"] = "Named twice."
+            continue
+        if m == "new" and not allowed:
+            bad[f"items.{i}.match"] = "Only an admin who sees every car can make a new car."
             continue
         if m not in (None, "new", "leave_out"):
             if not re.fullmatch(r"c\d+", m):
@@ -619,15 +688,19 @@ def put_cars(req):
         if changed:
             a["version"] += 1
             st.rev += 1
-    return get_cars(req)
+    # (an admin of some cars who unmatched the last vehicle of theirs sees none of its vehicles now)
+    return {"items": [car_view(req, a, c) for c in a["cars"] if sees_vehicle(req, c)], "next": None,
+            "version": a["version"]}
 
 
 # ------------------------------------------------------------------ for other resources
 
 
 def notices(req):
-    """For admins: an account Tesla stopped taking, or one it refuses."""
+    """For admins who see every car: an account Tesla stopped taking, or one it refuses."""
     out = []
+    if not every_car(req):
+        return out
     for a in _t(req)["accounts"].values():
         since = a["last_error"]["at_ms"] if a["last_error"] else None
         if a["state"] == "sign_in_needed":
