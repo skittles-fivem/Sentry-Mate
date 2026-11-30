@@ -744,7 +744,10 @@ async fn test(State(app): State<AppState>, v: Viewer, body: JsonBody) -> ApiResu
 
 // ---- network
 
-async fn network(State(app): State<AppState>, _v: Viewer) -> ApiResult<Json<Value>> {
+async fn network(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value>> {
+    // the Tesla, TeslaFi, local TeslaMate and Wall Connector rows say which accounts and connectors there are and
+    // when they were last used (the cars' activity): for an account that sees every car only
+    let every = v.sees_every_car();
     let e = app.service::<Engine>()?;
     let (ss, m, names, sha256, own) = app
         .blocking(move |app| {
@@ -789,10 +792,12 @@ async fn network(State(app): State<AppState>, _v: Viewer) -> ApiResult<Json<Valu
         json!({ "purpose": "mqtt", "host": (!mqtt_host.is_empty()).then_some(mqtt_host), "enabled": m.settings.enabled, "last_used_ms": mqtt_used }),
         super::release::network_row(&app),
     ];
-    outbound.extend(tesla);
-    outbound.extend(teslafi);
-    outbound.extend(super::teslamate_local::network_rows(&app));
-    outbound.extend(super::wall_connector::network_rows(&app));
+    if every {
+        outbound.extend(tesla);
+        outbound.extend(teslafi);
+        outbound.extend(super::teslamate_local::network_rows(&app));
+        outbound.extend(super::wall_connector::network_rows(&app));
+    }
     Ok(Json(json!({
         "outbound": outbound,
         "inbound": inbound,

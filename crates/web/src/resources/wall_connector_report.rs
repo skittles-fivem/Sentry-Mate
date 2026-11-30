@@ -11,13 +11,13 @@
 //! found is kept on it ([`remember`]).
 //!
 //! **Who sees what.** Every signed-in account reads it, over the cars it may see: those cars' sessions in detail,
-//! nothing of the rest: other cars' sessions (and an unknown car's, for an account that does not see every car) are
-//! left out whole, from the totals, shares, efficiency and days too, so no window it asks for shows one. Nor does
-//! such an account get the lifetime counters of a connector that may charge a car it does not see. Admins (and
-//! accounts that see every car) see the unknown car's sessions in detail. An account that is not an admin sees only
-//! the connectors that charge one of its cars (or name no car), and a connector's place only where the places
-//! allow it (a watch account: the places its cars have used); another connector is `404 no_such_wall_connector`.
-//! No address or serial number is in it.
+//! nothing of the rest: other cars' sessions (and an unknown car's, for an account that does not see every car,
+//! admin or not) are left out whole, from the totals, shares, efficiency and days too, so no window it asks for shows
+//! one. Nor does such an account get the lifetime counters of a connector that may charge a car it does not see.
+//! An account that does not see every car (an admin of some cars too) sees only the connectors that charge one of
+//! its cars (or name no car), and a connector's place only where the places allow it (a watch account: the places
+//! its cars have used); another connector is `404 no_such_wall_connector`. An admin of some cars changes the car
+//! of their own cars' sessions only. No address or serial number is in it.
 //!
 //! The sessions (`items`) download as CSV (`format=csv`).
 
@@ -415,7 +415,7 @@ fn periods(from: u64, to: u64, group: &str, tz: engine::tz::Tz) -> Option<Vec<(S
 /// Whether `v` may see connector `c`: an admin every one, another account one that charges a car it sees (or names
 /// no car).
 fn sees_connector(v: &Viewer, c: &Connector) -> bool {
-    v.is_admin() || c.cars.is_empty() || c.cars.iter().any(|car| v.sees(*car))
+    v.sees_every_car() || c.cars.is_empty() || c.cars.iter().any(|car| v.sees(*car))
 }
 
 async fn report(State(app): State<AppState>, v: Viewer, p: Params) -> ApiResult<Response> {
@@ -464,7 +464,8 @@ fn build(
     };
     let all_cars = engine::query::all_cars(e).unwrap_or_default();
     let sees_every = all_cars.iter().all(|c| v.sees(*c));
-    let sees_all = v.is_admin() || sees_every;
+    // (an unknown car's sessions may be any car's: for an account that sees every car only, admin or not)
+    let sees_all = sees_every;
     let rows: Vec<Attributed> =
         attributed(e, svc, only, from, to).into_iter().filter(|a| sees_connector(v, &a.connector)).collect();
     // the places this account may see a connector's place of
@@ -630,8 +631,22 @@ async fn assign(
     let svc: Arc<WallConnectorService> = app.service::<WallConnectorService>()?;
     let (before, name) = {
         let (svc, id) = (svc.clone(), id.clone());
-        app.blocking(move |_| {
-            let (c, _) = svc.get(&id).map_err(|_| ApiError::not_found("no_such_wall_connector"))?;
+        let v = v.clone();
+        app.blocking(move |app| {
+            let (c, _) = svc
+                .get(&id)
+                .ok()
+                .filter(|(c, _)| sees_connector(&v, c))
+                .ok_or_else(|| ApiError::not_found("no_such_wall_connector"))?;
+            // an admin of some cars changes only a session of a car they see (an unknown car's, or another car's,
+            // answers as one that does not exist)
+            if !v.sees_every_car() {
+                let e = app.service::<Engine>()?;
+                let now = attributed(&e, &svc, Some(&id), n, n + 1).into_iter().find(|a| a.session.id == n);
+                if !now.is_some_and(|a| a.car.is_some_and(|x| v.sees(x))) {
+                    return Err(ApiError::not_found("no_such_session"));
+                }
+            }
             let before = svc.assign(&id, n, car).map_err(|e| match e {
                 ServiceError::NotFound => ApiError::not_found("no_such_session"),
                 e => ApiError::server(format!("wall connector: {e}")),
