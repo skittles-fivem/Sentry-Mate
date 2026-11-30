@@ -1014,7 +1014,10 @@ fn local_teslamates_energy_added_and_range_are_its_own_and_the_tesla_api_wins() 
         let v = serde_json::to_value(tokio::task::block_in_place(|| query::now::now_view(&k.engine, car2)).unwrap())
             .unwrap();
         assert_eq!(v["car_est_range_km"], serde_json::Value::Null);
-        assert_eq!(v["charge"]["added_kwh"], serde_json::Value::Null);
+        // (the energy the charge's own samples add up to, 11 kW for ten minutes; the old reading's 12 kWh is not it)
+        let added = v["charge"]["added_kwh"]["value"].as_f64().unwrap();
+        assert!((1.0..3.0).contains(&added), "{v}");
+        assert_eq!(v["charge"]["added_kwh"]["sources"][0]["kind"], "teslamate_local");
     });
 }
 
