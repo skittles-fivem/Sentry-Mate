@@ -323,7 +323,6 @@ fn word(input: Input) -> &'static str {
         Input::TeslaApi => "tesla_api",
         Input::TeslafiApi => "teslafi_api",
         Input::TeslamateLocal => "teslamate_local",
-        Input::WallConnector => "wall_connector",
     }
 }
 

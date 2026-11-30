@@ -1535,7 +1535,6 @@ pub fn storage(
             model::Stream::TeslamateLocal => "teslamate_local",
             model::Stream::Teslamate => "teslamate",
             model::Stream::Teslafi => "teslafi",
-            model::Stream::WallConnector => "wall_connector",
         };
         let sources = || super::source_refs(&[stream.origin()]);
         for d in db.days::<model::Sample>(car, stream)? {

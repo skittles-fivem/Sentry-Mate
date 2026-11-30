@@ -7,7 +7,6 @@ carries its own `at_ms`: while the car sleeps, values keep the time they were la
 from __future__ import annotations
 
 from . import offcan, placing
-from . import healthtests
 from . import sources as S
 from .util import DAY, HOUR, MIN, r
 
@@ -222,9 +221,6 @@ def now_object(app, car_id, t):
     inputs.sort(key=S.rank(S.order_of(app.store, car_id)))
     obj["inputs"] = inputs
     obj["off_can"] = offcan.off_can(app, car_id, t, obj)
-    # the Wall Connector this car charges at now (the connector's own reading), else null
-    from .resources import wall_connector
-    obj["wall_connector"] = wall_connector.live_of_car(app, car_id, t)
     return obj
 
 
@@ -321,7 +317,6 @@ def _now_object(app, car_id, t):
         "climate": None if legacy else W(climate, flags_at),
         "battery_preconditioning": None if legacy else W(False, flags_at),
         "keep_warm": W("keep_warm" in st_reasons, flags_at),
-        "battery_health_test": healthtests.now_flag(app, car_id, t, dl * 1000),
         "accessory_power": None if legacy else W("accessory_power" in st_reasons, flags_at),
         "parking_brake": None if legacy else W(not driving, flags_at),
         "reduced_range": W(bool(reduced), flags_at),
@@ -423,9 +418,6 @@ def charge_now(app, h, cur, seg, ts, tv, flags):
     out = {k: None for k in keys}
     out["finish_ms"] = None
     out["charge_id"] = None
-    out["target_pct"] = None
-    out["to_full_kwh_basis"] = None
-    out["to_full_basis"] = None
     ch = None
     status = "disconnected"
     plugged = False
@@ -448,7 +440,6 @@ def charge_now(app, h, cur, seg, ts, tv, flags):
     out["kind"] = W(ch.ckind, ts)
     out["limit_pct"] = W(limit, ts)
     out["charge_id"] = ch.id
-    out["target_pct"] = limit if status == "charging" else None
     if c:
         out["power_kw"] = W(c["power_kw"], ts)
         out["volts_v"] = W(c["volts_v"], ts)
@@ -465,10 +456,6 @@ def charge_now(app, h, cur, seg, ts, tv, flags):
         out["to_full_kwh"] = W(r(to_full, 3), ts)
         out["to_full_min"] = W(r(mins, 0), ts)
         out["finish_ms"] = int(tv + mins * MIN) if mins is not None else None
-        # (as the server says them: the car's own energy to go, the time from this car's learned curve on a fast
-        # charger and from the power now on AC)
-        out["to_full_kwh_basis"] = "can"
-        out["to_full_basis"] = ("learned" if ch.ckind == "dc" else "power") if mins is not None else None
     else:
         f = ch.figures()
         out["power_kw"] = W(0.0, ts)

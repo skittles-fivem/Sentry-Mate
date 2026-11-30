@@ -124,13 +124,6 @@ const BY_GROUP = {
     'invoices-downloaded': 'Downloaded Supercharger invoices',
     'teslafi-account-error': 'Could not read a TeslaFi account',
     'teslafi-rate-limited': 'TeslaFi started limiting requests',
-    'wall-connector-added': 'Added a Wall Connector',
-    'wall-connector-removed': 'Removed a Wall Connector',
-    'wall-connector-paused': 'Paused a Wall Connector',
-    'wall-connector-resumed': 'Resumed a Wall Connector',
-    'wall-connector-changed': 'Changed a Wall Connector',
-    'wall-connector-tested': 'Tested a Wall Connector',
-    'wall-connector-session-assigned': 'Set the car of a Wall Connector session',
     'teslamate-local-added': 'Connected the local TeslaMate',
     'teslamate-local-changed': 'Changed the local TeslaMate',
     'teslamate-local-paused': 'Paused the local TeslaMate',
@@ -143,6 +136,9 @@ const BY_GROUP = {
     'teslamate-local-pin-mismatch': 'The local TeslaMate’s certificate changed',
     'teslamate-local-quiet': 'The local TeslaMate went quiet',
     'teslamate-local-catchup-failed': 'Could not catch up from the local TeslaMate',
+    'stream-deck-link-made': 'Made a Stream Deck link',
+    'stream-deck-link-off': 'Turned the Stream Deck link off',
+    'stream-deck-plugin-downloaded': 'Downloaded the Stream Deck plugin',
   },
   imports: {
     'import-created': 'Started an import',
@@ -278,7 +274,7 @@ export function auditItem(row, ctx = {}) {
       return item(parts.length > 1 ? `A car of a ${name} account` : `A ${name} account`, ['settings-integrations', {}], hash);
     }
     case 'teslamate': return item('Local TeslaMate', ['settings-integrations', {}], '#teslamate');
-    case 'wall-connector': return item('A Wall Connector', ['settings-integrations', {}], parts[0] ? `#wall-connector-${encodeURIComponent(parts[0])}` : '#wall-connector');
+    case 'stream-deck': return item(parts[0] === 'plugin' ? 'The Stream Deck plugin' : 'The Stream Deck link', ['settings-integrations', {}], '#stream-deck');
     case 'ui-pack': {
       const n = call(ctx.packName, parts[0]) || (parts[0] ? cap(words(parts[0])) : '');
       return item(n ? `The ${n} design` : 'A design', ['settings-display', {}]);

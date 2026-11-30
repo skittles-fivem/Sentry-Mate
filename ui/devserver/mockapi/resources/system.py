@@ -402,8 +402,6 @@ def notices(req):
         items += teslafi_notices(req)
         from .teslamate import notices as teslamate_notices
         items += teslamate_notices(req)
-        from .wall_connector import notices as wall_connector_notices
-        items += wall_connector_notices(req)
         from .fullrebuild import notices as full_notices
         items += full_notices(req)
         from .repair import notices as repair_notices

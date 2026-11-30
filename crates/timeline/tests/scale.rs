@@ -34,7 +34,7 @@ fn one_car(car: u32) -> Summary {
         b.value(t, "DI_vehicleSpeed", 40.0 + (car % 7) as f64);
         b.value(t, "BattVoltage132", 400.0);
         b.value(t, "SmoothBattCurrent132", 30.0);
-        b.value(t, "SOCUI292", 70.0);
+        b.value(t, "UI_SOC", 70.0);
     }
     let (log_samples, _) = b.finish();
 

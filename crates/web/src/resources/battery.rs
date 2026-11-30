@@ -6,21 +6,18 @@
 //! readings of the days the server works out ahead; for a day not worked out yet it waits for that a while, then may
 //! decode stored logs itself, and then runs in its turn ([`super::now::pack_answer`]).
 
-use super::now::{pack_answer, pack_list_answer, period, run, text};
-use crate::{ApiError, ApiResult, AppState, CarParam, JsonBody, Params, Viewer, ids};
+use super::now::{pack_answer, pack_list_answer, period, text};
+use crate::{ApiResult, AppState, CarParam, Params, Viewer};
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::response::Response;
-use axum::routing::{get, put};
+use axum::routing::get;
 use engine::query::battery as b;
-use serde_json::Value;
-use std::collections::HashMap;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/cars/{car}/battery", get(battery))
         .route("/api/v1/cars/{car}/battery/capacity", get(capacity))
-        .route("/api/v1/cars/{car}/battery/health-tests/{test}", put(put_health_test))
         .route("/api/v1/cars/{car}/battery-level", get(level))
         .route("/api/v1/cars/{car}/projected-range", get(projected_range))
 }
@@ -60,32 +57,4 @@ async fn projected_range(
     };
     let now_ms = app.now();
     pack_answer(&app, &v, &p, "projected-range", car, move |e| b::projected_range(e, car, &query, now_ms)).await
-}
-
-/// `PUT /cars/{car}/battery/health-tests/{test}` (admin): `{ service_health_pct }`, the percentage the owner reads in
-/// the Service mode after the test (a number from 0 to 100, or null to take it off); answers the test as
-/// `/battery`'s `health_tests` lists it. Kept apart from the tests, so a rebuild keeps it.
-async fn put_health_test(
-    State(app): State<AppState>,
-    v: Viewer,
-    CarParam(car): CarParam,
-    Path(path): Path<HashMap<String, String>>,
-    body: JsonBody,
-) -> ApiResult<axum::Json<Value>> {
-    let id =
-        path.get("test").and_then(|s| ids::parse_big(s)).ok_or_else(|| ApiError::not_found("no_such_health_test"))?;
-    body.only(&["service_health_pct"])?;
-    if !body.has("service_health_pct") {
-        return Err(ApiError::bad_input("service_health_pct", "Required: a percentage, or null."));
-    }
-    let pct = body.f64("service_health_pct")?;
-    let out = run(&app, move |e| engine::query::health_test::set_service(e, car, id, pct)).await?;
-    let target = crate::ctx::target("car", Some(car), "");
-    let name = app.car_name_now(car).await;
-    let summary = match pct {
-        Some(p) => format!("Entered the battery health the Service mode showed for a test of {name}: {p} %."),
-        None => format!("Removed the battery health entered for a test of {name}."),
-    };
-    v.audit(&app, "car-settings-changed", Some(&target), &summary).await?;
-    Ok(axum::Json(out))
 }

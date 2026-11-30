@@ -5,7 +5,7 @@
 // starts or ends (`rows` events).
 
 import * as state from '../shared/state.js';
-import { tyreView, recommendedLine, wheelGuessLine, tyresTitle } from '../shared/tyres.js';
+import { tyreView, tyresTitle } from '../shared/tyres.js';
 import { h, svg, replace, redraw, cover, cssVar, quantity, steady } from '../shared/dom.js';
 import { format, getUnits, onUnitsChange, unitLabel, convert } from '../shared/units.js';
 import { formatTime, formatDate, formatDateTime, zoneName, buckets } from '../shared/time.js';
@@ -26,8 +26,7 @@ import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
 import { srcMark, srcText, inputsLine } from '../core/source.js';
 import { dataNote } from '../shared/teslafi-data.js';
 import { vehicleInfoPanel } from './vehicle-info.js';
-import { bannerWords } from './health-test-words.js';
-import { wallNowBlock } from './wall-connector-live.js';
+import { batteryRange, batteryHigh, coldSpell, snowVariant, COLD, COLD_BUCKET_MS, COLD_LOOKBACK_MS } from './battery-temp.js';
 
 export const id = 'car';
 export const css = true;
@@ -51,9 +50,6 @@ const AWAKE = {
   accessory_power: ['Accessory power', 'Power to the outlets is kept on.'],
 };
 const CHARGE_STATUS = { disconnected: 'Unplugged', no_power: 'Plugged in, no power', about_to_charge: 'Plugged in, waiting', charging: 'Charging', complete: 'Charge complete', stopped: 'Stopped' };
-// where the energy still to add and the time to full come from (the Now's charge.to_full_kwh_basis, to_full_basis)
-const TO_ADD_BY = { can: 'the car’s own figure', limit: 'from the battery %' };
-const TO_FULL_BY = { car: 'the car’s own estimate', learned: 'by this car’s past charges', power: 'at the power now' };
 const LIMIT_BY = { pilot: 'the station', station: 'the station', cable: 'the cable', car: 'the car', screen: "the car's setting" };
 const ACTIVITY = { driving: 'Driving', charging: 'Charging', online: 'Parked, awake', online_vehicle_bus_only: 'Awake, vehicle bus only', asleep: 'Asleep', unknown: 'Unknown (no data)', updating: 'Updating' };
 const CLIMATE = { off: 'Off', on: 'On', precondition: 'Preconditioning', overheat_protect: 'Overheat protection' };
@@ -196,7 +192,6 @@ export async function mount(ctx) {
   const head = h('div');
   const inputsSlot = h('div', { class: 'now-inputs' });
   const banner = h('div');
-  const htBanner = h('div'); // while the car runs Tesla's Service mode battery health test
   const gaugeSlot = h('section', { class: 'panel gauge-panel', 'aria-label': 'Battery and range' });
   const mapEl = h('div', { class: 'map', role: 'img', 'aria-label': `Map: where ${car.name} is` });
   const placeCard = h('div', { class: 'glass-card place-card' });
@@ -208,7 +203,7 @@ export async function mount(ctx) {
   const rowMore = h('div', { class: 'now-row now-row--3' });
   const windowSlot = h('div', { class: 'car-window' });
 
-  replace(root, head, inputsSlot, banner, htBanner,
+  replace(root, head, inputsSlot, banner,
     h('div', { class: 'now-hero' }, gaugeSlot, mapPanel, todaySlot),
     h('div', { class: 'now-panels' }, rowLive, rowMore),
     windowSlot, vehicleInfoPanel(ctx));
@@ -280,14 +275,6 @@ export async function mount(ctx) {
       'Values below are from then; one recorded earlier still shows its own age.')));
   }
 
-  // Tesla's Service mode battery health test: the car drains its pack on purpose while parked, so the draw is not a fault
-  function paintHealthTest() {
-    const w = bannerWords(now.flags?.battery_health_test, tz);
-    redraw(htBanner, h('div', { class: 'stale-banner ht-banner', role: 'status', hidden: !w },
-      icon('battery'),
-      w ? h('p', null, h('b', null, `${w.lead} `), `${w.text} `, h('a', { class: 'link', href: `${ctx.link('battery')}#health-test` }, 'See the test on Battery')) : null));
-  }
-
   /* ---------- the gauge panel */
   function paintGauge() {
     const n = now, c = n.charge || {};
@@ -321,7 +308,7 @@ export async function mount(ctx) {
         }, g, label,
         h('div', { class: 'gauge-center' },
           h('div', { class: 'gauge-soc' }, soc != null ? format(soc, 'percent', { unit: false }) : '—', h('sup', null, '%')),
-          usable != null && soc != null && (usable > 0 || soc < 5) && Math.abs(usable - soc) >= 0.5 ? h('div', { class: 'gauge-caption gauge-usable', title: 'The cold battery locks part of the charge; this much can be used now.' }, `${pct(usable)} usable`, via(n.usable_soc_pct)) : null,
+          usable != null && soc != null && Math.abs(usable - soc) >= 0.5 ? h('div', { class: 'gauge-caption gauge-usable', title: 'The cold battery locks part of the charge; this much can be used now.' }, `${pct(usable)} usable`, via(n.usable_soc_pct)) : null,
           h('div', { class: 'gauge-range', cover: ['summary.stat.range_preferred', 'overview.stat.range', 'nr.dash.ideal-range'] }, aged(rangePair, format(val(rangePair), 'range'), n.at_ms)),
           h('div', { class: 'gauge-caption' }, `${ideal ? 'ideal' : 'rated'} range${n.stale ? ', last known' : ''}`))),
         h('div', { class: 'gauge-status' }, pills)),
@@ -463,13 +450,51 @@ export async function mount(ctx) {
     }
   }
 
+  /* ---------- the cold battery: the spell now, from the battery's lowest temperatures (battery-temp.js). The
+     history is read once per 15-minute bucket (also when the read fails: no retry until the next bucket) and kept;
+     each repaint works the spell out again from it and the reading now, so a new reading counts at once */
+  let coldHist = null, coldFor = null, coldLearning = false;
+  const coldNow = () => {
+    const rr = val(now.flags?.reduced_range);
+    if (!coldHist && rr !== true) return { cold: false, startMs: null, estimated: true };   // (history not read yet)
+    return coldSpell({ ...(coldHist || {}), nowC: val(now.battery_c), nowMs: Date.now(), reducedRange: rr });
+  };
+  async function learnCold() {
+    const c = val(now.battery_c), rr = val(now.flags?.reduced_range);
+    // warm and not said to be reduced: no spell, nothing to read (the next cold reading reads the history again)
+    if (!(typeof c === 'number' && c <= COLD.off_c) && rr !== true) {
+      const had = coldHist != null;
+      coldHist = null; coldFor = null;
+      if (had) paintLive();
+      return;
+    }
+    const bucket = Math.floor(Date.now() / COLD_BUCKET_MS);
+    if (coldLearning || coldFor === bucket) return;
+    coldLearning = true;
+    try {
+      const to = (bucket + 1) * COLD_BUCKET_MS;
+      const r = await ctx.api.get(`cars/${encodeURIComponent(cid)}/series`, { fields: 'battery_c', agg: 'min', from_ms: to - COLD_LOOKBACK_MS, to_ms: to, max_points: 1000 });
+      if (!ctx.alive()) return;
+      coldHist = { tMs: r.t_ms || [], mins: r.values?.['battery_c.min'] || r.values?.battery_c || [] };
+    } catch {
+      if (!ctx.alive()) return;
+      // no history: the reading now stands for this bucket, so the spell keeps the start it is given here
+      coldHist = { tMs: [bucket * COLD_BUCKET_MS], mins: [typeof c === 'number' ? c : null] };
+    } finally { coldLearning = false; coldFor = bucket; }
+    paintLive();
+  }
+
   /* ---------- the live panels */
   function paintLive() {
     const n = now, c = n.charge || {}, f = n.flags || {};
     const newest = n.at_ms;
-    // temperatures: one plain 0-40 °C scale, the normal range shaded, set points beside
+    // temperatures: one plain scale (0-40 °C; to 65 °C while the pack is warmed for Supercharging or fast charging,
+    // and longer still to fit a hotter reading), the normal range shaded, set points beside
+    const bc = val(n.battery_c);
+    const cold = coldNow();
+    const br = batteryRange({ preconditioning: val(f.battery_preconditioning) === true, dc: val(c.kind) === 'dc', batteryC: typeof bc === 'number' ? bc : null });
     const scale = (cv, band) => {
-      const p = (x) => clamp(((x - 0) / 40) * 100, 0, 100);
+      const p = (x) => clamp(((x - 0) / br.max) * 100, 0, 100);
       return h('span', { class: 'temp-scale', 'aria-hidden': 'true' },
         band ? h('i', { class: 'temp-band', vars: { '--x': `${p(band[0]).toFixed(1)}%`, '--w': `${(p(band[1]) - p(band[0])).toFixed(1)}%` } }) : null,
         cv != null ? h('i', { class: 'temp-tick', vars: { '--x': `${p(cv).toFixed(1)}%` } }) : null);
@@ -479,12 +504,21 @@ export async function mount(ctx) {
       h('div', { class: 'temp-rows' },
         [['Outside', n.outside_c, null, ['summary.stat.outside_temp', 'overview.stat.outside_temp']],
           ['Cabin', n.cabin_c, [18, 24], ['summary.stat.inside_temp', 'overview.stat.inside_temp']],
-          ['Battery', n.battery_c, [15, 35], null]].map(([l, pair, band, cv]) => {
-          const row = h('div', { class: 'temp-row' }, h('span', { class: 'temp-label' }, l), h('span', { class: 'temp-val' }, aged(pair, quantity(val(pair), 'temperature', { why: val(pair) == null ? (l === 'Cabin' ? 'Not sent by this car' : 'No reading') : null }), newest)), scale(val(pair), band));
+          ['Battery', n.battery_c, br.band, null]].map(([l, pair, band, cv]) => {
+          const battery = l === 'Battery';
+          const high = battery && batteryHigh(val(pair), br);
+          // the snowflake while the battery is cold (only beside its temperature: never on the gauge)
+          const snow = battery && cold.cold && val(pair) != null ? h('span', { class: `temp-snow temp-snow--${snowVariant(cid, cold.startMs)}`, role: 'img',
+            title: cold.estimated ? 'Battery cold (estimated from its temperature): some energy and regen are limited until it warms' : 'Battery cold: some energy and regen are limited until it warms',
+            'aria-label': cold.estimated ? 'Battery cold (estimated)' : 'Battery cold' }, icon(`snow-${snowVariant(cid, cold.startMs)}`, 'ico--sm')) : null;
+          // (the snowflake ends the label's cell, so it sits right before the reading and never pushes it out)
+          const row = h('div', { class: ['temp-row', high && 'is-high'] }, h('span', { class: ['temp-label', snow && 'temp-label--snow'] }, l, snow),
+            h('span', { class: 'temp-val', title: high ? `Above the normal range${br.reason ? ` while ${br.reason}` : ''}` : null }, aged(pair, quantity(val(pair), 'temperature', { why: val(pair) == null ? (l === 'Cabin' ? 'Not sent by this car' : 'No reading') : null }), newest)), scale(val(pair), band));
           if (cv) cover(row, cv);
           return row;
         })),
-      h('div', { class: 'temp-axis', 'aria-hidden': 'true' }, h('span', null, format(0, 'temperature', { digits: 0 })), h('span', { class: 'temp-axis-key' }, h('i'), 'normal range'), h('span', null, format(40, 'temperature', { digits: 0 }))),
+      h('div', { class: 'temp-axis', 'aria-hidden': 'true' }, h('span', null, format(0, 'temperature', { digits: 0 })), h('span', { class: 'temp-axis-key' }, h('i'), 'normal range'), h('span', null, format(br.max, 'temperature', { digits: 0 }))),
+      br.reason ? h('p', { class: 'temp-note' }, `While ${br.reason}, ${format(br.band[0], 'temperature', { digits: 0 })} to ${format(br.band[1], 'temperature', { digits: 0 })} is normal for the battery.`) : null,
       setp(n.setpoint_left_c) == null && setp(n.setpoint_right_c) == null
         ? h('p', { class: 'setpoints', cover: 'overview.stat.driver_temp' }, `Climate ${(CLIMATE[val(f.climate)] || 'not known').toLowerCase()}`, h('span', { class: 'faint' }, val(f.climate) === 'off' ? ' · the car sends no set point while climate is off' : ' · no set point from this car'))
         : h('p', { class: 'setpoints', cover: 'overview.stat.driver_temp' }, 'Climate set to ', h('b', null, setp(n.setpoint_left_c) ?? '—'), ' left, ', h('b', null, setp(n.setpoint_right_c) ?? '—'), ' right', h('span', { class: 'faint' }, ` · climate ${(CLIMATE[val(f.climate)] || '—').toLowerCase()}`)));
@@ -503,13 +537,8 @@ export async function mount(ctx) {
         isLow ? h('span', { class: 'tire-note' }, `${format(tv.against[i] - v, 'pressure')} under`) : null);
     };
     const wheel = (i) => (tv.low[i] === true ? 'wheel is-low' : 'wheel');
-    // the placard's size only a guess: say so, and where an admin sets it (the Vehicle info panel below)
-    const wheelGuess = (now) => {
-      const g = wheelGuessLine(now);
-      return g ? [' ', g.said, ctx.admin ? [' ', g.ask, ' ', h('a', { href: '#vehicle-info' }, g.action), '.'] : null] : null;
-    };
     const tyrePanel = panel({ title: 'Tyres', icon: 'tire', cover: 'summary.flag.tire_pressure_warning', side: h('span', { class: 'faint' }, agoEl(at(n.tyres_kpa?.[0]) ?? newest, tz)) },
-      h('div', { class: 'tires' },
+      h('div', { class: 'tires', title: tyresTitle(n) || null },
         tyre(TYRES[0], 0, false),
         svg('svg', { class: 'car-top', viewBox: '0 0 64 118', 'aria-hidden': 'true', focusable: 'false' },
           svg('rect', { class: wheel(0), x: 2, y: 17, width: 9, height: 22, rx: 3 }), svg('rect', { class: wheel(1), x: 53, y: 17, width: 9, height: 22, rx: 3 }),
@@ -517,8 +546,7 @@ export async function mount(ctx) {
           svg('rect', { class: 'body', x: 9, y: 3, width: 46, height: 112, rx: 19 }),
           svg('path', { class: 'glass', d: 'M15.5 36 Q32 28 48.5 36 L45.5 52 Q32 48 18.5 52 Z' }),
           svg('path', { class: 'glass', d: 'M18.5 86 Q32 90 45.5 86 L47.5 98 Q32 103 16.5 98 Z' })),
-        tyre(TYRES[1], 1, true), tyre(TYRES[2], 2, false), tyre(TYRES[3], 3, true)),
-      h('p', { class: 'note tire-rec', title: tyresTitle(n) || null }, recommendedLine(n), tv.front != null ? wheelGuess(n) : ' No tyre is flagged.'));
+        tyre(TYRES[1], 1, true), tyre(TYRES[2], 2, false), tyre(TYRES[3], 3, true)));
 
     // the car: 12 V, odometer, software, data age
     const sw = n.software || {};
@@ -636,12 +664,11 @@ export async function mount(ctx) {
       metric('Power', val(chg.power_kw) == null ? null : withVia(chg.power_kw, quantity(val(chg.power_kw), 'power')), null, { size: 'sm', why: charging ? 'No reading' : 'Not charging', cover: ['summary.stat.charger_power', 'nr.dash.charging-power', 'overview.stat.charging_power'] }),
       metric('Volts', val(chg.volts_v), 'voltage', { size: 'sm', why: charging ? 'No reading' : 'Not charging', cover: 'overview.stat.ac_voltage', explain: val(chg.kind) === 'dc' ? "the charger's" : null }),
       metric('Amps', val(chg.amps_a), 'current', { size: 'sm', why: charging ? 'No reading' : 'Not charging', cover: 'nr.dash.charging-current', explain: val(chg.phases) ? `${val(chg.phases)} ${val(chg.phases) === 1 ? 'phase' : 'phases'}${val(chg.pilot_a) ? `, station allows ${format(val(chg.pilot_a), 'current')}` : ''}${LIMIT_BY[val(chg.limit_source)] && !['pilot', 'station'].includes(val(chg.limit_source)) ? `; held by ${LIMIT_BY[val(chg.limit_source)]}` : ''}` : null }),
-      metric('Added', val(chg.added_kwh) == null ? null : withVia(chg.added_kwh, quantity(val(chg.added_kwh), 'energy')), null, { size: 'sm', cover: 'summary.stat.energy_added', explain: val(chg.added_kwh) != null && charging ? 'since this charge began' : null, why: charging ? 'Not known yet' : 'No charge under way' }),
+      metric('Added', val(chg.added_kwh) == null ? null : withVia(chg.added_kwh, quantity(val(chg.added_kwh), 'energy')), null, { size: 'sm', cover: 'summary.stat.energy_added', why: 'No charge under way' }),
       metric('Charge limit', val(chg.limit_pct) == null ? null : withVia(chg.limit_pct, quantity(val(chg.limit_pct), 'percent')), null, { size: 'sm', cover: 'summary.stat.charge_limit', explain: val(chg.limit_pct) != null ? 'set on the car' : null, why: plugged ? 'Not sent yet' : 'Not plugged in' }),
-      metric('Still to add', val(chg.to_full_kwh), 'energy', { size: 'sm', explain: val(chg.to_full_kwh) != null && (chg.target_pct ?? val(chg.limit_pct)) != null ? `to ${pct(chg.target_pct ?? val(chg.limit_pct))}${chg.target_pct === 100 && val(chg.limit_pct) !== 100 ? ' (battery health test)' : ''}${TO_ADD_BY[chg.to_full_kwh_basis] ? `, ${TO_ADD_BY[chg.to_full_kwh_basis]}` : ''}` : null, why: plugged ? 'Not known yet' : 'Not plugged in' }),
-      metric('Time to full', val(chg.to_full_min) != null ? withVia(chg.to_full_min, quantity(val(chg.to_full_min) * 60000, 'duration')) : null, null, { size: 'sm', cover: ['summary.stat.remaining_time', 'nr.dash.time-to-full'], explain: val(chg.to_full_min) != null ? TO_FULL_BY[chg.to_full_basis] || null : null, why: charging ? 'Not known yet' : 'No charge under way' }),
-      metric('Done at', chg.finish_ms ? when(chg.finish_ms, tz) : null, null, { size: 'sm', cover: 'summary.stat.expected_finish', explain: chg.finish_ms ? `${formatDate(chg.finish_ms, tz, { weekday: false })}, ${zoneName(chg.finish_ms, tz)} (the car's time)` : null, why: charging ? 'Not known yet' : 'No charge under way' })),
-    wallNowBlock(n.wall_connector));
+      metric('Still to add', val(chg.to_full_kwh), 'energy', { size: 'sm', explain: val(chg.limit_pct) != null ? `to ${pct(val(chg.limit_pct))}` : null, why: plugged ? 'Not known yet' : 'Not plugged in' }),
+      metric('Time to full', val(chg.to_full_min) != null ? withVia(chg.to_full_min, quantity(val(chg.to_full_min) * 60000, 'duration')) : null, null, { size: 'sm', cover: ['summary.stat.remaining_time', 'nr.dash.time-to-full'], why: charging ? 'Not known yet' : 'No charge under way' }),
+      metric('Done at', chg.finish_ms ? when(chg.finish_ms, tz) : null, null, { size: 'sm', cover: 'summary.stat.expected_finish', explain: chg.finish_ms ? `${formatDate(chg.finish_ms, tz, { weekday: false })}, ${zoneName(chg.finish_ms, tz)} (the car's time)` : null, why: charging ? 'Not known yet' : 'No charge under way' })));
 
     redraw(rowLive, temps, tyrePanel, vehicle, why);
     redraw(rowMore, chargePanel, flags, offPanel);
@@ -909,7 +936,7 @@ export async function mount(ctx) {
     [now, settings] = await Promise.all([nowP, settingsP]);
   } catch (e) { ctx.fail(e); return; }
   if (!ctx.alive()) return;
-  paintHead(); paintInputs(); paintBanner(); paintHealthTest(); paintGauge(); paintPlace(); paintLive();
+  paintHead(); paintInputs(); paintBanner(); paintGauge(); paintPlace(); paintLive();
   ctx.setTitle('Overview');
   const todayP = paintToday();
   await Promise.all([windowP, todayP]);
@@ -919,6 +946,7 @@ export async function mount(ctx) {
   // in its box of a fixed size with its overlays already there: nothing on the page moves when it comes
   mountMap();
   learnSchedule();
+  learnCold();
 
   // live values: merge `now` deltas, draw again at most every 2 s
   let pend = 0;
@@ -931,7 +959,7 @@ export async function mount(ctx) {
     if (plugKey() !== before && !(scheduleHint && scheduleFor === now.location?.place?.id)) learnSchedule();
     if (pend) return;
     // (while the page scrolls the panels wait for it to rest: drawn all at once they took tens of ms of a frame)
-    pend = setTimeout(() => afterScroll(() => { pend = 0; if (!ctx.alive()) return; paintHead(); paintInputs(); paintBanner(); paintHealthTest(); paintGauge(); paintPlace(); paintLive(); placeMarker(); }), 2000);
+    pend = setTimeout(() => afterScroll(() => { pend = 0; if (!ctx.alive()) return; paintHead(); paintInputs(); paintBanner(); paintGauge(); paintPlace(); paintLive(); placeMarker(); learnCold(); }), 2000);
   });
   let rowsT = 0;
   ctx.events('rows', (ev) => {

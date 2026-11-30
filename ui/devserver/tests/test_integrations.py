@@ -113,7 +113,7 @@ class Mqtt(ServerCase):
         net = self.c.get("/api/v1/network")
         out = {x["purpose"]: x for x in net["outbound"]}
         self.assertEqual(set(out), {"geocoding", "tiles", "geonames_download", "mqtt", "release_check", "tesla",
-                                    "teslafi", "teslamate_mqtt", "teslamate_db", "wall_connector"})
+                                    "teslafi", "teslamate_mqtt", "teslamate_db"})
         self.assertFalse(out["geocoding"]["enabled"])  # offline address lookup: nothing leaves
         self.assertEqual(out["tiles"]["host"], "tile.openstreetmap.org")
         self.assertEqual(out["tiles"]["hosts"], ["tile.openstreetmap.org", "server.arcgisonline.com"])

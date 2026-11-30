@@ -289,7 +289,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ApiError(405, "method_not_allowed", f"{path} answers {allow}.", headers={"Allow": allow})
             resources.moving.advance(app.store, app.clock.now())  # a move or restore here that finished
             uploads.advance(app, app.clock.now())  # the made-up upload cadence (mockapi/uploads.py)
-            session, cookie = self.session()
+            # the Stream Deck link's routes: their own token, never a session (nor its car checks), as the real guard
+            deck = path == "/api/v1/deck/now" or path.startswith("/api/v1/deck/now/")
+            session, cookie = (None, None) if deck else self.session()
             if m != "GET" and self.headers.get(CSRF_HEADER) != "1":
                 raise csrf()
             if m != "GET" and not path.startswith(MOVED_STILL_OPEN) and \

@@ -125,6 +125,9 @@ pub const CODES: &[Code] = &[
     c("sign-out", S, Some("session"), "Signed out"),
     c("signed-out", S, Some("session"), "Was signed out: two-step sign-in is required outside the home network"),
     c("storage-compacted", SET, Some("server"), "Started packing the stored data"),
+    c("stream-deck-link-made", INT, Some("stream-deck"), "Made a Stream Deck link"),
+    c("stream-deck-link-off", INT, Some("stream-deck"), "Turned the Stream Deck link off"),
+    c("stream-deck-plugin-downloaded", INT, Some("stream-deck"), "Downloaded the Stream Deck plugin"),
     c("table-repaired", CARS, Some("car"), "Repaired a car's drives table"),
     c("tesla-account-added", INT, Some("tesla"), "Added a Tesla account"),
     c("tesla-account-changed", INT, Some("tesla"), "Changed a Tesla account"),
@@ -176,18 +179,6 @@ pub const CODES: &[Code] = &[
     c("ui-pack-installed", SET, Some("ui-pack"), "Added a design"),
     c("ui-pack-removed", SET, Some("ui-pack"), "Removed a design"),
     c("update-version", CARS, Some("update"), "Named the version of a software update"),
-    c("wall-connector-added", INT, Some("wall-connector"), "Added a Wall Connector"),
-    c("wall-connector-changed", INT, Some("wall-connector"), "Changed a Wall Connector"),
-    c("wall-connector-paused", INT, Some("wall-connector"), "Paused a Wall Connector"),
-    c("wall-connector-removed", INT, Some("wall-connector"), "Removed a Wall Connector"),
-    c("wall-connector-resumed", INT, Some("wall-connector"), "Resumed a Wall Connector"),
-    c(
-        "wall-connector-session-assigned",
-        INT,
-        Some("wall-connector"),
-        "Said which car a Wall Connector session charged",
-    ),
-    c("wall-connector-tested", INT, None, "Tested a Wall Connector"),
 ];
 
 /// The table's entry for a code.

@@ -25,12 +25,14 @@ release = { path = "../release" }
 tesla = { path = "../tesla" }
 teslafi = { path = "../teslafi" }
 tmlocal = { path = "../tmlocal" }
-wallconnector = { path = "../wallconnector" }
 trust = { path = "../trust" }
 vault = { path = "../vault" }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "matched-path"] }
 base64 = "0.22"
 bytes = "1"
+# the car's clock for the Stream Deck link's "Done at"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
 crc32fast = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures-core = "0.3"
@@ -46,6 +48,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+subtle = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 tower = { version = "0.5", features = ["util"] }

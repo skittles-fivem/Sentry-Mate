@@ -42,6 +42,18 @@
   page, or `token new --key`): car keys are in every log name, so they are not secret, and a token handed out for one
   car could otherwise upload into another car's history, block its log names or pair its own signing key with it. Wrong tokens are rate limited per address; a right
   token is never refused because of wrong ones.
+- **The Stream Deck link** (Settings → Integrations, admins only, off until made) reads live values without signing
+  in, so it is kept narrow: its token opens `GET /api/v1/deck/now[/<stat>]` and nothing else (no session is read
+  there, and no other route reads the token), it answers only the cars the admin picked (another car, by id or name,
+  answers `404 no_such_car` exactly as a car that does not exist), and it never answers a position, place or
+  address. Making it asks for the admin's password again (and the two-step code) and is audited, as are a new link
+  (the old one stops at once), turning it off and downloading the plugin. The token is 32 random bytes, shown once;
+  the server keeps only its SHA-256 (sealed in `web/stream-deck.sealed`) and compares in constant time. The right
+  token may ask 120 times a minute; wrong tokens are counted per address (20 in 10 minutes, then `429`) and never
+  slow the right one down. Like every route it answers only over TLS. The link carries `pin=cert:<SHA-256>` of the
+  server's certificate: the plugin checks each connection's certificate against it before it sends the token (in
+  the `Authorization` header), and refuses a plain `http://` link unless it is `127.0.0.1` or `::1`. A plain export
+  leaves the link out: the new server has its own certificate, so an admin makes a new link there.
 - Every log's ECDSA P-256 signature is checked against the key the car key is paired with. A log signed by another
   key is kept and marked failed, and not used until the owner trusts that key (`keys trust`, after a `yes`). Only
   a key that signed some of the car key's logs can be trusted. Deleted, swapped or reordered logs show in the
@@ -85,8 +97,6 @@
   - **Local TeslaMate**: to the owner's own TeslaMate MQTT broker (`teslamate_mqtt`) and, when turned on, its
     database (`teslamate_db`), at the host and port an admin typed, once an admin adds them. See
     [The local TeslaMate input](#the-local-teslamate-input).
-  - **Wall Connector**: to each Tesla Wall Connector an admin adds (`wall_connector`), at the address typed, which must
-    be on the local network; plain HTTP, four `GET`s only. See [The Wall Connector input](#the-wall-connector-input).
   - **A move**: a new server, during a move you started, connects to the old server's upload port, and nowhere else.
 
   With none of these turned on, Sentry Mate makes no outgoing connection at all.
@@ -349,34 +359,6 @@ and optionally its PostgreSQL database to catch up on what MQTT missed.
   into no car here until an admin says which car it is.
 - Data from TeslaMate is not signed like SMO's logs. Every value says where it came from (`teslamate_local`, "Data
   from local TeslaMate"); SMO's, the Tesla API's and TeslaFi's data win over it where they cover the same time.
-
-## The Wall Connector input
-
-For owners with a Tesla Wall Connector (Gen 3), the server can read the charger's own measurements on the home
-network.
-
-- **Off until an admin adds one.** Before that the server starts nothing for it and makes no connection. Removing a
-  connector stops reading it at once and deletes its settings and its session log.
-- **Only the four reads.** `GET /api/1/vitals`, `/api/1/lifetime`, `/api/1/version` and `/api/1/wifi_status`, and
-  nothing else: there is no code that could send a `POST` or anything that changes the connector. No redirect is
-  followed, each read has a connect and a request timeout, and at most 64 KB of an answer is read.
-- **Plain HTTP, and why that is acceptable.** The connector serves its API on port 80 without TLS and without a
-  sign-in, so the server reads it over plain HTTP. No password, token or cookie exists or is sent: a request carries
-  the fixed path and a fixed User-Agent only. What comes back is what the connector shows any device on that network.
-- **Only the owner's own network.** The address the admin typed (an IP address or a host name) is looked up, and every
-  address it gives must be private, shared, link-local, loopback or IPv6 unique-local; anything on the internet is
-  refused (`not_local`) before any connection, so this setting cannot make the server fetch from the internet. The
-  connection goes to the address that was checked. Each connector is a `wall_connector` row in `/network`.
-- **Admins only.** Every page and call about it is for admins (reads included), and every change writes an audit
-  entry. Adding, changing, pausing or removing a connector asks for the admin's password again (and the two-step code
-  when it is on); the test (one read of `/api/1/version` before saving) takes the admin's session alone and is
-  audited too.
-- **The serial number is identity.** It is shown to admins only, never kept in the ring of recent reads, written to
-  the audit log or put in a plain export. The settings and session logs are sealed in the vault
-  (`wall-connector/` in the data folder), as the sessions say when someone was home.
-- Data from the Wall Connector is labelled as its own ("Data from the Wall Connector") and is never mixed into a car's
-  history: it is shown beside a charge (its energy from the wall, the charging efficiency) and on the car's "Charging
-  now" card.
 
 ## The release check
 

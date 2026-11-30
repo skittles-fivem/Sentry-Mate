@@ -207,24 +207,3 @@ fn the_chassis_bus_named_wheels_are_mapped() {
     // no recommended pressure sent: no judgment
     assert_eq!((x.extra.tire_recommended_front_bar, x.extra.tire_low), (None, None));
 }
-
-#[test]
-fn the_pack_pages_give_the_buffer_and_the_energy_still_to_charge_and_sna_gives_none() {
-    let mut b = Bench::new();
-    for s in 0..6 {
-        let t = f64::from(s) + 0.5;
-        // 0x352 page 1: the buffer, the expected energy and what the pack still takes (65535 is SNA)
-        let to_go = if s < 4 { 48.64 } else { 1310.7 };
-        b.send(
-            t,
-            0,
-            0x352,
-            &[("BMS_energyStatusIndex", 1.0), ("BMS_energyBuffer", 3.4), ("BMS_energyToChargeComplete", to_go)],
-        );
-    }
-    let s = b.finish();
-    let x = &s[&2].extra;
-    assert_eq!(x.buffer_kwh, Some(3.4));
-    assert_eq!(x.energy_to_charge_kwh, Some(48.64));
-    assert_eq!(s[&5].extra.energy_to_charge_kwh, None, "SNA is not a reading");
-}

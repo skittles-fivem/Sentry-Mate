@@ -107,8 +107,6 @@ impl FuseParams {
             (0, Input::Smo) => 0,
             (0 | 1, Input::Smo | Input::TeslaApi | Input::TeslafiApi | Input::TeslamateLocal) => self.margin_ms(),
             (_, Input::Smo | Input::TeslaApi | Input::TeslafiApi | Input::TeslamateLocal) => self.lower_margin_ms(),
-            // in no car's order: nothing of it is read for a car
-            (_, Input::WallConnector) => 0,
         }
     }
 }

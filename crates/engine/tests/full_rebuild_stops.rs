@@ -114,8 +114,7 @@ fn minute(i: u64, what: Minute) -> (String, Vec<u8>, Vec<u8>) {
         log += &frame(t + 3, &[("BMS_uiChargeStatus", if charging { 3.0 } else { 0.0 })]);
         if k % 10 == 0 {
             log += &frame(t + 4, &[("UI_odometer", 12_345.0 + i as f64 * 0.5)]);
-            log += &frame(t + 5, &[("SOCUI292", 70.0)]);
-            log += &frame(t + 5, &[("UI_Range", 200.0)]);
+            log += &frame(t + 5, &[("UI_SOC", 70.0), ("UI_Range", 200.0)]);
             log += &frame(t + 6, &[("GPSLatitude04F", LAT), ("GPSLongitude04F", LON), ("GPSAccuracy04F", 5.0)]);
         }
     }

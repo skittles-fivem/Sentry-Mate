@@ -242,8 +242,6 @@ impl CarMeta {
                 last_ms: &mut self.tmlocal_last_ms,
                 received_ms: &mut self.tmlocal_received_ms,
             }),
-            // no car's input
-            model::Input::WallConnector => None,
         }
     }
 
@@ -254,7 +252,6 @@ impl CarMeta {
             model::Input::TeslaApi => Some(&self.api_days),
             model::Input::TeslafiApi => Some(&self.teslafi_days),
             model::Input::TeslamateLocal => Some(&self.tmlocal_days),
-            model::Input::WallConnector => None,
         }
     }
 
@@ -265,7 +262,6 @@ impl CarMeta {
             model::Input::TeslaApi => (self.api_last_ms, self.api_received_ms),
             model::Input::TeslafiApi => (self.teslafi_last_ms, self.teslafi_received_ms),
             model::Input::TeslamateLocal => (self.tmlocal_last_ms, self.tmlocal_received_ms),
-            model::Input::WallConnector => (None, None),
         }
     }
 
@@ -947,36 +943,6 @@ pub(crate) fn put_waiting_keys(db: &Db, keys: &BTreeMap<String, WaitingKey>) -> 
     put(db, NS, "keys/waiting", keys)
 }
 
-/// The car's battery health tests found in its history, oldest first (worked out from the samples, made again by a
-/// full rebuild).
-pub(crate) fn health_tests(db: &Db, car: CarId) -> Result<Vec<model::HealthTest>> {
-    Ok(kept(db, NS, &format!("car/{car}/health/tests"))?.unwrap_or_default())
-}
-
-pub(crate) fn put_health_tests(db: &Db, car: CarId, tests: &[model::HealthTest]) -> Result<()> {
-    let key = format!("car/{car}/health/tests");
-    if tests.is_empty() {
-        db.kv().delete(NS, &key)?;
-        return Ok(());
-    }
-    put(db, NS, &key, &tests)
-}
-
-/// What the owner read in the Service mode for each health test (by its id), %: theirs, never worked out, so it
-/// stays through a full rebuild.
-pub(crate) fn health_service(db: &Db, car: CarId) -> Result<BTreeMap<u64, f64>> {
-    Ok(get(db, NS, &format!("car/{car}/health/service"))?.unwrap_or_default())
-}
-
-pub(crate) fn put_health_service(db: &Db, car: CarId, m: &BTreeMap<u64, f64>) -> Result<()> {
-    let key = format!("car/{car}/health/service");
-    if m.is_empty() {
-        db.kv().delete(NS, &key)?;
-        return Ok(());
-    }
-    put(db, NS, &key, m)
-}
-
 pub(crate) fn month_of(ms: u64) -> String {
     let (y, m, _) = trust::name::civil_from_days(i64::try_from(ms / DAY_MS).unwrap_or(0));
     format!("{y:04}-{m:02}")
@@ -1149,7 +1115,6 @@ fn api_key(car: CarId, input: model::Input, d: u32) -> String {
         model::Input::TeslaApi => "api",
         model::Input::TeslafiApi => "teslafi_api",
         model::Input::TeslamateLocal => "teslamate_local",
-        model::Input::WallConnector => "wall_connector",
     };
     format!("car/{car}/{word}/{d}")
 }
@@ -1276,7 +1241,6 @@ fn api_meta_key(car: CarId, input: model::Input) -> Option<String> {
         model::Input::TeslaApi => Some(format!("car/{car}/api_meta")),
         model::Input::TeslafiApi => Some(format!("car/{car}/teslafi_api_meta")),
         model::Input::TeslamateLocal => Some(format!("car/{car}/teslamate_local_api_meta")),
-        model::Input::WallConnector => None,
     }
 }
 
@@ -1307,7 +1271,7 @@ pub struct TeslafiOffCan {
 /// Tesla API (kept in its `api_meta`).
 fn off_can_key(car: CarId, input: model::Input) -> Option<String> {
     match input {
-        model::Input::Smo | model::Input::TeslaApi | model::Input::WallConnector => None,
+        model::Input::Smo | model::Input::TeslaApi => None,
         model::Input::TeslafiApi => Some(format!("car/{car}/teslafi_off_can")),
         model::Input::TeslamateLocal => Some(format!("car/{car}/teslamate_local_off_can")),
     }

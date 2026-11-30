@@ -182,10 +182,6 @@ pub trait Point:
     fn columns() -> &'static [Col<Self>];
 }
 
-/// The first tag of the columns added after the first release of the format. A day that has none of a column's values
-/// does not write such a column at all: an older server, which does not know the tag, then still reads the day.
-const FIRST_OPTIONAL_TAG: u8 = 31;
-
 const P_NONE: u8 = 0;
 const P_ALL: u8 = 1;
 const P_MAP: u8 = 2;
@@ -392,13 +388,9 @@ pub fn encode<P: Point>(points: &[P]) -> Vec<u8> {
     put_varint(&mut out, n as u64);
     encode_times(points, &mut out);
     let cols = P::columns();
-    let left_out = |col: &Col<P>| col.tag() >= FIRST_OPTIONAL_TAG && points.iter().all(|p| col.value(p).is_none());
-    put_varint(&mut out, cols.iter().filter(|c| !left_out(c)).count() as u64);
+    put_varint(&mut out, cols.len() as u64);
     let mut payload = Vec::new();
     for col in cols {
-        if left_out(col) {
-            continue;
-        }
         out.push(col.tag());
         payload.clear();
         match col {
@@ -748,12 +740,8 @@ pub fn encode_tuned<P: Point>(points: &[P], t: &Tuning) -> Vec<u8> {
     put_varint(&mut out, n as u64);
     encode_times(points, &mut out);
     let cols = P::columns();
-    let left_out = |col: &Col<P>| col.tag() >= FIRST_OPTIONAL_TAG && points.iter().all(|p| col.value(p).is_none());
-    put_varint(&mut out, cols.iter().filter(|c| !left_out(c)).count() as u64);
+    put_varint(&mut out, cols.len() as u64);
     for col in cols {
-        if left_out(col) {
-            continue;
-        }
         out.push(col.tag());
         let column = match col {
             Col::F64 { get, derived, .. } => {
@@ -1137,14 +1125,7 @@ fn parse<P: Point>(body: &[u8]) -> Result<(Vec<u64>, Vec<ColReader<'_, P>>), Err
     let mut readers: Vec<ColReader<'_, P>> = Vec::with_capacity(ncols);
     for _ in 0..ncols {
         let tag = r.u8()?;
-        let Some(col) = cols.iter().find(|c| c.tag() == tag) else {
-            // a column a later server added: skipped when the day has no value of it (nothing follows the tag but
-            // the byte that says so), else the day is not for this server to read
-            match r.u8()? {
-                P_NONE => continue,
-                _ => return Err(corrupt("unknown column")),
-            }
-        };
+        let col = cols.iter().find(|c| c.tag() == tag).ok_or_else(|| corrupt("unknown column"))?;
         if readers.iter().any(|c| c.col.tag() == tag) {
             return Err(corrupt("a column twice"));
         }

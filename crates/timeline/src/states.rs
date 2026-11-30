@@ -3,23 +3,14 @@
 //! - **Online**: from a log's first frame to its last; logs that follow within [`Params::join_ms`] with the same
 //!   buses are one span, and a span ends where the buses change (the vehicle bus awake with the chassis bus asleep is
 //!   a parked car kept awake).
-//! - **Asleep**: from the last frame of a log closed `quiet` until the next frames, but only where the quiet buses
-//!   hold with no sign of charging for [`MIN_ASLEEP_MS`] ([`quiet_gaps`] and [`charging_in`]). A quiet gap that
-//!   ends sooner, or any part of one where the car charges, is online with no bus awake: a charger keeps running
-//!   while the vehicle and chassis buses sleep, and a bus pausing for a minute is no sleep.
+//! - **Asleep**: from the last frame of a log closed `quiet` until the next frames.
 //!   The end of the window (the newest data) within [`Params::join_ms`] of a log's last frame is still online.
 //! - **Unknown**: everything else (no log, a log closed for an update or a stop, the time between logs), and always a
 //!   `# not recorded` pause or a hole the caller knows of, even where it would otherwise be asleep. Never sleep.
 
 use crate::facts::{Closed, LogFacts};
 use crate::timeline::Params;
-use model::{CarId, Sample, Source, State, StateSpan};
-
-/// The buses must stay quiet this long, with no sign of charging, before the car is asleep (ms). The CAN Bridge closes
-/// a log `quiet` after 60 s without frames, and a car that is awake pauses its buses that long now and then (and
-/// while it AC charges they can go quiet for a long time): one quiet minute is not a sleep, so it must not flip the
-/// state to asleep and back. A real sleep lasts for hours, so five minutes keeps it detected as before.
-pub const MIN_ASLEEP_MS: u64 = 300_000;
+use model::{CarId, Source, State, StateSpan};
 
 struct Piece {
     start: u64,
@@ -39,15 +30,10 @@ enum Ev {
 
 /// The online spans of the logs, merged, without overlaps, by start.
 fn online(logs: &[&LogFacts], join_ms: u64) -> Vec<Piece> {
-    let pieces: Vec<Piece> = logs
+    let mut pieces: Vec<Piece> = logs
         .iter()
         .filter_map(|l| l.frames().map(|(a, b)| Piece { start: a, end: b.max(a), buses: l.buses.clone() }))
         .collect();
-    merge(pieces, join_ms)
-}
-
-/// `pieces` sorted by start and merged: touching logs with the same buses are one, other buses end the one before.
-fn merge(mut pieces: Vec<Piece>, join_ms: u64) -> Vec<Piece> {
     pieces.sort_by_key(|a| (a.start, a.end));
     let mut out: Vec<Piece> = Vec::with_capacity(pieces.len());
     for p in pieces {
@@ -70,119 +56,32 @@ fn merge(mut pieces: Vec<Piece>, join_ms: u64) -> Vec<Piece> {
     out
 }
 
-/// What a second says about charging: `Some(true)` the car charges (the car or an API says so, or power goes into the
-/// pack), `Some(false)` it does not or the cable is out or the charge is over, `None` nothing.
-pub(crate) fn charging_verdict(s: &Sample) -> Option<bool> {
-    let status = s.extra.charge_status.as_deref();
-    if s.charging == Some(true) || s.charge_power_kw.is_some_and(|p| p > 0.0) || status == Some("charging") {
-        return Some(true);
-    }
-    let over = matches!(status, Some("disconnected" | "complete" | "stopped" | "no_power"));
-    (s.charging == Some(false) || s.extra.plugged_in == Some(false) || over).then_some(false)
-}
-
-/// The parts of `[a, b)` where charging goes on, as far as the sorted `samples` tell: from a second that says so until
-/// one that says it stopped or the cable is out, and, when none does, to `b` (the last status before a quiet is taken
-/// to go on until something says otherwise).
-pub(crate) fn charging_in(samples: &[&Sample], a: u64, b: u64) -> Vec<(u64, u64)> {
-    let before = samples.partition_point(|s| s.t_ms <= a);
-    let mut on = samples[..before].iter().rev().find_map(|s| charging_verdict(s)).unwrap_or(false);
-    let (mut out, mut since) = (Vec::new(), a);
-    for s in samples[before..].iter().take_while(|s| s.t_ms < b) {
-        match charging_verdict(s) {
-            Some(v) if v != on => {
-                if on {
-                    out.push((since, s.t_ms));
-                }
-                (on, since) = (v, s.t_ms);
-            }
-            _ => {}
-        }
-    }
-    if on && b > since {
-        out.push((since, b));
-    }
-    out
-}
-
-/// The quiet gaps of the logs: from the last frame of a log closed `quiet` to the next frames (`u64::MAX`: none yet).
-/// `on` are the online pieces of the logs.
-fn quiet_raw(logs: &[&LogFacts], on: &[Piece]) -> Vec<(u64, u64)> {
-    // (a quiet log with no frames and no times says nothing about when)
-    logs.iter()
-        .filter(|l| l.closed == Closed::Quiet && (l.last_frame_ms.is_some() || l.start_ms > 0))
-        .map(|l| {
-            let from = l.last_frame_ms.unwrap_or(l.start_ms);
-            // until the next frames
-            let next = on.partition_point(|p| p.start <= from);
-            (from, on.get(next).map_or(u64::MAX, |p| p.start))
-        })
-        .collect()
-}
-
-/// The quiet gaps of the logs, sorted, each from the last frame to the next frames or the window's end: the spans a
-/// charge may go on across ([`crate::charges::find`]).
-pub(crate) fn quiet_gaps(logs: &[&LogFacts], to_ms: u64, params: &Params) -> Vec<(u64, u64)> {
-    let mut v = quiet_raw(logs, &online(logs, params.join_ms));
-    v.iter_mut().for_each(|g| g.1 = g.1.min(to_ms.max(g.0)));
-    v.sort_unstable();
-    v
-}
-
 /// The state spans of `[from_ms, to_ms)`. `logs` should hold every log that overlaps the window and the last one
 /// before it (so a sleep that began before the window is known); `holes` are spans the caller knows have no usable
-/// data (a log that failed its check, a gap in the chain); `samples` (sorted) say where the car charges, which keeps
-/// a quiet gap from being a sleep.
+/// data (a log that failed its check, a gap in the chain).
 pub(crate) fn states(
     car: CarId,
     from_ms: u64,
     to_ms: u64,
     logs: &[&LogFacts],
     holes: &[(u64, u64)],
-    samples: &[&Sample],
     params: &Params,
 ) -> Vec<StateSpan> {
     if to_ms <= from_ms {
         return Vec::new();
     }
-    let mut on = online(logs, params.join_ms);
-    // asleep only where the buses stay quiet with no charging for MIN_ASLEEP_MS; the rest of a quiet gap is online
-    // with no bus awake
-    let mut asleep_spans: Vec<(u64, u64)> = Vec::new();
-    let mut bridges: Vec<Piece> = Vec::new();
-    for (from, until) in quiet_raw(logs, &on) {
-        let open = until == u64::MAX;
-        let end = until.min(to_ms.max(from));
-        let mut bridge = |a: u64, b: u64| bridges.push(Piece { start: a, end: b, buses: Vec::new() });
-        let mut at = from;
-        let mut stretches: Vec<(u64, u64)> = Vec::new();
-        for (a, b) in charging_in(samples, from, end) {
-            if a > at {
-                stretches.push((at, a));
-            }
-            bridge(a, b);
-            at = b;
-        }
-        if end > at {
-            stretches.push((at, end));
-        }
-        for (a, b) in stretches {
-            // (the open end is a sleep so far: only frames can say it was not)
-            if (b == end && open) || b - a >= MIN_ASLEEP_MS {
-                asleep_spans.push((a, if b == end { until } else { b }));
-            } else {
-                bridge(a, b);
-            }
-        }
-    }
-    on.extend(bridges);
-    let on = merge(on, params.join_ms);
+    let on = online(logs, params.join_ms);
     let mut events: Vec<(u64, Ev)> = Vec::with_capacity(on.len() * 2 + logs.len() * 2 + holes.len() * 2);
     for (i, p) in on.iter().enumerate() {
         events.push((p.start, Ev::OnlineStart(i)));
         events.push((p.end, Ev::OnlineEnd(i)));
     }
-    for &(from, until) in &asleep_spans {
+    // (a quiet log with no frames and no times says nothing about when)
+    for l in logs.iter().filter(|l| l.closed == Closed::Quiet && (l.last_frame_ms.is_some() || l.start_ms > 0)) {
+        let from = l.last_frame_ms.unwrap_or(l.start_ms);
+        // until the next frames
+        let next = on.partition_point(|p| p.start <= from);
+        let until = on.get(next).map_or(u64::MAX, |p| p.start);
         events.push((from, Ev::AsleepStart));
         events.push((until, Ev::AsleepEnd));
     }

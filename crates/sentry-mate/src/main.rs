@@ -990,8 +990,6 @@ struct Side {
     teslafi: Option<Arc<web::resources::teslafi::TeslafiService>>,
     /// The local TeslaMate input (running only when an admin added its settings).
     teslamate_local: Option<Arc<web::resources::teslamate_local::TeslamateLocalService>>,
-    /// The Wall Connectors (running only when an admin added one).
-    wall_connector: Option<Arc<web::resources::wall_connector::WallConnectorService>>,
 }
 
 /// How long a move's stop waits for the imports under way to end, and for the MQTT publisher to clear its topics.
@@ -1023,13 +1021,6 @@ impl Side {
             t.stop();
             if on {
                 stopped.push("the local TeslaMate".into());
-            }
-        }
-        if let Some(t) = &self.wall_connector {
-            let n = t.list().len();
-            t.stop();
-            if n > 0 {
-                stopped.push(format!("the Wall Connector{}", if n == 1 { "" } else { "s" }));
             }
         }
         if let Some(app) = &self.app
@@ -1076,9 +1067,6 @@ impl Side {
             t.stop();
         }
         if let Some(t) = self.teslamate_local.take() {
-            t.stop();
-        }
-        if let Some(t) = self.wall_connector.take() {
             t.stop();
         }
         for t in self.tasks.drain(..).chain(self.writers.drain(..)).chain(self.mqtt.take()) {
@@ -1860,33 +1848,11 @@ async fn start_web(
             tracing::info!("local TeslaMate: reading it");
         }
     }
-    // the Wall Connectors: only once an admin added one (no file: nothing starts)
-    let wall_connector = app.service::<web::resources::wall_connector::WallConnectorService>().ok();
-    if let Some(t) = &wall_connector
-        && !moved
-    {
-        t.start();
-        let n = t.list().len();
-        if n > 0 {
-            tracing::info!("Wall Connector: reading {n} Wall Connector(s)");
-        }
-    }
     if !moved {
         note_inputs_started(data, v, &app, tesla.as_deref(), teslafi.as_deref(), teslamate_local.as_deref());
     }
     let web = Box::pin(web::serve(listener, live.tls_config()?, web::router_with(app.clone(), api::routes())));
-    Ok(Side {
-        engine: Some(engine),
-        web,
-        app: Some(app),
-        tasks,
-        writers,
-        mqtt,
-        tesla,
-        teslafi,
-        teslamate_local,
-        wall_connector,
-    })
+    Ok(Side { engine: Some(engine), web, app: Some(app), tasks, writers, mqtt, tesla, teslafi, teslamate_local })
 }
 
 /// On the first start after a move in: what this server started, into the move's log (the old server stopped the

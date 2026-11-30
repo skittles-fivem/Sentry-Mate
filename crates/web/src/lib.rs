@@ -150,6 +150,8 @@ pub struct Inner {
     pub release: Arc<resources::release::Checker>,
     /// The connections overview's hourly counters and problem log ([`resources::overview`]), saved in `dir`.
     pub overview: resources::overview::Tracker,
+    /// The Stream Deck link ([`resources::stream_deck`]): its sealed file in `dir`, its answers and counters.
+    pub deck: resources::stream_deck::Deck,
     services: HashMap<std::any::TypeId, Arc<dyn Any + Send + Sync>>,
 }
 
@@ -268,6 +270,7 @@ impl Builder {
         };
         let release = Arc::new(resources::release::Checker::new(fetch, build, self.clock.clone()));
         let overview = resources::overview::Tracker::open(&self.dir, self.vault.clone());
+        let deck = resources::stream_deck::Deck::open(&self.dir, self.vault.clone());
         Ok(AppState(Arc::new(Inner {
             accounts: self.accounts,
             vault: self.vault,
@@ -286,6 +289,7 @@ impl Builder {
             heavy: heavy::Heavy::new(self.heavy.0, self.heavy.1),
             release,
             overview,
+            deck,
             services: self.services,
         })))
     }

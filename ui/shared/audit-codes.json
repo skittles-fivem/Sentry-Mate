@@ -74,6 +74,9 @@
   {"code":"sign-out","group":"sign-ins","item":"session"},
   {"code":"signed-out","group":"sign-ins","item":"session"},
   {"code":"storage-compacted","group":"settings","item":"server"},
+  {"code":"stream-deck-link-made","group":"integrations","item":"stream-deck"},
+  {"code":"stream-deck-link-off","group":"integrations","item":"stream-deck"},
+  {"code":"stream-deck-plugin-downloaded","group":"integrations","item":"stream-deck"},
   {"code":"table-repaired","group":"cars","item":"car"},
   {"code":"tesla-account-added","group":"integrations","item":"tesla"},
   {"code":"tesla-account-changed","group":"integrations","item":"tesla"},
@@ -124,12 +127,5 @@
   {"code":"ui-pack-chosen","group":"settings","item":"ui-pack"},
   {"code":"ui-pack-installed","group":"settings","item":"ui-pack"},
   {"code":"ui-pack-removed","group":"settings","item":"ui-pack"},
-  {"code":"update-version","group":"cars","item":"update"},
-  {"code":"wall-connector-added","group":"integrations","item":"wall-connector"},
-  {"code":"wall-connector-changed","group":"integrations","item":"wall-connector"},
-  {"code":"wall-connector-paused","group":"integrations","item":"wall-connector"},
-  {"code":"wall-connector-removed","group":"integrations","item":"wall-connector"},
-  {"code":"wall-connector-resumed","group":"integrations","item":"wall-connector"},
-  {"code":"wall-connector-session-assigned","group":"integrations","item":"wall-connector"},
-  {"code":"wall-connector-tested","group":"integrations","item":null}
+  {"code":"update-version","group":"cars","item":"update"}
 ]

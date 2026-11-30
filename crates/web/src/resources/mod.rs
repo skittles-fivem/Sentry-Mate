@@ -25,6 +25,7 @@ pub mod release;
 pub mod settings;
 pub mod software;
 pub mod statistics;
+pub mod stream_deck;
 pub mod system;
 pub mod tesla;
 pub mod teslafi;
@@ -32,8 +33,6 @@ pub mod teslamate_local;
 pub mod timeline;
 pub mod tokens;
 pub mod travel;
-pub mod wall_connector;
-pub mod wall_connector_report;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -53,6 +52,7 @@ pub fn routes() -> Router<AppState> {
         .merge(settings::routes())
         .merge(mqtt::routes())
         .merge(certificate::routes())
+        .merge(stream_deck::routes())
         .merge(imports::routes())
         .merge(system::routes())
         .merge(full_rebuild::routes())
@@ -62,8 +62,6 @@ pub fn routes() -> Router<AppState> {
         .merge(teslafi::routes())
         .merge(invoices::routes())
         .merge(teslamate_local::routes())
-        .merge(wall_connector::routes())
-        .merge(wall_connector_report::routes())
         .merge(release::routes())
         .merge(overview::routes())
 }

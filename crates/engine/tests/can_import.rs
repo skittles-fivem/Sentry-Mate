@@ -115,8 +115,7 @@ fn text(i: u64, what: Minute) -> String {
         if k % 10 == 0 {
             log += &frame(t + 4, &[("UI_odometer", odo)]);
             let soc = if charging { 70.0 + secs / 600.0 } else { 70.0 };
-            log += &frame(t + 5, &[("SOCUI292", soc.round())]);
-            log += &frame(t + 5, &[("UI_Range", 200.0)]);
+            log += &frame(t + 5, &[("UI_SOC", soc.round()), ("UI_Range", 200.0)]);
             let lon = LON + driven_s * 0.01 / 110.0;
             log += &frame(t + 6, &[("GPSLatitude04F", LAT), ("GPSLongitude04F", lon), ("GPSAccuracy04F", 5.0)]);
         }

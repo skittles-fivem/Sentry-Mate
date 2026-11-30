@@ -1201,7 +1201,6 @@ fn input_last_ms(meta: &records::CarMeta, i: model::Input) -> Option<u64> {
     match i {
         model::Input::Smo => meta.newest_ms,
         model::Input::TeslaApi | model::Input::TeslafiApi | model::Input::TeslamateLocal => meta.api_times(i).0,
-        model::Input::WallConnector => None,
     }
 }
 
@@ -1216,7 +1215,6 @@ fn inputs_of(e: &Engine, c: &model::Car, order: &model::SourceOrder) -> QResult<
                 model::Input::TeslaApi | model::Input::TeslafiApi | model::Input::TeslamateLocal => {
                     c.inputs.contains(i)
                 }
-                model::Input::WallConnector => false,
             };
             InputSetup { kind: i.word(), label: i.name(), on, last_ms: input_last_ms(&meta, i) }
         })

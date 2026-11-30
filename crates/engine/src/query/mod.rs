@@ -16,7 +16,6 @@
 pub mod awake;
 pub mod battery;
 pub mod can_import;
-pub mod charge_eta;
 pub mod charges;
 pub(crate) mod dayparts;
 pub mod decoding;
@@ -24,7 +23,6 @@ pub mod drives;
 pub mod firmware;
 pub mod fleet;
 pub mod gapfill;
-pub mod health_test;
 pub mod imports;
 pub mod keys;
 pub mod logbook;

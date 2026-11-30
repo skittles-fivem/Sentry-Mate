@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from .helpers import NOW, ServerCase
 
-NAMED = {"gear", "sentry_mode", "charge_status", "bms_state"}
-
 STATES = {"driving", "charging", "parked", "asleep", "unknown"}
 
 
@@ -62,9 +60,7 @@ class Series(ServerCase):
         names = {x["series"] for x in d["items"]}
         self.assertIn("vehicle_speed", names)
         for x in d["items"]:
-            self.assertEqual(set(x), {"series", "message_id", "bus", "value", "unit", "value_name", "comment", "at_ms", "has_series", "kind"})
-            self.assertTrue(x["has_series"])
-            self.assertEqual(x["kind"], "named" if x["series"] in NAMED else "number", x["series"])
+            self.assertEqual(set(x), {"series", "message_id", "bus", "value", "unit", "value_name", "comment", "at_ms", "has_series"})
             self.assertTrue(x["message_id"].startswith("0x"))
         gear = next(x for x in d["items"] if x["series"] == "gear")
         self.assertEqual(gear["value_name"], "D")
@@ -74,66 +70,3 @@ class Series(ServerCase):
         self.assertEqual(set(cols["values"]), {"vehicle_speed", "soc_display"})
         self.assertEqual(cols["units"]["vehicle_speed"], "km/h")
         self.assertEqual(len(cols["t_ms"]), len(cols["values"]["vehicle_speed"]))
-
-    def test_signals_numbers_have_min_and_max(self):
-        d = self.c.get(f"/api/v1/cars/c1/signals?series=pack_power,soc_display&from_ms={NOW - 6 * 3_600_000}&max_points=100")
-        self.assertEqual(d["kinds"], {"pack_power": "number", "soc_display": "number"})
-        n = len(d["t_ms"])
-        self.assertLessEqual(n, 101)
-        for s in d["series"]:
-            self.assertEqual(len(d["min"][s]), n)
-            self.assertEqual(len(d["max"][s]), n)
-            for lo, mid, hi in zip(d["min"][s], d["values"][s], d["max"][s]):
-                self.assertEqual(mid is None, lo is None)
-                if mid is not None:
-                    self.assertLessEqual(lo, mid + 1e-6)
-                    self.assertLessEqual(mid, hi + 1e-6)
-        self.assertEqual(d["changes"], {})
-        self.assertEqual(d["value_names"], {})
-
-    def test_signals_named_have_changes(self):
-        day = f"from_ms={NOW - 86_400_000}"
-        d = self.c.get(f"/api/v1/cars/c1/signals?series=bms_state,pack_power&{day}&max_points=300")
-        self.assertEqual(d["kinds"], {"bms_state": "named", "pack_power": "number"})
-        self.assertNotIn("bms_state", d["min"])
-        self.assertNotIn("pack_power", d["changes"])
-        self.assertEqual(d["value_names"]["bms_state"]["3"], "CHARGE")
-        self.assertEqual(len(d["value_names"]["bms_state"]), 11)
-        ch = d["changes"]["bms_state"]
-        self.assertGreater(len(ch), 3)
-        self.assertEqual([c["t_ms"] for c in ch], sorted(c["t_ms"] for c in ch))
-        for c in ch:
-            self.assertEqual(set(c), {"t_ms", "value", "name"})
-            self.assertEqual(c["value"] is None, c["name"] is None)
-            if c["value"] is not None:
-                self.assertEqual(c["name"], d["value_names"]["bms_state"][str(c["value"])])
-        self.assertIsNone(ch[-1]["value"])  # what was read ends
-        for a, b in zip(ch, ch[1:]):
-            self.assertNotEqual(a["value"], b["value"])
-        raw = {c["value"] for c in ch if c["value"] is not None}
-        self.assertTrue(raw <= {0, 1, 2, 3})
-        self.assertEqual(len(d["values"]["bms_state"]), len(d["t_ms"]))
-        # a named series is no longer refused
-        self.c.get(f"/api/v1/cars/c1/signals?series=gear,sentry_mode,charge_status&{day}")
-
-    def test_signals_named_are_thinned_by_bucket(self):
-        day = f"from_ms={NOW - 3 * 86_400_000}"
-        fine = self.c.get(f"/api/v1/cars/c2/signals?series=bms_state&{day}&max_points=20000")
-        coarse = self.c.get(f"/api/v1/cars/c2/signals?series=bms_state&{day}&max_points=6")
-        self.assertFalse(fine["thinned"]["bms_state"])
-        self.assertTrue(coarse["thinned"]["bms_state"])
-        self.assertLessEqual(len(coarse["changes"]["bms_state"]), len(coarse["t_ms"]))
-        self.assertLess(len(coarse["changes"]["bms_state"]), len(fine["changes"]["bms_state"]))
-
-    def test_signals_are_the_same_every_time(self):
-        q = f"/api/v1/cars/c1/signals?series=bms_state,charge_status,pack_power&from_ms={NOW - 86_400_000}&max_points=200"
-        self.assertEqual(self.c.get(q), self.c.get(q))
-
-    def test_charge_power_is_a_series_field(self):
-        charges = self.c.get(f"/api/v1/cars/c1/charges?from_ms={NOW - 10 * 86_400_000}&limit=5")["items"]
-        ch = next(x for x in charges if x["end_ms"])
-        d = self.c.get(f"/api/v1/cars/c1/series?fields=charge_power_kw,power_kw&from_ms={ch['start_ms']}&to_ms={ch['end_ms']}&max_points=60")
-        got = [v for v in d["values"]["charge_power_kw"] if v is not None]
-        self.assertTrue(got)
-        self.assertGreater(max(got), 1)
-        self.assertTrue(all(v >= 0 for v in got))

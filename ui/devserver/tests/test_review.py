@@ -465,8 +465,7 @@ class SignalsLatestAndSeries(ServerCase):
         for x in rows:
             self.assertIn("has_series", x)
             st, _, _ = self.c.request("GET", f"/api/v1/cars/c1/signals?series={x['series']}")
-            self.assertTrue(x["has_series"], x["series"])
-            self.assertEqual(st, 200, x["series"])
+            self.assertEqual(st, 200 if x["has_series"] else 400, x["series"])
 
 
 class CarTimeZoneChange(ServerCase):

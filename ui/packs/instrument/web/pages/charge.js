@@ -19,7 +19,6 @@ import { dataTable } from '../core/table.js';
 import { field, form } from '../core/form.js';
 import { flash } from '../core/flash.js';
 import { setPrice } from '../shared/prices.js';
-import { wallChargePanel } from './wall-connector-live.js';
 
 const PRICE_CLS = { btn: 'btn', primary: 'btn--primary', ghost: 'btn--ghost', input: 'input', select: 'select' };
 import { emptyState } from '../core/states.js';
@@ -324,7 +323,6 @@ export async function mount(ctx) {
     }),
     h('div', { class: 'charge-layout' }, stats, mapPanel),
     chargePanel,
-    wallChargePanel(c.wall_connector, c),
     h('div', { class: 'charge-lower' }, supplyPanel, curvePanel),
     h('section', { class: 'panel panel-pad cost-panel', 'aria-label': 'Cost', id: 'cost' },
       h('div', { class: 'panel-head' }, h('h2', { class: 'panel-title' }, icon('book'), 'Cost')),

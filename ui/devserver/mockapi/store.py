@@ -112,7 +112,6 @@ class Store:
             self._seed_accounts(now)
         self.car_over = {}  # car id -> {name, time_zone (the owner's; None: automatic), config: {key: value}, version}
         self.car_settings = {}
-        self.health_service = {}  # car id -> {health test id: the % read in the Service mode}
         self.tokens = {}  # car id -> [token rows]
         self.new_car_tokens = []  # upload tokens for a car that has not uploaded yet
         self.keys = []
@@ -165,8 +164,6 @@ class Store:
         tesla.seed(self, now)  # the Tesla API input: one account, its cars
         from .resources import teslafi
         teslafi.seed(self, now)  # the TeslaFi input: one account, its car
-        from .resources import wall_connector
-        wall_connector.seed(self, now)  # the Wall Connector input: two Gen 3 connectors and a Gen 2
         from .resources import invoices
         invoices.seed(self, now)  # Supercharger invoices: Tesla's on, TeslaFi's off
         from .resources import teslamate

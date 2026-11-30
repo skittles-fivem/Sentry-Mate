@@ -207,6 +207,11 @@ pub struct VehicleInfo {
     pub epa_id: Option<u32>,
     pub wheel: Fact<String>,
     pub wheel_in: Fact<u8>,
+    /// The wheel size is the size of the wheel the owner picked (a wheel of [`Self::wheel_choices`]).
+    pub wheel_in_from_wheel: bool,
+    /// The common factory wheels of the car's model and year (every year while the year is not known), smallest
+    /// first, for the owner to pick from; the one the car's CAN, the Tesla API or an import names is `detected`.
+    pub wheel_choices: Vec<WheelChoice>,
     /// The factory wheel sizes for the build when its own size is not known.
     pub wheel_options_in: Vec<u8>,
     pub paint: Fact<String>,
@@ -220,6 +225,37 @@ pub struct VehicleInfo {
     pub disagreements: Vec<Disagreement>,
     pub unknown_codes: Vec<UnknownCode>,
     pub notes: Vec<String>,
+}
+
+/// A wheel the owner can pick for the car (`wheel_designs.csv`, or the one the car itself names).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WheelChoice {
+    /// What the Wheels fact says once it is picked: the name and size (`Induction 20`).
+    pub name: String,
+    pub wheel_in: u8,
+    pub year_from: Option<u16>,
+    pub year_to: Option<u16>,
+    /// Performance trims only (true), never on them (false), or any trim (null).
+    pub performance: Option<bool>,
+    /// The table's name or years for it are not checked.
+    pub guess: bool,
+    /// The wheel the car's CAN, the Tesla API or an import names.
+    pub detected: bool,
+}
+
+/// Letters and digits only, lower case: how wheel names are compared (`STILETTO_19` -> `stiletto19`).
+fn wheel_key(s: &str) -> String {
+    s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
+}
+
+/// The table's wheel a name is (it starts with the wheel's name and size, or one of its aliases).
+fn wheel_design_of<'a>(rows: &[&'a tables::WheelDesignRow], name: &str) -> Option<&'a tables::WheelDesignRow> {
+    let k = wheel_key(name);
+    let starts = |a: &str| {
+        let a = wheel_key(a);
+        !a.is_empty() && k.starts_with(&a)
+    };
+    rows.iter().copied().find(|r| starts(&format!("{}{}", r.name, r.wheel_in)) || r.aliases.iter().any(|a| starts(a)))
 }
 
 /// The car's build as its own CAN frames report it: raw codes of the gateway configuration (`0x7FF`
@@ -1109,11 +1145,62 @@ pub fn vehicle_info(inp: &VehicleInputs) -> VehicleInfo {
     let usable_kwh = usable.resolve(&mut dis);
 
     // ---- wheels
+    // the table's wheels of the model (and year, when known); the owner's wheel, when it is one of them (or the one
+    // the car names), sets the size: a size typed beside it is then not read
+    let designs: Vec<&tables::WheelDesignRow> = match mcode {
+        Some(m) => t
+            .wheel_designs
+            .iter()
+            .filter(|r| in_models(&r.models, m) && my.is_none_or(|y| r.years.contains(y)))
+            .collect(),
+        None => Vec::new(),
+    };
+    let can_wheel = can_row(t, "GTW_wheelType", can.wheel_type);
+    let detected_name =
+        can_wheel.map(|r| r.label.to_string()).or_else(|| api.wheel_type.clone()).or_else(|| import.wheel_type.clone());
+    let detected_in = can_wheel
+        .and_then(|r| r.value.and_then(|v| v.parse::<u8>().ok()))
+        .or_else(|| detected_name.as_deref().and_then(inches_in));
+    let detected_design = detected_name.as_deref().and_then(|n| wheel_design_of(&designs, n));
+    let mut wheel_choices: Vec<WheelChoice> = designs
+        .iter()
+        .map(|r| WheelChoice {
+            name: format!("{} {}", r.name, r.wheel_in),
+            wheel_in: r.wheel_in,
+            year_from: Some(r.years.from),
+            year_to: r.years.to,
+            performance: r.performance,
+            guess: r.src.confidence == Low,
+            detected: detected_design.is_some_and(|d| std::ptr::eq(d, *r)),
+        })
+        .collect();
+    if detected_design.is_none()
+        && let (Some(n), Some(w)) = (detected_name.as_deref(), detected_in)
+    {
+        wheel_choices.push(WheelChoice {
+            name: n.trim().to_string(),
+            wheel_in: w,
+            year_from: None,
+            year_to: None,
+            performance: None,
+            guess: false,
+            detected: true,
+        });
+    }
+    wheel_choices.sort_by_key(|c| (c.wheel_in, !c.detected));
+    let owner_wheel = owner_text("wheel");
+    // (its whole name: a wheel typed under another name, "Other" in the picker, keeps the size typed beside it)
+    let picked_in = owner_wheel
+        .as_deref()
+        .and_then(|n| wheel_choices.iter().find(|c| wheel_key(&c.name) == wheel_key(n)).map(|c| c.wheel_in));
     let mut wheel = Field::<String>::new("wheel");
     let mut wheel_in = Field::<u8>::new("wheel_in");
-    wheel.add(owner_text("wheel"), Owner, High, None);
-    wheel_in.add(owner_whole("wheel_in").map(|n| n as u8), Owner, High, None);
-    match can_row(t, "GTW_wheelType", can.wheel_type) {
+    wheel.add(owner_wheel.clone(), Owner, High, None);
+    match picked_in {
+        Some(w) => wheel_in.add(Some(w), Owner, High, note("the size of the wheel picked")),
+        None => wheel_in.add(owner_whole("wheel_in").map(|n| n as u8), Owner, High, None),
+    }
+    match can_wheel {
         Some(r) => {
             wheel.add(Some(r.label.to_string()), Can, High, note(r.src.source));
             wheel_in.add(r.value.and_then(|v| v.parse().ok()), Can, High, note("GTW_wheelType"));
@@ -1423,6 +1510,8 @@ pub fn vehicle_info(inp: &VehicleInputs) -> VehicleInfo {
         epa_range_km,
         wheel,
         wheel_in: wheel_in_fact,
+        wheel_in_from_wheel: picked_in.is_some(),
+        wheel_choices,
         wheel_options_in,
         paint,
         roof,
