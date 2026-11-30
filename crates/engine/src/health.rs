@@ -41,6 +41,7 @@ impl Engine {
             let (lo, hi) = (from.saturating_sub(m), to.saturating_add(m));
             let pts = match input {
                 Input::Smo => self.smo_points(car, lo, hi)?,
+                Input::TeslamateLocal => Engine::teslamate_points(db, car, lo, hi)?,
                 _ => db.read_points::<Sample>(car, Stream::from(input), lo, hi)?,
             };
             by.push((pts, input));

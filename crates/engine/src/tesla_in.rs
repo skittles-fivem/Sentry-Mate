@@ -36,6 +36,10 @@ const SEEN_JOIN_MS: u64 = 150_000;
 /// SMO's newest log came this recently: SMO is live for the car (ms).
 pub const SMO_LIVE_MS: u64 = 5 * 60_000;
 
+/// How far before a read of the local TeslaMate's samples the newest battery % stored is looked for
+/// ([`Engine::teslamate_points`]): a % carried after a longer quiet than this is judged within the read alone.
+pub const TESLAMATE_LOOK_BACK_MS: u64 = 2 * 86_400_000;
+
 /// What the poller saw of the car's state, as the timeline takes it.
 pub fn span_of(f: &tesla::ApiFact) -> ApiSpan {
     let state = match f.state {
@@ -697,6 +701,28 @@ impl Engine {
         Ok(())
     }
 
+    /// The local TeslaMate's samples in `[lo, hi)` without a battery % it had sent before
+    /// ([`timeline::sample::drop_carried_soc`], rules-8), judged after the newest % stored before `lo` (looked for up
+    /// to [`TESLAMATE_LOOK_BACK_MS`] back, nearest first), so a read's first sample is judged as in a longer one.
+    pub(crate) fn teslamate_points(db: &db::Db, car: CarId, lo: u64, hi: u64) -> db::Result<Vec<Sample>> {
+        let mut pts = db.read_points::<Sample>(car, Stream::from(Input::TeslamateLocal), lo, hi)?;
+        let (mut soc, mut usable) = (None, None);
+        if pts.first().is_some_and(|p| p.soc.is_some() || p.extra.usable_soc.is_some()) {
+            let mut to = lo;
+            let mut step = 3_600_000;
+            while to > lo.saturating_sub(TESLAMATE_LOOK_BACK_MS) && (soc.is_none() || usable.is_none()) && to > 0 {
+                let from = to.saturating_sub(step).max(lo.saturating_sub(TESLAMATE_LOOK_BACK_MS));
+                let before = db.read_points::<Sample>(car, Stream::from(Input::TeslamateLocal), from, to)?;
+                soc = soc.or_else(|| before.iter().rev().find_map(|p| p.soc));
+                usable = usable.or_else(|| before.iter().rev().find_map(|p| p.extra.usable_soc));
+                to = from;
+                step *= 4;
+            }
+        }
+        timeline::sample::drop_carried_soc_after(&mut pts, soc, usable);
+        Ok(pts)
+    }
+
     /// A drive's or a stretch's live samples, as the timeline was built from them (SMO's, the Tesla API's, TeslaFi's
     /// API's and the local TeslaMate's, fused in the car's order), and the seconds that are not SMO's alone
     /// ([`timeline::Fused::marks`]).
@@ -708,11 +734,12 @@ impl Engine {
         let mut by = Vec::new();
         for (rank, input) in order.iter().enumerate() {
             let m = p.read_margin_ms(input, rank);
-            let mut pts =
-                db.read_points::<Sample>(car, Stream::from(input), from_ms.saturating_sub(m), to_ms.saturating_add(m))?;
-            if input == Input::TeslamateLocal {
-                timeline::sample::drop_carried_soc(&mut pts);
-            }
+            let (lo, hi) = (from_ms.saturating_sub(m), to_ms.saturating_add(m));
+            let pts = if input == Input::TeslamateLocal {
+                Self::teslamate_points(db, car, lo, hi)?
+            } else {
+                db.read_points::<Sample>(car, Stream::from(input), lo, hi)?
+            };
             by.push((pts, input));
         }
         let by: Vec<(&[Sample], Input)> = by.iter().map(|(v, i)| (v.as_slice(), *i)).collect();

@@ -568,7 +568,13 @@ fn tire_low(bar: &[Option<f64>; 4], recommended: [Option<f64>; 2], mapped: bool)
 /// usable %) with the new time, so a figure hours old could stand over the car's newer one. A % the same as the one
 /// before it in the stream is no new reading and is left out ([`crate::RULES_VERSION`] 8).
 pub fn drop_carried_soc(points: &mut [Sample]) {
-    let (mut soc, mut usable) = (None, None);
+    drop_carried_soc_after(points, None, None);
+}
+
+/// [`drop_carried_soc`] of points that follow a stored % (`soc`) and usable % (`usable`): the newest of each before
+/// them in the stream, so the first of them is judged as in a longer read.
+pub fn drop_carried_soc_after(points: &mut [Sample], soc: Option<f64>, usable: Option<f64>) {
+    let (mut soc, mut usable) = (soc, usable);
     for p in points {
         if p.soc.is_some() {
             if p.soc == soc {
@@ -983,6 +989,10 @@ mod tests {
         assert_eq!(usable, [Some(79.0), None, None, None, None, Some(78.0)]);
         // the other values are kept
         assert!(pts.iter().all(|p| p.odometer_km.is_some()));
+        // a read that starts after the % stored before it: its first sample is judged as in a longer read
+        let mut day = vec![at(90_000_000, Some(81.0), Some(79.0), 102.0), at(90_001_000, Some(82.0), None, 102.0)];
+        drop_carried_soc_after(&mut day, Some(81.0), Some(78.0));
+        assert_eq!((day[0].soc, day[0].extra.usable_soc, day[1].soc), (None, Some(79.0), Some(82.0)));
     }
 
     #[test]
