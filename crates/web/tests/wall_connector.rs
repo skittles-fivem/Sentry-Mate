@@ -531,6 +531,30 @@ async fn the_report_splits_by_car_hides_other_cars_and_takes_an_admins_word() {
     );
     assert_eq!(rep["unknown"], Value::Null);
     assert!(!rep.to_string().contains("Second Car"), "{rep}");
+    // the other cars are in that one total only: never in a day's energy, peak or keys
+    let mine = format!("c{}", w.car);
+    for b in rep["buckets"].as_array().unwrap() {
+        let keys: Vec<&String> = b["by_car"].as_object().unwrap().keys().collect();
+        assert!(keys.iter().all(|k| **k == mine), "{b}");
+        if keys.is_empty() {
+            assert_eq!((b["energy_kwh"].clone(), b["power_peak_kw"].clone()), (json!(0.0), json!(0.0)), "{b}");
+        }
+    }
+    let drawn: f64 = rep["buckets"].as_array().unwrap().iter().map(|b| b["energy_kwh"].as_f64().unwrap()).sum();
+    assert_eq!(drawn, 20.0, "the watch account's own car's energy alone: {rep}");
+
+    // at most 1000 bars: a longer period by day is refused, by week it is fine; nothing after now
+    let long = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - 1001 * 86_400_000, day);
+    let r = admin.get(&long).await;
+    assert_eq!((r.status, r.json()["error"]["code"].clone()), (400, json!("bad_input")), "{}", r.text());
+    assert_eq!(admin.get(&format!("{long}&group=week")).await.status, 200);
+    let now = (accounts::system_clock())();
+    let ahead = admin
+        .get(&format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", now - 86_400_000, now + 9 * 86_400_000))
+        .await
+        .json();
+    assert!(ahead["to_ms"].as_u64().unwrap() <= now + 1_000, "{ahead}");
+    assert!(ahead["buckets"].as_array().unwrap().len() <= 2, "{ahead}");
     w.svc.stop();
 }
 
@@ -687,12 +711,20 @@ fn now_at_home(car: CarId, charging: bool) -> model::Now {
     }
 }
 
+/// A Now of `car` at the made-up home, plugged in but not charging.
+fn plugged_at_home(car: CarId) -> model::Now {
+    let mut n = now_at_home(car, false);
+    n.sample.extra.plugged_in = Some(true);
+    n
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_live_block_is_only_the_charging_cars() {
+async fn the_live_block_is_only_the_charging_cars_and_fails_closed() {
     let w = world().await;
     let other = second_car(&w);
     let home = add_home(&w);
     w.fake.charging.store(true, std::sync::atomic::Ordering::SeqCst);
+    // a connector that names no car: any car charging at home may be the one on it
     let c = w
         .svc
         .add(wallconnector::Draft {
@@ -703,35 +735,54 @@ async fn the_live_block_is_only_the_charging_cars() {
         })
         .unwrap();
     let mut admin = w.s.admin().await;
+    let mut watch = w.s.watch(&mut admin, &[other]).await;
     let live = |n: &Value| n["wall_connector"].clone();
     let now_of = |car: CarId| format!("/api/v1/cars/c{car}/now");
     w.db.set_now(now_at_home(w.car, true)).unwrap();
     w.db.set_now(now_at_home(other, false)).unwrap();
-    let mut ok = false;
-    for _ in 0..100 {
-        if live(&admin.get(&now_of(w.car)).await.json())["current_a"] == 32.0 {
-            ok = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(ok, "{}", admin.get(&now_of(w.car)).await.text());
-    // the car parked beside it, not plugged in, gets nothing of it
-    let mut watch = w.s.watch(&mut admin, &[other]).await;
-    assert_eq!(live(&watch.get(&now_of(other)).await.json()), Value::Null);
-
-    // both cars say they charge there: the session is neither's until the charges or an admin say whose
-    w.db.set_now(now_at_home(other, true)).unwrap();
-    assert_eq!(live(&admin.get(&now_of(w.car)).await.json()), Value::Null);
-    assert_eq!(live(&watch.get(&now_of(other)).await.json()), Value::Null);
+    // (a session of more than one reading: it overlaps a charge)
+    assert!(until(|| w.svc.status(&c.id).session.is_some_and(|x| x.last_ms > x.start_ms)).await);
     let open = w.svc.status(&c.id).session.unwrap();
-    w.svc.store().assign(&c.id, open.id, Some(w.car)).unwrap();
+
+    // the first car says it charges, and no other car says anything: still nothing until its charge (or an
+    // admin) says the session is its own, whatever the other cars say of themselves
+    assert_eq!(live(&admin.get(&now_of(w.car)).await.json()), Value::Null, "fails closed");
+    let started = (accounts::system_clock())() - 120_000;
+    w.db.upsert(w.car, &[home_charge(w.car, home.id, started, 1, 5.0)]).unwrap();
     assert_eq!(live(&admin.get(&now_of(w.car)).await.json())["current_a"], 32.0);
+    // the car parked beside it, not plugged in, gets nothing of it
     assert_eq!(live(&watch.get(&now_of(other)).await.json()), Value::Null);
+    // nor when it says it charges too (stale, or on another charger): the charges give the session to the first
+    w.db.set_now(now_at_home(other, true)).unwrap();
+    assert_eq!(live(&watch.get(&now_of(other)).await.json()), Value::Null);
+    assert_eq!(live(&admin.get(&now_of(w.car)).await.json())["current_a"], 32.0);
+
+    // an admin says the session is the second car's: it is the second car's alone
+    w.svc.store().assign(&c.id, open.id, Some(other)).unwrap();
+    assert_eq!(live(&admin.get(&now_of(w.car)).await.json()), Value::Null);
+    assert_eq!(live(&watch.get(&now_of(other)).await.json())["current_a"], 32.0);
+    w.svc.store().assign(&c.id, open.id, None).unwrap();
+
+    // current flows while the first car is plugged in but not charging: another car's charge, never shown
+    w.db.set_now(plugged_at_home(w.car)).unwrap();
+    assert_eq!(live(&admin.get(&now_of(w.car)).await.json()), Value::Null);
+    w.db.set_now(now_at_home(w.car, true)).unwrap();
+    assert_eq!(live(&admin.get(&now_of(w.car)).await.json())["current_a"], 32.0);
 
     // a connector without a place feeds no car's Now
     let (now_c, _) = w.svc.get(&c.id).unwrap();
     w.svc.change(&c.id, now_c.version, wallconnector::Change { place: Some(None), ..Default::default() }).unwrap();
     assert_eq!(live(&admin.get(&now_of(w.car)).await.json()), Value::Null);
     w.svc.stop();
+}
+
+/// Waits up to 5 s for `f` to hold.
+async fn until(mut f: impl FnMut() -> bool) -> bool {
+    for _ in 0..100 {
+        if f() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
 }

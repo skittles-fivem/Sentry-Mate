@@ -750,6 +750,9 @@ def _eff(pack, wall):
     return r(pack / wall, 3) if wall else None
 
 
+MAX_BUCKETS = 1000  # as the server: a longer period by day is refused
+
+
 def report(req):
     st = req.store
     app = req.app
@@ -835,21 +838,27 @@ def report(req):
         return day - wd * DAY
 
     def _empty_bucket():
-        # every car the viewer sees, the unknown car and the other cars: a key each, 0 where nothing was drawn
-        return {"by_car": {**{c: 0.0 for c in featured if st.sees(req.account, c)}, "unknown": 0.0, "other": 0.0},
-                "energy_kwh": 0.0, "power_peak_kw": 0.0}
+        # as the server: a key only for a car (or the unknown car) that drew energy that day
+        return {"by_car": {}, "energy_kwh": 0.0, "power_peak_kw": 0.0}
 
     buckets = {}
     for x in items:
+        who = x["car"] if x["car"] is not None and st.sees(req.account, x["car"]) else ("unknown" if x["car"] is None and full else "other")
+        if who == "other":
+            # other cars are in the other_cars total only, never in a day's energy or peak
+            continue
         k = start_of(x["start_ms"])
         bk = buckets.setdefault(k, _empty_bucket())
-        who = x["car"] if x["car"] is not None and st.sees(req.account, x["car"]) else ("unknown" if x["car"] is None and full else "other")
-        bk["by_car"][who] = r(bk["by_car"].get(who, 0.0) + x["energy_kwh"], 3)
+        if x["energy_kwh"] > 0:
+            bk["by_car"][who] = r(bk["by_car"].get(who, 0.0) + x["energy_kwh"], 3)
         bk["energy_kwh"] = r(bk["energy_kwh"] + x["energy_kwh"], 3)
         bk["power_peak_kw"] = max(bk["power_peak_kw"], x["power_peak_kw"] or 0.0)
     out_b = []
     k = start_of(a)
-    while k < b and k <= now:
+    if -(-(b - k) // step) > MAX_BUCKETS:
+        hint = " Ask by week (group=week) or for a shorter period." if group == "day" else " Ask for a shorter period."
+        raise bad_input({"group": f"At most {MAX_BUCKETS} bars a report.{hint}"})
+    while k < b:
         v = buckets.get(k) or _empty_bucket()
         out_b.append({"key": _dt.datetime.fromtimestamp(k / 1000, _dt.timezone.utc).strftime("%Y-%m-%d"), "start_ms": k,
                       **v})

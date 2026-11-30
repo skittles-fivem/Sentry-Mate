@@ -535,30 +535,30 @@ pub fn network_rows(app: &AppState) -> Vec<Value> {
         .collect()
 }
 
-/// What the Wall Connector charging `car` shows now, for its `/now` (`null` when none does). Only while the car
-/// itself says it is plugged in or charging AC, at the connector's place; a connector without a place feeds no
-/// car's Now. When another car the connector charges is charging AC at that place too, the session must be this
-/// car's by the charges (or an admin's word) [`super::wall_connector_report::attributed`]; otherwise nothing is
-/// shown, so one car's account never sees another car's charge.
+/// What the Wall Connector charging `car` shows now, for its `/now` (`null` when none does). It fails closed, so
+/// one car's account never sees another car's charge:
+/// - only while the car itself says it is plugged in or charging AC, at the connector's place (a connector without
+///   a place feeds no car's Now), and never while the contactor is closed but this car is not charging;
+/// - when the connector may charge another car (it names one, or names none), only when the open session is this
+///   car's by its charges or an admin's word ([`super::wall_connector_report::attributed`]), whatever the other
+///   cars say about themselves.
 pub fn live_of_car(app: &AppState, e: &Engine, car: CarId, view: &engine::query::now::NowView) -> Value {
     let Ok(s) = svc(app) else { return Value::Null };
-    let place_of = |v: &engine::query::now::NowView| {
-        v.location.as_ref().and_then(|l| l.place.as_ref()).and_then(|p| crate::ids::parse_place(&p.id))
-    };
-    let ac_here = |v: &engine::query::now::NowView| v.charge.kind.as_ref().is_none_or(|k| k.value != "dc");
+    let place = view.location.as_ref().and_then(|l| l.place.as_ref()).and_then(|p| crate::ids::parse_place(&p.id));
+    let ac = view.charge.kind.as_ref().is_none_or(|k| k.value != "dc");
     let plugged = view.charge.plugged.as_ref().is_some_and(|p| p.value);
-    let place = place_of(view);
-    if !(plugged || view.state == "charging") || !ac_here(view) || place.is_none() {
+    let charging = view.state == "charging";
+    if !(plugged || charging) || !ac || place.is_none() {
         return Value::Null;
     }
     let Some(live) = s.live_for(car, place) else { return Value::Null };
+    // current flowing while this car does not charge: another car's charge
+    if live.contactor_closed && !charging {
+        return Value::Null;
+    }
     let Ok((c, _)) = s.get(&live.connector) else { return Value::Null };
-    let others: Vec<CarId> =
-        if c.cars.is_empty() { engine::query::all_cars(e).unwrap_or_default() } else { c.cars.clone() };
-    let contested = others.into_iter().filter(|o| *o != car).any(|o| {
-        engine::query::now::now_view(e, o).is_ok_and(|n| n.state == "charging" && ac_here(&n) && place_of(&n) == place)
-    });
-    if contested {
+    let shared = c.cars.is_empty() || c.cars.iter().any(|o| *o != car);
+    if shared {
         let Some(start) = live.session_start_ms else { return Value::Null };
         let rows = super::wall_connector_report::attributed(e, &s, Some(&c.id), start, wallconnector::now_ms() + 1);
         if !rows.iter().any(|a| a.session.id == start && a.car == Some(car)) {

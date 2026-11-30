@@ -279,8 +279,16 @@ pub struct Builder {
 }
 
 impl Builder {
+    /// The builder of `connector`, going on with `open` (its open session, reloaded after a restart). The car an
+    /// admin said is left out of the builder's copy: the poller writes only what it reads, so it never puts back an
+    /// old word over a later one (the store keeps the word, [`crate::Store::put_session`]).
     pub fn new(connector: &str, open: Option<Session>) -> Builder {
-        Builder { connector: connector.to_string(), open: open.filter(Session::is_open) }
+        let open = open.filter(Session::is_open).map(|mut s| {
+            s.car = None;
+            s.assigned = false;
+            s
+        });
+        Builder { connector: connector.to_string(), open }
     }
 
     pub fn open(&self) -> Option<&Session> {
