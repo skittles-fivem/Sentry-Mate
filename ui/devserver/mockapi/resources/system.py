@@ -1437,6 +1437,7 @@ def system_health(req):
     s = req.store.storage
     up = s["uptime_ms"] + (req.now - app.cfg.now_ms)
     ds = app.ds
+    every = req.account["cars"] == "all"
     return {
         "read_ms": round(1.2 + h01("read", req.now // 10_000), 2), "uptime_ms": up,
         "versions": {"server": DEV_VERSION, "api": API_VERSION, "db_format": 3, "timeline_rules": 7,
@@ -1446,9 +1447,10 @@ def system_health(req):
                "cars_opened": 41, "tables_read": 9},
         "ingest": {"memory": {"used_bytes": 212 * 1024 ** 2, "limit_bytes": 1024 ** 3}, "cached_cars": len(ds.featured)},
         "geocoder": {"mode": req.store.server_settings["geocode"]["mode"], "cache_size": 1_842, "hits_pct": 97.4},
-        "tesla": _tesla_health(req),
-        "teslafi": _teslafi_health(req),
-        "teslamate_local": _teslamate_health(req),
+        # the blocks read every car: only for an admin who sees every car
+        "tesla": _tesla_health(req) if every else None,
+        "teslafi": _teslafi_health(req) if every else None,
+        "teslamate_local": _teslamate_health(req) if every else None,
         "housekeeping_last_ms": req.now - 47 * MIN,
         "timings_ms": {"decode_per_log": 38.0, "rebuild_per_window": 410.0, "api_p50": 4.0, "api_p95": 31.0},
         "dev_server": {"dataset_build_ms": int(app.build_s * 1000), "now_ms": req.now, "clock_frozen": app.cfg.freeze_clock},

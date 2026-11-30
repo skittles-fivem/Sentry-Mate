@@ -553,6 +553,8 @@ def put_cars(req):
 
 
 def network_rows(req):
+    if req.account["cars"] != "all":
+        return []  # not for an admin of some cars
     t = _t(req)
     m, d = t["mqtt"], t["database"]
     on = t["enabled"] and not t["paused"]
