@@ -10,8 +10,8 @@
 //! - When an admin changes an account's car list ([`Event::AccountCars`]), that account's streams get `fleet`
 //!   `added` / `removed` per car (or one `list_changed` with `car: null` when more than 100 changed, or when the
 //!   list was or becomes "every car"), then a `prefs` event.
-//! - `job`, `health`, `connections`, `storage`: live figures ([`crate::live`]), each sent when it changed and at
-//!   most a few times a second; jobs, connections and storage to admins only, a car's health to whoever sees it.
+//! - `job`, `health`, `connections`, `storage`, `feed`: live figures ([`crate::live`]), each sent when it changed and
+//!   at most a few times a second; jobs, connections, storage and the feeds to admins only, a car's health to whoever sees it.
 //! - A stream ends when its session ends, or when the two-step rules limit its account to setting up two-step
 //!   sign-in (checked at once on [`Event::SessionsEnded`] and [`Event::PolicyChanged`], and with every keep-alive),
 //!   and when it falls [`LAG_LIMIT`] events behind (it would miss a delta): the browser reconnects and loads again.

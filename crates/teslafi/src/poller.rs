@@ -557,8 +557,66 @@ impl<F: Feed, S: Sink> Poller<F, S> {
         }
     }
 
+    /// The connection's ring of what came in ([`model::feed`]).
+    fn feed_id(&self) -> String {
+        format!("teslafi:{}", self.id)
+    }
+
+    /// A poll read, in the connection's ring: TeslaFi's time and id, the car's state and a few values (where the
+    /// car is marked private: a viewer who cannot see the car does not get it).
+    #[allow(clippy::too_many_arguments)]
+    fn note_poll(
+        &self,
+        raw: &crate::api::Poll,
+        p: &FeedPoll,
+        what: Read,
+        now_ms: u64,
+        car: Option<CarId>,
+        same: bool,
+        new: bool,
+    ) {
+        let text = |k: &str| {
+            raw.get(k).and_then(|v| v.as_str().map(str::to_string).or_else(|| (!v.is_null()).then(|| v.to_string())))
+        };
+        let mut e = model::feed::Entry::new(now_ms, what.feed_kind())
+            .status(Some(200))
+            .car(car)
+            .field("date", text("Date"))
+            .field("poll_ms", p.t_ms)
+            .field("data_id", p.data_id)
+            .field("state", p.car_state.clone())
+            .field("soc", p.sample.soc)
+            .field("charging", p.charging)
+            .field("charging_state", text("charging_state"))
+            .field("odometer_km", p.sample.odometer_km)
+            .field("new", new);
+        if same {
+            e = e.code("same");
+        }
+        if let (Some(lat), Some(lon)) = (p.sample.lat, p.sample.lon) {
+            e = e.private_field("lat", lat).private_field("lon", lon);
+        }
+        model::feed::push(&self.feed_id(), e);
+    }
+
     fn failed(&mut self, e: &FeedError, now_ms: u64) -> u64 {
         tracing::warn!(account = %self.id, code = %e.code(), "teslafi request failed");
+        let status = match e {
+            FeedError::Refused => Some(401),
+            FeedError::RateLimited { .. } => Some(429),
+            FeedError::Server(s) => Some(*s),
+            _ => None,
+        };
+        let mut entry = model::feed::Entry::new(now_ms, "poll")
+            .ok(false)
+            .status(status)
+            .code(e.code())
+            .message(e.to_string())
+            .car(self.matched());
+        if let FeedError::RateLimited { retry_after_s } = e {
+            entry = entry.field("retry_after_s", *retry_after_s);
+        }
+        model::feed::push(&self.feed_id(), entry);
         match e {
             FeedError::Refused => {
                 self.set_state(AccountState::Refused, Some(err("token_refused", e.to_string(), now_ms)), now_ms);
@@ -743,6 +801,13 @@ impl<F: Feed, S: Sink> Poller<F, S> {
             Err(e) => {
                 self.last_error = Some(err("bad_answer", e.to_string(), now_ms));
                 self.next_ms = now_ms + self.cadence.idle_ms;
+                let entry = model::feed::Entry::new(now_ms, what.feed_kind())
+                    .ok(false)
+                    .status(Some(200))
+                    .code("bad_answer")
+                    .message(e.to_string())
+                    .car(self.matched());
+                model::feed::push(&self.feed_id(), entry);
                 return;
             }
         };
@@ -766,6 +831,7 @@ impl<F: Feed, S: Sink> Poller<F, S> {
         let same = p.data_id.is_some() && p.data_id == self.pacing.last_data_id;
         let new = (!same || rezoned) && self.pacing.last_poll_ms.is_none_or(|t| p.t_ms > t);
         let car = self.matched();
+        self.note_poll(raw, &p, what, now_ms, car, same, new);
         if new {
             self.pacing.last_data_id = p.data_id.or(self.pacing.last_data_id);
             // (a poll handed on again in a new zone is no new poll from TeslaFi)

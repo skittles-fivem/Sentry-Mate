@@ -998,6 +998,12 @@ impl<S: Sink> Live<S> {
     }
 }
 
+/// The connection's id in [`model::feed`] (the overview's).
+const FEED: &str = "teslamate_mqtt";
+/// Topic names whose value says where the car is: left out for a viewer who cannot see the car.
+const PRIVATE_TOPICS: [&str; 6] =
+    ["latitude", "longitude", "location", "geofence", "active_route_destination", "active_route"];
+
 impl<S: Sink> mqtt::Handler for Live<S> {
     fn connected(&mut self, now_ms: u64) {
         let mut st = lock(&self.status);
@@ -1007,11 +1013,24 @@ impl<S: Sink> mqtt::Handler for Live<S> {
         st.mqtt.quiet_since_ms = None;
         drop(st);
         tracing::info!("local TeslaMate: connected to its MQTT broker");
+        model::feed::push(FEED, model::feed::Entry::new(now_ms, "connect"));
         self.tell_trouble();
     }
 
     fn message(&mut self, topic: &str, payload: &[u8], now_ms: u64) {
         let Some((id, name)) = map::split_topic(&self.config.mqtt.prefix, topic) else { return };
+        {
+            // the connection's ring of what came in: the topic and its value (where the car is, marked private)
+            let text = String::from_utf8_lossy(payload);
+            let car = self.config.car(id).and_then(|c| match_car(c.matched));
+            let e = model::feed::Entry::new(now_ms, "message").car(car).field("topic", topic).field("name", name);
+            let e = if PRIVATE_TOPICS.contains(&name) {
+                e.private_field("value", text.as_ref())
+            } else {
+                e.field("value", text.as_ref())
+            };
+            model::feed::push(FEED, e);
+        }
         let was_quiet = {
             let mut st = lock(&self.status);
             let day = now_ms / 86_400_000;
@@ -1088,7 +1107,13 @@ impl<S: Sink> mqtt::Handler for Live<S> {
         }
     }
 
-    fn failed(&mut self, failure: &Failure, _retry_ms: u64) {
+    fn failed(&mut self, failure: &Failure, retry_ms: u64) {
+        let e = model::feed::Entry::new(mqtt::now_ms(), "connect")
+            .ok(false)
+            .code(failure.code.to_string())
+            .message(failure.message.to_string())
+            .field("retry_ms", retry_ms);
+        model::feed::push(FEED, e);
         {
             let mut st = lock(&self.status);
             // a broker that keeps failing the same way: since its first failure (not a new problem each try)

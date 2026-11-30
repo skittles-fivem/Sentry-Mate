@@ -168,7 +168,7 @@ pub fn stream<T: serde::Serialize + Send + 'static>(name: &str, rows: Vec<T>) ->
     res
 }
 
-struct Chunks(tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>);
+pub(crate) struct Chunks(pub(crate) tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>);
 
 impl futures_core::Stream for Chunks {
     type Item = Result<bytes::Bytes, std::io::Error>;

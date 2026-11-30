@@ -16,6 +16,7 @@
 pub mod awake;
 pub mod battery;
 pub mod can_import;
+pub mod can_window;
 pub mod charge_eta;
 pub mod charges;
 pub(crate) mod dayparts;

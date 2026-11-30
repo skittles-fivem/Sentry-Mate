@@ -16,21 +16,21 @@
 //! car's logs are compared with what was recorded ([`Engine::reconcile`]), so those changed are decoded again (or
 //! left out again) and the windows they are in rebuilt.
 
-use super::now::{answer, list_answer, period};
+use super::now::{answer, failed, list_answer, period};
 use crate::accounts_admin::{confirm_code, confirm_password};
 use crate::ctx::{Admin, target};
 use crate::{ApiError, ApiResult, AppState, CarParam, JsonBody, Params, Viewer};
 use axum::Json;
 use axum::Router;
-use axum::extract::State;
-use axum::http::HeaderMap;
-use axum::response::Response;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderValue, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use engine::Engine;
 use engine::query as q;
 use ingest::judge::Pick;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Names one request may give.
 pub const NAMES_MAX: usize = 100_000;
@@ -42,11 +42,32 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/cars/{car}/logs", get(logs))
         .route("/api/v1/cars/{car}/logs/unsigned", get(unsigned))
         .route("/api/v1/cars/{car}/logs/use-unsigned", post(use_unsigned).delete(stop_using))
+        .route("/api/v1/cars/{car}/logs/totals", get(totals))
+        .route("/api/v1/cars/{car}/logs/files/{name}", get(file))
+        .route("/api/v1/cars/{car}/logs/window", get(window))
 }
+
+/// The list's filters: `key=` (one CAN key of the car), `result=`, `q=` (text in the name or key).
+fn filter_of(p: &Params) -> ApiResult<q::system::LogFilter> {
+    Ok(q::system::LogFilter {
+        key: p.text("key", 200)?.map(str::to_string),
+        result: p.one_of("result", &RESULTS)?.map(str::to_string),
+        q: p.text("q", 100)?.map(str::to_string),
+    })
+}
+
+const RESULTS: [&str; 5] = ["verified", "unsigned", "failed", "could_not_sign", "waiting"];
 
 async fn logs(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
     let per = period(&p)?;
-    list_answer(&app, &p, "logs", move |e, pg| q::system::logs(e, car, &per, pg)).await
+    let f = filter_of(&p)?;
+    list_answer(&app, &p, "logs", move |e, pg| q::system::logs_where(e, car, &per, &f, pg)).await
+}
+
+async fn totals(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
+    let per = period(&p)?;
+    let f = filter_of(&p)?;
+    answer(&app, &p, "logs-totals", move |e| q::system::log_totals(e, car, &per, &f)).await
 }
 
 async fn unsigned(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
@@ -212,4 +233,156 @@ fn kind_words(k: &str) -> &'static str {
         "could_not_sign" => "the app could not sign",
         _ => "of a kind not known",
     }
+}
+
+// ---------------------------------------------------------------- downloads
+
+/// Downloads of CAN logs need the export permission besides an admin's (every admin has it).
+fn may_export(v: &Viewer) -> ApiResult<()> {
+    if v.is_admin() && v.role().may(accounts::Permission::Export) { Ok(()) } else { Err(ApiError::admin_only()) }
+}
+
+fn safe_name(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' }).collect()
+}
+
+fn attachment(mut res: Response, content_type: &'static str, name: &str) -> Response {
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{}\"", safe_name(name))) {
+        h.insert(header::CONTENT_DISPOSITION, v);
+    }
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+/// Bytes about this big go out at a time.
+const CHUNK: usize = 64 * 1024;
+
+/// A body written on a blocking thread a piece at a time as it is sent: `produce` gets a sink that takes bytes and
+/// says false once the download went away.
+fn streamed(produce: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool) + Send + 'static) -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
+    tokio::task::spawn_blocking(move || {
+        let mut buf: Vec<u8> = Vec::with_capacity(CHUNK + 1024);
+        let mut gone = false;
+        let mut sink = |b: &[u8]| {
+            if gone {
+                return false;
+            }
+            buf.extend_from_slice(b);
+            if buf.len() >= CHUNK && tx.blocking_send(Ok(bytes::Bytes::from(std::mem::take(&mut buf)))).is_err() {
+                gone = true;
+            }
+            !gone
+        };
+        produce(&mut sink);
+        if !gone && !buf.is_empty() {
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from(buf)));
+        }
+    });
+    axum::body::Body::from_stream(crate::csv::Chunks(rx)).into_response()
+}
+
+/// One stored log of the car: `?as=log` (default: the `.log.xz` exactly as uploaded), `candump` (its frames as
+/// candump text, streamed) or `sidecar` (its `.json`). Admins with the export permission; recorded in the audit log.
+async fn file(
+    State(app): State<AppState>,
+    Admin(v): Admin,
+    CarParam(car): CarParam,
+    Path(path): Path<HashMap<String, String>>,
+    p: Params,
+) -> ApiResult<Response> {
+    may_export(&v)?;
+    let how = p.one_of("as", &["log", "candump", "sidecar"])?.unwrap_or("log");
+    let name = path.get("name").cloned().unwrap_or_default();
+    let e = app.service::<Engine>()?;
+    let keys = {
+        let e = e.clone();
+        app.blocking(move |_| {
+            let c = e.db().car(car).map_err(ApiError::server)?.ok_or_else(|| ApiError::not_found("no_such_car"))?;
+            Ok(c.vehicle_keys.clone())
+        })
+        .await?
+    };
+    match trust::LogName::parse(&name).filter(|l| !l.sidecar) {
+        Some(l) if keys.iter().any(|k| k == l.vehicle_key) => {}
+        _ => return Err(ApiError::not_found("no_such_log")),
+    }
+    let wanted = if how == "sidecar" { format!("{name}.json") } else { name.clone() };
+    let Some(bytes) = e.store().read(&wanted).await.map_err(ApiError::server)? else {
+        return Err(ApiError::not_found(if how == "sidecar" { "no_sidecar" } else { "no_such_log" }));
+    };
+    let words = match how {
+        "candump" => "as candump text",
+        "sidecar" => "its sidecar",
+        _ => "as uploaded",
+    };
+    let summary = format!("Downloaded the CAN log {name} of {} ({words})", app.car_name(car));
+    v.audit(&app, "can-log-downloaded", Some(&target("car", Some(car), "")), &summary).await?;
+    let base = name.strip_suffix(".log.xz").unwrap_or(&name).to_string();
+    Ok(match how {
+        "sidecar" => attachment(bytes.to_vec().into_response(), "application/json", &format!("{name}.json")),
+        "candump" => {
+            let turn = app.heavy.turn(v.id()).await?;
+            let res = streamed(move |sink| {
+                let _turn = turn;
+                let _ = logfmt::read_log_while(&bytes, logfmt::Limits::default(), |l| sink(l) && sink(b"\n"));
+            });
+            attachment(res, "text/plain; charset=utf-8", &format!("{base}.log"))
+        }
+        _ => attachment(bytes.to_vec().into_response(), "application/x-xz", &name),
+    })
+}
+
+/// What one CAN key recorded between `from_ms` and `to_ms` (at most 6 hours): `?key=&from_ms=&to_ms=&as=raw|signals`,
+/// raw frames as candump text (every id, those the car's DBC does not know marked `UNKNOWN`) or decoded signals as
+/// CSV, streamed as it is read ([`q::can_window`]). Admins with the export permission; recorded in the audit log.
+async fn window(
+    State(app): State<AppState>,
+    Admin(v): Admin,
+    CarParam(car): CarParam,
+    p: Params,
+) -> ApiResult<Response> {
+    may_export(&v)?;
+    let key = p.text("key", 200)?.ok_or_else(|| ApiError::bad_input("key", "Name the CAN key."))?.to_string();
+    let a =
+        p.uint("from_ms", 0, crate::query::MAX_MS)?.ok_or_else(|| ApiError::bad_input("from_ms", "Give the start."))?;
+    let b = p.uint("to_ms", 0, crate::query::MAX_MS)?.ok_or_else(|| ApiError::bad_input("to_ms", "Give the end."))?;
+    if b <= a {
+        return Err(ApiError::bad_input("to_ms", "Must be after from_ms."));
+    }
+    if b - a > q::can_window::MAX_WINDOW_MS {
+        return Err(ApiError::invalid("to_ms", "A window is at most 6 hours long."));
+    }
+    let how = match p.one_of("as", &["raw", "signals"])?.unwrap_or("raw") {
+        "signals" => q::can_window::As::Signals,
+        _ => q::can_window::As::Raw,
+    };
+    let e = app.service::<Engine>()?;
+    // the key is checked (and its logs found) before anything is sent: a wrong key is an answer, not a cut file
+    let n = {
+        let (e, key) = (e.clone(), key.clone());
+        app.blocking(move |_| q::can_window::logs_of(&e, car, &key, a, b).map(|l| l.len()).map_err(failed)).await?
+    };
+    let what = if how == q::can_window::As::Raw { "raw frames" } else { "decoded signals" };
+    let summary = format!(
+        "Downloaded what CAN key {key} of {} recorded from {a} to {b} (ms), as {what} ({n} logs looked at)",
+        app.car_name(car)
+    );
+    v.audit(&app, "can-window-downloaded", Some(&target("car", Some(car), "")), &summary).await?;
+    let turn = app.heavy.turn(v.id()).await?;
+    let short: String = key.chars().take(16).collect();
+    let res = streamed(move |sink| {
+        let _turn = turn;
+        if let Err(err) = q::can_window::write(&e, car, &key, a, b, how, sink) {
+            let _ = sink(format!("# stopped: {err}\n").as_bytes());
+        }
+    });
+    Ok(match how {
+        q::can_window::As::Raw => attachment(res, "text/plain; charset=utf-8", &format!("can-{short}-{a}-{b}.log")),
+        q::can_window::As::Signals => {
+            attachment(res, "text/csv; charset=utf-8", &format!("can-{short}-{a}-{b}-signals.csv"))
+        }
+    })
 }

@@ -34,6 +34,15 @@ pub enum CarState {
 }
 
 impl CarState {
+    pub fn word(self) -> &'static str {
+        match self {
+            CarState::Online => "online",
+            CarState::Asleep => "asleep",
+            CarState::Offline => "offline",
+            CarState::Unknown => "unknown",
+        }
+    }
+
     fn parse(s: &str) -> CarState {
         match s {
             "online" => CarState::Online,

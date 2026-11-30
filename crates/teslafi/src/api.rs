@@ -33,6 +33,14 @@ impl Read {
             Read::LastGood => "/feed.php?command=lastGood",
         }
     }
+
+    /// Its word in the connection's ring of what came in (`model::feed`).
+    pub fn feed_kind(self) -> &'static str {
+        match self {
+            Read::Latest => "poll",
+            Read::LastGood => "last_good",
+        }
+    }
 }
 
 /// What went wrong with a read. Never holds a body, a header or the token.

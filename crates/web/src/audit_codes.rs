@@ -49,6 +49,7 @@ pub const CODES: &[Code] = &[
     c("account-created", A, Some("account"), "Added an account"),
     c("account-removed", A, Some("account"), "Removed an account"),
     c("can-key-renamed", CARS, Some("key"), "Named a CAN Bridge key"),
+    c("can-log-downloaded", CARS, Some("car"), "Downloaded a CAN log"),
     c(
         "can-logs-missing",
         CARS,
@@ -58,6 +59,7 @@ pub const CODES: &[Code] = &[
     c("can-logs-rechecked", CARS, Some("car"), "Checked CAN logs that had failed their check again, by newer rules"),
     c("can-logs-unsigned-stopped", CARS, Some("car"), "Stopped using unsigned CAN logs"),
     c("can-logs-unsigned-used", CARS, Some("car"), "Used unsigned CAN logs that had failed only for being unsigned"),
+    c("can-window-downloaded", CARS, Some("car"), "Downloaded what a CAN key recorded in a window"),
     c("car-changed", CARS, Some("car"), "Changed a car"),
     c("car-full-rebuild", CARS, Some("car"), "Ran a full rebuild"),
     c("car-gps-fit-removed", CARS, Some("car"), "Removed a past GPS layout fit of a car"),
