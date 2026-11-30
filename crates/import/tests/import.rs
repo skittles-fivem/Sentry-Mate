@@ -944,3 +944,31 @@ fn impossible_odometer_readings_are_dropped_and_reported() {
     assert_eq!(dr.skipped_values["odometer: end before start"], 1);
     assert_eq!(dr.skipped_values["odometer: past 2,000,000 km"], 1);
 }
+
+#[test]
+fn a_charge_whose_rows_never_said_the_charger_is_told_by_its_phases_or_power() {
+    // TeslaMate left fast_charger_present NULL on every row: three AC phases say AC; 120 kW with no phases says DC
+    let text = dump(&[
+        ("cars (id, vin, name, efficiency)", &["1\t5YJ3E1EA0KF000000\tCar A\t0.153"]),
+        (
+            "charging_processes (id, car_id, start_date, end_date, charge_energy_added)",
+            &[
+                "1\t1\t2024-01-01 10:00:00\t2024-01-01 12:00:00\t20.0",
+                "2\t1\t2024-01-02 10:00:00\t2024-01-02 10:30:00\t40.0",
+            ],
+        ),
+        (
+            "charges (id, charging_process_id, date, charger_power, charger_phases, fast_charger_present)",
+            &[
+                "1\t1\t2024-01-01 10:01:00\t11\t3\t\\N",
+                "2\t1\t2024-01-01 11:00:00\t11\t3\t\\N",
+                "3\t2\t2024-01-02 10:01:00\t120\t\\N\t\\N",
+                "4\t2\t2024-01-02 10:10:00\t95\t\\N\t\\N",
+            ],
+        ),
+    ]);
+    let mut k = Keep::new(&[(THREE, 10)]);
+    from_bytes(text.as_bytes(), &mut k, &Options::default()).unwrap();
+    let kinds: Vec<_> = k.charges(10).iter().map(|c| (c.tm_id, c.charge.kind)).collect();
+    assert_eq!(kinds, [(1, Some(ChargeKind::Ac)), (2, Some(ChargeKind::Dc))]);
+}
