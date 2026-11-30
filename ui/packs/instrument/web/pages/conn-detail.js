@@ -197,7 +197,8 @@ const SEARCH = {
 
 function feedView(ctx, id, kind, signal) {
   const path = `integrations/connections/${enc(id)}/feed`;
-  let last = null, newest = 0, paused = false, pending = 0;
+  // `waiting`: newer items held back (paused, or the list scrolled down), shown by "N new · show" or going on
+  let last = null, newest = 0, paused = false, pending = 0, loaded = false, waiting = [];
   const buf = held({
     keyOf: (i) => i.seq,
     fetch: (before, params) => ctx.api.get(path, { ...params, limit: PAGE, ...(before ? { before } : {}) }, { signal }).then((pg) => { last = pg; paintFigures(); return { items: pg.items, next: pg.next }; }),
@@ -231,7 +232,7 @@ function feedView(ctx, id, kind, signal) {
     kindSel.hidden = kinds.length < 2;
   }
   const errBtn = h('button', { class: 'seg-btn', type: 'button', 'aria-pressed': 'false', onclick: () => { errBtn.setAttribute('aria-pressed', String(errBtn.getAttribute('aria-pressed') !== 'true')); apply(); } }, 'Errors only');
-  const pauseBtn = h('button', { class: 'seg-btn', type: 'button', 'aria-pressed': 'false', title: 'Hold the list still; new items wait until you go on', onclick: () => { paused = !paused; pauseBtn.setAttribute('aria-pressed', String(paused)); paintNew(); if (!paused) catchUp(); } }, 'Pause');
+  const pauseBtn = h('button', { class: 'seg-btn', type: 'button', 'aria-pressed': 'false', title: 'Hold the list still; new items wait until you go on', onclick: () => { paused = !paused; pauseBtn.setAttribute('aria-pressed', String(paused)); paintNew(); if (!paused) flush().then(() => catchUp()); } }, 'Pause');
   const newBtn = h('button', { class: 'btn btn--sm btn--primary cd-new', type: 'button', hidden: true, onclick: () => putIn() });
   const liveDot = h('span', { class: 'cd-live', title: '' }, h('span', { class: 'dot', 'aria-hidden': 'true' }), h('span', { class: 'cd-live-w' }, 'Live'));
   const side = h('span', { class: 'cd-side' }, kindSel, h('span', { class: 'seg' }, errBtn, pauseBtn), newBtn, liveDot);
@@ -244,10 +245,11 @@ function feedView(ctx, id, kind, signal) {
     boxLabel: `The newest ${unitOf(kind, 2)}`,
     load: async (p) => {
       const params = { ...filters(), ...(p.q ? { q: p.q } : {}) };
-      if (!buf.same(params)) { buf.reset(params); pending = 0; paintNew(); }
+      if (!buf.same(params)) { buf.reset(params); waiting = []; pending = 0; paintNew(); }
       await buf.ensure(p.offset + p.limit);
       const rows = buf.rows();
       if (rows[0]) newest = Math.max(newest, rows[0].seq);
+      loaded = true;
       const total = Math.min(WINDOW, last?.matching ?? rows.length);
       return { items: rows.slice(p.offset, p.offset + p.limit), next: null, offset: p.offset, total: Math.max(total, rows.length) };
     },
@@ -257,15 +259,21 @@ function feedView(ctx, id, kind, signal) {
   });
   const errLine = h('p', { class: 'note warn cd-err', hidden: true });
   function fail(e) { errLine.hidden = false; errLine.textContent = errorWords(e).text; }
-  const apply = () => { buf.reset(null); pending = 0; paintNew(); table.setParams({ _f: JSON.stringify(filters()) }).catch(fail); };
+  const apply = () => { buf.reset(null); waiting = []; pending = 0; paintNew(); table.setParams({ _f: JSON.stringify(filters()) }).catch(fail); };
   const box = () => table.el.querySelector('.vl-box');
   const atTop = () => (box()?.scrollTop || 0) < 4;
   function paintNew() {
     newBtn.hidden = !pending;
     newBtn.textContent = pending ? `${n0(pending)} new · show` : '';
   }
+  // the items held back go on top, and the list is read again from what it holds (its rows' places move)
+  async function flush() {
+    const items = waiting;
+    waiting = []; pending = 0; paintNew();
+    if (items.length) { buf.prepend(items); await table.refresh(); }
+  }
   async function putIn() {
-    pending = 0; paintNew();
+    await flush();
     await catchUp(true);
     box()?.scrollTo?.({ top: 0 });
   }
@@ -274,13 +282,20 @@ function feedView(ctx, id, kind, signal) {
     if (catching) return catching;
     catching = (async () => {
       try {
-        const params = buf.rows().length || newest ? { ...filters(), ...(table.params().q ? { q: table.params().q } : {}) } : null;
-        if (!params) return;
+        // once the first read is done, even of an empty list (or a filter that keeps nothing): since its newest, 0 for none
+        if (!loaded) return;
+        const params = { ...filters(), ...(table.params().q ? { q: table.params().q } : {}) };
         const pg = await ctx.api.get(path, { ...params, since: newest, limit: PAGE }, { signal });
         last = pg; paintFigures();
         if (!pg.items.length) return;
-        if (pg.next) { buf.reset(null); newest = 0; await table.refresh(); return; }
-        if (!force && (paused || !atTop())) { pending += pg.items.length; paintNew(); newest = Math.max(newest, pg.items[0].seq); buf.prepend(pg.items); return; }
+        if (pg.next) { buf.reset(null); waiting = []; pending = 0; paintNew(); newest = 0; await table.refresh(); return; }
+        if (!force && (paused || !atTop())) {
+          // held back, not in the list yet: the rows on screen stay where they are
+          waiting = [...pg.items, ...waiting].slice(0, WINDOW);
+          pending = waiting.length; paintNew();
+          newest = Math.max(newest, pg.items[0].seq);
+          return;
+        }
         buf.prepend(pg.items);
         newest = Math.max(newest, pg.items[0].seq);
         await table.refresh();
@@ -295,7 +310,7 @@ function feedView(ctx, id, kind, signal) {
     type: 'feed', signal, pollMs: 5000,
     pick: (d) => d?.seqs?.[id] ?? 0,
     load: () => ctx.api.get(path, { limit: 1 }, { signal }).then((pg) => pg.seq),
-    onValue: (seq) => { if (seq > newest && newest) catchUp(); },
+    onValue: (seq) => { if (loaded && seq > newest) catchUp(); },
     onLive: (up) => { liveDot.classList.toggle('is-down', !up); liveDot.title = up ? 'New items come in as they arrive.' : 'The live stream is down: read every few seconds meanwhile.'; },
   });
   const el = h('div', { class: 'cd-body' },
@@ -327,6 +342,8 @@ function logsView(ctx, car, { key: wantKey = null } = {}, signal) {
   const fig = (label, tone) => { const v = h('span', { class: 'cd-fig-v' }); const s = h('span', { class: 'cd-fig-s' }); figs.append(h('div', { class: ['cd-fig', tone && `cd-fig--${tone}`], role: 'listitem' }, h('span', { class: 'cd-fig-k' }, label), v, s)); return { v, s }; };
   const fV = fig('Verified', 'live'), fF = fig('Failed', 'danger'), fU = fig('Unsigned', 'warm'), fW = fig('Waiting');
   const keySel = h('select', { class: 'select cd-sel cd-key', 'aria-label': 'Car key', onchange: () => apply() }, h('option', { value: '' }, 'Every key'));
+  // a link to one key's logs (Data health) reads that key's from the first read on
+  if (wantKey) { keySel.append(h('option', { value: wantKey }, wantKey)); keySel.value = wantKey; }
   const resSel = h('select', { class: 'select cd-sel cd-result', 'aria-label': 'Check result', onchange: () => apply() },
     h('option', { value: '' }, 'Every result'), Object.entries(RESULT_WORDS).map(([v, [w]]) => h('option', { value: v }, w)));
   const filters = () => ({ ...(keySel.value ? { key: keySel.value } : {}), ...(resSel.value ? { result: resSel.value } : {}) });
@@ -340,9 +357,12 @@ function logsView(ctx, car, { key: wantKey = null } = {}, signal) {
     totals = await ctx.api.get(`${path}/totals`, { ...filters(), ...(q ? { q } : {}) }, { signal });
     if (!keys.length && totals.keys?.length) {
       keys = totals.keys;
+      const v = keySel.value;
       replace(keySel, h('option', { value: '' }, 'Every key'), keys.map((k) => h('option', { value: k }, k)));
       keySel.hidden = keys.length < 2 && !wantKey;
-      if (wantKey && keys.includes(wantKey)) keySel.value = wantKey;
+      // the wanted key kept (it is the filter the rows were read with); one the car does not have reads as every key
+      if (v && keys.includes(v)) keySel.value = v;
+      else if (v) { keySel.value = ''; queueMicrotask(apply); }
     }
     paintTotals();
   }
@@ -378,6 +398,7 @@ function logsView(ctx, car, { key: wantKey = null } = {}, signal) {
     paintShown();
     await table.setParams({ _w: String(windowAt) });
     table.el.querySelector('.vl-box')?.scrollTo?.({ top: 0 });
+    if (missed && windowAt === 0) newLogs();
   }
   const columns = [
     { key: 'start', label: 'Started', render: (r) => cell(atShort(r.start_ms), seqOf(r.name) ? `#${seqOf(r.name)}` : null), csv: (r) => r.start_ms },
@@ -394,7 +415,8 @@ function logsView(ctx, car, { key: wantKey = null } = {}, signal) {
     title: 'Logs', icon: 'logs', cls: 'cd-table cd-logs', columns, limit: 100, side,
     search: { label: 'Search the logs', placeholder: 'Log name or key' },
     boxLabel: 'The car’s logs, newest first',
-    csv: (p) => ctx.api.csvUrl(path, Object.fromEntries(Object.entries(p).filter(([k]) => !k.startsWith('_')))),
+    // the CSV is of what the list shows: its key and result filters and its search
+    csv: (p) => ctx.api.csvUrl(path, { ...filters(), ...(p.q ? { q: p.q } : {}) }),
     load: async (p) => {
       // the filters as the API reads them; the window is where the cursor starts, not a filter
       const params = { ...filters(), ...(p.q ? { q: p.q } : {}) };
@@ -415,17 +437,23 @@ function logsView(ctx, car, { key: wantKey = null } = {}, signal) {
   const atTop = () => (table.el.querySelector('.vl-box')?.scrollTop || 0) < 4;
 
   // a new log: the newest page again, its new rows on top (only in the newest window)
-  let lastSeen = null;
+  // one that came while the list was scrolled down or on an older window comes in once back at the top of the newest
+  let lastSeen = null, missed = false;
   async function newLogs() {
-    if (windowAt !== 0 || !atTop()) return;
+    if (windowAt !== 0 || !atTop()) { missed = true; return; }
+    missed = false;
     try {
       const q = table.params().q;
       const pg = await ctx.api.get(path, { ...filters(), ...(q ? { q } : {}), limit: 100 }, { signal });
-      const added = buf.prepend(pg.items);
+      // every row of the page new: more may have come than a page holds, so the list is read again from the top
+      const whole = pg.items.length && !pg.items.some((r) => buf.rows().some((x) => x.name === r.name));
+      if (whole) buf.reset(null);
+      const added = whole ? 1 : buf.prepend(pg.items);
       await readTotals(); totals._for = JSON.stringify({ ...filters(), ...(q ? { q } : {}) });
       if (added) await table.refresh();
     } catch (e) { if (e?.name !== 'AbortError') { errLine.hidden = false; errLine.textContent = errorWords(e).text; } }
   }
+  table.el.querySelector('.vl-box')?.addEventListener('scroll', () => { if (missed && atTop()) newLogs(); }, { passive: true, signal });
   follow(ctx.api, {
     type: 'connections', signal, pollMs: 15000,
     pick: (d) => (d?.connections || []).find((c) => c.id === `smo:${car}`) || null,
