@@ -14,15 +14,21 @@ typed for (`422 password_resend`). Adding, replacing, pausing or removing the se
 password again (`confirm_password` or the `X-Sentry-Mate-Password` header) and, with two-step sign-in on, a code (the
 dev code is 000000), like TeslaFi; a test and the car matches take the admin session alone. No answer ever holds a
 password.
+
+An admin of some cars (`cars` a list, not "all") knows of the local TeslaMate only when one of its cars is matched to
+a car they see (else every answer is as if none were added: `404 teslamate_not_added`), and then of those cars only,
+and of nothing that came in for every car (the newest message, the counts, the last errors: null). Adding, changing,
+pausing, testing and removing it are `403 not_allowed` for them (after the 404 for pausing and removing); the car
+matches are theirs, to cars they see, never "new".
 """
 
 from __future__ import annotations
 
 import re
 
-from ..errors import ApiError, bad_input, conflict, invalid, not_found
+from ..errors import ApiError, bad_input, conflict, invalid, not_allowed, not_found
 from ..util import DAY, HOUR
-from .tesla import _only, reconfirm
+from .tesla import _only, every_car, reconfirm
 
 HOST_RX = re.compile(r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
                      r"|\[?[0-9A-Fa-f:]+\]?")
@@ -88,6 +94,30 @@ def seed_trouble(st, trouble, now):
 
 def _t(req):
     return req.store.teslamate
+
+
+EVERY_CAR = "Only an admin who sees every car can change the local TeslaMate: it reads every car it has."
+
+
+def need_every_car(req):
+    if not every_car(req):
+        raise not_allowed(EVERY_CAR)
+
+
+def sees_local(req, c):
+    """An admin of every car knows of every TeslaMate car, an admin of some cars only of one matched to a car they
+    see (an unmatched one may be any car)."""
+    return every_car(req) or (_matched(c) and req.store.sees(req.account, c["match"]))
+
+
+def _t_seen(req):
+    """The input as the viewer may know of it: for an admin of some cars as if none were added unless it reads a car
+    they see."""
+    t = req.store.teslamate
+    if every_car(req) or any(sees_local(req, c) for c in t["cars"]):
+        return t
+    return {"enabled": False, "paused": False, "added_ms": None, "version": 0, "mqtt": _mqtt_default(),
+            "database": _db_default(), "mqtt_error": None, "db_error": None, "cars": []}
 
 
 # ------------------------------------------------------------------ views
@@ -174,12 +204,19 @@ def _hosts(t):
 
 
 def view(req):
-    t = _t(req)
+    t = _t_seen(req)
+    status = {"mqtt": _mqtt_status(req, t), "database": _db_status(req, t)}
+    if not every_car(req) and t["enabled"]:
+        # what came in is of every car (the not-added answer has none to hide)
+        for k in ("last_message_ms", "messages_today", "last_error"):
+            status["mqtt"][k] = None
+        for k in ("drives", "charges", "positions", "last_error"):
+            status["database"][k] = None
     return {
         "enabled": t["enabled"], "paused": t["paused"],
         "mqtt": _settings_view(t["mqtt"], MQTT_KEYS), "database": _settings_view(t["database"], DB_KEYS),
-        "status": {"mqtt": _mqtt_status(req, t), "database": _db_status(req, t)},
-        "cars": [car_view(req, c) for c in t["cars"]], "hosts": _hosts(t), "version": t["version"],
+        "status": status,
+        "cars": [car_view(req, c) for c in t["cars"] if sees_local(req, c)], "hosts": _hosts(t), "version": t["version"],
     }
 
 
@@ -312,6 +349,7 @@ def get(req):
 def put(req):
     body = req.json()
     _only(body, ("version", "mqtt", "database", "confirm_password", "code"))
+    need_every_car(req)
     if not isinstance(body.get("mqtt"), dict):
         raise bad_input({"mqtt": "Required: the MQTT settings."})
     t = _t(req)
@@ -361,7 +399,8 @@ def patch(req):
     if not isinstance(paused, bool):
         raise bad_input({"paused": "Must be true or false."})
     t = _t(req)
-    _added(t)
+    _added(_t_seen(req))
+    need_every_car(req)
     reconfirm(req, body)
     st = req.store
     with st.lock:
@@ -382,6 +421,9 @@ def patch(req):
 def delete(req):
     body = req.json(required=False)
     _only(body, ("confirm_password", "code"))
+    if not every_car(req):
+        _added(_t_seen(req))  # (an admin of some cars: as when none is added, unless it reads a car they see)
+        need_every_car(req)
     reconfirm(req, body)
     st = req.store
     t = _t(req)
@@ -399,6 +441,7 @@ def delete(req):
 def test(req):
     body = req.json()
     _only(body, ("target", "mqtt", "database"))
+    need_every_car(req)
     target = body.get("target")
     if target not in ("mqtt", "database"):
         raise bad_input({"target": "Must be mqtt or database."})
@@ -427,21 +470,29 @@ def test(req):
     return {"ok": True, "error": None, "message": msg, "latency_ms": lat, "at_ms": req.now, "cars_seen": seen}
 
 
-def get_cars(req):
+def _cars_answer(req):
     t = _t(req)
-    return {"items": [car_view(req, c) for c in t["cars"]], "version": t["version"]}
+    return {"items": [car_view(req, c) for c in t["cars"] if sees_local(req, c)], "version": t["version"]}
+
+
+def get_cars(req):
+    if not every_car(req):
+        _added(_t_seen(req))
+    return _cars_answer(req)
 
 
 def put_cars(req):
     body = req.json()
     _only(body, ("version", "items"))
     t = _t(req)
-    _added(t)
+    _added(_t_seen(req))
     rows = body.get("items")
     if not isinstance(rows, list) or not all(isinstance(x, dict) for x in rows):
         raise bad_input({"items": "Required: a list of { teslamate_car, match }."})
     st = req.store
-    known = {c["teslamate_car"]: c for c in t["cars"]}
+    # (a TeslaMate car an admin of some cars may not know of is one it does not have)
+    known = {c["teslamate_car"]: c for c in t["cars"] if sees_local(req, c)}
+    allowed = every_car(req)
     shape = 'Must be a car id, "new", "leave_out" or null.'
     bad, changes = {}, []
     for i, x in enumerate(rows):
@@ -458,6 +509,9 @@ def put_cars(req):
             continue
         if any(v == c for c, _ in changes):
             bad[f"items.{i}.teslamate_car"] = "Named twice."
+            continue
+        if m == "new" and not allowed:
+            bad[f"items.{i}.match"] = "Only an admin who sees every car can make a new car."
             continue
         if m not in (None, "new", "leave_out"):
             if not re.fullmatch(r"c\d+", m):
@@ -491,7 +545,8 @@ def put_cars(req):
         if changed:
             t["version"] += 1
             st.rev += 1
-    return get_cars(req)
+    # (an admin of some cars who unmatched the last car of theirs sees none of its cars now)
+    return _cars_answer(req)
 
 
 # ------------------------------------------------------------------ for other resources
@@ -559,9 +614,11 @@ def _troubles(t, now):
 
 
 def notices(req):
-    """For admins: the local TeslaMate in trouble (its broker refused, a password refused, a pin that does not
+    """For admins who see every car: the local TeslaMate in trouble (its broker refused, a password refused, a pin that does not
     match, the broker gone quiet, a catch-up failed), each linking to Settings: Integrations (#teslamate)."""
     out = []
+    if not every_car(req):
+        return out
     for trouble, code, since in _troubles(_t(req), req.now):
         ncode, _, part, words = NOTICES[trouble]
         why = ERRORS[code].rstrip(".") if code else ""
