@@ -253,6 +253,22 @@ one such 0 was kept and the Overview's battery chart carried it through the nigh
 such a 0 out of samples stored before, and of the imports' and APIs', as it reads them.
 Proof: `an_ideal_range_that_cannot_go_with_the_rated_range_is_left_out`, `a_zero_beside_a_figure_that_says_otherwise_is_no_reading`.
 
+<a id="rules-8"></a>
+### rules-8: the local TeslaMate's battery % is read differently
+
+TeslaMate publishes a value on MQTT only when it changes, and the broker keeps each topic's last value and sends it
+again at every subscription. Before, the server put the battery % (`battery_level`, `usable_battery_level`) it had
+last heard into every sample it made for another value, with that sample's time, and took the broker's kept copy at a
+connection as a reading of that moment: a figure hours old (80 %) came back with a new time, and once the car's
+screen had been quiet for ten minutes it stood over the car's newer figure (99 %). Now a sample holds the battery %
+only when TeslaMate sent a new one since the sample before, and a kept copy at a subscription is never a reading. The
+samples stored before are read the same way: in the local TeslaMate's stream, a % the same as the one before it is no
+new reading (the drives', charges' and battery chart's figures come from the car's other inputs there). The other
+inputs, and the local TeslaMate's other values, are not touched.
+Proof: `the_local_teslamates_battery_level_sent_again_is_no_new_reading` (and, for what is stored from now on,
+`an_old_battery_level_is_never_given_a_new_time`, `the_brokers_kept_battery_level_at_a_subscription_is_not_a_new_reading`
+in `crates/tmlocal/src/map.rs`).
+
 <a id="trust-2"></a>
 ### trust-2: a chain break fails only the log that breaks it
 

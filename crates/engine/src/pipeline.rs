@@ -1078,8 +1078,11 @@ impl Engine {
             let points = match input {
                 // (the day the log's samples were just written to: from memory when it is kept there)
                 Input::Smo => self.smo_points(car, lo, hi)?,
-                Input::TeslaApi | Input::TeslafiApi | Input::TeslamateLocal => {
-                    db.read_points::<Sample>(car, Stream::from(input), lo, hi)?
+                Input::TeslaApi | Input::TeslafiApi => db.read_points::<Sample>(car, Stream::from(input), lo, hi)?,
+                Input::TeslamateLocal => {
+                    let mut p = db.read_points::<Sample>(car, Stream::from(input), lo, hi)?;
+                    timeline::sample::drop_carried_soc(&mut p);
+                    p
                 }
                 // in no car's order
                 Input::WallConnector => Vec::new(),
