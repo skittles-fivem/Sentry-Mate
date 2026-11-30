@@ -7,6 +7,11 @@
 // the two-step code), like the Tesla account section: askPassword() from settings-server-move.js, sent as
 // confirm_password and code. The car match takes the admin's session alone (it stores and shows no token).
 //
+// An admin of some cars (`ctx.me.cars` a list) sees the accounts with a car matched to a car they see, those cars
+// only, and none of an account's activity (the server sends it as null). They match their own cars but change
+// nothing else: no token is added, replaced or removed, no account paused or renamed, no pace set, no data re-dated,
+// so no control is offered that the server would answer with 403, and no "new car".
+//
 // API: GET integrations/teslafi, GET/POST integrations/teslafi/accounts, PATCH/DELETE
 // integrations/teslafi/accounts/{id}, GET/PUT integrations/teslafi/accounts/{id}/cars, GET/POST
 // integrations/teslafi/accounts/{id}/redate (data stored while the zone was wrong, dated again), GET
@@ -27,6 +32,8 @@ const enc = encodeURIComponent;
 const BASE = 'integrations/teslafi';
 const LOCAL = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 const at = (ms) => `${dateTime(ms, LOCAL)} ${tzName(LOCAL)}`;
+// what an admin of some cars is told where an admin who sees every car has a control
+const EVERY_CAR_ONLY = 'Only an admin who sees every car can change this.';
 const ZONES = (() => { try { return Intl.supportedValuesOf('timeZone'); } catch { return []; } })();
 
 const STATUS = {
@@ -106,6 +113,8 @@ const zoneOk = (z) => !z || !ZONES.length || ZONES.includes(z) || z === 'UTC';
 /** The TeslaFi section. Returns { el, load() } (load reads and paints; the page awaits it before ready()). */
 export function teslafiSection(ctx, { cars = [] } = {}) {
   const admin = ctx.admin;
+  // an admin of some cars only reads, and matches their own cars (the server answers 403 to the rest)
+  const every = admin && ctx.me?.cars === 'all';
   const body = h('div', { class: 'ta-body' });
   const headPill = h('span', { class: 'ta-head-pill' });
   const el = h('section', { class: 'si-section ta tf', id: 'teslafi', 'aria-label': 'TeslaFi' },
@@ -161,28 +170,30 @@ export function teslafiSection(ctx, { cars = [] } = {}) {
 
   function paint() {
     const { matched, read } = counts();
-    replace(headPill, !ov.enabled ? pill('Off until a token is added', { lg: true })
+    replace(headPill, !ov.enabled ? pill(every ? 'Off until a token is added' : 'No account reads a car you see', { lg: true })
+      : !every ? pill(`${matched === 1 ? 'One car' : `${num(matched)} cars`} you see matched`, { lg: true })
       : accounts.some((a) => a.status === 'token_refused') ? pill('Token refused', { tone: 'warm', lg: true })
         : read ? pill(`Reading ${read === 1 ? 'one car' : `${num(read)} cars`}`, { tone: 'live', lg: true })
           : matched && accounts.every((a) => a.paused) ? pill('Paused', { lg: true }) : pill(matched ? 'No car is read now' : 'No car matched yet', { tone: 'warm', lg: true }));
-    replace(body, h('div', { class: 'ta-grid' }, statusPanel(), addPanel()),
+    replace(body, h('div', { class: 'ta-grid' }, statusPanel(), every ? addPanel() : null),
       invoicesBlock(ctx, { source: 'teslafi', ov, base: BASE, unmatched, guarded, withPw, after }), accounts.map(accountPanel));
   }
 
   function statusPanel() {
     const p = ov.polls || {};
     const poll = ov.poll || 'normal';
-    const paceSeg = h('div', { class: 'seg', role: 'group', 'aria-label': 'How often TeslaFi is asked' },
-      PACE.map(([v, l, w]) => h('button', { class: 'seg-btn', type: 'button', title: `${l}: ${paceLine(w)}`, 'aria-pressed': String(poll === v), onclick: () => setPace(v) }, l)));
+    const paceSeg = every ? h('div', { class: 'seg', role: 'group', 'aria-label': 'How often TeslaFi is asked' },
+      PACE.map(([v, l, w]) => h('button', { class: 'seg-btn', type: 'button', title: `${l}: ${paceLine(w)}`, 'aria-pressed': String(poll === v), onclick: () => setPace(v) }, l))) : null;
     return h('div', { class: 'panel panel-pad ta-status' },
       h('div', { class: 'panel-head' }, h('h3', { class: 'panel-title' }, icon('pulse'), 'Status')),
       ov.rate_limited_until_ms ? limitedNote(ov.rate_limited_until_ms, LOCAL) : null,
       figures([
         metric('State', ov.enabled ? 'On' : 'Off', null, { size: 'sm', explain: ov.enabled ? `${num(ov.accounts)} ${ov.accounts === 1 ? 'account' : 'accounts'}, ${num(ov.cars)} ${ov.cars === 1 ? 'car' : 'cars'} matched.` : 'Off until a token is added: no connection to TeslaFi is made.' }),
-        metric('Requests today', ov.polls_today, 'number', { size: 'sm', digits: 0, explain: ov.enabled ? 'Since midnight UTC, for information: there is no cap on this side.' : 'None: there is no account.' }),
-        metric('Connection', ov.tls ? `TLS ${ov.tls}` : '—', null, { size: 'sm', explain: ov.tls ? 'To www.teslafi.com on 443; the token goes in a header, never in an address.' : 'None yet.' }),
-      ], 'si-figs'),
-      ov.last_error ? h('p', { class: 'si-last-error warn' }, icon('warn', 'ico--sm'), ' Last error: ', h('b', null, lastErrorText(ov.last_error)),
+        // the input's activity is of every car: null for an admin of some cars
+        every ? metric('Requests today', ov.polls_today, 'number', { size: 'sm', digits: 0, explain: ov.enabled ? 'Since midnight UTC, for information: there is no cap on this side.' : 'None: there is no account.' }) : null,
+        every ? metric('Connection', ov.tls ? `TLS ${ov.tls}` : '—', null, { size: 'sm', explain: ov.tls ? 'To www.teslafi.com on 443; the token goes in a header, never in an address.' : 'None yet.' }) : null,
+      ].filter(Boolean), 'si-figs'),
+      !every ? null : ov.last_error ? h('p', { class: 'si-last-error warn' }, icon('warn', 'ico--sm'), ' Last error: ', h('b', null, lastErrorText(ov.last_error)),
         ov.last_error.at_ms ? `, ${at(ov.last_error.at_ms)} (${ago(ov.last_error.at_ms)})` : '', '.') : h('p', { class: 'si-last-error faint' }, icon('check', 'ico--sm'), ' No error.'),
       h('div', { class: 'ta-hosts' }, h('span', { class: 'metric-label' }, 'Host it talks to'),
         ov.hosts?.length ? h('ul', { class: 'ta-host-list' }, ov.hosts.map((x) => h('li', null, code(x))))
@@ -194,7 +205,8 @@ export function teslafiSection(ctx, { cars = [] } = {}) {
         h('dl', { class: 'ta-pace-list' },
           [['A driving car', p.driving_s], ['A charging car', p.charging_s], ['A parked car', p.parked_s], ['An asleep car', p.asleep_s]]
             .map(([l, s]) => h('div', null, h('dt', null, l), h('dd', null, l.endsWith('live') ? `at most every ${secs(s)}` : `every ${secs(s)}`)))),
-        h('p', { class: 'setting-note' }, `${PACE.find((x) => x[0] === poll)?.[3] || ''} Whatever the pace: at most one request every 10 s per account, with no daily cap on this side (TeslaFi does the limiting: its requests to slow down are always obeyed and shown here), and after an error it waits 60 s, doubling up to 15 minutes. These reads come from TeslaFi's own database: they never wake the car.`)));
+        h('p', { class: 'setting-note' }, `${PACE.find((x) => x[0] === poll)?.[3] || ''} Whatever the pace: at most one request every 10 s per account, with no daily cap on this side (TeslaFi does the limiting: its requests to slow down are always obeyed and shown here), and after an error it waits 60 s, doubling up to 15 minutes. These reads come from TeslaFi's own database: they never wake the car.`),
+        every ? null : h('p', { class: 'setting-note ta-every-only' }, icon('lock', 'ico--sm'), ' ', EVERY_CAR_ONLY)));
   }
   async function setPace(v) {
     if (v === (ov.poll || 'normal')) return;
@@ -306,15 +318,17 @@ export function teslafiSection(ctx, { cars = [] } = {}) {
     return h('div', { class: 'panel panel-pad ta-account', id: `teslafi-${a.id}` },
       h('div', { class: 'ta-acc-head' },
         h('div', { class: 'ta-acc-title' }, h('h3', null, a.label), pill(st[0], { tone: st[1] }), a.tls ? h('span', { class: 'faint' }, `TLS ${a.tls}`) : null),
-        h('div', { class: 'row ta-acc-acts' }, pauseBtn, tokenBtn, editBtn, redateBtn, removeBtn)),
+        every ? h('div', { class: 'row ta-acc-acts' }, pauseBtn, tokenBtn, editBtn, redateBtn, removeBtn) : null),
+      every ? null : h('p', { class: 'setting-note ta-every-only' }, icon('lock', 'ico--sm'), ' ', EVERY_CAR_ONLY),
       st[2] ? h('p', { class: ['setting-note', (a.status === 'token_refused' || a.status === 'error') && 'warn'] }, st[2]) : null,
       a.rate_limited_until_ms ? limitedNote(a.rate_limited_until_ms, LOCAL) : null,
       kv([
         ['Added', at(a.added_ms), { icon: 'calendar' }],
-        ['What the server does', h('span', { title: mode[1] }, mode[0]), { icon: 'pulse' }],
-        ['Last good answer', a.last_ok_ms ? h('span', { title: at(a.last_ok_ms) }, ago(a.last_ok_ms)) : h('span', { class: 'faint' }, 'none yet'), { icon: 'check' }],
-        ['Last error', err ? h('span', { class: 'warn' }, lastErrorText(err), err.at_ms ? h('span', { title: at(err.at_ms) }, `, ${ago(err.at_ms)}`) : '') : h('span', { class: 'faint' }, 'none'), { icon: 'warn' }],
-        ['Requests today', num(a.polls_today ?? 0), { icon: 'pulse', title: 'Since midnight UTC, for information: there is no cap on this side.' }],
+        // an account's activity is of every car it reads: null for an admin of some cars
+        a.mode ? ['What the server does', h('span', { title: mode[1] }, mode[0]), { icon: 'pulse' }] : null,
+        every ? ['Last good answer', a.last_ok_ms ? h('span', { title: at(a.last_ok_ms) }, ago(a.last_ok_ms)) : h('span', { class: 'faint' }, 'none yet'), { icon: 'check' }] : null,
+        every ? ['Last error', err ? h('span', { class: 'warn' }, lastErrorText(err), err.at_ms ? h('span', { title: at(err.at_ms) }, `, ${ago(err.at_ms)}`) : '') : h('span', { class: 'faint' }, 'none'), { icon: 'warn' }] : null,
+        a.polls_today != null ? ['Requests today', num(a.polls_today), { icon: 'pulse', title: 'Since midnight UTC, for information: there is no cap on this side.' }] : null,
         ['TeslaFi\'s time zone', a.time_zone ? a.time_zone.replace(/_/g, ' ') : h('span', { class: 'faint' }, 'the server\'s own'), { icon: 'clock' }],
         ['Token', h('span', { class: 'faint' }, 'sealed on the server, never shown'), { icon: 'lock' }],
       ]),
@@ -331,7 +345,7 @@ export function teslafiSection(ctx, { cars = [] } = {}) {
       for (const c of carRows[o.id]?.items || []) if (c.match && c.match !== 'new' && c.match !== 'leave_out') takenBy.set(c.match, o.label);
     }
     const soldIds = new Set(cars.filter((x) => x.sold).map((x) => x.id));
-    const opts = [['', 'Not decided (not read)'], ...cars.map((c) => [c.id, takenBy.has(c.id) ? `${c.name} (matched in ${takenBy.get(c.id)})` : c.name, takenBy.has(c.id)]), ['new', 'A new car'], ['leave_out', 'Leave out (not read)']];
+    const opts = [['', 'Not decided (not read)'], ...cars.map((c) => [c.id, takenBy.has(c.id) ? `${c.name} (matched in ${takenBy.get(c.id)})` : c.name, takenBy.has(c.id)]), ...(every ? [['new', 'A new car']] : []), ['leave_out', 'Leave out (not read)']];
     const sels = new Map();
     const saveBtn = h('button', { class: 'btn btn--primary btn--sm', type: 'button', hidden: true }, icon('check', 'ico--sm'), 'Save matches');
     const changed = () => items.filter((c) => (sels.get(c.vehicle).value || null) !== (c.match ?? null));
@@ -374,7 +388,7 @@ export function teslafiSection(ctx, { cars = [] } = {}) {
       h('div', { class: 'tbl-scroll' }, h('table', { class: 'tbl ta-tbl' },
         h('thead', null, h('tr', null, ['Car at TeslaFi', 'Sentry Mate car', 'TeslaFi says', 'What the server does', 'Last data'].map((t, i) => h('th', { class: i === 4 ? 'num' : null, scope: 'col' }, t)))),
         h('tbody', null, rows))),
-      h('p', { class: 'setting-note' }, 'TeslaFi\'s data goes to a car only once it is matched to a car here or to a new car. A suggestion has the same VIN prefix as a car here; it is not saved until you press Save matches. A new car on the TeslaFi account is added here unmatched, and its polls never go to the car matched before.'));
+      h('p', { class: 'setting-note' }, `TeslaFi's data goes to a car only once it is matched to a car here${every ? ' or to a new car' : ''}. A suggestion has the same VIN prefix as a car here; it is not saved until you press Save matches. A new car on the TeslaFi account is added here unmatched, and its polls never go to the car matched before.`));
   }
 
   return { el, load };

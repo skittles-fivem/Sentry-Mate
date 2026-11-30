@@ -180,6 +180,102 @@ class Teslafi(ServerCase):
         self.assertEqual((codes(), st()["data"]), ([], "fine"))
 
 
+class TeslafiLimitedAdmin(ServerCase):
+    """An admin of some cars (c1) knows only of the accounts with a car matched to a car they see, and of those cars
+    only; the account's activity is null for them; every account-wide change is 403."""
+
+    a = None
+
+    def setUp(self):
+        from mockapi.resources import teslafi
+        st = self.server.app.store
+        teslafi.seed(st, self.server.app.clock.now())
+        # fa1: fv1 is c3 (not theirs); fa2: fv21 is c1 (theirs), a second account on the same service
+        st.teslafi["accounts"]["fa2"] = {
+            "id": "fa2", "label": "Second", "added_ms": 1, "paused": False, "time_zone": None, "state": "ok",
+            "last_ok_ms": 1, "last_error": None, "version": 1,
+            "cars": [{"vehicle": "fv21", "vin_prefix": "7SAYGDEE0PF", "model": "Model Y", "year": 2023,
+                      "display_name": "Mine", "match": "c1"}]}
+        if self.a is None:
+            type(self).a = self.limited_admin()
+
+    def test_1_only_accounts_and_cars_they_see(self):
+        self.assertEqual([x["id"] for x in self.c.get(BASE + "/accounts")["items"]], ["fa1", "fa2"])
+        items = self.a.get(BASE + "/accounts")["items"]
+        self.assertEqual([x["id"] for x in items], ["fa2"])
+        acc = items[0]
+        self.assertEqual([c["vehicle"] for c in acc["cars"]], ["fv21"])
+        for k in ("mode", "last_ok_ms", "last_error", "polls_today", "rate_limited_until_ms"):
+            self.assertIsNone(acc[k], k)
+        self.assertEqual((acc["label"], acc["hosts"]), ("Second", ["www.teslafi.com"]))
+        self.assertNotIn(TOKEN, json.dumps(items))
+        self.assertEqual([c["vehicle"] for c in self.a.get(BASE + "/accounts/fa2/cars")["items"]], ["fv21"])
+        for m, path, body in (("GET", "/accounts/fa1", None), ("GET", "/accounts/fa1/cars", None),
+                              ("PUT", "/accounts/fa1/cars", {"version": 2, "items": []}),
+                              ("PATCH", "/accounts/fa1", {"version": 2, "paused": True, "confirm_password": PW}),
+                              ("DELETE", "/accounts/fa1", {"confirm_password": PW}),
+                              ("GET", "/accounts/fa1/redate", None),
+                              ("POST", "/accounts/fa1/redate", {"zone_before": "UTC", "confirm_password": PW}),
+                              ("GET", "/accounts/fa_none", None)):
+            self.a.error(m, BASE + path, 404, "no_such_teslafi_account", body=body)
+
+    def test_2_overview_and_status_count_only_what_they_see(self):
+        o = self.a.get(BASE)
+        self.assertEqual((o["enabled"], o["accounts"], o["cars"], o["hosts"]), (True, 1, 1, ["www.teslafi.com"]))
+        for k in ("polls_today", "rate_limited_until_ms", "last_error", "clients_built", "tls", "invoices"):
+            self.assertIsNone(o[k], k)
+        self.assertEqual((o["poll"], self.c.get(BASE)["accounts"]), ("normal", 2))
+        rows = self.a.get(BASE + "/status")["items"]
+        self.assertEqual([(r["account"], r["car"]) for r in rows], [("fa2", "c1")])
+        for k in ("polls_today", "rate_limited_until_ms", "last_error"):
+            self.assertIsNone(rows[0][k], k)
+        self.assertEqual([r["account"] for r in self.c.get(BASE + "/status")["items"]], ["fa1", "fa2"])
+        self.assertIsNotNone(self.c.get(BASE + "/status")["items"][0]["polls_today"])
+        self.c.json("PUT", BASE + "/accounts/fa2/cars", {"version": 1, "items": [{"vehicle": "fv21",
+                                                                                   "match": "leave_out"}]})
+        o = self.a.get(BASE)
+        self.assertEqual((o["enabled"], o["accounts"], o["cars"], o["hosts"]), (False, 0, 0, []))
+        self.assertEqual(self.a.get(BASE + "/accounts")["items"], [])
+        self.assertEqual(self.a.get(BASE + "/status")["items"], [])
+
+    def test_3_account_wide_changes_are_not_allowed(self):
+        for m, path, body in (("PATCH", "/accounts/fa2", {"version": 1, "paused": True, "confirm_password": PW}),
+                              ("DELETE", "/accounts/fa2", {"confirm_password": PW}),
+                              ("POST", "/accounts", {"label": "x", "token": TOKEN, "confirm_password": PW}),
+                              ("GET", "/accounts/fa2/redate", None),
+                              ("POST", "/accounts/fa2/redate", {"zone_before": "UTC", "confirm_password": PW}),
+                              ("PATCH", "", {"version": 1, "poll": "gentle", "confirm_password": PW})):
+            self.a.error(m, BASE + path, 403, "not_allowed", body=body)
+        self.assertEqual(self.c.get(BASE + "/accounts/fa2")["paused"], False)
+        self.assertEqual(self.c.get(BASE)["poll"], "normal")
+
+    def test_4_matching_their_cars(self):
+        path = BASE + "/accounts/fa2/cars"
+        for vehicle in ("fv1", "fv_none"):
+            e, _ = self.a.error("PUT", path, 422, "invalid", body={"version": 1, "items": [{"vehicle": vehicle,
+                                                                                            "match": "c1"}]})
+            self.assertEqual(e["fields"], {"items.0.vehicle": "No such car on this account."})
+        e, _ = self.a.error("PUT", path, 422, "invalid", body={"version": 1, "items": [{"vehicle": "fv21",
+                                                                                        "match": "new"}]})
+        self.assertEqual(e["fields"], {"items.0.match": "Only an admin who sees every car can make a new car."})
+        e, _ = self.a.error("PUT", path, 422, "invalid", body={"version": 1, "items": [{"vehicle": "fv21",
+                                                                                        "match": "c2"}]})
+        self.assertEqual(e["fields"], {"items.0.match": "No such car."})
+        self.assertEqual(self.c.get(path)["items"][0]["match"], "c1")
+        # unmatching their last car takes it from them: the answer lists nothing
+        r = self.a.json("PUT", path, {"version": 1, "items": [{"vehicle": "fv21", "match": None}]})
+        self.assertEqual(r["items"], [])
+        self.assertIsNone(self.c.get(path)["items"][0]["match"])
+        self.a.error("GET", BASE + "/accounts/fa2", 404, "no_such_teslafi_account")
+
+    def test_5_notices_are_for_the_admin_of_every_car(self):
+        from mockapi.resources.teslafi import token_refused
+        token_refused(self.server.app.store, "fa2", self.server.app.clock.now())
+        want = lambda c: [n["code"] for n in c.get("/api/v1/notices")["items"] if n["code"].startswith("teslafi")]  # noqa: E731
+        self.assertEqual(want(self.c), ["teslafi_token_refused"])
+        self.assertEqual(want(self.a), [])
+
+
 class TeslafiWatch(ServerCase):
     """A watch account reads none of it, and hears nothing about TeslaFi accounts."""
 
