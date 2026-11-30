@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import io
 import json
+import math
 import re
 import secrets
 import zipfile
@@ -215,8 +216,15 @@ def _choice(req):
     return {**units, "range": got.get("range", rng)}
 
 
+def _half_away(x, dp=0):
+    """Rounded half away from zero, as the real server rounds (Python's round() goes half to even)."""
+    f = 10 ** dp
+    r = math.floor(abs(x) * f + 0.5) / f
+    return -r if x < 0 else r
+
+
 def _round(x, dp):
-    r = round(x, dp) + 0.0
+    r = _half_away(x, dp) + 0.0
     return (0.0 if r == 0 else r), f"{r:.{dp}f}"
 
 
@@ -242,7 +250,7 @@ def _capital(w):
 
 
 def _duration(m):
-    m = max(0, round(m))
+    m = max(0, int(_half_away(m)))
     h, mm = divmod(m, 60)
     return f"{mm} min" if not h else f"{h} h" if not mm else f"{h} h {mm} min"
 
@@ -275,10 +283,12 @@ def stats_of(n, c, now):
     rng = rng if rng is not None else val(n.get("range_km"))
     to_full = while_charging(val(ch.get("to_full_min")))
     done = ch.get("finish_ms") if charging else None
-    if done is None and to_full is not None and n.get("at_ms") is not None:
-        done = n["at_ms"] + int(max(0.0, to_full) * 60_000)
+    if done is None and to_full is not None:
+        # counted from when the car said the minutes (that value's own time), as the real server
+        done = ch["to_full_min"]["at_ms"] + int(max(0.0, to_full) * 60_000)
     ckw = while_charging(val(ch.get("power_kw")))
-    tyres = n.get("tyres_kpa") or [None] * 4
+    # a tyre's pressure only while the sensor slots are known to be the wheels
+    tyres = (n.get("tyres_kpa") or [None] * 4) if n.get("tyres_slots_mapped") else [None] * 4
     soft = (n.get("software") or {}).get("version") or val((n.get("off_can") or {}).get("version"))
     st = n.get("state")
     out = {}
@@ -294,7 +304,7 @@ def stats_of(n, c, now):
             "chargePower": lambda: _number(label, ckw, 0 if ckw is not None and abs(ckw) >= 100 else 1, "kW"),
             "energyAdded": lambda: _number(label, val(ch.get("added_kwh")), 1, "kWh"),
             "toAdd": lambda: _number(label, while_charging(val(ch.get("to_full_kwh"))), 1, "kWh"),
-            "timeToFull": lambda: _stat(label, max(0, round(to_full)) if to_full is not None else None, "min",
+            "timeToFull": lambda: _stat(label, max(0, int(_half_away(to_full))) if to_full is not None else None, "min",
                                         _duration(to_full) if to_full is not None else None),
             "doneAt": lambda: _stat(label, done, "", _clock(done, now, n.get("time_zone") or "UTC") if done else None),
             "chargeLimit": lambda: _number(label, val(ch.get("limit_pct")), 0, "%"),

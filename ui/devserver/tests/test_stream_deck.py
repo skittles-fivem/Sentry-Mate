@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import unittest
 import zipfile
 
 from .helpers import Client, ServerCase
@@ -124,3 +125,36 @@ class StreamDeckWatch(ServerCase):
     def test_admin_only(self):
         for m, path in (("GET", BASE), ("POST", BASE), ("DELETE", BASE), ("GET", BASE + "/plugin")):
             self.c.error(m, path, 403, "not_allowed", body={} if m != "GET" else None)
+
+
+class StreamDeckStats(unittest.TestCase):
+    """The mock's stats follow the real server's rules (crates/web/src/resources/stream_deck/stats.rs)."""
+
+    C = {"distance": "km", "temperature": "c", "pressure": "bar", "range": "rated"}
+
+    def now(self, **over):
+        n = {"state": "charging", "at_ms": 5_000_000, "time_zone": "UTC", "tyres_slots_mapped": True,
+             "tyres_kpa": [{"value": 290.0, "at_ms": 1}] * 4, "soc_pct": {"value": 64.5, "at_ms": 1},
+             "charge": {"to_full_min": {"value": 30, "at_ms": 1_000_000}, "finish_ms": None}}
+        n.update(over)
+        return n
+
+    def test_rounding_is_half_away_from_zero(self):
+        from mockapi.resources.stream_deck import _round, stats_of
+        self.assertEqual(_round(2.5, 0), (3.0, "3"))
+        self.assertEqual(_round(-2.5, 0), (-3.0, "-3"))
+        self.assertEqual(_round(0.25, 1), (0.3, "0.3"))
+        self.assertEqual(stats_of(self.now(), self.C, 5_000_000)["battery"]["text"], "65%")
+
+    def test_done_at_counts_from_the_minutes_own_time(self):
+        from mockapi.resources.stream_deck import stats_of
+        s = stats_of(self.now(), self.C, 5_000_000)
+        self.assertEqual(s["doneAt"]["value"], 1_000_000 + 30 * 60_000)
+        self.assertIsNone(stats_of(self.now(state="parked"), self.C, 5_000_000)["doneAt"]["value"])
+
+    def test_tyres_only_while_the_slots_are_the_wheels(self):
+        from mockapi.resources.stream_deck import stats_of
+        self.assertEqual(stats_of(self.now(), self.C, 5_000_000)["tyreFL"]["text"], "2.9 bar")
+        s = stats_of(self.now(tyres_slots_mapped=False), self.C, 5_000_000)
+        for t in ("tyreFL", "tyreFR", "tyreRL", "tyreRR"):
+            self.assertEqual((s[t]["value"], s[t]["text"]), (None, "—"))

@@ -341,6 +341,30 @@ fn choice(app: &AppState, p: &Params) -> ApiResult<stats::Choice> {
     Ok(c)
 }
 
+/// Addresses the wrong-token counter keeps at most.
+const WRONG_MAX: usize = 10_000;
+
+/// Counts a wrong token from `addr`: `Err(seconds to wait)` once it had [`WRONG_FREE`] in its window. A new address
+/// past [`WRONG_MAX`] first drops the ended windows, and when all are still running, every one (as the guard's rate
+/// limit does): the map never grows past the cap, and the sweep runs only for a new address.
+fn strike(wrong: &mut HashMap<IpAddr, (u32, u64)>, addr: IpAddr, now: u64) -> Result<(), u64> {
+    if !wrong.contains_key(&addr) && wrong.len() >= WRONG_MAX {
+        wrong.retain(|_, (_, at)| now.saturating_sub(*at) < WRONG_WINDOW_MS);
+        if wrong.len() >= WRONG_MAX {
+            wrong.clear();
+        }
+    }
+    let e = wrong.entry(addr).or_insert((0, now));
+    if now.saturating_sub(e.1) >= WRONG_WINDOW_MS {
+        *e = (0, now);
+    }
+    if e.0 >= WRONG_FREE {
+        return Err((e.1 + WRONG_WINDOW_MS).saturating_sub(now).div_ceil(1000).max(1));
+    }
+    e.0 += 1;
+    Ok(())
+}
+
 /// Checks the token (and the counters), under the lock. Blocking.
 fn admit(app: &AppState, ip: IpAddr, token: Option<&str>) -> ApiResult<Link> {
     let Some(link) = app.deck.link()? else { return Err(no_link()) };
@@ -353,17 +377,9 @@ fn admit(app: &AppState, ip: IpAddr, token: Option<&str>) -> ApiResult<Link> {
     });
     let mut m = app.deck.mem();
     if !right {
-        if m.wrong.len() >= 10_000 {
-            m.wrong.retain(|_, (_, at)| now.saturating_sub(*at) < WRONG_WINDOW_MS);
+        if let Err(wait) = strike(&mut m.wrong, addr, now) {
+            return Err(ApiError::throttled(wait));
         }
-        let e = m.wrong.entry(addr).or_insert((0, now));
-        if now.saturating_sub(e.1) >= WRONG_WINDOW_MS {
-            *e = (0, now);
-        }
-        if e.0 >= WRONG_FREE {
-            return Err(ApiError::throttled((e.1 + WRONG_WINDOW_MS).saturating_sub(now).div_ceil(1000).max(1)));
-        }
-        e.0 += 1;
         return Err(bad_token());
     }
     if now.saturating_sub(m.used.1) >= 60_000 {
@@ -487,5 +503,29 @@ mod tests {
         assert_ne!(a, b);
         assert!(a.starts_with(TOKEN_PREFIX) && a.len() == TOKEN_PREFIX.len() + 43, "{a}");
         assert_eq!(sha256_hex("x").len(), 64);
+    }
+
+    #[test]
+    fn the_wrong_token_counter_stays_within_its_cap() {
+        let mut w = HashMap::new();
+        let a: IpAddr = "192.0.2.1".parse().unwrap();
+        for _ in 0..WRONG_FREE {
+            assert!(strike(&mut w, a, 1_000).is_ok());
+        }
+        assert_eq!(strike(&mut w, a, 1_000), Err(WRONG_WINDOW_MS / 1000));
+        assert!(strike(&mut w, a, 1_000 + WRONG_WINDOW_MS).is_ok(), "a new window");
+        // a new address per request (a new IPv6 /64 each): never more than the cap
+        for i in 0..(WRONG_MAX as u32 * 2) {
+            let ip = IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, (i >> 16) as u16, i as u16, 0, 0, 0, 0));
+            strike(&mut w, ip, 5_000).unwrap();
+            assert!(w.len() <= WRONG_MAX, "{}", w.len());
+        }
+        // ended windows go first
+        let mut w = HashMap::new();
+        for i in 0..WRONG_MAX as u32 {
+            w.insert(IpAddr::V4(std::net::Ipv4Addr::from(i)), (1, 0));
+        }
+        strike(&mut w, a, WRONG_WINDOW_MS + 1).unwrap();
+        assert_eq!(w.len(), 1);
     }
 }

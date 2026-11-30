@@ -232,7 +232,15 @@ async fn the_values_as_json_and_text_in_the_units_asked_for() {
     }
     assert_eq!(a["stats"]["battery"]["text"], "64%");
     assert_eq!(a["stats"]["batteryTemp"]["text"], "21 °C");
-    assert_eq!(a["stats"]["tyreFL"]["text"], "2.9 bar");
+    // the made-up car's sensor slots are not known to be its wheels: no tyre is named by a slot's pressure
+    let d1 = d.read("/api/v1/cars/c1/now", &token).await;
+    assert_eq!(d1.status, 401, "(the token reads only its own routes)");
+    let now = admin.get("/api/v1/cars/c1/now").await.json();
+    assert_eq!(now["tyres_slots_mapped"], false, "{now}");
+    assert!(now["tyres_kpa"][0]["value"].is_number(), "the Now has the slot's pressure: {now}");
+    for t in ["tyreFL", "tyreFR", "tyreRL", "tyreRR"] {
+        assert_eq!((&a["stats"][t]["value"], &a["stats"][t]["text"]), (&Value::Null, &json!("—")), "{t}");
+    }
     assert_eq!(a["stats"]["lv12"]["text"], "12.4 V");
     assert_eq!(a["stats"]["odometer"]["text"], "12345 km");
 
@@ -249,7 +257,7 @@ async fn the_values_as_json_and_text_in_the_units_asked_for() {
     assert_eq!(mi["units"], json!({ "distance": "mi", "temperature": "f", "pressure": "psi", "range": "rated" }));
     assert_eq!(mi["stats"]["odometer"]["text"], "7671 mi");
     assert_eq!(mi["stats"]["batteryTemp"]["text"], "70 °F");
-    assert_eq!(mi["stats"]["tyreFL"]["text"], "42 psi");
+    assert_eq!(mi["stats"]["tyreFL"]["unit"], "psi");
     let mixed = d.read(&format!("{READ}?units=km&temperature=f&range=ideal"), &token).await.json();
     assert_eq!(mixed["units"], json!({ "distance": "km", "temperature": "f", "pressure": "bar", "range": "ideal" }));
     assert_eq!(mixed["stats"]["range"]["text"], "314 km", "the ideal range: 64 % of 490 km");
