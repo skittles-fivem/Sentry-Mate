@@ -4,14 +4,22 @@ docs/ui-api.md "Server, settings and health", docs/security.md "Pairing and the 
 The dev data keeps no logs of its own, so the logs here are made up, for one car only (PAIRED_CAR, the others list
 none): its CAN Bridge key was paired by its first signed log, then sent older logs without a signature (an app from
 before it signed logs) and a few after; one has a bad signature and one is signed by another key: those two are
-never used. Times are whole days back from today (UTC), so the names stay the same all day.
+never used. Times are whole days back from today (UTC), so the names stay the same all day. Before those, a long
+history of verified logs (22 to 60 days back, about 60 a day: a few thousand rows for the Connections view's list).
+
+Each row also has `size_bytes`, `format`, `closed_because` and `app_version` (made up from its name); the files of a
+log (as uploaded, candump text, its sidecar) and a window of what a key recorded are made up from the same numbers:
+a few frames of a few CAN ids, one of them unknown to the DBC.
 """
 
 from __future__ import annotations
 
-from ..conventions import page
-from ..errors import ApiError, bad_input, invalid
-from ..util import DAY, MIN
+import json
+import lzma
+
+from ..conventions import Response, page
+from ..errors import ApiError, bad_input, invalid, not_found
+from ..util import DAY, MIN, h01
 
 PAIRED_CAR = "c1"
 NAMES_MAX = 100_000
@@ -57,7 +65,7 @@ def made_up(req, cid):
     for i in range(3):
         plan.append((t5 + (3 + i) * 10 * MIN, "verified", None))
     used = req.store.__dict__.setdefault("unsigned_used", {}).setdefault(cid, set())
-    rows = []
+    rows = _history(key, day0)
     for seq, (start, what, kind) in enumerate(plan, start=1):
         name = f"{key}_{_stamp(start)}_{seq}.log.xz"
         if what == "verified":
@@ -80,7 +88,60 @@ def made_up(req, cid):
             "buses": ["CH", "VEH"] if ok else [], "data_from_ms": start, "data_to_ms": start + 10 * MIN,
             "decoded_ms": first_signed + 3 * MIN + seq * 1000,
         })
+        _facts(rows[-1])
     return rows
+
+
+HISTORY_DAYS = (22, 60)
+PER_DAY = 60
+
+
+def _facts(r):
+    """The made-up size and sidecar facts of a row."""
+    x = h01("canlog", r["name"])
+    r["size_bytes"] = 40_000 + int(x * 2_400_000)
+    r["format"] = "columns" if x < 0.7 else "candump"
+    r["closed_because"] = "quiet" if x > 0.85 else "rotate"
+    r["app_version"] = "0.2.14" if r["start_ms"] % 3 else "0.2.15"
+    return r
+
+
+def _history(key, day0):
+    """The long verified history before the made-up story: PER_DAY logs a day, 6:00 to 22:00 UTC, oldest first."""
+    rows = []
+    seq = 1000
+    for back in range(HISTORY_DAYS[1], HISTORY_DAYS[0] - 1, -1):
+        d = day0 - back * DAY
+        for i in range(PER_DAY):
+            start = d + 6 * 60 * MIN + i * 16 * MIN
+            seq += 1
+            name = f"{key}_{_stamp(start)}_{seq}.log.xz"
+            rows.append(_facts({
+                "name": name, "key": key, "start_ms": start, "result": "verified", "reason": None, "used": True,
+                "override_use": False, "unsigned_kind": None, "before_first_signed": False,
+                "arrived_ms": start + 11 * MIN, "decoded": "decoded", "samples": 600, "dropped": 0,
+                "buses": ["CH", "VEH"], "data_from_ms": start, "data_to_ms": start + 10 * MIN,
+                "decoded_ms": start + 12 * MIN,
+            }))
+    return rows
+
+
+RESULTS = ("verified", "unsigned", "failed", "could_not_sign", "waiting")
+
+
+def _filtered(req):
+    a, b = req.int_param("from_ms", None, 0), req.int_param("to_ms", None, 0)
+    if a is not None and b is not None and a >= b:
+        raise bad_input({"to_ms": "Must be after from_ms."})
+    result = req.q("result")
+    if result is not None and result not in RESULTS:
+        raise bad_input({"result": "Must be one of " + ", ".join(RESULTS) + "."})
+    key = req.q("key")
+    text = (req.q("q") or "").strip().lower()
+    return [r for r in made_up(req, req.car)
+            if (a is None or r["start_ms"] >= a) and (b is None or r["start_ms"] < b)
+            and (result is None or r["result"] == result) and (key is None or r["key"] == key)
+            and (not text or text in r["name"].lower() or text in r["key"].lower())]
 
 
 def can_use(r):
@@ -88,13 +149,132 @@ def can_use(r):
 
 
 def car_logs(req):
-    a, b = req.int_param("from_ms", None, 0), req.int_param("to_ms", None, 0)
-    if a is not None and b is not None and a >= b:
-        raise bad_input({"to_ms": "Must be after from_ms."})
-    rows = [r for r in made_up(req, req.car)
-            if (a is None or r["start_ms"] >= a) and (b is None or r["start_ms"] < b)]
-    items, nxt = page(req, rows, lambda r: (-r["start_ms"], r["name"]))
+    items, nxt = page(req, _filtered(req), lambda r: (-r["start_ms"], r["name"]))
     return {"items": items, "next": nxt}
+
+
+def totals(req):
+    rows = _filtered(req)
+    keys = [k["key"] for k in sorted((k for k in req.store.keys if k["car"] == req.car),
+                                     key=lambda k: (not k.get("preferred"), k["key"]))]
+    starts = [r["start_ms"] for r in rows]
+    out = {"count": len(rows), "bytes": sum(r["size_bytes"] for r in rows), "used": sum(1 for r in rows if r["used"]),
+           "first_ms": min(starts) if starts else None, "last_ms": max(starts) if starts else None, "keys": keys}
+    for w in RESULTS:
+        out[w] = sum(1 for r in rows if r["result"] == w)
+    return out
+
+
+# the made-up frames: (CAN id, bytes); 0x7F3 is not in the DBC
+FRAMES = [(0x132, 8), (0x292, 8), (0x3D2, 8), (0x7F3, 4)]
+DBC_KNOWN = {0x132, 0x292, 0x3D2}
+
+
+def _frames(r, a=None, b=None):
+    """The made-up frames of a log, one every 2 s per id, as candump lines (with the id's time in µs)."""
+    start = r["start_ms"]
+    out = []
+    for t in range(start, start + 10 * MIN, 2000):
+        if (a is not None and t < a) or (b is not None and t >= b):
+            continue
+        for i, (cid, n) in enumerate(FRAMES):
+            data = "".join(f"{int(h01(r['name'], t, cid, k) * 256):02X}" for k in range(n))
+            us = (t + i * 3) * 1000
+            out.append((t, cid, f"({us // 1_000_000}.{us % 1_000_000:06d}) can{i % 2} {cid:03X}#{data}"))
+    return out
+
+
+def _sidecar(r):
+    return {"format": f"canbridge-{r['format']}-xz/1", "file": r["name"], "start_wall_ms": r["start_ms"],
+            "end_wall_ms": r["start_ms"] + 10 * MIN, "closed_because": r["closed_because"],
+            "app_version": r["app_version"], "made_up": True}
+
+
+def _row(req, name):
+    for r in made_up(req, req.car):
+        if r["name"] == name:
+            return r
+    raise not_found("no_such_log", "No log of this car's keys has that name.")
+
+
+def _attach(body, ctype, name):
+    return Response(200, body, ctype, {"Content-Disposition": f'attachment; filename="{name}"',
+                                       "Cache-Control": "no-store"})
+
+
+def log_file(req):
+    r = _row(req, req.params["name"])
+    how = req.q("as") or "log"
+    if how not in ("log", "candump", "sidecar"):
+        raise bad_input({"as": "Must be log, candump or sidecar."})
+    words = {"log": "as uploaded", "candump": "as candump text", "sidecar": "its sidecar"}[how]
+    car = req.store.car_meta(req.car)["name"]
+    req.store.record(req.account, "can-log-downloaded", f"car:{req.car}",
+                     f"Downloaded the CAN log {r['name']} of {car} ({words})")
+    text = "\n".join(line for _, _, line in _frames(r)) + "\n"
+    base = r["name"][:-len(".log.xz")]
+    if how == "sidecar":
+        return _attach(json.dumps(_sidecar(r)).encode(), "application/json", r["name"] + ".json")
+    if how == "candump":
+        return _attach(text.encode(), "text/plain; charset=utf-8", base + ".log")
+    return _attach(lzma.compress(text.encode()), "application/x-xz", r["name"])
+
+
+WINDOW_MAX = 6 * 60 * MIN
+
+
+def window(req):
+    key = req.q("key")
+    if not key:
+        raise bad_input({"key": "Name the CAN key."})
+    a, b = req.int_param("from_ms", None, 0), req.int_param("to_ms", None, 0)
+    if a is None:
+        raise bad_input({"from_ms": "Give the start."})
+    if b is None:
+        raise bad_input({"to_ms": "Give the end."})
+    if b <= a:
+        raise bad_input({"to_ms": "Must be after from_ms."})
+    if b - a > WINDOW_MAX:
+        raise invalid({"to_ms": "A window is at most 6 hours long."})
+    how = req.q("as") or "raw"
+    if how not in ("raw", "signals"):
+        raise bad_input({"as": "Must be raw or signals."})
+    rows = made_up(req, req.car)
+    if key not in {r["key"] for r in rows} and key not in {k["key"] for k in req.store.keys if k["car"] == req.car}:
+        raise bad_input({"key": "Not a CAN key of this car."})
+    logs = [r for r in rows if r["key"] == key and a - 60 * MIN <= r["start_ms"] < b]
+    car = req.store.car_meta(req.car)["name"]
+    what = "raw frames" if how == "raw" else "decoded signals"
+    req.store.record(req.account, "can-window-downloaded", f"car:{req.car}",
+                     f"Downloaded what CAN key {key} of {car} recorded from {a} to {b} (ms), as {what} "
+                     f"({len(logs)} logs looked at)")
+    short = key[:16]
+    if how == "raw":
+        out = [f"# Sentry Mate: what CAN key {key} recorded from {a} to {b} (made up)"]
+        n = unknown = used = 0
+        for r in logs:
+            fr = _frames(r, a, b)
+            if not fr:
+                continue
+            used += 1
+            out.append(f"# log {r['name']} ({r['result']})")
+            for _, cid, line in fr:
+                n += 1
+                if cid not in DBC_KNOWN:
+                    unknown += 1
+                    line += " UNKNOWN"
+                out.append(line)
+        out.append(f"# end: {used} logs, {n} frames, {unknown} with an id the DBC does not know")
+        return _attach(("\n".join(out) + "\n").encode(), "text/plain; charset=utf-8", f"can-{short}-{a}-{b}.log")
+    out = ["timestamp_utc,t_ms,signal,message,value,unit,value_name"]
+    import datetime
+    for r in logs:
+        for t, cid, _ in _frames(r, a, b):
+            if cid == 0x132:
+                ts = datetime.datetime.fromtimestamp(t / 1000, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{t % 1000:03d}Z"
+                v = round(380 + 20 * h01(r["name"], t), 1)
+                out.append(f"{ts},{t},BattVoltage132,ID132HVBattAmpVolt,{v},V,")
+    return _attach(("\n".join(out) + "\n").encode(), "text/csv; charset=utf-8", f"can-{short}-{a}-{b}-signals.csv")
 
 
 def unsigned(req):
@@ -215,3 +395,6 @@ def register(router):
     router.add("/api/v1/cars/{car}/logs/unsigned", GET=unsigned, admin=("GET",))
     router.add("/api/v1/cars/{car}/logs/use-unsigned", POST=use_unsigned, DELETE=stop_using,
                admin=("POST", "DELETE"))
+    router.add("/api/v1/cars/{car}/logs/totals", GET=totals, admin=("GET",))
+    router.add("/api/v1/cars/{car}/logs/files/{name}", GET=log_file, admin=("GET",))
+    router.add("/api/v1/cars/{car}/logs/window", GET=window, admin=("GET",))
