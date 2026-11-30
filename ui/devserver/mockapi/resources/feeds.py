@@ -175,6 +175,18 @@ def _matches(it, kind, ok, needle):
     return any(needle in h.lower() for h in hay)
 
 
+def _viewer(req):
+    """(sees every car, which items it sees): one about a car it may not see is not there; one about no car that
+    says where a car is, only for an admin of every car."""
+    every = req.account is not None and req.account["cars"] == "all"
+
+    def shown(it):
+        if it["car"]:
+            return req.store.sees(req.account, it["car"])
+        return not it["_private"] or every
+    return every, shown
+
+
 def feed(req):
     cid = req.params["connection"]
     kind = kind_of(cid)
@@ -192,23 +204,20 @@ def feed(req):
         raise ApiError(404, "no_feed", "No such connection: it may have been removed.")
     n = newest(req, cid)
     car = _car_of(req, cid, kind)
-    every = req.account is not None and req.account["cars"] == "all"
-
-    def shown(it):
-        if it["car"]:
-            return req.store.sees(req.account, it["car"])
-        return not it["_private"] or every
+    every, shown = _viewer(req)
     first = max(1, n - CAPACITY + 1) if n else 1
     ring = [_item(req, cid, kind, i, car) for i in range(n, first - 1, -1)] if n else []
     now = req.now
     items, matching, nxt = [], 0, None
     kinds, minute, minute_err = {}, 0, 0
-    for it in ring:
+    # an admin of some cars hears nothing of the others: the counts and the newest seq are of what they see
+    seen = ring if every else [it for it in ring if shown(it)]
+    for it in seen:
         kinds[it["kind"]] = kinds.get(it["kind"], 0) + 1
         if now - 60_000 < it["at_ms"] <= now + 60_000:
             minute += 1
             minute_err += 0 if it["ok"] else 1
-        if not shown(it) or not _matches(it, want_kind, ok, q):
+        if not _matches(it, want_kind, ok, q):
             continue
         matching += 1
         if (before is not None and it["seq"] >= before) or (since is not None and it["seq"] <= since):
@@ -230,24 +239,35 @@ def feed(req):
         it["location_hidden"] = hide
         out.append(it)
     # since the dev server's made-up start, three days back
-    count = n - (now - 3 * 86_400_000) // PACE[kind] if n else 0
-    errs = sum(1 for it in ring if not it["ok"])
-    limited = sum(1 for it in ring if it["status"] == 429 or it["code"] == "rate_limited")
+    count = (n - (now - 3 * 86_400_000) // PACE[kind] if n else 0) if every else len(seen)
+    errs = sum(1 for it in seen if not it["ok"])
+    limited = sum(1 for it in seen if it["status"] == 429 or it["code"] == "rate_limited")
     return {
-        "connection": cid, "kind": kind, "read_ms": now, "items": out, "next": nxt, "seq": n, "kept": len(ring),
+        "connection": cid, "kind": kind, "read_ms": now, "items": out, "next": nxt,
+        "seq": seen[0]["seq"] if seen else 0, "kept": len(seen),
         "capacity": CAPACITY, "matching": matching,
         "totals": {"count": count, "errors": errs, "rate_limited": limited,
-                   "since_ms": ring[-1]["at_ms"] if ring else None, "last_minute": minute,
+                   "since_ms": seen[-1]["at_ms"] if seen else None, "last_minute": minute,
                    "last_minute_errors": minute_err,
                    "kinds": [{"kind": k, "count": v} for k, v in sorted(kinds.items(), key=lambda kv: (-kv[1], kv[0]))]},
     }
 
 
 def seqs(req):
-    """The `feed` live event's body: each connection's newest seq."""
+    """The `feed` live event's body for `req.account`: each connection's newest seq of what it sees (an admin of
+    some cars hears nothing of the others')."""
     from .overview import overview
-    ids = [c["id"] for c in overview(req)["connections"] if kind_of(c["id"])]
-    return {"seqs": {cid: newest(req, cid) for cid in ids if newest(req, cid)}}
+    every, shown = _viewer(req)
+    out = {}
+    for cid in [c["id"] for c in overview(req)["connections"] if kind_of(c["id"])]:
+        n = newest(req, cid)
+        if n and not every:
+            kind = kind_of(cid)
+            car = _car_of(req, cid, kind)
+            n = next((i for i in range(n, max(0, n - CAPACITY), -1) if shown(_item(req, cid, kind, i, car))), 0)
+        if n:
+            out[cid] = n
+    return {"seqs": out}
 
 
 def register(router):

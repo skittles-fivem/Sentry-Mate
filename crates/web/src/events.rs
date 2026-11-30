@@ -77,6 +77,9 @@ pub enum Event {
     /// A live figure changed ([`crate::live`]): `job`, `health`, `connections` or `storage`, sent as `data` to the
     /// streams that see `car` (every stream when none), only admins' when `admins_only`.
     Live { name: &'static str, car: Option<CarId>, admins_only: bool, data: Arc<Value> },
+    /// The newest item of each connection's ring ([`model::feed`]): sent to admins as `feed` `{ seqs }`, each
+    /// connection's newest of what that admin sees (an admin of some cars hears nothing of the others').
+    Feed { newest: Arc<Vec<model::feed::Newest>> },
     /// The two-step rules changed: every stream checks its session again (one that is now limited to setting up
     /// two-step sign-in, or not let in from where it is, ends).
     PolicyChanged,
@@ -211,6 +214,16 @@ impl St {
                 if (self.admin || !admins_only) && car.is_none_or(|c| self.access.allows(c)) =>
             {
                 vec![frame(name, self.next_id(), data)]
+            }
+            Event::Feed { newest } if self.admin => {
+                let every = matches!(self.access, CarAccess::All);
+                let seqs: serde_json::Map<String, Value> = newest
+                    .iter()
+                    .map(|n| (n.connection.clone(), n.shown(every, |c| self.access.allows(c))))
+                    .filter(|(_, s)| *s > 0)
+                    .map(|(k, s)| (k, Value::from(s)))
+                    .collect();
+                vec![frame("feed", self.next_id(), &json!({ "seqs": seqs }))]
             }
             Event::Prefs { account } if *account == me => self.prefs_frame().await.into_iter().collect(),
             Event::DefaultsChanged => self.prefs_frame().await.into_iter().collect(),
