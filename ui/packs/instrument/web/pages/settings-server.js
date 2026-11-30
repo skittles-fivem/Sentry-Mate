@@ -309,10 +309,10 @@ export async function mount(ctx) {
             : 'An admin can show it again here and mark it as saved.'),
         admin ? h('div', { class: 'row ss-keyacts' }, keyBtn('Show the key again', showRecoveryKey, 'primary'), keyBtn('I have saved it already', markKeySaved), keyBtn('Make a new recovery key', newRecoveryKey, 'ghost')) : null);
     }
-    return checkRow('ok', 'Recovery key',
+    return checkRow('ok', 'Recovery key saved',
       h('span', null, 'Saved away from the server; the server keeps no copy. ',
         admin ? 'Lost it, or someone saw it? Make a new one: the old one stops working at once, and export files and backups made before still need the old one.' : 'If it is lost, an admin can make a new one here.'),
-      admin ? h('div', { class: 'row ss-keyacts' }, keyBtn('Make a new recovery key', newRecoveryKey)) : null);
+      admin ? keyBtn('Make a new recovery key', newRecoveryKey) : null);
   }
   let keyEl = null;
   function paintKey() { const n = keyRow(); if (keyEl) keyEl.replaceWith(n); keyEl = n; }
@@ -320,29 +320,33 @@ export async function mount(ctx) {
   // the certificate in use: its SHA-256, its names and the CAN Bridge's upload address, each to copy, and a
   // new one made here (no shell, no restart)
   const certBox = h('div', { class: 'ss-cert' });
+  const certSide = h('span', { class: 'ss-cert-side' });
   function paintCert() {
     const c = S.network?.certificate || null;
     const rows = [];
     if (c?.sha256) {
       const v = shaGroups(c.sha256);
-      rows.push(h('div', { class: 'ss-fact' }, h('dt', null, 'SHA-256'), h('dd', null, v, copyValue(c.sha256, v))));
+      rows.push(h('div', { class: 'ss-fact' }, h('dt', null, 'SHA-256', tip('The CAN Bridge app needs this SHA-256 in its upload settings.', 'the SHA-256')),
+        h('dd', null, v, copyValue(c.sha256, v))));
     }
     if (c?.names?.length) {
-      rows.push(h('div', { class: 'ss-fact', cover: 'docs.env.web.virtual-host' }, h('dt', null, 'Names in it'),
+      rows.push(h('div', { class: 'ss-fact', cover: 'docs.env.web.virtual-host' }, h('dt', null, 'Names'),
         h('dd', null, h('ul', { class: 'ss-cert-names' }, c.names.map((n) => h('li', null, h('code', { class: 'mono ss-value' }, n)))),
           admin ? h('button', { class: 'btn btn--ghost btn--sm ss-names-btn', type: 'button', onclick: () => changeNames() }, icon('settings', 'ico--sm'), 'Change names') : null)));
     }
     if (S.network?.upload_address) {
       const v = addressEl(S.network.upload_address);
-      rows.push(h('div', { class: 'ss-fact' }, h('dt', null, 'CAN Bridge upload address'), h('dd', null, v, copyValue(S.network.upload_address, v))));
+      rows.push(h('div', { class: 'ss-fact' }, h('dt', null, 'Upload to', tip('The address the CAN Bridge app uploads its logs to: enter it in its upload settings.', 'the CAN Bridge upload address')),
+        h('dd', null, v, copyValue(S.network.upload_address, v))));
     }
     replace(certBox,
       rows.length ? h('dl', { class: 'ss-facts' }, rows) : h('p', { class: 'note' }, 'The server did not say which certificate it runs with.'),
-      c?.sha256 ? h('p', { class: 'ss-cert-need' }, icon('info', 'ico--sm'), 'The CAN Bridge app needs this SHA-256 in its upload settings.') : null,
       certOwn()
         ? h('p', { class: 'ss-cert-own' }, 'This is your own certificate (the ', mono('cert.pem'), ' in ', mono('data/tls'), '), so the server never replaces it. To change it, put the new ', mono('cert.pem'), ' and ', mono('key.pem'), ' there and start the container again. For a certificate the server makes instead, delete ', mono('data/tls/cert.pem'), ' and start it again.')
-        : h('div', { class: 'row ss-keyacts' },
-          h('button', { class: 'btn btn--sm', type: 'button', onclick: () => makeCertificate() }, icon('reset', 'ico--sm'), 'Make a new certificate')));
+        : null);
+    // (the button keeps its place, and so the focus, when the panel is drawn again)
+    if (certOwn()) certSide.replaceChildren();
+    else if (!certSide.firstChild) certSide.append(h('button', { class: 'btn btn--sm', type: 'button', onclick: () => makeCertificate() }, icon('reset', 'ico--sm'), 'Make a new certificate'));
   }
   paintCert();
   // the names the next certificate is made for: localhost and the saved host names (what the server does)
@@ -374,17 +378,19 @@ export async function mount(ctx) {
       actions: [{ label: 'Done', value: true, kind: 'primary', focus: true }],
     });
   }
-  const safety = panel({ title: 'Certificate, recovery key and backups', icon: 'lock', pad: true, cls: 'ss-safety' },
-    h('ul', { class: 'ss-checks' },
+  // one panel: the certificate's figures on the left, how the certificate, the recovery key and the encryption at rest
+  // stand on the right (one line each; a warning keeps its words), one above the other when narrow
+  const safety = panel({ title: 'Certificate, recovery key and backups', icon: 'lock', pad: true, cls: 'ss-safety', side: admin ? certSide : null },
+    h('div', { class: 'ss-safety-grid' }, certBox, h('ul', { class: 'ss-checks ss-status' },
       cert
         ? checkRow('warn', `The certificate expires ${cert.detail?.expires_ms ? date(cert.detail.expires_ms, tz) : 'soon'}${cert.detail?.days != null ? ` (in ${format(cert.detail.days, 'count')} days)` : ''}`,
           certOwn()
             ? h('span', null, 'After that browsers and the CAN Bridges refuse the connection. It is your own certificate, so the server cannot make a new one: renew it where you got it, then put the new ', mono('cert.pem'), ' and ', mono('key.pem'), ' in ', mono('data/tls'), ' and start the container again. A new certificate has a new SHA-256: enter it again in each CAN Bridge.')
-            : h('span', null, 'Make a new one before then with Make a new certificate. A new certificate has a new SHA-256: enter it again in each CAN Bridge.'), certBox)
-        : checkRow('ok', 'Certificate', 'The server reports no problem with its certificate. It keeps the same SHA-256 across restarts, updates and moves, until you make a new one.', certBox),
-      keyEl,
+            : h('span', null, 'Make a new one before then with Make a new certificate. A new certificate has a new SHA-256: enter it again in each CAN Bridge.'))
+        : checkRow('ok', 'Certificate in order', 'The server reports no problem with its certificate. It keeps the same SHA-256 across restarts, updates and moves, until you make a new one.'),
       checkRow('ok', 'Everything is encrypted at rest',
-        h('span', null, 'Logs, the database, tokens and the certificate\'s key are sealed. A backup is a copy of the data folder: it opens only with the key file (kept apart in ', mono('/keys'), ') or the recovery key, so keep those out of the same backup.'))));
+        h('span', null, 'Logs, the database, tokens and the certificate\'s key are sealed. A backup is a copy of the data folder: it opens only with the key file (kept apart in ', mono('/keys'), ') or the recovery key, so keep those out of the same backup.')),
+      keyEl)));
 
   /* ---------------------------------------------------------------- who you are, and the rules of access (a hover) */
   // the rules the page used to spell out, now one hover title on the "?" beside Sessions and audit log (and Help)
@@ -654,18 +660,18 @@ export async function mount(ctx) {
       ? h('p', { class: 'note' }, 'This page could not read your two-step sign-in. Reload it to try again.')
       : setting('Your two-step sign-in',
         on
-          ? [pill('On', { tone: 'warm' }), ` After your password, a code from your authenticator app. ${left == null ? '' : `${format(left, 'count')} recovery ${left === 1 ? 'code' : 'codes'} left.`}`]
-          : [pill('Off', { tone: 'plain' }), ' Your password alone signs in. Turn it on to add a six-digit code from an authenticator app.'],
+          ? [pill('On', { tone: 'warm' }), left == null ? '' : ` ${format(left, 'count')} recovery ${left === 1 ? 'code' : 'codes'} left.`, tip('After your password, a code from your authenticator app.', 'your two-step sign-in')]
+          : [pill('Off', { tone: 'plain' }), ' Password only.', tip('Your password alone signs in. Turn it on to add a six-digit code from an authenticator app.', 'your two-step sign-in')],
         on
           ? h('div', { class: 'row ss-acts' },
             h('button', { class: 'btn btn--sm', type: 'button', onclick: () => newRecoveryCodes() }, 'New recovery codes'),
             h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => turnOffTwoStep() }, 'Turn off'))
           : h('button', { class: 'btn btn--sm btn--primary', type: 'button', onclick: once(() => turnOnTwoStep()) }, 'Turn on'));
-    const rule = admin && S.policy ? setting('Where it is required', null,
+    if (own?.classList) own.classList.add('ss-row');
+    const rule = admin && S.policy ? setting(['Where it is required', !me.two_step ? tip('Your own account has no two-step sign-in yet: if you turn on "Require it for every account", you must set it up next.', 'requiring it') : null], null,
       h('div', { class: 'ss-rule' },
         h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'rule-everyone', checked: !!S.policy.everyone, onchange: (e) => saveRule('everyone', e.target) }), h('span', null, 'Require it for every account')),
-        h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'rule-outside', checked: !!S.policy.outside, onchange: (e) => saveRule('outside', e.target) }), h('span', null, 'Require it from outside the home network')),
-        !me.two_step ? h('p', { class: 'note ss-rule-note' }, icon('info', 'ico--sm'), ' Your own account has no two-step sign-in yet: if you turn on "Require it for every account", you must set it up next.') : null)) : null;
+        h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'rule-outside', checked: !!S.policy.outside, onchange: (e) => saveRule('outside', e.target) }), h('span', null, 'Require it from outside the home network')))) : null;
     replace(tsBody, own, rule);
   }
   paintTwoStep();
@@ -1080,10 +1086,10 @@ export async function mount(ctx) {
         h('p', { class: 'ss-upd-on' }, 'Release check: ', h('b', null, u.on ? 'On' : 'Off'),
           !u.on ? [' ', admin ? '(the switch above).' : '(an admin can turn it on).'] : null,
           tip(u.on ? 'Once a day the server asks GitHub whether a newer image is published.' : RELEASE_OFF_TEXT, 'the release check')),
+        h('p', { class: 'ss-upd-how' }, 'How to update',
+          tip(h('span', null, 'How to update: ', u.doc.href ? h('a', { class: 'link', href: u.doc.href, target: '_blank', rel: 'noopener noreferrer external' }, u.doc.text) : mono(u.doc.path), '. ', u.how), 'updating')),
         admin ? h('button', { class: 'btn btn--sm', type: 'button', disabled: !u.on || busy, title: u.on ? null : 'Turn the release check on first', onclick: updCheckNow },
-          icon('reset', 'ico--sm'), busy ? 'Checking…' : 'Check now') : null),
-      h('p', { class: 'note ss-upd-how' }, 'How to update: ',
-        u.doc.href ? h('a', { class: 'link', href: u.doc.href, target: '_blank', rel: 'noopener noreferrer external' }, u.doc.text) : mono(u.doc.path), '.', tip(u.how, 'updating')));
+          icon('reset', 'ico--sm'), busy ? 'Checking…' : 'Check now') : null));
     if (S.release?.status === 'checking' && !updChecking) {
       clearTimeout(updTimer);
       updTimer = setTimeout(async () => { S.release = await ctx.api.get('release').catch(() => S.release); if (ctx.alive()) paintUpdates(); }, 4000);
@@ -1123,7 +1129,7 @@ export async function mount(ctx) {
   /* ---------------------------------------------------------------- the page */
   paintHosting();
   paintNames();
-  const hostPanel = panel({ title: 'How this server is reached', icon: 'globe', pad: true, cover: 'web.shell.hosting' },
+  const hostPanel = panel({ title: 'How this server is reached', icon: 'globe', pad: true, cls: 'ss-host', cover: 'web.shell.hosting' },
     h('p', { class: 'ss-addr' }, 'This page: ', h('span', { class: 'mono' }, `${loc.protocol}//${loc.host}/`)),
     hostingBox);
   // Your sessions and the audit log side by side in one panel (one above the other on a phone), each scrolling in
@@ -1133,8 +1139,8 @@ export async function mount(ctx) {
   replace(ctx.view,
     pageHead({ title: ctx.info.title, purpose: ctx.info.purpose }),
     h('div', { class: 'settings-stack ss' },
-      h('div', { class: 'ss-three' }, updatesPanel, hostPanel, twoPanel),
-      admin ? safety : null,
+      // the short panels and the certificate in as few rows as the width allows (ss-top in settings-server.css)
+      h('div', { class: ['ss-top', admin && 'ss-top--admin'] }, updatesPanel, hostPanel, twoPanel, admin ? safety : null),
       accountsTable ? [goneNote, accountsTable.el] : null,
       duo,
       // rarely used: one line each until opened

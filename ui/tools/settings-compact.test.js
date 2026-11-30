@@ -8,6 +8,9 @@
 //     given without Apply; Apply sends one request for the whole group; the lots one by one open under their line,
 //     in a box of fixed height; the list is not drawn again while nothing in it changed, so a focused choice keeps
 //     its focus;
+//   - the short panels and the certificate sit in at most two rows; the certificate's SHA-256 is one line with its
+//     Copy, Make a new certificate is in its head, and the recovery key and the encryption at rest are rows of the
+//     same panel; How to update is behind an "i";
 //   - every explanation that is no longer on the page is behind a focusable "i" (a toggletip) that the keyboard opens;
 //   - a compaction that failed is not hidden in its closed fold: the fold's line warns and the fold is open, once (a
 //     reader who closes it again is not overruled by the next read of the same failure);
@@ -81,6 +84,26 @@ test('Server and access: no access panel, sessions and audit log side by side, r
     assert.ok(await page.locator('.ss-audit select').count() === 2, 'the audit log keeps What and Who');
     const height = await page.evaluate(() => document.documentElement.scrollHeight);
     assert.ok(height < 2.5 * 1080, `the page is about two screens high, not ${height} px`);
+    // the short panels and the certificate in one grid: updates over two-step sign-in, how the server is reached beside
+    // them, the certificate across under them (a third column on a wider screen)
+    const boxes4 = await page.locator('.ss-top > .panel').evaluateAll((els) => els.map((e) => { const r = e.getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top), b: Math.round(r.bottom) }; }));
+    assert.equal(boxes4.length, 4);
+    const [upd, host, two] = boxes4;
+    assert.ok(host.x > upd.x && Math.abs(host.y - upd.y) < 2, `how the server is reached beside the updates: ${JSON.stringify(boxes4)}`);
+    assert.ok(Math.abs(two.x - upd.x) < 2 && two.y < host.b, `two-step sign-in under the updates, beside how it is reached: ${JSON.stringify(boxes4)}`);
+    // the certificate: the SHA-256 on one line with Copy, Make a new certificate in the panel's head, the recovery key
+    // and the encryption at rest as rows of the same panel (no boxes of their own)
+    const safety = page.locator('.ss-safety');
+    assert.equal(await safety.locator('.panel-head button', { hasText: 'Make a new certificate' }).count(), 1);
+    const sha = await safety.locator('.ss-sha').evaluate((e) => ({ h: e.getBoundingClientRect().height, lh: parseFloat(getComputedStyle(e).lineHeight) }));
+    assert.ok(sha.h < 2 * sha.lh, `the SHA-256 on one line: ${JSON.stringify(sha)}`);
+    const [shaBox, copyBox] = await Promise.all([safety.locator('.ss-sha').boundingBox(), safety.locator('.ss-sha + .ss-copy').boundingBox()]);
+    assert.ok(Math.abs(shaBox.y + shaBox.height / 2 - (copyBox.y + copyBox.height / 2)) < 4, 'Copy beside the SHA-256');
+    assert.match(await safety.locator('.ss-status').innerText(), /Everything is encrypted at rest[\s\S]*recovery key/i);
+    assert.equal(await safety.locator('.ss-status > li').count(), 3);
+    // how to update: behind an "i", not a line of its own
+    assert.doesNotMatch(await page.locator('#updates').innerText(), /docs\/install\.md/);
+    assert.match(await page.locator('#updates .ss-upd-how .tip-text').textContent(), /docs\/install\.md/);
     await page.evaluate(() => { location.hash = 'full-rebuild'; });
     await page.waitForFunction(() => document.getElementById('full-rebuild')?.closest('details')?.open);
     // a link to Storage while the page is open: the fold opens and comes into view
@@ -100,6 +123,13 @@ test('Server and access: no access panel, sessions and audit log side by side, r
     await page.keyboard.press('Escape');
     assert.equal(await relTip.getAttribute('aria-expanded'), 'false');
     assert.ok(await page.locator('.ss-check--quiet .tip-btn').count() >= 1, 'a one-line check keeps its explanation behind an "i"');
+    // a 1440p screen: the certificate is a third column beside the others, the four panels in one band
+    await page.setViewportSize({ width: 2560, height: 1440 });
+    await page.waitForTimeout(300);
+    const wide = await page.locator('.ss-top > .panel').evaluateAll((els) => els.map((e) => { const r = e.getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top) }; }));
+    assert.ok(wide[3].x > wide[1].x && Math.abs(wide[3].y - wide[0].y) < 2, `the certificate beside the others: ${JSON.stringify(wide)}`);
+    const sha2 = await page.locator('.ss-safety .ss-sha').evaluate((e) => e.getBoundingClientRect().height < 2 * parseFloat(getComputedStyle(e).lineHeight));
+    assert.ok(sha2, 'the SHA-256 on one line');
   });
 });
 

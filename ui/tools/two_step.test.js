@@ -63,7 +63,9 @@ test('instrument: two-step sign-in is turned on from the page, and an admin sets
     await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-server', null, { timeout: 30000 });
     const panel = page.locator('main section, main .panel', { has: page.locator('h2', { hasText: /^Two-step sign-in$/ }) }).last();
     await panel.waitFor({ timeout: 5000 });
-    await panel.getByText('Your password alone signs in.').waitFor({ timeout: 5000 });
+    // off: one short line, the explanation behind its "i"
+    await panel.getByText('Password only.').waitFor({ timeout: 5000 });
+    assert.match(await panel.locator('.tip-btn[aria-label="About your two-step sign-in"]').getAttribute('title'), /Your password alone signs in\./);
     const accountRow = (name) => page.locator('main tr', { has: page.locator('b', { hasText: new RegExp(`^${name}$`) }) });
     await accountRow('admin').getByText('Password only').waitFor({ timeout: 5000 });
     await accountRow('alex').getByText('On', { exact: true }).waitFor({ timeout: 5000 });
@@ -193,7 +195,9 @@ test('instrument: two-step sign-in is turned on from the page, and an admin sets
     await dlg.locator('button[type=submit]').click();
     assert.equal((await resp).status(), 200);
     await closed();
-    await panel.getByText('Your password alone signs in.').waitFor({ timeout: 5000 });
+    // off: one short line, the explanation behind its "i"
+    await panel.getByText('Password only.').waitFor({ timeout: 5000 });
+    assert.match(await panel.locator('.tip-btn[aria-label="About your two-step sign-in"]').getAttribute('title'), /Your password alone signs in\./);
     assert.equal(sent.some((s) => s.path.startsWith('/api/v1/accounts') && 'two_step_required' in s.body), false);
     assert.deepEqual(errors, []);
   } finally {

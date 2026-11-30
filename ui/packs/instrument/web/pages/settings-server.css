@@ -9,8 +9,10 @@
 .ss .tbl-bar { padding: round(0.5rem, var(--e)) round(1rem, var(--e)); flex-wrap: wrap; }
 .ss .tbl-note { padding: round(0.375rem, var(--e)) round(1rem, var(--e)) 0; }
 .ss .tbl-note[title] { cursor: help; }
-.ss-three { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); align-items: stretch; }
-.ss-three > .panel { min-width: 0; }
+.ss-top { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); align-items: stretch; }
+.ss-top > .panel { min-width: 0; }
+/* one setting under another inside a panel: a thin line, not a wide gap */
+.ss .panel .setting + .setting { margin-top: round(0.625rem, var(--e)); padding-top: round(0.625rem, var(--e)); }
 /* a setting whose explanation is its hover title: the label and the switch on one line */
 .ss .setting.ss-row { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
 
@@ -18,8 +20,10 @@
 .ss-checks { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: round(0.375rem, var(--e)); }
 .ss-check { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: round(0.125rem, var(--e)) round(0.625rem, var(--e)); align-items: start; padding: round(0.5rem, var(--e)) round(0.75rem, var(--e)); border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--surface-sunken); }
 /* an ok or info line: one line, its explanation on hover */
-.ss-check--quiet { padding: round(0.3125rem, var(--e)) round(0.625rem, var(--e)); align-items: center; }
-.ss-check--quiet .ss-check-ic { width: round(1.375rem, var(--e)); height: round(1.375rem, var(--e)); }
+.ss-check--quiet { padding: round(0.1875rem, var(--e)) round(0.5rem, var(--e)); align-items: center; column-gap: round(0.5rem, var(--e)); }
+.ss-check--quiet .ss-check-ic { width: round(1.25rem, var(--e)); height: round(1.25rem, var(--e)); border-radius: round(0.375rem, var(--e)); }
+.ss-check--quiet > div { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: round(0.25rem, var(--e)) round(0.5rem, var(--e)); min-width: 0; }
+.ss-check--quiet > div > .btn { margin-top: 0; }
 .ss-check--warn { border-color: var(--warm-line); background: var(--warm-soft); }
 .ss-check-ic { display: grid; place-items: center; width: round(1.5rem, var(--e)); height: round(1.5rem, var(--e)); border-radius: round(0.5rem, var(--e)); background: var(--glass-2); color: var(--text-3); }
 .ss-check--ok .ss-check-ic { color: var(--live-ink); }
@@ -34,7 +38,7 @@
 .ss-keyacts { flex-wrap: wrap; gap: round(0.5rem, var(--e)); margin-top: round(0.5rem, var(--e)); }
 .ss-check .ss-keyacts > .btn { margin-top: 0; } /* the row keeps the space above, so each button is centred in it */
 .ss-code { font-size: max(0.8125rem, var(--fs-floor)); padding: 0 round(0.25rem, var(--e)); border-radius: round(0.25rem, var(--e)); background: var(--glass-2); overflow-wrap: anywhere; }
-.ss-addr { margin: 0 0 round(0.75rem, var(--e)); color: var(--text-2); overflow-wrap: anywhere; }
+.ss-addr { margin: 0 0 round(0.5rem, var(--e)); color: var(--text-2); overflow-wrap: anywhere; }
 .ss-addr .mono { color: var(--text); }
 
 /* the certificate in use: its SHA-256, names and upload address, each to copy */
@@ -56,8 +60,6 @@
 .ss-check .ss-copy .btn { margin-top: 0; }
 .ss-copied { color: var(--text-2); font-size: max(0.8125rem, var(--fs-floor)); }
 .ss-copied:empty { display: none; }
-.ss-cert-need { display: flex; align-items: flex-start; gap: round(0.375rem, var(--e)); margin: 0; color: var(--text-2); }
-.ss-cert-need .ico { flex: none; margin-top: round(0.1875rem, var(--e)); color: var(--text-3); }
 .ss-cert-own { margin: 0; color: var(--text-2); }
 .ss-newcert { display: flex; flex-direction: column; gap: round(0.75rem, var(--e)); }
 .ss-newcert p { margin: 0; }
@@ -84,9 +86,39 @@
 .ss-help { display: inline-grid; place-items: center; width: round(1.5rem, var(--e)); height: round(1.5rem, var(--e)); border-radius: 50%; color: var(--text-3); cursor: help; }
 .ss-help:hover { color: var(--live-ink); background: var(--glass-2); }
 
-/* the certificate, the recovery key and backups: the three checks side by side on a wide screen */
-@container page (min-width: 80rem) {
-  .ss-safety .ss-checks { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
+/* the certificate, the recovery key and backups: the certificate's figures (label | value) beside one line each for
+   how the certificate, the recovery key and the encryption at rest stand; one above the other when the panel is narrow */
+.ss-safety { container: ss-safety / inline-size; }
+.ss-safety > .panel-head { flex-wrap: wrap; }
+.ss-cert-side { margin-left: auto; display: inline-flex; }
+.ss-safety-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: round(0.625rem, var(--e)) var(--gap); align-items: start; }
+.ss-safety .ss-cert { margin-top: 0; gap: round(0.5rem, var(--e)); }
+.ss-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: round(0.375rem, var(--e)) round(0.75rem, var(--e)); align-items: center; }
+.ss-facts > .ss-fact { display: contents; }
+.ss-facts > .ss-fact > dt { display: inline-flex; align-items: center; white-space: nowrap; }
+.ss-facts > .ss-fact > dd { gap: round(0.25rem, var(--e)) round(0.5rem, var(--e)); }
+.ss-facts .ss-value { padding: round(0.125rem, var(--e)) round(0.25rem, var(--e)); }
+.ss-facts .tip.is-open .tip-text { position: absolute; z-index: 5; max-width: round(22rem, var(--e)); padding: round(0.5rem, var(--e)) round(0.625rem, var(--e)); border: 1px solid var(--line-2); border-radius: var(--radius-sm); background: var(--surface); box-shadow: var(--shadow, 0 4px 16px rgb(0 0 0 / 0.15)); }
+.ss-facts .tip { position: relative; }
+.ss-facts .ss-sha { font-size: max(0.75rem, var(--fs-floor)); }
+/* the one-line rows side by side where they fit; a warning keeps the whole width */
+/* (a grid, so the page's whole-pixel snap rounds its columns: core/snap.js) */
+.ss-status { display: grid; grid-template-columns: minmax(0, 1fr); gap: round(0.25rem, var(--e)) round(0.5rem, var(--e)); }
+.ss-status > .ss-check:not(.ss-check--quiet) { grid-column: 1 / -1; }
+@container ss-safety (min-width: 40rem) {
+  .ss-status { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .ss-status:has(> .ss-check:not(.ss-check--quiet)) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+:root[data-phone] .ss-facts { grid-template-columns: minmax(0, 1fr); }
+:root[data-phone] .ss-facts > .ss-fact > dt { display: block; white-space: normal; }
+:root[data-phone] .ss-facts > .ss-fact > dd { margin-bottom: round(0.25rem, var(--e)); }
+:root[data-phone] .ss-facts .tip.is-open .tip-text, :root[data-phone] .ss-facts .tip-text { position: static; padding: 0; border: 0; background: none; box-shadow: none; }
+
+/* How this server is reached: the one-line checks two abreast, a warning across both */
+.ss-host { container: ss-host / inline-size; }
+@container ss-host (min-width: 34rem) {
+  .ss-host .ss-checks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: round(0.25rem, var(--e)); }
+  .ss-host .ss-check:not(.ss-check--quiet), .ss-host .ss-check:has(.btn) { grid-column: 1 / -1; }
 }
 
 /* Sessions and audit log: one panel, the two tables side by side (one above the other when narrow); each scrolls
@@ -97,7 +129,9 @@
 .ss-duo .tbl-panel { box-shadow: none; background: var(--surface-sunken); }
 /* the half-width bars wrap rather than squeeze the title */
 .ss-duo .tbl-bar .panel-title { flex: 1 0 auto; }
-.ss-duo .tbl-box { height: calc(round(2.625rem, var(--e)) + 1px + 6 * (round(3.375rem, var(--e)) + 1px)); overflow-y: auto; scrollbar-gutter: stable; }
+.ss-duo .tbl-box { height: calc(round(2.25rem, var(--e)) + 1px + 7 * (round(2.75rem, var(--e)) + 1px)); overflow-y: auto; scrollbar-gutter: stable; }
+:root:not([data-phone]) .ss .tbl th { height: round(2.25rem, var(--e)); }
+:root:not([data-phone]) .ss .tbl td { height: calc(round(2.75rem, var(--e)) - 2 * round(0.25rem, var(--e))); padding-top: round(0.25rem, var(--e)); padding-bottom: round(0.25rem, var(--e)); }
 @container page (min-width: 70rem) {
   .ss-duo-grid { grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr); }
   .ss-duo--one .ss-duo-grid { grid-template-columns: minmax(0, 1fr); }
@@ -106,7 +140,7 @@
 :root[data-phone] .ss-duo .tbl-box { height: min(round(26rem, var(--e)), 55svh); }
 
 /* the rarely used panels, folded to one line each (title and how it stands) until opened */
-.ss-folds { display: flex; flex-direction: column; gap: round(0.5rem, var(--e)); }
+.ss-folds { display: flex; flex-direction: column; gap: round(0.375rem, var(--e)); }
 .ss-fold { border: 1px solid var(--line); border-radius: var(--radius); background: linear-gradient(180deg, rgba(146, 176, 236, 0.072), rgba(146, 176, 236, 0.032)); min-width: 0; }
 .ss-fold-head { display: flex; align-items: center; gap: round(0.625rem, var(--e)); min-height: var(--tap, 2.5rem); padding: round(0.375rem, var(--e)) round(1rem, var(--e)); cursor: pointer; list-style: none; border-radius: var(--radius); }
 .ss-fold-head::-webkit-details-marker { display: none; }
@@ -143,8 +177,20 @@
 .ss-carpick { display: flex; flex-direction: column; gap: round(0.5rem, var(--e)); margin-top: round(0.5rem, var(--e)); }
 .ss-carlist { display: flex; flex-direction: column; gap: round(0.375rem, var(--e)); max-height: round(14rem, var(--e)); overflow-y: auto; padding: round(0.5rem, var(--e)) round(0.625rem, var(--e)); border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-sunken); }
 
+/* the short panels: two abreast with how the server is reached across; then updates over two-step sign-in with how
+   the server is reached beside them (the certificate across under them); on a wide screen the certificate as a third
+   column beside those */
+@container page (min-width: 48rem) {
+  .ss-top { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ss-top > .ss-host, .ss-top > .ss-safety { grid-column: 1 / -1; }
+}
 @container page (min-width: 64rem) {
-  .ss-three { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1fr); }
+  .ss-top { grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); }
+  .ss-top > .ss-host { grid-column: 2; grid-row: 1 / span 2; }
+}
+@container page (min-width: 112rem) {
+  .ss-top--admin { grid-template-columns: minmax(0, 0.9fr) minmax(0, 1fr) minmax(0, 2.2fr); }
+  .ss-top--admin > .ss-safety { grid-column: 3; grid-row: 1 / span 2; }
 }
 @container page (max-width: 50rem) {
   .ss-name-add { flex-wrap: wrap; }
@@ -417,16 +463,19 @@
 #full-rebuild .setting { margin-top: round(1.25rem, var(--e)); padding-top: round(1.25rem, var(--e)); border-top: 1px solid var(--line); }
 #full-rebuild .switch-row--inline, #release-check .switch-row--inline { justify-content: flex-start; margin: 0; padding: 0; }
 /* Server updates: this build, the newest published one, the last check; the switch's state and Check now */
-.ss-upd { display: flex; flex-direction: column; gap: round(0.75rem, var(--e)); }
-.ss-upd .kv { margin: 0; }
+.ss-upd { display: flex; flex-direction: column; gap: round(0.5rem, var(--e)); }
+/* the build's rows: two abreast where they fit */
+.ss-upd .kv { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(round(16rem, var(--e)), 1fr)); gap: round(0.3125rem, var(--e)) round(1.25rem, var(--e)); }
+.ss-upd .kv-row { column-gap: round(0.5rem, var(--e)); }
 .ss-upd .kv dd { white-space: normal; min-width: 0; max-width: 100%; }
 .ss-upd-val { display: inline-flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: round(0.375rem, var(--e)) round(0.5rem, var(--e)); min-width: 0; overflow-wrap: anywhere; }
 .ss-upd-val--error { color: var(--warm-ink); }
 .ss-upd-val--off, .ss-upd-val--wait { color: var(--text-2); }
-.ss-upd-check { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: round(0.5rem, var(--e)) round(0.75rem, var(--e)); padding-top: round(0.75rem, var(--e)); border-top: 1px solid var(--line); }
-.ss-upd-on { margin: 0; flex: 1 1 round(16rem, var(--e)); color: var(--text-2); }
+.ss-upd-check { display: flex; align-items: center; flex-wrap: wrap; gap: round(0.375rem, var(--e)) round(0.75rem, var(--e)); padding-top: round(0.5rem, var(--e)); border-top: 1px solid var(--line); }
+.ss-upd-on { margin: 0; flex: 1 1 auto; color: var(--text-2); }
+.ss-upd-check > .btn { margin-left: auto; }
 .ss-upd-on b { color: var(--text); }
-.ss-upd-how { margin: 0; }
+.ss-upd-how { margin: 0; color: var(--text-2); }
 .ss-names-btn, .ss-check .ss-names-btn { margin-left: auto; margin-top: 0; }
 .ss-names-dlg { display: flex; flex-direction: column; gap: round(0.75rem, var(--e)); }
 .ss-names-dlg > p { margin: 0; }
@@ -434,8 +483,8 @@
 .fr-acts { flex-wrap: wrap; }
 
 /* two-step sign-in: the rule's switches, the set-up steps and the recovery codes */
-.ss-rule { display: flex; flex-direction: column; gap: round(0.5rem, var(--e)); align-items: flex-start; min-width: 0; }
-.ss-rule-note { margin: 0; max-width: round(24rem, var(--e)); }
+.ss-rule { display: flex; flex-wrap: wrap; gap: round(0.25rem, var(--e)) round(1rem, var(--e)); align-items: flex-start; min-width: 0; }
+.ss-twostep .setting.ss-row p { margin: 0; }
 .ss-steps { margin: 0 0 round(1rem, var(--e)); padding-left: round(1.25rem, var(--e)); display: flex; flex-direction: column; gap: round(0.75rem, var(--e)); color: var(--text-2); }
 .ss-steps .mv-codebox { margin-top: round(0.5rem, var(--e)); }
 .ss-secret { font-size: 1.25rem; }
