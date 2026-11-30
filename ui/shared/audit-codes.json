@@ -130,5 +130,6 @@
   {"code":"wall-connector-paused","group":"integrations","item":"wall-connector"},
   {"code":"wall-connector-removed","group":"integrations","item":"wall-connector"},
   {"code":"wall-connector-resumed","group":"integrations","item":"wall-connector"},
+  {"code":"wall-connector-session-assigned","group":"integrations","item":"wall-connector"},
   {"code":"wall-connector-tested","group":"integrations","item":null}
 ]
