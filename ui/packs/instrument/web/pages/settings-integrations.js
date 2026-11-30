@@ -832,12 +832,16 @@ export async function mount(ctx) {
   let overview = null, tabs = null, tabBtns = null, overviewPanel = null, tab = 'details';
   // one connection's own view, opened from a row of the Overview (?conn=<id>)
   let conn = null;
+  // what came in on a connection is only for an admin who sees every car (it may be about any car); an admin of some
+  // cars has a CAN Bridge's own view (its car's logs) only
+  const everyCar = admin && ctx.me?.cars === 'all';
+  const viewable = (id) => everyCar || String(id).startsWith('smo:');
   const connPanel = admin ? h('div', { class: 'si-tabpanel si-conn', id: 'si-conn', hidden: true }) : null;
   function showConn(id, key = null) {
     if (conn?.id === id) return conn.view.load();
     conn?.view.destroy();
     conn = null;
-    if (!admin || !id) {
+    if (!admin || !id || !viewable(id)) {
       if (connPanel) { connPanel.hidden = true; replace(connPanel); }
       if (tabs) tabs.hidden = false;
       return null;
@@ -885,7 +889,7 @@ export async function mount(ctx) {
     }
   }
   if (admin) {
-    overview = connectionsOverview(ctx, { onLocal: (hash) => openTab(hash === 'si-overview' ? 'overview' : 'details', { push: true, target: hash }), onOpen: (id) => openConn(id) });
+    overview = connectionsOverview(ctx, { onLocal: (hash) => openTab(hash === 'si-overview' ? 'overview' : 'details', { push: true, target: hash }), onOpen: (id) => openConn(id), opens: viewable });
     overviewPanel = h('div', { class: 'si-tabpanel', id: 'si-overview', role: 'tabpanel', 'aria-labelledby': 'si-tab-overview', tabindex: '-1' }, overview.el);
     const tabBtn = (v, label, ic) => h('button', {
       class: 'seg-btn', type: 'button', role: 'tab', id: `si-tab-${v}`, 'aria-controls': `si-${v}`,

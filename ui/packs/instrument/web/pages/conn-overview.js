@@ -141,7 +141,7 @@ function spark() {
 
 /* ---------------------------------------------------------------------- one connection */
 
-function connRow(onLink, onOpen) {
+function connRow(onLink, onOpen, opens) {
   let c = null;
   const st = h('div', { class: 'co-c co-st' });
   const lt = light('off'), word = h('span', { class: 'co-word' }), reason = h('span', { class: 'co-s co-reason' });
@@ -164,6 +164,8 @@ function connRow(onLink, onOpen) {
   const spc = h('div', { class: 'co-c co-spc' }, h('span', { class: 'co-k' }, 'Last 24 h'), sp.el, h('span', { class: 'co-s co-sp-axis', 'aria-hidden': 'true' }, h('span', null, '24 h ago'), h('span', null, 'now')));
   // a click on a kind of error opens its own page: the router follows the link's address, so it is set for that click
   // a click on the row opens the connection's own view (what came in on it); on a kind of error, that kind's page
+  // whether this row opens the connection's own view (an admin of some cars has only a CAN Bridge's)
+  const can = () => Boolean(onOpen && c && (!opens || opens(c.id)));
   const open = (e) => {
     const k = e.target.closest?.('.co-kind[data-link]');
     if (k) {
@@ -172,16 +174,17 @@ function connRow(onLink, onOpen) {
       onLink(e, k.dataset.link);
       return;
     }
-    if (onOpen && c && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) { e.preventDefault(); onOpen(c.id); return; }
-    if (!onOpen) onLink(e, c?.link);
+    if (can() && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) { e.preventDefault(); onOpen(c.id); return; }
+    if (!can()) onLink(e, c?.link);
   };
-  const viewHref = () => (onOpen && c ? buildUrl('settings-integrations', { query: { conn: c.id } }) : c?.link || '#');
+  const viewHref = () => (can() ? buildUrl('settings-integrations', { query: { conn: c.id } }) : c?.link || '#');
   const el = h('a', { class: 'co-row', href: '#', onclick: open }, st, name, contact.el, today.el, ok.el, up.el, spc);
 
   function paint(next) {
     c = next;
     setAttr(el, 'href', viewHref());
-    setAttr(el, 'title', 'Open to see what comes in on it, live');
+    if (can()) setAttr(el, 'title', 'Open to see what comes in on it, live');
+    else el.removeAttribute('title');
     el.dataset.status = c.status;
     lt.dataset.status = c.status;
     setText(word, STATUS[c.status]?.[0] || cap(c.status));
@@ -278,9 +281,10 @@ function probRow(connOf, onLink) {
 
 /**
  * The Overview tab. onLocal(id) opens a section of this page (a link like /settings/integrations#tesla);
- * onOpen(connectionId) opens a connection's own view (a click on its row); other links navigate. Returns { el, load() (the first read, before the page is ready), start() }.
+ * onOpen(connectionId) opens a connection's own view (a click on its row) when opens(connectionId) says it may (none: every
+ * row); other links navigate. Returns { el, load() (the first read, before the page is ready), start() }.
  */
-export function connectionsOverview(ctx, { onLocal, onOpen = null }) {
+export function connectionsOverview(ctx, { onLocal, onOpen = null, opens = null }) {
   let data = null, readAt = null, failedAt = null, failErr = null;
   const now = () => ctx.api.now();
 
@@ -328,7 +332,7 @@ export function connectionsOverview(ctx, { onLocal, onOpen = null }) {
     // the same connections in the same order: change the rows in place; else build the list again
     const ids = conns.map((c) => c.id);
     if (ids.join('\n') !== [...rows.keys()].join('\n')) {
-      const next = new Map(ids.map((id) => [id, rows.get(id) || connRow(onLink, onOpen)]));
+      const next = new Map(ids.map((id) => [id, rows.get(id) || connRow(onLink, onOpen, opens)]));
       rows.clear(); for (const [k, v] of next) rows.set(k, v);
       replace(list, [...rows.values()].map((r) => r.el));
     }

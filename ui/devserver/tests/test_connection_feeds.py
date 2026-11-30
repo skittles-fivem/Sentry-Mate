@@ -5,6 +5,7 @@ uploaded, candump text, the sidecar) and a key's window, each download in the au
 
 from __future__ import annotations
 
+import json
 import lzma
 
 from .helpers import ServerCase
@@ -73,37 +74,29 @@ class Feeds(ServerCase):
         w.error("GET", FEED.format("tiles"), 403, "not_allowed")
         w.error("GET", "/api/v1/cars/c1/logs/totals", 403, "not_allowed")
 
-    def test_5_an_admin_of_some_cars_sees_only_theirs(self):
+    def test_5_an_admin_of_some_cars_has_no_connection_feeds(self):
         self.c.json("POST", "/api/v1/accounts", {"name": "fleet", "password": "made-up-pass-9", "role": "admin",
                                                  "cars": ["c1"], "confirm_password": PW}, expect=201)
         a = self.server.client()
         a.cookie = "sentry-mate=out"
         a.json("POST", "/api/v1/session", {"name": "fleet", "password": "made-up-pass-9"})
-        # TeslaMate's items are about c3: not there for them at all (not even its battery level)
-        mine = a.get(FEED.format("teslamate_mqtt") + "?limit=500")
-        self.assertEqual((mine["items"], mine["matching"]), ([], 0))
-        self.assertEqual(a.get(FEED.format("teslamate_mqtt") + "?q=battery_level")["items"], [])
-        everyone = self.c.get(FEED.format("teslamate_mqtt") + "?limit=500")
-        self.assertTrue(everyone["items"])
-        # nor in the counts and the newest seq: nothing says when c3 was busy or failing
-        self.assertTrue(everyone["totals"]["count"] and everyone["seq"])
-        self.assertEqual((mine["seq"], mine["kept"], mine["totals"]["count"], mine["totals"]["errors"],
-                          mine["totals"]["last_minute"], mine["totals"]["kinds"]), (0, 0, 0, 0, 0, []))
-        # the live `feed` event: theirs leaves TeslaMate out, an admin of every car's has it
-        from mockapi.conventions import Req
-        from mockapi.resources import feeds
-
-        def live(account):
-            req = Req(self.server.app, "GET", "/api/v1/events", {}, {}, b"", {}, {"account": account})
-            req.client_ip = None
-            return feeds.seqs(req)["seqs"]
-        fleet = next(x for x in self.server.app.store.accounts.values() if x["name"] == "fleet")
-        self.assertNotIn("teslamate_mqtt", live(fleet))
-        self.assertIn("tiles", live(fleet))
-        self.assertEqual(live({"id": "x", "role": "admin", "cars": "all"})["teslamate_mqtt"], everyone["seq"])
-        # route topics are private too
-        self.assertTrue(all("value" not in i["fields"] or i["fields"]["name"] not in ("latitude", "longitude")
-                            for i in mine["items"]))
+        # a ring is about any car: its counts, newest seq and the pace of its events would say when c3 was busy
+        for cid in ("teslamate_mqtt", "tiles", "tesla:ta1"):
+            st, _, raw = a.request("GET", FEED.format(cid))
+            self.assertEqual((st, json.loads(raw)["error"]["code"]), (403, "not_allowed"), cid)
+        # their car's CAN logs stay theirs; the admin of every car still reads every ring
+        self.assertTrue(a.get("/api/v1/cars/c1/logs?limit=1")["items"])
+        self.assertTrue(self.c.get(FEED.format("teslamate_mqtt"))["items"])
+        # the live `feed` event: never on their stream, on the admin of every car's
+        from .test_live import read_events
+        from .test_live_events import Ticking
+        with Ticking(self.server.app, 5_000):
+            theirs = read_events(self.server.port, a.cookie, lambda ev: False, seconds=3)
+            everyone = read_events(self.server.port, self.c.cookie, lambda ev: any(e["event"] == "feed" for e in ev),
+                                   seconds=6)
+        self.assertIn("connections", {e["event"] for e in theirs}, "an admin's stream")
+        self.assertNotIn("feed", {e["event"] for e in theirs})
+        self.assertIn("teslamate_mqtt", next(e for e in everyone if e["event"] == "feed")["data"]["seqs"])
 
 
 class CanLogs(ServerCase):

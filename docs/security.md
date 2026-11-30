@@ -125,6 +125,11 @@
   log: the places preview writes nothing, and the same preferences change within 10 minutes is one entry.
 - A watch account's set-up status speaks only of its own cars: it never shows a CAN Bridge key waiting for a car,
   nor counts the tokens made for a new car.
+- **What comes in on a connection is for admins of every car only.** The live lists of what came in on each
+  connection (Settings: Integrations, a connection's own view; `GET /integrations/connections/{connection}/feed` and
+  the `feed` event) are about any car, and their counts, newest number and the pace of their events would tell an
+  admin of some cars when a car they may not see was busy or failing. Such an admin gets `403` and no `feed` event,
+  and the page doesn't offer the view; their cars' CAN logs (a CAN Bridge's own view) stay theirs.
 - **Signing in to the web UI.** Passwords are argon2id hashes; failed tries wait longer each time, per address and
   per account (home and outside counted apart); right passwords too are limited (20 sign-ins a minute per account,
   one check at a time per account), so a loop of sign-ins can't keep the few password checks busy for everyone else.
