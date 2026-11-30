@@ -8,6 +8,7 @@
 //   health       { car, health }        a car's /cars/{car}/health
 //   connections  the /integrations/overview body (admins)
 //   storage      the /system/storage body plus `compaction` (admins)
+//   feed         { seqs: { connection: seq } }: each connection's newest item of what came in (admins)
 //   rows         { car, kinds, from_ms, to_ms }: lists, totals and statistics of the car changed
 //
 // follow() keeps one figure up to date: it reads the status endpoint once at the start and once after every
@@ -22,7 +23,7 @@
 //   ...  f.refresh() after a change of the page's own (a button), f.stop() is done by the page's scope.
 
 /** The live figures' event names (besides the older now, fleet, rows, prefs, notice). */
-export const LIVE_TYPES = Object.freeze(['job', 'health', 'connections', 'storage']);
+export const LIVE_TYPES = Object.freeze(['job', 'health', 'connections', 'storage', 'feed']);
 
 /** How often a figure is read while the stream is down, by default. */
 export const FALLBACK_POLL_MS = 5000;

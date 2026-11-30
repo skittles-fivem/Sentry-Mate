@@ -90,7 +90,7 @@ def _item(req, cid, kind, i, car):
             f.update(date=None, poll_ms=at - 20_000, data_id=9_100_000 + i // 2, state=state,
                      soc=round(30 + h01(cid, i // 60) * 60, 1), charging=state == "Charging",
                      charging_state="Charging" if state == "Charging" else "Disconnected",
-                     odometer_km=round(48_200 + i * 0.05, 1), new=i % 2 == 0)
+                     odometer_km=round(48_200 + (i % 20_000) * 0.05, 1), new=i % 2 == 0)
             import datetime
             f["date"] = datetime.datetime.fromtimestamp((at - 20_000) / 1000, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
             if i % 2:
@@ -112,7 +112,7 @@ def _item(req, cid, kind, i, car):
             f["state"] = "asleep_or_offline"
         else:
             f.update(state="online", soc=round(30 + h01(cid, i // 60) * 60, 1), charging=x < 0.1,
-                     speed_kmh=round(x * 180, 1) if x < 0.4 else None, odometer_km=round(48_200 + i * 0.03, 1),
+                     speed_kmh=round(x * 180, 1) if x < 0.4 else None, odometer_km=round(48_200 + (i % 20_000) * 0.03, 1),
                      location=x < 0.4)
             if f["speed_kmh"] is None:
                 del f["speed_kmh"]

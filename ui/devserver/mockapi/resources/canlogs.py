@@ -83,10 +83,11 @@ def made_up(req, cid):
         rows.append({
             "name": name, "key": key, "start_ms": start, "result": result, "reason": reason, "used": ok,
             "override_use": override, "unsigned_kind": kind if what == "unsigned" else None,
-            "before_first_signed": start < first_signed, "arrived_ms": first_signed + 2 * MIN + seq * 1000,
+            "before_first_signed": start < first_signed,
+            "arrived_ms": max(start + 11 * MIN, first_signed + 2 * MIN + seq * 1000),
             "decoded": "decoded" if ok else "left_out", "samples": 600 if ok else None, "dropped": 0 if ok else None,
             "buses": ["CH", "VEH"] if ok else [], "data_from_ms": start, "data_to_ms": start + 10 * MIN,
-            "decoded_ms": first_signed + 3 * MIN + seq * 1000,
+            "decoded_ms": max(start + 12 * MIN, first_signed + 3 * MIN + seq * 1000),
         })
         _facts(rows[-1])
     return rows
