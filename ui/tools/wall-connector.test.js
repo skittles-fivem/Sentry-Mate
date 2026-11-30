@@ -92,6 +92,19 @@ for (const pack of PACKS) {
         assert.match(text, /Thermal foldbacks/);
         assert.match(text, /Lifetime/);
         if (name === 'computer') assert.match(await sec.locator('.wc-alert').first().innerText(), /Wi-Fi connection lost/, 'an alert is shown in the section');
+        // the place's hint: without one, its sessions match no car's charge
+        const PLACE_HINT = /Set a place so its sessions match your cars' charges; without one they wait as Unknown car\./;
+        assert.match(await sec.locator('.wc-add').innerText(), PLACE_HINT, `${name}: the add form's place hint`);
+        assert.equal(await sec.locator('.wc-add select[name="place"] option[value=""]').innerText(), 'No place');
+        assert.match(await sec.locator('#wall-connector-wc3').innerText(), /none: its sessions wait as Unknown car/, `${name}: a connector without a place says so`);
+        if (name === 'computer') {
+          await sec.locator('#wall-connector-wc1 button:has-text("Change")').click();
+          const dlg = page.locator('dialog[open]');
+          await dlg.locator('select[name="place"]').waitFor();
+          assert.match(await dlg.innerText(), PLACE_HINT, 'the change form\'s place hint');
+          await dlg.locator('button:has-text("Cancel")').click();
+          await dlg.waitFor({ state: 'detached' }).catch(() => {});
+        }
         // the Test button: a Gen 2, then a Gen 3
         const host = sec.locator('.wc-add input[name="host"]');
         await host.fill('192.0.2.99');
