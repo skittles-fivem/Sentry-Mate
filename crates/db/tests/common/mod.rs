@@ -446,6 +446,8 @@ pub fn charge(
         place: None,
         address: None,
         kind: Some(model::ChargeKind::Ac),
+        charger_phases_max: None,
+        charger_voltage_max_v: None,
         energy_added_kwh: Some(kwh),
         energy_used_kwh: Some(kwh * 1.1),
         energy_spans: None,

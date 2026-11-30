@@ -96,6 +96,8 @@ fn charge(
         place: None,
         address: None,
         kind,
+        charger_phases_max: None,
+        charger_voltage_max_v: None,
         energy_added_kwh: Some(added),
         energy_used_kwh: used,
         start_soc: Some(from),

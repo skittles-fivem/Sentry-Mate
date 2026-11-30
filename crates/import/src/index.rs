@@ -1,7 +1,8 @@
 //! The first read: the cars (each asked about as its row is read), and the links the second read needs (address
-//! names, which car each charge is, its AC/DC and top power, and the positions at drive ends and charge places).
-//! Nothing is handed over yet, so a backup that turns out broken changes nothing but the cars asked about. The big
-//! tables are barely read here: positions only when a wanted one may be among them, charge points for three fields.
+//! names, which car each charge is, its AC/DC, top power, phases and voltage, and the positions at drive ends and
+//! charge places). Nothing is handed over yet, so a backup that turns out broken changes nothing but the cars asked
+//! about. The big tables are barely read here: positions only when a wanted one may be among them, charge points for
+//! a few fields.
 
 use crate::copy::{CopyHeader, Handler, RawRow, Take};
 use crate::links::{AddressBook, Ends, Procs, Route, Routes, Slot};
@@ -162,7 +163,18 @@ impl<'s> Index<'s> {
                             p.power_max = w;
                         }
                     }
-                    // (with `fast_charger_present` NULL no row said: the kind is told when read, as inferred)
+                    // (with `fast_charger_present` NULL no row said: the kind is told when read, as inferred, from
+                    // the phases and voltage kept here and the power)
+                    let phases = row.i64(Chg::charger_phases).and_then(|n| model::api_phases(n as f64));
+                    if let Some(n) = phases {
+                        p.phases_max = p.phases_max.max(n as u8);
+                    }
+                    if let Some(v) = row.f64(Chg::charger_voltage).filter(|v| v.is_finite() && *v > 0.0) {
+                        let v = v as f32;
+                        if p.volts_max.is_nan() || v > p.volts_max {
+                            p.volts_max = v;
+                        }
+                    }
                     match fast {
                         Some(true) => p.kind = 2,
                         Some(false) => p.kind = p.kind.max(1),

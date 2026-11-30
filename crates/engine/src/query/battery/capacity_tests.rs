@@ -64,6 +64,8 @@ fn charge(
         place: None,
         address: None,
         kind: Some(ChargeKind::Ac),
+        charger_phases_max: None,
+        charger_voltage_max_v: None,
         energy_added_kwh: Some(round(stored * over, 2)),
         energy_used_kwh: Some(round(stored * over / 0.906, 2)),
         energy_spans: None,

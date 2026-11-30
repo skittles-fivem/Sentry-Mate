@@ -399,25 +399,18 @@ impl Agg {
         })
     }
 
-    /// Whether the charge most likely was on a DC charger, told from its polls' phases, voltage and power
-    /// ([`model::charge_kind`]) when no poll said: only to leave out a grid energy a DC charge has none of. The kind
-    /// itself is stored only as the polls said it (an inferred one is told again when read, and said to be).
-    fn likely_dc(&self) -> bool {
-        let hints = model::charge_kind::KindHints {
-            phases: self.phases_max,
-            charger_voltage_v: self.volts_max,
-            power_kw: self.cpower_max,
-            place: None,
-            charging_ms: Some(self.end_ms.saturating_sub(self.start_ms)),
-        };
-        let kind = self.charge_kind.or_else(|| model::charge_kind::infer_charge_kind(&hints).map(|(k, _)| k));
+    /// Whether the charge most likely was on a DC charger: the kind its polls said, else the one the charge's own
+    /// hints (phases, voltage, power, length: [`Charge::kind_hints`], no place) tell, as it is told again when the
+    /// charge is read ([`model::charge_kind`]). Only to leave out a grid energy a DC charge has none of: the kind
+    /// itself is stored only as the polls said it (an inferred one is marked as such when read).
+    fn likely_dc(ch: &Charge) -> bool {
+        let kind = ch.kind.or_else(|| model::charge_kind::infer_charge_kind(&ch.kind_hints(None)).map(|(k, _)| k));
         kind == Some(ChargeKind::Dc)
     }
 
     pub fn charge(&self) -> Charge {
         let r3 = |x: f64| (x * 1000.0).round() / 1000.0;
-        let used = (!self.likely_dc() && self.energy_seen && self.energy > 0.0).then(|| r3(self.energy));
-        Charge {
+        let mut ch = Charge {
             id: 0,
             car: 0,
             start_ms: self.start_ms,
@@ -426,8 +419,10 @@ impl Agg {
             place: None,
             address: None,
             kind: self.charge_kind,
+            charger_phases_max: self.phases_max.filter(|p| (1.0..=3.0).contains(p)).map(|p| p.round() as u8),
+            charger_voltage_max_v: self.volts_max.filter(|v| v.is_finite() && *v > 0.0),
             energy_added_kwh: self.added().map(r3),
-            energy_used_kwh: used,
+            energy_used_kwh: None,
             energy_spans: None,
             start_soc: self.start_soc,
             end_soc: self.end_soc,
@@ -440,7 +435,11 @@ impl Agg {
             source: Source::Live,
             inputs: Default::default(),
             rules_version: MAPPING_VERSION,
+        };
+        if !Agg::likely_dc(&ch) && self.energy_seen && self.energy > 0.0 {
+            ch.energy_used_kwh = Some(r3(self.energy));
         }
+        ch
     }
 
     pub fn span(&self) -> (StateSpan, bool) {
