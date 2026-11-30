@@ -262,8 +262,8 @@ last heard into every sample it made for another value, with that sample's time,
 connection as a reading of that moment: a figure hours old (80 %) came back with a new time, and once the car's
 screen had been quiet for ten minutes it stood over the car's newer figure (99 %). Now a sample holds the battery %
 only when TeslaMate sent a new one since the sample before, and a kept copy at a subscription is never a reading. The
-samples stored before are read the same way: in the local TeslaMate's stream, a % the same as the one before it is no
-new reading (the drives', charges' and battery chart's figures come from the car's other inputs there). The other
+samples stored before are read the same way: in the local TeslaMate's stream, a % the same as the one before it (the
+newest stored before a read is looked for up to two days back) is no new reading (the drives', charges' and battery chart's figures come from the car's other inputs there). The other
 inputs, and the local TeslaMate's other values, are not touched.
 Proof: `the_local_teslamates_battery_level_sent_again_is_no_new_reading` (and, for what is stored from now on,
 `an_old_battery_level_is_never_given_a_new_time`, `the_brokers_kept_battery_level_at_a_subscription_is_not_a_new_reading`

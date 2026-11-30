@@ -165,12 +165,14 @@ pub fn teslafi_block(e: &Engine, svc: &TeslafiService, enabled: bool) -> Value {
     })
 }
 
-fn item(l: &Listed) -> Value {
+/// A session as the list gives it. For an admin of some cars without the account it was read with (the account may
+/// read only cars they do not see now).
+fn item(l: &Listed, every_car: bool) -> Value {
     let s = &l.session;
     json!({
         "id": s.key,
         "source": s.source,
-        "account": s.account,
+        "account": if every_car { Some(&s.account) } else { None },
         "car": s.car.map(ids::car),
         "charge": l.charge.map(|c| c.to_string()),
         "site": s.site,
@@ -219,6 +221,7 @@ async fn list(State(app): State<AppState>, Admin(v): Admin, p: Params) -> ApiRes
     let paging = p.paging()?;
     let csv = p.wants_csv()?;
     let start: usize = app.cursor(&p)?.unwrap_or(0);
+    let every = v.sees_every_car();
     let (all, p) = app.blocking(move |_| Ok((chosen(&e, &p, &v)?, p))).await?;
     let mut money: BTreeMap<String, f64> = BTreeMap::new();
     for l in &all {
@@ -241,7 +244,7 @@ async fn list(State(app): State<AppState>, Admin(v): Admin, p: Params) -> ApiRes
         let items: Vec<Value> = all
             .iter()
             .map(|l| {
-                let mut v = item(l);
+                let mut v = item(l, every);
                 if let Some(o) = v.as_object_mut() {
                     o.remove("fees");
                 }
@@ -250,7 +253,7 @@ async fn list(State(app): State<AppState>, Admin(v): Admin, p: Params) -> ApiRes
             .collect();
         return crate::csv::answer(&p, "supercharger-invoices", json!({ "items": items }));
     }
-    let items: Vec<Value> = all.iter().skip(start).take(paging.limit).map(item).collect();
+    let items: Vec<Value> = all.iter().skip(start).take(paging.limit).map(|l| item(l, every)).collect();
     let end = start.saturating_add(paging.limit);
     let next = if end < all.len() { Some(app.next_cursor(&p, &end)?) } else { None };
     Ok(Json(json!({ "items": items, "next": next, "totals": totals })).into_response())

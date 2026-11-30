@@ -234,7 +234,7 @@ Supercharger sessions with their costs and invoices (PDF), from Tesla's charging
 | `/api/v1/integrations/invoices/zip` | GET (admin) | `?source=&from_ms=&to_ms=` -> a zip (`application/zip`) of every kept PDF in the period (`<YYYY-MM-DD>_<site>_<id>.pdf`), `Content-Disposition: attachment; filename="supercharger-invoices.zip"`. `404 no_invoices` when there is none. Audit `invoices-downloaded`. | Settings: Integrations |
 | `/api/v1/integrations/invoices/{invoice}/pdf` | GET (admin) | One invoice (PDF), `application/pdf`, attachment. `404 no_pdf` while it is not downloaded yet. | Settings: Integrations |
 
-- **An admin of some cars** (`me.cars` a list) sees only the sessions of cars they see: a session of another car, or matched to no car, is not in the list, the totals, the zip, and its PDF answers `404 no_such_invoice` as one that does not exist. The `invoices` block of `/integrations/tesla` and `/integrations/teslafi` is `null` for them, and the `job` event of kind `invoices` goes to admins who see every car only (it counts every car's sessions).
+- **An admin of some cars** (`me.cars` a list) sees only the sessions of cars they see: a session of another car, or matched to no car, is not in the list, the totals, the zip, and its PDF answers `404 no_such_invoice` as one that does not exist; a session's `account` is `null` for them (the account may read only cars they do not see now). The `invoices` block of `/integrations/tesla` and `/integrations/teslafi` is `null` for them, and the `job` event of kind `invoices` goes to admins who see every car only (it counts every car's sessions).
 
 ## Integrations: Local TeslaMate
 

@@ -262,6 +262,7 @@ async fn an_admin_of_some_cars_sees_only_their_cars_invoices() {
     assert!(!t.contains(&format!("\"c{other}\"")), "{t}");
     assert_eq!(r.json()["totals"]["sessions"], 1);
     assert_eq!(r.json()["items"][0]["id"], "tesla-1");
+    assert_eq!(r.json()["items"][0]["account"], Value::Null, "the account it was read with is not theirs to know");
     let missing = some.get("/api/v1/integrations/invoices/tesla-99/pdf").await;
     assert_eq!(missing.status, 404);
     for key in ["tesla-3", "tesla-2"] {
