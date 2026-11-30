@@ -17,6 +17,16 @@ class Battery(ServerCase):
             if t["charging_efficiency_pct"] is not None:
                 self.assertLessEqual(t["charging_efficiency_pct"], 100)
 
+    def test_the_battery_pages_now_and_the_overview_show_the_same_battery_percent(self):
+        # one rule for every place the battery % is shown: the car's own figure, as the Now gives it
+        for car in ("c1", "c2", "c3"):
+            n = self.c.get(f"/api/v1/cars/{car}/now")
+            b = self.c.get(f"/api/v1/cars/{car}/battery")
+            self.assertEqual(b["soc_pct"], (n["soc_pct"] or {}).get("value"), car)
+            items = self.c.get("/api/v1/cars")
+            row = next(x for x in (items.get("items") if isinstance(items, dict) else items) if x["id"] == car)
+            self.assertEqual(row["now"]["soc_pct"], b["soc_pct"], car)
+
     def test_health_and_sources(self):
         b1 = self.c.get("/api/v1/cars/c1/battery")
         cap = b1["capacity"]

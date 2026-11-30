@@ -49,7 +49,9 @@ pub const FIELDS: &[&str] = &[
 /// `battery_heat_kw`, `fan_level`, `heading_deg`, and `climate`, whose column will be text) are null columns.
 fn get(s: &Sample, f: &str) -> Option<f64> {
     match f {
-        "soc_pct" => s.soc,
+        // the car's own figure alone (the screen's, else an API's `battery_level`, as the live inputs are fused):
+        // never Sentry Mate's estimate from the pack's energy or the rated range
+        "soc_pct" => s.car_soc(),
         "soc_bms_pct" => s.soc_bms,
         "range_km" => s.range_km,
         "ideal_range_km" => s.ideal_range_km,
@@ -503,7 +505,7 @@ fn day_key(e: &Engine, car: CarId, ctx: &DayCtx) -> QResult<u64> {
     };
     let fill = super::fleet::gap_fill_on(e, car)?;
     Ok(super::dayparts::key_of(&[
-        &"series-day 2",
+        &"series-day 3",
         &ctx.source,
         &ctx.sites,
         &gap_sites,
@@ -575,7 +577,42 @@ fn day_chunk(
         chunk.extend(pts.into_iter().map(|p| (p, Tag::of_stream(s))));
     }
     chunk.sort_by_key(|(s, _)| s.t_ms);
+    // the battery line: the screen's figure first, as the Now shows it (an API's level only once the screen has sent
+    // none for a while), so the screen's figure of the stretch before the day counts too
+    let back = x.saturating_sub(crate::pipeline::SOC_FALLBACK_AFTER_MS);
+    let before = if streams.contains(&model::Stream::from(model::Input::Smo)) && back < x {
+        let f = e.db().read_fields::<Sample>(car, model::Input::Smo, back, x, &["soc_basis"])?;
+        let basis = f.values.first().map(|(_, v)| v.as_slice()).unwrap_or_default();
+        f.t_ms
+            .iter()
+            .zip(basis)
+            .rev()
+            .find(|(_, b)| b.and_then(db::soc_basis_of) == Some(model::SocBasis::Screen))
+            .map(|(t, _)| *t)
+    } else {
+        None
+    };
+    screen_first(&mut chunk, before);
     Ok(chunk)
+}
+
+/// The battery % of points in time order where the car's screen figure is shown, as in the Now
+/// ([`crate::pipeline::SOC_FALLBACK_AFTER_MS`]): a point's other figure of the car's (an API input's or an import's
+/// `battery_level`) is left out while the screen sent its figure in the time before it (`before`: the newest screen
+/// figure before the points). Sentry Mate's estimate is never on the line ([`Sample::car_soc`]).
+fn screen_first(chunk: &mut [(Sample, Tag)], mut before: Option<u64>) {
+    for (s, _) in chunk.iter_mut() {
+        if s.soc.is_none() {
+            continue;
+        }
+        if s.soc_basis == Some(model::SocBasis::Screen) {
+            before = Some(s.t_ms);
+        } else if s.soc_basis.is_none()
+            && before.is_some_and(|b| s.t_ms <= b.saturating_add(crate::pipeline::SOC_FALLBACK_AFTER_MS))
+        {
+            s.soc = None;
+        }
+    }
 }
 
 /// One field's values in one hour of a day: `(hour, count, sum, min, max, last)`.
@@ -767,6 +804,35 @@ mod tests {
         assert_eq!(bucket_for(0, 86_400_000, 1000), 120_000);
         assert_eq!(bucket_for(500, 2500, 2), 2_000);
         assert!(bucket_for(0, 1000 * 86_400_000, 10).is_multiple_of(86_400_000));
+    }
+
+    #[test]
+    fn the_battery_line_is_the_screens_figure_then_an_api_level_once_the_screen_is_silent_and_never_the_estimate() {
+        use model::SocBasis;
+        let p = |t_s: u64, soc: f64, basis: Option<SocBasis>| {
+            (Sample { t_ms: t_s * 1000, soc: Some(soc), soc_basis: basis, ..Sample::default() }, Tag::default())
+        };
+        let screen = Some(SocBasis::Screen);
+        let mut chunk = vec![
+            p(0, 99.0, screen),
+            p(5, 93.0, Some(SocBasis::BmsEnergy)),
+            p(30, 80.0, None),
+            p(60, 99.0, screen),
+            p(90, 95.0, None),
+            // the screen silent since 60 s: an API level 10 minutes and more after it is the line
+            p(661, 97.0, None),
+            p(700, 99.0, screen),
+        ];
+        screen_first(&mut chunk, None);
+        let line: Vec<Option<f64>> = chunk.iter().map(|(s, _)| get(s, "soc_pct")).collect();
+        assert_eq!(line, [Some(99.0), None, None, Some(99.0), None, Some(97.0), Some(99.0)]);
+        // the screen's figure of just before the day counts; without one, an API level is the line
+        let mut day = vec![p(100, 80.0, None)];
+        screen_first(&mut day, Some(0));
+        assert_eq!(day[0].0.soc, None);
+        let mut day = vec![p(100, 80.0, None), p(101, 93.0, Some(SocBasis::RatedRange))];
+        screen_first(&mut day, None);
+        assert_eq!([get(&day[0].0, "soc_pct"), get(&day[1].0, "soc_pct")], [Some(80.0), None]);
     }
 
     #[test]

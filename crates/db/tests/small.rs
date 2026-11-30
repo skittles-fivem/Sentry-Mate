@@ -383,8 +383,8 @@ fn bodies_written_before_there_was_a_small_encoder_still_read() {
     assert!(same_points(&decode::<Sample>(&samples).unwrap(), &fixture_samples()));
     assert!(same_points(&decode::<ChargePoint>(&curve).unwrap(), &fixture_curve()));
     // days still being written are encoded as they always were, byte for byte: the columns added since (the battery
-    // health test's ten, tags 31 to 40, a charge's time to full, 41 and 42, and its status, 43) are not written for a
-    // day with none of their values, so an older server reads the day
+    // health test's ten, tags 31 to 40, a charge's time to full, 41 and 42, its status, 43, and the battery %'s
+    // basis, 44) are not written for a day with none of their values, so an older server reads the day
     assert_eq!(encode(&fixture_samples()), samples);
     assert_eq!(encode(&fixture_curve()), curve);
     // and the small encoder makes the same points of them
@@ -397,7 +397,7 @@ fn bodies_written_before_there_was_a_small_encoder_still_read() {
 fn a_day_without_the_newer_columns_has_none_of_their_tags_and_a_column_not_known_is_skipped() {
     let points = fixture_samples();
     let added: Vec<&str> = Sample::columns().iter().filter(|c| c.tag() >= 31).map(|c| c.name()).collect();
-    assert_eq!(added.len(), 13);
+    assert_eq!(added.len(), 14);
     for body in [encode(&points), encode_small(&points)] {
         let known = describe::<Sample>(&body).unwrap().1;
         assert!(known.iter().all(|c| !added.contains(&c.name)));

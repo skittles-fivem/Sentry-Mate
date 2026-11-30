@@ -203,12 +203,22 @@ pub(crate) struct Slot {
 }
 
 /// What comes with a value from the same input. The charger's current is one phase's: how many phases carry it (and
-/// the line's own power, where the input has it) come with it.
+/// the line's own power, where the input has it) come with it. The battery % comes with what it rests on.
 fn with(name: &str, to: &mut Sample, from: &Sample) {
     if name == "charger_current_a" {
         to.extra.charger_phases = from.extra.charger_phases;
         to.extra.charger_line_kw = from.extra.charger_line_kw;
     }
+    if name == "soc" {
+        to.soc_basis = from.soc_basis;
+    }
+}
+
+/// Whether a sample has a value of the slot `name` (its field there, `has`): the battery % counts only as the car's
+/// own figure (the screen's, an API's `battery_level`), so a second with only Sentry Mate's estimate takes the car's
+/// figure from an input that has it.
+fn has(name: &str, x: &Sample, has: bool) -> bool {
+    has && (name != "soc" || x.car_soc().is_some())
 }
 
 macro_rules! slots {
@@ -216,7 +226,7 @@ macro_rules! slots {
         &[$($(Slot {
             name: stringify!($f),
             hold: |p| p.$hold,
-            has: |x| x.$f.is_some(),
+            has: |x| has(stringify!($f), x, x.$f.is_some()),
             copy: |to, from| {
                 to.$f = from.$f;
                 with(stringify!($f), to, from);

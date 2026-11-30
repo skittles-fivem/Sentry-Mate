@@ -461,7 +461,7 @@ pub fn field_payload(layout: &Layout, field: Field, now: &Now, place: Option<&st
         Field::Driving => Some(bool_text(now.driving)),
         Field::Charging => s.charging.map(bool_text),
         Field::Place => Some(clip(place.unwrap_or_default(), MAX_NAME).to_string()),
-        Field::Soc => text(s.soc, 1),
+        Field::Soc => text(s.car_soc(), 1),
         Field::Range => text(s.range_km.map(|v| u.distance(v)), 1),
         Field::Speed => text(s.speed_kmh.map(|v| u.speed(v)), 1),
         Field::Power => text(s.battery_power_kw, 2),

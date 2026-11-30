@@ -203,6 +203,8 @@ export async function mount(ctx) {
     const band = bat.band || {};
     const lim = live.limit ?? band.charge_limit_pct;
     const lockedPart = soc != null && usable != null && soc - usable >= 0.5;
+    // the usable % only where it differs from the battery % (as on the Overview's gauge): the same figure twice says nothing
+    const showUsable = usable != null && (soc == null || ((usable > 0 || soc < 5) && Math.abs(usable - soc) >= 0.5));
     replace(nowSlot,
       h('div', { class: 'bat-now-top' },
         h('div', { class: 'bat-soc', cover: 'bh.soc.current' },
@@ -210,7 +212,7 @@ export async function mount(ctx) {
           h('span', { class: 'bat-soc-val' }, soc == null ? '—' : formatNumber(soc, { maximumFractionDigits: 0 }), h('small', null, '%')),
           h('span', { class: 'explain' }, soc == null ? 'No reading yet.' : 'The battery % the car shows.')),
         h('div', { class: 'bat-now-side' },
-          metric('Usable', usable, 'percent', { size: 'sm', digits: 0, explain: lockedPart ? 'Lower than battery %: a cold pack locks part of its energy.' : 'Energy the car can use now, as %.', why: 'Not reported' }),
+          showUsable ? metric('Usable', usable, 'percent', { size: 'sm', digits: 0, explain: lockedPart ? 'Lower than battery %: a cold pack locks part of its energy.' : 'Energy the car can use now, as %.', why: 'Not reported' }) : null,
           metric('Stored energy', kwh, 'energy', { size: 'sm', cover: 'bh.bar.stored_energy', explain: cap.usable_kwh ? `of ${format(cap.usable_kwh, 'energy')} usable when full` : 'Usable energy in the pack now.', why: 'Not reported' }))),
       h('div', { class: 'soc-track-wrap', cover: 'bh.soc.band' },
         h('div', { class: 'soc-track', role: 'img', 'aria-label': `Battery ${pct(soc)}, everyday band ${pct(band.low_pct)} to ${pct(band.high_pct)}, charge limit ${pct(lim)}`,
