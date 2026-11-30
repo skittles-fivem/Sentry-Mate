@@ -1111,7 +1111,7 @@ impl<S: Sink> mqtt::Handler for Live<S> {
         let e = model::feed::Entry::new(mqtt::now_ms(), "connect")
             .ok(false)
             .code(failure.code.to_string())
-            .message(failure.message.to_string())
+            .message(&failure.message)
             .field("retry_ms", retry_ms);
         model::feed::push(FEED, e);
         {

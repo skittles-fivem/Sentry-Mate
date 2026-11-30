@@ -69,6 +69,8 @@ const BY_GROUP = {
     'car-gps-fit-removed': 'Removed a past GPS layout fit of a car',
     'car-gps-layout': 'Set how a car’s Screenmate GPS frames are read',
     'car-overlap': 'Found overlapping data',
+    'can-log-downloaded': 'Downloaded a CAN log',
+    'can-window-downloaded': 'Downloaded a window of a CAN key’s frames',
     'can-logs-missing': 'Found CAN logs missing on the server',
     'can-logs-rechecked': 'Checked failed CAN logs again',
     'can-logs-unsigned-used': 'Used unsigned CAN logs',
