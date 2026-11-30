@@ -337,7 +337,9 @@ function logsView(ctx, car, { key: wantKey = null } = {}, signal) {
   const buf = held({ keyOf: (r) => r.name, fetch: (after, params) => ctx.api.get(path, { ...params, limit: PAGE, ...(after ? { after } : {}) }, { signal }) });
 
   // the line over everything: how many, how big, kept as recorded
-  const headLine = h('p', { class: 'cd-lede' });
+  // the sentence is there from the start, the count joins it when read: the panel keeps its height as it loads
+  const headCount = h('span', { class: 'cd-lede-n' }, '\u00a0');
+  const headLine = h('p', { class: 'cd-lede' }, headCount, 'Kept exactly as recorded: a log is checked (its signature, hash and chain) and never changed; a download is the file as the CAN Bridge sent it.');
   const figs = h('div', { class: 'cd-figs', role: 'list' });
   const fig = (label, tone) => { const v = h('span', { class: 'cd-fig-v' }); const s = h('span', { class: 'cd-fig-s' }); figs.append(h('div', { class: ['cd-fig', tone && `cd-fig--${tone}`], role: 'listitem' }, h('span', { class: 'cd-fig-k' }, label), v, s)); return { v, s }; };
   const fV = fig('Verified', 'live'), fF = fig('Failed', 'danger'), fU = fig('Unsigned', 'warm'), fW = fig('Waiting');
@@ -369,7 +371,7 @@ function logsView(ctx, car, { key: wantKey = null } = {}, signal) {
   function paintTotals() {
     if (!totals) return;
     const t = totals;
-    headLine.textContent = `${n0(t.count)} ${t.count === 1 ? 'log' : 'logs'}, ${format(t.bytes, 'bytes')} in all. Kept exactly as recorded: a log is checked (its signature, hash and chain) and never changed; a download is the file as the CAN Bridge sent it.`;
+    headCount.textContent = `${n0(t.count)} ${t.count === 1 ? 'log' : 'logs'}, ${format(t.bytes, 'bytes')} in all. `;
     fV.v.textContent = n0(t.verified); fV.s.textContent = `${n0(t.used)} used in the history`;
     fF.v.textContent = n0(t.failed + (t.could_not_sign || 0)); fF.s.textContent = t.could_not_sign ? `${n0(t.could_not_sign)} could not be signed` : 'their data is not used';
     fU.v.textContent = n0(t.unsigned); fU.s.textContent = 'without a signature';
@@ -468,7 +470,8 @@ function logsView(ctx, car, { key: wantKey = null } = {}, signal) {
   const win = windowTool(ctx, car, () => keys, () => keySel.value || keys[0] || null);
   const el = h('div', { class: 'cd-body' },
     panel({ title: 'Received logs', icon: 'logs', cls: 'cd-counts', side: h('span', { class: 'cd-pager' }, shown, newer, older) }, headLine, figs),
-    errLine, table.el, win.el);
+    // the window tool above the list: the list's height is known only once its rows are read
+    errLine, win.el, table.el);
   return { el, ready: Promise.all([named, table.ready]).then(() => win.paint()) };
 }
 
