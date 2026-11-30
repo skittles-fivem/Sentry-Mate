@@ -9,9 +9,7 @@ from __future__ import annotations
 
 import bisect
 import datetime as dt
-import re
 import secrets
-from pathlib import Path
 
 from ..conventions import bad_cursor, decode_cursor, encode_cursor, nk, page
 from ..errors import bad_input, invalid, not_found
@@ -302,56 +300,6 @@ VEHICLE_FACTS = ("maker", "built_in", "model", "model_year", "plant", "platform"
                  "region", "supercharging_access")
 
 
-# the server's table of common factory wheels (crates/model/data/vehicle/wheel_designs.csv), read as it is
-WHEEL_DESIGNS_CSV = Path(__file__).resolve().parents[4] / "crates" / "model" / "data" / "vehicle" / "wheel_designs.csv"
-
-
-def _wheel_designs():
-    try:
-        lines = [x for x in WHEEL_DESIGNS_CSV.read_text(encoding="utf-8").splitlines()
-                 if x.strip() and not x.lstrip().startswith("#")]
-    except OSError:
-        return []
-    head = lines[0].split(",")
-    out = []
-    for x in lines[1:]:
-        r = dict(zip(head, (f.strip() for f in x.split(","))))
-        out.append({"models": [m for m in r["model"].split("|") if m], "from": int(r["year_from"]),
-                    "to": int(r["year_to"]) if r["year_to"] else None, "name": r["name"], "wheel_in": int(r["wheel_in"]),
-                    "performance": {"true": True, "false": False}.get(r["performance"]),
-                    "aliases": [a.strip() for a in r["aliases"].split("|") if a.strip()], "guess": r["confidence"] == "low"})
-    return out
-
-
-WHEEL_DESIGNS = _wheel_designs()
-
-
-def wheel_key(s):
-    """Letters and digits only, lower case (the server's wheel_key)."""
-    return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
-
-
-def wheel_choices(model, year, detected):
-    """The server's `wheel_choices`: the table's wheels of the model and year, smallest first; the one the car names
-    (`detected`, its name) marked, or listed itself when the table does not know it."""
-    letter = (model or "").replace("Model ", "") if (model or "").startswith("Model ") else None
-    rows = [r for r in WHEEL_DESIGNS if letter in r["models"] and (year is None or r["from"] <= year <= (r["to"] or 9999))]
-    k = wheel_key(detected)
-
-    def names(r):
-        return [a for a in [f"{r['name']}{r['wheel_in']}", *r["aliases"]] if wheel_key(a)]
-
-    found = next((r for r in rows if detected and any(k.startswith(wheel_key(a)) for a in names(r))), None)
-    out = [{"name": f"{r['name']} {r['wheel_in']}", "wheel_in": r["wheel_in"], "year_from": r["from"], "year_to": r["to"],
-            "performance": r["performance"], "guess": r["guess"], "detected": r is found} for r in rows]
-    size = re.search(r"(1[4-9]|2[0-4])", str(detected or ""))
-    if detected and found is None and size:
-        out.append({"name": str(detected).strip(), "wheel_in": int(size.group(1)), "year_from": None, "year_to": None,
-                    "performance": None, "guess": False, "detected": True})
-    out.sort(key=lambda c: (c["wheel_in"], not c["detected"]))
-    return out
-
-
 def _fact(value=None, source=None, confidence=None, note=None):
     if value is None:
         return {"value": None, "source": None, "confidence": None}
@@ -463,25 +411,10 @@ def vehicle_info(meta, battery_setting="auto"):
     if build.get("full_range_new_km") and (plant is None or plant[1] == "US") and v["epa_range_km"]["source"] != "owner":
         v["epa_range_km"] = _fact(build["full_range_new_km"], "vin", "medium", note="EPA rating, US test cycle")
     v["battery_type"] = _fact("electric (no battery detail)", "vin") if vp[6:7] == "E" else _fact()
-    # the wheels to pick from; the owner's wheel, when it is one of them by its whole name, sets the size
-    wc = cfg.get("wheel") or {}
-    detected = wc.get("value") if wc.get("source") not in (None, "owner") else None
-    choices = wheel_choices(v["model"]["value"], v["model_year"]["value"], detected)
-    from_wheel = False
-    if v["wheel"]["source"] == "owner":
-        picked = next((c for c in choices if wheel_key(c["name"]) == wheel_key(v["wheel"]["value"])), None)
-        if picked:
-            v["wheel_in"] = _fact(picked["wheel_in"], "owner", note="the size of the wheel picked")
-            from_wheel = True
-    if v["wheel_in"]["value"] is None and detected and v["wheel"]["source"] != "owner":
-        c = next((c for c in choices if c["detected"]), None)
-        if c:
-            v["wheel_in"] = _fact(c["wheel_in"], wc["source"])
     yk = None if v["model_year"]["value"] is None else (
         "build_year" if build_year and v["model_year"]["source"] == "vin" else "model_year")
     return dict(v, vin_prefix=vp or None, year_kind=yk,
-                trim_candidates=[], epa_name=None, epa_id=None, wheel_options_in=[], wheel_choices=choices,
-                wheel_in_from_wheel=from_wheel, disagreements=[],
+                trim_candidates=[], epa_name=None, epa_id=None, wheel_options_in=[], disagreements=[],
                 unknown_codes=[], notes=[])
 
 

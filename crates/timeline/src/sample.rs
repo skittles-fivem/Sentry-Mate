@@ -38,11 +38,6 @@ const AC_CURRENT_A: f64 = 0.5;
 /// The pack's full energy and its buffer are held this long (ms): they change over weeks, and 0x352 sends them on
 /// pages of their own, so one may be a while behind the other.
 const PACK_HOLD_MS: u64 = 120_000;
-/// The screen's % is not used while it is more than this many points off the % the pack's energy (or the rated range)
-/// gives, and is used again once it is within [`SOC_AGREE`]. The screen rounds to a whole %, and Tesla's own figure
-/// is close to the energy formula, so a point or so is normal.
-const SOC_DISAGREE: f64 = 2.0;
-const SOC_AGREE: f64 = 1.0;
 /// A range this short (km) is too little to scale a % from.
 const MIN_RANGE_KM: f64 = 10.0;
 
@@ -57,12 +52,11 @@ pub(crate) fn soc_from_energy(remaining: Option<f64>, full: Option<f64>, buffer:
     Some(((rem - buf) / usable * 100.0).clamp(0.0, 100.0))
 }
 
-/// How the screen's % has held up against the pack's energy so far in the log.
+/// What the battery % has been so far in the log.
 #[derive(Debug, Clone, Copy, Default)]
 struct SocCheck {
-    /// The screen's % is off the pack's energy: the worked-out one is used until they agree again.
-    distrust: bool,
-    /// A checked % and the rated range (km) at that second: the range scales it while the energy is missing.
+    /// The % shown and the rated range (km) at that second: the range scales it while neither the screen's % nor the
+    /// energy is there.
     anchor: Option<(f64, f64)>,
 }
 
@@ -357,6 +351,7 @@ impl SampleBuilder {
         let num = |f: Field| self.best(f, end_us).map(|(v, _)| v);
         let flag = |f: Field| num(f).map(|v| v >= 0.5);
         let config = |f: Field| self.best_cand(f, end_us).map(|(v, _, i)| self.table.cands[i].label(v));
+        let code = |f: Field| num(f).filter(|v| (0.0..=255.0).contains(v) && v.fract() == 0.0).map(|v| v as u8);
         let word = |f: Field, words: &[&str]| num(f).and_then(|c| words.get(c as usize)).map(|w| w.to_string());
 
         let hvac = num(Field::Hvac);
@@ -415,6 +410,20 @@ impl SampleBuilder {
             energy_at_destination_kwh: num(Field::EnergyAtDest),
             navigating: flag(Field::Navigating),
             update_installing: flag(Field::Ota),
+            // (0x352 comes in pages: held as the energy checks are)
+            full_pack_kwh: self.series("BMS_nominalFullPackEnergy", end_us, PACK_HOLD_MS),
+            buffer_kwh: self.series("BMS_energyBuffer", end_us, PACK_HOLD_MS),
+            energy_to_charge_kwh: self.series("BMS_energyToChargeComplete", end_us, PACK_HOLD_MS),
+            bms_state: code(Field::BmsState),
+            bms_hv_state: code(Field::BmsHvState),
+            bms_charge_status: code(Field::ChargeStatus),
+            keep_warm: flag(Field::KeepWarm),
+            battery_heating_active: flag(Field::HeatingActive),
+            waste_heat_type: code(Field::WasteHeat),
+            ptc_kw: match (num(Field::PtcLeft), num(Field::PtcRight), num(Field::PtcVolts)) {
+                (Some(l), Some(r), Some(v)) => Some((l + r) * v / 1000.0),
+                _ => None,
+            },
         }
     }
 
@@ -451,10 +460,10 @@ impl SampleBuilder {
         self.fresh(i, end_us, hold_ms.saturating_mul(1000))
     }
 
-    /// The battery %, and what it rests on. The screen's figure while it follows the pack's energy (within
-    /// [`SOC_DISAGREE`] points of it); else the % the energy gives. Where the energy is not there, the rated range
-    /// scales the last checked % of the log, and the screen's figure is used while it follows that. A car whose set
-    /// has no energy signals (the legacy S/X) keeps the screen's figure as it is.
+    /// The battery %, and what it rests on: the screen's figure (SOCUI292, SOCUI302 on a legacy S/X) while it is
+    /// fresh, as the car's own screen shows it; else the % the pack's energy gives; else, where the energy is not
+    /// there either, the rated range scales the last % shown. (A Tesla API input's `battery_level` takes the place
+    /// of the last two where the Now is put together; see the engine's `overlay`.)
     fn soc(&mut self, end_us: u64, range_km: Option<f64>) -> (Option<f64>, Option<SocBasis>) {
         let hold = self.params.hold_ms;
         let ui = self.best(Field::Soc, end_us).map(|(v, _)| v);
@@ -466,37 +475,15 @@ impl SampleBuilder {
         );
         let range = range_km.filter(|r| *r >= MIN_RANGE_KM);
         let check = &mut self.soc_check;
-        let judge = |check: &mut SocCheck, ui: f64, other: f64| {
-            let off = (ui - other).abs();
-            if off > SOC_DISAGREE {
-                check.distrust = true;
-            } else if off <= SOC_AGREE {
-                check.distrust = false;
-            }
-        };
         let (soc, basis) = match (ui, energy) {
-            (Some(u), Some(e)) => {
-                judge(check, u, e);
-                if check.distrust { (e, SocBasis::BmsEnergy) } else { (u, SocBasis::Screen) }
-            }
+            (Some(u), _) => (u, SocBasis::Screen),
             (None, Some(e)) => (e, SocBasis::BmsEnergy),
-            (ui, None) => {
-                let by_range = check.anchor.zip(range).map(|((s0, r0), r)| (s0 * r / r0).clamp(0.0, 100.0));
-                match (ui, by_range) {
-                    (Some(u), Some(r)) => {
-                        judge(check, u, r);
-                        if check.distrust { (r, SocBasis::RatedRange) } else { (u, SocBasis::Screen) }
-                    }
-                    (Some(u), None) => return (Some(u), Some(SocBasis::Screen)),
-                    (None, Some(r)) => return (Some(r), Some(SocBasis::RatedRange)),
-                    (None, None) => return (None, None),
-                }
-            }
+            (None, None) => match check.anchor.zip(range) {
+                Some(((s0, r0), r)) => return (Some((s0 * r / r0).clamp(0.0, 100.0)), Some(SocBasis::RatedRange)),
+                None => return (None, None),
+            },
         };
-        // a % checked against the energy is where the range scales from while the energy is missing
-        if energy.is_some()
-            && let Some(r) = range
-        {
+        if let Some(r) = range {
             check.anchor = Some((soc, r));
         }
         (Some(soc), Some(basis))
@@ -595,8 +582,8 @@ mod tests {
     #[test]
     fn values_are_held_a_while_then_dropped_and_not_available_clears_them() {
         let mut b = SampleBuilder::new(dbc::Profile::Tesla3Y, SampleParams::default());
-        b.value(at(0.5), "UI_SOC", 50.0);
-        b.value(at(1.5), "UI_SOC", 71.0);
+        b.value(at(0.5), "SOCUI292", 50.0);
+        b.value(at(1.5), "SOCUI292", 71.0);
         b.value(at(1.5), "DI_gear", 1.0);
         for s in 2..10 {
             b.value(at(s as f64 + 0.5), "DI_vehicleSpeed", 0.0);
@@ -755,10 +742,10 @@ mod tests {
             dbc::Profile::Tesla3Y,
             SampleParams { hold_ms: u64::MAX, gps_hold_ms: u64::MAX, config_hold_ms: u64::MAX },
         );
-        b.value(5_000_000, "UI_SOC", 50.0);
-        b.value(u64::MAX, "UI_SOC", 60.0);
+        b.value(5_000_000, "SOCUI292", 50.0);
+        b.value(u64::MAX, "SOCUI292", 60.0);
         b.value(u64::MAX - 1, "GPSAccuracy04F", 3.0);
-        b.value(7_000_000, "UI_SOC", 70.0);
+        b.value(7_000_000, "SOCUI292", 70.0);
         let (s, _) = b.finish();
         assert_eq!(s.len(), 2);
         assert_eq!(s[0].soc, Some(60.0));
@@ -773,6 +760,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_values_the_battery_health_test_is_told_by_are_kept_in_the_sample() {
+        let mut b = SampleBuilder::new(dbc::Profile::Tesla3Y, SampleParams::default());
+        b.value(at(0.1), "DI_gear", 1.0); // (the first second is cut)
+        b.value(at(1.1), "BMS_nominalFullPackEnergy", 78.2);
+        b.value(at(1.1), "BMS_state", 8.0);
+        b.value(at(1.1), "BMS_hvState", 6.0);
+        b.value(at(1.1), "BMS_uiChargeStatus", 4.0);
+        b.value(at(1.1), "BMS_keepWarmRequest", 1.0);
+        b.value(at(1.1), "PTC_leftCurrentHV", 6.0);
+        b.value(at(1.1), "PTC_rightCurrentHV", 4.0);
+        b.value(at(1.1), "PTC_voltageHV", 400.0);
+        b.value(at(2.1), "BMS_state", 9.0); // BMS_SNA: not available
+        let (s, _) = b.finish();
+        let x = &s[0].extra;
+        assert_eq!(x.full_pack_kwh, Some(78.2));
+        assert_eq!((x.bms_state, x.bms_hv_state, x.bms_charge_status), (Some(8), Some(6), Some(4)));
+        assert_eq!(x.charge_status.as_deref(), Some("complete"));
+        assert_eq!(x.keep_warm, Some(true));
+        assert_eq!(x.ptc_kw, Some(4.0));
+        assert_eq!(s.get(1).and_then(|y| y.extra.bms_state), None, "SNA clears it");
+    }
+
     fn socs(s: &[Sample]) -> Vec<(Option<f64>, Option<SocBasis>)> {
         s.iter().map(|x| (x.soc.map(|v| (v * 10.0).round() / 10.0), x.soc_basis)).collect()
     }
@@ -780,123 +790,95 @@ mod tests {
     #[test]
     fn the_battery_percent_from_the_pack_energy() {
         assert_eq!(soc_from_energy(Some(56.25), Some(78.0), Some(3.0)), Some(71.0));
-        assert_eq!(soc_from_energy(Some(2.0), Some(78.0), Some(3.0)), Some(0.0), "inside the buffer: 0 %");
+        assert_eq!(
+            soc_from_energy(Some(2.0), Some(78.0), Some(3.0)),
+            Some(0.0),
+            "inside the buffer: 0 %, only ever the last fallback (the screen's % and an API's `battery_level` come first)"
+        );
         assert_eq!(soc_from_energy(Some(56.25), Some(78.0), None), None, "no buffer: not worked out");
         assert_eq!(soc_from_energy(Some(90.0), Some(78.0), Some(3.0)), None, "more left than the pack holds");
         assert_eq!(soc_from_energy(Some(5.0), Some(12.0), Some(3.0)), None, "too small a pack to be one");
     }
 
     #[test]
-    fn the_screen_percent_is_kept_while_it_follows_the_pack_energy() {
+    fn the_screen_percent_is_shown_even_where_the_computed_one_is_inside_the_buffer() {
+        // the pack's energy is inside the buffer (computed 0 %), the screen's % (SOCUI292) reads 4.7
         let mut b = SampleBuilder::new(dbc::Profile::Tesla3Y, SampleParams::default());
-        for (k, (ui, pct)) in [(71.0, 71.0), (71.0, 71.0), (71.0, 71.4), (72.0, 71.6), (72.0, 72.3)].iter().enumerate()
-        {
-            b.value(at(k as f64 + 0.5), "UI_SOC", *ui);
-            pack(&mut b, k as f64 + 0.6, *pct, true);
+        for k in 0..3 {
+            let t = k as f64 + 0.5;
+            b.value(at(t), "SOCUI292", 4.7);
+            b.value(at(t), "SOCave292", 1.0);
+            b.value(at(t), "BMS_nominalEnergyRemaining", 2.0);
+            b.value(at(t), "BMS_nominalFullPackEnergy", 78.0);
+            b.value(at(t), "BMS_energyBuffer", 3.0);
         }
         let (s, _) = b.finish();
-        assert_eq!(
-            socs(&s),
-            vec![(Some(71.0), Some(SocBasis::Screen)); 2]
-                .into_iter()
-                .chain([(Some(72.0), Some(SocBasis::Screen)); 2])
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(socs(&s)[0], (Some(4.7), Some(SocBasis::Screen)));
+        assert_eq!(s[0].soc_bms, Some(1.0), "the BMS's own figure is kept as it is");
     }
 
     #[test]
-    fn a_screen_percent_stuck_while_a_charge_adds_energy_gives_way_to_the_pack_energy() {
-        // UI_SOC stays at 71 % while the pack takes energy and the rated range rises (as a Model Y's logs showed)
+    fn the_screen_percent_wins_over_the_pack_energy_and_the_stuck_ui_soc_is_not_read() {
+        // 0x33A's UI_SOC stays at 71 % while the pack takes energy (a Model Y's logs): not used; SOCUI292 rises
         let mut b = SampleBuilder::new(dbc::Profile::Tesla3Y, SampleParams::default());
-        for k in 0..8 {
+        for k in 0..4 {
             let t = k as f64 + 0.5;
             b.value(at(t), "UI_SOC", 71.0);
-            b.value(at(t), "BMS_uiChargeStatus", 3.0); // BMS_CHARGING
-            pack(&mut b, t, 71.0 + 0.5 * k as f64, true);
-            b.value(at(t), "UI_Range", 228.0 + 1.6 * k as f64);
+            b.value(at(t), "SOCUI292", 71.0 + 2.0 * k as f64);
+            pack(&mut b, t, 70.0, true);
         }
         let (s, _) = b.finish();
-        assert!(s.iter().all(|x| x.charging == Some(true)));
-        let got = socs(&s);
-        // the first seconds agree within 2 points: the screen's figure
-        assert_eq!(&got[..4], &[(Some(71.0), Some(SocBasis::Screen)); 4]);
-        // 73.5 % from the energy is 2.5 points off: the energy's figure from then on
-        assert_eq!(
-            &got[4..],
-            &[
-                (Some(73.5), Some(SocBasis::BmsEnergy)),
-                (Some(74.0), Some(SocBasis::BmsEnergy)),
-                (Some(74.5), Some(SocBasis::BmsEnergy))
-            ]
-        );
-        // a charge over those seconds shows the % rising, not 71 % to 71 %
-        assert!(s.last().unwrap().soc.unwrap() > s[0].soc.unwrap() + 3.0);
+        let got: Vec<_> = socs(&s).into_iter().map(|(v, b)| (v.unwrap(), b.unwrap())).collect();
+        assert_eq!(got, vec![(73.0, SocBasis::Screen), (75.0, SocBasis::Screen), (77.0, SocBasis::Screen)]);
     }
 
     #[test]
-    fn a_screen_percent_off_the_energy_while_parked_is_replaced_and_comes_back_once_they_agree() {
+    fn without_the_screen_percent_the_pack_energy_gives_it_and_a_stuck_ui_soc_does_not() {
         let mut b = SampleBuilder::new(dbc::Profile::Tesla3Y, SampleParams::default());
-        let seq = [(71.0, 77.0), (71.0, 77.0), (75.0, 76.6), (77.0, 77.0)];
-        for (k, (ui, pct)) in seq.iter().enumerate() {
+        for k in 0..3 {
             let t = k as f64 + 0.5;
-            b.value(at(t), "UI_SOC", *ui);
-            pack(&mut b, t, *pct, true);
+            b.value(at(t), "UI_SOC", 71.0);
+            pack(&mut b, t, 50.0, true);
         }
-        b.value(at(4.5), "UI_SOC", 77.0);
         let (s, _) = b.finish();
-        assert_eq!(
-            socs(&s),
-            vec![
-                (Some(77.0), Some(SocBasis::BmsEnergy)),
-                (Some(76.6), Some(SocBasis::BmsEnergy)), // 1.6 off: not yet within a point of agreeing again
-                (Some(77.0), Some(SocBasis::Screen)),
-                (Some(77.0), Some(SocBasis::Screen)), // the energy is still held from 3.5 s
-            ]
-        );
+        assert!(socs(&s).iter().all(|x| *x == (Some(50.0), Some(SocBasis::BmsEnergy))), "{:?}", socs(&s));
     }
 
     #[test]
-    fn without_the_energy_the_rated_range_checks_the_screen_percent() {
-        let mut b = SampleBuilder::new(dbc::Profile::Tesla3Y, SampleParams::default());
-        // one second with the energy: 72 % at 230 mi checked
-        b.value(at(0.5), "UI_SOC", 72.0);
+    fn without_the_screen_percent_or_the_energy_the_rated_range_scales_the_last_percent_shown() {
+        let mut b = SampleBuilder::new(
+            dbc::Profile::Tesla3Y,
+            SampleParams { hold_ms: 2_000, gps_hold_ms: 2_000, ..SampleParams::default() },
+        );
+        b.value(at(0.5), "SOCUI292", 72.0);
         b.value(at(0.5), "UI_Range", 230.0);
-        pack(&mut b, 0.5, 72.0, true);
-        b.value(at(1.5), "UI_SOC", 72.0);
+        b.value(at(1.5), "SOCUI292", 72.0);
         b.value(at(1.5), "UI_Range", 230.0);
-        pack(&mut b, 1.5, 72.0, true);
-        // then 0x352 stops: the range rises while the screen stays at 72 %
-        for k in 2..14 {
-            let t = k as f64 * 5.0 + 0.5;
-            b.value(at(t), "UI_SOC", 72.0);
-            b.value(at(t), "UI_Range", 230.0 + 2.0 * (k - 1) as f64);
+        // the screen's % stops; the range goes on
+        for k in 2..8 {
+            b.value(at(k as f64 + 0.5), "UI_Range", 230.0 + 23.0 * (k - 1) as f64 / 6.0);
         }
         let (s, _) = b.finish();
         let got = socs(&s);
         assert_eq!(got[0], (Some(72.0), Some(SocBasis::Screen)));
-        // within two points of 72 × range / 230: the screen's
-        let t = |k: u64| s.iter().position(|x| x.t_ms == (T0 / 1000) + k * 5000).unwrap();
-        assert_eq!(got[t(2)], (Some(72.0), Some(SocBasis::Screen)));
-        // 72 × 254 / 230 = 79.5: more than two points off
-        let late = &s[t(13)];
-        assert_eq!(late.soc_basis, Some(SocBasis::RatedRange));
-        assert!((late.soc.unwrap() - 72.0 * 254.0 / 230.0).abs() < 1e-6, "{late:?}");
+        let late = got.last().unwrap();
+        assert_eq!(late.1, Some(SocBasis::RatedRange));
+        assert!(late.0.unwrap() > 72.0);
     }
 
     #[test]
-    fn with_neither_the_screen_percent_stands_and_the_legacy_set_is_unchanged() {
+    fn with_nothing_to_go_on_there_is_no_percent_and_the_legacy_set_is_unchanged() {
         let mut b = SampleBuilder::new(dbc::Profile::Tesla3Y, SampleParams::default());
-        b.value(at(0.5), "UI_SOC", 64.0);
-        b.value(at(1.5), "UI_SOC", 64.0);
+        b.value(at(0.5), "SOCUI292", 64.0);
+        b.value(at(1.5), "SOCUI292", 64.0);
         b.value(at(1.5), "UI_Range", 200.0);
         let (s, _) = b.finish();
-        assert_eq!(socs(&s), vec![(Some(64.0), Some(SocBasis::Screen))], "no energy, no checked range: the screen's");
-        // the energy alone (UI_SOC late): the energy's figure
+        assert_eq!(socs(&s), vec![(Some(64.0), Some(SocBasis::Screen))]);
         let mut b = SampleBuilder::new(
             dbc::Profile::Tesla3Y,
             SampleParams { hold_ms: 500, gps_hold_ms: 500, ..SampleParams::default() },
         );
-        b.value(at(0.2), "UI_SOC", 64.0);
+        b.value(at(0.2), "SOCUI292", 64.0);
         pack(&mut b, 1.8, 50.0, true);
         b.value(at(2.2), "DI_gear", 1.0);
         let (s, _) = b.finish();

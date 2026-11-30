@@ -20,7 +20,6 @@ pub(crate) const FILES: &[(&str, &str)] = &[
     ("packs.csv", include_str!("../../data/vehicle/packs.csv")),
     ("pack_codes.csv", include_str!("../../data/vehicle/pack_codes.csv")),
     ("wheels.csv", include_str!("../../data/vehicle/wheels.csv")),
-    ("wheel_designs.csv", include_str!("../../data/vehicle/wheel_designs.csv")),
     ("can_values.csv", include_str!("../../data/vehicle/can_values.csv")),
     ("trim_can.csv", include_str!("../../data/vehicle/trim_can.csv")),
     ("tyre_pressure.csv", include_str!("../../data/vehicle/tyre_pressure.csv")),
@@ -187,21 +186,6 @@ pub struct WheelRow {
     pub src: Src,
 }
 
-/// A common factory wheel of a model and its years (`wheel_designs.csv`): what the Wheels picker offers.
-#[derive(Debug, Clone)]
-pub struct WheelDesignRow {
-    pub models: Vec<char>,
-    pub years: Years,
-    /// The wheel's usual name without its size (`Induction`).
-    pub name: &'static str,
-    pub wheel_in: u8,
-    /// Performance trims only (true), never on them (false), or any trim (`None`).
-    pub performance: Option<bool>,
-    /// Other names it goes by on CAN or in the Tesla API, with their size (`Stiletto 19`).
-    pub aliases: Vec<&'static str>,
-    pub src: Src,
-}
-
 #[derive(Debug, Clone)]
 pub struct CanValueRow {
     pub signal: &'static str,
@@ -252,7 +236,6 @@ pub struct Tables {
     pub packs: Vec<PackRow>,
     pub pack_codes: Vec<PackCodeRow>,
     pub wheels: Vec<WheelRow>,
-    pub wheel_designs: Vec<WheelDesignRow>,
     pub can_values: Vec<CanValueRow>,
     pub trim_can: Vec<TrimRule>,
     pub tyre_pressure: Vec<TyrePressureRow>,
@@ -366,8 +349,7 @@ impl Row<'_> {
 
 /// Every row of one file, checked: a header, the same number of fields on every line, no quotes.
 fn rows<T>(name: &'static str, text: &'static str, mut f: impl FnMut(&Row<'_>) -> R<T>) -> R<Vec<T>> {
-    // blank lines and `#` comments are skipped
-    let mut lines = text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with('#'));
+    let mut lines = text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty());
     let Some((_, head)) = lines.next() else { return Err(format!("{name}: empty")) };
     let header: Vec<&'static str> = head.split(',').collect();
     let mut out = Vec::new();
@@ -557,22 +539,6 @@ pub fn load() -> R<Tables> {
             src: r.src()?,
         })
     })?;
-    let (n, s) = t("wheel_designs.csv")?;
-    let wheel_designs = rows(n, s, |r| {
-        let wheel_in: u8 = r.num("wheel_in")?;
-        if !(14..=24).contains(&wheel_in) {
-            return Err(r.bad("wheel_in", "not 14 to 24"));
-        }
-        Ok(WheelDesignRow {
-            models: r.chars("model")?,
-            years: r.years()?,
-            name: r.text("name")?,
-            wheel_in,
-            performance: r.opt_bool("performance")?,
-            aliases: r.get("aliases")?.split('|').map(str::trim).filter(|a| !a.is_empty()).collect(),
-            src: r.src()?,
-        })
-    })?;
     let (n, s) = t("can_values.csv")?;
     let can_values = rows(n, s, |r| {
         Ok(CanValueRow {
@@ -630,7 +596,6 @@ pub fn load() -> R<Tables> {
         packs,
         pack_codes,
         wheels,
-        wheel_designs,
         can_values,
         trim_can,
         tyre_pressure,

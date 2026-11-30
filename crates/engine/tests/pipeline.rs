@@ -136,7 +136,8 @@ fn minute_of(key: &str, i: u64, what: Minute, lon0: f64, vin: Option<&[u8; 17]>)
         if k % 10 == 0 {
             log += &frame(t + 4, &[("UI_odometer", odo)]);
             let soc = if charging { 70.0 + secs / 600.0 } else { 70.0 };
-            log += &frame(t + 5, &[("UI_SOC", soc.round()), ("UI_Range", 200.0)]);
+            log += &frame(t + 5, &[("SOCUI292", soc.round())]);
+            log += &frame(t + 5, &[("UI_Range", 200.0)]);
             // a degree of longitude is about 110 km here; 36 km/h is 0.01 km a second
             let lon = lon0 + driven_s * 0.01 / 110.0;
             log += &frame(t + 6, &[("GPSLatitude04F", LAT), ("GPSLongitude04F", lon), ("GPSAccuracy04F", 5.0)]);
@@ -1339,7 +1340,8 @@ fn two_version_changes_in_one_update_give_one_rebuild() {
                 "docs/rebuilds.md#rules-2",
                 "docs/rebuilds.md#rules-3",
                 "docs/rebuilds.md#rules-4",
-                "docs/rebuilds.md#rules-5"
+                "docs/rebuilds.md#rules-5",
+                "docs/rebuilds.md#rules-6"
             ],
             "{:#?}",
             planned.causes

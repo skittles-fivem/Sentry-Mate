@@ -271,15 +271,7 @@ async fn a_broker_in_trouble_is_told_once_and_its_end_too() {
     let since = p.since_ms;
     // the backoff starts at 200 ms: several more tries in this time
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    // (counted as changes: the save tells the status once too, and when the first refusal comes before that, the
-    // save's status carries the same trouble; told again while it lasts it would show as a second run)
-    let told = sink.told();
-    let runs = told
-        .iter()
-        .enumerate()
-        .filter(|(i, t)| *t == &[Trouble::ConnectionRefused] && (*i == 0 || &told[i - 1] != *t))
-        .count();
-    assert_eq!(runs, 1, "{told:?}");
+    assert_eq!(sink.told().iter().filter(|t| t == &&[Trouble::ConnectionRefused]).count(), 1, "{:?}", sink.told());
     assert_eq!(svc.status().mqtt_problem().unwrap().since_ms, since, "since the first failure");
     assert_eq!(Trouble::ConnectionRefused.target(), tmlocal::Target::Mqtt);
 

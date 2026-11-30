@@ -15,7 +15,7 @@ fn every_table_parses_and_every_row_names_its_source() {
     assert!(t.epa.len() > 150 && !t.packs.is_empty() && !t.pack_codes.is_empty() && !t.wheels.is_empty());
     assert!(!t.can_values.is_empty() && !t.trim_can.is_empty() && !t.tyre_pressure.is_empty());
     for (name, text) in tables::FILES {
-        let mut lines = text.lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'));
+        let mut lines = text.lines().filter(|l| !l.trim().is_empty());
         let head = lines.next().unwrap();
         assert!(head.ends_with("source,confidence"), "{name}: every row has a source and a confidence");
         for l in lines {
@@ -772,71 +772,4 @@ fn a_placard_for_a_wheel_size_from_the_factory_tyre_is_a_guess() {
     let v = vehicle_info(&VehicleInputs { vin: Some("7SAYGDEE1PF".into()), can, ..VehicleInputs::default() });
     let p = placard_pressure(&v).unwrap();
     assert_eq!((p.wheel_in, p.wheel_from, p.wheel_guess), (21, Some(FactSource::Can), true));
-}
-
-#[test]
-fn the_wheels_picker_and_a_size_that_follows_the_wheel() {
-    let can = || CanBuild {
-        chassis_type: Some(3),
-        performance_package: Some(1),
-        wheel_type: Some(16),
-        ..CanBuild::default()
-    };
-    let with = |owner: &[(&str, OwnerValue)]| {
-        vehicle_info(&VehicleInputs {
-            vin: Some("7SAYGDEE1PF".into()),
-            can: can(),
-            owner: owner.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
-            ..VehicleInputs::default()
-        })
-    };
-    // a 2023 Model Y: the 2020-2024 wheels only, smallest first; the car's own (CAN) is the table's Uberturbine 21
-    let v = with(&[]);
-    let names: Vec<(&str, u8, bool)> =
-        v.wheel_choices.iter().map(|c| (c.name.as_str(), c.wheel_in, c.detected)).collect();
-    assert_eq!(names, vec![("Gemini 19", 19, false), ("Induction 20", 20, false), ("Uberturbine 21", 21, true)]);
-    assert_eq!(v.wheel_choices[2].performance, Some(true));
-    assert!(!v.wheel_in_from_wheel);
-    assert_eq!(placard_pressure(&v).map(|p| p.wheel_in), Some(21));
-
-    // the owner picks Induction 20 (the picker saves the size too): the size follows the wheel, so does the placard
-    let v = with(&[("wheel", OwnerValue::Text("Induction 20".into())), ("wheel_in", OwnerValue::Number(20.0))]);
-    assert_eq!((v.wheel.value.as_deref(), v.wheel.source), (Some("Induction 20"), Some(FactSource::Owner)));
-    assert_eq!((v.wheel_in.value, v.wheel_in.source), (Some(20), Some(FactSource::Owner)));
-    assert!(v.wheel_in_from_wheel);
-    let p = placard_pressure(&v).unwrap();
-    assert_eq!((p.wheel_in, p.wheel_guess), (20, false));
-    // a size left over from before (or typed beside it through the API) is not read: the wheel's own size wins
-    let v = with(&[("wheel", OwnerValue::Text("induction 20".into())), ("wheel_in", OwnerValue::Number(18.0))]);
-    assert_eq!((v.wheel_in.value, v.wheel_in_from_wheel), (Some(20), true));
-
-    // a wheel typed under another name ("Other" in the picker, or a free-text wheel saved before) keeps its size
-    let v = with(&[("wheel", OwnerValue::Text("Aftermarket 22".into())), ("wheel_in", OwnerValue::Number(22.0))]);
-    assert_eq!(
-        (v.wheel.value.as_deref(), v.wheel_in.value, v.wheel_in_from_wheel),
-        (Some("Aftermarket 22"), Some(22), false)
-    );
-    let v = with(&[("wheel", OwnerValue::Text("19 in Gemini".into()))]);
-    assert_eq!((v.wheel_in.value, v.wheel_in.source, v.wheel_in_from_wheel), (Some(21), Some(FactSource::Can), false));
-
-    // a 2025 Model Y lists the newer wheels; a 2021 Model 3 its own; a wheel the table does not know, named by the car,
-    // is listed as the car's
-    let v = vin_only("7SAYGDEE0SF");
-    let names: Vec<&str> = v.wheel_choices.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(names, vec!["Crossflow 19", "Helix 20", "Arachnid 21"]);
-    assert!(v.wheel_choices[2].guess, "the 2025 Performance wheel's name is a guess");
-    let api = TextBuild { wheel_type: Some("Pinwheel18".into()), ..TextBuild::default() };
-    let v =
-        vehicle_info(&VehicleInputs { vin: Some("5YJ3E1EA1MF".into()), tesla_api: api, ..VehicleInputs::default() });
-    let names: Vec<(&str, bool)> = v.wheel_choices.iter().map(|c| (c.name.as_str(), c.detected)).collect();
-    assert_eq!(names, vec![("Aero 18", true), ("Sport 19", false), ("Zero-G 20", false)]);
-    let v = vehicle_info(&VehicleInputs {
-        vin: Some("7SAYGDEE1PF".into()),
-        can: CanBuild { wheel_type: Some(20), ..CanBuild::default() },
-        ..VehicleInputs::default()
-    });
-    let last = v.wheel_choices.iter().find(|c| c.detected).unwrap();
-    assert_eq!((last.name.as_str(), last.wheel_in, last.year_from), ("Apollo 19 Silver Cap Kit", 19, None));
-    // no model: nothing to list
-    assert!(vehicle_info(&VehicleInputs::default()).wheel_choices.is_empty());
 }

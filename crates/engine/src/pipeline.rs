@@ -1127,6 +1127,10 @@ impl Engine {
         let t = timeline::build(&input, p);
         part(3, &mut mark);
         self.write_timeline(car, meta, from, to, t)?;
+        // (the battery health tests: a failing one never stops the timeline)
+        if let Err(e) = self.health_tests_after(car, meta, from, to, &fused.samples) {
+            tracing::warn!(car, error = %e, "the battery health tests of a window could not be worked out");
+        }
         self.inner.counters.windows.fetch_add(1, Ordering::Relaxed);
         let took = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.inner.counters.rebuild_ms.fetch_add(took, Ordering::Relaxed);
@@ -1766,6 +1770,7 @@ const CHARGE_FIELDS: &[&str] = &[
     "charge_kind",
     "charge_power_kw",
     "extra.time_to_full_min",
+    "extra.energy_to_charge_kwh",
     "extra.charger_phases",
     "extra.charge_current_limit_a",
     "extra.charge_limit_source",
@@ -1776,6 +1781,7 @@ fn clear(s: &mut Sample, field: &str) {
         "charge_kind" => s.charge_kind = None,
         "charge_power_kw" => s.charge_power_kw = None,
         "extra.time_to_full_min" => s.extra.time_to_full_min = None,
+        "extra.energy_to_charge_kwh" => s.extra.energy_to_charge_kwh = None,
         "extra.charger_phases" => s.extra.charger_phases = None,
         "extra.charge_current_limit_a" => s.extra.charge_current_limit_a = None,
         "extra.charge_limit_source" => s.extra.charge_limit_source = None,
@@ -1784,7 +1790,8 @@ fn clear(s: &mut Sample, field: &str) {
 }
 
 /// Values whose SMO reading beats a newer API one for a minute: the API's times lag behind the car.
-const FAST_FIELDS: &[&str] = &["lat", "lon", "gps_accuracy_m", "elevation_m", "speed_kmh", "gear", "battery_power_kw"];
+const FAST_FIELDS: &[&str] =
+    &["lat", "lon", "gps_accuracy_m", "elevation_m", "speed_kmh", "gear", "battery_power_kw", "soc"];
 
 /// How long an SMO value of a fast field beats a newer API value (ms).
 const SMO_FAST_WINS_MS: u64 = 60_000;
@@ -1848,7 +1855,6 @@ fn overlay(
         speed_kmh,
         gear,
         odometer_km,
-        soc,
         soc_bms,
         range_km,
         ideal_range_km,
@@ -1868,6 +1874,25 @@ fn overlay(
         total_discharge_kwh,
         lv_voltage_v
     );
+    // the battery %: the car's screen figure (CAN) and an API input's `battery_level` go by which is newer, but a % SMO
+    // worked out itself (from the pack's energy or the rated range) only stands while no API input has sent one
+    if s.soc.is_some() {
+        let worked_out = |input: Input, basis: Option<model::SocBasis>| {
+            input == Input::Smo && matches!(basis, Some(model::SocBasis::BmsEnergy | model::SocBasis::RatedRange))
+        };
+        let new_out = worked_out(input, s.soc_basis);
+        let kept_out = to.soc.is_some() && worked_out(from.get("soc").copied().unwrap_or(Input::Smo), to.soc_basis);
+        let take = if to.soc.is_none() || new_out == kept_out {
+            newer("soc", s.t_ms, input, at, from, order)
+        } else {
+            kept_out
+        };
+        if take {
+            to.soc = s.soc;
+            to.soc_basis = s.soc_basis;
+            note("soc", at, from);
+        }
+    }
     // the four tyre pressures are one value, with their order (`extra.tires_mapped`): SMO's may be 0x219's slots in
     // the car's own order, the APIs' name the wheels, so all four come from one input (keys of older Nows, one per
     // slot, go)
@@ -1930,7 +1955,17 @@ fn overlay(
         tire_recommended_rear_bar,
         energy_at_destination_kwh,
         navigating,
-        update_installing
+        update_installing,
+        full_pack_kwh,
+        buffer_kwh,
+        energy_to_charge_kwh,
+        bms_state,
+        bms_hv_state,
+        bms_charge_status,
+        keep_warm,
+        ptc_kw,
+        battery_heating_active,
+        waste_heat_type
     );
 }
 
@@ -1972,5 +2007,60 @@ mod carry_tests {
         assert_eq!(carry_ids(&[(11, d + 20_000, d + 600_000)], &[22], &[(d - 10_000, d + 600_000)]), vec![11]);
         // no overlap: its own id
         assert_eq!(carry_ids(&[(11, d + 20_000, d + 600_000)], &[22], &[(d - 90_000, d - 30_000)]), vec![22]);
+    }
+}
+
+#[cfg(test)]
+mod soc_tests {
+    use super::overlay;
+    use model::{Input, Sample, SocBasis};
+    use std::collections::BTreeMap;
+
+    /// Each sample laid over the Now in turn (input, sample), the way the pipeline lays a log's and the APIs'.
+    fn shown(layers: &[(Input, Sample)]) -> (Option<f64>, Option<Input>) {
+        let (mut now, mut at, mut from) = (Sample::default(), BTreeMap::new(), BTreeMap::new());
+        let order = model::SourceOrder::default();
+        for (input, s) in layers {
+            overlay(&mut now, s, &mut at, &mut from, *input, &order);
+        }
+        (now.soc, from.get("soc").copied())
+    }
+
+    fn can(t_ms: u64, soc: f64, basis: SocBasis) -> (Input, Sample) {
+        (Input::Smo, Sample { t_ms, soc: Some(soc), soc_basis: Some(basis), ..Sample::default() })
+    }
+
+    fn api(t_ms: u64, battery_level: f64) -> (Input, Sample) {
+        (Input::TeslaApi, Sample { t_ms, soc: Some(battery_level), ..Sample::default() })
+    }
+
+    #[test]
+    fn the_screen_percent_is_shown_where_the_computed_one_is_inside_the_buffer() {
+        // SOCUI292 reads 4.7 while the pack's energy is inside the buffer (computed 0 %): 4.7, which the UI rounds to 5
+        let (soc, from) = shown(&[can(10_000, 4.7, SocBasis::Screen), can(11_000, 0.0, SocBasis::BmsEnergy)]);
+        assert_eq!((soc, from), (Some(4.7), None));
+        // and the other way round (the screen's % comes later than the computed one)
+        let (soc, _) = shown(&[can(10_000, 0.0, SocBasis::BmsEnergy), can(11_000, 4.7, SocBasis::Screen)]);
+        assert_eq!(soc, Some(4.7));
+    }
+
+    #[test]
+    fn a_stale_can_percent_gives_way_to_the_tesla_apis_battery_level() {
+        // the CAN went silent at 10 s; the API read 6 % five minutes later
+        let (soc, from) = shown(&[can(10_000, 4.7, SocBasis::Screen), api(310_000, 6.0)]);
+        assert_eq!((soc, from), (Some(6.0), Some(Input::TeslaApi)));
+        // the API's reading a few seconds after the car's own does not push the screen's % out
+        let (soc, from) = shown(&[can(10_000, 4.7, SocBasis::Screen), api(15_000, 6.0)]);
+        assert_eq!((soc, from), (Some(4.7), None));
+    }
+
+    #[test]
+    fn the_computed_percent_only_stands_where_no_screen_percent_and_no_api_level_is() {
+        // computed alone: it is shown
+        assert_eq!(shown(&[can(10_000, 0.0, SocBasis::BmsEnergy)]).0, Some(0.0));
+        // an API level, older or newer than the computed one, takes its place and keeps it
+        assert_eq!(shown(&[can(20_000, 0.0, SocBasis::BmsEnergy), api(10_000, 5.0)]).0, Some(5.0));
+        assert_eq!(shown(&[api(10_000, 5.0), can(20_000, 0.0, SocBasis::BmsEnergy)]).0, Some(5.0));
+        assert_eq!(shown(&[api(10_000, 5.0), can(20_000, 0.0, SocBasis::RatedRange)]).0, Some(5.0));
     }
 }

@@ -9,9 +9,11 @@
 use serde::{Deserialize, Serialize};
 
 pub mod gps;
+pub mod health;
 pub mod off_can;
 pub mod vehicle;
 
+pub use health::{HealthDetected, HealthOutcome, HealthPhase, HealthTest};
 pub use off_can::{OffCan, OffCanNow, Sourced};
 
 pub type CarId = u32;
@@ -659,13 +661,13 @@ pub enum ChargeKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SocBasis {
-    /// The car's own screen figure (`UI_SOC` on a Model 3/Y), checked against the pack's energy where it sends it.
+    /// The car's own screen figure (`SOCUI292` on a Model 3/Y, `SOCUI302` on a legacy S/X).
     Screen,
     /// The pack's energy (0x352): (energy remaining less the buffer) over (full pack less the buffer), because the
-    /// screen figure did not follow it.
+    /// screen figure was not there.
     BmsEnergy,
-    /// The rated range against the range at a % checked earlier in the same log, because the screen figure did not
-    /// follow it and the pack's energy was not there.
+    /// The rated range against the range at a % shown earlier in the same log, because neither the screen figure
+    /// nor the pack's energy was there.
     RatedRange,
 }
 
@@ -694,7 +696,7 @@ pub struct Sample {
     pub gear: Option<Gear>,
     pub odometer_km: Option<f64>,
     /// Battery % as the car's screen shows it, or worked out from the pack's energy or the rated range where the
-    /// screen's own figure does not follow them ([`Sample::soc_basis`] says which).
+    /// screen's own figure is not there ([`Sample::soc_basis`] says which).
     pub soc: Option<f64>,
     /// What `soc` rests on (none: an older row, or an input that only sends a %).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -829,10 +831,44 @@ pub struct SampleExtra {
     pub tires_mapped: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub energy_at_destination_kwh: Option<f64>,
+    /// The energy the pack still takes to reach the car's charge limit, kWh (`BMS_energyToChargeComplete`, 0x352).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_to_charge_kwh: Option<f64>,
+    /// The energy the pack keeps back below 0 %, kWh (`BMS_energyBuffer`, 0x352): the full pack less this is usable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer_kwh: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub navigating: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update_installing: Option<bool>,
+    // The values the battery health test is told by. Unlike the other values here these are kept in the stored
+    // points (as is `plugged_in`), so a test is found from the stored history.
+    /// The battery's nominal full pack energy, kWh (0x352 page 0): what the Service mode's health test measures.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_pack_kwh: Option<f64>,
+    /// The battery controller's state, as the DBC's code (`BMS_state`: 0 standby, 1 drive, 2 support, 3 charge, ...
+    /// 8 test, 10 diag).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bms_state: Option<u8>,
+    /// The high voltage state, as the DBC's code (`BMS_hvState`: 0 down ... 4 up for charge, 6 up).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bms_hv_state: Option<u8>,
+    /// The charge status as the DBC's code (`BMS_uiChargeStatus`: 0 disconnected, 1 no power, 2 about to charge, 3
+    /// charging, 4 complete, 5 stopped); [`SampleExtra::charge_status`] is its word.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bms_charge_status: Option<u8>,
+    /// The battery controller asks to keep the pack warm (`BMS_keepWarmRequest`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_warm: Option<bool>,
+    /// The power of the pack's PTC heaters, kW (left and right current times the heater voltage).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ptc_kw: Option<f64>,
+    /// The car is actively heating the battery (`VCFRONT_isActiveHeatingBattery`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub battery_heating_active: Option<bool>,
+    /// What the thermal system asks of the waste heat (`VCFRONT_wasteHeatRequestType`: 0 none, 1 partial, 2 full).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waste_heat_type: Option<u8>,
 }
 
 /// The AC phases in use from the phase count the Tesla API gives (`charger_phases`, which TeslaFi and TeslaMate pass
