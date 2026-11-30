@@ -127,6 +127,9 @@ struct Ring {
     errors: u64,
     rate_limited: u64,
     since_ms: Option<u64>,
+    /// The newest `seq` of an item every admin may see (no car, nothing about where one is), and per car.
+    open: u64,
+    by_car: HashMap<CarId, u64>,
 }
 
 #[derive(Debug, Default)]
@@ -160,6 +163,13 @@ pub fn push(connection: &str, e: Entry) -> u64 {
         ring.rate_limited += 1;
     }
     ring.since_ms.get_or_insert(item.at_ms);
+    match item.car {
+        Some(c) => {
+            ring.by_car.insert(c, seq);
+        }
+        None if item.private.is_empty() => ring.open = seq,
+        None => {}
+    }
     if ring.items.len() >= CAPACITY {
         ring.items.pop_front();
     }
@@ -172,6 +182,46 @@ pub fn seqs() -> Vec<(String, u64)> {
     let f = feeds();
     let mut out: Vec<_> = f.rings.iter().filter_map(|(k, r)| r.items.back().map(|i| (k.clone(), i.seq))).collect();
     out.sort();
+    out
+}
+
+/// The newest `seq` of one connection's ring, for each kind of reader.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Newest {
+    pub connection: String,
+    /// Of any item (a reader who sees every car).
+    pub all: u64,
+    /// Of an item about no car that says nothing of where one is.
+    pub open: u64,
+    /// Of an item about each car.
+    pub cars: Vec<(CarId, u64)>,
+}
+
+impl Newest {
+    /// The newest `seq` a reader sees: one who sees every car, or one who sees the cars `sees` keeps (they never
+    /// see an item about no car that says where one is). 0: none.
+    pub fn shown(&self, every_car: bool, sees: impl Fn(CarId) -> bool) -> u64 {
+        if every_car {
+            return self.all;
+        }
+        self.cars.iter().filter(|(c, _)| sees(*c)).map(|(_, s)| *s).fold(self.open, u64::max)
+    }
+}
+
+/// [`seqs`] for each kind of reader: every connection with items.
+pub fn newest() -> Vec<Newest> {
+    let f = feeds();
+    let mut out: Vec<Newest> = f
+        .rings
+        .iter()
+        .filter_map(|(k, r)| {
+            let all = r.items.back()?.seq;
+            let mut cars: Vec<(CarId, u64)> = r.by_car.iter().map(|(c, s)| (*c, *s)).collect();
+            cars.sort();
+            Some(Newest { connection: k.clone(), all, open: r.open, cars })
+        })
+        .collect();
+    out.sort_by(|a, b| a.connection.cmp(&b.connection));
     out
 }
 
@@ -255,12 +305,16 @@ fn matches(i: &Item, q: &Query, needle: Option<&str>) -> bool {
 
 /// A page of a connection's ring, newest first (an unknown connection reads as empty).
 pub fn page(connection: &str, q: &Query, now_ms: u64) -> Page {
-    page_shown(connection, q, now_ms, &|_| true)
+    page_shown(connection, q, now_ms, None)
 }
 
-/// [`page`] of only the items `shown` keeps (a reader's cars): the others are passed over as if not there, in the
-/// items, `matching` and the cursors; the totals count the whole ring.
-pub fn page_shown(connection: &str, q: &Query, now_ms: u64, shown: &dyn Fn(&Item) -> bool) -> Page {
+/// [`page`] for a reader who sees only the items `shown` keeps (some cars), or every item (`None`). The others are
+/// not there at all: not in the items, `matching` and the cursors, nor in `seq`, `kept` and the totals, so nothing
+/// says when a car the reader may not see was busy or failing. For such a reader the totals count the items kept
+/// now (not since the server started), and `seq` is the newest item they see.
+pub fn page_shown(connection: &str, q: &Query, now_ms: u64, shown: Option<&dyn Fn(&Item) -> bool>) -> Page {
+    let shown_all = shown.is_none();
+    let shown = |i: &Item| shown.is_none_or(|f| f(i));
     let f = feeds();
     let limit = q.limit.clamp(1, PAGE_MAX);
     let Some(r) = f.rings.get(connection) else {
@@ -272,7 +326,17 @@ pub fn page_shown(connection: &str, q: &Query, now_ms: u64, shown: &dyn Fn(&Item
     let mut next = None;
     let mut kinds: HashMap<&str, u64> = HashMap::new();
     let (mut minute, mut minute_err) = (0, 0);
+    // what the reader sees of the ring: kept, the newest, errors, slow-downs and the oldest time
+    let (mut kept, mut newest, mut errors, mut slowed, mut oldest) = (0usize, 0u64, 0u64, 0u64, None);
     for i in r.items.iter().rev() {
+        if !shown(i) {
+            continue;
+        }
+        kept += 1;
+        newest = newest.max(i.seq);
+        errors += u64::from(!i.ok);
+        slowed += u64::from(i.status == Some(429) || i.code.as_deref() == Some("rate_limited"));
+        oldest = Some(i.at_ms);
         *kinds.entry(&i.kind).or_default() += 1;
         if i.at_ms + 60_000 > now_ms && i.at_ms <= now_ms + 60_000 {
             minute += 1;
@@ -280,7 +344,7 @@ pub fn page_shown(connection: &str, q: &Query, now_ms: u64, shown: &dyn Fn(&Item
                 minute_err += 1;
             }
         }
-        if !shown(i) || !matches(i, q, needle.as_deref()) {
+        if !matches(i, q, needle.as_deref()) {
             continue;
         }
         matching += 1;
@@ -299,15 +363,15 @@ pub fn page_shown(connection: &str, q: &Query, now_ms: u64, shown: &dyn Fn(&Item
     Page {
         items,
         next,
-        seq: r.items.back().map_or(0, |i| i.seq),
-        kept: r.items.len(),
+        seq: newest,
+        kept,
         capacity: CAPACITY,
         matching,
         totals: Totals {
-            count: r.count,
-            errors: r.errors,
-            rate_limited: r.rate_limited,
-            since_ms: r.since_ms,
+            count: if shown_all { r.count } else { kept as u64 },
+            errors: if shown_all { r.errors } else { errors },
+            rate_limited: if shown_all { r.rate_limited } else { slowed },
+            since_ms: if shown_all { r.since_ms } else { oldest },
             last_minute: minute,
             last_minute_errors: minute_err,
             kinds,
@@ -397,16 +461,46 @@ mod tests {
         push(c, Entry::new(1, "message").car(Some(1)).field("soc", 50));
         push(c, Entry::new(2, "message").car(Some(2)).field("soc", 60));
         push(c, Entry::new(3, "message").car(Some(1)).field("soc", 70));
-        let p = page_shown(c, &Query { limit: 1, ..Query::default() }, 0, &|i| i.car == Some(1));
-        assert_eq!((p.items.len(), p.matching, p.kept), (1, 2, 3));
-        let back = page_shown(c, &Query { limit: 5, before: p.next, ..Query::default() }, 0, &|i| i.car == Some(1));
+        let car1: &dyn Fn(&Item) -> bool = &|i| i.car == Some(1);
+        let p = page_shown(c, &Query { limit: 1, ..Query::default() }, 0, Some(car1));
+        assert_eq!((p.items.len(), p.matching, p.kept), (1, 2, 2));
+        let back = page_shown(c, &Query { limit: 5, before: p.next, ..Query::default() }, 0, Some(car1));
         assert!(back.items.iter().all(|i| i.car == Some(1)));
         assert_eq!(back.items.len(), 1);
         assert_eq!(
-            page_shown(c, &Query { limit: 5, q: Some("60".into()), ..Query::default() }, 0, &|i| i.car == Some(1))
-                .matching,
+            page_shown(c, &Query { limit: 5, q: Some("60".into()), ..Query::default() }, 0, Some(car1)).matching,
             0
         );
+        forget(c);
+    }
+
+    #[test]
+    fn a_hidden_cars_burst_says_nothing_to_a_reader_who_may_not_see_it() {
+        let c = "test:burst";
+        let now = 1_000_000;
+        push(c, Entry::new(now - 120_000, "vehicle_data").car(Some(1)));
+        push(c, Entry::new(now - 120_000, "vehicle_list"));
+        let car1: &dyn Fn(&Item) -> bool = &|i| i.car.is_none_or(|x| x == 1) && i.private.is_empty();
+        let before = page_shown(c, &Query { limit: 10, ..Query::default() }, now, Some(car1));
+        let newest_before = newest().into_iter().find(|n| n.connection == c).unwrap();
+        // car 2 (hidden) is busy and failing, and says where it is on a message about no car
+        for k in 0..30 {
+            push(c, Entry::new(now - 1_000 + k, "vehicle_data").car(Some(2)).ok(false).status(Some(429)));
+        }
+        push(c, Entry::new(now, "message").private_field("latitude", 45.1));
+        let after = page_shown(c, &Query { limit: 10, ..Query::default() }, now, Some(car1));
+        assert_eq!(after, before, "nothing about car 2 shows");
+        assert_eq!((after.seq, after.kept, after.totals.count, after.totals.errors), (before.seq, 2, 2, 0));
+        assert_eq!((after.totals.last_minute, after.totals.rate_limited), (0, 0));
+        assert_eq!(after.totals.kinds.iter().map(|k| k.count).sum::<u64>(), 2);
+        let n = newest().into_iter().find(|n| n.connection == c).unwrap();
+        assert_eq!(n.shown(false, |x| x == 1), newest_before.shown(false, |x| x == 1));
+        assert_eq!(n.shown(false, |x| x == 2), n.all - 1, "car 2's newest, not the place");
+        assert!(n.shown(true, |_| false) > newest_before.all);
+        // a reader of every car sees all of it, counted since the ring began
+        let whole = page(c, &Query { limit: 10, ..Query::default() }, now);
+        assert_eq!((whole.kept, whole.totals.count, whole.totals.errors, whole.totals.rate_limited), (33, 33, 30, 30));
+        assert_eq!(whole.totals.last_minute, 31);
         forget(c);
     }
 

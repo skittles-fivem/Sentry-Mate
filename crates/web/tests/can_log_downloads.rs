@@ -210,7 +210,7 @@ async fn can_logs_are_filtered_added_up_and_downloaded_and_feeds_hide_positions(
     assert_eq!(older["items"][1]["kind"], "vehicle_list");
     assert_eq!(watch.get(&format!("/api/v1/integrations/connections/{conn}/feed")).await.status, 403);
     // an admin of some cars only: an item about another car is not there at all (its values say how that car is),
-    // nor one that names no car but says where a car is; the totals count the whole ring
+    // nor one that names no car but says where a car is; nor in the counts and the newest seq
     let other = car_id + 1000;
     model::feed::push(conn, model::feed::Entry::new(5_000, "message").car(Some(other)).field("soc", 81.0));
     let r = admin
@@ -233,7 +233,42 @@ async fn can_logs_are_filtered_added_up_and_downloaded_and_feeds_hide_positions(
     assert_eq!(seen, vec![4_000, 2_000, 1_000], "{f}");
     assert_eq!(f["matching"], 3);
     assert_eq!(f["items"][1]["fields"]["lat"], 45.5, "their own car's place");
-    assert_eq!(f["totals"]["count"], 5);
+    assert_eq!((&f["kept"], &f["totals"]["count"], &f["totals"]["errors"]), (&3.into(), &3.into(), &1.into()));
+    assert_eq!(f["seq"], f["items"][0]["seq"], "the newest they see");
+    assert_eq!(ok(&mut admin, &format!("/api/v1/integrations/connections/{conn}/feed")).await["totals"]["count"], 5);
+    // the other car busy and failing says nothing to them: the same page, the same live seq
+    let now = s.app.now();
+    for k in 0..20 {
+        model::feed::push(
+            conn,
+            model::feed::Entry::new(now - 1_000 + k, "vehicle_data").car(Some(other)).ok(false).status(Some(429)),
+        );
+    }
+    let mut again = ok(&mut some, &format!("/api/v1/integrations/connections/{conn}/feed")).await;
+    let mut before = f.clone();
+    for v in [&mut again, &mut before] {
+        v.as_object_mut().unwrap().remove("read_ms");
+    }
+    assert_eq!(again, before, "nothing of the other car's burst");
+    let full = ok(&mut admin, &format!("/api/v1/integrations/connections/{conn}/feed")).await;
+    assert_eq!((&full["totals"]["count"], &full["totals"]["last_minute_errors"]), (&25.into(), &20.into()));
+    let app = s.app.clone();
+    let send = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        app.events.publish(web::events::Event::Feed { newest: std::sync::Arc::new(model::feed::newest()) });
+    });
+    let theirs = some.events_for(1_500).await;
+    send.await.unwrap();
+    let want = format!("\"{conn}\":{}", f["seq"]);
+    assert!(theirs.contains("event: feed") && theirs.contains(&want), "{theirs}");
+    let app = s.app.clone();
+    let send = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        app.events.publish(web::events::Event::Feed { newest: std::sync::Arc::new(model::feed::newest()) });
+    });
+    let everyone = admin.events_for(1_500).await;
+    send.await.unwrap();
+    assert!(everyone.contains(&format!("\"{conn}\":{}", full["seq"])), "{everyone}");
     let found = ok(&mut some, &format!("/api/v1/integrations/connections/{conn}/feed?q=81")).await;
     assert_eq!(found["items"].as_array().unwrap().len(), 0);
     // an account's ring is there only while the account is (ids are used again)
