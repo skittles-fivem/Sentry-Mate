@@ -18,7 +18,7 @@ S|X,Palladium (2021+ Long Range and Plaid),2021,,F,5|6,E,nca_nmc,18650,,99,100,9
 3,Long Range (RWD; AWD; Performance),2017,2020,F,A|B|C,E,nca_nmc,2170,96,80.5,80.5,77,77,1|4,false,false,estimate: owners' BMS readings; model3dbc GTW_packEnergy 1/4; EPA,low
 3,Long Range / Performance,2021,2023,F,B|C,E,nca_nmc,2170,96,82,82,78,78,1,false,false,estimate: owners' BMS full pack when new; NHTSA vPIC 79.5 kWh (MY2022),medium
 3,Long Range / Performance (Shanghai; NCM),2021,2023,C,B|C|K,E,nca_nmc,2170,96,77,79,75,75,,false,false,Model 3 service manual (E = ternary at Shanghai); owners' BMS readings,medium
-3,RWD (LFP),2021,2023,F,A,E,lfp,prismatic,106,60,60,57.5,57.5,,false,true,official full pack: MIIT filing via Gasgoo https://autonews.gasgoo.com/articles/news/tesla-made-in-china-model-y-gets-five-new-versions-included-miits-catalogue-70018524; usable: EV Database,medium
+3,RWD (LFP),2021,2023,F,A,E,lfp,prismatic,106,60,60,57.5,57.5,,false,false,owners' BMS readings; brick count from 0x332,medium
 3,RWD (LFP; Shanghai),2021,2023,C,A|R|S,F,lfp,prismatic,106,60,60,57.5,57.5,,false,true,official full pack: MIIT filing via Gasgoo https://autonews.gasgoo.com/articles/news/tesla-made-in-china-model-y-gets-five-new-versions-included-miits-catalogue-70018524; usable: EV Database,medium
 3,Highland RWD (LFP),2024,,F|C,A|J|R|S,E|F,lfp,prismatic,106,60,62,57.5,57.5,,false,false,owners' BMS readings,medium
 3,Long Range RWD (2024+),2024,,F,A,E,nca_nmc,2170,96,,,,,,false,false,EPA 2024-25 'Model 3 Long Range RWD' (shares position 8 A with the LFP RWD),low
