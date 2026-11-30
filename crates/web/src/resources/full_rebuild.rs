@@ -595,7 +595,11 @@ pub fn watch_once(app: &AppState) {
 
 /// A `notice` event for the admins' open pages (they read the notices again).
 fn tell_pages(app: &AppState, notice: Value) {
-    app.events.publish(crate::events::Event::Notice { notice: std::sync::Arc::new(notice), admins_only: true });
+    app.events.publish(crate::events::Event::Notice {
+        notice: std::sync::Arc::new(notice),
+        admins_only: true,
+        every_car: false,
+    });
 }
 
 /// Tells the open pages when the full rebuild's notices change (planned, under way, paused, failed, gone): they read

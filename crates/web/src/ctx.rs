@@ -68,6 +68,17 @@ impl Viewer {
         &self.0.signed.cars
     }
 
+    /// Whether this account sees every car (an admin of some cars does not): what an input's account-wide values
+    /// and changes are for (they are about cars it may not see).
+    pub fn sees_every_car(&self) -> bool {
+        matches!(self.cars(), CarAccess::All) && !self.0.signed.two_step_setup_only
+    }
+
+    /// `403 not_allowed` unless this account sees every car, saying `why`.
+    pub fn every_car(&self, why: &str) -> crate::ApiResult<()> {
+        if self.sees_every_car() { Ok(()) } else { Err(crate::ApiError::new(403, "not_allowed", why.to_string())) }
+    }
+
     pub fn client(&self) -> &Client {
         self.0.signed.client()
     }
