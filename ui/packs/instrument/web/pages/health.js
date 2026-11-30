@@ -428,7 +428,9 @@ async function mountCar(ctx) {
           renameKeyButton(ctx, k, admin, refreshHealth)),
           h('span', { class: 'sub mono' }, k.key)),
         h('span', { class: 'cell-text hl-key-r' }, k.last_upload_ms != null ? agoEl(k.last_upload_ms, tz) : h('span', { class: 'faint' }, 'never uploaded'),
-          h('span', { class: ['sub', k.logs_waiting ? 'warn' : null] }, k.logs_waiting ? `${formatNumber(k.logs_waiting)} waiting` : 'none waiting')))))
+          h('span', { class: ['sub', k.logs_waiting ? 'warn' : null] }, k.logs_waiting ? `${formatNumber(k.logs_waiting)} waiting` : 'none waiting'),
+          // admins: the key's received logs, live, with their downloads (Settings: Integrations, the connection's view)
+          admin ? h('a', { class: 'panel-link hl-key-logs', href: state.buildUrl('settings-integrations', { query: { conn: `smo:${cid}`, key: k.key } }) }, 'Received logs', icon('chev-r', 'ico--sm')) : null))))
         : h('p', { class: 'note' }, 'No key is tied to this car yet. Pair a CAN Bridge on Settings: Cars.'));
 
     // unknown spans: the list is made again only when they changed (its scroll box keeps its place otherwise)

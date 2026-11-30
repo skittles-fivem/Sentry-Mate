@@ -141,7 +141,7 @@ function spark() {
 
 /* ---------------------------------------------------------------------- one connection */
 
-function connRow(onLink) {
+function connRow(onLink, onOpen) {
   let c = null;
   const st = h('div', { class: 'co-c co-st' });
   const lt = light('off'), word = h('span', { class: 'co-word' }), reason = h('span', { class: 'co-s co-reason' });
@@ -163,19 +163,25 @@ function connRow(onLink) {
   const sp = spark();
   const spc = h('div', { class: 'co-c co-spc' }, h('span', { class: 'co-k' }, 'Last 24 h'), sp.el, h('span', { class: 'co-s co-sp-axis', 'aria-hidden': 'true' }, h('span', null, '24 h ago'), h('span', null, 'now')));
   // a click on a kind of error opens its own page: the router follows the link's address, so it is set for that click
+  // a click on the row opens the connection's own view (what came in on it); on a kind of error, that kind's page
   const open = (e) => {
     const k = e.target.closest?.('.co-kind[data-link]');
     if (k) {
       setAttr(el, 'href', k.dataset.link);
-      setTimeout(() => setAttr(el, 'href', c?.link || '#'), 0);
+      setTimeout(() => setAttr(el, 'href', viewHref()), 0);
+      onLink(e, k.dataset.link);
+      return;
     }
-    onLink(e, k?.dataset.link || c?.link);
+    if (onOpen && c && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) { e.preventDefault(); onOpen(c.id); return; }
+    if (!onOpen) onLink(e, c?.link);
   };
+  const viewHref = () => (onOpen && c ? buildUrl('settings-integrations', { query: { conn: c.id } }) : c?.link || '#');
   const el = h('a', { class: 'co-row', href: '#', onclick: open }, st, name, contact.el, today.el, ok.el, up.el, spc);
 
   function paint(next) {
     c = next;
-    setAttr(el, 'href', c.link || '#');
+    setAttr(el, 'href', viewHref());
+    setAttr(el, 'title', 'Open to see what comes in on it, live');
     el.dataset.status = c.status;
     lt.dataset.status = c.status;
     setText(word, STATUS[c.status]?.[0] || cap(c.status));
@@ -272,9 +278,9 @@ function probRow(connOf, onLink) {
 
 /**
  * The Overview tab. onLocal(id) opens a section of this page (a link like /settings/integrations#tesla);
- * other links navigate. Returns { el, load() (the first read, before the page is ready), start() }.
+ * onOpen(connectionId) opens a connection's own view (a click on its row); other links navigate. Returns { el, load() (the first read, before the page is ready), start() }.
  */
-export function connectionsOverview(ctx, { onLocal }) {
+export function connectionsOverview(ctx, { onLocal, onOpen = null }) {
   let data = null, readAt = null, failedAt = null, failErr = null;
   const now = () => ctx.api.now();
 
@@ -308,7 +314,7 @@ export function connectionsOverview(ctx, { onLocal }) {
   const el = h('div', { class: 'co-wrap' },
     panel({ title: 'Connections', icon: 'pulse', cls: 'co-panel', side: fresh },
       totalsEl,
-      h('p', { class: 'note co-note' }, 'Every connection the server keeps. Idle means quiet as expected (the car asleep or parked), not broken. Open a row for its settings or its car’s data health. It changes here as it changes on the server.'),
+      h('p', { class: 'note co-note' }, 'Every connection the server keeps. Idle means quiet as expected (the car asleep or parked), not broken. Open a row to see what comes in on it, live, with a link to its settings. It changes here as it changes on the server.'),
       h('div', { class: 'co-table' }, head, list)),
     panel({ title: 'Problems in the last 7 days', icon: 'warn', cls: 'co-prob-panel', side: probCount, cover: 'conn.overview.problems' },
       probBox.el, probEmpty,
@@ -322,7 +328,7 @@ export function connectionsOverview(ctx, { onLocal }) {
     // the same connections in the same order: change the rows in place; else build the list again
     const ids = conns.map((c) => c.id);
     if (ids.join('\n') !== [...rows.keys()].join('\n')) {
-      const next = new Map(ids.map((id) => [id, rows.get(id) || connRow(onLink)]));
+      const next = new Map(ids.map((id) => [id, rows.get(id) || connRow(onLink, onOpen)]));
       rows.clear(); for (const [k, v] of next) rows.set(k, v);
       replace(list, [...rows.values()].map((r) => r.el));
     }
