@@ -468,3 +468,150 @@ async fn rows_without_a_vin_whose_odometer_jumps_wait_for_a_car_an_admin_chooses
     let mut watch = k.s.watch(&mut admin, &[k.car]).await;
     assert_eq!(watch.get("/api/v1/import-holds").await.status, 403);
 }
+
+/// An import whose file has two older cars (made-up, no VIN, daily ids) that wait for a car: "Old Car" (90,000 mi,
+/// early January) and "Far Car" (95,000 mi, mid January), and the car here in February. Gives the import and its lots.
+async fn two_waiting_lots(k: &Kit, admin: &mut Client) -> (String, Vec<String>) {
+    let mut zip = import::zip::ManagerZip::new(Vec::new());
+    let mut old = tf::Gen::new(tf::VIN2);
+    old.odo_mi = 90_000.0;
+    for d in 1..=3 {
+        old.day(chrono::NaiveDate::from_ymd_opt(2023, 1, d).unwrap());
+    }
+    let jan = retag(&old.take_csv(), |l| format!("77{}", &l.split(',').nth(1).unwrap()[8..10]), "Old Car");
+    let mut far = tf::Gen::new(tf::VIN2);
+    far.odo_mi = 95_000.0;
+    for d in 10..=12 {
+        far.day(chrono::NaiveDate::from_ymd_opt(2023, 1, d).unwrap());
+    }
+    let mid = retag(&far.take_csv(), |l| format!("66{}", &l.split(',').nth(1).unwrap()[8..10]), "Far Car");
+    let mut g = tf::Gen::new(tf::VIN1);
+    g.day(chrono::NaiveDate::from_ymd_opt(2023, 2, 19).unwrap());
+    let feb = g.take_csv();
+    zip.entry("TeslaFi12023.csv", jan.as_bytes()).unwrap();
+    zip.entry("TeslaFi1b2023.csv", mid.as_bytes()).unwrap();
+    zip.entry("TeslaFi22023.csv", feb.as_bytes()).unwrap();
+    let id = upload(admin, "teslafi.zip", &zip.finish().unwrap()).await;
+    wait_for(admin, &id, "ready").await;
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let done = wait_for(admin, &id, "done").await;
+    let holds: Vec<String> =
+        done["needs_car"].as_array().unwrap().iter().map(|h| h["hold"].as_str().unwrap().to_string()).collect();
+    assert_eq!(holds.len(), 2, "{done}");
+    let _ = k;
+    (id, holds)
+}
+
+async fn moved_entries(c: &mut Client) -> Vec<Value> {
+    let audit = c.get("/api/v1/audit?limit=100").await.json();
+    audit["items"].as_array().unwrap().iter().filter(|r| r["action"] == "import-rows-moved").cloned().collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn several_waiting_lots_go_to_one_car_at_once_or_not_at_all() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let (import, holds) = two_waiting_lots(&k, &mut admin).await;
+    let path = "/api/v1/import-holds";
+    // nothing changes when one check fails
+    let r = admin.post(path, json!({ "holds": [holds[0], "h999"], "match": "new" })).await;
+    assert_eq!((r.status, r.json()["error"]["code"].clone()), (404, json!("no_such_hold")), "{}", r.text());
+    let all = admin.get(path).await.json();
+    assert!(all["items"].as_array().unwrap().iter().all(|h| h["status"] == "waiting"), "{all}");
+    assert!(moved_entries(&mut admin).await.is_empty());
+    // bad lists
+    for bad in [json!([]), json!([holds[0], holds[0]]), json!([1]), json!("h1")] {
+        let r = admin.post(path, json!({ "holds": bad, "match": "new" })).await;
+        assert_eq!(r.status, 400, "{bad}: {}", r.text());
+    }
+    let r = admin.post(path, json!({ "match": "new" })).await;
+    assert_eq!(r.status, 400, "{}", r.text());
+    let r = admin.post(path, json!({ "holds": holds, "match": "c999999", "extra": 1 })).await;
+    assert_eq!(r.status, 400, "{}", r.text());
+    let r = admin.post(path, json!({ "holds": holds, "match": "c999999" })).await;
+    assert_eq!(r.status, 422, "{}", r.text());
+    // leaving aside and taking back: one entry each, nothing assigned
+    let r = admin.post(path, json!({ "holds": holds, "match": "ignore" })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!((r.json()["count"].clone(), r.json()["move"].clone()), (json!(2), Value::Null));
+    assert!(r.json()["holds"].as_array().unwrap().iter().all(|h| h["status"] == "ignored"));
+    let r = admin.post(path, json!({ "holds": holds, "match": "wait" })).await;
+    assert!(r.json()["holds"].as_array().unwrap().iter().all(|h| h["status"] == "waiting"), "{}", r.text());
+    // both go to one new car, named as the first lot's rows are
+    let r = admin.post(path, json!({ "holds": holds, "match": "new" })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let j = r.json();
+    assert_eq!(j["count"], json!(2), "{j}");
+    assert!(j["holds"].as_array().unwrap().iter().all(|h| h["status"] == "assigned"), "{j}");
+    assert_eq!(
+        (j["move"]["kind"].clone(), j["move"]["drives"].clone(), j["move"]["hold"].clone()),
+        (json!("assigned"), json!(12), Value::Null)
+    );
+    let to = j["move"]["to_car"].as_str().unwrap().to_string();
+    assert!(j["holds"].as_array().unwrap().iter().all(|h| h["to_car"] == json!(to)), "{j}");
+    let d = admin.get(&format!("/api/v1/cars/{to}/drives?limit=50")).await.json();
+    assert_eq!(d["items"].as_array().unwrap().len(), 12, "{d}");
+    let moved = moved_entries(&mut admin).await;
+    assert_eq!(moved.len(), 1, "one entry for the whole change");
+    let said = moved[0]["summary"].as_str().unwrap();
+    assert!(
+        said.contains("12 drives")
+            && said.contains("in 2 lots")
+            && said.contains(j["move"]["to_name"].as_str().unwrap()),
+        "{said}"
+    );
+    let imp = admin.get(&format!("/api/v1/imports/{import}")).await.json();
+    assert_eq!(imp["moves"].as_array().unwrap().len(), 2, "{imp}");
+    assert!(imp["needs_car"].as_array().unwrap().iter().all(|h| h["status"] == "assigned"), "{imp}");
+    // gone already: 409, and nothing more is written
+    let r = admin.post(path, json!({ "holds": holds, "match": "ignore" })).await;
+    assert_eq!((r.status, r.json()["error"]["code"].clone()), (409, json!("already_assigned")), "{}", r.text());
+    assert_eq!(moved_entries(&mut admin).await.len(), 1);
+    // a watch account may not
+    let mut watch = k.s.watch(&mut admin, &[k.car]).await;
+    assert_eq!(watch.post(path, json!({ "holds": holds, "match": "ignore" })).await.status, 403);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lot_is_suggested_the_one_car_its_odometer_fits_and_never_assigned() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let (_, holds) = two_waiting_lots(&k, &mut admin).await;
+    let all = admin.get("/api/v1/import-holds").await.json();
+    assert!(all["items"].as_array().unwrap().iter().all(|h| h["suggest"].is_null()), "no car fits yet: {all}");
+    // a car of its own whose last drive, a few days before January, ended a little below the older car's odometer
+    let db = k._engine.db();
+    let mut d = db.list::<model::Drive>(k.car, &db::Query::default().limit(1)).unwrap().items.remove(0);
+    let old = all["items"].as_array().unwrap().iter().find(|h| h["name"] == "Old Car").unwrap().clone();
+    let (lo, first) = (old["odometer_km"][0].as_f64().unwrap(), old["first_ms"].as_u64().unwrap());
+    let fit = db
+        .create_car(Car {
+            id: 0,
+            name: "Fit".into(),
+            vehicle_keys: Vec::new(),
+            preferred_key: None,
+            vin: None,
+            profile_setting: None,
+            time_zone: "UTC".into(),
+            time_zone_typed: Some(true),
+            efficiency_wh_km: None,
+            created_ms: 1_790_000_000_000,
+            inputs: Default::default(),
+        })
+        .unwrap()
+        .id;
+    d.car = fit;
+    d.id += 1_000_003;
+    d.end_ms = first - 3 * 86_400_000;
+    d.start_ms = d.end_ms - 1_800_000;
+    d.start_odometer_km = Some(lo - 130.0);
+    d.end_odometer_km = Some(lo - 100.0);
+    db.upsert(fit, &[d]).unwrap();
+    let all = admin.get("/api/v1/import-holds").await.json();
+    let by = |name: &str| all["items"].as_array().unwrap().iter().find(|h| h["name"] == name).unwrap().clone();
+    assert_eq!(by("Old Car")["suggest"], json!({ "car": format!("c{fit}"), "why": "odometer" }), "{all}");
+    assert!(by("Far Car")["suggest"].is_null(), "{all}");
+    assert!(all["items"].as_array().unwrap().iter().all(|h| h["status"] == "waiting"), "{all}");
+    let _ = holds;
+}

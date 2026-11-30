@@ -785,10 +785,12 @@ def assign_holds(req):
                     "first_ms": min(h["first_ms"] for h in lots), "last_ms": max(h["last_ms"] for h in lots)}
     if move:
         st.record(req.account, "import-rows-moved", None, f"Gave {what} that waited for a car to {move['to_name']}.")
-    elif m == "ignore":
-        st.record(req.account, "import-rows-ignored", None, f"Left aside {what} that wait for a car (kept).")
+    elif m == "ignore":  # (the entry names the first lot, as the real server's; its words tell how many)
+        st.record(req.account, "import-rows-ignored", f"import-hold:{lots[0]['hold']}",
+                  f"Left aside {what} that wait for a car (kept).")
     else:
-        st.record(req.account, "import-rows-ignored", None, f"Took back {what} to wait for a car.")
+        st.record(req.account, "import-rows-ignored", f"import-hold:{lots[0]['hold']}",
+                  f"Took back {what} to wait for a car.")
     return {"holds": [copy.deepcopy(h) for h in lots], "count": len(lots), "move": move}
 
 
