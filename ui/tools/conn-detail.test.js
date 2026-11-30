@@ -2,7 +2,7 @@
 // (Instrument; the others are archived): a feed that is empty when it opens still goes live once items come; items
 // that came while the list was paused wait behind "N new · show" and go on top, once each, when it goes on; and a link
 // to one CAN key's logs (Data health) reads that key's logs from the first read on, its CSV too; a key the car does
-// not have reads as every key.
+// not have reads as every key; an admin of some cars has no connection's live view, only their car's CAN Bridge view.
 // Run: node --test ui/tools/conn-detail.test.js. `PACKS=a,b` runs only those. Skipped when Playwright is not installed.
 'use strict';
 
@@ -148,6 +148,34 @@ for (const pack of PACKS) {
         assert.deepEqual(shownErrors, [], `${pack}: no error line shown`);
         assert.deepEqual(errors, []);
         await page.close();
+      }
+
+      // 5. an admin of some cars: no connection's live view (a ring is about any car); their car's CAN Bridge view stays
+      {
+        const H = { 'X-Sentry-Mate': '1' };
+        const made = await context.request.post(`${server.origin}/api/v1/accounts`, { headers: H,
+          data: { name: 'fleet', password: 'made-up-pass-9', role: 'admin', cars: ['c1'], confirm_password: 'sentry-mate-dev' } });
+        assert.equal(made.status(), 201, await made.text());
+        const some = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+        const signed = await some.request.post(`${server.origin}/api/v1/session`, { headers: H, data: { name: 'fleet', password: 'made-up-pass-9' } });
+        assert.equal(signed.status(), 200, await signed.text());
+        assert.equal((await some.request.get(`${server.origin}/api/v1/me`, { headers: H }).then((r) => r.json())).name, 'fleet');
+        const asked = [];
+        some.on('request', (r) => { if (r.url().includes('/feed')) asked.push(r.url()); });
+        const { page, errors } = await open(some, `${server.origin}/settings/integrations?conn=teslamate_mqtt`);
+        await page.waitForTimeout(1000);
+        assert.equal(await page.locator('.cd-wrap').count(), 0, `${pack}: no live view of a connection for them`);
+        assert.deepEqual(asked, [], `${pack}: no feed read`);
+        await page.waitForSelector('a.co-row', { state: 'attached', timeout: 20000 });
+        const hrefs = await page.$$eval('a.co-row', (els) => els.map((e) => e.getAttribute('href')));
+        assert.ok(hrefs.length > 1, `${pack}: the Overview's rows`);
+        assert.ok(hrefs.every((h) => !/[?&]conn=(?!smo%3A|smo:)/.test(h || '')), `${pack}: no row opens a live view: ${hrefs}`);
+        await page.close();
+        const own = await open(some, `${server.origin}/settings/integrations?conn=smo:c1`);
+        await own.page.waitForSelector('.cd-logs tr[data-vl-row]', { timeout: 30000 });
+        assert.deepEqual([...errors, ...own.errors], []);
+        await own.page.close();
+        await some.close();
       }
     } finally {
       await server.stop();

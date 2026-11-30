@@ -5,15 +5,15 @@ Made up from the clock, the same for the same time: each connection has items at
 minute, a Tesla API request every 30 s, a local TeslaMate MQTT message every 2 s, a message published to the broker
 every 5 s, a tile every 20 s, an address lookup every 3 minutes), item `i` at `i * pace`, its `seq` `i`, so the ring
 grows by itself as the virtual clock runs and a page that asks `since` its newest gets what came after. A few are
-errors (a 429 with its retry, a timeout); values are made up from the item's number. An item about a car the admin
-cannot see is not there for them at all; a position (lat, lon, TeslaMate's topics that say where the car is) on an
-item that names no car is left out of it, and such an item is shown only to an admin who sees every car. An account
-removed has no ring (404 no_feed).
+errors (a 429 with its retry, a timeout); values are made up from the item's number. Only for an admin who sees every
+car (403 not_allowed for an admin of some cars, who gets no `feed` event either); a position (lat, lon, TeslaMate's
+topics that say where the car is) on an item that names no car is left out of it. An account removed has no ring
+(404 no_feed).
 """
 
 from __future__ import annotations
 
-from ..errors import ApiError
+from ..errors import ApiError, not_allowed
 from ..util import h01
 
 CAPACITY = 2000
@@ -175,19 +175,12 @@ def _matches(it, kind, ok, needle):
     return any(needle in h.lower() for h in hay)
 
 
-def _viewer(req):
-    """(sees every car, which items it sees): one about a car it may not see is not there; one about no car that
-    says where a car is, only for an admin of every car."""
-    every = req.account is not None and req.account["cars"] == "all"
-
-    def shown(it):
-        if it["car"]:
-            return req.store.sees(req.account, it["car"])
-        return not it["_private"] or every
-    return every, shown
-
-
 def feed(req):
+    # only for an admin who sees every car: a ring is about any car, and its counts, newest seq and the pace of its
+    # events would say when a car they may not see was busy or failing
+    if req.account is None or req.account["cars"] != "all":
+        raise not_allowed("What comes in on a connection is only for an admin who sees every car: it may be about "
+                          "any car.")
     cid = req.params["connection"]
     kind = kind_of(cid)
     if kind is None:
@@ -204,20 +197,23 @@ def feed(req):
         raise ApiError(404, "no_feed", "No such connection: it may have been removed.")
     n = newest(req, cid)
     car = _car_of(req, cid, kind)
-    every, shown = _viewer(req)
+    every = req.account is not None and req.account["cars"] == "all"
+
+    def shown(it):
+        if it["car"]:
+            return req.store.sees(req.account, it["car"])
+        return not it["_private"] or every
     first = max(1, n - CAPACITY + 1) if n else 1
     ring = [_item(req, cid, kind, i, car) for i in range(n, first - 1, -1)] if n else []
     now = req.now
     items, matching, nxt = [], 0, None
     kinds, minute, minute_err = {}, 0, 0
-    # an admin of some cars hears nothing of the others: the counts and the newest seq are of what they see
-    seen = ring if every else [it for it in ring if shown(it)]
-    for it in seen:
+    for it in ring:
         kinds[it["kind"]] = kinds.get(it["kind"], 0) + 1
         if now - 60_000 < it["at_ms"] <= now + 60_000:
             minute += 1
             minute_err += 0 if it["ok"] else 1
-        if not _matches(it, want_kind, ok, q):
+        if not shown(it) or not _matches(it, want_kind, ok, q):
             continue
         matching += 1
         if (before is not None and it["seq"] >= before) or (since is not None and it["seq"] <= since):
@@ -239,35 +235,24 @@ def feed(req):
         it["location_hidden"] = hide
         out.append(it)
     # since the dev server's made-up start, three days back
-    count = (n - (now - 3 * 86_400_000) // PACE[kind] if n else 0) if every else len(seen)
-    errs = sum(1 for it in seen if not it["ok"])
-    limited = sum(1 for it in seen if it["status"] == 429 or it["code"] == "rate_limited")
+    count = n - (now - 3 * 86_400_000) // PACE[kind] if n else 0
+    errs = sum(1 for it in ring if not it["ok"])
+    limited = sum(1 for it in ring if it["status"] == 429 or it["code"] == "rate_limited")
     return {
-        "connection": cid, "kind": kind, "read_ms": now, "items": out, "next": nxt,
-        "seq": seen[0]["seq"] if seen else 0, "kept": len(seen),
+        "connection": cid, "kind": kind, "read_ms": now, "items": out, "next": nxt, "seq": n, "kept": len(ring),
         "capacity": CAPACITY, "matching": matching,
         "totals": {"count": count, "errors": errs, "rate_limited": limited,
-                   "since_ms": seen[-1]["at_ms"] if seen else None, "last_minute": minute,
+                   "since_ms": ring[-1]["at_ms"] if ring else None, "last_minute": minute,
                    "last_minute_errors": minute_err,
                    "kinds": [{"kind": k, "count": v} for k, v in sorted(kinds.items(), key=lambda kv: (-kv[1], kv[0]))]},
     }
 
 
 def seqs(req):
-    """The `feed` live event's body for `req.account`: each connection's newest seq of what it sees (an admin of
-    some cars hears nothing of the others')."""
+    """The `feed` live event's body: each connection's newest seq."""
     from .overview import overview
-    every, shown = _viewer(req)
-    out = {}
-    for cid in [c["id"] for c in overview(req)["connections"] if kind_of(c["id"])]:
-        n = newest(req, cid)
-        if n and not every:
-            kind = kind_of(cid)
-            car = _car_of(req, cid, kind)
-            n = next((i for i in range(n, max(0, n - CAPACITY), -1) if shown(_item(req, cid, kind, i, car))), 0)
-        if n:
-            out[cid] = n
-    return {"seqs": out}
+    ids = [c["id"] for c in overview(req)["connections"] if kind_of(c["id"])]
+    return {"seqs": {cid: newest(req, cid) for cid in ids if newest(req, cid)}}
 
 
 def register(router):

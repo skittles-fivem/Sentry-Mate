@@ -209,8 +209,8 @@ async fn can_logs_are_filtered_added_up_and_downloaded_and_feeds_hide_positions(
     assert_eq!(older["items"].as_array().unwrap().len(), 2);
     assert_eq!(older["items"][1]["kind"], "vehicle_list");
     assert_eq!(watch.get(&format!("/api/v1/integrations/connections/{conn}/feed")).await.status, 403);
-    // an admin of some cars only: an item about another car is not there at all (its values say how that car is),
-    // nor one that names no car but says where a car is; nor in the counts and the newest seq
+    // an admin of some cars only has no connection feeds: a ring is about any car, and its counts, newest seq and
+    // the pace of its events would say when a car they may not see was busy or failing
     let other = car_id + 1000;
     model::feed::push(conn, model::feed::Entry::new(5_000, "message").car(Some(other)).field("soc", 81.0));
     let r = admin
@@ -226,17 +226,17 @@ async fn can_logs_are_filtered_added_up_and_downloaded_and_feeds_hide_positions(
         .post("/api/v1/session", serde_json::json!({ "name": "fleet", "password": "a long enough password here" }))
         .await;
     assert_eq!(r.status, 200, "{}", r.text());
+    for path in
+        [format!("/api/v1/integrations/connections/{conn}/feed"), "/api/v1/integrations/connections/tiles/feed".into()]
+    {
+        let r = some.get(&path).await;
+        assert_eq!((r.status, r.code().as_deref()), (403, Some("not_allowed")), "{path}");
+    }
+    // their own car's CAN logs stay theirs
+    assert_eq!(some.get(&format!("/api/v1/cars/{car}/logs")).await.status, 200);
+    // the admin of every car: every item, counted since the server started
     let full = ok(&mut admin, &format!("/api/v1/integrations/connections/{conn}/feed?q=81")).await;
     assert_eq!(full["items"].as_array().unwrap().len(), 1, "the admin of every car sees it");
-    let f = ok(&mut some, &format!("/api/v1/integrations/connections/{conn}/feed")).await;
-    let seen: Vec<u64> = f["items"].as_array().unwrap().iter().map(|i| i["at_ms"].as_u64().unwrap()).collect();
-    assert_eq!(seen, vec![4_000, 2_000, 1_000], "{f}");
-    assert_eq!(f["matching"], 3);
-    assert_eq!(f["items"][1]["fields"]["lat"], 45.5, "their own car's place");
-    assert_eq!((&f["kept"], &f["totals"]["count"], &f["totals"]["errors"]), (&3.into(), &3.into(), &1.into()));
-    assert_eq!(f["seq"], f["items"][0]["seq"], "the newest they see");
-    assert_eq!(ok(&mut admin, &format!("/api/v1/integrations/connections/{conn}/feed")).await["totals"]["count"], 5);
-    // the other car busy and failing says nothing to them: the same page, the same live seq
     let now = s.app.now();
     for k in 0..20 {
         model::feed::push(
@@ -244,33 +244,29 @@ async fn can_logs_are_filtered_added_up_and_downloaded_and_feeds_hide_positions(
             model::feed::Entry::new(now - 1_000 + k, "vehicle_data").car(Some(other)).ok(false).status(Some(429)),
         );
     }
-    let mut again = ok(&mut some, &format!("/api/v1/integrations/connections/{conn}/feed")).await;
-    let mut before = f.clone();
-    for v in [&mut again, &mut before] {
-        v.as_object_mut().unwrap().remove("read_ms");
-    }
-    assert_eq!(again, before, "nothing of the other car's burst");
     let full = ok(&mut admin, &format!("/api/v1/integrations/connections/{conn}/feed")).await;
     assert_eq!((&full["totals"]["count"], &full["totals"]["last_minute_errors"]), (&25.into(), &20.into()));
-    let app = s.app.clone();
-    let send = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        app.events.publish(web::events::Event::Feed { newest: std::sync::Arc::new(model::feed::newest()) });
-    });
+    assert_eq!(full["seq"], full["items"][0]["seq"]);
+    // the live `feed` event: to the admin of every car, never to an admin of some cars
+    let publish = |app: web::AppState| {
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                app.events.publish(web::events::Event::Feed { newest: Arc::new(model::feed::newest()) });
+            }
+        })
+    };
+    let send = publish(s.app.clone());
     let theirs = some.events_for(1_500).await;
     send.await.unwrap();
-    let want = format!("\"{conn}\":{}", f["seq"]);
-    assert!(theirs.contains("event: feed") && theirs.contains(&want), "{theirs}");
-    let app = s.app.clone();
-    let send = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        app.events.publish(web::events::Event::Feed { newest: std::sync::Arc::new(model::feed::newest()) });
-    });
+    assert!(theirs.contains("200 OK") && !theirs.contains("event: feed"), "{theirs}");
+    let send = publish(s.app.clone());
     let everyone = admin.events_for(1_500).await;
     send.await.unwrap();
-    assert!(everyone.contains(&format!("\"{conn}\":{}", full["seq"])), "{everyone}");
-    let found = ok(&mut some, &format!("/api/v1/integrations/connections/{conn}/feed?q=81")).await;
-    assert_eq!(found["items"].as_array().unwrap().len(), 0);
+    assert!(
+        everyone.contains("event: feed") && everyone.contains(&format!("\"{conn}\":{}", full["seq"])),
+        "{everyone}"
+    );
     // an account's ring is there only while the account is (ids are used again)
     let r = admin.get("/api/v1/integrations/connections/tesla:tq_gone/feed").await;
     assert_eq!((r.status, r.code().as_deref()), (404, Some("no_feed")));

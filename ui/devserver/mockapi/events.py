@@ -154,7 +154,7 @@ class EventHub:
             self.seq += 1
             return self.seq
 
-    def publish(self, event, data, car=None, account_id=None, admins_only=False, per=None):
+    def publish(self, event, data, car=None, account_id=None, admins_only=False, every_car=False):
         st = self.app.store
         with self.lock:
             targets = list(self.streams)
@@ -166,7 +166,9 @@ class EventHub:
                 continue
             if car is not None and not st.sees(acc, car):
                 continue
-            s.push(event, per(acc) if per else data)
+            if every_car and acc.get("cars") != "all":
+                continue
+            s.push(event, data)
 
     def account_cars_changed(self, account, old, new, prefs):
         """An account's car list changed: its streams get a `fleet` event per car added or removed (one
@@ -303,13 +305,6 @@ class EventHub:
         req.client_ip = None
         return [(("feed",), "feed", None, True, feeds.seqs(req), FEED_GAP_S)]
 
-    def _feed_for(self, account):
-        from .conventions import Req
-        from .resources import feeds
-        req = Req(self.app, "GET", "/api/v1/events", {}, {}, b"", {}, {"account": account})
-        req.client_ip = None
-        return feeds.seqs(req)
-
     def _storage(self):
         v, _ = self._get("/api/v1/system/storage")
         v["compaction"] = self._compaction(False)
@@ -351,9 +346,8 @@ class EventHub:
         now = time.monotonic()
         for topic, name, car, admins_only, data, gap in out:
             if self.throttle.offer(topic, data, gap, now):
-                # `feed` is each admin's own: the newest of what they see
-                per = self._feed_for if name == "feed" else None
-                self.publish(name, data, car=car, admins_only=admins_only, per=per)
+                # `feed` only for admins who see every car (a ring is about any car)
+                self.publish(name, data, car=car, admins_only=admins_only, every_car=name == "feed")
 
     def tick(self):
         app = self.app
