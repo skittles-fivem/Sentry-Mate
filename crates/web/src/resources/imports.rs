@@ -1580,6 +1580,13 @@ fn start_can(app: &AppState, all: &Imports, e: Arc<Engine>, mut j: Job) -> ApiRe
     Ok((view, j.name))
 }
 
+/// Whether an admin may know of a lot: it came off and went to no car the admin does not see (an admin limited to some
+/// cars is never told of another car's rows, by a list, an answer or an error). `GET /import-holds` lists only these;
+/// the POSTs answer any other lot as one that does not exist.
+fn lot_seen(v: &crate::ctx::Viewer, h: &engine::rehome::Held) -> bool {
+    [h.from_car, h.to_car].into_iter().flatten().all(|c| v.sees(c))
+}
+
 /// A lot of rows that waits for a car, as `/imports` and `/import-holds` write it.
 fn lot_view(h: &engine::rehome::Held) -> Value {
     json!({
@@ -1659,7 +1666,7 @@ async fn holds(State(app): State<AppState>, Admin(v): Admin, q: Params) -> ApiRe
             let fits = engine::rehome::suggest_cars(&e, &sees).map_err(|x| ApiError::server(x.to_string()))?;
             Ok(held
                 .iter()
-                .filter(|h| [h.from_car, h.to_car].into_iter().flatten().all(|c| v.sees(c)))
+                .filter(|h| lot_seen(&v, h))
                 .map(|h| {
                     let mut v = lot_view(h);
                     v["suggest"] = match fits.get(&h.id) {
@@ -1694,11 +1701,12 @@ async fn assign_hold(
     };
     let e = app.service::<Engine>()?;
     let all = imports(&app)?;
-    let (e2, h2) = (e.clone(), hold.clone());
+    let (e2, h2, v2) = (e.clone(), hold.clone(), v.clone());
     let (lot, mv) = with_jobs(&app, move |app, all| {
         let db = e2.db();
         let h = engine::rehome::held(db, &h2)
             .map_err(|x| ApiError::server(x.to_string()))?
+            .filter(|h| lot_seen(&v2, h))
             .ok_or_else(|| ApiError::not_found("no_such_hold"))?;
         if h.status == "assigned" {
             return Err(ApiError::conflict("already_assigned", "These rows went to a car already."));
@@ -1797,12 +1805,14 @@ async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBo
     let all = imports(&app)?;
     let e2 = e.clone();
     let word2 = word.clone();
+    let v2 = v.clone();
     let (lots, mv, total) = with_jobs(&app, move |app, all| {
         let db = e2.db();
         let mut lots = Vec::with_capacity(ids.len());
         for id in &ids {
             let h = engine::rehome::held(db, id)
                 .map_err(|x| ApiError::server(x.to_string()))?
+                .filter(|h| lot_seen(&v2, h))
                 .ok_or_else(|| ApiError::not_found("no_such_hold"))?;
             lots.push(h);
         }

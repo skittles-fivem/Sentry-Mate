@@ -731,13 +731,17 @@ def suggestions(req, holds):
     return out
 
 
+def lot_seen(req, h):
+    """Whether the account may know of a lot: it came off and went to no car the account does not see. The list shows
+    only these; the POSTs answer any other lot as one that does not exist (as the real server)."""
+    return all(req.store.sees(req.account, c) for c in (h.get("from_car"), h.get("to_car")) if c)
+
+
 def list_holds(req):
     """`GET /import-holds`: every lot of imported rows that waits for a car (or waited), oldest first, each with the
     car its rows fit (`suggest`)."""
     # an admin limited to some cars gets no lot that came off or went to a car it does not see
-    holds = sorted((h for h in req.store.holds.values()
-                    if all(req.store.sees(req.account, c) for c in (h.get("from_car"), h.get("to_car")) if c)),
-                   key=lambda h: int(h["hold"][1:]))
+    holds = sorted((h for h in req.store.holds.values() if lot_seen(req, h)), key=lambda h: int(h["hold"][1:]))
     sug = suggestions(req, holds)
     return {"items": [dict(copy.deepcopy(h), suggest=sug.get(h["hold"])) for h in holds], "next": None}
 
@@ -760,7 +764,7 @@ def assign_holds(req):
     if m not in HOLD_WORDS and not (req.ds.exists(m) and st.sees(req.account, m)):
         raise invalid({"match": 'A car id, "new", "ignore" or "wait".'})
     lots = [st.holds.get(x) for x in ids]
-    if any(h is None for h in lots):
+    if any(h is None or not lot_seen(req, h) for h in lots):
         raise not_found("no_such_hold", "There is no such lot of rows.")
     if any(h["status"] == "assigned" for h in lots):
         raise conflict("already_assigned", "Some of these rows went to a car already.")
@@ -803,7 +807,7 @@ def assign_hold(req):
     """`POST /import-holds/{hold}` `{ match: car | "new" | "ignore" | "wait" }`."""
     st = req.store
     h = st.holds.get(req.params["hold"])
-    if h is None:
+    if h is None or not lot_seen(req, h):
         raise not_found("no_such_hold", "There is no such lot of rows.")
     body = req.json()
     if set(body) - {"match"} or not isinstance(body.get("match"), str):

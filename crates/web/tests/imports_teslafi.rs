@@ -667,5 +667,21 @@ async fn a_lot_is_suggested_the_one_car_its_odometer_fits_and_never_assigned() {
     assert!(!seen.to_string().contains(&format!("\"c{twin}\"")), "the hidden car's id is nowhere: {seen}");
     assert!(seen["items"].as_array().unwrap().iter().all(|h| h["hold"] != far), "{seen}");
     assert!(seen["items"].as_array().unwrap().iter().any(|h| h["name"] == "Old Car"), "{seen}");
+    // nor can it reach that lot by its id: no such lot (not "already assigned"), alone or with one it sees, and
+    // nothing changes
+    let old_hold = seen["items"].as_array().unwrap().iter().find(|h| h["name"] == "Old Car").unwrap()["hold"].clone();
+    let far_id = far.as_str().unwrap();
+    let r = limited.post(&format!("/api/v1/import-holds/{far_id}"), json!({ "match": "wait" })).await;
+    assert_eq!((r.status, r.code().as_deref()), (404, Some("no_such_hold")), "{}", r.text());
+    assert!(!r.text().contains(&format!("c{twin}")), "{}", r.text());
+    let r = limited.post("/api/v1/import-holds", json!({ "holds": [old_hold, far], "match": "ignore" })).await;
+    assert_eq!((r.status, r.code().as_deref()), (404, Some("no_such_hold")), "{}", r.text());
+    let after = admin.get("/api/v1/import-holds").await.json();
+    let lot = |id: &Value| after["items"].as_array().unwrap().iter().find(|h| &h["hold"] == id).unwrap().clone();
+    assert_eq!(
+        (lot(&far)["status"].as_str(), lot(&far)["to_car"].clone()),
+        (Some("assigned"), json!(format!("c{twin}")))
+    );
+    assert_eq!(lot(&old_hold)["status"], "waiting", "{after}");
     let _ = holds;
 }

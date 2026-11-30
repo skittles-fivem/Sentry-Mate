@@ -418,6 +418,22 @@ class ImportHolds(ServerCase):
         log = c.get("/api/v1/audit?limit=20")["items"]
         self.assertIn("import-rows-moved", [r["action"] for r in log])
 
+    def test_an_admin_limited_to_some_cars_is_never_told_of_another_cars_lots(self):
+        c = self.c
+        c.json("POST", "/api/v1/accounts", {"name": "lim", "password": "made-up-pass-9", "role": "admin", "cars": ["c2"],
+                                            "confirm_password": "sentry-mate-dev"}, expect=201)
+        lim = self.server.client()
+        lim.json("POST", "/api/v1/session", {"name": "lim", "password": "made-up-pass-9"})
+        # h1 came off Comet (c1), which it does not see: not listed, and no such lot by its id, alone or with one it sees
+        seen = lim.get("/api/v1/import-holds")["items"]
+        self.assertNotIn("h1", [h["hold"] for h in seen])
+        self.assertNotIn('"c1"', str(seen).replace("'", '"'))
+        self.assertEqual({str(h["suggest"]) for h in seen}, {str({"car": "c2", "why": "odometer"})}, "Maple it sees")
+        lim.error("POST", "/api/v1/import-holds/h1", 404, "no_such_hold", body={"match": "wait"})
+        lim.error("POST", "/api/v1/import-holds", 404, "no_such_hold", body={"holds": ["h2", "h1"], "match": "ignore"})
+        everything = {h["hold"]: h for h in c.get("/api/v1/import-holds")["items"]}
+        self.assertEqual((everything["h1"]["status"], everything["h2"]["status"]), ("waiting", "waiting"))
+
     def test_many_lots_suggested_and_given_a_car_at_once(self):
         c = self.c
         holds = [h for h in c.get("/api/v1/import-holds")["items"] if h["import"] in ("im3", "im4")]
