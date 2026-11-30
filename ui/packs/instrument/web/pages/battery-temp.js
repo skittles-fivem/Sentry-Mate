@@ -2,17 +2,18 @@
 // shown. Plain functions on plain values (no page, no units: everything is °C and epoch ms), so the rules can be
 // tested on their own and the thresholds tuned in one place from the owner's own logs.
 
-// The Temperatures card's bar: always 0 to 60 °C (32 to 140 °F), so the pack's whole life fits on it: the cold
-// range (below the snowflake's COLD.on_c) in blue, the everyday normal range, and the 45 to 60 °C Tesla holds the
-// pack at on purpose while it is warmed for Supercharging or fast charging. While it is, that band is the normal one
-// and only above 60 °C is it marked high; otherwise above 40 °C is. A reading above the bar's end stretches the bar
-// (never clipped).
+// The Temperatures card's bar: always 0 to 65 °C (32 to 149 °F), so the pack's whole life fits on it: the cold
+// range (below the snowflake's COLD.on_c) in blue, the everyday normal range, and the Supercharging band. Tesla
+// publishes no figure; owners' logs (Scan My Tesla, TMC) show nickel packs preconditioned to about 46-48 °C (LFP to
+// about 42 °C) and peaking at 55-58 °C late in a V3 session, so the band is 40 to 60 °C and the bar ends a little above
+// it. While the pack is warmed for Supercharging or fast charging that band is the normal one and only above 60 °C is
+// it marked high; otherwise above 40 °C is. A reading above the bar's end stretches the bar (never clipped).
 export const BATTERY_RANGE = {
-  normal: { max: 60, band: [15, 35], high: 40 },
-  hot: { max: 60, band: [45, 60], high: 60 },
+  normal: { max: 65, band: [15, 35], high: 40 },
+  hot: { max: 65, band: [40, 60], high: 60 },
 };
 /** The Supercharging band shown on the battery's bar at all times (°C). */
-export const SUPERCHARGE_BAND = [45, 60];
+export const SUPERCHARGE_BAND = [40, 60];
 
 /**
  * The battery bar's range now: { max, band: [lo, hi], high, reason } (°C). hot: DC charging (`dc`), or

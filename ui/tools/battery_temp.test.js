@@ -1,6 +1,6 @@
 // The car overview's battery temperature (ui/packs/instrument/web/pages/battery-temp.js and the Temperatures card):
-//   - the bar's range: always 0 to 60 °C, with the cold range (below 10 °C), the everyday 15 to 35 °C and the
-//     Supercharging 45 to 60 °C shaded; 45 to 60 °C is the normal band while the pack is preconditioned for
+//   - the bar's range: always 0 to 65 °C, with the cold range (below 10 °C), the everyday 15 to 35 °C and the
+//     Supercharging 40 to 60 °C shaded; 40 to 60 °C is the normal band while the pack is preconditioned for
 //     Supercharging or DC charging; a hotter reading stretches the bar and is never clipped; only above 40 °C (60 °C
 //     while warmed) is it marked high;
 //   - the cold-battery snowflake: on below 10 °C, off above 15 °C (no flicker between); a spell keeps its variant
@@ -29,26 +29,26 @@ const Q = 900_000;
 test('the battery bar widens while the pack is warmed, and stretches to fit', async () => {
   const { batteryRange, batteryHigh } = await import(MODULE);
   const plain = batteryRange({ batteryC: 30 });
-  assert.deepEqual([plain.max, plain.band, plain.high, plain.reason], [60, [15, 35], 40, null]);
+  assert.deepEqual([plain.max, plain.band, plain.high, plain.reason], [65, [15, 35], 40, null]);
   assert.ok(batteryHigh(41, plain) && !batteryHigh(40, plain));
   const pre = batteryRange({ preconditioning: true, batteryC: 58 });
-  assert.deepEqual([pre.max, pre.band, pre.reason], [60, [45, 60], 'preconditioning for Supercharging']);
+  assert.deepEqual([pre.max, pre.band, pre.reason], [65, [40, 60], 'preconditioning for Supercharging']);
   assert.ok(!batteryHigh(58, pre), 'a warmed pack at 58 °C (137 °F) is normal');
   assert.ok(batteryHigh(61, pre));
   assert.equal(batteryRange({ dc: true }).reason, 'fast charging');
   // the flag is also on while a cold pack is heated (or the cabin preconditioned): Supercharger warming only once
   // the pack is above 40 °C
   const heating = batteryRange({ preconditioning: true, batteryC: 5 });
-  assert.deepEqual([heating.max, heating.band, heating.reason], [60, [15, 35], null]);
+  assert.deepEqual([heating.max, heating.band, heating.reason], [65, [15, 35], null]);
   assert.equal(batteryRange({ preconditioning: true, batteryC: 40 }).reason, null);
   assert.equal(batteryRange({ preconditioning: true }).reason, null, 'no reading: not taken as warmed');
   const warmed = batteryRange({ preconditioning: true, batteryC: 50 });
-  assert.deepEqual([warmed.max, warmed.band, warmed.reason], [60, [45, 60], 'preconditioning for Supercharging']);
-  // never clipped: 68 °C stretches the bar to 70, 61 °C without warming to 65; 60 °C fits as it is
+  assert.deepEqual([warmed.max, warmed.band, warmed.reason], [65, [40, 60], 'preconditioning for Supercharging']);
+  // never clipped: 68 °C stretches the bar to 70, 66 °C to 70; 65 °C fits as it is
   assert.equal(batteryRange({ dc: true, batteryC: 68 }).max, 70);
-  assert.equal(batteryRange({ batteryC: 61 }).max, 65);
-  assert.equal(batteryRange({ batteryC: 60 }).max, 60);
-  assert.equal(batteryRange({ batteryC: 40 }).max, 60);
+  assert.equal(batteryRange({ batteryC: 66 }).max, 70);
+  assert.equal(batteryRange({ batteryC: 65 }).max, 65);
+  assert.equal(batteryRange({ batteryC: 40 }).max, 65);
 });
 
 test('a cold spell: on below 10 °C, off above 15 °C, one variant per spell', async () => {
@@ -164,26 +164,26 @@ test('the Temperatures card: a warmed pack, a too-hot one and the three snowflak
   try {
     for (const phone of [false, true]) {
       const size = phone ? 'phone' : 'desktop';
-      // preconditioned at 58 °C: the bar runs to 60 °C (140 °F) with its three bands, not marked high
+      // preconditioned at 58 °C: the bar runs to 65 °C (149 °F) with its three bands, not marked high
       let o = await overview(browser, server, { batteryC: 58, pre: true, phone });
       await o.card.scrollIntoViewIfNeeded();
       const axis = await o.card.locator('.temp-axis').textContent();
-      assert.match(axis, /(60|140)\D*$/, axis);
+      assert.match(axis, /(65|149)\D*$/, axis);
       assert.match(axis, /cold.*normal.*Supercharging/, axis);
-      assert.match(await o.card.locator('.temp-note').textContent(), /^While preconditioning for Supercharging, (45|113)\D+ to (60|140)\D+ is normal for the battery\.$/);
+      assert.match(await o.card.locator('.temp-note').textContent(), /^While preconditioning for Supercharging, (40|104)\D+ to (60|140)\D+ is normal for the battery\.$/);
       assert.equal(await battery(o.card).evaluate((e) => e.classList.contains('is-high')), false);
       const bands = await battery(o.card).locator('.temp-band').evaluateAll((es) => es.map((e) => [e.className, e.style.getPropertyValue('--x'), e.style.getPropertyValue('--w')]));
-      const at = (lo, hi) => [`${(lo / 60 * 100).toFixed(1)}%`, `${((hi - lo) / 60 * 100).toFixed(1)}%`];
-      assert.deepEqual(bands, [['temp-band temp-band--cold', ...at(0, 10)], ['temp-band', ...at(15, 35)], ['temp-band temp-band--super', ...at(45, 60)]]);
+      const at = (lo, hi) => [`${(lo / 65 * 100).toFixed(1)}%`, `${((hi - lo) / 65 * 100).toFixed(1)}%`];
+      assert.deepEqual(bands, [['temp-band temp-band--cold', ...at(0, 10)], ['temp-band', ...at(15, 35)], ['temp-band temp-band--super', ...at(40, 60)]]);
       assert.equal(await battery(o.card).locator('.temp-snow').count(), 0, 'warm: no snowflake');
       assert.equal(o.reads.series, 0, 'warm: no history read');
       if (SHOTS) await o.card.screenshot({ path: path.join(SHOTS, `temps-preconditioning-${size}.png`), animations: 'disabled' });
       assert.deepEqual(o.errors, []);
       await o.context.close();
 
-      // a cold pack heated (the same flag): the same 0 to 60 °C bar, no Supercharging note
+      // a cold pack heated (the same flag): the same 0 to 65 °C bar, no Supercharging note
       o = await overview(browser, server, { batteryC: 5, pre: true, coldFrom: 0, phone });
-      assert.match(await o.card.locator('.temp-axis').textContent(), /(60|140)\D*$/);
+      assert.match(await o.card.locator('.temp-axis').textContent(), /(65|149)\D*$/);
       assert.equal(await o.card.locator('.temp-note').count(), 0);
       await o.context.close();
 
