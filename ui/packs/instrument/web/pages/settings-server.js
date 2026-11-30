@@ -863,6 +863,7 @@ export async function mount(ctx) {
     if (kept) [...storList.querySelectorAll('[data-fk]')].find((el) => el.getAttribute('data-fk') === kept)?.focus();
   }
   let storPollErr = null;
+  let storOpenedFor = null; // what the Storage fold was last opened for
   function paintStorage() {
     const d = S.storage;
     const c = d?.compaction || null;
@@ -881,7 +882,11 @@ export async function mount(ctx) {
     const unread = !d && !!S.storageErr;
     storFold?.say(running ? 'Compacting…' : failed ? 'The last compaction failed' : unread ? 'Could not read the space on disk'
       : d ? `${num(d.total_disk_bytes)} on disk · ${num(d.free_bytes)} free` : '', failed || unread ? 'warn' : null);
-    if (running || failed || unread) storFold?.open();
+    // opened when a pass starts, a pass fails or the read fails, once for each (a poll or an event that says the same
+    // again leaves it as the reader left it: closed, if they closed it)
+    const why = running ? `run:${c?.started_ms ?? ''}` : failed ? `failed:${c?.finished_ms ?? ''}` : unread ? 'unread' : null;
+    if (why && why !== storOpenedFor) storFold?.open();
+    storOpenedFor = why;
     const p = compactionProgress(c, { now: ctx.api.now?.() ?? Date.now(), bytes });
     if (storLine.classList.contains('is-running') !== running) storLine.classList.toggle('is-running', running);
     const bad = !running && c?.status === 'failed';

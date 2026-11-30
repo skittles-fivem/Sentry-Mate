@@ -9,7 +9,8 @@
 //     in a box of fixed height; the list is not drawn again while nothing in it changed, so a focused choice keeps
 //     its focus;
 //   - every explanation that is no longer on the page is behind a focusable "i" (a toggletip) that the keyboard opens;
-//   - a compaction that failed is not hidden in its closed fold: the fold's line warns and the fold is open;
+//   - a compaction that failed is not hidden in its closed fold: the fold's line warns and the fold is open, once (a
+//     reader who closes it again is not overruled by the next read of the same failure);
 //   - a link to #storage while the page is open opens that fold and scrolls to it.
 // Run: node --test ui/tools/settings-compact.test.js. Skipped when Playwright is not installed.
 'use strict';
@@ -26,9 +27,9 @@ let playwright = null;
 try { playwright = require('playwright'); } catch { /* not installed: skip */ }
 const SKIP = !playwright && 'Playwright is not installed';
 
-function devServer(extra = []) {
+function devServer(extra = [], { freeze = true } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn('python3', [path.join(UI_DIR, 'devserver', 'serve.py'), '--pack', PACK, '--port', '0', '--freeze-clock', ...extra], { cwd: REPO_DIR, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn('python3', [path.join(UI_DIR, 'devserver', 'serve.py'), '--pack', PACK, '--port', '0', ...(freeze ? ['--freeze-clock'] : []), ...extra], { cwd: REPO_DIR, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '', err = '';
     const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`no dev server in 60 s: ${err}`)); }, 60000);
     child.stderr.on('data', (d) => { err = (err + d).slice(-5000); });
@@ -108,8 +109,15 @@ test('Server and access: a compaction that failed opens the Storage fold with a 
   try {
     const context = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
     const page = await context.newPage();
+    // no live stream: the page reads the detail again every 30 s by itself (the same failure each time)
+    await page.route('**/api/v1/events**', (route) => route.abort());
+    let reads = 0;
     await page.route('**/api/v1/system/storage/detail', async (route) => {
-      const res = await route.fetch();
+      reads++;
+      // (asked for in full each time: a 304 has no body to change)
+      const headers = { ...route.request().headers() };
+      delete headers['if-none-match']; delete headers['if-modified-since'];
+      const res = await route.fetch({ headers });
       const d = await res.json();
       Object.assign(d.compaction, { status: 'failed', step: null, error: 'No space left on the disk (made up).' });
       await route.fulfill({ response: res, json: d });
@@ -119,6 +127,15 @@ test('Server and access: a compaction that failed opens the Storage fold with a 
     const fold = page.locator('details.ss-fold', { has: page.locator('#storage') });
     assert.equal(await fold.evaluate((d) => d.open), true, 'open');
     assert.match(await fold.locator('.ss-fold-sum.is-warn').innerText(), /compaction failed/i);
+    // closed by the reader, it stays closed while the same failure is read again
+    await fold.locator('summary').click();
+    const first = reads;
+    const until = Date.now() + 45000;
+    while (reads === first && Date.now() < until) await page.waitForTimeout(500);
+    assert.ok(reads > first, 'the detail was read again');
+    await page.waitForTimeout(500);
+    assert.match(await fold.locator('.ss-fold-sum.is-warn').innerText(), /compaction failed/i, 'still failed');
+    assert.equal(await fold.evaluate((d) => d.open), false, 'the reader closed it, and it stays closed');
     await context.close();
   } finally {
     await server.stop();
