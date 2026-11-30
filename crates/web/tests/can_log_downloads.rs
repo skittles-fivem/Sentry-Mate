@@ -123,12 +123,12 @@ async fn can_logs_are_filtered_added_up_and_downloaded_and_feeds_hide_positions(
     // every turn running is this admin's, and one more of theirs waits: the next is refused at once
     let mut held = Vec::new();
     for _ in 0..web::heavy::RUNNING {
-        held.push(s.app.heavy.turn(id.into()).await.unwrap());
+        held.push(s.app.heavy.turn(id).await.unwrap());
     }
     let app = s.app.clone();
     let waiting = tokio::spawn(async move {
         for _ in web::heavy::RUNNING..web::heavy::PER_ACCOUNT {
-            drop(app.heavy.turn(id.into()).await);
+            drop(app.heavy.turn(id).await);
         }
     });
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
