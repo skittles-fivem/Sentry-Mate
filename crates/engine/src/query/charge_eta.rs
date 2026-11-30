@@ -233,6 +233,12 @@ const SANE_SHARE: f64 = 0.06;
 /// Charging at 99 % or more of the target needs nothing more.
 const DONE_PCT: f64 = 0.5;
 
+/// Less than this to go (kWh) is nothing to go.
+const NOTHING_KWH: f64 = 0.2;
+
+/// The % still to go asks for clearly more than nothing at this much (kWh).
+const CLEARLY_KWH: f64 = 0.5;
+
 impl Charging<'_> {
     /// The energy to add by the % still to go, kWh.
     fn by_limit(&self, target: f64) -> Option<f64> {
@@ -275,6 +281,8 @@ impl Charging<'_> {
     pub fn eta(&self) -> Eta {
         let target = if self.to_full { Some(100.0) } else { self.limit_pct };
         let by_limit = target.and_then(|t| self.by_limit(t));
+        // below the target by the battery % (unknown when the % or the target is)
+        let below = self.soc.zip(target).map(|(s, t)| s < t - DONE_PCT);
         // the car's own figure first, when it is sane
         let can = self.can_to_go_kwh.filter(|k| {
             let inside = self.usable_kwh.is_none_or(|u| (0.0..=u * 1.02).contains(k));
@@ -282,16 +290,19 @@ impl Charging<'_> {
                 (Some(b), Some(u)) => (k - b).abs() <= SANE_SHARE * u,
                 _ => !self.to_full,
             };
-            *k >= 0.0 && inside && agrees
+            // (a "nothing to go" while the % is clearly below the target, or the % still to go clearly asks for
+            // more, is the car's figure gone quiet, not a charge that is done: it would read 0 min and done now)
+            let nothing = *k < NOTHING_KWH && (below == Some(true) || by_limit.is_some_and(|b| b >= CLEARLY_KWH));
+            *k >= 0.0 && inside && agrees && !nothing
         });
         let (to_add_kwh, to_add_basis) = match (can, by_limit) {
             (Some(k), _) => (Some(k), Some(ToAddBasis::Can)),
             (None, Some(b)) => (Some(b), Some(ToAddBasis::Limit)),
             _ => (None, None),
         };
-        let done = match (self.soc, target) {
-            (Some(s), Some(t)) => s >= t - DONE_PCT,
-            _ => to_add_kwh.is_some_and(|k| k < 0.2),
+        let done = match below {
+            Some(below) => !below,
+            None => to_add_kwh.is_some_and(|k| k < NOTHING_KWH),
         };
         let power = self.power_kw.filter(|p| *p >= MIN_KW);
         let (minutes, basis) = if done {
@@ -314,7 +325,8 @@ impl Charging<'_> {
             target_pct: target,
             to_add_kwh: to_add_kwh.map(|k| (k * 100.0).round() / 100.0),
             to_add_basis,
-            minutes: minutes.map(|m| m.round()),
+            // (0 min is "done": a charge that is not done takes at least a minute more)
+            minutes: minutes.map(|m| if done { m.round() } else { m.round().max(1.0) }),
             basis,
         }
     }
@@ -374,6 +386,28 @@ mod tests {
         // CAN alone, no battery % and no limit: the car's figure stands
         let c = Charging { soc: None, limit_pct: None, can_to_go_kwh: Some(30.0), ..base() };
         assert_eq!(c.eta().to_add_kwh, Some(30.0));
+    }
+
+    #[test]
+    fn a_cars_energy_to_go_of_nothing_below_the_target_is_not_believed_and_the_time_is_never_0_until_done() {
+        // 89 % towards 90 % of 75 kWh: 0.75 kWh to go by the %, inside the 6 % window of the pack, yet not 0
+        let c = Charging { soc: Some(89.0), can_to_go_kwh: Some(0.0), ..base() };
+        let eta = c.eta();
+        assert_eq!((eta.to_add_kwh, eta.to_add_basis), (Some(0.75), Some(ToAddBasis::Limit)));
+        assert_eq!((eta.minutes, eta.basis), (Some(4.0), Some(Basis::Power)));
+        // no pack energy known: the % alone says the charge is not done, so the car's 0 is no figure
+        let c = Charging { usable_kwh: None, can_to_go_kwh: Some(0.1), ..base() };
+        let eta = c.eta();
+        assert_eq!((eta.to_add_kwh, eta.minutes), (None, None));
+        // no battery %: the car's 0 stands and says done
+        let c = Charging { soc: None, can_to_go_kwh: Some(0.0), ..base() };
+        assert_eq!(c.eta().minutes, Some(0.0));
+        // at the target, the car's 0 is right
+        let c = Charging { soc: Some(89.8), can_to_go_kwh: Some(0.0), ..base() };
+        assert_eq!((c.eta().to_add_kwh, c.eta().minutes), (Some(0.0), Some(0.0)));
+        // a sliver to go at high power rounds to a minute, not to 0
+        let c = Charging { soc: Some(89.0), power_kw: Some(150.0), kind: Some(ChargeKind::Dc), ..base() };
+        assert_eq!(c.eta().minutes, Some(1.0));
     }
 
     #[test]
