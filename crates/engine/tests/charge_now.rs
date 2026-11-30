@@ -66,12 +66,14 @@ struct Charge {
     minutes_left: f64,
     status: f64,
     amps: f64,
+    soc: f64,
+    limit: f64,
     t0: u64,
 }
 
 impl Charge {
     fn new(to_go: f64, minutes_left: f64, t0: u64) -> Charge {
-        Charge { to_go, minutes_left, status: 3.0, amps: -27.5, t0 }
+        Charge { to_go, minutes_left, status: 3.0, amps: -27.5, soc: 25.0, limit: 90.0, t0 }
     }
 }
 
@@ -88,8 +90,8 @@ fn minute(i: u64, c: &Charge) -> (String, Vec<u8>, Vec<u8>) {
             [("BattVoltage132", 400.0), ("SmoothBattCurrent132", c.amps), ("ChargeHoursRemaining132", c.minutes_left)];
         log += &frame(t + 1, &pack);
         log += &frame(t + 2, &[("ChargeLineVoltage264", 238.0), ("ChargeLineCurrent264", 16.0)]);
-        log += &frame(t + 3, &[("SOCUI292", 25.0)]);
-        log += &frame(t + 4, &[("UI_chargeTerminationPct", 90.0)]);
+        log += &frame(t + 3, &[("SOCUI292", c.soc)]);
+        log += &frame(t + 4, &[("UI_chargeTerminationPct", c.limit)]);
         log += &frame(t + 6, &[("BMS_nominalFullPackEnergy", 78.0)]);
         log += &frame(t + 7, &[("BMS_energyBuffer", 3.0), ("BMS_energyToChargeComplete", c.to_go)]);
     }
@@ -197,6 +199,46 @@ fn a_charge_on_the_can_bus_alone_has_its_energy_and_its_time() {
 }
 
 #[test]
+fn a_car_charging_past_its_limit_is_charging_to_full() {
+    rt().block_on(async {
+        // 92 % with a limit of 90 % and still charging (as in Service mode's battery test before it is found); the
+        // car's figures not available
+        let c = Charge { soc: 92.0, ..Charge::new(65535.0, 0.0, lately()) };
+        let (_k, now) = can_charge(c).await;
+        let c = json(&now.charge);
+        assert_eq!(c["target_pct"], 100.0, "{c}");
+        // 8 % of 75 kWh usable
+        assert_eq!(c["to_full_kwh"]["value"], 6.0, "{c}");
+        assert_eq!(c["to_full_kwh_basis"], "limit");
+        assert!(c["to_full_min"]["value"].as_f64().unwrap() > 0.0, "{c}");
+        // at its limit (within 1 %) it is not
+        let (_k, now) = can_charge(Charge { soc: 90.5, ..Charge::new(65535.0, 0.0, lately()) }).await;
+        assert_eq!(json(&now.charge)["target_pct"], 90.0);
+    });
+}
+
+#[test]
+fn the_energy_added_is_the_charge_rows_even_when_the_tesla_api_counts_more() {
+    use tesla::Sink as _;
+    rt().block_on(async {
+        let (k, now) = can_charge(Charge::new(48.7, 0.0, lately())).await;
+        let car = k.db.car_for_key(KEY).unwrap().unwrap();
+        let row = json(&now.charge)["added_kwh"]["value"].as_f64().unwrap();
+        // the API's count of its session (its own measure, from when the car began) says more
+        let fixture = serde_json::json!({"charge_state": {"charge_limit_soc": 90, "charge_energy_added": 60.4,
+                                                          "charging_state": "Charging", "battery_level": 25}});
+        engine::TeslaSink::new(k.engine.clone())
+            .meta(car, &tesla::convert::reading(&fixture, wall_ms() - 20_000).meta)
+            .unwrap();
+        k.engine.idle().await;
+        let now = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+        let c = json(&now.charge);
+        assert_eq!(c["added_kwh"]["value"].as_f64().unwrap(), row, "the card says what the timeline's row says: {c}");
+        assert!((0.9..=1.2).contains(&row), "{c}");
+    });
+}
+
+#[test]
 fn the_cars_own_time_to_full_is_used_when_it_says_one_and_the_energy_by_the_percent_when_it_says_none() {
     rt().block_on(async {
         // 0x352 not available, the car says 250 min
@@ -283,7 +325,9 @@ fn a_charge_the_tesla_api_alone_tells_has_its_added_energy_and_the_cars_time() {
         k.engine.idle().await;
         let now = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
         let c = json(&now.charge);
-        assert_eq!(c["added_kwh"]["value"], 3.25, "{c}");
+        // the charge row made from the API's samples (11 kW added up over 9 minutes): the card says what the row
+        // says, though the API's own count of its session (3.25) is more
+        assert_eq!(c["added_kwh"]["value"], 1.65, "{c}");
         assert_eq!(c["limit_pct"]["value"], 90.0, "{c}");
         // the car's 250 min of 40 s ago: 249 min left, and done 250 min after the reading
         assert_eq!(c["to_full_min"]["value"], 249.0, "{c}");
