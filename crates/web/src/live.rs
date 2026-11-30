@@ -157,9 +157,13 @@ impl Watcher {
         }
         if self.clock() >= self.due.feed {
             let t0 = self.clock();
-            let seqs: serde_json::Map<String, Value> =
-                model::feed::seqs().into_iter().map(|(k, v)| (k, Value::from(v))).collect();
-            out.push((Topic::Feed, ("feed", None, true, json!({ "seqs": seqs }))));
+            // each stream is sent the newest of what its admin sees ([`Event::Feed`]); the whole is only compared
+            let newest = model::feed::newest();
+            let whole: Vec<Value> =
+                newest.iter().map(|n| json!([n.connection, n.all, n.open, n.cars])).collect::<Vec<_>>();
+            if self.throttle.offer(&Topic::Feed, &Value::from(whole), self.clock()) {
+                app.events.publish(Event::Feed { newest: Arc::new(newest) });
+            }
             self.due.feed = next(t0, self.clock(), FEED_GAP_MS);
         }
         if self.clock() >= self.due.storage {

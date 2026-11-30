@@ -85,7 +85,22 @@ class Feeds(ServerCase):
         self.assertEqual(a.get(FEED.format("teslamate_mqtt") + "?q=battery_level")["items"], [])
         everyone = self.c.get(FEED.format("teslamate_mqtt") + "?limit=500")
         self.assertTrue(everyone["items"])
-        self.assertEqual(mine["totals"]["count"], everyone["totals"]["count"], "the totals count the whole ring")
+        # nor in the counts and the newest seq: nothing says when c3 was busy or failing
+        self.assertTrue(everyone["totals"]["count"] and everyone["seq"])
+        self.assertEqual((mine["seq"], mine["kept"], mine["totals"]["count"], mine["totals"]["errors"],
+                          mine["totals"]["last_minute"], mine["totals"]["kinds"]), (0, 0, 0, 0, 0, []))
+        # the live `feed` event: theirs leaves TeslaMate out, an admin of every car's has it
+        from mockapi.conventions import Req
+        from mockapi.resources import feeds
+
+        def live(account):
+            req = Req(self.server.app, "GET", "/api/v1/events", {}, {}, b"", {}, {"account": account})
+            req.client_ip = None
+            return feeds.seqs(req)["seqs"]
+        fleet = next(x for x in self.server.app.store.accounts.values() if x["name"] == "fleet")
+        self.assertNotIn("teslamate_mqtt", live(fleet))
+        self.assertIn("tiles", live(fleet))
+        self.assertEqual(live({"id": "x", "role": "admin", "cars": "all"})["teslamate_mqtt"], everyone["seq"])
         # route topics are private too
         self.assertTrue(all("value" not in i["fields"] or i["fields"]["name"] not in ("latitude", "longitude")
                             for i in mine["items"]))

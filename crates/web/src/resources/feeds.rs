@@ -78,7 +78,9 @@ async fn feed(
         Some(c) => v.sees(c),
         None => i.private.is_empty() || all,
     };
-    let page = model::feed::page_shown(&id, &q, app.now(), &shown);
+    // for an admin of some cars, the counts and the newest seq are of what they see only (else a hidden car's
+    // burst of errors would show in them)
+    let page = model::feed::page_shown(&id, &q, app.now(), if all { None } else { Some(&shown) });
     let items: Vec<Value> = page
         .items
         .iter()
