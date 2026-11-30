@@ -34,7 +34,9 @@ use serde::{Deserialize, Serialize};
 /// 6: a car that charges is not asleep while its buses are quiet (for as long as its last sign of charging holds,
 /// [`crate::charge_carry_ms`]), and a quiet that ends within [`crate::MIN_ASLEEP_MS`] is no sleep; a charge goes on
 /// across a quiet gap, never across a pause or a hole.
-pub const RULES_VERSION: u32 = 6;
+/// 7: a CAN ideal range that cannot go with the rated range beside it is left out ([`crate::sample::ideal_range`]),
+/// and so is a 0 %, range or energy beside a figure that says otherwise ([`crate::sample::drop_false_zeros`]).
+pub const RULES_VERSION: u32 = 7;
 
 /// A drive's id: the car in the high 32 bits, its start (s since 1970) in the low ones. The same drive rebuilt keeps
 /// its id, and no two cars share one. (As a JSON number it is exact while car ids stay under 2^21; past that the API

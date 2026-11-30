@@ -47,7 +47,22 @@ pub const FIELDS: &[&str] = &[
 
 /// A field's value in a sample. The fields the samples do not hold yet (`usable_soc_pct`, the set points,
 /// `battery_heat_kw`, `fan_level`, `heading_deg`, and `climate`, whose column will be text) are null columns.
+///
+/// A battery %, range or energy of exactly 0 that another figure of the sample says is no reading is null
+/// ([`timeline::sample::drop_false_zeros`]: samples stored before it, and the imports' and APIs'), so a chart never
+/// draws the car empty where it was not.
 fn get(s: &Sample, f: &str) -> Option<f64> {
+    let v = get_raw(s, f);
+    if v == Some(0.0) && matches!(f, "soc_pct" | "soc_bms_pct" | "range_km" | "ideal_range_km" | "energy_remaining_kwh")
+    {
+        let mut c = s.clone();
+        timeline::sample::drop_false_zeros(&mut c);
+        return get_raw(&c, f);
+    }
+    v
+}
+
+fn get_raw(s: &Sample, f: &str) -> Option<f64> {
     match f {
         // the car's own figure alone (the screen's, else an API's `battery_level`, as the live inputs are fused):
         // never Sentry Mate's estimate from the pack's energy or the rated range
