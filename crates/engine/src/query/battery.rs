@@ -470,11 +470,23 @@ fn each_sample_of_day(
 ) -> QResult<()> {
     let mut row = vec![None; names.len()];
     let mut rows: Vec<(u64, Vec<Option<f64>>)> = Vec::new();
+    // the battery % is the car's own figure: one that is Sentry Mate's estimate (its basis says so) is none here
+    let soc = names.iter().position(|n| *n == "soc");
+    let mut read: Vec<&str> = names.to_vec();
+    if soc.is_some() {
+        read.push("soc_basis");
+    }
     for s in model::Stream::ALL {
-        let cols = e.db().read_fields::<Sample>(car, s, x, y, names)?;
+        let cols = e.db().read_fields::<Sample>(car, s, x, y, &read)?;
         for (i, &t) in cols.t_ms.iter().enumerate() {
-            for (k, (_, col)) in cols.values.iter().enumerate() {
+            for (k, (_, col)) in cols.values.iter().enumerate().take(names.len()) {
                 row[k] = col.get(i).copied().flatten().filter(|v| v.is_finite());
+            }
+            if let Some(k) = soc
+                && let Some((_, basis)) = cols.values.get(names.len())
+                && basis.get(i).copied().flatten().and_then(db::soc_basis_of).is_some_and(model::SocBasis::is_estimate)
+            {
+                row[k] = None;
             }
             rows.push((t, row.clone()));
         }
@@ -620,7 +632,7 @@ fn raw_slots(e: &Engine, car: CarId, a: u64, b: u64, cut: Option<u64>) -> QResul
     let stamps = super::dayparts::Stamps::of(e, car)?;
     let days = stamps.days(&model::Stream::ALL, a, b);
     // (a new number when what a slot holds or how it is read changes: kept days are made again)
-    let key = super::dayparts::key_of(&[&"raw-slots 2", &RAW_NAMES, &RAW_SLOT]);
+    let key = super::dayparts::key_of(&[&"raw-slots 3", &RAW_NAMES, &RAW_SLOT]);
     let whole: Vec<(u64, u64)> = days
         .iter()
         .filter(|&&d| d >= a && d.saturating_add(DAY) <= b && cut.is_none_or(|c| c <= d || c >= d + DAY))
@@ -1135,11 +1147,17 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
     };
     let from_energy = usable.zip(rated).filter(|(_, w)| *w > 0.0).map(|(u, w)| u * 1000.0 / w);
     // the current range at 100 %: the car's own range over its charge level, else the usable energy at the factor
-    let full_now =
-        smp.range_km.zip(smp.soc).filter(|(_, soc)| *soc >= 5.0).map(|(rg, soc)| rg / soc * 100.0).or(from_energy);
+    let full_now = smp
+        .range_km
+        .zip(smp.car_soc().or(smp.extra.soc_estimate))
+        .filter(|(_, soc)| *soc >= 5.0)
+        .map(|(rg, soc)| rg / soc * 100.0)
+        .or(from_energy);
     let (chem, chem_src, found) = super::fleet::chemistry_of(e, car)?;
     let energy_now = smp.energy_remaining_kwh.or(newest.as_ref().and_then(|p| p.energy_kwh));
-    let usable_soc = smp.extra.usable_soc.or_else(|| usable_pct(energy_now, buffer, usable));
+    // (the car's usable % as the Now gives it: one of 0 while the battery % is well above it is no reading)
+    let car_usable = smp.extra.usable_soc.filter(|u| *u >= 1.0 || smp.car_soc().is_none_or(|p| p < 5.0));
+    let usable_soc = car_usable.or_else(|| usable_pct(energy_now, buffer, usable));
     let lfp = chem == Some("lfp");
     let has_history = drives_n + charges_n > 0 || newest.is_some();
 
@@ -1228,7 +1246,7 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
                 "lost_km": r(range_new.zip(full_now).map(|(n, x)| n - x), 1),
             }),
             energy_now_kwh: r(energy_now, 2),
-            soc_pct: r(smp.soc, 1),
+            soc_pct: r(smp.car_soc(), 1),
             usable_soc_pct: r(usable_soc, 1),
             band: json!({
                 "low_pct": 20, "high_pct": if lfp { 100 } else { 80 },

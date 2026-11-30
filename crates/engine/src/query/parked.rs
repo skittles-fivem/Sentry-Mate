@@ -434,7 +434,7 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
         let (soc0, range0) = if x == s0 { (p.soc1, p.range1) } else { (edge(&first, 2), edge(&first, 3)) };
         let (soc1, range1) = match n {
             Some(n) if y == s1 => (n.soc0, n.range0),
-            None if going => (now_soc.as_ref().and_then(|s| s.soc), now_soc.as_ref().and_then(|s| s.range_km)),
+            None if going => (now_soc.as_ref().and_then(Sample::car_soc), now_soc.as_ref().and_then(|s| s.range_km)),
             _ => (edge(&last, 2), edge(&last, 3)),
         };
         let (energy, method) = energy_of(first.as_ref(), last.as_ref(), range0, range1, rated);

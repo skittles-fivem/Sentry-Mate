@@ -166,7 +166,7 @@ pub fn attention_of(e: &Engine, x: &FleetEntry, meta: &records::CarMeta, now: u6
         });
     }
     if let Some(n) = &x.summary.now
-        && let Some(soc) = n.sample.soc.filter(|&s| s < 10.0)
+        && let Some(soc) = n.sample.car_soc().filter(|&s| s < 10.0)
     {
         // (when it went low is not kept)
         out.push(Noted {
@@ -204,7 +204,7 @@ pub(crate) fn item(e: &Engine, x: &FleetEntry, now: u64) -> CarItem {
             at_ms: n.map(|n| n.at_ms),
             received_ms: None,
             stale: n.is_none_or(|n| now.saturating_sub(n.at_ms) > STALE_MS),
-            soc_pct: r(s.and_then(|s| s.soc), 1),
+            soc_pct: r(s.and_then(model::Sample::car_soc), 1),
             range_km: r(s.and_then(|s| s.range_km), 1),
             ideal_range_km: r(s.and_then(|s| s.ideal_range_km), 1),
             place: place.map(|p| PlaceBrief { id: place_ref(p.id), name: p.name.clone() }),

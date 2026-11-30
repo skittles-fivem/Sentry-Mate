@@ -1021,7 +1021,7 @@ pub(crate) fn track_with(e: &Engine, car: CarId, id: u64, gaps: Option<&super::g
                     "accuracy_m" => s.gps_accuracy_m.is_some(),
                     "speed_kph" => s.speed_kmh.is_some(),
                     "power_kw" => s.battery_power_kw.is_some(),
-                    "soc_pct" => s.soc.is_some(),
+                    "soc_pct" => s.car_soc().is_some(),
                     _ => true,
                 };
                 if has && (*mask == u64::MAX || mask & bit != 0) && !imported.contains(name) {
@@ -1042,7 +1042,7 @@ pub(crate) fn track_with(e: &Engine, car: CarId, id: u64, gaps: Option<&super::g
             accuracy_m: s.gps_accuracy_m,
             speed_kph: s.speed_kmh,
             power_kw: s.battery_power_kw,
-            soc_pct: s.soc,
+            soc_pct: s.car_soc(),
             imported,
         };
         let apart =

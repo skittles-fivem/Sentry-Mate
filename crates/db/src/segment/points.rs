@@ -2,7 +2,7 @@
 //! (and the format version goes up, so an older program says so instead of dropping it).
 
 use super::columns::{Col, Derived, Point};
-use model::{ChargeKind, ChargePoint, Gear, Sample};
+use model::{ChargeKind, ChargePoint, Gear, Sample, SocBasis};
 
 macro_rules! f64_col {
     ($tag:expr, $name:expr, $t:ty, $($field:tt)+) => {
@@ -104,12 +104,35 @@ fn set_charge_status(s: &mut Sample, c: u8) -> bool {
     s.extra.charge_status.is_some()
 }
 
+fn basis_code(b: SocBasis) -> u8 {
+    match b {
+        SocBasis::Screen => 1,
+        SocBasis::BmsEnergy => 2,
+        SocBasis::RatedRange => 3,
+    }
+}
+
+/// The basis of a battery % by its column's code, as [`crate::Db::read_fields`] gives it (`soc_basis`).
+pub fn soc_basis_of(code: f64) -> Option<SocBasis> {
+    match code {
+        1.0 => Some(SocBasis::Screen),
+        2.0 => Some(SocBasis::BmsEnergy),
+        3.0 => Some(SocBasis::RatedRange),
+        _ => None,
+    }
+}
+
+fn set_basis(s: &mut Sample, c: u8) -> bool {
+    s.soc_basis = soc_basis_of(f64::from(c));
+    s.soc_basis.is_some()
+}
+
 fn set_plugged_in(s: &mut Sample, c: u8) -> bool {
     s.extra.plugged_in = flag_of(c);
     s.extra.plugged_in.is_some()
 }
 
-static SAMPLE_COLUMNS: [Col<Sample>; 43] = [
+static SAMPLE_COLUMNS: [Col<Sample>; 44] = [
     f64_col!(1, "lat", Sample, lat),
     f64_col!(2, "lon", Sample, lon),
     f64_col!(3, "gps_accuracy_m", Sample, gps_accuracy_m),
@@ -189,6 +212,9 @@ static SAMPLE_COLUMNS: [Col<Sample>; 43] = [
     f64_col!(42, "energy_to_charge_kwh", Sample, extra.energy_to_charge_kwh),
     // the charge status word, which says whether the car charges, has stopped or is done (the timeline's states)
     Col::U8 { tag: 43, name: "charge_status", get: charge_status_code, set: set_charge_status },
+    // what the battery % rests on: the car's figure (the screen's) or Sentry Mate's estimate, which a chart's battery
+    // line never shows (points stored before have no such column: their % reads as the car's)
+    Col::U8 { tag: 44, name: "soc_basis", get: |s: &Sample| s.soc_basis.map(basis_code), set: set_basis },
 ];
 
 impl Point for Sample {
@@ -260,7 +286,7 @@ mod tests {
             gear: Some(Gear::R),
             odometer_km: Some(12_345.678),
             soc: Some(71.0),
-            soc_basis: None,
+            soc_basis: Some(SocBasis::BmsEnergy),
             soc_bms: Some(996.0 * 0.1),
             range_km: Some(256.0 * 1.609_344),
             ideal_range_km: Some(1.0 / 3.0),

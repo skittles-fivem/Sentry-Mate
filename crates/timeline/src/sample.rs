@@ -42,11 +42,13 @@ const PACK_HOLD_MS: u64 = 120_000;
 const MIN_RANGE_KM: f64 = 10.0;
 
 /// The battery % from the pack's energy, as the screen's figure is worked out: (energy remaining less the buffer)
-/// over (full pack less the buffer). `None` when a value is missing or the three don't fit together.
+/// over (full pack less the buffer). `None` when a value is missing or the three don't fit together, and for a
+/// remaining energy of 0 (no reading: a frame of 0x352 whose page left it empty, not an empty pack, which still holds
+/// its buffer).
 pub(crate) fn soc_from_energy(remaining: Option<f64>, full: Option<f64>, buffer: Option<f64>) -> Option<f64> {
     let (rem, full, buf) = (remaining?, full?, buffer?);
     let usable = full - buf;
-    if !(buf >= 0.0 && usable > 10.0 && (0.0..=full * 1.05).contains(&rem)) {
+    if !(buf >= 0.0 && usable > 10.0 && rem > 0.0 && rem <= full * 1.05) {
         return None;
     }
     Some(((rem - buf) / usable * 100.0).clamp(0.0, 100.0))
@@ -392,6 +394,8 @@ impl SampleBuilder {
             preconditioning_cabin: hvac.map(|c| c == 2.0),
             preconditioning_battery,
             usable_soc: num(Field::UsableSoc),
+            // (the Now's own: the engine keeps a sample's estimated % there, apart from the car's figure)
+            soc_estimate: None,
             plugged_in: flag(Field::Cable),
             charge_port_open: flag(Field::ChargeDoor),
             charge_status: word(Field::ChargeStatus, &CHARGE_STATUS),
@@ -463,8 +467,9 @@ impl SampleBuilder {
     /// The battery %, and what it rests on: the screen's figure while it is fresh, as the car's own screen shows it:
     /// the UI's own fine % (`UI_uSOE`, 0x33A, "UI fine SOC"), else the BMS's UI SOC (SOCUI292; SOCUI302 on a legacy
     /// S/X); else the % the pack's energy gives; else, where the energy is not there either, the rated range scales
-    /// the last % shown. (A Tesla API input's `battery_level` takes the place of the last two where the Now is put
-    /// together; see the engine's `overlay`.) `UI_uSOE` goes first because it is what the screen showed where the two
+    /// the last % shown. The last two are Sentry Mate's estimate ([`SocBasis::is_estimate`]), kept for what is worked
+    /// out with a % (a charge's energy, the capacity, the health test): the battery % shown is never one of them (an
+    /// API input's `battery_level` stands in for the screen's; see the engine's `overlay`). `UI_uSOE` goes first because it is what the screen showed where the two
     /// were checked against it: 99 on the screen after a charge to 100 % with `UI_uSOE` 99, and on a Model Y's logs
     /// SOCUI292 read about 100 % while the screen showed far less. The energy and the range never stand in for a
     /// screen figure that is there: the pack's energy is off while a battery health test measures the pack again.
@@ -839,6 +844,7 @@ mod tests {
             Some(0.0),
             "inside the buffer: 0 %, only ever the last fallback (the screen's % and an API's `battery_level` come first)"
         );
+        assert_eq!(soc_from_energy(Some(0.0), Some(78.0), Some(3.0)), None, "0 left: no reading, not 0 %");
         assert_eq!(soc_from_energy(Some(56.25), Some(78.0), None), None, "no buffer: not worked out");
         assert_eq!(soc_from_energy(Some(90.0), Some(78.0), Some(3.0)), None, "more left than the pack holds");
         assert_eq!(soc_from_energy(Some(5.0), Some(12.0), Some(3.0)), None, "too small a pack to be one");

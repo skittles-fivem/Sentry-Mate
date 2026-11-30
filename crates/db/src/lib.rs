@@ -116,7 +116,7 @@ pub use kv::{BUNDLE_TARGET, Kv, KvCompacted, KvUsage, MAX_VALUE};
 pub use readonly::{DayRead, Reader, TRIES as READ_TRIES};
 pub use rows::{Cursor, Item, MAX_PAGE, Order, Page, Query, StateRow, Table, Tally, Totals, UpdateRow};
 pub use salvage::{JournalPart, Salvage, SnapshotPart};
-pub use segment::{DAY_MS, DayInfo, END_MS, Fields, Point, keeping_days};
+pub use segment::{DAY_MS, DayInfo, END_MS, Fields, Point, keeping_days, soc_basis_of};
 
 use cars::{CarData, OpenCars};
 use file::{Ctx, Which};
