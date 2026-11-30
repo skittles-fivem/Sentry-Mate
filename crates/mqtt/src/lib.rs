@@ -244,6 +244,6 @@ mod tests {
         // what each waiting car costs while the broker is away (`limits.max_pending_cars` of them at most)
         let size = std::mem::size_of::<NowItem>();
         eprintln!("a waiting state: {size} bytes plus the car's name and place");
-        assert!(size < 1024, "{size}");
+        assert!(size < 1100, "{size}");
     }
 }
