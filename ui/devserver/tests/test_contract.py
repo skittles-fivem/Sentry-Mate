@@ -59,7 +59,7 @@ class Contract(ServerCase):
             "update": c.get("/api/v1/cars/c1/updates")["items"][0]["id"],
             "place": "p1", "session": "s-older-1", "account": "a2", "token": "t12", "key": "cbk_5b2e9f13",
             "trip": "tr1", "rule": "r1", "import": "im1", "hold": "h1", "index": "0", "tesla_account": "ta1", "sign_in": "si0",
-            "teslafi_account": "fa1", "pack": "instrument", "z": "13", "x": "1310", "y": "3166", "stat": "battery",
+            "teslafi_account": "fa1", "id": "wc1", "pack": "instrument", "z": "13", "x": "1310", "y": "3166", "stat": "battery",
             "export": c.json("POST", "/api/v1/system/exports", {"password": "sentry-mate-dev"}, expect=201)["id"],
         }
         # a Supercharger session of c1 matched to a charge, with its invoice (PDF) kept
@@ -77,6 +77,8 @@ class Contract(ServerCase):
         # a Stream Deck link, for the routes its token opens
         cls.deck_token = c.json("POST", "/api/v1/integrations/stream-deck",
                                 {"cars": ["c1"], "confirm_password": "sentry-mate-dev"}, expect=201)["token"]
+        wc_session = c.get("/api/v1/integrations/wall-connectors/wc1/sessions?limit=1")["items"][0]["id"]
+        cls.GET_IDS = dict(cls.GET_IDS, **{"/api/v1/integrations/wall-connectors/{id}/sessions/{session}": {"session": wc_session}})
 
     # ------------------------------------------------------------ helpers
     def fill(self, pattern, **over):
@@ -369,6 +371,21 @@ class Contract(ServerCase):
              lambda: (self.fill("/api/v1/integrations/teslafi/accounts/{teslafi_account}",
                                 teslafi_account=ctx["teslafi_account"]), {"confirm_password": "sentry-mate-dev"},
                       None)),
+            ("POST", "/api/v1/integrations/wall-connectors/test",
+             lambda: (None, {"host": "192.0.2.77"}, None)),
+            ("POST", "/api/v1/integrations/wall-connectors",
+             lambda: (None, {"name": "Contract", "host": "192.0.2.78", "cars": ["c1"], "place": "p1",
+                             "confirm_password": "sentry-mate-dev"}, None)),
+            ("PATCH", "/api/v1/integrations/wall-connectors/{id}",
+             lambda: (None, {"version": c.get("/api/v1/integrations/wall-connectors/wc1")["version"],
+                             "name": "Garage (north)", "confirm_password": "sentry-mate-dev"}, None)),
+            ("PUT", "/api/v1/integrations/wall-connectors/{id}/sessions/{session}/car",
+             lambda: (self.fill("/api/v1/integrations/wall-connectors/{id}/sessions/{session}/car",
+                                id="wc2", session="wc2-s1"), {"car": "c2"}, None)),
+            ("DELETE", "/api/v1/integrations/wall-connectors/{id}",
+             lambda: (self.fill("/api/v1/integrations/wall-connectors/{id}", id=ctx["wall_connector"]),
+                      {"version": c.get("/api/v1/integrations/wall-connectors/" + ctx["wall_connector"])["version"],
+                       "confirm_password": "sentry-mate-dev"}, None)),
             ("PUT", "/api/v1/integrations/teslamate",
              lambda: (None, {"version": c.get("/api/v1/integrations/teslamate")["version"],
                              "mqtt": {"host": "192.0.2.11", "port": 1883, "tls": False, "prefix": "teslamate"},
@@ -468,7 +485,8 @@ class Contract(ServerCase):
                        "/api/v1/places": "place", "/api/v1/imports": "import",
                        "/api/v1/system/exports": "export",
                        "/api/v1/integrations/tesla/accounts": "tesla_account",
-                       "/api/v1/integrations/teslafi/accounts": "teslafi_account"}.get(pattern)
+                       "/api/v1/integrations/teslafi/accounts": "teslafi_account",
+                       "/api/v1/integrations/wall-connectors": "wall_connector"}.get(pattern)
                 if key:
                     new(key, data["id"])
             row = doc[(m, pattern)]

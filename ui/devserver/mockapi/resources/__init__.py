@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from . import (auth, battery, canlogs, charges, drives, firmware, fleet, fullrebuild, imports, integrations, invoices, live, moving,
                overview, places, reports, repair, series, software, stream_deck, system, tesla, teslafi, teslamate, timeline,
-               travel)
+               travel, wall_connector)
 
 
 def SSE(req):  # noqa: N802 - a marker: the HTTP layer streams /api/v1/events itself
@@ -18,7 +18,7 @@ def SSE(req):  # noqa: N802 - a marker: the HTTP layer streams /api/v1/events it
 
 MODULES = [auth, fleet, live, series, timeline, drives, charges, battery, reports, travel, software, firmware,
            places, integrations, tesla, teslafi, invoices, teslamate, overview, system, canlogs, fullrebuild, imports, repair, moving,
-           stream_deck]
+           stream_deck, wall_connector]
 
 
 def register_all(router):
