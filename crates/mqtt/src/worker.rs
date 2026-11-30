@@ -148,6 +148,12 @@ pub(crate) async fn run(shared: std::sync::Arc<Shared>, cfg: Config, mut stop: w
                     delay = cfg.reconnect_min;
                 }
                 tracing::warn!("MQTT {}: {e}; trying again in {:.1} s", cfg.describe, delay.as_secs_f64());
+                let entry = model::feed::Entry::new(feed_now(), "connect")
+                    .ok(false)
+                    .code(code.to_string())
+                    .message(&e)
+                    .field("retry_s", delay.as_secs());
+                model::feed::push(FEED, entry);
                 *shared.last_error() = Some((code, e));
                 tokio::select! {
                     () = tokio::time::sleep(delay) => {}
@@ -171,6 +177,7 @@ async fn drive(eventloop: &mut EventLoop, conn: &Conn, shared: &Shared, describe
                 shared.connects.fetch_add(1, Ordering::SeqCst);
                 *shared.last_error() = None;
                 tracing::info!("MQTT connected to {describe}");
+                model::feed::push(FEED, model::feed::Entry::new(feed_now(), "connect"));
             }
             Ok(rumqttc::Event::Incoming(Packet::PubAck(_))) => {
                 conn.acked.fetch_add(1, Ordering::SeqCst);
@@ -283,10 +290,25 @@ async fn publish(
     }
 }
 
+/// The publisher's id in the ring of what went out ([`model::feed`], the connections overview's `mqtt`).
+const FEED: &str = "mqtt";
+
+fn feed_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
 async fn send(client: &AsyncClient, seq: &mut u64, m: Message) {
+    // the ring keeps the topic and the payload's size, never the payload (it may say where a car is)
+    let entry = model::feed::Entry::new(feed_now(), "publish")
+        .field("topic", m.topic.as_str())
+        .field("bytes", m.payload.len())
+        .field("retained", m.retain);
     // rumqttc refuses only a topic with wildcards, which checked prefixes can't make: such a message is skipped
     if client.publish(m.topic, QoS::AtLeastOnce, m.retain, m.payload).await.is_ok() {
         *seq += 1;
+        model::feed::push(FEED, entry);
+    } else {
+        model::feed::push(FEED, entry.ok(false).code("refused").message("The topic was refused (a wildcard)."));
     }
 }
 
