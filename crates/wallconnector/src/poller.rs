@@ -313,18 +313,22 @@ impl Poller {
         loop {
             let Ok(c) = self.store.get(&self.id) else { return };
             if c.paused {
+                // what comes after a pause is not known to be the same plug-in: the open session ends at its last
+                // reading (one loaded from the store too)
+                let b = builder.get_or_insert_with(|| self.builder());
+                if let Some(s) = b.close() {
+                    self.save(&s);
+                }
                 {
                     let mut st = lock(&self.shared.status);
+                    st.session = None;
                     st.state = State::Paused;
                     st.next_ms = None;
                 }
                 self.shared.wake.notified().await;
                 continue;
             }
-            let b = builder.get_or_insert_with(|| {
-                let open = self.store.sessions(&self.id).ok().and_then(|s| s.into_iter().last());
-                Builder::new(&self.id, open)
-            });
+            let b = builder.get_or_insert_with(|| self.builder());
             let now = now_ms();
             let wait = match self.read(&c.host, Read::Vitals, Vitals::parse).await {
                 Ok(v) => {
@@ -334,13 +338,15 @@ impl Poller {
                     let to_save = match step {
                         Step::Ended(s) => Some(*s),
                         Step::Started => b.open().cloned(),
+                        Step::Replaced(old) => {
+                            self.save(&old);
+                            b.open().cloned()
+                        }
                         Step::Same => b.open().filter(|_| at.saturating_sub(last_saved) >= SAVE_OPEN_MS).cloned(),
                     };
                     if let Some(s) = to_save {
                         last_saved = at;
-                        if let Err(e) = self.store.put_session(&s) {
-                            tracing::warn!(connector = %self.id, "wall connector session not saved: {e}");
-                        }
+                        self.save(&s);
                     }
                     {
                         let mut st = lock(&self.shared.status);
@@ -381,6 +387,18 @@ impl Poller {
                 _ = tokio::time::sleep(wait) => {}
                 _ = self.shared.wake.notified() => {}
             }
+        }
+    }
+
+    /// The builder of this connector, with its open session from the store (after a restart).
+    fn builder(&self) -> Builder {
+        let open = self.store.sessions(&self.id).ok().and_then(|s| s.into_iter().last());
+        Builder::new(&self.id, open)
+    }
+
+    fn save(&self, s: &Session) {
+        if let Err(e) = self.store.put_session(s) {
+            tracing::warn!(connector = %self.id, "wall connector session not saved: {e}");
         }
     }
 

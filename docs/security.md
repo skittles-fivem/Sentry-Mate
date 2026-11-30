@@ -377,6 +377,12 @@ network.
 - Data from the Wall Connector is labelled as its own ("Data from the Wall Connector") and is never mixed into a car's
   history: it is shown beside a charge (its energy from the wall, the charging efficiency) and on the car's "Charging
   now" card.
+- **One car's charge is never shown to another car's account.** A session goes to a car only by that car's own AC
+  charge at the connector's place, or an admin's word; a DC charge never gets one, and a connector without a place
+  matches no charge and feeds no car's "Charging now". The live block is shown only while the car itself says it is
+  plugged in or charging there, and not at all when another car charges there too and the session is not shown to be
+  this car's. Reports → Wall Connector shows an account that is not an admin only the connectors that charge one of
+  its cars (or name none), their place only where it may see that place, and other cars' sessions only as one total.
 
 ## The release check
 

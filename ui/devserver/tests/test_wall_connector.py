@@ -260,3 +260,30 @@ class WallConnectorReport(ServerCase):
         self.assertNotIn('"c2"', json.dumps(d))
         self.assertNotIn("Maple", json.dumps(d))
         w.error("PUT", f"{BASE}/wc2/sessions/{d['items'][0]['session']}/car", 403, "not_allowed", body={"car": "c1"})
+
+    def test_6_an_account_sees_only_its_connectors_and_their_places_where_it_may(self):
+        # an admin: the chosen connector alone, and every one for the picker
+        one = self.c.get(self.REP + "?connector=wc2")
+        self.assertEqual([c["id"] for c in one["connectors"]], ["wc2"])
+        self.assertEqual([c["id"] for c in one["all_connectors"]], ["wc1", "wc2", "wc3"])
+        self.assertEqual(set(one["all_connectors"][0]), {"id", "name"})
+        # a watch account of c1: never wc1 (it charges c2 alone), its sessions or totals
+        w = self.server.client()
+        w.json("POST", "/api/v1/session", {"name": "watch", "password": PW})
+        d = w.get(self.REP)
+        self.assertEqual([c["id"] for c in d["connectors"]], ["wc2", "wc3"])
+        self.assertEqual([c["id"] for c in d["all_connectors"]], ["wc2", "wc3"])
+        self.assertTrue(all(x["connector"] != "wc1" for x in d["items"]))
+        self.assertNotIn("Garage", json.dumps(d))
+        w.error("GET", self.REP + "?connector=wc1", 404, "no_such_wall_connector")
+        # a place only where the watch account's cars have been: wc2's home is c1's
+        self.assertIsNotNone(next(c for c in d["connectors"] if c["id"] == "wc2")["place"])
+
+    def test_7_no_unknown_row_without_its_sessions(self):
+        d = self.c.get(self.REP + "?connector=wc2")
+        for x in [x for x in d["items"] if x["car"] is None]:
+            self.c.json("PUT", f"{BASE}/wc2/sessions/{x['session']}/car", {"car": "c3"})
+        d = self.c.get(self.REP + "?connector=wc2")
+        self.assertIsNone(d["unknown"])
+        for x in [x for x in d["items"] if x["assigned"]]:
+            self.c.json("PUT", f"{BASE}/wc2/sessions/{x['session']}/car", {"car": None})
