@@ -255,11 +255,11 @@ async fn publish(
     cache.clear();
     let mut seq = 0u64;
     let status = layout.topics.status();
-    send(client, &mut seq, Message { topic: status.clone(), payload: "online".into(), retain: true }).await;
+    send(client, &mut seq, Message { topic: status.clone(), payload: "online".into(), retain: true, car: None }).await;
     let mut since_yield = 0u32;
     loop {
         if *stop.borrow() {
-            send(client, &mut seq, Message { topic: status, payload: "offline".into(), retain: true }).await;
+            send(client, &mut seq, Message { topic: status, payload: "offline".into(), retain: true, car: None }).await;
             let _ = client.disconnect().await;
             return std::future::pending().await;
         }
@@ -297,12 +297,18 @@ fn feed_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-async fn send(client: &AsyncClient, seq: &mut u64, m: Message) {
-    // the ring keeps the topic and the payload's size, never the payload (it may say where a car is)
-    let entry = model::feed::Entry::new(feed_now(), "publish")
+/// A message published, as the broker's ring keeps it: its topic, the payload's size (never the payload: it may say
+/// where a car is) and the car it is about.
+fn publish_entry(m: &Message, at_ms: u64) -> model::feed::Entry {
+    model::feed::Entry::new(at_ms, "publish")
         .field("topic", m.topic.as_str())
         .field("bytes", m.payload.len())
-        .field("retained", m.retain);
+        .field("retained", m.retain)
+        .car(m.car)
+}
+
+async fn send(client: &AsyncClient, seq: &mut u64, m: Message) {
+    let entry = publish_entry(&m, feed_now());
     // rumqttc refuses only a topic with wildcards, which checked prefixes can't make: such a message is skipped
     if client.publish(m.topic, QoS::AtLeastOnce, m.retain, m.payload).await.is_ok() {
         *seq += 1;
@@ -348,7 +354,7 @@ fn changed(layout: &Layout, car: CarId, n: &NowItem, sent: &mut Sent) -> Vec<Mes
         let h = fingerprint(&payload);
         if *slot != h {
             *slot = h;
-            out.push(Message { topic: layout.topics.field(car, f.key()), payload, retain: true });
+            out.push(Message { topic: layout.topics.field(car, f.key()), payload, retain: true, car: Some(car) });
         }
     }
     out
@@ -390,6 +396,24 @@ mod tests {
             !again.is_empty() && again.iter().all(|m| m.topic.starts_with("homeassistant/")),
             "a new name: configs again"
         );
+    }
+
+    #[test]
+    fn every_message_names_its_car_and_so_does_its_ring_item() {
+        let l = layout(false, Units::default());
+        let mut cache = SentCache::new(4);
+        let mut msgs = changed(&l, 7, &item(80.0), &mut Sent::default());
+        msgs.extend(messages_for(&l, &Item::State(7, Pending::Forget), &mut cache));
+        assert!(msgs.iter().any(|m| m.topic.starts_with("homeassistant/")) && msgs.len() > 10);
+        for m in &msgs {
+            assert_eq!(m.car, Some(7), "{}", m.topic);
+            let e = publish_entry(m, 1);
+            let c = "test:mqtt-publish";
+            model::feed::push(c, e);
+            let got = model::feed::page(c, &model::feed::Query { limit: 1, ..Default::default() }, 1);
+            assert_eq!((got.items[0].car, &got.items[0].fields["topic"]), (Some(7), &serde_json::json!(m.topic)));
+            model::feed::forget(c);
+        }
     }
 
     #[test]

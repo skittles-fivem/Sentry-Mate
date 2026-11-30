@@ -281,6 +281,7 @@ pub fn configs(layout: &Layout, car: CarId, info: &crate::CarInfo) -> Vec<Messag
             topic: t.discovery(e.component, car, key),
             payload: Value::Object(o).to_string(),
             retain: true,
+            car: Some(car),
         });
     }
     let tracker = t.discovery("device_tracker", car, Field::Location.key());
@@ -292,7 +293,7 @@ pub fn configs(layout: &Layout, car: CarId, info: &crate::CarInfo) -> Vec<Messag
     } else {
         String::new()
     };
-    out.push(Message { topic: tracker, payload, retain: true });
+    out.push(Message { topic: tracker, payload, retain: true, car: Some(car) });
     let mut o = base(layout, car, info, "Events", "event");
     o.insert("state_topic".into(), t.event(car).into());
     o.insert("event_types".into(), json!(Event::TYPES));
@@ -301,6 +302,7 @@ pub fn configs(layout: &Layout, car: CarId, info: &crate::CarInfo) -> Vec<Messag
         topic: t.discovery("event", car, "event"),
         payload: Value::Object(o).to_string(),
         retain: true,
+        car: Some(car),
     });
     out
 }
@@ -312,7 +314,7 @@ pub fn removals(layout: &Layout, car: CarId) -> Vec<Message> {
         .iter()
         .map(|e| t.discovery(e.component, car, e.field.key()))
         .chain([t.discovery("device_tracker", car, Field::Location.key()), t.discovery("event", car, "event")])
-        .map(|topic| Message { topic, payload: String::new(), retain: true })
+        .map(|topic| Message { topic, payload: String::new(), retain: true, car: Some(car) })
         .collect()
 }
 
