@@ -5,8 +5,10 @@ Made up from the clock, the same for the same time: each connection has items at
 minute, a Tesla API request every 30 s, a local TeslaMate MQTT message every 2 s, a message published to the broker
 every 5 s, a tile every 20 s, an address lookup every 3 minutes), item `i` at `i * pace`, its `seq` `i`, so the ring
 grows by itself as the virtual clock runs and a page that asks `since` its newest gets what came after. A few are
-errors (a 429 with its retry, a timeout); values are made up from the item's number. A position (lat, lon,
-TeslaMate's location topics) is left out for an admin who cannot see the car, or when the item names no car.
+errors (a 429 with its retry, a timeout); values are made up from the item's number. An item about a car the admin
+cannot see is not there for them at all; a position (lat, lon, TeslaMate's topics that say where the car is) on an
+item that names no car is left out of it, and such an item is shown only to an admin who sees every car. An account
+removed has no ring (404 no_feed).
 """
 
 from __future__ import annotations
@@ -27,7 +29,13 @@ TM_TOPICS = [("battery_level", lambda x: str(40 + int(x * 50))), ("state", lambd
              ("latitude", lambda x: f"{37.76 + x / 100:.5f}"), ("longitude", lambda x: f"{-122.43 + x / 100:.5f}"),
              ("charging_state", lambda x: "Disconnected" if x < 0.8 else "Charging"),
              ("outside_temp", lambda x: f"{8 + x * 6:.1f}"), ("plugged_in", lambda x: "true" if x > 0.8 else "false")]
-PRIVATE_TOPICS = {"latitude", "longitude", "location", "geofence", "active_route_destination", "active_route"}
+
+
+def private_topic(name):
+    """Whether a TeslaMate topic's value says where the car is or is going (crates/tmlocal: private_topic)."""
+    n = name.lower()
+    return any(w in n for w in ("latitude", "longitude", "location", "geofence")) or n.startswith("active_route")
+
 MQTT_TOPICS = ["state", "soc", "range_km", "speed_kmh", "power_kw", "odometer_km", "charging", "location", "inside_temp"]
 
 
@@ -125,7 +133,7 @@ def _item(req, cid, kind, i, car):
         name, val = TM_TOPICS[i % len(TM_TOPICS)]
         it.update(kind="message", status=None)
         f.update(topic=f"teslamate/cars/1/{name}", name=name, value=val(x))
-        if name in PRIVATE_TOPICS:
+        if private_topic(name):
             it["_private"] = ["value"]
     elif kind == "mqtt":
         name = MQTT_TOPICS[i % len(MQTT_TOPICS)]
@@ -180,8 +188,16 @@ def feed(req):
     want_kind = req.q("kind")
     errors = req.q("errors")
     ok = False if errors == "true" else None
+    if not _known(req, cid, kind):
+        raise ApiError(404, "no_feed", "No such connection: it may have been removed.")
     n = newest(req, cid)
-    car = _car_of(req, cid, kind) if _known(req, cid, kind) else None
+    car = _car_of(req, cid, kind)
+    every = req.account is not None and req.account["cars"] == "all"
+
+    def shown(it):
+        if it["car"]:
+            return req.store.sees(req.account, it["car"])
+        return not it["_private"] or every
     first = max(1, n - CAPACITY + 1) if n else 1
     ring = [_item(req, cid, kind, i, car) for i in range(n, first - 1, -1)] if n else []
     now = req.now
@@ -192,7 +208,7 @@ def feed(req):
         if now - 60_000 < it["at_ms"] <= now + 60_000:
             minute += 1
             minute_err += 0 if it["ok"] else 1
-        if not _matches(it, want_kind, ok, q):
+        if not shown(it) or not _matches(it, want_kind, ok, q):
             continue
         matching += 1
         if (before is not None and it["seq"] >= before) or (since is not None and it["seq"] <= since):
@@ -206,7 +222,7 @@ def feed(req):
         it = dict(it)
         fields = dict(it["fields"])
         private = it.pop("_private")
-        hide = bool(private) and not (it["car"] and req.store.sees(req.account, it["car"]))
+        hide = bool(private) and not it["car"]
         if hide:
             for k in private:
                 fields.pop(k, None)

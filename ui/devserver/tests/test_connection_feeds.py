@@ -66,11 +66,29 @@ class Feeds(ServerCase):
         self.c.error("GET", FEED.format("smo:c1"), 404, "no_feed")
         self.c.error("GET", FEED.format("teslamate_db"), 404, "no_feed")
         self.c.error("GET", FEED.format("tiles") + "?limit=0", 400, "bad_input")
+        self.c.error("GET", FEED.format("tesla:ta_gone"), 404, "no_feed")
         w = self.server.client()
         w.cookie = "sentry-mate=out"
         w.json("POST", "/api/v1/session", {"name": "watch", "password": PW})
         w.error("GET", FEED.format("tiles"), 403, "not_allowed")
         w.error("GET", "/api/v1/cars/c1/logs/totals", 403, "not_allowed")
+
+    def test_5_an_admin_of_some_cars_sees_only_theirs(self):
+        self.c.json("POST", "/api/v1/accounts", {"name": "fleet", "password": "made-up-pass-9", "role": "admin",
+                                                 "cars": ["c1"], "confirm_password": PW}, expect=201)
+        a = self.server.client()
+        a.cookie = "sentry-mate=out"
+        a.json("POST", "/api/v1/session", {"name": "fleet", "password": "made-up-pass-9"})
+        # TeslaMate's items are about c3: not there for them at all (not even its battery level)
+        mine = a.get(FEED.format("teslamate_mqtt") + "?limit=500")
+        self.assertEqual((mine["items"], mine["matching"]), ([], 0))
+        self.assertEqual(a.get(FEED.format("teslamate_mqtt") + "?q=battery_level")["items"], [])
+        everyone = self.c.get(FEED.format("teslamate_mqtt") + "?limit=500")
+        self.assertTrue(everyone["items"])
+        self.assertEqual(mine["totals"]["count"], everyone["totals"]["count"], "the totals count the whole ring")
+        # route topics are private too
+        self.assertTrue(all("value" not in i["fields"] or i["fields"]["name"] not in ("latitude", "longitude")
+                            for i in mine["items"]))
 
 
 class CanLogs(ServerCase):
