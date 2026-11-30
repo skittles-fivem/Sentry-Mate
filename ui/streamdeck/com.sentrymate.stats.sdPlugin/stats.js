@@ -28,5 +28,13 @@ var DECK_STATS = [
   ['odometer', 'Odometer'],
   ['software', 'Software']
 ];
-if (typeof window !== 'undefined') window.DECK_STATS = DECK_STATS;
-if (typeof module !== 'undefined' && module.exports) module.exports = { DECK_STATS };
+// The values of a Wall Connector key (GET /api/v1/deck/wall-connector, "Wall Connector stats" in the docs): [id, label],
+// the first is the default. Their own list: a Wall Connector is not a car's Now.
+var DECK_WALL_CONNECTOR_STATS = [
+  ['power', 'Power'],
+  ['amps', 'Current'],
+  ['volts', 'Voltage'],
+  ['sessionEnergy', 'Session']
+];
+if (typeof window !== 'undefined') { window.DECK_STATS = DECK_STATS; window.DECK_WALL_CONNECTOR_STATS = DECK_WALL_CONNECTOR_STATS; }
+if (typeof module !== 'undefined' && module.exports) module.exports = { DECK_STATS, DECK_WALL_CONNECTOR_STATS };

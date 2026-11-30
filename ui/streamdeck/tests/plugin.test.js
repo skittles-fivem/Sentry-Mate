@@ -15,13 +15,20 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 
 const DIR = path.join(__dirname, '..', 'com.sentrymate.stats.sdPlugin');
-const { DECK_STATS } = require(path.join(DIR, 'stats.js'));
+const { DECK_STATS, DECK_WALL_CONNECTOR_STATS } = require(path.join(DIR, 'stats.js'));
 const link = require(path.join(DIR, 'link.js'));
 const plugin = require(path.join(DIR, 'bin', 'plugin.js'));
 
 const FP = 'ab'.repeat(32);
 const NOW = { at_ms: 1_700_000_000_000, age_s: 12, stale: false, car: { id: 'c1', name: 'Made-up car' }, units: { distance: 'km', temperature: 'c', pressure: 'bar', range: 'rated' },
   stats: { battery: { label: 'Battery', value: 78, unit: '%', text: '78%' }, range: { label: 'Range', value: 312, unit: 'km', text: '312 km' }, state: { label: 'State', value: 'Charging', unit: '', text: 'Charging' }, speed: { label: 'Speed', value: null, unit: 'km/h', text: '—' } } };
+
+const WC_NOW = { items: [
+  { connector: { id: 'wc1', name: 'Garage' }, at_ms: 1_700_000_000_000, age_s: 4, stale: false, charging: true,
+    stats: { power: { label: 'Power', value: 7.7, unit: 'kW', text: '7.7 kW' }, amps: { label: 'Current', value: 32, unit: 'A', text: '32.0 A' }, volts: { label: 'Voltage', value: 240, unit: 'V', text: '240 V' }, sessionEnergy: { label: 'Session', value: 12.3, unit: 'kWh', text: '12.3 kWh' } } },
+  { connector: { id: 'wc2', name: 'A rather long connector name' }, at_ms: 1_700_000_000_000, age_s: 3 * 3600, stale: true, charging: false,
+    stats: { power: { label: 'Power', value: 0, unit: 'kW', text: '0.0 kW' }, amps: { label: 'Current', value: 0, unit: 'A', text: '0.0 A' }, volts: { label: 'Voltage', value: 241, unit: 'V', text: '241 V' }, sessionEnergy: { label: 'Session', value: null, unit: 'kWh', text: '—' } } },
+] };
 
 /* ---------- the link */
 
@@ -63,6 +70,13 @@ test('the request names the units and the car, never the token', () => {
   assert.equal(plugin.nowPath(u, { units: 'furlongs' }), '/api/v1/deck/now');
 });
 
+test('the Wall Connector request names the link\'s connectors only: no token, no connector, no units', () => {
+  const u = new URL('https://sentry.example:10101');
+  assert.equal(plugin.wallConnectorPath(u), '/api/v1/deck/wall-connector');
+  assert.equal(plugin.wallConnectorPath(new URL('https://sentry.example/sm/')), '/sm/api/v1/deck/wall-connector');
+  assert.equal(link.DECK_WALL_CONNECTOR_PATH, '/api/v1/deck/wall-connector');
+});
+
 test('a plain http server that is not this computer is never connected to', async () => {
   const t0 = Date.now();
   // 192.0.2.1 is the documentation range: a connection attempt would hang until the timeout
@@ -78,6 +92,7 @@ test('error answers are short reasons for the key', () => {
   assert.equal(plugin.answerError(401, body('bad_token')), 'link token?');
   assert.equal(plugin.answerError(404, body('no_link')), 'link off?');
   assert.equal(plugin.answerError(404, body('no_such_car')), 'car?');
+  assert.equal(plugin.answerError(404, body('no_such_wall_connector')), 'connector?');
   assert.equal(plugin.answerError(429, body('throttled')), 'busy');
   assert.equal(plugin.answerError(403, body('https_only')), 'https only');
   assert.equal(plugin.answerError(503, 'not json'), 'not ready');
@@ -127,6 +142,47 @@ test('the picture is an SVG with the words escaped', () => {
   assert.match(svg, /A&lt;b&gt;/);
   assert.match(svg, /1 &amp; 2/);
   assert.doesNotMatch(svg, /<b>/);
+});
+
+/* ---------- the Wall Connector key */
+
+test('a Wall Connector key shows the connector\'s name, the value big, its unit and age small', () => {
+  const cfg = { server: 'https://sentry.example', token: 't' };
+  const face = (key, last = { data: WC_NOW }) => plugin.wallConnectorFace(cfg, key, last);
+  // no connector picked: the first on the link; power is the default value
+  assert.deepEqual(face({ connector: '' }), { title: 'Garage', value: '7.7', unit: 'kW', foot: 'now', dim: false, ink: null });
+  assert.deepEqual(face({ connector: 'wc1', value: 'amps' }), { title: 'Garage', value: '32.0', unit: 'A', foot: 'now', dim: false, ink: null });
+  assert.equal(face({ connector: 'wc1', value: 'volts' }).value, '240');
+  assert.deepEqual([face({ connector: 'wc1', value: 'sessionEnergy' }).value, face({ connector: 'wc1', value: 'sessionEnergy' }).unit], ['12.3', 'kWh']);
+  // an unknown value is the default; a connector by its name, in any case
+  assert.equal(face({ connector: 'wc1', value: 'nonsense' }).unit, 'kW');
+  assert.equal(face({ connector: 'GARAGE' }).title, 'Garage');
+  // stale: dimmed, with how old; a long name is cut to fit the key
+  const old = face({ connector: 'wc2' });
+  assert.deepEqual([old.dim, old.foot, old.title], [true, '3 h ago', 'A rather long…']);
+  assert.ok(old.title.length <= 14);
+  // no value (an idle connector has no session)
+  assert.deepEqual(face({ connector: 'wc2', value: 'sessionEnergy' }), { title: 'A rather long…', value: '—', unit: '', foot: 'no value', dim: true });
+});
+
+test('a Wall Connector key says Set up, ! and why, like the stat keys', () => {
+  const key = { connector: 'wc1', value: 'power' };
+  assert.deepEqual(plugin.wallConnectorFace({}, key, null), { title: 'Wall Connector', value: 'Set up', unit: '', foot: 'open this key', warn: true });
+  const cfg = { server: 'https://sentry.example', token: 't' };
+  assert.equal(plugin.wallConnectorFace(cfg, key, null).value, '…');
+  assert.deepEqual(plugin.wallConnectorFace(cfg, key, { error: 'link token?' }), { title: 'Wall Connector', value: '!', unit: '', foot: 'link token?', error: true });
+  assert.equal(plugin.wallConnectorFace({ server: 'http://192.0.2.10', token: 't' }, key, null).foot, 'https only');
+  // a connector that is not on the link (or none is): the same words whoever it is
+  assert.deepEqual(plugin.wallConnectorFace(cfg, { connector: 'wc9' }, { data: WC_NOW }), { title: 'Wall Connector', value: '!', unit: '', foot: 'connector?', error: true });
+  assert.equal(plugin.wallConnectorFace(cfg, { connector: '' }, { data: { items: [] } }).foot, 'no connector');
+  assert.equal(plugin.wallConnectorFace(cfg, key, { data: {} }).foot, 'connector?');
+});
+
+test('a Wall Connector key\'s picture is a key of the same style, its words escaped', () => {
+  const face = plugin.wallConnectorFace({ server: 'https://sentry.example', token: 't' }, { connector: 'wc1' }, { data: { items: [{ ...WC_NOW.items[0], connector: { id: 'wc1', name: 'G<&>' } }] } });
+  const svg = decodeURIComponent(plugin.picture(face).split(',')[1]);
+  for (const part of ['G&lt;&amp;&gt;', '>7.7<', '>kW<', '>now<']) assert.ok(svg.includes(part), part);
+  assert.doesNotMatch(svg, /G<&>/);
 });
 
 test('how old: now, minutes, hours, days', () => {
@@ -198,6 +254,73 @@ test('an error answer draws ! on every key', async () => {
   assert.match(decodeURIComponent(k.sent.at(-1).payload.image), /link off\?/);
 });
 
+function wcHarness(answer = { data: NOW }, wcAnswer = { data: WC_NOW }) {
+  const sent = [];
+  const asked = { now: 0, wc: 0 };
+  const p = plugin.createPlugin({
+    send: (m) => sent.push(m),
+    fetch: async () => { asked.now++; return answer; },
+    fetchWc: async () => { asked.wc++; return wcAnswer; },
+    setTimer: () => 1,
+    clearTimer: () => {},
+  });
+  const image = (context) => decodeURIComponent(sent.filter((m) => m.event === 'setImage' && m.context === context).at(-1).payload.image);
+  return { p, sent, asked, image };
+}
+const WC = 'com.sentrymate.stats.wallconnector';
+const STAT = 'com.sentrymate.stats.stat';
+const LINK = { event: 'didReceiveGlobalSettings', payload: { settings: { server: 'https://sentry.example', token: 't' } } };
+
+test('Wall Connector keys share one request, and no car request is made for them (nor theirs for a car key)', async () => {
+  const k = wcHarness();
+  k.p.onMessage(LINK);
+  k.p.onMessage({ event: 'willAppear', action: WC, context: 'a', payload: { settings: { connector: 'wc1', value: 'amps' } } });
+  k.p.onMessage({ event: 'willAppear', action: WC, context: 'b', payload: { settings: { connector: 'wc1', value: 'volts' } } });
+  await settle();
+  assert.deepEqual(k.asked, { now: 0, wc: 1 }, 'one Wall Connector request, no car request');
+  assert.match(k.image('a'), />32\.0</);
+  assert.match(k.image('b'), />240</);
+  // a car key beside them: its own request
+  k.p.onMessage({ event: 'willAppear', action: STAT, context: 'c', payload: { settings: { stat: 'battery' } } });
+  await settle();
+  assert.match(k.image('c'), /78%/);
+  assert.match(k.image('a'), />32\.0</);
+  // a car key turned into a Wall Connector key is drawn with the Wall Connector's values
+  k.p.onMessage({ event: 'didReceiveSettings', action: WC, context: 'c', payload: { settings: { connector: 'wc1', value: 'power' } } });
+  assert.match(k.image('c'), />7\.7</);
+  // an error answer draws ! on a Wall Connector key too
+  const bad = wcHarness({ data: NOW }, { error: 'link off?' });
+  bad.p.onMessage(LINK);
+  bad.p.onMessage({ event: 'willAppear', action: WC, context: 'a', payload: { settings: {} } });
+  await settle();
+  assert.match(bad.image('a'), /link off\?/);
+});
+
+test('the key settings are told the connectors on the link, by id and name only', async () => {
+  const k = wcHarness({ data: NOW }, { data: { items: [{ ...WC_NOW.items[0], serial_number: 'never', host: '192.0.2.50' }, WC_NOW.items[1]] } });
+  // without a link nothing is asked
+  k.p.onMessage({ event: 'sendToPlugin', action: WC, context: 'pi', payload: { request: 'connectors' } });
+  await settle();
+  assert.deepEqual(k.sent.at(-1), { event: 'sendToPropertyInspector', action: WC, context: 'pi', payload: { error: 'no link' } });
+  assert.equal(k.asked.wc, 0);
+  k.p.onMessage(LINK);
+  k.p.onMessage({ event: 'sendToPlugin', action: WC, context: 'pi', payload: { request: 'connectors' } });
+  await settle();
+  assert.deepEqual(k.sent.at(-1), { event: 'sendToPropertyInspector', action: WC, context: 'pi', payload: { connectors: [{ id: 'wc1', name: 'Garage' }, { id: 'wc2', name: 'A rather long connector name' }] } });
+  assert.doesNotMatch(JSON.stringify(k.sent), /never|192\.0\.2/);
+  // a plain http link is never asked
+  k.p.onMessage({ event: 'didReceiveGlobalSettings', payload: { settings: { server: 'http://192.0.2.10', token: 't' } } });
+  k.p.onMessage({ event: 'sendToPlugin', action: WC, context: 'pi', payload: { request: 'connectors' } });
+  await settle();
+  assert.deepEqual(k.sent.at(-1).payload, { error: 'https only' });
+  assert.equal(k.asked.wc, 1);
+  // another request is no business of the plugin's
+  const n = k.sent.length;
+  k.p.onMessage({ event: 'sendToPlugin', action: WC, context: 'pi', payload: { request: 'something else' } });
+  await settle();
+  assert.equal(k.sent.length, n);
+});
+
 /* ---------- a real server: the pin, the header, http to this computer */
 
 function listen(server) {
@@ -212,7 +335,7 @@ function answerWith(seen) {
       return;
     }
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify(NOW));
+    res.end(JSON.stringify(req.url.startsWith('/api/v1/deck/wall-connector') ? WC_NOW : NOW));
   };
 }
 
@@ -236,6 +359,10 @@ test('the pinned certificate is trusted; the token goes in the header only', { s
     assert.deepEqual(r, { data: NOW });
     assert.deepEqual(seen, [{ url: '/api/v1/deck/now?units=km&car=c1', auth: 'Bearer right-token' }]);
     assert.deepEqual(await plugin.fetchNow({ server: `https://127.0.0.1:${port}`, token: 'wrong', pin: `cert:${cert.fp}` }), { error: 'link token?' });
+    // the Wall Connector request: the same pin and header, its own path, none of the car and units
+    seen.length = 0;
+    assert.deepEqual(await plugin.fetchWallConnectors({ server: `https://127.0.0.1:${port}`, token: 'right-token', pin: `cert:${cert.fp}`, units: 'km', car: 'c1' }), { data: WC_NOW });
+    assert.deepEqual(seen, [{ url: '/api/v1/deck/wall-connector', auth: 'Bearer right-token' }]);
   } finally { server.close(); }
 });
 
@@ -279,10 +406,10 @@ test('the manifest is this plugin\'s own, beside Sentry Six Manager\'s', () => {
   assert.equal(m.SDKVersion, 2);
   assert.equal(m.Category, 'Sentry Mate');
   assert.equal(m.Nodejs.Version, '20');
-  assert.deepEqual(m.Actions.map((a) => a.UUID), ['com.sentrymate.stats.stat']);
-  assert.ok(m.Actions[0].UUID.startsWith(`${path.basename(DIR, '.sdPlugin')}.`));
+  assert.deepEqual(m.Actions.map((a) => a.UUID), [STAT, WC]);
+  for (const a of m.Actions) assert.ok(a.UUID.startsWith(`${path.basename(DIR, '.sdPlugin')}.`));
   for (const f of [m.CodePath, m.PropertyInspectorPath]) assert.ok(fs.existsSync(path.join(DIR, f)), f);
-  for (const img of [m.Icon, m.CategoryIcon, m.Actions[0].Icon, m.Actions[0].States[0].Image]) {
+  for (const img of [m.Icon, m.CategoryIcon, ...m.Actions.flatMap((a) => [a.Icon, a.States[0].Image])]) {
     for (const suffix of ['.png', '@2x.png']) assert.ok(fs.existsSync(path.join(DIR, `${img}${suffix}`)), `${img}${suffix}`);
   }
   // no packages: only node's own modules and the plugin's files
@@ -301,4 +428,19 @@ test('the key picker lists the stats of stats.js, each once', () => {
   assert.ok(html.indexOf('stats.js') < html.indexOf('pi.js') && html.indexOf('link.js') < html.indexOf('pi.js'));
   // no position on this link, ever
   assert.ok(!ids.some((id) => /lat|lon|location|place|address|elevation|heading/i.test(id)));
+});
+
+test('the Wall Connector values are their own list, each once, and no position', () => {
+  const ids = DECK_WALL_CONNECTOR_STATS.map((s) => s[0]);
+  assert.deepEqual(ids, ['power', 'amps', 'volts', 'sessionEnergy'], 'the default (power) first');
+  for (const [id, label] of DECK_WALL_CONNECTOR_STATS) {
+    assert.match(id, /^[a-z][A-Za-z0-9]*$/);
+    assert.ok(label && label.length <= 14, `${id}: a label that fits a key`);
+  }
+  // the key settings list them and ask the plugin for the connectors
+  const html = fs.readFileSync(path.join(DIR, 'pi.html'), 'utf8');
+  assert.match(html, /id="connector"/);
+  assert.match(html, /id="value"/);
+  const pi = fs.readFileSync(path.join(DIR, 'pi.js'), 'utf8');
+  assert.ok(pi.includes(WC) && pi.includes("request: 'connectors'"));
 });

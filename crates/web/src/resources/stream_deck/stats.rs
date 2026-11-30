@@ -88,7 +88,7 @@ fn stat(label: &str, value: Value, unit: &str, text: Option<String>) -> Value {
     json!({ "label": label, "value": value, "unit": unit, "text": text })
 }
 
-fn number(label: &str, x: Option<f64>, dp: usize, unit: &str) -> Value {
+pub(super) fn number(label: &str, x: Option<f64>, dp: usize, unit: &str) -> Value {
     match x.filter(|x| x.is_finite()) {
         None => stat(label, Value::Null, unit, None),
         Some(x) => {

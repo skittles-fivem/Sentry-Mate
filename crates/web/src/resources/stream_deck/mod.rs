@@ -9,8 +9,12 @@
 //! - `GET /api/v1/integrations/stream-deck/plugin` (admin): the plugin, a `.streamDeckPlugin` file
 //!   (`stream-deck-plugin-downloaded`).
 //! - `GET /api/v1/deck/now[/<stat>]` with the link's token (`Authorization: Bearer`, or `?token=`), no sign-in: the
-//!   values as JSON, or one as plain text with its unit. The token opens these two routes and nothing else (the guard
-//!   reads no session here, and no other route reads this token).
+//!   values as JSON, or one as plain text with its unit.
+//! - `GET /api/v1/deck/wall-connector[/<connector>[/<stat>]]` with the same token: the live readings of the Wall
+//!   Connectors on the link ([`wall_connector`]: only a connector that names cars, all of them the link's).
+//!
+//! The token opens these routes and nothing else (the guard reads no session here, and no other route reads this
+//! token).
 //!
 //! The token is scoped to the cars the admin picked: an answer never names another car, not even its id. A `car=`
 //! that is not one of the link's cars answers as one that does not exist (`404 no_such_car`). The values are the
@@ -22,6 +26,7 @@
 
 pub mod plugin;
 pub mod stats;
+pub mod wall_connector;
 
 use crate::ctx::Admin;
 use crate::units::{Distance, Pressure, Range, Temperature};
@@ -45,6 +50,8 @@ use vault::Vault;
 
 /// Where the token is read (below `/api/v1`): the route and everything under it.
 pub const READ_PATH: &str = "/deck/now";
+/// The Wall Connector readings' route, read with the same token.
+pub use wall_connector::READ_PATH as WALL_CONNECTOR_PATH;
 /// An answer is worked out at most this often (every key of a deck asks every few seconds).
 pub const CACHE_MS: u64 = 3_000;
 /// Values older than this are `stale` (the car is off, or out of reach).
@@ -135,6 +142,9 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/integrations/stream-deck/plugin", get(download))
         .route("/api/v1/deck/now", get(now_all))
         .route("/api/v1/deck/now/{stat}", get(now_one))
+        .route("/api/v1/deck/wall-connector", get(wall_connector::list))
+        .route("/api/v1/deck/wall-connector/{connector}", get(wall_connector::one))
+        .route("/api/v1/deck/wall-connector/{connector}/{stat}", get(wall_connector::one_stat))
 }
 
 fn sha256_hex(t: &str) -> String {

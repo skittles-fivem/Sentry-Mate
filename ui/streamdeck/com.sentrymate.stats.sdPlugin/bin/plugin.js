@@ -19,10 +19,13 @@ const http = require('http');
 const https = require('https');
 const net = require('net');
 const tls = require('tls');
-const { DECK_STATS } = require('../stats.js');
-const { DECK_PATH, pinOf, serverAllowed } = require('../link.js');
+const { DECK_STATS, DECK_WALL_CONNECTOR_STATS } = require('../stats.js');
+const { DECK_PATH, DECK_WALL_CONNECTOR_PATH, pinOf, serverAllowed } = require('../link.js');
 
 const LABEL = Object.fromEntries(DECK_STATS);
+const WC_LABEL = Object.fromEntries(DECK_WALL_CONNECTOR_STATS);
+/** The action of a Wall Connector key (manifest.json); the other is a car stat. */
+const WC_ACTION = 'com.sentrymate.stats.wallconnector';
 const TIMEOUT_MS = 8000;
 const arg = (name) => { const i = process.argv.indexOf(`-${name}`); return i >= 0 ? process.argv[i + 1] : null; };
 
@@ -169,6 +172,7 @@ function answerError(status, body) {
   if (status === 401) return 'link token?';
   if (status === 404 && code === 'no_link') return 'link off?';
   if (status === 404 && code === 'no_such_car') return 'car?';
+  if (status === 404 && code === 'no_such_wall_connector') return 'connector?';
   if (status === 429) return 'busy';
   if (status === 403 && code === 'https_only') return 'https only';
   if (status === 503) return 'not ready';
@@ -184,8 +188,13 @@ function nowPath(u, cfg) {
   return `${u.pathname.replace(/\/+$/, '')}${DECK_PATH}${qs ? `?${qs}` : ''}`;
 }
 
-/** GET the link's JSON: { data } or { error: a short reason for the key }. */
-async function fetchNow(cfg) {
+/** The Wall Connector request's path: the link's connectors, never the token (it goes in a header). */
+function wallConnectorPath(u) {
+  return `${u.pathname.replace(/\/+$/, '')}${DECK_WALL_CONNECTOR_PATH}`;
+}
+
+/** GET the link's JSON at `pathOf(url, cfg)`: { data } or { error: a short reason for the key }. */
+async function fetchJson(cfg, pathOf) {
   let u;
   try { u = new URL(String(cfg.server || '').trim()); } catch { return { error: 'bad link' }; }
   // before any connection: the token never goes over plain http, except to this computer
@@ -193,7 +202,7 @@ async function fetchNow(cfg) {
   const pinText = String(cfg.pin || '').trim();
   const pin = pinText ? pinOf(pinText) : null;
   if (pinText && !pin) return { error: 'bad link' };
-  const path = nowPath(u, cfg);
+  const path = pathOf(u, cfg);
   const headers = { Authorization: `Bearer ${cfg.token}` };
   try {
     const r = u.protocol === 'https:' && pin ? await getOver(u, path, await pinnedSocket(u, pin), headers) : await getPlain(u, path, headers);
@@ -203,6 +212,11 @@ async function fetchNow(cfg) {
     return { error: err.short || (/certificate|self[- ]signed|CERT|VERIFY|SIGNATURE/i.test(String(err.code || err.message)) ? 'cert?' : 'can\'t reach') };
   }
 }
+
+/** GET the car's values (every key of a car stat). */
+const fetchNow = (cfg) => fetchJson(cfg, nowPath);
+/** GET the Wall Connectors on the link (every key of a Wall Connector): { data: { items } } or { error }. */
+const fetchWallConnectors = (cfg) => fetchJson(cfg, wallConnectorPath);
 
 // ---- the keys
 const esc = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -248,6 +262,32 @@ function picture({ title, value, unit, foot, dim, warn, error, ink }) {
   return `data:image/svg+xml;charset=utf8,${encodeURIComponent(svg)}`;
 }
 
+/** A connector's name as a key's title: at most 14 characters. */
+function fit(name) {
+  const t = String(name || '').trim();
+  return t.length > 14 ? `${t.slice(0, 13).trimEnd()}…` : t;
+}
+
+/** What a Wall Connector key draws, as words (as keyFace): `key` is { connector, value }, `last` the list's answer. */
+function wallConnectorFace(cfg, key, last) {
+  const value = WC_LABEL[key.value] ? key.value : 'power';
+  const title = 'Wall Connector';
+  if (!cfg.server || !cfg.token) return { title, value: 'Set up', unit: '', foot: 'open this key', warn: true };
+  if (!serverAllowed(cfg.server)) return { title, value: '!', unit: '', foot: 'https only', error: true };
+  if (!last) return { title, value: '…', unit: '', foot: '', dim: true };
+  if (last.error) return { title, value: '!', unit: '', foot: last.error, error: true };
+  const items = Array.isArray(last.data?.items) ? last.data.items : [];
+  const want = String(key.connector || '').trim().toLowerCase();
+  // no connector picked: the first on the link
+  const d = want ? items.find((x) => x?.connector?.id === want || String(x?.connector?.name || '').trim().toLowerCase() === want) : items[0];
+  if (!d) return { title, value: '!', unit: '', foot: want ? 'connector?' : 'no connector', error: true };
+  const named = fit(d.connector?.name) || title;
+  const s = d.stats?.[value];
+  if (!s || s.value == null) return { title: named, value: '—', unit: '', foot: d.at_ms ? 'no value' : 'no data yet', dim: true };
+  const p = parts(s);
+  return { title: named, value: p.value, unit: p.unit, foot: age(d.age_s), dim: !!d.stale, ink: null };
+}
+
 /** What a key draws, as words: { title, value, unit, foot, dim, warn, error, ink } (its picture: picture()). */
 function keyFace(cfg, stat, last) {
   const title = LABEL[stat] || stat;
@@ -262,29 +302,42 @@ function keyFace(cfg, stat, last) {
   return { title, value: p.value, unit: p.unit, foot: age(d.age_s), dim: !!d.stale, ink: stat === 'state' ? STATE_INK[p.value] : null };
 }
 
-function createPlugin({ send, fetch = fetchNow, setTimer = setInterval, clearTimer = clearInterval }) {
+function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, setTimer = setInterval, clearTimer = clearInterval }) {
   const DEFAULTS = { server: '', token: '', pin: '', units: '', car: '', every: 5 };
   let cfg = { ...DEFAULTS };
-  const keys = new Map(); // context -> { stat }
-  let last = null; // { data } | { error }
+  const keys = new Map(); // context -> { wc: false, stat } | { wc: true, connector, value }
+  let last = null; // { data } | { error }: the car's values
+  let lastWc = null; // { data: { items } } | { error }: the link's Wall Connectors
   let timer = null;
   let asking = null;
   let gen = 0; // the settings' version: an answer to older ones is not shown, and asked again
 
+  const keyOf = (action, settings) => (action === WC_ACTION
+    ? { wc: true, connector: String(settings?.connector || ''), value: settings?.value || 'power' }
+    : { wc: false, stat: settings?.stat || 'battery' });
+  const any = (wc) => [...keys.values()].some((k) => k.wc === wc);
+
   function draw(context) {
     const k = keys.get(context);
     if (!k) return;
-    send({ event: 'setImage', context, payload: { image: picture(keyFace(cfg, k.stat || 'battery', last)), target: 0 } });
+    const face = k.wc ? wallConnectorFace(cfg, k, lastWc) : keyFace(cfg, k.stat || 'battery', last);
+    send({ event: 'setImage', context, payload: { image: picture(face), target: 0 } });
   }
   const drawAll = () => { for (const c of keys.keys()) draw(c); };
   function ask() {
     if (asking || !cfg.server || !cfg.token || !keys.size) return asking;
     const mine = gen;
-    asking = Promise.resolve().then(() => fetch(cfg)).catch(() => ({ error: 'can\'t reach' })).then((r) => {
+    // one request for every car key, one for every Wall Connector key (none when there is no key of that kind)
+    const cars = any(false) ? Promise.resolve().then(() => fetch(cfg)).catch(() => ({ error: 'can\'t reach' })) : null;
+    const wcs = any(true) ? Promise.resolve().then(() => fetchWc(cfg)).catch(() => ({ error: 'can\'t reach' })) : null;
+    asking = Promise.all([cars, wcs]).then(([r, w]) => {
       asking = null;
       if (mine !== gen) return ask(); // the link changed meanwhile: ask with the new one
-      last = r;
+      if (r) last = r;
+      if (w) lastWc = w;
       drawAll();
+      // a key of the other kind came while this was asked: its values are asked for now
+      if ((any(true) && !lastWc) || (any(false) && !last)) return ask();
       return undefined;
     });
     return asking;
@@ -296,27 +349,43 @@ function createPlugin({ send, fetch = fetchNow, setTimer = setInterval, clearTim
     timer = setTimer(ask, Math.max(2, Math.min(300, Number(cfg.every) || 5)) * 1000);
     ask();
   }
+  /** The key settings ask which connectors are on the link: answered with { connectors: [{ id, name }] } or { error }. */
+  async function listConnectors(m) {
+    let payload;
+    if (!cfg.server || !cfg.token) payload = { error: 'no link' };
+    else if (!serverAllowed(cfg.server)) payload = { error: 'https only' };
+    else {
+      const r = await Promise.resolve().then(() => fetchWc(cfg)).catch(() => ({ error: 'can\'t reach' }));
+      payload = r.error ? { error: r.error } : { connectors: (r.data?.items || []).map((x) => ({ id: x?.connector?.id, name: x?.connector?.name })).filter((x) => x.id) };
+    }
+    send({ event: 'sendToPropertyInspector', action: m.action, context: m.context, payload });
+  }
   function onMessage(m) {
-    const { event, context, payload } = m || {};
+    const { event, context, payload, action } = m || {};
     if (event === 'didReceiveGlobalSettings') {
       // (the whole settings each time: what is left out is not kept from before, a pin least of all)
       cfg = { ...DEFAULTS, ...(payload?.settings || {}) };
       gen++;
       last = null;
+      lastWc = null;
       drawAll();
       schedule();
     } else if (event === 'willAppear') {
-      keys.set(context, { stat: payload?.settings?.stat || 'battery' });
+      keys.set(context, keyOf(action, payload?.settings));
       draw(context);
       if (keys.size === 1) schedule(); else ask();
     } else if (event === 'willDisappear') {
       keys.delete(context);
       if (!keys.size) schedule();
     } else if (event === 'didReceiveSettings') {
-      keys.set(context, { stat: payload?.settings?.stat || 'battery' });
+      keys.set(context, keyOf(action, payload?.settings));
       draw(context);
+      // a key that needs values nothing asked for yet (it was set to a Wall Connector, or the other way)
+      if (keys.get(context).wc ? !lastWc : !last) ask();
     } else if (event === 'keyDown') {
       ask();
+    } else if (event === 'sendToPlugin' && payload?.request === 'connectors') {
+      listConnectors(m);
     }
   }
   return { onMessage, ask, stop: () => { if (timer) clearTimer(timer); } };
@@ -338,4 +407,4 @@ if (require.main === module) {
   plugin = createPlugin({ send: sd.send });
 }
 
-module.exports = { createPlugin, fetchNow, nowPath, answerError, pinMatches, parts, keyFace, picture, age, streamDeckSocket };
+module.exports = { createPlugin, fetchNow, fetchWallConnectors, nowPath, wallConnectorPath, wallConnectorFace, fit, answerError, pinMatches, parts, keyFace, picture, age, streamDeckSocket };

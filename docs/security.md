@@ -43,10 +43,13 @@
   car could otherwise upload into another car's history, block its log names or pair its own signing key with it. Wrong tokens are rate limited per address; a right
   token is never refused because of wrong ones.
 - **The Stream Deck link** (Settings → Integrations, admins only, off until made) reads live values without signing
-  in, so it is kept narrow: its token opens `GET /api/v1/deck/now[/<stat>]` and nothing else (no session is read
-  there, and no other route reads the token), it answers only the cars the admin picked (another car, by id or name,
+  in, so it is kept narrow: its token opens `GET /api/v1/deck/now[/<stat>]` and `GET /api/v1/deck/wall-connector[/<connector>[/<stat>]]`
+  and nothing else (no session is read there, and no other route reads the token), it answers only the cars the admin picked (another car, by id or name,
   answers `404 no_such_car` exactly as a car that does not exist), and it never answers a position, place or
-  address. Making it asks for the admin's password again (and the two-step code) and is audited, as are a new link
+  address. A Wall Connector is on it only when the connector names cars and all of them are the link's (one that names
+  no car, or one outside the link, is not listed and answers `404 no_such_wall_connector` like one that does not exist,
+  as does one whose open session an admin gave to a car outside the link); an answer holds no car, serial number,
+  address or place. Making it asks for the admin's password again (and the two-step code) and is audited, as are a new link
   (the old one stops at once), turning it off and downloading the plugin. The token is 32 random bytes, shown once;
   the server keeps only its SHA-256 (sealed in `web/stream-deck.sealed`) and compares in constant time. The right
   token may ask 120 times a minute; wrong tokens are counted per address (20 in 10 minutes, then `429`) and never
