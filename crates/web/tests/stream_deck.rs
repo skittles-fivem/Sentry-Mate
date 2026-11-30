@@ -1,0 +1,474 @@
+#![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+//! The Stream Deck link through the real router (web::testkit, over TLS): made by an admin with the password again,
+//! the token answered once and kept as its SHA-256 only, scoped to its cars (another car, by id or by name, answers
+//! as no car at all), JSON and plain text, units, stale values, no position anywhere, the rate limits, the audit
+//! entries, the plugin's download, TLS only, and the real plugin (Node, when installed) pinning the server's own
+//! certificate. Made-up cars with made-up VIN prefixes.
+
+use engine::Engine;
+use model::{Car, CarId, Now, Sample, State, VinInfo};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use web::testkit::{ADMIN_PASSWORD, Client, TestServer};
+
+const BASE: &str = "/api/v1/integrations/stream-deck";
+const READ: &str = "/api/v1/deck/now";
+
+struct Deck {
+    s: TestServer,
+    engine: Engine,
+    ids: std::collections::HashSet<CarId>,
+    _dir: tempfile::TempDir,
+}
+
+fn made_up_car(name: &str, model: char, serial: &str) -> Car {
+    Car {
+        id: 0,
+        name: name.into(),
+        vehicle_keys: Vec::new(),
+        preferred_key: None,
+        vin: Some(VinInfo {
+            vin_prefix: format!("5YJ{model}{serial}F"),
+            model: Some(model),
+            year: Some(2024),
+            plant: Some('F'),
+            via: 0x405,
+        }),
+        profile_setting: None,
+        time_zone: "Europe/Amsterdam".into(),
+        time_zone_typed: Some(true),
+        efficiency_wh_km: None,
+        created_ms: 1_790_000_000_000,
+        inputs: Default::default(),
+    }
+}
+
+fn now_of(car: CarId, at_ms: u64, state: State, soc: f64, charging: bool) -> Now {
+    let sample = Sample {
+        t_ms: at_ms,
+        soc: Some(soc),
+        range_km: Some(soc * 4.5),
+        ideal_range_km: Some(soc * 4.9),
+        charging: Some(charging),
+        charge_power_kw: charging.then_some(11.0),
+        tpms_bar: [Some(2.9), Some(2.9), Some(2.9), Some(2.9)],
+        odometer_km: Some(12_345.0),
+        outside_temp_c: Some(4.0),
+        battery_temp_c: Some(21.0),
+        lv_voltage_v: Some(12.4),
+        // a made-up spot: the link must never answer it
+        lat: Some(52.123_456),
+        lon: Some(4.654_321),
+        ..Sample::default()
+    };
+    Now {
+        range_estimated_km: None,
+        healthy: None,
+        car,
+        at_ms,
+        state: Some(state),
+        driving: false,
+        sample,
+        place: None,
+        ..Now::default()
+    }
+}
+
+/// c1 Blue (fresh), c2 Red (charging, a minute old), c3 Grey (asleep for two days).
+async fn deck() -> Deck {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+    let v = Arc::new(v);
+    let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+    let now = (accounts::system_clock())();
+    let a = db.create_car(made_up_car("Blue", 'Y', "GCEK0R")).unwrap();
+    let b = db.create_car(made_up_car("Red", '3', "E1EA7N")).unwrap();
+    let c = db.create_car(made_up_car("Grey", 'S', "A1E26P")).unwrap();
+    db.set_now(now_of(a.id, now - 5_000, State::Online, 64.0, false)).unwrap();
+    db.set_now(now_of(b.id, now - 60_000, State::Online, 41.0, true)).unwrap();
+    db.set_now(now_of(c.id, now - 2 * 86_400_000, State::Asleep, 7.0, false)).unwrap();
+    let store = ingest::Store::new(data.join("can"), v);
+    let engine = Engine::new(db, store, engine::Options::default());
+    let ids: std::collections::HashSet<CarId> = [a.id, b.id, c.id].into_iter().collect();
+    let (e2, i2) = (engine.clone(), ids.clone());
+    let s = TestServer::start_with(move |b| {
+        b.cars(Arc::new(web::FixedCars(i2))).service(Arc::new(e2)).requests_per_minute(1_000_000)
+    })
+    .await;
+    Deck { s, engine, ids, _dir: dir }
+}
+
+impl Deck {
+    /// A request with the link's token in the header, no session.
+    async fn read(&self, path: &str, token: &str) -> web::testkit::Res {
+        let auth = format!("Bearer {token}");
+        self.s.client().request("GET", path, None, &[("Authorization", &auth)]).await
+    }
+}
+
+async fn make(admin: &mut Client, cars: &[&str]) -> Value {
+    let r = admin.post(BASE, json!({ "cars": cars, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+    r.json()
+}
+
+fn audit_actions(v: &Value) -> Vec<(String, String)> {
+    v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["action"].as_str().unwrap_or("").to_string(), e["summary"].as_str().unwrap_or("").to_string()))
+        .collect()
+}
+
+/// Every object key of a JSON value, anywhere in it.
+fn keys(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m {
+                out.push(k.clone());
+                keys(x, out);
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| keys(x, out)),
+        _ => {}
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_is_made_shown_once_kept_as_a_hash_and_turned_off() {
+    let d = deck().await;
+    let mut admin = d.s.admin().await;
+
+    // off until made
+    let v = admin.get(BASE).await.json();
+    assert_eq!(v["enabled"], false);
+    assert_eq!(v["stats"].as_array().unwrap().len(), web::resources::stream_deck::stats::STATS.len());
+    assert_eq!(d.read(READ, "smd_anything").await.code().as_deref(), Some("no_link"));
+
+    // the password again; at least one car, named one by one
+    let r = admin.post(BASE, json!({ "cars": ["c1"] })).await;
+    assert_eq!((r.status, r.code().as_deref()), (403, Some("password_needed")));
+    let r = admin.post(BASE, json!({ "cars": ["c1"], "confirm_password": "not the password" })).await;
+    assert_eq!((r.status, r.code().as_deref()), (403, Some("wrong_password")));
+    for cars in [json!([]), json!("all"), json!(["c99"])] {
+        let r = admin.post(BASE, json!({ "cars": cars, "confirm_password": ADMIN_PASSWORD })).await;
+        assert_eq!((r.status, r.code().as_deref()), (422, Some("invalid")), "{cars}");
+    }
+
+    let made = make(&mut admin, &["c1", "c2"]).await;
+    let token = made["token"].as_str().unwrap().to_string();
+    assert!(token.starts_with("smd_") && token.len() == 47, "{token}");
+    assert_eq!(made["link_path"], json!(format!("{READ}?token={token}")), "no pin without a known certificate");
+    assert_eq!(made["cars"], json!([{ "id": "c1", "name": "Blue" }, { "id": "c2", "name": "Red" }]));
+
+    // never read back; on disk only its SHA-256, sealed
+    let v = admin.get(BASE).await;
+    assert!(!v.text().contains(&token));
+    assert_eq!(v.json()["enabled"], true);
+    let file = d.s.dir.path().join("data/web/stream-deck.sealed");
+    let raw = std::fs::read(&file).unwrap();
+    assert!(!raw.windows(token.len()).any(|w| w == token.as_bytes()), "the token is not in the file");
+    let plain = d.s.app.vault.read_file(&file, "web/stream-deck").unwrap().unwrap();
+    let kept: Value = serde_json::from_slice(&plain).unwrap();
+    assert_eq!(kept["token_sha256"], json!(hex::encode(Sha256::digest(token.as_bytes()))));
+    assert!(!String::from_utf8_lossy(&plain).contains(&token));
+
+    // a new link stops the old one at once
+    let newer = make(&mut admin, &["c1"]).await;
+    let token2 = newer["token"].as_str().unwrap().to_string();
+    assert_eq!(d.read(READ, &token).await.code().as_deref(), Some("bad_token"));
+    assert_eq!(d.read(READ, &token2).await.status, 200);
+
+    // off: the token no longer works; off again is no link
+    let r = admin.delete(BASE, Value::Null).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json()["enabled"], false);
+    assert_eq!(d.read(READ, &token2).await.code().as_deref(), Some("no_link"));
+    assert!(!file.exists());
+    let r = admin.delete(BASE, Value::Null).await;
+    assert_eq!((r.status, r.code().as_deref()), (404, Some("no_link")));
+
+    // each in the audit log, none with the token
+    let log = admin.get("/api/v1/audit?limit=50").await;
+    assert!(!log.text().contains(&token) && !log.text().contains(&token2));
+    let acts = audit_actions(&log.json());
+    assert_eq!(acts.iter().filter(|(a, _)| a == "stream-deck-link-made").count(), 2, "{acts:?}");
+    assert!(acts.iter().any(|(a, s)| a == "stream-deck-link-made" && s == "Made a Stream Deck link for Blue, Red."));
+    assert!(acts.iter().any(|(a, s)| a == "stream-deck-link-made" && s.contains("the older link stops working")));
+    assert!(acts.iter().any(|(a, _)| a == "stream-deck-link-off"));
+    assert!(!acts.iter().any(|(a, _)| a == "change"), "every change wrote its own entry");
+    let _ = &d.engine;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_values_as_json_and_text_in_the_units_asked_for() {
+    let d = deck().await;
+    let mut admin = d.s.admin().await;
+    let token = make(&mut admin, &["c1", "c2"]).await["token"].as_str().unwrap().to_string();
+
+    let r = d.read(READ, &token).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let a = r.json();
+    // the link's car with the newest values
+    assert_eq!(a["car"], json!({ "id": "c1", "name": "Blue" }));
+    assert_eq!(a["stale"], false);
+    assert!(a["age_s"].as_u64().unwrap() < 60);
+    let ids: Vec<&str> = web::resources::stream_deck::stats::STATS.iter().map(|s| s.0).collect();
+    let got: Vec<&str> = a["stats"].as_object().unwrap().keys().map(String::as_str).collect();
+    let mut want = ids.clone();
+    want.sort_unstable();
+    let mut have = got.clone();
+    have.sort_unstable();
+    assert_eq!(have, want);
+    for s in a["stats"].as_object().unwrap().values() {
+        let k: Vec<&str> = s.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(k, ["label", "text", "unit", "value"], "{s}");
+    }
+    assert_eq!(a["stats"]["battery"]["text"], "64%");
+    assert_eq!(a["stats"]["batteryTemp"]["text"], "21 °C");
+    assert_eq!(a["stats"]["tyreFL"]["text"], "2.9 bar");
+    assert_eq!(a["stats"]["lv12"]["text"], "12.4 V");
+    assert_eq!(a["stats"]["odometer"]["text"], "12345 km");
+
+    // no position, anywhere: no field of it, and not the made-up spot's digits
+    let mut k = Vec::new();
+    keys(&a, &mut k);
+    for bad in ["lat", "lon", "location", "place", "address", "elevation_m", "heading_deg", "accuracy_m"] {
+        assert!(!k.iter().any(|x| x == bad), "{bad}: {a}");
+    }
+    assert!(!r.text().contains("52.12") && !r.text().contains("4.65"), "{}", r.text());
+
+    // the token in the query works too; units
+    let mi = d.s.client().get(&format!("{READ}?token={token}&units=mi")).await.json();
+    assert_eq!(mi["units"], json!({ "distance": "mi", "temperature": "f", "pressure": "psi", "range": "rated" }));
+    assert_eq!(mi["stats"]["odometer"]["text"], "7671 mi");
+    assert_eq!(mi["stats"]["batteryTemp"]["text"], "70 °F");
+    assert_eq!(mi["stats"]["tyreFL"]["text"], "42 psi");
+    let mixed = d.read(&format!("{READ}?units=km&temperature=f&range=ideal"), &token).await.json();
+    assert_eq!(mixed["units"], json!({ "distance": "km", "temperature": "f", "pressure": "bar", "range": "ideal" }));
+    assert_eq!(mixed["stats"]["range"]["text"], "314 km", "the ideal range: 64 % of 490 km");
+    let r = d.read(&format!("{READ}?units=furlongs"), &token).await;
+    assert_eq!((r.status, r.code().as_deref()), (400, Some("bad_input")));
+
+    // one stat as plain text
+    let r = d.read(&format!("{READ}/battery"), &token).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-type"), Some("text/plain; charset=utf-8"));
+    assert_eq!(r.text(), "64%");
+    assert_eq!(d.read(&format!("{READ}/odometer.txt?units=mi"), &token).await.text(), "7671 mi");
+    assert_eq!(d.read(&format!("{READ}/speed"), &token).await.text(), "—");
+    let r = d.read(&format!("{READ}/latitude"), &token).await;
+    assert_eq!((r.status, r.code().as_deref()), (404, Some("no_such_stat")));
+    // the charging car: its charge power, by its name
+    let red = d.read(&format!("{READ}?car=red"), &token).await.json();
+    assert_eq!(red["car"]["id"], "c2");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_car_is_no_car_at_all() {
+    let d = deck().await;
+    let mut admin = d.s.admin().await;
+    let token = make(&mut admin, &["c1"]).await["token"].as_str().unwrap().to_string();
+    // c3 exists (Grey), c99 does not; by id or by name, each answers the same as no car
+    let none = d.read(&format!("{READ}?car=c99"), &token).await;
+    assert_eq!((none.status, none.code().as_deref()), (404, Some("no_such_car")));
+    for car in ["c3", "Grey", "grey", "c2", "Red", "Nope"] {
+        for path in [format!("{READ}?car={car}"), format!("{READ}/battery?car={car}")] {
+            let r = d.read(&path, &token).await;
+            assert_eq!((r.status, r.body.clone()), (none.status, none.body.clone()), "{path}");
+        }
+    }
+    assert_eq!(d.read(&format!("{READ}?car=BLUE"), &token).await.json()["car"]["id"], "c1");
+    // without car=: only the link's car, though another has newer values
+    d.engine.db().set_now(now_of(*d.ids.iter().max().unwrap(), d.s.app.now(), State::Online, 99.0, false)).unwrap();
+    d.s.advance(4_000);
+    let a = d.read(READ, &token).await;
+    assert_eq!(a.json()["car"]["id"], "c1");
+    for word in ["Grey", "c3", "Red", "c2"] {
+        assert!(!a.text().contains(word), "{word}: {}", a.text());
+    }
+    // the settings page names only the link's cars too
+    let v = admin.get(BASE).await.json();
+    assert_eq!(v["cars"], json!([{ "id": "c1", "name": "Blue" }]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_values_are_stale_and_answers_are_kept_three_seconds() {
+    let d = deck().await;
+    let mut admin = d.s.admin().await;
+    let token = make(&mut admin, &["c3"]).await["token"].as_str().unwrap().to_string();
+    let a = d.read(READ, &token).await.json();
+    assert_eq!(a["car"]["id"], "c3");
+    assert_eq!(a["stale"], true);
+    assert!(a["age_s"].as_u64().unwrap() >= 2 * 86_400 - 5, "{a}");
+    assert_eq!(a["stats"]["state"]["text"], "Asleep");
+
+    // a new value within 3 s: the kept answer; after: the new one
+    let c3 = *d.ids.iter().max().unwrap();
+    d.engine.db().set_now(now_of(c3, d.s.app.now(), State::Online, 55.0, false)).unwrap();
+    assert_eq!(d.read(&format!("{READ}/battery"), &token).await.text(), "7%");
+    d.s.advance(3_500);
+    assert_eq!(d.read(&format!("{READ}/battery"), &token).await.text(), "55%");
+    assert_eq!(d.read(READ, &token).await.json()["stale"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wrong_tokens_and_too_many_requests_are_slowed_down() {
+    let d = deck().await;
+    let mut admin = d.s.admin().await;
+    let token = make(&mut admin, &["c1"]).await["token"].as_str().unwrap().to_string();
+    let n = web::resources::stream_deck::WRONG_FREE;
+    for _ in 0..n {
+        assert_eq!(d.read(READ, "smd_wrong").await.code().as_deref(), Some("bad_token"));
+    }
+    let r = d.read(READ, "smd_wrong").await;
+    assert_eq!((r.status, r.code().as_deref()), (429, Some("throttled")));
+    assert!(r.header("retry-after").is_some());
+    let r = d.s.client().get(READ).await;
+    assert_eq!(r.status, 429, "no token counts as a wrong one");
+    // the right token is never refused for wrong ones
+    assert_eq!(d.read(READ, &token).await.status, 200);
+    // after the window: wrong ones are answered as wrong again
+    d.s.advance(web::resources::stream_deck::WRONG_WINDOW_MS + 1);
+    assert_eq!(d.read(READ, "smd_wrong").await.code().as_deref(), Some("bad_token"));
+
+    // the right token: so many a minute
+    d.s.advance(61_000);
+    for _ in 0..web::resources::stream_deck::PER_MINUTE {
+        assert_eq!(d.read(&format!("{READ}/battery"), &token).await.status, 200);
+    }
+    let r = d.read(&format!("{READ}/battery"), &token).await;
+    assert_eq!((r.status, r.code().as_deref()), (429, Some("throttled")));
+    d.s.advance(61_000);
+    assert_eq!(d.read(READ, &token).await.status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_token_opens_these_routes_only_and_a_session_opens_none_of_them() {
+    let d = deck().await;
+    let mut admin = d.s.admin().await;
+    let token = make(&mut admin, &["c1"]).await["token"].as_str().unwrap().to_string();
+    for path in ["/api/v1/cars", "/api/v1/cars/c1/now", BASE, "/api/v1/me"] {
+        let r = d.read(path, &token).await;
+        assert_eq!((r.status, r.code().as_deref()), (401, Some("not_signed_in")), "{path}");
+    }
+    // an admin's session gives these routes nothing: the token is needed
+    let r = admin.get(READ).await;
+    assert_eq!((r.status, r.code().as_deref()), (401, Some("bad_token")));
+    let r = admin.get(&format!("{READ}?car=Blue")).await;
+    assert_eq!(r.code().as_deref(), Some("bad_token"), "no session car check either");
+    // read only: no other method
+    let r = d.s.client().request("POST", READ, Some(b"{}"), &[("Authorization", &format!("Bearer {token}"))]).await;
+    assert_eq!(r.status, 405);
+    // a watch account may not make one, nor see it, nor download the plugin
+    let mut watch = d.s.watch(&mut admin, &[1]).await;
+    for (m, path) in [("GET", BASE), ("GET", "/api/v1/integrations/stream-deck/plugin"), ("DELETE", BASE)] {
+        let r = watch.request(m, path, None, &[]).await;
+        assert_eq!(r.status, 403, "{m} {path}");
+    }
+    let r = watch.post(BASE, json!({ "cars": ["c1"], "confirm_password": web::testkit::WATCH_PASSWORD })).await;
+    assert_eq!(r.status, 403);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_http_is_never_answered() {
+    let d = deck().await;
+    let mut admin = d.s.admin().await;
+    let token = make(&mut admin, &["c1"]).await["token"].as_str().unwrap().to_string();
+    let mut tcp = tokio::net::TcpStream::connect(d.s.addr).await.unwrap();
+    tcp.write_all(
+        format!("GET {READ}?token={token} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut got = Vec::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), tcp.read_to_end(&mut got)).await;
+    let text = String::from_utf8_lossy(&got);
+    assert!(!text.contains("\"stats\"") && !text.contains("HTTP/1.1 200"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_plugin_downloads_the_same_bytes_every_time() {
+    let d = deck().await;
+    let mut admin = d.s.admin().await;
+    let r = admin.get("/api/v1/integrations/stream-deck/plugin").await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-type"), Some("application/octet-stream"));
+    assert_eq!(r.header("content-disposition"), Some("attachment; filename=\"Sentry Mate Stats.streamDeckPlugin\""));
+    assert_eq!(r.body, web::resources::stream_deck::plugin::zip());
+    let v = admin.get(BASE).await.json();
+    assert_eq!(v["plugin"]["sha256"], json!(hex::encode(Sha256::digest(&r.body))));
+    assert_eq!(v["plugin"]["file"], "Sentry Mate Stats.streamDeckPlugin");
+    assert_eq!(admin.get("/api/v1/integrations/stream-deck/plugin").await.body, r.body);
+    let acts = audit_actions(&admin.get("/api/v1/audit?limit=20").await.json());
+    assert!(acts.iter().any(|(a, _)| a == "stream-deck-plugin-downloaded"), "{acts:?}");
+}
+
+/// The server's certificate, for the link's pin (the program hands it over as `Sources`).
+async fn with_certificate(d: &mut Deck) {
+    let cert = d.s.dir.path().join("data/tls/cert.pem");
+    assert!(cert.exists());
+    let (e2, i2) = (d.engine.clone(), d.ids.clone());
+    d.s.restart(move |b| {
+        b.cars(Arc::new(web::FixedCars(i2)))
+            .service(Arc::new(e2))
+            .service(Arc::new(web::resources::notices::Sources { certificate: Some(cert), ..Default::default() }))
+            .requests_per_minute(1_000_000)
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_link_pins_the_server_certificate_and_the_plugin_checks_it() {
+    let mut d = deck().await;
+    with_certificate(&mut d).await;
+    let mut admin = d.s.admin().await;
+    let made = make(&mut admin, &["c1"]).await;
+    let pin = made["pin"].as_str().unwrap().to_string();
+    let (_, sha) = web::resources::certificate::running(&d.s.app).unwrap();
+    assert_eq!(pin, format!("cert:{}", sha.replace(':', "").to_lowercase()));
+    let token = made["token"].as_str().unwrap().to_string();
+    assert_eq!(made["link_path"], json!(format!("{READ}?token={token}&pin={pin}")));
+    // the link survives a restart (it is a file of its own)
+    with_certificate(&mut d).await;
+    assert_eq!(d.read(READ, &token).await.status, 200);
+
+    // the real plugin, on this computer's Node (skipped without it)
+    if std::process::Command::new("node").arg("--version").output().is_err() {
+        eprintln!("node is not installed: the plugin's part is skipped");
+        return;
+    }
+    let plugin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../ui/streamdeck/com.sentrymate.stats.sdPlugin/bin/plugin.js");
+    let run = |pin: String| {
+        let script = format!(
+            "require({plugin:?}).fetchNow({{ server: 'https://127.0.0.1:{port}', token: {token:?}, pin: {pin:?}, units: 'km' }})\
+             .then((r) => process.stdout.write(JSON.stringify(r)));",
+            plugin = plugin.to_string_lossy(),
+            port = d.s.addr.port(),
+        );
+        async move {
+            let out =
+                tokio::task::spawn_blocking(move || std::process::Command::new("node").arg("-e").arg(script).output())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            serde_json::from_slice::<Value>(&out.stdout)
+                .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)))
+        }
+    };
+    let ok = run(pin.clone()).await;
+    assert_eq!(ok["data"]["car"]["id"], "c1", "{ok}");
+    assert_eq!(ok["data"]["stats"]["battery"]["text"], "64%");
+    let wrong = run(format!("cert:{}", "ab".repeat(32))).await;
+    assert_eq!(wrong, json!({ "error": "cert changed" }));
+    // without a pin the server's own certificate is not one this computer trusts
+    let unpinned = run(String::new()).await;
+    assert_eq!(unpinned, json!({ "error": "cert?" }));
+}

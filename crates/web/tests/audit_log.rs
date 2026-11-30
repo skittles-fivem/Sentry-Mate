@@ -133,6 +133,8 @@ const ROUTES: &[(&str, &str, Case)] = &[
     ("PUT", "/api/v1/settings/mqtt", Elsewhere("settings.rs")),
     ("POST", "/api/v1/settings/mqtt/test", Elsewhere("settings.rs")),
     ("PATCH", "/api/v1/me/preferences", Walk),
+    ("POST", "/api/v1/integrations/stream-deck", Elsewhere("stream_deck.rs")),
+    ("DELETE", "/api/v1/integrations/stream-deck", Elsewhere("stream_deck.rs")),
     ("POST", "/api/v1/system/recovery-key/show", Elsewhere("recovery_key.rs")),
     ("POST", "/api/v1/system/recovery-key/new", Elsewhere("recovery_key.rs")),
     ("POST", "/api/v1/system/recovery-key/saved", Elsewhere("recovery_key.rs")),
