@@ -1,6 +1,6 @@
 // The Vehicle info card's Wheels in Chromium on the dev API server (admin), at desktop and phone size:
-//   - Change on Wheels opens a picker of the common factory wheels of the car's model and year, each with its size,
-//     the car's own picked to start with, and Other… (a name and a size);
+//   - Change on Wheels opens a select of the common factory wheels of the car's model and year, each with its size,
+//     the car's own chosen to start with, and Other… last (choosing it shows a name and a size);
 //   - the Wheel size row has no Change of its own; a wheel picked saves the wheel and its size in ONE request and the
 //     size row says "19 in (from the wheel)"; the Tyres card's placard line follows it;
 //   - a wheel saved before under a name of its own (c3's "21 in Arachnid") opens as Other, and Other saves its own size.
@@ -70,17 +70,15 @@ for (const [sizeName, size] of SIZES) {
       await row(page, 'Wheels').locator('.vi-edit').click();
       const dlg = page.locator('dialog[open]');
       await dlg.waitFor();
-      const names = await dlg.locator('.vi-wheel-opt .vi-wheel-name').allTextContents();
-      assert.deepEqual(names, ['Aero 18', 'Sport 19', 'Zero-G 20', 'Other…']);
-      const metas = await dlg.locator('.vi-wheel-opt .vi-wheel-meta').allTextContents();
-      assert.match(metas[0], /^18 in · 2017 to 2023 · the car says this one$/);
-      assert.match(metas[2], /20 in · Performance · 2021 to 2023 · name or years not checked/);
-      assert.equal(await dlg.locator('.vi-wheel-opt input:checked').inputValue(), 'Aero 18', 'the car\'s own to start with');
+      const pick = dlg.getByLabel('Wheels', { exact: true });
+      const labels = await pick.locator('option').allTextContents();
+      assert.deepEqual(labels, ['Choose…', 'Aero 18 in (this car’s)', 'Sport 19 in', 'Zero-G 20 in (Performance, name not checked)', 'Other…']);
+      assert.equal(await pick.inputValue(), 'Aero 18', 'the car\'s own to start with');
       assert.ok(await dlg.locator('.vi-wheel-other').isHidden(), 'Other\'s name and size wait for Other');
       await shot(dlg, `wheels-picker-${sizeName}`);
 
       // a wheel picked: ONE request with the wheel and its size
-      await dlg.locator('.vi-wheel-opt', { hasText: 'Sport 19' }).locator('input').check();
+      await pick.selectOption('Sport 19');
       await dlg.locator('button[type="submit"]').click();
       await dlg.waitFor({ state: 'detached' }).catch(() => {});
       await page.waitForFunction(() => !document.querySelector('dialog[open]'), null, { timeout: 10000 });
@@ -104,8 +102,8 @@ for (const [sizeName, size] of SIZES) {
       // Other: its own name and size, in one request; the size row has no "(from the wheel)"
       await row(page, 'Wheels').locator('.vi-edit').click();
       await dlg.waitFor();
-      assert.equal(await dlg.locator('.vi-wheel-opt input:checked').inputValue(), 'Sport 19', 'the picked wheel to start with');
-      await dlg.locator('.vi-wheel-opt', { hasText: 'Other…' }).locator('input').check();
+      assert.equal(await pick.inputValue(), 'Sport 19', 'the picked wheel to start with');
+      await pick.selectOption({ label: 'Other…' });
       assert.ok(await dlg.locator('.vi-wheel-other').isVisible());
       await dlg.getByLabel('Wheel name').fill('Aftermarket 18');
       await dlg.getByLabel('Wheel size (in)').fill('18');
@@ -123,7 +121,8 @@ for (const [sizeName, size] of SIZES) {
       await row(c3.page, 'Wheels').locator('.vi-edit').click();
       const d3 = c3.page.locator('dialog[open]');
       await d3.waitFor();
-      assert.equal(await d3.locator('.vi-wheel-opt input:checked').inputValue(), '__other__');
+      assert.equal(await d3.getByLabel('Wheels', { exact: true }).inputValue(), '__other__');
+      assert.ok(await d3.locator('.vi-wheel-other').isVisible());
       assert.equal(await d3.getByLabel('Wheel name').inputValue(), '21 in Arachnid');
       assert.deepEqual(c3.errors, []);
       await c3.context.close();

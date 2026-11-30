@@ -87,15 +87,17 @@ const words = (k, v) => (v == null ? null : WORDS[k] ? WORDS[k](v) : typeof v ==
 // wheel names compared as the server does: letters and digits only, lower case
 const wheelKey = (s) => String(s ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
 const OTHER = '__other__';
-// a wheel of the picker in words: "20 in · Performance · 2020 to 2024 · the car says this one"
-const wheelMeta = (c) => [
-  `${formatNumber(c.wheel_in)} in`,
-  c.performance === true ? 'Performance' : null,
-  c.year_from != null ? (c.year_to != null ? (c.year_to === c.year_from ? String(c.year_from) : `${c.year_from} to ${c.year_to}`) : `${c.year_from} on`) : null,
-  c.detected ? 'the car says this one' : null,
-  c.guess ? 'name or years not checked' : null,
-].filter(Boolean).join(' · ');
-let wheelGroups = 0;
+// a wheel of the picker in words: "Uberturbine 21 in (Performance, this car's)": its name, its size, then what
+// sets it apart
+const wheelLabel = (c) => {
+  const base = String(c.name).replace(new RegExp(`\\s*${c.wheel_in}$`), '');
+  const marks = [
+    c.performance === true ? 'Performance' : null,
+    c.detected ? 'this car’s' : null,
+    c.guess ? 'name not checked' : null,
+  ].filter(Boolean);
+  return `${base} ${formatNumber(c.wheel_in)} in${marks.length ? ` (${marks.join(', ')})` : ''}`;
+};
 
 // where a fact came from, how sure and the evidence, as sentences (the hover title, the info toggle, the dialog)
 const howLines = (f, dis) => {
@@ -181,8 +183,8 @@ export function vehicleInfoPanel(ctx) {
     }
   }
 
-  // Wheels: the common factory wheels of the car's model and year (the one the car names picked to start with), or
-  // Other with a name and a size; saved with its size in one change
+  // Wheels: a select of the common factory wheels of the car's model and year with their sizes (the one the car
+  // names chosen to start with), then Other… (a name and a size); saved with its size in one change
   async function changeWheel(label, f) {
     const v = car.vehicle || {};
     const choices = v.wheel_choices || [];
@@ -192,19 +194,14 @@ export function vehicleInfoPanel(ctx) {
     // a wheel typed before under a name of its own (with or without a size of its own) is Other
     const start = typed ? (picked ? picked.name : OTHER) : (choices.find((c) => c.detected)?.name ?? null);
     const other = typed && !picked;
-    const group = `vi-wheel-${++wheelGroups}`;
+    const pick = field({ label: 'Wheels', name: 'wheel_pick', path: 'config.wheel', type: 'select', value: start ?? '', required: true,
+      options: [['', 'Choose…'], ...choices.map((c) => [c.name, wheelLabel(c)]), [OTHER, 'Other…']] });
     const nameF = field({ label: 'Wheel name', name: 'wheel_name', path: 'config.wheel', value: other ? f.value : '', attrs: { maxlength: '100', autocomplete: 'off' } });
     const sizeF = field({ label: 'Wheel size (in)', name: 'wheel_size', path: 'config.wheel_in', type: 'number', hint: 'From 14 to 24. Leave it empty to keep the size the car says.',
       value: other && size?.source === 'owner' ? size.value : '', attrs: { step: '1', min: '14', max: '24', inputmode: 'numeric' } });
     const otherBox = h('div', { class: 'vi-wheel-other' });
     const showOther = (on) => { otherBox.hidden = !on; nameF.input.disabled = !on; sizeF.input.disabled = !on; };
-    const listErr = h('p', { class: 'form-error', id: `${group}-err`, hidden: true });
-    const opt = (value, name, meta) => h('label', { class: 'check vi-wheel-opt' },
-      h('input', { type: 'radio', name: group, value, checked: value === start, onchange: () => { listErr.hidden = true; showOther(value === OTHER); if (value === OTHER) nameF.input.focus(); } }),
-      h('span', { class: 'vi-wheel-text' }, h('span', { class: 'vi-wheel-name' }, name), meta ? h('span', { class: 'vi-wheel-meta' }, meta) : null));
-    const list = h('div', { class: 'vi-wheel-list', role: 'radiogroup', 'aria-label': 'Wheels', 'aria-describedby': listErr.id },
-      choices.map((c) => opt(c.name, c.name, wheelMeta(c))),
-      opt(OTHER, 'Other…', 'a wheel not listed: its name and size'));
+    pick.input.addEventListener('change', () => { const on = pick.input.value === OTHER; showOther(on); if (on) nameF.input.focus(); });
     let done = false;
     const save = async (config, said) => {
       await patchConfig(config);
@@ -219,10 +216,10 @@ export function vehicleInfoPanel(ctx) {
       try { await save({ wheel: null, wheel_in: null }, 'Wheels: the typed wheel and size are forgotten.'); } catch (e) { fl.setMessage(e?.message || 'That did not work.'); } finally { fl.busy(false); }
     } }, 'Forget the typed wheels') : null;
     const fl = form({
-      fields: [nameF, sizeF], submit: 'Save', secondary: forget,
+      fields: [pick, nameF, sizeF], submit: 'Save', secondary: forget,
       async onSubmit(vals) {
-        const chosen = list.querySelector('input:checked')?.value;
-        if (chosen == null) { listErr.hidden = false; replace(listErr, icon('warn'), 'Choose a wheel, or Other.'); list.querySelector('input')?.focus(); return; }
+        const chosen = vals.wheel_pick;
+        if (!chosen) { pick.setError('Choose a wheel, or Other.'); pick.input.focus(); return; }
         if (chosen !== OTHER) {
           const c = choices.find((x) => x.name === chosen);
           await save({ wheel: c.name, wheel_in: c.wheel_in }, `Wheels saved: ${c.name}, so the wheel size is ${formatNumber(c.wheel_in)} in.`);
@@ -236,7 +233,7 @@ export function vehicleInfoPanel(ctx) {
       },
     });
     otherBox.append(nameF.el, sizeF.el);
-    fl.el.prepend(list, listErr, otherBox);
+    pick.el.after(otherBox);
     showOther(start === OTHER);
     const now = f?.value != null ? `Now ${words('wheel', f.value)}${size?.value != null ? `, ${formatNumber(size.value)} in` : ''}.` : 'Now unknown: no source says it.';
     await openDialog({ title: `${label} of ${car.name}`, body: [
