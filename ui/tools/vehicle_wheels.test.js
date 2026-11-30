@@ -2,7 +2,7 @@
 //   - Change on Wheels opens a select of the common factory wheels of the car's model and year, each with its size,
 //     the car's own chosen to start with, and Other… last (choosing it shows a name and a size);
 //   - the Wheel size row has no Change of its own; a wheel picked saves the wheel and its size in ONE request and the
-//     size row says "19 in (from the wheel)"; the Tyres card's placard line follows it;
+//     size row says "19 in (from the wheel)";
 //   - a wheel saved before under a name of its own (c3's "21 in Arachnid") opens as Other, and Other saves its own size.
 // SHOTS=<folder> also saves screenshots of the card and the picker there.
 // Run: node --test ui/tools/vehicle_wheels.test.js. Skipped when Playwright is not installed.
@@ -89,15 +89,6 @@ for (const [sizeName, size] of SIZES) {
       assert.equal((await row(page, 'Wheels').locator('.vi-value').textContent()).trim(), 'Sport 19');
       assert.equal((await row(page, 'Wheel size').locator('.vi-value').textContent()).trim(), '19 in (from the wheel)');
       await shot(look, `wheels-card-after-${sizeName}`);
-
-      // the Tyres card's placard line follows the size once the Now is read again
-      await page.reload();
-      await page.waitForFunction(() => document.documentElement.dataset.ready === 'car', null, { timeout: 30000 });
-      const tyres = await page.waitForFunction(() => {
-        const t = document.querySelector('main')?.textContent || '';
-        return /door placard for 19″ wheels/.test(t) ? t : null;
-      }, null, { timeout: 15000 }).catch(() => null);
-      assert.ok(tyres, 'the recommended pressure is the placard\'s for 19″ wheels');
 
       // Other: its own name and size, in one request; the size row has no "(from the wheel)"
       await row(page, 'Wheels').locator('.vi-edit').click();

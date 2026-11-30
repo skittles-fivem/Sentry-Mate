@@ -76,8 +76,6 @@
 .tire-val .q.is-missing > .q-why { margin-left: 0; }
 .tire-note { display: inline-flex; align-items: center; gap: round(0.25rem, var(--e)); white-space: nowrap; font-size: max(0.71875rem, var(--fs-floor)); color: var(--warm-ink); }
 .car-top { grid-column: 2; grid-row: 1 / span 2; width: round(3.25rem, var(--e)); height: round(6rem, var(--e)); }
-.tire-rec { margin-top: round(0.875rem, var(--e)); padding-top: round(0.75rem, var(--e)); border-top: 1px solid var(--line); }
-.tire-rec b { color: var(--text); font-weight: 600; }
 .sw-src { font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); font-weight: 400; }
 .car-top .body { fill: rgba(146, 176, 236, 0.08); stroke: rgba(150, 182, 240, 0.4); stroke-width: 1.4; }
 .car-top .glass { fill: rgba(146, 176, 236, 0.16); }
