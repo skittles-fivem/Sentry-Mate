@@ -179,7 +179,7 @@ async fn only_an_address_on_the_local_network_is_read() {
     for host in ["192.0.2.10", "8.8.8.8", "2001:db8::1"] {
         assert_eq!(s.test(host).await.unwrap_err().code(), "not_local", "{host}");
     }
-    assert_eq!(s.test("http://192.168.1.5/").await.unwrap_err().code(), "bad_host");
+    assert_eq!(s.test("http://192.0.2.5/").await.unwrap_err().code(), "bad_host");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -233,11 +233,11 @@ async fn pausing_stops_the_reads_and_a_restart_goes_on_with_the_open_session() {
 async fn stale_versions_taken_hosts_and_removal() {
     let (_t, data, v) = vault();
     let s = Service::new(&data, v, options(9));
-    let c = s.add(Draft { name: "  ".into(), host: "192.168.1.40".into(), cars: vec![2, 1, 2], place: None }).unwrap();
+    let c = s.add(Draft { name: "  ".into(), host: "192.0.2.40".into(), cars: vec![2, 1, 2], place: None }).unwrap();
     assert_eq!(c.name, "Wall Connector");
     assert_eq!(c.cars, vec![1, 2]);
     assert!(matches!(
-        s.add(Draft { host: "192.168.1.40".into(), ..Draft::default() }),
+        s.add(Draft { host: "192.0.2.40".into(), ..Draft::default() }),
         Err(wallconnector::ServiceError::HostTaken)
     ));
     assert!(matches!(
