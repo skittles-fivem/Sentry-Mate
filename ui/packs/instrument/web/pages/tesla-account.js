@@ -8,6 +8,11 @@
 // settings-server-move.js, sent as confirm_password and code. The car matches take the admin's session alone (they
 // store and show no token).
 //
+// An admin of some cars (`ctx.me.cars` a list) sees the accounts with a vehicle matched to a car they see, those
+// vehicles only, and none of an account's activity (the server sends it as null). They match their own vehicles but
+// change nothing else: no account is added, paused, renamed, re-tokened or removed, and the pace and the invoices
+// stay as they are, so no control is offered that the server would answer with 403, and no "new car".
+//
 // API: GET/PATCH integrations/tesla, GET/POST integrations/tesla/accounts, POST integrations/tesla/sign-in,
 // POST integrations/tesla/sign-in/{sign_in}, PATCH/DELETE integrations/tesla/accounts/{id},
 // GET/PUT integrations/tesla/accounts/{id}/cars, GET integrations/tesla/status.
@@ -74,6 +79,8 @@ const POLL_LIMITS = {
   idle_ms: { min: 60000, default: 60000, max: 3600000 }, list_ms: { min: 30000, default: 30000, max: 3600000 },
 };
 const REGION = [['global', 'Global (tesla.com)'], ['china', 'China (tesla.cn)']];
+// what an admin of some cars is told where an admin who sees every car has a control
+const EVERY_CAR_ONLY = 'Only an admin who sees every car can change this.';
 
 // error codes, in words (the API's message is kept when there is no better one)
 const ERROR_WORDS = {
@@ -134,6 +141,8 @@ const limitedNote = (until, tz, cls = 'setting-note') => h('p', { class: [cls, '
  */
 export function teslaSection(ctx, { cars = [] } = {}) {
   const admin = ctx.admin;
+  // an admin of some cars only reads, and matches their own cars (the server answers 403 to the rest)
+  const every = admin && ctx.me?.cars === 'all';
   const body = h('div', { class: 'ta-body' });
   const headPill = h('span', { class: 'ta-head-pill' });
   const el = h('section', { class: 'si-section ta', id: 'tesla', 'aria-label': 'Tesla account' },
@@ -192,12 +201,12 @@ export function teslaSection(ctx, { cars = [] } = {}) {
 
   function paint() {
     const { matched, read } = carCounts();
-    replace(headPill, !ov.enabled ? pill('Off until an account is added', { lg: true })
+    replace(headPill, !ov.enabled ? pill(every ? 'Off until an account is added' : 'No account reads a car you see', { lg: true })
       : read ? pill(`Reading ${cars_(read)}`, { tone: 'live', lg: true })
         : matched && accounts.every((a) => a.paused) ? pill('Paused: no car is read', { lg: true })
           : matched ? pill('No car is read now', { tone: 'warm', lg: true }) : pill('No car matched yet', { tone: 'warm', lg: true }));
     replace(body,
-      h('div', { class: 'ta-grid' }, statusPanel(), addPanel()),
+      h('div', { class: 'ta-grid' }, statusPanel(), every ? addPanel() : null),
       invoicesBlock(ctx, { source: 'tesla', ov, base: BASE, unmatched, guarded, withPw, after }),
       accounts.length ? accounts.map(accountPanel) : null);
   }
@@ -215,23 +224,25 @@ export function teslaSection(ctx, { cars = [] } = {}) {
       ov.rate_limited_until_ms ? limitedNote(ov.rate_limited_until_ms, LOCAL) : null,
       figures([
         metric('State', ov.enabled ? 'On' : 'Off', null, { size: 'sm', explain: ov.enabled ? `${num(ov.accounts)} ${ov.accounts === 1 ? 'account' : 'accounts'}${paused ? ` (${num(paused)} paused)` : ''}, ${read ? `${cars_(read)} read` : 'no car read now'}${matched > read ? `, ${num(matched)} matched` : ''}.` : 'Off until an account is added: no connection to Tesla is made.' }),
-        metric('Requests today', ov.polls_today, 'number', { size: 'sm', digits: 0, explain: ov.enabled ? 'Since midnight UTC, for information: there is no cap on this side.' : 'None: there is no account.' }),
-        metric('Connections set up', ov.clients_built, 'number', { size: 'sm', digits: 0, explain: 'To Tesla, since the server started.' }),
-      ], 'si-figs'),
-      ov.last_error ? h('p', { class: 'si-last-error warn' }, icon('warn', 'ico--sm'), ' Last error: ', h('b', null, lastErrorText(ov.last_error)),
+        // the input's activity is of every car: null for an admin of some cars
+        every ? metric('Requests today', ov.polls_today, 'number', { size: 'sm', digits: 0, explain: ov.enabled ? 'Since midnight UTC, for information: there is no cap on this side.' : 'None: there is no account.' }) : null,
+        every ? metric('Connections set up', ov.clients_built, 'number', { size: 'sm', digits: 0, explain: 'To Tesla, since the server started.' }) : null,
+      ].filter(Boolean), 'si-figs'),
+      !every ? null : ov.last_error ? h('p', { class: 'si-last-error warn' }, icon('warn', 'ico--sm'), ' Last error: ', h('b', null, lastErrorText(ov.last_error)),
         ov.last_error.at_ms ? `, ${at(ov.last_error.at_ms)} (${ago(ov.last_error.at_ms)})` : '', '.') : h('p', { class: 'si-last-error faint' }, icon('check', 'ico--sm'), ' No error.'),
       h('div', { class: 'ta-hosts' }, h('span', { class: 'metric-label' }, 'Tesla hosts it talks to'),
         ov.hosts?.length ? h('ul', { class: 'ta-host-list' }, ov.hosts.map((x) => h('li', null, code(x))))
           : h('p', { class: 'faint' }, 'None while there is no account. Once one is added: Tesla\'s sign-in host, its Owner API and (outside China) its live stream, all over HTTPS.')),
       h('div', { class: 'ta-pace' },
         h('div', { class: 'ta-pace-head' }, h('span', { class: 'metric-label' }, 'How often Tesla is asked'),
-          h('button', { class: 'btn btn--sm', type: 'button', onclick: () => setPoll() }, icon('settings', 'ico--sm'), 'Change')),
+          every ? h('button', { class: 'btn btn--sm', type: 'button', onclick: () => setPoll() }, icon('settings', 'ico--sm'), 'Change') : null),
         h('dl', { class: 'ta-poll-list' },
           POLL.map(([k, l, what]) => h('div', null,
             h('dt', null, h('span', { class: 'ta-poll-mode' }, l), h('span', { class: 'ta-poll-what faint' }, what)),
             h('dd', null, h('b', null, `every ${msWords(p[k])}`),
               h('span', { class: 'faint' }, slower(k) ? `slower than the default ${msWords(lim[k].default)}` : 'the default, the fastest allowed'))))),
-        h('p', { class: 'setting-note' }, 'An asleep car is never woken, and an awake car with nothing going on is left alone after 10 minutes for 21 so it can fall asleep. Requests go one at a time per account. There is no daily cap on this side: Tesla does the limiting, and when it answers 429 (too many requests) the server waits as long as Tesla asks and says so here, on Data health and in the notices.')));
+        h('p', { class: 'setting-note' }, 'An asleep car is never woken, and an awake car with nothing going on is left alone after 10 minutes for 21 so it can fall asleep. Requests go one at a time per account. There is no daily cap on this side: Tesla does the limiting, and when it answers 429 (too many requests) the server waits as long as Tesla asks and says so here, on Data health and in the notices.'),
+        every ? null : h('p', { class: 'setting-note ta-every-only' }, icon('lock', 'ico--sm'), ' ', EVERY_CAR_ONLY)));
   }
   async function setPoll() {
     const p = pollNow(), lim = limits();
@@ -360,18 +371,21 @@ export function teslaSection(ctx, { cars = [] } = {}) {
     return h('div', { class: 'panel panel-pad ta-account', id: `tesla-${a.id}` },
       h('div', { class: 'ta-acc-head' },
         h('div', { class: 'ta-acc-title' }, h('h3', null, a.label), pill(st[0], { tone: st[1] }), h('span', { class: 'faint' }, a.region === 'china' ? 'China' : 'Global')),
-        h('div', { class: 'row ta-acc-acts' }, pauseBtn, tokenBtn, renameBtn, removeBtn)),
+        every ? h('div', { class: 'row ta-acc-acts' }, pauseBtn, tokenBtn, renameBtn, removeBtn) : null),
       st[2] ? h('p', { class: ['setting-note', a.status === 'sign_in_needed' || a.status === 'error' ? 'warn' : null] }, st[2]) : null,
       a.rate_limited_until_ms ? limitedNote(a.rate_limited_until_ms, LOCAL) : null,
       kv([
         ['Added', at(a.added_ms), { icon: 'calendar' }],
-        ['Last good answer', a.last_ok_ms ? h('span', { title: at(a.last_ok_ms) }, ago(a.last_ok_ms)) : h('span', { class: 'faint' }, 'none yet'), { icon: 'check' }],
-        ['Last error', err ? h('span', { class: 'warn' }, lastErrorText(err), err.message && LAST_ERROR_WORDS[err.code] ? h('span', { class: 'faint' }, ` (${err.message})`) : null, err.at_ms ? h('span', { title: at(err.at_ms) }, `, ${ago(err.at_ms)}`) : '') : h('span', { class: 'faint' }, 'none'), { icon: 'warn' }],
-        ['Requests today', num(a.polls_today ?? 0), { icon: 'pulse', title: 'Since midnight UTC, for information: there is no cap on this side.' }],
+        // an account's activity is of every car it reads: null for an admin of some cars
+        every ? ['Last good answer', a.last_ok_ms ? h('span', { title: at(a.last_ok_ms) }, ago(a.last_ok_ms)) : h('span', { class: 'faint' }, 'none yet'), { icon: 'check' }] : null,
+        every ? ['Last error', err ? h('span', { class: 'warn' }, lastErrorText(err), err.message && LAST_ERROR_WORDS[err.code] ? h('span', { class: 'faint' }, ` (${err.message})`) : null, err.at_ms ? h('span', { title: at(err.at_ms) }, `, ${ago(err.at_ms)}`) : '') : h('span', { class: 'faint' }, 'none'), { icon: 'warn' }] : null,
+        a.polls_today != null ? ['Requests today', num(a.polls_today), { icon: 'pulse', title: 'Since midnight UTC, for information: there is no cap on this side.' }] : null,
         ['Hosts', h('span', { class: 'ta-inline-hosts' }, (a.hosts || []).map((x) => code(x))), { icon: 'globe' }],
       ]),
       h('div', { class: 'ta-loc' },
-        h('div', { class: 'ta-pace-head' }, h('span', { class: 'metric-label' }, 'Ask for the cars\' position'), locSeg),
+        h('div', { class: 'ta-pace-head' }, h('span', { class: 'metric-label' }, 'Ask for the cars\' position'),
+          every ? locSeg : h('b', null, LOCATION.find((x) => x[0] === a.location)?.[1] || a.location)),
+        every ? null : h('p', { class: 'setting-note ta-every-only' }, icon('lock', 'ico--sm'), ' ', EVERY_CAR_ONLY),
         h('p', { class: 'setting-note' }, icon('info', 'ico--sm'), ' While the position is asked for, the car shows an icon on its screen that its location is shared. ', LOCATION.find((x) => x[0] === a.location)?.[2] || '')),
       carsTable(a));
   }
@@ -388,7 +402,7 @@ export function teslaSection(ctx, { cars = [] } = {}) {
       for (const c of carRows[o.id]?.items || []) if (c.match && c.match !== 'new' && c.match !== 'leave_out') takenBy.set(c.match, o.label);
     }
     const soldIds = new Set(cars.filter((x) => x.sold).map((x) => x.id));
-    const opts = [['', 'Not decided (not read)'], ...cars.map((c) => [c.id, takenBy.has(c.id) ? `${c.name} (read through ${takenBy.get(c.id)})` : c.name, takenBy.has(c.id)]), ['new', 'A new car'], ['leave_out', 'Leave out (not read)']];
+    const opts = [['', 'Not decided (not read)'], ...cars.map((c) => [c.id, takenBy.has(c.id) ? `${c.name} (read through ${takenBy.get(c.id)})` : c.name, takenBy.has(c.id)]), ...(every ? [['new', 'A new car']] : []), ['leave_out', 'Leave out (not read)']];
     const sels = new Map();
     const saveBtn = h('button', { class: 'btn btn--primary btn--sm', type: 'button', hidden: true }, icon('check', 'ico--sm'), 'Save matches');
     const problem = h('p', { class: 'warn ta-match-warn', role: 'alert', hidden: true });
@@ -407,7 +421,7 @@ export function teslaSection(ctx, { cars = [] } = {}) {
       const dup = doubled();
       const bad = new Set(dup.flatMap(([, list]) => list.map((c) => c.vehicle)));
       for (const [veh, sel] of sels) { sel.classList.toggle('is-invalid', bad.has(veh)); sel.setAttribute('aria-invalid', String(bad.has(veh))); }
-      replace(problem, dup.length ? [icon('warn', 'ico--sm'), ' ', dup.map(([car, list]) => `${list.map((c) => c.display_name || c.vehicle).join(' and ')} are both matched to ${carName(car)}.`).join(' '), ' One car here takes one Tesla car: pick another car, A new car, or Leave out.'] : null);
+      replace(problem, dup.length ? [icon('warn', 'ico--sm'), ' ', dup.map(([car, list]) => `${list.map((c) => c.display_name || c.vehicle).join(' and ')} are both matched to ${carName(car)}.`).join(' '), ` One car here takes one Tesla car: pick another car, ${every ? 'A new car, ' : ''}or Leave out.`] : null);
       problem.hidden = !dup.length;
       saveBtn.hidden = !changed().length;
       saveBtn.disabled = !!dup.length;
@@ -455,7 +469,7 @@ export function teslaSection(ctx, { cars = [] } = {}) {
       h('div', { class: 'tbl-scroll' }, h('table', { class: 'tbl ta-tbl' },
         h('thead', null, h('tr', null, ['Car at Tesla', 'Sentry Mate car', 'Tesla says', 'What the server does', 'Last data'].map((t, i) => h('th', { class: i === 4 ? 'num' : null, scope: 'col' }, t)))),
         h('tbody', null, rows))),
-      h('p', { class: 'setting-note' }, 'A car is read only once it is matched to a car here or to a new car. A suggestion has the same VIN prefix as a car here; it is not saved until you press Save matches.'));
+      h('p', { class: 'setting-note' }, `A car is read only once it is matched to a car here${every ? ' or to a new car' : ''}. A suggestion has the same VIN prefix as a car here; it is not saved until you press Save matches.`));
   }
 
   return { el, load };
@@ -472,7 +486,7 @@ export function teslaCarStatus(ctx, statusItems, carId) {
       ['Last Tesla data', s.last_data_ms ? h('span', { title: dateTime(s.last_data_ms, ctx.tz) }, ago(s.last_data_ms)) : h('span', { class: 'faint' }, 'none yet'), { icon: 'clock' }],
       s.rate_limited_until_ms ? ['Tesla', h('span', { class: 'warn ta-limited-kv' }, h('b', null, limitedText(s.rate_limited_until_ms, ctx.tz))), { icon: 'warn' }] : null,
       [s.mode === 'backoff' ? 'Next try' : 'Next read', s.next_poll_ms ? `${time(s.next_poll_ms, ctx.tz)}${s.rate_limited_until_ms ? ' (when Tesla\'s wait ends)' : s.mode === 'backoff' ? ' (waiting after errors)' : ''}` : h('span', { class: 'faint' }, 'not planned'), { icon: 'calendar' }],
-      ['Tesla requests today', num(s.polls_today ?? 0), { icon: 'pulse', title: 'Since midnight UTC, for information: there is no cap on this side.' }],
+      s.polls_today != null ? ['Tesla requests today', num(s.polls_today), { icon: 'pulse', title: 'Since midnight UTC, for information: there is no cap on this side.' }] : null,
       s.last_error && !s.rate_limited_until_ms ? ['Tesla error', h('span', { class: 'warn' }, lastErrorText(s.last_error)), { icon: 'warn' }] : null,
     ];
   })[0];
