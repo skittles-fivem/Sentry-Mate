@@ -63,6 +63,15 @@ pub struct Session {
     /// Whether the contactor closed at all (a car plugged in and never charged leaves it false).
     #[serde(default)]
     pub charged: bool,
+    /// The highest power drawn, kW.
+    #[serde(default)]
+    pub power_peak_kw: Option<f64>,
+    /// The car an admin said it charged (`assigned`); otherwise the car is worked out from the cars' charges when
+    /// it is read, and this stays `None`.
+    #[serde(default)]
+    pub car: Option<model::CarId>,
+    #[serde(default)]
+    pub assigned: bool,
     #[serde(default)]
     pub points: Vec<Point>,
     // sums for the averages (kept so an open session reloaded after a restart goes on with them)
@@ -129,6 +138,9 @@ impl Session {
                 self.sum.voltage += volts;
                 self.sum.voltage_n += 1;
                 self.voltage_avg_v = Some(self.sum.voltage / self.sum.voltage_n as f64);
+            }
+            if let Some(p) = power {
+                self.power_peak_kw = Some(self.power_peak_kw.map_or(p, |x| x.max(p)));
             }
             if let Some(n) = v.phases().filter(|n| *n > 0) {
                 self.phases = Some(self.phases.map_or(n, |p| p.max(n)));

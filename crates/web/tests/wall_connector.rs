@@ -367,3 +367,151 @@ async fn a_charge_gets_its_energy_from_the_wall_and_the_efficiency() {
     assert_eq!(now.json()["wall_connector"], Value::Null);
     w.svc.stop();
 }
+
+/// A made-up AC charge of `car` at `place`.
+fn home_charge(car: CarId, place: model::PlaceId, start: u64, hours: u64, pack_kwh: f64) -> model::Charge {
+    model::Charge {
+        id: start,
+        car,
+        start_ms: start,
+        end_ms: start + hours * 3_600_000,
+        position: Some(model::Position { lat: 10.0, lon: -30.0, ..model::Position::default() }),
+        place: Some(place),
+        address: None,
+        kind: Some(model::ChargeKind::Ac),
+        energy_added_kwh: Some(pack_kwh),
+        energy_used_kwh: None,
+        energy_spans: None,
+        start_soc: None,
+        end_soc: None,
+        start_range_km: None,
+        end_range_km: None,
+        power_max_kw: Some(7.7),
+        outside_temp_avg_c: None,
+        battery_temp_avg_c: None,
+        cost: None,
+        source: model::Source::Live,
+        inputs: Default::default(),
+        rules_version: 0,
+    }
+}
+
+/// A made-up session of `connector` from `start` for `hours`, `kwh` from the wall.
+fn wall_session(connector: &str, start: u64, hours: u64, kwh: f64) -> wallconnector::Session {
+    let mut s = wallconnector::Session::start(connector, start);
+    let v = wallconnector::Vitals {
+        contactor_closed: Some(true),
+        vehicle_connected: Some(true),
+        vehicle_current_a: Some(32.0),
+        grid_v: Some(240.0),
+        session_energy_wh: Some(kwh * 1000.0),
+        ..Default::default()
+    };
+    s.add(start, &v);
+    s.add(start + hours * 3_600_000 - 60_000, &v);
+    s.end(start + hours * 3_600_000);
+    s
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_report_splits_by_car_hides_other_cars_and_takes_an_admins_word() {
+    let w = world().await;
+    let other = w
+        .engine
+        .api_new_car(&tesla::NewCar {
+            vin_prefix: None,
+            model: Some('Y'),
+            year: Some(2024),
+            display_name: Some("Made-up Second Car".into()),
+        })
+        .unwrap();
+    let home =
+        w.db.add_place(model::Place {
+            id: 0,
+            name: "Made-up home".into(),
+            kind: model::PlaceKind::Home,
+            lat: 10.0,
+            lon: -30.0,
+            radius_m: 200.0,
+            price: Some(model::PricePlan { currency: "USD".into(), per_kwh: 0.25, rates: vec![], session_fee: None }),
+        })
+        .unwrap();
+    w.engine.places_changed();
+    let day = 1_780_000_000_000u64;
+    // the first car charges on day 1, the second on day 2, and on day 3 a session no charge overlaps
+    w.db.upsert(w.car, &[home_charge(w.car, home.id, day, 3, 18.4)]).unwrap();
+    w.db.upsert(other, &[home_charge(other, home.id, day + 86_400_000, 2, 9.0)]).unwrap();
+    // a connector that names no car: whichever car charges there
+    let c = w
+        .svc
+        .add(wallconnector::Draft {
+            name: "Garage".into(),
+            host: "127.0.0.1".into(),
+            cars: vec![],
+            place: Some(home.id),
+        })
+        .unwrap();
+    for s in [
+        wall_session(&c.id, day - 60_000, 3, 20.0),
+        wall_session(&c.id, day + 86_400_000, 2, 10.0),
+        wall_session(&c.id, day + 2 * 86_400_000, 1, 5.0),
+    ] {
+        w.svc.store().put_session(&s).unwrap();
+    }
+    let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - 86_400_000, day + 4 * 86_400_000);
+    let mut admin = w.s.admin().await;
+    let r = admin.get(&q).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let rep = r.json();
+    assert_eq!(
+        (rep["totals"]["energy_kwh"].clone(), rep["totals"]["sessions"].clone()),
+        (json!(35.0), json!(3)),
+        "{rep}"
+    );
+    let cars = rep["cars"].as_array().unwrap();
+    assert_eq!(cars.len(), 2, "{rep}");
+    let first = cars.iter().find(|c| c["car"] == format!("c{}", w.car)).unwrap();
+    assert_eq!((first["energy_kwh"].clone(), first["sessions"].clone()), (json!(20.0), json!(1)));
+    assert_eq!(first["efficiency"], 0.92);
+    assert_eq!((first["cost"].clone(), first["currency"].clone()), (json!(5.0), json!("USD")));
+    assert_eq!(first["share_pct"], 57.1);
+    assert_eq!((rep["unknown"]["energy_kwh"].clone(), rep["unknown"]["sessions"].clone()), (json!(5.0), json!(1)));
+    assert_eq!(rep["other_cars"], Value::Null);
+    assert_eq!(rep["items"].as_array().unwrap().len(), 3);
+    assert_eq!(rep["buckets"].as_array().unwrap().len(), 3);
+    assert_eq!(rep["source"], "Data from the Wall Connector");
+    assert!(!rep.to_string().contains("127.0.0.1"), "no address in the report");
+    // the sessions as CSV
+    let csv = admin.get(&format!("{q}&format=csv")).await;
+    assert_eq!(csv.status, 200, "{}", csv.text());
+    assert!(csv.text().lines().count() >= 4, "{}", csv.text());
+
+    // an admin says the unknown session was the second car's: audited
+    let unknown = rep["items"].as_array().unwrap().iter().find(|i| i["car"].is_null()).unwrap()["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let path = format!("/api/v1/integrations/wall-connectors/{}/sessions/{unknown}/car", c.id);
+    let r = admin.put(&path, json!({ "car": format!("c{other}") })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let rep = admin.get(&q).await.json();
+    assert_eq!(rep["unknown"]["sessions"], 0);
+    let second = rep["cars"].as_array().unwrap().iter().find(|c| c["car"] == format!("c{other}")).unwrap().clone();
+    assert_eq!((second["energy_kwh"].clone(), second["sessions"].clone()), (json!(15.0), json!(2)));
+    let audit = admin.get("/api/v1/audit?limit=50").await.json();
+    assert!(audit["items"].as_array().unwrap().iter().any(|e| e["action"] == "wall-connector-session-assigned"));
+
+    // a watch account that sees the first car only: its sessions, the rest as one total without details
+    let mut watch = w.s.watch(&mut admin, &[w.car]).await;
+    assert_eq!(watch.put(&path, json!({ "car": null })).await.status, 403);
+    let rep = watch.get(&q).await.json();
+    assert_eq!(rep["cars"].as_array().unwrap().len(), 1, "{rep}");
+    assert_eq!(rep["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        (rep["other_cars"]["energy_kwh"].clone(), rep["other_cars"]["sessions"].clone()),
+        (json!(15.0), json!(2))
+    );
+    assert_eq!(rep["unknown"], Value::Null);
+    assert!(!rep.to_string().contains("Second Car"), "{rep}");
+    w.svc.stop();
+}

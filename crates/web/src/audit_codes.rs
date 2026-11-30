@@ -184,6 +184,12 @@ pub const CODES: &[Code] = &[
     c("wall-connector-paused", INT, Some("wall-connector"), "Paused a Wall Connector"),
     c("wall-connector-removed", INT, Some("wall-connector"), "Removed a Wall Connector"),
     c("wall-connector-resumed", INT, Some("wall-connector"), "Resumed a Wall Connector"),
+    c(
+        "wall-connector-session-assigned",
+        INT,
+        Some("wall-connector"),
+        "Said which car a Wall Connector session charged",
+    ),
     c("wall-connector-tested", INT, None, "Tested a Wall Connector"),
 ];
 

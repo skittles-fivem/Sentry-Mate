@@ -328,10 +328,30 @@ impl Service {
         if let Some(open) = self.status(id).session
             && let Some(s) = all.iter_mut().find(|s| s.id == open.id)
         {
+            let (car, assigned) = (s.car, s.assigned);
             *s = open;
+            if assigned {
+                (s.car, s.assigned) = (car, true);
+            }
         }
         all.reverse();
         Ok(all)
+    }
+
+    /// Says which car session `session` of connector `id` charged (`None`: worked out from the charges again).
+    /// The car said before.
+    pub fn assign(&self, id: &str, session: u64, car: Option<CarId>) -> Result<Option<CarId>, ServiceError> {
+        self.inner.store.get(id)?;
+        let before = self.inner.store.assign(id, session, car)?;
+        // the open session in the status takes it too
+        let shared = lock(&self.inner.tasks).get(id).map(|t| t.shared.clone());
+        if let Some(sh) = shared
+            && let Some(s) = lock(&sh.status).session.as_mut().filter(|s| s.id == session)
+        {
+            s.car = car;
+            s.assigned = car.is_some();
+        }
+        Ok(before)
     }
 
     /// One session with its curve (`id` its start time).
