@@ -200,7 +200,7 @@ class WallConnectorReport(ServerCase):
         self.assertTrue(any(b == {"key": b["key"], "start_ms": b["start_ms"], "by_car": {}, "energy_kwh": 0.0, "power_peak_kw": 0.0}
                             for b in d["buckets"]))
         self.assertTrue(all(v > 0 for b in d["buckets"] for v in b["by_car"].values()))
-        self.assertEqual({"connector", "connector_name", "session", "start_ms", "end_ms", "car", "car_name", "assigned", "energy_kwh",
+        self.assertEqual({"connector", "connector_name", "session", "start_ms", "end_ms", "car", "car_name", "assigned", "car_by", "unknown_why", "energy_kwh",
                           "pack_kwh", "efficiency", "current_peak_a", "power_peak_kw", "phases", "handle_temp_max_c", "cost",
                           "currency", "charge", "in_progress"}, set(d["items"][0]))
         self.assertTrue(any(x["car"] is None for x in d["items"]))
@@ -248,7 +248,9 @@ class WallConnectorReport(ServerCase):
         d2 = self.c.get(self.REP + "?connector=wc2")
         row = next(x for x in d2["items"] if x["session"] == unk["session"])
         self.assertEqual((row["car"], row["assigned"], row["car_name"]), ("c3", True, "Atlas"))
+        self.assertEqual((row["car_by"], row["unknown_why"]), ("admin", None))
         self.assertEqual(d2["unknown"]["sessions"], d["unknown"]["sessions"] - 1)
+        self.assertEqual((unk["car_by"], unk["unknown_why"]), ("unknown", "no_charge"))
         self.c.error("PUT", path, 422, "invalid", body={"car": "zz"})
         self.c.error("PUT", path, 400, "bad_input", body={})
         self.c.error("PUT", f"{BASE}/wc2/sessions/nope/car", 404, "no_such_session", body={"car": "c1"})

@@ -780,7 +780,11 @@ def report(req):
             wall = x["energy_kwh"]
             items.append({"connector": wc["id"], "connector_name": wc["name"], "session": x["session"],
                           "start_ms": x["start_ms"], "end_ms": x["end_ms"], "car": car,
-                          "car_name": names.get(car), "assigned": x["session"] in assign, "energy_kwh": wall,
+                          "car_name": names.get(car), "assigned": x["session"] in assign,
+                          # as the server: an admin's word, else the car found ("auto"), else none told
+                          "car_by": "admin" if x["session"] in assign and car else ("auto" if car else "unknown"),
+                          "unknown_why": None if car or not full else "no_charge",
+                          "energy_kwh": wall,
                           "pack_kwh": x["pack_kwh"] if car else None,
                           "efficiency": _eff(x["pack_kwh"], wall) if car else None,
                           "current_peak_a": x["current_peak_a"], "power_peak_kw": x["power_peak_kw"],
