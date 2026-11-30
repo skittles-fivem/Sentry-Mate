@@ -181,17 +181,23 @@ fn period_of(ms: u64, group: &str, tz: engine::tz::Tz) -> (String, u64) {
     (d.to_string(), engine::tz::start_of(d, tz))
 }
 
+/// The most buckets a report has (a longer period by day is refused: ask by week).
+pub const MAX_BUCKETS: usize = 1000;
+
 /// Every day (or week) from the one `from` falls in up to `to`, empty ones too (the chart plots them in a row):
-/// key and local midnight, at most 1000.
-fn periods(from: u64, to: u64, group: &str, tz: engine::tz::Tz) -> Vec<(String, u64)> {
+/// key and local midnight. `None` for more than [`MAX_BUCKETS`].
+fn periods(from: u64, to: u64, group: &str, tz: engine::tz::Tz) -> Option<Vec<(String, u64)>> {
     let mut d = engine::tz::date(period_of(from, group, tz).1, tz);
     let step = chrono::Days::new(if group == "week" { 7 } else { 1 });
     let mut out = Vec::new();
-    while engine::tz::start_of(d, tz) < to && out.len() < 1000 {
+    while engine::tz::start_of(d, tz) < to {
+        if out.len() == MAX_BUCKETS {
+            return None;
+        }
         out.push((d.to_string(), engine::tz::start_of(d, tz)));
         d = d + step;
     }
-    out
+    Some(out)
 }
 
 /// Where a session's car stands for this viewer.
@@ -220,7 +226,7 @@ async fn report(State(app): State<AppState>, v: Viewer, p: Params) -> ApiResult<
             {
                 return Err(ApiError::not_found("no_such_wall_connector"));
             }
-            Ok(build(app, &e, &svc, &v, only.as_deref(), period.from_ms, period.to_ms, group))
+            build(app, &e, &svc, &v, only.as_deref(), period.from_ms, period.to_ms, group)
         })
         .await?;
     crate::csv::answer(&p, "wall-connector-sessions", out)
@@ -236,12 +242,21 @@ fn build(
     from: Option<u64>,
     to: Option<u64>,
     group: &str,
-) -> Value {
+) -> ApiResult<Value> {
     let now = app.now();
-    let to = to.unwrap_or(now + 1);
-    let from = from.unwrap_or(to.saturating_sub(30 * DAY_MS));
+    // nothing is drawn after now: the period (and its buckets) ends there
+    let to = to.unwrap_or(now + 1).min(now + 1);
+    let from = from.unwrap_or(to.saturating_sub(30 * DAY_MS)).min(to);
     let tz_name = e.default_time_zone();
     let tz = engine::tz::zone(&tz_name);
+    let Some(periods) = periods(from, to, group, tz) else {
+        let ask = if group == "day" {
+            " Ask by week (group=week) or for a shorter period."
+        } else {
+            " Ask for a shorter period."
+        };
+        return Err(ApiError::bad_input("group", &format!("At most {MAX_BUCKETS} bars a report.{ask}")));
+    };
     let all_cars = engine::query::all_cars(e).unwrap_or_default();
     let sees_all = v.is_admin() || all_cars.iter().all(|c| v.sees(*c));
     let rows: Vec<Attributed> =
@@ -261,7 +276,7 @@ fn build(
     let mut other = Sum::default();
     // one bucket per day or week (from Monday) of the period, empty ones too: the chart plots them in a row
     let mut buckets: BTreeMap<String, (u64, Map<String, Value>, f64, f64)> =
-        periods(from, to, group, tz).into_iter().map(|(k, start)| (k, (start, Map::new(), 0.0, 0.0))).collect();
+        periods.into_iter().map(|(k, start)| (k, (start, Map::new(), 0.0, 0.0))).collect();
     let mut items = Vec::new();
     for a in &rows {
         let s = &a.session;
@@ -285,16 +300,21 @@ fn build(
             Who::Unknown => unknown.add(kwh, pack, c.as_ref()),
             Who::Other => other.add(kwh, pack, c.as_ref()),
         }
-        // the period it falls in (its start, in the server's time zone; local midnights, DST or not)
-        let (bkey, bstart) = period_of(s.start_ms.max(from), group, tz);
-        let b = buckets.entry(bkey).or_insert_with(|| (bstart, Map::new(), 0.0, 0.0));
-        let prev = b.1.get(&key).and_then(Value::as_f64).unwrap_or(0.0);
-        b.1.insert(key.clone(), json!(round(prev + kwh, 3)));
-        b.2 += kwh;
-        b.3 = b.3.max(s.power_peak_kw.unwrap_or(0.0));
+        // other cars' sessions (and an unknown car's, for an account that does not see every car) are only in the
+        // other_cars total: never in a day's or week's energy or peak, which would show a hidden car's
         if key == "other" {
             continue;
         }
+        // the period it falls in (its start, in the server's time zone; local midnights, DST or not); a key only
+        // for energy drawn
+        let (bkey, bstart) = period_of(s.start_ms.max(from), group, tz);
+        let b = buckets.entry(bkey).or_insert_with(|| (bstart, Map::new(), 0.0, 0.0));
+        if kwh > 0.0 {
+            let prev = b.1.get(&key).and_then(Value::as_f64).unwrap_or(0.0);
+            b.1.insert(key.clone(), json!(round(prev + kwh, 3)));
+        }
+        b.2 += kwh;
+        b.3 = b.3.max(s.power_peak_kw.unwrap_or(0.0));
         let eff = pack
             .filter(|p| *p > 0.0 && kwh > 0.0)
             .map(|p| p / kwh)
@@ -377,7 +397,7 @@ fn build(
         .collect();
     let mut t = sum_json(&totals);
     t["efficiency"] = json!(totals.efficiency());
-    json!({
+    Ok(json!({
         "connector": only,
         "connectors": connectors,
         "all_connectors": all_connectors,
@@ -392,7 +412,7 @@ fn build(
         "buckets": buckets,
         "items": items,
         "source": model::Origin::WallConnector.label(),
-    })
+    }))
 }
 
 /// `PUT /integrations/wall-connectors/{id}/sessions/{session}/car` `{ car: "c1" | null }`: an admin says which car
@@ -455,7 +475,7 @@ mod tests {
         assert_eq!(period_of(sunday, "week", tz), ("2026-10-26".to_string(), at("2026-10-26", tz)));
         // a day of 25 hours: its own date, from its local midnight
         assert_eq!(period_of(sunday, "day", tz), ("2026-11-01".to_string(), at("2026-11-01", tz)));
-        let weeks = periods(at("2026-10-20", tz), at("2026-11-10", tz), "week", tz);
+        let weeks = periods(at("2026-10-20", tz), at("2026-11-10", tz), "week", tz).unwrap_or_default();
         let keys: Vec<&str> = weeks.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, ["2026-10-19", "2026-10-26", "2026-11-02", "2026-11-09"]);
         // the week of the change is an hour longer: its start is still a local midnight
@@ -465,8 +485,15 @@ mod tests {
     #[test]
     fn every_day_of_a_period_has_its_bucket() {
         let tz = engine::tz::Tz::UTC;
-        let days = periods(at("2026-05-27", tz) + 5_000, at("2026-06-01", tz) + 1, "day", tz);
+        let days = periods(at("2026-05-27", tz) + 5_000, at("2026-06-01", tz) + 1, "day", tz).unwrap_or_default();
         assert_eq!(days.len(), 6);
         assert_eq!(days[0], ("2026-05-27".to_string(), at("2026-05-27", tz)));
+        // a thousand days at most; a longer period by day is refused (by week it fits)
+        assert_eq!(
+            periods(at("2020-01-01", tz), at("2020-01-01", tz) + 1000 * 86_400_000, "day", tz).map(|p| p.len()),
+            Some(1000)
+        );
+        assert!(periods(at("2020-01-01", tz), at("2020-01-01", tz) + 1001 * 86_400_000, "day", tz).is_none());
+        assert!(periods(at("2020-01-01", tz), at("2020-01-01", tz) + 1001 * 86_400_000, "week", tz).is_some());
     }
 }

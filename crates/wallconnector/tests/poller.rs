@@ -255,12 +255,23 @@ async fn a_restart_goes_on_with_the_open_session_unless_another_plug_in_came_in_
     let started = s.status(&c.id).session.unwrap().start_ms;
     s.stop();
 
+    // an admin said the open session was car 3's before the restart
+    s.store().assign(&c.id, started, Some(3)).unwrap();
+
     // a new start of the server soon after: the session goes on
     let s2 = Service::new(&data, v.clone(), options(fake.port));
     s2.start();
     assert!(until(|| s2.status(&c.id).session.is_some()).await);
-    assert_eq!(s2.status(&c.id).session.unwrap().start_ms, started);
+    let open = s2.status(&c.id).session.unwrap();
+    assert_eq!(open.start_ms, started);
+    assert_eq!((open.car, open.assigned), (None, false), "the poller's copy carries no admin's word");
+    // the admin says car 5 now; the poller's next write (its save on a stop) never puts car 3 back
+    s2.store().assign(&c.id, started, Some(5)).unwrap();
     s2.stop();
+    let saved = s2.sessions(&c.id).unwrap().into_iter().find(|x| x.id == started).unwrap();
+    assert_eq!((saved.car, saved.assigned), (Some(5), true));
+    // and a word taken back stays taken back
+    s2.store().assign(&c.id, started, None).unwrap();
 
     // the server was off for an hour, and the connector's session is a minute old: car A left, car B came
     let mut open = s2.sessions(&c.id).unwrap().into_iter().find(|x| x.is_open()).unwrap();

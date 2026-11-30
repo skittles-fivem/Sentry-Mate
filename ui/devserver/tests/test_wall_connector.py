@@ -195,7 +195,11 @@ class WallConnectorReport(ServerCase):
         self.assertGreaterEqual(len(d["buckets"]), 30)
         self.assertAlmostEqual(sum(b["energy_kwh"] for b in d["buckets"]), t["energy_kwh"], delta=0.05)
         self.assertTrue(all(sum(b["by_car"].values()) - b["energy_kwh"] < 0.01 for b in d["buckets"]))
-        self.assertTrue(any(b["by_car"]["unknown"] > 0 for b in d["buckets"]))
+        self.assertTrue(any(b["by_car"].get("unknown", 0) > 0 for b in d["buckets"]))
+        # an empty bucket has no keys; a key only for a car that drew energy
+        self.assertTrue(any(b == {"key": b["key"], "start_ms": b["start_ms"], "by_car": {}, "energy_kwh": 0.0, "power_peak_kw": 0.0}
+                            for b in d["buckets"]))
+        self.assertTrue(all(v > 0 for b in d["buckets"] for v in b["by_car"].values()))
         self.assertEqual({"connector", "connector_name", "session", "start_ms", "end_ms", "car", "car_name", "assigned", "energy_kwh",
                           "pack_kwh", "efficiency", "current_peak_a", "power_peak_kw", "phases", "handle_temp_max_c", "cost",
                           "currency", "charge", "in_progress"}, set(d["items"][0]))
@@ -217,6 +221,15 @@ class WallConnectorReport(ServerCase):
         half = self.c.get(f"{self.REP}?from_ms={(a + b) // 2}&to_ms={b}")
         self.assertLess(half["totals"]["sessions"], d["totals"]["sessions"])
         self.assertTrue(all(x["start_ms"] >= (a + b) // 2 for x in half["items"]))
+
+    def test_2b_a_thousand_bars_at_most_and_nothing_after_now(self):
+        d = self.c.get(self.REP)
+        b = d["to_ms"]
+        self.c.error("GET", f"{self.REP}?from_ms={b - 1001 * 86_400_000}&to_ms={b}", 400, "bad_input")
+        self.assertGreater(len(self.c.get(f"{self.REP}?from_ms={b - 1001 * 86_400_000}&to_ms={b}&group=week")["buckets"]), 100)
+        ahead = self.c.get(f"{self.REP}?from_ms={b - 86_400_000}&to_ms={b + 9 * 86_400_000}")
+        self.assertLessEqual(ahead["to_ms"], b + 1000)
+        self.assertLessEqual(len(ahead["buckets"]), 2)
 
     def test_3_csv(self):
         st, hd, raw = self.c.request("GET", self.REP + "?format=csv&connector=wc2")
@@ -255,8 +268,9 @@ class WallConnectorReport(ServerCase):
         self.assertGreater(d["other_cars"]["sessions"], 0)
         self.assertTrue(all(x["car"] == "c1" for x in d["items"]))
         self.assertEqual(d["totals"]["sessions"], sum(c["sessions"] for c in d["cars"]) + d["other_cars"]["sessions"])
-        self.assertTrue(any(b["by_car"]["other"] > 0 for b in d["buckets"]))
-        self.assertEqual({k for b in d["buckets"] for k in b["by_car"]}, {"c1", "unknown", "other"})
+        # the other cars are in that one total only: never in a day's energy, peak or keys
+        self.assertEqual({k for b in d["buckets"] for k in b["by_car"]}, {"c1"})
+        self.assertAlmostEqual(sum(b["energy_kwh"] for b in d["buckets"]), sum(c["energy_kwh"] for c in d["cars"]), delta=0.01)
         self.assertNotIn('"c2"', json.dumps(d))
         self.assertNotIn("Maple", json.dumps(d))
         w.error("PUT", f"{BASE}/wc2/sessions/{d['items'][0]['session']}/car", 403, "not_allowed", body={"car": "c1"})
