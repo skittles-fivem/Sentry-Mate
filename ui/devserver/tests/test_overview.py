@@ -10,7 +10,7 @@ from .helpers import NOW, Running, ServerCase
 HOUR = 3_600_000
 DAY = 86_400_000
 PATH = "/api/v1/integrations/overview"
-KINDS = ("smo", "tesla", "teslafi", "teslamate_mqtt", "teslamate_db", "mqtt", "tiles", "geocoding", "release_check")
+KINDS = ("smo", "tesla", "teslafi", "teslamate_mqtt", "teslamate_db", "wall_connector", "mqtt", "tiles", "geocoding", "release_check")
 STATUSES = ("live", "idle", "paused", "off", "problem")
 CONN_KEYS = {"id", "kind", "label", "car", "account", "status", "status_reason", "last_ok_ms", "next_ms", "pace",
              "pace_s", "unit", "today", "day", "week", "uptime", "last_error", "hourly", "missing_logs",
@@ -25,7 +25,8 @@ class Overview(ServerCase):
         self.assertEqual(set(d), {"read_ms", "connections", "problems", "totals"})
         self.assertEqual(d["read_ms"], NOW)
         ids = [c["id"] for c in d["connections"]]
-        self.assertEqual(ids, ["smo:c1", "smo:c2", "smo:c3", "tesla:ta1", "teslafi:fa1", "teslamate_mqtt",
+        self.assertEqual(ids, ["smo:c1", "smo:c2", "smo:c3", "tesla:ta1", "teslafi:fa1",
+                               "wall_connector:wc1", "wall_connector:wc2", "wall_connector:wc3", "teslamate_mqtt",
                                "teslamate_db", "mqtt", "tiles", "geocoding", "release_check"])
         for c in d["connections"]:
             self.assertEqual(set(c), CONN_KEYS, c["id"])
@@ -117,7 +118,7 @@ class Overview(ServerCase):
     def test_problems(self):
         d = self.c.get(PATH)
         ps = d["problems"]
-        self.assertTrue(4 <= len(ps) <= 6, len(ps))
+        self.assertTrue(4 <= len(ps) <= 7, len(ps))
         ids = {c["id"] for c in d["connections"]}
         for p in ps:
             self.assertEqual(set(p), PROBLEM_KEYS)
@@ -129,8 +130,8 @@ class Overview(ServerCase):
         starts = [p["start_ms"] for p in ps]
         self.assertEqual(starts, sorted(starts, reverse=True))
         open_ = [p for p in ps if not p["resolved"]]
-        self.assertEqual(len(open_), 1)
-        self.assertEqual(open_[0]["connection"], "smo:c3")
+        # the CAN Bridge of c3 is quiet; the Gen 2 Wall Connector (wc3) answers 404 (no_api)
+        self.assertEqual(sorted(p["connection"] for p in open_), ["smo:c3", "wall_connector:wc3"])
         durs = [p["duration_ms"] for p in ps if p["resolved"]]
         self.assertLess(min(durs), HOUR)
         self.assertGreater(max(durs), HOUR)
@@ -200,7 +201,7 @@ class Determinism(unittest.TestCase):
         a, b = self.answer(seed=7), self.answer(seed=7)
         self.assertEqual(a, b)
         c = self.answer(seed=8)
-        self.assertNotEqual(json.loads(a)["connections"][7]["hourly"], json.loads(c)["connections"][7]["hourly"])
+        self.assertNotEqual(json.loads(a)["connections"][8]["hourly"], json.loads(c)["connections"][8]["hourly"])
 
 
 if __name__ == "__main__":
