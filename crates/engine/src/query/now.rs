@@ -529,6 +529,15 @@ fn possible_odometer(km: Option<f64>) -> Option<f64> {
     km.filter(|k| (0.0..=2.0e6).contains(k))
 }
 
+/// The input a live charge row was made from: SMO's CAN unless it has none of its own (a car that an API input
+/// alone reads).
+fn charge_origin(c: &model::Charge) -> model::Origin {
+    if c.inputs.is_empty() || c.inputs.contains(model::Input::Smo) {
+        return model::Origin::Smo;
+    }
+    model::Input::apis().find(|i| c.inputs.contains(*i)).map_or(model::Origin::Smo, model::Origin::from)
+}
+
 /// What [`charge_figures`] reads of a charge under way.
 struct ChargeCtx<'a> {
     s: &'a Sample,
@@ -581,7 +590,7 @@ fn charge_figures(e: &Engine, car: CarId, x: &ChargeCtx) -> QResult<(Figure, Fig
     // the energy added since the charge started: the charge row's (the pack's counter, else the charge power added
     // up) or the Tesla API's count of the session, whichever is more (the row starts when this server first saw the
     // charge, the API's count when the car did), else the % moved since the start over the pack's usable energy
-    let row = x.current.and_then(|c| c.energy_added_kwh.map(|k| (k, At(c.end_ms, model::Origin::Smo))));
+    let row = x.current.and_then(|c| c.energy_added_kwh.map(|k| (k, At(c.end_ms, charge_origin(c)))));
     let api = x.api_added.as_ref().map(|v| (v.value, At(v.at_ms, v.origin)));
     let added = match (row, api) {
         (Some(a), Some(b)) => Some(if b.0 > a.0 { b } else { a }),
