@@ -653,6 +653,8 @@ def notices(req):
 
 
 def network_rows(req):
+    if req.account is not None and req.account["cars"] != "all":
+        return []  # not for an admin of some cars
     return [{"purpose": "wall_connector", "host": wc["host"], "enabled": not wc["paused"],
              "last_used_ms": _last_contact(req.app, wc, req.now) if wc["sim"] != "unreachable" else None}
             for wc in _t(req)["items"].values()]
@@ -758,9 +760,9 @@ def report(req):
     app = req.app
     now = req.now
     want = req.q("connector")
-    # an account that is not an admin sees the connectors that charge one of its cars (or name no car)
-    conns = [w for w in _t(req)["items"].values()
-             if req.is_admin or not w["cars"] or any(st.sees(req.account, c) for c in w["cars"])]
+    # an account that does not see every car (an admin of some cars too) sees the connectors that charge one of its
+    # cars (or name no car)
+    conns = [w for w in _t(req)["items"].values() if sees_connector(req, w)]
     if want is not None and want not in {w["id"] for w in conns}:
         raise not_found("no_such_wall_connector", "There is no such Wall Connector.")
     shown = [w for w in conns if want in (None, w["id"])]
@@ -890,14 +892,29 @@ def report(req):
             "items": out_items, "source": "Data from the Wall Connector"}
 
 
+def sees_connector(req, wc):
+    """An account that sees every car: every connector; any other (an admin of some cars too): one that charges one of
+    its cars, or names no car."""
+    return req.account["cars"] == "all" or not wc["cars"] or any(req.store.sees(req.account, c) for c in wc["cars"])
+
+
 def put_session_car(req):
     body = req.json()
     _only(body, ("car",))
     if "car" not in body:
         raise bad_input({"car": "Required: a car id, or null to work it out again."})
     wc = _one(req)
+    if not sees_connector(req, wc):
+        raise not_found("no_such_wall_connector", "There is no such Wall Connector.")
     sid = req.params["session"]
-    if not any(x["session"] == sid for x in _report_sessions(req.app, wc, req.now)):
+    now_row = next((x for x in _report_sessions(req.app, wc, req.now) if x["session"] == sid), None)
+    # an admin of some cars changes only a session whose car (as it is now) is one they see: any other answers as one
+    # that does not exist
+    if now_row is not None and req.account["cars"] != "all":
+        cur = _t(req).get("assign", {}).get(sid, now_row["car"])
+        if cur is None or not req.store.sees(req.account, cur):
+            now_row = None
+    if now_row is None:
         raise not_found("no_such_session", "There is no such session at this Wall Connector.")
     car = body["car"]
     a = _t(req).setdefault("assign", {})
