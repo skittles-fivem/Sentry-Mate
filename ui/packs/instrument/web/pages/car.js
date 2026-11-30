@@ -51,6 +51,9 @@ const AWAKE = {
   accessory_power: ['Accessory power', 'Power to the outlets is kept on.'],
 };
 const CHARGE_STATUS = { disconnected: 'Unplugged', no_power: 'Plugged in, no power', about_to_charge: 'Plugged in, waiting', charging: 'Charging', complete: 'Charge complete', stopped: 'Stopped' };
+// where the energy still to add and the time to full come from (the Now's charge.to_full_kwh_basis, to_full_basis)
+const TO_ADD_BY = { can: 'the car’s own figure', limit: 'from the battery %' };
+const TO_FULL_BY = { car: 'the car’s own estimate', learned: 'by this car’s past charges', power: 'at the power now' };
 const LIMIT_BY = { pilot: 'the station', station: 'the station', cable: 'the cable', car: 'the car', screen: "the car's setting" };
 const ACTIVITY = { driving: 'Driving', charging: 'Charging', online: 'Parked, awake', online_vehicle_bus_only: 'Awake, vehicle bus only', asleep: 'Asleep', unknown: 'Unknown (no data)', updating: 'Updating' };
 const CLIMATE = { off: 'Off', on: 'On', precondition: 'Preconditioning', overheat_protect: 'Overheat protection' };
@@ -318,7 +321,7 @@ export async function mount(ctx) {
         }, g, label,
         h('div', { class: 'gauge-center' },
           h('div', { class: 'gauge-soc' }, soc != null ? format(soc, 'percent', { unit: false }) : '—', h('sup', null, '%')),
-          usable != null && soc != null && Math.abs(usable - soc) >= 0.5 ? h('div', { class: 'gauge-caption gauge-usable', title: 'The cold battery locks part of the charge; this much can be used now.' }, `${pct(usable)} usable`, via(n.usable_soc_pct)) : null,
+          usable != null && soc != null && (usable > 0 || soc < 5) && Math.abs(usable - soc) >= 0.5 ? h('div', { class: 'gauge-caption gauge-usable', title: 'The cold battery locks part of the charge; this much can be used now.' }, `${pct(usable)} usable`, via(n.usable_soc_pct)) : null,
           h('div', { class: 'gauge-range', cover: ['summary.stat.range_preferred', 'overview.stat.range', 'nr.dash.ideal-range'] }, aged(rangePair, format(val(rangePair), 'range'), n.at_ms)),
           h('div', { class: 'gauge-caption' }, `${ideal ? 'ideal' : 'rated'} range${n.stale ? ', last known' : ''}`))),
         h('div', { class: 'gauge-status' }, pills)),
@@ -674,10 +677,10 @@ export async function mount(ctx) {
       metric('Power', val(chg.power_kw) == null ? null : withVia(chg.power_kw, quantity(val(chg.power_kw), 'power')), null, { size: 'sm', why: charging ? 'No reading' : 'Not charging', cover: ['summary.stat.charger_power', 'nr.dash.charging-power', 'overview.stat.charging_power'] }),
       metric('Volts', val(chg.volts_v), 'voltage', { size: 'sm', why: charging ? 'No reading' : 'Not charging', cover: 'overview.stat.ac_voltage', explain: val(chg.kind) === 'dc' ? "the charger's" : null }),
       metric('Amps', val(chg.amps_a), 'current', { size: 'sm', why: charging ? 'No reading' : 'Not charging', cover: 'nr.dash.charging-current', explain: val(chg.phases) ? `${val(chg.phases)} ${val(chg.phases) === 1 ? 'phase' : 'phases'}${val(chg.pilot_a) ? `, station allows ${format(val(chg.pilot_a), 'current')}` : ''}${LIMIT_BY[val(chg.limit_source)] && !['pilot', 'station'].includes(val(chg.limit_source)) ? `; held by ${LIMIT_BY[val(chg.limit_source)]}` : ''}` : null }),
-      metric('Added', val(chg.added_kwh) == null ? null : withVia(chg.added_kwh, quantity(val(chg.added_kwh), 'energy')), null, { size: 'sm', cover: 'summary.stat.energy_added', why: 'No charge under way' }),
+      metric('Added', val(chg.added_kwh) == null ? null : withVia(chg.added_kwh, quantity(val(chg.added_kwh), 'energy')), null, { size: 'sm', cover: 'summary.stat.energy_added', explain: val(chg.added_kwh) != null && charging ? 'since this charge began' : null, why: charging ? 'Not known yet' : 'No charge under way' }),
       metric('Charge limit', val(chg.limit_pct) == null ? null : withVia(chg.limit_pct, quantity(val(chg.limit_pct), 'percent')), null, { size: 'sm', cover: 'summary.stat.charge_limit', explain: val(chg.limit_pct) != null ? 'set on the car' : null, why: plugged ? 'Not sent yet' : 'Not plugged in' }),
-      metric('Still to add', val(chg.to_full_kwh), 'energy', { size: 'sm', explain: val(chg.limit_pct) != null ? `to ${pct(val(chg.limit_pct))}` : null, why: plugged ? 'Not known yet' : 'Not plugged in' }),
-      metric('Time to full', val(chg.to_full_min) != null ? withVia(chg.to_full_min, quantity(val(chg.to_full_min) * 60000, 'duration')) : null, null, { size: 'sm', cover: ['summary.stat.remaining_time', 'nr.dash.time-to-full'], why: charging ? 'Not known yet' : 'No charge under way' }),
+      metric('Still to add', val(chg.to_full_kwh), 'energy', { size: 'sm', explain: val(chg.to_full_kwh) != null && (chg.target_pct ?? val(chg.limit_pct)) != null ? `to ${pct(chg.target_pct ?? val(chg.limit_pct))}${chg.target_pct === 100 && val(chg.limit_pct) !== 100 ? ' (battery health test)' : ''}${TO_ADD_BY[chg.to_full_kwh_basis] ? `, ${TO_ADD_BY[chg.to_full_kwh_basis]}` : ''}` : null, why: plugged ? 'Not known yet' : 'Not plugged in' }),
+      metric('Time to full', val(chg.to_full_min) != null ? withVia(chg.to_full_min, quantity(val(chg.to_full_min) * 60000, 'duration')) : null, null, { size: 'sm', cover: ['summary.stat.remaining_time', 'nr.dash.time-to-full'], explain: val(chg.to_full_min) != null ? TO_FULL_BY[chg.to_full_basis] || null : null, why: charging ? 'Not known yet' : 'No charge under way' }),
       metric('Done at', chg.finish_ms ? when(chg.finish_ms, tz) : null, null, { size: 'sm', cover: 'summary.stat.expected_finish', explain: chg.finish_ms ? `${formatDate(chg.finish_ms, tz, { weekday: false })}, ${zoneName(chg.finish_ms, tz)} (the car's time)` : null, why: charging ? 'Not known yet' : 'No charge under way' })));
 
     redraw(rowLive, temps, tyrePanel, vehicle, why);
