@@ -32,7 +32,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use engine::Engine;
-use engine::full::{FullRecord, FullStatus, HoldKind, Phase, Reason, StartError, When};
+use engine::full::{FullRecord, FullStatus, HoldKind, Phase, Reason, StartError, SwitchStep, When};
 use engine::versions::Cause;
 use model::CarId;
 use serde_json::{Value, json};
@@ -134,6 +134,7 @@ pub fn status_json(e: &Engine, r: Option<&FullRecord>, now_ms: u64) -> Value {
             "rate_logs_per_s": null, "rate_days_per_s": null, "eta_ms": null, "speed": null,
             "started_ms": null, "finished_ms": null, "last_progress_ms": null, "stalled": false, "errors": [],
             "error": null, "by": null, "version": version, "causes": [], "hold": null, "cancelling": false, "history": history_json(e),
+            "switch": null, "worker_alive": null, "switch_unfinished": false,
         });
     };
     // (one asked to stop is stopping, whatever held it: it says that and nothing else about waiting)
@@ -180,6 +181,36 @@ pub fn status_json(e: &Engine, r: Option<&FullRecord>, now_ms: u64) -> Value {
         "hold": hold,
         "cancelling": cancelling,
         "history": history_json(e),
+        "switch": switch_json(r, now_ms),
+        "worker_alive": if running { e.full_worker_alive().ok().flatten() } else { None },
+        "switch_unfinished": r.switch_unfinished,
+    })
+}
+
+fn switch_step_word(s: SwitchStep) -> &'static str {
+    match s {
+        SwitchStep::WaitingForLock => "waiting_for_lock",
+        SwitchStep::CarryingImports => "carrying_imports",
+        SwitchStep::KeepingIds => "keeping_ids",
+        SwitchStep::CopyingSeries => "copying_series",
+        SwitchStep::Swapping => "swapping",
+        SwitchStep::Records => "records",
+        SwitchStep::AfterSwitch => "after_switch",
+    }
+}
+
+/// The switch under way (`null` unless switching): its step, what it waits for while it waits for the car, the
+/// inputs' series copied, and its attempts (a stop tried again at `retry_at_ms`).
+fn switch_json(r: &FullRecord, now_ms: u64) -> Value {
+    if !r.running() || r.phase != Phase::Switching {
+        return Value::Null;
+    }
+    json!({
+        "step": r.switch_step.map(switch_step_word),
+        "waiting_for": if r.switch_step == Some(SwitchStep::WaitingForLock) { r.switch_waiting_for.clone() } else { None },
+        "bytes_copied": r.switch_bytes,
+        "attempts": r.switch_attempts,
+        "retry_at_ms": r.retry_at_ms.filter(|t| *t > now_ms),
     })
 }
 
@@ -425,8 +456,13 @@ pub fn notices(app: &AppState) -> Vec<Notice> {
                 code: "full_rebuild_failed",
                 level: "warning",
                 message: format!(
-                    "The full rebuild of {} failed; the old history was kept. {}",
+                    "The full rebuild of {} failed{}. {}",
                     of_words(app, r),
+                    if r.switch_unfinished {
+                        " while a car was switched: start it again to make that car whole"
+                    } else {
+                        "; the old history was kept"
+                    },
                     r.error.as_deref().unwrap_or("")
                 )
                 .trim_end()
@@ -502,6 +538,10 @@ pub fn watch_once(app: &AppState) {
                     1 => ", 1 problem".into(),
                     n => format!(", {n} problems"),
                 }
+            ),
+            FullStatus::Failed if r.switch_unfinished => format!(
+                "Full rebuild of {of} failed during a car's switch (start it again to make the car whole): {}.",
+                r.error.as_deref().unwrap_or("no reason given").trim_end_matches('.')
             ),
             FullStatus::Failed => format!(
                 "Full rebuild of {of} failed (the old history was kept): {}.",

@@ -413,6 +413,10 @@ pub(crate) struct Inner {
     pub(crate) full_fail_at: Mutex<Option<full::Phase>>,
     pub(crate) full_crash_at: Mutex<Option<full::Phase>>,
     pub(crate) full_hold_at: Mutex<Option<full::Phase>>,
+    /// A test's stop of the full rebuild's switch at one of its steps.
+    pub(crate) full_switch_test: Mutex<Option<(full::SwitchStep, full::SwitchTest)>>,
+    /// The wait before a stopped switch is tried again the first time ([`full::RETRY_BASE_MS`] unless a test sets it).
+    pub(crate) full_retry_base_ms: AtomicU64,
     /// The windows the full rebuilds' decoding rebuilt beside the history (their own engine's count, added up).
     pub(crate) full_windows: AtomicU64,
     /// The firmware notes of a full rebuild's day of logs, held in memory and written once a day
@@ -680,6 +684,8 @@ impl Engine {
                 full_fail_at: Mutex::new(None),
                 full_crash_at: Mutex::new(None),
                 full_hold_at: Mutex::new(None),
+                full_switch_test: Mutex::new(None),
+                full_retry_base_ms: AtomicU64::new(full::RETRY_BASE_MS),
                 full_windows: AtomicU64::new(0),
                 fw_held: Mutex::new(None),
                 now_held: Mutex::new(None),
@@ -1006,6 +1012,18 @@ impl Engine {
         w.lock(l)
     }
 
+    /// [`Engine::lock_live`] taken by trying it, `waiting` called every few milliseconds while it waits (`false`
+    /// from it gives up: `None`).
+    pub(crate) fn lock_live_with<'a>(
+        &self,
+        car: CarId,
+        l: &'a Mutex<()>,
+        waiting: impl FnMut() -> bool,
+    ) -> Option<std::sync::MutexGuard<'a, ()>> {
+        let w = lock(&self.inner.car_waiting).entry(car).or_default().clone();
+        w.try_lock(l, waiting)
+    }
+
     /// Between two steps of a long job of the car (its lock let go): waits until the live work that waited for the
     /// lock then has had it, so it goes first (not for work that comes meanwhile: a backlog of logs would keep the
     /// job waiting; and a few seconds at most).
@@ -1087,6 +1105,31 @@ impl LiveWait {
     fn lock<'a>(&self, l: &'a Mutex<()>) -> std::sync::MutexGuard<'a, ()> {
         self.waiting.fetch_add(1, Ordering::SeqCst);
         let held = lock(l);
+        self.taken.fetch_add(1, Ordering::SeqCst);
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        held
+    }
+
+    /// [`LiveWait::lock`] by trying it every 2 ms, `waiting` called between tries (`false` gives up).
+    fn try_lock<'a>(
+        &self,
+        l: &'a Mutex<()>,
+        mut waiting: impl FnMut() -> bool,
+    ) -> Option<std::sync::MutexGuard<'a, ()>> {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let held = loop {
+            match l.try_lock() {
+                Ok(g) => break Some(g),
+                Err(std::sync::TryLockError::Poisoned(p)) => break Some(p.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if !waiting() {
+                        break None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        };
+        // (one that gave up counts as had it: a job waiting for it to have the lock goes on)
         self.taken.fetch_add(1, Ordering::SeqCst);
         self.waiting.fetch_sub(1, Ordering::SeqCst);
         held

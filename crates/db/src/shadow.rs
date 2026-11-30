@@ -27,6 +27,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+/// How far a switch is ([`Db::adopt_car_with`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdoptProgress {
+    /// Bytes of the inputs' series copied into the shadow so far.
+    Copied(u64),
+    /// The copy is done (its bytes) and the folders are swapped now.
+    Swapping(u64),
+}
+
 /// The note a switch keeps while its two renames are under way.
 const NOTE: &str = "adopt";
 
@@ -81,7 +90,16 @@ impl Mirror {
     /// Copies `from` into `to` (not following links, leaving out the folders `skip` names and what a crash left of a
     /// write, `*.tmp`): a file not copied before, or changed since. `settled`: the car's lock is held, so nothing
     /// writes the folder; otherwise a file or folder that goes while it is read is passed over.
-    fn pass(&mut self, ctx: &Ctx, from: &Path, to: &Path, skip: &dyn Fn(&Path) -> bool, settled: bool) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn pass(
+        &mut self,
+        ctx: &Ctx,
+        from: &Path,
+        to: &Path,
+        skip: &dyn Fn(&Path) -> bool,
+        settled: bool,
+        copied: &dyn Fn(u64),
+    ) -> Result<()> {
         let entries = match std::fs::read_dir(from) {
             Ok(r) => r,
             Err(e) if !settled && not_found(&e) => return Ok(()),
@@ -101,7 +119,7 @@ impl Mirror {
             let (src, dst) = (e.path(), to.join(e.file_name()));
             if ty.is_dir() {
                 if !skip(&src) {
-                    self.pass(ctx, &src, &dst, skip, settled)?;
+                    self.pass(ctx, &src, &dst, skip, settled, copied)?;
                 }
                 continue;
             }
@@ -123,6 +141,7 @@ impl Mirror {
                 Err(e) => return Err(e.into()),
             };
             self.bytes += n;
+            copied(self.bytes);
             wrote = true;
             let kept =
                 settled || (crate::plain::stamp(&src)? == Some(before) && now_ns() - before.mtime_ns() > SETTLED_NS);
@@ -167,7 +186,7 @@ impl Mirror {
 
     /// The series the shadow does not make (`seg/*` but SMO's) and the files put aside, from the car's folder
     /// `real` into the shadow's `new`, then (`settled`) what is no longer there removed.
-    fn streams(&mut self, ctx: &Ctx, real: &Path, new: &Path, settled: bool) -> Result<()> {
+    fn streams(&mut self, ctx: &Ctx, real: &Path, new: &Path, settled: bool, copied: &dyn Fn(u64)) -> Result<()> {
         self.begin();
         for (part, keep) in [("seg", &(|p: &Path| !smo_series(p)) as &dyn Fn(&Path) -> bool), ("aside", &|_| true)] {
             let entries = match std::fs::read_dir(real.join(part)) {
@@ -178,7 +197,8 @@ impl Mirror {
             for e in entries {
                 let p = e?.path();
                 if p.is_dir() && keep(&p) {
-                    self.pass(ctx, &p, &new.join(part).join(p.file_name().unwrap_or_default()), &|_| false, settled)?;
+                    let to = new.join(part).join(p.file_name().unwrap_or_default());
+                    self.pass(ctx, &p, &to, &|_| false, settled, copied)?;
                 }
             }
         }
@@ -290,13 +310,13 @@ impl Db {
         // the car's folder copied while it is in use, then what changed meanwhile under its lock
         let (src, dst) = (self.car_dir(car), to.join("cars").join(car.to_string()));
         let mut m = Mirror::default();
-        m.pass(&self.inner.ctx, &src, &dst, &smo_series, false)?;
+        m.pass(&self.inner.ctx, &src, &dst, &smo_series, false, &|_| {})?;
         {
             let slot = self.inner.cars.get(car);
             let _data = slot.lock();
             m.begin();
             if src.exists() {
-                m.pass(&self.inner.ctx, &src, &dst, &smo_series, true)?;
+                m.pass(&self.inner.ctx, &src, &dst, &smo_series, true, &|_| {})?;
             }
             m.prune()?;
         }
@@ -344,6 +364,12 @@ impl Db {
     /// shadow's (crash-safe: see the module docs), and the car's summary takes the shadow's counts (its record, its
     /// Now and its last activity stay this db's). The shadow no longer has the car after.
     pub fn adopt_car(&self, car: CarId, shadow: &Db) -> Result<()> {
+        self.adopt_car_with(car, shadow, &|_| {})
+    }
+
+    /// [`Db::adopt_car`], telling `progress` the bytes copied as they go and when the swap starts (the copy's last
+    /// pass done, the car's lock held: `progress` must not wait for the car).
+    pub fn adopt_car_with(&self, car: CarId, shadow: &Db, progress: &dyn Fn(AdoptProgress)) -> Result<()> {
         let from_rel = shadow
             .data_dir()
             .strip_prefix(self.data_dir())
@@ -375,7 +401,8 @@ impl Db {
         }
         // (the files put aside, a repair after the shadow was copied: never lost with the folder that is swapped out)
         let mut m = Mirror::default();
-        m.streams(ctx, &real, &new, false)?;
+        let copied = |b: u64| progress(AdoptProgress::Copied(b));
+        m.streams(ctx, &real, &new, false, &copied)?;
         let trash = self.inner.dir.join("trash");
         std::fs::create_dir_all(&trash)?;
         let old = trash.join(format!("{car}-replaced"));
@@ -388,7 +415,8 @@ impl Db {
             return Err(Error::NoSuchCar(car));
         }
         data.unload();
-        m.streams(ctx, &real, &new, true)?;
+        m.streams(ctx, &real, &new, true, &copied)?;
+        progress(AdoptProgress::Swapping(m.bytes));
         let mut b = header(Kind::Meta);
         b.extend_from_slice(
             &serde_json::to_vec(&Note { car, from: from_rel }).map_err(|e| Error::Corrupt(e.to_string()))?,
@@ -423,6 +451,45 @@ impl Db {
         self.inner.versions.bump(car, true, true);
         if old.exists() {
             std::fs::remove_dir_all(&old)?;
+        }
+        Ok(())
+    }
+
+    /// Whether a switch's note is there (its renames cut off: [`Db::finish_pending_adopt`] finishes it).
+    pub fn adopt_pending(&self) -> Result<bool> {
+        Ok(read_note(&self.inner.ctx, &self.inner.dir)?.is_some())
+    }
+
+    /// Finishes a switch whose renames were cut off while this db stayed open (an open does it otherwise): the
+    /// shadow's folder put in place when it is still there, the car's cached data dropped and its counts read
+    /// again. Whether there was one.
+    pub fn finish_pending_adopt(&self) -> Result<bool> {
+        let Some(n) = read_note(&self.inner.ctx, &self.inner.dir)? else { return Ok(false) };
+        {
+            let slot = self.inner.cars.get(n.car);
+            let mut data = slot.lock();
+            data.unload();
+            finish_adopt(&self.inner.ctx, &self.inner.dir)?;
+        }
+        self.reload_car(n.car)?;
+        Ok(true)
+    }
+
+    /// Reads a car's folder again as it is on disk (a switch moved it in place, and what was done after the renames
+    /// may not have been): its cached data dropped, its version moved on and its summary's counts read again.
+    pub fn reload_car(&self, car: CarId) -> Result<()> {
+        {
+            let slot = self.inner.cars.get(car);
+            let mut data = slot.lock();
+            data.unload();
+            self.inner.ctx.plain.forget_under(&self.car_dir(car));
+        }
+        self.inner.cars.forget(car);
+        self.inner.versions.bump(car, true, true);
+        if self.car(car)?.is_some() && self.car_folder_exists(car) {
+            for t in [crate::Table::Drives, crate::Table::Charges, crate::Table::States, crate::Table::Updates] {
+                self.count_table(car, t)?;
+            }
         }
         Ok(())
     }

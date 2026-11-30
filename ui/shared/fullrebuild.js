@@ -35,6 +35,17 @@ const PHASES = {
   switching: 'Switching to the new history',
 };
 
+/** The steps of a car's switch (`switch.step`), as the Step line names them after "Switching to the new history". */
+const SWITCH_STEPS = {
+  waiting_for_lock: 'waiting for the car to be free',
+  carrying_imports: 'carrying the imported rows over',
+  keeping_ids: 'keeping the drives’ and charges’ ids',
+  copying_series: 'copying the inputs’ data',
+  swapping: 'swapping the folders',
+  records: 'switching the car’s records',
+  after_switch: 'asking for what follows the switch',
+};
+
 const STATES = {
   idle: 'Never run',
   running: 'Running',
@@ -46,7 +57,7 @@ const STATES = {
 /** The tone of a state: 'off' (none ran), 'wait' (running), 'ok', 'warn' (cancelled or stalled), 'error'. */
 export function tone(s, nowMs = Date.now()) {
   switch (s?.state) {
-    case 'running': return s.stalled || stalledAt(s, nowMs) ? 'warn' : 'wait';
+    case 'running': return s.stalled || stalledAt(s, nowMs) || workerGone(s) ? 'warn' : 'wait';
     case 'done': return s.errors?.length ? 'warn' : 'ok';
     case 'failed': return 'error';
     case 'cancelled': return 'warn';
@@ -74,10 +85,13 @@ export const WHEN = [
 export function whenShown(s, when) {
   if (!running(s) || cancelling(s)) return false;
   const k = s.hold?.kind;
-  if (when === 'now') return !!k;
+  if (when === 'now') return !!k || workerGone(s);
   if (when === 'tonight') return k !== 'tonight';
   return k !== 'paused';
 }
+
+/** The words of the button for `when`: "Start again" for a run whose worker is gone. */
+export const whenLabel = (s, when) => (when === 'now' && workerGone(s) ? 'Start again' : WHEN.find((w) => w.when === when)?.label || '');
 
 /** The PATCH body, and what the page says once it is done. */
 export const whenBody = (when) => ({ when });
@@ -87,9 +101,47 @@ export const whenDone = (when) => ({
   pause: 'Full rebuild paused. Its progress is kept; start it again when you like.',
 }[when] || '');
 
-/** No progress for two minutes while running (the server says so too; this follows the page's clock between reads). */
+/** Whether no worker is on the run under way (gone: its switch is tried again at `switch.retry_at_ms`, or the next
+ * look starts one again). Never while it waits or is paused (which have none). */
+export const workerGone = (s) => running(s) && !held(s) && s?.worker_alive === false;
+
+/** Whether its switch waits to be tried again (a stop of its worker), at the page's clock. */
+export const retryWaits = (s, nowMs = Date.now()) => running(s) && Number.isFinite(s?.switch?.retry_at_ms) && s.switch.retry_at_ms > nowMs;
+
+/**
+ * No progress for two minutes while running (the server says so too; this follows the page's clock between reads).
+ * Not when the cause is known: a worker gone, a switch waiting to be tried again, or one waiting for the car (the
+ * State line says those).
+ */
 export function stalledAt(s, nowMs = Date.now()) {
+  if (workerGone(s) || retryWaits(s, nowMs) || s?.switch?.step === 'waiting_for_lock') return false;
   return running(s) && Number.isFinite(s.last_progress_ms) && nowMs - s.last_progress_ms > 120000;
+}
+
+/** The words of the switch's step ("copying the inputs’ data (1.8 GB so far)"), or '' when not switching. */
+export function switchStepText(s) {
+  const sw = s?.switch;
+  if (!running(s) || s.phase !== 'switching' || !sw?.step) return '';
+  const t = SWITCH_STEPS[sw.step] || sw.step;
+  if (sw.step === 'copying_series' && n(sw.bytes_copied) > 0) return `${t} (${bytesText(sw.bytes_copied)} so far)`;
+  return t;
+}
+
+/** The State line while a run is under way and something known holds it up, or '': its worker gone, or its switch
+ * waiting for the car (with what holds the car). */
+function knownCause(s, nowMs) {
+  if (workerGone(s)) {
+    return retryWaits(s, nowMs)
+      ? `Stopped by an error: tries the switch again ${inText(s.switch.retry_at_ms, nowMs)}, or start it again now`
+      : 'Stopped: its worker ended. It starts again by itself, or start it again now';
+  }
+  const sw = s?.switch;
+  if (s?.phase === 'switching' && sw?.step === 'waiting_for_lock') {
+    const since = agoText(s.last_progress_ms, nowMs);
+    const who = sw.waiting_for ? `, busy with ${sw.waiting_for}` : '';
+    return `Waiting for the car to be free${who}`.concat(since && since !== 'just now' ? ` (still waiting, checked ${since})` : '');
+  }
+  return '';
 }
 
 const n = (v) => (Number.isFinite(v) ? v : 0);
@@ -230,10 +282,13 @@ export function lines(s, nowMs = Date.now(), carName = (id) => id) {
   const cars = n(s?.cars_total) > 1 ? ` (car ${Math.min(n(s.cars_done) + 1, n(s.cars_total))} of ${n(s.cars_total)}: ${carName(s.car)})` : '';
   let state = STATES[st] || st;
   if (st === 'done' && s.errors?.length) state = `Done, with ${plural(s.errors.length, 'problem', 'problems')}`;
-  if (r && (s.stalled || stalledAt(s, nowMs))) state = 'Running, but no progress for a while';
+  const known = r ? knownCause(s, nowMs) : '';
+  if (known) state = known;
+  else if (r && (s.stalled || stalledAt(s, nowMs))) state = 'Running, but no progress for a while';
+  if (st === 'failed' && s.switch_unfinished) state = 'Failed during a car’s switch: start it again to make that car whole';
   if (held(s)) state = holdText(s, nowMs);
   // (a run asked to stop is stopping: nothing else is said of it)
-  if (cancelling(s)) state = 'Cancelling: the old history is kept';
+  if (cancelling(s)) state = s.phase === 'switching' ? 'Cancelling once the car under way is switched' : 'Cancelling: the old history is kept';
   const logs = s?.logs || {};
   const days = s?.days || {};
   const bytes = s?.bytes || {};
@@ -255,7 +310,7 @@ export function lines(s, nowMs = Date.now(), carName = (id) => id) {
   return [
     { key: 'state', label: 'State', text: state },
     // (a run that waits or is paused does no step: State says so, and the step is not named as if it ran)
-    { key: 'phase', label: 'Step', text: r && !idle ? `${PHASES[s.phase] || s.phase || ''}${cars}` : '' },
+    { key: 'phase', label: 'Step', text: r && !idle ? `${PHASES[s.phase] || s.phase || ''}${cars}${switchStepText(s) ? `: ${switchStepText(s)}` : ''}` : '' },
     { key: 'logs', label: 'Logs decoded', text: count(logs) },
     { key: 'days', label: 'Days', text: daysText },
     { key: 'bytes', label: 'Data', text: bytesLine },

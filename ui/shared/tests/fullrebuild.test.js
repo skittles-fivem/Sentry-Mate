@@ -110,3 +110,36 @@ test('the rebuild speed line: logs a second now and the stage that takes most of
   assert.equal(F.speedText(null), '');
   assert.equal(F.speedText({ logs_per_s: null }), '');
 });
+
+test('a switch names its step, a wait for the car says what holds it, and no generic stall then', () => {
+  const sw = { ...running, phase: 'switching', worker_alive: true, rate_bytes_per_s: null, eta_ms: null };
+  const at = (step, extra = {}) => ({ ...sw, switch: { step, waiting_for: null, bytes_copied: 0, attempts: 0, retry_at_ms: null, ...extra } });
+  assert.equal(F.lines(at('records'), NOW)[1].text, 'Switching to the new history (car 2 of 2: c2): switching the car’s records');
+  assert.equal(F.lines(at('copying_series', { bytes_copied: 1.84e9 }), NOW)[1].text,
+    'Switching to the new history (car 2 of 2: c2): copying the inputs’ data (1.8 GB so far)');
+  const waiting = { ...at('waiting_for_lock', { waiting_for: 'a rebuild of the car\'s history (job 7, positions: 3 of 9 logs)' }), last_progress_ms: NOW - 4 * 60000, stalled: true };
+  const state = F.lines(waiting, NOW)[0].text;
+  assert.match(state, /^Waiting for the car to be free, busy with a rebuild of the car's history \(job 7/);
+  assert.doesNotMatch(state, /no progress/);
+  assert.equal(F.stalledAt(waiting, NOW), false);
+  assert.equal(F.whenShown(waiting, 'now'), false, 'a live worker: no Start again');
+});
+
+test('a worker gone says so, with Start again; a failed switch never says the old history was kept', () => {
+  const gone = {
+    ...running, phase: 'switching', worker_alive: false, last_progress_ms: NOW - 10 * 60000, stalled: false,
+    switch: { step: 'records', waiting_for: null, bytes_copied: 0, attempts: 1, retry_at_ms: NOW + 25000 },
+  };
+  assert.equal(F.lines(gone, NOW)[0].text, 'Stopped by an error: tries the switch again in under a minute, or start it again now');
+  assert.equal(F.tone(gone, NOW), 'warn');
+  assert.equal(F.stalledAt(gone, NOW), false);
+  assert.equal(F.whenShown(gone, 'now'), true);
+  assert.equal(F.whenLabel(gone, 'now'), 'Start again');
+  assert.equal(F.whenLabel(running, 'now'), 'Start now');
+  const noRetry = { ...gone, switch: { ...gone.switch, retry_at_ms: null } };
+  assert.match(F.lines(noRetry, NOW)[0].text, /^Stopped: its worker ended/);
+  const failed = { ...running, state: 'failed', switch_unfinished: true, finished_ms: NOW - 60000, error: 'x' };
+  assert.equal(F.lines(failed, NOW)[0].text, 'Failed during a car’s switch: start it again to make that car whole');
+  const cancelling = { ...gone, worker_alive: true, cancelling: true };
+  assert.equal(F.lines(cancelling, NOW)[0].text, 'Cancelling once the car under way is switched');
+});

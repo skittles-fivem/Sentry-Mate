@@ -10,7 +10,7 @@ PW = "sentry-mate-dev"
 MIN = 60_000
 KEYS = ("state", "id", "scope", "cars", "car", "cars_done", "cars_total", "reason", "phase", "logs", "days", "bytes",
         "percent", "rate_bytes_per_s", "rate_logs_per_s", "rate_days_per_s", "eta_ms", "speed", "started_ms", "finished_ms", "last_progress_ms", "stalled", "errors", "error",
-        "by", "version", "causes", "hold", "cancelling", "history")
+        "by", "version", "causes", "hold", "cancelling", "history", "switch", "worker_alive", "switch_unfinished")
 
 
 class FullRebuild(ServerCase):
@@ -135,3 +135,49 @@ class FullRebuildPaused(ServerCase):
         self.server.app.clock.advance(30 * MIN)
         self.assertEqual(self.c.get("/api/v1/system/full-rebuild")["logs"]["done"], before)
         self.assertEqual(self.c.get("/api/v1/cars/c1/full-rebuild")["this_car"], True)
+
+
+class FullRebuildSwitchWaiting(ServerCase):
+    server_args = {"full_rebuild": "switch-waiting"}
+
+    def test_a_switch_waiting_for_the_car_says_what_holds_it(self):
+        s = self.c.get("/api/v1/system/full-rebuild")
+        self.assertEqual((s["state"], s["phase"]), ("running", "switching"))
+        self.assertEqual(s["switch"]["step"], "waiting_for_lock")
+        self.assertIn("job 7", s["switch"]["waiting_for"])
+        self.assertTrue(s["worker_alive"])
+        self.assertTrue(s["stalled"])
+
+
+class FullRebuildSwitchCopying(ServerCase):
+    server_args = {"full_rebuild": "switch-copying"}
+
+    def test_a_switch_copying_says_how_much(self):
+        s = self.c.get("/api/v1/system/full-rebuild")
+        self.assertEqual(s["switch"]["step"], "copying_series")
+        self.assertGreater(s["switch"]["bytes_copied"], 0)
+        self.assertFalse(s["stalled"])
+
+
+class FullRebuildSwitchStopped(ServerCase):
+    server_args = {"full_rebuild": "switch-stopped"}
+
+    def test_a_worker_gone_is_said_and_started_again_now(self):
+        s = self.c.get("/api/v1/system/full-rebuild")
+        self.assertIs(s["worker_alive"], False)
+        self.assertEqual(s["switch"]["attempts"], 1)
+        self.assertIsNotNone(s["switch"]["retry_at_ms"])
+        self.assertFalse(s["stalled"])
+        self.assertTrue(any("panicked at" in e["message"] for e in s["errors"]), s["errors"])
+        t = self.c.json("PATCH", "/api/v1/system/full-rebuild", {"when": "now"})
+        self.assertIs(t["worker_alive"], True)
+        self.assertIsNone(t["switch"]["retry_at_ms"])
+
+
+class FullRebuildSwitchFailed(ServerCase):
+    server_args = {"full_rebuild": "switch-failed"}
+
+    def test_a_run_failed_with_a_car_half_switched_says_so(self):
+        s = self.c.get("/api/v1/system/full-rebuild")
+        self.assertEqual(s["state"], "failed")
+        self.assertIs(s["switch_unfinished"], True)

@@ -2,7 +2,7 @@
 // every car): what it does and does not touch, the button (Full rebuild, or Cancel while one runs) and a progress
 // panel of fixed size: the bar, the eight lines of shared/fullrebuild.js (the last says why it runs, with a link to
 // the change while release-notes links are allowed), three lines for problems and the recent rebuilds; beside the
-// button, Start now, Tonight and Pause while one runs. Built once and changed in place on every value (only the
+// button, Start now, Tonight and Pause while one runs (Start again when its worker is gone). Built once and changed in place on every value (only the
 // texts that changed are written), so nothing on the page moves.
 // API: GET cars/{car}/full-rebuild or system/full-rebuild, then `job` events of kind full_rebuild (live events,
 // polling only while the live stream is down: every POLL_MS while one runs, IDLE_POLL_MS otherwise); POST the
@@ -97,7 +97,11 @@ export function fullRebuild(ctx, { car = null, carName = (id) => id, label = nul
     if (tb && !bar.classList.contains(tb)) bar.classList.add(tb);
     setText(pct, p == null ? '' : `${p} %`);
 
-    fr.WHEN.forEach((w, i) => { const show = fr.whenShown(S, w.when); if (whenBtns[i].hidden !== !show) whenBtns[i].hidden = !show; });
+    fr.WHEN.forEach((w, i) => {
+      const show = fr.whenShown(S, w.when);
+      if (whenBtns[i].hidden !== !show) whenBtns[i].hidden = !show;
+      setText(whenBtns[i], fr.whenLabel(S, w.when));
+    });
     const ls = fr.lines(S, now, carName);
     ls.forEach((l, i) => {
       const r = rows[i];

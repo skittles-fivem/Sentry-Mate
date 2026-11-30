@@ -150,3 +150,22 @@ fn the_car_is_read_and_written_while_a_switch_copies_its_api_series() {
     t.reopen(Options::default());
     assert_eq!(api(&t.db), 215);
 }
+
+/// A switch cut off between its renames while the db stays open is finished without a reopen, and the car reads
+/// its new folder.
+#[test]
+fn a_switch_cut_off_between_its_renames_is_finished_in_place() {
+    let t = test_db(Options::default());
+    let car = car_with_history(&t);
+    let (shadow, _) = t.db.shadow(".full-rebuild", car).unwrap();
+    shadow.upsert(car, &[drive(car, 8, DAY0 + 9 * H, 35, 31.4, Source::Live)]).unwrap();
+    t.db.crash_at(Some(db::Crash::BetweenSwapRenames));
+    assert!(t.db.adopt_car(car, &shadow).is_err());
+    assert!(t.db.adopt_pending().unwrap());
+    drop(shadow);
+    assert!(t.db.finish_pending_adopt().unwrap());
+    assert!(!t.db.adopt_pending().unwrap());
+    assert!(t.db.car_folder_exists(car));
+    assert_eq!(t.db.count::<Drive>(car).unwrap(), 3);
+    assert!(!t.db.finish_pending_adopt().unwrap());
+}

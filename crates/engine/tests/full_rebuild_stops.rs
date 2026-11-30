@@ -378,3 +378,300 @@ fn a_pause_pressed_while_the_car_is_copied_stops_it_before_its_decoding() {
         assert!(done < N, "the pause pressed while copying did not stop the decoding: {done}/{N} logs decoded");
     });
 }
+
+use engine::full::{FullStatus, Phase, SwitchStep, SwitchTest, When};
+
+/// Waits for the run to end, doing what the web side's watch does every 2 s meanwhile (a worker gone, or a switch
+/// to try again: started again).
+async fn full_done_ticking(e: &Engine) -> engine::full::FullRecord {
+    for _ in 0..6000 {
+        let r = e.full_rebuild_status().unwrap().unwrap();
+        if !r.running() {
+            e.idle().await;
+            return r;
+        }
+        e.full_rebuild_tick();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("the full rebuild did not end: {:#?}", e.full_rebuild_status().unwrap());
+}
+
+/// Waits until the status says the switch is at `step`.
+fn at_step(e: &Engine, step: SwitchStep) -> engine::full::FullRecord {
+    for _ in 0..60_000 {
+        let r = e.full_rebuild_status().unwrap().unwrap();
+        if r.running() && r.phase == Phase::Switching && r.switch_step == Some(step) {
+            return r;
+        }
+        assert!(r.running(), "ended before {step:?}: {r:#?}");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("never at {step:?}");
+}
+
+/// Whether the car's history is the one the run made (every log decoded, made with this server's decoding).
+fn switched(k: &Kit, e: &Engine, car: u32) -> bool {
+    tokio::task::block_in_place(|| decoded(e, car)) == N as usize
+        && engine::full::car_version(&k.db, car).unwrap() == Some(engine::full::derived_version())
+}
+
+/// A panic of the worker in the switch, before and after the car's folder was swapped: the run is not stuck (no
+/// worker noted while none is there), says where it panicked, and the next look tries the switch again and finishes.
+#[test]
+fn a_worker_panic_mid_switch_is_tried_again_and_finishes() {
+    for step in [SwitchStep::KeepingIds, SwitchStep::Records, SwitchStep::AfterSwitch] {
+        let rt = rt();
+        rt.block_on(async {
+            let k = kit();
+            send_all(&k).await;
+            k.engine.idle().await;
+            let car = the_car(&k);
+            let e = k.engine.clone();
+            e.full_rebuild_retry_base_ms(200);
+            e.full_rebuild_switch_test(Some((step, SwitchTest::Panic(1))));
+            e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+            // the worker panics, goes, and leaves the switch to be tried again (no tick yet)
+            let mut gone = None;
+            for _ in 0..60_000 {
+                let r = e.full_rebuild_status().unwrap().unwrap();
+                if r.retry_at_ms.is_some() && e.full_worker_alive().unwrap() == Some(false) {
+                    gone = Some(r);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let r = gone.unwrap_or_else(|| panic!("{step:?}: the worker's panic was not noted"));
+            assert!(r.running() && r.phase == Phase::Switching && r.switch_attempts == 1, "{r:#?}");
+            assert!(
+                r.errors.iter().any(|x| x.message.contains("panicked at") && x.message.contains("a test's panic")),
+                "the panic's place and message are not in the errors: {:#?}",
+                r.errors
+            );
+            assert!(
+                !r.stalled(
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
+                ),
+                "a switch waiting to be tried again is not a stall"
+            );
+            let r = full_done_ticking(&e).await;
+            assert_eq!(r.status, FullStatus::Done, "{step:?}: {r:#?}");
+            assert!(switched(&k, &e, car), "{step:?}: the car is not on its new history");
+            assert_eq!(k.db.shadow_bytes(engine::full::SHADOW), 0);
+            assert_eq!(e.queued(), 0, "the worker's work is still counted as outstanding");
+        });
+    }
+}
+
+/// A panic every time: the run fails after its tries, and once the car's folder was swapped it never says the old
+/// history was kept.
+#[test]
+fn a_switch_that_panics_every_time_fails_after_its_tries() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.full_rebuild_retry_base_ms(1);
+        e.full_rebuild_switch_test(Some((SwitchStep::Records, SwitchTest::Panic(100))));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        let r = full_done_ticking(&e).await;
+        e.full_rebuild_switch_test(None);
+        assert_eq!(r.status, FullStatus::Failed, "{r:#?}");
+        assert_eq!(r.switch_attempts, engine::full::SWITCH_ATTEMPTS);
+        assert!(r.switch_unfinished, "the car was swapped: the old history was not kept");
+        // started again, it makes the car whole
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        let r = full_done_ticking(&e).await;
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+        assert!(switched(&k, &e, car));
+    });
+}
+
+/// A stop of the server at each point of the switch (before the swap, after it, between its renames), then a start
+/// over the same data: the switch is finished and the car is on its new history.
+#[test]
+fn a_restart_mid_switch_finishes_it() {
+    for at in ["before the swap", "after the swap", "between the renames"] {
+        let rt = rt();
+        rt.block_on(async {
+            let k = kit();
+            send_all(&k).await;
+            k.engine.idle().await;
+            let car = the_car(&k);
+            let e = k.engine.clone();
+            match at {
+                "before the swap" => e.full_rebuild_switch_test(Some((SwitchStep::CarryingImports, SwitchTest::Crash))),
+                "after the swap" => e.full_rebuild_switch_test(Some((SwitchStep::Swapping, SwitchTest::Crash))),
+                _ => {
+                    e.full_rebuild_switch_test(Some((SwitchStep::CopyingSeries, SwitchTest::Hold)));
+                }
+            }
+            e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+            if at == "between the renames" {
+                at_step(&e, SwitchStep::CopyingSeries);
+                k.db.crash_at(Some(db::Crash::BetweenSwapRenames));
+                e.full_rebuild_switch_test(None);
+            }
+            for _ in 0..60_000 {
+                if e.full_worker_alive().unwrap() == Some(false) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let r = e.full_rebuild_status().unwrap().unwrap();
+            assert!(r.running() && r.phase == Phase::Switching, "{at}: {r:#?}");
+            if at == "between the renames" {
+                assert!(k.db.adopt_pending().unwrap(), "the renames were not cut off");
+            }
+            let again = Engine::new(k.db.clone(), k.store.clone(), Options { workers: 2, ..Options::default() });
+            again.start().unwrap();
+            let r = full_done(&again).await;
+            assert_eq!(r.status, FullStatus::Done, "{at}: {r:#?}");
+            assert!(!k.db.adopt_pending().unwrap());
+            assert!(switched(&k, &again, car), "{at}: the car is not on its new history");
+            assert_eq!(k.db.shadow_bytes(engine::full::SHADOW), 0);
+        });
+    }
+}
+
+/// Cancel and Pause pressed while the car is switched: the switch is finished first (no car half switched), then
+/// the run ends cancelled, or waits paused with the car done.
+#[test]
+fn cancel_or_pause_during_the_switch_finishes_it_first() {
+    for what in ["cancel", "pause", "cancel with the worker gone"] {
+        let rt = rt();
+        rt.block_on(async {
+            let k = kit();
+            send_all(&k).await;
+            k.engine.idle().await;
+            let car = the_car(&k);
+            let e = k.engine.clone();
+            if what == "cancel with the worker gone" {
+                // its switch waits a long time to be tried again
+                e.full_rebuild_retry_base_ms(3_600_000);
+                e.full_rebuild_switch_test(Some((SwitchStep::Records, SwitchTest::Panic(1))));
+            } else {
+                e.full_rebuild_switch_test(Some((SwitchStep::Records, SwitchTest::Hold)));
+            }
+            e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+            if what == "cancel with the worker gone" {
+                for _ in 0..60_000 {
+                    if e.full_rebuild_status().unwrap().unwrap().retry_at_ms.is_some()
+                        && e.full_worker_alive().unwrap() == Some(false)
+                    {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            } else {
+                at_step(&e, SwitchStep::Records);
+            }
+            match what {
+                "pause" => {
+                    e.full_rebuild_when(When::Pause).unwrap();
+                }
+                _ => {
+                    assert!(e.cancel_full_rebuild().unwrap());
+                }
+            }
+            e.full_rebuild_switch_test(None);
+            if what == "pause" {
+                for _ in 0..60_000 {
+                    if e.full_worker_alive().unwrap().is_none() && !e.full_rebuild_worker() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let r = e.full_rebuild_status().unwrap().unwrap();
+                assert!(r.running() && r.hold.is_some() && r.index == 1, "paused after the switch: {r:#?}");
+                assert!(switched(&k, &e, car), "pause: the car was left half switched");
+                e.full_rebuild_when(When::Now).unwrap();
+                let r = full_done(&e).await;
+                assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+            } else {
+                let r = full_done(&e).await;
+                assert_eq!(r.status, FullStatus::Cancelled, "{what}: {r:#?}");
+                assert!(switched(&k, &e, car), "{what}: the car was left half switched");
+            }
+            assert_eq!(k.db.shadow_bytes(engine::full::SHADOW), 0);
+        });
+    }
+}
+
+/// The status names each step of the switch as it starts.
+#[test]
+fn the_status_names_each_step_of_the_switch() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let steps = [
+            SwitchStep::WaitingForLock,
+            SwitchStep::CarryingImports,
+            SwitchStep::KeepingIds,
+            SwitchStep::CopyingSeries,
+            SwitchStep::Swapping,
+            SwitchStep::Records,
+            SwitchStep::AfterSwitch,
+        ];
+        e.full_rebuild_switch_test(Some((steps[0], SwitchTest::Hold)));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        for (i, step) in steps.iter().enumerate() {
+            let r = at_step(&e, *step);
+            assert!(!r.stalled(r.last_progress_ms + 1), "{step:?}");
+            e.full_rebuild_switch_test(steps.get(i + 1).map(|s| (*s, SwitchTest::Hold)));
+        }
+        let r = full_done(&e).await;
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+        assert!(switched(&k, &e, car));
+    });
+}
+
+/// A job's steps holding the car's lock one after the other (as a rebuild's days do): the switch waiting for the
+/// lock is let in between them, and its wait says what holds the car.
+#[test]
+fn a_job_holding_the_cars_lock_lets_the_switch_in() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // a "job" on the car's lock: 300 ms steps, back to back (the lock is not fair), letting live work in between
+        let (e2, stop2) = (e.clone(), stop.clone());
+        let job = std::thread::spawn(move || {
+            while !stop2.load(Ordering::SeqCst) {
+                e2.hold_car_lock_for_tests(car, std::time::Duration::from_millis(300));
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        let mut waited_for = None;
+        for _ in 0..600_000 {
+            let r = e.full_rebuild_status().unwrap().unwrap();
+            if waited_for.is_none() && r.switch_step == Some(SwitchStep::WaitingForLock) {
+                waited_for = r.switch_waiting_for.clone();
+            }
+            if !r.running() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        let r = full_done(&e).await;
+        stop.store(true, Ordering::SeqCst);
+        job.join().unwrap();
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+        assert!(switched(&k, &e, car));
+        assert!(
+            waited_for.as_deref().is_some_and(|w| w.contains("live work")),
+            "the wait did not say what held the car: {waited_for:?}"
+        );
+    });
+}

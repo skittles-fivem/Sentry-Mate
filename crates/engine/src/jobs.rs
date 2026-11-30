@@ -499,6 +499,24 @@ impl Engine {
         })
     }
 
+    /// What holds the car's lock while a full rebuild's switch waits for it, in words: a rebuild job of the car (or
+    /// of every car) under way, else the car's live work.
+    pub(crate) fn car_lock_holder(&self, car: CarId) -> String {
+        let jobs = lock(&self.inner.jobs);
+        let job = jobs.values().find(|j| {
+            (j.car.is_none() || j.car == Some(car))
+                && j.started.load(Ordering::SeqCst)
+                && *lock(&j.status) == JobStatus::Running
+        });
+        match job {
+            Some(j) => {
+                let v = j.view();
+                format!("a rebuild of the car's history (job {}, {}: {} of {} logs)", v.id, v.kind, v.done, v.total)
+            }
+            None => "the car's live work (new logs or an input's data)".into(),
+        }
+    }
+
     /// Whether another job of the same car (or of every car) has started and runs.
     fn job_busy(&self, st: &JobState) -> bool {
         lock(&self.inner.jobs).values().any(|j| {

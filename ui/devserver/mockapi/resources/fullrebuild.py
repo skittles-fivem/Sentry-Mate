@@ -6,7 +6,10 @@ history's length), days and switch take a set share of FULL_MS; it ends done. `-
 server with one of every car under way (a long one, a third through: screenshots), `--full-rebuild failed` with one
 that failed on c2 (the old history kept), `--full-rebuild offered` with c1's history made with an older decoding and
 the automatic run off (the notice offers it), `--full-rebuild planned` with a new version's run of every car waiting
-its grace, `--full-rebuild paused` with a run paused part way after an earlier one was cancelled. The POST asks for the admin's password again (as tesla.reconfirm); one while another runs joins it
+its grace, `--full-rebuild paused` with a run paused part way after an earlier one was cancelled, `--full-rebuild
+switch-waiting` / `switch-copying` / `switch-stopped` / `switch-failed` with one held at its first car's switch (waiting
+for the car's lock, copying the inputs' series, its worker gone after a panic with the switch tried again soon, failed
+with the car half switched). The POST asks for the admin's password again (as tesla.reconfirm); one while another runs joins it
 (`joined: true`). PATCH `{ when }` starts the one under way now, puts it off until tonight or pauses it: a held run
 does not move on the virtual clock. Each status says why it runs (`causes`) and has the last rebuilds (`history`).
 """
@@ -98,6 +101,29 @@ def seed(store, cfg, now):
         j = _job(cars, "all", "owner", "admin", now - 50 * MIN, long=True)
         j["id"] = 2
         j["hold"] = {"kind": "paused", "until_ms": None, "since_ms": now - 20_000}
+        store.full_rebuild = j
+    elif mode.startswith("switch-") and cars:
+        # the first car's switch: the run's clock stopped there (the switch's own state says what it is doing)
+        j = _job(cars, "all", "owner", "admin", now - int(0.99 * 6 * 3_600_000), long=True)
+        sw = {"step": "waiting_for_lock", "waiting_for": None, "bytes_copied": 0, "attempts": 0, "retry_at_ms": None,
+              "since_ms": now - 4 * MIN, "alive": True}
+        if mode == "switch-waiting":
+            sw["waiting_for"] = "a rebuild of the car's history (job 7, positions: 3,120 of 9,804 logs)"
+            sw["since_ms"] = now - 3 * MIN
+        elif mode == "switch-copying":
+            sw.update(step="copying_series", bytes_copied=1_840_000_000, since_ms=now - 1500)
+        elif mode == "switch-stopped":
+            sw.update(step="records", attempts=1, retry_at_ms=now + 25_000, alive=False, since_ms=now - 5_000)
+            j["switch_error"] = ("The switch stopped and is tried again (attempt 2 of 5): the full rebuild's worker "
+                                 "panicked at crates/engine/src/full.rs:1717:25: index out of bounds")
+        else:
+            j["failed_at"] = {"index": 0, "share": 0.995}
+            j["started_ms"] = now - 6 * 3_600_000 - 30 * MIN
+            j["switch_unfinished"] = True
+            j["error"] = ("the switch stopped 5 times, the last: the full rebuild's worker panicked at "
+                          "crates/engine/src/full.rs:1717:25: index out of bounds. The car's switch to its new history may "
+                          "not be finished: start the full rebuild of the car again to finish it")
+        j["switch"] = sw
         store.full_rebuild = j
     if store.full_rebuild and mode in ("running", "failed", "paused"):
         store.full_rebuild["causes"] = [_owner("admin")]
@@ -212,6 +238,13 @@ def _view(req, j):
     if state == "failed":
         errors.append({"car": cars[index], "log": None, "at_ms": j["started_ms"] + at, "message": j["error"]})
     finished = j["started_ms"] + at if state != "running" else None
+    sw = j.get("switch") if state == "running" and not held else None
+    if sw:
+        # (held at its switch: the run's own clock does not move it on)
+        phase, percent, rate, rate_logs, rate_days, eta = "switching", 100, None, None, None, None
+        logs_done, bytes_done, days_done = logs_total, bytes_total, days_total
+        if j.get("switch_error"):
+            errors.append({"car": cars[index], "log": None, "at_ms": sw["since_ms"], "message": j["switch_error"]})
     return {
         "state": state, "id": str(j["id"]), "scope": j["scope"], "cars": list(cars),
         "car": cars[index] if state == "running" or state == "failed" else None,
@@ -221,11 +254,17 @@ def _view(req, j):
         "percent": percent, "rate_bytes_per_s": rate, "rate_logs_per_s": rate_logs, "rate_days_per_s": rate_days,
         "eta_ms": eta, "speed": speed(rate_logs) if phase == "decoding" else None,
         "started_ms": j["started_ms"], "finished_ms": finished,
-        "last_progress_ms": (now - 1500) if state == "running" else finished, "stalled": False,
+        "last_progress_ms": (sw["since_ms"] if sw else now - 1500) if state == "running" else finished,
+        "stalled": bool(sw) and not sw.get("retry_at_ms") and now - sw["since_ms"] > 120_000,
         "errors": errors, "error": j["error"] if state == "failed" else None, "by": j["by"],
         "causes": list(j.get("causes") or []),
         "hold": {"kind": held["kind"], "until_ms": held["until_ms"]} if held and state == "running" else None,
         "cancelling": False,
+        "switch": ({k: sw[k] for k in ("step", "waiting_for", "bytes_copied", "attempts", "retry_at_ms")}
+                   if sw else ({"step": "records", "waiting_for": None, "bytes_copied": 0, "attempts": 0, "retry_at_ms": None}
+                               if phase == "switching" else None)),
+        "worker_alive": (sw["alive"] if sw else True) if state == "running" and not held else None,
+        "switch_unfinished": bool(j.get("switch_unfinished")) and state == "failed",
     }
 
 
@@ -245,7 +284,8 @@ def status(req, car=None):
             "bytes": {"done": 0, "total": 0, "copied": 0}, "percent": None, "rate_bytes_per_s": None,
             "rate_logs_per_s": None, "rate_days_per_s": None, "eta_ms": None, "speed": None,
             "started_ms": None, "finished_ms": None, "last_progress_ms": None, "stalled": False, "errors": [],
-            "error": None, "by": None, "causes": [], "hold": None, "cancelling": False}
+            "error": None, "by": None, "causes": [], "hold": None, "cancelling": False, "switch": None,
+            "worker_alive": None, "switch_unfinished": False}
     v = _view(req, j) if j else base
     if j and v["state"] != "running" and not j.get("audited"):
         _audit_end(req, j, v)
@@ -273,6 +313,8 @@ def _audit_end(req, j, v):
     target = f"car:{j['cars'][0]}" if j["scope"] == "car" else None
     if v["state"] == "done":
         words = f"Full rebuild of {who} done: {v['logs']['total']:,} logs decoded again"
+    elif v["state"] == "failed" and v.get("switch_unfinished"):
+        words = f"Full rebuild of {who} failed during a car's switch (start it again to make the car whole): {v['error']}"
     elif v["state"] == "failed":
         words = f"Full rebuild of {who} failed (the old history was kept): {v['error']}"
     else:
@@ -359,6 +401,10 @@ def system_patch(req):
     since = (j.get("hold") or {}).get("since_ms", req.now)
     if when == "now":
         _release(req.now, j)
+        sw = j.get("switch")
+        if sw and not sw["alive"]:
+            # a worker gone: started again, its switch tried now
+            sw.update(alive=True, retry_at_ms=None, since_ms=req.now)
         words = "Started the full rebuild of {} now."
     elif when == "tonight":
         j["hold"] = {"kind": "tonight", "until_ms": _tonight(req.now), "since_ms": since}
@@ -416,7 +462,8 @@ def notices(req):
                  "message": f"A full rebuild of {what} is under way{why}. Pages show the old history until it is done."}]
     if v["state"] == "failed":
         return [{"code": "full_rebuild_failed", "level": "warning", "since_ms": v["finished_ms"], "fix_link": link,
-                 "message": f"The full rebuild failed; the old history was kept. {v['error']}"}]
+                 "message": (f"The full rebuild failed while a car was switched: start it again to make that car whole. {v['error']}"
+                             if v.get("switch_unfinished") else f"The full rebuild failed; the old history was kept. {v['error']}")}]
     if st.full_stale and not _auto(st):
         names = ", ".join(_name(req, c) for c in sorted(st.full_stale))
         return [{"code": "full_rebuild_offered", "level": "warning", "since_ms": req.now - DAY, "fix_link": link,
