@@ -1,8 +1,8 @@
 // Settings > Server and access and Settings > Import kept compact, in Chromium on the dev API server at 1920x1080:
 //   - Server and access has no "How access works" panel; the rules are one hover title on the "?" beside who is
 //     signed in; Your sessions and the audit log are side by side in one panel, each scrolling in a box of the same
-//     fixed height; Storage, Full rebuild and the move are folded to one line each, and #full-rebuild opens its fold;
-//     the page is at most about two screens high;
+//     fixed height; Storage, Full rebuild and the move are open panels (none folded), Storage beside the full rebuild
+//     on a wide screen, and #full-rebuild lands on its panel; the page is at most about four screens high;
 //   - Import's rows that need a car (the dev server's 47 day-lots of two TeslaFi files, and one named lot) are one
 //     line per file and likely car, with the car their odometer fits chosen already ("Odometer fits Maple"), never
 //     given without Apply; Apply sends one request for the whole group; the lots one by one open under their line,
@@ -12,9 +12,8 @@
 //     Copy, Make a new certificate is in its head, and the recovery key and the encryption at rest are rows of the
 //     same panel; How to update is behind an "i";
 //   - every explanation that is no longer on the page is behind a focusable "i" (a toggletip) that the keyboard opens;
-//   - a compaction that failed is not hidden in its closed fold: the fold's line warns and the fold is open, once (a
-//     reader who closes it again is not overruled by the next read of the same failure);
-//   - a link to #storage while the page is open opens that fold and scrolls to it.
+//   - a compaction that failed shows its reason in the Storage panel, and still does after the next read;
+//   - a link to #storage while the page is open scrolls to that panel.
 // Run: node --test ui/tools/settings-compact.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -67,7 +66,7 @@ async function withPage(route, id, body) {
   }
 }
 
-test('Server and access: no access panel, sessions and audit log side by side, rare panels folded', { skip: SKIP, timeout: 120000 }, async () => {
+test('Server and access: no access panel, sessions and audit log side by side, every section open', { skip: SKIP, timeout: 120000 }, async () => {
   await withPage('/settings/server', 'settings-server', async ({ page }) => {
     const text = await page.innerText('main');
     assert.doesNotMatch(text, /How access works/i);
@@ -79,11 +78,12 @@ test('Server and access: no access panel, sessions and audit log side by side, r
     assert.equal(boxes.length, 2);
     assert.equal(boxes[0].h, boxes[1].h, 'the same fixed height');
     assert.ok(boxes.every((b) => b.scroll === 'auto'), 'each scrolls in its own box');
-    assert.deepEqual(await page.locator('details.ss-fold').evaluateAll((els) => els.map((d) => d.open)), [false, false, false]);
+    assert.equal(await page.locator('main details').count(), 0, 'no folded section');
+    for (const id of ['storage', 'full-rebuild', 'move']) assert.ok(await page.locator(`#${id}`).isVisible(), `#${id} open`);
     assert.ok(await page.locator('.ss-sessions button', { hasText: 'Sign out' }).first().isVisible(), 'a session can still be ended');
     assert.ok(await page.locator('.ss-audit select').count() === 2, 'the audit log keeps What and Who');
     const height = await page.evaluate(() => document.documentElement.scrollHeight);
-    assert.ok(height < 2.5 * 1080, `the page is about two screens high, not ${height} px`);
+    assert.ok(height < 4 * 1080, `the page is at most about four screens high, not ${height} px`);
     // the short panels and the certificate in one grid: updates over two-step sign-in, how the server is reached beside
     // them, the certificate across under them (a third column on a wider screen)
     const boxes4 = await page.locator('.ss-top > .panel').evaluateAll((els) => els.map((e) => { const r = e.getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top), b: Math.round(r.bottom) }; }));
@@ -104,13 +104,16 @@ test('Server and access: no access panel, sessions and audit log side by side, r
     // how to update: behind an "i", not a line of its own
     assert.doesNotMatch(await page.locator('#updates').innerText(), /docs\/install\.md/);
     assert.match(await page.locator('#updates .ss-upd-how .tip-text').textContent(), /docs\/install\.md/);
+    const inView = (id) => page.waitForFunction((i) => {
+      const r = document.getElementById(i).getBoundingClientRect();
+      return r.top >= 0 && r.top < innerHeight / 2;
+    }, id, { timeout: 5000 });
     await page.evaluate(() => { location.hash = 'full-rebuild'; });
-    await page.waitForFunction(() => document.getElementById('full-rebuild')?.closest('details')?.open);
-    // a link to Storage while the page is open: the fold opens and comes into view
+    await inView('full-rebuild');
+    // a link to Storage while the page is open: it comes into view
     await page.evaluate(() => { window.scrollTo(0, 0); location.hash = 'storage'; });
     await page.waitForFunction(() => {
-      const d = document.getElementById('storage')?.closest('details');
-      if (!d?.open) return false;
+      const d = document.getElementById('storage');
       const r = d.getBoundingClientRect();
       return r.top >= 0 && r.top < innerHeight / 2;
     }, null, { timeout: 5000 });
@@ -128,12 +131,14 @@ test('Server and access: no access panel, sessions and audit log side by side, r
     await page.waitForTimeout(300);
     const wide = await page.locator('.ss-top > .panel').evaluateAll((els) => els.map((e) => { const r = e.getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top) }; }));
     assert.ok(wide[3].x > wide[1].x && Math.abs(wide[3].y - wide[0].y) < 2, `the certificate beside the others: ${JSON.stringify(wide)}`);
+    const [st, fr, mv] = await Promise.all(['#storage', '#full-rebuild', '#move'].map((sel) => page.locator(sel).boundingBox()));
+    assert.ok(Math.abs(st.y - fr.y) < 2 && fr.x > st.x + st.width - 2 && mv.y > fr.y + fr.height - 2, `Storage beside the full rebuild, the move under them: ${JSON.stringify([st, fr, mv])}`);
     const sha2 = await page.locator('.ss-safety .ss-sha').evaluate((e) => e.getBoundingClientRect().height < 2 * parseFloat(getComputedStyle(e).lineHeight));
     assert.ok(sha2, 'the SHA-256 on one line');
   });
 });
 
-test('Server and access: a compaction that failed opens the Storage fold with a warning on its line', { skip: SKIP, timeout: 120000 }, async () => {
+test('Server and access: a compaction that failed shows its reason in the Storage panel', { skip: SKIP, timeout: 120000 }, async () => {
   const browser = await playwright.chromium.launch();
   const server = await devServer();
   try {
@@ -154,18 +159,16 @@ test('Server and access: a compaction that failed opens the Storage fold with a 
     });
     await page.goto(`${server.origin}/settings/server`);
     await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-server', null, { timeout: 30000 });
-    const fold = page.locator('details.ss-fold', { has: page.locator('#storage') });
-    assert.equal(await fold.evaluate((d) => d.open), true, 'open');
-    assert.match(await fold.locator('.ss-fold-sum.is-warn').innerText(), /compaction failed/i);
-    // closed by the reader, it stays closed while the same failure is read again
-    await fold.locator('summary').click();
+    const stor = page.locator('#storage');
+    assert.ok(await stor.isVisible(), 'open');
+    assert.match(await stor.locator('.ss-prog-head').innerText(), /last pass failed.*No space left/i);
+    // read again: still said
     const first = reads;
     const until = Date.now() + 45000;
     while (reads === first && Date.now() < until) await page.waitForTimeout(500);
     assert.ok(reads > first, 'the detail was read again');
     await page.waitForTimeout(500);
-    assert.match(await fold.locator('.ss-fold-sum.is-warn').innerText(), /compaction failed/i, 'still failed');
-    assert.equal(await fold.evaluate((d) => d.open), false, 'the reader closed it, and it stays closed');
+    assert.match(await stor.locator('.ss-prog-head').innerText(), /last pass failed.*No space left/i, 'still failed');
     await context.close();
   } finally {
     await server.stop();

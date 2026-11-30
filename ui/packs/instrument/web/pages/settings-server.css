@@ -102,6 +102,8 @@
 .ss-facts .tip { position: relative; }
 .ss-facts .ss-sha { font-size: max(0.75rem, var(--fs-floor)); }
 /* the one-line rows side by side where they fit; a warning keeps the whole width */
+.ss-upaddr { display: inline-flex; flex-wrap: wrap; align-items: center; gap: round(0.25rem, var(--e)) round(0.5rem, var(--e)); flex: 1 0 100%; min-width: 0; }
+.ss-cert-pin { margin: 0; color: var(--text-2); font-size: max(0.8125rem, var(--fs-floor)); }
 /* (a grid, so the page's whole-pixel snap rounds its columns: core/snap.js) */
 .ss-status { display: grid; grid-template-columns: minmax(0, 1fr); gap: round(0.25rem, var(--e)) round(0.5rem, var(--e)); }
 .ss-status > .ss-check:not(.ss-check--quiet) { grid-column: 1 / -1; }
@@ -139,19 +141,22 @@
 :root[data-phone] .ss-duo-grid { grid-template-columns: minmax(0, 1fr); }
 :root[data-phone] .ss-duo .tbl-box { height: min(round(26rem, var(--e)), 55svh); }
 
-/* the rarely used panels, folded to one line each (title and how it stands) until opened */
-.ss-folds { display: flex; flex-direction: column; gap: round(0.375rem, var(--e)); }
-.ss-fold { border: 1px solid var(--line); border-radius: var(--radius); background: linear-gradient(180deg, rgba(146, 176, 236, 0.072), rgba(146, 176, 236, 0.032)); min-width: 0; }
-.ss-fold-head { display: flex; align-items: center; gap: round(0.625rem, var(--e)); min-height: var(--tap, 2.5rem); padding: round(0.375rem, var(--e)) round(1rem, var(--e)); cursor: pointer; list-style: none; border-radius: var(--radius); }
-.ss-fold-head::-webkit-details-marker { display: none; }
-.ss-fold-head:hover .panel-title { color: var(--text); }
-.ss-fold-chev { color: var(--text-3); transition: transform 0.15s; }
-.ss-fold[open] > .ss-fold-head .ss-fold-chev { transform: rotate(90deg); }
-.ss-fold-sum.is-warn { color: var(--warm-ink); font-weight: 600; }
-.ss-fold-sum { margin-left: auto; color: var(--text-3); font-size: max(0.8125rem, var(--fs-floor)); overflow-wrap: anywhere; text-align: right; }
-/* the panel inside: no frame of its own, and its title is the fold's */
-.ss-fold > .panel { border: 0; box-shadow: none; background: none; border-top: 1px solid var(--line); border-radius: 0 0 var(--radius) var(--radius); }
-.ss-fold > .panel > .panel-head > .panel-title { visibility: hidden; }
+/* Storage beside the full rebuild on a wide screen, the move across under them; one above the other when narrower */
+.ss-low { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); align-items: start; }
+.ss-low > .panel { min-width: 0; }
+@container page (min-width: 100rem) {
+  .ss-low { grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); }
+  .ss-low > #move { grid-column: 1 / -1; }
+}
+/* Storage and the move, dense: smaller figures, lower rows on a computer (a phone keeps its tap height) */
+.st .st-fig { padding: round(0.3125rem, var(--e)) round(0.625rem, var(--e)); }
+.st .st-groups { margin-top: round(0.5rem, var(--e)); }
+.st .ss-prog { margin-top: round(0.5rem, var(--e)); }
+:root:not([data-phone]) .st-group-head { min-height: round(2rem, var(--e)); padding-block: round(0.25rem, var(--e)); }
+:root:not([data-phone]) .st-row { min-height: round(1.75rem, var(--e)); }
+:root:not([data-phone]) .st-rows { max-height: calc(5 * round(1.75rem, var(--e))); }
+.mv .mv-lead { margin-bottom: round(0.5rem, var(--e)); }
+.mv .mv-way { padding: round(0.75rem, var(--e)) round(0.875rem, var(--e)); gap: round(0.5rem, var(--e)); }
 
 /* tables */
 .ss-acc { flex-wrap: wrap; gap: round(0.375rem, var(--e)); }
