@@ -104,8 +104,11 @@ async fn add_by_refresh_token_seals_the_tokens_and_never_logs_them() {
     assert!(st[0].cars[0].last_data_ms.is_some(), "{st:?}");
     assert_eq!(s.hosts(), vec!["localhost".to_string()]);
 
-    // Removing it forgets the tokens at once.
+    // Removing it forgets the tokens at once, and its ring of what came in (a new account may take its id).
+    let kept = |id: &str| model::feed::seqs().iter().any(|(c, _)| c == id);
+    assert!(kept("tesla:ta1"), "its requests are in its ring");
     s.remove("ta1").unwrap();
+    assert!(!kept("tesla:ta1"));
     assert!(!data.join("tesla/accounts/ta1.json").exists());
     assert_eq!(s.remove("ta1").unwrap_err().code(), "no_such_tesla_account");
     s.stop();

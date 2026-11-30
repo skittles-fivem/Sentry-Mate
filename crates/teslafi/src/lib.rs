@@ -582,6 +582,8 @@ impl<S: Sink> Service<S> {
         if let Some(t) = lock(&self.inner.tasks).remove(id) {
             t.join.abort();
         }
+        // its ring of what came in goes with it: a new account may take the same id
+        model::feed::forget(&format!("teslafi:{id}"));
         tracing::info!(account = %id, "teslafi account removed");
         Ok(())
     }

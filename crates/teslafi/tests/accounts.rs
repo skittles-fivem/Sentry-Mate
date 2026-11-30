@@ -105,8 +105,10 @@ async fn add_pause_match_and_remove_with_the_token_sealed_and_never_logged() {
     assert_eq!(e.code(), "teslafi_refused");
     assert_eq!(s.store().token("fa1").unwrap().expose(), TOKEN);
 
-    // removed: the token is gone at once
+    // removed: the token is gone at once, and its ring of what came in (a new account may take its id)
+    model::feed::push("teslafi:fa1", model::feed::Entry::new(1, "poll"));
     s.remove("fa1").unwrap();
+    assert!(!model::feed::seqs().iter().any(|(c, _)| c == "teslafi:fa1"));
     assert!(!data.join("teslafi/accounts/fa1.json").exists());
     assert_eq!(s.remove("fa1").unwrap_err().code(), "no_such_teslafi_account");
     assert!(s.hosts().is_empty());

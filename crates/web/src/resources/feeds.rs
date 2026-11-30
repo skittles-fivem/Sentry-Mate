@@ -9,9 +9,11 @@
 //! value), `kind=`, `errors=true` (failed items only). A page follows the `feed` live event (`{ seqs: { connection:
 //! seq } }`) and asks `since` its newest when its connection's `seq` moved.
 //!
-//! Nothing secret is kept (no token, password or address with its query). Values that say where a car is (a TeslaFi
-//! poll's or a Tesla reading's latitude and longitude, TeslaMate's location topics) are left out for an admin who
-//! cannot see the car (or when no car is known), and the item says `location_hidden: true`.
+//! Nothing secret is kept (no token, password or address with its query). An item about a car the admin may not see is
+//! left out altogether (in the items, `matching` and the cursors; the totals count the whole ring). Values that say
+//! where a car is (a TeslaFi poll's or a Tesla reading's latitude and longitude, TeslaMate's location topics) on an
+//! item that names no car are left out of it (`location_hidden: true`), and such an item is shown only to an admin
+//! who sees every car. An account removed takes its ring with it (`404 no_feed`).
 //!
 //! The CAN Bridge rows (`smo:<car>`) have their own list, the car's logs (`/cars/{car}/logs`); the TeslaMate
 //! database and the release check keep no ring (`404 no_feed`).
@@ -66,13 +68,23 @@ async fn feed(
         kind: p.text("kind", 40)?.map(str::to_string),
         ok: p.bool("errors")?.and_then(|e| e.then_some(false)),
     };
-    let page = model::feed::page(&id, &q, app.now());
+    if !exists(&app, &id) {
+        return Err(ApiError::new(404, "no_feed", "No such connection: it may have been removed."));
+    }
+    // An item about a car this admin may not see is not there for them at all (its values say how the car is);
+    // one that names no car but says where a car is, only for an admin who sees every car (its place left out).
+    let all = matches!(v.cars(), accounts::CarAccess::All);
+    let shown = |i: &model::feed::Item| match i.car {
+        Some(c) => v.sees(c),
+        None => i.private.is_empty() || all,
+    };
+    let page = model::feed::page_shown(&id, &q, app.now(), &shown);
     let items: Vec<Value> = page
         .items
         .iter()
         .map(|i| {
             let mut fields = i.fields.clone();
-            let hide = !i.private.is_empty() && !i.car.is_some_and(|c| v.sees(c));
+            let hide = !i.private.is_empty() && i.car.is_none();
             if hide {
                 for k in &i.private {
                     fields.remove(k);
@@ -96,6 +108,18 @@ async fn feed(
         "matching": page.matching,
         "totals": page.totals,
     })))
+}
+
+/// Whether an account's connection is still there (ids are used again: a removed `tesla:ta2`'s items are never a new
+/// one's).
+fn exists(app: &AppState, id: &str) -> bool {
+    if let Some(a) = id.strip_prefix("tesla:") {
+        return app.service::<super::tesla::TeslaService>().is_ok_and(|s| s.accounts().iter().any(|x| x.id == a));
+    }
+    if let Some(a) = id.strip_prefix("teslafi:") {
+        return app.service::<super::teslafi::TeslafiService>().is_ok_and(|s| s.accounts().iter().any(|x| x.id == a));
+    }
+    true
 }
 
 #[cfg(test)]
