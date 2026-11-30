@@ -118,6 +118,13 @@ pub const BUMPS: &[Bump] = &[
         proof_file: "crates/timeline/src/sample.rs",
     },
     Bump {
+        part: Part::Rules,
+        version: 8,
+        what: "the local TeslaMate's battery % is read differently: a figure it had sent before, carried by a later sample with a new time, is no new reading and never stands over the car's newer one",
+        proof: "the_local_teslamates_battery_level_sent_again_is_no_new_reading",
+        proof_file: "crates/timeline/src/sample.rs",
+    },
+    Bump {
         part: Part::Trust,
         version: 2,
         what: "a break in a log chain fails only the log that breaks it",

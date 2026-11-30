@@ -565,6 +565,30 @@ fn tire_low(bar: &[Option<f64>; 4], recommended: [Option<f64>; 2], mapped: bool)
     model::tyre_low(bar, recommended, mapped)
 }
 
+/// The local TeslaMate's samples (in time order) without the battery % it had sent before: TeslaMate sends a value
+/// only when it changes, and before rules-8 every sample made for another value carried its last battery % (and
+/// usable %) with the new time, so a figure hours old could stand over the car's newer one. A % the same as the one
+/// before it in the stream is no new reading and is left out ([`crate::RULES_VERSION`] 8).
+pub fn drop_carried_soc(points: &mut [Sample]) {
+    let (mut soc, mut usable) = (None, None);
+    for p in points {
+        if p.soc.is_some() {
+            if p.soc == soc {
+                p.soc = None;
+            } else {
+                soc = p.soc;
+            }
+        }
+        if p.extra.usable_soc.is_some() {
+            if p.extra.usable_soc == usable {
+                p.extra.usable_soc = None;
+            } else {
+                usable = p.extra.usable_soc;
+            }
+        }
+    }
+}
+
 /// A battery %, a range or an energy of exactly 0 beside another figure that says the pack is far from empty is no
 /// reading (a message sent before the screen or the pack has worked its figure out, at a wake-up or as the car goes
 /// to sleep), so none of them is kept: a chart would draw the car empty, and carry that through the night. A %
@@ -935,6 +959,32 @@ mod tests {
         }
         let (s, _) = b.finish();
         assert!(socs(&s).iter().all(|x| *x == (Some(50.0), Some(SocBasis::BmsEnergy))), "{:?}", socs(&s));
+    }
+
+    #[test]
+    fn the_local_teslamates_battery_level_sent_again_is_no_new_reading() {
+        // stored before rules-8: TeslaMate sent 80 % once, and each sample made later for another value carried it
+        // with its own time; the car's figure (CAN, another API) had gone on to 99 %
+        let at = |t: u64, soc: Option<f64>, usable: Option<f64>, odo: f64| {
+            let mut s = Sample { t_ms: t, soc, odometer_km: Some(odo), ..Sample::default() };
+            s.extra.usable_soc = usable;
+            s
+        };
+        let mut pts = vec![
+            at(1_000, Some(80.0), Some(79.0), 100.0),
+            at(3_600_000, Some(80.0), Some(79.0), 100.0),
+            at(7_200_000, Some(80.0), Some(79.0), 101.0),
+            at(7_201_000, Some(81.0), Some(79.0), 101.0),
+            at(7_202_000, None, None, 101.0),
+            at(7_203_000, Some(80.0), Some(78.0), 101.0),
+        ];
+        drop_carried_soc(&mut pts);
+        let socs: Vec<Option<f64>> = pts.iter().map(|p| p.soc).collect();
+        assert_eq!(socs, [Some(80.0), None, None, Some(81.0), None, Some(80.0)]);
+        let usable: Vec<Option<f64>> = pts.iter().map(|p| p.extra.usable_soc).collect();
+        assert_eq!(usable, [Some(79.0), None, None, None, None, Some(78.0)]);
+        // the other values are kept
+        assert!(pts.iter().all(|p| p.odometer_km.is_some()));
     }
 
     #[test]

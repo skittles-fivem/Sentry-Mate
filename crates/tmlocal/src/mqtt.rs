@@ -129,8 +129,9 @@ pub fn classify(e: &ConnectionError) -> Failure {
 pub trait Handler: Send {
     /// The broker accepted the connection (the subscription is on its way).
     fn connected(&mut self, now_ms: u64);
-    /// A value: the topic and its payload.
-    fn message(&mut self, topic: &str, payload: &[u8], now_ms: u64);
+    /// A value: the topic and its payload. `retained`: the broker's kept copy of the topic's last value, sent at a
+    /// subscription (it may be hours old), not one just published.
+    fn message(&mut self, topic: &str, payload: &[u8], retained: bool, now_ms: u64);
     /// About once a second, connected or not.
     fn tick(&mut self, now_ms: u64);
     /// The connection failed or dropped; the next try is at `retry_ms`.
@@ -169,7 +170,7 @@ async fn session(
                     }
                     handler.connected(now_ms());
                 }
-                Ok(Event::Incoming(Packet::Publish(p))) => handler.message(&p.topic, &p.payload, now_ms()),
+                Ok(Event::Incoming(Packet::Publish(p))) => handler.message(&p.topic, &p.payload, p.retain, now_ms()),
                 Ok(Event::Incoming(Packet::SubAck(a))) => {
                     if a.return_codes.iter().any(|c| matches!(c, rumqttc::SubscribeReasonCode::Failure)) {
                         return Failure {

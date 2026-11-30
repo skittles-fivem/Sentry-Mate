@@ -695,8 +695,11 @@ impl Engine {
         let mut by = Vec::new();
         for (rank, input) in order.iter().enumerate() {
             let m = p.read_margin_ms(input, rank);
-            let pts =
+            let mut pts =
                 db.read_points::<Sample>(car, Stream::from(input), from_ms.saturating_sub(m), to_ms.saturating_add(m))?;
+            if input == Input::TeslamateLocal {
+                timeline::sample::drop_carried_soc(&mut pts);
+            }
             by.push((pts, input));
         }
         let by: Vec<(&[Sample], Input)> = by.iter().map(|(v, i)| (v.as_slice(), *i)).collect();
