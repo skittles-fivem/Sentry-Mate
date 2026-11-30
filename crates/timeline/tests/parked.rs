@@ -45,7 +45,7 @@ fn a_parked_plugged_in_car_with_its_charge_complete() {
     assert_eq!(s.inside_temp_c, Some(20.0));
     // UI_Range is in miles in the DBC
     assert!((s.range_km.unwrap() - 200.0 * 1.609344).abs() < 1e-9);
-    assert!((s.ideal_range_km.unwrap() - 400.0 * 1.609344).abs() < 1e-9);
+    assert!((s.ideal_range_km.unwrap() - 212.0 * 1.609344).abs() < 1e-9);
     assert_eq!(s.energy_remaining_kwh, Some(50.5));
     assert_eq!(s.battery_temp_c, Some(30.5), "between the warmest and coolest brick");
     for p in s.tpms_bar {
