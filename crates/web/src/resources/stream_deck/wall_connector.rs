@@ -1,0 +1,302 @@
+//! The Stream Deck link's Wall Connector readings: `GET /api/v1/deck/wall-connector[/<connector>[/<stat>]]` with the
+//! link's token, like `deck/now` (the same guard, token, caching and rate limits; the token opens these routes and
+//! the `deck/now` ones, nothing else).
+//!
+//! - `/deck/wall-connector`: `{ items: [one] }`, every connector on the link, by id.
+//! - `/deck/wall-connector/<connector>`: one, by id (`wc1`) or name (any case).
+//! - `/deck/wall-connector/<connector>/<stat>`: one stat as plain text with its unit (`7.7 kW`, `—` without a value).
+//!
+//! One is `{ connector: { id, name }, at_ms, age_s, stale, charging, stats: { power, amps, volts, sessionEnergy } }`
+//! (each stat `{ label, value, unit, text }`).
+//!
+//! **Which connectors are on the link.** The link never shows data, ids or activity of a car it cannot see, so a
+//! connector is on it only when it names cars (`cars` not empty: a connector that names none could charge any car)
+//! and every one of them is one of the link's cars that still exist. A connector that is not on the link is not
+//! listed and a request for it answers as one that does not exist (`404 no_such_wall_connector`, the same code and
+//! body as a made-up id). Nor is one whose open session an admin said a car outside the link charged (or whose
+//! attribution names one): it is off the link for as long as that session is open. Nothing in an answer names a
+//! car, a serial number, the connector's address or its place.
+
+use super::{CACHE_MS, STALE_S, admit, cars_of, stats::number, token_of};
+use crate::resources::wall_connector::WallConnectorService;
+use crate::{ApiError, ApiResult, AppState, Conn, Params};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderValue, header};
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
+use engine::Engine;
+use model::CarId;
+use serde_json::{Value, json};
+use std::net::IpAddr;
+use wallconnector::{Connector, Session, Status};
+
+/// Where the token is read for these routes (below `/api/v1`): the route and everything under it.
+pub const READ_PATH: &str = "/deck/wall-connector";
+
+/// Every stat: `(id, label)`, in the key picker's order (`ui/streamdeck/.../stats.js`, `DECK_WALL_CONNECTOR_STATS`).
+pub const STATS: &[(&str, &str)] =
+    &[("power", "Power"), ("amps", "Current"), ("volts", "Voltage"), ("sessionEnergy", "Session")];
+
+/// Whether a connector naming `cars` is on a link of `mine`: it names cars, and all of them are the link's.
+pub fn on_link(cars: &[CarId], mine: &[CarId]) -> bool {
+    !cars.is_empty() && cars.iter().all(|c| mine.contains(c))
+}
+
+fn no_such() -> ApiError {
+    ApiError::not_found("no_such_wall_connector")
+}
+
+/// The connectors on the link now, each with its status, by id. Blocking.
+fn visible(svc: &WallConnectorService, mine: &[CarId]) -> Vec<(Connector, Status)> {
+    let mut out: Vec<(Connector, Status)> = svc.list().into_iter().filter(|(c, _)| on_link(&c.cars, mine)).collect();
+    out.retain(|(c, st)| match &st.session {
+        None => true,
+        // an admin's word that the open session is a car's outside the link takes the connector off it
+        Some(open) => svc
+            .sessions(&c.id)
+            .ok()
+            .and_then(|all| all.into_iter().find(|s| s.id == open.id))
+            .is_none_or(|s| !s.assigned || s.car.is_some_and(|x| mine.contains(&x))),
+    });
+    out.sort_by(|a, b| a.0.id.cmp(&b.0.id));
+    out
+}
+
+/// One connector's answer, from its status at `now_ms`.
+fn item(c: &Connector, st: &Status, now_ms: u64) -> Value {
+    let vitals = st.vitals.as_ref().filter(|_| !c.paused);
+    let at = vitals.and(st.vitals_ms);
+    let age = at.map(|a| now_ms.saturating_sub(a) / 1000);
+    // the contactor open: no current flows, whatever the last reading of the phases said
+    let idle = vitals.is_some_and(|v| v.contactor_closed == Some(false));
+    let amps = vitals.and_then(|v| if idle { Some(0.0) } else { v.current() });
+    let power = vitals.and_then(|v| if idle { Some(0.0) } else { v.power_kw() });
+    let volts = vitals.and_then(|v| v.voltage());
+    let session = st.session.as_ref().filter(|s| s.end_ms.is_none() && vitals.is_some());
+    let energy = session.and_then(Session::energy_kwh);
+    json!({
+        "connector": { "id": c.id, "name": c.name },
+        "at_ms": at,
+        "age_s": age,
+        "stale": age.is_none_or(|a| a > STALE_S),
+        "charging": vitals.map(|v| v.contactor_closed == Some(true)),
+        "stats": {
+            "power": number("Power", power, 1, "kW"),
+            "amps": number("Current", amps, 1, "A"),
+            "volts": number("Voltage", volts, 0, "V"),
+            "sessionEnergy": number("Session", energy, 1, "kWh"),
+        },
+    })
+}
+
+/// The link's connectors as answers (from the last [`CACHE_MS`] when nothing that decides who is on the link, or
+/// which session is open, has changed since). Blocking.
+fn items(app: &AppState, mine: &[CarId]) -> ApiResult<Vec<Value>> {
+    let Ok(svc) = app.service::<WallConnectorService>() else { return Ok(Vec::new()) };
+    let on = visible(&svc, mine);
+    let now = wallconnector::now_ms();
+    // the key says which connectors (and versions, and open sessions) the answer is for: a change of any is new
+    let key = format!(
+        "wall-connector|{}",
+        on.iter()
+            .map(|(c, st)| format!("{}.{}.{}", c.id, c.version, st.session.as_ref().map_or(0, |s| s.id)))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    if let Some((at, v)) = app.deck.mem().cache.get(&key)
+        && app.now().saturating_sub(*at) <= CACHE_MS
+    {
+        return Ok(v.as_array().cloned().unwrap_or_default());
+    }
+    // the open session's car, as the report and the car's Now work it out: never a car outside the link
+    let engine = app.service::<Engine>().ok();
+    let mut out = Vec::new();
+    for (c, st) in &on {
+        if let (Some(e), Some(open)) = (&engine, &st.session) {
+            let rows =
+                crate::resources::wall_connector_report::attributed(e, &svc, Some(&c.id), open.start_ms, now + 1);
+            if rows.iter().any(|a| a.session.id == open.id && a.car.is_some_and(|x| !mine.contains(&x))) {
+                continue;
+            }
+        }
+        out.push(item(c, st, now));
+    }
+    let at = app.now();
+    let mut m = app.deck.mem();
+    if m.cache.len() >= 64 {
+        m.cache.retain(|_, (t, _)| at.saturating_sub(*t) <= CACHE_MS);
+    }
+    m.cache.insert(key, (at, Value::Array(out.clone())));
+    Ok(out)
+}
+
+/// The answers of a request: the link's connectors, or the one it names by id or name. Blocking.
+fn answer(app: &AppState, ip: IpAddr, token: Option<String>, which: Option<&str>) -> ApiResult<Vec<Value>> {
+    let link = admit(app, ip, token.as_deref())?;
+    let mine = cars_of(app, &link);
+    let all = items(app, &mine)?;
+    let Some(want) = which.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(all) };
+    let w = want.to_lowercase();
+    // only the link's own connectors are looked at: any other answers as none at all
+    let hit = all.into_iter().find(|v| {
+        v["connector"]["id"].as_str().is_some_and(|id| id == w)
+            || v["connector"]["name"].as_str().is_some_and(|n| n.trim().to_lowercase() == w)
+    });
+    hit.map(|v| vec![v]).ok_or_else(no_such)
+}
+
+/// `GET /deck/wall-connector`.
+pub(super) async fn list(
+    State(app): State<AppState>,
+    Extension(conn): Extension<Conn>,
+    headers: HeaderMap,
+    p: Params,
+) -> ApiResult<Response> {
+    let token = token_of(&headers, &p);
+    let items = app.blocking(move |app| answer(app, conn.ip, token, None)).await?;
+    Ok(Json(json!({ "items": items })).into_response())
+}
+
+/// `GET /deck/wall-connector/<connector>`.
+pub(super) async fn one(
+    State(app): State<AppState>,
+    Extension(conn): Extension<Conn>,
+    Path(which): Path<String>,
+    headers: HeaderMap,
+    p: Params,
+) -> ApiResult<Response> {
+    let token = token_of(&headers, &p);
+    let v = app.blocking(move |app| Ok(answer(app, conn.ip, token, Some(&which))?.into_iter().next())).await?;
+    Ok(Json(v.ok_or_else(no_such)?).into_response())
+}
+
+/// `GET /deck/wall-connector/<connector>/<stat>`: one stat as plain text (`7.7 kW`, `—` without a value).
+pub(super) async fn one_stat(
+    State(app): State<AppState>,
+    Extension(conn): Extension<Conn>,
+    Path((which, stat)): Path<(String, String)>,
+    headers: HeaderMap,
+    p: Params,
+) -> ApiResult<Response> {
+    let stat = stat.strip_suffix(".txt").unwrap_or(&stat).to_string();
+    let token = token_of(&headers, &p);
+    let text = app
+        .blocking(move |app| {
+            let v = answer(app, conn.ip, token, Some(&which))?.into_iter().next().ok_or_else(no_such)?;
+            if !STATS.iter().any(|(id, _)| *id == stat) {
+                return Err(ApiError::new(
+                    404,
+                    "no_such_stat",
+                    format!(
+                        "There is no such stat. Stats: {}.",
+                        STATS.iter().map(|s| s.0).collect::<Vec<_>>().join(", ")
+                    ),
+                ));
+            }
+            Ok(v["stats"][&stat]["text"].as_str().unwrap_or("—").to_string())
+        })
+        .await?;
+    let mut res = text.into_response();
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    Ok(res)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use wallconnector::Vitals;
+
+    const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+
+    fn connector(cars: &[CarId]) -> Connector {
+        Connector {
+            id: "wc1".into(),
+            name: "Garage".into(),
+            host: "192.0.2.50".into(),
+            cars: cars.to_vec(),
+            place: None,
+            paused: false,
+            added_ms: 1,
+            version: 1,
+            identity: Default::default(),
+            foldbacks_seen: None,
+        }
+    }
+
+    fn charging_status(at: u64) -> Status {
+        Status {
+            vitals: Some(Vitals {
+                contactor_closed: Some(true),
+                vehicle_connected: Some(true),
+                vehicle_current_a: Some(32.0),
+                grid_v: Some(240.0),
+                ..Vitals::default()
+            }),
+            vitals_ms: Some(at),
+            ..Status::default()
+        }
+    }
+
+    #[test]
+    fn a_connector_is_on_the_link_only_when_it_names_cars_and_all_are_the_links() {
+        assert!(on_link(&[1], &[1, 2]));
+        assert!(on_link(&[1, 2], &[2, 1]));
+        assert!(!on_link(&[], &[1, 2]), "names no car: it could charge any");
+        assert!(!on_link(&[3], &[1, 2]));
+        assert!(!on_link(&[1, 3], &[1, 2]), "one car outside the link is enough");
+        assert!(!on_link(&[1], &[]));
+    }
+
+    #[test]
+    fn an_answer_has_the_readings_and_no_identity() {
+        let c = connector(&[1]);
+        let v = item(&c, &charging_status(1_000_000), 1_012_000);
+        assert_eq!(v["connector"], json!({ "id": "wc1", "name": "Garage" }));
+        assert_eq!(
+            (v["age_s"].clone(), v["stale"].clone(), v["charging"].clone()),
+            (json!(12), json!(false), json!(true))
+        );
+        assert_eq!(v["stats"]["power"]["text"], "7.7 kW");
+        assert_eq!(v["stats"]["amps"]["text"], "32.0 A");
+        assert_eq!(v["stats"]["volts"]["text"], "240 V");
+        assert_eq!(v["stats"]["sessionEnergy"]["value"], Value::Null, "no open session: no energy");
+        let text = v.to_string();
+        for secret in ["192.0.2.50", "serial", "host", "place", "cars"] {
+            assert!(!text.contains(secret), "{secret}");
+        }
+        // old readings are stale; none at all is stale without a value
+        assert_eq!(item(&c, &charging_status(1_000_000), 1_000_000 + (STALE_S + 1) * 1000)["stale"], true);
+        let none = item(&c, &Status::default(), 5);
+        assert_eq!((none["stale"].clone(), none["stats"]["power"]["text"].clone()), (json!(true), json!("—")));
+        // contactor open: nothing flows; paused: nothing is known
+        let mut idle = charging_status(1_000_000);
+        idle.vitals.as_mut().unwrap().contactor_closed = Some(false);
+        assert_eq!(item(&c, &idle, 1_000_000)["stats"]["power"]["value"], 0.0);
+        let mut paused = connector(&[1]);
+        paused.paused = true;
+        assert_eq!(item(&paused, &charging_status(1), 2)["stats"]["power"]["value"], Value::Null);
+    }
+
+    #[test]
+    fn the_plugins_and_the_servers_wall_connector_stats_are_the_same() {
+        let js =
+            std::fs::read_to_string(format!("{ROOT}/ui/streamdeck/com.sentrymate.stats.sdPlugin/stats.js")).unwrap();
+        let list = js.split("var DECK_WALL_CONNECTOR_STATS = [").nth(1).unwrap().split("];").next().unwrap();
+        let theirs: Vec<(String, String)> = list
+            .split("['")
+            .skip(1)
+            .map(|p| {
+                let mut it = p.split("', '");
+                let id = it.next().unwrap().to_string();
+                (id, it.next().unwrap().split("']").next().unwrap().to_string())
+            })
+            .collect();
+        let ours: Vec<(String, String)> = STATS.iter().map(|(a, b)| ((*a).to_string(), (*b).to_string())).collect();
+        assert_eq!(theirs, ours, "stats.js and STATS");
+        let doc = std::fs::read_to_string(format!("{ROOT}/docs/ui-api.md")).unwrap();
+        let line = doc.lines().find(|l| l.starts_with("- **Wall Connector stats** ")).expect("the docs' list");
+        let ids: Vec<&str> = line.split(" (").next().unwrap().split('`').skip(1).step_by(2).collect();
+        assert_eq!(ids, STATS.iter().map(|s| s.0).collect::<Vec<_>>(), "docs/ui-api.md and STATS");
+    }
+}
