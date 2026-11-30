@@ -469,8 +469,10 @@ fn each_sample_of_day(
     mut f: impl FnMut(u64, &[Option<f64>]),
 ) -> QResult<()> {
     let mut row = vec![None; names.len()];
-    let mut rows: Vec<(u64, Vec<Option<f64>>)> = Vec::new();
-    // the battery % is the car's own figure: one that is Sentry Mate's estimate (its basis says so) is none here
+    let mut rows: Vec<(u64, Vec<Option<f64>>, Option<model::SocBasis>)> = Vec::new();
+    // the battery % is the car's own figure: one that is Sentry Mate's estimate (its basis says so) is none here, and
+    // the screen's figure is first, as in the Now (an API input's or an import's level only once the screen has sent
+    // none for a while, the screen's figure of the time just before `x` counting too)
     let soc = names.iter().position(|n| *n == "soc");
     let mut read: Vec<&str> = names.to_vec();
     if soc.is_some() {
@@ -482,17 +484,29 @@ fn each_sample_of_day(
             for (k, (_, col)) in cols.values.iter().enumerate().take(names.len()) {
                 row[k] = col.get(i).copied().flatten().filter(|v| v.is_finite());
             }
+            let basis = match soc {
+                Some(_) => cols.values.get(names.len()).and_then(|(_, b)| b.get(i).copied().flatten()),
+                None => None,
+            }
+            .and_then(db::soc_basis_of);
             if let Some(k) = soc
-                && let Some((_, basis)) = cols.values.get(names.len())
-                && basis.get(i).copied().flatten().and_then(db::soc_basis_of).is_some_and(model::SocBasis::is_estimate)
+                && basis.is_some_and(model::SocBasis::is_estimate)
             {
                 row[k] = None;
             }
-            rows.push((t, row.clone()));
+            rows.push((t, row.clone(), basis));
         }
     }
     rows.sort_by_key(|x| x.0);
-    for (t, v) in &rows {
+    if let Some(k) = soc {
+        let mut sf = super::screen_first::ScreenFirst::before(e, car, x)?;
+        for (t, v, basis) in &mut rows {
+            if v[k].is_some() && !sf.keep(*t, *basis) {
+                v[k] = None;
+            }
+        }
+    }
+    for (t, v, _) in &rows {
         f(*t, v);
     }
     Ok(())
@@ -632,11 +646,13 @@ fn raw_slots(e: &Engine, car: CarId, a: u64, b: u64, cut: Option<u64>) -> QResul
     let stamps = super::dayparts::Stamps::of(e, car)?;
     let days = stamps.days(&model::Stream::ALL, a, b);
     // (a new number when what a slot holds or how it is read changes: kept days are made again)
-    let key = super::dayparts::key_of(&[&"raw-slots 3", &RAW_NAMES, &RAW_SLOT]);
+    let key =
+        super::dayparts::key_of(&[&"raw-slots 4", &RAW_NAMES, &RAW_SLOT, &crate::pipeline::SOC_FALLBACK_AFTER_MS]);
+    // (a day's battery % rests on the screen's figure of the day before's last minutes too)
     let whole: Vec<(u64, u64)> = days
         .iter()
         .filter(|&&d| d >= a && d.saturating_add(DAY) <= b && cut.is_none_or(|c| c <= d || c >= d + DAY))
-        .map(|&d| (d, stamps.of_days(d, d, key)))
+        .map(|&d| (d, stamps.of_days(d.saturating_sub(DAY), d, key)))
         .collect();
     let kept =
         super::dayparts::parts(e, car, "raw-slots", &whole, || Ok(()), |_, d| raw_slots_of(e, car, d, d, d + DAY))?;
