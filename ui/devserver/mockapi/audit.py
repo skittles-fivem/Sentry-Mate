@@ -147,6 +147,8 @@ def seed(ds, now):
         (2 * DAY - 5 * HOUR, S, "can-logs-rechecked", "car:c2", "c2", "Checked 12 CAN logs of Maple that had failed their check again, by this version's rules: 9 verified now"),
         (2 * DAY - 3 * HOUR, "admin", "can-logs-unsigned-used", "car:c1", "c1", "Used 9 unsigned CAN logs of Comet that had failed their check only for being unsigned (6 from before the app signed logs, 1 with no sidecar, 1 the app said were not signed, 1 the app could not sign); bad and other-key logs are never used"),
         (2 * DAY - 2 * HOUR, "admin", "can-logs-unsigned-stopped", "car:c1", "c1", "Stopped using 9 unsigned CAN logs of Comet (6 from before the app signed logs, 1 with no sidecar, 1 the app said were not signed, 1 the app could not sign)"),
+        (DAY - 2 * HOUR, "admin", "can-log-downloaded", "car:c1", "c1", "Downloaded the CAN log cbk_5b2e9f13_20260101T080000Z_412.log.xz of Comet (as candump text)"),
+        (DAY - HOUR, "admin", "can-window-downloaded", "car:c1", "c1", "Downloaded what CAN key cbk_5b2e9f13 of Comet recorded from 1767254400000 to 1767258000000 (ms), as decoded signals (3 logs looked at)"),
         (2 * DAY - 4 * HOUR, S, "can-logs-missing", "car:c2", "c2", "Found 3 CAN logs of Maple missing on the server; asked the car to send them again"),
         (30 * DAY, "admin", "car-changed", "car:c2", "c2", "Changed Maple's time zone to America/Chicago."),
         (30 * DAY - HOUR, "admin", "car-settings-changed", "car:c3", "c3", "Changed Atlas's battery size when new to 87 kWh."),
