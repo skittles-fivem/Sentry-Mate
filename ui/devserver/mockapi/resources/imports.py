@@ -712,8 +712,9 @@ def _fits(drives, lots):
 
 
 def suggestions(req, holds):
-    """The one car (of those the account sees) each lot's rows fit, as `{car, why}`, by lot: the lots that still have
-    no car are taken together by import and name, so the rows of one file are one stretch of a car's odometer."""
+    """The one car each lot's rows fit, as `{car, why}`, by lot: the lots that still have no car are taken together by
+    import and name, so the rows of one file are one stretch of a car's odometer. Every car is weighed, and the one
+    that fits is named only to an account that sees it (a hidden car makes a match unsure, never names itself)."""
     groups = {}
     for h in holds:
         if h.get("status") != "assigned" and h.get("odometer_km"):
@@ -723,9 +724,8 @@ def suggestions(req, holds):
     out = {}
     for lots in groups.values():
         lots.sort(key=lambda h: h["first_ms"])
-        fits = [cid for cid, hist in sorted(req.ds.featured.items())
-                if req.store.sees(req.account, cid) and _fits(hist.drives, lots)]
-        if len(fits) == 1:
+        fits = [cid for cid, hist in sorted(req.ds.featured.items()) if _fits(hist.drives, lots)]
+        if len(fits) == 1 and req.store.sees(req.account, fits[0]):
             for h in lots:
                 out[h["hold"]] = {"car": fits[0], "why": "odometer"}
     return out
@@ -734,7 +734,10 @@ def suggestions(req, holds):
 def list_holds(req):
     """`GET /import-holds`: every lot of imported rows that waits for a car (or waited), oldest first, each with the
     car its rows fit (`suggest`)."""
-    holds = sorted(req.store.holds.values(), key=lambda h: int(h["hold"][1:]))
+    # an admin limited to some cars gets no lot that came off or went to a car it does not see
+    holds = sorted((h for h in req.store.holds.values()
+                    if all(req.store.sees(req.account, c) for c in (h.get("from_car"), h.get("to_car")) if c)),
+                   key=lambda h: int(h["hold"][1:]))
     sug = suggestions(req, holds)
     return {"items": [dict(copy.deepcopy(h), suggest=sug.get(h["hold"])) for h in holds], "next": None}
 

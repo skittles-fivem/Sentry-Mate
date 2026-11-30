@@ -704,7 +704,9 @@ America/Chicago", "Changed: text size, units", "Checked GitHub for a newer build
   drives falls in their time, its odometer before them is no higher (by more than a rounding) and after them no
   lower, at least one of the two is known, and the odometer gets from the car's reading to theirs (or back) at no
   more than three times the rows' own pace a day (and never less than 150 km a day). Only when exactly one car fits
-  does each of the lots get it. It is a suggestion: nothing moves until an admin gives the rows a car.
+  does each of the lots get it. It is a suggestion: nothing moves until an admin gives the rows a car. Every car is
+  weighed, and an admin limited to some cars is told the one that fits only when it sees it (a car it does not see
+  makes the match unsure, null); such an admin gets no lot that came off or went to a car it does not see.
 - **Many lots at once:** `POST /import-holds` `{ holds: ["h2", ...], match }` gives every lot named the same answer
   in one request: all are checked first (`404 no_such_hold`, `409 already_assigned`, `400` for an empty, repeated or
   too long list), then each lot moves as with `/import-holds/{hold}` (each move listed on its import), the car is

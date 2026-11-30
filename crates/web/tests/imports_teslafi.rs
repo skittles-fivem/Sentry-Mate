@@ -607,19 +607,18 @@ async fn a_lot_is_suggested_the_one_car_its_odometer_fits_and_never_assigned() {
     d.start_ms = d.end_ms - 1_800_000;
     d.start_odometer_km = Some(lo - 130.0);
     d.end_odometer_km = Some(lo - 100.0);
-    db.upsert(fit, &[d]).unwrap();
+    db.upsert(fit, &[d.clone()]).unwrap();
     let all = admin.get("/api/v1/import-holds").await.json();
     let by = |name: &str| all["items"].as_array().unwrap().iter().find(|h| h["name"] == name).unwrap().clone();
     assert_eq!(by("Old Car")["suggest"], json!({ "car": format!("c{fit}"), "why": "odometer" }), "{all}");
     assert!(by("Far Car")["suggest"].is_null(), "{all}");
     assert!(all["items"].as_array().unwrap().iter().all(|h| h["status"] == "waiting"), "{all}");
-    // an admin limited to the other car is never told of a car it does not see: no suggestion for it at all
-    let car = format!("c{}", k.car);
+    // an admin limited to Fit: told of Fit while it is the one car that fits
     let r = admin
         .post(
             "/api/v1/accounts",
-            json!({ "name": "limited", "password": "a limited admin passphrase", "role": "admin", "cars": [car],
-                    "confirm_password": ADMIN_PASSWORD }),
+            json!({ "name": "limited", "password": "a limited admin passphrase", "role": "admin",
+                    "cars": [format!("c{fit}")], "confirm_password": ADMIN_PASSWORD }),
         )
         .await;
     assert_eq!(r.status, 201, "{}", r.text());
@@ -628,7 +627,45 @@ async fn a_lot_is_suggested_the_one_car_its_odometer_fits_and_never_assigned() {
         limited.post("/api/v1/session", json!({ "name": "limited", "password": "a limited admin passphrase" })).await;
     assert_eq!(r.status, 200, "{}", r.text());
     let seen = limited.get("/api/v1/import-holds").await.json();
+    let old_seen = seen["items"].as_array().unwrap().iter().find(|h| h["name"] == "Old Car").unwrap().clone();
+    assert_eq!(old_seen["suggest"]["car"], json!(format!("c{fit}")), "{seen}");
+    // a twin it does not see fits as well: the match is unsure, for it as for everyone (never "fits Fit" because
+    // the other car is hidden from it), and the twin is named nowhere
+    let twin = db
+        .create_car(Car {
+            id: 0,
+            name: "Twin".into(),
+            vehicle_keys: Vec::new(),
+            preferred_key: None,
+            vin: None,
+            profile_setting: None,
+            time_zone: "UTC".into(),
+            time_zone_typed: Some(true),
+            efficiency_wh_km: None,
+            created_ms: 1_790_000_000_000,
+            inputs: Default::default(),
+        })
+        .unwrap()
+        .id;
+    d.car = twin;
+    d.id += 1;
+    db.upsert(twin, &[d]).unwrap();
+    let all = admin.get("/api/v1/import-holds").await.json();
+    assert!(all["items"].as_array().unwrap().iter().all(|h| h["suggest"].is_null()), "two cars fit: {all}");
+    let seen = limited.get("/api/v1/import-holds").await.json();
     assert!(seen["items"].as_array().unwrap().iter().all(|h| h["suggest"].is_null()), "{seen}");
-    assert!(!seen.to_string().contains(&format!("\"c{fit}\"")), "the hidden car's id is nowhere: {seen}");
+    // rows given to the hidden twin: that lot is not listed to the limited admin at all (its dates, odometer and
+    // the twin's id are the twin's)
+    let far = all["items"].as_array().unwrap().iter().find(|h| h["name"] == "Far Car").unwrap()["hold"].clone();
+    let r = admin
+        .post(&format!("/api/v1/import-holds/{}", far.as_str().unwrap()), json!({ "match": format!("c{twin}") }))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let all = admin.get("/api/v1/import-holds").await.json();
+    assert!(all.to_string().contains(&format!("\"c{twin}\"")), "the full admin sees where it went: {all}");
+    let seen = limited.get("/api/v1/import-holds").await.json();
+    assert!(!seen.to_string().contains(&format!("\"c{twin}\"")), "the hidden car's id is nowhere: {seen}");
+    assert!(seen["items"].as_array().unwrap().iter().all(|h| h["hold"] != far), "{seen}");
+    assert!(seen["items"].as_array().unwrap().iter().any(|h| h["name"] == "Old Car"), "{seen}");
     let _ = holds;
 }

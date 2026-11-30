@@ -802,22 +802,15 @@ const MIN_PACE_KM_DAY: f64 = 150.0;
 /// The cars whose own history the odometer and time of rows fit into: no drive of the car's own from `first_ms` to
 /// `last_ms`; the car's last drive before them ends no higher than `lo_km` (give or take [`import::teslafi::ODO_BACK_KM`])
 /// and its first drive after them starts no lower than `hi_km`, each reached at a pace the rows could keep (at least
-/// 150 km a day, or three times the rows' own pace); at least one of the two drives is there, with an odometer. Only
-/// the cars `sees` lets through are candidates (an account limited to some cars is never told of another).
-pub fn fits_odometer(
-    e: &Engine,
-    first_ms: u64,
-    last_ms: u64,
-    lo_km: f64,
-    hi_km: f64,
-    sees: &dyn Fn(CarId) -> bool,
-) -> Result<Vec<CarId>> {
+/// 150 km a day, or three times the rows' own pace); at least one of the two drives is there, with an odometer. Every
+/// car is weighed, also one the asking account does not see (see [`suggest_cars`]).
+pub fn fits_odometer(e: &Engine, first_ms: u64, last_ms: u64, lo_km: f64, hi_km: f64) -> Result<Vec<CarId>> {
     let db = e.db();
     let back = import::teslafi::ODO_BACK_KM;
     let days = ((last_ms.saturating_sub(first_ms)) as f64 / DAY_MS).max(1.0);
     let pace = MIN_PACE_KM_DAY.max(3.0 * (hi_km - lo_km) / days);
     let mut fits = Vec::new();
-    for c in all_cars(db)?.into_iter().filter(|c| sees(c.id)) {
+    for c in all_cars(db)? {
         let within = db.list::<Drive>(c.id, &Query::between(first_ms, last_ms.saturating_add(1)).limit(1))?;
         if !within.items.is_empty() {
             continue;
@@ -855,7 +848,9 @@ pub fn fits_odometer(
 /// The one car the rows of each lot that has no car yet fit (see [`fits_odometer`]), as (lot, car): the lots of one
 /// import and name are taken together, so the rows of one file are one stretch of a car's odometer; a lot of no
 /// import (rows moved off a car) stands alone, since two such lots may be two cars' rows. Lots whose group fits no
-/// car, or more than one of those `sees` lets through, are left out. Nothing is assigned.
+/// car, or more than one, are left out, and so is one whose one car `sees` does not let through: the fit is weighed
+/// over every car, so a car the account does not see can make a match unsure but is never named. Nothing is
+/// assigned.
 pub fn suggest_cars(e: &Engine, sees: &dyn Fn(CarId) -> bool) -> Result<BTreeMap<String, CarId>> {
     // (import, name), or (no import, the lot itself)
     let mut groups: BTreeMap<(Option<String>, String), Vec<Held>> = BTreeMap::new();
@@ -874,7 +869,9 @@ pub fn suggest_cars(e: &Engine, sees: &dyn Fn(CarId) -> bool) -> Result<BTreeMap
         let (Some(first), Some(last)) = (lots.first(), lots.last()) else { continue };
         let (Some(a), Some(z)) = (first.held.first_ms, last.held.last_ms) else { continue };
         let (Some(lo), Some(hi)) = (first.first_odo_km, last.last_odo_km) else { continue };
-        if let [one] = fits_odometer(e, a, z, lo, hi, sees)?[..] {
+        if let [one] = fits_odometer(e, a, z, lo, hi)?[..]
+            && sees(one)
+        {
             out.extend(lots.iter().map(|h| (h.id.clone(), one)));
         }
     }
