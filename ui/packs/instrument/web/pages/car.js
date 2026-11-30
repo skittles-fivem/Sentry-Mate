@@ -292,6 +292,8 @@ export async function mount(ctx) {
   function paintGauge() {
     const n = now, c = n.charge || {};
     const soc = val(n.soc_pct), usable = val(n.usable_soc_pct);
+    // the car's own figure keeps its own time: one well older than the newest data says how old it is
+    const socAt = at(n.soc_pct), socOld = soc != null && socAt != null && n.at_ms != null && n.at_ms - socAt > 10 * 60000;
     const ideal = getUnits().range === 'ideal';
     const rangePair = ideal ? n.ideal_range_km : n.range_km;
     const limit = val(c.limit_pct);
@@ -321,6 +323,7 @@ export async function mount(ctx) {
         }, g, label,
         h('div', { class: 'gauge-center' },
           h('div', { class: 'gauge-soc' }, soc != null ? format(soc, 'percent', { unit: false }) : '—', h('sup', null, '%')),
+          socOld ? h('div', { class: 'gauge-caption', title: `Recorded ${ago(socAt)}${n.soc_pct.sources?.[0]?.label ? `; ${n.soc_pct.sources[0].label}` : ''}` }, `as of ${ago(socAt)}`) : null,
           usable != null && soc != null && (usable > 0 || soc < 5) && Math.abs(usable - soc) >= 0.5 ? h('div', { class: 'gauge-caption gauge-usable', title: 'The cold battery locks part of the charge; this much can be used now.' }, `${pct(usable)} usable`, via(n.usable_soc_pct)) : null,
           h('div', { class: 'gauge-range', cover: ['summary.stat.range_preferred', 'overview.stat.range', 'nr.dash.ideal-range'] }, aged(rangePair, format(val(rangePair), 'range'), n.at_ms)),
           h('div', { class: 'gauge-caption' }, `${ideal ? 'ideal' : 'rated'} range${n.stale ? ', last known' : ''}`))),

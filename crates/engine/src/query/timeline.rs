@@ -503,7 +503,7 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
             // no log has come since the newest data
             unknowns.push((t, now, Some("no_log")));
         }
-        let now_soc = db.entry(car)?.and_then(|x| x.summary.now).map(|n| (n.sample.soc, n.sample.range_km));
+        let now_soc = db.entry(car)?.and_then(|x| x.summary.now).map(|n| (n.sample.car_soc(), n.sample.range_km));
         // why the unknown spans are unknown, read once the first one is met
         let mut why_cache: Option<QResult<Vec<Why>>> = None;
         let mut why = |ga: u64, gb: u64| {

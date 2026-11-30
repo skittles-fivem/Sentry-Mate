@@ -26,6 +26,8 @@ pub(crate) mod columns;
 pub(crate) mod pack;
 mod points;
 
+pub use points::soc_basis_of;
+
 pub use columns::{
     Col, ColumnSize, Derived, Fields, Point, Tuning, decode, decode_fields, describe, encode, encode_small,
     encode_tuned, same_points,

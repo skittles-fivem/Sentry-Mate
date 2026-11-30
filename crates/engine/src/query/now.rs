@@ -651,7 +651,9 @@ fn charge_figures(
     let test = super::health_test::ongoing(e, car, x.now)?.is_some_and(|(t, _)| t.phase == model::HealthPhase::Charge);
     // a car that goes on charging clearly past its limit is charging to full (Service mode's battery test does,
     // also before the test is found)
-    let past_limit = s.soc.zip(x.limit.as_ref()).is_some_and(|(soc, l)| soc > l.value + PAST_LIMIT_PCT);
+    // the battery % to work the figures out with: the car's, else Sentry Mate's estimate (never shown as the %)
+    let soc = s.car_soc().or(s.extra.soc_estimate);
+    let past_limit = soc.zip(x.limit.as_ref()).is_some_and(|(soc, l)| soc > l.value + PAST_LIMIT_PCT);
     let test = test || past_limit;
     let learned = charge_eta::learned(e, car, x.current.map(|c| c.id), x.now).ok();
     // the pack's own usable energy (full pack less the buffer), else what this car's charges say it is
@@ -663,7 +665,7 @@ fn charge_figures(
     let api_min = x.api_min.as_ref().map(|v| (v.value, At(v.at_ms, v.origin))).filter(|(_, at)| fresh(*at));
     let car_min = [can_min, api_min].into_iter().flatten().find(|(m, _)| *m > 0.0);
     let eta = charge_eta::Charging {
-        soc: s.soc,
+        soc,
         limit_pct: x.limit.as_ref().map(|l| l.value),
         to_full: test,
         power_kw: s.charge_power_kw,
@@ -683,7 +685,7 @@ fn charge_figures(
     let added = row
         .or(api)
         .or_else(|| {
-            let (start, soc) = (x.current?.start_soc?, s.soc?);
+            let (start, soc) = (x.current?.start_soc?, soc?);
             Some((((soc - start).max(0.0) / 100.0 * usable?), mine))
         })
         .map(|(k, at)| (((k * 100.0).round() / 100.0), at));
@@ -889,17 +891,20 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
         gear: v(s.gear.map(gear_word), t("gear")),
         speed_kph: vf(s.speed_kmh, 1, t("speed_kmh")),
         power_kw: vf(s.battery_power_kw, 1, t("battery_power_kw")),
-        soc_pct: vf(s.soc, 1, t("soc")),
+        // the car's own figure alone, at its own time (the screen's, else an API's `battery_level`); none: "—"
+        soc_pct: vf(s.car_soc(), 1, t("soc")),
         soc_bms_pct: vf(s.soc_bms, 1, t("soc_bms")),
         // (the car's usable % reads 0 while the screen's % is well above it, as in a charge that has just begun: no
         // reading, not a usable battery of 0 %)
         usable_soc_pct: vf(
-            s.extra.usable_soc.filter(|u| *u >= 1.0 || s.soc.is_none_or(|p| p < 5.0)),
+            s.extra.usable_soc.filter(|u| *u >= 1.0 || s.car_soc().is_none_or(|p| p < 5.0)),
             1,
             t("extra.usable_soc"),
         )
         .or_else(|| {
-            m.and_then(|m| vf(m.usable_battery_level.filter(|u| *u >= 1.0 || s.soc.is_none_or(|p| p < 5.0)), 1, api_at))
+            m.and_then(|m| {
+                vf(m.usable_battery_level.filter(|u| *u >= 1.0 || s.car_soc().is_none_or(|p| p < 5.0)), 1, api_at)
+            })
         }),
         range_km: vf(s.range_km, 1, t("range_km")),
         ideal_range_km: vf(s.ideal_range_km, 1, t("ideal_range_km")),

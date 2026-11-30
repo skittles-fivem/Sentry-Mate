@@ -661,7 +661,7 @@ pub enum ChargeKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SocBasis {
-    /// The car's own screen figure (`SOCUI292` on a Model 3/Y, `SOCUI302` on a legacy S/X).
+    /// The car's own screen figure (`UI_uSOE`, else `SOCUI292`, on a Model 3/Y; `SOCUI302` on a legacy S/X).
     Screen,
     /// The pack's energy (0x352): (energy remaining less the buffer) over (full pack less the buffer), because the
     /// screen figure was not there.
@@ -672,6 +672,13 @@ pub enum SocBasis {
 }
 
 impl SocBasis {
+    /// Whether the % is Sentry Mate's own estimate (the pack's energy, the rated range), not a figure the car shows.
+    /// An estimate is for working things out with (capacity, efficiency, a charge's time to full); it is never shown as
+    /// the battery %.
+    pub fn is_estimate(self) -> bool {
+        matches!(self, SocBasis::BmsEnergy | SocBasis::RatedRange)
+    }
+
     pub fn word(self) -> &'static str {
         match self {
             SocBasis::Screen => "screen",
@@ -696,9 +703,11 @@ pub struct Sample {
     pub gear: Option<Gear>,
     pub odometer_km: Option<f64>,
     /// Battery % as the car's screen shows it, or worked out from the pack's energy or the rated range where the
-    /// screen's own figure is not there ([`Sample::soc_basis`] says which).
+    /// screen's own figure is not there ([`Sample::soc_basis`] says which; [`Sample::car_soc`] is the car's figure
+    /// alone, what is shown as the battery %).
     pub soc: Option<f64>,
-    /// What `soc` rests on (none: an older row, or an input that only sends a %).
+    /// What `soc` rests on (none: an API input, which sends the car's own `battery_level`, or a point stored before
+    /// the basis was kept).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soc_basis: Option<SocBasis>,
     /// Battery % from the battery controller (may differ from the screen; kept for checking).
@@ -733,6 +742,14 @@ pub struct Sample {
     /// the stored points: only the car's Now and MQTT use them. Absent in JSON when none is known.
     #[serde(default, skip_serializing_if = "SampleExtra::is_empty")]
     pub extra: SampleExtra,
+}
+
+impl Sample {
+    /// The battery % as the car itself shows it: the screen's figure on CAN, or an API input's `battery_level`; never
+    /// Sentry Mate's own estimate ([`SocBasis::is_estimate`]). What the battery % shown anywhere is read from.
+    pub fn car_soc(&self) -> Option<f64> {
+        self.soc.filter(|_| !self.soc_basis.is_some_and(SocBasis::is_estimate))
+    }
 }
 
 /// The less frequent values of a [`Sample`], each decoded from a named DBC signal (never guessed): `None` when the car
@@ -789,6 +806,11 @@ pub struct SampleExtra {
     /// Usable state of energy, %.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usable_soc: Option<f64>,
+    /// Sentry Mate's own estimate of the battery % (the pack's energy, else the rated range) from SMO's newest sample
+    /// that had no screen figure. The Now only: what its figures are worked out with where the car's own % is not
+    /// there; never shown as the battery % ([`Sample::soc`] of the Now is the car's figure alone).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub soc_estimate: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugged_in: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
