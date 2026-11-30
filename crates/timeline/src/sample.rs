@@ -51,7 +51,8 @@ const MIN_RANGE_KM: f64 = 10.0;
 pub(crate) fn soc_from_energy(remaining: Option<f64>, full: Option<f64>, buffer: Option<f64>) -> Option<f64> {
     let (rem, full, buf) = (remaining?, full?, buffer?);
     let usable = full - buf;
-    if !(buf >= 0.0 && usable > 10.0 && (0.0..=full * 1.05).contains(&rem)) {
+    // (an energy of 0 is a pack not read yet, at a wake-up: never a pack that is empty, which still holds its buffer)
+    if !(buf >= 0.0 && usable > 10.0 && rem > 0.0 && (0.0..=full * 1.05).contains(&rem)) {
         return None;
     }
     Some(((rem - buf) / usable * 100.0).clamp(0.0, 100.0))
@@ -318,7 +319,7 @@ impl SampleBuilder {
         let (tpms_bar, tires_mapped) = self.tyres(end_us);
         let extra = self.extra(end_us, &tpms_bar, tires_mapped);
 
-        Sample {
+        let mut out = Sample {
             extra,
             t_ms: sec * 1000,
             lat,
@@ -332,7 +333,7 @@ impl SampleBuilder {
             soc_basis,
             soc_bms: num(Field::SocBms),
             range_km,
-            ideal_range_km: num(Field::IdealRange),
+            ideal_range_km: ideal_range(num(Field::IdealRange), range_km),
             energy_remaining_kwh: num(Field::EnergyRemaining),
             battery_voltage_v,
             battery_current_a,
@@ -349,7 +350,9 @@ impl SampleBuilder {
             total_discharge_kwh: num(Field::TotalDischarge),
             lv_voltage_v: num(Field::LvVolts),
             tpms_bar,
-        }
+        };
+        drop_false_zeros(&mut out);
+        out
     }
 
     /// The less frequent values. Codes are kept in the slots; the few words are made here.
@@ -557,6 +560,45 @@ pub(crate) fn wheel_of_slots(locs: [Option<f64>; 4]) -> Option<[usize; 4]> {
 /// the two (no false alarm while which wheel each slot is is not known).
 fn tire_low(bar: &[Option<f64>; 4], recommended: [Option<f64>; 2], mapped: bool) -> Option<bool> {
     model::tyre_low(bar, recommended, mapped)
+}
+
+/// A battery %, a range or an energy of exactly 0 beside another figure that says the pack is far from empty is no
+/// reading (a message sent before the screen or the pack has worked its figure out, at a wake-up or as the car goes
+/// to sleep), so none of them is kept: a chart would draw the car empty, and carry that through the night. A %
+/// of 0 beside a range of 10 km or more or an energy of 8 kWh or more; a range of 0 beside 3 % or more; an energy of 0.
+pub fn drop_false_zeros(s: &mut Sample) {
+    let range_says = s.range_km.is_some_and(|r| r >= 10.0) || s.energy_remaining_kwh.is_some_and(|e| e >= 8.0);
+    if s.soc == Some(0.0) && range_says {
+        s.soc = None;
+        s.soc_basis = None;
+    }
+    if s.soc_bms == Some(0.0) && range_says {
+        s.soc_bms = None;
+    }
+    let soc_says = s.soc.or(s.soc_bms).is_some_and(|p| p >= 3.0);
+    if s.range_km == Some(0.0) && soc_says {
+        s.range_km = None;
+    }
+    if s.ideal_range_km == Some(0.0) && soc_says {
+        s.ideal_range_km = None;
+    }
+    if s.energy_remaining_kwh == Some(0.0) {
+        s.energy_remaining_kwh = None;
+    }
+}
+
+/// The ideal range over the rated range a car can have: the ideal range is the rated one or up to about half again
+/// (most builds name the same figure for both). On some builds and firmwares the frame's ideal range is not one at
+/// all (about two and a half times the rated range, seen on a Model Y), so the ideal range is kept only beside a rated
+/// range it can go with: [`ideal_range`].
+pub const IDEAL_OVER_RATED: std::ops::RangeInclusive<f64> = 0.8..=1.5;
+
+/// The ideal range (km), when it can be one beside the rated range ([`IDEAL_OVER_RATED`]; within 15 km of it while
+/// both are short, where the ratio means little). Without a rated range to hold it against, none.
+pub fn ideal_range(ideal_km: Option<f64>, rated_km: Option<f64>) -> Option<f64> {
+    let (ideal, rated) = (ideal_km?, rated_km?);
+    let fits = if rated < 30.0 { (ideal - rated).abs() <= 15.0 } else { IDEAL_OVER_RATED.contains(&(ideal / rated)) };
+    fits.then_some(ideal)
 }
 
 #[cfg(test)]
@@ -853,6 +895,60 @@ mod tests {
                 (Some(77.0), Some(SocBasis::Screen)), // the energy is still held from 3.5 s
             ]
         );
+    }
+
+    #[test]
+    fn a_zero_beside_a_figure_that_says_otherwise_is_no_reading() {
+        // the screen's 0 % in the first messages after a wake-up, beside a rated range of 200 mi: no %
+        let mut b = SampleBuilder::new(dbc::Profile::Tesla3Y, SampleParams::default());
+        for t in [0.5, 1.5] {
+            b.value(at(t), "UI_SOC", 0.0);
+            b.value(at(t), "UI_Range", 200.0);
+        }
+        let (s, _) = b.finish();
+        assert_eq!((s[0].soc, s[0].soc_basis), (None, None), "{:?}", s[0]);
+        assert!(s[0].range_km.is_some());
+        // a pack whose energy reads 0: no % from it, and no energy
+        let mut b = SampleBuilder::new(dbc::Profile::Tesla3Y, SampleParams::default());
+        for t in [0.5, 1.5] {
+            b.value(at(t), "UI_SOC", 64.0);
+            b.value(at(t), "UI_Range", 200.0);
+            b.value(at(t), "BMS_nominalEnergyRemaining", 0.0);
+            b.value(at(t), "BMS_nominalFullPackEnergy", 70.0);
+            b.value(at(t), "BMS_energyBuffer", 3.0);
+        }
+        let (s, _) = b.finish();
+        assert_eq!((s[0].soc, s[0].soc_basis, s[0].energy_remaining_kwh), (Some(64.0), Some(SocBasis::Screen), None));
+        // a range of 0 beside 64 %: no range; a car really at 0 % with no range keeps both
+        let mut x = Sample { soc: Some(64.0), range_km: Some(0.0), ideal_range_km: Some(0.0), ..Sample::default() };
+        drop_false_zeros(&mut x);
+        assert_eq!((x.soc, x.range_km, x.ideal_range_km), (Some(64.0), None, None));
+        let mut x = Sample { soc: Some(0.0), range_km: Some(0.0), ..Sample::default() };
+        drop_false_zeros(&mut x);
+        assert_eq!((x.soc, x.range_km), (Some(0.0), Some(0.0)));
+    }
+
+    #[test]
+    fn an_ideal_range_that_cannot_go_with_the_rated_range_is_left_out() {
+        let ideal = |rated_mi: f64, ideal_mi: f64| {
+            let mut b = SampleBuilder::new(dbc::Profile::Tesla3Y, SampleParams::default());
+            for t in [0.5, 1.5] {
+                b.value(at(t), "UI_Range", rated_mi);
+                b.value(at(t), "UI_idealRange", ideal_mi);
+            }
+            let (s, _) = b.finish();
+            (s[0].range_km, s[0].ideal_range_km)
+        };
+        // an ideal range a little above the rated one: kept, in the same unit
+        let (rated, kept) = ideal(200.0, 212.0);
+        assert!((kept.unwrap() / rated.unwrap() - 1.06).abs() < 1e-9, "{rated:?} {kept:?}");
+        // about two and a half times the rated range (a Model Y's frame): not an ideal range, left out
+        assert_eq!(ideal(200.0, 492.0).1, None);
+        // far below it: left out too
+        assert_eq!(ideal(200.0, 120.0).1, None);
+        // both short: kept while within 15 km
+        assert!(ideal(6.0, 9.0).1.is_some());
+        assert_eq!(ideal_range(Some(300.0), None), None, "nothing to hold it against");
     }
 
     #[test]

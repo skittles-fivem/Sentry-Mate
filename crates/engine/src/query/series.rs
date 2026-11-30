@@ -43,7 +43,22 @@ pub const FIELDS: &[&str] = &[
 
 /// A field's value in a sample. The fields the samples do not hold yet (`usable_soc_pct`, the set points,
 /// `battery_heat_kw`, `fan_level`, `heading_deg`, and `climate`, whose column will be text) are null columns.
+///
+/// A battery %, range or energy of exactly 0 that another figure of the sample says is no reading is null
+/// ([`timeline::sample::drop_false_zeros`]: samples stored before it, and the imports' and APIs'), so a chart never
+/// draws the car empty where it was not.
 fn get(s: &Sample, f: &str) -> Option<f64> {
+    let v = get_raw(s, f);
+    if v == Some(0.0) && matches!(f, "soc_pct" | "soc_bms_pct" | "range_km" | "ideal_range_km" | "energy_remaining_kwh")
+    {
+        let mut c = s.clone();
+        timeline::sample::drop_false_zeros(&mut c);
+        return get_raw(&c, f);
+    }
+    v
+}
+
+fn get_raw(s: &Sample, f: &str) -> Option<f64> {
     match f {
         "soc_pct" => s.soc,
         "soc_bms_pct" => s.soc_bms,
@@ -495,7 +510,7 @@ fn day_key(e: &Engine, car: CarId, ctx: &DayCtx) -> QResult<u64> {
     };
     let fill = super::fleet::gap_fill_on(e, car)?;
     Ok(super::dayparts::key_of(&[
-        &"series-day 2",
+        &"series-day 3",
         &ctx.source,
         &ctx.sites,
         &gap_sites,

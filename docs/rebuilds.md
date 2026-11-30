@@ -213,6 +213,21 @@ it is short (5 s at most) or starts standing too, so fixes far apart lose no dis
 than a minute that added less than 0.05 kWh (a scheduled charge that starts and stops at plug-in, a failed
 handshake) is no charge. Proof: `api_only_drive_keeps_its_last_leg`.
 
+<a id="rules-6"></a>
+### rules-6: the ideal range and a reading of 0 are read differently
+
+A CAN log's ideal range is kept only beside a rated range it can go with: 0.8 to 1.5 times it (within 15 km of it
+while both are short). On some builds the frame's ideal range is not one at all (about two and a half times the
+rated range on a Model Y), which made the ideal range shown, and the ideal energy factor worked out from it (about
+100 Wh/mi), impossible. The Tesla API's, TeslaMate's and TeslaFi's ideal ranges are not touched. Whatever the
+samples, `/efficiency` never shows an energy factor outside 150 to 450 Wh/mi (one worked out or imported; a typed
+one is the owner's) and leaves out a day whose rated over ideal range is outside 0.65 to 1.25.
+A battery %, range or pack energy of exactly 0 beside another figure that says the pack is far from empty (the
+messages a car sends at a wake-up, before the screen or the pack has worked its figure out) is no reading: before,
+one such 0 was kept and the Overview's battery chart carried it through the night as a flat 0 %. `/series` leaves
+such a 0 out of samples stored before, and of the imports' and APIs', as it reads them.
+Proof: `an_ideal_range_that_cannot_go_with_the_rated_range_is_left_out`, `a_zero_beside_a_figure_that_says_otherwise_is_no_reading`.
+
 <a id="trust-2"></a>
 ### trust-2: a chain break fails only the log that breaks it
 
