@@ -1646,13 +1646,15 @@ fn move_said(e: &Engine, m: &engine::rehome::Move, why: &str) -> String {
 
 /// `GET /import-holds`: every lot of imported rows that waits for a car (or waited), oldest first, each with the one
 /// car its rows fit by odometer and time (`suggest`: `{ car, why: "odometer" }`, else null). Nothing is assigned by it.
-async fn holds(State(app): State<AppState>, q: Params) -> ApiResult<Response> {
+async fn holds(State(app): State<AppState>, Admin(v): Admin, q: Params) -> ApiResult<Response> {
     q.wants_csv()?;
     let e = app.service::<Engine>()?;
     let items = app
-        .blocking(move |_| {
+        .blocking(move |app| {
             let held = engine::rehome::held_all(e.db()).map_err(|x| ApiError::server(x.to_string()))?;
-            let fits = engine::rehome::suggest_cars(&e).map_err(|x| ApiError::server(x.to_string()))?;
+            // only cars this admin sees are suggested: one limited to some cars is never told of another
+            let sees = |c: model::CarId| v.sees_existing(app, c);
+            let fits = engine::rehome::suggest_cars(&e, &sees).map_err(|x| ApiError::server(x.to_string()))?;
             Ok(held
                 .iter()
                 .map(|h| {

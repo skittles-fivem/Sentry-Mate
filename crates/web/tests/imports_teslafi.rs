@@ -12,7 +12,7 @@ use model::{Car, CarId, VinInfo};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use web::testkit::{Client, TestServer};
+use web::testkit::{ADMIN_PASSWORD, Client, TestServer};
 
 struct Kit {
     s: TestServer,
@@ -613,5 +613,22 @@ async fn a_lot_is_suggested_the_one_car_its_odometer_fits_and_never_assigned() {
     assert_eq!(by("Old Car")["suggest"], json!({ "car": format!("c{fit}"), "why": "odometer" }), "{all}");
     assert!(by("Far Car")["suggest"].is_null(), "{all}");
     assert!(all["items"].as_array().unwrap().iter().all(|h| h["status"] == "waiting"), "{all}");
+    // an admin limited to the other car is never told of a car it does not see: no suggestion for it at all
+    let car = format!("c{}", k.car);
+    let r = admin
+        .post(
+            "/api/v1/accounts",
+            json!({ "name": "limited", "password": "a limited admin passphrase", "role": "admin", "cars": [car],
+                    "confirm_password": ADMIN_PASSWORD }),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let mut limited = k.s.client();
+    let r =
+        limited.post("/api/v1/session", json!({ "name": "limited", "password": "a limited admin passphrase" })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let seen = limited.get("/api/v1/import-holds").await.json();
+    assert!(seen["items"].as_array().unwrap().iter().all(|h| h["suggest"].is_null()), "{seen}");
+    assert!(!seen.to_string().contains(&format!("\"c{fit}\"")), "the hidden car's id is nowhere: {seen}");
     let _ = holds;
 }
