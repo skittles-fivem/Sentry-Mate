@@ -48,18 +48,30 @@ fn no_such() -> ApiError {
 
 /// The connectors on the link now, each with its status, by id. Blocking.
 fn visible(svc: &WallConnectorService, mine: &[CarId]) -> Vec<(Connector, Status)> {
-    let mut out: Vec<(Connector, Status)> = svc.list().into_iter().filter(|(c, _)| on_link(&c.cars, mine)).collect();
+    visible_of(svc.list(), |id| svc.sessions(id).ok(), mine)
+}
+
+/// [`visible`] of the connectors `list`, their saved sessions read by `sessions` (`None`: they could not be read).
+fn visible_of(
+    list: Vec<(Connector, Status)>,
+    sessions: impl Fn(&str) -> Option<Vec<Session>>,
+    mine: &[CarId],
+) -> Vec<(Connector, Status)> {
+    let mut out: Vec<(Connector, Status)> = list.into_iter().filter(|(c, _)| on_link(&c.cars, mine)).collect();
     out.retain(|(c, st)| match &st.session {
         None => true,
-        // an admin's word that the open session is a car's outside the link takes the connector off it
-        Some(open) => svc
-            .sessions(&c.id)
-            .ok()
-            .and_then(|all| all.into_iter().find(|s| s.id == open.id))
-            .is_none_or(|s| !s.assigned || s.car.is_some_and(|x| mine.contains(&x))),
+        // an admin's word that the open session is a car's outside the link takes the connector off it; sessions that
+        // cannot be read (the word not known) take it off too: it fails closed
+        Some(open) => sessions(&c.id).is_some_and(|all| open_session_on_link(&all, open.id, mine)),
     });
     out.sort_by(|a, b| a.0.id.cmp(&b.0.id));
     out
+}
+
+/// Whether the open session `open` of a connector whose saved sessions are `all` may be on a link of `mine`: not
+/// when an admin said it is a car's outside the link (or no car's).
+fn open_session_on_link(all: &[Session], open: u64, mine: &[CarId]) -> bool {
+    all.iter().find(|s| s.id == open).is_none_or(|s| !s.assigned || s.car.is_some_and(|x| mine.contains(&x)))
 }
 
 /// One connector's answer, from its status at `now_ms`.
@@ -206,6 +218,23 @@ pub(super) async fn one_stat(
 mod tests {
     use super::*;
     use wallconnector::Vitals;
+
+    #[test]
+    fn a_connector_whose_sessions_cannot_be_read_is_off_the_link_while_one_goes_on() {
+        let c = connector(&[1]);
+        let open = Session::start("wc1", 1_000);
+        let going = Status { session: Some(open.clone()), ..Status::default() };
+        let idle = Status::default();
+        let ids = |v: Vec<(Connector, Status)>| v.into_iter().map(|x| x.0.id).collect::<Vec<_>>();
+        // read: on it; not read: off it while a session goes on (an admin's word on it is not known), on it when none
+        assert_eq!(ids(visible_of(vec![(c.clone(), going.clone())], |_| Some(vec![open.clone()]), &[1])), ["wc1"]);
+        assert!(visible_of(vec![(c.clone(), going.clone())], |_| None, &[1]).is_empty());
+        assert_eq!(ids(visible_of(vec![(c.clone(), idle)], |_| None, &[1])), ["wc1"]);
+        // the open session said to be another car's
+        let mut said = open.clone();
+        (said.car, said.assigned) = (Some(2), true);
+        assert!(visible_of(vec![(c, going)], |_| Some(vec![said.clone()]), &[1]).is_empty());
+    }
 
     const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
