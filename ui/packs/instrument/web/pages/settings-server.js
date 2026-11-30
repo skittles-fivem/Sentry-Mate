@@ -10,9 +10,8 @@
 // (GET /system/storage/detail), with "Compact now" (POST /system/storage/compact; a pass's progress follows
 // `job` events of kind compaction and `storage` events: live events, polling only while the live stream is
 // down), and the full rebuild of every car with its automatic run on a new server
-// version (pages/full-rebuild.js); Storage, the full rebuild and the move are folded to one line each until opened
-// (or the address points into one, or something in it is under way). Explanations are hover titles, so the page
-// fits in about two screens. Changes are saved through the API with the object's version; a short note
+// version (pages/full-rebuild.js); every section is open (none folded), each kept dense. Explanations are behind an
+// "i" or a hover title. Changes are saved through the API with the object's version; a short note
 // confirms each one.
 
 import { h, replace, setVars } from '../shared/dom.js';
@@ -67,26 +66,6 @@ function checkRow(tone, head, text, action = null) {
     h('span', { class: 'ss-check-ic' }, icon(tone === 'ok' ? 'check' : tone === 'warn' ? 'warn' : 'info')),
     h('div', null, h('p', { class: 'ss-check-head' }, head, quiet && text ? tip(text, typeof head === 'string' ? head : 'this check') : null),
       quiet ? null : h('p', { class: 'ss-check-text' }, text), action));
-}
-
-// a rarely used panel folded to one line (its title and how it stands); it opens by itself when the address points
-// into it (#full-rebuild, #storage, #move) or when something in it is under way
-function fold(el, { title, ic, summary = null }) {
-  const sum = h('span', { class: 'ss-fold-sum' });
-  const d = h('details', { class: 'ss-fold' },
-    h('summary', { class: 'ss-fold-head' }, icon('chev-r', 'ico--sm ss-fold-chev'), h('span', { class: 'panel-title' }, icon(ic), title), sum),
-    el);
-  const say = (t, tone = null) => {
-    const v = t || '';
-    if (sum.textContent !== v) sum.textContent = v;
-    sum.classList.toggle('is-warn', tone === 'warn');
-  };
-  say(summary);
-  const hashIn = () => { const id = (globalThis.location?.hash || '').slice(1); return !!id && (el.id === id || !!el.querySelector?.(`[id="${CSS.escape(id)}"]`)); };
-  if (hashIn()) d.open = true;
-  // a log drawn while folded could not keep to its newest line (a closed fold has no height): it goes there on opening
-  d.addEventListener('toggle', () => { if (d.open) for (const l of el.querySelectorAll('.mlog-list')) l.scrollTop = l.scrollHeight; });
-  return { el: d, say, open: () => { d.open = true; }, hashIn };
 }
 
 const mono = (t) => h('code', { class: 'mono ss-code' }, t);
@@ -160,6 +139,20 @@ export async function mount(ctx) {
   const here = { https: loc.protocol === 'https:', host: loc.hostname.toLowerCase(), port: Number(loc.port || (loc.protocol === 'https:' ? 443 : 80)) };
   const webIn = S.network?.inbound?.find((x) => x.purpose === 'web') || null;
   const isLocal = here.host === 'localhost' || here.host === '127.0.0.1' || here.host === '::1' || here.host === '[::1]';
+  const isLoopback = (n) => n === 'localhost' || n.endsWith('.localhost') || /^127\./.test(n) || n === '::1' || n === '[::1]';
+  // a name or address reachable from the internet (not a home network's: .local, .lan, a private or test address)
+  const isPublicName = (raw) => {
+    const n = String(raw).toLowerCase().replace(/^\[|\]$/g, '');
+    if (isLoopback(n)) return false;
+    const v4 = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(n);
+    if (v4) {
+      const [a, b, c] = v4.slice(1).map(Number);
+      return !(a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
+        || (a === 100 && b >= 64 && b <= 127) || (a === 192 && b === 0 && c === 2) || (a === 198 && b === 51 && c === 100) || (a === 203 && b === 0 && c === 113));
+    }
+    if (n.includes(':')) return !/^(fc|fd|fe8|fe9|fea|feb|::)/.test(n);
+    return n.includes('.') && !/\.(local|lan|home|internal|localdomain|home\.arpa|intranet|corp|test|invalid)$/.test(n);
+  };
 
   const hostingBox = h('div');
   // the names in the certificate the server runs with now (admins, from /network); saved host names
@@ -319,6 +312,22 @@ export async function mount(ctx) {
   paintKey();
   // the certificate in use: its SHA-256, its names and the CAN Bridge's upload address, each to copy, and a
   // new one made here (no shell, no restart)
+  // where a CAN Bridge can send its logs, best first: the host name this page is reached at (what reaches the server
+  // now; never a loopback name), the certificate's public names, then the server's own address (made from the
+  // certificate's first name, which can be an old one: a server moved since still has it). Always the server's
+  // upload port. The CAN Bridge pins the certificate's SHA-256, so none of these has to be a name in the certificate.
+  const uploadPort = () => S.network?.inbound?.find((x) => x.purpose === 'upload')?.port
+    || Number(/:(\d+)\//.exec(S.network?.upload_address || '')?.[1]) || null;
+  const uploadAddresses = () => {
+    const port = uploadPort();
+    const out = [];
+    const add = (address, why) => { if (address && !out.some((x) => x.address === address)) out.push({ address, why }); };
+    const at = (host) => `https://${host.includes(':') && !host.startsWith('[') ? `[${host}]` : host}:${port}/api/can/logs`;
+    if (port && !isLoopback(here.host)) add(at(here.host), 'this address');
+    if (port) for (const n of certNames || []) if (isPublicName(n)) add(at(n), 'public name');
+    add(S.network?.upload_address, 'from the certificate');
+    return out;
+  };
   const certBox = h('div', { class: 'ss-cert' });
   const certSide = h('span', { class: 'ss-cert-side' });
   function paintCert() {
@@ -334,13 +343,16 @@ export async function mount(ctx) {
         h('dd', null, h('ul', { class: 'ss-cert-names' }, c.names.map((n) => h('li', null, h('code', { class: 'mono ss-value' }, n)))),
           admin ? h('button', { class: 'btn btn--ghost btn--sm ss-names-btn', type: 'button', onclick: () => changeNames() }, icon('settings', 'ico--sm'), 'Change names') : null)));
     }
-    if (S.network?.upload_address) {
-      const v = addressEl(S.network.upload_address);
-      rows.push(h('div', { class: 'ss-fact' }, h('dt', null, 'Upload to', tip('The address the CAN Bridge app uploads its logs to: enter it in its upload settings.', 'the CAN Bridge upload address')),
-        h('dd', null, v, copyValue(S.network.upload_address, v))));
+    const ups = uploadAddresses();
+    if (ups.length) {
+      const port = uploadPort();
+      const fwd = webIn && here.port !== webIn.port ? ` (as this page's port ${here.port} is forwarded to ${webIn.port})` : '';
+      rows.push(h('div', { class: 'ss-fact' }, h('dt', null, 'Upload to', tip(`The address the CAN Bridge app uploads its logs to: enter it in its upload settings. The first is the host name this page is reached at, then the certificate's public names, then the address made from the certificate's first name. Each uses the server's upload port, ${port}; if your router or compose file forwards another port to it${fwd}, use that port instead.`, 'the CAN Bridge upload address')),
+        h('dd', null, ups.map((u) => { const v = addressEl(u.address); return h('span', { class: 'ss-upaddr' }, v, ups.length > 1 ? tag(u.why) : null, copyValue(u.address, v)); }))));
     }
     replace(certBox,
       rows.length ? h('dl', { class: 'ss-facts' }, rows) : h('p', { class: 'note' }, 'The server did not say which certificate it runs with.'),
+      c?.sha256 ? h('p', { class: 'ss-cert-pin' }, 'The CAN Bridge pins this SHA-256, so the names in the certificate need not match the host name it uploads to.') : null,
       certOwn()
         ? h('p', { class: 'ss-cert-own' }, 'This is your own certificate (the ', mono('cert.pem'), ' in ', mono('data/tls'), '), so the server never replaces it. To change it, put the new ', mono('cert.pem'), ' and ', mono('key.pem'), ' there and start the container again. For a certificate the server makes instead, delete ', mono('data/tls/cert.pem'), ' and start it again.')
         : null);
@@ -835,8 +847,7 @@ export async function mount(ctx) {
     replace(prog.lead, kind === 'run' ? h('span', { class: 'mv-spin', 'aria-hidden': 'true' }) : icon(kind === 'bad' ? 'warn' : 'info', 'ico--sm'));
   }
   const storagePanel = admin ? panel({ title: 'Storage', icon: 'server', pad: true, cls: 'st', id: 'storage', side: h('span', { class: 'row st-side' }, storCsv, compactBtn) },
-    storFigs, storLine, storList) : null;
-  const storFold = storagePanel ? fold(storagePanel, { title: 'Storage', ic: 'server' }) : null;
+    storFigs, storList, storLine) : null;
   const fig = (label, value, title = null) => h('div', { class: 'st-fig', title }, h('dt', null, label), h('dd', null, value));
   let groupsSig = null;
   function paintGroups(force = true) {
@@ -869,7 +880,6 @@ export async function mount(ctx) {
     if (kept) [...storList.querySelectorAll('[data-fk]')].find((el) => el.getAttribute('data-fk') === kept)?.focus();
   }
   let storPollErr = null;
-  let storOpenedFor = null; // what the Storage fold was last opened for
   function paintStorage() {
     const d = S.storage;
     const c = d?.compaction || null;
@@ -882,17 +892,6 @@ export async function mount(ctx) {
       fig('Free', num(d?.free_bytes), 'Room left on the disk for new data.'),
       fig('Saved', num(c?.saved_bytes), 'What compaction has freed in all.'),
       fig('Last pass', last, c?.finished_ms != null ? `Finished ${dateTime(c.finished_ms, tz)} (${zone}).` : 'No pass has finished yet.')]);
-    // the fold's line says how it stands; a pass under way, a pass that failed or a read that failed opens it (a
-    // warning never waits in a closed fold)
-    const failed = !running && c?.status === 'failed';
-    const unread = !d && !!S.storageErr;
-    storFold?.say(running ? 'Compacting…' : failed ? 'The last compaction failed' : unread ? 'Could not read the space on disk'
-      : d ? `${num(d.total_disk_bytes)} on disk · ${num(d.free_bytes)} free` : '', failed || unread ? 'warn' : null);
-    // opened when a pass starts, a pass fails or the read fails, once for each (a poll or an event that says the same
-    // again leaves it as the reader left it: closed, if they closed it)
-    const why = running ? `run:${c?.started_ms ?? ''}` : failed ? `failed:${c?.finished_ms ?? ''}` : unread ? 'unread' : null;
-    if (why && why !== storOpenedFor) storFold?.open();
-    storOpenedFor = why;
     const p = compactionProgress(c, { now: ctx.api.now?.() ?? Date.now(), bytes });
     if (storLine.classList.contains('is-running') !== running) storLine.classList.toggle('is-running', running);
     const bad = !running && c?.status === 'failed';
@@ -989,17 +988,8 @@ export async function mount(ctx) {
   /* ---------------------------------------------------------------- moving to another server (admin) */
   const move = admin ? movePanel(ctx, { tz, zone: zoneText }) : null;
 
-  const moveFold = move ? fold(move.el, { title: 'Move to another server', ic: 'share', summary: 'A move code or an export file' }) : null;
-
   /* ---------------------------------------------------------------- the full rebuild (admin) */
-  let fullPanel = null, full = null, fullFold = null;
-  // the fold's line says how the rebuild stands; one under way (or waiting to start) opens it
-  function foldRebuild(st) {
-    if (!fullFold) return;
-    const run = st?.state === 'running';
-    fullFold.say(run ? (st.hold ? 'Waiting to start' : 'Running') : st?.finished_ms ? `Last ${st.state || 'run'} ${date(st.finished_ms, tz)}` : 'Never run');
-    if (run || st?.version?.stale_cars?.length) fullFold.open();
-  }
+  let fullPanel = null, full = null;
   if (admin) {
     // the cars whose history was made with another way of decoding (from the status), named
     const staleLine = h('p', { class: 'ss-fr-stale', hidden: true });
@@ -1010,7 +1000,7 @@ export async function mount(ctx) {
         : '';
       staleLine.hidden = !ids.length;
     };
-    full = fullRebuild(ctx, { carName: (c) => carName.get(c) || c, onStatus: (st) => { paintStale(st); foldRebuild(st); } });
+    full = fullRebuild(ctx, { carName: (c) => carName.get(c) || c, onStatus: (st) => paintStale(st) });
     // full_rebuild.auto: saved at once with the settings' version
     const autoOn = () => S.settings.full_rebuild?.auto ?? true;
     const autoState = h('label', { for: 'ss-fr-auto' }, autoOn() ? 'On' : 'Off');
@@ -1037,8 +1027,6 @@ export async function mount(ctx) {
       setting(['Rebuild automatically', tip('When a new server version decodes the stored logs differently, the cars whose history was made the old way are rebuilt by themselves, once for that version: 10 minutes after the start, unless you start it now, put it off until tonight or pause it. Off, a notice offers it instead.', 'Rebuild automatically')],
         'When a new server version decodes the logs differently.',
         h('div', { class: 'switch-row switch-row--inline' }, h('span', { class: 'switch' }, autoInput, h('i', { 'aria-hidden': 'true' })), autoState)));
-    fullFold = fold(fullPanel, { title: 'Full rebuild', ic: 'reset' });
-    foldRebuild(full.status?.());
   }
 
   // Change names: the list for the next certificate, saved here; then, if the server makes its own, a new one
@@ -1143,28 +1131,29 @@ export async function mount(ctx) {
       h('div', { class: ['ss-top', admin && 'ss-top--admin'] }, updatesPanel, hostPanel, twoPanel, admin ? safety : null),
       accountsTable ? [goneNote, accountsTable.el] : null,
       duo,
-      // rarely used: one line each until opened
-      admin ? h('div', { class: 'ss-folds' }, storFold?.el, fullFold?.el, moveFold?.el) : null));
-  // the address pointing into a fold opens it (a link from a notice or the audit log), as does a move under way
-  // (opened first, then scrolled to in the next frame, once it has its height; under the bar at the top)
+      // open, each of its own (none folded)
+      admin ? h('div', { class: 'ss-low' }, storagePanel, fullPanel, move?.el) : null));
+  // the move's logs keep to their newest line (drawn before they were on the page)
+  const toNewest = () => { for (const l of ctx.view.querySelectorAll('.mlog-list')) l.scrollTop = l.scrollHeight; };
+  requestAnimationFrame(() => { if (ctx.alive()) toNewest(); });
+  // the address pointing into a section (a link from a notice or the audit log) lands on it, under the bar at the top
   const landOn = (el) => {
     const bar = document.querySelector('.topbar')?.getBoundingClientRect().height || 0;
     const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
     globalThis.scrollTo(0, Math.max(0, el.getBoundingClientRect().top + globalThis.scrollY - bar - rem));
   };
-  const toFold = () => {
-    const f = [storFold, fullFold, moveFold].find((x) => x?.hashIn());
-    if (!f) return;
-    f.open();
-    requestAnimationFrame(() => { if (ctx.alive()) landOn(f.el); });
+  const toHash = () => {
+    const id = (globalThis.location?.hash || '').slice(1);
+    const el = id ? [storagePanel, fullPanel, move?.el].find((x) => x && (x.id === id || x.querySelector(`[id="${CSS.escape(id)}"]`))) : null;
+    if (el) requestAnimationFrame(() => { if (ctx.alive()) landOn(el); });
   };
-  ctx.on(globalThis, 'hashchange', toFold);
-  move?.ready.then(() => { if (ctx.alive() && move.el.querySelector('.mlog-line, .mv-steps, .mv-progress')) moveFold.open(); }).catch(() => {});
+  ctx.on(globalThis, 'hashchange', toHash);
   if (auditTable) await auditTable.ready;
   if (move) await move.ready;
   if (full) await full.ready;
   if (storReady) await storReady;
   if (!ctx.alive()) return;
   ctx.ready();
-  toFold(); // an address that points into a fold from the start lands on it too
+  toNewest();
+  toHash(); // an address that points into a section from the start lands on it too
 }

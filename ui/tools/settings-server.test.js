@@ -1,6 +1,8 @@
 // Settings: Server and access in every built-in pack (Instrument; the others are archived), in Chromium on the dev API server, at phone size:
 //   - the CAN Bridge upload address breaks only after a slash or a colon, never at the hyphen of a host name;
 //   - the names in the certificate start with localhost, as the real server's do;
+//   - the upload address starts with the host name the page is reached at, then the certificate's public names, then
+//     the server's own (made from the certificate's first name), and the page says the CAN Bridge pins the SHA-256;
 //   - with the owner's own certificate (--own-certificate) the page offers no "Make a new certificate" (the server
 //     refuses it there) and says how to change the files instead, also in the "certificate expires" row.
 // And its Storage panel in every built-in pack, at desktop size (admins only; folded to one line until opened, the
@@ -119,6 +121,48 @@ for (const pack of BUILTIN_PACKS) {
     }
   });
 }
+
+/* ------------------------------------------------------------------ the CAN Bridge upload address */
+
+// The page reached at a public host name (example.com, mapped to the dev server) while the certificate still names an
+// old address (made up, 192.0.2.10) and a public name: the addresses to upload to are this page's host name first,
+// then the certificate's public name, then the old one the server made from the certificate, each with the upload
+// port; the page says plainly that the CAN Bridge pins the SHA-256, so the names need not match.
+test('instrument: Settings: Server, the upload address from the host name the page is reached at', { skip: !playwright && 'Playwright is not installed', timeout: 120000 }, async () => {
+  const server = await devServer('instrument');
+  const browser = await playwright.chromium.launch({ args: ['--host-resolver-rules=MAP sentry.example.com 127.0.0.1'] });
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    await page.route('**/api/v1/network', async (route) => {
+      const headers = { ...route.request().headers() };
+      delete headers['if-none-match'];
+      const res = await route.fetch({ headers, url: `${server.origin}/api/v1/network` }); // (Node does not know the mapped name)
+      const d = await res.json();
+      d.certificate.names = ['localhost', '192.0.2.10', 'home.example.com', 'sentry-mate.local'];
+      d.upload_address = 'https://192.0.2.10:10100/api/can/logs';
+      await route.fulfill({ response: res, json: d });
+    });
+    const port = new URL(server.origin).port;
+    await page.goto(`http://sentry.example.com:${port}/settings/server`);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-server', null, { timeout: 30000 });
+    const addrs = await page.locator('.ss-safety .ss-upaddr .ss-address').allTextContents();
+    assert.deepEqual(addrs, [
+      'https://sentry.example.com:10100/api/can/logs',
+      'https://home.example.com:10100/api/can/logs',
+      'https://192.0.2.10:10100/api/can/logs',
+    ]);
+    assert.equal(await page.locator('.ss-safety .ss-upaddr button', { hasText: 'Copy' }).count(), 3, 'each can be copied');
+    assert.match(await page.locator('.ss-safety .ss-cert-pin').innerText(), /pins this SHA-256.*need not match/);
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});
 
 /* ------------------------------------------------------------------ the Storage panel, in every built-in pack */
 
