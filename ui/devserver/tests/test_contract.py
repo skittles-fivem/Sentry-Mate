@@ -62,7 +62,7 @@ class Contract(ServerCase):
             "test": c.get("/api/v1/cars/c1/battery")["current_test"]["id"],
             "place": "p1", "session": "s-older-1", "account": "a2", "token": "t12", "key": "cbk_5b2e9f13",
             "trip": "tr1", "rule": "r1", "import": "im1", "hold": "h1", "index": "0", "tesla_account": "ta1", "sign_in": "si0",
-            "teslafi_account": "fa1", "id": "wc1", "pack": "instrument", "z": "13", "x": "1310", "y": "3166", "stat": "battery",
+            "teslafi_account": "fa1", "id": "wc1", "pack": "instrument", "z": "13", "x": "1310", "y": "3166", "stat": "battery", "connector": "wc2",
             "export": c.json("POST", "/api/v1/system/exports", {"password": "sentry-mate-dev"}, expect=201)["id"],
         }
         # a Supercharger session of c1 matched to a charge, with its invoice (PDF) kept
@@ -152,7 +152,8 @@ class Contract(ServerCase):
     # files, not JSON: the content type each answers with
     FILES = {"/api/v1/cars/{car}/logs/files/{name}": "application/x-xz",
              "/api/v1/cars/{car}/logs/window": "text/plain; charset=utf-8"}
-    GET_IDS = {"/api/v1/cars/{car}/overlaps": {"car": "c3"}, "/api/v1/cars/{car}/health": {"car": "c3"}}
+    GET_IDS = {"/api/v1/cars/{car}/overlaps": {"car": "c3"}, "/api/v1/cars/{car}/health": {"car": "c3"},
+               "/api/v1/deck/wall-connector/{connector}/{stat}": {"stat": "power"}}
 
     def test_every_get(self):
         doc = self.documented()
@@ -173,7 +174,7 @@ class Contract(ServerCase):
                         or "attachment" not in (hd.get("content-disposition") or ""):
                     problems.append(f"GET {path}: {st} {hd.get('content-type')}")
                 continue
-            if pattern.startswith("/api/v1/deck/now"):
+            if pattern.startswith(("/api/v1/deck/now", "/api/v1/deck/wall-connector")):
                 # the Stream Deck link's own token, no session
                 anon = Client(self.server.port)
                 st, hd, raw, data = self.call("GET", path, headers={"Authorization": f"Bearer {self.deck_token}"},

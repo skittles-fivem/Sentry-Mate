@@ -290,7 +290,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             resources.moving.advance(app.store, app.clock.now())  # a move or restore here that finished
             uploads.advance(app, app.clock.now())  # the made-up upload cadence (mockapi/uploads.py)
             # the Stream Deck link's routes: their own token, never a session (nor its car checks), as the real guard
-            deck = path == "/api/v1/deck/now" or path.startswith("/api/v1/deck/now/")
+            deck = any(path == r or path.startswith(r + "/") for r in ("/api/v1/deck/now", "/api/v1/deck/wall-connector"))
             session, cookie = (None, None) if deck else self.session()
             if m != "GET" and self.headers.get(CSRF_HEADER) != "1":
                 raise csrf()

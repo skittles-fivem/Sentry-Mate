@@ -6,6 +6,8 @@
 // (pin=cert:<64 hex>); a link without one is for a certificate this computer already trusts.
 
 var DECK_PATH = '/api/v1/deck/now';
+// The Wall Connector readings of the same link (the same token, the same server).
+var DECK_WALL_CONNECTOR_PATH = '/api/v1/deck/wall-connector';
 
 /** Whether a URL's host is this computer by its address (127.0.0.1 or ::1; not a name that may resolve elsewhere). */
 function isLoopback(hostname) {
@@ -50,6 +52,6 @@ function toLink(cfg) {
   return cfg.server + DECK_PATH + '?token=' + encodeURIComponent(cfg.token) + (cfg.pin ? '&pin=' + cfg.pin : '');
 }
 
-var DECK_LINK = { DECK_PATH: DECK_PATH, isLoopback: isLoopback, pinOf: pinOf, fromLink: fromLink, serverAllowed: serverAllowed, toLink: toLink };
+var DECK_LINK = { DECK_PATH: DECK_PATH, DECK_WALL_CONNECTOR_PATH: DECK_WALL_CONNECTOR_PATH, isLoopback: isLoopback, pinOf: pinOf, fromLink: fromLink, serverAllowed: serverAllowed, toLink: toLink };
 if (typeof window !== 'undefined') window.DECK_LINK = DECK_LINK;
 if (typeof module !== 'undefined' && module.exports) module.exports = DECK_LINK;

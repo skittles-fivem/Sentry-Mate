@@ -81,7 +81,7 @@ fn under(path: &str, rule: &str) -> bool {
 /// The Stream Deck link's routes ([`crate::resources::stream_deck`]): no sign-in, their own read-only token, and no
 /// session read either (a browser's cookie gives them nothing more). `p` is below `/api/v1`.
 pub fn token_route(p: &str) -> bool {
-    under(p, crate::resources::stream_deck::READ_PATH)
+    under(p, crate::resources::stream_deck::READ_PATH) || under(p, crate::resources::stream_deck::WALL_CONNECTOR_PATH)
 }
 
 /// The rule of a route (its pattern, as axum matched it, e.g. `/api/v1/cars/{car}/drives`).
@@ -444,6 +444,11 @@ mod tests {
         assert_eq!(access(&g, "/api/v1/deck/now"), Public);
         assert_eq!(access(&g, "/api/v1/deck/now/{stat}"), Public);
         assert_eq!(access(&g, "/api/v1/deck/nowhere"), Signed);
+        assert_eq!(access(&g, "/api/v1/deck/wall-connector"), Public);
+        assert_eq!(access(&g, "/api/v1/deck/wall-connector/{connector}"), Public);
+        assert_eq!(access(&g, "/api/v1/deck/wall-connector/{connector}/{stat}"), Public);
+        assert_eq!(access(&g, "/api/v1/deck/wall-connectors"), Signed);
+        assert_eq!(access(&g, "/api/v1/deck"), Signed);
         assert_eq!(access(&g, "/api/v1/integrations/stream-deck"), Admin);
         assert_eq!(access(&g, "/api/v1/integrations/stream-deck/plugin"), Admin);
         assert_eq!(access(&post, "/api/v1/integrations/stream-deck"), Admin);

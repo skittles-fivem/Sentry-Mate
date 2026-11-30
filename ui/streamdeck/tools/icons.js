@@ -2,8 +2,9 @@
 // favicon.svg: the pulse line on the live-to-blue gradient) and written again by: node ui/streamdeck/tools/icons.js
 // Needs Playwright (Chromium). The PNGs are committed; this is only for when the mark changes.
 //
-// Sizes, as Stream Deck asks for them: the plugin's icon 144 (and @2x 288), the category's and the action's in the
-// list 28 / 20 (and @2x), white on clear, and the key's default image 72 (and @2x 144).
+// Sizes, as Stream Deck asks for them: the plugin's icon 144 (and @2x 288), the category's and the actions' in the
+// list 28 / 20 (and @2x), white on clear, and the keys' default images 72 (and @2x 144). The Wall Connector action
+// has its own two (wallconnector-action, wallconnector-key).
 'use strict';
 
 const path = require('path');
@@ -18,8 +19,16 @@ const mono = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect 
 // the key before it is set up: the mark on the key's dark face
 const key = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 144 144"><defs><linearGradient id="b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0B1120"/><stop offset="1" stop-color="#070B15"/></linearGradient><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5BEAD9"/><stop offset="1" stop-color="#4A7DFF"/></linearGradient></defs><rect width="144" height="144" rx="20" fill="url(#b)"/><rect x="2.5" y="2.5" width="139" height="139" rx="18" fill="none" stroke="#3FE0D0" stroke-opacity="0.45" stroke-width="2"/><g transform="translate(36 30) scale(2.25)"><path d="${PULSE}" fill="none" stroke="url(#g)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></g><text x="72" y="122" text-anchor="middle" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-weight="600" font-size="17" fill="#A7B4C8">Sentry Mate</text></svg>`;
 
+// the Wall Connector action: a charger body with a bolt and its cable (the stat keys' mark is the pulse line)
+const BODY = 'M10 4.5h12a3 3 0 0 1 3 3V19a3 3 0 0 1-3 3H10a3 3 0 0 1-3-3V7.5a3 3 0 0 1 3-3z';
+const BOLT = 'M16.8 8.2l-3.6 5h3.2l-1.2 5 4-5.6h-3.2z';
+const CABLE = 'M16 22v2.2c0 2.2 1.8 3.8 4 3.8h2.5';
+const wcMono = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path d="${BODY}" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linejoin="round"/><path d="${BOLT}" fill="#FFFFFF"/><path d="${CABLE}" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"/></svg>`;
+const wcKey = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 144 144"><defs><linearGradient id="b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0B1120"/><stop offset="1" stop-color="#070B15"/></linearGradient><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5BEAD9"/><stop offset="1" stop-color="#4A7DFF"/></linearGradient></defs><rect width="144" height="144" rx="20" fill="url(#b)"/><rect x="2.5" y="2.5" width="139" height="139" rx="18" fill="none" stroke="#3FE0D0" stroke-opacity="0.45" stroke-width="2"/><g transform="translate(36 14) scale(2.25)"><path d="${BODY}" fill="none" stroke="url(#g)" stroke-width="2.2" stroke-linejoin="round"/><path d="${BOLT}" fill="url(#g)"/><path d="${CABLE}" fill="none" stroke="url(#g)" stroke-width="2.2" stroke-linecap="round"/></g><text x="72" y="128" text-anchor="middle" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-weight="600" font-size="16" fill="#A7B4C8">Wall Connector</text></svg>`;
+
 const ICONS = [
   ['plugin', plugin, 144], ['category', mono, 28], ['action', mono, 20], ['key', key, 72],
+  ['wallconnector-action', wcMono, 20], ['wallconnector-key', wcKey, 72],
 ];
 
 /** Renders an SVG to a PNG of `size` px square (clear around it). */

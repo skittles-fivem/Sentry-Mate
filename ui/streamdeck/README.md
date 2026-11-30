@@ -6,14 +6,24 @@ its own Node.js 20; no npm packages). The server builds it into the program and 
 plugin.rs`, the same bytes every time). Its UUID (`com.sentrymate.stats`) and category (Sentry Mate) are its own, so
 it installs beside Sentry Six Manager's.
 
-- `stats.js`: the one list of stats (`[id, label]`). The server's table, `docs/ui-api.md` and the key picker follow
-  it; tests on both sides keep them the same.
+Two actions: **Car stat** (one of the car's live values, `GET /api/v1/deck/now`) and **Wall Connector** (one
+connector's power in kW, the default, or its current, voltage or session energy, `GET /api/v1/deck/wall-connector`;
+the same link and token). A Wall Connector is on the link only when it names cars and all of them are the link's
+cars: a connector that names none, or a car outside the link, is not offered and its key says `connector?`
+(`docs/ui-api.md`, "Wall Connectors on the link").
+
+- `stats.js`: the one list of stats (`[id, label]`, `DECK_STATS`) and the Wall Connector's four values
+  (`DECK_WALL_CONNECTOR_STATS`). The server's tables, `docs/ui-api.md` and the key picker follow them; tests on both
+  sides keep them the same.
 - `link.js`: reads the link (`https://<server>/api/v1/deck/now?token=…&pin=cert:<SHA-256>`); HTTPS only, plain
   `http://` only to `127.0.0.1` or `::1`.
-- `bin/plugin.js`: Stream Deck's socket, one request for every key, the pinned TLS check before the token is sent,
-  and the keys' pictures.
-- `pi.html`, `pi.js`: a key's settings (its stat; the link, units, car and how often for every key).
-- `images/`: drawn by `tools/icons.js` (Playwright) from the Instrument pack's mark.
+- `bin/plugin.js`: Stream Deck's socket, one request for every car key and one for every Wall Connector key, the
+  pinned TLS check before the token is sent, and the keys' pictures. It also lists the connectors on the link for
+  the key settings (the settings page cannot trust the server's own certificate; the plugin can, by the pin).
+- `pi.html`, `pi.js`: a key's settings (a car key's stat; a Wall Connector key's connector and value; the link,
+  units, car and how often for every key).
+- `images/`: drawn by `tools/icons.js` (Playwright) from the Instrument pack's mark (the Wall Connector action has
+  its own `wallconnector-action` and `wallconnector-key`).
 
 Tests: `node --test ui/streamdeck/tests` (the link, the pin against a local TLS server with a throwaway certificate
 when `openssl` is there, the keys and the error states). `cargo test -p web --test stream_deck` also runs the real

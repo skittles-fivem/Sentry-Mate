@@ -26,6 +26,10 @@ pub const FILES: &[(&str, &[u8])] = files![
     "images/key@2x.png",
     "images/plugin.png",
     "images/plugin@2x.png",
+    "images/wallconnector-action.png",
+    "images/wallconnector-action@2x.png",
+    "images/wallconnector-key.png",
+    "images/wallconnector-key@2x.png",
     "link.js",
     "manifest.json",
     "pi.html",
@@ -86,6 +90,6 @@ mod tests {
             assert_eq!(e.name, format!("{FOLDER}/{name}"));
             assert_eq!(&e.data[..], *data);
         }
-        assert_eq!(version().as_deref(), Some("1.0.0.0"));
+        assert_eq!(version().as_deref(), Some("1.1.0.0"));
     }
 }
