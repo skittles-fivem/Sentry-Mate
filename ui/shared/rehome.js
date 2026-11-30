@@ -60,13 +60,14 @@ export function holdSaid(out, carName = (c) => c, num = plain) {
 /**
  * The lots still without a car, grouped by the import they came from, their name and the car their odometer fits
  * (`suggest`, the server's): one group per likely car of one file, so a whole group is given its car at once.
- * Each group: { key, import, name, suggest ({ car, why } or null), lots (oldest first), rows, drives, charges,
+ * A lot of no import (rows moved off a car) is a group of its own. Each group: { key, import, name, suggest ({ car, why } or null), lots (oldest first), rows, drives, charges,
  * first_ms, last_ms, odometer_km ([lowest, highest] or null), waiting, ignored }; the groups oldest first.
  */
 export function holdGroups(holds) {
   const by = new Map();
   for (const h of waiting(holds)) {
-    const key = `${h.import ?? ''}|${h.name ?? ''}|${h.suggest?.car ?? ''}`;
+    // a lot of no import (rows moved off a car) stands alone: two such lots may be two cars' rows
+    const key = h.import ? `${h.import}|${h.name ?? ''}|${h.suggest?.car ?? ''}` : `|lot:${h.hold}`;
     if (!by.has(key)) by.set(key, { key, import: h.import ?? null, name: h.name ?? null, suggest: h.suggest || null, lots: [] });
     by.get(key).lots.push(h);
   }

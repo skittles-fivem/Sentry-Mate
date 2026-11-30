@@ -20,6 +20,7 @@ import { compactionProgress, laterCompaction } from '../shared/compaction.js';
 import * as state from '../shared/state.js';
 import { format } from '../shared/units.js';
 import { icon } from '../core/icons.js';
+import { tip } from '../core/tip.js';
 import { soldParts, soldToggle } from '../core/carswitch.js';
 import { pageHead, panel, kv, tag, pill, csvButton } from '../core/page.js';
 import { dataTable } from '../core/table.js';
@@ -58,13 +59,14 @@ const setting = (titleText, text, control, cv = null) => h('div', { class: 'sett
   h('div', null, h('h3', null, titleText), text ? h('p', null, text) : null), h('div', { class: 'setting-control' }, control));
 
 // one line of a check: ok, warn or info, and a headline. A warning keeps its explanation under the headline; an ok
-// or info line is one line, its explanation the hover title (and read out by a screen reader)
-const textOf = (t) => (typeof t === 'string' ? t : t?.textContent || '');
+// or info line is one line, its explanation behind an "i" beside the headline (a toggletip: hover, keyboard, a tap;
+// inline on a phone)
 function checkRow(tone, head, text, action = null) {
   const quiet = tone !== 'warn';
-  return h('li', { class: ['ss-check', `ss-check--${tone}`, quiet && 'ss-check--quiet'], title: quiet ? textOf(text) : null },
+  return h('li', { class: ['ss-check', `ss-check--${tone}`, quiet && 'ss-check--quiet'] },
     h('span', { class: 'ss-check-ic' }, icon(tone === 'ok' ? 'check' : tone === 'warn' ? 'warn' : 'info')),
-    h('div', null, h('p', { class: 'ss-check-head' }, head), h('p', { class: ['ss-check-text', quiet && 'sr-only'] }, text), action));
+    h('div', null, h('p', { class: 'ss-check-head' }, head, quiet && text ? tip(text, typeof head === 'string' ? head : 'this check') : null),
+      quiet ? null : h('p', { class: 'ss-check-text' }, text), action));
 }
 
 // a rarely used panel folded to one line (its title and how it stands); it opens by itself when the address points
@@ -74,7 +76,11 @@ function fold(el, { title, ic, summary = null }) {
   const d = h('details', { class: 'ss-fold' },
     h('summary', { class: 'ss-fold-head' }, icon('chev-r', 'ico--sm ss-fold-chev'), h('span', { class: 'panel-title' }, icon(ic), title), sum),
     el);
-  const say = (t) => { const v = t || ''; if (sum.textContent !== v) sum.textContent = v; };
+  const say = (t, tone = null) => {
+    const v = t || '';
+    if (sum.textContent !== v) sum.textContent = v;
+    sum.classList.toggle('is-warn', tone === 'warn');
+  };
   say(summary);
   const hashIn = () => { const id = (globalThis.location?.hash || '').slice(1); return !!id && (el.id === id || !!el.querySelector?.(`[id="${CSS.escape(id)}"]`)); };
   if (hashIn()) d.open = true;
@@ -869,8 +875,13 @@ export async function mount(ctx) {
       fig('Free', num(d?.free_bytes), 'Room left on the disk for new data.'),
       fig('Saved', num(c?.saved_bytes), 'What compaction has freed in all.'),
       fig('Last pass', last, c?.finished_ms != null ? `Finished ${dateTime(c.finished_ms, tz)} (${zone}).` : 'No pass has finished yet.')]);
-    storFold?.say(running ? 'Compacting…' : d ? `${num(d.total_disk_bytes)} on disk · ${num(d.free_bytes)} free` : '');
-    if (running) storFold?.open();
+    // the fold's line says how it stands; a pass under way, a pass that failed or a read that failed opens it (a
+    // warning never waits in a closed fold)
+    const failed = !running && c?.status === 'failed';
+    const unread = !d && !!S.storageErr;
+    storFold?.say(running ? 'Compacting…' : failed ? 'The last compaction failed' : unread ? 'Could not read the space on disk'
+      : d ? `${num(d.total_disk_bytes)} on disk · ${num(d.free_bytes)} free` : '', failed || unread ? 'warn' : null);
+    if (running || failed || unread) storFold?.open();
     const p = compactionProgress(c, { now: ctx.api.now?.() ?? Date.now(), bytes });
     if (storLine.classList.contains('is-running') !== running) storLine.classList.toggle('is-running', running);
     const bad = !running && c?.status === 'failed';
@@ -1012,9 +1023,9 @@ export async function mount(ctx) {
       } });
     fullPanel = panel({ title: 'Full rebuild', icon: 'reset', pad: true, id: 'full-rebuild' },
       full.el, staleLine,
-      Object.assign(setting('Rebuild automatically', 'When a new server version decodes the logs differently.',
-        h('div', { class: 'switch-row switch-row--inline' }, h('span', { class: 'switch' }, autoInput, h('i', { 'aria-hidden': 'true' })), autoState)),
-      { title: 'When a new server version decodes the stored logs differently, the cars whose history was made the old way are rebuilt by themselves, once for that version: 10 minutes after the start, unless you start it now, put it off until tonight or pause it. Off, a notice offers it instead.' }));
+      setting(['Rebuild automatically', tip('When a new server version decodes the stored logs differently, the cars whose history was made the old way are rebuilt by themselves, once for that version: 10 minutes after the start, unless you start it now, put it off until tonight or pause it. Off, a notice offers it instead.', 'Rebuild automatically')],
+        'When a new server version decodes the logs differently.',
+        h('div', { class: 'switch-row switch-row--inline' }, h('span', { class: 'switch' }, autoInput, h('i', { 'aria-hidden': 'true' })), autoState)));
     fullFold = fold(fullPanel, { title: 'Full rebuild', ic: 'reset' });
     foldRebuild(full.status?.());
   }
@@ -1061,12 +1072,13 @@ export async function mount(ctx) {
         h('span', { class: r.key === 'this' ? 'mono' : null, title: r.title || null }, r.text),
         r.badge ? pill(r.badge, { tone: r.tone === 'newer' ? 'warm' : 'live', ic: r.tone === 'newer' ? 'upload' : 'check' }) : null)])),
       h('div', { class: 'ss-upd-check' },
-        h('p', { class: 'ss-upd-on', title: u.on ? 'Once a day the server asks GitHub whether a newer image is published.' : RELEASE_OFF_TEXT }, 'Release check: ', h('b', null, u.on ? 'On' : 'Off'),
-          !u.on ? [' ', admin ? '(the switch above).' : '(an admin can turn it on).'] : null),
+        h('p', { class: 'ss-upd-on' }, 'Release check: ', h('b', null, u.on ? 'On' : 'Off'),
+          !u.on ? [' ', admin ? '(the switch above).' : '(an admin can turn it on).'] : null,
+          tip(u.on ? 'Once a day the server asks GitHub whether a newer image is published.' : RELEASE_OFF_TEXT, 'the release check')),
         admin ? h('button', { class: 'btn btn--sm', type: 'button', disabled: !u.on || busy, title: u.on ? null : 'Turn the release check on first', onclick: updCheckNow },
           icon('reset', 'ico--sm'), busy ? 'Checking…' : 'Check now') : null),
-      h('p', { class: 'note ss-upd-how', title: u.how }, 'How to update: ',
-        u.doc.href ? h('a', { class: 'link', href: u.doc.href, target: '_blank', rel: 'noopener noreferrer external' }, u.doc.text) : mono(u.doc.path), '.'));
+      h('p', { class: 'note ss-upd-how' }, 'How to update: ',
+        u.doc.href ? h('a', { class: 'link', href: u.doc.href, target: '_blank', rel: 'noopener noreferrer external' }, u.doc.text) : mono(u.doc.path), '.', tip(u.how, 'updating')));
     if (S.release?.status === 'checking' && !updChecking) {
       clearTimeout(updTimer);
       updTimer = setTimeout(async () => { S.release = await ctx.api.get('release').catch(() => S.release); if (ctx.alive()) paintUpdates(); }, 4000);
@@ -1095,10 +1107,10 @@ export async function mount(ctx) {
       S.release = await ctx.api.get('release').catch(() => S.release);
       if (ctx.alive()) paintUpdates();
     } });
-  const relRow = setting('Check for new releases', null,
+  const RELEASE_WHY = 'Once a day the server asks GitHub whether a newer Sentry Mate image is published, and tells admins. Only that question goes out: no token, no car, no account. It never downloads or installs anything.';
+  const relRow = setting(['Check for new releases', tip(RELEASE_WHY, 'the release check')], null,
     h('div', { class: 'switch-row switch-row--inline' }, h('span', { class: 'switch' }, relInput, h('i', { 'aria-hidden': 'true' })), relState));
   relRow.id = 'release-check';
-  relRow.title = 'Once a day the server asks GitHub whether a newer Sentry Mate image is published, and tells admins. Only that question goes out: no token, no car, no account. It never downloads or installs anything.';
   relRow.classList.add('ss-row');
   paintUpdates();
   const updatesPanel = panel({ title: 'Server updates', icon: 'upload', pad: true, id: 'updates' }, relRow, updBox);
@@ -1123,7 +1135,19 @@ export async function mount(ctx) {
       // rarely used: one line each until opened
       admin ? h('div', { class: 'ss-folds' }, storFold?.el, fullFold?.el, moveFold?.el) : null));
   // the address pointing into a fold opens it (a link from a notice or the audit log), as does a move under way
-  ctx.on(globalThis, 'hashchange', () => { for (const f of [storFold, fullFold, moveFold]) if (f?.hashIn()) f.open(); });
+  // (opened first, then scrolled to in the next frame, once it has its height; under the bar at the top)
+  const landOn = (el) => {
+    const bar = document.querySelector('.topbar')?.getBoundingClientRect().height || 0;
+    const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+    globalThis.scrollTo(0, Math.max(0, el.getBoundingClientRect().top + globalThis.scrollY - bar - rem));
+  };
+  const toFold = () => {
+    const f = [storFold, fullFold, moveFold].find((x) => x?.hashIn());
+    if (!f) return;
+    f.open();
+    requestAnimationFrame(() => { if (ctx.alive()) landOn(f.el); });
+  };
+  ctx.on(globalThis, 'hashchange', toFold);
   move?.ready.then(() => { if (ctx.alive() && move.el.querySelector('.mlog-line, .mv-steps, .mv-progress')) moveFold.open(); }).catch(() => {});
   if (auditTable) await auditTable.ready;
   if (move) await move.ready;
@@ -1131,4 +1155,5 @@ export async function mount(ctx) {
   if (storReady) await storReady;
   if (!ctx.alive()) return;
   ctx.ready();
+  toFold(); // an address that points into a fold from the start lands on it too
 }

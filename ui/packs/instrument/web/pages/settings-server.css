@@ -12,15 +12,14 @@
 .ss-three { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); align-items: stretch; }
 .ss-three > .panel { min-width: 0; }
 /* a setting whose explanation is its hover title: the label and the switch on one line */
-.ss .setting.ss-row { grid-template-columns: minmax(0, 1fr) auto; align-items: center; cursor: help; }
+.ss .setting.ss-row { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
 
 /* checks: an icon, a headline and the explanation */
 .ss-checks { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: round(0.375rem, var(--e)); }
 .ss-check { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: round(0.125rem, var(--e)) round(0.625rem, var(--e)); align-items: start; padding: round(0.5rem, var(--e)) round(0.75rem, var(--e)); border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--surface-sunken); }
 /* an ok or info line: one line, its explanation on hover */
-.ss-check--quiet { padding: round(0.3125rem, var(--e)) round(0.625rem, var(--e)); align-items: center; cursor: help; }
+.ss-check--quiet { padding: round(0.3125rem, var(--e)) round(0.625rem, var(--e)); align-items: center; }
 .ss-check--quiet .ss-check-ic { width: round(1.375rem, var(--e)); height: round(1.375rem, var(--e)); }
-.ss-check--quiet > div { cursor: auto; }
 .ss-check--warn { border-color: var(--warm-line); background: var(--warm-soft); }
 .ss-check-ic { display: grid; place-items: center; width: round(1.5rem, var(--e)); height: round(1.5rem, var(--e)); border-radius: round(0.5rem, var(--e)); background: var(--glass-2); color: var(--text-3); }
 .ss-check--ok .ss-check-ic { color: var(--live-ink); }
@@ -114,6 +113,7 @@
 .ss-fold-head:hover .panel-title { color: var(--text); }
 .ss-fold-chev { color: var(--text-3); transition: transform 0.15s; }
 .ss-fold[open] > .ss-fold-head .ss-fold-chev { transform: rotate(90deg); }
+.ss-fold-sum.is-warn { color: var(--warm-ink); font-weight: 600; }
 .ss-fold-sum { margin-left: auto; color: var(--text-3); font-size: max(0.8125rem, var(--fs-floor)); overflow-wrap: anywhere; text-align: right; }
 /* the panel inside: no frame of its own, and its title is the fold's */
 .ss-fold > .panel { border: 0; box-shadow: none; background: none; border-top: 1px solid var(--line); border-radius: 0 0 var(--radius) var(--radius); }

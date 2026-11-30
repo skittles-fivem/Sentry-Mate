@@ -327,6 +327,14 @@ ul { margin: 0; padding: 0; list-style: none; }
 
 .sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+/* a toggletip (core/tip.js): a small focusable "i"; its text shows under it when pressed, inline on a phone */
+.tip { display: inline; }
+.tip-btn { display: inline-grid; place-items: center; vertical-align: middle; width: round(1.5rem, var(--e)); height: round(1.5rem, var(--e)); margin: 0 0 0 round(0.125rem, var(--e)); padding: 0; border: 0; border-radius: 50%; background: none; color: var(--text-3); cursor: help; }
+.tip-btn:hover, .tip.is-open .tip-btn { color: var(--live-ink); background: var(--glass-2); }
+.tip-text { display: none; }
+.tip.is-open .tip-text { display: block; margin-top: round(0.25rem, var(--e)); max-width: round(36rem, var(--e)); color: var(--text-2); font-size: max(0.8125rem, var(--fs-floor)); font-weight: 400; letter-spacing: normal; text-transform: none; white-space: normal; text-align: left; }
+:root[data-phone] .tip-btn { display: none; }
+:root[data-phone] .tip-text { display: block; margin-top: round(0.25rem, var(--e)); color: var(--text-2); font-size: max(0.8125rem, var(--fs-floor)); font-weight: 400; letter-spacing: normal; text-transform: none; white-space: normal; text-align: left; }
 .skip { position: absolute; left: round(0.75rem, var(--e)); top: round(-3rem, var(--e)); z-index: 100; padding: round(0.5rem, var(--e)) round(0.875rem, var(--e)); border-radius: round(0.625rem, var(--e)); background: var(--live-solid); color: var(--text-on-live); font-weight: 600; }
 .skip:focus { top: round(0.75rem, var(--e)); }
 

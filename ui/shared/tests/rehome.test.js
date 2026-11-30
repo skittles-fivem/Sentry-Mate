@@ -47,6 +47,9 @@ test('the lots grouped by import, name and the car their odometer fits', () => {
   assert.deepEqual([g[0].rows, g[0].first_ms, g[0].last_ms, g[0].odometer_km], [42, 10 * 864e5, 12 * 864e5 + 36e5, [20100, 20410]]);
   assert.deepEqual([g[1].waiting, g[1].ignored, g[1].odometer_km], [1, 1, [21000, 21004]]);
   assert.deepEqual(R.holdGroups(undefined), []);
+  // rows moved off two cars (no import) are never taken for one stretch
+  const off = [lot('h8', null, 40, 4, [5000, 5010], { from_car: 'c1' }), lot('h9', null, 41, 4, [70000, 70010], { from_car: 'c3' })];
+  assert.deepEqual(R.holdGroups(off).map((x) => x.lots.map((h) => h.hold)), [['h8'], ['h9']]);
 });
 
 test('what giving many lots a car did', () => {
