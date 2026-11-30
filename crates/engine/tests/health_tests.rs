@@ -182,6 +182,8 @@ fn a_test_that_ran_through(k: &Kit) -> (u64, u64) {
             cost: None,
             source: Source::Live,
             inputs: model::Inputs::SMO,
+            charger_phases_max: None,
+            charger_voltage_max_v: None,
             rules_version: timeline::RULES_VERSION,
         }],
     )

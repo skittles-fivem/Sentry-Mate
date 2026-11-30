@@ -320,6 +320,8 @@ async fn a_charge_gets_its_energy_from_the_wall_and_the_efficiency() {
         cost: None,
         source: model::Source::Live,
         inputs: Default::default(),
+        charger_phases_max: None,
+        charger_voltage_max_v: None,
         rules_version: 0,
     };
     w.db.upsert(w.car, &[ch]).unwrap();
@@ -400,6 +402,8 @@ fn home_charge(car: CarId, place: model::PlaceId, start: u64, hours: u64, pack_k
         cost: None,
         source: model::Source::Live,
         inputs: Default::default(),
+        charger_phases_max: None,
+        charger_voltage_max_v: None,
         rules_version: 0,
     }
 }
