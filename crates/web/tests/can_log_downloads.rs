@@ -1,0 +1,180 @@
+#![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+//! A connection's detail view on the server side: a car's CAN logs filtered, added up and downloaded (as uploaded,
+//! as candump text, the sidecar; each download in the audit log, admins only), what one CAN key recorded in a window
+//! (raw frames with the ids the DBC does not know marked, or decoded signals), and the ring of what came in on
+//! another connection (`/integrations/connections/{connection}/feed`), where a car's position is left out for whoever
+//! may not see the car. The car is a made-up one (synth: a made-up VIN, made-up places, a public signing seed).
+
+use engine::Engine;
+use model::CarId;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use web::testkit::{Client, TestServer};
+
+struct EngineCars(db::Db);
+
+impl web::CarDirectory for EngineCars {
+    fn exists(&self, car: CarId) -> bool {
+        self.0.car(car).ok().flatten().is_some()
+    }
+}
+
+async fn put(store: &ingest::Store, judge: &ingest::Judge, name: &str, bytes: &[u8]) {
+    let sha = hex::encode(Sha256::digest(bytes));
+    let r = store.receive(name, bytes.to_vec().into(), 0, bytes.len() as u64, &sha).await.unwrap();
+    assert!(r.complete, "{name}");
+    judge.arrived(name).await.unwrap();
+}
+
+async fn ok(c: &mut Client, path: &str) -> Value {
+    let r = c.get(path).await;
+    assert_eq!(r.status, 200, "{path}: {}", r.text());
+    r.json()
+}
+
+const ALL: &str = "from_ms=0&to_ms=4102444799999";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn can_logs_are_filtered_added_up_and_downloaded_and_feeds_hide_positions() {
+    let sc = synth::Scenario::new(7).days(1).rates(synth::Rates::Light).with_trouble(false);
+    let logs: Vec<synth::LogFile> = sc.logs().collect();
+    assert!(logs.len() > 3);
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+    let v = Arc::new(v);
+    let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+    let store = ingest::Store::with_limits(data.join("can"), v, 0, 200_000, |_| u64::MAX);
+    let engine = Engine::new(db.clone(), store.clone(), engine::Options { workers: 2, ..engine::Options::default() });
+    let judge = ingest::Judge::new(store.clone()).on_judged(engine.listener());
+    engine.start().unwrap();
+    for log in &logs {
+        put(&store, &judge, &log.name, &log.bytes).await;
+        put(&store, &judge, &log.sidecar_name(), &log.sidecar_bytes()).await;
+    }
+    engine.idle().await;
+    let car_id = engine::query::all_cars(&engine).unwrap()[0];
+    let car = format!("c{car_id}");
+    let (e2, d2) = (engine.clone(), db.clone());
+    let s = TestServer::start_with(move |b| b.cars(Arc::new(EngineCars(d2))).service(Arc::new(e2))).await;
+    let mut admin = s.admin().await;
+    let mut watch = s.watch(&mut admin, &[car_id]).await;
+
+    // the list: each row with its size and what its sidecar says; filters by result, key and name
+    let list = ok(&mut admin, &format!("/api/v1/cars/{car}/logs?{ALL}&limit=500")).await;
+    let rows = list["items"].as_array().unwrap().clone();
+    assert_eq!(rows.len(), logs.len());
+    let first = logs.iter().find(|l| l.name == rows[0]["name"]).unwrap();
+    assert_eq!(rows[0]["size_bytes"].as_u64(), Some(first.bytes.len() as u64), "{}", rows[0]);
+    assert!(matches!(rows[0]["format"].as_str(), Some("candump" | "columns")), "{}", rows[0]);
+    assert!(rows[0]["app_version"].is_string() && rows[0]["closed_because"].is_string(), "{}", rows[0]);
+    let key = rows[0]["key"].as_str().unwrap().to_string();
+    let verified = ok(&mut admin, &format!("/api/v1/cars/{car}/logs?{ALL}&limit=500&result=verified")).await;
+    let failed = ok(&mut admin, &format!("/api/v1/cars/{car}/logs?{ALL}&limit=500&result=failed")).await;
+    let n_ok = verified["items"].as_array().unwrap().len();
+    assert_eq!(n_ok + failed["items"].as_array().unwrap().len(), rows.len());
+    let by_key = ok(&mut admin, &format!("/api/v1/cars/{car}/logs?{ALL}&limit=500&key={key}")).await;
+    assert_eq!(by_key["items"].as_array().unwrap().len(), rows.len());
+    let none = ok(&mut admin, &format!("/api/v1/cars/{car}/logs?{ALL}&key=zz9999")).await;
+    assert!(none["items"].as_array().unwrap().is_empty());
+    let one = rows[1]["name"].as_str().unwrap().to_string();
+    let found = ok(&mut admin, &format!("/api/v1/cars/{car}/logs?{ALL}&q={}", &one[one.len() - 14..])).await;
+    assert!(found["items"].as_array().unwrap().iter().any(|r| r["name"] == one.as_str()), "{found}");
+    // a page and the next with the same filters, a cursor of other filters refused
+    let p1 = ok(&mut admin, &format!("/api/v1/cars/{car}/logs?{ALL}&limit=2&result=verified")).await;
+    let next = p1["next"].as_str().unwrap().to_string();
+    let p2 = ok(&mut admin, &format!("/api/v1/cars/{car}/logs?{ALL}&limit=2&result=verified&after={next}")).await;
+    assert_ne!(p1["items"][0]["name"], p2["items"][0]["name"]);
+    let r = admin.get(&format!("/api/v1/cars/{car}/logs?{ALL}&limit=2&result=failed&after={next}")).await;
+    assert_eq!(r.status, 400, "{}", r.text());
+    assert_eq!(admin.get(&format!("/api/v1/cars/{car}/logs?result=nope")).await.status, 400);
+
+    // the totals
+    let t = ok(&mut admin, &format!("/api/v1/cars/{car}/logs/totals?{ALL}")).await;
+    assert_eq!(t["count"].as_u64(), Some(rows.len() as u64), "{t}");
+    assert_eq!(t["verified"].as_u64(), Some(n_ok as u64));
+    let bytes: u64 = logs.iter().map(|l| l.bytes.len() as u64).sum();
+    assert_eq!(t["bytes"].as_u64(), Some(bytes));
+    assert_eq!(t["keys"][0], key.as_str());
+
+    // downloads: the log as uploaded, as candump text, its sidecar; each in the audit log; never for a watch account
+    let path = format!("/api/v1/cars/{car}/logs/files/{}", first.name);
+    let r = admin.get(&path).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.body, first.bytes);
+    assert!(r.header("content-disposition").unwrap().contains(".log.xz"));
+    let r = admin.get(&format!("{path}?as=candump")).await;
+    assert_eq!(r.status, 200);
+    let text = r.text();
+    assert!(text.lines().filter(|l| l.starts_with('(')).count() > 10, "{}", &text[..200.min(text.len())]);
+    let r = admin.get(&format!("{path}?as=sidecar")).await;
+    assert_eq!(r.json()["file"], first.name.as_str());
+    assert_eq!(watch.get(&path).await.status, 403);
+    let r = admin.get(&format!("/api/v1/cars/{car}/logs/files/zz9999_20261108T100000Z_1.log.xz")).await;
+    assert_eq!((r.status, r.code().as_deref()), (404, Some("no_such_log")));
+    let audit = ok(&mut admin, "/api/v1/audit?limit=50&group=cars").await;
+    let downloaded = audit["items"].as_array().unwrap().iter().filter(|e| e["action"] == "can-log-downloaded").count();
+    assert_eq!(downloaded, 3, "{audit}");
+
+    // a window: every frame between two times, unknown ids marked; or the signals as CSV
+    let (a, b) = (first.start_ms, first.start_ms + 120_000);
+    let w = format!("/api/v1/cars/{car}/logs/window?key={key}&from_ms={a}&to_ms={b}");
+    let r = admin.get(&w).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let text = r.text();
+    assert!(text.starts_with("# Sentry Mate"), "{}", &text[..100.min(text.len())]);
+    let frames: Vec<&str> = text.lines().filter(|l| l.starts_with('(')).collect();
+    assert!(!frames.is_empty());
+    for f in &frames {
+        let t: f64 = f[1..f.find(')').unwrap()].parse().unwrap();
+        assert!(t * 1000.0 >= a as f64 - 1.0 && t * 1000.0 < b as f64 + 1.0, "{f}");
+    }
+    let r = admin.get(&format!("{w}&as=signals")).await;
+    assert_eq!(r.status, 200);
+    assert!(r.text().starts_with("timestamp_utc,t_ms,signal,message,value,unit,value_name\n"));
+    assert!(r.text().lines().count() > 2);
+    let r =
+        admin.get(&format!("/api/v1/cars/{car}/logs/window?key={key}&from_ms={a}&to_ms={}", a + 7 * 3_600_000)).await;
+    assert_eq!(r.status, 422, "{}", r.text());
+    let r = admin.get(&format!("/api/v1/cars/{car}/logs/window?key=zz9999&from_ms={a}&to_ms={b}")).await;
+    assert_eq!(r.status, 400, "{}", r.text());
+    assert_eq!(watch.get(&w).await.status, 403);
+
+    // a connection's ring: newest first, filtered, a position only for an admin who sees the car
+    let conn = "tesla:tq_test";
+    model::feed::push(conn, model::feed::Entry::new(1_000, "vehicle_list").status(Some(200)));
+    model::feed::push(
+        conn,
+        model::feed::Entry::new(2_000, "vehicle_data").car(Some(car_id)).field("soc", 55.0).private_field("lat", 45.5),
+    );
+    model::feed::push(conn, model::feed::Entry::new(3_000, "vehicle_data").car(None).private_field("lat", 45.5));
+    model::feed::push(
+        conn,
+        model::feed::Entry::new(4_000, "vehicle_data").ok(false).status(Some(429)).code("rate_limited"),
+    );
+    let f = ok(&mut admin, &format!("/api/v1/integrations/connections/{conn}/feed")).await;
+    let items = f["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0]["status"], 429);
+    assert_eq!(f["totals"]["rate_limited"], 1);
+    assert_eq!(items[2]["fields"]["lat"], 45.5);
+    assert_eq!(items[2]["car"], car.as_str());
+    assert!(items[1]["fields"].get("lat").is_none() && items[1]["location_hidden"] == true, "{}", items[1]);
+    let errs = ok(&mut admin, &format!("/api/v1/integrations/connections/{conn}/feed?errors=true")).await;
+    assert_eq!(errs["items"].as_array().unwrap().len(), 1);
+    let since = items[1]["seq"].as_u64().unwrap();
+    let newer = ok(&mut admin, &format!("/api/v1/integrations/connections/{conn}/feed?since={since}")).await;
+    assert_eq!(newer["items"].as_array().unwrap().len(), 1);
+    let paged = ok(&mut admin, &format!("/api/v1/integrations/connections/{conn}/feed?limit=2")).await;
+    let back = paged["next"].as_u64().unwrap();
+    let older = ok(&mut admin, &format!("/api/v1/integrations/connections/{conn}/feed?limit=2&before={back}")).await;
+    assert_eq!(older["items"].as_array().unwrap().len(), 2);
+    assert_eq!(older["items"][1]["kind"], "vehicle_list");
+    assert_eq!(watch.get(&format!("/api/v1/integrations/connections/{conn}/feed")).await.status, 403);
+    let r = admin.get(&format!("/api/v1/integrations/connections/{car}/feed")).await;
+    assert_eq!(r.status, 404);
+    let r = admin.get(&format!("/api/v1/integrations/connections/smo:{car}/feed")).await;
+    assert_eq!((r.status, r.code().as_deref()), (404, Some("no_feed")));
+}

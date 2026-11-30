@@ -679,7 +679,22 @@ async fn maps_config(State(app): State<AppState>, _v: Viewer) -> ApiResult<Json<
 
 /// One offline tile out of the map file in use: `204` when the file has none there (the sea, outside its area),
 /// `404 no_offline_map` while tiles are online or no map file is there.
-async fn map_tile(
+async fn map_tile(state: State<AppState>, v: Viewer, path: Path<HashMap<String, String>>) -> ApiResult<Response> {
+    let now = state.0.now();
+    let z = path.0.get("z").cloned();
+    let res = map_tile_inner(state, v, path).await;
+    // the connections' ring of what was served (`model::feed`, the overview's `tiles`): the zoom and the answer,
+    // never x and y (they say where someone looked)
+    let entry = model::feed::Entry::new(now, "tile").field("z", z.and_then(|z| z.parse::<u32>().ok()));
+    let entry = match &res {
+        Ok(r) => entry.status(Some(r.status().as_u16())),
+        Err(e) => entry.ok(e.status < 500).status(Some(e.status)).code(e.code.to_string()),
+    };
+    model::feed::push("tiles", entry);
+    res
+}
+
+async fn map_tile_inner(
     State(app): State<AppState>,
     _v: Viewer,
     Path(p): Path<HashMap<String, String>>,

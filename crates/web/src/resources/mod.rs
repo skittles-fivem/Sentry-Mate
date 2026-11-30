@@ -10,6 +10,7 @@ pub mod certificate;
 pub mod charges;
 pub mod drives;
 pub mod efficiency;
+pub mod feeds;
 pub mod fleet;
 pub mod full_rebuild;
 pub mod imports;
@@ -68,4 +69,5 @@ pub fn routes() -> Router<AppState> {
         .merge(wall_connector_report::routes())
         .merge(release::routes())
         .merge(overview::routes())
+        .merge(feeds::routes())
 }

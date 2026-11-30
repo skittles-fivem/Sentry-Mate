@@ -836,6 +836,74 @@ pub struct LogRow {
     pub data_from_ms: Option<u64>,
     pub data_to_ms: Option<u64>,
     pub decoded_ms: Option<u64>,
+    /// The log's length in bytes as uploaded (its `.log.xz`), when known.
+    pub size_bytes: Option<u64>,
+    /// From its sidecar (in [`logs_where`] only, else `None`): `candump` or `columns`, why the bridge closed it
+    /// (`quiet`, `rotate`, ...) and the version of the app that wrote it.
+    pub format: Option<String>,
+    pub closed_because: Option<String>,
+    pub app_version: Option<String>,
+}
+
+/// Which logs of a car a list keeps: one CAN key, one check result, text in the name or key (any case).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogFilter {
+    pub key: Option<String>,
+    /// `verified`, `unsigned`, `failed`, `could_not_sign` or `waiting`.
+    pub result: Option<String>,
+    pub q: Option<String>,
+}
+
+impl LogFilter {
+    fn sig(&self) -> String {
+        format!("{:?}|{:?}|{:?}", self.key, self.result, self.q.as_deref().map(str::to_lowercase))
+    }
+
+    fn keys<'a>(&self, all: &'a [String]) -> Vec<&'a String> {
+        all.iter().filter(|k| self.key.as_ref().is_none_or(|x| x == *k)).collect()
+    }
+
+    fn keeps(&self, name: &str, key: &str, rec: &ingest::judge::Record) -> bool {
+        self.result.as_deref().is_none_or(|r| r == result_word(&rec.status))
+            && self
+                .q
+                .as_deref()
+                .map(|q| q.trim().to_lowercase())
+                .filter(|q| !q.is_empty())
+                .is_none_or(|q| name.to_lowercase().contains(&q) || key.to_lowercase().contains(&q))
+    }
+}
+
+fn result_word(s: &ingest::judge::Status) -> &'static str {
+    match s {
+        ingest::judge::Status::Verified => "verified",
+        ingest::judge::Status::Failed => "failed",
+        ingest::judge::Status::CouldNotSign => "could_not_sign",
+        ingest::judge::Status::Unsigned => "unsigned",
+        ingest::judge::Status::Waiting => "waiting",
+    }
+}
+
+/// What a log's sidecar says of it: its format, why it was closed, the app's version (each `None` when the sidecar
+/// is not here or does not say).
+fn sidecar_facts(
+    e: &Engine,
+    rt: &tokio::runtime::Handle,
+    name: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let Ok(Some(b)) = rt.block_on(e.store().read(&format!("{name}.json"))) else { return (None, None, None) };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b) else { return (None, None, None) };
+    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(|s| s.chars().take(80).collect::<String>());
+    let format = text("format").map(|f| {
+        if f.contains("candump") {
+            "candump".to_string()
+        } else if f.contains("columns") {
+            "columns".to_string()
+        } else {
+            f
+        }
+    });
+    (format, text("closed_because"), text("app_version"))
 }
 
 /// Makes the rows of one car's logs, reading each day's record once for the logs of that day in a row.
@@ -868,13 +936,7 @@ impl RowMaker<'_> {
             }
             None => ("not_yet", None, None, Vec::new(), None, None),
         };
-        let result = match rec.status {
-            ingest::judge::Status::Verified => "verified",
-            ingest::judge::Status::Failed => "failed",
-            ingest::judge::Status::CouldNotSign => "could_not_sign",
-            ingest::judge::Status::Unsigned => "unsigned",
-            ingest::judge::Status::Waiting => "waiting",
-        };
+        let result = result_word(&rec.status);
         let before_first_signed = first_signed.is_some_and(|f| i64::try_from(start).is_ok_and(|s| s < f));
         Ok(LogRow {
             used: rec.usable(),
@@ -894,6 +956,10 @@ impl RowMaker<'_> {
             buses,
             data_from_ms: from,
             data_to_ms: to,
+            size_bytes: rec.length,
+            format: None,
+            closed_because: None,
+            app_version: None,
         })
     }
 }
@@ -970,18 +1036,31 @@ pub fn unsigned_logs(e: &Engine, car: CarId) -> QResult<Scoped<UnsignedLogs>> {
 /// records are read in order up to the cursor (or the period's end) keeping only a page and one more, and only the
 /// page's day records are read: a page holds `limit + 1` rows whatever the history's length.
 pub fn logs(e: &Engine, car: CarId, period: &Period, paging: &Paging) -> QResult<Scoped<List<LogRow>>> {
+    logs_where(e, car, period, &LogFilter::default(), paging)
+}
+
+/// [`logs`] that the filter keeps; each row on the page also says what its sidecar says ([`sidecar_facts`]).
+pub fn logs_where(
+    e: &Engine,
+    car: CarId,
+    period: &Period,
+    filter: &LogFilter,
+    paging: &Paging,
+) -> QResult<Scoped<List<LogRow>>> {
     let c = car_of(e, car)?;
     let rt = e.handle()?;
     let (a, b) = period.bounds()?;
     let limit = paging.limit()?;
-    let sig = format!("logs|{car}|{}", period.sig());
+    let sig = format!("logs|{car}|{}|{}", period.sig(), filter.sig());
     let after = super::read_after(paging, &sig)?;
     let mut found: Vec<(u64, String, String, ingest::judge::Record)> = Vec::new();
-    for key in &c.vehicle_keys {
+    for key in filter.keys(&c.vehicle_keys) {
         let (cur, cur_start) = (after.clone(), after.as_ref().map(|x| x.0));
-        let keep = move |name: &str, _: &ingest::judge::Record| {
+        let (f, k) = (filter.clone(), key.clone());
+        let keep = move |name: &str, rec: &ingest::judge::Record| {
             let Some(s) = records::name_start_ms(name) else { return false };
-            s >= a
+            f.keeps(name, &k, rec)
+                && s >= a
                 && s < b
                 && cur.as_ref().is_none_or(|at| {
                     super::cmp_key(&(s as f64, name.to_string()), at, true) == std::cmp::Ordering::Greater
@@ -1015,9 +1094,61 @@ pub fn logs(e: &Engine, car: CarId, period: &Period, paging: &Paging) -> QResult
     let mut items = Vec::with_capacity(found.len());
     for (start, name, key, rec) in found {
         let first = firsts.get(&key).copied().flatten();
-        items.push(rows.row(start, name, key, &rec, first)?);
+        let mut row = rows.row(start, name, key, &rec, first)?;
+        (row.format, row.closed_because, row.app_version) = sidecar_facts(e, &rt, &row.name);
+        items.push(row);
     }
     Ok(scoped(&c, List { items, next, total: None }))
+}
+
+/// A car's logs added up, as [`logs_where`] keeps them (the whole period, not a page).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct LogTotals {
+    pub count: u64,
+    /// Their bytes as uploaded (the logs whose length is known).
+    pub bytes: u64,
+    pub verified: u64,
+    pub failed: u64,
+    pub unsigned: u64,
+    pub could_not_sign: u64,
+    pub waiting: u64,
+    /// Used in the car's history.
+    pub used: u64,
+    pub first_ms: Option<u64>,
+    pub last_ms: Option<u64>,
+    /// The car's CAN keys (every one, whatever the filter).
+    pub keys: Vec<String>,
+}
+
+pub fn log_totals(e: &Engine, car: CarId, period: &Period, filter: &LogFilter) -> QResult<Scoped<LogTotals>> {
+    let c = car_of(e, car)?;
+    let rt = e.handle()?;
+    let (a, b) = period.bounds()?;
+    let mut t = LogTotals { keys: c.vehicle_keys.clone(), ..LogTotals::default() };
+    for key in filter.keys(&c.vehicle_keys) {
+        let book = rt.block_on(e.judge().book(key));
+        for (name, rec) in &book.logs {
+            let Some(s) = records::name_start_ms(name) else { continue };
+            if s < a || s >= b || !filter.keeps(name, key, rec) {
+                continue;
+            }
+            t.count += 1;
+            t.bytes += rec.length.unwrap_or(0);
+            match rec.status {
+                ingest::judge::Status::Verified => t.verified += 1,
+                ingest::judge::Status::Failed => t.failed += 1,
+                ingest::judge::Status::CouldNotSign => t.could_not_sign += 1,
+                ingest::judge::Status::Unsigned => t.unsigned += 1,
+                ingest::judge::Status::Waiting => t.waiting += 1,
+            }
+            if rec.usable() {
+                t.used += 1;
+            }
+            t.first_ms = Some(t.first_ms.map_or(s, |x| x.min(s)));
+            t.last_ms = Some(t.last_ms.map_or(s, |x| x.max(s)));
+        }
+    }
+    Ok(scoped(&c, t))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

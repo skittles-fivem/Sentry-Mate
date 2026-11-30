@@ -1,5 +1,6 @@
 //! The live figures of the open pages (docs/ui-api.md, "Events"): jobs' progress, each car's health, the
-//! connections overview and the storage figures, sent on the live stream ([`crate::events`]) as they change.
+//! connections overview, the storage figures and the newest item of each connection's ring of what came in
+//! (`feed`), sent on the live stream ([`crate::events`]) as they change.
 //!
 //! One task looks at them while at least one stream is open ([`spawn`]): each topic is worked out with the same code
 //! as its status endpoint, compared with what was sent last (leaving out the time it was read), and sent only when
@@ -24,6 +25,7 @@ pub const JOB_GAP_MS: u64 = 500;
 pub const HEALTH_GAP_MS: u64 = 1000;
 pub const CONNECTIONS_GAP_MS: u64 = 1000;
 pub const STORAGE_GAP_MS: u64 = 2000;
+pub const FEED_GAP_MS: u64 = 1000;
 /// A topic's work may take at most 1 / this of the time between two looks at it.
 const SHARE: u64 = 20;
 
@@ -36,6 +38,8 @@ pub enum Topic {
     Health(CarId),
     Connections,
     Storage,
+    /// The newest item of each connection's ring of what came in ([`model::feed`]).
+    Feed,
 }
 
 impl Topic {
@@ -46,6 +50,7 @@ impl Topic {
             Topic::Health(_) => HEALTH_GAP_MS,
             Topic::Connections => CONNECTIONS_GAP_MS,
             Topic::Storage => STORAGE_GAP_MS,
+            Topic::Feed => FEED_GAP_MS,
         }
     }
 }
@@ -94,6 +99,7 @@ struct Due {
     health: u64,
     connections: u64,
     storage: u64,
+    feed: u64,
 }
 
 /// The task's state between its rounds.
@@ -148,6 +154,13 @@ impl Watcher {
             let v = crate::resources::overview::build(app);
             out.push((Topic::Connections, ("connections", None, true, v)));
             self.due.connections = next(t0, self.clock(), CONNECTIONS_GAP_MS);
+        }
+        if self.clock() >= self.due.feed {
+            let t0 = self.clock();
+            let seqs: serde_json::Map<String, Value> =
+                model::feed::seqs().into_iter().map(|(k, v)| (k, Value::from(v))).collect();
+            out.push((Topic::Feed, ("feed", None, true, json!({ "seqs": seqs }))));
+            self.due.feed = next(t0, self.clock(), FEED_GAP_MS);
         }
         if self.clock() >= self.due.storage {
             let t0 = self.clock();
