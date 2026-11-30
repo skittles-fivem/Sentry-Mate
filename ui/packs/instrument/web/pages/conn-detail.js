@@ -176,6 +176,13 @@ const COLUMNS = {
     { key: 'z', label: 'Zoom', num: true, render: (i) => cell(i.fields.z != null ? String(i.fields.z) : DASH), csv: (i) => i.fields.z },
     resultCol,
   ],
+  // a Wall Connector's reads of its own local API: vitals, lifetime, version, Wi-Fi status
+  wall_connector: [
+    timeCol,
+    { key: 'kind', label: 'Read', render: (i) => cell(kindWord(i.kind), i.fields.took_ms != null ? `${n0(i.fields.took_ms)} ms` : null), csv: (i) => i.kind },
+    { key: 'fields', label: 'Values', cls: 'cd-wide', render: (i) => cell(Object.entries(i.fields || {}).filter(([k]) => k !== 'took_ms').map(([k, v]) => `${words(k)}: ${v}`).join(' · ') || DASH), csv: (i) => JSON.stringify(i.fields || {}) },
+    resultCol,
+  ],
   // any other connection with a ring (a new input): its kind and its values in one line
   other: [
     timeCol,
@@ -189,10 +196,10 @@ const COLUMNS = {
     resultCol,
   ],
 };
-const UNIT = { teslafi: ['poll', 'polls'], tesla: ['request', 'requests'], teslamate_mqtt: ['message', 'messages'], mqtt: ['message', 'messages'], tiles: ['tile', 'tiles'], geocoding: ['lookup', 'lookups'] };
+const UNIT = { teslafi: ['poll', 'polls'], tesla: ['request', 'requests'], teslamate_mqtt: ['message', 'messages'], mqtt: ['message', 'messages'], tiles: ['tile', 'tiles'], geocoding: ['lookup', 'lookups'], wall_connector: ['read', 'reads'] };
 const unitOf = (kind, n) => (UNIT[kind] || ['item', 'items'])[n === 1 ? 0 : 1];
 const SEARCH = {
-  teslafi: 'State, data_id, code', tesla: 'Request, state, code', teslamate_mqtt: 'Topic or value', mqtt: 'Topic', tiles: 'Status or zoom', geocoding: 'Status or code',
+  teslafi: 'State, data_id, code', tesla: 'Request, state, code', teslamate_mqtt: 'Topic or value', mqtt: 'Topic', tiles: 'Status or zoom', geocoding: 'Status or code', wall_connector: 'Read, value or code',
 };
 
 function feedView(ctx, id, kind, signal) {

@@ -238,6 +238,44 @@ pub async fn fetch(http: &Http, host: &str, read: Read) -> Result<hyper::body::B
     }
 }
 
+/// The connector's id in [`model::feed`] (the connections overview's).
+pub fn feed_id(id: &str) -> String {
+    format!("wall_connector:{id}")
+}
+
+/// Values of one read the connection's feed shows, at most.
+const FEED_VALUES: usize = 12;
+
+/// A read as the connection's feed ([`model::feed`]) keeps it: its kind, how it went and how long it took, and a few
+/// of its numbers and yes/no values (never a text: no serial number, network name or address).
+fn feed_entry<T>(
+    t0: u64,
+    read: Read,
+    r: &Result<T, ReadError>,
+    took_ms: u64,
+    vals: Option<&Value>,
+) -> model::feed::Entry {
+    let mut e = model::feed::Entry::new(t0, read.word()).ok(r.is_ok()).field("took_ms", took_ms);
+    match r {
+        Ok(_) => e = e.status(Some(200)),
+        Err(err) => {
+            e = e.code(err.code()).message(err.message());
+            if let ReadError::Status(s) = err {
+                e = e.status(Some(*s));
+            }
+        }
+    }
+    if let Some(Value::Object(m)) = vals {
+        let kept = m.iter().filter(|(k, v)| {
+            (v.is_number() || v.is_boolean()) && !k.to_ascii_lowercase().contains("serial") && !k.contains("mac")
+        });
+        for (k, v) in kept.take(FEED_VALUES) {
+            e = e.field(k, v.clone());
+        }
+    }
+    e
+}
+
 /// The values of a read for the ring, the serial number left out.
 fn values<T: Serialize>(t: &T) -> Option<Value> {
     let mut v = serde_json::to_value(t).ok()?;
@@ -285,13 +323,15 @@ impl Poller {
                 st.errors += 1;
             }
         }
+        let vals = r.as_ref().ok().and_then(values);
+        model::feed::push(&feed_id(&self.id), feed_entry(t0, read, &r, took_ms, vals.as_ref()));
         self.ring(Reading {
             t_ms: t0,
             read,
             ok: r.is_ok(),
             error: r.as_ref().err().map(|e| e.code().to_string()),
             took_ms,
-            values: r.as_ref().ok().and_then(values),
+            values: vals,
         });
         r
     }
@@ -462,6 +502,31 @@ mod tests {
         assert_eq!(p.after_error(2), Duration::from_secs(20));
         assert_eq!(p.after_error(4), Duration::from_secs(80));
         assert_eq!(p.after_error(30), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn the_feed_keeps_numbers_and_yes_or_no_never_a_text() {
+        let vals = serde_json::json!({ "grid_v": 241.2, "vehicle_connected": true, "ssid": "home-net",
+                                       "serial_number": "X", "raw": { "a": 1 }, "firmware_version": "23.1" });
+        let r: Result<(), ReadError> = Ok(());
+        let e = feed_entry(5, Read::Vitals, &r, 40, Some(&vals));
+        model::feed::push("test:wc", e);
+        let p = model::feed::page("test:wc", &model::feed::Query { limit: 5, ..Default::default() }, 10);
+        let f = &p.items[0].fields;
+        assert_eq!(
+            (f["grid_v"].as_f64(), f["vehicle_connected"].as_bool(), f["took_ms"].as_u64()),
+            (Some(241.2), Some(true), Some(40))
+        );
+        assert!(f.get("ssid").is_none() && f.get("serial_number").is_none() && f.get("raw").is_none());
+        assert_eq!((p.items[0].kind.as_str(), p.items[0].status), ("vitals", Some(200)));
+        let bad: Result<(), ReadError> = Err(ReadError::Status(503));
+        model::feed::push("test:wc", feed_entry(6, Read::Lifetime, &bad, 7, None));
+        let p = model::feed::page("test:wc", &model::feed::Query { limit: 5, ..Default::default() }, 10);
+        assert_eq!(
+            (p.items[0].ok, p.items[0].status, p.items[0].code.as_deref()),
+            (false, Some(503), Some("http_status"))
+        );
+        model::feed::forget("test:wc");
     }
 
     #[test]

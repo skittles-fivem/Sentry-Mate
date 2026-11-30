@@ -353,7 +353,11 @@ async fn stale_versions_taken_hosts_and_removal() {
         .change(&c.id, c.version, wallconnector::Change { name: Some("Carport".into()), ..Default::default() })
         .unwrap();
     assert_eq!(a.name, "Carport");
+    // removed: its feed of what came in goes with it (a new connector may take the same id)
+    let fid = wallconnector::poller::feed_id(&c.id);
+    model::feed::push(&fid, model::feed::Entry::new(1, "vitals"));
     s.remove(&c.id, a.version).unwrap();
+    assert!(!model::feed::seqs().iter().any(|(k, _)| *k == fid));
     assert!(s.list().is_empty());
     assert!(matches!(s.sessions(&c.id), Err(wallconnector::ServiceError::NotFound)));
     // the export copy has no serial number

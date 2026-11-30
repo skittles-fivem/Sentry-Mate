@@ -103,7 +103,8 @@ const ROUTES = {
   // the Overview, then each kind of connection's own view (what came in on it)
   'settings-integrations': ['/settings/integrations', '/settings/integrations?conn=smo:{car}', '/settings/integrations?conn=tesla:ta1',
     '/settings/integrations?conn=teslafi:fa1', '/settings/integrations?conn=teslamate_mqtt', '/settings/integrations?conn=mqtt',
-    '/settings/integrations?conn=tiles', '/settings/integrations?conn=geocoding'],
+    '/settings/integrations?conn=tiles', '/settings/integrations?conn=geocoding',
+    '/settings/integrations?conn=wall_connector:wc1'],
   'settings-server': ['/settings/server'],
   import: ['/settings/import'],
   health: ['/cars/{car}/health', '/system'],
