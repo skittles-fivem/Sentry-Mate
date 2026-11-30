@@ -260,12 +260,33 @@ pub struct DriveEnds {
     pub own_gps: bool,
 }
 
+/// How far (degrees) an island's latitude may be from its anchors', and its longitude offset from a wrong layout's
+/// step ([`far_islands`]): the distance the car drove between the anchor and the island's own first or last fix.
+pub const ISLAND_SLACK_DEG: f64 = 0.75;
+
+/// The longitude offsets (degrees) a wrong GPS layout gives: one bit of the field read in the wrong place, 2^n steps of
+/// 1e-6 degrees (4.19° to 134.2°: smaller ones are no 300 km jump at most latitudes, larger ones leave the globe).
+fn layout_steps() -> impl Iterator<Item = f64> {
+    (22..=27).map(|n| f64::from(1u32 << n) * 1e-6)
+}
+
+/// Whether going from `a` to `b` (latitude, longitude) is the jump a wrong GPS layout makes: the same latitude, the
+/// longitude off by a [`layout_steps`] (either way, across the date line too), each within [`ISLAND_SLACK_DEG`].
+fn layout_jump(a: (f64, f64), b: (f64, f64)) -> bool {
+    let dlon = (b.1 - a.1).abs();
+    let dlon = dlon.min(360.0 - dlon);
+    (b.0 - a.0).abs() <= ISLAND_SLACK_DEG && layout_steps().any(|step| (dlon - step).abs() <= ISLAND_SLACK_DEG)
+}
+
 /// The drives (in time order) whose positions are a far island: a run of drives that agree with each other, reached
 /// by a jump of [`ISLAND_JUMP_KM`] or more from the drive before and left by another such jump to a drive that starts
-/// within [`ISLAND_BACK_KM`] of where the drive before ended, every one of them from the Screenmate's own GPS. That is
-/// a stretch of fixes decoded with the wrong layout (a longitude a whole bit off is some 1,400 km away at 40°), which
-/// the speed check of [`drop_bad_fixes`] keeps: inside it every step is possible. A real trip that far has the drives
-/// there and back (or an API's positions). Drives without a fix are passed over (they neither start nor end one).
+/// within [`ISLAND_BACK_KM`] of where the drive before ended, every one of them from the Screenmate's own GPS, and both
+/// jumps the one a wrong GPS layout makes ([`layout_jump`]: the same latitude, the longitude a whole bit of the field
+/// off: some 1,400 km at 40° for 2^24 steps). That is a stretch of fixes decoded with the wrong layout, which the speed
+/// check of [`drop_bad_fixes`] keeps: inside it every step is possible. A real trip that far has the drives there and
+/// back, or a jump of another size (a ferry, a car train, a trip whose drives were not logged), and is kept. The runs
+/// are looked at in time order, and a run whose drive before is itself an island is no island (with the car home
+/// between two bad stretches, home is not the island). Drives without a fix are passed over.
 pub fn far_islands(d: &[DriveEnds]) -> Vec<bool> {
     let mut out = vec![false; d.len()];
     let pos: Vec<usize> = (0..d.len()).filter(|&i| d[i].start.is_some() && d[i].end.is_some()).collect();
@@ -276,9 +297,14 @@ pub fn far_islands(d: &[DriveEnds]) -> Vec<bool> {
         .collect();
     for w in jumps.windows(2) {
         let (a, b) = (w[0], w[1]);
+        if out[pos[a]] {
+            continue;
+        }
         let island = &pos[a + 1..=b];
-        let back = haversine_km(ends(pos[a]).1, ends(pos[b + 1]).0) <= ISLAND_BACK_KM;
-        if back && island.iter().all(|&i| d[i].own_gps) {
+        let (before, after) = (ends(pos[a]).1, ends(pos[b + 1]).0);
+        let (first, last) = (ends(pos[a + 1]).0, ends(pos[b]).1);
+        let back = haversine_km(before, after) <= ISLAND_BACK_KM;
+        if back && layout_jump(before, first) && layout_jump(last, after) && island.iter().all(|&i| d[i].own_gps) {
             for &i in island {
                 out[i] = true;
             }
@@ -519,6 +545,31 @@ mod tests {
             drive((40.0, -25.0), home, true),
         ];
         assert!(far_islands(&trip).iter().all(|x| !x));
+    }
+
+    #[test]
+    fn home_between_two_bad_stretches_is_no_island_and_real_far_trips_are_kept() {
+        let home = (40.0, -20.0);
+        let off = |p: (f64, f64)| (p.0, p.1 - 16.777_216);
+        let near = |p: (f64, f64), k: f64| (p.0 + 0.01 * k, p.1 + 0.01 * k);
+        let drive = |a: (f64, f64), b: (f64, f64)| DriveEnds { start: Some(a), end: Some(b), own_gps: true };
+        // home, a bad stretch, home, a bad stretch, home: the wrong layout puts home at the same far spot each time
+        let d = vec![
+            drive(home, near(home, 1.0)),
+            drive(off(near(home, 1.0)), off(home)),
+            drive(home, near(home, 1.0)),
+            drive(off(near(home, 1.0)), off(home)),
+            drive(home, near(home, 1.0)),
+        ];
+        assert_eq!(far_islands(&d), vec![false, true, false, true, false]);
+        // a real trip 10° west whose drives there and back were not logged (no wrong layout's step): kept
+        let far = (40.0, -30.0);
+        let lost = vec![drive(home, near(home, 1.0)), drive(far, near(far, 1.0)), drive(near(home, 1.0), home)];
+        assert!(far_islands(&lost).iter().all(|x| !x));
+        // a ferry or car-train holiday: another latitude, kept even a whole bit west
+        let ferry = (43.5, -20.0 - 16.777_216);
+        let hol = vec![drive(home, near(home, 1.0)), drive(ferry, near(ferry, 1.0)), drive(near(home, 1.0), home)];
+        assert!(far_islands(&hol).iter().all(|x| !x));
     }
 
     #[test]
