@@ -159,6 +159,10 @@ pub struct Agg {
     /// with the energy of the one before): the charge added only what came on top of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added_base: Option<f64>,
+    /// The counter was read before the charge began (by an earlier poll of the run, or carried on from before it):
+    /// a first reading below that one is the counter set back to 0 for this charge, not an earlier charge's energy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub added_read_before: bool,
     #[serde(default)]
     pub charge_kind: Option<ChargeKind>,
     /// The most AC phases and the highest charger voltage its charging polls gave: what tells the kind when
@@ -219,6 +223,7 @@ impl Agg {
             cpower_max: p.charger_power_kw.filter(|_| p.charging),
             added_max: p.energy_added_kwh.filter(|_| kind == Kind::Charge),
             added_base: None,
+            added_read_before: false,
             charge_kind: if kind == Kind::Charge { p.kind } else { None },
             phases_max: p
                 .phases
@@ -376,37 +381,42 @@ impl Agg {
     /// The energy a charge added: the highest `charge_energy_added` of its polls, less what the counter had before it
     /// began ([`Agg::added_base`]).
     ///
-    /// With no earlier reading to base it on (the first poll of an import, or after polls with no counter), a counter
-    /// that already held [`STALE_COUNTER_KWH`] or more at the charge's first poll and then hardly moved
+    /// With no earlier reading at all (the first poll of an import, or after polls with no counter), a counter that
+    /// already held [`STALE_COUNTER_KWH`] or more at the charge's first poll and then hardly moved
     /// ([`FLICKER_KWH`]) holds an earlier charge's energy: a "Charging" flicker at the limit, which added only the
     /// little it moved, not the whole earlier charge again.
     fn added(&self) -> Option<f64> {
         let max = self.added_max?;
         Some(match (self.added_base, self.first.added) {
             (Some(b), _) if b <= max => max - b,
-            (None, Some(f)) if f >= STALE_COUNTER_KWH && f <= max && max - f <= FLICKER_KWH => max - f,
+            // (a reading below the one before is the counter set back to 0: all of it is this charge's)
+            (None, Some(f))
+                if !self.added_read_before && f >= STALE_COUNTER_KWH && f <= max && max - f <= FLICKER_KWH =>
+            {
+                max - f
+            }
             _ => max,
         })
     }
 
-    /// The charger: as the polls said, else told from their phases, voltage and power ([`model::charge_kind`]).
-    fn kind(&self) -> Option<ChargeKind> {
-        self.charge_kind.or_else(|| {
-            let hints = model::charge_kind::KindHints {
-                phases: self.phases_max,
-                charger_voltage_v: self.volts_max,
-                power_kw: self.cpower_max,
-                place: None,
-                charging_ms: Some(self.end_ms.saturating_sub(self.start_ms)),
-            };
-            model::charge_kind::infer_charge_kind(&hints).map(|(k, _)| k)
-        })
+    /// Whether the charge most likely was on a DC charger, told from its polls' phases, voltage and power
+    /// ([`model::charge_kind`]) when no poll said: only to leave out a grid energy a DC charge has none of. The kind
+    /// itself is stored only as the polls said it (an inferred one is told again when read, and said to be).
+    fn likely_dc(&self) -> bool {
+        let hints = model::charge_kind::KindHints {
+            phases: self.phases_max,
+            charger_voltage_v: self.volts_max,
+            power_kw: self.cpower_max,
+            place: None,
+            charging_ms: Some(self.end_ms.saturating_sub(self.start_ms)),
+        };
+        let kind = self.charge_kind.or_else(|| model::charge_kind::infer_charge_kind(&hints).map(|(k, _)| k));
+        kind == Some(ChargeKind::Dc)
     }
 
     pub fn charge(&self) -> Charge {
         let r3 = |x: f64| (x * 1000.0).round() / 1000.0;
-        let kind = self.kind();
-        let used = (kind != Some(ChargeKind::Dc) && self.energy_seen && self.energy > 0.0).then(|| r3(self.energy));
+        let used = (!self.likely_dc() && self.energy_seen && self.energy > 0.0).then(|| r3(self.energy));
         Charge {
             id: 0,
             car: 0,
@@ -415,7 +425,7 @@ impl Agg {
             position: self.first_pos.as_ref().and_then(Snap::position),
             place: None,
             address: None,
-            kind,
+            kind: self.charge_kind,
             energy_added_kwh: self.added().map(r3),
             energy_used_kwh: used,
             energy_spans: None,
@@ -607,6 +617,7 @@ impl Run {
                         .zip(p.energy_added_kwh)
                         .filter(|(before, now)| *before > 0.0 && *now + 0.05 >= *before)
                         .map(|(before, _)| before);
+                    c.added_read_before = self.last_added.is_some();
                     self.charge = Some(c);
                 }
             }

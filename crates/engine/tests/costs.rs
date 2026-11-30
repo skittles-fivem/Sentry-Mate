@@ -234,3 +234,66 @@ fn a_charge_that_grew_after_it_was_settled_is_priced_whole() {
     let typed = costs::settle(&k.engine, k.car, &longer, &curve(&longer, 1000, 30.0), "UTC", true).unwrap().unwrap();
     assert_eq!((typed.amount, typed.source.as_str()), (2.0, "manual"));
 }
+
+/// Two charges no input said the kind of, made up: 25 kWh in 30 min somewhere unknown (50 kW: DC), and 21 kWh over
+/// 3 h at home at 7 kW (AC), each with a curve of its charger's voltage and current.
+fn two_of_no_kind(k: &Kit) -> (Charge, Charge) {
+    let mut dc = charge(k, 30, ChargeKind::Dc, Some(25.0), None, false);
+    dc.kind = None;
+    let mut ac = charge(k, 180, ChargeKind::Ac, Some(21.0), Some(23.0), true);
+    (ac.kind, ac.power_max_kw) = (None, Some(7.0));
+    (ac.start_ms, ac.end_ms) = (dc.end_ms + H, dc.end_ms + H + 180 * MIN);
+    ac.id = timeline::charge_id(k.car, ac.start_ms);
+    for (ch, kw, v) in [(&dc, 50.0, 390.0), (&ac, 7.0, 230.0)] {
+        put(k, ch);
+        let pts: Vec<ChargePoint> = curve(ch, MIN, kw)
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| ChargePoint {
+                voltage_v: Some(v),
+                current_a: Some(kw * 1000.0 / v),
+                soc: Some(40.0 + i as f64),
+                ..p
+            })
+            .collect();
+        k.db.write_points(k.car, Source::Live, ch.start_ms, ch.end_ms + 1, &pts).unwrap();
+    }
+    (dc, ac)
+}
+
+#[test]
+fn a_charge_of_no_stored_kind_inferred_dc_gets_dc_curves_and_free_supercharging() {
+    let k = kit();
+    let (dc, ac) = two_of_no_kind(&k);
+    for (ch, word) in [(&dc, "dc"), (&ac, "ac")] {
+        let v = shown(&k, ch);
+        assert_eq!((&v["kind"], &v["kind_inferred"]), (&serde_json::json!(word), &serde_json::json!(true)), "{v}");
+    }
+    // the curve's charger columns follow the kind as listed
+    let cols = |ch: &Charge| {
+        let cv = query::charges::curve(&k.engine, k.car, ch.id, &["dc_volts_v", "ac_volts_v"], None).unwrap().body;
+        let n = |f: &str| match &cv.values[f] {
+            query::charges::Column::Numbers(v) => v.iter().flatten().count(),
+            query::charges::Column::Words(_) => 0,
+        };
+        (cv.kind, n("dc_volts_v") > 0, n("ac_volts_v") > 0)
+    };
+    assert_eq!(cols(&dc), (Some("dc"), true, false));
+    assert_eq!(cols(&ac), (Some("ac"), false, true));
+    // the DC curve has the inferred DC charge, not the inferred AC one
+    let dcc = query::charges::dc_curve(&k.engine, k.car, &query::Period::all(), None).unwrap().body;
+    let ids: Vec<&str> = dcc.sessions.iter().map(|s| s.charge.as_str()).collect();
+    assert_eq!(ids, [dc.id.to_string()]);
+    // free Supercharging on the day: the inferred DC charge costs nothing, the inferred AC one its place's price
+    let settings = query::fleet::car_settings(&k.engine, k.car).unwrap().body;
+    let body = serde_json::json!({
+        "version": settings.version,
+        "free_supercharging": [{ "from_date": "2026-01-02", "to_date": "2026-01-02" }],
+    });
+    query::fleet::patch_settings(&k.engine, k.car, body.as_object().unwrap()).unwrap();
+    let free = costs::price_now(&k.engine, &dc, &[], "UTC").unwrap();
+    assert_eq!((free.amount, free.source.as_str()), (0.0, "free_supercharging"));
+    let priced = costs::price_now(&k.engine, &ac, &curve(&ac, MIN, 7.0), "UTC").unwrap();
+    assert_ne!(priced.source, "free_supercharging");
+    assert!(priced.amount > 0.0, "{priced:?}");
+}

@@ -408,8 +408,12 @@ fn filled_with(
 /// energies that were not measured over the same span by the same input (or one in the wrong unit), never a real
 /// charge, so it is left out rather than counted as an efficiency over 100 %. Nor a charge whose two energies cover
 /// different spans of it ([`Charge::energy_spans`]: its `efficiency_note` says why).
+///
+/// The kind is the stored one, else the one its power and length tell ([`inferred_kind`] with no place): never AC
+/// where [`kind_of`] is not (a saved place only adds AC at home or work and DC at a charger, never undoes it).
 pub(crate) fn compared_energies(ch: &Charge) -> Option<(f64, f64)> {
-    if ch.kind != Some(ChargeKind::Ac) || !ch.energies_comparable() {
+    let ac = ch.kind.or_else(|| inferred_kind(ch, None).map(|(k, _)| k)) == Some(ChargeKind::Ac);
+    if !ac || !ch.energies_comparable() {
         return None;
     }
     let (added, grid) = (ch.energy_added_kwh?, ch.energy_used_kwh?);
@@ -432,17 +436,21 @@ pub(crate) fn kind_of(ch: &Charge, places: &crate::placing::Places) -> KindOf {
         return KindOf { kind: Some(k), why: None };
     }
     let place = ch.position.as_ref().and_then(|p| places.place_at(p.lat, p.lon)).map(|p| p.kind);
-    let ms = ch.end_ms.saturating_sub(ch.start_ms);
-    let hints = model::charge_kind::KindHints {
-        power_kw: ch.power_max_kw.or_else(|| power_avg_of(ch).0),
-        place,
-        charging_ms: Some(ms),
-        ..Default::default()
-    };
-    match model::charge_kind::infer_charge_kind(&hints) {
+    match inferred_kind(ch, place) {
         Some((k, why)) => KindOf { kind: Some(k), why: Some(why) },
         None => KindOf { kind: None, why: None },
     }
+}
+
+/// The kind `ch`'s power and length (and the kind of saved place it was at) tell, whatever its stored one.
+fn inferred_kind(ch: &Charge, place: Option<model::PlaceKind>) -> Option<(ChargeKind, model::charge_kind::KindWhy)> {
+    let hints = model::charge_kind::KindHints {
+        power_kw: ch.power_max_kw.or_else(|| power_avg_of(ch).0),
+        place,
+        charging_ms: Some(ch.end_ms.saturating_sub(ch.start_ms)),
+        ..Default::default()
+    };
+    model::charge_kind::infer_charge_kind(&hints)
 }
 
 /// What a charge whose % did not move (by less than 1) may add (kWh): heating, a % shown rounded, a short top-up
@@ -1551,7 +1559,9 @@ pub fn curve(e: &Engine, car: CarId, id: u64, fields: &[&str], max_points: Optio
             }
         }
     }
-    let (ac, dc) = (ch.kind == Some(ChargeKind::Ac), ch.kind == Some(ChargeKind::Dc));
+    // (the kind as listed: an inferred DC charge has DC columns too)
+    let kind = kind_of(&ch, &e.places()).kind;
+    let (ac, dc) = (kind == Some(ChargeKind::Ac), kind == Some(ChargeKind::Dc));
     let mut values = BTreeMap::new();
     for f in &fields {
         if WORD_FIELDS.contains(f) {
@@ -1591,7 +1601,7 @@ pub fn curve(e: &Engine, car: CarId, id: u64, fields: &[&str], max_points: Optio
         };
         values.insert((*f).to_string(), Column::Numbers(col));
     }
-    let kind = kind_of(&ch, &e.places()).kind.map(kind_word);
+    let kind = kind.map(kind_word);
     Ok(scoped(&c, Curve { charge: ch.id.to_string(), kind, t_ms, values, step_ms: step }))
 }
 
@@ -2054,7 +2064,7 @@ pub fn dc_curve(e: &Engine, car: CarId, period: &Period, places: Option<&str>) -
     let shown = Shown::new(e, car, None)?;
     let mut sessions = Vec::new();
     each::<Charge>(e, car, a, b, None, &shown, true, |ch| {
-        if ch.kind != Some(ChargeKind::Dc) {
+        if kind_of(&ch, &x.places).kind != Some(ChargeKind::Dc) {
             return Ok(true);
         }
         let here = ch.position.as_ref().and_then(|p| x.places.place_at(p.lat, p.lon));
@@ -2209,6 +2219,9 @@ mod tests {
         // a DC charger's grid side is out of sight, an unknown kind may be DC
         assert_eq!(compared_energies(&ch(Some(ChargeKind::Dc), Some(30.0), Some(31.0))), None);
         assert_eq!(compared_energies(&ch(None, Some(18.0), Some(20.0))), None);
+        // no stored kind but 7 kW for the hour: AC as listed, so compared too
+        let slow = Charge { power_max_kw: Some(7.0), ..ch(None, Some(6.5), Some(7.0)) };
+        assert_eq!(compared_energies(&slow), Some((6.5, 7.0)));
         assert_eq!(compared_energies(&ch(ac, None, Some(20.0))), None);
         assert_eq!(compared_energies(&ch(ac, Some(18.0), None)), None);
     }

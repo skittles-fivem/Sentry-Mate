@@ -946,8 +946,10 @@ fn impossible_odometer_readings_are_dropped_and_reported() {
 }
 
 #[test]
-fn a_charge_whose_rows_never_said_the_charger_is_told_by_its_phases_or_power() {
-    // TeslaMate left fast_charger_present NULL on every row: three AC phases say AC; 120 kW with no phases says DC
+fn a_charge_whose_rows_never_said_the_charger_is_stored_unknown_with_what_tells_it_when_read() {
+    // TeslaMate left fast_charger_present NULL on every row: no input said the charger, so none is stored (an import
+    // that told it would store it as if said); the power kept tells it when read, inferred: 11 kW for 2 h is AC,
+    // 120 kW is DC
     let text = dump(&[
         ("cars (id, vin, name, efficiency)", &["1\t5YJ3E1EA0KF000000\tCar A\t0.153"]),
         (
@@ -969,6 +971,19 @@ fn a_charge_whose_rows_never_said_the_charger_is_told_by_its_phases_or_power() {
     ]);
     let mut k = Keep::new(&[(THREE, 10)]);
     from_bytes(text.as_bytes(), &mut k, &Options::default()).unwrap();
-    let kinds: Vec<_> = k.charges(10).iter().map(|c| (c.tm_id, c.charge.kind)).collect();
-    assert_eq!(kinds, [(1, Some(ChargeKind::Ac)), (2, Some(ChargeKind::Dc))]);
+    let kinds: Vec<_> = k.charges(10).iter().map(|c| (c.tm_id, c.charge.kind, c.charge.power_max_kw)).collect();
+    assert_eq!(kinds, [(1, None, Some(11.0)), (2, None, Some(120.0))]);
+    let told: Vec<_> = k
+        .charges(10)
+        .iter()
+        .map(|c| {
+            let hints = model::charge_kind::KindHints {
+                power_kw: c.charge.power_max_kw,
+                charging_ms: Some(c.charge.end_ms - c.charge.start_ms),
+                ..Default::default()
+            };
+            model::charge_kind::infer_charge_kind(&hints).map(|(k, _)| k)
+        })
+        .collect();
+    assert_eq!(told, [Some(ChargeKind::Ac), Some(ChargeKind::Dc)]);
 }
