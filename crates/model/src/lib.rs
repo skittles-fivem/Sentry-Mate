@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod charge_kind;
 pub mod gps;
 pub mod health;
 pub mod off_can;

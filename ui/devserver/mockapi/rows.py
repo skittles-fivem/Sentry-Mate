@@ -358,6 +358,8 @@ def charge_row(app, h, c, now, with_breakdown=False):
         "start_ms": c.start, "end_ms": None if live else c.data_end,
         "charging_ms": end - c.start, "plugged_ms": max(end, plug_end) - min(c.start, c.plug_start),
         "kind": c.ckind,
+        # (every made-up charge has its kind told by its input: none inferred)
+        "kind_inferred": False, "kind_note": None,
         # what the charger says about itself (CAN), not the place name
         "fast_charger": ({"type": "supercharger" if c.station_kw >= 250 else "ccs",
                           "brand": "Tesla" if c.station_kw >= 250 else None,
@@ -373,13 +375,13 @@ def charge_row(app, h, c, now, with_breakdown=False):
         "losses_kwh": r(f["grid"] - f["added"], 3) if f["grid"] is not None else None,
         "efficiency_pct": r(f["added"] / f["grid"] * 100, 1) if f["grid"] else None,
         # the server's reason when added and grid energy were measured over different spans (none here)
-        "efficiency_note": None,
+        "efficiency_note": None, "energy_note": None,
         "cost": cost, "price_per_kwh": ppk,
         "start_soc_pct": r(c.soc0, 1), "end_soc_pct": r(f["soc1"], 1),
         "start_range_km": r(f["range0"], 1), "end_range_km": r(f["range1"], 1),
         "range_added_km": r(f["range_added"], 1),
         "range_per_hour_km": r(f["range_added"] / hours, 1) if hours > 0.01 else None,
-        "power_max_kw": r(f["pmax"], 1), "power_avg_kw": r(f["pavg"], 1),
+        "power_max_kw": r(f["pmax"], 1), "power_avg_kw": r(f["pavg"], 1), "power_avg_note": None,
         "outside_avg_c": r(c.outside, 1), "battery_avg_c": None if tm else r(f["batt_avg"], 1),
         **S.of_seg(c), "has_gaps": bool(c.gaps) or c.cut_ms is not None,
         "flags": {"in_progress": live, "gap_ms": int(f["gap_ms"])},
