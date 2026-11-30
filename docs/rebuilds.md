@@ -228,6 +228,14 @@ ends sooner is online. A sleep that goes on past five minutes is detected as bef
 the last word of charging ran out; a gap with nothing after it yet is asleep from there too. Proof:
 `an_ac_charge_with_both_buses_quiet_for_ten_minutes_is_one_charge_and_never_asleep`.
 
+A drive's and a charge's start and end % (in the lists, on the timeline and in MQTT's drive and charge events), a
+charge curve's % and a track point's % are the car's own figure (the screen's, else an API input's `battery_level`),
+never Sentry Mate's estimate from the pack's energy or the rated range: seconds with only the estimate are passed over
+for the nearest one with the car's figure, or the row has none (a parked spell's ends the same); the stored seconds
+keep the estimate for the figures worked out with it.
+Proof: `a_drive_shows_the_cars_own_figure_at_its_ends_never_the_estimate_of_its_first_and_last_seconds`,
+`a_charge_shows_the_cars_own_figure_at_its_ends_and_on_its_curve_never_the_estimate`.
+
 <a id="trust-2"></a>
 ### trust-2: a chain break fails only the log that breaks it
 

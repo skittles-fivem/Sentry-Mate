@@ -158,8 +158,8 @@ pub fn fill_drive(d: &mut Drive, import: &[Sample], p: &FuseParams) -> Vec<&'sta
     };
     set("start_odometer_km", &mut d.start_odometer_km, nearest(&all, a, p.odometer_ms, |x| x.odometer_km));
     set("end_odometer_km", &mut d.end_odometer_km, nearest(&all, b, p.odometer_ms, |x| x.odometer_km));
-    set("start_soc", &mut d.start_soc, nearest(&all, a, p.battery_ms, |x| x.soc));
-    set("end_soc", &mut d.end_soc, nearest(&all, b, p.battery_ms, |x| x.soc));
+    set("start_soc", &mut d.start_soc, nearest(&all, a, p.battery_ms, |x| x.car_soc()));
+    set("end_soc", &mut d.end_soc, nearest(&all, b, p.battery_ms, |x| x.car_soc()));
     set("start_range_km", &mut d.start_range_km, nearest(&all, a, p.battery_ms, |x| x.range_km));
     set("end_range_km", &mut d.end_range_km, nearest(&all, b, p.battery_ms, |x| x.range_km));
     let temp = |get: fn(&Sample) -> Option<f64>| {
@@ -199,8 +199,8 @@ pub fn fill_charge(c: &mut Charge, import: &[Sample], p: &FuseParams) -> Vec<&'s
             out.push(name);
         }
     };
-    set("start_soc", &mut c.start_soc, nearest(&all, a, p.battery_ms, |x| x.soc));
-    set("end_soc", &mut c.end_soc, nearest(&all, b, p.battery_ms, |x| x.soc));
+    set("start_soc", &mut c.start_soc, nearest(&all, a, p.battery_ms, |x| x.car_soc()));
+    set("end_soc", &mut c.end_soc, nearest(&all, b, p.battery_ms, |x| x.car_soc()));
     set("start_range_km", &mut c.start_range_km, nearest(&all, a, p.battery_ms, |x| x.range_km));
     set("end_range_km", &mut c.end_range_km, nearest(&all, b, p.battery_ms, |x| x.range_km));
     let temp = |get: fn(&Sample) -> Option<f64>| {

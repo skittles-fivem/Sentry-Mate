@@ -240,14 +240,30 @@ impl<'a> Sampler<'a> {
         if let Some(i) = self.cache.iter().position(|(d, _)| *d == day) {
             return Ok(i);
         }
-        let f = self.e.db().read_fields::<Sample>(self.car, self.source, day, day.saturating_add(DAY), self.names)?;
-        let cols = Cols {
-            v: f.values
-                .into_iter()
-                .map(|(_, col)| col.into_iter().map(|x| x.filter(|v| v.is_finite())).collect())
-                .collect(),
-            t: f.t_ms,
-        };
+        // the battery % is the car's own figure: one that is Sentry Mate's estimate (its basis says so) is none here,
+        // so a spell's ends show the car's figure nearest to them, or none
+        let soc = self.names.iter().position(|n| *n == "soc");
+        let mut read: Vec<&str> = self.names.to_vec();
+        if soc.is_some() {
+            read.push("soc_basis");
+        }
+        let f = self.e.db().read_fields::<Sample>(self.car, self.source, day, day.saturating_add(DAY), &read)?;
+        let mut v: Vec<Vec<Option<f64>>> = f
+            .values
+            .into_iter()
+            .map(|(_, col)| col.into_iter().map(|x| x.filter(|v| v.is_finite())).collect())
+            .collect();
+        if let Some(k) = soc
+            && v.len() > self.names.len()
+        {
+            let basis = v.remove(self.names.len());
+            for (x, b) in v[k].iter_mut().zip(basis) {
+                if b.and_then(db::soc_basis_of).is_some_and(model::SocBasis::is_estimate) {
+                    *x = None;
+                }
+            }
+        }
+        let cols = Cols { v, t: f.t_ms };
         if self.cache.len() >= KEEP_DAYS {
             self.cache.remove(0);
         }
@@ -678,5 +694,56 @@ mod tests {
         let (k, m) = energy_of(None, None, Some(300.0), Some(290.0), Some(150.0));
         assert_eq!((k, m), (Some(1.5), "range"));
         assert_eq!(energy_of(None, None, Some(300.0), None, Some(150.0)), (None, "range"));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_spells_ends_take_the_cars_own_figure_nearest_to_them_never_the_estimate() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+        let car = db
+            .create_car(Car {
+                id: 0,
+                name: "Parked".into(),
+                vehicle_keys: Vec::new(),
+                preferred_key: None,
+                vin: None,
+                profile_setting: None,
+                time_zone: "UTC".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: 0,
+                inputs: Default::default(),
+            })
+            .unwrap()
+            .id;
+        let e = Engine::new(db.clone(), ingest::Store::new(data.join("can"), v), crate::Options::default());
+        let day = 1_780_000_000_000 / DAY * DAY;
+        let h = 3_600_000;
+        let p = |t: u64, soc: f64, basis: model::SocBasis| Sample {
+            t_ms: t,
+            soc: Some(soc),
+            soc_basis: Some(basis),
+            energy_remaining_kwh: Some(soc * 0.75),
+            ..Sample::default()
+        };
+        // the screen's 70 an hour before the spell's end, Sentry Mate's estimate of 42 at it and after it
+        let pts = [
+            p(day + h, 70.0, model::SocBasis::Screen),
+            p(day + 2 * h, 42.0, model::SocBasis::BmsEnergy),
+            p(day + 3 * h, 42.0, model::SocBasis::RatedRange),
+        ];
+        e.db().write_points(car, Source::Live, day, day + DAY, &pts).unwrap();
+        let mut s = Sampler::new(&e, car, Source::Live, &END_FIELDS).unwrap();
+        let row = s.at(day + 2 * h, day, day + 4 * h).unwrap();
+        // the energy still the estimate's sample's (for the energy lost); the % the car's own figure
+        assert_eq!((row[1], row[2]), (Some(42.0 * 0.75), Some(70.0)));
+        // with only the estimate near it: none
+        let row = s.at(day + 3 * h, day + 2 * h, day + 4 * h).unwrap();
+        assert_eq!(row[2], None);
     }
 }

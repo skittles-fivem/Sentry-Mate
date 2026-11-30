@@ -135,8 +135,9 @@ pub(crate) fn make(
             |x| x.battery_power_kw,
             counters_net_out,
         ),
-        start_soc: s.iter().find_map(|x| x.soc),
-        end_soc: s.iter().rev().find_map(|x| x.soc),
+        // the car's own figure (never Sentry Mate's estimate): what the lists, the timeline and MQTT show
+        start_soc: s.iter().find_map(|x| x.car_soc()),
+        end_soc: s.iter().rev().find_map(|x| x.car_soc()),
         start_range_km: s.iter().find_map(|x| x.range_km),
         end_range_km: s.iter().rev().find_map(|x| x.range_km),
         outside_temp_avg_c: mean(s.iter().filter_map(|x| x.outside_temp_c)),
