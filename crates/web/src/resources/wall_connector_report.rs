@@ -3,10 +3,12 @@
 //!
 //! **Which car a session charged** ([`attributed`], shared with the charge page's energy from the wall). An admin's
 //! word ([`assign`]: `PUT /integrations/wall-connectors/{id}/sessions/{session}/car`, audited) wins; otherwise the
-//! car whose AC charge at the connector's place overlaps the session most (by a minute, or half the shorter of the
-//! two), among the cars the connector charges (every car when it names none). A DC charge is never a Wall
-//! Connector's, and a connector without a place matches no charge (it could be anywhere): its sessions are an
-//! unknown car's until an admin says whose. A session no charge overlaps is an unknown car's.
+//! car is found ([`pick`]) among the cars the connector charges (every car when it names none): from their AC
+//! charges that overlap the session and are not at another place (matched from the position as the places are now;
+//! no position, or a connector without a place: a place not known), and for a session going on their live values;
+//! one car is it, of several the only one known to be at the place or the clear best match of coverage, power and
+//! energy, else an unknown car's (with why). A DC charge is never a Wall Connector's. Once a session ended the car
+//! found is kept on it ([`remember`]).
 //!
 //! **Who sees what.** Every signed-in account reads it, over the cars it may see: those cars' sessions in detail,
 //! nothing of the rest: other cars' sessions (and an unknown car's, for an account that does not see every car) are
@@ -41,22 +43,103 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/integrations/wall-connectors/{id}/sessions/{session}/car", axum::routing::put(assign))
 }
 
+/// How a session's car is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum How {
+    /// An admin said it ([`assign`]).
+    Admin,
+    /// Found from the cars' charges and live values ([`pick`]): kept on the session once it ended, else worked out
+    /// as it is read.
+    Auto,
+    /// No car could be told.
+    Unknown,
+}
+
+impl How {
+    pub(super) fn word(self) -> &'static str {
+        match self {
+            How::Admin => "admin",
+            How::Auto => "auto",
+            How::Unknown => "unknown",
+        }
+    }
+}
+
+/// Why no car could be told for a session (for an account that sees every car only: it says other cars charged).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Why {
+    /// No AC charge of a car the connector charges overlaps it, and no such car charges now.
+    NoCharge,
+    /// Several cars charged then, at that place or where it is not known, and neither the power nor the energy
+    /// tells them apart.
+    Several,
+}
+
+impl Why {
+    pub(super) fn word(self) -> &'static str {
+        match self {
+            Why::NoCharge => "no_charge",
+            Why::Several => "several",
+        }
+    }
+}
+
 /// A session with the car it charged and that car's charge.
 pub(super) struct Attributed {
     pub connector: Connector,
     pub session: Session,
     pub car: Option<CarId>,
     pub charge: Option<Charge>,
+    pub how: How,
+    pub why: Option<Why>,
 }
 
-/// How long `s` and `ch` overlap, when that is enough to be the same charge.
+/// A car's clock and the connector's may differ: a charge's times are widened by this much when they are laid over
+/// a session.
+const SKEW_MS: u64 = 5 * 60_000;
+/// A charge whose position is this far outside the connector's place's circle is another place's.
+const PLACE_MARGIN_M: f64 = 250.0;
+/// Of several cars, the best is taken only when its match is this much better than the next one's (0 to 3).
+const CLEAR_LEAD: f64 = 0.35;
+
+/// How long `s` and `ch` overlap (the charge widened by [`SKEW_MS`]), when that is enough to be the same charge.
 fn overlap(s: &Session, ch: &Charge) -> Option<u64> {
-    wallconnector::overlaps(s, ch.start_ms, ch.end_ms)
+    wallconnector::overlaps(s, ch.start_ms.saturating_sub(SKEW_MS), ch.end_ms.saturating_add(SKEW_MS))
 }
 
-/// The cars' AC charges at `place` from `from` to `to` (a day either side): the charges a Wall Connector there can
-/// have given.
-fn charges(e: &Engine, cars: &[CarId], place: PlaceId, from: u64, to: u64) -> Vec<Charge> {
+/// Metres between two points (haversine).
+fn metres(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let r = 6_371_000.0_f64;
+    let (la1, la2) = (a.0.to_radians(), b.0.to_radians());
+    let (dla, dlo) = ((b.0 - a.0).to_radians(), (b.1 - a.1).to_radians());
+    let h = (dla / 2.0).sin().powi(2) + la1.cos() * la2.cos() * (dlo / 2.0).sin().powi(2);
+    2.0 * r * h.sqrt().asin()
+}
+
+/// Where a point is against the connector's place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum At {
+    /// Far from it: another place's charge.
+    Elsewhere,
+    /// Not known (no position, or the connector has no place).
+    Unknown,
+    /// At it (its circle and [`PLACE_MARGIN_M`]).
+    Here,
+}
+
+/// Where `pos` is against `place`. The place is matched as every read matches it (from the position, as the places
+/// are now: a charge built before the place was saved, or moved since, still counts).
+fn at(place: Option<&model::Place>, pos: Option<(f64, f64)>) -> At {
+    match (place, pos) {
+        (Some(p), Some(x)) if metres((p.lat, p.lon), x) <= p.radius_m + PLACE_MARGIN_M => At::Here,
+        (Some(_), Some(_)) => At::Elsewhere,
+        _ => At::Unknown,
+    }
+}
+
+/// The cars' AC charges from `from` to `to` (a day either side) that are not at another place than the connector's:
+/// the charges a Wall Connector there can have given (DC is never a Wall Connector's).
+fn charges(e: &Engine, cars: &[CarId], place: Option<&model::Place>, from: u64, to: u64) -> Vec<(Charge, At)> {
     let mut out = Vec::new();
     for c in cars {
         let q = db::Query {
@@ -66,10 +149,95 @@ fn charges(e: &Engine, cars: &[CarId], place: PlaceId, from: u64, to: u64) -> Ve
             ..db::Query::default()
         };
         if let Ok(p) = e.db().list::<Charge>(*c, &q) {
-            out.extend(p.items.into_iter().filter(|ch| ch.place == Some(place) && ch.kind != Some(ChargeKind::Dc)));
+            for ch in p.items.into_iter().filter(|ch| ch.kind != Some(ChargeKind::Dc)) {
+                let where_ = at(place, ch.position.as_ref().map(|p| (p.lat, p.lon)));
+                if where_ != At::Elsewhere {
+                    out.push((ch, where_));
+                }
+            }
         }
     }
     out
+}
+
+/// How alike two figures are, 0 to 1 (`None` when one is missing).
+fn alike(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    let (a, b) = (a.filter(|x| *x > 0.0)?, b.filter(|x| *x > 0.0)?);
+    Some(1.0 - ((a - b).abs() / a.max(b)).min(1.0))
+}
+
+/// One car's case for a session.
+struct Case {
+    car: CarId,
+    /// Its charge that overlaps the session most (none: told from its live values alone).
+    charge: Option<Charge>,
+    at: At,
+    /// How much of the session its charges cover and how alike their power and energy are (up to 3), and, for a
+    /// session going on, how alike its charger's power is now (up to 3 more).
+    score: f64,
+}
+
+/// Each car's case for session `s` from its charges `chs` (`None` when no charge of it overlaps).
+fn cases(s: &Session, chs: &[(Charge, At)], cars: &[CarId]) -> Vec<Case> {
+    let len = s.end_ms.unwrap_or(s.last_ms).saturating_sub(s.start_ms).max(1) as f64;
+    let mut out = Vec::new();
+    for &car in cars {
+        let mine: Vec<(&Charge, At, u64)> = chs
+            .iter()
+            .filter(|(ch, _)| ch.car == car)
+            .filter_map(|(ch, a)| overlap(s, ch).map(|o| (ch, *a, o)))
+            .collect();
+        let Some((best, _, _)) = mine.iter().max_by_key(|x| x.2) else { continue };
+        // (a car asleep in the middle of a session has its charge in two: they are summed)
+        let covered = (mine.iter().map(|x| x.2).sum::<u64>() as f64 / len).min(1.0);
+        let power = alike(s.power_peak_kw, mine.iter().filter_map(|x| x.0.power_max_kw).reduce(f64::max));
+        let wall = s.energy_kwh();
+        let pack: f64 = mine.iter().filter_map(|x| x.0.energy_used_kwh.or(x.0.energy_added_kwh)).sum();
+        // (the pack takes less than the wall gives: up to a fifth goes in losses)
+        let energy = alike(wall.map(|w| w * 0.9), (pack > 0.0).then_some(pack));
+        let at = mine.iter().map(|x| x.1).max().unwrap_or(At::Unknown);
+        let score = covered + power.unwrap_or(0.5) + energy.unwrap_or(0.5);
+        out.push(Case { car, charge: Some((*best).clone()), at, score });
+    }
+    out
+}
+
+/// The cars charging now, from their live values: AC, not at another place than the connector's, with how alike
+/// their charger's power is to the connector's (for an open session only).
+fn live_cases(e: &Engine, place: Option<&model::Place>, power_kw: Option<f64>, cars: &[CarId]) -> Vec<Case> {
+    let mut out = Vec::new();
+    for &car in cars {
+        let Ok(v) = engine::query::now::now_view(e, car) else { continue };
+        let charging = v.state == "charging" || v.charge.status.as_ref().is_some_and(|x| x.value == "charging");
+        let ac = v.charge.kind.as_ref().is_none_or(|k| k.value != "dc");
+        if !charging || !ac {
+            continue;
+        }
+        let pos = v.location.as_ref().and_then(|l| Some((l.lat.as_ref()?.value, l.lon.as_ref()?.value)));
+        let here = at(place, pos);
+        if here == At::Elsewhere {
+            continue;
+        }
+        let power = alike(power_kw, v.charge.power_kw.as_ref().map(|p| p.value));
+        out.push(Case { car, charge: None, at: here, score: 1.0 + power.unwrap_or(0.5) * 2.0 });
+    }
+    out
+}
+
+/// The car of a session no admin gave one, from the cases: one car, or of several the one at the place when only it
+/// is known to be, else the clear best match; `Err` says why there is none.
+fn pick(mut cases: Vec<Case>) -> Result<Case, Why> {
+    if cases.is_empty() {
+        return Err(Why::NoCharge);
+    }
+    if cases.iter().filter(|c| c.at == At::Here).count() == 1 && cases.len() > 1 {
+        cases.retain(|c| c.at == At::Here);
+    }
+    cases.sort_by(|a, b| b.score.total_cmp(&a.score));
+    if cases.len() == 1 || cases[0].score - cases[1].score >= CLEAR_LEAD {
+        return Ok(cases.swap_remove(0));
+    }
+    Err(Why::Several)
 }
 
 /// Every session of the connectors (one, or all) from `from` to `to`, with its car (see the module's notes).
@@ -81,8 +249,9 @@ pub(super) fn attributed(
     to: u64,
 ) -> Vec<Attributed> {
     let all_cars = engine::query::all_cars(e).unwrap_or_default();
+    let places = e.places();
     let mut out = Vec::new();
-    for (c, _) in svc.list().into_iter().filter(|(c, _)| only.is_none_or(|o| o == c.id)) {
+    for (c, st) in svc.list().into_iter().filter(|(c, _)| only.is_none_or(|o| o == c.id)) {
         let Ok(sessions) = svc.sessions(&c.id) else { continue };
         let sessions: Vec<Session> = sessions
             .into_iter()
@@ -96,28 +265,69 @@ pub(super) fn attributed(
             sessions.iter().map(|s| s.start_ms).min().unwrap_or(from),
             sessions.iter().map(|s| s.end_ms.unwrap_or(s.last_ms)).max().unwrap_or(to),
         );
-        // a connector without a place matches no charge
-        let chs: Vec<Charge> = c.place.map(|p| charges(e, &cands, p, lo, hi)).unwrap_or_default();
+        let place = c.place.and_then(|p| places.get(p));
+        let chs = charges(e, &cands, place, lo, hi);
         for s in sessions {
-            let best = |car: Option<CarId>| {
-                chs.iter()
-                    .filter(|ch| car.is_none_or(|x| ch.car == x))
-                    .filter_map(|ch| overlap(&s, ch).map(|o| (o, ch)))
-                    .max_by_key(|(o, _)| *o)
-                    .map(|(_, ch)| ch.clone())
-            };
-            let (car, charge) = if s.assigned {
-                (s.car, best(s.car))
+            let best_of = |car: CarId| cases(&s, &chs, &[car]).pop().and_then(|x| x.charge);
+            let (car, charge, how, why) = if s.assigned {
+                (s.car, s.car.and_then(best_of), How::Admin, None)
+            } else if let Some(car) = s.car {
+                // kept when it ended
+                (Some(car), best_of(car), How::Auto, None)
             } else {
-                let ch = best(None);
-                (ch.as_ref().map(|c| c.car), ch)
+                let mut found = cases(&s, &chs, &cands);
+                if s.is_open() && st.session.as_ref().is_some_and(|o| o.id == s.id) {
+                    // a session going on: the cars that charge now say it at once, beside their charges so far
+                    let power = st.vitals.as_ref().filter(|_| !c.paused).and_then(|v| v.power_kw());
+                    for l in live_cases(e, place, power, &cands) {
+                        match found.iter_mut().find(|x| x.car == l.car) {
+                            Some(x) => {
+                                // (its charge and its live values both say it)
+                                x.score += l.score;
+                                x.at = x.at.max(l.at);
+                            }
+                            None => found.push(l),
+                        }
+                    }
+                }
+                match pick(found) {
+                    Ok(x) => (Some(x.car), x.charge, How::Auto, None),
+                    Err(w) => (None, None, How::Unknown, Some(w)),
+                }
             };
-            out.push(Attributed { connector: c.clone(), session: s, car, charge });
+            out.push(Attributed { connector: c.clone(), session: s, car, charge, how, why });
         }
     }
     out.sort_by_key(|a| std::cmp::Reverse(a.session.start_ms));
     out
 }
+
+/// Keeps the car of each session that ended in the last [`REMEMBER_FOR_MS`] and that no admin gave one, once it is
+/// found ([`attributed`]): from then on it no longer follows the cars' charges (a charge dated again by a rebuild
+/// does not move it). An admin's word still wins, and taking it back ("work it out again") lets it be found again.
+/// The server's upkeep, every minute, off the async threads.
+pub fn remember(e: &Engine, svc: &WallConnectorService, now_ms: u64) {
+    let from = now_ms.saturating_sub(REMEMBER_FOR_MS);
+    for a in attributed(e, svc, None, from, now_ms + 1) {
+        let s = &a.session;
+        let settled = s.end_ms.is_some_and(|end| end + SETTLE_MS <= now_ms && end >= from);
+        if settled
+            && !s.assigned
+            && s.car.is_none()
+            && a.how == How::Auto
+            && let Some(car) = a.car
+            && let Err(err) = svc.remember(&a.connector.id, s.id, car)
+        {
+            tracing::warn!(connector = %a.connector.id, error = %err, "a Wall Connector session's car was not kept");
+        }
+    }
+}
+
+/// How long after it ended a session's car is looked for to be kept ([`remember`]): the cars' charges may come
+/// late (TeslaFi's polls, a car's logs sent once it is home).
+pub const REMEMBER_FOR_MS: u64 = 3 * DAY_MS;
+/// A session's car is kept only once it ended this long ago (its charge's end has come in).
+pub const SETTLE_MS: u64 = 15 * 60_000;
 
 fn round(x: f64, places: i32) -> f64 {
     (x * 10f64.powi(places)).round() / 10f64.powi(places)
@@ -253,7 +463,8 @@ fn build(
         return Err(ApiError::bad_input("group", &format!("At most {MAX_BUCKETS} bars a report.{ask}")));
     };
     let all_cars = engine::query::all_cars(e).unwrap_or_default();
-    let sees_all = v.is_admin() || all_cars.iter().all(|c| v.sees(*c));
+    let sees_every = all_cars.iter().all(|c| v.sees(*c));
+    let sees_all = v.is_admin() || sees_every;
     let rows: Vec<Attributed> =
         attributed(e, svc, only, from, to).into_iter().filter(|a| sees_connector(v, &a.connector)).collect();
     // the places this account may see a connector's place of
@@ -314,6 +525,9 @@ fn build(
             "car": a.car.map(ids::car),
             "car_name": a.car.map(|c| app.car_name(c)),
             "assigned": s.assigned,
+            "car_by": a.how.word(),
+            // (why no car could be told says that other cars charged then: for an account that sees every car only)
+            "unknown_why": if sees_every { a.why.map(Why::word) } else { None },
             "energy_kwh": round(kwh, 3),
             "pack_kwh": pack.map(|p| round(p, 3)),
             "efficiency": eff.map(|x| round(x, 4)),

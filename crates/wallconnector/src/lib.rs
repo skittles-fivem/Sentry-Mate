@@ -354,6 +354,12 @@ impl Service {
         Ok(before)
     }
 
+    /// Keeps the car a closed session was found to charge ([`store::Store::remember`]): it no longer follows the cars'
+    /// charges (a charge dated again by a rebuild does not move it), and stays distinct from an admin's word.
+    pub fn remember(&self, id: &str, session: u64, car: CarId) -> Result<bool, ServiceError> {
+        Ok(self.inner.store.remember(id, session, car)?)
+    }
+
     /// One session with its curve (`id` its start time).
     pub fn session(&self, connector: &str, id: u64) -> Result<Session, ServiceError> {
         self.inner.store.get(connector)?;
@@ -454,15 +460,16 @@ impl Service {
     }
 
     /// What the connector at `at` (the car's place now) shows, for `car`, when its vitals are fresh and a car is
-    /// connected. A connector without a place feeds no car's Now (it could be anywhere), nor one that does not
-    /// charge `car`, nor one whose open session an admin said is another car's. Whether `car` itself is plugged in
+    /// connected, at `at` (the car's place now) or with no place of its own (it could be anywhere: the caller then
+    /// needs the session found to be `car`'s), never one that does not charge `car`, nor one whose open session an
+    /// admin said is another car's. Whether `car` itself is plugged in
     /// or charging there, and whether another car charging there now has the session instead, is the caller's to
     /// check (it knows the cars).
     pub fn live_for(&self, car: CarId, at: Option<PlaceId>) -> Option<Live> {
         let now = now_ms();
         self.list()
             .into_iter()
-            .filter(|(c, _)| !c.paused && c.charges(car) && c.place.is_some() && c.place == at)
+            .filter(|(c, _)| !c.paused && c.charges(car) && (c.place.is_none() || (at.is_some() && c.place == at)))
             .filter(|(c, st)| {
                 // (the poller's open session never carries an admin's word: the saved one does)
                 let said = st.session.as_ref().and_then(|open| {
