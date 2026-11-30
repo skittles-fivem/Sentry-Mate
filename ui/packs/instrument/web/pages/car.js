@@ -26,7 +26,7 @@ import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
 import { srcMark, srcText, inputsLine } from '../core/source.js';
 import { dataNote } from '../shared/teslafi-data.js';
 import { vehicleInfoPanel } from './vehicle-info.js';
-import { batteryRange, batteryHigh, coldSpell, snowVariant, COLD, COLD_BUCKET_MS, COLD_LOOKBACK_MS } from './battery-temp.js';
+import { batteryRange, batteryHigh, coldSpell, snowVariant, COLD, COLD_BUCKET_MS, COLD_LOOKBACK_MS, BATTERY_RANGE, SUPERCHARGE_BAND } from './battery-temp.js';
 import { wallNowBlock } from './wall-connector-live.js';
 import { bannerWords } from './health-test-words.js';
 
@@ -517,23 +517,23 @@ export async function mount(ctx) {
   function paintLive() {
     const n = now, c = n.charge || {}, f = n.flags || {};
     const newest = n.at_ms;
-    // temperatures: one plain scale (0-40 °C; to 65 °C while the pack is warmed for Supercharging or fast charging,
-    // and longer still to fit a hotter reading), the normal range shaded, set points beside
+    // temperatures: one plain scale (0-60 °C, longer to fit a hotter reading), the normal ranges shaded (the battery's:
+    // cold in blue, everyday, and the band it is warmed to for Supercharging), set points beside
     const bc = val(n.battery_c);
     const cold = coldNow();
     const br = batteryRange({ preconditioning: val(f.battery_preconditioning) === true, dc: val(c.kind) === 'dc', batteryC: typeof bc === 'number' ? bc : null });
-    const scale = (cv, band) => {
+    const scale = (cv, bands) => {
       const p = (x) => clamp(((x - 0) / br.max) * 100, 0, 100);
       return h('span', { class: 'temp-scale', 'aria-hidden': 'true' },
-        band ? h('i', { class: 'temp-band', vars: { '--x': `${p(band[0]).toFixed(1)}%`, '--w': `${(p(band[1]) - p(band[0])).toFixed(1)}%` } }) : null,
+        ...(bands || []).map(([lo, hi, kind]) => h('i', { class: ['temp-band', kind && `temp-band--${kind}`], vars: { '--x': `${p(lo).toFixed(1)}%`, '--w': `${(p(hi) - p(lo)).toFixed(1)}%` } })),
         cv != null ? h('i', { class: 'temp-tick', vars: { '--x': `${p(cv).toFixed(1)}%` } }) : null);
     };
     const setp = (pair) => { const v = val(pair); return v == null ? null : typeof v === 'string' ? v : format(v, 'temperature'); };
     const temps = panel({ title: 'Temperatures', icon: 'thermo', side: h('span', { class: 'faint' }, agoEl(newest, tz)) },
       h('div', { class: 'temp-rows' },
         [['Outside', n.outside_c, null, ['summary.stat.outside_temp', 'overview.stat.outside_temp']],
-          ['Cabin', n.cabin_c, [18, 24], ['summary.stat.inside_temp', 'overview.stat.inside_temp']],
-          ['Battery', n.battery_c, br.band, null]].map(([l, pair, band, cv]) => {
+          ['Cabin', n.cabin_c, [[18, 24]], ['summary.stat.inside_temp', 'overview.stat.inside_temp']],
+          ['Battery', n.battery_c, [[0, COLD.on_c, 'cold'], BATTERY_RANGE.normal.band, [...SUPERCHARGE_BAND, 'super']], null]].map(([l, pair, band, cv]) => {
           const battery = l === 'Battery';
           const high = battery && batteryHigh(val(pair), br);
           // the snowflake while the battery is cold (only beside its temperature: never on the gauge)
@@ -546,7 +546,7 @@ export async function mount(ctx) {
           if (cv) cover(row, cv);
           return row;
         })),
-      h('div', { class: 'temp-axis', 'aria-hidden': 'true' }, h('span', null, format(0, 'temperature', { digits: 0 })), h('span', { class: 'temp-axis-key' }, h('i'), 'normal range'), h('span', null, format(br.max, 'temperature', { digits: 0 }))),
+      h('div', { class: 'temp-axis', 'aria-hidden': 'true' }, h('span', null, format(0, 'temperature', { digits: 0 })), h('span', { class: 'temp-axis-keys' }, h('span', { class: 'temp-axis-key temp-axis-key--cold' }, h('i'), 'cold'), h('span', { class: 'temp-axis-key' }, h('i'), 'normal'), h('span', { class: 'temp-axis-key temp-axis-key--super' }, h('i'), 'Supercharging')), h('span', null, format(br.max, 'temperature', { digits: 0 }))),
       br.reason ? h('p', { class: 'temp-note' }, `While ${br.reason}, ${format(br.band[0], 'temperature', { digits: 0 })} to ${format(br.band[1], 'temperature', { digits: 0 })} is normal for the battery.`) : null,
       setp(n.setpoint_left_c) == null && setp(n.setpoint_right_c) == null
         ? h('p', { class: 'setpoints', cover: 'overview.stat.driver_temp' }, `Climate ${(CLIMATE[val(f.climate)] || 'not known').toLowerCase()}`, h('span', { class: 'faint' }, val(f.climate) === 'off' ? ' · the car sends no set point while climate is off' : ' · no set point from this car'))
