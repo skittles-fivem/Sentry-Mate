@@ -3,8 +3,7 @@
 //   - the names in the certificate start with localhost, as the real server's do;
 //   - with the owner's own certificate (--own-certificate) the page offers no "Make a new certificate" (the server
 //     refuses it there) and says how to change the files instead, also in the "certificate expires" row.
-// And its Storage panel in every built-in pack, at desktop size (admins only; folded to one line until opened, the
-// address's #storage opens it):
+// And its Storage panel in every built-in pack, at desktop size (admins only):
 //   - the categories of GET /system/storage/detail are grouped by kind, largest first, and the CAN logs group opens
 //     to its categories by short name, largest first; with the total, the free space, what compaction saved and
 //     its last pass, and the sentence that says compaction is lossless on hover (a title);
@@ -153,7 +152,7 @@ for (const pack of BUILTIN_PACKS) {
       try {
         // idle: the categories largest first, the figures, the lossless sentence
         let { page, context, errors, reads } = await openDesk(browser, server);
-        await page.goto(`${server.origin}/settings/server#storage`);
+        await page.goto(`${server.origin}/settings/server`);
         await ready(page);
         await openLogs(page);
         let groups = await groupsText(page);
@@ -222,7 +221,7 @@ for (const pack of BUILTIN_PACKS) {
           Object.assign(d.compaction, { status: 'failed', step: null, error: 'No space left on the disk (made up).' });
           await route.fulfill({ response: res, json: d });
         });
-        await page.goto(`${server.origin}/settings/server#storage`);
+        await page.goto(`${server.origin}/settings/server`);
         await ready(page);
         assert.match(await bodyText(page), /No space left on the disk \(made up\)/);
         assert.ok(await compactButton(page).isEnabled(), 'a failed pass can be started again');

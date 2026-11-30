@@ -84,6 +84,7 @@ const ROUTES = {
   fleet: ['/'],
   car: ['/cars/{car}'],
   timeline: ['/cars/{car}/timeline'],
+  'signals-chart': ['/cars/{car}/signals-chart'],
   drives: ['/cars/{car}/drives'],
   drive: ['/cars/{car}/drives/{drive}'],
   trip: ['/cars/{car}/trip'],
@@ -373,7 +374,9 @@ function loadMatrix(file) {
   for (const it of m.items) if (it && typeof it.id === 'string') itemPage.set(it.id, String(it.page));
   const byPage = new Map();
   for (const [id, page] of itemPage) { if (!byPage.has(page)) byPage.set(page, []); byPage.get(page).push(id); }
-  return { file, pages: m.pages, itemPage, byPage };
+  // pages the pack has that the plan (docs/parity) does not list yet: checked all the same, with no items to cover
+  const pages = { ...m.pages };
+  return { file, pages, itemPage, byPage };
 }
 
 // Routes of a page the built-in table does not know, from the matrix text ("/a  and  /b", "/x?from=&to=").
@@ -1521,6 +1524,9 @@ function parseArgs(argv) {
   if (o.hover && !o.stable && !o.base && !o.serverArgs.includes('--freeze-clock')) o.serverArgs = ['--freeze-clock', ...o.serverArgs];
   // the pace of live updates goes first, so --server-args can still change it
   if (o.stable && !o.base) o.serverArgs = [...STABLE_PACE[o.stableFast ? 'fast' : 'normal'], ...o.serverArgs];
+  // the plain check and --pixel see the battery health test's card, banner and row (the dev server has none by
+  // default, so the other tools keep c1's usual drives and charges)
+  if (!o.base && !o.stable && !o.hover && !o.selfTest && !o.serverArgs.includes('--health-test')) o.serverArgs = ['--health-test', 'ongoing', ...o.serverArgs];
   o.matrixFile = o.fixtureMatrix ? path.resolve(o.fixtureMatrix) : MATRIX_FILE;
   if (o.base) {
     if (o.selfTest) throw new UsageError('--self-test runs on the dev server; leave out --base');

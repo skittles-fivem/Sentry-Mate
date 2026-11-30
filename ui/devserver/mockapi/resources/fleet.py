@@ -297,7 +297,7 @@ EXTRA_KINDS = {"model": ("text",), "model_year": ("whole", 2008, 2045), "plant":
                "tyre_pressure_front_kpa": ("number", 100, 600), "tyre_pressure_rear_kpa": ("number", 100, 600)}
 TYRE_KEYS = ("tyre_pressure_front_kpa", "tyre_pressure_rear_kpa")
 VEHICLE_FACTS = ("maker", "built_in", "model", "model_year", "plant", "platform", "body", "restraint", "seats",
-                 "battery_type", "chemistry", "pack", "pack_code", "nominal_kwh", "usable_kwh", "full_pack_now_kwh", "usable_now_kwh", "motors", "drive",
+                 "battery_type", "chemistry", "pack", "pack_code", "nominal_kwh", "usable_kwh", "motors", "drive",
                  "performance", "trim", "epa_range_km", "wheel", "wheel_in", "paint", "roof", "spoiler", "steering",
                  "region", "supercharging_access")
 
@@ -454,14 +454,12 @@ def vehicle_info(meta, battery_setting="auto"):
         v["chemistry"] = _fact(build["chemistry"], "vin", "low" if us else "medium",
                                note="the usual pack for this build; a US VIN does not tell the chemistry" if us
                                else "the usual pack for this build")
-    # the pack's readings today: their own facts, never the build's when new
-    v["full_pack_now_kwh"], v["usable_now_kwh"] = _fact(), _fact()
-    if build.get("full_now_kwh"):
+    if build.get("full_now_kwh") and v["nominal_kwh"]["source"] != "owner":
         now = round(build["full_now_kwh"], 1)
-        v["full_pack_now_kwh"] = _fact({"min": now, "max": now}, "can", note="BMS_nominalFullPackEnergy: the pack's own reading now")
+        v["nominal_kwh"] = _fact({"min": now, "max": now}, "can", note="BMS_nominalFullPackEnergy: the pack's own reading now")
         if build.get("buffer_kwh") is not None:
             u = round(now - build["buffer_kwh"], 1)
-            v["usable_now_kwh"] = _fact({"min": u, "max": u}, "can", note="BMS_nominalFullPackEnergy less BMS_energyBuffer, now")
+            v["usable_kwh"] = _fact({"min": u, "max": u}, "can", note="BMS_nominalFullPackEnergy less BMS_energyBuffer, now")
     if build.get("full_range_new_km") and (plant is None or plant[1] == "US") and v["epa_range_km"]["source"] != "owner":
         v["epa_range_km"] = _fact(build["full_range_new_km"], "vin", "medium", note="EPA rating, US test cycle")
     v["battery_type"] = _fact("electric (no battery detail)", "vin") if vp[6:7] == "E" else _fact()

@@ -242,51 +242,6 @@ pub fn drop_bad_fixes(s: &mut [Sample], max_kmh: f64) -> u64 {
     dropped
 }
 
-/// A jump between one drive's end and the next drive's start at least this long (km) is no drive that was missed:
-/// a parked car does not move, and a jump this far is where positions decoded wrong begin or end ([`far_islands`]).
-pub const ISLAND_JUMP_KM: f64 = 300.0;
-
-/// The drives before and after a far island start and end within this (km) of each other: the car came back to
-/// where it was, so it never went ([`far_islands`]).
-pub const ISLAND_BACK_KM: f64 = 50.0;
-
-/// What [`far_islands`] looks at of a drive: its first and last fix (latitude, longitude), and whether its
-/// positions can be wrong as a whole (the Screenmate's own GPS frames, read with a layout: an API's or an import's
-/// positions are the car's own figures and never are).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DriveEnds {
-    pub start: Option<(f64, f64)>,
-    pub end: Option<(f64, f64)>,
-    pub own_gps: bool,
-}
-
-/// The drives (in time order) whose positions are a far island: a run of drives that agree with each other, reached
-/// by a jump of [`ISLAND_JUMP_KM`] or more from the drive before and left by another such jump to a drive that starts
-/// within [`ISLAND_BACK_KM`] of where the drive before ended, every one of them from the Screenmate's own GPS. That is
-/// a stretch of fixes decoded with the wrong layout (a longitude a whole bit off is some 1,400 km away at 40°), which
-/// the speed check of [`drop_bad_fixes`] keeps: inside it every step is possible. A real trip that far has the drives
-/// there and back (or an API's positions). Drives without a fix are passed over (they neither start nor end one).
-pub fn far_islands(d: &[DriveEnds]) -> Vec<bool> {
-    let mut out = vec![false; d.len()];
-    let pos: Vec<usize> = (0..d.len()).filter(|&i| d[i].start.is_some() && d[i].end.is_some()).collect();
-    let ends = |i: usize| (d[i].start.unwrap_or_default(), d[i].end.unwrap_or_default());
-    // the jumps: after the k-th drive with fixes
-    let jumps: Vec<usize> = (0..pos.len().saturating_sub(1))
-        .filter(|&k| haversine_km(ends(pos[k]).1, ends(pos[k + 1]).0) >= ISLAND_JUMP_KM)
-        .collect();
-    for w in jumps.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        let island = &pos[a + 1..=b];
-        let back = haversine_km(ends(pos[a]).1, ends(pos[b + 1]).0) <= ISLAND_BACK_KM;
-        if back && island.iter().all(|&i| d[i].own_gps) {
-            for &i in island {
-                out[i] = true;
-            }
-        }
-    }
-    out
-}
-
 /// Fixes in a row that agree with each other but not with the last good one: that one was the bad fix (a stale
 /// position at the start), so the track goes on from them.
 const REANCHOR_AFTER: usize = 3;
@@ -484,41 +439,6 @@ mod tests {
                 ..Sample::default()
             })
             .collect()
-    }
-
-    #[test]
-    fn a_run_of_drives_a_whole_bit_away_that_comes_back_is_a_far_island() {
-        // a made-up town at 40° N, 20° W (the open sea); the wrong layout puts the longitude 2^24 steps off
-        let home = (40.0, -20.0);
-        let off = |p: (f64, f64)| (p.0, p.1 - 16.777_216);
-        let near = |p: (f64, f64), k: f64| (p.0 + 0.01 * k, p.1 + 0.01 * k);
-        let drive = |a: (f64, f64), b: (f64, f64), own: bool| DriveEnds { start: Some(a), end: Some(b), own_gps: own };
-        let mut d = vec![drive(home, near(home, 1.0), true), drive(near(home, 1.0), home, true)];
-        // three drives decoded with the wrong layout, agreeing with each other
-        d.push(drive(off(home), off(near(home, 2.0)), true));
-        d.push(drive(off(near(home, 2.0)), off(near(home, 3.0)), true));
-        d.push(DriveEnds { start: None, end: None, own_gps: true });
-        d.push(drive(off(near(home, 3.0)), off(home), true));
-        // and back home
-        d.push(drive(near(home, 0.5), home, true));
-        let got = far_islands(&d);
-        assert_eq!(got, vec![false, false, true, true, false, true, false]);
-        // the same far away from an API's positions: kept (the car's own figures)
-        let mut api = d.clone();
-        api[3].own_gps = false;
-        assert!(far_islands(&api).iter().all(|x| !x));
-        // a real trip there that ends there: no jump back, kept
-        assert!(far_islands(&d[..6]).iter().all(|x| !x));
-        // a trip far away and back with the drives there: no jump, kept
-        let far = (40.0, -30.0);
-        let trip = vec![
-            drive(home, near(home, 1.0), true),
-            drive(near(home, 1.0), (40.0, -25.0), true),
-            drive((40.0, -25.0), far, true),
-            drive(far, (40.0, -25.0), true),
-            drive((40.0, -25.0), home, true),
-        ];
-        assert!(far_islands(&trip).iter().all(|x| !x));
     }
 
     #[test]

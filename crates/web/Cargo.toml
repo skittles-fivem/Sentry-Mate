@@ -25,7 +25,6 @@ release = { path = "../release" }
 tesla = { path = "../tesla" }
 teslafi = { path = "../teslafi" }
 tmlocal = { path = "../tmlocal" }
-wallconnector = { path = "../wallconnector" }
 trust = { path = "../trust" }
 vault = { path = "../vault" }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "matched-path"] }
@@ -55,9 +54,6 @@ tempfile = { version = "3", optional = true }
 
 brotli = { version = "8", default-features = false, features = ["std"] }
 
-# local dates of the reports (weeks from Monday, across DST)
-chrono = { version = "0.4", default-features = false, features = ["std"] }
-
 [build-dependencies]
 brotli = { version = "8", default-features = false, features = ["std"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
@@ -68,6 +64,8 @@ sha2 = "0.10"
 # a time zone for the TeslaFi poller in the plain export test
 chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
 synth = { path = "../synth" }
+# made-up TeslaFi files (the import crate's test generator)
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 # its own test server (web::testkit) in the tests here
 web = { path = ".", features = ["testkit"] }
 http-body-util = "0.1"

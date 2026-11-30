@@ -106,9 +106,9 @@ pub const BUMPS: &[Bump] = &[
     Bump {
         part: Part::Rules,
         version: 6,
-        what: "the ideal range and a reading of 0 are read differently: a CAN log's ideal range that cannot go with its rated range, and a 0 % or a range or energy of 0 beside a figure that says otherwise, are left out",
-        proof: "an_ideal_range_that_cannot_go_with_the_rated_range_is_left_out",
-        proof_file: "crates/timeline/src/sample.rs",
+        what: "a car that charges is not asleep while its buses are quiet, a quiet of under five minutes is no sleep, and a charge goes on across a quiet gap",
+        proof: "an_ac_charge_with_both_buses_quiet_for_ten_minutes_is_one_charge_and_never_asleep",
+        proof_file: "crates/timeline/tests/timeline.rs",
     },
     Bump {
         part: Part::Trust,

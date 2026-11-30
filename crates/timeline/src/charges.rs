@@ -18,12 +18,20 @@ const SPAN_SLACK: f64 = 0.03;
 /// ... or this much (kWh): a few seconds at an edge of a short charge are no reason not to.
 const SPAN_SLACK_KWH: f64 = 0.02;
 
-/// The charges of a run of samples as index ranges `[first, last]` (first and last charging second).
-pub(crate) fn find(seg: &[&Sample], drives: &[(usize, usize)], params: &Params) -> Vec<(usize, usize)> {
+/// The charges of a run of samples as index ranges `[first, last]` (first and last charging second). `carried`: the
+/// stretches of quiet gaps where the car charged on while its buses slept (sorted, as [`crate::states::states`] gives
+/// them: never a sleep, a pause or a hole), so the time in one is no interruption.
+pub(crate) fn find(
+    seg: &[&Sample],
+    drives: &[(usize, usize)],
+    carried: &[(u64, u64)],
+    params: &Params,
+) -> Vec<(usize, usize)> {
     let mut out: Vec<(usize, usize)> = Vec::new();
     for (i, s) in seg.iter().enumerate().filter(|(_, s)| s.charging == Some(true)) {
         if let Some((_, last)) = out.last_mut() {
-            let gap = s.t_ms.saturating_sub(seg[*last].t_ms + 1000);
+            let (from, to) = (seg[*last].t_ms + 1000, s.t_ms);
+            let gap = to.saturating_sub(from).saturating_sub(carried_ms(carried, from, to));
             // (drives are in order: the first one that starts after the last charging second)
             let next_drive = drives.partition_point(|&(a, _)| a <= *last);
             let drive_between = drives.get(next_drive).is_some_and(|&(a, _)| a < i);
@@ -37,6 +45,11 @@ pub(crate) fn find(seg: &[&Sample], drives: &[(usize, usize)], params: &Params) 
         out.push((i, i));
     }
     out
+}
+
+/// How much of `[from, to)` lies in the `carried` stretches (ms).
+fn carried_ms(carried: &[(u64, u64)], from: u64, to: u64) -> u64 {
+    carried.iter().filter(|&&(a, b)| a < to && b > from).map(|&(a, b)| b.min(to).saturating_sub(a.max(from))).sum()
 }
 
 /// A charge from its samples (`s[0]` the first charging second, the last the last one), or `None` when it is too short

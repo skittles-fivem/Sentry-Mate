@@ -1,7 +1,7 @@
 //! `/cars/{car}/now`: the car's newest values. Every value read from the car is `{ value, at_ms }` or null; the
 //! snapshot's own facts (`state`, `since_ms`, `at_ms`, ...) are plain.
 
-use super::{Address, CarRef, PlaceBrief, QResult, car_of, kpa, place_ref, r};
+use super::{Address, CarRef, PlaceBrief, QResult, car_of, charge_eta, kpa, place_ref, r};
 use crate::{Engine, now_ms, records};
 use model::{CarId, ChargeKind, Drive, Gear, Now, Sample, Source, State};
 use serde::Serialize;
@@ -95,8 +95,15 @@ pub struct ChargeNow {
     pub limit_source: Option<V<&'static str>>,
     pub added_kwh: Option<V<f64>>,
     pub limit_pct: Option<V<f64>>,
+    /// The % the charge goes to: the charge limit, or 100 while a battery health test charges.
+    pub target_pct: Option<f64>,
     pub to_full_kwh: Option<V<f64>>,
+    /// Where `to_full_kwh` comes from: `can` (the pack's own figure) or `limit` (the % still to go of the usable pack).
+    pub to_full_kwh_basis: Option<&'static str>,
     pub to_full_min: Option<V<f64>>,
+    /// Where `to_full_min` comes from: `car` (its own estimate), `learned` (this car's own charge curve) or `power`
+    /// (the power now held to the end).
+    pub to_full_basis: Option<&'static str>,
     pub finish_ms: Option<u64>,
     pub charge_id: Option<String>,
 }
@@ -156,11 +163,6 @@ pub struct NowView {
     pub setpoint_left_c: Option<V<f64>>,
     pub setpoint_right_c: Option<V<f64>>,
     pub lv_v: Option<V<f64>>,
-    /// The high-voltage pack's voltage (V) and current (A), from the BMS on the CAN bus. The current is positive
-    /// into the pack (charging, regenerating) and negative out of it (driving, the car running), the other way
-    /// round from the samples' `battery_current_a`.
-    pub pack_v: Option<V<f64>>,
-    pub pack_a: Option<V<f64>>,
     pub location: Option<Location>,
     /// Front left, front right, rear left, rear right when `tyres_slots_mapped`; else 0x219's slots in the car's
     /// own order.
@@ -330,8 +332,28 @@ pub(crate) fn tyres_judged(e: &Engine, car: CarId, s: &Sample) -> QResult<Option
     }))
 }
 
+/// The newest sample shows the car charging: the car says so (or an API input does), or power goes into the pack.
+/// While it AC charges the vehicle and chassis buses may be asleep, so this wins over the car being asleep, for as
+/// long as the timeline takes that word to hold ([`quiet_charging_word`]).
+fn charging_shown(n: &Now) -> bool {
+    n.sample.charging == Some(true) || n.sample.charge_power_kw.is_some_and(|p| p > 0.0)
+}
+
+/// The word of a car whose buses went quiet after its newest sample `n` showed it charging: charging while that
+/// sign holds ([`timeline::charge_carry_ms`]), then asleep, as the timeline has it once rebuilt.
+fn quiet_charging_word(n: &Now, now_ms: u64) -> &'static str {
+    if now_ms.saturating_sub(n.at_ms) < timeline::charge_carry_ms(&n.sample) { "charging" } else { "asleep" }
+}
+
 /// The state word of a Now: driving, charging, parked, asleep or unknown.
 pub fn state_word(n: Option<&Now>) -> &'static str {
+    state_word_at(n, now_ms())
+}
+
+/// [`state_word`] at `now_ms`. The car is asleep only when its buses have been quiet for [`timeline::MIN_ASLEEP_MS`]
+/// (since the newest sample) with no sign of charging: a quiet minute is no sleep, and a charging car is charging
+/// whatever its buses do, until that sign runs out.
+pub(crate) fn state_word_at(n: Option<&Now>, now_ms: u64) -> &'static str {
     let Some(n) = n else { return "unknown" };
     if n.driving {
         return "driving";
@@ -340,6 +362,8 @@ pub fn state_word(n: Option<&Now>) -> &'static str {
     // still: it is parked (online)
     let still = n.sample.gear == Some(Gear::P) || n.sample.speed_kmh == Some(0.0);
     match n.state {
+        Some(State::Asleep) if charging_shown(n) => quiet_charging_word(n, now_ms),
+        Some(State::Asleep) if now_ms.saturating_sub(n.at_ms) < timeline::MIN_ASLEEP_MS => "parked",
         Some(State::Asleep) => "asleep",
         Some(State::Unknown) | None if !still => "unknown",
         _ if n.sample.charging == Some(true) => "charging",
@@ -348,15 +372,56 @@ pub fn state_word(n: Option<&Now>) -> &'static str {
 }
 
 /// The state word of a Now, with the car's newest state spans (newest first): as [`state_word`], but an unknown
-/// state after a log that closed quiet (an asleep span with no frames after the newest sample) is asleep.
+/// state after a log that closed quiet (an asleep span with no frames after the newest sample) is asleep, and a car
+/// that showed charging as its buses went quiet (the newest span asleep, or online with no bus awake after the newest
+/// sample) is charging only while that sign holds.
 pub(crate) fn state_word_with(n: Option<&Now>, spans: &[model::StateSpan]) -> &'static str {
-    let word = state_word(n);
-    let Some(n) = n.filter(|n| !n.driving && matches!(n.state, Some(State::Unknown) | None)) else { return word };
-    let slept = spans
-        .iter()
-        .find(|s| s.state != State::Unknown)
-        .is_some_and(|s| s.state == State::Asleep && s.end_ms >= n.at_ms);
-    if slept { "asleep" } else { word }
+    state_word_with_at(n, spans, now_ms())
+}
+
+fn state_word_with_at(n: Option<&Now>, spans: &[model::StateSpan], now_ms: u64) -> &'static str {
+    let word = state_word_at(n, now_ms);
+    let Some(n) = n.filter(|n| !n.driving) else { return word };
+    // the newest span that is not unknown, when it goes on past the newest sample
+    let newest = spans.iter().find(|s| s.state != State::Unknown).filter(|s| s.end_ms >= n.at_ms);
+    // the buses went quiet after the newest sample: asleep, or the online stretch of a quiet gap (no bus awake, from
+    // SMO's logs alone)
+    let quiet = n.state == Some(State::Asleep)
+        || newest.is_some_and(|s| {
+            s.state == State::Asleep
+                || (s.state == State::Online
+                    && s.buses.is_empty()
+                    && s.inputs.without_smo() == model::Inputs::NONE
+                    && s.start_ms >= n.at_ms)
+        });
+    if quiet && charging_shown(n) {
+        return quiet_charging_word(n, now_ms);
+    }
+    let slept = matches!(n.state, Some(State::Unknown) | None) && newest.is_some_and(|s| s.state == State::Asleep);
+    // (asleep as in [`state_word_at`]: not before the buses were quiet long enough)
+    if slept && now_ms.saturating_sub(n.at_ms) >= timeline::MIN_ASLEEP_MS { "asleep" } else { word }
+}
+
+/// When the car's state word next changes with no new data (after `now_ms`): the quiet buses become a sleep
+/// ([`timeline::MIN_ASLEEP_MS`] after the newest sample), or the last sign of charging runs out
+/// ([`timeline::charge_carry_ms`]). `None`: it does not. A sleeping car sends nothing, so the engine sends the car's
+/// Now once more then.
+pub(crate) fn state_changes_at(n: Option<&Now>, spans: &[model::StateSpan], now_ms: u64) -> Option<u64> {
+    let first = n?;
+    let word = state_word_with_at(n, spans, now_ms);
+    let mut at = [
+        first.at_ms.saturating_add(timeline::MIN_ASLEEP_MS),
+        first.at_ms.saturating_add(timeline::charge_carry_ms(&first.sample)),
+    ];
+    at.sort_unstable();
+    at.into_iter().filter(|&t| t > now_ms).find(|&t| state_word_with_at(n, spans, t) != word)
+}
+
+/// [`state_changes_at`] of the car now, from its stored Now and newest spans.
+pub(crate) fn state_changes(e: &Engine, car: CarId) -> Option<u64> {
+    let n = e.db().entry(car).ok()??.summary.now;
+    let spans = super::timeline::newest_spans(e, car, 8).ok()?;
+    state_changes_at(n.as_ref(), &spans, now_ms())
 }
 
 pub(crate) fn gear_word(g: Gear) -> &'static str {
@@ -527,6 +592,118 @@ fn possible_odometer(km: Option<f64>) -> Option<f64> {
     km.filter(|k| (0.0..=2.0e6).contains(k))
 }
 
+/// The input a live charge row was made from: SMO's CAN unless it has none of its own (a car that an API input
+/// alone reads).
+fn charge_origin(c: &model::Charge) -> model::Origin {
+    if c.inputs.is_empty() || c.inputs.contains(model::Input::Smo) {
+        return model::Origin::Smo;
+    }
+    model::Input::apis().find(|i| c.inputs.contains(*i)).map_or(model::Origin::Smo, model::Origin::from)
+}
+
+/// What [`charge_figures`] reads of a charge under way.
+struct ChargeCtx<'a> {
+    s: &'a Sample,
+    /// The wall clock, and the time of the newest sample.
+    now: u64,
+    at: u64,
+    /// The live charge row of the charge under way.
+    current: Option<&'a model::Charge>,
+    limit: Option<V<f64>>,
+    /// When the car's own time to full and energy to go were sent.
+    time_at: At,
+    to_go_at: At,
+    api_added: Option<V<f64>>,
+    api_min: Option<V<f64>>,
+}
+
+/// A figure with when and from where.
+type Figure = Option<(f64, At)>;
+
+/// How old the car's own time to full may be by the wall clock before it is not used (ms).
+const CAR_ETA_FRESH_MS: u64 = 600_000;
+/// How far (battery %) past its charge limit a car that goes on charging must be to count as charging to full.
+const PAST_LIMIT_PCT: f64 = 1.0;
+
+/// The time to full from the wall clock now, and when the charge is done, of a figure of `minutes` made at `made`:
+/// the time counts down from the figure's own time, so a Now that stopped (a quiet AC charge, logs that come late)
+/// does not move the end later. A figure whose end has passed while the charge is not done says nothing any more
+/// (it is dropped: not a "0 min" or "done now" the car has not reached). A charge that is done (0 min) has no end.
+fn time_left(minutes: f64, made: u64, now: u64) -> Option<(f64, Option<u64>)> {
+    if minutes <= 0.0 {
+        return Some((0.0, None));
+    }
+    let finish = made + (minutes * 60_000.0) as u64;
+    let left = finish.checked_sub(now).filter(|l| *l > 0)?;
+    Some(((left as f64 / 60_000.0).round().max(1.0), Some(finish)))
+}
+
+/// The figures of a charge under way: the energy added, the energy still to add, the time to full, and what they rest
+/// on ([`charge_eta`]).
+fn charge_figures(
+    e: &Engine,
+    car: CarId,
+    x: &ChargeCtx,
+) -> QResult<(Figure, Figure, Figure, Option<u64>, charge_eta::Eta)> {
+    let s = x.s;
+    // (a figure worked out here is of the newest sample it was worked out from)
+    let mine = At(x.at, model::Origin::Smo);
+    let test = super::health_test::ongoing(e, car, x.now)?.is_some_and(|(t, _)| t.phase == model::HealthPhase::Charge);
+    // a car that goes on charging clearly past its limit is charging to full (Service mode's battery test does,
+    // also before the test is found)
+    // the battery % to work the figures out with: the car's, else Sentry Mate's estimate (never shown as the %)
+    let soc = s.car_soc().or(s.extra.soc_estimate);
+    let past_limit = soc.zip(x.limit.as_ref()).is_some_and(|(soc, l)| soc > l.value + PAST_LIMIT_PCT);
+    let test = test || past_limit;
+    let learned = charge_eta::learned(e, car, x.current.map(|c| c.id), x.now).ok();
+    // the pack's own usable energy (full pack less the buffer), else what this car's charges say it is
+    let own = s.extra.full_pack_kwh.zip(s.extra.buffer_kwh).map(|(f, b)| f - b).filter(|u| (10.0..250.0).contains(u));
+    let usable = own.or_else(|| learned.as_ref().and_then(|l| l.usable_kwh));
+    // the car's own time to full: CAN's (while fresh), else the Tesla API's; a 0 only when nothing else says
+    let fresh = |at: At| at.0 + CAR_ETA_FRESH_MS >= x.now;
+    let can_min = s.extra.time_to_full_min.filter(|_| fresh(x.time_at)).map(|m| (m, x.time_at));
+    let api_min = x.api_min.as_ref().map(|v| (v.value, At(v.at_ms, v.origin))).filter(|(_, at)| fresh(*at));
+    let car_min = [can_min, api_min].into_iter().flatten().find(|(m, _)| *m > 0.0);
+    let eta = charge_eta::Charging {
+        soc,
+        limit_pct: x.limit.as_ref().map(|l| l.value),
+        to_full: test,
+        power_kw: s.charge_power_kw,
+        kind: s.charge_kind,
+        usable_kwh: usable,
+        can_to_go_kwh: s.extra.energy_to_charge_kwh,
+        car_min: car_min.map(|(m, _)| m),
+        curve: learned.as_ref().and_then(|l| l.curve(s.charge_kind)),
+    }
+    .eta();
+    // the energy added since the charge started: the charge row's (the pack's counter, else the charge power added
+    // up), so the card says what the timeline's row says; else the Tesla API's count of the session (its own
+    // measure, from when the car began, which can differ from the pack's), else the % moved since the start over the
+    // pack's usable energy
+    let row = x.current.and_then(|c| c.energy_added_kwh.map(|k| (k, At(c.end_ms, charge_origin(c)))));
+    let api = x.api_added.as_ref().map(|v| (v.value, At(v.at_ms, v.origin)));
+    let added = row
+        .or(api)
+        .or_else(|| {
+            let (start, soc) = (x.current?.start_soc?, soc?);
+            Some((((soc - start).max(0.0) / 100.0 * usable?), mine))
+        })
+        .map(|(k, at)| (((k * 100.0).round() / 100.0), at));
+    let to_full_kwh = eta.to_add_kwh.map(|k| match eta.to_add_basis {
+        Some(charge_eta::ToAddBasis::Can) => (k, x.to_go_at),
+        _ => (k, mine),
+    });
+    // the time to full counts down from the figure's own time: the car's estimate from when the car sent it, the
+    // learned and the power ones from the sample they were worked out from
+    let figure = eta.minutes.map(|m| match (eta.basis, car_min) {
+        (Some(charge_eta::Basis::Car), Some((_, at))) => (m, at),
+        _ => (m, mine),
+    });
+    let left = figure.and_then(|(m, at)| time_left(m, at.0, x.now).map(|(left, finish)| ((left, at), finish)));
+    let (to_full_min, finish_ms) = left.map_or((None, None), |(m, f)| (Some(m), f));
+    Ok((added, to_full_kwh, to_full_min, finish_ms, eta))
+}
+
 /// The car's Now.
 pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
     let c = car_of(e, car)?;
@@ -585,7 +762,7 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
         energy_kwh: r(d.energy_used_kwh, 3),
     });
     let charging = s.charging == Some(true);
-    let charge_id = current_charge.map(|ch| ch.id.to_string());
+    let charge_id = current_charge.as_ref().map(|ch| ch.id.to_string());
     // the buses: those of the newest awake span while the car is awake, else none
     let awake_now = matches!(state, "driving" | "charging" | "parked");
     let online = spans.iter().find(|s| s.state == State::Online);
@@ -599,6 +776,31 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
                 Bus { bus: "chassis", awake: on("can1"), at_ms: at },
             ]
         }
+    };
+    let charge_status = s.extra.charge_status.as_deref().and_then(charge_status_word);
+    let charging_now = charging || charge_status == Some("charging");
+    let limit_pct = vf(s.extra.charge_limit_pct, 0, t("extra.charge_limit_pct"))
+        .or_else(|| m.and_then(|m| vf(m.charge_limit_soc, 0, api_at)));
+    // (while the car does not charge, the charge's figures are all null: a time to full the car still sends after
+    // the charge ended, or before it starts, is no time to full)
+    let (added, to_full_kwh, to_full_min, finish_ms, eta) = if charging_now {
+        charge_figures(
+            e,
+            car,
+            &ChargeCtx {
+                s: &s,
+                now,
+                at,
+                current: current_charge.as_ref(),
+                limit: limit_pct,
+                time_at: t("extra.time_to_full_min"),
+                to_go_at: t("extra.energy_to_charge_kwh"),
+                api_added: first(&|m| m.charge_energy_added_kwh, 2),
+                api_min: m.and_then(|m| vf(m.minutes_to_full_charge, 0, api_at)),
+            },
+        )?
+    } else {
+        (None, None, None, None, charge_eta::Eta::default())
     };
     let charge = ChargeNow {
         status: v(s.extra.charge_status.as_deref().and_then(charge_status_word), t("extra.charge_status"))
@@ -616,13 +818,14 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
             s.extra.charge_limit_source.as_deref().and_then(limit_source_word),
             t("extra.charge_limit_source"),
         ),
-        added_kwh: if charging { first(&|m| m.charge_energy_added_kwh, 2) } else { None },
-        limit_pct: vf(s.extra.charge_limit_pct, 0, t("extra.charge_limit_pct"))
-            .or_else(|| m.and_then(|m| vf(m.charge_limit_soc, 0, api_at))),
-        to_full_kwh: None,
-        to_full_min: vf(s.extra.time_to_full_min, 0, t("extra.time_to_full_min"))
-            .or_else(|| m.filter(|_| charging).and_then(|m| vf(m.minutes_to_full_charge, 0, api_at))),
-        finish_ms: None,
+        added_kwh: added.map(|(k, at)| V { value: k, at_ms: at.0, origin: at.1 }),
+        limit_pct,
+        target_pct: eta.target_pct,
+        to_full_kwh: to_full_kwh.map(|(k, at)| V { value: k, at_ms: at.0, origin: at.1 }),
+        to_full_kwh_basis: eta.to_add_basis.map(charge_eta::ToAddBasis::word),
+        to_full_min: to_full_min.map(|(m, at)| V { value: m, at_ms: at.0, origin: at.1 }),
+        to_full_basis: eta.basis.map(charge_eta::Basis::word),
+        finish_ms,
         charge_id,
     };
     let mut reasons = Vec::new();
@@ -688,10 +891,21 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
         gear: v(s.gear.map(gear_word), t("gear")),
         speed_kph: vf(s.speed_kmh, 1, t("speed_kmh")),
         power_kw: vf(s.battery_power_kw, 1, t("battery_power_kw")),
-        soc_pct: vf(s.soc, 1, t("soc")),
+        // the car's own figure alone, at its own time (the screen's, else an API's `battery_level`); none: "—"
+        soc_pct: vf(s.car_soc(), 1, t("soc")),
         soc_bms_pct: vf(s.soc_bms, 1, t("soc_bms")),
-        usable_soc_pct: vf(s.extra.usable_soc, 1, t("extra.usable_soc"))
-            .or_else(|| m.and_then(|m| vf(m.usable_battery_level, 1, api_at))),
+        // (the car's usable % reads 0 while the screen's % is well above it, as in a charge that has just begun: no
+        // reading, not a usable battery of 0 %)
+        usable_soc_pct: vf(
+            s.extra.usable_soc.filter(|u| *u >= 1.0 || s.car_soc().is_none_or(|p| p < 5.0)),
+            1,
+            t("extra.usable_soc"),
+        )
+        .or_else(|| {
+            m.and_then(|m| {
+                vf(m.usable_battery_level.filter(|u| *u >= 1.0 || s.car_soc().is_none_or(|p| p < 5.0)), 1, api_at)
+            })
+        }),
         range_km: vf(s.range_km, 1, t("range_km")),
         ideal_range_km: vf(s.ideal_range_km, 1, t("ideal_range_km")),
         est_range_km: vf(est_range, 1, t("energy_remaining_kwh")),
@@ -705,9 +919,6 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
         setpoint_left_c: None,
         setpoint_right_c: None,
         lv_v: vf(s.lv_voltage_v, 2, t("lv_voltage_v")),
-        pack_v: vf(s.battery_voltage_v, 1, t("battery_voltage_v")),
-        // (`+ 0.0`: no -0 A)
-        pack_a: vf(s.battery_current_a.map(|a| -a + 0.0), 1, t("battery_current_a")),
         location,
         tyres_kpa: [0, 1, 2, 3].map(|i| v(kpa(s.tpms_bar[i]), t("tpms_bar"))),
         tyres_slots_mapped: s.extra.tires_mapped == Some(true),
@@ -743,7 +954,8 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
                     .or_else(|| m.and_then(|m| v(m.climate_on.map(|on| climate_word(on, m.preconditioning)), api_at))),
                 "battery_preconditioning": can(x.preconditioning_battery, "preconditioning_battery")
                     .or_else(|| m.and_then(|m| v(m.preconditioning, api_at))),
-                "keep_warm": null,
+                "keep_warm": can(x.keep_warm, "keep_warm"),
+                "battery_health_test": super::health_test::now_flag(e, car)?,
                 "accessory_power": null, "parking_brake": null, "reduced_range": null,
                 "doors": {
                     "fl": can(x.door_fl, "door_fl"), "fr": can(x.door_fr, "door_fr"),
@@ -809,6 +1021,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_time_to_full_counts_down_from_the_figures_own_time_and_a_passed_end_is_dropped() {
+        const MIN: u64 = 60_000;
+        let made = 1_000 * MIN;
+        // read when it was made: the figure itself
+        assert_eq!(time_left(90.0, made, made), Some((90.0, Some(made + 90 * MIN))));
+        // a Now that stopped 30 minutes ago: the end stays where it was and the time left goes down
+        assert_eq!(time_left(90.0, made, made + 30 * MIN), Some((60.0, Some(made + 90 * MIN))));
+        // its end passed while the charge is not done: no figure, not "0 min" or "done now"
+        assert_eq!(time_left(90.0, made, made + 90 * MIN), None);
+        assert_eq!(time_left(90.0, made, made + 200 * MIN), None);
+        // under a minute left is a minute
+        assert_eq!(time_left(90.0, made, made + 89 * MIN + 50_000), Some((1.0, Some(made + 90 * MIN))));
+        // done: 0 min and no end
+        assert_eq!(time_left(0.0, made, made + 200 * MIN), Some((0.0, None)));
+    }
+
     fn span(state: State, start_ms: u64, end_ms: u64) -> StateSpan {
         StateSpan {
             car: 1,
@@ -836,5 +1065,85 @@ mod tests {
         assert_eq!(state_word_with(Some(&n), &spans), "asleep");
         // the newest non-unknown span is online: parked
         assert_eq!(state_word_with(Some(&n), &spans[2..]), "parked");
+    }
+
+    const MIN: u64 = timeline::MIN_ASLEEP_MS;
+
+    #[test]
+    fn a_charging_car_is_charging_even_with_quiet_buses() {
+        // the newest span is asleep (the buses are quiet), but the car shows charging: charging wins, whichever
+        // input says so
+        let n = now(State::Asleep, Some(Gear::P), None);
+        let late = n.at_ms + 10 * MIN;
+        assert_eq!(state_word_at(Some(&n), late), "asleep");
+        for set in [(|s: &mut Sample| s.charging = Some(true)) as fn(&mut Sample), |s| s.charge_power_kw = Some(11.0)] {
+            let mut c = now(State::Asleep, Some(Gear::P), None);
+            set(&mut c.sample);
+            assert_eq!(state_word_at(Some(&c), late), "charging");
+            assert_eq!(state_word_at(Some(&c), c.at_ms + 1000), "charging");
+        }
+        // the same with the state not yet worked out after the quiet log (unknown, then asleep after the sample)
+        let mut c = now(State::Unknown, Some(Gear::P), None);
+        c.sample.charging = Some(true);
+        let spans = [span(State::Unknown, 20_000, 21_000), span(State::Asleep, 10_500, 20_000)];
+        assert_eq!(state_word_with_at(Some(&c), &spans, late), "charging");
+    }
+
+    #[test]
+    fn a_quiet_shorter_than_the_minimum_is_not_asleep_yet() {
+        let n = now(State::Asleep, Some(Gear::P), None);
+        assert_eq!(state_word_at(Some(&n), n.at_ms + 55_000), "parked");
+        assert_eq!(state_word_at(Some(&n), n.at_ms + MIN - 1), "parked");
+        assert_eq!(state_word_at(Some(&n), n.at_ms + MIN), "asleep");
+        let n = now(State::Unknown, Some(Gear::P), None);
+        let spans = [span(State::Unknown, 20_000, 21_000), span(State::Asleep, 10_500, 20_000)];
+        assert_eq!(state_word_with_at(Some(&n), &spans, n.at_ms + 55_000), "parked");
+        assert_eq!(state_word_with_at(Some(&n), &spans, n.at_ms + MIN), "asleep");
+    }
+
+    #[test]
+    fn a_charge_sign_before_the_buses_went_quiet_runs_out() {
+        // no time to full: the sign holds for the longest carry, then the car is asleep
+        let mut n = now(State::Asleep, Some(Gear::P), None);
+        n.sample.charging = Some(true);
+        let cap = timeline::MAX_CHARGE_CARRY_MS;
+        assert_eq!(state_word_at(Some(&n), n.at_ms + cap - 1), "charging");
+        assert_eq!(state_word_at(Some(&n), n.at_ms + cap), "asleep");
+        // 20 minutes to full: those and the slack
+        n.sample.extra.time_to_full_min = Some(20.0);
+        let carry = timeline::charge_carry_ms(&n.sample);
+        assert_eq!(carry, 35 * 60_000);
+        assert_eq!(state_word_at(Some(&n), n.at_ms + carry - 1), "charging");
+        assert_eq!(state_word_at(Some(&n), n.at_ms + carry), "asleep");
+        // the timeline's online stretch of the quiet gap (no bus awake, SMO's logs alone) after the newest sample
+        // says the same, though the stored state is online
+        n.state = Some(State::Online);
+        let mut quiet = span(State::Online, 10_900, 11_000);
+        quiet.inputs = model::Inputs::SMO;
+        let mut awake = span(State::Online, 0, 10_900);
+        awake.buses = vec!["can0".into()];
+        let spans = [quiet, awake.clone()];
+        assert_eq!(state_word_with_at(Some(&n), &spans, n.at_ms + carry - 1), "charging");
+        assert_eq!(state_word_with_at(Some(&n), &spans, n.at_ms + carry), "asleep");
+        // a car still awake (the newest span has its buses) charges on whatever the time
+        assert_eq!(state_word_with_at(Some(&n), &[awake], n.at_ms + 10 * carry), "charging");
+    }
+
+    #[test]
+    fn the_state_word_changes_when_the_quiet_becomes_a_sleep_or_the_charge_sign_runs_out() {
+        let n = now(State::Asleep, Some(Gear::P), None);
+        assert_eq!(state_changes_at(Some(&n), &[], n.at_ms + 1000), Some(n.at_ms + MIN));
+        assert_eq!(state_changes_at(Some(&n), &[], n.at_ms + MIN), None, "asleep: nothing changes");
+        let mut c = n.clone();
+        c.sample.charging = Some(true);
+        let carry = timeline::charge_carry_ms(&c.sample);
+        assert_eq!(state_changes_at(Some(&c), &[], c.at_ms + 1000), Some(c.at_ms + carry));
+        assert_eq!(state_changes_at(Some(&c), &[], c.at_ms + carry), None);
+        // a car awake does not change on its own
+        let mut d = now(State::Online, Some(Gear::P), None);
+        assert_eq!(state_changes_at(Some(&d), &[], d.at_ms + 1000), None);
+        d.driving = true;
+        assert_eq!(state_changes_at(Some(&d), &[], d.at_ms + 1000), None);
+        assert_eq!(state_changes_at(None, &[], 0), None);
     }
 }

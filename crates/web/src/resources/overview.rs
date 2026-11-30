@@ -23,7 +23,7 @@
 //!
 //! **New inputs** appear on their own: the list is built by going through [`Input::ALL`] with a `match` on every
 //! input, and through [`Other::ALL`] for the connections that are not inputs, so a new one does not compile until it
-//! has its rows. The Wall Connectors (an input, but no car's: not in [`Input::ALL`]) have a row each after them.
+//! has its rows.
 
 use super::mqtt::{self as mqtt_res, Publisher};
 use super::release::CheckState;
@@ -98,7 +98,6 @@ pub enum Kind {
     Teslafi,
     TeslamateMqtt,
     TeslamateDb,
-    WallConnector,
     Mqtt,
     Tiles,
     Geocoding,
@@ -113,7 +112,6 @@ impl Kind {
             Kind::Teslafi => "teslafi",
             Kind::TeslamateMqtt => "teslamate_mqtt",
             Kind::TeslamateDb => "teslamate_db",
-            Kind::WallConnector => "wall_connector",
             Kind::Mqtt => "mqtt",
             Kind::Tiles => "tiles",
             Kind::Geocoding => "geocoding",
@@ -316,12 +314,8 @@ fn collect(app: &AppState, now: u64) -> Vec<Row> {
             Input::TeslaApi => rows.extend(tesla_rows(app)),
             Input::TeslafiApi => rows.extend(teslafi_rows(app)),
             Input::TeslamateLocal => rows.extend(teslamate_rows(app)),
-            // (not in Input::ALL: below)
-            Input::WallConnector => {}
         }
     }
-    // the Wall Connectors: an input, but no car's (not in Input::ALL)
-    rows.extend(wall_connector_rows(app));
     for o in Other::ALL {
         rows.push(match o {
             Other::Mqtt => mqtt_row(app, e.as_deref(), now),
@@ -593,51 +587,6 @@ fn teslamate_rows(app: &AppState) -> Vec<Row> {
         DbState::Error => d.set(Status::Problem, Some("catchup_failed")),
     }
     vec![m, d]
-}
-
-/// One row per Wall Connector: its reads (vitals every 5 s while a car is plugged in, every minute otherwise).
-fn wall_connector_rows(app: &AppState) -> Vec<Row> {
-    let Ok(svc) = app.service::<super::wall_connector::WallConnectorService>() else { return Vec::new() };
-    let running = svc.running();
-    let mut out = Vec::new();
-    for (c, st) in svc.list() {
-        let mut r = Row::new(
-            format!("wall_connector:{}", c.id),
-            Kind::WallConnector,
-            format!("Wall Connector {}", c.name),
-            "requests",
-            super::wall_connector::FIX_LINK,
-        );
-        r.car = match c.cars.as_slice() {
-            [one] => Some(*one),
-            _ => None,
-        };
-        r.last_ok_ms = st.last_contact_ms;
-        r.next_ms = st.next_ms;
-        r.pace_s = (st.pace_s > 0).then_some(st.pace_s);
-        r.last_error =
-            st.last_error.as_ref().map(|e| Error { code: e.code.clone(), message: e.message.clone(), at_ms: e.at_ms });
-        r.reading = Reading {
-            count: Some(st.reads),
-            errors: Some(st.errors),
-            error_at: r.last_error.as_ref().map(|e| e.at_ms),
-            ..Reading::default()
-        };
-        use wallconnector::State as S;
-        match st.state {
-            _ if c.paused => r.set(Status::Paused, None),
-            S::Paused => r.set(Status::Paused, None),
-            _ if !running => r.set(Status::Off, Some("not_running")),
-            S::Checking => r.set(Status::Idle, Some("checking")),
-            S::Ok if st.session.is_some() => r.set(Status::Live, Some("charging")),
-            S::Ok => r.set(Status::Live, None),
-            S::NoApi => r.set(Status::Problem, Some("no_api")),
-            S::Unreachable => r.set(Status::Problem, Some("unreachable")),
-            S::Error => r.set(Status::Problem, Some("error")),
-        }
-        out.push(r);
-    }
-    out
 }
 
 /// The MQTT broker the server publishes to.

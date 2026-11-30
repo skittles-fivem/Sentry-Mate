@@ -8,11 +8,12 @@
 
 use serde::{Deserialize, Serialize};
 
-pub mod charge_kind;
 pub mod gps;
+pub mod health;
 pub mod off_can;
 pub mod vehicle;
 
+pub use health::{HealthDetected, HealthOutcome, HealthPhase, HealthTest};
 pub use off_can::{OffCan, OffCanNow, Sourced};
 
 pub type CarId = u32;
@@ -93,21 +94,12 @@ pub enum Input {
     TeslafiApi,
     /// The owner's own TeslaMate server, read live over its MQTT broker (and its database for catch-up).
     TeslamateLocal,
-    /// A Tesla Wall Connector (Gen 3) on the owner's network: the charger's side of a charge (energy from the wall,
-    /// current, voltage, phases), kept as its own series and session log by the `wallconnector` crate. Not a car's
-    /// input: it is in none of [`Input::ALL`], a [`SourceOrder`] or a row's [`Inputs`], and never feeds a car's
-    /// history; its values are shown beside a charge, labelled as its own.
-    WallConnector,
 }
 
 impl Input {
     /// Every input, in the order they win by default where two cover the same time (a car's [`SourceOrder`] may
     /// set another): SMO, then the Tesla API, then TeslaFi, then the local TeslaMate.
     pub const ALL: [Input; 4] = [Input::Smo, Input::TeslaApi, Input::TeslafiApi, Input::TeslamateLocal];
-
-    /// Every input, the Wall Connector's (no car's input) too.
-    pub const EVERY: [Input; 5] =
-        [Input::Smo, Input::TeslaApi, Input::TeslafiApi, Input::TeslamateLocal, Input::WallConnector];
 
     /// The inputs other than SMO (the APIs), in [`Input::ALL`]'s order.
     pub fn apis() -> impl Iterator<Item = Input> {
@@ -121,8 +113,6 @@ impl Input {
             Input::TeslaApi => 1,
             Input::TeslafiApi => 2,
             Input::TeslamateLocal => 3,
-            // past Input::ALL: no per-input array of a car holds it
-            Input::WallConnector => 4,
         }
     }
 
@@ -217,7 +207,6 @@ impl Input {
             Input::TeslaApi => "Tesla API",
             Input::TeslafiApi => "TeslaFi",
             Input::TeslamateLocal => "local TeslaMate",
-            Input::WallConnector => "Wall Connector",
         }
     }
 
@@ -228,11 +217,9 @@ impl Input {
             Input::TeslaApi => "tesla_api",
             Input::TeslafiApi => "teslafi_api",
             Input::TeslamateLocal => "teslamate_local",
-            Input::WallConnector => "wall_connector",
         }
     }
 
-    /// The input of a word, of a car's inputs only ([`Input::ALL`]: never the Wall Connector).
     pub fn from_word(w: &str) -> Option<Input> {
         Input::ALL.into_iter().find(|i| i.word() == w)
     }
@@ -355,8 +342,6 @@ pub enum Origin {
     TeslaApi,
     TeslafiApi,
     TeslamateLocal,
-    /// A Wall Connector's own readings ([`Input::WallConnector`]).
-    WallConnector,
     Import(ImportSite),
 }
 
@@ -368,7 +353,6 @@ impl Origin {
             Origin::TeslaApi => "tesla_api",
             Origin::TeslafiApi => "teslafi_api",
             Origin::TeslamateLocal => "teslamate_local",
-            Origin::WallConnector => "wall_connector",
             Origin::Import(_) => "import",
         }
     }
@@ -396,7 +380,6 @@ impl Origin {
             Origin::TeslaApi => "Data from the Tesla API".into(),
             Origin::TeslafiApi => "Data from TeslaFi".into(),
             Origin::TeslamateLocal => "Data from local TeslaMate".into(),
-            Origin::WallConnector => "Data from the Wall Connector".into(),
             Origin::Import(s) => format!("Imported from {}", s.name()),
         }
     }
@@ -407,7 +390,6 @@ impl Origin {
             Origin::TeslaApi => "the Tesla API".into(),
             Origin::TeslafiApi => "TeslaFi".into(),
             Origin::TeslamateLocal => "local TeslaMate".into(),
-            Origin::WallConnector => "the Wall Connector".into(),
             Origin::Import(s) => s.name().into(),
         }
     }
@@ -447,7 +429,6 @@ impl From<Input> for Origin {
             Input::TeslaApi => Origin::TeslaApi,
             Input::TeslafiApi => Origin::TeslafiApi,
             Input::TeslamateLocal => Origin::TeslamateLocal,
-            Input::WallConnector => Origin::WallConnector,
         }
     }
 }
@@ -468,9 +449,6 @@ pub enum Stream {
     Teslamate,
     /// From a TeslaFi import (dir `teslafi`).
     Teslafi,
-    /// A Wall Connector's readings (the `wallconnector` crate's own files, `wall-connector`): no car's stream, in
-    /// none of [`Stream::ALL`], [`Stream::LIVE`] or [`Stream::IMPORTED`], never in a car's series.
-    WallConnector,
 }
 
 impl Stream {
@@ -486,9 +464,7 @@ impl Stream {
     /// Whether it holds imported points.
     pub fn is_imported(self) -> bool {
         match self {
-            Stream::Smo | Stream::TeslaApi | Stream::TeslafiApi | Stream::TeslamateLocal | Stream::WallConnector => {
-                false
-            }
+            Stream::Smo | Stream::TeslaApi | Stream::TeslafiApi | Stream::TeslamateLocal => false,
             Stream::Teslamate | Stream::Teslafi => true,
         }
     }
@@ -503,8 +479,6 @@ impl Stream {
             Stream::TeslamateLocal => 3,
             Stream::Teslamate => 4,
             Stream::Teslafi => 5,
-            // past Stream::ALL: no per-stream array of a car holds it
-            Stream::WallConnector => 6,
         }
     }
 
@@ -517,7 +491,6 @@ impl Stream {
             Stream::TeslamateLocal => "teslamate-local",
             Stream::Teslamate => "teslamate",
             Stream::Teslafi => "teslafi",
-            Stream::WallConnector => "wall-connector",
         }
     }
 
@@ -529,7 +502,6 @@ impl Stream {
             Stream::TeslamateLocal => Origin::TeslamateLocal,
             Stream::Teslamate => Origin::Import(ImportSite::Teslamate),
             Stream::Teslafi => Origin::Import(ImportSite::Teslafi),
-            Stream::WallConnector => Origin::WallConnector,
         }
     }
 
@@ -560,7 +532,6 @@ impl From<Input> for Stream {
             Input::TeslaApi => Stream::TeslaApi,
             Input::TeslafiApi => Stream::TeslafiApi,
             Input::TeslamateLocal => Stream::TeslamateLocal,
-            Input::WallConnector => Stream::WallConnector,
         }
     }
 }
@@ -690,17 +661,24 @@ pub enum ChargeKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SocBasis {
-    /// The car's own screen figure (`UI_SOC` on a Model 3/Y), checked against the pack's energy where it sends it.
+    /// The car's own screen figure (`UI_uSOE`, else `SOCUI292`, on a Model 3/Y; `SOCUI302` on a legacy S/X).
     Screen,
     /// The pack's energy (0x352): (energy remaining less the buffer) over (full pack less the buffer), because the
-    /// screen figure did not follow it.
+    /// screen figure was not there.
     BmsEnergy,
-    /// The rated range against the range at a % checked earlier in the same log, because the screen figure did not
-    /// follow it and the pack's energy was not there.
+    /// The rated range against the range at a % shown earlier in the same log, because neither the screen figure
+    /// nor the pack's energy was there.
     RatedRange,
 }
 
 impl SocBasis {
+    /// Whether the % is Sentry Mate's own estimate (the pack's energy, the rated range), not a figure the car shows.
+    /// An estimate is for working things out with (capacity, efficiency, a charge's time to full); it is never shown as
+    /// the battery %.
+    pub fn is_estimate(self) -> bool {
+        matches!(self, SocBasis::BmsEnergy | SocBasis::RatedRange)
+    }
+
     pub fn word(self) -> &'static str {
         match self {
             SocBasis::Screen => "screen",
@@ -725,9 +703,11 @@ pub struct Sample {
     pub gear: Option<Gear>,
     pub odometer_km: Option<f64>,
     /// Battery % as the car's screen shows it, or worked out from the pack's energy or the rated range where the
-    /// screen's own figure does not follow them ([`Sample::soc_basis`] says which).
+    /// screen's own figure is not there ([`Sample::soc_basis`] says which; [`Sample::car_soc`] is the car's figure
+    /// alone, what is shown as the battery %).
     pub soc: Option<f64>,
-    /// What `soc` rests on (none: an older row, or an input that only sends a %).
+    /// What `soc` rests on (none: an API input, which sends the car's own `battery_level`, or a point stored before
+    /// the basis was kept).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soc_basis: Option<SocBasis>,
     /// Battery % from the battery controller (may differ from the screen; kept for checking).
@@ -762,6 +742,14 @@ pub struct Sample {
     /// the stored points: only the car's Now and MQTT use them. Absent in JSON when none is known.
     #[serde(default, skip_serializing_if = "SampleExtra::is_empty")]
     pub extra: SampleExtra,
+}
+
+impl Sample {
+    /// The battery % as the car itself shows it: the screen's figure on CAN, or an API input's `battery_level`; never
+    /// Sentry Mate's own estimate ([`SocBasis::is_estimate`]). What the battery % shown anywhere is read from.
+    pub fn car_soc(&self) -> Option<f64> {
+        self.soc.filter(|_| !self.soc_basis.is_some_and(SocBasis::is_estimate))
+    }
 }
 
 /// The less frequent values of a [`Sample`], each decoded from a named DBC signal (never guessed): `None` when the car
@@ -818,6 +806,11 @@ pub struct SampleExtra {
     /// Usable state of energy, %.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usable_soc: Option<f64>,
+    /// Sentry Mate's own estimate of the battery % (the pack's energy, else the rated range) from SMO's newest sample
+    /// that had no screen figure. The Now only: what its figures are worked out with where the car's own % is not
+    /// there; never shown as the battery % ([`Sample::soc`] of the Now is the car's figure alone).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub soc_estimate: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugged_in: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -860,10 +853,44 @@ pub struct SampleExtra {
     pub tires_mapped: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub energy_at_destination_kwh: Option<f64>,
+    /// The energy the pack still takes to reach the car's charge limit, kWh (`BMS_energyToChargeComplete`, 0x352).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_to_charge_kwh: Option<f64>,
+    /// The energy the pack keeps back below 0 %, kWh (`BMS_energyBuffer`, 0x352): the full pack less this is usable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer_kwh: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub navigating: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update_installing: Option<bool>,
+    // The values the battery health test is told by. Unlike the other values here these are kept in the stored
+    // points (as is `plugged_in`), so a test is found from the stored history.
+    /// The battery's nominal full pack energy, kWh (0x352 page 0): what the Service mode's health test measures.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_pack_kwh: Option<f64>,
+    /// The battery controller's state, as the DBC's code (`BMS_state`: 0 standby, 1 drive, 2 support, 3 charge, ...
+    /// 8 test, 10 diag).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bms_state: Option<u8>,
+    /// The high voltage state, as the DBC's code (`BMS_hvState`: 0 down ... 4 up for charge, 6 up).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bms_hv_state: Option<u8>,
+    /// The charge status as the DBC's code (`BMS_uiChargeStatus`: 0 disconnected, 1 no power, 2 about to charge, 3
+    /// charging, 4 complete, 5 stopped); [`SampleExtra::charge_status`] is its word.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bms_charge_status: Option<u8>,
+    /// The battery controller asks to keep the pack warm (`BMS_keepWarmRequest`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_warm: Option<bool>,
+    /// The power of the pack's PTC heaters, kW (left and right current times the heater voltage).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ptc_kw: Option<f64>,
+    /// The car is actively heating the battery (`VCFRONT_isActiveHeatingBattery`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub battery_heating_active: Option<bool>,
+    /// What the thermal system asks of the waste heat (`VCFRONT_wasteHeatRequestType`: 0 none, 1 partial, 2 full).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waste_heat_type: Option<u8>,
 }
 
 /// The AC phases in use from the phase count the Tesla API gives (`charger_phases`, which TeslaFi and TeslaMate pass

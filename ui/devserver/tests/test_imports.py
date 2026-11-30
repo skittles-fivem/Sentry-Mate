@@ -21,7 +21,7 @@ def chunk(data, offset, total, sha=None):
 class Imports(ServerCase):
     def test_1_seeded_import_matches_history(self):
         items = self.c.get("/api/v1/imports")["items"]
-        self.assertEqual([x["id"] for x in items], ["im1", "im4", "im3", "im2"])
+        self.assertEqual([x["id"] for x in items], ["im1", "im2"])
         im = self.c.get("/api/v1/imports/im1")
         self.assertEqual(im["status"], "done")
         tm = self.c.get("/api/v1/cars/c3/totals?source=teslamate")
@@ -102,7 +102,7 @@ class Imports(ServerCase):
         self.assertEqual(rep["tables"]["cars"]["imported"], 1)
         self.assertEqual([x["tm_car"] for x in rep["cars"]], [1])  # the left-out car is not in the report
         self.assertEqual([x["match"] for x in c.get(f"{url}/cars")["items"]], ["c3", "leave_out"])  # still matchable
-        self.assertEqual([x["id"] for x in c.get("/api/v1/imports")["items"]], [jid, "im1", "im4", "im3", "im2"])
+        self.assertEqual([x["id"] for x in c.get("/api/v1/imports")["items"]], [jid, "im1", "im2"])
         actions = [x["action"] for x in c.get("/api/v1/audit?limit=20")["items"]]
         for want in ("import-created", "import-uploaded", "import-cars", "import-started"):
             self.assertIn(want, actions)
@@ -403,10 +403,8 @@ class ImportHolds(ServerCase):
         self.assertEqual([(h["hold"], h["status"]) for h in im["needs_car"]], [("h1", "waiting")])
         rows = c.get("/api/v1/imports/im2/cars")["items"]
         self.assertEqual([(r["match"], r["needs_car"]) for r in rows], [("c1", False), ("needs_car", True)])
-        holds = c.get("/api/v1/import-holds")["items"]
-        self.assertEqual(holds[0]["hold"], "h1")
-        self.assertIsNone(holds[0]["suggest"], "Grey Seal's odometer fits no car here")
-        c.error("POST", "/api/v1/import-holds/h999", 404, "no_such_hold", body={"match": "c2"})
+        self.assertEqual([h["hold"] for h in c.get("/api/v1/import-holds")["items"]], ["h1"])
+        c.error("POST", "/api/v1/import-holds/h9", 404, "no_such_hold", body={"match": "c2"})
         c.error("POST", "/api/v1/import-holds/h1", 422, "invalid", body={"match": "c99"})
         out = c.json("POST", "/api/v1/import-holds/h1", {"match": "ignore"})
         self.assertEqual((out["hold"]["status"], out["move"]), ("ignored", None))
@@ -417,34 +415,3 @@ class ImportHolds(ServerCase):
         self.assertEqual(im["moves"][-1]["kind"], "assigned")
         log = c.get("/api/v1/audit?limit=20")["items"]
         self.assertIn("import-rows-moved", [r["action"] for r in log])
-
-    def test_many_lots_suggested_and_given_a_car_at_once(self):
-        c = self.c
-        holds = [h for h in c.get("/api/v1/import-holds")["items"] if h["import"] in ("im3", "im4")]
-        # 47 lots of one day, no name, from two TeslaFi files; each one's odometer fits Maple's history alone
-        self.assertEqual(len(holds), 47)
-        self.assertEqual(sum(h["rows"] for h in holds if h["import"] == "im3"), 844)
-        self.assertEqual(sum(h["rows"] for h in holds if h["import"] == "im4"), 93)
-        self.assertEqual({(h["name"], h["status"]) for h in holds}, {(None, "waiting")})
-        self.assertEqual({str(h["suggest"]) for h in holds}, {str({"car": "c2", "why": "odometer"})})
-        ids = [h["hold"] for h in holds if h["import"] == "im3"]
-        # all or none: one lot that does not exist, or a bad body, changes nothing
-        c.error("POST", "/api/v1/import-holds", 404, "no_such_hold", body={"holds": ids + ["h999"], "match": "c2"})
-        c.error("POST", "/api/v1/import-holds", 400, "bad_input", body={"holds": [], "match": "c2"})
-        c.error("POST", "/api/v1/import-holds", 400, "bad_input", body={"holds": [ids[0], ids[0]], "match": "c2"})
-        c.error("POST", "/api/v1/import-holds", 422, "invalid", body={"holds": ids, "match": "c99"})
-        self.assertEqual({h["status"] for h in c.get("/api/v1/import-holds")["items"] if h["hold"] in ids}, {"waiting"})
-        before = len(c.get("/api/v1/audit?limit=200")["items"])
-        out = c.json("POST", "/api/v1/import-holds", {"holds": ids, "match": "c2"})
-        self.assertEqual((out["count"], out["move"]["rows"], out["move"]["to_name"]), (40, 844, "Maple"))
-        self.assertEqual({h["status"] for h in out["holds"]}, {"assigned"})
-        log = c.get("/api/v1/audit?limit=200")["items"]
-        self.assertEqual(len(log), before + 1, "one audit entry for the whole group")
-        self.assertEqual(log[0]["action"], "import-rows-moved")
-        self.assertIn("844 rows", log[0]["summary"])
-        self.assertIn("40 lots", log[0]["summary"])
-        self.assertEqual(len(c.get("/api/v1/imports/im3")["moves"]), 40)
-        c.error("POST", "/api/v1/import-holds", 409, "already_assigned", body={"holds": ids[:2], "match": "wait"})
-        rest = [h["hold"] for h in holds if h["import"] == "im4"]
-        out = c.json("POST", "/api/v1/import-holds", {"holds": rest, "match": "ignore"})
-        self.assertEqual(({h["status"] for h in out["holds"]}, out["move"]), ({"ignored"}, None))

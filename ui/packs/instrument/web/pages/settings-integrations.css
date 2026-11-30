@@ -366,24 +366,3 @@
 .inv-list .num { font-variant-numeric: tabular-nums; text-align: right; }
 :root[data-phone] .inv-list li { grid-template-columns: minmax(0, 1fr) auto; }
 :root[data-phone] .inv-list li .faint { grid-column: 1; grid-row: 2; }
-
-/* the Wall Connector section (#wall-connector, pages/wall-connector.js) */
-.wc-plain { display: flex; align-items: flex-start; gap: round(0.375rem, var(--e)); margin: 0; }
-.wc-plain .ico { flex: none; margin-top: 0; }
-.wc-form > [hidden] { display: none; }
-.wc-add .si-test:empty { display: none; }
-.wc-test-line { align-items: flex-start; flex-wrap: nowrap; }
-.wc-test-line .ico { flex: none; margin-top: round(0.1875rem, var(--e)); }
-.wc-cars { border: 0; margin: 0; padding: 0; min-width: 0; display: flex; flex-direction: column; gap: round(0.375rem, var(--e)); }
-.wc-cars legend { padding: 0; margin-bottom: round(0.25rem, var(--e)); }
-.wc-cars-list { display: flex; flex-wrap: wrap; gap: round(0.375rem, var(--e)) round(1.125rem, var(--e)); }
-.wc-cars .form-hint, .wc-cars .form-error { margin: 0; }
-.wc-alerts { display: flex; flex-direction: column; gap: round(0.375rem, var(--e)); }
-.wc-alert { display: flex; align-items: flex-start; gap: round(0.5rem, var(--e)); margin: 0; padding: round(0.5rem, var(--e)) round(0.75rem, var(--e)); border: 1px solid var(--warm-line); border-radius: round(0.5rem, var(--e)); background: var(--warm-soft); font-size: max(0.8125rem, var(--fs-floor)); overflow-wrap: anywhere; }
-.wc-alert .ico { flex: none; margin-top: 0; color: var(--warm-ink); }
-.wc-now, .wc-life { display: flex; flex-direction: column; gap: round(0.625rem, var(--e)); padding-top: round(1rem, var(--e)); border-top: 1px solid var(--line); min-width: 0; }
-.wc-conn > .kv { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, round(22rem, var(--e))), 1fr)); gap: round(0.875rem, var(--e)) round(2rem, var(--e)); }
-.wc-conn .kv dd { white-space: normal; overflow-wrap: anywhere; }
-.wc-warn .metric-value { color: var(--warm-ink); }
-.wc-conn .ta-acc-title .faint { display: inline-flex; }
-.wc-report-link { margin-left: auto; }

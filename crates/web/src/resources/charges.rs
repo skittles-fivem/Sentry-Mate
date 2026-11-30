@@ -94,25 +94,7 @@ async fn detail(
     p: Params,
 ) -> ApiResult<Response> {
     let id = charge_id(&path)?;
-    let app2 = app.clone();
-    answer(&app, &p, "charge", move |e| {
-        let detail = q::charges::charge(e, car, id)?;
-        // the energy from the wall, where a Wall Connector session overlaps the charge (worked out as it is read)
-        let wall_connector = match e.db().get::<model::Charge>(car, id) {
-            Ok(Some(ch)) => super::wall_connector::wall_of_charge(&app2, e, &ch),
-            _ => Value::Null,
-        };
-        Ok(WithWall { detail, wall_connector })
-    })
-    .await
-}
-
-/// A charge's detail with its energy from the wall ([`super::wall_connector::wall_of_charge`]; `null` without).
-#[derive(serde::Serialize)]
-struct WithWall<T> {
-    #[serde(flatten)]
-    detail: T,
-    wall_connector: Value,
+    answer(&app, &p, "charge", move |e| q::charges::charge(e, car, id)).await
 }
 
 async fn curve(

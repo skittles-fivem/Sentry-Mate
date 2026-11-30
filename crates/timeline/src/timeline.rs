@@ -31,8 +31,9 @@ use serde::{Deserialize, Serialize};
 /// last odometer reading the car cannot have driven to is passed over; a GPS step that ends standing is left out
 /// only when it is short or starts standing too; charging shorter than [`Params::min_charge_ms`] that added less
 /// than [`Params::min_charge_kwh`] is no charge.
-/// 6: a CAN ideal range that cannot go with the rated range beside it is left out ([`crate::sample::ideal_range`]),
-/// and so is a 0 %, range or energy beside a figure that says otherwise ([`crate::sample::drop_false_zeros`]).
+/// 6: a car that charges is not asleep while its buses are quiet (for as long as its last sign of charging holds,
+/// [`crate::charge_carry_ms`]), and a quiet that ends within [`crate::MIN_ASLEEP_MS`] is no sleep; a charge goes on
+/// across a quiet gap, never across a pause or a hole.
 pub const RULES_VERSION: u32 = 6;
 
 /// A drive's id: the car in the high 32 bits, its start (s since 1970) in the low ones. The same drive rebuilt keeps
@@ -299,7 +300,8 @@ fn pieces(spans: &[StateSpan], from_ms: u64, to_ms: u64, params: &Params) -> Vec
 pub fn build(input: &Input<'_>, params: &Params) -> Timeline {
     let (car, from_ms, to_ms) = (input.car, input.from_ms, input.to_ms);
     let logs: Vec<&LogFacts> = input.logs.iter().collect();
-    let smo = states(car, from_ms, to_ms, &logs, input.holes, params);
+    let samples = sorted(input.samples, from_ms, to_ms);
+    let (smo, carried) = states(car, from_ms, to_ms, &logs, input.holes, &samples, params);
     // a window with only the API's data names the API on the unknown spans it leaves
     let api_only =
         input.logs.is_empty() && input.holes.is_empty() && (!input.api.is_empty() || !input.marks.is_empty());
@@ -316,7 +318,6 @@ pub fn build(input: &Input<'_>, params: &Params) -> Timeline {
         model::Inputs::SMO
     };
     let mut t = Timeline { states: with_api(smo, input.api, unknown_inputs, &input.order), ..Timeline::default() };
-    let samples = sorted(input.samples, from_ms, to_ms);
 
     // the pieces between settled spans, cut again at their idle cut points
     let mut parts = Vec::new();
@@ -391,7 +392,7 @@ pub fn build(input: &Input<'_>, params: &Params) -> Timeline {
                 }
             })
             .collect();
-        for (i, j) in charges::find(seg, &found, params) {
+        for (i, j) in charges::find(seg, &found, &carried, params) {
             // where the car is: samples since the last drive that ended before the charge
             let since = found.iter().filter(|&&(_, e)| e < i).map(|&(_, e)| e + 1).max().unwrap_or(0);
             if let Some(mut c) = charges::make(car, &seg[i..=j], &seg[since..i], &params_of(i, j), holds_of(i, j)) {

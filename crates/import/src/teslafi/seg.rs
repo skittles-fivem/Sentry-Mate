@@ -18,11 +18,6 @@ pub(crate) const CHARGE_GAP_MS: u64 = 6 * 3_600_000;
 pub(crate) const ONLINE_GAP_MS: u64 = 60 * 60_000;
 /// Power is integrated only over gaps up to this.
 const INTEGRATE_GAP_MS: u64 = 5 * 60_000;
-/// A charge whose `charge_energy_added` read at least this (kWh) at its first poll, with nothing earlier to base it
-/// on, may hold an earlier charge's energy ([`Agg::added`]).
-const STALE_COUNTER_KWH: f64 = 1.0;
-/// ... which it does when the counter then moved no more than this (kWh) over the charge.
-const FLICKER_KWH: f64 = 0.5;
 /// Polls standing still in gear held while it is not known yet whether the drive goes on.
 const MAX_STANDING_POLLS: usize = 256;
 
@@ -161,12 +156,6 @@ pub struct Agg {
     pub added_base: Option<f64>,
     #[serde(default)]
     pub charge_kind: Option<ChargeKind>,
-    /// The most AC phases and the highest charger voltage its charging polls gave: what tells the kind when
-    /// `fast_charger_present` was blank ([`model::charge_kind`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phases_max: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub volts_max: Option<f64>,
     #[serde(default)]
     pub out_sum: f64,
     #[serde(default)]
@@ -220,11 +209,6 @@ impl Agg {
             added_max: p.energy_added_kwh.filter(|_| kind == Kind::Charge),
             added_base: None,
             charge_kind: if kind == Kind::Charge { p.kind } else { None },
-            phases_max: p
-                .phases
-                .filter(|_| kind == Kind::Charge && p.charging)
-                .and_then(|n| model::api_phases(f64::from(n))),
-            volts_max: p.charger_voltage_v.filter(|_| kind == Kind::Charge && p.charging),
             out_sum: p.outside_temp_c.unwrap_or(0.0),
             out_n,
             in_sum: p.inside_temp_c.unwrap_or(0.0),
@@ -289,10 +273,7 @@ impl Agg {
         self.power_min = min(self.power_min, later.power_min);
         self.cpower_max = max(self.cpower_max, later.cpower_max);
         self.added_max = max(self.added_max, later.added_max);
-        // (`later`'s base, what the counter held before it began, is this one's own energy: only what the counter
-        // held before this one began is a base, so `self.added_base` stays)
-        self.phases_max = max(self.phases_max, later.phases_max);
-        self.volts_max = max(self.volts_max, later.volts_max);
+        self.added_base = self.added_base.or(later.added_base);
         self.charge_kind = match (self.charge_kind, later.charge_kind) {
             (Some(ChargeKind::Dc), _) | (_, Some(ChargeKind::Dc)) => Some(ChargeKind::Dc),
             (a, b) => a.or(b),
@@ -375,38 +356,18 @@ impl Agg {
 
     /// The energy a charge added: the highest `charge_energy_added` of its polls, less what the counter had before it
     /// began ([`Agg::added_base`]).
-    ///
-    /// With no earlier reading to base it on (the first poll of an import, or after polls with no counter), a counter
-    /// that already held [`STALE_COUNTER_KWH`] or more at the charge's first poll and then hardly moved
-    /// ([`FLICKER_KWH`]) holds an earlier charge's energy: a "Charging" flicker at the limit, which added only the
-    /// little it moved, not the whole earlier charge again.
     fn added(&self) -> Option<f64> {
         let max = self.added_max?;
-        Some(match (self.added_base, self.first.added) {
-            (Some(b), _) if b <= max => max - b,
-            (None, Some(f)) if f >= STALE_COUNTER_KWH && f <= max && max - f <= FLICKER_KWH => max - f,
+        Some(match self.added_base {
+            Some(b) if b <= max => max - b,
             _ => max,
-        })
-    }
-
-    /// The charger: as the polls said, else told from their phases, voltage and power ([`model::charge_kind`]).
-    fn kind(&self) -> Option<ChargeKind> {
-        self.charge_kind.or_else(|| {
-            let hints = model::charge_kind::KindHints {
-                phases: self.phases_max,
-                charger_voltage_v: self.volts_max,
-                power_kw: self.cpower_max,
-                place: None,
-                charging_ms: Some(self.end_ms.saturating_sub(self.start_ms)),
-            };
-            model::charge_kind::infer_charge_kind(&hints).map(|(k, _)| k)
         })
     }
 
     pub fn charge(&self) -> Charge {
         let r3 = |x: f64| (x * 1000.0).round() / 1000.0;
-        let kind = self.kind();
-        let used = (kind != Some(ChargeKind::Dc) && self.energy_seen && self.energy > 0.0).then(|| r3(self.energy));
+        let used = (self.charge_kind != Some(ChargeKind::Dc) && self.energy_seen && self.energy > 0.0)
+            .then(|| r3(self.energy));
         Charge {
             id: 0,
             car: 0,
@@ -415,7 +376,7 @@ impl Agg {
             position: self.first_pos.as_ref().and_then(Snap::position),
             place: None,
             address: None,
-            kind,
+            kind: self.charge_kind,
             energy_added_kwh: self.added().map(r3),
             energy_used_kwh: used,
             energy_spans: None,
@@ -484,17 +445,6 @@ pub(crate) struct Run {
 impl Run {
     pub fn new() -> Run {
         Run { was_parked: true, ..Run::default() }
-    }
-
-    /// A run that begins after polls read earlier, whose newest `charge_energy_added` was `last_added`: the counter
-    /// may still hold it (a charge opened before it is read again counts only what comes on top of it).
-    pub fn after(last_added: Option<f64>) -> Run {
-        Run { last_added, ..Run::new() }
-    }
-
-    /// The newest `charge_energy_added` of its polls (or carried on from before them).
-    pub fn last_added(&self) -> Option<f64> {
-        self.last_added
     }
 
     fn close(&mut self, a: Agg, out: &mut Vec<Out>) {

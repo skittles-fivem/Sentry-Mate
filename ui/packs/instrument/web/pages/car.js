@@ -27,7 +27,7 @@ import { srcMark, srcText, inputsLine } from '../core/source.js';
 import { dataNote } from '../shared/teslafi-data.js';
 import { vehicleInfoPanel } from './vehicle-info.js';
 import { batteryRange, batteryHigh, coldSpell, snowVariant, COLD, COLD_BUCKET_MS, COLD_LOOKBACK_MS } from './battery-temp.js';
-import { wallNowBlock } from './wall-connector-live.js';
+import { bannerWords } from './health-test-words.js';
 
 export const id = 'car';
 export const css = true;
@@ -51,6 +51,9 @@ const AWAKE = {
   accessory_power: ['Accessory power', 'Power to the outlets is kept on.'],
 };
 const CHARGE_STATUS = { disconnected: 'Unplugged', no_power: 'Plugged in, no power', about_to_charge: 'Plugged in, waiting', charging: 'Charging', complete: 'Charge complete', stopped: 'Stopped' };
+// where the energy still to add and the time to full come from (the Now's charge.to_full_kwh_basis, to_full_basis)
+const TO_ADD_BY = { can: 'the car’s own figure', limit: 'from the battery %' };
+const TO_FULL_BY = { car: 'the car’s own estimate', learned: 'by this car’s past charges', power: 'at the power now' };
 const LIMIT_BY = { pilot: 'the station', station: 'the station', cable: 'the cable', car: 'the car', screen: "the car's setting" };
 const ACTIVITY = { driving: 'Driving', charging: 'Charging', online: 'Parked, awake', online_vehicle_bus_only: 'Awake, vehicle bus only', asleep: 'Asleep', unknown: 'Unknown (no data)', updating: 'Updating' };
 const CLIMATE = { off: 'Off', on: 'On', precondition: 'Preconditioning', overheat_protect: 'Overheat protection' };
@@ -193,6 +196,7 @@ export async function mount(ctx) {
   const head = h('div');
   const inputsSlot = h('div', { class: 'now-inputs' });
   const banner = h('div');
+  const htBanner = h('div'); // while the car runs Tesla's Service mode battery health test
   const gaugeSlot = h('section', { class: 'panel gauge-panel', 'aria-label': 'Battery and range' });
   const mapEl = h('div', { class: 'map', role: 'img', 'aria-label': `Map: where ${car.name} is` });
   const placeCard = h('div', { class: 'glass-card place-card' });
@@ -204,7 +208,7 @@ export async function mount(ctx) {
   const rowMore = h('div', { class: 'now-row now-row--3' });
   const windowSlot = h('div', { class: 'car-window' });
 
-  replace(root, head, inputsSlot, banner,
+  replace(root, head, inputsSlot, banner, htBanner,
     h('div', { class: 'now-hero' }, gaugeSlot, mapPanel, todaySlot),
     h('div', { class: 'now-panels' }, rowLive, rowMore),
     windowSlot, vehicleInfoPanel(ctx));
@@ -276,21 +280,20 @@ export async function mount(ctx) {
       'Values below are from then; one recorded earlier still shows its own age.')));
   }
 
-  /* ---------- the gauge panel */
-  // the pack's voltage and current (the BMS on the CAN bus), each with the age of its reading; the current named into
-  // or out of the pack; "—" with why while the BMS sent none
-  function packStats(n) {
-    const pa = val(n.pack_a);
-    const why = 'No reading: the battery management system’s voltage and current come only from a CAN log';
-    const dir = pa == null ? 'pack current' : Math.abs(pa) < 0.05 ? 'none into or out of the pack' : pa > 0 ? 'into the pack' : 'out of the pack';
-    return h('div', { class: 'gauge-stats gauge-stats--pack' },
-      metric('Pack voltage', val(n.pack_v) == null ? null : aged(n.pack_v, format(val(n.pack_v), 'voltage'), n.at_ms), null, { size: 'sm', explain: 'high-voltage battery', why }),
-      metric('Pack current', pa == null ? null : aged(n.pack_a, format(Math.abs(pa), 'current'), n.at_ms), null, { size: 'sm', explain: dir, why }));
+  // Tesla's Service mode battery health test: the car drains its pack on purpose while parked, so the draw is not a fault
+  function paintHealthTest() {
+    const w = bannerWords(now.flags?.battery_health_test, tz);
+    redraw(htBanner, h('div', { class: 'stale-banner ht-banner', role: 'status', hidden: !w },
+      icon('battery'),
+      w ? h('p', null, h('b', null, `${w.lead} `), `${w.text} `, h('a', { class: 'link', href: `${ctx.link('battery')}#health-test` }, 'See the test on Battery')) : null));
   }
 
+  /* ---------- the gauge panel */
   function paintGauge() {
     const n = now, c = n.charge || {};
     const soc = val(n.soc_pct), usable = val(n.usable_soc_pct);
+    // the car's own figure keeps its own time: one well older than the newest data says how old it is
+    const socAt = at(n.soc_pct), socOld = soc != null && socAt != null && n.at_ms != null && n.at_ms - socAt > 10 * 60000;
     const ideal = getUnits().range === 'ideal';
     const rangePair = ideal ? n.ideal_range_km : n.range_km;
     const limit = val(c.limit_pct);
@@ -320,7 +323,8 @@ export async function mount(ctx) {
         }, g, label,
         h('div', { class: 'gauge-center' },
           h('div', { class: 'gauge-soc' }, soc != null ? format(soc, 'percent', { unit: false }) : '—', h('sup', null, '%')),
-          usable != null && soc != null && Math.abs(usable - soc) >= 0.5 ? h('div', { class: 'gauge-caption gauge-usable', title: 'The cold battery locks part of the charge; this much can be used now.' }, `${pct(usable)} usable`, via(n.usable_soc_pct)) : null,
+          socOld ? h('div', { class: 'gauge-caption', title: `Recorded ${ago(socAt)}${n.soc_pct.sources?.[0]?.label ? `; ${n.soc_pct.sources[0].label}` : ''}` }, `as of ${ago(socAt)}`) : null,
+          usable != null && soc != null && (usable > 0 || soc < 5) && Math.abs(usable - soc) >= 0.5 ? h('div', { class: 'gauge-caption gauge-usable', title: 'The cold battery locks part of the charge; this much can be used now.' }, `${pct(usable)} usable`, via(n.usable_soc_pct)) : null,
           h('div', { class: 'gauge-range', cover: ['summary.stat.range_preferred', 'overview.stat.range', 'nr.dash.ideal-range'] }, aged(rangePair, format(val(rangePair), 'range'), n.at_ms)),
           h('div', { class: 'gauge-caption' }, `${ideal ? 'ideal' : 'rated'} range${n.stale ? ', last known' : ''}`))),
         h('div', { class: 'gauge-status' }, pills)),
@@ -328,7 +332,6 @@ export async function mount(ctx) {
         metric('Charge limit', limit == null ? null : withVia(c.limit_pct, quantity(limit, 'percent')), null, { size: 'sm', cover: ['summary.stat.charge_limit', 'nr.dash.charge-limit'], why: val(c.plugged) ? 'Not sent yet' : 'Not plugged in' }),
         metric('In the pack', val(n.energy_remaining_kwh), 'energy', { size: 'sm', explain: 'energy remaining' }),
         metric('Full charge', full, 'range', { size: 'sm', explain: 'range at 100 %' })),
-      packStats(n),
       h('div', { class: 'gauge-est', cover: ['summary.stat.range_estimated', 'nr.dash.est-range'] },
         h('span', null, "Sentry Mate's estimate: "), h('b', null, format(val(n.est_range_km), 'range')),
         h('span', { class: 'faint' }, n.est_basis === 'wh_per_km_30d' ? ' · energy left over the last 30 days’ consumption' : ' · from energy left and recent consumption')));
@@ -574,7 +577,8 @@ export async function mount(ctx) {
     const vehicle = panel({ title: 'Vehicle', icon: 'car', cover: 'nr.dash.panel.car-status' },
       kv([
         ['Speed', aged(n.speed_kph, format(speedV, 'speed'), newest), { icon: 'steer', cover: 'summary.stat.speed', title: n.state === 'driving' ? 'Speed the car shows' : 'Standing still' }],
-        ['Power', aged(n.power_kw, h('span', null, format(powerV, 'power'), powerV != null && powerV < -0.05 ? h('span', { class: 'faint' }, n.state === 'driving' || n.driving ? ' regen' : ' into the pack') : null), newest), { icon: 'bolt', title: 'Power out of the battery; below zero is regen or charging.' }],
+        // (the server's power is out of the pack, so below zero it flows in: shown as its size with which way it goes)
+        ['Power', aged(n.power_kw, h('span', null, format(powerV != null && powerV < -0.05 ? -powerV : powerV, 'power'), powerV != null && powerV < -0.05 ? h('span', { class: 'faint' }, n.state === 'driving' || n.driving ? ' regen' : ' into the pack') : null), newest), { icon: 'bolt', title: 'Power out of the battery, or into it while it charges or regenerates. Into the pack is less than from the charger: the car uses some, and while charging it may heat the battery.' }],
         ['12 V battery', aged(n.lv_v, format(val(n.lv_v), 'voltage'), newest), { icon: 'battery' }],
         ['Odometer', h('a', { class: 'link', href: ctx.link('statistics'), title: 'Distance over time on Statistics' }, format(val(n.odometer_km), 'odometer')), { icon: 'odo', cover: ['summary.stat.odometer', 'overview.stat.odometer', 'overview.link.mileage'] }],
         ['Software', h('a', { class: 'link', href: ctx.link('software'), title: sw.version ? `Version ${srcWord || 'from another input'}${sw.version_since_ms ? `, since ${formatDate(sw.version_since_ms, tz, { weekday: false })}` : ''} (the car sends no version text on CAN)` : `Not known: ${swFrom}` }, sw.version || 'not known'), { icon: 'chip', cover: ['summary.stat.version', 'overview.stat.firmware', 'overview.link.updates'] }],
@@ -604,42 +608,29 @@ export async function mount(ctx) {
 
     // status flags: each door and lid by name; a pair keeps its label and value together and wraps whole
     const flagPair = ([k, v]) => h('div', { class: 'flag' }, h('dt', null, k), h('dd', null, v));
-    // "—" only where there is no reading at all, and it says so
-    const NO_READING = 'No reading: the car has not reported this (no CAN message or API value carries it yet).';
-    const dash = (why = NO_READING) => h('span', { class: 'faint', title: why }, '—');
-    const yes = (pair, on = 'Open', off = 'Closed', warn = true) => { const v = val(pair); return v == null ? dash() : v ? (warn ? h('span', { class: 'warn' }, on) : on) : off; };
-    // a cold battery: the car's own flag where it sends one, else the estimate from the pack's temperature (the
-    // Temperatures card's snowflake)
-    const coldCell = () => {
-      const rr = val(f.reduced_range);
-      if (rr != null) return rr ? h('span', { class: 'warn' }, 'Range reduced') : 'No';
-      const bc = val(n.battery_c);
-      if (typeof bc !== 'number') return dash('No reading: neither a cold-battery signal nor a battery temperature has come from the car.');
-      const est = `Estimated from the battery temperature (${format(bc, 'temperature')}): cold below ${format(COLD.on_c, 'temperature')}, warm again above ${format(COLD.off_c, 'temperature')}. The car sends no cold-battery flag of its own.`;
-      return coldNow().cold ? h('span', { class: 'warn', title: est }, 'Cold (estimated)') : h('span', { title: est }, 'No');
-    };
+    const yes = (pair, on = 'Open', off = 'Closed', warn = true) => { const v = val(pair); return v == null ? '—' : v ? (warn ? h('span', { class: 'warn' }, on) : on) : off; };
     const doors = f.doors || {};
     const anyDoor = ['fl', 'fr', 'rl', 'rr'].some((k) => val(doors[k])) || val(f.trunk) || val(f.frunk);
     const flags = panel({ title: 'Doors and modes', icon: 'lock', cover: ['summary.flag.doors_open'] },
       h('dl', { class: 'flag-grid' },
         [['Front left door', yes(doors.fl)], ['Front right door', yes(doors.fr)], ['Rear left door', yes(doors.rl)], ['Rear right door', yes(doors.rr)],
-          ['Trunk', yes(f.trunk)], ['Frunk', yes(f.frunk)], ['Liftgate', val(f.liftgate_deg) ? h('span', { class: 'warn' }, `open ${format(val(f.liftgate_deg), 'degrees')}`) : val(f.liftgate_deg) === 0 ? 'Closed' : dash()],
+          ['Trunk', yes(f.trunk)], ['Frunk', yes(f.frunk)], ['Liftgate', val(f.liftgate_deg) ? h('span', { class: 'warn' }, `open ${format(val(f.liftgate_deg), 'degrees')}`) : val(f.liftgate_deg) === 0 ? 'Closed' : '—'],
           ['Charge port', yes(f.charge_port_open)],
-          [h('span', { cover: 'summary.flag.plugged_in' }, 'Cable'), val(c.plugged) == null ? dash() : val(c.plugged) ? h('span', { class: 'warn' }, 'Plugged in') : 'Unplugged'],
-          [h('span', { cover: 'summary.flag.reduced_range', title: 'Part of the charge is locked by a cold battery' }, 'Cold battery'), coldCell()],
+          [h('span', { cover: 'summary.flag.plugged_in' }, 'Cable'), val(c.plugged) == null ? '—' : val(c.plugged) ? h('span', { class: 'warn' }, 'Plugged in') : 'Unplugged'],
+          [h('span', { cover: 'summary.flag.reduced_range', title: 'Part of the charge is locked by a cold battery' }, 'Cold battery'), val(f.reduced_range) == null ? '—' : val(f.reduced_range) ? h('span', { class: 'warn' }, 'Range reduced') : 'No'],
         ].map(flagPair)),
       h('dl', { class: 'flag-grid flag-grid--modes' },
         [[h('span', { cover: 'summary.flag.sentry_mode' }, 'Sentry'), withVia(f.sentry, yes(f.sentry, 'On', 'Off'))],
-          [h('span', { cover: 'summary.flag.sentry_recording', title: 'A guess: the screen and cameras woke while Sentry was on. Not a confirmed event.' }, 'Sentry event (guess)'), val(f.sentry_event_guess) ? h('span', { class: 'warn' }, 'Likely') : val(f.sentry_event_guess) === false || val(f.sentry) === false ? 'No' : dash('Not guessed: the screen and cameras have not been read while Sentry was on.')],
-          [h('span', { cover: 'summary.flag.preconditioning' }, 'Climate'), withVia(f.climate, CLIMATE[val(f.climate)] || dash())],
+          [h('span', { cover: 'summary.flag.sentry_recording', title: 'A guess: the screen and cameras woke while Sentry was on. Not a confirmed event.' }, 'Sentry event (guess)'), val(f.sentry_event_guess) ? h('span', { class: 'warn' }, 'Likely') : 'No'],
+          [h('span', { cover: 'summary.flag.preconditioning' }, 'Climate'), withVia(f.climate, CLIMATE[val(f.climate)] || '—')],
           ['Battery preconditioning', withVia(f.battery_preconditioning, yes(f.battery_preconditioning, 'On', 'Off'))],
-          [h('span', { cover: 'summary.flag.dog_mode' }, 'Keep climate'), withVia(f.keep_climate, KEEP[val(f.keep_climate)] || dash())],
+          [h('span', { cover: 'summary.flag.dog_mode' }, 'Keep climate'), withVia(f.keep_climate, KEEP[val(f.keep_climate)] || '—')],
           ['Battery kept warm', yes(f.keep_warm, 'On', 'Off', false)],
-          [h('span', { cover: 'summary.flag.driver_present' }, 'Someone in the car'), withVia(f.user_present, val(f.user_present) == null ? dash() : val(f.user_present) ? 'Yes' : 'No')],
-          [h('span', { cover: ['summary.flag.service_mode', 'summary.state.in_service'] }, 'Service mode'), val(f.service_mode) ? h('span', { class: 'warn' }, now.location?.place ? `On, at ${now.location.place.name}` : 'On') : val(f.service_mode) === false ? 'Off' : dash()],
+          [h('span', { cover: 'summary.flag.driver_present' }, 'Someone in the car'), withVia(f.user_present, val(f.user_present) == null ? '—' : val(f.user_present) ? 'Yes' : 'No')],
+          [h('span', { cover: ['summary.flag.service_mode', 'summary.state.in_service'] }, 'Service mode'), val(f.service_mode) ? h('span', { class: 'warn' }, now.location?.place ? `On, at ${now.location.place.name}` : 'On') : val(f.service_mode) === false ? 'Off' : '—'],
           ['Accessory power', yes(f.accessory_power, 'On', 'Off')],
           ['Centre display', yes(f.display_on, 'On', 'Off', false)],
-          ['Parking brake', val(f.parking_brake) == null ? dash() : val(f.parking_brake) ? 'On' : 'Off'],
+          ['Parking brake', val(f.parking_brake) == null ? '—' : val(f.parking_brake) ? 'On' : 'Off'],
         ].map(flagPair)),
       h('p', { class: 'note' }, anyDoor ? h('b', null, 'Something is open. ') : null, 'Doors, trunk, frunk and liftgate are read on the CAN bus. Locks and windows are not on it: they come from the Tesla API or TeslaFi, below, when the car has one.'));
 
@@ -690,13 +681,11 @@ export async function mount(ctx) {
       metric('Power', val(chg.power_kw) == null ? null : withVia(chg.power_kw, quantity(val(chg.power_kw), 'power')), null, { size: 'sm', why: charging ? 'No reading' : 'Not charging', cover: ['summary.stat.charger_power', 'nr.dash.charging-power', 'overview.stat.charging_power'] }),
       metric('Volts', val(chg.volts_v), 'voltage', { size: 'sm', why: charging ? 'No reading' : 'Not charging', cover: 'overview.stat.ac_voltage', explain: val(chg.kind) === 'dc' ? "the charger's" : null }),
       metric('Amps', val(chg.amps_a), 'current', { size: 'sm', why: charging ? 'No reading' : 'Not charging', cover: 'nr.dash.charging-current', explain: val(chg.phases) ? `${val(chg.phases)} ${val(chg.phases) === 1 ? 'phase' : 'phases'}${val(chg.pilot_a) ? `, station allows ${format(val(chg.pilot_a), 'current')}` : ''}${LIMIT_BY[val(chg.limit_source)] && !['pilot', 'station'].includes(val(chg.limit_source)) ? `; held by ${LIMIT_BY[val(chg.limit_source)]}` : ''}` : null }),
-      metric('Added', val(chg.added_kwh) == null ? null : withVia(chg.added_kwh, quantity(val(chg.added_kwh), 'energy')), null, { size: 'sm', cover: 'summary.stat.energy_added', why: 'No charge under way' }),
+      metric('Added', val(chg.added_kwh) == null ? null : withVia(chg.added_kwh, quantity(val(chg.added_kwh), 'energy')), null, { size: 'sm', cover: 'summary.stat.energy_added', explain: val(chg.added_kwh) != null && charging ? 'since this charge began' : null, why: charging ? 'Not known yet' : 'No charge under way' }),
       metric('Charge limit', val(chg.limit_pct) == null ? null : withVia(chg.limit_pct, quantity(val(chg.limit_pct), 'percent')), null, { size: 'sm', cover: 'summary.stat.charge_limit', explain: val(chg.limit_pct) != null ? 'set on the car' : null, why: plugged ? 'Not sent yet' : 'Not plugged in' }),
-      metric('Still to add', val(chg.to_full_kwh), 'energy', { size: 'sm', explain: val(chg.limit_pct) != null ? `to ${pct(val(chg.limit_pct))}` : null, why: plugged ? 'Not known yet' : 'Not plugged in' }),
-      metric('Time to full', val(chg.to_full_min) != null ? withVia(chg.to_full_min, quantity(val(chg.to_full_min) * 60000, 'duration')) : null, null, { size: 'sm', cover: ['summary.stat.remaining_time', 'nr.dash.time-to-full'], why: charging ? 'Not known yet' : 'No charge under way' }),
-      metric('Done at', chg.finish_ms ? when(chg.finish_ms, tz) : null, null, { size: 'sm', cover: 'summary.stat.expected_finish', explain: chg.finish_ms ? `${formatDate(chg.finish_ms, tz, { weekday: false })}, ${zoneName(chg.finish_ms, tz)} (the car's time)` : null, why: charging ? 'Not known yet' : 'No charge under way' })),
-    // the Wall Connector's live part only while this car is plugged in or charging (the server says the same)
-    plugged || charging ? wallNowBlock(n.wall_connector) : null);
+      metric('Still to add', val(chg.to_full_kwh), 'energy', { size: 'sm', explain: val(chg.to_full_kwh) != null && (chg.target_pct ?? val(chg.limit_pct)) != null ? `to ${pct(chg.target_pct ?? val(chg.limit_pct))}${chg.target_pct === 100 && val(chg.limit_pct) !== 100 ? ' (battery health test)' : ''}${TO_ADD_BY[chg.to_full_kwh_basis] ? `, ${TO_ADD_BY[chg.to_full_kwh_basis]}` : ''}` : null, why: charging ? 'Not known yet' : 'No charge under way' }),
+      metric('Time to full', val(chg.to_full_min) != null ? withVia(chg.to_full_min, quantity(val(chg.to_full_min) * 60000, 'duration')) : null, null, { size: 'sm', cover: ['summary.stat.remaining_time', 'nr.dash.time-to-full'], explain: val(chg.to_full_min) != null ? TO_FULL_BY[chg.to_full_basis] || null : null, why: charging ? 'Not known yet' : 'No charge under way' }),
+      metric('Done at', chg.finish_ms ? when(chg.finish_ms, tz) : null, null, { size: 'sm', cover: 'summary.stat.expected_finish', explain: chg.finish_ms ? `${formatDate(chg.finish_ms, tz, { weekday: false })}, ${zoneName(chg.finish_ms, tz)} (the car's time)` : null, why: charging ? 'Not known yet' : 'No charge under way' })));
 
     redraw(rowLive, temps, tyrePanel, vehicle, why);
     redraw(rowMore, chargePanel, flags, offPanel);
@@ -964,7 +953,7 @@ export async function mount(ctx) {
     [now, settings] = await Promise.all([nowP, settingsP]);
   } catch (e) { ctx.fail(e); return; }
   if (!ctx.alive()) return;
-  paintHead(); paintInputs(); paintBanner(); paintGauge(); paintPlace(); paintLive();
+  paintHead(); paintInputs(); paintBanner(); paintHealthTest(); paintGauge(); paintPlace(); paintLive();
   ctx.setTitle('Overview');
   const todayP = paintToday();
   await Promise.all([windowP, todayP]);
@@ -987,7 +976,7 @@ export async function mount(ctx) {
     if (plugKey() !== before && !(scheduleHint && scheduleFor === now.location?.place?.id)) learnSchedule();
     if (pend) return;
     // (while the page scrolls the panels wait for it to rest: drawn all at once they took tens of ms of a frame)
-    pend = setTimeout(() => afterScroll(() => { pend = 0; if (!ctx.alive()) return; paintHead(); paintInputs(); paintBanner(); paintGauge(); paintPlace(); paintLive(); placeMarker(); learnCold(); }), 2000);
+    pend = setTimeout(() => afterScroll(() => { pend = 0; if (!ctx.alive()) return; paintHead(); paintInputs(); paintBanner(); paintHealthTest(); paintGauge(); paintPlace(); paintLive(); placeMarker(); learnCold(); }), 2000);
   });
   let rowsT = 0;
   ctx.events('rows', (ev) => {

@@ -465,16 +465,6 @@ impl Car {
             s.charger_voltage_v = None;
             s.charger_current_a = None;
         }
-        // TeslaMate publishes no topic for the charger's kind: its phases, voltage and power tell it
-        if s.charging == Some(true) {
-            let hints = model::charge_kind::KindHints {
-                phases: s.extra.charger_phases,
-                charger_voltage_v: s.charger_voltage_v,
-                power_kw: s.charge_power_kw,
-                ..Default::default()
-            };
-            s.charge_kind = model::charge_kind::infer_charge_kind(&hints).map(|(k, _)| k);
-        }
         let any = s.lat.is_some()
             || s.soc.is_some()
             || s.odometer_km.is_some()
@@ -508,7 +498,6 @@ impl Car {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use model::ChargeKind;
 
     #[test]
     fn topics() {
@@ -569,30 +558,6 @@ mod tests {
         // the location topic is a whole position
         c.apply("location", r#"{"latitude": 45.03, "longitude": -93.02}"#, 10_000);
         assert_eq!(c.take(10_100, 1_000).map(|s| (s.lat, s.lon)), Some((Some(45.03), Some(-93.02))));
-    }
-
-    #[test]
-    fn the_charger_is_told_from_phases_voltage_and_power() {
-        let mut c = Car::default();
-        c.apply("state", "charging", 1_000);
-        c.apply("battery_level", "60", 1_000);
-        c.apply("charger_phases", "2", 1_000);
-        c.apply("charger_voltage", "231", 1_000);
-        c.apply("charger_power", "11", 1_000);
-        assert_eq!(c.take(1_000, 1_000).and_then(|s| s.charge_kind), Some(ChargeKind::Ac));
-        // a fast charger: no phases, the pack's voltage
-        c.apply("charger_phases", "nil", 2_000);
-        c.apply("charger_voltage", "389", 2_000);
-        c.apply("charger_power", "140", 2_000);
-        assert_eq!(c.take(2_000, 1_000).and_then(|s| s.charge_kind), Some(ChargeKind::Dc));
-        // nothing that tells
-        c.apply("charger_voltage", "nil", 3_000);
-        c.apply("charger_power", "4", 3_000);
-        assert_eq!(c.take(3_000, 1_000).and_then(|s| s.charge_kind), None);
-        // not charging: no kind
-        c.apply("state", "online", 4_000);
-        c.apply("charger_power", "140", 4_000);
-        assert_eq!(c.take(4_000, 1_000).and_then(|s| s.charge_kind), None);
     }
 
     #[test]

@@ -359,6 +359,32 @@ fn charge_reading(ch: &Charge, buffer: Option<f64>, pc: PerCharge) -> Option<Rea
     })
 }
 
+/// The readings of the battery health tests that ran through (the pack's full energy after each, at its end): the
+/// usable energy is that less the buffer the pack named, else the full energy itself.
+fn health_readings(e: &Engine, car: CarId, buffer: Option<f64>) -> QResult<Vec<Reading>> {
+    let mut out = Vec::new();
+    for (t, _) in super::health_test::stored(e, car)? {
+        let (Some(end), Some(full)) = (t.end_ms.filter(|_| t.outcome == model::HealthOutcome::Done), t.nfp_after_kwh)
+        else {
+            continue;
+        };
+        out.push(Reading {
+            t_ms: end,
+            odometer_km: r(t.odometer_km, 1),
+            full_pack_kwh: r(Some(full), 2),
+            usable_kwh: r(Some(full - buffer.unwrap_or(0.0)), 2),
+            from: super::Sources::of(model::Source::Live, model::Inputs::SMO),
+            method: "health_test",
+            charge: Some(super::health_test::id_word(t.id)),
+            usable_basis: "health_test",
+            energy_added_kwh: r(t.charged_kwh, 3),
+            stored_kwh: None,
+            readings: None,
+        });
+    }
+    Ok(out)
+}
+
 /// A day's pack reading as a row: usable is the full pack less the day's buffer, else less `recent_buffer` (the
 /// newest one the pack named), else the full pack (`usable_basis` says which).
 fn pack_reading_row(p: &PackReading, recent_buffer: Option<f64>) -> Option<Reading> {
@@ -444,11 +470,23 @@ fn each_sample_of_day(
 ) -> QResult<()> {
     let mut row = vec![None; names.len()];
     let mut rows: Vec<(u64, Vec<Option<f64>>)> = Vec::new();
+    // the battery % is the car's own figure: one that is Sentry Mate's estimate (its basis says so) is none here
+    let soc = names.iter().position(|n| *n == "soc");
+    let mut read: Vec<&str> = names.to_vec();
+    if soc.is_some() {
+        read.push("soc_basis");
+    }
     for s in model::Stream::ALL {
-        let cols = e.db().read_fields::<Sample>(car, s, x, y, names)?;
+        let cols = e.db().read_fields::<Sample>(car, s, x, y, &read)?;
         for (i, &t) in cols.t_ms.iter().enumerate() {
-            for (k, (_, col)) in cols.values.iter().enumerate() {
+            for (k, (_, col)) in cols.values.iter().enumerate().take(names.len()) {
                 row[k] = col.get(i).copied().flatten().filter(|v| v.is_finite());
+            }
+            if let Some(k) = soc
+                && let Some((_, basis)) = cols.values.get(names.len())
+                && basis.get(i).copied().flatten().and_then(db::soc_basis_of).is_some_and(model::SocBasis::is_estimate)
+            {
+                row[k] = None;
             }
             rows.push((t, row.clone()));
         }
@@ -594,7 +632,7 @@ fn raw_slots(e: &Engine, car: CarId, a: u64, b: u64, cut: Option<u64>) -> QResul
     let stamps = super::dayparts::Stamps::of(e, car)?;
     let days = stamps.days(&model::Stream::ALL, a, b);
     // (a new number when what a slot holds or how it is read changes: kept days are made again)
-    let key = super::dayparts::key_of(&[&"raw-slots 2", &RAW_NAMES, &RAW_SLOT]);
+    let key = super::dayparts::key_of(&[&"raw-slots 3", &RAW_NAMES, &RAW_SLOT]);
     let whole: Vec<(u64, u64)> = days
         .iter()
         .filter(|&&d| d >= a && d.saturating_add(DAY) <= b && cut.is_none_or(|c| c <= d || c >= d + DAY))
@@ -752,28 +790,7 @@ fn stored_per_km(e: &Engine, c: &Car, buffer: Option<f64>) -> QResult<Option<f64
 
 /// The rated consumption (Wh per km of rated range): the owner's, else an imported factor, else the car's own
 /// ([`own_factor`]). `ideal` is the same per km of ideal range.
-/// The energy factors (Wh per km of range) a car can have at all: 150 to 450 Wh/mi. A factor outside is a reading of
-/// something else (a range in the wrong unit, a signal that is not the range it is named for) and is not shown.
-pub const FACTOR_WH_PER_KM: std::ops::RangeInclusive<f64> = 93.2..=279.6;
-
-/// The rated range over the ideal range a car can have (a day's mean of the samples' `range_km / ideal_range_km`):
-/// the ideal range is the rated one or up to about half again. A day outside is left out of the ideal factor.
-pub const RATED_OVER_IDEAL: std::ops::RangeInclusive<f64> = 0.65..=1.25;
-
-/// [`FACTOR_WH_PER_KM`]: the factor, if a car can have it.
-fn sane_factor(w: Option<f64>) -> Option<f64> {
-    w.filter(|w| FACTOR_WH_PER_KM.contains(w))
-}
-
 fn rated_factor(e: &Engine, c: &Car, s: &super::fleet::CarSettings, buffer: Option<f64>) -> QResult<Factor> {
-    let f = rated_factor_unchecked(e, c, s, buffer)?;
-    // the owner's typed factor is theirs; one worked out or imported only when a car can have it, and the ideal one
-    // (worked out from the car's own ratio) the same
-    let rated = if f.source == Some("owner") { f.rated } else { sane_factor(f.rated) };
-    Ok(Factor { rated, ideal: sane_factor(f.ideal), ..f })
-}
-
-fn rated_factor_unchecked(e: &Engine, c: &Car, s: &super::fleet::CarSettings, buffer: Option<f64>) -> QResult<Factor> {
     let OwnFactor { rated, ideal_ratio, readings, as_of_ms: as_of } = own_factor(e, c, buffer)?;
     if let Some(v) = s.efficiency_wh_per_km_override {
         return Ok(Factor {
@@ -827,8 +844,7 @@ fn own_factor(e: &Engine, c: &Car, buffer: Option<f64>) -> QResult<OwnFactor> {
                 as_of = as_of.max(Some(fd.last_ms));
             }
         }
-        // (a day whose ideal range cannot be one, against the rated range, is not the ideal range's)
-        if fd.n_ratio > 0 && RATED_OVER_IDEAL.contains(&(fd.s_ratio / fd.n_ratio as f64)) {
+        if fd.n_ratio > 0 {
             ratio.push(fd.s_ratio / fd.n_ratio as f64);
         }
     }
@@ -918,9 +934,9 @@ fn pack_json(swap: Option<Swap>) -> Value {
 }
 
 /// The usable capacity when new, where it comes from and whether it is the full pack (early readings without a
-/// buffer): the owner's, the pack's readings of its first 30 days (a history that starts with the car new), the
-/// pack when new of the car's build (VIN, CAN configuration: `vehicle_info`), the first imported charges (the energy
-/// they stored), else the first imported charges' energy added (`imported_charges_energy_added`: it reads high).
+/// buffer): the owner's, the pack's readings of its first 30 days (a
+/// history that starts with the car new), the first imported charges (the energy they stored), the car's build (VIN,
+/// CAN configuration), else the first imported charges' energy added (`imported_charges_energy_added`: it reads high).
 fn new_capacity(
     e: &Engine,
     c: &Car,
@@ -952,11 +968,6 @@ fn new_capacity(
             return Ok((Some(m), Some("early_bms"), true));
         }
     }
-    // the pack when new of the car's build (its usable kWh, else its full pack): ahead of the charges, which come
-    // from a history that may begin years into the car's life
-    if let Some((v, full)) = super::fleet::vehicle_defaults(e, c.id)?.capacity_new_kwh {
-        return Ok((Some(v), Some(super::fleet::VehicleDefaults::SOURCE), full));
-    }
     // the earliest ten imported charges' readings, on the same basis as the pack's own (the energy they stored, see
     // [`charge_usable`]); those that can only give the energy they added are kept apart: they read high
     let (mut stored, mut added) = (Vec::new(), Vec::new());
@@ -972,6 +983,9 @@ fn new_capacity(
     })?;
     if let Some(m) = median(stored) {
         return Ok((Some(m), Some("imported_charges"), false));
+    }
+    if let Some((v, full)) = super::fleet::vehicle_defaults(e, c.id)?.capacity_new_kwh {
+        return Ok((Some(v), Some(super::fleet::VehicleDefaults::SOURCE), full));
     }
     Ok(match median(added) {
         Some(m) => (Some(m), Some("imported_charges_energy_added"), false),
@@ -1032,6 +1046,10 @@ pub struct Battery {
     pub lifetime: Value,
     /// The pack's replacement, when there was one: `{ replaced_ms, source: "owner" | "detected" }` (nulls when not).
     pub pack: Value,
+    /// The battery health tests found in the car's history, newest first ([`super::health_test::view`]).
+    pub health_tests: Vec<Value>,
+    /// The one going on now, else null.
+    pub current_test: Value,
     pub notes: Vec<&'static str>,
 }
 
@@ -1057,9 +1075,6 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
     let mut charges_basis = None;
     // by kind, as `/totals` counts them: a charge whose kind no input told is neither AC nor DC
     let (mut ac, mut dc, mut unknown_kind) = (0.0, 0.0, 0.0);
-    // (the kind and energy as the Charges page and `/totals` take them: a kind no input told is inferred where it can
-    // be, an energy a charge cannot have added is none)
-    let places = e.places();
     each_row::<Charge>(e, car, 0, u64::MAX, None, &shown, true, |ch| {
         charges_n += 1;
         imported |= ch.source.is_imported();
@@ -1074,8 +1089,8 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
                 charges_basis = Some(b);
             }
         }
-        let k = super::charges::energy_added_of(&ch).0.unwrap_or(0.0);
-        match super::charges::kind_of(&ch, &places).kind {
+        let k = ch.energy_added_kwh.unwrap_or(0.0);
+        match ch.kind {
             Some(ChargeKind::Ac) => ac += k,
             Some(ChargeKind::Dc) => dc += k,
             None => unknown_kind += k,
@@ -1132,11 +1147,17 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
     };
     let from_energy = usable.zip(rated).filter(|(_, w)| *w > 0.0).map(|(u, w)| u * 1000.0 / w);
     // the current range at 100 %: the car's own range over its charge level, else the usable energy at the factor
-    let full_now =
-        smp.range_km.zip(smp.soc).filter(|(_, soc)| *soc >= 5.0).map(|(rg, soc)| rg / soc * 100.0).or(from_energy);
+    let full_now = smp
+        .range_km
+        .zip(smp.car_soc().or(smp.extra.soc_estimate))
+        .filter(|(_, soc)| *soc >= 5.0)
+        .map(|(rg, soc)| rg / soc * 100.0)
+        .or(from_energy);
     let (chem, chem_src, found) = super::fleet::chemistry_of(e, car)?;
     let energy_now = smp.energy_remaining_kwh.or(newest.as_ref().and_then(|p| p.energy_kwh));
-    let usable_soc = smp.extra.usable_soc.or_else(|| usable_pct(energy_now, buffer, usable));
+    // (the car's usable % as the Now gives it: one of 0 while the battery % is well above it is no reading)
+    let car_usable = smp.extra.usable_soc.filter(|u| *u >= 1.0 || smp.car_soc().is_none_or(|p| p < 5.0));
+    let usable_soc = car_usable.or_else(|| usable_pct(energy_now, buffer, usable));
     let lfp = chem == Some("lfp");
     let has_history = drives_n + charges_n > 0 || newest.is_some();
 
@@ -1200,6 +1221,7 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
             "regen_kwh": null, "drive_kwh": null, "standing_kwh": null, "equivalent_cycles": null, "basis": null,
         }),
     };
+    let (health_tests, current_test) = super::health_test::battery_part(e, car, crate::now_ms())?;
     Ok(scoped(
         &c,
         Battery {
@@ -1224,7 +1246,7 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
                 "lost_km": r(range_new.zip(full_now).map(|(n, x)| n - x), 1),
             }),
             energy_now_kwh: r(energy_now, 2),
-            soc_pct: r(smp.soc, 1),
+            soc_pct: r(smp.car_soc(), 1),
             usable_soc_pct: r(usable_soc, 1),
             band: json!({
                 "low_pct": 20, "high_pct": if lfp { 100 } else { 80 },
@@ -1241,6 +1263,8 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
             ),
             lifetime,
             pack: pack_json(swap),
+            health_tests,
+            current_test,
             notes,
         },
     ))
@@ -1421,6 +1445,20 @@ pub fn capacity(
                 }
                 Ok(true)
             })?;
+            // the battery health tests that ran through: the pack's full energy after them, one reading each
+            for rd in health_readings(e, car, buffer)? {
+                if rd.t_ms < a || rd.t_ms >= b {
+                    continue;
+                }
+                if let (Some(o), Some(u)) = (rd.odometer_km, rd.usable_kwh)
+                    && rd.t_ms >= since
+                {
+                    tr.add(o, u, rd.t_ms);
+                }
+                if keep(&rd) {
+                    page.offer(key_of(&rd), rd);
+                }
+            }
             let mut rest: Vec<Reading> = page.rows.into_iter().map(|(_, rd)| rd).collect();
             let more = rest.len() > limit;
             rest.truncate(limit);
@@ -2577,16 +2615,6 @@ mod tests {
         assert_eq!(e[2] - e[1], 23 * HOUR);
         let w = local_edges(a, a + DAY, tz, 7).unwrap();
         assert_eq!(crate::tz::date(w[0], tz).weekday(), chrono::Weekday::Mon);
-    }
-
-    #[test]
-    fn an_energy_factor_a_car_cannot_have_is_not_shown() {
-        // 254 Wh/mi: shown; 103.5 Wh/mi (an ideal range two and a half times the rated one) and 600: not
-        let per_km = |wh_mi: f64| wh_mi / 1.609_344;
-        assert!(sane_factor(Some(per_km(254.4))).is_some());
-        assert_eq!(sane_factor(Some(per_km(103.5))), None);
-        assert_eq!(sane_factor(Some(per_km(600.0))), None);
-        assert!(!RATED_OVER_IDEAL.contains(&0.407) && RATED_OVER_IDEAL.contains(&0.95));
     }
 
     #[test]

@@ -136,7 +136,8 @@ fn minute_of(key: &str, i: u64, what: Minute, lon0: f64, vin: Option<&[u8; 17]>)
         if k % 10 == 0 {
             log += &frame(t + 4, &[("UI_odometer", odo)]);
             let soc = if charging { 70.0 + secs / 600.0 } else { 70.0 };
-            log += &frame(t + 5, &[("UI_SOC", soc.round()), ("UI_Range", 200.0)]);
+            log += &frame(t + 5, &[("SOCUI292", soc.round())]);
+            log += &frame(t + 5, &[("UI_Range", 200.0)]);
             // a degree of longitude is about 110 km here; 36 km/h is 0.01 km a second
             let lon = lon0 + driven_s * 0.01 / 110.0;
             log += &frame(t + 6, &[("GPSLatitude04F", LAT), ("GPSLongitude04F", lon), ("GPSAccuracy04F", 5.0)]);
@@ -290,7 +291,7 @@ fn logs_become_a_drive_and_a_charge_and_late_logs_rebuild_the_same_history() {
         assert_eq!((v.model.value.as_deref(), v.model.source), (Some("Model Y"), Some(FactSource::Can)));
         assert_eq!((v.drive.value.as_deref(), v.drive.source), (Some("AWD"), Some(FactSource::Can)));
         assert_eq!((v.performance.value, v.performance.source), (Some(false), Some(FactSource::Can)));
-        assert_eq!(v.pack_code.value.as_deref(), Some("4 (Long Range pack)"));
+        assert_eq!(v.pack_code.value.as_deref(), Some("4 (PACK_75_KWH)"));
         assert_eq!((v.wheel.value.as_deref(), v.wheel_in.value), (Some("Stiletto 19"), Some(19)));
         assert_eq!((v.model_year.value, v.year_kind), (Some(2024), Some("build_year")));
         assert_eq!(v.plant.value.as_deref(), Some("Berlin-Brandenburg (Giga Berlin)"));

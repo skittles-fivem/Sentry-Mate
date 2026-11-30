@@ -23,8 +23,8 @@ import * as state from '../shared/state.js';
 import { srcMark, srcText } from '../core/source.js';
 import { teslaCarStatus, lastErrorText, teslaAccountHref } from './tesla-account.js';
 import { h, replace, cover } from '../shared/dom.js';
-import { format, convert, unitLabel } from '../shared/units.js';
-import { column, timeColumn, downloadCsv, csvFilename, rowsFromColumns } from '../shared/csv.js';
+import { format, convert } from '../shared/units.js';
+import { column, downloadCsv, csvFilename } from '../shared/csv.js';
 import { formatDateTime, formatDuration, formatDayKey, dayStart, HOUR } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
@@ -36,7 +36,9 @@ import { openCarSwitcher } from '../core/carswitch.js';
 import { openPeriodPicker } from '../core/period.js';
 import { flash } from '../core/flash.js';
 import { isAdmin } from '../core/prefs.js';
-import { timeChart, barChart } from '../core/chart.js';
+import { barChart } from '../core/chart.js';
+import { mountScrub } from '../core/scrub.js';
+import { signalLane, signalKind, unknownSignalLane, laneLoader, dataBounds, MAX_LANES } from '../core/signals.js';
 import { q, agoEl, statePill, stateLabel, DASH } from '../core/fmt.js';
 import { overviewCard } from './conn-overview.js';
 import { deviceText, renameKeyButton } from './can-key-name.js';
@@ -149,9 +151,6 @@ const KIND_TEXT = {
   geocode: 'Addresses already looked up.',
 };
 
-// a signal's DBC unit -> the unit kind of shared/units.js (so it follows the person's units)
-const UNIT_KIND = { km: 'distance', 'km/h': 'speed', '°C': 'temperature', kPa: 'pressure', kWh: 'energy', kW: 'power', '%': 'percent', V: 'voltage', A: 'current', m: 'length' };
-const signalKind = (s) => (s.series === 'odometer' ? 'odometer' : UNIT_KIND[s.unit] || null);
 const COORD = new Set(['gps_latitude', 'gps_longitude']);
 
 function signalText(s) {
@@ -617,7 +616,7 @@ async function mountCar(ctx) {
   const sigSearch = h('input', { class: 'input', type: 'search', placeholder: 'Find a signal, message or value', 'aria-label': 'Find a signal' });
   const sigInfo = h('span', { class: 'faint hl-sig-info' });
   let signals = [];
-  let chosen = null;
+  let chosen = []; // the signals on the chart below, in the order they were chosen
   // the signals: a box five rows high that scrolls inside itself under a header that stays (the owner's: a long list
   // need not take a big part of the page), with only the rows in view drawn (shared/vlist.js). The rows all have one
   // height, and pressing Plot marks its button in place: nothing in the box is drawn again or moves.
@@ -638,8 +637,7 @@ async function mountCar(ctx) {
     { key: 'unit', label: 'Unit', csv: { label: 'Unit (as sent)', value: (s) => s.unit || '' }, render: (s) => h('span', { class: 'faint' }, s.unit || 'named values') },
     { key: 'at', label: 'Read', num: true, sort: true, value: (s) => s.at_ms, render: (s) => (s.at_ms != null ? agoEl(s.at_ms, tz) : DASH), csv: { label: 'Read (UTC)', value: (s) => iso(s.at_ms) } },
     { key: 'plot', label: '', csv: false,
-      render: (s) => (s.has_series ? h('button', { class: ['btn', 'btn--sm', chosen === s.series ? 'btn--primary' : 'btn--ghost'], type: 'button', dataset: { plot: s.series }, onclick: () => plot(s), 'aria-pressed': chosen === s.series ? 'true' : 'false', title: 'Show this signal over the period' }, icon('stats', 'ico--sm'), 'Plot')
-        : h('span', { class: 'faint', title: 'A signal with named values has its newest value only.' }, 'latest only')) },
+      render: (s) => h('button', { class: ['btn', 'btn--sm', chosen.includes(s.series) ? 'btn--primary' : 'btn--ghost'], type: 'button', dataset: { plot: s.series }, onclick: () => plot(s), 'aria-pressed': chosen.includes(s.series) ? 'true' : 'false', title: chosen.includes(s.series) ? 'Take this signal off the chart' : 'Show this signal on the chart below, over time' }, icon('stats', 'ico--sm'), 'Plot') },
   ];
   const sortedSignals = (sort) => {
     const col = sort && sigCols.find((c) => c.key === sort.key);
@@ -660,7 +658,7 @@ async function mountCar(ctx) {
     title: 'Signals from the newest log', icon: 'signals', cls: 'hl-signals', rows: 5, boxLabel: 'Signals', cover: ['nr.dash.state-table', 'nr.dash.state-table.sort-scroll'],
     side: [h('label', { class: 'field field--search' }, icon('search', 'ico--sm'), sigSearch), sigCsv],
     sort: { key: 'name', dir: 'asc' },
-    note: 'Every signal decoded from the newest log, with its name, unit and value names. Sort by any heading (numbers sort as numbers); the list scrolls inside. Plot a signal to see it over the period.',
+    note: 'Every signal decoded from the newest log, with its name, unit and value names. Sort by any heading (numbers sort as numbers); the list scrolls inside. Plot signals to see them over time, on one timeline you can drag and zoom.',
     columns: sigCols,
     load: ({ sort, offset = 0, limit = 50 }) => {
       sigOrder = sort || sigOrder;
@@ -683,7 +681,7 @@ async function mountCar(ctx) {
   // the chosen signal's Plot button, marked in place (the rows are not drawn again)
   function markChosen() {
     for (const b of sigTable.el.querySelectorAll('button[data-plot]')) {
-      const on = b.dataset.plot === chosen;
+      const on = chosen.includes(b.dataset.plot);
       b.classList.toggle('btn--primary', on);
       b.classList.toggle('btn--ghost', !on);
       b.setAttribute('aria-pressed', on ? 'true' : 'false');
@@ -699,62 +697,61 @@ async function mountCar(ctx) {
     await filterSignals();
   }
 
-  // a chosen signal over the period
-  const plotSlot = h('div', { class: 'hl-plot' },
-    emptyState({ icon: 'stats', title: 'Choose a signal to plot', text: 'Press Plot on a signal with values over time. It is drawn over the period, in your units, with gaps where nothing is known.' }));
-  const plotPanel = panel({ title: 'A signal over the period', icon: 'stats', cls: 'hl-plot-panel', side: sigInfo }, plotSlot);
+  // the chosen signals on one timeline (core/scrub.js): drag to move, wheel or pinch to zoom, named ones as bands
+  const plotEmpty = emptyState({ icon: 'stats', title: 'Choose a signal to plot', text: 'Press Plot on a signal. It is drawn over time, in your units, with gaps where nothing is known; press Plot on more signals to compare them.' });
+  const plotChips = h('div', { class: 'scrub-chips', role: 'list', 'aria-label': 'Signals on the chart' });
+  const plotOpen = h('a', { class: 'btn btn--sm btn--ghost', href: '#' }, icon('timeline', 'ico--sm'), 'Open in Signals over time');
+  const plotCsv = csvButton({ href: '#', filename: 'signals.csv' });
+  const plotBox = h('div', { class: 'hl-scrub' });
+  const plotBody = h('div', { class: 'hl-plot-body', hidden: true }, h('div', { class: 'hl-plot-bar' }, plotChips, h('div', { class: 'row' }, plotOpen, plotCsv)), plotBox,
+    h('p', { class: 'note' }, 'Each line is the mean of a stretch with its lowest and highest values shaded; the line breaks where nothing is known. Drag to move, scroll or pinch to zoom.'));
+  const plotSlot = h('div', { class: 'hl-plot' }, plotEmpty, plotBody);
+  const plotPanel = panel({ title: 'Signals over time', icon: 'stats', cls: 'hl-plot-panel', side: sigInfo }, plotSlot);
+  let scrub = null, scrubStarting = null, plotLanes = [];
 
-  // the signal over the period. All time has no start: a coarse read from the beginning finds the first
-  // recorded value, then the series is read from there (the API's own default would be the last hour only)
-  async function loadSignal(series) {
-    const get = (params, max) => ctx.api.get(`${base}/signals`, { series, ...params, max_points: max });
-    if (ctx.params?.from_ms != null) return get(ctx.params, 1500);
-    const coarse = await get(fullPeriod(ctx.params), 400);
-    const first = (coarse.values?.[series] || []).findIndex((v) => v != null);
-    if (first < 0) return coarse;
-    return get({ ...ctx.params, from_ms: coarse.t_ms[first] }, 1500);
+  const lanesOf = () => chosen.map((n, i) => { const row = signals.find((x) => x.series === n); return row ? signalLane(row, i) : unknownSignalLane(n, i); });
+  const openLink = () => {
+    const v = scrub ? scrub.getView() : null;
+    if (v && chosen.length) plotCsv.href = ctx.api.csvUrl(`${base}/signals`, { series: chosen.join(','), from_ms: Math.round(v[0]), to_ms: Math.round(v[1]), max_points: 20000 });
+    plotOpen.href = state.buildUrl('signals-chart', { car: cid, query: { series: chosen.join(','), start: v ? Math.round(v[0]) : null, end: v ? Math.round(v[1]) : null } });
+  };
+  function paintPlotChips() {
+    replace(plotChips, ...plotLanes.map((l) => h('span', { class: 'scrub-chip', role: 'listitem' },
+      l.type === 'bands' ? h('span', { class: 'scrub-swatch scrub-swatch--bands', 'aria-hidden': 'true' }) : h('i', { class: 'scrub-swatch', style: { '--c': `var(${l.color})` }, 'aria-hidden': 'true' }),
+      h('span', { class: 'scrub-chip-name' }, l.label),
+      h('button', { class: 'scrub-chip-x', type: 'button', title: `Take ${l.label} off the chart`, 'aria-label': `Take ${l.label} off the chart`, onclick: () => plot(signals.find((x) => x.series === l.id) || { series: l.id }) }, icon('x', 'ico--sm')))));
+  }
+  async function startScrub() {
+    // the chart goes as far back as the period (all time: the first stored value) and shows its last days first
+    const now = ctx.api.now();
+    const to = ctx.params?.to_ms ?? now;
+    const from = ctx.params?.from_ms ?? (await dataBounds(ctx, base, now))[0];
+    if (!ctx.alive()) return null;
+    const bounds = [Math.min(from, to - HOUR), to];
+    const span = Math.min(bounds[1] - bounds[0], 3 * 24 * HOUR);
+    return mountScrub(plotBox, ctx, {
+      tz, bounds, view: [bounds[1] - span, bounds[1]], lanes: plotLanes, label: `${car.name}: the chosen signals over time`,
+      load: laneLoader(ctx, base, () => plotLanes),
+      onView: () => openLink(),
+    });
   }
 
   async function plot(s) {
-    chosen = s.series;
+    const name = s.series;
+    chosen = chosen.includes(name) ? chosen.filter((n) => n !== name) : [...chosen, name].slice(-MAX_LANES);
     markChosen();
-    const kind = signalKind(s);
-    const unitText = kind ? unitLabel(kind) : s.unit || '';
-    replace(plotSlot, h('p', { class: 'note' }, `Loading ${s.comment || s.series}…`));
-    let data;
-    try {
-      data = await loadSignal(s.series);
-    } catch (e) {
-      if (!ctx.alive() || chosen !== s.series) return;
-      const w = errorWords(e);
-      replace(plotSlot, emptyState({ icon: 'warn', warn: true, title: w.title, text: w.text }));
-      return;
-    }
-    if (!ctx.alive() || chosen !== s.series) return;
-    const values = data.values?.[s.series] || [];
-    const known = values.filter((v) => v != null).length;
-    const rows = rowsFromColumns(data);
-    const csv = csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'signal', s.series, period.preset), rows,
-      [timeColumn('Time', 't_ms', tz), kind ? column(s.comment || s.series, s.series, kind) : { label: `${s.comment || s.series}${s.unit ? ` (${s.unit})` : ''}`, value: (r) => r[s.series] }]) });
-    const readout = h('span', { class: 'val' }, 'Point at the chart to read a value.');
-    const box = h('div', { class: 'chart hl-chart' });
-    replace(plotSlot,
-      h('div', { class: 'hl-plot-bar' },
-        h('div', { class: 'chart-label' }, h('span', { class: 'name' }, s.comment || s.series), h('span', { class: 'chart-unit' }, unitText), readout),
-        csv),
-      known ? box : emptyState({ icon: 'moon', title: 'Nothing recorded in this period', text: 'The car was asleep or not recording. Choose a longer period.' }),
-      h('p', { class: 'note' }, `${ctx.params?.from_ms == null && data.t_ms?.length ? `All time: from the first recorded value, ${when(ctx, data.t_ms[0])}. ` : ''}Each point is the mean of ${formatDuration(data.bucket_ms || 0)}; the line breaks where nothing is known.`));
-    if (!known) return;
-    await timeChart(box, ctx, {
-      tz, t_ms: data.t_ms, digits: kind === 'pressure' ? 2 : 1,
-      series: [{ label: s.comment || s.series, values, kind, color: '--live', area: true }],
-      label: `${s.comment || s.series} over the period`,
-      onCursor: (i) => {
-        if (i == null) { replace(readout, 'Point at the chart to read a value.'); return; }
-        const v = values[i];
-        replace(readout, h('b', null, v == null ? 'not known' : kind ? format(v, kind) : `${formatNumber(v, { maximumFractionDigits: 3 })} ${s.unit || ''}`), ` · ${when(ctx, data.t_ms[i])}`);
-      },
-    });
+    plotLanes = lanesOf();
+    paintPlotChips();
+    plotEmpty.style.display = chosen.length ? 'none' : '';
+    plotBody.hidden = !chosen.length;
+    if (scrub) { scrub.setLanes(plotLanes); openLink(); return; }
+    if (!chosen.length) return;
+    scrubStarting ??= startScrub();
+    const made = await scrubStarting;
+    if (!ctx.alive() || !made) return;
+    scrub = made;
+    scrub.setLanes(plotLanes); // what was chosen while it started
+    openLink();
   }
 
   /* ---------- page */

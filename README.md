@@ -6,11 +6,6 @@ nothing ever wakes the car. One Rust program in one small Docker image: no datab
 Optional extra inputs: a **Tesla account** (the Owner API, off until you add one) and **imports** from TeslaMate, TeslaFi or
 Sentry Six Manager. Every drive, charge and value says where it came from.
 
-A **Tesla Wall Connector (Gen 3)** on your network can be added too: its local API is read (four `GET`s, never anything
-that changes it; plain HTTP on the local network only, as the connector has no other, and nothing secret is sent) for
-each charge's energy from the wall, the charging efficiency, and live amps, volts and phases on the "Charging now" card.
-Gen 2 Wall Connectors have no API: the server says so. See [security](docs/security.md#the-wall-connector-input).
-
 The Tesla account is read without ever waking a car: while it drives every 2.5 s (with Tesla's live stream beside
 it), while it charges every 5 s, awake and idle every 60 s (then left alone so it can fall asleep), and asleep only
 the list of cars every 30 s. An admin can make each slower, never faster. Sentry Mate sets no cap of its own: Tesla

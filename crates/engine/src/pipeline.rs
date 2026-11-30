@@ -1081,8 +1081,6 @@ impl Engine {
                 Input::TeslaApi | Input::TeslafiApi | Input::TeslamateLocal => {
                     db.read_points::<Sample>(car, Stream::from(input), lo, hi)?
                 }
-                // in no car's order
-                Input::WallConnector => Vec::new(),
             };
             by.push((points, input));
         }
@@ -1129,6 +1127,10 @@ impl Engine {
         let t = timeline::build(&input, p);
         part(3, &mut mark);
         self.write_timeline(car, meta, from, to, t)?;
+        // (the battery health tests: a failing one never stops the timeline)
+        if let Err(e) = self.health_tests_after(car, meta, from, to, &fused.samples) {
+            tracing::warn!(car, error = %e, "the battery health tests of a window could not be worked out");
+        }
         self.inner.counters.windows.fetch_add(1, Ordering::Relaxed);
         let took = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.inner.counters.rebuild_ms.fetch_add(took, Ordering::Relaxed);
@@ -1768,6 +1770,7 @@ const CHARGE_FIELDS: &[&str] = &[
     "charge_kind",
     "charge_power_kw",
     "extra.time_to_full_min",
+    "extra.energy_to_charge_kwh",
     "extra.charger_phases",
     "extra.charge_current_limit_a",
     "extra.charge_limit_source",
@@ -1778,6 +1781,7 @@ fn clear(s: &mut Sample, field: &str) {
         "charge_kind" => s.charge_kind = None,
         "charge_power_kw" => s.charge_power_kw = None,
         "extra.time_to_full_min" => s.extra.time_to_full_min = None,
+        "extra.energy_to_charge_kwh" => s.extra.energy_to_charge_kwh = None,
         "extra.charger_phases" => s.extra.charger_phases = None,
         "extra.charge_current_limit_a" => s.extra.charge_current_limit_a = None,
         "extra.charge_limit_source" => s.extra.charge_limit_source = None,
@@ -1785,8 +1789,10 @@ fn clear(s: &mut Sample, field: &str) {
     }
 }
 
-/// Values whose SMO reading beats a newer API one for a minute: the API's times lag behind the car.
-const FAST_FIELDS: &[&str] = &["lat", "lon", "gps_accuracy_m", "elevation_m", "speed_kmh", "gear", "battery_power_kw"];
+/// Values whose SMO reading beats a newer API one for a minute: the API's times lag behind the car. (For `soc` this
+/// orders the API inputs among themselves; the screen's figure over theirs is [`soc_takes`].)
+const FAST_FIELDS: &[&str] =
+    &["lat", "lon", "gps_accuracy_m", "elevation_m", "speed_kmh", "gear", "battery_power_kw", "soc"];
 
 /// How long an SMO value of a fast field beats a newer API value (ms).
 const SMO_FAST_WINS_MS: u64 = 60_000;
@@ -1813,6 +1819,50 @@ fn newer(
         };
     }
     t >= kept
+}
+
+/// A battery % from a source lower in [`soc_rank`] is shown only once the higher one has sent none for this long
+/// (ms): the car's screen figure stays while it comes, and an API's `battery_level` (which can be minutes old, or
+/// another input's figure sent again with a new time) does not flip it.
+pub(crate) const SOC_FALLBACK_AFTER_MS: u64 = 600_000;
+
+/// The rank of a battery % from `input` with this basis: 0 the car's screen figure on CAN (SMO), 1 an API input's
+/// `battery_level` (the Tesla API, TeslaFi, local TeslaMate: the car's own figure as it reports it), 2 Sentry Mate's
+/// estimate (the pack's energy, the rated range), which is never shown.
+fn soc_rank(input: Input, basis: Option<model::SocBasis>) -> u8 {
+    match (input, basis) {
+        (_, Some(b)) if b.is_estimate() => 2,
+        (Input::Smo, _) => 0,
+        _ => 1,
+    }
+}
+
+/// Whether the car's battery % from `input` recorded at `t` replaces the Now's (`to`): from the same rank the newer
+/// one (among the API inputs, the car's `source_order` as for any value); from a higher rank once it is no more than
+/// [`SOC_FALLBACK_AFTER_MS`] older than the kept one; from a lower rank only once it is more than that newer (the
+/// higher source has sent nothing for that long). Never by what came last alone, so inputs that come in turn do not
+/// flip it.
+fn soc_takes(
+    to: &Sample,
+    t: u64,
+    input: Input,
+    at: &std::collections::BTreeMap<String, u64>,
+    from: &std::collections::BTreeMap<String, Input>,
+    order: &model::SourceOrder,
+) -> bool {
+    let (Some(_), Some(&kept_t)) = (to.soc, at.get("soc")) else { return true };
+    let kept_from = from.get("soc").copied().unwrap_or(Input::Smo);
+    let (new, kept) = (soc_rank(input, None), soc_rank(kept_from, to.soc_basis));
+    if kept == 2 {
+        // (an estimate a Now kept from before: any figure of the car's replaces it)
+        return true;
+    }
+    match new.cmp(&kept) {
+        std::cmp::Ordering::Equal if new == 0 => t >= kept_t,
+        std::cmp::Ordering::Equal => newer("soc", t, input, at, from, order),
+        std::cmp::Ordering::Less => t.saturating_add(SOC_FALLBACK_AFTER_MS) >= kept_t,
+        std::cmp::Ordering::Greater => t > kept_t.saturating_add(SOC_FALLBACK_AFTER_MS),
+    }
 }
 
 /// Each value of `s` that is there and newer over `to`, noting when it was recorded in `at` (field name → ms) and
@@ -1850,7 +1900,6 @@ fn overlay(
         speed_kmh,
         gear,
         odometer_km,
-        soc,
         soc_bms,
         range_km,
         ideal_range_km,
@@ -1870,6 +1919,20 @@ fn overlay(
         total_discharge_kwh,
         lv_voltage_v
     );
+    // the battery %: the car's own figure alone, by the source's rank ([`soc_takes`]); Sentry Mate's estimate is
+    // kept apart for the Now's own figures and is never the battery %
+    if let Some(v) = s.soc {
+        if s.soc_basis.is_some_and(model::SocBasis::is_estimate) {
+            if input == Input::Smo && newer("extra.soc_estimate", s.t_ms, input, at, from, order) {
+                to.extra.soc_estimate = Some(v);
+                note("extra.soc_estimate", at, from);
+            }
+        } else if soc_takes(to, s.t_ms, input, at, from, order) {
+            to.soc = s.soc;
+            to.soc_basis = s.soc_basis;
+            note("soc", at, from);
+        }
+    }
     // the four tyre pressures are one value, with their order (`extra.tires_mapped`): SMO's may be 0x219's slots in
     // the car's own order, the APIs' name the wheels, so all four come from one input (keys of older Nows, one per
     // slot, go)
@@ -1932,7 +1995,17 @@ fn overlay(
         tire_recommended_rear_bar,
         energy_at_destination_kwh,
         navigating,
-        update_installing
+        update_installing,
+        full_pack_kwh,
+        buffer_kwh,
+        energy_to_charge_kwh,
+        bms_state,
+        bms_hv_state,
+        bms_charge_status,
+        keep_warm,
+        ptc_kw,
+        battery_heating_active,
+        waste_heat_type
     );
 }
 
@@ -1974,5 +2047,138 @@ mod carry_tests {
         assert_eq!(carry_ids(&[(11, d + 20_000, d + 600_000)], &[22], &[(d - 10_000, d + 600_000)]), vec![11]);
         // no overlap: its own id
         assert_eq!(carry_ids(&[(11, d + 20_000, d + 600_000)], &[22], &[(d - 90_000, d - 30_000)]), vec![22]);
+    }
+}
+
+#[cfg(test)]
+mod soc_tests {
+    use super::{SOC_FALLBACK_AFTER_MS, overlay};
+    use model::{Input, Sample, SocBasis};
+    use std::collections::BTreeMap;
+
+    /// The Now after each sample is laid over it in turn (input, sample), the way the pipeline lays a log's and the
+    /// APIs': the battery % shown and the input it came from (none: SMO), at each step.
+    fn steps(layers: &[(Input, Sample)]) -> Vec<(Option<f64>, Option<Input>)> {
+        let (mut now, mut at, mut from) = (Sample::default(), BTreeMap::new(), BTreeMap::new());
+        let order = model::SourceOrder::default();
+        let mut out = Vec::new();
+        for (input, s) in layers {
+            overlay(&mut now, s, &mut at, &mut from, *input, &order);
+            out.push((now.car_soc(), from.get("soc").copied()));
+        }
+        out
+    }
+
+    fn shown(layers: &[(Input, Sample)]) -> (Option<f64>, Option<Input>) {
+        steps(layers).pop().unwrap_or_default()
+    }
+
+    fn can(t_ms: u64, soc: f64, basis: SocBasis) -> (Input, Sample) {
+        (Input::Smo, Sample { t_ms, soc: Some(soc), soc_basis: Some(basis), ..Sample::default() })
+    }
+
+    fn api(input: Input, t_ms: u64, battery_level: f64) -> (Input, Sample) {
+        (input, Sample { t_ms, soc: Some(battery_level), ..Sample::default() })
+    }
+
+    const MIN: u64 = 60_000;
+
+    #[test]
+    fn the_screen_percent_stays_through_the_estimate_and_newer_api_levels_that_come_in_turn() {
+        // after a battery health test's charge: the screen shows 99 (UI_uSOE), the pack's energy over the pack it
+        // measured again gives 93, and the API inputs send 80 (a stale level sent again with a new time) and 95, each
+        // newer than the screen's newest second; over six minutes, in turn
+        let mut layers = Vec::new();
+        for k in 0..36u64 {
+            let t = 1_000_000 + k * 10_000;
+            layers.push(match k % 4 {
+                0 => can(t, 99.0, SocBasis::Screen),
+                1 => can(t + 1_000, 93.0, SocBasis::BmsEnergy),
+                2 => api(Input::TeslamateLocal, t + 2_000, 80.0),
+                _ => api(Input::TeslaApi, t + 3_000, 95.0),
+            });
+        }
+        for (k, step) in steps(&layers).into_iter().enumerate() {
+            assert_eq!(step, (Some(99.0), None), "step {k}");
+        }
+        // the estimate is kept apart, for the Now's own figures only
+        let (mut now, mut at, mut from) = (Sample::default(), BTreeMap::new(), BTreeMap::new());
+        for (input, s) in &layers {
+            overlay(&mut now, s, &mut at, &mut from, *input, &model::SourceOrder::default());
+        }
+        assert_eq!((now.soc, now.extra.soc_estimate), (Some(99.0), Some(93.0)));
+    }
+
+    #[test]
+    fn an_api_level_shows_only_once_the_screen_has_been_silent_ten_minutes_and_the_screen_takes_over_again() {
+        assert_eq!(SOC_FALLBACK_AFTER_MS, 10 * MIN);
+        let t0 = 10_000_000;
+        let quiet = t0 + SOC_FALLBACK_AFTER_MS;
+        // the CAN went silent at t0; the API's level 9 minutes later does not show, one after 10 minutes does
+        assert_eq!(shown(&[can(t0, 71.0, SocBasis::Screen), api(Input::TeslaApi, t0 + 9 * MIN, 70.0)]).0, Some(71.0));
+        let layers = [
+            can(t0, 71.0, SocBasis::Screen),
+            api(Input::TeslaApi, t0 + 9 * MIN, 70.0),
+            api(Input::TeslaApi, quiet + 1_000, 69.0),
+        ];
+        assert_eq!(shown(&layers), (Some(69.0), Some(Input::TeslaApi)));
+        // the screen back: its figure at once, though the API sent one just before it
+        let mut back = layers.to_vec();
+        back.push(api(Input::TeslaApi, quiet + 60_000, 68.0));
+        back.push(can(quiet + 61_000, 67.0, SocBasis::Screen));
+        assert_eq!(shown(&back), (Some(67.0), None));
+        // an old log's screen figure that comes late does not push out the API's level of long after it
+        assert_eq!(
+            shown(&[api(Input::TeslaApi, t0 + 60 * MIN, 50.0), can(t0, 71.0, SocBasis::Screen)]),
+            (Some(50.0), Some(Input::TeslaApi))
+        );
+        // ... though one of just before it does (the API's times lag behind the car)
+        assert_eq!(shown(&[api(Input::TeslaApi, t0 + 5 * MIN, 50.0), can(t0, 71.0, SocBasis::Screen)]).0, Some(71.0));
+    }
+
+    #[test]
+    fn the_estimate_alone_is_never_the_battery_percent() {
+        // computed only (no screen figure, no API input ever): no battery % at all, the UI shows "—" (this used to
+        // show the computed % where nothing else was; the battery % is the car's own figure alone now)
+        let layers = [
+            can(10_000, 93.0, SocBasis::BmsEnergy),
+            can(11_000, 93.0, SocBasis::RatedRange),
+            can(12_000, 0.0, SocBasis::BmsEnergy),
+        ];
+        for step in steps(&layers) {
+            assert_eq!(step, (None, None));
+        }
+        // an estimate after the screen's figure leaves the screen's, however much newer
+        assert_eq!(
+            shown(&[can(10_000, 4.7, SocBasis::Screen), can(10_000 + 60 * MIN, 0.0, SocBasis::BmsEnergy)]).0,
+            Some(4.7)
+        );
+        // an API level, older or newer than the estimate, is shown
+        assert_eq!(shown(&[can(20_000, 0.0, SocBasis::BmsEnergy), api(Input::TeslaApi, 10_000, 5.0)]).0, Some(5.0));
+        assert_eq!(shown(&[api(Input::TeslaApi, 10_000, 5.0), can(20_000, 0.0, SocBasis::RatedRange)]).0, Some(5.0));
+        // a Now kept from before with an estimate as its %: not shown, and any figure of the car's replaces it
+        let mut now = Sample { soc: Some(80.0), soc_basis: Some(SocBasis::RatedRange), ..Sample::default() };
+        assert_eq!(now.car_soc(), None);
+        let mut at = BTreeMap::from([("soc".to_string(), 50 * MIN)]);
+        let (input, s) = api(Input::TeslafiApi, 10_000, 99.0);
+        overlay(&mut now, &s, &mut at, &mut BTreeMap::new(), input, &model::SourceOrder::default());
+        assert_eq!(now.car_soc(), Some(99.0));
+    }
+
+    #[test]
+    fn the_screen_percent_is_shown_where_the_computed_one_is_inside_the_buffer() {
+        // SOCUI292 reads 4.7 while the pack's energy is inside the buffer (computed 0 %): 4.7, which the UI rounds to 5
+        let (soc, from) = shown(&[can(10_000, 4.7, SocBasis::Screen), can(11_000, 0.0, SocBasis::BmsEnergy)]);
+        assert_eq!((soc, from), (Some(4.7), None));
+        let (soc, _) = shown(&[can(10_000, 0.0, SocBasis::BmsEnergy), can(11_000, 4.7, SocBasis::Screen)]);
+        assert_eq!(soc, Some(4.7));
+    }
+
+    #[test]
+    fn among_the_api_inputs_the_newer_level_wins_in_the_cars_order() {
+        // with no screen figure: TeslaFi's newer level replaces the Tesla API's once a minute has passed
+        let a = api(Input::TeslaApi, 10_000, 60.0);
+        assert_eq!(shown(&[a.clone(), api(Input::TeslafiApi, 40_000, 61.0)]).0, Some(60.0));
+        assert_eq!(shown(&[a, api(Input::TeslafiApi, 80_000, 61.0)]), (Some(61.0), Some(Input::TeslafiApi)));
     }
 }

@@ -30,6 +30,7 @@ import { flash } from '../core/flash.js';
 import { rpx } from '../core/display.js';
 import { srcMark, srcText, srcShort } from '../core/source.js';
 import { onRows } from '../shared/live.js';
+import { healthTestCard } from './battery-health-test.js';
 const CL_IDLE = 'Point at the chart for the values at a time.';
 const LIFE_KINDS = ['smo', 'tesla_api', 'teslafi_api', 'teslamate_local', 'import'];
 const LIFE_WORDS = { smo: 'SMO', tesla_api: 'the Tesla API', teslafi_api: 'TeslaFi', teslamate_local: 'local TeslaMate', import: 'imported history' };
@@ -48,7 +49,7 @@ const NEW_SOURCE = {
   imported_charges: 'per charge, from the earliest imported charges: the energy each stored (the rated range it added × the car’s own energy per km of range, from the BMS), pack side, over the % it added',
   imported_charges_energy_added: 'per charge, from the earliest imported charges: the energy each added over the % it added (no BMS energy readings to do better; reads a few % high)',
   pack_code: 'the pack-size code the car reports (a hint, not a measurement)',
-  vehicle_info: 'the pack when new of the car’s build (VIN and CAN; an estimate unless Vehicle info says official), not a measurement',
+  vehicle_info: 'the car’s build (VIN and CAN), not a measurement',
 };
 const RANGE_SOURCE = {
   owner: 'typed by the owner',
@@ -84,7 +85,7 @@ const NOTES = {
   new_value_from_imported_charges: 'The car was logged late, so “when new” comes from the earliest imported charges, on the same basis as the BMS (energy stored, not energy added). Type the real figure if you know it.',
   new_value_from_imported_charges_energy_added: 'The car was logged late and there are no BMS energy readings, so “when new” is the earliest imported charges’ energy added over the % added. That counts charging losses and reads a few % high: type the real figure if you know it.',
   new_value_from_pack_code: 'There are no early readings, so “when new” is only the pack-size code. Type the real figure for a true health figure.',
-  new_value_from_vehicle_info: '“When new” is the pack when new of the car’s build (VIN and CAN; Vehicle info names its source), ahead of the earliest imported charges, which come from a history that may begin years into the car’s life. Health compares usable now with usable when new. Tesla’s own battery test measures the pack and can differ: to use it, type the usable kWh when new it implies (usable now over its %) under Reference values.',
+  new_value_from_vehicle_info: 'There are no early readings, so “when new” is what the car’s build (VIN and CAN) gives. Type the real figure under Reference values if you know it.',
   cold_battery_locks_part: 'The pack is cold: part of the energy is locked until it warms up, so usable is below battery %.',
   lfp_charge_to_100_weekly: 'LFP pack: charge to 100 % about once a week so the car can recalibrate its battery %.',
   imported_history_estimated: 'Part of the history is imported; figures from it are estimated.',
@@ -202,6 +203,8 @@ export async function mount(ctx) {
     const band = bat.band || {};
     const lim = live.limit ?? band.charge_limit_pct;
     const lockedPart = soc != null && usable != null && soc - usable >= 0.5;
+    // the usable % only where it differs from the battery % (as on the Overview's gauge): the same figure twice says nothing
+    const showUsable = usable != null && (soc == null || ((usable > 0 || soc < 5) && Math.abs(usable - soc) >= 0.5));
     replace(nowSlot,
       h('div', { class: 'bat-now-top' },
         h('div', { class: 'bat-soc', cover: 'bh.soc.current' },
@@ -209,7 +212,7 @@ export async function mount(ctx) {
           h('span', { class: 'bat-soc-val' }, soc == null ? '—' : formatNumber(soc, { maximumFractionDigits: 0 }), h('small', null, '%')),
           h('span', { class: 'explain' }, soc == null ? 'No reading yet.' : 'The battery % the car shows.')),
         h('div', { class: 'bat-now-side' },
-          metric('Usable', usable, 'percent', { size: 'sm', digits: 0, explain: lockedPart ? 'Lower than battery %: a cold pack locks part of its energy.' : 'Energy the car can use now, as %.', why: 'Not reported' }),
+          showUsable ? metric('Usable', usable, 'percent', { size: 'sm', digits: 0, explain: lockedPart ? 'Lower than battery %: a cold pack locks part of its energy.' : 'Energy the car can use now, as %.', why: 'Not reported' }) : null,
           metric('Stored energy', kwh, 'energy', { size: 'sm', cover: 'bh.bar.stored_energy', explain: cap.usable_kwh ? `of ${format(cap.usable_kwh, 'energy')} usable when full` : 'Usable energy in the pack now.', why: 'Not reported' }))),
       h('div', { class: 'soc-track-wrap', cover: 'bh.soc.band' },
         h('div', { class: 'soc-track', role: 'img', 'aria-label': `Battery ${pct(soc)}, everyday band ${pct(band.low_pct)} to ${pct(band.high_pct)}, charge limit ${pct(lim)}`,
@@ -286,6 +289,12 @@ export async function mount(ctx) {
         vars: { '--w': rng.full_new_km && rng.full_now_km ? `${Math.min(100, (rng.full_now_km / rng.full_new_km) * 100)}%` : '0%' } }, h('i')),
       note('The car’s range estimate scales with its own energy factor, so it drops in step with capacity. Your real range depends on speed, weather and climate; see Efficiency.'));
     capWait.replaceWith(capPanel); rangeWait.replaceWith(rangePanel);
+    // Tesla's Service mode battery health test, when the car has had one
+    htCard = healthTestCard(ctx, bat);
+    if (htCard) {
+      htSlot.replaceWith(htCard.el);
+      await htCard.ready.catch((e) => { if (e?.name !== 'AbortError') htCard.el.append(errorState(e, { compact: true, home: false })); });
+    }
   };
 
   /* ---------- Lifetime totals: GET totals (once per input too) */
@@ -304,6 +313,8 @@ export async function mount(ctx) {
     settings = s;
     refWait.replaceWith(referencePanel());
   };
+  let htCard = null; // the battery health test card (pages/battery-health-test.js), when the car has had a test
+  const htSlot = h('div', { class: 'bat-ht-slot', hidden: true });
   const capWait = waitPanel('Capacity and health', 'battery', 'bat-cap'), rangeWait = waitPanel('Full-charge range', 'gauge', 'bat-range');
   const lifeWait = waitPanel('Lifetime totals', 'odo', 'bat-life'), refWait = waitPanel('Reference values', 'settings', 'bat-ref');
   nowSlot.append(h('div', { class: 'skel skel--block', 'aria-hidden': 'true' }));
@@ -324,7 +335,7 @@ export async function mount(ctx) {
   const vdSlot = h('div', { class: 'vd-slot' });
 
   replace(ctx.view, h('div', { class: 'battery-page' },
-    head,
+    head, htSlot,
     h('div', { class: 'bat-grid' },
       panel({ title: 'Now', icon: 'live', cls: 'bat-nowp', side: nowSide }, nowSlot),
       capWait,
@@ -352,7 +363,8 @@ export async function mount(ctx) {
   onRows(ctx.api, { car: cid, kinds: ['drives', 'charges', 'states', 'visits'], waitMs: 1500, run: () => { if (ctx.alive()) ctx.refresh(); } });
   // ready once every section has its data: the charts and the parked list are part of the first render
   if (ctx.alive()) ctx.ready();
-  return {};
+  // back, forward or a link to the same page with another health test: taken in place
+  return { onQuery: (query) => htCard?.onQuery(query) };
 
   /* ================================================================ sections */
 

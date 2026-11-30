@@ -222,7 +222,7 @@ export async function mount(ctx) {
         h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Range kind'), h('th', { scope: 'col', class: 'is-num' }, `Energy per ${unitLabel('range')}`), h('th', { scope: 'col', class: 'is-num' }, 'Readings behind it'), h('th', { scope: 'col' }, 'Worked out from'))),
         h('tbody', null, rows.map((r) => h('tr', { cover: r.cover, class: r.kind.toLowerCase() === rangeWord ? 'is-mine' : null },
           h('td', { class: 'ef-rowhead' }, r.kind, r.kind.toLowerCase() === rangeWord ? h('span', { class: 'faint' }, ' (yours)') : null),
-          h('td', { class: 'is-num', cover: r.vc, title: r.value == null ? 'Not shown: no reading gives a factor a car can have (150 to 450 Wh/mi). A range read in the wrong unit, or a signal that is not the range it is named for, is left out.' : null }, format(r.value, 'efficiency', { digits: 1 })),
+          h('td', { class: 'is-num', cover: r.vc }, format(r.value, 'efficiency', { digits: 1 })),
           h('td', { class: 'is-num', cover: r.cc }, r.readings == null ? '—' : n0(r.readings)),
           h('td', null, r.source)))))),
       note(`A cross-check only: the car uses this to turn energy into the range it shows. Consumption above is measured, so it never depends on it. Each reading is one second where the pack energy and the range were both read${f.as_of_ms ? `; last reading ${formatDateTime(f.as_of_ms, tz, { now: now() })}` : ''}.`),

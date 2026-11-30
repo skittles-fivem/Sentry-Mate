@@ -23,6 +23,7 @@ pub(crate) enum Field {
     EnergyRemaining,
     FullPack,
     EnergyBuffer,
+    EnergyToCharge,
     BattVolts,
     BattAmps,
     BrickTempMax,
@@ -94,9 +95,17 @@ pub(crate) enum Field {
     EnergyAtDest,
     Navigating,
     Ota,
+    BmsState,
+    BmsHvState,
+    KeepWarm,
+    PtcLeft,
+    PtcRight,
+    PtcVolts,
+    HeatingActive,
+    WasteHeat,
 }
 
-pub(crate) const FIELDS: usize = Field::Ota as usize + 1;
+pub(crate) const FIELDS: usize = Field::WasteHeat as usize + 1;
 
 /// How a signal's value is read.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -175,13 +184,11 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     (F::Odometer, "UI_odometer", Number(Q::Distance, 0.0, MAX_ODOMETER_KM)),
     (F::Odometer, "Odometer3B6", Number(Q::Distance, 0.0, MAX_ODOMETER_KM)),
     (F::Odometer, "Odometer5D8", Number(Q::Distance, 0.0, MAX_ODOMETER_KM)),
-    // the screen's battery %: UI_SOC (0x33A, 48|7@1+ unsigned, not multiplexed, in model3dbc; the opendbc file here
-    // has no 0x33A) on a Model 3/Y, SOCUI302 on a legacy S/X. The sample builder checks it against the pack's energy
-    // (0x352) and works the % out from that where it does not follow (a Model Y's UI_SOC read 71 % across a charge
-    // while energy and range rose). 0x292's values are not used here: on a Model Y's logs they read about 100 % while
-    // the screen showed far less (see the plan's findings), so a fallback to them would make the % jump whenever
-    // UI_SOC is late
-    (F::Soc, "UI_SOC", Number(Q::Percent, 0.0, 100.0)),
+    // the BMS's UI SOC: SOCUI292 (0x292, 10|10@1+ x 0.1) on a Model 3/Y, SOCUI302 on a legacy S/X; the screen's
+    // battery % where the car sends no UI_uSOE (`UsableSoc`, which the sample builder puts first). UI_SOC (0x33A) is
+    // not used: on a 2022 Model Y it reads a constant 71 % across a charge while energy
+    // and range rise. SOCave292 stays the BMS's own figure (`soc_bms`), which the battery health test reads
+    (F::Soc, "SOCUI292", Number(Q::Percent, 0.0, 101.0)),
     (F::Soc, "SOCUI302", Number(Q::Percent, 0.0, 100.0)),
     (F::SocBms, "SOCave292", Number(Q::Percent, 0.0, 101.0)),
     (F::SocBms, "SOCUI292", Number(Q::Percent, 0.0, 101.0)),
@@ -196,6 +203,8 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     // work one out where it does not follow the pack's energy (see the sample builder)
     (F::FullPack, "BMS_nominalFullPackEnergy", Number(Q::Energy, 10.0, 250.0)),
     (F::EnergyBuffer, "BMS_energyBuffer", Number(Q::Energy, 0.0, 25.0)),
+    // 0x352 page 1: what the pack still takes to the car's charge limit (the Now's charge block)
+    (F::EnergyToCharge, "BMS_energyToChargeComplete", Number(Q::Energy, 0.0, 250.0)),
     (F::BattVolts, "BattVoltage132", Number(Q::Voltage, 0.0, 1000.0)),
     (F::BattVolts, "BattVoltage102", Number(Q::Voltage, 0.0, 1000.0)),
     // positive while the pack gives power (carCalc's sign notes, checked against TotalDischargeKWh3D2)
@@ -321,6 +330,18 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     (F::Navigating, "UI_navRouteActive", Flag),
     // 0x343 (model3y-opendbc.dbc)
     (F::Ota, "VCRIGHT_OTAState", Flag),
+    // 0x212 (BMS_status): the controller's state and its high voltage state, as the DBC's codes (the battery health
+    // test may show as BMS_TEST 8 or BMS_DIAG 10: not confirmed), and the pack's request to keep it warm
+    (F::BmsState, "BMS_state", Number(Q::Plain, 0.0, 15.0)),
+    (F::BmsHvState, "BMS_hvState", Number(Q::Plain, 0.0, 7.0)),
+    (F::KeepWarm, "BMS_keepWarmRequest", Flag),
+    // 0x287: the PTC heaters' currents (A) and voltage (V), whose product is the heating power
+    (F::PtcLeft, "PTC_leftCurrentHV", Number(Q::Current, 0.0, 100.0)),
+    (F::PtcRight, "PTC_rightCurrentHV", Number(Q::Current, 0.0, 100.0)),
+    (F::PtcVolts, "PTC_voltageHV", Number(Q::Voltage, 0.0, 600.0)),
+    // 0x2E1 (multiplexed) and 0x241: the battery is being heated, and the waste heat asked for
+    (F::HeatingActive, "VCFRONT_isActiveHeatingBattery", Flag),
+    (F::WasteHeat, "VCFRONT_wasteHeatRequestType", Number(Q::Plain, 0.0, 2.0)),
 ];
 
 /// The position signals that go together, best first: (latitude, longitude, accuracy) of one message.
@@ -686,7 +707,9 @@ mod tests {
         let acc = t.cand("GPSAccuracy04F");
         assert_eq!(acc.read(25.4), None);
         assert_eq!(acc.read(25.0), Some(25.0));
-        assert_eq!(t.cand("UI_SOC").read(127.0), None);
+        assert_eq!(t.cand("SOCUI292").read(102.0), None);
+        assert_eq!(t.cand("SOCUI292").read(4.7), Some(4.7));
+        assert!(!t.by_series.contains_key("UI_SOC"), "0x33A reads a constant 71 on a 2022 Model Y: not used");
         assert_eq!(t.cand("VCSEC_TPMSPressure0").read(6.375), None);
         // the slot's wheel: LOCATION_RR is 3, LOCATION_UNKNOWN not available
         assert_eq!(t.cand("VCSEC_TPMSLocation2").read(3.0), Some(3.0));

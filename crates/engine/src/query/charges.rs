@@ -65,12 +65,8 @@ pub struct ChargeView {
     pub charging_ms: u64,
     /// How long the cable was in: null until the plug-in span is decoded (the charging time is no stand-in for it).
     pub plugged_ms: Option<u64>,
-    /// `ac`, `dc` or null: as an input said, else as told from the rest of the charge ([`kind_of`]).
+    /// `ac`, `dc` or null.
     pub kind: Option<&'static str>,
-    /// Whether `kind` was told from the charge's power, place or phases because no input said it.
-    pub kind_inferred: bool,
-    /// Why, as a sentence to show with the kind (null unless `kind_inferred`).
-    pub kind_note: Option<String>,
     /// The fast charger's type, brand, class and billed energy: null while nothing about the charger is decoded.
     pub fast_charger: Option<serde_json::Value>,
     pub place: Option<ChargePlace>,
@@ -78,8 +74,6 @@ pub struct ChargeView {
     pub position: Option<Position>,
     pub odometer_km: Option<f64>,
     pub energy_added_kwh: Option<f64>,
-    /// Why `energy_added_kwh` is null although the row has one (it cannot be the charge's: [`energy_added_of`]).
-    pub energy_note: Option<String>,
     pub energy_grid_kwh: Option<f64>,
     pub dc_inlet_kwh: Option<f64>,
     /// Grid energy less energy added, and their ratio: null unless both are known over the same span.
@@ -98,8 +92,6 @@ pub struct ChargeView {
     pub range_per_hour_km: Option<f64>,
     pub power_max_kw: Option<f64>,
     pub power_avg_kw: Option<f64>,
-    /// Why `power_avg_kw` is null although the energy added and the time are known ([`power_avg_of`]).
-    pub power_avg_note: Option<String>,
     pub outside_avg_c: Option<f64>,
     pub battery_avg_c: Option<f64>,
     #[serde(flatten)]
@@ -416,95 +408,6 @@ pub(crate) fn compared_energies(ch: &Charge) -> Option<(f64, f64)> {
     (added.is_finite() && grid.is_finite() && added > 0.0 && grid > 0.0 && added <= grid).then_some((added, grid))
 }
 
-/// A charge's kind as shown and counted: the one an input said, else the one its power, place and length tell
-/// ([`model::charge_kind`]), with why. Worked out when read, so rows stored before (and imports that never said it)
-/// are told too.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct KindOf {
-    pub kind: Option<ChargeKind>,
-    /// Set when `kind` was inferred.
-    pub why: Option<model::charge_kind::KindWhy>,
-}
-
-/// The kind of `ch` ([`KindOf`]); `places` for the kind of saved place it was at.
-pub(crate) fn kind_of(ch: &Charge, places: &crate::placing::Places) -> KindOf {
-    if let Some(k) = ch.kind {
-        return KindOf { kind: Some(k), why: None };
-    }
-    let place = ch.position.as_ref().and_then(|p| places.place_at(p.lat, p.lon)).map(|p| p.kind);
-    let ms = ch.end_ms.saturating_sub(ch.start_ms);
-    let hints = model::charge_kind::KindHints {
-        power_kw: ch.power_max_kw.or_else(|| power_avg_of(ch).0),
-        place,
-        charging_ms: Some(ms),
-        ..Default::default()
-    };
-    match model::charge_kind::infer_charge_kind(&hints) {
-        Some((k, why)) => KindOf { kind: Some(k), why: Some(why) },
-        None => KindOf { kind: None, why: None },
-    }
-}
-
-/// What a charge whose % did not move (by less than 1) may add (kWh): heating, a % shown rounded, a short top-up
-/// whose samples hold one % throughout...
-const KWH_FLAT_SOC: f64 = 5.0;
-/// ... and per % it did move (the most a % can take, with room for the largest packs and their losses).
-const KWH_PER_PCT_MAX: f64 = 1.5;
-/// Over this average power (kW) the energy cannot have come in the charge's time: no car charges faster.
-const POWER_PHYSICAL_KW: f64 = 350.0;
-/// A charge shorter than this (ms) whose % did not move has no average power worth showing.
-const SHORT_FLAT_MS: u64 = 10 * 60_000;
-
-/// The energy a charge added as shown and totalled, or `None` with why when the row's own cannot be the charge's:
-/// far more than its % change can take, at a power no onboard heater explains (a stale `charge_energy_added`
-/// counter: the charge before's energy again on a brief "Charging" flicker), or faster than any car charges.
-pub(crate) fn energy_added_of(ch: &Charge) -> (Option<f64>, Option<&'static str>) {
-    let Some(added) = ch.energy_added_kwh.filter(|a| a.is_finite()) else { return (None, None) };
-    let hours = ch.end_ms.saturating_sub(ch.start_ms) as f64 / 3_600_000.0;
-    // (only a % that did not move: a % change that is off itself, as an import's, is no proof against the energy)
-    let soc_up = ch.end_soc.zip(ch.start_soc).map(|(b, a)| (b - a).max(0.0)).filter(|up| *up < 1.0);
-    let flat_but_much = soc_up.is_some_and(|up| added > KWH_FLAT_SOC + KWH_PER_PCT_MAX * up)
-        && (hours <= 0.0 || added / hours > model::charge_kind::AC_MAX_KW / 2.0);
-    if flat_but_much {
-        return (
-            None,
-            Some(
-                "The row's energy added is far more than its battery % change can take in its time (most likely a \
-                 counter still holding the charge before's energy), so it is not shown or counted.",
-            ),
-        );
-    }
-    if hours > 0.0 && added / hours > POWER_PHYSICAL_KW {
-        return (
-            None,
-            Some("The row's energy added would mean charging faster than any car can, so it is not shown or counted."),
-        );
-    }
-    (Some(added), None)
-}
-
-/// A charge's average power over its charging time, or `None` with why when it would be absurd: more than the
-/// charge's own top power by far (or than any car charges at), or a charge under 10 min that moved no %.
-pub(crate) fn power_avg_of(ch: &Charge) -> (Option<f64>, Option<&'static str>) {
-    let ms = ch.end_ms.saturating_sub(ch.start_ms);
-    let hours = ms as f64 / 3_600_000.0;
-    let Some(added) = energy_added_of(ch).0 else { return (None, None) };
-    if hours <= 0.001 {
-        return (None, None);
-    }
-    let avg = added / hours;
-    let flat = ch.end_soc.zip(ch.start_soc).is_some_and(|(b, a)| (b - a).abs() < 0.5);
-    if ms < SHORT_FLAT_MS && flat {
-        return (None, Some("Too short, with no % change, for an average power."));
-    }
-    // (the top power is a reading now and then: the average may pass it a little, never by far)
-    let over_top = ch.power_max_kw.filter(|m| *m > 0.0).is_some_and(|m| avg > m * 1.5 + 1.0);
-    if over_top || avg > POWER_PHYSICAL_KW {
-        return (None, Some("The energy added over the charging time is more than the charge's power allows."));
-    }
-    (Some(avg), None)
-}
-
 fn view_with(c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> ChargeView {
     let live = x.live == Some(ch.id);
     let ms = ch.end_ms.saturating_sub(ch.start_ms);
@@ -513,9 +416,7 @@ fn view_with(c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> ChargeV
     // without one, its amount alone could not be told apart from another currency's, so it shows no cost
     let cost = kept.map(|k| Cost { amount: k.amount, currency: k.currency.clone(), source: k.source.clone() });
     let grid = ch.energy_used_kwh;
-    let (added, energy_note) = energy_added_of(ch);
-    let (power_avg, power_avg_note) = power_avg_of(ch);
-    let kind = kind_of(ch, &x.places);
+    let added = ch.energy_added_kwh;
     let price_per_kwh = cost.as_ref().and_then(|cst| {
         // a typed cost is over the energy it was entered for; else the grid's where measured, else the pack's
         let typed_basis = kept.filter(|k| k.source == "manual").and_then(|k| k.energy_basis.as_deref());
@@ -541,9 +442,7 @@ fn view_with(c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> ChargeV
         end_ms: (!live).then_some(ch.end_ms),
         charging_ms: ms,
         plugged_ms: None,
-        kind: kind.kind.map(kind_word),
-        kind_inferred: kind.why.is_some(),
-        kind_note: kind.why.map(|w| w.sentence().to_string()),
+        kind: ch.kind.map(kind_word),
         fast_charger: None,
         place: place.map(|p| ChargePlace { id: place_ref(p.id), name: p.name.clone(), kind: x.places.kind_word(p) }),
         address: Address { short: ch.address.clone(), ..Address::default() },
@@ -554,7 +453,6 @@ fn view_with(c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> ChargeV
         }),
         odometer_km: r(ch.position.as_ref().and_then(|p| p.odometer_km), 3),
         energy_added_kwh: r(added, 3),
-        energy_note: energy_note.map(str::to_string),
         energy_grid_kwh: r(grid, 3),
         dc_inlet_kwh: None,
         losses_kwh: r(compared_energies(ch).map(|(a, g)| g - a), 3),
@@ -569,8 +467,7 @@ fn view_with(c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> ChargeV
         range_added_km: r(range_added, 1),
         range_per_hour_km: r(range_added.filter(|_| hours > 0.01).map(|ra| ra / hours), 1),
         power_max_kw: r(ch.power_max_kw, 1),
-        power_avg_kw: r(power_avg, 1),
-        power_avg_note: power_avg_note.map(str::to_string),
+        power_avg_kw: r(added.filter(|_| hours > 0.001).map(|a| a / hours), 1),
         outside_avg_c: r(ch.outside_temp_avg_c, 1),
         battery_avg_c: r(ch.battery_temp_avg_c, 1),
         from: super::Sources::of(ch.source, ch.inputs),
@@ -843,7 +740,7 @@ impl<'a> Filter<'a> {
     /// Whether a row can match before its view is made (its place and kind).
     fn row_may(&self, ch: &Charge, x: &Ctx) -> bool {
         if let Some(k) = self.q.kind.as_deref().filter(|k| !k.is_empty()) {
-            let have = kind_of(ch, &x.places).kind.map_or("unknown", kind_word);
+            let have = ch.kind.map_or("unknown", kind_word);
             if !k.split(',').any(|w| w == have) {
                 return false;
             }
@@ -1591,8 +1488,7 @@ pub fn curve(e: &Engine, car: CarId, id: u64, fields: &[&str], max_points: Optio
         };
         values.insert((*f).to_string(), Column::Numbers(col));
     }
-    let kind = kind_of(&ch, &e.places()).kind.map(kind_word);
-    Ok(scoped(&c, Curve { charge: ch.id.to_string(), kind, t_ms, values, step_ms: step }))
+    Ok(scoped(&c, Curve { charge: ch.id.to_string(), kind: ch.kind.map(kind_word), t_ms, values, step_ms: step }))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -2211,114 +2107,5 @@ mod tests {
         assert_eq!(compared_energies(&ch(None, Some(18.0), Some(20.0))), None);
         assert_eq!(compared_energies(&ch(ac, None, Some(20.0))), None);
         assert_eq!(compared_energies(&ch(ac, Some(18.0), None)), None);
-    }
-    /// The owner's three charges with no kind, made up: a long one at work, an afternoon one at home, and a 4 min
-    /// flicker at the limit whose energy is the stale counter's (30.7 kWh over no % change).
-    fn owners_three() -> (crate::placing::Places, [Charge; 3]) {
-        let place = |id, name: &str, kind, lat| model::Place {
-            id,
-            name: name.into(),
-            kind,
-            lat,
-            lon: -140.2,
-            radius_m: 100.0,
-            price: None,
-        };
-        let places = crate::placing::Places::new(
-            vec![place(1, "Home", model::PlaceKind::Home, -30.5), place(2, "Office", model::PlaceKind::Work, -30.6)],
-            Default::default(),
-        );
-        let at = |lat| model::Position {
-            t_ms: 0,
-            lat,
-            lon: -140.2,
-            elevation_m: None,
-            speed_kmh: None,
-            power_kw: None,
-            soc: None,
-            odometer_km: None,
-            range_km: None,
-            outside_temp_c: None,
-            inside_temp_c: None,
-        };
-        let ch = |lat, min: u64, kwh, top, soc: (f64, f64)| Charge {
-            id: 1,
-            car: 1,
-            start_ms: 1_700_000_000_000,
-            end_ms: 1_700_000_000_000 + min * 60_000,
-            position: Some(at(lat)),
-            place: None,
-            address: None,
-            kind: None,
-            energy_added_kwh: Some(kwh),
-            energy_used_kwh: None,
-            energy_spans: None,
-            start_soc: Some(soc.0),
-            end_soc: Some(soc.1),
-            start_range_km: None,
-            end_range_km: None,
-            power_max_kw: top,
-            outside_temp_avg_c: None,
-            battery_temp_avg_c: None,
-            cost: None,
-            source: Source::Teslafi,
-            inputs: model::Inputs::NONE,
-            rules_version: 0,
-        };
-        let three = [
-            ch(-30.6, 371, 48.7, Some(8.0), (29.0, 99.0)),
-            ch(-30.5, 172, 30.6, Some(11.0), (45.0, 89.0)),
-            ch(-30.5, 5, 30.7, Some(1.0), (89.0, 89.0)),
-        ];
-        (places, three)
-    }
-
-    #[test]
-    fn a_charge_no_input_told_the_kind_of_is_told_by_its_power_place_and_length() {
-        use model::charge_kind::KindWhy;
-        let (places, [work, home, flicker]) = owners_three();
-        let k = |c: &Charge| kind_of(c, &places);
-        assert_eq!(k(&work), KindOf { kind: Some(ChargeKind::Ac), why: Some(KindWhy::SlowForLong) });
-        assert_eq!(k(&home), KindOf { kind: Some(ChargeKind::Ac), why: Some(KindWhy::SlowForLong) });
-        assert_eq!(k(&flicker), KindOf { kind: Some(ChargeKind::Ac), why: Some(KindWhy::SlowAtHomeOrWork) });
-        // what an input said stands
-        let told = Charge { kind: Some(ChargeKind::Dc), ..home.clone() };
-        assert_eq!(k(&told), KindOf { kind: Some(ChargeKind::Dc), why: None });
-        // fast somewhere unknown: DC; nothing known: unknown
-        let fast = Charge { position: None, power_max_kw: Some(140.0), ..home.clone() };
-        assert_eq!(k(&fast).kind, Some(ChargeKind::Dc));
-        let bare = Charge { position: None, power_max_kw: None, energy_added_kwh: None, ..flicker.clone() };
-        assert_eq!(k(&bare), KindOf { kind: None, why: None });
-    }
-
-    #[test]
-    fn an_energy_or_power_the_charge_cannot_have_had_is_not_shown() {
-        let (_, [work, home, flicker]) = owners_three();
-        // the real ones stand: 48.7 kWh over 6 h 11 min is 7.9 kW
-        assert_eq!(energy_added_of(&work), (Some(48.7), None));
-        assert_eq!(power_avg_of(&work).0.map(|p| (p * 10.0).round() / 10.0), Some(7.9));
-        assert_eq!(energy_added_of(&home).0, Some(30.6));
-        // 30.7 kWh with no % change in 5 min ("368 kW"): neither the energy nor a power is shown
-        let (e, why) = energy_added_of(&flicker);
-        assert!(e.is_none() && why.is_some_and(|w| w.contains("counter")), "{why:?}");
-        assert_eq!(power_avg_of(&flicker).0, None);
-        // the same flicker with the energy the counter really moved: a short charge with no % change, no power
-        let little = Charge { energy_added_kwh: Some(0.1), ..flicker.clone() };
-        assert_eq!(energy_added_of(&little), (Some(0.1), None));
-        let (p, why) = power_avg_of(&little);
-        assert!(p.is_none() && why.is_some(), "{p:?}");
-        // an average far over the charge's own top power, or over what any car takes
-        let over_top = Charge { energy_added_kwh: Some(30.0), power_max_kw: Some(11.0), ..home.clone() };
-        assert_eq!(power_avg_of(&over_top).0.map(f64::round), Some(10.0));
-        let too_fast = Charge { end_ms: home.start_ms + 20 * 60_000, start_soc: Some(10.0), ..over_top.clone() };
-        assert!(power_avg_of(&too_fast).0.is_none(), "90 kW against an 11 kW top");
-        let beyond = Charge {
-            power_max_kw: None,
-            energy_added_kwh: Some(60.0),
-            end_ms: home.start_ms + 600_000,
-            start_soc: Some(10.0),
-            ..home.clone()
-        };
-        assert_eq!(energy_added_of(&beyond).0, None, "360 kW");
     }
 }

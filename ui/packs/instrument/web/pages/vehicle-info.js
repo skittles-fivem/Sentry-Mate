@@ -57,11 +57,8 @@ const GROUPS = [
     ['battery_type', 'Battery type (VIN)', null, { key: 'battery_type', type: 'text' }],
     ['pack', 'Pack'],
     ['pack_code', 'Pack code', null, { key: 'pack_kwh_code', type: 'text' }],
-    ['nominal_kwh', 'Pack when new (full)', kwh, { key: 'nominal_kwh', type: 'number', lo: 5, hi: 300, unit: 'kWh', from: (v) => v?.min }],
-    ['usable_kwh', 'Usable when new', kwh, { key: 'usable_kwh', type: 'number', lo: 5, hi: 300, unit: 'kWh', from: (v) => v?.min }],
-    // the pack's own readings today: not build facts (a pack loses capacity with age)
-    ['full_pack_now_kwh', 'Full pack today (BMS)', kwh],
-    ['usable_now_kwh', 'Usable today (BMS)', kwh],
+    ['nominal_kwh', 'Pack energy (full)', kwh, { key: 'nominal_kwh', type: 'number', lo: 5, hi: 300, unit: 'kWh', from: (v) => v?.min }],
+    ['usable_kwh', 'Usable energy', kwh, { key: 'usable_kwh', type: 'number', lo: 5, hi: 300, unit: 'kWh', from: (v) => v?.min }],
     ['epa_range_km', 'EPA range when new', (v) => format(v, 'distance'), { key: 'epa_range_km', type: 'distance' }],
   ]],
   ['Drive', 'steer', [

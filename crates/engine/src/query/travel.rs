@@ -7,11 +7,9 @@
 //! reading once its page is full (arrival order) or keeps only its page while it reads (longest stays); the summary
 //! and the groups keep counters and one entry per group, never the stops themselves.
 //!
-//! Addresses: a stop's town, region and country come from the offline town list ([`Engine::set_offline_towns`]; the
-//! nearest GeoNames town within 50 km, nothing is sent anywhere), looked up once per position rounded to about 10 m.
-//! The short address its drive kept (imported history has them) is a street line: it is kept as `short` and `street`
-//! and never taken for the city. With no town list loaded (or no town near) a stop's town, region and country are
-//! null, and grouping by them puts those stops under one unknown key (`-`).
+//! Addresses: a stop has the short address its drive kept (imported history has them); street, town, region and
+//! country are not known until the server has an address lookup, so they are null, and grouping by them puts
+//! every stop under one unknown key (`-`).
 
 use super::drives::{Best, each, page_of};
 use super::reports::{LONGEST_DRIVE_MS, drive_from, overlapping, still_unknown};
@@ -29,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const DAY: u64 = 86_400_000;
 
-/// A stop's address as rows carry it (see the module's notes).
+/// A stop's address as rows carry it (only `short` is known for now; see the module's notes).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct VisitAddress {
     pub short: Option<String>,
@@ -39,7 +37,7 @@ pub struct VisitAddress {
     pub region: Option<String>,
     pub country_code: Option<String>,
     pub country: Option<String>,
-    /// Where `short` comes from: `teslamate` (kept by imported history), `offline` (the town list), else null.
+    /// `teslamate` (kept by imported history), else null.
     pub source: Option<&'static str>,
 }
 
@@ -186,42 +184,7 @@ struct Stops<'a> {
     still: Option<u64>,
     /// When the history of a car with no CAN history stops (see [`Visit::open_until`]).
     history_end: Option<u64>,
-    /// The offline town list, and the towns found so far by rounded position.
-    towns: Option<std::sync::Arc<places::geocode::OfflineGeocoder>>,
-    found: std::cell::RefCell<std::collections::HashMap<places::geocode::RoundedPos, Option<Town>>>,
-    /// The drives whose positions are a far island ([`far_island_drives`]): no stop is made of them.
-    islands: std::collections::HashSet<u64>,
 }
-
-/// The car's drives whose positions are a far island ([`timeline::far_islands`]): a run of drives from the
-/// Screenmate's own GPS reached by a jump of hundreds of km and left by another back to where the car was, a
-/// stretch decoded with a wrong GPS layout. Their tracks and stops are left out of the Travel map, its places and
-/// its towns; the drives stay listed.
-pub(crate) fn far_island_drives(e: &Engine, car: CarId, shown: &Shown) -> QResult<std::collections::HashSet<u64>> {
-    let (mut ids, mut ends) = (Vec::new(), Vec::new());
-    each::<Drive>(e, car, 0, u64::MAX, None, shown, false, |d| {
-        let own_gps = d.source == model::Source::Live && (d.inputs.is_empty() || d.inputs.contains(model::Input::Smo));
-        ids.push(d.id);
-        ends.push(timeline::DriveEnds {
-            start: d.start.as_ref().map(|p| (p.lat, p.lon)),
-            end: d.end.as_ref().map(|p| (p.lat, p.lon)),
-            own_gps,
-        });
-        Ok(true)
-    })?;
-    Ok(ids.into_iter().zip(timeline::far_islands(&ends)).filter(|(_, far)| *far).map(|(id, _)| id).collect())
-}
-
-/// The town a position is in, as the offline list gives it.
-#[derive(Clone)]
-struct Town {
-    name: String,
-    region: Option<String>,
-    country_code: String,
-}
-
-/// Farthest a stop can be from a town and still be called in it, m.
-const TOWN_MAX_M: f64 = 50_000.0;
 
 impl Visit {
     /// When the stop ends for counting: when the car left, else when its history stops, else `now`.
@@ -246,67 +209,17 @@ impl<'a> Stops<'a> {
         let live = super::drives::ctx(e, &c)?.live;
         let still = still_unknown(e, car)?;
         let history_end = imported_history_end(e, car)?;
-        let shown = Shown::new(e, car, None)?;
-        let islands = far_island_drives(e, car, &shown)?;
-        Ok(Stops {
-            e,
-            islands,
-            shown,
-            places: e.places(),
-            live,
-            still,
-            history_end,
-            c,
-            towns: e.offline_towns(),
-            found: Default::default(),
-        })
-    }
-
-    /// The town at a position (cached per position rounded to about 10 m); `None` with no town list or no town near.
-    fn town_at(&self, lat: f64, lon: f64) -> Option<Town> {
-        let g = self.towns.as_ref()?;
-        let key = places::geocode::RoundedPos::new(lat, lon)?;
-        if let Some(t) = self.found.borrow().get(&key) {
-            return t.clone();
-        }
-        let t = g.nearest(key.lat(), key.lon()).filter(|t| t.distance_m <= TOWN_MAX_M).map(|t| Town {
-            name: t.name.to_string(),
-            region: t.region.map(str::to_string),
-            country_code: t.country_code.to_string(),
-        });
-        self.found.borrow_mut().insert(key, t.clone());
-        t
+        Ok(Stops { e, shown: Shown::new(e, car, None)?, places: e.places(), live, still, history_end, c })
     }
 
     /// The stop after drive `d` (until `next` starts), without its charges and unknown time ([`Stops::fill`]).
     fn stop(&self, d: &Drive, next: Option<&Drive>) -> Option<Visit> {
-        if self.live == Some(d.id) || self.islands.contains(&d.id) {
+        if self.live == Some(d.id) {
             return None;
         }
         let at = d.end.as_ref().or(next.and_then(|n| n.start.as_ref()))?;
         let place = self.places.place_at(at.lat, at.lon);
-        let imported = d.end_address.clone().or_else(|| next.and_then(|n| n.start_address.clone()));
-        let town = self.town_at(at.lat, at.lon);
-        // the imported text is a street line, never the town
-        let (short, source) = match (&imported, &town) {
-            (Some(s), _) => (Some(s.clone()), Some("teslamate")),
-            (None, Some(t)) => (Some(town_line(t)), Some("offline")),
-            (None, None) => (None, None),
-        };
-        let city_key =
-            town.as_ref().map(|t| format!("{}/{}/{}", t.country_code, t.region.as_deref().unwrap_or("-"), t.name));
-        let address = VisitAddress {
-            street: imported.clone(),
-            locality: town.as_ref().map(|t| t.name.clone()),
-            region: town.as_ref().and_then(|t| t.region.clone()),
-            country_code: town.as_ref().map(|t| t.country_code.clone()),
-            country: town
-                .as_ref()
-                .map(|t| places::geocode::country_name(&t.country_code).unwrap_or(&t.country_code).to_string()),
-            source,
-            short: short.clone(),
-            ..VisitAddress::default()
-        };
+        let short = d.end_address.clone().or_else(|| next.and_then(|n| n.start_address.clone()));
         let car = self.c.id;
         Some(Visit {
             id: format!("c{car}-{}", d.end_ms),
@@ -319,8 +232,8 @@ impl<'a> Stops<'a> {
             accuracy_m: None,
             place: place.map(|p| PlaceBrief { id: place_ref(p.id), name: p.name.clone() }),
             label: place.map(|p| p.name.clone()).or_else(|| short.clone()),
-            address,
-            city_key,
+            address: VisitAddress { source: short.as_ref().map(|_| "teslamate"), short, ..VisitAddress::default() },
+            city_key: None,
             drive_in: Some(d.id.to_string()),
             drive_out: next.map(|n| n.id.to_string()),
             charges: Vec::new(),
@@ -511,14 +424,6 @@ impl Level {
     }
 }
 
-/// "Town, Region, CC" (the region left out when it is the town's own name or unknown).
-fn town_line(t: &Town) -> String {
-    match &t.region {
-        Some(r) if *r != t.name => format!("{}, {r}, {}", t.name, t.country_code),
-        _ => format!("{}, {}", t.name, t.country_code),
-    }
-}
-
 /// A stop at no saved place, keyed by where it was (about 150 m squares).
 fn pos_key(lat: f64, lon: f64) -> String {
     let k = 1.0 / 0.0014;
@@ -630,8 +535,8 @@ pub fn visit_groups(
             let acc = by.entry(key.clone()).or_insert_with(|| {
                 let label = match level {
                     Level::Place => v.label.clone(),
-                    Level::City => ad.locality.clone(),
-                    Level::Region => ad.region.clone(),
+                    Level::City => ad.locality.clone().or_else(|| ad.short.clone()),
+                    Level::Region => ad.region.clone().or_else(|| ad.short.clone()),
                     Level::Country => ad.country.clone().or_else(|| ad.country_code.clone()),
                 };
                 let place_level = level == Level::Place;
@@ -751,13 +656,7 @@ pub struct Efficiency {
 pub struct VisitsSummary {
     pub cars: Vec<CarRef>,
     pub visits: u64,
-    /// Saved places visited plus distinct spots (about 150 m squares) of the stops at no saved place:
-    /// `named_places + unnamed_spots`.
     pub places: u64,
-    /// Distinct saved places visited.
-    pub named_places: u64,
-    /// Distinct spots (about 150 m squares) of the stops at no saved place.
-    pub unnamed_spots: u64,
     /// Null while no stop's address part is known.
     pub cities: Option<u64>,
     pub regions: Option<u64>,
@@ -767,7 +666,6 @@ pub struct VisitsSummary {
     pub last_ms: Option<u64>,
     pub first_car: Option<CarRef>,
     pub last_car: Option<CarRef>,
-    /// Stops at no saved place (every stop counted, not distinct spots).
     pub unnamed_stops: u64,
     pub distance_km: f64,
     pub energy_added_kwh: f64,
@@ -783,7 +681,7 @@ pub fn visits_summary(e: &Engine, cars: &[CarId], q: &VisitsQuery) -> QResult<Vi
     let f = Filter::new(q)?;
     let now = crate::now_ms();
     let (mut visits, mut unnamed) = (0u64, 0u64);
-    let (mut named, mut spots) = (BTreeSet::new(), BTreeSet::new());
+    let mut places = BTreeSet::new();
     let (mut cities, mut regions, mut countries) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let mut days = BTreeSet::new();
     let mut first: Option<(u64, CarRef)> = None;
@@ -800,11 +698,11 @@ pub fn visits_summary(e: &Engine, cars: &[CarId], q: &VisitsQuery) -> QResult<Vi
             visits += 1;
             match &v.place {
                 Some(p) => {
-                    named.insert(p.id.clone());
+                    places.insert(p.id.clone());
                 }
                 None => {
                     unnamed += 1;
-                    spots.insert(pos_key(v.lat, v.lon));
+                    places.insert(pos_key(v.lat, v.lon));
                 }
             }
             let ad = &v.address;
@@ -855,9 +753,7 @@ pub fn visits_summary(e: &Engine, cars: &[CarId], q: &VisitsQuery) -> QResult<Vi
     Ok(VisitsSummary {
         cars: cars.iter().map(|&c| CarRef(c)).collect(),
         visits,
-        places: (named.len() + spots.len()) as u64,
-        named_places: named.len() as u64,
-        unnamed_spots: spots.len() as u64,
+        places: places.len() as u64,
         cities: known(cities.len()),
         regions: known(regions.len()),
         countries: known(countries.len()),
@@ -1090,12 +986,8 @@ pub fn tracks(e: &Engine, cars: &[CarId], period: &Period, max_points: Option<u6
         let c = car_of(e, car)?;
         let shown = Shown::new(e, car, None)?;
         let live = super::drives::ctx(e, &c)?.live;
-        let islands = far_island_drives(e, car, &shown)?;
         let mut over = false;
         each::<Drive>(e, car, a, end.max(a), None, &shown, false, |d| {
-            if islands.contains(&d.id) {
-                return Ok(true);
-            }
             let to = if live == Some(d.id) { crate::now_ms() } else { d.end_ms };
             drives.push((car, d.id, d.start_ms, to.max(d.start_ms), d.source));
             over = drives.len() as u64 * 2 > max;

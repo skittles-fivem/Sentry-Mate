@@ -3,14 +3,25 @@
 //! - **Online**: from a log's first frame to its last; logs that follow within [`Params::join_ms`] with the same
 //!   buses are one span, and a span ends where the buses change (the vehicle bus awake with the chassis bus asleep is
 //!   a parked car kept awake).
-//! - **Asleep**: from the last frame of a log closed `quiet` until the next frames.
+//! - **Asleep**: from the last frame of a log closed `quiet` until the next frames, but only where the quiet buses
+//!   hold with no sign of charging for [`MIN_ASLEEP_MS`] ([`charging_in`]). A quiet gap that ends sooner, or any
+//!   part of one where the car charges, is online with no bus awake: a charger keeps running while the vehicle and
+//!   chassis buses sleep, and a bus pausing for a minute is no sleep. A last sign of charging holds for its time to
+//!   full and some slack, at most [`MAX_CHARGE_CARRY_MS`] ([`charge_carry_ms`]), unless the first data after the
+//!   gap says the car still charges: then the whole gap is charging. Past that the rest of the gap is a sleep as any.
 //!   The end of the window (the newest data) within [`Params::join_ms`] of a log's last frame is still online.
 //! - **Unknown**: everything else (no log, a log closed for an update or a stop, the time between logs), and always a
 //!   `# not recorded` pause or a hole the caller knows of, even where it would otherwise be asleep. Never sleep.
 
 use crate::facts::{Closed, LogFacts};
 use crate::timeline::Params;
-use model::{CarId, Source, State, StateSpan};
+use model::{CarId, Sample, Source, State, StateSpan};
+
+/// The buses must stay quiet this long, with no sign of charging, before the car is asleep (ms). The CAN Bridge closes
+/// a log `quiet` after 60 s without frames, and a car that is awake pauses its buses that long now and then (and
+/// while it AC charges they can go quiet for a long time): one quiet minute is not a sleep, so it must not flip the
+/// state to asleep and back. A real sleep lasts for hours, so five minutes keeps it detected as before.
+pub const MIN_ASLEEP_MS: u64 = 300_000;
 
 struct Piece {
     start: u64,
@@ -30,10 +41,15 @@ enum Ev {
 
 /// The online spans of the logs, merged, without overlaps, by start.
 fn online(logs: &[&LogFacts], join_ms: u64) -> Vec<Piece> {
-    let mut pieces: Vec<Piece> = logs
+    let pieces: Vec<Piece> = logs
         .iter()
         .filter_map(|l| l.frames().map(|(a, b)| Piece { start: a, end: b.max(a), buses: l.buses.clone() }))
         .collect();
+    merge(pieces, join_ms)
+}
+
+/// `pieces` sorted by start and merged: touching logs with the same buses are one, other buses end the one before.
+fn merge(mut pieces: Vec<Piece>, join_ms: u64) -> Vec<Piece> {
     pieces.sort_by_key(|a| (a.start, a.end));
     let mut out: Vec<Piece> = Vec::with_capacity(pieces.len());
     for p in pieces {
@@ -56,35 +72,148 @@ fn online(logs: &[&LogFacts], join_ms: u64) -> Vec<Piece> {
     out
 }
 
-/// The state spans of `[from_ms, to_ms)`. `logs` should hold every log that overlaps the window and the last one
-/// before it (so a sleep that began before the window is known); `holes` are spans the caller knows have no usable
-/// data (a log that failed its check, a gap in the chain).
+/// What a second says about charging: `Some(true)` the car charges (the car or an API says so, or power goes into the
+/// pack), `Some(false)` it does not or the cable is out or the charge is over, `None` nothing.
+pub(crate) fn charging_verdict(s: &Sample) -> Option<bool> {
+    let status = s.extra.charge_status.as_deref();
+    if s.charging == Some(true) || s.charge_power_kw.is_some_and(|p| p > 0.0) || status == Some("charging") {
+        return Some(true);
+    }
+    let over = matches!(status, Some("disconnected" | "complete" | "stopped" | "no_power"));
+    (s.charging == Some(false) || s.extra.plugged_in == Some(false) || over).then_some(false)
+}
+
+/// The longest a last sign of charging is taken to hold with no new word on it (ms): an AC charge that the car's
+/// figures say goes on for longer is still asleep past this, unless the first data after the quiet says it charges
+/// (and the time to full the car last gave reaches that far).
+pub const MAX_CHARGE_CARRY_MS: u64 = 2 * 3_600_000;
+
+/// What a sign of charging holds for past the time to full it gives (ms): the car's figure is a rough one.
+const CHARGE_CARRY_SLACK_MS: u64 = 15 * 60_000;
+
+/// The time to full a second gives (ms): the car's figure, else the energy still to add at the power now.
+fn to_full_ms(s: &Sample) -> Option<u64> {
+    let ok = |m: &f64| m.is_finite() && *m >= 0.0;
+    let min = s.extra.time_to_full_min.filter(ok).or_else(|| {
+        let kwh = s.extra.energy_to_charge_kwh.filter(ok)?;
+        let kw = s.charge_power_kw.filter(|p| p.is_finite() && *p > 0.0)?;
+        Some(kwh / kw * 60.0)
+    })?;
+    // (as f64 then u64: a figure past u64 saturates)
+    Some((min * 60_000.0) as u64)
+}
+
+/// How long after `s` (a second that says the car charges) it is taken to charge on with no new word (ms): its time
+/// to full and [`CHARGE_CARRY_SLACK_MS`], at most [`MAX_CHARGE_CARRY_MS`]; that with no time to full.
+pub fn charge_carry_ms(s: &Sample) -> u64 {
+    to_full_ms(s).map_or(MAX_CHARGE_CARRY_MS, |f| f.saturating_add(CHARGE_CARRY_SLACK_MS).min(MAX_CHARGE_CARRY_MS))
+}
+
+/// The parts of `[a, b)` where charging goes on, as far as the sorted `samples` tell: from a second that says so until
+/// one that says it stopped or the cable is out, or, when none does, for [`charge_carry_ms`] of the last second that
+/// said so. `woke_charging`: the first data after `b` says the car still charges, so the last stretch goes on to `b`
+/// when that is within the last second's own time to full and slack (with none, [`MAX_CHARGE_CARRY_MS`]): a
+/// scheduled charge the next night is a new charge, not one that went on all day.
+pub(crate) fn charging_in(samples: &[&Sample], a: u64, b: u64, woke_charging: bool) -> Vec<(u64, u64)> {
+    let before = samples.partition_point(|s| s.t_ms <= a);
+    // the last second that said the car charges, and the charging stretch under way: (since, until), as far as the
+    // last word on it goes
+    let mut last: Option<&Sample> = samples[..before]
+        .iter()
+        .rev()
+        .find(|s| charging_verdict(s).is_some())
+        .copied()
+        .filter(|s| charging_verdict(s) == Some(true));
+    let mut cur: Option<(u64, u64)> = last.map(|s| (a, s.t_ms.saturating_add(charge_carry_ms(s))));
+    let mut out = Vec::new();
+    for s in samples[before..].iter().take_while(|s| s.t_ms < b) {
+        let t = s.t_ms;
+        match charging_verdict(s) {
+            Some(true) => {
+                let until = t.saturating_add(charge_carry_ms(s));
+                cur = match cur {
+                    Some((since, u)) if u >= t => Some((since, until)),
+                    other => {
+                        out.extend(other);
+                        Some((t, until))
+                    }
+                };
+                last = Some(s);
+            }
+            Some(false) => {
+                if let Some((since, u)) = cur.take() {
+                    out.push((since, u.min(t)));
+                }
+                last = None;
+            }
+            None => {}
+        }
+    }
+    if let Some((since, u)) = cur {
+        let reach = last.map_or(0, |s| {
+            let f = to_full_ms(s).map_or(MAX_CHARGE_CARRY_MS, |f| f.saturating_add(CHARGE_CARRY_SLACK_MS));
+            s.t_ms.saturating_add(f)
+        });
+        out.push((since, if woke_charging && b <= reach.max(u) { b } else { u }));
+    }
+    out.into_iter().map(|(x, y)| (x.max(a), y.min(b))).filter(|(x, y)| y > x).collect()
+}
+
+/// The first word on charging in the sorted `samples` at `at` or after, within [`MIN_ASLEEP_MS`]: whether the car
+/// still charged when its buses woke.
+fn charging_after(samples: &[&Sample], at: u64) -> bool {
+    let from = samples.partition_point(|s| s.t_ms < at);
+    samples[from..].iter().take_while(|s| s.t_ms < at.saturating_add(MIN_ASLEEP_MS)).find_map(|s| charging_verdict(s))
+        == Some(true)
+}
+
+/// `pieces` less the parts that lie in any of `cut`.
+fn minus(pieces: &[(u64, u64)], cut: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::with_capacity(pieces.len());
+    for &(a, b) in pieces {
+        let mut left = vec![(a, b)];
+        for &(x, y) in cut.iter().filter(|(x, y)| y > x && *x < b && *y > a) {
+            left = left.into_iter().flat_map(|(p, q)| [(p, q.min(x)), (p.max(y), q)]).filter(|(p, q)| q > p).collect();
+        }
+        out.extend(left);
+    }
+    out
+}
+
+/// The quiet gaps of the logs: from the last frame of a log closed `quiet` to the next frames (`u64::MAX`: none yet).
+/// `on` are the online pieces of the logs.
+fn quiet_raw(logs: &[&LogFacts], on: &[Piece]) -> Vec<(u64, u64)> {
+    // (a quiet log with no frames and no times says nothing about when)
+    logs.iter()
+        .filter(|l| l.closed == Closed::Quiet && (l.last_frame_ms.is_some() || l.start_ms > 0))
+        .map(|l| {
+            let from = l.last_frame_ms.unwrap_or(l.start_ms);
+            // until the next frames
+            let next = on.partition_point(|p| p.start <= from);
+            (from, on.get(next).map_or(u64::MAX, |p| p.start))
+        })
+        .collect()
+}
+
+/// The state spans of `[from_ms, to_ms)`, and the stretches of quiet gaps where the car charges on (sorted): a charge
+/// goes on across those ([`crate::charges::find`]). `logs` should hold every log that overlaps the window and the last
+/// one before it (so a sleep that began before the window is known); `holes` are spans the caller knows have no usable
+/// data (a log that failed its check, a gap in the chain); `samples` (sorted) say where the car charges, which keeps
+/// a quiet gap from being a sleep.
 pub(crate) fn states(
     car: CarId,
     from_ms: u64,
     to_ms: u64,
     logs: &[&LogFacts],
     holes: &[(u64, u64)],
+    samples: &[&Sample],
     params: &Params,
-) -> Vec<StateSpan> {
+) -> (Vec<StateSpan>, Vec<(u64, u64)>) {
     if to_ms <= from_ms {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
-    let on = online(logs, params.join_ms);
-    let mut events: Vec<(u64, Ev)> = Vec::with_capacity(on.len() * 2 + logs.len() * 2 + holes.len() * 2);
-    for (i, p) in on.iter().enumerate() {
-        events.push((p.start, Ev::OnlineStart(i)));
-        events.push((p.end, Ev::OnlineEnd(i)));
-    }
-    // (a quiet log with no frames and no times says nothing about when)
-    for l in logs.iter().filter(|l| l.closed == Closed::Quiet && (l.last_frame_ms.is_some() || l.start_ms > 0)) {
-        let from = l.last_frame_ms.unwrap_or(l.start_ms);
-        // until the next frames
-        let next = on.partition_point(|p| p.start <= from);
-        let until = on.get(next).map_or(u64::MAX, |p| p.start);
-        events.push((from, Ev::AsleepStart));
-        events.push((until, Ev::AsleepEnd));
-    }
+    // what is always unknown: the `# not recorded` pauses and the holes
+    let mut unknowns: Vec<(u64, u64)> = Vec::new();
     for l in logs {
         for n in &l.not_recorded {
             let from = match n.paused_ms {
@@ -92,11 +221,56 @@ pub(crate) fn states(
                 // the length isn't known: back to the end of the log before
                 None => logs.iter().map(|o| o.span().1).filter(|&e| e <= n.at_ms).max().unwrap_or(from_ms),
             };
-            events.push((from, Ev::UnknownStart));
-            events.push((n.at_ms, Ev::UnknownEnd));
+            unknowns.push((from, n.at_ms));
         }
     }
-    for &(a, b) in holes.iter().filter(|(a, b)| b > a) {
+    unknowns.extend(holes.iter().copied().filter(|(a, b)| b > a));
+    let mut on = online(logs, params.join_ms);
+    // asleep only where the buses stay quiet with no charging for MIN_ASLEEP_MS; the rest of a quiet gap is online
+    // with no bus awake (but never over a pause or a hole: those stay unknown)
+    let mut asleep_spans: Vec<(u64, u64)> = Vec::new();
+    let (mut charging, mut short) = (Vec::new(), Vec::new());
+    for (from, until) in quiet_raw(logs, &on) {
+        let open = until == u64::MAX;
+        let end = until.min(to_ms.max(from));
+        // (the buses woke still charging: it charged all along)
+        let woke = !open && until <= to_ms && charging_after(samples, until);
+        let mut at = from;
+        let mut stretches: Vec<(u64, u64)> = Vec::new();
+        for (a, b) in charging_in(samples, from, end, woke) {
+            if a > at {
+                stretches.push((at, a));
+            }
+            charging.push((a, b));
+            at = b;
+        }
+        if end > at {
+            stretches.push((at, end));
+        }
+        for (a, b) in stretches {
+            // (the open end is a sleep so far: only frames can say it was not)
+            if (b == end && open) || b - a >= MIN_ASLEEP_MS {
+                asleep_spans.push((a, if b == end { until } else { b }));
+            } else {
+                short.push((a, b));
+            }
+        }
+    }
+    charging.sort_unstable();
+    let charging = minus(&charging, &unknowns);
+    let bridges = minus(&short, &unknowns).into_iter().chain(charging.iter().copied());
+    on.extend(bridges.map(|(a, b)| Piece { start: a, end: b, buses: Vec::new() }));
+    let on = merge(on, params.join_ms);
+    let mut events: Vec<(u64, Ev)> = Vec::with_capacity(on.len() * 2 + asleep_spans.len() * 2 + unknowns.len() * 2);
+    for (i, p) in on.iter().enumerate() {
+        events.push((p.start, Ev::OnlineStart(i)));
+        events.push((p.end, Ev::OnlineEnd(i)));
+    }
+    for &(from, until) in &asleep_spans {
+        events.push((from, Ev::AsleepStart));
+        events.push((until, Ev::AsleepEnd));
+    }
+    for &(a, b) in &unknowns {
         events.push((a, Ev::UnknownStart));
         events.push((b, Ev::UnknownEnd));
     }
@@ -170,7 +344,7 @@ pub(crate) fn states(
         };
         push(cur, to_ms, online_now.or(tail), asleep, unknown);
     }
-    spans
+    (spans, charging)
 }
 
 /// A point the timeline can be cut at: an asleep span, or an unknown one of at least [`Params::settle_ms`]. Nothing

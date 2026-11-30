@@ -31,29 +31,3 @@ test('why a lot waits, and what a choice did', () => {
   assert.match(R.holdSaid({ hold: { status: 'ignored' }, move: null }), /Left aside/);
   assert.match(R.holdSaid({ hold: { status: 'waiting' }, move: null }), /wait/);
 });
-
-test('the lots grouped by import, name and the car their odometer fits', () => {
-  const lot = (hold, imp, day, rows, odo, extra = {}) => ({ hold, import: imp, name: null, status: 'waiting', rows, drives: 1, charges: 0,
-    first_ms: day * 864e5, last_ms: day * 864e5 + 36e5, odometer_km: odo, suggest: { car: 'c2', why: 'odometer' }, ...extra });
-  const holds = [
-    lot('h3', 'im3', 12, 20, [20400, 20410]), lot('h2', 'im3', 10, 22, [20100, 20120]),
-    lot('h4', 'im4', 20, 9, [21000, 21004], { status: 'ignored' }), lot('h5', 'im4', 21, 5, null),
-    lot('h6', 'im3', 30, 3, [9000, 9010], { suggest: null }),
-    lot('h7', 'im3', 31, 3, [9100, 9110], { status: 'assigned' }),
-  ];
-  const g = R.holdGroups(holds);
-  assert.deepEqual(g.map((x) => [x.import, x.suggest?.car ?? null, x.lots.map((h) => h.hold)]),
-    [['im3', 'c2', ['h2', 'h3']], ['im4', 'c2', ['h4', 'h5']], ['im3', null, ['h6']]]);
-  assert.deepEqual([g[0].rows, g[0].first_ms, g[0].last_ms, g[0].odometer_km], [42, 10 * 864e5, 12 * 864e5 + 36e5, [20100, 20410]]);
-  assert.deepEqual([g[1].waiting, g[1].ignored, g[1].odometer_km], [1, 1, [21000, 21004]]);
-  assert.deepEqual(R.holdGroups(undefined), []);
-  // rows moved off two cars (no import) are never taken for one stretch
-  const off = [lot('h8', null, 40, 4, [5000, 5010], { from_car: 'c1' }), lot('h9', null, 41, 4, [70000, 70010], { from_car: 'c3' })];
-  assert.deepEqual(R.holdGroups(off).map((x) => x.lots.map((h) => h.hold)), [['h8'], ['h9']]);
-});
-
-test('what giving many lots a car did', () => {
-  assert.equal(R.groupSaid({ count: 40, move: { rows: 844, to_name: 'Maple' } }), '844 rows in 40 lots moved to Maple; it is being rebuilt.');
-  assert.equal(R.groupSaid({ count: 2, holds: [{ status: 'ignored' }], move: null }), 'Left aside 2 lots. The rows are kept and can still be given a car.');
-  assert.equal(R.groupSaid({ count: 1, holds: [{ status: 'waiting' }], move: null }), '1 lot waits for a car again.');
-});

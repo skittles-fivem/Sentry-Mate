@@ -7,6 +7,7 @@ carries its own `at_ms`: while the car sleeps, values keep the time they were la
 from __future__ import annotations
 
 from . import offcan, placing
+from . import healthtests
 from . import sources as S
 from .util import DAY, HOUR, MIN, r
 
@@ -221,9 +222,6 @@ def now_object(app, car_id, t):
     inputs.sort(key=S.rank(S.order_of(app.store, car_id)))
     obj["inputs"] = inputs
     obj["off_can"] = offcan.off_can(app, car_id, t, obj)
-    # the Wall Connector this car charges at now (the connector's own reading), else null
-    from .resources import wall_connector
-    obj["wall_connector"] = wall_connector.live_of_car(app, car_id, t)
     return obj
 
 
@@ -309,11 +307,8 @@ def _now_object(app, car_id, t):
     if "user_present" in st_reasons:
         doors["fl"] = W(True, flags_at)
     sentry = "sentry" in st_reasons
-    pack_v = pack_a = None
-    if seg.source == "can" and soc is not None:
-        pack_v = r(340 + 0.72 * soc, 1)
-        if vals.get("power_kw") is not None:
-            pack_a = r(-vals["power_kw"] * 1000 / pack_v + 0.0, 1)
+    reduced = bool(getattr(seg, "reduced_range", False)) if seg.kind == "drive" else (
+        vals.get("battery_c") is not None and vals["battery_c"] < 0)
     flags = {
         "sentry": None if legacy else W(sentry, flags_at),
         "sentry_event_guess": None if legacy else W(sentry and (ts // MIN) % 37 == 0, flags_at),
@@ -323,18 +318,17 @@ def _now_object(app, car_id, t):
         "climate": None if legacy else W(climate, flags_at),
         "battery_preconditioning": None if legacy else W(False, flags_at),
         "keep_warm": W("keep_warm" in st_reasons, flags_at),
+        "battery_health_test": healthtests.now_flag(app, car_id, t, dl * 1000),
         "accessory_power": None if legacy else W("accessory_power" in st_reasons, flags_at),
         "parking_brake": None if legacy else W(not driving, flags_at),
-        # as the real server: no CAN message or API value says the range is reduced by the cold, so the page
-        # estimates a cold battery from its temperature (only a drive's own flag is kept)
-        "reduced_range": None,
+        "reduced_range": W(bool(reduced), flags_at),
         "doors": doors,
         "trunk": W(False, flags_at), "frunk": W(False, flags_at),
         "liftgate_deg": None if car.model != "Model Y" else W(0, flags_at),
         "charge_port_open": W(False, flags_at),
         "display_on": None if legacy else W(awake and not vbus_only, flags_at),
     }
-    charge = charge_now(app, h, cur, seg, ts, tv, flags)
+    charge = charge_now(app, h, cur, seg, ts, tv, t, flags)
     drive = None
     if driving:
         f = seg.figures(tv)
@@ -360,8 +354,6 @@ def _now_object(app, car_id, t):
         "battery_c": W(vals.get("battery_c"), ts),
         "setpoint_left_c": W(vals.get("setpoint_left_c"), ts), "setpoint_right_c": W(vals.get("setpoint_right_c"), ts),
         "lv_v": W(vals.get("lv_v"), ts),
-        # the pack's voltage and current (the BMS on the CAN bus; current positive into the pack)
-        "pack_v": W(pack_v, ts), "pack_a": W(pack_a, ts),
         "location": {
             "lat": W(lat, ts), "lon": W(lon, ts), "accuracy_m": W(vals.get("accuracy_m"), ts),
             "elevation_m": W(vals.get("elevation_m"), ts), "heading_deg": W(vals.get("heading_deg"), ts),
@@ -421,13 +413,17 @@ def tyres_now(car, meta, legacy, has_ty, kpa, tyres_at, rec_at):
             "tyre_recommended_wheel_guess": wheel_guess, "tyre_low": low}
 
 
-def charge_now(app, h, cur, seg, ts, tv, flags):
+def charge_now(app, h, cur, seg, ts, tv, t, flags):
+    """The charge block at the sample time `tv`, read at the wall-clock `t`."""
     car = h.car
     keys = ("status", "plugged", "kind", "power_kw", "volts_v", "amps_a", "phases", "pilot_a", "limit_source",
             "added_kwh", "limit_pct", "to_full_kwh", "to_full_min")
     out = {k: None for k in keys}
     out["finish_ms"] = None
     out["charge_id"] = None
+    out["target_pct"] = None
+    out["to_full_kwh_basis"] = None
+    out["to_full_basis"] = None
     ch = None
     status = "disconnected"
     plugged = False
@@ -445,11 +441,13 @@ def charge_now(app, h, cur, seg, ts, tv, flags):
         flags["charge_port_open"] = W(True, ts)
     if ch is None:
         return out
-    c = ch.curve(min(tv, ch.data_end)) if status == "charging" else None
+    made = min(tv, ch.data_end)  # the newest sample of the charge: its figures are of then
+    c = ch.curve(made) if status == "charging" else None
     limit = car.charge_limit if ch.ckind == "ac" else round(ch.target)
     out["kind"] = W(ch.ckind, ts)
     out["limit_pct"] = W(limit, ts)
     out["charge_id"] = ch.id
+    out["target_pct"] = limit if status == "charging" else None
     if c:
         out["power_kw"] = W(c["power_kw"], ts)
         out["volts_v"] = W(c["volts_v"], ts)
@@ -464,13 +462,19 @@ def charge_now(app, h, cur, seg, ts, tv, flags):
         mins = to_full / p * 60 if p > 0.5 else None
         out["added_kwh"] = W(r(added, 3), ts)
         out["to_full_kwh"] = W(r(to_full, 3), ts)
-        out["to_full_min"] = W(r(mins, 0), ts)
-        out["finish_ms"] = int(tv + mins * MIN) if mins is not None else None
+        # as the server: the end is the figure's own time plus the time to full, and the time to full counts down to
+        # it by the wall clock; an end that has passed while the charge is not done is no figure
+        finish = int(made + mins * MIN) if mins is not None else None
+        if finish is not None and finish > t:
+            out["to_full_min"] = W(max(1, round((finish - t) / MIN)), made)
+            out["finish_ms"] = finish
+        # (as the server says them: the car's own energy to go, the time from this car's learned curve on a fast
+        # charger and from the power now on AC)
+        out["to_full_kwh_basis"] = "can"
+        out["to_full_basis"] = ("learned" if ch.ckind == "dc" else "power") if mins is not None else None
     else:
-        f = ch.figures()
+        # (not charging: as the server, the charge's figures are null, waiting or done)
         out["power_kw"] = W(0.0, ts)
-        out["added_kwh"] = W(r(f["added"], 3), ts)
-        out["to_full_kwh"] = W(0.0 if status == "complete" else r((limit - ch.soc0) / 100 * ch.usable, 3), ts)
     return out
 
 

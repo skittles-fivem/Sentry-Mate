@@ -13,6 +13,7 @@ from ..util import DAY, HOUR, MIN, local_date, local_hour, local_ms, rng
 from . import places as P
 from . import routes as R
 from .cars import outside_c
+from . import healthtest
 from .segments import Charge, Drive, Gap, Parked, Update
 
 
@@ -410,6 +411,7 @@ class Sim:
                 a = s.start + int((s.data_end - s.start) * r.uniform(0.2, 0.8))
                 kind = "dropped" if r.random() < 0.6 else "chain"
                 s.gaps.append((a, a + int(r.uniform(40, 300 if kind == "chain" else 60) * 1000), kind))
+        segs = healthtest.apply(self, segs)
         if self.can_from is not None and self.tm_until is not None:
             for s in segs:
                 if s.kind in ("drive", "charge") and s.source == "can" and self.can_from <= s.start < self.tm_until:

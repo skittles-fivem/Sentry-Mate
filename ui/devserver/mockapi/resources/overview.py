@@ -17,7 +17,7 @@ from __future__ import annotations
 import math
 
 from ..util import DAY, HOUR, MIN, h01
-from . import system, tesla, teslafi, teslamate, wall_connector
+from . import system, tesla, teslafi, teslamate
 
 MAX_CAR_ROWS = 50
 WEEK_H = 168
@@ -276,38 +276,6 @@ def _teslafi_rows(req, now):
                 c.status, c.reason = "idle", "car_asleep"
             elif mode == "idle":
                 c.status, c.reason = "idle", "parked"
-        out.append(c)
-    return out
-
-
-def _wall_rows(req, now):
-    """One row per Wall Connector: vitals every 5 s while a car charges at it, every minute otherwise."""
-    out = []
-    for wc in req.store.wallconnectors["items"].values():
-        v = wall_connector.view(req.app, wc, now)
-        s = v["status"]
-        c = Conn(f"wall_connector:{wc['id']}", "wall_connector", f"Wall Connector {wc['name']}",
-                 "/settings/integrations#wall-connector", "requests",
-                 car=wc["cars"][0] if len(wc["cars"]) == 1 else None)
-        c.pace_s, c.next_ms, c.last_ok_ms = s["pace_s"], s["next_ms"], s["last_contact_ms"]
-        c.last_error = s["last_error"]
-        word = s["state"]
-        charging = v["vitals"] is not None and v["vitals"]["contactor_closed"]
-        step = max(1, (s["pace_s"] or 60))
-        c.rate = lambda x, y, step=step, word=word: int(max(0, min(y, now) - x) / 1000 / step) if word == "ok" else 0
-        if word == "paused":
-            c.status, c.reason = "paused", None
-        elif word == "checking":
-            c.status, c.reason = "idle", "checking"
-        elif word == "ok":
-            c.status, c.reason = "live", "charging" if charging else None
-        else:
-            code = {"no_api": "no_api", "unreachable": "unreachable"}.get(word, "error")
-            c.status, c.reason = "problem", code
-            err = s["last_error"] or {}
-            since = s["failing_since_ms"] or now
-            c.open_since = (since, err.get("code") or code, err.get("message") or "The Wall Connector cannot be read.")
-            c.rate = lambda x, y: 0
         out.append(c)
     return out
 
@@ -618,7 +586,7 @@ def overview(req):
     conns = [_smo_featured(req, car, now) for car in feat]
     shown_syn = max(0, min(n_syn, MAX_CAR_ROWS - len(conns)))
     conns += [_smo_synthetic(req, i, now) for i in range(4, 4 + shown_syn)]
-    conns += _tesla_rows(req, now) + _teslafi_rows(req, now) + _wall_rows(req, now) + _teslamate_rows(req, now) + _server_rows(req, now)
+    conns += _tesla_rows(req, now) + _teslafi_rows(req, now) + _teslamate_rows(req, now) + _server_rows(req, now)
     problems = _problems(req, conns, now)
     totals = {s: 0 for s in STATUSES}
     for c in conns:

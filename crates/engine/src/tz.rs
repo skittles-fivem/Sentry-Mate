@@ -2,7 +2,7 @@
 //! 25 hours long).
 
 use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeZone, Timelike, Utc};
-pub use chrono_tz::Tz;
+use chrono_tz::Tz;
 
 /// The zone of a name, UTC for one that is not known.
 pub fn zone(name: &str) -> Tz {

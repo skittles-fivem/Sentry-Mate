@@ -100,7 +100,8 @@ fn smo_minute_shifted(i: u64, trip: Trip, shift: f64) -> (String, Vec<u8>, Vec<u
         log += &frame(t + 3, &[("BMS_uiChargeStatus", 0.0)]);
         if k % 10 == 0 {
             log += &frame(t + 4, &[("UI_odometer", 12_345.0 + trip.km(s))]);
-            log += &frame(t + 5, &[("UI_SOC", 70.0), ("UI_Range", 200.0)]);
+            log += &frame(t + 5, &[("SOCUI292", 70.0)]);
+            log += &frame(t + 5, &[("UI_Range", 200.0)]);
             log += &frame(
                 t + 6,
                 &[("GPSLatitude04F", LAT), ("GPSLongitude04F", trip.lon(s) + shift), ("GPSAccuracy04F", 5.0)],
@@ -981,10 +982,11 @@ fn local_teslamates_energy_added_and_range_are_its_own_and_the_tesla_api_wins() 
         let v = serde_json::to_value(tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap())
             .unwrap();
         assert_eq!(v["state"], "charging", "{v}");
-        assert_eq!(v["charge"]["added_kwh"]["value"], 12.35);
+        // the energy added is the charge row's, made from local TeslaMate's points (as the timeline's row says), not
+        // its MQTT count of the session (12.35, from when the car began)
+        assert_eq!(v["charge"]["added_kwh"]["value"], 1.65);
         assert_eq!(v["charge"]["added_kwh"]["sources"][0]["kind"], "teslamate_local");
         assert_eq!(v["charge"]["added_kwh"]["sources"][0]["label"], "Data from local TeslaMate");
-        assert_eq!(v["charge"]["added_kwh"]["at_ms"], start + 590_000);
         assert_eq!(v["car_est_range_km"]["value"], 301.3);
         assert_eq!(v["car_est_range_km"]["sources"][0]["kind"], "teslamate_local");
         // nothing of it is the Tesla API's: no update row from its version, no Tesla API input
@@ -1013,7 +1015,10 @@ fn local_teslamates_energy_added_and_range_are_its_own_and_the_tesla_api_wins() 
         let v = serde_json::to_value(tokio::task::block_in_place(|| query::now::now_view(&k.engine, car2)).unwrap())
             .unwrap();
         assert_eq!(v["car_est_range_km"], serde_json::Value::Null);
-        assert_eq!(v["charge"]["added_kwh"], serde_json::Value::Null);
+        // (the energy the charge's own samples add up to, 11 kW for ten minutes; the old reading's 12 kWh is not it)
+        let added = v["charge"]["added_kwh"]["value"].as_f64().unwrap();
+        assert!((1.0..3.0).contains(&added), "{v}");
+        assert_eq!(v["charge"]["added_kwh"]["sources"][0]["kind"], "teslamate_local");
     });
 }
 
@@ -1155,7 +1160,8 @@ fn smo_charging_minute(i: u64, a: u64, b: u64, pack: bool) -> (String, Vec<u8>, 
             ],
         );
         if k % 10 == 0 {
-            log += &frame(t + 5, &[("UI_SOC", 60.0), ("UI_Range", 300.0)]);
+            log += &frame(t + 5, &[("SOCUI292", 60.0)]);
+            log += &frame(t + 5, &[("UI_Range", 300.0)]);
             log += &frame(t + 6, &[("GPSLatitude04F", LAT), ("GPSLongitude04F", LON), ("GPSAccuracy04F", 5.0)]);
         }
     }

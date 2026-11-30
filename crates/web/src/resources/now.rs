@@ -287,23 +287,7 @@ fn list(p: &Params, name: &str, max: usize) -> ApiResult<Vec<String>> {
 }
 
 async fn now(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
-    let app2 = app.clone();
-    answer(&app, &p, "now", move |e| {
-        let view = q::now::now_view(e, car)?;
-        // what the Wall Connector charging the car shows now (`null` when none does): its live amps, volts and
-        // phases, and the session's energy from the wall, labelled as its own
-        let wall_connector = super::wall_connector::live_of_car(&app2, e, car, &view);
-        Ok(WithWall { view, wall_connector })
-    })
-    .await
-}
-
-/// `/now` with the Wall Connector's live part.
-#[derive(Serialize)]
-struct WithWall<T> {
-    #[serde(flatten)]
-    view: T,
-    wall_connector: Value,
+    answer(&app, &p, "now", move |e| q::now::now_view(e, car)).await
 }
 
 async fn awake_reasons(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {

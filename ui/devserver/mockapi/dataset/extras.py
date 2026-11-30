@@ -264,54 +264,6 @@ def teslafi_rehomed(now):
     return job, {"h1": hold}
 
 
-def teslafi_needs_car(before_ms, before_odo_km):
-    """Two TeslaFi imports whose rows came without a VIN and carry on from no car of their files: 47 lots of one day
-    each (40 in the first file, 7 in the second), "No name", that wait for a car. Their odometer climbs day by day up
-    to just under `before_odo_km`, the reading of a car's first own drive at `before_ms` (Maple's), so they fit that
-    car's history and the page suggests it. Made-up names and figures."""
-    files = [("im3", "TeslaFiData-2025-01-to-2025-07.csv.gz", 40, 844), ("im4", "TeslaFiData-2025-07-to-2025-08.csv.gz", 7, 93)]
-    total = sum(f[2] for f in files)
-    last_day = before_ms - 2 * DAY
-    odo_last = before_odo_km - 60
-    odo_first = odo_last - 11_300
-    jobs, holds, n = {}, {}, 0
-    for jid, name, lots, rows in files:
-        per = [rows // lots + (1 if i < rows % lots else 0) for i in range(lots)]
-        mine = []
-        for i in range(lots):
-            k = n + i
-            day = last_day - (total - 1 - k) * 5 * DAY + 9 * HOUR
-            o0 = odo_first + (odo_last - odo_first) * k / (total - 1)
-            span = 4 + (k * 7) % 23
-            hid = f"h{k + 2}"
-            hold = {"hold": hid, "import": jid, "tm_car": None, "name": None, "source": "teslafi", "status": "waiting",
-                    "why": "no_vin", "from_car": None, "to_car": None, "rows": per[i], "drives": 1 + k % 3,
-                    "charges": k % 2, "first_ms": day, "last_ms": day + 2 * HOUR + (k % 5) * 20 * MIN,
-                    "odometer_km": [round(o0), round(o0 + span)]}
-            holds[hid] = hold
-            mine.append(hold)
-        n += lots
-        t0 = last_day + 30 * DAY + n * HOUR
-        jobs[jid] = {"id": jid, "name": name, "compression": "gzip", "kind": "teslafi", "status": "done", "pass": 2,
-                     "bytes_read": 1_900_000 + rows * 900, "bytes_total": 1_900_000 + rows * 900,
-                     "uploaded_bytes": 1_900_000 + rows * 900, "started_ms": t0, "checked_ms": t0 + MIN,
-                     "finished_ms": t0 + 3 * MIN, "error": None, "cars": [], "moves": [], "_seeded": True,
-                     "report": {"kind": "teslafi", "imported": True, "files": 1, "files_skipped": {},
-                                "rows": {"read": rows, "used": rows, "skipped": {}, "bad_values": {}, "windows_1252": 0},
-                                "found": {"drives": sum(h["drives"] for h in mine), "charges": sum(h["charges"] for h in mine),
-                                          "states": lots, "updates": 0, "positions": rows, "charge_points": 0,
-                                          "replaced": 0, "read_again": 0},
-                                "tables": {}, "span": {"from_ms": mine[0]["first_ms"], "to_ms": mine[-1]["last_ms"]},
-                                "cars": [], "cars_count": 1, "cars_left_out": 0,
-                                "units": {"distance": "mi", "distance_from": "detected", "temperature": "c",
-                                          "temperature_from": "detected"},
-                                "time_zone": {"name": "UTC", "from": "default", "asked": True, "dst_repeated_rows": 0},
-                                "compression": "gzip", "packed_bytes": 1_900_000 + rows * 900,
-                                "unpacked_bytes": 9_000_000 + rows * 4000, "missing_columns": [], "unknown_columns": 3,
-                                "warnings": []}}
-    return jobs, holds
-
-
 def storage(now):
     """Server figures that no car gives: offline tiles, free space and uptime (cars' bytes come from
     their own history, see resources/system.py)."""

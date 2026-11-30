@@ -2,7 +2,7 @@
 //! (and the format version goes up, so an older program says so instead of dropping it).
 
 use super::columns::{Col, Derived, Point};
-use model::{ChargeKind, ChargePoint, Gear, Sample};
+use model::{ChargeKind, ChargePoint, Gear, Sample, SocBasis};
 
 macro_rules! f64_col {
     ($tag:expr, $name:expr, $t:ty, $($field:tt)+) => {
@@ -67,7 +67,72 @@ fn set_charging(s: &mut Sample, c: u8) -> bool {
     true
 }
 
-static SAMPLE_COLUMNS: [Col<Sample>; 30] = [
+fn set_some(slot: &mut Option<u8>, c: u8) -> bool {
+    *slot = Some(c);
+    true
+}
+
+fn flag_of(c: u8) -> Option<bool> {
+    match c {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+fn set_keep_warm(s: &mut Sample, c: u8) -> bool {
+    s.extra.keep_warm = flag_of(c);
+    s.extra.keep_warm.is_some()
+}
+
+fn set_heating(s: &mut Sample, c: u8) -> bool {
+    s.extra.battery_heating_active = flag_of(c);
+    s.extra.battery_heating_active.is_some()
+}
+
+/// The charge status words a sample can hold, by code: as the BMS numbers them (0 disconnected ... 5 stopped). A word
+/// not among them is not kept.
+const CHARGE_STATUSES: [&str; 6] = ["disconnected", "no_power", "about_to_charge", "charging", "complete", "stopped"];
+
+fn charge_status_code(s: &Sample) -> Option<u8> {
+    let w = s.extra.charge_status.as_deref()?;
+    CHARGE_STATUSES.iter().position(|x| *x == w).and_then(|i| u8::try_from(i).ok())
+}
+
+fn set_charge_status(s: &mut Sample, c: u8) -> bool {
+    s.extra.charge_status = CHARGE_STATUSES.get(usize::from(c)).map(|w| (*w).to_string());
+    s.extra.charge_status.is_some()
+}
+
+fn basis_code(b: SocBasis) -> u8 {
+    match b {
+        SocBasis::Screen => 1,
+        SocBasis::BmsEnergy => 2,
+        SocBasis::RatedRange => 3,
+    }
+}
+
+/// The basis of a battery % by its column's code, as [`crate::Db::read_fields`] gives it (`soc_basis`).
+pub fn soc_basis_of(code: f64) -> Option<SocBasis> {
+    match code {
+        1.0 => Some(SocBasis::Screen),
+        2.0 => Some(SocBasis::BmsEnergy),
+        3.0 => Some(SocBasis::RatedRange),
+        _ => None,
+    }
+}
+
+fn set_basis(s: &mut Sample, c: u8) -> bool {
+    s.soc_basis = soc_basis_of(f64::from(c));
+    s.soc_basis.is_some()
+}
+
+fn set_plugged_in(s: &mut Sample, c: u8) -> bool {
+    s.extra.plugged_in = flag_of(c);
+    s.extra.plugged_in.is_some()
+}
+
+static SAMPLE_COLUMNS: [Col<Sample>; 44] = [
     f64_col!(1, "lat", Sample, lat),
     f64_col!(2, "lon", Sample, lon),
     f64_col!(3, "gps_accuracy_m", Sample, gps_accuracy_m),
@@ -104,6 +169,52 @@ static SAMPLE_COLUMNS: [Col<Sample>; 30] = [
     f64_col!(28, "tpms_fr_bar", Sample, tpms_bar[1]),
     f64_col!(29, "tpms_rl_bar", Sample, tpms_bar[2]),
     f64_col!(30, "tpms_rr_bar", Sample, tpms_bar[3]),
+    // the values the battery health test is told by (of a sample's `extra`, these, a charge's time to full and its
+    // status are all that are kept; points stored before have none of these columns and read without them)
+    f64_col!(31, "full_pack_kwh", Sample, extra.full_pack_kwh),
+    Col::U8 {
+        tag: 32,
+        name: "bms_state",
+        get: |s: &Sample| s.extra.bms_state,
+        set: |s, c| set_some(&mut s.extra.bms_state, c),
+    },
+    Col::U8 {
+        tag: 33,
+        name: "bms_hv_state",
+        get: |s: &Sample| s.extra.bms_hv_state,
+        set: |s, c| set_some(&mut s.extra.bms_hv_state, c),
+    },
+    Col::U8 {
+        tag: 34,
+        name: "bms_charge_status",
+        get: |s: &Sample| s.extra.bms_charge_status,
+        set: |s, c| set_some(&mut s.extra.bms_charge_status, c),
+    },
+    Col::U8 { tag: 35, name: "keep_warm", get: |s: &Sample| s.extra.keep_warm.map(u8::from), set: set_keep_warm },
+    f64_col!(36, "ptc_kw", Sample, extra.ptc_kw),
+    Col::U8 { tag: 37, name: "plugged_in", get: |s: &Sample| s.extra.plugged_in.map(u8::from), set: set_plugged_in },
+    f64_col!(38, "charge_limit_pct", Sample, extra.charge_limit_pct),
+    Col::U8 {
+        tag: 39,
+        name: "battery_heating_active",
+        get: |s: &Sample| s.extra.battery_heating_active.map(u8::from),
+        set: set_heating,
+    },
+    Col::U8 {
+        tag: 40,
+        name: "waste_heat_type",
+        get: |s: &Sample| s.extra.waste_heat_type,
+        set: |s, c| set_some(&mut s.extra.waste_heat_type, c),
+    },
+    // the time to full a charging second gives, which says how long the charge goes on while the buses sleep (the
+    // timeline's states)
+    f64_col!(41, "time_to_full_min", Sample, extra.time_to_full_min),
+    f64_col!(42, "energy_to_charge_kwh", Sample, extra.energy_to_charge_kwh),
+    // the charge status word, which says whether the car charges, has stopped or is done (the timeline's states)
+    Col::U8 { tag: 43, name: "charge_status", get: charge_status_code, set: set_charge_status },
+    // what the battery % rests on: the car's figure (the screen's) or Sentry Mate's estimate, which a chart's battery
+    // line never shows (points stored before have no such column: their % reads as the car's)
+    Col::U8 { tag: 44, name: "soc_basis", get: |s: &Sample| s.soc_basis.map(basis_code), set: set_basis },
 ];
 
 impl Point for Sample {
@@ -150,7 +261,22 @@ mod tests {
     #[test]
     fn every_sample_field_round_trips() {
         let full = |t: u64| Sample {
-            extra: Default::default(),
+            extra: model::SampleExtra {
+                full_pack_kwh: Some(1.0 / 3.0 + 70.0),
+                bms_state: Some(8),
+                bms_hv_state: Some(4),
+                bms_charge_status: Some(4),
+                keep_warm: Some(true),
+                ptc_kw: Some(2.5),
+                plugged_in: Some(true),
+                charge_limit_pct: Some(90.0),
+                battery_heating_active: Some(true),
+                waste_heat_type: Some(2),
+                time_to_full_min: Some(61.0),
+                energy_to_charge_kwh: Some(7.1),
+                charge_status: Some("stopped".into()),
+                ..Default::default()
+            },
             t_ms: t,
             lat: Some(10.123_456),
             lon: Some(-20.5),
@@ -160,7 +286,7 @@ mod tests {
             gear: Some(Gear::R),
             odometer_km: Some(12_345.678),
             soc: Some(71.0),
-            soc_basis: None,
+            soc_basis: Some(SocBasis::BmsEnergy),
             soc_bms: Some(996.0 * 0.1),
             range_km: Some(256.0 * 1.609_344),
             ideal_range_km: Some(1.0 / 3.0),
@@ -185,6 +311,9 @@ mod tests {
         pts[2].gear = Some(Gear::D);
         pts[2].charging = Some(false);
         pts[2].charge_kind = Some(ChargeKind::Ac);
+        pts[2].extra.keep_warm = Some(false);
+        pts[2].extra.plugged_in = None;
+        pts[2].extra.bms_state = None;
         pts[3].gear = Some(Gear::N);
         pts[3].lat = Some(f64::MIN_POSITIVE);
         let back: Vec<Sample> = decode(&encode(&pts)).unwrap();

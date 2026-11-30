@@ -748,11 +748,9 @@ pub fn totals(e: &Engine, car: CarId, source: Option<&str>) -> QResult<Scoped<To
     let (mut added_compared, mut grid_compared) = (0.0, 0.0);
     let (mut ac, mut dc) = (KindTotal { charges: 0, kwh: 0.0 }, KindTotal { charges: 0, kwh: 0.0 });
     let mut unknown_kind = KindTotal { charges: 0, kwh: 0.0 };
-    let places = e.places();
     each::<Charge>(e, car, 0, u64::MAX, src, &shown, false, |ch| {
         charges += 1;
-        // (as the charges list shows them: a counter's stale energy left out, the kind told where no input said)
-        let kwh = super::charges::energy_added_of(&ch).0.unwrap_or(0.0);
+        let kwh = ch.energy_added_kwh.unwrap_or(0.0);
         added += kwh;
         if let Some(g) = ch.energy_used_kwh {
             grid += g;
@@ -762,7 +760,7 @@ pub fn totals(e: &Engine, car: CarId, source: Option<&str>) -> QResult<Scoped<To
             added_compared += a;
             grid_compared += g;
         }
-        let k = match super::charges::kind_of(&ch, &places).kind {
+        let k = match ch.kind {
             Some(model::ChargeKind::Ac) => &mut ac,
             Some(model::ChargeKind::Dc) => &mut dc,
             None => &mut unknown_kind,

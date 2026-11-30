@@ -42,19 +42,8 @@ routes such as `/cars/c1/drives`). `GET /health` answers 200 with no body.
 | `--rows-every-s N` | `0` | Also sends every featured car a `rows` event every `N` seconds (all row kinds), as if its rows had changed, so the pages load their lists again (`ui/tools/check.js --stable` uses it). `0`: `rows` only when a drive, charge or parked spell really starts or ends. |
 | `--rebuild-running` | off | Every featured car's history is being rebuilt the whole time: `/cars/{car}/health` says `rebuild_pending` (so Data health reads itself again every few seconds) and the car gets a `rows` event every second (every `--rows-every-s` when that is given), as while a long rebuild rewrites its rows. `ui/tools/scroll.js` scrolls the pages in this state. |
 | `--health-list-max N` | `500` | How many (the newest) of a car's chain gaps, dropped frames and unknown spans `/cars/{car}/health` lists; the `*_total` beside each list counts them all. The real server lists 500; a small `N` shows a page what a car with more than that looks like (`--health-list-max 3`: car `c1` has 3 of its dropped frames listed and all of them counted). |
+| `--health-test ongoing\|done\|none` | `none` | Tesla's Service-mode battery health test, laid over the cars' history as real pieces (a discharge spell, an AC charge, a hold): `ongoing` gives c2 two tests that ran through and c1 one in its discharge, with the CAN Bridge unpowered for its last hours (`/battery` `current_test`, `/now` `flags.battery_health_test`, the `health_test` timeline row, the capacity reading, `/series` `full_pack_kwh`, `bms_state`, `bms_hv_state`, `ptc_kw`, and `PUT .../battery/health-tests/{test}`); `done`: the finished tests only; `none`: no test, so c1 drives and charges as usual (`ui/tools/check.js` asks for `ongoing` unless `--server-args` names one). |
 | `--verbose` | off | Logs every request to stderr. |
-
-### Wall Connector
-
-`/api/v1/integrations/wall-connectors` (admins only; `mockapi/resources/wall_connector.py`): three made-up connectors, all in
-192.0.2.x with serial numbers like `WC-TEST-0001`: `wc1` "Garage" (car `c2` at the place `p31`: while `c2`'s AC charge is
-under way its amps, volts and energy are that charge's, so `c2`'s `now.wall_connector` and the charge's `wall_connector` are
-set), `wc2` "Driveway" (`c1` at home `p1`, idle; its finished home charges carry `wall_connector` figures) and `wc3` "Old
-garage" (answers 404: a Gen 2, state `no_api`, with the `wall_connector_no_api` notice). `POST .../test` plays a host: `192.0.2.99` is
-a Gen 2 (`no_api`), `192.0.2.98` `timeout`, `192.0.2.97` `connect`, a public address `not_local`, `*.invalid` `no_host`, any
-other local address a Gen 3. Changes ask the password again; the rows of the connections overview, the `wall_connector`
-rows of `/network` and the notices come from the same state. In tests `wall_connector.trouble(store, id, kind, now)`
-(`unreachable`, `no_api`, `alert`, `foldback`, `hot`) and `clear(store, id)` start and end trouble.
 
 ### UI packs
 

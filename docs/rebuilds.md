@@ -214,19 +214,19 @@ than a minute that added less than 0.05 kWh (a scheduled charge that starts and 
 handshake) is no charge. Proof: `api_only_drive_keeps_its_last_leg`.
 
 <a id="rules-6"></a>
-### rules-6: the ideal range and a reading of 0 are read differently
+### rules-6: a charging car is not asleep, and a short quiet is no sleep
 
-A CAN log's ideal range is kept only beside a rated range it can go with: 0.8 to 1.5 times it (within 15 km of it
-while both are short). On some builds the frame's ideal range is not one at all (about two and a half times the
-rated range on a Model Y), which made the ideal range shown, and the ideal energy factor worked out from it (about
-100 Wh/mi), impossible. The Tesla API's, TeslaMate's and TeslaFi's ideal ranges are not touched. Whatever the
-samples, `/efficiency` never shows an energy factor outside 150 to 450 Wh/mi (one worked out or imported; a typed
-one is the owner's) and leaves out a day whose rated over ideal range is outside 0.65 to 1.25.
-A battery %, range or pack energy of exactly 0 beside another figure that says the pack is far from empty (the
-messages a car sends at a wake-up, before the screen or the pack has worked its figure out) is no reading: before,
-one such 0 was kept and the Overview's battery chart carried it through the night as a flat 0 %. `/series` leaves
-such a 0 out of samples stored before, and of the imports' and APIs', as it reads them.
-Proof: `an_ideal_range_that_cannot_go_with_the_rated_range_is_left_out`, `a_zero_beside_a_figure_that_says_otherwise_is_no_reading`.
+While a car AC charges its vehicle and chassis buses can go quiet for a long time with the charger running. Quiet
+buses alone no longer make the car asleep: a stretch of a quiet gap where a second says it charges (the car, an API
+input, or power into the pack) is online with no bus awake, and a charge goes on across it as one charge. That second's
+word holds until one says it stopped or the cable is out, and with none for the time to full it gave (the car's figure,
+else the energy still to add at the power then) and 15 minutes, two hours at most; when the first data after the gap
+still says charging, for the whole gap if that time to full and slack reaches its end (a charge the next night is a new
+charge). A `# not recorded` pause or a hole in such a stretch stays unknown, and no charge counts its time as charging.
+The rest of a quiet gap is asleep only when it lasts five minutes (a bus pausing for a minute is no sleep); one that
+ends sooner is online. A sleep that goes on past five minutes is detected as before, from the last frame, or from where
+the last word of charging ran out; a gap with nothing after it yet is asleep from there too. Proof:
+`an_ac_charge_with_both_buses_quiet_for_ten_minutes_is_one_charge_and_never_asleep`.
 
 <a id="trust-2"></a>
 ### trust-2: a chain break fails only the log that breaks it
