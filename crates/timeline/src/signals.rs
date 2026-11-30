@@ -23,6 +23,7 @@ pub(crate) enum Field {
     EnergyRemaining,
     FullPack,
     EnergyBuffer,
+    EnergyToCharge,
     BattVolts,
     BattAmps,
     BrickTempMax,
@@ -201,6 +202,8 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     // work one out where it does not follow the pack's energy (see the sample builder)
     (F::FullPack, "BMS_nominalFullPackEnergy", Number(Q::Energy, 10.0, 250.0)),
     (F::EnergyBuffer, "BMS_energyBuffer", Number(Q::Energy, 0.0, 25.0)),
+    // 0x352 page 1: what the pack still takes to the car's charge limit (the Now's charge block)
+    (F::EnergyToCharge, "BMS_energyToChargeComplete", Number(Q::Energy, 0.0, 250.0)),
     (F::BattVolts, "BattVoltage132", Number(Q::Voltage, 0.0, 1000.0)),
     (F::BattVolts, "BattVoltage102", Number(Q::Voltage, 0.0, 1000.0)),
     // positive while the pack gives power (carCalc's sign notes, checked against TotalDischargeKWh3D2)

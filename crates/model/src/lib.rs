@@ -831,6 +831,12 @@ pub struct SampleExtra {
     pub tires_mapped: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub energy_at_destination_kwh: Option<f64>,
+    /// The energy the pack still takes to reach the car's charge limit, kWh (`BMS_energyToChargeComplete`, 0x352).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_to_charge_kwh: Option<f64>,
+    /// The energy the pack keeps back below 0 %, kWh (`BMS_energyBuffer`, 0x352): the full pack less this is usable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer_kwh: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub navigating: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
