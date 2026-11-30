@@ -12,8 +12,11 @@ use axum::Router;
 use axum::extract::State;
 use axum::response::Response;
 use axum::routing::get;
+use engine::Engine;
 use engine::query as q;
 use engine::query::travel::Level;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -25,6 +28,52 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/visits/countries", get(countries))
         .route("/api/v1/visits/days", get(days))
         .route("/api/v1/tracks", get(tracks))
+}
+
+/// The town list in use: the file it was read from, its size and change time, and the list.
+type OpenTowns = (std::path::PathBuf, u64, Option<SystemTime>, Arc<places::geocode::OfflineGeocoder>);
+static OPEN_TOWNS: Mutex<Option<OpenTowns>> = Mutex::new(None);
+
+/// Gives the engine the offline town list in the data folder (the settings' dataset) for the stops' cities, read
+/// again when the file changes. Nothing is sent anywhere; with no list there, the stops have no town.
+async fn load_towns(app: &AppState) {
+    let (Ok(e), Some(dir)) = (app.service::<Engine>(), app.dir.parent().map(std::path::Path::to_path_buf)) else {
+        return;
+    };
+    let _ = app
+        .blocking(move |_| {
+            let name = super::settings::load(&e, &[]).map(|s| s.geocode.dataset).unwrap_or_default();
+            let dataset = [places::geocode::Dataset::Cities1000, places::geocode::Dataset::Cities500]
+                .into_iter()
+                .find(|d| d.name() == name)
+                .unwrap_or_default();
+            let path = places::geocode::offline::geonames_dir(&dir).join(dataset.txt());
+            let meta = std::fs::metadata(&path).ok();
+            let (len, modified) =
+                (meta.as_ref().map_or(0, std::fs::Metadata::len), meta.and_then(|m| m.modified().ok()));
+            let mut open = OPEN_TOWNS.lock().unwrap_or_else(|x| x.into_inner());
+            if open.as_ref().is_some_and(|(p, l, m, _)| *p == path && *l == len && *m == modified) {
+                if e.offline_towns().is_none()
+                    && let Some((_, _, _, g)) = open.as_ref()
+                {
+                    e.set_offline_towns(Some(g.clone()));
+                }
+                return Ok(());
+            }
+            match places::geocode::OfflineGeocoder::open(&dir, dataset) {
+                Ok((g, _)) => {
+                    let g = Arc::new(g);
+                    *open = Some((path, len, modified, g.clone()));
+                    e.set_offline_towns(Some(g));
+                }
+                Err(_) => {
+                    *open = None;
+                    e.set_offline_towns(None);
+                }
+            }
+            Ok(())
+        })
+        .await;
 }
 
 /// The filters every visits resource takes (the sort is each resource's own).
@@ -41,6 +90,7 @@ fn filters(p: &Params) -> ApiResult<q::travel::VisitsQuery> {
 }
 
 async fn visits(State(app): State<AppState>, v: Viewer, named: CarsParam, p: Params) -> ApiResult<Response> {
+    load_towns(&app).await;
     let mut query = filters(&p)?;
     query.sort = p.one_of("sort", &["arrived_desc", "arrived_asc", "dwell_desc"])?.map(str::to_string);
     let access = v.cars().clone();
@@ -48,6 +98,7 @@ async fn visits(State(app): State<AppState>, v: Viewer, named: CarsParam, p: Par
 }
 
 async fn summary(State(app): State<AppState>, v: Viewer, named: CarsParam, p: Params) -> ApiResult<Response> {
+    load_towns(&app).await;
     let (query, access) = (filters(&p)?, v.cars().clone());
     answer(&app, &p, "visits-summary", move |e| q::travel::visits_summary(e, &cars_of(e, &access, &named)?, &query))
         .await
@@ -61,6 +112,7 @@ async fn grouped(
     level: Level,
     name: &str,
 ) -> ApiResult<Response> {
+    load_towns(&app).await;
     let query = filters(&p)?;
     let sort = p.one_of("sort", &["visits", "dwell", "last", "name"])?;
     let access = v.cars().clone();
@@ -87,6 +139,7 @@ async fn countries(State(app): State<AppState>, v: Viewer, named: CarsParam, p: 
 }
 
 async fn days(State(app): State<AppState>, v: Viewer, named: CarsParam, p: Params) -> ApiResult<Response> {
+    load_towns(&app).await;
     let (query, access) = (filters(&p)?, v.cars().clone());
     list_answer(&app, &p, "visit-days", move |e, pg| {
         q::travel::visit_days(e, &cars_of(e, &access, &named)?, &query, pg)

@@ -374,6 +374,8 @@ pub(crate) struct Inner {
     /// Told when a re-dating is done without an ask waiting for it ([`Engine::on_rezone_done`]).
     pub(crate) rezone_hook: Mutex<Option<crate::rezone::RezoneHook>>,
     pub(crate) api_built: Mutex<HashMap<CarId, u64>>,
+    /// The offline town list stops get their city, region and country from (set by the server; none until loaded).
+    pub(crate) towns: RwLock<Option<Arc<places::geocode::OfflineGeocoder>>>,
     /// The time zone a car made from now on starts in.
     default_zone: RwLock<String>,
     /// Whether an import fills the values live history lacks (the server setting; a car's own setting wins).
@@ -653,6 +655,7 @@ impl Engine {
                 rezone_fail: AtomicU64::new(u64::MAX),
                 rezone_hook: Mutex::new(None),
                 api_built: Mutex::new(HashMap::new()),
+                towns: RwLock::new(None),
                 default_zone: RwLock::new(opts.default_time_zone.clone()),
                 gap_fill: std::sync::atomic::AtomicBool::new(true),
                 zone_at: Mutex::new(HashMap::new()),
@@ -713,6 +716,17 @@ impl Engine {
     /// The time zone a car made from now on starts in (a new logger's, a Tesla account's or an imported car).
     pub fn default_time_zone(&self) -> String {
         self.inner.default_zone()
+    }
+
+    /// Gives the stops' cities, regions and countries their source: the offline town list (`None`: stops have no
+    /// town until one is given). Nothing is looked up online.
+    pub fn set_offline_towns(&self, towns: Option<Arc<places::geocode::OfflineGeocoder>>) {
+        *self.inner.towns.write().unwrap_or_else(|e| e.into_inner()) = towns;
+    }
+
+    /// The offline town list in use, if one was given ([`Engine::set_offline_towns`]).
+    pub fn offline_towns(&self) -> Option<Arc<places::geocode::OfflineGeocoder>> {
+        self.inner.towns.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// The zone a car's days and clocks follow (`America/Chicago`), and where it comes from: the owner's, else the
