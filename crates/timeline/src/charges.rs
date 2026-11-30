@@ -148,8 +148,9 @@ pub(crate) fn make(car: CarId, s: &[&Sample], before: &[&Sample], params: &Param
         energy_added_kwh,
         energy_used_kwh,
         energy_spans,
-        start_soc: s.iter().find_map(|x| x.soc),
-        end_soc: s.iter().rev().find_map(|x| x.soc),
+        // the car's own figure (never Sentry Mate's estimate): what the lists, the timeline and MQTT show
+        start_soc: s.iter().find_map(|x| x.car_soc()),
+        end_soc: s.iter().rev().find_map(|x| x.car_soc()),
         start_range_km: s.iter().find_map(|x| x.range_km),
         end_range_km: s.iter().rev().find_map(|x| x.range_km),
         power_max_kw: max(s.iter().filter_map(|x| x.charge_power_kw)),
@@ -205,7 +206,7 @@ pub(crate) fn points(s: &[&Sample]) -> Vec<ChargePoint> {
             power_kw: x.charge_power_kw,
             voltage_v: x.charger_voltage_v,
             current_a: x.charger_current_a,
-            soc: x.soc,
+            soc: x.car_soc(),
             battery_temp_c: x.battery_temp_c,
             range_km: x.range_km,
         })

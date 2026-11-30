@@ -352,7 +352,7 @@ pub(crate) fn position(x: &Sample) -> Option<Position> {
         elevation_m: x.elevation_m,
         speed_kmh: x.speed_kmh,
         power_kw: x.battery_power_kw,
-        soc: x.soc,
+        soc: x.car_soc(),
         odometer_km: x.odometer_km,
         range_km: x.range_km,
         outside_temp_c: x.outside_temp_c,

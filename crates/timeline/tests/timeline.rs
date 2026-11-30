@@ -873,3 +873,70 @@ fn an_open_quiet_gap_after_charging_is_asleep_once_the_last_word_runs_out() {
     let t = build(1, T0, T0 + 659_000 + 3_600_000, &samples, &logs);
     assert!(t.states.iter().all(|s| s.state == State::Online), "{:?}", states(&t));
 }
+
+/// The samples of `[a, b)` (s from T0) give Sentry Mate's estimate of 42 % (the pack's energy) in place of the car's
+/// figure; the others the screen's own figure.
+fn estimate_in(samples: &mut [model::Sample], spans: &[(u64, u64)]) {
+    for s in samples.iter_mut() {
+        let at = (s.t_ms - T0) / 1000;
+        if spans.iter().any(|&(a, b)| (a..b).contains(&at)) {
+            (s.soc, s.soc_basis) = (Some(42.0), Some(model::SocBasis::BmsEnergy));
+        } else if s.soc.is_some() {
+            s.soc_basis = Some(model::SocBasis::Screen);
+        }
+    }
+}
+
+#[test]
+fn a_drive_shows_the_cars_own_figure_at_its_ends_never_the_estimate_of_its_first_and_last_seconds() {
+    let mut car = Car::new(1, T0);
+    car.park(120);
+    car.drive(600, 50.0, 15.0);
+    car.park(120);
+    let end = car.t;
+    let (mut samples, logs) = car.finish();
+    let screen = |s: &[model::Sample], at: u64| s.iter().find(|x| x.t_ms == T0 + at * 1000).and_then(|x| x.soc);
+    let (first, last) = (screen(&samples, 150), screen(&samples, 689));
+    // the drive's first and last 30 s have only the estimate
+    estimate_in(&mut samples, &[(110, 150), (690, 730)]);
+    let t = build(1, T0, end, &samples, &logs);
+    assert_eq!(t.drives.len(), 1, "{:?}", t.drives);
+    let d = &t.drives[0];
+    assert_eq!((d.start_soc, d.end_soc), (first, last));
+    assert!(first.is_some_and(|f| f > 50.0) && last.is_some_and(|l| l > 50.0));
+    // its track's points too: the car's figure or none
+    assert_eq!(d.start.as_ref().map(|p| p.soc), Some(None));
+    assert!(t.positions.iter().all(|p| p.soc != Some(42.0)));
+    // only the estimate the whole drive: no figure at all
+    let mut car = Car::new(1, T0);
+    car.park(120);
+    car.drive(600, 50.0, 15.0);
+    car.park(120);
+    let (mut samples, logs) = car.finish();
+    estimate_in(&mut samples, &[(0, 10_000)]);
+    let d = build(1, T0, end, &samples, &logs).drives.remove(0);
+    assert_eq!((d.start_soc, d.end_soc), (None, None));
+}
+
+#[test]
+fn a_charge_shows_the_cars_own_figure_at_its_ends_and_on_its_curve_never_the_estimate() {
+    let mut car = Car::new(1, T0);
+    car.park(60);
+    car.charge(1200, 7.0, ChargeKind::Ac);
+    car.park(60);
+    let end = car.t;
+    let (mut samples, logs) = car.finish();
+    let screen = |s: &[model::Sample], at: u64| s.iter().find(|x| x.t_ms == T0 + at * 1000).and_then(|x| x.soc);
+    let (first, last) = (screen(&samples, 120), screen(&samples, 1199));
+    estimate_in(&mut samples, &[(0, 120), (1200, 10_000)]);
+    let t = build(1, T0, end, &samples, &logs);
+    assert_eq!(t.charges.len(), 1, "{:?}", t.charges);
+    let c = &t.charges[0];
+    assert_eq!((c.start_soc, c.end_soc), (first, last));
+    assert!(first.is_some_and(|f| f > 50.0) && last.is_some_and(|l| l > first.unwrap_or(0.0)));
+    assert!(!t.charge_points.is_empty());
+    assert!(t.charge_points.iter().all(|(_, p)| p.soc != Some(42.0)));
+    assert!(
+        t.charge_points.iter().any(|(_, p)| p.soc.is_none()) && t.charge_points.iter().any(|(_, p)| p.soc.is_some())
+    );
+}
