@@ -261,7 +261,8 @@ again at every subscription. Before, the server put the battery % (`battery_leve
 last heard into every sample it made for another value, with that sample's time, and took the broker's kept copy at a
 connection as a reading of that moment: a figure hours old (80 %) came back with a new time, and once the car's
 screen had been quiet for ten minutes it stood over the car's newer figure (99 %). Now a sample holds the battery %
-only when TeslaMate sent a new one since the sample before, and a kept copy at a subscription is never a reading. The
+only when TeslaMate sent a new one since the sample before, and a kept copy at a subscription is a reading only when it
+is another % than the server had (or, after a start, than the one stored last): the car charged while it was away. The
 samples stored before are read the same way: in the local TeslaMate's stream, a % the same as the one before it (the
 newest stored before a read is looked for up to two days back) is no new reading (the drives', charges' and battery chart's figures come from the car's other inputs there). The other
 inputs, and the local TeslaMate's other values, are not touched.
