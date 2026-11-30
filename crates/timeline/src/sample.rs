@@ -412,6 +412,8 @@ impl SampleBuilder {
             update_installing: flag(Field::Ota),
             // (0x352 comes in pages: held as the energy checks are)
             full_pack_kwh: self.series("BMS_nominalFullPackEnergy", end_us, PACK_HOLD_MS),
+            buffer_kwh: self.series("BMS_energyBuffer", end_us, PACK_HOLD_MS),
+            energy_to_charge_kwh: self.series("BMS_energyToChargeComplete", end_us, PACK_HOLD_MS),
             bms_state: code(Field::BmsState),
             bms_hv_state: code(Field::BmsHvState),
             bms_charge_status: code(Field::ChargeStatus),
