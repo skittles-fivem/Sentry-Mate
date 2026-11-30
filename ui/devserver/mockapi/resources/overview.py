@@ -619,11 +619,17 @@ def overview(req):
     shown_syn = max(0, min(n_syn, MAX_CAR_ROWS - len(conns)))
     conns += [_smo_synthetic(req, i, now) for i in range(4, 4 + shown_syn)]
     conns += _tesla_rows(req, now) + _teslafi_rows(req, now) + _wall_rows(req, now) + _teslamate_rows(req, now) + _server_rows(req, now)
+    shown = req.account["cars"] != "all"
+    if shown:
+        # an admin of some cars: the CAN Bridge rows of their cars and the rows about no car (tiles, address lookups,
+        # release check); nothing of the Tesla, TeslaFi, TeslaMate, Wall Connector or MQTT connections
+        conns = [c for c in conns if c.kind in ("tiles", "geocoding", "release_check")
+                 or (c.kind == "smo" and req.store.sees(req.account, c.car))]
     problems = _problems(req, conns, now)
     totals = {s: 0 for s in STATUSES}
     for c in conns:
         totals[c.status] += 1
-    if n_syn > shown_syn:  # the cars not listed: counted from the fleet's cached state counts
+    if n_syn > shown_syn and not shown:  # the cars not listed: counted from the fleet's cached state counts
         by, _stale = req.ds.synthetic.counts()
         by = dict(by)
         for i in range(4, 4 + shown_syn):
