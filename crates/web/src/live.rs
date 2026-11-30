@@ -116,7 +116,8 @@ impl Default for Watcher {
 }
 
 /// An event to publish: its name, its car (only streams that see the car get it), admins only, its data.
-type Out = (&'static str, Option<CarId>, bool, Value);
+/// (event name, the car it is about, admins only, admins who see every car only, the data)
+type Out = (&'static str, Option<CarId>, bool, bool, Value);
 
 impl Watcher {
     fn clock(&self) -> u64 {
@@ -143,7 +144,7 @@ impl Watcher {
                 if let Ok(h) = crate::resources::system::health_now(&e, car) {
                     out.push((
                         Topic::Health(car),
-                        ("health", Some(car), false, json!({ "car": ids::car(car), "health": h })),
+                        ("health", Some(car), false, false, json!({ "car": ids::car(car), "health": h })),
                     ));
                 }
             }
@@ -152,7 +153,7 @@ impl Watcher {
         if self.clock() >= self.due.connections {
             let t0 = self.clock();
             let v = crate::resources::overview::build(app);
-            out.push((Topic::Connections, ("connections", None, true, v)));
+            out.push((Topic::Connections, ("connections", None, true, false, v)));
             self.due.connections = next(t0, self.clock(), CONNECTIONS_GAP_MS);
         }
         if self.clock() >= self.due.feed {
@@ -169,14 +170,14 @@ impl Watcher {
         if self.clock() >= self.due.storage {
             let t0 = self.clock();
             if let Ok(v) = crate::resources::system::storage_now(&e, app.now()) {
-                out.push((Topic::Storage, ("storage", None, true, v)));
+                out.push((Topic::Storage, ("storage", None, true, false, v)));
             }
             self.due.storage = next(t0, self.clock(), STORAGE_GAP_MS);
         }
         let now = self.clock();
-        for (topic, (name, car, admins_only, data)) in out {
+        for (topic, (name, car, admins_only, every_car, data)) in out {
             if self.throttle.offer(&topic, &data, now) {
-                app.events.publish(Event::Live { name, car, admins_only, data: Arc::new(data) });
+                app.events.publish(Event::Live { name, car, admins_only, every_car, data: Arc::new(data) });
             }
         }
     }
@@ -195,7 +196,8 @@ fn next(t0: u64, t1: u64, gap: u64) -> u64 {
 
 fn job(kind: &'static str, id: &str, status: Value) -> (Topic, Out) {
     let data = json!({ "kind": kind, "id": id, "status": status });
-    (Topic::Job(kind, id.to_string()), ("job", None, true, data))
+    // (the invoices' fetching counts every car's sessions: for admins who see every car only)
+    (Topic::Job(kind, id.to_string()), ("job", None, true, kind == "invoices", data))
 }
 
 /// The jobs as their status endpoints give them.

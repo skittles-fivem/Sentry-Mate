@@ -223,6 +223,24 @@ impl TestServer {
         c
     }
 
+    /// An admin account (`fleet`) that sees only `cars`, made by `admin`, signed in.
+    pub async fn admin_of(&self, admin: &mut Client, cars: &[CarId]) -> Client {
+        let list: Vec<String> = cars.iter().map(|c| crate::ids::car(*c)).collect();
+        let password = "a long enough password here";
+        let r = admin
+            .post(
+                "/api/v1/accounts",
+                json!({ "name": "fleet", "password": password, "role": "admin", "cars": list,
+                        "confirm_password": ADMIN_PASSWORD }),
+            )
+            .await;
+        assert_eq!(r.status, 201, "new account: {}", r.text());
+        let mut c = self.client();
+        let r = c.post("/api/v1/session", json!({ "name": "fleet", "password": password })).await;
+        assert_eq!(r.status, 200, "sign-in: {}", r.text());
+        c
+    }
+
     /// A watch account ([`WATCH`]) that sees `cars`, made by `admin`, signed in.
     pub async fn watch(&self, admin: &mut Client, cars: &[CarId]) -> Client {
         let list: Vec<String> = cars.iter().map(|c| crate::ids::car(*c)).collect();

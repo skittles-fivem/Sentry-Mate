@@ -342,8 +342,16 @@ async fn the_live_stream_is_filtered() {
             let delta = Arc::new(json!({ "soc_pct": { "value": 49, "at_ms": 2 } }));
             events.publish(Event::Now { car, whole, delta });
         }
-        events.publish(Event::Notice { notice: Arc::new(json!({ "code": "secret_admin_thing" })), admins_only: true });
-        events.publish(Event::Notice { notice: Arc::new(json!({ "code": "for_everyone" })), admins_only: false });
+        events.publish(Event::Notice {
+            notice: Arc::new(json!({ "code": "secret_admin_thing" })),
+            admins_only: true,
+            every_car: false,
+        });
+        events.publish(Event::Notice {
+            notice: Arc::new(json!({ "code": "for_everyone" })),
+            admins_only: false,
+            every_car: false,
+        });
     });
     let text = watch.events_for(1500).await;
     publish.await.unwrap();

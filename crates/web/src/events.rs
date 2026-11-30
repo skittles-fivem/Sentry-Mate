@@ -63,8 +63,10 @@ pub enum Event {
     Rows { car: CarId, kinds: Vec<String>, from_ms: u64, to_ms: u64 },
     /// A car was added, removed or renamed (to everyone who sees it).
     Fleet { car: CarId, change: FleetChange, name: Option<String> },
-    /// A server notice (`{ code, level, message, since_ms, fix_link }`).
-    Notice { notice: Arc<Value>, admins_only: bool },
+    /// A server notice (`{ code, level, message, since_ms, fix_link }`). `every_car`: only for admins who see every
+    /// car (a Tesla, TeslaFi or local TeslaMate notice names an input that reads cars they may not see, and its
+    /// activity).
+    Notice { notice: Arc<Value>, admins_only: bool, every_car: bool },
     /// A person's preferences changed (the frame sends them, filtered, to that person's streams).
     Prefs { account: AccountId },
     /// The server's default preferences changed: everyone's streams send their person's preferences again.
@@ -75,8 +77,9 @@ pub enum Event {
     /// sign-in was turned off: its streams check their session again.
     SessionsEnded { account: AccountId },
     /// A live figure changed ([`crate::live`]): `job`, `health`, `connections` or `storage`, sent as `data` to the
-    /// streams that see `car` (every stream when none), only admins' when `admins_only`.
-    Live { name: &'static str, car: Option<CarId>, admins_only: bool, data: Arc<Value> },
+    /// streams that see `car` (every stream when none), only admins' when `admins_only`, only those of admins who see
+    /// every car when `every_car` (the Supercharger invoices' fetching: of every car's sessions).
+    Live { name: &'static str, car: Option<CarId>, admins_only: bool, every_car: bool, data: Arc<Value> },
     /// The newest item of each connection's ring ([`model::feed`]): sent as `feed` `{ seqs }` only to admins who see
     /// every car (the rings are about any car; an admin of some cars has no connection feeds).
     Feed { newest: Arc<Vec<model::feed::Newest>> },
@@ -207,11 +210,16 @@ impl St {
                 let data = json!({ "car": ids::car(*car), "change": change, "name": name });
                 vec![frame("fleet", self.next_id(), &data)]
             }
-            Event::Notice { notice, admins_only } if self.admin || !admins_only => {
+            Event::Notice { notice, admins_only, every_car }
+                if (self.admin || !admins_only)
+                    && (!every_car || (self.admin && matches!(self.access, CarAccess::All))) =>
+            {
                 vec![frame("notice", self.next_id(), notice)]
             }
-            Event::Live { name, car, admins_only, data }
-                if (self.admin || !admins_only) && car.is_none_or(|c| self.access.allows(c)) =>
+            Event::Live { name, car, admins_only, every_car, data }
+                if (self.admin || !admins_only)
+                    && car.is_none_or(|c| self.access.allows(c))
+                    && (!every_car || (self.admin && matches!(self.access, CarAccess::All))) =>
             {
                 vec![frame(name, self.next_id(), data)]
             }

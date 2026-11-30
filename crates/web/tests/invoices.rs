@@ -227,3 +227,50 @@ async fn invoices_are_opt_in_priced_on_the_charge_and_downloadable() {
     assert_eq!(d["cost"]["source"], json!("manual"));
     assert_eq!(d["invoices"][0]["applied"], json!(false));
 }
+
+/// An admin limited to some cars sees only the Supercharger sessions of cars they see: one of another car, or of no
+/// car known, is not in the list, the totals, a PDF or the zip.
+#[tokio::test]
+async fn an_admin_of_some_cars_sees_only_their_cars_invoices() {
+    let w = world().await;
+    seed(&w);
+    let other = w
+        .engine
+        .api_new_car(&tesla::NewCar {
+            vin_prefix: Some("7SAYGDEE1PF".into()),
+            model: Some('Y'),
+            year: Some(2024),
+            display_name: Some("Hidden Y".into()),
+        })
+        .unwrap();
+    let mut hidden = w.engine.invoice_sessions().unwrap().get("tesla-1").unwrap().clone();
+    hidden.key = "tesla-3".into();
+    hidden.car = Some(other);
+    hidden.site = Some("Made-up Supercharger, Far Valley".into());
+    hidden.invoice_id = Some("made-up-tesla-3".into());
+    hidden.pdf = false;
+    w.engine.invoice_upsert(&[hidden]).unwrap();
+    assert!(w.engine.invoice_put_pdf("tesla-3", b"%PDF-1.4\n% made-up invoice three\n").unwrap());
+    let mut admin = w.s.admin().await;
+    let all = admin.get("/api/v1/integrations/invoices").await.json();
+    assert_eq!(all["totals"]["sessions"], 3, "{all}");
+    let mut some = w.s.admin_of(&mut admin, &[w.car]).await;
+    let r = some.get("/api/v1/integrations/invoices").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let t = r.text();
+    assert!(!t.contains("Far Valley") && !t.contains("tesla-3") && !t.contains("tesla-2"), "{t}");
+    assert!(!t.contains(&format!("\"c{other}\"")), "{t}");
+    assert_eq!(r.json()["totals"]["sessions"], 1);
+    assert_eq!(r.json()["items"][0]["id"], "tesla-1");
+    let missing = some.get("/api/v1/integrations/invoices/tesla-99/pdf").await;
+    assert_eq!(missing.status, 404);
+    for key in ["tesla-3", "tesla-2"] {
+        let r = some.get(&format!("/api/v1/integrations/invoices/{key}/pdf")).await;
+        assert_eq!((r.status, r.json()), (404, missing.json()), "{key}");
+    }
+    assert_eq!(some.get("/api/v1/integrations/invoices/tesla-1/pdf").await.status, 200);
+    assert_eq!(admin.get("/api/v1/integrations/invoices/tesla-3/pdf").await.status, 200);
+    let r = some.get("/api/v1/integrations/invoices/zip").await;
+    assert_eq!(r.status, 200);
+    assert!(!r.text().contains("invoice three"), "the hidden car's PDF in the zip");
+}
