@@ -327,6 +327,25 @@ async fn old_values_are_stale_and_answers_are_kept_three_seconds() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_battery_stat_is_the_cars_own_figure_never_sentry_mates_estimate() {
+    let d = deck().await;
+    let mut admin = d.s.admin().await;
+    let token = make(&mut admin, &["c3"]).await["token"].as_str().unwrap().to_string();
+    let c3 = *d.ids.iter().max().unwrap();
+    // the car's screen says 99
+    let mut now = now_of(c3, d.s.app.now(), State::Online, 99.0, false);
+    now.sample.soc_basis = Some(model::SocBasis::Screen);
+    d.engine.db().set_now(now).unwrap();
+    assert_eq!(d.read(&format!("{READ}/battery"), &token).await.text(), "99%");
+    // only Sentry Mate's estimate from the pack's energy (93): no battery % at all, as the Overview
+    d.s.advance(3_500);
+    let mut now = now_of(c3, d.s.app.now(), State::Online, 93.0, false);
+    now.sample.soc_basis = Some(model::SocBasis::BmsEnergy);
+    d.engine.db().set_now(now).unwrap();
+    assert_eq!(d.read(&format!("{READ}/battery"), &token).await.text(), "—");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wrong_tokens_and_too_many_requests_are_slowed_down() {
     let d = deck().await;
     let mut admin = d.s.admin().await;
