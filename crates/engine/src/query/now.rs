@@ -359,8 +359,9 @@ pub(crate) fn state_word_at(n: Option<&Now>, now_ms: u64) -> &'static str {
         return "driving";
     }
     // no state span says so (the newest span is a sliver of unknown), but the newest sample shows the car standing
-    // still: it is parked (online)
-    let still = n.sample.gear == Some(Gear::P) || n.sample.speed_kmh == Some(0.0);
+    // still: it is parked (online), or charging when it says so (a car that charges stands still, also where an API
+    // input alone tells, with no gear)
+    let still = n.sample.gear == Some(Gear::P) || n.sample.speed_kmh == Some(0.0) || n.sample.charging == Some(true);
     match n.state {
         Some(State::Asleep) if charging_shown(n) => quiet_charging_word(n, now_ms),
         Some(State::Asleep) if now_ms.saturating_sub(n.at_ms) < timeline::MIN_ASLEEP_MS => "parked",
@@ -782,8 +783,9 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
     let limit_pct = vf(s.extra.charge_limit_pct, 0, t("extra.charge_limit_pct"))
         .or_else(|| m.and_then(|m| vf(m.charge_limit_soc, 0, api_at)));
     // (while the car does not charge, the charge's figures are all null: a time to full the car still sends after
-    // the charge ended, or before it starts, is no time to full)
-    let (added, to_full_kwh, to_full_min, finish_ms, eta) = if charging_now {
+    // the charge ended, or before it starts, is no time to full; nor while the card says it does not, as once the
+    // last sign of charging of a car whose buses went quiet has run out and its word turned asleep)
+    let (added, to_full_kwh, to_full_min, finish_ms, eta) = if charging_now && state == "charging" {
         charge_figures(
             e,
             car,

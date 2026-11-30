@@ -333,6 +333,7 @@ fn a_charge_the_tesla_api_alone_tells_has_its_added_energy_and_the_cars_time() {
         k.engine.idle().await;
         let now = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
         let c = json(&now.charge);
+        assert_eq!(now.state, "charging", "{:?}", now.at_ms);
         // the charge row made from the API's samples (11 kW added up over 9 minutes): the card says what the row
         // says, though the API's own count of its session (3.25) is more
         assert_eq!(c["added_kwh"]["value"], 1.65, "{c}");
@@ -446,5 +447,41 @@ fn a_charge_status_of_complete_just_before_the_quiet_ends_the_charge_there_once_
         let asleep = states.iter().find(|s| s.state == "asleep").expect("asleep");
         assert!(asleep.start_ms.abs_diff(last) < 1_000, "{shape:?}");
         assert_eq!(asleep.end_ms, Some(T0 + 5 * 3_600_000 + 10), "{shape:?}");
+    });
+}
+
+/// Six minutes of an AC charge with 61 min to go from `t0`, the last log closed quiet and nothing after it: the Now.
+async fn quiet_charge(t0: u64) -> NowView {
+    let k = kit();
+    for i in 0..6 {
+        let c = Charge { quiet: i == 5, ..Charge::new(7.1, 61.0, t0) };
+        let (name, log, side) = minute(i, &c);
+        upload(&k, &name, &log).await;
+        upload(&k, &format!("{name}.json"), &side).await;
+    }
+    k.engine.idle().await;
+    assert_eq!(k.engine.stats().failures, 0, "{:?}", k.engine.stats().last_error);
+    let car = k.db.car_for_key(KEY).unwrap().expect("a car for the key");
+    tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap()
+}
+
+#[test]
+fn a_quiet_charge_whose_last_sign_ran_out_has_no_charge_figures_once_its_word_is_asleep() {
+    rt().block_on(async {
+        // the buses went quiet charging in January: the car's 61 min and the slack ran out long ago, so the card says
+        // asleep, and none of the charge's figures stands (the newest sample still says it charges)
+        let now = quiet_charge(T0).await;
+        assert_eq!(now.state, "asleep");
+        let c = json(&now.charge);
+        for k in ["added_kwh", "to_full_kwh", "to_full_min", "finish_ms", "target_pct", "to_full_basis"] {
+            assert!(c[k].is_null(), "{k}: {c}");
+        }
+        // within the car's time to full and slack: charging, with its figures
+        let now = quiet_charge(lately()).await;
+        assert_eq!(now.state, "charging");
+        let c = json(&now.charge);
+        for k in ["added_kwh", "to_full_kwh", "to_full_min", "finish_ms"] {
+            assert!(!c[k].is_null(), "{k}: {c}");
+        }
     });
 }
