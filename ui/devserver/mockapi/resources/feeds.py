@@ -22,7 +22,7 @@ DEFAULT_LIMIT = 100
 
 # connection kind: (pace in ms, offset in ms)
 PACE = {"teslafi": 60_000, "tesla": 30_000, "teslamate_mqtt": 2_000, "mqtt": 5_000, "tiles": 20_000,
-        "geocoding": 180_000}
+        "geocoding": 180_000, "wall_connector": 5_000}
 
 TM_TOPICS = [("battery_level", lambda x: str(40 + int(x * 50))), ("state", lambda x: "online" if x < 0.7 else "asleep"),
              ("speed", lambda x: str(int(x * 110))), ("odometer", lambda x: f"{48_200 + x * 30:.1f}"),
@@ -42,7 +42,7 @@ MQTT_TOPICS = ["state", "soc", "range_km", "speed_kmh", "power_kw", "odometer_km
 def kind_of(cid):
     if cid in ("teslamate_mqtt", "mqtt", "tiles", "geocoding"):
         return cid
-    for p in ("tesla:", "teslafi:"):
+    for p in ("tesla:", "teslafi:", "wall_connector:"):
         if cid.startswith(p) and 0 < len(cid) - len(p) <= 64:
             return p[:-1]
     return None
@@ -68,6 +68,8 @@ def _known(req, cid, kind):
         return cid.split(":", 1)[1] in req.store.tesla["accounts"]
     if kind == "teslafi":
         return cid.split(":", 1)[1] in req.store.teslafi["accounts"]
+    if kind == "wall_connector":
+        return cid.split(":", 1)[1] in req.store.wallconnectors["items"]
     return True
 
 
@@ -148,6 +150,22 @@ def _item(req, cid, kind, i, car):
         f["z"] = 10 + int(x * 7)
         if x > 0.9:
             it["status"] = 204
+    elif kind == "wall_connector":
+        # its reads of its own local API: vitals every 5 s, the others now and then; numbers and yes/no only
+        k = "lifetime" if i % 60 == 1 else "version" if i % 360 == 2 else "wifi_status" if i % 120 == 3 else "vitals"
+        it.update(kind=k, car=None)
+        f["took_ms"] = 20 + int(x * 60)
+        if x > 0.99:
+            it.update(ok=False, status=None, code="timeout", message="It did not answer in time.")
+        elif k == "vitals":
+            plugged = h01(cid, i // 720) > 0.5
+            f.update(contactor_closed=plugged and x < 0.9, vehicle_connected=plugged, grid_v=round(238 + x * 6, 1),
+                     vehicle_current_a=round(x * 32, 1) if plugged else 0.0, handle_temp_c=round(18 + x * 12, 1),
+                     session_energy_wh=round((i % 720) * 9.5, 1) if plugged else 0.0, evse_state=11 if plugged else 1)
+        elif k == "lifetime":
+            f.update(energy_wh=4_210_000 + i * 3, charge_starts=812 + i // 720, uptime_s=i * 5)
+        elif k == "wifi_status":
+            f.update(wifi_signal_strength=50 + int(x * 40), wifi_rssi=-70 + int(x * 25), internet=True)
     elif kind == "geocoding":
         it.update(kind="lookup", car=None)
         if x > 0.95:

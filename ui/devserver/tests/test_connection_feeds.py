@@ -17,7 +17,7 @@ ITEM_KEYS = {"seq", "at_ms", "kind", "ok", "status", "code", "message", "car", "
 
 class Feeds(ServerCase):
     def test_1_each_connection_with_a_ring_reads_newest_first(self):
-        for cid in ("tesla:ta1", "teslafi:fa1", "teslamate_mqtt", "mqtt", "tiles", "geocoding"):
+        for cid in ("tesla:ta1", "teslafi:fa1", "teslamate_mqtt", "mqtt", "tiles", "geocoding", "wall_connector:wc1"):
             f = self.c.get(FEED.format(cid))
             self.assertEqual(f["connection"], cid)
             self.assertEqual(f["capacity"], 2000)
@@ -73,6 +73,14 @@ class Feeds(ServerCase):
         w.json("POST", "/api/v1/session", {"name": "watch", "password": PW})
         w.error("GET", FEED.format("tiles"), 403, "not_allowed")
         w.error("GET", "/api/v1/cars/c1/logs/totals", 403, "not_allowed")
+
+    def test_6_a_wall_connectors_reads(self):
+        f = self.c.get(FEED.format("wall_connector:wc1") + "?limit=500")
+        self.assertEqual(f["kind"], "wall_connector")
+        self.assertTrue({"vitals"} <= {i["kind"] for i in f["items"]})
+        for i in f["items"]:
+            self.assertTrue(all(isinstance(v, (int, float, bool)) for v in i["fields"].values()), i)
+        self.c.error("GET", FEED.format("wall_connector:wc_gone"), 404, "no_feed")
 
     def test_5_an_admin_of_some_cars_has_no_connection_feeds(self):
         self.c.json("POST", "/api/v1/accounts", {"name": "fleet", "password": "made-up-pass-9", "role": "admin",

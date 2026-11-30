@@ -441,6 +441,8 @@ impl Service {
         {
             j.abort();
         }
+        // its feed of what came in goes with it: a new connector may take the same id
+        model::feed::forget(&poller::feed_id(id));
         Ok(c)
     }
 

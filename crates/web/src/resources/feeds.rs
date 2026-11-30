@@ -1,6 +1,6 @@
 //! What came in on a connection, lately, for admins: `GET /api/v1/integrations/connections/{connection}/feed`
 //! (docs/ui-api.md, "Integrations: Overview"). The live "incoming" view of a connection of the overview: each TeslaFi
-//! poll, each request to Tesla, each local TeslaMate MQTT message, each message published to the MQTT broker, each
+//! poll, each request to Tesla, each read of a Wall Connector, each local TeslaMate MQTT message, each message published to the MQTT broker, each
 //! offline map tile served and each address lookup, newest first, from the ring the inputs keep ([`model::feed`]: the
 //! newest 2,000 per connection, in memory only).
 //!
@@ -44,6 +44,7 @@ pub fn kind_of(id: &str) -> Option<&'static str> {
         "geocoding" => Some("geocoding"),
         _ if account("tesla:") => Some("tesla"),
         _ if account("teslafi:") => Some("teslafi"),
+        _ if account("wall_connector:") => Some("wall_connector"),
         _ => None,
     }
 }
@@ -120,6 +121,11 @@ fn exists(app: &AppState, id: &str) -> bool {
     if let Some(a) = id.strip_prefix("teslafi:") {
         return app.service::<super::teslafi::TeslafiService>().is_ok_and(|s| s.accounts().iter().any(|x| x.id == a));
     }
+    if let Some(a) = id.strip_prefix("wall_connector:") {
+        return app
+            .service::<super::wall_connector::WallConnectorService>()
+            .is_ok_and(|s| s.list().iter().any(|(c, _)| c.id == a));
+    }
     true
 }
 
@@ -133,6 +139,7 @@ mod tests {
         assert_eq!(kind_of("teslafi:fa1"), Some("teslafi"));
         assert_eq!(kind_of("teslamate_mqtt"), Some("teslamate_mqtt"));
         assert_eq!(kind_of("tiles"), Some("tiles"));
+        assert_eq!(kind_of("wall_connector:wc1"), Some("wall_connector"));
         assert_eq!(kind_of("smo:c1"), None);
         assert_eq!(kind_of("teslamate_db"), None);
         assert_eq!(kind_of("tesla:"), None);
