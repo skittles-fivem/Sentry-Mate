@@ -92,11 +92,11 @@ for (const pack of PACKS) {
         assert.match(text, /Thermal foldbacks/);
         assert.match(text, /Lifetime/);
         if (name === 'computer') assert.match(await sec.locator('.wc-alert').first().innerText(), /Wi-Fi connection lost/, 'an alert is shown in the section');
-        // the place's hint: without one, its sessions match no car's charge
-        const PLACE_HINT = /Set a place so its sessions match your cars' charges; without one they wait as Unknown car\./;
+        // the place's hint: without one, the cars' charges and power still tell
+        const PLACE_HINT = /With a place, a car charging somewhere else at the same time is never taken for the one on it; without one, the cars' charges and power still tell, when they can\./;
         assert.match(await sec.locator('.wc-add').innerText(), PLACE_HINT, `${name}: the add form's place hint`);
         assert.equal(await sec.locator('.wc-add select[name="place"] option[value=""]').innerText(), 'No place');
-        assert.match(await sec.locator('#wall-connector-wc3').innerText(), /none: its sessions wait as Unknown car/, `${name}: a connector without a place says so`);
+        assert.match(await sec.locator('#wall-connector-wc3').innerText(), /none: its sessions are matched by time and power only/, `${name}: a connector without a place says so`);
         if (name === 'computer') {
           await sec.locator('#wall-connector-wc1 button:has-text("Change")').click();
           const dlg = page.locator('dialog[open]');
@@ -231,6 +231,9 @@ for (const pack of PACKS) {
         assert.match(text, /Cost of that energy/);
         assert.match(text, /Charging efficiency/);
         assert.match(text, /Unknown car/, `${name}: the unknown car is a row`);
+        // a car found without an admin is marked, an unknown one says why
+        assert.ok(await page.locator('.wcr-page .tag:has-text("auto")').count() > 0, `${name}: a car found is marked auto`);
+        assert.ok(await page.locator('.wcr-page .wcr-why').count() > 0, `${name}: an unknown car's session says why`);
         assert.match(text, /Data from the Wall Connector/);
         assert.match(text, /Lifetime|Energy, lifetime/);
         assert.match(text, /Thermal foldbacks/);
