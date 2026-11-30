@@ -41,6 +41,11 @@ pub trait Sink: Send + Sync + 'static {
     /// The settings or status changed (for an audit entry or a notice): `status` is the status now. Told on every
     /// change of the settings, and when a [`Trouble`] begins, changes or ends (not again while it lasts).
     fn changed(&self, _status: &Status) {}
+    /// The newest battery % and usable % stored from the local TeslaMate for `car` (none: not known): a % the broker
+    /// sends again at a subscription (retained) is a reading only when it is another one than these.
+    fn stored_soc(&self, _car: CarId) -> (Option<f64>, Option<f64>) {
+        (None, None)
+    }
 }
 
 /// TeslaMate cars kept at most (a wrong broker can't fill the settings with made-up ids).
@@ -1067,7 +1072,17 @@ impl<S: Sink> mqtt::Handler for Live<S> {
             self.sink.changed(&st);
         }
         let payload = String::from_utf8_lossy(payload);
-        let car = self.cars.entry(id.to_string()).or_default();
+        let matched = self.config.car(id).and_then(|c| match_car(c.matched));
+        let sink = &self.sink;
+        let car = self.cars.entry(id.to_string()).or_insert_with(|| {
+            // (a new reader, after a start: the % stored before is what the broker's kept copy is judged against)
+            let mut c = map::Car::default();
+            if let Some(car) = matched {
+                let (soc, usable) = sink.stored_soc(car);
+                c.know_stored(soc, usable);
+            }
+            c
+        });
         if let map::Applied::Name(n) = car.apply_as(name, &payload, retained, now_ms)
             && self.config.car(id).is_some_and(|c| c.display_name.as_deref() != Some(n.as_str()))
         {
