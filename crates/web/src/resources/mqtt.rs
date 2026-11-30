@@ -633,7 +633,7 @@ async fn preview(State(app): State<AppState>, v: Viewer, p: Params) -> ApiResult
             };
             let info = car_info(&e, car)?.ok_or_else(ApiError::no_such_car)?;
             let layout = mqtt::Layout::new(&settings).map_err(|err| ApiError::server(format!("the MQTT layout: {err}")))?;
-            let mut msgs = vec![mqtt::Message { topic: layout.topics.status(), payload: "online".into(), retain: true }];
+            let mut msgs = vec![mqtt::Message { topic: layout.topics.status(), payload: "online".into(), retain: true, car: None }];
             // where each value no CAN message carries came from
             let mut sources = Map::new();
             if let Some(now) = car_now(&e, car)? {

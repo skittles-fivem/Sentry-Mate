@@ -48,7 +48,7 @@ pub fn messages(old: &Settings, cars: &[CarId], what: Leftovers) -> Result<Vec<M
         }
     }
     if what.values {
-        out.push(Message { topic: layout.topics.status(), payload: String::new(), retain: true });
+        out.push(Message { topic: layout.topics.status(), payload: String::new(), retain: true, car: None });
     }
     Ok(out)
 }
