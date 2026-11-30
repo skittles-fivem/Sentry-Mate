@@ -385,6 +385,8 @@ pub(crate) struct Inner {
     pub(crate) gps_cross: Mutex<HashMap<CarId, GpsDisagreement>>,
     /// Per car, how the newest values reach the live stream while a rebuild of it runs ([`Engine::send_now`]).
     now_sent: Mutex<HashMap<CarId, NowSent>>,
+    /// Per car, when its Now is sent again because its state word changes then ([`Engine::emit`]).
+    now_due: Mutex<HashMap<CarId, u64>>,
     /// Answers' parts kept while their data stays the same.
     pub(crate) memo: memo::Memo,
     /// The cars whose long periods wait to be worked out in the background ([`warm`]).
@@ -659,6 +661,7 @@ impl Engine {
                 zone_at: Mutex::new(HashMap::new()),
                 gps_cross: Mutex::new(HashMap::new()),
                 now_sent: Mutex::new(HashMap::new()),
+                now_due: Mutex::new(HashMap::new()),
                 memo: memo::Memo::default(),
                 warm: Mutex::default(),
                 packs: Default::default(),
@@ -848,7 +851,37 @@ impl Engine {
         {
             self.invoice_rows_changed(*car, *from_ms, *to_ms);
         }
+        let now_of = if let Event::Now { car, .. } = &e { Some(*car) } else { None };
         let _ = self.inner.events.send(e);
+        if let Some(car) = now_of {
+            self.now_again_when_it_changes(car);
+        }
+    }
+
+    /// The car's state word changes later with no new data ([`query::now::state_changes_at`]: a quiet minute
+    /// becomes a sleep, a last sign of charging runs out): its Now is sent once more then, as a sleeping car sends
+    /// nothing that would. One timer per car and time.
+    fn now_again_when_it_changes(&self, car: CarId) {
+        let Ok(handle) = self.handle() else { return };
+        let Some(due) = query::now::state_changes(self, car) else { return };
+        if lock(&self.inner.now_due).insert(car, due) == Some(due) {
+            return;
+        }
+        let e = self.clone();
+        handle.spawn(async move {
+            // (a little past it: the word changes at `due`, not before)
+            let wait = due.saturating_sub(now_ms()).saturating_add(50);
+            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            {
+                let mut m = lock(&e.inner.now_due);
+                if m.get(&car) != Some(&due) {
+                    // a newer timer took its place
+                    return;
+                }
+                m.remove(&car);
+            }
+            e.send_now(car);
+        });
     }
 
     /// Starts the background work on the current tokio runtime: carries on with what a restart left (pending logs,
@@ -1118,5 +1151,94 @@ mod live_wait_tests {
         let _job = lock(&l);
         assert_eq!(got.load(Ordering::SeqCst), 1);
         waiter.join().ok();
+    }
+}
+
+#[cfg(test)]
+mod now_again_tests {
+    use super::*;
+
+    /// A made-up car's engine, with a runtime for its timers and no work of its own.
+    fn engine() -> (Engine, CarId, tokio::runtime::Runtime, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+        let car = db
+            .create_car(model::Car {
+                id: 0,
+                name: "Quiet".into(),
+                vehicle_keys: Vec::new(),
+                preferred_key: None,
+                vin: None,
+                profile_setting: None,
+                time_zone: "UTC".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: 0,
+                inputs: Default::default(),
+            })
+            .unwrap()
+            .id;
+        let store = ingest::Store::new(data.join("can"), v);
+        let engine = Engine::new(db, store, Options::default());
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        *lock(&engine.inner.handle) = Some(rt.handle().clone());
+        (engine, car, rt, dir)
+    }
+
+    /// The Now a car sent as its buses went quiet `ago_ms` ago (asleep, standing in P).
+    fn quiet_now(car: CarId, ago_ms: u64) -> model::Now {
+        let at_ms = now_ms() - ago_ms;
+        let sample = model::Sample { t_ms: at_ms, gear: Some(model::Gear::P), ..model::Sample::default() };
+        model::Now { car, at_ms, state: Some(model::State::Asleep), sample, ..model::Now::default() }
+    }
+
+    /// The states of the Now events on `rx` within `ms`.
+    fn states_within(rx: &mut broadcast::Receiver<Event>, ms: u64) -> Vec<&'static str> {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        let mut out = Vec::new();
+        while std::time::Instant::now() < until {
+            match rx.try_recv() {
+                Ok(Event::Now { now, .. }) => out.push(now.state),
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        out
+    }
+
+    /// A car whose buses went quiet reads parked for the first minutes, and sends nothing more while it sleeps: its
+    /// Now goes out once more when the quiet becomes a sleep, so the pages do not say parked all night.
+    #[test]
+    fn a_quiet_car_is_sent_once_more_when_it_falls_asleep() {
+        let (e, car, _rt, _dir) = engine();
+        let mut rx = e.subscribe();
+        // 400 ms short of the minimum
+        e.inner.db.set_now(quiet_now(car, timeline::MIN_ASLEEP_MS - 400)).unwrap();
+        e.emit_now(car);
+        assert_eq!(states_within(&mut rx, 1500), vec!["parked", "asleep"]);
+        // once asleep there is nothing more to send
+        assert_eq!(states_within(&mut rx, 300), Vec::<&str>::new());
+        assert!(lock(&e.inner.now_due).is_empty());
+    }
+
+    /// The same for a car that showed charging as its buses went quiet: it is sent again when that sign runs out.
+    #[test]
+    fn a_car_that_charged_into_a_quiet_is_sent_again_when_the_charge_sign_runs_out() {
+        let (e, car, _rt, _dir) = engine();
+        let mut rx = e.subscribe();
+        let mut n = quiet_now(car, 0);
+        n.sample.charging = Some(true);
+        n.sample.extra.time_to_full_min = Some(0.0);
+        // a time to full of 0: the sign holds for the slack alone
+        let carry = timeline::charge_carry_ms(&n.sample);
+        n.at_ms -= carry - 400;
+        n.sample.t_ms = n.at_ms;
+        e.inner.db.set_now(n).unwrap();
+        e.emit_now(car);
+        assert_eq!(states_within(&mut rx, 1500), vec!["charging", "asleep"]);
     }
 }

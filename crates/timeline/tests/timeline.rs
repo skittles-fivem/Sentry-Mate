@@ -706,3 +706,170 @@ fn a_car_the_api_says_is_charging_stays_online_through_a_quiet_gap_without_can_p
     let t = build(1, T0, end, &samples, &logs);
     assert!(t.states.iter().any(|s| s.state == State::Asleep), "{:?}", states(&t));
 }
+
+/// Each charging second of `samples` gives this time to full (minutes).
+fn to_full(samples: &mut [model::Sample], min: f64) {
+    for s in samples.iter_mut().filter(|s| s.charging == Some(true)) {
+        s.extra.time_to_full_min = Some(min);
+    }
+}
+
+fn charges_s(t: &Timeline) -> Vec<(u64, u64)> {
+    t.charges.iter().map(|c| ((c.start_ms - T0) / 1000, (c.end_ms - T0) / 1000)).collect()
+}
+
+#[test]
+fn an_overnight_charge_that_ends_while_the_buses_are_quiet_is_followed_by_a_sleep() {
+    // the buses go quiet at the last charging second (659 s), the car says 30 minutes to full, and it wakes six hours
+    // later not charging: charging for the 30 minutes and the slack, asleep after that
+    let mut car = Car::new(1, T0);
+    car.park(60);
+    car.charge(600, 11.0, ChargeKind::Ac);
+    car.sleep(6 * 3600);
+    car.park(60);
+    let (end, wake) = (car.t, car.t - 60_000);
+    let (mut samples, logs) = car.finish();
+    to_full(&mut samples, 30.0);
+    let t = build(1, T0, end, &samples, &logs);
+    let carry_end = 659_000 + 45 * 60_000;
+    assert_eq!(
+        joined(&t),
+        vec![
+            (State::Online, 0, carry_end),
+            (State::Asleep, carry_end, (wake - T0) as i64),
+            (State::Online, (wake - T0) as i64, (end - T0) as i64),
+        ]
+    );
+    // the charge row ends at its last charging second, not at the wake
+    assert_eq!(charges_s(&t), vec![(60, 660)]);
+    // with no time to full the last word holds for two hours at most
+    let mut car = Car::new(1, T0);
+    car.park(60);
+    car.charge(600, 11.0, ChargeKind::Ac);
+    car.sleep(6 * 3600);
+    car.park(60);
+    let (samples, logs) = car.finish();
+    let t = build(1, T0, end, &samples, &logs);
+    let asleep: Vec<_> = joined(&t).into_iter().filter(|s| s.0 == State::Asleep).collect();
+    let cap = 659_000 + timeline::MAX_CHARGE_CARRY_MS as i64;
+    assert_eq!(asleep, vec![(State::Asleep, cap, (wake - T0) as i64)]);
+}
+
+#[test]
+fn a_car_that_wakes_still_charging_charged_all_along_within_its_time_to_full() {
+    // six hours to full, four hours quiet, and the buses wake charging: one charge, never asleep, past the cap
+    let mut car = Car::new(1, T0);
+    car.park(60);
+    car.charge(600, 7.0, ChargeKind::Ac);
+    car.sleep(4 * 3600);
+    car.charge(600, 7.0, ChargeKind::Ac);
+    car.park(60);
+    let end = car.t;
+    let (mut samples, logs) = car.finish();
+    to_full(&mut samples, 360.0);
+    let t = build(1, T0, end, &samples, &logs);
+    assert!(t.states.iter().all(|s| s.state != State::Asleep), "{:?}", states(&t));
+    assert_eq!(charges_s(&t), vec![(60, 660 + 4 * 3600 + 600)]);
+}
+
+#[test]
+fn two_nights_of_charging_with_no_drive_between_are_two_charges() {
+    // the car wakes in the morning (not charging), sleeps all day, and charges again the next night
+    let mut car = Car::new(1, T0);
+    car.park(60);
+    car.charge(600, 11.0, ChargeKind::Ac);
+    car.sleep(8 * 3600);
+    car.park(600);
+    car.sleep(12 * 3600);
+    car.charge(600, 11.0, ChargeKind::Ac);
+    car.sleep(3600);
+    car.park(60);
+    let end = car.t;
+    let (mut samples, logs) = car.finish();
+    to_full(&mut samples, 30.0);
+    let t = build(1, T0, end, &samples, &logs);
+    let c = charges_s(&t);
+    assert_eq!(c.len(), 2, "{c:?}");
+    assert_eq!(c[0], (60, 660));
+    assert_eq!(joined(&t).iter().filter(|s| s.0 == State::Asleep).count(), 3, "{:?}", joined(&t));
+    // a scheduled charge that wakes the car the next night with no wake between: still two charges, asleep between
+    let mut car = Car::new(1, T0);
+    car.park(60);
+    car.charge(600, 11.0, ChargeKind::Ac);
+    car.sleep(20 * 3600);
+    car.charge(600, 11.0, ChargeKind::Ac);
+    car.park(60);
+    let end = car.t;
+    let (mut samples, logs) = car.finish();
+    to_full(&mut samples, 30.0);
+    let t = build(1, T0, end, &samples, &logs);
+    let next = 660 + 20 * 3600;
+    assert_eq!(charges_s(&t), vec![(60, 660), (next, next + 600)]);
+    let asleep: Vec<_> = joined(&t).into_iter().filter(|s| s.0 == State::Asleep).collect();
+    assert_eq!(asleep, vec![(State::Asleep, 659_000 + 45 * 60_000, next as i64 * 1000)]);
+}
+
+#[test]
+fn a_hole_or_a_pause_in_a_charging_quiet_gap_stays_unknown_and_splits_the_charge() {
+    // the car wakes charging after an hour quiet (within the two hours a last word holds): the gap is charging, but
+    // a hole the caller knows of in it is unknown, and the charge does not go on across it
+    let mut car = Car::new(1, T0);
+    car.park(60);
+    car.charge(600, 11.0, ChargeKind::Ac);
+    car.sleep(3600);
+    car.charge(600, 11.0, ChargeKind::Ac);
+    car.park(60);
+    let end = car.t;
+    let (samples, logs) = car.finish();
+    let t = build(1, T0, end, &samples, &logs);
+    assert_eq!(t.charges.len(), 1, "{:?}", charges_s(&t));
+    let hole = [(T0 + 1_500_000, T0 + 2_700_000)];
+    let input = timeline::Input {
+        car: 1,
+        from_ms: T0,
+        to_ms: end,
+        samples: &samples,
+        logs: &logs,
+        holes: &hole,
+        api: &[],
+        marks: &[],
+        order: Default::default(),
+    };
+    let t = timeline::build(&input, &Params::default());
+    let unknown: Vec<_> = joined(&t).into_iter().filter(|s| s.0 != State::Online).collect();
+    assert_eq!(unknown, vec![(State::Unknown, 1_500_000, 2_700_000)]);
+    assert_eq!(charges_s(&t), vec![(60, 660), (4260, 4860)]);
+    // the same with a `# not recorded` pause at the end of the quiet
+    let mut car = Car::new(1, T0);
+    car.park(60);
+    car.charge(600, 11.0, ChargeKind::Ac);
+    car.sleep(2400);
+    car.pause(1200, true);
+    car.charge(600, 11.0, ChargeKind::Ac);
+    car.park(60);
+    let end = car.t;
+    let (samples, logs) = car.finish();
+    let t = build(1, T0, end, &samples, &logs);
+    let unknown: Vec<_> = joined(&t).into_iter().filter(|s| s.0 != State::Online).collect();
+    assert_eq!(unknown, vec![(State::Unknown, 3_060_000, 4_260_000)]);
+    assert_eq!(charges_s(&t), vec![(60, 660), (4260, 4860)]);
+}
+
+#[test]
+fn an_open_quiet_gap_after_charging_is_asleep_once_the_last_word_runs_out() {
+    // the buses went quiet charging and nothing has come since: online (no bus awake) for the two hours a last word
+    // holds, then asleep up to the newest data, not online for ever
+    let mut car = Car::new(1, T0);
+    car.park(60);
+    car.charge(600, 11.0, ChargeKind::Ac);
+    car.sleep(5 * 3600);
+    let end = car.t;
+    let (samples, logs) = car.finish();
+    let t = build(1, T0, end, &samples, &logs);
+    let cap = 659_000 + timeline::MAX_CHARGE_CARRY_MS as i64;
+    assert_eq!(joined(&t).last(), Some(&(State::Asleep, cap, (end - T0) as i64)), "{:?}", joined(&t));
+    assert_eq!(charges_s(&t), vec![(60, 660)]);
+    // still within the two hours: online
+    let t = build(1, T0, T0 + 659_000 + 3_600_000, &samples, &logs);
+    assert!(t.states.iter().all(|s| s.state == State::Online), "{:?}", states(&t));
+}
