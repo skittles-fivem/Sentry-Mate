@@ -848,8 +848,28 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         soonest(next.max(now_ms + 1))
     }
 
+    /// The connection's ring of what came in ([`model::feed`]): one item per request to Tesla. Never a token.
+    fn feed(&self, e: model::feed::Entry) {
+        model::feed::push(&format!("tesla:{}", self.id), e);
+    }
+
     async fn refresh(&mut self, now_ms: u64) -> Result<(), u64> {
-        match self.tesla.refresh(&self.creds.refresh).await {
+        let answer = self.tesla.refresh(&self.creds.refresh).await;
+        let entry = model::feed::Entry::new(now_ms, "token_refresh");
+        self.feed(match &answer {
+            Ok(_) => entry.status(Some(200)),
+            Err(e) => {
+                let status = match e {
+                    AuthError::Refused => Some(401),
+                    AuthError::RateLimited { .. } => Some(429),
+                    AuthError::Tesla { status } => Some(*status),
+                    _ => None,
+                };
+                let code = if matches!(e, AuthError::RateLimited { .. }) { "rate_limited" } else { e.code() };
+                entry.ok(false).status(status).code(code).message(e.to_string())
+            }
+        });
+        match answer {
             Ok(t) => {
                 let new = Credentials {
                     refresh: t.refresh.unwrap_or_else(|| self.creds.refresh.clone()),
@@ -949,8 +969,18 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         self.drain_streams();
         let list = match answer {
             Ok(l) => l,
-            Err(e) => return Err(self.api_error(&e, now_ms)),
+            Err(e) => {
+                self.feed(api_entry(now_ms, "vehicle_list", &e));
+                return Err(self.api_error(&e, now_ms));
+            }
         };
+        let states: Vec<serde_json::Value> = list.iter().map(|v| serde_json::Value::from(v.state.word())).collect();
+        self.feed(
+            model::feed::Entry::new(now_ms, "vehicle_list")
+                .status(Some(200))
+                .field("vehicles", list.len())
+                .field("states", states),
+        );
         self.unauthorized_once = false;
         self.backoff_step = 0;
         self.list_next_ms = now_ms + self.cadence.list_ms;
@@ -1032,6 +1062,18 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         let answer = self.tesla.vehicle_data(&access, &id, location).await;
         // What the stream sent while the request was out goes in before the stream can be closed.
         self.drain_streams();
+        let car = self.cars[i].car;
+        match &answer {
+            Ok(_) => {}
+            Err(ApiError::Unavailable) => self.feed(
+                model::feed::Entry::new(now_ms, "vehicle_data")
+                    .status(Some(408))
+                    .code("unavailable")
+                    .car(car)
+                    .field("state", "asleep_or_offline"),
+            ),
+            Err(e) => self.feed(api_entry(now_ms, "vehicle_data", e).car(car)),
+        }
         let v = match answer {
             Ok(v) => v,
             Err(ApiError::Unavailable) => {
@@ -1053,6 +1095,19 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         self.backoff_step = 0;
         self.set_state(AccountState::Ok, None, now_ms);
         let r = convert::reading(&v, now_ms);
+        let mut entry = model::feed::Entry::new(now_ms, "vehicle_data")
+            .status(Some(200))
+            .car(car)
+            .field("state", "online")
+            .field("soc", r.sample.soc)
+            .field("charging", r.sample.charging)
+            .field("speed_kmh", r.sample.speed_kmh)
+            .field("odometer_km", r.sample.odometer_km)
+            .field("location", location);
+        if let (Some(lat), Some(lon)) = (r.sample.lat, r.sample.lon) {
+            entry = entry.private_field("lat", lat).private_field("lon", lon);
+        }
+        self.feed(entry);
         self.take_reading(i, r, now_ms);
         Ok(())
     }
@@ -1457,6 +1512,26 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         let at = if tries >= crate::invoices::PDF_TRIES { u64::MAX } else { now_ms + crate::invoices::PDF_RETRY_MS };
         self.inv.pdf_failed.insert(key.to_string(), (at, tries));
     }
+}
+
+/// A request that failed, as the connection's ring keeps it: its status and code, never the address or a token.
+fn api_entry(now_ms: u64, kind: &str, e: &ApiError) -> model::feed::Entry {
+    let status = match e {
+        ApiError::Unauthorized => Some(401),
+        ApiError::Forbidden => Some(403),
+        ApiError::NotFound => Some(404),
+        ApiError::Unavailable => Some(408),
+        ApiError::EndpointGone => Some(410),
+        ApiError::RateLimited { .. } => Some(429),
+        ApiError::Redirect { status } | ApiError::Tesla { status } => Some(*status),
+        ApiError::Http(_) | ApiError::BadAnswer => None,
+    };
+    let code = if matches!(e, ApiError::RateLimited { .. }) { "rate_limited" } else { e.code() };
+    let mut entry = model::feed::Entry::new(now_ms, kind).ok(false).status(status).code(code).message(e.to_string());
+    if let ApiError::RateLimited { retry_after_s } = e {
+        entry = entry.field("retry_after_s", *retry_after_s);
+    }
+    entry
 }
 
 #[cfg(test)]
