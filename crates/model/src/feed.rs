@@ -487,6 +487,8 @@ mod tests {
         for k in 0..30 {
             push(c, Entry::new(now - 1_000 + k, "vehicle_data").car(Some(2)).ok(false).status(Some(429)));
         }
+        // the sequence is shared by every connection, so another test may take numbers in between
+        let car2_last = newest().into_iter().find(|n| n.connection == c).unwrap().all;
         push(c, Entry::new(now, "message").private_field("latitude", 45.1));
         let after = page_shown(c, &Query { limit: 10, ..Query::default() }, now, Some(car1));
         assert_eq!(after, before, "nothing about car 2 shows");
@@ -495,7 +497,8 @@ mod tests {
         assert_eq!(after.totals.kinds.iter().map(|k| k.count).sum::<u64>(), 2);
         let n = newest().into_iter().find(|n| n.connection == c).unwrap();
         assert_eq!(n.shown(false, |x| x == 1), newest_before.shown(false, |x| x == 1));
-        assert_eq!(n.shown(false, |x| x == 2), n.all - 1, "car 2's newest, not the place");
+        assert_eq!(n.shown(false, |x| x == 2), car2_last, "car 2's newest, not the place");
+        assert!(n.all > car2_last);
         assert!(n.shown(true, |_| false) > newest_before.all);
         // a reader of every car sees all of it, counted since the ring began
         let whole = page(c, &Query { limit: 10, ..Query::default() }, now);
