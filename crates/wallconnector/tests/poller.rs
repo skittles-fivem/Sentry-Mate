@@ -49,6 +49,13 @@ async fn a_session_from_plug_in_to_unplug_and_only_the_four_gets() {
     // another car, or the car elsewhere: not this connector's
     assert!(s.live_for(2, Some(7)).is_none());
     assert!(s.live_for(1, Some(8)).is_none());
+    assert!(s.live_for(1, None).is_none());
+    // an admin said the open session is another car's: not this car's Now (until the word is taken back)
+    let open = s.status(&c.id).session.unwrap();
+    s.store().assign(&c.id, open.id, Some(3)).unwrap();
+    assert!(s.live_for(1, Some(7)).is_none());
+    s.store().assign(&c.id, open.id, None).unwrap();
+    assert!(s.live_for(1, Some(7)).is_some());
 
     fake.set(|s| {
         s.plugged = false;
@@ -66,15 +73,16 @@ async fn a_session_from_plug_in_to_unplug_and_only_the_four_gets() {
     assert!(x.points.is_empty(), "a list carries no curves");
     assert!(!s.session(&c.id, x.id).unwrap().points.is_empty());
 
-    // the charge it overlaps gets its energy from the wall
-    let w = s.wall_energy(1, Some(7), x.start_ms.saturating_sub(1000), x.end_ms.unwrap() + 1000).expect("matched");
+    // the sessions of a charge give it its energy from the wall
+    let (conn, _) = s.get(&c.id).unwrap();
+    let (from, to) = (x.start_ms.saturating_sub(1000), x.end_ms.unwrap() + 1000);
+    assert!(wallconnector::overlaps(x, from, to).is_some());
+    assert!(wallconnector::overlaps(x, 0, 1000).is_none(), "another time");
+    let w = wallconnector::WallEnergy::of(&conn, &[x], from, to).expect("matched");
     assert_eq!(w.energy_kwh, 4.2);
     assert_eq!(w.sessions, vec![x.id]);
     assert_eq!(w.efficiency(Some(3.9)).map(|e| (e * 1000.0).round()), Some(929.0));
     assert_eq!(w.efficiency(Some(9.0)), None, "more into the pack than from the wall is no efficiency");
-    assert!(s.wall_energy(1, Some(8), x.start_ms, x.end_ms.unwrap()).is_none(), "another place");
-    assert!(s.wall_energy(1, None, x.start_ms, x.end_ms.unwrap()).is_none(), "no place: not this connector's");
-    assert!(s.wall_energy(1, Some(7), 0, 1000).is_none(), "another time");
 
     s.stop();
     let reqs = fake.requests();
@@ -90,8 +98,15 @@ async fn a_session_from_plug_in_to_unplug_and_only_the_four_gets() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_other_firmwares_names_and_unknown_fields() {
-    let fake =
-        start(Scene { mode: Mode::FirmwareB, plugged: true, charging: true, amps: 16.0, ..Scene::default() }).await;
+    let fake = start(Scene {
+        mode: Mode::FirmwareB,
+        plugged: true,
+        charging: true,
+        amps: 16.0,
+        session_s: 1200,
+        ..Scene::default()
+    })
+    .await;
     let (_t, data, v) = vault();
     let s = Service::new(&data, v, options(fake.port));
     s.start();
@@ -203,7 +218,7 @@ async fn notices_for_alerts_heat_and_new_foldbacks() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pausing_stops_the_reads_and_a_restart_goes_on_with_the_open_session() {
+async fn pausing_stops_the_reads_and_ends_the_open_session() {
     let fake = start(Scene { plugged: true, charging: true, session_wh: 800.0, ..Scene::default() }).await;
     let (_t, data, v) = vault();
     let s = Service::new(&data, v.clone(), options(fake.port));
@@ -218,15 +233,86 @@ async fn pausing_stops_the_reads_and_a_restart_goes_on_with_the_open_session() {
     let n = fake.requests().len();
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(fake.requests().len(), n, "nothing is read while paused");
+    // what comes after a pause is not known to be the same plug-in: the session ended at its last reading
+    let log = s.sessions(&c.id).unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].start_ms, started);
+    assert_eq!(log[0].end_ms, Some(log[0].last_ms));
+    assert!(s.status(&c.id).session.is_none());
+    s.change(&c.id, after.version, wallconnector::Change { paused: Some(false), ..Default::default() }).unwrap();
+    assert!(until(|| s.status(&c.id).session.is_some_and(|x| x.start_ms > started)).await);
+    s.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_goes_on_with_the_open_session_unless_another_plug_in_came_in_the_gap() {
+    let fake = start(Scene { plugged: true, charging: true, session_wh: 800.0, ..Scene::default() }).await;
+    let (_t, data, v) = vault();
+    let s = Service::new(&data, v.clone(), options(fake.port));
+    s.start();
+    let c = s.add(draft("Garage")).unwrap();
+    assert!(until(|| s.status(&c.id).session.is_some()).await);
+    let started = s.status(&c.id).session.unwrap().start_ms;
     s.stop();
 
-    // a new start of the server: the session goes on
-    let s2 = Service::new(&data, v, options(fake.port));
+    // a new start of the server soon after: the session goes on
+    let s2 = Service::new(&data, v.clone(), options(fake.port));
     s2.start();
-    s2.change(&c.id, after.version, wallconnector::Change { paused: Some(false), ..Default::default() }).unwrap();
     assert!(until(|| s2.status(&c.id).session.is_some()).await);
     assert_eq!(s2.status(&c.id).session.unwrap().start_ms, started);
     s2.stop();
+
+    // the server was off for an hour, and the connector's session is a minute old: car A left, car B came
+    let mut open = s2.sessions(&c.id).unwrap().into_iter().find(|x| x.is_open()).unwrap();
+    let hour_ago = wallconnector::now_ms() - 3_600_000;
+    open.start_ms = hour_ago - 60_000;
+    open.last_ms = hour_ago;
+    s2.store().put_session(&open).unwrap();
+    fake.set(|x| {
+        x.session_s = 60;
+        x.session_wh = 200.0;
+    });
+    let s3 = Service::new(&data, v, options(fake.port));
+    s3.start();
+    assert!(until(|| s3.status(&c.id).session.is_some_and(|x| x.start_ms != started)).await);
+    let log = s3.sessions(&c.id).unwrap();
+    let old = log.iter().find(|x| x.id == open.id).unwrap();
+    assert_eq!(old.end_ms, Some(hour_ago), "ended at its last reading, not when the server came back");
+    let new = s3.status(&c.id).session.unwrap();
+    assert!(new.start_ms > hour_ago);
+    assert_eq!(new.energy_wh, Some(200.0), "a minute in: the count is the new session's");
+    s3.stop();
+}
+
+#[test]
+fn an_admins_word_on_the_car_never_rolls_back_the_pollers_writes() {
+    let (_t, data, v) = vault();
+    let s = Service::new(&data, v, options(9));
+    let c = s.add(draft("Garage")).unwrap();
+    let store = s.store().clone();
+    let mut x = wallconnector::Session::start(&c.id, 1_000);
+    store.put_session(&x).unwrap();
+    // the poller writes its totals while an admin says, again and again, which car it was
+    let writer = {
+        let store = store.clone();
+        std::thread::spawn(move || {
+            for i in 1..=200u64 {
+                x.last_ms = 1_000 + i;
+                x.energy_wh = Some(i as f64);
+                if i == 200 {
+                    x.end(1_200);
+                }
+                store.put_session(&x).unwrap();
+            }
+        })
+    };
+    for i in 0..200u64 {
+        store.assign(&c.id, 1_000, if i % 2 == 0 { Some(1) } else { None }).unwrap();
+    }
+    writer.join().unwrap();
+    store.assign(&c.id, 1_000, Some(1)).unwrap();
+    let got = s.sessions(&c.id).unwrap().into_iter().find(|y| y.id == 1_000).unwrap();
+    assert_eq!((got.end_ms, got.energy_wh, got.car, got.assigned), (Some(1_200), Some(200.0), Some(1), true));
 }
 
 #[tokio::test]

@@ -292,8 +292,7 @@ async fn now(State(app): State<AppState>, CarParam(car): CarParam, p: Params) ->
         let view = q::now::now_view(e, car)?;
         // what the Wall Connector charging the car shows now (`null` when none does): its live amps, volts and
         // phases, and the session's energy from the wall, labelled as its own
-        let place = view.location.as_ref().and_then(|l| l.place.as_ref()).and_then(|p| crate::ids::parse_place(&p.id));
-        let wall_connector = super::wall_connector::live_of_car(&app2, car, place);
+        let wall_connector = super::wall_connector::live_of_car(&app2, e, car, &view);
         Ok(WithWall { view, wall_connector })
     })
     .await

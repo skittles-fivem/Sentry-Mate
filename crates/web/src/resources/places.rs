@@ -49,7 +49,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// Who asks: the cars the account sees, and whether it sees every place.
-fn asker(e: &Engine, v: &Viewer) -> q::QResult<Asker> {
+pub(super) fn asker(e: &Engine, v: &Viewer) -> q::QResult<Asker> {
     let access = v.cars().clone();
     let cars: Vec<CarId> = q::all_cars(e)?.into_iter().filter(|c| access.allows(*c)).collect();
     Ok(Asker { cars, every_place: v.is_admin() })

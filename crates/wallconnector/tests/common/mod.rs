@@ -37,6 +37,8 @@ pub struct Scene {
     pub charging: bool,
     pub amps: f64,
     pub session_wh: f64,
+    /// The connector's `session_s`: how long its session has gone on.
+    pub session_s: u64,
     pub handle_c: f64,
     pub foldbacks: u64,
     pub alerts: Vec<String>,
@@ -50,6 +52,7 @@ impl Default for Scene {
             charging: false,
             amps: 32.0,
             session_wh: 0.0,
+            session_s: 0,
             handle_c: 24.5,
             foldbacks: 0,
             alerts: Vec::new(),
@@ -88,7 +91,7 @@ fn body(s: &Scene, path: &str) -> (u16, String) {
         "/api/1/vitals" if s.mode == Mode::FirmwareB => (
             200,
             format!(
-                r#"{{"contactor_closed": {}, "vehicle_connected": {}, "session_s": "1200", "grid_v": "240.4",
+                r#"{{"contactor_closed": {}, "vehicle_connected": {}, "session_s": "{}", "grid_v": "240.4",
                     "grid_freq_hz": 60.01, "vehicle_current_a": "{amps}", "current_a_a": {amps}, "current_b_a": {amps},
                     "current_c_a": 0.0, "current_n_a": 0.0, "voltage_a_v": 120.1, "voltage_b_v": 120.3,
                     "voltage_c_v": 0.0, "pcba_temp_c": 41.2, "handle_temp_c": {}, "mcu_temp_c": 38.0,
@@ -96,6 +99,7 @@ fn body(s: &Scene, path: &str) -> (u16, String) {
                     "a_field_from_newer_firmware": 7}}"#,
                 on(s.charging),
                 on(s.plugged || s.charging),
+                s.session_s,
                 s.handle_c,
                 s.session_wh,
                 serde_json::to_string(&s.alerts).unwrap()
@@ -104,7 +108,7 @@ fn body(s: &Scene, path: &str) -> (u16, String) {
         "/api/1/vitals" => (
             200,
             format!(
-                r#"{{"contactor_closed": {}, "vehicle_connected": {}, "session_s": 1200, "grid_v": 240.4,
+                r#"{{"contactor_closed": {}, "vehicle_connected": {}, "session_s": {}, "grid_v": 240.4,
                     "grid_hz": 60.01, "vehicle_current_a": {amps}, "currentA_a": {amps}, "currentB_a": {amps},
                     "currentC_a": 0.0, "currentN_a": 0.0, "voltageA_v": 120.1, "voltageB_v": 120.3,
                     "voltageC_v": 0.0, "relay_coil_v": 11.9, "pcba_temp_c": 41.2, "handle_temp_c": {},
@@ -113,6 +117,7 @@ fn body(s: &Scene, path: &str) -> (u16, String) {
                     "evse_state": 11, "current_alerts": {}}}"#,
                 on(s.charging),
                 on(s.plugged || s.charging),
+                s.session_s,
                 s.handle_c,
                 s.session_wh,
                 serde_json::to_string(&s.alerts).unwrap()

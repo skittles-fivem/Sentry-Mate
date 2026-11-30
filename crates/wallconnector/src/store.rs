@@ -267,27 +267,23 @@ impl Store {
     /// Says which car session `session` of connector `id` charged (`None`: not said; worked out again). The car
     /// before.
     pub fn assign(&self, id: &str, session: u64, car: Option<CarId>) -> Result<Option<CarId>, StoreError> {
-        let mut all = self.sessions(id)?;
-        let s = all.iter_mut().find(|x| x.id == session).ok_or(StoreError::NotFound)?;
-        let before = if s.assigned { s.car } else { None };
-        s.car = car;
-        s.assigned = car.is_some();
-        let s = s.clone();
-        // (put_session keeps an assignment; taking one back is written here)
-        if car.is_none() {
-            let _g = lock(&self.inner.lock);
-            let (p, l) = self.sessions_path(id);
-            let mut f: SessionsFile = self.read(&p, &l)?;
-            if let Some(x) = f.sessions.iter_mut().find(|x| x.id == session) {
-                x.car = None;
-                x.assigned = false;
-            }
-            self.write(&p, &l, &f)?;
-            lock(&self.inner.summaries)
-                .insert(id.to_string(), Arc::new(f.sessions.iter().map(Session::summary).collect()));
-            return Ok(before);
+        if !id_ok(id) {
+            return Err(StoreError::NotFound);
         }
-        self.put_session(&s)?;
+        // read, changed and written under the lock, so a poller's write in between (an end, its totals, its
+        // curve) is never rolled back: only the car and `assigned` change
+        let _g = lock(&self.inner.lock);
+        if !self.file()?.items.iter().any(|c| c.id == id) {
+            return Err(StoreError::NotFound);
+        }
+        let (p, l) = self.sessions_path(id);
+        let mut f: SessionsFile = self.read(&p, &l)?;
+        let x = f.sessions.iter_mut().find(|x| x.id == session).ok_or(StoreError::NotFound)?;
+        let before = if x.assigned { x.car } else { None };
+        x.car = car;
+        x.assigned = car.is_some();
+        self.write(&p, &l, &f)?;
+        lock(&self.inner.summaries).insert(id.to_string(), Arc::new(f.sessions.iter().map(Session::summary).collect()));
         Ok(before)
     }
 

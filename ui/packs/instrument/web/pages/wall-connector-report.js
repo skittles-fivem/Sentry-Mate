@@ -91,11 +91,12 @@ export async function mount(ctx) {
   const carColor = new Map();
   function paint() {
     rep.cars.forEach((c, i) => carColor.set(c.car, CAR_COLORS[i % CAR_COLORS.length]));
-    // the picker lists every connector, even while one is chosen: the API gives the chosen one alone, so remember the list
-    if (!paint.all || !connector) paint.all = rep.connectors.map((c) => [c.id, c.name]);
-    replace(connSel, h('option', { value: '' }, 'All connectors'), paint.all.map(([v, l]) => h('option', { value: v, selected: v === connector }, l)));
+    // the picker lists every connector this account sees, even while one is chosen (`all_connectors`; `connectors`
+    // holds the chosen one alone)
+    const all = (rep.all_connectors || rep.connectors).map((c) => [c.id, c.name]);
+    replace(connSel, h('option', { value: '' }, 'All connectors'), all.map(([v, l]) => h('option', { value: v, selected: v === connector }, l)));
     connSel.value = connector;
-    connSel.hidden = paint.all.length < 2;
+    connSel.hidden = all.length < 2 && !connector;
     replace(subSlot, `${rep.group === 'week' ? 'a bar per week' : 'a bar per day'}, ${rep.time_zone === 'UTC' ? 'UTC' : String(rep.time_zone).replace(/_/g, ' ')}`);
     replace(csvSlot, csvButton({ href: ctx.api.csvUrl(PATH, params()), filename: 'wall-connector-sessions.csv', label: 'Download sessions (CSV)' }));
     if (!rep.connectors.length) {
@@ -121,7 +122,8 @@ export async function mount(ctx) {
 
   function paintCars() {
     const rows = rep.cars.map((c) => ({ key: c.car, name: c.name, kind: 'car', ...c }));
-    if (rep.unknown) rows.push({ key: 'unknown', name: 'Unknown car', kind: 'unknown', car: null, ...rep.unknown });
+    // (no row for an unknown car without sessions)
+    if (rep.unknown?.sessions) rows.push({ key: 'unknown', name: 'Unknown car', kind: 'unknown', car: null, ...rep.unknown });
     if (rep.other_cars) rows.push({ key: 'other', name: 'Other cars', kind: 'other', car: null, ...rep.other_cars });
     const swatch = (r) => h('i', { class: 'wcr-swatch', vars: { '--c': `var(${r.kind === 'car' ? carColor.get(r.car) : r.kind === 'unknown' ? UNKNOWN_COLOR : OTHER_COLOR})` } });
     const t = dataTable(ctx, {
@@ -145,7 +147,7 @@ export async function mount(ctx) {
   /* ---------- the chart */
   function paintChart() {
     const bs = rep.buckets;
-    const keys = [...rep.cars.map((c) => c.car), ...(rep.unknown ? ['unknown'] : []), ...(rep.other_cars ? ['other'] : [])]
+    const keys = [...rep.cars.map((c) => c.car), ...(rep.unknown?.sessions ? ['unknown'] : []), ...(rep.other_cars ? ['other'] : [])]
       .filter((k) => bs.some((b) => (b.by_car[k] || 0) > 0));
     const nameOf = (k) => (k === 'unknown' ? 'Unknown car' : k === 'other' ? 'Other cars' : rep.cars.find((c) => c.car === k)?.name || k);
     const colorOf = (k) => (k === 'unknown' ? UNKNOWN_COLOR : k === 'other' ? OTHER_COLOR : carColor.get(k) || CAR_COLORS[0]);

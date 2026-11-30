@@ -535,18 +535,58 @@ pub fn network_rows(app: &AppState) -> Vec<Value> {
         .collect()
 }
 
-/// The live part of a car's `/now`: what the connector charging it shows (`null` when none does). `place`: where
-/// the car is now.
-pub fn live_of_car(app: &AppState, car: CarId, place: Option<PlaceId>) -> Value {
+/// What the Wall Connector charging `car` shows now, for its `/now` (`null` when none does). Only while the car
+/// itself says it is plugged in or charging AC, at the connector's place; a connector without a place feeds no
+/// car's Now. When another car the connector charges is charging AC at that place too, the session must be this
+/// car's by the charges (or an admin's word) [`super::wall_connector_report::attributed`]; otherwise nothing is
+/// shown, so one car's account never sees another car's charge.
+pub fn live_of_car(app: &AppState, e: &Engine, car: CarId, view: &engine::query::now::NowView) -> Value {
     let Ok(s) = svc(app) else { return Value::Null };
-    word(&s.live_for(car, place))
+    let place_of = |v: &engine::query::now::NowView| {
+        v.location.as_ref().and_then(|l| l.place.as_ref()).and_then(|p| crate::ids::parse_place(&p.id))
+    };
+    let ac_here = |v: &engine::query::now::NowView| v.charge.kind.as_ref().is_none_or(|k| k.value != "dc");
+    let plugged = view.charge.plugged.as_ref().is_some_and(|p| p.value);
+    let place = place_of(view);
+    if !(plugged || view.state == "charging") || !ac_here(view) || place.is_none() {
+        return Value::Null;
+    }
+    let Some(live) = s.live_for(car, place) else { return Value::Null };
+    let Ok((c, _)) = s.get(&live.connector) else { return Value::Null };
+    let others: Vec<CarId> =
+        if c.cars.is_empty() { engine::query::all_cars(e).unwrap_or_default() } else { c.cars.clone() };
+    let contested = others.into_iter().filter(|o| *o != car).any(|o| {
+        engine::query::now::now_view(e, o).is_ok_and(|n| n.state == "charging" && ac_here(&n) && place_of(&n) == place)
+    });
+    if contested {
+        let Some(start) = live.session_start_ms else { return Value::Null };
+        let rows = super::wall_connector_report::attributed(e, &s, Some(&c.id), start, wallconnector::now_ms() + 1);
+        if !rows.iter().any(|a| a.session.id == start && a.car == Some(car)) {
+            return Value::Null;
+        }
+    }
+    word(&live)
 }
 
 /// A charge's energy from the wall, for its detail: `{ connector, name, energy_kwh, efficiency, losses_kwh, cost,
-/// currency, ... source }`, or `null` when no connector session overlaps it.
+/// currency, ... source }`, or `null` when no connector session is this charge's. The sessions are those
+/// [`super::wall_connector_report::attributed`] gives this charge (the report's own): never a DC charge's, never
+/// one at no place or another place than the connector's, never a session said or found to be another car's.
 pub fn wall_of_charge(app: &AppState, e: &Engine, ch: &model::Charge) -> Value {
     let Ok(s) = svc(app) else { return Value::Null };
-    let Some(w) = s.wall_energy(ch.car, ch.place, ch.start_ms, ch.end_ms) else { return Value::Null };
+    if ch.kind == Some(model::ChargeKind::Dc) || ch.place.is_none() {
+        return Value::Null;
+    }
+    let rows = super::wall_connector_report::attributed(e, &s, None, ch.start_ms, ch.end_ms);
+    let mut by: std::collections::BTreeMap<String, (Connector, Vec<&Session>)> = std::collections::BTreeMap::new();
+    for a in rows.iter().filter(|a| a.car == Some(ch.car) && a.charge.as_ref().is_some_and(|x| x.id == ch.id)) {
+        by.entry(a.connector.id.clone()).or_insert_with(|| (a.connector.clone(), Vec::new())).1.push(&a.session);
+    }
+    let best = by
+        .values()
+        .max_by_key(|(_, ss)| ss.iter().map(|x| x.overlap_ms(ch.start_ms, ch.end_ms)).sum::<u64>())
+        .and_then(|(c, ss)| wallconnector::WallEnergy::of(c, ss, ch.start_ms, ch.end_ms));
+    let Some(w) = best else { return Value::Null };
     let round = |x: f64, places: i32| (x * 10f64.powi(places)).round() / 10f64.powi(places);
     let efficiency = w.efficiency(ch.energy_added_kwh);
     let losses = efficiency.and(ch.energy_added_kwh).map(|a| round((w.energy_kwh - a).max(0.0), 3));
