@@ -611,6 +611,10 @@ struct ChargeCtx<'a> {
     /// The live charge row of the charge under way.
     current: Option<&'a model::Charge>,
     limit: Option<V<f64>>,
+    /// The newer of the car's charge limit on CAN and the Tesla API's `charge_limit_soc` (by when each was sent),
+    /// and when the car's own battery % was: what [`past_limit`] judges by.
+    newest_limit: Option<V<f64>>,
+    soc_at: u64,
     /// When the car's own time to full and energy to go were sent.
     time_at: At,
     to_go_at: At,
@@ -625,6 +629,16 @@ type Figure = Option<(f64, At)>;
 const CAR_ETA_FRESH_MS: u64 = 600_000;
 /// How far (battery %) past its charge limit a car that goes on charging must be to count as charging to full.
 const PAST_LIMIT_PCT: f64 = 1.0;
+
+/// Whether a car that charges is clearly past its charge limit (so charging to full): the car's own battery % alone
+/// ([`Sample::car_soc`], never Sentry Mate's estimate) more than [`PAST_LIMIT_PCT`] over `limit` (the newer of the
+/// CAN and Tesla API limits), and only with a limit no older than the % by more than
+/// [`crate::pipeline::SOC_FALLBACK_AFTER_MS`]: an old limit says nothing of the limit the car charges to now.
+fn past_limit(s: &Sample, soc_at: u64, limit: Option<&V<f64>>) -> bool {
+    s.car_soc().zip(limit).is_some_and(|(soc, l)| {
+        l.at_ms.saturating_add(crate::pipeline::SOC_FALLBACK_AFTER_MS) >= soc_at && soc > l.value + PAST_LIMIT_PCT
+    })
+}
 
 /// The time to full from the wall clock now, and when the charge is done, of a figure of `minutes` made at `made`:
 /// the time counts down from the figure's own time, so a Now that stopped (a quiet AC charge, logs that come late)
@@ -652,10 +666,9 @@ fn charge_figures(
     let test = super::health_test::ongoing(e, car, x.now)?.is_some_and(|(t, _)| t.phase == model::HealthPhase::Charge);
     // a car that goes on charging clearly past its limit is charging to full (Service mode's battery test does,
     // also before the test is found)
+    let test = test || past_limit(s, x.soc_at, x.newest_limit.as_ref());
     // the battery % to work the figures out with: the car's, else Sentry Mate's estimate (never shown as the %)
     let soc = s.car_soc().or(s.extra.soc_estimate);
-    let past_limit = soc.zip(x.limit.as_ref()).is_some_and(|(soc, l)| soc > l.value + PAST_LIMIT_PCT);
-    let test = test || past_limit;
     let learned = charge_eta::learned(e, car, x.current.map(|c| c.id), x.now).ok();
     // the pack's own usable energy (full pack less the buffer), else what this car's charges say it is
     let own = s.extra.full_pack_kwh.zip(s.extra.buffer_kwh).map(|(f, b)| f - b).filter(|u| (10.0..250.0).contains(u));
@@ -780,8 +793,11 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
     };
     let charge_status = s.extra.charge_status.as_deref().and_then(charge_status_word);
     let charging_now = charging || charge_status == Some("charging");
-    let limit_pct = vf(s.extra.charge_limit_pct, 0, t("extra.charge_limit_pct"))
-        .or_else(|| m.and_then(|m| vf(m.charge_limit_soc, 0, api_at)));
+    let can_limit = vf(s.extra.charge_limit_pct, 0, t("extra.charge_limit_pct"));
+    let limit_pct = can_limit.or_else(|| m.and_then(|m| vf(m.charge_limit_soc, 0, api_at)));
+    // (the Tesla API's limit however old: past_limit judges its age against the %)
+    let newest_limit =
+        [can_limit, vf(api.meta.charge_limit_soc, 0, api_at)].into_iter().flatten().max_by_key(|l| l.at_ms);
     // (while the car does not charge, the charge's figures are all null: a time to full the car still sends after
     // the charge ended, or before it starts, is no time to full; nor while the card says it does not, as once the
     // last sign of charging of a car whose buses went quiet has run out and its word turned asleep)
@@ -795,6 +811,8 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
                 at,
                 current: current_charge.as_ref(),
                 limit: limit_pct,
+                newest_limit,
+                soc_at: tm("soc"),
                 time_at: t("extra.time_to_full_min"),
                 to_go_at: t("extra.energy_to_charge_kwh"),
                 api_added: first(&|m| m.charge_energy_added_kwh, 2),
@@ -1005,6 +1023,35 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
 mod tests {
     use super::*;
     use model::StateSpan;
+
+    #[test]
+    fn past_the_limit_takes_the_cars_own_percent_and_a_limit_no_older_than_it() {
+        const MIN: u64 = 60_000;
+        let at = 1_767_225_600_000;
+        let limit = |value: f64, at_ms: u64| V { value, at_ms, origin: model::Origin::Smo };
+        let soc = |pct: f64, basis: model::SocBasis| Sample {
+            t_ms: at,
+            soc: Some(pct),
+            soc_basis: Some(basis),
+            ..Sample::default()
+        };
+        let screen = soc(92.0, model::SocBasis::Screen);
+        assert!(past_limit(&screen, at, Some(&limit(90.0, at))));
+        // within 1 % of it: not past
+        assert!(!past_limit(&soc(90.5, model::SocBasis::Screen), at, Some(&limit(90.0, at))));
+        // Sentry Mate's estimate of the % never says the car is past its limit
+        for basis in [model::SocBasis::BmsEnergy, model::SocBasis::RatedRange] {
+            assert!(!past_limit(&soc(99.0, basis), at, Some(&limit(90.0, at))));
+        }
+        // no limit, no % of the car's: not past
+        assert!(!past_limit(&screen, at, None));
+        assert!(!past_limit(&Sample::default(), at, Some(&limit(90.0, at))));
+        // a limit more than 10 minutes older than the % says nothing of the limit now; one up to that old does
+        assert!(!past_limit(&screen, at, Some(&limit(90.0, at - 11 * MIN))));
+        assert!(past_limit(&screen, at, Some(&limit(90.0, at - 10 * MIN))));
+        // a limit newer than the % counts
+        assert!(past_limit(&screen, at, Some(&limit(90.0, at + 30 * MIN))));
+    }
 
     fn now(state: State, gear: Option<Gear>, speed: Option<f64>) -> Now {
         let sample = Sample { gear, speed_kmh: speed, ..Sample::default() };

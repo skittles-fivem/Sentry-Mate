@@ -485,3 +485,31 @@ fn a_quiet_charge_whose_last_sign_ran_out_has_no_charge_figures_once_its_word_is
         }
     });
 }
+
+#[test]
+fn a_newer_charge_limit_from_the_tesla_api_beats_an_older_one_on_can_when_judging_past_the_limit() {
+    use tesla::Sink as _;
+    rt().block_on(async {
+        // the car's screen says 92 % and its CAN limit of 90 % is from minutes ago; the Tesla API says since that the
+        // limit is 95 %: the car charges to its limit, not to full
+        let c = Charge { soc: 92.0, ..Charge::new(65535.0, 0.0, lately()) };
+        let (k, now) = can_charge(c).await;
+        assert_eq!(json(&now.charge)["target_pct"], 100.0, "the CAN limit alone: past it");
+        let car = k.db.car_for_key(KEY).unwrap().unwrap();
+        let fixture = serde_json::json!({"charge_state": {"charge_limit_soc": 95, "charging_state": "Charging"}});
+        engine::TeslaSink::new(k.engine.clone()).meta(car, &tesla::convert::reading(&fixture, wall_ms()).meta).unwrap();
+        k.engine.idle().await;
+        let now = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+        let c = json(&now.charge);
+        assert_ne!(c["target_pct"], 100.0, "{c}");
+        // an API limit older than the CAN one does not beat it
+        let (k, _) = can_charge(Charge { soc: 92.0, ..Charge::new(65535.0, 0.0, lately()) }).await;
+        let car = k.db.car_for_key(KEY).unwrap().unwrap();
+        engine::TeslaSink::new(k.engine.clone())
+            .meta(car, &tesla::convert::reading(&fixture, lately() - 60_000).meta)
+            .unwrap();
+        k.engine.idle().await;
+        let now = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+        assert_eq!(json(&now.charge)["target_pct"], 100.0, "{}", json(&now.charge));
+    });
+}
