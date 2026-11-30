@@ -295,6 +295,10 @@ pub struct Car {
     usable_new: bool,
     /// The message being taken is the broker's kept copy ([`Car::apply_as`]).
     replaying: bool,
+    /// The newest battery % and usable % stored before this reader began (after a start), for the broker's kept
+    /// copy to be judged against ([`Car::know_stored`]).
+    stored_soc: Option<f64>,
+    stored_usable: Option<f64>,
 }
 
 fn put<T: PartialEq>(slot: &mut Option<T>, v: Option<T>) -> bool {
@@ -325,7 +329,14 @@ impl Car {
         }
     }
 
+    /// The newest battery % and usable % stored before this reader began: a kept copy (retained) the same as these is
+    /// no new reading, another one is.
+    pub fn know_stored(&mut self, soc: Option<f64>, usable: Option<f64>) {
+        (self.stored_soc, self.stored_usable) = (soc, usable);
+    }
+
     fn sample_value(&mut self, f: SampleField, p: &str, now_ms: u64) -> bool {
+        let (stored_soc, stored_usable) = (self.stored_soc, self.stored_usable);
         let changed = match slot(&mut self.values, f) {
             Slot::Num(n) => {
                 let v = match f {
@@ -336,8 +347,15 @@ impl Car {
                     SampleField::ChargerPhases => num(p).and_then(model::api_phases),
                     _ => num(p),
                 };
+                let was = *n;
                 let changed = put(n, v);
-                if changed && !self.replaying {
+                // a new %: sent now, or the broker's kept copy when it is another one than the reader had (the car
+                // charged while the connection was down) or, before it had any, than the one stored (after a start;
+                // with none stored its age is not known: it waits for TeslaMate's next figure)
+                let stored = if f == SampleField::Soc { stored_soc } else { stored_usable };
+                let new =
+                    changed && v.is_some() && (!self.replaying || was.is_some() || (stored.is_some() && v != stored));
+                if new {
                     match f {
                         SampleField::Soc => self.soc_new = true,
                         SampleField::UsableSoc => self.usable_new = true,
@@ -589,6 +607,38 @@ mod tests {
         // TeslaMate's next figure, sent now, is
         c.apply_as("battery_level", "99", false, now + 60_000);
         assert_eq!(c.take(now + 60_500, 1_000).unwrap().soc, Some(99.0));
+    }
+
+    #[test]
+    fn the_brokers_kept_battery_level_is_a_reading_when_it_is_another_one() {
+        // the connection dropped at 80 %; the car charged meanwhile: at the reconnection the kept copy says 95 %
+        let mut c = Car::default();
+        let t = 10 * 3_600_000;
+        c.apply("battery_level", "80", t);
+        c.apply("odometer", "100", t);
+        assert_eq!(c.take(t + 500, 1_000).unwrap().soc, Some(80.0));
+        c.apply_as("battery_level", "95", true, t + 3_600_000);
+        assert_eq!(c.take(t + 3_600_500, 1_000).unwrap().soc, Some(95.0), "newer than the one it had");
+        // the same again at the next reconnection: nothing new
+        c.apply_as("battery_level", "95", true, t + 7_200_000);
+        c.apply_as("odometer", "101", true, t + 7_200_000);
+        assert_eq!(c.take(t + 7_200_500, 1_000).unwrap().soc, None);
+
+        // after a start (an empty reader): judged against the % stored before
+        let mut c = Car::default();
+        c.know_stored(Some(80.0), Some(78.0));
+        c.apply_as("battery_level", "80", true, t);
+        c.apply_as("usable_battery_level", "78", true, t);
+        c.apply_as("odometer", "100", true, t);
+        let s = c.take(t + 500, 1_000).unwrap();
+        assert_eq!((s.soc, s.extra.usable_soc), (None, None), "the one stored, sent again");
+        let mut c = Car::default();
+        c.know_stored(Some(80.0), Some(78.0));
+        c.apply_as("battery_level", "95", true, t);
+        c.apply_as("usable_battery_level", "78", true, t);
+        c.apply_as("odometer", "100", true, t);
+        let s = c.take(t + 500, 1_000).unwrap();
+        assert_eq!((s.soc, s.extra.usable_soc), (Some(95.0), None), "the car charged while the server was off");
     }
 
     #[test]

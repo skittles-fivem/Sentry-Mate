@@ -408,7 +408,16 @@ def _wc_items(req):
     link = _admit(req)
     mine = _cars(req, link)
     items = sorted(wall_connector._t(req)["items"].values(), key=lambda w: w["id"])
-    return [_wc_item(req.app, wc, req.now) for wc in items if on_link(wc["cars"], mine)]
+    assign = wall_connector._t(req).get("assign", {})
+
+    def open_on_link(wc):
+        # as the server: an admin's word that the open session is a car's outside the link takes it off the link
+        sess = wall_connector.view(req.app, wc, req.now)["session"]
+        if not sess or sess.get("end_ms") is not None or sess.get("id") not in assign:
+            return True
+        return assign[sess["id"]] in mine
+
+    return [_wc_item(req.app, wc, req.now) for wc in items if on_link(wc["cars"], mine) and open_on_link(wc)]
 
 
 def _wc_one(req):

@@ -286,6 +286,10 @@ impl TeslamateLocalSink {
 }
 
 impl tmlocal::Sink for TeslamateLocalSink {
+    fn stored_soc(&self, car: CarId) -> (Option<f64>, Option<f64>) {
+        Engine::teslamate_newest_soc(self.engine.db(), car, now_ms() + 1).unwrap_or_default()
+    }
+
     fn new_car(&self, car: &tesla::NewCar) -> std::result::Result<CarId, tesla::SinkError> {
         self.engine.api_new_car_for(car, Input::TeslamateLocal).map_err(|e| tesla::SinkError(e.to_string()))
     }
@@ -703,24 +707,41 @@ impl Engine {
 
     /// The local TeslaMate's samples in `[lo, hi)` without a battery % it had sent before
     /// ([`timeline::sample::drop_carried_soc`], rules-8), judged after the newest % stored before `lo` (looked for up
-    /// to [`TESLAMATE_LOOK_BACK_MS`] back, nearest first), so a read's first sample is judged as in a longer one.
+    /// to [`TESLAMATE_LOOK_BACK_MS`] back, nearest first), so a read's first sample with a % is judged as in a longer
+    /// one.
     pub(crate) fn teslamate_points(db: &db::Db, car: CarId, lo: u64, hi: u64) -> db::Result<Vec<Sample>> {
         let mut pts = db.read_points::<Sample>(car, Stream::from(Input::TeslamateLocal), lo, hi)?;
-        let (mut soc, mut usable) = (None, None);
-        if pts.first().is_some_and(|p| p.soc.is_some() || p.extra.usable_soc.is_some()) {
-            let mut to = lo;
-            let mut step = 3_600_000;
-            while to > lo.saturating_sub(TESLAMATE_LOOK_BACK_MS) && (soc.is_none() || usable.is_none()) && to > 0 {
-                let from = to.saturating_sub(step).max(lo.saturating_sub(TESLAMATE_LOOK_BACK_MS));
-                let before = db.read_points::<Sample>(car, Stream::from(Input::TeslamateLocal), from, to)?;
-                soc = soc.or_else(|| before.iter().rev().find_map(|p| p.soc));
-                usable = usable.or_else(|| before.iter().rev().find_map(|p| p.extra.usable_soc));
-                to = from;
-                step *= 4;
-            }
-        }
+        // (whenever a sample of the read carries a %: the first that does is judged against the one stored before,
+        // whatever the samples before it in the read carry)
+        let (soc, usable) = if pts.iter().any(|p| p.soc.is_some() || p.extra.usable_soc.is_some()) {
+            Self::teslamate_newest_soc(db, car, lo)?
+        } else {
+            (None, None)
+        };
         timeline::sample::drop_carried_soc_after(&mut pts, soc, usable);
         Ok(pts)
+    }
+
+    /// The newest battery % and usable % the local TeslaMate's stream holds before `before_ms` (each looked for up to
+    /// [`TESLAMATE_LOOK_BACK_MS`] back, nearest first).
+    pub(crate) fn teslamate_newest_soc(
+        db: &db::Db,
+        car: CarId,
+        before_ms: u64,
+    ) -> db::Result<(Option<f64>, Option<f64>)> {
+        let (mut soc, mut usable) = (None, None);
+        let floor = before_ms.saturating_sub(TESLAMATE_LOOK_BACK_MS);
+        let mut to = before_ms;
+        let mut step = 3_600_000;
+        while to > floor && (soc.is_none() || usable.is_none()) {
+            let from = to.saturating_sub(step).max(floor);
+            let before = db.read_points::<Sample>(car, Stream::from(Input::TeslamateLocal), from, to)?;
+            soc = soc.or_else(|| before.iter().rev().find_map(|p| p.soc));
+            usable = usable.or_else(|| before.iter().rev().find_map(|p| p.extra.usable_soc));
+            to = from;
+            step *= 4;
+        }
+        Ok((soc, usable))
     }
 
     /// A drive's or a stretch's live samples, as the timeline was built from them (SMO's, the Tesla API's, TeslaFi's
@@ -755,4 +776,63 @@ pub(crate) struct LiveFused {
     pub samples: Vec<Sample>,
     /// `(t_ms, inputs)` of the seconds not SMO's alone, by time.
     pub marks: Vec<(u64, Inputs)>,
+}
+
+#[cfg(test)]
+mod teslamate_points_tests {
+    use super::*;
+
+    fn db() -> (db::Db, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        (db::Db::open(&data, std::sync::Arc::new(v), db::Options::default()).unwrap(), dir)
+    }
+
+    fn at(t_ms: u64, soc: Option<f64>, odo: f64) -> Sample {
+        Sample { t_ms, soc, odometer_km: Some(odo), ..Sample::default() }
+    }
+
+    /// A read whose first sample carries another value than the battery %: its first sample with a % is still judged
+    /// against the % stored before the read (before rules-8, a sample made for another value carried the last one).
+    #[test]
+    fn a_reads_first_sample_with_a_percent_is_judged_against_the_one_stored_before() {
+        let (db, _dir) = db();
+        let car = db
+            .create_car(Car {
+                id: 0,
+                name: "Made-up".into(),
+                vehicle_keys: Vec::new(),
+                preferred_key: None,
+                vin: None,
+                profile_setting: None,
+                time_zone: "UTC".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: 0,
+                inputs: Default::default(),
+            })
+            .unwrap()
+            .id;
+        let h = 3_600_000;
+        let day = 1_780_000_000_000;
+        let stored =
+            [at(day, Some(80.0), 100.0), at(day + 5 * h, None, 101.0), at(day + 5 * h + 1000, Some(80.0), 101.0)];
+        db.write_points(car, Stream::from(Input::TeslamateLocal), day, day + 6 * h, &stored).unwrap();
+        // a read from four hours on: its first sample has no %, its second carries the 80 % from hours before
+        let read = Engine::teslamate_points(&db, car, day + 4 * h, day + 6 * h).unwrap();
+        assert_eq!(read.iter().map(|p| p.soc).collect::<Vec<_>>(), [None, None], "the carried 80 % is no reading");
+        // a new figure is
+        db.write_points(
+            car,
+            Stream::from(Input::TeslamateLocal),
+            day + 6 * h,
+            day + 7 * h,
+            &[at(day + 6 * h, Some(81.0), 102.0)],
+        )
+        .unwrap();
+        let read = Engine::teslamate_points(&db, car, day + 4 * h, day + 7 * h).unwrap();
+        assert_eq!(read.iter().map(|p| p.soc).collect::<Vec<_>>(), [None, None, Some(81.0)]);
+    }
 }
