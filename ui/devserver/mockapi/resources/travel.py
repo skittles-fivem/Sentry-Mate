@@ -108,11 +108,14 @@ def list_visits(req):
 def summary(req):
     f = _filters(req)
     car_ids, vs = matching(req, f)
-    places, cities, regions, countries, days = set(), set(), set(), set(), set()
+    named, spots, cities, regions, countries, days = set(), set(), set(), set(), set(), set()
     unnamed = 0
     for v in vs:
         a = v["address"]
-        places.add(v["pid"] or _pos_key(v))
+        if v["pid"]:
+            named.add(v["pid"])
+        else:
+            spots.add(_pos_key(v))
         cities.add(v["city_key"])
         regions.add((a.get("country_code"), a.get("region")))
         countries.add(a.get("country_code"))
@@ -144,7 +147,8 @@ def summary(req):
     first = min(vs, key=lambda v: v["arrived_ms"], default=None)
     last = max(vs, key=lambda v: v["left_ms"] or req.now, default=None)
     return {
-        "cars": car_ids, "visits": len(vs), "places": len(places), "cities": len(cities), "regions": len(regions),
+        "cars": car_ids, "visits": len(vs), "places": len(named) + len(spots),
+        "named_places": len(named), "unnamed_spots": len(spots), "cities": len(cities), "regions": len(regions),
         "countries": len(countries), "days": len(days),
         "first_ms": first["arrived_ms"] if first else None,
         "last_ms": (last["left_ms"] or req.now) if last else None,
@@ -188,9 +192,9 @@ def grouped(req, level):
             if level == "places":
                 lab = pl["name"] if pl else a.get("short")
             elif level == "cities":
-                lab = a.get("locality") or a.get("short")
+                lab = a.get("locality")
             elif level == "regions":
-                lab = a.get("region") or a.get("short")
+                lab = a.get("region")
             else:
                 lab = a.get("country") or a.get("country_code")
             g = groups[k] = {"key": k, "label": lab, "_lat": 0.0, "_lon": 0.0, "visits": 0, "_places": set(),

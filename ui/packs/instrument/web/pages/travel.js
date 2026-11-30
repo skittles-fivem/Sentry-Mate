@@ -43,7 +43,7 @@ const CAP = 5000; // grouped rows loaded for the map, the rankings and the local
 const RANKS = [
   ['days', 'Days', 'Calendar days with at least one stop there (a day counts once per car)'],
   ['visits', 'Stops', 'Stops there: from arriving to leaving'],
-  ['places', 'Places', 'Different places there: saved places, or spots about 150 m apart'],
+  ['places', 'Spots', 'Different spots there: each saved place, and each stretch of about 150 m where no place is saved'],
   ['dwell_ms', 'Time', 'Time spent parked there, inside the period'],
 ];
 const iso = (ms) => (ms == null ? '' : new Date(ms).toISOString());
@@ -270,12 +270,12 @@ export async function mount(ctx) {
   const group = (title, items) => h('div', { class: 'tv-group' }, h('h3', { class: 'tv-group-title' }, title), h('div', { class: 'tv-fig-grid' }, items));
   const sumTz = multi ? ctx.tz : carTz(viewCars[0]);
   const summaryPanel = panel({ title: 'Summary', icon: 'stats', cls: 'tv-summary',
-    side: csvOf('travel-summary', [s], [column('Stops', 'visits'), column('Places', 'places'), column('Cities', 'cities'), column('Regions', 'regions'), column('Countries', 'countries'),
-      column('Days out', 'days'), timeColumn('First visit', 'first_ms', sumTz), timeColumn('Last visit', 'last_ms', sumTz), column('Unnamed stops', 'unnamed_stops'),
+    side: csvOf('travel-summary', [s], [column('Stops', 'visits'), column('Places and spots', 'places'), column('Saved places', 'named_places'), column('Unnamed spots', 'unnamed_spots'), column('Cities', 'cities'), column('Regions', 'regions'), column('Countries', 'countries'),
+      column('Days out', 'days'), timeColumn('First visit', 'first_ms', sumTz), timeColumn('Last visit', 'last_ms', sumTz), column('Stops at no saved place', 'unnamed_stops'),
       column('Distance', 'distance_km', 'distance'), column('Energy added', 'energy_added_kwh', 'energy'), column('Energy drawn', 'energy_grid_kwh', 'energy'),
       column('Charging efficiency (%)', (r) => r.efficiency?.value), column('Cost', (r) => (r.cost_by_currency || []).map((x) => `${x.amount} ${x.currency}`).join('; '))]) },
   group('Where', [
-    metric('Places', s.places, 'count', { explain: 'Saved places, plus spots about 150 m apart: one spot never counts twice', cover: 'locations.stat.addresses' }),
+    metric('Places and spots', s.places, 'count', { explain: s.named_places != null ? `${plural(s.named_places, 'saved place')} and ${plural(s.unnamed_spots, 'unnamed spot')} (stops about 150 m apart count as one spot)` : 'Saved places, plus spots about 150 m apart: one spot never counts twice', cover: 'locations.stat.addresses' }),
     metric('Cities', s.cities, 'count', { explain: 'Towns by name, region and country, so two towns of one name stay apart', cover: ['locations.stat.cities', 'visited.stat.cities'] }),
     metric('Regions', s.regions, 'count', { explain: 'States, provinces or regions', cover: 'locations.stat.states' }),
     metric('Countries', s.countries, 'count', { explain: 'From the offline address of each stop', cover: ['locations.stat.countries', 'visited.stat.countries'] }),
@@ -284,7 +284,7 @@ export async function mount(ctx) {
     metric('Days out', s.days, 'count', { explain: 'Calendar days with a stop, in each car’s own time zone; a day counts once per car', cover: 'visited.stat.days' }),
     metric('First visit', s.first_ms != null ? date(s.first_ms, sumTz, { year: true }) : null, null, { explain: s.first_ms != null ? `arrived ${time(s.first_ms, sumTz)}` : null, why: 'no stop in this period', cover: 'visited.stat.first_visit' }),
     metric('Last visit', s.last_ms != null ? date(s.last_ms, sumTz, { year: true }) : null, null, { explain: s.last_ms != null ? `left ${time(s.last_ms, sumTz)}, or still there` : null, why: 'no stop in this period', cover: 'visited.stat.last_visit' }),
-    metric('Unnamed stops', s.unnamed_stops, 'count', { explain: s.unnamed_stops ? 'At no saved place: save one from “Places visited”' : 'Every stop was at a saved place' }),
+    metric('Stops at no saved place', s.unnamed_stops, 'count', { explain: s.unnamed_stops ? `${plural(s.unnamed_stops, 'stop')} counted one by one, however often at the same spot${s.unnamed_spots != null ? ` (${plural(s.unnamed_spots, 'distinct spot')})` : ''}; save one from “Places visited”` : 'Every stop was at a saved place' }),
   ]),
   group('Driving and charging', [
     metric('Distance', s.distance_km, 'distance', { explain: 'Drives that started in the period', cover: 'visited.stat.distance' }),
@@ -374,7 +374,7 @@ export async function mount(ctx) {
     const max = Math.max(1, ...top.map((r) => r[rankBy] || 0));
     return h('div', { class: 'tv-rank', dataset: { tone }, cover: cv },
       h('div', { class: 'tv-rank-head' }, h('h3', { class: 'tv-group-title' }, title),
-        csvOf(csvName, () => [...rows].sort((a, b) => b[rankBy] - a[rankBy]), [column('Name', 'label'), column('Region', 'region'), column('Country', 'country'), column('Stops', 'visits'), column('Places', 'places'), column('Days', 'days'), column('Time spent (h)', (r) => Math.round(r.dwell_ms / 36e3) / 100)])),
+        csvOf(csvName, () => [...rows].sort((a, b) => b[rankBy] - a[rankBy]), [column('Name', 'label'), column('Region', 'region'), column('Country', 'country'), column('Stops', 'visits'), column('Spots', 'places'), column('Days', 'days'), column('Time spent (h)', (r) => Math.round(r.dwell_ms / 36e3) / 100)])),
       top.length ? h('ol', { class: 'tv-bars' }, top.map((r, i) => {
         const share = (r[rankBy] || 0) / max;
         return h('li', { dataset: { tier: share >= 2 / 3 ? '1' : share >= 1 / 3 ? '2' : '3' } },
@@ -416,7 +416,7 @@ export async function mount(ctx) {
       { key: 'region', label: 'Region', sort: true, cover: 'visited.cities.region', render: (r) => r.region || DASH },
       { key: 'country', label: 'Country', sort: true, cover: 'visited.cities.country', render: (r) => r.country || r.country_code || DASH },
       { key: 'visits', label: 'Stops', num: true, sort: true, render: (r) => formatNumber(r.visits) },
-      { key: 'places', label: 'Places', num: true, sort: true, render: (r) => formatNumber(r.places) },
+      { key: 'places', label: 'Spots', num: true, sort: true, render: (r) => formatNumber(r.places) },
       { key: 'days', label: 'Days', num: true, sort: true, cover: 'visited.cities.days', render: (r) => formatNumber(r.days) },
       dwellCol(null),
       ...datesCols(rowTz).map((c, i) => ({ ...c, cover: i ? 'visited.cities.last_visit' : 'visited.cities.first_visit' })),
@@ -543,7 +543,7 @@ export async function mount(ctx) {
       h('dl', { class: 'tv-hover-kv' },
         h('dt', null, 'Days'), h('dd', null, formatNumber(r.days)),
         h('dt', null, 'Stops'), h('dd', null, formatNumber(r.visits)),
-        markMode === 'cities' ? [h('dt', null, 'Places'), h('dd', null, formatNumber(r.places))] : null,
+        markMode === 'cities' ? [h('dt', null, 'Spots'), h('dd', null, formatNumber(r.places))] : null,
         h('dt', null, 'Time spent'), h('dd', null, dur(r.dwell_ms)),
         h('dt', null, 'First visit'), h('dd', null, date(r.first_ms, t, { year: true })),
         h('dt', null, 'Last visit'), h('dd', null, date(r.last_ms, t, { year: true })),

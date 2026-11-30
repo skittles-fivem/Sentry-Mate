@@ -605,6 +605,7 @@ impl Engine {
         let Some(generation) = records::redo(db, car, Redo::Positions)? else { return Ok(()) };
         let Some(c) = db.car(car)? else { return Ok(()) };
         let mut wanted = Vec::new();
+        let mut unreadable = Vec::new();
         let mut bytes = 0;
         for d in records::meta(db, car)?.days {
             let rec = records::day(db, car, d)?;
@@ -615,11 +616,18 @@ impl Engine {
                 }
                 let uses = match e.internal_gps {
                     Some(u) => u,
-                    None => {
-                        let u = self.log_uses_internal_gps(&c, name)?;
-                        learned.push((name.clone(), u));
-                        u
-                    }
+                    None => match self.log_uses_internal_gps(&c, name)? {
+                        Some(u) => {
+                            learned.push((name.clone(), u));
+                            u
+                        }
+                        // a log that cannot be read now is not noted as one without the Screenmate's GPS: its
+                        // positions stay as they were decoded, and the job says so (the next change looks again)
+                        None => {
+                            unreadable.push(name.clone());
+                            false
+                        }
+                    },
                 };
                 if uses {
                     wanted.push((e.key.clone(), name.clone()));
@@ -635,6 +643,22 @@ impl Engine {
                     }
                 }
                 records::put_day(db, car, d, &rec)?;
+            }
+        }
+        if !unreadable.is_empty() {
+            tracing::warn!(
+                car,
+                logs = unreadable.len(),
+                first = %unreadable[0],
+                "GPS layout change: stored logs that cannot be read keep the positions they were decoded with"
+            );
+            if let Some(j) = job {
+                let why = crate::Error::Store(
+                    "the stored log cannot be read, so its positions are not decoded again with the new layout".into(),
+                );
+                for name in &unreadable {
+                    j.log_failed(name, &why);
+                }
             }
         }
         if let Some(j) = job {
@@ -697,15 +721,17 @@ impl Engine {
         self.clear_redo_if(car, Redo::Positions, generation)
     }
 
-    /// Whether a stored log's positions come from the Screenmate's own GPS frames (read, nothing written).
-    fn log_uses_internal_gps(&self, c: &model::Car, name: &str) -> Result<bool> {
+    /// Whether a stored log's positions come from the Screenmate's own GPS frames (read, nothing written); `None`
+    /// when it cannot be told (the log's bytes are not stored, or do not read): never noted as `false`, which would
+    /// leave its positions as they were decoded through every later layout change.
+    fn log_uses_internal_gps(&self, c: &model::Car, name: &str) -> Result<Option<bool>> {
         let rt = self.handle()?;
         let read = |n: &str| rt.block_on(self.inner.store.read(n)).map_err(|e| crate::Error::Store(e.to_string()));
-        let Some(bytes) = read(name)? else { return Ok(false) };
+        let Some(bytes) = read(name)? else { return Ok(None) };
         let side: serde_json::Value =
             read(&format!("{name}.json"))?.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let profile = dbc::Profile::from_name(c.profile().dbc_name());
-        Ok(timeline::read_log(&bytes, &side, profile, self.inner.opts.sample).is_ok_and(|r| r.internal_gps))
+        Ok(timeline::read_log(&bytes, &side, profile, self.inner.opts.sample).ok().map(|r| r.internal_gps))
     }
 
     /// The narrow rebuild of a source order's change, when one is noted on the car: every window of its history
