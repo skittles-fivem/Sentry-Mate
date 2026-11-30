@@ -445,8 +445,9 @@ pub(crate) fn kind_of(ch: &Charge, places: &crate::placing::Places) -> KindOf {
     }
 }
 
-/// What a charge whose % did not move (by less than 1) may add (kWh): heating, a % shown rounded...
-const KWH_FLAT_SOC: f64 = 2.0;
+/// What a charge whose % did not move (by less than 1) may add (kWh): heating, a % shown rounded, a short top-up
+/// whose samples hold one % throughout...
+const KWH_FLAT_SOC: f64 = 5.0;
 /// ... and per % it did move (the most a % can take, with room for the largest packs and their losses).
 const KWH_PER_PCT_MAX: f64 = 1.5;
 /// Over this average power (kW) the energy cannot have come in the charge's time: no car charges faster.

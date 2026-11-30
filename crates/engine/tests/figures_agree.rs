@@ -362,7 +362,8 @@ fn trip_does_not_count_a_charge_of_unknown_kind_as_ac() {
         id: timeline::charge_id(k.car, start),
         car: k.car,
         start_ms: start,
-        end_ms: start + 60 * MIN,
+        // (22 kW for half an hour: no kind can be told from it, AC or DC)
+        end_ms: start + 30 * MIN,
         position: Some(Position { t_ms: start, lat: HOME.0, lon: HOME.1, ..Position::default() }),
         place: None,
         address: None,
