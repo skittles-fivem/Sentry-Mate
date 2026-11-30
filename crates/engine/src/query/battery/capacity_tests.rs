@@ -88,7 +88,16 @@ struct Kit {
     _dir: tempfile::TempDir,
 }
 
+/// A 2022 Model Y prefix whose position 8 no pack row of the build table has: the build names no pack when new.
+const NO_PACK_ROW: &str = "7SAYGDEZ0NF";
+/// A 2022 Model Y Long Range / Performance (Fremont) prefix: the build table's pack when new.
+const LONG_RANGE: &str = "7SAYGDEF0NF";
+
 fn kit() -> Kit {
+    kit_vin(NO_PACK_ROW)
+}
+
+fn kit_vin(vin_prefix: &str) -> Kit {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
@@ -102,7 +111,7 @@ fn kit() -> Kit {
             vehicle_keys: Vec::new(),
             preferred_key: None,
             vin: Some(VinInfo {
-                vin_prefix: "7SAYGDEF0NF".into(),
+                vin_prefix: vin_prefix.into(),
                 model: Some('Y'),
                 year: Some(2022),
                 plant: Some('F'),
@@ -274,4 +283,22 @@ fn the_bms_the_value_when_new_and_every_charges_reading_agree() {
         let then = NEW - 1.4 * i as f64 / 35.0;
         assert!(near(rd.usable_kwh.unwrap(), then, 2.0), "{rd:?}: {then}");
     }
+}
+
+/// The pack when new of the car's build goes ahead of the earliest imported charges: a history that begins years into
+/// the car's life (as an imported one often does) would take an aged pack for a new one, and health would read high.
+#[test]
+fn the_builds_pack_when_new_goes_ahead_of_the_earliest_imported_charges() {
+    let k = kit_vin(LONG_RANGE);
+    let build = crate::query::fleet::vehicle_defaults(&k.engine, k.car).unwrap().usable_new_kwh().unwrap();
+    let cap = battery(&k.engine, k.car).unwrap().body.capacity;
+    assert_eq!(cap["new_source"], json!("vehicle_info"), "{cap}");
+    assert_eq!(cap["new_kwh"].as_f64(), Some(build), "{cap}");
+    // health: usable now over usable when new, the same basis
+    let health = cap["health_pct"].as_f64().unwrap();
+    assert!((health - (FULL - BUF) / build * 100.0).abs() < 0.2, "{cap}");
+    // the earliest imported charges said far more (66 kWh): a car whose build names no pack still takes them
+    let k = kit_vin(NO_PACK_ROW);
+    let cap = battery(&k.engine, k.car).unwrap().body.capacity;
+    assert_eq!(cap["new_source"], json!("imported_charges"), "{cap}");
 }

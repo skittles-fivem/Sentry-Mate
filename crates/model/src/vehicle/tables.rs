@@ -162,6 +162,10 @@ pub struct PackRow {
     pub usable: Option<KwhRange>,
     pub pack_codes: Vec<u32>,
     pub soft_limited: bool,
+    /// Whether the kWh are a maker's or a regulator's figure (China's MIIT filings, as the press reports them).
+    /// Tesla publishes none for its Fremont, Austin or Berlin cars: those rows are estimates (owners' BMS readings
+    /// of a new pack, teardowns), and say so.
+    pub official: bool,
     pub src: Src,
 }
 
@@ -530,6 +534,7 @@ pub fn load() -> R<Tables> {
             usable: r.kwh("usable_kwh_min", "usable_kwh_max")?,
             pack_codes: r.nums("pack_code")?,
             soft_limited: r.boolean("soft_limited")?,
+            official: r.boolean("official")?,
             src: r.src()?,
         })
     })?;
