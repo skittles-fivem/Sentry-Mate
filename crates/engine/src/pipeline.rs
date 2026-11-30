@@ -1081,6 +1081,8 @@ impl Engine {
                 Input::TeslaApi | Input::TeslafiApi | Input::TeslamateLocal => {
                     db.read_points::<Sample>(car, Stream::from(input), lo, hi)?
                 }
+                // in no car's order
+                Input::WallConnector => Vec::new(),
             };
             by.push((points, input));
         }

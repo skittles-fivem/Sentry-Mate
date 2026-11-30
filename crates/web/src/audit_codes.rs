@@ -176,6 +176,12 @@ pub const CODES: &[Code] = &[
     c("ui-pack-installed", SET, Some("ui-pack"), "Added a design"),
     c("ui-pack-removed", SET, Some("ui-pack"), "Removed a design"),
     c("update-version", CARS, Some("update"), "Named the version of a software update"),
+    c("wall-connector-added", INT, Some("wall-connector"), "Added a Wall Connector"),
+    c("wall-connector-changed", INT, Some("wall-connector"), "Changed a Wall Connector"),
+    c("wall-connector-paused", INT, Some("wall-connector"), "Paused a Wall Connector"),
+    c("wall-connector-removed", INT, Some("wall-connector"), "Removed a Wall Connector"),
+    c("wall-connector-resumed", INT, Some("wall-connector"), "Resumed a Wall Connector"),
+    c("wall-connector-tested", INT, None, "Tested a Wall Connector"),
 ];
 
 /// The table's entry for a code.
