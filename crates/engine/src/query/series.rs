@@ -587,11 +587,12 @@ fn day_chunk(
         if source.is_none() && s.is_imported() {
             continue;
         }
-        let mut pts = e.db().read_points::<Sample>(car, s, x, y)?;
-        if s == model::Stream::from(model::Input::TeslamateLocal) {
-            // (older samples carried its last battery % with a new time: rules-8)
-            timeline::sample::drop_carried_soc(&mut pts);
-        }
+        // (the local TeslaMate's older samples carried its last battery % with a new time: rules-8)
+        let mut pts = if s == model::Stream::from(model::Input::TeslamateLocal) {
+            crate::Engine::teslamate_points(e.db(), car, x, y)?
+        } else {
+            e.db().read_points::<Sample>(car, s, x, y)?
+        };
         if let Some(site) = s.origin().site() {
             pts.retain(|p| ctx.sites.shows(site, p.t_ms));
         }
