@@ -287,6 +287,14 @@ pub struct Car {
     /// Which half of the position changed since the last whole one (latitude, longitude), and since when.
     half: (bool, bool),
     half_since_ms: u64,
+    /// TeslaMate sent a new battery % (`battery_level`, `usable_battery_level`) since the last sample. The battery %
+    /// is in a sample only then: TeslaMate sends a value only when it changes, so the one it sent last can be hours
+    /// old (the car asleep, or its figure not read again), and a sample made for another value must not give it a
+    /// new time (it would be shown over the car's newer figure).
+    soc_new: bool,
+    usable_new: bool,
+    /// The message being taken is the broker's kept copy ([`Car::apply_as`]).
+    replaying: bool,
 }
 
 fn put<T: PartialEq>(slot: &mut Option<T>, v: Option<T>) -> bool {
@@ -329,6 +337,13 @@ impl Car {
                     _ => num(p),
                 };
                 let changed = put(n, v);
+                if changed && !self.replaying {
+                    match f {
+                        SampleField::Soc => self.soc_new = true,
+                        SampleField::UsableSoc => self.usable_new = true,
+                        _ => {}
+                    }
+                }
                 if changed && matches!(f, SampleField::Lat | SampleField::Lon) {
                     self.half_changed(f == SampleField::Lat, now_ms);
                 }
@@ -417,6 +432,20 @@ impl Car {
 
     /// Takes one message (`name`: the topic's last level). `now_ms`: when it came.
     pub fn apply(&mut self, name: &str, payload: &str, now_ms: u64) -> Applied {
+        self.apply_as(name, payload, false, now_ms)
+    }
+
+    /// [`Car::apply`] of a message that is new (`retained` false) or the broker's kept copy of the topic's last value
+    /// (`retained`, sent at a subscription: of unknown age). A kept battery % is noted, never put in a sample with
+    /// this time: the car's own figure since may be another.
+    pub fn apply_as(&mut self, name: &str, payload: &str, retained: bool, now_ms: u64) -> Applied {
+        self.replaying = retained;
+        let a = self.apply_one(name, payload, now_ms);
+        self.replaying = false;
+        a
+    }
+
+    fn apply_one(&mut self, name: &str, payload: &str, now_ms: u64) -> Applied {
         self.last_message_ms = Some(now_ms);
         // TeslaMate publishes `nil` (Elixir's null) for a value it does not have, as for the route when none is set:
         // no value, as an empty payload, on every topic
@@ -460,6 +489,7 @@ impl Car {
         self.last_emit_ms = now_ms;
         let mut s = self.values.clone();
         s.t_ms = now_ms / 1000 * 1000;
+
         if s.charging == Some(false) {
             s.charge_power_kw = None;
             s.charger_voltage_v = None;
@@ -473,6 +503,13 @@ impl Car {
             || s.range_km.is_some()
             || s.speed_kmh.is_some()
             || s.battery_power_kw.is_some();
+        // the battery % only when TeslaMate sent it since the last sample: never its last figure again with a new time
+        if !std::mem::take(&mut self.soc_new) {
+            s.soc = None;
+        }
+        if !std::mem::take(&mut self.usable_new) {
+            s.extra.usable_soc = None;
+        }
         any.then_some(s)
     }
 
@@ -511,6 +548,47 @@ mod tests {
         assert_eq!(target("doors_open"), Target::LeftOut);
         assert_eq!(target("windows_open"), Target::Meta(MetaField::WindowsOpen));
         assert_eq!(target("locked"), Target::Meta(MetaField::Locked));
+    }
+
+    #[test]
+    fn an_old_battery_level_is_never_given_a_new_time() {
+        // TeslaMate sent 80 % hours ago and nothing of the battery since (it sends a value only when it changes);
+        // the car's own figure is 99 % now. A sample made for another value carries no battery %.
+        let mut c = Car::default();
+        c.apply("battery_level", "80", 1_000);
+        c.apply("usable_battery_level", "79", 1_000);
+        c.apply("odometer", "12345.6", 1_000);
+        let s = c.take(1_500, 1_000).unwrap();
+        assert_eq!((s.soc, s.extra.usable_soc, s.t_ms), (Some(80.0), Some(79.0), 1_000));
+        let later = 5 * 3_600_000;
+        c.apply("state", "online", later);
+        c.apply("odometer", "12346.0", later);
+        let s = c.take(later + 500, 1_000).unwrap();
+        assert_eq!(s.odometer_km, Some(12346.0));
+        assert_eq!((s.soc, s.extra.usable_soc), (None, None), "80 % stamped five hours late");
+        // the same figure again is nothing new either; a new one is
+        assert_eq!(c.apply("battery_level", "80", later + 2_000), Applied::Nothing);
+        c.apply("speed", "10", later + 2_000);
+        assert_eq!(c.take(later + 2_500, 1_000).unwrap().soc, None);
+        c.apply("battery_level", "81", later + 4_000);
+        let s = c.take(later + 4_500, 1_000).unwrap();
+        assert_eq!((s.soc, s.t_ms), (Some(81.0), later + 4_000));
+    }
+
+    #[test]
+    fn the_brokers_kept_battery_level_at_a_subscription_is_not_a_new_reading() {
+        // at a (re)connection the broker sends each topic's last value again, retained: 80 % from long ago
+        let mut c = Car::default();
+        let now = 10 * 3_600_000;
+        c.apply_as("battery_level", "80", true, now);
+        c.apply_as("odometer", "12345.6", true, now);
+        c.apply_as("state", "asleep", true, now);
+        let s = c.take(now + 500, 1_000).unwrap();
+        assert_eq!(s.odometer_km, Some(12345.6));
+        assert_eq!(s.soc, None, "a kept 80 % with the time of the connection");
+        // TeslaMate's next figure, sent now, is
+        c.apply_as("battery_level", "99", false, now + 60_000);
+        assert_eq!(c.take(now + 60_500, 1_000).unwrap().soc, Some(99.0));
     }
 
     #[test]
@@ -648,7 +726,9 @@ mod tests {
         assert_eq!(o.off_can.route_destination, None, "no route, not a route to \"nil\"");
         assert_eq!((o.off_can.route_km, o.off_can.version.as_deref(), o.locked), (None, None, None));
         let s = c.take(2_000, 1_000).unwrap();
-        assert_eq!((s.soc, s.speed_kmh, s.gear), (Some(70.0), None, None), "the values it still has stay");
+        assert_eq!((s.speed_kmh, s.gear), (None, None));
+        // (the battery % it still has is not sent again with this time: it came at 1)
+        assert_eq!(s.soc, None);
         // a name, a state and a place are never \"nil\" either
         assert_eq!(c.apply("display_name", "nil", 3_000), Applied::Nothing);
         assert_eq!(c.apply("state", "nil", 3_000), Applied::Nothing);
