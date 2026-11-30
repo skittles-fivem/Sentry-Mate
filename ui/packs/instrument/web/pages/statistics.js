@@ -11,7 +11,7 @@
 // ("rows" events) loads everything again.
 
 import * as state from '../shared/state.js';
-import { h, replace, setVars, cssVar } from '../shared/dom.js';
+import { h, replace, setVars, cssVar, cover } from '../shared/dom.js';
 import { downloadCsv, csvFilename, column } from '../shared/csv.js';
 import { format, formatMoney, convert, unitLabel, getUnits } from '../shared/units.js';
 import { formatDate, formatDateRange, formatDuration, dateFormat, startOf, addPeriod, DAY } from '../shared/time.js';
@@ -22,7 +22,6 @@ import { pageHead, panel, metric, csvButton } from '../core/page.js';
 import { dataTable } from '../core/table.js';
 import { emptyState, errorState, skel } from '../core/states.js';
 import { loadUPlot, mountPlot, valueAxis, colors, hexA, chartFont } from '../core/chart.js';
-import { openPeriodPicker } from '../core/period.js';
 import { placePopover } from '../core/popover.js';
 import { rpx } from '../core/display.js';
 
@@ -189,27 +188,27 @@ export async function mount(ctx) {
   const head = pageHead({
     eyebrow: scopeName, title: 'Statistics',
     sub: [period.label, subGroup, multi ? 'each car in its own time zone' : `days in ${tz.replace(/_/g, ' ')}`],
+    actions: [carPicker()],
   });
+  // the period is the top bar's picker (the frame's); the page head says which one it is
+  cover(head, ['statistics.filter.period', 'mi.filter.time_range']);
   const groupSeg = h('span', { class: 'seg', role: 'group', 'aria-label': 'One row per', cover: 'statistics.control.time_range' },
     GROUPS.map(([g, label, help]) => h('button', {
       class: 'seg-btn', type: 'button', 'aria-pressed': String(group === g), title: help, dataset: { group: g },
-      onclick: () => { if (group === g) return; group = g; for (const b of groupSeg.children) b.setAttribute('aria-pressed', String(b.dataset.group === g)); ctx.setQuery({ group: g }); load(); },
+      onclick: async () => {
+        if (group === g) return;
+        group = g; for (const b of groupSeg.children) b.setAttribute('aria-pressed', String(b.dataset.group === g)); ctx.setQuery({ group: g });
+        await load();
+        // the table is drawn again with its new rows: the focus stays on the button pressed
+        if (ctx.alive() && !groupSeg.contains(document.activeElement)) groupSeg.querySelector(`[data-group="${g}"]`)?.focus();
+      },
     }, label)));
-  const periodBtn = h('button', { class: 'btn', type: 'button', onclick: (e) => openPeriodPicker(e.currentTarget), cover: ['statistics.filter.period', 'mi.filter.time_range'],
-    title: 'The period of the whole page (the same picker as in the top bar). Drives and charges belong to it by their start.' },
-  icon('calendar', 'ico--sm'), period.label, icon('chev-d', 'ico--sm'));
-  const filters = h('section', { class: 'panel panel-pad st-filters', 'aria-label': 'What the page covers' },
-    h('div', { class: 'filter-bar' },
-      periodBtn, carPicker(),
-      h('span', { class: 'st-filter' }, h('span', { class: 'faint' }, 'One row per'), groupSeg)),
-    h('p', { class: 'note st-precision', cover: 'statistics.filter.high_precision' }, icon('info', 'ico--sm'),
-      'There is no precision switch: net and gross consumption come from the pack’s own energy counters, so they are exact for a day as much as for a year. Rows at the edges of the period can be part periods; they say so.'));
 
   const totalsSlot = h('div');
   const tableSlot = h('div');
   const mileSlot = h('div');
   const milestonesSlot = h('div');
-  root.append(head, filters, totalsSlot, tableSlot, mileSlot, milestonesSlot);
+  root.append(head, totalsSlot, tableSlot, mileSlot, milestonesSlot);
 
   /* ---------- the period table */
   const pctText = (v, d = 1) => format(v, 'percent', { digits: d });
@@ -444,9 +443,10 @@ export async function mount(ctx) {
   function paintTable(rows) {
     const sorted = [...rows].sort((a, b) => b.period_start_ms - a.period_start_ms || carName(a.car).localeCompare(carName(b.car)));
     table = dataTable(ctx, {
-      title: `Per ${GROUP_NAME[group]}`, icon: 'calendar', rows: sorted, columns: shownColumns, sort: { key: 'period', dir: 'desc' }, cls: 'st-table', cover: 'statistics.table',
+      title: `Per ${GROUP_NAME[group]}`, icon: 'calendar', side: h('span', { class: 'st-filter' }, h('span', { class: 'faint' }, 'One row per'), groupSeg), rows: sorted, columns: shownColumns, sort: { key: 'period', dir: 'desc' }, cls: 'st-table', cover: 'statistics.table',
       csv: { filename: csvFilename(scopeName, 'statistics', group), columns: csvColumns },
-      note: `One row per ${GROUP_NAME[group]}${multi ? ' and car' : ''}, newest first; drives and charges count by their start, so a ${GROUP_NAME[group]} adds up to Drives and Charges for the same dates. Open a period as a trip, or its drives, charges and charging habits. Efficiency is the rated consumption over the measured one (above 100 % beats the rating). The CSV adds the parts this table folds into second lines.`,
+      note: `One row per ${GROUP_NAME[group]}${multi ? ' and car' : ''}, newest first; drives and charges count by their start, so a ${GROUP_NAME[group]} adds up to Drives and Charges for the same dates. Open a period as a trip, or its drives, charges and charging habits. Efficiency is the rated consumption over the measured one (above 100 % beats the rating). The CSV adds the parts this table folds into second lines. There is no precision switch: net and gross consumption come from the pack’s own energy counters, so they are exact for a day as much as for a year. Rows at the edges of the period can be part periods; they say so.`,
+      noteCover: 'statistics.filter.high_precision',
       empty: () => emptyState({ icon: 'stats', title: 'Nothing in this period', text: !viewCars.length ? 'There is no car on this server yet. A car appears when its CAN Bridge first uploads.' : `${scopeName} has no recorded data in ${period.label.toLowerCase()}. Pick a longer period, or another car.` }),
     });
     replace(tableSlot, table.el);
