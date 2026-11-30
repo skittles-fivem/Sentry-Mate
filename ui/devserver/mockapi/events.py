@@ -346,8 +346,8 @@ class EventHub:
         now = time.monotonic()
         for topic, name, car, admins_only, data, gap in out:
             if self.throttle.offer(topic, data, gap, now):
-                # `feed` only for admins who see every car (a ring is about any car)
-                self.publish(name, data, car=car, admins_only=admins_only, every_car=name == "feed")
+                # `feed` and `connections` only for admins who see every car (a ring is about any car)
+                self.publish(name, data, car=car, admins_only=admins_only, every_car=name in ("feed", "connections"))
 
     def tick(self):
         app = self.app
