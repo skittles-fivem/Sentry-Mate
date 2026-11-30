@@ -588,6 +588,10 @@ fn day_chunk(
             continue;
         }
         let mut pts = e.db().read_points::<Sample>(car, s, x, y)?;
+        if s == model::Stream::from(model::Input::TeslamateLocal) {
+            // (older samples carried its last battery % with a new time: rules-8)
+            timeline::sample::drop_carried_soc(&mut pts);
+        }
         if let Some(site) = s.origin().site() {
             pts.retain(|p| ctx.sites.shows(site, p.t_ms));
         }
