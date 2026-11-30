@@ -535,20 +535,32 @@ pub fn network_rows(app: &AppState) -> Vec<Value> {
         .collect()
 }
 
+/// The server's upkeep: the car each ended Wall Connector session was found to charge is kept on it
+/// ([`super::wall_connector_report::remember`]).
+pub fn remember_cars(app: &AppState) {
+    remember_cars_at(app, wallconnector::now_ms());
+}
+
+/// [`remember_cars`] as at `now_ms` (tests).
+pub fn remember_cars_at(app: &AppState, now_ms: u64) {
+    let (Ok(s), Ok(e)) = (svc(app), app.service::<Engine>()) else { return };
+    super::wall_connector_report::remember(&e, &s, now_ms);
+}
+
 /// What the Wall Connector charging `car` shows now, for its `/now` (`null` when none does). It fails closed, so
 /// one car's account never sees another car's charge:
-/// - only while the car itself says it is plugged in or charging AC, at the connector's place (a connector without
-///   a place feeds no car's Now), and never while the contactor is closed but this car is not charging;
-/// - when the connector may charge another car (it names one, or names none), only when the open session is this
-///   car's by its charges or an admin's word ([`super::wall_connector_report::attributed`]), whatever the other
-///   cars say about themselves.
+/// - only while the car itself says it is plugged in or charging AC, at the connector's place, and never while the
+///   contactor is closed but this car is not charging;
+/// - when the connector may charge another car (it names one, or names none) or has no place (it could be
+///   anywhere), only when the open session is found to be this car's (its charges and live values, or an admin's
+///   word: [`super::wall_connector_report::attributed`]), whatever the other cars say about themselves.
 pub fn live_of_car(app: &AppState, e: &Engine, car: CarId, view: &engine::query::now::NowView) -> Value {
     let Ok(s) = svc(app) else { return Value::Null };
     let place = view.location.as_ref().and_then(|l| l.place.as_ref()).and_then(|p| crate::ids::parse_place(&p.id));
     let ac = view.charge.kind.as_ref().is_none_or(|k| k.value != "dc");
     let plugged = view.charge.plugged.as_ref().is_some_and(|p| p.value);
     let charging = view.state == "charging";
-    if !(plugged || charging) || !ac || place.is_none() {
+    if !(plugged || charging) || !ac {
         return Value::Null;
     }
     let Some(live) = s.live_for(car, place) else { return Value::Null };
@@ -557,7 +569,7 @@ pub fn live_of_car(app: &AppState, e: &Engine, car: CarId, view: &engine::query:
         return Value::Null;
     }
     let Ok((c, _)) = s.get(&live.connector) else { return Value::Null };
-    let shared = c.cars.is_empty() || c.cars.iter().any(|o| *o != car);
+    let shared = c.place.is_none() || c.cars.is_empty() || c.cars.iter().any(|o| *o != car);
     if shared {
         let Some(start) = live.session_start_ms else { return Value::Null };
         let rows = super::wall_connector_report::attributed(e, &s, Some(&c.id), start, wallconnector::now_ms() + 1);
@@ -571,10 +583,10 @@ pub fn live_of_car(app: &AppState, e: &Engine, car: CarId, view: &engine::query:
 /// A charge's energy from the wall, for its detail: `{ connector, name, energy_kwh, efficiency, losses_kwh, cost,
 /// currency, ... source }`, or `null` when no connector session is this charge's. The sessions are those
 /// [`super::wall_connector_report::attributed`] gives this charge (the report's own): never a DC charge's, never
-/// one at no place or another place than the connector's, never a session said or found to be another car's.
+/// one at another place than the connector's, never a session said or found to be another car's.
 pub fn wall_of_charge(app: &AppState, e: &Engine, ch: &model::Charge) -> Value {
     let Ok(s) = svc(app) else { return Value::Null };
-    if ch.kind == Some(model::ChargeKind::Dc) || ch.place.is_none() {
+    if ch.kind == Some(model::ChargeKind::Dc) {
         return Value::Null;
     }
     let rows = super::wall_connector_report::attributed(e, &s, None, ch.start_ms, ch.end_ms);
