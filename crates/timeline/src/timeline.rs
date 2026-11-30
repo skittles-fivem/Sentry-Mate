@@ -36,7 +36,9 @@ use serde::{Deserialize, Serialize};
 /// across a quiet gap, never across a pause or a hole.
 /// 7: a CAN ideal range that cannot go with the rated range beside it is left out ([`crate::sample::ideal_range`]),
 /// and so is a 0 %, range or energy beside a figure that says otherwise ([`crate::sample::drop_false_zeros`]).
-pub const RULES_VERSION: u32 = 7;
+/// 8: the local TeslaMate's battery % the same as the one it sent before is no new reading
+/// ([`crate::sample::drop_carried_soc`]: older samples carried it with a new time).
+pub const RULES_VERSION: u32 = 8;
 
 /// A drive's id: the car in the high 32 bits, its start (s since 1970) in the low ones. The same drive rebuilt keeps
 /// its id, and no two cars share one. (As a JSON number it is exact while car ids stay under 2^21; past that the API

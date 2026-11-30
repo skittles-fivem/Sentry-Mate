@@ -1021,7 +1021,7 @@ impl<S: Sink> mqtt::Handler for Live<S> {
         self.tell_trouble();
     }
 
-    fn message(&mut self, topic: &str, payload: &[u8], now_ms: u64) {
+    fn message(&mut self, topic: &str, payload: &[u8], retained: bool, now_ms: u64) {
         let Some((id, name)) = map::split_topic(&self.config.mqtt.prefix, topic) else { return };
         {
             // the connection's ring of what came in: the topic and its value (where the car is, marked private)
@@ -1068,7 +1068,7 @@ impl<S: Sink> mqtt::Handler for Live<S> {
         }
         let payload = String::from_utf8_lossy(payload);
         let car = self.cars.entry(id.to_string()).or_default();
-        if let map::Applied::Name(n) = car.apply(name, &payload, now_ms)
+        if let map::Applied::Name(n) = car.apply_as(name, &payload, retained, now_ms)
             && self.config.car(id).is_some_and(|c| c.display_name.as_deref() != Some(n.as_str()))
         {
             let id = id.to_string();
