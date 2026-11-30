@@ -1,0 +1,132 @@
+// Settings: Integrations, the Tesla, TeslaFi and local TeslaMate sections for an admin of some cars, in Chromium on the
+// dev API server (Instrument; the others are archived): they see the accounts of cars they see and those cars only,
+// none of an account's activity (the server sends it as null: nothing is shown for it, not "0"), and are offered none
+// of what the server would answer with 403 (adding, signing in, pause, rename, new token, remove, how often, re-dating,
+// the TeslaMate forms) and no "A new car" in a match picker, with a short sentence saying why; the admin of every car
+// still has all of it.
+// Run: node --test ui/tools/integrations-some-cars.test.js. `PACKS=a,b` runs only those. Skipped when Playwright is
+// not installed.
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('path');
+const { spawn } = require('child_process');
+
+const { BUILTIN_PACKS } = require('./builtin-packs');
+const UI_DIR = path.dirname(__dirname);
+const REPO_DIR = path.dirname(UI_DIR);
+let playwright = null;
+try { playwright = require('playwright'); } catch { /* not installed: skip */ }
+
+const PACKS = (process.env.PACKS || BUILTIN_PACKS.join(',')).split(',').filter(Boolean);
+const H = { 'X-Sentry-Mate': '1' };
+const SENTENCE = 'Only an admin who sees every car can change this.';
+const SECTIONS = ['tesla', 'teslafi', 'teslamate'];
+
+function devServer(pack) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('python3', [path.join(UI_DIR, 'devserver', 'serve.py'), '--pack', path.join(UI_DIR, 'packs', pack),
+      '--port', '0', '--freeze-clock'], { cwd: REPO_DIR, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`no dev server in 60 s: ${err}`)); }, 60000);
+    child.stderr.on('data', (d) => { err = (err + d).slice(-5000); });
+    child.stdout.on('data', (d) => {
+      out += d;
+      const m = /listening on (http:\/\/\S+?)\/?\s/.exec(out);
+      if (m) {
+        clearTimeout(timer);
+        resolve({ origin: m[1], stop: () => new Promise((r) => { child.once('exit', r); child.kill('SIGTERM'); }) });
+      }
+    });
+    child.once('exit', (code) => { clearTimeout(timer); reject(new Error(`the dev server stopped (${code}): ${err}`)); });
+  });
+}
+
+async function open(context, url) {
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto(url);
+  await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-integrations', null, { timeout: 30000 });
+  await page.waitForSelector('#tesla .ta-body > *', { state: 'attached', timeout: 20000 });
+  return { page, errors };
+}
+
+/** What a section offers: its buttons, links and select options, and its text. */
+const offers = (page, id) => page.$eval(`#${id}`, (el) => ({
+  buttons: [...el.querySelectorAll('button, a.btn')].map((b) => (b.textContent || '').trim()),
+  options: [...el.querySelectorAll('select option')].map((o) => (o.textContent || '').trim()),
+  forms: el.querySelectorAll('form').length,
+  text: el.textContent || '',
+}));
+
+for (const pack of PACKS) {
+  test(`${pack}: an admin of some cars is offered none of the changes of the Tesla, TeslaFi and TeslaMate sections`, { skip: !playwright && 'Playwright is not installed', timeout: 240000 }, async () => {
+    const browser = await playwright.chromium.launch();
+    const server = await devServer(pack);
+    try {
+      const every = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const base = `${server.origin}/api/v1`;
+      // c1 is theirs: its Tesla vehicle (tv1) is matched already; match the TeslaFi car and a TeslaMate car to it too
+      const get = async (u) => (await every.request.get(`${base}/${u}`, { headers: H })).json();
+      const put = async (u, data) => { const r = await every.request.put(`${base}/${u}`, { headers: H, data }); assert.equal(r.status(), 200, await r.text()); };
+      const fi = await get('integrations/teslafi/accounts/fa1/cars');
+      await put('integrations/teslafi/accounts/fa1/cars', { version: fi.version, items: [{ vehicle: 'fv1', match: 'c1' }] });
+      const tm = await get('integrations/teslamate/cars');
+      await put('integrations/teslamate/cars', { version: tm.version, items: [{ teslamate_car: '1', match: 'c1' }] });
+      const made = await every.request.post(`${base}/accounts`, { headers: H,
+        data: { name: 'fleet', password: 'made-up-pass-9', role: 'admin', cars: ['c1'], confirm_password: 'sentry-mate-dev' } });
+      assert.equal(made.status(), 201, await made.text());
+      const some = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const signed = await some.request.post(`${base}/session`, { headers: H, data: { name: 'fleet', password: 'made-up-pass-9' } });
+      assert.equal(signed.status(), 200, await signed.text());
+
+      // the admin of every car: the controls, "A new car", and the activity
+      {
+        const { page, errors } = await open(every, `${server.origin}/settings/integrations?tab=details`);
+        const t = await offers(page, 'tesla');
+        for (const b of ['Sign in at Tesla', 'Paste a refresh token', 'Pause', 'Replace token', 'Rename', 'Remove', 'Change']) assert.ok(t.buttons.some((x) => x.includes(b)), `${pack}: every car, Tesla: ${b} in ${t.buttons}`);
+        assert.ok(t.options.includes('A new car'), `${pack}: every car: A new car`);
+        assert.ok(/Requests today/.test(t.text), `${pack}: every car: the activity`);
+        assert.ok(!t.text.includes(SENTENCE), `${pack}: every car: no sentence`);
+        const f = await offers(page, 'teslafi');
+        for (const b of ['Add a TeslaFi token', 'Pause', 'Replace token', 'Re-date stored data', 'Remove', 'Gentle']) assert.ok(f.buttons.some((x) => x.includes(b)), `${pack}: every car, TeslaFi: ${b} in ${f.buttons}`);
+        const m = await offers(page, 'teslamate');
+        for (const b of ['Pause', 'Remove', 'Test']) assert.ok(m.buttons.some((x) => x.includes(b)), `${pack}: every car, TeslaMate: ${b} in ${m.buttons}`);
+        assert.deepEqual(errors, []);
+        await page.close();
+      }
+
+      // an admin of some cars
+      {
+        const { page, errors } = await open(some, `${server.origin}/settings/integrations?tab=details`);
+        await page.waitForSelector('#teslamate .ta-body > *', { state: 'attached', timeout: 20000 });
+        const mine = ['Comet'];
+        for (const id of SECTIONS) {
+          const o = await offers(page, id);
+          const where = `${pack}: some cars, ${id}`;
+          assert.ok(o.text.includes(SENTENCE), `${where}: says why`);
+          assert.ok(!o.options.includes('A new car'), `${where}: no new car in the picker`);
+          for (const b of o.buttons) assert.ok(/^(Save matches|Download|CSV of the month)/.test(b) || b === '', `${where}: no change offered, found "${b}"`);
+          assert.equal(o.forms, 0, `${where}: no form`);
+          assert.ok(!/\bnull\b|undefined|NaN/.test(o.text), `${where}: no null in the text`);
+          assert.ok(!/Requests today|Connections set up|Last good answer|Messages today|Caught up|Last sync/.test(o.text), `${where}: no activity shown`);
+        }
+        const t = await page.$eval('#tesla', (el) => el.textContent || '');
+        assert.ok(t.includes(mine[0]), `${pack}: their vehicle is there`);
+        assert.ok(!/Guest car|Maple/.test(t), `${pack}: no other vehicle: ${t.slice(0, 400)}`);
+        // the pickers offer the cars of their fleet only
+        const opts = await page.$$eval('#tesla select option, #teslafi select option, #teslamate select option', (os) => os.map((o) => (o.textContent || '').trim()));
+        assert.ok(opts.length > 0 && !opts.some((x) => /^(Maple|Atlas)/.test(x)), `${pack}: only their cars in the pickers: ${opts}`);
+        assert.deepEqual(errors, []);
+        await page.close();
+      }
+      await some.close();
+      await every.close();
+    } finally {
+      await server.stop();
+      await browser.close();
+    }
+  });
+}

@@ -117,6 +117,93 @@ class Teslamate(ServerCase):
             self.assertIn(want, actions)
 
 
+class TeslamateLimitedAdmin(ServerCase):
+    """An admin of some cars (c1) knows of the local TeslaMate only when one of its cars is matched to a car they see:
+    until then it is as if none were added; then only those cars, and none of what came in for every car."""
+
+    a = None
+
+    def setUp(self):
+        from mockapi.resources import teslamate
+        st = self.server.app.store
+        teslamate.seed(st, self.server.app.clock.now())
+        if self.a is None:
+            type(self).a = self.limited_admin()
+
+    def match(self, car, to):
+        self.c.json("PUT", BASE + "/cars", {"version": self.c.get(BASE)["version"],
+                                            "items": [{"teslamate_car": car, "match": to}]})
+
+    def test_1_not_added_until_a_car_of_theirs_is_matched(self):
+        for m, path, body in (("GET", "/cars", None), ("PUT", "/cars", {"version": 4, "items": []}),
+                              ("PATCH", "", {"version": 4, "paused": True, "confirm_password": PW}),
+                              ("DELETE", "", {"confirm_password": PW})):
+            self.a.error(m, BASE + path, 404, "teslamate_not_added", body=body)
+        v = self.a.get(BASE)
+        self.assertEqual((v["enabled"], v["cars"], v["hosts"], v["version"]), (False, [], [], 0))
+        self.assertEqual(v["status"]["mqtt"]["state"], "off")
+        self.assertTrue(self.c.get(BASE)["enabled"])
+        self.match("1", "c2")  # a car they do not see
+        self.assertFalse(self.a.get(BASE)["enabled"])
+        self.a.error("GET", BASE + "/cars", 404, "teslamate_not_added")
+
+    def test_2_then_only_their_cars_and_nothing_that_came_in(self):
+        self.match("1", "c1")
+        v = self.a.get(BASE)
+        self.assertEqual((v["enabled"], [c["teslamate_car"] for c in v["cars"]], v["hosts"]),
+                         (True, ["1"], ["192.0.2.10:1883"]))
+        self.assertEqual(v["mqtt"]["host"], "192.0.2.10")
+        for k in ("last_message_ms", "messages_today", "last_error"):
+            self.assertIsNone(v["status"]["mqtt"][k], k)
+        for k in ("drives", "charges", "positions", "last_error"):
+            self.assertIsNone(v["status"]["database"][k], k)
+        self.assertEqual(v["status"]["mqtt"]["state"], "connected")
+        every = self.c.get(BASE)
+        self.assertEqual(len(every["cars"]), 2)
+        self.assertTrue(every["status"]["mqtt"]["messages_today"] > 0)
+        self.assertEqual([c["teslamate_car"] for c in self.a.get(BASE + "/cars")["items"]], ["1"])
+        self.assertEqual(self.a.get(BASE + "/cars")["version"], every["version"])
+        self.assertNotIn("sealed", json.dumps(v))
+        # changing it is the admin of every car's
+        for m, path, body in (("PUT", "", {"version": 4, "mqtt": {"host": "192.0.2.11"}, "confirm_password": PW}),
+                              ("PATCH", "", {"version": 4, "paused": True, "confirm_password": PW}),
+                              ("DELETE", "", {"confirm_password": PW}),
+                              ("POST", "/test", {"target": "mqtt"})):
+            self.a.error(m, BASE + path, 403, "not_allowed", body=body)
+        self.assertFalse(self.c.get(BASE)["paused"])
+
+    def test_3_matching_their_cars(self):
+        self.match("1", "c1")
+        path = BASE + "/cars"
+        for car in ("2", "9"):
+            e, _ = self.a.error("PUT", path, 422, "invalid", body={"version": 5, "items": [
+                {"teslamate_car": car, "match": "c1"}]})
+            self.assertEqual(e["fields"], {"items.0.teslamate_car": "TeslaMate has no such car here."})
+        e, _ = self.a.error("PUT", path, 422, "invalid", body={"version": 5, "items": [
+            {"teslamate_car": "1", "match": "new"}]})
+        self.assertEqual(e["fields"], {"items.0.match": "Only an admin who sees every car can make a new car."})
+        e, _ = self.a.error("PUT", path, 422, "invalid", body={"version": 5, "items": [
+            {"teslamate_car": "1", "match": "c2"}]})
+        self.assertEqual(e["fields"], {"items.0.match": "No such car."})
+        v = self.a.get(path)["version"]
+        r = self.a.json("PUT", path, {"version": v, "items": [{"teslamate_car": "1", "match": None}]})
+        self.assertEqual(r["items"], [])
+        self.assertFalse(self.a.get(BASE)["enabled"])
+
+    def test_4_a_removed_one_answers_the_same(self):
+        self.c.json("DELETE", BASE, {"confirm_password": PW})
+        self.assertEqual(self.a.get(BASE), self.c.get(BASE))
+        self.a.error("GET", BASE + "/cars", 404, "teslamate_not_added")
+
+    def test_5_notices_are_for_the_admin_of_every_car(self):
+        from mockapi.resources.teslamate import fail
+        self.match("1", "c1")
+        fail(self.server.app.store, "mqtt", "auth_failed", self.server.app.clock.now())
+        want = lambda c: [n["code"] for n in c.get("/api/v1/notices")["items"] if n["code"].startswith("teslamate_")]  # noqa: E731
+        self.assertEqual(want(self.c), ["teslamate_auth_failed"])
+        self.assertEqual(want(self.a), [])
+
+
 class TeslamateNotices(ServerCase):
     def codes(self):
         return [n["code"] for n in self.c.get("/api/v1/notices")["items"] if n["code"].startswith("teslamate_")]

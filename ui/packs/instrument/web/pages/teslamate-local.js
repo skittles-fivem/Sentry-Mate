@@ -6,6 +6,11 @@
 // two-step code), like the TeslaFi section: askPassword() from settings-server-move.js, sent as confirm_password and
 // code. A test and saving the car matches take the admin's session alone: they store and show no password. The rules and words shared by every pack are in shared/teslamate.js.
 //
+// An admin of some cars (`ctx.me.cars` a list) knows of it only when one of its cars is matched to a car they see (else
+// the server answers as if none were added), and then of those cars only and none of what came in for every car (the
+// server sends it as null). They match their own cars but change nothing else: no connection is added, saved,
+// tested, paused or removed, so no control is offered that the server would answer with 403, and no "new car".
+//
 // API: GET/PUT/PATCH/DELETE integrations/teslamate, POST integrations/teslamate/test, PUT integrations/teslamate/cars.
 
 import { h, replace } from '../shared/dom.js';
@@ -23,11 +28,15 @@ const at = (ms) => `${dateTime(ms, LOCAL)} ${tzName(LOCAL)}`;
 const withPw = (cred, body = {}) => ({ ...body, confirm_password: cred.password, ...(cred.two_step ? { code: cred.two_step } : {}) });
 const code = (t) => h('code', { class: 'si-code' }, t);
 const when = (ms, none = 'none yet') => (ms ? h('span', { title: at(ms) }, ago(ms)) : h('span', { class: 'faint' }, none));
+// what an admin of some cars is told where an admin who sees every car has a control
+const EVERY_CAR_ONLY = 'Only an admin who sees every car can change this.';
 const PART_NAME = { mqtt: 'MQTT', database: 'database' };
 
 /** The Local TeslaMate section. Returns { el, load() } (load reads and paints; the page awaits it before ready()). */
 export function teslamateSection(ctx, { cars = [] } = {}) {
   const admin = ctx.admin;
+  // an admin of some cars only reads, and matches their own cars (the server answers 403 to the rest)
+  const every = admin && ctx.me?.cars === 'all';
   const body = h('div', { class: 'ta-body' });
   const headPill = h('span', { class: 'ta-head-pill' });
   const el = h('section', { class: 'si-section ta tm', id: 'teslamate', 'aria-label': 'Local TeslaMate' },
@@ -84,8 +93,14 @@ export function teslamateSection(ctx, { cars = [] } = {}) {
   };
 
   function paint() {
-    const [word, tone] = tmHeadline(t);
+    const [word, tone] = every || t.enabled ? tmHeadline(t) : ['No car you see is read by it', 'plain'];
     replace(headPill, pill(word, { tone, lg: true }));
+    if (!every) {
+      // nothing here can be changed: the status and the cars of theirs, or why there is nothing to show
+      replace(body, t.enabled ? [h('div', { class: 'ta-grid' }, h('div', { class: 'tm-col' }, statusPanel())), carsPanel()]
+        : h('div', { class: 'panel panel-pad' }, note(icon('lock', 'ico--sm'), ' No local TeslaMate reads a car you see. ', EVERY_CAR_ONLY)));
+      return;
+    }
     replace(body,
       h('div', { class: 'ta-grid' }, h('div', { class: 'tm-col' }, statusPanel(), connPanel('database')), h('div', { class: 'tm-col' }, connPanel('mqtt'))),
       t.enabled ? carsPanel() : addSteps());
@@ -126,20 +141,22 @@ export function teslamateSection(ctx, { cars = [] } = {}) {
     return h('div', { class: 'panel panel-pad ta-status' },
       h('div', { class: 'ta-acc-head' },
         h('h3', { class: 'panel-title' }, icon('pulse'), 'Status'),
-        t.enabled ? h('div', { class: 'row ta-acc-acts' }, pauseBtn, removeBtn) : null),
+        t.enabled && every ? h('div', { class: 'row ta-acc-acts' }, pauseBtn, removeBtn) : null),
       figures([
         metric('MQTT', h('span', { title: ms[2] }, ms[0]), null, { size: 'sm', explain: sm.connected_since_ms ? `Connected since ${at(sm.connected_since_ms)}.` : ms[2] }),
-        metric('Last message', sm.last_message_ms ? ago(sm.last_message_ms) : '—', null, { size: 'sm', explain: sm.last_message_ms ? at(sm.last_message_ms) : 'None yet.' }),
-        metric('Messages today', sm.messages_today ?? 0, 'number', { size: 'sm', digits: 0 }),
+        // what came in is of every car: null for an admin of some cars
+        every ? metric('Last message', sm.last_message_ms ? ago(sm.last_message_ms) : '—', null, { size: 'sm', explain: sm.last_message_ms ? at(sm.last_message_ms) : 'None yet.' }) : null,
+        every ? metric('Messages today', sm.messages_today ?? 0, 'number', { size: 'sm', digits: 0 }) : null,
         metric('Database catch-up', h('span', { title: ds[2] }, ds[0]), null, { size: 'sm', explain: ds[2] }),
-        metric('Last sync', sd.last_sync_ms ? ago(sd.last_sync_ms) : '—', null, { size: 'sm', explain: sd.next_sync_ms ? `Next: ${at(sd.next_sync_ms)}.` : 'None yet.' }),
-        metric('Caught up', sd.last_sync_ms ? `${num(sd.drives)} drives, ${num(sd.charges)} charges` : '—', null, { size: 'sm', explain: sd.last_sync_ms ? `${num(sd.positions)} positions.` : 'Nothing yet.' }),
-      ], 'si-figs'),
+        every ? metric('Last sync', sd.last_sync_ms ? ago(sd.last_sync_ms) : '—', null, { size: 'sm', explain: sd.next_sync_ms ? `Next: ${at(sd.next_sync_ms)}.` : 'None yet.' }) : null,
+        every ? metric('Caught up', sd.last_sync_ms ? `${num(sd.drives)} drives, ${num(sd.charges)} charges` : '—', null, { size: 'sm', explain: sd.last_sync_ms ? `${num(sd.positions)} positions.` : 'Nothing yet.' }) : null,
+      ].filter(Boolean), 'si-figs'),
       errLine('MQTT error', sm.last_error), errLine('Database error', sd.last_error),
-      !sm.last_error && !sd.last_error ? h('p', { class: 'si-last-error faint' }, icon('check', 'ico--sm'), ' No error.') : null,
+      !every ? null : !sm.last_error && !sd.last_error ? h('p', { class: 'si-last-error faint' }, icon('check', 'ico--sm'), ' No error.') : null,
       h('div', { class: 'ta-hosts' }, h('span', { class: 'metric-label' }, 'Hosts it talks to'),
         t.hosts?.length ? h('ul', { class: 'ta-host-list' }, t.hosts.map((x) => h('li', null, code(x))))
-          : h('p', { class: 'faint' }, 'None while it is not added.')));
+          : h('p', { class: 'faint' }, 'None while it is not added.')),
+      every ? null : h('p', { class: 'setting-note ta-every-only' }, icon('lock', 'ico--sm'), ' ', EVERY_CAR_ONLY));
   }
 
   /* ---------- the two connection forms */
@@ -223,7 +240,7 @@ export function teslamateSection(ctx, { cars = [] } = {}) {
   function carsPanel() {
     const items = t.cars || [];
     if (!items.length) return h('div', { class: 'panel panel-pad ta-account' }, emptyState({ icon: 'car', title: 'No TeslaMate car yet', text: 'No car has been seen on TeslaMate\'s topics yet. It shows here once TeslaMate publishes one.' }));
-    const opts = [['', 'Not decided (not read)'], ...cars.map((c) => [c.id, c.name]), ['new', 'A new car'], ['leave_out', 'Leave out (not read)']];
+    const opts = [['', 'Not decided (not read)'], ...cars.map((c) => [c.id, c.name]), ...(every ? [['new', 'A new car']] : []), ['leave_out', 'Leave out (not read)']];
     const sels = new Map();
     const chosen = () => new Map([...sels].map(([k, s]) => [k, s.value]));
     const saveBtn = h('button', { class: 'btn btn--primary btn--sm', type: 'button' }, icon('check', 'ico--sm'), 'Save matches');
@@ -253,7 +270,7 @@ export function teslamateSection(ctx, { cars = [] } = {}) {
         h('thead', null, h('tr', null, ['Car in TeslaMate', 'Sentry Mate car', 'Last message'].map((x, i) => h('th', { class: i === 2 ? 'num' : null, scope: 'col' }, x)))),
         h('tbody', null, rows))),
       kv([['Not matched', `${num(items.filter((c) => c.match == null).length)} of ${num(items.length)}`, { icon: 'info' }]]),
-      h('p', { class: 'setting-note' }, 'A TeslaMate car is read only once it is matched to a car here or to a new car. A suggestion has the same VIN prefix as a car here; it is not saved until you press Save matches.'));
+      h('p', { class: 'setting-note' }, `A TeslaMate car is read only once it is matched to a car here${every ? ' or to a new car' : ''}. A suggestion has the same VIN prefix as a car here; it is not saved until you press Save matches.`));
   }
 
   return { el, load };

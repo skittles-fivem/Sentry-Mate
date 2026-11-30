@@ -107,6 +107,16 @@ class ServerCase(unittest.TestCase):
         cls.server = cls.c = None
         gc.collect()
 
+    def limited_admin(self, name="fleet", cars=("c1",)):
+        """A client signed in as a new admin of some cars (made by the admin of every car, `self.c`)."""
+        pw = "made-up-pass-9"
+        self.c.json("POST", "/api/v1/accounts", {"name": name, "password": pw, "role": "admin", "cars": list(cars),
+                                                 "confirm_password": "sentry-mate-dev"}, expect=201)
+        a = self.server.client()
+        a.cookie = "sentry-mate=out"
+        a.json("POST", "/api/v1/session", {"name": name, "password": pw})
+        return a
+
     def walk(self, path, limit=50, max_pages=1000):
         """Every item of a paged list, following `next`."""
         sep = "&" if "?" in path else "?"
