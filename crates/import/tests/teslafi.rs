@@ -999,7 +999,53 @@ fn a_charging_flicker_after_a_charge_in_the_next_file_adds_only_what_the_counter
         // not the 30.7 kWh the counter reads (the earlier charge's energy again, "368 kW" over 5 min)
         let added = flick.energy_added_kwh.unwrap();
         assert!(added <= 0.15, "{what}: {added} kWh from {flick:?}");
-        // no input said the charger: the polls' three AC phases tell it
-        assert_eq!((day.kind, flick.kind), (Some(ChargeKind::Ac), Some(ChargeKind::Ac)), "{what}");
+        // no input said the charger: stored unknown (told when read, and said to be inferred)
+        assert_eq!((day.kind, flick.kind), (None, None), "{what}");
     }
+}
+
+/// A made-up day: an AC charge that leaves `charge_energy_added` at about 20 kWh (kept while parked), then a new
+/// plug-in, the counter set back to 0, whose polls read `then` (kWh).
+fn a_charge_then_a_new_one_after_a_reset(then: &[f64]) -> String {
+    let mut g = Gen::new(VIN1);
+    g.soc = 40.0;
+    let at = |m: i64| local("2023-06-07 09:00:00") + chrono::Duration::minutes(m);
+    g.poll(at(-2), Doing::Parked);
+    for m in 0..110 {
+        g.poll(at(m), Doing::Charge(11.0, false));
+    }
+    g.poll(at(110), Doing::ChargeDone);
+    for h in 2..6 {
+        g.poll(at(h * 60), Doing::Parked);
+    }
+    for (i, kwh) in then.iter().enumerate() {
+        // the kW whose minute's energy brings the counter to `kwh`
+        g.added = kwh - 12.0 / 60.0;
+        g.poll(at(400 + i as i64), Doing::Charge(12.0, false));
+    }
+    g.poll(at(400 + then.len() as i64), Doing::ChargeDone);
+    g.take_csv()
+}
+
+#[test]
+fn a_new_charge_whose_first_poll_is_late_keeps_all_the_counter_read_after_a_reset() {
+    // the first poll came when the counter already read 1.2 kWh, then 1.4 and 1.6: below the 20 kWh before, so set
+    // back to 0 for this charge, which added all 1.6 (not just the 0.4 it moved, as a stale counter's would)
+    let mut s = Store::new(&[(VIN1, 4)]);
+    run(&mut s, a_charge_then_a_new_one_after_a_reset(&[1.2, 1.4, 1.6]).as_bytes(), &Options::default());
+    let charges = s.charges_of(4);
+    assert_eq!(charges.len(), 2, "{charges:#?}");
+    assert!((charges[0].energy_added_kwh.unwrap() - 20.2).abs() < 0.1, "{:?}", charges[0]);
+    let added = charges[1].energy_added_kwh.unwrap();
+    assert!((added - 1.6).abs() < 0.01, "{added} kWh from {:?}", charges[1]);
+}
+
+#[test]
+fn a_one_poll_charge_after_a_reset_keeps_its_value() {
+    let mut s = Store::new(&[(VIN1, 4)]);
+    run(&mut s, a_charge_then_a_new_one_after_a_reset(&[2.0]).as_bytes(), &Options::default());
+    let charges = s.charges_of(4);
+    assert_eq!(charges.len(), 2, "{charges:#?}");
+    let added = charges[1].energy_added_kwh.unwrap();
+    assert!((added - 2.0).abs() < 0.01, "{added} kWh from {:?}", charges[1]);
 }

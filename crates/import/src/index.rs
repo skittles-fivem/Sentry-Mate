@@ -162,12 +162,10 @@ impl<'s> Index<'s> {
                             p.power_max = w;
                         }
                     }
-                    // (with `fast_charger_present` NULL, AC phases in use still say AC)
-                    let ac_phases = row.i64(Chg::charger_phases).is_some_and(|n| (1..=3).contains(&n));
+                    // (with `fast_charger_present` NULL no row said: the kind is told when read, as inferred)
                     match fast {
                         Some(true) => p.kind = 2,
                         Some(false) => p.kind = p.kind.max(1),
-                        None if ac_phases => p.kind = p.kind.max(1),
                         None => {}
                     }
                 }

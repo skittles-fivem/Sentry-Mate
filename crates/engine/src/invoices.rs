@@ -423,14 +423,10 @@ fn overlap(a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
     hi.saturating_sub(lo)
 }
 
-/// A charge a session can be: DC (or of no known kind, at DC power), near enough where both positions are known.
-fn could_be(s: &Session, ch: &Charge) -> bool {
-    let dc = match ch.kind {
-        Some(ChargeKind::Dc) => true,
-        Some(_) => false,
-        None => ch.power_max_kw.is_some_and(|p| p >= 25.0),
-    };
-    if !dc {
+/// A charge a session can be: DC as listed (the stored kind, else the one its power or place tells,
+/// [`crate::query::charges::kind_of`]), near enough where both positions are known.
+fn could_be(s: &Session, ch: &Charge, places: &crate::placing::Places) -> bool {
+    if crate::query::charges::kind_of(ch, places).kind != Some(ChargeKind::Dc) {
         return false;
     }
     match (s.lat.zip(s.lon), ch.position.as_ref()) {
@@ -449,6 +445,7 @@ fn match_car(e: &Engine, car: CarId) -> Result<HashMap<u64, Vec<String>>> {
     if mine.is_empty() {
         return Ok(out);
     }
+    let places = e.places();
     // the car's charges around its sessions, read once per stretch of sessions close together
     let mut i = 0;
     while i < mine.len() {
@@ -463,7 +460,7 @@ fn match_car(e: &Engine, car: CarId) -> Result<HashMap<u64, Vec<String>>> {
         for s in &mine[i..=j] {
             let best = charges
                 .iter()
-                .filter(|ch| could_be(s, ch))
+                .filter(|ch| could_be(s, ch, &places))
                 .map(|ch| (overlap(ch.start_ms, ch.end_ms, s.start_ms, s.end_ms), ch.source == Source::Live, ch))
                 .filter(|(v, _, _)| *v > 0)
                 .max_by_key(|(v, live, ch)| (*v, *live, std::cmp::Reverse(ch.start_ms)));
@@ -569,5 +566,50 @@ mod tests {
         assert!(overlap(0, 1000, 500, 2000) > 0);
         assert!(overlap(15 * 60_000, 40 * 60_000, 0, 10 * 60_000) > 0);
         assert_eq!(overlap(10 * 60_000 * 3, 10 * 60_000 * 4, 0, 60_000), 0);
+    }
+
+    #[test]
+    fn a_session_can_be_a_charge_listed_dc_inferred_or_said() {
+        let charger = model::Place {
+            id: 1,
+            name: "Made-up Charger".into(),
+            kind: model::PlaceKind::Charger,
+            lat: -30.5,
+            lon: -140.2,
+            radius_m: 100.0,
+            price: None,
+        };
+        let places = crate::placing::Places::new(vec![charger], Default::default());
+        let ch = |kind, power: Option<f64>, minutes: u64, lat: f64| Charge {
+            id: 1,
+            car: 1,
+            start_ms: 0,
+            end_ms: minutes * 60_000,
+            position: Some(model::Position { t_ms: 0, lat, lon: -140.2, ..model::Position::default() }),
+            place: None,
+            address: None,
+            kind,
+            energy_added_kwh: Some(10.0),
+            energy_used_kwh: None,
+            energy_spans: None,
+            start_soc: None,
+            end_soc: None,
+            start_range_km: None,
+            end_range_km: None,
+            power_max_kw: power,
+            outside_temp_avg_c: None,
+            battery_temp_avg_c: None,
+            cost: None,
+            source: Source::Live,
+            inputs: model::Inputs::NONE,
+            rules_version: 0,
+        };
+        let sess = s("tesla-1", Some(10.0), "EUR");
+        // no stored kind: 50 kW, or at a saved charger place, is DC; 7 kW for 3 h is AC
+        assert!(could_be(&sess, &ch(None, Some(50.0), 20, -31.0), &places));
+        assert!(could_be(&sess, &ch(None, Some(18.0), 20, -30.5), &places));
+        assert!(!could_be(&sess, &ch(None, Some(7.0), 180, -31.0), &places));
+        assert!(could_be(&sess, &ch(Some(ChargeKind::Dc), None, 20, -31.0), &places));
+        assert!(!could_be(&sess, &ch(Some(ChargeKind::Ac), Some(50.0), 20, -31.0), &places));
     }
 }

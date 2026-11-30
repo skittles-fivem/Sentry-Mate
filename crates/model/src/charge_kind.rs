@@ -1,7 +1,7 @@
 //! Which charger a charge (or a charging second) was on when no input said it ([`crate::ChargeKind`] unknown): told
-//! from what else is known of it. Used where charges are made from inputs that leave the kind out (TeslaFi without
-//! `fast_charger_present`, TeslaMate's MQTT, a TeslaMate backup with it NULL) and when a stored charge with no kind
-//! is shown, so older rows are told too.
+//! from what else is known of it. Never stored as if an input said it: imports and inputs that leave the kind out
+//! (TeslaFi without `fast_charger_present`, TeslaMate's MQTT, a TeslaMate backup with it NULL) store none, and a stored
+//! charge with no kind is told when shown, marked as inferred.
 
 use crate::{ChargeKind, PlaceKind};
 

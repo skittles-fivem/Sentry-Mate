@@ -271,15 +271,8 @@ pub(crate) fn charge(
     let kind = match cx.proc.map(|p| p.kind) {
         Some(2) => Some(ChargeKind::Dc),
         Some(1) => Some(ChargeKind::Ac),
-        // no row said: its power may (more than AC can take is DC)
-        _ => {
-            let hints = model::charge_kind::KindHints {
-                power_kw: cx.proc.and_then(|p| p.power_max_kw()),
-                charging_ms: Some(end_ms.saturating_sub(start_ms)),
-                ..Default::default()
-            };
-            model::charge_kind::infer_charge_kind(&hints).map(|(k, _)| k)
-        }
+        // no row said: left unknown (told from its power and place when read, and said to be inferred)
+        _ => None,
     };
     let charge = Charge {
         id: 0,

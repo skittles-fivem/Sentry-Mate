@@ -147,13 +147,15 @@ pub(crate) fn free_now(e: &Engine, ch: &Charge, car_tz: &str) -> Option<CostEntr
     free_supercharging(e, &e.places(), ch, car_tz)
 }
 
-/// A DC charge on a day the car's free Supercharging covers (its settings, days in the car's time zone) costs
+/// A DC charge (its kind as listed: stored, else inferred, [`crate::query::charges::kind_of`]) on a day the car's
+/// free Supercharging covers (its settings, days in the car's time zone) costs
 /// nothing. The charger's own name is not decoded, so a DC charge counts as Supercharging unless it is at a saved
 /// place with a price whose name does not say Supercharger (a priced third-party charger keeps its price). The zero
 /// is in the place's currency, else that of the first priced place; with no currency known at all it is left to
 /// the place price (none).
 fn free_supercharging(e: &Engine, places: &crate::placing::Places, ch: &Charge, car_tz: &str) -> Option<CostEntry> {
-    if ch.kind != Some(model::ChargeKind::Dc) {
+    // (the kind as listed: one no input said but its power or place tells is DC here too)
+    if crate::query::charges::kind_of(ch, places).kind != Some(model::ChargeKind::Dc) {
         return None;
     }
     let ranges = crate::query::fleet::settings_of(e, ch.car).ok()?.free_supercharging;
