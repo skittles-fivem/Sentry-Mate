@@ -1,0 +1,530 @@
+// Settings: Integrations, one connection opened from the Overview (?conn=<id>): its status, then what came in on
+// it, live. A CAN Bridge (smo:<car>) shows the car's received logs: the totals, filters by key, check result and
+// text, the newest 2,000 with older ones a window at a time, each log's downloads, and the "Download a window" tool
+// (raw frames with every CAN id, or decoded signals). Every other connection that keeps one shows its ring of what
+// came in (TeslaFi polls, Tesla API requests, local TeslaMate MQTT messages, messages published to the broker, map
+// tiles, address lookups): the newest 2,000 items, filtered and searched, with counts and the last minute's pace.
+//
+// Live: the ring follows `feed` events (each connection's newest seq; a page asks `since` its newest), the logs
+// follow the `connections` row of the car (a new log arrived) and `health`; nothing polls while the stream is open.
+// New items go on top at once while the list is at its top; scrolled down (or paused), a button says how many came
+// and puts them in. Times are this computer's, with the zone named. Admins only, like the Overview.
+//
+// API: GET integrations/overview (the status), integrations/connections/{id}/feed, cars/{car}/logs,
+// cars/{car}/logs/totals, cars/{car}/logs/files/{name}, cars/{car}/logs/window.
+
+import { h, replace } from '../shared/dom.js';
+import { formatNumber } from '../shared/i18n.js';
+import { format } from '../shared/units.js';
+import { zonedToMs, zonedParts } from '../shared/time.js';
+import { downloadCsv, csvFilename } from '../shared/csv.js';
+import { follow } from '../shared/live.js';
+import { icon } from '../core/icons.js';
+import { panel, note, tag, csvButton } from '../core/page.js';
+import { windowTable } from '../core/table.js';
+import { emptyState, errorWords } from '../core/states.js';
+import { dateTime, tzName, DASH } from '../core/fmt.js';
+import { STATUS, rel } from './conn-overview.js';
+
+// a connection belongs to no car: its times are on this computer's clock, with the zone named
+const LOCAL = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+/** Rows a list holds at once: the newest 2,000 (older ones a window at a time). */
+export const WINDOW = 2000;
+const PAGE = 500;
+const WINDOW_MAX_MS = 6 * 3_600_000;
+const enc = encodeURIComponent;
+const n0 = (v) => (v == null ? DASH : formatNumber(Math.round(v)));
+const at = (ms) => (ms == null ? DASH : dateTime(ms, LOCAL, { seconds: true }));
+// in a table: without the weekday, so the columns stay narrow
+const atShort = (ms) => (ms == null ? DASH : dateTime(ms, LOCAL, { seconds: true, weekday: false }));
+const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
+const words = (s) => cap(String(s || '').replace(/_/g, ' '));
+const cell = (main, sub = null, cls = null) => h('span', { class: ['cell-text', cls] }, h('span', { class: 'main' }, main ?? DASH), sub != null ? h('span', { class: 'sub' }, sub) : null);
+
+/** What a connection id is: { kind, car } (`smo:c1` is the CAN Bridge of c1). */
+export function connKind(id) {
+  const s = String(id || '');
+  if (s.startsWith('smo:')) return { kind: 'smo', car: s.slice(4) };
+  if (s.startsWith('tesla:')) return { kind: 'tesla', car: null };
+  if (s.startsWith('teslafi:')) return { kind: 'teslafi', car: null };
+  return { kind: s, car: null };
+}
+const HAS_FEED = new Set(['tesla', 'teslafi', 'teslamate_mqtt', 'mqtt', 'tiles', 'geocoding']);
+
+/* ---------------------------------------------------------------------- a list held in the page */
+
+// The newest WINDOW rows the filters keep, read from the API PAGE at a time as the table reaches them, for
+// windowTable's load(): { items, offset, total } from what is held. `fetch(cursor, params)` -> { items, next }.
+function held({ fetch, keyOf }) {
+  let rows = [], next, done = false, filters = null, mark = null, reading = null, gen = 0;
+  // `mark`: what the rows are of (the filters, and for the logs the window too)
+  const same = (m) => JSON.stringify(m) === JSON.stringify(mark);
+  return {
+    reset(params, start = undefined, m = params) { gen++; rows = []; next = start; done = false; filters = params; mark = m; reading = null; },
+    same,
+    async ensure(n) {
+      const g = gen;
+      while (rows.length < Math.min(n, WINDOW) && !done) {
+        reading ||= fetch(next, filters).then((pg) => {
+          if (g !== gen) return;
+          const seen = new Set(rows.map(keyOf));
+          rows.push(...pg.items.filter((r) => !seen.has(keyOf(r))));
+          next = pg.next;
+          done = !pg.next;
+        }).finally(() => { reading = null; });
+        await reading;
+        if (g !== gen) return;
+      }
+    },
+    rows: () => rows,
+    full: () => rows.length >= WINDOW && !!next,
+    after: () => next,
+    // newer rows on top (those already held are not repeated); the oldest past WINDOW go
+    prepend(items) {
+      const seen = new Set(rows.map(keyOf));
+      const add = items.filter((r) => !seen.has(keyOf(r)));
+      rows.unshift(...add);
+      if (rows.length > WINDOW) { rows.length = WINDOW; done = false; }
+      return add.length;
+    },
+  };
+}
+
+/* ---------------------------------------------------------------------- the head */
+
+function head(ctx, id, onBack) {
+  const lt = h('span', { class: 'co-light', 'aria-hidden': 'true', dataset: { status: 'off' } });
+  const word = h('span', { class: 'cd-word' });
+  const reason = h('span', { class: 'cd-reason' });
+  const title = h('h2', { class: 'cd-title' }, id);
+  const contact = h('span', { class: 'cd-contact' });
+  const settings = h('a', { class: 'btn btn--sm cd-settings', href: '#', hidden: true }, icon('settings', 'ico--sm'), 'Its settings');
+  const back = h('a', { class: 'back cd-back', href: '#', onclick: (e) => { e.preventDefault(); onBack(); } }, icon('chev-l', 'ico--sm'), 'All connections');
+  const el = h('div', { class: 'cd-head' }, back,
+    h('div', { class: 'cd-headrow' }, h('div', { class: 'cd-name' }, title, h('span', { class: 'cd-st' }, lt, word, reason), contact), settings));
+  let c = null;
+  function paint(conn) {
+    c = conn;
+    if (!c) return;
+    title.textContent = c.label || id;
+    lt.dataset.status = c.status;
+    word.textContent = STATUS[c.status]?.[0] || cap(c.status);
+    reason.textContent = c.status_reason ? ` · ${words(c.status_reason)}` : '';
+    if (c.link) { settings.hidden = false; settings.href = c.link; }
+    tick();
+  }
+  function tick() {
+    if (!c) return;
+    const t = ctx.api.now();
+    contact.textContent = c.last_ok_ms == null ? 'No good contact kept' : `Last contact ${rel(c.last_ok_ms, t)}`;
+    contact.title = c.last_ok_ms == null ? '' : `${at(c.last_ok_ms)} ${tzName(LOCAL)}`;
+  }
+  return { el, paint, tick, conn: () => c };
+}
+
+/* ---------------------------------------------------------------------- the ring of a connection */
+
+const KIND_WORDS = {
+  poll: 'Poll', last_good: 'Last poll awake', vehicle_list: 'Vehicle list', vehicle_data: 'Vehicle data',
+  token_refresh: 'Token refresh', message: 'Message', connect: 'Connection', publish: 'Publish', tile: 'Tile',
+  lookup: 'Address lookup',
+};
+const kindWord = (k) => KIND_WORDS[k] || words(k);
+
+function result(i) {
+  const st = i.status != null ? `HTTP ${i.status}` : null;
+  if (!i.ok) return h('span', { class: 'cell-text' }, h('span', { class: 'main' }, tag(i.code === 'rate_limited' ? 'Asked to slow down' : words(i.code || 'error'), i.code === 'rate_limited' ? 'warm' : 'danger')), h('span', { class: 'sub', title: i.message || '' }, [st, i.message].filter(Boolean).join(' · ') || DASH));
+  const sub = [st, i.code === 'same' ? 'nothing new' : i.code === 'unavailable' ? 'asleep or offline' : null].filter(Boolean).join(' · ');
+  return cell(tag('OK', 'live'), sub || null);
+}
+const timeCol = { key: 'at', label: 'Received', render: (i) => cell(atShort(i.at_ms), `#${n0(i.seq)}`), csv: (i) => i.at_ms };
+const resultCol = { key: 'result', label: 'Result', render: result, csv: (i) => (i.ok ? 'ok' : i.code || 'error') };
+const where = (i) => (i.location_hidden ? 'Position hidden' : i.fields.lat != null ? `${i.fields.lat.toFixed(4)}, ${i.fields.lon.toFixed(4)}` : null);
+
+const COLUMNS = {
+  teslafi: [
+    timeCol,
+    { key: 'date', label: 'TeslaFi’s time', render: (i) => cell(i.fields.date || DASH, i.fields.data_id != null ? `data_id ${i.fields.data_id}` : null), csv: (i) => i.fields.date },
+    { key: 'state', label: 'State', render: (i) => cell(i.fields.state || kindWord(i.kind), i.fields.new === false ? 'Seen before' : i.fields.new ? 'New poll' : null), csv: (i) => i.fields.state },
+    { key: 'values', label: 'Values', render: (i) => cell(i.fields.soc != null ? format(i.fields.soc, 'percent') : DASH, [i.fields.charging_state, i.fields.odometer_km != null ? format(i.fields.odometer_km, 'odometer') : null].filter(Boolean).join(' · ') || null), csv: (i) => i.fields.soc },
+    { key: 'where', label: 'Position', render: (i) => cell(where(i) || DASH), csv: false },
+    resultCol,
+  ],
+  tesla: [
+    timeCol,
+    { key: 'kind', label: 'Request', render: (i) => cell(kindWord(i.kind), i.car ? `Car ${i.car}` : null), csv: (i) => i.kind },
+    { key: 'state', label: 'Car state', render: (i) => cell(words(i.fields.state || (i.fields.states || []).join(', ') || DASH), i.fields.vehicles != null ? `${n0(i.fields.vehicles)} vehicles` : null), csv: (i) => i.fields.state },
+    { key: 'values', label: 'Values', render: (i) => cell(i.fields.soc != null ? format(i.fields.soc, 'percent') : DASH, [i.fields.speed_kmh != null ? format(i.fields.speed_kmh, 'speed') : null, i.fields.odometer_km != null ? format(i.fields.odometer_km, 'odometer') : null, where(i)].filter(Boolean).join(' · ') || null), csv: (i) => i.fields.soc },
+    resultCol,
+  ],
+  teslamate_mqtt: [
+    timeCol,
+    { key: 'topic', label: 'Topic', cls: 'cd-wide', render: (i) => cell(i.fields.topic || kindWord(i.kind), i.kind === 'connect' ? i.message : null), csv: (i) => i.fields.topic },
+    { key: 'value', label: 'Value', cls: 'cd-wide', render: (i) => cell(i.location_hidden ? 'Hidden: where the car is' : i.fields.value ?? DASH), csv: (i) => (i.location_hidden ? '' : i.fields.value) },
+    resultCol,
+  ],
+  mqtt: [
+    timeCol,
+    { key: 'kind', label: 'What', render: (i) => cell(kindWord(i.kind), i.fields.retained ? 'Retained' : null), csv: (i) => i.kind },
+    { key: 'topic', label: 'Topic', cls: 'cd-wide', render: (i) => cell(i.fields.topic || DASH, i.fields.bytes != null ? format(i.fields.bytes, 'bytes') : null), csv: (i) => i.fields.topic },
+    resultCol,
+  ],
+  tiles: [
+    timeCol,
+    { key: 'z', label: 'Zoom', num: true, render: (i) => cell(i.fields.z != null ? String(i.fields.z) : DASH), csv: (i) => i.fields.z },
+    resultCol,
+  ],
+  geocoding: [
+    timeCol,
+    { key: 'kind', label: 'What', render: (i) => cell(kindWord(i.kind), i.fields.retry_s != null ? `Next try in ${n0(i.fields.retry_s)} s` : null), csv: (i) => i.kind },
+    resultCol,
+  ],
+};
+const UNIT = { teslafi: ['poll', 'polls'], tesla: ['request', 'requests'], teslamate_mqtt: ['message', 'messages'], mqtt: ['message', 'messages'], tiles: ['tile', 'tiles'], geocoding: ['lookup', 'lookups'] };
+const unitOf = (kind, n) => (UNIT[kind] || ['item', 'items'])[n === 1 ? 0 : 1];
+const SEARCH = {
+  teslafi: 'State, data_id, code', tesla: 'Request, state, code', teslamate_mqtt: 'Topic or value', mqtt: 'Topic', tiles: 'Status or zoom', geocoding: 'Status or code',
+};
+
+function feedView(ctx, id, kind, signal) {
+  const path = `integrations/connections/${enc(id)}/feed`;
+  let last = null, newest = 0, paused = false, pending = 0;
+  const buf = held({
+    keyOf: (i) => i.seq,
+    fetch: (before, params) => ctx.api.get(path, { ...params, limit: PAGE, ...(before ? { before } : {}) }, { signal }).then((pg) => { last = pg; paintFigures(); return { items: pg.items, next: pg.next }; }),
+  });
+  const figs = h('div', { class: 'cd-figs', role: 'list' });
+  const fig = (label, cls) => { const v = h('span', { class: 'cd-fig-v' }); const s = h('span', { class: 'cd-fig-s' }); figs.append(h('div', { class: ['cd-fig', cls], role: 'listitem' }, h('span', { class: 'cd-fig-k' }, label), v, s)); return { v, s }; };
+  const fKept = fig('Kept'), fMin = fig('Last minute'), fErr = fig('Errors since start'), fRate = fig('Asked to slow down');
+  function paintFigures() {
+    if (!last) return;
+    const t = last.totals || {};
+    fKept.v.textContent = `${n0(last.kept)} of ${n0(last.capacity)}`;
+    fKept.s.textContent = last.kept ? `${unitOf(kind, 2)} kept here, newest first` : `no ${unitOf(kind, 2)} since the server started`;
+    fMin.v.textContent = `${n0(t.last_minute)} ${unitOf(kind, t.last_minute)}`;
+    fMin.s.textContent = t.last_minute_errors ? `${n0(t.last_minute_errors)} failed` : 'per minute, none failed';
+    fErr.v.textContent = n0(t.errors);
+    fErr.s.textContent = `of ${n0(t.count)} since ${t.since_ms ? at(t.since_ms) : 'the start'}`;
+    fRate.v.textContent = n0(t.rate_limited);
+    fRate.s.textContent = 'answers 429 (wait as asked)';
+    paintKinds(t.kinds || []);
+  }
+  // the kinds kept, as a filter
+  const kindSel = h('select', { class: 'select cd-sel cd-kind', 'aria-label': 'Kind', onchange: () => apply() });
+  let kindsKey = '';
+  function paintKinds(kinds) {
+    const key = kinds.map((k) => k.kind).join('|');
+    if (key === kindsKey) return;
+    kindsKey = key;
+    const v = kindSel.value;
+    replace(kindSel, h('option', { value: '' }, 'Every kind'), kinds.map((k) => h('option', { value: k.kind }, kindWord(k.kind))));
+    kindSel.value = kinds.some((k) => k.kind === v) ? v : '';
+    kindSel.hidden = kinds.length < 2;
+  }
+  const errBtn = h('button', { class: 'seg-btn', type: 'button', 'aria-pressed': 'false', onclick: () => { errBtn.setAttribute('aria-pressed', String(errBtn.getAttribute('aria-pressed') !== 'true')); apply(); } }, 'Errors only');
+  const pauseBtn = h('button', { class: 'seg-btn', type: 'button', 'aria-pressed': 'false', title: 'Hold the list still; new items wait until you go on', onclick: () => { paused = !paused; pauseBtn.setAttribute('aria-pressed', String(paused)); paintNew(); if (!paused) catchUp(); } }, 'Pause');
+  const newBtn = h('button', { class: 'btn btn--sm btn--primary cd-new', type: 'button', hidden: true, onclick: () => putIn() });
+  const liveDot = h('span', { class: 'cd-live', title: '' }, h('span', { class: 'dot', 'aria-hidden': 'true' }), h('span', { class: 'cd-live-w' }, 'Live'));
+  const side = h('span', { class: 'cd-side' }, kindSel, h('span', { class: 'seg' }, errBtn, pauseBtn), newBtn, liveDot);
+  const csv = csvButton({ label: 'Download CSV', onClick: () => downloadCsv(csvFilename('sentry-mate', id, 'feed'), buf.rows(), COLUMNS[kind].filter((c) => c.csv !== false).map((c) => ({ label: c.label, value: c.csv || ((r) => r[c.key]) }))) });
+  side.append(csv);
+  const filters = () => ({ ...(kindSel.value ? { kind: kindSel.value } : {}), ...(errBtn.getAttribute('aria-pressed') === 'true' ? { errors: 'true' } : {}) });
+  const table = windowTable(ctx, {
+    title: `What came in`, icon: 'pulse', cls: 'cd-table', columns: COLUMNS[kind] || COLUMNS.tiles, limit: 100, side,
+    search: { label: `Search the ${unitOf(kind, 2)}`, placeholder: SEARCH[kind] || 'Search' },
+    boxLabel: `The newest ${unitOf(kind, 2)}`,
+    load: async (p) => {
+      const params = { ...filters(), ...(p.q ? { q: p.q } : {}) };
+      if (!buf.same(params)) { buf.reset(params); pending = 0; paintNew(); }
+      await buf.ensure(p.offset + p.limit);
+      const rows = buf.rows();
+      if (rows[0]) newest = Math.max(newest, rows[0].seq);
+      const total = Math.min(WINDOW, last?.matching ?? rows.length);
+      return { items: rows.slice(p.offset, p.offset + p.limit), next: null, offset: p.offset, total: Math.max(total, rows.length) };
+    },
+    empty: () => emptyState({ title: `No ${unitOf(kind, 2)} kept`, text: last?.kept ? 'None of the kept items match the search or filters: clear them to see every item.' : 'Nothing came in on this connection since the server started (the list is kept in memory, the newest 2,000), or it is off.' }),
+    onError: (e) => fail(e),
+    note: `The newest 2,000 ${unitOf(kind, 2)} this connection had since the server started, newest first, kept in memory only. Nothing secret is kept; a car’s position only for whoever may see the car. Times on this computer’s clock (${tzName(LOCAL)}).`,
+  });
+  const errLine = h('p', { class: 'note warn cd-err', hidden: true });
+  function fail(e) { errLine.hidden = false; errLine.textContent = errorWords(e).text; }
+  const apply = () => { buf.reset(null); pending = 0; paintNew(); table.setParams({ _f: JSON.stringify(filters()) }).catch(fail); };
+  const box = () => table.el.querySelector('.vl-box');
+  const atTop = () => (box()?.scrollTop || 0) < 4;
+  function paintNew() {
+    newBtn.hidden = !pending;
+    newBtn.textContent = pending ? `${n0(pending)} new · show` : '';
+  }
+  async function putIn() {
+    pending = 0; paintNew();
+    await catchUp(true);
+    box()?.scrollTo?.({ top: 0 });
+  }
+  let catching = null;
+  async function catchUp(force = false) {
+    if (catching) return catching;
+    catching = (async () => {
+      try {
+        const params = buf.rows().length || newest ? { ...filters(), ...(table.params().q ? { q: table.params().q } : {}) } : null;
+        if (!params) return;
+        const pg = await ctx.api.get(path, { ...params, since: newest, limit: PAGE }, { signal });
+        last = pg; paintFigures();
+        if (!pg.items.length) return;
+        if (pg.next) { buf.reset(null); newest = 0; await table.refresh(); return; }
+        if (!force && (paused || !atTop())) { pending += pg.items.length; paintNew(); newest = Math.max(newest, pg.items[0].seq); buf.prepend(pg.items); return; }
+        buf.prepend(pg.items);
+        newest = Math.max(newest, pg.items[0].seq);
+        await table.refresh();
+        errLine.hidden = true;
+      } catch (e) { if (e?.name !== 'AbortError') fail(e); } finally { catching = null; }
+    })();
+    return catching;
+  }
+  // a held update (scrolled down) goes in when the list is back at its top
+  box()?.addEventListener('scroll', () => { if (pending && !paused && atTop()) putIn(); }, { passive: true, signal });
+  follow(ctx.api, {
+    type: 'feed', signal, pollMs: 5000,
+    pick: (d) => d?.seqs?.[id] ?? 0,
+    load: () => ctx.api.get(path, { limit: 1 }, { signal }).then((pg) => pg.seq),
+    onValue: (seq) => { if (seq > newest && newest) catchUp(); },
+    onLive: (up) => { liveDot.classList.toggle('is-down', !up); liveDot.title = up ? 'New items come in as they arrive.' : 'The live stream is down: read every few seconds meanwhile.'; },
+  });
+  const el = h('div', { class: 'cd-body' },
+    panel({ title: 'Counts', icon: 'stats', cls: 'cd-counts' }, figs),
+    errLine, table.el);
+  return { el, ready: table.ready };
+}
+
+/* ---------------------------------------------------------------------- a CAN Bridge: the car's logs */
+
+const RESULT_WORDS = { verified: ['Verified', 'live'], failed: ['Failed', 'danger'], unsigned: ['Unsigned', 'warm'], could_not_sign: ['Could not sign', 'warm'], waiting: ['Waiting', 'plain'] };
+const seqOf = (name) => { const m = /_(\d+)\.log\.xz$/.exec(name || ''); return m ? m[1] : null; };
+
+function dlLinks(ctx, car, r) {
+  const base = `cars/${enc(car)}/logs/files/${enc(r.name)}`;
+  const a = (as, text, title) => h('a', { class: 'cd-dl', href: ctx.api.url(base, as === 'log' ? {} : { as }), download: '', rel: 'nofollow', title }, text);
+  return h('span', { class: 'cd-dls' }, a('log', '.log.xz', 'The log exactly as uploaded'), a('candump', 'candump', 'Its frames as candump text'), a('sidecar', '.json', 'Its sidecar'));
+}
+
+function logsView(ctx, car, { key: wantKey = null } = {}, signal) {
+  const path = `cars/${enc(car)}/logs`;
+  let totals = null, windowAt = 0, cursors = [undefined], keys = [], carName = car;
+  const named = ctx.api.get(`cars/${enc(car)}`, null, { signal }).then((c) => { carName = c?.name || car; }).catch(() => {});
+  const buf = held({ keyOf: (r) => r.name, fetch: (after, params) => ctx.api.get(path, { ...params, limit: PAGE, ...(after ? { after } : {}) }, { signal }) });
+
+  // the line over everything: how many, how big, kept as recorded
+  const headLine = h('p', { class: 'cd-lede' });
+  const figs = h('div', { class: 'cd-figs', role: 'list' });
+  const fig = (label, tone) => { const v = h('span', { class: 'cd-fig-v' }); const s = h('span', { class: 'cd-fig-s' }); figs.append(h('div', { class: ['cd-fig', tone && `cd-fig--${tone}`], role: 'listitem' }, h('span', { class: 'cd-fig-k' }, label), v, s)); return { v, s }; };
+  const fV = fig('Verified', 'live'), fF = fig('Failed', 'danger'), fU = fig('Unsigned', 'warm'), fW = fig('Waiting');
+  const keySel = h('select', { class: 'select cd-sel cd-key', 'aria-label': 'Car key', onchange: () => apply() }, h('option', { value: '' }, 'Every key'));
+  const resSel = h('select', { class: 'select cd-sel cd-result', 'aria-label': 'Check result', onchange: () => apply() },
+    h('option', { value: '' }, 'Every result'), Object.entries(RESULT_WORDS).map(([v, [w]]) => h('option', { value: v }, w)));
+  const filters = () => ({ ...(keySel.value ? { key: keySel.value } : {}), ...(resSel.value ? { result: resSel.value } : {}) });
+  const shown = h('span', { class: 'cd-shown' });
+  const older = h('button', { class: 'btn btn--sm', type: 'button', onclick: () => move(1) }, 'Older 2,000', icon('chev-r', 'ico--sm'));
+  const newer = h('button', { class: 'btn btn--sm', type: 'button', onclick: () => move(-1) }, icon('chev-l', 'ico--sm'), 'Newer');
+  const liveDot = h('span', { class: 'cd-live' }, h('span', { class: 'dot', 'aria-hidden': 'true' }), h('span', { class: 'cd-live-w' }, 'Live'));
+
+  let table = null;
+  async function readTotals(q = table?.params().q) {
+    totals = await ctx.api.get(`${path}/totals`, { ...filters(), ...(q ? { q } : {}) }, { signal });
+    if (!keys.length && totals.keys?.length) {
+      keys = totals.keys;
+      replace(keySel, h('option', { value: '' }, 'Every key'), keys.map((k) => h('option', { value: k }, k)));
+      keySel.hidden = keys.length < 2 && !wantKey;
+      if (wantKey && keys.includes(wantKey)) keySel.value = wantKey;
+    }
+    paintTotals();
+  }
+  function paintTotals() {
+    if (!totals) return;
+    const t = totals;
+    headLine.textContent = `${n0(t.count)} ${t.count === 1 ? 'log' : 'logs'}, ${format(t.bytes, 'bytes')} in all. Kept exactly as recorded: a log is checked (its signature, hash and chain) and never changed; a download is the file as the CAN Bridge sent it.`;
+    fV.v.textContent = n0(t.verified); fV.s.textContent = `${n0(t.used)} used in the history`;
+    fF.v.textContent = n0(t.failed + (t.could_not_sign || 0)); fF.s.textContent = t.could_not_sign ? `${n0(t.could_not_sign)} could not be signed` : 'their data is not used';
+    fU.v.textContent = n0(t.unsigned); fU.s.textContent = 'without a signature';
+    fW.v.textContent = n0(t.waiting); fW.s.textContent = 'for their sidecar';
+    paintShown();
+  }
+  function paintShown() {
+    const n = totals?.count ?? 0;
+    const a = windowAt * WINDOW;
+    const inWin = Math.max(0, Math.min(WINDOW, n - a));
+    shown.textContent = n ? `${n0(inWin)} of ${n0(n)} (${windowAt ? `${n0(a + 1)} to ${n0(a + inWin)}, older` : `the newest ${n0(inWin)}`})` : '';
+    older.disabled = a + WINDOW >= n;
+    newer.disabled = windowAt === 0;
+    newer.hidden = windowAt === 0 && older.disabled;
+    older.hidden = older.disabled && windowAt === 0;
+  }
+  async function move(step) {
+    if (step > 0) {
+      // the next window starts where this one's 2,000th row ends
+      await buf.ensure(WINDOW);
+      if (!buf.after()) return;
+      cursors[windowAt + 1] = buf.after();
+    }
+    windowAt = Math.max(0, windowAt + step);
+    buf.reset(null);
+    paintShown();
+    await table.setParams({ _w: String(windowAt) });
+    table.el.querySelector('.vl-box')?.scrollTo?.({ top: 0 });
+  }
+  const columns = [
+    { key: 'start', label: 'Started', render: (r) => cell(atShort(r.start_ms), seqOf(r.name) ? `#${seqOf(r.name)}` : null), csv: (r) => r.start_ms },
+    { key: 'car', label: 'Car', cls: 'cd-key-cell', render: (r) => cell(carName, r.key, 'cd-mono-sub'), csv: (r) => r.key },
+    { key: 'check', label: 'Check', render: (r) => { const [w, tone] = RESULT_WORDS[r.result] || [words(r.result), 'plain']; return h('span', { class: 'cell-text' }, h('span', { class: 'main' }, tag(w, tone)), h('span', { class: 'sub', title: r.reason || '' }, r.reason || (r.unsigned_kind ? words(r.unsigned_kind) : r.result === 'verified' ? 'Signature, hash and chain good' : DASH))); }, csv: (r) => r.result },
+    { key: 'used', label: 'Used', render: (r) => cell(r.used ? (r.override_use ? 'Yes, on an admin’s word' : 'Yes') : 'No', r.decoded === 'decoded' ? `${n0(r.samples)} samples` : r.decoded === 'left_out' ? 'Left out' : 'Not worked on yet'), csv: (r) => r.used },
+    { key: 'size', label: 'Size', num: true, render: (r) => cell(r.size_bytes != null ? format(r.size_bytes, 'bytes') : DASH), csv: (r) => r.size_bytes },
+    { key: 'format', label: 'Format', render: (r) => cell(r.format ? cap(r.format) : DASH, [r.closed_because ? `closed: ${r.closed_because}` : null, r.app_version ? `app ${r.app_version}` : null].filter(Boolean).join(' · ') || null), csv: (r) => r.format },
+    { key: 'arrived', label: 'Arrived', render: (r) => cell(atShort(r.arrived_ms), r.decoded_ms ? `worked on ${rel(r.decoded_ms, ctx.api.now())}` : null), csv: (r) => r.arrived_ms },
+    { key: 'dl', label: 'Download', render: (r) => dlLinks(ctx, car, r), csv: false },
+  ];
+  const side = h('span', { class: 'cd-side' }, keySel, resSel, liveDot);
+  table = windowTable(ctx, {
+    title: 'Logs', icon: 'logs', cls: 'cd-table cd-logs', columns, limit: 100, side,
+    search: { label: 'Search the logs', placeholder: 'Log name or key' },
+    boxLabel: 'The car’s logs, newest first',
+    csv: (p) => ctx.api.csvUrl(path, Object.fromEntries(Object.entries(p).filter(([k]) => !k.startsWith('_')))),
+    load: async (p) => {
+      // the filters as the API reads them; the window is where the cursor starts, not a filter
+      const params = { ...filters(), ...(p.q ? { q: p.q } : {}) };
+      const mark = { ...params, w: windowAt };
+      if (!buf.same(mark)) buf.reset(params, cursors[windowAt], mark);
+      if (!totals || totals._for !== JSON.stringify(params)) { await readTotals(p.q || null); totals._for = JSON.stringify(params); }
+      await buf.ensure(p.offset + p.limit);
+      const rows = buf.rows();
+      const n = totals?.count ?? rows.length;
+      const total = Math.max(rows.length, Math.min(WINDOW, n - windowAt * WINDOW));
+      return { items: rows.slice(p.offset, p.offset + p.limit), next: null, offset: p.offset, total };
+    },
+    empty: () => emptyState({ title: 'No logs', text: totals?.count === 0 && !Object.keys(filters()).length ? 'This car’s CAN Bridge has sent no log yet.' : 'No log matches these filters: choose every key and every result, or clear the search.' }),
+    onError: (e) => { errLine.hidden = false; errLine.textContent = errorWords(e).text; },
+  });
+  const errLine = h('p', { class: 'note warn cd-err', hidden: true });
+  const apply = () => { windowAt = 0; cursors = [undefined]; buf.reset(null); totals = null; table.setParams({ _f: JSON.stringify(filters()) }).catch(() => {}); };
+  const atTop = () => (table.el.querySelector('.vl-box')?.scrollTop || 0) < 4;
+
+  // a new log: the newest page again, its new rows on top (only in the newest window)
+  let lastSeen = null;
+  async function newLogs() {
+    if (windowAt !== 0 || !atTop()) return;
+    try {
+      const q = table.params().q;
+      const pg = await ctx.api.get(path, { ...filters(), ...(q ? { q } : {}), limit: 100 }, { signal });
+      const added = buf.prepend(pg.items);
+      await readTotals(); totals._for = JSON.stringify({ ...filters(), ...(q ? { q } : {}) });
+      if (added) await table.refresh();
+    } catch (e) { if (e?.name !== 'AbortError') { errLine.hidden = false; errLine.textContent = errorWords(e).text; } }
+  }
+  follow(ctx.api, {
+    type: 'connections', signal, pollMs: 15000,
+    pick: (d) => (d?.connections || []).find((c) => c.id === `smo:${car}`) || null,
+    onValue: (c) => {
+      const mark = c ? `${c.newest_log_ms}|${c.day?.count}` : null;
+      if (lastSeen != null && mark !== lastSeen) newLogs();
+      lastSeen = mark;
+    },
+    onLive: (up) => liveDot.classList.toggle('is-down', !up),
+  });
+
+  const win = windowTool(ctx, car, () => keys, () => keySel.value || keys[0] || null);
+  const el = h('div', { class: 'cd-body' },
+    panel({ title: 'Received logs', icon: 'logs', cls: 'cd-counts', side: h('span', { class: 'cd-pager' }, shown, newer, older) }, headLine, figs),
+    errLine, table.el, win.el);
+  return { el, ready: Promise.all([named, table.ready]).then(() => win.paint()) };
+}
+
+/* ---------------------------------------------------------------------- Download a window */
+
+function localValue(ms) {
+  const p = zonedParts(ms, LOCAL);
+  const z = (n, w = 2) => String(n).padStart(w, '0');
+  return `${z(p.year, 4)}-${z(p.month)}-${z(p.day)}T${z(p.hour)}:${z(p.minute)}`;
+}
+function fromLocal(v) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(v || '');
+  if (!m) return null;
+  return zonedToMs({ year: +m[1], month: +m[2], day: +m[3], hour: +m[4], minute: +m[5] }, LOCAL);
+}
+
+function windowTool(ctx, car, keysOf, keyNow) {
+  const keySel = h('select', { class: 'select', id: 'cd-w-key', onchange: () => paint() });
+  const from = h('input', { class: 'input', type: 'datetime-local', id: 'cd-w-from', oninput: () => paint() });
+  const to = h('input', { class: 'input', type: 'datetime-local', id: 'cd-w-to', oninput: () => paint() });
+  const raw = h('a', { class: 'btn btn--primary', href: '#', download: '' }, icon('download', 'ico--sm'), 'Raw frames (candump)');
+  const sig = h('a', { class: 'btn', href: '#', download: '' }, icon('download', 'ico--sm'), 'Decoded signals (CSV)');
+  const msg = h('p', { class: 'note cd-w-msg', role: 'status' });
+  const now = ctx.api.now();
+  from.value = localValue(now - 10 * 60_000);
+  to.value = localValue(now);
+  let keysKey = '';
+  function paint() {
+    const keys = keysOf();
+    if (keys.join('|') !== keysKey) {
+      keysKey = keys.join('|');
+      const v = keySel.value || keyNow();
+      replace(keySel, keys.map((k) => h('option', { value: k }, k)));
+      if (v && keys.includes(v)) keySel.value = v;
+    }
+    const a = fromLocal(from.value), b = fromLocal(to.value);
+    let why = null;
+    if (!keySel.value) why = 'This car has no CAN key yet.';
+    else if (a == null || b == null) why = 'Give a start and an end.';
+    else if (b <= a) why = 'The end must be after the start.';
+    else if (b - a > WINDOW_MAX_MS) why = 'A window is at most 6 hours long.';
+    for (const [el, as] of [[raw, 'raw'], [sig, 'signals']]) {
+      el.classList.toggle('is-disabled', !!why);
+      el.setAttribute('aria-disabled', String(!!why));
+      el.href = why ? '#' : ctx.api.url(`cars/${enc(car)}/logs/window`, { key: keySel.value, from_ms: a, to_ms: b, as });
+      el.tabIndex = why ? -1 : 0;
+    }
+    msg.classList.toggle('warn', !!why);
+    msg.textContent = why || `From ${at(a)} to ${at(b)} ${tzName(LOCAL)}: every frame the key recorded, every CAN id; ids the car’s DBC does not know are marked UNKNOWN. Or the decoded signals, a row each time a value changes. Each download is in the audit log.`;
+  }
+  const block = (e) => { if (e.currentTarget.getAttribute('aria-disabled') === 'true') e.preventDefault(); };
+  raw.addEventListener('click', block); sig.addEventListener('click', block);
+  const lab = (forId, text, input) => h('label', { class: 'cd-w-field', for: forId }, h('span', { class: 'form-label' }, text), input);
+  const el = panel({ title: 'Download a window', icon: 'download', cls: 'cd-window', id: 'cd-window' },
+    h('p', { class: 'note' }, 'To look into a CAN update: pick a key and a window of up to 6 hours, in this computer’s time (', tzName(LOCAL), '), and download what the CAN Bridge recorded in it.'),
+    h('div', { class: 'cd-w-row' }, lab('cd-w-key', 'Car key', keySel), lab('cd-w-from', 'From', from), lab('cd-w-to', 'To', to)),
+    h('div', { class: 'cd-w-acts' }, raw, sig), msg);
+  return { el, paint };
+}
+
+/* ---------------------------------------------------------------------- the view */
+
+/**
+ * One connection's view: connectionView(ctx, id, { key, onBack }) -> { el, load() (the first read), destroy() }.
+ * `key`: a CAN key to start the logs on (from Data health).
+ */
+export function connectionView(ctx, id, { key = null, onBack }) {
+  const ctl = new AbortController();
+  const signal = ctl.signal;
+  const { kind, car } = connKind(id);
+  const hd = head(ctx, id, onBack);
+  let body = null;
+  if (kind === 'smo') body = logsView(ctx, car, { key }, signal);
+  else if (HAS_FEED.has(kind)) body = feedView(ctx, id, kind, signal);
+  const none = body ? null : h('div', { class: 'cd-body' }, panel({ title: 'What came in', icon: 'pulse' },
+    emptyState({ title: 'Nothing kept to show', text: kind === 'teslamate_db' ? 'The local TeslaMate database is read now and then to catch up; its reads are counted in the Overview, not listed one by one.' : 'This connection keeps no list of what came in; its counts are in the Overview.' })));
+  const el = h('div', { class: 'cd-wrap', dataset: { kind } }, hd.el, body?.el || none);
+  let gotFirst;
+  const first = new Promise((r) => { gotFirst = r; });
+  follow(ctx.api, {
+    type: 'connections', signal, pollMs: 10_000,
+    load: () => ctx.api.get('integrations/overview', null, { signal }),
+    pick: (d) => d,
+    onValue: (d) => { hd.paint((d?.connections || []).find((c) => c.id === id) || null); gotFirst(); },
+    onError: () => gotFirst(),
+  });
+  const timer = setInterval(() => hd.tick(), 1000);
+  return {
+    el,
+    load: () => Promise.all([first, body?.ready].filter(Boolean)),
+    destroy() { ctl.abort(); clearInterval(timer); },
+  };
+}
+
+// (exported for tests)
+export { held as _held, fromLocal as _fromLocal };
