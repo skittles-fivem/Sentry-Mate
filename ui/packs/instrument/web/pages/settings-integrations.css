@@ -410,10 +410,11 @@
 .cd-headrow { display: flex; align-items: flex-start; justify-content: space-between; gap: round(1rem, var(--e)); min-width: 0; }
 .cd-name { display: flex; flex-direction: column; gap: round(0.25rem, var(--e)); min-width: 0; }
 .cd-title { margin: 0; font-family: var(--font-display); font-size: 1.375rem; font-weight: 500; overflow-wrap: anywhere; --LH: round(calc(1.25 * 1em), 2px); }
-.cd-st { display: inline-flex; align-items: center; gap: round(0.5rem, var(--e)); color: var(--text-2); font-size: max(0.84375rem, var(--fs-floor)); }
+/* the lines filled once the connection is read keep their height from the start (no jump as it loads) */
+.cd-st { min-height: round(1.25rem, var(--e)); display: inline-flex; align-items: center; gap: round(0.5rem, var(--e)); color: var(--text-2); font-size: max(0.84375rem, var(--fs-floor)); }
 .cd-st .co-light { align-self: center; }
 .cd-word { font-weight: 600; color: var(--text); }
-.cd-contact { color: var(--text-3); font-size: max(0.78125rem, var(--fs-floor)); }
+.cd-contact { min-height: round(1.25rem, var(--e)); color: var(--text-3); font-size: max(0.78125rem, var(--fs-floor)); }
 .cd-settings { flex: none; }
 .cd-body { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
 .cd-body > .panel { margin: 0; }
@@ -424,10 +425,10 @@
 .cd-fig--danger { border-left-color: var(--danger); }
 .cd-fig--warm { border-left-color: var(--warm); }
 .cd-fig-k { font-size: max(0.71875rem, var(--fs-floor)); color: var(--text-3); text-transform: uppercase; letter-spacing: 0.06em; font-weight: 600; }
-.cd-fig-v { font-family: var(--font-display); font-size: 1.25rem; font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.cd-fig-s { font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); overflow-wrap: anywhere; }
-.cd-pager { display: inline-flex; align-items: center; gap: round(0.5rem, var(--e)); flex-wrap: wrap; justify-content: flex-end; }
-.cd-shown { color: var(--text-3); font-size: max(0.78125rem, var(--fs-floor)); font-variant-numeric: tabular-nums; }
+.cd-fig-v { min-height: round(1.875rem, var(--e)); font-family: var(--font-display); font-size: 1.25rem; font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cd-fig-s { min-height: round(1.125rem, var(--e)); font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); overflow-wrap: anywhere; }
+.cd-pager { min-height: round(1.875rem, var(--e)); display: inline-flex; align-items: center; gap: round(0.5rem, var(--e)); flex-wrap: wrap; justify-content: flex-end; }
+.cd-shown { min-height: round(1.125rem, var(--e)); color: var(--text-3); font-size: max(0.78125rem, var(--fs-floor)); font-variant-numeric: tabular-nums; }
 .cd-side { display: inline-flex; align-items: center; gap: round(0.5rem, var(--e)); flex-wrap: wrap; }
 .cd-sel { height: round(1.75rem, var(--e)); padding-left: round(0.5rem, var(--e)); border-radius: round(0.5rem, var(--e)); font-size: max(0.78125rem, var(--fs-floor)); background-position: calc(100% - round(1.0625rem, var(--e))) round(0.6875rem, var(--e)), calc(100% - round(0.75rem, var(--e))) round(0.6875rem, var(--e)); }
 .cd-key { max-width: round(14rem, var(--e)); }
@@ -463,7 +464,7 @@
 :root[data-phone] .cd-figs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 :root[data-phone] .cd-side { width: 100%; }
 :root[data-phone] .cd-side .cd-sel { flex: 1 1 100%; width: 100%; max-width: none; height: var(--tap); min-width: 0; font-size: 1rem; }
-:root[data-phone] .cd-fig-v { white-space: normal; overflow-wrap: anywhere; font-size: 1.125rem; }
+:root[data-phone] .cd-fig-v { min-height: round(1.625rem, var(--e)); white-space: normal; overflow-wrap: anywhere; font-size: 1.125rem; }
 :root[data-phone] .cd-side .seg { flex: 1 1 100%; }
 :root[data-phone] .cd-side .seg-btn { flex: 1 1 auto; justify-content: center; height: auto; }
 :root[data-phone] .cd-pager { justify-content: flex-start; }
