@@ -242,6 +242,8 @@ impl CarMeta {
                 last_ms: &mut self.tmlocal_last_ms,
                 received_ms: &mut self.tmlocal_received_ms,
             }),
+            // no car's input
+            model::Input::WallConnector => None,
         }
     }
 
@@ -252,6 +254,7 @@ impl CarMeta {
             model::Input::TeslaApi => Some(&self.api_days),
             model::Input::TeslafiApi => Some(&self.teslafi_days),
             model::Input::TeslamateLocal => Some(&self.tmlocal_days),
+            model::Input::WallConnector => None,
         }
     }
 
@@ -262,6 +265,7 @@ impl CarMeta {
             model::Input::TeslaApi => (self.api_last_ms, self.api_received_ms),
             model::Input::TeslafiApi => (self.teslafi_last_ms, self.teslafi_received_ms),
             model::Input::TeslamateLocal => (self.tmlocal_last_ms, self.tmlocal_received_ms),
+            model::Input::WallConnector => (None, None),
         }
     }
 
@@ -1115,6 +1119,7 @@ fn api_key(car: CarId, input: model::Input, d: u32) -> String {
         model::Input::TeslaApi => "api",
         model::Input::TeslafiApi => "teslafi_api",
         model::Input::TeslamateLocal => "teslamate_local",
+        model::Input::WallConnector => "wall_connector",
     };
     format!("car/{car}/{word}/{d}")
 }
@@ -1241,6 +1246,7 @@ fn api_meta_key(car: CarId, input: model::Input) -> Option<String> {
         model::Input::TeslaApi => Some(format!("car/{car}/api_meta")),
         model::Input::TeslafiApi => Some(format!("car/{car}/teslafi_api_meta")),
         model::Input::TeslamateLocal => Some(format!("car/{car}/teslamate_local_api_meta")),
+        model::Input::WallConnector => None,
     }
 }
 
@@ -1271,7 +1277,7 @@ pub struct TeslafiOffCan {
 /// Tesla API (kept in its `api_meta`).
 fn off_can_key(car: CarId, input: model::Input) -> Option<String> {
     match input {
-        model::Input::Smo | model::Input::TeslaApi => None,
+        model::Input::Smo | model::Input::TeslaApi | model::Input::WallConnector => None,
         model::Input::TeslafiApi => Some(format!("car/{car}/teslafi_off_can")),
         model::Input::TeslamateLocal => Some(format!("car/{car}/teslamate_local_off_can")),
     }
