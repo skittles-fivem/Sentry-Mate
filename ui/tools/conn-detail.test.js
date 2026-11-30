@@ -1,7 +1,8 @@
 // Settings: Integrations, a connection's own view (?conn=), in Chromium on the dev API server, every built-in pack
 // (Instrument; the others are archived): a feed that is empty when it opens still goes live once items come; items
 // that came while the list was paused wait behind "N new · show" and go on top, once each, when it goes on; and a link
-// to one CAN key's logs (Data health) reads that key's logs from the first read on, its CSV too.
+// to one CAN key's logs (Data health) reads that key's logs from the first read on, its CSV too; a key the car does
+// not have reads as every key.
 // Run: node --test ui/tools/conn-detail.test.js. `PACKS=a,b` runs only those. Skipped when Playwright is not installed.
 'use strict';
 
@@ -131,6 +132,20 @@ for (const pack of PACKS) {
         assert.ok(keysShown.length && keysShown.every((k) => k.trim() === key), `${pack}: rows of that key only`);
         const csv = await page.locator('.cd-logs a[href*="format=csv"]').first().getAttribute('href');
         assert.match(csv, new RegExp(`key=${encodeURIComponent(key)}`), `${pack}: the CSV is of the key: ${csv}`);
+        assert.deepEqual(errors, []);
+        await page.close();
+        await context.unroute((u) => u.pathname === '/api/v1/cars/c1/logs');
+      }
+
+      // 4. a link to a key the car does not have: the logs read as every key, with no error line
+      {
+        const { page, errors } = await open(context, `${server.origin}/settings/integrations?conn=smo:c1&key=cbk_00000000`);
+        await page.waitForSelector('.cd-logs tr[data-vl-row]', { timeout: 30000 });
+        await page.waitForTimeout(500);
+        assert.equal(await page.locator('.cd-key').inputValue(), '', `${pack}: every key`);
+        const shownErrors = await page.$$eval('.cd-err', (els) => els.filter((e) => !e.hidden).map((e) => e.textContent));
+        assert.ok(await page.locator('.cd-err').count() > 0, `${pack}: the logs view has an error line`);
+        assert.deepEqual(shownErrors, [], `${pack}: no error line shown`);
         assert.deepEqual(errors, []);
         await page.close();
       }

@@ -355,8 +355,14 @@ function logsView(ctx, car, { key: wantKey = null } = {}, signal) {
   const liveDot = h('span', { class: 'cd-live' }, h('span', { class: 'dot', 'aria-hidden': 'true' }), h('span', { class: 'cd-live-w' }, 'Live'));
 
   let table = null;
+  // the totals of the filters as they are (`_for` says which); true when the wanted key is not one of the car's: it
+  // is let go (every key), and the caller reads again
   async function readTotals(q = table?.params().q) {
-    totals = await ctx.api.get(`${path}/totals`, { ...filters(), ...(q ? { q } : {}) }, { signal });
+    const params = { ...filters(), ...(q ? { q } : {}) };
+    const t = await ctx.api.get(`${path}/totals`, params, { signal });
+    t._for = JSON.stringify(params);
+    totals = t;
+    let again = false;
     if (!keys.length && totals.keys?.length) {
       keys = totals.keys;
       const v = keySel.value;
@@ -364,9 +370,10 @@ function logsView(ctx, car, { key: wantKey = null } = {}, signal) {
       keySel.hidden = keys.length < 2 && !wantKey;
       // the wanted key kept (it is the filter the rows were read with); one the car does not have reads as every key
       if (v && keys.includes(v)) keySel.value = v;
-      else if (v) { keySel.value = ''; queueMicrotask(apply); }
+      else if (v) { keySel.value = ''; again = true; }
     }
     paintTotals();
+    return again;
   }
   function paintTotals() {
     if (!totals) return;
@@ -421,11 +428,18 @@ function logsView(ctx, car, { key: wantKey = null } = {}, signal) {
     csv: (p) => ctx.api.csvUrl(path, { ...filters(), ...(p.q ? { q: p.q } : {}) }),
     load: async (p) => {
       // the filters as the API reads them; the window is where the cursor starts, not a filter
-      const params = { ...filters(), ...(p.q ? { q: p.q } : {}) };
+      let params = { ...filters(), ...(p.q ? { q: p.q } : {}) };
+      if (!totals || totals._for !== JSON.stringify(params)) {
+        // a wanted key the car does not have: the same read goes on with every key
+        if (await readTotals(p.q || null)) {
+          params = { ...filters(), ...(p.q ? { q: p.q } : {}) };
+          await readTotals(p.q || null);
+        }
+      }
       const mark = { ...params, w: windowAt };
       if (!buf.same(mark)) buf.reset(params, cursors[windowAt], mark);
-      if (!totals || totals._for !== JSON.stringify(params)) { await readTotals(p.q || null); totals._for = JSON.stringify(params); }
       await buf.ensure(p.offset + p.limit);
+      errLine.hidden = true;
       const rows = buf.rows();
       const n = totals?.count ?? rows.length;
       const total = Math.max(rows.length, Math.min(WINDOW, n - windowAt * WINDOW));
@@ -451,7 +465,8 @@ function logsView(ctx, car, { key: wantKey = null } = {}, signal) {
       const whole = pg.items.length && !pg.items.some((r) => buf.rows().some((x) => x.name === r.name));
       if (whole) buf.reset(null);
       const added = whole ? 1 : buf.prepend(pg.items);
-      await readTotals(); totals._for = JSON.stringify({ ...filters(), ...(q ? { q } : {}) });
+      if (await readTotals(q)) { apply(); return; }
+      errLine.hidden = true;
       if (added) await table.refresh();
     } catch (e) { if (e?.name !== 'AbortError') { errLine.hidden = false; errLine.textContent = errorWords(e).text; } }
   }
