@@ -6,8 +6,11 @@ import http.client
 import json
 import time
 import unittest
+from types import SimpleNamespace
 
+from mockapi import live
 from mockapi.events import diff
+from mockapi.util import MIN
 
 from .helpers import NOW, ServerCase
 
@@ -201,6 +204,45 @@ class EventDeltas(ServerCase):
             for k, v in n.items():
                 walk(v, [k])
         self.assertTrue(seen)
+
+
+class ChargeBlock(unittest.TestCase):
+    """The charge block as the server works it out, on a made-up charge."""
+
+    def charge(self, data_end):
+        curve = {"power_kw": 11.0, "volts_v": 238, "amps_a": 16.0, "phases": 3, "pilot_a": 16}
+        return SimpleNamespace(kind="charge", ckind="ac", id="ch1", target=90, soc0=25.0, usable=75.0,
+                               data_end=data_end, curve=lambda t: curve, soc_at=lambda t: 25.0)
+
+    def block(self, cur, tv, t):
+        h = SimpleNamespace(car=SimpleNamespace(charge_limit=90))
+        return live.charge_now(None, h, cur, cur, tv, tv, t, {})
+
+    def test_the_time_to_full_counts_down_from_the_newest_sample_and_a_passed_end_is_none(self):
+        t0 = 1_000 * MIN
+        ch = self.charge(data_end=t0 + 10 * MIN)
+        # read as it is made: 48.75 kWh at 11 kW, 266 min
+        b = self.block(ch, t0, t0)
+        self.assertEqual((b["to_full_min"]["value"], b["finish_ms"]), (266, t0 + int(48.75 / 11 * 60 * MIN)))
+        # the logs stopped 10 minutes in and it is read 70 minutes later: the end stays, the time goes down
+        b = self.block(ch, t0 + 80 * MIN, t0 + 80 * MIN)
+        finish = t0 + 10 * MIN + int(48.75 / 11 * 60 * MIN)
+        self.assertEqual(b["finish_ms"], finish)
+        self.assertEqual(b["to_full_min"], {"value": round((finish - t0 - 80 * MIN) / MIN), "at_ms": t0 + 10 * MIN})
+        # read after that end, still at 25 %: no time to full, no end
+        b = self.block(ch, t0 + 400 * MIN, t0 + 400 * MIN)
+        self.assertIsNone(b["to_full_min"])
+        self.assertIsNone(b["finish_ms"])
+        self.assertEqual(b["to_full_kwh"]["value"], 48.75)
+
+    def test_a_car_waiting_or_done_has_no_charge_figures(self):
+        for plugged, status in (("before", "about_to_charge"), ("after", "complete")):
+            cur = SimpleNamespace(kind="parked", plugged=plugged, charge=self.charge(data_end=0))
+            b = self.block(cur, 5 * MIN, 5 * MIN)
+            self.assertEqual(b["status"]["value"], status)
+            for k in ("added_kwh", "to_full_kwh", "to_full_min", "finish_ms", "target_pct", "to_full_kwh_basis",
+                      "to_full_basis"):
+                self.assertIsNone(b[k], (status, k))
 
 
 class Delta(unittest.TestCase):

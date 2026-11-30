@@ -581,23 +581,41 @@ struct ChargeCtx<'a> {
 /// A figure with when and from where.
 type Figure = Option<(f64, At)>;
 
-/// How old the car's own time to full may be against the newest sample before it is not used (ms).
+/// How old the car's own time to full may be by the wall clock before it is not used (ms).
 const CAR_ETA_FRESH_MS: u64 = 600_000;
+
+/// The time to full from the wall clock now, and when the charge is done, of a figure of `minutes` made at `made`:
+/// the time counts down from the figure's own time, so a Now that stopped (a quiet AC charge, logs that come late)
+/// does not move the end later. A figure whose end has passed while the charge is not done says nothing any more
+/// (it is dropped: not a "0 min" or "done now" the car has not reached). A charge that is done (0 min) has no end.
+fn time_left(minutes: f64, made: u64, now: u64) -> Option<(f64, Option<u64>)> {
+    if minutes <= 0.0 {
+        return Some((0.0, None));
+    }
+    let finish = made + (minutes * 60_000.0) as u64;
+    let left = finish.checked_sub(now).filter(|l| *l > 0)?;
+    Some(((left as f64 / 60_000.0).round().max(1.0), Some(finish)))
+}
 
 /// The figures of a charge under way: the energy added, the energy still to add, the time to full, and what they rest
 /// on ([`charge_eta`]).
-fn charge_figures(e: &Engine, car: CarId, x: &ChargeCtx) -> QResult<(Figure, Figure, Figure, charge_eta::Eta)> {
+fn charge_figures(
+    e: &Engine,
+    car: CarId,
+    x: &ChargeCtx,
+) -> QResult<(Figure, Figure, Figure, Option<u64>, charge_eta::Eta)> {
     let s = x.s;
-    let mine = At(x.now, model::Origin::Smo);
+    // (a figure worked out here is of the newest sample it was worked out from)
+    let mine = At(x.at, model::Origin::Smo);
     let test = super::health_test::ongoing(e, car, x.now)?.is_some_and(|(t, _)| t.phase == model::HealthPhase::Charge);
     let learned = charge_eta::learned(e, car, x.current.map(|c| c.id), x.now).ok();
     // the pack's own usable energy (full pack less the buffer), else what this car's charges say it is
     let own = s.extra.full_pack_kwh.zip(s.extra.buffer_kwh).map(|(f, b)| f - b).filter(|u| (10.0..250.0).contains(u));
     let usable = own.or_else(|| learned.as_ref().and_then(|l| l.usable_kwh));
     // the car's own time to full: CAN's (while fresh), else the Tesla API's; a 0 only when nothing else says
-    let fresh = x.time_at.0 + CAR_ETA_FRESH_MS >= x.at;
-    let can_min = s.extra.time_to_full_min.filter(|_| fresh).map(|m| (m, x.time_at));
-    let api_min = x.api_min.as_ref().map(|v| (v.value, At(v.at_ms, v.origin)));
+    let fresh = |at: At| at.0 + CAR_ETA_FRESH_MS >= x.now;
+    let can_min = s.extra.time_to_full_min.filter(|_| fresh(x.time_at)).map(|m| (m, x.time_at));
+    let api_min = x.api_min.as_ref().map(|v| (v.value, At(v.at_ms, v.origin))).filter(|(_, at)| fresh(*at));
     let car_min = [can_min, api_min].into_iter().flatten().find(|(m, _)| *m > 0.0);
     let eta = charge_eta::Charging {
         soc: s.soc,
@@ -629,11 +647,15 @@ fn charge_figures(e: &Engine, car: CarId, x: &ChargeCtx) -> QResult<(Figure, Fig
         Some(charge_eta::ToAddBasis::Can) => (k, x.to_go_at),
         _ => (k, mine),
     });
-    let to_full_min = eta.minutes.map(|m| match (eta.basis, car_min) {
+    // the time to full counts down from the figure's own time: the car's estimate from when the car sent it, the
+    // learned and the power ones from the sample they were worked out from
+    let figure = eta.minutes.map(|m| match (eta.basis, car_min) {
         (Some(charge_eta::Basis::Car), Some((_, at))) => (m, at),
         _ => (m, mine),
     });
-    Ok((added, to_full_kwh, to_full_min, eta))
+    let left = figure.and_then(|(m, at)| time_left(m, at.0, x.now).map(|(left, finish)| ((left, at), finish)));
+    let (to_full_min, finish_ms) = left.map_or((None, None), |(m, f)| (Some(m), f));
+    Ok((added, to_full_kwh, to_full_min, finish_ms, eta))
 }
 
 /// The car's Now.
@@ -713,7 +735,9 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
     let charging_now = charging || charge_status == Some("charging");
     let limit_pct = vf(s.extra.charge_limit_pct, 0, t("extra.charge_limit_pct"))
         .or_else(|| m.and_then(|m| vf(m.charge_limit_soc, 0, api_at)));
-    let (added, to_full_kwh, to_full_min, eta) = if charging_now {
+    // (while the car does not charge, the charge's figures are all null: a time to full the car still sends after
+    // the charge ended, or before it starts, is no time to full)
+    let (added, to_full_kwh, to_full_min, finish_ms, eta) = if charging_now {
         charge_figures(
             e,
             car,
@@ -730,12 +754,7 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
             },
         )?
     } else {
-        (
-            None,
-            None,
-            vf(s.extra.time_to_full_min, 0, t("extra.time_to_full_min")).map(|x| (x.value, At(x.at_ms, x.origin))),
-            charge_eta::Eta::default(),
-        )
+        (None, None, None, None, charge_eta::Eta::default())
     };
     let charge = ChargeNow {
         status: v(s.extra.charge_status.as_deref().and_then(charge_status_word), t("extra.charge_status"))
@@ -760,9 +779,7 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
         to_full_kwh_basis: eta.to_add_basis.map(charge_eta::ToAddBasis::word),
         to_full_min: to_full_min.map(|(m, at)| V { value: m, at_ms: at.0, origin: at.1 }),
         to_full_basis: eta.basis.map(charge_eta::Basis::word),
-        finish_ms: to_full_min
-            .filter(|_| charging_now && eta.basis.is_some())
-            .map(|(m, _)| now + (m * 60_000.0) as u64),
+        finish_ms,
         charge_id,
     };
     let mut reasons = Vec::new();
@@ -953,6 +970,23 @@ mod tests {
             trim: None,
             off_can: Box::default(),
         }
+    }
+
+    #[test]
+    fn the_time_to_full_counts_down_from_the_figures_own_time_and_a_passed_end_is_dropped() {
+        const MIN: u64 = 60_000;
+        let made = 1_000 * MIN;
+        // read when it was made: the figure itself
+        assert_eq!(time_left(90.0, made, made), Some((90.0, Some(made + 90 * MIN))));
+        // a Now that stopped 30 minutes ago: the end stays where it was and the time left goes down
+        assert_eq!(time_left(90.0, made, made + 30 * MIN), Some((60.0, Some(made + 90 * MIN))));
+        // its end passed while the charge is not done: no figure, not "0 min" or "done now"
+        assert_eq!(time_left(90.0, made, made + 90 * MIN), None);
+        assert_eq!(time_left(90.0, made, made + 200 * MIN), None);
+        // under a minute left is a minute
+        assert_eq!(time_left(90.0, made, made + 89 * MIN + 50_000), Some((1.0, Some(made + 90 * MIN))));
+        // done: 0 min and no end
+        assert_eq!(time_left(0.0, made, made + 200 * MIN), Some((0.0, None)));
     }
 
     fn span(state: State, start_ms: u64, end_ms: u64) -> StateSpan {
