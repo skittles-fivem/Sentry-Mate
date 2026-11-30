@@ -113,6 +113,23 @@ class Cars(ServerCase):
         # a Model S from before the refresh
         self.assertEqual(self.c.get("/api/v1/cars/c3")["vehicle"]["platform"]["value"], "legacy")
 
+    def test_wheels_to_pick_from_and_a_size_that_follows_the_wheel(self):
+        # c2, a Model 3 of 2022: the table's wheels of its model and year; the car's own (Aero 18) marked
+        d = self.c.get("/api/v1/cars/c2")
+        v = d["vehicle"]
+        self.assertEqual([(c["name"], c["wheel_in"], c["detected"]) for c in v["wheel_choices"]],
+                         [("Aero 18", 18, True), ("Sport 19", 19, False), ("Zero-G 20", 20, False)])
+        self.assertFalse(v["wheel_in_from_wheel"])
+        # picked (the wheel and its size in one change): the size follows, and so does the door placard's pressure
+        up = self.c.json("PATCH", "/api/v1/cars/c2", {"version": d["version"], "config": {"wheel": "Sport 19", "wheel_in": 19}})
+        self.assertEqual((up["vehicle"]["wheel_in"]["value"], up["vehicle"]["wheel_in_from_wheel"]), (19, True))
+        self.assertEqual(self.c.get("/api/v1/cars/c2/now")["tyre_recommended_wheel_in"], 19)
+        # a wheel typed under its own name keeps its own size (c3's, saved before the picker, is one)
+        v3 = self.c.get("/api/v1/cars/c3")["vehicle"]
+        self.assertEqual((v3["wheel"]["value"], v3["wheel_in_from_wheel"]), ("21 in Arachnid", False))
+        self.assertIn("Arachnid 21", [c["name"] for c in v3["wheel_choices"]])
+        self.c.json("PATCH", "/api/v1/cars/c2", {"version": up["version"], "config": {"wheel": None, "wheel_in": None}})
+
     def test_owner_keys_are_checked_like_the_server(self):
         d = self.c.get("/api/v1/cars/c1")
         e, _ = self.c.error("PATCH", "/api/v1/cars/c1", 400, "bad_input",

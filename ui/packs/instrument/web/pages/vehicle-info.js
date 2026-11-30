@@ -3,7 +3,9 @@
 // configuration, the VIN, the Tesla API, the owner, an import), how sure it is and the evidence are in the row's
 // hover title, the info toggle (touch screens) and the Change dialog. A low-confidence value is muted with a faint ?. Two inputs that disagree are listed; a fact nothing says
 // is "unknown", never guessed. An admin can type a value over any fact the server takes from the owner
-// (PATCH /cars/{car} { version, config: { key: value } }; null forgets the typed value).
+// (PATCH /cars/{car} { version, config: { key: value } }; null forgets the typed value). Wheels is picked from the
+// common factory wheels of the car's model and year (`vehicle.wheel_choices`), or typed under Other with its own
+// size; one PATCH saves the wheel and its size, and the Wheel size row then follows the wheel (no Change of its own).
 
 import { h, replace } from '../shared/dom.js';
 import { format, convert, toMetric, unitLabel } from '../shared/units.js';
@@ -67,8 +69,9 @@ const GROUPS = [
   ]],
   ['Look', 'car', [
     ['paint', 'Paint', null, { key: 'paint', type: 'text' }],
-    ['wheel', 'Wheels', null, { key: 'wheel', type: 'text' }],
-    ['wheel_in', 'Wheel size', (v) => `${formatNumber(v)} in`, { key: 'wheel_in', type: 'whole', lo: 14, hi: 24 }],
+    ['wheel', 'Wheels', null, { key: 'wheel', type: 'wheel' }],
+    // follows the wheel picked (Change on Wheels; a size of its own only for a wheel typed under Other)
+    ['wheel_in', 'Wheel size', (v) => `${formatNumber(v)} in`],
     ['roof', 'Roof', null, { key: 'roof', type: 'text' }],
     ['spoiler', 'Spoiler', null, { key: 'spoiler', type: 'text' }],
   ]],
@@ -81,6 +84,19 @@ const GROUPS = [
 const LABEL = Object.fromEntries(GROUPS.flatMap(([, , rows]) => rows.map(([k, l]) => [k, l])));
 const WORDS = Object.fromEntries(GROUPS.flatMap(([, , rows]) => rows.map(([k, , w]) => [k, w])));
 const words = (k, v) => (v == null ? null : WORDS[k] ? WORDS[k](v) : typeof v === 'boolean' ? yesNo(v) : typeof v === 'object' ? JSON.stringify(v) : String(v));
+// wheel names compared as the server does: letters and digits only, lower case
+const wheelKey = (s) => String(s ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+const OTHER = '__other__';
+// a wheel of the picker in words: "20 in · Performance · 2020 to 2024 · the car says this one"
+const wheelMeta = (c) => [
+  `${formatNumber(c.wheel_in)} in`,
+  c.performance === true ? 'Performance' : null,
+  c.year_from != null ? (c.year_to != null ? (c.year_to === c.year_from ? String(c.year_from) : `${c.year_from} to ${c.year_to}`) : `${c.year_from} on`) : null,
+  c.detected ? 'the car says this one' : null,
+  c.guess ? 'name or years not checked' : null,
+].filter(Boolean).join(' · ');
+let wheelGroups = 0;
+
 // where a fact came from, how sure and the evidence, as sentences (the hover title, the info toggle, the dialog)
 const howLines = (f, dis) => {
   if (!f || f.value == null) return ['Nothing says it.'];
@@ -119,7 +135,8 @@ export function vehicleInfoPanel(ctx) {
           (d.values || []).map((x, i) => [i ? ', ' : '', `${words(d.field, x.value)} (${FACT_SOURCE[x.source]?.[0] || x.source}${i === 0 ? ', shown' : ''})`])))))) : null,
       h('div', { class: 'vi-groups' }, GROUPS.map(([title, ic, rows]) => h('section', { class: 'vi-group', 'aria-label': title },
         h('h3', { class: 'vi-group-title' }, icon(ic, 'ico--sm'), title),
-        h('dl', { class: 'vi-list' }, rows.map(([k, label, , edit]) => factRow(k, label, v[k], edit, disOf.get(k))))))),
+        h('dl', { class: 'vi-list' }, rows.map(([k, label, , edit]) => factRow(k, label, v[k], edit, disOf.get(k),
+          k === 'wheel_in' && v.wheel_in_from_wheel && v.wheel_in?.value != null ? ' (from the wheel)' : null)))))),
       h('div', { class: 'vi-foot' },
         h('p', { class: 'vi-meta' }, h('span', { class: 'faint' }, 'VIN prefix '), h('span', { class: 'key-chip' }, v.vin_prefix || car.vin_prefix || '—'),
           v.year_kind === 'build_year' ? h('span', { class: 'faint' }, ' · the year is the calendar year built (Shanghai and Berlin cars)') : null),
@@ -131,22 +148,102 @@ export function vehicleInfoPanel(ctx) {
         (v.notes || []).map((n) => h('p', { class: 'vi-meta' }, n))));
   }
 
-  function factRow(k, label, f, edit, dis) {
+  function factRow(k, label, f, edit, dis, after = null) {
     const has = f && f.value != null;
     const low = has && f.confidence === 'low';
     const how = howLines(f, dis);
-    const btn = ctx.admin && edit ? h('button', { class: 'btn btn--ghost btn--sm vi-edit', type: 'button', 'aria-label': `Change ${label}`, title: `Type the right ${label.toLowerCase()}`, onclick: () => change(k, label, f, edit) }, icon('settings', 'ico--sm'), 'Change') : null;
+    const wheel = edit?.type === 'wheel';
+    const btn = ctx.admin && edit ? h('button', { class: 'btn btn--ghost btn--sm vi-edit', type: 'button', 'aria-label': `Change ${label}`, title: wheel ? 'Pick the wheels (their size follows)' : `Type the right ${label.toLowerCase()}`, onclick: () => (wheel ? changeWheel(label, f) : change(k, label, f, edit)) }, icon('settings', 'ico--sm'), 'Change') : null;
     const detail = h('p', { class: 'vi-detail', hidden: true }, how.join(' '));
     const info = h('button', { class: 'btn btn--ghost btn--sm vi-info', type: 'button', 'aria-expanded': 'false', 'aria-label': `Where the ${label.toLowerCase()} comes from`,
       onclick: (e) => { const open = detail.hidden; detail.hidden = !open; e.currentTarget.setAttribute('aria-expanded', String(open)); } }, icon('info', 'ico--sm'));
     return h('div', { class: ['vi-row', dis && 'has-dis'], title: how.join('\n') },
       h('dt', { class: 'vi-label' }, label),
       h('dd', { class: 'vi-val' },
-        h('span', { class: ['vi-value', !has && 'is-unknown', low && 'is-low'] }, has ? words(k, f.value) : 'unknown',
+        h('span', { class: ['vi-value', !has && 'is-unknown', low && 'is-low'] }, has ? words(k, f.value) : 'unknown', after ? h('span', { class: 'vi-from' }, after) : null,
           low ? h('span', { class: 'vi-q', 'aria-hidden': 'true' }, '?') : null, low ? h('span', { class: 'sr-only' }, ' (low confidence)') : null,
           dis ? [' ', tag('disagree', 'warm')] : null),
         detail),
       h('span', { class: 'vi-acts' }, info, btn));
+  }
+
+  // one PATCH of the car's config; a stale version reads the car again and says so
+  async function patchConfig(config) {
+    try {
+      car = await ctx.api.patch(`cars/${enc(cid)}`, { version: car.version, config });
+    } catch (e) {
+      if (e?.code === 'stale_version' || e?.status === 409) {
+        car = await ctx.api.get(`cars/${enc(cid)}`).catch(() => car);
+        paint();
+        e.message = 'Someone else changed this car a moment ago, so nothing was saved. The panel now shows their change: make yours again if it is still needed.';
+      }
+      throw e;
+    }
+  }
+
+  // Wheels: the common factory wheels of the car's model and year (the one the car names picked to start with), or
+  // Other with a name and a size; saved with its size in one change
+  async function changeWheel(label, f) {
+    const v = car.vehicle || {};
+    const choices = v.wheel_choices || [];
+    const size = v.wheel_in;
+    const typed = f?.source === 'owner';
+    const picked = typed ? choices.find((c) => wheelKey(c.name) === wheelKey(f.value)) : null;
+    // a wheel typed before under a name of its own (with or without a size of its own) is Other
+    const start = typed ? (picked ? picked.name : OTHER) : (choices.find((c) => c.detected)?.name ?? null);
+    const other = typed && !picked;
+    const group = `vi-wheel-${++wheelGroups}`;
+    const nameF = field({ label: 'Wheel name', name: 'wheel_name', path: 'config.wheel', value: other ? f.value : '', attrs: { maxlength: '100', autocomplete: 'off' } });
+    const sizeF = field({ label: 'Wheel size (in)', name: 'wheel_size', path: 'config.wheel_in', type: 'number', hint: 'From 14 to 24. Leave it empty to keep the size the car says.',
+      value: other && size?.source === 'owner' ? size.value : '', attrs: { step: '1', min: '14', max: '24', inputmode: 'numeric' } });
+    const otherBox = h('div', { class: 'vi-wheel-other' });
+    const showOther = (on) => { otherBox.hidden = !on; nameF.input.disabled = !on; sizeF.input.disabled = !on; };
+    const listErr = h('p', { class: 'form-error', id: `${group}-err`, hidden: true });
+    const opt = (value, name, meta) => h('label', { class: 'check vi-wheel-opt' },
+      h('input', { type: 'radio', name: group, value, checked: value === start, onchange: () => { listErr.hidden = true; showOther(value === OTHER); if (value === OTHER) nameF.input.focus(); } }),
+      h('span', { class: 'vi-wheel-text' }, h('span', { class: 'vi-wheel-name' }, name), meta ? h('span', { class: 'vi-wheel-meta' }, meta) : null));
+    const list = h('div', { class: 'vi-wheel-list', role: 'radiogroup', 'aria-label': 'Wheels', 'aria-describedby': listErr.id },
+      choices.map((c) => opt(c.name, c.name, wheelMeta(c))),
+      opt(OTHER, 'Other…', 'a wheel not listed: its name and size'));
+    let done = false;
+    const save = async (config, said) => {
+      await patchConfig(config);
+      if (!ctx.alive()) return;
+      done = true;
+      paint();
+      flash(said);
+      fl.el.closest('dialog')?.close();
+    };
+    const forget = typed || size?.source === 'owner' ? h('button', { class: 'btn btn--ghost', type: 'button', onclick: async () => {
+      fl.busy(true);
+      try { await save({ wheel: null, wheel_in: null }, 'Wheels: the typed wheel and size are forgotten.'); } catch (e) { fl.setMessage(e?.message || 'That did not work.'); } finally { fl.busy(false); }
+    } }, 'Forget the typed wheels') : null;
+    const fl = form({
+      fields: [nameF, sizeF], submit: 'Save', secondary: forget,
+      async onSubmit(vals) {
+        const chosen = list.querySelector('input:checked')?.value;
+        if (chosen == null) { listErr.hidden = false; replace(listErr, icon('warn'), 'Choose a wheel, or Other.'); list.querySelector('input')?.focus(); return; }
+        if (chosen !== OTHER) {
+          const c = choices.find((x) => x.name === chosen);
+          await save({ wheel: c.name, wheel_in: c.wheel_in }, `Wheels saved: ${c.name}, so the wheel size is ${formatNumber(c.wheel_in)} in.`);
+          return;
+        }
+        const name = String(vals.wheel_name ?? '').trim();
+        if (!name) { nameF.setError('Type the wheel’s name.'); nameF.input.focus(); return; }
+        const inch = vals.wheel_size;
+        if (inch != null && !(Number.isInteger(inch) && inch >= 14 && inch <= 24)) { sizeF.setError('A whole number from 14 to 24.'); sizeF.input.focus(); return; }
+        await save({ wheel: name, wheel_in: inch ?? null }, inch != null ? `Wheels saved: ${name}, ${formatNumber(inch)} in.` : `Wheels saved: ${name}.`);
+      },
+    });
+    otherBox.append(nameF.el, sizeF.el);
+    fl.el.prepend(list, listErr, otherBox);
+    showOther(start === OTHER);
+    const now = f?.value != null ? `Now ${words('wheel', f.value)}${size?.value != null ? `, ${formatNumber(size.value)} in` : ''}.` : 'Now unknown: no source says it.';
+    await openDialog({ title: `${label} of ${car.name}`, body: [
+      h('p', { class: 'note' }, now, ' The wheel you pick beats every other source until you forget it, and the wheel size, the door placard’s tyre pressure and the EPA range follow it.'),
+      choices.length ? null : h('p', { class: 'note' }, 'No factory wheels are listed for this car’s model: type yours under Other.'),
+      f?.value != null ? h('p', { class: 'note vi-dlg-how' }, howLines(f).join(' ')) : null, fl.el], actions: [] });
+    return done;
   }
 
   async function change(k, label, f, edit) {
@@ -167,16 +264,7 @@ export function vehicleInfoPanel(ctx) {
     }
     let done = false;
     const save = async (value) => {
-      try {
-        car = await ctx.api.patch(`cars/${enc(cid)}`, { version: car.version, config: { [edit.key]: value } });
-      } catch (e) {
-        if (e?.code === 'stale_version' || e?.status === 409) {
-          car = await ctx.api.get(`cars/${enc(cid)}`).catch(() => car);
-          paint();
-          e.message = 'Someone else changed this car a moment ago, so nothing was saved. The panel now shows their change: make yours again if it is still needed.';
-        }
-        throw e;
-      }
+      await patchConfig({ [edit.key]: value });
       if (!ctx.alive()) return;
       done = true;
       paint();

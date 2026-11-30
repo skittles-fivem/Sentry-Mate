@@ -255,3 +255,12 @@
 /* the Firmware row: the fingerprints now and their history (both on Software) */
 .car-fw-links, .vi-fw-links { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: round(0.25rem, var(--e)) round(0.75rem, var(--e)); }
 .vi-fw-links { align-items: center; justify-content: flex-end; }
+/* Vehicle info: the Wheels picker (a radio per wheel, then Other with a name and a size) */
+.vi-from { font-weight: 400; color: var(--text-3); }
+.vi-wheel-list { display: flex; flex-direction: column; gap: round(0.125rem, var(--e)); margin-bottom: round(0.75rem, var(--e)); }
+.vi-wheel-opt { align-items: flex-start; padding: round(0.375rem, var(--e)) 0; }
+.vi-wheel-opt input { flex: none; margin-top: round(0.125rem, var(--e)); }
+.vi-wheel-text { display: flex; flex-direction: column; min-width: 0; --LH: round(1.25rem, 2px); }
+.vi-wheel-name { font-weight: 500; }
+.vi-wheel-meta { font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); overflow-wrap: anywhere; }
+.vi-wheel-other[hidden] { display: none; }
