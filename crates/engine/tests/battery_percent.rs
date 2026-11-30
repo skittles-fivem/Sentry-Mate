@@ -247,3 +247,34 @@ fn with_no_screen_figure_and_no_api_the_battery_percent_is_none_and_the_line_emp
         assert_eq!(((est.0 * 10.0).round() / 10.0, est.1), (93.0, model::SocBasis::BmsEnergy));
     });
 }
+
+#[test]
+fn the_battery_level_chart_is_the_screens_99_not_a_mean_with_the_api_levels_in_the_same_bucket() {
+    rt().block_on(async {
+        let k = kit();
+        // six minutes of the screen's 99 at 1 Hz, five minutes into an hour
+        let hour = 3_600_000;
+        let t0 = (wall_ms() - 2 * hour) / hour * hour + 5 * 60_000;
+        logs(&k, t0, 0..6, true).await;
+        let car = k.db.car_for_key(KEY).unwrap().expect("a car for the key");
+        // in the same hour: the Tesla API's 95 and a stale 80 sent again with new times, during the screen's minutes
+        // and up to nine minutes after its last second
+        let api: Vec<(u64, f64)> =
+            (0..15).map(|j| (t0 + 30_000 + j * 60_000, if j % 2 == 0 { 80.0 } else { 95.0 })).collect();
+        levels(&k, car, Input::TeslamateLocal, &api.iter().copied().filter(|x| x.1 == 80.0).collect::<Vec<_>>());
+        levels(&k, car, Input::TeslaApi, &api.iter().copied().filter(|x| x.1 == 95.0).collect::<Vec<_>>());
+        k.engine.idle().await;
+        let q = query::battery::LevelQuery {
+            period: query::Period::new(Some(t0 - 5 * 60_000), Some(t0 + 55 * 60_000)),
+            bucket: Some("hour".into()),
+            moving: Some(false),
+            window: None,
+        };
+        let level = tokio::task::block_in_place(|| query::battery::battery_level(&k.engine, car, &q, wall_ms()));
+        let level = json(&level.unwrap());
+        let b = if level.get("data").is_some() { &level["data"] } else { &level };
+        let vals: Vec<f64> = b["buckets"].as_array().unwrap().iter().filter_map(|x| x["soc_pct"].as_f64()).collect();
+        assert!(!vals.is_empty(), "{level}");
+        assert!(vals.iter().all(|v| *v == 99.0), "{vals:?}");
+    });
+}

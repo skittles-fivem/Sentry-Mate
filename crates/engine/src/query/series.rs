@@ -579,37 +579,22 @@ fn day_chunk(
     chunk.sort_by_key(|(s, _)| s.t_ms);
     // the battery line: the screen's figure first, as the Now shows it (an API's level only once the screen has sent
     // none for a while), so the screen's figure of the stretch before the day counts too
-    let back = x.saturating_sub(crate::pipeline::SOC_FALLBACK_AFTER_MS);
-    let before = if streams.contains(&model::Stream::from(model::Input::Smo)) && back < x {
-        let f = e.db().read_fields::<Sample>(car, model::Input::Smo, back, x, &["soc_basis"])?;
-        let basis = f.values.first().map(|(_, v)| v.as_slice()).unwrap_or_default();
-        f.t_ms
-            .iter()
-            .zip(basis)
-            .rev()
-            .find(|(_, b)| b.and_then(db::soc_basis_of) == Some(model::SocBasis::Screen))
-            .map(|(t, _)| *t)
+    let before = if streams.contains(&model::Stream::from(model::Input::Smo)) {
+        super::screen_first::ScreenFirst::before(e, car, x)?
     } else {
-        None
+        super::screen_first::ScreenFirst::default()
     };
     screen_first(&mut chunk, before);
     Ok(chunk)
 }
 
 /// The battery % of points in time order where the car's screen figure is shown, as in the Now
-/// ([`crate::pipeline::SOC_FALLBACK_AFTER_MS`]): a point's other figure of the car's (an API input's or an import's
-/// `battery_level`) is left out while the screen sent its figure in the time before it (`before`: the newest screen
+/// ([`super::screen_first::ScreenFirst`]): a point's other figure of the car's (an API input's or an import's
+/// `battery_level`) is left out while the screen sent its figure in the time before it (`sf`: from the newest screen
 /// figure before the points). Sentry Mate's estimate is never on the line ([`Sample::car_soc`]).
-fn screen_first(chunk: &mut [(Sample, Tag)], mut before: Option<u64>) {
+fn screen_first(chunk: &mut [(Sample, Tag)], mut sf: super::screen_first::ScreenFirst) {
     for (s, _) in chunk.iter_mut() {
-        if s.soc.is_none() {
-            continue;
-        }
-        if s.soc_basis == Some(model::SocBasis::Screen) {
-            before = Some(s.t_ms);
-        } else if s.soc_basis.is_none()
-            && before.is_some_and(|b| s.t_ms <= b.saturating_add(crate::pipeline::SOC_FALLBACK_AFTER_MS))
-        {
+        if s.soc.is_some() && !sf.keep(s.t_ms, s.soc_basis) {
             s.soc = None;
         }
     }
@@ -808,6 +793,7 @@ mod tests {
 
     #[test]
     fn the_battery_line_is_the_screens_figure_then_an_api_level_once_the_screen_is_silent_and_never_the_estimate() {
+        use super::super::screen_first::ScreenFirst;
         use model::SocBasis;
         let p = |t_s: u64, soc: f64, basis: Option<SocBasis>| {
             (Sample { t_ms: t_s * 1000, soc: Some(soc), soc_basis: basis, ..Sample::default() }, Tag::default())
@@ -823,15 +809,17 @@ mod tests {
             p(661, 97.0, None),
             p(700, 99.0, screen),
         ];
-        screen_first(&mut chunk, None);
+        screen_first(&mut chunk, ScreenFirst::default());
         let line: Vec<Option<f64>> = chunk.iter().map(|(s, _)| get(s, "soc_pct")).collect();
         assert_eq!(line, [Some(99.0), None, None, Some(99.0), None, Some(97.0), Some(99.0)]);
         // the screen's figure of just before the day counts; without one, an API level is the line
         let mut day = vec![p(100, 80.0, None)];
-        screen_first(&mut day, Some(0));
+        let mut seeded = ScreenFirst::default();
+        seeded.keep(0, screen);
+        screen_first(&mut day, seeded);
         assert_eq!(day[0].0.soc, None);
         let mut day = vec![p(100, 80.0, None), p(101, 93.0, Some(SocBasis::RatedRange))];
-        screen_first(&mut day, None);
+        screen_first(&mut day, ScreenFirst::default());
         assert_eq!([get(&day[0].0, "soc_pct"), get(&day[1].0, "soc_pct")], [Some(80.0), None]);
     }
 
