@@ -3,7 +3,7 @@
 //! the time to full and where each comes from, from the CAN bus alone and from the Tesla API alone.
 
 use dbc::{Mux, Profile, Signal};
-use engine::query::{self, now::NowView};
+use engine::query::{self, Paging, Period, now::NowView};
 use engine::{Engine, Options};
 use ingest::{Judge, Store};
 use model::{Input, Sample};
@@ -69,11 +69,12 @@ struct Charge {
     soc: f64,
     limit: f64,
     t0: u64,
+    quiet: bool,
 }
 
 impl Charge {
     fn new(to_go: f64, minutes_left: f64, t0: u64) -> Charge {
-        Charge { to_go, minutes_left, status: 3.0, amps: -27.5, soc: 25.0, limit: 90.0, t0 }
+        Charge { to_go, minutes_left, status: 3.0, amps: -27.5, soc: 25.0, limit: 90.0, t0, quiet: false }
     }
 }
 
@@ -103,7 +104,7 @@ fn minute(i: u64, c: &Charge) -> (String, Vec<u8>, Vec<u8>) {
         "format": "canbridge-candump-xz/1",
         "start_wall_ms": start,
         "end_wall_ms": start + 60_000,
-        "closed_because": "rotate",
+        "closed_because": if c.quiet { "quiet" } else { "rotate" },
     });
     (name, xz, serde_json::to_vec(&side).unwrap())
 }
@@ -337,5 +338,38 @@ fn a_charge_the_tesla_api_alone_tells_has_its_added_energy_and_the_cars_time() {
         assert!(c["to_full_kwh"].is_null(), "{c}");
         assert!(c["finish_ms"].as_u64().unwrap() > wall);
         let _ = Input::TeslaApi;
+    });
+}
+
+#[test]
+fn a_charge_whose_buses_go_quiet_goes_on_for_the_cars_time_to_full_and_slack_and_then_the_car_sleeps() {
+    rt().block_on(async {
+        // six minutes of an AC charge with 61 min to go, the last log closed quiet; the car wakes 5 h later, done
+        let k = kit();
+        for i in 0..6 {
+            let c = Charge { quiet: i == 5, ..Charge::new(7.1, 61.0, T0) };
+            let (name, log, side) = minute(i, &c);
+            upload(&k, &name, &log).await;
+            upload(&k, &format!("{name}.json"), &side).await;
+        }
+        let wake = T0 + 5 * 3_600_000;
+        let c = Charge { status: 0.0, amps: 0.5, ..Charge::new(0.0, 0.0, wake - 6 * 60_000) };
+        let (name, log, side) = minute(6, &c);
+        upload(&k, &name, &log).await;
+        upload(&k, &format!("{name}.json"), &side).await;
+        k.engine.idle().await;
+        assert_eq!(k.engine.stats().failures, 0, "{:?}", k.engine.stats().last_error);
+        let car = k.db.car_for_key(KEY).unwrap().expect("a car for the key");
+        let states = query::timeline::states(&k.engine, car, &Period::all(), &Paging::first(50)).unwrap().body.items;
+        let shape: Vec<(&str, u64, Option<u64>, usize)> =
+            states.iter().map(|s| (s.state, s.start_ms, s.end_ms, s.buses.len())).collect();
+        // the last charging second, the log's last
+        let last = T0 + 5 * 60_000 + 59_000;
+        let held = states.iter().find(|s| s.state == "online" && s.buses.is_empty()).expect("the charge held");
+        assert!(held.start_ms.abs_diff(last) < 1_000, "{shape:?}");
+        // the car's 61 min and 15 min of slack, not the 2 h at most
+        assert_eq!(held.end_ms, Some(last + 76 * 60_000), "{shape:?}");
+        let asleep = states.iter().find(|s| s.state == "asleep").expect("then asleep");
+        assert_eq!((asleep.start_ms, asleep.end_ms), (last + 76 * 60_000, Some(wake + 10)), "{shape:?}");
     });
 }
