@@ -96,6 +96,8 @@
 .ss-duo-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); align-items: start; }
 .ss-duo-side { display: flex; flex-direction: column; gap: round(0.375rem, var(--e)); min-width: 0; }
 .ss-duo .tbl-panel { box-shadow: none; background: var(--surface-sunken); }
+/* the half-width bars wrap rather than squeeze the title */
+.ss-duo .tbl-bar .panel-title { flex: 1 0 auto; }
 .ss-duo .tbl-box { height: calc(round(2.625rem, var(--e)) + 1px + 6 * (round(3.375rem, var(--e)) + 1px)); overflow-y: auto; scrollbar-gutter: stable; }
 @container page (min-width: 70rem) {
   .ss-duo-grid { grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr); }
