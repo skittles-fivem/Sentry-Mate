@@ -4,8 +4,14 @@
 //! reading with neither (its end is that reading's time). A reading that fails changes nothing: a session open across
 //! a gap stays open until a good reading says it ended.
 //!
-//! Each session keeps: its start and end, the energy from the wall (the connector's own `session_energy_wh`, the
-//! largest seen; else the power summed over the readings, said by `energy_source`), the peak and average current
+//! A session open across a gap (no good reading for longer than [`GAP_MS`]: a server restart, the connector away, a
+//! pause) is checked before it goes on: when the connector's `session_s` says its session began in the gap (after
+//! this one's last reading), or its `uptime_s` went down, it is another plug-in, so the old one ends at its last
+//! reading and a new one starts. A session that ended in a gap ends at its last reading, not at the reading after.
+//!
+//! Each session keeps: its start and end, the energy from the wall (the connector's own `session_energy_wh`, with
+//! the counter's resets inside a session added up: a charger reboot or a power blip starts it at 0 again; else the
+//! power summed over the readings, said by `energy_source`), the peak and average current
 //! and the average voltage while the contactor was closed, the most phases that carried current, the highest
 //! handle and PCBA temperatures, and a curve of at most [`MAX_POINTS`] points.
 
@@ -17,6 +23,13 @@ pub const MAX_POINTS: usize = 400;
 
 /// A gap between two readings longer than this is not summed into the energy (ms).
 const MAX_STEP_MS: u64 = 5 * 60_000;
+
+/// No good reading for longer than this (a few readings missed), and an open session is checked before it goes on.
+pub const GAP_MS: u64 = 3 * 60_000;
+
+/// A `session_s` on a session's first reading up to this much longer than the time since it began is the same
+/// plug-in (the first reading comes up to a slow poll after the plug-in), s.
+const FIRST_SLACK_S: u64 = 90;
 
 /// Where a session's energy comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -87,6 +100,18 @@ struct Sums {
     voltage_n: u64,
     summed_wh: f64,
     last_power_kw: Option<f64>,
+    /// The connector's energy counted before its counter last went back to 0 in this session, Wh.
+    #[serde(default)]
+    base_wh: f64,
+    /// The counter's latest value.
+    #[serde(default)]
+    last_raw_wh: Option<f64>,
+    /// A counter left from the session before (its first reading's, ignored): what it is counted from.
+    #[serde(default)]
+    carry_wh: Option<f64>,
+    /// The connector's latest `uptime_s`.
+    #[serde(default)]
+    last_uptime_s: Option<u64>,
 }
 
 impl Session {
@@ -152,8 +177,31 @@ impl Session {
         };
         self.handle_temp_max_c = max(self.handle_temp_max_c, v.handle_temp_c);
         self.pcba_temp_max_c = max(self.pcba_temp_max_c, v.pcba_temp_c);
+        let rebooted = matches!((self.sum.last_uptime_s, v.uptime_s), (Some(a), Some(b)) if b < a);
+        if v.uptime_s.is_some() {
+            self.sum.last_uptime_s = v.uptime_s;
+        }
         match v.session_energy_wh.filter(|wh| *wh >= 0.0) {
-            Some(wh) => {
+            Some(raw) => {
+                match self.sum.last_raw_wh {
+                    None if self.energy_wh.is_none() => {
+                        // the first count: one left from the session before is not this one's
+                        let since_s = t_ms.saturating_sub(self.start_ms) / 1000;
+                        let carried = v.session_s.is_none_or(|s| s > since_s + FIRST_SLACK_S);
+                        if raw > 0.0 && carried {
+                            self.sum.carry_wh = Some(raw);
+                        }
+                    }
+                    // the counter went back to 0 (a reboot, a power blip): what it had counted stays counted
+                    // (a count left from the session before was never this one's)
+                    Some(last) if (raw < last || rebooted) && self.sum.carry_wh.take().is_none() => {
+                        self.sum.base_wh += last;
+                    }
+                    _ => {}
+                }
+                self.sum.last_raw_wh = Some(raw);
+                let counted = (raw - self.sum.carry_wh.unwrap_or(0.0)).max(0.0);
+                let wh = self.sum.base_wh + counted;
                 self.energy_wh = Some(
                     self.energy_wh.filter(|_| self.energy_source == EnergySource::Connector).map_or(wh, |e| e.max(wh)),
                 );
@@ -193,6 +241,18 @@ impl Session {
         self.end_ms = Some(t_ms.max(self.start_ms));
     }
 
+    /// Whether a reading at `t_ms` after a gap is another plug-in than this session (see the module's notes).
+    fn broken_by(&self, t_ms: u64, v: &Vitals) -> bool {
+        let gap = t_ms.saturating_sub(self.last_ms);
+        if gap <= GAP_MS {
+            return false;
+        }
+        // the connector's session began in the gap (after this one's last reading, give or take a slow poll)
+        let shorter = v.session_s.is_some_and(|s| s.saturating_mul(1000).saturating_add(60_000) < gap);
+        let rebooted = matches!((self.sum.last_uptime_s, v.uptime_s), (Some(a), Some(b)) if b < a);
+        shorter || rebooted
+    }
+
     /// The session without its curve (for lists).
     pub fn summary(&self) -> Session {
         Session { points: Vec::new(), ..self.clone() }
@@ -207,6 +267,8 @@ pub enum Step {
     Started,
     /// This session ended (closed, with its end time).
     Ended(Box<Session>),
+    /// This session ended in a gap (at its last reading) and another began with this reading.
+    Replaced(Box<Session>),
 }
 
 /// The open session of one connector, if any, fed reading by reading.
@@ -225,16 +287,37 @@ impl Builder {
         self.open.as_ref()
     }
 
+    /// Ends the open session at its last reading (a pause: what comes after is not known to be the same plug-in).
+    pub fn close(&mut self) -> Option<Session> {
+        let mut s = self.open.take()?;
+        let last = s.last_ms;
+        s.end(last);
+        Some(s)
+    }
+
     /// A good reading at `t_ms`.
     pub fn feed(&mut self, t_ms: u64, v: &Vitals) -> Step {
         match (&mut self.open, v.in_session()) {
+            (Some(s), true) if s.broken_by(t_ms, v) => {
+                let mut old = self.open.take().unwrap_or_default();
+                let last = old.last_ms;
+                old.end(last);
+                // the new one began when the connector says (in the gap, after the old one's last reading)
+                let began = v.session_s.map_or(t_ms, |x| t_ms.saturating_sub(x.saturating_mul(1000)));
+                let mut s = Session::start(&self.connector, began.clamp(last + 1, t_ms));
+                s.add(t_ms, v);
+                self.open = Some(s);
+                Step::Replaced(Box::new(old))
+            }
             (Some(s), true) => {
                 s.add(t_ms, v);
                 Step::Same
             }
             (Some(_), false) => {
                 let mut s = self.open.take().unwrap_or_default();
-                s.end(t_ms);
+                // ended in a gap: at its last reading, not at this one
+                let at = if t_ms.saturating_sub(s.last_ms) > GAP_MS { s.last_ms } else { t_ms };
+                s.end(at);
                 Step::Ended(Box::new(s))
             }
             (None, true) => {
@@ -263,7 +346,91 @@ mod tests {
         x.current_a_a = Some(a);
         x.current_b_a = Some(a);
         x.session_energy_wh = wh;
+        x.session_s = Some(0);
         x
+    }
+
+    fn counting(wh: f64, session_s: Option<u64>, uptime_s: u64) -> Vitals {
+        let mut x = charging(32.0, Some(wh));
+        x.session_s = session_s;
+        x.uptime_s = Some(uptime_s);
+        x
+    }
+
+    #[test]
+    fn the_counter_going_back_to_0_inside_a_session_keeps_what_it_counted() {
+        let mut b = Builder::new("wc1", None);
+        b.feed(0, &counting(0.0, Some(0), 1000));
+        b.feed(5_000, &counting(1000.0, Some(5), 1005));
+        b.feed(10_000, &counting(2000.0, Some(10), 1010));
+        // a power blip: the counter starts again
+        b.feed(15_000, &counting(100.0, Some(2), 1015));
+        b.feed(20_000, &counting(600.0, Some(7), 1020));
+        assert_eq!(b.open().unwrap().energy_wh, Some(2600.0));
+        // a reboot (uptime down) with the counter at a higher value than before it
+        b.feed(25_000, &counting(700.0, Some(12), 3));
+        assert_eq!(b.open().unwrap().energy_wh, Some(3300.0));
+    }
+
+    #[test]
+    fn a_count_left_from_the_session_before_is_not_this_ones() {
+        // the first reading says 5 kWh with a session of an hour: the session before's
+        let mut b = Builder::new("wc1", None);
+        b.feed(0, &counting(5000.0, Some(3600), 1000));
+        assert_eq!(b.open().unwrap().energy_wh, Some(0.0));
+        // the connector starts this one's count again
+        b.feed(5_000, &counting(0.0, Some(0), 1005));
+        b.feed(10_000, &counting(300.0, Some(5), 1010));
+        assert_eq!(b.open().unwrap().energy_wh, Some(300.0));
+        // without session_s it is not known to be this one's either
+        let mut b = Builder::new("wc1", None);
+        b.feed(0, &counting(800.0, None, 1000));
+        b.feed(5_000, &counting(900.0, None, 1005));
+        assert_eq!(b.open().unwrap().energy_wh, Some(100.0));
+        // a count that fits the time since plug-in is kept
+        let mut b = Builder::new("wc1", None);
+        b.feed(0, &counting(400.0, Some(60), 1000));
+        assert_eq!(b.open().unwrap().energy_wh, Some(400.0));
+    }
+
+    #[test]
+    fn a_gap_with_a_shorter_connector_session_is_another_plug_in() {
+        let mut b = Builder::new("wc1", None);
+        b.feed(0, &counting(0.0, Some(0), 1000));
+        b.feed(10_000, &counting(2000.0, Some(10), 1010));
+        // nine hours later the connector's session is ten minutes old: car A left, car B came
+        let t = 9 * 3_600_000;
+        let Step::Replaced(old) = b.feed(t, &counting(500.0, Some(600), 1010 + t / 1000)) else {
+            panic!("not replaced")
+        };
+        assert_eq!((old.start_ms, old.end_ms, old.energy_wh), (0, Some(10_000), Some(2000.0)));
+        let new = b.open().unwrap();
+        assert_eq!(new.start_ms, t - 600_000, "when the connector says it began");
+        assert_eq!(new.energy_wh, Some(500.0), "ten minutes in, so the count is this one's");
+        // a reboot over a gap is another plug-in as well
+        let mut b = Builder::new("wc1", None);
+        b.feed(0, &counting(0.0, Some(0), 1000));
+        assert!(matches!(b.feed(GAP_MS + 1, &counting(0.0, None, 5)), Step::Replaced(_)));
+        // the same plug-in over a gap goes on
+        let mut b = Builder::new("wc1", None);
+        b.feed(0, &counting(0.0, Some(0), 1000));
+        assert_eq!(b.feed(GAP_MS + 5_000, &counting(100.0, Some(185), 1185)), Step::Same);
+    }
+
+    #[test]
+    fn a_session_ended_in_a_gap_ends_at_its_last_reading() {
+        let mut b = Builder::new("wc1", None);
+        let idle = v(r#"{"contactor_closed": false, "vehicle_connected": false}"#);
+        b.feed(0, &counting(0.0, Some(0), 1000));
+        b.feed(10_000, &counting(100.0, Some(10), 1010));
+        let Step::Ended(s) = b.feed(3_600_000, &idle) else { panic!("not ended") };
+        assert_eq!(s.end_ms, Some(10_000));
+        // a pause closes it there too
+        let mut b = Builder::new("wc1", None);
+        b.feed(0, &counting(0.0, Some(0), 1000));
+        b.feed(5_000, &counting(10.0, Some(5), 1005));
+        assert_eq!(b.close().and_then(|s| s.end_ms), Some(5_000));
+        assert!(b.open().is_none());
     }
 
     #[test]

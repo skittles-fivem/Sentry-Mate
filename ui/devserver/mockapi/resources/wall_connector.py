@@ -159,7 +159,8 @@ def _fits(app, wc, car, seg):
         return False
     if wc["cars"] and car not in wc["cars"]:
         return False
-    return not wc["place"] or placing.piece_pid(app, seg) == wc["place"]
+    # a connector without a place matches no charge (it could be anywhere)
+    return bool(wc["place"]) and placing.piece_pid(app, seg) == wc["place"]
 
 
 def _state(wc):
@@ -567,9 +568,10 @@ def session_one(req):
 
 
 def live_of_car(app, car, now):
-    """The `wall_connector` of a car's `/now`: the connector it charges at now, or None."""
+    """The `wall_connector` of a car's `/now`: the connector it charges AC at now, or None. As the server: only the
+    car charging there (another car's charge is never shown), only a connector with a place."""
     for wc in _t(app)["items"].values():
-        if wc["cars"] and car not in wc["cars"]:
+        if (wc["cars"] and car not in wc["cars"]) or not wc["place"]:
             continue
         hit = _charging(app, wc, now)
         if hit is None or hit[0] != car:
@@ -753,8 +755,10 @@ def report(req):
     app = req.app
     now = req.now
     want = req.q("connector")
-    conns = list(_t(req)["items"].values())
-    if want is not None and want not in _t(req)["items"]:
+    # an account that is not an admin sees the connectors that charge one of its cars (or name no car)
+    conns = [w for w in _t(req)["items"].values()
+             if req.is_admin or not w["cars"] or any(st.sees(req.account, c) for c in w["cars"])]
+    if want is not None and want not in {w["id"] for w in conns}:
         raise not_found("no_such_wall_connector", "There is no such Wall Connector.")
     shown = [w for w in conns if want in (None, w["id"])]
     group = req.enum("group", ("day", "week"), "day")
@@ -851,9 +855,18 @@ def report(req):
                       **v})
         k += step
     cons = []
+    from .places import _visible as places_visible, place_counts  # (here: places imports charges, which imports this)
+    counts = None if req.is_admin else place_counts(req)
+
+    def place_of(wc):
+        # a connector's place only where the places allow it (a watch account: a place its cars have used)
+        p = place_obj(app, wc["place"]) if wc["place"] else None
+        if p is None or not (req.is_admin or places_visible(req, p, counts)):
+            return None
+        return {"id": wc["place"], "name": p["name"]}
     for wc in shown:
         v = view(app, wc, now)
-        cons.append({"id": wc["id"], "name": wc["name"], "place": ({"id": wc["place"], "name": place_obj(app, wc["place"])["name"]} if wc["place"] and place_obj(app, wc["place"]) else None),
+        cons.append({"id": wc["id"], "name": wc["name"], "place": place_of(wc),
                      "state": v["status"]["state"], "last_contact_ms": v["status"]["last_contact_ms"],
                      "lifetime": ({k2: v["lifetime"][k2] for k2 in ("energy_kwh", "charge_starts", "contactor_cycles", "connector_cycles", "thermal_foldbacks", "alert_count", "charging_time_s")} if v["lifetime"] else None),
                      "thermal_foldbacks_since_added": wc["foldbacks"], "alerts": list(v["alerts"])})
@@ -862,7 +875,8 @@ def report(req):
         if not (mine(x) or (full and x["car"] is None) or False):
             continue
         out_items.append({k2: v2 for k2, v2 in x.items() if k2 != "_pack"})
-    return {"connector": want, "connectors": cons, "from_ms": a, "to_ms": b, "group": group, "time_zone": "UTC",
+    return {"connector": want, "connectors": cons, "all_connectors": [{"id": w["id"], "name": w["name"]} for w in conns],
+            "from_ms": a, "to_ms": b, "group": group, "time_zone": "UTC",
             "totals": totals, "cars": cars, "unknown": unknown, "other_cars": other, "buckets": out_b,
             "items": out_items, "source": "Data from the Wall Connector"}
 

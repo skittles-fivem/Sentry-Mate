@@ -1,14 +1,19 @@
 //! Reports → Wall Connector: `GET /api/v1/wall-connector-report` (docs/ui-api.md, "Reports: Wall Connector"). A
 //! Wall Connector is shared by the cars that charge at its place, so its report is the fleet's, not a car's.
 //!
-//! **Which car a session charged.** An admin's word ([`assign`]: `PATCH
-//! /integrations/wall-connectors/{id}/sessions/{session}`, audited) wins; otherwise the car whose charge overlaps the
-//! session most at the connector's place (by a minute, or half the shorter of the two), among the cars the
-//! connector charges (every car when it names none). A session no charge overlaps is an unknown car's.
+//! **Which car a session charged** ([`attributed`], shared with the charge page's energy from the wall). An admin's
+//! word ([`assign`]: `PUT /integrations/wall-connectors/{id}/sessions/{session}/car`, audited) wins; otherwise the
+//! car whose AC charge at the connector's place overlaps the session most (by a minute, or half the shorter of the
+//! two), among the cars the connector charges (every car when it names none). A DC charge is never a Wall
+//! Connector's, and a connector without a place matches no charge (it could be anywhere): its sessions are an
+//! unknown car's until an admin says whose. A session no charge overlaps is an unknown car's.
 //!
 //! **Who sees what.** Every signed-in account reads it, over the cars it may see: those cars' sessions in detail,
 //! the rest (other cars', and an unknown car's for an account that does not see every car) as one "other cars"
-//! total without details. Admins see the unknown car's sessions in detail. No address or serial number is in it.
+//! total without details. Admins see the unknown car's sessions in detail. An account that is not an admin sees only
+//! the connectors that charge one of its cars (or name no car), and a connector's place only where the places
+//! allow it (a watch account: the places its cars have used); another connector is `404 no_such_wall_connector`.
+//! No address or serial number is in it.
 //!
 //! The sessions (`items`) download as CSV (`format=csv`).
 
@@ -20,7 +25,7 @@ use axum::response::Response;
 use axum::routing::get;
 use axum::{Json, Router};
 use engine::Engine;
-use model::{CarId, Charge};
+use model::{CarId, Charge, ChargeKind, PlaceId};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -35,22 +40,21 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// A session with the car it charged and that car's charge.
-struct Attributed {
-    connector: Connector,
-    session: Session,
-    car: Option<CarId>,
-    charge: Option<Charge>,
+pub(super) struct Attributed {
+    pub connector: Connector,
+    pub session: Session,
+    pub car: Option<CarId>,
+    pub charge: Option<Charge>,
 }
 
 /// How long `s` and `ch` overlap, when that is enough to be the same charge.
 fn overlap(s: &Session, ch: &Charge) -> Option<u64> {
-    let o = s.overlap_ms(ch.start_ms, ch.end_ms);
-    let shorter = ch.end_ms.saturating_sub(ch.start_ms).min(s.overlap_ms(0, u64::MAX));
-    (o > 0 && o >= wallconnector::MIN_OVERLAP_MS.min(shorter / 2)).then_some(o)
+    wallconnector::overlaps(s, ch.start_ms, ch.end_ms)
 }
 
-/// The cars' charges from `from` to `to` (a day either side).
-fn charges(e: &Engine, cars: &[CarId], from: u64, to: u64) -> Vec<Charge> {
+/// The cars' AC charges at `place` from `from` to `to` (a day either side): the charges a Wall Connector there can
+/// have given.
+fn charges(e: &Engine, cars: &[CarId], place: PlaceId, from: u64, to: u64) -> Vec<Charge> {
     let mut out = Vec::new();
     for c in cars {
         let q = db::Query {
@@ -60,14 +64,20 @@ fn charges(e: &Engine, cars: &[CarId], from: u64, to: u64) -> Vec<Charge> {
             ..db::Query::default()
         };
         if let Ok(p) = e.db().list::<Charge>(*c, &q) {
-            out.extend(p.items);
+            out.extend(p.items.into_iter().filter(|ch| ch.place == Some(place) && ch.kind != Some(ChargeKind::Dc)));
         }
     }
     out
 }
 
-/// Every session of the connectors (one, or all) from `from` to `to`, with its car.
-fn attributed(e: &Engine, svc: &WallConnectorService, only: Option<&str>, from: u64, to: u64) -> Vec<Attributed> {
+/// Every session of the connectors (one, or all) from `from` to `to`, with its car (see the module's notes).
+pub(super) fn attributed(
+    e: &Engine,
+    svc: &WallConnectorService,
+    only: Option<&str>,
+    from: u64,
+    to: u64,
+) -> Vec<Attributed> {
     let all_cars = engine::query::all_cars(e).unwrap_or_default();
     let mut out = Vec::new();
     for (c, _) in svc.list().into_iter().filter(|(c, _)| only.is_none_or(|o| o == c.id)) {
@@ -84,8 +94,8 @@ fn attributed(e: &Engine, svc: &WallConnectorService, only: Option<&str>, from: 
             sessions.iter().map(|s| s.start_ms).min().unwrap_or(from),
             sessions.iter().map(|s| s.end_ms.unwrap_or(s.last_ms)).max().unwrap_or(to),
         );
-        let chs: Vec<Charge> =
-            charges(e, &cands, lo, hi).into_iter().filter(|ch| c.place.is_none() || ch.place == c.place).collect();
+        // a connector without a place matches no charge
+        let chs: Vec<Charge> = c.place.map(|p| charges(e, &cands, p, lo, hi)).unwrap_or_default();
         for s in sessions {
             let best = |car: Option<CarId>| {
                 chs.iter()
@@ -159,11 +169,42 @@ impl Sum {
     }
 }
 
+/// The day (or the week, from Monday) `ms` falls in, in `tz`: its key (`2026-05-25`) and its local midnight. Days
+/// are counted as dates, so a week across a change of clocks still starts on its Monday.
+fn period_of(ms: u64, group: &str, tz: engine::tz::Tz) -> (String, u64) {
+    let d = engine::tz::date(ms, tz);
+    let d = if group == "week" {
+        d - chrono::Days::new(u64::from(chrono::Datelike::weekday(&d).num_days_from_monday()))
+    } else {
+        d
+    };
+    (d.to_string(), engine::tz::start_of(d, tz))
+}
+
+/// Every day (or week) from the one `from` falls in up to `to`, empty ones too (the chart plots them in a row):
+/// key and local midnight, at most 1000.
+fn periods(from: u64, to: u64, group: &str, tz: engine::tz::Tz) -> Vec<(String, u64)> {
+    let mut d = engine::tz::date(period_of(from, group, tz).1, tz);
+    let step = chrono::Days::new(if group == "week" { 7 } else { 1 });
+    let mut out = Vec::new();
+    while engine::tz::start_of(d, tz) < to && out.len() < 1000 {
+        out.push((d.to_string(), engine::tz::start_of(d, tz)));
+        d = d + step;
+    }
+    out
+}
+
 /// Where a session's car stands for this viewer.
 enum Who {
     Car(CarId),
     Unknown,
     Other,
+}
+
+/// Whether `v` may see connector `c`: an admin every one, another account one that charges a car it sees (or names
+/// no car).
+fn sees_connector(v: &Viewer, c: &Connector) -> bool {
+    v.is_admin() || c.cars.is_empty() || c.cars.iter().any(|car| v.sees(*car))
 }
 
 async fn report(State(app): State<AppState>, v: Viewer, p: Params) -> ApiResult<Response> {
@@ -175,7 +216,7 @@ async fn report(State(app): State<AppState>, v: Viewer, p: Params) -> ApiResult<
     let out = app
         .blocking(move |app| {
             if let Some(o) = &only
-                && svc.get(o).is_err()
+                && !svc.get(o).is_ok_and(|(c, _)| sees_connector(&v, &c))
             {
                 return Err(ApiError::not_found("no_such_wall_connector"));
             }
@@ -203,13 +244,24 @@ fn build(
     let tz = engine::tz::zone(&tz_name);
     let all_cars = engine::query::all_cars(e).unwrap_or_default();
     let sees_all = v.is_admin() || all_cars.iter().all(|c| v.sees(*c));
-    let rows = attributed(e, svc, only, from, to);
+    let rows: Vec<Attributed> =
+        attributed(e, svc, only, from, to).into_iter().filter(|a| sees_connector(v, &a.connector)).collect();
+    // the places this account may see a connector's place of
+    let asker = super::places::asker(e, v).ok();
+    let place_shown = |p: PlaceId| {
+        asker
+            .as_ref()
+            .and_then(|a| engine::query::places::place(e, a, p).ok())
+            .map(|pv| json!({ "id": ids::place(p), "name": pv.name }))
+    };
 
     let mut totals = Sum::default();
     let mut by_car: BTreeMap<CarId, Sum> = BTreeMap::new();
     let mut unknown = Sum::default();
     let mut other = Sum::default();
-    let mut buckets: BTreeMap<String, (u64, Map<String, Value>, f64, f64)> = BTreeMap::new();
+    // one bucket per day or week (from Monday) of the period, empty ones too: the chart plots them in a row
+    let mut buckets: BTreeMap<String, (u64, Map<String, Value>, f64, f64)> =
+        periods(from, to, group, tz).into_iter().map(|(k, start)| (k, (start, Map::new(), 0.0, 0.0))).collect();
     let mut items = Vec::new();
     for a in &rows {
         let s = &a.session;
@@ -233,16 +285,9 @@ fn build(
             Who::Unknown => unknown.add(kwh, pack, c.as_ref()),
             Who::Other => other.add(kwh, pack, c.as_ref()),
         }
-        // the period it falls in (its start, in the server's time zone)
-        let (bkey, bstart) = if group == "week" {
-            let (_, wd) = engine::tz::hour_weekday(s.start_ms, tz);
-            let monday = s.start_ms.saturating_sub(u64::from(wd) * DAY_MS);
-            (engine::tz::date_str(monday, tz), monday)
-        } else {
-            (engine::tz::date_str(s.start_ms, tz), s.start_ms)
-        };
+        // the period it falls in (its start, in the server's time zone; local midnights, DST or not)
+        let (bkey, bstart) = period_of(s.start_ms.max(from), group, tz);
         let b = buckets.entry(bkey).or_insert_with(|| (bstart, Map::new(), 0.0, 0.0));
-        b.0 = b.0.min(bstart);
         let prev = b.1.get(&key).and_then(Value::as_f64).unwrap_or(0.0);
         b.1.insert(key.clone(), json!(round(prev + kwh, 3)));
         b.2 += kwh;
@@ -296,15 +341,18 @@ fn build(
             j
         })
         .collect();
-    let connectors: Vec<Value> = svc
-        .list()
+    let visible: Vec<(Connector, wallconnector::Status)> =
+        svc.list().into_iter().filter(|(c, _)| sees_connector(v, c)).collect();
+    let all_connectors: Vec<Value> = visible.iter().map(|(c, _)| json!({ "id": c.id, "name": c.name })).collect();
+    let connectors: Vec<Value> = visible
         .iter()
+        .filter(|(c, _)| only.is_none_or(|o| o == c.id))
         .map(|(c, st)| {
             let l = st.lifetime.as_ref();
             json!({
                 "id": c.id,
                 "name": c.name,
-                "place": c.place.and_then(|p| e.db().place(p).ok().flatten()).map(|p| json!({ "id": ids::place(p.id), "name": p.name })),
+                "place": c.place.and_then(place_shown),
                 "state": st.state.word(),
                 "last_contact_ms": st.last_contact_ms,
                 "lifetime": l.map(|l| json!({
@@ -332,13 +380,14 @@ fn build(
     json!({
         "connector": only,
         "connectors": connectors,
+        "all_connectors": all_connectors,
         "from_ms": from,
         "to_ms": to,
         "group": group,
         "time_zone": tz_name,
         "totals": t,
         "cars": cars,
-        "unknown": if sees_all { sum_json(&unknown) } else { Value::Null },
+        "unknown": if sees_all && unknown.sessions > 0 { sum_json(&unknown) } else { Value::Null },
         "other_cars": if other.sessions > 0 { sum_json(&other) } else { Value::Null },
         "buckets": buckets,
         "items": items,
@@ -385,4 +434,39 @@ async fn assign(
         v.audit(&app, "wall-connector-session-assigned", Some(&t), &summary).await?;
     }
     Ok(Json(json!({ "session": n.to_string(), "car": car.map(ids::car), "assigned": car.is_some() })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(s: &str, tz: engine::tz::Tz) -> u64 {
+        let d = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap_or_default();
+        engine::tz::start_of(d, tz)
+    }
+
+    #[test]
+    fn weeks_start_on_their_monday_across_a_change_of_clocks() {
+        let tz: engine::tz::Tz = "America/New_York".parse().unwrap_or(engine::tz::Tz::UTC);
+        // the clocks went back on Sunday 2026-11-01: a Tuesday after it is still in the week of Monday 26 October
+        let tuesday = at("2026-11-03", tz) + 30 * 60_000;
+        assert_eq!(period_of(tuesday, "week", tz).0, "2026-11-02");
+        let sunday = at("2026-11-01", tz) + 23 * 3_600_000;
+        assert_eq!(period_of(sunday, "week", tz), ("2026-10-26".to_string(), at("2026-10-26", tz)));
+        // a day of 25 hours: its own date, from its local midnight
+        assert_eq!(period_of(sunday, "day", tz), ("2026-11-01".to_string(), at("2026-11-01", tz)));
+        let weeks = periods(at("2026-10-20", tz), at("2026-11-10", tz), "week", tz);
+        let keys: Vec<&str> = weeks.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["2026-10-19", "2026-10-26", "2026-11-02", "2026-11-09"]);
+        // the week of the change is an hour longer: its start is still a local midnight
+        assert_eq!(weeks[2].1 - weeks[1].1, 7 * 86_400_000 + 3_600_000);
+    }
+
+    #[test]
+    fn every_day_of_a_period_has_its_bucket() {
+        let tz = engine::tz::Tz::UTC;
+        let days = periods(at("2026-05-27", tz) + 5_000, at("2026-06-01", tz) + 1, "day", tz);
+        assert_eq!(days.len(), 6);
+        assert_eq!(days[0], ("2026-05-27".to_string(), at("2026-05-27", tz)));
+    }
 }

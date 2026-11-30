@@ -670,7 +670,8 @@ export async function mount(ctx) {
       metric('Still to add', val(chg.to_full_kwh), 'energy', { size: 'sm', explain: val(chg.limit_pct) != null ? `to ${pct(val(chg.limit_pct))}` : null, why: plugged ? 'Not known yet' : 'Not plugged in' }),
       metric('Time to full', val(chg.to_full_min) != null ? withVia(chg.to_full_min, quantity(val(chg.to_full_min) * 60000, 'duration')) : null, null, { size: 'sm', cover: ['summary.stat.remaining_time', 'nr.dash.time-to-full'], why: charging ? 'Not known yet' : 'No charge under way' }),
       metric('Done at', chg.finish_ms ? when(chg.finish_ms, tz) : null, null, { size: 'sm', cover: 'summary.stat.expected_finish', explain: chg.finish_ms ? `${formatDate(chg.finish_ms, tz, { weekday: false })}, ${zoneName(chg.finish_ms, tz)} (the car's time)` : null, why: charging ? 'Not known yet' : 'No charge under way' })),
-    wallNowBlock(n.wall_connector));
+    // the Wall Connector's live part only while this car is plugged in or charging (the server says the same)
+    plugged || charging ? wallNowBlock(n.wall_connector) : null);
 
     redraw(rowLive, temps, tyrePanel, vehicle, why);
     redraw(rowMore, chargePanel, flags, offPanel);

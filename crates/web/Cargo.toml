@@ -31,7 +31,7 @@ vault = { path = "../vault" }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "matched-path"] }
 base64 = "0.22"
 bytes = "1"
-# the car's clock for the Stream Deck link's "Done at"
+# the car's clock for the Stream Deck link's "Done at"; local dates of the Wall Connector report (weeks from Monday)
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
 crc32fast = "1"
@@ -69,8 +69,6 @@ sha2 = "0.10"
 # a time zone for the TeslaFi poller in the plain export test
 chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
 synth = { path = "../synth" }
-# made-up TeslaFi files (the import crate's test generator)
-chrono = { version = "0.4", default-features = false, features = ["std"] }
 # its own test server (web::testkit) in the tests here
 web = { path = ".", features = ["testkit"] }
 http-body-util = "0.1"

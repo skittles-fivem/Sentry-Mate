@@ -36,6 +36,8 @@ struct World {
 struct Fake {
     port: u16,
     alert: Arc<Mutex<Option<String>>>,
+    /// A car plugged in and charging (32 A, a session ten seconds old).
+    charging: Arc<std::sync::atomic::AtomicBool>,
 }
 
 async fn fake() -> Fake {
@@ -43,10 +45,12 @@ async fn fake() -> Fake {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
     let alert: Arc<Mutex<Option<String>>> = Arc::default();
-    let a2 = alert.clone();
+    let charging: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+    let (a2, ch2) = (alert.clone(), charging.clone());
     tokio::spawn(async move {
         while let Ok((mut c, _)) = l.accept().await {
             let alert = a2.lock().unwrap().clone();
+            let on = ch2.load(std::sync::atomic::Ordering::SeqCst);
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 2048];
                 let mut n = 0;
@@ -65,8 +69,11 @@ async fn fake() -> Fake {
                             .to_string()
                     }
                     "/api/1/vitals" => format!(
-                        r#"{{"contactor_closed":false,"vehicle_connected":false,"grid_v":240.0,"handle_temp_c":22.0,
-                            "current_alerts":{alerts}}}"#
+                        r#"{{"contactor_closed":{on},"vehicle_connected":{on},"grid_v":240.0,"handle_temp_c":22.0,
+                            "vehicle_current_a":{amps},"currentA_a":{amps},"currentB_a":{amps},"session_s":10,
+                            "session_energy_wh":{wh},"uptime_s":5000,"current_alerts":{alerts}}}"#,
+                        amps = if on { 32.0 } else { 0.0 },
+                        wh = if on { 30.0 } else { 0.0 }
                     ),
                     "/api/1/lifetime" => r#"{"energy_wh":8123400,"charge_starts":912,"thermal_foldbacks":0}"#.into(),
                     "/api/1/wifi_status" => r#"{"wifi_signal_strength":72,"wifi_connected":true}"#.into(),
@@ -81,7 +88,7 @@ async fn fake() -> Fake {
             });
         }
     });
-    Fake { port, alert }
+    Fake { port, alert, charging }
 }
 
 async fn world() -> World {
@@ -336,8 +343,9 @@ async fn a_charge_gets_its_energy_from_the_wall_and_the_efficiency() {
         handle_temp_c: Some(33.0),
         ..Default::default()
     };
-    s.add(start, &v);
-    s.add(start + 3 * 3_600_000 - 60_000, &v);
+    // (the count starts at 0 with the connector's session)
+    s.add(start, &wallconnector::Vitals { session_energy_wh: Some(0.0), session_s: Some(60), ..v.clone() });
+    s.add(start + 3 * 3_600_000 - 60_000, &wallconnector::Vitals { session_s: Some(3 * 3_600), ..v });
     s.end(start + 3 * 3_600_000);
     w.svc.store().put_session(&s).unwrap();
 
@@ -407,8 +415,9 @@ fn wall_session(connector: &str, start: u64, hours: u64, kwh: f64) -> wallconnec
         session_energy_wh: Some(kwh * 1000.0),
         ..Default::default()
     };
-    s.add(start, &v);
-    s.add(start + hours * 3_600_000 - 60_000, &v);
+    // (the count starts at 0 with the connector's session)
+    s.add(start, &wallconnector::Vitals { session_energy_wh: Some(0.0), session_s: Some(0), ..v.clone() });
+    s.add(start + hours * 3_600_000 - 60_000, &wallconnector::Vitals { session_s: Some(hours * 3_600 - 60), ..v });
     s.end(start + hours * 3_600_000);
     s
 }
@@ -478,7 +487,16 @@ async fn the_report_splits_by_car_hides_other_cars_and_takes_an_admins_word() {
     assert_eq!((rep["unknown"]["energy_kwh"].clone(), rep["unknown"]["sessions"].clone()), (json!(5.0), json!(1)));
     assert_eq!(rep["other_cars"], Value::Null);
     assert_eq!(rep["items"].as_array().unwrap().len(), 3);
-    assert_eq!(rep["buckets"].as_array().unwrap().len(), 3);
+    // one bucket per day of the period, the empty ones too (from local midnights)
+    let buckets = rep["buckets"].as_array().unwrap();
+    assert_eq!(buckets.len(), 6, "{rep}");
+    assert!(buckets.iter().all(|b| b["start_ms"].as_u64().unwrap() % 86_400_000 == 0), "{rep}");
+    assert_eq!(buckets.iter().filter(|b| b["energy_kwh"] == 0.0).count(), 3);
+    assert_eq!(buckets[0]["key"], "2026-05-27");
+    let weeks = admin.get(&format!("{q}&group=week")).await.json();
+    let weeks: Vec<&str> = weeks["buckets"].as_array().unwrap().iter().map(|b| b["key"].as_str().unwrap()).collect();
+    assert_eq!(weeks, ["2026-05-25", "2026-06-01"], "from Monday");
+    assert_eq!(rep["all_connectors"], json!([{ "id": c.id, "name": "Garage" }]));
     assert_eq!(rep["source"], "Data from the Wall Connector");
     assert!(!rep.to_string().contains("127.0.0.1"), "no address in the report");
     // the sessions as CSV
@@ -495,7 +513,7 @@ async fn the_report_splits_by_car_hides_other_cars_and_takes_an_admins_word() {
     let r = admin.put(&path, json!({ "car": format!("c{other}") })).await;
     assert_eq!(r.status, 200, "{}", r.text());
     let rep = admin.get(&q).await.json();
-    assert_eq!(rep["unknown"]["sessions"], 0);
+    assert_eq!(rep["unknown"], Value::Null, "no unknown car's sessions left: no row for it");
     let second = rep["cars"].as_array().unwrap().iter().find(|c| c["car"] == format!("c{other}")).unwrap().clone();
     assert_eq!((second["energy_kwh"].clone(), second["sessions"].clone()), (json!(15.0), json!(2)));
     let audit = admin.get("/api/v1/audit?limit=50").await.json();
@@ -513,5 +531,207 @@ async fn the_report_splits_by_car_hides_other_cars_and_takes_an_admins_word() {
     );
     assert_eq!(rep["unknown"], Value::Null);
     assert!(!rep.to_string().contains("Second Car"), "{rep}");
+    w.svc.stop();
+}
+
+/// The made-up home of these tests (with a price), the engine told of it.
+fn add_home(w: &World) -> model::Place {
+    let home =
+        w.db.add_place(model::Place {
+            id: 0,
+            name: "Made-up home".into(),
+            kind: model::PlaceKind::Home,
+            lat: 10.0,
+            lon: -30.0,
+            radius_m: 200.0,
+            price: Some(model::PricePlan { currency: "USD".into(), per_kwh: 0.25, rates: vec![], session_fee: None }),
+        })
+        .unwrap();
+    w.engine.places_changed();
+    home
+}
+
+fn second_car(w: &World) -> CarId {
+    w.engine
+        .api_new_car(&tesla::NewCar {
+            vin_prefix: None,
+            model: Some('Y'),
+            year: Some(2024),
+            display_name: Some("Made-up Second Car".into()),
+        })
+        .unwrap()
+}
+
+/// A home with two connectors: one for the first car only ("Garage", a session of 20 kWh while that car charged
+/// there), one that names no car ("Carport", 4 kWh a day later); and the report's query over those days.
+async fn two_connectors() -> (World, CarId, wallconnector::Connector, wallconnector::Connector, String) {
+    let w = world().await;
+    let other = second_car(&w);
+    let home = add_home(&w);
+    let day = 1_780_000_000_000u64;
+    w.db.upsert(w.car, &[home_charge(w.car, home.id, day, 3, 18.4)]).unwrap();
+    let draft = |name: &str, host: &str, cars: Vec<CarId>| wallconnector::Draft {
+        name: name.into(),
+        host: host.into(),
+        cars,
+        place: Some(home.id),
+    };
+    let mine = w.svc.add(draft("Garage", "127.0.0.1", vec![w.car])).unwrap();
+    let shared = w.svc.add(draft("Carport", "127.0.0.2", vec![])).unwrap();
+    w.svc.store().put_session(&wall_session(&mine.id, day - 60_000, 3, 20.0)).unwrap();
+    w.svc.store().put_session(&wall_session(&shared.id, day + 86_400_000, 1, 4.0)).unwrap();
+    let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - 86_400_000, day + 3 * 86_400_000);
+    (w, other, mine, shared, q)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_report_never_shows_an_account_another_cars_connector_or_a_place_it_has_not_used() {
+    let (w, other, mine, shared, q) = two_connectors().await;
+    // a watch account of the second car: never the first car's connector, its sessions or totals; the place of
+    // the other only where its car has been (it has not)
+    let mut admin = w.s.admin().await;
+    let mut watch = w.s.watch(&mut admin, &[other]).await;
+    let r = watch.get(&q).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let rep = r.json();
+    let ids: Vec<&str> = rep["connectors"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [shared.id.as_str()], "{rep}");
+    assert_eq!(rep["all_connectors"], json!([{ "id": shared.id, "name": "Carport" }]));
+    assert_eq!(rep["connectors"][0]["place"], Value::Null, "a place its cars never used: {rep}");
+    assert_eq!(rep["totals"]["energy_kwh"], 4.0, "{rep}");
+    assert!(!rep.to_string().contains("Garage") && !rep.to_string().contains("Made-up home"), "{rep}");
+    assert_eq!(watch.get(&format!("{q}&connector={}", mine.id)).await.status, 404);
+    let one = watch.get(&format!("{q}&connector={}", shared.id)).await.json();
+    assert_eq!(one["connectors"].as_array().unwrap().len(), 1);
+    w.svc.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_report_shows_a_cars_account_its_connectors_places_and_a_chosen_one_alone() {
+    let (w, _, mine, _, q) = two_connectors().await;
+    // the first car's watch account sees both, the place too (its car charged there)
+    let mut admin = w.s.admin().await;
+    let mut first = w.s.watch(&mut admin, &[w.car]).await;
+    let rep = first.get(&q).await.json();
+    assert_eq!(rep["connectors"].as_array().unwrap().len(), 2, "{rep}");
+    assert!(rep["connectors"].as_array().unwrap().iter().all(|c| c["place"]["name"] == "Made-up home"), "{rep}");
+    // with one chosen: that one alone, and the picker's list of every one
+    let rep = first.get(&format!("{q}&connector={}", mine.id)).await.json();
+    assert_eq!(rep["connectors"].as_array().unwrap().len(), 1);
+    assert_eq!(rep["all_connectors"].as_array().unwrap().len(), 2);
+    w.svc.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_charge_gets_only_its_own_sessions_from_the_wall() {
+    let w = world().await;
+    let other = second_car(&w);
+    let home = add_home(&w);
+    let day = 1_780_000_000_000u64;
+    let c = w
+        .svc
+        .add(wallconnector::Draft {
+            name: "Garage".into(),
+            host: "127.0.0.1".into(),
+            cars: vec![],
+            place: Some(home.id),
+        })
+        .unwrap();
+    let mut admin = w.s.admin().await;
+    let wall_of = |car: CarId, id: u64| format!("/api/v1/cars/c{car}/charges/{id}");
+
+    // the first car charges AC at home while the second Supercharges: the DC charge gets nothing from the wall
+    w.db.upsert(w.car, &[home_charge(w.car, home.id, day, 3, 18.4)]).unwrap();
+    let mut dc = home_charge(other, home.id, day, 1, 30.0);
+    dc.kind = Some(model::ChargeKind::Dc);
+    dc.place = None;
+    w.db.upsert(other, &[dc]).unwrap();
+    let s1 = wall_session(&c.id, day - 60_000, 3, 20.0);
+    w.svc.store().put_session(&s1).unwrap();
+    assert_eq!(admin.get(&wall_of(w.car, day)).await.json()["wall_connector"]["energy_kwh"], 20.0);
+    assert_eq!(admin.get(&wall_of(other, day)).await.json()["wall_connector"], Value::Null, "a DC charge");
+
+    // an admin says the session was the second car's: the first car's charge no longer has it
+    w.svc.store().assign(&c.id, s1.id, Some(other)).unwrap();
+    assert_eq!(admin.get(&wall_of(w.car, day)).await.json()["wall_connector"], Value::Null);
+    w.svc.store().assign(&c.id, s1.id, None).unwrap();
+    assert_eq!(admin.get(&wall_of(w.car, day)).await.json()["wall_connector"]["energy_kwh"], 20.0);
+
+    // a connector without a place matches no charge: it could be anywhere
+    let (now_c, _) = w.svc.get(&c.id).unwrap();
+    w.svc.change(&c.id, now_c.version, wallconnector::Change { place: Some(None), ..Default::default() }).unwrap();
+    assert_eq!(admin.get(&wall_of(w.car, day)).await.json()["wall_connector"], Value::Null);
+    w.svc.stop();
+}
+
+/// A Now of `car` at the made-up home, charging AC or parked unplugged.
+fn now_at_home(car: CarId, charging: bool) -> model::Now {
+    let at = (accounts::system_clock())();
+    model::Now {
+        car,
+        at_ms: at,
+        state: Some(model::State::Online),
+        driving: false,
+        sample: model::Sample {
+            t_ms: at,
+            lat: Some(10.0),
+            lon: Some(-30.0),
+            soc: Some(50.0),
+            charging: Some(charging),
+            charge_kind: charging.then_some(model::ChargeKind::Ac),
+            charge_power_kw: charging.then_some(7.7),
+            ..model::Sample::default()
+        },
+        place: None,
+        ..model::Now::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_live_block_is_only_the_charging_cars() {
+    let w = world().await;
+    let other = second_car(&w);
+    let home = add_home(&w);
+    w.fake.charging.store(true, std::sync::atomic::Ordering::SeqCst);
+    let c = w
+        .svc
+        .add(wallconnector::Draft {
+            name: "Garage".into(),
+            host: "127.0.0.1".into(),
+            cars: vec![],
+            place: Some(home.id),
+        })
+        .unwrap();
+    let mut admin = w.s.admin().await;
+    let live = |n: &Value| n["wall_connector"].clone();
+    let now_of = |car: CarId| format!("/api/v1/cars/c{car}/now");
+    w.db.set_now(now_at_home(w.car, true)).unwrap();
+    w.db.set_now(now_at_home(other, false)).unwrap();
+    let mut ok = false;
+    for _ in 0..100 {
+        if live(&admin.get(&now_of(w.car)).await.json())["current_a"] == 32.0 {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ok, "{}", admin.get(&now_of(w.car)).await.text());
+    // the car parked beside it, not plugged in, gets nothing of it
+    let mut watch = w.s.watch(&mut admin, &[other]).await;
+    assert_eq!(live(&watch.get(&now_of(other)).await.json()), Value::Null);
+
+    // both cars say they charge there: the session is neither's until the charges or an admin say whose
+    w.db.set_now(now_at_home(other, true)).unwrap();
+    assert_eq!(live(&admin.get(&now_of(w.car)).await.json()), Value::Null);
+    assert_eq!(live(&watch.get(&now_of(other)).await.json()), Value::Null);
+    let open = w.svc.status(&c.id).session.unwrap();
+    w.svc.store().assign(&c.id, open.id, Some(w.car)).unwrap();
+    assert_eq!(live(&admin.get(&now_of(w.car)).await.json())["current_a"], 32.0);
+    assert_eq!(live(&watch.get(&now_of(other)).await.json()), Value::Null);
+
+    // a connector without a place feeds no car's Now
+    let (now_c, _) = w.svc.get(&c.id).unwrap();
+    w.svc.change(&c.id, now_c.version, wallconnector::Change { place: Some(None), ..Default::default() }).unwrap();
+    assert_eq!(live(&admin.get(&now_of(w.car)).await.json()), Value::Null);
     w.svc.stop();
 }

@@ -233,6 +233,15 @@ for (const pack of PACKS) {
         await page.waitForFunction(() => /wc2/.test(location.search) && document.querySelectorAll('.wcr-conn').length === 1, null, { timeout: 15000 });
         await page.locator('.seg-btn:has-text("Week")').click();
         await page.waitForFunction(() => /energy per week/i.test(document.body.innerText), null, { timeout: 15000 });
+        // a link to one connector keeps the picker, with every connector in it
+        if (name === 'computer') {
+          const d = await open(context, server.origin, '/reports/wall-connector?connector=wc2', 'wall-connector-report');
+          const pick = d.page.locator('select[aria-label="Which Wall Connector"]');
+          assert.ok(await pick.isVisible(), 'a deep link keeps the picker');
+          assert.equal(await pick.locator('option').count(), 4, 'all connectors and each of the three');
+          assert.equal(await pick.inputValue(), 'wc2');
+          await d.page.close();
+        }
         // an admin says which car an unknown session was
         if (name === 'computer') {
           const sel = page.locator('.wcr-assign', { has: page.locator('option:has-text("Unknown car")') }).first();

@@ -10,8 +10,8 @@
 //! vault. In memory: each connector's status and a ring of its recent reads ([`poller::RING`]), for the
 //! integration's incoming-data view ([`Service::readings`]).
 //!
-//! What it is used for: a session overlapping a car's charge at the connector's place gives that charge its energy
-//! from the wall ([`Service::wall_energy`]), and the car's "Charging now" card the live amps, volts and phases
+//! What it is used for: a session the web side attributes to a car's charge at the connector's place gives that
+//! charge its energy from the wall ([`WallEnergy::of`], [`overlaps`]), and the car's "Charging now" card the live amps, volts and phases
 //! ([`Service::live_for`]). Its readings are labelled [`model::Origin::WallConnector`] ("Data from the Wall
 //! Connector").
 
@@ -23,12 +23,12 @@ pub mod store;
 
 pub use api::{Lifetime, Read, Version, Vitals, Wifi};
 pub use http::{Http, HttpError, Timeouts};
-pub use poller::{ErrorInfo, Pace, ReadError, Reading, State, Status};
+pub use poller::{ErrorInfo, Pace, ReadError, Reading, State, Status, now_ms};
 pub use session::{EnergySource, Session};
 pub use store::{Connector, Identity, Store, StoreError};
 
 use model::{CarId, PlaceId};
-use poller::{Poller, Shared, lock, now_ms};
+use poller::{Poller, Shared, lock};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -451,13 +451,24 @@ impl Service {
         Version::parse(&body).map_err(ReadError::Parse)
     }
 
-    /// What the connector charging `car` shows now, when the car is at its place (`at`: the car's place now, if
-    /// known) and its vitals are fresh.
+    /// What the connector at `at` (the car's place now) shows, for `car`, when its vitals are fresh and a car is
+    /// connected. A connector without a place feeds no car's Now (it could be anywhere), nor one that does not
+    /// charge `car`, nor one whose open session an admin said is another car's. Whether `car` itself is plugged in
+    /// or charging there, and whether another car charging there now has the session instead, is the caller's to
+    /// check (it knows the cars).
     pub fn live_for(&self, car: CarId, at: Option<PlaceId>) -> Option<Live> {
         let now = now_ms();
         self.list()
             .into_iter()
-            .filter(|(c, _)| !c.paused && c.charges(car) && place_fits(c.place, at))
+            .filter(|(c, _)| !c.paused && c.charges(car) && c.place.is_some() && c.place == at)
+            .filter(|(c, st)| {
+                // (the poller's open session never carries an admin's word: the saved one does)
+                let said = st.session.as_ref().and_then(|open| {
+                    let saved = self.inner.store.summaries(&c.id).ok()?;
+                    saved.iter().find(|x| x.id == open.id && x.assigned).map(|x| x.car)
+                });
+                said.is_none_or(|said| said == Some(car))
+            })
             .filter_map(|(c, st)| {
                 let v = st.vitals.as_ref()?;
                 let at_ms = st.vitals_ms?;
@@ -478,62 +489,6 @@ impl Service {
                 })
             })
             .max_by_key(|l| l.at_ms)
-    }
-
-    /// The energy from the wall of `car`'s charge from `from_ms` to `to_ms` at `place`: the sessions of the
-    /// connector at that place (charging that car) that overlap it by [`MIN_OVERLAP_MS`] or more. A connector with
-    /// a place only matches a charge at that place.
-    pub fn wall_energy(&self, car: CarId, place: Option<PlaceId>, from_ms: u64, to_ms: u64) -> Option<WallEnergy> {
-        let list = self.list();
-        let mut best: Option<(u64, WallEnergy)> = None;
-        for (c, _) in list.iter().filter(|(c, _)| c.charges(car) && place_fits(c.place, place)) {
-            let Ok(sessions) = self.sessions(&c.id) else { continue };
-            let over: Vec<&Session> = sessions
-                .iter()
-                .filter(|s| {
-                    // (a short charge or session: overlapping most of the shorter one is enough)
-                    let shorter = to_ms.saturating_sub(from_ms).min(s.overlap_ms(0, u64::MAX));
-                    let o = s.overlap_ms(from_ms, to_ms);
-                    s.charged && o > 0 && o >= MIN_OVERLAP_MS.min(shorter / 2)
-                })
-                .collect();
-            if over.is_empty() {
-                continue;
-            }
-            let Some(energy) = over.iter().map(|s| s.energy_kwh()).sum::<Option<f64>>() else { continue };
-            let overlap: u64 = over.iter().map(|s| s.overlap_ms(from_ms, to_ms)).sum();
-            let max_of = |f: fn(&Session) -> Option<f64>| over.iter().filter_map(|s| f(s)).reduce(f64::max);
-            let weighted = |f: fn(&Session) -> Option<f64>| {
-                let (sum, w) = over.iter().fold((0.0, 0u64), |(sum, w), s| match f(s) {
-                    Some(x) => (sum + x * s.overlap_ms(from_ms, to_ms) as f64, w + s.overlap_ms(from_ms, to_ms)),
-                    None => (sum, w),
-                });
-                (w > 0).then(|| sum / w as f64)
-            };
-            let w = WallEnergy {
-                connector: c.id.clone(),
-                name: c.name.clone(),
-                sessions: over.iter().map(|s| s.id).collect(),
-                energy_kwh: energy,
-                energy_source: if over.iter().all(|s| s.energy_source == EnergySource::Connector) {
-                    EnergySource::Connector
-                } else {
-                    EnergySource::Summed
-                },
-                current_peak_a: max_of(|s| s.current_peak_a),
-                current_avg_a: weighted(|s| s.current_avg_a),
-                voltage_avg_v: weighted(|s| s.voltage_avg_v),
-                phases: over.iter().filter_map(|s| s.phases).max(),
-                handle_temp_max_c: max_of(|s| s.handle_temp_max_c),
-                pcba_temp_max_c: max_of(|s| s.pcba_temp_max_c),
-                in_progress: over.iter().any(|s| s.is_open()),
-                source: model::Origin::WallConnector.label(),
-            };
-            if best.as_ref().is_none_or(|(o, _)| overlap > *o) {
-                best = Some((overlap, w));
-            }
-        }
-        best.map(|(_, w)| w)
     }
 
     /// What an admin should know about every connector now.
@@ -581,10 +536,48 @@ impl Service {
     }
 }
 
-/// A connector at `connector` (a place, or none) fits a charge or a car at `at`.
-fn place_fits(connector: Option<PlaceId>, at: Option<PlaceId>) -> bool {
-    match connector {
-        None => true,
-        Some(p) => at == Some(p),
+impl WallEnergy {
+    /// The energy from the wall of `over` (sessions of connector `c` that charged one charge, from `from_ms` to
+    /// `to_ms`): `None` without a session, or when one has no energy.
+    pub fn of(c: &Connector, over: &[&Session], from_ms: u64, to_ms: u64) -> Option<WallEnergy> {
+        if over.is_empty() {
+            return None;
+        }
+        let energy = over.iter().map(|s| s.energy_kwh()).sum::<Option<f64>>()?;
+        let max_of = |f: fn(&Session) -> Option<f64>| over.iter().filter_map(|s| f(s)).reduce(f64::max);
+        let weighted = |f: fn(&Session) -> Option<f64>| {
+            let (sum, w) = over.iter().fold((0.0, 0u64), |(sum, w), s| match f(s) {
+                Some(x) => (sum + x * s.overlap_ms(from_ms, to_ms) as f64, w + s.overlap_ms(from_ms, to_ms)),
+                None => (sum, w),
+            });
+            (w > 0).then(|| sum / w as f64)
+        };
+        Some(WallEnergy {
+            connector: c.id.clone(),
+            name: c.name.clone(),
+            sessions: over.iter().map(|s| s.id).collect(),
+            energy_kwh: energy,
+            energy_source: if over.iter().all(|s| s.energy_source == EnergySource::Connector) {
+                EnergySource::Connector
+            } else {
+                EnergySource::Summed
+            },
+            current_peak_a: max_of(|s| s.current_peak_a),
+            current_avg_a: weighted(|s| s.current_avg_a),
+            voltage_avg_v: weighted(|s| s.voltage_avg_v),
+            phases: over.iter().filter_map(|s| s.phases).max(),
+            handle_temp_max_c: max_of(|s| s.handle_temp_max_c),
+            pcba_temp_max_c: max_of(|s| s.pcba_temp_max_c),
+            in_progress: over.iter().any(|s| s.is_open()),
+            source: model::Origin::WallConnector.label(),
+        })
     }
+}
+
+/// Whether session `s` and the time `from_ms`..`to_ms` overlap enough to be the same charge: by
+/// [`MIN_OVERLAP_MS`], or most of the shorter of the two.
+pub fn overlaps(s: &Session, from_ms: u64, to_ms: u64) -> Option<u64> {
+    let o = s.overlap_ms(from_ms, to_ms);
+    let shorter = to_ms.saturating_sub(from_ms).min(s.overlap_ms(0, u64::MAX));
+    (o > 0 && o >= MIN_OVERLAP_MS.min(shorter / 2)).then_some(o)
 }
