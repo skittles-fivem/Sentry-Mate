@@ -104,6 +104,13 @@ pub const BUMPS: &[Bump] = &[
         proof_file: "crates/timeline/tests/drive_and_charge_edges.rs",
     },
     Bump {
+        part: Part::Rules,
+        version: 6,
+        what: "a car that charges is not asleep while its buses are quiet, a quiet of under five minutes is no sleep, and a charge goes on across a quiet gap",
+        proof: "an_ac_charge_with_both_buses_quiet_for_ten_minutes_is_one_charge_and_never_asleep",
+        proof_file: "crates/timeline/tests/timeline.rs",
+    },
+    Bump {
         part: Part::Trust,
         version: 2,
         what: "a break in a log chain fails only the log that breaks it",

@@ -599,3 +599,110 @@ fn logs_arriving_in_order_rebuild_only_the_end() {
         assert!(most <= 75 * 60, "car {car}: {most} samples in a window, of {}", samples.len());
     }
 }
+
+/// A made-up AC charge whose buses (vehicle and chassis) both go quiet for `quiet_s` seconds in the middle.
+fn charge_with_quiet(quiet_s: u64) -> (Vec<model::Sample>, Vec<timeline::LogFacts>, u64) {
+    let mut car = Car::new(1, T0);
+    car.park(60);
+    car.charge(300, 11.0, ChargeKind::Ac);
+    car.sleep(quiet_s);
+    car.charge(300, 11.0, ChargeKind::Ac);
+    car.park(60);
+    let end = car.t;
+    let (samples, logs) = car.finish();
+    (samples, logs, end)
+}
+
+#[test]
+fn an_ac_charge_with_both_buses_quiet_for_ten_minutes_is_one_charge_and_never_asleep() {
+    let (samples, logs, end) = charge_with_quiet(600);
+    let t = build(1, T0, end, &samples, &logs);
+    assert!(t.states.iter().all(|s| s.state != State::Asleep), "{:?}", states(&t));
+    // the car is online from the first frame to the last, the quiet minutes included (no bus awake there)
+    assert_eq!(joined(&t).len(), 1, "{:?}", joined(&t));
+    assert_eq!(joined(&t)[0].0, State::Online);
+    assert!(t.states.iter().any(|s| s.buses.is_empty() && s.state == State::Online), "{:?}", states(&t));
+    // one charge row across the quiet gap, not charge / asleep / charge
+    assert_eq!(t.charges.len(), 1, "{:?}", t.charges.iter().map(|c| (c.start_ms, c.end_ms)).collect::<Vec<_>>());
+    let c = &t.charges[0];
+    assert_eq!(((c.start_ms - T0) / 1000, (c.end_ms - T0) / 1000), (60, 60 + 300 + 600 + 300));
+}
+
+#[test]
+fn a_real_sleep_after_unplugging_is_asleep_after_the_minimum_time() {
+    let mut car = Car::new(1, T0);
+    car.park(60);
+    car.charge(300, 11.0, ChargeKind::Ac);
+    car.park(60); // the charge ended, the cable out
+    car.sleep(3600);
+    car.park(60);
+    let end = car.t;
+    let (samples, logs) = car.finish();
+    let t = build(1, T0, end, &samples, &logs);
+    let asleep: Vec<_> = states(&t).into_iter().filter(|s| s.0 == State::Asleep).collect();
+    assert_eq!(asleep, vec![(State::Asleep, 419_900, 4_020_000)]);
+    // a quiet that ends within the minimum time, with no charging, is no sleep at all ...
+    let min = timeline::MIN_ASLEEP_MS / 1000;
+    let mut car = Car::new(1, T0);
+    car.park(60);
+    car.sleep(min - 1);
+    car.park(60);
+    let end = car.t;
+    let (samples, logs) = car.finish();
+    let t = build(1, T0, end, &samples, &logs);
+    assert!(t.states.iter().all(|s| s.state == State::Online), "{:?}", states(&t));
+    // ... and one past it is
+    let mut car = Car::new(1, T0);
+    car.park(60);
+    car.sleep(min + 1);
+    car.park(60);
+    let end = car.t;
+    let (samples, logs) = car.finish();
+    let t = build(1, T0, end, &samples, &logs);
+    assert!(t.states.iter().any(|s| s.state == State::Asleep), "{:?}", states(&t));
+}
+
+#[test]
+fn a_short_quiet_with_no_charging_gives_no_asleep_flip() {
+    let mut car = Car::new(1, T0);
+    car.park(60);
+    car.sleep(200);
+    car.park(60);
+    car.sleep(120);
+    car.park(60);
+    let end = car.t;
+    let (samples, logs) = car.finish();
+    let t = build(1, T0, end, &samples, &logs);
+    assert!(t.states.iter().all(|s| s.state != State::Asleep), "{:?}", states(&t));
+    assert_eq!(joined(&t).len(), 1, "{:?}", joined(&t));
+}
+
+#[test]
+fn a_car_the_api_says_is_charging_stays_online_through_a_quiet_gap_without_can_power() {
+    let mut car = Car::new(1, T0);
+    car.park(60);
+    car.sleep(900);
+    car.park(60);
+    let end = car.t;
+    let (mut samples, logs) = car.finish();
+    // the Tesla API's readings in the quiet gap (every 30 s): charging, with no charge power of its own
+    let template = samples[0].clone();
+    for k in 0..30u64 {
+        let mut s = template.clone();
+        s.t_ms = T0 + 120_000 + k * 30_000;
+        s.charging = Some(true);
+        s.charge_power_kw = None;
+        samples.push(s);
+    }
+    let t = build(1, T0, end, &samples, &logs);
+    assert!(t.states.iter().all(|s| s.state != State::Asleep), "{:?}", states(&t));
+    assert_eq!(t.charges.len(), 1, "{:?}", t.charges.iter().map(|c| (c.start_ms, c.end_ms)).collect::<Vec<_>>());
+    // an API reading that says it stopped is a real end: asleep follows once the minimum time has passed
+    let mut s = template.clone();
+    s.t_ms = T0 + 120_000 + 5 * 30_000;
+    s.charging = Some(false);
+    samples.retain(|x| x.t_ms < s.t_ms || x.t_ms < T0 + 120_000 || x.t_ms >= T0 + 900_000);
+    samples.push(s);
+    let t = build(1, T0, end, &samples, &logs);
+    assert!(t.states.iter().any(|s| s.state == State::Asleep), "{:?}", states(&t));
+}

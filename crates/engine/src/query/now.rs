@@ -332,8 +332,21 @@ pub(crate) fn tyres_judged(e: &Engine, car: CarId, s: &Sample) -> QResult<Option
     }))
 }
 
+/// The newest sample shows the car charging: the car says so (or an API input does), or power goes into the pack.
+/// While it AC charges the vehicle and chassis buses may be asleep, so this wins over the car being asleep.
+fn charging_shown(n: &Now) -> bool {
+    n.sample.charging == Some(true) || n.sample.charge_power_kw.is_some_and(|p| p > 0.0)
+}
+
 /// The state word of a Now: driving, charging, parked, asleep or unknown.
 pub fn state_word(n: Option<&Now>) -> &'static str {
+    state_word_at(n, now_ms())
+}
+
+/// [`state_word`] at `now_ms`. The car is asleep only when its buses have been quiet for [`timeline::MIN_ASLEEP_MS`]
+/// (since the newest sample) with no sign of charging: a quiet minute is no sleep, and a charging car is charging
+/// whatever its buses do.
+pub(crate) fn state_word_at(n: Option<&Now>, now_ms: u64) -> &'static str {
     let Some(n) = n else { return "unknown" };
     if n.driving {
         return "driving";
@@ -342,6 +355,8 @@ pub fn state_word(n: Option<&Now>) -> &'static str {
     // still: it is parked (online)
     let still = n.sample.gear == Some(Gear::P) || n.sample.speed_kmh == Some(0.0);
     match n.state {
+        Some(State::Asleep) if charging_shown(n) => "charging",
+        Some(State::Asleep) if now_ms.saturating_sub(n.at_ms) < timeline::MIN_ASLEEP_MS => "parked",
         Some(State::Asleep) => "asleep",
         Some(State::Unknown) | None if !still => "unknown",
         _ if n.sample.charging == Some(true) => "charging",
@@ -352,13 +367,22 @@ pub fn state_word(n: Option<&Now>) -> &'static str {
 /// The state word of a Now, with the car's newest state spans (newest first): as [`state_word`], but an unknown
 /// state after a log that closed quiet (an asleep span with no frames after the newest sample) is asleep.
 pub(crate) fn state_word_with(n: Option<&Now>, spans: &[model::StateSpan]) -> &'static str {
-    let word = state_word(n);
+    state_word_with_at(n, spans, now_ms())
+}
+
+fn state_word_with_at(n: Option<&Now>, spans: &[model::StateSpan], now_ms: u64) -> &'static str {
+    let word = state_word_at(n, now_ms);
     let Some(n) = n.filter(|n| !n.driving && matches!(n.state, Some(State::Unknown) | None)) else { return word };
     let slept = spans
         .iter()
         .find(|s| s.state != State::Unknown)
         .is_some_and(|s| s.state == State::Asleep && s.end_ms >= n.at_ms);
-    if slept { "asleep" } else { word }
+    // (asleep as in [`state_word_at`]: not while it charges, and not before the buses were quiet long enough)
+    if slept && !charging_shown(n) && now_ms.saturating_sub(n.at_ms) >= timeline::MIN_ASLEEP_MS {
+        "asleep"
+    } else {
+        word
+    }
 }
 
 pub(crate) fn gear_word(g: Gear) -> &'static str {
@@ -958,5 +982,39 @@ mod tests {
         assert_eq!(state_word_with(Some(&n), &spans), "asleep");
         // the newest non-unknown span is online: parked
         assert_eq!(state_word_with(Some(&n), &spans[2..]), "parked");
+    }
+
+    const MIN: u64 = timeline::MIN_ASLEEP_MS;
+
+    #[test]
+    fn a_charging_car_is_charging_even_with_quiet_buses() {
+        // the newest span is asleep (the buses are quiet), but the car shows charging: charging wins, whichever
+        // input says so
+        let n = now(State::Asleep, Some(Gear::P), None);
+        let late = n.at_ms + 10 * MIN;
+        assert_eq!(state_word_at(Some(&n), late), "asleep");
+        for set in [(|s: &mut Sample| s.charging = Some(true)) as fn(&mut Sample), |s| s.charge_power_kw = Some(11.0)] {
+            let mut c = now(State::Asleep, Some(Gear::P), None);
+            set(&mut c.sample);
+            assert_eq!(state_word_at(Some(&c), late), "charging");
+            assert_eq!(state_word_at(Some(&c), c.at_ms + 1000), "charging");
+        }
+        // the same with the state not yet worked out after the quiet log (unknown, then asleep after the sample)
+        let mut c = now(State::Unknown, Some(Gear::P), None);
+        c.sample.charging = Some(true);
+        let spans = [span(State::Unknown, 20_000, 21_000), span(State::Asleep, 10_500, 20_000)];
+        assert_eq!(state_word_with_at(Some(&c), &spans, late), "charging");
+    }
+
+    #[test]
+    fn a_quiet_shorter_than_the_minimum_is_not_asleep_yet() {
+        let n = now(State::Asleep, Some(Gear::P), None);
+        assert_eq!(state_word_at(Some(&n), n.at_ms + 55_000), "parked");
+        assert_eq!(state_word_at(Some(&n), n.at_ms + MIN - 1), "parked");
+        assert_eq!(state_word_at(Some(&n), n.at_ms + MIN), "asleep");
+        let n = now(State::Unknown, Some(Gear::P), None);
+        let spans = [span(State::Unknown, 20_000, 21_000), span(State::Asleep, 10_500, 20_000)];
+        assert_eq!(state_word_with_at(Some(&n), &spans, n.at_ms + 55_000), "parked");
+        assert_eq!(state_word_with_at(Some(&n), &spans, n.at_ms + MIN), "asleep");
     }
 }
