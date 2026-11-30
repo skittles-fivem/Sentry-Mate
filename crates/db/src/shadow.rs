@@ -335,6 +335,16 @@ impl Db {
         Db::open(&dir, self.inner.ctx.vault.clone(), self.shadow_options()).map(Some)
     }
 
+    /// Whether the shadow in `<data>/<name>` still has `car`'s folder (`None`: no shadow there), from the folders
+    /// alone, without opening it.
+    pub fn shadow_car_folder(&self, name: &str, car: CarId) -> Result<Option<bool>> {
+        let dir = self.shadow_dir(name)?.join("db");
+        if !dir.exists() {
+            return Ok(None);
+        }
+        Ok(Some(dir.join("cars").join(car.to_string()).exists()))
+    }
+
     /// Removes the shadow in `<data>/<name>` (none there is fine). A switch under way keeps it until it is done.
     pub fn remove_shadow(&self, name: &str) -> Result<()> {
         let dir = self.shadow_dir(name)?;
