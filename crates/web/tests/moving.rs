@@ -512,7 +512,16 @@ async fn a_ready_export_file_outlives_a_restart() {
     let r = admin.get(&url).await;
     assert_eq!(r.status, 200);
     let whole = r.body.clone();
-    let one = admin.get(&format!("/api/v1/system/exports/{id}")).await.json();
+    // (the bytes sent are counted once the body has gone, which can be a moment after the client has it)
+    let mut one = admin.get(&format!("/api/v1/system/exports/{id}")).await.json();
+    for _ in 0..100 {
+        if one["sent_bytes"] == one["size"] {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        one = admin.get(&format!("/api/v1/system/exports/{id}")).await.json();
+    }
+    assert_eq!(one["sent_bytes"], one["size"], "{one}");
     let folders = snapshot_folders(&k);
     assert_eq!(folders.len(), 1, "{folders:?}");
 
