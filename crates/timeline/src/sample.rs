@@ -460,13 +460,23 @@ impl SampleBuilder {
         self.fresh(i, end_us, hold_ms.saturating_mul(1000))
     }
 
-    /// The battery %, and what it rests on: the screen's figure (SOCUI292, SOCUI302 on a legacy S/X) while it is
-    /// fresh, as the car's own screen shows it; else the % the pack's energy gives; else, where the energy is not
-    /// there either, the rated range scales the last % shown. (A Tesla API input's `battery_level` takes the place
-    /// of the last two where the Now is put together; see the engine's `overlay`.)
+    /// The battery %, and what it rests on: the screen's figure while it is fresh, as the car's own screen shows it:
+    /// the UI's own fine % (`UI_uSOE`, 0x33A, "UI fine SOC"), else the BMS's UI SOC (SOCUI292; SOCUI302 on a legacy
+    /// S/X); else the % the pack's energy gives; else, where the energy is not there either, the rated range scales
+    /// the last % shown. (A Tesla API input's `battery_level` takes the place of the last two where the Now is put
+    /// together; see the engine's `overlay`.) `UI_uSOE` goes first because it is what the screen showed where the two
+    /// were checked against it: 99 on the screen after a charge to 100 % with `UI_uSOE` 99, and on a Model Y's logs
+    /// SOCUI292 read about 100 % while the screen showed far less. The energy and the range never stand in for a
+    /// screen figure that is there: the pack's energy is off while a battery health test measures the pack again.
     fn soc(&mut self, end_us: u64, range_km: Option<f64>) -> (Option<f64>, Option<SocBasis>) {
         let hold = self.params.hold_ms;
-        let ui = self.best(Field::Soc, end_us).map(|(v, _)| v);
+        let bms_ui = self.best(Field::Soc, end_us).map(|(v, _)| v);
+        // (a UI_uSOE of 0 while SOCUI292 shows 5 % or more is no reading: some cars send 0x33A with it empty)
+        let fine = self
+            .best(Field::UsableSoc, end_us)
+            .map(|(v, _)| v)
+            .filter(|f| !(*f < 1.0 && bms_ui.is_some_and(|b| b >= 5.0)));
+        let ui = fine.or(bms_ui);
         // the nominal energy remaining only: the expected one is what a cold pack can give, not the screen's
         let energy = soc_from_energy(
             self.series("BMS_nominalEnergyRemaining", end_us, hold),
@@ -577,6 +587,40 @@ mod tests {
         assert_eq!(s[1].speed_kmh, Some(40.0));
         assert_eq!(s[2].speed_kmh, Some(50.0));
         assert_eq!(s[2].gear, Some(Gear::D), "held");
+    }
+
+    #[test]
+    fn the_screen_percent_is_the_uis_own_fine_figure_and_the_packs_energy_never_stands_in_for_it() {
+        // after a battery health test's charge to 100 %: the screen shows 99 (UI_uSOE 99); SOCUI292 reads 100 and the
+        // pack's energy over the full pack it is measuring again gives 93
+        let mut b = SampleBuilder::new(dbc::Profile::Tesla3Y, SampleParams::default());
+        for s in 0..4 {
+            let t = s as f64 + 0.5;
+            b.value(at(t), "SOCUI292", 100.0);
+            b.value(at(t), "UI_uSOE", 99.0);
+            b.value(at(t), "BMS_nominalEnergyRemaining", 72.75);
+            b.value(at(t), "BMS_nominalFullPackEnergy", 78.0);
+            b.value(at(t), "BMS_energyBuffer", 3.0);
+        }
+        let (s, _) = b.finish();
+        assert_eq!(soc_from_energy(Some(72.75), Some(78.0), Some(3.0)), Some(93.0));
+        for x in &s {
+            assert_eq!((x.soc, x.soc_basis), (Some(99.0), Some(SocBasis::Screen)));
+            // the same figure as usable: no "usable" line under the gauge
+            assert_eq!(x.extra.usable_soc, x.soc);
+        }
+        // a car that sends no UI_uSOE, or one of 0 under a SOCUI292 well above it: SOCUI292
+        for fine in [None, Some(0.0)] {
+            let mut b = SampleBuilder::new(dbc::Profile::Tesla3Y, SampleParams::default());
+            for t in [0.5, 1.5] {
+                b.value(at(t), "SOCUI292", 71.0);
+                if let Some(f) = fine {
+                    b.value(at(t), "UI_uSOE", f);
+                }
+            }
+            let (s, _) = b.finish();
+            assert_eq!(s[0].soc, Some(71.0), "UI_uSOE {fine:?}");
+        }
     }
 
     #[test]
