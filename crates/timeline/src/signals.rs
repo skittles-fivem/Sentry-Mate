@@ -183,13 +183,10 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     (F::Odometer, "UI_odometer", Number(Q::Distance, 0.0, MAX_ODOMETER_KM)),
     (F::Odometer, "Odometer3B6", Number(Q::Distance, 0.0, MAX_ODOMETER_KM)),
     (F::Odometer, "Odometer5D8", Number(Q::Distance, 0.0, MAX_ODOMETER_KM)),
-    // the screen's battery %: UI_SOC (0x33A, 48|7@1+ unsigned, not multiplexed, in model3dbc; the opendbc file here
-    // has no 0x33A) on a Model 3/Y, SOCUI302 on a legacy S/X. The sample builder checks it against the pack's energy
-    // (0x352) and works the % out from that where it does not follow (a Model Y's UI_SOC read 71 % across a charge
-    // while energy and range rose). 0x292's values are not used here: on a Model Y's logs they read about 100 % while
-    // the screen showed far less (see the plan's findings), so a fallback to them would make the % jump whenever
-    // UI_SOC is late
-    (F::Soc, "UI_SOC", Number(Q::Percent, 0.0, 100.0)),
+    // the screen's battery %: SOCUI292, the BMS's UI SOC (0x292, 10|10@1+ x 0.1), on a Model 3/Y, SOCUI302 on a
+    // legacy S/X. UI_SOC (0x33A) is not used: on a 2022 Model Y it reads a constant 71 % across a charge while energy
+    // and range rise. SOCave292 stays the BMS's own figure (`soc_bms`), which the battery health test reads
+    (F::Soc, "SOCUI292", Number(Q::Percent, 0.0, 101.0)),
     (F::Soc, "SOCUI302", Number(Q::Percent, 0.0, 100.0)),
     (F::SocBms, "SOCave292", Number(Q::Percent, 0.0, 101.0)),
     (F::SocBms, "SOCUI292", Number(Q::Percent, 0.0, 101.0)),
@@ -706,7 +703,9 @@ mod tests {
         let acc = t.cand("GPSAccuracy04F");
         assert_eq!(acc.read(25.4), None);
         assert_eq!(acc.read(25.0), Some(25.0));
-        assert_eq!(t.cand("UI_SOC").read(127.0), None);
+        assert_eq!(t.cand("SOCUI292").read(102.0), None);
+        assert_eq!(t.cand("SOCUI292").read(4.7), Some(4.7));
+        assert!(!t.by_series.contains_key("UI_SOC"), "0x33A reads a constant 71 on a 2022 Model Y: not used");
         assert_eq!(t.cand("VCSEC_TPMSPressure0").read(6.375), None);
         // the slot's wheel: LOCATION_RR is 3, LOCATION_UNKNOWN not available
         assert_eq!(t.cand("VCSEC_TPMSLocation2").read(3.0), Some(3.0));

@@ -661,13 +661,13 @@ pub enum ChargeKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SocBasis {
-    /// The car's own screen figure (`UI_SOC` on a Model 3/Y), checked against the pack's energy where it sends it.
+    /// The car's own screen figure (`SOCUI292` on a Model 3/Y, `SOCUI302` on a legacy S/X).
     Screen,
     /// The pack's energy (0x352): (energy remaining less the buffer) over (full pack less the buffer), because the
-    /// screen figure did not follow it.
+    /// screen figure was not there.
     BmsEnergy,
-    /// The rated range against the range at a % checked earlier in the same log, because the screen figure did not
-    /// follow it and the pack's energy was not there.
+    /// The rated range against the range at a % shown earlier in the same log, because neither the screen figure
+    /// nor the pack's energy was there.
     RatedRange,
 }
 
@@ -696,7 +696,7 @@ pub struct Sample {
     pub gear: Option<Gear>,
     pub odometer_km: Option<f64>,
     /// Battery % as the car's screen shows it, or worked out from the pack's energy or the rated range where the
-    /// screen's own figure does not follow them ([`Sample::soc_basis`] says which).
+    /// screen's own figure is not there ([`Sample::soc_basis`] says which).
     pub soc: Option<f64>,
     /// What `soc` rests on (none: an older row, or an input that only sends a %).
     #[serde(default, skip_serializing_if = "Option::is_none")]
