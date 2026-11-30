@@ -1,0 +1,142 @@
+// Settings: Integrations, a connection's own view (?conn=), in Chromium on the dev API server, every built-in pack
+// (Instrument; the others are archived): a feed that is empty when it opens still goes live once items come; items
+// that came while the list was paused wait behind "N new · show" and go on top, once each, when it goes on; and a link
+// to one CAN key's logs (Data health) reads that key's logs from the first read on, its CSV too.
+// Run: node --test ui/tools/conn-detail.test.js. `PACKS=a,b` runs only those. Skipped when Playwright is not installed.
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('path');
+const { spawn } = require('child_process');
+
+const { BUILTIN_PACKS } = require('./builtin-packs');
+const UI_DIR = path.dirname(__dirname);
+const REPO_DIR = path.dirname(UI_DIR);
+let playwright = null;
+try { playwright = require('playwright'); } catch { /* not installed: skip */ }
+
+const PACKS = (process.env.PACKS || BUILTIN_PACKS.join(',')).split(',').filter(Boolean);
+
+// the clock runs: the made-up feeds grow by themselves (a local TeslaMate message every 2 s)
+function devServer(pack) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('python3', [path.join(UI_DIR, 'devserver', 'serve.py'), '--pack', path.join(UI_DIR, 'packs', pack),
+      '--port', '0'], { cwd: REPO_DIR, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`no dev server in 60 s: ${err}`)); }, 60000);
+    child.stderr.on('data', (d) => { err = (err + d).slice(-5000); });
+    child.stdout.on('data', (d) => {
+      out += d;
+      const m = /listening on (http:\/\/\S+?)\/?\s/.exec(out);
+      if (m) {
+        clearTimeout(timer);
+        resolve({ origin: m[1], stop: () => new Promise((r) => { child.once('exit', r); child.kill('SIGTERM'); }) });
+      }
+    });
+    child.once('exit', (code) => { clearTimeout(timer); reject(new Error(`the dev server stopped (${code}): ${err}`)); });
+  });
+}
+
+async function open(context, url) {
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto(url);
+  await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-integrations', null, { timeout: 30000 });
+  return { page, errors };
+}
+
+/** The `#seq` of each row the list shows, top first. */
+const seqs = (page) => page.$$eval('.cd-table tr[data-vl-row]', (rows) => rows.map((r) => {
+  const m = /#([\d,]+)/.exec(r.textContent || '');
+  return m ? Number(m[1].replace(/,/g, '')) : null;
+}).filter((x) => x != null));
+
+for (const pack of PACKS) {
+  test(`${pack}: a connection's view goes live from empty, holds items while paused, and opens on one CAN key`, { skip: !playwright && 'Playwright is not installed', timeout: 240000 }, async () => {
+    const browser = await playwright.chromium.launch();
+    const server = await devServer(pack);
+    try {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+
+      // 1. empty when it opens: the first reads find nothing, then items come and the list shows them
+      {
+        let empty = true;
+        const feed = '/api/v1/integrations/connections/tiles/feed';
+        await context.route((u) => u.pathname === feed, async (route) => {
+          const res = await route.fetch();
+          const body = await res.json();
+          if (empty) Object.assign(body, { items: [], next: null, seq: 0, kept: 0, matching: 0 });
+          await route.fulfill({ response: res, json: body });
+        });
+        const { page, errors } = await open(context, `${server.origin}/settings/integrations?conn=tiles`);
+        await page.waitForSelector('.cd-table', { timeout: 30000 });
+        await page.waitForTimeout(1500);
+        assert.equal((await seqs(page)).length, 0, `${pack}: empty at first`);
+        empty = false;
+        await page.waitForFunction(() => document.querySelectorAll('.cd-table tr[data-vl-row]').length > 0, null, { timeout: 20000 });
+        assert.deepEqual(errors, []);
+        await page.close();
+        await context.unroute((u) => u.pathname === feed);
+      }
+
+      // 2. paused: new items wait behind the button, the rows on screen stay; going on puts them on top, once each
+      {
+        const { page, errors } = await open(context, `${server.origin}/settings/integrations?conn=teslamate_mqtt`);
+        await page.waitForSelector('.cd-table tr[data-vl-row]', { timeout: 30000 });
+        await page.locator('.seg-btn', { hasText: 'Pause' }).click();
+        const before = await seqs(page);
+        await page.waitForFunction(() => !document.querySelector('.cd-new')?.hidden, null, { timeout: 20000 });
+        assert.deepEqual(await seqs(page), before, `${pack}: the list holds still while paused`);
+        const waitingText = await page.locator('.cd-new').innerText();
+        const n = Number(/([\d,]+) new/.exec(waitingText)[1].replace(/,/g, ''));
+        assert.ok(n > 0, waitingText);
+        await page.locator('.seg-btn', { hasText: 'Pause' }).click();
+        await page.waitForFunction((top) => {
+          const m = /#([\d,]+)/.exec(document.querySelector('.cd-table tr[data-vl-row="0"]')?.textContent || '');
+          return m && Number(m[1].replace(/,/g, '')) > top;
+        }, before[0], { timeout: 20000 });
+        const after = await seqs(page);
+        assert.equal(new Set(after).size, after.length, `${pack}: no row twice: ${after}`);
+        for (let i = 1; i < after.length; i++) assert.ok(after[i] < after[i - 1], `${pack}: newest first, none skipped: ${after}`);
+        assert.ok(after.includes(before[0]), `${pack}: the rows held are still there`);
+        assert.ok(await page.locator('.cd-new').isHidden());
+        assert.deepEqual(errors, []);
+        await page.close();
+      }
+
+      // 3. a link to one key's logs: the first read is of that key, the select says it, the CSV is of it
+      {
+        const probe = await context.newPage();
+        await probe.goto(`${server.origin}/`);
+        // a key with logs, the car's last such (not the one a list of every key starts with, when there are two)
+        const counts = await probe.evaluate(async () => {
+          const get = (q) => fetch(`/api/v1/cars/c1/logs/totals${q}`, { headers: { 'X-Sentry-Mate': '1' } }).then((r) => r.json());
+          const all = await get('');
+          return Promise.all(all.keys.map(async (k) => [k, (await get(`?key=${encodeURIComponent(k)}`)).count]));
+        });
+        await probe.close();
+        const key = counts.filter(([, n]) => n > 0).pop()[0];
+        const asked = [];
+        await context.route((u) => u.pathname === '/api/v1/cars/c1/logs', async (route) => {
+          asked.push(new URL(route.request().url()).searchParams.get('key'));
+          await route.continue();
+        });
+        const { page, errors } = await open(context, `${server.origin}/settings/integrations?conn=smo:c1&key=${encodeURIComponent(key)}`);
+        await page.waitForSelector('.cd-logs tr[data-vl-row]', { timeout: 30000 });
+        assert.ok(asked.length > 0 && asked.every((k) => k === key), `${pack}: every read is of ${key}: ${asked}`);
+        assert.equal(await page.locator('.cd-key').inputValue(), key);
+        const keysShown = await page.locator('.cd-logs tr[data-vl-row] .cd-mono-sub .sub').allInnerTexts();
+        assert.ok(keysShown.length && keysShown.every((k) => k.trim() === key), `${pack}: rows of that key only`);
+        const csv = await page.locator('.cd-logs a[href*="format=csv"]').first().getAttribute('href');
+        assert.match(csv, new RegExp(`key=${encodeURIComponent(key)}`), `${pack}: the CSV is of the key: ${csv}`);
+        assert.deepEqual(errors, []);
+        await page.close();
+      }
+    } finally {
+      await server.stop();
+      await browser.close();
+    }
+  });
+}
