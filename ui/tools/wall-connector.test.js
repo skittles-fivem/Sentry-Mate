@@ -236,7 +236,18 @@ for (const pack of PACKS) {
         assert.match(text, /Thermal foldbacks/);
         assert.ok(await page.locator('.wcr-chart canvas').count() >= 2, `${name}: the energy and peak power charts are drawn`);
         assert.match(await page.locator('.page-actions a:has-text("Settings")').getAttribute('href'), /\/settings\/integrations#wall-connector$/);
-        assert.match(await page.locator('.csv-btn').first().getAttribute('href'), /wall-connector-report\?.*format=csv/);
+        // no strip of its own under the title: the period is the top bar's, the controls sit in the panels they change
+        assert.equal(await page.locator('.wcr-page > .panel:not(.tbl-panel):has(.filter-bar), .wcr-filters, .wcr-page .filter-bar').count(), 0, `${name}: no standalone toolbar box`);
+        assert.equal(await page.locator('.wcr-page button.btn').filter({ hasText: /all time|days|24 h|this year|custom/i }).count(), 0, `${name}: no second period picker`);
+        const barSeg = page.locator('.wcr-page [aria-label="One bar per"]');
+        assert.equal(await barSeg.count(), 1);
+        assert.equal(await barSeg.evaluate((e) => !!e.closest('.panel-head') && /^Energy per /.test(e.closest('.panel').querySelector('.panel-title').textContent)), true, `${name}: "One bar per" is in the energy panel's head`);
+        const csv = page.locator('.wcr-page .csv-btn:has-text("Download sessions (CSV)")');
+        assert.equal(await csv.count(), 1);
+        assert.equal(await csv.evaluate((e) => e.closest('.tbl-panel')?.querySelector('.panel-title')?.textContent), 'Sessions', `${name}: the CSV is in the Sessions panel's head`);
+        assert.equal(await csv.evaluate((e) => !!e.closest('.tbl-bar')), true);
+        assert.equal(await page.locator('.page-actions select[aria-label="Which Wall Connector"]').count(), 1, `${name}: the connector picker is in the page head`);
+        assert.match(await csv.getAttribute('href'), /wall-connector-report\?.*format=csv/);
         assert.ok(await page.locator('nav a[href="/reports/wall-connector"], .sidebar a[href="/reports/wall-connector"], a[href="/reports/wall-connector"]').count() > 0, `${name}: the menu links to the report`);
         assert.equal(await sideways(page), 0, `${name}: no sideways scroll`);
         const bad = await pixelIn(page, '.wcr-page');
