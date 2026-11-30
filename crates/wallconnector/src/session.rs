@@ -79,8 +79,8 @@ pub struct Session {
     /// The highest power drawn, kW.
     #[serde(default)]
     pub power_peak_kw: Option<f64>,
-    /// The car an admin said it charged (`assigned`); otherwise the car is worked out from the cars' charges when
-    /// it is read, and this stays `None`.
+    /// The car an admin said it charged (`assigned`), or the car it was found to charge, kept once it ended
+    /// (`assigned` false); `None`: worked out from the cars' charges (and their live values) when it is read.
     #[serde(default)]
     pub car: Option<model::CarId>,
     #[serde(default)]

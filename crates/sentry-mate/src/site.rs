@@ -250,6 +250,8 @@ pub fn upkeep_once(a: &web::AppState, due: bool) -> bool {
     }
     // the connections overview: its counters read, its problems looked at, saved when due
     web::resources::overview::upkeep(a);
+    // the Wall Connector sessions that ended: the car each was found to charge is kept
+    web::resources::wall_connector::remember_cars(a);
     if due && a.accounts.needs_setup() {
         return match a.announce_setup() {
             Ok(code) => code.is_some(),

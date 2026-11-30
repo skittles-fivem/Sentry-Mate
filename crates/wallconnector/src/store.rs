@@ -287,6 +287,28 @@ impl Store {
         Ok(before)
     }
 
+    /// Keeps the car session `session` of connector `id` was found to charge (`assigned` stays false: not an admin's
+    /// word), unless an admin said a car or a car was kept already. Whether it was kept.
+    pub fn remember(&self, id: &str, session: u64, car: CarId) -> Result<bool, StoreError> {
+        if !id_ok(id) {
+            return Err(StoreError::NotFound);
+        }
+        let _g = lock(&self.inner.lock);
+        if !self.file()?.items.iter().any(|c| c.id == id) {
+            return Err(StoreError::NotFound);
+        }
+        let (p, l) = self.sessions_path(id);
+        let mut f: SessionsFile = self.read(&p, &l)?;
+        let x = f.sessions.iter_mut().find(|x| x.id == session).ok_or(StoreError::NotFound)?;
+        if x.assigned || x.car.is_some() {
+            return Ok(false);
+        }
+        x.car = Some(car);
+        self.write(&p, &l, &f)?;
+        lock(&self.inner.summaries).insert(id.to_string(), Arc::new(f.sessions.iter().map(Session::summary).collect()));
+        Ok(true)
+    }
+
     /// Connector `id`'s sessions without their curves, oldest first (kept in memory once read).
     pub fn summaries(&self, id: &str) -> Result<Arc<Vec<Session>>, StoreError> {
         if let Some(s) = lock(&self.inner.summaries).get(id) {
