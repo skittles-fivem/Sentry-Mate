@@ -1230,7 +1230,10 @@ async fn storage_compact(State(app): State<AppState>, v: Viewer) -> ApiResult<Re
     Ok((axum::http::StatusCode::ACCEPTED, Json(json!({ "compaction": now }))).into_response())
 }
 
-async fn system_health(State(app): State<AppState>, p: Params) -> ApiResult<Response> {
+async fn system_health(State(app): State<AppState>, v: crate::Viewer, p: Params) -> ApiResult<Response> {
+    // the Tesla, TeslaFi and local TeslaMate blocks count and tell the troubles of every car they read: for an
+    // account that sees every car only (`null` for another)
+    let every = v.sees_every_car();
     p.wants_csv()?;
     let t0 = Instant::now();
     let e = app.service::<Engine>()?;
@@ -1272,9 +1275,9 @@ async fn system_health(State(app): State<AppState>, p: Params) -> ApiResult<Resp
             "last_error": sh.engine.last_error,
         },
         "geocoder": geocode.map(|m| json!({ "mode": m, "cache_size": null, "hits_pct": null })),
-        "tesla": super::tesla::health(&app),
-        "teslafi": super::teslafi::health(&app),
-        "teslamate_local": super::teslamate_local::health(&app),
+        "tesla": every.then(|| super::tesla::health(&app)),
+        "teslafi": every.then(|| super::teslafi::health(&app)),
+        "teslamate_local": every.then(|| super::teslamate_local::health(&app)),
         "housekeeping_last_ms": null,
         "timings_ms": timings,
     });

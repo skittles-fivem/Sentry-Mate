@@ -1042,7 +1042,12 @@ async fn put_cars(
             (Some(Match::LeaveOut), _) => format!("Left Tesla car {name} {of} out: it is not read."),
             _ => format!("Unmatched Tesla car {name} {of}: it is not read."),
         };
-        let t = crate::ctx::target_of_car(&target("tesla", None, &format!("{}:{vehicle}", after.id)), car);
+        // (the car it was matched to before when it is matched to none now: the entry is about that car)
+        let was = match old {
+            Some(Match::Car { car }) => Some(car),
+            _ => None,
+        };
+        let t = crate::ctx::target_of_car(&target("tesla", None, &format!("{}:{vehicle}", after.id)), car.or(was));
         v.audit(&app, "tesla-car-matched", Some(&t), &summary).await?;
         audited = true;
     }
