@@ -683,4 +683,67 @@ async fn an_admin_of_some_cars_sees_only_their_cars_tesla_accounts_and_vehicles(
     assert_eq!((o["enabled"].clone(), o["accounts"].clone(), o["hosts"].clone()), (json!(false), json!(0), json!([])));
     // the admin of every car still sees it all
     assert_eq!(admin.get("/api/v1/integrations/tesla/accounts").await.json()["items"].as_array().unwrap().len(), 2);
+
+    // the audit log: their own car's entries, never an entry about another car or about an account that reads cars
+    // they may not see (the admin of every car reads them all)
+    let r = admin
+        .put(
+            &format!("/api/v1/integrations/tesla/accounts/{}/cars", other.id),
+            json!({ "version": w.svc.account(&other.id).unwrap().version, "items": [{ "vehicle": "tv1", "match": "leave_out" }] }),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let every: Vec<String> = audit_actions(&mut admin).await.into_iter().map(|x| x.0).collect();
+    assert!(every.iter().filter(|a| *a == "tesla-car-matched").count() >= 2, "{every:?}");
+    let r = some.get("/api/v1/audit?limit=200").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    leaks(&r);
+    let seen = r.json()["items"].as_array().unwrap().clone();
+    assert!(
+        seen.iter().any(|e| e["action"] == "tesla-car-matched" && e["car"] == json!(format!("c{mine}"))),
+        "{seen:?}"
+    );
+    for e in &seen {
+        assert!(e["car"].is_null() || e["car"] == json!(format!("c{mine}")), "{e}");
+        if e["car"].is_null() {
+            assert!(["sign-ins", "accounts", "settings"].contains(&e["group"].as_str().unwrap()), "{e}");
+        }
+    }
+
+    // the connections overview, the server's health and its network: nothing of the Tesla accounts for them
+    let o = admin.get("/api/v1/integrations/overview").await.json();
+    assert!(o["connections"].as_array().unwrap().iter().any(|c| c["kind"] == "tesla"), "{o}");
+    let r = some.get("/api/v1/integrations/overview").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    leaks(&r);
+    let ov = r.json();
+    let kinds: Vec<&str> = ov["connections"].as_array().unwrap().iter().map(|c| c["kind"].as_str().unwrap()).collect();
+    assert!(kinds.iter().all(|k| ["smo", "tiles", "geocoding", "release_check"].contains(k)), "{kinds:?}");
+    for c in r.json()["connections"].as_array().unwrap() {
+        assert!(c["car"].is_null() || c["car"] == json!(format!("c{mine}")), "{c}");
+    }
+    let h = admin.get("/api/v1/system/health").await.json();
+    assert_eq!(h["tesla"]["accounts"], 2, "{h}");
+    let r = some.get("/api/v1/system/health").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(
+        (r.json()["tesla"].clone(), r.json()["teslafi"].clone(), r.json()["teslamate_local"].clone()),
+        (Value::Null, Value::Null, Value::Null)
+    );
+    let n = admin.get("/api/v1/network").await.json();
+    assert!(n["outbound"].as_array().unwrap().iter().any(|x| x["purpose"] == "tesla"), "{n}");
+    let r = some.get("/api/v1/network").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(
+        r.json()["outbound"].as_array().unwrap().iter().all(|x| ![
+            "tesla",
+            "teslafi",
+            "teslamate_mqtt",
+            "teslamate_db",
+            "wall_connector"
+        ]
+        .contains(&x["purpose"].as_str().unwrap_or(""))),
+        "{}",
+        r.text()
+    );
 }

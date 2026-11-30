@@ -67,8 +67,42 @@ pub fn routes() -> Router<AppState> {
     Router::new().route("/api/v1/integrations/overview", get(overview))
 }
 
-async fn overview(State(app): State<AppState>, Admin(_): Admin) -> ApiResult<Json<Value>> {
-    app.blocking(|app| Ok(Json(build(app)))).await
+async fn overview(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<Json<Value>> {
+    app.blocking(move |app| Ok(Json(shown_to(&v, build(app))))).await
+}
+
+/// The overview as `v` may see it. An admin who sees every car: all of it. An admin of some cars: the CAN Bridge
+/// rows of their cars and the connections about no car (the map tiles, the address lookups, the release check),
+/// with their problems and totals; nothing of the Tesla, TeslaFi, local TeslaMate, Wall Connector or MQTT
+/// connections (their accounts, counts, errors and pace are of every car they read or publish) nor of another car's
+/// bridge. (The live `connections` event is only for admins who see every car: [`crate::live`].)
+pub fn shown_to(v: &crate::Viewer, mut all: Value) -> Value {
+    if v.sees_every_car() {
+        return all;
+    }
+    let keep = |c: &Value| match c["kind"].as_str() {
+        Some("tiles" | "geocoding" | "release_check") => true,
+        Some("smo") => c["car"].as_str().and_then(ids::parse_car).is_some_and(|car| v.sees(car)),
+        _ => false,
+    };
+    let conns: Vec<Value> =
+        all["connections"].as_array().map(|a| a.iter().filter(|c| keep(c)).cloned().collect()).unwrap_or_default();
+    let kept: std::collections::HashSet<String> =
+        conns.iter().filter_map(|c| c["id"].as_str().map(str::to_string)).collect();
+    let mut totals: BTreeMap<&str, u64> = Status::ALL.iter().map(|s| (s.word(), 0)).collect();
+    for c in &conns {
+        if let Some(t) = c["status"].as_str().and_then(|w| totals.get_mut(w)) {
+            *t += 1;
+        }
+    }
+    let problems: Vec<Value> = all["problems"]
+        .as_array()
+        .map(|a| a.iter().filter(|p| p["connection"].as_str().is_some_and(|c| kept.contains(c))).cloned().collect())
+        .unwrap_or_default();
+    all["connections"] = Value::Array(conns);
+    all["problems"] = Value::Array(problems);
+    all["totals"] = json!(totals);
+    all
 }
 
 /// The server's upkeep (every minute, off the async threads): the counters read, the problems looked at, and the

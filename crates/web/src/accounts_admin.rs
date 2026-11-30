@@ -412,7 +412,21 @@ async fn put_policy(
     Ok(Json(json!({ "everyone": policy.everyone, "outside": policy.outside })))
 }
 
-async fn audit(State(app): State<AppState>, Admin(_): Admin, q: Params) -> ApiResult<Response> {
+/// Whether an admin who sees only `v`'s cars may read an entry of `group` about `car`: one about a car they see,
+/// and of the entries about no car only the sign-ins', the accounts' and the server settings' (an integration's,
+/// an import's or a car's entry with no car may be about cars they do not see: a Tesla account added, a rate
+/// limit, a lot of imported rows). An admin who sees every car reads every entry.
+fn entry_seen(v: &crate::Viewer, group: &str, car: Option<&str>) -> bool {
+    if v.sees_every_car() {
+        return true;
+    }
+    match car {
+        Some(c) => crate::ids::parse_car(c).is_some_and(|c| v.sees(c)),
+        None => matches!(group, "sign-ins" | "accounts" | "settings"),
+    }
+}
+
+async fn audit(State(app): State<AppState>, Admin(v): Admin, q: Params) -> ApiResult<Response> {
     let period = q.period(app.now(), None)?;
     let mut paging = q.paging()?;
     let mut start: Option<String> = app.cursor(&q)?;
@@ -445,7 +459,7 @@ async fn audit(State(app): State<AppState>, Admin(_): Admin, q: Params) -> ApiRe
                 let (target, summary, car) = split_details(&e.details);
                 let row = crate::audit_codes::readable(&e.action, target, car, summary);
                 let group = crate::audit_codes::group_of(&row.action);
-                if !filter.keeps(group, e.account.as_deref()) {
+                if !filter.keeps(group, e.account.as_deref()) || !entry_seen(&v, group, row.car.as_deref()) {
                     continue;
                 }
                 items.push(json!({

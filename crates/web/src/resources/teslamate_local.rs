@@ -805,7 +805,12 @@ async fn put_cars(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) 
             (Some(Match::LeaveOut), _) => format!("Left TeslaMate car {name} out: it is not read."),
             _ => format!("Unmatched TeslaMate car {name}: it is not read."),
         };
-        let t = crate::ctx::target_of_car(TARGET, car);
+        // (the car it was matched to before when it is matched to none now: the entry is about that car)
+        let was = match k.and_then(|k| k.matched) {
+            Some(Match::Car { car }) => Some(car),
+            _ => None,
+        };
+        let t = crate::ctx::target_of_car(TARGET, car.or(was));
         v.audit(&app, "teslamate-local-car-matched", Some(&t), &summary).await?;
         audited = true;
     }
