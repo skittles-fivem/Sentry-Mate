@@ -72,6 +72,7 @@ async fn list(State(app): State<AppState>, v: crate::Viewer, q: crate::Params) -
                 out.extend(super::tesla::notices(app));
                 out.extend(super::teslafi::notices(app));
                 out.extend(super::teslamate_local::notices(app));
+                out.extend(super::wall_connector::notices(app));
                 out.extend(super::release::notices(app));
                 out.extend(super::full_rebuild::notices(app));
                 out.extend(super::system::notices(app));

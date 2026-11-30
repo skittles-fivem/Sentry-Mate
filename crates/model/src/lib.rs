@@ -92,12 +92,21 @@ pub enum Input {
     TeslafiApi,
     /// The owner's own TeslaMate server, read live over its MQTT broker (and its database for catch-up).
     TeslamateLocal,
+    /// A Tesla Wall Connector (Gen 3) on the owner's network: the charger's side of a charge (energy from the wall,
+    /// current, voltage, phases), kept as its own series and session log by the `wallconnector` crate. Not a car's
+    /// input: it is in none of [`Input::ALL`], a [`SourceOrder`] or a row's [`Inputs`], and never feeds a car's
+    /// history; its values are shown beside a charge, labelled as its own.
+    WallConnector,
 }
 
 impl Input {
     /// Every input, in the order they win by default where two cover the same time (a car's [`SourceOrder`] may
     /// set another): SMO, then the Tesla API, then TeslaFi, then the local TeslaMate.
     pub const ALL: [Input; 4] = [Input::Smo, Input::TeslaApi, Input::TeslafiApi, Input::TeslamateLocal];
+
+    /// Every input, the Wall Connector's (no car's input) too.
+    pub const EVERY: [Input; 5] =
+        [Input::Smo, Input::TeslaApi, Input::TeslafiApi, Input::TeslamateLocal, Input::WallConnector];
 
     /// The inputs other than SMO (the APIs), in [`Input::ALL`]'s order.
     pub fn apis() -> impl Iterator<Item = Input> {
@@ -111,6 +120,8 @@ impl Input {
             Input::TeslaApi => 1,
             Input::TeslafiApi => 2,
             Input::TeslamateLocal => 3,
+            // past Input::ALL: no per-input array of a car holds it
+            Input::WallConnector => 4,
         }
     }
 
@@ -205,6 +216,7 @@ impl Input {
             Input::TeslaApi => "Tesla API",
             Input::TeslafiApi => "TeslaFi",
             Input::TeslamateLocal => "local TeslaMate",
+            Input::WallConnector => "Wall Connector",
         }
     }
 
@@ -215,9 +227,11 @@ impl Input {
             Input::TeslaApi => "tesla_api",
             Input::TeslafiApi => "teslafi_api",
             Input::TeslamateLocal => "teslamate_local",
+            Input::WallConnector => "wall_connector",
         }
     }
 
+    /// The input of a word, of a car's inputs only ([`Input::ALL`]: never the Wall Connector).
     pub fn from_word(w: &str) -> Option<Input> {
         Input::ALL.into_iter().find(|i| i.word() == w)
     }
@@ -340,6 +354,8 @@ pub enum Origin {
     TeslaApi,
     TeslafiApi,
     TeslamateLocal,
+    /// A Wall Connector's own readings ([`Input::WallConnector`]).
+    WallConnector,
     Import(ImportSite),
 }
 
@@ -351,6 +367,7 @@ impl Origin {
             Origin::TeslaApi => "tesla_api",
             Origin::TeslafiApi => "teslafi_api",
             Origin::TeslamateLocal => "teslamate_local",
+            Origin::WallConnector => "wall_connector",
             Origin::Import(_) => "import",
         }
     }
@@ -378,6 +395,7 @@ impl Origin {
             Origin::TeslaApi => "Data from the Tesla API".into(),
             Origin::TeslafiApi => "Data from TeslaFi".into(),
             Origin::TeslamateLocal => "Data from local TeslaMate".into(),
+            Origin::WallConnector => "Data from the Wall Connector".into(),
             Origin::Import(s) => format!("Imported from {}", s.name()),
         }
     }
@@ -388,6 +406,7 @@ impl Origin {
             Origin::TeslaApi => "the Tesla API".into(),
             Origin::TeslafiApi => "TeslaFi".into(),
             Origin::TeslamateLocal => "local TeslaMate".into(),
+            Origin::WallConnector => "the Wall Connector".into(),
             Origin::Import(s) => s.name().into(),
         }
     }
@@ -427,6 +446,7 @@ impl From<Input> for Origin {
             Input::TeslaApi => Origin::TeslaApi,
             Input::TeslafiApi => Origin::TeslafiApi,
             Input::TeslamateLocal => Origin::TeslamateLocal,
+            Input::WallConnector => Origin::WallConnector,
         }
     }
 }
@@ -447,6 +467,9 @@ pub enum Stream {
     Teslamate,
     /// From a TeslaFi import (dir `teslafi`).
     Teslafi,
+    /// A Wall Connector's readings (the `wallconnector` crate's own files, `wall-connector`): no car's stream, in
+    /// none of [`Stream::ALL`], [`Stream::LIVE`] or [`Stream::IMPORTED`], never in a car's series.
+    WallConnector,
 }
 
 impl Stream {
@@ -462,7 +485,9 @@ impl Stream {
     /// Whether it holds imported points.
     pub fn is_imported(self) -> bool {
         match self {
-            Stream::Smo | Stream::TeslaApi | Stream::TeslafiApi | Stream::TeslamateLocal => false,
+            Stream::Smo | Stream::TeslaApi | Stream::TeslafiApi | Stream::TeslamateLocal | Stream::WallConnector => {
+                false
+            }
             Stream::Teslamate | Stream::Teslafi => true,
         }
     }
@@ -477,6 +502,8 @@ impl Stream {
             Stream::TeslamateLocal => 3,
             Stream::Teslamate => 4,
             Stream::Teslafi => 5,
+            // past Stream::ALL: no per-stream array of a car holds it
+            Stream::WallConnector => 6,
         }
     }
 
@@ -489,6 +516,7 @@ impl Stream {
             Stream::TeslamateLocal => "teslamate-local",
             Stream::Teslamate => "teslamate",
             Stream::Teslafi => "teslafi",
+            Stream::WallConnector => "wall-connector",
         }
     }
 
@@ -500,6 +528,7 @@ impl Stream {
             Stream::TeslamateLocal => Origin::TeslamateLocal,
             Stream::Teslamate => Origin::Import(ImportSite::Teslamate),
             Stream::Teslafi => Origin::Import(ImportSite::Teslafi),
+            Stream::WallConnector => Origin::WallConnector,
         }
     }
 
@@ -530,6 +559,7 @@ impl From<Input> for Stream {
             Input::TeslaApi => Stream::TeslaApi,
             Input::TeslafiApi => Stream::TeslafiApi,
             Input::TeslamateLocal => Stream::TeslamateLocal,
+            Input::WallConnector => Stream::WallConnector,
         }
     }
 }

@@ -25,6 +25,7 @@ release = { path = "../release" }
 tesla = { path = "../tesla" }
 teslafi = { path = "../teslafi" }
 tmlocal = { path = "../tmlocal" }
+wallconnector = { path = "../wallconnector" }
 trust = { path = "../trust" }
 vault = { path = "../vault" }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "matched-path"] }

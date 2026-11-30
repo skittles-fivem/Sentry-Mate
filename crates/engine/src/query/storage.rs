@@ -44,6 +44,7 @@ fn stream_words(dir: &str) -> String {
             model::Stream::TeslamateLocal => "local TeslaMate (live)".into(),
             model::Stream::Teslamate => "the TeslaMate import".into(),
             model::Stream::Teslafi => "the TeslaFi import".into(),
+            model::Stream::WallConnector => "the Wall Connector".into(),
         },
         None => dir.to_string(),
     }

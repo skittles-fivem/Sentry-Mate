@@ -167,6 +167,8 @@ pub fn web_state(
     // the local TeslaMate: the same, nothing connects before an admin adds its settings
     let teslamate_local =
         Arc::new(web::resources::teslamate_local::service(data, v.clone(), engine, audit, events.clone()));
+    // the Wall Connectors: the same, nothing is read before an admin adds one
+    let wall_connector = Arc::new(web::resources::wall_connector::service(data, v.clone()));
     // the uploaded backups of finished imports are packed by compaction: the web side knows which, the engine when
     let imports = Arc::new(web::resources::imports::Imports::new());
     engine.compact_step(imports.kept_step(&data.join("web"), v.clone()));
@@ -175,6 +177,7 @@ pub fn web_state(
         .service(tesla)
         .service(teslafi)
         .service(teslamate_local)
+        .service(wall_connector)
         .setup_code_file(keys.join(SETUP_FILE))
         .this_build(crate::this_build())
         .cars(Arc::new(EngineCars(engine.db().clone())))
