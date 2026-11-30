@@ -76,7 +76,7 @@ class WallConnector(ServerCase):
         self.c.error("PATCH", f"{BASE}/{wid}", 403, "password_needed", body={"version": a["version"], "paused": True})
         p = self.c.json("PATCH", f"{BASE}/{wid}", {"version": a["version"], "paused": True, "name": "Shed 2", "cars": ["c1"], "place": "p1", "confirm_password": PW})
         self.assertEqual((p["paused"], p["status"]["state"], p["name"], p["cars"], p["place"]), (True, "paused", "Shed 2", ["c1"], "p1"))
-        self.c.error("PATCH", f"{BASE}/{wid}", 409, "stale", body={"version": a["version"], "paused": False, "confirm_password": PW})
+        self.c.error("PATCH", f"{BASE}/{wid}", 409, "stale_version", body={"version": a["version"], "paused": False, "confirm_password": PW})
         r = self.c.json("PATCH", f"{BASE}/{wid}", {"version": p["version"], "paused": False, "host": "192.0.2.99", "confirm_password": PW})
         self.assertEqual(r["status"]["state"], "no_api")
         net = [x for x in self.c.get("/api/v1/network")["outbound"] if x["purpose"] == "wall_connector"]

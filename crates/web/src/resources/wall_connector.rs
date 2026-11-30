@@ -80,7 +80,7 @@ fn svc(app: &AppState) -> ApiResult<Arc<WallConnectorService>> {
 fn failed(e: ServiceError) -> ApiError {
     match e {
         ServiceError::NotFound => ApiError::not_found("no_such_wall_connector"),
-        ServiceError::Stale => ApiError::new(409, "stale", "The Wall Connector was changed meanwhile; read it again."),
+        ServiceError::Stale => ApiError::stale_version(0),
         ServiceError::BadHost => ApiError::invalid(
             "host",
             "Must be an IP address or a host name on your network (no http://, port or path).",
@@ -90,6 +90,14 @@ fn failed(e: ServiceError) -> ApiError {
         }
         ServiceError::TooMany => ApiError::invalid("host", "There are as many Wall Connectors as can be added."),
         ServiceError::Store(e) => ApiError::server(format!("wall connector: {e}")),
+    }
+}
+
+/// [`failed`], a stale version answered with the connector's current one.
+fn failed_at(s: &WallConnectorService, id: &str, e: ServiceError) -> ApiError {
+    match e {
+        ServiceError::Stale => ApiError::stale_version(s.get(id).map_or(0, |(c, _)| c.version)),
+        e => failed(e),
     }
 }
 
@@ -371,7 +379,7 @@ async fn patch(
     reconfirm(&app, &v, &body, &headers).await?;
     let (before, after) = {
         let (s, id) = (s.clone(), id.clone());
-        app.blocking(move |_| s.change(&id, version, change).map_err(failed)).await?
+        app.blocking(move |_| s.change(&id, version, change).map_err(|e| failed_at(&s, &id, e))).await?
     };
     let t = target(&id);
     if before.paused != after.paused {
@@ -419,7 +427,7 @@ async fn remove(
     reconfirm(&app, &v, &body, &headers).await?;
     let c = {
         let (s, id) = (s.clone(), id.clone());
-        app.blocking(move |_| s.remove(&id, version).map_err(failed)).await?
+        app.blocking(move |_| s.remove(&id, version).map_err(|e| failed_at(&s, &id, e))).await?
     };
     let summary = format!("Removed the Wall Connector {}: its settings and session log are deleted here.", c.name);
     v.audit(&app, "wall-connector-removed", Some(&target(&id)), &summary).await?;

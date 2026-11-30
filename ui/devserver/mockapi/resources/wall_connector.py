@@ -28,7 +28,7 @@ import ipaddress
 import re
 
 from .. import placing
-from ..errors import ApiError, bad_input, conflict, invalid, not_found
+from ..errors import bad_input, conflict, invalid, not_found
 from ..rows import in_progress, place_obj
 from ..util import DAY, HOUR, MIN, h01, r
 from .tesla import _only, _str, reconfirm
@@ -355,13 +355,8 @@ def _place(req, body):
 
 
 def _check(req, version):
-    """The version the change was based on (`409 stale` when it is not the connector's now)."""
-    try:
-        req.version_check(version)
-    except ApiError as e:
-        if e.code == "stale_version":
-            raise conflict("stale", "The Wall Connector was changed meanwhile; read it again.")
-        raise
+    """The version the change was based on (`409 stale_version` when it is not the connector's now)."""
+    req.version_check(version)
 
 
 def add(req):
