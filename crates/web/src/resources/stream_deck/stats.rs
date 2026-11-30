@@ -141,6 +141,21 @@ fn clock(ms: u64, now_ms: u64, zone: &str) -> String {
     if today == Some(t.date_naive()) { t.format("%H:%M").to_string() } else { t.format("%a %H:%M").to_string() }
 }
 
+/// When the charge is done: the Now's own finish time, else the car's minutes to full counted from when the car
+/// said them (that value's own time, not the newest sample's). Only while charging.
+fn done_at(charging: bool, finish_ms: Option<u64>, to_full: Option<(f64, u64)>) -> Option<u64> {
+    if !charging {
+        return None;
+    }
+    finish_ms.or_else(|| to_full.map(|(m, at)| at + (m.max(0.0) * 60_000.0) as u64))
+}
+
+/// A tyre's pressure for its wheel: only while the car's sensor slots are known to be the wheels (else a slot's
+/// pressure would be shown as another wheel's): none then.
+fn tyre(mapped: bool, kpa: Option<f64>) -> Option<f64> {
+    kpa.filter(|_| mapped)
+}
+
 /// Every stat of a car's Now, in `c`'s units: `{ <id>: { label, value, unit, text } }`, each id of [`STATS`].
 pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {
     let u = c.units;
@@ -162,11 +177,7 @@ pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {
         Range::Rated => val(&n.range_km),
     };
     let to_full_min = while_charging(val(&ch.to_full_min));
-    // the Now's own finish time, else the car's minutes to full from its newest sample
-    let done = ch
-        .finish_ms
-        .filter(|_| charging)
-        .or_else(|| to_full_min.zip(n.at_ms).map(|(m, at)| at + (m.max(0.0) * 60_000.0) as u64));
+    let done = done_at(charging, ch.finish_ms, ch.to_full_min.as_ref().map(|v| (v.value, v.at_ms)));
     let kw_dp = |x: Option<f64>| if x.is_some_and(|x| x.abs() >= 100.0) { 0 } else { 1 };
     let charge_kw = while_charging(val(&ch.power_kw));
     let mut out = Map::new();
@@ -197,7 +208,7 @@ pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {
             "outsideTemp" => number(label, temp(val(&n.outside_c)), 0, temp_unit),
             "tyreFL" | "tyreFR" | "tyreRL" | "tyreRR" => {
                 let i = ["tyreFL", "tyreFR", "tyreRL", "tyreRR"].iter().position(|t| t == id).unwrap_or(0);
-                number(label, val(&n.tyres_kpa[i]).map(pres), pres_dp, pres_unit)
+                number(label, tyre(n.tyres_slots_mapped, val(&n.tyres_kpa[i])).map(pres), pres_dp, pres_unit)
             }
             "lv12" => number(label, val(&n.lv_v), 1, "V"),
             "odometer" => number(label, dist(val(&n.odometer_km)), 0, dist_unit),
@@ -258,6 +269,16 @@ mod tests {
                 assert!(!l.contains(word), "{id}");
             }
         }
+    }
+
+    #[test]
+    fn done_at_counts_from_the_minutes_own_time_and_tyres_need_their_wheels() {
+        assert_eq!(done_at(true, None, Some((30.0, 1_000))), Some(1_000 + 1_800_000));
+        assert_eq!(done_at(true, Some(9), Some((30.0, 1_000))), Some(9), "the Now's own finish time first");
+        assert_eq!(done_at(false, Some(9), Some((30.0, 1_000))), None, "only while charging");
+        assert_eq!(done_at(true, None, Some((-5.0, 1_000))), Some(1_000));
+        assert_eq!(tyre(true, Some(290.0)), Some(290.0));
+        assert_eq!(tyre(false, Some(290.0)), None, "a slot is not a wheel");
     }
 
     #[test]
