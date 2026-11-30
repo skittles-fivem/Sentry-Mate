@@ -38,8 +38,8 @@ fn a_parked_plugged_in_car_with_its_charge_complete() {
     assert_eq!(s.charging, Some(false));
     assert_eq!(s.charge_power_kw, None);
     assert_eq!(s.charge_kind, Some(ChargeKind::Ac), "AC_CHARGER_PRESENT");
-    // the screen's %, while the battery controller's 0x292 says far more
-    assert_eq!(s.soc, Some(60.0));
+    // the screen's %, SOCUI292 (UI_SOC, 60 here, is not read), while the battery controller's SOCave292 says less
+    assert_eq!(s.soc, Some(94.0));
     assert!((s.soc_bms.unwrap() - 93.5).abs() < 1e-9);
     assert_eq!(s.outside_temp_c, Some(8.0));
     assert_eq!(s.inside_temp_c, Some(20.0));
@@ -64,7 +64,7 @@ fn a_parked_plugged_in_car_with_its_charge_complete() {
     // (the fixture has a row only when a value changed, so the accuracy is there once: in the first sample, as a fix
     // is held 2 s)
     assert_eq!((samples[0].lat, samples[0].gps_accuracy_m), (None, Some(10.0)));
-    assert!(samples.iter().all(|x| x.charging == Some(false) && x.soc == Some(60.0)));
+    assert!(samples.iter().all(|x| x.charging == Some(false) && x.soc == Some(94.0)));
 
     // its timeline: online on the vehicle bus (and the Screenmate's own), nothing else
     let facts = LogFacts {
