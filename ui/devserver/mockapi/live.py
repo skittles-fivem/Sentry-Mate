@@ -328,7 +328,7 @@ def _now_object(app, car_id, t):
         "charge_port_open": W(False, flags_at),
         "display_on": None if legacy else W(awake and not vbus_only, flags_at),
     }
-    charge = charge_now(app, h, cur, seg, ts, tv, flags)
+    charge = charge_now(app, h, cur, seg, ts, tv, t, flags)
     drive = None
     if driving:
         f = seg.figures(tv)
@@ -413,7 +413,8 @@ def tyres_now(car, meta, legacy, has_ty, kpa, tyres_at, rec_at):
             "tyre_recommended_wheel_guess": wheel_guess, "tyre_low": low}
 
 
-def charge_now(app, h, cur, seg, ts, tv, flags):
+def charge_now(app, h, cur, seg, ts, tv, t, flags):
+    """The charge block at the sample time `tv`, read at the wall-clock `t`."""
     car = h.car
     keys = ("status", "plugged", "kind", "power_kw", "volts_v", "amps_a", "phases", "pilot_a", "limit_source",
             "added_kwh", "limit_pct", "to_full_kwh", "to_full_min")
@@ -440,7 +441,8 @@ def charge_now(app, h, cur, seg, ts, tv, flags):
         flags["charge_port_open"] = W(True, ts)
     if ch is None:
         return out
-    c = ch.curve(min(tv, ch.data_end)) if status == "charging" else None
+    made = min(tv, ch.data_end)  # the newest sample of the charge: its figures are of then
+    c = ch.curve(made) if status == "charging" else None
     limit = car.charge_limit if ch.ckind == "ac" else round(ch.target)
     out["kind"] = W(ch.ckind, ts)
     out["limit_pct"] = W(limit, ts)
@@ -460,17 +462,19 @@ def charge_now(app, h, cur, seg, ts, tv, flags):
         mins = to_full / p * 60 if p > 0.5 else None
         out["added_kwh"] = W(r(added, 3), ts)
         out["to_full_kwh"] = W(r(to_full, 3), ts)
-        out["to_full_min"] = W(r(mins, 0), ts)
-        out["finish_ms"] = int(tv + mins * MIN) if mins is not None else None
+        # as the server: the end is the figure's own time plus the time to full, and the time to full counts down to
+        # it by the wall clock; an end that has passed while the charge is not done is no figure
+        finish = int(made + mins * MIN) if mins is not None else None
+        if finish is not None and finish > t:
+            out["to_full_min"] = W(max(1, round((finish - t) / MIN)), made)
+            out["finish_ms"] = finish
         # (as the server says them: the car's own energy to go, the time from this car's learned curve on a fast
         # charger and from the power now on AC)
         out["to_full_kwh_basis"] = "can"
         out["to_full_basis"] = ("learned" if ch.ckind == "dc" else "power") if mins is not None else None
     else:
-        f = ch.figures()
+        # (not charging: as the server, the charge's figures are null, waiting or done)
         out["power_kw"] = W(0.0, ts)
-        out["added_kwh"] = W(r(f["added"], 3), ts)
-        out["to_full_kwh"] = W(0.0 if status == "complete" else r((limit - ch.soc0) / 100 * ch.usable, 3), ts)
     return out
 
 

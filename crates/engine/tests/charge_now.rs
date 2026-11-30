@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 const KEY: &str = "c0ffeec0ffee";
-/// 2026-01-01T00:00:00Z.
+/// 2026-01-01T00:00:00Z: a charge long before the wall clock, as in a Now that stopped.
 const T0: u64 = 1_767_225_600_000;
 
 fn signal(series: &str) -> &'static Signal {
@@ -59,23 +59,33 @@ fn frame(t_ms: u64, values: &[(&str, f64)]) -> String {
 
 /// What the car says in a charge of 11 kW into the pack at 25 % towards a limit of 90 %: a pack of 78 kWh with a
 /// buffer of 3, so 75 usable and 48.75 kWh to go. `to_go` is the figure of 0x352 (65535: not available), `hours` the
-/// car's own time to full (0 as a car in a battery health test's charge says).
+/// car's own time to full (0 as a car in a battery health test's charge says); `status` the car's charge status (3:
+/// charging, 4: complete) and `amps` the current into the pack; the log starts at `t0`.
 struct Charge {
     to_go: f64,
     minutes_left: f64,
+    status: f64,
+    amps: f64,
+    t0: u64,
+}
+
+impl Charge {
+    fn new(to_go: f64, minutes_left: f64, t0: u64) -> Charge {
+        Charge { to_go, minutes_left, status: 3.0, amps: -27.5, t0 }
+    }
 }
 
 /// SMO's log of minute `i` of the charge.
 fn minute(i: u64, c: &Charge) -> (String, Vec<u8>, Vec<u8>) {
-    let start = T0 + i * 60_000;
+    let start = c.t0 + i * 60_000;
     let mut log = String::from("# canbridge v1 app=test\n");
     for k in 0..60u64 {
         let t = start + 10 + k * 1000;
-        log += &frame(t, &[("BMS_uiChargeStatus", 3.0)]);
+        log += &frame(t, &[("BMS_uiChargeStatus", c.status)]);
         // 11 kW into the pack
         // (0x132 is one frame: the pack's volts and amps and the car's own time to full)
         let pack =
-            [("BattVoltage132", 400.0), ("SmoothBattCurrent132", -27.5), ("ChargeHoursRemaining132", c.minutes_left)];
+            [("BattVoltage132", 400.0), ("SmoothBattCurrent132", c.amps), ("ChargeHoursRemaining132", c.minutes_left)];
         log += &frame(t + 1, &pack);
         log += &frame(t + 2, &[("ChargeLineVoltage264", 238.0), ("ChargeLineCurrent264", 16.0)]);
         log += &frame(t + 3, &[("SOCUI292", 25.0)]);
@@ -83,7 +93,8 @@ fn minute(i: u64, c: &Charge) -> (String, Vec<u8>, Vec<u8>) {
         log += &frame(t + 6, &[("BMS_nominalFullPackEnergy", 78.0)]);
         log += &frame(t + 7, &[("BMS_energyBuffer", 3.0), ("BMS_energyToChargeComplete", c.to_go)]);
     }
-    let name = format!("{KEY}_20260101T00{i:02}00Z_{}.log.xz", i + 1);
+    let stamp = chrono::DateTime::from_timestamp_millis(start as i64).unwrap().format("%Y%m%dT%H%M%SZ");
+    let name = format!("{KEY}_{stamp}_{}.log.xz", i + 1);
     let mut xz = Vec::new();
     lzma_rs::xz_compress(&mut log.as_bytes(), &mut xz).unwrap();
     let side = serde_json::json!({
@@ -151,10 +162,15 @@ async fn can_charge(c: Charge) -> (Kit, NowView) {
     (k, now)
 }
 
+/// A log that ends about now by the wall clock.
+fn lately() -> u64 {
+    wall_ms() - 6 * 60_000 - 5_000
+}
+
 #[test]
 fn a_charge_on_the_can_bus_alone_has_its_energy_and_its_time() {
     rt().block_on(async {
-        let (_k, now) = can_charge(Charge { to_go: 48.7, minutes_left: 0.0 }).await;
+        let (_k, now) = can_charge(Charge::new(48.7, 0.0, lately())).await;
         let wall = wall_ms();
         assert_eq!(now.state, "charging");
         let c = json(&now.charge);
@@ -169,8 +185,12 @@ fn a_charge_on_the_can_bus_alone_has_its_energy_and_its_time() {
         let min = c["to_full_min"]["value"].as_f64().unwrap();
         assert!((260.0..=275.0).contains(&min), "{c}");
         assert_eq!(c["to_full_basis"], "power");
+        // the end is the newest sample's time plus the time to full
         let done = c["finish_ms"].as_u64().unwrap();
-        assert!(done.abs_diff(wall + (min * 60_000.0) as u64) < 60_000, "{c}");
+        assert!(done.abs_diff(wall + (min * 60_000.0) as u64) < 90_000, "{c}");
+        let at = now.at_ms.unwrap();
+        assert!(done.abs_diff(at + 266 * 60_000) < 5 * 60_000, "{c}");
+        assert_eq!(c["to_full_min"]["at_ms"], at, "{c}");
         // (the usable % of the car reads nothing here: no line under the gauge)
         assert!(json(&now.usable_soc_pct).is_null());
     });
@@ -180,12 +200,43 @@ fn a_charge_on_the_can_bus_alone_has_its_energy_and_its_time() {
 fn the_cars_own_time_to_full_is_used_when_it_says_one_and_the_energy_by_the_percent_when_it_says_none() {
     rt().block_on(async {
         // 0x352 not available, the car says 250 min
-        let (_k, now) = can_charge(Charge { to_go: 1310.7, minutes_left: 250.0 }).await;
+        let (_k, now) = can_charge(Charge::new(1310.7, 250.0, lately())).await;
         let c = json(&now.charge);
         assert_eq!(c["to_full_kwh"]["value"], 48.75, "{c}");
         assert_eq!(c["to_full_kwh_basis"], "limit");
-        assert_eq!(c["to_full_min"]["value"], 250.0, "{c}");
+        // the car's 250 min from when it sent them, a few seconds ago
+        let min = c["to_full_min"]["value"].as_f64().unwrap();
+        assert!((249.0..=250.0).contains(&min), "{c}");
         assert_eq!(c["to_full_basis"], "car");
+        let sent = c["to_full_min"]["at_ms"].as_u64().unwrap();
+        assert_eq!(c["finish_ms"].as_u64().unwrap(), sent + 250 * 60_000, "{c}");
+    });
+}
+
+#[test]
+fn a_now_that_stopped_long_ago_has_no_time_to_full_and_no_end_that_slides_later() {
+    rt().block_on(async {
+        // the newest log is from January: the car's 250 min are stale by the wall clock, and the time by the power
+        // now, counted from that log, ended long ago while the battery is still at 25 %
+        let (_k, now) = can_charge(Charge::new(1310.7, 250.0, T0)).await;
+        let c = json(&now.charge);
+        assert_eq!(c["status"]["value"], "charging", "{c}");
+        assert_eq!(c["to_full_kwh"]["value"], 48.75, "{c}");
+        assert_eq!(c["to_full_basis"], "power", "the car's own figure is too old: {c}");
+        assert!(c["to_full_min"].is_null(), "{c}");
+        assert!(c["finish_ms"].is_null(), "{c}");
+    });
+}
+
+#[test]
+fn a_car_that_does_not_charge_has_no_charge_figures_though_it_still_sends_a_time() {
+    rt().block_on(async {
+        let (_k, now) = can_charge(Charge { status: 4.0, amps: 0.0, ..Charge::new(10.0, 30.0, lately()) }).await;
+        let c = json(&now.charge);
+        assert_eq!(c["status"]["value"], "complete", "{c}");
+        for k in ["added_kwh", "to_full_kwh", "to_full_min", "finish_ms", "target_pct", "to_full_basis"] {
+            assert!(c[k].is_null(), "{k}: {c}");
+        }
     });
 }
 
@@ -234,8 +285,10 @@ fn a_charge_the_tesla_api_alone_tells_has_its_added_energy_and_the_cars_time() {
         let c = json(&now.charge);
         assert_eq!(c["added_kwh"]["value"], 3.25, "{c}");
         assert_eq!(c["limit_pct"]["value"], 90.0, "{c}");
-        assert_eq!(c["to_full_min"]["value"], 250.0, "{c}");
+        // the car's 250 min of 40 s ago: 249 min left, and done 250 min after the reading
+        assert_eq!(c["to_full_min"]["value"], 249.0, "{c}");
         assert_eq!(c["to_full_basis"], "car");
+        assert_eq!(c["finish_ms"].as_u64().unwrap(), c["to_full_min"]["at_ms"].as_u64().unwrap() + 250 * 60_000);
         // no pack energy is known (no CAN, no charges): the energy to go is not guessed
         assert!(c["to_full_kwh"].is_null(), "{c}");
         assert!(c["finish_ms"].as_u64().unwrap() > wall);
