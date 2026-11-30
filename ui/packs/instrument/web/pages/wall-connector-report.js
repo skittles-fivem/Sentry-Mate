@@ -219,8 +219,19 @@ export async function mount(ctx) {
   }
 
   /* ---------- the sessions */
+  // why no car could be told (given only to an account that sees every car)
+  const WHY = {
+    no_charge: 'No car\'s AC charge or live charging fits this session.',
+    several: 'Several cars charged then alike: their power and energy do not tell them apart. Pick the one it was.',
+  };
+  // how the car was told, beside it
+  function how(s) {
+    if (s.car_by === 'auto') return h('span', { class: 'tag tag--plain', title: 'Found from the cars\' charges (and, while it goes on, their live charging): no admin said it' }, 'auto');
+    if (!s.car && s.unknown_why) return h('span', { class: 'faint wcr-why', title: WHY[s.unknown_why] || '' }, s.unknown_why === 'several' ? 'several cars' : 'no charge');
+    return null;
+  }
   function carCell(s) {
-    if (!admin) return s.car ? h('span', null, s.car_name || s.car) : h('span', { class: 'warn' }, 'Unknown car');
+    if (!admin) return s.car ? h('span', null, s.car_name || s.car, ' ', how(s)) : h('span', null, h('span', { class: 'warn' }, 'Unknown car'), ' ', how(s));
     const opts = [];
     if (s.assigned || !s.car) opts.push(h('option', { value: '' }, s.assigned ? 'Work it out again' : 'Unknown car'));
     for (const c of fleet) opts.push(h('option', { value: c.id, selected: c.id === s.car }, c.name));
@@ -235,13 +246,13 @@ export async function mount(ctx) {
         await load();
       } catch (e) { if (e?.name !== 'AbortError') flash(errorWords(e).text, { kind: 'error' }); sel.disabled = false; }
     });
-    return h('span', { class: 'wcr-carpick' }, sel, s.assigned ? h('span', { class: 'tag tag--plain', title: 'Set by an admin; "Work it out again" gives it back to the charges' }, 'by hand') : null);
+    return h('span', { class: 'wcr-carpick' }, sel, s.assigned ? h('span', { class: 'tag tag--plain', title: 'Set by an admin; "Work it out again" gives it back to the charges' }, 'by hand') : how(s));
   }
   function paintSessions() {
     const many = new Set(rep.items.map((s) => s.connector)).size > 1 || (!connector && rep.connectors.length > 1);
     const t = dataTable(ctx, {
       title: 'Sessions', icon: 'bolt', label: 'Wall Connector sessions', rows: rep.items, csv: false, box: 'Wall Connector sessions', side: csvSlot,
-      note: `Each line is one plug-in at a Wall Connector, with what the wall gave and what went into the pack. ${admin ? 'A session no charge could be matched to is "Unknown car": pick the car it was. ' : ''}`,
+      note: `Each line is one plug-in at a Wall Connector, with what the wall gave and what went into the pack. The car is found from the cars' charges at that time (and, while a session goes on, from the car charging now); "auto" marks it. ${admin ? 'A session no car could be told for is "Unknown car", with why: pick the car it was. ' : ''}`,
       columns: [
         { key: 'start', label: 'Start', sort: true, value: (s) => s.start_ms, render: (s) => (s.car && s.charge && !s.in_progress
           ? h('a', { class: 'link', href: state.buildUrl('charge', { car: s.car, charge: s.charge }), title: 'Open the charge' }, dateTime(s.start_ms, tz))
