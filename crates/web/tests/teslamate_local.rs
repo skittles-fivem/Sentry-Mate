@@ -90,8 +90,8 @@ async fn wait_notice(c: &mut Client, code: &str) -> Value {
 fn notice_events(rx: &mut tokio::sync::broadcast::Receiver<Arc<web::Event>>) -> Vec<Value> {
     let mut out = Vec::new();
     while let Ok(e) = rx.try_recv() {
-        if let web::Event::Notice { notice, admins_only } = &*e {
-            assert!(*admins_only);
+        if let web::Event::Notice { notice, admins_only, every_car } = &*e {
+            assert!(*admins_only && *every_car);
             out.push((**notice).clone());
         }
     }
@@ -368,4 +368,139 @@ async fn off_until_added_plaintext_refused_then_added_and_removed() {
     for a in ["teslamate-local-added", "teslamate-local-changed", "teslamate-local-paused", "teslamate-local-removed"] {
         assert!(actions.iter().any(|x| x == a), "{a} in {actions:?}");
     }
+}
+
+/// An admin limited to some cars sees the local TeslaMate only when it reads a car they see, and then only those
+/// cars and nothing of what came in for every car; otherwise it answers as one not added. Adding, changing, testing,
+/// pausing and removing it are for an admin who sees every car; a match touches only their own cars.
+#[tokio::test]
+async fn an_admin_of_some_cars_sees_only_their_cars_of_the_local_teslamate() {
+    let w = world().await;
+    let mine = w.car;
+    let hidden = w
+        ._engine
+        .api_new_car_for(
+            &tesla::NewCar {
+                vin_prefix: None,
+                model: Some('Y'),
+                year: Some(2024),
+                display_name: Some("Hidden Y".into()),
+            },
+            model::Input::TeslamateLocal,
+        )
+        .unwrap();
+    let mut admin = w.s.admin().await;
+    let mut some = w.s.admin_of(&mut admin, &[mine]).await;
+    let t = "/api/v1/integrations/teslamate";
+    let pw = "a long enough password here";
+    let missing = some.get(&format!("{t}/cars")).await;
+    assert_eq!((missing.status, missing.code().as_deref()), (404, Some("teslamate_not_added")));
+    let not_added = some.get(t).await.json();
+    // added by the admin of every car, paused (nothing is reached), with a car of each and one not matched yet
+    let mqtt = json!({ "host": "127.0.0.1", "port": 1, "allow_unencrypted": true });
+    let r = admin.put(t, json!({ "version": 0, "mqtt": mqtt, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let r = admin.patch(t, json!({ "version": 1, "paused": true, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let local = |id: &str, name: &str, matched: Option<tmlocal::Match>| tmlocal::LocalCar {
+        teslamate_car: id.into(),
+        display_name: Some(name.into()),
+        vin_prefix: Some(if id == "1" { "5YJ3E1EA0PF" } else { "7SAYGDEE1PF" }.into()),
+        matched,
+    };
+    let only_hidden = |c: &mut tmlocal::Config| {
+        c.cars =
+            vec![local("2", "Hidden Y", Some(tmlocal::Match::Car { car: hidden })), local("3", "Unmatched S", None)];
+    };
+    w.svc.store().update(None, only_hidden).unwrap();
+    let leaks = |r: &web::testkit::Res| {
+        let t = r.text();
+        for s in ["7SAYGDEE1PF", "Hidden Y", "Unmatched S", "\"teslamate_car\":\"2\"", "\"teslamate_car\":\"3\""] {
+            assert!(!t.contains(s), "{s} in {t}");
+        }
+        assert!(!t.contains(&format!("\"c{hidden}\"")), "the hidden car's id in {t}");
+    };
+    // it reads none of their cars: as one not added, for every route
+    let r = some.get(t).await;
+    leaks(&r);
+    assert_eq!(r.json(), not_added, "the same as before it was added");
+    assert_eq!(some.get(&format!("{t}/cars")).await.json(), missing.json());
+    let r = some.put(&format!("{t}/cars"), json!({ "version": 3, "items": [] })).await;
+    assert_eq!((r.status, r.json()), (404, missing.json()));
+    for (m, body) in [
+        ("PATCH", json!({ "version": 3, "paused": false, "confirm_password": pw })),
+        ("DELETE", json!({ "confirm_password": pw })),
+    ] {
+        let r = if m == "PATCH" { some.patch(t, body).await } else { some.delete(t, body).await };
+        assert_eq!((r.status, r.json()), (404, missing.json()), "{m}");
+    }
+    // with one of theirs: that car alone, and nothing of what came in for every car
+    w.svc
+        .store()
+        .update(None, |c| {
+            only_hidden(c);
+            c.cars.insert(0, local("1", "Mine three", Some(tmlocal::Match::Car { car: mine })));
+        })
+        .unwrap();
+    let full = admin.get(t).await.json();
+    assert_eq!(full["cars"].as_array().unwrap().len(), 3);
+    let r = some.get(t).await;
+    leaks(&r);
+    let o = r.json();
+    assert_eq!(o["enabled"], true);
+    assert_eq!(o["cars"].as_array().unwrap().len(), 1);
+    assert_eq!(o["cars"][0]["teslamate_car"], "1");
+    for (part, k) in [
+        ("mqtt", "last_message_ms"),
+        ("mqtt", "messages_today"),
+        ("mqtt", "last_error"),
+        ("database", "drives"),
+        ("database", "charges"),
+        ("database", "positions"),
+        ("database", "last_error"),
+    ] {
+        assert_eq!(o["status"][part][k], Value::Null, "{part}.{k}");
+    }
+    let r = some.get(&format!("{t}/cars")).await;
+    leaks(&r);
+    assert_eq!(r.json()["items"].as_array().unwrap().len(), 1);
+    // the connection as a whole: for an admin who sees every car
+    let version = o["version"].as_u64().unwrap();
+    for (m, path, body) in [
+        ("PUT", t.to_string(), json!({ "version": version, "mqtt": mqtt, "confirm_password": pw })),
+        ("PATCH", t.to_string(), json!({ "version": version, "paused": false, "confirm_password": pw })),
+        ("DELETE", t.to_string(), json!({ "confirm_password": pw })),
+        ("POST", format!("{t}/test"), json!({ "target": "mqtt" })),
+    ] {
+        let r = match m {
+            "PUT" => some.put(&path, body).await,
+            "PATCH" => some.patch(&path, body).await,
+            "DELETE" => some.delete(&path, body).await,
+            _ => some.post(&path, body).await,
+        };
+        assert_eq!((r.status, r.code().as_deref()), (403, Some("not_allowed")), "{m} {path}: {}", r.text());
+    }
+    assert!(w.svc.config().is_some_and(|c| c.paused));
+    // the matches: their car only, to their car or out
+    for item in [
+        json!({ "teslamate_car": "2", "match": null }),
+        json!({ "teslamate_car": "3", "match": format!("c{mine}") }),
+        json!({ "teslamate_car": "1", "match": format!("c{hidden}") }),
+        json!({ "teslamate_car": "1", "match": "new" }),
+    ] {
+        let r = some.put(&format!("{t}/cars"), json!({ "version": version, "items": [item.clone()] })).await;
+        assert_eq!((r.status, r.code().as_deref()), (422, Some("invalid")), "{item}: {}", r.text());
+        leaks(&r);
+    }
+    let r = some
+        .put(
+            &format!("{t}/cars"),
+            json!({ "version": version, "items": [{ "teslamate_car": "1", "match": "leave_out" }] }),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    leaks(&r);
+    assert_eq!(r.json()["items"], json!([]));
+    assert_eq!(some.get(t).await.json()["enabled"], false);
+    assert_eq!(admin.get(t).await.json()["cars"].as_array().unwrap().len(), 3);
 }

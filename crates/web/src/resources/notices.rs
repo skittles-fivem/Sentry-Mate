@@ -67,11 +67,14 @@ async fn list(State(app): State<AppState>, v: crate::Viewer, q: crate::Params) -
                 out.extend(move_notices(&site.data, &app.vault, now, paused));
                 out.extend(plain_restore_notice(&site.data, &app.vault, now));
             }
-            // the Tesla and TeslaFi accounts and the local TeslaMate are for admins only, like `/integrations/*`
-            if v.is_admin() {
+            // the Tesla and TeslaFi accounts and the local TeslaMate are for admins who see every car only: a notice
+            // names an account or connection that reads cars an admin of some cars may not see, and its activity
+            if v.is_admin() && v.sees_every_car() {
                 out.extend(super::tesla::notices(app));
                 out.extend(super::teslafi::notices(app));
                 out.extend(super::teslamate_local::notices(app));
+            }
+            if v.is_admin() {
                 out.extend(super::wall_connector::notices(app));
                 out.extend(super::release::notices(app));
                 out.extend(super::full_rebuild::notices(app));

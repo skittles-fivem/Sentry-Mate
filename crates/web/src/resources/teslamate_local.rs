@@ -93,7 +93,7 @@ pub fn service_with(
                 Err(_) => write(),
             }
             if let Ok(v) = serde_json::to_value(&n) {
-                events.publish(Event::Notice { notice: Arc::new(v), admins_only: true });
+                events.publish(Event::Notice { notice: Arc::new(v), admins_only: true, every_car: true });
             }
         }
     });
@@ -273,7 +273,31 @@ fn candidates(e: &Engine) -> Vec<(CarId, String, Option<String>)> {
         .collect()
 }
 
-fn cars_json(e: &Engine, c: &Config, st: &Status) -> Vec<Value> {
+/// Why an admin of some cars may not add, change, pause, test or remove the local TeslaMate.
+const EVERY_CAR: &str = "Only an admin who sees every car can change the local TeslaMate: it reads every car it has.";
+
+/// Whether `v` may know of a TeslaMate car: an admin of every car of each one, an admin of some cars only of one
+/// matched to a car they see (an unmatched one may be any car).
+fn sees_local(v: &Viewer, k: &LocalCar) -> bool {
+    v.sees_every_car() || matches!(k.matched, Some(Match::Car { car }) if v.sees(car))
+}
+
+/// Whether `v` may know of the local TeslaMate: it reads a car they see. Otherwise it answers as one not added.
+fn sees_config(v: &Viewer, c: &Config) -> bool {
+    v.sees_every_car() || c.cars.iter().any(|k| sees_local(v, k))
+}
+
+/// The saved settings for `v`: `404 teslamate_not_added` when none are saved or they read no car `v` sees.
+async fn config_for(app: &AppState, s: &Arc<TeslamateLocalService>, v: &Viewer) -> ApiResult<Config> {
+    let (s, v) = (s.clone(), v.clone());
+    app.blocking(move |_| {
+        let c = s.store().get().map_err(|e| failed(&s, e.into()))?;
+        if sees_config(&v, &c) { Ok(c) } else { Err(ApiError::not_found("teslamate_not_added")) }
+    })
+    .await
+}
+
+fn cars_json(e: &Engine, c: &Config, st: &Status, v: &Viewer) -> Vec<Value> {
     let all = candidates(e);
     let taken: Vec<CarId> = c
         .cars
@@ -290,6 +314,7 @@ fn cars_json(e: &Engine, c: &Config, st: &Status) -> Vec<Value> {
         .collect();
     c.cars
         .iter()
+        .filter(|k| sees_local(v, k))
         .map(|k: &LocalCar| {
             let suggested = if k.matched.is_none() { tmlocal::suggest(k, &free).map(ids::car) } else { None };
             json!({
@@ -304,8 +329,11 @@ fn cars_json(e: &Engine, c: &Config, st: &Status) -> Vec<Value> {
         .collect()
 }
 
-fn answer(e: &Engine, s: &TeslamateLocalService) -> Value {
-    let c = s.config();
+/// The settings, status and cars as `v` may see them. For an admin of some cars: as when it is not added unless it reads
+/// a car they see; then only those cars, and nothing of what came in for every car (when the newest message came, how
+/// many today, the database's counts, the last errors).
+fn answer(e: &Engine, s: &TeslamateLocalService, v: &Viewer) -> Value {
+    let c = s.config().filter(|c| sees_config(v, c));
     let st = s.status();
     let enabled = c.is_some();
     let cfg = c.clone().unwrap_or(Config {
@@ -324,22 +352,41 @@ fn answer(e: &Engine, s: &TeslamateLocalService) -> Value {
             m.remove("password");
         }
     }
+    let (mut st_mqtt, mut st_db) = (word(&st.mqtt), word(&st.database));
+    if !v.sees_every_car() {
+        if !enabled {
+            st_mqtt = word(&tmlocal::MqttStatus::default());
+            st_db = word(&tmlocal::DbStatus::default());
+        }
+        for (m, keys) in [
+            (&mut st_mqtt, &["last_message_ms", "messages_today", "last_error"][..]),
+            (&mut st_db, &["drives", "charges", "positions", "last_error"][..]),
+        ] {
+            if let Value::Object(m) = m {
+                for k in keys {
+                    if m.contains_key(*k) {
+                        m.insert((*k).to_string(), Value::Null);
+                    }
+                }
+            }
+        }
+    }
     json!({
         "enabled": enabled,
         "paused": cfg.paused,
         "mqtt": mqtt,
         "database": database,
-        "status": { "mqtt": word(&st.mqtt), "database": word(&st.database) },
-        "cars": if enabled { cars_json(e, &cfg, &st) } else { Vec::new() },
-        "hosts": s.hosts(),
+        "status": { "mqtt": st_mqtt, "database": st_db },
+        "cars": if enabled { cars_json(e, &cfg, &st, v) } else { Vec::new() },
+        "hosts": if enabled || v.sees_every_car() { json!(s.hosts()) } else { json!([]) },
         "version": cfg.version,
     })
 }
 
-async fn overview(State(app): State<AppState>, Admin(_): Admin) -> ApiResult<Json<Value>> {
+async fn overview(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<Json<Value>> {
     let s = svc(&app)?;
     let e = app.service::<Engine>()?;
-    app.blocking(move |_| Ok(Json(answer(&e, &s)))).await
+    app.blocking(move |_| Ok(Json(answer(&e, &s, &v)))).await
 }
 
 /// The admin's password again (and two-step code), off the async threads.
@@ -543,6 +590,7 @@ fn describe(c: &Config) -> String {
 /// `PUT /integrations/teslamate` `{ version, mqtt, database?, confirm_password, code? }`.
 async fn put(State(app): State<AppState>, Admin(v): Admin, headers: HeaderMap, body: JsonBody) -> ApiResult<Response> {
     body.only(&["version", "mqtt", "database", "confirm_password", "code"])?;
+    v.every_car(EVERY_CAR)?;
     let version = body.version()?;
     let s = svc(&app)?;
     let saved = {
@@ -570,7 +618,7 @@ async fn put(State(app): State<AppState>, Admin(v): Admin, headers: HeaderMap, b
     };
     v.audit(&app, what, Some(TARGET), &summary).await?;
     let e = app.service::<Engine>()?;
-    let out = app.blocking(move |_| Ok(answer(&e, &s))).await?;
+    let out = app.blocking(move |_| Ok(answer(&e, &s, &v))).await?;
     let status = if added { StatusCode::CREATED } else { StatusCode::OK };
     Ok((status, Json(out)).into_response())
 }
@@ -586,10 +634,8 @@ async fn patch(
     let version = body.version()?;
     let paused = body.bool("paused")?;
     let s = svc(&app)?;
-    let before = {
-        let s = s.clone();
-        app.blocking(move |_| s.store().get().map_err(|e| failed(&s, e.into()))).await?
-    };
+    let before = config_for(&app, &s, &v).await?;
+    v.every_car(EVERY_CAR)?;
     reconfirm(&app, &v, &body, &headers).await?;
     match paused {
         Some(p) if p != before.paused || version != before.version => {
@@ -605,7 +651,7 @@ async fn patch(
         _ => v.mark_audited(),
     }
     let e = app.service::<Engine>()?;
-    app.blocking(move |_| Ok(Json(answer(&e, &s)))).await
+    app.blocking(move |_| Ok(Json(answer(&e, &s, &v)))).await
 }
 
 /// `DELETE /integrations/teslamate` `{ confirm_password, code? }`: stops at once and deletes the sealed file (its
@@ -618,10 +664,8 @@ async fn remove(
 ) -> ApiResult<Json<Value>> {
     body.only(&["confirm_password", "code"])?;
     let s = svc(&app)?;
-    {
-        let s = s.clone();
-        app.blocking(move |_| s.store().get().map_err(|e| failed(&s, e.into()))).await?;
-    }
+    config_for(&app, &s, &v).await?;
+    v.every_car(EVERY_CAR)?;
     reconfirm(&app, &v, &body, &headers).await?;
     {
         let s = s.clone();
@@ -637,6 +681,7 @@ async fn remove(
 /// (it stores nothing and answers no password).
 async fn test(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> ApiResult<Json<Value>> {
     body.only(&["target", "mqtt", "database"])?;
+    v.every_car(EVERY_CAR)?;
     let target = match body.req_str("target")? {
         "mqtt" => tmlocal::Target::Mqtt,
         "database" => tmlocal::Target::Database,
@@ -665,14 +710,12 @@ async fn test(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> A
 
 // ---------------------------------------------------------------- cars
 
-async fn cars(State(app): State<AppState>, Admin(_): Admin) -> ApiResult<Json<Value>> {
+/// For an admin of some cars only the TeslaMate cars matched to cars they see (`404 teslamate_not_added` without one).
+async fn cars(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<Json<Value>> {
     let s = svc(&app)?;
     let e = app.service::<Engine>()?;
-    app.blocking(move |_| {
-        let c = s.store().get().map_err(|err| failed(&s, err.into()))?;
-        Ok(Json(json!({ "items": cars_json(&e, &c, &s.status()), "version": c.version })))
-    })
-    .await
+    let c = config_for(&app, &s, &v).await?;
+    app.blocking(move |_| Ok(Json(json!({ "items": cars_json(&e, &c, &s.status(), &v), "version": c.version })))).await
 }
 
 /// `PUT /integrations/teslamate/cars` `{ version, items: [{ teslamate_car, match }] }`: `match` is a car (`c3`),
@@ -685,10 +728,7 @@ async fn put_cars(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) 
         return Err(ApiError::bad_input("items", "Required: a list of { teslamate_car, match }."));
     };
     let s = svc(&app)?;
-    let before = {
-        let s = s.clone();
-        app.blocking(move |_| s.store().get().map_err(|e| failed(&s, e.into()))).await?
-    };
+    let before = config_for(&app, &s, &v).await?;
     let mut changes: Vec<(String, Option<Match>)> = Vec::new();
     let mut bad = Fields::new();
     let shape = "Must be a car id, \"new\", \"leave_out\" or null.";
@@ -704,7 +744,8 @@ async fn put_cars(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) 
             Some(Value::Number(n)) => n.to_string(),
             _ => return Err(ApiError::bad_input(&format!("items.{i}.teslamate_car"), "Required: TeslaMate's car id.")),
         };
-        if before.car(&tc).is_none() {
+        // (a TeslaMate car an admin of some cars may not know of answers as one it does not have)
+        if !before.car(&tc).is_some_and(|k| sees_local(&v, k)) {
             bad.add(&format!("items.{i}.teslamate_car"), "No such TeslaMate car here.");
             continue;
         }
@@ -714,7 +755,14 @@ async fn put_cars(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) 
         }
         let m = match m.get("match") {
             None | Some(Value::Null) => None,
-            Some(Value::String(w)) if w == "new" => Some(Match::New),
+            Some(Value::String(w)) if w == "new" => {
+                // (a new car would be one this admin does not see)
+                if !v.sees_every_car() {
+                    bad.add(&format!("items.{i}.match"), "Only an admin who sees every car can make a new car.");
+                    continue;
+                }
+                Some(Match::New)
+            }
             Some(Value::String(w)) if w == "leave_out" => Some(Match::LeaveOut),
             Some(Value::String(w)) => {
                 let Some(car) = ids::parse_car(w) else {
@@ -731,10 +779,10 @@ async fn put_cars(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) 
         changes.push((tc, m));
     }
     bad.invalid()?;
-    {
+    let after = {
         let (s, ch) = (s.clone(), changes.clone());
-        app.blocking(move |_| s.set_matches(version, &ch).map_err(|e| failed(&s, e))).await?;
-    }
+        app.blocking(move |_| s.set_matches(version, &ch).map_err(|e| failed(&s, e))).await?
+    };
     let mut audited = false;
     for (tc, m) in &changes {
         let k = before.car(tc);
@@ -764,5 +812,10 @@ async fn put_cars(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) 
     if !audited {
         v.mark_audited();
     }
-    cars(State(app), Admin(v)).await
+    // (an admin of some cars who unmatched the last car of theirs sees none of its cars now)
+    let e = app.service::<Engine>()?;
+    app.blocking(move |_| {
+        Ok(Json(json!({ "items": cars_json(&e, &after, &s.status(), &v), "version": after.version })))
+    })
+    .await
 }
