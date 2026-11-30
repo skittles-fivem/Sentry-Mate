@@ -6,6 +6,8 @@
 //   holdWhy(h)                       why a lot waits, in a sentence
 //   HOLD_ACTIONS                     the choices besides a car: [value, label]
 //   holdSaid(out, carName, num)      what a POST /import-holds/{hold} did, for a flash
+//   holdGroups(holds)                the lots still to give a car, grouped by import, name and suggested car
+//   groupSaid(out, carName, num)     what a POST /import-holds (many lots at once) did, for a flash
 
 const plain = (n) => String(n ?? 0);
 
@@ -53,4 +55,44 @@ export function holdSaid(out, carName = (c) => c, num = plain) {
   if (m) return `${num(m.rows)} rows moved to ${m.to_name || carName(m.to_car)}; it is being rebuilt.`;
   if (out?.hold?.status === 'ignored') return 'Left aside. The rows are kept and can still be given a car.';
   return 'The rows wait for a car again.';
+}
+
+/**
+ * The lots still without a car, grouped by the import they came from, their name and the car their odometer fits
+ * (`suggest`, the server's): one group per likely car of one file, so a whole group is given its car at once.
+ * A lot of no import (rows moved off a car) is a group of its own. Each group: { key, import, name, suggest ({ car, why } or null), lots (oldest first), rows, drives, charges,
+ * first_ms, last_ms, odometer_km ([lowest, highest] or null), waiting, ignored }; the groups oldest first.
+ */
+export function holdGroups(holds) {
+  const by = new Map();
+  for (const h of waiting(holds)) {
+    // a lot of no import (rows moved off a car) stands alone: two such lots may be two cars' rows
+    const key = h.import ? `${h.import}|${h.name ?? ''}|${h.suggest?.car ?? ''}` : `|lot:${h.hold}`;
+    if (!by.has(key)) by.set(key, { key, import: h.import ?? null, name: h.name ?? null, suggest: h.suggest || null, lots: [] });
+    by.get(key).lots.push(h);
+  }
+  const min = (a, b) => (a == null ? b : b == null ? a : Math.min(a, b));
+  const max = (a, b) => (a == null ? b : b == null ? a : Math.max(a, b));
+  const out = [...by.values()].map((g) => {
+    g.lots.sort((a, b) => (a.first_ms ?? 0) - (b.first_ms ?? 0));
+    let rows = 0, drives = 0, charges = 0, first = null, last = null, lo = null, hi = null, waits = 0;
+    for (const h of g.lots) {
+      rows += h.rows || 0; drives += h.drives || 0; charges += h.charges || 0;
+      first = min(first, h.first_ms); last = max(last, h.last_ms);
+      if (Array.isArray(h.odometer_km)) { lo = min(lo, h.odometer_km[0]); hi = max(hi, h.odometer_km[1]); }
+      if (h.status === 'waiting') waits++;
+    }
+    return { ...g, rows, drives, charges, first_ms: first, last_ms: last, odometer_km: lo == null ? null : [lo, hi], waiting: waits, ignored: g.lots.length - waits };
+  });
+  return out.sort((a, b) => (a.first_ms ?? 0) - (b.first_ms ?? 0));
+}
+
+/** What giving many lots a car at once (or not) did, in one sentence. */
+export function groupSaid(out, carName = (c) => c, num = plain) {
+  const n = out?.count ?? out?.holds?.length ?? 0;
+  const lots = `${num(n)} ${n === 1 ? 'lot' : 'lots'}`;
+  const m = out?.move;
+  if (m) return `${num(m.rows)} rows in ${lots} moved to ${m.to_name || carName(m.to_car)}; it is being rebuilt.`;
+  if (out?.holds?.[0]?.status === 'ignored') return `Left aside ${lots}. The rows are kept and can still be given a car.`;
+  return `${lots[0].toUpperCase()}${lots.slice(1)} ${n === 1 ? 'waits' : 'wait'} for a car again.`;
 }

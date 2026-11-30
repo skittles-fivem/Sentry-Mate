@@ -156,6 +156,13 @@ class Store:
             job, self.holds = extras.teslafi_rehomed(now)
             job["_holds"] = self.holds
             self.imports[job["id"]] = job
+            # two TeslaFi files whose 47 day-lots wait for a car; their odometer fits Maple's (c2) history
+            maple = ds.history("c2").drives
+            jobs, more = extras.teslafi_needs_car(maple[0].start, maple[0].odo0)
+            self.holds.update(more)
+            for j in jobs.values():
+                j["_holds"] = self.holds
+            self.imports.update(jobs)
         self.storage = extras.storage(now)
         self.compaction = None  # the compaction's state, made on the first read (resources/system.py)
         from .resources import moving
