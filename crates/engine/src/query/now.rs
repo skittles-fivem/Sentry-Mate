@@ -333,9 +333,16 @@ pub(crate) fn tyres_judged(e: &Engine, car: CarId, s: &Sample) -> QResult<Option
 }
 
 /// The newest sample shows the car charging: the car says so (or an API input does), or power goes into the pack.
-/// While it AC charges the vehicle and chassis buses may be asleep, so this wins over the car being asleep.
+/// While it AC charges the vehicle and chassis buses may be asleep, so this wins over the car being asleep, for as
+/// long as the timeline takes that word to hold ([`quiet_charging_word`]).
 fn charging_shown(n: &Now) -> bool {
     n.sample.charging == Some(true) || n.sample.charge_power_kw.is_some_and(|p| p > 0.0)
+}
+
+/// The word of a car whose buses went quiet after its newest sample `n` showed it charging: charging while that
+/// sign holds ([`timeline::charge_carry_ms`]), then asleep, as the timeline has it once rebuilt.
+fn quiet_charging_word(n: &Now, now_ms: u64) -> &'static str {
+    if now_ms.saturating_sub(n.at_ms) < timeline::charge_carry_ms(&n.sample) { "charging" } else { "asleep" }
 }
 
 /// The state word of a Now: driving, charging, parked, asleep or unknown.
@@ -345,7 +352,7 @@ pub fn state_word(n: Option<&Now>) -> &'static str {
 
 /// [`state_word`] at `now_ms`. The car is asleep only when its buses have been quiet for [`timeline::MIN_ASLEEP_MS`]
 /// (since the newest sample) with no sign of charging: a quiet minute is no sleep, and a charging car is charging
-/// whatever its buses do.
+/// whatever its buses do, until that sign runs out.
 pub(crate) fn state_word_at(n: Option<&Now>, now_ms: u64) -> &'static str {
     let Some(n) = n else { return "unknown" };
     if n.driving {
@@ -355,7 +362,7 @@ pub(crate) fn state_word_at(n: Option<&Now>, now_ms: u64) -> &'static str {
     // still: it is parked (online)
     let still = n.sample.gear == Some(Gear::P) || n.sample.speed_kmh == Some(0.0);
     match n.state {
-        Some(State::Asleep) if charging_shown(n) => "charging",
+        Some(State::Asleep) if charging_shown(n) => quiet_charging_word(n, now_ms),
         Some(State::Asleep) if now_ms.saturating_sub(n.at_ms) < timeline::MIN_ASLEEP_MS => "parked",
         Some(State::Asleep) => "asleep",
         Some(State::Unknown) | None if !still => "unknown",
@@ -365,24 +372,56 @@ pub(crate) fn state_word_at(n: Option<&Now>, now_ms: u64) -> &'static str {
 }
 
 /// The state word of a Now, with the car's newest state spans (newest first): as [`state_word`], but an unknown
-/// state after a log that closed quiet (an asleep span with no frames after the newest sample) is asleep.
+/// state after a log that closed quiet (an asleep span with no frames after the newest sample) is asleep, and a car
+/// that showed charging as its buses went quiet (the newest span asleep, or online with no bus awake after the newest
+/// sample) is charging only while that sign holds.
 pub(crate) fn state_word_with(n: Option<&Now>, spans: &[model::StateSpan]) -> &'static str {
     state_word_with_at(n, spans, now_ms())
 }
 
 fn state_word_with_at(n: Option<&Now>, spans: &[model::StateSpan], now_ms: u64) -> &'static str {
     let word = state_word_at(n, now_ms);
-    let Some(n) = n.filter(|n| !n.driving && matches!(n.state, Some(State::Unknown) | None)) else { return word };
-    let slept = spans
-        .iter()
-        .find(|s| s.state != State::Unknown)
-        .is_some_and(|s| s.state == State::Asleep && s.end_ms >= n.at_ms);
-    // (asleep as in [`state_word_at`]: not while it charges, and not before the buses were quiet long enough)
-    if slept && !charging_shown(n) && now_ms.saturating_sub(n.at_ms) >= timeline::MIN_ASLEEP_MS {
-        "asleep"
-    } else {
-        word
+    let Some(n) = n.filter(|n| !n.driving) else { return word };
+    // the newest span that is not unknown, when it goes on past the newest sample
+    let newest = spans.iter().find(|s| s.state != State::Unknown).filter(|s| s.end_ms >= n.at_ms);
+    // the buses went quiet after the newest sample: asleep, or the online stretch of a quiet gap (no bus awake, from
+    // SMO's logs alone)
+    let quiet = n.state == Some(State::Asleep)
+        || newest.is_some_and(|s| {
+            s.state == State::Asleep
+                || (s.state == State::Online
+                    && s.buses.is_empty()
+                    && s.inputs.without_smo() == model::Inputs::NONE
+                    && s.start_ms >= n.at_ms)
+        });
+    if quiet && charging_shown(n) {
+        return quiet_charging_word(n, now_ms);
     }
+    let slept = matches!(n.state, Some(State::Unknown) | None) && newest.is_some_and(|s| s.state == State::Asleep);
+    // (asleep as in [`state_word_at`]: not before the buses were quiet long enough)
+    if slept && now_ms.saturating_sub(n.at_ms) >= timeline::MIN_ASLEEP_MS { "asleep" } else { word }
+}
+
+/// When the car's state word next changes with no new data (after `now_ms`): the quiet buses become a sleep
+/// ([`timeline::MIN_ASLEEP_MS`] after the newest sample), or the last sign of charging runs out
+/// ([`timeline::charge_carry_ms`]). `None`: it does not. A sleeping car sends nothing, so the engine sends the car's
+/// Now once more then.
+pub(crate) fn state_changes_at(n: Option<&Now>, spans: &[model::StateSpan], now_ms: u64) -> Option<u64> {
+    let first = n?;
+    let word = state_word_with_at(n, spans, now_ms);
+    let mut at = [
+        first.at_ms.saturating_add(timeline::MIN_ASLEEP_MS),
+        first.at_ms.saturating_add(timeline::charge_carry_ms(&first.sample)),
+    ];
+    at.sort_unstable();
+    at.into_iter().filter(|&t| t > now_ms).find(|&t| state_word_with_at(n, spans, t) != word)
+}
+
+/// [`state_changes_at`] of the car now, from its stored Now and newest spans.
+pub(crate) fn state_changes(e: &Engine, car: CarId) -> Option<u64> {
+    let n = e.db().entry(car).ok()??.summary.now;
+    let spans = super::timeline::newest_spans(e, car, 8).ok()?;
+    state_changes_at(n.as_ref(), &spans, now_ms())
 }
 
 pub(crate) fn gear_word(g: Gear) -> &'static str {
@@ -1050,5 +1089,51 @@ mod tests {
         let spans = [span(State::Unknown, 20_000, 21_000), span(State::Asleep, 10_500, 20_000)];
         assert_eq!(state_word_with_at(Some(&n), &spans, n.at_ms + 55_000), "parked");
         assert_eq!(state_word_with_at(Some(&n), &spans, n.at_ms + MIN), "asleep");
+    }
+
+    #[test]
+    fn a_charge_sign_before_the_buses_went_quiet_runs_out() {
+        // no time to full: the sign holds for the longest carry, then the car is asleep
+        let mut n = now(State::Asleep, Some(Gear::P), None);
+        n.sample.charging = Some(true);
+        let cap = timeline::MAX_CHARGE_CARRY_MS;
+        assert_eq!(state_word_at(Some(&n), n.at_ms + cap - 1), "charging");
+        assert_eq!(state_word_at(Some(&n), n.at_ms + cap), "asleep");
+        // 20 minutes to full: those and the slack
+        n.sample.extra.time_to_full_min = Some(20.0);
+        let carry = timeline::charge_carry_ms(&n.sample);
+        assert_eq!(carry, 35 * 60_000);
+        assert_eq!(state_word_at(Some(&n), n.at_ms + carry - 1), "charging");
+        assert_eq!(state_word_at(Some(&n), n.at_ms + carry), "asleep");
+        // the timeline's online stretch of the quiet gap (no bus awake, SMO's logs alone) after the newest sample
+        // says the same, though the stored state is online
+        n.state = Some(State::Online);
+        let mut quiet = span(State::Online, 10_900, 11_000);
+        quiet.inputs = model::Inputs::SMO;
+        let mut awake = span(State::Online, 0, 10_900);
+        awake.buses = vec!["can0".into()];
+        let spans = [quiet, awake.clone()];
+        assert_eq!(state_word_with_at(Some(&n), &spans, n.at_ms + carry - 1), "charging");
+        assert_eq!(state_word_with_at(Some(&n), &spans, n.at_ms + carry), "asleep");
+        // a car still awake (the newest span has its buses) charges on whatever the time
+        assert_eq!(state_word_with_at(Some(&n), &[awake], n.at_ms + 10 * carry), "charging");
+    }
+
+    #[test]
+    fn the_state_word_changes_when_the_quiet_becomes_a_sleep_or_the_charge_sign_runs_out() {
+        let n = now(State::Asleep, Some(Gear::P), None);
+        assert_eq!(state_changes_at(Some(&n), &[], n.at_ms + 1000), Some(n.at_ms + MIN));
+        assert_eq!(state_changes_at(Some(&n), &[], n.at_ms + MIN), None, "asleep: nothing changes");
+        let mut c = n.clone();
+        c.sample.charging = Some(true);
+        let carry = timeline::charge_carry_ms(&c.sample);
+        assert_eq!(state_changes_at(Some(&c), &[], c.at_ms + 1000), Some(c.at_ms + carry));
+        assert_eq!(state_changes_at(Some(&c), &[], c.at_ms + carry), None);
+        // a car awake does not change on its own
+        let mut d = now(State::Online, Some(Gear::P), None);
+        assert_eq!(state_changes_at(Some(&d), &[], d.at_ms + 1000), None);
+        d.driving = true;
+        assert_eq!(state_changes_at(Some(&d), &[], d.at_ms + 1000), None);
+        assert_eq!(state_changes_at(None, &[], 0), None);
     }
 }

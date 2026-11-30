@@ -218,10 +218,14 @@ handshake) is no charge. Proof: `api_only_drive_keeps_its_last_leg`.
 
 While a car AC charges its vehicle and chassis buses can go quiet for a long time with the charger running. Quiet
 buses alone no longer make the car asleep: a stretch of a quiet gap where a second says it charges (the car, an API
-input, or power into the pack), from that second until one says it stopped or the cable is out (with none, until the
-buses are back), is online with no bus awake, and a charge goes on across it as one charge. The rest of a quiet gap is
-asleep only when it lasts five minutes (a bus pausing for a minute is no sleep); one that ends sooner is online. A
-sleep that goes on past five minutes is detected as before, from the last frame. Proof:
+input, or power into the pack) is online with no bus awake, and a charge goes on across it as one charge. That second's
+word holds until one says it stopped or the cable is out, and with none for the time to full it gave (the car's figure,
+else the energy still to add at the power then) and 15 minutes, two hours at most; when the first data after the gap
+still says charging, for the whole gap if that time to full and slack reaches its end (a charge the next night is a new
+charge). A `# not recorded` pause or a hole in such a stretch stays unknown, and no charge counts its time as charging.
+The rest of a quiet gap is asleep only when it lasts five minutes (a bus pausing for a minute is no sleep); one that
+ends sooner is online. A sleep that goes on past five minutes is detected as before, from the last frame, or from where
+the last word of charging ran out; a gap with nothing after it yet is asleep from there too. Proof:
 `an_ac_charge_with_both_buses_quiet_for_ten_minutes_is_one_charge_and_never_asleep`.
 
 <a id="trust-2"></a>
