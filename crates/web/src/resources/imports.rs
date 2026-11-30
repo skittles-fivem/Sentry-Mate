@@ -67,7 +67,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/imports/{import}/files/{index}", axum::routing::patch(chunk_file))
         .route("/api/v1/imports/{import}/cars", get(cars).put(match_cars))
         .route("/api/v1/imports/{import}/start", post(start))
-        .route("/api/v1/import-holds", get(holds))
+        .route("/api/v1/import-holds", get(holds).post(assign_holds))
         .route("/api/v1/import-holds/{hold}", post(assign_hold))
 }
 
@@ -1644,15 +1644,26 @@ fn move_said(e: &Engine, m: &engine::rehome::Move, why: &str) -> String {
     }
 }
 
-/// `GET /import-holds`: every lot of imported rows that waits for a car (or waited), oldest first.
+/// `GET /import-holds`: every lot of imported rows that waits for a car (or waited), oldest first, each with the one
+/// car its rows fit by odometer and time (`suggest`: `{ car, why: "odometer" }`, else null). Nothing is assigned by it.
 async fn holds(State(app): State<AppState>, q: Params) -> ApiResult<Response> {
     q.wants_csv()?;
     let e = app.service::<Engine>()?;
     let items = app
         .blocking(move |_| {
-            engine::rehome::held_all(e.db())
-                .map_err(|x| ApiError::server(x.to_string()))
-                .map(|v| v.iter().map(lot_view).collect::<Vec<_>>())
+            let held = engine::rehome::held_all(e.db()).map_err(|x| ApiError::server(x.to_string()))?;
+            let fits = engine::rehome::suggest_cars(&e).map_err(|x| ApiError::server(x.to_string()))?;
+            Ok(held
+                .iter()
+                .map(|h| {
+                    let mut v = lot_view(h);
+                    v["suggest"] = match fits.get(&h.id) {
+                        Some(c) => json!({ "car": crate::ids::car(*c), "why": "odometer" }),
+                        None => Value::Null,
+                    };
+                    v
+                })
+                .collect::<Vec<_>>())
         })
         .await?;
     crate::csv::answer(&q, "import-holds", json!({ "items": items, "next": null }))
@@ -1747,6 +1758,149 @@ async fn assign_hold(
         }
     }
     Ok(Json(json!({ "hold": lot_view(&lot), "move": mv.as_ref().map(|m| move_view(&e, m, "assigned")) })))
+}
+
+/// Most lots one bulk change takes.
+const MOST_LOTS: usize = 1000;
+
+/// `POST /import-holds` `{ holds: [hold], match: car | "new" | "ignore" | "wait" }`: [`assign_hold`] for many lots at
+/// once, all or none (a lot that is not there, or went to a car already, stops it before anything changes). One car
+/// takes them all (one new car, named as the first lot's rows are, with `new`), rebuilt once; one audit entry tells
+/// the count.
+async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> ApiResult<Json<Value>> {
+    body.only(&["holds", "match"])?;
+    let ids: Vec<String> = match body.get("holds") {
+        Some(Value::Array(a)) if !a.is_empty() && a.len() <= MOST_LOTS => a
+            .iter()
+            .map(|x| x.as_str().map(String::from))
+            .collect::<Option<_>>()
+            .ok_or_else(|| ApiError::bad_input("holds", "Must be a list of lot ids."))?,
+        _ => return Err(ApiError::bad_input("holds", &format!("Must be a list of 1 to {MOST_LOTS} lot ids."))),
+    };
+    if ids.iter().collect::<std::collections::BTreeSet<_>>().len() != ids.len() {
+        return Err(ApiError::bad_input("holds", "Each lot may be named once."));
+    }
+    let word = body.req_str("match")?.to_string();
+    let to = match word.as_str() {
+        "new" | "ignore" | "wait" => None,
+        _ => Some(
+            body.car(&app, &v, "match")?
+                .ok_or_else(|| ApiError::invalid("match", "A car id, \"new\", \"ignore\" or \"wait\"."))?,
+        ),
+    };
+    let e = app.service::<Engine>()?;
+    let all = imports(&app)?;
+    let e2 = e.clone();
+    let word2 = word.clone();
+    let (lots, mv, total) = with_jobs(&app, move |app, all| {
+        let db = e2.db();
+        let mut lots = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let h = engine::rehome::held(db, id)
+                .map_err(|x| ApiError::server(x.to_string()))?
+                .ok_or_else(|| ApiError::not_found("no_such_hold"))?;
+            lots.push(h);
+        }
+        if lots.iter().any(|h| h.status == "assigned") {
+            return Err(ApiError::conflict("already_assigned", "Some of these rows went to a car already."));
+        }
+        let mut total = engine::rehome::Moved::default();
+        let mut moves = Vec::new();
+        let mut car = None;
+        if !matches!(word2.as_str(), "ignore" | "wait") {
+            car = Some(match to {
+                Some(c) => c,
+                None => {
+                    let name = lots
+                        .first()
+                        .and_then(|h| h.name.clone())
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or_else(|| "Imported car".into());
+                    engine::rehome::new_car(&e2, &name).map_err(|x| ApiError::server(x.to_string()))?
+                }
+            });
+        }
+        for id in &ids {
+            match car {
+                Some(c) => {
+                    let m = engine::rehome::assign(&e2, id, c).map_err(|x| ApiError::server(x.to_string()))?;
+                    total.add(&m.moved);
+                    moves.push(m);
+                }
+                None => {
+                    engine::rehome::set_ignored(db, id, word2 == "ignore")
+                        .map_err(|x| ApiError::server(x.to_string()))?;
+                }
+            }
+        }
+        if car.is_none() {
+            for h in &lots {
+                total.add(&h.held);
+            }
+        }
+        if let Some(c) = car
+            && let Err(x) = e2.rebuild_because(
+                engine::Scope::car(c),
+                engine::jobs::What::WHOLE,
+                engine::versions::Cause::import_moved(),
+                true,
+            )
+        {
+            tracing::warn!("rebuild after a move: {x}");
+        }
+        // each import the lots came from lists them as they are now, and the moves, saved once
+        let mut touched: Vec<String> = lots.iter().filter_map(|h| h.import.clone()).collect();
+        touched.sort();
+        touched.dedup();
+        for id in touched {
+            let mut st = all.lock();
+            if let Some(j) = st.jobs.get_mut(&id) {
+                j.holds = engine::rehome::held_of_import(db, &id).unwrap_or_default().iter().map(lot_view).collect();
+                for (h, m) in lots.iter().zip(&moves) {
+                    if h.import.as_deref() == Some(id.as_str()) {
+                        j.moves.push(move_view(&e2, m, "assigned"));
+                    }
+                }
+                let j = j.clone();
+                drop(st);
+                save(app, &j)?;
+            }
+        }
+        let now: Vec<Value> =
+            ids.iter().filter_map(|id| engine::rehome::held(db, id).ok().flatten()).map(|h| lot_view(&h)).collect();
+        let mv = car.map(|c| engine::rehome::Move {
+            from_car: None,
+            to_car: Some(c),
+            held: None,
+            moved: total.clone(),
+            at_ms: moves.last().map_or(0, |m| m.at_ms),
+        });
+        Ok((now, mv, total))
+    })
+    .await?;
+    drop(all);
+    let n = lots.len();
+    let lots_said = format!("{n} lot{}", if n == 1 { "" } else { "s" });
+    let what = total.words();
+    match &mv {
+        Some(m) => {
+            let to = m.to_car.and_then(|c| e.db().car(c).ok().flatten()).map_or_else(|| "a car".into(), |c| c.name);
+            let said = format!("Gave {what} in {lots_said} that waited for a car to {to}.");
+            v.audit(&app, "import-rows-moved", None, &said).await?;
+        }
+        None => {
+            let said = if word == "ignore" {
+                format!("Left aside {what} in {lots_said} that wait for a car (kept).")
+            } else {
+                format!("Took back {what} in {lots_said} to wait for a car.")
+            };
+            // the entry names the first lot; its words tell how many
+            let first = lots.first().and_then(|l| l["hold"].as_str()).unwrap_or_default();
+            v.audit(&app, "import-rows-ignored", Some(&target("import-hold", None, first)), &said).await?;
+        }
+    }
+    let mv = mv.as_ref().map(|m| move_view(&e, m, "assigned"));
+    Ok(Json(json!({ "holds": lots, "count": n, "move": mv })))
 }
 
 /// Checks the rows of every done TeslaFi import against today's matching, once (in the background at start): each

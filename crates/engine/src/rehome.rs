@@ -393,7 +393,8 @@ impl Moved {
         }
     }
 
-    fn add(&mut self, o: &Moved) {
+    /// Adds what `o` took.
+    pub fn add(&mut self, o: &Moved) {
         self.rows += o.rows;
         self.drives += o.drives;
         self.charges += o.charges;
@@ -791,6 +792,79 @@ pub fn by_name(e: &Engine, name: Option<&str>, g: &import::teslafi::Group) -> Re
         }
     }
     Ok(if fits.len() == 1 { fits.first().copied() } else { None })
+}
+
+/// A day, in milliseconds.
+const DAY_MS: f64 = 86_400_000.0;
+/// The slowest pace (km a day) the odometer may be taken to climb between a car's own drives and imported rows.
+const MIN_PACE_KM_DAY: f64 = 150.0;
+
+/// The cars whose own history the odometer and time of rows fit into: no drive of the car's own from `first_ms` to
+/// `last_ms`; the car's last drive before them ends no higher than `lo_km` (give or take [`import::teslafi::ODO_BACK_KM`])
+/// and its first drive after them starts no lower than `hi_km`, each reached at a pace the rows could keep (at least
+/// 150 km a day, or three times the rows' own pace); at least one of the two drives is there, with an odometer.
+pub fn fits_odometer(e: &Engine, first_ms: u64, last_ms: u64, lo_km: f64, hi_km: f64) -> Result<Vec<CarId>> {
+    let db = e.db();
+    let back = import::teslafi::ODO_BACK_KM;
+    let days = ((last_ms.saturating_sub(first_ms)) as f64 / DAY_MS).max(1.0);
+    let pace = MIN_PACE_KM_DAY.max(3.0 * (hi_km - lo_km) / days);
+    let mut fits = Vec::new();
+    for c in all_cars(db)? {
+        let within = db.list::<Drive>(c.id, &Query::between(first_ms, last_ms.saturating_add(1)).limit(1))?;
+        if !within.items.is_empty() {
+            continue;
+        }
+        let before = db.list::<Drive>(c.id, &Query::between(0, first_ms).limit(1))?.items.into_iter().next();
+        let after = db
+            .list::<Drive>(c.id, &Query::between(last_ms.saturating_add(1), u64::MAX).oldest_first().limit(1))?
+            .items
+            .into_iter()
+            .next();
+        // a drive that starts before the rows and runs into them is in their way
+        if before.as_ref().is_some_and(|d| d.end_ms >= first_ms) {
+            continue;
+        }
+        let before = before.and_then(|d| Some((d.end_odometer_km?, d.end_ms)));
+        let after = after.and_then(|d| Some((d.start_odometer_km?, d.start_ms)));
+        if before.is_none() && after.is_none() {
+            continue;
+        }
+        let ok_before = before.is_none_or(|(end, at)| {
+            let gap = (first_ms.saturating_sub(at)) as f64 / DAY_MS;
+            lo_km >= end - back && lo_km - end <= pace * gap.max(1.0)
+        });
+        let ok_after = after.is_none_or(|(start, at)| {
+            let gap = (at.saturating_sub(last_ms)) as f64 / DAY_MS;
+            start >= hi_km - back && start - hi_km <= pace * gap.max(1.0)
+        });
+        if ok_before && ok_after {
+            fits.push(c.id);
+        }
+    }
+    Ok(fits)
+}
+
+/// The one car the rows of each lot that has no car yet fit (see [`fits_odometer`]), as (lot, car): the lots of one
+/// import and name are taken together, so the rows of one file are one stretch of a car's odometer. Lots whose
+/// group fits no car, or more than one, are left out. Nothing is assigned.
+pub fn suggest_cars(e: &Engine) -> Result<BTreeMap<String, CarId>> {
+    let mut groups: BTreeMap<(Option<String>, Option<String>), Vec<Held>> = BTreeMap::new();
+    for h in held_all(e.db())? {
+        if h.status != "assigned" && h.first_odo_km.is_some() && h.last_odo_km.is_some() && h.held.first_ms.is_some() {
+            groups.entry((h.import.clone(), h.name.clone())).or_default().push(h);
+        }
+    }
+    let mut out = BTreeMap::new();
+    for lots in groups.values_mut() {
+        lots.sort_by_key(|h| h.held.first_ms);
+        let (Some(first), Some(last)) = (lots.first(), lots.last()) else { continue };
+        let (Some(a), Some(z)) = (first.held.first_ms, last.held.last_ms) else { continue };
+        let (Some(lo), Some(hi)) = (first.first_odo_km, last.last_odo_km) else { continue };
+        if let [one] = fits_odometer(e, a, z, lo, hi)?[..] {
+            out.extend(lots.iter().map(|h| (h.id.clone(), one)));
+        }
+    }
+    Ok(out)
 }
 
 /// Drives in a row that the car's own odometer shows can't be its own, and the stretch they cover.
