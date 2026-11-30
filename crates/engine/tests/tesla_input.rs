@@ -100,7 +100,8 @@ fn smo_minute_shifted(i: u64, trip: Trip, shift: f64) -> (String, Vec<u8>, Vec<u
         log += &frame(t + 3, &[("BMS_uiChargeStatus", 0.0)]);
         if k % 10 == 0 {
             log += &frame(t + 4, &[("UI_odometer", 12_345.0 + trip.km(s))]);
-            log += &frame(t + 5, &[("UI_SOC", 70.0), ("UI_Range", 200.0)]);
+            log += &frame(t + 5, &[("SOCUI292", 70.0)]);
+            log += &frame(t + 5, &[("UI_Range", 200.0)]);
             log += &frame(
                 t + 6,
                 &[("GPSLatitude04F", LAT), ("GPSLongitude04F", trip.lon(s) + shift), ("GPSAccuracy04F", 5.0)],
@@ -1155,7 +1156,8 @@ fn smo_charging_minute(i: u64, a: u64, b: u64, pack: bool) -> (String, Vec<u8>, 
             ],
         );
         if k % 10 == 0 {
-            log += &frame(t + 5, &[("UI_SOC", 60.0), ("UI_Range", 300.0)]);
+            log += &frame(t + 5, &[("SOCUI292", 60.0)]);
+            log += &frame(t + 5, &[("UI_Range", 300.0)]);
             log += &frame(t + 6, &[("GPSLatitude04F", LAT), ("GPSLongitude04F", LON), ("GPSAccuracy04F", 5.0)]);
         }
     }
