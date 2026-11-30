@@ -679,6 +679,8 @@ def notices(req):
 
 
 def network_rows(req):
+    if not every_car(req):
+        return []
     t = _t(req)
     if not t["accounts"]:
         return [{"purpose": "teslafi", "host": HOST, "enabled": False, "last_used_ms": None}]
