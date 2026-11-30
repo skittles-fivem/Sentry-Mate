@@ -73,7 +73,7 @@ for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
   test(`${pack}: on a phone at Interface size 110 and 125 the export file's steps and lines stay inside the card, apart`, { skip: SKIP, timeout: 180000 }, async () => {
     await withPack(pack, async ({ origin, browser }) => {
       for (const size of [100, 110, 125]) {
-        const { page, context } = await openAt(browser, origin, '/settings/server', 'settings-server', PHONE, size);
+        const { page, context } = await openAt(browser, origin, '/settings/server#move', 'settings-server', PHONE, size); // (#move opens its fold)
         const xp = page.locator('.xp').first();
         await xp.waitFor({ state: 'attached', timeout: 15000 });
         await xp.scrollIntoViewIfNeeded();

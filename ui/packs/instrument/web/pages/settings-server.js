@@ -78,6 +78,8 @@ function fold(el, { title, ic, summary = null }) {
   say(summary);
   const hashIn = () => { const id = (globalThis.location?.hash || '').slice(1); return !!id && (el.id === id || !!el.querySelector?.(`[id="${CSS.escape(id)}"]`)); };
   if (hashIn()) d.open = true;
+  // a log drawn while folded could not keep to its newest line (a closed fold has no height): it goes there on opening
+  d.addEventListener('toggle', () => { if (d.open) for (const l of el.querySelectorAll('.mlog-list')) l.scrollTop = l.scrollHeight; });
   return { el: d, say, open: () => { d.open = true; }, hashIn };
 }
 
