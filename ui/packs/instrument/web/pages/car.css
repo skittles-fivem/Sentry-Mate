@@ -63,6 +63,10 @@
 .temp-axis { display: flex; justify-content: space-between; align-items: center; margin-top: round(0.625rem, var(--e)); font-size: max(0.6875rem, var(--fs-floor)); color: var(--text-3); }
 .temp-axis-key { display: inline-flex; align-items: center; gap: round(0.3125rem, var(--e)); }
 .temp-axis-key i { width: round(0.75rem, var(--e)); height: round(0.5rem, var(--e)); border-radius: round(0.125rem, var(--e)); background: rgba(63, 224, 208, 0.2); }
+.temp-axis { column-gap: round(0.75rem, var(--e)); }
+.temp-axis-keys { display: inline-flex; flex-wrap: wrap; justify-content: center; gap: round(0.25rem, var(--e)) round(0.75rem, var(--e)); }
+.temp-band--cold, .temp-axis-key--cold i { background: color-mix(in srgb, var(--snow) 45%, transparent); }
+.temp-band--super, .temp-axis-key--super i { background: color-mix(in srgb, var(--warm-ink) 28%, transparent); }
 
 .tires { display: grid; grid-template-columns: minmax(0, 1fr) round(3.25rem, var(--e)) minmax(0, 1fr); grid-template-rows: auto auto; align-items: start; gap: round(0.5rem, var(--e)) round(0.25rem, var(--e)); }
 .tire { display: flex; flex-direction: column; gap: 1px; }
