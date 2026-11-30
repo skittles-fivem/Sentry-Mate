@@ -260,14 +260,26 @@ fn attachment(mut res: Response, content_type: &'static str, name: &str) -> Resp
 const CHUNK: usize = 64 * 1024;
 
 /// A body written on a blocking thread a piece at a time as it is sent: `produce` gets a sink that takes bytes and
-/// says false once the download went away.
+/// says false once the download went away. It runs with a cancel flag ([`engine::query::decoding::with_cancel`]) set
+/// as soon as the download goes away, so a log being unpacked between two pieces stops too.
 fn streamed(produce: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool) + Send + 'static) -> Response {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
+    let flag = std::sync::Arc::new(AtomicBool::new(false));
+    let watch = {
+        let (tx, flag) = (tx.clone(), flag.clone());
+        tokio::spawn(async move {
+            tx.closed().await;
+            flag.store(true, Ordering::Relaxed);
+        })
+    };
     tokio::task::spawn_blocking(move || {
         let mut buf: Vec<u8> = Vec::with_capacity(CHUNK + 1024);
         let mut gone = false;
+        let seen = flag.clone();
         let mut sink = |b: &[u8]| {
-            if gone {
+            if gone || seen.load(Ordering::Relaxed) {
+                gone = true;
                 return false;
             }
             buf.extend_from_slice(b);
@@ -276,7 +288,9 @@ fn streamed(produce: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool) + Send + 'static
             }
             !gone
         };
-        produce(&mut sink);
+        engine::query::decoding::with_cancel(flag, || produce(&mut sink));
+        // the watcher's hold on the channel goes, so the body ends
+        watch.abort();
         if !gone && !buf.is_empty() {
             let _ = tx.blocking_send(Ok(bytes::Bytes::from(buf)));
         }
@@ -318,16 +332,32 @@ async fn file(
         "sidecar" => "its sidecar",
         _ => "as uploaded",
     };
+    // the turn first: a download refused for being one too many (429, 503) is not in the audit log
+    let turn = if how == "candump" { Some(app.heavy.turn(v.id()).await?) } else { None };
     let summary = format!("Downloaded the CAN log {name} of {} ({words})", app.car_name(car));
     v.audit(&app, "can-log-downloaded", Some(&target("car", Some(car), "")), &summary).await?;
     let base = name.strip_suffix(".log.xz").unwrap_or(&name).to_string();
     Ok(match how {
         "sidecar" => attachment(bytes.to_vec().into_response(), "application/json", &format!("{name}.json")),
         "candump" => {
-            let turn = app.heavy.turn(v.id()).await?;
             let res = streamed(move |sink| {
                 let _turn = turn;
-                let _ = logfmt::read_log_while(&bytes, logfmt::Limits::default(), |l| sink(l) && sink(b"\n"));
+                let mut gone = false;
+                let r = logfmt::read_log_while(&bytes, logfmt::Limits::default(), |l| {
+                    gone = !(sink(l) && sink(b"\n"));
+                    !gone
+                });
+                // a log that could not be read to its end says so at its end, never passes for a whole one
+                match r {
+                    _ if gone => {}
+                    Err(err) => {
+                        let _ = sink(format!("# stopped: the log could not be read further: {err}\n").as_bytes());
+                    }
+                    Ok(s) if s.truncated => {
+                        let _ = sink(b"# truncated: the log is longer than one download reads\n");
+                    }
+                    Ok(_) => {}
+                }
             });
             attachment(res, "text/plain; charset=utf-8", &format!("{base}.log"))
         }
@@ -370,8 +400,9 @@ async fn window(
         "Downloaded what CAN key {key} of {} recorded from {a} to {b} (ms), as {what} ({n} logs looked at)",
         app.car_name(car)
     );
-    v.audit(&app, "can-window-downloaded", Some(&target("car", Some(car), "")), &summary).await?;
+    // the turn first: a download refused for being one too many (429, 503) is not in the audit log
     let turn = app.heavy.turn(v.id()).await?;
+    v.audit(&app, "can-window-downloaded", Some(&target("car", Some(car), "")), &summary).await?;
     let short: String = key.chars().take(16).collect();
     let res = streamed(move |sink| {
         let _turn = turn;

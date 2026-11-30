@@ -138,13 +138,14 @@ pub fn write(
         if left == 0 {
             break;
         }
-        let r = decoding::read(&bytes, left, |l| {
+        // the read stops (unpacking no further) once the download is gone
+        let r = decoding::read_while(&bytes, left, |l| {
             if stop {
-                return;
+                return false;
             }
-            let logfmt::Line::Frame(fr) = logfmt::Line::parse(l) else { return };
+            let logfmt::Line::Frame(fr) = logfmt::Line::parse(l) else { return true };
             if fr.time_us < a_us || fr.time_us >= b_us {
-                return;
+                return true;
             }
             if !started {
                 started = true;
@@ -153,7 +154,7 @@ pub fn write(
                     let note = format!("# log {name} ({result})\n");
                     if !sink(note.as_bytes()) {
                         stop = true;
-                        return;
+                        return false;
                     }
                 }
             }
@@ -193,11 +194,12 @@ pub fn write(
                         w.rows += 1;
                         if !sink(line.as_bytes()) {
                             stop = true;
-                            return;
+                            return false;
                         }
                     }
                 }
             }
+            !stop
         })?;
         used += r;
         if stop {

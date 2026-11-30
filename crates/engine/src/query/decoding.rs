@@ -47,6 +47,14 @@ pub(crate) fn stopped() -> QueryError {
 /// Reads `xz` line by line into `on_line`, within `budget` bytes of lines, and `Err` once the query is cancelled.
 /// The bytes of lines read (a log that cannot be read to its end gives what came before the trouble).
 pub(crate) fn read(xz: &[u8], budget: u64, mut on_line: impl FnMut(&[u8])) -> Result<u64, QueryError> {
+    read_while(xz, budget, |l| {
+        on_line(l);
+        true
+    })
+}
+
+/// [`read`], unpacking no further once `on_line` returns false (whoever reads the lines is gone).
+pub(crate) fn read_while(xz: &[u8], budget: u64, mut on_line: impl FnMut(&[u8]) -> bool) -> Result<u64, QueryError> {
     if cancelled() {
         return Err(stopped());
     }
@@ -61,8 +69,7 @@ pub(crate) fn read(xz: &[u8], budget: u64, mut on_line: impl FnMut(&[u8])) -> Re
         if used > budget {
             return false;
         }
-        on_line(l);
-        true
+        on_line(l)
     });
     if gone || cancelled() {
         return Err(stopped());
@@ -102,5 +109,35 @@ mod tests {
         let mut lines = 0;
         assert_eq!(read(&xz, u64::MAX, |_| lines += 1).unwrap(), text.len() as u64);
         assert_eq!(lines, 1000);
+        // a reader that is gone stops the unpacking
+        let mut lines = 0;
+        read_while(&xz, u64::MAX, |_| {
+            lines += 1;
+            lines < 10
+        })
+        .unwrap();
+        assert_eq!(lines, 10);
+    }
+
+    #[test]
+    fn a_cancelled_read_stops_within_a_few_thousand_lines() {
+        let mut text = Vec::new();
+        for i in 0..20_000 {
+            text.extend_from_slice(format!("(1.{i:06}) can0 123#00\n").as_bytes());
+        }
+        let mut xz = Vec::new();
+        lzma_rs::xz_compress(&mut std::io::BufReader::new(&text[..]), &mut xz).unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut lines = 0u32;
+        let r = with_cancel(flag.clone(), || {
+            read(&xz, u64::MAX, |_| {
+                lines += 1;
+                if lines == 10 {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            })
+        });
+        assert!(r.is_err());
+        assert!(lines < LOOK_EVERY + 10, "{lines}");
     }
 }

@@ -117,6 +117,42 @@ async fn can_logs_are_filtered_added_up_and_downloaded_and_feeds_hide_positions(
     let audit = ok(&mut admin, "/api/v1/audit?limit=50&group=cars").await;
     let downloaded = audit["items"].as_array().unwrap().iter().filter(|e| e["action"] == "can-log-downloaded").count();
     assert_eq!(downloaded, 3, "{audit}");
+    // a download refused for being one too many is not in the audit log as done
+    let me = ok(&mut admin, "/api/v1/me").await;
+    let id: u64 = me["id"].as_str().unwrap().trim_start_matches('a').parse().unwrap();
+    // every turn running is this admin's, and one more of theirs waits: the next is refused at once
+    let mut held = Vec::new();
+    for _ in 0..web::heavy::RUNNING {
+        held.push(s.app.heavy.turn(id.into()).await.unwrap());
+    }
+    let app = s.app.clone();
+    let waiting = tokio::spawn(async move {
+        for _ in web::heavy::RUNNING..web::heavy::PER_ACCOUNT {
+            drop(app.heavy.turn(id.into()).await);
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let r = admin.get(&format!("{path}?as=candump")).await;
+    assert_eq!(r.status, 429, "{}", r.text());
+    let (a0, b0) = (first.start_ms, first.start_ms + 60_000);
+    let r = admin.get(&format!("/api/v1/cars/{car}/logs/window?key={key}&from_ms={a0}&to_ms={b0}")).await;
+    assert_eq!(r.status, 429, "{}", r.text());
+    drop(held);
+    waiting.await.unwrap();
+    let audit = ok(&mut admin, "/api/v1/audit?limit=50&group=cars").await;
+    let items = audit["items"].as_array().unwrap();
+    assert_eq!(items.iter().filter(|e| e["action"] == "can-log-downloaded").count(), 3, "{audit}");
+    assert_eq!(items.iter().filter(|e| e["action"] == "can-window-downloaded").count(), 0, "{audit}");
+    // a log cut short says so at the end of its candump text, never passes for a whole one
+    // the same key and time as the first, another index (…_<index>.log.xz)
+    let cut_name = format!("{}_99999.log.xz", first.name.rsplit_once('_').unwrap().0);
+    assert!(trust::LogName::parse(&cut_name).is_some(), "{cut_name}");
+    put(&store, &judge, &cut_name, &first.bytes[..first.bytes.len() / 2]).await;
+    let r = admin.get(&format!("/api/v1/cars/{car}/logs/files/{cut_name}?as=candump")).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let text = r.text();
+    let last = text.lines().last().unwrap_or("");
+    assert!(last.starts_with("# stopped:") || last.starts_with("# truncated:"), "{last}");
 
     // a window: every frame between two times, unknown ids marked; or the signals as CSV
     let (a, b) = (first.start_ms, first.start_ms + 120_000);
