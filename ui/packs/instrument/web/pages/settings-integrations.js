@@ -119,7 +119,7 @@ const VALUES = [
   ['mqtt.est-battery-range-km', 'range_estimated', 'Estimated range', 'distance', 'published', 'Energy left / your recent consumption', 'Sentry Mate’s own estimate, labelled as such.'],
   ['mqtt.rated-battery-range-km', 'range', 'Rated range', 'distance', 'published', 'The car’s range (0x33A UI_Range)', '1 mile steps on the wire.'],
   ['mqtt.ideal-battery-range-km', 'range_ideal', 'Ideal range', 'distance', 'published', 'The car’s ideal range (0x33A UI_idealRange)', ''],
-  ['mqtt.battery-level', 'soc', 'Battery level', '%', 'published', 'State of charge as the screen shows it (0x292 SOCUI292; the Tesla API’s battery_level without CAN)', ''],
+  ['mqtt.battery-level', 'soc', 'Battery level', '%', 'published', 'State of charge as the screen shows it (0x33A UI_uSOE, else 0x292 SOCUI292; the Tesla API’s battery_level without CAN)', ''],
   ['mqtt.usable-battery-level', 'soc_usable', 'Usable battery level', '%', 'published', 'Usable state of energy (0x33A UI_uSOE)', 'Lower than the plain level when the pack is cold.'],
   ['mqtt.plugged-in', 'plugged_in', 'Plugged in', 'true / false', 'published', 'Charge cable state (0x25D CP_chargeCableState)', 'A cable is in, charging or not. Charger still says ac or dc.'],
   ['mqtt.charging-state', 'charge_status', 'Charging status', null, 'published', 'Charge status word (0x212 BMS_uiChargeStatus)', 'One of disconnected, no_power, about_to_charge, charging, complete or stopped.'],
