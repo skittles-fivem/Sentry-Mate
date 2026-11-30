@@ -264,6 +264,33 @@ impl Store {
         Ok(self.read::<SessionsFile>(&p, &l)?.sessions)
     }
 
+    /// Says which car session `session` of connector `id` charged (`None`: not said; worked out again). The car
+    /// before.
+    pub fn assign(&self, id: &str, session: u64, car: Option<CarId>) -> Result<Option<CarId>, StoreError> {
+        let mut all = self.sessions(id)?;
+        let s = all.iter_mut().find(|x| x.id == session).ok_or(StoreError::NotFound)?;
+        let before = if s.assigned { s.car } else { None };
+        s.car = car;
+        s.assigned = car.is_some();
+        let s = s.clone();
+        // (put_session keeps an assignment; taking one back is written here)
+        if car.is_none() {
+            let _g = lock(&self.inner.lock);
+            let (p, l) = self.sessions_path(id);
+            let mut f: SessionsFile = self.read(&p, &l)?;
+            if let Some(x) = f.sessions.iter_mut().find(|x| x.id == session) {
+                x.car = None;
+                x.assigned = false;
+            }
+            self.write(&p, &l, &f)?;
+            lock(&self.inner.summaries)
+                .insert(id.to_string(), Arc::new(f.sessions.iter().map(Session::summary).collect()));
+            return Ok(before);
+        }
+        self.put_session(&s)?;
+        Ok(before)
+    }
+
     /// Connector `id`'s sessions without their curves, oldest first (kept in memory once read).
     pub fn summaries(&self, id: &str) -> Result<Arc<Vec<Session>>, StoreError> {
         if let Some(s) = lock(&self.inner.summaries).get(id) {
@@ -287,7 +314,13 @@ impl Store {
         let (p, l) = self.sessions_path(&s.connector);
         let mut f: SessionsFile = self.read(&p, &l)?;
         match f.sessions.iter_mut().find(|x| x.id == s.id) {
-            Some(x) => *x = s.clone(),
+            Some(x) => {
+                // an admin's word on the car stays (the poller's copy of an open session does not carry it)
+                let (car, assigned) = if s.assigned { (s.car, true) } else { (x.car, x.assigned) };
+                *x = s.clone();
+                x.car = car;
+                x.assigned = assigned;
+            }
             None => {
                 f.sessions.push(s.clone());
                 f.sessions.sort_by_key(|x| x.start_ms);

@@ -92,6 +92,7 @@ const ROUTES: &[(&str, &str, Case)] = &[
     ("POST", "/api/v1/integrations/wall-connectors/test", Elsewhere("wall_connector.rs")),
     ("PATCH", "/api/v1/integrations/wall-connectors/{id}", Elsewhere("wall_connector.rs")),
     ("DELETE", "/api/v1/integrations/wall-connectors/{id}", Elsewhere("wall_connector.rs")),
+    ("PUT", "/api/v1/integrations/wall-connectors/{id}/sessions/{session}/car", Elsewhere("wall_connector.rs")),
     ("POST", "/api/v1/places", Walk),
     ("POST", "/api/v1/places/preview", Walk),
     ("PATCH", "/api/v1/places/{place}", Walk),
