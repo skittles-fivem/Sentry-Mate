@@ -184,8 +184,9 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     (F::Odometer, "UI_odometer", Number(Q::Distance, 0.0, MAX_ODOMETER_KM)),
     (F::Odometer, "Odometer3B6", Number(Q::Distance, 0.0, MAX_ODOMETER_KM)),
     (F::Odometer, "Odometer5D8", Number(Q::Distance, 0.0, MAX_ODOMETER_KM)),
-    // the screen's battery %: SOCUI292, the BMS's UI SOC (0x292, 10|10@1+ x 0.1), on a Model 3/Y, SOCUI302 on a
-    // legacy S/X. UI_SOC (0x33A) is not used: on a 2022 Model Y it reads a constant 71 % across a charge while energy
+    // the BMS's UI SOC: SOCUI292 (0x292, 10|10@1+ x 0.1) on a Model 3/Y, SOCUI302 on a legacy S/X; the screen's
+    // battery % where the car sends no UI_uSOE (`UsableSoc`, which the sample builder puts first). UI_SOC (0x33A) is
+    // not used: on a 2022 Model Y it reads a constant 71 % across a charge while energy
     // and range rise. SOCave292 stays the BMS's own figure (`soc_bms`), which the battery health test reads
     (F::Soc, "SOCUI292", Number(Q::Percent, 0.0, 101.0)),
     (F::Soc, "SOCUI302", Number(Q::Percent, 0.0, 100.0)),
