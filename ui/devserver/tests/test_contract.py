@@ -17,7 +17,7 @@ import json
 import re
 
 from . import apidoc
-from .helpers import NOW, Client, Running, ServerCase
+from .helpers import NOW, Running, ServerCase
 
 DAY = 86_400_000
 # calls that work only on a fresh server (before set-up): SetupContract below covers them on a server of its own
@@ -59,7 +59,7 @@ class Contract(ServerCase):
             "update": c.get("/api/v1/cars/c1/updates")["items"][0]["id"],
             "place": "p1", "session": "s-older-1", "account": "a2", "token": "t12", "key": "cbk_5b2e9f13",
             "trip": "tr1", "rule": "r1", "import": "im1", "hold": "h1", "index": "0", "tesla_account": "ta1", "sign_in": "si0",
-            "teslafi_account": "fa1", "pack": "instrument", "z": "13", "x": "1310", "y": "3166", "stat": "battery",
+            "teslafi_account": "fa1", "pack": "instrument", "z": "13", "x": "1310", "y": "3166",
             "export": c.json("POST", "/api/v1/system/exports", {"password": "sentry-mate-dev"}, expect=201)["id"],
         }
         # a Supercharger session of c1 matched to a charge, with its invoice (PDF) kept
@@ -74,9 +74,6 @@ class Contract(ServerCase):
         cls.ids["fit"] = c.json("POST", "/api/v1/cars/c1/gps-layout/fit", {"days": 30}, expect=202)["id"]
         cls.server.app.clock.advance(10_000)
         cls.bodies = []
-        # a Stream Deck link, for the routes its token opens
-        cls.deck_token = c.json("POST", "/api/v1/integrations/stream-deck",
-                                {"cars": ["c1"], "confirm_password": "sentry-mate-dev"}, expect=201)["token"]
 
     # ------------------------------------------------------------ helpers
     def fill(self, pattern, **over):
@@ -159,20 +156,6 @@ class Contract(ServerCase):
             if pattern in PDF_OR_ZIP:
                 if st != 200 or hd.get("content-type") != PDF_OR_ZIP[pattern] or not raw.startswith(
                         b"%PDF-1.4" if "pdf" in PDF_OR_ZIP[pattern] else b"PK") \
-                        or "attachment" not in (hd.get("content-disposition") or ""):
-                    problems.append(f"GET {path}: {st} {hd.get('content-type')}")
-                continue
-            if pattern.startswith("/api/v1/deck/now"):
-                # the Stream Deck link's own token, no session
-                anon = Client(self.server.port)
-                st, hd, raw, data = self.call("GET", path, headers={"Authorization": f"Bearer {self.deck_token}"},
-                                              client=anon)
-                if pattern.endswith("{stat}"):
-                    if st != 200 or not (hd.get("content-type") or "").startswith("text/plain") or not raw:
-                        problems.append(f"GET {path}: {st} {hd.get('content-type')} {raw[:80]!r}")
-                    continue
-            if pattern == "/api/v1/integrations/stream-deck/plugin":
-                if st != 200 or hd.get("content-type") != "application/octet-stream" or not raw.startswith(b"PK") \
                         or "attachment" not in (hd.get("content-disposition") or ""):
                     problems.append(f"GET {path}: {st} {hd.get('content-type')}")
                 continue
@@ -334,7 +317,6 @@ class Contract(ServerCase):
             ("DELETE", "/api/v1/imports/{import}",
              lambda: (self.fill("/api/v1/imports/{import}", **{"import": ctx["import"]}), None, None)),
             ("POST", "/api/v1/import-holds/{hold}", lambda: (None, {"match": "c2"}, None)),
-            ("POST", "/api/v1/import-holds", lambda: (None, {"holds": ["h2", "h3"], "match": "c2"}, None)),
             ("PATCH", "/api/v1/integrations/tesla",
              lambda: (None, {"version": c.get("/api/v1/integrations/tesla")["version"], "poll": {"idle_ms": 300_000},
                              "confirm_password": "sentry-mate-dev"}, None)),
@@ -383,9 +365,6 @@ class Contract(ServerCase):
             ("PATCH", "/api/v1/integrations/teslamate",
              lambda: (None, {"version": c.get("/api/v1/integrations/teslamate")["version"], "paused": True,
                              "confirm_password": "sentry-mate-dev"}, None)),
-            ("POST", "/api/v1/integrations/stream-deck",
-             lambda: (None, {"cars": ["c1", "c2"], "confirm_password": "sentry-mate-dev"}, None)),
-            ("DELETE", "/api/v1/integrations/stream-deck", lambda: (None, None, None)),
             ("DELETE", "/api/v1/integrations/teslamate",
              lambda: (None, {"confirm_password": "sentry-mate-dev"}, None)),
             ("POST", "/api/v1/system/recovery-key/new", lambda: (None, {"password": "sentry-mate-dev"}, None)),
@@ -497,7 +476,7 @@ class Contract(ServerCase):
                      "export-made", "export-removed", "move-code-made", "move-undone", "recovery-key-new",
                      "recovery-key-shown", "recovery-key-saved",
                      "tesla-poll-changed", "tesla-account-added", "tesla-account-changed", "tesla-car-matched",
-                     "tesla-account-removed", "stream-deck-link-made", "stream-deck-link-off"):
+                     "tesla-account-removed"):
             self.assertIn(want, actions)
 
     # ------------------------------------------------------------ deliberately absent

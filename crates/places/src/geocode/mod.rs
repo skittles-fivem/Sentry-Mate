@@ -10,6 +10,7 @@
 //! [`Geocoder`] puts the two together for the chosen mode.
 
 mod cache;
+pub mod countries;
 pub mod download;
 mod kdtree;
 pub mod offline;
@@ -19,6 +20,7 @@ mod zip;
 pub(crate) mod zip_writer;
 
 pub use cache::CachedAddress;
+pub use countries::country_name;
 pub use download::{DownloadConfig, DownloadError, DownloadReport, download_geonames};
 pub use offline::{Dataset, GEONAMES_CREDIT, NearestTown, OfflineError, OfflineGeocoder};
 pub use online::{Answer, Nominatim, NominatimConfig, OSM_CREDIT, OnlineError, OnlineStats, Pending};

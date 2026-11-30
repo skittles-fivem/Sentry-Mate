@@ -25,7 +25,6 @@ pub mod release;
 pub mod settings;
 pub mod software;
 pub mod statistics;
-pub mod stream_deck;
 pub mod system;
 pub mod tesla;
 pub mod teslafi;
@@ -52,7 +51,6 @@ pub fn routes() -> Router<AppState> {
         .merge(settings::routes())
         .merge(mqtt::routes())
         .merge(certificate::routes())
-        .merge(stream_deck::routes())
         .merge(imports::routes())
         .merge(system::routes())
         .merge(full_rebuild::routes())

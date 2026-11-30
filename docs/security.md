@@ -42,18 +42,6 @@
   page, or `token new --key`): car keys are in every log name, so they are not secret, and a token handed out for one
   car could otherwise upload into another car's history, block its log names or pair its own signing key with it. Wrong tokens are rate limited per address; a right
   token is never refused because of wrong ones.
-- **The Stream Deck link** (Settings → Integrations, admins only, off until made) reads live values without signing
-  in, so it is kept narrow: its token opens `GET /api/v1/deck/now[/<stat>]` and nothing else (no session is read
-  there, and no other route reads the token), it answers only the cars the admin picked (another car, by id or name,
-  answers `404 no_such_car` exactly as a car that does not exist), and it never answers a position, place or
-  address. Making it asks for the admin's password again (and the two-step code) and is audited, as are a new link
-  (the old one stops at once), turning it off and downloading the plugin. The token is 32 random bytes, shown once;
-  the server keeps only its SHA-256 (sealed in `web/stream-deck.sealed`) and compares in constant time. The right
-  token may ask 120 times a minute; wrong tokens are counted per address (20 in 10 minutes, then `429`) and never
-  slow the right one down. Like every route it answers only over TLS. The link carries `pin=cert:<SHA-256>` of the
-  server's certificate: the plugin checks each connection's certificate against it before it sends the token (in
-  the `Authorization` header), and refuses a plain `http://` link unless it is `127.0.0.1` or `::1`. A plain export
-  leaves the link out: the new server has its own certificate, so an admin makes a new link there.
 - Every log's ECDSA P-256 signature is checked against the key the car key is paired with. A log signed by another
   key is kept and marked failed, and not used until the owner trusts that key (`keys trust`, after a `yes`). Only
   a key that signed some of the car key's logs can be trusted. Deleted, swapped or reordered logs show in the

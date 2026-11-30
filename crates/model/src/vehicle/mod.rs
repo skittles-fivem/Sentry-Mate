@@ -189,10 +189,15 @@ pub struct VehicleInfo {
     pub pack: Fact<String>,
     /// The gateway's pack code: `4 (PACK_75_KWH)`.
     pub pack_code: Fact<String>,
-    /// The pack's full energy: the pack's own reading (now), else the table's value when new.
+    /// The pack's full energy when new: the owner's, else the table's for the build. Never the pack's reading now
+    /// ([`VehicleInfo::full_pack_now_kwh`]): a pack loses capacity with age, so that is not a build fact.
     pub nominal_kwh: Fact<KwhRange>,
-    /// The part of it the car lets you use (the full pack less the buffer it keeps back).
+    /// The part of it the car lets you use when new (the full pack less the buffer it keeps back).
     pub usable_kwh: Fact<KwhRange>,
+    /// The pack's own reading of its full energy now (BMS_nominalFullPackEnergy), and of the part it lets you use
+    /// (less BMS_energyBuffer).
+    pub full_pack_now_kwh: Fact<KwhRange>,
+    pub usable_now_kwh: Fact<KwhRange>,
     pub motors: Fact<u8>,
     /// `RWD` or `AWD`.
     pub drive: Fact<String>,
@@ -1069,7 +1074,8 @@ pub fn vehicle_info(inp: &VehicleInputs) -> VehicleInfo {
     pack_code.add(owner_text("pack_kwh_code"), Owner, High, None);
     pack_code.add(
         can.pack_energy.map(|c| match pack_code_row {
-            Some(r) => format!("{c} ({})", r.dbc_name),
+            // (the community DBC's names, PACK_74_KWH and the like, are class labels, not the pack's size)
+            Some(r) => format!("{c} ({})", r.label),
             None => c.to_string(),
         }),
         Can,
@@ -1116,33 +1122,52 @@ pub fn vehicle_info(inp: &VehicleInputs) -> VehicleInfo {
     let point = |v: f64| KwhRange { min: v, max: v };
     let mut nominal = Field::<KwhRange>::new("nominal_kwh");
     nominal.add(owner_num("nominal_kwh").map(point), Owner, High, None);
-    nominal.add(can.full_pack_kwh.map(point), Can, High, note("BMS_nominalFullPackEnergy: the pack's own reading now"));
     if let Some(r) = pack_row {
         nominal.add(
             r.nominal,
             Vin,
             r.src.confidence.min(Medium),
-            Some(format!("when new, typical for {} ({})", r.pack, r.src.source)),
+            Some(format!(
+                "when new, {} for {} ({})",
+                if r.official { "official" } else { "estimated" },
+                r.pack,
+                r.src.source
+            )),
         );
     }
     let nominal_kwh = nominal.resolve(&mut dis);
     let mut usable = Field::<KwhRange>::new("usable_kwh");
     usable.add(owner_num("usable_kwh").map(point), Owner, High, None);
-    usable.add(
-        can.full_pack_kwh.zip(can.buffer_kwh).map(|(f, b)| point(((f - b) * 10.0).round() / 10.0)),
-        Can,
-        High,
-        note("BMS_nominalFullPackEnergy less BMS_energyBuffer, now"),
-    );
     if let Some(r) = pack_row {
         usable.add(
             r.usable,
             Vin,
             r.src.confidence.min(Low),
-            Some(format!("when new, approximate for {} ({})", r.pack, r.src.source)),
+            Some(format!(
+                "when new, {} for {} ({})",
+                if r.official { "official" } else { "estimated" },
+                r.pack,
+                r.src.source
+            )),
         );
     }
     let usable_kwh = usable.resolve(&mut dis);
+    let mut full_now = Field::<KwhRange>::new("full_pack_now_kwh");
+    full_now.add(
+        can.full_pack_kwh.map(point),
+        Can,
+        High,
+        note("BMS_nominalFullPackEnergy: the pack's own reading now"),
+    );
+    let full_pack_now_kwh = full_now.resolve(&mut dis);
+    let mut usable_now = Field::<KwhRange>::new("usable_now_kwh");
+    usable_now.add(
+        can.full_pack_kwh.zip(can.buffer_kwh).map(|(f, b)| point(((f - b) * 10.0).round() / 10.0)),
+        Can,
+        High,
+        note("BMS_nominalFullPackEnergy less BMS_energyBuffer, now"),
+    );
+    let usable_now_kwh = usable_now.resolve(&mut dis);
 
     // ---- wheels
     // the table's wheels of the model (and year, when known); the owner's wheel, when it is one of them (or the one
@@ -1500,6 +1525,8 @@ pub fn vehicle_info(inp: &VehicleInputs) -> VehicleInfo {
         pack_code,
         nominal_kwh,
         usable_kwh,
+        full_pack_now_kwh,
+        usable_now_kwh,
         motors,
         drive,
         performance,

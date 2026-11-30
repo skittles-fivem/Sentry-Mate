@@ -24,18 +24,6 @@ Then open `https://<server>:10101/`, type the set-up code from the log, and make
 Bridge app at `https://<server>:10100/api/can/logs` with a token from **Settings → Cars**
 ([The CAN Bridge app](docs/cars-and-bridge.md#the-can-bridge-app)).
 
-## Stream Deck
-
-Your cars' live values on Stream Deck keys: state, battery, range, charging (power, energy added, still to add, time
-to full, done at, limit), temperatures, tyres, 12 V, odometer, speed, gear, power and software, one value a key. An
-admin makes a read-only link in **Settings → Integrations → Stream Deck** for the cars they pick (the password asked
-again; the token shown once and kept only as its SHA-256), and downloads the plugin there (`Sentry Mate
-Stats.streamDeckPlugin`, source in [`ui/streamdeck`](ui/streamdeck)). Open the file to install it, drag **Car stat**
-onto a key, paste the link and pick the stat. The link never reads a position or any other car, works only over
-HTTPS, and carries the SHA-256 of the server's own certificate, which the plugin checks before it sends the token:
-nothing to install on the computer. It installs beside Sentry Six Manager's plugin. Routes:
-[`docs/ui-api.md`](docs/ui-api.md#integrations-stream-deck).
-
 ## Guides
 
 | | |

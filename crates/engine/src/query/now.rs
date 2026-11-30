@@ -156,6 +156,11 @@ pub struct NowView {
     pub setpoint_left_c: Option<V<f64>>,
     pub setpoint_right_c: Option<V<f64>>,
     pub lv_v: Option<V<f64>>,
+    /// The high-voltage pack's voltage (V) and current (A), from the BMS on the CAN bus. The current is positive
+    /// into the pack (charging, regenerating) and negative out of it (driving, the car running), the other way
+    /// round from the samples' `battery_current_a`.
+    pub pack_v: Option<V<f64>>,
+    pub pack_a: Option<V<f64>>,
     pub location: Option<Location>,
     /// Front left, front right, rear left, rear right when `tyres_slots_mapped`; else 0x219's slots in the car's
     /// own order.
@@ -700,6 +705,9 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
         setpoint_left_c: None,
         setpoint_right_c: None,
         lv_v: vf(s.lv_voltage_v, 2, t("lv_voltage_v")),
+        pack_v: vf(s.battery_voltage_v, 1, t("battery_voltage_v")),
+        // (`+ 0.0`: no -0 A)
+        pack_a: vf(s.battery_current_a.map(|a| -a + 0.0), 1, t("battery_current_a")),
         location,
         tyres_kpa: [0, 1, 2, 3].map(|i| v(kpa(s.tpms_bar[i]), t("tpms_bar"))),
         tyres_slots_mapped: s.extra.tires_mapped == Some(true),

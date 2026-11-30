@@ -316,7 +316,9 @@ export async function mount(ctx) {
   /* ---------- the session list */
   // the pill alone; the fast charger's name and class in its title
   const chargerName = (c) => (c.fast_charger ? [c.fast_charger.type === 'supercharger' ? 'Supercharger' : c.fast_charger.brand || 'Fast charger', c.fast_charger.class].filter(Boolean).join(' ') : '');
-  const kindCell = (c) => h('span', { class: ['kind-pill', `kind-pill--${c.kind || 'unknown'}`], title: [chargerName(c), KIND_HELP[c.kind || 'unknown']].filter(Boolean).join('. ') }, KIND[c.kind] || 'Unknown');
+  // a kind no input said, told from the charge's power, place or phases: "AC (inferred)", the reason in its title
+  const kindWord = (c) => `${KIND[c.kind] || 'Unknown'}${c.kind && c.kind_inferred ? ' (inferred)' : ''}`;
+  const kindCell = (c) => h('span', { class: ['kind-pill', `kind-pill--${c.kind || 'unknown'}`], title: [chargerName(c), c.kind_inferred ? c.kind_note : KIND_HELP[c.kind || 'unknown']].filter(Boolean).join('. ') }, kindWord(c));
   // the cost, its price per kWh under it; unpriced is a quiet "—" (the edit pen shows on hover or focus only)
   const costCell = (c) => {
     const edit = state.buildUrl('charge', { car: c.car, charge: c.id, query: { edit: 'cost' } });
@@ -353,14 +355,14 @@ export async function mount(ctx) {
         href ? h('a', { class: 'main place-link', href, title: c.place ? `Edit the place ${c.place.name}` : `${placeLabel(c)}: save this spot as a place` }, placeLabel(c)) : h('span', { class: 'main' }, placeLabel(c)),
         c.place && c.address?.short ? h('span', { class: 'sub' }, c.address.short) : null);
     }, csv: (c) => placeLabel(c) },
-    { key: 'kind', label: 'Type', cls: 'col-kind', cover: 'charges.table.type', title: 'From the charge port’s own signal; a fast charger’s name in the pill’s title', render: kindCell, csv: (c) => KIND[c.kind] || 'Unknown' },
+    { key: 'kind', label: 'Type', cls: 'col-kind', cover: 'charges.table.type', title: 'From the charge port’s own signal, else inferred from the charge’s power, place or phases (marked inferred, why in the pill’s title); a fast charger’s name in the pill’s title', render: kindCell, csv: kindWord },
     { key: 'duration', label: 'Charging', num: true, sort: 'duration', cover: 'charges.table.duration', title: 'Time charging; the time plugged in in each value’s title', render: (c) => h('span', { class: 'cell-text cell-num', title: c.plugged_ms != null ? `Plugged in ${formatDuration(c.plugged_ms)}` : null },
       h('span', { class: 'main' }, formatDuration(c.charging_ms)),
       // a narrow table has no Type column: the pill goes under the time
       h('span', { class: 'sub dur-kind' }, kindCell(c))),
       csv: (c) => (c.charging_ms == null ? null : Math.round(c.charging_ms / 60000)) },
     { key: 'added', label: 'Added', num: true, sort: 'energy', cover: ['charges.table.energy_added', 'charges.table.range_added', 'charges.table.charge_rate'], title: `Energy into the pack, then the ${rangeLabel().toLowerCase()} it added`, render: (c) => h('span', { class: 'cell-text cell-num', title: c.range_per_hour_km != null ? `${format(c.range_per_hour_km, 'range_rate')} while charging` : null },
-      h('span', { class: 'main' }, format(c.energy_added_kwh, 'energy')), c.range_added_km != null ? h('span', { class: 'sub added-range' }, `+${format(c.range_added_km, 'range')}`) : null,
+      h('span', { class: 'main', title: c.energy_note }, format(c.energy_added_kwh, 'energy')), c.range_added_km != null ? h('span', { class: 'sub added-range' }, `+${format(c.range_added_km, 'range')}`) : null,
       // a narrow table has no Battery column: the levels take the range's line
       h('span', { class: 'sub added-soc' }, `${pct(c.start_soc_pct)} → ${pct(c.end_soc_pct)}`)),
       csv: column('Energy added', 'energy_added_kwh', 'energy') },
@@ -369,7 +371,7 @@ export async function mount(ctx) {
       csv: column('Energy from grid', 'energy_grid_kwh', 'energy') },
     { key: 'eff', label: 'Efficiency', cover: 'charges.table.efficiency', title: 'Energy into the pack over energy from the grid (AC only)', render: effCell, csv: (c) => c.efficiency_pct },
     { key: 'cost', label: 'Cost', num: true, sort: 'cost', cover: ['charges.table.cost', 'charges.link.set_cost', 'charges.table.cost_per_kwh'], title: 'The cost, then its price per kWh: of the grid energy (AC) or of the energy added (DC)', render: costCell, csv: (c) => (c.cost ? `${c.cost.amount} ${c.cost.currency}` : '') },
-    { key: 'power', label: 'Power', num: true, cls: 'col-power', sort: 'power_max', cover: 'charges.table.avg_power', title: 'Average while charging (waiting time left out); the peak in each value’s title', render: (c) => h('span', { class: 'nowrap', title: c.power_max_kw != null ? `Peak ${format(c.power_max_kw, 'power')}` : null }, format(c.power_avg_kw, 'power')),
+    { key: 'power', label: 'Power', num: true, cls: 'col-power', sort: 'power_max', cover: 'charges.table.avg_power', title: 'Average while charging (waiting time left out); the peak in each value’s title', render: (c) => h('span', { class: 'nowrap', title: [c.power_avg_kw == null ? c.power_avg_note : null, c.power_max_kw != null ? `Peak ${format(c.power_max_kw, 'power')}` : null].filter(Boolean).join('. ') || null }, format(c.power_avg_kw, 'power')),
       csv: column('Average power', 'power_avg_kw', 'power') },
     { key: 'soc', label: 'Battery', cls: 'col-soc', sort: 'end_soc', cover: ['charges.table.start_soc', 'charges.table.end_soc', 'charges.table.temp'], title: 'Battery level at the start and the end; the temperatures in each value’s title', render: (c) => {
       const bar = h('span', { class: 'soc-bar', 'aria-hidden': 'true' }, h('i'));

@@ -188,7 +188,8 @@ fn kit() -> Kit {
     charges.push(charge(car, tf, 901, (late + H, late + 2 * H), dc, (40.0, Some(41.0)), (10.0, 62.0)));
     let ac = Some(ChargeKind::Ac);
     charges.push(charge(car, tf, 902, (late + 3 * H, late + 4 * H), ac, (136.2, Some(150.0)), (50.0, 80.0)));
-    charges.push(charge(car, tf, 903, (late + 5 * H, late + 6 * H), None, (5.0, None), (70.0, 77.0)));
+    // (20 min at 15 kW: nothing tells its kind, neither AC's power nor a fast charger's)
+    charges.push(charge(car, tf, 903, (late + 5 * H, late + 5 * H + 20 * MIN), None, (5.0, None), (70.0, 77.0)));
     db.upsert(car, &drives).unwrap();
     db.upsert(car, &charges).unwrap();
     db.upsert(car, &states).unwrap();

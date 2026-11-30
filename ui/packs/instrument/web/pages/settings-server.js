@@ -1,18 +1,15 @@
 // Settings: Server and access (/settings/server): who can sign in, what each account may see, and how
 // the server is reached. Every visitor gets: Server updates (this build and the release check's last answer:
 // GET /about, GET /release; Check now and the release check's switch for an admin, POST /release/check, PATCH /settings release_check), the check of the address in this browser against the
-// server's host names and port, and their own sessions (sign out one, all others, or here) beside the audit log
-// for an admin, in one panel (each scrolling in its own box; the rules of access are the hover title of its "?").
-// Admins also get the accounts (roles, car lists, two-step sign-in), the audit log (each entry
+// server's host names and port, how access works, and their own sessions (sign out one, all others, or
+// here). Admins also get the accounts (roles, car lists, two-step sign-in), the audit log (each entry
 // links to the item it changed), where the certificate (its names: Change names), the recovery key and
 // backups stand, the move to another server (a move code or an export file:
 // pages/settings-server-move.js) with Storage beside it: the space on disk by kind and what compaction saved
 // (GET /system/storage/detail), with "Compact now" (POST /system/storage/compact; a pass's progress follows
 // `job` events of kind compaction and `storage` events: live events, polling only while the live stream is
 // down), and the full rebuild of every car with its automatic run on a new server
-// version (pages/full-rebuild.js); Storage, the full rebuild and the move are folded to one line each until opened
-// (or the address points into one, or something in it is under way). Explanations are hover titles, so the page
-// fits in about two screens. Changes are saved through the API with the object's version; a short note
+// version (pages/full-rebuild.js). Changes are saved through the API with the object's version; a short note
 // confirms each one.
 
 import { h, replace, setVars } from '../shared/dom.js';
@@ -21,7 +18,7 @@ import * as state from '../shared/state.js';
 import { format } from '../shared/units.js';
 import { icon } from '../core/icons.js';
 import { soldParts, soldToggle } from '../core/carswitch.js';
-import { pageHead, panel, kv, tag, pill, csvButton } from '../core/page.js';
+import { pageHead, panel, kv, tag, pill, metric, figures, csvButton } from '../core/page.js';
 import { dataTable } from '../core/table.js';
 import { field, form, once } from '../core/form.js';
 import { codeAttrs, codeValue, CODE_HINT } from '../core/code.js';
@@ -57,31 +54,10 @@ const bytes = (v) => format(v, 'bytes');
 const setting = (titleText, text, control, cv = null) => h('div', { class: 'setting', cover: cv },
   h('div', null, h('h3', null, titleText), text ? h('p', null, text) : null), h('div', { class: 'setting-control' }, control));
 
-// one line of a check: ok, warn or info, and a headline. A warning keeps its explanation under the headline; an ok
-// or info line is one line, its explanation the hover title (and read out by a screen reader)
-const textOf = (t) => (typeof t === 'string' ? t : t?.textContent || '');
-function checkRow(tone, head, text, action = null) {
-  const quiet = tone !== 'warn';
-  return h('li', { class: ['ss-check', `ss-check--${tone}`, quiet && 'ss-check--quiet'], title: quiet ? textOf(text) : null },
-    h('span', { class: 'ss-check-ic' }, icon(tone === 'ok' ? 'check' : tone === 'warn' ? 'warn' : 'info')),
-    h('div', null, h('p', { class: 'ss-check-head' }, head), h('p', { class: ['ss-check-text', quiet && 'sr-only'] }, text), action));
-}
-
-// a rarely used panel folded to one line (its title and how it stands); it opens by itself when the address points
-// into it (#full-rebuild, #storage, #move) or when something in it is under way
-function fold(el, { title, ic, summary = null }) {
-  const sum = h('span', { class: 'ss-fold-sum' });
-  const d = h('details', { class: 'ss-fold' },
-    h('summary', { class: 'ss-fold-head' }, icon('chev-r', 'ico--sm ss-fold-chev'), h('span', { class: 'panel-title' }, icon(ic), title), sum),
-    el);
-  const say = (t) => { const v = t || ''; if (sum.textContent !== v) sum.textContent = v; };
-  say(summary);
-  const hashIn = () => { const id = (globalThis.location?.hash || '').slice(1); return !!id && (el.id === id || !!el.querySelector?.(`[id="${CSS.escape(id)}"]`)); };
-  if (hashIn()) d.open = true;
-  // a log drawn while folded could not keep to its newest line (a closed fold has no height): it goes there on opening
-  d.addEventListener('toggle', () => { if (d.open) for (const l of el.querySelectorAll('.mlog-list')) l.scrollTop = l.scrollHeight; });
-  return { el: d, say, open: () => { d.open = true; }, hashIn };
-}
+// one line of a check: ok, warn or info, a headline and the explanation under it
+const checkRow = (tone, head, text, action = null) => h('li', { class: ['ss-check', `ss-check--${tone}`] },
+  h('span', { class: 'ss-check-ic' }, icon(tone === 'ok' ? 'check' : tone === 'warn' ? 'warn' : 'info')),
+  h('div', null, h('p', { class: 'ss-check-head' }, head), h('p', { class: 'ss-check-text' }, text), action));
 
 const mono = (t) => h('code', { class: 'mono ss-code' }, t);
 
@@ -368,7 +344,7 @@ export async function mount(ctx) {
       actions: [{ label: 'Done', value: true, kind: 'primary', focus: true }],
     });
   }
-  const safety = panel({ title: 'Certificate, recovery key and backups', icon: 'lock', pad: true, cls: 'ss-safety' },
+  const safety = panel({ title: 'Certificate, recovery key and backups', icon: 'lock', pad: true },
     h('ul', { class: 'ss-checks' },
       cert
         ? checkRow('warn', `The certificate expires ${cert.detail?.expires_ms ? date(cert.detail.expires_ms, tz) : 'soon'}${cert.detail?.days != null ? ` (in ${format(cert.detail.days, 'count')} days)` : ''}`,
@@ -380,21 +356,26 @@ export async function mount(ctx) {
       checkRow('ok', 'Everything is encrypted at rest',
         h('span', null, 'Logs, the database, tokens and the certificate\'s key are sealed. A backup is a copy of the data folder: it opens only with the key file (kept apart in ', mono('/keys'), ') or the recovery key, so keep those out of the same backup.'))));
 
-  /* ---------------------------------------------------------------- who you are, and the rules of access (a hover) */
-  // the rules the page used to spell out, now one hover title on the "?" beside Sessions and audit log (and Help)
-  const ACCESS_RULES = [
-    'Nothing without signing in: every page and API call needs a session.',
-    `Two roles. Admin: ${ROLE_TEXT.admin} Watch-only: ${ROLE_TEXT.watch}`,
-    'A car not on an account\'s list looks like a car that does not exist.',
-    'Passwords travel only over HTTPS; never type one on a plain HTTP page.',
-    'Five wrong passwords for one name in a minute, or 30 from one address, and sign-in waits a minute.',
-    'A session lasts 30 days in its browser.',
-    'Cars never sign in: a CAN Bridge uploads with its car\'s upload token.',
-    'Every change is recorded in the audit log.',
-  ].join('\n');
-  const youLine = h('p', { class: 'ss-you' }, 'Signed in as ', h('b', null, me.name || DASH), ' ', pill(ROLE[me.role] || me.role || DASH, { tone: me.role === 'admin' ? 'warm' : 'plain' }),
-    ' ', me.cars === 'all' ? 'sees every car' : `sees ${format(Array.isArray(me.cars) ? me.cars.length : 0, 'count')} ${Array.isArray(me.cars) && me.cars.length === 1 ? 'car' : 'cars'}`,
-    h('a', { class: 'ss-help', href: state.buildUrl('help'), title: ACCESS_RULES, 'aria-label': `How access works: ${ACCESS_RULES}` }, icon('question', 'ico--sm')));
+  /* ---------------------------------------------------------------- how access works */
+  const nAdmins = S.accounts.filter((a) => a.role === 'admin').length;
+  const accessPanel = panel({ title: 'How access works', icon: 'user', pad: true, cover: 'web.shell.access-model' },
+    h('p', { class: 'ss-you' }, 'You are signed in as ', h('b', null, me.name || DASH), ' ', pill(ROLE[me.role] || me.role || DASH, { tone: me.role === 'admin' ? 'warm' : 'plain' }),
+      ' ', me.cars === 'all' ? 'and see every car.' : `and see ${format(Array.isArray(me.cars) ? me.cars.length : 0, 'count')} ${Array.isArray(me.cars) && me.cars.length === 1 ? 'car' : 'cars'}.`),
+    admin ? figures([
+      metric('Accounts', S.accounts.length, 'count', { explain: 'Everyone who can sign in.', size: 'sm' }),
+      metric('Admins', nAdmins, 'count', { explain: 'At least one is always kept.', size: 'sm' }),
+      metric('Watch-only', S.accounts.length - nAdmins, 'count', { explain: 'See their cars, change nothing shared.', size: 'sm' }),
+      metric('Two-step on', S.accounts.filter((a) => a.two_step).length, 'count', { explain: 'Accounts that give a code after the password.', size: 'sm' }),
+    ], 'ss-figs') : null,
+    h('ul', { class: 'ss-rules' },
+      h('li', null, h('b', null, 'Nothing without signing in.'), ' Every page and every API call needs a session; there is no open view and no open API.'),
+      h('li', null, h('b', null, 'Two roles.'), ` Admin: ${ROLE_TEXT.admin} Watch-only: ${ROLE_TEXT.watch}`),
+      h('li', null, h('b', null, 'A car list per account.'), ' A car that is not on an account\'s list looks exactly like a car that does not exist: it is in no list, total, map or export.'),
+      h('li', null, h('b', null, 'Two-step sign-in.'), ' Each person turns it on for their own account: after the password, a six-digit code from an authenticator app. An admin can require it for every account, or from outside the home network.'),
+      h('li', null, h('b', null, 'Guessing is slowed down.'), ' Five wrong passwords for one name within a minute, or 30 from one address, and sign-in waits a minute.'),
+      h('li', null, h('b', null, 'Sessions you can see.'), ' A session lasts 30 days in its browser. Below you can end one, or every other one.'),
+      h('li', null, h('b', null, 'Cars never sign in.'), ' A CAN Bridge uploads with its car\'s own upload token on the upload port, made under ', h('a', { class: 'link', href: state.buildUrl('settings-cars') }, 'Settings: Cars'), '.'),
+      h('li', null, h('b', null, 'Every change is recorded.'), admin ? ' The audit log below says who changed what, and when.' : ' Admins can read who changed what, and when.')));
 
   /* ---------------------------------------------------------------- accounts (admin) */
   const carsText = (cars) => {
@@ -406,8 +387,7 @@ export async function mount(ctx) {
   const focusAccount = query.account || null;
   const accountsTable = admin ? dataTable(ctx, {
     title: 'Accounts', icon: 'user', rows: S.accounts, label: 'Accounts that can sign in', csvName: 'accounts',
-    note: 'Edit an account to change its role, its cars or its password.',
-    noteMore: 'Everyone who can sign in, with what they may see. Two-step sign-in is turned on by each person for their own account (under Two-step sign-in); an admin can require it for everyone or from outside the home network.',
+    note: 'Everyone who can sign in, with what they may see. Edit an account to change its role, its cars or its password. Two-step sign-in is turned on by each person for their own account (below, under Two-step sign-in); an admin can require it for everyone or from outside the home network.',
     side: h('button', { class: 'btn btn--sm btn--primary', type: 'button', onclick: () => editAccount(null) }, icon('plus', 'ico--sm'), 'Add account'),
     sort: { key: 'name', dir: 'asc' },
     columns: [
@@ -655,7 +635,7 @@ export async function mount(ctx) {
             h('button', { class: 'btn btn--sm', type: 'button', onclick: () => newRecoveryCodes() }, 'New recovery codes'),
             h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => turnOffTwoStep() }, 'Turn off'))
           : h('button', { class: 'btn btn--sm btn--primary', type: 'button', onclick: once(() => turnOnTwoStep()) }, 'Turn on'));
-    const rule = admin && S.policy ? setting('Where it is required', null,
+    const rule = admin && S.policy ? setting('Where it is required', 'The rule for every account, not for one: set here by an admin.',
       h('div', { class: 'ss-rule' },
         h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'rule-everyone', checked: !!S.policy.everyone, onchange: (e) => saveRule('everyone', e.target) }), h('span', null, 'Require it for every account')),
         h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'rule-outside', checked: !!S.policy.outside, onchange: (e) => saveRule('outside', e.target) }), h('span', null, 'Require it from outside the home network')),
@@ -669,9 +649,9 @@ export async function mount(ctx) {
   const focusSession = query.session || null;
   const sessionsTable = dataTable(ctx, {
     title: 'Your sessions', icon: 'monitor', rows: S.sessions, label: 'Where you are signed in', csvName: 'sessions',
-    cls: 'ss-sessions', box: 'Your sessions', boxFit: false,
-    note: `Times in ${zone}. End a session you do not recognise, then change your password.`,
-    noteMore: `Every browser where your account is signed in; times are in ${zoneText}. End one you do not recognise, then give your account a new password with Change your password.`,
+    note: admin
+      ? `Every browser where your account is signed in; times are in ${zoneText}. End one you do not recognise, then give your account a new password with Change your password.`
+      : `Every browser where your account is signed in; times are in ${zoneText}. End one you do not recognise, then give your account a new password with Change your password.`,
     side: [h('button', { class: 'btn btn--sm', type: 'button', onclick: () => changePassword() }, icon('lock', 'ico--sm'), 'Change your password'),
       h('button', { class: 'btn btn--sm', type: 'button', onclick: () => endOthers() }, icon('signout', 'ico--sm'), 'Sign out everywhere else')],
     sort: { key: 'last_seen_ms', dir: 'desc' },
@@ -770,8 +750,7 @@ export async function mount(ctx) {
   const auditTable = admin ? dataTable(ctx, {
     title: 'Audit log', icon: 'book', path: 'audit', label: 'Who changed what', csvName: 'audit-log',
     limit: 10, autoMore: true, moreLabel: 'Load more', cls: 'ss-audit', side: auditFilters, box: 'Audit log entries',
-    note: `Every change and sign-in, newest first. Times in ${zone}.`,
-    noteMore: `Every change and every sign-in, newest first; more load as you scroll the list. The item links to what was changed, where it still exists. Times are in ${zoneText}.`,
+    note: `Every change and every sign-in, newest first; five show at a time, and more load as you scroll the list. The item links to what was changed, where it still exists. Times are in ${zoneText}.`,
     columns: [
       { key: 'at_ms', label: `When (${zone})`, cls: 'ss-audit-when', render: (e) => dateTime(e.at_ms, tz) },
       { key: 'account', label: 'Who', render: (e) => (e.account ? h('b', null, e.account) : h('span', { class: 'faint' }, 'The server')) },
@@ -824,7 +803,6 @@ export async function mount(ctx) {
   }
   const storagePanel = admin ? panel({ title: 'Storage', icon: 'server', pad: true, cls: 'st', id: 'storage', side: h('span', { class: 'row st-side' }, storCsv, compactBtn) },
     storFigs, storLine, storList) : null;
-  const storFold = storagePanel ? fold(storagePanel, { title: 'Storage', ic: 'server' }) : null;
   const fig = (label, value, title = null) => h('div', { class: 'st-fig', title }, h('dt', null, label), h('dd', null, value));
   let groupsSig = null;
   function paintGroups(force = true) {
@@ -869,8 +847,6 @@ export async function mount(ctx) {
       fig('Free', num(d?.free_bytes), 'Room left on the disk for new data.'),
       fig('Saved', num(c?.saved_bytes), 'What compaction has freed in all.'),
       fig('Last pass', last, c?.finished_ms != null ? `Finished ${dateTime(c.finished_ms, tz)} (${zone}).` : 'No pass has finished yet.')]);
-    storFold?.say(running ? 'Compacting…' : d ? `${num(d.total_disk_bytes)} on disk · ${num(d.free_bytes)} free` : '');
-    if (running) storFold?.open();
     const p = compactionProgress(c, { now: ctx.api.now?.() ?? Date.now(), bytes });
     if (storLine.classList.contains('is-running') !== running) storLine.classList.toggle('is-running', running);
     const bad = !running && c?.status === 'failed';
@@ -967,17 +943,8 @@ export async function mount(ctx) {
   /* ---------------------------------------------------------------- moving to another server (admin) */
   const move = admin ? movePanel(ctx, { tz, zone: zoneText }) : null;
 
-  const moveFold = move ? fold(move.el, { title: 'Move to another server', ic: 'share', summary: 'A move code or an export file' }) : null;
-
   /* ---------------------------------------------------------------- the full rebuild (admin) */
-  let fullPanel = null, full = null, fullFold = null;
-  // the fold's line says how the rebuild stands; one under way (or waiting to start) opens it
-  function foldRebuild(st) {
-    if (!fullFold) return;
-    const run = st?.state === 'running';
-    fullFold.say(run ? (st.hold ? 'Waiting to start' : 'Running') : st?.finished_ms ? `Last ${st.state || 'run'} ${date(st.finished_ms, tz)}` : 'Never run');
-    if (run || st?.version?.stale_cars?.length) fullFold.open();
-  }
+  let fullPanel = null, full = null;
   if (admin) {
     // the cars whose history was made with another way of decoding (from the status), named
     const staleLine = h('p', { class: 'ss-fr-stale', hidden: true });
@@ -988,7 +955,7 @@ export async function mount(ctx) {
         : '';
       staleLine.hidden = !ids.length;
     };
-    full = fullRebuild(ctx, { carName: (c) => carName.get(c) || c, onStatus: (st) => { paintStale(st); foldRebuild(st); } });
+    full = fullRebuild(ctx, { carName: (c) => carName.get(c) || c, onStatus: paintStale });
     // full_rebuild.auto: saved at once with the settings' version
     const autoOn = () => S.settings.full_rebuild?.auto ?? true;
     const autoState = h('label', { for: 'ss-fr-auto' }, autoOn() ? 'On' : 'Off');
@@ -1012,11 +979,8 @@ export async function mount(ctx) {
       } });
     fullPanel = panel({ title: 'Full rebuild', icon: 'reset', pad: true, id: 'full-rebuild' },
       full.el, staleLine,
-      Object.assign(setting('Rebuild automatically', 'When a new server version decodes the logs differently.',
-        h('div', { class: 'switch-row switch-row--inline' }, h('span', { class: 'switch' }, autoInput, h('i', { 'aria-hidden': 'true' })), autoState)),
-      { title: 'When a new server version decodes the stored logs differently, the cars whose history was made the old way are rebuilt by themselves, once for that version: 10 minutes after the start, unless you start it now, put it off until tonight or pause it. Off, a notice offers it instead.' }));
-    fullFold = fold(fullPanel, { title: 'Full rebuild', ic: 'reset' });
-    foldRebuild(full.status?.());
+      setting('Rebuild automatically', 'When a new server version decodes the stored logs differently, the cars whose history was made the old way are rebuilt by themselves, once for that version: 10 minutes after the start, unless you start it now, put it off until tonight or pause it. Off, a notice offers it instead.',
+        h('div', { class: 'switch-row switch-row--inline' }, h('span', { class: 'switch' }, autoInput, h('i', { 'aria-hidden': 'true' })), autoState)));
   }
 
   // Change names: the list for the next certificate, saved here; then, if the server makes its own, a new one
@@ -1061,11 +1025,11 @@ export async function mount(ctx) {
         h('span', { class: r.key === 'this' ? 'mono' : null, title: r.title || null }, r.text),
         r.badge ? pill(r.badge, { tone: r.tone === 'newer' ? 'warm' : 'live', ic: r.tone === 'newer' ? 'upload' : 'check' }) : null)])),
       h('div', { class: 'ss-upd-check' },
-        h('p', { class: 'ss-upd-on', title: u.on ? 'Once a day the server asks GitHub whether a newer image is published.' : RELEASE_OFF_TEXT }, 'Release check: ', h('b', null, u.on ? 'On' : 'Off'),
-          !u.on ? [' ', admin ? '(the switch above).' : '(an admin can turn it on).'] : null),
+        h('p', { class: 'ss-upd-on' }, 'Release check: ', h('b', null, u.on ? 'On' : 'Off'), u.on ? '. Once a day the server asks GitHub whether a newer image is published.' : `. ${RELEASE_OFF_TEXT}`,
+          !u.on ? [' ', admin ? 'Turn it on with the switch above.' : 'An admin can turn it on.'] : null),
         admin ? h('button', { class: 'btn btn--sm', type: 'button', disabled: !u.on || busy, title: u.on ? null : 'Turn the release check on first', onclick: updCheckNow },
           icon('reset', 'ico--sm'), busy ? 'Checking…' : 'Check now') : null),
-      h('p', { class: 'note ss-upd-how', title: u.how }, 'How to update: ',
+      h('p', { class: 'note ss-upd-how' }, `${u.how} Steps for Docker and TrueNAS: `,
         u.doc.href ? h('a', { class: 'link', href: u.doc.href, target: '_blank', rel: 'noopener noreferrer external' }, u.doc.text) : mono(u.doc.path), '.'));
     if (S.release?.status === 'checking' && !updChecking) {
       clearTimeout(updTimer);
@@ -1095,11 +1059,9 @@ export async function mount(ctx) {
       S.release = await ctx.api.get('release').catch(() => S.release);
       if (ctx.alive()) paintUpdates();
     } });
-  const relRow = setting('Check for new releases', null,
+  const relRow = setting('Check for new releases', 'Once a day the server asks GitHub whether a newer Sentry Mate image is published, and tells admins. Only that question goes out: no token, no car, no account. It never downloads or installs anything.',
     h('div', { class: 'switch-row switch-row--inline' }, h('span', { class: 'switch' }, relInput, h('i', { 'aria-hidden': 'true' })), relState));
   relRow.id = 'release-check';
-  relRow.title = 'Once a day the server asks GitHub whether a newer Sentry Mate image is published, and tells admins. Only that question goes out: no token, no car, no account. It never downloads or installs anything.';
-  relRow.classList.add('ss-row');
   paintUpdates();
   const updatesPanel = panel({ title: 'Server updates', icon: 'upload', pad: true, id: 'updates' }, relRow, updBox);
 
@@ -1109,22 +1071,18 @@ export async function mount(ctx) {
   const hostPanel = panel({ title: 'How this server is reached', icon: 'globe', pad: true, cover: 'web.shell.hosting' },
     h('p', { class: 'ss-addr' }, 'This page: ', h('span', { class: 'mono' }, `${loc.protocol}//${loc.host}/`)),
     hostingBox);
-  // Your sessions and the audit log side by side in one panel (one above the other on a phone), each scrolling in
-  // its own box of fixed height
-  const duo = panel({ title: admin ? 'Sessions and audit log' : 'Your sessions', icon: 'monitor', pad: true, cls: ['ss-duo', !admin && 'ss-duo--one'], cover: 'web.shell.access-model', side: youLine },
-    h('div', { class: 'ss-duo-grid' }, h('div', { class: 'ss-duo-side' }, sessionGone, sessionsTable.el), auditTable ? auditTable.el : null));
   replace(ctx.view,
     pageHead({ title: ctx.info.title, purpose: ctx.info.purpose }),
     h('div', { class: 'settings-stack ss' },
-      h('div', { class: 'ss-three' }, updatesPanel, hostPanel, twoPanel),
+      h('div', { class: 'ss-two' }, hostPanel, h('div', { class: 'ss-col' }, updatesPanel, accessPanel)),
       admin ? safety : null,
+      fullPanel,
+      // the move and Storage side by side (one above the other on a phone or a narrow window)
+      move || storagePanel ? h('div', { class: 'ss-pair' }, move ? move.el : null, storagePanel) : null,
       accountsTable ? [goneNote, accountsTable.el] : null,
-      duo,
-      // rarely used: one line each until opened
-      admin ? h('div', { class: 'ss-folds' }, storFold?.el, fullFold?.el, moveFold?.el) : null));
-  // the address pointing into a fold opens it (a link from a notice or the audit log), as does a move under way
-  ctx.on(globalThis, 'hashchange', () => { for (const f of [storFold, fullFold, moveFold]) if (f?.hashIn()) f.open(); });
-  move?.ready.then(() => { if (ctx.alive() && move.el.querySelector('.mlog-line, .mv-steps, .mv-progress')) moveFold.open(); }).catch(() => {});
+      twoPanel,
+      sessionGone, sessionsTable.el,
+      auditTable ? auditTable.el : null));
   if (auditTable) await auditTable.ready;
   if (move) await move.ready;
   if (full) await full.ready;

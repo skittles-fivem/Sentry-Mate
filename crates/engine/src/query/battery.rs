@@ -752,7 +752,28 @@ fn stored_per_km(e: &Engine, c: &Car, buffer: Option<f64>) -> QResult<Option<f64
 
 /// The rated consumption (Wh per km of rated range): the owner's, else an imported factor, else the car's own
 /// ([`own_factor`]). `ideal` is the same per km of ideal range.
+/// The energy factors (Wh per km of range) a car can have at all: 150 to 450 Wh/mi. A factor outside is a reading of
+/// something else (a range in the wrong unit, a signal that is not the range it is named for) and is not shown.
+pub const FACTOR_WH_PER_KM: std::ops::RangeInclusive<f64> = 93.2..=279.6;
+
+/// The rated range over the ideal range a car can have (a day's mean of the samples' `range_km / ideal_range_km`):
+/// the ideal range is the rated one or up to about half again. A day outside is left out of the ideal factor.
+pub const RATED_OVER_IDEAL: std::ops::RangeInclusive<f64> = 0.65..=1.25;
+
+/// [`FACTOR_WH_PER_KM`]: the factor, if a car can have it.
+fn sane_factor(w: Option<f64>) -> Option<f64> {
+    w.filter(|w| FACTOR_WH_PER_KM.contains(w))
+}
+
 fn rated_factor(e: &Engine, c: &Car, s: &super::fleet::CarSettings, buffer: Option<f64>) -> QResult<Factor> {
+    let f = rated_factor_unchecked(e, c, s, buffer)?;
+    // the owner's typed factor is theirs; one worked out or imported only when a car can have it, and the ideal one
+    // (worked out from the car's own ratio) the same
+    let rated = if f.source == Some("owner") { f.rated } else { sane_factor(f.rated) };
+    Ok(Factor { rated, ideal: sane_factor(f.ideal), ..f })
+}
+
+fn rated_factor_unchecked(e: &Engine, c: &Car, s: &super::fleet::CarSettings, buffer: Option<f64>) -> QResult<Factor> {
     let OwnFactor { rated, ideal_ratio, readings, as_of_ms: as_of } = own_factor(e, c, buffer)?;
     if let Some(v) = s.efficiency_wh_per_km_override {
         return Ok(Factor {
@@ -806,7 +827,8 @@ fn own_factor(e: &Engine, c: &Car, buffer: Option<f64>) -> QResult<OwnFactor> {
                 as_of = as_of.max(Some(fd.last_ms));
             }
         }
-        if fd.n_ratio > 0 {
+        // (a day whose ideal range cannot be one, against the rated range, is not the ideal range's)
+        if fd.n_ratio > 0 && RATED_OVER_IDEAL.contains(&(fd.s_ratio / fd.n_ratio as f64)) {
             ratio.push(fd.s_ratio / fd.n_ratio as f64);
         }
     }
@@ -896,9 +918,9 @@ fn pack_json(swap: Option<Swap>) -> Value {
 }
 
 /// The usable capacity when new, where it comes from and whether it is the full pack (early readings without a
-/// buffer): the owner's, the pack's readings of its first 30 days (a
-/// history that starts with the car new), the first imported charges (the energy they stored), the car's build (VIN,
-/// CAN configuration), else the first imported charges' energy added (`imported_charges_energy_added`: it reads high).
+/// buffer): the owner's, the pack's readings of its first 30 days (a history that starts with the car new), the
+/// pack when new of the car's build (VIN, CAN configuration: `vehicle_info`), the first imported charges (the energy
+/// they stored), else the first imported charges' energy added (`imported_charges_energy_added`: it reads high).
 fn new_capacity(
     e: &Engine,
     c: &Car,
@@ -930,6 +952,11 @@ fn new_capacity(
             return Ok((Some(m), Some("early_bms"), true));
         }
     }
+    // the pack when new of the car's build (its usable kWh, else its full pack): ahead of the charges, which come
+    // from a history that may begin years into the car's life
+    if let Some((v, full)) = super::fleet::vehicle_defaults(e, c.id)?.capacity_new_kwh {
+        return Ok((Some(v), Some(super::fleet::VehicleDefaults::SOURCE), full));
+    }
     // the earliest ten imported charges' readings, on the same basis as the pack's own (the energy they stored, see
     // [`charge_usable`]); those that can only give the energy they added are kept apart: they read high
     let (mut stored, mut added) = (Vec::new(), Vec::new());
@@ -945,9 +972,6 @@ fn new_capacity(
     })?;
     if let Some(m) = median(stored) {
         return Ok((Some(m), Some("imported_charges"), false));
-    }
-    if let Some((v, full)) = super::fleet::vehicle_defaults(e, c.id)?.capacity_new_kwh {
-        return Ok((Some(v), Some(super::fleet::VehicleDefaults::SOURCE), full));
     }
     Ok(match median(added) {
         Some(m) => (Some(m), Some("imported_charges_energy_added"), false),
@@ -1033,6 +1057,9 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
     let mut charges_basis = None;
     // by kind, as `/totals` counts them: a charge whose kind no input told is neither AC nor DC
     let (mut ac, mut dc, mut unknown_kind) = (0.0, 0.0, 0.0);
+    // (the kind and energy as the Charges page and `/totals` take them: a kind no input told is inferred where it can
+    // be, an energy a charge cannot have added is none)
+    let places = e.places();
     each_row::<Charge>(e, car, 0, u64::MAX, None, &shown, true, |ch| {
         charges_n += 1;
         imported |= ch.source.is_imported();
@@ -1047,8 +1074,8 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
                 charges_basis = Some(b);
             }
         }
-        let k = ch.energy_added_kwh.unwrap_or(0.0);
-        match ch.kind {
+        let k = super::charges::energy_added_of(&ch).0.unwrap_or(0.0);
+        match super::charges::kind_of(&ch, &places).kind {
             Some(ChargeKind::Ac) => ac += k,
             Some(ChargeKind::Dc) => dc += k,
             None => unknown_kind += k,
@@ -2550,6 +2577,16 @@ mod tests {
         assert_eq!(e[2] - e[1], 23 * HOUR);
         let w = local_edges(a, a + DAY, tz, 7).unwrap();
         assert_eq!(crate::tz::date(w[0], tz).weekday(), chrono::Weekday::Mon);
+    }
+
+    #[test]
+    fn an_energy_factor_a_car_cannot_have_is_not_shown() {
+        // 254 Wh/mi: shown; 103.5 Wh/mi (an ideal range two and a half times the rated one) and 600: not
+        let per_km = |wh_mi: f64| wh_mi / 1.609_344;
+        assert!(sane_factor(Some(per_km(254.4))).is_some());
+        assert_eq!(sane_factor(Some(per_km(103.5))), None);
+        assert_eq!(sane_factor(Some(per_km(600.0))), None);
+        assert!(!RATED_OVER_IDEAL.contains(&0.407) && RATED_OVER_IDEAL.contains(&0.95));
     }
 
     #[test]

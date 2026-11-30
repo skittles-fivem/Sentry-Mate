@@ -290,7 +290,7 @@ fn logs_become_a_drive_and_a_charge_and_late_logs_rebuild_the_same_history() {
         assert_eq!((v.model.value.as_deref(), v.model.source), (Some("Model Y"), Some(FactSource::Can)));
         assert_eq!((v.drive.value.as_deref(), v.drive.source), (Some("AWD"), Some(FactSource::Can)));
         assert_eq!((v.performance.value, v.performance.source), (Some(false), Some(FactSource::Can)));
-        assert_eq!(v.pack_code.value.as_deref(), Some("4 (PACK_75_KWH)"));
+        assert_eq!(v.pack_code.value.as_deref(), Some("4 (Long Range pack)"));
         assert_eq!((v.wheel.value.as_deref(), v.wheel_in.value), (Some("Stiletto 19"), Some(19)));
         assert_eq!((v.model_year.value, v.year_kind), (Some(2024), Some("build_year")));
         assert_eq!(v.plant.value.as_deref(), Some("Berlin-Brandenburg (Giga Berlin)"));
@@ -1339,7 +1339,8 @@ fn two_version_changes_in_one_update_give_one_rebuild() {
                 "docs/rebuilds.md#rules-2",
                 "docs/rebuilds.md#rules-3",
                 "docs/rebuilds.md#rules-4",
-                "docs/rebuilds.md#rules-5"
+                "docs/rebuilds.md#rules-5",
+                "docs/rebuilds.md#rules-6"
             ],
             "{:#?}",
             planned.causes

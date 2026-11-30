@@ -136,9 +136,6 @@ const BY_GROUP = {
     'teslamate-local-pin-mismatch': 'The local TeslaMate’s certificate changed',
     'teslamate-local-quiet': 'The local TeslaMate went quiet',
     'teslamate-local-catchup-failed': 'Could not catch up from the local TeslaMate',
-    'stream-deck-link-made': 'Made a Stream Deck link',
-    'stream-deck-link-off': 'Turned the Stream Deck link off',
-    'stream-deck-plugin-downloaded': 'Downloaded the Stream Deck plugin',
   },
   imports: {
     'import-created': 'Started an import',
@@ -274,7 +271,6 @@ export function auditItem(row, ctx = {}) {
       return item(parts.length > 1 ? `A car of a ${name} account` : `A ${name} account`, ['settings-integrations', {}], hash);
     }
     case 'teslamate': return item('Local TeslaMate', ['settings-integrations', {}], '#teslamate');
-    case 'stream-deck': return item(parts[0] === 'plugin' ? 'The Stream Deck plugin' : 'The Stream Deck link', ['settings-integrations', {}], '#stream-deck');
     case 'ui-pack': {
       const n = call(ctx.packName, parts[0]) || (parts[0] ? cap(words(parts[0])) : '');
       return item(n ? `The ${n} design` : 'A design', ['settings-display', {}]);

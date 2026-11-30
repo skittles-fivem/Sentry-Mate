@@ -366,16 +366,3 @@
 .inv-list .num { font-variant-numeric: tabular-nums; text-align: right; }
 :root[data-phone] .inv-list li { grid-template-columns: minmax(0, 1fr) auto; }
 :root[data-phone] .inv-list li .faint { grid-column: 1; grid-row: 2; }
-/* Stream Deck (pages/stream-deck.js) */
-.sd-panel { display: flex; flex-direction: column; gap: round(0.875rem, var(--e)); }
-.sd-panel > .kv, .sd-panel > .ta-step-list, .sd-panel > p { margin: 0; }
-.sd-panel .kv code { overflow-wrap: anywhere; }
-.sd-actions { flex-wrap: wrap; gap: round(0.5rem, var(--e)); }
-.sd-cars { display: flex; flex-direction: column; gap: round(0.375rem, var(--e)); margin: round(0.75rem, var(--e)) 0 0; padding: round(0.75rem, var(--e)) round(0.875rem, var(--e)); border: 1px solid var(--line); border-radius: var(--radius-sm); }
-.sd-cars legend { padding: 0 round(0.25rem, var(--e)); color: var(--text-2); }
-.sd-car { display: flex; align-items: center; gap: round(0.5rem, var(--e)); min-height: round(1.75rem, var(--e)); }
-.sd-cars .form-hint { margin: round(0.25rem, var(--e)) 0 0; }
-.sd-linkbox { display: flex; flex-direction: column; gap: round(0.25rem, var(--e)); margin: round(0.875rem, var(--e)) 0; padding: round(0.75rem, var(--e)) round(0.875rem, var(--e)); border: 1px solid var(--warm-line); border-radius: var(--radius-sm); }
-.sd-linklabel { display: flex; align-items: center; flex-wrap: wrap; gap: round(0.375rem, var(--e)); margin: 0; }
-.sd-secret-row { flex-wrap: wrap; gap: round(0.5rem, var(--e)); align-items: center; }
-.sd-secret { flex: 1 1 round(20rem, var(--e)); min-width: 0; max-width: 100%; }

@@ -48,7 +48,7 @@ const NEW_SOURCE = {
   imported_charges: 'per charge, from the earliest imported charges: the energy each stored (the rated range it added × the car’s own energy per km of range, from the BMS), pack side, over the % it added',
   imported_charges_energy_added: 'per charge, from the earliest imported charges: the energy each added over the % it added (no BMS energy readings to do better; reads a few % high)',
   pack_code: 'the pack-size code the car reports (a hint, not a measurement)',
-  vehicle_info: 'the car’s build (VIN and CAN), not a measurement',
+  vehicle_info: 'the pack when new of the car’s build (VIN and CAN; an estimate unless Vehicle info says official), not a measurement',
 };
 const RANGE_SOURCE = {
   owner: 'typed by the owner',
@@ -84,7 +84,7 @@ const NOTES = {
   new_value_from_imported_charges: 'The car was logged late, so “when new” comes from the earliest imported charges, on the same basis as the BMS (energy stored, not energy added). Type the real figure if you know it.',
   new_value_from_imported_charges_energy_added: 'The car was logged late and there are no BMS energy readings, so “when new” is the earliest imported charges’ energy added over the % added. That counts charging losses and reads a few % high: type the real figure if you know it.',
   new_value_from_pack_code: 'There are no early readings, so “when new” is only the pack-size code. Type the real figure for a true health figure.',
-  new_value_from_vehicle_info: 'There are no early readings, so “when new” is what the car’s build (VIN and CAN) gives. Type the real figure under Reference values if you know it.',
+  new_value_from_vehicle_info: '“When new” is the pack when new of the car’s build (VIN and CAN; Vehicle info names its source), ahead of the earliest imported charges, which come from a history that may begin years into the car’s life. Health compares usable now with usable when new. Tesla’s own battery test measures the pack and can differ: to use it, type the usable kWh when new it implies (usable now over its %) under Reference values.',
   cold_battery_locks_part: 'The pack is cold: part of the energy is locked until it warms up, so usable is below battery %.',
   lfp_charge_to_100_weekly: 'LFP pack: charge to 100 % about once a week so the car can recalibrate its battery %.',
   imported_history_estimated: 'Part of the history is imported; figures from it are estimated.',

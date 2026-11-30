@@ -78,12 +78,6 @@ fn under(path: &str, rule: &str) -> bool {
     path == rule || path.strip_prefix(rule).is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// The Stream Deck link's routes ([`crate::resources::stream_deck`]): no sign-in, their own read-only token, and no
-/// session read either (a browser's cookie gives them nothing more). `p` is below `/api/v1`.
-pub fn token_route(p: &str) -> bool {
-    under(p, crate::resources::stream_deck::READ_PATH)
-}
-
 /// The rule of a route (its pattern, as axum matched it, e.g. `/api/v1/cars/{car}/drives`).
 pub fn access(method: &Method, pattern: &str) -> Access {
     let p = pattern.strip_prefix("/api/v1").unwrap_or(pattern);
@@ -93,8 +87,7 @@ pub fn access(method: &Method, pattern: &str) -> Access {
         || under(p, "/setup/move")
         || under(p, "/setup/restore")
         || matches!(p, "/setup/claim" | "/setup/fresh" | "/setup/job")
-        || under(p, "/setup/move-here")
-        || token_route(p);
+        || under(p, "/setup/move-here");
     if public {
         return Access::Public;
     }
@@ -217,10 +210,6 @@ pub async fn guard(State(app): State<AppState>, req: Request, next: Next) -> Res
              Settings, Server, Undo the move.",
         )
         .into_response();
-    }
-    // the Stream Deck link: its own token, checked by its routes; a session cookie is not read (nor its car checks)
-    if token_route(pattern.strip_prefix("/api/v1").unwrap_or(&pattern)) {
-        return next.run(Request::from_parts(parts, body)).await;
     }
     let token = session_token(&parts.headers);
     let mut viewer = None;
@@ -440,13 +429,6 @@ mod tests {
         assert_eq!(access(&Method::PUT, "/api/v1/cars/{car}/drives/{drive}/purpose"), Admin);
         assert_eq!(access(&post, "/api/v1/anything-new"), Admin);
         assert_eq!(access(&post, "/api/v1/setup/restore"), Public);
-        // the Stream Deck link: its own token; making it and the plugin are an admin's
-        assert_eq!(access(&g, "/api/v1/deck/now"), Public);
-        assert_eq!(access(&g, "/api/v1/deck/now/{stat}"), Public);
-        assert_eq!(access(&g, "/api/v1/deck/nowhere"), Signed);
-        assert_eq!(access(&g, "/api/v1/integrations/stream-deck"), Admin);
-        assert_eq!(access(&g, "/api/v1/integrations/stream-deck/plugin"), Admin);
-        assert_eq!(access(&post, "/api/v1/integrations/stream-deck"), Admin);
     }
 
     #[test]

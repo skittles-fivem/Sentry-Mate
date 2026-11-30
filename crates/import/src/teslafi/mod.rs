@@ -177,6 +177,10 @@ pub struct Piece {
     pub distance: Option<Distance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<Temperature>,
+    /// The newest `charge_energy_added` of its polls: what the counter still holds when the next piece begins (a
+    /// charge that piece opens before the counter is read again starts on top of it, [`seg::Agg::added_base`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_added: Option<f64>,
 }
 
 impl Piece {
@@ -1386,7 +1390,9 @@ impl Importer<'_> {
             *self.report.skipped_values.entry(why.to_string()).or_default() += 1;
         }
         self.groups[g].0.note(t, p.odometer_km);
-        let run = s.run.get_or_insert_with(Run::new);
+        // (a run that begins right after a piece read earlier carries on its counter)
+        let carried = s.pieces.iter().rev().find(|p| p.last_ms < t).and_then(|p| p.last_added);
+        let run = s.run.get_or_insert_with(|| Run::after(carried));
         let mut out = Vec::new();
         run.push(&p, &mut out);
         let secs = |ms: u64| i64::try_from(ms / 1000).unwrap_or(0);
@@ -1545,6 +1551,7 @@ impl Importer<'_> {
         let (run, tails) = run.finish(&mut out);
         self.take(i, out);
         let Some(first) = run.first_ms else { return Ok(()) };
+        let last_added = run.last_added();
         let mut edges: Vec<Edge> =
             run.heads.into_iter().map(|seg| Edge { at: End::Head, seg, until_ms: None }).collect();
         for seg in tails {
@@ -1552,6 +1559,7 @@ impl Importer<'_> {
             edges.push(Edge { at, seg, until_ms: None });
         }
         let piece = Piece {
+            last_added,
             first_ms: first,
             last_ms: run.last_ms,
             rows: run.rows,

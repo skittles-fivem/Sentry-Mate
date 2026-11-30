@@ -31,7 +31,9 @@ use serde::{Deserialize, Serialize};
 /// last odometer reading the car cannot have driven to is passed over; a GPS step that ends standing is left out
 /// only when it is short or starts standing too; charging shorter than [`Params::min_charge_ms`] that added less
 /// than [`Params::min_charge_kwh`] is no charge.
-pub const RULES_VERSION: u32 = 5;
+/// 6: a CAN ideal range that cannot go with the rated range beside it is left out ([`crate::sample::ideal_range`]),
+/// and so is a 0 %, range or energy beside a figure that says otherwise ([`crate::sample::drop_false_zeros`]).
+pub const RULES_VERSION: u32 = 6;
 
 /// A drive's id: the car in the high 32 bits, its start (s since 1970) in the low ones. The same drive rebuilt keeps
 /// its id, and no two cars share one. (As a JSON number it is exact while car ids stay under 2^21; past that the API

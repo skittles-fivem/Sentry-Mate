@@ -45,6 +45,7 @@
 .gauge-stats .metric { padding: 0 round(0.875rem, var(--e)); }
 .gauge-stats .metric + .metric { border-left: 1px solid var(--line); }
 .gauge-stats .metric:first-child { padding-left: 0; }
+.gauge-stats--pack { margin-top: round(0.75rem, var(--e)); padding-top: round(0.75rem, var(--e)); }
 
 .now-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--gap); margin-bottom: var(--gap); }
 .now-row--2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }

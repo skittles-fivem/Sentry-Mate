@@ -1,8 +1,7 @@
 // Settings: Integrations (/settings/integrations): send the cars' live values to other systems, if the
 // owner wants to. The MQTT broker (with a test and live status), the topic layout and its rules, every
 // value Sentry Mate publishes (previewed for a chosen car, each with its unit, source and status),
-// Home Assistant discovery and the entities it gets, the events automations listen to, the read API, the
-// Stream Deck link (pages/stream-deck.js),
+// Home Assistant discovery and the entities it gets, the events automations listen to, the read API,
 // every network connection the server makes, and notes on tools that use the published values.
 //
 // Reading the broker settings, the network list and the broker log is for admins; anyone may read the
@@ -30,7 +29,6 @@ import { dateTime, ago, num } from '../core/fmt.js';
 import { teslaSection } from './tesla-account.js';
 import { teslafiSection } from './teslafi-account.js';
 import { teslamateSection } from './teslamate-local.js';
-import { streamDeckSection } from './stream-deck.js';
 import { connectionsOverview } from './conn-overview.js';
 
 export const id = 'settings-integrations';
@@ -318,8 +316,7 @@ export async function mount(ctx) {
   const tesla = teslaSection(ctx, { cars: carList });
   const teslafi = teslafiSection(ctx, { cars: carList });
   const teslamate = teslamateSection(ctx, { cars: carList });
-  const deck = streamDeckSection(ctx, { cars: carList });
-  const jumps = [['tesla', 'Tesla account'], ['teslafi', 'TeslaFi'], ['teslamate', 'Local TeslaMate'], ['si-broker', 'Broker'], ['si-topics', 'Topics'], ['si-values', 'Values'], ['si-ha', 'Home Assistant'], ['si-events', 'Events'], ['si-api', 'API'], ['stream-deck', 'Stream Deck'], ['si-network', 'Network'], ['si-works', 'Works with']];
+  const jumps = [['tesla', 'Tesla account'], ['teslafi', 'TeslaFi'], ['teslamate', 'Local TeslaMate'], ['si-broker', 'Broker'], ['si-topics', 'Topics'], ['si-values', 'Values'], ['si-ha', 'Home Assistant'], ['si-events', 'Events'], ['si-api', 'API'], ['si-network', 'Network'], ['si-works', 'Works with']];
   const jumpNav = h('nav', { class: 'si-jump', 'aria-label': 'Sections of this page' },
     jumps.map(([target, label]) => h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => document.getElementById(target)?.scrollIntoView({ behavior: 'smooth', block: 'start' }) }, label)));
 
@@ -819,7 +816,7 @@ export async function mount(ctx) {
     jumpNav,
     h('div', { class: 'si-stack' },
       h('p', { class: 'note saving-note' }, icon('check', 'ico--sm'), ' Switches and single fields save at once and a short note confirms it; the broker connection saves with its button. Nothing leaves the server until publishing is on.'),
-      tesla.el, teslafi.el, teslamate.el, brokerPanel, topicsPanel, valuesPanel, haPanel, entitiesPanel, eventsPanel, apiPanel, deck.el, netPanel, worksPanel));
+      tesla.el, teslafi.el, teslamate.el, brokerPanel, topicsPanel, valuesPanel, haPanel, entitiesPanel, eventsPanel, apiPanel, netPanel, worksPanel));
   // where a link to a section lands: its own id, or the name the API gives it (#mqtt is the broker)
   const ALIAS = { mqtt: 'si-broker', broker: 'si-broker', network: 'si-network', overview: 'si-overview' };
   const targetOf = (hash) => {
@@ -880,7 +877,7 @@ export async function mount(ctx) {
   paintHead(); paintBroker(); paintStatus(); paintTopics(); paintValues(); paintHa(); paintEntities();
   eventsPanel.append(...eventsBody());
   paintEvents(); paintNetwork();
-  await Promise.all([valuesTable?.ready, eventsTable?.ready, paintLog(), tesla.load(), teslafi.load(), teslamate.load(), deck.load(), overview?.load()].filter(Boolean));
+  await Promise.all([valuesTable?.ready, eventsTable?.ready, paintLog(), tesla.load(), teslafi.load(), teslamate.load(), overview?.load()].filter(Boolean));
   if (!ctx.alive()) return;
   overview?.start();
   ctx.ready();

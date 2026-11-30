@@ -13,7 +13,7 @@ const SAMPLE = {
   car: 'car:c1', drive: 'drive:c1:d9', charge: 'charge:c1:ch3', update: 'update:c1:u2', trip: 'trip:t1', place: 'place:p1',
   import: 'import:i1', 'import-hold': 'import-hold:h1', export: 'export:e1', move: 'move:m1', account: 'account:a1', session: 'session:s1', key: 'key:c1:k1',
   token: 'token:c1:tk1', server: 'server:release', settings: 'settings:mqtt', tesla: 'tesla:ta1', teslafi: 'teslafi:tf1',
-  teslamate: 'teslamate:local', 'stream-deck': 'stream-deck:link', 'ui-pack': 'ui-pack:horizon',
+  teslamate: 'teslamate:local', 'ui-pack': 'ui-pack:horizon',
 };
 const CTX = {
   carName: (id) => ({ c1: 'BingBong' })[id],
@@ -90,8 +90,6 @@ test('every item kind reads as words, with and without context', () => {
 
 test('items name the thing and link to it', () => {
   assert.deepEqual(A.auditItem({ target: 'teslamate:local' }, CTX), { text: 'Local TeslaMate', route: ['settings-integrations', {}], hash: '#teslamate', faint: false });
-  assert.deepEqual(A.auditItem({ target: 'stream-deck:link' }, CTX), { text: 'The Stream Deck link', route: ['settings-integrations', {}], hash: '#stream-deck', faint: false });
-  assert.equal(A.auditItem({ target: 'stream-deck:plugin' }, CTX).text, 'The Stream Deck plugin');
   assert.equal(A.auditItem({ target: 'settings:teslamate_local' }, CTX).text, 'Local TeslaMate');
   assert.deepEqual(A.auditItem({ target: 'ui-pack:horizon' }, CTX), { text: 'The Horizon design', route: ['settings-display', {}], hash: null, faint: false });
   assert.equal(A.auditItem({ target: 'ui-pack:pebble' }, {}).text, 'The Pebble design');

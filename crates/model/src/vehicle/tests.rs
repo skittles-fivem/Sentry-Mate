@@ -402,9 +402,12 @@ fn can_wins_over_the_vin_and_disagreements_are_listed() {
     assert_eq!((v.wheel_in.value, v.wheel_in.source), (Some(21), Some(FactSource::Can)));
     assert_eq!(v.paint.value.as_deref(), Some("Pearl White"));
     assert_eq!(v.region.value.as_deref(), Some("EU"));
-    assert_eq!(v.nominal_kwh.value, Some(KwhRange { min: 76.2, max: 76.2 }));
-    assert_eq!(v.usable_kwh.value, Some(KwhRange { min: 72.8, max: 72.8 }));
-    assert_eq!(v.nominal_kwh.source, Some(FactSource::Can));
+    // the pack's readings now are its own figures, never the build's when new
+    assert_eq!(v.full_pack_now_kwh.value, Some(KwhRange { min: 76.2, max: 76.2 }));
+    assert_eq!(v.usable_now_kwh.value, Some(KwhRange { min: 72.8, max: 72.8 }));
+    assert_eq!(v.full_pack_now_kwh.source, Some(FactSource::Can));
+    assert_ne!(v.nominal_kwh.source, Some(FactSource::Can));
+    assert_ne!(v.usable_kwh.source, Some(FactSource::Can));
     let fields: Vec<&str> = v.disagreements.iter().map(|d| d.field).collect();
     assert!(fields.contains(&"drive") && fields.contains(&"performance"), "{fields:?}");
     assert!(!fields.contains(&"model") && !fields.contains(&"nominal_kwh"), "the same model, an aged pack: {fields:?}");
@@ -839,4 +842,30 @@ fn the_wheels_picker_and_a_size_that_follows_the_wheel() {
     assert_eq!((last.name.as_str(), last.wheel_in, last.year_from), ("Apollo 19 Silver Cap Kit", 19, None));
     // no model: nothing to list
     assert!(vehicle_info(&VehicleInputs::default()).wheel_choices.is_empty());
+}
+
+#[test]
+fn the_pack_when_new_of_a_2022_model_y_performance_is_estimated_and_code_1_is_no_size() {
+    // a made-up Fremont 2022 Model Y prefix (position 8 F), its gateway sending code 1, its BMS a pack years old
+    let can =
+        CanBuild { pack_energy: Some(1), full_pack_kwh: Some(67.7), buffer_kwh: Some(3.1), ..CanBuild::default() };
+    let v = vehicle_info(&VehicleInputs { vin: Some("7SAYGDEF0NF".into()), can, ..VehicleInputs::default() });
+    assert_eq!(v.nominal_kwh.value, Some(KwhRange { min: 82.1, max: 82.1 }), "{:?}", v.nominal_kwh);
+    assert_eq!(v.usable_kwh.value, Some(KwhRange { min: 78.9, max: 78.9 }), "{:?}", v.usable_kwh);
+    assert_eq!(v.nominal_kwh.source, Some(FactSource::Vin));
+    assert!(v.nominal_kwh.note.as_deref().is_some_and(|n| n.starts_with("when new, estimated")), "{:?}", v.nominal_kwh);
+    // today's readings are their own facts
+    assert_eq!(v.full_pack_now_kwh.value, Some(KwhRange { min: 67.7, max: 67.7 }));
+    assert_eq!(v.usable_now_kwh.value, Some(KwhRange { min: 64.6, max: 64.6 }));
+    // the gateway's code names the pack's family, never a size
+    for f in [&v.pack_code, &v.pack] {
+        assert!(f.value.as_deref().is_some_and(|x| !x.contains("74")), "{f:?}");
+    }
+    assert_eq!(v.pack_code.value.as_deref(), Some("1 (Long Range / Performance pack)"));
+    // an LFP pack's full energy is official (China's MIIT filing)
+    let t = tables();
+    let lfp = t.packs.iter().find(|r| r.models.contains(&'Y') && r.pack == "RWD (LFP; Shanghai)").unwrap();
+    assert!(lfp.official && lfp.nominal.as_ref().is_some_and(|k| k.min == 60.0), "{lfp:?}");
+    // every row names its source, and every estimate is not called official
+    assert!(t.packs.iter().filter(|r| r.official).all(|r| r.src.source.contains("MIIT")));
 }

@@ -104,6 +104,13 @@ pub const BUMPS: &[Bump] = &[
         proof_file: "crates/timeline/tests/drive_and_charge_edges.rs",
     },
     Bump {
+        part: Part::Rules,
+        version: 6,
+        what: "the ideal range and a reading of 0 are read differently: a CAN log's ideal range that cannot go with its rated range, and a 0 % or a range or energy of 0 beside a figure that says otherwise, are left out",
+        proof: "an_ideal_range_that_cannot_go_with_the_rated_range_is_left_out",
+        proof_file: "crates/timeline/src/sample.rs",
+    },
+    Bump {
         part: Part::Trust,
         version: 2,
         what: "a break in a log chain fails only the log that breaks it",

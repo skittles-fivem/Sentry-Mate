@@ -7,9 +7,7 @@
 // the imported cars are matched to cars here (by VIN prefix, a new car, or left out), and then the
 // import runs. The report counts rows per table and says why each skipped row was skipped (counts
 // only, never row values or positions). Where imported and CAN history cover the same time, the
-// overlap is listed with the side that is shown and a switch. Rows that need a car are one line per import and likely
-// car (the car their odometer fits, chosen already, never given without Apply), given a car with one request
-// (POST /import-holds); the lots one by one open under the line, in a box of fixed height. A CAN export has no cars to match (its
+// overlap is listed with the side that is shown and a switch. A CAN export has no cars to match (its
 // logs name their car key); its report counts logs: imported, already here, and refused with why.
 //
 // Progress: the job shown follows `job` events of kind import with its id (live events, polling only while the
@@ -23,14 +21,13 @@ import { toIsoZoned } from '../shared/time.js';
 import { format } from '../shared/units.js';
 import { icon } from '../core/icons.js';
 import { soldParts, soldOptions } from '../core/carswitch.js';
-import { pageHead, panel, metric, figures, kv, tag, pill, note, csvButton } from '../core/page.js';
+import { pageHead, panel, metric, figures, kv, tag, pill, note } from '../core/page.js';
 import { dataTable } from '../core/table.js';
 import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
 import { confirmDialog } from '../core/dialog.js';
 import { dateTime, date, time, dur, num, agoEl, DASH } from '../core/fmt.js';
-import { moveSummary, waiting, holdWhy, HOLD_ACTIONS, holdSaid, holdGroups, groupSaid, counted as nOf } from '../shared/rehome.js';
-import { downloadCsv, csvFilename } from '../shared/csv.js';
+import { moveSummary, waiting, holdWhy, HOLD_ACTIONS, holdSaid, counted as nOf } from '../shared/rehome.js';
 import { srcMark } from '../core/source.js';
 import { follow } from '../shared/live.js';
 import { morphChildren } from '../core/morph.js';
@@ -203,7 +200,7 @@ export async function mount(ctx) {
     return;
   }
 
-  const S = { jobs: [], cars: [], job: null, match: [], matchErr: null, overlaps: [], holds: [], holdPick: new Map(), groupPick: new Map() };
+  const S = { jobs: [], cars: [], job: null, match: [], matchErr: null, overlaps: [], holds: [], holdPick: new Map() };
   // files: the chosen File of each job file (by its index) still to send; sent: each file's offset while sending
   const up = { files: new Map(), sent: new Map(), active: false, paused: false, stop: false, failed: [], startedAt: 0, sentAt0: 0 };
 
@@ -669,7 +666,7 @@ export async function mount(ctx) {
   const closedCol = { key: 'closed', label: 'Closed', num: true, sort: true, title: 'Never ended in TeslaMate: imported ending at their last reading',
     render: (r) => (r.closed == null ? gap() : r.closed ? num(r.closed) : h('span', { class: 'faint' }, '0')) };
   const tableCols = [
-    { key: 'order', label: 'Table', sort: true, value: (r) => r.order, render: (r) => { const d = (r.tf ? TF_TABLES[r.name]?.[1] : TABLES[r.name]?.[1]) || null; return h('span', { class: d ? 'im-tname' : null, title: d }, h('b', null, r.tf ? TF_TABLES[r.name]?.[0] || tableName(r.name) : tableName(r.name))); }, csv: (r) => r.name },
+    { key: 'order', label: 'Table', sort: true, value: (r) => r.order, render: (r) => h('span', null, h('b', null, r.tf ? TF_TABLES[r.name]?.[0] || tableName(r.name) : tableName(r.name)), h('span', { class: 'im-tdesc' }, (r.tf ? TF_TABLES[r.name]?.[1] : TABLES[r.name]?.[1]) || '')), csv: (r) => r.name },
     { key: 'read', label: 'Read', num: true, sort: true, render: (r) => cnt(r.read) },
     { key: 'imported', label: 'Imported', num: true, sort: true, value: (r) => (S.report?.imported ? r.imported : r.would),
       render: (r) => (S.report?.imported ? cnt(r.imported) : r.would == null ? gap() : h('span', { class: 'faint', title: 'From the check: what the import would store' }, num(r.would), ' to import')), csv: (r) => (S.report?.imported ? r.imported : r.would) },
@@ -711,7 +708,7 @@ export async function mount(ctx) {
     cover: 'web.import.rejected.col-reason', sort: { key: 'n', dir: 'desc' },
     columns: [
       { key: 'table', label: 'Table', sort: true, render: (r) => (r.table === 'polls' ? 'TeslaFi polls' : tableName(r.table)), csv: (r) => r.table },
-      { key: 'reason', label: 'Reason', sort: true, render: (r) => h('span', { class: 'im-tname', title: reasonWords(r.reason)[1] || null }, h('b', null, reasonWords(r.reason)[0])), csv: (r) => reasonWords(r.reason)[0] },
+      { key: 'reason', label: 'Reason', sort: true, render: (r) => h('span', null, h('b', null, reasonWords(r.reason)[0]), h('span', { class: 'im-tdesc' }, reasonWords(r.reason)[1])), csv: (r) => reasonWords(r.reason)[0] },
       { key: 'code', label: 'Code', render: (r) => h('span', { class: 'mono faint' }, r.reason), csv: (r) => r.reason },
       { key: 'n', label: 'Rows', num: true, sort: true, render: (r) => num(r.n), csv: { label: 'Skipped (rows)', value: (r) => r.n } },
     ],
@@ -886,7 +883,7 @@ export async function mount(ctx) {
     sort: { key: 'name', dir: 'asc' },
     columns: [
       { key: 'name', label: 'Log', sort: true, render: (r) => h('span', { class: 'mono im-name' }, r.name) },
-      { key: 'reason', label: 'Why', sort: true, render: (r) => h('span', { class: 'im-tname', title: canReason(r.reason)[1] || null }, h('b', null, canReason(r.reason)[0])), csv: (r) => canReason(r.reason)[0] },
+      { key: 'reason', label: 'Why', sort: true, render: (r) => h('span', null, h('b', null, canReason(r.reason)[0]), h('span', { class: 'im-tdesc' }, canReason(r.reason)[1])), csv: (r) => canReason(r.reason)[0] },
       { key: 'code', label: 'Code', render: (r) => h('span', { class: 'mono faint' }, r.reason), csv: (r) => r.reason },
     ],
     empty: () => emptyState({ icon: 'check', title: 'No log was refused', text: 'Every log of the zip is signed by its car\'s CAN Bridge and unchanged since.' }),
@@ -1057,116 +1054,34 @@ export async function mount(ctx) {
     }
     paintAll();
   }
-  // a lot's rows, one per line, inside its group (each still given its own car here, if need be)
-  const lotColumns = [
-    { key: 'first_ms', label: 'Rows', sort: true, render: (x) => h('span', { class: 'cell-text' }, h('b', null, x.name ? `Named ${x.name}` : 'No name'), h('span', { class: 'sub' }, x.first_ms != null ? `${date(x.first_ms, tz)} to ${date(x.last_ms, tz)}` : DASH)),
-      csv: { label: `From (ISO 8601, ${tz})`, value: (x) => toIsoZoned(x.first_ms, tz) } },
-    { key: 'rows', label: 'What', num: true, sort: true, render: (x) => h('span', { class: 'cell-text' }, `${num(x.rows)} rows`, h('span', { class: 'sub' }, x.odometer_km ? `${format(x.odometer_km[0], 'odometer')} to ${format(x.odometer_km[1], 'odometer')}` : `${nOf(x.drives, 'drive', num)}, ${nOf(x.charges, 'charge', num)}`)),
-      csv: { label: 'Rows', value: (x) => x.rows } },
-    { key: 'go', label: 'Goes to', cls: 'im-wide', csv: { label: 'State', value: (x) => x.status }, render: (x) => {
-      const cur = S.holdPick.get(x.hold) || (x.status === 'ignored' ? 'ignore' : '');
-      const sel = h('select', { class: 'input select im-select', 'aria-label': `Where the rows${x.name ? ` named ${x.name}` : ''} of ${date(x.first_ms, tz)} go`, onchange: (e) => { S.holdPick.set(x.hold, e.target.value); } },
-        h('option', { value: '', selected: !cur, disabled: true }, x.status === 'ignored' ? 'Left aside: choose a car' : 'Choose a car'),
-        S.cars.map((c) => h('option', { value: c.id, selected: cur === c.id }, c.name)),
-        HOLD_ACTIONS.map(([v, l]) => h('option', { value: v, selected: cur === v }, v === 'new' && x.name ? `A new car named ${x.name}` : l)));
-      return h('span', { class: 'row im-goes' }, sel, h('button', { class: 'btn btn--sm', type: 'button', onclick: () => giveCar(x) }, 'Apply'));
-    } },
-  ];
-  const lotTables = new Map();
-  function lotTable(key) {
-    let t = lotTables.get(key);
-    if (!t) {
-      t = dataTable(ctx, {
-        title: null, rows: [], csvName: 'import-rows-need-a-car', label: 'Imported rows of this group', box: 'Rows of this group',
-        sort: { key: 'first_ms', dir: 'asc' }, keepSort: false, cls: 'im-lots', columns: lotColumns,
-        empty: () => emptyState({ icon: 'check', title: 'Every row of this group has a car', text: '' }),
-      });
-      lotTables.set(key, t);
-    }
-    return t;
-  }
-
-  // the whole group at once: one request (POST /import-holds), one audit entry with the count
-  const groupOpen = new Set();
-  async function giveGroup(g, want, btn) {
-    if (!want) return;
-    holdErr.hidden = true;
-    btn.disabled = true;
-    try {
-      const out = await ctx.api.post('import-holds', { holds: g.lots.map((x) => x.hold), match: want });
-      if (!ctx.alive()) return;
-      S.groupPick.delete(g.key);
-      for (const x of g.lots) S.holdPick.delete(x.hold);
-      await Promise.all([loadHolds(), loadJobs()]);
-      if (out?.move) S.cars = await ctx.api.list('cars', { limit: 500 }).all({ max: 10000 });
-      if (!ctx.alive()) return;
-      pick();
-      flash(groupSaid(out, carName, num));
-    } catch (e) {
-      if (!ctx.alive()) return;
-      replace(holdErr, icon('warn', 'ico--sm'), errorWords(e).text); holdErr.hidden = false;
-      btn.disabled = false;
-    }
-    paintAll();
-  }
-  const jobName = (id) => S.jobs.find((j) => j.id === id)?.name || null;
-  function groupEl(g) {
-    const fits = g.suggest?.car && S.cars.some((c) => c.id === g.suggest.car) ? g.suggest.car : null;
-    const cur = S.groupPick.get(g.key) ?? fits ?? '';
-    const n = g.lots.length;
-    const what = g.name ? `Named ${g.name}` : 'No name';
-    const apply = h('button', { class: 'btn btn--sm btn--primary', type: 'button', disabled: !cur }, 'Apply');
-    const sel = h('select', { class: 'input select im-select', 'aria-label': `Where all ${num(n)} lots of ${jobName(g.import) || 'this import'} go`,
-      onchange: (e) => { S.groupPick.set(g.key, e.target.value); apply.disabled = !e.target.value; } },
-      h('option', { value: '', selected: !cur, disabled: true }, 'Assign all to…'),
-      S.cars.map((c) => h('option', { value: c.id, selected: cur === c.id }, c.id === fits ? `${c.name} (odometer fits)` : c.name)),
-      HOLD_ACTIONS.map(([v, l]) => h('option', { value: v, selected: cur === v }, v === 'new' ? (g.name ? `A new car named ${g.name}` : 'One new car') : v === 'ignore' ? 'Leave all aside (kept)' : l)));
-    apply.onclick = () => giveGroup(g, sel.value, apply);
-    const open = groupOpen.has(g.key);
-    const body = h('div', { class: 'im-grp-body', hidden: !open });
-    const toggle = h('button', { class: 'im-grp-toggle', type: 'button', 'aria-expanded': String(open), title: open ? 'Hide the rows one by one' : 'Show the rows one by one',
-      onclick: () => { if (groupOpen.has(g.key)) groupOpen.delete(g.key); else groupOpen.add(g.key); paintHolds(); } },
-    icon(open ? 'chev-d' : 'chev-r', 'ico--sm'),
-    h('span', { class: 'im-grp-main' },
-      h('b', { class: 'mono im-name' }, jobName(g.import) || 'Rows moved off a car'),
-      h('span', { class: 'im-grp-sub' }, [what,
-        g.first_ms != null ? `${date(g.first_ms, tz)} to ${date(g.last_ms, tz)}` : null,
-        `${num(n)} ${n === 1 ? 'lot' : 'lots'}`, `${num(g.rows)} rows`,
-        g.odometer_km ? `${format(g.odometer_km[0], 'odometer')} to ${format(g.odometer_km[1], 'odometer')}` : null,
-        g.ignored ? `${num(g.ignored)} left aside` : null].filter(Boolean).join(' · '))));
-    if (open) { const t = lotTable(g.key); t.setRows(g.lots); body.append(t.el); }
-    return h('li', { class: ['im-grp', open && 'is-open'] },
-      h('div', { class: 'im-grp-head' }, toggle,
-        fits ? h('span', { class: 'tag tag--live im-fits', title: `Their odometer readings carry on from ${carName(fits)}'s own: its readings before these rows are no higher, after them no lower, and no drive of its own falls in their time. Nothing moves until you press Apply.` }, icon('check', 'ico--sm'), `Odometer fits ${carName(fits)}`) : null,
-        h('span', { class: 'row im-goes' }, sel, apply)),
-      body);
-  }
-  const groupList = h('ul', { class: 'im-grps', 'aria-label': 'Rows that need a car, by import and likely car' });
-  const holdsCount = h('span', { class: 'tbl-count' });
-  const holdsCsv = csvButton({ onClick: () => downloadCsv(csvFilename('sentry-mate', 'import rows need a car'), waiting(S.holds), [
-    { label: 'Import', value: (x) => jobName(x.import) || '' }, { label: 'Name', value: (x) => x.name || '' },
-    { label: `From (ISO 8601, ${tz})`, value: (x) => toIsoZoned(x.first_ms, tz) }, { label: `To (ISO 8601, ${tz})`, value: (x) => toIsoZoned(x.last_ms, tz) },
-    { label: 'Rows', value: (x) => x.rows }, { label: 'Odometer first (km)', value: (x) => x.odometer_km?.[0] ?? '' }, { label: 'Odometer last (km)', value: (x) => x.odometer_km?.[1] ?? '' },
-    { label: 'Fits (car)', value: (x) => (x.suggest?.car ? carName(x.suggest.car) : '') }, { label: 'State', value: (x) => x.status }]) });
-  const holdsHead = h('div', { class: 'im-grps-head' },
-    h('h3', { class: 'panel-title', title: 'Rows an import could not put on a car for sure: they came without a VIN and their odometer or time does not carry on from any car of the file, or an older import put them on a car whose odometer says they are not its own. They are kept, in no car, until you choose one. Nothing is deleted.' },
-      icon('car'), 'Rows that need a car', icon('info', 'ico--sm')), holdsCount, holdsCsv);
+  const holdsTable = dataTable(ctx, {
+    title: 'Rows that need a car', icon: 'car', rows: [], csvName: 'import-rows-need-a-car', label: 'Imported rows that wait for a car',
+    note: 'Rows an import could not put on a car for sure: they came without a VIN and their odometer or time does not carry on from any car of the file, or an older import put them on a car whose odometer says they are not its own. They are kept, in no car, until you choose one. Nothing is deleted.',
+    sort: { key: 'first_ms', dir: 'asc' },
+    columns: [
+      { key: 'first_ms', label: 'Rows', sort: true, render: (x) => h('span', { class: 'cell-text' }, h('b', null, x.name ? `Named ${x.name}` : 'No name'), h('span', { class: 'sub' }, x.first_ms != null ? `${date(x.first_ms, tz)} to ${date(x.last_ms, tz)}` : DASH)),
+        csv: { label: `From (ISO 8601, ${tz})`, value: (x) => toIsoZoned(x.first_ms, tz) } },
+      { key: 'rows', label: 'What', num: true, sort: true, render: (x) => h('span', { class: 'cell-text' }, `${num(x.rows)} rows`, h('span', { class: 'sub' }, x.odometer_km ? `${format(x.odometer_km[0], 'odometer')} to ${format(x.odometer_km[1], 'odometer')}` : `${nOf(x.drives, 'drive', num)}, ${nOf(x.charges, 'charge', num)}`)),
+        csv: { label: 'Rows', value: (x) => x.rows } },
+      { key: 'go', label: 'Goes to', cls: 'im-wide', csv: { label: 'State', value: (x) => x.status }, render: (x) => {
+        const cur = S.holdPick.get(x.hold) || (x.status === 'ignored' ? 'ignore' : '');
+        const sel = h('select', { class: 'input select im-select', 'aria-label': `Where the rows${x.name ? ` named ${x.name}` : ''} go`, onchange: (e) => { S.holdPick.set(x.hold, e.target.value); } },
+          h('option', { value: '', selected: !cur, disabled: true }, x.status === 'ignored' ? 'Left aside: choose a car' : 'Choose a car'),
+          S.cars.map((c) => h('option', { value: c.id, selected: cur === c.id }, c.name)),
+          HOLD_ACTIONS.map(([v, l]) => h('option', { value: v, selected: cur === v }, v === 'new' && x.name ? `A new car named ${x.name}` : l)));
+        return h('span', { class: 'row im-goes' }, sel, h('button', { class: 'btn btn--sm', type: 'button', onclick: () => giveCar(x) }, 'Apply'));
+      } },
+    ],
+    empty: () => emptyState({ icon: 'check', title: 'Every imported row has a car', text: 'Rows an import could not put on a car for sure would be listed here to choose their car.' }),
+  });
   // each import whose rows moved or wait for a car, in one line
   const movedList = h('ul', { class: 'im-moved-list', 'aria-label': 'Rows each import moved' });
-  const holdsPanel = panel({ title: 'Imported rows and their cars', icon: 'car', cls: 'im-holds', id: 'needs-car' }, movedList, holdErr, holdsHead, groupList);
+  const holdsPanel = panel({ title: 'Imported rows and their cars', icon: 'car', cls: 'im-holds', id: 'needs-car' }, movedList, holdErr, holdsTable.el);
   function paintHolds() {
     const lines = S.jobs.map((j) => [j, moveSummary(j, carName, num)]).filter(([, w]) => w);
     replace(movedList, lines.map(([j, w]) => h('li', null, icon('info', 'ico--sm'), h('span', null, h('b', null, j.name), `: ${w}.`))));
     movedList.hidden = !lines.length;
-    const groups = holdGroups(S.holds);
-    const keys = new Set(groups.map((g) => g.key));
-    for (const k of [...groupOpen]) if (!keys.has(k)) groupOpen.delete(k);
-    replace(groupList, groups.length ? groups.map(groupEl)
-      : h('li', null, emptyState({ icon: 'check', title: 'Every imported row has a car', text: 'Rows an import could not put on a car for sure would be listed here to choose their car.' })));
-    const lots = groups.reduce((a, g) => a + g.lots.length, 0);
-    holdsCount.textContent = `${num(groups.length)} ${groups.length === 1 ? 'group' : 'groups'}, ${num(lots)} ${lots === 1 ? 'lot' : 'lots'}`;
-    holdsHead.hidden = !groups.length;
-    groupList.hidden = !groups.length && !!lines.length;
+    holdsTable.setRows(waiting(S.holds));
     holdsPanel.hidden = !S.holds.length && !lines.length;
   }
 
