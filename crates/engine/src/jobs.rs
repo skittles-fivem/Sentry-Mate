@@ -60,6 +60,9 @@ pub struct Job {
     pub total: u64,
     /// Of the logs worked on, those that could not be (their stored file could not be read, mostly).
     pub failed: u64,
+    /// Logs the job passed over, each said (the first few): a GPS layout change's logs that are not stored or do not
+    /// read, whose positions stay as they were decoded. Not failures.
+    pub passed_over: Vec<String>,
     pub from_ms: u64,
     pub to_ms: u64,
     pub started_ms: u64,
@@ -137,6 +140,9 @@ pub(crate) struct JobState {
     pub(crate) log_errors: Mutex<Vec<(String, String)>>,
     /// Every log that could not be worked on (their names): they count as worked on, never as made again.
     pub(crate) failed_logs: Mutex<Vec<String>>,
+    /// The logs passed over and why (the first [`MAX_LOG_ERRORS`]): kept apart from the failed ones, so they never
+    /// take a failure's place or reason.
+    pub(crate) passed_over: Mutex<Vec<(String, String)>>,
     /// A full rebuild's: its progress is noted as it goes ([`crate::full`]).
     pub(crate) full: bool,
     /// A full rebuild's: the engine whose rebuild it is. The decoding itself runs on a second engine over the
@@ -203,7 +209,7 @@ impl JobState {
     /// A log the job passes over, said in the job's status beside the failed ones (the first [`MAX_LOG_ERRORS`]) and
     /// counted as worked on, not as failed: nothing in it could be done, and nothing went wrong.
     pub(crate) fn log_passed_over(&self, name: &str, said: &str) {
-        let mut v = lock(&self.log_errors);
+        let mut v = lock(&self.passed_over);
         if v.len() < MAX_LOG_ERRORS {
             v.push((name.to_string(), said.to_string()));
         }
@@ -266,6 +272,7 @@ impl JobState {
             bytes_total: AtomicU64::new(0),
             last_step_ms: AtomicU64::new(now_ms()),
             log_errors: Mutex::new(Vec::new()),
+            passed_over: Mutex::new(Vec::new()),
             failed_logs: Mutex::new(Vec::new()),
             full: false,
             owner: None,
@@ -288,6 +295,7 @@ impl JobState {
             done: self.done.load(Ordering::SeqCst),
             total: self.total.load(Ordering::SeqCst),
             failed: lock(&self.failed_logs).len() as u64,
+            passed_over: lock(&self.passed_over).iter().map(|(log, why)| format!("The log {log} was {why}.")).collect(),
             from_ms,
             to_ms,
             started_ms,
@@ -572,7 +580,8 @@ impl Engine {
         // do what it was asked for, and says so
         let failed = st.failed();
         if let Some(first) = failed.first() {
-            let why = lock(&st.log_errors).first().map(|(_, w)| w.clone()).unwrap_or_default();
+            // (the reason of that very log: never another's)
+            let why = lock(&st.log_errors).iter().find(|(n, _)| n == first).map(|(_, w)| w.clone()).unwrap_or_default();
             let total = st.total.load(Ordering::SeqCst);
             let more = match failed.len() - 1 {
                 0 => String::new(),
@@ -936,9 +945,16 @@ mod tests {
         j.log_passed_over("a.log", LogGps::NotStored.said());
         j.log_passed_over("b.log", LogGps::Unreadable.said());
         assert!(j.failed().is_empty(), "passed over, not failed");
-        let said = lock(&j.log_errors).clone();
+        let said = lock(&j.passed_over).clone();
         assert!(said[0].1.contains("not stored") && said[1].1.contains("does not read"), "{said:?}");
         assert!(said.iter().all(|(_, s)| !s.contains("damaged or cut short")), "{said:?}");
         assert_eq!(j.counts().1, 2, "counted in the total");
+        // kept apart from the failures: a failed log after them is named with its own reason
+        j.log_failed("c.log", &crate::Error::Store("gone".into()));
+        assert_eq!(lock(&j.log_errors).len(), 1);
+        assert!(lock(&j.log_errors)[0].0 == "c.log" && lock(&j.log_errors)[0].1.contains("damaged or cut short"));
+        let v = j.view();
+        assert_eq!((v.failed, v.passed_over.len()), (1, 2), "{v:?}");
+        assert!(v.passed_over[0].starts_with("The log a.log was passed over: the log is not stored"), "{v:?}");
     }
 }
