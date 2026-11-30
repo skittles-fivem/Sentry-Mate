@@ -57,6 +57,11 @@ const REASON = {
   log_check_failed: 'The last log failed its check',
   tesla_unreachable: 'Tesla did not answer',
   rate_limited: 'Asked to slow down',
+  charging: 'A car is charging: read every few seconds',
+  checking: 'Just added: checking it',
+  no_api: 'Answers, but has no API (a Gen 2 Wall Connector)',
+  error: 'Could not be read',
+  not_running: 'Not running',
 };
 const reasonText = (c) => {
   if (c.status_reason) return REASON[c.status_reason] || cap(String(c.status_reason).replace(/_/g, ' '));
