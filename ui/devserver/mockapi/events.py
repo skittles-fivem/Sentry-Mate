@@ -1,5 +1,5 @@
 """Server-sent events (/api/v1/events): live `now` deltas, `rows`, `fleet`, `prefs`, `notice`, and the live figures
-`job`, `health`, `connections` and `storage` (as the real server's crates/web/src/live.rs).
+`job`, `health`, `connections`, `storage` and `feed` (as the real server's crates/web/src/live.rs).
 
 A ticker computes each featured car's "now" object every --sse-interval-ms and sends what changed
 to every stream whose account may see that car. A stream's first `now` event for a car carries
@@ -26,7 +26,7 @@ from .conventions import json_bytes
 from .live import now_object
 
 LIVE_TICK_S = 0.25
-JOB_GAP_S, HEALTH_GAP_S, CONNECTIONS_GAP_S, STORAGE_GAP_S = 0.5, 1.0, 1.0, 2.0
+JOB_GAP_S, HEALTH_GAP_S, CONNECTIONS_GAP_S, STORAGE_GAP_S, FEED_GAP_S = 0.5, 1.0, 1.0, 2.0, 1.0
 SHARE = 20
 # a compaction pass started from a page moves one notch on this often while a stream is open
 COMPACTION_NOTCH_S = 2.0
@@ -296,6 +296,13 @@ class EventHub:
         v, _ = self._get("/api/v1/integrations/overview")
         return [(("connections",), "connections", None, True, v, CONNECTIONS_GAP_S)]
 
+    def _feed(self):
+        from .conventions import Req
+        from .resources import feeds
+        req = Req(self.app, "GET", "/api/v1/events", {}, {}, b"", {}, {"account": _LIVE_ACCOUNT})
+        req.client_ip = None
+        return [(("feed",), "feed", None, True, feeds.seqs(req), FEED_GAP_S)]
+
     def _storage(self):
         v, _ = self._get("/api/v1/system/storage")
         v["compaction"] = self._compaction(False)
@@ -333,6 +340,7 @@ class EventHub:
         if admins:
             out += self._group_due("connections", CONNECTIONS_GAP_S, self._connections)
             out += self._group_due("storage", STORAGE_GAP_S, self._storage)
+            out += self._group_due("feed", FEED_GAP_S, self._feed)
         now = time.monotonic()
         for topic, name, car, admins_only, data, gap in out:
             if self.throttle.offer(topic, data, gap, now):

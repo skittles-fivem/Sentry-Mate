@@ -76,6 +76,9 @@ class Contract(ServerCase):
         # a finished GPS layout fit of c1 (for the paths that name one)
         cls.ids["fit"] = c.json("POST", "/api/v1/cars/c1/gps-layout/fit", {"days": 30}, expect=202)["id"]
         cls.server.app.clock.advance(10_000)
+        # a CAN log of c1, and a connection that keeps a ring of what came in
+        cls.ids["name"] = c.get("/api/v1/cars/c1/logs?limit=1")["items"][0]["name"]
+        cls.ids["connection"] = "tesla:ta1"
         cls.bodies = []
         # a Stream Deck link, for the routes its token opens
         cls.deck_token = c.json("POST", "/api/v1/integrations/stream-deck",
@@ -146,6 +149,9 @@ class Contract(ServerCase):
         "/api/v1/cars/{car}/battery-level": "?from_ms=%d" % (NOW - 10 * DAY),
         "/api/v1/cars/{car}/drives/{drive}/track": "?extensions=speed,soc",
     }
+    # files, not JSON: the content type each answers with
+    FILES = {"/api/v1/cars/{car}/logs/files/{name}": "application/x-xz",
+             "/api/v1/cars/{car}/logs/window": "text/plain; charset=utf-8"}
     GET_IDS = {"/api/v1/cars/{car}/overlaps": {"car": "c3"}, "/api/v1/cars/{car}/health": {"car": "c3"}}
 
     def test_every_get(self):
@@ -180,6 +186,15 @@ class Contract(ServerCase):
                 if st != 200 or hd.get("content-type") != "application/octet-stream" or not raw.startswith(b"PK") \
                         or "attachment" not in (hd.get("content-disposition") or ""):
                     problems.append(f"GET {path}: {st} {hd.get('content-type')}")
+                continue
+            if pattern == "/api/v1/cars/{car}/logs/window":
+                first = self.c.get("/api/v1/cars/c1/logs?limit=1")["items"][0]
+                path += f"?key={first['key']}&from_ms={first['start_ms']}&to_ms={first['start_ms'] + 60_000}"
+                st, hd, raw, data = self.call("GET", path)
+            if pattern in self.FILES:
+                if st != 200 or hd.get("content-type") != self.FILES[pattern] or not raw \
+                        or "attachment" not in (hd.get("content-disposition") or ""):
+                    problems.append(f"GET {path}: {st} {hd.get('content-type')} {raw[:120]!r}")
                 continue
             if pattern == "/api/v1/system/exports/{export}/file":
                 if st != 200 or hd.get("content-type") != "application/octet-stream" or not raw:
