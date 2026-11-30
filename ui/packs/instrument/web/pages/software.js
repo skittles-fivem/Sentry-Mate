@@ -32,7 +32,6 @@ import { icon } from '../core/icons.js';
 import { pageHead, panel, metric, figures, pill, tag } from '../core/page.js';
 import { dataTable } from '../core/table.js';
 import { emptyState } from '../core/states.js';
-import { openPeriodPicker } from '../core/period.js';
 import { openCarSwitcher } from '../core/carswitch.js';
 import { openDialog } from '../core/dialog.js';
 import { field, form } from '../core/form.js';
@@ -93,7 +92,7 @@ export async function mount(ctx) {
 
   const root = h('div', { class: 'sw-page', cover: 'shots.updates' });
 
-  /* ---------- head and filters */
+  /* ---------- head */
   const reloadBtn = h('button', {
     class: 'btn', type: 'button', cover: 'updates.control.refresh',
     title: 'Load the figures and both lists again now. They also reload by themselves when an update starts or ends.',
@@ -103,19 +102,15 @@ export async function mount(ctx) {
     eyebrow: car.name, title: 'Software', cls: 'sw-head',
     sub: [period.label, `times in ${tz.replace(/_/g, ' ')}`],
     purpose: 'Which version each car runs and when it changed. A version is shown only when someone said what it is; otherwise the page says the software changed and which modules changed.',
-    actions: [reloadBtn],
-  });
-  cover(head, 'updates.section.car_header');
-  const filters = h('section', { class: 'panel panel-pad sw-filters', 'aria-label': 'What the page covers' },
-    h('div', { class: 'filter-bar' },
-      h('button', { class: 'btn', type: 'button', cover: 'updates.filter.time_range', onclick: (e) => openPeriodPicker(e.currentTarget),
-        title: 'The period of the update list and its figures (the same picker as in the top bar). An update belongs to it when it started in it.' },
-      icon('calendar', 'ico--sm'), period.label, icon('chev-d', 'ico--sm')),
+    actions: [
       h('button', { class: 'btn', type: 'button', cover: 'updates.filter.car', onclick: openCarSwitcher, title: 'Show another car on this page' },
         icon('car', 'ico--sm'), h('span', { class: 'name-cut' }, car.name), icon('chev-d', 'ico--sm')),
       h('button', { class: 'btn btn--ghost', type: 'button', title: 'Every car with the version it runs, in one list (further down this page)',
-        onclick: () => fleetTable.el.scrollIntoView({ behavior: 'smooth', block: 'start' }) }, icon('fleet', 'ico--sm'), 'Versions of every car')),
-    h('p', { class: 'note' }, icon('live', 'ico--sm'), ' The lists reload by themselves when an update starts or ends; Reload is only for impatience. The version now does not depend on the period.'));
+        onclick: () => fleetTable.el.scrollIntoView({ behavior: 'smooth', block: 'start' }) }, icon('fleet', 'ico--sm'), 'Versions of every car'),
+      reloadBtn,
+    ],
+  });
+  cover(head, ['updates.section.car_header', 'updates.filter.time_range']); // the period is the top bar's picker
 
   /* ---------- summary */
   const nowSlot = h('div', { class: 'sw-now-body' });
@@ -126,7 +121,8 @@ export async function mount(ctx) {
       h('p', { class: 'note sw-notify', cover: 'projects.telegram-bot' }, icon('bolt', 'ico--sm'),
         ' Want a message when the software changes? Sentry Mate publishes a “software changed” event (MQTT and the events list) as soon as an update ends. ',
         h('a', { class: 'link', href: state.buildUrl('settings-integrations') }, 'Settings: Integrations'),
-        ' connects it to your chat or home automation. A pending update is not on the CAN bus, so there is no “update available” message.')));
+        ' connects it to your chat or home automation. A pending update is not on the CAN bus, so there is no “update available” message.'),
+      h('p', { class: 'note sw-reload-note' }, icon('live', 'ico--sm'), ' The lists reload by themselves when an update starts or ends; Reload is only for impatience. The version now does not depend on the period. An update belongs to the period when it started in it.')));
 
   function paintSummary(sm, rows) {
     sm = sm || {};
@@ -637,7 +633,7 @@ export async function mount(ctx) {
   }
 
   replace(ctx.view, root);
-  root.append(head, filters, summary, fpPanel, table.el, fwPanel, fhTable.el, fleetTable.el);
+  root.append(head, summary, fpPanel, table.el, fwPanel, fhTable.el, fleetTable.el);
 
   /* ---------- naming a module's fingerprint segment (admin; the typed versions of the updates, no password) */
   async function nameSegment(r) {
