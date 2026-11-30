@@ -218,6 +218,8 @@
 .vi-detail { margin: 0; font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); --LH: round(1.125rem, 2px); overflow-wrap: anywhere; }
 .vi-detail[hidden] { display: none; }
 .vi-dlg-how { color: var(--text-3); overflow-wrap: anywhere; }
+/* the Change dialogs: a gap after each note, so the notes and the first field's label do not run together */
+.vi-dlg-note, .vi-dlg-how { margin: 0 0 round(0.75rem, var(--e)); }
 .vi-foot { display: flex; flex-direction: column; gap: round(0.375rem, var(--e)); margin-top: round(1rem, var(--e)); padding-top: round(0.75rem, var(--e)); border-top: 1px solid var(--line); }
 .vi-meta { margin: 0; font-size: max(0.8125rem, var(--fs-floor)); --LH: round(calc(1.5 * 1em), 2px); overflow-wrap: anywhere; }
 @container page (max-width: 50rem) {

@@ -237,8 +237,8 @@ export function vehicleInfoPanel(ctx) {
     showOther(start === OTHER);
     const now = f?.value != null ? `Now ${words('wheel', f.value)}${size?.value != null ? `, ${formatNumber(size.value)} in` : ''}.` : 'Now unknown: no source says it.';
     await openDialog({ title: `${label} of ${car.name}`, body: [
-      h('p', { class: 'note' }, now, ' The wheel you pick beats every other source until you forget it, and the wheel size, the door placard’s tyre pressure and the EPA range follow it.'),
-      choices.length ? null : h('p', { class: 'note' }, 'No factory wheels are listed for this car’s model: type yours under Other.'),
+      h('p', { class: 'note vi-dlg-note' }, now, ' The wheel you pick beats every other source until you forget it, and the wheel size, the door placard’s tyre pressure and the EPA range follow it.'),
+      choices.length ? null : h('p', { class: 'note vi-dlg-note' }, 'No factory wheels are listed for this car’s model: type yours under Other.'),
       f?.value != null ? h('p', { class: 'note vi-dlg-how' }, howLines(f).join(' ')) : null, fl.el], actions: [] });
     return done;
   }
@@ -281,7 +281,7 @@ export function vehicleInfoPanel(ctx) {
       },
     });
     const now = f?.value != null ? `Now ${words(k, f.value)}.` : 'Now unknown: no source says it.';
-    await openDialog({ title: `${label} of ${car.name}`, body: [h('p', { class: 'note' }, now, ' A value you type beats every other source until you forget it.'),
+    await openDialog({ title: `${label} of ${car.name}`, body: [h('p', { class: 'note vi-dlg-note' }, now, ' A value you type beats every other source until you forget it.'),
       f?.value != null ? h('p', { class: 'note vi-dlg-how' }, howLines(f).join(' ')) : null, fl.el], actions: [] });
     return done;
   }
