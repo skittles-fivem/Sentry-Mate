@@ -213,6 +213,17 @@ it is short (5 s at most) or starts standing too, so fixes far apart lose no dis
 than a minute that added less than 0.05 kWh (a scheduled charge that starts and stops at plug-in, a failed
 handshake) is no charge. Proof: `api_only_drive_keeps_its_last_leg`.
 
+<a id="rules-6"></a>
+### rules-6: a charging car is not asleep, and a short quiet is no sleep
+
+While a car AC charges its vehicle and chassis buses can go quiet for a long time with the charger running. Quiet
+buses alone no longer make the car asleep: a stretch of a quiet gap where a second says it charges (the car, an API
+input, or power into the pack), from that second until one says it stopped or the cable is out (with none, until the
+buses are back), is online with no bus awake, and a charge goes on across it as one charge. The rest of a quiet gap is
+asleep only when it lasts five minutes (a bus pausing for a minute is no sleep); one that ends sooner is online. A
+sleep that goes on past five minutes is detected as before, from the last frame. Proof:
+`an_ac_charge_with_both_buses_quiet_for_ten_minutes_is_one_charge_and_never_asleep`.
+
 <a id="trust-2"></a>
 ### trust-2: a chain break fails only the log that breaks it
 
