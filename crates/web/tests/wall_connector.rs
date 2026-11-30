@@ -1039,3 +1039,60 @@ async fn a_sessions_car_is_picked_without_an_admin() {
     assert_eq!((back[0].1.clone(), back[0].2.clone()), (Value::Null, json!("unknown")), "its charge is gone now");
     w.svc.stop();
 }
+
+/// An admin limited to some cars is told nothing of the other cars at the Wall Connectors: not a connector that
+/// charges only other cars, not an unknown car's session (it may be any car's), and they change the car of none
+/// but their own cars' sessions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admin_of_some_cars_sees_and_changes_only_their_cars_sessions() {
+    let w = world().await;
+    let other = second_car(&w);
+    let home = add_home(&w);
+    let day = 1_780_000_000_000u64;
+    const H: u64 = 3_600_000;
+    let draft = |name: &str, host: &str, cars: Vec<CarId>| wallconnector::Draft {
+        name: name.into(),
+        host: host.into(),
+        cars,
+        place: Some(home.id),
+    };
+    let shared = w.svc.add(draft("Carport", "127.0.0.1", vec![])).unwrap();
+    let theirs = w.svc.add(draft("Hidden Garage", "127.0.0.2", vec![other])).unwrap();
+    // on the shared one: a session of the first car, one of the second, one no car is known for
+    w.svc.store().put_session(&wall_session(&shared.id, day, 1, 7.0)).unwrap();
+    w.db.upsert(w.car, &[home_charge(w.car, home.id, day, 1, 6.4)]).unwrap();
+    w.svc.store().put_session(&wall_session(&shared.id, day + 3 * H, 1, 7.0)).unwrap();
+    w.db.upsert(other, &[home_charge(other, home.id, day + 3 * H, 1, 6.4)]).unwrap();
+    w.svc.store().put_session(&wall_session(&shared.id, day + 6 * H, 1, 7.0)).unwrap();
+    w.svc.store().put_session(&wall_session(&theirs.id, day + 9 * H, 1, 9.0)).unwrap();
+    let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - H, day + 12 * H);
+    let mut admin = w.s.admin().await;
+    let all = admin.get(&q).await.json();
+    assert_eq!(all["totals"]["sessions"], 4, "{all}");
+    let mut some = w.s.admin_of(&mut admin, &[w.car]).await;
+    let r = some.get(&q).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let rep = r.json();
+    let t = rep.to_string();
+    assert!(!t.contains("Hidden Garage") && !t.contains(&theirs.id) && !t.contains(&format!("\"c{other}\"")), "{t}");
+    assert_eq!(rep["totals"]["sessions"], 1, "only their car's session: {rep}");
+    assert_eq!(rep["unknown"], Value::Null, "{rep}");
+    assert_eq!(rep["items"][0]["car"], json!(format!("c{}", w.car)));
+    assert_eq!(
+        some.get(&format!("{q}&connector={}", theirs.id)).await.code().as_deref(),
+        Some("no_such_wall_connector")
+    );
+    // the car of a session: only their own car's
+    let path = |c: &str, s: u64| format!("{T}/{c}/sessions/{s}/car");
+    let mine = format!("c{}", w.car);
+    for (c, s) in [(&shared.id, day + 3 * H), (&shared.id, day + 6 * H)] {
+        let r = some.put(&path(c, s), json!({ "car": mine })).await;
+        assert_eq!((r.status, r.code().as_deref()), (404, Some("no_such_session")), "{s}: {}", r.text());
+    }
+    let r = some.put(&path(&theirs.id, day + 9 * H), json!({ "car": mine })).await;
+    assert_eq!((r.status, r.code().as_deref()), (404, Some("no_such_wall_connector")));
+    let r = some.put(&path(&shared.id, day), json!({ "car": mine })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(admin.get(&q).await.json()["totals"]["sessions"], 4);
+    w.svc.stop();
+}

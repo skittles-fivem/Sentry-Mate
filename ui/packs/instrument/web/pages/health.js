@@ -921,8 +921,9 @@ async function mountSystem(ctx) {
             kvRow('Import mapping', h('span', { class: 'mono' }, v.import_mapping ?? DASH), 'upload'),
             kvRow('Last housekeeping', sh.housekeeping_last_ms != null ? agoEl(sh.housekeeping_last_ms, tz) : 'not yet', 'reset', { title: 'Checks, compaction and the daily storage figure.' }),
           ]),
-          h('h3', { class: 'hl-sub' }, 'Tesla API'),
-          kv([
+          // (null for an account that does not see every car: the block counts every car the input reads)
+          sh.tesla === null ? null : h('h3', { class: 'hl-sub' }, 'Tesla API'),
+          sh.tesla === null ? null : kv([
             kvRow('Accounts', sh.tesla?.accounts ? h('a', { class: 'link', href: `${state.buildUrl('settings-integrations')}#tesla` }, `${formatNumber(sh.tesla.accounts)} reading ${formatNumber(sh.tesla.cars ?? 0)} ${sh.tesla.cars === 1 ? 'car' : 'cars'}`)
               : h('span', { class: 'faint' }, 'None: no connection to Tesla is made'), 'car'),
             kvRow('Requests today', formatNumber(sh.tesla?.requests_today ?? 0), 'pulse', { title: 'Since midnight UTC, for information: there is no cap on this side.' }),
