@@ -85,6 +85,8 @@
   - **Local TeslaMate**: to the owner's own TeslaMate MQTT broker (`teslamate_mqtt`) and, when turned on, its
     database (`teslamate_db`), at the host and port an admin typed, once an admin adds them. See
     [The local TeslaMate input](#the-local-teslamate-input).
+  - **Wall Connector**: to each Tesla Wall Connector an admin adds (`wall_connector`), at the address typed, which must
+    be on the local network; plain HTTP, four `GET`s only. See [The Wall Connector input](#the-wall-connector-input).
   - **A move**: a new server, during a move you started, connects to the old server's upload port, and nowhere else.
 
   With none of these turned on, Sentry Mate makes no outgoing connection at all.
@@ -347,6 +349,40 @@ and optionally its PostgreSQL database to catch up on what MQTT missed.
   into no car here until an admin says which car it is.
 - Data from TeslaMate is not signed like SMO's logs. Every value says where it came from (`teslamate_local`, "Data
   from local TeslaMate"); SMO's, the Tesla API's and TeslaFi's data win over it where they cover the same time.
+
+## The Wall Connector input
+
+For owners with a Tesla Wall Connector (Gen 3), the server can read the charger's own measurements on the home
+network.
+
+- **Off until an admin adds one.** Before that the server starts nothing for it and makes no connection. Removing a
+  connector stops reading it at once and deletes its settings and its session log.
+- **Only the four reads.** `GET /api/1/vitals`, `/api/1/lifetime`, `/api/1/version` and `/api/1/wifi_status`, and
+  nothing else: there is no code that could send a `POST` or anything that changes the connector. No redirect is
+  followed, each read has a connect and a request timeout, and at most 64 KB of an answer is read.
+- **Plain HTTP, and why that is acceptable.** The connector serves its API on port 80 without TLS and without a
+  sign-in, so the server reads it over plain HTTP. No password, token or cookie exists or is sent: a request carries
+  the fixed path and a fixed User-Agent only. What comes back is what the connector shows any device on that network.
+- **Only the owner's own network.** The address the admin typed (an IP address or a host name) is looked up, and every
+  address it gives must be private, shared, link-local, loopback or IPv6 unique-local; anything on the internet is
+  refused (`not_local`) before any connection, so this setting cannot make the server fetch from the internet. The
+  connection goes to the address that was checked. Each connector is a `wall_connector` row in `/network`.
+- **Admins only.** Every page and call about it is for admins (reads included), and every change writes an audit
+  entry. Adding, changing, pausing or removing a connector asks for the admin's password again (and the two-step code
+  when it is on); the test (one read of `/api/1/version` before saving) takes the admin's session alone and is
+  audited too.
+- **The serial number is identity.** It is shown to admins only, never kept in the ring of recent reads, written to
+  the audit log or put in a plain export. The settings and session logs are sealed in the vault
+  (`wall-connector/` in the data folder), as the sessions say when someone was home.
+- Data from the Wall Connector is labelled as its own ("Data from the Wall Connector") and is never mixed into a car's
+  history: it is shown beside a charge (its energy from the wall, the charging efficiency) and on the car's "Charging
+  now" card.
+- **One car's charge is never shown to another car's account.** A session goes to a car only by that car's own AC
+  charge at the connector's place, or an admin's word; a DC charge never gets one, and a connector without a place
+  matches no charge and feeds no car's "Charging now". The live block is shown only while the car itself says it is
+  plugged in or charging there, and not at all when another car charges there too and the session is not shown to be
+  this car's. Reports → Wall Connector shows an account that is not an admin only the connectors that charge one of
+  its cars (or name none), their place only where it may see that place, and other cars' sessions only as one total.
 
 ## The release check
 

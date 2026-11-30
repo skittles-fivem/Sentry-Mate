@@ -164,6 +164,8 @@ class Store:
         tesla.seed(self, now)  # the Tesla API input: one account, its cars
         from .resources import teslafi
         teslafi.seed(self, now)  # the TeslaFi input: one account, its car
+        from .resources import wall_connector
+        wall_connector.seed(self, now)  # the Wall Connector input: two Gen 3 connectors and a Gen 2
         from .resources import invoices
         invoices.seed(self, now)  # Supercharger invoices: Tesla's on, TeslaFi's off
         from .resources import teslamate

@@ -32,6 +32,8 @@ pub mod teslamate_local;
 pub mod timeline;
 pub mod tokens;
 pub mod travel;
+pub mod wall_connector;
+pub mod wall_connector_report;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -60,6 +62,8 @@ pub fn routes() -> Router<AppState> {
         .merge(teslafi::routes())
         .merge(invoices::routes())
         .merge(teslamate_local::routes())
+        .merge(wall_connector::routes())
+        .merge(wall_connector_report::routes())
         .merge(release::routes())
         .merge(overview::routes())
 }

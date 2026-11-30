@@ -1,0 +1,343 @@
+//! The Wall Connectors on disk, sealed with the vault in `<data>/wall-connector/`:
+//!
+//! - `connectors.json`: every connector an admin added ([`Connector`]): its name, address, cars and place, and what
+//!   it said it is (firmware, part and serial number).
+//! - `sessions/<id>.json`: each connector's session log ([`Session`]), the newest [`MAX_SESSIONS`] kept. The open
+//!   session is written too (every few minutes and when it ends), so a restart goes on with it.
+//!
+//! No secret is in either (the connector has no password); they are sealed because the serial number is the
+//! connector's identity and the sessions say when someone was home.
+
+use crate::session::Session;
+use model::{CarId, PlaceId};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use vault::Vault;
+
+/// Sessions kept per connector at most (years of daily charging).
+pub const MAX_SESSIONS: usize = 4000;
+
+/// The newest sessions that keep their curve; older ones keep their totals only (the log stays small).
+pub const CURVES_KEPT: usize = 60;
+
+/// Connectors at most.
+pub const MAX_CONNECTORS: usize = 16;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("no such Wall Connector")]
+    NotFound,
+    #[error("the Wall Connector was changed meanwhile; read it again")]
+    Stale,
+    #[error("there are {MAX_CONNECTORS} Wall Connectors already")]
+    TooMany,
+    #[error("the file could not be read or written: {0}")]
+    Vault(#[from] vault::Error),
+    #[error("the file could not be read or written: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("the file is damaged")]
+    Damaged,
+}
+
+/// A Wall Connector as an admin set it up, and what it said it is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Connector {
+    /// `wc1`, `wc2`, ...
+    pub id: String,
+    /// The admin's own name for it.
+    pub name: String,
+    /// Its IP address or host name on the owner's network.
+    pub host: String,
+    /// The cars it charges (empty: whichever car charges at its place).
+    #[serde(default)]
+    pub cars: Vec<CarId>,
+    /// The place it is at.
+    #[serde(default)]
+    pub place: Option<PlaceId>,
+    #[serde(default)]
+    pub paused: bool,
+    pub added_ms: u64,
+    /// Bumped by every change an admin makes.
+    pub version: u64,
+    /// What it said it is (`/api/1/version`). The serial number is its identity: for admins only, never in a plain
+    /// export ([`Connector::for_export`]).
+    #[serde(default)]
+    pub identity: Identity,
+    /// The lifetime count of thermal foldbacks when it was first read: a foldback after it is a notice.
+    #[serde(default)]
+    pub foldbacks_seen: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Identity {
+    pub firmware_version: Option<String>,
+    pub part_number: Option<String>,
+    pub serial_number: Option<String>,
+}
+
+impl Connector {
+    /// The connector without its serial number: what a plain export may carry.
+    pub fn for_export(&self) -> Connector {
+        let mut c = self.clone();
+        c.identity.serial_number = None;
+        c
+    }
+
+    /// Whether it charges `car` (every car when no car is named).
+    pub fn charges(&self, car: CarId) -> bool {
+        self.cars.is_empty() || self.cars.contains(&car)
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ConnectorsFile {
+    #[serde(default)]
+    next: u32,
+    #[serde(default)]
+    items: Vec<Connector>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SessionsFile {
+    #[serde(default)]
+    sessions: Vec<Session>,
+}
+
+const DIR: &str = "wall-connector";
+
+fn id_ok(id: &str) -> bool {
+    id.strip_prefix("wc").is_some_and(|n| !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The files of one server.
+#[derive(Clone)]
+pub struct Store {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    dir: PathBuf,
+    vault: Arc<Vault>,
+    /// One writer at a time.
+    lock: Mutex<()>,
+    /// Each connector's sessions without their curves, read once (every charge's detail looks them up).
+    summaries: Mutex<HashMap<String, Arc<Vec<Session>>>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Store {
+    pub fn new(data: &Path, vault: Arc<Vault>) -> Store {
+        Store {
+            inner: Arc::new(Inner {
+                dir: data.join(DIR),
+                vault,
+                lock: Mutex::new(()),
+                summaries: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    fn connectors_path(&self) -> (PathBuf, String) {
+        (self.inner.dir.join("connectors.json"), format!("{DIR}/connectors.json"))
+    }
+
+    fn sessions_path(&self, id: &str) -> (PathBuf, String) {
+        (self.inner.dir.join("sessions").join(format!("{id}.json")), format!("{DIR}/sessions/{id}.json"))
+    }
+
+    /// Whether any connector was ever added (no file: nothing starts).
+    pub fn exists(&self) -> bool {
+        self.connectors_path().0.exists()
+    }
+
+    fn read<T: for<'de> Deserialize<'de> + Default>(&self, path: &Path, label: &str) -> Result<T, StoreError> {
+        match self.inner.vault.read_file(path, label)? {
+            None => Ok(T::default()),
+            Some(b) => serde_json::from_slice(&b).map_err(|_| StoreError::Damaged),
+        }
+    }
+
+    fn write<T: Serialize>(&self, path: &Path, label: &str, v: &T) -> Result<(), StoreError> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let bytes = serde_json::to_vec(v).map_err(|_| StoreError::Damaged)?;
+        self.inner.vault.write_file(path, label, &bytes)?;
+        Ok(())
+    }
+
+    fn file(&self) -> Result<ConnectorsFile, StoreError> {
+        let (p, l) = self.connectors_path();
+        self.read(&p, &l)
+    }
+
+    fn save(&self, f: &ConnectorsFile) -> Result<(), StoreError> {
+        let (p, l) = self.connectors_path();
+        self.write(&p, &l, f)
+    }
+
+    /// Every connector, oldest first.
+    pub fn list(&self) -> Result<Vec<Connector>, StoreError> {
+        Ok(self.file()?.items)
+    }
+
+    pub fn get(&self, id: &str) -> Result<Connector, StoreError> {
+        self.list()?.into_iter().find(|c| c.id == id).ok_or(StoreError::NotFound)
+    }
+
+    /// Adds `c` under a new id (the id, version and added time given are replaced).
+    pub fn add(&self, mut c: Connector, now_ms: u64) -> Result<Connector, StoreError> {
+        let _g = lock(&self.inner.lock);
+        let mut f = self.file()?;
+        if f.items.len() >= MAX_CONNECTORS {
+            return Err(StoreError::TooMany);
+        }
+        let n = f.next.max(f.items.iter().filter_map(|c| c.id[2..].parse::<u32>().ok()).max().unwrap_or(0)) + 1;
+        f.next = n;
+        c.id = format!("wc{n}");
+        c.version = 1;
+        c.added_ms = now_ms;
+        f.items.push(c.clone());
+        self.save(&f)?;
+        Ok(c)
+    }
+
+    /// Changes connector `id` with `change` if its version is `version` (an admin's change: the version goes up).
+    pub fn change(
+        &self,
+        id: &str,
+        version: u64,
+        change: impl FnOnce(&mut Connector),
+    ) -> Result<(Connector, Connector), StoreError> {
+        let _g = lock(&self.inner.lock);
+        let mut f = self.file()?;
+        let c = f.items.iter_mut().find(|c| c.id == id).ok_or(StoreError::NotFound)?;
+        if c.version != version {
+            return Err(StoreError::Stale);
+        }
+        let before = c.clone();
+        change(c);
+        c.version += 1;
+        let after = c.clone();
+        self.save(&f)?;
+        Ok((before, after))
+    }
+
+    /// Writes what the connector said it is (not an admin's change: the version stays).
+    pub fn note(&self, id: &str, note: impl FnOnce(&mut Connector)) -> Result<(), StoreError> {
+        let _g = lock(&self.inner.lock);
+        let mut f = self.file()?;
+        let Some(c) = f.items.iter_mut().find(|c| c.id == id) else { return Err(StoreError::NotFound) };
+        let before = c.clone();
+        note(c);
+        if *c != before { self.save(&f) } else { Ok(()) }
+    }
+
+    /// Removes connector `id` (at `version`) and its session log.
+    pub fn remove(&self, id: &str, version: u64) -> Result<Connector, StoreError> {
+        let _g = lock(&self.inner.lock);
+        let mut f = self.file()?;
+        let i = f.items.iter().position(|c| c.id == id).ok_or(StoreError::NotFound)?;
+        if f.items[i].version != version {
+            return Err(StoreError::Stale);
+        }
+        let c = f.items.remove(i);
+        self.save(&f)?;
+        if id_ok(id) {
+            let _ = std::fs::remove_file(self.sessions_path(id).0);
+        }
+        lock(&self.inner.summaries).remove(id);
+        Ok(c)
+    }
+
+    /// Connector `id`'s sessions, oldest first.
+    pub fn sessions(&self, id: &str) -> Result<Vec<Session>, StoreError> {
+        if !id_ok(id) {
+            return Err(StoreError::NotFound);
+        }
+        let (p, l) = self.sessions_path(id);
+        Ok(self.read::<SessionsFile>(&p, &l)?.sessions)
+    }
+
+    /// Says which car session `session` of connector `id` charged (`None`: not said; worked out again). The car
+    /// before.
+    pub fn assign(&self, id: &str, session: u64, car: Option<CarId>) -> Result<Option<CarId>, StoreError> {
+        if !id_ok(id) {
+            return Err(StoreError::NotFound);
+        }
+        // read, changed and written under the lock, so a poller's write in between (an end, its totals, its
+        // curve) is never rolled back: only the car and `assigned` change
+        let _g = lock(&self.inner.lock);
+        if !self.file()?.items.iter().any(|c| c.id == id) {
+            return Err(StoreError::NotFound);
+        }
+        let (p, l) = self.sessions_path(id);
+        let mut f: SessionsFile = self.read(&p, &l)?;
+        let x = f.sessions.iter_mut().find(|x| x.id == session).ok_or(StoreError::NotFound)?;
+        let before = if x.assigned { x.car } else { None };
+        x.car = car;
+        x.assigned = car.is_some();
+        self.write(&p, &l, &f)?;
+        lock(&self.inner.summaries).insert(id.to_string(), Arc::new(f.sessions.iter().map(Session::summary).collect()));
+        Ok(before)
+    }
+
+    /// Connector `id`'s sessions without their curves, oldest first (kept in memory once read).
+    pub fn summaries(&self, id: &str) -> Result<Arc<Vec<Session>>, StoreError> {
+        if let Some(s) = lock(&self.inner.summaries).get(id) {
+            return Ok(s.clone());
+        }
+        let all: Arc<Vec<Session>> = Arc::new(self.sessions(id)?.iter().map(Session::summary).collect());
+        lock(&self.inner.summaries).insert(id.to_string(), all.clone());
+        Ok(all)
+    }
+
+    /// Writes `s` into its connector's log (in place of a session with the same id), the newest kept, the curves
+    /// of the newest [`CURVES_KEPT`] only. Nothing for a connector that was removed meanwhile.
+    pub fn put_session(&self, s: &Session) -> Result<(), StoreError> {
+        if !id_ok(&s.connector) {
+            return Err(StoreError::NotFound);
+        }
+        let _g = lock(&self.inner.lock);
+        if !self.file()?.items.iter().any(|c| c.id == s.connector) {
+            return Err(StoreError::NotFound);
+        }
+        let (p, l) = self.sessions_path(&s.connector);
+        let mut f: SessionsFile = self.read(&p, &l)?;
+        match f.sessions.iter_mut().find(|x| x.id == s.id) {
+            Some(x) => {
+                // an admin's word on the car stays (the poller's copy of an open session does not carry it)
+                let (car, assigned) = if s.assigned { (s.car, true) } else { (x.car, x.assigned) };
+                *x = s.clone();
+                x.car = car;
+                x.assigned = assigned;
+            }
+            None => {
+                f.sessions.push(s.clone());
+                f.sessions.sort_by_key(|x| x.start_ms);
+            }
+        }
+        // a session left open by a stop that never came back (another one started after it) is closed at its last
+        // reading
+        let newest = f.sessions.last().map(|x| x.id);
+        for x in f.sessions.iter_mut().filter(|x| x.is_open() && Some(x.id) != newest) {
+            let at = x.last_ms;
+            x.end(at);
+        }
+        let extra = f.sessions.len().saturating_sub(MAX_SESSIONS);
+        f.sessions.drain(..extra);
+        let old = f.sessions.len().saturating_sub(CURVES_KEPT);
+        for x in &mut f.sessions[..old] {
+            x.points = Vec::new();
+        }
+        self.write(&p, &l, &f)?;
+        let summaries = Arc::new(f.sessions.iter().map(Session::summary).collect());
+        lock(&self.inner.summaries).insert(s.connector.clone(), summaries);
+        Ok(())
+    }
+}
