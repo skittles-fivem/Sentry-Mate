@@ -185,6 +185,24 @@ class StreamDeckWallConnector(ServerCase):
         st, _, raw = anon.request("GET", f"{WC}/wc2", headers={"Authorization": f"Bearer {only}"})
         self.assertEqual((st, raw), (404, nothing))
 
+    def test_4_an_open_session_said_to_be_another_cars_takes_the_connector_off_the_link(self):
+        rep = self.c.get("/api/v1/wall-connector-report")
+        going = [x for x in rep["items"] if x["in_progress"] and x["connector"] in ("wc1", "wc2")]
+        if not going:
+            self.skipTest("no session goes on at the mock's connectors now")
+        x = going[0]
+        car = {"wc1": "c2", "wc2": "c1"}[x["connector"]]
+        other = "c1" if car == "c2" else "c2"
+        tok = self.make([car])
+        self.assertEqual(self.ids(tok), [x["connector"]])
+        path = f"/api/v1/integrations/wall-connectors/{x['connector']}/sessions/{x['session']}/car"
+        self.c.json("PUT", path, {"car": other})
+        self.assertEqual(self.ids(tok), [], "said to be a car off the link")
+        self.read(f"{WC}/{x['connector']}", tok, expect=404)
+        self.c.json("PUT", path, {"car": car})
+        self.assertEqual(self.ids(tok), [x["connector"]], "said to be the link's car")
+        self.c.json("PUT", path, {"car": None})
+
     def test_3_wrong_tokens_and_a_session_read_none_of_it(self):
         self.make(["c1"])
         anon = Client(self.server.port)
