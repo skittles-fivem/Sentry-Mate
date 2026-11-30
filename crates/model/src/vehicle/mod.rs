@@ -1187,7 +1187,7 @@ pub fn vehicle_info(inp: &VehicleInputs) -> VehicleInfo {
             detected: true,
         });
     }
-    wheel_choices.sort_by(|a, b| (a.wheel_in, !a.detected).cmp(&(b.wheel_in, !b.detected)));
+    wheel_choices.sort_by_key(|c| (c.wheel_in, !c.detected));
     let owner_wheel = owner_text("wheel");
     // (its whole name: a wheel typed under another name, "Other" in the picker, keeps the size typed beside it)
     let picked_in = owner_wheel
