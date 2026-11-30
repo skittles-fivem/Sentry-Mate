@@ -4,7 +4,9 @@
 //     while warmed) is it marked high;
 //   - the cold-battery snowflake: on below 10 °C, off above 15 °C (no flicker between); a spell keeps its variant
 //     on every refresh; spells starting in buckets of the other parity get the other variant; about 1 % get C;
-//   - in Chromium on the dev API server: the card with a warmed pack, a too-hot one and the three snowflakes.
+//   - in Chromium on the dev API server: the card with a warmed pack, a heated cold one, a too-hot one and the three
+//     snowflakes; a failing history read is not tried again in the same 15 minutes; a colder live reading shows the
+//     snowflake at once, from the history already read.
 // SHOTS=<folder> also saves screenshots of the card there.
 // Run: node --test ui/tools/battery_temp.test.js. The page part is skipped when Playwright is not installed.
 'use strict';
@@ -33,6 +35,14 @@ test('the battery bar widens while the pack is warmed, and stretches to fit', as
   assert.ok(!batteryHigh(58, pre), 'a warmed pack at 58 °C (137 °F) is normal');
   assert.ok(batteryHigh(61, pre));
   assert.equal(batteryRange({ dc: true }).reason, 'fast charging');
+  // the flag is also on while a cold pack is heated (or the cabin preconditioned): Supercharger warming only once
+  // the pack is above 40 °C
+  const heating = batteryRange({ preconditioning: true, batteryC: 5 });
+  assert.deepEqual([heating.max, heating.band, heating.reason], [40, [15, 35], null]);
+  assert.equal(batteryRange({ preconditioning: true, batteryC: 40 }).reason, null);
+  assert.equal(batteryRange({ preconditioning: true }).reason, null, 'no reading: not taken as warmed');
+  const warmed = batteryRange({ preconditioning: true, batteryC: 50 });
+  assert.deepEqual([warmed.max, warmed.band, warmed.reason], [65, [45, 60], 'preconditioning for Supercharging']);
   // never clipped: 68 °C stretches the bar to 70, 45 °C without warming stretches it to 45
   assert.equal(batteryRange({ dc: true, batteryC: 68 }).max, 70);
   assert.equal(batteryRange({ batteryC: 45 }).max, 45);
@@ -101,13 +111,21 @@ function devServer() {
 
 // the Overview of c1 with its Now's battery temperature, preconditioning and charge kind set, and (for the cold
 // cases) the battery's lowest temperatures: 20 °C until `coldFrom` (a bucket start), 5 °C from then on
-async function overview(browser, server, { batteryC, pre = false, dc = false, coldFrom = null, phone = false }) {
+// `live`: { values: [°C], gate: a promise } sends those battery readings as live updates once the gate opens (else no
+// live updates at all); `seriesFails`: the history read answers 500. `seriesReads` counts the history reads.
+async function overview(browser, server, { batteryC, pre = false, dc = false, coldFrom = null, phone = false, live = null, seriesFails = false }) {
   const context = await browser.newContext(phone ? { ...playwright.devices['iPhone 13'] } : { viewport: { width: 1440, height: 900 }, deviceScaleFactor: SHOTS ? 2 : 1 });
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
-  // no live updates: they would bring the made-up car's own battery reading back
-  await page.route('**/api/v1/events*', (route) => route.abort());
+  // no live updates but the test's: the dev server's would bring the made-up car's own battery reading back
+  await page.route('**/api/v1/events*', async (route) => {
+    if (!live) return route.abort();
+    await live.gate;
+    const body = live.values.map((v) => `event: now\ndata: ${JSON.stringify({ car: 'c1', now: { battery_c: { value: v, at_ms: Date.now() } } })}\n\n`).join('');
+    await route.fulfill({ status: 200, headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' }, body });
+  });
+  const reads = { series: 0 };
   await page.route('**/api/v1/cars/c1/now*', async (route) => {
     const r = await route.fetch();
     const n = await r.json();
@@ -120,6 +138,8 @@ async function overview(browser, server, { batteryC, pre = false, dc = false, co
   await page.route('**/api/v1/cars/c1/series?*', async (route) => {
     const u = new URL(route.request().url());
     if (u.searchParams.get('fields') !== 'battery_c') return route.continue();
+    reads.series++;
+    if (seriesFails) return route.fulfill({ status: 500, json: { error: { code: 'server', message: 'made up' } } });
     const to = Number(u.searchParams.get('to_ms')), from = Number(u.searchParams.get('from_ms'));
     const tMs = [];
     for (let x = Math.floor(from / Q) * Q; x < to; x += Q) tMs.push(x);
@@ -130,7 +150,7 @@ async function overview(browser, server, { batteryC, pre = false, dc = false, co
   await page.waitForFunction(() => document.documentElement.dataset.ready === 'car', null, { timeout: 30000 });
   const card = page.locator('.panel', { has: page.locator('.temp-rows') });
   await card.waitFor();
-  return { page, context, errors, card };
+  return { page, context, errors, card, reads };
 }
 
 const battery = (card) => card.locator('.temp-row', { has: card.page().locator('.temp-label', { hasText: /^Battery$/ }) });
@@ -152,8 +172,15 @@ test('the Temperatures card: a warmed pack, a too-hot one and the three snowflak
       const band = await battery(o.card).locator('.temp-band').evaluate((e) => [e.style.getPropertyValue('--x'), e.style.getPropertyValue('--w')]);
       assert.deepEqual(band, [`${(45 / 65 * 100).toFixed(1)}%`, `${(15 / 65 * 100).toFixed(1)}%`]);
       assert.equal(await battery(o.card).locator('.temp-snow').count(), 0, 'warm: no snowflake');
+      assert.equal(o.reads.series, 0, 'warm: no history read');
       if (SHOTS) await o.card.screenshot({ path: path.join(SHOTS, `temps-preconditioning-${size}.png`), animations: 'disabled' });
       assert.deepEqual(o.errors, []);
+      await o.context.close();
+
+      // a cold pack heated (the same flag): the everyday range, no Supercharging note
+      o = await overview(browser, server, { batteryC: 5, pre: true, coldFrom: 0, phone });
+      assert.match(await o.card.locator('.temp-axis').textContent(), /(40|104)\D*$/);
+      assert.equal(await o.card.locator('.temp-note').count(), 0);
       await o.context.close();
 
       // DC charging at 68 °C: the bar stretches to 70 °C (never clipped) and the reading is marked high
@@ -188,6 +215,26 @@ test('the Temperatures card: a warmed pack, a too-hot one and the three snowflak
         await o.context.close();
       }
     }
+    // a failing history read: tried once in its 15 minutes, though live readings keep coming
+    let open;
+    let o = await overview(browser, server, { batteryC: 5, seriesFails: true, live: { values: [5, 4.5, 4], gate: new Promise((r) => { open = r; }) } });
+    await battery(o.card).locator('.temp-snow').waitFor({ timeout: 15000 });
+    open();
+    await o.page.waitForTimeout(7000);
+    assert.equal(o.reads.series, 1, 'one read per bucket');
+    assert.deepEqual(o.errors, []);
+    await o.context.close();
+    // 11 °C (not cold), then 9 °C in the same bucket: the snowflake at once, from the history already read
+    o = await overview(browser, server, { batteryC: 11, coldFrom: null, live: { values: [9], gate: new Promise((r) => { open = r; }) } });
+    await o.page.waitForFunction(() => document.querySelector('.temp-rows'), null, { timeout: 15000 });
+    await o.page.waitForTimeout(1500);
+    assert.equal(await battery(o.card).locator('.temp-snow').count(), 0, '11 °C is not cold');
+    const before = o.reads.series;
+    assert.equal(before, 1);
+    open();
+    await battery(o.card).locator('.temp-snow').waitFor({ timeout: 5000 });
+    assert.equal(o.reads.series, before, 'no new read in the same bucket');
+    await o.context.close();
   } finally {
     await browser.close();
     await server.stop();

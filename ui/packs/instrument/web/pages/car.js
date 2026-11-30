@@ -450,13 +450,22 @@ export async function mount(ctx) {
     }
   }
 
-  /* ---------- the cold battery: the spell now, read from the battery's lowest temperatures (battery-temp.js) */
-  let cold = { cold: false, startMs: null, estimated: true }, coldFor = null, coldLearning = false;
+  /* ---------- the cold battery: the spell now, from the battery's lowest temperatures (battery-temp.js). The
+     history is read once per 15-minute bucket (also when the read fails: no retry until the next bucket) and kept;
+     each repaint works the spell out again from it and the reading now, so a new reading counts at once */
+  let coldHist = null, coldFor = null, coldLearning = false;
+  const coldNow = () => {
+    const rr = val(now.flags?.reduced_range);
+    if (!coldHist && rr !== true) return { cold: false, startMs: null, estimated: true };   // (history not read yet)
+    return coldSpell({ ...(coldHist || {}), nowC: val(now.battery_c), nowMs: Date.now(), reducedRange: rr });
+  };
   async function learnCold() {
     const c = val(now.battery_c), rr = val(now.flags?.reduced_range);
-    // warm and not said to be reduced: no spell, nothing to read
+    // warm and not said to be reduced: no spell, nothing to read (the next cold reading reads the history again)
     if (!(typeof c === 'number' && c <= COLD.off_c) && rr !== true) {
-      if (cold.cold) { cold = { cold: false, startMs: null, estimated: true }; coldFor = null; paintLive(); }
+      const had = coldHist != null;
+      coldHist = null; coldFor = null;
+      if (had) paintLive();
       return;
     }
     const bucket = Math.floor(Date.now() / COLD_BUCKET_MS);
@@ -466,15 +475,13 @@ export async function mount(ctx) {
       const to = (bucket + 1) * COLD_BUCKET_MS;
       const r = await ctx.api.get(`cars/${encodeURIComponent(cid)}/series`, { fields: 'battery_c', agg: 'min', from_ms: to - COLD_LOOKBACK_MS, to_ms: to, max_points: 1000 });
       if (!ctx.alive()) return;
-      const mins = r.values?.['battery_c.min'] || r.values?.battery_c || [];
-      coldFor = bucket;
-      const next = coldSpell({ tMs: r.t_ms || [], mins, nowC: val(now.battery_c), nowMs: Date.now(), reducedRange: val(now.flags?.reduced_range) });
-      if (next.cold !== cold.cold || next.startMs !== cold.startMs || next.estimated !== cold.estimated) { cold = next; paintLive(); }
+      coldHist = { tMs: r.t_ms || [], mins: r.values?.['battery_c.min'] || r.values?.battery_c || [] };
     } catch {
-      // no history: the reading now alone
-      cold = coldSpell({ nowC: val(now.battery_c), nowMs: Date.now(), reducedRange: val(now.flags?.reduced_range) });
-      paintLive();
-    } finally { coldLearning = false; }
+      if (!ctx.alive()) return;
+      // no history: the reading now stands for this bucket, so the spell keeps the start it is given here
+      coldHist = { tMs: [bucket * COLD_BUCKET_MS], mins: [typeof c === 'number' ? c : null] };
+    } finally { coldLearning = false; coldFor = bucket; }
+    paintLive();
   }
 
   /* ---------- the live panels */
@@ -484,6 +491,7 @@ export async function mount(ctx) {
     // temperatures: one plain scale (0-40 °C; to 65 °C while the pack is warmed for Supercharging or fast charging,
     // and longer still to fit a hotter reading), the normal range shaded, set points beside
     const bc = val(n.battery_c);
+    const cold = coldNow();
     const br = batteryRange({ preconditioning: val(f.battery_preconditioning) === true, dc: val(c.kind) === 'dc', batteryC: typeof bc === 'number' ? bc : null });
     const scale = (cv, band) => {
       const p = (x) => clamp(((x - 0) / br.max) * 100, 0, 100);

@@ -11,16 +11,19 @@ export const BATTERY_RANGE = {
 };
 
 /**
- * The battery bar's range now: { max, band: [lo, hi], high, reason } (°C). hot: preconditioning for Supercharging
- * (`preconditioning`) or DC charging (`dc`); reason is null otherwise. A reading above max stretches max up to
+ * The battery bar's range now: { max, band: [lo, hi], high, reason } (°C). hot: DC charging (`dc`), or
+ * preconditioning (`preconditioning`) with the pack already above 40 °C; reason is null otherwise. A reading above max stretches max up to
  * the next multiple of 5 °C.
  */
 export function batteryRange({ preconditioning = false, dc = false, batteryC = null } = {}) {
-  const hot = !!(preconditioning || dc);
+  // the car's preconditioning flag is also on while it warms a cold pack (and, from the Tesla API, while it
+  // preconditions the cabin): it is the Supercharger's warming only once the pack is above its everyday band
+  const warmed = preconditioning && typeof batteryC === 'number' && batteryC > BATTERY_RANGE.normal.high;
+  const hot = !!(warmed || dc);
   const r = hot ? BATTERY_RANGE.hot : BATTERY_RANGE.normal;
   let max = r.max;
   if (typeof batteryC === 'number' && Number.isFinite(batteryC) && batteryC > max) max = Math.ceil(batteryC / 5) * 5;
-  return { max, band: r.band.slice(), high: r.high, reason: !hot ? null : preconditioning ? 'preconditioning for Supercharging' : 'fast charging' };
+  return { max, band: r.band.slice(), high: r.high, reason: !hot ? null : dc ? 'fast charging' : 'preconditioning for Supercharging' };
 }
 
 /** The reading is above its normal range (never while it is inside the warmed pack's band). */
