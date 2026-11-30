@@ -255,6 +255,12 @@ fn matches(i: &Item, q: &Query, needle: Option<&str>) -> bool {
 
 /// A page of a connection's ring, newest first (an unknown connection reads as empty).
 pub fn page(connection: &str, q: &Query, now_ms: u64) -> Page {
+    page_shown(connection, q, now_ms, &|_| true)
+}
+
+/// [`page`] of only the items `shown` keeps (a reader's cars): the others are passed over as if not there, in the
+/// items, `matching` and the cursors; the totals count the whole ring.
+pub fn page_shown(connection: &str, q: &Query, now_ms: u64, shown: &dyn Fn(&Item) -> bool) -> Page {
     let f = feeds();
     let limit = q.limit.clamp(1, PAGE_MAX);
     let Some(r) = f.rings.get(connection) else {
@@ -274,7 +280,7 @@ pub fn page(connection: &str, q: &Query, now_ms: u64) -> Page {
                 minute_err += 1;
             }
         }
-        if !matches(i, q, needle.as_deref()) {
+        if !shown(i) || !matches(i, q, needle.as_deref()) {
             continue;
         }
         matching += 1;
@@ -382,6 +388,25 @@ mod tests {
         assert_eq!(q("STATE"), 1);
         assert_eq!(q("cars/1"), 2);
         assert_eq!(q("45.1"), 0);
+        forget(c);
+    }
+
+    #[test]
+    fn items_not_shown_are_not_there() {
+        let c = "test:shown";
+        push(c, Entry::new(1, "message").car(Some(1)).field("soc", 50));
+        push(c, Entry::new(2, "message").car(Some(2)).field("soc", 60));
+        push(c, Entry::new(3, "message").car(Some(1)).field("soc", 70));
+        let p = page_shown(c, &Query { limit: 1, ..Query::default() }, 0, &|i| i.car == Some(1));
+        assert_eq!((p.items.len(), p.matching, p.kept), (1, 2, 3));
+        let back = page_shown(c, &Query { limit: 5, before: p.next, ..Query::default() }, 0, &|i| i.car == Some(1));
+        assert!(back.items.iter().all(|i| i.car == Some(1)));
+        assert_eq!(back.items.len(), 1);
+        assert_eq!(
+            page_shown(c, &Query { limit: 5, q: Some("60".into()), ..Query::default() }, 0, &|i| i.car == Some(1))
+                .matching,
+            0
+        );
         forget(c);
     }
 

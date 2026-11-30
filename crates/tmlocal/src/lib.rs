@@ -783,6 +783,7 @@ impl<S: Sink> Service<S> {
         self.inner.store.remove()?;
         self.stop();
         *lock(&self.inner.status) = Status::default();
+        model::feed::forget(FEED);
         tracing::info!("local TeslaMate removed");
         self.inner.sink.changed(&self.status());
         Ok(())
@@ -1000,9 +1001,12 @@ impl<S: Sink> Live<S> {
 
 /// The connection's id in [`model::feed`] (the overview's).
 const FEED: &str = "teslamate_mqtt";
-/// Topic names whose value says where the car is: left out for a viewer who cannot see the car.
-const PRIVATE_TOPICS: [&str; 6] =
-    ["latitude", "longitude", "location", "geofence", "active_route_destination", "active_route"];
+/// Whether a topic's value says where the car is or is going (`latitude`, `active_route_longitude`, `geofence`,
+/// `active_route_destination`...): left out for a viewer who cannot see the car, and never searched.
+fn private_topic(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["latitude", "longitude", "location", "geofence"].iter().any(|w| n.contains(w)) || n.starts_with("active_route")
+}
 
 impl<S: Sink> mqtt::Handler for Live<S> {
     fn connected(&mut self, now_ms: u64) {
@@ -1024,7 +1028,7 @@ impl<S: Sink> mqtt::Handler for Live<S> {
             let text = String::from_utf8_lossy(payload);
             let car = self.config.car(id).and_then(|c| match_car(c.matched));
             let e = model::feed::Entry::new(now_ms, "message").car(car).field("topic", topic).field("name", name);
-            let e = if PRIVATE_TOPICS.contains(&name) {
+            let e = if private_topic(name) {
                 e.private_field("value", text.as_ref())
             } else {
                 e.field("value", text.as_ref())
@@ -1324,6 +1328,27 @@ mod tests {
 
     fn codes(r: Result<(), Vec<Invalid>>) -> Vec<(String, &'static str)> {
         r.err().unwrap_or_default().into_iter().map(|i| (i.field, i.code)).collect()
+    }
+
+    #[test]
+    fn topics_that_say_where_the_car_is_are_private() {
+        for t in [
+            "latitude",
+            "longitude",
+            "location",
+            "geofence",
+            "active_route",
+            "active_route_destination",
+            "active_route_latitude",
+            "active_route_longitude",
+            "active_route_energy_at_arrival",
+            "Est_Latitude",
+        ] {
+            assert!(private_topic(t), "{t}");
+        }
+        for t in ["battery_level", "speed", "state", "odometer", "charging_state"] {
+            assert!(!private_topic(t), "{t}");
+        }
     }
 
     #[test]
