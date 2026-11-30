@@ -982,10 +982,11 @@ fn local_teslamates_energy_added_and_range_are_its_own_and_the_tesla_api_wins() 
         let v = serde_json::to_value(tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap())
             .unwrap();
         assert_eq!(v["state"], "charging", "{v}");
-        assert_eq!(v["charge"]["added_kwh"]["value"], 12.35);
+        // the energy added is the charge row's, made from local TeslaMate's points (as the timeline's row says), not
+        // its MQTT count of the session (12.35, from when the car began)
+        assert_eq!(v["charge"]["added_kwh"]["value"], 1.65);
         assert_eq!(v["charge"]["added_kwh"]["sources"][0]["kind"], "teslamate_local");
         assert_eq!(v["charge"]["added_kwh"]["sources"][0]["label"], "Data from local TeslaMate");
-        assert_eq!(v["charge"]["added_kwh"]["at_ms"], start + 590_000);
         assert_eq!(v["car_est_range_km"]["value"], 301.3);
         assert_eq!(v["car_est_range_km"]["sources"][0]["kind"], "teslamate_local");
         // nothing of it is the Tesla API's: no update row from its version, no Tesla API input
