@@ -1636,6 +1636,45 @@ fn a_key_given_to_the_car_while_a_look_clears_it_has_its_logs_worked_on_by_that_
     });
 }
 
+/// As above, but the look that clears the car ends part way (here a panic; an error the same) after the look the key
+/// asked for left the car to it: that look is asked for again as the clearing's gate goes, so the clearing is done
+/// and the key's logs are worked on into the car, never left until some later look.
+#[test]
+fn a_look_left_to_a_clearing_that_ends_part_way_is_asked_for_again() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit_with(Options { workers: 2, clear_part_ms: 10 * 60_000, ..Options::default() });
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        send_key2(&k).await;
+        let e = k.engine.clone();
+        cut_off_rebuild(&k, car);
+        let parts = Arc::new(AtomicU64::new(0));
+        let (e2, p2) = (e.clone(), parts.clone());
+        k.engine.clear_part_hook_for_tests(Some(Arc::new(move |c| {
+            // after the first part: the second key given to the car, its look left to this clearing, which then fails
+            if p2.fetch_add(1, Ordering::SeqCst) == 0 {
+                e2.assign_key(KEY2, c).unwrap();
+                wait_idle(&e2);
+                panic!("a made-up failure part way through the clearing");
+            }
+        })));
+        let r = tokio::task::block_in_place(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.reconcile_car_for_tests(car)))
+        });
+        assert!(r.is_err(), "the made-up failure");
+        e.idle().await;
+        k.engine.clear_part_hook_for_tests(None);
+        assert!(parts.load(Ordering::SeqCst) >= 2, "the clearing was never done again");
+        assert_eq!(
+            tokio::task::block_in_place(|| decoded(&e, car)),
+            (N + KEY2_LOGS) as usize,
+            "the look left to the clearing that failed was never made"
+        );
+    });
+}
+
 /// A CAN key taken from its car, and the server stopped (a crash, or an error) before the key's samples were taken
 /// out of the car: what is left to do is kept, and the next look at the car takes them out. The car never keeps
 /// another car's positions and speeds for good.

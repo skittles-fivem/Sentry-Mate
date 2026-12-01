@@ -409,6 +409,10 @@ pub(crate) struct Inner {
     /// on one a restart cut off) from before its mark says "not cleared" until it says cleared
     /// ([`Engine::clear_in_parts`] lets the car's lock go between its parts): no one else clears it meanwhile.
     pub(crate) clear_gates: Mutex<HashMap<CarId, Arc<Mutex<()>>>>,
+    /// The cars a look was asked for while their clearing gate was another's: the look left the car to the gate's
+    /// holder, which asks for it again as it lets the gate go unless it looks at the car afresh itself
+    /// ([`Clearing`]). Taken with the gate tried and let go under it, so none is missed.
+    pub(crate) clear_owed: Mutex<std::collections::HashSet<CarId>>,
     /// Tests: called after each part of a clearing, the car's lock let go.
     pub(crate) clear_part_hook: Mutex<Option<CarHook>>,
     /// Tests: the next CAN key taken from a car stops as by a crash before its samples are taken out.
@@ -733,6 +737,7 @@ impl Engine {
                 rezone_waiting: AtomicU64::new(0),
                 rezone_gap_hook: Mutex::new(None),
                 clear_gates: Mutex::new(HashMap::new()),
+                clear_owed: Mutex::new(std::collections::HashSet::new()),
                 clear_part_hook: Mutex::new(None),
                 drop_key_crash: std::sync::atomic::AtomicBool::new(false),
                 api_built: Mutex::new(HashMap::new()),
@@ -1319,6 +1324,38 @@ pub(crate) fn long_for(ms: u64) -> String {
     if s < 60 { format!("{s} s") } else { format!("{} min {} s", s / 60, s % 60) }
 }
 
+/// A car's clearing gate held ([`Engine::hold_clear_gate`], [`Engine::try_clear_gate`]). A look at the car asked for
+/// meanwhile left the car to its holder ([`Inner::clear_owed`]): as the gate goes, that look is asked for again,
+/// unless the holder said it looks at the car afresh once the gate is let go ([`Clearing::then_look`]), reading the
+/// car then, so it does what the look left to it would have. A holder that ends otherwise (an error, a panic, the
+/// car switched by a full rebuild) never loses the look.
+pub(crate) struct Clearing<'g> {
+    e: Engine,
+    car: CarId,
+    held: Option<std::sync::MutexGuard<'g, ()>>,
+    looks: bool,
+}
+
+impl Clearing<'_> {
+    /// Lets the gate go, its holder about to look at the car afresh: a look owed is that one.
+    pub(crate) fn then_look(mut self) {
+        self.looks = true;
+    }
+}
+
+impl Drop for Clearing<'_> {
+    fn drop(&mut self) {
+        let owed = {
+            let mut owed = lock(&self.e.inner.clear_owed);
+            drop(self.held.take());
+            owed.remove(&self.car)
+        };
+        if owed && !self.looks {
+            self.e.reconcile(Some(self.car));
+        }
+    }
+}
+
 /// Says what holds a car's lock while it lives ([`Engine::held_by`]).
 pub(crate) struct HeldBy {
     e: Engine,
@@ -1389,6 +1426,26 @@ impl Engine {
     /// The gate of `car`'s clearing ([`Inner::clear_gates`]).
     pub(crate) fn clear_gate(&self, car: CarId) -> Arc<Mutex<()>> {
         lock(&self.inner.clear_gates).entry(car).or_default().clone()
+    }
+
+    /// `car`'s clearing gate (`gate`, [`Engine::clear_gate`]) taken, waiting for it.
+    pub(crate) fn hold_clear_gate<'g>(&self, car: CarId, gate: &'g Mutex<()>) -> Clearing<'g> {
+        Clearing { e: self.clone(), car, held: Some(lock(gate)), looks: false }
+    }
+
+    /// `car`'s clearing gate taken if it is free; else `None`, and the look the caller would have made is owed: the
+    /// gate's holder asks for it as it lets the gate go ([`Clearing`]).
+    pub(crate) fn try_clear_gate<'g>(&self, car: CarId, gate: &'g Mutex<()>) -> Option<Clearing<'g>> {
+        let mut owed = lock(&self.inner.clear_owed);
+        let held = match gate.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                owed.insert(car);
+                return None;
+            }
+        };
+        Some(Clearing { e: self.clone(), car, held: Some(held), looks: false })
     }
 
     /// What holds `car`'s lock now, where the holder said so (tests).

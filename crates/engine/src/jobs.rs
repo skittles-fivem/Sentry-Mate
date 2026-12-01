@@ -601,7 +601,7 @@ impl Engine {
             // (the car's clearing is this job's from its mark on until it says cleared: a look at the car that comes
             // meanwhile leaves it to the job, never clears it again over what the job has made again)
             let gate = self.clear_gate(car);
-            let clearing = lock(&gate);
+            let clearing = self.hold_clear_gate(car, &gate);
             let mut mark = {
                 let l = self.car_lock(car);
                 let _held = lock(&l);
@@ -634,7 +634,8 @@ impl Engine {
                 mark.cleared = true;
                 records::put_rebuild_mark(db, car, Some(&mark))?;
             }
-            drop(clearing);
+            // (the job's look at the car below reads it afresh: a look left to the job meanwhile is that one)
+            clearing.then_look();
             // (what was cleared is cleared by now: a repair that came before this is covered by it)
             let cleared_ms = now_ms();
             self.reconcile_car(car, Some(st))?;

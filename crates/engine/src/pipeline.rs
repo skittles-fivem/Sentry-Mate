@@ -1622,13 +1622,10 @@ impl Engine {
         // a rebuild cut off by a restart: its clearing again (it is the same every time), then its logs below
         if records::rebuild_mark(db, car)?.is_some_and(|m| !m.cleared) {
             // (one clearing at a time: a rebuild job that clears the car now, or another look carrying on this one,
-            // goes on with the car's logs once it is done; this look leaves the car to it)
+            // goes on with the car's logs once it is done; this look leaves the car to it, noted as owed, so the
+            // holder asks for it again should it not look at the car afresh itself)
             let gate = self.clear_gate(car);
-            let _clearing = match gate.try_lock() {
-                Ok(g) => g,
-                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
-            };
+            let Some(clearing) = self.try_clear_gate(car, &gate) else { return Ok(()) };
             // (as it is now: cleared, or gone, while the gate was another's)
             if let Some(m) = records::rebuild_mark(db, car)?
                 && !m.cleared
@@ -1648,6 +1645,8 @@ impl Engine {
                     records::put_rebuild_mark(db, car, Some(&now))?;
                 }
             }
+            // (the car is read afresh below, after the gate: a look left to this one is this one)
+            clearing.then_look();
         }
         // windows a crash left between their writing and their rebuild
         if left_to_full() {
@@ -1958,11 +1957,7 @@ impl Engine {
         if job.is_none_or(|j| !j.cancelled()) {
             // (not a mark a rebuild job has put since and clears now, its gate held: it is that job's)
             let gate = self.clear_gate(car);
-            let free = match gate.try_lock() {
-                Ok(g) => Some(g),
-                Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
-                Err(std::sync::TryLockError::WouldBlock) => None,
-            };
+            let free = self.try_clear_gate(car, &gate);
             if free.is_some() {
                 records::put_rebuild_mark(db, car, None)?;
             }
