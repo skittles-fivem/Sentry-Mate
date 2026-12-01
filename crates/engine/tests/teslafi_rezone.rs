@@ -715,3 +715,30 @@ fn a_moment_of_1_ms_then_the_ask_at_the_right_moment_is_taken() {
         assert!(real.is_ok());
     });
 }
+
+/// The re-dating of when the Now's values were recorded is made under the car's Now lock: the live fast path, which
+/// takes that lock alone, cannot note a new value's time in between and lose it.
+#[test]
+fn the_now_s_times_are_dated_again_under_the_now_lock() {
+    rt().block_on(async {
+        let k = kit();
+        let car = new_car(&k);
+        let t = moment();
+        // the Now's battery % from a poll read as UTC before the moment: its time is dated again
+        poll(&k, car, t - 3 * MIN - 6 * H, 60.0);
+        k.engine.idle().await;
+        let writes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let unlocked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (w, u) = (writes.clone(), unlocked.clone());
+        k.engine.now_write_hook_set(Some(Arc::new(move |e: &engine::Engine, c: u32| {
+            w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if !e.now_lock_held_for_tests(c) {
+                u.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        })));
+        rezone(&k, car).unwrap();
+        k.engine.idle().await;
+        assert!(writes.load(std::sync::atomic::Ordering::SeqCst) > 0, "the Now's times were not dated again");
+        assert_eq!(unlocked.load(std::sync::atomic::Ordering::SeqCst), 0, "dated again without the Now lock");
+    });
+}

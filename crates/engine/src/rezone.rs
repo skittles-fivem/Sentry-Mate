@@ -860,13 +860,19 @@ impl Engine {
             self.rezone_wrote()?;
         }
         if !small.now_at.is_empty() {
-            let mut at = records::now_at(db, car)?;
-            for (f, t) in &small.now_at {
-                if at.get(f) == Some(t) {
-                    at.insert(f.clone(), map(*t));
+            {
+                // (under the Now lock: the fast path merges new values, and their times, meanwhile)
+                let l = self.now_lock(car);
+                let _now = lock(&l);
+                let mut at = records::now_at(db, car)?;
+                for (f, t) in &small.now_at {
+                    if at.get(f) == Some(t) {
+                        at.insert(f.clone(), map(*t));
+                    }
                 }
+                self.now_written(car);
+                records::put_now_at(db, car, &at)?;
             }
-            records::put_now_at(db, car, &at)?;
             self.rezone_wrote()?;
         }
         for (id, s, e) in &small.drives {

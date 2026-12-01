@@ -1240,12 +1240,15 @@ impl Engine {
         let rows = u64::try_from((rows_written - began).as_micros()).unwrap_or(u64::MAX);
         self.inner.counters.window_parts[4].fetch_add(rows, Ordering::Relaxed);
         if let Some(last) = states.last() {
-            // the car's state now: the last span's
+            // the car's state now: the last span's (under the Now lock: the fast path merges new values meanwhile)
+            let l = self.now_lock(car);
+            let _now = lock(&l);
             if let Some(mut e) = db.entry(car)?.and_then(|e| e.summary.now)
                 && last.span.end_ms >= e.at_ms
                 && e.state != Some(last.span.state)
             {
                 e.state = Some(last.span.state);
+                self.now_written(car);
                 db.set_now(e)?;
             }
         }

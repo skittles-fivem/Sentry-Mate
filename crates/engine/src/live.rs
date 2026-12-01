@@ -87,7 +87,13 @@ pub(crate) struct Live {
     activity: Mutex<HashMap<CarId, Activity>>,
     /// Tests: the work of this many next pieces of data panics.
     pub(crate) panic_next: std::sync::atomic::AtomicU64,
+    /// Tests: told just before the pipeline or a re-dating writes a car's Now or when its values were recorded
+    /// outside the merge ([`Engine::now_written`]).
+    pub(crate) now_write_hook: Mutex<Option<NowWriteHook>>,
 }
+
+/// [`Live::now_write_hook`].
+pub type NowWriteHook = Arc<dyn Fn(&Engine, CarId) + Send + Sync>;
 
 /// What a car does now by its newest values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,6 +235,26 @@ impl Engine {
     /// while taking the car's lock.
     pub(crate) fn now_lock(&self, car: CarId) -> Arc<Mutex<()>> {
         lock(&self.inner.now_locks).entry(car).or_default().clone()
+    }
+
+    /// Tells the test's hook ([`Live::now_write_hook`]) that the car's Now is about to be written (its Now lock held).
+    pub(crate) fn now_written(&self, car: CarId) {
+        let hook = lock(&self.inner.live.now_write_hook).clone();
+        if let Some(h) = hook {
+            h(self, car);
+        }
+    }
+
+    /// Tests: `hook` is told just before the pipeline or a re-dating writes a car's Now outside the merge.
+    #[doc(hidden)]
+    pub fn now_write_hook_set(&self, hook: Option<NowWriteHook>) {
+        *lock(&self.inner.live.now_write_hook) = hook;
+    }
+
+    /// Tests: whether the car's Now lock is held now (by any thread).
+    #[doc(hidden)]
+    pub fn now_lock_held_for_tests(&self, car: CarId) -> bool {
+        matches!(self.now_lock(car).try_lock(), Err(std::sync::TryLockError::WouldBlock))
     }
 
     /// How quickly new data reached the live stream.

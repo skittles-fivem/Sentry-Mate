@@ -2480,3 +2480,30 @@ fn a_drive_under_way_shows_on_the_now_before_the_history_has_it() {
         assert_eq!(n.drive.as_ref().map(|x| x.drive_id.as_str()), Some(ds[0].id.as_str()), "{:?}", n.drive);
     });
 }
+
+/// The history's write of the car's state into its Now (a window's last span) is made under the car's Now lock, as
+/// every other change of the Now: the live fast path, which takes that lock alone, cannot merge new values in between
+/// its read and its write and have them written over.
+#[test]
+fn the_window_s_state_is_written_into_the_now_under_the_now_lock() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        let writes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let unlocked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (w, u) = (writes.clone(), unlocked.clone());
+        k.engine.now_write_hook_set(Some(Arc::new(move |e: &Engine, car: u32| {
+            w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if !e.now_lock_held_for_tests(car) {
+                u.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        })));
+        // a drive, then parked, then a charge: the windows' last spans are not the Now's `online`
+        for i in 0..DAY.len() as u64 {
+            send(&k, i).await;
+        }
+        k.engine.idle().await;
+        assert!(writes.load(std::sync::atomic::Ordering::SeqCst) > 0, "no window wrote the car's state");
+        assert_eq!(unlocked.load(std::sync::atomic::Ordering::SeqCst), 0, "written without the Now lock");
+    });
+}
