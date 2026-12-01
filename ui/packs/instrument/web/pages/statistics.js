@@ -31,7 +31,7 @@ export const css = true;
 
 const enc = encodeURIComponent;
 const GROUPS = [
-  ['day', 'Day', 'One row per day, midnight to midnight in the car’s time zone'],
+  ['day', 'Day', 'One row per day, midnight to midnight in your own time zone (Settings: Display and units), else the car’s'],
   ['week', 'Week', 'One row per ISO week, Monday to Sunday in the car’s time zone'],
   ['month', 'Month', 'One row per calendar month in the car’s time zone'],
   ['year', 'Year', 'One row per calendar year in the car’s time zone'],

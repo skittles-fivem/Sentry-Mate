@@ -83,6 +83,28 @@ class Req:
     def tz(self, car=None):
         return self.store.car_meta(car or self.car)["time_zone"]
 
+    def viewer_zone(self):
+        """The viewer's own time zone (/me/preferences time_zone), read from their account (never from the request);
+        None: Automatic."""
+        if not self.account:
+            return None
+        return self.store.get_prefs(self.account).get("time_zone") or None
+
+    def viewer_midnight(self):
+        """(ms, zone): when today began for the viewer, in their own time zone, else UTC (as the real server's Today)."""
+        z = self.viewer_zone()
+        if not z:
+            return self.now - self.now % 86_400_000, "UTC"
+        import datetime
+        from zoneinfo import ZoneInfo
+        d = datetime.datetime.fromtimestamp(self.now / 1000, ZoneInfo(z)).date()
+        return int(datetime.datetime(d.year, d.month, d.day, tzinfo=ZoneInfo(z)).timestamp() * 1000), z
+
+    def day_tz(self, car=None):
+        """The zone a car's answers are grouped into days by, as the real server (Engine::day_zone_name): the
+        viewer's own, else the car's. Money and what the car keeps stay in the car's (or place's) zone."""
+        return self.viewer_zone() or self.tz(car)
+
     # --- query values
     def q(self, name, default=None):
         v = self.query.get(name)

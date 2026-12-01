@@ -24,6 +24,9 @@ import { dateTime, ago, num, dur, time, tzName } from '../core/fmt.js';
 import { askPassword } from './settings-server-move.js';
 import { invoicesBlock, loadUnmatched } from './invoices-block.js';
 
+// "since midnight" as the server counted the requests (`polls_today_zone`): UTC, or the account's own time zone
+const sinceWords = (z) => `Since midnight ${!z || z === 'UTC' ? 'UTC' : `in your own time zone (${String(z).replace(/_/g, ' ')})`}, for information: there is no cap on this side.`;
+
 const enc = encodeURIComponent;
 const BASE = 'integrations/tesla';
 // Account times (added, last error, last good answer) are shown on this computer's clock, with the zone
@@ -215,7 +218,7 @@ export function teslaSection(ctx, { cars = [] } = {}) {
       ov.rate_limited_until_ms ? limitedNote(ov.rate_limited_until_ms, LOCAL) : null,
       figures([
         metric('State', ov.enabled ? 'On' : 'Off', null, { size: 'sm', explain: ov.enabled ? `${num(ov.accounts)} ${ov.accounts === 1 ? 'account' : 'accounts'}${paused ? ` (${num(paused)} paused)` : ''}, ${read ? `${cars_(read)} read` : 'no car read now'}${matched > read ? `, ${num(matched)} matched` : ''}.` : 'Off until an account is added: no connection to Tesla is made.' }),
-        metric('Requests today', ov.polls_today, 'number', { size: 'sm', digits: 0, explain: ov.enabled ? 'Since midnight UTC, for information: there is no cap on this side.' : 'None: there is no account.' }),
+        metric('Requests today', ov.polls_today, 'number', { size: 'sm', digits: 0, explain: ov.enabled ? sinceWords(ov.polls_today_zone) : 'None: there is no account.' }),
         metric('Connections set up', ov.clients_built, 'number', { size: 'sm', digits: 0, explain: 'To Tesla, since the server started.' }),
       ], 'si-figs'),
       ov.last_error ? h('p', { class: 'si-last-error warn' }, icon('warn', 'ico--sm'), ' Last error: ', h('b', null, lastErrorText(ov.last_error)),
@@ -367,7 +370,7 @@ export function teslaSection(ctx, { cars = [] } = {}) {
         ['Added', at(a.added_ms), { icon: 'calendar' }],
         ['Last good answer', a.last_ok_ms ? h('span', { title: at(a.last_ok_ms) }, ago(a.last_ok_ms)) : h('span', { class: 'faint' }, 'none yet'), { icon: 'check' }],
         ['Last error', err ? h('span', { class: 'warn' }, lastErrorText(err), err.message && LAST_ERROR_WORDS[err.code] ? h('span', { class: 'faint' }, ` (${err.message})`) : null, err.at_ms ? h('span', { title: at(err.at_ms) }, `, ${ago(err.at_ms)}`) : '') : h('span', { class: 'faint' }, 'none'), { icon: 'warn' }],
-        ['Requests today', num(a.polls_today ?? 0), { icon: 'pulse', title: 'Since midnight UTC, for information: there is no cap on this side.' }],
+        ['Requests today', num(a.polls_today ?? 0), { icon: 'pulse', title: sinceWords(a.polls_today_zone) }],
         ['Hosts', h('span', { class: 'ta-inline-hosts' }, (a.hosts || []).map((x) => code(x))), { icon: 'globe' }],
       ]),
       h('div', { class: 'ta-loc' },
@@ -472,7 +475,7 @@ export function teslaCarStatus(ctx, statusItems, carId) {
       ['Last Tesla data', s.last_data_ms ? h('span', { title: dateTime(s.last_data_ms, ctx.tz) }, ago(s.last_data_ms)) : h('span', { class: 'faint' }, 'none yet'), { icon: 'clock' }],
       s.rate_limited_until_ms ? ['Tesla', h('span', { class: 'warn ta-limited-kv' }, h('b', null, limitedText(s.rate_limited_until_ms, ctx.tz))), { icon: 'warn' }] : null,
       [s.mode === 'backoff' ? 'Next try' : 'Next read', s.next_poll_ms ? `${time(s.next_poll_ms, ctx.tz)}${s.rate_limited_until_ms ? ' (when Tesla\'s wait ends)' : s.mode === 'backoff' ? ' (waiting after errors)' : ''}` : h('span', { class: 'faint' }, 'not planned'), { icon: 'calendar' }],
-      ['Tesla requests today', num(s.polls_today ?? 0), { icon: 'pulse', title: 'Since midnight UTC, for information: there is no cap on this side.' }],
+      ['Tesla requests today', num(s.polls_today ?? 0), { icon: 'pulse', title: sinceWords(s.polls_today_zone) }],
       s.last_error && !s.rate_limited_until_ms ? ['Tesla error', h('span', { class: 'warn' }, lastErrorText(s.last_error)), { icon: 'warn' }] : null,
     ];
   })[0];

@@ -21,6 +21,7 @@
 //! Nothing connects to Tesla until an admin adds an account: the service builds no client before that
 //! (`clients_built` says how many it built), and a server that starts with no account starts no poller.
 
+use super::overview::Today;
 use crate::accounts_admin::{confirm_code, confirm_password};
 use crate::ctx::{Admin, JsonBody, audit_details, target};
 use crate::events::{Event, Events};
@@ -479,7 +480,7 @@ fn car_json(e: &Engine, c: &tesla::AccountCar, st: Option<&AccountStatus>) -> Va
 }
 
 /// An account as the API writes it (no token: `Account` holds none).
-fn account_json(e: &Engine, svc: &TeslaService, a: &Account) -> Value {
+fn account_json(app: &AppState, day: &Today, e: &Engine, svc: &TeslaService, a: &Account) -> Value {
     let st = svc.status().into_iter().find(|s| s.account == a.id);
     let cars: Vec<Value> = a.cars.iter().map(|c| car_json(e, c, st.as_ref())).collect();
     json!({
@@ -495,19 +496,25 @@ fn account_json(e: &Engine, svc: &TeslaService, a: &Account) -> Value {
         "running": svc.running(&a.id),
         "last_ok_ms": a.last_ok_ms,
         "last_error": a.last_error.as_ref().map(|e| json!({ "code": e.code, "message": e.message, "at_ms": e.at_ms })),
-        "polls_today": st.as_ref().map_or(0, |s| s.polls_today),
+        "polls_today": day.count(app, &format!("tesla:{}", a.id), st.as_ref().map_or(0, |s| s.polls_today)),
+        "polls_today_zone": day.zone(),
         "rate_limited_until_ms": st.as_ref().and_then(|s| s.rate_limited_until_ms),
         "cars": cars,
         "version": a.version,
     })
 }
 
-async fn account_answer(app: &AppState, id: String) -> ApiResult<Value> {
+async fn account_answer(app: &AppState, v: &Viewer, id: String) -> ApiResult<Value> {
+    account_answer_in(app, Today::of(app, v), id).await
+}
+
+/// [`account_answer`], its requests today counted as `day` says.
+async fn account_answer_in(app: &AppState, day: Today, id: String) -> ApiResult<Value> {
     let s = svc(app)?;
     let e = app.service::<Engine>()?;
-    app.blocking(move |_| {
+    app.blocking(move |app| {
         let a = s.account(&id).map_err(|err| failed(&s, Some(&id), err))?;
-        Ok(account_json(&e, &s, &a))
+        Ok(account_json(app, &day, &e, &s, &a))
     })
     .await
 }
@@ -541,10 +548,11 @@ fn token_of(body: &JsonBody, key: &str) -> ApiResult<Option<tesla::Secret>> {
 
 // ---------------------------------------------------------------- the input as a whole
 
-async fn overview(State(app): State<AppState>, Admin(_): Admin) -> ApiResult<Json<Value>> {
+async fn overview(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<Json<Value>> {
     let s = svc(&app)?;
     let e = app.service::<Engine>()?;
-    app.blocking(move |_| {
+    let day = Today::of(&app, &v);
+    app.blocking(move |app| {
         let accounts = s.accounts();
         let status = s.status();
         let settings = load_settings(&e);
@@ -556,7 +564,11 @@ async fn overview(State(app): State<AppState>, Admin(_): Admin) -> ApiResult<Jso
             "hosts": s.hosts(),
             "poll": Intervals::of(&c),
             "poll_limits": poll_limits(),
-            "polls_today": status.iter().map(|s| s.polls_today).sum::<u64>(),
+            "polls_today": status
+                .iter()
+                .map(|s| day.count(app, &format!("tesla:{}", s.account), s.polls_today))
+                .sum::<u64>(),
+            "polls_today_zone": day.zone(),
             "rate_limited_until_ms": status.iter().filter_map(|s| s.rate_limited_until_ms).max(),
             "last_error": last_error(&accounts),
             "clients_built": s.clients_built(),
@@ -634,9 +646,10 @@ async fn change_settings(
     overview(State(app), Admin(v)).await
 }
 
-async fn status(State(app): State<AppState>, Admin(_): Admin, q: Params) -> ApiResult<Response> {
+async fn status(State(app): State<AppState>, Admin(v): Admin, q: Params) -> ApiResult<Response> {
     q.wants_csv()?;
     let s = svc(&app)?;
+    let day = Today::of(&app, &v);
     let mut items = Vec::new();
     for a in s.status() {
         for c in &a.cars {
@@ -649,7 +662,8 @@ async fn status(State(app): State<AppState>, Admin(_): Admin, q: Params) -> ApiR
                 "last_poll_ms": c.last_poll_ms,
                 "next_poll_ms": c.next_poll_ms,
                 "last_data_ms": c.last_data_ms,
-                "polls_today": a.polls_today,
+                "polls_today": day.count(&app, &format!("tesla:{}", a.account), a.polls_today),
+                "polls_today_zone": day.zone(),
                 "rate_limited_until_ms": a.rate_limited_until_ms,
                 "streaming": c.streaming,
                 "last_error": c.last_error.as_ref().map(|e| json!({ "code": e.code, "message": e.message, "at_ms": e.at_ms })),
@@ -661,19 +675,20 @@ async fn status(State(app): State<AppState>, Admin(_): Admin, q: Params) -> ApiR
 
 // ---------------------------------------------------------------- accounts
 
-async fn list(State(app): State<AppState>, Admin(_): Admin, q: Params) -> ApiResult<Response> {
+async fn list(State(app): State<AppState>, Admin(v): Admin, q: Params) -> ApiResult<Response> {
     q.wants_csv()?;
     let s = svc(&app)?;
     let e = app.service::<Engine>()?;
-    app.blocking(move |_| {
-        let items: Vec<Value> = s.accounts().iter().map(|a| account_json(&e, &s, a)).collect();
+    let day = Today::of(&app, &v);
+    app.blocking(move |app| {
+        let items: Vec<Value> = s.accounts().iter().map(|a| account_json(app, &day, &e, &s, a)).collect();
         crate::csv::answer(&q, "tesla-accounts", json!({ "items": items, "next": null }))
     })
     .await
 }
 
-async fn one(State(app): State<AppState>, Admin(_): Admin, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    account_answer(&app, id).await.map(Json)
+async fn one(State(app): State<AppState>, Admin(v): Admin, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    account_answer(&app, &v, id).await.map(Json)
 }
 
 fn created(v: Value) -> Response {
@@ -684,7 +699,7 @@ async fn added(app: &AppState, v: &Viewer, a: &Account, how: &str) -> ApiResult<
     let n = a.cars.len();
     let summary = format!("Added the Tesla account {} {how} ({n} car{}).", a.label, if n == 1 { "" } else { "s" });
     v.audit(app, "tesla-account-added", Some(&target("tesla", None, &a.id)), &summary).await?;
-    Ok(created(account_answer(app, a.id.clone()).await?))
+    Ok(created(account_answer(app, v, a.id.clone()).await?))
 }
 
 /// `POST /integrations/tesla/accounts` `{ label, region, refresh_token }`: checked with Tesla (one refresh, one
@@ -804,7 +819,7 @@ async fn change(
     if !audited {
         v.mark_audited();
     }
-    account_answer(&app, id).await.map(Json)
+    account_answer(&app, &v, id).await.map(Json)
 }
 
 /// `DELETE /integrations/tesla/accounts/{account}`: polling stops at once and the sealed file (with the tokens) is
@@ -844,7 +859,8 @@ async fn cars(State(app): State<AppState>, Admin(_): Admin, Path(id): Path<Strin
 
 /// An account's cars as the list `GET .../cars` answers.
 async fn cars_answer(app: &AppState, id: String) -> ApiResult<Value> {
-    let a = account_answer(app, id).await?;
+    // (its cars only: the day's count isn't part of it)
+    let a = account_answer_in(app, Today::in_zone(app, None), id).await?;
     Ok(json!({ "items": a["cars"].clone(), "next": null, "version": a["version"].clone() }))
 }
 

@@ -540,6 +540,8 @@ def _view(req, c, problems, now):
              if p["connection"] == c.id]
     hours = _hours(req, c, spans, now)
     midnight = now - now % DAY
+    # Today: since the viewer's own midnight (their time zone, else UTC); a cap is per UTC day, for everyone
+    since, zone = (midnight, "UTC") if c.cap is not None else req.viewer_midnight()
 
     seed = req.app.cfg.seed
     smo = c.kind == "smo"
@@ -590,7 +592,7 @@ def _view(req, c, problems, now):
         "id": c.id, "kind": c.kind, "label": c.label, "car": c.car, "account": c.account, "status": c.status,
         "status_reason": c.reason, "last_ok_ms": c.last_ok_ms, "next_ms": c.next_ms, "pace": c.pace,
         "pace_s": c.pace_s, "unit": c.unit,
-        "today": {"count": sum(r[1] for r in hours if r[0] >= midnight), "cap": c.cap},
+        "today": {"count": sum(r[1] for r in hours if r[0] >= since), "cap": c.cap, "since_ms": since, "time_zone": zone},
         "day": period(hours[-24:]), "week": period(hours),
         "uptime": {"day_pct": up(DAY), "week_pct": up(7 * DAY)},
         "last_error": last_error,

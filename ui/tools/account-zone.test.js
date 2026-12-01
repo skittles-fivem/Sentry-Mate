@@ -6,6 +6,8 @@
 //     midnight (7 hours, not the server's own count since midnight UTC) and says "since 0:00 NZDT"; a build made at
 //     01:14 UTC on Dec 1 is "Dec 1" (2:14 PM on hover), where the cars' zone would say Nov 30; Settings: Server and
 //     access says its times are in "your own time zone";
+//   - Statistics by day: the server's days are the viewer's (the answer's time_zone): Nov 17 is a day in Auckland,
+//     not yet in Los Angeles;
 //   - America/Los_Angeles: 9:30 AM PST, 10 hours since 0:00 PST, the build "Nov 30";
 //   - Automatic again: the setting is null and the cars' own zone is back.
 // Run: node --test ui/tools/account-zone.test.js. Skipped when Playwright is not installed.
@@ -80,7 +82,7 @@ async function pickZone(page, origin, zone) {
   return (await r.json()).time_zone;
 }
 
-async function check(page, origin, { clock, hours, abbr, built }) {
+async function check(page, origin, { clock, hours, abbr, built, zone, newest }) {
   assert.match(await page.locator('.clock').innerText(), clock, 'the clock at the top');
   await page.goto(`${origin}/settings/integrations`);
   await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-integrations', null, { timeout: 30000 });
@@ -93,6 +95,15 @@ async function check(page, origin, { clock, hours, abbr, built }) {
   const row = page.locator('#updates .kv-row', { has: page.locator('dt', { hasText: 'Built' }) });
   assert.equal((await row.locator('dd').innerText()).trim(), built.day);
   assert.match(await row.locator('[title]').first().getAttribute('title'), built.hover);
+  // Statistics by day: the server groups the car's days in the viewer's own zone (the answer says which), so the
+  // newest row is the viewer's today
+  const stats = page.waitForResponse((r) => /\/api\/v1\/cars\/c1\/statistics\b/.test(new URL(r.url()).pathname) && r.status() === 200);
+  await page.goto(`${origin}/cars/c1/statistics?preset=7d&group=day`);
+  const items = (await (await stats).json()).items || [];
+  assert.ok(items.length && items.every((x) => x.time_zone === zone), `every day in ${zone}`);
+  await page.waitForFunction(() => document.documentElement.dataset.ready === 'statistics', null, { timeout: 30000 });
+  await page.waitForFunction((d) => document.querySelector('main')?.innerText.includes(d), newest.shown, { timeout: 30000 });
+  if (newest.absent) assert.doesNotMatch(await page.locator('main').innerText(), new RegExp(newest.absent));
 }
 
 test('the account\'s own time zone: the clock, Connections\' Today and build dates follow it', { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async () => {
@@ -107,13 +118,17 @@ test('the account\'s own time zone: the clock, Connections\' Today and build dat
 
     // Auckland: its midnight was 11:00 UTC, so 7 of the hourly counters are today's
     assert.equal(await pickZone(page, server.origin, 'Pacific/Auckland'), 'Pacific/Auckland');
-    await check(page, server.origin, { clock: /6:30\s?AM (NZDT|GMT\+13)/, hours: 7, abbr: '(NZDT|GMT\\+13)', built: { day: 'Dec 1', hover: /^Dec 1, 2026, 2:14 PM (NZDT|GMT\+13)$/ } });
-    // the page says whose zone its times are in
+    await check(page, server.origin, { clock: /6:30\s?AM (NZDT|GMT\+13)/, hours: 7, abbr: '(NZDT|GMT\\+13)', built: { day: 'Dec 1', hover: /^Dec 1, 2026, 2:14 PM (NZDT|GMT\+13)$/ },
+      zone: 'Pacific/Auckland', newest: { shown: 'Nov 17, 2026' } });
+    // Settings: Server and access says whose zone its times are in
+    await page.goto(`${server.origin}/settings/server`);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-server', null, { timeout: 30000 });
     assert.match(await page.locator('.ss-sessions .tbl-note').evaluate((e) => `${e.textContent} ${e.title}`), /your own time zone/);
 
     // Los Angeles: midnight at 08:00 UTC, 10 hours
     assert.equal(await pickZone(page, server.origin, 'America/Los_Angeles'), 'America/Los_Angeles');
-    await check(page, server.origin, { clock: /9:30\s?AM PST/, hours: 10, abbr: 'PST', built: { day: 'Nov 30', hover: /^Nov 30, 2026, 5:14 PM PST$/ } });
+    await check(page, server.origin, { clock: /9:30\s?AM PST/, hours: 10, abbr: 'PST', built: { day: 'Nov 30', hover: /^Nov 30, 2026, 5:14 PM PST$/ },
+      zone: 'America/Los_Angeles', newest: { shown: 'Nov 16, 2026', absent: 'Nov 17, 2026' } });
 
     // Automatic: the setting is gone and the cars' own zone (Pacific time) is shown again
     assert.equal(await pickZone(page, server.origin, ''), null);

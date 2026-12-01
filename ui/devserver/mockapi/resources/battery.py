@@ -230,7 +230,7 @@ def get_capacity(req):
     group = req.enum("group", ("day", "charge", "month"), "charge")
     x = req.enum("x", ("time", "odometer"), "time")
     h = req.history()
-    tz = req.tz()
+    tz = req.day_tz()
     out = {"car": req.car, "time_zone": tz, "group": group, "x": x, "pack": _pack(req)}
     if h is None:
         out.update({"items": [], "next": None, "trend": {"slope_kwh_per_10000_km": None, "projection": None}})
@@ -331,7 +331,7 @@ def get_battery_level(req):
     moving_on = req.bool_param("moving", True)
     window = req.enum("window", ("7d", "30d"), "7d")
     h = req.history()
-    tz = req.tz()
+    tz = req.day_tz()
     end = min(b, req.now)
     span = max(1, end - a)
     if bucket_name is None:
@@ -450,7 +450,7 @@ def get_projected_range(req):
             bucket = req.int_param("bucket", None, 60_000, 30 * DAY)
     max_points = req.int_param("max_points", 1000, 2, 20000)
     h = req.history()
-    out = {"car": req.car, "time_zone": req.tz(), "fields": list(PR_FIELDS)}
+    out = {"car": req.car, "time_zone": req.day_tz(), "fields": list(PR_FIELDS)}
     if h is None:
         out.update({"t_ms": [], "values": {f: [] for f in PR_FIELDS}, "bucket_ms": bucket or 1000,
                     "coverage_pct": [], "state": []})
@@ -460,7 +460,7 @@ def get_projected_range(req):
     if bucket and (end - lo) / bucket > 20000:
         raise bad_input({"bucket": "Too many buckets for this period."})
     # day and week buckets are the car's own days and ISO weeks; hours and a number of ms are aligned to UTC
-    edges = local_midnights(lo, end, req.tz(), 7 if bname == "week" else 1) if bname in ("day", "week") \
+    edges = local_midnights(lo, end, req.day_tz(), 7 if bname == "week" else 1) if bname in ("day", "week") \
         and end > lo else None
     cols = S.build(h, list(PR_FIELDS), lo, end, max_points, ["mean"], req.now, value_fn=_pr_values, bucket=bucket,
                    edges=edges)
@@ -576,7 +576,7 @@ def get_efficiency(req):
 def get_temperatures(req):
     a, b = req.period()
     h = req.history()
-    tz = req.tz()
+    tz = req.day_tz()
     out = {"car": req.car, "time_zone": tz}
     none = {"min_c": None, "avg_c": None, "max_c": None, "coverage_pct": 0.0}
     if h is None:

@@ -2,11 +2,13 @@
 // If-None-Match (a 304 hands the kept answer over), no-store answers never kept (but for keep + maxAgeMs), everything forgotten on
 // sign-out and on a 401, every kept answer asked again after a change, the size bounds, prefetch() and its
 // sharing with reads under way, a similar answer for a period that ends now, and the stale tracker (kept
-// answers at once, the worker's stale answers, changed or not).
+// answers at once, the worker's stale answers, changed or not); an answer kept under the account's own time zone is
+// never handed over under another.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createClient, STALE_OK_HEADER, STALE_HEADER } from '../api.js';
 import { linkState, prefetchApi } from '../prefetch.js';
+import { setAccountZone } from '../time.js';
 
 const tick = () => new Promise((r) => setImmediate(r));
 const settle = async () => { for (let i = 0; i < 20; i++) await tick(); };
@@ -359,4 +361,31 @@ test('linkState: only links the router follows', () => {
   assert.equal(linkState(a('/cars/c1/drives', { target: '_blank' }), loc), null);
   assert.equal(linkState(a('/cars/c1/drives', { download: '' }), loc), null);
   assert.equal(linkState(a('/no/such/page/here'), loc), null);
+});
+
+test('an answer kept under one account time zone is never handed over under another, not even for a moment', async () => {
+  const f = server({ '*': (init, n, u) => ({ body: { zone: u.searchParams.get('z'), n }, etag: `W/"${n}"` }) });
+  const api = createClient({ fetch: f });
+  try {
+    setAccountZone('Pacific/Auckland');
+    const nz = await api.get('cars/c1/statistics', { period: 'day' });
+    // another zone: nothing kept for it, so no tag, and no kept answer at once for a stale-ok read
+    setAccountZone('America/Los_Angeles');
+    const seen = [];
+    const tr = api.staleTracker({ onStale: () => seen.push('stale'), onFresh: (r) => seen.push(r) });
+    const la = await api.get('cars/c1/statistics', { period: 'day' }, { stale: tr });
+    assert.notEqual(la, nz);
+    assert.equal(f.gets().at(-1).init.headers['If-None-Match'], undefined, 'not asked with the other zone\'s tag');
+    assert.ok(!seen.includes('stale'), 'the other zone\'s answer is never shown');
+    // back to Auckland: its own kept answer is asked again with its tag
+    setAccountZone('Pacific/Auckland');
+    await api.get('cars/c1/statistics', { period: 'day' });
+    assert.equal(f.gets().at(-1).init.headers['If-None-Match'], `W/"${nz.n}"`);
+    // Automatic is a zone of its own too
+    setAccountZone(null);
+    await api.get('cars/c1/statistics', { period: 'day' });
+    assert.equal(f.gets().at(-1).init.headers['If-None-Match'], undefined);
+  } finally {
+    setAccountZone(null);
+  }
 });

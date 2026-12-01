@@ -634,6 +634,9 @@ impl Inner {
 #[derive(Clone)]
 pub struct Engine {
     pub(crate) inner: Arc<Inner>,
+    /// The viewer's own time zone (an account's `time_zone`), when it sets the days a car's answers are grouped by
+    /// ([`Engine::for_viewer`]); none: each car's own zone.
+    view_zone: Option<Arc<str>>,
 }
 
 impl Engine {
@@ -725,7 +728,39 @@ impl Engine {
                 repair_audit: Mutex::new(repair::AuditList::default()),
                 opts,
             }),
+            view_zone: None,
         }
+    }
+
+    /// This engine answering a viewer whose own time zone (`zone`, an IANA name; an account's `time_zone`) sets the
+    /// days, weeks, months and hours of day a car's answers are grouped by: the statistics' periods, the logbook's,
+    /// the drives', charges' and battery's per-day figures. `None` (Automatic), or a name that is no zone: each car's
+    /// own zone. Money stays in the car's or place's zone (a tariff's day is where the charging was), and what the car
+    /// keeps (its records, its days of data) never changes with who looks.
+    pub fn for_viewer(&self, zone: Option<&str>) -> Engine {
+        Engine { inner: self.inner.clone(), view_zone: zone.filter(|z| tz::is_zone(z)).map(Arc::from) }
+    }
+
+    /// The viewer's own zone this engine answers in ([`Engine::for_viewer`]), if any.
+    pub fn viewer_zone(&self) -> Option<&str> {
+        self.view_zone.as_deref()
+    }
+
+    /// The zone a car's answers are grouped into days by: the viewer's own ([`Engine::for_viewer`]), else the car's
+    /// (`c` as [`query`] reads it, its `time_zone` the zone it follows).
+    pub(crate) fn day_zone_name(&self, c: &model::Car) -> String {
+        self.view_zone.as_deref().map_or_else(|| c.time_zone.clone(), str::to_string)
+    }
+
+    /// What a cursor over days carries of the zone they are in, so one made in another viewer's zone is refused: the
+    /// viewer's own zone, else nothing (each car's own, as before).
+    pub(crate) fn zone_sig(&self) -> &str {
+        self.view_zone.as_deref().unwrap_or("")
+    }
+
+    /// [`Engine::day_zone_name`], parsed.
+    pub(crate) fn day_zone(&self, c: &model::Car) -> chrono_tz::Tz {
+        tz::zone(&self.day_zone_name(c))
     }
 
     pub fn db(&self) -> &Db {

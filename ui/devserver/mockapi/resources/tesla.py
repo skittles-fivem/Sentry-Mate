@@ -201,7 +201,8 @@ def _mode(req, a, c):
 def _polls_today(req, a):
     if a["paused"] or a["state"] != "ok":
         return 0
-    midnight = req.now - req.now % DAY
+    # since midnight in the viewer's own time zone, else UTC (as the real server)
+    midnight = req.viewer_midnight()[0]
     return int((req.now - midnight) / 60_000 * 1.4)
 
 
@@ -227,7 +228,7 @@ def account_view(req, a):
         "id": a["id"], "label": a["label"], "region": a["region"], "redirect": a["redirect"],
         "hosts": list(HOSTS[a["region"]]), "added_ms": a["added_ms"], "status": _status_word(a),
         "paused": a["paused"], "location": a["location"], "running": True,
-        "last_ok_ms": a["last_ok_ms"], "last_error": a["last_error"], "polls_today": _polls_today(req, a),
+        "last_ok_ms": a["last_ok_ms"], "last_error": a["last_error"], "polls_today": _polls_today(req, a), "polls_today_zone": req.viewer_midnight()[1],
         "rate_limited_until_ms": limited_until(req, a),
         "cars": [car_view(req, a, c) for c in a["cars"]], "version": a["version"],
     }
@@ -309,7 +310,7 @@ def overview(req):
     return {
         "enabled": bool(t["accounts"]), "accounts": len(t["accounts"]), "cars": _matched(t), "hosts": _hosts(t),
         "poll": dict(poll(req)), "poll_limits": poll_limits(),
-        "polls_today": sum(_polls_today(req, a) for a in t["accounts"].values()),
+        "polls_today": sum(_polls_today(req, a) for a in t["accounts"].values()), "polls_today_zone": req.viewer_midnight()[1],
         "rate_limited_until_ms": max((u for a in t["accounts"].values() if (u := limited_until(req, a))), default=None),
         "last_error": _last_error(t),
         "clients_built": t["clients_built"], "version": t["settings"]["version"],
@@ -361,7 +362,7 @@ def status(req):
                 "last_poll_ms": last, "next_poll_ms": until or (last + step if step else None),
                 "last_data_ms": last if mode in ("driving", "charging", "online_idle") else a["last_ok_ms"]
                 if mode != "off" else None,
-                "polls_today": _polls_today(req, a), "rate_limited_until_ms": until,
+                "polls_today": _polls_today(req, a), "polls_today_zone": req.viewer_midnight()[1], "rate_limited_until_ms": until,
                 "streaming": mode == "driving" and a["region"] == "global",
                 "last_error": {"code": "rate_limited", "message": "Tesla is limiting requests", "at_ms": until - 120_000}
                 if until else None,

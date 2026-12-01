@@ -296,6 +296,7 @@ impl Purposes {
     pub(crate) fn new(e: &Engine, c: &Car) -> QResult<Purposes> {
         Ok(Purposes {
             car: c.id,
+            // a drive's purpose is the same to everyone who looks: its rules' weekdays are the car's
             tz: crate::tz::zone(&c.time_zone),
             rules: rules_of(e, c.id)?.items,
             months: HashMap::new(),
@@ -704,7 +705,8 @@ pub fn logbook(e: &Engine, car: CarId, period: &Period) -> QResult<Scoped<Logboo
     let (a, b) = period.bounds()?;
     let bk = book(e, &c, a, b)?;
     let (from_ms, to_ms) = edges(period, a, b, &bk.rows);
-    Ok(scoped(
+    Ok(super::scoped_days(
+        e,
         &c,
         Logbook {
             from_ms,
@@ -850,7 +852,8 @@ pub fn logbook_page(e: &Engine, car: CarId, period: &Period, query: &LogQuery) -
     .min(total);
     let items = shown.iter().skip(offset).take(query.limit.max(1)).map(|x| (*x).clone()).collect();
     let (from_ms, to_ms) = edges(period, a, b, &bk.rows);
-    Ok(scoped(
+    Ok(super::scoped_days(
+        e,
         &c,
         LogPage {
             from_ms,
@@ -882,7 +885,7 @@ pub fn logbook_rows(e: &Engine, car: CarId, period: &Period, query: &LogQuery) -
 pub fn logbook_pdf(e: &Engine, car: CarId, period: &Period) -> QResult<(Vec<u8>, String)> {
     let c = car_of(e, car)?;
     let book = logbook(e, car, period)?;
-    let tz = crate::tz::zone(&c.time_zone);
+    let tz = e.day_zone(&c);
     let local = |ms: u64, f: &str| {
         chrono::Utc
             .timestamp_millis_opt(i64::try_from(ms).unwrap_or(0))
@@ -940,7 +943,7 @@ pub fn logbook_pdf(e: &Engine, car: CarId, period: &Period) -> QResult<(Vec<u8>,
         c.name,
         local(start, "%Y-%m-%d"),
         local(until, "%Y-%m-%d"),
-        c.time_zone
+        e.day_zone_name(&c)
     );
     let name = format!("logbook-c{car}-{}-{}.pdf", local(start, "%Y%m%d"), local(until, "%Y%m%d"));
     Ok((text_pdf(&title, &lines), name))

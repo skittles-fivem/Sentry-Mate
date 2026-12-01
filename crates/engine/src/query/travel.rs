@@ -242,7 +242,9 @@ fn imported_history_end(e: &Engine, car: CarId) -> QResult<Option<u64>> {
 
 impl<'a> Stops<'a> {
     fn new(e: &'a Engine, car: CarId) -> QResult<Stops<'a>> {
-        let c = car_of(e, car)?;
+        // visits are put on the days of the viewer's own zone, else the car's ([`Engine::day_zone_name`])
+        let mut c = car_of(e, car)?;
+        c.time_zone = e.day_zone_name(&c);
         let live = super::drives::ctx(e, &c)?.live;
         let still = still_unknown(e, car)?;
         let history_end = imported_history_end(e, car)?;
@@ -912,7 +914,7 @@ fn day_key(d: chrono::NaiveDate, car: CarId) -> (f64, String) {
 pub fn visit_days(e: &Engine, cars: &[CarId], q: &VisitsQuery, paging: &Paging) -> QResult<VisitDays> {
     let f = Filter::new(q)?;
     let limit = paging.limit()?;
-    let sig = format!("visit-days|{cars:?}|{}", q.sig());
+    let sig = format!("visit-days|{cars:?}|{}|{}", q.sig(), e.zone_sig());
     let after = read_after(paging, &sig)?;
     let now = crate::now_ms();
     let past = |k: &(f64, String)| after.as_ref().is_none_or(|a| cmp_key(k, a, true) == Ordering::Greater);

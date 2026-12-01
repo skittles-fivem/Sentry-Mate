@@ -1643,7 +1643,7 @@ pub fn storage(
 ) -> QResult<Scoped<Storage>> {
     let c = car_of(e, car)?;
     let (a, b) = period.bounds()?;
-    let tz = crate::tz::zone(&c.time_zone);
+    let tz = e.day_zone(&c);
     let meets = |d: &db::DayInfo| d.start_ms < b && d.start_ms.saturating_add(86_400_000) > a;
     let db = e.db();
     let want: Vec<&str> = match kinds {
@@ -1724,7 +1724,7 @@ pub fn storage(
         Kind { kind: "rows", label: "Drives, charges, states", bytes: rows_b },
     ];
     let total = kinds.iter().map(|k| k.bytes).sum();
-    Ok(scoped(&c, Storage { kinds, total_bytes: total, items: page.items, next: page.next }))
+    Ok(super::scoped_days(e, &c, Storage { kinds, total_bytes: total, items: page.items, next: page.next }))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

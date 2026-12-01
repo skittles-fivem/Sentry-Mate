@@ -142,10 +142,11 @@ def _poll(req):
 
 
 def _polls_today(req, a):
-    """Requests since midnight UTC, for information (there is no cap)."""
+    """Requests since the viewer's midnight (their own time zone, else UTC), for information (there is no cap)."""
     if a["paused"] or a["state"] != "ok":
         return 0
-    midnight = req.now - req.now % DAY
+    # since midnight in the viewer's own time zone, else UTC (as the real server)
+    midnight = req.viewer_midnight()[0]
     return int((req.now - midnight) / 60_000 * 0.4)
 
 
@@ -212,7 +213,7 @@ def account_view(req, a):
     return {
         "id": a["id"], "label": a["label"], "hosts": [HOST], "added_ms": a["added_ms"], "status": _status_word(a),
         "paused": a["paused"], "time_zone": a["time_zone"], "running": True, "mode": mode,
-        "last_ok_ms": a["last_ok_ms"], "last_error": a["last_error"], "polls_today": _polls_today(req, a),
+        "last_ok_ms": a["last_ok_ms"], "last_error": a["last_error"], "polls_today": _polls_today(req, a), "polls_today_zone": req.viewer_midnight()[1],
         "rate_limited_until_ms": limited_until(req, a), "tls": "1.3", "cars": [car_view(req, a, c, car_state) for c in a["cars"]], "version": a["version"],
     }
 
@@ -234,7 +235,7 @@ def overview(req):
     return {
         "enabled": bool(t["accounts"]), "accounts": len(t["accounts"]), "cars": _n_matched(t),
         "hosts": [HOST] if t["accounts"] else [], "poll": _poll(req)["poll"], "polls": dict(PACES[_poll(req)["poll"]]),
-        "polls_today": sum(_polls_today(req, a) for a in t["accounts"].values()),
+        "polls_today": sum(_polls_today(req, a) for a in t["accounts"].values()), "polls_today_zone": req.viewer_midnight()[1],
         "rate_limited_until_ms": max((u for a in t["accounts"].values() if (u := limited_until(req, a))), default=None),
         "last_error": _last_error(t),
         "clients_built": t["clients_built"], "tls": "1.3" if t["accounts"] else None,
@@ -286,7 +287,7 @@ def status(req):
             if mode != "off" else None,
             "last_new_ms": last if mode in ("driving", "charging", "idle") else None,
             "data": data_health(req, a)[0],
-            "polls_today": _polls_today(req, a), "rate_limited_until_ms": until, "tls": "1.3",
+            "polls_today": _polls_today(req, a), "polls_today_zone": req.viewer_midnight()[1], "rate_limited_until_ms": until, "tls": "1.3",
             "last_error": {"code": "rate_limited", "message": "TeslaFi is limiting requests", "at_ms": until - 120_000}
             if until else a["last_error"],
         })

@@ -1738,7 +1738,7 @@ pub fn charging_stats(e: &Engine, cars: &[CarId], q: &ChargesQuery) -> QResult<C
             Some("dc") => p_dc.add(&v),
             _ => {}
         }
-        let tz = crate::tz::zone(&c.time_zone);
+        let tz = e.day_zone(c);
         let (h, w) = crate::tz::hour_weekday(v.start_ms, tz);
         heat_start[w as usize][h as usize] += 1;
         if let Some(end) = v.end_ms {
@@ -1847,7 +1847,7 @@ pub fn car_charging_stats(e: &Engine, car: CarId, q: &ChargesQuery) -> QResult<C
     let c = car_of(e, car)?;
     let mut s = charging_stats(e, &[car], q)?;
     s.car = Some(CarRef(car));
-    s.time_zone = Some(c.time_zone);
+    s.time_zone = Some(e.day_zone_name(&c));
     Ok(s)
 }
 

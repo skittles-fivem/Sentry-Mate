@@ -1129,10 +1129,19 @@ async fn flip_overlap(
     Ok(Json(list))
 }
 
-async fn car_storage(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
+async fn car_storage(
+    State(app): State<AppState>,
+    v: Viewer,
+    CarParam(car): CarParam,
+    p: Params,
+) -> ApiResult<Response> {
     let kinds = p.list("kinds", Some(&q::system::STORAGE_KINDS[..]), 4)?.map(|v| v.join(","));
     let per = period(&p)?;
-    list_answer(&app, &p, "storage", move |e, pg| q::system::storage(e, car, kinds.as_deref(), &per, pg)).await
+    let z = crate::prefs::account_zone(&app, v.id());
+    list_answer(&app, &p, "storage", move |e, pg| {
+        q::system::storage(&e.for_viewer(z.as_deref()), car, kinds.as_deref(), &per, pg)
+    })
+    .await
 }
 
 /// Free bytes on the disk that holds `dir` (the nearest folder of it that exists), or `None` when it can't be read.

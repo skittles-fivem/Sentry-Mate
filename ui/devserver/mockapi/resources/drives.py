@@ -465,7 +465,7 @@ def drive_stats(req):
     h = req.history()
     a, b = req.period()
     excl = set(_place_ids(req, "exclude_places") or [])
-    tz = req.tz()
+    tz = req.day_tz()
     end = min(b, req.now)
     empty = {"car": req.car, "time_zone": tz, "from_ms": a, "to_ms": max(a, end), "count": 0, "distance_km": 0.0,
              "energy_kwh": 0.0,
@@ -661,7 +661,7 @@ def logbook(req):
     fmt = req.enum("format", ("json", "csv", "pdf"), "json")
     if fmt == "csv":
         req.csv = True
-    tz = req.tz()
+    tz = req.day_tz()
     book = _logbook_book(req, h, a, b) if h is not None else {
         "rows": [], "totals": {k: {"drives": 0, "distance_km": 0.0} for k in PURPOSES + ("none",)},
         "counts": {k: 0 for k in PURPOSES + ("none",)}, "rules_used": {},
@@ -724,7 +724,7 @@ def logbook(req):
 def trip(req):
     h = req.history()
     a, b = req.period(7 * DAY)
-    tz = req.tz()
+    tz = req.day_tz()
     # truncated: the real server lists 5,000 drives, charges and markers at most; no made-up car has as many
     out = {"car": req.car, "time_zone": tz, "from_ms": a, "to_ms": min(b, req.now), "truncated": False}
     if h is None:

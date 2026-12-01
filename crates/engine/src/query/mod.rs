@@ -352,6 +352,12 @@ pub(crate) fn scoped<T>(c: &Car, body: T) -> Scoped<T> {
     Scoped { car: CarRef(c.id), time_zone: c.time_zone.clone(), body }
 }
 
+/// [`scoped`] for an answer grouped into days, hours of day or weeks: its `time_zone` the zone they are in, the
+/// viewer's own when they have one ([`Engine::day_zone_name`]).
+pub(crate) fn scoped_days<T>(e: &Engine, c: &Car, body: T) -> Scoped<T> {
+    Scoped { car: CarRef(c.id), time_zone: e.day_zone_name(c), body }
+}
+
 /// Rounds to `d` decimals, keeping unknown unknown.
 pub(crate) fn r(v: Option<f64>, d: i32) -> Option<f64> {
     let m = 10f64.powi(d);

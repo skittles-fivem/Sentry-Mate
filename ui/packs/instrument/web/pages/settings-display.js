@@ -157,7 +157,7 @@ export async function mount(ctx) {
     replace(zoneSel, h('option', { value: '', selected: !cur }, 'Automatic: each car\'s own time zone'),
       list.map((z) => h('option', { value: z, selected: z === cur }, z === browserZone ? `${z.replace(/_/g, ' ')} (this browser)` : z.replace(/_/g, ' '))));
     replace(zoneExample, icon('info', 'ico--sm'), ' ', cur
-      ? ['Every time and date is shown in ', h('b', null, cur.replace(/_/g, ' ')), ': the clock at the top, drives, charges, build dates and Connections\' "Today". Days of a car\'s data (statistics, the logbook) stay the car\'s own days.']
+      ? ['Every time and date is shown in ', h('b', null, cur.replace(/_/g, ' ')), ': the clock at the top, drives, charges, build dates, and the days, weeks and hours of day the statistics, charging, battery and trip pages count by. Prices stay the charging place\'s own days.']
       : 'Times are shown in the zone of the car they belong to, and pages without a car in the main car\'s.');
   };
   paintZone(p);

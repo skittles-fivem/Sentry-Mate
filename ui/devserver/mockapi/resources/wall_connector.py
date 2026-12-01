@@ -824,15 +824,25 @@ def report(req):
     totals = {"energy_kwh": r(e_all, 3), "sessions": n_all, "share_pct": 100.0 if items else 0.0, "cost": cost_all,
               "currency": "USD", "efficiency": _eff(tot_pack, tot_wall_cars)}
     # the buckets
-    step = DAY if group == "day" else 7 * DAY
     import datetime as _dt
+    from zoneinfo import ZoneInfo
+    # the days are the viewer's own when they chose a zone (as the real server; it says the server's
+    # default_time_zone otherwise, the dev server UTC)
+    zone = req.viewer_zone() or "UTC"
+    ztz = ZoneInfo(zone)
+    span = 1 if group == "day" else 7
+
+    def midnight(d):
+        return int(_dt.datetime(d.year, d.month, d.day, tzinfo=ztz).timestamp() * 1000)
 
     def start_of(ms):
-        day = ms - ms % DAY
-        if group == "day":
-            return day
-        wd = _dt.datetime.fromtimestamp(day / 1000, _dt.timezone.utc).weekday()
-        return day - wd * DAY
+        d = _dt.datetime.fromtimestamp(ms / 1000, ztz).date()
+        if group == "week":
+            d -= _dt.timedelta(days=d.weekday())
+        return midnight(d)
+
+    def after(k):
+        return midnight(_dt.datetime.fromtimestamp(k / 1000, ztz).date() + _dt.timedelta(days=span))
 
     def _empty_bucket():
         # as the server: a key only for a car (or the unknown car) that drew energy that day
@@ -849,14 +859,13 @@ def report(req):
         bk["power_peak_kw"] = max(bk["power_peak_kw"], x["power_peak_kw"] or 0.0)
     out_b = []
     k = start_of(a)
-    if -(-(b - k) // step) > MAX_BUCKETS:
+    if -(-(b - k) // (span * DAY)) > MAX_BUCKETS:
         hint = " Ask by week (group=week) or for a shorter period." if group == "day" else " Ask for a shorter period."
         raise bad_input({"group": f"At most {MAX_BUCKETS} bars a report.{hint}"})
     while k < b:
         v = buckets.get(k) or _empty_bucket()
-        out_b.append({"key": _dt.datetime.fromtimestamp(k / 1000, _dt.timezone.utc).strftime("%Y-%m-%d"), "start_ms": k,
-                      **v})
-        k += step
+        out_b.append({"key": _dt.datetime.fromtimestamp(k / 1000, ztz).strftime("%Y-%m-%d"), "start_ms": k, **v})
+        k = after(k)
     cons = []
     from .places import _visible as places_visible, place_counts  # (here: places imports charges, which imports this)
     counts = None if req.is_admin else place_counts(req)
@@ -881,7 +890,7 @@ def report(req):
     for x in items:
         out_items.append({k2: v2 for k2, v2 in x.items() if k2 != "_pack"})
     return {"connector": want, "connectors": cons, "all_connectors": [{"id": w["id"], "name": w["name"]} for w in conns],
-            "from_ms": a, "to_ms": b, "group": group, "time_zone": "UTC",
+            "from_ms": a, "to_ms": b, "group": group, "time_zone": zone,
             "totals": totals, "cars": cars, "unknown": unknown, "buckets": out_b,
             "items": out_items, "source": "Data from the Wall Connector"}
 

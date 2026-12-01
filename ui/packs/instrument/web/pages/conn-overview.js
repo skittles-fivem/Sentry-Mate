@@ -149,11 +149,12 @@ function spark() {
 /**
  * A connection's tries "today" in the viewer's own day: the hourly counters (`hourly`, the last 24 hours, oldest first)
  * from the hour that holds the viewer's midnight on (in a zone whose midnight is not on the hour, that hour counts
- * whole). Without hourly counters: the server's own count, since midnight UTC (`utc: true`).
+ * whole). Without hourly counters: the server's own count, since midnight in the account's own time zone
+ * (`today.time_zone`), else UTC (`utc: true`).
  */
 export function todayCount(c, midnightMs) {
   const hourly = Array.isArray(c?.hourly) ? c.hourly : null;
-  if (!hourly?.length || !Number.isFinite(midnightMs) || !hourly.every((x) => Number.isFinite(x?.hour_ms))) return { count: c?.today?.count ?? 0, utc: true };
+  if (!hourly?.length || !Number.isFinite(midnightMs) || !hourly.every((x) => Number.isFinite(x?.hour_ms))) return { count: c?.today?.count ?? 0, utc: (c?.today?.time_zone || 'UTC') === 'UTC' };
   return { count: hourly.reduce((n, x) => n + (x.hour_ms + HOUR > midnightMs ? (x.count || 0) : 0), 0), utc: false };
 }
 
