@@ -1352,22 +1352,10 @@ impl Engine {
                 return put(db, car, &[]);
             }
             let mut meta = records::meta(db, car)?;
-            let done_to = if b.saturating_sub(a) <= DAY_MS {
-                self.rebuild_span(car, &mut meta, a, b)?;
-                b
-            } else {
-                // (to the car's newest data of any input and a day on: nothing is there after it)
-                let newest = model::Input::apis().map(|i| meta.api_times(i).0).fold(meta.newest_ms, Option::max);
-                let cap = newest.map_or(a, |n| n.saturating_add(DAY_MS)).max(a);
-                if a >= cap {
-                    b
-                } else {
-                    let end = ((a / DAY_MS + 1) * DAY_MS).min(b);
-                    let (_, to) = self.rebuild_span(car, &mut meta, a, end)?;
-                    let next = to.max(end);
-                    if next >= cap { b } else { next }
-                }
-            };
+            // (each noted span whole, as one window, as before: a span cut at midnight would cut a drive or charge
+            // that goes on across it and give another history; the car is let go between spans)
+            self.rebuild_span(car, &mut meta, a, b)?;
+            let done_to = b;
             // (the note as it is now, what came meanwhile kept, with the piece done crossed off)
             let mut left = Vec::new();
             for (x, y) in get(db, car)? {
