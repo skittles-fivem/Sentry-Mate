@@ -107,6 +107,8 @@ def seed(store, cfg, now):
         j = _job(cars, "all", "owner", "admin", now - 50 * MIN, long=True)
         j["id"] = 2
         j["hold"] = {"kind": "paused", "until_ms": None, "since_ms": now - 20_000}
+        for p in _parts(j):
+            p["wait"] = True
         store.full_rebuild = j
     elif mode.startswith("switch-") and cars:
         # the first car's switch: the run's clock stopped there (the switch's own state says what it is doing)
@@ -149,17 +151,78 @@ def _shift(j, since, by):
         j["slots"] = [s + by if s + j["per_car_ms"] > since else s for s in j["slots"]]
 
 
+def _unwait(j):
+    """No car waits a pause or "tonight" any more."""
+    j.pop("hold_next", None)
+    for p in j.get("parts") or []:
+        p.pop("wait", None)
+
+
 def _settle_hold(now, j):
     """A hold whose time came: the run goes on (its start moved on by the time it waited)."""
     h = j.get("hold")
     if h and h.get("until_ms") is not None and now >= h["until_ms"]:
         _shift(j, h["since_ms"], h["until_ms"] - h["since_ms"])
         j["hold"] = None
+        if h["kind"] == "tonight":
+            _unwait(j)
+    nxt = j.get("hold_next")
+    if nxt and not j.get("hold"):
+        if nxt.get("until_ms") is not None and now >= nxt["until_ms"]:
+            _unwait(j)
+            return
+        # (a pause or "tonight" of the cars still to do when it was chosen: the run stops when the first of them
+        # has its turn, a car taken in after it having gone first)
+        slots = _slots(j)
+        first = next((i for i, p in enumerate(_parts(j)) if p.get("wait")), None)
+        if first is not None and first < len(slots) and now >= slots[first]:
+            j["hold"] = {"kind": nxt["kind"], "until_ms": nxt["until_ms"], "since_ms": slots[first]}
+            j.pop("hold_next", None)
+            _settle_hold(now, j)
+
+
+def _hold_apart(now, j):
+    """A run put off or paused (the server's per-car wait, engine::full::CarPart::wait: of the cars still to do when it
+    was chosen) once an ask took cars in or ended a car's wait: when no car still to do waits, it goes on; else the
+    cars that wait nothing go before those that wait (after a car under way that waits nothing; a car under way that
+    waits gives its turn and starts again later), and the run stops again when the turn of the first that waits
+    comes."""
+    h = j.get("hold")
+    h = h if h and h["kind"] in ("paused", "tonight") else None
+    nxt = j.get("hold_next")
+    if not h and not nxt:
+        return
+    kind, until = (h or nxt)["kind"], (h or nxt)["until_ms"]
+    parts = _parts(j)
+    per = j["per_car_ms"]
+    slots = _slots(j)
+    clock = h["since_ms"] if h else now
+    index = next((i for i, s in enumerate(slots) if clock < s + per), len(parts))
+    left = parts[index:]
+    if not any(p.get("wait") for p in left):
+        _release(now, j)
+        return
+    if all(p.get("wait") for p in left):
+        return
+    keep_head = clock > slots[index] and not left[0].get("wait")
+    if h:
+        _shift(j, h["since_ms"], max(0, now - h["since_ms"]))
+        j["hold"] = None
+    slots = list(_slots(j))
+    start = index + 1 if keep_head else index
+    rest = parts[start:]
+    order = [p for p in rest if not p.get("wait")] + [p for p in rest if p.get("wait")]
+    j["parts"] = parts[:start] + order
+    j["cars"] = [p["car"] for p in j["parts"]]
+    first = slots[index] + per if keep_head else now
+    j["slots"] = slots[:start] + [first + k * per for k in range(len(order))]
+    j["hold_next"] = {"kind": kind, "until_ms": until}
 
 
 def _release(now, j):
     """Start a held run now (each car's own grace ends too: its turn comes right after the car before it)."""
     h = j.get("hold")
+    _unwait(j)
     if h:
         _shift(j, h["since_ms"], max(0, now - h["since_ms"]))
         j["hold"] = None
@@ -275,7 +338,7 @@ def _view(req, j):
         days_done += int(d * f_days)
         cur_done = (int(n * f_dec), int(b * f_dec), int(d * f_days))
     phase = None
-    if state == "running" and (behind or (held and index == 0 and t <= slots[0])):
+    if state == "running" and (behind or (held and index < len(cars) and t <= slots[index])):
         phase = "queued"
     elif state == "running":
         acc = 0.0
@@ -291,7 +354,8 @@ def _view(req, j):
         ph = j["parts"][index].get("hold")
         if ph and ph.get("until_ms") is not None and now < ph["until_ms"]:
             own = ph
-    shown = held or own
+    # (a run of some cars alone, `_seg_job`, says its own cars' pause: none when none of them waits one)
+    shown = (j["hold_shown"] if "hold_shown" in j else held) or own
     shares = dict(SHARES)
     rate = rate_logs = rate_days = None
     eta = None
@@ -455,7 +519,15 @@ def _seg_job(j, seg, ends, slots):
             stop = {"at": ends[i][1], "failed": k if ends[i][0] == "failed" else None}
             break
     v_index = next((i for i, e in enumerate(ends) if e is None), None)
-    return dict(j, cars=[p["car"] for p in parts], parts=parts, slots=[slots[i] for i in seg],
+    extra = {}
+    h = j.get("hold") if (j.get("hold") or {}).get("kind") in ("paused", "tonight") else j.get("hold_next")
+    if h:
+        # (a pause or "tonight" is of the cars still to do when it was chosen: theirs read it only when each of
+        # their cars still to do waits it, as a run of them alone would; the run's clock is the run's)
+        left = [_parts(j)[i] for i in seg if ends[i] is None]
+        waits = bool(left) and all(p.get("wait") for p in left)
+        extra["hold_shown"] = {"kind": h["kind"], "until_ms": h["until_ms"]} if waits else None
+    return dict(j, **extra, cars=[p["car"] for p in parts], parts=parts, slots=[slots[i] for i in seg],
                 started_ms=first["taken_ms"], reason=first["reason"], causes=_causes_of(parts), scope="car", by=None,
                 failed_at=None, cancelled_ms=None, stop=stop, id=f"{first['car']}-{first['taken_ms']}",
                 switch=j.get("switch") if v_index in seg else None,
@@ -667,10 +739,13 @@ def _start(req, cars, scope):
             j["causes"].append(cause)
         begun = _view(req, j)["cars_done"]  # (a grace whose time came is settled first)
         h = j.get("hold")
-        if h and h["kind"] in ("paused", "tonight") and not every_car(req):
-            # (a pause or "tonight" of the whole run, set by an admin who sees every car, is ended only by one: an
-            # admin of some cars has their car join the run and wait with it, read as a run of their car paused)
-            pass
+        if (h and h["kind"] in ("paused", "tonight")) or j.get("hold_next"):
+            # (a pause or "tonight" is each car's still to do when it was chosen: an admin's ask ends that of the cars
+            # asked for alone, and a car added waits none of it, as a run of it alone would not)
+            for p in parts[index:]:
+                if p["car"] in cars:
+                    p.pop("wait", None)
+            _hold_apart(req.now, j)
         elif h and h["kind"] == "grace" and scope == "car" and not begun:
             # (a new version's grace is each car's own: their car goes now, the others keep theirs)
             _grace_apart(req.now, j, cars)
@@ -747,12 +822,18 @@ def system_patch(req):
             # a worker gone: started again, its switch tried now
             sw.update(alive=True, retry_at_ms=None, since_ms=req.now)
         words = "Started the full rebuild of {} now."
-    elif when == "tonight":
-        j["hold"] = {"kind": "tonight", "until_ms": _tonight(req.now), "since_ms": since}
-        words = "Put the full rebuild of {} off until tonight."
     else:
-        j["hold"] = {"kind": "paused", "until_ms": None, "since_ms": since}
-        words = "Paused the full rebuild of {} (its progress is kept)."
+        if when == "tonight":
+            j["hold"] = {"kind": "tonight", "until_ms": _tonight(req.now), "since_ms": since}
+            words = "Put the full rebuild of {} off until tonight."
+        else:
+            j["hold"] = {"kind": "paused", "until_ms": None, "since_ms": since}
+            words = "Paused the full rebuild of {} (its progress is kept)."
+        # (each car still to do waits it, as a run of it alone would: a car taken in later waits none of it)
+        j.pop("hold_next", None)
+        for p, e in zip(_parts(j), _ends(req, j)):
+            if e is None:
+                p["wait"] = True
     # each car still to do on that car (a run of it alone says so to its admins), the run's own on no car
     still = []
     for c, e in zip(j["cars"], _ends(req, j)):
@@ -780,6 +861,7 @@ def system_delete(req):
     # (a held run stops where it was held)
     j["cancelled_ms"] = held["since_ms"] if held else req.now
     j["hold"] = None
+    _unwait(j)
     return status(req)
 
 def notices(req):

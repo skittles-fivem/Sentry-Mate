@@ -675,3 +675,75 @@ class SomeCarsStreamDeck(ServerCase):
         finally:
             if self.c.get(self.BASE)["enabled"]:
                 self.c.json("DELETE", self.BASE, {})
+
+class SomeCarsPaused(ServerCase):
+    """A full rebuild paused or put off by the admin who sees every car, read by an admin of some cars (a server of its
+    own: the runs it makes are left to no other test)."""
+
+    a = None
+
+    def setUp(self):
+        if self.a is None:
+            type(self).a = self.limited_admin()  # an admin of Comet (c1) only
+
+    def test_8a3_a_pause_is_of_the_cars_still_to_do_when_it_was_chosen(self):
+        """A run paused by an admin who sees every car: their ask for their car, not in it then, reads as a run of their
+        car alone started by that ask (never paused: it goes first, the paused car after it); their car in the run when
+        it was paused reads as their car's run alone paused (the server's per-car wait, engine::full::CarPart::wait)."""
+        from mockapi.conventions import Req
+        from mockapi.resources import fullrebuild as fr
+        app, st = self.server.app, self.server.app.store
+        acc = st.account_by_name("fleet")
+        sys = "/api/v1/system/full-rebuild"
+        per = fr.FULL_MS
+
+        histories = {}
+
+        def seen(job, at):
+            saved = (st.full_rebuild, getattr(st, "full_history", []))
+            st.full_rebuild, st.full_history = job, histories.setdefault(id(job), [])
+            try:
+                req = Req(app, "GET", sys, {}, {}, b"", {}, {"account": acc})
+                req.now = at
+                return fr.seen_status(req)
+            finally:
+                st.full_rebuild, st.full_history = saved
+
+        before = (st.full_rebuild, dict(getattr(st, "full_last", {})))
+        try:
+            # their ask joining a paused run of another car (paused while that car is decoded)
+            t0 = app.clock.now()
+            st.full_rebuild = mixed = fr._job(["c2"], "car", "owner", "dev", t0)
+            app.clock.advance(per // 3)
+            self.c.json("PATCH", sys, {"when": "pause"})
+            app.clock.advance(20_000)
+            mine = self.a.json("POST", "/api/v1/cars/c1/full-rebuild", {"confirm_password": "made-up-pass-9"},
+                               expect=202)
+            self.assertEqual((mine["state"], mine["hold"], mine["joined"]), ("running", None, False), mine)
+            asked = next(p["taken_ms"] for p in fr._parts(mixed) if p["car"] == "c1")
+            every = self.c.get(sys)
+            self.assertEqual((every["car"], every["hold"]), ("c1", None), every)
+            solo = fr._job(["c1"], "car", "owner", "fleet", asked)
+            for at in range(asked, asked + 2 * per, per // 6):
+                v, w = seen(mixed, at), seen(solo, at)
+                self.assertEqual(v, w, f"at {at - asked} ms")
+            # then the other car waits its pause again
+            self.assertEqual(seen(mixed, asked + 2 * per)["state"], "done")
+            app.clock.advance(per + 1)
+            self.assertEqual(self.c.get(sys)["hold"]["kind"], "paused")
+
+            # their car in the run when it was paused
+            t0 = app.clock.now()
+            st.full_rebuild = mixed = fr._job(["c2", "c1"], "car", "owner", "dev", t0)
+            app.clock.advance(per // 3)
+            self.c.json("PATCH", sys, {"when": "pause"})
+            paused_at = mixed["hold"]["since_ms"]
+            solo = dict(fr._job(["c1"], "car", "owner", "dev", t0), slots=[t0 + per])
+            solo["hold"] = {"kind": "paused", "until_ms": None, "since_ms": paused_at}
+            fr._parts(solo)[0]["wait"] = True
+            for at in range(paused_at, paused_at + 3 * per, per // 6):
+                v, w = seen(mixed, at), seen(solo, at)
+                self.assertEqual(v, w, f"at {at - paused_at} ms")
+                self.assertEqual(v["hold"], {"kind": "paused", "until_ms": None})
+        finally:
+            st.full_rebuild, st.full_last = before
