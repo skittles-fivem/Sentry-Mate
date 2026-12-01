@@ -311,6 +311,8 @@ def shown_for(sees, v):
     if hidden_now:
         # what holds a car they do not see is that car's live work
         v.update(waiting_for=None, switch=None, worker_alive=None, switch_unfinished=False)
+        # (its step, when it last moved on and whether it stalls are that car's work)
+        v.update(phase=None, last_progress_ms=None, stalled=False)
     if any_hidden:
         own = None if hidden_now else v.get("car_progress")
         if own is None:
@@ -325,7 +327,16 @@ def shown_for(sees, v):
         v["car_progress"] = None
     v["cars"] = [c for c in v["cars"] if sees(c)]
     v["version"] = dict(v["version"], stale_cars=[c for c in v["version"]["stale_cars"] if sees(c)])
-    v["history"] = [dict(h, cars=[c for c in h["cars"] if sees(c)]) for h in v["history"]]
+    hist = []
+    for h in v["history"]:
+        # (a past run with a car they do not see: its logs and how long it took are every car's; when it ended is
+        # their car's too)
+        part = not all(sees(c) for c in h["cars"])
+        h = dict(h, cars=[c for c in h["cars"] if sees(c)])
+        if part:
+            h.update(logs=None, took_ms=None, started_ms=None)
+        hist.append(h)
+    v["history"] = hist
     if v["car"] is not None and not sees(v["car"]):
         v["car"] = None
     v["errors"] = [e for e in v["errors"] if e["car"] is not None and sees(e["car"])]

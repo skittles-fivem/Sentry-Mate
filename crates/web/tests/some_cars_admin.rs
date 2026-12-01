@@ -211,6 +211,12 @@ async fn the_audit_log_names_no_account_an_admin_of_some_cars_is_not_told_of() {
         }
     }
     assert!(!r.text().contains(WATCH) && !r.text().contains(&format!("\"{}\"", web::testkit::ADMIN)), "{}", r.text());
+    // nor found by their name
+    for who in [WATCH, web::testkit::ADMIN] {
+        let r = some.get(&format!("/api/v1/audit?limit=500&who={who}")).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert_eq!(r.json()["items"], json!([]), "{who}");
+    }
     // their own account's entries are there
     assert!(items.iter().any(|i| i["target"] == json!(format!("account:{fleet}"))), "{items:?}");
 }

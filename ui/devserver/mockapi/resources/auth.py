@@ -753,6 +753,12 @@ def get_audit(req):
     who = req.q("who")
     rows = []
     every = req.account["cars"] == "all"
+    names = targets = None
+    if not every:
+        # the accounts they are told of, by name and as an entry's target
+        told = [x for x in req.store.accounts.values() if _account_seen(req, x)]
+        names = {x["name"] for x in told}
+        targets = {"account:" + x["id"] for x in told}
     for i, e in enumerate(req.store.audit):
         e.setdefault("_seq", i)
         g = group_of(e["action"])
@@ -766,6 +772,17 @@ def get_audit(req):
             elif g not in ("sign-ins", "accounts", "settings"):
                 continue
         row = dict(e, group=g)
+        if not every:
+            # an account they are not told of answers as missing: an entry about it, or one of its sign-ins, is not
+            # theirs to read; another entry it made says neither who nor from where
+            t = e.get("target")
+            actor_seen = e.get("account") is None or e["account"] in names
+            if isinstance(t, str) and t.startswith("account:") and t not in targets:
+                continue
+            if g == "sign-ins" and not actor_seen:
+                continue
+            if not actor_seen:
+                row.update(account=None, address=None)
         if not every and g == "accounts":
             # an account's entry may name the cars it sees, and count them: only the code's own sentence
             row["summary"] = said_of(e["action"])
