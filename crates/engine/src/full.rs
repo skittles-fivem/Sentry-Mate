@@ -704,14 +704,10 @@ impl FullRecord {
                     }
                 }),
                 // (what the audit log has of it, as the server before wrote it, one entry once a run ended: for a run
-                // of more cars, on no car, which tells its cars' ends too (the cars before the one under way of one
-                // still running); for a run of one car its car's, its last part's alone, owed until the audit log has
-                // the run's end)
-                audited_end: if one_car {
-                    i != last || (status.is_some() && self.audited_end)
-                } else {
-                    status.is_some() && (self.audited_end || i < self.index || !self.running())
-                },
+                // of more cars, on no car, which tells its cars' ends too, those still to do included (when each was
+                // taken in is not known: a car's own entry would time it from the whole run's start); for a run of
+                // one car its car's, its last part's alone, owed until the audit log has the run's end)
+                audited_end: !one_car || i != last || (status.is_some() && self.audited_end),
             });
         }
         self.parts.truncate(self.cars.len());
@@ -3281,6 +3277,30 @@ mod tests {
         assert_eq!(r.parts[1].end.map(|e| (e.status, e.logs_done, e.logs_failed)), Some((FullStatus::Done, 40, 1)));
         let r = old(vec![5, 6]);
         assert!(r.parts.iter().all(|p| p.audited_end) && !r.audited(), "the run's own entry is owed alone");
+    }
+
+    /// A run of more cars kept by the server before cars had parts, still under way: no car of it owes an entry of its
+    /// own (each would be timed from the whole run's start, other cars' turns in it), the cars still to do included;
+    /// the run's own entry, on no car, tells their ends once it ends, as before.
+    #[test]
+    fn an_old_run_of_more_cars_under_way_owes_its_run_entry_alone() {
+        let mut r = FullRecord::begin(
+            1,
+            vec![(5, Vec::new()), (6, Vec::new()), (7, Vec::new())],
+            false,
+            Reason::Owner,
+            None,
+            None,
+            "v".into(),
+            10,
+        );
+        (r.index, r.phase) = (1, Phase::Decoding);
+        r.parts.clear();
+        r.mend_parts();
+        assert!(r.parts.iter().all(|p| p.audited_end), "{r:#?}");
+        r.next_car_at(100);
+        r.end_at(FullStatus::Done, 200);
+        assert!(r.parts.iter().all(|p| p.audited_end) && !r.audited(), "the run's own entry is owed alone: {r:#?}");
     }
 
     /// A run kept by the server before cars had parts, under way at its second car: that car's end counts its own
