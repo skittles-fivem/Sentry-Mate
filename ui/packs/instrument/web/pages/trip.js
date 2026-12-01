@@ -295,10 +295,11 @@ export async function mount(ctx) {
     cover: 'trip.drives.table', sort: { key: 'start', dir: 'asc' },
     note: 'Every drive that started in the window, oldest first. Consumption is left blank, with the reason, where it would not be reliable.',
     rowTitle: srcTitle,
-    rowHref: (d) => state.buildUrl('drive', { car: cid, drive: d.id }),
+    // (a drive under way the history has no row of yet, flags.provisional, has no page to open yet)
+    rowHref: (d) => (d.flags?.provisional ? null : state.buildUrl('drive', { car: cid, drive: d.id })),
     columns: [
       { key: 'start', label: 'Start', sort: 'start', firstDir: 'asc', cover: ['trip.drives.date', 'trip.drives.link.details'], csv: (d) => iso(d.start_ms),
-        render: (d) => h('span', { class: 'cell-text' }, h('a', { class: 'main', href: state.buildUrl('drive', { car: cid, drive: d.id }), title: 'Open this drive' }, `${formatDate(d.start_ms, tz, { year: false })}, ${formatTime(d.start_ms, tz)}`),
+        render: (d) => h('span', { class: 'cell-text' }, h(d.flags?.provisional ? 'span' : 'a', d.flags?.provisional ? { class: 'main' } : { class: 'main', href: state.buildUrl('drive', { car: cid, drive: d.id }), title: 'Open this drive' }, `${formatDate(d.start_ms, tz, { year: false })}, ${formatTime(d.start_ms, tz)}`),
           h('span', { class: 'sub' }, d.flags?.in_progress ? 'driving now' : `to ${formatTime(d.end_ms, tz)}`)) },
       { key: 'from', label: 'From', cls: 'col-place', cover: ['trip.drives.start', 'trip.drives.link.geofence_start'], csv: (d) => placeLabel(d.start), render: (d) => placeCell(d.start, d.start?.lat, d.start?.lon) },
       { key: 'to', label: 'To', cls: 'col-place', cover: ['trip.drives.destination', 'trip.drives.link.geofence_end'], csv: (d) => placeLabel(d.end), render: (d) => (d.flags?.in_progress ? h('span', { class: 'cell-text' }, h('span', { class: 'main faint' }, 'driving now')) : placeCell(d.end, d.end?.lat, d.end?.lon)) },
@@ -319,10 +320,10 @@ export async function mount(ctx) {
     note: 'Every charge that started in the window, oldest first.',
     noteMore: `Energy added is measured at the pack; from the grid is measured on AC only (a fast charger’s grid side is not). Hover a row to see where its data came from. ${admin ? 'Click a cost to set or change it.' : 'An admin can set costs.'}`,
     rowTitle: srcTitle,
-    rowHref: (c) => state.buildUrl('charge', { car: cid, charge: c.id }),
+    rowHref: (c) => (c.flags?.provisional ? null : state.buildUrl('charge', { car: cid, charge: c.id })),
     columns: [
       { key: 'start', label: 'Start', sort: 'start', firstDir: 'asc', cover: ['trip.charges.date', 'trip.charges.link.details'], csv: (c) => iso(c.start_ms),
-        render: (c) => h('span', { class: 'cell-text' }, h('a', { class: 'main', href: state.buildUrl('charge', { car: cid, charge: c.id }), title: 'Open this charge' }, `${formatDate(c.start_ms, tz, { year: false })}, ${formatTime(c.start_ms, tz)}`),
+        render: (c) => h('span', { class: 'cell-text' }, h(c.flags?.provisional ? 'span' : 'a', c.flags?.provisional ? { class: 'main' } : { class: 'main', href: state.buildUrl('charge', { car: cid, charge: c.id }), title: 'Open this charge' },`${formatDate(c.start_ms, tz, { year: false })}, ${formatTime(c.start_ms, tz)}`),
           h('span', { class: 'sub' }, c.end_ms ? `${c.kind === 'dc' ? 'DC' : c.kind === 'ac' ? 'AC' : 'AC or DC unknown'}, to ${formatTime(c.end_ms, tz)}` : 'charging now')) },
       { key: 'place', label: 'Place', cls: 'col-place', cover: ['trip.charges.location', 'trip.charges.link.geofence'], csv: (c) => placeLabel(c), render: (c) => placeCell(c, c.position?.lat, c.position?.lon) },
       { key: 'duration', label: 'Charging', num: true, sort: 'duration', cover: 'trip.charges.duration', csv: (c) => (c.charging_ms == null ? null : Math.round(c.charging_ms / 60000)),
@@ -581,6 +582,8 @@ function consumptionCell(d) {
 }
 
 function costCell(c, cid, admin) {
+  // a charge under way the history has no row of yet: no cost to show or set yet
+  if (c.flags?.provisional) return h('span', { class: 'faint', title: 'Under way: its cost is worked out once the car’s logs are worked on' }, '—');
   const edit = state.buildUrl('charge', { car: cid, charge: c.id, query: { edit: 'cost' } });
   // unpriced is a quiet "—"; the edit pen shows on hover or focus only; where the cost came from is the title
   const txt = c.cost ? formatMoney(c.cost.amount, c.cost.currency) : '—';

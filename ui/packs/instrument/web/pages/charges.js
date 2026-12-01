@@ -321,6 +321,8 @@ export async function mount(ctx) {
   const kindCell = (c) => h('span', { class: ['kind-pill', `kind-pill--${c.kind || 'unknown'}`], title: [chargerName(c), c.kind_inferred ? c.kind_note : KIND_HELP[c.kind || 'unknown']].filter(Boolean).join('. ') }, kindWord(c));
   // the cost, its price per kWh under it; unpriced is a quiet "—" (the edit pen shows on hover or focus only)
   const costCell = (c) => {
+    // a charge under way the history has no row of yet: no cost to show or set yet
+    if (c.flags?.provisional) return h('span', { class: 'faint', title: 'Under way: its cost is worked out once the car’s logs are worked on' }, '—');
     const edit = state.buildUrl('charge', { car: c.car, charge: c.id, query: { edit: 'cost' } });
     const txt = c.cost ? formatMoney(c.cost.amount, c.cost.currency) : '—';
     // the hover title names where the cost came from (Place price, From Tesla invoice, ...)
@@ -345,7 +347,9 @@ export async function mount(ctx) {
   const columns = [
     multi ? { key: 'car', label: 'Car', cls: 'col-car', render: (c) => h('span', { class: 'car-name', title: carName(c.car) }, carName(c.car)), csv: (c) => carName(c.car) } : null,
     { key: 'start', label: 'Start', sort: 'start', firstDir: 'desc', cover: ['charges.table.date', 'charges.link.view_details', 'charges.table.odometer'], title: 'Start, then end; the odometer in the date’s title', render: (c) => h('span', { class: 'cell-text' },
-      h('a', { class: 'main', href: state.buildUrl('charge', { car: c.car, charge: c.id }), title: c.odometer_km != null ? `Odometer ${format(c.odometer_km, 'odometer')}` : null }, `${formatDate(c.start_ms, shownZone(c.time_zone || tz), { year: false })}, ${formatTime(c.start_ms, shownZone(c.time_zone || tz))}`),
+      // a charge under way the history has no row of yet (flags.provisional) has no page to open yet
+      c.flags?.provisional ? h('span', { class: 'main', title: 'Under way: its page opens once the car’s logs are worked on' }, `${formatDate(c.start_ms, shownZone(c.time_zone || tz), { year: false })}, ${formatTime(c.start_ms, shownZone(c.time_zone || tz))}`)
+        : h('a', { class: 'main', href: state.buildUrl('charge', { car: c.car, charge: c.id }), title: c.odometer_km != null ? `Odometer ${format(c.odometer_km, 'odometer')}` : null }, `${formatDate(c.start_ms, shownZone(c.time_zone || tz), { year: false })}, ${formatTime(c.start_ms, shownZone(c.time_zone || tz))}`),
       h('span', { class: 'sub start-sub' }, c.end_ms ? `to ${formatTime(c.end_ms, shownZone(c.time_zone || tz))}` : h('span', { class: 'tag tag--live' }, 'charging now'),
         c.has_gaps ? h('span', { class: 'flag-ico', title: `Data missing for ${formatDuration(c.flags?.gap_ms || 0)} inside this charge` }, icon('warn', 'ico--sm')) : null)),
       csv: (c) => iso(c.start_ms) },
@@ -386,7 +390,7 @@ export async function mount(ctx) {
     note: 'The totals above count exactly the listed charges. Open a row for its curve, cost and where its data came from.',
     noteMore: 'Narrow the list with the period, cars, places, AC or DC, text, a lowest cost and a shortest charging time. Charging time leaves out time plugged in but not charging, so average power is not diluted. Energy added is measured at the pack (estimated for a charge with Tesla API data alone, or imported); hover a row to see where its data came from. DC efficiency is unknown because a fast charger’s grid side is not measured. The CSV has every figure, also the temperatures and the odometer.',
     rowTitle: srcTitle,
-    rowHref: (c) => state.buildUrl('charge', { car: c.car, charge: c.id }),
+    rowHref: (c) => (c.flags?.provisional ? null : state.buildUrl('charge', { car: c.car, charge: c.id })),
     onPage: (pg) => { if (pg.totals) paintSummary(pg.totals); },
     empty: () => {
       const why = f.q ? `the text "${f.q}"` : f.places ? 'the place filter' : f.place_kind ? 'the kind of place' : f.kind ? `the ${KIND[f.kind]} filter` : f.min_cost ? 'the lowest cost' : f.min_dur ? 'the shortest charging time' : f.flags ? 'the missing-data filter' : f.source ? 'the source filter' : null;
@@ -403,7 +407,7 @@ export async function mount(ctx) {
     side: isAdmin() ? h('button', { class: 'btn btn--sm', type: 'button', onclick: rebuild, title: 'Read the stored logs again for this period and rebuild charges, drives, states and stops' }, icon('reset', 'ico--sm'), 'Rebuild the period') : null,
     columns: [
       multi ? { key: 'car', label: 'Car', render: (c) => carName(c.car), csv: (c) => carName(c.car) } : null,
-      { key: 'id', label: 'Charge', cover: 'charges.incomplete.col.id', render: (c) => h('a', { class: 'main mono', href: state.buildUrl('charge', { car: c.car, charge: c.id }) }, c.id), csv: (c) => c.id },
+      { key: 'id', label: 'Charge', cover: 'charges.incomplete.col.id', render: (c) => (c.flags?.provisional ? h('span', { class: 'main mono' }, c.id) : h('a', { class: 'main mono', href: state.buildUrl('charge', { car: c.car, charge: c.id }) }, c.id)), csv: (c) => c.id },
       { key: 'start', label: 'Start', cover: 'charges.incomplete.col.start_date', render: (c) => `${formatDate(c.start_ms, shownZone(c.time_zone || tz), { year: false })}, ${formatTime(c.start_ms, shownZone(c.time_zone || tz))}`, csv: (c) => iso(c.start_ms) },
       { key: 'end', label: 'Last recorded', cover: 'charges.incomplete.col.end_date', render: (c) => (c.end_ms ? formatTime(c.end_ms, shownZone(c.time_zone || tz)) : 'still going'), csv: (c) => iso(c.end_ms) },
       { key: 'why', label: 'What is missing', render: (c) => (c.flags?.in_progress || c.end_ms == null ? 'Under way; it ends when the next logs arrive' : `No data for ${formatDuration(c.flags?.gap_ms || 0)} inside it; open it to see where`) },
@@ -942,12 +946,27 @@ export async function mount(ctx) {
   // a charge started or ended: load everything again, a moment after the first word of it (so a burst loads once,
   // and words that keep coming, every second during a rebuild, never put the load off)
   let rowsTimer = 0;
+  // the page is built again off screen and swapped in whole: the statistics redraw panel by panel, maps and charts included
+  const refreshSoon = () => {
+    if (rowsTimer) return;
+    rowsTimer = setTimeout(() => { rowsTimer = 0; if (ctx.alive()) ctx.refresh(); }, 2000);
+  };
   ctx.events('rows', (ev) => {
     if (ev.data?.car && !viewCars.includes(ev.data.car)) return;
     if (ev.data?.kinds && !ev.data.kinds.includes('charges')) return;
-    if (rowsTimer) return;
-    // the page is built again off screen and swapped in whole: the statistics redraw panel by panel, maps and charts included
-    rowsTimer = setTimeout(() => { rowsTimer = 0; if (ctx.alive()) ctx.refresh(); }, 2000);
+    refreshSoon();
+  });
+  // a car began or stopped charging by its live values (before the history has a row of it): the first page shows a
+  // charge under way from those values (flags.provisional), so the page loads again then too. (A `now` event carries
+  // the state only when it changed; the first one seen of a car may be a change from charging.)
+  const liveStates = new Map();
+  ctx.events('now', (ev) => {
+    const car = ev.data?.car;
+    const st = viewCars.includes(car) ? ev.data.now?.state : null;
+    if (typeof st !== 'string' || st === liveStates.get(car)) return;
+    const was = liveStates.get(car);
+    liveStates.set(car, st);
+    if (was == null || was === 'charging' || st === 'charging') refreshSoon();
   });
   ctx.onCleanup(() => clearTimeout(rowsTimer));
 

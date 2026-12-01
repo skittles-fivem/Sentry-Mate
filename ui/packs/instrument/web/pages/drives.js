@@ -280,7 +280,9 @@ export async function mount(ctx) {
         onchange: (e) => { if (e.target.checked) picked.set(d.id, d); else picked.delete(d.id); paintPicks(); } })) },
     // the end under the start, with the flags: a cold battery, missing data, still driving
     { key: 'start', label: 'Start', sort: 'start', firstDir: 'desc', cover: ['drives.table.date', 'drives.table.reduced_range'], title: 'Start, then end. A thermometer marks a cold battery, a warning sign missing data.', render: (d) => h('span', { class: 'cell-text' },
-      h('a', { class: 'main', href: state.buildUrl('drive', { car: cid, drive: d.id }) }, `${formatDate(d.start_ms, tz, { year: false })}, ${formatTime(d.start_ms, tz)}`),
+      // a drive under way the history has no row of yet (flags.provisional) has no page to open yet
+      d.flags?.provisional ? h('span', { class: 'main', title: 'Under way: its page opens once the car’s logs are worked on' }, `${formatDate(d.start_ms, tz, { year: false })}, ${formatTime(d.start_ms, tz)}`)
+        : h('a', { class: 'main', href: state.buildUrl('drive', { car: cid, drive: d.id }) }, `${formatDate(d.start_ms, tz, { year: false })}, ${formatTime(d.start_ms, tz)}`),
       h('span', { class: 'sub start-sub' }, d.end_ms && !d.flags?.in_progress ? `to ${formatTime(d.end_ms, tz)}` : h('span', { class: 'tag tag--live' }, 'driving now'),
         d.flags?.reduced_range ? h('span', { class: 'flag-ico', title: 'Cold battery: part of the charge was locked, so range and consumption read high' }, icon('thermo', 'ico--sm')) : null,
         d.flags?.gap_ms ? h('span', { class: 'flag-ico', title: `Data missing for ${formatDuration(d.flags.gap_ms)}` }, icon('warn', 'ico--sm')) : null)),
@@ -306,7 +308,7 @@ export async function mount(ctx) {
     note: 'Energy is measured at the pack, regen taken off (≈ marks an estimate). Tick drives to open them together as a trip.',
     noteMore: 'Drives whose energy is an estimate (Tesla API data alone, or imported) are marked ≈; hover a row to see where its data came from (SMO, the Tesla API, an import), and open it for the details. Efficiency is the rated consumption against the drive\'s own. A thermometer by the end time marks a cold battery (part of the charge was locked, so range and consumption read high), a warning sign missing data. The CSV has every figure.',
     rowTitle: srcTitle,
-    rowHref: (d) => state.buildUrl('drive', { car: cid, drive: d.id }),
+    rowHref: (d) => (d.flags?.provisional ? null : state.buildUrl('drive', { car: cid, drive: d.id })),
     reuseRows: true, // reloads every 2 s while a rebuild runs: a drive that did not change keeps its row
     onPage: (pg) => { if (pg.summary) paintSummary(pg.summary); },
     onError: () => paintSummary(null, 'error'),
@@ -340,7 +342,7 @@ export async function mount(ctx) {
     cover: ['drives.incomplete.table', 'drives.incomplete.id', 'drives.incomplete.start', 'drives.incomplete.end', 'drives.incomplete.distance', 'drives.incomplete.duration'],
     side: isAdmin() ? h('button', { class: 'btn btn--sm', type: 'button', onclick: rebuild, title: 'Read the stored logs again for this period and rebuild drives, charges, states and stops' }, icon('reset', 'ico--sm'), 'Rebuild the period') : null,
     columns: [
-      { key: 'id', label: 'Drive', render: (d) => h('a', { class: 'main mono', href: state.buildUrl('drive', { car: cid, drive: d.id }) }, d.id), csv: (d) => d.id },
+      { key: 'id', label: 'Drive', render: (d) => (d.flags?.provisional ? h('span', { class: 'main mono' }, d.id) : h('a', { class: 'main mono', href: state.buildUrl('drive', { car: cid, drive: d.id }) }, d.id)), csv: (d) => d.id },
       { key: 'start', label: 'Start', render: (d) => `${formatDate(d.start_ms, tz, { year: false })}, ${formatTime(d.start_ms, tz)}`, csv: (d) => new Date(d.start_ms).toISOString() },
       { key: 'end', label: 'Last recorded', render: (d) => (d.end_ms ? formatTime(d.end_ms, tz) : 'still going'), csv: (d) => (d.end_ms ? new Date(d.end_ms).toISOString() : '') },
       { key: 'why', label: 'What is missing', render: (d) => (d.flags?.in_progress ? 'Under way; it ends when the next logs arrive' : `No data for ${formatDuration(d.flags?.gap_ms)} inside it${d.flags?.lost_frames ? ', frames lost' : ''}`) },
@@ -459,10 +461,24 @@ export async function mount(ctx) {
   // a drive started or ended: load the lists and patterns again, a moment after the first word of it (so a burst
   // loads once, and words that keep coming, every second during a rebuild, never put the load off)
   let rowsTimer = 0;
-  ctx.events('rows', (ev) => {
-    if (ev.data?.car && ev.data.car !== cid) return;
+  const reloadSoon = () => {
     if (rowsTimer) return;
     rowsTimer = setTimeout(() => { rowsTimer = 0; if (!ctx.alive()) return; table.reload(apiParams()); incomplete.reload(); loadPatterns(); }, 2000);
+  };
+  ctx.events('rows', (ev) => {
+    if (ev.data?.car && ev.data.car !== cid) return;
+    reloadSoon();
+  });
+  // the car began or stopped driving by its live values (before the history has a row of it): the first page shows
+  // a drive under way from those values (flags.provisional), so the lists load again then too. (A `now` event carries
+  // the state only when it changed; the first one seen may be a change from driving.)
+  let liveState = null;
+  ctx.events('now', (ev) => {
+    const st = ev.data?.car === cid ? ev.data.now?.state : null;
+    if (typeof st !== 'string' || st === liveState) return;
+    const was = liveState;
+    liveState = st;
+    if (was == null || was === 'driving' || st === 'driving') reloadSoon();
   });
   ctx.onCleanup(() => clearTimeout(rowsTimer));
 
