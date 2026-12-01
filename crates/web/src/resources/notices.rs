@@ -85,7 +85,7 @@ async fn list(State(app): State<AppState>, v: crate::Viewer, q: crate::Params) -
                 } else {
                     // a car's notices (a rebuild that failed, damaged or repaired files) only when every car they name
                     // is one this admin sees
-                    out.extend(super::system::notices(app).into_iter().filter(|n| {
+                    out.extend(super::system::notices_of(app, |c| v.sees(c)).into_iter().filter(|n| {
                         let cars = cars_named(n);
                         !cars.is_empty() && cars.iter().all(|c| v.sees(*c))
                     }));

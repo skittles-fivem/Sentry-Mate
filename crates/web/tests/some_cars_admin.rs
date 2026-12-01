@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+#![recursion_limit = "256"]
 //! An admin of some cars, outside the integrations: the accounts they are told of and may make or change (never an
 //! account that sees a car they do not, nor every car: no way to see more than they do), and the server's storage
 //! (every car's: for an admin who sees every car only). Made-up names and cars only.
@@ -104,4 +105,74 @@ async fn the_servers_storage_is_for_an_admin_who_sees_every_car() {
     // (the admin of every car is let through: this server has no engine to read it from)
     let r = admin.get("/api/v1/system/storage/detail").await;
     assert_ne!(r.status, 403, "{}", r.text());
+}
+
+/// A full rebuild of three cars, the one under way hidden from an admin of the first: nothing of the hidden car's
+/// live work (what holds it, its switch, the worker) and none of the run's counts, speeds or time left (they add up
+/// the other cars'); once their own car is under way, its own progress alone. A run of none of their cars says
+/// nothing of the worker either.
+#[test]
+fn a_full_rebuild_shows_an_admin_of_some_cars_their_own_cars_progress_alone() {
+    use web::resources::full_rebuild::shown_for;
+    let run = |car: &str| {
+        json!({
+            "state": "running", "id": "7", "scope": "car", "cars": ["c1", "c2", "c3"], "car": car,
+            "cars_done": 1, "cars_total": 3, "reason": "owner", "phase": "switching",
+            "logs": { "done": 900, "total": 1000, "failed": 3 }, "days": { "done": 40, "total": 60 },
+            "bytes": { "done": 9_000, "total": 10_000, "copied": 500 }, "percent": 100,
+            "rate_bytes_per_s": 10.0, "rate_logs_per_s": 1.0, "rate_days_per_s": null, "eta_ms": 5_000,
+            "speed": { "logs_per_s": 1.0 }, "started_ms": 1, "finished_ms": null, "last_progress_ms": 2,
+            "stalled": false, "errors": [], "error": null, "by": "owner",
+            "version": { "server": "x", "stale_cars": [], "auto": true }, "causes": [], "hold": null,
+            "cancelling": false, "history": [],
+            "switch": { "step": "waiting_for_lock", "waiting_for": "the car's live work", "bytes_copied": 5,
+                        "attempts": 1, "retry_at_ms": null },
+            "waiting_for": "the car's live work", "worker_alive": true, "switch_unfinished": true,
+            "car_progress": { "logs": { "done": 90, "total": 100, "failed": 1 }, "days": { "done": 4, "total": 6 },
+                              "bytes": { "done": 900, "total": 1_000, "copied": 500 }, "percent": 100 },
+        })
+    };
+    let sees_1 = |c: model::CarId| c == 1;
+    // another car under way
+    let v = shown_for(sees_1, run("c2"));
+    for k in [
+        "car",
+        "waiting_for",
+        "switch",
+        "worker_alive",
+        "percent",
+        "rate_bytes_per_s",
+        "rate_logs_per_s",
+        "eta_ms",
+        "speed",
+        "car_progress",
+    ] {
+        assert_eq!(v[k], Value::Null, "{k}: {v}");
+    }
+    assert_eq!(v["switch_unfinished"], false);
+    assert_eq!(v["logs"], json!({ "done": 0, "total": 0, "failed": 0 }));
+    assert_eq!(v["days"], json!({ "done": 0, "total": 0 }));
+    assert_eq!(v["bytes"], json!({ "done": 0, "total": 0, "copied": 0 }));
+    assert_eq!(v["cars"], json!(["c1"]));
+    for hidden in ["c2", "c3", "live work", "900", "9000"] {
+        assert!(!v.to_string().contains(hidden), "{hidden}: {v}");
+    }
+    // their own car under way: its own figures
+    let v = shown_for(sees_1, run("c1"));
+    assert_eq!(v["car"], "c1");
+    assert_eq!(v["logs"], json!({ "done": 90, "total": 100, "failed": 1 }));
+    assert_eq!(v["days"], json!({ "done": 4, "total": 6 }));
+    assert_eq!(v["bytes"]["total"], 1_000);
+    assert_eq!(v["car_progress"]["logs"]["done"], 90);
+    assert_eq!(v["waiting_for"], "the car's live work");
+    assert_eq!(v["worker_alive"], true);
+    // a run of none of their cars
+    let v = shown_for(|c| c == 9, run("c2"));
+    assert_eq!(
+        (v["state"].as_str(), &v["worker_alive"], &v["switch_unfinished"]),
+        (Some("idle"), &Value::Null, &json!(false))
+    );
+    // an admin who sees the run's every car: as it is
+    let all = shown_for(|c| c <= 3, run("c2"));
+    assert_eq!((all["logs"]["done"].as_u64(), all["percent"].as_u64()), (Some(900), Some(100)));
 }
