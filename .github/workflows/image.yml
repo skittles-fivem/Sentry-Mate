@@ -274,7 +274,9 @@ jobs:
           image="$(awk 'toupper($1) == "FROM" && $2 ~ /^rust:/ && tolower($NF) == "ci-rust" { print $2; exit }' Dockerfile)"
           # (pulled in the background meanwhile: build-binary.sh needs it after the kept folder's download)
           nohup docker pull -q "$image" >/dev/null 2>&1 &
-          name="kept-build-${{ matrix.arch }}-$(printf %s "$image" | sha256sum | cut -c1-16)"
+          # (named by the whole ci-rust stage: a new image, musl version or target starts a new folder)
+          stage="$(awk 'toupper($1) == "FROM" { on = tolower($NF) == "ci-rust" } on && !/^[[:space:]]*(#|$)/' Dockerfile)"
+          name="kept-build-${{ matrix.arch }}-$(printf %s "$stage" | sha256sum | cut -c1-16)"
           echo "name=$name" >> "$GITHUB_OUTPUT"
           run="$(curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
             "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name&per_page=20" |

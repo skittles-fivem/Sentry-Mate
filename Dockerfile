@@ -21,7 +21,24 @@
 # with musl-tools for ring's C) about 2.5 times as fast as the alpine image's
 # rustc, built for musl. No stage uses it here (a plain build never runs it).
 # Keep its Rust version the same as the alpine image's below.
+# build-binary.sh builds this stage alone (`docker build --target ci-rust`,
+# no context) and builds in it as the runner's user: everything the build
+# takes is in here, pinned. musl-tools (musl-gcc, for ring's C) is pinned to
+# its exact Debian version, which apt checks against Debian's signed lists: a
+# Debian update of musl fails this stage until the versions here are bumped,
+# never changes the binary unseen. The musl target's standard library comes
+# from rustup for this image's own Rust version, checked against that
+# release's hashes. Each arch builds this on its own runner, for its own target.
 FROM rust:1.100.0-slim-trixie@sha256:24516ae4487ab804e3db145c93f7240e58e225587ab9b7c62ea31a218727bf67 AS ci-rust
+ARG MUSL_VERSION=1.2.5-3.1~deb13u1
+RUN apt-get -qq update \
+ && apt-get -qq install -y --no-install-recommends \
+      "musl=$MUSL_VERSION" "musl-dev=$MUSL_VERSION" "musl-tools=$MUSL_VERSION" >/dev/null \
+ && rm -rf /var/lib/apt/lists/* \
+ && rustup target add "$(uname -m)-unknown-linux-musl"
+# (cc reads CC_<target>, with underscores: ring's C built by musl-gcc)
+ENV CC_x86_64_unknown_linux_musl=musl-gcc \
+    CC_aarch64_unknown_linux_musl=musl-gcc
 
 # The manifests only, with empty sources: the layers that fetch and build
 # the dependencies are made again only when a Cargo.toml or Cargo.lock

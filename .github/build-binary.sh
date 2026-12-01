@@ -103,20 +103,20 @@ rm -f "$cache/target/built-from"
 npm ci --prefix ui/tools/bundle --no-audit --no-fund --loglevel=error
 node ui/tools/bundle/bundle.mjs "$cache/ui-bundle"
 
-# musl-tools and the musl target are added as root (a few seconds), then the
-# build runs as the runner's user, so the kept folder stays its own (HOME
-# away from root's: cargo reads its git config there to list a crate's files).
-docker run --rm \
+# The ci-rust stage alone, from the Dockerfile with no context (it copies
+# nothing): its pinned Rust image with musl-tools and the musl target, pinned
+# there too. The build runs in it as the runner's user, so the kept folder
+# stays its own (HOME away from root's: cargo reads its git config there to
+# list a crate's files).
+docker build -q --target ci-rust -t sentry-mate-ci-rust - < Dockerfile
+docker run --rm --user "$(id -u):$(id -g)" \
   -v "$PWD:/src:ro" -v "$cache:/cache" -w /src \
+  -e HOME=/tmp \
   -e CARGO_HOME=/cache/home -e CARGO_TARGET_DIR=/cache/target -e CARGO_TERM_COLOR=always -e CARGO_PROFILE_RELEASE_INCREMENTAL=true \
   -e SENTRY_MATE_UI_BUNDLE=/cache/ui-bundle \
   -e SENTRY_MATE_BUILD="${BUILD_NUMBER:-}" -e SENTRY_MATE_COMMIT="${GIT_SHA:-}" -e SENTRY_MATE_DATE="${BUILD_DATE:-}" \
-  -e TRIPLE="$triple" -e AS_USER="$(id -u)" -e AS_GROUP="$(id -g)" \
-  "$image" \
-  sh -ec 'apt-get -qq update && apt-get -qq install -y --no-install-recommends musl-tools >/dev/null
-    rustup target add "$TRIPLE"
-    exec env "CC_$TRIPLE=musl-gcc" HOME=/tmp setpriv --reuid="$AS_USER" --regid="$AS_GROUP" --clear-groups \
-      cargo build --release --locked -p sentry-mate --target "$TRIPLE" --timings'
+  sentry-mate-ci-rust \
+  cargo build --release --locked -p sentry-mate --target "$triple" --timings
 prune_incremental "$cache/target"
 # the slowest units of this build (the report itself is not kept)
 python3 - "$cache"/target/cargo-timings/cargo-timing.html <<'PY' || true

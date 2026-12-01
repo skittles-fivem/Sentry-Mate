@@ -161,7 +161,10 @@ What is known about that limit, from the Image workflow's runs (ubuntu-latest, 4
     on a machine where CI's test builds take as long as on CI; a build from nothing 255 s against 11.9 minutes. The
     binary is now built in the Dockerfile's `ci-rust` image (`rust:<same version>-slim`, pinned by digest) for
     `<arch>-unknown-linux-musl`, with Debian's `musl-tools` for `ring`'s C: the same Rust, target and command, a
-    static binary as before. `repo_hygiene.rs` fails when the two images' Rust versions differ. (Tried and not
+    static binary as before. The stage installs `musl-tools` at an exact Debian version and adds the musl target for
+    its own Rust, so nothing the build takes comes from an unpinned download (the crates are checked against
+    `Cargo.lock`; a Debian update of musl fails the stage until its `MUSL_VERSION` is bumped); the kept build folder is
+    named by the stage's lines. `repo_hygiene.rs` fails when the two images' Rust versions differ. (Tried and not
     taken: a lower `opt-level` for the release, 152 s at 1 and 209 s at 2 against 315 s at 3 for every workspace crate,
     which would change the binary; release builds without incremental, 178 s against 192 s for that push, but much
     slower for a small change.)
