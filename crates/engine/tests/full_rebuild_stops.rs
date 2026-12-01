@@ -975,6 +975,35 @@ fn api_data_stored_during_the_run_inside_a_span_noted_before_is_built_in_at_the_
     });
 }
 
+/// The switch deletes the car's note of the API data stored since its seed under the car's lock: an input's store,
+/// which adds its span to the note by a read and a write under that lock, cannot write it back in between.
+#[test]
+fn the_switch_deletes_the_note_of_the_api_data_stored_under_the_car_s_lock() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let (called, held) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let (c, h, e2) = (called.clone(), held.clone(), e.clone());
+        e.full_rebuild_since_seed_end_hook(Some(Arc::new(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            if e2.car_lock_held_for_tests(car) {
+                h.fetch_add(1, Ordering::SeqCst);
+            }
+        })));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        let r = full_done(&e).await;
+        e.full_rebuild_since_seed_end_hook(None);
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+        assert_eq!(called.load(Ordering::SeqCst), 1, "the switch never deleted the note");
+        assert_eq!(held.load(Ordering::SeqCst), 1, "the note was deleted without the car's lock");
+        assert!(k.db.kv().get("engine", &format!("car/{car}/api_since_seed")).unwrap().is_none());
+    });
+}
+
 /// The API data noted on the history in use, set to `spans` (made up: nothing built yet).
 fn set_api_noted(k: &Kit, car: u32, spans: &[(u64, u64)]) {
     k.db.kv().put("engine", &format!("car/{car}/api_dirty"), &serde_json::to_vec(spans).unwrap()).unwrap();

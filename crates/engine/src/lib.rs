@@ -466,6 +466,9 @@ pub(crate) struct Inner {
     pub(crate) full_exit_hook: Mutex<Option<full::ExitHook>>,
     /// Tests: called by the full rebuild's worker once a car is copied beside its history ([`Engine::full_seed`]).
     pub(crate) full_seed_hook: Mutex<Option<full::ExitHook>>,
+    /// Tests: called by the full rebuild's switch just before it deletes the car's note of the API data stored since
+    /// its seed.
+    pub(crate) full_since_seed_end_hook: Mutex<Option<full::ExitHook>>,
     /// Tests: called by a rebuild job just before it clears the narrow rebuilds' notes it did.
     pub(crate) job_clear_hook: Mutex<Option<full::ExitHook>>,
     /// Tests: the rebuild jobs about to start meet here once.
@@ -738,6 +741,7 @@ impl Engine {
                 job_crash_logs: Mutex::new(None),
                 full_exit_hook: Mutex::new(None),
                 full_seed_hook: Mutex::new(None),
+                full_since_seed_end_hook: Mutex::new(None),
                 job_clear_hook: Mutex::new(None),
                 job_start_hook: Mutex::new(None),
                 rebuilds_running: AtomicU64::new(0),

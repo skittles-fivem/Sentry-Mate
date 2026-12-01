@@ -1160,6 +1160,19 @@ impl Engine {
         std::thread::sleep(d);
     }
 
+    /// Whether the car's lock is held now (by any thread; tests).
+    #[doc(hidden)]
+    pub fn car_lock_held_for_tests(&self, car: CarId) -> bool {
+        matches!(self.car_lock(car).try_lock(), Err(std::sync::TryLockError::WouldBlock))
+    }
+
+    /// Calls `hook` from the full rebuild's switch just before it deletes the car's note of the API data stored since
+    /// its seed (tests: whether the car is held then).
+    #[doc(hidden)]
+    pub fn full_rebuild_since_seed_end_hook(&self, hook: Option<ExitHook>) {
+        *lock(&self.inner.full_since_seed_end_hook) = hook;
+    }
+
     /// The wait before a stopped switch is tried again the first time (tests: short).
     #[doc(hidden)]
     pub fn full_rebuild_retry_base_ms(&self, ms: u64) {
@@ -2182,9 +2195,18 @@ impl Engine {
         db.remove_shadow(SHADOW)?;
         // (the note of the API data stored since the seed kept until here: an attempt again after the records were
         // switched carries what was stored after the seed from it, as the first did. One left by a stop here goes
-        // as the run ends)
-        if let Err(err) = records::end_api_since_seed(db, car) {
-            tracing::warn!("full rebuild: car {car}'s note of the API data stored during the run stays: {err}");
+        // as the run ends. Deleted under the car's lock: an input's store adds its span to the note by a read and a
+        // write under that lock, and would write it back)
+        {
+            let l = self.car_lock(car);
+            let _held = lock(&l);
+            let hook = lock(&self.inner.full_since_seed_end_hook).clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+            if let Err(err) = records::end_api_since_seed(db, car) {
+                tracing::warn!("full rebuild: car {car}'s note of the API data stored during the run stays: {err}");
+            }
         }
         self.full_switch_step(SwitchStep::AfterSwitch)?;
         self.emit(Event::Rows {
