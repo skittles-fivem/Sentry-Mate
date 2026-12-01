@@ -703,7 +703,7 @@ def put_policy(req):
 def get_audit(req):
     """Newest first. group=<id>[,<id>] (an entry's group, "other" for a code the list lacks) and who=<account name>
     (who=*server: the entries the server made itself) filter before paging, so every page is full."""
-    from ..audit import GROUPS, car_of, group_of
+    from ..audit import GROUPS, car_of, group_of, said_of
     groups = req.list_param("group", allowed=GROUPS + ("other",))
     who = req.q("who")
     rows = []
@@ -720,7 +720,11 @@ def get_audit(req):
                     continue
             elif g not in ("sign-ins", "accounts", "settings"):
                 continue
-        rows.append(dict(e, group=g))
+        row = dict(e, group=g)
+        if not every and g == "accounts":
+            # an account's entry may name the cars it sees, and count them: only the code's own sentence
+            row["summary"] = said_of(e["action"])
+        rows.append(row)
     a, b = req.period()
     rows = [e for e in rows if a <= e["at_ms"] < b]
     if groups:

@@ -18,7 +18,8 @@ from __future__ import annotations
 
 from ..conventions import Response, json_bytes
 from ..errors import ApiError, bad_input, invalid
-from .tesla import reconfirm
+from ..errors import not_allowed
+from .tesla import every_car, reconfirm
 
 DAY = 86_400_000
 MIN = 60_000
@@ -277,7 +278,31 @@ def speed(logs_per_s):
     return {"logs_per_s": logs_per_s, "stage": "windows", "stage_share_pct": 72, "over_ms": 30000}
 
 
+EVERY_CAR = "Only an admin who sees every car can rebuild every car, or put off, pause or cancel the run."
+
+
+def shown_for(sees, v):
+    """The status as an admin of some cars may read it (the server's full_rebuild::shown_for): only their cars, `car`
+    only when theirs, only their cars' errors, no count of cars."""
+    v = dict(v)
+    v["cars"] = [c for c in v["cars"] if sees(c)]
+    v["version"] = dict(v["version"], stale_cars=[c for c in v["version"]["stale_cars"] if sees(c)])
+    v["history"] = [dict(h, cars=[c for c in h["cars"] if sees(c)]) for h in v["history"]]
+    if v["car"] is not None and not sees(v["car"]):
+        v["car"] = None
+    v["errors"] = [e for e in v["errors"] if e["car"] is not None and sees(e["car"])]
+    v["cars_done"] = v["cars_total"] = None
+    return v
+
+
 def status(req, car=None):
+    v = _status(req, car)
+    if not every_car(req):
+        v = shown_for(lambda c: req.store.sees(req.account, c), v)
+    return v
+
+
+def _status(req, car=None):
     st = req.store
     j = st.full_rebuild
     base = {"state": "idle", "id": None, "scope": None, "cars": [], "car": None, "cars_done": 0, "cars_total": 0,
@@ -377,6 +402,8 @@ def system_get(req):
 
 
 def system_post(req):
+    if not every_car(req):
+        raise not_allowed(EVERY_CAR)
     return _start(req, _cars(req), "all")
 
 
@@ -388,6 +415,8 @@ def _tonight(now):
 
 def system_patch(req):
     """PATCH { when: now | tonight | pause }: when the one under way goes on."""
+    if not every_car(req):
+        raise not_allowed(EVERY_CAR)
     st = req.store
     body = req.json(required=False)
     bad = {k: "Unknown field." for k in body if k != "when"}
@@ -419,6 +448,8 @@ def system_patch(req):
 
 
 def system_delete(req):
+    if not every_car(req):
+        raise not_allowed(EVERY_CAR)
     st = req.store
     body = req.json(required=False)
     if body:
@@ -438,7 +469,7 @@ def notices(req):
     if not req.is_admin:
         return []
     st = req.store
-    v = status(req)
+    v = _status(req)
     link = "/settings/server#full-rebuild"
     causes = v.get("causes") or []
     why = ""
