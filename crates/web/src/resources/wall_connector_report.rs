@@ -7,8 +7,8 @@
 //! charges that overlap the session and are not at another place (matched from the position as the places are now;
 //! no position, or a connector without a place: a place not known), and for a session going on their live values;
 //! one car is it, of several the only one known to be at the place or the clear best match of coverage, power and
-//! energy, else an unknown car's (with why). A DC charge is never a Wall Connector's. Once a session ended the car
-//! found is kept on it ([`remember`]).
+//! energy, else an unknown car's (with why). A DC charge is never a Wall Connector's. One car is never given to
+//! sessions of two connectors at once. Once a session ended the car found is kept on it ([`remember`]).
 //!
 //! **Who sees what.** Every signed-in account reads it, over the cars it may see: those cars' sessions in detail,
 //! nothing of the rest: other cars' sessions (and an unknown car's, for an account that does not see every car,
@@ -326,7 +326,24 @@ fn pick(cases: Vec<Case>) -> Result<Case, Why> {
     Err(Why::Several)
 }
 
-/// Every session of the connectors (one, or all) from `from` to `to`, with its car (see the module's notes).
+/// Two sessions of different connectors overlap so much that one car cannot have charged on both: they share more
+/// than [`SKEW_MS`] (the clocks, and a car moved from one to the other), or half of the shorter one.
+fn at_once(a: &Session, b: &Session) -> bool {
+    let shared = a.overlap_ms(b.start_ms, b.end_ms.unwrap_or(b.last_ms));
+    let len = |s: &Session| s.end_ms.unwrap_or(s.last_ms).saturating_sub(s.start_ms);
+    shared > 0 && shared.saturating_mul(2) >= len(a).min(len(b)).min(2 * SKEW_MS)
+}
+
+/// A session waiting for its car to be found: where it is in the list and the cars' cases for it.
+struct Open {
+    at: usize,
+    found: Vec<Case>,
+}
+
+/// Every session of the connectors (one, or all) from `from` to `to`, with its car (see the module's notes). One car
+/// is never given to sessions of two connectors at once: the car an admin gave or one kept is the session's alone,
+/// and of the sessions a car would be found for, the one it matches best has it (the others are worked out without
+/// it), whichever connector or window is asked for.
 pub(super) fn attributed(
     e: &Engine,
     svc: &WallConnectorService,
@@ -336,17 +353,19 @@ pub(super) fn attributed(
 ) -> Vec<Attributed> {
     let all_cars = engine::query::all_cars(e).unwrap_or_default();
     let places = e.places();
-    let mut out = Vec::new();
-    for (c, st) in svc.list().into_iter().filter(|(c, _)| only.is_none_or(|o| o == c.id)) {
+    let near = |s: &Session, from: u64, to: u64| s.start_ms < to && s.end_ms.unwrap_or(s.last_ms) >= from;
+    let mut out: Vec<Attributed> = Vec::new();
+    let mut open: Vec<Open> = Vec::new();
+    // every connector's sessions asked for and those a day either side (also of a connector not asked for): which
+    // session a charge goes with is told among all the sessions near it, and which connector's session a car is on
+    // among all connectors', whatever the connector or the window asked
+    for (c, st) in svc.list() {
         let Ok(sessions) = svc.sessions(&c.id) else { continue };
-        // the sessions asked for, and those a day either side: which session a charge goes with is told among all
-        // the sessions near it, whatever the window asked (a session at its edge gets the car it gets in a wider one)
-        let near = |s: &Session, from: u64, to: u64| s.start_ms < to && s.end_ms.unwrap_or(s.last_ms) >= from;
         let sessions: Vec<Session> = sessions
             .into_iter()
             .filter(|s| s.charged && near(s, from.saturating_sub(DAY_MS), to.saturating_add(DAY_MS)))
             .collect();
-        if !sessions.iter().any(|s| near(s, from, to)) {
+        if sessions.is_empty() {
             continue;
         }
         let cands: Vec<CarId> = if c.cars.is_empty() { all_cars.clone() } else { c.cars.clone() };
@@ -356,19 +375,18 @@ pub(super) fn attributed(
         );
         let place = c.place.and_then(|p| places.get(p));
         let chs = charges(e, &cands, place, lo, hi);
-        for s in sessions.iter().filter(|s| near(s, from, to)) {
-            let s = s.clone();
+        for s in &sessions {
             let of = |car: Option<CarId>| {
-                car.and_then(|car| cases(&s, &sessions, &chs, &[car]).pop())
+                car.and_then(|car| cases(s, &sessions, &chs, &[car]).pop())
                     .map_or((None, Vec::new(), false), |x| (x.charge, x.charges, x.at == At::Here))
             };
-            let (car, (charge, charges, here), how, why) = if s.assigned {
-                (s.car, of(s.car), How::Admin, None)
+            let (car, (charge, charges, here), how) = if s.assigned {
+                (s.car, of(s.car), How::Admin)
             } else if let Some(car) = s.car {
                 // kept when it ended
-                (Some(car), of(Some(car)), How::Auto, None)
+                (Some(car), of(Some(car)), How::Auto)
             } else {
-                let mut found = cases(&s, &sessions, &chs, &cands);
+                let mut found = cases(s, &sessions, &chs, &cands);
                 if s.is_open() && st.session.as_ref().is_some_and(|o| o.id == s.id) {
                     // a session going on: the cars that charge now say it at once, beside their charges so far
                     let power = st.vitals.as_ref().filter(|_| !c.paused).and_then(|v| v.power_kw());
@@ -384,21 +402,46 @@ pub(super) fn attributed(
                         }
                     }
                 }
-                match pick(found) {
-                    Ok(x) => {
-                        let here = x.at == At::Here;
-                        (Some(x.car), (x.charge, x.charges, here), How::Auto, None)
-                    }
-                    Err(w) => (None, (None, Vec::new(), false), How::Unknown, Some(w)),
-                }
+                open.push(Open { at: out.len(), found });
+                (None, (None, Vec::new(), false), How::Unknown)
             };
-            out.push(Attributed { connector: c.clone(), session: s, car, charge, charges, how, why, here });
+            out.push(Attributed {
+                connector: c.clone(),
+                session: s.clone(),
+                car,
+                charge,
+                charges,
+                how,
+                why: None,
+                here,
+            });
         }
     }
+    // the sessions whose car is to be found, the best match first: each takes a car no session of another connector
+    // at the same time has (an admin's word, one kept, or one found before it)
+    let best = |o: &Open| o.found.iter().filter(|x| x.strong).map(|x| x.score).fold(f64::NEG_INFINITY, f64::max);
+    open.sort_by(|a, b| best(b).total_cmp(&best(a)));
+    for o in open {
+        let s = &out[o.at];
+        let taken: Vec<CarId> = out
+            .iter()
+            .filter(|x| x.car.is_some() && x.connector.id != s.connector.id && at_once(&x.session, &s.session))
+            .filter_map(|x| x.car)
+            .collect();
+        let found: Vec<Case> = o.found.into_iter().filter(|x| !taken.contains(&x.car)).collect();
+        let a = &mut out[o.at];
+        match pick(found) {
+            Ok(x) => {
+                a.here = x.at == At::Here;
+                (a.car, a.charge, a.charges, a.how) = (Some(x.car), x.charge, x.charges, How::Auto);
+            }
+            Err(w) => a.why = Some(w),
+        }
+    }
+    out.retain(|a| only.is_none_or(|o| o == a.connector.id) && near(&a.session, from, to));
     out.sort_by_key(|a| std::cmp::Reverse(a.session.start_ms));
     out
 }
-
 /// Keeps the car of each session that ended in the last [`REMEMBER_FOR_MS`] and that no admin gave one, once it is
 /// found ([`attributed`]): from then on it no longer follows the cars' charges (a charge dated again by a rebuild
 /// does not move it). An admin's word still wins, and taking it back ("work it out again") lets it be found again.

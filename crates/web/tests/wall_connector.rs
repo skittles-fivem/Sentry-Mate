@@ -1296,6 +1296,47 @@ async fn an_uneven_split_of_a_charge_gives_both_sessions_the_car() {
     w.svc.stop();
 }
 
+/// One car cannot charge on two Wall Connectors at once: two connectors at one place (a power-sharing pair, both
+/// naming no car), the car charging on the first while a guest charges on the second, give the car to the first's
+/// session alone (the one it matches best); the second's is an unknown car's, also once the first's car is kept,
+/// and whichever connector the report is asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_car_is_not_given_to_two_connectors_sessions_at_once() {
+    let w = world().await;
+    let home = add_home(&w);
+    let a = format!("c{}", w.car);
+    let day = 1_780_000_000_000u64;
+    const H: u64 = 3_600_000;
+    const M: u64 = 60_000;
+    let add = |name: &str, host: &str| {
+        w.svc
+            .add(wallconnector::Draft { name: name.into(), host: host.into(), cars: vec![], place: Some(home.id) })
+            .unwrap()
+    };
+    let (w1, w2) = (add("Garage left", "127.0.0.1"), add("Garage right", "127.0.0.2"));
+    // the car: 18:00 to 22:00 on the first, 20 kWh into the pack; a guest on the second, 18:30 to 21:30, 15 kWh
+    w.db.upsert(w.car, &[home_charge(w.car, home.id, day, 4, 20.0)]).unwrap();
+    w.svc.store().put_session(&wall_session_at(&w1.id, day, 4, 22.0, 32.0)).unwrap();
+    w.svc.store().put_session(&wall_session_min(&w2.id, day + 30 * M, 180, 15.0)).unwrap();
+    let mut admin = w.s.admin().await;
+    let q = |c: &str| format!("/api/v1/wall-connector-report?connector={c}&from_ms={}&to_ms={}", day - H, day + 6 * H);
+    let unknown = (Value::Null, json!("unknown"), json!("no_charge"));
+    let check = |got: Vec<(u64, Value, Value, Value)>, want: (u64, Value, Value, Value)| assert_eq!(got, vec![want]);
+    for _ in 0..2 {
+        check(picks(&mut admin, &q(&w1.id)).await, (day, json!(a), json!("auto"), Value::Null));
+        check(
+            picks(&mut admin, &q(&w2.id)).await,
+            (day + 30 * M, unknown.0.clone(), unknown.1.clone(), unknown.2.clone()),
+        );
+        // the first's car kept: the second's still has none
+        web::resources::wall_connector::remember_cars_at(&w.s.app, day + 9 * H);
+    }
+    let all =
+        admin.get(&format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - H, day + 6 * H)).await.json();
+    assert_eq!(all["unknown"]["sessions"], 1, "{all}");
+    w.svc.stop();
+}
+
 /// A car at the connector's place is not picked on its times alone: its charge's energy must be not unlike the
 /// session's. A charge that ends a little into the next session is the first one's alone: how much they share is
 /// told on their own times (the clocks' skew lets a charge be found, it adds no time shared), and one charge is
