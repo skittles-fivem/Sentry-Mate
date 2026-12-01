@@ -116,6 +116,31 @@ async fn an_admin_of_some_cars_is_answered_the_same_for_a_hidden_car_and_a_missi
     assert_eq!(hidden, missing);
 }
 
+/// A name is one per server, also of an account an admin of some cars is not told of: a new account under it is
+/// refused (`409 name_taken`), with the same words whoever has it, saying nothing of an account or whose it is.
+#[tokio::test]
+async fn a_name_in_use_tells_an_admin_of_some_cars_nothing_of_whose_it_is() {
+    let s = TestServer::start(&[1, 2]).await;
+    let mut admin = s.admin().await;
+    let _ = s.watch(&mut admin, &[2]).await;
+    let mut some = s.admin_of(&mut admin, &[1]).await;
+    let mut answers = Vec::new();
+    // an account they are not told of, the owner (every car), and their own
+    for name in [WATCH, web::testkit::ADMIN, "fleet"] {
+        let r = some
+            .post(
+                "/api/v1/accounts",
+                json!({ "name": name, "password": PW, "role": "watch", "cars": ["c1"], "confirm_password": PW }),
+            )
+            .await;
+        assert_eq!((r.status, r.code().as_deref()), (409, Some("name_taken")), "{name}: {}", r.text());
+        let message = r.json()["error"]["message"].as_str().unwrap().to_string();
+        assert!(!message.contains("account") && !message.contains(name), "{message}");
+        answers.push(r.json());
+    }
+    assert!(answers.windows(2).all(|w| w[0] == w[1]), "{answers:?}");
+}
+
 /// The accounts list of an admin of some cars pages over the accounts they are told of alone: each page is full and
 /// its cursor names the last account it gives, never one they are not told of ("family" sorts before theirs, "owner"
 /// after), nor says that one is there.

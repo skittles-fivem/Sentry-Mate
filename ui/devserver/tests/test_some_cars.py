@@ -516,6 +516,21 @@ class SomeCarsAccounts(ServerCase):
         finally:
             self.a.json("DELETE", f"/api/v1/accounts/{acc['id']}", {"confirm_password": self.PW})
 
+    def test_2c_a_name_in_use_says_nothing_of_whose(self):
+        """A name is one per server, also of an account they are not told of: refused (409 name_taken) with the same
+        words whoever has it, saying nothing of an account or whose it is (as the server)."""
+        from mockapi.resources.auth import NAME_IN_USE
+        self.make("wow-hidden-name", ["c2"])
+        self.assertEqual(NAME_IN_USE, "That name can't be used here: pick another.")
+        errs = []
+        for name in ("wow-hidden-name", "fleet-acc"):
+            e = self.a.error("POST", "/api/v1/accounts", 409, "name_taken", body={
+                "name": name, "password": self.PW, "role": "watch", "cars": ["c1"], "confirm_password": self.PW})[0]
+            self.assertEqual(e["message"], NAME_IN_USE)
+            self.assertNotIn(name, e["message"])
+            errs.append(e)
+        self.assertEqual(errs[0], errs[1])
+
     def test_3_storage_is_for_every_car(self):
         for m, p in (("GET", "/api/v1/system/storage"), ("GET", "/api/v1/system/storage/detail"),
                      ("POST", "/api/v1/system/storage/compact")):

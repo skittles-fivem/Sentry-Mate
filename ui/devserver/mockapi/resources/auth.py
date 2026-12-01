@@ -462,6 +462,10 @@ def _every(req):
     return req.account["cars"] == "all"
 
 
+# a name in use, as an admin of some cars is told it (the server's accounts_admin::NAME_IN_USE)
+NAME_IN_USE = "That name can't be used here: pick another."
+
+
 def _account_seen(req, a):
     """An admin of every car is told of every account; an admin of some cars only of accounts whose cars are a list
     of cars they all see (one with "all" or with another car is not theirs to know of)."""
@@ -496,7 +500,9 @@ def create_account(req):
     _types(body, {"name": str, "password": str, "role": str})
     errs = _name_password_rules(st, body["name"], body["password"])
     if errs.get("name") == "That name is taken.":
-        raise conflict("name_taken", "That name is taken.")
+        # names are one per server, also of the accounts an admin of some cars is not told of: as the server, they
+        # are told the name is in use, not that an account has it, nor whose
+        raise conflict("name_taken", "That name is taken." if _every(req) else NAME_IN_USE)
     if body["role"] not in ("admin", "watch"):
         errs["role"] = "Must be admin or watch."
     cars = _cars_value(req, body.get("cars", "all"), errs)
@@ -547,6 +553,8 @@ def patch_account(req):
         # like the real server: an empty password means "keep the current one"
         body = {k: v for k, v in body.items() if k != "password"}
     errs.update(_name_password_rules(st, body.get("name"), body.get("password"), exclude=a["id"]))
+    if errs.get("name") == "That name is taken." and not _every(req):
+        errs["name"] = NAME_IN_USE
     if "role" in body and body["role"] not in ("admin", "watch"):
         errs["role"] = "Must be admin or watch."
     cars = _cars_value(req, body["cars"], errs) if "cars" in body else None

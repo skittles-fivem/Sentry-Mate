@@ -254,6 +254,9 @@ fn no_per_account_two_step(body: &JsonBody, f: &mut Fields) -> ApiResult<()> {
     Ok(())
 }
 
+/// A name in use, as an admin of some cars is told it: whose it is (an account they may not be told of) is not said.
+const NAME_IN_USE: &str = "That name can't be used here: pick another.";
+
 async fn create(
     State(app): State<AppState>,
     Admin(v): Admin,
@@ -280,7 +283,14 @@ async fn create(
     let out = app
         .blocking(move |app| {
             let new = NewAccount { name: &name, password: &password, role, cars };
-            let a = app.accounts.create_account(v2.signed_in(), Confirm::new(&confirm, code.as_deref()), new)?;
+            let a = app.accounts.create_account(v2.signed_in(), Confirm::new(&confirm, code.as_deref()), new).map_err(
+                |e| match e {
+                    // names are one per server, also of the accounts an admin of some cars is not told of: that the
+                    // name is in use is said (it must be), not that an account has it, nor whose
+                    accounts::Error::NameTaken if !v2.sees_every_car() => ApiError::conflict("name_taken", NAME_IN_USE),
+                    e => e.into(),
+                },
+            )?;
             let cars = app.accounts.car_access(a.id)?;
             Ok(account_json(app, &a, &cars))
         })
