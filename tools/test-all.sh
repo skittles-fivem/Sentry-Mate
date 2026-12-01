@@ -8,18 +8,20 @@
 #   tools/test-all.sh            formatting, lint, every Rust test, the UI checks
 #   tools/test-all.sh --slow     the same, and the slow tests the weekly run has (#[ignore]d ones)
 #   tools/test-all.sh --rust     only the Rust part        tools/test-all.sh --ui     only the UI part
+#   tools/test-all.sh --no-ui    skip the page checks and UI tests on purpose (without it, a missing Playwright fails the run)
 #
 # Optional speed-ups it uses when present: mold (sudo apt-get install mold), cargo-nextest
 # (cargo install cargo-nextest --locked), Playwright's Chromium (npx playwright install chromium) for the page checks.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-slow=0 rust=1 ui=1
+slow=0 rust=1 ui=1 no_ui=0
 for a in "$@"; do
   case "$a" in
     --slow) slow=1 ;;
     --rust) ui=0 ;;
     --ui) rust=0 ;;
+    --no-ui) no_ui=1 ;;
     *) echo "unknown option: $a" >&2; exit 2 ;;
   esac
 done
@@ -66,12 +68,22 @@ if [ $ui = 1 ]; then
   step "shared copies" python3 ui/tools/sync_shared.py --check
   step "shared UI tests" node --test ui/shared/tests
   step "Stream Deck tests" node --test ui/streamdeck/tests
-  step "dev server tests" bash -c 'cd ui/devserver && python3 -m unittest discover -s tests -q'
-  if node -e "require('playwright')" >/dev/null 2>&1 || [ -d node_modules/playwright ]; then
+  step "dev server tests" bash -c 'cd ui/devserver && python3 -m unittest discover -s tests -t . -q'
+  # require('playwright') ignores a global install (npm i -g), so point NODE_PATH at the global modules when the local require fails
+  have_pw() { node -e "require('playwright')" >/dev/null 2>&1; }
+  if ! have_pw && [ ! -d node_modules/playwright ]; then
+    gdir=$(npm root -g 2>/dev/null || true)
+    if [ -n "$gdir" ] && [ -d "$gdir/playwright" ]; then export NODE_PATH="$gdir${NODE_PATH:+:$NODE_PATH}"; fi
+  fi
+  if have_pw || [ -d node_modules/playwright ]; then
     step "page checks (pixel)" node ui/tools/check.js --pack instrument --pixel
     step "UI tests" node --test --test-concurrency="$ui_jobs" ui/tools/*.test.js
+  elif [ $no_ui = 1 ]; then
+    echo "== page checks and UI tests skipped on request (--no-ui)"
   else
-    echo "== page checks and UI tests skipped: Playwright is not installed (npm i -g playwright && npx playwright install chromium)"
+    echo "!! WARNING: page checks and UI tests were NOT run: Playwright is not installed (npm i -g playwright && npx playwright install chromium)." >&2
+    echo "!! This run fails because of it. Pass --no-ui to skip them on purpose." >&2
+    failed+=("page checks and UI tests (Playwright missing)")
   fi
 fi
 
