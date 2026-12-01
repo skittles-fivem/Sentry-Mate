@@ -940,6 +940,21 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
     let origin = |f: &str| from.get(f).map_or(model::Origin::Smo, |i| model::Origin::from(*i));
     let t = |f: &str| At(value_time(&times, f, at), origin(f));
     let tm = |f: &str| t(f).0;
+    // SMO's newest value in the Now: the car's newest CAN data
+    let smo_last = times
+        .iter()
+        .filter(|(f, _)| !from.contains_key(f.as_str()))
+        .map(|(_, t)| *t)
+        .max()
+        .or_else(|| n.as_ref().filter(|_| times.is_empty()).map(|n| n.at_ms));
+    // a CAN-only reading ([`model::CAN_READINGS`]) is the car's current one while it is no more than
+    // [`model::CAN_READING_STALE_MS`] older than the car's newest CAN data, as Sentry Six Manager shows them: past
+    // that the car stopped sending it (the pipeline clears it as newer CAN data comes; this covers a Now kept from
+    // before), and its old figure is not given, rather than dimmed with its age
+    let can = |x: Option<f64>, d: i32, f: &str| {
+        let at = t(f);
+        vf(x.filter(|_| smo_last.is_none_or(|l| at.0.saturating_add(model::CAN_READING_STALE_MS) >= l)), d, at)
+    };
     // each API input's newest values beside its samples, while they are the car's newest, in the order inputs win
     let fresh = |m: &tesla::ApiMeta| m.at_ms > 0 && m.at_ms + STALE_MS >= at;
     let mut beside: Vec<(At, tesla::ApiMeta)> = Vec::new();
@@ -1103,12 +1118,6 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
         inputs: {
             // each live input with its newest value: SMO's from its values in the Now, the API's from its newest
             // reading
-            let smo_last = times
-                .iter()
-                .filter(|(f, _)| !from.contains_key(f.as_str()))
-                .map(|(_, t)| *t)
-                .max()
-                .or_else(|| n.as_ref().filter(|_| times.is_empty()).map(|n| n.at_ms));
             let mut v = Vec::new();
             if let Some(t) = smo_last.filter(|_| n.is_some()) {
                 v.push(InputNow { input: model::Origin::Smo.into(), last_ms: Some(t), received_ms: None });
@@ -1158,19 +1167,19 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
         outside_c: vf(s.outside_temp_c, 1, t("outside_temp_c")),
         cabin_c: vf(s.inside_temp_c, 1, t("inside_temp_c")),
         battery_c: vf(s.battery_temp_c, 1, t("battery_temp_c")),
-        battery_inlet_c: vf(s.extra.battery_inlet_c, 1, t("extra.battery_inlet_c")),
-        powertrain_inlet_c: vf(s.extra.powertrain_inlet_c, 1, t("extra.powertrain_inlet_c")),
-        rear_motor_kw: vf(s.extra.rear_motor_kw, 1, t("extra.rear_motor_kw")),
-        front_motor_kw: vf(s.extra.front_motor_kw, 1, t("extra.front_motor_kw")),
-        rear_motor_c: vf(s.extra.rear_motor_c, 1, t("extra.rear_motor_c")),
-        front_motor_c: vf(s.extra.front_motor_c, 1, t("extra.front_motor_c")),
-        lv_dcdc_a: vf(s.extra.lv_dcdc_a, 1, t("extra.lv_dcdc_a")),
+        battery_inlet_c: can(s.extra.battery_inlet_c, 1, "extra.battery_inlet_c"),
+        powertrain_inlet_c: can(s.extra.powertrain_inlet_c, 1, "extra.powertrain_inlet_c"),
+        rear_motor_kw: can(s.extra.rear_motor_kw, 1, "extra.rear_motor_kw"),
+        front_motor_kw: can(s.extra.front_motor_kw, 1, "extra.front_motor_kw"),
+        rear_motor_c: can(s.extra.rear_motor_c, 1, "extra.rear_motor_c"),
+        front_motor_c: can(s.extra.front_motor_c, 1, "extra.front_motor_c"),
+        lv_dcdc_a: can(s.extra.lv_dcdc_a, 1, "extra.lv_dcdc_a"),
         // (to the hundredth as lv_v, and the 12 V battery's current to its 5 mA step: its state turns on 0.2 A, so a
         // tenth would read 0.15 A as 0.2)
-        lv_dcdc_v: vf(s.extra.lv_dcdc_v, 2, t("extra.lv_dcdc_v")),
-        lv_battery_a: vf(s.extra.lv_battery_a, 3, t("extra.lv_battery_a")),
-        set_speed_kph: vf(s.extra.set_speed_kph, 1, t("extra.set_speed_kph")),
-        speed_limit_kph: vf(s.extra.speed_limit_kph, 1, t("extra.speed_limit_kph")),
+        lv_dcdc_v: can(s.extra.lv_dcdc_v, 2, "extra.lv_dcdc_v"),
+        lv_battery_a: can(s.extra.lv_battery_a, 3, "extra.lv_battery_a"),
+        set_speed_kph: can(s.extra.set_speed_kph, 1, "extra.set_speed_kph"),
+        speed_limit_kph: can(s.extra.speed_limit_kph, 1, "extra.speed_limit_kph"),
         setpoint_left_c: None,
         setpoint_right_c: None,
         lv_v: vf(s.lv_voltage_v, 2, t("lv_voltage_v")),

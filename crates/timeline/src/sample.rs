@@ -12,6 +12,7 @@
 use crate::signals::{CHARGE_STATUS, Field, KEEP_CLIMATE, Kind, Table, charger_of, gear_of, table};
 use crate::vin::VinCollector;
 use model::{ChargeKind, Sample, SampleExtra, SocBasis, VinInfo};
+use std::collections::BTreeMap;
 
 /// How long values are held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +73,9 @@ pub struct SampleBuilder {
     params: SampleParams,
     /// Per wanted signal: its value as kept, and when (µs).
     slots: Vec<Option<(f64, u64)>>,
+    /// Per wanted signal: when it was last sent saying it has no reading (its value not available or out of range),
+    /// while that is its newest word (µs).
+    no_reading: Vec<Option<u64>>,
     /// The second being filled (s since 1970), and whether it is the first one (cut, so not given).
     second: Option<u64>,
     first: bool,
@@ -94,6 +98,7 @@ impl SampleBuilder {
             dbc: profile.dbc(),
             params,
             slots: vec![None; table.cands.len()],
+            no_reading: vec![None; table.cands.len()],
             second: None,
             first: true,
             out: Vec::new(),
@@ -139,7 +144,8 @@ impl SampleBuilder {
         ] {
             if let Some(cands) = self.table.by_series.get(series) {
                 for &i in cands {
-                    self.slots[i] = v.and_then(|v| self.table.cands[i].read_unbounded(v)).map(|v| (v, t));
+                    let read = v.and_then(|v| self.table.cands[i].read_unbounded(v));
+                    self.put(i, read, t);
                 }
             }
         }
@@ -161,7 +167,8 @@ impl SampleBuilder {
         self.tick(time_us);
         if let Some(cands) = self.table.by_series.get(series) {
             for &i in cands {
-                self.slots[i] = self.table.cands[i].read(value).map(|v| (v, time_us));
+                let read = self.table.cands[i].read(value);
+                self.put(i, read, time_us);
             }
         }
     }
@@ -195,7 +202,8 @@ impl SampleBuilder {
             }
             if let Some(value) = msg.signals[w.signal].value_in(bytes, mux_value) {
                 for &i in &w.cands {
-                    self.slots[i] = self.table.cands[i].read(value).map(|v| (v, frame.time_us));
+                    let read = self.table.cands[i].read(value);
+                    self.put(i, read, frame.time_us);
                 }
             }
         }
@@ -240,6 +248,35 @@ impl SampleBuilder {
             }
             Some(_) => {}
         }
+    }
+
+    /// A signal's newest word, sent at `t` (µs): its value as kept, or `None` for "no reading", which clears what was
+    /// held.
+    fn put(&mut self, i: usize, read: Option<f64>, t: u64) {
+        self.slots[i] = read.map(|v| (v, t));
+        self.no_reading[i] = read.is_none().then_some(t);
+    }
+
+    /// When the [`model::CAN_READINGS`] were last sent within their hold before `end_us` (ms, by name): for a field
+    /// with a value (`value`), when its best signal with one sent it; for one without, when one of its signals last
+    /// said it has no reading (SNA). A field neither sent is left out.
+    fn signal_times(&self, end_us: u64, readings: &[(&str, Field, Option<f64>)]) -> BTreeMap<String, u64> {
+        let hold = self.params.hold_ms.saturating_mul(1000);
+        let mut out = BTreeMap::new();
+        for &(name, field, value) in readings {
+            let t = match value {
+                Some(_) => self.best_cand(field, end_us).and_then(|(_, _, i)| self.slots[i]).map(|(_, t)| t),
+                None => self.table.fields[field as usize]
+                    .iter()
+                    .filter_map(|&i| self.no_reading[i])
+                    .filter(|t| end_us.saturating_sub(*t) <= hold)
+                    .max(),
+            };
+            if let Some(t) = t {
+                out.insert(name.to_string(), t / 1000);
+            }
+        }
+        out
     }
 
     /// A slot's value if it was sent within `hold` before `end_us`.
@@ -383,7 +420,33 @@ impl SampleBuilder {
             .filter_map(|(f, src)| num(f).filter(|a| *a > 0.0).map(|a| (a, src)))
             .min_by(|a, b| a.0.total_cmp(&b.0));
 
+        // the CAN-only readings, with when each signal was last sent (or said it has no reading)
+        let readings = [
+            ("battery_inlet_c", Field::BattInletTemp),
+            ("powertrain_inlet_c", Field::PtInletTemp),
+            ("rear_motor_kw", Field::RearMotorPower),
+            ("front_motor_kw", Field::FrontMotorPower),
+            ("rear_motor_c", Field::RearMotorTemp),
+            ("front_motor_c", Field::FrontMotorTemp),
+            ("lv_dcdc_a", Field::LvDcdcAmps),
+            ("lv_dcdc_v", Field::LvDcdcVolts),
+            ("lv_battery_a", Field::LvBattAmps),
+            ("set_speed_kph", Field::SetSpeed),
+            ("speed_limit_kph", Field::SpeedLimit),
+        ]
+        .map(|(name, f)| (name, f, num(f)));
+        let mut signal_ms = self.signal_times(end_us, &readings);
+        let reading = |name: &str| readings.iter().find(|r| r.0 == name).and_then(|r| r.2);
+        // the speed limit in the car's own units: only once the car has said which (until then it is no reading,
+        // and no SNA either)
+        let speed_limit_kph = reading("speed_limit_kph")
+            .and_then(|l| flag(Field::DistanceMiles).map(|mi| if mi { l * crate::units::KM_PER_MI } else { l }));
+        if speed_limit_kph.is_none() && reading("speed_limit_kph").is_some() {
+            signal_ms.remove("speed_limit_kph");
+        }
+
         SampleExtra {
+            signal_ms,
             paint: config(Field::Paint),
             wheels: config(Field::Wheels),
             spoiler: config(Field::Spoiler),
@@ -395,19 +458,17 @@ impl SampleBuilder {
             display_on: flag(Field::Display),
             accessory_power: flag(Field::AccessoryPower),
             parking_brake: flag(Field::ParkBrake),
-            battery_inlet_c: num(Field::BattInletTemp),
-            powertrain_inlet_c: num(Field::PtInletTemp),
-            rear_motor_kw: num(Field::RearMotorPower),
-            front_motor_kw: num(Field::FrontMotorPower),
-            rear_motor_c: num(Field::RearMotorTemp),
-            front_motor_c: num(Field::FrontMotorTemp),
-            lv_dcdc_a: num(Field::LvDcdcAmps),
-            lv_dcdc_v: num(Field::LvDcdcVolts),
-            lv_battery_a: num(Field::LvBattAmps),
-            set_speed_kph: num(Field::SetSpeed),
-            // in the car's own units: only once the car has said which
-            speed_limit_kph: num(Field::SpeedLimit)
-                .and_then(|l| flag(Field::DistanceMiles).map(|mi| if mi { l * crate::units::KM_PER_MI } else { l })),
+            battery_inlet_c: reading("battery_inlet_c"),
+            powertrain_inlet_c: reading("powertrain_inlet_c"),
+            rear_motor_kw: reading("rear_motor_kw"),
+            front_motor_kw: reading("front_motor_kw"),
+            rear_motor_c: reading("rear_motor_c"),
+            front_motor_c: reading("front_motor_c"),
+            lv_dcdc_a: reading("lv_dcdc_a"),
+            lv_dcdc_v: reading("lv_dcdc_v"),
+            lv_battery_a: reading("lv_battery_a"),
+            set_speed_kph: reading("set_speed_kph"),
+            speed_limit_kph,
             keep_climate: word(Field::KeepClimate, &KEEP_CLIMATE),
             door_fl: flag(Field::DoorFl),
             door_fr: flag(Field::DoorFr),

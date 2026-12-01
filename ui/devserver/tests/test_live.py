@@ -409,13 +409,24 @@ class OffCan(ServerCase):
 
 
 class CanExtras(unittest.TestCase):
-    """The mock's CAN-only drive values follow the server: no frame clears the set speed or the limit, so a parked
-    car's Now has the last drive's, from when it ended (the pages show them only while driving and current)."""
+    """The mock's CAN-only drive values follow the server: a parked car's Now has the last drive's set speed and limit
+    with their own time while they are within 5 minutes of its newest CAN data, then null."""
 
-    def test_parked_keeps_the_last_drives_set_speed_and_limit(self):
-        x = live._can_extras(True, False, {}, 9_000_000, 5_000_000)
+    def test_parked_keeps_the_last_drives_set_speed_and_limit_for_five_minutes(self):
+        x = live._can_extras(True, False, {}, 9_000_000, 8_800_000)
         self.assertEqual((x["set_speed_kph"], x["speed_limit_kph"]),
-                         ({"value": 105.0, "at_ms": 5_000_000}, {"value": 100.0, "at_ms": 5_000_000}))
+                         ({"value": 105.0, "at_ms": 8_800_000}, {"value": 100.0, "at_ms": 8_800_000}))
+        x = live._can_extras(True, False, {}, 9_000_000, 5_000_000)
+        self.assertEqual((x["set_speed_kph"], x["speed_limit_kph"]), (None, None), "over 5 minutes older")
+        self.assertEqual(x["powertrain_inlet_c"]["at_ms"], 9_000_000)
         d = live._can_extras(True, True, {"power_kw": 40.0}, 9_000_000, 5_000_000)
         self.assertEqual(d["set_speed_kph"], {"value": 105.0, "at_ms": 9_000_000})
         self.assertIsNone(live._can_extras(False, True, {}, 9_000_000, 5_000_000)["set_speed_kph"], "CAN only")
+
+    def test_a_reading_more_than_five_minutes_older_than_the_newest_can_data_is_null(self):
+        o = {"battery_inlet_c": {"value": 22.0, "at_ms": 1_000_000}, "rear_motor_c": {"value": 40.0, "at_ms": 1_300_000},
+             "battery_c": {"value": 12.0, "at_ms": 900_000}, "lv_dcdc_a": None}
+        live.drop_stale_can(o, 1_300_001)
+        self.assertIsNone(o["battery_inlet_c"])
+        self.assertEqual(o["rear_motor_c"]["value"], 40.0)
+        self.assertEqual(o["battery_c"]["value"], 12.0, "not a CAN-only reading")

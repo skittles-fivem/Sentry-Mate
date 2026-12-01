@@ -64,15 +64,20 @@ fn a_value_with_no_time_of_its_own_never_looks_as_new_as_the_now() {
     let t = crate::now_ms() / 1_000 * 1_000 - 3_000;
     // a live frame: the outside temperature is noted at the frame's time
     k.e.note_now_live(k.car, &[frame(t, 12.0, None)], Input::Smo).unwrap();
-    // an inlet reading in the stored Now with no time noted for it (a Now taken in without its times)
-    edit_now(&k, |n| n.sample.extra.battery_inlet_c = Some(33.0));
+    // a cabin and an inlet reading in the stored Now with no time noted for them (a Now taken in without its times)
+    edit_now(&k, |n| {
+        n.sample.inside_temp_c = Some(21.0);
+        n.sample.extra.battery_inlet_c = Some(33.0);
+    });
     let v = now_view(&k.e, k.car).unwrap();
     let outside = v.outside_c.unwrap();
     assert_eq!((outside.value, outside.at_ms), (12.0, t), "a value with a time keeps it");
-    let inlet = v.battery_inlet_c.unwrap();
-    assert_eq!(inlet.value, 33.0, "the value is kept, not dropped");
-    assert!(inlet.at_ms < t, "{} is not older than the Now's {t}", inlet.at_ms);
-    assert_eq!(inlet.at_ms, t - STALE_MS, "an hour older than the Now: stale for every age shown");
+    let cabin = v.cabin_c.unwrap();
+    assert_eq!(cabin.value, 21.0, "the value is kept, not dropped");
+    assert!(cabin.at_ms < t, "{} is not older than the Now's {t}", cabin.at_ms);
+    assert_eq!(cabin.at_ms, t - STALE_MS, "an hour older than the Now: stale for every age shown");
+    // a CAN-only reading that old against the car's newest CAN data is not the car's current one: none
+    assert!(v.battery_inlet_c.is_none(), "{:?}", v.battery_inlet_c);
 }
 
 #[test]
@@ -150,4 +155,64 @@ fn a_charge_the_live_path_sees_during_a_days_hold_keeps_its_times_through_the_da
     k.e.now_hold(false);
     k.e.hold_car(None);
     check("written");
+}
+
+/// A CAN frame of the car at `t_ms` with the battery's temperature (0x332) only.
+fn pack_frame(t_ms: u64) -> Sample {
+    Sample { t_ms, battery_temp_c: Some(21.5), ..Sample::default() }
+}
+
+/// A CAN sample at `t_ms` whose battery inlet signal (0x321) was last sent at `sent_ms`: with `inlet`, a reading;
+/// `None`, an SNA (raw 1023).
+fn inlet_frame(t_ms: u64, sent_ms: u64, inlet: Option<f64>) -> Sample {
+    let mut s = pack_frame(t_ms);
+    s.extra.battery_inlet_c = inlet;
+    s.extra.signal_ms.insert("battery_inlet_c".into(), sent_ms);
+    s
+}
+
+#[test]
+fn an_sna_of_the_battery_inlet_clears_the_nows_reading() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 20_000;
+    // 22.0 °C received half a second into the second, held in the next samples
+    k.e.note_now_live(
+        k.car,
+        &[inlet_frame(t, t + 500, Some(22.0)), inlet_frame(t + 3_000, t + 500, Some(22.0))],
+        Input::Smo,
+    )
+    .unwrap();
+    let v = now_view(&k.e, k.car).unwrap();
+    let inlet = v.battery_inlet_c.unwrap();
+    assert_eq!((inlet.value, inlet.at_ms), (22.0, t + 500), "at the time the signal was received, not the sample's");
+    // the car then sends 0x321 saying SNA: no reading, from then on
+    k.e.note_now_live(k.car, &[inlet_frame(t + 4_000, t + 4_200, None)], Input::Smo).unwrap();
+    let n = k.e.db().entry(k.car).unwrap().and_then(|x| x.summary.now).unwrap();
+    assert_eq!(n.sample.extra.battery_inlet_c, None, "the SNA clears the stored Now's");
+    assert!(n.sample.extra.signal_ms.is_empty(), "the Now keeps no signal times of its own");
+    assert!(now_view(&k.e, k.car).unwrap().battery_inlet_c.is_none());
+    // a frame that does not carry the inlet at all leaves it as it is; a later reading comes back
+    k.e.note_now_live(k.car, &[pack_frame(t + 5_000)], Input::Smo).unwrap();
+    assert!(now_view(&k.e, k.car).unwrap().battery_inlet_c.is_none());
+    k.e.note_now_live(k.car, &[inlet_frame(t + 6_000, t + 6_100, Some(10.875))], Input::Smo).unwrap();
+    let inlet = now_view(&k.e, k.car).unwrap().battery_inlet_c.unwrap();
+    assert_eq!((inlet.value, inlet.at_ms), (10.875, t + 6_100));
+}
+
+#[test]
+fn a_battery_inlet_reading_six_minutes_older_than_the_cars_newest_can_data_is_not_its_current_one() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 10 * 60_000;
+    k.e.note_now_live(k.car, &[inlet_frame(t, t, Some(22.0))], Input::Smo).unwrap();
+    // 0x321 stops; 0x332 goes on every second for six minutes
+    let pack: Vec<Sample> = (1..=360).map(|s| pack_frame(t + s * 1_000)).collect();
+    k.e.note_now_live(k.car, &pack[..240], Input::Smo).unwrap();
+    let inlet = now_view(&k.e, k.car).unwrap().battery_inlet_c.unwrap();
+    assert_eq!((inlet.value, inlet.at_ms), (22.0, t), "four minutes on: still the car's, with its own time");
+    k.e.note_now_live(k.car, &pack[240..], Input::Smo).unwrap();
+    let v = now_view(&k.e, k.car).unwrap();
+    assert!(v.battery_inlet_c.is_none(), "six minutes on: {:?}", v.battery_inlet_c);
+    assert_eq!(v.battery_c.unwrap().at_ms, t + 360_000);
+    let n = k.e.db().entry(k.car).unwrap().and_then(|x| x.summary.now).unwrap();
+    assert_eq!(n.sample.extra.battery_inlet_c, None, "the stored Now (MQTT, the deck) has none either");
 }

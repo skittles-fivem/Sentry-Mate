@@ -962,7 +962,35 @@ pub struct SampleExtra {
     /// What the thermal system asks of the waste heat (`VCFRONT_wasteHeatRequestType`: 0 none, 1 partial, 2 full).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waste_heat_type: Option<u8>,
+    /// For the [`CAN_READINGS`] (by name): when the car last sent the signal (ms), within its hold. With the value
+    /// there, the time the value was received (a value is held a few seconds, so it may be older than the sample);
+    /// with the value `None`, the car sent the signal saying it has no reading (SNA), unlike a signal not sent at
+    /// all, which is not listed. Only a CAN sample has it; the car's Now never keeps it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub signal_ms: std::collections::BTreeMap<String, u64>,
 }
+
+/// The [`SampleExtra`] values only the car's CAN bus gives (no API input sends them), by name: the coolant inlets,
+/// the drive units' power and temperatures, the 12 V system and the speeds. A reading the car says it has none of
+/// (SNA) clears the car's Now's, and the Now does not keep one more than [`CAN_READING_STALE_MS`] older than the
+/// car's newest CAN data (as Sentry Six Manager shows them).
+pub const CAN_READINGS: &[&str] = &[
+    "battery_inlet_c",
+    "powertrain_inlet_c",
+    "rear_motor_kw",
+    "front_motor_kw",
+    "rear_motor_c",
+    "front_motor_c",
+    "lv_dcdc_a",
+    "lv_dcdc_v",
+    "lv_battery_a",
+    "set_speed_kph",
+    "speed_limit_kph",
+];
+
+/// How much older than the car's newest CAN data a [`CAN_READINGS`] value may be and still be the car's current one
+/// (ms): five minutes.
+pub const CAN_READING_STALE_MS: u64 = 300_000;
 
 /// The AC phases in use from the phase count the Tesla API gives (`charger_phases`, which TeslaFi and TeslaMate pass
 /// on as it is): it says 2 for a three-phase charge. `None` for a count that is none (0, more than 3).

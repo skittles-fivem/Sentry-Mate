@@ -3280,15 +3280,19 @@ fn overlay(
     input: Input,
     order: &model::SourceOrder,
 ) {
-    let note = |field: &str,
-                at: &mut std::collections::BTreeMap<String, u64>,
-                from: &mut std::collections::BTreeMap<String, Input>| {
-        at.insert(field.to_string(), s.t_ms);
+    let note_at = |field: &str,
+                   t: u64,
+                   at: &mut std::collections::BTreeMap<String, u64>,
+                   from: &mut std::collections::BTreeMap<String, Input>| {
+        at.insert(field.to_string(), t);
         match input {
             Input::Smo => from.remove(field),
             other => from.insert(field.to_string(), other),
         };
     };
+    let note = |field: &str,
+                at: &mut std::collections::BTreeMap<String, u64>,
+                from: &mut std::collections::BTreeMap<String, Input>| note_at(field, s.t_ms, at, from);
     macro_rules! take {
         ($($f:ident),*) => { $(
             if s.$f.is_some() && newer(stringify!($f), s.t_ms, input, at, from, order) {
@@ -3370,15 +3374,28 @@ fn overlay(
             }
         )* };
     }
-    take_extra_text!(paint, wheels, spoiler, roof, keep_climate, charge_status, charge_limit_source);
-    take_extra!(
-        right_hand_drive,
-        heading_deg,
-        sentry_mode,
-        service_mode,
-        display_on,
-        accessory_power,
-        parking_brake,
+    // the CAN-only readings ([`model::CAN_READINGS`]): each at the time its signal was received (held a few seconds,
+    // it may be older than the sample); an SNA the car sent clears the kept one, at its own time; and the car's newer
+    // CAN data leaves no reading more than [`model::CAN_READING_STALE_MS`] older than itself (the signal stopped:
+    // the car's coolant or speeds are not what they were then; Sentry Six Manager shows none either). An API's
+    // sample never says anything of them.
+    macro_rules! take_can {
+        ($($f:ident),*) => { $(
+            let field = concat!("extra.", stringify!($f));
+            let sent = s.extra.signal_ms.get(stringify!($f)).copied();
+            let t = sent.unwrap_or(s.t_ms);
+            if (s.extra.$f.is_some() || sent.is_some()) && newer(field, t, input, at, from, order) {
+                to.extra.$f = s.extra.$f;
+                note_at(field, t, at, from);
+            } else if input == Input::Smo
+                && to.extra.$f.is_some()
+                && at.get(field).copied().unwrap_or(to.t_ms).saturating_add(model::CAN_READING_STALE_MS) < s.t_ms
+            {
+                to.extra.$f = None;
+            }
+        )* };
+    }
+    take_can!(
         battery_inlet_c,
         powertrain_inlet_c,
         rear_motor_kw,
@@ -3389,7 +3406,17 @@ fn overlay(
         lv_dcdc_v,
         lv_battery_a,
         set_speed_kph,
-        speed_limit_kph,
+        speed_limit_kph
+    );
+    take_extra_text!(paint, wheels, spoiler, roof, keep_climate, charge_status, charge_limit_source);
+    take_extra!(
+        right_hand_drive,
+        heading_deg,
+        sentry_mode,
+        service_mode,
+        display_on,
+        accessory_power,
+        parking_brake,
         door_fl,
         door_fr,
         door_rl,

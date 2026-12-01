@@ -365,3 +365,85 @@ fn the_battery_coolant_inlet_is_gone_after_its_hold_when_0x321_stops_while_0x332
     assert!(s.contains_key(&13), "the other frames went on making samples");
     assert_eq!(s[&13].extra.battery_inlet_c, None, "an old reading does not stay for good");
 }
+
+/// When the sample says the battery inlet's signal was last sent (ms), if it does.
+fn inlet_sent(s: &model::Sample) -> Option<u64> {
+    s.extra.signal_ms.get("battery_inlet_c").copied()
+}
+
+#[test]
+fn the_battery_coolant_inlet_values_of_0x321_and_its_sna_seen_apart_from_not_sent() {
+    let mut b = Bench::new();
+    raw(&mut b, 0.5, 0, 0x332, [0; 8]);
+    // each second one 0x321: 0x1F0 = 496, 0x197 = 407, 0x196 = 406, SNA, 0x140 = 320, 0
+    let frames: [[u8; 2]; 6] = [[0xF0, 0x01], [0x97, 0x01], [0x96, 0x01], [0xFF, 0x03], [0x40, 0x01], [0x00, 0x00]];
+    for (k, [lo, hi]) in frames.into_iter().enumerate() {
+        raw(&mut b, k as f64 + 1.5, 0, 0x321, [lo, hi, 0, 0, 0, 0, 0, 0]);
+    }
+    // then 0x332 alone, past the hold
+    for k in 7..15 {
+        raw(&mut b, f64::from(k) + 0.5, 0, 0x332, [0; 8]);
+    }
+    let s = b.finish();
+    let got = |k: u64| (s[&k].extra.battery_inlet_c, inlet_sent(&s[&k]));
+    let sent = |t_s: u64| Some(common::T0 + t_s * 1000 + 500);
+    assert_eq!(got(1), (Some(22.0), sent(1)));
+    assert_eq!(got(2), (Some(10.875), sent(2)));
+    assert_eq!(got(3), (Some(10.75), sent(3)));
+    assert_eq!(got(4), (None, sent(4)), "1023: the car sent it, saying SNA");
+    assert_eq!(got(5), (Some(0.0), sent(5)));
+    assert_eq!(got(6), (Some(-40.0), sent(6)));
+    // held: the value with the time it was received, not the sample's
+    assert_eq!(got(9), (Some(-40.0), sent(6)));
+    // past the hold: not sent, which is not an SNA
+    assert_eq!(got(13), (None, None));
+    assert_eq!(s[&0].extra.signal_ms.get("battery_inlet_c"), None, "nothing sent yet");
+}
+
+#[test]
+fn an_sna_is_held_as_long_as_a_value_and_a_new_value_replaces_it() {
+    let mut b = Bench::new();
+    raw(&mut b, 0.5, 0, 0x332, [0; 8]);
+    raw(&mut b, 1.5, 0, 0x321, [0xF0, 0x01, 0, 0, 0, 0, 0, 0]);
+    raw(&mut b, 2.5, 0, 0x321, [0xFF, 0x03, 0, 0, 0, 0, 0, 0]);
+    for k in 3..10 {
+        raw(&mut b, f64::from(k) + 0.5, 0, 0x332, [0; 8]);
+    }
+    raw(&mut b, 10.5, 0, 0x321, [0x96, 0x01, 0, 0, 0, 0, 0, 0]);
+    let s = b.finish();
+    let sna = Some(common::T0 + 2_500);
+    assert_eq!((s[&2].extra.battery_inlet_c, inlet_sent(&s[&2])), (None, sna));
+    assert_eq!((s[&7].extra.battery_inlet_c, inlet_sent(&s[&7])), (None, sna), "the SNA within its hold");
+    assert_eq!(inlet_sent(&s[&8]), None, "past its hold");
+    assert_eq!((s[&10].extra.battery_inlet_c, inlet_sent(&s[&10])), (Some(10.75), Some(common::T0 + 10_500)));
+}
+
+#[test]
+fn one_0x321_with_the_battery_inlet_and_the_powertrain_inlets_sna() {
+    let mut b = Bench::new();
+    raw(&mut b, 0.5, 0, 0x332, [0; 8]);
+    // 32 bits 0x1FFFFD97: bits 0-9 0x197 (10.875 °C), bits 10-20 0x7FF (2047, the powertrain inlet's SNA)
+    raw(&mut b, 1.5, 0, 0x321, [0x97, 0xFD, 0xFF, 0x1F, 0, 0, 0, 0]);
+    raw(&mut b, 2.5, 0, 0x332, [0; 8]);
+    let s = b.finish();
+    let x = &s[&1].extra;
+    assert_eq!((x.battery_inlet_c, x.powertrain_inlet_c), (Some(10.875), None));
+    let t = Some(common::T0 + 1_500);
+    assert_eq!((x.signal_ms.get("battery_inlet_c").copied(), x.signal_ms.get("powertrain_inlet_c").copied()), (t, t));
+}
+
+#[test]
+fn the_same_0x321_on_the_chassis_bus_gives_nothing() {
+    let mut b = Bench::new();
+    raw(&mut b, 0.5, 0, 0x332, [0; 8]);
+    // 0x321 is a vehicle-bus message: on can1 it is someone else's frame
+    raw(&mut b, 1.5, 1, 0x321, [0x97, 0xFD, 0xFF, 0x1F, 0, 0, 0, 0]);
+    raw(&mut b, 2.5, 1, 0x321, [0xF0, 0x01, 0, 0, 0, 0, 0, 0]);
+    raw(&mut b, 3.5, 0, 0x332, [0; 8]);
+    let s = b.finish();
+    for k in [1, 2, 3] {
+        let x = &s[&k].extra;
+        assert_eq!((x.battery_inlet_c, x.powertrain_inlet_c), (None, None), "second {k}");
+        assert!(x.signal_ms.is_empty(), "second {k}: {:?}", x.signal_ms);
+    }
+}
