@@ -767,6 +767,31 @@ fn audit_ends(app: &AppState, e: &Engine) {
     }
 }
 
+/// Causes in words, for an audit entry: "Server updated: ...; Asked for by root".
+fn why_of(causes: &[Cause]) -> String {
+    causes.iter().map(|c| c.text.trim_end_matches('.')).collect::<Vec<_>>().join("; ")
+}
+
+/// The audit entry of a full rebuild planned for a new version: `of` what (a car's name, "every car"), `r` the run
+/// (of that car alone, [`engine::full_view::seen_by`], for its entry on the car, whose causes then name no one: who
+/// asked is an account its admins may not be told of), and when it starts as `r` waits at `now`.
+fn planned_words(of: &str, r: &FullRecord, now: u64, unnamed: bool) -> String {
+    let mut causes = Vec::new();
+    for c in &r.causes {
+        Cause::add(&mut causes, if unnamed && c.code == "owner" { Cause::owner(None) } else { c.clone() });
+    }
+    let when = match r.hold_now(now) {
+        Some(h) if h.kind == HoldKind::Paused => "it waits, paused, until an admin starts it".to_string(),
+        Some(h) if h.kind == HoldKind::Tonight => "it waits for tonight".to_string(),
+        Some(h) => format!(
+            "it starts in {} min unless an admin chooses otherwise",
+            h.until_ms.map_or(0, |u| u.saturating_sub(now)).div_ceil(60_000)
+        ),
+        None => "it started at once".to_string(),
+    };
+    format!("Planned a full rebuild of {of} ({}): {when}.", why_of(&causes))
+}
+
 /// One look: the ends of a full rebuild into the audit log, and the one a new version calls for started.
 pub fn watch_once(app: &AppState) {
     let Ok(e) = app.service::<Engine>() else { return };
@@ -782,27 +807,22 @@ pub fn watch_once(app: &AppState) {
     let stale = e.version_stale();
     match e.full_rebuild_auto_plan(e.full_rebuild_grace_ms()) {
         Ok(Some(r)) => {
-            let when = match r.hold {
-                Some(_) => format!(
-                    "it starts in {} min unless an admin chooses otherwise",
-                    e.full_rebuild_grace_ms().div_ceil(60_000)
-                ),
-                None => "it started at once".to_string(),
-            };
-            let why_of =
-                |causes: &[Cause]| causes.iter().map(|c| c.text.trim_end_matches('.')).collect::<Vec<_>>().join("; ");
-            // each car's on the car, with its own causes (a run of it alone would be planned so)
+            let now = app.now();
+            // each car's on the car, as a run of it alone would be planned: that run's causes (naming no one: the
+            // car's admins read it) and its wait
             for c in stale {
-                let Some(p) = r.parts.iter().rev().find(|p| p.car == c && p.end.is_none()) else { continue };
-                let summary = format!("Planned a full rebuild of {} ({}): {when}.", app.car_name(c), why_of(&p.causes));
+                let Some(v) = engine::full_view::seen_by(&r, &|x| x == c).filter(FullRecord::running) else { continue };
+                let summary = planned_words(&app.car_name(c), &v, now, true);
                 let details = crate::ctx::audit_details(Some(&target("car", Some(c), "")), &summary);
                 if let Err(err) = app.accounts.audit().record(None, None, "car-full-rebuild", &details) {
                     tracing::warn!("audit: {err}");
                 }
             }
+            // the run planned as a whole (for the admins who see every car): the one after a run being cancelled
+            let r = if r.cancel { r.from_queue(r.id + 1, r.version.clone(), now).unwrap_or(r) } else { r };
             let why = why_of(&r.causes);
             if of_many(&r) {
-                let summary = format!("Planned a full rebuild of {} ({why}): {when}.", of_words(app, &r));
+                let summary = planned_words(&of_words(app, &r), &r, now, false);
                 let details = crate::ctx::audit_details(None, &summary);
                 if let Err(err) = app.accounts.audit().record(None, None, "car-full-rebuild", &details) {
                     tracing::warn!("audit: {err}");
@@ -1169,6 +1189,46 @@ mod tests {
         let v = seen_json(None, &h, 0, json!({}), None);
         assert_eq!(v["history"].as_array().map(Vec::len), Some(HISTORY_SHOWN), "{v}");
         assert!(v["history"].as_array().into_iter().flatten().all(|x| x["cars"] == json!(["c1"])), "{v}");
+    }
+
+    /// A new version's plan as it is written on a car: the run of that car alone, its causes naming no one (an admin
+    /// asked for the car first: who is an account its admins may not be told of), and its own wait (a car the plan
+    /// adds to a run under way waits its grace, as alone; one already to do in it goes on with the run).
+    #[test]
+    fn a_planned_run_on_a_car_names_no_one_and_says_its_own_wait() {
+        let grace = engine::full::Hold { kind: HoldKind::Grace, until_ms: Some(2_000 + 600_000) };
+        let mut r = FullRecord::begin(
+            1,
+            vec![(2, Vec::new())],
+            false,
+            Reason::Owner,
+            Some("alice".into()),
+            None,
+            "v".into(),
+            1_000,
+        );
+        r.take_in(
+            vec![(1, vec![Cause::owner(Some("alice"))])],
+            false,
+            Reason::Owner,
+            Some("alice".into()),
+            None,
+            1_500,
+        );
+        let update = Cause::new("server_update", "Server updated: made up.");
+        let asks = vec![(1, vec![update.clone()]), (3, vec![update])];
+        r.take_in(asks, false, Reason::Version, None, Some(grace), 2_000);
+        let one = full_view::seen_by(&r, &|c| c == 1).expect("car 1's run");
+        assert_eq!(
+            planned_words("Comet", &one, 2_000, true),
+            "Planned a full rebuild of Comet (Asked for by an admin; Server updated: made up): it started at once."
+        );
+        let three = full_view::seen_by(&r, &|c| c == 3).expect("car 3's run");
+        assert_eq!(
+            planned_words("Nova", &three, 2_000, true),
+            "Planned a full rebuild of Nova (Server updated: made up): it starts in 10 min unless an admin chooses \
+             otherwise."
+        );
     }
 
     /// An admin's ask names no one to an admin of some cars, in the run and its history.
