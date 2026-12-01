@@ -94,12 +94,33 @@ def _cars(req, link):
     return [c for c in link["cars"] if req.ds.exists(c)]
 
 
+EVERY_CAR = ("Only an admin who sees every car can make a new Stream Deck link, or turn it off, while it reads a car "
+             "they do not see.")
+
+
+def _theirs(req, link):
+    """Whether the account may know of the link whole and change it (as the server): an admin who sees every car
+    each one, an admin of some cars one whose cars (those that still exist) are all theirs."""
+    return req.account["cars"] == "all" or all(req.store.sees(req.account, c) for c in _cars(req, link))
+
+
+def _mine(req, link):
+    """A link that reads a car the account does not see is an admin who sees every car's to change (`403`)."""
+    if link is not None and not _theirs(req, link):
+        raise ApiError(403, "not_allowed", EVERY_CAR)
+
+
 def view(req, link):
+    """The link as the account may see it: only its cars they see, and while it reads another car not when it was
+    made, and `changeable` false (as the server)."""
     z = plugin_zip()
+    whole = link is None or _theirs(req, link)
     return {
         "enabled": link is not None,
-        "made_ms": link["made_ms"] if link else None,
-        "cars": [{"id": c, "name": _name(req.store, c)} for c in _cars(req, link)] if link else [],
+        "made_ms": link["made_ms"] if link and whole else None,
+        "changeable": whole,
+        "cars": [{"id": c, "name": _name(req.store, c)} for c in _cars(req, link)
+                 if req.store.sees(req.account, c)] if link else [],
         "pin": _pin(req.store),
         "path": READ_PATH,
         "stats": [{"id": i, "label": label} for i, label in stats_list()],
@@ -128,6 +149,7 @@ def post(req):
     reconfirm(req, body)
     st = req.store
     s = _state(st)
+    _mine(req, s["link"])
     token = "smd_" + secrets.token_urlsafe(32)
     was_on = s["link"] is not None
     with st.lock:
@@ -149,6 +171,7 @@ def delete(req):
     s = _state(st)
     if s["link"] is None:
         raise ApiError(404, "no_link", "There is no Stream Deck link: an admin makes one in Settings: Integrations.")
+    _mine(req, s["link"])
     with st.lock:
         s.update({"link": None, "wrong": {}, "used": [0, 0]})
         st.rev += 1

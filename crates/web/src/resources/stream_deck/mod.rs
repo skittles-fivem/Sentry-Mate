@@ -34,7 +34,7 @@ pub mod plugin;
 pub mod stats;
 pub mod wall_connector;
 
-use crate::ctx::Admin;
+use crate::ctx::{Admin, Viewer};
 use crate::units::{Distance, Pressure, Range, Temperature};
 use crate::{ApiError, ApiResult, AppState, Conn, JsonBody, Params, ids};
 use axum::extract::{Path, State};
@@ -187,15 +187,33 @@ fn cars_of(app: &AppState, l: &Link) -> Vec<CarId> {
     l.cars.iter().filter_map(|c| ids::parse_car(c)).filter(|c| app.car_exists(*c)).collect()
 }
 
-/// The settings page's view of the link. Blocking.
-fn answer(app: &AppState, l: Option<&Link>) -> Value {
+const EVERY_CAR: &str = "Only an admin who sees every car can make a new Stream Deck link, or turn it off, while it reads a car \
+     they do not see.";
+
+/// Whether `v` may know of link `l` whole and change it: an admin who sees every car each one, an admin of some cars
+/// one whose cars (those that still exist) are all theirs.
+fn theirs(app: &AppState, v: &Viewer, l: &Link) -> bool {
+    v.sees_every_car() || cars_of(app, l).into_iter().all(|c| v.sees(c))
+}
+
+/// The settings page's view of the link for `v`: only the link's cars they see, and when it reads another car, not
+/// when it was made (the link is another admin's) and `changeable` false. Blocking.
+fn answer(app: &AppState, v: &Viewer, l: Option<&Link>) -> Value {
+    let whole = l.is_none_or(|l| theirs(app, v, l));
     let cars: Vec<Value> = l
-        .map(|l| cars_of(app, l).into_iter().map(|c| json!({ "id": ids::car(c), "name": own_name(app, c) })).collect())
+        .map(|l| {
+            cars_of(app, l)
+                .into_iter()
+                .filter(|c| v.sees(*c))
+                .map(|c| json!({ "id": ids::car(c), "name": own_name(app, c) }))
+                .collect()
+        })
         .unwrap_or_default();
     let zip = plugin::zip();
     json!({
         "enabled": l.is_some(),
-        "made_ms": l.map(|l| l.made_ms),
+        "made_ms": l.filter(|_| whole).map(|l| l.made_ms),
+        "changeable": whole,
         "cars": cars,
         "pin": pin(app),
         "path": format!("/api/v1{READ_PATH}"),
@@ -210,10 +228,10 @@ fn answer(app: &AppState, l: Option<&Link>) -> Value {
 }
 
 /// `GET /integrations/stream-deck`.
-async fn view(State(app): State<AppState>, Admin(_): Admin) -> ApiResult<Json<Value>> {
-    app.blocking(|app| {
+async fn view(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<Json<Value>> {
+    app.blocking(move |app| {
         let l = app.deck.link()?;
-        Ok(Json(answer(app, l.as_ref())))
+        Ok(Json(answer(app, &v, l.as_ref())))
     })
     .await
 }
@@ -240,12 +258,16 @@ async fn make(State(app): State<AppState>, Admin(v): Admin, headers: HeaderMap, 
         made_ms: app.now(),
         made_by: v.name().to_string(),
     };
+    let v2 = v.clone();
     let (was_on, names, mut out) = app
         .blocking(move |app| {
-            let was_on = app.deck.link()?.is_some();
+            let was = app.deck.link()?;
+            if was.as_ref().is_some_and(|l| !theirs(app, &v2, l)) {
+                v2.every_car(EVERY_CAR)?;
+            }
             app.deck.set(Some(link.clone()))?;
             let names: Vec<String> = cars.iter().map(|c| app.car_name(*c)).collect();
-            Ok((was_on, names, answer(app, Some(&link))))
+            Ok((was.is_some(), names, answer(app, &v2, Some(&link))))
         })
         .await?;
     let summary = format!(
@@ -267,13 +289,15 @@ async fn make(State(app): State<AppState>, Admin(v): Admin, headers: HeaderMap, 
 
 /// `DELETE /integrations/stream-deck`: the link off (`404 no_link` when there is none).
 async fn off(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<Json<Value>> {
+    let v2 = v.clone();
     let had = app
-        .blocking(|app| {
-            let had = app.deck.link()?.is_some();
-            if had {
-                app.deck.set(None)?;
+        .blocking(move |app| {
+            let Some(l) = app.deck.link()? else { return Ok(false) };
+            if !theirs(app, &v2, &l) {
+                v2.every_car(EVERY_CAR)?;
             }
-            Ok(had)
+            app.deck.set(None)?;
+            Ok(true)
         })
         .await?;
     if !had {
@@ -281,7 +305,8 @@ async fn off(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<Json<Val
     }
     v.audit(&app, "stream-deck-link-off", Some(TARGET), "Turned the Stream Deck link off: its token no longer works.")
         .await?;
-    let out = app.blocking(|app| Ok(answer(app, None))).await?;
+    let v2 = v.clone();
+    let out = app.blocking(move |app| Ok(answer(app, &v2, None))).await?;
     Ok(Json(out))
 }
 

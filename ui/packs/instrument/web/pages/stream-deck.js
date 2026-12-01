@@ -59,22 +59,28 @@ export function streamDeckSection(ctx, { cars = [] } = {}) {
     const pinShort = deckPinShort(d.pin);
     const facts = d.enabled
       ? kv([
-        ['Cars', d.cars.length ? deckCarNames(d.cars) : h('span', { class: 'warn' }, 'none left: make a new link')],
-        ['Made', h('span', { title: dateTime(d.made_ms, LOCAL) }, ago(d.made_ms))],
+        ['Cars', d.cars.length ? deckCarNames(d.cars) : d.changeable === false ? h('span', { class: 'faint' }, 'none of yours') : h('span', { class: 'warn' }, 'none left: make a new link')],
+        d.made_ms != null ? ['Made', h('span', { title: dateTime(d.made_ms, LOCAL) }, ago(d.made_ms))] : null,
         ['Certificate', pinShort ? h('span', null, code(pinShort), ' ', h('span', { class: 'faint' }, 'pinned in the link')) : h('span', { class: 'faint' }, 'not pinned: the computer must trust it')],
         ['Address', code(`${location.origin}${d.path}`)],
       ])
       : h('ol', { class: 'ta-step-list' }, DECK_STEPS.map(([t, x]) => h('li', null, h('b', null, t), '. ', x)));
-    const actions = d.enabled
-      ? [h('button', { class: 'btn btn--sm', type: 'button', onclick: () => make(true) }, icon('reset', 'ico--sm'), 'New link'),
+    // (a link that reads a car this admin does not see is changed only by an admin who sees every car)
+    const actions = !d.enabled ? null : d.changeable === false
+      ? [download()]
+      : [h('button', { class: 'btn btn--sm', type: 'button', onclick: () => make(true) }, icon('reset', 'ico--sm'), 'New link'),
         h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: turnOff }, icon('x', 'ico--sm'), 'Turn off'),
-        download()]
-      : [h('button', { class: 'btn btn--sm btn--primary', type: 'button', onclick: () => make(false) }, icon('plus', 'ico--sm'), 'Make a link'), download()];
+        download()];
+    const others = d.enabled && d.changeable === false
+      ? h('p', { class: 'setting-note' }, icon('lock', 'ico--sm'), ' Only an admin who sees every car makes a new link or turns this one off.')
+      : null;
+    const offActions = [h('button', { class: 'btn btn--sm btn--primary', type: 'button', onclick: () => make(false) }, icon('plus', 'ico--sm'), 'Make a link'), download()];
     replace(body,
       h('div', { class: 'panel panel-pad sd-panel' },
         facts,
         !pinShort && d.enabled ? h('p', { class: 'warn' }, icon('warn', 'ico--sm'), ' The server\'s certificate is not known here, so the link carries no pin: only a computer that already trusts this server\'s certificate can use it.') : null,
-        h('div', { class: 'row sd-actions' }, actions),
+        others,
+        h('div', { class: 'row sd-actions' }, actions || offActions),
         h('p', { class: 'setting-note' }, `${d.stats.length} stats: ${d.stats.map((s) => s.label).join(', ')}. The plugin ${d.plugin?.version ? `${d.plugin.version} ` : ''}is for Stream Deck 6.4 or newer, on Windows and macOS. A new certificate for this server needs a new link (the old pin no longer matches).`)));
   }
 

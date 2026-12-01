@@ -469,3 +469,33 @@ class SomeCarsWallConnectors(ServerCase):
         for i in mine:
             self.a.error("PATCH", f"{self.BASE}/{i}", 403, "not_allowed", body={"version": 1, "paused": True})
 
+class SomeCarsStreamDeck(ServerCase):
+    """The server's one Stream Deck link: an admin of some cars sees only its cars they see, and while it reads
+    another car not when it was made, and may neither make a new link nor turn it off (as the server)."""
+
+    BASE = "/api/v1/integrations/stream-deck"
+    PW = "made-up-pass-9"
+
+    def test_1_a_link_of_another_car(self):
+        a = self.limited_admin("fleet-deck")
+        self.c.json("POST", self.BASE, {"cars": ["c1", "c2"], "confirm_password": "sentry-mate-dev"}, expect=201)
+        try:
+            mine = a.get(self.BASE)
+            self.assertTrue(mine["enabled"])
+            self.assertEqual([c["id"] for c in mine["cars"]], ["c1"])
+            self.assertEqual((mine["made_ms"], mine["changeable"]), (None, False))
+            a.error("POST", self.BASE, 403, "not_allowed", body={"cars": ["c1"], "confirm_password": self.PW})
+            a.error("DELETE", self.BASE, 403, "not_allowed", body={})
+            every = self.c.get(self.BASE)
+            self.assertEqual([c["id"] for c in every["cars"]], ["c1", "c2"])
+            self.assertTrue(every["changeable"])
+            # a link of their car alone: theirs
+            self.c.json("POST", self.BASE, {"cars": ["c1"], "confirm_password": "sentry-mate-dev"}, expect=201)
+            mine = a.get(self.BASE)
+            self.assertTrue(mine["changeable"])
+            self.assertIsNotNone(mine["made_ms"])
+            a.json("DELETE", self.BASE, {})
+            a.json("POST", self.BASE, {"cars": ["c1"], "confirm_password": self.PW}, expect=201)
+        finally:
+            if self.c.get(self.BASE)["enabled"]:
+                self.c.json("DELETE", self.BASE, {})

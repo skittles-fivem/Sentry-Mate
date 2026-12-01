@@ -3,7 +3,8 @@
 // none of an account's activity (the server sends it as null: nothing is shown for it, not "0"), and are offered none
 // of what the server would answer with 403 (adding, signing in, pause, rename, new token, remove, how often, re-dating,
 // the TeslaMate forms) and no "A new car" in a match picker, with a short sentence saying why; the admin of every car
-// still has all of it.
+// still has all of it. And the Stream Deck section: of a link that reads a car they do not see, an admin of some cars sees
+// their own cars alone, not when it was made, and no New link or Turn off (the server answers 403), with why.
 // Run: node --test ui/tools/integrations-some-cars.test.js. `PACKS=a,b` runs only those. Skipped when Playwright is
 // not installed.
 'use strict';
@@ -121,6 +122,57 @@ for (const pack of PACKS) {
         assert.ok(opts.length > 0 && !opts.some((x) => /^(Maple|Atlas)/.test(x)), `${pack}: only their cars in the pickers: ${opts}`);
         assert.deepEqual(errors, []);
         await page.close();
+      }
+      await some.close();
+      await every.close();
+    } finally {
+      await server.stop();
+      await browser.close();
+    }
+  });
+}
+
+for (const pack of PACKS) {
+  test(`${pack}: the Stream Deck link of an admin who sees every car shows an admin of some cars their own car alone, and no change`, { skip: !playwright && 'Playwright is not installed', timeout: 240000 }, async () => {
+    const browser = await playwright.chromium.launch();
+    const server = await devServer(pack);
+    try {
+      const every = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const base = `${server.origin}/api/v1`;
+      const cars = (await (await every.request.get(`${base}/cars?limit=200`, { headers: H })).json()).items;
+      const other = cars.find((c) => c.id === 'c2');
+      assert.ok(other, `${pack}: the dev server has a c2`);
+      const link = await every.request.post(`${base}/integrations/stream-deck`, { headers: H, data: { cars: ['c1', 'c2'], confirm_password: 'sentry-mate-dev' } });
+      assert.equal(link.status(), 201, await link.text());
+      const made = await every.request.post(`${base}/accounts`, { headers: H,
+        data: { name: 'fleet', password: 'made-up-pass-9', role: 'admin', cars: ['c1'], confirm_password: 'sentry-mate-dev' } });
+      assert.equal(made.status(), 201, await made.text());
+      const some = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const signed = await some.request.post(`${base}/session`, { headers: H, data: { name: 'fleet', password: 'made-up-pass-9' } });
+      assert.equal(signed.status(), 200, await signed.text());
+
+      const section = async (context) => {
+        const { page, errors } = await open(context, `${server.origin}/settings/integrations?tab=details`);
+        await page.waitForSelector('#stream-deck .sd-panel', { state: 'attached', timeout: 20000 });
+        const o = await offers(page, 'stream-deck');
+        await page.close();
+        return { o, errors };
+      };
+      {
+        const { o, errors } = await section(every);
+        for (const b of ['New link', 'Turn off']) assert.ok(o.buttons.some((x) => x.includes(b)), `${pack}: every car: ${b} in ${o.buttons}`);
+        assert.ok(o.text.includes(other.name), `${pack}: every car: the other car is on the link`);
+        assert.deepEqual(errors, []);
+      }
+      {
+        const { o, errors } = await section(some);
+        const where = `${pack}: some cars, Stream Deck`;
+        assert.ok(!o.buttons.some((x) => /New link|Turn off|Make a link/.test(x)), `${where}: no change offered: ${o.buttons}`);
+        assert.ok(o.buttons.some((x) => x.includes('Download the plugin')), `${where}: the plugin still downloads`);
+        assert.ok(o.text.includes('Only an admin who sees every car makes a new link'), `${where}: says why`);
+        assert.ok(!o.text.includes(other.name) && !o.text.includes('Made'), `${where}: no other car, no time made: ${o.text.slice(0, 400)}`);
+        assert.ok(!/\bnull\b|undefined|NaN/.test(o.text), `${where}: no null in the text`);
+        assert.deepEqual(errors, []);
       }
       await some.close();
       await every.close();

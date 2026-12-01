@@ -677,3 +677,38 @@ async fn a_waiting_request_counts_once_against_the_budget() {
     // that was the minute's last
     assert_eq!(d.read(READ, &token).await.status, 429);
 }
+
+/// An admin of some cars (Blue, c1) sees of the server's one link only their own cars, and while it reads another car
+/// (Red), not when it was made, and can neither make a new link nor turn it off; a link of their cars alone is theirs.
+#[tokio::test]
+async fn an_admin_of_some_cars_sees_and_changes_only_a_link_of_their_cars() {
+    let d = deck().await;
+    let mut admin = d.s.admin().await;
+    let mut some = d.s.admin_of(&mut admin, &[1]).await;
+    let pw = "a long enough password here";
+    make(&mut admin, &["c1", "c2"]).await;
+    let r = some.get(BASE).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let v = r.json();
+    assert_eq!(v["enabled"], true);
+    assert_eq!(v["cars"], json!([{ "id": "c1", "name": "Blue" }]));
+    assert_eq!((&v["made_ms"], &v["changeable"]), (&Value::Null, &json!(false)), "{v}");
+    assert!(!r.text().contains("c2") && !r.text().contains("Red"), "{}", r.text());
+    // not theirs to replace or turn off
+    let r = some.post(BASE, json!({ "cars": ["c1"], "confirm_password": pw })).await;
+    assert_eq!((r.status, r.code().as_deref()), (403, Some("not_allowed")), "{}", r.text());
+    let r = some.delete(BASE, json!({})).await;
+    assert_eq!((r.status, r.code().as_deref()), (403, Some("not_allowed")), "{}", r.text());
+    let all = admin.get(BASE).await.json();
+    assert_eq!(all["cars"].as_array().unwrap().len(), 2, "{all}");
+    assert_eq!(all["changeable"], true);
+    // a link of their car alone: theirs
+    make(&mut admin, &["c1"]).await;
+    let v = some.get(BASE).await.json();
+    assert_eq!(v["changeable"], true);
+    assert!(v["made_ms"].is_u64(), "{v}");
+    let r = some.delete(BASE, json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = some.post(BASE, json!({ "cars": ["c1"], "confirm_password": pw })).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+}
