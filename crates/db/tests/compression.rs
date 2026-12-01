@@ -190,50 +190,12 @@ fn measure_compressors() {
     }
 }
 
-/// Bytes each field takes in a day (that field alone, columns then brotli at the cold level), and how long decoding
-/// takes, to see where a day's bytes and time go.
-#[test]
-#[ignore = "a measurement: run with --release -- --ignored --nocapture"]
-fn measure_columns() {
-    let real = RealParked::load();
-    for shape in [Shape::Driving, Shape::ParkedAwake] {
-        let (samples, _) = common::day(shape, DAY0, 7, real.as_ref());
-        let only_times: Vec<Sample> = samples.iter().map(|s| Sample { t_ms: s.t_ms, ..Sample::default() }).collect();
-        let base = db::compress(&db::segment::encode(&only_times), Level::COLD).unwrap().len();
-        println!("\n{shape:?}: times alone {base} bytes");
-        let names = [
-            "lat",
-            "lon",
-            "gps_accuracy_m",
-            "elevation_m",
-            "speed_kmh",
-            "gear",
-            "odometer_km",
-            "soc",
-            "soc_bms",
-            "range_km",
-            "ideal_range_km",
-            "energy_remaining_kwh",
-            "battery_voltage_v",
-            "battery_current_a",
-            "battery_power_kw",
-            "battery_temp_c",
-            "outside_temp_c",
-            "inside_temp_c",
-            "charging",
-            "charge_kind",
-            "charge_power_kw",
-            "charger_voltage_v",
-            "charger_current_a",
-            "total_charge_kwh",
-            "total_discharge_kwh",
-            "lv_voltage_v",
-            "tpms0",
-            "tpms1",
-            "tpms2",
-            "tpms3",
-        ];
-        for (i, col) in <Sample as db::segment::Point>::columns().iter().enumerate() {
+/// Each column of a day's samples (that field alone, with the times): its name as the segment names it, its bytes as
+/// columns, and those packed at the cold level.
+fn per_column(samples: &[Sample]) -> Vec<(&'static str, usize, usize)> {
+    <Sample as db::segment::Point>::columns()
+        .iter()
+        .map(|col| {
             let one: Vec<Sample> = samples
                 .iter()
                 .map(|s| {
@@ -255,7 +217,38 @@ fn measure_columns() {
                 .collect();
             let cols = db::segment::encode(&one);
             let packed = db::compress(&cols, Level::COLD).unwrap().len();
-            println!("{:<22} columns {:>8}  packed {:>7}", names[i], cols.len(), packed.saturating_sub(base));
+            (col.name(), cols.len(), packed)
+        })
+        .collect()
+}
+
+/// The measurement below goes over every column the segment has, each by its name (a list of names kept here fell
+/// behind the columns added since, and the measurement stopped at the first one past its end).
+#[test]
+fn every_column_is_measured_by_its_name() {
+    let (samples, _) = common::day(Shape::Driving, DAY0, 3, None);
+    let cols = <Sample as db::segment::Point>::columns();
+    let measured = per_column(&samples[..samples.len().min(600)]);
+    assert_eq!(measured.len(), cols.len());
+    for ((name, _, _), col) in measured.iter().zip(cols.iter()) {
+        assert_eq!(*name, col.name());
+        assert!(!name.is_empty());
+    }
+}
+
+/// Bytes each field takes in a day (that field alone, columns then brotli at the cold level), and how long decoding
+/// takes, to see where a day's bytes and time go.
+#[test]
+#[ignore = "a measurement: run with --release -- --ignored --nocapture"]
+fn measure_columns() {
+    let real = RealParked::load();
+    for shape in [Shape::Driving, Shape::ParkedAwake] {
+        let (samples, _) = common::day(shape, DAY0, 7, real.as_ref());
+        let only_times: Vec<Sample> = samples.iter().map(|s| Sample { t_ms: s.t_ms, ..Sample::default() }).collect();
+        let base = db::compress(&db::segment::encode(&only_times), Level::COLD).unwrap().len();
+        println!("\n{shape:?}: times alone {base} bytes");
+        for (name, cols, packed) in per_column(&samples) {
+            println!("{name:<22} columns {cols:>8}  packed {:>7}", packed.saturating_sub(base));
         }
         let cols = db::segment::encode(&samples);
         let alloc = time(|| {
