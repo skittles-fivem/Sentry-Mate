@@ -517,10 +517,10 @@ impl Engine {
                 let v = j.view();
                 let car = v.car.map_or_else(|| "every car".to_string(), |c| format!("car {c}"));
                 tracing::info!(
-                    "engine: rebuild job {} ({}, {car}) has run for {} min: {} of {} logs",
+                    "engine: long work still running: rebuild job {} ({}, {car}) running for {}: {} of {} logs",
                     v.id,
                     v.kind,
-                    ran / 60_000,
+                    crate::long_for(ran),
                     v.done,
                     v.total
                 );
@@ -543,7 +543,7 @@ impl Engine {
                 format!("rebuild job {} ({}, {} of {} logs)", v.id, v.kind, v.done, v.total)
             }
             None => match self.work_of(car).first() {
-                Some(w) => format!("{}, for {} min", w.what, now_ms().saturating_sub(w.since_ms) / 60_000),
+                Some(w) => format!("{}, running for {}", w.what, crate::long_for(now_ms().saturating_sub(w.since_ms))),
                 None => "its live work (new logs or an input's data)".into(),
             },
         }

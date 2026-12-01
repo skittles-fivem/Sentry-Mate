@@ -1192,6 +1192,12 @@ impl Drop for WorkingGuard {
     }
 }
 
+/// A time things have run, in words to the second: "3 min 12 s", "45 s".
+pub(crate) fn long_for(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 60 { format!("{s} s") } else { format!("{} min {} s", s / 60, s % 60) }
+}
+
 /// A work item or a rebuild job running this long is logged (and again every [`LONG_WORK_MS`]).
 pub(crate) const LONG_WORK_MS: u64 = 3 * 60_000;
 
@@ -1213,9 +1219,9 @@ impl Engine {
                 w.logged_ms = now;
                 let car = w.car.map_or_else(|| "every car".to_string(), |c| format!("car {c}"));
                 tracing::info!(
-                    "engine: {} ({car}) has run for {} min",
+                    "engine: long work still running: {} ({car}) running for {}",
                     w.what,
-                    now.saturating_sub(w.since_ms) / 60_000
+                    long_for(now.saturating_sub(w.since_ms))
                 );
             }
         }

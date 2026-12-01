@@ -1923,6 +1923,7 @@ impl Engine {
         let began = now_ms();
         let mut last = began.saturating_sub(NOTE_EVERY_MS).saturating_add(200);
         let mut noted = false;
+        let mut logged = 0u64;
         let mut stop = None;
         let held = self.lock_live_with(car, l, || {
             let now = now_ms();
@@ -1939,7 +1940,14 @@ impl Engine {
                 return false;
             }
             let who = self.car_lock_holder(car);
-            tracing::info!("full rebuild: waiting {} s for car {car}, held by {who}", now.saturating_sub(began) / 1000);
+            // (the record every NOTE_EVERY_MS, the server's log once a minute)
+            if now.saturating_sub(logged) >= 60_000 {
+                logged = now;
+                tracing::info!(
+                    "full rebuild: still waiting for car {car} after {} s, the car busy with {who}",
+                    now.saturating_sub(began) / 1000
+                );
+            }
             noted = true;
             if let Err(err) = self.full_edit(|r| {
                 if step.is_some() {
