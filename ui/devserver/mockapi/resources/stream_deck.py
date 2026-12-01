@@ -439,8 +439,9 @@ def stat_times(n, c):
         "batteryCurrent": _at(n.get("pack_a")), "rearMotorPower": _at(n.get("rear_motor_kw")),
         "frontMotorPower": _at(n.get("front_motor_kw")), "chargeStatus": _at(ch.get("status")),
         "chargePower": _at(ch.get("power_kw")), "energyAdded": _at(ch.get("added_kwh")),
-        "toAdd": _at(ch.get("to_full_kwh")), "timeToFull": _at(ch.get("to_full_min")),
-        "doneAt": first(_at(ch.get("to_full_min")), n.get("at_ms")), "chargeLimit": _at(ch.get("limit_pct")),
+        # (counted down to now and checked for freshness by the Now: as current as the car's newest values)
+        "toAdd": _at(ch.get("to_full_kwh")), "timeToFull": n.get("at_ms"),
+        "doneAt": n.get("at_ms"), "chargeLimit": _at(ch.get("limit_pct")),
         "energyLeft": _at(n.get("energy_remaining_kwh")), "batteryTemp": _at(n.get("battery_c")),
         "batteryInletTemp": _at(n.get("battery_inlet_c")), "powertrainInletTemp": _at(n.get("powertrain_inlet_c")),
         "rearMotorTemp": _at(n.get("rear_motor_c")), "frontMotorTemp": _at(n.get("front_motor_c")),

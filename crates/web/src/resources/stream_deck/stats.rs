@@ -347,8 +347,9 @@ fn at_of(id: &str, n: &NowView, range: Range) -> Option<u64> {
         "chargePower" => at(&ch.power_kw),
         "energyAdded" => at(&ch.added_kwh),
         "toAdd" => at(&ch.to_full_kwh),
-        "timeToFull" => at(&ch.to_full_min),
-        "doneAt" => at(&ch.to_full_min).or(n.at_ms),
+        // (the Now has counted the time to full down to now and dropped a car's estimate once it is old: the
+        // value shown is as current as the car's newest values, not as old as the estimate it comes from)
+        "timeToFull" | "doneAt" => n.at_ms,
         "chargeLimit" => at(&ch.limit_pct),
         "energyLeft" => at(&n.energy_remaining_kwh),
         "batteryTemp" => at(&n.battery_c),

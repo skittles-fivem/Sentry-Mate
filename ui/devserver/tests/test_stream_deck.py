@@ -430,6 +430,8 @@ class StreamDeckStats(unittest.TestCase):
         self.assertEqual(s["battery"]["at_ms"], 1)
         self.assertEqual(s["state"]["at_ms"], 5_000_000, "the state: the Now's newest value")
         self.assertEqual(s["lv12Power"]["at_ms"], 4_800_000, "of two values, the older")
+        # the time to full is counted down to now by the Now (the car's minutes at 1_000_000): as current as its newest
+        self.assertEqual((s["timeToFull"]["at_ms"], s["doneAt"]["at_ms"]), (5_000_000, 5_000_000))
         self.assertIsNone(s["software"]["at_ms"], "a version is no reading")
         self.assertIsNone(s["speed"]["at_ms"], "no value")
 

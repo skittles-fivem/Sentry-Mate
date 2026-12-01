@@ -506,6 +506,31 @@ test('watching: each answer asks again with its at_ms, and the server\'s newer v
   assert.equal(plugin.nowPath(new URL('https://sentry.example'), {}), '/api/v1/deck/now');
 });
 
+test('watching a car with no values yet waits for its first ones, never asks again at once without waiting', async () => {
+  const asked = [];
+  let clock = 0;
+  const p = plugin.createPlugin({
+    send: () => {},
+    // the server: no values (at_ms null) for the first ask and a wait that ends with none (6 s), then the first values,
+    // then (an older server) an answer at once with nothing newer
+    fetch: async (cfg, after) => {
+      asked.push(after);
+      if (asked.length === 2) clock += 6000;
+      return { data: { ...NOW, at_ms: asked.length >= 3 ? NOW.at_ms : null } };
+    },
+    setTimer: () => 1,
+    clearTimer: () => {},
+    watch: true,
+    now: () => clock,
+  });
+  p.onMessage({ event: 'willAppear', context: 'a', payload: { settings: { stat: 'battery' } } });
+  p.onMessage({ event: 'didReceiveGlobalSettings', payload: { settings: { server: 'https://sentry.example', token: 't' } } });
+  for (let i = 0; i < 10; i++) await settle();
+  assert.deepEqual(asked, [undefined, 0, 0, NOW.at_ms],
+    'a plain ask, a wait for the first values (after_ms=0) that ends with none, a wait that gets them, then one answered at once: watching stops');
+  assert.equal(plugin.nowPath(new URL('https://sentry.example'), {}, 0), '/api/v1/deck/now?after_ms=0&wait=6');
+});
+
 test('the Wall Connector values are their own list, each once, and no position', () => {
   const ids = DECK_WALL_CONNECTOR_STATS.map((s) => s[0]);
   assert.deepEqual(ids, ['power', 'amps', 'volts', 'sessionEnergy'], 'the default (power) first');

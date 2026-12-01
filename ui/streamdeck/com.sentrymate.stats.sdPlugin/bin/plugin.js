@@ -707,7 +707,8 @@ function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, s
   function askCar(waiting) {
     const st = run.car;
     const mine = gen;
-    const after = waiting && Number.isFinite(last?.data?.at_ms) ? last.data.at_ms : undefined;
+    // (a car with no values yet: waits for its first ones, never asks again at once without waiting)
+    const after = waiting && last?.data ? (Number.isFinite(last.data.at_ms) ? last.data.at_ms : 0) : undefined;
     const began = now();
     st.asking = Promise.resolve().then(() => fetch(cfg, after)).catch(() => ({ error: 'can\'t reach' })).then((r) => {
       st.asking = null;
