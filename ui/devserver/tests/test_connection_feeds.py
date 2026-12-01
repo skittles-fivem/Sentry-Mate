@@ -99,11 +99,13 @@ class Feeds(ServerCase):
         from .test_live import read_events
         from .test_live_events import Ticking
         with Ticking(self.server.app, 5_000):
-            theirs = read_events(self.server.port, a.cookie, lambda ev: False, seconds=3)
+            theirs = read_events(self.server.port, a.cookie, lambda ev: any(e["event"] == "connections" for e in ev), seconds=6)
             everyone = read_events(self.server.port, self.c.cookie, lambda ev: any(e["event"] == "feed" for e in ev)
                                    and any(e["event"] == "connections" for e in ev), seconds=6)
-        # (the connections overview, too, is of every car: for the admin of every car only)
-        self.assertNotIn("connections", {e["event"] for e in theirs})
+        # (the connections overview: theirs holds their own car's CAN Bridge row and the rows of no car alone)
+        mine = next(e for e in theirs if e["event"] == "connections")["data"]
+        self.assertTrue(all(c["kind"] in ("smo", "tiles", "geocoding", "release_check") for c in mine["connections"]))
+        self.assertTrue(all(c["car"] == "c1" for c in mine["connections"] if c["kind"] == "smo"))
         self.assertNotIn("feed", {e["event"] for e in theirs})
         self.assertIn("connections", {e["event"] for e in everyone})
         self.assertIn("teslamate_mqtt", next(e for e in everyone if e["event"] == "feed")["data"]["seqs"])
