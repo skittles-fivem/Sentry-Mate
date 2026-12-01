@@ -143,3 +143,40 @@
 .sc-live-row { display: flex; align-items: center; flex-wrap: wrap; gap: round(0.5rem, var(--e)) round(1.25rem, var(--e)); margin-top: round(0.75rem, var(--e)); }
 .sc-live-row .switch-row { margin-top: 0; padding: 0; justify-content: flex-start; }
 .sc-live .setting-note { margin: round(0.75rem, var(--e)) 0 0; }
+/* Picture and colour (pages/car-picture.js, car-picture-fit.js): the car's thumbnail, with the drawing's parts outlined over a
+   picture, and the dialog that fits a picture to the drawing */
+.pic-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: round(1rem, var(--e)); min-width: 0; }
+.pic-side { display: flex; flex-direction: column; gap: round(0.5rem, var(--e)); min-width: 0; flex: 1 1 round(14rem, var(--e)); max-width: round(30rem, var(--e)); }
+.pic-state, .pic-colour p { margin: 0; }
+.pic-buttons { flex-wrap: wrap; }
+.pic-colour { display: flex; flex-direction: column; gap: round(0.5rem, var(--e)); }
+.pic-colour .row { align-items: center; gap: round(0.625rem, var(--e)); }
+.pic-color { width: round(2.75rem, var(--e)); height: round(2.25rem, var(--e)); padding: 0; border: 1px solid var(--line-3); border-radius: round(0.375rem, var(--e)); background: none; cursor: pointer; }
+.pic-color:disabled { cursor: default; opacity: 0.6; }
+.pic-thumb { display: block; flex: none; height: auto; border: 1px solid var(--line-2); border-radius: round(0.5rem, var(--e)); background: var(--surface-sunken); overflow: hidden; }
+.pic-thumb.is-painted .veh-body { fill: var(--veh-paint, #b8bcc0); stroke: var(--line-3); stroke-width: 1.6; }
+.pic-thumb .veh-mirror { fill: color-mix(in srgb, var(--veh-paint, #b8bcc0) 78%, var(--veh-ink, #16181b)); }
+.pic-thumb .veh-glass { fill: color-mix(in srgb, var(--veh-ink, #16181b) 22%, var(--veh-paint, #b8bcc0)); }
+.pic-thumb .veh-glass--roof { opacity: 0.4; }
+.pic-thumb .veh-end { fill: var(--veh-ink, #16181b); font-size: 11px; font-weight: 600; letter-spacing: 1px; opacity: 0.6; }
+.pic-thumb .veh-pic { overflow: hidden; }
+/* the drawing's parts, outlined */
+.pic-ol { fill: none; stroke: var(--text); stroke-width: 2; stroke-dasharray: 5 3; paint-order: stroke; }
+.pic-ol--wheel, .pic-ol--motor, .pic-ol--pack { stroke: #fff; filter: drop-shadow(0 0 1.5px #000); }
+.pic-ol--axle { stroke: #fff; filter: drop-shadow(0 0 1.5px #000); }
+.pic-ol--port { stroke: #fff; filter: drop-shadow(0 0 1.5px #000); stroke-dasharray: none; }
+.pic-ol--arrow { stroke: #fff; stroke-dasharray: none; stroke-linecap: round; stroke-linejoin: round; filter: drop-shadow(0 0 1.5px #000); }
+.pic-ol-text { fill: #fff; font-size: 14px; font-weight: 700; letter-spacing: 2px; paint-order: stroke; stroke: #000; stroke-width: 3px; stroke-linejoin: round; }
+/* the fit dialog: a frame of the drawing's shape, the picture moved under it */
+.pic-fit { display: flex; flex-direction: column; align-items: center; gap: round(0.75rem, var(--e)); }
+.pic-fit .form-hint { align-self: stretch; margin: 0; }
+.pic-frame { position: relative; height: min(70dvh, round(35rem, var(--e))); aspect-ratio: 13 / 28; max-width: 100%; overflow: hidden; border: 1px solid var(--line-3); border-radius: round(0.5rem, var(--e));
+  background: repeating-conic-gradient(var(--surface-sunken) 0 25%, var(--bg-1) 0 50%) 0 0 / 16px 16px; touch-action: none; cursor: grab; user-select: none; }
+.pic-frame:active { cursor: grabbing; }
+.pic-fit-img { position: absolute; left: 0; top: 0; max-width: none; pointer-events: none; -webkit-user-drag: none; user-select: none; transform-origin: 0 0; }
+.pic-fit-over { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.pic-fit-over.is-off { display: none; }
+.pic-tools { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: round(0.5rem, var(--e)); max-width: 100%; }
+.pic-zoom { width: round(9rem, var(--e)); max-width: 100%; }
+.pic-check { display: inline-flex; align-items: center; gap: round(0.375rem, var(--e)); }
+.pic-status { margin: 0; min-height: 1.4em; color: var(--text-2); font-size: max(0.8125rem, var(--fs-floor)); }

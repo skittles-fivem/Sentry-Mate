@@ -11,6 +11,7 @@
 // The tyre temperatures are drawn only as far as the car sends them (their place in 0x219 is not yet confirmed on current firmware).
 
 import { h, svg, quantity } from '../shared/dom.js';
+import { buildUrl } from '../shared/state.js';
 import { parts as unitParts, format } from '../shared/units.js';
 import { icon } from '../core/icons.js';
 import { panel, panelLink } from '../core/page.js';
@@ -19,6 +20,8 @@ import { snowVariant } from './battery-temp.js';
 import { packFresh } from './battery-pack-math.js';
 import { loadOrient } from './pack-orient.js';
 import { pins, listGroups, packView, ringRect, outlineWidth, withUnits, BAND_WORDS } from './car-vehicle-math.js';
+import { pictureLayer, drawnMirrors, drawnBody } from './car-picture.js';
+import { paintOf } from './car-paint.js';
 
 const PART = { fl: 'tyre-fl', fr: 'tyre-fr', rl: 'tyre-rl', rr: 'tyre-rr', fm: 'front-motor', rm: 'rear-motor', bat: 'battery', port: 'charge-port', cab: 'cabin', cool: 'coolant' };
 const MOTORS = new Set(['fm', 'rm']);
@@ -47,10 +50,13 @@ const lineText = (items) => withUnits(items).map(itemText).join(' · ');
  * The panel for the car's Now `n`. `o`: `car`, `cid`, `tz`, `newest` (the Now's newest time), `aged(pair, content, newest)`
  * and `live(pair)` of the Overview, `cold` (its cold battery spell) and `br` (the battery's range now), `link(page)`,
  * `nowMs` (the page's clock), `tyre` (shared/tyres.js tyreView of the Now), `tyreTitle` (its note on tyres whose
- * wheels are not known), `climateLine` (the set points line, an element or null).
+ * wheels are not known), `climateLine` (the set points line, an element or null), `picture` (the car's own picture
+ * once it has loaded, car-picture.js's pictureFor: null while it loads, when it failed and when the car has none),
+ * `pictureState` (`none`, `loading`, `ready` or `failed`) and `paint` (car-paint.js's paintOf of the car, worked out here when not given).
  */
 export function vehicleView(n, o) {
-  const { car, cid, tz, newest, aged, live, cold, br, link, nowMs, tyre, tyreTitle, climateLine } = o;
+  const { car, cid, tz, newest, aged, live, cold, br, link, nowMs, tyre, tyreTitle, climateLine, picture = null, pictureState = 'none' } = o;
+  const paint = o.paint || paintOf(car);
   const pn = pins(n, { br, live, newest, tyre });
   const byKey = Object.fromEntries(pn.all.map((p) => [p.key, p]));
   const pack = packView(n, o.orient || loadOrient(cid));
@@ -102,16 +108,14 @@ export function vehicleView(n, o) {
     return svg('pattern', { id: patternId(i), x: g.x, y: g.y, width: cw, height: g.pitch, patternUnits: 'userSpaceOnUse' },
       [[cw / 2, 0.27], [0, 0.73], [cw, 0.73]].map(([cx, f]) => svg('circle', { class: 'veh-cell', cx, cy: g.pitch * f, r })));
   })) : null;
-  const drawing = svg('svg', { class: 'veh-car', viewBox: '0 0 260 560', 'aria-hidden': 'true', focusable: 'false' },
-    svg('ellipse', { class: 'veh-mirror', cx: 30, cy: 196, rx: 12, ry: 7 }), svg('ellipse', { class: 'veh-mirror', cx: 230, cy: 196, rx: 12, ry: 7 }),
+  // the car's own picture when it has one and it has loaded (laid in under every part below: its crop box fills the
+  // 0 0 260 560, so the parts keep their places over it); else the drawn car, painted in the car's colour
+  const pic = picture || null;
+  const drawing = svg('svg', { class: ['veh-car', pic ? 'has-picture' : 'is-painted'], viewBox: '0 0 260 560', 'aria-hidden': 'true', focusable: 'false', vars: pic ? null : { '--veh-paint': paint.hex, '--veh-ink': paint.ink } },
+    pic ? pictureLayer(pic) : drawnMirrors(),
     shape('rect', 'fl', { x: 26, y: 70, width: 22, height: 58, rx: 7, class: 'veh-wheel' }), shape('rect', 'fr', { x: 212, y: 70, width: 22, height: 58, rx: 7, class: 'veh-wheel' }),
     shape('rect', 'rl', { x: 26, y: 402, width: 22, height: 58, rx: 7, class: 'veh-wheel' }), shape('rect', 'rr', { x: 212, y: 402, width: 22, height: 58, rx: 7, class: 'veh-wheel' }),
-    svg('path', { class: 'veh-body', d: 'M130 16 C178 16 206 28 213 62 L219 118 C222 160 217 205 215 245 L215 400 C219 440 222 474 216 506 C208 536 182 546 130 546 C78 546 52 536 44 506 C38 474 41 440 45 400 L45 245 C43 205 38 160 41 118 L47 62 C54 28 82 16 130 16Z' }),
-    svg('path', { class: 'veh-glass', d: 'M62 168 Q130 140 198 168 L192 206 Q130 192 68 206Z' }),
-    svg('path', { class: 'veh-glass veh-glass--roof', d: 'M68 206 Q130 192 192 206 L194 392 Q130 404 66 392Z' }),
-    svg('path', { class: 'veh-glass', d: 'M70 432 Q130 446 190 432 L196 470 Q130 490 64 470Z' }),
-    svg('text', { class: 'veh-end', x: 130, y: 40, 'text-anchor': 'middle' }, 'FRONT · FRUNK'),
-    svg('text', { class: 'veh-end', x: 130, y: 528, 'text-anchor': 'middle' }, 'TRUNK · REAR'),
+    pic ? null : drawnBody(),
     shape('rect', 'fm', { x: 100, y: 80, width: 60, height: 38, rx: 9, class: 'veh-motor' }), motorText('fm', 130, 104),
     shape('rect', 'rm', { x: 92, y: 410, width: 76, height: 44, rx: 10, class: 'veh-motor' }), motorText('rm', 130, 437),
     svg('line', { class: 'veh-axle', x1: 48, y1: 99, x2: 100, y2: 99 }), svg('line', { class: 'veh-axle', x1: 160, y1: 99, x2: 212, y2: 99 }),
@@ -140,6 +144,9 @@ export function vehicleView(n, o) {
   const packNote = pack ? h('p', { class: 'note veh-packnote' }, pack.kind === 'modules'
     ? `Pack drawn as the ${pack.layout.title}${pack.layout.mark ? ` (${pack.layout.mark} layout)` : ''}; the bricks are numbered as chosen for this car on the Battery page.`
     : 'Layout not published for this pack: its bricks are not drawn here, only the pack’s outline.') : null;
+  // the picture: where it came from, and why the drawn car is shown when it could not be loaded
+  const picNote = pic ? h('p', { class: 'note veh-picnote' }, 'The car’s own picture, set on ', h('a', { class: 'link', href: buildUrl('settings-cars', { car: cid }) }, 'Settings: Cars'), ', where it can be moved and zoomed to line up with the readings drawn over it.')
+    : pictureState === 'failed' ? h('p', { class: 'note veh-picnote', role: 'status' }, 'The car’s picture could not be loaded, so the drawn car is shown. It is tried again when the page is opened again.') : null;
   const tempNote = br?.reason ? h('p', { class: 'temp-note' }, `While ${br.reason}, ${format(br.band[0], 'temperature', { digits: 0 })} to ${format(br.band[1], 'temperature', { digits: 0 })} is normal for the battery.`) : null;
 
   const model = [car.model, car.config?.trim?.value].filter(Boolean).join(' ');
@@ -152,6 +159,6 @@ export function vehicleView(n, o) {
     h('div', { class: 'veh-pins veh-pins--l' }, pn.left.map(pinEl)),
     drawing,
     h('div', { class: 'veh-pins veh-pins--r' }, pn.right.map(pinEl))),
-  list, tempNote, climateLine, legend, packNote,
+  list, tempNote, climateLine, legend, packNote, picNote,
   h('p', { class: 'note veh-brake' }, 'No brake temperature: the car does not send one.'));
 }

@@ -28,6 +28,9 @@ import { dateTime, date, time, ago, agoEl, tzName, carMeta, statePill } from '..
 import { deviceText, deviceWords, renameKeyButton } from './can-key-name.js';
 import { deviceName } from '../shared/devices.js';
 import { askPassword } from './settings-server-move.js';
+import { carThumb, pictureUrl, forgetPicture } from './car-picture.js';
+import { readPicture, openFit, PictureError, cropText } from './car-picture-fit.js';
+import { paintOf, paintWords } from './car-paint.js';
 
 export const id = 'settings-cars';
 export const css = true;
@@ -387,7 +390,7 @@ async function mountCar(ctx) {
   }
 
   /* ---- slots, painted again after each change */
-  const slots = { car: h('div'), uploads: h('div', { class: 'settings-stack' }), tz: h('div'), battery: h('div'), refs: h('div'), charging: h('div'), sources: h('div') };
+  const slots = { car: h('div'), look: h('div'), uploads: h('div', { class: 'settings-stack' }), tz: h('div'), battery: h('div'), refs: h('div'), charging: h('div'), sources: h('div') };
 
   function paintAll() {
     if (!ctx.alive()) return;
@@ -398,7 +401,7 @@ async function mountCar(ctx) {
     const sig = was && was !== root && root.contains(was) ? signature(was) : null;
     const slot = sig && Object.values(slots).find((x) => x.contains(was));
     keepFocus(root, () => {
-      paintHead(); paintCar(); paintUploads(); paintSources(); paintTz(); paintBattery(); paintRefs(); paintCharging();
+      paintHead(); paintCar(); paintLook(); paintUploads(); paintSources(); paintTz(); paintBattery(); paintRefs(); paintCharging();
       // the same control by its name or its words (a panel that gained or lost a line moved it); if it is gone, the
       // first control of its panel
       if (sig && !was.isConnected && (!document.activeElement || document.activeElement === document.body)) {
@@ -505,6 +508,92 @@ async function mountCar(ctx) {
     }
     return h('div', { class: 'sc-sold' }, state_, day.el,
       h('div', { class: 'row' }, h('button', { class: 'btn btn--sm', type: 'button', onclick: once(async () => { if (!late()) await patchCar({ sold: true, sold_date: day.input.value || null }, 'Sold', day); }) }, icon('flag', 'ico--sm'), 'Mark as sold')));
+  }
+
+  /* ---- Picture and colour: the car's own top-down picture (shown by the Overview's Vehicle view in place of the drawn car) and the
+     drawn car's colour. A change of the picture is a change of the car (its version), so it goes through the same queue. */
+  function patchPicture(call, done) {
+    return serial('car', async () => {
+      try {
+        S.car = await call(S.car.version);
+        invalidate('cars');
+        forgetPicture(cid);
+        if (ctx.car) Object.assign(ctx.car, { picture: S.car.picture, config: S.car.config });
+        carChanged(S.car);
+        flash(done);
+        settle('car');
+        return { ok: true };
+      } catch (e) {
+        if (e.status === 409) {
+          await refresh();
+          flash('Someone else changed this car; the page shows their change now. Try again.', { kind: 'info' });
+          return { ok: false, words: 'Someone else changed this car just now, and the page shows their change. Close this and try again.' };
+        }
+        return { ok: false, words: errText(e) };
+      }
+    });
+  }
+  const pictureOf = (c) => (c.picture ? { url: pictureUrl(cid, c.picture.etag), W: c.picture.width, H: c.picture.height, crop: c.picture.crop } : null);
+
+  async function choosePicture(file) {
+    let canvas;
+    try { canvas = await readPicture(file); } catch (e) { flash(e instanceof PictureError ? e.words : 'That file could not be read as a picture.', { kind: 'error' }); return; }
+    await openFit({
+      canvas, title: 'Fit the new picture to the car',
+      save: ({ blob, crop }) => patchPicture((version) => ctx.api.put(`cars/${enc(cid)}/picture`, blob, { params: { version, crop: cropText(crop) }, headers: { 'Content-Type': blob.type } }), 'Picture saved.'),
+    });
+  }
+
+  async function adjustPicture() {
+    const p = car().picture;
+    if (!p) return;
+    await openFit({
+      url: pictureUrl(cid, p.etag), width: p.width, height: p.height, crop: p.crop, title: 'Fit the picture to the car',
+      save: ({ blob, crop }) => (blob
+        ? patchPicture((version) => ctx.api.put(`cars/${enc(cid)}/picture`, blob, { params: { version, crop: cropText(crop) }, headers: { 'Content-Type': blob.type } }), 'Picture saved.')
+        : patchPicture((version) => ctx.api.patch(`cars/${enc(cid)}/picture`, { version, crop }), 'Picture position saved.')),
+    });
+  }
+
+  async function removePicture() {
+    if (!(await confirmDialog('The Vehicle view shows the drawn car again. The picture is deleted from the server.', { title: 'Remove the picture?', ok: 'Remove', danger: true }))) return;
+    const r = await patchPicture((version) => ctx.api.del(`cars/${enc(cid)}/picture`, { params: { version } }), 'Picture removed.');
+    if (!r.ok) flash(`Could not remove the picture: ${r.words}`, { kind: 'error' });
+  }
+
+  function pictureControl(c) {
+    const pic = c.picture;
+    const thumb = carThumb({ picture: pictureOf(c), paint: paintOf(c), outline: !!pic, width: 104, label: pic ? 'The car’s picture, with the outlines of the drawing over it' : 'The drawn car' });
+    if (ro) {
+      return h('div', { class: 'pic-row' }, thumb, h('div', { class: 'pic-side' }, h('p', { class: 'pic-state' }, pic ? `A picture of ${pic.width} by ${pic.height} pixels, set ${ago(pic.updated_ms)}.` : 'No picture: the drawn car is shown.')));
+    }
+    const file = h('input', { class: 'pic-file', type: 'file', accept: 'image/png,image/jpeg,image/webp', hidden: true, tabindex: '-1', 'aria-hidden': 'true' });
+    file.addEventListener('change', async () => { const f = file.files?.[0]; file.value = ''; if (f) await choosePicture(f); });
+    return h('div', { class: 'pic-row' }, thumb,
+      h('div', { class: 'pic-side' },
+        h('p', { class: 'pic-state' }, pic ? `A picture of ${pic.width} by ${pic.height} pixels, set ${ago(pic.updated_ms)}.` : 'No picture: the Vehicle view shows the drawn car, painted in the car’s colour.'),
+        h('div', { class: 'row pic-buttons' }, file,
+          h('button', { class: 'btn btn--sm', type: 'button', onclick: () => file.click() }, icon('upload', 'ico--sm'), pic ? 'Choose another picture…' : 'Choose picture…'),
+          pic ? h('button', { class: 'btn btn--sm', type: 'button', onclick: once(adjustPicture) }, 'Adjust fit…') : null,
+          pic ? h('button', { class: 'btn btn--sm', type: 'button', onclick: once(removePicture) }, icon('x', 'ico--sm'), 'Remove') : null),
+        h('p', { class: 'form-hint' }, 'A screenshot of the car from the phone app works well, with the front at the top. It is saved again in this browser without its location and other details, and only accounts that see this car can view it.')));
+  }
+
+  function colourControl(c) {
+    const p = paintOf(c);
+    const typed = c.config?.paint_color?.value || null;
+    const input = h('input', { class: 'pic-color', type: 'color', value: p.hex, name: 'sc-paint-color', 'aria-label': 'Body colour of the drawn car', disabled: ro });
+    input.addEventListener('change', () => { const v = input.value.toLowerCase(); if (v !== typed) patchCar({ config: { paint_color: v } }, 'Body colour'); });
+    return h('div', { class: 'pic-colour' },
+      h('div', { class: 'row' }, input, h('span', null, paintWords(c))),
+      typed && !ro ? h('div', { class: 'row' }, h('button', { class: 'btn btn--sm', type: 'button', onclick: once(() => patchCar({ config: { paint_color: null } }, 'Body colour')) }, icon('reset', 'ico--sm'), 'Use the reported paint')) : null);
+  }
+
+  function paintLook() {
+    const c = car();
+    replace(slots.look, panel({ title: 'Picture and colour', icon: 'car', side: h('span', { class: 'faint' }, 'The Overview’s Vehicle view') },
+      setting('Top-down picture', 'Shown in the Vehicle view in place of the drawn car, with every reading drawn over it: the tyres, the motors, the battery’s bricks and the charge port.', pictureControl(c)),
+      setting('Body colour', 'The colour of the drawn car, for a car with no picture. Until you choose one it follows the paint the car reports, else it is silver.', colourControl(c))));
   }
 
   /* ---- Uploads: outcome, tokens, keys, waiting keys */
@@ -1126,7 +1215,7 @@ async function mountCar(ctx) {
     h('div', { class: 'settings-stack' },
       h('p', { class: 'note saving-note', cover: 'web.settings.car.autosave' }, icon('check', 'ico--sm'),
         ro ? ' These settings are changed by an admin; you can read them here.' : ' Every change here is saved at once; there is no Save button. A short note confirms it.'),
-      slots.car, slots.uploads, slots.sources, h('div', { class: 'sc-two' }, slots.tz, slots.battery), slots.charging, slots.refs));
+      slots.car, slots.look, slots.uploads, slots.sources, h('div', { class: 'sc-two' }, slots.tz, slots.battery), slots.charging, slots.refs));
   ctx.events(['fleet'], (ev) => { if (ev.data?.car === cid && ev.data?.change === 'renamed' && ev.data.name !== S.car.name && !inFlight.car) refresh(); });
   ctx.ready();
 }

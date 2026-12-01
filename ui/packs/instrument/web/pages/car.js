@@ -28,6 +28,8 @@ import { dataNote } from '../shared/teslafi-data.js';
 import { vehicleInfoPanel } from './vehicle-info.js';
 import { batteryRange, coldSpell, COLD, COLD_BUCKET_MS, COLD_LOOKBACK_MS } from './battery-temp.js';
 import { vehicleView } from './car-vehicle.js';
+import { pictureFor, pictureState } from './car-picture.js';
+import { paintOf } from './car-paint.js';
 import { setpointOf } from './car-vehicle-math.js';
 import { wallNowBlock } from './wall-connector-live.js';
 import { bannerWords } from './health-test-words.js';
@@ -584,7 +586,9 @@ export async function mount(ctx) {
     const lvDcdc = val(n.lv_dcdc_a);
     // the Vehicle view: the temperatures, the tyres and the drive units, drawn on the car (the drive units' power
     // while driving, `live`, is beside each motor)
-    const vehiclePanel = vehicleView(n, { car, cid, tz, newest, aged, live, cold, br, link: (page) => ctx.link(page), nowMs: ctx.api.now(), tyre: tv, tyreTitle: tyresTitle(n) || null, climateLine });
+    // (the car's own picture loads once, here, when this view is first drawn; each draw reads what has loaded)
+    const vehiclePanel = vehicleView(n, { car, cid, tz, newest, aged, live, cold, br, link: (page) => ctx.link(page), nowMs: ctx.api.now(), tyre: tv, tyreTitle: tyresTitle(n) || null, climateLine,
+      picture: pictureFor(car, () => { if (ctx.alive()) paintLive(); }), pictureState: pictureState(car), paint: paintOf(car) });
     const vehicle = panel({ title: 'Car status', icon: 'car', cover: 'nr.dash.panel.car-status' },
       kv([
         // (a value the car has never sent is left out: no bare dash)
