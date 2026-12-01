@@ -115,7 +115,7 @@ function via(pair) {
 // and the Live inputs line names the inputs
 const srcTitle = (pair) => { const x = pair && typeof pair === 'object' ? pair.sources?.[0] : null; return x && x.kind !== 'smo' ? (x.label || x.kind) : null; };
 const withVia = (pair, content) => { const t = srcTitle(pair); return t ? h('span', { class: 'aged', title: t }, content) : content; };
-// how much older than the newest sample a value shown only while driving may be (the set speed, the speed limit, the
+// how much older than SMO's newest value a value shown only while driving may be (the set speed, the speed limit, the
 // drive units' power), ms: as LIVE_MS of the Stream Deck's stats (crates/web/src/resources/stream_deck/stats.rs)
 const LIVE_MS = 5000;
 // a value with its own age when it is older than the snapshot (a tyre read an hour ago), and its input
@@ -608,11 +608,13 @@ export async function mount(ctx) {
       : 'not on the CAN bus; TeslaMate, TeslaFi, the Tesla API, an import or you can give it (Software)';
     const speedV = val(n.speed_kph), powerV = val(n.power_kw);
     // while driving: the cruise / Autopilot set speed and the speed limit the car knows, beside the speed. These and
-    // the drive units' power show only while driving and only as their own reading from about the newest sample
+    // the drive units' power show only while driving and only as their own reading from about SMO's newest value
     // (within LIVE_MS, as the Stream Deck's): the Now keeps the last drive's when the car stops sending them (SNA or
-    // NONE frames, a sleeping chassis bus), which is not now's
+    // NONE frames, a sleeping chassis bus), which is not now's. They come only from the car's logs, so not against
+    // the Now's newest sample, which an API input moves on every few seconds while the logs come about once a minute
     const drivingNow = n.state === 'driving' || n.driving;
-    const live = (pair) => (drivingNow && at(pair) != null && newest != null && newest - at(pair) <= LIVE_MS ? val(pair) : null);
+    const smoNewest = (n.inputs || []).find((i) => i.kind === 'smo')?.last_ms ?? null;
+    const live = (pair) => (drivingNow && at(pair) != null && smoNewest != null && smoNewest - at(pair) <= LIVE_MS ? val(pair) : null);
     const speedExtra = [[live(n.set_speed_kph), 'set'], [live(n.speed_limit_kph), 'limit']].filter(([x]) => x != null);
     // the 12 V battery's state by its own current (positive charging it), as Sentry Six Manager words it
     const lvA = val(n.lv_battery_a);

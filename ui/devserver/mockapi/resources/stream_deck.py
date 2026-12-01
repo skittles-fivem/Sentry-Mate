@@ -31,7 +31,7 @@ from .tesla import _only, reconfirm
 PLUGIN_DIR = Path(__file__).resolve().parents[3] / "streamdeck" / "com.sentrymate.stats.sdPlugin"
 PLUGIN_FILE = "Sentry Mate Stats.streamDeckPlugin"
 READ_PATH = "/api/v1/deck/now"
-# how much older than the newest sample a value shown only while driving may be, ms (stats.rs LIVE_MS)
+# how much older than SMO's newest value a value shown only while driving may be, ms (stats.rs LIVE_MS)
 LIVE_MS = 5_000
 STALE_S = 300
 WRONG_FREE = 20
@@ -304,9 +304,10 @@ def stats_of(n, c, now):
     lv_b = val(n.get("lv_battery_a"))
     lv_state = None if lv_b is None else "Resting" if abs(lv_b) < 0.2 else "Charging" if lv_b > 0 else "Discharging"
     # the set speed, the limit and the drive units' power: only while driving, and only as their own reading from
-    # about the newest sample (LIVE_MS; the Now keeps the last drive's), as the real server
+    # about SMO's newest value (LIVE_MS; the Now keeps the last drive's), as the real server. They come only from the
+    # car's logs, so not against the Now's newest sample: an API input moves that on every few seconds
     driving = st == "driving" or bool(n.get("driving"))
-    newest = n.get("at_ms")
+    newest = next((i.get("last_ms") for i in n.get("inputs") or [] if i.get("kind") == "smo"), None)
 
     def live(x):
         ok = driving and isinstance(x, dict) and newest is not None and newest - x.get("at_ms", 0) <= LIVE_MS

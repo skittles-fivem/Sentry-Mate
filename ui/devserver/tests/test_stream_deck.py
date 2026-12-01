@@ -134,6 +134,7 @@ class StreamDeckStats(unittest.TestCase):
 
     def now(self, **over):
         n = {"state": "charging", "at_ms": 5_000_000, "time_zone": "UTC", "tyres_slots_mapped": True,
+             "inputs": [{"kind": "smo", "label": "SMO", "last_ms": 5_000_000, "received_ms": None}],
              "tyres_kpa": [{"value": 290.0, "at_ms": 1}] * 4, "soc_pct": {"value": 64.5, "at_ms": 1},
              "charge": {"to_full_min": {"value": 30, "at_ms": 1_000_000}, "finish_ms": None}}
         n.update(over)
@@ -177,12 +178,34 @@ class StreamDeckStats(unittest.TestCase):
         for k in ("setSpeed", "frontMotorTemp", "powertrainInletTemp"):
             self.assertEqual(s[k]["text"], "—", k)
         # the set speed, the limit and the motors' power only while driving and current (the Now keeps the last
-        # drive's): parked, or older than the newest sample by more than LIVE_MS, none
+        # drive's): parked, or older than SMO's newest value by more than LIVE_MS, none
         parked = stats_of(dict(n, state="parked", driving=False), self.C, 5_000_000)
         old = stats_of(dict(n, rear_motor_kw=w(42.5), speed_limit_kph=w(104.60736)), self.C, 5_000_000)
         for s2 in (parked, old):
             self.assertEqual([s2[k]["text"] for k in ("speedLimit", "rearMotorPower", "rearMotorTemp")],
                              ["—", "—", "61 °C"])
+
+    def test_live_values_are_measured_against_smos_newest_not_an_apis(self):
+        from mockapi.resources.stream_deck import LIVE_MS, stats_of
+        smo = 5_000_000
+        cur = lambda v: {"value": v, "at_ms": smo - 1_000}
+        api = smo + 50_000  # the Tesla API polled well after SMO's newest log: the Now's newest sample is its
+        inputs = [{"kind": "smo", "label": "SMO", "last_ms": smo, "received_ms": None},
+                  {"kind": "tesla_api", "label": "Tesla API", "last_ms": api, "received_ms": api + 1_000}]
+        n = self.now(state="driving", driving=True, at_ms=api, inputs=inputs, rear_motor_kw=cur(42.5),
+                     set_speed_kph=cur(96.56064), speed_limit_kph=cur(104.60736), rear_motor_c=cur(61.0))
+        s = stats_of(n, self.C, api)
+        self.assertGreater(api - (smo - 1_000), LIVE_MS)
+        self.assertEqual([s[k]["text"] for k in ("setSpeed", "speedLimit", "rearMotorPower")],
+                         ["97 km/h", "105 km/h", "42.5 kW"], "driving: shown though an API's sample is newer")
+        # parked with Sentry: the vehicle bus's logs go on (SMO's newest moves) without the chassis frames, so the
+        # last drive's values are old against it, and parked anyway: none
+        sentry = [dict(inputs[0], last_ms=smo + 600_000), inputs[1]]
+        for over in (dict(state="parked", driving=False), dict(state="parked", driving=False, inputs=sentry),
+                     dict(inputs=sentry)):
+            s2 = stats_of(dict(n, **over), self.C, api)
+            self.assertEqual([s2[k]["text"] for k in ("setSpeed", "speedLimit", "rearMotorPower", "rearMotorTemp")],
+                             ["—", "—", "—", "61 °C"], over)
 
     def test_tyres_only_while_the_slots_are_the_wheels(self):
         from mockapi.resources.stream_deck import stats_of

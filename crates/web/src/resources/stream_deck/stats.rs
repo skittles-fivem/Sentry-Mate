@@ -163,16 +163,23 @@ fn done_at(charging: bool, finish_ms: Option<u64>, to_full: Option<(f64, u64)>) 
     finish_ms.or_else(|| to_full.map(|(m, at)| at + (m.max(0.0) * 60_000.0) as u64))
 }
 
-/// How much older than the Now's newest sample a value shown only while driving may be, ms: the car sends these
-/// every second or faster while it drives, and keeps no value it does not send (an SNA or NONE frame, a sleeping
-/// chassis bus), so an older one is the last drive's, not now's.
+/// How much older than SMO's newest value a value shown only while driving may be, ms: the car sends these every
+/// second or faster while it drives, and keeps no value it does not send (an SNA or NONE frame, a sleeping chassis
+/// bus), so an older one is the last drive's, not now's.
 pub const LIVE_MS: u64 = 5_000;
 
+/// When SMO's newest value was recorded (its row of a Now's `inputs`). The values shown only while driving come
+/// only from the car's logs, so they are measured against this, never against the Now's newest sample, which an API
+/// input moves on every few seconds while the logs come about once a minute.
+fn smo_newest_of(inputs: &[engine::query::now::InputNow]) -> Option<u64> {
+    inputs.iter().find(|i| i.input.kind == model::Origin::Smo.kind()).and_then(|i| i.last_ms)
+}
+
 /// A value shown only while the car drives (the set speed, the speed limit, each drive unit's power): while it
-/// drives and the value is its own reading from about the newest sample (within [`LIVE_MS`]); none otherwise.
-fn while_driving(driving: bool, newest_ms: Option<u64>, x: Option<&engine::query::now::V<f64>>) -> Option<f64> {
+/// drives and the value is its own reading from about SMO's newest value (within [`LIVE_MS`]); none otherwise.
+fn while_driving(driving: bool, smo_newest_ms: Option<u64>, x: Option<&engine::query::now::V<f64>>) -> Option<f64> {
     let x = x?;
-    let newest = newest_ms?;
+    let newest = smo_newest_ms?;
     (driving && newest.saturating_sub(x.at_ms) <= LIVE_MS).then_some(x.value)
 }
 
@@ -224,7 +231,8 @@ pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {
     let kw_dp = |x: Option<f64>| if x.is_some_and(|x| x.abs() >= 100.0) { 0 } else { 1 };
     let charge_kw = while_charging(val(&ch.power_kw));
     let driving = n.driving || n.state == "driving";
-    let live = |x: &Option<engine::query::now::V<f64>>| while_driving(driving, n.at_ms, x.as_ref());
+    let smo_ms = smo_newest_of(&n.inputs);
+    let live = |x: &Option<engine::query::now::V<f64>>| while_driving(driving, smo_ms, x.as_ref());
     let (rear_kw, front_kw) = (live(&n.rear_motor_kw), live(&n.front_motor_kw));
     let mut out = Map::new();
     for (id, label) in STATS {
@@ -353,10 +361,36 @@ mod tests {
         assert_eq!(while_driving(true, newest, Some(&v(100_000))), Some(104.6));
         assert_eq!(while_driving(true, newest, Some(&v(100_000 - LIVE_MS))), Some(104.6));
         // the last drive's value, kept while SNA frames or a sleeping chassis bus send none
-        assert_eq!(while_driving(true, newest, Some(&v(100_000 - LIVE_MS - 1))), None, "older than the newest sample");
+        assert_eq!(while_driving(true, newest, Some(&v(100_000 - LIVE_MS - 1))), None, "older than SMO's newest");
         assert_eq!(while_driving(false, newest, Some(&v(100_000))), None, "parked");
         assert_eq!(while_driving(true, None, Some(&v(100_000))), None, "no sample");
         assert_eq!(while_driving(true, newest, None), None);
+    }
+
+    fn input(kind: model::Origin, last_ms: u64) -> engine::query::now::InputNow {
+        engine::query::now::InputNow { input: kind.into(), last_ms: Some(last_ms), received_ms: None }
+    }
+
+    #[test]
+    fn the_live_values_are_measured_against_smos_newest_value_not_an_apis() {
+        let v = |at_ms: u64| engine::query::now::V { value: 42.5, at_ms, origin: model::Origin::Smo };
+        // driving: SMO's newest log a minute old, the Tesla API's poll 2.5 s old moves the Now's newest sample on
+        let smo = 100_000;
+        let api = smo + 57_500;
+        let inputs = [input(model::Origin::TeslaApi, api), input(model::Origin::Smo, smo)];
+        let x = v(smo - 1_000);
+        assert!(api - x.at_ms > LIVE_MS, "older than the Now's newest sample");
+        let smo_ms = smo_newest_of(&inputs);
+        assert_eq!(smo_ms, Some(smo));
+        assert_eq!(while_driving(true, smo_ms, Some(&x)), Some(42.5), "driving: still shown");
+        // parked in Sentry Mode: the vehicle bus logs on (SMO's newest moves) without the chassis frames, so the last
+        // drive's values are old against it; and parked
+        let sentry = [input(model::Origin::TeslaApi, api), input(model::Origin::Smo, smo + 600_000)];
+        assert_eq!(while_driving(true, smo_newest_of(&sentry), Some(&x)), None, "the last drive's");
+        assert_eq!(while_driving(false, smo_newest_of(&sentry), Some(&x)), None, "parked");
+        assert_eq!(while_driving(false, smo_ms, Some(&x)), None, "parked");
+        // no SMO: none (an API never sends these)
+        assert_eq!(smo_newest_of(&[input(model::Origin::TeslaApi, api)]), None);
     }
 
     #[test]
