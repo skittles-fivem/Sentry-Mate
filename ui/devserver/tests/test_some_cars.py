@@ -53,6 +53,34 @@ class SomeCars(ServerCase):
         only = self.a.get("/api/v1/audit?group=integrations&limit=100")["items"]
         self.assertTrue(all(e["car"] == "c1" for e in only))
 
+    def test_1b_audit_accounts_not_told_of(self):
+        pw = "made-up-pass-9"
+        mk = lambda n, cars, role="watch": self.c.json("POST", "/api/v1/accounts", {  # noqa: E731
+            "name": n, "password": pw, "role": role, "cars": cars, "confirm_password": "sentry-mate-dev"}, expect=201)
+        inside = mk("aud-inside", ["c1"])
+        outside = mk("aud-outside", ["c2"])
+        st = self.server.app.store
+        outer = st.account_by_name("aud-outside")
+        st.record(outer, "sign-in", "session:s9", "Signed in.")
+        st.record(outer, "certificate-made", "settings:server", "A made-up change.")
+        st.record(None, "certificate-made", "settings:server", "By the server.")
+        self.assertTrue(inside["id"] and outside["id"])
+        mine = self.a.get("/api/v1/audit?limit=200")["items"]
+        every = self.c.get("/api/v1/audit?limit=200")["items"]
+        self.assertTrue(any(e["target"] == "account:" + outside["id"] for e in every))
+        self.assertFalse(any(e["target"] == "account:" + outside["id"] for e in mine))
+        self.assertTrue(any(e["target"] == "account:" + inside["id"] for e in mine))
+        self.assertFalse(any(e["group"] == "sign-ins" and e["account"] == "aud-outside" for e in mine))
+        self.assertTrue(any(e["group"] == "sign-ins" and e["account"] == "aud-outside" for e in every))
+        # another entry of an account not told of: neither who nor where; no actor stays as it is
+        theirs = [e for e in mine if e["summary"] == "A made-up change."]
+        self.assertEqual(len(theirs), 1)
+        self.assertEqual((theirs[0]["account"], theirs[0]["address"]), (None, None))
+        self.assertEqual(len([e for e in mine if e["summary"] == "By the server."]), 1)
+        # the entries of an account they are told of (and their own) name it
+        self.assertTrue(any(e["account"] == "fleet" for e in mine))
+        self.assertFalse(any(e["account"] == "aud-outside" for e in mine))
+
     def test_2_overview(self):
         every = self.c.get("/api/v1/integrations/overview")
         mine = self.a.get("/api/v1/integrations/overview")
@@ -238,6 +266,28 @@ class SomeCars(ServerCase):
                           n["worker_alive"], n["switch_unfinished"]), ("idle", None, None, None, None, False))
         self.assertEqual(shown_for(lambda c: True, v)["car"], "c2")
         self.assertEqual(shown_for(lambda c: True, v)["car_progress"]["percent"], 55)
+
+    def test_8a_live_step_and_past_run_with_another_car(self):
+        from mockapi.resources.fullrebuild import shown_for
+        base = {"cars": ["c1", "c2"], "car": "c2", "cars_done": 1, "cars_total": 2, "errors": [],
+                "version": {"stale_cars": []}, "percent": 40, "phase": "windows", "last_progress_ms": 5000,
+                "stalled": True, "logs": {"done": 1, "total": 3, "failed": 0}, "days": {"done": 0, "total": 1},
+                "bytes": {"done": 0, "total": 1, "copied": 0}, "car_progress": None,
+                "history": [{"cars": ["c1", "c2"], "logs": {"done": 3}, "took_ms": 90, "started_ms": 10, "finished_ms": 99},
+                            {"cars": ["c1"], "logs": {"done": 1}, "took_ms": 40, "started_ms": 20, "finished_ms": 60},
+                            {"cars": ["c2"], "logs": {"done": 2}, "took_ms": 30, "started_ms": 30, "finished_ms": 70}]}
+        sees = lambda c: c == "c1"  # noqa: E731
+        s = shown_for(sees, base)
+        self.assertEqual((s["phase"], s["last_progress_ms"], s["stalled"]), (None, None, False))
+        self.assertEqual(len(s["history"]), 2)
+        mixed, own = s["history"]
+        self.assertEqual(mixed["cars"], ["c1"])
+        self.assertEqual((mixed["logs"], mixed["took_ms"], mixed["started_ms"]), (None, None, None))
+        self.assertEqual(mixed["finished_ms"], 99)
+        self.assertEqual((own["logs"], own["took_ms"], own["started_ms"]), ({"done": 1}, 40, 20))
+        # their own car under way: its step stands
+        w = shown_for(sees, dict(base, car="c1"))
+        self.assertEqual((w["phase"], w["last_progress_ms"], w["stalled"]), ("windows", 5000, True))
 
     def test_8b_car_progress_of_a_running_run(self):
         sys = "/api/v1/system/full-rebuild"

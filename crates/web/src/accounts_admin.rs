@@ -530,7 +530,7 @@ async fn audit(State(app): State<AppState>, Admin(v): Admin, q: Params) -> ApiRe
                     row.summary = crate::audit_codes::said_of(&row.action);
                 }
                 let group = crate::audit_codes::group_of(&row.action);
-                if !filter.keeps(group, e.account.as_deref()) || !entry_seen(&v, group, row.car.as_deref()) {
+                if !entry_seen(&v, group, row.car.as_deref()) {
                     continue;
                 }
                 // an account they are not told of answers as missing: an entry about it, or one of its sign-ins, is
@@ -547,6 +547,10 @@ async fn audit(State(app): State<AppState>, Admin(v): Admin, q: Params) -> ApiRe
                     if !actor_seen {
                         (account, address) = (None, None);
                     }
+                }
+                // (filtered by who as they read it: an account they are not told of is no one to them)
+                if !filter.keeps(group, account.as_deref()) {
+                    continue;
                 }
                 items.push(json!({
                     "at_ms": e.t_ms,
