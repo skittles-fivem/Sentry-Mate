@@ -353,7 +353,7 @@ fn a_charge_seen_again_soon_after_the_history_s_row_ends_is_that_row_not_a_secon
     let k = kit();
     let now = crate::now_ms();
     let began = now - 60 * MIN;
-    let row = charge(k.car, began, now - 14 * MIN);
+    let row = charge(k.car, began, now - 12 * MIN);
     k.e.db().upsert(k.car, std::slice::from_ref(&row)).unwrap();
     under_way(&k, false, now - 10 * MIN, now - 5_000);
     let rows = charges::car_charges(&k.e, k.car, &ChargesQuery::default(), &Paging::first(10)).unwrap().items;
