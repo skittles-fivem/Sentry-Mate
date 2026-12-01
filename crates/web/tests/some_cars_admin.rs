@@ -225,6 +225,51 @@ async fn another_cars_live_figures_send_an_admin_of_some_cars_no_frame() {
     assert_eq!((&job["id"], &job["status"]["state"]), (&json!(""), &json!("idle")), "{job}");
 }
 
+/// The filtered live figures an admin of some cars was last sent are forgotten when their cars change: after a
+/// while with every car (unfiltered frames), back to their car, the next one goes out although it reads as the one
+/// sent before (the page shows the unfiltered one until then).
+#[tokio::test]
+async fn a_change_of_an_admin_of_some_cars_cars_sends_their_filtered_figures_again() {
+    use std::sync::Arc;
+    use web::events::Event;
+    let s = TestServer::start(&[1, 2]).await;
+    let mut admin = s.admin().await;
+    let mut some = s.admin_of(&mut admin, &[1]).await;
+    let all = admin.get("/api/v1/accounts").await.json();
+    let fleet = all["items"].as_array().unwrap().iter().find(|a| a["name"] == "fleet").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let events = s.app.events.clone();
+    let conns = |n: u64| Event::Live {
+        name: "connections",
+        car: None,
+        admins_only: true,
+        every_car: false,
+        data: Arc::new(json!({
+            "read_ms": n, "connections": [{ "kind": "tesla", "id": "tesla:1", "status": "ok" }], "problems": [],
+        })),
+    };
+    let path = format!("/api/v1/accounts/{fleet}");
+    let change = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        events.publish(conns(1));
+        for cars in [json!("all"), json!(["c1"])] {
+            let version = admin.get(&path).await.json()["version"].clone();
+            let r = admin
+                .patch(&path, json!({ "version": version, "cars": cars, "confirm_password": ADMIN_PASSWORD }))
+                .await;
+            assert_eq!(r.status, 200, "{}", r.text());
+            // (seeing every car: the figures as they are)
+            events.publish(conns(2));
+        }
+    };
+    let (text, ()) = tokio::join!(some.events_for(4000), change);
+    let frames: Vec<&str> = text.lines().filter(|l| *l == "event: connections").collect();
+    // their own (no row), every car's, and their own again
+    assert_eq!(frames.len(), 3, "{text}");
+}
+
 #[tokio::test]
 async fn the_servers_storage_is_for_an_admin_who_sees_every_car() {
     let s = TestServer::start(&[1, 2]).await;

@@ -193,6 +193,15 @@ fn job_shown(access: &CarAccess, data: &Value) -> Value {
 }
 
 impl St {
+    /// Takes in the account's cars as now. A change forgets the filtered figures last sent: what was sent meanwhile
+    /// (unfiltered, while it saw every car, or of other cars) is not what they were, so the next one goes out.
+    fn set_access(&mut self, next: CarAccess) {
+        if next != self.access {
+            self.shown = Shown::default();
+        }
+        self.access = next;
+    }
+
     fn next_id(&mut self) -> u64 {
         self.id += 1;
         self.id
@@ -296,7 +305,7 @@ impl St {
                     let data = json!({ "car": car.map(ids::car), "change": change, "name": Value::Null });
                     out.push(frame("fleet", self.next_id(), &data));
                 }
-                self.access = next;
+                self.set_access(next);
                 out.extend(self.prefs_frame().await);
                 out
             }
@@ -305,14 +314,14 @@ impl St {
                     if next != self.access {
                         self.whole_sent.clear();
                     }
-                    self.access = next;
+                    self.set_access(next);
                     vec![]
                 }
                 None => return Err(()),
             },
             Event::SessionsEnded { account } if *account == me => match self.recheck().await {
                 Some(next) => {
-                    self.access = next;
+                    self.set_access(next);
                     vec![]
                 }
                 None => return Err(()),
@@ -370,7 +379,7 @@ async fn run(app: AppState, v: Viewer, mut rx: broadcast::Receiver<Arc<Event>>, 
                     Some(next) if next == st.access => {}
                     Some(next) => {
                         // a change the stream didn't hear of: start again from whole objects
-                        st.access = next;
+                        st.set_access(next);
                         st.whole_sent.clear();
                     }
                     None => break,

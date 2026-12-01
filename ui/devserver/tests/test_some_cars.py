@@ -441,6 +441,39 @@ class SomeCars(ServerCase):
         self.assertNotIn("tesla:1", repr(got))
 
 
+    def test_9c_a_change_of_their_cars_sends_their_filtered_figures_again(self):
+        """The filtered figures last sent are forgotten when their cars change (as the server): after a while with
+        every car (unfiltered frames), back to their car, the next one goes out although it reads as the one before."""
+        st, hub = self.server.app.store, self.server.app.events
+        acc = st.account_by_name("fleet")
+        s = hub.subscribe({"account": acc, "token": "test-shown-cars"})
+
+        def conns(n):
+            hub.publish("connections", {"read_ms": n, "problems": [], "totals": {"ok": 1},
+                                        "connections": [{"kind": "tesla", "id": "tesla:1", "status": "ok"}]},
+                        admins_only=True)
+
+        def cars(v):
+            a = self.c.get(f"/api/v1/accounts/{acc['id']}")
+            self.c.json("PATCH", f"/api/v1/accounts/{acc['id']}",
+                        {"version": a["version"], "cars": v, "confirm_password": "sentry-mate-dev"})
+        try:
+            conns(1)
+            cars("all")
+            conns(2)
+            cars(["c1"])
+            conns(3)
+            got = []
+            while not s.q.empty():
+                got.append(s.q.get_nowait())
+        finally:
+            hub.unsubscribe(s)
+            if acc["cars"] != ["c1"]:
+                cars(["c1"])
+        # their own (no row), every car's, and their own again
+        self.assertEqual([e for e, _ in got].count("connections"), 3, got)
+
+
 class SomeCarsAccounts(ServerCase):
     """An admin of some cars is told only of accounts whose cars are a list of cars they all see."""
 

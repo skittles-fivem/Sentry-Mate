@@ -234,6 +234,9 @@ class EventHub:
             targets = [s for s in self.streams if s.session["account"]["id"] == account["id"]]
         for s in targets:
             s.sent_full = {c for c in s.sent_full if self.app.store.sees(account, c)}
+            if old != new:
+                # the filtered figures last sent are forgotten (as the server): what went out meanwhile is not them
+                s.shown.clear()
             for e in events:
                 s.push("fleet", e)
             if events:
