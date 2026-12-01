@@ -417,8 +417,14 @@ async fn start(
     let e = app.service::<Engine>()?;
     // (one of theirs under way takes the ask in: `joined`; one being cancelled keeps it for the run after it)
     let (e2, v2) = (e.clone(), v.clone());
-    let was = app.blocking(move |_| record_for(&e2, &v2).map_err(|x| ApiError::server(x.to_string()))).await?;
-    let joined = was.as_ref().is_some_and(|r| r.running() && !r.cancel);
+    // (or a car of theirs still to do in a run kept by the server before cars had parts: their ask makes it theirs)
+    let (was, hidden) = app
+        .blocking(move |_| {
+            let was = record_for(&e2, &v2).map_err(|x| ApiError::server(x.to_string()))?;
+            Ok((was, car.is_some() && !v2.sees_every_car() && e2.full_rebuild_hides_for(&|c| v2.sees(c), car)))
+        })
+        .await?;
+    let joined = was.as_ref().is_some_and(|r| r.running() && !r.cancel) || hidden;
     let password = confirm_password(Some(body), headers)?;
     let code = confirm_code(Some(body), headers)?;
     let v2 = v.clone();
@@ -555,9 +561,17 @@ async fn cancel(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) ->
 /// ([`record_for`]: for an admin of some cars, one with a car of theirs still to do). One of other cars alone, or
 /// whose cars of theirs are done, is none to them: their car's own work goes on beside it (the switch of a car waits
 /// for a job of the car, as for one that joins the run later).
+///
+/// A car of theirs still to do in a run kept by the server before cars had parts (not shown to them:
+/// [`Engine::full_rebuild_hides_for`]) is held by that run too.
 pub(crate) fn refuse_while_running(e: &Engine, v: &Viewer) -> ApiResult<()> {
+    let hidden = || !v.sees_every_car() && e.full_rebuild_hides_for(&|c| v.sees(c), None);
     match record_for(e, v) {
         Ok(Some(r)) if r.running() => Err(ApiError::conflict(
+            "full_rebuild_running",
+            "A full rebuild is under way: it makes the whole history again. Wait for it to end.",
+        )),
+        Ok(_) if hidden() => Err(ApiError::conflict(
             "full_rebuild_running",
             "A full rebuild is under way: it makes the whole history again. Wait for it to end.",
         )),
@@ -1313,6 +1327,43 @@ mod tests {
         put(&old);
         let seen = s.seen(1_010_000);
         assert_eq!(seen["state"], "idle", "{seen:#}");
+    }
+
+    /// Their car still to do in a run kept by the server before cars had parts, with another car: hidden from them,
+    /// yet it holds their car (their car's own rebuild waits for it), and their ask for the car makes it a run of
+    /// theirs from that ask on (none of the run's start or causes told).
+    #[test]
+    fn their_car_still_to_do_in_a_run_kept_before_cars_had_parts_is_theirs_once_asked() {
+        let gps = Cause::new("gps_layout", "The car's GPS layout changed: its positions are read again");
+        let mut r = FullRecord::begin(
+            7,
+            vec![(2, vec![gps]), (1, vec![Cause::new("server_update", "Server updated: made up")])],
+            false,
+            Reason::Version,
+            None,
+            None,
+            engine::full::derived_version(),
+            1_000_000,
+        );
+        r.phase_at(Phase::Decoding, 1_001_000);
+        let mut old = serde_json::to_value(&r).expect("a record");
+        old.as_object_mut().expect("an object").remove("parts");
+        let mut s = Server::new();
+        s.db.kv().put("engine", "full-rebuild", &serde_json::to_vec(&old).expect("its bytes")).expect("kept");
+        let only_1 = |c: CarId| c == 1;
+        assert_eq!(s.seen(1_005_000)["state"], "idle");
+        assert!(s.e.full_rebuild_running_for(&only_1), "their car's own work goes on beside the run that makes it");
+        assert!(s.e.full_rebuild_hides_for(&only_1, Some(1)) && !s.e.full_rebuild_hides_for(&only_1, Some(3)));
+        s.play(&Ev::Ask(&[1], false), 1_006_000);
+        let seen = s.seen(1_007_000);
+        assert_eq!(
+            (&seen["state"], &seen["phase"], &seen["cars"], &seen["started_ms"], &seen["reason"]),
+            (&json!("running"), &json!("queued"), &json!(["c1"]), &json!(1_006_000), &json!("owner")),
+            "{seen:#}"
+        );
+        let text = seen.to_string();
+        assert!(!text.contains("gps_layout") && !text.contains("server_update") && !text.contains("c2"), "{seen:#}");
+        assert!(!s.e.full_rebuild_hides_for(&only_1, None), "shown now");
     }
 
     /// The history is theirs before it is cut to its length: another car's many runs never push theirs out.

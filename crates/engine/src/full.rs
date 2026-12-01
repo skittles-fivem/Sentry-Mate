@@ -578,6 +578,23 @@ impl FullRecord {
             }
             let pending = (left..self.cars.len()).find(|i| self.cars[*i] == car);
             match pending {
+                // an admin's ask for a car still to do in a run kept by the server before cars had parts (its part
+                // made up with the run's start and causes, shown only to whoever sees every car of it): the car's part
+                // is of this ask from now on, so the run that will make it is theirs to see (taken in now, or when
+                // its turn began for the car under way), and its end is owed to the audit log on the car
+                Some(i) if reason == Reason::Owner && self.parts[i].mended && self.cars.iter().any(|c| *c != car) => {
+                    let begun = i == self.index && self.phase != Phase::Queued;
+                    let p = &mut self.parts[i];
+                    p.mended = false;
+                    p.taken_ms = if begun { self.car_started_ms.min(now) } else { now };
+                    p.reason = reason;
+                    p.causes = Vec::new();
+                    for c in causes {
+                        Cause::add(&mut p.causes, c);
+                    }
+                    p.hold = None;
+                    p.audited_end = false;
+                }
                 Some(i) => {
                     for c in causes {
                         Cause::add(&mut self.parts[i].causes, c);
@@ -1277,6 +1294,20 @@ impl Engine {
     /// their cars still to do in it, or asked for while it is being cancelled).
     pub fn full_rebuild_running_for(&self, sees: &dyn Fn(CarId) -> bool) -> bool {
         self.full_rebuild_seen(sees).ok().flatten().is_some_and(|r| r.running())
+            || self.full_rebuild_hides_for(sees, None)
+    }
+
+    /// Whether the run under way (not being cancelled) will make again a car `sees` lets through (`car`, or any)
+    /// whose part is not shown to them: one still to do in a run kept by the server before cars had parts
+    /// ([`CarPart::mended`], shown only to whoever sees every car of it). Their car's own work waits for it as for a
+    /// run of theirs, and their ask joins it ([`FullRecord::take_in`] makes the car's part theirs); nothing else of
+    /// the run is told.
+    pub fn full_rebuild_hides_for(&self, sees: &dyn Fn(CarId) -> bool, car: Option<CarId>) -> bool {
+        let Ok(Some(r)) = self.full_get() else { return false };
+        r.running()
+            && !r.cancel
+            && !r.parts.iter().all(|p| sees(p.car))
+            && r.parts.iter().any(|p| p.mended && p.end.is_none() && sees(p.car) && car.is_none_or(|c| c == p.car))
     }
 
     fn full_put(&self, r: &FullRecord) -> Result<()> {
