@@ -175,6 +175,28 @@ fn the_image_takes_its_binary_from_one_stage_the_workflow_replaces() {
     assert!(builds > 0 && builds == given, "{given} of {builds} image builds get the binary built before");
 }
 
+/// The Image workflow builds the binary in the Dockerfile's `ci-rust` image (a rustc built for glibc, building for
+/// musl: `.github/build-binary.sh`), a plain `docker build .` in its alpine one: both the same Rust, so a bump of one
+/// alone (Dependabot proposes each by itself) fails here until the other is bumped too.
+#[test]
+fn the_two_rust_images_are_the_same_rust() {
+    let docker = std::fs::read_to_string(repo().join("Dockerfile")).unwrap();
+    let versions: Vec<(String, String)> = docker
+        .lines()
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let image = w.get(1)?.strip_prefix("rust:")?;
+            let stage = w.last()?.to_string();
+            (w[0].eq_ignore_ascii_case("FROM"))
+                .then(|| (stage, image.split(['-', '@']).next().unwrap_or("").to_string()))
+        })
+        .collect();
+    assert!(versions.iter().any(|(s, _)| s == "ci-rust"), "no `FROM rust:... AS ci-rust` in the Dockerfile");
+    assert!(versions.len() >= 2 && versions.iter().all(|(_, v)| *v == versions[0].1), "{versions:?}");
+    let script = std::fs::read_to_string(repo().join(".github/build-binary.sh")).unwrap();
+    assert!(script.contains(r#"tolower($NF) == "ci-rust""#), "build-binary.sh does not build in the ci-rust image");
+}
+
 #[test]
 fn dependabot_bumps_the_pins() {
     let text = std::fs::read_to_string(repo().join(".github/dependabot.yml")).unwrap();

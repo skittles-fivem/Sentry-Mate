@@ -15,6 +15,14 @@
 # with the line to add, instead of being lost with the container (the key
 # file with it). The empty /data and /keys below are only where they go.
 
+# The Image workflow builds the binary in this image instead of the build
+# stages below (.github/build-binary.sh): the same Rust, but a rustc built for
+# glibc, which builds the same musl binary (--target <arch>-unknown-linux-musl,
+# with musl-tools for ring's C) about 2.5 times as fast as the alpine image's
+# rustc, built for musl. No stage uses it here (a plain build never runs it).
+# Keep its Rust version the same as the alpine image's below.
+FROM rust:1.100.0-slim-trixie@sha256:24516ae4487ab804e3db145c93f7240e58e225587ab9b7c62ea31a218727bf67 AS ci-rust
+
 # The manifests only, with empty sources: the layers that fetch and build
 # the dependencies are made again only when a Cargo.toml or Cargo.lock
 # changes, not on a code change. (A .cargo/config.toml and a vendor/ folder

@@ -24,6 +24,12 @@
 //! A full rebuild rebuilds its windows once per day of logs, beside API inputs too ([`by_day`]): its shadow has no
 //! rows yet and its newest data is its newest log's, so none of its windows runs on ahead of the logs to the API's
 //! newest sample, as a window of a car rebuilt in place beside an API does.
+//!
+//! Each of these takes a light day of logs through two engines or more, at opt-level 0: from 15 seconds to 11
+//! minutes on 4 cores. Those over a minute are in the full set (`#[ignore = "slow: ..."]`, beside their longer
+//! forms); a push runs the quicker ones (a full rebuild carried on after a restart, logs read ahead on other cores,
+//! the Now after a full rebuild) and the engine's own tests of window batches and full rebuilds
+//! (`crates/engine/tests/pipeline.rs`, `full_rebuild_stops.rs`).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::print_stdout)]
 
 use super::*;
@@ -262,6 +268,7 @@ async fn every_way(days: u32, batch: usize) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "slow: full tests (cargo test -- --include-ignored)"]
 async fn windows_rebuilt_once_per_run_of_logs_give_the_same_timeline() {
     every_way(1, 16).await;
 }
@@ -595,6 +602,7 @@ async fn periods(days: u32, batch: usize) -> (u64, u64) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "slow: full tests (cargo test -- --include-ignored)"]
 async fn a_rebuild_of_a_period_gives_the_same_timeline_per_run_of_logs() {
     let (each, run) = periods(1, 16).await;
     // (and its windows were rebuilt per run: far fewer of them)
@@ -869,6 +877,7 @@ async fn cut_periods(days: u32, batch: usize) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "slow: full tests (cargo test -- --include-ignored)"]
 async fn a_rebuild_of_a_period_cutting_a_drive_or_charge_gives_the_same_timeline_per_run_of_logs() {
     cut_periods(1, 16).await;
 }
@@ -1096,6 +1105,7 @@ async fn two_engines(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "slow: full tests (cargo test -- --include-ignored)"]
 async fn windows_nobody_listens_to_give_the_same_history() {
     unwatched(1, Logs::SentrySparse).await;
 }
@@ -1125,6 +1135,7 @@ async fn looked_near(days: u32, how: Logs) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "slow: full tests (cargo test -- --include-ignored)"]
 async fn window_bounds_looked_for_near_the_log_give_the_same_history() {
     looked_near(1, Logs::SentrySparse).await;
 }
@@ -1268,6 +1279,7 @@ async fn by_day_against(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "slow: full tests (cargo test -- --include-ignored)"]
 async fn a_full_rebuild_by_day_gives_the_history_a_window_per_log_gives() {
     // two days of a car in sentry mode beside every input, a full rebuild twice and once more cut off the next day
     let (before, now) = by_day(2, Logs::SentrySparse, 3, 1, &[None, None, Some(170)]).await;
@@ -1280,6 +1292,7 @@ async fn a_full_rebuild_by_day_gives_the_history_a_window_per_log_gives() {
 /// same history: a car in sentry mode beside every input, twice, then cut off in the middle of its second day (as
 /// by a kill: what was held is lost) and carried on by a new engine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "slow: full tests (cargo test -- --include-ignored)"]
 async fn a_full_rebuild_holding_its_records_gives_the_records_written_for_every_log() {
     let before = engine::Options { full_hold_records: false, ..engine::Options::default() };
     by_day_against(before, true, 2, Logs::SentrySparse, 3, 1, &[None, Some(220)]).await;
@@ -1394,6 +1407,7 @@ async fn layout_change(days: u32, how: Logs, back: u32, api_days: u32) -> (u64, 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "slow: full tests (cargo test -- --include-ignored)"]
 async fn a_gps_layout_change_by_day_gives_the_history_a_window_per_log_gives() {
     let (before, now) = layout_change(2, Logs::SentrySparse, 3, 1).await;
     assert!(now * 10 < before, "{now} windows against {before}");
@@ -1439,6 +1453,7 @@ async fn settled(e: &engine::Engine, car: model::CarId) {
 /// to the history of a car whose layout was set with no full rebuild under way (the same made-up logs, with the
 /// Screenmate's GPS frames; everything stored compared, ids and the engine's records included).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "slow: full tests (cargo test -- --include-ignored)"]
 async fn a_gps_layout_set_during_a_full_rebuild_is_kept_at_its_switch() {
     let logs: Vec<synth::LogFile> =
         synth::Scenario::new(7).days(2).rates(synth::Rates::Light).with_trouble(true).logs().collect();
@@ -1531,6 +1546,7 @@ async fn full_against_arrived_with(days: u32, how: Logs, back: u32, api_days: u3
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "slow: full tests (cargo test -- --include-ignored)"]
 async fn a_full_rebuild_gives_the_history_built_as_the_data_came() {
     full_against_arrived(2, Logs::SentrySparse, 3, 1).await;
     full_against_arrived(2, Logs::Alone, 0, 0).await;
