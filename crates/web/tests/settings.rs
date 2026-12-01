@@ -451,6 +451,15 @@ async fn mqtt_settings_status_preview_and_test() {
     for k in ["delivered", "waiting", "dropped", "last_error", "last_error_ms"] {
         assert!(st.get(k).is_some(), "{k}: {st}");
     }
+    // the publisher's counters and its last error move as any car's values go out: an account that does not see
+    // every car gets none of them (null); one that sees every car gets them
+    for k in ["delivered", "waiting", "dropped", "last_error", "last_error_message", "last_error_ms"] {
+        assert_eq!(st[k], Value::Null, "{k}: {st}");
+    }
+    let every = ok(&mut admin, "/api/v1/settings/mqtt/status").await;
+    for k in ["delivered", "waiting", "dropped"] {
+        assert!(every[k].is_u64(), "{k}: {every}");
+    }
 
     // preview: the first car the account sees by default, its topics, Home Assistant's entities
     let pv = ok(&mut watch, "/api/v1/settings/mqtt/preview").await;

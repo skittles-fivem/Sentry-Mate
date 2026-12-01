@@ -413,13 +413,16 @@ export async function mount(ctx) {
         !s.enabled ? pill('Publishing off', { lg: true }) : s.connected ? pill('Connected', { tone: 'live', lg: true }) : pill('Not connected', { tone: 'warm', lg: true }),
         h('span', { class: 'faint' }, s.broker ? [s.broker, s.tls ? ' · TLS' : ' · no TLS'] : 'No broker set'),
         h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: async () => { status = await ctx.api.get('settings/mqtt/status').catch(() => status); if (ctx.alive()) { paintStatus(); paintHead(); } } }, icon('reset', 'ico--sm'), 'Refresh')),
-      figures([
-        metric('Delivered', s.delivered, 'number', { digits: 0, explain: 'Messages the broker confirmed since the server started.' }),
-        metric('Waiting', s.waiting, 'number', { digits: 0, explain: s.enabled ? 'Kept in memory until the broker is back; the newest value of each topic wins.' : 'Nothing waits while publishing is off.' }),
-        metric('Dropped', s.dropped, 'number', { digits: 0, explain: 'Older values replaced by a newer one before the broker was back.' }),
-      ], 'si-figs'),
-      h('p', { class: ['si-last-error', s.last_error ? 'warn' : 'faint'] }, icon(s.last_error ? 'warn' : 'check', 'ico--sm'),
-        s.last_error ? [' Last error: ', h('b', null, ERROR_WORDS[s.last_error] || s.last_error), ', ', dateTime(s.last_error_ms, ctx.tz), ` (${ago(s.last_error_ms)}).`] : ' No error since the server started.'));
+      // (the counters and the last error move as any car's values go out: the server gives them only to an account
+      // that sees every car, null to another)
+      s.delivered == null ? note(icon('lock', 'ico--sm'), ' What was delivered, waits or was dropped, and the last error, are shown to an account that sees every car.') : [
+        figures([
+          metric('Delivered', s.delivered, 'number', { digits: 0, explain: 'Messages the broker confirmed since the server started.' }),
+          metric('Waiting', s.waiting, 'number', { digits: 0, explain: s.enabled ? 'Kept in memory until the broker is back; the newest value of each topic wins.' : 'Nothing waits while publishing is off.' }),
+          metric('Dropped', s.dropped, 'number', { digits: 0, explain: 'Older values replaced by a newer one before the broker was back.' }),
+        ], 'si-figs'),
+        h('p', { class: ['si-last-error', s.last_error ? 'warn' : 'faint'] }, icon(s.last_error ? 'warn' : 'check', 'ico--sm'),
+          s.last_error ? [' Last error: ', h('b', null, ERROR_WORDS[s.last_error] || s.last_error), ', ', dateTime(s.last_error_ms, ctx.tz), ` (${ago(s.last_error_ms)}).`] : ' No error since the server started.')]);
   }
   const ERROR_WORDS = { connection_refused: 'the broker refused the connection', pin_mismatch: 'the certificate did not match the pin', no_host: 'no broker host set', tls_failed: 'TLS failed', auth_failed: 'user name or password refused' };
 

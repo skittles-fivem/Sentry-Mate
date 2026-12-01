@@ -542,7 +542,9 @@ async fn replace(State(app): State<AppState>, v: Viewer, body: JsonBody) -> ApiR
 
 // ---- status
 
-async fn status(State(app): State<AppState>, _v: Viewer) -> ApiResult<Json<Value>> {
+/// `GET /settings/mqtt/status` (anyone signed in). The publisher's counters and its last error move as any car's
+/// values go out: for an account that sees every car only (null for another, as the network's MQTT `last_used_ms`).
+async fn status(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value>> {
     let e = app.service::<Engine>()?;
     let s = app.blocking(move |_| load(&e)).await?;
     let (host, port, tls) = broker_parts(&s.settings);
@@ -552,7 +554,7 @@ async fn status(State(app): State<AppState>, _v: Viewer) -> ApiResult<Json<Value
     }
     let stats = p.as_ref().and_then(|p| p.running()).map(|m| m.stats());
     let log = p.as_ref().map(|p| p.log().clone()).unwrap_or_default();
-    Ok(Json(json!({
+    let mut out = json!({
         "enabled": s.settings.enabled,
         "connected": stats.as_ref().is_some_and(|x| x.connected),
         "delivered": stats.as_ref().map_or(0, |x| x.delivered),
@@ -563,7 +565,13 @@ async fn status(State(app): State<AppState>, _v: Viewer) -> ApiResult<Json<Value
         "last_error_ms": log.last_error_ms,
         "broker": (!host.is_empty()).then(|| if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }),
         "tls": tls,
-    })))
+    });
+    if !v.sees_every_car() {
+        for k in ["delivered", "waiting", "dropped", "last_error", "last_error_message", "last_error_ms"] {
+            out[k] = Value::Null;
+        }
+    }
+    Ok(Json(out))
 }
 
 // ---- preview

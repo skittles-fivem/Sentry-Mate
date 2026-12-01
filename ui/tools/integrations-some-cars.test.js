@@ -4,7 +4,8 @@
 // of what the server would answer with 403 (adding, signing in, pause, rename, new token, remove, how often, re-dating,
 // the TeslaMate forms) and no "A new car" in a match picker, with a short sentence saying why; the admin of every car
 // still has all of it. And the Stream Deck section: of a link that reads a car they do not see, an admin of some cars sees
-// their own cars alone, not when it was made, and no New link or Turn off (the server answers 403), with why.
+// their own cars alone, not when it was made, and no New link or Turn off (the server answers 403), with why; and no MQTT
+// publishing figures (delivered, waiting, dropped, the last error: every car's), with why.
 // Run: node --test ui/tools/integrations-some-cars.test.js. `PACKS=a,b` runs only those. Skipped when Playwright is
 // not installed.
 'use strict';
@@ -91,6 +92,7 @@ for (const pack of PACKS) {
         assert.ok(t.options.includes('A new car'), `${pack}: every car: A new car`);
         assert.ok(/Requests today/.test(t.text), `${pack}: every car: the activity`);
         assert.ok(!t.text.includes(SENTENCE), `${pack}: every car: no sentence`);
+        assert.ok((await page.$eval('.si-status', (el) => el.textContent || '')).includes('Delivered'), `${pack}: every car: the MQTT figures`);
         const f = await offers(page, 'teslafi');
         for (const b of ['Add a TeslaFi token', 'Pause', 'Replace token', 'Re-date stored data', 'Remove', 'Gentle']) assert.ok(f.buttons.some((x) => x.includes(b)), `${pack}: every car, TeslaFi: ${b} in ${f.buttons}`);
         const m = await offers(page, 'teslamate');
@@ -120,6 +122,10 @@ for (const pack of PACKS) {
         // the pickers offer the cars of their fleet only
         const opts = await page.$$eval('#tesla select option, #teslafi select option, #teslamate select option', (os) => os.map((o) => (o.textContent || '').trim()));
         assert.ok(opts.length > 0 && !opts.some((x) => /^(Maple|Atlas)/.test(x)), `${pack}: only their cars in the pickers: ${opts}`);
+        // the MQTT publisher's counters and last error are every car's: a sentence, no figures
+        const mqtt = await page.$eval('.si-status', (el) => el.textContent || '');
+        assert.ok(mqtt.includes('shown to an account that sees every car'), `${pack}: MQTT says why: ${mqtt}`);
+        assert.ok(!/Delivered|Dropped|No error since/.test(mqtt), `${pack}: no MQTT figures: ${mqtt}`);
         assert.deepEqual(errors, []);
         await page.close();
       }

@@ -144,6 +144,17 @@ class SomeCars(ServerCase):
         if mqtt(self.c)["enabled"]:
             self.assertIsNotNone(mqtt(self.c)["last_used_ms"])
 
+    def test_5b_mqtt_status(self):
+        """The MQTT publisher's counters and its last error move as any car's values go out: null for an admin of some
+        cars, as the server."""
+        every = self.c.get("/api/v1/settings/mqtt/status")
+        mine = self.a.get("/api/v1/settings/mqtt/status")
+        for k in ("delivered", "waiting", "dropped"):
+            self.assertIsInstance(every[k], int, k)
+        for k in ("delivered", "waiting", "dropped", "last_error", "last_error_message", "last_error_ms"):
+            self.assertIsNone(mine[k], k)
+        self.assertEqual((mine["enabled"], mine["connected"]), (every["enabled"], every["connected"]))
+
     def test_6_wall_connector_report(self):
         every = self.c.get(REP)
         self.assertEqual({x["id"] for x in every["all_connectors"]}, {"wc1", "wc2", "wc3"})
