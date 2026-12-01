@@ -341,6 +341,13 @@ impl tmlocal::Sink for TeslamateLocalSink {
     }
 }
 
+/// An API input's samples and what it saw, waiting to be stored ([`crate::Inner::api_told`]).
+pub(crate) struct ApiData {
+    input: Input,
+    samples: Vec<Sample>,
+    facts: Vec<ApiSpan>,
+}
+
 impl Engine {
     /// The Tesla API's samples and what it saw of the car's state: stored and built into the timeline in the
     /// background; returns at once.
@@ -357,7 +364,9 @@ impl Engine {
         }
         // the car's Now at once (the fast path), the history in the background
         self.live_points(input, car, &samples);
-        self.send(Work::ApiData { input, car, samples, facts });
+        // (queued before the work goes out, in the order fed: see `api_told`)
+        lock(&self.inner.api_told).entry(car).or_default().push_back(ApiData { input, samples, facts });
+        self.send(Work::ApiData { input, car });
     }
 
     /// Whether the Tesla API sent the car's data in the last few minutes.
@@ -515,17 +524,21 @@ impl Engine {
         Ok(car.id)
     }
 
-    /// Stores what an API sent (the car's lock held by the caller), then has it built.
-    pub(crate) fn work_api_data(
-        &self,
-        input: Input,
-        car: CarId,
-        samples: Vec<Sample>,
-        facts: Vec<ApiSpan>,
-    ) -> Result<()> {
+    /// Stores the first of what an API sent for the car and is not stored yet (the car's lock taken here, so the
+    /// car's data is stored in the order it came: [`crate::Inner::api_told`]), then has it built.
+    pub(crate) fn work_api_data(&self, car: CarId) -> Result<()> {
         {
             let l = self.car_lock(car);
             let _held = self.lock_live(car, &l);
+            let next = {
+                let mut told = lock(&self.inner.api_told);
+                let next = told.get_mut(&car).and_then(std::collections::VecDeque::pop_front);
+                if told.get(&car).is_some_and(std::collections::VecDeque::is_empty) {
+                    told.remove(&car);
+                }
+                next
+            };
+            let Some(ApiData { input, samples, facts }) = next else { return Ok(()) };
             self.api_store(input, car, samples, facts)?;
         }
         self.schedule_api(car);
@@ -878,5 +891,61 @@ mod teslamate_points_tests {
         .unwrap();
         let read = Engine::teslamate_points(&db, car, day + 4 * h, day + 7 * h).unwrap();
         assert_eq!(read.iter().map(|p| p.soc).collect::<Vec<_>>(), [None, None, Some(81.0)]);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod api_order_tests {
+    use super::*;
+
+    fn kit() -> (tempfile::TempDir, Engine, CarId) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = std::sync::Arc::new(v);
+        let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+        let car = db
+            .create_car(Car {
+                id: 0,
+                name: "Made-up".into(),
+                vehicle_keys: Vec::new(),
+                preferred_key: None,
+                vin: None,
+                profile_setting: None,
+                time_zone: "UTC".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: 0,
+                inputs: Default::default(),
+            })
+            .unwrap()
+            .id;
+        let opts = crate::Options { live_now: false, ..crate::Options::default() };
+        let e = Engine::new(db, ingest::Store::new(data.join("can"), v), opts);
+        (dir, e, car)
+    }
+
+    /// A stream sends a second as it was so far, then the same second again with a newer record merged in: whichever
+    /// of the two work items gets the car's lock first, the stored second is the newer one (the work items take the
+    /// car's data in the order it came, not the one they carry).
+    #[test]
+    fn the_same_second_sent_twice_is_stored_as_the_newer_whichever_work_runs_first() {
+        let (_dir, e, car) = kit();
+        let t = 1_800_000_000_000;
+        let first = Sample { t_ms: t, speed_kmh: Some(20.0), ..Sample::default() };
+        let merged = Sample { t_ms: t, speed_kmh: Some(22.0), elevation_m: Some(100.0), ..Sample::default() };
+        e.feed_points(Input::TeslaApi, car, vec![first], Vec::new());
+        e.feed_points(Input::TeslaApi, car, vec![merged.clone()], Vec::new());
+        // (the engine is not running: the two work items run here, one after the other, as the lock lets them)
+        e.work_api_data(car).unwrap();
+        e.work_api_data(car).unwrap();
+        let stored = e.inner.db.read_points::<Sample>(car, Stream::from(Input::TeslaApi), t, t + 1000).unwrap();
+        assert_eq!(stored.len(), 1, "{stored:?}");
+        assert_eq!((stored[0].speed_kmh, stored[0].elevation_m), (merged.speed_kmh, merged.elevation_m));
+        assert!(lock(&e.inner.api_told).is_empty(), "nothing left waiting");
+        // a work item with nothing left to store does nothing
+        e.work_api_data(car).unwrap();
     }
 }

@@ -732,38 +732,50 @@ impl Hold {
                 .map(|(k, v)| (k.clone(), v.rank, v.v.clone(), v.write))
                 .collect()
         };
-        todo.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
-        for (key, _, v, write) in &todo {
+        // Nothing else writes while this one holds but the live path's times of the car's Now (it takes the car's
+        // Now lock, not the car's): it holds the newer and writes them through at once. A record it writes through is
+        // written here only while what was taken is still the one held (under [`through`], so the two never cross),
+        // so a newer one it wrote meanwhile is never put back to this older one; and what was changed meanwhile is
+        // written again until nothing was: the db ends with the held, newest value (the last write of a hold is
+        // followed by none, and a value the live path holds after the last look is written through by it, after
+        // this).
+        while !todo.is_empty() {
             #[cfg(test)]
-            if let Some(hook) = *BEFORE_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
-                hook(&self.db, key);
+            tests::between_hold_writes();
+            todo.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
+            for (key, _, v, write) in &todo {
+                #[cfg(test)]
+                if let Some(hook) = *BEFORE_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                    hook(&self.db, key);
+                }
+                if !written_through(key) {
+                    write(&self.db, key, v.as_ref())?;
+                    continue;
+                }
+                let _through = through();
+                if self.still_held(key, v.as_ref()) {
+                    write(&self.db, key, v.as_ref())?;
+                }
             }
-            if !written_through(key) {
-                write(&self.db, key, v.as_ref())?;
-                continue;
-            }
-            // (one the live fast path writes straight to the db too: written only while what was taken above is
-            // still the one held, so a newer one it wrote meanwhile is never put back to this older one)
-            let _through = through();
-            if self.still_held(key, v.as_ref()) {
-                write(&self.db, key, v.as_ref())?;
-            }
-        }
-        // (what was changed again meanwhile stays to be written; nothing else writes while this one holds but the
-        // live path's times of the car's Now, written through and held too: written again here when changed)
-        let mut h = held();
-        if let Some(vals) = h.iter_mut().find(|x| x.kv == self.kv).map(|x| &mut x.vals) {
-            for (key, _, v, _) in todo {
-                if let Some(now) = vals.get_mut(&key)
-                    && match (&now.v, &v) {
+            let mut again = Vec::new();
+            let mut h = held();
+            if let Some(vals) = h.iter_mut().find(|x| x.kv == self.kv).map(|x| &mut x.vals) {
+                for (key, _, v, _) in todo {
+                    // (one taken out meanwhile is being changed: put back, it is written by the next write)
+                    let Some(now) = vals.get_mut(&key) else { continue };
+                    let same = match (&now.v, &v) {
                         (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
                         (None, None) => true,
                         _ => false,
+                    };
+                    if same {
+                        now.clean = Some(n);
+                    } else {
+                        again.push((key, now.rank, now.v.clone(), now.write));
                     }
-                {
-                    now.clean = Some(n);
                 }
             }
+            todo = again;
         }
         Ok(())
     }
@@ -1599,6 +1611,53 @@ pub(crate) fn note_input_version(db: &Db, car: CarId, input: model::Input, versi
 mod tests {
     use super::*;
     use timeline::{ApiSpan, ApiState};
+
+    type Between = Box<dyn FnMut()>;
+
+    thread_local! {
+        /// Run by [`Hold::write`] after it took what to write and before it writes it (tests: a write meanwhile).
+        static BETWEEN: std::cell::RefCell<Option<Between>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn between_hold_writes() {
+        if let Some(mut f) = BETWEEN.with(|b| b.borrow_mut().take()) {
+            f();
+        }
+    }
+
+    fn test_db() -> (Db, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap_or_else(|e| panic!("{e}"));
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS)
+            .unwrap_or_else(|e| panic!("{e}"));
+        (Db::open(&data, std::sync::Arc::new(v), db::Options::default()).unwrap_or_else(|e| panic!("{e}")), dir)
+    }
+
+    /// The live path writes the car's Now times through while a hold's last write has taken its older ones and not
+    /// written them yet: the db keeps the live path's, not the older ones written over them, once the hold is gone.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_live_paths_now_times_written_during_a_holds_last_write_are_kept() {
+        let (db, _dir) = test_db();
+        let car: CarId = 7;
+        let old_at = BTreeMap::from([("speed_kmh".to_string(), 1_000u64)]);
+        let new_at = BTreeMap::from([("speed_kmh".to_string(), 5_000u64), ("soc".to_string(), 5_000u64)]);
+        let new_from = BTreeMap::from([("speed_kmh".to_string(), model::Input::TeslaApi)]);
+        {
+            let hold = Hold::of(&db, Some(car));
+            put_now_at(&db, car, &old_at).unwrap();
+            assert!(get::<BTreeMap<String, u64>>(&db, NS, &format!("car/{car}/now_at")).unwrap().is_none(), "held");
+            let (d, at, from) = (db.clone(), new_at.clone(), new_from.clone());
+            BETWEEN.with(|b| {
+                *b.borrow_mut() = Some(Box::new(move || put_now_times_through(&d, car, &at, &from).unwrap()));
+            });
+            hold.write().unwrap();
+            assert_eq!(now_at(&db, car).unwrap(), new_at, "the held times are the live path's");
+        }
+        assert_eq!(get::<BTreeMap<String, u64>>(&db, NS, &format!("car/{car}/now_at")).unwrap(), Some(new_at));
+        assert_eq!(now_from(&db, car).unwrap(), new_from);
+    }
 
     /// Why a log was left out, by what its check and its decoding said; the counts follow a log that is worked on
     /// again or removed.

@@ -298,12 +298,11 @@ pub(crate) enum Work {
     Reconcile {
         car: Option<CarId>,
     },
-    /// Tesla API or TeslaFi API data to store ([`tesla_in`]).
+    /// Tesla API or TeslaFi API data to store ([`tesla_in`]): the first of the car's waiting in
+    /// [`Inner::api_told`] (`input`: the one it was sent for, to name the work).
     ApiData {
         input: model::Input,
         car: CarId,
-        samples: Vec<model::Sample>,
-        facts: Vec<timeline::ApiSpan>,
     },
     /// An API input's values beside its samples ([`tesla_in`]).
     ApiMeta {
@@ -398,6 +397,11 @@ pub(crate) struct Inner {
     pub(crate) lane_log_pause_ms: AtomicU64,
     /// Tests: how many more of a CAN import's bulk logs the lanes may take (`u64::MAX`: no limit).
     pub(crate) lane_bulk_permits: AtomicU64,
+    /// An API input's data waiting to be stored, per car, in the order it came: each [`Work::ApiData`] stores the
+    /// first of its car's once it holds the car's lock, so data sent twice for the same second (a stream's second
+    /// so far, then the whole second) is stored in that order whichever worker gets the lock first (the lock is not
+    /// fair), and the newer never goes under the older.
+    pub(crate) api_told: Mutex<HashMap<CarId, std::collections::VecDeque<tesla_in::ApiData>>>,
     /// Making a car for a new key, one at a time.
     pub(crate) claim: Mutex<()>,
     /// A change to a car's record (read, changed, written back), one at a time: held only around that, never while
@@ -795,6 +799,7 @@ impl Engine {
                 lane_panic_on: Mutex::new(None),
                 lane_log_pause_ms: AtomicU64::new(0),
                 lane_bulk_permits: AtomicU64::new(u64::MAX),
+                api_told: Mutex::new(HashMap::new()),
                 claim: Mutex::new(()),
                 car_record: Mutex::new(()),
                 places: RwLock::new(None),
@@ -1255,7 +1260,7 @@ impl Engine {
                 let r = match w {
                     Work::Log { key, name, bulk } => e.work_log(&key, &name, bulk).map(|h| handed = h),
                     Work::Reconcile { car } => e.work_reconcile(car),
-                    Work::ApiData { input, car, samples, facts } => e.work_api_data(input, car, samples, facts),
+                    Work::ApiData { car, .. } => e.work_api_data(car),
                     Work::ApiMeta { input, car, meta } => e.work_api_meta(input, car, *meta),
                     Work::ApiBuild { car } => e.work_api_build(car),
                     Work::OffCan { input, car, at_ms, values } => e.work_off_can(input, car, at_ms, *values),
