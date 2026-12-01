@@ -1541,7 +1541,9 @@ impl Engine {
     }
 }
 
-pub(crate) fn now_ms() -> u64 {
+/// The engine's clock (ms since 1970): the times it keeps on its records (a full rebuild's asks and waits) are read
+/// on it.
+pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))

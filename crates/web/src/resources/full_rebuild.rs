@@ -821,7 +821,9 @@ pub fn watch_once(app: &AppState) {
     let stale = e.version_stale();
     match e.full_rebuild_auto_plan(e.full_rebuild_grace_ms()) {
         Ok(Some(r)) => {
-            let now = app.now();
+            // (on the engine's clock, which the plan's wait was set by: its grace is told as the length set, counted
+            // from the plan)
+            let now = engine::now_ms();
             // each car's on the car, as a run of it alone would be planned: that run's causes (naming no one: the
             // car's admins read it) and its wait
             for c in stale {
