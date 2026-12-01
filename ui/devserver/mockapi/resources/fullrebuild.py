@@ -342,6 +342,8 @@ def shown_for(sees, v):
     v["errors"] = [e for e in v["errors"] if e["car"] is not None and sees(e["car"])]
     v["cars_done"] = v["cars_total"] = None
     v["history"] = [h for h in v["history"] if h["cars"]]
+    # (who started it is an account they may not be told of)
+    v["by"] = None
     if had and not v["cars"]:
         # a run of none of their cars: as if none ran
         for k in ("id", "scope", "car", "reason", "phase", "percent", "rate_bytes_per_s", "rate_logs_per_s",

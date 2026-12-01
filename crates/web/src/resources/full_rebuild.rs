@@ -126,7 +126,8 @@ fn reason_word(r: Reason) -> &'static str {
 /// count of the cars (`cars_done`, `cars_total`: they would count cars they do not see). A run with a car they do
 /// not see shows only their own car's progress while it is under way (`car_progress`), none while another is: the
 /// run's counts, speeds and time left add up the other cars'. What the car under way waits for, its switch and the
-/// worker are told only of their own car. The live `job` event of the full rebuild reaches them the same way.
+/// worker are told only of their own car. Who started it (`by`) is not said: an account they may not be told of. The
+/// live `job` event of the full rebuild reaches them the same way.
 pub fn shown_for(sees: impl Fn(CarId) -> bool, mut v: Value) -> Value {
     let seen = |x: &Value| x.as_str().and_then(ids::parse_car).is_some_and(&sees);
     let hidden_now = !v["car"].is_null() && !seen(&v["car"]);
@@ -185,6 +186,8 @@ pub fn shown_for(sees: impl Fn(CarId) -> bool, mut v: Value) -> Value {
         // (a past run of none of their cars is not theirs to know of)
         h.retain(|x| x["cars"].as_array().is_some_and(|a| !a.is_empty()));
     }
+    // (who started it is an account they may not be told of)
+    v["by"] = Value::Null;
     // a run of none of their cars: as if none ran (its progress, times, causes and who asked are about other cars)
     if had && v["cars"].as_array().is_some_and(Vec::is_empty) {
         for k in [

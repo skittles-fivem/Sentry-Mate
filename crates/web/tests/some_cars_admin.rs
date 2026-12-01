@@ -264,6 +264,27 @@ fn a_full_rebuild_shows_an_admin_of_some_cars_their_own_cars_progress_alone() {
     assert_eq!((all["logs"]["done"].as_u64(), all["percent"].as_u64()), (Some(900), Some(100)));
 }
 
+/// Who started a full rebuild is an account an admin of some cars may not be told of: no `by`, whichever cars the
+/// run has (theirs among them, or theirs alone).
+#[test]
+fn a_full_rebuild_names_no_starter_to_an_admin_of_some_cars() {
+    use web::resources::full_rebuild::shown_for;
+    let run = |cars: Value, car: &str| {
+        json!({
+            "state": "running", "id": "7", "scope": "car", "cars": cars, "car": car, "cars_done": 0, "cars_total": 2,
+            "reason": "version", "phase": "decoding", "logs": { "done": 1, "total": 2, "failed": 0 },
+            "days": { "done": 0, "total": 0 }, "bytes": { "done": 1, "total": 2, "copied": 0 }, "percent": 50,
+            "errors": [], "error": null, "by": "owner", "history": [], "car_progress": null,
+            "version": { "server": "x", "stale_cars": [], "auto": true },
+        })
+    };
+    for (cars, car) in [(json!(["c1", "c2"]), "c1"), (json!(["c1"]), "c1"), (json!(["c2"]), "c2")] {
+        let v = shown_for(|c| c == 1, run(cars.clone(), car));
+        assert_eq!(v["by"], Value::Null, "{cars}: {v}");
+        assert!(!v.to_string().contains("owner\""), "{v}");
+    }
+}
+
 /// The audit log of an admin of some cars: no entry about an account they are not told of (made, changed, its
 /// sign-ins), and no name or address of one in another entry; their own cars' accounts as before.
 #[tokio::test]

@@ -289,6 +289,15 @@ class SomeCars(ServerCase):
         w = shown_for(sees, dict(base, car="c1"))
         self.assertEqual((w["phase"], w["last_progress_ms"], w["stalled"]), ("windows", 5000, True))
 
+    def test_8c_no_starter(self):
+        """Who started a full rebuild is an account an admin of some cars may not be told of: no `by`."""
+        from mockapi.resources.fullrebuild import shown_for
+        base = {"cars": ["c1", "c2"], "car": "c1", "cars_done": 0, "cars_total": 2, "errors": [], "by": "dev",
+                "version": {"stale_cars": []}, "history": [], "logs": {"done": 1, "total": 2, "failed": 0},
+                "days": {"done": 0, "total": 0}, "bytes": {"done": 0, "total": 0, "copied": 0}, "car_progress": None}
+        for cars, car in ((["c1", "c2"], "c1"), (["c1"], "c1"), (["c2"], "c2")):
+            self.assertIsNone(shown_for(lambda c: c == "c1", dict(base, cars=cars, car=car))["by"], cars)
+
     def test_8b_car_progress_of_a_running_run(self):
         sys = "/api/v1/system/full-rebuild"
         self.assertIsNone(self.c.get(sys)["car_progress"])
