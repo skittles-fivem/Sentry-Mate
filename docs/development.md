@@ -74,7 +74,7 @@ cargo test --workspace --locked -- --include-ignored --skip measure_ --skip perf
 `crates/db/tests/compression.rs` and the pages' times on a year of made-up history in `crates/sentry-mate/src/perf.rs`.
 `--skip perf_` leaves out the pages' time budget, which only means something in a release build:
 `cargo test --release --locked -p sentry-mate perf_ -- --ignored --nocapture`, about 6 minutes; the Full tests workflow
-runs it after the rest. How the pages are timed: [`docs/plans/performance.md`](plans/performance.md).) Only the slow ones: `cargo test --workspace --locked -- --ignored`. One file's, for example:
+runs it in a job of its own. How the pages are timed: [`docs/plans/performance.md`](plans/performance.md).) Only the slow ones: `cargo test --workspace --locked -- --ignored`. One file's, for example:
 `cargo test --workspace --locked --test places -- --include-ignored`. A test that takes more than about a minute
 on CI (4 cores, beside three others) belongs in the full set; a feature whose only tests are slow gets a small fast one too (no logs, or one
 light day).
@@ -208,10 +208,15 @@ What is known about that limit, from the Image workflow's runs (ubuntu-latest, 4
 
 The times of each job are on the run's page (*Actions → Image*).
 
-The full set runs in [`.github/workflows/full-tests.yml`](../.github/workflows/full-tests.yml): its slow tests on
-every push to `main` that changes code, beside the Image workflow and never holding the image back (a newer push
-waits for the running one, so each run that starts finishes), and all of it every Monday and by hand (*Actions →
-Full tests → Run workflow*). It publishes nothing; a failure there shows on the Actions page.
+The full set runs in [`.github/workflows/full-tests.yml`](../.github/workflows/full-tests.yml) on every push to `main`
+that changes code, every Monday and by hand (*Actions → Full tests → Run workflow*): a workflow of its own beside the
+Image workflow, so it never holds the image back or fails its publish (a newer push waits for the running one, so each
+run that starts finishes). One machine took over its 90-minute limit, so the tests are dealt out to six
+(`.github/run-tests.py --part K/6 ... -- --include-ignored --skip measure_ --skip perf_`, in the `fasttest` profile),
+with every slow test and every `window_batch` test named in its `SLOW` to run as a unit of its own; the pages' time
+budget (`perf_`, a release build) runs in a job of its own beside them. Whether the six parts hold every test exactly
+once can be checked without running any: `--list` before the cargo arguments prints each part's tests. It publishes
+nothing; a failure there shows on the Actions page.
 
 At the same time it builds the image for amd64 and arm64, each on a machine of its kind. It checks each one with
 [`.github/check-image.sh`](../.github/check-image.sh), as 1000:1000 and as TrueNAS's 568:568: folders it can't keep

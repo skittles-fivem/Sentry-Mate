@@ -33,8 +33,9 @@ name: Image
 #     sign-in and accounts; places; imports; the Tesla client; moving; the
 #     certificate; the packs). The slow tests (over about a minute at
 #     opt-level 0, most of them decoding days of made-up logs) are
-#     #[ignore]d and run in full-tests.yml (beside every push to main,
-#     never holding the image back; all tests weekly and by hand).
+#     #[ignore]d and run in full-tests.yml (every test, on six machines,
+#     beside every push to main, never holding the image back; also weekly
+#     and by hand).
 #     docs/development.md has both sets.
 #   - clippy and cargo fmt run beside them, on a machine of their own.
 #   - the binary is built on each arch's runner by .github/build-binary.sh,

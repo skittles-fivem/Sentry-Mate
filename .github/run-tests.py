@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Runs the tests of some packages the way `cargo test` does, but several test binaries at once.
 
-    .github/run-tests.py [-j N] [--part K/N --slow 'PACKAGE/TARGET=SECS ...'] -- CARGO-TEST-ARGS...   (e.g. -- -p web)
+    .github/run-tests.py [-j N] [--part K/N --slow 'PACKAGE/TARGET=SECS ...'] -- [--list] CARGO-TEST-ARGS... [-- TEST-ARGS...]
+    (e.g. -- -p web; or -- --workspace -- --include-ignored --skip measure_)
 
 `cargo test` runs one test binary at a time, and most of them wait more than they work (a server started, files
 written and read back), so a part of the fast set took as long as its slowest binaries added up (web: about 190 s
@@ -21,6 +22,14 @@ it, e.g. engine/engine::gps_fit::tests::pairs_of_wrong_moments_are_left_out_befo
 its own (`BINARY --exact TEST`), dealt out like a binary, and the rest of its binary without it (`--skip TEST
 --exact`), so one binary's slow tests run on several cores and machines at once. A test named so that the binary
 does not have fails the run (`running 0 tests`): the list is kept in step with the tests.
+
+TEST-ARGS (after a second `--`) go to every test binary and the doc tests, as with `cargo test -- ...`. A binary
+run with --exact (the rest of one whose tests run on their own) would take each --skip as a whole name, so for it
+the --skip of TEST-ARGS become the whole names of its tests they leave out (from the binary's --list).
+
+--list (first of CARGO-TEST-ARGS) builds as for a run, then prints the tests this part would run, one a line
+(binary, test and unit, tab-separated, as libtest's --list gives them with each unit's own arguments), and runs
+none: the parts of a --part split can be checked to hold every test exactly once.
 """
 
 import json
@@ -47,6 +56,14 @@ def main() -> int:
         argv = argv[2:]
     if argv[:1] == ["--"]:
         argv = argv[1:]
+    listing = argv[:1] == ["--list"]
+    if listing:
+        argv = argv[1:]
+    # CARGO-TEST-ARGS -- TEST-ARGS: what follows a second `--` is for each test binary, as with cargo test
+    argv, test_args = (argv[: argv.index("--")], argv[argv.index("--") + 1 :]) if "--" in argv else (argv, [])
+    # (--skip X skips every test whose name has X in it; a binary run with --exact takes it as a whole name)
+    skips = [test_args[i + 1] for i, a in enumerate(test_args[:-1]) if a == "--skip"]
+    flags = [a for i, a in enumerate(test_args) if a != "--skip" and (i == 0 or test_args[i - 1] != "--skip")]
     started = time.monotonic()
     build = subprocess.run(
         ["cargo", "test", "--no-run", "--message-format=json-render-diagnostics", *argv],
@@ -76,10 +93,22 @@ def main() -> int:
     # (name, command, package folder, seconds, one test alone)
     units = []
     for name, exe, folder, target in tests:
-        alone = sorted(k.split("::", 1)[1] for k in slow if k.startswith(target + "::"))
-        skips = [a for t in alone for a in ("--skip", t)]
-        units.append((name, [exe, *skips, *(["--exact"] if alone else [])], folder, slow.get(target, 3.0), False))
-        units += [(f"{name} {t}", [exe, "--exact", t], folder, slow[f"{target}::{t}"], True) for t in alone]
+        # (a test --skip leaves out is not run on its own either)
+        alone = sorted(
+            t for t in (k.split("::", 1)[1] for k in slow if k.startswith(target + "::")) if not any(s in t for s in skips)
+        )
+        if alone:
+            # --exact makes every --skip a whole name: the --skip of TEST-ARGS become the whole names they leave out
+            listed = subprocess.run(
+                [exe, "--list", "--format", "terse", *flags], cwd=folder, stdout=subprocess.PIPE, text=True, check=True
+            ).stdout
+            names = [line.rsplit(": ", 1)[0] for line in listed.splitlines() if line.endswith((": test", ": bench"))]
+            left_out = alone + sorted(n for n in names if any(s in n for s in skips))
+            rest = [exe, *flags, *(a for t in left_out for a in ("--skip", t)), "--exact"]
+        else:
+            rest = [exe, *test_args]
+        units.append((name, rest, folder, slow.get(target, 3.0), False))
+        units += [(f"{name} {t}", [exe, *flags, "--exact", t], folder, slow[f"{target}::{t}"], True) for t in alone]
     if parts > 1:
         load, mine = [0.0] * parts, []
         for u in sorted(units, key=lambda u: (-u[3], u[0])):
@@ -89,11 +118,22 @@ def main() -> int:
                 mine.append(u)
         print(f"part {part} of {parts}: {len(mine)} of {len(units)} test units (about {load[part - 1]:.0f} s)")
         units = mine
+    if listing:
+        # each unit's tests, as its command would run them (libtest's --list takes the same filters), one a line:
+        # BINARY-PATH<TAB>TEST<TAB>UNIT; nothing is run
+        for name, cmd, folder, _, _ in sorted(units, key=lambda u: u[0]):
+            listed = subprocess.run(
+                [*cmd, "--list", "--format", "terse"], cwd=folder, stdout=subprocess.PIPE, text=True, check=True
+            ).stdout
+            for line in listed.splitlines():
+                if line.endswith((": test", ": bench")):
+                    print(f"{cmd[0]}\t{line.rsplit(': ', 1)[0]}\t{name}")
+        return 0
     print(f"built in {time.monotonic() - started:.0f} s: {len(units)} test units, {jobs} at a time", flush=True)
 
     # The doc tests, with the same arguments as the build: other packages or features would build the libraries
     # again for them (cargo leaves out a package with no library). None when no package asked has a library.
-    doc = ["cargo", "test", "--doc", *argv] if lib_packages and part == 1 else None
+    doc = ["cargo", "test", "--doc", *argv, *(["--", *test_args] if test_args else [])] if lib_packages and part == 1 else None
 
     def run(task):
         name, cmd, folder, env, alone = task

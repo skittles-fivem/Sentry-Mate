@@ -3,16 +3,25 @@ name: Full tests
 # Every test, the slow ones too (cargo test -- --include-ignored): the tests
 # that decode several days of made-up logs each through the whole engine, and
 # the long move and scale tests. The Image workflow runs only the fast set on
-# a push, so that a push to main takes about 3 minutes; this runs the slow
-# ones beside it on every push to main that changes code (only the #[ignore]d
-# ones: the Image workflow ran the rest), never holding the image back, a
-# failure shown on the Actions page; and every test once a week (Monday
-# 03:17 UTC) and by hand (Actions > Full tests > Run workflow). It publishes
-# nothing and holds no token that can write.
+# a push, so that a push to main takes about 4 minutes; this runs every test
+# beside it on every push to main that changes code, in a workflow of its own:
+# it never holds the image back or fails its publish, a failure shows on the
+# Actions page. Also every Monday (03:17 UTC) and by hand (Actions > Full
+# tests > Run workflow). It publishes nothing and holds no token that can
+# write.
+# One machine took over 90 minutes for it (the job's limit), so the tests are
+# dealt out to six machines as the Image workflow deals out the fast set
+# (.github/run-tests.py --part K/6): each builds every test binary once (the
+# fasttest profile of Cargo.toml, as tools/test-all.sh --slow: no debug info,
+# the decoding crates at opt-level 1, so the multi-day decodes run several
+# times faster) and runs its share of them, as many at a time as it has cores.
+# SLOW below gives the times they are dealt out by; every slow test and every
+# window_batch test (crates/sentry-mate/src/window_batch.rs) is named in it,
+# so each runs as a unit of its own, on any of the six machines.
 # The measurements (measure_*: crates/db/tests/compression.rs, the pages'
-# times in crates/sentry-mate/src/perf.rs) are left out: they are for a
+# times in crates/sentry-mate/src/perf.rs, ...) are left out: they are for a
 # --release run by hand, not checks. The pages' time budget (perf_*) runs in
-# a release build of its own.
+# a release build, in a job of its own beside the six.
 # Every action is pinned to a full commit id (its version in the comment);
 # crates/sentry-mate/tests/repo_hygiene.rs fails on an unpinned one.
 
@@ -39,8 +48,129 @@ defaults:
 
 jobs:
   full:
+    name: full (${{ matrix.part }}/6)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
+    env:
+      # Seconds each is guessed to take, 4 at a time, to deal them out with; any other 3 s. The fast set's binaries
+      # and tests as in image.yml; then every #[ignore]d test but the measurements and the time budget, and every
+      # window_batch test, on its own (PACKAGE/TARGET::TEST; its binary runs without it). A test named here that is
+      # gone fails the run. Replace the guesses with a run's times (the log of each part ends with its slowest).
+      SLOW: >-
+        web/system=65 web/unsigned_logs=45 web/gps_fit=51 web/imports_kept=48 web/charges=48 web/drives_checks=47
+        web/can_log_downloads=44 web/now_timeline=40 web/missing_logs=35 web/audit_log=60 web/imports_teslafi=30
+        web/log_queries=22 web/imports=14 web/auth_attacks=13 web/long_series=13 web/data_sources=10
+        web/system::a_rebuild_is_audited_when_it_ends_whatever_became_of_its_request=30
+        web/system::a_rebuild_that_fails_says_why_in_its_answer_the_audit_log_and_a_notice=30
+        web/system::a_full_rebuild_counts_its_logs_bytes_and_days_and_the_live_stream_sends_its_progress=28
+        web/system::a_full_rebuild_asks_the_password_again_runs_one_at_a_time_and_is_audited=26
+        engine/pipeline=80 engine/engine=75 engine/full_rebuild_stops=58 engine/positions_live=24
+        engine/tesla_input=45 engine/teslafi_rezone=37 engine/can_import=22 engine/charge_now=10
+        engine/pipeline::a_rebuild_sends_the_newest_values_once_a_second_and_the_last_at_its_end=70
+        engine/engine::gps_fit::tests::a_longitude_one_bit_off_and_one_moved_are_found=54
+        engine/engine::gps_fit::tests::pairs_of_wrong_moments_are_left_out_before_scoring=95
+        engine/full_rebuild_stops::a_worker_panic_mid_switch_is_tried_again_and_finishes=92
+        engine/full_rebuild_stops::a_restart_mid_switch_finishes_it=90
+        engine/full_rebuild_stops::cancel_or_pause_during_the_switch_finishes_it_first=100
+        engine/full_rebuild_stops::a_job_holding_the_cars_lock_lets_the_switch_in=55
+        engine/full_rebuild_stops::a_stop_after_the_shadow_went_still_owes_the_whole_rebuild_a_key_change_asked=40
+        engine/full_rebuild_stops::a_switch_that_panics_every_time_fails_after_its_tries=40
+        moving/direct_move=28 moving/memory=47 moving/export_import=14 synth/end_to_end=19
+        synth/prefix_and_trouble=29 synth/timeline=10
+        logfmt/unpackers=45 logfmt/unpackers::whole_logs_unpack_to_the_same_bytes=50
+        kept/packs=68 db/small=13 db/kv=68 db/packs=62 db/segments=27 db/compression=22
+        ingest/packs=8 ingest/api=22 ingest/checks=22 ingest/judge_speed=17 ingest/slots=6 tesla/poller=10
+        kept/packs::a_made_up_dump_and_teslafi_months_pack_small_and_come_back_byte_for_byte=60
+        ingest/packs::a_day_larger_than_a_pack_may_be_keeps_the_rest_in_the_folder=50
+        db/small::random_days_come_back_bit_for_bit=68
+        timeline/decode_speed=78 timeline/decode_speed::feeding_frames_gives_what_every_decoded_signal_gives=60
+        import/teslafi=36 import/teslafi_scale=31 places/geofence=22 places/offline=15 import/stream=13
+        sentry-mate/sentry-mate=35 accounts/storage=15 accounts/accounts=9
+        web/battery::battery_capacity_level_range_efficiency_and_temperatures_of_decoded_days=240
+        web/battery::day_readings_page_one_at_a_time_past_the_days_a_page_looks_at=240
+        web/battery::the_pack_values_worked_out_ahead_answer_as_the_logs_decoded_again=240
+        web/charges::charges_lists_detail_curve_cost_and_stats_of_decoded_days=240
+        web/charges::costs_stay_put_typed_costs_come_off_cleanly_and_list_and_detail_agree=240
+        web/charges::free_supercharging_days_make_dc_charges_cost_nothing=240
+        web/charges::tiered_prices_follow_the_cycle_in_time_order=240
+        web/drives::drives_list_detail_track_and_stats=240
+        web/drives::purposes_rules_logbook_and_saved_trips=240
+        web/drives_checks::every_purpose_rule_in_a_csv=240
+        web/drives_checks::gaps_lost_frames_and_the_values_not_known=240
+        web/firmware::fingerprints_updates_names_and_a_rebuild_after_loss=240
+        web/fleet::the_fleet_follows_the_logs_rules_of_health_and_the_time_logs_arrived=240
+        web/places::a_past_charge_without_a_cost_keeps_none_until_a_reprice=240
+        web/places::a_reprice_takes_each_charges_price_of_its_day_and_invoices_price_only_what_no_typed_price_covers=240
+        web/places::counts_follow_new_rows_and_every_way_of_asking_agrees=240
+        web/places::maps_and_addresses_follow_the_settings_at_once=240
+        web/places::paging_by_name_keys_on_the_name_not_the_position=240
+        web/places::places_crud_preview_reprice_suggestions_and_at_over_decoded_days=240
+        web/reports::statistics_mileage_totals_gaps_and_compare=240
+        web/reports::updates_versions_and_events=240
+        web/reports::visit_cities_are_towns_not_streets=240
+        web/reports::visits_their_groups_days_and_tracks=240
+        web/settings::mqtt_settings_status_preview_and_test=240
+        web/settings::server_settings=240
+        web/settings::the_publisher_sends_events_and_clears_old_layouts=240
+        web/system::a_cars_logs_overlaps_and_a_rebuild=240
+        web/system::bounds_streamed_pages_arrival_times_and_local_days=240
+        web/system::health_storage_and_the_servers_figures=240
+        db/scale::two_thousand_cars_stay_within_bounds=120
+        engine/can_import_memory::a_big_export_is_imported_in_bounded_memory=120
+        ingest/scale::two_thousand_cars_each_with_a_token_upload_and_memory_stays_bounded=120
+        moving/direct_move::a_fetch_the_new_server_stops_reading_does_not_hold_the_pause_for_ever=120
+        sentry-mate/sentry-mate::e2e::two_seeded_cars_stay_two_cars_and_their_keys_and_tokens_are_served=120
+        tesla/poller::no_cap_of_its_own_a_day_of_driving_makes_every_request=120
+        sentry-mate/sentry-mate::window_batch::a_full_rebuild_by_day_gives_the_history_a_window_per_log_gives=240
+        sentry-mate/sentry-mate::window_batch::a_full_rebuild_by_day_gives_the_history_a_window_per_log_gives_over_days=600
+        sentry-mate/sentry-mate::window_batch::a_full_rebuild_carried_on_after_a_restart_gives_the_same_timeline_over_a_week=600
+        sentry-mate/sentry-mate::window_batch::a_full_rebuild_carried_on_after_a_restart_gives_the_same_timeline_per_run_of_logs=55
+        sentry-mate/sentry-mate::window_batch::a_full_rebuild_gives_the_car_the_now_of_its_new_history=30
+        sentry-mate/sentry-mate::window_batch::a_full_rebuild_gives_the_history_built_as_the_data_came=240
+        sentry-mate/sentry-mate::window_batch::a_full_rebuild_gives_the_history_built_as_the_data_came_over_days=600
+        sentry-mate/sentry-mate::window_batch::a_full_rebuild_holding_its_records_gives_the_records_written_for_every_log=240
+        sentry-mate/sentry-mate::window_batch::a_full_rebuild_holding_its_records_gives_the_records_written_for_every_log_over_days=600
+        sentry-mate/sentry-mate::window_batch::a_gps_layout_change_by_day_gives_the_history_a_window_per_log_gives=240
+        sentry-mate/sentry-mate::window_batch::a_gps_layout_change_by_day_gives_the_history_a_window_per_log_gives_over_days=600
+        sentry-mate/sentry-mate::window_batch::a_gps_layout_set_during_a_full_rebuild_is_kept_at_its_switch=240
+        sentry-mate/sentry-mate::window_batch::a_rebuild_of_a_period_cutting_a_drive_or_charge_gives_the_same_timeline_over_days=600
+        sentry-mate/sentry-mate::window_batch::a_rebuild_of_a_period_cutting_a_drive_or_charge_gives_the_same_timeline_per_run_of_logs=240
+        sentry-mate/sentry-mate::window_batch::a_rebuild_of_a_period_gives_the_same_timeline_over_a_week=600
+        sentry-mate/sentry-mate::window_batch::a_rebuild_of_a_period_gives_the_same_timeline_per_run_of_logs=240
+        sentry-mate/sentry-mate::window_batch::logs_read_ahead_on_other_cores_give_the_same_history=40
+        sentry-mate/sentry-mate::window_batch::logs_read_ahead_on_other_cores_give_the_same_history_over_a_week=600
+        sentry-mate/sentry-mate::window_batch::window_bounds_looked_for_near_the_log_give_the_same_history=240
+        sentry-mate/sentry-mate::window_batch::window_bounds_looked_for_near_the_log_give_the_same_history_over_days=600
+        sentry-mate/sentry-mate::window_batch::windows_nobody_listens_to_give_the_same_history=240
+        sentry-mate/sentry-mate::window_batch::windows_nobody_listens_to_give_the_same_history_over_days=600
+        sentry-mate/sentry-mate::window_batch::windows_rebuilt_beside_api_inputs_give_the_same_timeline=600
+        sentry-mate/sentry-mate::window_batch::windows_rebuilt_once_per_run_of_logs_give_the_same_timeline=240
+        sentry-mate/sentry-mate::window_batch::windows_rebuilt_once_per_run_of_logs_give_the_same_timeline_over_a_week=600
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+      # (the dependencies only, one cache for the six; main's part 1 writes it)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: full-tests
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.part == 1 }}
+      - run: >-
+          .github/run-tests.py --part ${{ matrix.part }}/6 --slow "$SLOW" --
+          --profile fasttest --workspace --locked -- --include-ignored --skip measure_ --skip perf_
+
+  # The pages' time budget on a 4-month made-up history (docs/plans/performance.md): a release build, on a
+  # machine of its own beside the six.
+  perf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -50,10 +180,6 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          key: full-tests-perf
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # (a push: the slow ones only; the weekly run and a run by hand: all of them)
-      - run: >-
-          cargo test --workspace --locked --no-fail-fast --
-          ${{ github.event_name == 'push' && '--ignored' || '--include-ignored' }} --skip measure_ --skip perf_
-      # the pages' time budget on a 4-month made-up history (docs/plans/performance.md): a release build
       - run: cargo test --release --locked -p sentry-mate perf_ -- --ignored --nocapture
