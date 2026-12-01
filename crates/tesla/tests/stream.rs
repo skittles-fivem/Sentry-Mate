@@ -53,13 +53,17 @@ async fn subscribes_with_the_tag_and_turns_records_into_seconds() {
     assert_eq!(sub["tag"], "501");
     assert_eq!(sub["token"], "made-up-access");
     assert_eq!(sub["value"], tesla::stream::FIELDS);
-    assert_eq!(d.samples.len(), 2, "{:?}", d.samples);
+    // Each record is sent on as it arrives: the second so far, then the same second again with the second record
+    // merged in, then the next second.
+    assert_eq!(d.samples.len(), 3, "{:?}", d.samples);
     assert_eq!(d.samples[0].t_ms, 1_800_000_000_000);
+    assert!((d.samples[0].speed_kmh.unwrap() - 20.0 * 1.609_344).abs() < 1e-9);
+    assert_eq!(d.samples[1].t_ms, 1_800_000_000_000);
     // The second record in the same second wins; a missing value keeps the first.
-    assert!((d.samples[0].speed_kmh.unwrap() - 22.0 * 1.609_344).abs() < 1e-9);
-    assert_eq!(d.samples[0].elevation_m, Some(100.0));
-    assert_eq!(d.samples[0].lat, Some(12.5001));
-    assert_eq!(d.samples[1].t_ms, 1_800_000_001_000);
+    assert!((d.samples[1].speed_kmh.unwrap() - 22.0 * 1.609_344).abs() < 1e-9);
+    assert_eq!(d.samples[1].elevation_m, Some(100.0));
+    assert_eq!(d.samples[1].lat, Some(12.5001));
+    assert_eq!(d.samples[2].t_ms, 1_800_000_001_000);
     assert!(!d.auth_failed);
 }
 
@@ -120,4 +124,22 @@ async fn no_streaming_host_no_stream() {
     let e = tesla::Endpoints::fake("localhost", f.port, None, &f.pem);
     let s = WsStreamer { http: Arc::new(Http::new(e, None).unwrap()), timing: StreamTiming::default() };
     assert!(s.open("501", &Secret::new("x")).is_none());
+}
+
+#[tokio::test]
+async fn a_record_is_sent_the_moment_it_arrives_not_with_the_next_second() {
+    let f = Fake::start(true).await;
+    *f.stream_script.lock().unwrap() = vec![
+        StreamStep::Send(json!({"msg_type": "control:hello", "connection_timeout": 0})),
+        StreamStep::Expect,
+        update(1_800_000_000_100, "20,1000.0,70,100,90,12.5,-45.25,15,D,200,190,90"),
+    ];
+    let s = streamer(&f, StreamTiming::default());
+    let mut h = s.open("501", &Secret::new("made-up-access")).unwrap();
+    // the socket stays open (the script has nothing more): the record is ready long before the next second's
+    tokio::time::timeout(Duration::from_millis(1_500), h.ready()).await.expect("the record was held back");
+    let d = h.drain();
+    assert_eq!(d.samples.len(), 1, "{:?}", d.samples);
+    assert!(!d.ended);
+    assert_eq!(d.samples[0].t_ms, 1_800_000_000_000);
 }

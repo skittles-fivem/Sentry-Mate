@@ -189,3 +189,45 @@ async fn a_car_waiting_after_errors_says_backoff() {
     }
     assert_eq!(p.status().cars[0].mode, Mode::Driving);
 }
+
+/// A clock that is `base` plus the real time since it was made.
+struct Since(u64, std::time::Instant);
+impl Clock for Since {
+    fn now_ms(&self) -> u64 {
+        self.0 + u64::try_from(self.1.elapsed().as_millis()).unwrap_or(0)
+    }
+}
+
+#[tokio::test]
+async fn a_stream_record_reaches_the_sink_at_once_not_at_the_next_tick() {
+    let (_t, _store, f, sink, s, mut p) = setup(Match::Car { car: 7 });
+    f.0.lock().unwrap().lists = 5;
+    let mut driving = parked_data();
+    driving["drive_state"]["shift_state"] = json!("D");
+    driving["drive_state"]["speed"] = json!(30);
+    driving["drive_state"]["timestamp"] = json!(T0);
+    f.0.lock().unwrap().data = Some(driving);
+    let mut now = T0;
+    for _ in 0..3 {
+        now = p.tick(now).await.unwrap();
+    }
+    assert_eq!(s.0.lock().unwrap().len(), 1, "stream opened");
+    let tx = s.0.lock().unwrap()[0].clone();
+    let status = Arc::new(Mutex::new(None));
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let task = tokio::spawn(p.run(Since(now, std::time::Instant::now()), wake, status));
+    // let the poller settle into its wait, then a record comes in
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let smp = model::Sample { t_ms: T0 + 77_000, speed_kmh: Some(41.0), ..Default::default() };
+    tx.send(StreamEvent::Samples(vec![smp])).unwrap();
+    let mut got = false;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        if sink.points.lock().unwrap().iter().flat_map(|x| x.1.clone()).any(|x| x.t_ms == T0 + 77_000) {
+            got = true;
+            break;
+        }
+    }
+    task.abort();
+    assert!(got, "the record waited for the poller's next tick (2.5 s or more away)");
+}

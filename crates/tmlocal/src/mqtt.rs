@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 pub const RECONNECT_MIN: Duration = Duration::from_secs(1);
 pub const RECONNECT_MAX: Duration = Duration::from_secs(60);
 pub const STABLE_AFTER: Duration = Duration::from_secs(60);
+/// The shortest wait for a [`Handler::wake_at`].
+const MIN_WAKE_MS: u64 = 20;
 
 /// Why a connection failed: the API's code and plain words (never a password).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +136,11 @@ pub trait Handler: Send {
     fn message(&mut self, topic: &str, payload: &[u8], retained: bool, now_ms: u64);
     /// About once a second, connected or not.
     fn tick(&mut self, now_ms: u64);
+    /// When a [`Handler::tick`] has something to do before the next regular one (a sample held back for its second to
+    /// pass: ms since 1970), or `None`. Asked again after every event.
+    fn wake_at(&self) -> Option<u64> {
+        None
+    }
     /// The connection failed or dropped; the next try is at `retry_ms`.
     fn failed(&mut self, failure: &Failure, retry_ms: u64);
 }
@@ -161,6 +168,10 @@ async fn session(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let filter = broker.filter();
     loop {
+        // (at least a moment ahead, so a wake that cannot be served never spins)
+        let wake = handler.wake_at().map_or(Duration::from_secs(3600), |at| {
+            Duration::from_millis(at.saturating_sub(now_ms()).max(MIN_WAKE_MS))
+        });
         tokio::select! {
             ev = eventloop.poll() => match ev {
                 Ok(Event::Incoming(Packet::ConnAck(_))) => {
@@ -183,6 +194,7 @@ async fn session(
                 Err(e) => return classify(&e),
             },
             _ = tick.tick() => handler.tick(now_ms()),
+            () = tokio::time::sleep(wake) => handler.tick(now_ms()),
         }
     }
 }

@@ -1093,6 +1093,26 @@ impl<S: Sink> mqtt::Handler for Live<S> {
                 }
             });
         }
+        // a sample goes out as the value arrives (the one a second limit holds: what it holds back goes at `wake_at`)
+        if !self.config.paused {
+            self.send_cars(now_ms);
+        }
+    }
+
+    fn wake_at(&self) -> Option<u64> {
+        if self.config.paused {
+            return None;
+        }
+        let mut at: Option<u64> = None;
+        for k in &self.config.cars {
+            if match_car(k.matched).is_none() {
+                continue;
+            }
+            if let Some(t) = self.cars.get(&k.teslamate_car).and_then(|c| c.next_due(self.every_ms)) {
+                at = Some(at.map_or(t, |a| a.min(t)));
+            }
+        }
+        at
     }
 
     fn tick(&mut self, now_ms: u64) {
@@ -1102,6 +1122,17 @@ impl<S: Sink> mqtt::Handler for Live<S> {
         }
         self.check_quiet(now_ms);
         self.make_new_cars();
+        self.send_cars(now_ms);
+    }
+
+    fn failed(&mut self, failure: &Failure, retry_ms: u64) {
+        self.failed_connection(failure, retry_ms);
+    }
+}
+
+impl<S: Sink> Live<S> {
+    /// Hands the sink what is due for each matched car: its `ApiMeta`, a sample, a state fact.
+    fn send_cars(&mut self, now_ms: u64) {
         for k in &self.config.cars {
             let Some(car) = match_car(k.matched) else { continue };
             let Some(acc) = self.cars.get_mut(&k.teslamate_car) else { continue };
@@ -1126,7 +1157,7 @@ impl<S: Sink> mqtt::Handler for Live<S> {
         }
     }
 
-    fn failed(&mut self, failure: &Failure, retry_ms: u64) {
+    fn failed_connection(&mut self, failure: &Failure, retry_ms: u64) {
         let e = model::feed::Entry::new(mqtt::now_ms(), "connect")
             .ok(false)
             .code(failure.code.to_string())

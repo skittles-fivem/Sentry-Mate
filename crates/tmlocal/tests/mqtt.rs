@@ -409,3 +409,60 @@ fn refusing_port() -> (tokio::net::TcpSocket, u16) {
     let port = s.local_addr().unwrap().port();
     (s, port)
 }
+
+/// A handler that counts: the time of its first message, and of each tick, and that asks to be woken 300 ms after
+/// the first message.
+struct Wakes {
+    first_message: Arc<Mutex<Option<u64>>>,
+    ticks: Arc<Mutex<Vec<u64>>>,
+}
+
+impl tmlocal::mqtt::Handler for Wakes {
+    fn connected(&mut self, _now_ms: u64) {}
+    fn message(&mut self, _topic: &str, _payload: &[u8], _retained: bool, now_ms: u64) {
+        self.first_message.lock().unwrap().get_or_insert(now_ms);
+    }
+    fn tick(&mut self, now_ms: u64) {
+        self.ticks.lock().unwrap().push(now_ms);
+    }
+    fn wake_at(&self) -> Option<u64> {
+        let first = (*self.first_message.lock().unwrap())?;
+        let due = first + 300;
+        // (a handler with nothing more to do once it has been woken)
+        (!self.ticks.lock().unwrap().iter().any(|t| *t >= due)).then_some(due)
+    }
+    fn failed(&mut self, _failure: &tmlocal::mqtt::Failure, _retry_ms: u64) {}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handler_is_woken_when_it_asks_not_only_at_the_one_second_tick() {
+    let (port, _, _) = broker().await;
+    let first_message = Arc::new(Mutex::new(None));
+    let ticks = Arc::new(Mutex::new(Vec::new()));
+    let broker = tmlocal::mqtt::Broker {
+        host: "127.0.0.1".into(),
+        port,
+        tls: false,
+        pin: None,
+        username: None,
+        password: None,
+        prefix: "teslamate".into(),
+    };
+    let handler = Wakes { first_message: first_message.clone(), ticks: ticks.clone() };
+    let task = tokio::spawn(tmlocal::mqtt::run(
+        broker,
+        Duration::from_secs(3),
+        (Duration::from_millis(200), Duration::from_secs(1)),
+        handler,
+    ));
+    until("a tick after the wake", || {
+        let Some(first) = *first_message.lock().unwrap() else { return false };
+        ticks.lock().unwrap().iter().any(|t| *t >= first + 300)
+    })
+    .await;
+    task.abort();
+    let first = first_message.lock().unwrap().unwrap();
+    let t = ticks.lock().unwrap().iter().copied().find(|t| *t >= first + 300).unwrap();
+    // the regular tick is a second apart: this one came at the asked time
+    assert!(t < first + 700, "woken {} ms after the message, not at the next tick", t - first);
+}

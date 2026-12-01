@@ -634,6 +634,16 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         }
     }
 
+    /// Returns once any car's stream has something to drain (a record, or its end); pending while none is open.
+    async fn stream_ready(&mut self) {
+        let waits: Vec<_> =
+            self.cars.iter_mut().filter_map(|c| c.stream.as_mut()).map(|h| Box::pin(h.ready())).collect();
+        if waits.is_empty() {
+            std::future::pending::<()>().await;
+        }
+        futures_util::future::select_all(waits).await;
+    }
+
     fn drain_streams(&mut self) {
         for i in 0..self.cars.len() {
             let Some(h) = self.cars[i].stream.as_mut() else { continue };
@@ -1248,9 +1258,24 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
                 *s = Some(self.status());
             }
             let wait = next.saturating_sub(clock.now_ms());
-            tokio::select! {
-                () = tokio::time::sleep(std::time::Duration::from_millis(wait)) => {}
-                () = wake.notified() => {}
+            let until = tokio::time::Instant::now() + std::time::Duration::from_millis(wait);
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep_until(until) => break,
+                    () = wake.notified() => break,
+                    // a stream record goes to the sink the moment it arrives, not at the next tick (no request to
+                    // Tesla is made here: those stay on the tick's due times)
+                    () = self.stream_ready() => {
+                        self.drain_streams();
+                        if let Ok(mut s) = status.lock() {
+                            *s = Some(self.status());
+                        }
+                        // a refused stream or a stream that ended is for the tick to follow up
+                        if self.force_refresh || self.cars.iter().any(|c| c.mode == Mode::Driving && c.stream.is_none()) {
+                            break;
+                        }
+                    }
+                }
             }
         }
         if let Ok(mut s) = status.lock() {

@@ -14,10 +14,16 @@ pub const MAX_CAR_ID: usize = 9;
 /// At most one `ApiMeta` per car this often.
 pub const META_EVERY_MS: u64 = 10_000;
 
-/// A new latitude (or longitude) waits this long for its other half (TeslaMate sends them as two topics, one after
-/// the other) before the sample is made: a sample never pairs a new latitude with the longitude of an earlier
-/// position. After it, the other half is taken as unchanged (TeslaMate sends only what changed).
-pub const PAIR_WAIT_MS: u64 = 2_000;
+/// A new latitude (or longitude) waits this long for its other half (TeslaMate sends them as two topics, a few
+/// milliseconds apart) before a sample is made. After it the sample goes out without a position (a new latitude is
+/// never paired with the longitude of an earlier position), and the half stays open: when the other half comes, the
+/// next sample has both.
+pub const PAIR_WAIT_MS: u64 = 250;
+
+/// A lone half still open this long is a true change of one coordinate only (driving due north: TeslaMate sends only
+/// what changed, and a published longitude would have followed within milliseconds). The other half is then taken as
+/// unchanged and the position goes out.
+pub const PAIR_GIVE_UP_MS: u64 = 2_000;
 
 /// A topic's place: `<prefix>/cars/<id>/<name>` → (`id`, `name`). Anything else (another prefix, more levels, an id
 /// that is not a number): `None`.
@@ -493,20 +499,32 @@ impl Car {
     /// A sample of the newest values when one changed and the last sample is `every_ms` old (its time: the start of
     /// the second). Charge values only while TeslaMate says the car charges.
     pub fn take(&mut self, now_ms: u64, every_ms: u64) -> Option<Sample> {
-        if !self.dirty || (self.last_emit_ms != 0 && now_ms < self.last_emit_ms + every_ms) {
+        // a lone half held back from its sample goes out (as a position) once it has waited out PAIR_GIVE_UP_MS
+        let give_up = self.half != (false, false) && now_ms >= self.half_since_ms.saturating_add(PAIR_GIVE_UP_MS);
+        if !(self.dirty || give_up) || (self.last_emit_ms != 0 && now_ms < self.last_emit_ms + every_ms) {
             return None;
         }
+        let mut no_position = false;
         if self.half != (false, false) {
-            // half a new position: wait a while for the other half
-            if now_ms < self.half_since_ms.saturating_add(PAIR_WAIT_MS) {
+            let age = now_ms.saturating_sub(self.half_since_ms);
+            if age < PAIR_WAIT_MS {
+                // half a new position: wait a moment for the other half
                 return None;
             }
-            self.half = (false, false);
+            if age >= PAIR_GIVE_UP_MS {
+                self.half = (false, false);
+            } else {
+                // the other half is late: this sample has no position, and the half stays open
+                no_position = true;
+            }
         }
         self.dirty = false;
         self.last_emit_ms = now_ms;
         let mut s = self.values.clone();
         s.t_ms = now_ms / 1000 * 1000;
+        if no_position {
+            (s.lat, s.lon) = (None, None);
+        }
 
         if s.charging == Some(false) {
             s.charge_power_kw = None;
@@ -529,6 +547,25 @@ impl Car {
             s.extra.usable_soc = None;
         }
         any.then_some(s)
+    }
+
+    /// When [`Car::take`] has something to send, if it has (a sample waiting for its second to pass, for the other
+    /// half of a position, or a lone half to be given up): the time to ask again, ms. `None`: nothing waits.
+    pub fn next_due(&self, every_ms: u64) -> Option<u64> {
+        let rate = if self.last_emit_ms == 0 { 0 } else { self.last_emit_ms.saturating_add(every_ms) };
+        let mut due = None;
+        if self.dirty {
+            let mut at = rate;
+            if self.half != (false, false) {
+                at = at.max(self.half_since_ms.saturating_add(PAIR_WAIT_MS));
+            }
+            due = Some(at);
+        }
+        if self.half != (false, false) {
+            let at = rate.max(self.half_since_ms.saturating_add(PAIR_GIVE_UP_MS));
+            due = Some(due.map_or(at, |d: u64| d.min(at)));
+        }
+        due
     }
 
     /// The `ApiMeta` values when one changed, at most every [`META_EVERY_MS`].
@@ -681,13 +718,55 @@ mod tests {
         assert!(c.take(3_100, 1_000).is_none(), "half a position waits");
         c.apply("longitude", "-93.01", 3_400);
         assert_eq!(c.take(3_500, 1_000).map(|s| (s.lat, s.lon)), Some((Some(45.01), Some(-93.01))));
-        // only the latitude changes (driving due north): after the wait the longitude stands
+        // only the latitude changes (driving due north): a sample without a position after the wait, and the
+        // longitude as it stood once the lone half has waited out the give-up time
         c.apply("latitude", "45.02", 6_000);
-        assert!(c.take(7_000, 1_000).is_none());
+        assert!(c.take(6_100, 1_000).is_none(), "half a position waits");
+        let held = c.take(6_300, 1_000).map(|s| (s.lat, s.lon));
+        assert_eq!(held, Some((None, None)), "no new latitude with the old longitude");
         assert_eq!(c.take(8_000, 1_000).map(|s| (s.lat, s.lon)), Some((Some(45.02), Some(-93.01))));
         // the location topic is a whole position
         c.apply("location", r#"{"latitude": 45.03, "longitude": -93.02}"#, 10_000);
         assert_eq!(c.take(10_100, 1_000).map(|s| (s.lat, s.lon)), Some((Some(45.03), Some(-93.02))));
+    }
+
+    #[test]
+    fn a_late_longitude_completes_the_position_not_the_old_one() {
+        let mut c = Car::default();
+        c.apply("latitude", "45.0", 1_000);
+        c.apply("longitude", "-93.0", 1_000);
+        assert!(c.take(1_000, 1_000).is_some());
+        c.apply("latitude", "45.01", 3_000);
+        c.apply("speed", "30", 3_100);
+        // the wait is over (250 ms) and the longitude has not come: the speed goes out, the position does not
+        let s = c.take(3_300, 1_000).unwrap();
+        assert_eq!((s.speed_kmh, s.lat, s.lon), (Some(30.0), None, None));
+        // the longitude comes late: the next sample has both new halves
+        c.apply("longitude", "-93.01", 3_900);
+        let s = c.take(4_300, 1_000).unwrap();
+        assert_eq!((s.lat, s.lon), (Some(45.01), Some(-93.01)));
+        assert!(c.take(9_000, 1_000).is_none(), "nothing open any more");
+    }
+
+    #[test]
+    fn next_due_says_when_a_sample_can_go() {
+        let mut c = Car::default();
+        assert_eq!(c.next_due(1_000), None);
+        c.apply("speed", "10", 5_000);
+        assert_eq!(c.next_due(1_000), Some(0), "the first sample goes at once");
+        assert!(c.take(5_010, 1_000).is_some());
+        c.apply("speed", "11", 5_200);
+        assert_eq!(c.next_due(1_000), Some(6_010), "a second after the last sample");
+        assert!(c.take(5_300, 1_000).is_none());
+        assert!(c.take(6_010, 1_000).is_some());
+        assert_eq!(c.next_due(1_000), None);
+        // a new latitude: the wait for the longitude, then the give-up of the lone half
+        c.apply("latitude", "45.5", 9_000);
+        assert_eq!(c.next_due(1_000), Some(9_250));
+        assert!(c.take(9_250, 1_000).is_some());
+        assert_eq!(c.next_due(1_000), Some(11_000), "the lone half is given up after two seconds");
+        assert_eq!(c.take(11_000, 1_000).map(|s| s.lat), Some(Some(45.5)));
+        assert_eq!(c.next_due(1_000), None);
     }
 
     #[test]

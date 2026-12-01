@@ -8,6 +8,7 @@ use crate::secret::Secret;
 use futures_util::{SinkExt, StreamExt};
 use model::Sample;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -39,6 +40,8 @@ pub struct StreamHandle {
     rx: mpsc::UnboundedReceiver<StreamEvent>,
     task: Option<JoinHandle<()>>,
     ended: bool,
+    /// Events taken by [`StreamHandle::ready`] and not yet drained.
+    held: VecDeque<StreamEvent>,
 }
 
 /// What came in since the last look.
@@ -52,13 +55,31 @@ pub struct Drained {
 impl StreamHandle {
     /// A handle over a channel (`task`: the task feeding it, stopped when the handle is dropped).
     pub fn new(rx: mpsc::UnboundedReceiver<StreamEvent>, task: Option<JoinHandle<()>>) -> StreamHandle {
-        StreamHandle { rx, task, ended: false }
+        StreamHandle { rx, task, ended: false, held: VecDeque::new() }
+    }
+
+    /// Returns once something is waiting to be drained: an event, or the end of the stream. Cancel safe (nothing is
+    /// lost when the wait is dropped), so a poller can sleep on it beside its timer and drain the moment a record
+    /// arrives. Pending forever once the stream is known to be over.
+    pub async fn ready(&mut self) {
+        if !self.held.is_empty() {
+            return;
+        }
+        if self.ended {
+            std::future::pending::<()>().await;
+        }
+        let ev = self.rx.recv().await.unwrap_or(StreamEvent::Ended("closed"));
+        self.held.push_back(ev);
     }
 
     pub fn drain(&mut self) -> Drained {
         let mut d = Drained { ended: self.ended, ..Drained::default() };
         loop {
-            match self.rx.try_recv() {
+            let next = match self.held.pop_front() {
+                Some(e) => Ok(e),
+                None => self.rx.try_recv(),
+            };
+            match next {
                 Ok(StreamEvent::Samples(s)) => d.samples.extend(s),
                 Ok(StreamEvent::AuthFailed) => d.auth_failed = true,
                 Ok(StreamEvent::Ended(_)) | Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -196,12 +217,9 @@ async fn run(
     };
     let mut hello = false;
     let mut retries = timing.resubscribe_ms.iter();
+    // the second being collected: each record is sent on at once, as the second so far (the same second again with
+    // the newer values merged in; the car's Now keeps the newest value of each)
     let mut pending: Option<Sample> = None;
-    let flush = |p: &mut Option<Sample>| {
-        if let Some(s) = p.take() {
-            let _ = tx.send(StreamEvent::Samples(vec![s]));
-        }
-    };
     let why = loop {
         let wait = if hello { timing.quiet_ms } else { timing.hello_ms };
         let msg = match timeout(Duration::from_millis(wait), ws.next()).await {
@@ -232,17 +250,16 @@ async fn run(
                 let Some(s) = v.get("value").and_then(Value::as_str).and_then(parse_record) else { continue };
                 match &mut pending {
                     Some(p) if p.t_ms == s.t_ms => merge(p, s),
-                    Some(p) if s.t_ms < p.t_ms => {}
-                    _ => {
-                        flush(&mut pending);
-                        pending = Some(s);
-                    }
+                    Some(p) if s.t_ms < p.t_ms => continue,
+                    _ => pending = Some(s),
+                }
+                if let Some(p) = &pending {
+                    let _ = tx.send(StreamEvent::Samples(vec![p.clone()]));
                 }
             }
             "data:error" => {
                 let kind = v.get("error_type").and_then(Value::as_str).unwrap_or_default();
                 if kind == "vehicle_disconnected" {
-                    flush(&mut pending);
                     let Some(ms) = retries.next() else { break "disconnected" };
                     tokio::time::sleep(Duration::from_millis(*ms)).await;
                     if ws.send(subscribe()).await.is_err() {
@@ -258,7 +275,6 @@ async fn run(
             _ => {}
         }
     };
-    flush(&mut pending);
     let _ = ws.close(None).await;
     why
 }
