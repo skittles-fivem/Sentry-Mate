@@ -600,14 +600,16 @@ async fn a_waiting_request_answers_as_soon_as_newer_values_come() {
     // the car's next values come while it waits: answered with them at once
     let c1 = *d.ids.iter().min().unwrap();
     let e = d.engine.clone();
+    // (the API's values are kept on whole seconds: the next whole second after the Now)
+    let next = at / 1_000 * 1_000 + 1_000;
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        let s = Sample { t_ms: at + 1_000, soc: Some(63.0), ..Sample::default() };
+        let s = Sample { t_ms: next, soc: Some(63.0), ..Sample::default() };
         e.feed_points(model::Input::TeslaApi, c1, vec![s], Vec::new());
     });
     let t = std::time::Instant::now();
     let b = d.read(&format!("{READ}?after_ms={at}&wait=5"), &token).await.json();
-    assert_eq!(b["at_ms"].as_u64(), Some(at + 1_000), "{b}");
+    assert_eq!(b["at_ms"].as_u64(), Some(next), "{b}");
     // (newer values are answered WATCH_GAP_MS after the request came at the soonest)
     assert!(
         t.elapsed() < std::time::Duration::from_millis(web::resources::stream_deck::WATCH_GAP_MS + 1_000),
