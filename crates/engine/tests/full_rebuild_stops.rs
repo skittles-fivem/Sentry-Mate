@@ -780,7 +780,7 @@ fn a_paused_switch_that_never_touched_the_car_waits_quietly() {
 /// switched), and a stop half way through its records carries the history in use's part of them once it goes on.
 #[test]
 fn a_half_switched_car_is_left_to_its_switch_and_its_records_are_carried_across_a_stop() {
-    for at in [SwitchTest::Crash, SwitchTest::CrashMidway] {
+    for (at, pause) in [(SwitchTest::Crash, false), (SwitchTest::CrashMidway, false), (SwitchTest::Crash, true)] {
         let rt = rt();
         rt.block_on(async {
             let k = kit();
@@ -800,6 +800,10 @@ fn a_half_switched_car_is_left_to_its_switch_and_its_records_are_carried_across_
             }
             let carry = format!("car/{car}/full_carry");
             assert_eq!(k.db.kv().get("engine", &carry).unwrap().is_some(), at == SwitchTest::CrashMidway, "{at:?}");
+            if pause {
+                // (a pause of a switch that touched the car: the car stays the switch's)
+                e.full_rebuild_when(When::Pause).unwrap();
+            }
             let before = e.stats().logs_decoded;
             e.reconcile(Some(car));
             for _ in 0..60_000 {
@@ -813,6 +817,9 @@ fn a_half_switched_car_is_left_to_its_switch_and_its_records_are_carried_across_
                 before,
                 "{at:?}: the positions were redone in place on a half-switched car"
             );
+            if pause {
+                e.full_rebuild_when(When::Now).unwrap();
+            }
             let r = full_done_ticking(&e).await;
             assert_eq!(r.status, FullStatus::Done, "{at:?}: {r:#?}");
             assert!(switched(&k, &e, car), "{at:?}");
@@ -872,5 +879,46 @@ fn a_long_build_of_api_data_lets_the_switch_through_between_its_spans() {
         assert_eq!(r.status, FullStatus::Done, "{r:#?}");
         assert!(switched(&k, &e, car));
         assert!(built < SPANS, "the switch waited for the whole build ({built} of {SPANS} spans)");
+    });
+}
+
+/// A run that failed half way through a car's records (its worker panicking there every time) leaves the car to the
+/// next run, never redone in place; and the next run carries the history in use's part of the records (its inputs'
+/// days and times), kept by the failed one, with what came since.
+#[test]
+fn a_run_failed_half_way_through_the_records_is_finished_by_the_next_with_the_inputs_kept() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        // made-up inputs' days in the car's record, as an API input leaves them
+        let key = format!("car/{car}");
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&k.db.kv().get("engine", &key).unwrap().unwrap()).unwrap();
+        meta["api_days"] = serde_json::json!([20454]);
+        meta["api_last_ms"] = serde_json::json!(1_767_225_600_000u64);
+        k.db.kv().put("engine", &key, &serde_json::to_vec(&meta).unwrap()).unwrap();
+        e.note_positions_redo_for_tests(car).unwrap();
+        e.full_rebuild_retry_base_ms(1);
+        e.full_rebuild_switch_test(Some((SwitchStep::Records, SwitchTest::PanicMidway(100))));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        let before_end = e.stats().logs_decoded;
+        let r = full_done_ticking(&e).await;
+        e.full_rebuild_switch_test(None);
+        assert_eq!(r.status, FullStatus::Failed, "{r:#?}");
+        assert!(r.switch_unfinished);
+        assert_eq!(e.stats().logs_decoded, before_end, "the half-switched car was redone in place after the failure");
+        assert!(k.db.kv().get("engine", &format!("car/{car}/full_carry")).unwrap().is_some());
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        let r = full_done(&e).await;
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+        assert!(switched(&k, &e, car));
+        let meta: serde_json::Value = serde_json::from_slice(&k.db.kv().get("engine", &key).unwrap().unwrap()).unwrap();
+        assert_eq!(meta["api_days"], serde_json::json!([20454]), "the inputs' days were lost: {meta}");
+        assert_eq!(meta["api_last_ms"], serde_json::json!(1_767_225_600_000u64));
+        assert!(k.db.kv().get("engine", &format!("car/{car}/full_carry")).unwrap().is_none());
     });
 }
