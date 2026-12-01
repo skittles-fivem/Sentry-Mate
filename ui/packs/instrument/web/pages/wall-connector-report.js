@@ -233,7 +233,8 @@ export async function mount(ctx) {
   function carCell(s) {
     if (!admin) return s.car ? h('span', null, s.car_name || s.car, ' ', how(s)) : h('span', null, h('span', { class: 'warn' }, 'Unknown car'), ' ', how(s));
     const opts = [];
-    if (s.assigned || !s.car) opts.push(h('option', { value: '' }, s.assigned ? 'Work it out again' : 'Unknown car'));
+    // (a car found without an admin can be taken back too: it is worked out again from the charges)
+    if (s.assigned || !s.car || s.car_by === 'auto') opts.push(h('option', { value: '' }, s.car ? 'Work it out again' : 'Unknown car'));
     for (const c of fleet) opts.push(h('option', { value: c.id, selected: c.id === s.car }, c.name));
     if (s.car && !fleet.some((c) => c.id === s.car)) opts.push(h('option', { value: s.car, selected: true }, s.car_name || s.car));
     const sel = h('select', { class: 'select wcr-assign', 'aria-label': `Car of the session at ${dateTime(s.start_ms, tz)}` }, opts);

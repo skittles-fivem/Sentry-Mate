@@ -76,13 +76,19 @@ async fn overview(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<Jso
 /// with their problems and totals; nothing of the Tesla, TeslaFi, local TeslaMate, Wall Connector or MQTT
 /// connections (their accounts, counts, errors and pace are of every car they read or publish) nor of another car's
 /// bridge. (The live `connections` event is only for admins who see every car: [`crate::live`].)
-pub fn shown_to(v: &crate::Viewer, mut all: Value) -> Value {
+pub fn shown_to(v: &crate::Viewer, all: Value) -> Value {
     if v.sees_every_car() {
         return all;
     }
+    shown_for(|car| v.sees(car), all)
+}
+
+/// The overview as an admin of some cars may see it, `sees` saying which cars ([`shown_to`]; the live
+/// `connections` event sends it filtered the same way).
+pub fn shown_for(sees: impl Fn(CarId) -> bool, mut all: Value) -> Value {
     let keep = |c: &Value| match c["kind"].as_str() {
         Some("tiles" | "geocoding" | "release_check") => true,
-        Some("smo") => c["car"].as_str().and_then(ids::parse_car).is_some_and(|car| v.sees(car)),
+        Some("smo") => c["car"].as_str().and_then(ids::parse_car).is_some_and(&sees),
         _ => false,
     };
     let conns: Vec<Value> =
@@ -1239,6 +1245,30 @@ fn trim(st: &mut St, hour: u64, now: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_admin_of_some_cars_gets_their_bridges_and_the_rows_of_no_car_alone() {
+        let all = json!({
+            "read_ms": 1,
+            "connections": [
+                { "id": "smo:c1", "kind": "smo", "car": "c1", "status": "live" },
+                { "id": "smo:c2", "kind": "smo", "car": "c2", "status": "problem" },
+                { "id": "tesla:ta1", "kind": "tesla", "car": null, "status": "problem" },
+                { "id": "wall_connector:wc1", "kind": "wall_connector", "car": null, "status": "live" },
+                { "id": "tiles", "kind": "tiles", "car": null, "status": "idle" },
+            ],
+            "problems": [{ "connection": "smo:c2" }, { "connection": "tesla:ta1" }, { "connection": "smo:c1" }],
+            "totals": { "live": 2, "problem": 2, "idle": 1 },
+        });
+        let mine = shown_for(|c| c == 1, all);
+        let ids: Vec<&str> =
+            mine["connections"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["smo:c1", "tiles"]);
+        assert_eq!(mine["problems"], json!([{ "connection": "smo:c1" }]));
+        assert_eq!(mine["totals"]["live"], 1);
+        assert_eq!(mine["totals"]["problem"], 0);
+        assert_eq!(mine["totals"]["idle"], 1);
+    }
 
     #[test]
     fn growth_of_readings() {

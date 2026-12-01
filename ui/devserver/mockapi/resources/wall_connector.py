@@ -28,7 +28,7 @@ import ipaddress
 import re
 
 from .. import placing
-from ..errors import bad_input, conflict, invalid, not_found
+from ..errors import bad_input, conflict, invalid, not_allowed, not_found
 from ..rows import in_progress, place_obj
 from ..util import DAY, HOUR, MIN, h01, r
 from .tesla import _only, _str, reconfirm
@@ -306,13 +306,35 @@ def _one(req):
     return wc
 
 
+EVERY_CAR = "Only an admin who sees every car can add, change or remove a Wall Connector: it may charge any car."
+
+
+def admin_sees(req, wc):
+    """As the server: an admin of some cars reads a connector here only when it names cars, all of them theirs."""
+    if req.account["cars"] == "all":
+        return True
+    return bool(wc["cars"]) and all(req.store.sees(req.account, c) for c in wc["cars"])
+
+
+def _seen(req):
+    wc = _one(req)
+    if not admin_sees(req, wc):
+        raise not_found("no_such_wall_connector", "There is no such Wall Connector.")
+    return wc
+
+
+def _every_car(req):
+    if req.account["cars"] != "all":
+        raise not_allowed(EVERY_CAR)
+
+
 def list_all(req):
-    items = [view(req.app, wc, req.now) for wc in _t(req)["items"].values()]
+    items = [view(req.app, wc, req.now) for wc in _t(req)["items"].values() if admin_sees(req, wc)]
     return {"items": items, "max": MAX, "reads": list(READS), "pace": dict(PACE)}
 
 
 def get_one(req):
-    return view(req.app, _one(req), req.now)
+    return view(req.app, _seen(req), req.now)
 
 
 def _name(body, required=False):
@@ -363,6 +385,7 @@ def _check(req, version):
 def add(req):
     body = req.json()
     _only(body, ("name", "host", "cars", "place", "confirm_password", "code"))
+    _every_car(req)
     name = _name(body, required=True)
     host = _host(body.get("host"))
     cars = _cars(req, body)
@@ -395,7 +418,8 @@ def add(req):
 def patch(req):
     body = req.json()
     _only(body, ("version", "name", "host", "cars", "place", "paused", "confirm_password", "code"))
-    wc = _one(req)
+    wc = _seen(req)
+    _every_car(req)
     name = _name(body)
     host = _host(body["host"]) if "host" in body else None
     cars = _cars(req, body)
@@ -452,7 +476,8 @@ def patch(req):
 def delete(req):
     body = req.json(required=False)
     _only(body, ("version", "confirm_password", "code"))
-    wc = _one(req)
+    wc = _seen(req)
+    _every_car(req)
     reconfirm(req, body)
     st = req.store
     with st.lock:
@@ -468,6 +493,7 @@ def delete(req):
 def test(req):
     body = req.json()
     _only(body, ("host",))
+    _every_car(req)
     host = _host(body.get("host"))
     code, ident = _answer(host)
     if code == "ok":
@@ -481,7 +507,7 @@ def test(req):
 
 
 def readings(req):
-    wc = _one(req)
+    wc = _seen(req)
     now = req.now
     st = _state(wc)
     if st == "paused":
@@ -530,7 +556,7 @@ def _read_values(app, wc, kind, t):
 
 
 def sessions(req):
-    wc = _one(req)
+    wc = _seen(req)
     limit = req.int_param("limit", 50, 1, 1000)
     m = _matching(req.app, wc, req.now) if _active(wc) or wc["paused"] else []
     items = [_session_of(req.app, car, seg, req.now, wc) for car, seg in m[:limit]]
@@ -542,7 +568,7 @@ def sessions(req):
 
 def session_one(req):
     """One session with its thinned `points` (the newest 60 sessions only: older ones have none)."""
-    wc = _one(req)
+    wc = _seen(req)
     m = _matching(req.app, wc, req.now)
     for i, (car, seg) in enumerate(m):
         if str(seg.id) != req.params["session"]:
@@ -644,7 +670,10 @@ def _problems(app, now):
 
 
 def notices(req):
+    """For admins who see every car (a connector's troubles say when it charged, whichever car)."""
     out = []
+    if req.account is not None and req.account["cars"] != "all":
+        return out
     for wc, kind, value, since, msg in _problems(req.app, req.now):
         out.append({"code": f"wall_connector_{kind}", "level": "warning", "message": msg, "since_ms": since,
                     "fix_link": "/settings/integrations#wall-connector",
