@@ -27,6 +27,7 @@ pub const STATS: &[(&str, &str)] = &[
     ("chargeLimit", "Charge limit"),
     ("energyLeft", "Energy left"),
     ("batteryTemp", "Battery temp"),
+    ("batteryInletTemp", "Battery inlet"),
     ("insideTemp", "Inside temp"),
     ("outsideTemp", "Outside temp"),
     ("tyreFL", "Tyre FL"),
@@ -204,6 +205,7 @@ pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {
             "chargeLimit" => number(label, val(&ch.limit_pct), 0, "%"),
             "energyLeft" => number(label, val(&n.energy_remaining_kwh), 1, "kWh"),
             "batteryTemp" => number(label, temp(val(&n.battery_c)), 0, temp_unit),
+            "batteryInletTemp" => number(label, temp(val(&n.battery_inlet_c)), 0, temp_unit),
             "insideTemp" => number(label, temp(val(&n.cabin_c)), 0, temp_unit),
             "outsideTemp" => number(label, temp(val(&n.outside_c)), 0, temp_unit),
             "tyreFL" | "tyreFR" | "tyreRL" | "tyreRR" => {

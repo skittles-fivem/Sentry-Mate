@@ -152,6 +152,14 @@ class StreamDeckStats(unittest.TestCase):
         self.assertEqual(s["doneAt"]["value"], 1_000_000 + 30 * 60_000)
         self.assertIsNone(stats_of(self.now(state="parked"), self.C, 5_000_000)["doneAt"]["value"])
 
+    def test_the_battery_inlet_in_the_units_asked_for_and_a_dash_when_never_sent(self):
+        from mockapi.resources.stream_deck import stats_of
+        n = self.now(battery_inlet_c={"value": 19.4, "at_ms": 1})
+        self.assertEqual(stats_of(n, self.C, 5_000_000)["batteryInletTemp"]["text"], "19 °C")
+        self.assertEqual(stats_of(n, dict(self.C, temperature="f"), 5_000_000)["batteryInletTemp"]["text"], "67 °F")
+        s = stats_of(self.now(), self.C, 5_000_000)["batteryInletTemp"]
+        self.assertEqual((s["label"], s["value"], s["text"]), ("Battery inlet", None, "—"))
+
     def test_tyres_only_while_the_slots_are_the_wheels(self):
         from mockapi.resources.stream_deck import stats_of
         self.assertEqual(stats_of(self.now(), self.C, 5_000_000)["tyreFL"]["text"], "2.9 bar")

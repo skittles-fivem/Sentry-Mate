@@ -105,9 +105,10 @@ pub(crate) enum Field {
     WasteHeat,
     AccessoryPower,
     ParkBrake,
+    BattInletTemp,
 }
 
-pub(crate) const FIELDS: usize = Field::ParkBrake as usize + 1;
+pub(crate) const FIELDS: usize = Field::BattInletTemp as usize + 1;
 
 /// How a signal's value is read.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -294,6 +295,8 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     // UI_parkBrakeRequest (requests, not the brake's state)
     (F::ParkBrake, "EPBLunitStatus288", Named(Names::Epb)),
     (F::ParkBrake, "EPBRunitStatus228", Named(Names::Epb)),
+    // 0x321 VCFRONT_sensors (vehicle bus, 1 s): the coolant at the battery's inlet; 1023 is SNA
+    (F::BattInletTemp, "VCFRONT_tempCoolantBatInlet", Number(Q::Temperature, -40.0, 85.0)),
     (F::KeepClimate, "UI_hvacReqKeepClimateOn", Named(Names::KeepClimate)),
     // the left body controller (0x102) has the left doors, the right one (0x103) the right doors and the trunk
     (F::DoorFl, "VCLEFT_frontLatchStatus", Named(Names::Latch)),
@@ -758,6 +761,11 @@ mod tests {
         }
         assert_eq!(t.fields[Field::Display as usize].len(), 2, "0x00C, else 0x353");
         assert_eq!(t.cand("UI_accessoryPowerRequest").read(1.0), Some(1.0));
+        // the battery's coolant inlet: 0.125 °C a bit from -40 °C; raw 1023 (87.875 °C) is SNA
+        let inlet = t.cand("VCFRONT_tempCoolantBatInlet");
+        assert_eq!(inlet.read(24.5), Some(24.5));
+        assert_eq!(inlet.read(-40.0), Some(-40.0));
+        assert_eq!(inlet.read(87.875), None, "SNA");
         let paint = t.cand("GTW_exteriorColor");
         assert_eq!((paint.label(6.0), paint.label(4.0)), ("pearl_white".to_string(), "code_4".to_string()));
         let dest = t.cand("UI_energyAtDestination");

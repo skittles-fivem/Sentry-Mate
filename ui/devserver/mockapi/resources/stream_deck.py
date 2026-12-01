@@ -310,6 +310,8 @@ def stats_of(n, c, now):
             "chargeLimit": lambda: _number(label, val(ch.get("limit_pct")), 0, "%"),
             "energyLeft": lambda: _number(label, val(n.get("energy_remaining_kwh")), 1, "kWh"),
             "batteryTemp": lambda: _number(label, temp(val(n.get("battery_c"))), 0, "°C" if c["temperature"] == "c" else "°F"),
+            "batteryInletTemp": lambda: _number(label, temp(val(n.get("battery_inlet_c"))), 0,
+                                                "°C" if c["temperature"] == "c" else "°F"),
             "insideTemp": lambda: _number(label, temp(val(n.get("cabin_c"))), 0, "°C" if c["temperature"] == "c" else "°F"),
             "outsideTemp": lambda: _number(label, temp(val(n.get("outside_c"))), 0, "°C" if c["temperature"] == "c" else "°F"),
             "tyreFL": lambda: _number(label, None if val(tyres[0]) is None else pres(val(tyres[0])), pres_dp, pres_unit),

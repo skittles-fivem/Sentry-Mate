@@ -102,6 +102,8 @@ fn minute(i: u64, c: &Charge) -> (String, Vec<u8>, Vec<u8>) {
         log += &frame(t + 4, &[("UI_chargeTerminationPct", c.limit)]);
         log += &frame(t + 6, &[("BMS_nominalFullPackEnergy", 78.0)]);
         log += &frame(t + 7, &[("BMS_energyBuffer", 3.0), ("BMS_energyToChargeComplete", c.to_go)]);
+        // the coolant at the battery's inlet (0x321, vehicle bus)
+        log += &frame(t + 8, &[("VCFRONT_tempCoolantBatInlet", 24.5)]);
     }
     let stamp = chrono::DateTime::from_timestamp_millis(start as i64).unwrap().format("%Y%m%dT%H%M%SZ");
     let name = format!("{KEY}_{stamp}_{}.log.xz", i + 1);
@@ -203,6 +205,10 @@ fn a_charge_on_the_can_bus_alone_has_its_energy_and_its_time() {
         assert_eq!(c["to_full_min"]["at_ms"], at, "{c}");
         // (the usable % of the car reads nothing here: no line under the gauge)
         assert!(json(&now.usable_soc_pct).is_null());
+        // the battery's coolant inlet, CAN's alone, at its own time
+        let inlet = json(&now.battery_inlet_c);
+        assert_eq!(inlet["value"], 24.5, "{inlet}");
+        assert!(inlet["at_ms"].as_u64().unwrap().abs_diff(at) < 5_000, "{inlet}");
     });
 }
 

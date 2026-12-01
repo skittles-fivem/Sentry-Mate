@@ -18,6 +18,7 @@ var DECK_STATS = [
   ['chargeLimit', 'Charge limit'],
   ['energyLeft', 'Energy left'],
   ['batteryTemp', 'Battery temp'],
+  ['batteryInletTemp', 'Battery inlet'],
   ['insideTemp', 'Inside temp'],
   ['outsideTemp', 'Outside temp'],
   ['tyreFL', 'Tyre FL'],

@@ -57,6 +57,8 @@ fn now_of(car: CarId, at_ms: u64, state: State, soc: f64, charging: bool) -> Now
         odometer_km: Some(12_345.0),
         outside_temp_c: Some(4.0),
         battery_temp_c: Some(21.0),
+        // the coolant at the battery's inlet (CAN only)
+        extra: model::SampleExtra { battery_inlet_c: Some(19.4), ..Default::default() },
         lv_voltage_v: Some(12.4),
         // a made-up spot: the link must never answer it
         lat: Some(52.123_456),
@@ -232,6 +234,8 @@ async fn the_values_as_json_and_text_in_the_units_asked_for() {
     }
     assert_eq!(a["stats"]["battery"]["text"], "64%");
     assert_eq!(a["stats"]["batteryTemp"]["text"], "21 °C");
+    assert_eq!(a["stats"]["batteryInletTemp"]["text"], "19 °C");
+    assert_eq!(a["stats"]["batteryInletTemp"]["label"], "Battery inlet");
     // the made-up car's sensor slots are not known to be its wheels: no tyre is named by a slot's pressure
     let d1 = d.read("/api/v1/cars/c1/now", &token).await;
     assert_eq!(d1.status, 401, "(the token reads only its own routes)");
@@ -257,6 +261,7 @@ async fn the_values_as_json_and_text_in_the_units_asked_for() {
     assert_eq!(mi["units"], json!({ "distance": "mi", "temperature": "f", "pressure": "psi", "range": "rated" }));
     assert_eq!(mi["stats"]["odometer"]["text"], "7671 mi");
     assert_eq!(mi["stats"]["batteryTemp"]["text"], "70 °F");
+    assert_eq!(mi["stats"]["batteryInletTemp"]["text"], "67 °F"); // 19.4 °C
     assert_eq!(mi["stats"]["tyreFL"]["unit"], "psi");
     let mixed = d.read(&format!("{READ}?units=km&temperature=f&range=ideal"), &token).await.json();
     assert_eq!(mixed["units"], json!({ "distance": "km", "temperature": "f", "pressure": "bar", "range": "ideal" }));

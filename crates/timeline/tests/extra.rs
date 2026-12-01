@@ -256,3 +256,17 @@ fn display_accessory_power_and_parking_brake() {
     let x = &s[&25].extra;
     assert_eq!((x.display_on, x.parking_brake), (Some(false), Some(false)));
 }
+
+#[test]
+fn the_battery_coolant_inlet_and_sna_gives_none() {
+    let mut b = Bench::new();
+    for s in 0..8 {
+        let t = f64::from(s) + 0.5;
+        // 0x321 VCFRONT_sensors: 0.125 °C a bit from -40 °C; 1023 (87.875 °C) is SNA
+        let inlet = if s < 4 { 23.625 } else { 87.875 };
+        b.send(t, 0, 0x321, &[("VCFRONT_tempCoolantBatInlet", inlet)]);
+    }
+    let s = b.finish();
+    assert_eq!(s[&2].extra.battery_inlet_c, Some(23.625));
+    assert_eq!(s[&7].extra.battery_inlet_c, None, "SNA is not a reading");
+}
