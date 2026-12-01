@@ -20,6 +20,8 @@
 //! engine  car/<id>/smo_gps      whether SMO's GPS fixes are used for the car's live position ([`SmoGps`])
 //! engine  car/<id>/api/<day>    what the Tesla API saw of the car's state that UTC day (spans, clipped to the day)
 //! engine  car/<id>/api_dirty    Tesla API data stored but not yet built into the timeline
+//! engine  car/<id>/api_since_seed  API data stored since a full rebuild of the car began its copy (built in at its
+//!                               switch)
 //! engine  car/<id>/api_meta     the Tesla API's newest values beside the samples (version, settings, charger)
 //! engine  car/<id>/teslamate_local_api_meta  local TeslaMate's (the energy added, the estimated range)
 //! engine  car/<id>/teslafi_off_can  TeslaFi's newest values no CAN message carries (lock, windows, update ...)
@@ -1245,6 +1247,41 @@ pub(crate) fn api_between(
 
 pub(crate) fn api_dirty(db: &Db, car: CarId) -> Result<Vec<(u64, u64)>> {
     Ok(get(db, NS, &format!("car/{car}/api_dirty"))?.unwrap_or_default())
+}
+
+fn api_since_seed_key(car: CarId) -> String {
+    format!("car/{car}/api_since_seed")
+}
+
+/// The API data an input stored since a full rebuild of the car started its copy ([`start_api_since_seed`]), as
+/// spans, joined where they meet: what the new history was not built with. `None`: no run is noting it.
+pub(crate) fn api_since_seed(db: &Db, car: CarId) -> Result<Option<Vec<(u64, u64)>>> {
+    get(db, NS, &api_since_seed_key(car))
+}
+
+/// From now on, the API data an input stores is noted for the full rebuild of the car too ([`api_since_seed`]),
+/// what was noted before let go. Called with the car's lock held, as an input's data is stored.
+pub(crate) fn start_api_since_seed(db: &Db, car: CarId) -> Result<()> {
+    put(db, NS, &api_since_seed_key(car), &Vec::<(u64, u64)>::new())
+}
+
+/// No longer noted for a full rebuild ([`api_since_seed`]).
+pub(crate) fn end_api_since_seed(db: &Db, car: CarId) -> Result<()> {
+    db.kv().delete(NS, &api_since_seed_key(car))?;
+    Ok(())
+}
+
+/// An input's data stored over `span`: noted to be built into the timeline ([`api_dirty`]), and for a full rebuild of
+/// the car under way ([`api_since_seed`]). Called with the car's lock held.
+pub(crate) fn note_api_stored(db: &Db, car: CarId, span: (u64, u64)) -> Result<()> {
+    let mut dirty = api_dirty(db, car)?;
+    dirty.push(span);
+    put_api_dirty(db, car, &crate::pipeline::join_spans(dirty))?;
+    if let Some(mut since) = api_since_seed(db, car)? {
+        since.push(span);
+        put(db, NS, &api_since_seed_key(car), &crate::pipeline::join_spans(since))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn put_api_dirty(db: &Db, car: CarId, spans: &[(u64, u64)]) -> Result<()> {

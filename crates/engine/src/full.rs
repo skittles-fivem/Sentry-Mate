@@ -1249,6 +1249,12 @@ impl Engine {
     fn full_ended(&self, r: &FullRecord) {
         // a re-dating refused while it ran carries on now
         self.rezone_resume();
+        // (the API data stored is noted for no run any more: a car's next run notes it again from its own copy)
+        for car in &r.cars {
+            if let Err(err) = records::end_api_since_seed(&self.inner.db, *car) {
+                tracing::warn!("full rebuild: car {car}'s note of the API data stored during the run stays: {err}");
+            }
+        }
         self.note_rebuild(crate::history::Run {
             kind: "full".into(),
             cars: r.cars.clone(),
@@ -1818,6 +1824,9 @@ impl Engine {
             if matches!(db.count::<model::Drive>(car), Err(ref e) if crate::repair::is_drives_damage(car, e)) {
                 self.repair_drives_locked(car)?;
             }
+            // the API data the inputs store from now on is noted for the switch, as it comes: what is absorbed into a
+            // span noted before (a backfill, a batch sent again) would not show in what the history in use notes
+            records::start_api_since_seed(db, car)?;
         }
         // What the history in use has noted of its API data, and its inputs' newest data: taken before the copy. What
         // an input stores while the car is copied (the car is not held for it) and after the copy's last pass is not
@@ -2192,12 +2201,14 @@ impl Engine {
             None => now_meta,
         };
         let mut dirty = kept.map(|(_, d)| d).unwrap_or_default();
-        // (of what the history in use has noted, only what was noted after the seed: the rest is in the new history,
-        // built from all the stored API data; a run seeded before this was kept carries it all, as it always did)
-        let noted = records::api_dirty(db, car)?;
-        match &seed.api_dirty {
-            Some(then) => dirty.extend(noted.into_iter().filter(|s| !then.contains(s))),
-            None => dirty.extend(noted),
+        // (of the API data the history in use has noted, only what was stored after the seed, as it was noted then:
+        // the rest is in the new history, built from all the stored API data. A run seeded before that was noted
+        // carries what was noted after the seed apart from the spans it had then, and one seeded before even that was
+        // kept carries it all, as it always did)
+        match (records::api_since_seed(db, car)?, &seed.api_dirty) {
+            (Some(since), _) => dirty.extend(since),
+            (None, Some(then)) => dirty.extend(records::api_dirty(db, car)?.into_iter().filter(|s| !then.contains(s))),
+            (None, None) => dirty.extend(records::api_dirty(db, car)?),
         }
         dirty.extend(records::api_dirty(sdb, car)?);
         if let Some(from) = came_during(&real_meta, &seed.api_last) {
@@ -2272,6 +2283,7 @@ impl Engine {
         }
         records::put_api_dirty(db, car, &crate::pipeline::join_spans(dirty))?;
         records::put_rebuild_mark(db, car, None)?;
+        records::end_api_since_seed(db, car)?;
         db.kv().delete(NS, &carry_key)?;
         Ok(())
     }

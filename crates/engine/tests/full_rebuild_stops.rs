@@ -936,6 +936,45 @@ fn api_data_stored_just_after_the_copys_last_pass_is_built_in_at_the_switch() {
     });
 }
 
+/// API data stored during the run inside a span the history in use had noted at the seed, and older than its input's
+/// newest (a backfill, a batch sent again: neither the note nor the newest data moves), is built into the new history
+/// at the switch.
+#[test]
+fn api_data_stored_during_the_run_inside_a_span_noted_before_is_built_in_at_the_switch() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        // the input's newest data a day on, and a long span noted before the run, not built yet
+        store_api(&e, car, T0_MS + 86_400_000, 1);
+        let (a, b) = (T0_MS + 3_600_000, T0_MS + 20 * 3_600_000);
+        k.db.kv().put("engine", &format!("car/{car}/api_dirty"), &serde_json::to_vec(&[(a, b)]).unwrap()).unwrap();
+        let t = T0_MS + 5 * 3_600_000;
+        let e2 = e.clone();
+        let stored = once_copied(&e, move || store_api(&e2, car, t, 5));
+        e.full_rebuild_switch_test(Some((SwitchStep::AfterSwitch, SwitchTest::Hold)));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        at_step(&e, SwitchStep::AfterSwitch);
+        e.full_rebuild_seed_hook(None);
+        assert!(stored.load(Ordering::SeqCst), "the hook was never called");
+        let noted = api_noted(&k, car);
+        e.full_rebuild_switch_test(None);
+        assert!(
+            noted.iter().any(|&(x, y)| x <= t && y > t + 4 * 60_000),
+            "the API data stored inside a span noted before is not built in: {noted:?}"
+        );
+        let r = full_done(&e).await;
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+        assert!(
+            k.db.kv().get("engine", &format!("car/{car}/api_since_seed")).unwrap().is_none(),
+            "the run's note of the API data stored was left behind"
+        );
+    });
+}
+
 /// A run that failed half way through a car's records (its worker panicking there every time) leaves the car to the
 /// next run, never redone in place; and the next run carries the history in use's part of the records (its inputs'
 /// days and times), kept by the failed one, with what came since.

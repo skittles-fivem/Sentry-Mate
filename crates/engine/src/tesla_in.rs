@@ -23,7 +23,7 @@
 //! prefix), or a new one ([`Engine::api_new_car`]). Restart-safe: what is stored and not built yet is built on the
 //! next start.
 
-use crate::pipeline::{NEW_CAR_NAME, join_spans, merge_points, name_from_vin};
+use crate::pipeline::{NEW_CAR_NAME, merge_points, name_from_vin};
 use crate::records;
 use crate::{Engine, Event, Result, Work, lock, now_ms};
 use db::UpdateRow;
@@ -538,9 +538,7 @@ impl Engine {
         meta.first_ms = Some(meta.first_ms.map_or(a, |f| f.min(a)));
         meta.newest_ms = Some(meta.newest_ms.map_or(b, |n| n.max(b)));
         records::put_meta(db, car, &meta)?;
-        let mut dirty = records::api_dirty(db, car)?;
-        dirty.push((a, b));
-        records::put_api_dirty(db, car, &join_spans(dirty))?;
+        records::note_api_stored(db, car, (a, b))?;
         if !c.inputs.contains(input) {
             let _record = lock(&self.inner.car_record);
             if let Some(mut now) = db.car(car)? {
