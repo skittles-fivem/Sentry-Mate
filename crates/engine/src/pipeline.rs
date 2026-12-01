@@ -1603,7 +1603,9 @@ impl Engine {
         let _hot = crate::hot::Keep::new(self);
         let db = &self.inner.db;
         let rt = self.handle()?;
-        let Some(c) = db.car(car)? else { return Ok(()) };
+        if db.car(car)?.is_none() {
+            return Ok(());
+        }
         // a car a full rebuild is switching: left to it (the switch asks for this look once it is done, on the new
         // history; done now on the old one it would only keep the switch waiting for the car)
         // (asked again between its steps: a look begun before the full rebuild came to the car stops at the next)
@@ -1651,6 +1653,9 @@ impl Engine {
         if left_to_full() {
             return Ok(());
         }
+        // (the car as it is now, after the clearing, which can take long, the car let go between its parts: a key
+        // given to it or a change of its DBC set meanwhile asked for a look that left the car to this one)
+        let Some(c) = db.car(car)? else { return Ok(()) };
         {
             let l = self.car_lock(car);
             let _held = lock(&l);

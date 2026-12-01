@@ -88,15 +88,27 @@ fn minute_at(start: u64, i: u64, what: Minute) -> (String, Vec<u8>, Vec<u8>) {
 
 /// [`minute_at`], its GPS fixes at `at` (latitude, longitude).
 fn minute_where(start: u64, i: u64, what: Minute, at: (f64, f64)) -> (String, Vec<u8>, Vec<u8>) {
+    minute_of(KEY, VIN, start, i, what, at)
+}
+
+/// [`minute_where`] of the CAN key `key` on the car `vin`.
+fn minute_of(
+    key: &str,
+    vin: &[u8; 17],
+    start: u64,
+    i: u64,
+    what: Minute,
+    at: (f64, f64),
+) -> (String, Vec<u8>, Vec<u8>) {
     let mut log = String::from("# canbridge v1 app=test\n");
     if i == 0 {
         let mut pages = [[0u8; 8]; 3];
         pages[0][0] = 0x10;
-        pages[0][5..8].copy_from_slice(&VIN[0..3]);
+        pages[0][5..8].copy_from_slice(&vin[0..3]);
         pages[1][0] = 0x11;
-        pages[1][1..8].copy_from_slice(&VIN[3..10]);
+        pages[1][1..8].copy_from_slice(&vin[3..10]);
         pages[2][0] = 0x12;
-        pages[2][1..8].copy_from_slice(&VIN[10..17]);
+        pages[2][1..8].copy_from_slice(&vin[10..17]);
         for (k, p) in pages.iter().enumerate() {
             let hex: String = p.iter().map(|b| format!("{b:02X}")).collect();
             writeln!(log, "({}.{:06}) can0 405#{hex}", start / 1000, 5000 + k * 1000).unwrap();
@@ -129,7 +141,7 @@ fn minute_where(start: u64, i: u64, what: Minute, at: (f64, f64)) -> (String, Ve
         }
     }
     let stamp = chrono::DateTime::from_timestamp_millis(start as i64).unwrap().format("%Y%m%dT%H%M%SZ");
-    let name = format!("{KEY}_{stamp}_{}.log.xz", i + 1);
+    let name = format!("{key}_{stamp}_{}.log.xz", i + 1);
     let mut xz = Vec::new();
     lzma_rs::xz_compress(&mut log.as_bytes(), &mut xz).unwrap();
     let side = serde_json::json!({
@@ -1547,6 +1559,79 @@ fn a_log_worked_on_between_two_parts_of_a_clearing_keeps_its_samples_past_their_
         assert!(parts.load(Ordering::SeqCst) >= 2);
         assert!(seconds(&e) > 0, "the samples of {eleventh} past the parts' boundary were lost");
         assert_eq!(tokio::task::block_in_place(|| decoded(&e, car)), N as usize);
+        assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+    });
+}
+
+/// A second CAN key (another car's VIN, so a car of its own) and its five parked minutes three hours after the first
+/// key's: `KEY2` with its car.
+const KEY2: &str = "feedc0ffee43";
+const KEY2_LOGS: u64 = 5;
+
+async fn send_key2(k: &Kit) -> u32 {
+    for j in 0..KEY2_LOGS {
+        let (name, log, side) =
+            minute_of(KEY2, b"XP7YGCEK0RC000043", T0_MS + 3 * 3_600_000 + j * 60_000, j, Minute::Parked, (LAT, LON));
+        upload(k, &name, &log).await;
+        upload(k, &format!("{name}.json"), &side).await;
+    }
+    k.engine.idle().await;
+    k.db.car_for_key(KEY2).unwrap().expect("a car for the second key")
+}
+
+/// The car's rebuild mark as a restart leaves a whole-history rebuild cut off before its clearing was done.
+fn cut_off_rebuild(k: &Kit, car: u32) {
+    let mark = serde_json::json!({ "from_ms": 0, "to_ms": u64::MAX, "started_ms": 1, "cleared": false });
+    k.db.kv().put("engine", &format!("car/{car}/rebuild"), &serde_json::to_vec(&mark).unwrap()).unwrap();
+}
+
+/// Waits (at most ten seconds) until no work is queued or under way, from a hook that runs inside the engine.
+fn wait_idle(e: &Engine) {
+    for _ in 0..10_000 {
+        if e.queued() == 0 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("the work queued never ended");
+}
+
+/// A look at the car carrying on a rebuild a restart cut off clears the car a part at a time, the car let go between
+/// the parts; a key given to the car meanwhile asks for a look, which leaves the car to the clearing one. That one
+/// works the keys the car has once its clearing is done, so the key's logs are worked on into the car, never only
+/// those of the keys it had before.
+#[test]
+fn a_key_given_to_the_car_while_a_look_clears_it_has_its_logs_worked_on_by_that_look() {
+    let rt = rt();
+    rt.block_on(async {
+        // (parts of ten minutes: the forty minutes of logs are cleared in four or more)
+        let k = kit_with(Options { workers: 2, clear_part_ms: 10 * 60_000, ..Options::default() });
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let other = send_key2(&k).await;
+        assert_ne!(car, other);
+        let e = k.engine.clone();
+        assert_eq!(tokio::task::block_in_place(|| decoded(&e, car)), N as usize);
+        cut_off_rebuild(&k, car);
+        let parts = Arc::new(AtomicU64::new(0));
+        let (e2, p2) = (e.clone(), parts.clone());
+        k.engine.clear_part_hook_for_tests(Some(Arc::new(move |c| {
+            // after the first part: the second key given to the car, and the look that asks for done
+            if p2.fetch_add(1, Ordering::SeqCst) == 0 {
+                e2.assign_key(KEY2, c).unwrap();
+                wait_idle(&e2);
+            }
+        })));
+        tokio::task::block_in_place(|| e.reconcile_car_for_tests(car)).unwrap();
+        e.idle().await;
+        k.engine.clear_part_hook_for_tests(None);
+        assert!(parts.load(Ordering::SeqCst) >= 2, "cleared in {} parts", parts.load(Ordering::SeqCst));
+        assert_eq!(
+            tokio::task::block_in_place(|| decoded(&e, car)),
+            (N + KEY2_LOGS) as usize,
+            "the logs of the key given to the car during the clearing were not worked on into it"
+        );
         assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
     });
 }
