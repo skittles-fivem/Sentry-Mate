@@ -343,9 +343,12 @@ class SomeCars(ServerCase):
         """Their car's ask while a run of a car they do not see is under way joins it, which reads as a run of their car
         alone started by their ask (`joined` false: no run of theirs was under way), its audit entry on their car."""
         sys = "/api/v1/system/full-rebuild"
+        # (what they read before: idle, or how their car's last run ended when an earlier test ran one)
+        before = self.a.get(sys)
+        self.assertNotEqual(before["state"], "running")
         self.c.json("POST", "/api/v1/cars/c2/full-rebuild", {"confirm_password": "sentry-mate-dev"}, expect=202)
         try:
-            self.assertEqual(self.a.get(sys)["state"], "idle")
+            self.assertEqual(self.a.get(sys), before)
             mine = self.a.json("POST", "/api/v1/cars/c1/full-rebuild", {"confirm_password": "made-up-pass-9"},
                                expect=202)
             self.assertEqual(self.c.get(sys)["cars"], ["c2", "c1"])
