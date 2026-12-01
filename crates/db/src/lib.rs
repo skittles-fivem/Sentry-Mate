@@ -117,7 +117,7 @@ pub use readonly::{DayRead, Reader, TRIES as READ_TRIES};
 pub use rows::{Cursor, Item, MAX_PAGE, Order, Page, Query, StateRow, Table, Tally, Totals, UpdateRow};
 pub use salvage::{JournalPart, Salvage, SnapshotPart};
 pub use segment::{DAY_MS, DayInfo, END_MS, Fields, Point, keeping_days, soc_basis_of};
-pub use shadow::AdoptProgress;
+pub use shadow::{AdoptProgress, ShadowReport};
 
 use cars::{CarData, OpenCars};
 use file::{Ctx, Which};

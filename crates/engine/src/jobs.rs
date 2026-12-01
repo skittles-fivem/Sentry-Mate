@@ -175,6 +175,11 @@ impl JobState {
         if self.full {
             if let Some(o) = &self.owner {
                 o.full_noted();
+                // (tests: a decoding that takes a while)
+                let pause = o.inner.full_log_pause_ms.load(Ordering::SeqCst);
+                if pause > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(pause));
+                }
             }
         } else if done.is_multiple_of(50) || done == total {
             e.emit(Event::Job { job: self.id, car, status: JobStatus::Running, done, total });

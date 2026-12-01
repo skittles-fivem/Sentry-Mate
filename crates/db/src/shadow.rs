@@ -27,6 +27,23 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+/// Unlocked passes over the car's folder after the first, at most, before the one under its lock.
+const MORE_PASSES: usize = 3;
+/// What a pass may copy and still be the last unlocked one: the pass under the lock copies about as much again.
+const SETTLED_COPY_BYTES: u64 = 8 << 20;
+
+/// How a shadow's copy of a car went ([`Db::shadow_report`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShadowReport {
+    /// Bytes copied in all.
+    pub bytes: u64,
+    /// Passes over the car's folder while it was in use.
+    pub passes: usize,
+    /// How long the last pass held the car's lock (ms), and what it copied.
+    pub locked_ms: u64,
+    pub locked_bytes: u64,
+}
+
 /// How far a switch is ([`Db::adopt_car_with`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdoptProgress {
@@ -274,6 +291,13 @@ impl Db {
     /// Starts a shadow of `car` in `<data>/<name>` (anything there before is removed): the fleet, the places, the
     /// settings and the car's folder without its SMO series, copied as they are now. Returns it and the bytes copied.
     pub fn shadow(&self, name: &str, car: CarId) -> Result<(Db, u64)> {
+        self.shadow_report(name, car).map(|(db, r)| (db, r.bytes))
+    }
+
+    /// [`Db::shadow`], with how the copy went ([`ShadowReport`]). The car's folder is copied while it is in use, again
+    /// while what changed meanwhile is more than a little (a few passes at most), and only then, under the car's
+    /// lock, what changed since the last pass: the car's data waits for the copy only that long.
+    pub fn shadow_report(&self, name: &str, car: CarId) -> Result<(Db, ShadowReport)> {
         let dir = self.shadow_dir(name)?;
         if dir.exists() {
             std::fs::remove_dir_all(&dir)?;
@@ -310,7 +334,20 @@ impl Db {
         // the car's folder copied while it is in use, then what changed meanwhile under its lock
         let (src, dst) = (self.car_dir(car), to.join("cars").join(car.to_string()));
         let mut m = Mirror::default();
+        let mut passes = 1;
         m.pass(&self.inner.ctx, &src, &dst, &smo_series, false, &|_| {})?;
+        // (again while what changed meanwhile is more than a little: the pass under the lock takes only the rest)
+        for _ in 0..MORE_PASSES {
+            let before = m.bytes;
+            m.begin();
+            m.pass(&self.inner.ctx, &src, &dst, &smo_series, false, &|_| {})?;
+            passes += 1;
+            if m.bytes - before <= SETTLED_COPY_BYTES {
+                break;
+            }
+        }
+        let before = m.bytes;
+        let locked = std::time::Instant::now();
         {
             let slot = self.inner.cars.get(car);
             let _data = slot.lock();
@@ -320,10 +357,11 @@ impl Db {
             }
             m.prune()?;
         }
+        let locked_ms = u64::try_from(locked.elapsed().as_millis()).unwrap_or(u64::MAX);
         bytes += m.bytes;
         sync_dir(&to);
         let db = Db::open(&dir, self.inner.ctx.vault.clone(), self.shadow_options())?;
-        Ok((db, bytes))
+        Ok((db, ShadowReport { bytes, passes, locked_ms, locked_bytes: m.bytes - before }))
     }
 
     /// The shadow in `<data>/<name>`, when there is one (a full rebuild carried on after a restart).

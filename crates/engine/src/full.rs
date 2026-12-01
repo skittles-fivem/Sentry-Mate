@@ -1782,7 +1782,16 @@ impl Engine {
                 self.repair_drives_locked(car)?;
             }
         }
-        let (shadow, bytes) = db.shadow(SHADOW, car)?;
+        let (shadow, report) = db.shadow_report(SHADOW, car)?;
+        let bytes = report.bytes;
+        tracing::info!(
+            "full rebuild: car {car} copied beside its history ({} MB in {} passes), its data held for the last \
+             {} ms ({} kB)",
+            report.bytes >> 20,
+            report.passes,
+            report.locked_ms,
+            report.locked_bytes >> 10
+        );
         // (a switch of the car that stopped half way through its records, in a run before this one, kept the history
         // in use's part of them: it is the car's still, with what came since, until a switch of the car is done)
         let real_meta = match records::get::<(CarMeta, Vec<(u64, u64)>)>(db, NS, &carry_key(car))? {
