@@ -74,6 +74,17 @@ class Stream:
         self.q = queue.Queue(maxsize=1000)
         self.sent_full = set()
         self.closed = False
+        self.shown = {}  # an admin of some cars' live figures as last sent, filtered, per topic
+
+    def push_shown(self, event, data):
+        """Queue a filtered live figure of an admin of some cars only when it differs (leaving out `read_ms`) from
+        the one last sent on its topic, as the server: a frame for each change of another car's would tell them
+        when that car is busy."""
+        key = _comparable(data)
+        if self.shown.get(event) == key:
+            return
+        self.shown[event] = key
+        self.push(event, data)
 
     def push(self, event, data):
         """Queue one event. A reader that fell 1000 events behind would miss a `now` delta and merge the
@@ -184,14 +195,17 @@ class EventHub:
             if every_car and acc.get("cars") != "all":
                 continue
             if event == "job" and acc.get("cars") != "all":
-                # an admin of some cars hears only the full rebuild's, with their own cars alone
+                # an admin of some cars hears only the full rebuild's, with their own cars alone (the run's id only
+                # when the status names it), and only when that reads otherwise than the last one sent
                 if data["kind"] == "full_rebuild":
                     from .resources.fullrebuild import shown_for
-                    s.push(event, dict(data, status=shown_for(lambda c: st.sees(acc, c), data["status"])))
+                    status = shown_for(lambda c: st.sees(acc, c), data["status"])
+                    s.push_shown(event, dict(data, status=status, id=status.get("id")))
                 continue
             if event == "connections" and acc.get("cars") != "all":
-                # as the server: an admin of some cars gets their own cars' rows and those of no car alone
-                s.push(event, connections_for(lambda c: st.sees(acc, c), data))
+                # as the server: an admin of some cars gets their own cars' rows and those of no car alone, and only
+                # when they read otherwise than the last ones sent (another car's change sends nothing)
+                s.push_shown(event, connections_for(lambda c: st.sees(acc, c), data))
                 continue
             s.push(event, data)
 

@@ -128,6 +128,49 @@ async fn the_accounts_pages_of_an_admin_of_some_cars_name_no_hidden_account() {
     assert_eq!(names, ["fleet", "mine-watch"]);
 }
 
+/// The live `job` and `connections` events of an admin of some cars: a change of another car's alone sends them
+/// nothing new (a frame for each would tell them when that car is busy), and a full rebuild of none of their cars
+/// has no id in the event either.
+#[tokio::test]
+async fn another_cars_live_figures_send_an_admin_of_some_cars_no_frame() {
+    use std::sync::Arc;
+    use web::events::Event;
+    let s = TestServer::start(&[1, 2]).await;
+    let mut admin = s.admin().await;
+    let mut some = s.admin_of(&mut admin, &[1]).await;
+    let events = s.app.events.clone();
+    let live = |name: &'static str, data: Value| Event::Live {
+        name,
+        car: None,
+        admins_only: true,
+        every_car: false,
+        data: Arc::new(data),
+    };
+    let publish = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        for done in [10, 20, 30] {
+            let status = json!({
+                "state": "running", "id": "9137", "scope": "car", "cars": ["c2"], "car": "c2", "phase": "decoding",
+                "logs": { "done": done, "total": 100, "failed": 0 }, "days": { "done": 0, "total": 0 },
+                "bytes": { "done": done, "total": 100, "copied": 0 }, "percent": done, "errors": [], "by": "owner",
+                "version": { "server": "x", "stale_cars": [], "auto": true }, "history": [],
+            });
+            events.publish(live("job", json!({ "kind": "full_rebuild", "id": "9137", "status": status })));
+            let conns = json!({
+                "read_ms": done, "connections": [{ "kind": "tesla", "id": "tesla:1", "status": "ok", "count": done }],
+                "problems": [],
+            });
+            events.publish(live("connections", conns));
+        }
+    });
+    let text = some.events_for(1500).await;
+    publish.await.unwrap();
+    let count = |name: &str| text.lines().filter(|l| *l == format!("event: {name}")).count();
+    assert_eq!(count("job"), 1, "{text}");
+    assert_eq!(count("connections"), 1, "{text}");
+    assert!(!text.contains("9137") && !text.contains("tesla:1"), "{text}");
+}
+
 #[tokio::test]
 async fn the_servers_storage_is_for_an_admin_who_sees_every_car() {
     let s = TestServer::start(&[1, 2]).await;

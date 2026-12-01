@@ -28,7 +28,7 @@ use axum::routing::get;
 use bytes::Bytes;
 use model::CarId;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -158,6 +158,38 @@ struct St {
     admin: bool,
     whole_sent: HashSet<CarId>,
     id: u64,
+    shown: Shown,
+}
+
+/// The live figures an admin of some cars was last sent, filtered, per topic: one that reads the same once filtered
+/// is not sent again (a frame for each change of another car's would tell them when it is busy, and how fast).
+#[derive(Default)]
+struct Shown(HashMap<&'static str, Value>);
+
+impl Shown {
+    /// Whether `v` (compared without its `read_ms`) differs from the one last sent on `topic`; noted as sent when it
+    /// does.
+    fn changed(&mut self, topic: &'static str, v: &Value) -> bool {
+        let mut key = v.clone();
+        if let Some(o) = key.as_object_mut() {
+            o.remove("read_ms");
+        }
+        if self.0.get(topic) == Some(&key) {
+            return false;
+        }
+        self.0.insert(topic, key);
+        true
+    }
+}
+
+/// The full rebuild's live `job` event as an admin of some cars may see it: its status filtered
+/// ([`crate::resources::full_rebuild::shown_for`]) and the run's id only when the status names it (a run of none of
+/// their cars has none).
+fn job_shown(access: &CarAccess, data: &Value) -> Value {
+    let mut shown = data.clone();
+    shown["status"] = crate::resources::full_rebuild::shown_for(|c| access.allows(c), shown["status"].take());
+    shown["id"] = shown["status"]["id"].clone();
+    shown
 }
 
 impl St {
@@ -222,16 +254,19 @@ impl St {
                 if data["kind"] != "full_rebuild" {
                     return Ok(Vec::new());
                 }
-                let access = self.access.clone();
-                let mut shown = (**data).clone();
-                shown["status"] =
-                    crate::resources::full_rebuild::shown_for(|c| access.allows(c), shown["status"].take());
+                let shown = job_shown(&self.access, data);
+                if !self.shown.changed("job", &shown) {
+                    return Ok(Vec::new());
+                }
                 vec![frame("job", self.next_id(), &shown)]
             }
             // the connections overview holds every car's rows: an admin of some cars gets their own alone
             Event::Live { name: "connections", data, .. } if self.admin && !matches!(self.access, CarAccess::All) => {
                 let access = self.access.clone();
                 let shown = crate::resources::overview::shown_for(|c| access.allows(c), (**data).clone());
+                if !self.shown.changed("connections", &shown) {
+                    return Ok(Vec::new());
+                }
                 vec![frame("connections", self.next_id(), &shown)]
             }
             Event::Live { name, car, admins_only, every_car, data }
@@ -310,7 +345,7 @@ fn changes(before: &CarAccess, after: &CarAccess) -> Vec<(Option<CarId>, FleetCh
 async fn run(app: AppState, v: Viewer, mut rx: broadcast::Receiver<Arc<Event>>, tx: mpsc::Sender<Bytes>) {
     let access = v.cars().clone();
     let admin = v.is_admin();
-    let mut st = St { app, v, access, admin, whole_sent: HashSet::new(), id: 0 };
+    let mut st = St { app, v, access, admin, whole_sent: HashSet::new(), id: 0, shown: Shown::default() };
     if tx.send(Bytes::from_static(b"retry: 3000\n: connected\n\n")).await.is_err() {
         return;
     }

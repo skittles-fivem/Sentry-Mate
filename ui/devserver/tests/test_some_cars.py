@@ -331,6 +331,38 @@ class SomeCars(ServerCase):
         full = next(e for e in every if e["event"] == "job" and e["data"]["kind"] == "full_rebuild")["data"]["status"]
         self.assertGreater(len(full["cars"]), 1)
 
+    def test_9b_another_cars_live_figures_send_no_frame(self):
+        """A change of another car's alone sends an admin of some cars no new `job` or `connections` frame (one for
+        each would tell them when that car is busy), and a run of none of their cars has no id in the event."""
+        st, hub = self.server.app.store, self.server.app.events
+        acc = st.account_by_name("fleet")
+        s = hub.subscribe({"account": acc, "token": "test-shown"})
+        try:
+            for done in (10, 20, 30):
+                status = {"state": "running", "id": "9137", "scope": "car", "cars": ["c2"], "car": "c2",
+                          "cars_done": 0, "cars_total": 1, "reason": "owner", "phase": "decoding",
+                          "logs": {"done": done, "total": 100, "failed": 0}, "days": {"done": 0, "total": 0},
+                          "bytes": {"done": done, "total": 100, "copied": 0}, "percent": done,
+                          "rate_bytes_per_s": None, "rate_logs_per_s": None, "rate_days_per_s": None, "eta_ms": None,
+                          "speed": None, "started_ms": 1, "finished_ms": None, "last_progress_ms": done,
+                          "stalled": False, "errors": [], "error": None, "by": "dev", "causes": [], "hold": None,
+                          "cancelling": False, "switch": None, "waiting_for": None, "worker_alive": True,
+                          "switch_unfinished": False, "car_progress": None, "history": [],
+                          "version": {"server": "x", "stale_cars": [], "auto": True}}
+                hub.publish("job", {"kind": "full_rebuild", "id": "9137", "status": status}, admins_only=True)
+                hub.publish("connections", {"read_ms": done, "problems": [], "totals": {"ok": 1},
+                                            "connections": [{"kind": "tesla", "id": "tesla:1", "status": "ok",
+                                                             "count": done}]}, admins_only=True)
+            got = []
+            while not s.q.empty():
+                got.append(s.q.get_nowait())
+        finally:
+            hub.unsubscribe(s)
+        self.assertEqual([e for e, _ in got].count("job"), 1, got)
+        self.assertEqual([e for e, _ in got].count("connections"), 1, got)
+        self.assertNotIn("9137", repr(got))
+        self.assertNotIn("tesla:1", repr(got))
+
 
 class SomeCarsAccounts(ServerCase):
     """An admin of some cars is told only of accounts whose cars are a list of cars they all see."""
