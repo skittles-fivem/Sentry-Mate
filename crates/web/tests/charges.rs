@@ -665,7 +665,7 @@ async fn free_supercharging_days_make_dc_charges_cost_nothing() {
             assert_eq!(c["cost"]["source"], "free_supercharging", "{c}");
             assert_eq!(c["cost"]["amount"].as_f64(), Some(0.0), "{c}");
             let id = c["id"].as_str().unwrap();
-            let d = ok(&mut admin, &format!("/api/v1/cars/{car}/charges/{id}")).await;
+            let d = ok(&mut admin, &format!("/api/v1/cars/{a}/charges/{id}")).await;
             assert_eq!(d["cost"], c["cost"], "the detail agrees");
         } else {
             assert_ne!(c["cost"]["source"], "free_supercharging", "{c}");
