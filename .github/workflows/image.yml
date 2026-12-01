@@ -49,7 +49,9 @@ name: Image
 #     newest incremental session of each crate is kept: two made the folder
 #     pass 3 GB, and the build start over). The release profile in
 #     Cargo.toml has no LTO and the default codegen units (full LTO and one
-#     unit took 9 minutes). The image is then made from the Dockerfile with
+#     unit took 9 minutes), and the workspace's own crates at opt-level 1
+#     but for the decoding path (16 % less build, decoding within 10 %:
+#     docs/development.md). The image is then made from the Dockerfile with
 #     that binary in place of its build stages.
 # The tests, clippy and the two images (each on its own kind of
 # machine, no emulation) run at the same time. The images are pushed only by
