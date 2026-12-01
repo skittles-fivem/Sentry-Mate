@@ -222,8 +222,12 @@ pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {
             "setSpeed" => number(label, dist(val(&n.set_speed_kph)), 0, speed_unit),
             "speedLimit" => number(label, dist(val(&n.speed_limit_kph)), 0, speed_unit),
             "batteryVoltage" => number(label, val(&n.pack_v), 0, "V"),
-            // as Sentry Six Manager shows it: positive out of the pack (the Now's pack_a is positive into it)
-            "batteryCurrent" => number(label, val(&n.pack_a).map(|a| -a + 0.0), 0, "A"),
+            // as Sentry Six Manager shows it: positive out of the pack (the Now's pack_a is positive into it), a tenth of an
+            // amp below 100 A (digits_for, lean/src/can/now.rs:192-200)
+            "batteryCurrent" => {
+                let amps = val(&n.pack_a).map(|a| -a + 0.0);
+                number(label, amps, kw_dp(amps), "A")
+            }
             "rearMotorPower" => number(label, val(&n.rear_motor_kw), kw_dp(val(&n.rear_motor_kw)), "kW"),
             "frontMotorPower" => number(label, val(&n.front_motor_kw), kw_dp(val(&n.front_motor_kw)), "kW"),
             "chargeStatus" => word(label, ch.status.as_ref().map(|s| capital(s.value))),
@@ -252,7 +256,7 @@ pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {
                 number(label, tyre(n.tyres_slots_mapped, val(&n.tyres_kpa[i])).map(pres), pres_dp, pres_unit)
             }
             "lv12" => number(label, val(&n.lv_v), 1, "V"),
-            "lv12Current" => number(label, val(&n.lv_dcdc_a), 1, "A"),
+            "lv12Current" => number(label, val(&n.lv_dcdc_a), kw_dp(val(&n.lv_dcdc_a)), "A"),
             "lv12Power" => number(label, lv12_power(val(&n.lv_dcdc_v).or(val(&n.lv_v)), val(&n.lv_dcdc_a)), 0, "W"),
             "lv12State" => word(label, val(&n.lv_battery_a).map(|a| lv12_state(a).to_string())),
             "odometer" => number(label, dist(val(&n.odometer_km)), 0, dist_unit),

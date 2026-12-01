@@ -314,7 +314,7 @@ def stats_of(n, c, now):
             "speedLimit": lambda: _number(label, dist(val(n.get("speed_limit_kph"))), 0, su),
             "batteryVoltage": lambda: _number(label, val(n.get("pack_v")), 0, "V"),
             # positive out of the pack, as Sentry Six Manager shows it (the Now's pack_a is positive into it)
-            "batteryCurrent": lambda: _number(label, None if pack_a is None else -pack_a + 0.0, 0, "A"),
+            "batteryCurrent": lambda: _number(label, None if pack_a is None else -pack_a + 0.0, kw_dp(None if pack_a is None else -pack_a), "A"),
             "rearMotorPower": lambda: _number(label, val(n.get("rear_motor_kw")), kw_dp(val(n.get("rear_motor_kw"))), "kW"),
             "frontMotorPower": lambda: _number(label, val(n.get("front_motor_kw")), kw_dp(val(n.get("front_motor_kw"))), "kW"),
             "chargeStatus": lambda: _word(label, _capital(val(ch.get("status"))) if val(ch.get("status")) else None),
@@ -338,7 +338,7 @@ def stats_of(n, c, now):
             "tyreRL": lambda: _number(label, None if val(tyres[2]) is None else pres(val(tyres[2])), pres_dp, pres_unit),
             "tyreRR": lambda: _number(label, None if val(tyres[3]) is None else pres(val(tyres[3])), pres_dp, pres_unit),
             "lv12": lambda: _number(label, val(n.get("lv_v")), 1, "V"),
-            "lv12Current": lambda: _number(label, lv_a, 1, "A"),
+            "lv12Current": lambda: _number(label, lv_a, kw_dp(lv_a), "A"),
             "lv12Power": lambda: _number(label, lv_w, 0, "W"),
             "lv12State": lambda: _word(label, lv_state),
             "odometer": lambda: _number(label, dist(val(n.get("odometer_km"))), 0, "km" if km else "mi"),

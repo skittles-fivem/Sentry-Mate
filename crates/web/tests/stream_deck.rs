@@ -275,7 +275,7 @@ async fn the_values_as_json_and_text_in_the_units_asked_for() {
             "105 km/h",
             "105 km/h",
             "398 V",
-            "12 A",
+            "12.0 A",
             "42.5 kW",
             "-7.5 kW",
             "32 °C",
