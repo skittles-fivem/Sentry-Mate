@@ -21,6 +21,9 @@ export const EXPLAIN = [
   'It never changes the stored logs, their signatures, the API data or imports, nor what you entered: charge costs, places and prices, typed versions, car settings, overlap choices, sold status and source order stay. Pages keep showing the old history until the new one is ready; if it fails, the old one stays.',
 ];
 
+/** The same in one line, for a page short of room (the two paragraphs behind an "i" beside it). */
+export const EXPLAIN_BRIEF = 'Makes the whole history again from the stored logs and API data; those, and what you entered, stay as they are.';
+
 /** The password prompt's words. */
 export const CONFIRM_TITLE = 'Full rebuild';
 export const confirmText = (carName) => (carName
