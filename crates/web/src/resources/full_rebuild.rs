@@ -897,7 +897,8 @@ mod tests {
             (o["state"].clone(), o["by"].clone(), o["percent"].clone()),
             (json!("idle"), Value::Null, Value::Null)
         );
-        assert_eq!(o["history"], json!([{ "cars": ["c1"] }]));
+        // the past run with car 2 keeps only their car, and says nothing of when it ran, how long or how much
+        assert_eq!(o["history"], json!([{ "cars": ["c1"], "logs": null, "started_ms": null, "took_ms": null }]));
         assert_eq!(s["car"], Value::Null);
         assert_eq!((s["cars_done"].clone(), s["cars_total"].clone()), (Value::Null, Value::Null));
         assert_eq!(s["errors"], json!([{ "car": "c1", "message": "y" }]));
