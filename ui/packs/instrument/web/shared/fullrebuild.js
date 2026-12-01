@@ -117,10 +117,11 @@ export const retryWaits = (s, nowMs = Date.now()) => running(s) && Number.isFini
 /**
  * No progress for two minutes while running (the server says so too; this follows the page's clock between reads).
  * Not when the cause is known: a worker gone, a switch waiting to be tried again, or one waiting for the car (the
- * State line says those).
+ * State line says those); nor while its car waits for its turn (`queued`: another car's turn runs, which for an admin
+ * of some cars may be a car they do not see; the server says it is not stalled either).
  */
 export function stalledAt(s, nowMs = Date.now()) {
-  if (workerGone(s) || retryWaits(s, nowMs) || s?.waiting_for || s?.switch?.step === 'waiting_for_lock') return false;
+  if (s?.phase === 'queued' || workerGone(s) || retryWaits(s, nowMs) || s?.waiting_for || s?.switch?.step === 'waiting_for_lock') return false;
   return running(s) && Number.isFinite(s.last_progress_ms) && nowMs - s.last_progress_ms > 120000;
 }
 

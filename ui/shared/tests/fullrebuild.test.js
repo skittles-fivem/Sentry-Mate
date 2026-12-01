@@ -154,3 +154,14 @@ test('a pause pressed during a switch says the switch is finished first, with it
   assert.match(ls[1].text, /switching the car’s records$/);
   assert.equal(F.lines({ ...s, worker_alive: false }, NOW)[0].text.startsWith('Stopped'), true);
 });
+
+test('a car waiting for its turn is not stalled, however long the other car\'s turn takes', () => {
+  // (an admin of some cars: their car queued while a car they do not see runs; its last progress is the run's start)
+  const queued = {
+    ...running, phase: 'queued', cars: ['c2'], cars_done: 0, cars_total: 1, worker_alive: true,
+    last_progress_ms: NOW - 30 * 60000, rate_bytes_per_s: null, eta_ms: null, stalled: false,
+  };
+  assert.equal(F.stalledAt(queued, NOW), false);
+  assert.equal(F.tone(queued, NOW), 'wait');
+  assert.doesNotMatch(F.lines(queued, NOW)[0].text, /no progress/);
+});
