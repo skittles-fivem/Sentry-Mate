@@ -1,7 +1,6 @@
 // The Overview's "Doors and modes" card and its neighbours in Chromium on the dev API server: every field shows a real
-// value or is left out, never a bare dash. A value the car does not send now (only its vehicle bus awake) is its last
-// known with its age; one the car has never sent is left out; "Sentry event (guess)" shows only while Sentry is on;
-// a Model Y's trunk is its liftgate (one row, "Liftgate"), a Model 3's is "Trunk".
+// value or is left out, never a bare dash. A value the car does not send now (asleep) is its last known with its age;
+// one the car has never sent is left out; "Sentry event (guess)" shows only while Sentry is on; a Model Y's trunk is its liftgate (one row, "Liftgate"), a Model 3's is "Trunk".
 // Run: node --test ui/tools/overview_flags.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -82,18 +81,33 @@ test('awake: a Model Y has one Liftgate row, a Model 3 one Trunk row, and no car
   } finally { await server.stop(); await browser.close(); }
 });
 
-test('asleep but for the vehicle bus, Sentry on: last known values with their age, the guess says None', { skip, timeout: 180000 }, async () => {
+test('parked with Sentry on, only the vehicle bus awake: the vehicle-bus values are current, the guess says None', { skip, timeout: 180000 }, async () => {
   const browser = await playwright.chromium.launch();
   const server = await devServer(['--now-scene', 'parked-sentry']);
   try {
     const r = await overview(browser, server.origin, 'c1');
     assert.equal(r.flags.Sentry, 'On');
     assert.equal(r.flags['Sentry event (guess)'], 'None');
-    assert.match(r.flags['Parking brake'], /^On · 2 h( \d+ min)? ago$/, 'the chassis bus sleeps: its last value and age');
+    // the parking brake, display and accessory power are vehicle-bus messages: current, so no age
+    assert.equal(r.flags['Parking brake'], 'On');
     assert.equal(r.flags['Centre display'], 'Off');
     assert.equal(r.flags['Accessory power'], 'Off');
     assert.equal(r.flags.Liftgate, 'Closed');
     assert.equal(r.flags.Cable, 'Plugged in');
+    assert.deepEqual(r.dashes, []);
+  } finally { await server.stop(); await browser.close(); }
+});
+
+test('asleep: the flags are the last ones sent, each with its age, and no Sentry guess while Sentry is off', { skip, timeout: 180000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer(['--now-scene', 'asleep']);
+  try {
+    const r = await overview(browser, server.origin, 'c1');
+    const age = /^(On|Off|Closed|No) · 2 h( \d+ min)? ago$/;
+    for (const k of ['Parking brake', 'Centre display', 'Accessory power', 'Sentry', 'Liftgate', 'Front left door']) assert.match(r.flags[k] || '', age, `${k}: ${JSON.stringify(r.flags)}`);
+    assert.match(r.flags['Parking brake'], /^On ·/);
+    assert.match(r.flags.Sentry, /^Off ·/);
+    assert.ok(!('Sentry event (guess)' in r.flags), JSON.stringify(r.flags));
     assert.deepEqual(r.dashes, []);
   } finally { await server.stop(); await browser.close(); }
 });

@@ -636,7 +636,7 @@ export async function mount(ctx) {
       h('p', { class: 'note' }, 'Read from the car’s own messages. Sentry Mate only listens, so it never keeps the car awake.'));
 
     // status flags: each door and lid by name; a pair keeps its label and value together and wraps whole. Each value
-    // is the car's newest: one the car sends no more now (asleep, or only its vehicle bus awake) is its last known
+    // is the car's newest: one the car sends no more now (asleep) is its last known
     // with its age; one never sent by this car is left out (never a bare dash)
     const flagPair = ([k, v]) => (v == null ? null : h('div', { class: 'flag' }, h('dt', null, k), h('dd', null, v)));
     // a value with its input (hover) and, once older than the newest reading, its age ("Off · 2 h ago"); null when
