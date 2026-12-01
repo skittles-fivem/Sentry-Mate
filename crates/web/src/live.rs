@@ -170,7 +170,7 @@ impl Watcher {
         if self.clock() >= self.due.storage {
             let t0 = self.clock();
             if let Ok(v) = crate::resources::system::storage_now(&e, app.now()) {
-                out.push((Topic::Storage, ("storage", None, true, false, v)));
+                out.push((Topic::Storage, ("storage", None, true, true, v)));
             }
             self.due.storage = next(t0, self.clock(), STORAGE_GAP_MS);
         }

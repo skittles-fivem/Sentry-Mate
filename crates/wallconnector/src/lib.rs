@@ -24,7 +24,7 @@ pub mod store;
 pub use api::{Lifetime, Read, Version, Vitals, Wifi};
 pub use http::{Http, HttpError, Timeouts};
 pub use poller::{ErrorInfo, Pace, ReadError, Reading, State, Status, now_ms};
-pub use session::{EnergySource, Session};
+pub use session::{EnergySource, Said, Session};
 pub use store::{Connector, Identity, Store, StoreError};
 
 use model::{CarId, PlaceId};
@@ -341,15 +341,24 @@ impl Service {
     /// Says which car session `session` of connector `id` charged (`None`: worked out from the charges again).
     /// The car said before.
     pub fn assign(&self, id: &str, session: u64, car: Option<CarId>) -> Result<Option<CarId>, ServiceError> {
+        Ok(self.say(id, session, car.map_or(Said::NotSaid, Said::Car))?.0)
+    }
+
+    /// Says what a session charged ([`Store::say`]): a car, none of the cars here, or nothing. The car and whether an
+    /// admin had said it, before.
+    pub fn say(&self, id: &str, session: u64, said: Said) -> Result<(Option<CarId>, bool), ServiceError> {
         self.inner.store.get(id)?;
-        let before = self.inner.store.assign(id, session, car)?;
+        let before = self.inner.store.say(id, session, said)?;
         // the open session in the status takes it too
         let shared = lock(&self.inner.tasks).get(id).map(|t| t.shared.clone());
         if let Some(sh) = shared
             && let Some(s) = lock(&sh.status).session.as_mut().filter(|s| s.id == session)
         {
-            s.car = car;
-            s.assigned = car.is_some();
+            (s.car, s.assigned) = match said {
+                Said::Car(car) => (Some(car), true),
+                Said::NoneOfOurs => (None, true),
+                Said::NotSaid => (None, false),
+            };
         }
         Ok(before)
     }

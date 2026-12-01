@@ -267,6 +267,13 @@ impl Store {
     /// Says which car session `session` of connector `id` charged (`None`: not said; worked out again). The car
     /// before.
     pub fn assign(&self, id: &str, session: u64, car: Option<CarId>) -> Result<Option<CarId>, StoreError> {
+        let said = car.map_or(crate::Said::NotSaid, crate::Said::Car);
+        self.say(id, session, said).map(|(car, _)| car)
+    }
+
+    /// Says what session `session` of connector `id` charged: a car, none of the cars here (a guest's), or nothing
+    /// said (worked out again). The car and whether an admin had said it, before.
+    pub fn say(&self, id: &str, session: u64, said: crate::Said) -> Result<(Option<CarId>, bool), StoreError> {
         if !id_ok(id) {
             return Err(StoreError::NotFound);
         }
@@ -280,9 +287,12 @@ impl Store {
         let mut f: SessionsFile = self.read(&p, &l)?;
         let x = f.sessions.iter_mut().find(|x| x.id == session).ok_or(StoreError::NotFound)?;
         // (the car said or kept before: taking a kept car back is a change too)
-        let before = x.car;
-        x.car = car;
-        x.assigned = car.is_some();
+        let before = (x.car, x.assigned);
+        (x.car, x.assigned) = match said {
+            crate::Said::Car(car) => (Some(car), true),
+            crate::Said::NoneOfOurs => (None, true),
+            crate::Said::NotSaid => (None, false),
+        };
         self.write(&p, &l, &f)?;
         lock(&self.inner.summaries).insert(id.to_string(), Arc::new(f.sessions.iter().map(Session::summary).collect()));
         Ok(before)

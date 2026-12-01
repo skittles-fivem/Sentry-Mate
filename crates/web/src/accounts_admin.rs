@@ -20,7 +20,7 @@
 //! `422`.
 
 use crate::auth::{parse_role, role_str};
-use crate::ctx::{Admin, JsonBody, cars_json, split_details};
+use crate::ctx::{Admin, JsonBody, Viewer, cars_json, split_details};
 use crate::error::{ApiError, ApiResult, Fields};
 use crate::events::Event;
 use crate::{AppState, Params, ids};
@@ -133,11 +133,41 @@ fn load(app: &AppState, id: AccountId) -> ApiResult<(AccountView, CarAccess)> {
     Ok((a, cars))
 }
 
+/// Whether `v` may know of an account that sees `cars`: an admin who sees every car each one, an admin of some cars
+/// one that sees only cars they see (another account's list would name cars they do not see, and one that sees
+/// every car is not theirs to know of or change). Any other answers as one that does not exist.
+fn account_seen(v: &Viewer, cars: &CarAccess) -> bool {
+    v.sees_every_car() || matches!(cars, CarAccess::Only(set) if set.iter().all(|c| v.sees(*c)))
+}
+
+/// Account `id` for `v` ([`account_seen`]): `404 no_such_account` as for one that does not exist.
+fn seen_account(app: &AppState, v: &Viewer, id: AccountId) -> ApiResult<()> {
+    let cars = app.accounts.car_access(id).map_err(|_| ApiError::not_found("no_such_account"))?;
+    if app.accounts.account(id).is_some() && account_seen(v, &cars) {
+        Ok(())
+    } else {
+        Err(ApiError::not_found("no_such_account"))
+    }
+}
+
+/// The cars an admin of some cars gives an account: a list of cars they see, never every car (an account they make
+/// or change would see cars they do not).
+fn cars_given(v: &Viewer, cars: &Option<Option<Vec<CarId>>>, creating: bool, f: &mut Fields) {
+    if v.sees_every_car() {
+        return;
+    }
+    match cars {
+        Some(Some(list)) if list.iter().all(|c| v.sees(*c)) => {}
+        None if !creating => {}
+        _ => f.add("cars", "Pick cars you see: an admin of some cars gives an account only those."),
+    }
+}
+
 fn account_id(text: &str) -> ApiResult<AccountId> {
     ids::parse_account(text).ok_or_else(|| ApiError::not_found("no_such_account"))
 }
 
-async fn list(State(app): State<AppState>, Admin(_): Admin, q: Params) -> ApiResult<Response> {
+async fn list(State(app): State<AppState>, Admin(v): Admin, q: Params) -> ApiResult<Response> {
     let paging = q.paging()?;
     let after: Option<String> = app.cursor(&q)?;
     // a CSV answer is every account, not one page
@@ -154,16 +184,21 @@ async fn list(State(app): State<AppState>, Admin(_): Admin, q: Params) -> ApiRes
         let mut items = Vec::with_capacity(page.len());
         for a in &page {
             let cars = app.accounts.car_access(a.id)?;
-            items.push(account_json(app, a, &cars));
+            if account_seen(&v, &cars) {
+                items.push(account_json(app, a, &cars));
+            }
         }
-        crate::csv::answer(&q2, "accounts", json!({ "items": items, "next": next, "total": app.accounts.count() }))
+        // (an admin of some cars is told of the accounts of their cars alone, not how many others there are)
+        let total = if v.sees_every_car() { json!(app.accounts.count()) } else { Value::Null };
+        crate::csv::answer(&q2, "accounts", json!({ "items": items, "next": next, "total": total }))
     })
     .await
 }
 
-async fn one(State(app): State<AppState>, Admin(_): Admin, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+async fn one(State(app): State<AppState>, Admin(v): Admin, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let id = account_id(&id)?;
     app.blocking(move |app| {
+        seen_account(app, &v, id)?;
         let (a, cars) = load(app, id)?;
         Ok(Json(account_json(app, &a, &cars)))
     })
@@ -209,7 +244,9 @@ async fn create(
         f.add("role", "Must be admin or watch.");
         accounts::Role::WatchOnly
     });
-    let cars = body_cars(&app, &body, &mut f)?.unwrap_or(None);
+    let given = body_cars(&app, &body, &mut f)?;
+    cars_given(&v, &given, true, &mut f);
+    let cars = given.unwrap_or(None);
     no_per_account_two_step(&body, &mut f)?;
     f.invalid()?;
     v.mark_audited();
@@ -245,7 +282,12 @@ async fn patch(
             accounts::Role::WatchOnly
         })
     });
+    {
+        let v2 = v.clone();
+        app.blocking(move |app| seen_account(app, &v2, id)).await?;
+    }
     let cars = body_cars(&app, &body, &mut f)?;
+    cars_given(&v, &cars, false, &mut f);
     let password = body.str("password")?.filter(|p| !p.is_empty()).map(|p| Zeroizing::new(p.to_string()));
     if let Some(p) = &password
         && let Err(accounts::Error::WeakPassword(why)) = accounts::check_password("", p)
@@ -344,6 +386,10 @@ async fn remove(
 ) -> ApiResult<Json<Value>> {
     let id = account_id(&id)?;
     body.only(&["confirm_password", "code", "version"])?;
+    {
+        let v2 = v.clone();
+        app.blocking(move |app| seen_account(app, &v2, id)).await?;
+    }
     let confirm = confirm_password(Some(&body), &headers)?;
     let code = confirm_code(Some(&body), &headers)?;
     v.mark_audited();
@@ -366,6 +412,10 @@ async fn two_step_off(
 ) -> ApiResult<Json<Value>> {
     let id = account_id(&id)?;
     body.only(&["confirm_password", "code"])?;
+    {
+        let v2 = v.clone();
+        app.blocking(move |app| seen_account(app, &v2, id)).await?;
+    }
     let confirm = confirm_password(Some(&body), &headers)?;
     let code = confirm_code(Some(&body), &headers)?;
     v.mark_audited();

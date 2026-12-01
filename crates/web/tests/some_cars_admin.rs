@@ -1,0 +1,107 @@
+#![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+//! An admin of some cars, outside the integrations: the accounts they are told of and may make or change (never an
+//! account that sees a car they do not, nor every car: no way to see more than they do), and the server's storage
+//! (every car's: for an admin who sees every car only). Made-up names and cars only.
+
+use serde_json::{Value, json};
+use web::testkit::{ADMIN_PASSWORD, TestServer, WATCH, WATCH_PASSWORD};
+
+const PW: &str = "a long enough password here";
+
+#[tokio::test]
+async fn an_admin_of_some_cars_knows_and_changes_only_the_accounts_of_their_cars() {
+    let s = TestServer::start(&[1, 2]).await;
+    let mut admin = s.admin().await;
+    // a watch account of the hidden car, one of their car; the limited admin sees car 1
+    let _ = s.watch(&mut admin, &[2]).await;
+    let r = admin
+        .post(
+            "/api/v1/accounts",
+            json!({ "name": "mine-watch", "password": WATCH_PASSWORD, "role": "watch", "cars": ["c1"],
+                    "confirm_password": ADMIN_PASSWORD }),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let mine_watch = r.json()["id"].as_str().unwrap().to_string();
+    let mut some = s.admin_of(&mut admin, &[1]).await;
+    let all = admin.get("/api/v1/accounts").await.json();
+    let id_of = |name: &str| {
+        all["items"].as_array().unwrap().iter().find(|a| a["name"] == name).unwrap()["id"].as_str().unwrap().to_string()
+    };
+    let (owner, hidden, fleet) = (id_of(web::testkit::ADMIN), id_of(WATCH), id_of("fleet"));
+    assert_eq!(all["total"], 4);
+
+    // the list: the accounts of their cars alone (theirs too), no total of the others
+    let r = some.get("/api/v1/accounts").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let names: Vec<String> =
+        r.json()["items"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().to_string()).collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(names.contains(&"fleet".to_string()) && names.contains(&"mine-watch".to_string()), "{names:?}");
+    assert!(!r.text().contains("\"c2\""), "{}", r.text());
+    assert_eq!(r.json()["total"], Value::Null);
+    // another account: as one that does not exist, for every route
+    let missing = some.get("/api/v1/accounts/a99").await;
+    assert_eq!((missing.status, missing.code().as_deref()), (404, Some("no_such_account")));
+    for id in [&owner, &hidden] {
+        let p = format!("/api/v1/accounts/{id}");
+        assert_eq!(some.get(&p).await.json(), missing.json(), "{p}");
+        let r = some.patch(&p, json!({ "version": 1, "name": "x", "confirm_password": PW })).await;
+        assert_eq!((r.status, r.code().as_deref()), (404, Some("no_such_account")), "{p}");
+        let r = some.delete(&p, json!({ "confirm_password": PW })).await;
+        assert_eq!((r.status, r.code().as_deref()), (404, Some("no_such_account")), "{p}");
+        let r = some.delete(&format!("{p}/two-step"), json!({ "confirm_password": PW })).await;
+        assert_eq!((r.status, r.code().as_deref()), (404, Some("no_such_account")), "{p}");
+    }
+    assert_eq!(some.get(&format!("/api/v1/accounts/{mine_watch}")).await.status, 200);
+
+    // no account that would see more than they do: not every car, not another car, not by a change of theirs
+    for cars in [json!("all"), json!(["c1", "c2"]), json!(["c2"])] {
+        let r = some
+            .post(
+                "/api/v1/accounts",
+                json!({ "name": "more", "password": PW, "role": "admin", "cars": cars, "confirm_password": PW }),
+            )
+            .await;
+        assert_eq!((r.status, r.code().as_deref()), (422, Some("invalid")), "{cars}: {}", r.text());
+    }
+    let r = some
+        .post("/api/v1/accounts", json!({ "name": "more", "password": PW, "role": "admin", "confirm_password": PW }))
+        .await;
+    assert_eq!((r.status, r.code().as_deref()), (422, Some("invalid")), "no list: every car");
+    let me = some.get(&format!("/api/v1/accounts/{fleet}")).await.json();
+    for cars in [json!("all"), json!(["c1", "c2"])] {
+        for id in [&fleet, &mine_watch] {
+            let v = some.get(&format!("/api/v1/accounts/{id}")).await.json()["version"].clone();
+            let r = some
+                .patch(&format!("/api/v1/accounts/{id}"), json!({ "version": v, "cars": cars, "confirm_password": PW }))
+                .await;
+            assert_eq!((r.status, r.code().as_deref()), (422, Some("invalid")), "{id} {cars}: {}", r.text());
+        }
+    }
+    assert_eq!(some.get(&format!("/api/v1/accounts/{fleet}")).await.json()["cars"], me["cars"]);
+    // within their cars: as before
+    let r = some
+        .post(
+            "/api/v1/accounts",
+            json!({ "name": "helper", "password": PW, "role": "watch", "cars": ["c1"], "confirm_password": PW }),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+}
+
+#[tokio::test]
+async fn the_servers_storage_is_for_an_admin_who_sees_every_car() {
+    let s = TestServer::start(&[1, 2]).await;
+    let mut admin = s.admin().await;
+    let mut some = s.admin_of(&mut admin, &[1]).await;
+    for p in ["/api/v1/system/storage", "/api/v1/system/storage/detail"] {
+        let r = some.get(p).await;
+        assert_eq!((r.status, r.code().as_deref()), (403, Some("not_allowed")), "{p}: {}", r.text());
+    }
+    let r = some.post("/api/v1/system/storage/compact", json!({})).await;
+    assert_eq!((r.status, r.code().as_deref()), (403, Some("not_allowed")), "{}", r.text());
+    // (the admin of every car is let through: this server has no engine to read it from)
+    let r = admin.get("/api/v1/system/storage/detail").await;
+    assert_ne!(r.status, 403, "{}", r.text());
+}
