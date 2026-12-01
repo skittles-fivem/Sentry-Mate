@@ -3,7 +3,7 @@
 //! only): what the engine does with them on its own paths, with no logs to decode (the cars asked for are none, so a
 //! worker that starts ends at once).
 
-use engine::full::{FullRecord, FullStatus, Reason, derived_version};
+use engine::full::{FullRecord, FullStatus, Hold, HoldKind, Reason, derived_version};
 use engine::versions::Cause;
 use engine::{Engine, Options};
 use std::sync::Arc;
@@ -81,6 +81,48 @@ fn asks_kept_while_a_run_was_cancelled_start_after_a_stop_between_its_end_and_th
         k.put(&ended_with_queue());
         let r = e.full_rebuild_of(vec![903], false, Reason::Owner, Some("c".into())).unwrap();
         assert_eq!((r.id, r.cars.clone()), (5, vec![902, 903]), "{r:#?}");
+        e.idle().await;
+    });
+}
+
+/// An update to a new decoding cuts a run off: started again, the run takes its own cars out of date in again (a car
+/// it switched already made again), and no other car; the others are planned as with no run under way, each joining
+/// it held for the new version's grace (as a run of it alone would wait), seen so by an admin of that car alone.
+#[test]
+fn an_update_during_a_run_plans_the_other_cars_with_their_grace() {
+    let k = kit();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    rt.block_on(async {
+        let e = Engine::new(k.db.clone(), k.store.clone(), Options::default());
+        e.start().unwrap();
+        // a run of 901 (switched) and 902 (under way) by the server before, paused by an admin: no worker on it
+        let mut r = FullRecord::begin(
+            4,
+            vec![(901, owner("a")), (902, owner("a"))],
+            false,
+            Reason::Owner,
+            Some("a".into()),
+            None,
+            "decode-0.rules-0.dbc-00000000".into(),
+            1_000,
+        );
+        r.next_car_at(2_000);
+        r.hold = Some(Hold { kind: HoldKind::Paused, until_ms: None });
+        k.put(&r);
+        for c in [901, 903] {
+            e.set_car_version(c, "decode-0.rules-0.dbc-00000000").unwrap();
+        }
+        e.full_resume_for_tests();
+        let r = e.full_rebuild_status().unwrap().unwrap();
+        assert_eq!(r.cars, vec![901, 902, 901], "{r:#?}");
+        let r = e.full_rebuild_auto_plan(600_000).unwrap().expect("planned");
+        assert_eq!(r.cars, vec![901, 902, 901, 903], "{r:#?}");
+        let part = r.parts.last().unwrap();
+        assert_eq!(part.hold.map(|h| h.kind), Some(HoldKind::Grace), "{part:#?}");
+        // to an admin of 903 alone: their run, waiting its grace (and the paused run of other cars is not theirs)
+        let theirs = e.full_rebuild_seen(&|c| c == 903).unwrap().expect("their run");
+        let now = theirs.started_ms + 1;
+        assert_eq!(theirs.hold_now(now).map(|h| h.kind), Some(HoldKind::Grace), "{theirs:#?}");
         e.idle().await;
     });
 }

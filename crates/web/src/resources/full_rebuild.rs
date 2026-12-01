@@ -174,8 +174,8 @@ pub fn record_json(r: Option<&FullRecord>, now_ms: u64, around: Around) -> Value
     // (one asked to stop is stopping, whatever held it: it says that and nothing else about waiting)
     let cancelling = r.running() && r.cancel;
     let hold = r
-        .hold
-        .filter(|_| r.held(now_ms) && !cancelling)
+        .hold_now(now_ms)
+        .filter(|_| !cancelling)
         .map(|h| json!({ "kind": hold_word(h.kind), "until_ms": h.until_ms }));
     let running = r.running();
     let rates = if running { r.rates(now_ms) } else { engine::full::Rates::default() };
@@ -285,7 +285,9 @@ pub fn status_seen(
 ) -> engine::Result<(Value, Option<FullRecord>)> {
     let r = e.full_rebuild_seen(sees)?;
     let history = e.rebuild_history_seen(sees)?;
-    let alive = if r.as_ref().is_some_and(FullRecord::running) { e.full_worker_alive()? } else { None };
+    // (one that waits has no worker owed, as for a run of their cars alone: unless their car is switched)
+    let owed = |r: &FullRecord| r.running() && (!r.held(now_ms) || r.phase == Phase::Switching);
+    let alive = if r.as_ref().is_some_and(owed) { e.full_worker_alive()? } else { None };
     Ok((seen_json(r.as_ref(), &history, now_ms, version_json(e, sees), alive), r))
 }
 
@@ -572,7 +574,7 @@ pub fn notices(app: &AppState) -> Vec<Notice> {
     match &r {
         Some(r) if r.held(now) => {
             let why = why_words(r);
-            let when = match r.hold.map(|h| (h.kind, h.until_ms)) {
+            let when = match r.hold_now(now).map(|h| (h.kind, h.until_ms)) {
                 Some((HoldKind::Paused, _)) => "It is paused until you start it".to_string(),
                 Some((HoldKind::Tonight, _)) => "It waits for tonight".to_string(),
                 Some((_, Some(u))) => format!("It starts in about {} min", u.saturating_sub(now).div_ceil(60_000)),
@@ -969,7 +971,7 @@ mod tests {
                     let by = Some("root".to_string());
                     match &mut self.r {
                         Some(r) if r.running() && r.cancel => r.queue(asks, *all, Reason::Owner, by, None, t),
-                        Some(r) if r.running() => r.take_in(asks, *all, Reason::Owner, by, t),
+                        Some(r) if r.running() => r.take_in(asks, *all, Reason::Owner, by, None, t),
                         _ => {
                             self.ids += 1;
                             let r = FullRecord::begin(self.ids, asks, *all, Reason::Owner, by, None, "v".into(), t);
