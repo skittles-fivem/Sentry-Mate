@@ -830,8 +830,8 @@ fn a_half_switched_car_is_left_to_its_switch_and_its_records_are_carried_across_
 }
 
 /// The owner's case: a long build of the car's stored API data begun before its full rebuild came to it (many
-/// spans noted, each taking a while with the car held). Once the run comes to the car's days, the build stops at its
-/// next span and the switch gets the car: the run ends well before the build would have.
+/// spans noted, each taking a while with the car held). Once the run comes to the car, the build stops at its next
+/// span and the run gets the car: it ends well before the build would have.
 #[test]
 fn a_long_build_of_api_data_lets_the_switch_through_between_its_spans() {
     let rt = rt();
@@ -847,14 +847,7 @@ fn a_long_build_of_api_data_lets_the_switch_through_between_its_spans() {
             (0..SPANS).map(|i| (T0_MS + (i + 1) * 3 * 3_600_000, T0_MS + (i + 1) * 3 * 3_600_000 + 60_000)).collect();
         k.db.kv().put("engine", &format!("car/{car}/api_dirty"), &serde_json::to_vec(&spans).unwrap()).unwrap();
         e.noted_spans_pause_for_tests(700);
-        e.full_rebuild_hold_at(Some(Phase::Decoding));
-        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
-        for _ in 0..60_000 {
-            if e.full_rebuild_status().unwrap().unwrap().phase == Phase::Decoding {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        // the build begun first (as at a start, before the run), then the run asked for
         let before = e.noted_spans_for_tests();
         e.api_build_for_tests(car);
         for _ in 0..60_000 {
@@ -864,7 +857,7 @@ fn a_long_build_of_api_data_lets_the_switch_through_between_its_spans() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert!(e.noted_spans_for_tests() > before, "the build never began");
-        e.full_rebuild_hold_at(None);
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
         // (counted as the run ends: what follows the switch builds the rest of the note into the new history)
         let mut built = u64::MAX;
         for _ in 0..60_000 {
