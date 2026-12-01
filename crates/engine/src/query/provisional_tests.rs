@@ -322,6 +322,11 @@ fn a_drive_seen_again_soon_after_the_history_s_row_ends_is_that_row_not_a_second
         rows.iter().map(|d| (d.id.clone(), d.flags.provisional)).collect::<Vec<_>>(),
         [(row.id.to_string(), false)]
     );
+    // the list shows that row going on, as the Now does: to now, not ended at the row's end
+    assert!(rows[0].flags.in_progress, "{:?}", rows[0].flags);
+    assert_eq!(rows[0].end_ms, None);
+    assert_eq!(rows[0].end.label.as_deref(), Some("Driving now"));
+    assert!(rows[0].duration_ms >= now - began, "{}", rows[0].duration_ms);
     let n = super::now::now_view(&k.e, k.car).unwrap();
     let d = n.drive.unwrap();
     assert_eq!((d.drive_id.as_str(), d.provisional, d.start_ms), (row.id.to_string().as_str(), false, began));
@@ -347,5 +352,8 @@ fn a_charge_seen_again_soon_after_the_history_s_row_ends_is_that_row_not_a_secon
         rows.iter().map(|c| (c.id.clone(), c.flags.provisional)).collect::<Vec<_>>(),
         [(row.id.to_string(), false)]
     );
+    // the list shows that row going on, as the Now does
+    assert!(rows[0].flags.in_progress, "{:?}", rows[0].flags);
+    assert_eq!(rows[0].end_ms, None);
     assert_eq!(super::now::now_view(&k.e, k.car).unwrap().since_ms, Some(began));
 }

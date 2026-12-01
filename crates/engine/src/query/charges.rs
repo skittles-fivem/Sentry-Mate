@@ -120,7 +120,8 @@ pub(crate) struct Ctx {
 }
 
 /// The charge still going: the newest CAN charge, when the car's newest snapshot says it is charging, that charge
-/// ends within 5 minutes of it, and the snapshot is fresh (the data has not stopped: no upload for longer than
+/// is the one going on ([`super::now::row_under_way`]: it ends within 5 minutes of the snapshot, or the newest values
+/// show it going on from within 5 minutes after its end), and the snapshot is fresh (the data has not stopped: no upload for longer than
 /// [`super::now::STALE_MS`] means the charge stopped where its data did, as `/cars` and `/gaps` say), and the
 /// engine has not settled it (the car's data goes on past it).
 pub(crate) fn ctx(e: &Engine, c: &Car) -> QResult<Ctx> {
@@ -137,7 +138,10 @@ pub(crate) fn ctx(e: &Engine, c: &Car) -> QResult<Ctx> {
             .items
             .into_iter()
             .next()
-            .filter(|ch| ch.end_ms + 300_000 >= n.at_ms)
+            .filter(|ch| {
+                let activity = e.inner.live.activity(c.id, n.at_ms);
+                super::now::row_under_way(ch.end_ms, n.at_ms, activity.as_ref(), crate::live::Doing::Charging)
+            })
             .map(|ch| costs::ended(e, c.id, &ch).map(|done| (!done).then_some(ch.id)))
             .transpose()?
             .flatten(),

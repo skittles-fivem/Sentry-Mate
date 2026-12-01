@@ -586,15 +586,12 @@ pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<Stat
     // (two minutes for a drive, five for a charge) before it began is the same one, its start the row's (after a
     // restart the newest values may show it from a later second than the row's end, while the car's work is behind)
     let activity = e.inner.live.activity(car, at);
-    let joins = |end_ms: u64, gap: u64, doing: crate::live::Doing| {
-        activity.as_ref().is_some_and(|a| a.doing == doing && a.start_ms <= end_ms.saturating_add(gap))
-    };
     let drive = if n.is_some_and(|n| n.driving) {
         db.list::<Drive>(car, &db::Query { source: Some(Source::Live), ..db::Query::default().limit(1) })?
             .items
             .into_iter()
             .next()
-            .filter(|d| d.end_ms + 120_000 >= at || joins(d.end_ms, 120_000, crate::live::Doing::Driving))
+            .filter(|d| row_under_way(d.end_ms, at, activity.as_ref(), crate::live::Doing::Driving))
     } else {
         None
     };
@@ -603,7 +600,7 @@ pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<Stat
             .items
             .into_iter()
             .next()
-            .filter(|ch| ch.end_ms + 300_000 >= at || joins(ch.end_ms, 300_000, crate::live::Doing::Charging))
+            .filter(|ch| row_under_way(ch.end_ms, at, activity.as_ref(), crate::live::Doing::Charging))
     } else {
         None
     };
@@ -628,6 +625,25 @@ pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<Stat
     .or_else(|| want.and_then(|w| spans.iter().find(|s| s.state == w)).map(|s| s.start_ms))
     .or_else(|| spans.first().map(|s| s.start_ms));
     Ok(StateNow { state, spans, drive, charge, provisional, since_ms })
+}
+
+/// Whether the history's newest live drive (`doing`: driving) or charge row, ending at `end_ms`, is the one going on
+/// at `at` (the time of the car's Now, which says it is driving or charging): it ends within the gap that joins one
+/// (two minutes for a drive, five for a charge) of `at`, or the newest values (`activity`, the fast path's) show it
+/// going on from within that gap after its end. [`state_now`] and the drives and charges lists ask this alike, so the
+/// row the Now is on is the one a list shows in progress.
+pub(crate) fn row_under_way(
+    end_ms: u64,
+    at: u64,
+    activity: Option<&crate::live::Activity>,
+    doing: crate::live::Doing,
+) -> bool {
+    let gap = match doing {
+        crate::live::Doing::Driving => 120_000,
+        crate::live::Doing::Charging => 300_000,
+    };
+    let end = end_ms.saturating_add(gap);
+    end >= at || activity.is_some_and(|a| a.doing == doing && a.start_ms <= end)
 }
 
 /// A drive or charge under way that the history has no row of yet ([`provisional_of`]).

@@ -121,7 +121,10 @@ pub(crate) fn ctx(e: &Engine, c: &Car) -> QResult<Ctx> {
             .list::<Drive>(c.id, &db::Query { source: Some(Source::Live), ..db::Query::default().limit(1) })
             .ok()
             .and_then(|p| p.items.into_iter().next())
-            .filter(|d| d.end_ms + 120_000 >= n.at_ms)
+            .filter(|d| {
+                let activity = e.inner.live.activity(c.id, n.at_ms);
+                super::now::row_under_way(d.end_ms, n.at_ms, activity.as_ref(), crate::live::Doing::Driving)
+            })
             .map(|d| d.id)
     });
     let fresh = snap.as_ref().is_some_and(|n| now_ms.saturating_sub(n.at_ms) <= super::now::STALE_MS);
