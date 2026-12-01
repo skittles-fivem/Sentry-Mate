@@ -318,13 +318,11 @@ def _now_object(app, car_id, t):
         pack_v = r(340 + 0.72 * soc, 1)
         if vals.get("power_kw") is not None:
             pack_a = r(-vals["power_kw"] * 1000 / pack_v + 0.0, 1)
-    # what only the chassis bus, or a car fully awake, sends (the parking brake's calipers): while the car sleeps or
-    # only its vehicle bus is awake, the value it last sent, at the time it went quiet (as the real server keeps it)
-    full_at = flags_at if awake and not vbus_only else (since if since is not None else flags_at)
     flags = {
         "sentry": None if legacy else W(sentry, flags_at),
-        # null unless Sentry is on (as the server); then a guess, made up every 37th minute
-        "sentry_event_guess": None if legacy or not sentry else W((ts // MIN) % 37 == 0, flags_at),
+        # null unless Sentry is on (as the server); then a guess, made up every 37th minute, and never while a
+        # keep-climate mode keeps the screen lit by itself
+        "sentry_event_guess": None if legacy or not sentry else W((ts // MIN) % 37 == 0 and keep == "off", flags_at),
         "service_mode": None if legacy else W(seg.kind == "parked" and seg.pid == "p18", flags_at),
         "user_present": W(driving or "user_present" in st_reasons, flags_at),
         "keep_climate": None if legacy else W(keep, flags_at),
@@ -333,7 +331,8 @@ def _now_object(app, car_id, t):
         "keep_warm": W("keep_warm" in st_reasons, flags_at),
         "battery_health_test": healthtests.now_flag(app, car_id, t, dl * 1000),
         "accessory_power": None if legacy else W("accessory_power" in st_reasons, flags_at),
-        "parking_brake": None if legacy else W(not driving, full_at),
+        # (0x228/0x288, 0x273 and 0x00C/0x353 are vehicle-bus messages: current while that bus is awake)
+        "parking_brake": None if legacy else W(not driving, flags_at),
         # as the real server: no CAN message or API value says the range is reduced by the cold, so the page
         # estimates a cold battery from its temperature (only a drive's own flag is kept)
         "reduced_range": None,
@@ -341,7 +340,8 @@ def _now_object(app, car_id, t):
         # (a Model Y's power liftgate is its trunk: one value, as the server's)
         "trunk": W(False, flags_at), "frunk": W(False, flags_at),
         "charge_port_open": W(False, flags_at),
-        "display_on": None if legacy else W(awake and not vbus_only, flags_at),
+        # the screen: on while someone drives or sits in the car (dark while Sentry only watches)
+        "display_on": None if legacy else W(driving or "user_present" in st_reasons, flags_at),
     }
     charge = charge_now(app, h, cur, seg, ts, tv, t, flags)
     drive = None
@@ -389,10 +389,12 @@ def _now_object(app, car_id, t):
 
 
 def now_scene(obj, scene):
-    """--now-scene for car c1: parked at home with Sentry on, only its vehicle bus awake and the charge complete (as
-    a car left plugged in overnight), the parking brake last read when the chassis bus fell asleep 2 hours ago;
-    `never-seen` also has a car that never sent its display, accessory power or parking brake (no such message in
-    its logs: the server's flags are null)."""
+    """--now-scene for car c1, plugged in at home with the charge complete (as a car left plugged in overnight).
+    `parked-sentry`: parked with Sentry on, only its vehicle bus awake: the doors, modes, display, accessory power and
+    parking brake (all vehicle-bus messages) current. `asleep`: both buses asleep for 2 hours, Sentry off: the flags
+    are the last ones sent when the car fell asleep, older than the newest values (the battery's, from its last log).
+    `never-seen`: as parked-sentry, from a car that never sent its display, accessory power or parking brake (no such
+    message in its logs: the server's flags are null)."""
     ts = obj["at_ms"]
     gone = ts - 2 * HOUR
     obj.update(state="parked", since_ms=ts - 3 * HOUR, driving=False, drive=None,
@@ -406,7 +408,20 @@ def now_scene(obj, scene):
         f["doors"][k] = W(False, ts)
     f.update(sentry=W(True, ts), sentry_event_guess=W(False, ts), user_present=W(False, ts), climate=W("off", ts),
              keep_climate=W("off", ts), trunk=W(False, ts), frunk=W(False, ts), charge_port_open=W(False, ts),
-             display_on=W(False, ts), accessory_power=W(False, ts), parking_brake=W(True, gone))
+             display_on=W(False, ts), accessory_power=W(False, ts), parking_brake=W(True, ts))
+    if scene == "asleep":
+        obj.update(state="asleep", since_ms=gone, awake_reasons=[],
+                   buses=[{"bus": "vehicle", "awake": False, "at_ms": gone}, {"bus": "chassis", "awake": False, "at_ms": gone}])
+        obj["power_kw"] = W(0.0, gone)
+
+        def old(x):
+            for k, v in x.items():
+                if isinstance(v, dict) and set(v) == {"value", "at_ms"}:
+                    v["at_ms"] = gone
+                elif isinstance(v, dict):
+                    old(v)
+        old(f)
+        f.update(sentry=W(False, gone), sentry_event_guess=None)
     if scene == "never-seen":
         f.update(display_on=None, accessory_power=None, parking_brake=None)
     c = obj["charge"]

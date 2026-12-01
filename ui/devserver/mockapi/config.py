@@ -130,10 +130,11 @@ def parse_args(argv=None) -> Config:
                     help="Tesla's Service-mode battery health test: ongoing (car c2 has one that ran through, car c1 "
                          "one in its discharge with the CAN Bridge unpowered), done (the finished one only) or none "
                          "(the default; ui/tools/check.js asks for ongoing)")
-    ap.add_argument("--now-scene", choices=("data", "parked-sentry", "never-seen"), default="data",
-                    help="car c1's Now: as the made-up data has it (data), parked at home with Sentry on, only the "
-                         "vehicle bus awake and the parking brake last read 2 h ago (parked-sentry), or the same with "
-                         "the display, accessory power and parking brake never sent (never-seen)")
+    ap.add_argument("--now-scene", choices=("data", "parked-sentry", "asleep", "never-seen"), default="data",
+                    help="car c1's Now: as the made-up data has it (data); parked at home with Sentry on and only the "
+                         "vehicle bus awake, every flag current (parked-sentry); asleep for 2 h, the flags the last ones "
+                         "sent (asleep); or parked-sentry with the display, accessory power and parking brake never "
+                         "sent (never-seen)")
     a = ap.parse_args(argv)
     if a.cars < 0 or a.cars > 5_000_000:
         ap.error("--cars must be between 0 and 5000000")

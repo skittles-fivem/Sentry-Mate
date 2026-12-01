@@ -728,13 +728,22 @@ const TOGETHER_MS: u64 = 10 * 60_000;
 
 /// A guess that Sentry mode saw something: the centre display came on while Sentry was on and nobody was in the car
 /// (Sentry wakes the screen when it alerts; it stays dark while it only watches). Null unless Sentry is on: then
-/// `false` ("none seen") unless the display was on at about the time Sentry was last read. At the newer of the two.
-fn sentry_event_guess(sentry: Option<V<bool>>, display: Option<V<bool>>, present: Option<V<bool>>) -> Option<V<bool>> {
+/// `false` ("none seen") unless the display was on at about the time Sentry was last read. A keep-climate mode (on,
+/// dog, camp) at about that time keeps the screen lit by itself, so it says nothing of an event: `false`. At the newer
+/// of Sentry's and the display's times.
+fn sentry_event_guess(
+    sentry: Option<V<bool>>,
+    display: Option<V<bool>>,
+    present: Option<V<bool>>,
+    keep_climate: Option<&V<String>>,
+) -> Option<V<bool>> {
     let s = sentry.filter(|s| s.value)?;
-    let lit = display.filter(|d| d.value && d.at_ms.abs_diff(s.at_ms) <= TOGETHER_MS);
-    let nobody = present.is_none_or(|p| !p.value || p.at_ms.abs_diff(s.at_ms) > TOGETHER_MS);
+    let near = |at_ms: u64| at_ms.abs_diff(s.at_ms) <= TOGETHER_MS;
+    let lit = display.filter(|d| d.value && near(d.at_ms));
+    let nobody = present.is_none_or(|p| !p.value || !near(p.at_ms));
+    let kept_lit = keep_climate.is_some_and(|k| k.value != "off" && near(k.at_ms));
     let at_ms = lit.map_or(s.at_ms, |d| d.at_ms.max(s.at_ms));
-    Some(V { value: lit.is_some() && nobody, at_ms, origin: s.origin })
+    Some(V { value: lit.is_some() && nobody && !kept_lit, at_ms, origin: s.origin })
 }
 
 /// The car's Now.
@@ -988,13 +997,14 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
             let user_present =
                 can(x.user_present, "user_present").or_else(|| m.and_then(|m| v(m.user_present, api_at)));
             let display_on = can(x.display_on, "display_on");
+            let keep_climate = v(x.keep_climate.clone(), t("extra.keep_climate"))
+                .or_else(|| m.and_then(|m| v(m.climate_keeper_mode.clone(), api_at)));
             serde_json::json!({
                 "sentry": sentry,
-                "sentry_event_guess": sentry_event_guess(sentry, display_on, user_present),
+                "sentry_event_guess": sentry_event_guess(sentry, display_on, user_present, keep_climate.as_ref()),
                 "service_mode": can(x.service_mode, "service_mode"),
                 "user_present": user_present,
-                "keep_climate": v(x.keep_climate.clone(), t("extra.keep_climate"))
-                    .or_else(|| m.and_then(|m| v(m.climate_keeper_mode.clone(), api_at))),
+                "keep_climate": keep_climate,
                 "climate": v(x.climate_on.map(|on| climate_word(on, x.preconditioning_cabin)), t("extra.climate_on"))
                     .or_else(|| m.and_then(|m| v(m.climate_on.map(|on| climate_word(on, m.preconditioning)), api_at))),
                 "battery_preconditioning": can(x.preconditioning_battery, "preconditioning_battery")
@@ -1055,7 +1065,7 @@ mod tests {
         const MIN: u64 = 60_000;
         let at = 1_767_225_600_000;
         let b = |value: bool, at_ms: u64| Some(V { value, at_ms, origin: model::Origin::Smo });
-        let guess = |s, d, p| sentry_event_guess(s, d, p).map(|g| (g.value, g.at_ms));
+        let guess = |s, d, p| sentry_event_guess(s, d, p, None).map(|g| (g.value, g.at_ms));
         // Sentry off or not known: no guess at all (the page hides it)
         assert_eq!(guess(b(false, at), b(true, at), None), None);
         assert_eq!(guess(None, b(true, at), None), None);
@@ -1068,6 +1078,15 @@ mod tests {
         assert_eq!(guess(b(true, at), b(true, at - 3 * 60 * MIN), None), Some((false, at)));
         // someone in the car lit it
         assert_eq!(guess(b(true, at), b(true, at), b(true, at)), Some((false, at)));
+        // a keep-climate mode keeps the screen lit by itself: dog (or camp, or on) at Sentry's time says nothing of an
+        // event; off, or one kept from hours before, does not stop the guess
+        let keep = |mode: &str, at_ms: u64| V { value: mode.to_string(), at_ms, origin: model::Origin::Smo };
+        let with = |k: V<String>| sentry_event_guess(b(true, at), b(true, at), b(false, at), Some(&k)).map(|g| g.value);
+        assert_eq!(with(keep("dog", at)), Some(false));
+        assert_eq!(with(keep("camp", at - MIN)), Some(false));
+        assert_eq!(with(keep("on", at)), Some(false));
+        assert_eq!(with(keep("off", at)), Some(true));
+        assert_eq!(with(keep("dog", at - 3 * 60 * MIN)), Some(true));
     }
 
     #[test]
