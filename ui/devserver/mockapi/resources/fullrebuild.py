@@ -181,6 +181,7 @@ def _view(req, j):
         index, within = len(cars), 0
     logs_done = logs_total = bytes_done = bytes_total = days_done = days_total = 0
     cur = (0, 0, 0)  # the logs, bytes and days of the car under way
+    cur_done = (0, 0, 0)  # and how much of them is done
     for i, cid in enumerate(cars[: min(index + 1, len(cars))]):
         n, b, d = _sizes(req, cid)
         logs_total += n
@@ -197,6 +198,7 @@ def _view(req, j):
         logs_done += int(n * f_dec)
         bytes_done += int(b * f_dec)  # moves with the logs
         days_done += int(d * f_days)
+        cur_done = (int(n * f_dec), int(b * f_dec), int(d * f_days))
     phase = None
     if state == "running" and held and at == 0:
         phase = "queued"
@@ -244,9 +246,27 @@ def _view(req, j):
         # (held at its switch: the run's own clock does not move it on)
         phase, percent, rate, rate_logs, rate_days, eta = "switching", 100, None, None, None, None
         logs_done, bytes_done, days_done = logs_total, bytes_total, days_total
+        cur_done = cur
         if j.get("switch_error"):
             errors.append({"car": cars[index], "log": None, "at_ms": sw["since_ms"], "message": j["switch_error"]})
+    car_progress = None
+    if state == "running":
+        # the car under way's own part of the run (as the run's logs, days, bytes and percent, of that car alone)
+        cp = None
+        if phase == "decoding":
+            cp = 100 * cur_done[0] // cur[0] if cur[0] else None
+        elif phase == "days":
+            cp = 100 * cur_done[2] // cur[2] if cur[2] else None
+        elif phase == "switching":
+            cp = 100
+        elif phase in ("copying", "queued"):
+            cp = 0
+        car_progress = {"logs": {"done": cur_done[0], "total": cur[0], "failed": 0},
+                        "days": {"done": cur_done[2], "total": cur[2]},
+                        "bytes": {"done": cur_done[1], "total": cur[1], "copied": int(cur[1] * 0.18)},
+                        "percent": cp}
     return {
+        "car_progress": car_progress,
         "state": state, "id": str(j["id"]), "scope": j["scope"], "cars": list(cars),
         "car": cars[index] if state == "running" or state == "failed" else None,
         "cars_done": min(index, len(cars)), "cars_total": len(cars), "reason": j["reason"], "phase": phase,
@@ -286,6 +306,23 @@ def shown_for(sees, v):
     only when theirs, only their cars' errors, no count of cars."""
     v = dict(v)
     had = bool(v["cars"])
+    hidden_now = v["car"] is not None and not sees(v["car"])
+    any_hidden = any(not sees(c) for c in v["cars"])
+    if hidden_now:
+        # what holds a car they do not see is that car's live work
+        v.update(waiting_for=None, switch=None, worker_alive=None, switch_unfinished=False)
+    if any_hidden:
+        own = None if hidden_now else v.get("car_progress")
+        if own is None:
+            v.update(logs={"done": 0, "total": 0, "failed": 0}, days={"done": 0, "total": 0},
+                     bytes={"done": 0, "total": 0, "copied": 0})
+            for k in ("percent", "rate_bytes_per_s", "rate_logs_per_s", "rate_days_per_s", "eta_ms", "speed"):
+                v[k] = None
+        else:
+            for k in ("logs", "days", "bytes", "percent"):
+                v[k] = own[k]
+    if hidden_now:
+        v["car_progress"] = None
     v["cars"] = [c for c in v["cars"] if sees(c)]
     v["version"] = dict(v["version"], stale_cars=[c for c in v["version"]["stale_cars"] if sees(c)])
     v["history"] = [dict(h, cars=[c for c in h["cars"] if sees(c)]) for h in v["history"]]
@@ -299,6 +336,7 @@ def shown_for(sees, v):
         for k in ("id", "scope", "car", "reason", "phase", "percent", "rate_bytes_per_s", "rate_logs_per_s",
                   "rate_days_per_s", "eta_ms", "speed", "started_ms", "finished_ms", "last_progress_ms", "by", "hold"):
             v[k] = None
+        v.update(waiting_for=None, switch=None, worker_alive=None, switch_unfinished=False, car_progress=None)
         v.update(state="idle", logs={"done": 0, "total": 0, "failed": 0}, days={"done": 0, "total": 0},
                  bytes={"done": 0, "total": 0, "copied": 0}, causes=[], stalled=False, cancelling=False)
     v["error"] = None
@@ -321,7 +359,7 @@ def _status(req, car=None):
             "rate_logs_per_s": None, "rate_days_per_s": None, "eta_ms": None, "speed": None,
             "started_ms": None, "finished_ms": None, "last_progress_ms": None, "stalled": False, "errors": [],
             "error": None, "by": None, "causes": [], "hold": None, "cancelling": False, "switch": None,
-            "waiting_for": None, "worker_alive": None, "switch_unfinished": False}
+            "waiting_for": None, "worker_alive": None, "switch_unfinished": False, "car_progress": None}
     v = _view(req, j) if j else base
     if j and v["state"] != "running" and not j.get("audited"):
         _audit_end(req, j, v)

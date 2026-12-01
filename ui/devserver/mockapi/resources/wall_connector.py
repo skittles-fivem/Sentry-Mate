@@ -808,13 +808,16 @@ def report(req):
             if not (a <= x["start_ms"] < b):
                 continue
             car = assign.get(x["session"], x["car"])
+            guest = car == "none"  # an admin said it was none of the cars here (a guest's)
+            if guest:
+                car = None
             wall = x["energy_kwh"]
             items.append({"connector": wc["id"], "connector_name": wc["name"], "session": x["session"],
                           "start_ms": x["start_ms"], "end_ms": x["end_ms"], "car": car,
-                          "car_name": names.get(car), "assigned": x["session"] in assign,
+                          "car_name": names.get(car), "assigned": x["session"] in assign, "guest": guest,
                           # as the server: an admin's word, else the car found ("auto"), else none told
-                          "car_by": "admin" if x["session"] in assign and car else ("auto" if car else "unknown"),
-                          "unknown_why": None if car or not full else "no_charge",
+                          "car_by": "admin" if guest or (x["session"] in assign and car) else ("auto" if car else "unknown"),
+                          "unknown_why": None if car or guest or not full else "no_charge",
                           "energy_kwh": wall,
                           "pack_kwh": x["pack_kwh"] if car else None,
                           "efficiency": _eff(x["pack_kwh"], wall) if car else None,
@@ -851,8 +854,10 @@ def report(req):
         e, n, cost = tot(rows)
         return {"energy_kwh": r(e, 3), "sessions": n, "share_pct": _share(e, all_e), "cost": cost, "currency": "USD"}
 
-    unknown_rows = [x for x in items if x["car"] is None]
+    unknown_rows = [x for x in items if x["car"] is None and not x["guest"]]
     unknown = bucket(unknown_rows) if unknown_rows else None
+    guest_rows = [x for x in items if x["guest"]]
+    guest = bucket(guest_rows) if guest_rows else None
     tot_pack = sum(x["_pack"] for x in items if mine(x))
     tot_wall_cars = sum(x["energy_kwh"] for x in items if mine(x))
     e_all, n_all, cost_all = tot(items)
@@ -875,7 +880,7 @@ def report(req):
 
     buckets = {}
     for x in items:
-        who = x["car"] if x["car"] is not None else "unknown"
+        who = x["car"] if x["car"] is not None else "guest" if x["guest"] else "unknown"
         k = start_of(x["start_ms"])
         bk = buckets.setdefault(k, _empty_bucket())
         if x["energy_kwh"] > 0:
@@ -917,7 +922,7 @@ def report(req):
         out_items.append({k2: v2 for k2, v2 in x.items() if k2 != "_pack"})
     return {"connector": want, "connectors": cons, "all_connectors": [{"id": w["id"], "name": w["name"]} for w in conns],
             "from_ms": a, "to_ms": b, "group": group, "time_zone": "UTC",
-            "totals": totals, "cars": cars, "unknown": unknown, "buckets": out_b,
+            "totals": totals, "cars": cars, "unknown": unknown, "guest": guest, "buckets": out_b,
             "items": out_items, "source": "Data from the Wall Connector"}
 
 
@@ -949,16 +954,20 @@ def put_session_car(req):
     a = _t(req).setdefault("assign", {})
     if car is None:
         a.pop(sid, None)
+    elif car == "none":
+        a[sid] = "none"  # none of the cars here (a guest's): no car is looked for again
     else:
         if not isinstance(car, str) or not req.ds.exists(car):
             raise invalid({"car": "No such car."})
         a[sid] = car
     req.store.rev += 1
-    who = req.store.car_meta(car)["name"] if car else None
+    guest = car == "none"
+    who = req.store.car_meta(car)["name"] if car and not guest else None
     req.store.record(req.account, "wall-connector-session-assigned", f"wall-connector:{wc['id']}",
                      f"Set the car of a Wall Connector session at {wc['name']} to {who}." if who else
-                     f"Gave a Wall Connector session at {wc['name']} back to the charges: its car is worked out again.",
-                     car=car)
+                     f"Said a Wall Connector session at {wc['name']} charged none of the cars here (a guest's)." if guest
+                     else f"Gave a Wall Connector session at {wc['name']} back to the charges: its car is worked out again.",
+                     car=None if guest else car)
     mine = next(x for x in _report_sessions(req.app, wc, req.now) if x["session"] == sid)
     return {"session": sid, "car": car if car is not None else mine["car"], "assigned": car is not None}
 

@@ -200,7 +200,7 @@ class WallConnectorReport(ServerCase):
         self.assertTrue(any(b == {"key": b["key"], "start_ms": b["start_ms"], "by_car": {}, "energy_kwh": 0.0, "power_peak_kw": 0.0}
                             for b in d["buckets"]))
         self.assertTrue(all(v > 0 for b in d["buckets"] for v in b["by_car"].values()))
-        self.assertEqual({"connector", "connector_name", "session", "start_ms", "end_ms", "car", "car_name", "assigned", "car_by", "unknown_why", "energy_kwh",
+        self.assertEqual({"connector", "connector_name", "session", "start_ms", "end_ms", "car", "car_name", "assigned", "guest", "car_by", "unknown_why", "energy_kwh",
                           "pack_kwh", "efficiency", "current_peak_a", "power_peak_kw", "phases", "handle_temp_max_c", "cost",
                           "currency", "charge", "in_progress"}, set(d["items"][0]))
         self.assertTrue(any(x["car"] is None for x in d["items"]))
@@ -259,6 +259,39 @@ class WallConnectorReport(ServerCase):
         row = next(x for x in self.c.get(self.REP + "?connector=wc2")["items"] if x["session"] == unk["session"])
         self.assertIsNone(row["car"])
         self.assertIn("wall-connector-session-assigned", {x["action"] for x in self.c.get("/api/v1/audit?limit=500")["items"]})
+
+    def test_4b_a_guest_session(self):
+        d = self.c.get(self.REP + "?connector=wc2")
+        self.assertTrue(all(x["guest"] is False for x in d["items"]))
+        self.assertIsNone(d["guest"])
+        unk = next(x for x in d["items"] if x["car"] is None)
+        path = f"{BASE}/wc2/sessions/{unk['session']}/car"
+        e = self.c.json("PUT", path, {"car": "none"})
+        self.assertEqual(e, {"session": unk["session"], "car": "none", "assigned": True})
+        d2 = self.c.get(self.REP + "?connector=wc2")
+        row = next(x for x in d2["items"] if x["session"] == unk["session"])
+        self.assertEqual((row["car"], row["car_name"], row["car_by"], row["guest"], row["assigned"], row["unknown_why"]),
+                         (None, None, "admin", True, True, None))
+        self.assertEqual(sum(x["guest"] for x in d2["items"]), 1)
+        self.assertEqual(d2["unknown"]["sessions"], d["unknown"]["sessions"] - 1)
+        self.assertEqual(set(d2["guest"]), set(d2["unknown"]))
+        self.assertEqual(d2["guest"]["sessions"], 1)
+        self.assertAlmostEqual(d2["guest"]["energy_kwh"], row["energy_kwh"], delta=0.001)
+        self.assertEqual(d2["totals"]["sessions"], d["totals"]["sessions"])
+        self.assertEqual(sum(b["by_car"].get("guest", 0) for b in d2["buckets"]), row["energy_kwh"])
+        # a car with no unknown left is no key
+        self.assertTrue(all(b["by_car"].get("unknown", 0) == 0 or d2["unknown"] for b in d2["buckets"]))
+        # an admin of some cars does not see it (nor the guest total)
+        a = self.limited_admin("fleet-guest")
+        sees = a.get(self.REP)
+        self.assertIsNone(sees["guest"])
+        self.assertTrue(all(x["guest"] is False for x in sees["items"]))
+        a.error("PUT", path, 404, "no_such_session", body={"car": "c1"})
+        back = self.c.json("PUT", path, {"car": None})
+        self.assertEqual((back["car"], back["assigned"]), (None, False))
+        row = next(x for x in self.c.get(self.REP + "?connector=wc2")["items"] if x["session"] == unk["session"])
+        self.assertEqual((row["guest"], row["car_by"]), (False, "unknown"))
+        self.assertIsNone(self.c.get(self.REP + "?connector=wc2")["guest"])
 
     def test_5_a_watch_account_sees_its_cars_and_a_total(self):
         w = self.server.client()

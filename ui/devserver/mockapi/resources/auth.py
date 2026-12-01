@@ -449,10 +449,32 @@ def _reconfirm(req, body):
     reconfirm(req, body)
 
 
+def _every(req):
+    return req.account["cars"] == "all"
+
+
+def _account_seen(req, a):
+    """An admin of every car is told of every account; an admin of some cars only of accounts whose cars are a list
+    of cars they all see (one with "all" or with another car is not theirs to know of)."""
+    if _every(req):
+        return True
+    return isinstance(a["cars"], list) and all(req.store.sees(req.account, c) for c in a["cars"])
+
+
+def _cars_given(req, cars, errs, creating):
+    """An admin of some cars gives an account only a list of cars they see."""
+    if _every(req):
+        return
+    if cars is None and not creating:
+        return
+    if not isinstance(cars, list) or not all(req.store.sees(req.account, c) for c in cars):
+        errs["cars"] = "Pick cars you see: an admin of some cars gives an account only those."
+
+
 def list_accounts(req):
-    rows = [account_view(a, req.store) for a in req.store.accounts.values()]
+    rows = [account_view(a, req.store) for a in req.store.accounts.values() if _account_seen(req, a)]
     items, nxt = page(req, rows, key=lambda a: (a["name"].lower(), a["id"]))
-    return {"items": items, "next": nxt, "total": len(rows)}
+    return {"items": items, "next": nxt, "total": len(rows) if _every(req) else None}
 
 
 def create_account(req):
@@ -469,6 +491,7 @@ def create_account(req):
     if body["role"] not in ("admin", "watch"):
         errs["role"] = "Must be admin or watch."
     cars = _cars_value(req, body.get("cars", "all"), errs)
+    _cars_given(req, cars if "cars" in body else None, errs, True)
     _no_per_account_two_step(body, errs)
     if errs:
         raise invalid(errs)
@@ -485,7 +508,7 @@ def create_account(req):
 
 def _account(req):
     a = req.store.accounts.get(req.params["account"])
-    if a is None:
+    if a is None or not _account_seen(req, a):
         raise not_found("no_such_account", "There is no such account.")
     return a
 
@@ -518,6 +541,7 @@ def patch_account(req):
     if "role" in body and body["role"] not in ("admin", "watch"):
         errs["role"] = "Must be admin or watch."
     cars = _cars_value(req, body["cars"], errs) if "cars" in body else None
+    _cars_given(req, cars, errs, False)
     _no_per_account_two_step(body, errs)
     if errs:
         raise invalid(errs)
@@ -573,6 +597,27 @@ def delete_account(req):
                 req.app.events.end_session(tok)
     st.record(req.account, "account-removed", f"account:{a['id']}", f"Removed the account {a['name']}.")
     return {"deleted": True, "id": a["id"]}
+
+
+def delete_account_two_step(req):
+    """DELETE /accounts/{account}/two-step (admin): turns another account's two-step sign-in off (a lost phone)."""
+    st = req.store
+    a = _account(req)
+    body = req.json(required=False)
+    for k in body:
+        if k not in ("confirm_password", "code"):
+            raise bad_input({k: "Unknown field."})
+    _reconfirm(req, body)
+    if not a.get("two_step"):
+        raise conflict("two_step_off", "Two-step sign-in is off already.")
+    with st.lock:
+        a["two_step"] = False
+        a.pop("recovery_codes_left", None)
+        a.pop("recovery_codes", None)
+        a.pop("two_step_pending", None)
+        a["version"] += 1
+    st.record(req.account, "two-step-off", f"account:{a['id']}", f"Turned two-step sign-in off for {a['name']}.")
+    return account_view(a, st)
 
 
 # ------------------------------------------------------------------ two-step sign-in (one's own) and the rule
@@ -753,5 +798,6 @@ def register(router):
     router.add("/api/v1/accounts", GET=list_accounts, POST=create_account, admin=("GET", "POST"))
     router.add("/api/v1/accounts/{account}", GET=get_account, PATCH=patch_account, DELETE=delete_account,
                admin=("GET", "PATCH", "DELETE"))
+    router.add("/api/v1/accounts/{account}/two-step", DELETE=delete_account_two_step, admin=("DELETE",))
     router.add("/api/v1/audit", GET=get_audit, admin=("GET",))
 

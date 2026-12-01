@@ -17,7 +17,7 @@ import time
 
 from .. import derive
 from ..conventions import Response, json_bytes, page
-from ..errors import ApiError, bad_input, conflict, invalid, not_found, stale_version
+from ..errors import ApiError, bad_input, conflict, invalid, not_allowed, not_found, stale_version
 from ..live import now_object
 from .fleet import device_label
 from ..util import DAY, HOUR, MIN, date_str, h01, local_date, r
@@ -1258,8 +1258,18 @@ def _storage_days(h, tz, now):
     return out
 
 
+STORAGE_EVERY_CAR = ("The server's storage is only for an admin who sees every car: its figures and its growth by "
+                     "day are every car's.")
+
+
+def _storage_every_car(req):
+    if req.account["cars"] != "all":
+        raise not_allowed(STORAGE_EVERY_CAR)
+
+
 def system_storage(req):
     """The server's storage: the sum of every car's figures, imported history, and offline map tiles."""
+    _storage_every_car(req)
     s = req.store.storage
     ds = req.ds
     sums = {"logs": 0, "series": 0, "rows": 0, "imported": 0}
@@ -1420,6 +1430,7 @@ def _compaction(req, advance=False):
 
 def storage_detail(req):
     """GET /system/storage/detail (admin): the space on disk by category, largest first, and the compaction."""
+    _storage_every_car(req)
     with req.store.lock:
         comp = _compaction(req, advance=True)
         cats = _detail_categories(req, req.store.compaction["_passes"])
@@ -1431,6 +1442,7 @@ def storage_detail(req):
 def storage_compact(req):
     """POST /system/storage/compact (admin): starts a pass, 202 with its state; a running pass is not
     started twice."""
+    _storage_every_car(req)
     with req.store.lock:
         _compaction(req)
         c = req.store.compaction
