@@ -31,6 +31,20 @@ CODES = load_codes()
 GROUP_OF = {c["code"]: c["group"] for c in CODES}
 
 
+# the accounts group's codes' own sentences (the server's audit_codes `said_of`, with the full stop)
+SAID = {
+    "account-changed": "Changed an account.", "account-created": "Added an account.",
+    "account-removed": "Removed an account.", "cars-changed": "Changed which cars an account sees.",
+    "password-changed": "Changed a password.", "recovery-codes-new": "Made new recovery codes.",
+    "role-changed": "Changed an account's role.", "two-step-off": "Turned two-step sign-in off.",
+    "two-step-on": "Turned two-step sign-in on.", "two-step-policy": "Changed who needs two-step sign-in.",
+}
+
+
+def said_of(code):
+    return SAID.get(code, "A change.")
+
+
 def group_of(code):
     return GROUP_OF.get(code, "other")
 
