@@ -1498,35 +1498,12 @@ impl Engine {
             if pause > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(pause));
             }
-            // What is crossed off: the span, once its window is built to its end; else the part of it before the
-            // slice's end (none when the slice ended before the span or after it: the note stays as it is, so a
-            // restart builds the rest of the window again from the rows then)
-            let done_to = if end >= to { b } else { end.min(b) };
-            if done_to > a {
-                // (the note as it is now, what came meanwhile kept, with the piece done crossed off)
-                let mut left = Vec::new();
-                for (x, y) in get(db, car)? {
-                    // (an empty span is no window: dropped)
-                    if y <= x {
-                        continue;
-                    }
-                    if y <= a || x >= done_to {
-                        left.push((x, y));
-                        continue;
-                    }
-                    if x < a {
-                        left.push((x, a));
-                    }
-                    if y > done_to {
-                        left.push((done_to, y));
-                    }
-                }
-                put(db, car, &join_spans(left))?;
-            }
-            if end < to
-                && let Some(&note) = join_spans(get(db, car)?).first()
-            {
-                going = Some((end, to, note, db.version(car)));
+            // the span crossed off, the rest of its window (when a slice ended before its end) noted in its place; the
+            // window carried to the next pass only for that rest, never for another span of the note
+            let (left, carry) = noted_after(get(db, car)?, (a, b), end, to);
+            put(db, car, &left)?;
+            if let Some(rest) = carry {
+                going = Some((end, to, rest, db.version(car)));
             }
         }
     }
@@ -2136,6 +2113,39 @@ fn keep_before(t: &mut timeline::Timeline, end: u64) {
     t.cuts.retain(|&c| c <= end);
 }
 
+/// The note of windows to build (`note`, as it is now) once a piece of the window `[.., to)` worked out for its first
+/// span `(a, b)` is built up to `end` ([`Engine::rebuild_noted`]): the span crossed off and, where the window is not
+/// built to its end, the rest of it noted in its place: `(end, b)` while the piece ended before the span's end,
+/// `(end, to)` once it reached past it (the rows after `end` up to the window's end are still to build, as built
+/// whole). So nothing of the window is left out should the next pass work out a window of its own (a live log came
+/// between, or a restart). Returns the note, and the rest when it is the note's first span as it stands: only then
+/// is the window `[end, to)` carried to the next pass. Another span (a later one first, or the rest joined with
+/// one) gets a window of its own: the rest of this one was worked out for `(a, b)` alone and may not reach it.
+fn noted_after(note: Vec<Span>, (a, b): Span, end: u64, to: u64) -> (Vec<Span>, Option<Span>) {
+    let mut left = Vec::new();
+    for (x, y) in note {
+        // (an empty span is no window: dropped)
+        if y <= x {
+            continue;
+        }
+        if y <= a || x >= b {
+            left.push((x, y));
+            continue;
+        }
+        if x < a {
+            left.push((x, a));
+        }
+        if y > b {
+            left.push((b, y));
+        }
+    }
+    let rest = (end < to).then_some((end, if end < b { b } else { to }));
+    left.extend(rest);
+    let left = join_spans(left);
+    let carry = rest.filter(|r| left.first() == Some(r));
+    (left, carry)
+}
+
 /// Spans joined where they meet or lie close (an hour apart), each at most a day long, so a key's many logs give a
 /// few windows to rebuild, none too large to hold.
 pub(crate) fn join_spans(mut spans: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
@@ -2150,6 +2160,8 @@ pub(crate) fn join_spans(mut spans: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     out
 }
 
+/// A span of time, `[from, to)` (ms).
+type Span = (u64, u64);
 type SpansGet = fn(&db::Db, CarId) -> Result<Vec<(u64, u64)>>;
 type SpansPut = fn(&db::Db, CarId, &[(u64, u64)]) -> Result<()>;
 
@@ -2458,6 +2470,56 @@ mod carry_tests {
         assert_eq!(carry_ids(&[(11, d + 20_000, d + 600_000)], &[22], &[(d - 10_000, d + 600_000)]), vec![11]);
         // no overlap: its own id
         assert_eq!(carry_ids(&[(11, d + 20_000, d + 600_000)], &[22], &[(d - 90_000, d - 30_000)]), vec![22]);
+    }
+}
+
+#[cfg(test)]
+mod noted_tests {
+    use super::noted_after;
+
+    const H: u64 = 3_600_000;
+
+    /// Whether `t` lies in a span of `note`.
+    fn noted(note: &[(u64, u64)], t: u64) -> bool {
+        note.iter().any(|&(x, y)| x <= t && t < y)
+    }
+
+    /// A slice of a noted window that ends past the window's first span (before the window's end): the rest of the
+    /// window is noted in the span's place, and the window is carried to the next pass only for that rest, never for
+    /// the note's next span (built over the rest of a window worked out for another span, and crossed off whole
+    /// once it reached that window's end, it was never built past it).
+    #[test]
+    fn a_slice_past_its_span_never_carries_its_window_to_the_next_span() {
+        // (span, window's end, slice's end, the note's other span)
+        for (span, to, end, other) in [
+            // the next span begins after the window's end
+            ((0, 10 * H), 20 * H, 12 * H, (40 * H, 50 * H)),
+            // the next span reaches past the window's end
+            ((0, 24 * H), 36 * H, 29 * H, (24 * H + 30 * 60_000, 48 * H)),
+            // the slice ended inside the span
+            ((0, 24 * H), 36 * H, 20 * H, (40 * H, 50 * H)),
+            // and before it
+            ((5 * H, 10 * H), 30 * H, 3 * H, (40 * H, 50 * H)),
+        ] {
+            let (left, carry) = noted_after(vec![span, other], span, end, to);
+            // nothing of the span from the slice's end on (of the window, once the slice reached past the span), nor of
+            // the other span, is crossed off
+            let must = if end < span.1 { span.1 } else { to };
+            for t in (end..must).step_by(600_000).chain((other.0..other.1).step_by(600_000)) {
+                assert!(noted(&left, t), "{span:?} to {to}, slice to {end}: {t} left out of {left:?}");
+            }
+            // the window carried is the rest of this one's, for a span that lies in it
+            if let Some(c) = carry {
+                assert!(c.0 >= end && c.1 <= to, "{span:?} to {to}, slice to {end}: {c:?} carried over [{end}, {to})");
+                assert_eq!(left.first(), Some(&c));
+            }
+        }
+        // the window built to its end: the span crossed off, nothing carried
+        let (left, carry) = noted_after(vec![(0, 10 * H), (40 * H, 50 * H)], (0, 10 * H), 20 * H, 20 * H);
+        assert_eq!((left, carry), (vec![(40 * H, 50 * H)], None));
+        // a slice inside the span: the rest of it carried, as before
+        let (left, carry) = noted_after(vec![(0, 20 * H), (40 * H, 50 * H)], (0, 20 * H), 8 * H, 30 * H);
+        assert_eq!((left, carry), (vec![(8 * H, 20 * H), (40 * H, 50 * H)], Some((8 * H, 20 * H))));
     }
 }
 
