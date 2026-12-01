@@ -108,6 +108,9 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// What a test has called with a car at a point of the engine's work.
+pub type CarHook = Arc<dyn Fn(CarId) + Send + Sync>;
+
 /// What to do with a CAN key no car claims.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NewKeys {
@@ -402,6 +405,12 @@ pub(crate) struct Inner {
     /// Tests: the re-datings waiting for their car's gate, and what is called while one lets its car go.
     pub(crate) rezone_waiting: AtomicU64,
     pub(crate) rezone_gap_hook: Mutex<Option<full::ExitHook>>,
+    /// Per car, held by whoever clears what a rebuild of the car makes again (its job, or a look at the car carrying
+    /// on one a restart cut off) from before its mark says "not cleared" until it says cleared
+    /// ([`Engine::clear_in_parts`] lets the car's lock go between its parts): no one else clears it meanwhile.
+    pub(crate) clear_gates: Mutex<HashMap<CarId, Arc<Mutex<()>>>>,
+    /// Tests: called after each part of a clearing, the car's lock let go.
+    pub(crate) clear_part_hook: Mutex<Option<CarHook>>,
     pub(crate) api_built: Mutex<HashMap<CarId, u64>>,
     /// The offline town list stops get their city, region and country from (set by the server; none until loaded).
     pub(crate) towns: RwLock<Option<Arc<places::geocode::OfflineGeocoder>>>,
@@ -721,6 +730,8 @@ impl Engine {
                 rezone_gates: Mutex::new(HashMap::new()),
                 rezone_waiting: AtomicU64::new(0),
                 rezone_gap_hook: Mutex::new(None),
+                clear_gates: Mutex::new(HashMap::new()),
+                clear_part_hook: Mutex::new(None),
                 api_built: Mutex::new(HashMap::new()),
                 towns: RwLock::new(None),
                 default_zone: RwLock::new(opts.default_time_zone.clone()),
@@ -1352,6 +1363,29 @@ impl Engine {
     #[doc(hidden)]
     pub fn api_build_for_tests(&self, car: CarId) {
         self.send(Work::ApiBuild { car });
+    }
+
+    /// Sets what is called after each part of a clearing of what a rebuild makes again, the car's lock let go (tests).
+    #[doc(hidden)]
+    pub fn clear_part_hook_for_tests(&self, hook: Option<CarHook>) {
+        *lock(&self.inner.clear_part_hook) = hook;
+    }
+
+    /// A look at `car`'s stored logs, as a queued comparison runs it, here and now (tests).
+    #[doc(hidden)]
+    pub fn reconcile_car_for_tests(&self, car: CarId) -> Result<()> {
+        self.reconcile_car(car, None)
+    }
+
+    /// One log told of, worked on here and now as a worker does (tests).
+    #[doc(hidden)]
+    pub fn work_log_for_tests(&self, key: &str, name: &str) -> Result<()> {
+        self.work_log(key, name)
+    }
+
+    /// The gate of `car`'s clearing ([`Inner::clear_gates`]).
+    pub(crate) fn clear_gate(&self, car: CarId) -> Arc<Mutex<()>> {
+        lock(&self.inner.clear_gates).entry(car).or_default().clone()
     }
 
     /// What holds `car`'s lock now, where the holder said so (tests).

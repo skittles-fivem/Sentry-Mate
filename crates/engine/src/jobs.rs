@@ -598,6 +598,10 @@ impl Engine {
             // (the narrow rebuilds asked for up to now are done by this one; one asked for meanwhile is not)
             let (gen_p, gen_i) = (records::redo(db, car, Redo::Positions)?, records::redo(db, car, Redo::Inputs)?);
             let mut window = (from_ms, to_ms);
+            // (the car's clearing is this job's from its mark on until it says cleared: a look at the car that comes
+            // meanwhile leaves it to the job, never clears it again over what the job has made again)
+            let gate = self.clear_gate(car);
+            let clearing = lock(&gate);
             let mut mark = {
                 let l = self.car_lock(car);
                 let _held = lock(&l);
@@ -609,10 +613,18 @@ impl Engine {
                 mark
             };
             // (a part at a time, the car let go between them: the whole history's clearing held it for long)
-            self.clear_in_parts(car, from_ms, to_ms)?;
+            if !self.clear_in_parts(car, from_ms, to_ms, started_ms)? {
+                // a full rebuild switched the car meanwhile (its mark went with its history): it made all of it again
+                tracing::info!("car {car}: switched by its full rebuild while its rebuild cleared it; left to that");
+                continue;
+            }
             {
                 let l = self.car_lock(car);
                 let _held = lock(&l);
+                // (the mark as it is now: gone or another's, a full rebuild switched the car after the last part)
+                if records::rebuild_mark(db, car)?.is_none_or(|m| m.started_ms != started_ms) {
+                    continue;
+                }
                 window = records::rebuild_mark(db, car)?.map_or(window, |m| (m.from_ms, m.to_ms));
                 // (a window grown over a damaged file: its end is another)
                 if records::rebuild_mark(db, car)?.is_some_and(|m| (m.from_ms, m.to_ms) != (from_ms, to_ms)) {
@@ -622,6 +634,7 @@ impl Engine {
                 mark.cleared = true;
                 records::put_rebuild_mark(db, car, Some(&mark))?;
             }
+            drop(clearing);
             // (what was cleared is cleared by now: a repair that came before this is covered by it)
             let cleared_ms = now_ms();
             self.reconcile_car(car, Some(st))?;

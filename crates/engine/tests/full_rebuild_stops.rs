@@ -1470,3 +1470,44 @@ fn a_long_noted_window_built_in_slices_keeps_the_fixes_the_window_built_whole_ke
         );
     });
 }
+
+/// A rebuild of the car clears what it makes again a part at a time, the car let go between the parts: a look at the
+/// car's logs that comes meanwhile (a key given to the car, a log's profile change, the look at every car) leaves the
+/// clearing to the rebuild. It never clears the car a second time beside it, over what the rebuild makes again.
+#[test]
+fn a_look_at_the_car_while_its_rebuild_clears_in_parts_leaves_the_clearing_to_it() {
+    use std::sync::atomic::AtomicBool;
+    let rt = rt();
+    rt.block_on(async {
+        // (parts of ten minutes: the forty minutes of logs are cleared in four or more)
+        let k = kit_with(Options { workers: 2, clear_part_ms: 10 * 60_000, ..Options::default() });
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        assert_eq!(tokio::task::block_in_place(|| decoded(&e, car)), N as usize);
+        let (depth, parts, twice) =
+            (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+        let (e2, d2, p2, t2) = (e.clone(), depth.clone(), parts.clone(), twice.clone());
+        k.engine.clear_part_hook_for_tests(Some(Arc::new(move |c| {
+            // a part of a clearing done inside another's: the car cleared twice at once
+            if d2.fetch_add(1, Ordering::SeqCst) > 0 {
+                t2.store(true, Ordering::SeqCst);
+            }
+            // after the rebuild's first part: a look at the car, as a queued comparison runs it
+            if p2.fetch_add(1, Ordering::SeqCst) == 0 {
+                e2.reconcile_car_for_tests(c).unwrap();
+            }
+            d2.fetch_sub(1, Ordering::SeqCst);
+        })));
+        let job = e.rebuild(engine::Scope::car(car)).unwrap();
+        e.idle().await;
+        k.engine.clear_part_hook_for_tests(None);
+        let job = e.job(job.id).unwrap();
+        assert_eq!(job.status, engine::JobStatus::Done, "{job:#?}");
+        assert!(parts.load(Ordering::SeqCst) >= 4, "cleared in {} parts", parts.load(Ordering::SeqCst));
+        assert!(!twice.load(Ordering::SeqCst), "the look cleared the car again beside its rebuild");
+        assert_eq!(tokio::task::block_in_place(|| decoded(&e, car)), N as usize);
+        assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+    });
+}

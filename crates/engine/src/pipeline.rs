@@ -1587,15 +1587,34 @@ impl Engine {
             return Ok(());
         }
         // a rebuild cut off by a restart: its clearing again (it is the same every time), then its logs below
-        if let Some(mut m) = records::rebuild_mark(db, car)?
-            && !m.cleared
-        {
-            // (a part at a time, the car let go between them)
-            self.clear_in_parts(car, m.from_ms, m.to_ms)?;
-            let l = self.car_lock(car);
-            let _held = lock(&l);
-            m.cleared = true;
-            records::put_rebuild_mark(db, car, Some(&m))?;
+        if records::rebuild_mark(db, car)?.is_some_and(|m| !m.cleared) {
+            // (one clearing at a time: a rebuild job that clears the car now, or another look carrying on this one,
+            // goes on with the car's logs once it is done; this look leaves the car to it)
+            let gate = self.clear_gate(car);
+            let _clearing = match gate.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+            };
+            // (as it is now: cleared, or gone, while the gate was another's)
+            if let Some(m) = records::rebuild_mark(db, car)?
+                && !m.cleared
+            {
+                // (a part at a time, the car let go between them; a full rebuild that switched the car meanwhile
+                // made it all again, and asks for this look again)
+                if !self.clear_in_parts(car, m.from_ms, m.to_ms, m.started_ms)? {
+                    return Ok(());
+                }
+                let l = self.car_lock(car);
+                let _held = lock(&l);
+                // (the mark as it is now: the clearing may have grown its window over a damaged file)
+                if let Some(mut now) = records::rebuild_mark(db, car)?
+                    && now.started_ms == m.started_ms
+                {
+                    now.cleared = true;
+                    records::put_rebuild_mark(db, car, Some(&now))?;
+                }
+            }
         }
         // windows a crash left between their writing and their rebuild
         if left_to_full() {
@@ -1899,7 +1918,17 @@ impl Engine {
         }
         self.rebuild_noted(car, Noted::Api)?;
         if job.is_none_or(|j| !j.cancelled()) {
-            records::put_rebuild_mark(db, car, None)?;
+            // (not a mark a rebuild job has put since and clears now, its gate held: it is that job's)
+            let gate = self.clear_gate(car);
+            let free = match gate.try_lock() {
+                Ok(g) => Some(g),
+                Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            if free.is_some() {
+                records::put_rebuild_mark(db, car, None)?;
+            }
+            drop(free);
         }
         // a narrow rebuild asked for and not done (a restart came before its job, or its job was cancelled)
         if job.is_none() {
@@ -1941,7 +1970,12 @@ impl Engine {
     /// ([`Engine::clear_done`]) is done once, after the last part. The rebuild's mark says not cleared yet meanwhile,
     /// so a restart clears it all again (the same every time); a log that came meanwhile, in a part not cleared yet,
     /// is cleared with it and worked on again with the rest.
-    pub(crate) fn clear_in_parts(&self, car: CarId, from_ms: u64, to_ms: u64) -> Result<()> {
+    ///
+    /// The caller holds the car's clearing gate ([`Engine::clear_gate`]) throughout: a look at the car meanwhile
+    /// leaves the clearing to it. `started_ms`: the rebuild's mark's; where the mark is gone or another before a
+    /// part (a full rebuild switched the car meanwhile: its history is all made again), nothing more is cleared, and
+    /// `false` is returned.
+    pub(crate) fn clear_in_parts(&self, car: CarId, from_ms: u64, to_ms: u64, started_ms: u64) -> Result<bool> {
         let part = self.inner.opts.clear_part_ms;
         let db = &self.inner.db;
         let meta = records::meta(db, car)?;
@@ -1962,22 +1996,39 @@ impl Engine {
             }
         }
         ends.push(to_ms);
+        // (the mark as it was put, cleared or not yet: none other's)
+        let ours = || -> Result<bool> {
+            Ok(records::rebuild_mark(db, car)?.is_some_and(|m| m.started_ms == started_ms && !m.cleared))
+        };
         let (mut at, mut lo, mut hi) = (from_ms, from_ms, to_ms);
         for end in ends {
             if end <= at {
                 continue;
             }
             self.let_live_in(car);
-            let l = self.car_lock(car);
-            let _held = lock(&l);
-            let _by = self.held_by(car, "the clearing of what its rebuild makes again");
-            let (x, y) = self.clear_part(car, at, end)?;
-            (lo, hi) = (lo.min(x), hi.max(y));
-            at = end;
+            {
+                let l = self.car_lock(car);
+                let _held = lock(&l);
+                let _by = self.held_by(car, "the clearing of what its rebuild makes again");
+                if !ours()? {
+                    return Ok(false);
+                }
+                let (x, y) = self.clear_part(car, at, end)?;
+                (lo, hi) = (lo.min(x), hi.max(y));
+                at = end;
+            }
+            let hook = lock(&self.inner.clear_part_hook).clone();
+            if let Some(h) = hook {
+                h(car);
+            }
         }
         let l = self.car_lock(car);
         let _held = lock(&l);
-        self.clear_done(car, lo, hi)
+        if !ours()? {
+            return Ok(false);
+        }
+        self.clear_done(car, lo, hi)?;
+        Ok(true)
     }
 
     /// The part of [`Engine::clear_window`] that takes out what starts in `[from_ms, to_ms)` (grown over a damaged
