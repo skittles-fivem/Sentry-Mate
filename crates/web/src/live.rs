@@ -153,7 +153,7 @@ impl Watcher {
         if self.clock() >= self.due.connections {
             let t0 = self.clock();
             let v = crate::resources::overview::build(app);
-            out.push((Topic::Connections, ("connections", None, true, true, v)));
+            out.push((Topic::Connections, ("connections", None, true, false, v)));
             self.due.connections = next(t0, self.clock(), CONNECTIONS_GAP_MS);
         }
         if self.clock() >= self.due.feed {
@@ -196,8 +196,8 @@ fn next(t0: u64, t1: u64, gap: u64) -> u64 {
 
 fn job(kind: &'static str, id: &str, status: Value) -> (Topic, Out) {
     let data = json!({ "kind": kind, "id": id, "status": status });
-    // (the invoices' fetching counts every car's sessions: for admins who see every car only; so is the connections
-    // overview, whose rows are of every car: an admin of some cars reads it filtered, `overview::shown_to`)
+    // (the invoices' fetching counts every car's sessions: for admins who see every car only; the connections
+    // overview goes to an admin of some cars filtered, `overview::shown_for`, by the stream)
     (Topic::Job(kind, id.to_string()), ("job", None, true, kind == "invoices", data))
 }
 

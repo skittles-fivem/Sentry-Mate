@@ -216,6 +216,12 @@ impl St {
             {
                 vec![frame("notice", self.next_id(), notice)]
             }
+            // the connections overview holds every car's rows: an admin of some cars gets their own alone
+            Event::Live { name: "connections", data, .. } if self.admin && !matches!(self.access, CarAccess::All) => {
+                let access = self.access.clone();
+                let shown = crate::resources::overview::shown_for(|c| access.allows(c), (**data).clone());
+                vec![frame("connections", self.next_id(), &shown)]
+            }
             Event::Live { name, car, admins_only, every_car, data }
                 if (self.admin || !admins_only)
                     && car.is_none_or(|c| self.access.allows(c))

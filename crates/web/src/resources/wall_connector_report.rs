@@ -172,32 +172,60 @@ struct Case {
     /// Its charge that overlaps the session most (none: told from its live values alone).
     charge: Option<Charge>,
     at: At,
-    /// How much of the session its charges cover and how alike their power and energy are (up to 3), and, for a
-    /// session going on, how alike its charger's power is now (up to 3 more).
+    /// How much of the shorter of the session and its charges they share and how alike their power and energy are
+    /// (up to 3), and, for a session going on, how alike its charger's power is now (up to 3 more).
     score: f64,
+    /// Enough to be the one on it ([`STRONG_COVER_HERE`], [`STRONG_COVER_UNKNOWN`]): a weak case is never picked,
+    /// even alone (a car that unplugged just before, or charged where it is not known, is not the one).
+    strong: bool,
 }
 
-/// Each car's case for session `s` from its charges `chs` (`None` when no charge of it overlaps).
+/// A car's charges at the connector's place must share at least this much of the shorter of the session and them.
+const STRONG_COVER_HERE: f64 = 0.5;
+/// Charges whose place is not known (no position, or a connector without a place) must share this much, and their
+/// energy (or, without it, their power) be this alike to the session's.
+const STRONG_COVER_UNKNOWN: f64 = 0.8;
+const STRONG_ALIKE: f64 = 0.7;
+/// A car charging now whose place is not known: its charger's power this alike to the connector's.
+const STRONG_LIVE_POWER: f64 = 0.85;
+
+/// Each car's case for session `s` from its charges `chs` (none when no charge of it overlaps).
 fn cases(s: &Session, chs: &[(Charge, At)], cars: &[CarId]) -> Vec<Case> {
-    let len = s.end_ms.unwrap_or(s.last_ms).saturating_sub(s.start_ms).max(1) as f64;
+    let real = s.end_ms.unwrap_or(s.last_ms).saturating_sub(s.start_ms).max(1);
+    let len = real.max(60_000);
     let mut out = Vec::new();
     for &car in cars {
         let mine: Vec<(&Charge, At, u64)> = chs
             .iter()
             .filter(|(ch, _)| ch.car == car)
             .filter_map(|(ch, a)| overlap(s, ch).map(|o| (ch, *a, o)))
+            // (a charge that only touches the session, the car leaving just before or plugging in just after, is not
+            // part of it: each counted one shares at least half of the shorter of it and the session)
+            .filter(|(ch, _, o)| o.saturating_mul(2) >= ch.end_ms.saturating_sub(ch.start_ms).max(1).min(real))
             .collect();
         let Some((best, _, _)) = mine.iter().max_by_key(|x| x.2) else { continue };
-        // (a car asleep in the middle of a session has its charge in two: they are summed)
-        let covered = (mine.iter().map(|x| x.2).sum::<u64>() as f64 / len).min(1.0);
+        // (a car asleep in the middle of a session has its charge in two: they are summed; a session longer than the
+        // charge, the car left plugged in once full, is covered by a charge that lies within it)
+        let charged: u64 = mine.iter().map(|x| x.0.end_ms.saturating_sub(x.0.start_ms)).sum::<u64>().max(60_000);
+        let cover = (mine.iter().map(|x| x.2).sum::<u64>() as f64 / len.min(charged) as f64).min(1.0);
         let power = alike(s.power_peak_kw, mine.iter().filter_map(|x| x.0.power_max_kw).reduce(f64::max));
         let wall = s.energy_kwh();
         let pack: f64 = mine.iter().filter_map(|x| x.0.energy_used_kwh.or(x.0.energy_added_kwh)).sum();
         // (the pack takes less than the wall gives: up to a fifth goes in losses)
         let energy = alike(wall.map(|w| w * 0.9), (pack > 0.0).then_some(pack));
         let at = mine.iter().map(|x| x.1).max().unwrap_or(At::Unknown);
-        let score = covered + power.unwrap_or(0.5) + energy.unwrap_or(0.5);
-        out.push(Case { car, charge: Some((*best).clone()), at, score });
+        let strong = match at {
+            At::Here => cover >= STRONG_COVER_HERE,
+            _ => {
+                cover >= STRONG_COVER_UNKNOWN
+                    && match energy {
+                        Some(e) => e >= STRONG_ALIKE,
+                        None => power.is_some_and(|p| p >= STRONG_LIVE_POWER),
+                    }
+            }
+        };
+        let score = cover + power.unwrap_or(0.5) + energy.unwrap_or(0.5);
+        out.push(Case { car, charge: Some((*best).clone()), at, score, strong });
     }
     out
 }
@@ -219,14 +247,18 @@ fn live_cases(e: &Engine, place: Option<&model::Place>, power_kw: Option<f64>, c
             continue;
         }
         let power = alike(power_kw, v.charge.power_kw.as_ref().map(|p| p.value));
-        out.push(Case { car, charge: None, at: here, score: 1.0 + power.unwrap_or(0.5) * 2.0 });
+        // (at the place: it; where it is not known, only with the connector's power)
+        let strong = here == At::Here || power.is_some_and(|p| p >= STRONG_LIVE_POWER);
+        out.push(Case { car, charge: None, at: here, score: 1.0 + power.unwrap_or(0.5) * 2.0, strong });
     }
     out
 }
 
-/// The car of a session no admin gave one, from the cases: one car, or of several the one at the place when only it
-/// is known to be, else the clear best match; `Err` says why there is none.
-fn pick(mut cases: Vec<Case>) -> Result<Case, Why> {
+/// The car of a session no admin gave one, from the cases: of the strong ones, one car, or of several the one at the
+/// place when only it is known to be, else the clear best match; `Err` says why there is none (no strong case at
+/// all: no charge fits).
+fn pick(cases: Vec<Case>) -> Result<Case, Why> {
+    let mut cases: Vec<Case> = cases.into_iter().filter(|c| c.strong).collect();
     if cases.is_empty() {
         return Err(Why::NoCharge);
     }
@@ -284,6 +316,7 @@ pub(super) fn attributed(
                             Some(x) => {
                                 // (its charge and its live values both say it)
                                 x.score += l.score;
+                                x.strong |= l.strong;
                                 x.at = x.at.max(l.at);
                             }
                             None => found.push(l),
@@ -326,8 +359,9 @@ pub fn remember(e: &Engine, svc: &WallConnectorService, now_ms: u64) {
 /// How long after it ended a session's car is looked for to be kept ([`remember`]): the cars' charges may come
 /// late (TeslaFi's polls, a car's logs sent once it is home).
 pub const REMEMBER_FOR_MS: u64 = 3 * DAY_MS;
-/// A session's car is kept only once it ended this long ago (its charge's end has come in).
-pub const SETTLE_MS: u64 = 15 * 60_000;
+/// A session's car is kept only once it ended this long ago: the cars' charges have come in (TeslaFi's polls, a
+/// car's logs sent once it is home), so a car that left just before is not kept for want of the right one's.
+pub const SETTLE_MS: u64 = 2 * 3_600_000;
 
 fn round(x: f64, places: i32) -> f64 {
     (x * 10f64.powi(places)).round() / 10f64.powi(places)
@@ -462,8 +496,7 @@ fn build(
         };
         return Err(ApiError::bad_input("group", &format!("At most {MAX_BUCKETS} bars a report.{ask}")));
     };
-    let all_cars = engine::query::all_cars(e).unwrap_or_default();
-    let sees_every = all_cars.iter().all(|c| v.sees(*c));
+    let sees_every = v.sees_every_car();
     // (an unknown car's sessions may be any car's: for an account that sees every car only, admin or not)
     let sees_all = sees_every;
     let rows: Vec<Attributed> =
