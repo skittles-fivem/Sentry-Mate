@@ -103,7 +103,10 @@ fn minute(i: u64, c: &Charge) -> (String, Vec<u8>, Vec<u8>) {
         log += &frame(t + 6, &[("BMS_nominalFullPackEnergy", 78.0)]);
         log += &frame(t + 7, &[("BMS_energyBuffer", 3.0), ("BMS_energyToChargeComplete", c.to_go)]);
         // the coolant at the battery's inlet (0x321, vehicle bus)
-        log += &frame(t + 8, &[("VCFRONT_tempCoolantBatInlet", 24.5)]);
+        log += &frame(t + 8, &[("VCFRONT_tempCoolantBatInlet", 24.5), ("VCFRONT_tempCoolantPTInlet", 30.0)]);
+        // the 12 V system: the DC-DC converter's output, the 12 V battery charging
+        log += &frame(t + 9, &[("PCS_dcdcLvBusVolt", 14.25), ("PCS_dcdcLvOutputCurrent", 21.5)]);
+        log += &frame(t + 9, &[("v12vBattCurrent261", 1.25)]);
     }
     let stamp = chrono::DateTime::from_timestamp_millis(start as i64).unwrap().format("%Y%m%dT%H%M%SZ");
     let name = format!("{KEY}_{stamp}_{}.log.xz", i + 1);
@@ -209,6 +212,14 @@ fn a_charge_on_the_can_bus_alone_has_its_energy_and_its_time() {
         let inlet = json(&now.battery_inlet_c);
         assert_eq!(inlet["value"], 24.5, "{inlet}");
         assert!(inlet["at_ms"].as_u64().unwrap().abs_diff(at) < 5_000, "{inlet}");
+        let got = |v: &Option<query::now::V<f64>>| v.as_ref().map(|v| v.value);
+        assert_eq!(got(&now.powertrain_inlet_c), Some(30.0));
+        assert_eq!(
+            (got(&now.lv_dcdc_v), got(&now.lv_dcdc_a), got(&now.lv_battery_a)),
+            (Some(14.3), Some(21.5), Some(1.3))
+        );
+        // a parked car's drive units and speeds: never sent here, so none
+        assert_eq!((got(&now.rear_motor_kw), got(&now.set_speed_kph), got(&now.speed_limit_kph)), (None, None, None));
     });
 }
 

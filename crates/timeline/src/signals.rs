@@ -106,9 +106,20 @@ pub(crate) enum Field {
     AccessoryPower,
     ParkBrake,
     BattInletTemp,
+    PtInletTemp,
+    RearMotorPower,
+    FrontMotorPower,
+    RearMotorTemp,
+    FrontMotorTemp,
+    LvDcdcAmps,
+    LvDcdcVolts,
+    LvBattAmps,
+    SetSpeed,
+    SpeedLimit,
+    DistanceMiles,
 }
 
-pub(crate) const FIELDS: usize = Field::BattInletTemp as usize + 1;
+pub(crate) const FIELDS: usize = Field::DistanceMiles as usize + 1;
 
 /// How a signal's value is read.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -297,6 +308,28 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     (F::ParkBrake, "EPBRunitStatus228", Named(Names::Epb)),
     // 0x321 VCFRONT_sensors (vehicle bus, 1 s): the coolant at the battery's inlet; 1023 is SNA
     (F::BattInletTemp, "VCFRONT_tempCoolantBatInlet", Number(Q::Temperature, -40.0, 85.0)),
+    // the coolant at the powertrain's inlet, the same message; 2047 is SNA
+    (F::PtInletTemp, "VCFRONT_tempCoolantPTInlet", Number(Q::Temperature, -40.0, 200.0)),
+    // each drive unit's power, kW (positive driving, negative regenerating), as Sentry Six Manager reads them
+    (F::RearMotorPower, "RearPower266", Number(Q::Power, -500.0, 500.0)),
+    (F::FrontMotorPower, "FrontPower2E5", Number(Q::Power, -512.0, 511.5)),
+    // each drive unit's stator end winding (multiplexed debug pages; raw 255, 215 °C, is no reading), the legacy
+    // Model S/X's motor temperature after it
+    (F::RearMotorTemp, "DIR_statorEndWindingTemp", Number(Q::Temperature, -40.0, 214.0)),
+    (F::RearMotorTemp, "MotorTemp306", Number(Q::Temperature, -40.0, 214.0)),
+    (F::FrontMotorTemp, "DIF_statorEndWindingTemp", Number(Q::Temperature, -40.0, 214.0)),
+    // the 12 V system: the DC-DC converter's output current and bus voltage, the 12 V battery's own current
+    // (positive charging it)
+    (F::LvDcdcAmps, "PCS_dcdcLvOutputCurrent", Number(Q::Current, 0.0, 400.0)),
+    (F::LvDcdcVolts, "PCS_dcdcLvBusVolt", Number(Q::Voltage, 0.0, 40.0)),
+    (F::LvBattAmps, "v12vBattCurrent261", Number(Q::Current, -163.84, 163.835)),
+    // the cruise / Autopilot set speed, km/h (4095 is SNA)
+    (F::SetSpeed, "DAS_setSpeed", Number(Q::Speed, 0.0, 409.4)),
+    // the speed limit in the car's own display units (kph/mph: UI_distanceUnits says which); 0 is UNKNOWN_SNA and
+    // 31 (155) NONE
+    (F::SpeedLimit, "DAS_fusedSpeedLimit", Number(Q::Plain, 5.0, 150.0)),
+    (F::SpeedLimit, "UI_mppSpeedLimit", Number(Q::Plain, 5.0, 150.0)),
+    (F::DistanceMiles, "UI_distanceUnits", Flag),
     (F::KeepClimate, "UI_hvacReqKeepClimateOn", Named(Names::KeepClimate)),
     // the left body controller (0x102) has the left doors, the right one (0x103) the right doors and the trunk
     (F::DoorFl, "VCLEFT_frontLatchStatus", Named(Names::Latch)),
@@ -700,6 +733,7 @@ mod tests {
             "MCU_longitude",
             "MCU_gpsAccuracy",
             "MCU_elevation",
+            "MotorTemp306",
             // emptied by override.dbc (0x123 is paged on recent firmware): tire_low uses the recommended pressures
             "UI_a014_TPMSSoftWarning",
         ];
@@ -766,6 +800,12 @@ mod tests {
         assert_eq!(inlet.read(24.5), Some(24.5));
         assert_eq!(inlet.read(-40.0), Some(-40.0));
         assert_eq!(inlet.read(87.875), None, "SNA");
+        assert_eq!(t.cand("VCFRONT_tempCoolantPTInlet").read(215.875), None, "SNA");
+        assert_eq!(t.cand("DAS_setSpeed").read(409.5), None, "SNA");
+        assert_eq!(t.cand("DAS_setSpeed").read(104.6), Some(104.6));
+        let limit = t.cand("DAS_fusedSpeedLimit");
+        assert_eq!((limit.read(0.0), limit.read(155.0), limit.read(65.0)), (None, None, Some(65.0)), "SNA, NONE");
+        assert_eq!(t.cand("DIR_statorEndWindingTemp").read(215.0), None, "255: no reading");
         let paint = t.cand("GTW_exteriorColor");
         assert_eq!((paint.label(6.0), paint.label(4.0)), ("pearl_white".to_string(), "code_4".to_string()));
         let dest = t.cand("UI_energyAtDestination");

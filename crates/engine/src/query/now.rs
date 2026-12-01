@@ -162,6 +162,22 @@ pub struct NowView {
     pub battery_c: Option<V<f64>>,
     /// The coolant at the battery's inlet (CAN only: no API input sends it), °C, last known with its time.
     pub battery_inlet_c: Option<V<f64>>,
+    /// The values below are CAN's alone (no API input sends them), each last known with its own time.
+    /// The coolant at the powertrain's inlet, °C.
+    pub powertrain_inlet_c: Option<V<f64>>,
+    /// Each drive unit's power, kW (positive driving).
+    pub rear_motor_kw: Option<V<f64>>,
+    pub front_motor_kw: Option<V<f64>>,
+    /// Each drive unit's stator end winding temperature, °C.
+    pub rear_motor_c: Option<V<f64>>,
+    pub front_motor_c: Option<V<f64>>,
+    /// The 12 V system: the DC-DC converter's output current (A) and bus voltage (V), the 12 V battery's current (A, positive charging it).
+    pub lv_dcdc_a: Option<V<f64>>,
+    pub lv_dcdc_v: Option<V<f64>>,
+    pub lv_battery_a: Option<V<f64>>,
+    /// The cruise / Autopilot set speed and the speed limit the car knows, km/h.
+    pub set_speed_kph: Option<V<f64>>,
+    pub speed_limit_kph: Option<V<f64>>,
     pub setpoint_left_c: Option<V<f64>>,
     pub setpoint_right_c: Option<V<f64>>,
     pub lv_v: Option<V<f64>>,
@@ -967,6 +983,16 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
         cabin_c: vf(s.inside_temp_c, 1, t("inside_temp_c")),
         battery_c: vf(s.battery_temp_c, 1, t("battery_temp_c")),
         battery_inlet_c: vf(s.extra.battery_inlet_c, 1, t("extra.battery_inlet_c")),
+        powertrain_inlet_c: vf(s.extra.powertrain_inlet_c, 1, t("extra.powertrain_inlet_c")),
+        rear_motor_kw: vf(s.extra.rear_motor_kw, 1, t("extra.rear_motor_kw")),
+        front_motor_kw: vf(s.extra.front_motor_kw, 1, t("extra.front_motor_kw")),
+        rear_motor_c: vf(s.extra.rear_motor_c, 1, t("extra.rear_motor_c")),
+        front_motor_c: vf(s.extra.front_motor_c, 1, t("extra.front_motor_c")),
+        lv_dcdc_a: vf(s.extra.lv_dcdc_a, 1, t("extra.lv_dcdc_a")),
+        lv_dcdc_v: vf(s.extra.lv_dcdc_v, 1, t("extra.lv_dcdc_v")),
+        lv_battery_a: vf(s.extra.lv_battery_a, 1, t("extra.lv_battery_a")),
+        set_speed_kph: vf(s.extra.set_speed_kph, 1, t("extra.set_speed_kph")),
+        speed_limit_kph: vf(s.extra.speed_limit_kph, 1, t("extra.speed_limit_kph")),
         setpoint_left_c: None,
         setpoint_right_c: None,
         lv_v: vf(s.lv_voltage_v, 2, t("lv_voltage_v")),

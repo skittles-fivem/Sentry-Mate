@@ -268,3 +268,8 @@
 .temp-snow .ico { width: round(1rem, var(--e)); height: round(1rem, var(--e)); stroke-width: 1.7; }
 .temp-row.is-high .temp-val { color: var(--warm-ink); }
 .temp-note { margin: round(0.375rem, var(--e)) 0 0; font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); --LH: round(calc(1.4 * 1em), 2px); }
+
+/* a Vehicle value of several pieces (the speed with its set speed and limit, the drive units): wraps between the
+   pieces, never inside one */
+.kv dd:has(.kv-pieces) { white-space: normal; min-width: 0; max-width: 100%; }
+.kv-pieces > span:not(.kv-sep) { white-space: nowrap; }
