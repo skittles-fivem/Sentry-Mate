@@ -255,8 +255,17 @@ async fn the_values_as_json_and_text_in_the_units_asked_for() {
     assert_eq!(have, want);
     for s in a["stats"].as_object().unwrap().values() {
         let k: Vec<&str> = s.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(k, ["label", "text", "unit", "value"], "{s}");
+        assert_eq!(k, ["at_ms", "label", "text", "unit", "value"], "{s}");
+        // when the car said it: none without a value, never after the answer's newest value
+        if s["value"].is_null() {
+            assert_eq!(s["at_ms"], Value::Null, "{s}");
+        } else if let Some(t) = s["at_ms"].as_u64() {
+            assert!(t <= a["at_ms"].as_u64().unwrap(), "{s}");
+        }
     }
+    assert_eq!(a["stats"]["battery"]["at_ms"], a["at_ms"]);
+    assert_eq!(a["stats"]["batteryTemp"]["at_ms"], a["at_ms"]);
+    assert_eq!(a["stats"]["software"]["at_ms"], Value::Null, "a version is no reading");
     assert_eq!(a["stats"]["battery"]["text"], "64%");
     assert_eq!(a["stats"]["batteryTemp"]["text"], "21.0 °C");
     assert_eq!(a["stats"]["batteryInletTemp"]["text"], "19.4 °C");
@@ -658,20 +667,21 @@ async fn a_waiting_request_waits_on_through_a_now_with_nothing_newer() {
     assert!(t.elapsed() >= std::time::Duration::from_millis(900), "answered after {:?}", t.elapsed());
 }
 
-/// A waiting request that newer values end counts once against the link's budget, so the deck's next values reach
-/// it with the minute's last request, and it is answered no sooner than WATCH_GAP_MS after it came.
+/// A waiting request counts once, against the waiting requests' own budget: the minute's plain requests all used, the
+/// deck's next values still reach it, no sooner than WATCH_GAP_MS after it came.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_waiting_request_counts_once_against_the_budget() {
+async fn a_waiting_request_counts_once_against_its_own_budget() {
     use web::resources::stream_deck::{PER_MINUTE, WATCH_GAP_MS};
     let d = deck().await;
     let mut admin = d.s.admin().await;
     let token = make(&mut admin, &["c1"]).await["token"].as_str().unwrap().to_string();
-    // a new minute: all but one of its requests
+    // a new minute: all of its plain requests
     d.s.advance(61_000);
     let at = d.read(READ, &token).await.json()["at_ms"].as_u64().unwrap();
-    for _ in 0..PER_MINUTE - 2 {
+    for _ in 0..PER_MINUTE - 1 {
         assert_eq!(d.read(&format!("{READ}/battery"), &token).await.status, 200);
     }
+    assert_eq!(d.read(READ, &token).await.status, 429);
     let c1 = *d.ids.iter().min().unwrap();
     let listening = d.engine.listeners();
     let newer = async {
@@ -687,8 +697,48 @@ async fn a_waiting_request_counts_once_against_the_budget() {
     assert_eq!(r.status, 200, "{:?}", r.code());
     assert!(r.json()["at_ms"].as_u64() > Some(at), "{}", r.json());
     assert!(t.elapsed() >= std::time::Duration::from_millis(WATCH_GAP_MS - 100), "answered after {:?}", t.elapsed());
-    // that was the minute's last
+    // newer values already: answered with them after the gap, not at the end of the wait
+    let t = std::time::Instant::now();
+    let r = d.read(&format!("{READ}?after_ms={at}&wait=5"), &token).await;
+    assert_eq!(r.status, 200, "{:?}", r.code());
+    assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+    // the plain budget is still used up
     assert_eq!(d.read(READ, &token).await.status, 429);
+}
+
+/// A Now that lands between a deck's last answer and its next waiting request (inside the CACHE_MS a plain answer is
+/// kept) is answered at once: the waiting request never answers from the kept answer, so it is not one update late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_that_came_before_the_waiting_request_is_not_missed() {
+    let d = deck().await;
+    let mut admin = d.s.admin().await;
+    let token = make(&mut admin, &["c1"]).await["token"].as_str().unwrap().to_string();
+    // the deck's last answer, kept for CACHE_MS (the server's clock does not move here)
+    let a = d.read(READ, &token).await.json();
+    let at = a["at_ms"].as_u64().unwrap();
+    let c1 = *d.ids.iter().min().unwrap();
+    let next = at / 1_000 * 1_000 + 1_000;
+    d.engine.feed_points(
+        model::Input::TeslaApi,
+        c1,
+        vec![Sample { t_ms: next, soc: Some(63.0), ..Sample::default() }],
+        Vec::new(),
+    );
+    // the engine has it before the deck asks again
+    let t = std::time::Instant::now();
+    while engine::query::now::now_view(&d.engine, c1).unwrap().at_ms != Some(next) {
+        assert!(t.elapsed() < std::time::Duration::from_secs(10), "the engine never took the value");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // a plain request inside CACHE_MS still has the kept answer
+    assert_eq!(d.read(&format!("{READ}/battery"), &token).await.text(), "64%");
+    let t = std::time::Instant::now();
+    let b = d.read(&format!("{READ}?after_ms={at}&wait=5"), &token).await.json();
+    assert_eq!(b["at_ms"].as_u64(), Some(next), "{b}");
+    assert!(t.elapsed() < std::time::Duration::from_secs(2), "answered after {:?}: an update late", t.elapsed());
+    for s in b["stats"].as_object().unwrap().values() {
+        assert!(s["at_ms"].as_u64().is_none_or(|t| t <= next), "{s}");
+    }
 }
 
 /// An admin of some cars (Blue, c1) sees of the server's one link only their own cars, and while it reads another car

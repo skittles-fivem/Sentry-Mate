@@ -9,7 +9,9 @@
 //
 // Node, not Stream Deck's browser, so it can trust Sentry Mate's own certificate without installing it: the link
 // carries a pin (pin=cert:<SHA-256 of the server's certificate>). Every connection's certificate is checked against
-// the pin before the token is sent; a connection whose certificate is another is closed with nothing sent. Without a
+// the pin before the token is sent; a connection whose certificate is another is closed with nothing sent. A checked
+// connection is kept for the next requests to the same server and pin (keep-alive), so a new value costs no new
+// handshake. Without a
 // pin (a certificate this computer already trusts): Node's usual checks. HTTPS only: plain http is refused before
 // any connection, except to this computer itself (127.0.0.1 or ::1).
 //
@@ -101,13 +103,23 @@ function pinMatches(der, pin) {
   return want.length === 64 && crypto.timingSafeEqual(Buffer.from(fp), Buffer.from(want));
 }
 
+/** How long a kept connection may wait unused before it is closed (ms): below the server's 20 s wait for a request. */
+const IDLE_MS = 15000;
+/** Kept connections per server and pin, at most (one for the car's values, one for the Wall Connectors'). */
+const IDLE_MAX = 2;
+/** `<host>|<port>|<pin>` -> unused TLS connections, each checked against that pin when it was opened. */
+const idle = new Map();
+
 /** A TLS socket to the server whose certificate is the pinned one; else an error, with nothing sent. */
 function pinnedSocket(u, pin) {
   return new Promise((resolve, reject) => {
     const host = u.hostname.replace(/^\[|\]$/g, '');
     // (not checked by Node's list of authorities: the pin is the check, before a byte of the request goes out)
     const s = tls.connect({ host, port: Number(u.port) || 443, servername: net.isIP(host) ? undefined : host, rejectUnauthorized: false, ALPNProtocols: ['http/1.1'] });
-    s.setTimeout(TIMEOUT_MS, () => s.destroy(new Error('timeout')));
+    s.setTimeout(TIMEOUT_MS);
+    s.on('timeout', () => s.destroy(new Error('timeout')));
+    // (always heard: an error of a kept connection while it waits unused only closes it)
+    s.on('error', () => {});
     s.once('secureConnect', () => {
       const raw = s.getPeerCertificate()?.raw;
       if (!pinMatches(raw, pin)) { s.destroy(); reject(fail('cert changed', 'not the pinned certificate')); return; }
@@ -117,53 +129,165 @@ function pinnedSocket(u, pin) {
   });
 }
 
-/** GET over an already open (and checked) connection: { status, body }. Written by hand: Node's clients would check
- * the certificate again by the computer's own list, and refuse the server's own. */
-function getOver(u, path, socket, headers) {
+/** One HTTP/1.1 answer at the start of `buf`: null while it is not whole yet; else { status, headers, body, keep }
+ * (keep: the connection may carry the next request: the answer's end was known by its Content-Length or its chunks,
+ * nothing came after it, and the server did not say close). `ended`: the server closed the connection, so an answer
+ * without a length ends there, and one cut short is an error. */
+function parseAnswer(buf, ended) {
+  const more = () => { if (ended) throw new Error('cut short'); return null; };
+  let at = 0;
+  for (;;) {
+    const end = buf.indexOf('\r\n\r\n', at);
+    if (end < 0) { if (ended) throw new Error('no answer'); return null; }
+    const lines = buf.subarray(at, end).toString('latin1').split('\r\n');
+    const m = /^HTTP\/1\.([01]) (\d{3})/.exec(lines[0]);
+    if (!m) throw new Error('no answer');
+    const status = Number(m[2]);
+    const headers = {};
+    for (const l of lines.slice(1)) {
+      const i = l.indexOf(':');
+      if (i > 0) headers[l.slice(0, i).trim().toLowerCase()] = l.slice(i + 1).trim();
+    }
+    const from = end + 4;
+    // (an interim answer: the real one follows)
+    if (status >= 100 && status < 200) { at = from; continue; }
+    const conn = String(headers.connection || '');
+    const close = /(^|,)\s*close\s*(,|$)/i.test(conn) || (m[1] === '0' && !/keep-alive/i.test(conn));
+    const done = (body, used) => ({ status, headers, body: body.toString('utf8'), keep: !close && used === buf.length });
+    if (status === 204 || status === 304) return done(Buffer.alloc(0), from);
+    if (/chunked/i.test(headers['transfer-encoding'] || '')) {
+      const parts = [];
+      let i = from;
+      for (;;) {
+        const nl = buf.indexOf('\r\n', i);
+        if (nl < 0) return more();
+        const n = parseInt(buf.subarray(i, nl).toString('latin1').split(';')[0].trim(), 16);
+        if (!Number.isFinite(n) || n < 0) throw new Error('bad answer');
+        if (n === 0) {
+          // the last chunk, then its trailers (none: the empty line at once)
+          const t = buf.indexOf('\r\n\r\n', nl);
+          return t < 0 ? more() : done(Buffer.concat(parts), t + 4);
+        }
+        if (buf.length < nl + 2 + n + 2) return more();
+        parts.push(buf.subarray(nl + 2, nl + 2 + n));
+        i = nl + 2 + n + 2;
+      }
+    }
+    if (headers['content-length'] !== undefined) {
+      const n = Number(headers['content-length']);
+      if (!Number.isInteger(n) || n < 0) throw new Error('bad answer');
+      return buf.length < from + n ? more() : done(buf.subarray(from, from + n), from + n);
+    }
+    // no length: the answer ends where the connection does, and the connection with it
+    if (!ended) return null;
+    return { status, headers, body: buf.subarray(from).toString('utf8'), keep: false };
+  }
+}
+
+/** A connection whose answer is read whole, kept for the next request to the same server and pin (closed after
+ * IDLE_MS unused, or when the server closes it; it never keeps the plugin running). */
+function keep(key, s) {
+  const list = idle.get(key) || [];
+  if (s.destroyed || list.length >= IDLE_MAX) { s.destroy(); return; }
+  s.setTimeout(IDLE_MS);
+  s.unref();
+  if (!s.smKept) {
+    s.smKept = true;
+    s.on('close', () => {
+      const l = idle.get(key);
+      const i = l ? l.indexOf(s) : -1;
+      if (i >= 0) l.splice(i, 1);
+      if (l && !l.length) idle.delete(key);
+    });
+  }
+  list.push(s);
+  idle.set(key, list);
+}
+
+/** GET over an open (and checked) connection: { status, headers, body }; the connection is kept for the next request
+ * when the answer allows it (`key`), else closed. Written by hand: Node's clients would check the certificate again
+ * by the computer's own list, and refuse the server's own. An error says `unanswered` when not a byte came back. */
+function getOver(u, path, socket, headers, key) {
   return new Promise((resolve, reject) => {
     let buf = Buffer.alloc(0);
-    const done = () => {
-      const end = buf.indexOf('\r\n\r\n');
-      if (end < 0) { reject(new Error('no answer')); return; }
-      const head = buf.subarray(0, end).toString('latin1');
-      const status = Number((/^HTTP\/1\.[01] (\d{3})/.exec(head) || [])[1]);
-      let body = buf.subarray(end + 4);
-      if (/\r\ntransfer-encoding:\s*chunked/i.test(head)) {
-        const parts = [];
-        let i = 0;
-        for (;;) {
-          const nl = body.indexOf('\r\n', i);
-          if (nl < 0) break;
-          const n = parseInt(body.subarray(i, nl).toString('latin1'), 16);
-          if (!n) break;
-          parts.push(body.subarray(nl + 2, nl + 2 + n));
-          i = nl + 2 + n + 2;
-        }
-        body = Buffer.concat(parts);
+    let over = false;
+    const finish = (err, res) => {
+      if (over) return;
+      over = true;
+      socket.off('data', onData);
+      socket.off('end', onEnd);
+      socket.off('close', onEnd);
+      socket.off('error', onError);
+      if (err) {
+        socket.destroy();
+        if (!buf.length) err.unanswered = true;
+        reject(err);
+        return;
       }
-      resolve({ status, body: body.toString('utf8') });
+      if (res.keep && key) keep(key, socket); else socket.destroy();
+      resolve({ status: res.status, headers: res.headers, body: res.body });
     };
-    socket.setTimeout(TIMEOUT_MS, () => socket.destroy(new Error('timeout')));
-    socket.on('data', (d) => { buf = Buffer.concat([buf, d]); if (buf.length > 2_000_000) socket.destroy(new Error('too big')); });
-    socket.on('end', done);
-    socket.on('error', reject);
+    const step = (ended) => {
+      if (over) return;
+      let r = null;
+      try { r = parseAnswer(buf, ended); } catch (e) { finish(e); return; }
+      if (r) finish(null, r);
+    };
+    function onData(d) {
+      buf = Buffer.concat([buf, d]);
+      if (buf.length > 2_000_000) finish(new Error('too big')); else step(false);
+    }
+    function onEnd() { step(true); }
+    function onError(e) { finish(e); }
+    socket.ref();
+    socket.setTimeout(TIMEOUT_MS);
+    socket.on('data', onData);
+    socket.on('end', onEnd);
+    socket.on('close', onEnd);
+    socket.on('error', onError);
     const extra = Object.entries(headers).map(([k, v]) => `${k}: ${v}\r\n`).join('');
-    socket.write(`GET ${path} HTTP/1.1\r\nHost: ${u.host}\r\nAccept: application/json\r\nConnection: close\r\n${extra}\r\n`);
+    socket.write(`GET ${path} HTTP/1.1\r\nHost: ${u.host}\r\nAccept: application/json\r\nConnection: keep-alive\r\n${extra}\r\n`);
   });
 }
 
-/** GET with Node's own checks (a certificate this computer trusts; http to this computer only). */
-function getPlain(u, path, headers) {
+/** GET over a pinned connection: a kept one when there is one (it was checked against this pin when it was opened),
+ * else a new one, checked before the token goes out. */
+async function pinnedGet(u, path, pin, headers) {
+  const key = `${u.hostname}|${Number(u.port) || 443}|${norm(pin.fp)}`;
+  const list = idle.get(key);
+  while (list && list.length) {
+    const s = list.pop();
+    if (!list.length) idle.delete(key);
+    if (s.destroyed || !s.writable) continue;
+    try {
+      return await getOver(u, path, s, headers, key);
+    } catch (err) {
+      // the server closed the kept connection as it was used: asked again on a new one (a GET may be)
+      if (!err.unanswered || err.message === 'timeout') throw err;
+    }
+  }
+  return getOver(u, path, await pinnedSocket(u, pin), headers, key);
+}
+
+/** Node's own clients, keeping their connections between requests. */
+const AGENTS = { 'http:': new http.Agent({ keepAlive: true, maxSockets: 4, timeout: IDLE_MS }), 'https:': new https.Agent({ keepAlive: true, maxSockets: 4, timeout: IDLE_MS }) };
+
+/** GET with Node's own checks (a certificate this computer trusts; http to this computer only): { status, headers,
+ * body }. A kept connection the server closed as it was used is asked again once on a new one. */
+function getPlain(u, path, headers, again = true) {
   return new Promise((resolve, reject) => {
     const lib = u.protocol === 'http:' ? http : https;
-    const req = lib.request(new URL(path, u.origin), { method: 'GET', headers: { Accept: 'application/json', ...headers } }, (res) => {
+    const req = lib.request(new URL(path, u.origin), { method: 'GET', agent: AGENTS[u.protocol], headers: { Accept: 'application/json', ...headers } }, (res) => {
       let body = '';
       res.setEncoding('utf8');
       res.on('data', (c) => { body += c; });
-      res.on('end', () => resolve({ status: res.statusCode, body }));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
     });
     req.setTimeout(TIMEOUT_MS, () => req.destroy(new Error('timeout')));
-    req.on('error', reject);
+    req.on('error', (err) => {
+      if (again && req.reusedSocket && err.code === 'ECONNRESET') resolve(getPlain(u, path, headers, false));
+      else reject(err);
+    });
     req.end();
   });
 }
@@ -213,8 +337,13 @@ async function fetchJson(cfg, pathOf) {
   const path = pathOf(u, cfg);
   const headers = { Authorization: `Bearer ${cfg.token}` };
   try {
-    const r = u.protocol === 'https:' && pin ? await getOver(u, path, await pinnedSocket(u, pin), headers) : await getPlain(u, path, headers);
-    if (r.status !== 200) return { error: answerError(r.status, r.body) };
+    const r = u.protocol === 'https:' && pin ? await pinnedGet(u, path, pin, headers) : await getPlain(u, path, headers);
+    if (r.status !== 200) {
+      const error = answerError(r.status, r.body);
+      // (the server's Retry-After on 429, in seconds: the plugin waits that long before it asks again)
+      const after = Number(r.headers?.['retry-after']);
+      return r.status === 429 && Number.isFinite(after) && after > 0 ? { error, retryAfter: Math.min(after, 3600) } : { error };
+    }
     return { data: JSON.parse(r.body) };
   } catch (err) {
     return { error: err.short || (/certificate|self[- ]signed|CERT|VERIFY|SIGNATURE/i.test(String(err.code || err.message)) ? 'cert?' : 'can\'t reach') };
@@ -441,7 +570,18 @@ function wallConnectorFace(cfg, key, last) {
   const s = d.stats?.[value];
   if (!s || s.value == null) return { title: named, value: '—', unit: '', foot: d.at_ms ? 'no value' : 'no data yet', dim: true };
   const p = parts(s);
-  return { title: named, value: p.value, unit: p.unit, foot: age(d.age_s), dim: !!d.stale, ink: null };
+  return { title: named, value: p.value, unit: p.unit, foot: age(d.age_s), dim: !!d.stale || d.age_s > OLD_S, ink: null };
+}
+
+/** How old a key's value may be before the key is drawn dimmed with its age (s). */
+const OLD_S = 120;
+
+/** How old a stat's own value is (s) by the server's clock: the answer's age, and how much older the stat's own
+ * `at_ms` is than the answer's newest value; the answer's age for a stat that does not say when (null without). */
+function statAge(d, s) {
+  if (!Number.isFinite(d?.age_s)) return null;
+  if (!Number.isFinite(s?.at_ms) || !Number.isFinite(d?.at_ms)) return d.age_s;
+  return d.age_s + Math.max(0, Math.round((d.at_ms - s.at_ms) / 1000));
 }
 
 /** What a key draws, as words: { title, value, unit, foot, dim, warn, error, ink } (its picture: picture()). */
@@ -455,18 +595,33 @@ function keyFace(cfg, stat, last) {
   const s = d.stats?.[stat];
   if (!s || s.value == null) return { title, value: '—', unit: '', foot: d.at_ms ? 'no value' : 'no data yet', dim: true };
   const p = parts(s);
-  const live = d.live === true && !d.stale;
-  return { title, value: p.value, unit: p.unit, foot: live ? 'LIVE' : age(d.age_s), dim: !!d.stale, ink: stat === 'state' ? STATE_INK[p.value] : null, live };
+  // a value older than OLD_S (one that stopped coming while the car's others go on, too): dimmed, with its own age,
+  // and not LIVE even in a live answer (the stream does not carry it)
+  const own = statAge(d, s);
+  const old = own != null && own > OLD_S;
+  const live = d.live === true && !d.stale && !old;
+  return { title, value: p.value, unit: p.unit, foot: live ? 'LIVE' : age(old ? own : d.age_s), dim: !!d.stale || old, ink: stat === 'state' ? STATE_INK[p.value] : null, live };
 }
 
+/** After an error that may pass, a kind is asked again after this (ms), doubling each time up to RETRY_MAX_MS (or
+ * after the server's Retry-After on 429). */
+const RETRY_MS = 500;
+const RETRY_MAX_MS = 5000;
+/** Whether an error may pass by itself (the server out of reach, busy or starting): asked again soon. Others (a wrong
+ * token, the link off, another certificate) only on the timer. */
+const passing = (error) => error === 'can\'t reach' || error === 'busy' || error === 'not ready' || /^HTTP (408|5\d\d)$/.test(String(error));
+
 // watch: after each answer, ask again at once with its at_ms, and the server answers as soon as newer values come
-// (or after WAIT_S): the keys show new data within a second of the server having it. A server that answers such a
-// request at once with nothing newer (one from before waiting requests) is asked on the timer only. The Wall
-// Connectors are not waited for: a waiting request asks for them too once the link's every has gone by since the last.
+// (or after WAIT_S): the keys show new data within a moment of the server having it. A server that answers such a
+// request at once with nothing newer (one from before waiting requests) is asked on the timer only. The car's values
+// and the Wall Connectors' are asked for apart, and each kind's keys are drawn as soon as its own answer comes. The
+// Wall Connectors are not waited for: they are asked for on the timer, and by a waiting request once the link's every
+// has gone by since the last. After an error that may pass, a kind is asked again after RETRY_MS, doubling to
+// RETRY_MAX_MS (or the server's Retry-After). A key's picture is sent only when it changed.
 // live: one stream (openLive) for every car key while any is on the deck; its answers replace the requests for the
 // car's values. It is opened again at once when the server ends it, after a pause (1 s, doubling to 30 s) when it
 // fails, and not again for this link when the server has none (then the requests above, as before).
-function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, setTimer = setInterval, clearTimer = clearInterval, watch = false, now = Date.now, live = null, later = setTimeout }) {
+function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, setTimer = setInterval, clearTimer = clearInterval, later = setTimeout, cancel = clearTimeout, watch = false, now = Date.now, live = null }) {
   const DEFAULTS = { server: '', token: '', pin: '', units: '', car: '', every: 5 };
   let cfg = { ...DEFAULTS };
   const keys = new Map(); // context -> { wc: false, stat } | { wc: true, connector, value }
@@ -474,8 +629,9 @@ function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, s
   let lastWc = null; // { data: { items } } | { error }: the link's Wall Connectors
   let lastWcAt = 0; // when lastWc was asked for
   let timer = null;
-  let asking = null;
   let gen = 0; // the settings' version: an answer to older ones is not shown, and asked again
+  // per kind: the request under way, and after an error that may pass, the wait before it is asked again
+  const run = { car: { asking: null, backoff: 0, hold: false, retry: null }, wc: { asking: null, backoff: 0, hold: false, retry: null } };
   let stream = null; // the open live stream: { close }
   let streaming = false; // it answered: the car's values come from it, not from requests
   let noLive = false; // this link's server has no live stream
@@ -487,6 +643,7 @@ function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, s
     ? { wc: true, connector: String(settings?.connector || ''), value: settings?.value || 'power' }
     : { wc: false, stat: settings?.stat || 'battery' });
   const any = (wc) => [...keys.values()].some((k) => k.wc === wc);
+  const every = () => Math.max(2, Math.min(300, Number(cfg.every) || 5)) * 1000;
 
   function draw(context) {
     const k = keys.get(context);
@@ -497,11 +654,13 @@ function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, s
     drawn.set(context, image);
     send({ event: 'setImage', context, payload: { image, target: 0 } });
   }
+  /** Every key, or only those of one kind (`wc`). */
+  const drawAll = (wc) => { for (const [c, k] of keys) if (wc === undefined || k.wc === wc) draw(c); };
   function stopLive() {
     if (stream) stream.close();
     stream = null;
     streaming = false;
-    if (retry) clearTimeout(retry);
+    if (retry) cancel(retry);
     retry = null;
   }
   function startLive() {
@@ -513,7 +672,7 @@ function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, s
         streaming = true;
         pause = 1000;
         last = { data };
-        drawAll();
+        drawAll(false);
       },
       onEnd: (why) => {
         if (mine !== gen) return;
@@ -521,45 +680,83 @@ function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, s
         streaming = false;
         if (why?.old) { noLive = true; ask(); return; }
         if (why?.again) { startLive(); return; }
-        if (why?.error) { last = { error: why.error }; drawAll(); }
+        if (why?.error) { last = { error: why.error }; drawAll(false); }
         retry = later(() => { retry = null; startLive(); }, pause);
         pause = Math.min(30_000, pause * 2);
       }
     });
   }
-  const drawAll = () => { for (const c of keys.keys()) draw(c); };
-  function ask(waiting) {
-    if (asking || !cfg.server || !cfg.token || !keys.size) return asking;
+  function stopRetries() {
+    for (const st of Object.values(run)) {
+      if (st.retry) cancel(st.retry);
+      Object.assign(st, { backoff: 0, hold: false, retry: null });
+    }
+  }
+  /** After an answer of a kind: an error that may pass asks that kind again soon (true); any other answer resets it. */
+  function retryAfter(kind, r) {
+    const st = run[kind];
+    if (!r?.error || !passing(r.error)) { st.backoff = 0; return false; }
+    st.backoff = st.backoff ? Math.min(RETRY_MAX_MS, st.backoff * 2) : RETRY_MS;
+    const ms = Number.isFinite(r.retryAfter) && r.retryAfter > 0 ? r.retryAfter * 1000 : st.backoff;
+    if (st.retry) cancel(st.retry);
+    st.hold = true;
+    const mine = gen;
+    st.retry = later(() => { st.retry = null; st.hold = false; if (mine === gen) ask(); }, ms);
+    return true;
+  }
+  function askCar(waiting) {
+    const st = run.car;
     const mine = gen;
     const after = waiting && Number.isFinite(last?.data?.at_ms) ? last.data.at_ms : undefined;
     const began = now();
-    const wcDue = !waiting || !lastWc || began - lastWcAt >= Math.max(2, Math.min(300, Number(cfg.every) || 5)) * 1000;
-    // one request for every car key (none while the live stream gives their values), one for every Wall Connector
-    // key (none when there is no key of that kind)
-    const cars = any(false) && !streaming ? Promise.resolve().then(() => fetch(cfg, after)).catch(() => ({ error: 'can\'t reach' })) : null;
-    const wcs = any(true) && wcDue ? Promise.resolve().then(() => fetchWc(cfg)).catch(() => ({ error: 'can\'t reach' })) : null;
-    asking = Promise.all([cars, wcs]).then(([r, w]) => {
-      asking = null;
+    st.asking = Promise.resolve().then(() => fetch(cfg, after)).catch(() => ({ error: 'can\'t reach' })).then((r) => {
+      st.asking = null;
       if (mine !== gen) return ask(); // the link changed meanwhile: ask with the new one
-      if (r) last = r;
-      if (w) { lastWc = w; lastWcAt = began; }
-      drawAll();
-      // a key of the other kind came while this was asked: its values are asked for now
-      if ((any(true) && !lastWc) || (any(false) && !last && !streaming)) return ask();
-      // values: wait for the next ones, unless this server answered a waiting request at once with nothing newer
-      const newer = after === undefined || (r?.data?.at_ms ?? -Infinity) > after;
-      if (watch && !live && r?.data && any(false) && (newer || now() - began >= 1000)) setImmediate(() => ask(true));
-      if (watch && live && noLive && r?.data && any(false) && (newer || now() - began >= 1000)) setImmediate(() => ask(true));
+      // (the live stream answered meanwhile: its values are the newer)
+      if (streaming) return undefined;
+      last = r;
+      drawAll(false);
+      if (retryAfter('car', r) || !r?.data) return undefined;
+      // values: wait for the next ones (unless the live stream gives them), unless this server answered a waiting
+      // request at once with nothing newer
+      const newer = after === undefined || (r.data.at_ms ?? -Infinity) > after;
+      if (watch && (!live || noLive) && any(false) && (newer || now() - began >= 1000)) setImmediate(() => ask(true));
       return undefined;
     });
-    return asking;
+    return st.asking;
+  }
+  function askWc() {
+    const st = run.wc;
+    const mine = gen;
+    const began = now();
+    st.asking = Promise.resolve().then(() => fetchWc(cfg)).catch(() => ({ error: 'can\'t reach' })).then((w) => {
+      st.asking = null;
+      if (mine !== gen) return ask();
+      lastWc = w;
+      lastWcAt = began;
+      drawAll(true);
+      retryAfter('wc', w);
+      return undefined;
+    });
+    return st.asking;
+  }
+  /** One request for every car key (none while the live stream gives their values), one for every Wall Connector key
+   * (none when there is no key of that kind, nor while that kind's request is under way or waits to be asked again
+   * after an error). */
+  function ask(waiting) {
+    if (!cfg.server || !cfg.token || !keys.size) return Promise.resolve();
+    const out = [];
+    if (any(false) && !streaming) out.push(run.car.asking || (run.car.hold ? null : askCar(waiting)));
+    const wcDue = !waiting || !lastWc || !!lastWc.error || now() - lastWcAt >= every();
+    if (any(true)) out.push(run.wc.asking || (run.wc.hold || !wcDue ? null : askWc()));
+    return Promise.all(out).then(() => undefined);
   }
   function schedule() {
     if (timer) clearTimer(timer);
     timer = null;
     if (!keys.size || !any(false)) stopLive();
-    if (!keys.size) return;
-    timer = setTimer(ask, Math.max(2, Math.min(300, Number(cfg.every) || 5)) * 1000);
+    if (!keys.size) { stopRetries(); return; }
+    timer = setTimer(() => ask(), every());
     startLive();
     ask();
   }
@@ -580,6 +777,7 @@ function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, s
       // (the whole settings each time: what is left out is not kept from before, a pin least of all)
       cfg = { ...DEFAULTS, ...(payload?.settings || {}) };
       gen++;
+      stopRetries();
       stopLive();
       noLive = false;
       pause = 1000;
@@ -589,6 +787,7 @@ function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, s
       schedule();
     } else if (event === 'willAppear') {
       keys.set(context, keyOf(action, payload?.settings));
+      // (shown again: Stream Deck may show its own picture on it meanwhile, so it is drawn whatever it showed)
       drawn.delete(context);
       draw(context);
       if (keys.size === 1) schedule(); else { startLive(); ask(); }
@@ -604,14 +803,14 @@ function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, s
       if (keys.get(context).wc ? !lastWc : !last) ask();
     } else if (event === 'keyDown') {
       // (a press while the stream is down tries it again at once)
-      if (retry) { clearTimeout(retry); retry = null; pause = 1000; }
+      if (retry) { cancel(retry); retry = null; pause = 1000; }
       startLive();
       ask();
     } else if (event === 'sendToPlugin' && payload?.request === 'connectors') {
       listConnectors(m);
     }
   }
-  return { onMessage, ask, stop: () => { if (timer) clearTimer(timer); stopLive(); } };
+  return { onMessage, ask, stop: () => { if (timer) clearTimer(timer); stopRetries(); stopLive(); } };
 }
 
 if (require.main === module) {
@@ -630,4 +829,4 @@ if (require.main === module) {
   plugin = createPlugin({ send: sd.send, watch: true, live: openLive });
 }
 
-module.exports = { createPlugin, openLive, livePath, sseReader, dechunker, fetchNow, fetchWallConnectors, nowPath, wallConnectorPath, wallConnectorFace, fit, answerError, pinMatches, parts, keyFace, picture, age, streamDeckSocket };
+module.exports = { createPlugin, openLive, livePath, sseReader, dechunker, fetchNow, fetchWallConnectors, nowPath, wallConnectorPath, wallConnectorFace, fit, answerError, pinMatches, parts, keyFace, picture, age, streamDeckSocket, parseAnswer, passing, statAge, OLD_S, RETRY_MS, RETRY_MAX_MS };

@@ -33,11 +33,18 @@
 //!   `after_ms` (the last answer's `at_ms`) the answer waits up to `wait` seconds ([`MAX_WAIT_S`] at most) for its
 //!   next live values, so a deck shows new data as soon as the server has it without asking every second. Only
 //!   values newer than `after_ms` end the wait; they are answered [`WATCH_GAP_MS`] after the request came at the
-//!   soonest, and the request counts once against [`PER_MINUTE`].
+//!   soonest (values that come meanwhile go with them), and the request counts once against its own
+//!   [`WATCH_PER_MINUTE`], not [`PER_MINUTE`]. Such a request is never answered from the kept answers: it listens for
+//!   the car's next values first and then reads the engine's values as they are, so a value that came between the
+//!   deck's last answer and this request is answered at once, not one update late.
+//!
+//! Each stat carries its own `at_ms` (when the car said that value; null without one), so a deck can tell a value
+//! that stopped coming from the rest of the car's values.
 //!
 //! The token is scoped to the cars the admin picked: an answer never names another car, not even its id. A `car=`
 //! that is not one of the link's cars answers as one that does not exist (`404 no_such_car`). The values are the
-//! car's Now ([`engine::query::now::now_view`]), worked out at most every [`CACHE_MS`]; no position is in them.
+//! car's Now ([`engine::query::now::now_view`]), worked out at most every [`CACHE_MS`] for a request that does not
+//! wait; no position is in them.
 //! Wrong tokens are counted per address ([`WRONG_FREE`] in [`WRONG_WINDOW_MS`], then `429`); the right token is never
 //! refused for them, and it may ask [`PER_MINUTE`] times a minute. HTTPS only, like every route (the guard's
 //! `https_only`); the link's `pin` is the SHA-256 of the server's own certificate, which the plugin checks before
@@ -94,9 +101,12 @@ pub const WRONG_WINDOW_MS: u64 = 10 * 60_000;
 /// The longest a request with `wait` waits for newer values (s): below the plugin's 8 s timeout.
 pub const MAX_WAIT_S: u64 = 6;
 /// A waiting request that newer values end is answered no sooner than this after it came (ms): a deck that asks
-/// again after each answer makes at most one request in this time, so a few decks on one link stay within
-/// [`PER_MINUTE`] while the car's values change every second.
-pub const WATCH_GAP_MS: u64 = 2_000;
+/// again after each answer makes at most one request in this time, and values that come in a burst are answered
+/// together.
+pub const WATCH_GAP_MS: u64 = 250;
+/// The right token may make this many waiting requests a minute (their own budget, beside [`PER_MINUTE`]): two decks
+/// asking again after each answer at the fastest [`WATCH_GAP_MS`] allows.
+pub const WATCH_PER_MINUTE: u32 = 2 * (60_000 / WATCH_GAP_MS) as u32;
 /// A token starts with this (so a leaked one is recognisable).
 pub const TOKEN_PREFIX: &str = "smd_";
 
@@ -128,6 +138,19 @@ struct Mem {
     wrong: HashMap<IpAddr, (u32, u64)>,
     /// The right token's requests this minute: (count, minute start).
     used: (u32, u64),
+    /// The right token's waiting requests this minute: (count, minute start).
+    watched: (u32, u64),
+}
+
+/// What a request counts against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Budget {
+    /// [`PER_MINUTE`].
+    Plain,
+    /// A waiting request: [`WATCH_PER_MINUTE`].
+    Watch,
+    /// Nothing: a waiting request's second answer (the same request).
+    Not,
 }
 
 /// A car's Now kept for [`CACHE_MS`] ([`Mem::views`]).
@@ -461,9 +484,20 @@ fn strike(wrong: &mut HashMap<IpAddr, (u32, u64)>, addr: IpAddr, now: u64) -> Re
     Ok(())
 }
 
-/// Checks the token (and the counters), under the lock; `count`: the request counts against [`PER_MINUTE`] (a
-/// waiting request's second answer does not: it is the same request). Blocking.
-fn admit(app: &AppState, ip: IpAddr, token: Option<&str>, count: bool) -> ApiResult<Link> {
+/// Counts one request against a budget of `limit` a minute: `Err(seconds to wait)` once the minute's are used.
+fn spend(used: &mut (u32, u64), limit: u32, now: u64) -> Result<(), u64> {
+    if now.saturating_sub(used.1) >= 60_000 {
+        *used = (0, now);
+    }
+    if used.0 >= limit {
+        return Err((used.1 + 60_000).saturating_sub(now).div_ceil(1000).max(1));
+    }
+    used.0 += 1;
+    Ok(())
+}
+
+/// Checks the token (and the counters), under the lock; `budget`: what the request counts against. Blocking.
+fn admit(app: &AppState, ip: IpAddr, token: Option<&str>, budget: Budget) -> ApiResult<Link> {
     let Some(link) = app.deck.link()? else { return Err(no_link()) };
     let now = app.now();
     let addr = crate::policy::address_key(ip);
@@ -479,34 +513,37 @@ fn admit(app: &AppState, ip: IpAddr, token: Option<&str>, count: bool) -> ApiRes
         }
         return Err(bad_token());
     }
-    if !count {
-        return Ok(link);
-    }
-    if now.saturating_sub(m.used.1) >= 60_000 {
-        m.used = (0, now);
-    }
-    if m.used.0 >= PER_MINUTE {
-        return Err(ApiError::throttled((m.used.1 + 60_000).saturating_sub(now).div_ceil(1000).max(1)));
-    }
-    m.used.0 += 1;
+    let spent = match budget {
+        Budget::Not => Ok(()),
+        Budget::Plain => spend(&mut m.used, PER_MINUTE, now),
+        Budget::Watch => spend(&mut m.watched, WATCH_PER_MINUTE, now),
+    };
+    spent.map_err(ApiError::throttled)?;
     Ok(link)
 }
 
-/// A car's answer (from the last [`CACHE_MS`], else worked out; while its live feed streams, its Now from the last
-/// [`CACHE_MS`] with the live values over it, every time). Blocking.
-fn car_answer(app: &AppState, car: CarId, c: stats::Choice) -> ApiResult<Value> {
+/// A car's answer (from the last [`CACHE_MS`] when `cached`, else worked out from the engine's values as they are
+/// now, and kept; while its live feed streams, its Now (from the last [`CACHE_MS`] when `cached`) with the live
+/// values over it, every time). Blocking.
+fn car_answer(app: &AppState, car: CarId, c: stats::Choice, cached: bool) -> ApiResult<Value> {
     let key = format!("{}|{}", ids::car(car), c.key());
     let now = app.now();
     let e = app.service::<Engine>()?;
     // (its age by the live view's own clock)
     let live = e.live_can_now(car).filter(|l| l.age_ms <= stats::LIVE_FRESH_MS);
-    if live.is_none()
+    if cached
+        && live.is_none()
         && let Some((at, v)) = app.deck.mem().cache.get(&key)
         && now.saturating_sub(*at) <= CACHE_MS
     {
         return Ok(v.clone());
     }
-    let kept = app.deck.mem().views.get(&car).filter(|k| now.saturating_sub(k.at) <= CACHE_MS).cloned();
+    // (a request that is not answered from the kept answers does not take the kept Now either)
+    let kept = if cached {
+        app.deck.mem().views.get(&car).filter(|k| now.saturating_sub(k.at) <= CACHE_MS).cloned()
+    } else {
+        None
+    };
     let mut kept = match kept {
         Some(k) => k,
         None => {
@@ -555,12 +592,19 @@ fn car_answer(app: &AppState, car: CarId, c: stats::Choice) -> ApiResult<Value> 
 /// The answer for a request: its car (`car=` one of the link's, by id or name), else the link's car with the newest
 /// values. Blocking.
 fn now_answer(app: &AppState, ip: IpAddr, token: Option<String>, p: &Params) -> ApiResult<Value> {
-    answer_counted(app, ip, token, p, true)
+    answer_counted(app, ip, token, p, Budget::Plain, true)
 }
 
-/// [`now_answer`]; `count`: as [`admit`]'s.
-fn answer_counted(app: &AppState, ip: IpAddr, token: Option<String>, p: &Params, count: bool) -> ApiResult<Value> {
-    let link = admit(app, ip, token.as_deref(), count)?;
+/// [`now_answer`]; `budget`: as [`admit`]'s; `cached`: as [`car_answer`]'s.
+fn answer_counted(
+    app: &AppState,
+    ip: IpAddr,
+    token: Option<String>,
+    p: &Params,
+    budget: Budget,
+    cached: bool,
+) -> ApiResult<Value> {
+    let link = admit(app, ip, token.as_deref(), budget)?;
     let c = choice(app, p)?;
     let mine = cars_of(app, &link);
     let cars: Vec<CarId> = match p.get("car").map(str::trim).filter(|s| !s.is_empty()) {
@@ -576,7 +620,7 @@ fn answer_counted(app: &AppState, ip: IpAddr, token: Option<String>, p: &Params,
     };
     let mut best: Option<Value> = None;
     for car in cars {
-        let a = car_answer(app, car, c)?;
+        let a = car_answer(app, car, c, cached)?;
         let newer = |b: &Value| a["at_ms"].as_u64().unwrap_or(0) > b["at_ms"].as_u64().unwrap_or(0);
         if best.as_ref().is_none_or(newer) {
             best = Some(a);
@@ -622,36 +666,41 @@ fn at_of(v: &Value) -> u64 {
 /// the engine's live values of that car (never another car's) are newer than `after_ms`, or the wait's end, it
 /// answers again. A Now of the car with values no newer (sent again, a state word that changed, values beside the
 /// newest) goes on waiting. Newer values are answered [`WATCH_GAP_MS`] after the request came at the soonest, and
-/// the request counts once against [`PER_MINUTE`].
+/// the request counts once against [`WATCH_PER_MINUTE`].
+///
+/// A waiting request listens for the car's next values before it reads any, and its first answer is the engine's
+/// values as they are then, never a kept answer: a Now that came between the asker's last answer and this request
+/// (which a kept answer of the last [`CACHE_MS`] would not have) is answered at once, and one that comes while the
+/// first answer is worked out wakes the wait.
 async fn answer_when_newer(app: &AppState, ip: IpAddr, token: Option<String>, p: Params) -> ApiResult<Value> {
     let began = tokio::time::Instant::now();
-    let wait = wait_of(&p);
-    // (subscribed before the first answer: values that come while it is worked out are not missed)
-    let mut rx = match (wait, app.service::<Engine>()) {
-        (Some(_), Ok(e)) => Some(e.subscribe()),
-        _ => None,
+    let Some((after, secs)) = wait_of(&p) else {
+        return app.blocking(move |app| now_answer(app, ip, token, &p)).await;
     };
+    let mut rx = app.service::<Engine>().ok().map(|e| e.subscribe());
     let (t, q) = (token.clone(), p.clone());
-    let v = app.blocking(move |app| now_answer(app, ip, t, &q)).await?;
-    let (Some((after, secs)), Some(rx)) = (wait, rx.as_mut()) else { return Ok(v) };
-    if at_of(&v) > after {
-        return Ok(v);
-    }
+    let v = app.blocking(move |app| answer_counted(app, ip, t, &q, Budget::Watch, false)).await?;
+    let Some(rx) = rx.as_mut() else { return Ok(v) };
     let Some(car) = v["car"]["id"].as_str().and_then(ids::parse_car) else { return Ok(v) };
     let until = began + std::time::Duration::from_secs(secs);
-    loop {
-        match tokio::time::timeout_at(until, rx.recv()).await {
-            Ok(Ok(engine::Event::Now { car: c, now })) if c == car && now.at_ms.unwrap_or(0) > after => break,
-            // (some missed: newer values may be among them)
-            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
-                if at_of(&fresh(app, ip, token.clone(), p.clone(), car).await?) > after {
-                    break;
+    if at_of(&v) <= after {
+        loop {
+            match tokio::time::timeout_at(until, rx.recv()).await {
+                Ok(Ok(engine::Event::Now { car: c, now })) if c == car && now.at_ms.unwrap_or(0) > after => break,
+                // (some missed: newer values may be among them)
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    if at_of(&fresh(app, ip, token.clone(), p.clone(), car).await?) > after {
+                        break;
+                    }
                 }
+                Ok(Ok(_)) => {}
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return Ok(v),
+                // the wait is over: the values as they are now (their ages moved on)
+                Err(_) => return fresh(app, ip, token, p, car).await,
             }
-            Ok(Ok(_)) => {}
-            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => return Ok(v),
         }
     }
+    // newer values: answered WATCH_GAP_MS after the request came at the soonest, with any that came meanwhile
     tokio::time::sleep_until((began + std::time::Duration::from_millis(WATCH_GAP_MS)).min(until)).await;
     fresh(app, ip, token, p, car).await
 }
@@ -660,7 +709,7 @@ async fn answer_when_newer(app: &AppState, ip: IpAddr, token: Option<String>, p:
 async fn fresh(app: &AppState, ip: IpAddr, token: Option<String>, p: Params, car: CarId) -> ApiResult<Value> {
     app.blocking(move |app| {
         forget(app, car);
-        answer_counted(app, ip, token, &p, false)
+        answer_counted(app, ip, token, &p, Budget::Not, false)
     })
     .await
 }
@@ -668,11 +717,11 @@ async fn fresh(app: &AppState, ip: IpAddr, token: Option<String>, p: Params, car
 /// One car of the link's answer, the token checked again (not counted): for a live stream's next answer.
 /// Blocking.
 fn car_again(app: &AppState, ip: IpAddr, token: Option<&str>, p: &Params, car: CarId) -> ApiResult<Value> {
-    let link = admit(app, ip, token, false)?;
+    let link = admit(app, ip, token, Budget::Not)?;
     if !cars_of(app, &link).contains(&car) {
         return Err(ApiError::no_such_car());
     }
-    car_answer(app, car, choice(app, p)?)
+    car_answer(app, car, choice(app, p)?, true)
 }
 
 /// The body of a live stream: frames from its task.
@@ -840,6 +889,22 @@ mod tests {
         assert!(a.starts_with(TOKEN_PREFIX) && a.len() == TOKEN_PREFIX.len() + 43, "{a}");
         assert_eq!(sha256_hex("x").len(), 64);
     }
+
+    #[test]
+    fn a_budget_holds_its_limit_a_minute_and_waiting_requests_have_their_own() {
+        let mut used = (0, 0);
+        for _ in 0..3 {
+            assert!(spend(&mut used, 3, 1_000).is_ok());
+        }
+        assert_eq!(spend(&mut used, 3, 1_000), Err(60));
+        assert_eq!(spend(&mut used, 3, 60_999), Err(1));
+        assert!(spend(&mut used, 3, 61_000).is_ok(), "a new minute");
+    }
+
+    // a deck asking again after each answer, at the fastest the gap allows, stays within the waiting budget, twice;
+    // the gap is short, but bursts still go together
+    const _: () = assert!(WATCH_PER_MINUTE as u64 >= 2 * 60_000 / WATCH_GAP_MS);
+    const _: () = assert!(WATCH_GAP_MS <= 250 && WATCH_GAP_MS >= 100);
 
     #[test]
     fn the_wrong_token_counter_stays_within_its_cap() {

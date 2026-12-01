@@ -40,6 +40,12 @@ STALE_S = 300
 WRONG_FREE = 20
 WRONG_WINDOW_MS = 10 * 60_000
 PER_MINUTE = 120
+# a waiting request that newer values end is answered no sooner than this after it came (ms), and waiting requests
+# have their own budget a minute (two decks at the fastest the gap allows), as the real server's
+WATCH_GAP_MS = 250
+WATCH_PER_MINUTE = 2 * (60_000 // WATCH_GAP_MS)
+# how often the mock looks for newer values while a request waits (s)
+WATCH_POLL_S = 0.05
 TARGET = "stream-deck:link"
 
 
@@ -74,7 +80,7 @@ def plugin_version():
 
 def _state(st):
     if not hasattr(st, "stream_deck"):
-        st.stream_deck = {"link": None, "wrong": {}, "used": [0, 0]}
+        st.stream_deck = {"link": None, "wrong": {}, "used": [0, 0], "watched": [0, 0]}
     return st.stream_deck
 
 
@@ -154,7 +160,8 @@ def post(req):
     was_on = s["link"] is not None
     with st.lock:
         s.update({"link": {"token_sha256": hashlib.sha256(token.encode()).hexdigest(), "cars": cars,
-                           "made_ms": req.now, "made_by": req.account["name"]}, "wrong": {}, "used": [0, 0]})
+                           "made_ms": req.now, "made_by": req.account["name"]}, "wrong": {}, "used": [0, 0],
+                  "watched": [0, 0]})
         st.rev += 1
     names = ", ".join(_name(st, c) or f"car {c}" for c in cars)
     st.record(req.account, "stream-deck-link-made", TARGET,
@@ -173,7 +180,7 @@ def delete(req):
         raise ApiError(404, "no_link", "There is no Stream Deck link: an admin makes one in Settings: Integrations.")
     _mine(req, s["link"])
     with st.lock:
-        s.update({"link": None, "wrong": {}, "used": [0, 0]})
+        s.update({"link": None, "wrong": {}, "used": [0, 0], "watched": [0, 0]})
         st.rev += 1
     st.record(req.account, "stream-deck-link-off", TARGET, "Turned the Stream Deck link off: its token no longer works.")
     return view(req, None)
@@ -198,7 +205,9 @@ def _token(req):
     return t or None
 
 
-def _admit(req):
+def _admit(req, budget="plain"):
+    """The link, the token checked; `budget`: what the request counts against (`plain`: PER_MINUTE, `watch`: a
+    waiting request's own WATCH_PER_MINUTE)."""
     st = req.store
     s = _state(st)
     link = s["link"]
@@ -217,10 +226,11 @@ def _admit(req):
                            headers={"Retry-After": str(max(1, (since + WRONG_WINDOW_MS - now + 999) // 1000))})
         s["wrong"][addr] = (n + 1, since)
         raise ApiError(401, "bad_token", "The Stream Deck link's token is missing or wrong: paste the whole link again.")
-    used = s["used"]
+    used = s.setdefault("watched", [0, 0]) if budget == "watch" else s["used"]
+    limit = WATCH_PER_MINUTE if budget == "watch" else PER_MINUTE
     if now - used[1] >= 60_000:
         used[0], used[1] = 0, now
-    if used[0] >= PER_MINUTE:
+    if used[0] >= limit:
         raise ApiError(429, "throttled", "Too many requests: wait a moment.",
                        headers={"Retry-After": str(max(1, (used[1] + 60_000 - now + 999) // 1000))})
     used[0] += 1
@@ -356,6 +366,7 @@ def stats_of(n, c, now):
         ok = driving and isinstance(x, dict) and newest is not None and newest - x.get("at_ms", 0) <= LIVE_MS
         return val(x) if ok else None
     rear_kw, front_kw = live(n.get("rear_motor_kw")), live(n.get("front_motor_kw"))
+    ats = stat_times(n, c)
     out = {}
     for sid, label in stats_list():
         d = {
@@ -381,8 +392,9 @@ def stats_of(n, c, now):
             "doneAt": lambda: _stat(label, done, "", _clock(done, now, n.get("time_zone") or "UTC") if done else None),
             "chargeLimit": lambda: _number(label, val(ch.get("limit_pct")), 0, "%"),
             "energyLeft": lambda: _number(label, val(n.get("energy_remaining_kwh")), 1, "kWh"),
-            "batteryTemp": lambda: _number(label, temp(val(n.get("battery_c"))), 0, "°C" if c["temperature"] == "c" else "°F"),
-            "batteryInletTemp": lambda: _number(label, temp(val(n.get("battery_inlet_c"))), 0, tu),
+            # the pack's temperatures to a tenth, as the real server
+            "batteryTemp": lambda: _number(label, temp(val(n.get("battery_c"))), 1, tu),
+            "batteryInletTemp": lambda: _number(label, temp(val(n.get("battery_inlet_c"))), 1, tu),
             "powertrainInletTemp": lambda: _number(label, temp(val(n.get("powertrain_inlet_c"))), 0, tu),
             "rearMotorTemp": lambda: _number(label, temp(val(n.get("rear_motor_c"))), 0, tu),
             "frontMotorTemp": lambda: _number(label, temp(val(n.get("front_motor_c"))), 0, tu),
@@ -399,7 +411,45 @@ def stats_of(n, c, now):
             "odometer": lambda: _number(label, dist(val(n.get("odometer_km"))), 0, "km" if km else "mi"),
             "software": lambda: _word(label, soft),
         }.get(sid, lambda: _stat(label, None, ""))
-        out[sid] = d()
+        v = d()
+        # when the car said the value shown (none without one), as the real server's at_of
+        v["at_ms"] = None if v["value"] is None else ats.get(sid)
+        out[sid] = v
+    return out
+
+
+def _at(x):
+    return x.get("at_ms") if isinstance(x, dict) else None
+
+
+def stat_times(n, c):
+    """{ stat id: when the car said the value it shows } (stats.rs at_of): of two values, the older; none for the
+    software's version (no reading)."""
+    ch = n.get("charge") or {}
+    def first(*xs):
+        return next((x for x in xs if x is not None), None)
+    rng = first(_at(n.get("ideal_range_km")), _at(n.get("range_km"))) if c["range"] == "ideal" else _at(n.get("range_km"))
+    volts = first(_at(n.get("lv_dcdc_v")), _at(n.get("lv_v")))
+    amps = _at(n.get("lv_dcdc_a"))
+    tyres = list(n.get("tyres_kpa") or [None] * 4) + [None] * 4
+    out = {
+        "state": n.get("at_ms"), "battery": _at(n.get("soc_pct")), "range": rng, "speed": _at(n.get("speed_kph")),
+        "gear": _at(n.get("gear")), "power": _at(n.get("power_kw")), "setSpeed": _at(n.get("set_speed_kph")),
+        "speedLimit": _at(n.get("speed_limit_kph")), "batteryVoltage": _at(n.get("pack_v")),
+        "batteryCurrent": _at(n.get("pack_a")), "rearMotorPower": _at(n.get("rear_motor_kw")),
+        "frontMotorPower": _at(n.get("front_motor_kw")), "chargeStatus": _at(ch.get("status")),
+        "chargePower": _at(ch.get("power_kw")), "energyAdded": _at(ch.get("added_kwh")),
+        "toAdd": _at(ch.get("to_full_kwh")), "timeToFull": _at(ch.get("to_full_min")),
+        "doneAt": first(_at(ch.get("to_full_min")), n.get("at_ms")), "chargeLimit": _at(ch.get("limit_pct")),
+        "energyLeft": _at(n.get("energy_remaining_kwh")), "batteryTemp": _at(n.get("battery_c")),
+        "batteryInletTemp": _at(n.get("battery_inlet_c")), "powertrainInletTemp": _at(n.get("powertrain_inlet_c")),
+        "rearMotorTemp": _at(n.get("rear_motor_c")), "frontMotorTemp": _at(n.get("front_motor_c")),
+        "insideTemp": _at(n.get("cabin_c")), "outsideTemp": _at(n.get("outside_c")),
+        "tyreFL": _at(tyres[0]), "tyreFR": _at(tyres[1]), "tyreRL": _at(tyres[2]), "tyreRR": _at(tyres[3]),
+        "lv12": _at(n.get("lv_v")), "lv12Current": amps,
+        "lv12Power": min(volts, amps) if volts is not None and amps is not None else None,
+        "lv12State": _at(n.get("lv_battery_a")), "odometer": _at(n.get("odometer_km")), "software": None,
+    }
     return out
 
 
@@ -447,18 +497,26 @@ def _wait_of(req):
 
 def _answer_when_newer(req):
     # with after_ms and wait: the answer waits until the car's values are newer than after_ms, or the wait is over
-    link = _admit(req)
-    a = _answer(req, link)
+    # (counted against the waiting requests' own budget); newer values are answered WATCH_GAP_MS after the request
+    # came at the soonest, with any that came meanwhile, as the real server. The mock keeps no answers, so every one is
+    # the values as they are.
     w = _wait_of(req)
-    if w is None or (a["at_ms"] or 0) > w[0]:
-        return a
-    until = time.monotonic() + w[1]
-    while time.monotonic() < until:
-        time.sleep(0.2)
+    if w is None:
+        return _answer(req, _admit(req))
+    began = time.monotonic()
+    link = _admit(req, "watch")
+    a = _answer(req, link)
+    until = began + w[1]
+    while (a["at_ms"] or 0) <= w[0] and time.monotonic() < until:
+        time.sleep(WATCH_POLL_S)
         req.now = req.app.clock.now()
         a = _answer(req, link)
-        if (a["at_ms"] or 0) > w[0]:
-            break
+    if (a["at_ms"] or 0) > w[0]:
+        gap = min(began + WATCH_GAP_MS / 1000, until) - time.monotonic()
+        if gap > 0:
+            time.sleep(gap)
+            req.now = req.app.clock.now()
+            a = _answer(req, link)
     return a
 
 

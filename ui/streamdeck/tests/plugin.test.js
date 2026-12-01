@@ -200,6 +200,30 @@ test('a Wall Connector key\'s picture is a key of the same style, its words esca
   assert.doesNotMatch(svg, /G<&>/);
 });
 
+test('a value older than two minutes is drawn dimmed with its own age, by the server\'s clock', () => {
+  const cfg = { server: 'https://sentry.example', token: 't' };
+  const at = NOW.at_ms;
+  // the answer is 12 s old; the battery's own value 10 min older than the answer's newest, the range's 30 s older
+  const d = { ...NOW, stats: { ...NOW.stats, battery: { ...NOW.stats.battery, at_ms: at - 600_000 }, range: { ...NOW.stats.range, at_ms: at - 30_000 } } };
+  const old = plugin.keyFace(cfg, 'battery', { data: d });
+  assert.deepEqual([old.value, old.dim, old.foot], ['78%', true, '10 min ago']);
+  assert.equal(plugin.statAge(d, d.stats.battery), 612);
+  const fresh = plugin.keyFace(cfg, 'range', { data: d });
+  assert.deepEqual([fresh.dim, fresh.foot], [false, 'now']);
+  // the limit itself, and a stat that does not say when (the answer's own age counts then)
+  assert.equal(plugin.OLD_S, 120);
+  const edge = (ms) => plugin.keyFace(cfg, 'battery', { data: { ...d, age_s: 0, stats: { battery: { ...NOW.stats.battery, at_ms: at - ms } } } }).dim;
+  assert.equal(edge(120_000), false);
+  assert.equal(edge(121_000), true);
+  assert.equal(plugin.keyFace(cfg, 'battery', { data: { ...NOW, age_s: 200 } }).dim, true);
+  // the state word of an old value loses its colour with the rest
+  const state = plugin.picture(plugin.keyFace(cfg, 'state', { data: { ...NOW, stats: { state: { ...NOW.stats.state, at_ms: at - 600_000 } } } }));
+  assert.doesNotMatch(decodeURIComponent(state), /#F5B54A/);
+  // a Wall Connector reading older than the limit, too
+  const wc = plugin.wallConnectorFace(cfg, { connector: 'wc1' }, { data: { items: [{ ...WC_NOW.items[0], age_s: 180 }] } });
+  assert.deepEqual([wc.dim, wc.foot], [true, '3 min ago']);
+});
+
 test('how old: now, minutes, hours, days', () => {
   assert.equal(plugin.age(null), '');
   assert.equal(plugin.age(30), 'now');
@@ -495,4 +519,157 @@ test('the Wall Connector values are their own list, each once, and no position',
   assert.match(html, /id="value"/);
   const pi = fs.readFileSync(path.join(DIR, 'pi.js'), 'utf8');
   assert.ok(pi.includes(WC) && pi.includes("request: 'connectors'"));
+});
+
+/* ---------- as soon as the car reports: kept connections, retries, each kind drawn on its own answer */
+
+test('an answer is read by its length or its chunks, so the connection can carry the next request', () => {
+  const b = (s) => Buffer.from(s, 'latin1');
+  const whole = plugin.parseAnswer(b('HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: application/json\r\n\r\n{}'), false);
+  assert.deepEqual([whole.status, whole.body, whole.keep], [200, '{}', true]);
+  assert.equal(plugin.parseAnswer(b('HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n{}'), false), null, 'not all of it yet');
+  assert.throws(() => plugin.parseAnswer(b('HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n{}'), true), /cut short/);
+  // chunks, with an extension and trailers, in any pieces
+  const chunked = 'HTTP/1.1 429 Too Many\r\nTransfer-Encoding: chunked\r\nRetry-After: 7\r\n\r\n3;x=y\r\nabc\r\n2\r\nde\r\n0\r\nX-T: 1\r\n\r\n';
+  for (let cut = 1; cut < chunked.length; cut++) assert.equal(plugin.parseAnswer(b(chunked.slice(0, cut)), false), null, `${cut}`);
+  const c = plugin.parseAnswer(b(chunked), false);
+  assert.deepEqual([c.status, c.body, c.keep, c.headers['retry-after']], [429, 'abcde', true, '7']);
+  // the server closes it, or says so, or sends more than the answer: not kept
+  assert.equal(plugin.parseAnswer(b('HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}'), false).keep, false);
+  assert.equal(plugin.parseAnswer(b('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}HTTP'), false).keep, false);
+  assert.equal(plugin.parseAnswer(b('HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}'), false).keep, false);
+  // no length: until the connection ends
+  assert.equal(plugin.parseAnswer(b('HTTP/1.1 200 OK\r\n\r\n{"a"'), false), null);
+  assert.deepEqual(plugin.parseAnswer(b('HTTP/1.1 200 OK\r\n\r\n{"a":1}'), true).body, '{"a":1}');
+  // an interim answer first; no answer at all
+  assert.equal(plugin.parseAnswer(b('HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n'), false).status, 204);
+  assert.throws(() => plugin.parseAnswer(b(''), true), /no answer/);
+  assert.throws(() => plugin.parseAnswer(b('nonsense\r\n\r\n'), false), /no answer/);
+});
+
+function retryHarness(answers) {
+  const sent = [];
+  const waits = [];
+  let n = 0;
+  const p = plugin.createPlugin({
+    send: (m) => sent.push(m),
+    fetch: async () => answers[Math.min(n++, answers.length - 1)],
+    setTimer: () => 1,
+    clearTimer: () => {},
+    later: (fn, ms) => { waits.push({ fn, ms }); return waits.length; },
+    cancel: () => {},
+  });
+  return { p, sent, waits, asked: () => n };
+}
+
+test('after an error that may pass the keys are asked again soon: 0.5 s doubling to 5 s, or the server\'s Retry-After', async () => {
+  const down = { error: 'can\'t reach' };
+  const k = retryHarness([down, down, down, down, down, down, { error: 'busy', retryAfter: 7 }, { data: NOW }, down]);
+  k.p.onMessage(LINK);
+  k.p.onMessage({ event: 'willAppear', action: STAT, context: 'a', payload: { settings: { stat: 'battery' } } });
+  await settle();
+  for (let i = 0; i < 7; i++) {
+    // while it waits, neither the timer nor a press asks
+    k.p.ask();
+    k.p.onMessage({ event: 'keyDown', context: 'a' });
+    await settle();
+    assert.equal(k.asked(), i + 1);
+    k.waits.at(-1).fn();
+    await settle();
+  }
+  assert.deepEqual(k.waits.map((w) => w.ms), [500, 1000, 2000, 4000, 5000, 5000, 7000]);
+  assert.match(decodeURIComponent(k.sent.at(-1).payload.image), /78%/);
+  // an answer resets the wait: the next error waits 0.5 s again
+  k.p.ask();
+  await settle();
+  assert.equal(k.waits.at(-1).ms, 500);
+  // an error that will not pass by itself is asked again on the timer only
+  const off = retryHarness([{ error: 'link token?' }]);
+  off.p.onMessage(LINK);
+  off.p.onMessage({ event: 'willAppear', action: STAT, context: 'a', payload: { settings: { stat: 'battery' } } });
+  await settle();
+  assert.deepEqual(off.waits, []);
+  for (const e of ['can\'t reach', 'busy', 'not ready', 'HTTP 502', 'HTTP 408']) assert.equal(plugin.passing(e), true, e);
+  for (const e of ['link token?', 'link off?', 'car?', 'cert changed', 'cert?', 'https only', 'bad link', 'HTTP 404']) assert.equal(plugin.passing(e), false, e);
+});
+
+test('the Wall Connector keys are drawn as soon as their own answer comes, while the car\'s request still waits', async () => {
+  const sent = [];
+  let release = null;
+  const p = plugin.createPlugin({
+    send: (m) => sent.push(m),
+    fetch: () => new Promise((r) => { release = r; }),
+    fetchWc: async () => ({ data: WC_NOW }),
+    setTimer: () => 1,
+    clearTimer: () => {},
+  });
+  const image = (context) => decodeURIComponent(sent.filter((m) => m.event === 'setImage' && m.context === context).at(-1).payload.image);
+  p.onMessage(LINK);
+  p.onMessage({ event: 'willAppear', action: STAT, context: 'car', payload: { settings: { stat: 'battery' } } });
+  p.onMessage({ event: 'willAppear', action: WC, context: 'wc', payload: { settings: { connector: 'wc1' } } });
+  await settle();
+  assert.match(image('wc'), />7\.7</, 'drawn before the car answers');
+  assert.match(image('car'), /…/);
+  release({ data: NOW });
+  await settle();
+  assert.match(image('car'), /78%/);
+});
+
+test('a key\'s picture is sent only when it changed, and again when the key is shown again', async () => {
+  const k = harness();
+  k.p.onMessage({ event: 'didReceiveGlobalSettings', payload: { settings: { server: 'https://sentry.example', token: 't' } } });
+  k.p.onMessage({ event: 'willAppear', context: 'a', payload: { settings: { stat: 'battery' } } });
+  await settle();
+  const images = () => k.sent.filter((m) => m.event === 'setImage').length;
+  const n = images();
+  k.tick();
+  await settle();
+  k.p.onMessage({ event: 'keyDown', context: 'a' });
+  await settle();
+  assert.equal(k.asked.length, 3);
+  assert.equal(images(), n, 'the same values: nothing sent');
+  k.p.onMessage({ event: 'willAppear', context: 'a', payload: { settings: { stat: 'battery' } } });
+  assert.equal(images(), n + 1, 'shown again (another page): drawn whatever it showed');
+});
+
+test('one kept connection carries request after request, the pin checked once when it was opened', { skip: NO_OPENSSL }, async () => {
+  const seen = [];
+  let connections = 0;
+  const server = https.createServer({ key: cert.key, cert: cert.pem, minVersion: 'TLSv1.3', keepAliveTimeout: 5000 }, answerWith(seen));
+  server.on('secureConnection', () => { connections++; });
+  const port = await listen(server);
+  const cfg = { server: `https://127.0.0.1:${port}`, token: 'right-token', pin: `cert:${cert.fp}` };
+  try {
+    for (let i = 0; i < 3; i++) assert.deepEqual(await plugin.fetchNow(cfg), { data: NOW });
+    assert.deepEqual(await plugin.fetchNow({ ...cfg, token: 'wrong' }), { error: 'link token?' });
+    assert.deepEqual(await plugin.fetchWallConnectors(cfg), { data: WC_NOW });
+    assert.equal(seen.length, 5);
+    assert.equal(connections, 1, 'one connection for all five');
+    // the server closes it while it waits unused: the next request opens a new one, and is answered
+    server.closeIdleConnections();
+    await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual(await plugin.fetchNow(cfg), { data: NOW });
+    assert.equal(connections, 2);
+    // a 429's Retry-After reaches the plugin
+    const busy = https.createServer({ key: cert.key, cert: cert.pem }, (req, res) => {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '7' });
+      res.end(JSON.stringify({ error: { code: 'throttled', message: 'x' } }));
+    });
+    const p2 = await listen(busy);
+    try {
+      assert.deepEqual(await plugin.fetchNow({ ...cfg, server: `https://127.0.0.1:${p2}` }), { error: 'busy', retryAfter: 7 });
+    } finally { busy.closeAllConnections(); busy.close(); }
+  } finally { server.closeAllConnections(); server.close(); }
+});
+
+test('plain http to this computer keeps its connection too', async () => {
+  const seen = [];
+  let connections = 0;
+  const server = http.createServer({ keepAliveTimeout: 5000 }, answerWith(seen));
+  server.on('connection', () => { connections++; });
+  const port = await listen(server);
+  try {
+    for (let i = 0; i < 3; i++) assert.deepEqual(await plugin.fetchNow({ server: `http://127.0.0.1:${port}`, token: 'right-token' }), { data: NOW });
+    assert.equal(connections, 1);
+  } finally { server.closeAllConnections(); server.close(); }
 });

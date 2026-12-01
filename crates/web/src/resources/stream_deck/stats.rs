@@ -220,7 +220,8 @@ fn tyre(mapped: bool, kpa: Option<f64>) -> Option<f64> {
 /// stream stopped (out of reach, asleep), and the Now's values, from the logs, are shown again.
 pub const LIVE_FRESH_MS: u64 = 5_000;
 
-/// Every stat of a car's Now, in `c`'s units: `{ <id>: { label, value, unit, text } }`, each id of [`STATS`].
+/// Every stat of a car's Now, in `c`'s units: `{ <id>: { label, value, unit, text, at_ms } }`, each id of [`STATS`]
+/// (`at_ms`: when the car said that value, [`at_of`]).
 pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {
     let u = c.units;
     let km = u.distance == Distance::Km;
@@ -304,9 +305,70 @@ pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {
             }
             _ => stat(label, Value::Null, "", None),
         };
-        out.insert((*id).to_string(), v);
+        out.insert((*id).to_string(), with_at(v, at_of(id, n, c.range)));
     }
     out
+}
+
+/// A stat with its `at_ms`: when the car said the value it shows (null without a value, or when it is no reading,
+/// as the software's version).
+fn with_at(mut v: Value, at: Option<u64>) -> Value {
+    let at = if v["value"].is_null() { None } else { at };
+    if let Some(m) = v.as_object_mut() {
+        m.insert("at_ms".into(), json!(at));
+    }
+    v
+}
+
+/// When the car said the value stat `id` shows (the same values [`of`] picks; of two, the older).
+fn at_of(id: &str, n: &NowView, range: Range) -> Option<u64> {
+    use engine::query::now::V;
+    fn at<T>(x: &Option<V<T>>) -> Option<u64> {
+        x.as_ref().map(|v| v.at_ms)
+    }
+    let ch = &n.charge;
+    match id {
+        "state" => n.at_ms,
+        "battery" => at(&n.soc_pct),
+        "range" => match range {
+            Range::Ideal => at(&n.ideal_range_km).or(at(&n.range_km)),
+            Range::Rated => at(&n.range_km),
+        },
+        "speed" => at(&n.speed_kph),
+        "gear" => at(&n.gear),
+        "power" => at(&n.power_kw),
+        "setSpeed" => at(&n.set_speed_kph),
+        "speedLimit" => at(&n.speed_limit_kph),
+        "batteryVoltage" => at(&n.pack_v),
+        "batteryCurrent" => at(&n.pack_a),
+        "rearMotorPower" => at(&n.rear_motor_kw),
+        "frontMotorPower" => at(&n.front_motor_kw),
+        "chargeStatus" => at(&ch.status),
+        "chargePower" => at(&ch.power_kw),
+        "energyAdded" => at(&ch.added_kwh),
+        "toAdd" => at(&ch.to_full_kwh),
+        "timeToFull" => at(&ch.to_full_min),
+        "doneAt" => at(&ch.to_full_min).or(n.at_ms),
+        "chargeLimit" => at(&ch.limit_pct),
+        "energyLeft" => at(&n.energy_remaining_kwh),
+        "batteryTemp" => at(&n.battery_c),
+        "batteryInletTemp" => at(&n.battery_inlet_c),
+        "powertrainInletTemp" => at(&n.powertrain_inlet_c),
+        "rearMotorTemp" => at(&n.rear_motor_c),
+        "frontMotorTemp" => at(&n.front_motor_c),
+        "insideTemp" => at(&n.cabin_c),
+        "outsideTemp" => at(&n.outside_c),
+        "tyreFL" => at(&n.tyres_kpa[0]),
+        "tyreFR" => at(&n.tyres_kpa[1]),
+        "tyreRL" => at(&n.tyres_kpa[2]),
+        "tyreRR" => at(&n.tyres_kpa[3]),
+        "lv12" => at(&n.lv_v),
+        "lv12Current" => at(&n.lv_dcdc_a),
+        "lv12Power" => Some(at(&n.lv_dcdc_v).or(at(&n.lv_v))?.min(at(&n.lv_dcdc_a)?)),
+        "lv12State" => at(&n.lv_battery_a),
+        "odometer" => at(&n.odometer_km),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -447,6 +509,10 @@ mod tests {
             json!({ "label": "Range", "value": null, "unit": "km", "text": "—" })
         );
         assert_eq!(number("Power", Some(f64::NAN), 0, "kW")["value"], Value::Null);
+        // each stat says when its value was said; none without a value
+        assert_eq!(with_at(number("Battery temp", Some(21.04), 1, "°C"), Some(7))["at_ms"], 7);
+        assert_eq!(with_at(number("Battery temp", Some(21.04), 1, "°C"), None)["text"], "21.0 °C");
+        assert_eq!(with_at(number("Battery temp", None, 1, "°C"), Some(7))["at_ms"], Value::Null);
         // 2026-11-30 14:35 UTC is 15:35 in Oslo; the next day says its weekday
         let at = 1_796_049_300_000;
         assert_eq!(clock(at, at, "Europe/Oslo"), "15:35");

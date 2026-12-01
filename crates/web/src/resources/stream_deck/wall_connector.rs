@@ -21,7 +21,7 @@
 //! attribution names one): it is off the link for as long as that session is open. Nothing in an answer names a
 //! car, a serial number, the connector's address or its place.
 
-use super::{CACHE_MS, Link, STALE_S, admit, cars_of, made_by_every_car_admin, stats::number, token_of};
+use super::{Budget, CACHE_MS, Link, STALE_S, admit, cars_of, made_by_every_car_admin, stats::number, token_of};
 use crate::resources::wall_connector::WallConnectorService;
 use crate::{ApiError, ApiResult, AppState, Conn, Params};
 use axum::extract::{Path, State};
@@ -182,7 +182,7 @@ fn items(app: &AppState, link: &Link, mine: &[CarId]) -> ApiResult<Vec<Value>> {
 
 /// The answers of a request: the link's connectors, or the one it names by id or name. Blocking.
 fn answer(app: &AppState, ip: IpAddr, token: Option<String>, which: Option<&str>) -> ApiResult<Vec<Value>> {
-    let link = admit(app, ip, token.as_deref(), true)?;
+    let link = admit(app, ip, token.as_deref(), Budget::Plain)?;
     let mine = cars_of(app, &link);
     let all = items(app, &link, &mine)?;
     let Some(want) = which.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(all) };

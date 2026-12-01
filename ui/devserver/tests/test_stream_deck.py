@@ -62,7 +62,12 @@ class StreamDeck(ServerCase):
         self.assertEqual(a["car"]["id"], "c1")
         self.assertEqual(set(a["stats"]), {s["id"] for s in made["stats"]})
         for s in a["stats"].values():
-            self.assertEqual(set(s), {"label", "value", "unit", "text"})
+            self.assertEqual(set(s), {"label", "value", "unit", "text", "at_ms"})
+            # when the car said it: none without a value, and never after the answer's newest value
+            if s["value"] is None:
+                self.assertIsNone(s["at_ms"])
+            elif s["at_ms"] is not None:
+                self.assertLessEqual(s["at_ms"], a["at_ms"])
         raw_all = json.dumps(a).lower()
         for word in ("lat", "lon", "address", "place", "elevation", "heading"):
             self.assertNotIn(f'"{word}', raw_all)
@@ -123,6 +128,25 @@ class StreamDeck(ServerCase):
         self.assertGreaterEqual(time.monotonic() - t, 0.9)
         self.assertLess(time.monotonic() - t, 3.0)
         self.assertEqual(set(b), {"car", "at_ms", "age_s", "stale", "units", "stats"})
+
+    def test_2c_waiting_requests_have_their_own_budget(self):
+        from mockapi.resources import stream_deck as sd
+        tok = self.make(["c1"])["token"]
+        at = json.loads(self.read(READ, tok)[1])["at_ms"]
+        # the minute's plain requests used up: a waiting request is still answered (its own budget), newer values
+        # no sooner than the gap after it came
+        self.server.app.store.stream_deck["used"] = [sd.PER_MINUTE, self.server.app.clock.now()]
+        self.read(READ, tok, expect=429)
+        import time
+        t = time.monotonic()
+        b = json.loads(self.read(f"{READ}?after_ms={at - 1}&wait=5", tok)[1])
+        self.assertGreaterEqual(b["at_ms"], at)
+        self.assertGreaterEqual(time.monotonic() - t, sd.WATCH_GAP_MS / 1000 - 0.05)
+        self.assertLess(time.monotonic() - t, 1.0)
+        # and its own budget runs out too
+        self.server.app.store.stream_deck["watched"] = [sd.WATCH_PER_MINUTE, self.server.app.clock.now()]
+        self.read(f"{READ}?after_ms={at - 1}&wait=5", tok, expect=429)
+        self.assertEqual(sd.WATCH_GAP_MS, 250)
 
     def test_3_wrong_tokens_slow_down(self):
         made = self.make(["c1"])
@@ -335,8 +359,14 @@ class StreamDeckStats(unittest.TestCase):
     def test_the_battery_inlet_in_the_units_asked_for_and_a_dash_when_never_sent(self):
         from mockapi.resources.stream_deck import stats_of
         n = self.now(battery_inlet_c={"value": 19.4, "at_ms": 1})
-        self.assertEqual(stats_of(n, self.C, 5_000_000)["batteryInletTemp"]["text"], "19 °C")
-        self.assertEqual(stats_of(n, dict(self.C, temperature="f"), 5_000_000)["batteryInletTemp"]["text"], "67 °F")
+        self.assertEqual(stats_of(n, self.C, 5_000_000)["batteryInletTemp"]["text"], "19.4 °C")
+        self.assertEqual(stats_of(n, dict(self.C, temperature="f"), 5_000_000)["batteryInletTemp"]["text"], "66.9 °F")
+        # the battery's own temperature to a tenth too; the others whole degrees
+        n2 = self.now(battery_c={"value": 21.04, "at_ms": 1}, cabin_c={"value": 21.04, "at_ms": 1},
+                      powertrain_inlet_c={"value": 31.5, "at_ms": 1})
+        s2 = stats_of(n2, self.C, 5_000_000)
+        self.assertEqual([s2[k]["text"] for k in ("batteryTemp", "insideTemp", "powertrainInletTemp")],
+                         ["21.0 °C", "21 °C", "32 °C"])
         s = stats_of(self.now(), self.C, 5_000_000)["batteryInletTemp"]
         self.assertEqual((s["label"], s["value"], s["text"]), ("Battery inlet", None, "—"))
 
@@ -390,6 +420,18 @@ class StreamDeckStats(unittest.TestCase):
             s2 = stats_of(dict(n, **over), self.C, api)
             self.assertEqual([s2[k]["text"] for k in ("setSpeed", "speedLimit", "rearMotorPower", "rearMotorTemp")],
                              ["—", "—", "—", "61 °C"], over)
+
+    def test_each_stat_says_when_its_value_was_said(self):
+        from mockapi.resources.stream_deck import stats_of
+        n = self.now(battery_c={"value": 21.0, "at_ms": 4_000_000}, lv_dcdc_v={"value": 14.0, "at_ms": 4_900_000},
+                     lv_dcdc_a={"value": 20.0, "at_ms": 4_800_000}, software={"version": "2026.44.1"})
+        s = stats_of(n, self.C, 5_000_000)
+        self.assertEqual(s["batteryTemp"]["at_ms"], 4_000_000)
+        self.assertEqual(s["battery"]["at_ms"], 1)
+        self.assertEqual(s["state"]["at_ms"], 5_000_000, "the state: the Now's newest value")
+        self.assertEqual(s["lv12Power"]["at_ms"], 4_800_000, "of two values, the older")
+        self.assertIsNone(s["software"]["at_ms"], "a version is no reading")
+        self.assertIsNone(s["speed"]["at_ms"], "no value")
 
     def test_tyres_only_while_the_slots_are_the_wheels(self):
         from mockapi.resources.stream_deck import stats_of
