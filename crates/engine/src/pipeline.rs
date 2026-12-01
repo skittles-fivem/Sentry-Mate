@@ -1969,7 +1969,8 @@ impl Engine {
     /// took. The same as one clearing: each part takes out what starts in it; what follows the clearing of all of it
     /// ([`Engine::clear_done`]) is done once, after the last part. The rebuild's mark says not cleared yet meanwhile,
     /// so a restart clears it all again (the same every time); a log that came meanwhile, in a part not cleared yet,
-    /// is cleared with it and worked on again with the rest.
+    /// is cleared with it and worked on again with the rest; one in a part cleared before that goes on into the next
+    /// part loses its record with that part ([`Engine::unrecord_across`]), as its samples there go.
     ///
     /// The caller holds the car's clearing gate ([`Engine::clear_gate`]) throughout: a look at the car meanwhile
     /// leaves the clearing to it. `started_ms`: the rebuild's mark's; where the mark is gone or another before a
@@ -2013,6 +2014,11 @@ impl Engine {
                 if !ours()? {
                     return Ok(false);
                 }
+                // (a log of a part cleared before, worked on again meanwhile, that goes on into this one: its record
+                // goes too, so it is worked on again, as its samples here go now)
+                if at > from_ms {
+                    self.unrecord_across(car, from_ms, at)?;
+                }
                 let (x, y) = self.clear_part(car, at, end)?;
                 (lo, hi) = (lo.min(x), hi.max(y));
                 at = end;
@@ -2029,6 +2035,48 @@ impl Engine {
         }
         self.clear_done(car, lo, hi)?;
         Ok(true)
+    }
+
+    /// Takes out the records of the logs that start in `[from_ms, at)` and go on past `at` (their span, or their
+    /// samples), so they are worked on again: a part of a clearing ending at `at` took out their records, they were
+    /// worked on again before the next part, and that part takes out their samples after `at`
+    /// ([`Engine::clear_in_parts`]). Their records left, they would count as worked on, those samples gone for good.
+    fn unrecord_across(&self, car: CarId, from_ms: u64, at: u64) -> Result<()> {
+        let db = &self.inner.db;
+        let mut meta = records::meta(db, car)?;
+        // (a log starts at most a day before it ends)
+        let first = records::day_of(at.saturating_sub(DAY_MS).max(from_ms));
+        let days: Vec<u32> = meta.days.range(first..=records::day_of(at)).copied().collect();
+        let mut names = Vec::new();
+        for d in days {
+            let mut rec = records::day(db, car, d)?;
+            let before = rec.logs.len();
+            rec.logs.retain(|name, e| {
+                let starts = records::name_start_ms(name).is_some_and(|s| s >= from_ms && s < at);
+                let samples_to = match &e.outcome {
+                    Outcome::Decoded { samples_to_ms: Some(b), .. } => *b,
+                    _ => 0,
+                };
+                let across = e.span().1.max(samples_to) > at;
+                if starts && across {
+                    names.push(name.clone());
+                    meta.uncount(e);
+                    return false;
+                }
+                true
+            });
+            if rec.logs.len() != before {
+                records::put_day(db, car, d, &rec)?;
+                if rec.logs.is_empty() && rec.cuts.is_empty() {
+                    meta.days.remove(&d);
+                }
+            }
+        }
+        if !names.is_empty() {
+            records::put_meta(db, car, &meta)?;
+            self.fw_forget(car, &names)?;
+        }
+        Ok(())
     }
 
     /// The part of [`Engine::clear_window`] that takes out what starts in `[from_ms, to_ms)` (grown over a damaged

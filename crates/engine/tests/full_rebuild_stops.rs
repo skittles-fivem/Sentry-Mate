@@ -1511,3 +1511,42 @@ fn a_look_at_the_car_while_its_rebuild_clears_in_parts_leaves_the_clearing_to_it
         assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
     });
 }
+
+/// A log worked on between two parts of a rebuild's clearing (uploaded late, or by a look at the car) that starts in
+/// the part cleared and goes on into the next: the next part takes out its samples there, and its record with them,
+/// so the rebuild works on it again. Its seconds past the parts' boundary are never lost.
+#[test]
+fn a_log_worked_on_between_two_parts_of_a_clearing_keeps_its_samples_past_their_boundary() {
+    use model::{Sample, Stream};
+    let rt = rt();
+    rt.block_on(async {
+        // (the first part's end ten and a half minutes after the first log: inside the eleventh, a parked minute)
+        let k = kit_with(Options { workers: 2, clear_part_ms: 630_000, ..Options::default() });
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        assert_eq!(tokio::task::block_in_place(|| decoded(&e, car)), N as usize);
+        let (eleventh, _, _) = minute(10, Minute::Parked);
+        let (from, to) = (T0_MS + 631_000, T0_MS + 660_000);
+        let seconds = |e: &Engine| e.db().read_points::<Sample>(car, Stream::Smo, from, to).unwrap().len();
+        assert!(seconds(&e) > 0, "the eleventh minute's samples past the boundary");
+        let parts = Arc::new(AtomicU64::new(0));
+        let (e2, p2, name) = (e.clone(), parts.clone(), eleventh.clone());
+        k.engine.clear_part_hook_for_tests(Some(Arc::new(move |_| {
+            // after the first part: the eleventh log worked on, as a worker does
+            if p2.fetch_add(1, Ordering::SeqCst) == 0 {
+                e2.work_log_for_tests(KEY, &name).unwrap();
+            }
+        })));
+        let job = e.rebuild(engine::Scope::car(car)).unwrap();
+        e.idle().await;
+        k.engine.clear_part_hook_for_tests(None);
+        let job = e.job(job.id).unwrap();
+        assert_eq!(job.status, engine::JobStatus::Done, "{job:#?}");
+        assert!(parts.load(Ordering::SeqCst) >= 2);
+        assert!(seconds(&e) > 0, "the samples of {eleventh} past the parts' boundary were lost");
+        assert_eq!(tokio::task::block_in_place(|| decoded(&e, car)), N as usize);
+        assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+    });
+}
