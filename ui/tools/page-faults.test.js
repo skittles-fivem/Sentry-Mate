@@ -258,6 +258,28 @@ for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
   });
 }
 
+for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
+  test(`${pack}: Statistics whose rows of another grouping fail to load keeps "One row per" in the error, and loads another one from there`, { skip: SKIP, timeout: 180000 }, async () => {
+    await withPack(pack, [], async ({ origin, context }) => {
+      let fail = false;
+      const { page, errors } = await openPage(context, `${origin}/cars/c1/statistics`, 'statistics', (pg) => pg.route(/\/api\/v1\/cars\/c1\/statistics(\?|$)/, (r) => (fail
+        ? r.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: { code: 'internal', message: 'Something went wrong on the server.' } }) }) : r.continue())));
+      fail = true;
+      await page.locator('[aria-label="One row per"] [data-group="week"]').click();
+      const failed = page.locator('section.panel', { hasText: 'could not be loaded' });
+      await failed.waitFor({ timeout: 15000 });
+      const seg = failed.locator('[aria-label="One row per"]');
+      assert.equal(await seg.count(), 1, 'the grouping stays in the error panel');
+      fail = false;
+      await seg.locator('[data-group="month"]').click();
+      await failed.waitFor({ state: 'detached', timeout: 15000 });
+      await page.locator('.st-table').first().waitFor({ timeout: 15000 });
+      assert.equal(await page.locator('[aria-label="One row per"] [data-group="month"]').getAttribute('aria-pressed'), 'true');
+      assert.deepEqual(errors, []);
+    });
+  });
+}
+
 /** Opens `route` with every GET whose address matches `fail` answered 500, and gives the page's text once it is quiet. */
 async function textWithFailing(context, origin, route, fail) {
   const page = await context.newPage();
