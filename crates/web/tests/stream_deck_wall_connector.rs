@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 //! The Stream Deck link's Wall Connector readings (`GET /api/v1/deck/wall-connector...`) through the real router
 //! (web::testkit, over TLS): a link sees a connector only when the connector names cars and every one of them is
-//! one of the link's cars that still exist; any other connector (another car's, one that names two cars of which
-//! one is outside the link, one that names none) is not listed and answers exactly as a connector that does not
+//! one of the link's cars that still exist, or when it names none and the link's cars are every car that exists (a
+//! sold car is one too); any other connector (another car's, one that names two cars of which one is outside the
+//! link, one that names none on a link of some cars) is not listed and answers exactly as a connector that does not
 //! exist; a connector whose open session an admin said is another car's is off the link while it is open; the token
 //! opens these routes and the `deck/now` ones and nothing else; the rate limits are the link's own. The connectors
 //! are tiny fakes on this machine (one per 127.0.0.N, each with its own made-up numbers); every name and number is
@@ -26,6 +27,12 @@ struct Cars(Arc<Mutex<HashSet<CarId>>>);
 impl web::CarDirectory for Cars {
     fn exists(&self, car: CarId) -> bool {
         self.0.lock().unwrap().contains(&car)
+    }
+
+    fn all(&self) -> Option<Vec<CarId>> {
+        let mut v: Vec<CarId> = self.0.lock().unwrap().iter().copied().collect();
+        v.sort_unstable();
+        Some(v)
     }
 }
 
@@ -115,6 +122,9 @@ struct World {
     b: CarId,
     _dir: tempfile::TempDir,
 }
+
+/// A car added to the directory later (not in the engine's db: only what the server's car list holds).
+const NEW_CAR: CarId = 999;
 
 /// Connectors by what they name (all at 127.0.0.N, N the number in the id):
 /// wc1 "Garage" [A], wc2 "Driveway" [B], wc3 "Shared" [A, B], wc4 "Any car" [] (names none), wc5 "Carport" [A].
@@ -326,13 +336,13 @@ async fn a_connector_of_another_car_or_of_two_or_of_none_is_not_on_the_link_at_a
         assert_eq!(r.body, w.read(&format!("{WC}/wc99/power"), &token).await.body, "{hidden}/power");
     }
 
-    // a link for both cars sees what names only them (wc2, wc3: A and B; wc1, wc5) and still not the one naming none
+    // a link for both cars (every car there is) sees what names only them (wc2, wc3: A and B; wc1, wc5) and now also
+    // the one naming none: no other car is there for it to tell of
     let both = w.link(&mut admin, &["c1", "c2"]).await;
-    assert_eq!(w.ids(&both).await, ["wc1", "wc2", "wc3", "wc5"]);
+    assert_eq!(w.ids(&both).await, ["wc1", "wc2", "wc3", "wc4", "wc5"]);
     assert_eq!(w.read(&format!("{WC}/Driveway/amps"), &both).await.text(), "22.0 A");
     assert_eq!(w.read(&format!("{WC}/wc3"), &both).await.json()["connector"]["name"], "Shared");
-    let r = w.read(&format!("{WC}/wc4"), &both).await;
-    assert_eq!((r.status, &r.body), (nothing.status, &nothing.body), "names no car: never on a link");
+    assert_eq!(w.read(&format!("{WC}/wc4"), &both).await.json()["connector"]["name"], "Any car");
     // (the older link stopped at once)
     assert_eq!(w.read(WC, &token).await.code().as_deref(), Some("bad_token"));
 
@@ -349,16 +359,111 @@ async fn a_car_that_is_gone_takes_its_connectors_off_the_link() {
     let w = world().await;
     let mut admin = w.s.admin().await;
     let token = w.link(&mut admin, &["c1", "c2"]).await;
-    assert_eq!(w.ids(&token).await, ["wc1", "wc2", "wc3", "wc5"]);
-    // car B is removed: what names it (alone or with A) is off the link; A's own stay
+    assert_eq!(w.ids(&token).await, ["wc1", "wc2", "wc3", "wc4", "wc5"]);
+    // car B is removed: what names it (alone or with A) is off the link; A's own stay, and so does the one naming
+    // none (the link's car is now every car that exists)
     w.cars.lock().unwrap().remove(&w.b);
-    assert_eq!(w.ids(&token).await, ["wc1", "wc5"]);
+    assert_eq!(w.ids(&token).await, ["wc1", "wc4", "wc5"]);
     let r = w.read(&format!("{WC}/wc3"), &token).await;
     let nothing = w.read(&format!("{WC}/wc99"), &token).await;
     assert_eq!((r.status, &r.body), (nothing.status, &nothing.body));
-    // and with every car gone the link lists none (not even a connector that names none)
+    // and with every car gone the link lists none (not even a connector that names none: a link of no car)
     w.cars.lock().unwrap().remove(&w.a);
     assert_eq!(w.ids(&token).await, Vec::<String>::new());
+    w.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connector_that_names_no_car_is_on_a_link_of_every_car_and_on_no_other_link() {
+    let w = world().await;
+    let mut admin = w.s.admin().await;
+
+    // a link of every car that exists: listed, by id and by name, as JSON and as text
+    let every = w.link(&mut admin, &["c1", "c2"]).await;
+    assert!(w.ids(&every).await.contains(&"wc4".to_string()));
+    let r = w.read(&format!("{WC}/wc4"), &every).await;
+    assert_eq!((r.status, r.json()["connector"].clone()), (200, json!({ "id": "wc4", "name": "Any car" })));
+    assert_eq!(w.read(&format!("{WC}/Any%20car"), &every).await.json(), r.json());
+    // its numbers are its own (the fake's 127.0.0.4: 34 A, 5 kWh), and nothing in it names a car
+    assert_eq!(w.read(&format!("{WC}/wc4/amps"), &every).await.text(), "34.0 A");
+    assert_eq!(w.read(&format!("{WC}/wc4/sessionEnergy"), &every).await.text(), "5.0 kWh");
+    for bad in ["127.0.0", "WC-TEST", "\"c1\"", "\"c2\"", "Blue", "Red", "cars"] {
+        assert!(!r.text().contains(bad), "{bad}: {}", r.text());
+    }
+
+    // a link of some cars (one of two, either): it could be the other car's, so it is not there at all
+    for cars in [&["c1"][..], &["c2"][..]] {
+        let some = w.link(&mut admin, cars).await;
+        assert!(!w.ids(&some).await.contains(&"wc4".to_string()), "{cars:?}");
+        let gone = w.read(&format!("{WC}/wc99"), &some).await;
+        for path in [format!("{WC}/wc4"), format!("{WC}/Any%20car"), format!("{WC}/wc4/power")] {
+            let r = w.read(&path, &some).await;
+            assert_eq!((r.status, r.code().as_deref()), (404, Some("no_such_wall_connector")), "{cars:?} {path}");
+        }
+        assert_eq!(w.read(&format!("{WC}/wc4"), &some).await.body, gone.body, "{cars:?}: as one that does not exist");
+        assert!(!w.read(WC, &some).await.text().contains("Any car"), "{cars:?}");
+    }
+
+    // the same link again as every car: back on it (the answer is made for the cars the link reads, not kept from
+    // the link before it)
+    let every = w.link(&mut admin, &["c1", "c2"]).await;
+    assert!(w.ids(&every).await.contains(&"wc4".to_string()));
+    w.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connector_that_names_no_car_follows_the_cars_that_exist_a_sold_one_too() {
+    let w = world().await;
+    let mut admin = w.s.admin().await;
+    let some = w.link(&mut admin, &["c1"]).await;
+    assert!(!w.ids(&some).await.contains(&"wc4".to_string()), "car B exists and is not the link's");
+
+    // car B is marked sold: that is a flag the owner can take off again, B is still a car in the fleet and can still
+    // plug in without any charge of it read to tell its session, so a link of car A alone is still not a link of
+    // every car
+    let r = admin.patch("/api/v1/cars/c2", json!({ "version": 1, "sold": true, "sold_date": "2026-03-14" })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(w.ids(&some).await, ["wc1", "wc5"]);
+    // and what names the sold car is still not the link's
+    let r = w.read(&format!("{WC}/wc2"), &some).await;
+    assert_eq!((r.status, r.code().as_deref()), (404, Some("no_such_wall_connector")));
+    // a link that reads the sold car too is the link of every car
+    let both = w.link(&mut admin, &["c1", "c2"]).await;
+    assert!(w.ids(&both).await.contains(&"wc4".to_string()), "a link of every car, the sold one too");
+
+    // a car added later that the link does not read (a new car is in the directory): the connector leaves the link at
+    // once, the same link
+    w.cars.lock().unwrap().insert(NEW_CAR);
+    assert!(!w.ids(&both).await.contains(&"wc4".to_string()), "a car the link does not read now exists");
+    assert_eq!(w.ids(&both).await, ["wc1", "wc2", "wc3", "wc5"]);
+    // (a car that is gone again: it is back)
+    w.cars.lock().unwrap().remove(&NEW_CAR);
+    assert!(w.ids(&both).await.contains(&"wc4".to_string()));
+    w.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admin_of_some_cars_never_gets_a_connector_that_names_no_car_onto_a_link_of_theirs() {
+    let w = world().await;
+    let mut admin = w.s.admin().await;
+    // an admin of car A alone makes a link of A (the only link they may make): car B exists, so wc4 is not on it
+    let mut some = w.s.admin_of(&mut admin, &[w.a]).await;
+    let r = some.post(BASE, json!({ "cars": ["c1"], "confirm_password": "a long enough password here" })).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let token = r.json()["token"].as_str().unwrap().to_string();
+    assert_eq!(w.ids(&token).await, ["wc1", "wc5"]);
+    // they cannot make one that reads car B to get it
+    let r = some.post(BASE, json!({ "cars": ["c1", "c2"], "confirm_password": "a long enough password here" })).await;
+    assert!(r.status == 403 || r.status == 404 || r.status == 422, "{} {}", r.status, r.text());
+    assert_eq!(w.ids(&token).await, ["wc1", "wc5"], "the link they made is the one still in use");
+    // car B marked sold (by the full admin) is still a car they do not see, and still keeps wc4 off their link
+    let r = admin.patch("/api/v1/cars/c2", json!({ "version": 1, "sold": true, "sold_date": "2026-03-14" })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(w.ids(&token).await, ["wc1", "wc5"], "a sold car B still counts");
+    // the same world with a link of every car made by the full admin lists wc4 (so the cars are known, and the above is
+    // the rule and not a car list that cannot be read)
+    let every = w.link(&mut admin, &["c1", "c2"]).await;
+    assert_eq!(w.ids(&every).await, ["wc1", "wc2", "wc3", "wc4", "wc5"]);
     w.stop();
 }
 

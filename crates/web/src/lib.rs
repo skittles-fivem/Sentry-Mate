@@ -99,6 +99,12 @@ pub const MAX_BODY: usize = 1 << 20;
 /// [`NoCars`] (no car exists) keeps every car-scoped route at `404 no_such_car`.
 pub trait CarDirectory: Send + Sync + 'static {
     fn exists(&self, car: CarId) -> bool;
+
+    /// Every car that exists now, by id, or `None` when this directory cannot list them (whoever asks then treats
+    /// the set as not known: it never assumes a link covers every car).
+    fn all(&self) -> Option<Vec<CarId>> {
+        None
+    }
 }
 
 /// No cars at all.
@@ -108,6 +114,10 @@ impl CarDirectory for NoCars {
     fn exists(&self, _car: CarId) -> bool {
         false
     }
+
+    fn all(&self) -> Option<Vec<CarId>> {
+        Some(Vec::new())
+    }
 }
 
 /// A fixed set of cars (tests, and a server before its engine is wired in).
@@ -116,6 +126,12 @@ pub struct FixedCars(pub std::collections::HashSet<CarId>);
 impl CarDirectory for FixedCars {
     fn exists(&self, car: CarId) -> bool {
         self.0.contains(&car)
+    }
+
+    fn all(&self) -> Option<Vec<CarId>> {
+        let mut all: Vec<CarId> = self.0.iter().copied().collect();
+        all.sort_unstable();
+        Some(all)
     }
 }
 
@@ -354,6 +370,11 @@ impl AppState {
     /// Whether a car exists (not whether someone may see it: [`Viewer::sees`]).
     pub fn car_exists(&self, car: CarId) -> bool {
         self.cars.exists(car)
+    }
+
+    /// Every car that exists now, by id (`None`: the directory cannot list them).
+    pub fn cars_existing(&self) -> Option<Vec<CarId>> {
+        self.cars.all()
     }
 
     /// Runs account work (password hashing takes a few hundred ms on purpose) off the async threads.

@@ -10,8 +10,9 @@
 //! (each stat `{ label, value, unit, text }`).
 //!
 //! **Which connectors are on the link.** The link never shows data, ids or activity of a car it cannot see, so a
-//! connector is on it only when it names cars (`cars` not empty: a connector that names none could charge any car)
-//! and every one of them is one of the link's cars that still exist. A connector that is not on the link is not
+//! connector is on it only when it names cars and every one of them is one of the link's cars that still exist, or
+//! when it names none (it could charge any car) and the link's cars are every car that exists on the server (there
+//! is no other car for it to tell of). A connector that is not on the link is not
 //! listed and a request for it answers as one that does not exist (`404 no_such_wall_connector`, the same code and
 //! body as a made-up id). Nor is one whose open session an admin said a car outside the link charged (or whose
 //! attribution names one): it is off the link for as long as that session is open. Nothing in an answer names a
@@ -37,9 +38,25 @@ pub const READ_PATH: &str = "/deck/wall-connector";
 pub const STATS: &[(&str, &str)] =
     &[("power", "Power"), ("amps", "Current"), ("volts", "Voltage"), ("sessionEnergy", "Session")];
 
-/// Whether a connector naming `cars` is on a link of `mine`: it names cars, and all of them are the link's.
-pub fn on_link(cars: &[CarId], mine: &[CarId]) -> bool {
-    !cars.is_empty() && cars.iter().all(|c| mine.contains(c))
+/// Whether a connector naming `cars` is on a link of `mine` (the link's cars that still exist), `existing` being the
+/// cars the link must read for a connector that names none ([`cars_to_cover`]; `None`: not known). It names cars and
+/// all of them are the link's; or it names none (it could charge any car) and the link has cars and every one of
+/// `existing` is among them (another car could be the one it charges, so it is not shown on any other link).
+pub fn on_link(cars: &[CarId], mine: &[CarId], existing: Option<&[CarId]>) -> bool {
+    if cars.is_empty() { covers_every_car(mine, existing) } else { cars.iter().all(|c| mine.contains(c)) }
+}
+
+/// The cars a link must read for a connector that names none to be on it: every car that exists, one an admin marked
+/// sold too (that is a reversible flag: the car is still in the fleet, an admin of some cars does not see it, and it
+/// can still plug in without any charge of it being read to tell its session). `None`: the server cannot list its
+/// cars.
+fn cars_to_cover(app: &AppState) -> Option<Vec<CarId>> {
+    app.cars_existing()
+}
+
+/// Whether a link of `mine` has cars and every car that exists (`existing`, `None`: not known) is one of them.
+fn covers_every_car(mine: &[CarId], existing: Option<&[CarId]>) -> bool {
+    !mine.is_empty() && existing.is_some_and(|all| all.iter().all(|c| mine.contains(c)))
 }
 
 fn no_such() -> ApiError {
@@ -47,8 +64,8 @@ fn no_such() -> ApiError {
 }
 
 /// The connectors on the link now, each with its status, by id. Blocking.
-fn visible(svc: &WallConnectorService, mine: &[CarId]) -> Vec<(Connector, Status)> {
-    visible_of(svc.list(), |id| svc.sessions(id).ok(), mine)
+fn visible(svc: &WallConnectorService, mine: &[CarId], existing: Option<&[CarId]>) -> Vec<(Connector, Status)> {
+    visible_of(svc.list(), |id| svc.sessions(id).ok(), mine, existing)
 }
 
 /// [`visible`] of the connectors `list`, their saved sessions read by `sessions` (`None`: they could not be read).
@@ -56,8 +73,10 @@ fn visible_of(
     list: Vec<(Connector, Status)>,
     sessions: impl Fn(&str) -> Option<Vec<Session>>,
     mine: &[CarId],
+    existing: Option<&[CarId]>,
 ) -> Vec<(Connector, Status)> {
-    let mut out: Vec<(Connector, Status)> = list.into_iter().filter(|(c, _)| on_link(&c.cars, mine)).collect();
+    let mut out: Vec<(Connector, Status)> =
+        list.into_iter().filter(|(c, _)| on_link(&c.cars, mine, existing)).collect();
     out.retain(|(c, st)| match &st.session {
         None => true,
         // an admin's word that the open session is a car's outside the link takes the connector off it; sessions that
@@ -105,11 +124,17 @@ fn item(c: &Connector, st: &Status, now_ms: u64) -> Value {
 /// which session is open, has changed since). Blocking.
 fn items(app: &AppState, mine: &[CarId]) -> ApiResult<Vec<Value>> {
     let Ok(svc) = app.service::<WallConnectorService>() else { return Ok(Vec::new()) };
-    let on = visible(&svc, mine);
+    let engine = app.service::<Engine>().ok();
+    let existing = cars_to_cover(app);
+    let on = visible(&svc, mine, existing.as_deref());
     let now = wallconnector::now_ms();
-    // the key says which connectors (and versions, and open sessions) the answer is for: a change of any is new
+    // the key says which cars the link reads, whether they are every car that exists (a connector that names none is
+    // on the link then), and which connectors (and versions, and open sessions) the answer is for: a change of any is
+    // new (and a link never gets the answer made for another link's cars)
     let key = format!(
-        "wall-connector|{}",
+        "wall-connector|{}|{}|{}",
+        mine.iter().map(CarId::to_string).collect::<Vec<_>>().join(","),
+        covers_every_car(mine, existing.as_deref()),
         on.iter()
             .map(|(c, st)| format!("{}.{}.{}", c.id, c.version, st.session.as_ref().map_or(0, |s| s.id)))
             .collect::<Vec<_>>()
@@ -121,7 +146,6 @@ fn items(app: &AppState, mine: &[CarId]) -> ApiResult<Vec<Value>> {
         return Ok(v.as_array().cloned().unwrap_or_default());
     }
     // the open session's car, as the report and the car's Now work it out: never a car outside the link
-    let engine = app.service::<Engine>().ok();
     let mut out = Vec::new();
     for (c, st) in &on {
         if let (Some(e), Some(open)) = (&engine, &st.session) {
@@ -227,13 +251,16 @@ mod tests {
         let idle = Status::default();
         let ids = |v: Vec<(Connector, Status)>| v.into_iter().map(|x| x.0.id).collect::<Vec<_>>();
         // read: on it; not read: off it while a session goes on (an admin's word on it is not known), on it when none
-        assert_eq!(ids(visible_of(vec![(c.clone(), going.clone())], |_| Some(vec![open.clone()]), &[1])), ["wc1"]);
-        assert!(visible_of(vec![(c.clone(), going.clone())], |_| None, &[1]).is_empty());
-        assert_eq!(ids(visible_of(vec![(c.clone(), idle)], |_| None, &[1])), ["wc1"]);
+        assert_eq!(
+            ids(visible_of(vec![(c.clone(), going.clone())], |_| Some(vec![open.clone()]), &[1], None)),
+            ["wc1"]
+        );
+        assert!(visible_of(vec![(c.clone(), going.clone())], |_| None, &[1], None).is_empty());
+        assert_eq!(ids(visible_of(vec![(c.clone(), idle)], |_| None, &[1], None)), ["wc1"]);
         // the open session said to be another car's
         let mut said = open.clone();
         (said.car, said.assigned) = (Some(2), true);
-        assert!(visible_of(vec![(c, going)], |_| Some(vec![said.clone()]), &[1]).is_empty());
+        assert!(visible_of(vec![(c, going)], |_| Some(vec![said.clone()]), &[1], None).is_empty());
     }
 
     const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -268,13 +295,70 @@ mod tests {
     }
 
     #[test]
-    fn a_connector_is_on_the_link_only_when_it_names_cars_and_all_are_the_links() {
-        assert!(on_link(&[1], &[1, 2]));
-        assert!(on_link(&[1, 2], &[2, 1]));
-        assert!(!on_link(&[], &[1, 2]), "names no car: it could charge any");
-        assert!(!on_link(&[3], &[1, 2]));
-        assert!(!on_link(&[1, 3], &[1, 2]), "one car outside the link is enough");
-        assert!(!on_link(&[1], &[]));
+    fn a_connector_is_on_the_link_when_it_names_cars_and_all_are_the_links() {
+        let all = Some(&[1, 2][..]);
+        assert!(on_link(&[1], &[1, 2], all));
+        assert!(on_link(&[1, 2], &[2, 1], all));
+        assert!(!on_link(&[3], &[1, 2], all));
+        assert!(!on_link(&[1, 3], &[1, 2], all), "one car outside the link is enough");
+        assert!(!on_link(&[1], &[], all));
+        // what is named is the whole question: which cars exist does not matter, and not knowing them neither
+        assert!(on_link(&[1], &[1], all));
+        assert!(on_link(&[1], &[1], None));
+    }
+
+    #[test]
+    fn a_connector_that_names_no_car_is_on_a_link_of_every_car_that_exists_only() {
+        // the link's cars are every car there is: no other car for it to tell of
+        assert!(on_link(&[], &[1, 2], Some(&[1, 2])));
+        assert!(on_link(&[], &[2, 1], Some(&[1, 2])), "in any order");
+        assert!(on_link(&[], &[7], Some(&[7])));
+        // a link of some cars: another car exists, so it could be that car's
+        assert!(!on_link(&[], &[1], Some(&[1, 2])));
+        assert!(!on_link(&[], &[1, 2], Some(&[1, 2, 3])));
+        assert!(!on_link(&[], &[2], Some(&[1, 2])), "any one car outside the link is enough");
+        // a car that is gone is not in `existing`, and the link's own `mine` has only cars that exist: the rest is covered
+        assert!(on_link(&[], &[1], Some(&[1])));
+        assert!(on_link(&[], &[1, 2], Some(&[1, 2])));
+        // an empty server, a link of no cars, or a set of cars that is not known: none (it fails closed)
+        assert!(!on_link(&[], &[], Some(&[])));
+        assert!(!on_link(&[], &[1], None));
+        assert!(!on_link(&[], &[], None));
+        assert!(!on_link(&[], &[], Some(&[1, 2])));
+    }
+
+    #[test]
+    fn a_connector_that_names_no_car_still_goes_off_the_link_with_a_session_an_admin_gave_to_a_car_outside_it() {
+        let anyone = connector(&[]);
+        let open = Session::start("wc1", 1_000);
+        let going = Status { session: Some(open.clone()), ..Status::default() };
+        let ids = |v: Vec<(Connector, Status)>| v.into_iter().map(|x| x.0.id).collect::<Vec<_>>();
+        let every = Some(&[1, 2][..]);
+        // a link of every car: on it, unless the session is said to be a car it does not read (one that does not exist)
+        assert_eq!(
+            ids(visible_of(vec![(anyone.clone(), going.clone())], |_| Some(vec![open.clone()]), &[1, 2], every)),
+            ["wc1"]
+        );
+        let mut said = open.clone();
+        (said.car, said.assigned) = (Some(2), true);
+        assert_eq!(
+            ids(visible_of(vec![(anyone.clone(), going.clone())], |_| Some(vec![said.clone()]), &[1, 2], every)),
+            ["wc1"]
+        );
+        (said.car, said.assigned) = (Some(9), true);
+        assert!(
+            visible_of(vec![(anyone.clone(), going.clone())], |_| Some(vec![said.clone()]), &[1, 2], every).is_empty()
+        );
+        (said.car, said.assigned) = (None, true);
+        assert!(
+            visible_of(vec![(anyone.clone(), going.clone())], |_| Some(vec![said.clone()]), &[1, 2], every).is_empty(),
+            "said to be no car's"
+        );
+        // sessions that cannot be read: off it while one goes on
+        assert!(visible_of(vec![(anyone.clone(), going)], |_| None, &[1, 2], every).is_empty());
+        // a link of some cars: off it, whatever the session
+        assert!(visible_of(vec![(anyone.clone(), Status::default())], |_| None, &[1], every).is_empty());
+        assert_eq!(ids(visible_of(vec![(anyone, Status::default())], |_| None, &[1, 2], every)), ["wc1"]);
     }
 
     #[test]

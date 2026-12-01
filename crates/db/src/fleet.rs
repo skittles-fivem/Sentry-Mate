@@ -111,6 +111,11 @@ impl Fleet {
         self.cars.len()
     }
 
+    /// Every car's id, by id.
+    pub(crate) fn ids(&self) -> Vec<CarId> {
+        self.cars.keys().copied().collect()
+    }
+
     pub(crate) fn car_for_key(&self, key: &str) -> Option<CarId> {
         self.keys.get(key).copied()
     }

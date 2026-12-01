@@ -511,6 +511,12 @@ impl Db {
         Ok(lock(&self.inner.fleet)?.state.get(id).map(|e| e.car.clone()))
     }
 
+    /// The id of every car, by id, read under one lock of the fleet (a car whose activity changes meanwhile is not
+    /// missed, as it can be by paging [`Db::fleet`]).
+    pub fn car_ids(&self) -> Result<Vec<CarId>> {
+        Ok(lock(&self.inner.fleet)?.state.ids())
+    }
+
     /// A car and its summary.
     pub fn entry(&self, id: CarId) -> Result<Option<FleetEntry>> {
         Ok(lock(&self.inner.fleet)?.state.get(id).cloned())

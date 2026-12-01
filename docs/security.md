@@ -46,8 +46,10 @@
   in, so it is kept narrow: its token opens `GET /api/v1/deck/now[/<stat>]` and `GET /api/v1/deck/wall-connector[/<connector>[/<stat>]]`
   and nothing else (no session is read there, and no other route reads the token), it answers only the cars the admin picked (another car, by id or name,
   answers `404 no_such_car` exactly as a car that does not exist), and it never answers a position, place or
-  address. A Wall Connector is on it only when the connector names cars and all of them are the link's (one that names
-  no car, or one outside the link, is not listed and answers `404 no_such_wall_connector` like one that does not exist,
+  address. A Wall Connector is on it only when the connector names cars and all of them are the link's, or names none
+  and the link's cars are every car that exists (a sold car counts too: with a car the link does not read there
+  is one that could be that car's); one that names a car outside the link, or none on a link of some cars, is not
+  listed and answers `404 no_such_wall_connector` like one that does not exist,
   as does one whose open session an admin gave to a car outside the link); an answer holds no car, serial number,
   address or place. Making it asks for the admin's password again (and the two-step code) and is audited, as are a new link
   (the old one stops at once), turning it off and downloading the plugin. The token is 32 random bytes, shown once;

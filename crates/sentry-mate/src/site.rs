@@ -105,6 +105,12 @@ impl web::CarDirectory for EngineCars {
     fn exists(&self, car: model::CarId) -> bool {
         self.0.car(car).ok().flatten().is_some()
     }
+
+    /// Every car in the fleet, read under one lock (so none is missed while the fleet changes); `None` when it could
+    /// not be read (the set is not known then).
+    fn all(&self) -> Option<Vec<model::CarId>> {
+        self.0.car_ids().ok()
+    }
 }
 
 /// Makes a new certificate in the running server (`POST /api/v1/network/certificate`): both ports serve it at once,

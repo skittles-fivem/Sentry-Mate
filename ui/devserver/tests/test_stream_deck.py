@@ -139,8 +139,9 @@ class StreamDeck(ServerCase):
 
 
 class StreamDeckWallConnector(ServerCase):
-    """The Wall Connector readings of the link: only a connector that names cars, all of them the link's. The mock's
-    connectors: wc1 "Garage" names c2, wc2 "Driveway" names c1, wc3 "Old garage" names no car."""
+    """The Wall Connector readings of the link: a connector that names cars, all of them the link's, or one that names
+    none when the link's cars are every car that exists (a sold one too). The mock's connectors: wc1
+    "Garage" names c2, wc2 "Driveway" names c1, wc3 "Old garage" names no car."""
 
     def make(self, cars):
         return self.c.json("POST", BASE, {"cars": cars, "confirm_password": PW}, expect=201)["token"]
@@ -190,7 +191,7 @@ class StreamDeckWallConnector(ServerCase):
             st, _, raw = anon.request("GET", f"{WC}/{hidden}/power", headers=auth)
             self.assertEqual(st, 404, hidden)
             self.assertEqual(json.loads(raw)["error"]["code"], "no_such_wall_connector", hidden)
-        # both cars: still not the one that names none
+        # two of the three cars: still not the one that names none (c3 exists, and could be the one it charges)
         both = self.make(["c1", "c2"])
         self.assertEqual(self.ids(both), ["wc1", "wc2"])
         st, _, raw = anon.request("GET", f"{WC}/wc3", headers={"Authorization": f"Bearer {both}"})
@@ -200,6 +201,19 @@ class StreamDeckWallConnector(ServerCase):
         self.assertEqual(self.ids(only), ["wc1"])
         st, _, raw = anon.request("GET", f"{WC}/wc2", headers={"Authorization": f"Bearer {only}"})
         self.assertEqual((st, raw), (404, nothing))
+
+    def test_5_a_connector_that_names_no_car_is_on_a_link_of_every_car_only(self):
+        # the mock's cars: c1, c2 and c3, and c0 (Ember, sold: a sold car is still a car the link must read)
+        every = self.make(["c0", "c1", "c2", "c3"])
+        self.assertEqual(self.ids(every), ["wc1", "wc2", "wc3"])
+        _, raw = self.read(f"{WC}/wc3", every)
+        self.assertEqual(json.loads(raw)["connector"], {"id": "wc3", "name": "Old garage"})
+        _, raw = self.read(f"{WC}/OLD%20GARAGE", every)
+        self.assertEqual(json.loads(raw)["connector"]["id"], "wc3", "by name, any case")
+        for cars in (["c1"], ["c1", "c2"], ["c1", "c3"], ["c2", "c3"], ["c1", "c2", "c3"]):
+            tok = self.make(cars)
+            self.assertNotIn("wc3", self.ids(tok), cars)
+            self.read(f"{WC}/wc3", tok, expect=404)
 
     def test_4_an_open_session_said_to_be_another_cars_takes_the_connector_off_the_link(self):
         rep = self.c.get("/api/v1/wall-connector-report")

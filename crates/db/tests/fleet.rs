@@ -98,6 +98,27 @@ fn the_fleet_is_searched_and_paged_by_last_activity() {
 }
 
 #[test]
+fn every_car_id_is_listed_by_id_whatever_the_cars_activity() {
+    let t = test_db(Options::default());
+    assert_eq!(t.db.car_ids().unwrap(), Vec::<u32>::new());
+    let ids: Vec<_> = (0..5u64)
+        .map(|i| t.db.create_car(new_car(&format!("Car {i}"), &[&format!("bridge-{i}-ids")])).unwrap().id)
+        .collect();
+    // activity moves a car in the fleet page's order, never in the ids
+    t.db.upsert(ids[3], &[drive(ids[3], 1, DAY0, 30, 5.0, Source::Live)]).unwrap();
+    t.db.upsert(ids[1], &[drive(ids[1], 1, DAY0 + H, 30, 5.0, Source::Live)]).unwrap();
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    assert_eq!(t.db.car_ids().unwrap(), sorted);
+    let page = t.db.fleet(&FleetQuery { search: None, limit: 100, after: None }).unwrap();
+    assert_ne!(page.cars.iter().map(|e| e.car.id).collect::<Vec<_>>(), sorted, "the page's order is by activity");
+    // a removed car is gone from it
+    assert!(t.db.remove_car(ids[2]).unwrap());
+    assert!(!t.db.car_ids().unwrap().contains(&ids[2]));
+    assert_eq!(t.db.car_ids().unwrap().len(), 4);
+}
+
+#[test]
 fn places_settings_and_key_values_persist() {
     let mut t = test_db(Options::default());
     let home = model::Place {

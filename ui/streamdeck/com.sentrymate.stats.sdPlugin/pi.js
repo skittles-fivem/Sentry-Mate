@@ -36,6 +36,9 @@ function show(said) {
 function saveKey() {
   send({ event: 'setSettings', context: uuid, payload: isWc ? { connector: $('connector').value, value: $('value').value } : { stat: $('stat').value } });
 }
+// What to do when the link has no Wall Connector: the server shows one only when every car it charges is a car of the link.
+const NO_CONNECTOR ='No Wall Connector is on this link. In Sentry Mate, open Settings → Integrations → Wall Connector, edit the connector and tick the cars it charges under "Cars that charge here": all of them must be cars this link reads. A connector with no car ticked shows here only when this link reads every car.';
+
 /** Asks the plugin for the connectors on the link (it answers with sendToPropertyInspector). */
 function askConnectors() {
   if (!isWc) return;
@@ -58,7 +61,7 @@ function showConnectors(p) {
   // a saved connector that is not on the link any more stays visible, so the key's "connector?" has an explanation
   if (want && !list.some((c) => c.id === want)) sel.add(new Option(`${want} (not on the link)`, want));
   sel.value = want;
-  note.textContent = list.length ? '' : 'No Wall Connector is on this link: one shows here when it names cars and all of them are the link\'s cars.';
+  note.textContent = list.length ? '' : NO_CONNECTOR;
 }
 function saveGlobal() {
   const text = $('link').value.trim();

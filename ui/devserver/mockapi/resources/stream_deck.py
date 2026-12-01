@@ -477,9 +477,20 @@ def now_one(req):
 
 # ---------------------------------------------------------------- the Wall Connector readings
 
-def on_link(wc_cars, mine):
-    """Whether a connector naming `wc_cars` is on a link of `mine`: it names cars, and all of them are the link's."""
-    return bool(wc_cars) and all(c in mine for c in wc_cars)
+def on_link(wc_cars, mine, existing=None):
+    """Whether a connector naming `wc_cars` is on a link of `mine` (as the server): it names cars, and all of them are
+    the link's; or it names none (it could charge any car), the link has cars and every one of `existing` (the cars a
+    link must read for that: every car that exists, a sold one too; `None`: not known) is among them."""
+    if wc_cars:
+        return all(c in mine for c in wc_cars)
+    return bool(mine) and existing is not None and all(c in mine for c in existing)
+
+
+def _cars_to_cover(req):
+    """Every car that exists, a sold one too (a flag the owner can take off again: it is still in the fleet and an admin
+    of some cars does not see it)."""
+    ds = req.ds
+    return list(ds.car_ids_featured()) + [f"c{i}" for i in range(4, ds.synthetic.n + 1)]
 
 
 def _wc_item(app, wc, now):
@@ -504,11 +515,13 @@ def _wc_item(app, wc, now):
 
 
 def _wc_items(req):
-    """The connectors on the link, by id: only one that names cars, all of them the link's (that still exist)."""
+    """The connectors on the link, by id: one that names cars, all of them the link's (that still exist), or one that
+    names none when the link's cars are every car that exists."""
     link = _admit(req)
     mine = _cars(req, link)
     items = sorted(wall_connector._t(req)["items"].values(), key=lambda w: w["id"])
     assign = wall_connector._t(req).get("assign", {})
+    existing = _cars_to_cover(req) if any(not w["cars"] for w in items) else None
 
     def open_on_link(wc):
         # as the server: an admin's word that the open session is a car's outside the link takes it off the link
@@ -517,7 +530,7 @@ def _wc_items(req):
             return True
         return assign[sess["id"]] in mine
 
-    return [_wc_item(req.app, wc, req.now) for wc in items if on_link(wc["cars"], mine) and open_on_link(wc)]
+    return [_wc_item(req.app, wc, req.now) for wc in items if on_link(wc["cars"], mine, existing) and open_on_link(wc)]
 
 
 def _wc_one(req):
