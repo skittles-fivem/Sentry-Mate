@@ -141,20 +141,58 @@ def _job(cars, scope, reason, by, start, long=False):
             "error": None, "audited": False, "causes": [_owner(by)] if by else [], "hold": None}
 
 
+def _shift(j, since, by):
+    """The run's start moved on by the time it waited (`by`, from `since`), and the turns set apart (`slots`) not ended
+    by then with it."""
+    j["started_ms"] += by
+    if j.get("slots"):
+        j["slots"] = [s + by if s + j["per_car_ms"] > since else s for s in j["slots"]]
+
+
 def _settle_hold(now, j):
     """A hold whose time came: the run goes on (its start moved on by the time it waited)."""
     h = j.get("hold")
     if h and h.get("until_ms") is not None and now >= h["until_ms"]:
-        j["started_ms"] += h["until_ms"] - h["since_ms"]
+        _shift(j, h["since_ms"], h["until_ms"] - h["since_ms"])
         j["hold"] = None
 
 
 def _release(now, j):
-    """Start a held run now."""
+    """Start a held run now (each car's own grace ends too: its turn comes right after the car before it)."""
     h = j.get("hold")
     if h:
-        j["started_ms"] += max(0, now - h["since_ms"])
+        _shift(j, h["since_ms"], max(0, now - h["since_ms"]))
         j["hold"] = None
+    graced = [p for p in j.get("parts") or [] if p.get("hold")]
+    if graced and j.get("slots"):
+        per = j["per_car_ms"]
+        for i, p in enumerate(j["parts"]):
+            p.pop("hold", None)
+            if i and j["slots"][i] > now:
+                j["slots"][i] = max(now, j["slots"][i - 1] + per)
+
+
+def _grace_apart(now, j, cars):
+    """An admin's ask for some cars of a run waiting a new version's grace (the server's per-car grace,
+    engine::full::CarPart::hold): those cars go now, one after the other; each other car keeps its own grace, its turn
+    once that ends and the cars before it are done (an ask for one car never ends another car's grace, nor does a car
+    wait behind another's)."""
+    h = j["hold"]
+    parts = _parts(j)
+    asked = [p for p in parts if p["car"] in cars]
+    rest = [p for p in parts if p["car"] not in cars]
+    per = j["per_car_ms"]
+    slots = [now + i * per for i in range(len(asked))]
+    at = max(h["until_ms"] if h.get("until_ms") is not None else now, now + len(asked) * per)
+    slots += [at + k * per for k in range(len(rest))]
+    for p in asked:
+        p.pop("hold", None)
+    for p in rest:
+        p["hold"] = dict(h)
+    j["parts"] = asked + rest
+    j["cars"] = [p["car"] for p in j["parts"]]
+    j["slots"] = slots
+    j["hold"] = None
 
 
 def _parts(j):
@@ -247,6 +285,13 @@ def _view(req, j):
                 phase = name
                 break
         phase = phase or "switching"
+    # (the next car waiting its own grace, every car after it too: the run waits, as its grace says)
+    own = None
+    if not held and phase == "queued" and index < len(cars) and len(j.get("parts") or []) == len(cars):
+        ph = j["parts"][index].get("hold")
+        if ph and ph.get("until_ms") is not None and now < ph["until_ms"]:
+            own = ph
+    shown = held or own
     shares = dict(SHARES)
     rate = rate_logs = rate_days = None
     eta = None
@@ -330,13 +375,13 @@ def _view(req, j):
         "stalled": bool(sw) and not sw.get("retry_at_ms") and now - sw["since_ms"] > 120_000,
         "errors": errors, "error": j["error"] if state == "failed" else None, "by": j["by"],
         "causes": list(j.get("causes") or []),
-        "hold": {"kind": held["kind"], "until_ms": held["until_ms"]} if held and state == "running" else None,
+        "hold": {"kind": shown["kind"], "until_ms": shown["until_ms"]} if shown and state == "running" else None,
         "cancelling": False,
         "switch": ({k: sw[k] for k in ("step", "waiting_for", "bytes_copied", "attempts", "retry_at_ms")}
                    if sw else ({"step": "records", "waiting_for": None, "bytes_copied": 0, "attempts": 0, "retry_at_ms": None}
                                if phase == "switching" else None)),
         "waiting_for": sw["waiting_for"] if sw else None,
-        "worker_alive": (sw["alive"] if sw else True) if state == "running" and not held else None,
+        "worker_alive": (sw["alive"] if sw else True) if state == "running" and not shown else None,
         "switch_unfinished": bool(j.get("switch_unfinished")) and state == "failed",
     }
 
@@ -617,7 +662,13 @@ def _start(req, cars, scope):
             j["scope"] = "all"
         if cause not in j["causes"]:
             j["causes"].append(cause)
-        _release(req.now, j)
+        begun = _view(req, j)["cars_done"]  # (a grace whose time came is settled first)
+        h = j.get("hold")
+        if h and h["kind"] == "grace" and scope == "car" and not begun:
+            # (a new version's grace is each car's own: their car goes now, the others keep theirs)
+            _grace_apart(req.now, j, cars)
+        else:
+            _release(req.now, j)
     else:
         if j:
             # (each car's last run: what an admin of some cars reads when the next holds none of their cars)

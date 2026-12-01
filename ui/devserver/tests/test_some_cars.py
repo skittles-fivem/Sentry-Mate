@@ -280,6 +280,48 @@ class SomeCars(ServerCase):
                 ran.add(v["phase"])
         self.assertTrue({"queued", "decoding", None} <= ran, ran)
 
+    def test_8a2_an_ask_for_another_car_never_ends_their_cars_grace(self):
+        """A new version's plan of their car and another, waiting its grace: an admin's ask for the other car has that
+        car go now, while theirs still reads as their car's plan alone, waiting its own grace (the server's per-car
+        grace, engine::full::CarPart::hold)."""
+        from mockapi.conventions import Req
+        from mockapi.resources import fullrebuild as fr
+        app, st = self.server.app, self.server.app.store
+        acc = st.account_by_name("fleet")
+        t0 = app.clock.now()
+
+        def seen(job, at):
+            saved = (st.full_rebuild, getattr(st, "full_history", []))
+            st.full_rebuild, st.full_history = job, []
+            try:
+                req = Req(app, "GET", "/api/v1/system/full-rebuild", {}, {}, b"", {}, {"account": acc})
+                req.now = at
+                return fr.seen_status(req)
+            finally:
+                st.full_rebuild, st.full_history = saved
+
+        def planned(cars):
+            j = fr._job(cars, "car", "version", None, t0)
+            j["hold"] = {"kind": "grace", "until_ms": t0 + fr.GRACE_MS, "since_ms": t0}
+            return j
+
+        mixed, solo = planned(["c1", "c2"]), planned(["c1"])
+        sys = "/api/v1/system/full-rebuild"
+        before = (st.full_rebuild, dict(getattr(st, "full_last", {})))
+        st.full_rebuild = mixed
+        try:
+            self.assertEqual(seen(mixed, t0), seen(solo, t0))
+            self.c.json("POST", "/api/v1/cars/c2/full-rebuild", {"confirm_password": "sentry-mate-dev"}, expect=202)
+            every = self.c.get(sys)
+            self.assertEqual((every["cars"], every["car"], every["hold"]), (["c2", "c1"], "c2", None))
+            for at in range(t0, t0 + fr.GRACE_MS, fr.MIN // 2):
+                v, w = seen(mixed, at), seen(solo, at)
+                self.assertEqual(v, w, f"at {at - t0} ms")
+                self.assertEqual(v["hold"]["kind"], "grace")
+        finally:
+            # (the runs as they were: the tests after this one start from them)
+            st.full_rebuild, st.full_last = before
+
     def test_8c_a_run_with_another_car_names_no_one_and_says_nothing_of_it(self):
         """Their car's ask joining a run of a car they do not see reads as their own run, begun by their ask: who
         started the other run, its causes and its start are nowhere; an admin's ask reads "Asked for by an admin"."""
