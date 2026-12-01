@@ -208,7 +208,7 @@ async fn connections_counters_and_problems() {
     );
     let midnight = now - now % (24 * HOUR_MS);
     let today = 4 + if now - 3 * HOUR_MS >= midnight { 6 } else { 0 };
-    assert_eq!(g["today"], json!({ "count": today, "cap": null }));
+    assert_eq!(g["today"], json!({ "count": today, "cap": null, "since_ms": midnight, "time_zone": "UTC" }));
     assert_eq!(g["hourly"][23], json!({ "hour_ms": now - now % HOUR_MS, "count": 4, "errors": 1 }));
     assert_eq!(g["hourly"][20]["count"], 6);
     assert_eq!(g["hourly"][22]["count"], 0);
