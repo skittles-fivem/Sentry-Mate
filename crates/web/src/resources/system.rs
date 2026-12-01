@@ -557,10 +557,16 @@ const NOTICE_LINK: &str = "/settings/server";
 /// server starts again), and files of a car's history that can't be read (`data_damaged`, while they are there),
 /// each with what can be done about it.
 pub fn notices(app: &AppState) -> Vec<super::notices::Notice> {
+    notices_of(app, |_| true)
+}
+
+/// The same of the cars `sees` says (an admin of some cars): the damaged files are their cars' alone.
+pub fn notices_of(app: &AppState, sees: impl Fn(model::CarId) -> bool) -> Vec<super::notices::Notice> {
     use super::notices::Notice;
     let Ok(e) = app.service::<Engine>() else { return Vec::new() };
     let mut out = Vec::new();
-    let damaged = e.db().damaged();
+    let mut damaged = e.db().damaged();
+    damaged.retain(|d| sees(d.car));
     if let Some(first) = damaged.first() {
         let name = app.car_name(first.car);
         let more = match damaged.len() - 1 {

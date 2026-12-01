@@ -123,10 +123,41 @@ fn reason_word(r: Reason) -> &'static str {
 
 /// The status as an admin of some cars may see it, `sees` saying which cars: only their cars' ids (in `cars`,
 /// `version.stale_cars`, the history's `cars`), `car` only when it is theirs, only their cars' `errors`, and no
-/// count of the cars (`cars_done`, `cars_total`: they would count cars they do not see). The live `job` event of
-/// the full rebuild reaches them the same way.
+/// count of the cars (`cars_done`, `cars_total`: they would count cars they do not see). A run with a car they do
+/// not see shows only their own car's progress while it is under way (`car_progress`), none while another is: the
+/// run's counts, speeds and time left add up the other cars'. What the car under way waits for, its switch and the
+/// worker are told only of their own car. The live `job` event of the full rebuild reaches them the same way.
 pub fn shown_for(sees: impl Fn(CarId) -> bool, mut v: Value) -> Value {
     let seen = |x: &Value| x.as_str().and_then(ids::parse_car).is_some_and(&sees);
+    let hidden_now = !v["car"].is_null() && !seen(&v["car"]);
+    let any_hidden = v["cars"].as_array().is_some_and(|a| a.iter().any(|x| !seen(x)));
+    if hidden_now {
+        // (what holds a car they do not see is that car's live work)
+        v["waiting_for"] = Value::Null;
+        v["switch"] = Value::Null;
+        v["worker_alive"] = Value::Null;
+        v["switch_unfinished"] = json!(false);
+    }
+    if any_hidden {
+        let own = if hidden_now { Value::Null } else { v["car_progress"].take() };
+        if own.is_null() {
+            v["logs"] = json!({ "done": 0, "total": 0, "failed": 0 });
+            v["days"] = json!({ "done": 0, "total": 0 });
+            v["bytes"] = json!({ "done": 0, "total": 0, "copied": 0 });
+            for k in ["percent", "rate_bytes_per_s", "rate_logs_per_s", "rate_days_per_s", "eta_ms", "speed"] {
+                v[k] = Value::Null;
+            }
+        } else {
+            // (the speeds and the time left are of the step under way: their own car's alone)
+            for k in ["logs", "days", "bytes", "percent"] {
+                v[k] = own[k].clone();
+            }
+            v["car_progress"] = own;
+        }
+    }
+    if hidden_now {
+        v["car_progress"] = Value::Null;
+    }
     let keep = |a: &mut Value| {
         if let Some(list) = a.as_array_mut() {
             list.retain(|x| seen(x));
@@ -172,6 +203,11 @@ pub fn shown_for(sees: impl Fn(CarId) -> bool, mut v: Value) -> Value {
         v["causes"] = json!([]);
         v["stalled"] = json!(false);
         v["cancelling"] = json!(false);
+        v["waiting_for"] = Value::Null;
+        v["switch"] = Value::Null;
+        v["worker_alive"] = Value::Null;
+        v["switch_unfinished"] = json!(false);
+        v["car_progress"] = Value::Null;
     }
     // (the run's own error repeats a failing car's message: their cars' errors are in `errors`)
     v["error"] = Value::Null;
@@ -199,7 +235,7 @@ pub fn status_json(e: &Engine, r: Option<&FullRecord>, now_ms: u64) -> Value {
             "rate_logs_per_s": null, "rate_days_per_s": null, "eta_ms": null, "speed": null,
             "started_ms": null, "finished_ms": null, "last_progress_ms": null, "stalled": false, "errors": [],
             "error": null, "by": null, "version": version, "causes": [], "hold": null, "cancelling": false, "history": history_json(e),
-            "switch": null, "waiting_for": null, "worker_alive": null, "switch_unfinished": false,
+            "switch": null, "waiting_for": null, "worker_alive": null, "switch_unfinished": false, "car_progress": null,
         });
     };
     // (one asked to stop is stopping, whatever held it: it says that and nothing else about waiting)
@@ -251,6 +287,32 @@ pub fn status_json(e: &Engine, r: Option<&FullRecord>, now_ms: u64) -> Value {
         "waiting_for": if running { r.switch_waiting_for.clone() } else { None },
         "worker_alive": if running { e.full_worker_alive().ok().flatten() } else { None },
         "switch_unfinished": r.switch_unfinished,
+        "car_progress": if running { car_progress(r) } else { Value::Null },
+    })
+}
+
+/// The car under way's own part of the run (`logs`, `days`, `bytes` and `percent` as the run's, of that car alone):
+/// the run's counts add up every car's as each starts, the car's are on top of what the cars before it left.
+fn car_progress(r: &FullRecord) -> Value {
+    if r.car().is_none() {
+        return Value::Null;
+    }
+    let logs = (r.logs_done.saturating_sub(r.car_base_logs), r.logs_total.saturating_sub(r.car_base_logs));
+    let bytes = (r.bytes_done.saturating_sub(r.car_base_bytes), r.bytes_total.saturating_sub(r.car_base_bytes));
+    // (the car's days are counted on top of the days the step under way began with)
+    let days = (r.days_done.saturating_sub(r.base_days), r.days_total.saturating_sub(r.base_days));
+    let of = |(done, total): (u64, u64)| (total > 0).then(|| (100 * done.min(total)) / total);
+    let percent = match r.phase {
+        Phase::Decoding => of(logs),
+        Phase::Days => of(days),
+        Phase::Switching => Some(100),
+        Phase::Queued | Phase::Copying => Some(0),
+    };
+    json!({
+        "logs": { "done": logs.0, "total": logs.1, "failed": r.logs_failed.saturating_sub(r.car_base_failed) },
+        "days": { "done": days.0, "total": days.1 },
+        "bytes": { "done": bytes.0, "total": bytes.1, "copied": r.bytes_copied },
+        "percent": percent,
     })
 }
 

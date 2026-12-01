@@ -316,11 +316,11 @@ pub struct FullRecord {
     /// The counts when the car under way began (the cars before it): what a restart counts the car's own logs on
     /// top of.
     #[serde(default)]
-    car_base_logs: u64,
+    pub car_base_logs: u64,
     #[serde(default)]
-    car_base_bytes: u64,
+    pub car_base_bytes: u64,
     #[serde(default)]
-    car_base_failed: u64,
+    pub car_base_failed: u64,
     pub last_progress_ms: u64,
     /// The logs that could not be worked on, in all (`errors` keeps the first ones only).
     #[serde(default)]
