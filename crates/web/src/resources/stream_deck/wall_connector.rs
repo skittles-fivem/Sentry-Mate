@@ -101,7 +101,7 @@ fn item(c: &Connector, st: &Status, now_ms: u64) -> Value {
     // the contactor open: no current flows, whatever the last reading of the phases said
     let idle = vitals.is_some_and(|v| v.contactor_closed == Some(false));
     let amps = vitals.and_then(|v| if idle { Some(0.0) } else { v.current() });
-    let power = vitals.and_then(|v| if idle { Some(0.0) } else { v.power_kw() });
+    let power = vitals.and_then(|v| if idle { Some(0.0) } else { v.power_kw(c.market()) });
     let volts = vitals.and_then(|v| v.voltage());
     let session = st.session.as_ref().filter(|s| s.end_ms.is_none() && vitals.is_some());
     let energy = session.and_then(Session::energy_kwh);
@@ -389,6 +389,28 @@ mod tests {
         let mut paused = connector(&[1]);
         paused.paused = true;
         assert_eq!(item(&paused, &charging_status(1), 2)["stats"]["power"]["value"], Value::Null);
+    }
+
+    /// A North American Gen 3 connector's real vitals at 48 A on one phase: its channels read 22.3, 26.2 and 26.1 A
+    /// and a third voltage of 120.5 V, and the car drew 11.6 kW, not their 15.0 kW.
+    fn north_american_48a() -> Status {
+        let body =
+            std::fs::read(format!("{ROOT}/crates/wallconnector/tests/fixtures/gen3_north_america_48a_vitals.json"))
+                .unwrap();
+        Status { vitals: Some(Vitals::parse(&body).unwrap()), vitals_ms: Some(1_000_000), ..Status::default() }
+    }
+
+    #[test]
+    fn a_north_american_connectors_power_is_the_cars_current_at_the_grid_voltage() {
+        let st = north_american_48a();
+        let mut c = connector(&[1]);
+        for part in [None, Some("1457768-02-H")] {
+            c.identity.part_number = part.map(String::from);
+            let v = item(&c, &st, 1_005_000);
+            assert_eq!(v["stats"]["power"]["text"], "11.6 kW", "{part:?}");
+            assert_eq!(v["stats"]["amps"]["text"], "48.5 A", "{part:?}");
+            assert_eq!(v["stats"]["volts"]["text"], "239 V", "{part:?}");
+        }
     }
 
     #[test]

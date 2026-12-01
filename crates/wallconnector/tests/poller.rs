@@ -374,3 +374,73 @@ async fn stale_versions_taken_hosts_and_removal() {
     k.identity.serial_number = Some("WC-TEST-0001".into());
     assert_eq!(k.for_export().identity.serial_number, None);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_north_american_connector_reads_one_phase_and_the_cars_power() {
+    // the real vitals of a North American connector charging at 48 A on one phase: its channels sum to 15.0 kW
+    let fake = start(Scene { mode: Mode::NorthAmerica, ..Scene::default() }).await;
+    let (_t, data, v) = vault();
+    let s = Service::new(&data, v, options(fake.port));
+    s.start();
+    let c = s.add(draft("Garage")).unwrap();
+    assert!(until(|| s.store().get(&c.id).unwrap().identity.part_number.is_some()).await);
+    assert!(until(|| s.status(&c.id).session.is_some()).await);
+    // (the first readings come before the part number is read: the voltages say the same)
+    let live = s.live_for(1, Some(7)).expect("live");
+    assert_eq!((live.current_a, live.voltage_v, live.phases), (Some(48.5), Some(238.7), Some(1)));
+    assert!((live.power_kw.unwrap() - 48.5 * 238.7 / 1000.0).abs() < 1e-9, "{:?}", live.power_kw);
+    assert!(until(|| s.status(&c.id).session.is_some_and(|x| x.phases == Some(1) && x.power_peak_kw.is_some())).await);
+    let open = s.status(&c.id).session.unwrap();
+    assert!((open.power_peak_kw.unwrap() - 11.57695).abs() < 1e-9, "{:?}", open.power_peak_kw);
+    s.stop();
+}
+
+#[test]
+fn a_session_saved_with_three_phases_is_read_as_one_for_a_north_american_connector_and_never_rewritten() {
+    let (_t, data, v) = vault();
+    let s = Service::new(&data, v, options(9));
+    let c = s.add(draft("Garage")).unwrap();
+    // what a version that added the three channels saved for the 48 A charge
+    let mut x = wallconnector::Session::start(&c.id, 1_000);
+    x.end(61_000);
+    x.charged = true;
+    x.energy_wh = Some(800.0);
+    x.current_peak_a = Some(48.5);
+    x.voltage_avg_v = Some(238.7);
+    x.phases = Some(3);
+    x.power_peak_kw = Some(15.0);
+    x.points.push(wallconnector::session::Point {
+        t_ms: 1_000,
+        current_a: Some(48.5),
+        voltage_v: Some(238.7),
+        power_kw: Some(15.0),
+        energy_wh: Some(0.0),
+        handle_temp_c: None,
+    });
+    s.store().put_session(&x).unwrap();
+    let phases = |s: &Service| s.sessions(&c.id).unwrap()[0].phases;
+    let peak = |s: &Service| s.sessions(&c.id).unwrap()[0].power_peak_kw.unwrap();
+
+    // the part number is not known yet: as saved
+    assert_eq!((phases(&s), peak(&s)), (Some(3), 15.0));
+    // read: one phase at the car's power, in the list and in the curve; the energy as the connector counted it
+    s.store().note(&c.id, |c| c.identity.part_number = Some("1457768-02-H".into())).unwrap();
+    assert_eq!(phases(&s), Some(1));
+    assert!((peak(&s) - 11.57695).abs() < 1e-9);
+    let one = s.session(&c.id, x.id).unwrap();
+    assert_eq!(one.energy_wh, Some(800.0));
+    assert!((one.points[0].power_kw.unwrap() - 11.57695).abs() < 1e-9);
+    // a session written again after (the poller's save) is read the same way
+    s.store().put_session(&x).unwrap();
+    assert_eq!(phases(&s), Some(1));
+    // the saved session itself was never changed: with another part number it reads as it was saved
+    s.store().note(&c.id, |c| c.identity.part_number = Some("TEST-PART-01".into())).unwrap();
+    assert_eq!((phases(&s), peak(&s)), (Some(3), 15.0));
+    assert_eq!(s.session(&c.id, x.id).unwrap().points[0].power_kw, Some(15.0));
+    // and the charge's energy from the wall carries the phases it is read with
+    s.store().note(&c.id, |c| c.identity.part_number = Some("1457768-02-H".into())).unwrap();
+    let (conn, _) = s.get(&c.id).unwrap();
+    let log = s.sessions(&c.id).unwrap();
+    let w = wallconnector::WallEnergy::of(&conn, &[&log[0]], 1_000, 61_000).expect("matched");
+    assert_eq!(w.phases, Some(1));
+}

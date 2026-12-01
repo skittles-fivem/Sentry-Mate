@@ -19,6 +19,9 @@ pub enum Mode {
     FirmwareB,
     /// Vitals with every field missing (`{}`).
     Empty,
+    /// The real vitals of a North American Gen 3 Wall Connector charging at 48 A on one phase (`fixtures/`), and its
+    /// part number `1457768-02-H`, whatever else the scene says.
+    NorthAmerica,
     /// 404 for every path (no API: a Gen 2-like device).
     NotFound,
     /// Takes the connection and never answers.
@@ -87,6 +90,14 @@ fn body(s: &Scene, path: &str) -> (u16, String) {
     let on = |b: bool| if s.mode == Mode::FirmwareB { if b { "1" } else { "0" }.to_string() } else { b.to_string() };
     let amps = if s.charging { s.amps } else { 0.0 };
     match path {
+        "/api/1/vitals" if s.mode == Mode::NorthAmerica => {
+            (200, include_str!("../fixtures/gen3_north_america_48a_vitals.json").into())
+        }
+        "/api/1/version" if s.mode == Mode::NorthAmerica => (
+            200,
+            r#"{"firmware_version": "99.1.0-test", "part_number": "1457768-02-H", "serial_number": "WC-TEST-0001"}"#
+                .into(),
+        ),
         "/api/1/vitals" if s.mode == Mode::Empty => (200, "{}".into()),
         "/api/1/vitals" if s.mode == Mode::FirmwareB => (
             200,

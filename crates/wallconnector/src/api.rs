@@ -239,45 +239,107 @@ impl Vitals {
         self.vehicle_current_a.or_else(|| self.phase_currents().into_iter().flatten().reduce(f64::max))
     }
 
-    /// The grid voltage: `grid_v`, else the mean of the phase voltages that are known (above 50 V).
+    /// The grid voltage: `grid_v`, else the mean of the phase voltages that are known and plausible for a supply
+    /// (above [`SUPPLY_MIN_V`], else, with none that high, above 50 V).
     pub fn voltage(&self) -> Option<f64> {
         if let Some(v) = self.grid_v.filter(|v| *v > 0.0) {
             return Some(v);
         }
-        let v: Vec<f64> = [self.voltage_a_v, self.voltage_b_v, self.voltage_c_v]
+        let all: Vec<f64> = [self.voltage_a_v, self.voltage_b_v, self.voltage_c_v].into_iter().flatten().collect();
+        let mean = |min: f64| {
+            let v: Vec<f64> = all.iter().copied().filter(|v| *v > min).collect();
+            (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
+        };
+        mean(SUPPLY_MIN_V).or_else(|| mean(50.0))
+    }
+
+    /// Whether the connector is on a three-phase supply, told from what it says and not from what each channel's
+    /// current sense reads: it is not a North American unit (those are single phase, 240 V split-phase, whatever the
+    /// channels read: [`Market`]), all three phase voltages are sent, each above [`SUPPLY_MIN_V`] and within
+    /// [`SUPPLY_SPREAD`] of the highest, and all three phase currents are above [`PHASE_MIN_A`].
+    pub fn three_phase(&self, market: Market) -> bool {
+        if market == Market::NorthAmerica {
+            return false;
+        }
+        let (Some(a), Some(b), Some(c)) = (self.voltage_a_v, self.voltage_b_v, self.voltage_c_v) else {
+            return false;
+        };
+        let volts = [a, b, c];
+        let (lo, hi) = volts.iter().fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+        if lo <= SUPPLY_MIN_V || hi - lo > hi * SUPPLY_SPREAD {
+            return false;
+        }
+        self.phase_currents().into_iter().all(|a| a.is_some_and(|a| a > PHASE_MIN_A))
+    }
+
+    /// The phases the car charges on: 3 on a three-phase supply ([`Vitals::three_phase`]), else 1 while it draws
+    /// current (more than [`PHASE_MIN_A`]) and 0 while it does not; `None` when no current is sent. A North
+    /// American connector (240 V split-phase) is always one phase.
+    pub fn phases(&self, market: Market) -> Option<u8> {
+        if self.three_phase(market) {
+            return Some(3);
+        }
+        self.current().map(|a| u8::from(a > PHASE_MIN_A))
+    }
+
+    /// The power drawn now, kW. On a three-phase supply ([`Vitals::three_phase`]) each phase's current at its own
+    /// voltage, added up. Otherwise the car's current (`vehicle_current_a`, else the largest phase current) at the
+    /// grid voltage (else the mean of the plausible phase voltages): the channels of a single-phase connector are
+    /// never added (a North American unit reads the same current on its two legs and a third channel that is not a
+    /// phase, and their sum is not what the car draws).
+    pub fn power_kw(&self, market: Market) -> Option<f64> {
+        if self.three_phase(market) {
+            let sum: f64 = [
+                (self.current_a_a, self.voltage_a_v),
+                (self.current_b_a, self.voltage_b_v),
+                (self.current_c_a, self.voltage_c_v),
+            ]
             .into_iter()
-            .flatten()
-            .filter(|v| *v > 50.0)
-            .collect();
-        (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
-    }
-
-    /// The phases carrying current now (more than [`PHASE_MIN_A`]); `None` when no phase current is sent.
-    pub fn phases(&self) -> Option<u8> {
-        let known: Vec<f64> = self.phase_currents().into_iter().flatten().collect();
-        (!known.is_empty()).then(|| known.iter().filter(|a| **a > PHASE_MIN_A).count() as u8)
-    }
-
-    /// The power drawn now, kW: each phase's current at its voltage where both are sent, else the current at the
-    /// grid voltage. Split-phase (North America: the same current on A and B at 240 V between them) counts once.
-    pub fn power_kw(&self) -> Option<f64> {
-        let pairs: Vec<(f64, f64)> = [
-            (self.current_a_a, self.voltage_a_v),
-            (self.current_b_a, self.voltage_b_v),
-            (self.current_c_a, self.voltage_c_v),
-        ]
-        .into_iter()
-        .filter_map(|(a, v)| Some((a?, v?)))
-        .filter(|(a, v)| *a > PHASE_MIN_A && *v > 50.0)
-        .collect();
-        let grid = self.grid_v.filter(|v| *v > 0.0);
-        // three phases each against neutral (about 230 V each, the grid near the same): their sum
-        if pairs.len() == 3 {
-            return Some(pairs.iter().map(|(a, v)| a * v).sum::<f64>() / 1000.0);
+            .filter_map(|(a, v)| Some(a? * v?))
+            .sum();
+            return Some(sum / 1000.0);
         }
         let a = self.current()?;
-        let v = grid.or_else(|| self.voltage())?;
+        let v = self.voltage()?;
         Some(a * v / 1000.0)
+    }
+}
+
+/// A phase voltage this low or lower is no supply phase (V): a split-phase unit's stray 120 V channel, or none.
+pub const SUPPLY_MIN_V: f64 = 180.0;
+
+/// The three phase voltages of a three-phase supply are within this share of the highest.
+pub const SUPPLY_SPREAD: f64 = 0.15;
+
+/// The first part of the part numbers (before the first dash) of the Wall Connectors sold in North America, which
+/// are on a 240 V split-phase supply, so single phase: the Gen 3 Wall Connector's `1457768-xx-x` (an owner's
+/// `1457768-02-H` reads `currentA_a` 22.3, `currentB_a` 26.2, `currentC_a` 26.1 and `voltageC_v` 120.5 while the car
+/// draws 48.5 A on one phase). No other North American part number is documented in this repository.
+pub const NORTH_AMERICAN_PARTS: &[&str] = &["1457768"];
+
+/// What a connector's part number (`/api/1/version`) says about the supply it is sold for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Market {
+    /// The part number is not known (not read yet): the supply is told from the voltages alone.
+    #[default]
+    Unknown,
+    /// A North American part number ([`NORTH_AMERICAN_PARTS`]): single phase, always.
+    NorthAmerica,
+    /// Any other part number: single or three phase, told from the voltages.
+    Other,
+}
+
+impl Market {
+    /// The market of `part_number` (letters in any case; a blank one is not known).
+    pub fn of_part(part_number: Option<&str>) -> Market {
+        let Some(p) = part_number.map(str::trim).filter(|p| !p.is_empty()) else { return Market::Unknown };
+        let first = p.split('-').next().unwrap_or(p).trim();
+        if NORTH_AMERICAN_PARTS.iter().any(|n| first.eq_ignore_ascii_case(n)) {
+            Market::NorthAmerica
+        } else {
+            Market::Other
+        }
     }
 }
 
@@ -408,22 +470,147 @@ mod tests {
         assert_eq!(Wifi::parse(b"{}").unwrap(), Wifi::default());
     }
 
+    /// A North American Gen 3 Wall Connector's real vitals while a car charged at 48 A on a single-phase 240 V
+    /// supply (`tests/fixtures/README.md`).
+    const NA_48A: &[u8] = include_bytes!("../tests/fixtures/gen3_north_america_48a_vitals.json");
+    const NA_PART: &str = "1457768-02-H";
+
+    fn eu_three_phase(amps: f64) -> Vitals {
+        Vitals::parse(
+            format!(
+                r#"{{"contactor_closed": true, "vehicle_connected": true, "grid_v": 230.0, "vehicle_current_a": {amps},
+                    "currentA_a": {amps}, "currentB_a": {amps}, "currentC_a": {amps}, "currentN_a": 0.5,
+                    "voltageA_v": 229.0, "voltageB_v": 231.5, "voltageC_v": 230.4}}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap()
+    }
+
+    fn eu_single_phase(amps: f64) -> Vitals {
+        Vitals::parse(
+            format!(
+                r#"{{"contactor_closed": true, "vehicle_connected": true, "grid_v": 230.0, "vehicle_current_a": {amps},
+                    "currentA_a": {amps}, "currentB_a": 0.0, "currentC_a": 0.0, "currentN_a": {amps},
+                    "voltageA_v": 230.2, "voltageB_v": 229.5, "voltageC_v": 230.9}}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap()
+    }
+
     #[test]
-    fn split_phase_power_counts_once_three_phase_sums() {
-        let na = Vitals::parse(
-            br#"{"grid_v": 240.0, "vehicle_current_a": 40.0, "currentA_a": 40.0, "currentB_a": 40.0,
-                 "currentC_a": 0.0, "voltageA_v": 120.0, "voltageB_v": 120.0, "voltageC_v": 0.0}"#,
+    fn the_market_is_told_from_the_part_number() {
+        for north_american in [NA_PART, "1457768-00-D", " 1457768 ", "1457768-xx-x"] {
+            assert_eq!(Market::of_part(Some(north_american)), Market::NorthAmerica, "{north_american}");
+        }
+        for other in ["1529455-02-D", "TEST-PART-01", "14577680-02-H", "1-1457768"] {
+            assert_eq!(Market::of_part(Some(other)), Market::Other, "{other}");
+        }
+        for unknown in [None, Some(""), Some("   ")] {
+            assert_eq!(Market::of_part(unknown), Market::Unknown, "{unknown:?}");
+        }
+    }
+
+    #[test]
+    fn a_north_american_connector_is_one_phase_at_the_cars_current_and_the_grid_voltage() {
+        // the owner's: three channels read 22.3, 26.2 and 26.1 A and a third voltage of 120.5 V, but the car draws 48.5 A
+        let v = Vitals::parse(NA_48A).unwrap();
+        let market = Market::of_part(Some(NA_PART));
+        assert_eq!(market, Market::NorthAmerica);
+        assert!(!v.three_phase(market));
+        assert_eq!(v.phases(market), Some(1));
+        assert_eq!(v.current(), Some(48.5));
+        assert_eq!(v.voltage(), Some(238.7));
+        let kw = v.power_kw(market).unwrap();
+        assert!((kw - 48.5 * 238.7 / 1000.0).abs() < 1e-9, "{kw}");
+        assert!((kw - 11.6).abs() < 0.05, "about what the car showed (12.0 kW), not the 15.0 kW of the channels' sum");
+        // the voltages alone say the same where the part number is not known (or is another one)
+        for market in [Market::Unknown, Market::Other] {
+            assert_eq!(v.phases(market), Some(1), "{market:?}");
+            assert_eq!(v.power_kw(market), Some(kw), "{market:?}");
+        }
+    }
+
+    #[test]
+    fn a_north_american_part_number_is_one_phase_whatever_the_channels_read() {
+        // three channels all carrying current at 240 V each would be three phases anywhere else
+        let v = eu_three_phase(16.0);
+        assert_eq!(v.phases(Market::Other), Some(3));
+        assert_eq!(v.phases(Market::NorthAmerica), Some(1));
+        let kw = v.power_kw(Market::NorthAmerica).unwrap();
+        assert!((kw - 16.0 * 230.0 / 1000.0).abs() < 1e-9, "{kw}");
+    }
+
+    #[test]
+    fn a_three_phase_connector_adds_its_phases() {
+        let v = eu_three_phase(16.0);
+        let kw = (16.0 * 229.0 + 16.0 * 231.5 + 16.0 * 230.4) / 1000.0;
+        for market in [Market::Other, Market::Unknown, Market::of_part(Some("1529455-02-D"))] {
+            assert!(v.three_phase(market), "{market:?}");
+            assert_eq!(v.phases(market), Some(3), "{market:?}");
+            assert!((v.power_kw(market).unwrap() - kw).abs() < 1e-9, "{market:?}");
+        }
+        assert!((kw - 11.04).abs() < 0.05);
+        // a phase each at a different current: each at its own voltage
+        let uneven = Vitals::parse(
+            br#"{"grid_v": 230.0, "vehicle_current_a": 16.0, "currentA_a": 16.0, "currentB_a": 15.0,
+                 "currentC_a": 14.0, "voltageA_v": 230.0, "voltageB_v": 230.0, "voltageC_v": 230.0}"#,
         )
         .unwrap();
-        assert!((na.power_kw().unwrap() - 9.6).abs() < 1e-9);
-        assert_eq!(na.phases(), Some(2));
-        let eu = Vitals::parse(
-            br#"{"grid_v": 230.0, "vehicle_current_a": 16.0, "currentA_a": 16.0, "currentB_a": 16.0,
-                 "currentC_a": 16.0, "voltageA_v": 230.0, "voltageB_v": 230.0, "voltageC_v": 230.0}"#,
+        assert!((uneven.power_kw(Market::Other).unwrap() - 45.0 * 230.0 / 1000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_single_phase_connector_that_is_not_north_american_counts_only_the_car() {
+        // only phase A carries current (the others read their voltage, none of the current)
+        let v = eu_single_phase(16.0);
+        for market in [Market::Other, Market::Unknown] {
+            assert!(!v.three_phase(market), "{market:?}");
+            assert_eq!(v.phases(market), Some(1), "{market:?}");
+            assert!((v.power_kw(market).unwrap() - 16.0 * 230.0 / 1000.0).abs() < 1e-9, "{market:?}");
+        }
+        // phases that are not three: a voltage missing, one low, one apart by more than 15 %, a current under 1 A
+        for (what, json) in [
+            ("no voltage on C", r#"{"voltageA_v": 230.0, "voltageB_v": 230.0}"#),
+            ("a low voltage", r#"{"voltageA_v": 230.0, "voltageB_v": 230.0, "voltageC_v": 120.5}"#),
+            ("a far voltage", r#"{"voltageA_v": 230.0, "voltageB_v": 230.0, "voltageC_v": 190.0}"#),
+            ("no voltages", r#"{}"#),
+        ] {
+            let mut v = eu_three_phase(16.0);
+            let extra = Vitals::parse(json.as_bytes()).unwrap();
+            (v.voltage_a_v, v.voltage_b_v, v.voltage_c_v) = (extra.voltage_a_v, extra.voltage_b_v, extra.voltage_c_v);
+            assert_eq!(v.phases(Market::Other), Some(1), "{what}");
+            let kw = v.power_kw(Market::Other).unwrap();
+            assert!((kw - 16.0 * 230.0 / 1000.0).abs() < 1e-9, "{what}: {kw}");
+        }
+        let mut low = eu_three_phase(16.0);
+        low.current_c_a = Some(0.4);
+        assert_eq!(low.phases(Market::Other), Some(1), "a channel with no current is no phase");
+        // just under 15 % apart is still one supply
+        let mut close = eu_three_phase(16.0);
+        close.voltage_c_v = Some(200.0);
+        assert_eq!(close.phases(Market::Other), Some(3));
+    }
+
+    #[test]
+    fn without_a_current_there_are_no_phases_and_no_power() {
+        let idle =
+            Vitals::parse(br#"{"contactor_closed": false, "vehicle_connected": true, "grid_v": 240.1}"#).unwrap();
+        assert_eq!((idle.phases(Market::Other), idle.power_kw(Market::Other)), (None, None));
+        // the car is plugged in and draws nothing
+        let still = Vitals::parse(br#"{"vehicle_current_a": 0.0, "grid_v": 240.1, "currentA_a": 0.0}"#).unwrap();
+        assert_eq!(still.phases(Market::NorthAmerica), Some(0));
+        assert_eq!(still.power_kw(Market::NorthAmerica), Some(0.0));
+        // no vehicle current: the largest phase current at the grid's voltage, and the mean of the phase voltages above
+        // 180 V where there is no grid voltage (a 120 V channel is no part of the supply)
+        let bare = Vitals::parse(
+            br#"{"currentA_a": 30.0, "currentB_a": 31.0, "voltageA_v": 244.0, "voltageB_v": 245.0, "voltageC_v": 120.5}"#,
         )
         .unwrap();
-        assert!((eu.power_kw().unwrap() - 11.04).abs() < 1e-9);
-        assert_eq!(eu.phases(), Some(3));
+        assert_eq!(bare.current(), Some(31.0));
+        assert_eq!(bare.voltage(), Some(244.5));
+        assert!((bare.power_kw(Market::NorthAmerica).unwrap() - 31.0 * 244.5 / 1000.0).abs() < 1e-9);
     }
 
     #[test]

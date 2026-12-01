@@ -369,6 +369,9 @@ impl Poller {
                 continue;
             }
             let b = builder.get_or_insert_with(|| self.builder());
+            // (the part number is read after the first vitals, so a new connector's first readings are counted by
+            // the voltages alone)
+            b.set_market(c.market());
             let now = now_ms();
             let wait = match self.read(&c.host, Read::Vitals, Vitals::parse).await {
                 Ok(v) => {

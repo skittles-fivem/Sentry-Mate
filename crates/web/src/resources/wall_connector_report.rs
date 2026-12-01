@@ -389,7 +389,7 @@ pub(super) fn attributed(
                 let mut found = cases(s, &sessions, &chs, &cands);
                 if s.is_open() && st.session.as_ref().is_some_and(|o| o.id == s.id) {
                     // a session going on: the cars that charge now say it at once, beside their charges so far
-                    let power = st.vitals.as_ref().filter(|_| !c.paused).and_then(|v| v.power_kw());
+                    let power = st.vitals.as_ref().filter(|_| !c.paused).and_then(|v| v.power_kw(c.market()));
                     for l in live_cases(e, place, power, &cands) {
                         match found.iter_mut().find(|x| x.car == l.car) {
                             Some(x) => {

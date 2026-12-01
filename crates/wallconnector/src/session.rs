@@ -15,11 +15,14 @@
 //! and the average voltage while the contactor was closed, the most phases that carried current, the highest
 //! handle and PCBA temperatures, and a curve of at most [`MAX_POINTS`] points.
 
-use crate::api::Vitals;
+use crate::api::{Market, PHASE_MIN_A, Vitals};
 use serde::{Deserialize, Serialize};
 
 /// Points kept per session at most (thinned evenly once there are more).
 pub const MAX_POINTS: usize = 400;
+
+/// A saved power above the current at the voltage by more than this factor is not that session's ([`Session::for_market`]).
+pub const POWER_SLACK: f64 = 1.05;
 
 /// A gap between two readings longer than this is not summed into the energy (ms).
 const MAX_STEP_MS: u64 = 5 * 60_000;
@@ -146,8 +149,14 @@ impl Session {
         end.min(to).saturating_sub(self.start_ms.max(from))
     }
 
-    /// One reading in the session.
+    /// One reading in the session, the supply told from the voltages alone ([`Market::Unknown`]).
     pub fn add(&mut self, t_ms: u64, v: &Vitals) {
+        self.add_in(t_ms, v, Market::Unknown);
+    }
+
+    /// One reading in the session, from a connector of `market` (its part number: a North American one is single
+    /// phase, whatever its channels read).
+    pub fn add_in(&mut self, t_ms: u64, v: &Vitals, market: Market) {
         // the energy summed from the power of the reading before, over the time since it
         let step = t_ms.saturating_sub(self.last_ms);
         if let Some(p) = self.sum.last_power_kw
@@ -160,7 +169,7 @@ impl Session {
         let closed = v.contactor_closed == Some(true);
         let current = v.current();
         let voltage = v.voltage();
-        let power = if closed { v.power_kw() } else { Some(0.0) };
+        let power = if closed { v.power_kw(market) } else { Some(0.0) };
         self.sum.last_power_kw = power;
         if closed {
             self.charged = true;
@@ -178,7 +187,7 @@ impl Session {
             if let Some(p) = power {
                 self.power_peak_kw = Some(self.power_peak_kw.map_or(p, |x| x.max(p)));
             }
-            if let Some(n) = v.phases().filter(|n| *n > 0) {
+            if let Some(n) = v.phases(market).filter(|n| *n > 0) {
                 self.phases = Some(self.phases.map_or(n, |p| p.max(n)));
             }
         }
@@ -264,6 +273,31 @@ impl Session {
         shorter || rebooted
     }
 
+    /// The session as it is read for a connector of `market`. What was stored is not changed; only what is read is
+    /// put right, and only for a North American connector ([`Market::NorthAmerica`]), whose sessions were saved
+    /// by a version that took its three current channels for three phases and added them up (a 48 A charge read
+    /// as 3 phases and 15 kW, where the car drew 11.6 kW on one):
+    /// - `phases` is 1 at most;
+    /// - the highest power (and each curve point's) is the current at the voltage when the saved one is more than
+    ///   [`POWER_SLACK`] above it (a saved power that agrees is kept as it is).
+    ///
+    /// The energy is never touched: `energy_wh` is the connector's own count.
+    pub fn for_market(mut self, market: Market) -> Session {
+        if market != Market::NorthAmerica {
+            return self;
+        }
+        self.phases = self.phases.map(|p| p.min(1));
+        let put_right = |saved: Option<f64>, amps: Option<f64>, volts: Option<f64>| match (saved, amps, volts) {
+            (Some(p), Some(a), Some(v)) if a > PHASE_MIN_A && p > a * v / 1000.0 * POWER_SLACK => Some(a * v / 1000.0),
+            (saved, _, _) => saved,
+        };
+        self.power_peak_kw = put_right(self.power_peak_kw, self.current_peak_a, self.voltage_avg_v);
+        for p in &mut self.points {
+            p.power_kw = put_right(p.power_kw, p.current_a, p.voltage_v);
+        }
+        self
+    }
+
     /// The session without its curve (for lists).
     pub fn summary(&self) -> Session {
         Session { points: Vec::new(), ..self.clone() }
@@ -287,6 +321,8 @@ pub enum Step {
 pub struct Builder {
     connector: String,
     open: Option<Session>,
+    /// What the connector's part number says about its supply, as last read.
+    market: Market,
 }
 
 impl Builder {
@@ -299,7 +335,13 @@ impl Builder {
             s.assigned = false;
             s
         });
-        Builder { connector: connector.to_string(), open }
+        Builder { connector: connector.to_string(), open, market: Market::Unknown }
+    }
+
+    /// The supply the connector is sold for (its part number, read once the connector has said it): the readings
+    /// after it are counted with it.
+    pub fn set_market(&mut self, market: Market) {
+        self.market = market;
     }
 
     pub fn open(&self) -> Option<&Session> {
@@ -324,12 +366,12 @@ impl Builder {
                 // the new one began when the connector says (in the gap, after the old one's last reading)
                 let began = v.session_s.map_or(t_ms, |x| t_ms.saturating_sub(x.saturating_mul(1000)));
                 let mut s = Session::start(&self.connector, began.clamp(last + 1, t_ms));
-                s.add(t_ms, v);
+                s.add_in(t_ms, v, self.market);
                 self.open = Some(s);
                 Step::Replaced(Box::new(old))
             }
             (Some(s), true) => {
-                s.add(t_ms, v);
+                s.add_in(t_ms, v, self.market);
                 Step::Same
             }
             (Some(_), false) => {
@@ -341,7 +383,7 @@ impl Builder {
             }
             (None, true) => {
                 let mut s = Session::start(&self.connector, t_ms);
-                s.add(t_ms, v);
+                s.add_in(t_ms, v, self.market);
                 self.open = Some(s);
                 Step::Started
             }
@@ -469,7 +511,7 @@ mod tests {
         assert_eq!(s.current_peak_a, Some(40.0));
         assert_eq!(s.current_avg_a, Some(36.0));
         assert_eq!(s.voltage_avg_v, Some(240.0));
-        assert_eq!(s.phases, Some(2));
+        assert_eq!(s.phases, Some(1), "split phase (A and B reading the same) is one phase");
         assert_eq!(s.handle_temp_max_c, Some(30.0));
         assert!(s.charged);
         assert!(b.open().is_none());
@@ -499,6 +541,111 @@ mod tests {
         assert!(s.points.len() <= MAX_POINTS);
         assert_eq!(s.points.first().map(|p| p.t_ms), Some(0));
         assert_eq!(s.points.last().map(|p| p.t_ms), Some(1999 * 5000));
+    }
+
+    const NA_48A: &[u8] = include_bytes!("../tests/fixtures/gen3_north_america_48a_vitals.json");
+
+    /// The session the owner's connector saved before phases were told from the supply: 3 phases and the three
+    /// channels' power.
+    fn saved_before(market_fixture: &Vitals) -> Session {
+        let mut s = Session::start("wc1", 1_000);
+        s.charged = true;
+        s.energy_wh = Some(21_300.0);
+        s.current_peak_a = market_fixture.vehicle_current_a;
+        s.current_avg_a = market_fixture.vehicle_current_a;
+        s.voltage_avg_v = market_fixture.grid_v;
+        s.phases = Some(3);
+        s.power_peak_kw = Some(15.0);
+        for (i, kw) in [0.0, 15.0, 14.9].into_iter().enumerate() {
+            s.points.push(Point {
+                t_ms: 1_000 + i as u64 * 5_000,
+                current_a: Some(if kw > 0.0 { 48.5 } else { 0.0 }),
+                voltage_v: market_fixture.grid_v,
+                power_kw: Some(kw),
+                energy_wh: Some(i as f64 * 100.0),
+                handle_temp_c: None,
+            });
+        }
+        s
+    }
+
+    #[test]
+    fn a_north_american_session_is_one_phase_at_the_cars_power() {
+        let on = v(std::str::from_utf8(NA_48A).unwrap());
+        // the part number is read after the first readings: both ways it is one phase and 11.6 kW
+        for market in [Market::NorthAmerica, Market::Unknown] {
+            let mut b = Builder::new("wc1", None);
+            b.set_market(market);
+            b.feed(0, &on);
+            b.feed(5_000, &on);
+            let s = b.open().unwrap();
+            assert_eq!(s.phases, Some(1), "{market:?}");
+            assert_eq!(s.current_peak_a, Some(48.5));
+            assert_eq!(s.voltage_avg_v, Some(238.7));
+            assert!((s.power_peak_kw.unwrap() - 48.5 * 238.7 / 1000.0).abs() < 1e-9, "{market:?}");
+            assert!(s.points.iter().all(|p| (p.power_kw.unwrap() - 11.57695).abs() < 1e-4));
+            // and the energy summed over the time with no count from the connector is the car's too
+            let mut b = Builder::new("wc1", None);
+            b.set_market(market);
+            b.feed(0, &on);
+            b.feed(60_000, &on);
+            let wh = b.open().unwrap().energy_wh.unwrap();
+            assert!((wh - 48.5 * 238.7 / 60.0).abs() < 1e-6, "{wh}");
+        }
+    }
+
+    #[test]
+    fn a_three_phase_session_keeps_its_three_phases() {
+        let eu =
+            v(r#"{"contactor_closed": true, "vehicle_connected": true, "grid_v": 230.0, "vehicle_current_a": 16.0,
+                       "currentA_a": 16.0, "currentB_a": 16.0, "currentC_a": 16.0,
+                       "voltageA_v": 230.0, "voltageB_v": 230.0, "voltageC_v": 230.0}"#);
+        for market in [Market::Other, Market::Unknown] {
+            let mut b = Builder::new("wc1", None);
+            b.set_market(market);
+            b.feed(0, &eu);
+            b.feed(5_000, &eu);
+            let s = b.open().unwrap();
+            assert_eq!(s.phases, Some(3), "{market:?}");
+            assert!((s.power_peak_kw.unwrap() - 11.04).abs() < 1e-9, "{market:?}");
+        }
+        // a north american part number says it is one phase, whatever the channels read
+        let mut b = Builder::new("wc1", None);
+        b.set_market(Market::NorthAmerica);
+        b.feed(0, &eu);
+        assert_eq!(b.open().unwrap().phases, Some(1));
+    }
+
+    #[test]
+    fn a_session_saved_before_is_read_as_one_phase_for_a_north_american_connector_only() {
+        let on = v(std::str::from_utf8(NA_48A).unwrap());
+        let stored = saved_before(&on);
+        let read = stored.clone().for_market(Market::NorthAmerica);
+        assert_eq!(read.phases, Some(1));
+        assert!((read.power_peak_kw.unwrap() - 11.57695).abs() < 1e-9, "{:?}", read.power_peak_kw);
+        let powers: Vec<f64> = read.points.iter().map(|p| p.power_kw.unwrap()).collect();
+        assert_eq!(powers[0], 0.0, "no current: no power");
+        assert!(powers[1..].iter().all(|p| (p - 11.57695).abs() < 1e-9), "{powers:?}");
+        // never the energy, the times, the currents or the car
+        assert_eq!(
+            (read.energy_wh, read.current_peak_a, read.voltage_avg_v),
+            (stored.energy_wh, Some(48.5), Some(238.7))
+        );
+        assert_eq!((read.start_ms, read.end_ms, read.id), (stored.start_ms, stored.end_ms, stored.id));
+        // a connector that is not one, or not known to be: as it was saved
+        for market in [Market::Other, Market::Unknown] {
+            assert_eq!(stored.clone().for_market(market), stored);
+        }
+        // a power that agrees with the current at the voltage (40 A at 240 V) is kept, and so is a session with
+        // nothing to compare it to
+        let mut agrees = Session::start("wc1", 5);
+        (agrees.phases, agrees.power_peak_kw) = (Some(1), Some(9.6));
+        (agrees.current_peak_a, agrees.voltage_avg_v) = (Some(40.0), Some(240.0));
+        assert_eq!(agrees.clone().for_market(Market::NorthAmerica), agrees);
+        let mut bare = Session::start("wc1", 6);
+        (bare.phases, bare.power_peak_kw) = (Some(3), Some(15.0));
+        let read = bare.for_market(Market::NorthAmerica);
+        assert_eq!((read.phases, read.power_peak_kw), (Some(1), Some(15.0)));
     }
 
     #[test]

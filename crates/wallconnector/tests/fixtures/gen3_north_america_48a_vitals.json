@@ -1,0 +1,14 @@
+{
+  "grid_v": 238.7,
+  "grid_hz": 59.813,
+  "vehicle_current_a": 48.5,
+  "currentA_a": 22.3,
+  "currentB_a": 26.2,
+  "currentC_a": 26.1,
+  "currentN_a": 22.4,
+  "voltageA_v": 244.1,
+  "voltageB_v": 244.5,
+  "voltageC_v": 120.5,
+  "contactor_closed": true,
+  "vehicle_connected": true
+}

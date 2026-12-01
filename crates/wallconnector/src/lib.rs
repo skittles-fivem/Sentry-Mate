@@ -21,7 +21,7 @@ pub mod poller;
 pub mod session;
 pub mod store;
 
-pub use api::{Lifetime, Read, Version, Vitals, Wifi};
+pub use api::{Lifetime, Market, Read, Version, Vitals, Wifi};
 pub use http::{Http, HttpError, Timeouts};
 pub use poller::{ErrorInfo, Pace, ReadError, Reading, State, Status, now_ms};
 pub use session::{EnergySource, Said, Session};
@@ -498,6 +498,7 @@ impl Service {
                 let v = st.vitals.as_ref()?;
                 let at_ms = st.vitals_ms?;
                 let here = c.place.is_some();
+                let market = c.market();
                 (now.saturating_sub(at_ms) <= LIVE_MS && v.in_session()).then(|| {
                     (
                         here,
@@ -509,8 +510,8 @@ impl Service {
                             vehicle_connected: v.vehicle_connected == Some(true),
                             current_a: if v.contactor_closed == Some(true) { v.current() } else { Some(0.0) },
                             voltage_v: v.voltage(),
-                            phases: v.phases(),
-                            power_kw: if v.contactor_closed == Some(true) { v.power_kw() } else { Some(0.0) },
+                            phases: v.phases(market),
+                            power_kw: if v.contactor_closed == Some(true) { v.power_kw(market) } else { Some(0.0) },
                             session_energy_kwh: st.session.as_ref().and_then(Session::energy_kwh),
                             session_start_ms: st.session.as_ref().map(|s| s.start_ms),
                             handle_temp_c: v.handle_temp_c,

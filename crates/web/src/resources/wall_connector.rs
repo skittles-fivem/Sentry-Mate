@@ -133,14 +133,15 @@ pub fn view(c: &Connector, st: &Status) -> Value {
             "at_ms": st.wifi_ms,
         })
     });
+    let market = c.market();
     let vitals = st.vitals.as_ref().map(|v| {
         json!({
             "contactor_closed": v.contactor_closed,
             "vehicle_connected": v.vehicle_connected,
             "current_a": v.current(),
             "voltage_v": v.voltage(),
-            "phases": v.phases(),
-            "power_kw": v.power_kw(),
+            "phases": v.phases(market),
+            "power_kw": v.power_kw(market),
             "grid_hz": v.grid_hz,
             "session_energy_kwh": v.session_energy_wh.map(|wh| wh / 1000.0),
             "session_s": v.session_s,
@@ -661,4 +662,63 @@ pub fn wall_of_charge(app: &AppState, e: &Engine, ch: &model::Charge) -> Value {
         m.insert("currency".into(), json!(cost.as_ref().map(|c| c.currency.clone())));
     }
     v
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use wallconnector::Vitals;
+
+    fn connector(part: Option<&str>) -> Connector {
+        Connector {
+            id: "wc1".into(),
+            name: "Garage".into(),
+            host: "192.0.2.50".into(),
+            cars: vec![1],
+            place: None,
+            paused: false,
+            added_ms: 1,
+            version: 1,
+            identity: wallconnector::Identity { part_number: part.map(String::from), ..Default::default() },
+            foldbacks_seen: None,
+        }
+    }
+
+    fn status(json: &[u8]) -> Status {
+        Status { vitals: Some(Vitals::parse(json).unwrap()), vitals_ms: Some(1_000), ..Status::default() }
+    }
+
+    #[test]
+    fn a_connectors_card_says_one_phase_and_the_cars_power_for_a_north_american_unit() {
+        let body = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../wallconnector/tests/fixtures/gen3_north_america_48a_vitals.json"
+        ))
+        .unwrap();
+        for part in [Some("1457768-02-H"), None] {
+            let v = view(&connector(part), &status(&body))["vitals"].clone();
+            assert_eq!(
+                (v["phases"].clone(), v["current_a"].clone(), v["voltage_v"].clone()),
+                (json!(1), json!(48.5), json!(238.7))
+            );
+            let kw = v["power_kw"].as_f64().unwrap();
+            assert!((kw - 11.57695).abs() < 1e-9, "{part:?}: {kw}");
+        }
+    }
+
+    #[test]
+    fn a_three_phase_connectors_card_says_three_and_adds_its_phases() {
+        let eu = br#"{"contactor_closed": true, "grid_v": 230.0, "vehicle_current_a": 16.0, "currentA_a": 16.0,
+                      "currentB_a": 16.0, "currentC_a": 16.0, "voltageA_v": 230.0, "voltageB_v": 230.0, "voltageC_v": 230.0}"#;
+        let v = view(&connector(Some("1529455-02-D")), &status(eu))["vitals"].clone();
+        assert_eq!(v["phases"], json!(3));
+        assert!((v["power_kw"].as_f64().unwrap() - 11.04).abs() < 1e-9);
+        // one phase on the same supply says one phase
+        let single = br#"{"contactor_closed": true, "grid_v": 230.0, "vehicle_current_a": 16.0, "currentA_a": 16.0,
+                          "currentB_a": 0.0, "currentC_a": 0.0, "voltageA_v": 230.0, "voltageB_v": 230.0, "voltageC_v": 230.0}"#;
+        let v = view(&connector(Some("1529455-02-D")), &status(single))["vitals"].clone();
+        assert_eq!(v["phases"], json!(1));
+        assert!((v["power_kw"].as_f64().unwrap() - 3.68).abs() < 1e-9);
+    }
 }

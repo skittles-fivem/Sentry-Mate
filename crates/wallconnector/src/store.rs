@@ -8,6 +8,7 @@
 //! No secret is in either (the connector has no password); they are sealed because the serial number is the
 //! connector's identity and the sessions say when someone was home.
 
+use crate::api::Market;
 use crate::session::Session;
 use model::{CarId, PlaceId};
 use serde::{Deserialize, Serialize};
@@ -83,6 +84,11 @@ impl Connector {
         let mut c = self.clone();
         c.identity.serial_number = None;
         c
+    }
+
+    /// What its part number says about the supply it is sold for ([`Market`]); not known until it is read.
+    pub fn market(&self) -> Market {
+        Market::of_part(self.identity.part_number.as_deref())
     }
 
     /// Whether it charges `car` (every car when no car is named).
@@ -225,6 +231,9 @@ impl Store {
         c.version += 1;
         let after = c.clone();
         self.save(&f)?;
+        if after.market() != before.market() {
+            lock(&self.inner.summaries).remove(id);
+        }
         Ok((before, after))
     }
 
@@ -235,7 +244,13 @@ impl Store {
         let Some(c) = f.items.iter_mut().find(|c| c.id == id) else { return Err(StoreError::NotFound) };
         let before = c.clone();
         note(c);
-        if *c != before { self.save(&f) } else { Ok(()) }
+        let market_changed = c.market() != before.market();
+        let saved = if *c != before { self.save(&f) } else { Ok(()) };
+        // (a new part number reads the saved sessions another way: they are read again)
+        if market_changed {
+            lock(&self.inner.summaries).remove(id);
+        }
+        saved
     }
 
     /// Removes connector `id` (at `version`) and its session log.
@@ -261,7 +276,19 @@ impl Store {
             return Err(StoreError::NotFound);
         }
         let (p, l) = self.sessions_path(id);
-        Ok(self.read::<SessionsFile>(&p, &l)?.sessions)
+        let market = self.market_of(id);
+        Ok(self.read::<SessionsFile>(&p, &l)?.sessions.into_iter().map(|s| s.for_market(market)).collect())
+    }
+
+    /// What connector `id`'s part number says about its supply (not known for one that is not there).
+    fn market_of(&self, id: &str) -> Market {
+        self.file().ok().and_then(|f| f.items.into_iter().find(|c| c.id == id)).map(|c| c.market()).unwrap_or_default()
+    }
+
+    /// `sessions` of connector `id` without their curves, read as [`Store::sessions`] reads them.
+    fn summaries_of(&self, id: &str, sessions: &[Session]) -> Arc<Vec<Session>> {
+        let market = self.market_of(id);
+        Arc::new(sessions.iter().map(|s| s.summary().for_market(market)).collect())
     }
 
     /// Says which car session `session` of connector `id` charged (`None`: not said; worked out again). The car
@@ -294,7 +321,7 @@ impl Store {
             crate::Said::NotSaid => (None, false),
         };
         self.write(&p, &l, &f)?;
-        lock(&self.inner.summaries).insert(id.to_string(), Arc::new(f.sessions.iter().map(Session::summary).collect()));
+        lock(&self.inner.summaries).insert(id.to_string(), self.summaries_of(id, &f.sessions));
         Ok(before)
     }
 
@@ -316,7 +343,7 @@ impl Store {
         }
         x.car = Some(car);
         self.write(&p, &l, &f)?;
-        lock(&self.inner.summaries).insert(id.to_string(), Arc::new(f.sessions.iter().map(Session::summary).collect()));
+        lock(&self.inner.summaries).insert(id.to_string(), self.summaries_of(id, &f.sessions));
         Ok(true)
     }
 
@@ -369,7 +396,7 @@ impl Store {
             x.points = Vec::new();
         }
         self.write(&p, &l, &f)?;
-        let summaries = Arc::new(f.sessions.iter().map(Session::summary).collect());
+        let summaries = self.summaries_of(&s.connector, &f.sessions);
         lock(&self.inner.summaries).insert(s.connector.clone(), summaries);
         Ok(())
     }
