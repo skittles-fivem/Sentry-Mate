@@ -985,6 +985,14 @@ async fn a_sessions_car_is_picked_without_an_admin() {
     away.place = None;
     w.db.upsert(w.car, &[away]).unwrap();
 
+    // 9. the second car plugs in 3 minutes after the first one left: the first's charge (widened for the clocks)
+    //    touches the session, but it is not the one; the second's charge has not come in
+    put(wall_session_at(&c.id, day + 24 * H, 2, 14.0, 32.0));
+    let mut left = charge(w.car, day + 23 * H, 1, 6.4, 7.7);
+    left.end_ms = day + 24 * H + 3 * 60_000;
+    left.id = day + 23 * H + 1;
+    w.db.upsert(w.car, &[left]).unwrap();
+
     let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - H, day + 30 * H);
     let mut admin = w.s.admin().await;
     let auto = json!("auto");
@@ -998,6 +1006,7 @@ async fn a_sessions_car_is_picked_without_an_admin() {
         (day + 16 * H, json!(b), auto.clone(), Value::Null),
         (day + 20 * H, Value::Null, json!("unknown"), json!("several")),
         (day + 22 * H, Value::Null, json!("unknown"), json!("no_charge")),
+        (day + 24 * H, Value::Null, json!("unknown"), json!("no_charge")),
     ];
     assert_eq!(got, want);
 
@@ -1037,6 +1046,17 @@ async fn a_sessions_car_is_picked_without_an_admin() {
     assert_eq!(r.status, 200, "{}", r.text());
     let back = picks(&mut admin, &q).await;
     assert_eq!((back[0].1.clone(), back[0].2.clone()), (Value::Null, json!("unknown")), "its charge is gone now");
+    // a car kept without an admin can be taken back too, and that is audited
+    let kept = w.svc.sessions(&c.id).unwrap();
+    assert_eq!(kept.iter().find(|s| s.id == day + 4 * H).unwrap().car, Some(other));
+    let path = format!("{T}/{}/sessions/{}/car", c.id, day + 4 * H);
+    let r = admin.put(&path, json!({ "car": null })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(w.svc.sessions(&c.id).unwrap().iter().find(|s| s.id == day + 4 * H).unwrap().car.is_none());
+    let audit = admin.get("/api/v1/audit?limit=50").await.json();
+    let n =
+        audit["items"].as_array().unwrap().iter().filter(|e| e["action"] == "wall-connector-session-assigned").count();
+    assert_eq!(n, 3, "said, taken back, and the kept car taken back: {audit}");
     w.svc.stop();
 }
 
@@ -1094,5 +1114,46 @@ async fn an_admin_of_some_cars_sees_and_changes_only_their_cars_sessions() {
     let r = some.put(&path(&shared.id, day), json!({ "car": mine })).await;
     assert_eq!(r.status, 200, "{}", r.text());
     assert_eq!(admin.get(&q).await.json()["totals"]["sessions"], 4);
+
+    // the connectors' own settings, reads and session logs: only one that names their cars alone; no change at all
+    let own = w.svc.add(draft("Their garage", "127.0.0.3", vec![w.car])).unwrap();
+    let ids = |v: &Value| {
+        v["items"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&admin.get(T).await.json()).len(), 3);
+    let r = some.get(T).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(ids(&r.json()), vec![own.id.clone()]);
+    assert!(!r.text().contains("Hidden Garage") && !r.text().contains("Carport"), "{}", r.text());
+    for id in [&shared.id, &theirs.id] {
+        for p in [
+            format!("{T}/{id}"),
+            format!("{T}/{id}/readings"),
+            format!("{T}/{id}/sessions"),
+            format!("{T}/{id}/sessions/{day}"),
+        ] {
+            let r = some.get(&p).await;
+            assert_eq!((r.status, r.code().as_deref()), (404, Some("no_such_wall_connector")), "{p}");
+        }
+    }
+    assert_eq!(some.get(&format!("{T}/{}", own.id)).await.status, 200);
+    let pw = "a long enough password here";
+    for (m, p, body) in [
+        ("POST", T.to_string(), json!({ "name": "X", "host": "127.0.0.9", "confirm_password": pw })),
+        ("POST", format!("{T}/test"), json!({ "host": "127.0.0.9" })),
+        ("PATCH", format!("{T}/{}", own.id), json!({ "version": own.version, "paused": true, "confirm_password": pw })),
+        ("DELETE", format!("{T}/{}", own.id), json!({ "version": own.version, "confirm_password": pw })),
+    ] {
+        let r = match m {
+            "POST" => some.post(&p, body).await,
+            "PATCH" => some.patch(&p, body).await,
+            _ => some.delete(&p, body).await,
+        };
+        assert_eq!((r.status, r.code().as_deref()), (403, Some("not_allowed")), "{m} {p}: {}", r.text());
+    }
+    let r = some
+        .patch(&format!("{T}/{}", theirs.id), json!({ "version": 1, "paused": true, "confirm_password": pw }))
+        .await;
+    assert_eq!(r.code().as_deref(), Some("no_such_wall_connector"));
     w.svc.stop();
 }

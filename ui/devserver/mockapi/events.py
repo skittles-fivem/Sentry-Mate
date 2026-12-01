@@ -111,6 +111,21 @@ class Throttle:
         self.sent.clear()
 
 
+def connections_for(sees, data):
+    """The connections overview as an admin of some cars gets it (the server's `overview::shown_for`): the CAN Bridge
+    rows of the cars `sees` and the rows of no car, with their problems and the totals recounted."""
+    keep = [c for c in data.get("connections", [])
+            if c.get("kind") in ("tiles", "geocoding", "release_check")
+            or (c.get("kind") == "smo" and c.get("car") and sees(c["car"]))]
+    ids = {c["id"] for c in keep}
+    totals = {k: 0 for k in data.get("totals", {})}
+    for c in keep:
+        if c.get("status") in totals:
+            totals[c["status"]] += 1
+    return {**data, "connections": keep, "totals": totals,
+            "problems": [p for p in data.get("problems", []) if p.get("connection") in ids]}
+
+
 class EventHub:
     def __init__(self, app):
         self.app = app
@@ -167,6 +182,10 @@ class EventHub:
             if car is not None and not st.sees(acc, car):
                 continue
             if every_car and acc.get("cars") != "all":
+                continue
+            if event == "connections" and acc.get("cars") != "all":
+                # as the server: an admin of some cars gets their own cars' rows and those of no car alone
+                s.push(event, connections_for(lambda c: st.sees(acc, c), data))
                 continue
             s.push(event, data)
 
@@ -346,8 +365,8 @@ class EventHub:
         now = time.monotonic()
         for topic, name, car, admins_only, data, gap in out:
             if self.throttle.offer(topic, data, gap, now):
-                # `feed` and `connections` only for admins who see every car (a ring is about any car)
-                self.publish(name, data, car=car, admins_only=admins_only, every_car=name in ("feed", "connections"))
+                # `feed` only for admins who see every car (a ring is about any car); `connections` filtered by publish
+                self.publish(name, data, car=car, admins_only=admins_only, every_car=name == "feed")
 
     def tick(self):
         app = self.app
