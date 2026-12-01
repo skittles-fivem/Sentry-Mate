@@ -193,6 +193,9 @@ def now_object(app, car_id, t):
     """The live "now" object for a car at virtual time t: every value names its input (`sources`), and `inputs`
     lists the car's live inputs with each one's newest value."""
     obj = _now_object(app, car_id, t)
+    scene = getattr(app.cfg, "now_scene", "data")
+    if car_id == "c1" and scene != "data" and obj.get("at_ms") is not None:
+        now_scene(obj, scene)
 
     def mark(x, key=None):
         if isinstance(x, dict):
@@ -315,9 +318,13 @@ def _now_object(app, car_id, t):
         pack_v = r(340 + 0.72 * soc, 1)
         if vals.get("power_kw") is not None:
             pack_a = r(-vals["power_kw"] * 1000 / pack_v + 0.0, 1)
+    # what only the chassis bus, or a car fully awake, sends (the parking brake's calipers): while the car sleeps or
+    # only its vehicle bus is awake, the value it last sent, at the time it went quiet (as the real server keeps it)
+    full_at = flags_at if awake and not vbus_only else (since if since is not None else flags_at)
     flags = {
         "sentry": None if legacy else W(sentry, flags_at),
-        "sentry_event_guess": None if legacy else W(sentry and (ts // MIN) % 37 == 0, flags_at),
+        # null unless Sentry is on (as the server); then a guess, made up every 37th minute
+        "sentry_event_guess": None if legacy or not sentry else W((ts // MIN) % 37 == 0, flags_at),
         "service_mode": None if legacy else W(seg.kind == "parked" and seg.pid == "p18", flags_at),
         "user_present": W(driving or "user_present" in st_reasons, flags_at),
         "keep_climate": None if legacy else W(keep, flags_at),
@@ -326,13 +333,13 @@ def _now_object(app, car_id, t):
         "keep_warm": W("keep_warm" in st_reasons, flags_at),
         "battery_health_test": healthtests.now_flag(app, car_id, t, dl * 1000),
         "accessory_power": None if legacy else W("accessory_power" in st_reasons, flags_at),
-        "parking_brake": None if legacy else W(not driving, flags_at),
+        "parking_brake": None if legacy else W(not driving, full_at),
         # as the real server: no CAN message or API value says the range is reduced by the cold, so the page
         # estimates a cold battery from its temperature (only a drive's own flag is kept)
         "reduced_range": None,
         "doors": doors,
+        # (a Model Y's power liftgate is its trunk: one value, as the server's)
         "trunk": W(False, flags_at), "frunk": W(False, flags_at),
-        "liftgate_deg": None if car.model != "Model Y" else W(0, flags_at),
         "charge_port_open": W(False, flags_at),
         "display_on": None if legacy else W(awake and not vbus_only, flags_at),
     }
@@ -379,6 +386,34 @@ def _now_object(app, car_id, t):
         "software": software_at(app, h, ts),
     }
     return obj
+
+
+def now_scene(obj, scene):
+    """--now-scene for car c1: parked at home with Sentry on, only its vehicle bus awake and the charge complete (as
+    a car left plugged in overnight), the parking brake last read when the chassis bus fell asleep 2 hours ago;
+    `never-seen` also has a car that never sent its display, accessory power or parking brake (no such message in
+    its logs: the server's flags are null)."""
+    ts = obj["at_ms"]
+    gone = ts - 2 * HOUR
+    obj.update(state="parked", since_ms=ts - 3 * HOUR, driving=False, drive=None,
+               buses=[{"bus": "vehicle", "awake": True, "at_ms": ts}, {"bus": "chassis", "awake": False, "at_ms": gone}],
+               awake_reasons=["sentry"])
+    obj["gear"] = W("P", gone)
+    obj["speed_kph"] = W(0.0, gone)
+    obj["power_kw"] = W(0.3, ts)
+    f = obj["flags"]
+    for k in ("fl", "fr", "rl", "rr"):
+        f["doors"][k] = W(False, ts)
+    f.update(sentry=W(True, ts), sentry_event_guess=W(False, ts), user_present=W(False, ts), climate=W("off", ts),
+             keep_climate=W("off", ts), trunk=W(False, ts), frunk=W(False, ts), charge_port_open=W(False, ts),
+             display_on=W(False, ts), accessory_power=W(False, ts), parking_brake=W(True, gone))
+    if scene == "never-seen":
+        f.update(display_on=None, accessory_power=None, parking_brake=None)
+    c = obj["charge"]
+    for k in list(c):
+        if isinstance(c[k], dict) and set(c[k]) == {"value", "at_ms"}:
+            c[k] = None
+    c.update(status=W("complete", ts), plugged=W(True, ts), limit_pct=W(80.0, ts))
 
 
 # made-up variety: c2's sensors are not mapped yet and the car sends no recommended pressure (the door placard's for

@@ -60,6 +60,7 @@ class Config:
     full_rebuild: str = "none"
     drives: int = 0
     health_test: str = "none"
+    now_scene: str = "data"
 
 
 def parse_args(argv=None) -> Config:
@@ -129,6 +130,10 @@ def parse_args(argv=None) -> Config:
                     help="Tesla's Service-mode battery health test: ongoing (car c2 has one that ran through, car c1 "
                          "one in its discharge with the CAN Bridge unpowered), done (the finished one only) or none "
                          "(the default; ui/tools/check.js asks for ongoing)")
+    ap.add_argument("--now-scene", choices=("data", "parked-sentry", "never-seen"), default="data",
+                    help="car c1's Now: as the made-up data has it (data), parked at home with Sentry on, only the "
+                         "vehicle bus awake and the parking brake last read 2 h ago (parked-sentry), or the same with "
+                         "the display, accessory power and parking brake never sent (never-seen)")
     a = ap.parse_args(argv)
     if a.cars < 0 or a.cars > 5_000_000:
         ap.error("--cars must be between 0 and 5000000")
@@ -157,7 +162,8 @@ def parse_args(argv=None) -> Config:
                   gps_fit=a.gps_fit, verbose=a.verbose,
                   own_certificate=a.own_certificate, map_tiles=a.map_tiles,
                   release_check=a.release_check, teslamate_trouble=a.teslamate_trouble,
-                  full_rebuild=a.full_rebuild, drives=a.drives, health_test=a.health_test)
+                  full_rebuild=a.full_rebuild, drives=a.drives, health_test=a.health_test,
+                  now_scene=a.now_scene)
 
 
 class Clock:

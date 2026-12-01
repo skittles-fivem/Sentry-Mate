@@ -1999,6 +1999,8 @@ fn overlay(
         sentry_mode,
         service_mode,
         display_on,
+        accessory_power,
+        parking_brake,
         door_fl,
         door_fr,
         door_rl,

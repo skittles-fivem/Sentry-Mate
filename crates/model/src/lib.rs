@@ -810,6 +810,12 @@ pub struct SampleExtra {
     pub service_mode: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_on: Option<bool>,
+    /// The screen's "keep accessory power on" (0x273 `UI_accessoryPowerRequest`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accessory_power: Option<bool>,
+    /// The electric parking brake engaged (the rear calipers' own state, 0x288 / 0x228).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parking_brake: Option<bool>,
     /// Keep climate on: `off`, `on`, `dog` or `camp` (the DBC's PARTY).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_climate: Option<String>,

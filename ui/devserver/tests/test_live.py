@@ -19,7 +19,7 @@ VALUES = ["speed_kph", "power_kw", "soc_pct", "soc_bms_pct", "usable_soc_pct", "
           "setpoint_left_c", "setpoint_right_c", "lv_v", "pack_v", "pack_a", "gear"]
 FLAGS = ["sentry", "sentry_event_guess", "service_mode", "user_present", "keep_climate", "climate",
          "battery_preconditioning", "keep_warm", "accessory_power", "parking_brake", "reduced_range", "trunk", "frunk",
-         "liftgate_deg", "charge_port_open", "display_on"]
+         "charge_port_open", "display_on"]
 CHARGE = ["status", "plugged", "kind", "power_kw", "volts_v", "amps_a", "phases", "pilot_a", "limit_source",
           "added_kwh", "limit_pct", "to_full_kwh", "to_full_min"]
 CHARGE_PLAIN = ["finish_ms", "charge_id", "target_pct", "to_full_kwh_basis", "to_full_basis"]

@@ -75,13 +75,23 @@ function offSrc(pair) {
     h('span', { class: 'off-src-word' }, OFF_SHORT[s.kind] || s.label),
     pair.stale ? h('span', { class: 'off-stale' }, `stale · ${ago(pair.at_ms)}`) : null);
 }
-// a label, the value and where it came from; null when no input gives it (and `hide`), else a dash
-function offRow(label, pair, text, { hide = false, cover: cv = null } = {}) {
-  if (pair == null) return hide ? null : { label, value: h('span', { class: 'faint' }, '—'), src: null, cv };
+// a label, the value and where it came from; null when no input gives it (left out: never a bare dash)
+function offRow(label, pair, text, { cover: cv = null } = {}) {
+  if (pair == null) return null;
   return { label, value: h('span', { class: pair.stale ? 'off-old' : null }, text(pair.value)), src: offSrc(pair), cv };
 }
 
 /* ------------------------------------------------------------------ live values */
+
+// the charge figures that have a value (a figure with none is left out, never a bare dash), and one line on the rest
+function chargeGrid(charging, plugged, items) {
+  const shown = items.filter((m) => !m.querySelector('.metric-value > .q.is-missing'));
+  const gone = items.filter((m) => !shown.includes(m)).map((m) => m.querySelector('.metric-label').textContent.toLowerCase());
+  const list = gone.length > 1 ? `${gone.slice(0, -1).join(', ')} and ${gone[gone.length - 1]}` : gone[0];
+  return [shown.length ? h('div', { class: 'charge-grid' }, shown) : null,
+    gone.length ? h('p', { class: 'note charge-absent', cover: [...new Set(items.filter((m) => !shown.includes(m)).flatMap((m) => (m.getAttribute('data-cover') || '').split(/\s+/).filter(Boolean)))] },
+      charging ? `Not sent yet: ${list}.` : `The charge's power and progress show while the car charges${plugged ? '' : ' (it is not plugged in)'}.`) : null];
+}
 
 // merge a `now` event (a delta) into the object we hold: { value, at_ms } pairs come whole
 function merge(into, delta) {
@@ -367,9 +377,12 @@ export async function mount(ctx) {
       rows.push(['Charging since', formatTime(n.since_ms, tz)]);
       if (c.finish_ms) rows.push([`Reaches ${pct(val(c.limit_pct))}`, `about ${when(c.finish_ms, tz)}`]);
     } else {
-      rows.push(['Here since', when(n.since_ms, tz)], ['Charge port', CHARGE_STATUS[val(c.status)] || '—']);
+      rows.push(['Here since', when(n.since_ms, tz)]);
+      if (CHARGE_STATUS[val(c.status)]) rows.push(['Charge port', CHARGE_STATUS[val(c.status)]]);
     }
-    rows.push(['Accuracy', format(val(loc.accuracy_m), 'length')], ['Position', aged(loc.lat, agoEl(at(loc.lat), tz), null)]);
+    // (a value not known is left out, never a bare dash)
+    if (val(loc.accuracy_m) != null) rows.push(['Accuracy', format(val(loc.accuracy_m), 'length')]);
+    if (at(loc.lat) != null) rows.push(['Position', aged(loc.lat, agoEl(at(loc.lat), tz), null)]);
     redraw(placeCard,
       h('div', { class: 'place-card-top' }, h('span', { class: ['place-icon', n.state === 'charging' && 'place-icon--warm', (n.stale || n.state === 'unknown') && 'place-icon--muted'] }, icon(n.state === 'driving' ? 'route' : loc.place ? 'home' : 'pin')),
         h('div', null, h('div', { class: 'place-name' }, placeName), detail ? h('div', { class: 'place-detail' }, detail) : null)),
@@ -550,7 +563,9 @@ export async function mount(ctx) {
       br.reason ? h('p', { class: 'temp-note' }, `While ${br.reason}, ${format(br.band[0], 'temperature', { digits: 0 })} to ${format(br.band[1], 'temperature', { digits: 0 })} is normal for the battery.`) : null,
       setp(n.setpoint_left_c) == null && setp(n.setpoint_right_c) == null
         ? h('p', { class: 'setpoints', cover: 'overview.stat.driver_temp' }, `Climate ${(CLIMATE[val(f.climate)] || 'not known').toLowerCase()}`, h('span', { class: 'faint' }, val(f.climate) === 'off' ? ' · the car sends no set point while climate is off' : ' · no set point from this car'))
-        : h('p', { class: 'setpoints', cover: 'overview.stat.driver_temp' }, 'Climate set to ', h('b', null, setp(n.setpoint_left_c) ?? '—'), ' left, ', h('b', null, setp(n.setpoint_right_c) ?? '—'), ' right', h('span', { class: 'faint' }, ` · climate ${(CLIMATE[val(f.climate)] || '—').toLowerCase()}`)));
+        : h('p', { class: 'setpoints', cover: 'overview.stat.driver_temp' }, 'Climate set to ',
+          [[setp(n.setpoint_left_c), 'left'], [setp(n.setpoint_right_c), 'right']].filter(([x]) => x != null).flatMap(([x, side], i) => [i ? ', ' : null, h('b', null, x), ` ${side}`]),
+          CLIMATE[val(f.climate)] ? h('span', { class: 'faint' }, ` · climate ${CLIMATE[val(f.climate)].toLowerCase()}`) : null));
 
     // tyres: all four at all times, with the recommended pressure (the car's, typed, or the door placard's).
     // Flagged at 10 % under it, as the server judges: a cold morning takes a few percent off every tyre, a slow
@@ -589,19 +604,20 @@ export async function mount(ctx) {
     const speedV = val(n.speed_kph), powerV = val(n.power_kw);
     const vehicle = panel({ title: 'Vehicle', icon: 'car', cover: 'nr.dash.panel.car-status' },
       kv([
-        ['Speed', aged(n.speed_kph, format(speedV, 'speed'), newest), { icon: 'steer', cover: 'summary.stat.speed', title: n.state === 'driving' ? 'Speed the car shows' : 'Standing still' }],
+        // (a value the car has never sent is left out: no bare dash)
+        speedV == null ? null : ['Speed', aged(n.speed_kph, format(speedV, 'speed'), newest), { icon: 'steer', cover: 'summary.stat.speed', title: n.state === 'driving' ? 'Speed the car shows' : 'Standing still' }],
         // (the server's power is out of the pack, so below zero it flows in: shown as its size with which way it goes)
-        ['Power', aged(n.power_kw, h('span', null, format(powerV != null && powerV < -0.05 ? -powerV : powerV, 'power'), powerV != null && powerV < -0.05 ? h('span', { class: 'faint' }, n.state === 'driving' || n.driving ? ' regen' : ' into the pack') : null), newest), { icon: 'bolt', title: 'Power out of the battery, or into it while it charges or regenerates. Into the pack is less than from the charger: the car uses some, and while charging it may heat the battery.' }],
-        ['12 V battery', aged(n.lv_v, format(val(n.lv_v), 'voltage'), newest), { icon: 'battery' }],
-        ['Odometer', h('a', { class: 'link', href: ctx.link('statistics'), title: 'Distance over time on Statistics' }, format(val(n.odometer_km), 'odometer')), { icon: 'odo', cover: ['summary.stat.odometer', 'overview.stat.odometer', 'overview.link.mileage'] }],
+        powerV == null ? null : ['Power', aged(n.power_kw, h('span', null, format(powerV != null && powerV < -0.05 ? -powerV : powerV, 'power'), powerV != null && powerV < -0.05 ? h('span', { class: 'faint' }, n.state === 'driving' || n.driving ? ' regen' : ' into the pack') : null), newest), { icon: 'bolt', title: 'Power out of the battery, or into it while it charges or regenerates. Into the pack is less than from the charger: the car uses some, and while charging it may heat the battery.' }],
+        val(n.lv_v) == null ? null : ['12 V battery', aged(n.lv_v, format(val(n.lv_v), 'voltage'), newest), { icon: 'battery' }],
+        val(n.odometer_km) == null ? null : ['Odometer', h('a', { class: 'link', href: ctx.link('statistics'), title: 'Distance over time on Statistics' }, format(val(n.odometer_km), 'odometer')), { icon: 'odo', cover: ['summary.stat.odometer', 'overview.stat.odometer', 'overview.link.mileage'] }],
         ['Software', h('a', { class: 'link', href: ctx.link('software'), title: sw.version ? `Version ${srcWord || 'from another input'}${sw.version_since_ms ? `, since ${formatDate(sw.version_since_ms, tz, { weekday: false })}` : ''} (the car sends no version text on CAN)` : `Not known: ${swFrom}` }, sw.version || 'not known'), { icon: 'chip', cover: ['summary.stat.version', 'overview.stat.firmware', 'overview.link.updates'] }],
         ['Firmware', h('span', { class: 'car-fw-links' },
           h('a', { class: 'link', href: `${ctx.link('software')}#firmware`, title: 'The fingerprints of the modules\' firmware, as the car sends them' }, 'Module fingerprints'),
           h('a', { class: 'link', href: `${ctx.link('software')}#firmware-history`, title: 'Every fingerprint each module has had, with the version it came with, over time' }, 'History')), { icon: 'chip' }],
         sw.changed_since_ms ? ['Software changed', h('span', { class: 'warn' }, `since ${when(sw.changed_since_ms, tz)}`), { icon: 'info', cover: 'summary.flag.software_update', title: "The car's module builds changed; the version text is not known yet." }]
           : ['Software changed', h('span', { class: 'faint' }, 'no change seen'), { icon: 'info', cover: 'summary.flag.software_update', title: "Shows when the car's module builds change after an update." }],
-        ['Newest value', agoEl(n.at_ms, tz), { icon: 'live', cover: ['nr.dash.last-update', 'summary.data.live_push'], title: `Recorded ${n.at_ms ? formatDateTime(n.at_ms, tz) : '—'}. Logs arrive about ${n.delay_s ? Math.round(n.delay_s / 60) || 1 : 1} min after the car records them; this page updates by itself.` }],
-        ['Log received', agoEl(n.received_ms, tz), { icon: 'upload' }],
+        n.at_ms == null ? null : ['Newest value', agoEl(n.at_ms, tz), { icon: 'live', cover: ['nr.dash.last-update', 'summary.data.live_push'], title: `Recorded ${formatDateTime(n.at_ms, tz)}. Logs arrive about ${n.delay_s ? Math.round(n.delay_s / 60) || 1 : 1} min after the car records them; this page updates by itself.` }],
+        n.received_ms == null ? null : ['Log received', agoEl(n.received_ms, tz), { icon: 'upload' }],
       ]),
       h('p', { class: 'note' }, `Logs arrive about ${n.delay_s ? (n.delay_s < 120 ? `${Math.round(n.delay_s)} s` : dur(n.delay_s * 1000)) : '75 s'} after the car records them, and this page updates by itself; a value older than that shows its own age. `,
         h('a', { class: 'link', href: ctx.link('health'), cover: 'summary.data.prefs_snapshot' }, 'Every signal'), ` · values in your units (${unitLabel('distance')}, ${unitLabel('temperature')}, ${unitLabel('pressure')}); they change at once when you change your units.`));
@@ -619,46 +635,57 @@ export async function mount(ctx) {
         : n.state === 'parked' ? h('p', { class: 'note' }, old ? 'Nothing the car reported then kept it awake.' : 'Nothing the car reports keeps it awake; it should fall asleep soon.') : null,
       h('p', { class: 'note' }, 'Read from the car’s own messages. Sentry Mate only listens, so it never keeps the car awake.'));
 
-    // status flags: each door and lid by name; a pair keeps its label and value together and wraps whole
-    const flagPair = ([k, v]) => h('div', { class: 'flag' }, h('dt', null, k), h('dd', null, v));
-    // "—" only where there is no reading at all, and it says so
-    const NO_READING = 'No reading: the car has not reported this (no CAN message or API value carries it yet).';
-    const dash = (why = NO_READING) => h('span', { class: 'faint', title: why }, '—');
-    const yes = (pair, on = 'Open', off = 'Closed', warn = true) => { const v = val(pair); return v == null ? dash() : v ? (warn ? h('span', { class: 'warn' }, on) : on) : off; };
+    // status flags: each door and lid by name; a pair keeps its label and value together and wraps whole. Each value
+    // is the car's newest: one the car sends no more now (asleep, or only its vehicle bus awake) is its last known
+    // with its age; one never sent by this car is left out (never a bare dash)
+    const flagPair = ([k, v]) => (v == null ? null : h('div', { class: 'flag' }, h('dt', null, k), h('dd', null, v)));
+    // a value with its input (hover) and, once older than the newest reading, its age ("Off · 2 h ago"); null when
+    // the car never sent it
+    const flagOf = (pair, text) => { const v = val(pair); if (v == null) return null; const t = text(v); return t == null ? null : aged(pair, t, newest); };
+    const onOff = (pair, on = 'On', off = 'Off', warn = false) => flagOf(pair, (v) => (v ? (warn ? h('span', { class: 'warn' }, on) : on) : off));
+    const yes = (pair) => onOff(pair, 'Open', 'Closed', true);
     // a cold battery: the car's own flag where it sends one, else the estimate from the pack's temperature (the
-    // Temperatures card's snowflake)
+    // Temperatures card's snowflake); neither: left out
     const coldCell = () => {
       const rr = val(f.reduced_range);
-      if (rr != null) return rr ? h('span', { class: 'warn' }, 'Range reduced') : 'No';
+      if (rr != null) return flagOf(f.reduced_range, (v) => (v ? h('span', { class: 'warn' }, 'Range reduced') : 'No'));
       const bc = val(n.battery_c);
-      if (typeof bc !== 'number') return dash('No reading: neither a cold-battery signal nor a battery temperature has come from the car.');
+      if (typeof bc !== 'number') return null;
       const est = `Estimated from the battery temperature (${format(bc, 'temperature')}): cold below ${format(COLD.on_c, 'temperature')}, warm again above ${format(COLD.off_c, 'temperature')}. The car sends no cold-battery flag of its own.`;
-      return coldNow().cold ? h('span', { class: 'warn', title: est }, 'Cold (estimated)') : h('span', { title: est }, 'No');
+      return aged(n.battery_c, coldNow().cold ? h('span', { class: 'warn', title: est }, 'Cold (estimated)') : h('span', { title: est }, 'No'), newest);
     };
+    // the guess only while Sentry is on: "None" until the screen woke while it watched
+    const sentryOn = val(f.sentry) === true;
+    const eventCell = () => (!sentryOn ? null : val(f.sentry_event_guess) === true ? flagOf(f.sentry_event_guess, () => h('span', { class: 'warn' }, 'Likely'))
+      : f.sentry_event_guess ? flagOf(f.sentry_event_guess, () => 'None') : h('span', { title: 'The centre display has not been read while Sentry was on, so no event is guessed.' }, 'None'));
     const doors = f.doors || {};
+    // a Model Y's power liftgate is its trunk (one value, from the trunk latch or the liftgate): named as the car has it
+    const lid = /model y/i.test(car.model || '') ? 'Liftgate' : 'Trunk';
     const anyDoor = ['fl', 'fr', 'rl', 'rr'].some((k) => val(doors[k])) || val(f.trunk) || val(f.frunk);
-    const flags = panel({ title: 'Doors and modes', icon: 'lock', cover: ['summary.flag.doors_open'] },
+    // (the panel holds every row's item: a row left out for this car still has its place here)
+    const flags = panel({ title: 'Doors and modes', icon: 'lock', cover: ['summary.flag.doors_open', 'summary.flag.plugged_in', 'summary.flag.reduced_range', 'summary.flag.sentry_mode',
+      'summary.flag.sentry_recording', 'summary.flag.preconditioning', 'summary.flag.dog_mode', 'summary.flag.driver_present', 'summary.flag.service_mode', 'summary.state.in_service'] },
       h('dl', { class: 'flag-grid' },
         [['Front left door', yes(doors.fl)], ['Front right door', yes(doors.fr)], ['Rear left door', yes(doors.rl)], ['Rear right door', yes(doors.rr)],
-          ['Trunk', yes(f.trunk)], ['Frunk', yes(f.frunk)], ['Liftgate', val(f.liftgate_deg) ? h('span', { class: 'warn' }, `open ${format(val(f.liftgate_deg), 'degrees')}`) : val(f.liftgate_deg) === 0 ? 'Closed' : dash()],
+          [lid, yes(f.trunk)], ['Frunk', yes(f.frunk)],
           ['Charge port', yes(f.charge_port_open)],
-          [h('span', { cover: 'summary.flag.plugged_in' }, 'Cable'), val(c.plugged) == null ? dash() : val(c.plugged) ? h('span', { class: 'warn' }, 'Plugged in') : 'Unplugged'],
+          [h('span', { cover: 'summary.flag.plugged_in' }, 'Cable'), flagOf(c.plugged, (v) => (v ? h('span', { class: 'warn' }, 'Plugged in') : 'Unplugged'))],
           [h('span', { cover: 'summary.flag.reduced_range', title: 'Part of the charge is locked by a cold battery' }, 'Cold battery'), coldCell()],
         ].map(flagPair)),
       h('dl', { class: 'flag-grid flag-grid--modes' },
-        [[h('span', { cover: 'summary.flag.sentry_mode' }, 'Sentry'), withVia(f.sentry, yes(f.sentry, 'On', 'Off'))],
-          [h('span', { cover: 'summary.flag.sentry_recording', title: 'A guess: the screen and cameras woke while Sentry was on. Not a confirmed event.' }, 'Sentry event (guess)'), val(f.sentry_event_guess) ? h('span', { class: 'warn' }, 'Likely') : val(f.sentry_event_guess) === false || val(f.sentry) === false ? 'No' : dash('Not guessed: the screen and cameras have not been read while Sentry was on.')],
-          [h('span', { cover: 'summary.flag.preconditioning' }, 'Climate'), withVia(f.climate, CLIMATE[val(f.climate)] || dash())],
-          ['Battery preconditioning', withVia(f.battery_preconditioning, yes(f.battery_preconditioning, 'On', 'Off'))],
-          [h('span', { cover: 'summary.flag.dog_mode' }, 'Keep climate'), withVia(f.keep_climate, KEEP[val(f.keep_climate)] || dash())],
-          ['Battery kept warm', yes(f.keep_warm, 'On', 'Off', false)],
-          [h('span', { cover: 'summary.flag.driver_present' }, 'Someone in the car'), withVia(f.user_present, val(f.user_present) == null ? dash() : val(f.user_present) ? 'Yes' : 'No')],
-          [h('span', { cover: ['summary.flag.service_mode', 'summary.state.in_service'] }, 'Service mode'), val(f.service_mode) ? h('span', { class: 'warn' }, now.location?.place ? `On, at ${now.location.place.name}` : 'On') : val(f.service_mode) === false ? 'Off' : dash()],
-          ['Accessory power', yes(f.accessory_power, 'On', 'Off')],
-          ['Centre display', yes(f.display_on, 'On', 'Off', false)],
-          ['Parking brake', val(f.parking_brake) == null ? dash() : val(f.parking_brake) ? 'On' : 'Off'],
+        [[h('span', { cover: 'summary.flag.sentry_mode' }, 'Sentry'), onOff(f.sentry, 'On', 'Off', true)],
+          [h('span', { cover: 'summary.flag.sentry_recording', title: 'A guess: the centre display woke while Sentry was on and nobody was in the car. Not a confirmed event.' }, 'Sentry event (guess)'), eventCell()],
+          [h('span', { cover: 'summary.flag.preconditioning' }, 'Climate'), flagOf(f.climate, (v) => CLIMATE[v] || null)],
+          ['Battery preconditioning', onOff(f.battery_preconditioning, 'On', 'Off', true)],
+          [h('span', { cover: 'summary.flag.dog_mode' }, 'Keep climate'), flagOf(f.keep_climate, (v) => KEEP[v] || null)],
+          ['Battery kept warm', onOff(f.keep_warm)],
+          [h('span', { cover: 'summary.flag.driver_present' }, 'Someone in the car'), onOff(f.user_present, 'Yes', 'No')],
+          [h('span', { cover: ['summary.flag.service_mode', 'summary.state.in_service'] }, 'Service mode'), flagOf(f.service_mode, (v) => (v ? h('span', { class: 'warn' }, now.location?.place ? `On, at ${now.location.place.name}` : 'On') : 'Off'))],
+          [h('span', { title: 'Keep accessory power on (the outlets stay powered while parked)' }, 'Accessory power'), onOff(f.accessory_power, 'On', 'Off', true)],
+          ['Centre display', onOff(f.display_on)],
+          ['Parking brake', onOff(f.parking_brake)],
         ].map(flagPair)),
-      h('p', { class: 'note' }, anyDoor ? h('b', null, 'Something is open. ') : null, 'Doors, trunk, frunk and liftgate are read on the CAN bus. Locks and windows are not on it: they come from the Tesla API or TeslaFi, below, when the car has one.'));
+      h('p', { class: 'note' }, anyDoor ? h('b', null, 'Something is open. ') : null, `Doors, ${lid.toLowerCase()} and frunk are read on the CAN bus; a value the car does not send now (asleep) shows its age, and one it has never sent is left out. Locks and windows are not on it: they come from the Tesla API or TeslaFi, below, when the car has one.`));
 
     // what no CAN message carries: from the Tesla API or TeslaFi, each value with its input and age
     const o = n.off_can || {};
@@ -675,8 +702,8 @@ export async function mount(ctx) {
     const offRows = [
       offRow('Locks', o.locked, (v) => (v ? 'Locked' : h('span', { class: 'warn' }, 'Unlocked')), { cover: 'summary.flag.lock' }),
       offRow('Windows', o.windows_open, (v) => (v ? h('span', { class: 'warn' }, WINDOWS.filter(([k]) => val(w[k])).map(([, l]) => l.replace(/ window$/, '')).join(', ') || 'One is open') : 'All closed'), { cover: 'summary.flag.windows_open' }),
-      ...WINDOWS.map(([k, l]) => offRow(l, w[k], openWord, { hide: true })),
-      offRow('Sunroof', o.sunroof_state, (v) => [SUNROOF[v] || v, val(o.sunroof_pct) ? h('span', { class: 'faint' }, ` · ${pct(val(o.sunroof_pct))} open`) : null], { hide: true }),
+      ...WINDOWS.map(([k, l]) => offRow(l, w[k], openWord)),
+      offRow('Sunroof', o.sunroof_state, (v) => [SUNROOF[v] || v, val(o.sunroof_pct) ? h('span', { class: 'faint' }, ` · ${pct(val(o.sunroof_pct))} open`) : null]),
       offRow('Version reported', o.version, (v) => v),
       offRow('Software update', update, (v) => v),
       offRow('Scheduled charge start', o.scheduled_charge_start_ms, (v) => when(v, tz)),
@@ -703,7 +730,7 @@ export async function mount(ctx) {
     h('p', { class: 'charge-word' }, h('b', null, CHARGE_STATUS[val(chg.status)] || (plugged ? 'Plugged in' : 'Not plugged in')),
       val(chg.kind) ? h('span', { class: 'tag tag--warm' }, String(val(chg.kind)).toUpperCase()) : null,
       !charging && plugged && usualStart ? h('span', { class: 'faint' }, ` · usually starts at ${usualStart} here`) : null),
-    h('div', { class: 'charge-grid' },
+    chargeGrid(charging, plugged, [
       metric('Power', val(chg.power_kw) == null ? null : withVia(chg.power_kw, quantity(val(chg.power_kw), 'power')), null, { size: 'sm', why: charging ? 'No reading' : 'Not charging', cover: ['summary.stat.charger_power', 'nr.dash.charging-power', 'overview.stat.charging_power'] }),
       metric('Volts', val(chg.volts_v), 'voltage', { size: 'sm', why: charging ? 'No reading' : 'Not charging', cover: 'overview.stat.ac_voltage', explain: val(chg.kind) === 'dc' ? "the charger's" : null }),
       metric('Amps', val(chg.amps_a), 'current', { size: 'sm', why: charging ? 'No reading' : 'Not charging', cover: 'nr.dash.charging-current', explain: val(chg.phases) ? `${val(chg.phases)} ${val(chg.phases) === 1 ? 'phase' : 'phases'}${val(chg.pilot_a) ? `, station allows ${format(val(chg.pilot_a), 'current')}` : ''}${LIMIT_BY[val(chg.limit_source)] && !['pilot', 'station'].includes(val(chg.limit_source)) ? `; held by ${LIMIT_BY[val(chg.limit_source)]}` : ''}` : null }),
@@ -711,7 +738,7 @@ export async function mount(ctx) {
       metric('Charge limit', val(chg.limit_pct) == null ? null : withVia(chg.limit_pct, quantity(val(chg.limit_pct), 'percent')), null, { size: 'sm', cover: 'summary.stat.charge_limit', explain: val(chg.limit_pct) != null ? 'set on the car' : null, why: plugged ? 'Not sent yet' : 'Not plugged in' }),
       metric('Still to add', val(chg.to_full_kwh), 'energy', { size: 'sm', explain: val(chg.to_full_kwh) != null && (chg.target_pct ?? val(chg.limit_pct)) != null ? `to ${pct(chg.target_pct ?? val(chg.limit_pct))}${chg.target_pct === 100 && val(chg.limit_pct) !== 100 ? ' (battery health test)' : ''}${TO_ADD_BY[chg.to_full_kwh_basis] ? `, ${TO_ADD_BY[chg.to_full_kwh_basis]}` : ''}` : null, why: charging ? 'Not known yet' : 'No charge under way' }),
       metric('Time to full', val(chg.to_full_min) != null ? withVia(chg.to_full_min, quantity(val(chg.to_full_min) * 60000, 'duration')) : null, null, { size: 'sm', cover: ['summary.stat.remaining_time', 'nr.dash.time-to-full'], explain: val(chg.to_full_min) != null ? TO_FULL_BY[chg.to_full_basis] || null : null, why: charging ? 'Not known yet' : 'No charge under way' }),
-      metric('Done at', chg.finish_ms ? when(chg.finish_ms, tz) : null, null, { size: 'sm', cover: 'summary.stat.expected_finish', explain: chg.finish_ms ? `${formatDate(chg.finish_ms, tz, { weekday: false })}, ${zoneName(chg.finish_ms, tz)} (the car's time)` : null, why: charging ? 'Not known yet' : 'No charge under way' })),
+      metric('Done at', chg.finish_ms ? when(chg.finish_ms, tz) : null, null, { size: 'sm', cover: 'summary.stat.expected_finish', explain: chg.finish_ms ? `${formatDate(chg.finish_ms, tz, { weekday: false })}, ${zoneName(chg.finish_ms, tz)} (the car's time)` : null, why: charging ? 'Not known yet' : 'No charge under way' })]),
     // the Wall Connector's live part only while this car is plugged in or charging (the server says the same)
     plugged || charging ? wallNowBlock(n.wall_connector) : null);
 
