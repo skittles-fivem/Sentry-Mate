@@ -9,7 +9,7 @@
 // Live: a drive that starts or ends ("rows" events) loads the lists and patterns again.
 
 import * as state from '../shared/state.js';
-import { h, replace, holdScroll, setVars, quantity } from '../shared/dom.js';
+import { h, replace, holdScroll, setVars, quantity, cover } from '../shared/dom.js';
 import { downloadCsv, csvFilename, column } from '../shared/csv.js';
 import { format, toMetric, unitLabel, convert } from '../shared/units.js';
 import { formatTime, formatDate, formatDuration, formatDayKey, isoWeek } from '../shared/time.js';
@@ -22,7 +22,6 @@ import { emptyState } from '../core/states.js';
 import { barChart } from '../core/chart.js';
 import { morphChildren, keepEl } from '../core/morph.js';
 import { openCarSwitcher } from '../core/carswitch.js';
-import { openPeriodPicker } from '../core/period.js';
 import { placePopover } from '../core/popover.js';
 import { isAdmin } from '../core/prefs.js';
 import { flash } from '../core/flash.js';
@@ -201,7 +200,6 @@ export async function mount(ctx) {
   const moreBody = h('div', { class: 'drv-more-body' });
   const moreBox = h('details', { class: 'drv-more' }, h('summary', { class: 'btn drv-more-sum' }, 'More filters', moreCount, icon('chev-d', 'ico--sm drv-more-chev')), moreBody);
   const filters = h('div', { class: 'filter-bar drives-filters' },
-    h('button', { class: 'btn drv-period', type: 'button', onclick: (e) => openPeriodPicker(e.currentTarget), cover: ['drives.filter.time_range', 'ds.filter.time_range'] }, icon('calendar', 'ico--sm'), period.preset === 'custom' ? 'Custom period' : period.label, icon('chev-d', 'ico--sm')),
     h('span', { class: 'filter filter-place', cover: 'drives.filter.geofence' }, icon('pin', 'ico--sm'), placeSel, sideSel),
     h('label', { class: 'field field--search', cover: 'drives.filter.location' }, icon('search'), textIn),
     moreFilters, filterHint);
@@ -467,8 +465,8 @@ export async function mount(ctx) {
   ctx.onCleanup(() => clearTimeout(rowsTimer));
 
   replace(root,
-    pageHead({ eyebrow: car.name, title: 'Drives', sub: [period.label, `times in ${tz.replace(/_/g, ' ')}`],
-      actions: [h('button', { class: 'btn', type: 'button', onclick: openCarSwitcher, cover: ['drives.filter.car', 'ds.filter.car'] }, icon('car'), 'Switch car'), h('a', { class: 'btn', href: ctx.link('trip') }, icon('flag'), 'This period as a trip')] }),
+    cover(pageHead({ eyebrow: car.name, title: 'Drives', sub: [period.label, `times in ${tz.replace(/_/g, ' ')}`],
+      actions: [h('button', { class: 'btn', type: 'button', onclick: openCarSwitcher, cover: ['drives.filter.car', 'ds.filter.car'] }, icon('car'), 'Switch car'), h('a', { class: 'btn', href: ctx.link('trip') }, icon('flag'), 'This period as a trip')] }), ['drives.filter.time_range', 'ds.filter.time_range']), // the period is the top bar's picker
     filters, summary, table.el, patterns, incomplete.el, exclPop);
   paintSummary(null, 'loading');
 

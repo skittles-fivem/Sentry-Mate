@@ -119,7 +119,7 @@ test('live update: Statistics keeps the table sort the reader chose', { skip: SK
 
 // ---------------------------------------------------------------------------------------------------------------
 // 2. The period picker opened from a page's own button low in the window is placed off screen the first time.
-for (const [url, id] of [['/cars/c1/battery', 'battery'], ['/cars/c1', 'car']]) {
+for (const [url, id] of [['/cars/c1', 'car']]) {
   test(`period picker: ${id} opens inside the window the first time when its button is near the bottom`, { skip: SKIP, timeout: 60000 }, async () => {
     const { context, page } = await open(still, url, id);
     try {

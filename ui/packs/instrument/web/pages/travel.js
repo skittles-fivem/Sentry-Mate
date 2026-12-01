@@ -15,7 +15,7 @@
 // Live: a drive, charge or stop that starts or ends ("rows" events) builds the page again.
 
 import * as state from '../shared/state.js';
-import { h, replace, cssVar } from '../shared/dom.js';
+import { h, replace, cssVar, cover } from '../shared/dom.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
 import { format, formatMoney } from '../shared/units.js';
 import { formatNumber, compareText } from '../shared/i18n.js';
@@ -28,7 +28,6 @@ import { dataTable } from '../core/table.js';
 import { emptyState } from '../core/states.js';
 import { date, dateTime, time, dur, tzName, DASH, spotText } from '../core/fmt.js';
 import { createMap, mapFallback, boundsOf, padClear } from '../core/map.js';
-import { openPeriodPicker } from '../core/period.js';
 import { placePopover } from '../core/popover.js';
 import { rpx } from '../core/display.js';
 import { srcMark, srcText } from '../core/source.js';
@@ -148,11 +147,11 @@ export async function mount(ctx) {
   const refreshBtn = h('button', { class: 'btn', type: 'button', onclick: () => ctx.reload(), cover: ['locations.control.refresh', 'visited.control.refresh'],
     title: 'Load every figure, the map and the lists again. The page also does this by itself when a drive, a charge or a stop starts or ends.' },
   icon('reset', 'ico--sm'), 'Load again');
-  root.append(pageHead({
+  root.append(cover(pageHead({
     eyebrow: scopeName, title: 'Travel',
     sub: [period.label, multi ? `days in each car’s own time zone, dates in ${tzName(ctx.tz)}` : `days in ${tzName(ctx.tz)}`, plural(summary.visits ?? 0, 'stop')],
     actions: [h('span', { class: 'tv-live faint' }, icon('live', 'ico--sm'), 'Updates by itself'), refreshBtn],
-  }));
+  }), ['locations.filter.time_range', 'visited.filter.time_range'])); // the period is the top bar's picker
 
   /* ---------- filters */
   const pops = [];
@@ -205,9 +204,6 @@ export async function mount(ctx) {
     return btn;
   }
 
-  const periodBtn = h('button', { class: 'btn', type: 'button', onclick: (e) => openPeriodPicker(e.currentTarget), cover: ['locations.filter.time_range', 'visited.filter.time_range'],
-    title: 'The period of the whole page (the same picker as in the top bar). A stop belongs to it by its arrival; time spent is cut at the edges.' },
-  icon('calendar', 'ico--sm'), period.label, icon('chev-d', 'ico--sm'));
   const textIn = h('input', { class: 'input', type: 'search', value: f.q, placeholder: 'Place, street, town', 'aria-label': 'Text in the place or address' });
   // applied on Enter, on leaving the box or on clearing it, never mid-typing, so no keystroke is lost to a reload
   const searchNow = () => { const v = textIn.value.trim(); if (v !== f.q) { f.q = v; apply(); } };
@@ -245,7 +241,7 @@ export async function mount(ctx) {
   const anyFilter = f.q || f.place || f.country || f.region;
   root.append(h('section', { class: 'panel panel-pad tv-filters', 'aria-label': 'What the page covers' },
     h('div', { class: 'filter-bar' },
-      periodBtn, carPicker(),
+      carPicker(),
       h('label', { class: 'field field--search', cover: 'locations.filter.address', title: 'Keeps stops whose saved place name, street, neighbourhood, town, region or country contains this text. Press Enter (or leave the box) to apply it.' }, icon('search'), textIn),
       h('span', { class: 'filter' }, icon('pin', 'ico--sm'), placeSel),
       h('span', { class: 'filter' }, icon('globe', 'ico--sm'), countrySel, regionSel),

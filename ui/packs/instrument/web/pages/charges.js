@@ -8,7 +8,7 @@
 // Live: a charge that starts or ends ("rows" events) loads everything again.
 
 import * as state from '../shared/state.js';
-import { h, replace, setVars, cssVar } from '../shared/dom.js';
+import { h, replace, setVars, cssVar, cover } from '../shared/dom.js';
 import { downloadCsv, csvFilename, column } from '../shared/csv.js';
 import { format, formatMoney, formatMoneyList, unitLabel, rangeLabel } from '../shared/units.js';
 import { formatTime, formatDate, formatDuration, buckets, bucketKey } from '../shared/time.js';
@@ -21,7 +21,6 @@ import { emptyState } from '../core/states.js';
 import { loadUPlot, mountPlot, timeAxis, valueAxis, colors, hexA, chartFont } from '../core/chart.js';
 import { createMap, mapFallback, boundsOf } from '../core/map.js';
 import { nearNow } from '../shared/lazy.js';
-import { openPeriodPicker } from '../core/period.js';
 import { placePopover } from '../core/popover.js';
 import { isAdmin } from '../core/prefs.js';
 import { flash } from '../core/flash.js';
@@ -278,10 +277,7 @@ export async function mount(ctx) {
   for (const el of [kindSel, sourceSel, flagSel, unpricedIn]) el.addEventListener('change', () => apply(true));
   for (const el of [textIn, costIn, durIn]) el.addEventListener('input', () => apply());
 
-  const periodBtn = (cv) => h('button', { class: 'btn', type: 'button', onclick: (e) => openPeriodPicker(e.currentTarget), cover: cv, title: 'The period of the whole page. Charges belong to it by their start.' },
-    icon('calendar', 'ico--sm'), period.preset === 'custom' ? 'Custom period' : period.label, icon('chev-d', 'ico--sm'));
   const filters = h('div', { class: 'filter-bar' },
-    periodBtn(['charges.filter.time_range', 'cs.filter.time_range']),
     carBtn, placeBtn, kindSel, kindSeg,
     h('label', { class: 'field field--search', cover: 'charges.filter.location' }, icon('search'), textIn),
     h('span', { class: 'filter', cover: 'charges.filter.min_cost' },
@@ -670,8 +666,7 @@ export async function mount(ctx) {
     replace(habitsPanel,
       h('div', { class: 'panel-head' }, h('h2', { class: 'panel-title' }, icon('battery'), 'Charging habits'),
         h('span', { class: 'panel-side' }, sideSeg,
-          h('button', { class: 'btn btn--sm', type: 'button', onclick: (e) => openPeriodPicker(e.currentTarget), cover: ['cs.filter.heatmap_window', 'cs.filter.charge_delta_window'], title: 'These charts follow the page’s period. Change it here or in the top bar.' },
-            icon('calendar', 'ico--sm'), `Follows the period: ${period.label}`))),
+          h('span', { class: 'faint', cover: ['cs.filter.heatmap_window', 'cs.filter.charge_delta_window'], title: 'These charts follow the page’s period, the one in the top bar.' }, `Follows the period: ${period.label}`))),
       h('div', { class: 'habit-figures' },
         metric('Ended above 80 %', s.share_above_80_pct, 'percent', { why: 'No charge', explain: allLfp ? 'of the sessions; fine for an LFP pack' : 'of the sessions; keep it for trips with an NCA or NMC pack' }),
         metric('Started below 20 %', s.share_below_20_pct, 'percent', { why: 'No charge', explain: 'of the sessions' }),
@@ -952,7 +947,7 @@ export async function mount(ctx) {
   ctx.onCleanup(() => clearTimeout(rowsTimer));
 
   replace(root,
-    pageHead({ eyebrow: scopeName, title: 'Charges', sub: [period.label, multi ? `days in ${tz.replace(/_/g, ' ')} time; each charge in its car’s time` : `times in ${tz.replace(/_/g, ' ')}`] }),
+    cover(pageHead({ eyebrow: scopeName, title: 'Charges', sub: [period.label, multi ? `days in ${tz.replace(/_/g, ' ')} time; each charge in its car’s time` : `times in ${tz.replace(/_/g, ' ')}`] }), ['charges.filter.time_range', 'cs.filter.time_range']), // the period is the top bar's picker
     filters, summary, table.el, incomplete.el,
     h('div', { class: 'stats-head' }, h('h2', { class: 'section-title' }, 'Charging statistics'), scopeLine),
     h('div', { class: 'stats-grid' }, totalsPanel, splitPanel), habitsPanel, placesPanel, curvePanel, ...pops);

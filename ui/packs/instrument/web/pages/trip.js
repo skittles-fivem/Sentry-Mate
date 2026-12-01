@@ -7,7 +7,7 @@
 // the same window. Saved trips (GET/POST/PATCH/DELETE /trips) belong to the account.
 
 import * as state from '../shared/state.js';
-import { h, replace, cssVar, steady } from '../shared/dom.js';
+import { h, replace, cssVar, steady, cover } from '../shared/dom.js';
 import { format, formatMoney, convert, unitLabel, getUnits, rangeLabel } from '../shared/units.js';
 import { formatTime, formatDate, formatDuration, formatDateRange, zoneName, dayKey, addDays, dayRange, startOf, DAY } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
@@ -21,7 +21,6 @@ import { emptyState } from '../core/states.js';
 import { activityStrip, KINDS as STRIP_KINDS } from '../core/strip.js';
 import { createMap, routePin, boundsOf, padClear, mapFallback } from '../core/map.js';
 import { loadUPlot, mountPlot, timeAxis, valueAxis, colors, areaFill, hexA } from '../core/chart.js';
-import { openPeriodPicker } from '../core/period.js';
 import { openCarSwitcher, soldParts, soldOptions } from '../core/carswitch.js';
 import { openDialog, confirmDialog } from '../core/dialog.js';
 import { flash } from '../core/flash.js';
@@ -111,8 +110,6 @@ export async function mount(ctx) {
 
   /* ---------- window and cars */
   const periodLink = (period) => state.buildUrl('trip', { car: cid, period, query: vsId ? { vs: vsId } : null });
-  const periodBtn = h('button', { class: 'btn', type: 'button', onclick: (e) => openPeriodPicker(e.currentTarget), cover: 'trip.filter.time_range', title: 'The trip is this window: drives and charges belong to it by their start. Days are the car’s days.' },
-    icon('calendar', 'ico--sm'), ctx.period?.preset === 'custom' ? 'Custom window' : ctx.period?.label || 'Window', icon('chev-d', 'ico--sm'));
   const l3 = last3.items || [];
   const l3From = l3.length ? l3[l3.length - 1].start_ms : null;
   const lastThree = l3From != null
@@ -186,7 +183,7 @@ export async function mount(ctx) {
     h('label', { class: 'form-label', for: 'trip-vs' }, 'Compare with'), vsSearch, vsSel);
 
   const windowPanel = h('section', { class: 'panel panel-pad trip-window', 'aria-label': 'Window and cars' },
-    h('div', { class: 'trip-window-row' }, periodBtn, shortcuts, h('span', { class: 'grow' }), vsBox),
+    h('div', { class: 'trip-window-row' }, shortcuts, h('span', { class: 'grow' }), vsBox),
     h('div', { class: 'trip-window-row' },
       h('span', { class: 'trip-window-text' }, icon('clock', 'ico--sm'), `${rangeText} ${zoneName(from, tz)}`, h('span', { class: 'faint' }, ` · ${formatDuration(span)} · drag across a chart to narrow the window; Back returns to the wider one`)),
       h('span', { class: 'grow' }), savedSel, renameBtn, removeBtn, saveBtn));
@@ -343,13 +340,13 @@ export async function mount(ctx) {
 
   const titleText = match ? match.name : nDrives ? tripTitle(trip, tz) : 'Trip';
   replace(ctx.view, h('div', { class: 'trip-page', cover: 'shots.trip' },
-    pageHead({
+    cover(pageHead({
       eyebrow: `${car.name} · ${match ? 'Saved trip' : 'Trip'}`,
       title: titleText,
       sub: [`${formatDateRange(from, Math.max(from, to - 1), tz, { year: true })}`, format(dist.odometer_km ?? dist.drives_km, 'distance'), `${formatNumber(nDrives)} ${nDrives === 1 ? 'drive' : 'drives'}`, `${formatNumber(nCharges)} ${nCharges === 1 ? 'charge' : 'charges'}`, vsCar ? `beside ${vsCar.name}` : null],
       actions: [h('button', { class: 'btn', type: 'button', onclick: openCarSwitcher }, icon('car'), 'Switch car'),
         h('a', { class: 'btn', href: state.buildUrl('drives', { car: cid, period: { from, to: ctx.period?.to_ms ?? null } }) }, icon('route'), 'These drives')],
-    }),
+    }), 'trip.filter.time_range'), // the window is the top bar's period (drag a chart to narrow it)
     windowPanel,
     h('div', { class: 'trip-layout' }, mapPanel, figs),
     comparePanel,
