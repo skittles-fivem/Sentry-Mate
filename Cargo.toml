@@ -30,7 +30,30 @@ debug = false
 
 # The release build (the Docker image): no link-time optimisation and the default 16 codegen units. With full LTO and
 # one codegen unit the workspace's own crates alone took 9 minutes per arch in the image build (runs 13 and 15 of the
-# Image workflow), on the path of every push to main; the owner's limit is 5 minutes for the whole run.
+# Image workflow), on the path of every push to main; the owner's limit is 3 minutes for the whole run.
 [profile.release]
 lto = false
 strip = true
+# The workspace's own crates at opt-level 1, but the decoding path (engine, db, dbc, logfmt, timeline) and every
+# dependency at 3: main's push efb64a5 (61 files) built again in 136 s instead of 161 s (incremental, 4 cores), with
+# logs decoded 2 to 7 % slower and the pages' budget (perf_) as before; all of it at 1 built in 112 s but decoded 9
+# to 15 % slower, and at 2 it built no faster than at 3 (docs/development.md has the table).
+opt-level = 1
+
+[profile.release.package."*"]
+opt-level = 3
+
+[profile.release.package.engine]
+opt-level = 3
+
+[profile.release.package.db]
+opt-level = 3
+
+[profile.release.package.dbc]
+opt-level = 3
+
+[profile.release.package.logfmt]
+opt-level = 3
+
+[profile.release.package.timeline]
+opt-level = 3

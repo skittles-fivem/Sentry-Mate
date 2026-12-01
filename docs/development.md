@@ -181,6 +181,24 @@ What is known about that limit, from the Image workflow's runs (ubuntu-latest, 4
   binary for `web` in place of 45 (a change to how its tests are laid out), a kept build folder for the tests (several
   GB each to download).
 
+- The release's optimisation, measured before choosing (the owner's rule: the fastest build whose decoding stays
+  within about 10 % of opt-level 3). Built with rustc 1.100 for glibc on 4 cores (the `ci-rust` image's), the
+  dependencies always at 3. Build: incremental, `cargo build --release -p sentry-mate`, from nothing at 50ce06d, then
+  `main`'s push to efb64a5 (61 files), then a log line in `web`. Decoding: `measure_full_rebuild`
+  (`crates/sentry-mate/src/perf_engine.rs`, `PERF_DAYS=5 PERF_READ_AHEAD=0`, 733 logs), logs a second. Pages: the
+  budget test `perf_pages_stay_within_their_budget` (48 calls, summed); it passed in every case. One run each; the
+  same configuration varies by a few % from run to run.
+
+  | Workspace crates | From nothing | The push | A line in `web` | Logs/s: found at start / rebuilt whole / full rebuild | Pages cold / after a restart / warm (ms) |
+  |---|---:|---:|---:|---|---|
+  | 3 (before) | 269 s | 161 s | 12 s | 73.9 / 87.0 / 143.7 | 2083 / 1050 / 394 |
+  | 2 | 267 s | 161 s | 12 s | 68.6 / 76.0 / 151.4 | 2061 / 1083 / 420 |
+  | 1 | 213 s | 112 s | 10 s | 65.0 / 74.0 / 130.8 | 2369 / 1188 / 441 |
+  | 1, the decoding path at 3 (`engine`, `db`, `dbc`, `logfmt`, `timeline`): **taken** | 246 s | 136 s | 11 s | 69.9 / 81.0 / 140.6 | 2095 / 1047 / 430 |
+
+  Opt-level 2 built no faster than 3; 1 everywhere decoded 9 to 15 % slower. The release profile in `Cargo.toml` is
+  the last row.
+
 The times of each job are on the run's page (*Actions → Image*).
 
 The full set runs in [`.github/workflows/full-tests.yml`](../.github/workflows/full-tests.yml): its slow tests on
