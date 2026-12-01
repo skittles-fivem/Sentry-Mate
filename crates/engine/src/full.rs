@@ -274,6 +274,10 @@ pub struct FullError {
 struct Seed {
     /// The newest data of each API input then.
     api_last: Vec<Option<u64>>,
+    /// The API data noted on the history in use then, not yet built into it: the new history is built with all
+    /// the stored API data, so the switch carries only what is noted after this.
+    #[serde(default)]
+    api_dirty: Option<Vec<(u64, u64)>>,
 }
 
 /// A full rebuild as it is kept (and answered).
@@ -659,6 +663,21 @@ fn merged_inputs(a: &CarMeta, b: &CarMeta) -> CarMeta {
     m.tmlocal_received_ms = a.tmlocal_received_ms.max(b.tmlocal_received_ms);
     m.last_arrived_ms = a.last_arrived_ms.max(b.last_arrived_ms);
     m
+}
+
+/// Where the API data that came during a full rebuild begins: of each input whose newest data moved since the
+/// seed (`seed`, as [`api_lasts`] gives it), its newest then, or the start of its first day for one that had none
+/// then; the earliest. `None`: no input got data.
+fn came_during(now: &CarMeta, seed: &[Option<u64>]) -> Option<u64> {
+    model::Input::apis()
+        .zip(api_lasts(now))
+        .enumerate()
+        .filter(|(i, (_, last))| seed.get(*i).copied().flatten() != *last)
+        .filter_map(|(i, (input, _))| match seed.get(i).copied().flatten() {
+            Some(t) => Some(t),
+            None => now.api_days_of(input).and_then(|d| d.first()).map(|d| u64::from(*d) * records::DAY_MS),
+        })
+        .min()
 }
 
 fn api_lasts(m: &CarMeta) -> Vec<Option<u64>> {
@@ -1794,6 +1813,7 @@ impl Engine {
         );
         // (a switch of the car that stopped half way through its records, in a run before this one, kept the history
         // in use's part of them: it is the car's still, with what came since, until a switch of the car is done)
+        let seed_dirty = records::api_dirty(db, car)?;
         let real_meta = match records::get::<(CarMeta, Vec<(u64, u64)>)>(db, NS, &carry_key(car))? {
             Some((m, _)) => merged_inputs(&m, &records::meta(db, car)?),
             None => records::meta(db, car)?,
@@ -1821,7 +1841,7 @@ impl Engine {
         }
         self.full_edit(|r| {
             r.bytes_copied = bytes;
-            r.seed = Seed { api_last: api_lasts(&real_meta) };
+            r.seed = Seed { api_last: api_lasts(&real_meta), api_dirty: Some(seed_dirty.clone()) };
             // (a car started again from its copy: its logs are counted from the cars before it)
             r.logs_done = r.car_base_logs;
             r.logs_total = r.car_base_logs;
@@ -2149,12 +2169,18 @@ impl Engine {
             None => now_meta,
         };
         let mut dirty = kept.map(|(_, d)| d).unwrap_or_default();
-        dirty.extend(records::api_dirty(db, car)?);
+        // (of what the history in use has noted, only what was noted after the seed: the rest is in the new history,
+        // built from all the stored API data; a run seeded before this was kept carries it all, as it always did)
+        let noted = records::api_dirty(db, car)?;
+        match &seed.api_dirty {
+            Some(then) => dirty.extend(noted.into_iter().filter(|s| !then.contains(s))),
+            None => dirty.extend(noted),
+        }
         dirty.extend(records::api_dirty(sdb, car)?);
-        let lasts = api_lasts(&real_meta);
-        if lasts != seed.api_last {
-            // API data came during the rebuild: built in again from the oldest newest-data then
-            let from = seed.api_last.iter().flatten().min().copied().unwrap_or(0);
+        if let Some(from) = came_during(&real_meta, &seed.api_last) {
+            // API data came during the rebuild: built in again from where the inputs that got some had their newest
+            // then (a day before), never from an input that got none (one that stopped long ago would put this at
+            // the start of the history, and the whole history would be built again in one go, the car held)
             dirty.push((from.saturating_sub(records::DAY_MS), u64::MAX));
         }
         let dirty = crate::pipeline::join_spans(dirty);
@@ -2376,6 +2402,31 @@ mod tests {
         ] {
             assert!(!derived_engine_key(c, k), "{k}");
         }
+    }
+
+    /// Only the inputs that got data during the run say where it begins: one that stopped long ago does not put it
+    /// at the start of the history (the whole history built again, the car held for many minutes).
+    #[test]
+    fn the_api_data_that_came_during_a_run_begins_where_the_inputs_that_got_some_stood() {
+        let day = records::DAY_MS;
+        let t = 20_000 * day;
+        let mut m = CarMeta { api_last_ms: Some(t + 5_000), teslafi_last_ms: Some(100 * day), ..CarMeta::default() };
+        m.tmlocal_days.insert(20_000);
+        let seed = api_lasts(&CarMeta { api_last_ms: Some(t), teslafi_last_ms: Some(100 * day), ..CarMeta::default() });
+        assert_eq!(came_during(&m, &seed), Some(t), "the old TeslaFi data does not count");
+        // a local TeslaMate that began during the run: from its first day
+        m.tmlocal_last_ms = Some(t + 9_000);
+        assert_eq!(came_during(&m, &seed), Some(t), "{seed:?}");
+        let mut later = m.clone();
+        later.api_last_ms = Some(t);
+        assert_eq!(came_during(&later, &seed), Some(20_000 * day));
+        assert_eq!(
+            came_during(
+                &CarMeta { api_last_ms: Some(t), teslafi_last_ms: Some(100 * day), ..CarMeta::default() },
+                &seed
+            ),
+            None
+        );
     }
 
     #[test]
