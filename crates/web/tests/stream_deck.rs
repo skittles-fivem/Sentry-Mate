@@ -835,6 +835,16 @@ async fn a_charge_follows_the_live_stream_its_word_its_figures_and_its_end() {
     assert_eq!(st["chargeLimit"]["text"], "80%");
     assert!(st["doneAt"]["value"].as_u64().is_some(), "{st}");
     assert_eq!(st["chargePower"]["value"].as_f64().map(f64::abs), Some(10.0), "{st}");
+    // the car's whole minutes count down from when they changed, not from each newer frame: done at holds still
+    let done = st["doneAt"]["value"].as_u64().unwrap();
+    let later = now_us() + 1_500_000;
+    let again = [can_frame(
+        0x132,
+        &[("BattVoltage132", 400.0), ("SmoothBattCurrent132", 25.0), ("ChargeHoursRemaining132", 90.0)],
+        later,
+    )];
+    assert!(sink.frames(&red, &again));
+    assert_eq!(read("c2").await["stats"]["doneAt"]["value"].as_u64(), Some(done), "the same minutes, the same end");
 
     // the charge is done: the word, the state and every charge figure follow at once
     assert!(sink.frames(&red, &[can_frame(0x212, &[("BMS_uiChargeStatus", 4.0)], now_us())]));
@@ -915,4 +925,44 @@ async fn a_drive_follows_the_live_stream_into_driving_and_back_to_parked() {
     let st = read().await;
     assert_eq!((st["state"]["text"].clone(), st["gear"]["text"].clone()), (json!("Parked"), json!("P")), "{st}");
     assert_eq!(st["rearMotorPower"]["value"], Value::Null, "{st}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parked_stays_parked_when_the_gear_goes_not_available_though_the_now_still_says_driving() {
+    let d = deck_with('Y').await;
+    let mut admin = d.s.admin().await;
+    let token = make(&mut admin, &["c1"]).await["token"].as_str().unwrap().to_string();
+    let read = || async { d.read(&format!("{READ}?car=c1"), &token).await.json()["stats"].clone() };
+    let (sink, blue) = live_link_of(&d, &mut admin, "c1").await;
+    // Blue's Now (its last log) says driving; the stream says P
+    assert_eq!(read().await["state"]["text"], "Driving");
+    let t = now_us();
+    let parked = [can_frame(0x118, &[("DI_gear", 1.0)], t), can_frame(0x257, &[("DI_vehicleSpeed", 0.0)], t)];
+    assert!(sink.frames(&blue, &parked));
+    assert_eq!(read().await["state"]["text"], "Parked");
+    // the inverter sleeps: its gear says not available (7) while other frames come. Still parked (the last gear
+    // holds for what the car does), the gear key none
+    let t = now_us();
+    let asleep_inverter = [can_frame(0x118, &[("DI_gear", 7.0)], t), can_frame(0x257, &[("DI_vehicleSpeed", 0.0)], t)];
+    assert!(sink.frames(&blue, &asleep_inverter));
+    let st = read().await;
+    assert_eq!((st["state"]["text"].clone(), st["gear"]["text"].clone()), (json!("Parked"), json!("—")), "{st}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frames_that_come_again_after_a_pause_blank_nothing_not_sent_again_yet() {
+    let d = deck_with('Y').await;
+    let mut admin = d.s.admin().await;
+    let token = make(&mut admin, &["c2"]).await["token"].as_str().unwrap().to_string();
+    let read = || async { d.read(&format!("{READ}?car=c2"), &token).await.json()["stats"].clone() };
+    let (sink, red) = live_link_of(&d, &mut admin, "c2").await;
+    // the inlet 6 s ago, then a pause, then another message: the inlet has run out, but it is not "no longer given"
+    assert!(sink.frames(&red, &[inlet_frame(now_us() - 6_000_000, 24.0)]));
+    assert!(sink.frames(&red, &[can_frame(0x212, &[("BMS_uiChargeStatus", 3.0)], now_us())]));
+    let st = read().await;
+    assert_eq!(st["batteryInletTemp"]["text"], "19 °C", "the Now's, not none: {st}");
+    // and once it is sent and then not available, none
+    assert!(sink.frames(&red, &[inlet_frame(now_us(), 24.0)]));
+    assert!(sink.frames(&red, &[inlet_frame(now_us(), 1023.0 * 0.125 - 40.0)]));
+    assert_eq!(read().await["batteryInletTemp"]["text"], "—");
 }

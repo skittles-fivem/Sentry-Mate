@@ -1322,12 +1322,18 @@ pub fn live_seen(s: &Sample) -> u64 {
 /// - Each value the stream carries stands in for the Now's, unless the Now's is newer (another input's). A value the
 ///   stream has carried (`seen`, [`live_seen`]) and no longer gives is none: not available, or its frames stopped.
 /// - The gear and the charge status word, the same way.
-/// - What the car does: driving in D, R or N or moving; else charging while the car says it charges; else parked
-///   when it was driving and is in P, was charging and says it no longer charges, or was asleep (its frames come).
+/// - What the car does, by the stream's last gear and charging word (held when the newest values have none, as the
+///   Now keeps its last value): driving in D, R or N or moving; else charging while the car says it charges; else
+///   parked when it was driving and is in P, was charging and says it no longer charges, or was asleep (its frames
+///   come).
 /// - While it charges, the charge's figures (energy added, still to add, time to full, done at) are worked out again
 ///   from the live values with `history` ([`charge_history`]) as the Now works them out; while it does not, they
-///   are none, as on the Now. Without `history` the Now's figures stay.
-pub fn with_live(n: &mut NowView, live: &Sample, seen: u64, history: Option<&ChargeHistory>, now: u64) {
+///   are none, as on the Now. Without `history` the Now's figures stay. The car's own minutes to full count down from
+///   when they last changed (the car gives whole minutes), and an API input's figures of a session are used only
+///   when the Now itself was charging (else they are the last session's).
+pub fn with_live(n: &mut NowView, view: &crate::live_can::LiveCanNow, history: Option<&ChargeHistory>, now: u64) {
+    let live = &view.sample;
+    let seen = view.seen;
     let t = live.t_ms;
     let smo = model::Origin::Smo;
     let newer = |at: Option<u64>| at.is_some_and(|a| a > t);
@@ -1358,15 +1364,17 @@ pub fn with_live(n: &mut NowView, live: &Sample, seen: u64, history: Option<&Cha
         }
     }
     // what the car does
+    let gear = live.gear.or(view.gear_held);
+    let charging = live.charging.or(view.charging_held);
     let moving = live.speed_kmh.is_some_and(|v| v.abs() > 1.0);
-    let geared = live.gear.is_some_and(|g| matches!(g, Gear::D | Gear::R | Gear::N));
+    let geared = gear.is_some_and(|g| matches!(g, Gear::D | Gear::R | Gear::N));
     let was = n.state;
     let state = if geared || moving {
         "driving"
-    } else if live.charging == Some(true) {
+    } else if charging == Some(true) {
         "charging"
-    } else if (was == "driving" && live.gear == Some(Gear::P))
-        || (was == "charging" && live.charging == Some(false))
+    } else if (was == "driving" && gear == Some(Gear::P))
+        || (was == "charging" && charging == Some(false))
         || matches!(was, "asleep" | "unknown")
     {
         "parked"
@@ -1404,6 +1412,18 @@ pub fn with_live(n: &mut NowView, live: &Sample, seen: u64, history: Option<&Cha
         s.charge_power_kw = live.charge_power_kw.or(s.charge_power_kw);
         s.charge_kind = live.charge_kind.or(s.charge_kind);
         let live_at = |has: bool, kept: Option<At>| if has { At(t, smo) } else { kept.unwrap_or(At(0, smo)) };
+        // (the car's whole minutes from when they changed, while that is not past their end or too old)
+        let minutes_at = match (x.time_to_full_min, view.time_to_full_since_ms) {
+            (Some(m), Some(since))
+                if since.saturating_add((m.max(0.0) * 60_000.0) as u64) > now
+                    && since.saturating_add(CAR_ETA_FRESH_MS) >= now =>
+            {
+                At(since, smo)
+            }
+            (m, _) => live_at(m.is_some(), b.time_at),
+        };
+        // (an API input's count of a session belongs to this charge only when the Now itself charged)
+        let now_charged = was == "charging";
         let limit = n.charge.limit_pct.or(b.limit);
         let newest_limit = [n.charge.limit_pct, b.newest_limit].into_iter().flatten().max_by_key(|l| l.at_ms);
         let ctx = ChargeCtx {
@@ -1414,10 +1434,10 @@ pub fn with_live(n: &mut NowView, live: &Sample, seen: u64, history: Option<&Cha
             limit,
             newest_limit,
             soc_at: if live.car_soc().is_some() { t } else { b.soc_at },
-            time_at: live_at(x.time_to_full_min.is_some(), b.time_at),
+            time_at: minutes_at,
             to_go_at: live_at(x.energy_to_charge_kwh.is_some(), b.to_go_at),
-            api_added: b.api_added,
-            api_min: b.api_min,
+            api_added: b.api_added.filter(|_| now_charged),
+            api_min: b.api_min.filter(|_| now_charged),
         };
         let (added, to_full_kwh, to_full_min, finish_ms, eta) = figures_with(&ctx, h);
         let ch = &mut n.charge;
