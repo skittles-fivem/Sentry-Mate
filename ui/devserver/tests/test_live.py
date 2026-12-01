@@ -17,7 +17,9 @@ from .helpers import NOW, ServerCase
 VALUES = ["speed_kph", "power_kw", "soc_pct", "soc_bms_pct", "usable_soc_pct", "range_km", "ideal_range_km",
           "est_range_km", "energy_remaining_kwh", "odometer_km", "outside_c", "cabin_c", "battery_c",
           "battery_inlet_c", "powertrain_inlet_c", "rear_motor_kw", "front_motor_kw", "rear_motor_c",
-          "front_motor_c", "lv_dcdc_a", "lv_dcdc_v", "lv_battery_a", "set_speed_kph", "speed_limit_kph", "setpoint_left_c", "setpoint_right_c", "lv_v", "pack_v", "pack_a", "gear"]
+          "front_motor_c", "rear_magnet_c", "front_magnet_c", "rear_inverter_c", "front_inverter_c", "charge_pin1_c",
+          "charge_pin2_c", "charge_pin3_c", "lv_dcdc_a", "lv_dcdc_v", "lv_battery_a", "set_speed_kph", "speed_limit_kph",
+          "setpoint_left_c", "setpoint_right_c", "lv_v", "pack_v", "pack_a", "gear"]
 FLAGS = ["sentry", "sentry_event_guess", "service_mode", "user_present", "keep_climate", "climate",
          "battery_preconditioning", "keep_warm", "accessory_power", "parking_brake", "reduced_range", "trunk", "frunk",
          "charge_port_open", "display_on"]
@@ -45,6 +47,12 @@ class Now(ServerCase):
             self.assertIn(k, n["charge"])
         for k in ("lat", "lon", "accuracy_m", "elevation_m", "heading_deg"):
             self.assertWrapped(n["location"][k], k)
+        # the tyres' temperatures: four wrapped values in the order of `tyres_kpa`, or null with no sensors
+        self.assertIn("tyres_c", n)
+        if n["tyres_c"] is not None:
+            self.assertEqual(len(n["tyres_c"]), 4)
+            for w in n["tyres_c"]:
+                self.assertWrapped(w, "tyres_c")
         self.assertEqual(set(n["software"]), {"version", "version_source", "version_since_ms", "changed_since_ms"})
         self.assertEqual([b["bus"] for b in n["buses"]], ["vehicle", "chassis"])
 
@@ -64,6 +72,15 @@ class Now(ServerCase):
         # the drive units, the 12 V system and the speeds (CAN only), as Sentry Six Manager's plugin shows them
         self.assertGreater(n["rear_motor_c"]["value"], n["outside_c"]["value"])
         self.assertEqual((n["set_speed_kph"]["value"], n["speed_limit_kph"]["value"]), (105.0, 100.0))
+        # the magnets and the inverters run under the stators; the port's door is closed, so no pin temperatures
+        for k in ("rear", "front"):
+            self.assertLess(n[f"{k}_magnet_c"]["value"], n[f"{k}_motor_c"]["value"], k)
+            self.assertLess(n[f"{k}_inverter_c"]["value"], n[f"{k}_motor_c"]["value"], k)
+        self.assertEqual([n[f"charge_pin{i}_c"] for i in (1, 2, 3)], [None, None, None])
+        # the tyres' temperatures in wheel order (mapped), the rear ones warmer
+        wheels = [w["value"] for w in n["tyres_c"]]
+        self.assertEqual(wheels, sorted(wheels))
+        self.assertGreater(wheels[0], n["outside_c"]["value"])
         self.assertEqual(len(n["tyres_kpa"]), 4)
         self.assertEqual(n["tyre_recommended_kpa"]["value"], 290)
         d = self.c.get(f"/api/v1/cars/c1/drives/{n['drive']['drive_id']}")
@@ -90,6 +107,12 @@ class Now(ServerCase):
         self.assertIn("charging", n["awake_reasons"])
         c = self.c.get(f"/api/v1/cars/c2/charges/{ch['charge_id']}")
         self.assertTrue(c["flags"]["in_progress"])
+        # the charge port's pins are sent while it charges; c2's sensors are not mapped, so its tyre temperatures
+        # are in the car's slot order (the rear right, the front left, the rear left, the front right)
+        self.assertEqual([n[f"charge_pin{i}_c"]["value"] for i in (1, 2, 3)], [24.2, 23.4, 25.1])
+        self.assertFalse(n["tyres_slots_mapped"])
+        t = [w["value"] for w in n["tyres_c"]]
+        self.assertTrue(t[1] <= t[3] <= t[2] <= t[0], t)
 
     def test_c2_placard_wheel_size(self):
         # the door placard's for a size taken from the factory tyre: a guess, until an admin types the size
@@ -114,7 +137,12 @@ class Now(ServerCase):
         self.assertTrue(n["stale"])
         self.assertLess(n["at_ms"], NOW - 2 * 86_400_000)  # values keep their own time
         self.assertIsNone(n["tyres_kpa"])  # the old Model S has no mapped tyre sensors
+        self.assertIsNone(n["tyres_c"])
         self.assertIsNone(n["setpoint_left_c"])
+        # a legacy car sends its motor temperature and nothing of the Model 3/Y's drive units' debug pages
+        for k in ("front_motor_c", "rear_magnet_c", "front_magnet_c", "rear_inverter_c", "front_inverter_c", "charge_pin1_c"):
+            self.assertIsNone(n[k], k)
+        self.assertIsNone(n["bricks"])
 
     def test_awake_reasons(self):
         d = self.c.get(f"/api/v1/cars/c1/awake-reasons?from_ms={NOW - 60 * 86_400_000}&limit=500")
@@ -429,11 +457,42 @@ class CanExtras(unittest.TestCase):
 
     def test_a_reading_more_than_five_minutes_older_than_the_newest_can_data_is_null(self):
         o = {"battery_inlet_c": {"value": 22.0, "at_ms": 1_000_000}, "rear_motor_c": {"value": 40.0, "at_ms": 1_300_000},
-             "battery_c": {"value": 12.0, "at_ms": 900_000}, "lv_dcdc_a": None}
+             "battery_c": {"value": 12.0, "at_ms": 900_000}, "lv_dcdc_a": None,
+             "rear_magnet_c": {"value": 33.0, "at_ms": 1_000_000}, "charge_pin2_c": {"value": 20.0, "at_ms": 1_300_000},
+             "setpoint_left_c": {"value": 21.0, "at_ms": 999_000}}
         live.drop_stale_can(o, 1_300_001)
         self.assertIsNone(o["battery_inlet_c"])
         self.assertEqual(o["rear_motor_c"]["value"], 40.0)
         self.assertEqual(o["battery_c"]["value"], 12.0, "not a CAN-only reading")
+        # the Vehicle view's readings follow the same rule
+        self.assertIsNone(o["rear_magnet_c"])
+        self.assertIsNone(o["setpoint_left_c"])
+        self.assertEqual(o["charge_pin2_c"]["value"], 20.0)
+
+    def test_the_vehicle_views_readings_follow_the_car(self):
+        # driving: the magnet and the inverter a little under the stator; no pins with the port's door closed
+        d = live._can_extras(True, True, {"outside_c": 10.0, "power_kw": 40.0}, 9_000_000, None)
+        self.assertEqual((d["rear_motor_c"]["value"], d["rear_magnet_c"]["value"], d["rear_inverter_c"]["value"]), (56, 48, 21))
+        self.assertEqual((d["front_motor_c"]["value"], d["front_magnet_c"]["value"], d["front_inverter_c"]["value"]), (44, 37, 30))
+        self.assertIsNone(d["charge_pin1_c"])
+        # the port's door open: the pins, warmer while it charges
+        p = live._can_extras(True, False, {}, 9_000_000, None, port_open=True, charging=True)
+        self.assertEqual([p[f"charge_pin{i}_c"]["value"] for i in (1, 2, 3)], [24.2, 23.4, 25.1])
+        p = live._can_extras(True, False, {}, 9_000_000, None, port_open=True)
+        self.assertEqual([p[f"charge_pin{i}_c"]["value"] for i in (1, 2, 3)], [19.6, 19.1, 20.0])
+        # a legacy car sends none of them; a car with no CAN none at all
+        old = live._can_extras(True, True, {"power_kw": 10.0}, 9_000_000, None, legacy=True, port_open=True)
+        self.assertEqual([old[k] for k in ("front_motor_c", "rear_magnet_c", "front_inverter_c", "charge_pin1_c")], [None] * 4)
+        self.assertIsNotNone(old["rear_motor_c"])
+        self.assertIsNone(live._can_extras(False, True, {}, 9_000_000, None)["rear_magnet_c"])
+
+    def test_the_tyre_temperatures_follow_the_pressures_order(self):
+        mapped = live.tyre_temps_now(True, True, False, 10.0, 5_000)
+        self.assertEqual([w["value"] for w in mapped], [12.0, 15.0, 18.0, 20.0], "front left, front right, rear left, rear right")
+        self.assertTrue(all(w["at_ms"] == 5_000 for w in mapped))
+        slots = live.tyre_temps_now(True, False, False, 10.0, 5_000)
+        self.assertEqual([w["value"] for w in slots], [20.0, 12.0, 18.0, 15.0], "the car's slots: RR, FL, RL, FR")
+        self.assertIsNone(live.tyre_temps_now(False, True, False, 10.0, 5_000), "no sensors, or no CAN")
 
 
 class Bricks(ServerCase):
@@ -526,3 +585,42 @@ class BrickScenes(unittest.TestCase):
         n = self.now("never-seen")
         self.assertEqual(n["state"], "parked")
         self.assertIsNone(n["bricks"])
+
+
+class VehicleScenes(unittest.TestCase):
+    """--now-scene: what each scene does to c1's readings of the Vehicle view."""
+
+    def now(self, scene):
+        from .helpers import Running
+        srv = Running(now_scene=scene)
+        try:
+            return srv.client().get("/api/v1/cars/c1/now")
+        finally:
+            srv.close()
+
+    def test_parked_sentry_has_fixed_readings(self):
+        n = self.now("parked-sentry")
+        v = lambda k: n[k]["value"]
+        self.assertEqual((v("rear_motor_c"), v("rear_magnet_c"), v("rear_inverter_c")), (22.0, 21.0, 20.0))
+        self.assertEqual((v("front_motor_c"), v("front_magnet_c"), v("front_inverter_c")), (20.0, 19.0, 18.0))
+        self.assertEqual([w["value"] for w in n["tyres_c"]], [12.0, 12.0, 13.0, 13.0])
+        self.assertEqual((v("setpoint_left_c"), v("setpoint_right_c")), (21.0, 21.0))
+        self.assertEqual([n[f"charge_pin{i}_c"] for i in (1, 2, 3)], [None] * 3, "the port's door is closed")
+
+    def test_asleep_keeps_what_the_other_inputs_read_two_hours_old_and_drops_the_can_only_readings(self):
+        n = self.now("asleep")
+        gone = n["at_ms"] - 2 * 3_600_000
+        for k in ("battery_c", "cabin_c", "outside_c"):
+            self.assertEqual(n[k]["at_ms"], gone, k)
+        self.assertTrue(all(w["at_ms"] == gone for w in n["tyres_kpa"] + n["tyres_c"]))
+        # the CAN-only readings were last sent two hours before the newest CAN data: null, as on the server
+        for k in ("rear_motor_c", "rear_magnet_c", "front_inverter_c", "setpoint_left_c"):
+            self.assertIsNone(n[k], k)
+
+    def test_never_seen_has_no_inverters_tyre_temperatures_or_set_points(self):
+        n = self.now("never-seen")
+        for k in ("rear_inverter_c", "front_inverter_c", "setpoint_left_c", "setpoint_right_c", "charge_pin1_c"):
+            self.assertIsNone(n[k], k)
+        self.assertEqual(n["tyres_c"], [None] * 4)
+        self.assertEqual(n["rear_magnet_c"]["value"], 21.0, "the magnets and the stators it did send")
+        self.assertEqual(len(n["tyres_kpa"]), 4)

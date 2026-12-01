@@ -373,7 +373,9 @@ def _now_object(app, car_id, t):
         # the values Sentry Six Manager's Stream Deck plugin shows too (CAN only): the powertrain's coolant inlet, the
         # drive units' power and stator temperatures, the 12 V system, the set speed and the limit (parked: the last
         # drive's with its own time for 5 minutes, then null, as the server gives them)
-        **_can_extras(seg.source == "can", driving, vals, ts, since),
+        **_can_extras(seg.source == "can", driving, vals, ts, since, legacy=legacy,
+                      port_open=bool((flags["charge_port_open"] or {}).get("value")),
+                      charging=state == "charging"),
         # the voltage of every brick of the pack, with the coolest and warmest sensor (CAN only: not the legacy S/X)
         "bricks": None if legacy or seg.source != "can" or soc is None
         else drop_stale_bricks(bricks_now(car, soc, vals.get("battery_c"), ts), ts),
@@ -388,6 +390,8 @@ def _now_object(app, car_id, t):
             "address": addr,
         },
         "tyres_kpa": [W(vals.get(k), ts - 20_000) for k in ty_keys] if has_ty else None,
+        # the tyres' temperatures (0x219, CAN only), in the order of `tyres_kpa`: the wheels' while the slots are mapped
+        "tyres_c": tyre_temps_now(has_ty and seg.source == "can", car.id not in PLACARD_CARS, driving, vals.get("outside_c"), ts - 20_000),
         **tyres_now(car, meta, legacy, has_ty, [vals.get(k) for k in ty_keys], ts - 20_000, h.first_ms),
         "flags": flags,
         "charge": charge,
@@ -401,7 +405,9 @@ def _now_object(app, car_id, t):
 # the server's CAN-only readings (`model::CAN_READINGS`): null once more than this older than the car's newest CAN data
 # (the car stopped sending them; an SNA the car sends clears one at once), as Sentry Six Manager shows them
 CAN_READINGS = ("battery_inlet_c", "powertrain_inlet_c", "rear_motor_kw", "front_motor_kw", "rear_motor_c",
-                "front_motor_c", "lv_dcdc_a", "lv_dcdc_v", "lv_battery_a", "set_speed_kph", "speed_limit_kph")
+                "front_motor_c", "rear_magnet_c", "front_magnet_c", "rear_inverter_c", "front_inverter_c",
+                "charge_pin1_c", "charge_pin2_c", "charge_pin3_c", "setpoint_left_c", "setpoint_right_c",
+                "lv_dcdc_a", "lv_dcdc_v", "lv_battery_a", "set_speed_kph", "speed_limit_kph")
 CAN_READING_STALE_MS = 5 * 60_000
 
 
@@ -415,23 +421,37 @@ def drop_stale_can(obj, newest):
     return obj
 
 
-def _can_extras(can, driving, vals, ts, since):
+def _can_extras(can, driving, vals, ts, since, legacy=False, port_open=False, charging=False):
     """The Now's CAN-only values of the drive units, the 12 V system and the speeds (made-up, plausible figures).
     Parked, the set speed and the limit are the last drive's, from when it ended (`since`), while that is within 5
-    minutes of the newest CAN data (`ts`); after that the server gives them as null (the chassis bus sleeps)."""
-    keys = ("powertrain_inlet_c", "rear_motor_kw", "front_motor_kw", "rear_motor_c", "front_motor_c", "lv_dcdc_a",
-            "lv_dcdc_v", "lv_battery_a", "set_speed_kph", "speed_limit_kph")
+    minutes of the newest CAN data (`ts`); after that the server gives them as null (the chassis bus sleeps). A legacy
+    Model S/X sends only its one motor's temperature (the rear); the charge port's pins are sent only while the port door is open, the
+    climate set points (`setpoint_*`, from the made-up history: 15 °C is LO, 28 °C HI) when the car sends them."""
+    keys = ("powertrain_inlet_c", "rear_motor_kw", "front_motor_kw", "rear_motor_c", "front_motor_c", "rear_magnet_c",
+            "front_magnet_c", "rear_inverter_c", "front_inverter_c", "charge_pin1_c", "charge_pin2_c", "charge_pin3_c",
+            "lv_dcdc_a", "lv_dcdc_v", "lv_battery_a", "set_speed_kph", "speed_limit_kph")
     if not can:
         return dict.fromkeys(keys)
     out = vals.get("outside_c")
     power = vals.get("power_kw") or 0.0
     warm = (out if out is not None else 15.0) + 4.0
+    rear, front = round(warm + (42.0 if driving else 6.0)), round(warm + (30.0 if driving else 4.0))
+    # the magnet and the inverter run a little under the stator while driving, close to it while parked
+    modern = not legacy
+    pins = (24.2, 23.4, 25.1) if charging else (19.6, 19.1, 20.0)
     return drop_stale_can({
         "powertrain_inlet_c": W(round(warm + (18.0 if driving else 2.0), 1), ts),
         "rear_motor_kw": W(round(power * 0.7, 1) if driving else 0.0, ts),
         "front_motor_kw": W(round(power * 0.3, 1) if driving else 0.0, ts),
-        "rear_motor_c": W(round(warm + (42.0 if driving else 6.0)), ts),
-        "front_motor_c": W(round(warm + (30.0 if driving else 4.0)), ts),
+        "rear_motor_c": W(rear, ts),
+        "front_motor_c": W(front, ts) if modern else None,
+        "rear_magnet_c": W(rear - (8 if driving else 1), ts) if modern else None,
+        "front_magnet_c": W(front - (7 if driving else 1), ts) if modern else None,
+        "rear_inverter_c": W(rear - (35 if driving else 2), ts) if modern else None,
+        "front_inverter_c": W(front - (14 if driving else 2), ts) if modern else None,
+        "charge_pin1_c": W(pins[0], ts) if modern and port_open else None,
+        "charge_pin2_c": W(pins[1], ts) if modern and port_open else None,
+        "charge_pin3_c": W(pins[2], ts) if modern and port_open else None,
         "lv_dcdc_a": W(24.5 if driving else 9.5, ts),
         "lv_dcdc_v": W(14.1, ts),
         "lv_battery_a": W(0.6 if driving else 0.1, ts),
@@ -503,6 +523,13 @@ def now_scene(obj, scene):
     obj.update(set_speed_kph=None, speed_limit_kph=None, rear_motor_kw=W(0.0, ts), front_motor_kw=W(0.0, ts),
                rear_motor_c=W(22.0, ts), front_motor_c=W(20.0, ts), powertrain_inlet_c=W(19.5, ts),
                lv_dcdc_a=W(9.5, ts), lv_dcdc_v=W(14.1, ts), lv_battery_a=W(0.1, ts))
+    # the drive units' magnets and inverters (a little under the stators), the tyres' temperatures (mapped, in wheel
+    # order) and the climate's set points; the charge port's door is closed, so the car sends no pin temperatures
+    obj.update(rear_magnet_c=W(21.0, ts), front_magnet_c=W(19.0, ts), rear_inverter_c=W(20.0, ts), front_inverter_c=W(18.0, ts),
+               charge_pin1_c=None, charge_pin2_c=None, charge_pin3_c=None,
+               setpoint_left_c=W(21.0, ts), setpoint_right_c=W(21.0, ts))
+    if obj.get("tyres_kpa"):
+        obj["tyres_c"] = [W(t, ts - 20_000) for t in (12.0, 12.0, 13.0, 13.0)]
     if scene == "asleep":
         obj.update(state="asleep", since_ms=gone, awake_reasons=[],
                    buses=[{"bus": "vehicle", "awake": False, "at_ms": gone}, {"bus": "chassis", "awake": False, "at_ms": gone}])
@@ -520,13 +547,24 @@ def now_scene(obj, scene):
         # null, as on the server
         obj["battery_inlet_c"] = W(18.5, gone)
         for k in ("rear_motor_kw", "front_motor_kw", "rear_motor_c", "front_motor_c", "powertrain_inlet_c", "lv_dcdc_a",
-                  "lv_dcdc_v", "lv_battery_a"):
+                  "lv_dcdc_v", "lv_battery_a", "rear_magnet_c", "front_magnet_c", "rear_inverter_c", "front_inverter_c",
+                  "setpoint_left_c", "setpoint_right_c"):
             obj[k]["at_ms"] = gone
         drop_stale_can(obj, ts)
+        # what the car's other inputs read stays as it was when it fell asleep: the battery's and the cabin's
+        # temperatures and the tyres' (the Vehicle view says each one's age and dims its part)
+        for k in ("battery_c", "cabin_c", "outside_c"):
+            obj[k] = W(obj[k]["value"] if obj.get(k) else {"battery_c": 31.0, "cabin_c": 22.0, "outside_c": 18.0}[k], gone)
+        for k in ("tyres_kpa", "tyres_c"):
+            if obj.get(k):
+                obj[k] = [W(w["value"], gone) if w else None for w in obj[k]]
     if scene == "never-seen":
         f.update(display_on=None, accessory_power=None, parking_brake=None)
         obj["battery_inlet_c"] = None
         obj["bricks"] = None
+        # no inverter temperature, tyre temperature, charge port pin or set point in its logs either
+        obj.update(rear_inverter_c=None, front_inverter_c=None, setpoint_left_c=None, setpoint_right_c=None)
+        obj["tyres_c"] = [None] * 4 if obj.get("tyres_kpa") else None
     c = obj["charge"]
     for k in list(c):
         if isinstance(c[k], dict) and set(c[k]) == {"value", "at_ms"}:
@@ -538,6 +576,19 @@ def now_scene(obj, scene):
 # its 18 in wheels is used, a size taken from its factory tyre until an admin types one); the other cars send theirs
 # on CAN
 PLACARD_CARS = {"c2": 18}
+
+
+def tyre_temps_now(can, mapped, driving, outside, at):
+    """The Now's `tyres_c` (0x219's temperatures, CAN only): made-up and plausible, the rear tyres a little warmer than
+    the front ones. In the order of `tyres_kpa`: the wheels' while the slots are `mapped` (front left, front right, rear
+    left, rear right), else the car's own slot order, which here is the rear right, the front left, the rear left, the
+    front right. None for a car with no tyre sensors or no CAN."""
+    if not can:
+        return None
+    base = (outside if outside is not None else 15.0) + (23.0 if driving else 2.0)
+    wheels = [round(base + d) for d in (0.0, 3.0, 6.0, 8.0)]
+    temps = wheels if mapped else [wheels[3], wheels[0], wheels[2], wheels[1]]
+    return [W(float(t), at) for t in temps]
 
 
 def tyres_now(car, meta, legacy, has_ty, kpa, tyres_at, rec_at):
