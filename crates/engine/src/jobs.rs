@@ -531,6 +531,9 @@ impl Engine {
     /// What holds the car's lock while a full rebuild's switch waits for it, in words: a rebuild job of the car (or
     /// of every car) under way, else the car's live work.
     pub(crate) fn car_lock_holder(&self, car: CarId) -> String {
+        if let Some((what, at)) = self.car_holder(car) {
+            return format!("{what}, holding it for {}", crate::long_for(now_ms().saturating_sub(at)));
+        }
         let jobs = lock(&self.inner.jobs);
         let job = jobs.values().find(|j| {
             (j.car.is_none() || j.car == Some(car))
@@ -542,8 +545,11 @@ impl Engine {
                 let v = j.view();
                 format!("rebuild job {} ({}, {} of {} logs)", v.id, v.kind, v.done, v.total)
             }
+            // (none said it holds it: the work under way on the car, the likeliest)
             None => match self.work_of(car).first() {
-                Some(w) => format!("{}, running for {}", w.what, crate::long_for(now_ms().saturating_sub(w.since_ms))),
+                Some(w) => {
+                    format!("probably {}, running for {}", w.what, crate::long_for(now_ms().saturating_sub(w.since_ms)))
+                }
                 None => "its live work (new logs or an input's data)".into(),
             },
         }

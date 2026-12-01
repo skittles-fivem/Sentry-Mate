@@ -1319,18 +1319,75 @@ impl Engine {
     /// Rebuilds the windows noted dirty for `car` (logs worked on whose windows wait, or a crash between a log's
     /// writing and its rebuild), joined where they meet ([`join_spans`]), and clears the note.
     pub(crate) fn rebuild_dirty(&self, car: CarId) -> Result<()> {
+        self.rebuild_noted(car, Noted::Logs)
+    }
+
+    /// Rebuilds the windows noted for `car` ([`Noted`]) a piece at a time, the car's lock taken for each piece and let go
+    /// between them (what waits for the car goes first: [`Engine::let_live_in`]), each piece crossed off the note as
+    /// it is done. A span of a day or less is one piece, as it always was; a longer one (an input's data that came
+    /// during a full rebuild is noted from then to the end of time) is rebuilt a UTC day at a time up to the car's
+    /// newest data, as a rebuild of the car's inputs goes ([`Engine::redo_inputs`]). Stops, the rest noted, once a
+    /// full rebuild of the car is about to switch it ([`Engine::full_wants_car`]): its switch replaces all this.
+    pub(crate) fn rebuild_noted(&self, car: CarId, which: Noted) -> Result<()> {
         let db = &self.inner.db;
-        let l = self.car_lock(car);
-        let _held = lock(&l);
-        let dirty = records::dirty(db, car)?;
-        if dirty.is_empty() {
-            return Ok(());
+        let (get, put): (SpansGet, SpansPut) = match which {
+            Noted::Logs => (records::dirty, records::put_dirty),
+            Noted::Api => (records::api_dirty, records::put_api_dirty),
+        };
+        let what = match which {
+            Noted::Logs => "the windows its logs left to rebuild",
+            Noted::Api => "the stored API data built into the timeline",
+        };
+        loop {
+            if self.full_wants_car(car) {
+                return Ok(());
+            }
+            self.let_live_in(car);
+            let l = self.car_lock(car);
+            let _held = lock(&l);
+            let _by = self.held_by(car, what);
+            let spans = join_spans(get(db, car)?);
+            let Some(&(a, b)) = spans.first() else { return Ok(()) };
+            if db.car(car)?.is_none() {
+                return put(db, car, &[]);
+            }
+            let mut meta = records::meta(db, car)?;
+            let done_to = if b.saturating_sub(a) <= DAY_MS {
+                self.rebuild_span(car, &mut meta, a, b)?;
+                b
+            } else {
+                // (to the car's newest data of any input and a day on: nothing is there after it)
+                let newest = model::Input::apis().map(|i| meta.api_times(i).0).fold(meta.newest_ms, Option::max);
+                let cap = newest.map_or(a, |n| n.saturating_add(DAY_MS)).max(a);
+                if a >= cap {
+                    b
+                } else {
+                    let end = ((a / DAY_MS + 1) * DAY_MS).min(b);
+                    let (_, to) = self.rebuild_span(car, &mut meta, a, end)?;
+                    let next = to.max(end);
+                    if next >= cap { b } else { next }
+                }
+            };
+            // (the note as it is now, what came meanwhile kept, with the piece done crossed off)
+            let mut left = Vec::new();
+            for (x, y) in get(db, car)? {
+                // (an empty span is no window: dropped)
+                if y <= x {
+                    continue;
+                }
+                if y <= a || x >= done_to {
+                    left.push((x, y));
+                    continue;
+                }
+                if x < a {
+                    left.push((x, a));
+                }
+                if y > done_to {
+                    left.push((done_to, y));
+                }
+            }
+            put(db, car, &join_spans(left))?;
         }
-        let mut meta = records::meta(db, car)?;
-        for (a, b) in join_spans(dirty) {
-            self.rebuild_span(car, &mut meta, a, b)?;
-        }
-        records::put_dirty(db, car, &[])
     }
 
     /// One car's comparison; `job` counts progress and can stop it.
@@ -1341,8 +1398,15 @@ impl Engine {
         let Some(c) = db.car(car)? else { return Ok(()) };
         // a car a full rebuild is switching: left to it (the switch asks for this look once it is done, on the new
         // history; done now on the old one it would only keep the switch waiting for the car)
-        if job.is_none() && self.full_switching(car) {
-            tracing::info!("car {car}: its look at the stored logs waits for its full rebuild's switch");
+        // (asked again between its steps: a look begun before the full rebuild came to the car stops at the next)
+        let left_to_full = || {
+            let yes = job.is_none() && self.full_wants_car(car);
+            if yes {
+                tracing::info!("car {car}: its look at the stored logs is left to its full rebuild's switch");
+            }
+            yes
+        };
+        if left_to_full() {
             return Ok(());
         }
         // a rebuild cut off by a restart: its clearing again (it is the same every time), then its logs below
@@ -1356,9 +1420,13 @@ impl Engine {
             records::put_rebuild_mark(db, car, Some(&m))?;
         }
         // windows a crash left between their writing and their rebuild
+        if left_to_full() {
+            return Ok(());
+        }
         {
             let l = self.car_lock(car);
             let _held = lock(&l);
+            let _by = self.held_by(car, "the regrouping of its software updates");
             // updates stored before an install's fingerprint changes were one update are found again
             self.fw_regroup(car)?;
         }
@@ -1598,11 +1666,18 @@ impl Engine {
                 // (a look at the car in place lets in what waits for the car between its logs: a full rebuild's
                 // copy or switch, live work; the lock is not fair and it takes it again at once)
                 if job.is_none() {
+                    // (the logs decoded so far keep their windows noted: the switch replaces them all)
+                    if left_to_full() {
+                        written(false)?;
+                        return Ok(true);
+                    }
                     self.let_live_in(car);
                 }
                 let l = self.car_lock(car);
                 let held = lock(&l);
+                let by = self.held_by(car, "the look at its stored logs (a log decoded again)");
                 let r = self.log_read(car, &key, &name, false, each, read);
+                drop(by);
                 drop(held);
                 if let Err(e) = r {
                     if let Some(j) = job {
@@ -1641,11 +1716,10 @@ impl Engine {
         }
         self.rebuild_dirty(car)?;
         // Tesla API data stored and not built yet (a restart, or a rebuild of the car)
-        {
-            let l = self.car_lock(car);
-            let _held = lock(&l);
-            self.api_build_locked(car)?;
+        if left_to_full() {
+            return Ok(());
         }
+        self.rebuild_noted(car, Noted::Api)?;
         if job.is_none_or(|j| !j.cancelled()) {
             records::put_rebuild_mark(db, car, None)?;
         }
@@ -1789,6 +1863,18 @@ pub(crate) fn join_spans(mut spans: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
         }
     }
     out
+}
+
+type SpansGet = fn(&db::Db, CarId) -> Result<Vec<(u64, u64)>>;
+type SpansPut = fn(&db::Db, CarId, &[(u64, u64)]) -> Result<()>;
+
+/// Which windows noted to rebuild ([`Engine::rebuild_noted`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Noted {
+    /// Those its logs left (worked on with their windows waiting, or a crash between a log's writing and its rebuild).
+    Logs,
+    /// Those an input's data left (its data stored, not yet built into the timeline).
+    Api,
 }
 
 /// The values of a charge, cleared from the Now once the car is not charging (the charger's volts and amps stay:
