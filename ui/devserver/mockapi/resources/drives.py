@@ -18,7 +18,7 @@ from ..errors import bad_input, invalid, not_found
 from ..pdf import text_pdf
 from ..placing import drive_pids
 from .. import gapfill
-from ..rows import charge_row, drive_row, in_progress, place_obj
+from ..rows import charge_row, drive_row, in_progress, place_obj, provisional_drive, provisional_split
 from ..util import DAY, HOUR, iso_utc, local_dt, median, r
 
 SORTS = {"start": lambda d: d["start_ms"], "distance": lambda d: d["distance_km"], "duration": lambda d: d["duration_ms"],
@@ -135,11 +135,13 @@ def list_drives(req):
     sort = req.enum("sort", tuple(SORTS), "start")
     d = req.enum("dir", ("asc", "desc"), "desc")
     from ..conventions import nk
-    rows = _filtered(req, h) if h else []
+    history, rows = provisional_split(req.app, _filtered(req, h) if h else [], sort)
     rev = d == "desc"
     items, nxt = page(req, rows, key=lambda x: (nk(SORTS[sort](x), rev), x["start_ms"], x["id"]), reverse=rev)
+    if req.app.cfg.provisional:
+        items = [provisional_drive(x) if x["flags"]["in_progress"] else x for x in items]
     eff = req.enum("efficiency", ("plain", "hill_corrected"), "plain")
-    return {"car": req.car, "time_zone": req.tz(), "items": items, "next": nxt, "summary": summary(rows, eff)}
+    return {"car": req.car, "time_zone": req.tz(), "items": items, "next": nxt, "summary": summary(history, eff)}
 
 
 def _drive(req):

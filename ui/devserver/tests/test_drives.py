@@ -22,7 +22,7 @@ class Drives(ServerCase):
         for x in d["items"]:
             self.assertTrue(DRIVE <= set(x), DRIVE - set(x))
             self.assertEqual(set(x["start"]), POINT)
-            self.assertEqual(set(x["flags"]), {"in_progress", "gap_ms", "lost_frames", "reduced_range"})
+            self.assertEqual(set(x["flags"]), {"in_progress", "provisional", "gap_ms", "lost_frames", "reduced_range"})
             if x["end_ms"]:
                 self.assertAlmostEqual(x["end_odometer_km"] - x["start_odometer_km"], x["distance_km"], delta=0.01)
         s = d["summary"]

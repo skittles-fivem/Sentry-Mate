@@ -11,7 +11,7 @@ from ..dataset.segments import CURVE_FIELDS
 from ..errors import bad_input, invalid, not_found
 from .. import placing
 from ..placing import piece_pid
-from ..rows import charge_row, in_progress, place_obj
+from ..rows import charge_row, in_progress, place_obj, provisional_charge, provisional_split
 from ..util import DAY, MIN, local_dt, median, r
 from . import invoices, wall_connector
 
@@ -120,10 +120,12 @@ def totals(rows):
 def _list(req, car_ids, one_car):
     sort = req.enum("sort", tuple(SORTS), "start")
     d = req.enum("dir", ("asc", "desc"), "desc")
-    rows = _filtered(req, car_ids)
+    history, rows = provisional_split(req.app, _filtered(req, car_ids), sort)
     rev = d == "desc"
     items, nxt = page(req, rows, key=lambda x: (nk(SORTS[sort](x), rev), x["start_ms"], x["id"]), reverse=rev)
-    out = {"items": items, "next": nxt, "totals": totals(rows)}
+    if req.app.cfg.provisional:
+        items = [provisional_charge(x) if x["flags"]["in_progress"] else x for x in items]
+    out = {"items": items, "next": nxt, "totals": totals(history)}
     if one_car:
         out.update({"car": req.car, "time_zone": req.tz()})
     else:

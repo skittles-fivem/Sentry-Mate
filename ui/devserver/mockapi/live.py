@@ -348,7 +348,7 @@ def _now_object(app, car_id, t):
     if driving:
         f = seg.figures(tv)
         drive = {"drive_id": seg.id, "start_ms": seg.start, "distance_km": r(f["dist_km"], 3),
-                 "energy_kwh": r(f["energy"], 3), "provisional": False}
+                 "energy_kwh": r(f["energy"], 3), "provisional": bool(app.cfg.provisional)}
     obj = {
         "car": car_id, "time_zone": meta["time_zone"],
         "state": state, "since_ms": since, "at_ms": ts, "received_ms": received, "delay_s": dl if not silent else None,

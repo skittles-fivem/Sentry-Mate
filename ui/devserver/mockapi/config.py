@@ -61,6 +61,7 @@ class Config:
     drives: int = 0
     health_test: str = "none"
     now_scene: str = "data"
+    provisional: bool = False
 
 
 def parse_args(argv=None) -> Config:
@@ -135,6 +136,10 @@ def parse_args(argv=None) -> Config:
                          "vehicle bus awake, every flag current (parked-sentry); asleep for 2 h, the flags the last ones "
                          "sent (asleep); or parked-sentry with the display, accessory power and parking brake never "
                          "sent (never-seen)")
+    ap.add_argument("--provisional", action="store_true",
+                    help="the history is behind: a drive or charge under way is served as the server serves one it has "
+                         "no row of yet (flags.provisional, only its start, time and odometer distance; the Now's "
+                         "drive.provisional)")
     a = ap.parse_args(argv)
     if a.cars < 0 or a.cars > 5_000_000:
         ap.error("--cars must be between 0 and 5000000")
@@ -164,7 +169,7 @@ def parse_args(argv=None) -> Config:
                   own_certificate=a.own_certificate, map_tiles=a.map_tiles,
                   release_check=a.release_check, teslamate_trouble=a.teslamate_trouble,
                   full_rebuild=a.full_rebuild, drives=a.drives, health_test=a.health_test,
-                  now_scene=a.now_scene)
+                  now_scene=a.now_scene, provisional=a.provisional)
 
 
 class Clock:

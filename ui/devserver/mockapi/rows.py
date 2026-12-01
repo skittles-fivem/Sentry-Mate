@@ -107,13 +107,62 @@ def drive_row(app, h, d, now):
         "climb_m": r(f["climb"], 0), "descent_m": r(f["descent"], 0),
         "hvac_kwh": None if tm else r(f["hvac"], 3),
         **S.of_seg(d),
-        "flags": {"in_progress": live, "gap_ms": int(f["gap_ms"]), "lost_frames": lost,
+        "flags": {"in_progress": live, "provisional": False, "gap_ms": int(f["gap_ms"]), "lost_frames": lost,
                   "reduced_range": bool(d.reduced_range)},
         "purpose": purpose_of(app, car.id, d, meta["time_zone"]),
         "_whkm_hill": (energy - d.climb_kwh * f["frac"]) / dist * 1000 if dist > 0.05 else None,
     }
     # what its import has where the live drive has nothing (docs/ui-api.md, "Values filled from an import")
     return gapfill.fill_row(app, h, d, row, lambda t: drive_row(app, h, t, now))
+
+
+# ------------------------------------------------------------------ provisional rows (--provisional)
+
+# The fields a provisional row keeps, as the server's (crates/engine/src/query/drives.rs and charges.rs
+# provisional_view): its id, car, start, the time and a drive's odometer distance so far, where its values came from.
+_KEEP = {"id", "car", "time_zone", "start_ms", "duration_ms", "charging_ms", "start_odometer_km", "distance_km",
+         "energy_basis", "source", "sources", "source_label"}
+
+
+def _blank(v):
+    """The same shape with nothing known: every value null, every list empty."""
+    if isinstance(v, dict):
+        return {k: _blank(x) for k, x in v.items()}
+    return [] if isinstance(v, list) else None
+
+
+def _provisional(row):
+    out = {k: (x if k in _KEEP else _blank(x)) for k, x in row.items() if not k.startswith("_")}
+    out["end_ms"] = None
+    out["kind_inferred"] = False if "kind_inferred" in row else None
+    out["flags"] = {**_blank(row["flags"]), "in_progress": True, "provisional": True}
+    for k in ("gap_ms", "lost_frames"):
+        if k in out["flags"]:
+            out["flags"][k] = 0
+    if "reduced_range" in out["flags"]:
+        out["flags"]["reduced_range"] = False
+    if "value_sources" in row:
+        out["value_sources"] = {}
+    return out
+
+
+def provisional_drive(row):
+    """A drive under way as the server lists it before the history has its row (flags.provisional)."""
+    out = _provisional(row)
+    out.pop("kind_inferred", None)
+    out["end"]["label"] = "Driving now"
+    out["purpose"] = None
+    return out
+
+
+def provisional_charge(row):
+    """A charge under way as the server lists it before the history has its row (flags.provisional)."""
+    out = _provisional(row)
+    out["has_gaps"] = False
+    for k in ("place", "position", "fast_charger", "cost", "price_per_kwh", "kind", "plugged_ms"):
+        out[k] = None
+    out["address"] = {k: None for k in ("short", "locality", "region", "country_code")}
+    return out
 
 
 # ------------------------------------------------------------------ charges and costs
@@ -384,7 +433,7 @@ def charge_row(app, h, c, now, with_breakdown=False):
         "power_max_kw": r(f["pmax"], 1), "power_avg_kw": r(f["pavg"], 1), "power_avg_note": None,
         "outside_avg_c": r(c.outside, 1), "battery_avg_c": None if tm else r(f["batt_avg"], 1),
         **S.of_seg(c), "has_gaps": bool(c.gaps) or c.cut_ms is not None,
-        "flags": {"in_progress": live, "gap_ms": int(f["gap_ms"])},
+        "flags": {"in_progress": live, "gap_ms": int(f["gap_ms"]), "provisional": False},
     }
     gapfill.fill_row(app, h, c, row, lambda t: charge_row(app, h, t, now))
     if with_breakdown:
@@ -485,4 +534,15 @@ def local_hour_of(ms, tz):
     return local_hour(ms, tz)
 
 
-__all__ = ["drive_row", "charge_row", "timeline_row", "charge_cost", "place_obj", "in_progress", "DAY"]
+__all__ = ["drive_row", "charge_row", "provisional_drive", "provisional_charge", "provisional_split", "timeline_row",
+           "charge_cost", "place_obj", "in_progress", "DAY"]
+
+
+def provisional_split(app, rows, sort):
+    """--provisional: a list's rows of a drive or charge under way are the ones the history has no row of yet. The
+    history's rows (for the summary and totals, which count them alone) and the rows to page (the provisional ones
+    only in a list sorted by start, as the server's), as (history, listed)."""
+    if not app.cfg.provisional:
+        return rows, rows
+    history = [x for x in rows if not x["flags"]["in_progress"]]
+    return history, (rows if sort == "start" else history)
