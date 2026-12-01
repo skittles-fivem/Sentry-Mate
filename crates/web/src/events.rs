@@ -83,6 +83,11 @@ pub enum Event {
     /// The newest item of each connection's ring ([`model::feed`]): sent as `feed` `{ seqs }` only to admins who see
     /// every car (the rings are about any car; an admin of some cars has no connection feeds).
     Feed { newest: Arc<Vec<model::feed::Newest>> },
+    /// A look at the full rebuild ([`crate::live`]), at each look while one is kept, whatever changed: each stream of
+    /// an admin of some cars reads their own status again and sends it when it changed. Their frames follow changes of
+    /// their own view alone, at the looks' own pace, never the `job` event of every car's run (which goes out when any
+    /// car's progress moves: their own change sent at once only while a car they may not see is busy).
+    FullRebuildLook,
     /// The two-step rules changed: every stream checks its session again (one that is now limited to setting up
     /// two-step sign-in, or not let in from where it is, ends).
     PolicyChanged,
@@ -284,12 +289,12 @@ impl St {
             {
                 vec![frame("notice", self.next_id(), notice)]
             }
-            // a job's status may name any car: an admin of some cars hears only the full rebuild's, with their own cars
-            // alone (an import's rows, an export, the scans and the compaction are of every car)
-            Event::Live { name: "job", data, .. } if self.admin && !matches!(self.access, CarAccess::All) => {
-                if data["kind"] != "full_rebuild" {
-                    return Ok(Vec::new());
-                }
+            // a job's status may name any car: an admin of some cars hears none of the jobs' events (an import's rows,
+            // an export, the scans and the compaction are of every car; the full rebuild's is every car's run, and
+            // when it goes out tells when another car's progress moved)
+            Event::Live { name: "job", .. } if self.admin && !matches!(self.access, CarAccess::All) => Vec::new(),
+            // the full rebuild as a run of their own cars alone, read again at each look and sent when it changed
+            Event::FullRebuildLook if self.admin && !matches!(self.access, CarAccess::All) => {
                 let Some(shown) = job_shown(&self.app, &self.access).await else { return Ok(Vec::new()) };
                 if !self.shown.changed("job", &shown) {
                     return Ok(Vec::new());

@@ -979,6 +979,25 @@ impl FullRecord {
         self.cars.iter().zip(&self.parts).skip(self.index).any(|(c, p)| *c == car && p.end.is_none() && !paused(p))
     }
 
+    /// Whether this run, or the run kept to follow it, will make `car` at `now` ([`Engine::full_will_make`]).
+    /// `touched`: whether the switch under way has touched the car under way. A car asked for while it was being
+    /// cancelled, or kept for the next run waiting for a re-dating, is made by that next run: what it owes waits for
+    /// it as for a run it was taken into (its admins read it queued the same), so whether another car's run is
+    /// stopping, or another kept car's re-dating holds the next run back, never decides what is done of it.
+    pub(crate) fn will_make_at(&self, car: CarId, now: u64, touched: impl FnOnce() -> bool) -> bool {
+        if self.queued.iter().any(|p| p.car == car) {
+            return true;
+        }
+        if !self.running() {
+            return false;
+        }
+        // (a switch that touched the car is finished whatever is asked: the car is its until then)
+        if self.car() == Some(car) && self.phase == Phase::Switching && touched() {
+            return true;
+        }
+        !self.cancel && self.makes_at(car, now)
+    }
+
     /// The car under way.
     pub fn car(&self) -> Option<CarId> {
         self.cars.get(self.index).copied()
@@ -1109,6 +1128,15 @@ enum SwitchState {
     Unfinished,
     /// The shadow is gone: the switch is done, only what follows it is left.
     Switched,
+}
+
+/// Whether an ask taken into the run under way (`r`, as the ask left it, at `now`) starts its worker: not while the
+/// run waits, nor while the switch of the car under way waits to be tried again, nor while the run backs off from a
+/// record it could not write (until `put_failed_until`: a retry's wait or a failure that was not kept). Another car's
+/// ask never ends a wait of the car under way early (its admins would see it end when a car they may not see was
+/// asked for); the watch's tick after the wait, or Start now, goes on.
+fn ask_goes(r: &FullRecord, now: u64, put_failed_until: u64) -> bool {
+    !r.held(now) && !r.retry_waits(now) && now >= put_failed_until
 }
 
 /// What a worker's run of [`Engine::full_run`] came to.
@@ -1548,8 +1576,10 @@ impl Engine {
             r.take_in(asks, all, reason, by, hold, now);
             self.full_put(&r)?;
             // (a switch waiting to be tried again is not tried now for an ask of another car: a worker started would
-            // try it at once, ending the wait its admins read early; an ask for that car cleared it above)
-            let go = !r.held(now) && !r.retry_waits(now);
+            // try it at once, ending the wait its admins read early; an ask for that car cleared it above. Nor while
+            // the run backs off from a record that could not be written, a retry's wait or a failure not kept: only
+            // the watch's tick after it, or Start now, goes on)
+            let go = ask_goes(&r, now, lock(&self.inner.full).put_failed_until);
             return Ok((self.full_rebuild_status()?.unwrap_or(r), go));
         }
         let id = was.as_ref().map_or(1, |r| r.id + 1);
@@ -1825,20 +1855,12 @@ impl Engine {
     /// Whether a full rebuild under way will make `car` again: the car under way until its switch is wholly done
     /// (a retry's wait or a restart included), or one after it. Not one paused itself (what it owes is done in place
     /// meanwhile), nor one stopping. A car behind another car paused is still made by it ([`FullRecord::makes_at`]:
-    /// the other car's wait never decides what is done of this one, which would tell its admins of that wait).
+    /// the other car's wait never decides what is done of this one, which would tell its admins of that wait). A car
+    /// kept for the run that follows one stopping (or waiting for a re-dating) is made by that run
+    /// ([`FullRecord::will_make_at`]).
     pub(crate) fn full_will_make(&self, car: CarId) -> bool {
         let Ok(Some(r)) = self.full_get() else { return false };
-        if !r.running() {
-            return false;
-        }
-        // (a switch that touched the car is finished whatever is asked: the car is its until then)
-        if r.car() == Some(car) && r.phase == Phase::Switching && self.full_switch_state() != SwitchState::Untouched {
-            return true;
-        }
-        if r.cancel {
-            return false;
-        }
-        r.makes_at(car, now_ms())
+        r.will_make_at(car, now_ms(), || self.full_switch_state() != SwitchState::Untouched)
     }
 
     /// The run ended or paused with these cars not switched: each is looked at again, so what it owes that was left
@@ -3675,6 +3697,49 @@ mod tests {
         assert!(!r.makes_at(2, 40));
         r.when_at(When::Now);
         assert!(r.makes_at(1, 50) && r.makes_at(2, 50) && !r.makes_at(4, 50), "{r:#?}");
+    }
+
+    /// A car asked for while another car's run is being cancelled is kept for the next run, and read queued as one
+    /// taken in behind another car is: what it owes waits for that run the same (made by it), whether the run before
+    /// it is stopping, under way, or ended with the next held back for another kept car's re-dating.
+    #[test]
+    fn a_car_kept_for_the_next_run_is_made_by_it_as_a_car_taken_in() {
+        let base = FullRecord::begin(1, vec![(2, Vec::new())], false, Reason::Owner, None, None, "v".into(), 10);
+        let ask = || vec![(1, vec![Cause::owner(Some("a"))])];
+        let mut taken = base.clone();
+        taken.take_in(ask(), false, Reason::Owner, Some("a".into()), None, 20);
+        assert!(taken.will_make_at(1, 30, || false), "{taken:#?}");
+        let mut kept = base.clone();
+        kept.cancel = true;
+        kept.queue(ask(), false, Reason::Owner, Some("a".into()), None, 20);
+        assert!(kept.will_make_at(1, 30, || false), "kept while car 2's run stops: {kept:#?}");
+        assert!(!kept.will_make_at(2, 30, || false), "car 2's own run stopping: {kept:#?}");
+        // its switch that touched car 2 is finished first
+        let mut switching = kept.clone();
+        switching.phase_at(Phase::Switching, 25);
+        assert!(switching.will_make_at(2, 30, || true) && !switching.will_make_at(2, 30, || false));
+        // ended, the next run held back (another kept car's re-dating): still the next run's
+        kept.end_at(FullStatus::Cancelled, 40);
+        assert!(kept.will_make_at(1, 50, || false) && !kept.will_make_at(2, 50, || false), "{kept:#?}");
+        // to an admin of car 1 alone, each reads as their car's run, queued
+        for r in [&taken, &kept] {
+            let theirs = crate::full_view::seen_by(r, &|c| c == 1).expect("their run");
+            assert_eq!((theirs.running(), theirs.phase), (true, Phase::Queued), "{theirs:#?}");
+        }
+    }
+
+    /// Another car's ask taken into the run under way starts no worker while the run backs off from a record it
+    /// could not write (the retry's wait or the failure of the car under way not kept): the tick after it goes on.
+    #[test]
+    fn another_cars_ask_starts_no_worker_while_a_failed_write_backs_off() {
+        let mut r = FullRecord::begin(1, vec![(2, Vec::new())], false, Reason::Owner, None, None, "v".into(), 10);
+        r.phase_at(Phase::Switching, 20);
+        r.take_in(vec![(1, vec![Cause::owner(Some("a"))])], false, Reason::Owner, Some("a".into()), None, 30);
+        assert!(ask_goes(&r, 30, 0), "{r:#?}");
+        assert!(!ask_goes(&r, 30, 5_000), "the backoff of a failed write: {r:#?}");
+        assert!(ask_goes(&r, 5_000, 5_000), "after it");
+        r.retry_at_ms = Some(6_000);
+        assert!(!ask_goes(&r, 5_000, 0), "the switch's retry wait kept: {r:#?}");
     }
 
     /// A run paused or put off by the server before each car had its own wait: each car still to do waits it.
