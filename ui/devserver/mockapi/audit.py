@@ -189,6 +189,8 @@ def seed(ds, now):
         (26 * DAY, "admin", "car-gps-fit-removed", "car:c1", "c1", "Removed a past GPS layout fit of Comet."),
         (27 * DAY, "admin", "car-gps-layout", "car:c1", "c1", "Set how Comet's Screenmate GPS frames are read (lat 0|28@1- (1e-6,0); lon 28|28@1- (1e-6,16.777216)); its history is rebuilt."),
         (29 * DAY - HOUR, "admin", "car-overlap", "car:c3", "c3", "Atlas shows live (SMO) history from Mar 2 to Mar 9."),
+        (22 * DAY, "admin", "car-picture-changed", "car:c2", "c2", "Changed Maple's picture."),
+        (21 * DAY + HOUR, "admin", "car-picture-removed", "car:c1", "c1", "Removed Comet's picture."),
         (28 * DAY, "admin", "key-assigned", "key:c1:cbk_5b2e9f13", "c1", "Moved the CAN Bridge key cbk_5b2e9f13 to Comet."),
         (28 * DAY - MIN, "admin", "key-unassigned", "key:c2:cbk_5b2e9f13", "c2", "Moved the CAN Bridge key cbk_5b2e9f13 from Maple to Comet."),
         (28 * DAY - 2 * MIN, "admin", "key-preferred", "key:c1:cbk_8d41c0a2", "c1", "Made the CAN Bridge key cbk_8d41c0a2 Comet's preferred one."),

@@ -19,6 +19,7 @@ from ..live import attention, list_item
 from ..util import valid_zone
 from .. import gapfill
 from .. import sources as SRC
+from ..picture import info as picture_info
 
 STATES = ("driving", "charging", "parked", "asleep", "unknown")
 SORTS = ("last_activity", "name", "soc", "custom")
@@ -294,7 +295,9 @@ EXTRA_KINDS = {"model": ("text",), "model_year": ("whole", 2008, 2045), "plant":
                "usable_kwh": ("number", 5, 300), "motors": ("whole", 1, 4), "epa_range_km": ("number", 10, 2000),
                "wheel_in": ("whole", 14, 24),
                # the recommended tyre pressures, typed (kPa): not build facts, so not in `vehicle` (the Now reads them)
-               "tyre_pressure_front_kpa": ("number", 100, 600), "tyre_pressure_rear_kpa": ("number", 100, 600)}
+               "tyre_pressure_front_kpa": ("number", 100, 600), "tyre_pressure_rear_kpa": ("number", 100, 600),
+               # the body colour of the Overview's drawn car (#rrggbb, kept in lower case), over the paint the car reports
+               "paint_color": ("hex",)}
 TYRE_KEYS = ("tyre_pressure_front_kpa", "tyre_pressure_rear_kpa")
 VEHICLE_FACTS = ("maker", "built_in", "model", "model_year", "plant", "platform", "body", "restraint", "seats",
                  "battery_type", "chemistry", "pack", "pack_code", "nominal_kwh", "usable_kwh", "full_pack_now_kwh", "usable_now_kwh", "motors", "drive",
@@ -378,6 +381,14 @@ def _extra(path, kind, v, bad, rule):
         if not isinstance(v, str) or v not in kind[1]:
             bad[path] = f"One of {', '.join(kind[1])}, or null."
         return v
+    if k == "hex":
+        if not isinstance(v, str):
+            bad[path] = "Must be a colour as #rrggbb, or null."
+            return None
+        t = v.strip()
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", t):
+            rule[path] = "A colour as #rrggbb, or null."
+        return t.lower()
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         bad[path] = "Must be a number or null."
         return None
@@ -493,8 +504,9 @@ def car_detail(req, cid=None):
     meta = st.car_meta(cid)
     it = typed_over(list_item(req.app, cid, req.now), meta)
     it["config"] = {k: config_value(meta["config"].get(k, {"value": None, "source": None})) for k in CONFIG_KEYS}
-    for k in TYRE_KEYS:
+    for k in TYRE_KEYS + ("paint_color",):
         it["config"][k] = config_value(meta["config"].get(k, {"value": None, "source": None}))
+    it["picture"] = picture_info(st.car_pictures.get(cid))
     s = st.car_settings.get(cid) or {}
     it["vehicle"] = v = vehicle_info(meta, (s.get("battery_chemistry") or {}).get("setting", "auto"))
     # what `vehicle` settled on, in the config's older words: the plant is the VIN's letter unless typed

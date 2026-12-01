@@ -34,6 +34,18 @@ PDF_OR_ZIP = {"/api/v1/cars/{car}/charges/{charge}/invoices/{invoice}/pdf": "app
               "/api/v1/ui-packs/{pack}/download": "application/zip"}
 
 
+def _made_up_png():
+    """A made-up 390 by 844 PNG (its pixels are not a real image stream: nothing inflates them)."""
+    import struct
+    import zlib
+
+    def chunk(kind, data):
+        body = kind + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 390, 844, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", b"made-up pixels") + chunk(b"IEND", b""))
+
+
 def _all_strings(obj, out):
     if isinstance(obj, dict):
         for k, v in obj.items():
@@ -157,6 +169,8 @@ class Contract(ServerCase):
     FILES = {"/api/v1/cars/{car}/logs/files/{name}": "application/x-xz",
              "/api/v1/cars/{car}/logs/window": "text/plain; charset=utf-8"}
     GET_IDS = {"/api/v1/cars/{car}/overlaps": {"car": "c3"}, "/api/v1/cars/{car}/health": {"car": "c3"},
+               # the car with a picture (the seeded one; c1 has none until its write recipe below makes one)
+               "/api/v1/cars/{car}/picture": {"car": "c2"},
                "/api/v1/deck/wall-connector/{connector}/{stat}": {"stat": "power"}}
 
     def test_every_get(self):
@@ -177,6 +191,12 @@ class Contract(ServerCase):
                         b"%PDF-1.4" if "pdf" in PDF_OR_ZIP[pattern] else b"PK") \
                         or "attachment" not in (hd.get("content-disposition") or ""):
                     problems.append(f"GET {path}: {st} {hd.get('content-type')}")
+                continue
+            if pattern == "/api/v1/cars/{car}/picture":
+                # an image, tagged, kept by the browser and asked again each time
+                if st != 200 or hd.get("content-type") != "image/png" or not raw.startswith(b"\x89PNG") \
+                        or not hd.get("etag") or hd.get("cache-control") != "private, no-cache":
+                    problems.append(f"GET {path}: {st} {hd.get('content-type')} {hd.get('etag')}")
                 continue
             if pattern.startswith(("/api/v1/deck/now", "/api/v1/deck/live", "/api/v1/deck/wall-connector")):
                 # the Stream Deck link's own token, no session
@@ -290,6 +310,15 @@ class Contract(ServerCase):
                       {"confirm_password": "sentry-mate-dev"}, None)),
             ("PATCH", "/api/v1/cars/{car}", lambda: (None, {"version": c.get("/api/v1/cars/c1")["version"],
                                                             "name": "Comet"}, None)),
+            # a made-up picture of c1 (raw bytes, the type from its first bytes), moved, then taken away
+            ("PUT", "/api/v1/cars/{car}/picture",
+             lambda: (f"/api/v1/cars/c1/picture?version={c.get('/api/v1/cars/c1')['version']}", _made_up_png(),
+                      {"Content-Type": "image/png"})),
+            ("PATCH", "/api/v1/cars/{car}/picture",
+             lambda: (None, {"version": c.get("/api/v1/cars/c1")["version"],
+                             "crop": {"x": -0.05, "y": 0, "w": 1.0049, "h": 1}}, None)),
+            ("DELETE", "/api/v1/cars/{car}/picture",
+             lambda: (f"/api/v1/cars/c1/picture?version={c.get('/api/v1/cars/c1')['version']}", None, None)),
             ("PATCH", "/api/v1/cars/{car}/settings",
              lambda: (None, {"version": c.get("/api/v1/cars/c1/settings")["version"], "warranty_threshold_pct": 70},
                       None)),
@@ -549,6 +578,7 @@ class Contract(ServerCase):
         audit = self.c.get("/api/v1/audit?limit=500")["items"]
         actions = {a["action"] for a in audit}
         for want in ("account-created", "account-removed", "token-created", "token-revoked",
+                     "car-picture-changed", "car-picture-removed",
                      "drive-purpose-set", "purpose-rule-created", "trip-saved", "charge-cost-entered", "update-version",
                      "place-created", "place-changed", "place-deleted", "mqtt-changed", "settings-changed",
                      "car-rebuild", "car-overlap", "import-created", "import-started", "import-discarded",

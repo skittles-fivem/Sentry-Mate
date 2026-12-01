@@ -19,6 +19,8 @@ EXPORT_STATES = ("none", "preparing", "stalled", "failed", "ready")
 
 # --map-tiles: how the maps start (see parse_args)
 MAP_TILES = ("online", "none", "offline")
+# --car-pictures: which cars have a top-down picture and a chosen body colour (mockapi/picture.py)
+CAR_PICTURES = ("some", "none", "broken")
 # --release-check: off (the default), or on with this result of the last check (resources/system.py release_state)
 RELEASE_CHECK = ("off", "newer", "up_to_date", "error", "never", "checking")
 # --teslamate-trouble: the local TeslaMate starts in this trouble, with its admins' notice (resources/teslamate.py)
@@ -63,6 +65,7 @@ class Config:
     now_scene: str = "data"
     pack_bricks: int = 0
     provisional: bool = False
+    car_pictures: str = "some"
 
 
 def parse_args(argv=None) -> Config:
@@ -145,6 +148,11 @@ def parse_args(argv=None) -> Config:
                     help="the history is behind: a drive or charge under way is served as the server serves one it has "
                          "no row of yet (flags.provisional, only its start, time and odometer distance; the Now's "
                          "drive.provisional)")
+    ap.add_argument("--car-pictures", choices=CAR_PICTURES, default="some",
+                    help="the cars' top-down pictures and body colours: some (the default: car c2 has a made-up picture, "
+                         "car c3 a body colour of its own over the paint it reports, car c1 neither, so its drawn car is "
+                         "painted in its reported paint), none (no car has either) or broken (as some, but c2's picture "
+                         "cannot be read: the Vehicle view shows the drawn car and says so)")
     a = ap.parse_args(argv)
     if a.cars < 0 or a.cars > 5_000_000:
         ap.error("--cars must be between 0 and 5000000")
@@ -176,7 +184,8 @@ def parse_args(argv=None) -> Config:
                   own_certificate=a.own_certificate, map_tiles=a.map_tiles,
                   release_check=a.release_check, teslamate_trouble=a.teslamate_trouble,
                   full_rebuild=a.full_rebuild, drives=a.drives, health_test=a.health_test,
-                  now_scene=a.now_scene, pack_bricks=a.pack_bricks, provisional=a.provisional)
+                  now_scene=a.now_scene, pack_bricks=a.pack_bricks, provisional=a.provisional,
+                  car_pictures=a.car_pictures)
 
 
 class Clock:

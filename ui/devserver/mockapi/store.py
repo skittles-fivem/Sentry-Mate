@@ -130,6 +130,8 @@ class Store:
         self.builds = {}  # build id -> {version, from_update}: versions learned from the owner
         self.rebuilds = {}  # car id -> [{from_ms, to_ms, at_ms}]
         self._seed_cars(now)
+        from . import picture
+        picture.seed(self, getattr(cfg, "car_pictures", "some"), now)  # --car-pictures: the pictures and body colours
         self._seed_audit(now)
         from .dataset import extras
         self.notices = extras.notices(now)
