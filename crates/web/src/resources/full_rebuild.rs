@@ -399,8 +399,13 @@ async fn system_status(State(app): State<AppState>, Admin(v): Admin) -> ApiResul
     Ok(Json(read(&app, None, &v).await?))
 }
 
-fn running_error(r: &FullRecord) -> ApiError {
-    let what = if r.all { "every car".to_string() } else { format!("{} car", r.cars.len()) };
+/// A start refused while the run under way is being cancelled. Of a run with a car `v` does not see, nothing of what
+/// it is of (how many cars, every car): those are other cars'.
+fn running_error(sees: impl Fn(CarId) -> bool, cars: &[CarId], all: bool) -> ApiError {
+    if !cars.iter().all(|c| sees(*c)) {
+        return ApiError::conflict("full_rebuild_running", "A full rebuild is stopping: try again once it has ended.");
+    }
+    let what = if all { "every car".to_string() } else { format!("{} car", cars.len()) };
     ApiError::conflict(
         "full_rebuild_running",
         format!("A full rebuild of {what} is under way already: wait for it to end, or cancel it."),
@@ -447,10 +452,11 @@ async fn start(
     app.blocking(move |app| Ok(app.accounts.confirm(v2.signed_in(), &password, code.as_deref())?)).await?;
     let by = v.name().to_string();
     let e2 = e.clone();
+    let v3 = v.clone();
     let r = app
         .blocking(move |_| match e2.full_rebuild(car, Reason::Owner, Some(by)) {
             Ok(r) => Ok(r),
-            Err(StartError::Running(r)) => Err(running_error(&r)),
+            Err(StartError::Running(r)) => Err(running_error(|c| v3.sees(c), &r.cars, r.all)),
             Err(StartError::NoSuchCar) => Err(ApiError::not_found("no_such_car")),
             Err(e @ StartError::Rezoning(_)) => Err(ApiError::conflict("redate_running", e.to_string())),
             Err(StartError::Engine(x)) => Err(ApiError::server(format!("starting the full rebuild: {x}"))),
@@ -809,6 +815,22 @@ pub fn spawn_watch(app: AppState) -> tokio::task::JoinHandle<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A start refused while another run stops: of a run with a car the admin does not see, nothing of what it is
+    /// of (how many cars, every car); of one of their cars alone, as it is.
+    #[test]
+    fn a_refused_start_says_nothing_of_a_run_of_other_cars() {
+        let sees_1 = |c: CarId| c == 1;
+        for (cars, all) in [(vec![2, 3, 4], false), (vec![1, 2], false), (vec![1, 2, 3], true)] {
+            let e = running_error(sees_1, &cars, all);
+            assert_eq!((e.status, e.code), (409, "full_rebuild_running"));
+            assert!(!e.message.contains("car") && !e.message.contains(char::is_numeric), "{cars:?}: {}", e.message);
+        }
+        let own = running_error(sees_1, &[1], false);
+        assert!(own.message.contains("1 car"), "{}", own.message);
+        let every = running_error(|_| true, &[1, 2, 3], true);
+        assert!(every.message.contains("every car"), "{}", every.message);
+    }
 
     #[test]
     fn an_admin_of_some_cars_reads_their_cars_of_the_run_alone() {
