@@ -2196,16 +2196,28 @@ impl Engine {
         // (the note of the API data stored since the seed kept until here: an attempt again after the records were
         // switched carries what was stored after the seed from it, as the first did. One left by a stop here goes
         // as the run ends. Deleted under the car's lock: an input's store adds its span to the note by a read and a
-        // write under that lock, and would write it back)
+        // write under that lock, and would write it back. The lock taken as the switch's first is, counted as live
+        // work waiting and its wait noted: a long job of the car that took it as the block above let it go steps
+        // aside between its steps instead of keeping the switch waiting to its end. A stop of the server meanwhile
+        // leaves the note, which goes as the run ends)
         {
             let l = self.car_lock(car);
-            let _held = lock(&l);
-            let hook = lock(&self.inner.full_since_seed_end_hook).clone();
-            if let Some(hook) = hook {
-                hook();
-            }
-            if let Err(err) = records::end_api_since_seed(db, car) {
-                tracing::warn!("full rebuild: car {car}'s note of the API data stored during the run stays: {err}");
+            match self.full_car_lock(car, &l, None, false) {
+                Ok(Some(_held)) => {
+                    let hook = lock(&self.inner.full_since_seed_end_hook).clone();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                    if let Err(err) = records::end_api_since_seed(db, car) {
+                        tracing::warn!(
+                            "full rebuild: car {car}'s note of the API data stored during the run stays: {err}"
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!("full rebuild: car {car}'s note of the API data stored during the run stays: {err}");
+                }
             }
         }
         self.full_switch_step(SwitchStep::AfterSwitch)?;

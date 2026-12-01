@@ -1004,6 +1004,60 @@ fn the_switch_deletes_the_note_of_the_api_data_stored_under_the_car_s_lock() {
     });
 }
 
+/// A job of the car waiting for its lock while the switch holds it, then holding it step after step (the lock is not
+/// fair: it takes it back at once after each): the switch, which takes the car's lock again after the shadow goes to
+/// delete its note of the API data stored since the seed, is let in between the job's steps and ends promptly, not
+/// at the job's end.
+#[test]
+fn a_job_holding_the_cars_lock_after_the_switchs_records_lets_the_switch_end() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let called = Arc::new(AtomicU64::new(0));
+        let (c, e2) = (called.clone(), e.clone());
+        e.full_rebuild_since_seed_end_hook(Some(Arc::new(move || {
+            if e2.car_lock_held_for_tests(car) {
+                c.fetch_add(1, Ordering::SeqCst);
+            }
+        })));
+        e.full_rebuild_switch_test(Some((SwitchStep::Records, SwitchTest::Hold)));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        at_step(&e, SwitchStep::Records);
+        // the "job": its first step waits for the lock the switch holds now, then 1.5 s steps back to back
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (e3, stop2) = (e.clone(), stop.clone());
+        let job = std::thread::spawn(move || {
+            while !stop2.load(Ordering::SeqCst) {
+                e3.hold_car_lock_for_tests(car, std::time::Duration::from_millis(1500));
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let released = std::time::Instant::now();
+        e.full_rebuild_switch_test(None);
+        let mut r = e.full_rebuild_status().unwrap().unwrap();
+        while r.running() && released.elapsed() < std::time::Duration::from_secs(20) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            r = e.full_rebuild_status().unwrap().unwrap();
+        }
+        let took = released.elapsed();
+        let still_running = r.running();
+        stop.store(true, Ordering::SeqCst);
+        job.join().unwrap();
+        let r = full_done(&e).await;
+        e.full_rebuild_since_seed_end_hook(None);
+        assert!(!still_running, "the switch was kept waiting for the car by the job ({took:?})");
+        assert!(took < std::time::Duration::from_secs(12), "the switch waited {took:?} for the car");
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+        assert!(switched(&k, &e, car));
+        assert_eq!(called.load(Ordering::SeqCst), 1, "the note was not deleted under the car's lock");
+        assert!(k.db.kv().get("engine", &format!("car/{car}/api_since_seed")).unwrap().is_none());
+    });
+}
+
 /// The API data noted on the history in use, set to `spans` (made up: nothing built yet).
 fn set_api_noted(k: &Kit, car: u32, spans: &[(u64, u64)]) {
     k.db.kv().put("engine", &format!("car/{car}/api_dirty"), &serde_json::to_vec(spans).unwrap()).unwrap();
