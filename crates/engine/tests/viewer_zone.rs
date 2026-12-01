@@ -134,3 +134,28 @@ fn the_visits_summary_prices_charges_in_the_cars_zone_whoever_looks() {
     assert_eq!(money(Some(AUCKLAND)), free, "an Auckland viewer: still the car's day, still free");
     assert_eq!(money(Some(LOS_ANGELES)), free);
 }
+
+#[test]
+fn a_storage_cursor_made_in_one_viewers_zone_is_refused_in_anothers() {
+    let k = kit();
+    // charge curve points on two UTC days (the 12th and the 13th, an hour before midnight in Auckland on each)
+    for start in [D0 + 10 * H, D0 + DAY + 10 * H] {
+        let pts: Vec<model::ChargePoint> = (0..10)
+            .map(|i| model::ChargePoint { t_ms: start + i * 60_000, power_kw: Some(50.0), ..Default::default() })
+            .collect();
+        k.db.write_points(k.car, Source::Live, start, start + H, &pts).unwrap();
+    }
+    let period = query::Period { from_ms: Some(D0 - DAY), to_ms: Some(D0 + 3 * DAY) };
+    let page = |zone: Option<&str>, after: Option<String>| {
+        let paging = query::Paging { limit: Some(1), after };
+        query::system::storage(&k.engine.for_viewer(zone), k.car, Some("curves"), &period, &paging)
+    };
+    let first = page(Some(AUCKLAND), None).unwrap().body;
+    let next = first.next.expect("a second page");
+    assert!(page(Some(AUCKLAND), Some(next.clone())).is_ok(), "the same zone takes it");
+    for other in [Some(LOS_ANGELES), None] {
+        let r = page(other, Some(next.clone()));
+        let Err(query::QueryError::Invalid { fields }) = r else { panic!("{other:?}: {r:?}") };
+        assert!(fields.contains_key("after"), "{fields:?}");
+    }
+}

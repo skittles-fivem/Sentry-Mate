@@ -1632,7 +1632,8 @@ pub const STORAGE_KINDS: [&str; 4] = ["logs", "series", "curves", "rows"];
 
 /// `/cars/{car}/storage`: the bytes per kind, and per day and kind (newest day first, only days with data; `kinds`
 /// filters the days, the period too: a log by its start, a stored day when it meets the period). Imported days carry
-/// `source: "teslamate"`. Logs are grouped by the car's own (local) day; series and curves are stored per UTC day,
+/// `source: "teslamate"`. Logs are grouped by the viewer's own day, else the car's ([`Engine::day_zone_name`]); a
+/// cursor names that zone. Series and curves are stored per UTC day,
 /// so their rows carry that UTC date. The per-kind bytes are of the whole history.
 pub fn storage(
     e: &Engine,
@@ -1708,7 +1709,8 @@ pub fn storage(
     }
     let rows_b = data_dir(e).map_or(0, |d| files_bytes(&d.join("db").join("cars").join(car.to_string())));
     let order = |s: &str| STORAGE_KINDS.iter().position(|k| *k == s).unwrap_or(9);
-    let sig = format!("storage|{car}|{want:?}|{}", period.sig());
+    // (the logs' days are the viewer's: a cursor made in another zone is refused)
+    let sig = format!("storage|{car}|{want:?}|{}|{}", period.sig(), e.zone_sig());
     let page = paginate(
         items,
         |d| (0.0, format!("{}|{}|{}", d.date, 9 - order(d.series), d.source)),
