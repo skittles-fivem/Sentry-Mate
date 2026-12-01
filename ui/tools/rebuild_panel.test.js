@@ -7,6 +7,9 @@
 //  - Past fits (--gps-fit history): the list newest first with the best layout and its errors in metres, good or weak
 //    and whether it was applied; a row opens to the full result; a past result is applied with the password asked
 //    again; one can be removed; the layouts used over time are listed. Phone and desktop size.
+//  - An admin of some cars, while a run of every car is under way: Data health offers no Cancel, Start now, Tonight or
+//    Pause (the run as a whole is every car's: the server answers 403) and says why; Settings: Server and access has no
+//    Full rebuild panel (every car's), nor the empty column it would leave.
 // Run: node --test ui/tools/rebuild_panel.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -192,6 +195,42 @@ test('a watch account sees no past fits', { skip: !playwright && 'Playwright is 
     await openHealth(page, server.origin);
     assert.equal(await page.locator('#gps-fits').count(), 0);
     assert.match(await page.locator('#gps-layout').innerText(), /GPS layout/);
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});
+
+test('an admin of some cars is offered none of the every-car actions of a run', { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer(['--full-rebuild', 'paused']);
+  try {
+    const H = { 'X-Sentry-Mate': '1' };
+    const base = `${server.origin}/api/v1`;
+    const every = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const made = await every.request.post(`${base}/accounts`, { headers: H,
+      data: { name: 'fleet', password: 'made-up-pass-9', role: 'admin', cars: ['c1'], confirm_password: PASSWORD } });
+    assert.equal(made.status(), 201, await made.text());
+    const some = await browser.newContext({ viewport: { width: 1600, height: 900 } });
+    const signed = await some.request.post(`${base}/session`, { headers: H, data: { name: 'fleet', password: 'made-up-pass-9' } });
+    assert.equal(signed.status(), 200, await signed.text());
+    const page = await some.newPage();
+    const errors = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    await openHealth(page, server.origin);
+    await page.waitForSelector('#full-rebuild .fr-line[data-key="state"]');
+    await page.waitForFunction(() => /Paused/.test(document.querySelector('#full-rebuild .fr-line[data-key="state"] dd')?.textContent || ''));
+    const shown = await page.$$eval('#full-rebuild .fr-acts button', (bs) => bs.filter((b) => !b.hidden && b.offsetParent).map((b) => b.textContent.trim()));
+    assert.deepEqual(shown, [], `no button of the run: ${shown}`);
+    assert.ok(await page.locator('#full-rebuild .fr-limited').isVisible(), 'says why');
+    assert.match(await page.locator('#full-rebuild .fr-limited').innerText(), /admin who sees every car/);
+    // Settings: Server and access: no Full rebuild panel of every car
+    await page.goto(`${server.origin}/settings/server`);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-server', null, { timeout: 30000 });
+    assert.equal(await page.locator('#full-rebuild').count(), 0, 'no Full rebuild panel');
+    assert.deepEqual(errors, [], `page errors: ${errors}`);
+    await some.close();
+    await every.close();
   } finally {
     await browser.close();
     await server.stop();

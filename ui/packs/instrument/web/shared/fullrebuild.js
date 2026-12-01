@@ -14,6 +14,8 @@ export const IDLE_POLL_MS = 30000;
 export const BUTTON = 'Full rebuild';
 export const BUTTON_ALL = 'Full rebuild of every car';
 export const CANCEL = 'Cancel full rebuild';
+/** Why an admin of some cars has no button for the run under way: the run as a whole is every car's (the server answers 403). */
+export const EVERY_CAR_ONLY = 'Only an admin who sees every car cancels, starts now, puts off or pauses the run under way, or rebuilds every car.';
 
 /** The short explanation shown beside the button (two short paragraphs). */
 export const EXPLAIN = [

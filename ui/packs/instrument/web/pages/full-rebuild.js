@@ -8,6 +8,9 @@
 // polling only while the live stream is down: every POLL_MS while one runs, IDLE_POLL_MS otherwise); POST the
 // same with the password asked again, PATCH system/full-rebuild { when } to start it now, put it off or pause it,
 // DELETE system/full-rebuild to cancel; GET settings once (whether links to release notes are allowed).
+// The run as a whole (cancelling it, Start now, Tonight, Pause, a rebuild of every car) is for an admin who sees every
+// car (`ctx.me.cars` "all"); an admin of some cars starts their own car's alone, and while a run is under way is told
+// why there is no button (the server would answer 403).
 
 import { h, replace, setVars } from '../shared/dom.js';
 import * as fr from '../shared/fullrebuild.js';
@@ -34,11 +37,13 @@ const TONE_BAR = { warn: 'bar--warm', error: 'bar--low', off: 'bar--muted' };
 export function fullRebuild(ctx, { car = null, carName = (id) => id, label = null, onStatus = null, onEnded = null, brief = false } = {}) {
   const start = label || (car ? fr.BUTTON : fr.BUTTON_ALL);
   const path = car ? `cars/${enc(car.id)}/full-rebuild` : 'system/full-rebuild';
+  const every = ctx.me?.cars === 'all';
   let S = null;
 
   // the button: its words and icon change in place
   const btn = h('button', { class: 'btn', type: 'button', onclick: () => press() });
   const stale = h('p', { class: 'fr-stale', hidden: true });
+  const limited = h('p', { class: 'fr-limited faint', hidden: true }, icon('lock', 'ico--sm'), ' ', fr.EVERY_CAR_ONLY);
 
   // the panel: every row is there from the start, an empty one keeps its room
   const bar = h('div', { class: 'bar fr-bar', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-label': 'Full rebuild progress' }, h('i'));
@@ -70,7 +75,8 @@ export function fullRebuild(ctx, { car = null, carName = (id) => id, label = nul
       brief ? h('p', { class: 'fr-explain' }, fr.EXPLAIN_BRIEF, tip(fr.EXPLAIN.join(' '), 'the full rebuild'))
         : fr.EXPLAIN.map((t) => h('p', { class: 'fr-explain' }, t)),
       stale,
-      h('div', { class: 'row fr-acts' }, btn, whenBtns)),
+      h('div', { class: 'row fr-acts' }, btn, whenBtns),
+      limited),
     panelEl);
 
   // only what changed is written (a job event can come twice a second): the button only when it flips
@@ -86,6 +92,10 @@ export function fullRebuild(ctx, { car = null, carName = (id) => id, label = nul
       btn.classList.toggle('btn--danger', on);
       setAttr(btn, 'title', on ? 'Stop the full rebuild: cars not switched yet keep their old history' : null);
     }
+    // cancelling the run (or any rebuild of every car) is every car's: an admin of some cars starts their car's alone
+    const mayAct = every || (!!car && !on);
+    if (btn.hidden !== !mayAct) btn.hidden = !mayAct;
+    if (limited.hidden !== mayAct) limited.hidden = mayAct;
     const st = car ? fr.staleText(S) : '';
     setText(stale, st);
     if (stale.hidden !== !st) stale.hidden = !st;
@@ -102,7 +112,7 @@ export function fullRebuild(ctx, { car = null, carName = (id) => id, label = nul
     setText(pct, p == null ? '' : `${p} %`);
 
     fr.WHEN.forEach((w, i) => {
-      const show = fr.whenShown(S, w.when);
+      const show = every && fr.whenShown(S, w.when);
       if (whenBtns[i].hidden !== !show) whenBtns[i].hidden = !show;
       setText(whenBtns[i], fr.whenLabel(S, w.when));
     });

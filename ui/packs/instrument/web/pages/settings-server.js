@@ -849,8 +849,8 @@ export async function mount(ctx) {
     replace(prog.lead, kind === 'run' ? h('span', { class: 'mv-spin', 'aria-hidden': 'true' }) : icon(kind === 'bad' ? 'warn' : 'info', 'ico--sm'));
   }
   // the server's storage is every car's: for an admin who sees every car only (the server answers 403 to another)
-  const everyCarStorage = admin && ctx.me?.cars === 'all';
-  const storagePanel = everyCarStorage ? panel({ title: 'Storage', icon: 'server', pad: true, cls: 'st', id: 'storage', side: h('span', { class: 'row st-side' }, storCsv, compactBtn) },
+  const everyCar = admin && ctx.me?.cars === 'all';
+  const storagePanel = everyCar ? panel({ title: 'Storage', icon: 'server', pad: true, cls: 'st', id: 'storage', side: h('span', { class: 'row st-side' }, storCsv, compactBtn) },
     storFigs, storList, storLine) : null;
   const fig = (label, value, title = null) => h('div', { class: 'st-fig', title }, h('dt', null, label), h('dd', null, value));
   let groupsSig = null;
@@ -992,9 +992,11 @@ export async function mount(ctx) {
   /* ---------------------------------------------------------------- moving to another server (admin) */
   const move = admin ? movePanel(ctx, { tz, zone: zoneText }) : null;
 
-  /* ---------------------------------------------------------------- the full rebuild (admin) */
+  /* ---------------------------------------------------------------- the full rebuild (an admin who sees every car) */
+  // (a rebuild of every car, and starting, putting off, pausing or cancelling the run, are every car's: an admin of
+  // some cars rebuilds their own car from its Data health)
   let fullPanel = null, full = null;
-  if (admin) {
+  if (everyCar) {
     // the cars whose history was made with another way of decoding (from the status), named
     const staleLine = h('p', { class: 'ss-fr-stale', hidden: true });
     const paintStale = (st) => {
