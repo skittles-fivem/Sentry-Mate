@@ -190,49 +190,60 @@ fn measure_compressors() {
     }
 }
 
+/// A day's samples with one column's field alone (and the times).
+fn one_column(samples: &[Sample], col: &db::segment::Col<Sample>) -> Vec<Sample> {
+    samples
+        .iter()
+        .map(|s| {
+            let mut o = Sample { t_ms: s.t_ms, ..Sample::default() };
+            match col {
+                db::segment::Col::F64 { get, set, .. } => {
+                    if let Some(v) = get(s) {
+                        set(&mut o, v)
+                    }
+                }
+                db::segment::Col::U8 { get, set, .. } => {
+                    if let Some(v) = get(s) {
+                        set(&mut o, v);
+                    }
+                }
+            }
+            o
+        })
+        .collect()
+}
+
 /// Each column of a day's samples (that field alone, with the times): its name as the segment names it, its bytes as
 /// columns, and those packed at the cold level.
 fn per_column(samples: &[Sample]) -> Vec<(&'static str, usize, usize)> {
     <Sample as db::segment::Point>::columns()
         .iter()
         .map(|col| {
-            let one: Vec<Sample> = samples
-                .iter()
-                .map(|s| {
-                    let mut o = Sample { t_ms: s.t_ms, ..Sample::default() };
-                    match col {
-                        db::segment::Col::F64 { get, set, .. } => {
-                            if let Some(v) = get(s) {
-                                set(&mut o, v)
-                            }
-                        }
-                        db::segment::Col::U8 { get, set, .. } => {
-                            if let Some(v) = get(s) {
-                                set(&mut o, v);
-                            }
-                        }
-                    }
-                    o
-                })
-                .collect();
-            let cols = db::segment::encode(&one);
+            let cols = db::segment::encode(&one_column(samples, col));
             let packed = db::compress(&cols, Level::COLD).unwrap().len();
             (col.name(), cols.len(), packed)
         })
         .collect()
 }
 
-/// The measurement below goes over every column the segment has, each by its name (a list of names kept here fell
-/// behind the columns added since, and the measurement stopped at the first one past its end).
+/// The measurement below tells each column apart by its name, and measures that column's field alone: the names are
+/// all there and none twice, and each column's copy of a day keeps that field as it was and no other.
 #[test]
-fn every_column_is_measured_by_its_name() {
+fn every_column_is_measured_alone_under_its_own_name() {
     let (samples, _) = common::day(Shape::Driving, DAY0, 3, None);
+    let samples = &samples[..samples.len().min(600)];
     let cols = <Sample as db::segment::Point>::columns();
-    let measured = per_column(&samples[..samples.len().min(600)]);
-    assert_eq!(measured.len(), cols.len());
-    for ((name, _, _), col) in measured.iter().zip(cols.iter()) {
-        assert_eq!(*name, col.name());
-        assert!(!name.is_empty());
+    let mut names = std::collections::HashSet::new();
+    for col in cols {
+        assert!(!col.name().is_empty(), "a column with no name (tag {})", col.tag());
+        assert!(names.insert(col.name()), "two columns named {}", col.name());
+        let one = one_column(samples, col);
+        for (s, o) in samples.iter().zip(&one) {
+            assert_eq!(col.value(o), col.value(s), "{}: the field is not copied as it was", col.name());
+            for other in cols.iter().filter(|c| c.tag() != col.tag()) {
+                assert_eq!(other.value(o), None, "{}: {} copied with it", col.name(), other.name());
+            }
+        }
     }
 }
 
