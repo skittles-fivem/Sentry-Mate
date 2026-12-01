@@ -54,7 +54,7 @@ pub struct ChargeFlags {
     pub in_progress: bool,
     pub gap_ms: u64,
     /// A charge under way that the history has no row of yet (its logs wait for the car's work): shown from the car's
-    /// newest values on the list's first page only, with no detail page, no cost and none of the figures the row
+    /// newest values in a list sorted by start, with no detail page, no cost and none of the figures the row
     /// will have.
     pub provisional: bool,
 }
@@ -1240,15 +1240,16 @@ pub fn charges(e: &Engine, cars: &[CarId], q: &ChargesQuery, paging: &Paging) ->
     let after = read_cursor(paging, &sig)?;
     let mut acc = Acc::default();
     let mut best = Best::new(limit, desc, after);
-    let first_page = after.is_none();
     each_view(e, cars, &flt, desc, |c, ch, v| {
         acc.add(&v);
         best.offer((sort_key(sort, &v), c.id, ch.id), v);
         Ok(true)
     })?;
-    // each car's charge under way the history has no row of yet: on the first page only, ranked as any row (the
-    // totals count the history's rows alone). `cars` are the cars the account sees.
-    if first_page {
+    // each car's charge under way the history has no row of yet, ranked as any row on the page its start falls on
+    // (oldest first, that is the last page; the totals count the history's rows alone). `cars` are the cars the
+    // account sees. In a list sorted by start only: its time grows as it goes on, and a list sorted by it would show
+    // it on two pages or on none.
+    if sort == "start" {
         for &car in cars {
             if let Some(v) = provisional_row(e, car, &flt)? {
                 let id = timeline::charge_id(car, v.start_ms);

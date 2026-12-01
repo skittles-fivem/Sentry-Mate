@@ -260,3 +260,49 @@ fn a_charge_under_way_is_at_no_place_kind_its_place_being_unknown_yet() {
         assert!(rows.is_empty(), "place_kind={kind}: {rows:?}");
     }
 }
+
+#[test]
+fn oldest_first_the_drive_under_way_is_on_the_last_page_and_a_list_by_distance_leaves_it_out() {
+    let k = kit();
+    let now = crate::now_ms();
+    let day = 86_400_000;
+    let old: Vec<Drive> = (1..=3).map(|d| drive(k.car, now - d * day, now - d * day + 20 * MIN)).collect();
+    k.e.db().upsert(k.car, &old).unwrap();
+    let start = now - 10 * MIN;
+    under_way(&k, true, start, now - 5_000);
+    let asc = DrivesQuery { sort: Some("start".into()), dir: Some("asc".into()), ..DrivesQuery::default() };
+    let first = drives::drives(&k.e, k.car, &asc, &Paging::first(2)).unwrap().body;
+    assert!(first.items.iter().all(|d| !d.flags.provisional));
+    let next = Paging { limit: Some(2), after: first.next.clone() };
+    let last = drives::drives(&k.e, k.car, &asc, &next).unwrap().body;
+    assert_eq!(last.items.iter().map(|d| d.flags.provisional).collect::<Vec<_>>(), [false, true]);
+    assert_eq!(last.items[1].id, timeline::drive_id(k.car, start).to_string());
+    assert!(last.next.is_none());
+    // by distance (it grows as it goes on): left out
+    let far = DrivesQuery { sort: Some("distance".into()), ..DrivesQuery::default() };
+    let rows = drives::drives(&k.e, k.car, &far, &Paging::first(10)).unwrap().body.items;
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|d| !d.flags.provisional));
+}
+
+#[test]
+fn oldest_first_the_charge_under_way_is_on_the_last_page_and_a_list_by_duration_leaves_it_out() {
+    let k = kit();
+    let now = crate::now_ms();
+    let day = 86_400_000;
+    let old: Vec<Charge> = (1..=3).map(|d| charge(k.car, now - d * day, now - d * day + 60 * MIN)).collect();
+    k.e.db().upsert(k.car, &old).unwrap();
+    let start = now - 30 * MIN;
+    under_way(&k, false, start, now - 5_000);
+    let asc = ChargesQuery { sort: Some("start".into()), dir: Some("asc".into()), ..ChargesQuery::default() };
+    let first = charges::car_charges(&k.e, k.car, &asc, &Paging::first(2)).unwrap();
+    assert!(first.items.iter().all(|c| !c.flags.provisional));
+    let next = Paging { limit: Some(2), after: first.next.clone() };
+    let last = charges::car_charges(&k.e, k.car, &asc, &next).unwrap();
+    assert_eq!(last.items.iter().map(|c| c.flags.provisional).collect::<Vec<_>>(), [false, true]);
+    assert!(last.next.is_none());
+    let long = ChargesQuery { sort: Some("duration".into()), ..ChargesQuery::default() };
+    let rows = charges::car_charges(&k.e, k.car, &long, &Paging::first(10)).unwrap().items;
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|c| !c.flags.provisional));
+}

@@ -15,7 +15,7 @@ use std::collections::BinaryHeap;
 pub struct DriveFlags {
     pub in_progress: bool,
     /// A drive under way that the history has no row of yet (its logs wait for the car's work): shown from the car's
-    /// newest values on the list's first page only, with no detail page and none of the figures the row will have.
+    /// newest values in a list sorted by start, with no detail page and none of the figures the row will have.
     pub provisional: bool,
     /// How long the drive has no data (stretches between its samples longer than [`gap_limit`] where the records say
     /// logs are missing, failed their check, paused or lost frames): the same in the list and the detail.
@@ -792,13 +792,15 @@ pub fn drives(e: &Engine, car: CarId, q: &DrivesQuery, paging: &Paging) -> QResu
     let limit = paging.limit()?;
     let sig = format!("drives|{car}|{}|{q:?}", q.period.sig());
     let after = super::read_after(paging, &sig)?;
-    let first_page = after.is_none();
     let mut best = Best::new(limit + 1, desc, after);
     let summary = pass(e, &c, q, desc, |key, v| best.offer(key, v))?;
-    // the drive under way the history has no row of yet: on the first page only, ranked as any row (the summary
-    // counts the history's rows alone)
-    if first_page && let Some(v) = provisional_row(e, &c, q)? {
-        best.offer(sort_key(sort_of(q)?, &v, desc), v);
+    // the drive under way the history has no row of yet, ranked as any row on the page its start falls on (oldest
+    // first, that is the last page; the summary counts the history's rows alone). In a list sorted by start only:
+    // its distance and time grow as it goes on, and a list sorted by one would show it on two pages or on none.
+    if sort_of(q)? == "start"
+        && let Some(v) = provisional_row(e, &c, q)?
+    {
+        best.offer(sort_key("start", &v, desc), v);
     }
     let (items, next) = page_of(best, limit, &sig)?;
     Ok(scoped(&c, DrivesPage { items, next, summary }))
