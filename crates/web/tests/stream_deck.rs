@@ -693,7 +693,8 @@ async fn an_admin_of_some_cars_sees_and_changes_only_a_link_of_their_cars() {
     assert_eq!(v["enabled"], true);
     assert_eq!(v["cars"], json!([{ "id": "c1", "name": "Blue" }]));
     assert_eq!((&v["made_ms"], &v["changeable"]), (&Value::Null, &json!(false)), "{v}");
-    assert!(!r.text().contains("c2") && !r.text().contains("Red"), "{}", r.text());
+    // (quoted: the plugin's hash in the same answer may hold the letters c2)
+    assert!(!r.text().contains("\"c2\"") && !r.text().contains("\"Red\""), "{}", r.text());
     // not theirs to replace or turn off
     let r = some.post(BASE, json!({ "cars": ["c1"], "confirm_password": pw })).await;
     assert_eq!((r.status, r.code().as_deref()), (403, Some("not_allowed")), "{}", r.text());

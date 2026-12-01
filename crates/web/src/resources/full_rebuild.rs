@@ -904,6 +904,7 @@ mod tests {
         assert_eq!(s["errors"], json!([{ "car": "c1", "message": "y" }]));
         assert_eq!(s["version"]["stale_cars"], json!(["c1"]));
         assert_eq!(s["history"][0]["cars"], json!(["c1"]));
-        assert_eq!(s["percent"], 40);
+        // the run's percent counts car 2's progress too, so it is not theirs to read
+        assert_eq!(s["percent"], Value::Null);
     }
 }
