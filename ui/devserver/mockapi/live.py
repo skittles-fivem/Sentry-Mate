@@ -389,7 +389,7 @@ def _now_object(app, car_id, t):
 
 
 def now_scene(obj, scene):
-    """--now-scene for car c1, plugged in at home with the charge complete (as a car left plugged in overnight).
+    """--now-scene for car c1, parked at home and plugged in, the charge complete (as a car left plugged in overnight).
     `parked-sentry`: parked with Sentry on, only its vehicle bus awake: the doors, modes, display, accessory power and
     parking brake (all vehicle-bus messages) current. `asleep`: both buses asleep for 2 hours, Sentry off: the flags
     are the last ones sent when the car fell asleep, older than the newest values (the battery's, from its last log).
