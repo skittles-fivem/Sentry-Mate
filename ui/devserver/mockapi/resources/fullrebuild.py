@@ -40,7 +40,7 @@ HISTORY_SHOWN = 5
 
 
 def _owner(name):
-    return {"code": "owner", "text": f"Asked for by {name}", "link": None}
+    return {"code": "owner", "text": f"Asked for by {name}" if name else "Asked for by an admin", "link": None}
 
 
 def _seed_history(now, cars):
@@ -301,13 +301,29 @@ def speed(logs_per_s):
 EVERY_CAR = "Only an admin who sees every car can rebuild every car, or put off, pause or cancel the run."
 
 
+def _causes_shown(causes, all_seen):
+    """The causes of a run (or a past one) as an admin of some cars may read them (the server's causes_shown): none of
+    a run with a car they do not see, else each as it is but an admin's ask, which names no one."""
+    if not all_seen:
+        return []
+    out = []
+    for c in causes:
+        if c.get("code") == "owner":
+            c = _owner(None)
+        if c not in out:
+            out.append(c)
+    return out
+
+
 def shown_for(sees, v):
     """The status as an admin of some cars may read it (the server's full_rebuild::shown_for): only their cars, `car`
-    only when theirs, only their cars' errors, no count of cars."""
+    only when theirs, only their cars' errors, no count of cars, no one named in the causes."""
     v = dict(v)
     had = bool(v["cars"])
     hidden_now = v["car"] is not None and not sees(v["car"])
     any_hidden = any(not sees(c) for c in v["cars"])
+    if "causes" in v:
+        v["causes"] = _causes_shown(v["causes"] or [], not any_hidden)
     if hidden_now:
         # what holds a car they do not see is that car's live work
         v.update(waiting_for=None, switch=None, worker_alive=None, switch_unfinished=False)
@@ -333,6 +349,8 @@ def shown_for(sees, v):
         # their car's too)
         part = not all(sees(c) for c in h["cars"])
         h = dict(h, cars=[c for c in h["cars"] if sees(c)])
+        if "causes" in h:
+            h["causes"] = _causes_shown(h["causes"] or [], not part)
         if part:
             h.update(logs=None, took_ms=None, started_ms=None)
         hist.append(h)

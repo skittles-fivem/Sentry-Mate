@@ -289,6 +289,48 @@ fn a_full_rebuild_names_no_starter_to_an_admin_of_some_cars() {
     }
 }
 
+/// Nor do a full rebuild's causes name who asked (another admin's ask reads "Asked for by an admin"), in the run or
+/// in its history; and of a run, or a past one, with a car they do not see, no cause at all (another car's ask).
+#[test]
+fn a_full_rebuilds_causes_name_no_one_and_no_other_cars_ask_to_an_admin_of_some_cars() {
+    use web::resources::full_rebuild::shown_for;
+    let owner = |who: &str| json!({ "code": "owner", "text": format!("Asked for by {who}"), "link": null });
+    let neutral = json!({ "code": "owner", "text": "Asked for by an admin", "link": null });
+    let gps = json!({ "code": "gps_layout", "text": "The car's GPS layout changed: its positions are read again",
+                      "link": null });
+    let update = json!({ "code": "server_update", "text": "Server updated: made up", "link": "https://example.com/x" });
+    let run = |cars: Value| {
+        json!({
+            "state": "running", "id": "7", "scope": "car", "cars": cars, "car": "c1", "cars_done": 0, "cars_total": 2,
+            "reason": "owner", "phase": "decoding", "logs": { "done": 1, "total": 2, "failed": 0 },
+            "days": { "done": 0, "total": 0 }, "bytes": { "done": 1, "total": 2, "copied": 0 }, "percent": 50,
+            "errors": [], "error": null, "by": "alice", "car_progress": null,
+            "version": { "server": "x", "stale_cars": [], "auto": true },
+            "causes": [owner("alice"), owner("bob"), gps.clone()],
+            "history": [
+                { "kind": "positions", "scope": "car", "cars": ["c1"], "causes": [owner("alice"), gps.clone()],
+                  "state": "done", "started_ms": 1, "finished_ms": 2, "took_ms": 1, "logs": 3 },
+                { "kind": "full", "scope": "car", "cars": ["c1", "c2"], "causes": [update.clone(), gps.clone(), owner("bob")],
+                  "state": "done", "started_ms": 1, "finished_ms": 2, "took_ms": 1, "logs": 3 },
+            ],
+        })
+    };
+    let sees_1 = |c: model::CarId| c == 1;
+    // a run of their car alone: its causes, the asks naming no one
+    let v = shown_for(sees_1, run(json!(["c1"])));
+    assert_eq!(v["causes"], json!([neutral.clone(), gps.clone()]), "{v}");
+    assert_eq!(v["history"][0]["causes"], json!([neutral.clone(), gps.clone()]), "{v}");
+    // a past run with another car: none
+    assert_eq!(v["history"][1]["causes"], json!([]), "{v}");
+    for name in ["alice", "bob", "Server updated"] {
+        assert!(!v.to_string().contains(name), "{name}: {v}");
+    }
+    // a run with another car: none of its causes
+    let v = shown_for(sees_1, run(json!(["c1", "c2"])));
+    assert_eq!(v["causes"], json!([]), "{v}");
+    assert!(!v.to_string().contains("alice") && !v.to_string().contains("bob"), "{v}");
+}
+
 /// The audit log of an admin of some cars: no entry about an account they are not told of (made, changed, its
 /// sign-ins), and no name or address of one in another entry; their own cars' accounts as before.
 #[tokio::test]

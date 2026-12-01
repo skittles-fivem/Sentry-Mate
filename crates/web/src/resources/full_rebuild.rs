@@ -121,17 +121,43 @@ fn reason_word(r: Reason) -> &'static str {
     }
 }
 
+/// The causes of a run (or a past one) as an admin of some cars may read them, `all_seen` saying whether every car of
+/// it is theirs: of a run with a car they do not see none (any of them may be that car's ask, a server update's too),
+/// else each as it is but an admin's ask, which names no one (who asked is an account they may not be told of).
+fn causes_shown(causes: &mut Value, all_seen: bool) {
+    let Some(list) = causes.as_array_mut() else { return };
+    if !all_seen {
+        list.clear();
+        return;
+    }
+    let owner = Cause::owner(None).text;
+    let mut out: Vec<Value> = Vec::with_capacity(list.len());
+    for mut c in list.drain(..) {
+        if c["code"] == "owner" {
+            c["text"] = json!(owner);
+        }
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    *list = out;
+}
+
 /// The status as an admin of some cars may see it, `sees` saying which cars: only their cars' ids (in `cars`,
 /// `version.stale_cars`, the history's `cars`), `car` only when it is theirs, only their cars' `errors`, and no
 /// count of the cars (`cars_done`, `cars_total`: they would count cars they do not see). A run with a car they do
 /// not see shows only their own car's progress while it is under way (`car_progress`), none while another is: the
 /// run's counts, speeds and time left add up the other cars'. What the car under way waits for, its switch and the
-/// worker are told only of their own car. Who started it (`by`) is not said: an account they may not be told of. The
-/// live `job` event of the full rebuild reaches them the same way.
+/// worker are told only of their own car. Who started it (`by`) is not said: an account they may not be told of; nor
+/// in `causes` (an admin's ask reads "Asked for by an admin"), which of a run, or a past one, with a car they do not
+/// see are none ([`causes_shown`]). The live `job` event of the full rebuild reaches them the same way.
 pub fn shown_for(sees: impl Fn(CarId) -> bool, mut v: Value) -> Value {
     let seen = |x: &Value| x.as_str().and_then(ids::parse_car).is_some_and(&sees);
     let hidden_now = !v["car"].is_null() && !seen(&v["car"]);
     let any_hidden = v["cars"].as_array().is_some_and(|a| a.iter().any(|x| !seen(x)));
+    if let Some(c) = v.get_mut("causes") {
+        causes_shown(c, !any_hidden);
+    }
     if hidden_now {
         // (what holds a car they do not see is that car's live work)
         v["waiting_for"] = Value::Null;
@@ -175,6 +201,9 @@ pub fn shown_for(sees: impl Fn(CarId) -> bool, mut v: Value) -> Value {
         for x in h.iter_mut() {
             let all_seen = x["cars"].as_array().is_some_and(|a| a.iter().all(&seen));
             keep(&mut x["cars"]);
+            if let Some(c) = x.get_mut("causes") {
+                causes_shown(c, all_seen);
+            }
             // (a past run with a car they do not see: its logs and how long it took are every car's; when it ended
             // is their car's too)
             if !all_seen {

@@ -309,6 +309,32 @@ class SomeCars(ServerCase):
         for cars, car in ((["c1", "c2"], "c1"), (["c1"], "c1"), (["c2"], "c2")):
             self.assertIsNone(shown_for(lambda c: c == "c1", dict(base, cars=cars, car=car))["by"], cars)
 
+    def test_8d_causes_name_no_one_and_no_other_cars_ask(self):
+        """Nor do the causes name who asked (another admin's ask reads "Asked for by an admin"), in the run or its
+        history; a run, or a past one, with a car they do not see has none (another car's ask)."""
+        from mockapi.resources.fullrebuild import shown_for
+        owner = lambda who: {"code": "owner", "text": f"Asked for by {who}", "link": None}  # noqa: E731
+        neutral = {"code": "owner", "text": "Asked for by an admin", "link": None}
+        gps = {"code": "gps_layout", "text": "The car's GPS layout changed: its positions are read again", "link": None}
+        update = {"code": "server_update", "text": "Server updated: made up", "link": "https://example.com/x"}
+        base = {"cars": ["c1"], "car": "c1", "cars_done": 0, "cars_total": 1, "errors": [], "by": "alice",
+                "version": {"stale_cars": []}, "logs": {"done": 1, "total": 2, "failed": 0},
+                "days": {"done": 0, "total": 0}, "bytes": {"done": 0, "total": 0, "copied": 0}, "car_progress": None,
+                "causes": [owner("alice"), owner("bob"), gps],
+                "history": [{"cars": ["c1"], "causes": [owner("alice"), gps], "started_ms": 1, "finished_ms": 2},
+                            {"cars": ["c1", "c2"], "causes": [update, gps, owner("bob")], "started_ms": 1,
+                             "finished_ms": 2}]}
+        sees = lambda c: c == "c1"  # noqa: E731
+        v = shown_for(sees, base)
+        self.assertEqual(v["causes"], [neutral, gps])
+        self.assertEqual(v["history"][0]["causes"], [neutral, gps])
+        self.assertEqual(v["history"][1]["causes"], [])
+        for name in ("alice", "bob", "Server updated"):
+            self.assertNotIn(name, repr(v), name)
+        mixed = shown_for(sees, dict(base, cars=["c1", "c2"]))
+        self.assertEqual(mixed["causes"], [])
+        self.assertNotIn("alice", repr(mixed))
+
     def test_8b_car_progress_of_a_running_run(self):
         sys = "/api/v1/system/full-rebuild"
         self.assertIsNone(self.c.get(sys)["car_progress"])
