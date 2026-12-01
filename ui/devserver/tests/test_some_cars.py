@@ -370,6 +370,8 @@ class SomeCars(ServerCase):
         self.assertEqual([e for e, _ in got].count("job"), 1, got)
         self.assertEqual([e for e, _ in got].count("connections"), 1, got)
         self.assertNotIn("9137", repr(got))
+        job = next(d for e, d in got if e == "job")
+        self.assertEqual((job["id"], job["status"]["state"]), ("", "idle"))
         self.assertNotIn("tesla:1", repr(got))
 
 

@@ -169,6 +169,10 @@ async fn another_cars_live_figures_send_an_admin_of_some_cars_no_frame() {
     assert_eq!(count("job"), 1, "{text}");
     assert_eq!(count("connections"), 1, "{text}");
     assert!(!text.contains("9137") && !text.contains("tesla:1"), "{text}");
+    // the full rebuild's job keeps its own id, "", as the event gives it to everyone
+    let job = text.lines().find(|l| l.starts_with("data: ") && l.contains("full_rebuild")).unwrap();
+    let job: Value = serde_json::from_str(&job["data: ".len()..]).unwrap();
+    assert_eq!((&job["id"], &job["status"]["state"]), (&json!(""), &json!("idle")), "{job}");
 }
 
 #[tokio::test]

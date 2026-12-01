@@ -183,12 +183,12 @@ impl Shown {
 }
 
 /// The full rebuild's live `job` event as an admin of some cars may see it: its status filtered
-/// ([`crate::resources::full_rebuild::shown_for`]) and the run's id only when the status names it (a run of none of
-/// their cars has none).
+/// ([`crate::resources::full_rebuild::shown_for`]), and its `id` the full rebuild's own `""` whatever the event
+/// carries (the run's id is in the status only when the status names it: a run of none of their cars has none).
 fn job_shown(access: &CarAccess, data: &Value) -> Value {
     let mut shown = data.clone();
     shown["status"] = crate::resources::full_rebuild::shown_for(|c| access.allows(c), shown["status"].take());
-    shown["id"] = shown["status"]["id"].clone();
+    shown["id"] = json!("");
     shown
 }
 
