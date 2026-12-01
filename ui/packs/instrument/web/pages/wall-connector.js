@@ -78,6 +78,9 @@ function carsField(cars, selected = []) {
 /** The Wall Connector section. Returns { el, load() } (load reads and paints; the page awaits it before ready()). */
 export function wallConnectorSection(ctx, { cars = [] } = {}) {
   const admin = ctx.admin;
+  // an admin of some cars reads only the connectors of their own cars, and changes none (a connector may charge any car)
+  const every = admin && ctx.me?.cars === 'all';
+  const lockNote = () => h('p', { class: 'note' }, icon('lock', 'ico--sm'), ' Only an admin who sees every car can add, change or remove a Wall Connector.');
   const body = h('div', { class: 'ta-body' });
   const headPill = h('span', { class: 'ta-head-pill' });
   const el = h('section', { class: 'si-section ta wc', id: 'wall-connector', 'aria-label': 'Wall Connector' },
@@ -123,7 +126,7 @@ export function wallConnectorSection(ctx, { cars = [] } = {}) {
     const items = ov.items || [];
     const [word, tone] = wcHeadline(items);
     replace(headPill, pill(word, { tone, lg: true }));
-    replace(body, h('div', { class: 'ta-grid' }, statusPanel(items), addPanel(items)), items.map(connectorPanel));
+    replace(body, h('div', { class: 'ta-grid' }, statusPanel(items), every ? addPanel(items) : h('div', { class: 'panel panel-pad' }, lockNote())), items.map(connectorPanel));
   }
 
   /* ---------- how it reads */
@@ -271,7 +274,7 @@ export function wallConnectorSection(ctx, { cars = [] } = {}) {
     return h('div', { class: 'panel panel-pad ta-account wc-conn', id: `wall-connector-${c.id}`, dataset: { state } },
       h('div', { class: 'ta-acc-head' },
         h('div', { class: 'ta-acc-title' }, h('h3', null, c.name), pill(st[0], { tone: st[1] }), h('span', { class: 'faint' }, code(c.host))),
-        h('div', { class: 'row ta-acc-acts' }, pauseBtn, editBtn, removeBtn)),
+        every ? h('div', { class: 'row ta-acc-acts' }, pauseBtn, editBtn, removeBtn) : null),
       st[2] ? h('p', { class: ['setting-note', bad && 'warn'] }, st[2]) : null,
       (c.alerts || []).length ? h('div', { class: 'wc-alerts' }, c.alerts.map((a) => h('p', { class: 'wc-alert', role: 'alert' }, icon('warn', 'ico--sm'), h('span', null, h('b', null, 'The Wall Connector reports an alert: '), a)))) : null,
       v ? h('div', { class: 'wc-now' }, h('span', { class: 'metric-label' }, v.contactor_closed ? 'Charging now' : 'Now'),

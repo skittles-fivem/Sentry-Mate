@@ -279,7 +279,8 @@ impl Store {
         let (p, l) = self.sessions_path(id);
         let mut f: SessionsFile = self.read(&p, &l)?;
         let x = f.sessions.iter_mut().find(|x| x.id == session).ok_or(StoreError::NotFound)?;
-        let before = if x.assigned { x.car } else { None };
+        // (the car said or kept before: taking a kept car back is a change too)
+        let before = x.car;
         x.car = car;
         x.assigned = car.is_some();
         self.write(&p, &l, &f)?;

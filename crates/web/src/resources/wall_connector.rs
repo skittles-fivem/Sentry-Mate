@@ -200,10 +200,26 @@ fn session_view(s: &Session) -> Value {
     })
 }
 
-async fn list(State(app): State<AppState>, Admin(_): Admin) -> ApiResult<Json<Value>> {
+/// Why an admin of some cars may not add, change, test or remove a Wall Connector.
+const EVERY_CAR: &str =
+    "Only an admin who sees every car can add, change or remove a Wall Connector: it may charge any car.";
+
+/// Whether `v` may read connector `c` here (its settings, reads and session log): an admin who sees every car each
+/// one, an admin of some cars one that names cars, all of them theirs (one that names no car, or another car, may
+/// have charged a car they do not see: its reads and sessions would say when).
+pub fn admin_sees(v: &Viewer, c: &Connector) -> bool {
+    v.sees_every_car() || (!c.cars.is_empty() && c.cars.iter().all(|car| v.sees(*car)))
+}
+
+/// Connector `id` for `v` ([`admin_sees`]): another answers as one that does not exist.
+fn seen(s: &WallConnectorService, v: &Viewer, id: &str) -> ApiResult<(Connector, wallconnector::Status)> {
+    s.get(id).ok().filter(|(c, _)| admin_sees(v, c)).ok_or_else(|| ApiError::not_found("no_such_wall_connector"))
+}
+
+async fn list(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<Json<Value>> {
     let s = svc(&app)?;
     app.blocking(move |_| {
-        let items: Vec<Value> = s.list().iter().map(|(c, st)| view(c, st)).collect();
+        let items: Vec<Value> = s.list().iter().filter(|(c, _)| admin_sees(&v, c)).map(|(c, st)| view(c, st)).collect();
         Ok(Json(json!({
             "items": items,
             "max": wallconnector::store::MAX_CONNECTORS,
@@ -214,10 +230,10 @@ async fn list(State(app): State<AppState>, Admin(_): Admin) -> ApiResult<Json<Va
     .await
 }
 
-async fn one(State(app): State<AppState>, Admin(_): Admin, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+async fn one(State(app): State<AppState>, Admin(v): Admin, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let s = svc(&app)?;
     app.blocking(move |_| {
-        let (c, st) = s.get(&id).map_err(failed)?;
+        let (c, st) = seen(&s, &v, &id)?;
         Ok(Json(view(&c, &st)))
     })
     .await
@@ -226,9 +242,10 @@ async fn one(State(app): State<AppState>, Admin(_): Admin, Path(id): Path<String
 /// `GET .../{id}/readings`: the recent reads, oldest first (at most [`wallconnector::poller::RING`]); each `{ t_ms,
 /// read, ok, error?, took_ms, values? }`, never a serial number. The incoming-data view of the integration lists
 /// these.
-async fn readings(State(app): State<AppState>, Admin(_): Admin, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+async fn readings(State(app): State<AppState>, Admin(v): Admin, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let s = svc(&app)?;
     app.blocking(move |_| {
+        seen(&s, &v, &id)?;
         let items = s.readings(&id).map_err(failed)?;
         Ok(Json(json!({ "items": items, "max": wallconnector::poller::RING })))
     })
@@ -238,13 +255,14 @@ async fn readings(State(app): State<AppState>, Admin(_): Admin, Path(id): Path<S
 /// `GET .../{id}/sessions?limit=`: the session log, newest first (50 by default, 1000 at most).
 async fn sessions(
     State(app): State<AppState>,
-    Admin(_): Admin,
+    Admin(v): Admin,
     Path(id): Path<String>,
     p: crate::Params,
 ) -> ApiResult<Json<Value>> {
     let limit = p.uint("limit", 1, 1000)?.unwrap_or(50) as usize;
     let s = svc(&app)?;
     app.blocking(move |_| {
+        seen(&s, &v, &id)?;
         let all = s.sessions(&id).map_err(failed)?;
         let items: Vec<Value> = all.iter().take(limit).map(session_view).collect();
         Ok(Json(json!({ "items": items, "total": all.len() })))
@@ -256,12 +274,13 @@ async fn sessions(
 /// power_kw, energy_wh, handle_temp_c }]`, at most 400; kept for the newest sessions only, empty on older ones).
 async fn session(
     State(app): State<AppState>,
-    Admin(_): Admin,
+    Admin(v): Admin,
     Path((id, session)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
     let n: u64 = session.parse().map_err(|_| ApiError::not_found("no_such_session"))?;
     let s = svc(&app)?;
     app.blocking(move |_| {
+        seen(&s, &v, &id)?;
         let x = s.session(&id, n).map_err(|e| match e {
             ServiceError::NotFound => ApiError::not_found("no_such_session"),
             e => failed(e),
@@ -325,6 +344,7 @@ fn describe(app: &AppState, c: &Connector) -> String {
 /// `POST /integrations/wall-connectors` `{ name, host, cars?, place?, confirm_password, code? }` (201).
 async fn add(State(app): State<AppState>, Admin(v): Admin, headers: HeaderMap, body: JsonBody) -> ApiResult<Response> {
     body.only(&["name", "host", "cars", "place", "confirm_password", "code"])?;
+    v.every_car(EVERY_CAR)?;
     let host = body.req_str("host")?.to_string();
     if wallconnector::http::host_ok(&host).is_none() {
         return Err(failed(ServiceError::BadHost));
@@ -357,6 +377,11 @@ async fn patch(
     body: JsonBody,
 ) -> ApiResult<Json<Value>> {
     body.only(&["version", "name", "host", "cars", "place", "paused", "confirm_password", "code"])?;
+    {
+        let (s, v, id) = (svc(&app)?, v.clone(), id.clone());
+        app.blocking(move |_| seen(&s, &v, &id).map(|_| ())).await?;
+    }
+    v.every_car(EVERY_CAR)?;
     let version = body.version()?;
     let host = body.str("host")?.map(str::to_string);
     if let Some(h) = &host
@@ -421,9 +446,10 @@ async fn remove(
     let version = body.version()?;
     let s = svc(&app)?;
     {
-        let (s, id) = (s.clone(), id.clone());
-        app.blocking(move |_| s.get(&id).map(|_| ()).map_err(failed)).await?;
+        let (s, v, id) = (s.clone(), v.clone(), id.clone());
+        app.blocking(move |_| seen(&s, &v, &id).map(|_| ())).await?;
     }
+    v.every_car(EVERY_CAR)?;
     reconfirm(&app, &v, &body, &headers).await?;
     let c = {
         let (s, id) = (s.clone(), id.clone());
@@ -438,6 +464,7 @@ async fn remove(
 /// or `{ ok: false, error: { code, message } }` (`no_api`: it answers 404, so it is no Gen 3 Wall Connector).
 async fn test(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> ApiResult<Json<Value>> {
     body.only(&["host"])?;
+    v.every_car(EVERY_CAR)?;
     let host = body.req_str("host")?.to_string();
     let Some(h) = wallconnector::http::host_ok(&host) else { return Err(failed(ServiceError::BadHost)) };
     let s = svc(&app)?;

@@ -444,8 +444,12 @@ async fn audit(State(app): State<AppState>, Admin(v): Admin, q: Params) -> ApiRe
         // newest first: skip what is newer than the period, stop at what is older; a filtered list reads on until
         // its page is full of matching entries
         'pages: loop {
-            let want =
-                if filter.any() { 200 } else { (paging.limit - items.len()).clamp(1, accounts::audit::MAX_PAGE) };
+            // (an admin of some cars skips the entries of other cars: read on in large pages, as a filtered list)
+            let want = if filter.any() || !v.sees_every_car() {
+                200
+            } else {
+                (paging.limit - items.len()).clamp(1, accounts::audit::MAX_PAGE)
+            };
             let (entries, page_next) = audit.list_at(want, cursor.as_deref())?;
             let n = entries.len();
             for (i, (at, e)) in entries.into_iter().enumerate() {

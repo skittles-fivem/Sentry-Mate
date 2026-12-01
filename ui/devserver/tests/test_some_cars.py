@@ -62,14 +62,21 @@ class SomeCars(ServerCase):
         self.assertEqual(sum(mine["totals"].values()), len(mine["connections"]))
         self.assertGreater(sum(every["totals"].values()), sum(mine["totals"].values()))
 
-    def test_3_live_connections_event_only_for_every_car(self):
+    def test_3_live_connections_event_filtered_for_some_cars(self):
         def heard(ev):
             return any(e["event"] == "connections" for e in ev)
-        ev = read_events(self.server.port, self.c.cookie, heard, seconds=6)
+        from .test_live_events import Ticking
+        with Ticking(self.server.app, 5_000):
+            # an admin of some cars hears it too, with their car's CAN Bridge row and the rows of no car alone
+            theirs = read_events(self.server.port, self.a.cookie, heard, seconds=8)
+            ev = read_events(self.server.port, self.c.cookie, heard, seconds=8)
         self.assertTrue(heard(ev))
-        # (the same wait, and nothing of the connections reaches an admin of some cars)
-        ev = read_events(self.server.port, self.a.cookie, lambda ev: False, seconds=6)
-        self.assertFalse(any(e["event"] == "connections" for e in ev))
+        every = next(e for e in ev if e["event"] == "connections")["data"]
+        self.assertTrue(any(c["kind"] == "tesla" for c in every["connections"]))
+        mine = next(e for e in theirs if e["event"] == "connections")["data"]
+        self.assertEqual({c["kind"] for c in mine["connections"]} - {"smo"}, {"tiles", "geocoding", "release_check"})
+        self.assertEqual([c["car"] for c in mine["connections"] if c["kind"] == "smo"], ["c1"])
+        self.assertEqual(sum(mine["totals"].values()), len(mine["connections"]))
 
     def test_4_health(self):
         every = self.c.get("/api/v1/system/health")
@@ -126,3 +133,35 @@ class SomeCars(ServerCase):
         # the admin of every car sees every connector and session
         self.c.json("PUT", path(unk), {"car": "c3"})
         self.c.json("PUT", path(unk), {"car": None})
+
+
+class SomeCarsWallConnectors(ServerCase):
+    """An admin of some cars reads only the Wall Connectors that name cars, all of them theirs, and changes none."""
+
+    BASE = "/api/v1/integrations/wall-connectors"
+    a = None
+
+    def setUp(self):
+        if self.a is None:
+            type(self).a = self.limited_admin("fleet-wc")
+
+    def test_1_reads_only_their_own_cars_connectors(self):
+        every = {w["id"]: w for w in self.c.get(self.BASE)["items"]}
+        mine = {w["id"] for w in self.a.get(self.BASE)["items"]}
+        want = {i for i, w in every.items() if w["cars"] and all(c == "c1" for c in w["cars"])}
+        self.assertEqual(mine, want)
+        hidden = [i for i in every if i not in mine]
+        self.assertTrue(hidden)
+        for i in hidden:
+            for path in (f"{self.BASE}/{i}", f"{self.BASE}/{i}/readings", f"{self.BASE}/{i}/sessions"):
+                self.a.error("GET", path, 404, "no_such_wall_connector")
+        for n in self.a.get("/api/v1/notices")["items"]:
+            self.assertFalse(n["code"].startswith("wall_connector_"), n)
+
+    def test_2_changes_none(self):
+        mine = [w["id"] for w in self.a.get(self.BASE)["items"]]
+        self.a.error("POST", self.BASE, 403, "not_allowed", body={"name": "X", "host": "192.0.2.77", "confirm_password": "x"})
+        self.a.error("POST", self.BASE + "/test", 403, "not_allowed", body={"host": "192.0.2.77"})
+        for i in mine:
+            self.a.error("PATCH", f"{self.BASE}/{i}", 403, "not_allowed", body={"version": 1, "paused": True})
+
