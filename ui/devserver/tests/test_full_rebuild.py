@@ -123,6 +123,29 @@ class FullRebuildPlanned(ServerCase):
         self.c.error("PATCH", "/api/v1/system/full-rebuild", 409, "full_rebuild_not_running", body={"when": "now"})
 
 
+class FullRebuildPlannedAskedAgain(ServerCase):
+    server_args = {"full_rebuild": "planned"}
+    # (the planned run's cars take six hours each here)
+    PER = 6 * 60 * MIN
+
+    def test_a_car_asked_for_again_after_its_turn_has_a_turn_of_its_own(self):
+        """An admin's ask for one car of the plan has it go first (each other car keeps its grace); asked for again
+        once done, it is added with a turn of its own after the others: the run reads, and is not done before it."""
+        sys = "/api/v1/system/full-rebuild"
+        first = self.c.json("POST", "/api/v1/cars/c2/full-rebuild", {"confirm_password": PW}, expect=202)
+        self.assertEqual(first["car"], "c2")
+        self.server.app.clock.advance(self.PER + MIN)
+        again = self.c.json("POST", "/api/v1/cars/c2/full-rebuild", {"confirm_password": PW}, expect=202)
+        n = len(again["cars"])
+        self.assertEqual((again["cars"].count("c2"), again["state"]), (2, "running"), again)
+        # the cars before it, one turn each, then its own
+        self.server.app.clock.advance((n - 2) * self.PER + MIN)
+        s = self.c.get(sys)
+        self.assertEqual((s["state"], s["car"], s["cars_done"]), ("running", "c2", n - 1), s)
+        self.server.app.clock.advance(self.PER)
+        self.assertEqual(self.c.get(sys)["state"], "done")
+
+
 class FullRebuildPaused(ServerCase):
     server_args = {"full_rebuild": "paused"}
 

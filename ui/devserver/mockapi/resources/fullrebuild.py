@@ -656,6 +656,9 @@ def _start(req, cars, scope):
                 if cause not in pending[0]["causes"]:
                     pending[0]["causes"].append(cause)
             else:
+                if j.get("slots"):
+                    # (its turn after the last car's, the turns set apart kept as they were)
+                    j["slots"].append(max(_clock(req, j), j["slots"][-1] + j["per_car_ms"]))
                 j["cars"].append(c)
                 parts.append({"car": c, "taken_ms": req.now, "reason": "owner", "causes": [cause], "audited": False})
         if scope == "all":
