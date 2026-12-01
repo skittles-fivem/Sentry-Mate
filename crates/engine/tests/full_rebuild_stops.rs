@@ -1736,3 +1736,68 @@ fn a_key_taken_from_its_car_and_a_crash_before_its_samples_went_the_next_look_ta
         assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
     });
 }
+
+/// A rebuild of a period that no drive or charge crosses the end of, when it began: a drive that does is worked on
+/// between two parts of its clearing (its log uploaded late). The part that ends at the period's end takes out the
+/// drive and keeps its seconds after the end, so the rebuild's mark says so as that part is cleared (the drive's head
+/// worked on a log at a time after the clearing, as when the drive was there from the start), never what it said
+/// before the late log came.
+#[test]
+fn a_drive_across_the_periods_end_made_between_two_parts_of_its_clearing_is_on_the_rebuild_mark() {
+    use std::sync::Mutex;
+    let rt = rt();
+    rt.block_on(async {
+        // (parts of ten minutes: the forty minutes of logs are cleared in four, the period's end in a fifth)
+        let k = Arc::new(kit_with(Options { workers: 2, clear_part_ms: 10 * 60_000, ..Options::default() }));
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        assert_eq!(tokio::task::block_in_place(|| decoded(&e, car)), N as usize);
+        // the late drive: a minute an hour after the first log, moving for its first fifty seconds; the period ends
+        // thirty seconds into it
+        let late_at = T0_MS + 3_600_000;
+        let to = late_at + 30_000;
+        let (name, log, side) = minute_at(late_at, N, Minute::Drive);
+        let key = format!("car/{car}/rebuild");
+        let marks: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+        let parts = Arc::new(AtomicU64::new(0));
+        let (k2, p2, m2) = (k.clone(), parts.clone(), marks.clone());
+        k.engine.clear_part_hook_for_tests(Some(Arc::new(move |_| {
+            // after the first part: the late log uploaded and worked on, as a worker does
+            if p2.fetch_add(1, Ordering::SeqCst) == 0 {
+                let k3 = k2.clone();
+                let (n, log, side) = (name.clone(), log.clone(), side.clone());
+                std::thread::spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                    rt.block_on(async {
+                        upload(&k3, &n, &log).await;
+                        upload(&k3, &format!("{n}.json"), &side).await;
+                    });
+                })
+                .join()
+                .unwrap();
+                k2.engine.work_log_for_tests(KEY, &name).unwrap();
+            }
+            // the mark as each part left it
+            let v = k2.db.kv().get("engine", &key).unwrap().map(|v| serde_json::from_slice(&v).unwrap());
+            m2.lock().unwrap().push(v.unwrap_or(serde_json::Value::Null));
+        })));
+        let scope = engine::Scope { car: Some(car), from_ms: Some(T0_MS), to_ms: Some(to) };
+        let job = e.rebuild(scope).unwrap();
+        e.idle().await;
+        k.engine.clear_part_hook_for_tests(None);
+        let job = e.job(job.id).unwrap();
+        assert_eq!(job.status, engine::JobStatus::Done, "{job:#?}");
+        let marks = marks.lock().unwrap().clone();
+        assert!(marks.len() >= 2, "cleared in {} parts", marks.len());
+        let first = &marks[0];
+        assert_eq!(first["end_clear"], serde_json::json!(true), "no drive across the end at first: {first}");
+        let last = marks.last().unwrap();
+        assert_eq!(last["end_clear"], serde_json::json!(false), "the late drive across the end: {last}");
+        let cut = last["cut_from_ms"].as_u64().unwrap_or_else(|| panic!("no drive across the end on {last}"));
+        assert!((late_at..to).contains(&cut), "the drive across the end from {cut}");
+        assert_eq!(tokio::task::block_in_place(|| decoded(&e, car)), N as usize + 1);
+        assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+    });
+}

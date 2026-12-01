@@ -597,48 +597,54 @@ impl Engine {
             }
             // (the narrow rebuilds asked for up to now are done by this one; one asked for meanwhile is not)
             let (gen_p, gen_i) = (records::redo(db, car, Redo::Positions)?, records::redo(db, car, Redo::Inputs)?);
-            let mut window = (from_ms, to_ms);
             // (the car's clearing is this job's from its mark on until it says cleared: a look at the car that comes
             // meanwhile leaves it to the job, never clears it again over what the job has made again)
             let gate = self.clear_gate(car);
             let clearing = self.hold_clear_gate(car, &gate);
-            let mut mark = {
+            {
                 let l = self.car_lock(car);
                 let _held = lock(&l);
-                // (before the clearing: it takes the row away that tells)
+                // (before the clearing: it takes the row away that tells; worked out again as the part that ends at
+                // the period's end is cleared, should a log worked on meanwhile have made a drive or charge across it)
                 let cut_from_ms = if to_ms == u64::MAX { None } else { self.cut_from(car, to_ms)? };
                 let end_clear = to_ms == u64::MAX || cut_from_ms.is_none();
                 let mark = RebuildMark { from_ms, to_ms, started_ms, cleared: false, end_clear, cut_from_ms };
                 records::put_rebuild_mark(db, car, Some(&mark))?;
-                mark
-            };
+            }
             // (a part at a time, the car let go between them: the whole history's clearing held it for long)
             if !self.clear_in_parts(car, from_ms, to_ms, started_ms)? {
                 // a full rebuild switched the car meanwhile (its mark went with its history): it made all of it again
                 tracing::info!("car {car}: switched by its full rebuild while its rebuild cleared it; left to that");
                 continue;
             }
-            {
+            let window = {
                 let l = self.car_lock(car);
                 let _held = lock(&l);
-                // (the mark as it is now: gone or another's, a full rebuild switched the car after the last part)
-                if records::rebuild_mark(db, car)?.is_none_or(|m| m.started_ms != started_ms) {
+                // (the mark as it is now: gone or another's, a full rebuild switched the car after the last part; its
+                // window grown over a damaged file, or its end's drive worked out again by the clearing)
+                let Some(mut mark) = records::rebuild_mark(db, car)?.filter(|m| m.started_ms == started_ms) else {
                     continue;
-                }
-                window = records::rebuild_mark(db, car)?.map_or(window, |m| (m.from_ms, m.to_ms));
+                };
                 // (a window grown over a damaged file: its end is another)
-                if records::rebuild_mark(db, car)?.is_some_and(|m| (m.from_ms, m.to_ms) != (from_ms, to_ms)) {
+                if (mark.from_ms, mark.to_ms) != (from_ms, to_ms) {
                     mark.end_clear = false;
                     mark.cut_from_ms = None;
                 }
                 mark.cleared = true;
                 records::put_rebuild_mark(db, car, Some(&mark))?;
-            }
-            // (the job's look at the car below reads it afresh: a look left to the job meanwhile is that one)
-            clearing.then_look();
+                (mark.from_ms, mark.to_ms)
+            };
+            // (the job's look at the car below reads it afresh: a look left to the job meanwhile is that one; asked
+            // for again should the job's look fail)
+            let owed = clearing.then_look();
             // (what was cleared is cleared by now: a repair that came before this is covered by it)
             let cleared_ms = now_ms();
-            self.reconcile_car(car, Some(st))?;
+            if let Err(e) = self.reconcile_car(car, Some(st)) {
+                if owed {
+                    self.reconcile(Some(car));
+                }
+                return Err(e);
+            }
             if st.cancelled() {
                 // the car's window is cleared: the logs this job did not reach are worked on now, in the background
                 // (only those: what it redid is kept)
@@ -679,7 +685,7 @@ impl Engine {
 
     /// Where the earliest drive or charge worked out from logs that goes on across `t` (begun before it, ended
     /// after it) began; `None` where none does.
-    fn cut_from(&self, car: CarId, t: u64) -> Result<Option<u64>> {
+    pub(crate) fn cut_from(&self, car: CarId, t: u64) -> Result<Option<u64>> {
         fn cut<T: db::Item>(db: &db::Db, car: CarId, t: u64) -> Result<Option<u64>> {
             let q = db::Query {
                 limit: 10,

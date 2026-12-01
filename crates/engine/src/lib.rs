@@ -1341,20 +1341,29 @@ pub(crate) struct Clearing<'g> {
 }
 
 impl Clearing<'_> {
-    /// Lets the gate go, its holder about to look at the car afresh: a look owed is that one.
-    pub(crate) fn then_look(mut self) {
+    /// Lets the gate go, its holder about to look at the car afresh: a look owed is that one. Returns whether a look
+    /// was owed: the holder asks for it again ([`Engine::reconcile`]) should its own look fail.
+    #[must_use]
+    pub(crate) fn then_look(mut self) -> bool {
         self.looks = true;
+        self.let_go()
+    }
+
+    /// Lets the gate go; whether a look was owed (no longer: the caller asks for it, or looks itself).
+    fn let_go(&mut self) -> bool {
+        let mut owed = lock(&self.e.inner.clear_owed);
+        drop(self.held.take());
+        owed.remove(&self.car)
     }
 }
 
 impl Drop for Clearing<'_> {
     fn drop(&mut self) {
-        let owed = {
-            let mut owed = lock(&self.e.inner.clear_owed);
-            drop(self.held.take());
-            owed.remove(&self.car)
-        };
-        if owed && !self.looks {
+        // (let go already by `then_look`: nothing owed since, the gate free)
+        if self.held.is_none() {
+            return;
+        }
+        if self.let_go() && !self.looks {
             self.e.reconcile(Some(self.car));
         }
     }

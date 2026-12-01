@@ -1611,7 +1611,7 @@ impl Engine {
     /// samples read and fused on their own with it ([`Engine::fuse_planned`]); no hold of the car reads or fuses
     /// more than a slice's samples. The window is carried from slice to slice while nothing else wrote the car
     /// between them; else (a live log came) the rest of the note gets its window from the rows as they are then, as
-    /// any noted span does, and keeps the plan.
+    /// any noted span does, and its plan worked out again over that window.
     pub(crate) fn rebuild_noted(&self, car: CarId, which: Noted) -> Result<()> {
         let db = &self.inner.db;
         let (get, put): (SpansGet, SpansPut) = match which {
@@ -1629,6 +1629,8 @@ impl Engine {
         let mut going: Option<(u64, u64, u64, Span, db::Version)> = None;
         // (its plan of the GPS fixes, worked out over all of it, its word noted yet or not)
         let mut planned: Option<(WindowPlan, bool)> = None;
+        // (plans worked out since a slice was last built with one: each made stale by live data before its use)
+        let mut unused = 0u32;
         loop {
             if self.full_wants_car(car) {
                 return Ok(());
@@ -1643,27 +1645,40 @@ impl Engine {
                 return put(db, car, &[]);
             }
             let mut meta = records::meta(db, car)?;
-            let (start, from, to) = match going.take() {
-                Some((at, start, to, note, seen)) if note == (a, b) && seen == db.version(car) => (start, at, to),
+            // (the window carried on, nothing else having written the car since the last slice or its plan)
+            let (carried, start, from, to) = match going.take() {
+                Some((at, start, to, note, seen)) if note == (a, b) && seen == db.version(car) => (true, start, at, to),
                 _ => {
                     let (from, to) = self.window_of(car, &meta, a, b)?;
-                    (from, from, to)
+                    (false, from, from, to)
                 }
             };
             let long = slice != 0 && to.saturating_sub(from) > slice.saturating_add(guard);
             // A window built in slices: which input's fixes are trusted and which runs of fixes are kept is decided
             // over all of it, as built whole, worked out first a stretch at a time, the car let go between them
             // (never all of its samples read and fused under the car's lock, nor kept), then each slice read and
-            // fused on its own with it. Kept from slice to slice, also when live data came between two (the rest of
-            // the window then as the rows are: its new seconds fused with the plan as it is, none of them read
-            // again for it); worked out again only for a window that starts before or after it.
-            if long && planned.as_ref().is_none_or(|(w, _)| from < w.from || from >= w.to) {
+            // fused on its own with it. The plan is kept only for the window it was worked out for, carried on
+            // unchanged: a window of another span of the note, or the rest of one after live data came (its new
+            // fixes in no run planned, its word not on them; the live log's rows, fused as they should be, would be
+            // written over), has its own worked out. (Should live data come during each of a few plans in a row, the
+            // last is kept for the rest of its window, its new seconds fused with it as it is: the car's live data
+            // never keeps its window from being built.)
+            let replan = match planned.as_ref() {
+                None => true,
+                Some(_) if carried => false,
+                Some((w, _)) => unused < 3 || from < w.from || from >= w.to,
+            };
+            if long && replan {
                 going = Some((from, start, to, (a, b), db.version(car)));
                 drop(by);
                 drop(held);
                 let Some(plan) = self.plan_window(car, start, to)? else { return Ok(()) };
                 planned = Some((WindowPlan { from: start, to, plan }, false));
+                unused += 1;
                 continue;
+            }
+            if long {
+                unused = 0;
             }
             let whole = match planned.as_mut() {
                 Some((w, noted)) if long => {
@@ -1713,6 +1728,17 @@ impl Engine {
 
     /// One car's comparison; `job` counts progress and can stop it.
     pub(crate) fn reconcile_car(&self, car: CarId, job: Option<&crate::jobs::JobState>) -> Result<()> {
+        // (a look left to this one while it cleared the car, and this one then failing: asked for again, never lost)
+        let mut owed = false;
+        let r = self.look_at_car(car, job, &mut owed);
+        if r.is_err() && owed {
+            self.reconcile(Some(car));
+        }
+        r
+    }
+
+    /// [`Engine::reconcile_car`]; `owed` set where a look left to this one was owed.
+    fn look_at_car(&self, car: CarId, job: Option<&crate::jobs::JobState>, owed: &mut bool) -> Result<()> {
         let _hot = crate::hot::Keep::new(self);
         let db = &self.inner.db;
         let rt = self.handle()?;
@@ -1759,7 +1785,7 @@ impl Engine {
                 }
             }
             // (the car is read afresh below, after the gate: a look left to this one is this one)
-            clearing.then_look();
+            *owed = clearing.then_look();
         }
         // windows a crash left between their writing and their rebuild
         if left_to_full() {
@@ -2165,6 +2191,12 @@ impl Engine {
                 if at > from_ms {
                     self.unrecord_across(car, from_ms, at)?;
                 }
+                // (the part that ends at the period's end: a log worked on since the mark was put may have made a drive
+                // or charge across that end, which this part takes out and keeps its samples past the end of; the
+                // mark tells the look after the clearing, as it told of one there before)
+                if end == to_ms && to_ms != u64::MAX {
+                    self.mark_cut_at_end(car, from_ms, to_ms)?;
+                }
                 let (x, y) = self.clear_part(car, at, end)?;
                 (lo, hi) = (lo.min(x), hi.max(y));
                 at = end;
@@ -2181,6 +2213,26 @@ impl Engine {
         }
         self.clear_done(car, lo, hi)?;
         Ok(true)
+    }
+
+    /// The rebuild mark's drive or charge across its period's end (`cut_from_ms`, `end_clear`) as the car is now,
+    /// its lock held, just before the part that ends there is cleared: the earliest of the one found when the mark was
+    /// put and one a log worked on between the parts made since. Not for a window grown over a damaged file (its end
+    /// is another: neither is kept).
+    fn mark_cut_at_end(&self, car: CarId, from_ms: u64, to_ms: u64) -> Result<()> {
+        let db = &self.inner.db;
+        let Some(mut m) = records::rebuild_mark(db, car)? else { return Ok(()) };
+        if m.cleared || (m.from_ms, m.to_ms) != (from_ms, to_ms) || !(m.end_clear || m.cut_from_ms.is_some()) {
+            return Ok(());
+        }
+        let Some(now) = self.cut_from(car, to_ms)? else { return Ok(()) };
+        let cut = m.cut_from_ms.map_or(now, |c| c.min(now));
+        if m.cut_from_ms != Some(cut) || m.end_clear {
+            m.cut_from_ms = Some(cut);
+            m.end_clear = false;
+            records::put_rebuild_mark(db, car, Some(&m))?;
+        }
+        Ok(())
     }
 
     /// Takes out the records of the logs that start in `[from_ms, at)` and go on past `at` (their span, or their
