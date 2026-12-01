@@ -1214,7 +1214,7 @@ def car_storage(req):
                                      "sources": SRC.refs_of(src, None)})
     elif req.ds.exists(req.car):
         tot = dict(SYNTHETIC_BYTES)
-    items, nxt = page(req, rows, key=lambda x: (x["date"], x["series"]), reverse=True)
+    items, nxt = page(req, rows, key=lambda x: (x["date"], x["series"]), reverse=True, zoned=True)
     kinds = [{"kind": k, "label": lab, "bytes": tot.get(k, 0)} for k, lab, _ in CAR_KINDS]
     return {"car": req.car, "time_zone": tz, "kinds": kinds, "total_bytes": sum(tot.values()), "items": items,
             "next": nxt}

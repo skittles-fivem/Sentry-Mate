@@ -224,14 +224,17 @@ class Req:
         if v != current:
             raise stale_version(current)
 
-    def fingerprint(self):
-        """A short hash of the filters, so a cursor is only used with the filters it came from."""
+    def fingerprint(self, zoned=False):
+        """A short hash of the filters, so a cursor is only used with the filters it came from. `zoned`: a list over
+        days in the viewer's own zone (as the real server's e.zone_sig()), whose cursor is refused in another zone."""
         parts = []
         for k in sorted(self.query):
             if k in ("after", "limit", "format", "offset", "at_ms"):
                 continue
             parts.append(k + "=" + ",".join(self.query[k]))
         parts.append(self.path)
+        if zoned:
+            parts.append("zone=" + (self.viewer_zone() or ""))
         return hashlib.blake2b("&".join(parts).encode(), digest_size=4).hexdigest()
 
 
@@ -273,12 +276,13 @@ def bad_cursor():
     return bad_input({"after": "Not a cursor this server gave out."})
 
 
-def page(req, rows, key, reverse=False, limit=None):
+def page(req, rows, key, reverse=False, limit=None, zoned=False):
     """One page of `rows` sorted by `key(row)` (a tuple). Returns (items, next).
 
-    CSV answers carry every matching row (no paging), from `after` on when it is given.
+    CSV answers carry every matching row (no paging), from `after` on when it is given. `zoned`: the rows are days
+    in the viewer's own zone, so a cursor made in another zone is refused (Req.fingerprint).
     """
-    fp = req.fingerprint()
+    fp = req.fingerprint(zoned)
     after = req.q("after")
     ck = decode_cursor(after, fp) if after else None
     keyed = sorted(((key(r), r) for r in rows), key=lambda x: x[0])

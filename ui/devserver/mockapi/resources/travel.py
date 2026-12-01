@@ -288,7 +288,7 @@ def days(req):
             if lab not in e["places"]:
                 e["places"].append(lab)
     rows = list(per.values())
-    items, nxt = page(req, rows, key=lambda x: (x["date"], -int(x["car"][1:])), reverse=True)
+    items, nxt = page(req, rows, key=lambda x: (x["date"], -int(x["car"][1:])), reverse=True, zoned=True)
     return {"cars": car_ids, "city": f["city"], "items": items, "next": nxt}
 
 

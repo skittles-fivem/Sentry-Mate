@@ -290,7 +290,7 @@ def get_capacity(req):
         key = lambda q: (q["odometer_km"], q["t_ms"])  # noqa: E731
     else:
         key = lambda q: (q["t_ms"],)  # noqa: E731
-    items, nxt = page(req, rows, key=key)
+    items, nxt = page(req, rows, key=key, zoned=True)
     out.update({"items": items, "next": nxt, "trend": trend})
     return out
 

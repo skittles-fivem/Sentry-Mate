@@ -244,7 +244,7 @@ def statistics(req):
         h = req.ds.history(cid)
         if h is not None:
             rows += stat_rows(req, h, kind, a, b)
-    items, nxt = page(req, rows, key=lambda x: (-x["period_start_ms"], int(x["car"][1:])))
+    items, nxt = page(req, rows, key=lambda x: (-x["period_start_ms"], int(x["car"][1:])), zoned=True)
     out = {"period": kind, "items": items, "next": nxt}
     if "car" in req.params:
         out.update({"car": req.car, "time_zone": req.day_tz()})
@@ -278,7 +278,7 @@ def mileage(req):
     end = min(b, req.now)
     o0, o1 = derive.odo_at(h, lo), derive.odo_at(h, end - 1)
     days = derive.days_between(lo, end)
-    page_items, nxt = page(req, items, key=lambda x: (x["period_start_ms"],))
+    page_items, nxt = page(req, items, key=lambda x: (x["period_start_ms"],), zoned=True)
     out.update({"items": page_items, "next": nxt,
                 "projection": {"km_per_year": r((o1 - o0) / days * 365.25, 0) if days >= 7 and o0 is not None else None,
                                "basis_days": r(days, 1)}})

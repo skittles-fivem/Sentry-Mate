@@ -69,6 +69,26 @@ class ViewerDays(ServerCase):
             self.assertEqual(r["time_zone"], car_zone)
             self.assertTrue(r["period_start_ms"] == NOW - 6 * DAY or is_midnight(r["period_start_ms"], car_zone))
 
+    def test_a_cursor_over_days_is_refused_in_another_zone(self):
+        # as the real server: the days' lists name the viewer's zone in their cursor (400 on after in another)
+        period = f"from_ms={NOW - 20 * DAY}&to_ms={NOW}"
+        for path in (f"/api/v1/cars/c1/statistics?period=day&{period}", f"/api/v1/cars/c1/mileage?group=day&{period}",
+                     f"/api/v1/cars/c1/storage?{period}"):
+            self.c.json("PATCH", "/api/v1/me/preferences", {"time_zone": NZ})
+            nxt = self.c.get(f"{path}&limit=1")["next"]
+            self.assertTrue(nxt, path)
+            self.c.get(f"{path}&limit=1&after={nxt}")  # the same zone takes it
+            self.c.json("PATCH", "/api/v1/me/preferences", {"time_zone": LA})
+            e = self.c.get(f"{path}&limit=1&after={nxt}", expect=400)["error"]
+            self.assertEqual((e["code"], "after" in e["fields"]), ("bad_input", True), path)
+            self.c.json("PATCH", "/api/v1/me/preferences", {"time_zone": None})
+            self.c.get(f"{path}&limit=1&after={nxt}", expect=400)  # Automatic is another zone too
+        # a list that is not over days keeps its cursor across zones, as the server's
+        self.c.json("PATCH", "/api/v1/me/preferences", {"time_zone": NZ})
+        nxt = self.c.get(f"/api/v1/cars/c1/drives?{period}&limit=1")["next"]
+        self.c.json("PATCH", "/api/v1/me/preferences", {"time_zone": LA})
+        self.c.get(f"/api/v1/cars/c1/drives?{period}&limit=1&after={nxt}")
+
     def test_today_counts_from_the_viewers_midnight(self):
         self.c.json("PATCH", "/api/v1/me/preferences", {"time_zone": NZ})
         ov = self.c.get("/api/v1/integrations/overview")
