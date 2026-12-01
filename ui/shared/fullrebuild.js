@@ -275,6 +275,13 @@ export function speedText(speed) {
   return `${rate} · most of the time: ${stage} (${Math.round(speed.stage_share_pct)} %)`;
 }
 
+/** The Rebuild speed line's words, or null when it has none: 'Measuring…' until the server has two readings, for an account
+ * that sees every car. One that does not is never sent the speed (it is the server's whole decoding, any car's): no line.
+ */
+export function speedLine(speed, every) {
+  return speedText(speed) || (every ? 'Measuring…' : null);
+}
+
 /**
  * The progress panel's lines, always the same eight in the same order (`label`, `text`; an empty text keeps the
  * line's room): State, Step, Logs decoded, Days, Data, Speed and time left, Last progress, Why (what started it:

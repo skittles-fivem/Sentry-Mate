@@ -48,7 +48,7 @@ import { gpsLayoutSection, hasCanData } from '../shared/gpsfit.js';
 import { confirmDialog } from '../core/dialog.js';
 import { follow, carOf, onRows, FALLBACK_POLL_MS } from '../shared/live.js';
 import { morph, morphChildren, keepEl } from '../core/morph.js';
-import { rowText as frRowText, held as frHeld, cancelling as frCancelling, speedText } from '../shared/fullrebuild.js';
+import { rowText as frRowText, held as frHeld, cancelling as frCancelling, speedLine } from '../shared/fullrebuild.js';
 import { unsignedLogs } from './unsigned-logs.js';
 
 // every log of the car as the CAN Bridge app is told it now (`sentry-mate log-checks --car` prints the same)
@@ -319,9 +319,11 @@ async function mountCar(ctx) {
       rebuildVal.textContent = lastPending ? 'Running' : 'Nothing pending';
       speed = lastSpeed;
     }
-    speedVal.textContent = speedText(speed) || 'Measuring…';
+    // (none for an account that does not see every car: the speed is the server's whole decoding, never sent to it)
+    const line = speedLine(speed, ctx.me?.cars === 'all');
+    speedVal.textContent = line || '';
     const row = speedVal.closest('.kv-row');
-    if (row) row.hidden = !runs;
+    if (row) row.hidden = !runs || line === null;
   }
 
   // the figures follow the car's `health` events; its endpoint is read at the start, after a reconnect and, only

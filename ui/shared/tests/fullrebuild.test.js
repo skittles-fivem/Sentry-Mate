@@ -165,3 +165,10 @@ test('a car waiting for its turn is not stalled, however long the other car\'s t
   assert.equal(F.tone(queued, NOW), 'wait');
   assert.doesNotMatch(F.lines(queued, NOW)[0].text, /no progress/);
 });
+
+test('the Rebuild speed line is measuring for an account that sees every car, and none for another (never sent it)', () => {
+  const speed = { logs_per_s: 147, stage: 'samples', stage_share_pct: 72 };
+  assert.equal(F.speedLine(speed, true), '147 logs/s · most of the time: working out their samples (72 %)');
+  assert.equal(F.speedLine(null, true), 'Measuring…');
+  assert.equal(F.speedLine(null, false), null);
+});
