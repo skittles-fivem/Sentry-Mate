@@ -908,6 +908,20 @@ pub(crate) fn received_of(e: &Engine, c: &model::Car, meta: &records::CarMeta) -
     meta.received_ms().max(e.inner.live.arrived_ms(c.id)).max(uploaded)
 }
 
+/// When a value of the Now was recorded: its own time in `times` (field name -> ms). A value with no time of its own
+/// next to values that have one was kept from some older reading whose time was lost (a Now adopted without its
+/// times): it must never look fresh, so it is put one [`STALE_MS`] before the Now (old for every age shown or
+/// dimmed, and past the charge figures' freshness), never at the Now's own time. It is kept, not dropped: an old
+/// reading still tells more than a blank, and the age says how far to trust it. A Now with no times at all (one
+/// reading, or one nobody tracked per value) is as old as the Now itself, as everywhere else in this view.
+fn value_time(times: &std::collections::BTreeMap<String, u64>, field: &str, at: u64) -> u64 {
+    match times.get(field) {
+        Some(t) => *t,
+        None if times.is_empty() => at,
+        None => at.saturating_sub(STALE_MS),
+    }
+}
+
 /// The car's Now.
 pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
     let c = car_of(e, car)?;
@@ -924,7 +938,7 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
     let times = records::now_at(db, car)?;
     let from = records::now_from(db, car)?;
     let origin = |f: &str| from.get(f).map_or(model::Origin::Smo, |i| model::Origin::from(*i));
-    let t = |f: &str| At(times.get(f).copied().unwrap_or(at), origin(f));
+    let t = |f: &str| At(value_time(&times, f, at), origin(f));
     let tm = |f: &str| t(f).0;
     // each API input's newest values beside its samples, while they are the car's newest, in the order inputs win
     let fresh = |m: &tesla::ApiMeta| m.at_ms > 0 && m.at_ms + STALE_MS >= at;

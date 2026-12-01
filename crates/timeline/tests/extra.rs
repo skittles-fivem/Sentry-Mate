@@ -319,3 +319,49 @@ fn a_speed_limit_waits_for_the_cars_units() {
     assert_eq!(s[&2].extra.speed_limit_kph, None, "kph or mph: not known yet");
     assert_eq!(s[&6].extra.speed_limit_kph, Some(80.0));
 }
+
+/// A frame of raw bytes (not built from values) `t_s` seconds after T0, through the decoder and the sample builder.
+fn raw(b: &mut Bench, t_s: f64, bus: u8, id: u32, bytes: [u8; 8]) {
+    let mut data = [0u8; 64];
+    data[..8].copy_from_slice(&bytes);
+    let frame =
+        logfmt::Frame { time_us: common::T0 * 1000 + (t_s * 1e6) as u64, bus, id, extended: false, len: 8, data };
+    b.builder.feed(&mut b.decoder, &frame);
+}
+
+#[test]
+fn the_battery_coolant_inlet_from_the_raw_bytes_of_0x321() {
+    let mut b = Bench::new();
+    // (the first second of a log is never a sample)
+    raw(&mut b, 0.5, 0, 0x332, [0; 8]);
+    // 10 bits from bit 0, little endian, 0.125 °C a bit from -40 °C: 0x196 = 406 is 10.75 °C, 0x1F0 = 496 is 22 °C,
+    // 0x3FF = 1023 is SNA
+    raw(&mut b, 1.5, 0, 0x321, [0x96, 0x01, 0, 0, 0, 0, 0, 0]);
+    raw(&mut b, 2.5, 0, 0x321, [0xF0, 0x01, 0, 0, 0, 0, 0, 0]);
+    raw(&mut b, 3.5, 0, 0x321, [0xFF, 0x03, 0, 0, 0, 0, 0, 0]);
+    raw(&mut b, 4.5, 0, 0x332, [0; 8]);
+    let s = b.finish();
+    assert_eq!(s[&1].extra.battery_inlet_c, Some(10.75));
+    assert_eq!(s[&2].extra.battery_inlet_c, Some(22.0));
+    assert_eq!(s[&3].extra.battery_inlet_c, None, "1023 is SNA, not a reading");
+}
+
+#[test]
+fn the_battery_coolant_inlet_is_gone_after_its_hold_when_0x321_stops_while_0x332_goes_on() {
+    let mut b = Bench::new();
+    for s in 0..15 {
+        let t = f64::from(s) + 0.5;
+        // 0x321 for the first four seconds only; 0x332 (the pack's brick figures) every second
+        if (1..4).contains(&s) {
+            raw(&mut b, t, 0, 0x321, [0x96, 0x01, 0, 0, 0, 0, 0, 0]);
+        }
+        raw(&mut b, t, 0, 0x332, [0; 8]);
+    }
+    let s = b.finish();
+    // the last 0x321 came at 3.5 s; a value is held 5 s (a sample is of the second's end)
+    assert_eq!(s[&3].extra.battery_inlet_c, Some(10.75));
+    assert_eq!(s[&7].extra.battery_inlet_c, Some(10.75), "still held");
+    assert_eq!(s[&8].extra.battery_inlet_c, None, "past its hold");
+    assert!(s.contains_key(&13), "the other frames went on making samples");
+    assert_eq!(s[&13].extra.battery_inlet_c, None, "an old reading does not stay for good");
+}

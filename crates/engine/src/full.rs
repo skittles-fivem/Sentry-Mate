@@ -3331,8 +3331,19 @@ impl Engine {
             // the car's Now as the new history works it out from its logs, unless a newer one came meanwhile (an
             // input's): the one kept was worked out with the old decoding (a position of another layout). Also when
             // an attempt before this one swapped the folder (the shadow's record still has it)
+            // (with the times the new history noted for its values, and which input sent each: the ones of the
+            // Now it replaces are of other values, and a value with no time would look as new as the Now. When the
+            // kept Now is newer, `set_now` keeps it, and its own times with it. Under the Now lock, where the fast
+            // path writes a Now with its times)
             if let Some(now) = sdb.entry(car)?.and_then(|e| e.summary.now) {
-                db.set_now(now)?;
+                let l = self.now_lock(car);
+                let _now = lock(&l);
+                let adopted = db.entry(car)?.and_then(|e| e.summary.now).is_none_or(|kept| kept.at_ms <= now.at_ms);
+                if adopted {
+                    records::put_now_at(db, car, &records::now_at(sdb, car)?)?;
+                    records::put_now_from(db, car, &records::now_from(sdb, car)?)?;
+                    db.set_now(now)?;
+                }
             }
             self.full_switch_step(SwitchStep::Records)?;
             self.full_switch_records(car, sdb, &seed)?;

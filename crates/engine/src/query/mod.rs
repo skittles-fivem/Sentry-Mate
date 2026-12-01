@@ -30,6 +30,8 @@ pub mod imports;
 pub mod keys;
 pub mod logbook;
 pub mod now;
+#[cfg(test)]
+mod now_times_tests;
 pub(crate) mod odometer;
 pub mod pack_logs;
 pub mod parked;
