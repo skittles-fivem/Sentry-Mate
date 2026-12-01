@@ -1140,7 +1140,8 @@ impl Engine {
     fn full_keep_last(&self, r: &FullRecord) -> Result<()> {
         let mut v = self.full_last_runs()?;
         v.retain(|x| x.id != r.id);
-        v.push(r.clone());
+        // (the asks it kept are the next run's, never this one's)
+        v.push(FullRecord { queued: Vec::new(), queued_by: None, queued_all: false, queued_hold: None, ..r.clone() });
         let newest = |c: &CarId| v.iter().filter(|x| x.cars.contains(c)).map(|x| x.id).max();
         let keep: Vec<bool> = v.iter().map(|x| x.cars.iter().any(|c| newest(c) == Some(x.id))).collect();
         let mut keep = keep.into_iter();
@@ -1272,10 +1273,11 @@ impl Engine {
         let now = now_ms();
         let was = self.full_get()?;
         if let Some(mut r) = was.clone()
-            && r.running()
+            && (r.running() || !r.queued.is_empty())
         {
-            if r.cancel {
-                // one stopping is not joined (the ask would end with it): it starts the next run once it has ended
+            if r.cancel || !r.running() {
+                // one stopping is not joined (the ask would end with it): it starts the next run once it has ended;
+                // and asks kept that wait for a re-dating of a car's data are joined, to start with them
                 r.queue(asks, all, reason, by, hold, now);
                 self.full_put(&r)?;
                 return Ok(self.full_rebuild_status()?.unwrap_or(r));
@@ -1299,7 +1301,17 @@ impl Engine {
 
     /// The run that ended (`ended`, written; the start lock held) is followed by the asks it took while it was
     /// being cancelled, if any: whether a run was started (its worker is the caller's to start, or to go on with).
+    /// Not while a re-dating of a kept car's data is under way (begun after its ask, or cut off by a stop): the run
+    /// would start from it half moved, so it waits for it as an ask does, started by a later look
+    /// ([`Engine::full_take_up_queue`]).
     fn full_start_queued(&self, ended: &FullRecord) -> bool {
+        if let Some(p) = ended.queued.iter().find(|p| self.rezone_pending(p.car)) {
+            tracing::info!(
+                "full rebuild: the run asked for while the last was cancelled waits for car {}'s re-dating",
+                p.car
+            );
+            return false;
+        }
         let Some(mut next) = ended.from_queue(ended.id + 1, derived_version(), now_ms()) else { return false };
         next.fail_at = *lock(&self.inner.full_fail_at);
         match self.full_replace(Some(ended), &next) {

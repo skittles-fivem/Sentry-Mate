@@ -84,3 +84,36 @@ fn asks_kept_while_a_run_was_cancelled_start_after_a_stop_between_its_end_and_th
         e.idle().await;
     });
 }
+
+/// A re-dating of a kept car's data under way (begun after its ask, or cut off by a stop) is waited for, as an ask of
+/// the car waits for it: the run of the asks kept starts once it is done, never from data half moved, and the admin of
+/// the car is shown it kept meanwhile. While the run is being cancelled a re-dating of a car kept for the next is
+/// refused, as one of a car of the run is.
+#[test]
+fn asks_kept_while_a_run_was_cancelled_wait_for_a_re_dating_of_their_cars() {
+    let k = kit();
+    k.put(&ended_with_queue());
+    let job = "car/902/rezone/tesla_api";
+    k.db.kv().put("engine", job, b"{}").unwrap();
+    let e = k.cold();
+    e.full_rebuild_tick();
+    let r = e.full_rebuild_status().unwrap().unwrap();
+    assert_eq!((r.id, r.running()), (4, false), "started on data half re-dated: {r:#?}");
+    let seen = e.full_rebuild_seen(&|c| c == 902).unwrap().expect("their run");
+    assert_eq!((seen.running(), seen.cars.clone()), (true, vec![902]), "{seen:#?}");
+    k.db.kv().delete("engine", job).unwrap();
+    e.full_rebuild_tick();
+    let r = e.full_rebuild_status().unwrap().unwrap();
+    assert_eq!((r.id, r.cars.clone(), r.running()), (5, vec![902], true), "{r:#?}");
+
+    let k = kit();
+    let mut r = ended_with_queue();
+    (r.status, r.finished_ms) = (FullStatus::Running, None);
+    k.put(&r);
+    let e = k.cold();
+    let refused = e.api_rezone(model::Input::TeslaApi, 902, "UTC", "Europe/Berlin", 1_000).map(|_| ());
+    assert!(
+        refused.as_ref().is_err_and(|x| x.to_string().contains("full rebuild")),
+        "a re-dating of a car kept for the next run: {refused:?}"
+    );
+}

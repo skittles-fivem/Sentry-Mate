@@ -215,8 +215,9 @@ pub fn seen_by(r: &FullRecord, sees: &dyn Fn(CarId) -> bool) -> Option<FullRecor
     if let Some(last) = segs.last().filter(|s| still(s)) {
         return Some(project(r, last));
     }
+    // (kept while the run is being cancelled, or after it ended, while one of the asks kept waits for a re-dating)
     let queued: Vec<CarPart> = r.queued.iter().filter(|p| sees(p.car)).cloned().collect();
-    if r.running() && !queued.is_empty() {
+    if !queued.is_empty() {
         return Some(queued_run(r, queued));
     }
     segs.last().map(|s| project(r, s))

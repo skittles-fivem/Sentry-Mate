@@ -406,7 +406,12 @@ impl Engine {
         if !crate::tz::is_zone(from) || !crate::tz::is_zone(to) {
             return Err(Error::Other("not a time zone".into()));
         }
-        if self.full_rebuild_status()?.is_some_and(|r| r.running() && r.cars.contains(&car)) {
+        // (a car asked for while the run is being cancelled is the next run's: that one is under way for it too; once
+        // the run ended, asks kept wait for a re-dating of theirs)
+        if self
+            .full_rebuild_status()?
+            .is_some_and(|r| r.running() && (r.cars.contains(&car) || r.queued.iter().any(|p| p.car == car)))
+        {
             return Err(Error::Other("a full rebuild of the car is under way: date its data again after it".into()));
         }
         // (the car's re-datings one at a time, all of each: one lets the car's lock go between its days, and a second
