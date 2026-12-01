@@ -1750,10 +1750,7 @@ impl Engine {
             put(db, car, &left)?;
             // (the window's start and end kept beside its rest, so the rest is built as the window's whatever comes
             // before the next slice; what this piece built is done, and so is this window's rest noted before)
-            slices.retain(|&(s, _, at)| s != start && (at < from || at > end));
-            if end < to {
-                slices.push((start, to, end));
-            }
+            going_after(&mut slices, start, from, end, to);
             if slices != kept {
                 records::put_noted_going(db, car, api, &slices)?;
             }
@@ -2464,6 +2461,18 @@ fn window_going(slices: &[(u64, u64, u64)], from: u64, to: u64) -> (u64, u64) {
     }
 }
 
+/// The windows built in slices whose rest is still noted (`slices`, as [`window_going`] reads them) once a piece
+/// `[from, end)` of the window from `start` to `to` is built ([`Engine::rebuild_noted`]): this window's rest noted
+/// before is done, and so is another's whose rest starts in what this piece built; one whose rest starts at `end` or
+/// after is kept (a piece ending exactly where it starts built none of it). This window's rest, when the piece ended
+/// before `to`, is kept in its place.
+fn going_after(slices: &mut Vec<(u64, u64, u64)>, start: u64, from: u64, end: u64, to: u64) {
+    slices.retain(|&(s, _, at)| s != start && (at < from || at >= end));
+    if end < to {
+        slices.push((start, to, end));
+    }
+}
+
 /// How far before a slice's end its last settled point must lie (ms, at least): the end of a built window says
 /// "no data after here", and the rows near it read what comes after them (a sign of charging carried across a quiet
 /// gap, at most [`timeline::MAX_CHARGE_CARRY_MS`]; whether the car charged as it woke; the newest data still online),
@@ -2984,6 +2993,38 @@ mod noted_tests {
         assert_eq!(window_going(&slices, 60 * H, 90 * H), (60 * H, 90 * H));
         assert_eq!(window_going(&slices, 2 * H, 90 * H), (2 * H, 90 * H));
         assert_eq!(window_going(&[], 50 * H, 200 * H), (50 * H, 200 * H));
+    }
+
+    /// Another window's record of its rest is crossed off only where a piece built past the rest's start: a short
+    /// window of an older span ending exactly where the rest starts (an idle cut point a slice ended at) leaves it,
+    /// so the rest is still built as its window's, from its start.
+    #[test]
+    fn a_window_ending_where_anothers_rest_starts_keeps_its_record() {
+        use super::{going_after, window_going};
+        let going = (5 * H, 200 * H, 50 * H);
+        // an older span's window [20, 50) built whole, ending at the rest's start: the record kept
+        let mut slices = vec![going];
+        going_after(&mut slices, 20 * H, 20 * H, 50 * H, 50 * H);
+        assert_eq!(slices, vec![going]);
+        // so the rest's window, worked out again next pass, is the window's from its start
+        assert_eq!(window_going(&slices, 49 * H, 120 * H), (5 * H, 200 * H));
+        // a piece that built past the rest's start: done
+        let mut slices = vec![going];
+        going_after(&mut slices, 20 * H, 20 * H, 51 * H, 51 * H);
+        assert!(slices.is_empty());
+        // a piece before the rest, or after it: kept
+        let mut slices = vec![going];
+        going_after(&mut slices, 10 * H, 10 * H, 30 * H, 30 * H);
+        assert_eq!(slices, vec![going]);
+        let mut slices = vec![going];
+        going_after(&mut slices, 60 * H, 60 * H, 90 * H, 90 * H);
+        assert_eq!(slices, vec![going]);
+        // the window's own rest built in a further slice: replaced by the new rest, or done at its end
+        let mut slices = vec![going];
+        going_after(&mut slices, 5 * H, 50 * H, 100 * H, 200 * H);
+        assert_eq!(slices, vec![(5 * H, 200 * H, 100 * H)]);
+        going_after(&mut slices, 5 * H, 100 * H, 200 * H, 200 * H);
+        assert!(slices.is_empty());
     }
 }
 
