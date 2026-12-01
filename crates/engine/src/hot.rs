@@ -32,7 +32,6 @@ pub(crate) struct HotDays {
 /// The engine's kept days, and how many pieces of work are under way that keep them ([`Keep`]).
 #[derive(Default)]
 pub(crate) struct Hot {
-    keeping: usize,
     days: Option<HotDays>,
     /// A full rebuild's day of logs: the SMO writes of each car held, in order, written once at the day's end
     /// ([`Engine::smo_hold`]); `None` while nothing is held.
@@ -69,16 +68,21 @@ pub(crate) struct Keep<'e>(&'e Engine);
 
 impl<'e> Keep<'e> {
     pub(crate) fn new(e: &'e Engine) -> Keep<'e> {
-        lock(&e.inner.hot).keeping += 1;
+        // (a count of its own, never the kept days' lock: that is held across reads of the db, which can wait for
+        // the car's data a while, and work on any car would wait behind it here)
+        e.inner.hot_keeping.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Keep(e)
     }
 }
 
 impl Drop for Keep<'_> {
     fn drop(&mut self) {
-        let mut hot = lock(&self.0.inner.hot);
-        hot.keeping = hot.keeping.saturating_sub(1);
-        if hot.keeping == 0 {
+        if self.0.inner.hot_keeping.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1
+            // (the last one lets the days go, unless they are in use now: then they go with the next last one, and
+            // are never answered from meanwhile, no one keeping them)
+            && let Ok(mut hot) = self.0.inner.hot.try_lock()
+            && self.0.inner.hot_keeping.load(std::sync::atomic::Ordering::SeqCst) == 0
+        {
             hot.days = None;
         }
     }
@@ -109,7 +113,7 @@ impl Engine {
             let stored = db.read_points::<Sample>(car, Stream::Smo, from_ms, to_ms)?;
             return Ok(lay(stored, from_ms, to_ms, held));
         }
-        if hot.keeping == 0 {
+        if self.inner.hot_keeping.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             drop(hot);
             return Ok(db.read_points::<Sample>(car, Stream::Smo, from_ms, to_ms)?);
         }

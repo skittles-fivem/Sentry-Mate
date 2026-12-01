@@ -397,6 +397,8 @@ pub(crate) struct Inner {
     pub(crate) packs: query::pack_logs::Fills,
     /// The SMO samples of the days being worked on ([`hot`]).
     pub(crate) hot: Mutex<hot::Hot>,
+    /// The pieces of work under way that keep the hot days ([`hot::Keep`]).
+    pub(crate) hot_keeping: std::sync::atomic::AtomicUsize,
     /// The compaction pass under way ([`compact`]), whether it was asked to stop, and whether passes start by
     /// themselves.
     pub(crate) compaction: Mutex<compact::Running>,
@@ -425,6 +427,8 @@ pub(crate) struct Inner {
     /// Tests: the noted spans rebuilt ([`Engine::rebuild_noted`]), and a wait after each, the car held.
     pub(crate) noted_spans: AtomicU64,
     pub(crate) noted_pause_ms: AtomicU64,
+    /// Tests: a wait after each log a full rebuild decodes.
+    pub(crate) full_log_pause_ms: AtomicU64,
     next_working: AtomicU64,
     /// The windows the full rebuilds' decoding rebuilt beside the history (their own engine's count, added up).
     pub(crate) full_windows: AtomicU64,
@@ -682,6 +686,7 @@ impl Engine {
                 warm: Mutex::default(),
                 packs: Default::default(),
                 hot: Mutex::new(hot::Hot::default()),
+                hot_keeping: std::sync::atomic::AtomicUsize::new(0),
                 compaction: Mutex::default(),
                 compact_stop: std::sync::atomic::AtomicBool::new(false),
                 compact_steps: Mutex::default(),
@@ -699,6 +704,7 @@ impl Engine {
                 car_holder: Mutex::new(HashMap::new()),
                 noted_spans: AtomicU64::new(0),
                 noted_pause_ms: AtomicU64::new(0),
+                full_log_pause_ms: AtomicU64::new(0),
                 next_working: AtomicU64::new(0),
                 full_windows: AtomicU64::new(0),
                 fw_held: Mutex::new(None),
@@ -1235,6 +1241,12 @@ impl Engine {
     #[doc(hidden)]
     pub fn noted_spans_pause_for_tests(&self, ms: u64) {
         self.inner.noted_pause_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// Makes a full rebuild's decoding wait `ms` after each log (tests: a decoding that takes a while).
+    #[doc(hidden)]
+    pub fn full_rebuild_log_pause_for_tests(&self, ms: u64) {
+        self.inner.full_log_pause_ms.store(ms, Ordering::SeqCst);
     }
 
     /// The noted spans rebuilt so far (tests).

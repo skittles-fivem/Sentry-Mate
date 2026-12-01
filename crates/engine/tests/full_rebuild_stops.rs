@@ -922,3 +922,93 @@ fn a_run_failed_half_way_through_the_records_is_finished_by_the_next_with_the_in
         assert!(k.db.kv().get("engine", &format!("car/{car}/full_carry")).unwrap().is_none());
     });
 }
+
+/// Live data keeps reaching the history in use while a full rebuild of the car decodes: a log uploaded meanwhile is
+/// recorded within seconds, not once the run ends.
+#[test]
+fn a_log_that_arrives_while_the_full_rebuild_decodes_is_recorded_at_once() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        // every log of the shadow a little slow, so the run decodes for a while
+        e.full_rebuild_log_pause_for_tests(300);
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        for _ in 0..60_000 {
+            let r = e.full_rebuild_status().unwrap().unwrap();
+            if r.phase == Phase::Decoding && r.logs_done >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let (name, log, side) = minute(N, Minute::Parked);
+        let t = std::time::Instant::now();
+        upload(&k, &name, &log).await;
+        upload(&k, &format!("{name}.json"), &side).await;
+        let mut took = None;
+        for _ in 0..60_000 {
+            if tokio::task::block_in_place(|| decoded(&e, car)) == N as usize + 1 {
+                took = Some(t.elapsed());
+                break;
+            }
+            if !e.full_rebuild_status().unwrap().unwrap().running() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let running = e.full_rebuild_status().unwrap().unwrap().running();
+        e.full_rebuild_log_pause_for_tests(0);
+        let r = full_done(&e).await;
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+        let took = took.unwrap_or_else(|| panic!("the live log was not recorded while the full rebuild ran"));
+        assert!(running, "the live log was recorded only once the run ended");
+        assert!(took < std::time::Duration::from_secs(10), "the live log took {took:?}");
+    });
+}
+
+/// Live data keeps reaching the history in use while the car is copied beside it (a slow disk: every file the copy
+/// takes waits): a log uploaded meanwhile is recorded within seconds, not once the copy is done.
+#[test]
+fn a_log_that_arrives_while_the_car_is_copied_is_recorded_at_once() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        k.db.pause_copies(std::time::Duration::from_millis(150));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        for _ in 0..60_000 {
+            if e.full_rebuild_status().unwrap().unwrap().phase == Phase::Copying {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let (name, log, side) = minute(N, Minute::Parked);
+        let t = std::time::Instant::now();
+        upload(&k, &name, &log).await;
+        upload(&k, &format!("{name}.json"), &side).await;
+        let mut took = None;
+        let mut copying = false;
+        for _ in 0..60_000 {
+            if tokio::task::block_in_place(|| decoded(&e, car)) == N as usize + 1 {
+                took = Some(t.elapsed());
+                copying = e.full_rebuild_status().unwrap().unwrap().phase == Phase::Copying;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        k.db.pause_copies(std::time::Duration::ZERO);
+        let r = full_done(&e).await;
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+        let took = took.unwrap_or_else(|| panic!("the live log was never recorded"));
+        eprintln!("live log recorded after {took:?}, the car still being copied: {copying}");
+        assert!(took < std::time::Duration::from_secs(5), "the live log took {took:?}");
+        assert!(switched(&k, &e, car) || tokio::task::block_in_place(|| decoded(&e, car)) == N as usize + 1);
+    });
+}
