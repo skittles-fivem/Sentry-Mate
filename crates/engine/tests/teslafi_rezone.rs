@@ -749,3 +749,49 @@ fn the_now_s_times_are_dated_again_under_the_now_lock() {
         assert_eq!(unlocked.load(std::sync::atomic::Ordering::SeqCst), 0, "dated again without the Now lock");
     });
 }
+
+/// The same re-dating asked twice at once (the TeslaFi zone change sent twice, or a restart's carrying on beside an
+/// ask): the second, come while the first lets the car go between two days, waits for the first to end and then
+/// answers done already. Nothing moves twice.
+#[test]
+fn a_second_ask_while_the_first_lets_the_car_go_waits_and_nothing_moves_twice() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    type Second = std::thread::JoinHandle<engine::Result<engine::rezone::Rezoned>>;
+    rt().block_on(async {
+        let k = kit();
+        let car = new_car(&k);
+        let o = owners_data(&k, car);
+        k.engine.idle().await;
+        let second: Arc<Mutex<Option<Second>>> = Arc::new(Mutex::new(None));
+        let fired = Arc::new(AtomicBool::new(false));
+        let (e, s) = (k.engine.clone(), second.clone());
+        k.engine.rezone_gap_hook_for_tests(Some(Arc::new(move || {
+            // (the first gap only: the car let go between the first two days)
+            if fired.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let done = Arc::new(AtomicBool::new(false));
+            let (e2, d2) = (e.clone(), done.clone());
+            let h = std::thread::spawn(move || {
+                let r = e2.api_rezone(Input::TeslafiApi, car, "UTC", "America/Chicago", moment());
+                d2.store(true, Ordering::SeqCst);
+                r
+            });
+            // the second ask has run its course in the gap, or it waits for the first
+            while !done.load(Ordering::SeqCst) && e.rezone_waiting_for_tests() == 0 {
+                std::thread::yield_now();
+            }
+            *s.lock().unwrap() = Some(h);
+        })));
+        let first = rezone(&k, car).unwrap();
+        k.engine.rezone_gap_hook_for_tests(None);
+        let h = second.lock().unwrap().take().expect("the car was let go between its days");
+        let again = h.join().unwrap().unwrap();
+        k.engine.idle().await;
+        assert!(!first.already, "{first:?}");
+        assert!(again.already, "the second ask waited and found it done: {again:?}");
+        assert_eq!(times(&k, car), want(&o), "each sample moved once, by its own offset");
+        assert_eq!(k.engine.stats().failures, 0, "{:?}", k.engine.stats().last_error);
+    });
+}

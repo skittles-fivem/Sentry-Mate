@@ -396,6 +396,12 @@ pub(crate) struct Inner {
     pub(crate) rezone_fail: AtomicU64,
     /// Told when a re-dating is done without an ask waiting for it ([`Engine::on_rezone_done`]).
     pub(crate) rezone_hook: Mutex<Option<crate::rezone::RezoneHook>>,
+    /// Per car, taken by a re-dating for all of its run, before the car's lock (which it lets go between its days):
+    /// a second re-dating of the car waits for the first to end, never runs its job beside it.
+    pub(crate) rezone_gates: Mutex<HashMap<CarId, Arc<Mutex<()>>>>,
+    /// Tests: the re-datings waiting for their car's gate, and what is called while one lets its car go.
+    pub(crate) rezone_waiting: AtomicU64,
+    pub(crate) rezone_gap_hook: Mutex<Option<full::ExitHook>>,
     pub(crate) api_built: Mutex<HashMap<CarId, u64>>,
     /// The offline town list stops get their city, region and country from (set by the server; none until loaded).
     pub(crate) towns: RwLock<Option<Arc<places::geocode::OfflineGeocoder>>>,
@@ -712,6 +718,9 @@ impl Engine {
                 api_pending: Mutex::new(std::collections::HashSet::new()),
                 rezone_fail: AtomicU64::new(u64::MAX),
                 rezone_hook: Mutex::new(None),
+                rezone_gates: Mutex::new(HashMap::new()),
+                rezone_waiting: AtomicU64::new(0),
+                rezone_gap_hook: Mutex::new(None),
                 api_built: Mutex::new(HashMap::new()),
                 towns: RwLock::new(None),
                 default_zone: RwLock::new(opts.default_time_zone.clone()),

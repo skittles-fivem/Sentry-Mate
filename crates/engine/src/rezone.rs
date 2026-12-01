@@ -48,6 +48,10 @@ impl<'a> CarHeld<'a> {
     /// Lets the car's lock go, what waited for it goes first ([`Engine::let_live_in`]), and takes it again.
     fn let_in(&mut self, e: &Engine, car: CarId) {
         self._held = None;
+        let hook = lock(&e.inner.rezone_gap_hook).clone();
+        if let Some(h) = hook {
+            h();
+        }
         e.let_live_in(car);
         self._held = Some(lock(self.l));
     }
@@ -405,12 +409,34 @@ impl Engine {
         if self.full_rebuild_status()?.is_some_and(|r| r.running() && r.cars.contains(&car)) {
             return Err(Error::Other("a full rebuild of the car is under way: date its data again after it".into()));
         }
+        // (the car's re-datings one at a time, all of each: one lets the car's lock go between its days, and a second
+        // that took it then would run the same job beside the first, from its own copy, and move days twice)
+        let gate = lock(&self.inner.rezone_gates).entry(car).or_default().clone();
+        let _one = {
+            use std::sync::atomic::Ordering;
+            self.inner.rezone_waiting.fetch_add(1, Ordering::SeqCst);
+            let g = lock(&gate);
+            self.inner.rezone_waiting.fetch_sub(1, Ordering::SeqCst);
+            g
+        };
         let r = {
             let l = self.car_lock(car);
             let mut held = CarHeld::new(&l);
             self.rezone_locked(input, car, from, to, before_ms, &mut held)?
         };
         Ok(r)
+    }
+
+    /// Tests: what is called each time a re-dating lets its car's lock go between two days (the lock not held).
+    #[doc(hidden)]
+    pub fn rezone_gap_hook_for_tests(&self, hook: Option<crate::full::ExitHook>) {
+        *lock(&self.inner.rezone_gap_hook) = hook;
+    }
+
+    /// Tests: how many re-datings wait for another of their car to end.
+    #[doc(hidden)]
+    pub fn rezone_waiting_for_tests(&self) -> u64 {
+        self.inner.rezone_waiting.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// What is noted of the re-datings of `input`'s data for `car` ([`Noted`]).
@@ -610,7 +636,8 @@ impl Engine {
     /// The car's lock (`held`) is let go between the days, what waits for it going first: years of an input's data
     /// held the car's live data for as long as all its days took. A day is done whole under the lock, from the data as
     /// it is then (the job keeps it first), and live data never lands on the days moved (it is stored after the
-    /// moment): the same as done in one go.
+    /// moment): the same as done in one go. Another re-dating of the car meanwhile waits at the car's gate until this
+    /// one ends ([`Engine::api_rezone`]): it never runs this job from its own copy beside it.
     fn rezone_run(&self, input: Input, car: CarId, key: &str, mut job: Job, held: &mut CarHeld<'_>) -> Result<Rezoned> {
         let db = &self.inner.db;
         let (fz, tz) = (crate::tz::zone(&job.from), crate::tz::zone(&job.to));
