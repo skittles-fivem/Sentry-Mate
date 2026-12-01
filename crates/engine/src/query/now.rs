@@ -226,6 +226,15 @@ pub struct NowView {
     /// Each drive unit's stator end winding temperature, °C.
     pub rear_motor_c: Option<V<f64>>,
     pub front_motor_c: Option<V<f64>>,
+    /// Each drive unit's rotor magnet temperature estimate and its inverter's IGBT junction temperature, °C.
+    pub rear_magnet_c: Option<V<f64>>,
+    pub front_magnet_c: Option<V<f64>>,
+    pub rear_inverter_c: Option<V<f64>>,
+    pub front_inverter_c: Option<V<f64>>,
+    /// The charge port's three pin temperatures, °C (sent while charging or with the port door open).
+    pub charge_pin1_c: Option<V<f64>>,
+    pub charge_pin2_c: Option<V<f64>>,
+    pub charge_pin3_c: Option<V<f64>>,
     /// The 12 V system: the DC-DC converter's output current (A) and bus voltage (V), the 12 V battery's current (A, positive charging it).
     pub lv_dcdc_a: Option<V<f64>>,
     pub lv_dcdc_v: Option<V<f64>>,
@@ -236,6 +245,7 @@ pub struct NowView {
     /// The voltage of every brick of the pack with its coolest and warmest temperature sensor (CAN only), the
     /// newest value of each; null for a car that never sent them.
     pub bricks: Option<BricksView>,
+    /// The climate set point of each side, °C (CAN only, 0x2F3): 15 is the car's "LO", 28 its "HI".
     pub setpoint_left_c: Option<V<f64>>,
     pub setpoint_right_c: Option<V<f64>>,
     pub lv_v: Option<V<f64>>,
@@ -249,6 +259,11 @@ pub struct NowView {
     /// own order.
     pub tyres_kpa: [Option<V<f64>>; 4],
     pub tyres_slots_mapped: bool,
+    /// The four tyres' temperatures, °C, in the order of `tyres_kpa` (so `tyres_slots_mapped` says which wheel each
+    /// is). CAN only (0x219), so only while the pressures shown are SMO's own; each is null when the car sent no
+    /// reading, or its reading is more than 5 minutes older than the car's newest CAN data. The tyre temperature's
+    /// place in 0x219 on the current firmware is not yet confirmed: a car that does not send it has all four null.
+    pub tyres_c: [Option<V<f64>>; 4],
     /// The recommended (cold) pressure, front axle, and the rear's: typed, else the car's (CAN), else the door
     /// placard's for the car's wheel size (`tyre_recommended_source`).
     pub tyre_recommended_kpa: Option<Recommended>,
@@ -1228,6 +1243,13 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
         front_motor_kw: can(s.extra.front_motor_kw, 1, "extra.front_motor_kw"),
         rear_motor_c: can(s.extra.rear_motor_c, 1, "extra.rear_motor_c"),
         front_motor_c: can(s.extra.front_motor_c, 1, "extra.front_motor_c"),
+        rear_magnet_c: can(s.extra.rear_magnet_c, 1, "extra.rear_magnet_c"),
+        front_magnet_c: can(s.extra.front_magnet_c, 1, "extra.front_magnet_c"),
+        rear_inverter_c: can(s.extra.rear_inverter_c, 1, "extra.rear_inverter_c"),
+        front_inverter_c: can(s.extra.front_inverter_c, 1, "extra.front_inverter_c"),
+        charge_pin1_c: can(s.extra.charge_pin1_c, 1, "extra.charge_pin1_c"),
+        charge_pin2_c: can(s.extra.charge_pin2_c, 1, "extra.charge_pin2_c"),
+        charge_pin3_c: can(s.extra.charge_pin3_c, 1, "extra.charge_pin3_c"),
         lv_dcdc_a: can(s.extra.lv_dcdc_a, 1, "extra.lv_dcdc_a"),
         // (to the hundredth as lv_v, and the 12 V battery's current to its 5 mA step: its state turns on 0.2 A, so a
         // tenth would read 0.15 A as 0.2)
@@ -1236,8 +1258,8 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
         set_speed_kph: can(s.extra.set_speed_kph, 1, "extra.set_speed_kph"),
         speed_limit_kph: can(s.extra.speed_limit_kph, 1, "extra.speed_limit_kph"),
         bricks: bricks_view(s.extra.bricks.as_deref(), smo_last),
-        setpoint_left_c: None,
-        setpoint_right_c: None,
+        setpoint_left_c: can(s.extra.setpoint_left_c, 1, "extra.setpoint_left_c"),
+        setpoint_right_c: can(s.extra.setpoint_right_c, 1, "extra.setpoint_right_c"),
         lv_v: vf(s.lv_voltage_v, 2, t("lv_voltage_v")),
         pack_v: vf(s.battery_voltage_v, 1, t("battery_voltage_v")),
         // (`+ 0.0`: no -0 A)
@@ -1245,6 +1267,9 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
         location,
         tyres_kpa: [0, 1, 2, 3].map(|i| v(kpa(s.tpms_bar[i]), t("tpms_bar"))),
         tyres_slots_mapped: s.extra.tires_mapped == Some(true),
+        // (their order is the pressures' only while those are SMO's: an API input's name the wheels)
+        tyres_c: [0, 1, 2, 3]
+            .map(|i| can(s.extra.tire_temp_c[i], 0, "extra.tire_temp_c").filter(|_| !from.contains_key("tpms_bar"))),
         tyre_recommended_kpa: tyres
             .as_ref()
             .map(|x| recommended(x.recommended.front_kpa, "extra.tire_recommended_front_bar")),

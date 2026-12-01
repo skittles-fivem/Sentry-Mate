@@ -318,3 +318,150 @@ fn a_car_that_never_sent_bricks_has_null_bricks() {
     let k = kit();
     assert!(now_view(&k.e, k.car).unwrap().bricks.is_none());
 }
+
+/// The CAN-only readings of the Vehicle view that are one value each (the magnets, the inverters, the charge port's
+/// pins, the climate set points), by name.
+const VEHICLE_READINGS: [&str; 9] = [
+    "rear_magnet_c",
+    "front_magnet_c",
+    "rear_inverter_c",
+    "front_inverter_c",
+    "charge_pin1_c",
+    "charge_pin2_c",
+    "charge_pin3_c",
+    "setpoint_left_c",
+    "setpoint_right_c",
+];
+
+/// A CAN sample at `t_ms` whose Vehicle view readings were last sent at `sent_ms`: with `on`, readings; without, an
+/// SNA (each signal said it has no reading).
+fn vehicle_frame(t_ms: u64, sent_ms: u64, on: bool) -> Sample {
+    let mut s = pack_frame(t_ms);
+    let x = &mut s.extra;
+    let v = |c: f64| on.then_some(c);
+    x.rear_magnet_c = v(88.0);
+    x.front_magnet_c = v(51.0);
+    x.rear_inverter_c = v(61.0);
+    x.front_inverter_c = v(44.0);
+    x.charge_pin1_c = v(24.5);
+    x.charge_pin2_c = v(23.5);
+    x.charge_pin3_c = v(25.5);
+    x.setpoint_left_c = v(21.5);
+    x.setpoint_right_c = v(28.0);
+    for name in VEHICLE_READINGS {
+        x.signal_ms.insert(name.into(), sent_ms);
+    }
+    s
+}
+
+/// What the view shows of those readings, in the order of [`VEHICLE_READINGS`].
+fn vehicle_shown(v: &super::now::NowView) -> [Option<(f64, u64)>; 9] {
+    [
+        &v.rear_magnet_c,
+        &v.front_magnet_c,
+        &v.rear_inverter_c,
+        &v.front_inverter_c,
+        &v.charge_pin1_c,
+        &v.charge_pin2_c,
+        &v.charge_pin3_c,
+        &v.setpoint_left_c,
+        &v.setpoint_right_c,
+    ]
+    .map(|x| x.as_ref().map(|x| (x.value, x.at_ms)))
+}
+
+#[test]
+fn new_can_readings_clear_on_sna_and_after_five_minutes() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 10 * 60_000;
+    // each reading received half a second into the second, held in the next sample
+    k.e.note_now_live(k.car, &[vehicle_frame(t, t + 500, true), vehicle_frame(t + 3_000, t + 500, true)], Input::Smo)
+        .unwrap();
+    let at = t + 500;
+    let want = [88.0, 51.0, 61.0, 44.0, 24.5, 23.5, 25.5, 21.5, 28.0].map(|x| Some((x, at)));
+    assert_eq!(vehicle_shown(&now_view(&k.e, k.car).unwrap()), want, "at the time each was received");
+    // the car then sends every one saying SNA: no reading, from then on
+    k.e.note_now_live(k.car, &[vehicle_frame(t + 4_000, t + 4_200, false)], Input::Smo).unwrap();
+    let n = k.e.db().entry(k.car).unwrap().and_then(|x| x.summary.now).unwrap();
+    assert_eq!(n.sample.extra.rear_magnet_c, None, "the SNA clears the stored Now's");
+    assert_eq!(vehicle_shown(&now_view(&k.e, k.car).unwrap()), [None; 9]);
+    // a reading that comes back is the car's again, and stops being it six minutes after the car's newest CAN data
+    k.e.note_now_live(k.car, &[vehicle_frame(t + 6_000, t + 6_100, true)], Input::Smo).unwrap();
+    let back = [88.0, 51.0, 61.0, 44.0, 24.5, 23.5, 25.5, 21.5, 28.0].map(|x| Some((x, t + 6_100)));
+    assert_eq!(vehicle_shown(&now_view(&k.e, k.car).unwrap()), back);
+    let pack: Vec<Sample> = (1..=360).map(|s| pack_frame(t + 6_000 + s * 1_000)).collect();
+    k.e.note_now_live(k.car, &pack[..240], Input::Smo).unwrap();
+    assert_eq!(vehicle_shown(&now_view(&k.e, k.car).unwrap()), back, "four minutes on: still the car's");
+    k.e.note_now_live(k.car, &pack[240..], Input::Smo).unwrap();
+    assert_eq!(vehicle_shown(&now_view(&k.e, k.car).unwrap()), [None; 9], "six minutes on: none");
+    let n = k.e.db().entry(k.car).unwrap().and_then(|x| x.summary.now).unwrap();
+    assert_eq!(n.sample.extra.charge_pin1_c, None, "the stored Now has none either");
+}
+
+/// A CAN sample at `t_ms` with the four tyres' pressures and temperatures in wheel order.
+fn tyre_frame(t_ms: u64, temps: [Option<f64>; 4]) -> Sample {
+    let mut s = pack_frame(t_ms);
+    s.tpms_bar = [Some(2.9), Some(2.9), Some(2.85), Some(2.85)];
+    s.extra.tires_mapped = Some(true);
+    s.extra.tire_temp_c = temps;
+    s
+}
+
+#[test]
+fn tyre_temps_drop_five_minutes_behind_newer_can() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 10 * 60_000;
+    k.e.note_now_live(k.car, &[tyre_frame(t, [Some(38.0), Some(41.0), Some(44.0), Some(46.0)])], Input::Smo).unwrap();
+    let v = now_view(&k.e, k.car).unwrap();
+    assert_eq!(v.tyres_c.map(|x| x.map(|x| (x.value, x.at_ms))), [38.0, 41.0, 44.0, 46.0].map(|x| Some((x, t))));
+    assert!(v.tyres_slots_mapped, "their order is the pressures'");
+    // 0x219 goes quiet while 0x332 goes on every second for six minutes: the temperatures are dropped, the pressures
+    // (which an API input can send too) are not
+    let pack: Vec<Sample> = (1..=360).map(|s| pack_frame(t + s * 1_000)).collect();
+    k.e.note_now_live(k.car, &pack[..240], Input::Smo).unwrap();
+    let v = now_view(&k.e, k.car).unwrap();
+    assert!(v.tyres_c.iter().all(Option::is_some), "four minutes on: still the car's");
+    k.e.note_now_live(k.car, &pack[240..], Input::Smo).unwrap();
+    let v = now_view(&k.e, k.car).unwrap();
+    assert!(v.tyres_c.iter().all(Option::is_none), "six minutes on: {:?}", v.tyres_c);
+    assert!(v.tyres_kpa.iter().all(Option::is_some), "the pressures stay");
+    let n = k.e.db().entry(k.car).unwrap().and_then(|x| x.summary.now).unwrap();
+    assert_eq!(n.sample.extra.tire_temp_c, [None; 4], "the stored Now has none either");
+    // one tyre with no reading (SNA) is null on its own
+    k.e.note_now_live(k.car, &[tyre_frame(t + 362_000, [Some(39.0), None, Some(45.0), Some(47.0)])], Input::Smo)
+        .unwrap();
+    let v = now_view(&k.e, k.car).unwrap();
+    assert_eq!(v.tyres_c.map(|x| x.map(|x| x.value)), [Some(39.0), None, Some(45.0), Some(47.0)]);
+    // pressures the Tesla API sent (it names the wheels, the car's slots may not) take their temperatures' place:
+    // none is shown beside them
+    let mut api = pack_frame(t + 364_000);
+    api.tpms_bar = [Some(2.8), Some(2.8), Some(2.8), Some(2.8)];
+    api.extra.tires_mapped = Some(true);
+    k.e.note_now_live(k.car, &[api], Input::TeslaApi).unwrap();
+    let v = now_view(&k.e, k.car).unwrap();
+    assert!(v.tyres_c.iter().all(Option::is_none), "beside an API's pressures: {:?}", v.tyres_c);
+}
+
+#[test]
+fn setpoints_are_no_longer_hard_coded_none() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 10_000;
+    // a car that never sent its set points: none (and in the JSON, null)
+    k.e.note_now_live(k.car, &[pack_frame(t)], Input::Smo).unwrap();
+    let v = now_view(&k.e, k.car).unwrap();
+    assert!(v.setpoint_left_c.is_none() && v.setpoint_right_c.is_none());
+    assert!(serde_json::to_value(&v).unwrap()["setpoint_left_c"].is_null());
+    // LO (15) and HI (28) are the ends of the numbers the view gives; the page words them
+    let mut s = pack_frame(t + 2_000);
+    s.extra.setpoint_left_c = Some(15.0);
+    s.extra.setpoint_right_c = Some(28.0);
+    s.extra.signal_ms.insert("setpoint_left_c".into(), t + 1_500);
+    s.extra.signal_ms.insert("setpoint_right_c".into(), t + 1_600);
+    k.e.note_now_live(k.car, &[s], Input::Smo).unwrap();
+    let v = now_view(&k.e, k.car).unwrap();
+    let (l, r) = (v.setpoint_left_c.unwrap(), v.setpoint_right_c.unwrap());
+    assert_eq!((l.value, l.at_ms, r.value, r.at_ms), (15.0, t + 1_500, 28.0, t + 1_600));
+    let json = serde_json::to_value(&v).unwrap();
+    assert_eq!(json["setpoint_left_c"]["value"], serde_json::json!(15.0));
+    assert_eq!(json["tyres_c"], serde_json::json!([null, null, null, null]), "no tyre temperature sent");
+}

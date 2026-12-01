@@ -430,8 +430,8 @@ impl SampleBuilder {
 
         let (lat, lon, gps_accuracy_m) = self.position(end_us);
 
-        let (tpms_bar, tires_mapped) = self.tyres(end_us);
-        let extra = self.extra(end_us, &tpms_bar, tires_mapped);
+        let (tpms_bar, tires_mapped, tire_temp_c) = self.tyres(end_us);
+        let extra = self.extra(end_us, &tpms_bar, tires_mapped, tire_temp_c);
 
         let mut out = Sample {
             extra,
@@ -470,7 +470,13 @@ impl SampleBuilder {
     }
 
     /// The less frequent values. Codes are kept in the slots; the few words are made here.
-    fn extra(&self, end_us: u64, tpms_bar: &[Option<f64>; 4], tires_mapped: Option<bool>) -> SampleExtra {
+    fn extra(
+        &self,
+        end_us: u64,
+        tpms_bar: &[Option<f64>; 4],
+        tires_mapped: Option<bool>,
+        tire_temp_c: [Option<f64>; 4],
+    ) -> SampleExtra {
         let num = |f: Field| self.best(f, end_us).map(|(v, _)| v);
         let flag = |f: Field| num(f).map(|v| v >= 0.5);
         let config = |f: Field| self.best_cand(f, end_us).map(|(v, _, i)| self.table.cands[i].label(v));
@@ -500,6 +506,15 @@ impl SampleBuilder {
             ("front_motor_kw", Field::FrontMotorPower),
             ("rear_motor_c", Field::RearMotorTemp),
             ("front_motor_c", Field::FrontMotorTemp),
+            ("rear_magnet_c", Field::RearMagnetTemp),
+            ("front_magnet_c", Field::FrontMagnetTemp),
+            ("rear_inverter_c", Field::RearInverterTemp),
+            ("front_inverter_c", Field::FrontInverterTemp),
+            ("charge_pin1_c", Field::ChargePin1),
+            ("charge_pin2_c", Field::ChargePin2),
+            ("charge_pin3_c", Field::ChargePin3),
+            ("setpoint_left_c", Field::SetpointLeft),
+            ("setpoint_right_c", Field::SetpointRight),
             ("lv_dcdc_a", Field::LvDcdcAmps),
             ("lv_dcdc_v", Field::LvDcdcVolts),
             ("lv_battery_a", Field::LvBattAmps),
@@ -536,6 +551,16 @@ impl SampleBuilder {
             front_motor_kw: reading("front_motor_kw"),
             rear_motor_c: reading("rear_motor_c"),
             front_motor_c: reading("front_motor_c"),
+            rear_magnet_c: reading("rear_magnet_c"),
+            front_magnet_c: reading("front_magnet_c"),
+            rear_inverter_c: reading("rear_inverter_c"),
+            front_inverter_c: reading("front_inverter_c"),
+            charge_pin1_c: reading("charge_pin1_c"),
+            charge_pin2_c: reading("charge_pin2_c"),
+            charge_pin3_c: reading("charge_pin3_c"),
+            setpoint_left_c: reading("setpoint_left_c"),
+            setpoint_right_c: reading("setpoint_right_c"),
+            tire_temp_c,
             lv_dcdc_a: reading("lv_dcdc_a"),
             lv_dcdc_v: reading("lv_dcdc_v"),
             lv_battery_a: reading("lv_battery_a"),
@@ -593,31 +618,34 @@ impl SampleBuilder {
         }
     }
 
-    /// The four tyre pressures (bar), and whether they are in wheel order (front left, front right, rear left, rear
-    /// right). 0x219's four slots when it sends any: put in wheel order when its four locations (pages 0-3) name each
-    /// wheel once, else kept in the car's slot order and not mapped (an incomplete, unknown or doubled location says
-    /// nothing sure about any slot). Else 0x31F's, which names the wheels. Each group is read whole: a slot of one is
-    /// never filled from the other, whose order may differ.
-    fn tyres(&self, end_us: u64) -> ([Option<f64>; 4], Option<bool>) {
+    /// The four tyre pressures (bar), whether they are in wheel order (front left, front right, rear left, rear
+    /// right), and the four tyre temperatures (°C) in the same order. 0x219's four slots when it sends any pressure:
+    /// put in wheel order when its four locations (pages 0-3) name each wheel once, else kept in the car's slot order
+    /// and not mapped (an incomplete, unknown or doubled location says nothing sure about any slot); the temperatures
+    /// come with them, slot by slot, and only from 0x219 (0x31F has none). Else 0x31F's pressures, which name the
+    /// wheels. Each group is read whole: a slot of one is never filled from the other, whose order may differ.
+    fn tyres(&self, end_us: u64) -> ([Option<f64>; 4], Option<bool>, [Option<f64>; 4]) {
         let hold = self.params.hold_ms;
         let slots = SLOT_PRESSURES.map(|n| self.series(n, end_us, hold));
         if slots.iter().any(Option::is_some) {
             // the slots' wheels change only when the tyres are moved: held as the car's configuration is
             let locs = SLOT_LOCATIONS.map(|n| self.series(n, end_us, self.params.config_hold_ms));
+            let temps = SLOT_TEMPERATURES.map(|n| self.series(n, end_us, hold));
             return match wheel_of_slots(locs) {
                 Some(wheel) => {
-                    let mut out = [None; 4];
+                    let (mut out, mut out_temp) = ([None; 4], [None; 4]);
                     for (slot, w) in wheel.into_iter().enumerate() {
                         out[w] = slots[slot];
+                        out_temp[w] = temps[slot];
                     }
-                    (out, Some(true))
+                    (out, Some(true), out_temp)
                 }
-                None => (slots, Some(false)),
+                None => (slots, Some(false), temps),
             };
         }
         let named = NAMED_PRESSURES.map(|n| self.series(n, end_us, hold));
         let any = named.iter().any(Option::is_some);
-        (named, any.then_some(true))
+        (named, any.then_some(true), [None; 4])
     }
 
     /// A slot's value by series name, if it was sent within `hold_ms` before `end_us`.
@@ -693,6 +721,10 @@ const SLOT_PRESSURES: [&str; 4] =
     ["VCSEC_TPMSPressure0", "VCSEC_TPMSPressure1", "VCSEC_TPMSPressure2", "VCSEC_TPMSPressure3"];
 const SLOT_LOCATIONS: [&str; 4] =
     ["VCSEC_TPMSLocation0", "VCSEC_TPMSLocation1", "VCSEC_TPMSLocation2", "VCSEC_TPMSLocation3"];
+/// 0x219's temperature slots, the pressures' slots one for one. Their byte is the base layout's, kept through
+/// override.dbc's paged 0x219; its place on the current firmware is not yet confirmed.
+const SLOT_TEMPERATURES: [&str; 4] =
+    ["VCSEC_TPMSTemperature0", "VCSEC_TPMSTemperature1", "VCSEC_TPMSTemperature2", "VCSEC_TPMSTemperature3"];
 /// 0x31F's pressures (chassis bus; the legacy set's too), by wheel: front left, front right, rear left, rear right.
 const NAMED_PRESSURES: [&str; 4] = ["TPMSFLpressure31F", "TPMSFRpressure31F", "TPMSRLpressure31F", "TPMSRRpressure31F"];
 

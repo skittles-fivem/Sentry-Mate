@@ -3402,12 +3402,37 @@ fn overlay(
         front_motor_kw,
         rear_motor_c,
         front_motor_c,
+        rear_magnet_c,
+        front_magnet_c,
+        rear_inverter_c,
+        front_inverter_c,
+        charge_pin1_c,
+        charge_pin2_c,
+        charge_pin3_c,
+        setpoint_left_c,
+        setpoint_right_c,
         lv_dcdc_a,
         lv_dcdc_v,
         lv_battery_a,
         set_speed_kph,
         speed_limit_kph
     );
+    // the four tyre temperatures are one value like the pressures, in their order (the slots' or the wheels'): all
+    // four from one sample, SMO's alone (0x219 is the only message with them), and cleared like a CAN-only reading
+    // when the car's newer CAN data leaves them more than [`model::CAN_READING_STALE_MS`] behind. The Now shows them
+    // only beside SMO's own pressures, whose order they follow
+    {
+        let field = "extra.tire_temp_c";
+        if s.extra.tire_temp_c.iter().any(Option::is_some) && newer(field, s.t_ms, input, at, from, order) {
+            to.extra.tire_temp_c = s.extra.tire_temp_c;
+            note(field, at, from);
+        } else if input == Input::Smo
+            && to.extra.tire_temp_c.iter().any(Option::is_some)
+            && at.get(field).copied().unwrap_or(to.t_ms).saturating_add(model::CAN_READING_STALE_MS) < s.t_ms
+        {
+            to.extra.tire_temp_c = [None; 4];
+        }
+    }
     // the pack's bricks ([`model::PackBricks`]): each brick and each temperature at its own time, the newer wins (so
     // an older log never moves one back); an SNA clears one at its time; and newer CAN data clears one more than
     // [`model::CAN_READING_STALE_MS`] older than itself, as above. SMO only: no API input sends them.

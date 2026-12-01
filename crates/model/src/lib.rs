@@ -834,6 +834,37 @@ pub struct SampleExtra {
     /// The front drive unit's stator end winding temperature, °C (`DIF_statorEndWindingTemp`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub front_motor_c: Option<f64>,
+    /// The rear drive unit's rotor magnet temperature estimate, °C (`DIR_magnetTempEst`, 0x7D5 page 47; raw 0 is no
+    /// reading).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rear_magnet_c: Option<f64>,
+    /// The front drive unit's rotor magnet temperature estimate, °C (`DIF_magnetTempEst`, 0x757 page 47).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub front_magnet_c: Option<f64>,
+    /// The rear inverter's IGBT junction temperature, °C (`DI_IGBTJunctTemp`, 0x5D5; raw 255 is no reading).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rear_inverter_c: Option<f64>,
+    /// The front inverter's IGBT junction temperature, °C (`DIF_IGBTJunctTemp`, 0x556).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub front_inverter_c: Option<f64>,
+    /// The charge port's three pin temperatures, °C (`CP_pinTemperature1` to `3`, 0x75D page 1; raw 255 is no reading).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub charge_pin1_c: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub charge_pin2_c: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub charge_pin3_c: Option<f64>,
+    /// The climate set point of the driver's and the passenger's side, °C (`UI_hvacReqTempSetpointLeft` and `Right`,
+    /// 0x2F3): 15 is the car's "LO" and 28 its "HI"; a value above that is no reading.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setpoint_left_c: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setpoint_right_c: Option<f64>,
+    /// The four tyres' temperatures, °C (`VCSEC_TPMSTemperature0` to `3`, 0x219): in the order of
+    /// [`Sample::tpms_bar`] as the sample builder reads them (the car's slots, in wheel order where the four
+    /// locations say which wheel each is). One value like the pressures: all four from one sample.
+    #[serde(skip_serializing_if = "tire_temps_empty")]
+    pub tire_temp_c: [Option<f64>; 4],
     /// The DC-DC converter's 12 V output current, A (`PCS_dcdcLvOutputCurrent`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lv_dcdc_a: Option<f64>,
@@ -1108,6 +1139,15 @@ pub const CAN_READINGS: &[&str] = &[
     "front_motor_kw",
     "rear_motor_c",
     "front_motor_c",
+    "rear_magnet_c",
+    "front_magnet_c",
+    "rear_inverter_c",
+    "front_inverter_c",
+    "charge_pin1_c",
+    "charge_pin2_c",
+    "charge_pin3_c",
+    "setpoint_left_c",
+    "setpoint_right_c",
     "lv_dcdc_a",
     "lv_dcdc_v",
     "lv_battery_a",
@@ -1133,6 +1173,11 @@ impl SampleExtra {
     pub fn is_empty(&self) -> bool {
         *self == SampleExtra::default()
     }
+}
+
+/// Whether none of four tyre temperatures is known (`serde`'s `skip_serializing_if`).
+fn tire_temps_empty(t: &[Option<f64>; 4]) -> bool {
+    t.iter().all(Option::is_none)
 }
 
 /// A tyre is low when its pressure is more than this far below its recommended (cold) pressure (0.1: 10 %).

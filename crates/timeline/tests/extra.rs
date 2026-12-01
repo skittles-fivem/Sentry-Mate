@@ -447,3 +447,189 @@ fn the_same_0x321_on_the_chassis_bus_gives_nothing() {
         assert!(x.signal_ms.is_empty(), "second {k}: {:?}", x.signal_ms);
     }
 }
+
+/// The pins' temperature for raw byte `raw` (0.803922 °C a bit from -55 °C), as the DBC reads it.
+fn pin_c(raw: u8) -> f64 {
+    f64::from(raw) * 0.803_922 - 55.0
+}
+
+/// When the sample says a CAN-only reading's signal was last sent (ms), if it does.
+fn sent_at(s: &model::Sample, name: &str) -> Option<u64> {
+    s.extra.signal_ms.get(name).copied()
+}
+
+#[test]
+fn magnet_and_inverter_temps_with_their_times_and_sna() {
+    let mut b = Bench::new();
+    for s in 0..8 {
+        let t = f64::from(s) + 0.5;
+        // the drive units' debug page 47 (0x7D5 rear, 0x757 front): the magnet estimates; raw 0 (-40 °C) is SNA, which
+        // the rear one says from the fifth second on
+        let rear_magnet = if s < 4 { 88.0 } else { -40.0 };
+        b.send(t, 0, 0x7D5, &[("DIR_magnetTempEst", rear_magnet)]);
+        b.send(t, 0, 0x757, &[("DIF_magnetTempEst", 51.0)]);
+        // the inverters' IGBT junction temperatures (0x5D5 rear, 0x556 front, byte 4): the rear one says raw 255, SNA,
+        // from the fifth second on
+        if s < 4 {
+            b.send(t, 0, 0x5D5, &[("DI_IGBTJunctTemp", 61.0)]);
+        } else {
+            raw(&mut b, t, 0, 0x5D5, [0, 0, 0, 0, 0xFF, 0, 0, 0]);
+        }
+        b.send(t, 0, 0x556, &[("DIF_IGBTJunctTemp", 44.0)]);
+    }
+    let s = b.finish();
+    let sent = |t_s: u64| Some(common::T0 + t_s * 1000 + 500);
+    let x = &s[&2].extra;
+    assert_eq!((x.rear_magnet_c, x.front_magnet_c), (Some(88.0), Some(51.0)));
+    assert_eq!((x.rear_inverter_c, x.front_inverter_c), (Some(61.0), Some(44.0)));
+    assert_eq!(sent_at(&s[&2], "rear_magnet_c"), sent(2));
+    assert_eq!(sent_at(&s[&2], "front_inverter_c"), sent(2));
+    // SNA: no reading, but the car did send it (its time is there, which is not the same as not sent)
+    let x = &s[&6].extra;
+    assert_eq!((x.rear_magnet_c, x.rear_inverter_c), (None, None), "SNA is not a reading");
+    assert_eq!((sent_at(&s[&6], "rear_magnet_c"), sent_at(&s[&6], "rear_inverter_c")), (sent(6), sent(6)));
+    assert_eq!((x.front_magnet_c, x.front_inverter_c), (Some(51.0), Some(44.0)), "the front ones go on");
+    // a car that sends none of them: nothing, and no time
+    let mut b = Bench::new();
+    for s in 0..4 {
+        b.send(f64::from(s) + 0.5, 0, 0x321, &[("VCFRONT_tempCoolantBatInlet", 23.625)]);
+    }
+    let s = b.finish();
+    let x = &s[&2].extra;
+    assert_eq!((x.rear_magnet_c, x.front_magnet_c, x.rear_inverter_c, x.front_inverter_c), (None, None, None, None));
+    assert_eq!(sent_at(&s[&2], "rear_magnet_c"), None, "never sent");
+}
+
+/// 0x219's four slots' pressures, and each slot's wheel (page 0-3's location) with its temperature, once a second.
+fn tpms_with_temps(b: &mut Bench, secs: u32, slots: [f64; 4], locs: [f64; 4], temps: [f64; 4]) {
+    let p = ["VCSEC_TPMSPressure0", "VCSEC_TPMSPressure1", "VCSEC_TPMSPressure2", "VCSEC_TPMSPressure3"];
+    let l = ["VCSEC_TPMSLocation0", "VCSEC_TPMSLocation1", "VCSEC_TPMSLocation2", "VCSEC_TPMSLocation3"];
+    let c = ["VCSEC_TPMSTemperature0", "VCSEC_TPMSTemperature1", "VCSEC_TPMSTemperature2", "VCSEC_TPMSTemperature3"];
+    for s in 0..secs {
+        let t = f64::from(s) + 0.5;
+        b.send(t + 0.1, 0, 0x219, &[(p[0], slots[0]), (p[1], slots[1]), (p[2], slots[2]), (p[3], slots[3])]);
+        for i in 0..4 {
+            b.send(t + 0.2 + 0.05 * i as f64, 0, 0x219, &[(l[i], locs[i]), (c[i], temps[i])]);
+        }
+    }
+}
+
+#[test]
+fn tyre_temps_follow_the_pressure_slots_mapped_and_unmapped() {
+    // slot 0 is the rear right, 1 the front left, 2 the rear left, 3 the front right
+    let temps = [44.0, 38.0, 46.0, 41.0];
+    let mut b = Bench::new();
+    tpms_with_temps(&mut b, 6, [2.7, 2.5, 3.2, 2.525], [3.0, 0.0, 2.0, 1.0], temps);
+    let s = b.finish();
+    let x = &s[&3];
+    assert_eq!(x.extra.tires_mapped, Some(true));
+    assert_eq!(bar(x.tpms_bar), [Some(2.5), Some(2.525), Some(3.2), Some(2.7)], "the pressures in wheel order");
+    assert_eq!(
+        x.extra.tire_temp_c,
+        [Some(38.0), Some(41.0), Some(46.0), Some(44.0)],
+        "the temperatures in the same order: front left, front right, rear left, rear right"
+    );
+    // a slot that says LOCATION_UNKNOWN leaves the slots unmapped: the temperatures stay in the car's slot order
+    let mut b = Bench::new();
+    tpms_with_temps(&mut b, 6, [2.7, 2.5, 3.2, 2.525], [3.0, 0.0, 4.0, 1.0], temps);
+    let s = b.finish();
+    let x = &s[&3];
+    assert_eq!(x.extra.tires_mapped, Some(false));
+    assert_eq!(bar(x.tpms_bar), [Some(2.7), Some(2.5), Some(3.2), Some(2.525)], "the car's slot order");
+    assert_eq!(x.extra.tire_temp_c, [Some(44.0), Some(38.0), Some(46.0), Some(41.0)], "the same slot order");
+    // 0x219 sending pressures only (no temperature page): no temperature, never a made-up one
+    let mut b = Bench::new();
+    tpms(&mut b, 6, (2.5, 3.2), [2.7, 2.5, 3.2, 2.525], [Some(3.0), Some(0.0), Some(2.0), Some(1.0)]);
+    let s = b.finish();
+    assert_eq!(s[&3].extra.tire_temp_c, [None; 4]);
+}
+
+#[test]
+fn tyre_temps_come_only_from_0x219_never_from_the_chassis_bus_named_wheels() {
+    let mut b = Bench::new();
+    for s in 0..6 {
+        let t = f64::from(s) + 0.5;
+        b.send(
+            t,
+            1,
+            0x31F,
+            &[
+                ("TPMSFLpressure31F", 2.9),
+                ("TPMSFRpressure31F", 2.875),
+                ("TPMSRLpressure31F", 2.85),
+                ("TPMSRRpressure31F", 2.5),
+            ],
+        );
+    }
+    let s = b.finish();
+    assert_eq!(s[&3].extra.tires_mapped, Some(true));
+    assert_eq!(s[&3].extra.tire_temp_c, [None; 4], "0x31F has no temperature");
+}
+
+#[test]
+fn charge_port_pins_when_sent() {
+    let mut b = Bench::new();
+    for s in 0..8 {
+        let t = f64::from(s) + 0.5;
+        // 0x75D page 1: the three pins (raw 255 is SNA, from the fifth second on)
+        if s < 4 {
+            b.send(
+                t,
+                0,
+                0x75D,
+                &[
+                    ("CP_pinTemperature1", pin_c(99)),
+                    ("CP_pinTemperature2", pin_c(100)),
+                    ("CP_pinTemperature3", pin_c(101)),
+                ],
+            );
+        } else {
+            raw(&mut b, t, 0, 0x75D, [1, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]);
+        }
+    }
+    let s = b.finish();
+    let x = &s[&2].extra;
+    for (got, r) in [(x.charge_pin1_c, 99), (x.charge_pin2_c, 100), (x.charge_pin3_c, 101)] {
+        assert!((got.unwrap() - pin_c(r)).abs() < 1e-9, "pin of raw {r}: {got:?}");
+    }
+    assert_eq!(sent_at(&s[&2], "charge_pin2_c"), Some(common::T0 + 2_500));
+    let x = &s[&6].extra;
+    assert_eq!((x.charge_pin1_c, x.charge_pin2_c, x.charge_pin3_c), (None, None, None), "raw 255: SNA");
+    assert_eq!(sent_at(&s[&6], "charge_pin3_c"), Some(common::T0 + 6_500), "sent, saying SNA");
+    // a car not charging sends no page 1: nothing, and no time
+    let mut b = Bench::new();
+    for s in 0..4 {
+        b.send(f64::from(s) + 0.5, 0, 0x321, &[("VCFRONT_tempCoolantBatInlet", 23.625)]);
+    }
+    let s = b.finish();
+    assert_eq!(s[&2].extra.charge_pin1_c, None);
+    assert_eq!(sent_at(&s[&2], "charge_pin1_c"), None, "never sent");
+}
+
+#[test]
+fn setpoints_keep_lo_and_hi_ends() {
+    let mut b = Bench::new();
+    for s in 0..8 {
+        let t = f64::from(s) + 0.5;
+        match s {
+            // LO on the driver's side (raw 0, 15 °C), HI on the passenger's (raw 26, 28 °C)
+            0..=3 => {
+                b.send(t, 0, 0x2F3, &[("UI_hvacReqTempSetpointLeft", 15.0), ("UI_hvacReqTempSetpointRight", 28.0)])
+            }
+            // then 21.5 °C (raw 13) on both
+            4 | 5 => {
+                b.send(t, 0, 0x2F3, &[("UI_hvacReqTempSetpointLeft", 21.5), ("UI_hvacReqTempSetpointRight", 21.5)])
+            }
+            // then the passenger's raw 27, past HI: no reading
+            _ => raw(&mut b, t, 0, 0x2F3, [13, 27, 0, 0, 0, 0, 0, 0]),
+        }
+    }
+    let s = b.finish();
+    let x = &s[&2].extra;
+    assert_eq!((x.setpoint_left_c, x.setpoint_right_c), (Some(15.0), Some(28.0)), "LO and HI are the ends");
+    let x = &s[&5].extra;
+    assert_eq!((x.setpoint_left_c, x.setpoint_right_c), (Some(21.5), Some(21.5)));
+    let x = &s[&7].extra;
+    assert_eq!((x.setpoint_left_c, x.setpoint_right_c), (Some(21.5), None), "raw 27 is past HI: no reading");
+    assert_eq!(sent_at(&s[&7], "setpoint_right_c"), Some(common::T0 + 7_500), "sent, saying no reading");
+}

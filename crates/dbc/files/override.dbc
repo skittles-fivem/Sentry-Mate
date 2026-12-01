@@ -111,6 +111,9 @@ BO_ 818 ID332BattBrickMinMax: 8 VehicleBus
 // they are on pages m0-m3 too). Their bits are not checked on this firmware: the
 // sample builder trusts them only when the four name each wheel once (FL, FR,
 // RL, RR, no LOCATION_UNKNOWN), and keeps the slots unmapped otherwise.
+// Each slot's temperature (VCSEC_TPMSTemperature0-3) is on the same pages 0-3 as the base layout has it (byte 2,
+// -40 C offset; 255 is SNA by the base's VAL_ lines): its place on this firmware is NOT YET CONFIRMED against a
+// current car's log. The Vehicle view shows a tyre temperature only where the car sends a reading that is in range.
 BO_ 537 ID219VCSEC_TPMSData: 8 VehicleBus
  SG_ VCSEC_TPMSDataIndex M : 0|3@1+ (1,0) [0|7] ""  Receiver
  SG_ VCSEC_TPMSPressure0 m5 : 16|8@1+ (0.025,0) [0|6.35] "bar"  Receiver
@@ -123,6 +126,10 @@ BO_ 537 ID219VCSEC_TPMSData: 8 VehicleBus
  SG_ VCSEC_TPMSLocation1 m1 : 32|3@1+ (1,0) [0|4] ""  Receiver
  SG_ VCSEC_TPMSLocation2 m2 : 32|3@1+ (1,0) [0|4] ""  Receiver
  SG_ VCSEC_TPMSLocation3 m3 : 32|3@1+ (1,0) [0|4] ""  Receiver
+ SG_ VCSEC_TPMSTemperature0 m0 : 16|8@1+ (1,-40) [-40|214] "C"  Receiver
+ SG_ VCSEC_TPMSTemperature1 m1 : 16|8@1+ (1,-40) [-40|214] "C"  Receiver
+ SG_ VCSEC_TPMSTemperature2 m2 : 16|8@1+ (1,-40) [-40|214] "C"  Receiver
+ SG_ VCSEC_TPMSTemperature3 m3 : 16|8@1+ (1,-40) [-40|214] "C"  Receiver
 
 // Layout unknown on this firmware (paged now, or not what the base says):
 // 0x312 BMS thermal: two kinds of frame (byte 0 00/80 and C9/A1); read flat,

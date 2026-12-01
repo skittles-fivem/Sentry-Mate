@@ -116,6 +116,19 @@ pub(crate) enum Field {
     LvBattAmps,
     SetSpeed,
     SpeedLimit,
+    RearMagnetTemp,
+    FrontMagnetTemp,
+    RearInverterTemp,
+    FrontInverterTemp,
+    ChargePin1,
+    ChargePin2,
+    ChargePin3,
+    SetpointLeft,
+    SetpointRight,
+    TireTemp0,
+    TireTemp1,
+    TireTemp2,
+    TireTemp3,
     DistanceMiles,
 }
 
@@ -329,6 +342,30 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     // 31 (155) NONE
     (F::SpeedLimit, "DAS_fusedSpeedLimit", Number(Q::Plain, 5.0, 150.0)),
     (F::SpeedLimit, "UI_mppSpeedLimit", Number(Q::Plain, 5.0, 150.0)),
+    // each drive unit's rotor magnet temperature estimate (multiplexed debug pages 47 of 0x7D5 and 0x757; raw 0, -40
+    // °C, is no reading, so the range starts above it) and its inverter's IGBT junction temperature (0x5D5, 0x556;
+    // raw 255, 215 °C, is no reading). The Vehicle view shows each only when the car sends it
+    (F::RearMagnetTemp, "DIR_magnetTempEst", Number(Q::Temperature, -39.0, 180.0)),
+    (F::FrontMagnetTemp, "DIF_magnetTempEst", Number(Q::Temperature, -39.0, 180.0)),
+    (F::RearInverterTemp, "DI_IGBTJunctTemp", Number(Q::Temperature, -40.0, 200.0)),
+    (F::FrontInverterTemp, "DIF_IGBTJunctTemp", Number(Q::Temperature, -40.0, 200.0)),
+    // the charge port's three pin temperatures (0x75D page 1, sent while charging or with the port door open); raw
+    // 255 (150 °C) is no reading
+    (F::ChargePin1, "CP_pinTemperature1", Number(Q::Temperature, -55.0, 149.9)),
+    (F::ChargePin2, "CP_pinTemperature2", Number(Q::Temperature, -55.0, 149.9)),
+    (F::ChargePin3, "CP_pinTemperature3", Number(Q::Temperature, -55.0, 149.9)),
+    // the climate set points (0x2F3): raw 0 is 15 °C ("LO") and raw 26 is 28 °C ("HI"); a raw value past it is no
+    // reading
+    (F::SetpointLeft, "UI_hvacReqTempSetpointLeft", Number(Q::Temperature, 15.0, 28.0)),
+    (F::SetpointRight, "UI_hvacReqTempSetpointRight", Number(Q::Temperature, 15.0, 28.0)),
+    // the four tyres' temperatures, 0x219's slots (the slot's wheel is `VCSEC_TPMSLocation`, as the pressures'); read
+    // whole with the pressures (`SampleBuilder::tyres`). Raw 0 (-40 °C) and 255 are no reading. LAYOUT NOT YET
+    // CONFIRMED on current firmware: the byte is the base layout's (pages 0-3, 16|8, offset -40 °C), added to
+    // override.dbc's paged 0x219 next to the locations
+    (F::TireTemp0, "VCSEC_TPMSTemperature0", Number(Q::Temperature, -39.0, 214.0)),
+    (F::TireTemp1, "VCSEC_TPMSTemperature1", Number(Q::Temperature, -39.0, 214.0)),
+    (F::TireTemp2, "VCSEC_TPMSTemperature2", Number(Q::Temperature, -39.0, 214.0)),
+    (F::TireTemp3, "VCSEC_TPMSTemperature3", Number(Q::Temperature, -39.0, 214.0)),
     (F::DistanceMiles, "UI_distanceUnits", Flag),
     (F::KeepClimate, "UI_hvacReqKeepClimateOn", Named(Names::KeepClimate)),
     // the left body controller (0x102) has the left doors, the right one (0x103) the right doors and the trunk
@@ -880,6 +917,70 @@ mod tests {
         assert_eq!(t.cand("UI_acChargeCurrentLimit").read(127.0), None, "SNA");
         // one series, two fields
         assert_eq!(t.by_series["BMS_uiChargeStatus"].len(), 2);
+    }
+
+    #[test]
+    fn magnet_raw_0_is_no_reading() {
+        let t = table(dbc::Profile::Tesla3Y);
+        for name in ["DIR_magnetTempEst", "DIF_magnetTempEst"] {
+            let c = t.cand(name);
+            assert_eq!(c.read(-40.0), None, "{name}: raw 0 is -40 °C, the car's SNA");
+            assert_eq!(c.read(-39.0), Some(-39.0), "{name}: raw 1");
+            assert_eq!(c.read(51.0), Some(51.0), "{name}");
+            assert_eq!(c.read(180.0), Some(180.0), "{name}: raw 220, the DBC's top");
+            assert_eq!(c.read(181.0), None, "{name}: past the DBC's range");
+        }
+    }
+
+    #[test]
+    fn inverter_raw_255_is_no_reading() {
+        let t = table(dbc::Profile::Tesla3Y);
+        for name in ["DI_IGBTJunctTemp", "DIF_IGBTJunctTemp"] {
+            let c = t.cand(name);
+            assert_eq!(c.read(215.0), None, "{name}: raw 255, SNA");
+            assert_eq!(c.read(200.0), Some(200.0), "{name}: raw 240");
+            assert_eq!(c.read(201.0), None, "{name}: past the DBC's range");
+            assert_eq!(c.read(44.0), Some(44.0), "{name}");
+        }
+    }
+
+    #[test]
+    fn charge_pin_raw_255_is_no_reading() {
+        let t = table(dbc::Profile::Tesla3Y);
+        for name in ["CP_pinTemperature1", "CP_pinTemperature2", "CP_pinTemperature3"] {
+            let c = t.cand(name);
+            // raw 255 is 255 * 0.803922 - 55 = 150.0001 °C
+            assert_eq!(c.read(255.0 * 0.803_922 - 55.0), None, "{name}: raw 255, SNA");
+            let raw_254 = c.read(254.0 * 0.803_922 - 55.0).unwrap();
+            assert!((raw_254 - 149.196).abs() < 1e-3, "{name}: {raw_254}");
+            let warm = c.read(24.0).unwrap();
+            assert!((warm - 24.0).abs() < 1e-9, "{name}: {warm}");
+        }
+    }
+
+    #[test]
+    fn setpoint_above_hi_is_no_reading() {
+        let t = table(dbc::Profile::Tesla3Y);
+        for name in ["UI_hvacReqTempSetpointLeft", "UI_hvacReqTempSetpointRight"] {
+            let c = t.cand(name);
+            assert_eq!(c.read(15.0), Some(15.0), "{name}: raw 0 is LO, the lowest set point");
+            assert_eq!(c.read(21.5), Some(21.5), "{name}");
+            assert_eq!(c.read(28.0), Some(28.0), "{name}: raw 26 is HI, the highest");
+            assert_eq!(c.read(28.5), None, "{name}: raw 27 is past HI");
+            assert_eq!(c.read(30.5), None, "{name}: raw 31, all bits set");
+        }
+    }
+
+    #[test]
+    fn tyre_temperatures_read_from_raw_1_to_254_and_the_ends_are_no_reading() {
+        let t = table(dbc::Profile::Tesla3Y);
+        for i in 0..4 {
+            let c = t.cand(&format!("VCSEC_TPMSTemperature{i}"));
+            assert_eq!(c.read(215.0), None, "raw 255, SNA");
+            assert_eq!(c.read(38.0), Some(38.0));
+            assert_eq!(c.read(-40.0), None, "raw 0 is no reading");
+            assert_eq!(c.read(-39.0), Some(-39.0), "raw 1");
+        }
     }
 
     #[test]
