@@ -1229,6 +1229,8 @@ impl Engine {
             return Err(StartError::Rezoning(*c));
         }
         let _one = lock(&self.inner.full_start);
+        // (asks kept while the last run was being cancelled, never started: they are the run this ask joins)
+        self.full_take_up_queue();
         let now = now_ms();
         let was = self.full_get()?;
         if let Some(mut r) = was.clone()
@@ -1268,6 +1270,16 @@ impl Engine {
                 tracing::error!("full rebuild: the run asked for while the last was cancelled was not started: {err}");
                 false
             }
+        }
+    }
+
+    /// The run kept ended with asks it took while it was being cancelled that started no run (the server stopped, or
+    /// a write failed, between its end and the next run's start): that run starts now (the start lock held; its worker
+    /// is the caller's to start). Whether one did.
+    fn full_take_up_queue(&self) -> bool {
+        match self.full_get() {
+            Ok(Some(r)) if !r.running() && !r.queued.is_empty() => self.full_start_queued(&r),
+            _ => false,
         }
     }
 
@@ -1314,6 +1326,8 @@ impl Engine {
         let now = now_ms();
         let due = {
             let _one = lock(&self.inner.full_start);
+            // (asks kept while the last run was being cancelled that a stop or a failed write left unstarted)
+            self.full_take_up_queue();
             match self.full_get().ok().flatten() {
                 // (one asked to stop goes to a worker whatever holds it: only a worker ends it; and a switch under
                 // way is finished whatever holds it: a car is never left half switched)
@@ -1616,6 +1630,8 @@ impl Engine {
         let now_v = derived_version();
         let run = {
             let _one = lock(&self.inner.full_start);
+            // (asks kept while the last run was being cancelled, left unstarted by the stop: their run goes on now)
+            self.full_take_up_queue();
             let Some(mut r) = self.full_get().ok().flatten() else { return };
             if !r.running() {
                 return;

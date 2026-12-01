@@ -1,0 +1,86 @@
+#![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+//! A full rebuild's asks kept while a run is being cancelled, and records kept by an older server (made-up data
+//! only): what the engine does with them on its own paths, with no logs to decode (the cars asked for are none, so a
+//! worker that starts ends at once).
+
+use engine::full::{FullRecord, FullStatus, Reason, derived_version};
+use engine::versions::Cause;
+use engine::{Engine, Options};
+use std::sync::Arc;
+
+struct Kit {
+    _dir: tempfile::TempDir,
+    db: db::Db,
+    store: ingest::Store,
+}
+
+fn kit() -> Kit {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+    std::fs::create_dir_all(&data).unwrap();
+    let (v, _) = vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+    let v = Arc::new(v);
+    let store = ingest::Store::with_limits(data.join("can"), v.clone(), 0, 200_000, |_| u64::MAX);
+    let db = db::Db::open(&data, v, db::Options::default()).unwrap();
+    Kit { _dir: dir, db, store }
+}
+
+impl Kit {
+    /// An engine over the kit's data, not started (no worker is ever spawned by it).
+    fn cold(&self) -> Engine {
+        Engine::new(self.db.clone(), self.store.clone(), Options::default())
+    }
+
+    /// The full rebuild's record as the engine keeps it.
+    fn put(&self, r: &FullRecord) {
+        self.db.kv().put("engine", "full-rebuild", &serde_json::to_vec(r).unwrap()).unwrap();
+    }
+}
+
+fn owner(name: &str) -> Vec<Cause> {
+    vec![Cause::owner(Some(name))]
+}
+
+/// A run being cancelled that kept an ask, then ended: as the server leaves it when it stops (or a write fails)
+/// between writing that end and starting the run of the asks kept.
+fn ended_with_queue() -> FullRecord {
+    let mut r = FullRecord::begin(
+        4,
+        vec![(901, owner("a"))],
+        false,
+        Reason::Owner,
+        Some("a".into()),
+        None,
+        derived_version(),
+        1_000,
+    );
+    r.cancel = true;
+    r.queue(vec![(902, owner("b"))], Reason::Owner, Some("b".into()), 2_000);
+    r.end_at(FullStatus::Cancelled, 3_000);
+    r
+}
+
+/// Asks kept while a run was being cancelled are never lost when its end was written and the next run was not: the
+/// next look (the watch's tick, a restart) starts them, and an ask meanwhile joins them rather than dropping them.
+#[test]
+fn asks_kept_while_a_run_was_cancelled_start_after_a_stop_between_its_end_and_their_run() {
+    let k = kit();
+    k.put(&ended_with_queue());
+    let e = k.cold();
+    e.full_rebuild_tick();
+    let r = e.full_rebuild_status().unwrap().unwrap();
+    assert_eq!((r.id, r.cars.clone(), r.running()), (5, vec![902], true), "{r:#?}");
+
+    // the same left behind, then an admin's ask: it joins the run of the asks kept
+    let k = kit();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    rt.block_on(async {
+        let e = Engine::new(k.db.clone(), k.store.clone(), Options::default());
+        e.start().unwrap();
+        // (put after the start, which would carry it on itself: the ask is what takes it up here)
+        k.put(&ended_with_queue());
+        let r = e.full_rebuild_of(vec![903], false, Reason::Owner, Some("c".into())).unwrap();
+        assert_eq!((r.id, r.cars.clone()), (5, vec![902, 903]), "{r:#?}");
+        e.idle().await;
+    });
+}
