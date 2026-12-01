@@ -17,7 +17,9 @@
 //! - a run that ends before their car's turn ended theirs cancelled, when it ended (a failure is only theirs when it
 //!   was their car's);
 //! - asks taken while a run is being cancelled ([`FullRecord::queued`]) are a run of their own, queued, when none of
-//!   theirs is under way.
+//!   theirs is under way;
+//! - a run kept by the server before cars had parts (their parts made up with the run's start and causes, any car's:
+//!   [`CarPart::mended`]) is shown only to an account that sees every car of it.
 //!
 //! The past runs ([`entries_seen`]) are made of the same parts, so a run of theirs reads the same while it runs,
 //! once it is done, and in the history.
@@ -28,11 +30,13 @@ use crate::versions::Cause;
 use model::CarId;
 
 /// The parts `sees` lets through (indices into `parts`), split into runs of those cars alone: a part taken in after
-/// the one of theirs before it ended starts another.
+/// the one of theirs before it ended starts another. The parts made up for a run kept before cars had them
+/// ([`CarPart::mended`]: the run's start and causes, any car's) only when every car of the run is theirs.
 fn segments(parts: &[CarPart], sees: &dyn Fn(CarId) -> bool) -> Vec<Vec<usize>> {
+    let legacy_hidden = parts.iter().any(|p| p.mended) && !parts.iter().all(|p| sees(p.car));
     let mut out: Vec<Vec<usize>> = Vec::new();
     for (i, p) in parts.iter().enumerate() {
-        if !sees(p.car) {
+        if !sees(p.car) || (legacy_hidden && p.mended) {
             continue;
         }
         let prev = out.last().and_then(|s| s.last()).map(|j| &parts[*j]);
@@ -284,4 +288,49 @@ pub fn entries_seen(x: &Run, sees: &dyn Fn(CarId) -> bool) -> Vec<Run> {
         return vec![x.clone()];
     }
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::full::Reason;
+
+    /// A run kept by the server before cars had parts (each car's start and causes made up as the whole run's, any
+    /// car's): an account that does not see every car of it is shown nothing of it (not another car's start, causes
+    /// or reason as theirs), while it runs, once it ended and in the history; one that sees them all sees it as it is.
+    #[test]
+    fn a_run_kept_before_cars_had_parts_shows_only_to_whoever_sees_all_its_cars() {
+        let gps = Cause::new("gps_layout", "The car's GPS layout changed: its positions are read again");
+        let mut r = FullRecord::begin(
+            7,
+            vec![(2, vec![gps.clone()]), (1, vec![Cause::owner(Some("alice"))])],
+            false,
+            Reason::Owner,
+            Some("alice".into()),
+            None,
+            "v".into(),
+            1_000,
+        );
+        r.parts.clear();
+        r.mend_parts();
+        let only_1 = |c: CarId| c == 1;
+        assert_eq!(seen_by(&r, &only_1), None, "another car's start and causes shown as theirs");
+        let all = seen_by(&r, &|_| true).expect("the run");
+        assert!(all.causes.contains(&gps));
+        r.end_at(FullStatus::Cancelled, 9_000);
+        assert_eq!(seen_by(&r, &only_1), None);
+        let kept = Run {
+            kind: "full".into(),
+            cars: r.cars.clone(),
+            all: false,
+            causes: r.causes.clone(),
+            state: "cancelled".into(),
+            started_ms: r.started_ms,
+            finished_ms: 9_000,
+            logs: 0,
+            parts: r.parts.clone(),
+        };
+        assert!(entries_seen(&kept, &only_1).is_empty());
+        assert_eq!(entries_seen(&kept, &|_| true).len(), 1);
+    }
 }

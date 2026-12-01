@@ -291,6 +291,18 @@ pub struct CarPart {
     /// The audit log has its end.
     #[serde(default)]
     pub audited_end: bool,
+    /// Made up for a run kept by the server before cars had parts ([`FullRecord::mend_parts`]): when and why the car
+    /// was taken in are not known (the run's are put), so it is shown only to an account that sees every car of the
+    /// run ([`crate::full_view`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mended: bool,
+}
+
+impl CarPart {
+    /// A car taken in at `now` for an ask (`reason`, `causes`), still to do.
+    pub fn asked(car: CarId, now: u64, reason: Reason, causes: Vec<Cause>) -> CarPart {
+        CarPart { car, taken_ms: now, reason, causes, end: None, audited_end: false, mended: false }
+    }
 }
 
 /// How a car's part of a run ended, and its own counts then (as [`FullRecord`]'s, of that car alone).
@@ -455,10 +467,8 @@ impl FullRecord {
                 Cause::add(&mut causes, c.clone());
             }
         }
-        let parts: Vec<CarPart> = asks
-            .into_iter()
-            .map(|(car, causes)| CarPart { car, taken_ms: now, reason, causes, end: None, audited_end: false })
-            .collect();
+        let parts: Vec<CarPart> =
+            asks.into_iter().map(|(car, causes)| CarPart::asked(car, now, reason, causes)).collect();
         FullRecord {
             id,
             all,
@@ -558,7 +568,7 @@ impl FullRecord {
                 }
                 None => {
                     self.cars.push(car);
-                    self.parts.push(CarPart { car, taken_ms: now, reason, causes, end: None, audited_end: false });
+                    self.parts.push(CarPart::asked(car, now, reason, causes));
                 }
             }
         }
@@ -597,7 +607,7 @@ impl FullRecord {
                         Cause::add(&mut p.causes, c);
                     }
                 }
-                None => self.queued.push(CarPart { car, taken_ms: now, reason, causes, end: None, audited_end: false }),
+                None => self.queued.push(CarPart::asked(car, now, reason, causes)),
             }
         }
         // (whoever asked starts the next run: this one stays whoever's it was)
@@ -629,7 +639,9 @@ impl FullRecord {
                 Some(FullStatus::Cancelled)
             };
             let at_ms = if i < self.index { self.started_ms } else { self.finished_ms.unwrap_or(self.started_ms) };
+            // (when and why each car was taken in is not known: the run's, shown only to whoever sees all its cars)
             self.parts.push(CarPart {
+                mended: true,
                 car: self.cars[i],
                 taken_ms: self.started_ms,
                 reason: self.reason,
