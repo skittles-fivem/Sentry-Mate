@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs the tests of some packages the way `cargo test` does, but several test binaries at once.
 
-    .github/run-tests.py [-j N] [--part K/N --slow NAME=SECS,...] -- CARGO-TEST-ARGS...   (e.g. -- --locked -p web)
+    .github/run-tests.py [-j N] [--part K/N --slow 'PACKAGE/TARGET=SECS ...'] -- CARGO-TEST-ARGS...   (e.g. -- -p web)
 
 `cargo test` runs one test binary at a time, and most of them wait more than they work (a server started, files
 written and read back), so a part of the fast set took as long as its slowest binaries added up (web: about 190 s
@@ -12,8 +12,15 @@ output is printed whole when it ends, with its time; the run fails when any of t
 log, slowest first (docs/development.md keeps what they were).
 
 With --part K/N only part K of N of the binaries runs (every part builds them all): the binaries are dealt out
-slowest first, each to the part with the least time so far, by the times --slow gives (a test target's name and
-its seconds; any other counts 3 s), so the parts take about as long on N machines. The doc tests are in part 1.
+slowest first, each to the part with the least time so far, by the times --slow gives (a package and test target,
+e.g. web/charges or engine/engine for its unit tests, and its seconds; any other counts 3 s), so the parts take
+about as long on N machines. The doc tests are in part 1.
+
+A --slow name can also be one test of a binary, PACKAGE/TARGET::TEST (the test's whole path, as `--list` prints
+it, e.g. engine/engine::gps_fit::tests::pairs_of_wrong_moments_are_left_out_before_scoring): that test then runs on
+its own (`BINARY --exact TEST`), dealt out like a binary, and the rest of its binary without it (`--skip TEST
+--exact`), so one binary's slow tests run on several cores and machines at once. A test named so that the binary
+does not have fails the run (`running 0 tests`): the list is kept in step with the tests.
 """
 
 import json
@@ -35,7 +42,8 @@ def main() -> int:
         elif argv[0] == "--part":
             part, parts = (int(x) for x in argv[1].split("/"))
         else:
-            slow = {k: float(v) for k, v in (x.split("=") for x in argv[1].split(",") if x)}
+            # (commas or white space between them)
+            slow = {k: float(v) for k, v in (x.rsplit("=", 1) for x in argv[1].replace(",", " ").split())}
         argv = argv[2:]
     if argv[:1] == ["--"]:
         argv = argv[1:]
@@ -63,37 +71,49 @@ def main() -> int:
             lib_packages.add(name)
         if m.get("executable") and m["profile"]["test"]:
             kind = "unittests" if set(target["kind"]) & {"lib", "bin"} else "tests"
-            tests.append((f"{name} {kind} {target['name']}", m["executable"], folder, target["name"]))
+            tests.append((f"{name} {kind} {target['name']}", m["executable"], folder, f"{name}/{target['name']}"))
+    # The units that run: a binary (less the tests named on their own), or one test of it (`TARGET::TEST`).
+    # (name, command, package folder, seconds, one test alone)
+    units = []
+    for name, exe, folder, target in tests:
+        alone = sorted(k.split("::", 1)[1] for k in slow if k.startswith(target + "::"))
+        skips = [a for t in alone for a in ("--skip", t)]
+        units.append((name, [exe, *skips, *(["--exact"] if alone else [])], folder, slow.get(target, 3.0), False))
+        units += [(f"{name} {t}", [exe, "--exact", t], folder, slow[f"{target}::{t}"], True) for t in alone]
     if parts > 1:
         load, mine = [0.0] * parts, []
-        for t in sorted(tests, key=lambda t: (-slow.get(t[3], 3.0), t[0])):
+        for u in sorted(units, key=lambda u: (-u[3], u[0])):
             i = load.index(min(load))
-            load[i] += slow.get(t[3], 3.0)
+            load[i] += u[3]
             if i == part - 1:
-                mine.append(t)
-        print(f"part {part} of {parts}: {len(mine)} of {len(tests)} test binaries (about {load[part - 1]:.0f} s)")
-        tests = mine
-    print(f"built in {time.monotonic() - started:.0f} s: {len(tests)} test binaries, {jobs} at a time", flush=True)
+                mine.append(u)
+        print(f"part {part} of {parts}: {len(mine)} of {len(units)} test units (about {load[part - 1]:.0f} s)")
+        units = mine
+    print(f"built in {time.monotonic() - started:.0f} s: {len(units)} test units, {jobs} at a time", flush=True)
 
     # The doc tests, with the same arguments as the build: other packages or features would build the libraries
     # again for them (cargo leaves out a package with no library). None when no package asked has a library.
     doc = ["cargo", "test", "--doc", *argv] if lib_packages and part == 1 else None
 
     def run(task):
-        name, cmd, folder, env = task
+        name, cmd, folder, env, alone = task
         t = time.monotonic()
         with tempfile.TemporaryFile("w+") as out:
             code = subprocess.run(cmd, cwd=folder, env=env, stdout=out, stderr=subprocess.STDOUT).returncode
             out.seek(0)
             text = out.read()
+        if alone and code == 0 and "running 0 tests" in text:
+            text += "::error::--slow names a test this binary does not have (renamed or removed?)\n"
+            code = 1
         return name, code, time.monotonic() - t, text
 
+    # (the slowest first, so the last to start are the short ones)
     tasks = []
-    for name, exe, folder, _ in sorted(tests):
+    for name, cmd, folder, _, alone in sorted(units, key=lambda u: (-u[3], u[0])):
         env = dict(os.environ, CARGO_MANIFEST_DIR=folder)
-        tasks.append((name, [exe], folder, env))
+        tasks.append((name, cmd, folder, env, alone))
     if doc:
-        tasks.insert(0, ("doc tests", doc, os.getcwd(), dict(os.environ)))
+        tasks.insert(0, ("doc tests", doc, os.getcwd(), dict(os.environ), False))
     failed, times = [], []
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         for name, code, secs, text in _as_done(pool, run, tasks):
@@ -107,7 +127,7 @@ def main() -> int:
                 # the output again, outside the folded group, so the failure is in sight
                 print(text[-20000:], flush=True)
     print(f"all in {time.monotonic() - started:.0f} s; slowest:")
-    for secs, name in sorted(times, reverse=True)[:12]:
+    for secs, name in sorted(times, reverse=True)[:20]:
         print(f"  {secs:6.1f} s  {name}")
     if failed:
         print("failed: " + ", ".join(failed))

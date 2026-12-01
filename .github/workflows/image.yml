@@ -117,45 +117,65 @@ jobs:
             echo "build=$GITHUB_RUN_NUMBER"
           } >> "$GITHUB_OUTPUT"
 
-  # The fast set, in four parts on five machines at once (web on two), parted
-  # by the time each crate's tests took in run 24: web alone; synth, engine and moving;
-  # import, places, the binary, accounts and timeline; every other crate (a
-  # new crate lands there by itself). Each part builds its test binaries once
-  # with its dependencies from the cache (web: about 2 minutes), then
-  # .github/run-tests.py runs them as many at a time as the machine has
-  # cores, where cargo test runs one at a time and most of them wait more
-  # than they work (web took 3 minutes of tests that way in run 79, its
-  # slowest binary 46 s). web's binaries are dealt out to two machines by
-  # the times they took (--slow): both build them all, each runs half.
+  # The fast set, in five groups of crates on thirteen machines at once. Each
+  # machine builds its group's test binaries once with the dependencies from
+  # the cache (web: about 100 s), then .github/run-tests.py runs them as many
+  # at a time as the machine has cores (cargo test runs one at a time, and
+  # most of them wait more than they work), the part of them that is its own:
+  # a group's binaries are dealt out to its machines by the times they took
+  # (SLOW below; a test named in it runs on its own, dealt out like a
+  # binary, so one binary's slow tests run on several machines). The groups:
+  # web; synth, engine and moving; import, places and timeline; the binary
+  # and accounts; every other crate (a new crate lands there by itself).
   # The slow tests are in full-tests.yml.
   tests:
-    name: tests (${{ matrix.part }})
+    name: tests (${{ matrix.group }} ${{ matrix.part }})
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ matrix.minutes || 15 }}
+    timeout-minutes: 15
+    env:
+      # Seconds each took on CI (run 46486765702 and the ci-speed-2 runs), to deal them out with; any other 3 s.
+      # PACKAGE/TARGET for a whole binary, PACKAGE/TARGET::TEST for one test on its own.
+      SLOW: >-
+        web/charges=35 web/system=70 web/drives_checks=50 web/can_log_downloads=45 web/audit_log=40
+        web/now_timeline=35 web/gps_fit=35 web/imports_kept=25 web/log_queries=20 web/unsigned_logs=20
+        web/missing_logs=17 web/imports_teslafi=15 web/long_series=11 web/auth_attacks=10 web/data_sources=10
+        engine/pipeline=90 engine/engine=60 engine/full_rebuild_stops=40 engine/positions_live=50
+        engine/tesla_input=40 engine/teslafi_rezone=40 engine/can_import=22 engine/charge_now=16
+        engine/engine::gps_fit::tests::a_longitude_one_bit_off_and_one_moved_are_found=45
+        engine/engine::gps_fit::tests::pairs_of_wrong_moments_are_left_out_before_scoring=40
+        engine/full_rebuild_stops::a_worker_panic_mid_switch_is_tried_again_and_finishes=50
+        engine/full_rebuild_stops::a_restart_mid_switch_finishes_it=50
+        engine/full_rebuild_stops::cancel_or_pause_during_the_switch_finishes_it_first=45
+        moving/direct_move=45 moving/memory=37 synth/end_to_end=31 synth/prefix_and_trouble=23 synth/timeline=19
+        logfmt/unpackers=98 ingest/packs=35 kept/packs=75 db/small=15 db/kv=38 db/packs=33 ingest/api=34
+        ingest/checks=27 ingest/judge_speed=18 ingest/trust_records=15 db/compression=13 db/segments=11
+        ingest/packs::a_day_larger_than_a_pack_may_be_keeps_the_rest_in_the_folder=55
+        db/small::random_days_come_back_bit_for_bit=45
+        tesla/poller=10 tesla/invoices=10 tesla/slow_reads_and_clock=8
+        timeline/decode_speed=67 import/teslafi=23 import/teslafi_scale=18 places/geofence=13 import/stream=9
+        sentry-mate/sentry-mate=60 accounts/storage=12 accounts/accounts=8
+      REST: >-
+        --workspace --exclude web --exclude synth --exclude engine --exclude moving
+        --exclude import --exclude places --exclude sentry-mate --exclude accounts --exclude timeline
     strategy:
       fail-fast: false
       matrix:
         include:
-          # (web's binaries on two machines, dealt out by the times they took in run 85)
-          - part: web 1
-            packages: -p web
-            split: --part 1/2 --slow audit_log=60,charges=45,now_timeline=25,missing_logs=23,system=16,log_queries=15,long_series=11,drives_checks=9,auth_attacks=8,imports_teslafi=8
-          - part: web 2
-            packages: -p web
-            split: --part 2/2 --slow audit_log=60,charges=45,now_timeline=25,missing_logs=23,system=16,log_queries=15,long_series=11,drives_checks=9,auth_attacks=8,imports_teslafi=8
-          - part: engine
-            packages: -p synth -p engine -p moving
-          - part: import
-            packages: -p import -p places -p timeline
-          # (sentry-mate's own tests: the rebuild proofs need a machine of their own; accounts beside it, as a
-          # binary alone has no doc tests to run)
-          - part: sentry-mate
-            packages: -p sentry-mate -p accounts
-            minutes: 25
-          - part: rest
-            packages: >-
-              --workspace --exclude web --exclude synth --exclude engine --exclude moving
-              --exclude import --exclude places --exclude sentry-mate --exclude accounts --exclude timeline
+          - { group: web, part: 1, parts: 4, packages: -p web }
+          - { group: web, part: 2, parts: 4, packages: -p web }
+          - { group: web, part: 3, parts: 4, packages: -p web }
+          - { group: web, part: 4, parts: 4, packages: -p web }
+          - { group: engine, part: 1, parts: 3, packages: -p synth -p engine -p moving }
+          - { group: engine, part: 2, parts: 3, packages: -p synth -p engine -p moving }
+          - { group: engine, part: 3, parts: 3, packages: -p synth -p engine -p moving }
+          - { group: import, part: 1, parts: 1, packages: -p import -p places -p timeline }
+          # (a binary alone has no doc tests to run: accounts beside it)
+          - { group: sentry-mate, part: 1, parts: 2, packages: -p sentry-mate -p accounts }
+          - { group: sentry-mate, part: 2, parts: 2, packages: -p sentry-mate -p accounts }
+          # (every other crate: REST below)
+          - { group: rest, part: 1, parts: 3 }
+          - { group: rest, part: 2, parts: 3 }
+          - { group: rest, part: 3, parts: 3 }
     steps:
       # (the tests never see a token)
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -164,13 +184,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
           toolchain: stable
-      # (the dependencies only; main writes it, a branch run by hand only reads)
+      # (the dependencies only, one cache per group; main writes it, a branch run by hand only reads)
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: tests-${{ matrix.packages == '-p web' && 'web' || matrix.part }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: tests-${{ matrix.group }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.part == 1 }}
       # (several test binaries at once: .github/run-tests.py)
-      - run: .github/run-tests.py ${{ matrix.split }} -- --locked ${{ matrix.packages }}
+      - run: .github/run-tests.py --part ${{ matrix.part }}/${{ matrix.parts }} --slow "$SLOW" -- --locked ${{ matrix.packages || env.REST }}
 
   # Beside the tests, on a machine of its own (its own build cache too).
   clippy:
@@ -228,7 +248,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          image="$(awk 'toupper($1) == "FROM" && $2 ~ /^rust:/ { print $2; exit }' Dockerfile)"
+          image="$(awk 'toupper($1) == "FROM" && $2 ~ /^rust:/ && tolower($NF) == "ci-rust" { print $2; exit }' Dockerfile)"
           name="kept-build-${{ matrix.arch }}-$(printf %s "$image" | sha256sum | cut -c1-16)"
           echo "name=$name" >> "$GITHUB_OUTPUT"
           run="$(curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
