@@ -1034,7 +1034,7 @@ impl Engine {
     /// Rebuilds the window of `car`'s timeline that data in `[a, b]` changes; returns it.
     pub(crate) fn rebuild_span(&self, car: CarId, meta: &mut CarMeta, a: u64, b: u64) -> Result<(u64, u64)> {
         let (from, to) = self.window_of(car, meta, a, b)?;
-        self.build_window(car, meta, from, to, None)?;
+        self.build_window(car, meta, from, to, None, None)?;
         Ok((from, to))
     }
 
@@ -1109,6 +1109,11 @@ impl Engine {
     /// on the rows just built), with no state, drive or charge going on across it ([`slice_end`]). Nothing after it
     /// can change what lies before it, so what is written is what the longer window gives there. `None` (nothing
     /// written) where there is no such point.
+    ///
+    /// `whole`: the live inputs' samples of the longer window this is a slice of, fused once over all of it
+    /// ([`Engine::fuse_window`]; its GPS word already noted): the slice's are taken from them. Whether an input's
+    /// fixes are trusted, and which run of fixes is kept, is decided over the samples fused together, so a slice
+    /// fused on its own could decide otherwise than the window built whole. `None`: the window's own, fused here.
     fn build_window(
         &self,
         car: CarId,
@@ -1116,6 +1121,7 @@ impl Engine {
         from: u64,
         to: u64,
         slice: Option<u64>,
+        whole: Option<&timeline::Fused>,
     ) -> Result<Option<u64>> {
         let began = Instant::now();
         let mut mark = began;
@@ -1150,30 +1156,22 @@ impl Engine {
         logs.sort_by_key(|f| f.span());
         logs.dedup();
         part(0, &mut mark);
-        // the live inputs' samples made one in the car's order (each read a margin around the window as its place
-        // asks, so a second inside it fuses as in a longer one)
-        let fp = &self.inner.opts.fuse;
         let order = self.source_order(car);
-        let mut by = Vec::new();
-        for (rank, input) in order.iter().enumerate() {
-            let m = fp.read_margin_ms(input, rank);
-            let (lo, hi) = (from.saturating_sub(m), to.saturating_add(m));
-            let points = match input {
-                // (the day the log's samples were just written to: from memory when it is kept there)
-                Input::Smo => self.smo_points(car, lo, hi)?,
-                Input::TeslaApi | Input::TeslafiApi => db.read_points::<Sample>(car, Stream::from(input), lo, hi)?,
-                Input::TeslamateLocal => Engine::teslamate_points(db, car, lo, hi)?,
-                // in no car's order
-                Input::WallConnector => Vec::new(),
-            };
-            by.push((points, input));
-        }
-        let by: Vec<(&[Sample], Input)> = by.iter().map(|(v, i)| (v.as_slice(), *i)).collect();
-        part(1, &mut mark);
-        let mut fused = timeline::fuse_ordered(&by, &order, fp);
-        self.inner.counters.gps_fixes_dropped.fetch_add(fused.fixes_dropped, Ordering::Relaxed);
-        fused.samples.retain(|s| s.t_ms >= from && s.t_ms < to);
-        fused.marks.retain(|m| m.0 >= from && m.0 < to);
+        let mut fused = match whole {
+            // (a slice: its seconds of the window's samples, fused with all of the window's)
+            Some(w) => {
+                let (i, j) = (w.samples.partition_point(|s| s.t_ms < from), w.samples.partition_point(|s| s.t_ms < to));
+                let (k, l) = (w.marks.partition_point(|m| m.0 < from), w.marks.partition_point(|m| m.0 < to));
+                timeline::Fused {
+                    samples: w.samples[i..j].to_vec(),
+                    marks: w.marks[k..l].to_vec(),
+                    ..timeline::Fused::default()
+                }
+            }
+            None => self.fuse_window(car, from, to)?,
+        };
+        // (the reading and the fusing counted by `fuse_window`)
+        mark = Instant::now();
         let seen = records::api_between(db, car, meta, from, to)?;
         part(2, &mut mark);
         let input = timeline::Input {
@@ -1204,26 +1202,9 @@ impl Engine {
                 }
             },
         };
-        // the car's live position by the same word on SMO's fixes as its history's
-        if fused.gps_distrusted.contains(Input::Smo) {
-            self.note_smo_gps(car, false, end)?;
-        } else if fused.gps_agree.contains(Input::Smo) {
-            self.note_smo_gps(car, true, end)?;
-        }
-        if !fused.gps_disagree.is_empty() {
-            let seen = crate::GpsDisagreement {
-                disagree: fused.gps_disagree,
-                not_used: fused.gps_distrusted,
-                from_ms: from,
-                to_ms: end,
-            };
-            let mut m = crate::lock(&self.inner.gps_cross);
-            if m.get(&car).is_none_or(|x| x.to_ms <= end) {
-                if fused.gps_distrusted.contains(Input::Smo) {
-                    tracing::warn!(car, "SMO's GPS disagrees with the other inputs; its fixes are left out there");
-                }
-                m.insert(car, seen);
-            }
+        // (a slice of a window fused whole: the window's word was noted with its fusing)
+        if whole.is_none() {
+            self.note_gps(car, &fused, from, end)?;
         }
         // (a slice's cut point at its very end is its own: the next slice starts there and keeps what is after it)
         let cuts_to = if slice.is_some() { end.saturating_add(1) } else { end };
@@ -1236,6 +1217,68 @@ impl Engine {
         let took = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.inner.counters.rebuild_ms.fetch_add(took, Ordering::Relaxed);
         Ok(Some(end))
+    }
+
+    /// The live inputs' samples of `car` over `[from, to)` made one in the car's order (each read a margin around the
+    /// window as its place asks, so a second inside it fuses as in a longer one), by time; the GPS word on the
+    /// inputs' fixes ([`timeline::fuse::gps_cross_check`]) and the runs of fixes kept ([`timeline::drop_bad_fixes`])
+    /// are the window's.
+    fn fuse_window(&self, car: CarId, from: u64, to: u64) -> Result<timeline::Fused> {
+        let db = &self.inner.db;
+        let began = Instant::now();
+        let fp = &self.inner.opts.fuse;
+        let order = self.source_order(car);
+        let mut by = Vec::new();
+        for (rank, input) in order.iter().enumerate() {
+            let m = fp.read_margin_ms(input, rank);
+            let (lo, hi) = (from.saturating_sub(m), to.saturating_add(m));
+            let points = match input {
+                // (the day the log's samples were just written to: from memory when it is kept there)
+                Input::Smo => self.smo_points(car, lo, hi)?,
+                Input::TeslaApi | Input::TeslafiApi => db.read_points::<Sample>(car, Stream::from(input), lo, hi)?,
+                Input::TeslamateLocal => Engine::teslamate_points(db, car, lo, hi)?,
+                // in no car's order
+                Input::WallConnector => Vec::new(),
+            };
+            by.push((points, input));
+        }
+        let by: Vec<(&[Sample], Input)> = by.iter().map(|(v, i)| (v.as_slice(), *i)).collect();
+        let read = Instant::now();
+        self.inner.counters.window_parts[1]
+            .fetch_add(u64::try_from((read - began).as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
+        let mut fused = timeline::fuse_ordered(&by, &order, fp);
+        self.inner.counters.gps_fixes_dropped.fetch_add(fused.fixes_dropped, Ordering::Relaxed);
+        fused.samples.retain(|s| s.t_ms >= from && s.t_ms < to);
+        fused.marks.retain(|m| m.0 >= from && m.0 < to);
+        self.inner.counters.window_parts[2]
+            .fetch_add(u64::try_from(read.elapsed().as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
+        Ok(fused)
+    }
+
+    /// Notes the GPS word of the samples of `[from, to)` fused ([`Engine::fuse_window`]): the car's live position by
+    /// the same word on SMO's fixes as its history's, and the inputs whose fixes disagreed.
+    fn note_gps(&self, car: CarId, fused: &timeline::Fused, from: u64, to: u64) -> Result<()> {
+        if fused.gps_distrusted.contains(Input::Smo) {
+            self.note_smo_gps(car, false, to)?;
+        } else if fused.gps_agree.contains(Input::Smo) {
+            self.note_smo_gps(car, true, to)?;
+        }
+        if !fused.gps_disagree.is_empty() {
+            let seen = crate::GpsDisagreement {
+                disagree: fused.gps_disagree,
+                not_used: fused.gps_distrusted,
+                from_ms: from,
+                to_ms: to,
+            };
+            let mut m = crate::lock(&self.inner.gps_cross);
+            if m.get(&car).is_none_or(|x| x.to_ms <= to) {
+                if fused.gps_distrusted.contains(Input::Smo) {
+                    tracing::warn!(car, "SMO's GPS disagrees with the other inputs; its fixes are left out there");
+                }
+                m.insert(car, seen);
+            }
+        }
+        Ok(())
     }
 
     /// Writes the timeline `t` built over `[from, to)`, and its idle cut points over `(from, cuts_to)`.
@@ -1438,9 +1481,11 @@ impl Engine {
     /// before the slice's end, no drive or charge going on across it: [`slice_end`]), where a log that came after it
     /// would start its window, so nothing after it changes what lies before it; the next slice starts there. Never at
     /// midnight or any other set time: a drive or charge going on across it would be cut and give another history.
-    /// The same history as the window built whole, ids included (crates/sentry-mate/src/window_batch.rs). The window
-    /// is carried from slice to slice while nothing else wrote the car between them; else (a live log came) the rest
-    /// of the note gets its window from the rows as they are then, as any noted span does.
+    /// The same history as the window built whole, ids included (crates/sentry-mate/src/window_batch.rs). The window's
+    /// samples are fused once, over all of it, and each slice built from its part of them: which input's fixes are
+    /// trusted, and which run of fixes is kept, is decided over the whole window, as built whole. The window (and
+    /// its samples) is carried from slice to slice while nothing else wrote the car between them; else (a live log
+    /// came) the rest of the note gets its window from the rows as they are then, as any noted span does.
     pub(crate) fn rebuild_noted(&self, car: CarId, which: Noted) -> Result<()> {
         let db = &self.inner.db;
         let (get, put): (SpansGet, SpansPut) = match which {
@@ -1453,9 +1498,9 @@ impl Engine {
         };
         let slice = self.inner.opts.noted_slice_ms;
         let guard = slice_guard_ms(&self.inner.opts.params);
-        // (a window built in slices: where the next one starts, the window's end, and the note and the car's data as
-        // the last slice left them)
-        let mut going: Option<(u64, u64, (u64, u64), db::Version)> = None;
+        // (a window built in slices: where the next one starts, the window's end, the note and the car's data as the
+        // last slice left them, and the window's samples fused)
+        let mut going: Option<(u64, u64, Span, db::Version, Option<timeline::Fused>)> = None;
         loop {
             if self.full_wants_car(car) {
                 return Ok(());
@@ -1470,12 +1515,26 @@ impl Engine {
                 return put(db, car, &[]);
             }
             let mut meta = records::meta(db, car)?;
-            let (from, to) = match going.take() {
-                Some((at, to, note, seen)) if note == (a, b) && seen == db.version(car) => (at, to),
-                _ => self.window_of(car, &meta, a, b)?,
+            let (from, to, whole) = match going.take() {
+                Some((at, to, note, seen, whole)) if note == (a, b) && seen == db.version(car) => (at, to, whole),
+                _ => {
+                    let (from, to) = self.window_of(car, &meta, a, b)?;
+                    (from, to, None)
+                }
             };
-            let end = if slice == 0 || to.saturating_sub(from) <= slice.saturating_add(guard) {
-                self.build_window(car, &mut meta, from, to, None)?;
+            let long = slice != 0 && to.saturating_sub(from) > slice.saturating_add(guard);
+            // (a window built in slices: its samples fused once, over all of it, as built whole; each slice takes its
+            // own from them, the rest of the window's too)
+            let whole = match whole {
+                None if long => {
+                    let f = self.fuse_window(car, from, to)?;
+                    self.note_gps(car, &f, from, to)?;
+                    Some(f)
+                }
+                w => w,
+            };
+            let end = if !long {
+                self.build_window(car, &mut meta, from, to, None, whole.as_ref())?;
                 to
             } else {
                 // (a slice with no settled point clear of its end: twice as long, at most the rest of the window)
@@ -1483,10 +1542,10 @@ impl Engine {
                 loop {
                     let e = from.saturating_add(len);
                     if e >= to {
-                        self.build_window(car, &mut meta, from, to, None)?;
+                        self.build_window(car, &mut meta, from, to, None, whole.as_ref())?;
                         break to;
                     }
-                    if let Some(end) = self.build_window(car, &mut meta, from, e, Some(guard))? {
+                    if let Some(end) = self.build_window(car, &mut meta, from, e, Some(guard), whole.as_ref())? {
                         break end;
                     }
                     len = len.saturating_mul(2);
@@ -1503,7 +1562,7 @@ impl Engine {
             let (left, carry) = noted_after(get(db, car)?, (a, b), end, to);
             put(db, car, &left)?;
             if let Some(rest) = carry {
-                going = Some((end, to, rest, db.version(car)));
+                going = Some((end, to, rest, db.version(car), whole));
             }
         }
     }

@@ -83,6 +83,11 @@ fn minute(i: u64, what: Minute) -> (String, Vec<u8>, Vec<u8>) {
 
 /// A minute's log that starts at `start` (`i`: its number in the key's logs, the first carrying the VIN).
 fn minute_at(start: u64, i: u64, what: Minute) -> (String, Vec<u8>, Vec<u8>) {
+    minute_where(start, i, what, (LAT, LON))
+}
+
+/// [`minute_at`], its GPS fixes at `at` (latitude, longitude).
+fn minute_where(start: u64, i: u64, what: Minute, at: (f64, f64)) -> (String, Vec<u8>, Vec<u8>) {
     let mut log = String::from("# canbridge v1 app=test\n");
     if i == 0 {
         let mut pages = [[0u8; 8]; 3];
@@ -120,7 +125,7 @@ fn minute_at(start: u64, i: u64, what: Minute) -> (String, Vec<u8>, Vec<u8>) {
             log += &frame(t + 4, &[("UI_odometer", 12_345.0 + i as f64 * 0.5)]);
             log += &frame(t + 5, &[("SOCUI292", 70.0)]);
             log += &frame(t + 5, &[("UI_Range", 200.0)]);
-            log += &frame(t + 6, &[("GPSLatitude04F", LAT), ("GPSLongitude04F", LON), ("GPSAccuracy04F", 5.0)]);
+            log += &frame(t + 6, &[("GPSLatitude04F", at.0), ("GPSLongitude04F", at.1), ("GPSAccuracy04F", 5.0)]);
         }
     }
     let stamp = chrono::DateTime::from_timestamp_millis(start as i64).unwrap().format("%Y%m%dT%H%M%SZ");
@@ -145,6 +150,10 @@ struct Kit {
 }
 
 fn kit() -> Kit {
+    kit_with(Options { workers: 2, ..Options::default() })
+}
+
+fn kit_with(opts: Options) -> Kit {
     let dir = tempfile::tempdir().unwrap();
     let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
     std::fs::create_dir_all(&data).unwrap();
@@ -152,7 +161,7 @@ fn kit() -> Kit {
     let v = Arc::new(v);
     let store = Store::with_limits(data.join("can"), v.clone(), 0, 200_000, |_| u64::MAX);
     let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
-    let engine = Engine::new(db.clone(), store.clone(), Options { workers: 2, ..Options::default() });
+    let engine = Engine::new(db.clone(), store.clone(), opts);
     let judge = Judge::new(store.clone()).on_judged(engine.listener());
     engine.start().unwrap();
     Kit { _dir: dir, store, judge, engine, db }
@@ -1414,5 +1423,50 @@ fn a_long_noted_window_is_built_in_slices_and_a_live_log_gets_in_between() {
             k.db.kv().get("engine", &dirty).unwrap().map_or_else(Vec::new, |v| serde_json::from_slice(&v).unwrap());
         assert!(left.is_empty(), "the note was left: {left:?}");
         assert_eq!(e.stats().failures, 0);
+    });
+}
+
+/// A long noted window built in slices keeps the GPS fixes the window built whole keeps: the car's fixes far off on
+/// its first day (a stale fix, or one decoded wrong) and right on the three days after are the run left out over the
+/// whole window, and so in its slices too, though the first slice alone holds more of the far ones than of the right
+/// ones (fused on its own, it kept the far run and left out the right one).
+#[test]
+fn a_long_noted_window_built_in_slices_keeps_the_fixes_the_window_built_whole_keeps() {
+    let rt = rt();
+    rt.block_on(async {
+        // a parked minute every four hours for four days, the first day's six far off (made-up places at sea)
+        const EVERY: u64 = 4 * 3_600_000;
+        const LOGS: u64 = 25;
+        const FAR: (f64, f64) = (-40.0, 150.0);
+        let mut seen = Vec::new();
+        for slice_ms in [0, Options::default().noted_slice_ms] {
+            let k = kit_with(Options { workers: 2, noted_slice_ms: slice_ms, ..Options::default() });
+            for j in 0..LOGS {
+                let at = if j < 6 { FAR } else { (LAT, LON) };
+                let (name, log, side) = minute_where(T0_MS + j * EVERY, j, Minute::Parked, at);
+                upload(&k, &name, &log).await;
+                upload(&k, &format!("{name}.json"), &side).await;
+            }
+            k.engine.idle().await;
+            let car = the_car(&k);
+            let e = k.engine.clone();
+            assert_eq!(tokio::task::block_in_place(|| decoded(&e, car)), LOGS as usize);
+            // the four days noted at once, as a rebuild of the car notes its API data
+            let end = T0_MS + (LOGS - 1) * EVERY + 60_000;
+            let dirty = format!("car/{car}/api_dirty");
+            k.db.kv().put("engine", &dirty, &serde_json::to_vec(&[(T0_MS, end)]).unwrap()).unwrap();
+            let (fixes, pieces) = (e.stats().gps_fixes_dropped, e.noted_spans_for_tests());
+            e.api_build_for_tests(car);
+            e.idle().await;
+            seen.push((e.stats().gps_fixes_dropped - fixes, e.noted_spans_for_tests() - pieces));
+            assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+        }
+        let (whole, sliced) = (seen[0], seen[1]);
+        assert!(sliced.1 > whole.1, "the window was not sliced (fixes left out, pieces): {seen:?}");
+        assert!(whole.0 > 0, "the window built whole left the far fixes out: {seen:?}");
+        assert_eq!(
+            sliced.0, whole.0,
+            "the slices left out other fixes than the window built whole (fixes, pieces): {seen:?}"
+        );
     });
 }
