@@ -124,7 +124,7 @@ fn a_full_rebuild_shows_an_admin_of_some_cars_their_own_cars_progress_alone() {
             "speed": { "logs_per_s": 1.0 }, "started_ms": 1, "finished_ms": null, "last_progress_ms": 2,
             "stalled": false, "errors": [], "error": null, "by": "owner",
             "version": { "server": "x", "stale_cars": [], "auto": true }, "causes": [], "hold": null,
-            "cancelling": false, "history": [],
+            "cancelling": false, "history": [{ "kind": "full", "scope": "car", "cars": ["c1", "c2"], "causes": [], "state": "done", "started_ms": 1, "finished_ms": 2, "took_ms": 1, "logs": 900 }],
             "switch": { "step": "waiting_for_lock", "waiting_for": "the car's live work", "bytes_copied": 5,
                         "attempts": 1, "retry_at_ms": null },
             "waiting_for": "the car's live work", "worker_alive": true, "switch_unfinished": true,
@@ -150,6 +150,13 @@ fn a_full_rebuild_shows_an_admin_of_some_cars_their_own_cars_progress_alone() {
         assert_eq!(v[k], Value::Null, "{k}: {v}");
     }
     assert_eq!(v["switch_unfinished"], false);
+    assert_eq!((&v["phase"], &v["last_progress_ms"], &v["stalled"]), (&Value::Null, &Value::Null, &json!(false)));
+    let past = &v["history"][0];
+    assert_eq!(
+        (&past["cars"], &past["logs"], &past["took_ms"]),
+        (&json!(["c1"]), &Value::Null, &Value::Null),
+        "{past}"
+    );
     assert_eq!(v["logs"], json!({ "done": 0, "total": 0, "failed": 0 }));
     assert_eq!(v["days"], json!({ "done": 0, "total": 0 }));
     assert_eq!(v["bytes"], json!({ "done": 0, "total": 0, "copied": 0 }));
@@ -175,4 +182,35 @@ fn a_full_rebuild_shows_an_admin_of_some_cars_their_own_cars_progress_alone() {
     // an admin who sees the run's every car: as it is
     let all = shown_for(|c| c <= 3, run("c2"));
     assert_eq!((all["logs"]["done"].as_u64(), all["percent"].as_u64()), (Some(900), Some(100)));
+}
+
+/// The audit log of an admin of some cars: no entry about an account they are not told of (made, changed, its
+/// sign-ins), and no name or address of one in another entry; their own cars' accounts as before.
+#[tokio::test]
+async fn the_audit_log_names_no_account_an_admin_of_some_cars_is_not_told_of() {
+    let s = TestServer::start(&[1, 2]).await;
+    let mut admin = s.admin().await;
+    let _hidden = s.watch(&mut admin, &[2]).await;
+    let mut some = s.admin_of(&mut admin, &[1]).await;
+    let all = admin.get("/api/v1/accounts").await.json();
+    let id_of = |name: &str| {
+        all["items"].as_array().unwrap().iter().find(|a| a["name"] == name).unwrap()["id"].as_str().unwrap().to_string()
+    };
+    let (owner, hidden, fleet) = (id_of(web::testkit::ADMIN), id_of(WATCH), id_of("fleet"));
+    let full = admin.get("/api/v1/audit?limit=500").await.json();
+    assert!(full.to_string().contains(&format!("account:{hidden}")), "{full}");
+    let r = some.get("/api/v1/audit?limit=500").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let items = r.json()["items"].as_array().unwrap().clone();
+    for i in &items {
+        assert_ne!(i["target"], json!(format!("account:{hidden}")), "{i}");
+        assert_ne!(i["target"], json!(format!("account:{owner}")), "{i}");
+        assert!(i["account"].is_null() || i["account"] == "fleet", "{i}");
+        if i["account"].is_null() {
+            assert!(i["address"].is_null(), "{i}");
+        }
+    }
+    assert!(!r.text().contains(WATCH) && !r.text().contains(&format!("\"{}\"", web::testkit::ADMIN)), "{}", r.text());
+    // their own account's entries are there
+    assert!(items.iter().any(|i| i["target"] == json!(format!("account:{fleet}"))), "{items:?}");
 }

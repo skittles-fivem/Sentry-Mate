@@ -137,6 +137,10 @@ pub fn shown_for(sees: impl Fn(CarId) -> bool, mut v: Value) -> Value {
         v["switch"] = Value::Null;
         v["worker_alive"] = Value::Null;
         v["switch_unfinished"] = json!(false);
+        // (its step, when it last moved on and whether it stalls are that car's work)
+        v["phase"] = Value::Null;
+        v["last_progress_ms"] = Value::Null;
+        v["stalled"] = json!(false);
     }
     if any_hidden {
         let own = if hidden_now { Value::Null } else { v["car_progress"].take() };
@@ -168,7 +172,15 @@ pub fn shown_for(sees: impl Fn(CarId) -> bool, mut v: Value) -> Value {
     keep(&mut v["version"]["stale_cars"]);
     if let Some(h) = v["history"].as_array_mut() {
         for x in h.iter_mut() {
+            let all_seen = x["cars"].as_array().is_some_and(|a| a.iter().all(|c| seen(c)));
             keep(&mut x["cars"]);
+            // (a past run with a car they do not see: its logs and how long it took are every car's; when it ended
+            // is their car's too)
+            if !all_seen {
+                x["logs"] = Value::Null;
+                x["took_ms"] = Value::Null;
+                x["started_ms"] = Value::Null;
+            }
         }
         // (a past run of none of their cars is not theirs to know of)
         h.retain(|x| x["cars"].as_array().is_some_and(|a| !a.is_empty()));

@@ -1276,4 +1276,7 @@ async fn a_sessions_car_needs_alike_figures_and_a_charge_is_one_sessions() {
         (day + 6 * H, unknown.0.clone(), unknown.1.clone(), unknown.2.clone()),
     ];
     assert_eq!(got, want);
+    // a window that leaves out the first session: the second gets what it gets in a wider one
+    let narrow = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day + 6 * H + 1, day + 7 * H);
+    assert_eq!(picks(&mut admin, &narrow).await, want[2..].to_vec());
 }
