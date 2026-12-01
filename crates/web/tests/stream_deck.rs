@@ -258,8 +258,8 @@ async fn the_values_as_json_and_text_in_the_units_asked_for() {
         assert_eq!(k, ["label", "text", "unit", "value"], "{s}");
     }
     assert_eq!(a["stats"]["battery"]["text"], "64%");
-    assert_eq!(a["stats"]["batteryTemp"]["text"], "21 °C");
-    assert_eq!(a["stats"]["batteryInletTemp"]["text"], "19 °C");
+    assert_eq!(a["stats"]["batteryTemp"]["text"], "21.0 °C");
+    assert_eq!(a["stats"]["batteryInletTemp"]["text"], "19.4 °C");
     assert_eq!(a["stats"]["batteryInletTemp"]["label"], "Battery inlet");
     let text = |id: &str| a["stats"][id]["text"].as_str().unwrap().to_string();
     assert_eq!(
@@ -281,7 +281,7 @@ async fn the_values_as_json_and_text_in_the_units_asked_for() {
         [
             "97 km/h",
             "105 km/h",
-            "398 V",
+            "398.0 V",
             "12.0 A",
             "42.5 kW",
             "-7.5 kW",
@@ -317,8 +317,8 @@ async fn the_values_as_json_and_text_in_the_units_asked_for() {
     let mi = d.s.client().get(&format!("{READ}?token={token}&units=mi")).await.json();
     assert_eq!(mi["units"], json!({ "distance": "mi", "temperature": "f", "pressure": "psi", "range": "rated" }));
     assert_eq!(mi["stats"]["odometer"]["text"], "7671 mi");
-    assert_eq!(mi["stats"]["batteryTemp"]["text"], "70 °F");
-    assert_eq!(mi["stats"]["batteryInletTemp"]["text"], "67 °F"); // 19.4 °C
+    assert_eq!(mi["stats"]["batteryTemp"]["text"], "69.8 °F");
+    assert_eq!(mi["stats"]["batteryInletTemp"]["text"], "66.9 °F"); // 19.4 °C
     assert_eq!(mi["stats"]["speedLimit"]["text"], "65 mph");
     assert_eq!(mi["stats"]["setSpeed"]["text"], "60 mph");
     assert_eq!(mi["stats"]["rearMotorTemp"]["text"], "142 °F");
@@ -735,7 +735,7 @@ async fn a_live_links_frames_stand_in_for_the_now_and_the_live_stream_sends_each
     let token = make(&mut admin, &["c1"]).await["token"].as_str().unwrap().to_string();
     // without a live link: the Now's value
     let a = d.read(READ, &token).await.json();
-    assert_eq!((a["live"].clone(), a["stats"]["batteryInletTemp"]["text"].clone()), (json!(false), json!("19 °C")));
+    assert_eq!((a["live"].clone(), a["stats"]["batteryInletTemp"]["text"].clone()), (json!(false), json!("19.4 °C")));
 
     let made = admin
         .post("/api/v1/integrations/live-links", json!({ "car": "c1", "confirm_password": ADMIN_PASSWORD }))
@@ -749,8 +749,8 @@ async fn a_live_links_frames_stand_in_for_the_now_and_the_live_stream_sends_each
     assert!(sink.frames(&opened.id, &[inlet_frame(now_us(), 24.0)]));
     let a = d.read(READ, &token).await.json();
     assert_eq!(a["live"], true);
-    assert_eq!(a["stats"]["batteryInletTemp"]["text"], "24 °C");
-    assert_eq!(a["stats"]["batteryVoltage"]["text"], "398 V", "not in the stream: the Now's");
+    assert_eq!(a["stats"]["batteryInletTemp"]["text"], "24.0 °C");
+    assert_eq!(a["stats"]["batteryVoltage"]["text"], "398.0 V", "not in the stream: the Now's");
 
     // a wrong token never opens a live stream
     let r = d.read("/api/v1/deck/live", "smd_wrong").await;
@@ -857,7 +857,7 @@ async fn a_charge_follows_the_live_stream_its_word_its_figures_and_its_end() {
 
     // a value the stream carried and now says is not available is none, not the Now's older one
     assert!(sink.frames(&red, &[inlet_frame(now_us(), 24.0)]));
-    assert_eq!(read("c2").await["stats"]["batteryInletTemp"]["text"], "24 °C");
+    assert_eq!(read("c2").await["stats"]["batteryInletTemp"]["text"], "24.0 °C");
     // (1023 raw: SNA)
     assert!(sink.frames(&red, &[inlet_frame(now_us(), 1023.0 * 0.125 - 40.0)]));
     assert_eq!(read("c2").await["stats"]["batteryInletTemp"]["text"], "—", "not available: none");
@@ -885,13 +885,13 @@ async fn when_the_cars_stream_stops_the_live_stream_goes_back_to_the_now_by_itse
     let auth = format!("Bearer {token}");
     let client = d.s.client();
     let mut st = client.open_stream("/api/v1/deck/live?car=c2", &[("Authorization", &auth)]).await;
-    let first = web::testkit::read_until(&mut st, "30 \u{b0}C", 5_000).await;
+    let first = web::testkit::read_until(&mut st, "30.0 \u{b0}C", 5_000).await;
     assert!(first.contains("\"live\":true"), "{first}");
     // no more frames: within the freshness and a recheck, an answer that is not live, with the Now's value
     let began = std::time::Instant::now();
     let back = web::testkit::read_until(&mut st, "\"live\":false", 10_000).await;
     assert!(back.contains("\"live\":false"), "{back}");
-    assert!(back.contains("19 \u{b0}C"), "the Now's battery inlet again: {back}");
+    assert!(back.contains("19.4 \u{b0}C"), "the Now's battery inlet again: {back}");
     let took = began.elapsed().as_millis() as u64;
     assert!(
         took <= web::resources::stream_deck::stats::LIVE_FRESH_MS + 2 * web::resources::stream_deck::LIVE_RECHECK_MS,
@@ -960,7 +960,7 @@ async fn frames_that_come_again_after_a_pause_blank_nothing_not_sent_again_yet()
     assert!(sink.frames(&red, &[inlet_frame(now_us() - 6_000_000, 24.0)]));
     assert!(sink.frames(&red, &[can_frame(0x212, &[("BMS_uiChargeStatus", 3.0)], now_us())]));
     let st = read().await;
-    assert_eq!(st["batteryInletTemp"]["text"], "19 °C", "the Now's, not none: {st}");
+    assert_eq!(st["batteryInletTemp"]["text"], "19.4 °C", "the Now's, not none: {st}");
     // and once it is sent and then not available, none
     assert!(sink.frames(&red, &[inlet_frame(now_us(), 24.0)]));
     assert!(sink.frames(&red, &[inlet_frame(now_us(), 1023.0 * 0.125 - 40.0)]));

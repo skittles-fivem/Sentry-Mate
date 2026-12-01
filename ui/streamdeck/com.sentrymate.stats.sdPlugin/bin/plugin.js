@@ -392,8 +392,12 @@ function parts(s) {
   return { value: text, unit: '' };
 }
 
-/** The key's picture: the stat's name, its value big, its unit and age small. */
-function picture({ title, value, unit, foot, dim, warn, error, ink }) {
+/**
+ * The key's picture: the stat's name, its value big, its unit and age small. A `live` key (its values stream from the
+ * car) says LIVE at its foot with a dot, filled or hollow by `pulse`, which flips each time its value changes, and a
+ * full border: so a live key is told from one showing the logs' values, and its activity can be seen.
+ */
+function picture({ title, value, unit, foot, dim, warn, error, ink, live = false, pulse = false }) {
   const v = String(value);
   const size = v.length <= 3 ? 54 : v.length <= 5 ? 42 : v.length <= 7 ? 32 : v.length <= 9 ? 26 : 21;
   const color = error ? INK.danger : warn ? INK.warm : dim ? INK.text3 : ink || INK.text;
@@ -402,11 +406,14 @@ function picture({ title, value, unit, foot, dim, warn, error, ink }) {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
     <defs><linearGradient id="b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${INK.bg2}"/><stop offset="1" stop-color="${INK.bg}"/></linearGradient></defs>
     <rect width="144" height="144" rx="20" fill="url(#b)"/>
-    <rect x="2.5" y="2.5" width="139" height="139" rx="18" fill="none" stroke="${error ? INK.danger : warn ? INK.warm : dim ? INK.line : INK.live}" stroke-opacity="${dim ? 1 : 0.45}" stroke-width="2"/>
+    <rect x="2.5" y="2.5" width="139" height="139" rx="18" fill="none" stroke="${error ? INK.danger : warn ? INK.warm : dim ? INK.line : INK.live}" stroke-opacity="${dim || live ? 1 : 0.45}" stroke-width="${live ? 3 : 2}"/>
     <text x="72" y="31" text-anchor="middle" font-family="${font}" font-weight="600" font-size="${tsize}" fill="${dim ? INK.text3 : INK.live}">${esc(title)}</text>
     <text x="72" y="${unit ? 86 : 91}" text-anchor="middle" font-family="${font}" font-weight="600" font-size="${size}" fill="${color}">${esc(v)}</text>
     ${unit ? `<text x="72" y="111" text-anchor="middle" font-family="${font}" font-size="17" fill="${INK.text2}">${esc(unit)}</text>` : ''}
-    <text x="72" y="133" text-anchor="middle" font-family="${font}" font-size="13" fill="${error ? INK.danger : INK.text3}">${esc(foot)}</text>
+    ${live
+    ? `<circle cx="53" cy="128.5" r="4.5" fill="${pulse ? INK.live : 'none'}" stroke="${INK.live}" stroke-width="1.6"/>
+    <text x="62" y="133" font-family="${font}" font-weight="700" font-size="13" letter-spacing="1" fill="${INK.live}">LIVE</text>`
+    : `<text x="72" y="133" text-anchor="middle" font-family="${font}" font-size="13" fill="${error ? INK.danger : INK.text3}">${esc(foot)}</text>`}
   </svg>`;
   return `data:image/svg+xml;charset=utf8,${encodeURIComponent(svg)}`;
 }
@@ -448,7 +455,8 @@ function keyFace(cfg, stat, last) {
   const s = d.stats?.[stat];
   if (!s || s.value == null) return { title, value: '—', unit: '', foot: d.at_ms ? 'no value' : 'no data yet', dim: true };
   const p = parts(s);
-  return { title, value: p.value, unit: p.unit, foot: age(d.age_s), dim: !!d.stale, ink: stat === 'state' ? STATE_INK[p.value] : null };
+  const live = d.live === true && !d.stale;
+  return { title, value: p.value, unit: p.unit, foot: live ? 'LIVE' : age(d.age_s), dim: !!d.stale, ink: stat === 'state' ? STATE_INK[p.value] : null, live };
 }
 
 // watch: after each answer, ask again at once with its at_ms, and the server answers as soon as newer values come
@@ -474,6 +482,7 @@ function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, s
   let pause = 1000; // before the next try after a failed one
   let retry = null;
   const drawn = new Map(); // context -> the picture last sent: a key is redrawn only when it changes
+  const beat = new Map(); // context -> { value, pulse }: a live key's dot flips each time its value changes
 
   const keyOf = (action, settings) => (action === WC_ACTION
     ? { wc: true, connector: String(settings?.connector || ''), value: settings?.value || 'power' }
@@ -484,6 +493,12 @@ function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, s
     const k = keys.get(context);
     if (!k) return;
     const face = k.wc ? wallConnectorFace(cfg, k, lastWc) : keyFace(cfg, k.stat || 'battery', last);
+    if (face.live) {
+      const b = beat.get(context) || { value: null, pulse: false };
+      const shown = `${face.value} ${face.unit}`;
+      if (shown !== b.value) beat.set(context, { value: shown, pulse: !b.pulse });
+      face.pulse = beat.get(context).pulse;
+    } else beat.delete(context);
     const image = picture(face);
     if (drawn.get(context) === image) return;
     drawn.set(context, image);

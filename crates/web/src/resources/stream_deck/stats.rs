@@ -250,7 +250,7 @@ pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {
             // (the speed limit is the map's: shown only while driving, never kept for a parked car)
             "setSpeed" => number(label, dist(live(&n.set_speed_kph)), 0, speed_unit),
             "speedLimit" => number(label, dist(live(&n.speed_limit_kph)), 0, speed_unit),
-            "batteryVoltage" => number(label, val(&n.pack_v), 0, "V"),
+            "batteryVoltage" => number(label, val(&n.pack_v), 1, "V"),
             // as Sentry Six Manager shows it: positive out of the pack (the Now's pack_a is positive into it), a tenth of an
             // amp below 100 A (digits_for, lean/src/can/now.rs:192-200)
             "batteryCurrent" => {
@@ -273,8 +273,8 @@ pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {
             },
             "chargeLimit" => number(label, val(&ch.limit_pct), 0, "%"),
             "energyLeft" => number(label, val(&n.energy_remaining_kwh), 1, "kWh"),
-            "batteryTemp" => number(label, temp(val(&n.battery_c)), 0, temp_unit),
-            "batteryInletTemp" => number(label, temp(val(&n.battery_inlet_c)), 0, temp_unit),
+            "batteryTemp" => number(label, temp(val(&n.battery_c)), 1, temp_unit),
+            "batteryInletTemp" => number(label, temp(val(&n.battery_inlet_c)), 1, temp_unit),
             "powertrainInletTemp" => number(label, temp(val(&n.powertrain_inlet_c)), 0, temp_unit),
             "rearMotorTemp" => number(label, temp(val(&n.rear_motor_c)), 0, temp_unit),
             "frontMotorTemp" => number(label, temp(val(&n.front_motor_c)), 0, temp_unit),

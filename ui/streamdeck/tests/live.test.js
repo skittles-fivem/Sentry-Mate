@@ -55,6 +55,27 @@ function harness() {
   return { p, sent, asked, streams, waits };
 }
 
+test('a live key\'s dot flips each time its value changes, stays when it does not, and LIVE goes when the stream is not live', async () => {
+  const k = harness();
+  k.p.onMessage({ event: 'didReceiveGlobalSettings', payload: { settings: LINK } });
+  k.p.onMessage({ event: 'willAppear', context: 'a', payload: { settings: { stat: 'batteryInletTemp' } } });
+  await settle();
+  const dot = () => (/<circle[^>]*fill="none"/.test(images(k.sent).at(-1)) ? 'o' : '●');
+  k.streams[0].on.onNow(answer(24));
+  const first = dot();
+  assert.match(images(k.sent).at(-1), />LIVE</);
+  k.streams[0].on.onNow(answer(25));
+  assert.notEqual(dot(), first, 'flipped on a new value');
+  const second = dot(); const n = k.sent.length;
+  k.streams[0].on.onNow(answer(25));
+  assert.equal(k.sent.length, n, 'the same value: not redrawn');
+  k.streams[0].on.onNow(answer(26));
+  assert.notEqual(dot(), second, 'flipped again');
+  // the server says the values are the Now's again (the car's stream stopped): no LIVE
+  k.streams[0].on.onNow(answer(26, { live: false }));
+  assert.doesNotMatch(images(k.sent).at(-1), /LIVE|<circle/);
+});
+
 test('one live stream for every car key; its answers draw them, no request asked meanwhile, a key redrawn only when it changes', async () => {
   const k = harness();
   k.p.onMessage({ event: 'didReceiveGlobalSettings', payload: { settings: LINK } });

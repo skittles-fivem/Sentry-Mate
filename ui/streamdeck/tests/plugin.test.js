@@ -112,7 +112,7 @@ test('the pin check compares the certificate\'s SHA-256', () => {
 
 test('a key shows the stat\'s name, its value big, its unit and age small', () => {
   const cfg = { server: 'https://sentry.example', token: 't' };
-  assert.deepEqual(plugin.keyFace(cfg, 'range', { data: NOW }), { title: 'Range', value: '312', unit: 'km', foot: 'now', dim: false, ink: null });
+  assert.deepEqual(plugin.keyFace(cfg, 'range', { data: NOW }), { title: 'Range', value: '312', unit: 'km', foot: 'now', dim: false, ink: null, live: false });
   // a percentage stays one piece
   assert.deepEqual(plugin.keyFace(cfg, 'battery', { data: NOW }).value, '78%');
   // the state word in the state's colour
@@ -124,6 +124,20 @@ test('a key shows the stat\'s name, its value big, its unit and age small', () =
   // no value yet
   assert.deepEqual(plugin.keyFace(cfg, 'speed', { data: NOW }), { title: 'Speed', value: '—', unit: '', foot: 'no value', dim: true });
   assert.equal(plugin.keyFace(cfg, 'speed', { data: { stats: {}, at_ms: null } }).foot, 'no data yet');
+});
+
+test('a live key says LIVE with a dot that flips as its value changes; a key from the logs does not', () => {
+  const cfg = { server: 'https://sentry.example', token: 't' };
+  const live = plugin.keyFace(cfg, 'range', { data: { ...NOW, live: true } });
+  assert.equal(live.live, true);
+  assert.equal(live.foot, 'LIVE');
+  const svg = (face) => decodeURIComponent(plugin.picture(face));
+  assert.match(svg({ ...live, pulse: true }), /<circle[^>]*fill="#3FE0D0"/);
+  assert.match(svg({ ...live, pulse: false }), /<circle[^>]*fill="none"/);
+  assert.match(svg(live), />LIVE</);
+  assert.doesNotMatch(svg(plugin.keyFace(cfg, 'range', { data: NOW })), /LIVE|<circle/);
+  // a stale answer is never shown as live
+  assert.equal(plugin.keyFace(cfg, 'range', { data: { ...NOW, live: true, stale: true } }).live, false);
 });
 
 test('a key without a link says Set up; an error says ! and why', () => {
