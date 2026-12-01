@@ -534,6 +534,11 @@ mod tests {
         e.live_points(Input::TeslaApi, car, &[reading(t - 1_000, 1.0)]);
         e.live_points(Input::TeslaApi, car, &[reading(t, 2.0)]);
         assert!(drained(&e), "the fast path stopped: {} pieces wait", e.inner.outstanding.load(Ordering::SeqCst));
+        // the thread counts its last piece done before it finds the queue empty and lets go of it: a moment later
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while lock(&e.inner.live.queue).draining && std::time::Instant::now() < until {
+            std::thread::yield_now();
+        }
         assert!(!lock(&e.inner.live.queue).draining);
         assert_eq!(now_at(&e, car), Some(t));
         assert_eq!(e.live_stats().failed, 1);
