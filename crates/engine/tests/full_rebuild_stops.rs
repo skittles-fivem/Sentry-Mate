@@ -1550,3 +1550,30 @@ fn a_log_worked_on_between_two_parts_of_a_clearing_keeps_its_samples_past_their_
         assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
     });
 }
+
+/// A CAN key taken from its car, and the server stopped (a crash, or an error) before the key's samples were taken
+/// out of the car: what is left to do is kept, and the next look at the car takes them out. The car never keeps
+/// another car's positions and speeds for good.
+#[test]
+fn a_key_taken_from_its_car_and_a_crash_before_its_samples_went_the_next_look_takes_them_out() {
+    use model::{Sample, Stream};
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let (from, to) = (T0_MS, T0_MS + (N + 1) * 60_000);
+        let samples = |e: &Engine| e.db().read_points::<Sample>(car, Stream::Smo, from, to).unwrap().len();
+        assert!(samples(&e) > 0);
+        e.drop_key_crash_for_tests();
+        assert!(tokio::task::block_in_place(|| e.unassign_key(KEY)).is_err(), "the made-up crash");
+        assert!(samples(&e) > 0, "the crash came before the key's samples were taken out");
+        // the next start's look at the car
+        tokio::task::block_in_place(|| e.reconcile_car_for_tests(car)).unwrap();
+        assert_eq!(samples(&e), 0, "the samples of the key taken from the car stayed in it");
+        e.idle().await;
+        assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+    });
+}

@@ -1245,6 +1245,28 @@ pub(crate) fn api_between(
     Ok(out)
 }
 
+/// What is left to do of the CAN keys taken from a car ([`crate::Engine::drop_key_rest`]): where their logs' samples
+/// are still to take out, and the windows to build again once they are out. Kept, so a crash or an error part way
+/// leaves it for the next look at the car, never the key's samples in the car for good.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct KeySamples {
+    pub samples: Vec<(u64, u64)>,
+    pub windows: Vec<(u64, u64)>,
+}
+
+pub(crate) fn key_samples(db: &Db, car: CarId) -> Result<KeySamples> {
+    Ok(get(db, NS, &format!("car/{car}/key_samples"))?.unwrap_or_default())
+}
+
+pub(crate) fn put_key_samples(db: &Db, car: CarId, k: &KeySamples) -> Result<()> {
+    let key = format!("car/{car}/key_samples");
+    if k.samples.is_empty() && k.windows.is_empty() {
+        db.kv().delete(NS, &key)?;
+        return Ok(());
+    }
+    put(db, NS, &key, k)
+}
+
 pub(crate) fn api_dirty(db: &Db, car: CarId) -> Result<Vec<(u64, u64)>> {
     Ok(get(db, NS, &format!("car/{car}/api_dirty"))?.unwrap_or_default())
 }

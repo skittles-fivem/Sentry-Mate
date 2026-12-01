@@ -358,13 +358,13 @@ impl Engine {
                 // what the key's logs gave the car it leaves goes with it: its trips and positions are the other car's
                 let l = self.car_lock(other);
                 let _held = lock(&l);
-                dropped = self.drop_key(other, key)?.map(|d| (other, d));
+                dropped = self.drop_key(other, key)?.then_some(other);
             }
             self.add_key(car, key)?;
         }
         self.reconcile(Some(car));
-        if let Some((other, d)) = dropped {
-            self.drop_key_rest(other, d)?;
+        if let Some(other) = dropped {
+            self.drop_key_rest(other)?;
         }
         Ok(())
     }
@@ -406,8 +406,8 @@ impl Engine {
             records::put_waiting_keys(db, &w)?;
             (car, dropped)
         };
-        if let Some(d) = dropped {
-            self.drop_key_rest(car, d)?;
+        if dropped {
+            self.drop_key_rest(car)?;
         }
         Ok(())
     }
@@ -464,17 +464,20 @@ impl Engine {
     }
 
     /// Takes out of `car` the entries of one key's logs (the car's lock held), and notes the windows they were in
-    /// dirty; returns what is left to do once the car's lock (and the claim of keys) is let go
-    /// ([`Engine::drop_key_rest`]: their samples, the windows rebuilt without them). `None`: the key gave it nothing.
-    fn drop_key(&self, car: CarId, key: &str) -> Result<Option<DroppedKey>> {
+    /// dirty; notes what is left to do once the car's lock (and the claim of keys) is let go
+    /// ([`Engine::drop_key_rest`]: their samples, the windows rebuilt without them), before the entries go, so a
+    /// crash or an error from here on leaves it for the next look at the car ([`records::KeySamples`]). `false`: the
+    /// key gave it nothing.
+    fn drop_key(&self, car: CarId, key: &str) -> Result<bool> {
         let db = &self.inner.db;
         if db.car(car)?.is_none() {
-            return Ok(None);
+            return Ok(false);
         }
         let mut meta = records::meta(db, car)?;
         let mut spans = Vec::new();
         let mut sample_spans = Vec::new();
         let mut names = Vec::new();
+        let mut days = Vec::new();
         for d in meta.days.clone() {
             let mut rec = records::day(db, car, d)?;
             let before = rec.logs.len();
@@ -491,49 +494,77 @@ impl Engine {
                 false
             });
             if rec.logs.len() != before {
-                records::put_day(db, car, d, &rec)?;
-                if rec.logs.is_empty() && rec.cuts.is_empty() {
-                    meta.days.remove(&d);
-                }
+                days.push((d, rec));
             }
         }
         if spans.is_empty() {
-            return Ok(None);
+            return Ok(false);
+        }
+        let spans = join_spans(spans);
+        // what is left to do noted first: kept until done
+        let mut left = records::key_samples(db, car)?;
+        left.samples.extend(join_spans(sample_spans));
+        left.windows.extend(spans.iter().copied());
+        records::put_key_samples(db, car, &left)?;
+        for (d, rec) in days {
+            records::put_day(db, car, d, &rec)?;
+            if rec.logs.is_empty() && rec.cuts.is_empty() {
+                meta.days.remove(&d);
+            }
         }
         records::put_meta(db, car, &meta)?;
         self.fw_forget(car, &names)?;
-        let spans = join_spans(spans);
         // noted dirty first: a crash part way rebuilds them on the next start
         let mut dirty = records::dirty(db, car)?;
         dirty.extend(spans.iter().copied());
         records::put_dirty(db, car, &dirty)?;
-        Ok(Some(DroppedKey { spans, samples: join_spans(sample_spans) }))
+        Ok(true)
     }
 
-    /// The rest of [`Engine::drop_key`]: the dropped key's samples taken out (the car's other keys' come back where
-    /// they shared seconds), a span at a time, then the windows they were in rebuilt without them
-    /// ([`Engine::rebuild_dirty`]), the car's lock taken for each piece and let go between them (what waits for the
-    /// car goes first): a key with years of logs held the car (and every key's claim) for as long as all of it took.
-    /// The windows are noted again once the samples are out, so a rebuild of them that ran meanwhile, on the samples
-    /// before, is done again.
-    fn drop_key_rest(&self, car: CarId, d: DroppedKey) -> Result<()> {
+    /// The rest of [`Engine::drop_key`]: the samples of the keys taken from `car` taken out
+    /// ([`Engine::drop_key_samples`]), then the windows they were in rebuilt without them ([`Engine::rebuild_dirty`]).
+    fn drop_key_rest(&self, car: CarId) -> Result<()> {
+        if self.inner.drop_key_crash.swap(false, Ordering::SeqCst) {
+            return Err(Error::Other("a made-up crash before a CAN key's samples were taken out".into()));
+        }
+        self.drop_key_samples(car)?;
+        self.rebuild_dirty(car)
+    }
+
+    /// The samples of the CAN keys taken from `car` still noted ([`records::KeySamples`]) taken out (the car's other
+    /// keys' come back where they shared seconds), a span at a time, each crossed off the note as it is done, the
+    /// car's lock taken for each and let go between them (what waits for the car goes first): a key with years of
+    /// logs held the car (and every key's claim) for as long as all of it took. Then the windows they were in are
+    /// noted dirty again, so a rebuild of them that ran meanwhile, on the samples before, is done again. Also from a
+    /// look at the car ([`Engine::reconcile_car`]): what a crash or an error left of it is done there.
+    fn drop_key_samples(&self, car: CarId) -> Result<()> {
         let db = &self.inner.db;
-        for (a, b) in d.samples {
+        loop {
             self.let_live_in(car);
             let l = self.car_lock(car);
             let _held = lock(&l);
             let _by = self.held_by(car, "the samples of a CAN key taken from it");
+            let mut left = records::key_samples(db, car)?;
             let Some(c) = db.car(car)? else { return Ok(()) };
+            let Some(&(a, b)) = left.samples.first() else {
+                if !left.windows.is_empty() {
+                    let mut dirty = records::dirty(db, car)?;
+                    dirty.extend(left.windows.iter().copied());
+                    records::put_dirty(db, car, &dirty)?;
+                    records::put_key_samples(db, car, &records::KeySamples::default())?;
+                }
+                return Ok(());
+            };
             self.write_samples(car, &c, "", a, b, None)?;
+            left.samples.remove(0);
+            records::put_key_samples(db, car, &left)?;
         }
-        {
-            let l = self.car_lock(car);
-            let _held = lock(&l);
-            let mut dirty = records::dirty(db, car)?;
-            dirty.extend(d.spans.iter().copied());
-            records::put_dirty(db, car, &dirty)?;
-        }
-        self.rebuild_dirty(car)
+    }
+
+    /// Makes the next CAN key taken from a car stop as by a crash before its samples are taken out (tests).
+    #[doc(hidden)]
+    pub fn drop_key_crash_for_tests(&self) {
+        self.inner.drop_key_crash.store(true, Ordering::SeqCst);
     }
 
     /// One log told of by the judge: the first of its key's told and not yet taken (`name` where none is noted), so
@@ -1627,6 +1658,8 @@ impl Engine {
             // updates stored before an install's fingerprint changes were one update are found again
             self.fw_regroup(car)?;
         }
+        // the samples of a CAN key taken from the car that a crash or an error left in it
+        self.drop_key_samples(car)?;
         self.rebuild_dirty(car)?;
         let mut todo: Vec<(u64, String, String, ingest::judge::Record)> = Vec::new();
         for key in &c.vehicle_keys {
@@ -2185,15 +2218,6 @@ impl Engine {
         self.emit(Event::Rows { car, kinds: vec!["drives", "charges", "states", "visits"], from_ms, to_ms });
         Ok(())
     }
-}
-
-/// What is left to do of a CAN key taken from a car ([`Engine::drop_key`]), once the car's lock is let go.
-#[must_use]
-pub(crate) struct DroppedKey {
-    /// The windows its logs were in, noted dirty.
-    spans: Vec<(u64, u64)>,
-    /// Where its logs' samples were.
-    samples: Vec<(u64, u64)>,
 }
 
 /// How far before a slice's end its last settled point must lie (ms, at least): the end of a built window says
