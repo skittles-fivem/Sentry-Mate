@@ -216,6 +216,26 @@ pub struct NowView {
     pub software: Software,
     /// The values no CAN message carries, from the API inputs ([`off_can_now`]).
     pub off_can: OffCanView,
+    /// What the charge figures were worked out from, so the live stream's values can be put over this Now by the same
+    /// rules ([`with_live`]). Not part of the answer.
+    #[serde(skip)]
+    pub live_basis: LiveBasis,
+}
+
+/// What [`now_view`] worked the charge figures out from (all but the values the live stream brings anew).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LiveBasis {
+    /// The Now's own sample.
+    s: Sample,
+    limit: Option<V<f64>>,
+    newest_limit: Option<V<f64>>,
+    soc_at: u64,
+    time_at: Option<At>,
+    to_go_at: Option<At>,
+    api_added: Option<V<f64>>,
+    api_min: Option<V<f64>>,
+    /// The charge row of the charge under way, when the history has one.
+    current: Option<model::Charge>,
 }
 
 /// A value from an API input: `{ value, at_ms, sources: [{ kind, label }], stale }`.
@@ -763,6 +783,29 @@ fn time_left(minutes: f64, made: u64, now: u64) -> Option<(f64, Option<u64>)> {
     Some(((left as f64 / 60_000.0).round().max(1.0), Some(finish)))
 }
 
+/// What a car's stored history says of a charge under way, beside its newest values: whether a battery health test
+/// charges it to full, and what its stored charges teach ([`charge_eta::learned`]). Read once for a Now; the live
+/// figures ([`with_live`]) are worked out with it again and again.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ChargeHistory {
+    health_test_charges: bool,
+    learned: Option<std::sync::Arc<charge_eta::Learned>>,
+}
+
+impl ChargeHistory {
+    fn read(e: &Engine, car: CarId, current: Option<&model::Charge>, now: u64) -> QResult<ChargeHistory> {
+        let health_test_charges =
+            super::health_test::ongoing(e, car, now)?.is_some_and(|(t, _)| t.phase == model::HealthPhase::Charge);
+        let learned = charge_eta::learned(e, car, current.map(|c| c.id), now).ok();
+        Ok(ChargeHistory { health_test_charges, learned })
+    }
+}
+
+/// [`ChargeHistory`] for the charge of `n` (a Now of `car`), for [`with_live`].
+pub fn charge_history(e: &Engine, car: CarId, n: &NowView, now: u64) -> QResult<ChargeHistory> {
+    ChargeHistory::read(e, car, n.live_basis.current.as_ref(), now)
+}
+
 /// The figures of a charge under way: the energy added, the energy still to add, the time to full, and what they rest
 /// on ([`charge_eta`]).
 fn charge_figures(
@@ -770,16 +813,20 @@ fn charge_figures(
     car: CarId,
     x: &ChargeCtx,
 ) -> QResult<(Figure, Figure, Figure, Option<u64>, charge_eta::Eta)> {
+    Ok(figures_with(x, &ChargeHistory::read(e, car, x.current, x.now)?))
+}
+
+/// [`charge_figures`] with the history read already.
+fn figures_with(x: &ChargeCtx, h: &ChargeHistory) -> (Figure, Figure, Figure, Option<u64>, charge_eta::Eta) {
     let s = x.s;
     // (a figure worked out here is of the newest sample it was worked out from)
     let mine = At(x.at, model::Origin::Smo);
-    let test = super::health_test::ongoing(e, car, x.now)?.is_some_and(|(t, _)| t.phase == model::HealthPhase::Charge);
     // a car that goes on charging clearly past its limit is charging to full (Service mode's battery test does,
     // also before the test is found)
-    let test = test || past_limit(s, x.soc_at, x.newest_limit.as_ref());
+    let test = h.health_test_charges || past_limit(s, x.soc_at, x.newest_limit.as_ref());
     // the battery % to work the figures out with: the car's, else Sentry Mate's estimate (never shown as the %)
     let soc = s.car_soc().or(s.extra.soc_estimate);
-    let learned = charge_eta::learned(e, car, x.current.map(|c| c.id), x.now).ok();
+    let learned = h.learned.as_deref();
     // the pack's own usable energy (full pack less the buffer), else what this car's charges say it is
     let own = s.extra.full_pack_kwh.zip(s.extra.buffer_kwh).map(|(f, b)| f - b).filter(|u| (10.0..250.0).contains(u));
     let usable = own.or_else(|| learned.as_ref().and_then(|l| l.usable_kwh));
@@ -825,7 +872,7 @@ fn charge_figures(
     });
     let left = figure.and_then(|(m, at)| time_left(m, at.0, x.now).map(|(left, finish)| ((left, at), finish)));
     let (to_full_min, finish_ms) = left.map_or((None, None), |(m, f)| (Some(m), f));
-    Ok((added, to_full_kwh, to_full_min, finish_ms, eta))
+    (added, to_full_kwh, to_full_min, finish_ms, eta)
 }
 
 /// Two values this far apart in time were read together (a Sentry event guess).
@@ -1189,7 +1236,207 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
             },
         },
         off_can: OffCanView::from(&off_can),
+        live_basis: LiveBasis {
+            s: s.clone(),
+            limit: limit_pct,
+            newest_limit,
+            soc_at: tm("soc"),
+            time_at: Some(t("extra.time_to_full_min")),
+            to_go_at: Some(t("extra.energy_to_charge_kwh")),
+            api_added: first(&|m| m.charge_energy_added_kwh, 2),
+            api_min: m.and_then(|m| vf(m.minutes_to_full_charge, 0, api_at)),
+            current: current_charge,
+        },
     })
+}
+
+/// One value the live stream carries: how a live sample gives it, and where it goes in a Now.
+type LiveGet = fn(&Sample) -> Option<f64>;
+type LiveSlot = fn(&mut NowView) -> &mut Option<V<f64>>;
+
+/// The values the live stream carries ([`timeline::live_message_ids`]), each as [`now_view`] reads it from a sample.
+/// Their place in this list is their bit in [`live_seen`].
+const LIVE_VALUES: &[(LiveGet, LiveSlot)] = &[
+    (|s| s.speed_kmh, |n| &mut n.speed_kph),
+    (|s| s.battery_power_kw, |n| &mut n.power_kw),
+    (|s| s.car_soc(), |n| &mut n.soc_pct),
+    (|s| s.range_km, |n| &mut n.range_km),
+    (|s| s.ideal_range_km, |n| &mut n.ideal_range_km),
+    (|s| s.energy_remaining_kwh, |n| &mut n.energy_remaining_kwh),
+    (|s| s.battery_temp_c, |n| &mut n.battery_c),
+    (|s| s.outside_temp_c, |n| &mut n.outside_c),
+    (|s| s.inside_temp_c, |n| &mut n.cabin_c),
+    (|s| s.extra.battery_inlet_c, |n| &mut n.battery_inlet_c),
+    (|s| s.extra.powertrain_inlet_c, |n| &mut n.powertrain_inlet_c),
+    (|s| s.extra.rear_motor_kw, |n| &mut n.rear_motor_kw),
+    (|s| s.extra.front_motor_kw, |n| &mut n.front_motor_kw),
+    (|s| s.extra.rear_motor_c, |n| &mut n.rear_motor_c),
+    (|s| s.extra.front_motor_c, |n| &mut n.front_motor_c),
+    (|s| s.extra.lv_dcdc_a, |n| &mut n.lv_dcdc_a),
+    (|s| s.extra.lv_dcdc_v, |n| &mut n.lv_dcdc_v),
+    (|s| s.extra.lv_battery_a, |n| &mut n.lv_battery_a),
+    (|s| s.extra.set_speed_kph, |n| &mut n.set_speed_kph),
+    (|s| s.extra.speed_limit_kph, |n| &mut n.speed_limit_kph),
+    (|s| s.lv_voltage_v, |n| &mut n.lv_v),
+    (|s| s.battery_voltage_v, |n| &mut n.pack_v),
+    // (the Now's pack current is positive into the pack, the samples' out of it; `+ 0.0`: no -0 A)
+    (|s| s.battery_current_a.map(|a| -a + 0.0), |n| &mut n.pack_a),
+    (|s| s.charge_power_kw, |n| &mut n.charge.power_kw),
+    (|s| s.extra.charge_limit_pct, |n| &mut n.charge.limit_pct),
+];
+const GEAR_BIT: usize = LIVE_VALUES.len();
+const STATUS_BIT: usize = LIVE_VALUES.len() + 1;
+const _: () = assert!(STATUS_BIT < 64);
+
+/// The charge status word a live sample gives: the BMS's own word, else charging or not.
+fn live_status(s: &Sample) -> Option<&'static str> {
+    s.extra
+        .charge_status
+        .as_deref()
+        .and_then(charge_status_word)
+        .or_else(|| s.charging.map(|c| if c { "charging" } else { "disconnected" }))
+}
+
+/// Which of the live values (their bits: [`LIVE_VALUES`], then the gear and the charge status) a live sample has:
+/// the live view keeps what its stream has carried, so a value the stream stops giving (not available, or its
+/// frames stopped) is shown as none rather than as an older one ([`with_live`]).
+pub fn live_seen(s: &Sample) -> u64 {
+    let mut bits = 0u64;
+    for (i, (get, _)) in LIVE_VALUES.iter().enumerate() {
+        if get(s).is_some_and(f64::is_finite) {
+            bits |= 1 << i;
+        }
+    }
+    if s.gear.is_some() {
+        bits |= 1 << GEAR_BIT;
+    }
+    if live_status(s).is_some() {
+        bits |= 1 << STATUS_BIT;
+    }
+    bits
+}
+
+/// A car's live values (its live link's stream, memory only: [`crate::Engine::live_can_now`]) put over its Now by
+/// the Now's own rules, as of the stream's newest frame (`live.t_ms`):
+///
+/// - Each value the stream carries stands in for the Now's, unless the Now's is newer (another input's). A value the
+///   stream has carried (`seen`, [`live_seen`]) and no longer gives is none: not available, or its frames stopped.
+/// - The gear and the charge status word, the same way.
+/// - What the car does: driving in D, R or N or moving; else charging while the car says it charges; else parked
+///   when it was driving and is in P, was charging and says it no longer charges, or was asleep (its frames come).
+/// - While it charges, the charge's figures (energy added, still to add, time to full, done at) are worked out again
+///   from the live values with `history` ([`charge_history`]) as the Now works them out; while it does not, they
+///   are none, as on the Now. Without `history` the Now's figures stay.
+pub fn with_live(n: &mut NowView, live: &Sample, seen: u64, history: Option<&ChargeHistory>, now: u64) {
+    let t = live.t_ms;
+    let smo = model::Origin::Smo;
+    let newer = |at: Option<u64>| at.is_some_and(|a| a > t);
+    for (i, (get, slot)) in LIVE_VALUES.iter().enumerate() {
+        let x = get(live).filter(|x| x.is_finite());
+        let held = slot(n);
+        if newer(held.as_ref().map(|o| o.at_ms)) {
+            continue;
+        }
+        match x {
+            Some(value) => *held = Some(V { value, at_ms: t, origin: smo }),
+            None if seen & (1 << i) != 0 => *held = None,
+            None => {}
+        }
+    }
+    if !newer(n.gear.as_ref().map(|g| g.at_ms)) {
+        match live.gear {
+            Some(g) => n.gear = Some(V { value: gear_word(g), at_ms: t, origin: smo }),
+            None if seen & (1 << GEAR_BIT) != 0 => n.gear = None,
+            None => {}
+        }
+    }
+    if !newer(n.charge.status.as_ref().map(|c| c.at_ms)) {
+        match live_status(live) {
+            Some(w) => n.charge.status = Some(V { value: w, at_ms: t, origin: smo }),
+            None if seen & (1 << STATUS_BIT) != 0 => n.charge.status = None,
+            None => {}
+        }
+    }
+    // what the car does
+    let moving = live.speed_kmh.is_some_and(|v| v.abs() > 1.0);
+    let geared = live.gear.is_some_and(|g| matches!(g, Gear::D | Gear::R | Gear::N));
+    let was = n.state;
+    let state = if geared || moving {
+        "driving"
+    } else if live.charging == Some(true) {
+        "charging"
+    } else if (was == "driving" && live.gear == Some(Gear::P))
+        || (was == "charging" && live.charging == Some(false))
+        || matches!(was, "asleep" | "unknown")
+    {
+        "parked"
+    } else {
+        was
+    };
+    if state != was {
+        n.state = state;
+        n.since_ms = Some(t);
+    }
+    n.driving = state == "driving";
+    // the charge's figures
+    let ch = &mut n.charge;
+    if state != "charging" {
+        ch.added_kwh = None;
+        ch.to_full_kwh = None;
+        ch.to_full_kwh_basis = None;
+        ch.to_full_min = None;
+        ch.to_full_basis = None;
+        ch.finish_ms = None;
+        ch.target_pct = None;
+    } else if let Some(h) = history {
+        let b = &n.live_basis;
+        // the Now's sample with the live values the figures read
+        let mut s = b.s.clone();
+        if live.car_soc().is_some() {
+            s.soc = live.soc;
+            s.soc_basis = live.soc_basis;
+        }
+        let x = &live.extra;
+        s.extra.full_pack_kwh = x.full_pack_kwh.or(s.extra.full_pack_kwh);
+        s.extra.buffer_kwh = x.buffer_kwh.or(s.extra.buffer_kwh);
+        s.extra.time_to_full_min = x.time_to_full_min.or(s.extra.time_to_full_min);
+        s.extra.energy_to_charge_kwh = x.energy_to_charge_kwh.or(s.extra.energy_to_charge_kwh);
+        s.charge_power_kw = live.charge_power_kw.or(s.charge_power_kw);
+        s.charge_kind = live.charge_kind.or(s.charge_kind);
+        let live_at = |has: bool, kept: Option<At>| if has { At(t, smo) } else { kept.unwrap_or(At(0, smo)) };
+        let limit = n.charge.limit_pct.or(b.limit);
+        let newest_limit = [n.charge.limit_pct, b.newest_limit].into_iter().flatten().max_by_key(|l| l.at_ms);
+        let ctx = ChargeCtx {
+            s: &s,
+            now,
+            at: t,
+            current: b.current.as_ref(),
+            limit,
+            newest_limit,
+            soc_at: if live.car_soc().is_some() { t } else { b.soc_at },
+            time_at: live_at(x.time_to_full_min.is_some(), b.time_at),
+            to_go_at: live_at(x.energy_to_charge_kwh.is_some(), b.to_go_at),
+            api_added: b.api_added,
+            api_min: b.api_min,
+        };
+        let (added, to_full_kwh, to_full_min, finish_ms, eta) = figures_with(&ctx, h);
+        let ch = &mut n.charge;
+        let vat = |(k, at): (f64, At)| V { value: k, at_ms: at.0, origin: at.1 };
+        ch.added_kwh = added.map(vat).or(ch.added_kwh);
+        ch.to_full_kwh = to_full_kwh.map(vat);
+        ch.to_full_kwh_basis = eta.to_add_basis.map(charge_eta::ToAddBasis::word);
+        ch.to_full_min = to_full_min.map(vat);
+        ch.to_full_basis = eta.basis.map(charge_eta::Basis::word);
+        ch.finish_ms = finish_ms;
+        ch.target_pct = eta.target_pct;
+    }
+    // SMO's newest value is the stream's (what the values shown only while driving are measured against)
+    let smo_kind = model::Origin::Smo.kind();
+    match n.inputs.iter_mut().find(|i| i.input.kind == smo_kind) {
+        Some(i) => i.last_ms = Some(i.last_ms.unwrap_or(0).max(t)),
+        None => n.inputs.push(InputNow { input: model::Origin::Smo.into(), last_ms: Some(t), received_ms: None }),
+    }
+    n.at_ms = Some(n.at_ms.unwrap_or(0).max(t));
 }
 
 #[cfg(test)]
