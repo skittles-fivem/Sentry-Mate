@@ -509,7 +509,7 @@ def network(req):
             {"purpose": "geonames_download", "host": "download.geonames.org", "enabled": False,
              "last_used_ms": None},
             {"purpose": "mqtt", "host": m["host"] or None, "enabled": bool(m["enabled"]),
-             "last_used_ms": now - 1500 if m["enabled"] else None},
+             "last_used_ms": now - 1500 if m["enabled"] and tesla.every_car(req) else None},
             {"purpose": "release_check", "host": "api.github.com", "enabled": bool(ss["release_check"]["enabled"]),
              "last_used_ms": now - 6 * 3_600_000 if ss["release_check"]["enabled"] else None},
         ] + tesla.network_rows(req) + teslafi.network_rows(req) + teslamate.network_rows(req)

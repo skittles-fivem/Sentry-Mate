@@ -1433,6 +1433,16 @@ def storage_compact(req):
 
 
 def system_health(req):
+    out = _system_health(req)
+    if req.account["cars"] != "all":
+        # the data's counts, the engine's work, the timings and the caches are of every car
+        out["db"] = out["timings_ms"] = None
+        out["ingest"]["cached_cars"] = None
+        out["engine"] = {k: None for k in out["engine"]}
+    return out
+
+
+def _system_health(req):
     app = req.app
     s = req.store.storage
     up = s["uptime_ms"] + (req.now - app.cfg.now_ms)
@@ -1446,6 +1456,7 @@ def system_health(req):
                "open_cars": min(3, len(ds.featured)), "open_bytes": int(1.9 * GB) * min(3, len(ds.featured)) // 3,
                "cars_opened": 41, "tables_read": 9},
         "ingest": {"memory": {"used_bytes": 212 * 1024 ** 2, "limit_bytes": 1024 ** 3}, "cached_cars": len(ds.featured)},
+        "engine": {"logs_decoded": 1840, "logs_left_out": 3, "windows_rebuilt": 412, "queued": 0, "failures": 0, "last_error": None},
         "geocoder": {"mode": req.store.server_settings["geocode"]["mode"], "cache_size": 1_842, "hits_pct": 97.4},
         # the blocks read every car: only for an admin who sees every car
         "tesla": _tesla_health(req) if every else None,
