@@ -183,8 +183,10 @@ What is known about that limit, from the Image workflow's runs (ubuntu-latest, 4
 
 The times of each job are on the run's page (*Actions → Image*).
 
-The full set runs in [`.github/workflows/full-tests.yml`](../.github/workflows/full-tests.yml): every Monday and by
-hand (*Actions → Full tests → Run workflow*). It publishes nothing; a failure there shows on the Actions page.
+The full set runs in [`.github/workflows/full-tests.yml`](../.github/workflows/full-tests.yml): its slow tests on
+every push to `main` that changes code, beside the Image workflow and never holding the image back (a newer push
+waits for the running one, so each run that starts finishes), and all of it every Monday and by hand (*Actions →
+Full tests → Run workflow*). It publishes nothing; a failure there shows on the Actions page.
 
 At the same time it builds the image for amd64 and arm64, each on a machine of its kind. It checks each one with
 [`.github/check-image.sh`](../.github/check-image.sh), as 1000:1000 and as TrueNAS's 568:568: folders it can't keep
