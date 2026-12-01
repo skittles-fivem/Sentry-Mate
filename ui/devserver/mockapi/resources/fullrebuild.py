@@ -245,6 +245,7 @@ def shown_for(sees, v):
     """The status as an admin of some cars may read it (the server's full_rebuild::shown_for): only their cars, `car`
     only when theirs, only their cars' errors, no count of cars."""
     v = dict(v)
+    had = bool(v["cars"])
     v["cars"] = [c for c in v["cars"] if sees(c)]
     v["version"] = dict(v["version"], stale_cars=[c for c in v["version"]["stale_cars"] if sees(c)])
     v["history"] = [dict(h, cars=[c for c in h["cars"] if sees(c)]) for h in v["history"]]
@@ -252,6 +253,15 @@ def shown_for(sees, v):
         v["car"] = None
     v["errors"] = [e for e in v["errors"] if e["car"] is not None and sees(e["car"])]
     v["cars_done"] = v["cars_total"] = None
+    v["history"] = [h for h in v["history"] if h["cars"]]
+    if had and not v["cars"]:
+        # a run of none of their cars: as if none ran
+        for k in ("id", "scope", "car", "reason", "phase", "percent", "rate_bytes_per_s", "rate_logs_per_s",
+                  "rate_days_per_s", "eta_ms", "speed", "started_ms", "finished_ms", "last_progress_ms", "by", "hold"):
+            v[k] = None
+        v.update(state="idle", logs={"done": 0, "total": 0, "failed": 0}, days={"done": 0, "total": 0},
+                 bytes={"done": 0, "total": 0, "copied": 0}, causes=[], stalled=False, cancelling=False)
+    v["error"] = None
     return v
 
 
