@@ -488,6 +488,18 @@ async fn audit(State(app): State<AppState>, Admin(v): Admin, q: Params) -> ApiRe
     let q2 = q.clone();
     app.blocking(move |app| {
         let audit = app.accounts.audit();
+        // (an admin of some cars: the accounts they are told of, by name and as an entry's target)
+        let seen = (!v.sees_every_car()).then(|| {
+            let mut names = std::collections::HashSet::new();
+            let mut targets = std::collections::HashSet::new();
+            for a in app.accounts.list(None, usize::MAX - 1) {
+                if app.accounts.car_access(a.id).is_ok_and(|cars| account_seen(&v, &cars)) {
+                    targets.insert(format!("account:a{}", a.id));
+                    names.insert(a.name);
+                }
+            }
+            (names, targets)
+        });
         let mut cursor = start;
         let mut items = Vec::new();
         let next: Option<String>;
@@ -521,15 +533,30 @@ async fn audit(State(app): State<AppState>, Admin(v): Admin, q: Params) -> ApiRe
                 if !filter.keeps(group, e.account.as_deref()) || !entry_seen(&v, group, row.car.as_deref()) {
                     continue;
                 }
+                // an account they are not told of answers as missing: an entry about it, or one of its sign-ins, is
+                // not theirs to read; another entry it made (their own account made, a setting) says neither who nor
+                // from where
+                let (mut account, mut address) = (e.account.clone(), e.address.clone());
+                if let Some((names, targets)) = &seen {
+                    let actor_seen = account.as_ref().is_none_or(|a| names.contains(a));
+                    let target_seen =
+                        row.target.as_deref().is_none_or(|t| !t.starts_with("account:") || targets.contains(t));
+                    if !target_seen || (group == "sign-ins" && !actor_seen) {
+                        continue;
+                    }
+                    if !actor_seen {
+                        (account, address) = (None, None);
+                    }
+                }
                 items.push(json!({
                     "at_ms": e.t_ms,
-                    "account": e.account,
+                    "account": account,
                     "action": row.action,
                     "group": group,
                     "target": row.target,
                     "summary": row.summary,
                     "car": row.car,
-                    "address": e.address,
+                    "address": address,
                 }));
                 if items.len() == paging.limit {
                     // the last of a page that was the oldest: nothing after it

@@ -332,11 +332,14 @@ pub(super) fn attributed(
     let mut out = Vec::new();
     for (c, st) in svc.list().into_iter().filter(|(c, _)| only.is_none_or(|o| o == c.id)) {
         let Ok(sessions) = svc.sessions(&c.id) else { continue };
+        // the sessions asked for, and those a day either side: which session a charge goes with is told among all
+        // the sessions near it, whatever the window asked (a session at its edge gets the car it gets in a wider one)
+        let near = |s: &Session, from: u64, to: u64| s.start_ms < to && s.end_ms.unwrap_or(s.last_ms) >= from;
         let sessions: Vec<Session> = sessions
             .into_iter()
-            .filter(|s| s.charged && s.start_ms < to && s.end_ms.unwrap_or(s.last_ms) >= from)
+            .filter(|s| s.charged && near(s, from.saturating_sub(DAY_MS), to.saturating_add(DAY_MS)))
             .collect();
-        if sessions.is_empty() {
+        if !sessions.iter().any(|s| near(s, from, to)) {
             continue;
         }
         let cands: Vec<CarId> = if c.cars.is_empty() { all_cars.clone() } else { c.cars.clone() };
@@ -346,7 +349,7 @@ pub(super) fn attributed(
         );
         let place = c.place.and_then(|p| places.get(p));
         let chs = charges(e, &cands, place, lo, hi);
-        for s in &sessions {
+        for s in sessions.iter().filter(|s| near(s, from, to)) {
             let s = s.clone();
             let of = |car: Option<CarId>| {
                 car.and_then(|car| cases(&s, &sessions, &chs, &[car]).pop())
