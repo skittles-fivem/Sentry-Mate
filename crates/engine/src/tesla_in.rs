@@ -483,6 +483,21 @@ impl Engine {
         Ok(())
     }
 
+    /// An API input's samples and what it saw, stored now as they come (the car's lock taken as for live data), and
+    /// not built into the timeline (tests: data stored at a given instant).
+    #[doc(hidden)]
+    pub fn api_store_for_tests(
+        &self,
+        input: Input,
+        car: CarId,
+        samples: Vec<Sample>,
+        facts: Vec<ApiSpan>,
+    ) -> Result<()> {
+        let l = self.car_lock(car);
+        let _held = self.lock_live(car, &l);
+        self.api_store(input, car, samples, facts)
+    }
+
     fn api_store(&self, input: Input, car: CarId, samples: Vec<Sample>, facts: Vec<ApiSpan>) -> Result<()> {
         let db = &self.inner.db;
         let Some(c) = db.car(car)? else { return Ok(()) };

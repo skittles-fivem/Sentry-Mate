@@ -1187,6 +1187,13 @@ impl Engine {
         *lock(&self.inner.full_exit_hook) = hook;
     }
 
+    /// Calls `hook` from the full rebuild's worker as soon as a car is copied beside its history, before anything
+    /// else of the copy is done (tests: an input's data stored in that instant, the car not held).
+    #[doc(hidden)]
+    pub fn full_rebuild_seed_hook(&self, hook: Option<ExitHook>) {
+        *lock(&self.inner.full_seed_hook) = hook;
+    }
+
     /// Carries on with a full rebuild a restart cut off (from [`Engine::start`], after [`Engine::check_versions`]),
     /// unless it waits. After an update that changed the decoding again, the same run takes the version on: the cars
     /// it switched already (made with the old decoding) and the others now out of date are added to its cars, the car
@@ -1787,6 +1794,17 @@ impl Engine {
         )))
     }
 
+    /// The car's record as it is for its inputs now. (A switch of the car that stopped half way through its records,
+    /// in a run before this one, kept the history in use's part of them: it is the car's still, with what came since,
+    /// until a switch of the car is done.)
+    fn full_inputs_now(&self, car: CarId) -> Result<CarMeta> {
+        let db = &self.inner.db;
+        Ok(match records::get::<(CarMeta, Vec<(u64, u64)>)>(db, NS, &carry_key(car))? {
+            Some((m, _)) => merged_inputs(&m, &records::meta(db, car)?),
+            None => records::meta(db, car)?,
+        })
+    }
+
     /// Starts the car's shadow: its folder copied (without SMO's series), its kept keys copied in, then what was
     /// worked out from CAN logs cleared there.
     fn full_seed(&self, car: CarId) -> Result<Option<Db>> {
@@ -1801,7 +1819,18 @@ impl Engine {
                 self.repair_drives_locked(car)?;
             }
         }
+        // What the history in use has noted of its API data, and its inputs' newest data: taken before the copy. What
+        // an input stores while the car is copied (the car is not held for it) and after the copy's last pass is not
+        // in the copy, and is built in at the switch only as noted after the seed (its span carried, its input's
+        // newest moved). What is stored before the last pass is in the copy, and is built in again: never missed.
+        let seed_dirty = records::api_dirty(db, car)?;
+        let seed_last = api_lasts(&self.full_inputs_now(car)?);
         let (shadow, report) = db.shadow_report(SHADOW, car)?;
+        // (tests: what comes in the instant after the copy's last pass)
+        let hook = lock(&self.inner.full_seed_hook).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
         let bytes = report.bytes;
         tracing::info!(
             "full rebuild: car {car} copied beside its history ({} MB in {} passes), its data held for the last \
@@ -1811,13 +1840,7 @@ impl Engine {
             report.locked_ms,
             report.locked_bytes >> 10
         );
-        // (a switch of the car that stopped half way through its records, in a run before this one, kept the history
-        // in use's part of them: it is the car's still, with what came since, until a switch of the car is done)
-        let seed_dirty = records::api_dirty(db, car)?;
-        let real_meta = match records::get::<(CarMeta, Vec<(u64, u64)>)>(db, NS, &carry_key(car))? {
-            Some((m, _)) => merged_inputs(&m, &records::meta(db, car)?),
-            None => records::meta(db, car)?,
-        };
+        let real_meta = self.full_inputs_now(car)?;
         // the engine's keys of the car that are not worked out from its logs, and the places' extras
         for key in db.kv().keys(NS)? {
             let mine = key.starts_with(&car_prefix(car)) && !derived_engine_key(car, &key);
@@ -1841,7 +1864,7 @@ impl Engine {
         }
         self.full_edit(|r| {
             r.bytes_copied = bytes;
-            r.seed = Seed { api_last: api_lasts(&real_meta), api_dirty: Some(seed_dirty.clone()) };
+            r.seed = Seed { api_last: seed_last.clone(), api_dirty: Some(seed_dirty.clone()) };
             // (a car started again from its copy: its logs are counted from the cars before it)
             r.logs_done = r.car_base_logs;
             r.logs_total = r.car_base_logs;

@@ -875,6 +875,67 @@ fn a_long_build_of_api_data_lets_the_switch_through_between_its_spans() {
     });
 }
 
+/// The API samples of `minutes` minutes from `t`, a minute apart (made-up values), stored at once.
+fn store_api(e: &Engine, car: u32, t: u64, minutes: u64) {
+    let samples = (0..minutes)
+        .map(|i| model::Sample { t_ms: t + i * 60_000, soc: Some(70.0), ..model::Sample::default() })
+        .collect();
+    e.api_store_for_tests(model::Input::TeslaApi, car, samples, Vec::new()).unwrap();
+}
+
+/// The API data the history in use has noted to build, as the switch left it (the car's record in the db).
+fn api_noted(k: &Kit, car: u32) -> Vec<(u64, u64)> {
+    k.db.kv()
+        .get("engine", &format!("car/{car}/api_dirty"))
+        .unwrap()
+        .map(|v| serde_json::from_slice(&v).unwrap())
+        .unwrap_or_default()
+}
+
+/// Calls `f` once, from the run's worker, the instant the car is copied beside its history (its last pass done, the
+/// car not held).
+fn once_copied(e: &Engine, f: impl Fn() + Send + Sync + 'static) -> Arc<std::sync::atomic::AtomicBool> {
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d = done.clone();
+    e.full_rebuild_seed_hook(Some(Arc::new(move || {
+        if !d.swap(true, Ordering::SeqCst) {
+            f();
+        }
+    })));
+    done
+}
+
+/// API data stored while the car is copied, after the copy's last pass (so not in the copy), is built into the new
+/// history at the switch: the switch notes its span, though the history in use had noted it and its input's newest
+/// data had moved before the copy was done.
+#[test]
+fn api_data_stored_just_after_the_copys_last_pass_is_built_in_at_the_switch() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let t = T0_MS + 3 * 3_600_000;
+        let e2 = e.clone();
+        let stored = once_copied(&e, move || store_api(&e2, car, t, 5));
+        e.full_rebuild_switch_test(Some((SwitchStep::AfterSwitch, SwitchTest::Hold)));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        at_step(&e, SwitchStep::AfterSwitch);
+        e.full_rebuild_seed_hook(None);
+        assert!(stored.load(Ordering::SeqCst), "the hook was never called");
+        let noted = api_noted(&k, car);
+        e.full_rebuild_switch_test(None);
+        assert!(
+            noted.iter().any(|&(a, b)| a <= t && b > t + 4 * 60_000),
+            "the API data stored after the copy's last pass is not built in: {noted:?}"
+        );
+        let r = full_done(&e).await;
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+    });
+}
+
 /// A run that failed half way through a car's records (its worker panicking there every time) leaves the car to the
 /// next run, never redone in place; and the next run carries the history in use's part of the records (its inputs'
 /// days and times), kept by the failed one, with what came since.
