@@ -404,6 +404,7 @@ impl Service {
             version: 0,
             identity: Identity::default(),
             foldbacks_seen: None,
+            known_market: Default::default(),
         };
         let c = self.inner.store.add(c, now_ms())?;
         self.spawn(&c.id);

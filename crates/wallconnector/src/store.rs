@@ -69,6 +69,11 @@ pub struct Connector {
     /// The lifetime count of thermal foldbacks when it was first read: a foldback after it is a notice.
     #[serde(default)]
     pub foldbacks_seen: Option<u64>,
+    /// The market its part number said last. A new address forgets the part number until the unit there says it
+    /// again, and the sessions already saved were recorded by the unit before: they are read by this meanwhile
+    /// ([`Connector::session_market`]).
+    #[serde(default)]
+    pub known_market: Market,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -89,6 +94,25 @@ impl Connector {
     /// What its part number says about the supply it is sold for ([`Market`]); not known until it is read.
     pub fn market(&self) -> Market {
         Market::of_part(self.identity.part_number.as_deref())
+    }
+
+    /// The market its saved sessions are read by ([`Session::for_market`]): its part number's while that is read,
+    /// else the last one it said ([`Connector::known_market`], when a new address has not answered yet).
+    pub fn session_market(&self) -> Market {
+        match self.market() {
+            Market::Unknown => self.known_market,
+            m => m,
+        }
+    }
+
+    /// Writes down the market now said, or, with none said, the one `before` said, so that a change that forgets
+    /// the part number keeps what the sessions were recorded under.
+    fn remember_market(&mut self, before: Market) {
+        self.known_market = match self.market() {
+            Market::Unknown if before != Market::Unknown => before,
+            Market::Unknown => self.known_market,
+            m => m,
+        };
     }
 
     /// Whether it charges `car` (every car when no car is named).
@@ -228,10 +252,11 @@ impl Store {
         }
         let before = c.clone();
         change(c);
+        c.remember_market(before.market());
         c.version += 1;
         let after = c.clone();
         self.save(&f)?;
-        if after.market() != before.market() {
+        if after.session_market() != before.session_market() {
             lock(&self.inner.summaries).remove(id);
         }
         Ok((before, after))
@@ -244,7 +269,8 @@ impl Store {
         let Some(c) = f.items.iter_mut().find(|c| c.id == id) else { return Err(StoreError::NotFound) };
         let before = c.clone();
         note(c);
-        let market_changed = c.market() != before.market();
+        c.remember_market(before.market());
+        let market_changed = c.session_market() != before.session_market();
         let saved = if *c != before { self.save(&f) } else { Ok(()) };
         // (a new part number reads the saved sessions another way: they are read again)
         if market_changed {
@@ -282,7 +308,11 @@ impl Store {
 
     /// What connector `id`'s part number says about its supply (not known for one that is not there).
     fn market_of(&self, id: &str) -> Market {
-        self.file().ok().and_then(|f| f.items.into_iter().find(|c| c.id == id)).map(|c| c.market()).unwrap_or_default()
+        self.file()
+            .ok()
+            .and_then(|f| f.items.into_iter().find(|c| c.id == id))
+            .map(|c| c.session_market())
+            .unwrap_or_default()
     }
 
     /// `sessions` of connector `id` without their curves, read as [`Store::sessions`] reads them.

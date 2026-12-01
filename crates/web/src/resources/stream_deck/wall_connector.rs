@@ -277,6 +277,7 @@ mod tests {
             version: 1,
             identity: Default::default(),
             foldbacks_seen: None,
+            known_market: Default::default(),
         }
     }
 
@@ -410,6 +411,34 @@ mod tests {
             assert_eq!(v["stats"]["power"]["text"], "11.6 kW", "{part:?}");
             assert_eq!(v["stats"]["amps"]["text"], "48.5 A", "{part:?}");
             assert_eq!(v["stats"]["volts"]["text"], "239 V", "{part:?}");
+        }
+    }
+
+    /// Vitals that look three phase (three supply voltages and three currents): the power is the car's or the three
+    /// phases' by the connector's part number (`item` hands the connector's market on), not by the vitals alone.
+    #[test]
+    fn the_power_goes_by_the_connectors_part_number_where_the_vitals_look_three_phase() {
+        let st = Status {
+            vitals: Some(Vitals {
+                contactor_closed: Some(true),
+                vehicle_connected: Some(true),
+                vehicle_current_a: Some(32.0),
+                grid_v: Some(240.0),
+                current_a_a: Some(32.0),
+                current_b_a: Some(31.0),
+                current_c_a: Some(30.0),
+                voltage_a_v: Some(240.0),
+                voltage_b_v: Some(241.0),
+                voltage_c_v: Some(239.0),
+                ..Vitals::default()
+            }),
+            vitals_ms: Some(1_000_000),
+            ..Status::default()
+        };
+        let mut c = connector(&[1]);
+        for (part, kw) in [(Some("1457768-02-H"), "7.7 kW"), (Some("1529455-02-D"), "22.3 kW"), (None, "22.3 kW")] {
+            c.identity.part_number = part.map(String::from);
+            assert_eq!(item(&c, &st, 1_005_000)["stats"]["power"]["text"], kw, "{part:?}");
         }
     }
 

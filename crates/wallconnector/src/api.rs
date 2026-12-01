@@ -253,51 +253,58 @@ impl Vitals {
         mean(SUPPLY_MIN_V).or_else(|| mean(50.0))
     }
 
-    /// Whether the connector is on a three-phase supply, told from what it says and not from what each channel's
-    /// current sense reads: it is not a North American unit (those are single phase, 240 V split-phase, whatever the
-    /// channels read: [`Market`]), all three phase voltages are sent, each above [`SUPPLY_MIN_V`] and within
-    /// [`SUPPLY_SPREAD`] of the highest, and all three phase currents are above [`PHASE_MIN_A`].
-    pub fn three_phase(&self, market: Market) -> bool {
+    /// The phase channels that carry the car's charge, each as (current A, voltage V), when the connector is on a
+    /// three-phase supply, told from what it says and not from what each channel's current sense reads: it is not a
+    /// North American unit (those are single phase, 240 V split-phase, whatever the channels read: [`Market`]) and
+    /// all three phase voltages are sent, each above [`SUPPLY_MIN_V`] and within [`SUPPLY_SPREAD`] of the highest.
+    /// The channels with a current above [`PHASE_MIN_A`] are the phases in use (a car on two of the three, such as
+    /// a VW e-Golf at 2 x 16 A, is two). Empty when the supply is not three phase.
+    fn live_channels(&self, market: Market) -> Vec<(f64, f64)> {
         if market == Market::NorthAmerica {
-            return false;
+            return Vec::new();
         }
         let (Some(a), Some(b), Some(c)) = (self.voltage_a_v, self.voltage_b_v, self.voltage_c_v) else {
-            return false;
+            return Vec::new();
         };
         let volts = [a, b, c];
         let (lo, hi) = volts.iter().fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
         if lo <= SUPPLY_MIN_V || hi - lo > hi * SUPPLY_SPREAD {
-            return false;
+            return Vec::new();
         }
-        self.phase_currents().into_iter().all(|a| a.is_some_and(|a| a > PHASE_MIN_A))
+        self.phase_currents()
+            .into_iter()
+            .zip(volts)
+            .filter_map(|(a, v)| a.filter(|a| *a > PHASE_MIN_A).map(|a| (a, v)))
+            .collect()
     }
 
-    /// The phases the car charges on: 3 on a three-phase supply ([`Vitals::three_phase`]), else 1 while it draws
-    /// current (more than [`PHASE_MIN_A`]) and 0 while it does not; `None` when no current is sent. A North
-    /// American connector (240 V split-phase) is always one phase.
+    /// Whether the connector is on a three-phase supply ([`Vitals::live_channels`]) and the car draws on all three
+    /// phases (each phase current above [`PHASE_MIN_A`]).
+    pub fn three_phase(&self, market: Market) -> bool {
+        self.live_channels(market).len() == 3
+    }
+
+    /// The phases the car charges on: on a three-phase supply ([`Vitals::live_channels`]) the phases that carry
+    /// current when there are two or three of them, else 1 while it draws current (more than [`PHASE_MIN_A`]) and 0
+    /// while it does not; `None` when no current is sent. A North American connector (240 V split-phase) is always
+    /// one phase.
     pub fn phases(&self, market: Market) -> Option<u8> {
-        if self.three_phase(market) {
-            return Some(3);
+        let live = self.live_channels(market).len();
+        if live >= 2 {
+            return u8::try_from(live).ok();
         }
         self.current().map(|a| u8::from(a > PHASE_MIN_A))
     }
 
-    /// The power drawn now, kW. On a three-phase supply ([`Vitals::three_phase`]) each phase's current at its own
-    /// voltage, added up. Otherwise the car's current (`vehicle_current_a`, else the largest phase current) at the
-    /// grid voltage (else the mean of the plausible phase voltages): the channels of a single-phase connector are
-    /// never added (a North American unit reads the same current on its two legs and a third channel that is not a
-    /// phase, and their sum is not what the car draws).
+    /// The power drawn now, kW. On a three-phase supply ([`Vitals::live_channels`]) with two or three phases in use,
+    /// each one's current at its own voltage, added up. Otherwise the car's current (`vehicle_current_a`, else the
+    /// largest phase current) at the grid voltage (else the mean of the plausible phase voltages): the channels of a
+    /// single-phase connector are never added (a North American unit reads the same current on its two legs and a
+    /// third channel that is not a phase, and their sum is not what the car draws).
     pub fn power_kw(&self, market: Market) -> Option<f64> {
-        if self.three_phase(market) {
-            let sum: f64 = [
-                (self.current_a_a, self.voltage_a_v),
-                (self.current_b_a, self.voltage_b_v),
-                (self.current_c_a, self.voltage_c_v),
-            ]
-            .into_iter()
-            .filter_map(|(a, v)| Some(a? * v?))
-            .sum();
-            return Some(sum / 1000.0);
+        let live = self.live_channels(market);
+        if live.len() >= 2 {
+            return Some(live.iter().map(|(a, v)| a * v).sum::<f64>() / 1000.0);
         }
         let a = self.current()?;
         let v = self.voltage()?;
@@ -562,6 +569,34 @@ mod tests {
     }
 
     #[test]
+    fn a_car_on_two_phases_of_a_three_phase_supply_reads_two_phases_and_adds_the_two() {
+        // a guest's VW e-Golf or e-up at 2 x 16 A on a full three-phase supply: the third channel carries nothing
+        let v = Vitals::parse(
+            br#"{"contactor_closed": true, "vehicle_connected": true, "grid_v": 230.0, "vehicle_current_a": 16.0,
+                 "currentA_a": 16.0, "currentB_a": 16.0, "currentC_a": 0.0, "currentN_a": 0.3,
+                 "voltageA_v": 229.0, "voltageB_v": 231.5, "voltageC_v": 230.4}"#,
+        )
+        .unwrap();
+        let kw = (16.0 * 229.0 + 16.0 * 231.5) / 1000.0;
+        for market in [Market::Other, Market::Unknown, Market::of_part(Some("1529455-02-D"))] {
+            assert!(!v.three_phase(market), "{market:?}: not all three carry current");
+            assert_eq!(v.phases(market), Some(2), "{market:?}");
+            let got = v.power_kw(market).unwrap();
+            assert!((got - kw).abs() < 1e-9, "{market:?}: {got}");
+        }
+        assert!((kw - 7.4).abs() < 0.05, "about what the car draws, not the 3.68 kW of one phase");
+        // a North American unit is one phase whatever its channels read
+        assert_eq!(v.phases(Market::NorthAmerica), Some(1));
+        assert!((v.power_kw(Market::NorthAmerica).unwrap() - 16.0 * 230.0 / 1000.0).abs() < 1e-9);
+        // two channels with current but the third voltage not a supply phase: one phase, the car's power (the owner's
+        // North American vitals read this way before the part number is read)
+        let mut split = v.clone();
+        split.voltage_c_v = Some(120.5);
+        assert_eq!(split.phases(Market::Unknown), Some(1));
+        assert!((split.power_kw(Market::Unknown).unwrap() - 16.0 * 230.0 / 1000.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn a_single_phase_connector_that_is_not_north_american_counts_only_the_car() {
         // only phase A carries current (the others read their voltage, none of the current)
         let v = eu_single_phase(16.0);
@@ -570,7 +605,7 @@ mod tests {
             assert_eq!(v.phases(market), Some(1), "{market:?}");
             assert!((v.power_kw(market).unwrap() - 16.0 * 230.0 / 1000.0).abs() < 1e-9, "{market:?}");
         }
-        // phases that are not three: a voltage missing, one low, one apart by more than 15 %, a current under 1 A
+        // supplies that are not three phase: a voltage missing, one low, one apart by more than 15 %
         for (what, json) in [
             ("no voltage on C", r#"{"voltageA_v": 230.0, "voltageB_v": 230.0}"#),
             ("a low voltage", r#"{"voltageA_v": 230.0, "voltageB_v": 230.0, "voltageC_v": 120.5}"#),
@@ -584,9 +619,11 @@ mod tests {
             let kw = v.power_kw(Market::Other).unwrap();
             assert!((kw - 16.0 * 230.0 / 1000.0).abs() < 1e-9, "{what}: {kw}");
         }
-        let mut low = eu_three_phase(16.0);
-        low.current_c_a = Some(0.4);
-        assert_eq!(low.phases(Market::Other), Some(1), "a channel with no current is no phase");
+        // a car on one phase of a three-phase supply: the other channels read under 1 A
+        let mut one = eu_three_phase(16.0);
+        (one.current_b_a, one.current_c_a) = (Some(0.4), Some(0.0));
+        assert_eq!(one.phases(Market::Other), Some(1), "a channel with no current is no phase");
+        assert!((one.power_kw(Market::Other).unwrap() - 16.0 * 230.0 / 1000.0).abs() < 1e-9);
         // just under 15 % apart is still one supply
         let mut close = eu_three_phase(16.0);
         close.voltage_c_v = Some(200.0);

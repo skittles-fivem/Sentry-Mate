@@ -22,6 +22,12 @@ pub enum Mode {
     /// The real vitals of a North American Gen 3 Wall Connector charging at 48 A on one phase (`fixtures/`), and its
     /// part number `1457768-02-H`, whatever else the scene says.
     NorthAmerica,
+    /// Vitals that look three phase while a car charges (three supply voltages near 240 V, three currents above 1 A, the
+    /// car at 32 A; idle while the scene is not charging) with the North American part number `1457768-02-H`: the
+    /// part number alone makes them one phase.
+    NorthAmericaLooksThreePhase,
+    /// The same vitals with another part number (`TEST-PART-01`): three phases.
+    LooksThreePhase,
     /// 404 for every path (no API: a Gen 2-like device).
     NotFound,
     /// Takes the connection and never answers.
@@ -94,6 +100,26 @@ fn body(s: &Scene, path: &str) -> (u16, String) {
             (200, include_str!("../fixtures/gen3_north_america_48a_vitals.json").into())
         }
         "/api/1/version" if s.mode == Mode::NorthAmerica => (
+            200,
+            r#"{"firmware_version": "99.1.0-test", "part_number": "1457768-02-H", "serial_number": "WC-TEST-0001"}"#
+                .into(),
+        ),
+        "/api/1/vitals" if matches!(s.mode, Mode::NorthAmericaLooksThreePhase | Mode::LooksThreePhase) => (
+            200,
+            if s.charging {
+                r#"{"contactor_closed": true, "vehicle_connected": true, "session_s": 60, "grid_v": 240.0,
+                    "grid_hz": 60.0, "vehicle_current_a": 32.0, "currentA_a": 32.0, "currentB_a": 31.0,
+                    "currentC_a": 30.0, "currentN_a": 0.5, "voltageA_v": 240.0, "voltageB_v": 241.0,
+                    "voltageC_v": 239.0, "session_energy_wh": 100, "uptime_s": 86400}"#
+            } else {
+                r#"{"contactor_closed": false, "vehicle_connected": false, "session_s": 0, "grid_v": 240.0,
+                    "grid_hz": 60.0, "vehicle_current_a": 0.0, "currentA_a": 0.0, "currentB_a": 0.0,
+                    "currentC_a": 0.0, "currentN_a": 0.0, "voltageA_v": 240.0, "voltageB_v": 241.0,
+                    "voltageC_v": 239.0, "session_energy_wh": 0, "uptime_s": 86400}"#
+            }
+            .into(),
+        ),
+        "/api/1/version" if s.mode == Mode::NorthAmericaLooksThreePhase => (
             200,
             r#"{"firmware_version": "99.1.0-test", "part_number": "1457768-02-H", "serial_number": "WC-TEST-0001"}"#
                 .into(),

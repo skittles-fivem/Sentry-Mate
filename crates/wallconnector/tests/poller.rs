@@ -444,3 +444,89 @@ fn a_session_saved_with_three_phases_is_read_as_one_for_a_north_american_connect
     let w = wallconnector::WallEnergy::of(&conn, &[&log[0]], 1_000, 61_000).expect("matched");
     assert_eq!(w.phases, Some(1));
 }
+
+#[test]
+fn sessions_of_a_north_american_connector_stay_read_that_way_when_its_address_changes() {
+    let (_t, data, v) = vault();
+    let s = Service::new(&data, v, options(9));
+    let c = s.add(draft("Garage")).unwrap();
+    // what a version that added the three channels saved for a 48 A charge
+    let mut x = wallconnector::Session::start(&c.id, 1_000);
+    x.end(61_000);
+    x.charged = true;
+    x.energy_wh = Some(800.0);
+    x.current_peak_a = Some(48.5);
+    x.voltage_avg_v = Some(238.7);
+    x.phases = Some(3);
+    x.power_peak_kw = Some(15.0);
+    s.store().put_session(&x).unwrap();
+    let read = |s: &Service| {
+        let y = s.sessions(&c.id).unwrap().remove(0);
+        (y.phases, y.power_peak_kw.unwrap())
+    };
+    s.store().note(&c.id, |c| c.identity.part_number = Some("1457768-02-H".into())).unwrap();
+    assert_eq!(read(&s).0, Some(1));
+    assert!((read(&s).1 - 11.57695).abs() < 1e-9);
+
+    // a new address forgets the part number until the unit there says it, and the saved sessions are read the same
+    let (conn, _) = s.get(&c.id).unwrap();
+    let change = wallconnector::Change { host: Some("192.0.2.41".into()), ..Default::default() };
+    let (_, after) = s.change(&c.id, conn.version, change).unwrap();
+    assert_eq!(after.identity.part_number, None);
+    assert_eq!(after.market(), wallconnector::api::Market::Unknown, "what it shows live is told from the voltages");
+    assert_eq!(read(&s).0, Some(1));
+    assert!((read(&s).1 - 11.57695).abs() < 1e-9);
+    // the list the summaries are cached for (the table, the report) reads them the same
+    assert_eq!(s.sessions(&c.id).unwrap()[0].phases, Some(1));
+
+    // the unit there says it is another part: its own number reads them as it says
+    s.store().note(&c.id, |c| c.identity.part_number = Some("TEST-PART-01".into())).unwrap();
+    assert_eq!(read(&s), (Some(3), 15.0));
+    // and that it is North American again
+    s.store().note(&c.id, |c| c.identity.part_number = Some("1457768-02-H".into())).unwrap();
+    assert_eq!(read(&s).0, Some(1));
+}
+
+#[test]
+fn a_connector_never_known_stays_read_as_saved_after_its_address_changes() {
+    let (_t, data, v) = vault();
+    let s = Service::new(&data, v, options(9));
+    let c = s.add(draft("Garage")).unwrap();
+    let mut x = wallconnector::Session::start(&c.id, 1_000);
+    x.end(61_000);
+    x.phases = Some(3);
+    x.power_peak_kw = Some(15.0);
+    s.store().put_session(&x).unwrap();
+    let change = wallconnector::Change { host: Some("192.0.2.41".into()), ..Default::default() };
+    s.change(&c.id, c.version, change).unwrap();
+    let y = s.sessions(&c.id).unwrap().remove(0);
+    assert_eq!((y.phases, y.power_peak_kw), (Some(3), Some(15.0)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_part_number_decides_where_the_vitals_look_three_phase() {
+    // the same vitals (three supply voltages, three currents above 1 A, the car at 32 A): one phase for the North
+    // American part number, three for another. The car plugs in after the part number is read.
+    for (mode, phases, kw) in
+        [(Mode::NorthAmericaLooksThreePhase, 1, 32.0 * 240.0), (Mode::LooksThreePhase, 3, 22_321.0)]
+    {
+        let fake = start(Scene { mode, ..Scene::default() }).await;
+        let (_t, data, v) = vault();
+        let s = Service::new(&data, v, options(fake.port));
+        s.start();
+        let c = s.add(draft("Garage")).unwrap();
+        assert!(until(|| s.store().get(&c.id).unwrap().identity.part_number.is_some()).await, "{mode:?}");
+        fake.set(|x| (x.plugged, x.charging) = (true, true));
+        assert!(until(|| s.status(&c.id).session.is_some()).await, "{mode:?}");
+        // what the Charging now card gets
+        let live = s.live_for(1, Some(7)).expect("live");
+        assert_eq!((live.current_a, live.voltage_v, live.phases), (Some(32.0), Some(240.0), Some(phases)), "{mode:?}");
+        assert!((live.power_kw.unwrap() - kw / 1000.0).abs() < 1e-9, "{mode:?}: {:?}", live.power_kw);
+        // what the open session records (the session began with the part number read)
+        assert!(until(|| s.status(&c.id).session.is_some_and(|x| x.power_peak_kw.is_some())).await, "{mode:?}");
+        let open = s.status(&c.id).session.unwrap();
+        assert_eq!(open.phases, Some(phases), "{mode:?}");
+        assert!((open.power_peak_kw.unwrap() - kw / 1000.0).abs() < 1e-9, "{mode:?}: {:?}", open.power_peak_kw);
+        s.stop();
+    }
+}

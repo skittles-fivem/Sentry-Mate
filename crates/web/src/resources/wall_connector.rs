@@ -682,6 +682,7 @@ mod tests {
             version: 1,
             identity: wallconnector::Identity { part_number: part.map(String::from), ..Default::default() },
             foldbacks_seen: None,
+            known_market: Default::default(),
         }
     }
 
@@ -720,5 +721,27 @@ mod tests {
         let v = view(&connector(Some("1529455-02-D")), &status(single))["vitals"].clone();
         assert_eq!(v["phases"], json!(1));
         assert!((v["power_kw"].as_f64().unwrap() - 3.68).abs() < 1e-9);
+        // a car on two of the three phases says two and adds those two
+        let two = br#"{"contactor_closed": true, "grid_v": 230.0, "vehicle_current_a": 16.0, "currentA_a": 16.0,
+                       "currentB_a": 16.0, "currentC_a": 0.0, "voltageA_v": 230.0, "voltageB_v": 230.0, "voltageC_v": 230.0}"#;
+        let v = view(&connector(Some("1529455-02-D")), &status(two))["vitals"].clone();
+        assert_eq!(v["phases"], json!(2));
+        assert!((v["power_kw"].as_f64().unwrap() - 7.36).abs() < 1e-9);
+    }
+
+    /// Vitals that look three phase (three supply voltages and three currents) at a connector the part number says
+    /// is single phase: the card goes by the connector's market (`c.market()`), not by the vitals alone.
+    #[test]
+    fn a_connectors_card_goes_by_its_part_number_where_the_vitals_look_three_phase() {
+        let looks = br#"{"contactor_closed": true, "grid_v": 240.0, "vehicle_current_a": 32.0, "currentA_a": 32.0,
+                        "currentB_a": 31.0, "currentC_a": 30.0, "voltageA_v": 240.0, "voltageB_v": 241.0, "voltageC_v": 239.0}"#;
+        let na = view(&connector(Some("1457768-02-H")), &status(looks))["vitals"].clone();
+        assert_eq!(na["phases"], json!(1));
+        assert!((na["power_kw"].as_f64().unwrap() - 32.0 * 240.0 / 1000.0).abs() < 1e-9, "{na}");
+        for part in [Some("1529455-02-D"), None] {
+            let v = view(&connector(part), &status(looks))["vitals"].clone();
+            assert_eq!(v["phases"], json!(3), "{part:?}");
+            assert!((v["power_kw"].as_f64().unwrap() - 22.321).abs() < 1e-9, "{part:?}: {v}");
+        }
     }
 }
