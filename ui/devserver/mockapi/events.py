@@ -183,6 +183,12 @@ class EventHub:
                 continue
             if every_car and acc.get("cars") != "all":
                 continue
+            if event == "job" and acc.get("cars") != "all":
+                # an admin of some cars hears only the full rebuild's, with their own cars alone
+                if data["kind"] == "full_rebuild":
+                    from .resources.fullrebuild import shown_for
+                    s.push(event, dict(data, status=shown_for(lambda c: st.sees(acc, c), data["status"])))
+                continue
             if event == "connections" and acc.get("cars") != "all":
                 # as the server: an admin of some cars gets their own cars' rows and those of no car alone
                 s.push(event, connections_for(lambda c: st.sees(acc, c), data))

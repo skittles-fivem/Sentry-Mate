@@ -41,6 +41,14 @@ class SomeCars(ServerCase):
         self.assertTrue(any(e["car"] in ("c2", "c3") for e in every))
         self.assertTrue(any(e["car"] is None and e["group"] == "integrations" for e in every))
         self.assertFalse(any(e["car"] is None and e["group"] == "integrations" for e in mine))
+        # an account's entry reads as its code's own sentence alone (the stored one may name or count cars)
+        from mockapi.audit import said_of
+        acc_mine = [e for e in mine if e["group"] == "accounts"]
+        self.assertTrue(acc_mine)
+        for e in acc_mine:
+            self.assertEqual(e["summary"], said_of(e["action"]), e)
+        self.assertTrue(any(e["summary"] != said_of(e["action"]) for e in every if e["group"] == "accounts"))
+        self.assertTrue(any(e["summary"] for e in mine if e["group"] != "accounts"))
         # a filter applies on top
         only = self.a.get("/api/v1/audit?group=integrations&limit=100")["items"]
         self.assertTrue(all(e["car"] == "c1" for e in only))
@@ -85,6 +93,15 @@ class SomeCars(ServerCase):
             self.assertIsNotNone(every[k], k)
             self.assertIsNone(mine[k], k)
         self.assertIn("db", mine)
+        # the data's counts, the engine's work, the timings and the cached cars are of every car
+        for k in ("db", "timings_ms"):
+            self.assertIsNotNone(every[k], k)
+            self.assertIsNone(mine[k], k)
+        self.assertIsNotNone(every["ingest"]["cached_cars"])
+        self.assertIsNone(mine["ingest"]["cached_cars"])
+        self.assertTrue(every["engine"] and every["engine"]["queued"] is not None)
+        self.assertTrue(mine["engine"] and all(v is None for v in mine["engine"].values()))
+        self.assertIsNotNone(mine["versions"]["server"])
 
     def test_5_network(self):
         every = {x["purpose"] for x in self.c.get("/api/v1/network")["outbound"]}
@@ -93,6 +110,11 @@ class SomeCars(ServerCase):
         self.assertEqual(hidden & every, hidden)
         self.assertEqual(hidden & mine, set())
         self.assertEqual(mine, every - hidden)
+        mqtt = lambda c: next(x for x in c.get("/api/v1/network")["outbound"] if x["purpose"] == "mqtt")  # noqa: E731
+        self.assertIsNone(mqtt(self.a)["last_used_ms"])
+        self.assertEqual(mqtt(self.a)["enabled"], mqtt(self.c)["enabled"])
+        if mqtt(self.c)["enabled"]:
+            self.assertIsNotNone(mqtt(self.c)["last_used_ms"])
 
     def test_6_wall_connector_report(self):
         every = self.c.get(REP)
@@ -133,6 +155,75 @@ class SomeCars(ServerCase):
         # the admin of every car sees every connector and session
         self.c.json("PUT", path(unk), {"car": "c3"})
         self.c.json("PUT", path(unk), {"car": None})
+
+    def test_8_full_rebuild(self):
+        from mockapi.resources.fullrebuild import shown_for
+        pw = {"confirm_password": "sentry-mate-dev"}
+        sys = "/api/v1/system/full-rebuild"
+        # idle: nothing to hide but the counts
+        idle = self.a.get(sys)
+        self.assertIsNone(idle["cars_done"])
+        self.assertIsNone(idle["cars_total"])
+        # a run of every car: an admin of some cars reads their car alone, with no count
+        self.c.json("POST", sys, pw, expect=202)
+        try:
+            every = self.c.get(sys)
+            self.assertGreater(len(every["cars"]), 1)
+            self.assertIsNotNone(every["cars_total"])
+            for path in (sys, "/api/v1/cars/c1/full-rebuild"):
+                mine = self.a.get(path)
+                self.assertEqual(mine["cars"], ["c1"])
+                self.assertEqual(mine["state"], "running")
+                self.assertIsNone(mine["cars_done"])
+                self.assertIsNone(mine["cars_total"])
+                self.assertTrue(all(h["cars"] == [c for c in h["cars"] if c == "c1"] for h in mine["history"]))
+                self.assertTrue(set(mine["version"]["stale_cars"]) <= {"c1"})
+            self.assertTrue(any(len(h["cars"]) > 1 for h in every["history"]))
+            # the run as a whole is not theirs to start, put off or cancel; a car's is
+            self.a.error("POST", sys, 403, "not_allowed", body={"confirm_password": "made-up-pass-9"})
+            self.a.error("PATCH", sys, 403, "not_allowed", body={"when": "pause"})
+            self.a.error("DELETE", sys, 403, "not_allowed", body={})
+            self.assertEqual(self.c.get(sys)["state"], "running")
+            own = {"confirm_password": "made-up-pass-9"}
+            self.a.error("POST", "/api/v1/cars/c2/full-rebuild", 404, "no_such_car", body=own)
+            self.assertEqual(self.a.json("POST", "/api/v1/cars/c1/full-rebuild", own, expect=202)["cars"], ["c1"])
+        finally:
+            self.c.json("DELETE", sys, {})
+        # the filter itself
+        v = {"cars": ["c1", "c2"], "car": "c2", "cars_done": 1, "cars_total": 2,
+             "errors": [{"car": "c2", "message": "x"}, {"car": "c1", "message": "y"}, {"car": None, "message": "z"}],
+             "version": {"stale_cars": ["c2", "c1"]}, "history": [{"cars": ["c1", "c2"]}], "percent": 40}
+        s = shown_for(lambda c: c == "c1", v)
+        self.assertEqual((s["cars"], s["car"], s["cars_done"], s["cars_total"]), (["c1"], None, None, None))
+        self.assertEqual(s["errors"], [{"car": "c1", "message": "y"}])
+        self.assertEqual(s["version"]["stale_cars"], ["c1"])
+        self.assertEqual(s["history"][0]["cars"], ["c1"])
+        self.assertEqual(s["percent"], 40)
+        self.assertEqual(shown_for(lambda c: True, v)["car"], "c2")
+
+    def test_9_live_job_event(self):
+        from .test_live_events import Ticking
+
+        def heard(ev):
+            return any(e["event"] == "job" and e["data"]["kind"] == "full_rebuild" for e in ev) and any(e["event"] == "storage" for e in ev)
+
+        def kinds(ev):
+            return {e["data"]["kind"] for e in ev if e["event"] == "job"}
+
+        self.c.json("POST", "/api/v1/system/full-rebuild", {"confirm_password": "sentry-mate-dev"}, expect=202)
+        try:
+            with Ticking(self.server.app, 5_000):
+                theirs = read_events(self.server.port, self.a.cookie, heard, seconds=8)
+                every = read_events(self.server.port, self.c.cookie, heard, seconds=8)
+        finally:
+            self.c.json("DELETE", "/api/v1/system/full-rebuild", {})
+        self.assertIn("full_rebuild", kinds(theirs))
+        self.assertEqual(kinds(theirs), {"full_rebuild"})
+        st = next(e for e in theirs if e["event"] == "job")["data"]["status"]
+        self.assertEqual(st["cars"], ["c1"])
+        self.assertIsNone(st["cars_total"])
+        full = next(e for e in every if e["event"] == "job" and e["data"]["kind"] == "full_rebuild")["data"]["status"]
+        self.assertGreater(len(full["cars"]), 1)
 
 
 class SomeCarsWallConnectors(ServerCase):
