@@ -43,6 +43,7 @@
 //! the car's time zone), with its paging, filters and sorting.
 
 mod ahead;
+pub mod car_picture;
 pub mod compact;
 pub mod costs;
 pub mod firmware;

@@ -6,6 +6,7 @@ use crate::AppState;
 use axum::Router;
 
 pub mod battery;
+pub mod car_picture;
 pub mod certificate;
 pub mod charges;
 pub mod drives;
@@ -41,6 +42,7 @@ pub mod wall_connector_report;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .merge(fleet::routes())
+        .merge(car_picture::routes())
         .merge(now::routes())
         .merge(timeline::routes())
         .merge(drives::routes())

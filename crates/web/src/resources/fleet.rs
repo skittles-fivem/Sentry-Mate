@@ -27,7 +27,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// The contract's answer to a query's failure (a hidden car and an unknown one alike: `404 no_such_car`).
-fn failed(e: QueryError) -> ApiError {
+pub(super) fn failed(e: QueryError) -> ApiError {
     match e {
         QueryError::NoSuchCar => ApiError::no_such_car(),
         QueryError::NotFound(code) => ApiError::not_found(code),
@@ -145,7 +145,7 @@ async fn detail(State(app): State<AppState>, CarParam(car): CarParam, p: Params)
 }
 
 /// The answer of a change, or `409 stale_version`.
-fn done<T>(r: q::fleet::Patched<T>) -> ApiResult<T> {
+pub(super) fn done<T>(r: q::fleet::Patched<T>) -> ApiResult<T> {
     match r {
         q::fleet::Patched::Done(t) => Ok(t),
         q::fleet::Patched::Stale { version } => Err(ApiError::stale_version(version)),

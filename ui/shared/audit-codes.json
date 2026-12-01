@@ -14,6 +14,8 @@
   {"code":"car-gps-fit-removed","group":"cars","item":"car"},
   {"code":"car-gps-layout","group":"cars","item":"car"},
   {"code":"car-overlap","group":"cars","item":"car"},
+  {"code":"car-picture-changed","group":"cars","item":"car"},
+  {"code":"car-picture-removed","group":"cars","item":"car"},
   {"code":"car-rebuild","group":"cars","item":"car"},
   {"code":"car-settings-changed","group":"cars","item":"car"},
   {"code":"cars-changed","group":"accounts","item":"account"},

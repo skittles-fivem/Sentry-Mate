@@ -412,6 +412,8 @@ pub enum OwnerKind {
     Number(f64, f64),
     /// One of these words.
     Word(&'static [&'static str]),
+    /// A colour as `#rrggbb` (kept in lower case).
+    Hex,
 }
 
 /// The keys an admin may type beside the older `config` keys (`trim`, `drivetrain`, `performance_package`,
@@ -435,6 +437,8 @@ pub const OWNER_EXTRA_KEYS: &[(&str, OwnerKind)] = &[
     // (0x219) and the placard table's; one alone is both axles'. Not a build fact: the Now reads them
     ("tyre_pressure_front_kpa", OwnerKind::Number(100.0, 600.0)),
     ("tyre_pressure_rear_kpa", OwnerKind::Number(100.0, 600.0)),
+    // the body colour of the Vehicle view's drawing, over the paint the car reports (not a build fact either)
+    ("paint_color", OwnerKind::Hex),
 ];
 
 /// Everything [`vehicle_info`] reads.

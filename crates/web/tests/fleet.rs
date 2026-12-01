@@ -350,6 +350,7 @@ async fn a_car_is_changed_with_its_version_by_an_admin_only() {
         "right_hand_drive",
         "map_region",
         "supercharging_access",
+        "paint_color",
     ] {
         assert!(car["config"].get(k).is_some(), "config.{k}: {car}");
     }

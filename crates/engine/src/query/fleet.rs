@@ -7,6 +7,7 @@
 
 use super::now::{STALE_MS, state_word};
 use super::{CarRef, List, Paging, PlaceBrief, QResult, QueryError, Scoped, car_of, paginate, place_ref, r, scoped};
+use crate::car_picture::{self, Clean, Crop, Kind as PictureKind};
 use crate::{Engine, now_ms, records};
 use db::FleetEntry;
 use model::vehicle::{FactSource, OwnerKind, OwnerValue, VehicleInfo, VehicleInputs};
@@ -470,9 +471,46 @@ pub struct CarDetail {
     pub config: BTreeMap<&'static str, Configured>,
     /// Everything known of the car's build, each fact with its source and confidence.
     pub vehicle: VehicleInfo,
-    /// Goes up with every change an admin makes (for `PATCH` with `version`).
+    /// Goes up with every change an admin makes (for `PATCH` with `version`), a change of the picture included.
     pub version: u64,
     pub created_ms: u64,
+    /// The top-down picture an admin gave the car (its bytes are `/cars/{car}/picture`), null when there is none.
+    pub picture: Option<PictureInfo>,
+}
+
+/// What the car's detail says of its picture.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PictureInfo {
+    /// Changes when the picture's bytes do (not with the crop): the address to load it by, and its `ETag`.
+    pub etag: String,
+    pub width: u32,
+    pub height: u32,
+    /// The part of the picture the Vehicle view's drawing shows, in fractions of the picture.
+    pub crop: Crop,
+    pub updated_ms: u64,
+}
+
+/// What is kept of a car's picture besides its bytes (`car/{car}/picture`), in the owner's record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct PictureMeta {
+    kind: PictureKind,
+    etag: String,
+    width: u32,
+    height: u32,
+    crop: Crop,
+    updated_ms: u64,
+}
+
+impl PictureMeta {
+    fn info(&self) -> PictureInfo {
+        PictureInfo {
+            etag: self.etag.clone(),
+            width: self.width,
+            height: self.height,
+            crop: self.crop,
+            updated_ms: self.updated_ms,
+        }
+    }
 }
 
 /// Where the owner's choices for a car are kept (the db's sealed key/value store), apart from the car's record that
@@ -505,6 +543,9 @@ struct Owner {
     sold: bool,
     #[serde(default)]
     sold_date: Option<String>,
+    /// The top-down picture's facts; its bytes are the db's key `car/{car}/picture`.
+    #[serde(default)]
+    picture: Option<PictureMeta>,
 }
 
 /// Whether an admin marked the car sold (live inputs leave such a car alone).
@@ -808,13 +849,20 @@ pub fn car(e: &Engine, car: CarId) -> QResult<CarDetail> {
         };
         config.insert(k, shown);
     }
+    // the body colour an admin chose for the drawing (`#rrggbb`); the paint the car reports is `config.paint`
+    let colour = match o.config.get("paint_color").filter(|v| v.is_string()).cloned() {
+        Some(v) => Configured::new(v, Some(FactSource::Owner.word())),
+        None => Configured::new(serde_json::Value::Null, None),
+    };
+    config.insert("paint_color", colour);
     let mut it = item(e, &x, now_ms());
     typed_over(&mut it, &o);
     if let Some(t) = shown_trim(&vehicle) {
         it.trim = Some(t);
     }
     fill_page(e, &x, &mut it, now_ms())?;
-    Ok(CarDetail { item: it, config, vehicle, version: o.car_changes + 1, created_ms: c.created_ms })
+    let picture = o.picture.as_ref().map(PictureMeta::info);
+    Ok(CarDetail { item: it, config, vehicle, version: o.car_changes + 1, created_ms: c.created_ms, picture })
 }
 
 /// A change made, or refused because it was sent with an old `version` (`409 stale_version` with the current one).
@@ -915,7 +963,21 @@ fn owner_extra(path: &str, kind: OwnerKind, v: &serde_json::Value, errs: &mut Er
             errs.bad(path, "Must be text or null.");
             None
         }
+        (OwnerKind::Hex, J::String(s)) if hex_colour(s.trim()) => Some(s.trim().to_ascii_lowercase().into()),
+        (OwnerKind::Hex, J::String(_)) => {
+            errs.rule(path, "A colour as #rrggbb, or null.");
+            None
+        }
+        (OwnerKind::Hex, _) => {
+            errs.bad(path, "Must be a colour as #rrggbb, or null.");
+            None
+        }
     }
+}
+
+/// `#rrggbb`.
+fn hex_colour(s: &str) -> bool {
+    s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// `PATCH /cars/{car}`: `{ version, name?, time_zone?, config? }` (each config key a value, or null to forget the
@@ -1059,6 +1121,102 @@ pub fn patch_car(e: &Engine, car: CarId, body: &Body) -> QResult<Patched<CarDeta
     if sold.is_some() {
         e.emit(crate::Event::Fleet { car, change: "sold", name: None });
     }
+    Ok(Patched::Done(self::car(e, car)?))
+}
+
+fn picture_key(car: CarId) -> String {
+    format!("car/{car}/picture")
+}
+
+fn crop_invalid(why: &'static str) -> QueryError {
+    QueryError::invalid("crop", why)
+}
+
+/// A car's picture as kept: what the first bytes say it is (never what a client called it), its etag (of the bytes
+/// now) and the bytes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredPicture {
+    pub kind: PictureKind,
+    pub etag: String,
+    pub bytes: Vec<u8>,
+}
+
+/// `GET /cars/{car}/picture`: the car's picture, `None` when it has none (or the bytes are gone or are not a picture).
+pub fn picture(e: &Engine, car: CarId) -> QResult<Option<StoredPicture>> {
+    e.db().entry(car)?.ok_or(QueryError::NoSuchCar)?;
+    if owner(e, car)?.picture.is_none() {
+        return Ok(None);
+    }
+    let Some(bytes) = e.db().kv().get(NS, &picture_key(car))? else { return Ok(None) };
+    let Some(kind) = PictureKind::of(&bytes) else { return Ok(None) };
+    Ok(Some(StoredPicture { kind, etag: car_picture::etag(&bytes), bytes }))
+}
+
+/// `PUT /cars/{car}/picture`: keeps a checked and cleaned picture ([`car_picture::clean`]) with the crop box the
+/// drawing shows (the whole picture when none is given). One change at a time, with the car's `version`: the
+/// bytes are written first, then the record that names them.
+pub fn put_picture(
+    e: &Engine,
+    car: CarId,
+    version: u64,
+    pic: &Clean,
+    crop: Option<Crop>,
+) -> QResult<Patched<CarDetail>> {
+    let crop = crop.unwrap_or_else(|| Crop::fit(pic.width, pic.height));
+    crop.check(pic.width, pic.height).map_err(crop_invalid)?;
+    let _one = crate::lock(&e.inner.claim);
+    e.db().entry(car)?.ok_or(QueryError::NoSuchCar)?;
+    let mut o = owner(e, car)?;
+    if version != o.car_changes + 1 {
+        return Ok(Patched::Stale { version: o.car_changes + 1 });
+    }
+    e.db().kv().put(NS, &picture_key(car), &pic.bytes)?;
+    o.picture = Some(PictureMeta {
+        kind: pic.kind,
+        etag: car_picture::etag(&pic.bytes),
+        width: pic.width,
+        height: pic.height,
+        crop,
+        updated_ms: now_ms(),
+    });
+    o.car_changes += 1;
+    put_owner(e, car, &o)?;
+    Ok(Patched::Done(self::car(e, car)?))
+}
+
+/// `PATCH /cars/{car}/picture`: moves the crop box of the picture the car has (`404 no_picture` when it has none).
+/// The picture's bytes and etag stay, so a browser does not load it again.
+pub fn patch_picture_crop(e: &Engine, car: CarId, version: u64, crop: Crop) -> QResult<Patched<CarDetail>> {
+    let _one = crate::lock(&e.inner.claim);
+    e.db().entry(car)?.ok_or(QueryError::NoSuchCar)?;
+    let mut o = owner(e, car)?;
+    if version != o.car_changes + 1 {
+        return Ok(Patched::Stale { version: o.car_changes + 1 });
+    }
+    let Some(meta) = o.picture.as_mut() else { return Err(QueryError::NotFound("no_picture")) };
+    crop.check(meta.width, meta.height).map_err(crop_invalid)?;
+    meta.crop = crop;
+    meta.updated_ms = now_ms();
+    o.car_changes += 1;
+    put_owner(e, car, &o)?;
+    Ok(Patched::Done(self::car(e, car)?))
+}
+
+/// `DELETE /cars/{car}/picture`: takes the picture away (`404 no_picture` when there is none): the record first, then
+/// the bytes.
+pub fn delete_picture(e: &Engine, car: CarId, version: u64) -> QResult<Patched<CarDetail>> {
+    let _one = crate::lock(&e.inner.claim);
+    e.db().entry(car)?.ok_or(QueryError::NoSuchCar)?;
+    let mut o = owner(e, car)?;
+    if version != o.car_changes + 1 {
+        return Ok(Patched::Stale { version: o.car_changes + 1 });
+    }
+    if o.picture.take().is_none() {
+        return Err(QueryError::NotFound("no_picture"));
+    }
+    o.car_changes += 1;
+    put_owner(e, car, &o)?;
+    e.db().kv().delete(NS, &picture_key(car))?;
     Ok(Patched::Done(self::car(e, car)?))
 }
 
