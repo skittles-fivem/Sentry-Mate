@@ -21,30 +21,35 @@ name: Image
 #     ui/archived/README.md).
 # This replaces ci.yml: it ran the same tests on every push to main, so with
 # this file they would have run twice.
-# The owner's limit: a push to main takes at most 5 minutes, tests and image
+# The owner's limit: a push to main takes at most 3 minutes, tests and image
 # (docs/development.md has what the runs so far measured; check the job times
 # on a run's page).
-#   - tests runs the fast set (cargo test --workspace --locked, split in
-#     four parts on five machines at once (web on two), each running its test binaries
-#     several at a time): every unit test and the quick
-#     integration tests, which still take each main
-#     feature end to end once (upload, check, decode, a drive and a charge on
-#     the web API; sign-in and accounts; places; imports; the Tesla client;
-#     moving; the certificate; the packs). The slow tests, which decode
-#     several days of made-up logs each, are #[ignore]d and run in
-#     full-tests.yml (weekly and by hand). docs/development.md has both sets.
+#   - tests runs the fast set (cargo test --workspace --locked) in five groups
+#     of crates on thirteen machines at once (web on four, engine on four,
+#     every other crate on three), each running its test binaries, and its
+#     slowest tests one by one, several at a time: every unit test and the
+#     quick integration tests, which still take each main feature end to end
+#     once (upload, check, decode, a drive and a charge on the web API;
+#     sign-in and accounts; places; imports; the Tesla client; moving; the
+#     certificate; the packs). The slow tests (over about a minute at
+#     opt-level 0, most of them decoding days of made-up logs) are
+#     #[ignore]d and run in full-tests.yml (weekly and by hand).
+#     docs/development.md has both sets.
 #   - clippy and cargo fmt run beside them, on a machine of their own.
 #   - the binary is built on each arch's runner by .github/build-binary.sh,
-#     in the Dockerfile's own Rust image, with its build folder kept per
-#     arch (an artifact of main's last run): a push builds again only the
-#     crates it changed (a change to ui/packs: web and sentry-mate), and
-#     those incremental: 20 to 40 s for a change to web or engine (only the
+#     in the Dockerfile's pinned ci-rust image (a rustc built for glibc,
+#     building the same static musl binary: the alpine image's rustc, built
+#     for musl, took 2.5 times as long), with its build folder kept per arch
+#     (an artifact of main's last run): a push builds again only the crates
+#     it changed, and those incremental: about 70 s of cargo for a change to
+#     model, engine and web (run 170; it was 5 to 8 minutes in the alpine
+#     image for main's pushes of 20 to 70 files), about 6 minutes for the
+#     whole job when there is no kept folder, dependencies too (only the
 #     newest incremental session of each crate is kept: two made the folder
-#     pass 3 GB, and the build start over, every other run). In
-#     the Docker build it took 6 to 7.5 minutes a run (every workspace crate
-#     each time; with full LTO and one codegen unit 9, so the release
-#     profile in Cargo.toml has neither). The image is then made from the
-#     Dockerfile with that binary in place of its build stages.
+#     pass 3 GB, and the build start over). The release profile in
+#     Cargo.toml has no LTO and the default codegen units (full LTO and one
+#     unit took 9 minutes). The image is then made from the Dockerfile with
+#     that binary in place of its build stages.
 # The tests, clippy and the two images (each on its own kind of
 # machine, no emulation) run at the same time. The images are pushed only by
 # digest, which nobody pulls; the tags that people pull are put on them last,
@@ -133,12 +138,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      # Seconds each took on CI, 4 at a time (runs 46486765702 and 46555461087), to deal them out with; any other
-      # 3 s. PACKAGE/TARGET for a whole binary, PACKAGE/TARGET::TEST for one test on its own (and its binary without
+      # Seconds each took on CI, 4 at a time (runs 46486765702, 46555461087, 46556690228, 46558267725), to deal
+      # them out with; any other 3 s. PACKAGE/TARGET for a whole binary, PACKAGE/TARGET::TEST for one test on its own (and its binary without
       # it): one binary's slow tests then run on several cores and machines.
       SLOW: >-
-        web/system=45 web/unsigned_logs=53 web/gps_fit=51 web/imports_kept=48 web/charges=48 web/drives_checks=47
-        web/can_log_downloads=44 web/now_timeline=40 web/missing_logs=40 web/audit_log=39 web/imports_teslafi=30
+        web/system=65 web/unsigned_logs=45 web/gps_fit=51 web/imports_kept=48 web/charges=48 web/drives_checks=47
+        web/can_log_downloads=44 web/now_timeline=40 web/missing_logs=35 web/audit_log=60 web/imports_teslafi=30
         web/log_queries=22 web/imports=14 web/auth_attacks=13 web/long_series=13 web/data_sources=10
         web/system::a_rebuild_is_audited_when_it_ends_whatever_became_of_its_request=30
         web/system::a_rebuild_that_fails_says_why_in_its_answer_the_audit_log_and_a_notice=30
@@ -226,7 +231,8 @@ jobs:
       - run: cargo clippy -p sentry-mate --all-targets --features dev-seed --locked -- -D warnings
 
   # The binary is built on the runner (.github/build-binary.sh: in the
-  # Dockerfile's own Rust image, with the Dockerfile's command), with the
+  # Dockerfile's ci-rust image, the same Rust as its build stages, with the
+  # Dockerfile's command for the same musl target), with the
   # build folder kept from main's last run, so a push builds again only the
   # crates it changed (often only web and sentry-mate, which embed ui/packs),
   # and those incremental. Then the image is made from the Dockerfile with
