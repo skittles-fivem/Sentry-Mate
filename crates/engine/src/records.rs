@@ -749,7 +749,8 @@ impl Hold {
                 write(&self.db, key, v.as_ref())?;
             }
         }
-        // (what was changed again meanwhile stays to be written; nothing else writes while this one holds)
+        // (what was changed again meanwhile stays to be written; nothing else writes while this one holds but the
+        // live path's times of the car's Now, written through and held too: written again here when changed)
         let mut h = held();
         if let Some(vals) = h.iter_mut().find(|x| x.kv == self.kv).map(|x| &mut x.vals) {
             for (key, _, v, _) in todo {
@@ -1018,6 +1019,19 @@ pub(crate) fn put_now_from_through(db: &Db, car: CarId, m: &BTreeMap<String, mod
     let _through = through();
     held_put(db, &key, (!m.is_empty()).then(|| std::sync::Arc::new(NowFrom(m.clone()))));
     write_now_from(db, &key, m)
+}
+
+/// [`put_now_at_through`] and [`put_now_from_through`] together, for a Now written straight to the store while the
+/// car's records may be held (the live path's): held, so the day's logs read them, and written at once too, so a run
+/// killed before the day's records are written does not leave the stored Now's newest values without their times.
+pub(crate) fn put_now_times_through(
+    db: &Db,
+    car: CarId,
+    at: &BTreeMap<String, u64>,
+    from: &BTreeMap<String, model::Input>,
+) -> Result<()> {
+    put_now_at_through(db, car, at)?;
+    put_now_from_through(db, car, from)
 }
 
 /// When each of a car's newest values was recorded, as held ([`Hold`]).

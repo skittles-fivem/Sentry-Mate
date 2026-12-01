@@ -157,7 +157,7 @@ impl Engine {
         let db = self.db();
         let l = self.now_lock(car);
         let _now = crate::lock(&l);
-        let Some(mut n) = db.entry(car)?.and_then(|e| e.summary.now) else { return Ok(()) };
+        let Some(mut n) = self.now_kept(car)? else { return Ok(()) };
         let mut from = records::now_from(db, car)?;
         if n.sample.lat.is_none() || from.contains_key("lat") {
             return Ok(());
@@ -167,8 +167,8 @@ impl Engine {
         put_api_position(&mut n.sample, &mut at, &mut from, api.as_ref());
         let places = self.places();
         n.place = n.sample.lat.zip(n.sample.lon).and_then(|(a, o)| places.place_at(a, o)).map(|p| p.id);
-        records::put_now_at(db, car, &at)?;
-        records::put_now_from(db, car, &from)?;
+        records::put_now_times_through(db, car, &at, &from)?;
+        self.now_held_follows(&n);
         db.set_now(n)?;
         Ok(())
     }

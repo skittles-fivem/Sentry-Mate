@@ -101,3 +101,53 @@ fn a_now_with_no_times_at_all_is_one_reading_as_old_as_the_now() {
     assert_eq!(v.outside_c.unwrap().at_ms, t);
     assert_eq!(v.battery_inlet_c.unwrap().at_ms, t);
 }
+
+/// A frame of the car at `t_ms` saying whether it charges, with the charge's power and time to full when it does.
+fn charge_frame(t_ms: u64, charging: bool) -> Sample {
+    let mut s = Sample { t_ms, charging: Some(charging), ..Sample::default() };
+    if charging {
+        s.charge_power_kw = Some(7.0);
+        s.extra.time_to_full_min = Some(90.0);
+    }
+    s
+}
+
+#[test]
+fn a_charge_the_live_path_sees_during_a_days_hold_keeps_its_times_through_the_days_older_logs() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 60_000;
+    k.e.note_now_live(k.car, &[charge_frame(t, false)], Input::Smo).unwrap();
+    // a GPS layout's rebuild holds the car's day (as `jobs::DayHolds`)
+    k.e.hold_car(Some(k.car));
+    let hold = crate::records::Hold::of(k.e.db(), Some(k.car));
+    k.e.now_hold(true);
+    // a log of the day, not charging, held
+    k.e.note_now_from(k.car, &[charge_frame(t + 1_000, false)], Input::Smo).unwrap();
+    // the car starts charging (an API's stream, so the next log is merged, not passed over as older than SMO's
+    // Now): the live path writes it straight to the store
+    k.e.note_now_live(k.car, &[charge_frame(t + 5_000, true)], Input::TeslaApi).unwrap();
+    // the day's next log, older than the live frame and still not charging, loses to it
+    k.e.note_now_from(k.car, &[charge_frame(t + 2_000, false)], Input::Smo).unwrap();
+    let check = |when: &str| {
+        let n = k.e.db().entry(k.car).unwrap().and_then(|x| x.summary.now).unwrap();
+        assert_eq!(n.sample.charge_power_kw, Some(7.0), "{when}: the live charge is the stored Now's");
+        let at = crate::records::now_at(k.e.db(), k.car).unwrap();
+        assert_eq!(at.get("charge_power_kw"), Some(&(t + 5_000)), "{when}: the power keeps its time");
+        assert_eq!(at.get("extra.time_to_full_min"), Some(&(t + 5_000)), "{when}: the time to full keeps its time");
+        let v = now_view(&k.e, k.car).unwrap();
+        assert_eq!(v.charge.power_kw.unwrap().at_ms, t + 5_000, "{when}: shown at the live frame's time");
+    };
+    check("held");
+    // the live path's times are on disk already: a run killed now leaves them with the stored Now
+    let raw = |key: &str| -> Option<std::collections::BTreeMap<String, u64>> {
+        let b = k.e.db().kv().get(crate::records::NS, &format!("car/{}/{key}", k.car)).unwrap()?;
+        Some(serde_json::from_slice(&b).unwrap())
+    };
+    assert_eq!(raw("now_at").unwrap().get("charge_power_kw"), Some(&(t + 5_000)), "written through");
+    k.e.now_write_held().unwrap();
+    hold.write().unwrap();
+    drop(hold);
+    k.e.now_hold(false);
+    k.e.hold_car(None);
+    check("written");
+}

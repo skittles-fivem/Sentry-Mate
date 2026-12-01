@@ -1085,8 +1085,9 @@ impl Engine {
         self.note_now_locked(car, samples, input, false)
     }
 
-    /// [`Self::note_now_from`] for the live fast path ([`crate::live`]): straight into the stored Now, never into
-    /// the Now a rebuild holds (that one is written later, and only where it is newer).
+    /// [`Self::note_now_from`] for the live fast path ([`crate::live`]): straight into the stored Now, with when and
+    /// from where each value came written at once, even while a rebuild's day holds them. While a day holds the
+    /// car's Now, the live values go on from that one and into it too ([`Engine::now_kept`]).
     pub(crate) fn note_now_live(&self, car: CarId, samples: &[Sample], input: Input) -> Result<()> {
         let l = self.now_lock(car);
         let _now = lock(&l);
@@ -1096,11 +1097,7 @@ impl Engine {
     fn note_now_locked(&self, car: CarId, samples: &[Sample], input: Input, live: bool) -> Result<()> {
         let Some(last) = samples.last() else { return Ok(()) };
         let db = &self.inner.db;
-        let held = if live { None } else { lock(&self.inner.now_held).as_ref().map(|h| h.get(&car).cloned()) };
-        let kept = match held {
-            Some(Some(n)) => Some(n),
-            _ => db.entry(car)?.and_then(|e| e.summary.now),
-        };
+        let kept = self.now_kept(car)?;
         let mut from = records::now_from(db, car)?;
         if input == Input::Smo && from.is_empty() && kept.as_ref().is_some_and(|n| n.at_ms > last.t_ms) {
             // SMO alone, and an older log than what is kept
@@ -1176,22 +1173,25 @@ impl Engine {
             sample: merged,
             place,
         };
+        let newer = kept.as_ref().is_none_or(|k| k.at_ms <= now.at_ms);
         if live {
-            // (the fast path holds no lock of the car's: never into a hold of its records, which a rebuild that stops
-            // drops unwritten)
-            records::put_now_at_through(db, car, &at)?;
-            records::put_now_from_through(db, car, &from)?;
+            // (the fast path holds no lock of the car's: never only into a hold of its records, which a rebuild that
+            // stops drops unwritten)
+            records::put_now_times_through(db, car, &at, &from)?;
+            if newer {
+                self.now_held_follows(&now);
+            }
         } else {
             records::put_now_at(db, car, &at)?;
             records::put_now_from(db, car, &from)?;
-        }
-        // a full rebuild's day of logs: held, written with the day's records (as `set_now`, the newer one kept)
-        let mine = !live && self.holds_for(car);
-        if let Some(h) = lock(&self.inner.now_held).as_mut().filter(|_| mine) {
-            if kept.as_ref().is_none_or(|k| k.at_ms <= now.at_ms) {
-                h.insert(car, now);
+            // a full rebuild's day of logs: held, written with the day's records (as `set_now`, the newer one kept)
+            let mine = self.holds_for(car);
+            if let Some(h) = lock(&self.inner.now_held).as_mut().filter(|_| mine) {
+                if newer {
+                    h.insert(car, now);
+                }
+                return Ok(());
             }
-            return Ok(());
         }
         let at_ms = now.at_ms;
         db.set_now(now)?;
@@ -1211,6 +1211,28 @@ impl Engine {
     /// only this car's (`Some`), or every car's (`None`, a full rebuild's shadow, which has no other writer).
     pub(crate) fn hold_car(&self, car: Option<CarId>) {
         *lock(&self.inner.held_car) = car;
+    }
+
+    /// The car's Now the next values are merged into: the one a rebuild's day holds for it ([`Engine::now_hold`]),
+    /// else the stored one. One line of Nows, whoever writes them: when and from where each value came
+    /// ([`records::now_at`], held with the day's records) is noted for the values of the newest Now written, and a
+    /// Now merged from another one would pair its values with the times of others (a charge the live path saw
+    /// start, its times then dropped by a day's older log merged into a held Now that still had the car not
+    /// charging, so the charge's figures showed as an hour old).
+    pub(crate) fn now_kept(&self, car: CarId) -> Result<Option<Now>> {
+        if let Some(n) = lock(&self.inner.now_held).as_ref().and_then(|h| h.get(&car).cloned()) {
+            return Ok(Some(n));
+        }
+        Ok(self.inner.db.entry(car)?.and_then(|e| e.summary.now))
+    }
+
+    /// A Now written straight to the store (the live path's) while a rebuild's day holds the car's Now: held too,
+    /// so the day's next logs go on from it ([`Engine::now_kept`]).
+    pub(crate) fn now_held_follows(&self, now: &Now) {
+        let mine = self.holds_for(now.car);
+        if let Some(h) = lock(&self.inner.now_held).as_mut().filter(|_| mine) {
+            h.insert(now.car, now.clone());
+        }
     }
 
     pub(crate) fn now_hold(&self, on: bool) {
