@@ -31,6 +31,8 @@ from .tesla import _only, reconfirm
 PLUGIN_DIR = Path(__file__).resolve().parents[3] / "streamdeck" / "com.sentrymate.stats.sdPlugin"
 PLUGIN_FILE = "Sentry Mate Stats.streamDeckPlugin"
 READ_PATH = "/api/v1/deck/now"
+# how much older than the newest sample a value shown only while driving may be, ms (stats.rs LIVE_MS)
+LIVE_MS = 5_000
 STALE_S = 300
 WRONG_FREE = 20
 WRONG_WINDOW_MS = 10 * 60_000
@@ -301,6 +303,15 @@ def stats_of(n, c, now):
     lv_w = lv_v * lv_a if lv_v is not None and lv_a is not None else None
     lv_b = val(n.get("lv_battery_a"))
     lv_state = None if lv_b is None else "Resting" if abs(lv_b) < 0.2 else "Charging" if lv_b > 0 else "Discharging"
+    # the set speed, the limit and the drive units' power: only while driving, and only as their own reading from
+    # about the newest sample (LIVE_MS; the Now keeps the last drive's), as the real server
+    driving = st == "driving" or bool(n.get("driving"))
+    newest = n.get("at_ms")
+
+    def live(x):
+        ok = driving and isinstance(x, dict) and newest is not None and newest - x.get("at_ms", 0) <= LIVE_MS
+        return val(x) if ok else None
+    rear_kw, front_kw = live(n.get("rear_motor_kw")), live(n.get("front_motor_kw"))
     out = {}
     for sid, label in stats_list():
         d = {
@@ -310,13 +321,13 @@ def stats_of(n, c, now):
             "speed": lambda: _number(label, dist(val(n.get("speed_kph"))), 0, "km/h" if km else "mph"),
             "gear": lambda: _word(label, val(n.get("gear"))),
             "power": lambda: _number(label, val(n.get("power_kw")), 0, "kW"),
-            "setSpeed": lambda: _number(label, dist(val(n.get("set_speed_kph"))), 0, su),
-            "speedLimit": lambda: _number(label, dist(val(n.get("speed_limit_kph"))), 0, su),
+            "setSpeed": lambda: _number(label, dist(live(n.get("set_speed_kph"))), 0, su),
+            "speedLimit": lambda: _number(label, dist(live(n.get("speed_limit_kph"))), 0, su),
             "batteryVoltage": lambda: _number(label, val(n.get("pack_v")), 0, "V"),
             # positive out of the pack, as Sentry Six Manager shows it (the Now's pack_a is positive into it)
             "batteryCurrent": lambda: _number(label, None if pack_a is None else -pack_a + 0.0, kw_dp(None if pack_a is None else -pack_a), "A"),
-            "rearMotorPower": lambda: _number(label, val(n.get("rear_motor_kw")), kw_dp(val(n.get("rear_motor_kw"))), "kW"),
-            "frontMotorPower": lambda: _number(label, val(n.get("front_motor_kw")), kw_dp(val(n.get("front_motor_kw"))), "kW"),
+            "rearMotorPower": lambda: _number(label, rear_kw, kw_dp(rear_kw), "kW"),
+            "frontMotorPower": lambda: _number(label, front_kw, kw_dp(front_kw), "kW"),
             "chargeStatus": lambda: _word(label, _capital(val(ch.get("status"))) if val(ch.get("status")) else None),
             "chargePower": lambda: _number(label, ckw, 0 if ckw is not None and abs(ckw) >= 100 else 1, "kW"),
             "energyAdded": lambda: _number(label, val(ch.get("added_kwh")), 1, "kWh"),

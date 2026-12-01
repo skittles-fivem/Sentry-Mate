@@ -371,8 +371,9 @@ def _now_object(app, car_id, t):
         "battery_inlet_c": None if seg.source != "can" or vals.get("battery_c") is None
         else W(round(vals["battery_c"] - (1.5 if driving else 0.5), 1), ts),
         # the values Sentry Six Manager's Stream Deck plugin shows too (CAN only): the powertrain's coolant inlet, the
-        # drive units' power and stator temperatures, the 12 V system, and while driving the set speed and the limit
-        **_can_extras(seg.source == "can", driving, vals, ts),
+        # drive units' power and stator temperatures, the 12 V system, the set speed and the limit (parked: the last
+        # drive's, kept with its own time as the server keeps them; the pages show them only while driving)
+        **_can_extras(seg.source == "can", driving, vals, ts, since),
         "setpoint_left_c": W(vals.get("setpoint_left_c"), ts), "setpoint_right_c": W(vals.get("setpoint_right_c"), ts),
         "lv_v": W(vals.get("lv_v"), ts),
         # the pack's voltage and current (the BMS on the CAN bus; current positive into the pack)
@@ -394,8 +395,10 @@ def _now_object(app, car_id, t):
     return obj
 
 
-def _can_extras(can, driving, vals, ts):
-    """The Now's CAN-only values of the drive units, the 12 V system and the speeds (made-up, plausible figures)."""
+def _can_extras(can, driving, vals, ts, since):
+    """The Now's CAN-only values of the drive units, the 12 V system and the speeds (made-up, plausible figures).
+    As on the server, no frame clears the set speed or the limit: parked, they are the last drive's, from when it
+    ended (`since`); the deck and the Overview show them only while driving and current."""
     keys = ("powertrain_inlet_c", "rear_motor_kw", "front_motor_kw", "rear_motor_c", "front_motor_c", "lv_dcdc_a",
             "lv_dcdc_v", "lv_battery_a", "set_speed_kph", "speed_limit_kph")
     if not can:
@@ -412,8 +415,8 @@ def _can_extras(can, driving, vals, ts):
         "lv_dcdc_a": W(24.5 if driving else 9.5, ts),
         "lv_dcdc_v": W(14.1, ts),
         "lv_battery_a": W(0.6 if driving else 0.1, ts),
-        "set_speed_kph": W(105.0, ts) if driving else None,
-        "speed_limit_kph": W(100.0, ts) if driving else None,
+        "set_speed_kph": W(105.0, ts if driving or since is None else since),
+        "speed_limit_kph": W(100.0, ts if driving or since is None else since),
     }
 
 
@@ -440,8 +443,10 @@ def now_scene(obj, scene):
              display_on=W(False, ts), accessory_power=W(False, ts), parking_brake=W(True, ts))
     # the battery's coolant inlet (0x321) is a vehicle-bus message too: current while that bus is awake
     obj["battery_inlet_c"] = W(18.5, ts)
-    # parked: the drive units still, no set speed or limit (the chassis bus sleeps)
-    obj.update(set_speed_kph=None, speed_limit_kph=None, rear_motor_kw=W(0.0, ts), front_motor_kw=W(0.0, ts),
+    # parked: the drive units still; the set speed and the limit the last drive's, from when it ended (the chassis bus
+    # sleeps and nothing clears them, as on the server): never shown while parked
+    last = obj["since_ms"]
+    obj.update(set_speed_kph=W(105.0, last), speed_limit_kph=W(100.0, last), rear_motor_kw=W(0.0, ts), front_motor_kw=W(0.0, ts),
                rear_motor_c=W(22.0, ts), front_motor_c=W(20.0, ts), powertrain_inlet_c=W(19.5, ts),
                lv_dcdc_a=W(9.5, ts), lv_dcdc_v=W(14.1, ts), lv_battery_a=W(0.1, ts))
     if scene == "asleep":

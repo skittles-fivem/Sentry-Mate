@@ -163,8 +163,10 @@ class StreamDeckStats(unittest.TestCase):
     def test_the_stats_sentry_six_manager_shows_too(self):
         from mockapi.resources.stream_deck import stats_of
         w = lambda v: {"value": v, "at_ms": 1}
-        n = self.now(pack_v=w(398.0), pack_a=w(-12.0), lv_dcdc_a=w(21.5), lv_dcdc_v=w(14.0), lv_battery_a=w(-3.0),
-                     rear_motor_kw=w(42.5), speed_limit_kph=w(104.60736), rear_motor_c=w(61.0))
+        cur = lambda v: {"value": v, "at_ms": 5_000_000 - 1_000}  # a second before the newest sample
+        n = self.now(state="driving", driving=True, pack_v=w(398.0), pack_a=w(-12.0), lv_dcdc_a=w(21.5),
+                     lv_dcdc_v=w(14.0), lv_battery_a=w(-3.0), rear_motor_kw=cur(42.5),
+                     speed_limit_kph=cur(104.60736), rear_motor_c=w(61.0))
         s = stats_of(n, self.C, 5_000_000)
         self.assertEqual([s[k]["text"] for k in ("batteryVoltage", "batteryCurrent", "lv12Current", "lv12Power",
                                                  "lv12State", "rearMotorPower", "speedLimit", "rearMotorTemp")],
@@ -174,6 +176,13 @@ class StreamDeckStats(unittest.TestCase):
         self.assertEqual(stats_of(self.now(lv_battery_a=w(0.1)), self.C, 5_000_000)["lv12State"]["text"], "Resting")
         for k in ("setSpeed", "frontMotorTemp", "powertrainInletTemp"):
             self.assertEqual(s[k]["text"], "—", k)
+        # the set speed, the limit and the motors' power only while driving and current (the Now keeps the last
+        # drive's): parked, or older than the newest sample by more than LIVE_MS, none
+        parked = stats_of(dict(n, state="parked", driving=False), self.C, 5_000_000)
+        old = stats_of(dict(n, rear_motor_kw=w(42.5), speed_limit_kph=w(104.60736)), self.C, 5_000_000)
+        for s2 in (parked, old):
+            self.assertEqual([s2[k]["text"] for k in ("speedLimit", "rearMotorPower", "rearMotorTemp")],
+                             ["—", "—", "61 °C"])
 
     def test_tyres_only_while_the_slots_are_the_wheels(self):
         from mockapi.resources.stream_deck import stats_of

@@ -109,7 +109,9 @@ test('parked with Sentry on, only the vehicle bus awake: the vehicle-bus values 
     assert.equal(r.flags.Liftgate, 'Closed');
     assert.equal(r.flags.Cable, 'Plugged in');
     assert.equal(r.temps['Battery inlet'], '18.5 °C');
-    // parked: no set speed or limit, the drive units without their power, the 12 V battery resting
+    // parked: no set speed or limit (the Now still has the last drive's, as the server keeps them), the drive units
+    // without their power, the 12 V battery resting
+    assert.ok(!/set|limit/.test(r.vehicle.Speed || ''), JSON.stringify(r.vehicle));
     assert.equal(r.vehicle['Drive units'], 'Rear 22 °C, front 20 °C · coolant 20 °C');
     assert.match(r.vehicle['12 V battery'], / V · resting$/);
     assert.deepEqual(r.dashes, []);

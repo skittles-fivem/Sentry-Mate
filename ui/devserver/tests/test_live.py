@@ -406,3 +406,16 @@ class OffCan(ServerCase):
             o = self.c.get(f"/api/v1/cars/{car}/now")["off_can"]
             self.check(o)
             self.assertTrue(all(v is None for v in self.values(o).values()), car)
+
+
+class CanExtras(unittest.TestCase):
+    """The mock's CAN-only drive values follow the server: no frame clears the set speed or the limit, so a parked
+    car's Now has the last drive's, from when it ended (the pages show them only while driving and current)."""
+
+    def test_parked_keeps_the_last_drives_set_speed_and_limit(self):
+        x = live._can_extras(True, False, {}, 9_000_000, 5_000_000)
+        self.assertEqual((x["set_speed_kph"], x["speed_limit_kph"]),
+                         ({"value": 105.0, "at_ms": 5_000_000}, {"value": 100.0, "at_ms": 5_000_000}))
+        d = live._can_extras(True, True, {"power_kw": 40.0}, 9_000_000, 5_000_000)
+        self.assertEqual(d["set_speed_kph"], {"value": 105.0, "at_ms": 9_000_000})
+        self.assertIsNone(live._can_extras(False, True, {}, 9_000_000, 5_000_000)["set_speed_kph"], "CAN only")

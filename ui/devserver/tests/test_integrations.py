@@ -52,6 +52,10 @@ class Mqtt(ServerCase):
         self.assertEqual(before["sentrymate/status"], "online")
         self.assertEqual(before["sentrymate/cars/c1/state"], "driving")
         self.assertEqual(before["sentrymate/cars/c1/latitude"], "")  # location is off
+        # the CAN-only temperatures the real server publishes (crates/mqtt/src/render.rs), each a sensor in HA
+        temps = ("battery_inlet_temp", "powertrain_inlet_temp", "rear_motor_temp", "front_motor_temp")
+        for k in temps:
+            self.assertRegex(before[f"sentrymate/cars/c1/{k}"], r"^-?\d+\.\d$", k)
         d = self.put(namespace="garage/tesla", publish_location=True)
         self.assertEqual(d["version"], 2)
         self.assertTrue(d["password_set"])  # left out: kept
@@ -62,6 +66,8 @@ class Mqtt(ServerCase):
         p = self.c.get("/api/v1/settings/mqtt/preview?car=c1")
         ids = {x["id"] for x in p["ha_entities"]}
         self.assertIn("garage_tesla_c1_location", ids)
+        for k in temps:
+            self.assertIn(f"garage_tesla_c1_{k}", ids)
         self.assertTrue(all(x["config_topic"].startswith("homeassistant/") for x in p["ha_entities"]))
         # values come in the server's units
         km = float(after["garage/tesla/cars/c1/range"])
