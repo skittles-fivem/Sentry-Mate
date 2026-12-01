@@ -242,7 +242,8 @@ fn build(
     // nothing is drawn after now: the period (and its buckets) ends there
     let to = to.unwrap_or(now + 1).min(now + 1);
     let from = from.unwrap_or(to.saturating_sub(30 * DAY_MS)).min(to);
-    let tz_name = e.default_time_zone();
+    // the days are the viewer's own when they chose a zone, else the server's
+    let tz_name = crate::prefs::account_zone(app, v.id()).unwrap_or_else(|| e.default_time_zone());
     let tz = engine::tz::zone(&tz_name);
     let Some(periods) = periods(from, to, group, tz) else {
         let ask = if group == "day" {
@@ -291,7 +292,7 @@ fn build(
             None => unknown.add(kwh, pack, c.as_ref()),
         }
         let key = mine.map_or_else(|| "unknown".to_string(), ids::car);
-        // the period it falls in (its start, in the server's time zone; local midnights, DST or not); a key only
+        // the period it falls in (its start, in the viewer.s own time zone, else the server.s; local midnights, DST or not); a key only
         // for energy drawn
         let (bkey, bstart) = period_of(s.start_ms.max(from), group, tz);
         let b = buckets.entry(bkey).or_insert_with(|| (bstart, Map::new(), 0.0, 0.0));

@@ -67,8 +67,9 @@ pub fn routes() -> Router<AppState> {
     Router::new().route("/api/v1/integrations/overview", get(overview))
 }
 
-async fn overview(State(app): State<AppState>, Admin(_): Admin) -> ApiResult<Json<Value>> {
-    app.blocking(|app| Ok(Json(build(app)))).await
+async fn overview(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<Json<Value>> {
+    let day = Today::of(&app, &v);
+    app.blocking(move |app| Ok(Json(build_for(app, &day)))).await
 }
 
 /// The server's upkeep (every minute, off the async threads): the counters read, the problems looked at, and the
@@ -790,19 +791,68 @@ fn problem_message(reason: Option<&str>, e: Option<&Error>) -> String {
     }
 }
 
-/// The whole answer.
+/// "Today" as one viewer counts it: since midnight in their own time zone (`/me/preferences` `time_zone`, read from
+/// their account, never from the request), summed from the hourly counters (to the hour); with none (Automatic),
+/// the counts as the services keep them, since midnight UTC.
+pub struct Today {
+    zone: Option<String>,
+    midnight_ms: u64,
+    now_ms: u64,
+}
+
+impl Today {
+    pub fn of(app: &AppState, v: &crate::Viewer) -> Today {
+        Today::in_zone(app, crate::prefs::account_zone(app, v.id()))
+    }
+
+    /// Since midnight in `zone`, else UTC.
+    pub fn in_zone(app: &AppState, zone: Option<String>) -> Today {
+        let now_ms = app.now();
+        let tz = engine::tz::zone(zone.as_deref().unwrap_or("UTC"));
+        let midnight_ms = engine::tz::start_of(engine::tz::date(now_ms, tz), tz);
+        Today { zone, midnight_ms, now_ms }
+    }
+
+    /// The zone the day is counted in (`UTC` without one of the viewer's own).
+    pub fn zone(&self) -> &str {
+        self.zone.as_deref().unwrap_or("UTC")
+    }
+
+    /// When the day began.
+    pub fn since_ms(&self) -> u64 {
+        self.midnight_ms
+    }
+
+    /// Connection `id`'s tries today: `utc` (the service's own count since midnight UTC) for a viewer without a zone
+    /// of their own, else the hourly counters' since their midnight.
+    pub fn count(&self, app: &AppState, id: &str, utc: u64) -> u64 {
+        match self.zone {
+            None => utc,
+            Some(_) => app.overview.sum(id, self.midnight_ms, self.now_ms).0,
+        }
+    }
+}
+
+/// The whole answer: `today` since midnight UTC (the one the live stream sends every admin).
 pub fn build(app: &AppState) -> Value {
+    build_for(app, &Today::in_zone(app, None))
+}
+
+/// The whole answer, each connection's `today` counted as `day` says ([`Today`]).
+pub fn build_for(app: &AppState, day: &Today) -> Value {
     let now = app.now();
     let rows = collect(app, now);
     let t = &app.overview;
     let hour = now / HOUR_MS;
-    let midnight = now - now % DAY_MS;
+    let midnight = day.since_ms();
     let mut totals: BTreeMap<&str, u64> = Status::ALL.iter().map(|s| (s.word(), 0)).collect();
     let connections: Vec<Value> = rows
         .iter()
         .map(|r| {
             *totals.entry(r.status.word()).or_default() += 1;
-            let (today, _, _) = t.sum(&r.id, midnight, now);
+            // a cap is per UTC day: a capped connection's day is UTC's for everyone
+            let (since, zone) = if r.cap.is_some() { (now - now % DAY_MS, "UTC") } else { (midnight, day.zone()) };
+            let (today, _, _) = t.sum(&r.id, since, now);
             let hourly: Vec<Value> = (0..24)
                 .map(|i| {
                     let h = hour + i - 23;
@@ -823,7 +873,7 @@ pub fn build(app: &AppState) -> Value {
                 "pace": r.pace,
                 "pace_s": r.pace_s,
                 "unit": r.unit,
-                "today": { "count": today, "cap": r.cap },
+                "today": { "count": today, "cap": r.cap, "since_ms": since, "time_zone": zone },
                 "day": period(r, t, now.saturating_sub(DAY_MS), now),
                 "week": period(r, t, now.saturating_sub(WEEK_MS), now),
                 "uptime": {

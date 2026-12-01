@@ -125,13 +125,15 @@ def _money(d):
 def stat_rows(req, h, kind, a, b):
     # the car's settings (its default price per kWh) and the places' prices change the estimates
     sv = (req.store.car_settings.get(h.car.id) or {}).get("version")
-    key = (kind, a, b, req.store.rev, req.store.places_rev, sv, derive.started(h, req.now), req.now // 10_000)
+    # the zone the days are in (the viewer's own, else the car's) is part of the key: never another zone's rows
+    key = (kind, a, b, req.store.rev, req.store.places_rev, sv, derive.started(h, req.now), req.now // 10_000,
+           req.day_tz(h.car.id))
     return derive.memo(req.app, f"stats:{h.car.id}", key, lambda: _stat_rows(req, h, kind, a, b))
 
 
 def _stat_rows(req, h, kind, a, b):
     car = h.car
-    tz = req.tz(car.id)
+    tz = req.day_tz(car.id)
     lo = max(a, h.first_ms)
     end = min(b, req.now)
     ps = periods(lo, end, tz, kind)
@@ -245,7 +247,7 @@ def statistics(req):
     items, nxt = page(req, rows, key=lambda x: (-x["period_start_ms"], int(x["car"][1:])))
     out = {"period": kind, "items": items, "next": nxt}
     if "car" in req.params:
-        out.update({"car": req.car, "time_zone": req.tz()})
+        out.update({"car": req.car, "time_zone": req.day_tz()})
     else:
         out["cars"] = car_ids
     return out
@@ -258,7 +260,7 @@ def mileage(req):
     group = req.enum("group", ("day", "week", "month", "year"), "month")
     a, b = req.period()
     h = req.history()
-    out = {"car": req.car, "time_zone": req.tz(), "group": group}
+    out = {"car": req.car, "time_zone": req.day_tz(), "group": group}
     if h is None:
         out.update({"items": [], "next": None, "projection": {"km_per_year": None, "basis_days": 0}})
         return out
@@ -423,7 +425,7 @@ def compare(req):
             lo = max(a, h.first_ms)
             span = end - lo
             step = 7 * DAY if span > 120 * DAY else DAY
-            tz = meta["time_zone"]
+            tz = req.day_tz(cid)
             ps = periods(lo, end, tz, "week" if step == 7 * DAY else "day")
             bk = Buckets(ps)
             if metric == "wh_per_km":
@@ -455,7 +457,7 @@ def compare(req):
                             vals.append(r(bms_full(h.car, t) - h.car.buffer_kwh, 2))
                         else:
                             vals.append(r(h.car.full_range_km(t), 1))
-        series.append({"car": cid, "name": meta["name"], "time_zone": meta["time_zone"], "t_ms": t_ms, "values": vals})
+        series.append({"car": cid, "name": meta["name"], "time_zone": req.day_tz(cid), "t_ms": t_ms, "values": vals})
     return {"metric": metric, "unit": METRICS[metric], "cars": car_ids, "series": series}
 
 

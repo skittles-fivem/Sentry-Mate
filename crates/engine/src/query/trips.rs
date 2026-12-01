@@ -9,7 +9,7 @@
 
 use super::drives::{DriveView, each};
 use super::system::Shown;
-use super::{CarRef, List, Money, Paging, Period, QResult, QueryError, Scoped, car_of, money, paginate, r, scoped};
+use super::{CarRef, List, Money, Paging, Period, QResult, QueryError, Scoped, car_of, money, paginate, r};
 use crate::Engine;
 use crate::records;
 use model::{CarId, Charge, Drive};
@@ -124,7 +124,7 @@ pub fn trip(e: &Engine, car: CarId, period: &Period, now_ms: u64) -> QResult<Sco
     let c = car_of(e, car)?;
     let (a, b) = period.window(7 * DAY_MS, now_ms)?;
     let end = b.min(now_ms).max(a);
-    let tz = crate::tz::zone(&c.time_zone);
+    let tz = e.day_zone(&c);
     let shown = Shown::new(e, car, None)?;
     let dx = super::drives::ctx(e, &c)?;
     // the drives as the drives list shows them: with what the chosen import fills ([`super::gapfill`])
@@ -295,7 +295,8 @@ pub fn trip(e: &Engine, car: CarId, period: &Period, now_ms: u64) -> QResult<Sco
     } else {
         Vec::new()
     };
-    Ok(scoped(
+    Ok(super::scoped_days(
+        e,
         &c,
         Trip {
             from_ms: a,

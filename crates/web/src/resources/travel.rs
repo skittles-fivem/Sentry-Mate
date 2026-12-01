@@ -94,14 +94,23 @@ async fn visits(State(app): State<AppState>, v: Viewer, named: CarsParam, p: Par
     let mut query = filters(&p)?;
     query.sort = p.one_of("sort", &["arrived_desc", "arrived_asc", "dwell_desc"])?.map(str::to_string);
     let access = v.cars().clone();
-    list_answer(&app, &p, "visits", move |e, pg| q::travel::visits(e, &cars_of(e, &access, &named)?, &query, pg)).await
+    let z = crate::prefs::account_zone(&app, v.id());
+    list_answer(&app, &p, "visits", move |e, pg| {
+        let e = &e.for_viewer(z.as_deref());
+        q::travel::visits(e, &cars_of(e, &access, &named)?, &query, pg)
+    })
+    .await
 }
 
 async fn summary(State(app): State<AppState>, v: Viewer, named: CarsParam, p: Params) -> ApiResult<Response> {
     load_towns(&app).await;
     let (query, access) = (filters(&p)?, v.cars().clone());
-    answer(&app, &p, "visits-summary", move |e| q::travel::visits_summary(e, &cars_of(e, &access, &named)?, &query))
-        .await
+    let z = crate::prefs::account_zone(&app, v.id());
+    answer(&app, &p, "visits-summary", move |e| {
+        let e = &e.for_viewer(z.as_deref());
+        q::travel::visits_summary(e, &cars_of(e, &access, &named)?, &query)
+    })
+    .await
 }
 
 async fn grouped(
@@ -116,7 +125,9 @@ async fn grouped(
     let query = filters(&p)?;
     let sort = p.one_of("sort", &["visits", "dwell", "last", "name"])?;
     let access = v.cars().clone();
+    let z = crate::prefs::account_zone(&app, v.id());
     list_answer(&app, &p, name, move |e, pg| {
+        let e = &e.for_viewer(z.as_deref());
         q::travel::visit_groups(e, &cars_of(e, &access, &named)?, &query, level, sort, pg)
     })
     .await
@@ -141,7 +152,9 @@ async fn countries(State(app): State<AppState>, v: Viewer, named: CarsParam, p: 
 async fn days(State(app): State<AppState>, v: Viewer, named: CarsParam, p: Params) -> ApiResult<Response> {
     load_towns(&app).await;
     let (query, access) = (filters(&p)?, v.cars().clone());
+    let z = crate::prefs::account_zone(&app, v.id());
     list_answer(&app, &p, "visit-days", move |e, pg| {
+        let e = &e.for_viewer(z.as_deref());
         q::travel::visit_days(e, &cars_of(e, &access, &named)?, &query, pg)
     })
     .await

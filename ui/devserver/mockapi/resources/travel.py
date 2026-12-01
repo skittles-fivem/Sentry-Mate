@@ -93,7 +93,7 @@ def list_visits(req):
     f = _filters(req)
     sort = req.enum("sort", SORTS, "arrived_desc")
     car_ids, vs = matching(req, f)
-    rows = [visit_view(v) for v in vs]
+    rows = [dict(visit_view(v), time_zone=req.day_tz(v["car"])) for v in vs]
     if sort == "dwell_desc":
         for row, v in zip(rows, vs):
             row["_dwell"] = _dwell(v, f, req.now)
@@ -120,7 +120,7 @@ def summary(req):
         regions.add((a.get("country_code"), a.get("region")))
         countries.add(a.get("country_code"))
         unnamed += v["pid"] is None
-        for d in derive.visit_days(v, req.now):
+        for d in derive.visit_days(v, req.now, req.day_tz(v["car"])):
             days.add((v["car"], d))
     # driving and charging in the same period, for the same cars (as the lists give them)
     dist = 0.0
@@ -210,7 +210,7 @@ def grouped(req, level):
         g["_lat"] += v["lat"]
         g["_lon"] += v["lon"]
         g["_places"].add(v["pid"] or _pos_key(v))
-        for d in derive.visit_days(v, req.now):
+        for d in derive.visit_days(v, req.now, req.day_tz(v["car"])):
             g["_days"].add((v["car"], d))
         g["dwell_ms"] += _dwell(v, f, req.now)
         left = v["left_ms"] if v["left_ms"] is not None else req.now
@@ -261,8 +261,8 @@ def days(req):
     car_ids, vs = matching(req, f)
     per = {}
     for v in vs:
-        tz = v["time_zone"]
-        for d in derive.visit_days(v, req.now):
+        tz = req.day_tz(v["car"])
+        for d in derive.visit_days(v, req.now, tz):
             a, b = derive.day_bounds(d, tz)
             x = max(a, v["arrived_ms"])
             y = min(b, v["left_ms"] if v["left_ms"] is not None else req.now)

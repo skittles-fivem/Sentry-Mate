@@ -168,9 +168,9 @@ def city_key(a):
     return "/".join([a.get("country_code") or "-", a.get("region") or "-", a.get("locality") or "-"])
 
 
-def visit_days(v, now):
-    """The local dates a visit covers (in the car's time zone)."""
-    tz = v["time_zone"]
+def visit_days(v, now, tz=None):
+    """The local dates a visit covers (in `tz`, else the car's time zone)."""
+    tz = tz or v["time_zone"]
     a = v["arrived_ms"]
     b = v["left_ms"] if v["left_ms"] is not None else now
     d0 = local_date(a, tz)

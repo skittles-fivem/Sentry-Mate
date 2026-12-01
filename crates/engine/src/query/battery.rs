@@ -1461,7 +1461,7 @@ pub fn capacity(
     let pc = PerCharge { rated: rated_kwh(e, car, &s)?, per_km: stored_per_km(e, &c, buffer)? };
     let rated = pc.rated;
     let (new_kwh, _, _) = new_capacity(e, &c, &s, start, swap, &shown, pc)?;
-    let sig = format!("capacity|{car}|{}|{group}|{by_odo}", period.sig());
+    let sig = format!("capacity|{car}|{}|{group}|{by_odo}|{}", period.sig(), e.zone_sig());
     let after = super::read_after(paging, &sig)?;
     let key_of = |rd: &Reading| -> (f64, String) {
         let k = if by_odo { rd.odometer_km.unwrap_or(-1.0) } else { rd.t_ms as f64 };
@@ -1524,7 +1524,7 @@ pub fn capacity(
                 }
             }
             let trend_v = tr.value(new_kwh, s.warranty_threshold_pct);
-            let tz = crate::tz::zone(&c.time_zone);
+            let tz = e.day_zone(&c);
             if group == "day" {
                 // one per local day: the last reading of the day. Days are read in time order from the cursor's
                 // (a day before it: a log can run past midnight), so the page is filled as they are read; a page
@@ -1644,7 +1644,7 @@ pub fn capacity(
         _ => resume,
     };
     let x_word = if by_odo { "odometer" } else { "time" };
-    Ok(scoped(&c, Capacity { group, x: x_word, items, trend: trend_v, pack: pack_json(swap), next }))
+    Ok(super::scoped_days(e, &c, Capacity { group, x: x_word, items, trend: trend_v, pack: pack_json(swap), next }))
 }
 
 /// The newest buffer the pack named (looking back at most [`RECENT_DAYS`] record days).
@@ -1798,7 +1798,7 @@ pub fn battery_level(e: &Engine, car: CarId, q: &LevelQuery, now_ms: u64) -> QRe
     };
     let wdays: usize = if window == "7d" { 7 } else { 30 };
     let moving_on = q.moving.unwrap_or(true);
-    let tz = crate::tz::zone(&c.time_zone);
+    let tz = e.day_zone(&c);
     let lfp = chemistry(e, car)?.0 == Some("lfp");
     let band = json!({ "low_pct": 20, "high_pct": if lfp { 100 } else { 80 } });
     // the buckets: local days, or hours from the local midnight before `a`
@@ -1923,7 +1923,8 @@ pub fn battery_level(e: &Engine, car: CarId, q: &LevelQuery, now_ms: u64) -> QRe
         "min": r(vals.first().copied(), 2), "max": r(vals.last().copied(), 2),
         "p7_5": r(quantile(&vals, 0.075), 2), "p92_5": r(quantile(&vals, 0.925), 2),
     });
-    Ok(scoped(
+    Ok(super::scoped_days(
+        e,
         &c,
         Level {
             from_ms: a,
@@ -2001,14 +2002,14 @@ pub fn projected_range(e: &Engine, car: CarId, q: &RangeQuery, now_ms: u64) -> Q
         Some(a) => a,
         None => match first_sample_ms(e, car)? {
             Some(f) => f,
-            None => return Ok(scoped(&c, empty(fixed.unwrap_or(DAY)))),
+            None => return Ok(super::scoped_days(e, &c, empty(fixed.unwrap_or(DAY)))),
         },
     };
     let end = q.period.to_ms.unwrap_or(now_ms).min(now_ms.max(lo));
     if end <= lo {
-        return Ok(scoped(&c, empty(fixed.unwrap_or(DAY))));
+        return Ok(super::scoped_days(e, &c, empty(fixed.unwrap_or(DAY))));
     }
-    let tz = crate::tz::zone(&c.time_zone);
+    let tz = e.day_zone(&c);
     let local = matches!(q.bucket.as_deref(), Some("day") | Some("week"));
     // the buckets' edges (one more than the buckets): local days and weeks are 23 to 25 hours a day long
     let (edges, w): (Vec<u64>, u64) = if local {
@@ -2109,7 +2110,8 @@ pub fn projected_range(e: &Engine, car: CarId, q: &RangeQuery, now_ms: u64) -> Q
     }
     let (coverage_pct, state) = coverage_streamed(e, car, &edges, end)?;
     let gave = super::series::origins_between(e, car, starts.first().copied().unwrap_or(end), end)?;
-    Ok(scoped(
+    Ok(super::scoped_days(
+        e,
         &c,
         Columns {
             fields,
@@ -2475,7 +2477,8 @@ pub fn temperatures(e: &Engine, car: CarId, period: &Period, now_ms: u64) -> QRe
     };
     let end = period.to_ms.unwrap_or(now_ms).min(now_ms);
     let Some(lo) = lo.filter(|&l| l < end) else {
-        return Ok(scoped(
+        return Ok(super::scoped_days(
+            e,
             &c,
             Temperatures {
                 outside: none(0.0),
@@ -2486,7 +2489,7 @@ pub fn temperatures(e: &Engine, car: CarId, period: &Period, now_ms: u64) -> QRe
             },
         ));
     };
-    let tz = crate::tz::zone(&c.time_zone);
+    let tz = e.day_zone(&c);
     let edges = local_edges(lo, end, tz, 1)?;
     let days = edges.len() - 1;
     // awake time per day, asleep and unknown in all
@@ -2590,7 +2593,8 @@ pub fn temperatures(e: &Engine, car: CarId, period: &Period, now_ms: u64) -> QRe
         max_c: r(m.max, 1),
         coverage_pct: if m.n > 0 { known_pct } else { 0.0 },
     };
-    Ok(scoped(
+    Ok(super::scoped_days(
+        e,
         &c,
         Temperatures {
             outside: stat(&all[0]),

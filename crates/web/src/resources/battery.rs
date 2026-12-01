@@ -33,7 +33,11 @@ async fn capacity(State(app): State<AppState>, v: Viewer, CarParam(car): CarPara
     let per = period(&p)?;
     let group = p.one_of("group", &["day", "charge", "month"])?;
     let x = p.one_of("x", &["time", "odometer"])?;
-    pack_list_answer(&app, &v, &p, "battery-capacity", car, move |e, pg| b::capacity(e, car, &per, group, x, pg)).await
+    let z = crate::prefs::account_zone(&app, v.id());
+    pack_list_answer(&app, &v, &p, "battery-capacity", car, move |e, pg| {
+        b::capacity(&e.for_viewer(z.as_deref()), car, &per, group, x, pg)
+    })
+    .await
 }
 
 async fn level(State(app): State<AppState>, v: Viewer, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
@@ -44,7 +48,11 @@ async fn level(State(app): State<AppState>, v: Viewer, CarParam(car): CarParam, 
         window: p.one_of("window", &["7d", "30d"])?.map(str::to_string),
     };
     let now_ms = app.now();
-    pack_answer(&app, &v, &p, "battery-level", car, move |e| b::battery_level(e, car, &query, now_ms)).await
+    let z = crate::prefs::account_zone(&app, v.id());
+    pack_answer(&app, &v, &p, "battery-level", car, move |e| {
+        b::battery_level(&e.for_viewer(z.as_deref()), car, &query, now_ms)
+    })
+    .await
 }
 
 async fn projected_range(
@@ -59,7 +67,11 @@ async fn projected_range(
         max_points: p.uint("max_points", 2, 20_000)?,
     };
     let now_ms = app.now();
-    pack_answer(&app, &v, &p, "projected-range", car, move |e| b::projected_range(e, car, &query, now_ms)).await
+    let z = crate::prefs::account_zone(&app, v.id());
+    pack_answer(&app, &v, &p, "projected-range", car, move |e| {
+        b::projected_range(&e.for_viewer(z.as_deref()), car, &query, now_ms)
+    })
+    .await
 }
 
 /// `PUT /cars/{car}/battery/health-tests/{test}` (admin): `{ service_health_pct }`, the percentage the owner reads in

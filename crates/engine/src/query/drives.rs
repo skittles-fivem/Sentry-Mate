@@ -1296,7 +1296,7 @@ pub fn drive_stats(
 ) -> QResult<Scoped<DriveStats>> {
     let c = car_of(e, car)?;
     let x = ctx(e, &c)?;
-    let tz = crate::tz::zone(&c.time_zone);
+    let tz = e.day_zone(&c);
     let exclude = place_list_named(exclude_places, &x.places, "exclude_places")?.unwrap_or_default();
     let (a, b) = period.bounds()?;
     let end = b.min(now_ms).max(a);
@@ -1398,7 +1398,8 @@ pub fn drive_stats(
     let mut top: Vec<Destination> = dest.into_values().collect();
     top.sort_by(|p, q| q.count.cmp(&p.count).then_with(|| p.label.cmp(&q.label)));
     top.truncate(10);
-    Ok(scoped(
+    Ok(super::scoped_days(
+        e,
         &c,
         DriveStats {
             from_ms: a,

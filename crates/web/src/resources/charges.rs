@@ -236,13 +236,21 @@ async fn delete_cost(
 
 async fn stats_all(State(app): State<AppState>, v: Viewer, named: CarsParam, p: Params) -> ApiResult<Response> {
     let (query, access) = (stats_query(&p)?, v.cars().clone());
-    answer(&app, &p, "charging-stats", move |e| q::charges::charging_stats(e, &cars_of(e, &access, &named)?, &query))
-        .await
+    let z = crate::prefs::account_zone(&app, v.id());
+    answer(&app, &p, "charging-stats", move |e| {
+        let e = &e.for_viewer(z.as_deref());
+        q::charges::charging_stats(e, &cars_of(e, &access, &named)?, &query)
+    })
+    .await
 }
 
-async fn stats_car(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
+async fn stats_car(State(app): State<AppState>, v: Viewer, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
     let query = stats_query(&p)?;
-    answer(&app, &p, "charging-stats", move |e| q::charges::car_charging_stats(e, car, &query)).await
+    let z = crate::prefs::account_zone(&app, v.id());
+    answer(&app, &p, "charging-stats", move |e| {
+        q::charges::car_charging_stats(&e.for_viewer(z.as_deref()), car, &query)
+    })
+    .await
 }
 
 async fn places(State(app): State<AppState>, v: Viewer, named: CarsParam, p: Params) -> ApiResult<Response> {

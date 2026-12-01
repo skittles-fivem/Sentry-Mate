@@ -37,6 +37,9 @@ pub struct Prefs {
     /// Each account's last `preferences-changed` audit entry (its summary and when): the same change again within
     /// [`AUDIT_MERGE_MS`] is not written again, so a slider or a script can't flood the audit log.
     audited: Mutex<HashMap<AccountId, (String, u64)>>,
+    /// Each account's own time zone as last read or written ([`Prefs::zone`]): every page that groups a car's data
+    /// into days reads it, so it is kept rather than unsealed again for each request.
+    zones: Mutex<HashMap<AccountId, Option<String>>>,
 }
 
 /// How long the same preferences change of one account counts as one audit entry.
@@ -45,7 +48,13 @@ pub const AUDIT_MERGE_MS: u64 = 10 * 60 * 1000;
 impl Prefs {
     pub fn open(dir: PathBuf, vault: Arc<Vault>) -> std::io::Result<Prefs> {
         std::fs::create_dir_all(&dir)?;
-        Ok(Prefs { dir, vault, lock: Mutex::new(()), audited: Mutex::new(HashMap::new()) })
+        Ok(Prefs {
+            dir,
+            vault,
+            lock: Mutex::new(()),
+            audited: Mutex::new(HashMap::new()),
+            zones: Mutex::new(HashMap::new()),
+        })
     }
 
     /// Whether this change of the account's preferences needs its own audit entry (not the same as its last one, or
@@ -96,7 +105,21 @@ impl Prefs {
 
     fn write(&self, id: AccountId, own: &Map<String, Value>) -> ApiResult<()> {
         let plain = serde_json::to_vec(own)?;
+        // forgotten first: a write that fails half way is read again from the file
+        self.zones.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         Ok(self.vault.write_file(&self.path(id), LABEL, &plain)?)
+    }
+
+    /// The account's own time zone (`time_zone`, a known IANA zone), else none (Automatic); kept after the first read
+    /// until its preferences change.
+    pub fn zone(&self, id: AccountId) -> Option<String> {
+        if let Some(z) = self.zones.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
+            return z.clone();
+        }
+        let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let z = self.own(id).ok()?.get("time_zone").and_then(Value::as_str).filter(|z| is_zone(z)).map(str::to_string);
+        self.zones.lock().unwrap_or_else(|e| e.into_inner()).insert(id, z.clone());
+        z
     }
 
     /// Reads what the person chose, lets `change` change it, and keeps the result, all under the lock: the one way
@@ -117,6 +140,7 @@ impl Prefs {
     /// Forgets an account's choices (when it is removed).
     pub fn remove(&self, id: AccountId) -> ApiResult<()> {
         let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.zones.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         match std::fs::remove_file(self.path(id)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
@@ -191,7 +215,7 @@ fn is_zone(s: &str) -> bool {
 /// The account's own time zone (`/me/preferences` `time_zone`), when it chose one: the zone everything it is shown is
 /// said in. None: Automatic (each car's own zone).
 pub fn account_zone(app: &AppState, id: AccountId) -> Option<String> {
-    app.prefs.own(id).ok()?.get("time_zone")?.as_str().filter(|z| is_zone(z)).map(str::to_string)
+    app.prefs.zone(id)
 }
 
 /// [`view`] off the async threads.

@@ -39,21 +39,36 @@ fn kind(p: &Params) -> ApiResult<&'static str> {
 
 async fn statistics_all(State(app): State<AppState>, v: Viewer, named: CarsParam, p: Params) -> ApiResult<Response> {
     let (k, per, access) = (kind(&p)?, period(&p)?, v.cars().clone());
+    let z = crate::prefs::account_zone(&app, v.id());
     list_answer(&app, &p, "statistics", move |e, pg| {
+        let e = &e.for_viewer(z.as_deref());
         q::reports::statistics(e, &cars_of(e, &access, &named)?, k, &per, pg)
     })
     .await
 }
 
-async fn statistics_car(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
+async fn statistics_car(
+    State(app): State<AppState>,
+    v: Viewer,
+    CarParam(car): CarParam,
+    p: Params,
+) -> ApiResult<Response> {
     let (k, per) = (kind(&p)?, period(&p)?);
-    list_answer(&app, &p, "statistics", move |e, pg| q::reports::car_statistics(e, car, k, &per, pg)).await
+    let z = crate::prefs::account_zone(&app, v.id());
+    list_answer(&app, &p, "statistics", move |e, pg| {
+        q::reports::car_statistics(&e.for_viewer(z.as_deref()), car, k, &per, pg)
+    })
+    .await
 }
 
-async fn mileage(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
+async fn mileage(State(app): State<AppState>, v: Viewer, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
     let per = period(&p)?;
     let group = p.one_of("group", &["day", "week", "month", "year"])?;
-    list_answer(&app, &p, "mileage", move |e, pg| q::reports::mileage(e, car, &per, group, pg)).await
+    let z = crate::prefs::account_zone(&app, v.id());
+    list_answer(&app, &p, "mileage", move |e, pg| {
+        q::reports::mileage(&e.for_viewer(z.as_deref()), car, &per, group, pg)
+    })
+    .await
 }
 
 async fn totals(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
@@ -69,6 +84,10 @@ async fn gaps(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -
 async fn compare(State(app): State<AppState>, v: Viewer, named: CarsParam, p: Params) -> ApiResult<Response> {
     let metric = p.one_of("metric", &["capacity", "full_range", "wh_per_km", "odometer"])?;
     let (per, min_d, access) = (period(&p)?, p.float("min_distance_km", 0.0, 100_000.0)?, v.cars().clone());
-    answer(&app, &p, "compare", move |e| q::reports::compare(e, &cars_of(e, &access, &named)?, metric, &per, min_d))
-        .await
+    let z = crate::prefs::account_zone(&app, v.id());
+    answer(&app, &p, "compare", move |e| {
+        let e = &e.for_viewer(z.as_deref());
+        q::reports::compare(e, &cars_of(e, &access, &named)?, metric, &per, min_d)
+    })
+    .await
 }

@@ -503,7 +503,7 @@ def release_notice(req):
     # says it (crates/release Newest::summary_in): a build at 01:14 UTC on Dec 1 is Nov 30 in Chicago
     try:
         # the viewer's own time zone when the account chose one, else the server's
-        own = req.store.get_prefs(req.account).get("time_zone") if req.account else None
+        own = req.viewer_zone()
         tz = ZoneInfo(own or req.store.server_settings.get("default_time_zone") or "UTC")
     except (ZoneInfoNotFoundError, ValueError):
         tz = datetime.timezone.utc
@@ -1188,14 +1188,14 @@ def _day_bytes(h, d, tz, kind, base, known, awake):
 
 def car_storage_days(req, h):
     """[(date, source, {kind: bytes})] for every local day of a car's history that has data."""
-    tz = req.tz(h.car.id)
+    tz = req.day_tz(h.car.id)
     key = (derive.started(h, req.now), tz)
     return derive.memo(req.app, f"storage:{h.car.id}", key, lambda: _storage_days(h, tz, req.now))
 
 
 def car_storage(req):
     h = req.history()
-    tz = req.tz()
+    tz = req.day_tz()
     a, b = req.period()
     kinds_q = req.list_param("kinds", [k for k, _, _ in CAR_KINDS])
     rows, tot = [], {}

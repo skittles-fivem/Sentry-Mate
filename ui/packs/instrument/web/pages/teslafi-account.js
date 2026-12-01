@@ -23,6 +23,9 @@ import { dateTime, ago, num, dur, time, tzName } from '../core/fmt.js';
 import { askPassword } from './settings-server-move.js';
 import { invoicesBlock, loadUnmatched } from './invoices-block.js';
 
+// "since midnight" as the server counted the requests (`polls_today_zone`): UTC, or the account's own time zone
+const sinceWords = (z) => `Since midnight ${!z || z === 'UTC' ? 'UTC' : `in your own time zone (${String(z).replace(/_/g, ' ')})`}, for information: there is no cap on this side.`;
+
 const enc = encodeURIComponent;
 const BASE = 'integrations/teslafi';
 const LOCAL = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
@@ -179,7 +182,7 @@ export function teslafiSection(ctx, { cars = [] } = {}) {
       ov.rate_limited_until_ms ? limitedNote(ov.rate_limited_until_ms, LOCAL) : null,
       figures([
         metric('State', ov.enabled ? 'On' : 'Off', null, { size: 'sm', explain: ov.enabled ? `${num(ov.accounts)} ${ov.accounts === 1 ? 'account' : 'accounts'}, ${num(ov.cars)} ${ov.cars === 1 ? 'car' : 'cars'} matched.` : 'Off until a token is added: no connection to TeslaFi is made.' }),
-        metric('Requests today', ov.polls_today, 'number', { size: 'sm', digits: 0, explain: ov.enabled ? 'Since midnight UTC, for information: there is no cap on this side.' : 'None: there is no account.' }),
+        metric('Requests today', ov.polls_today, 'number', { size: 'sm', digits: 0, explain: ov.enabled ? sinceWords(ov.polls_today_zone) : 'None: there is no account.' }),
         metric('Connection', ov.tls ? `TLS ${ov.tls}` : '—', null, { size: 'sm', explain: ov.tls ? 'To www.teslafi.com on 443; the token goes in a header, never in an address.' : 'None yet.' }),
       ], 'si-figs'),
       ov.last_error ? h('p', { class: 'si-last-error warn' }, icon('warn', 'ico--sm'), ' Last error: ', h('b', null, lastErrorText(ov.last_error)),
@@ -314,7 +317,7 @@ export function teslafiSection(ctx, { cars = [] } = {}) {
         ['What the server does', h('span', { title: mode[1] }, mode[0]), { icon: 'pulse' }],
         ['Last good answer', a.last_ok_ms ? h('span', { title: at(a.last_ok_ms) }, ago(a.last_ok_ms)) : h('span', { class: 'faint' }, 'none yet'), { icon: 'check' }],
         ['Last error', err ? h('span', { class: 'warn' }, lastErrorText(err), err.at_ms ? h('span', { title: at(err.at_ms) }, `, ${ago(err.at_ms)}`) : '') : h('span', { class: 'faint' }, 'none'), { icon: 'warn' }],
-        ['Requests today', num(a.polls_today ?? 0), { icon: 'pulse', title: 'Since midnight UTC, for information: there is no cap on this side.' }],
+        ['Requests today', num(a.polls_today ?? 0), { icon: 'pulse', title: sinceWords(a.polls_today_zone) }],
         ['TeslaFi\'s time zone', a.time_zone ? a.time_zone.replace(/_/g, ' ') : h('span', { class: 'faint' }, 'the server\'s own'), { icon: 'clock' }],
         ['Token', h('span', { class: 'faint' }, 'sealed on the server, never shown'), { icon: 'lock' }],
       ]),

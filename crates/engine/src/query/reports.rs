@@ -440,7 +440,7 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
         let total_per_day = per(days);
         rows.push(StatRow {
             car: CarRef(car),
-            time_zone: c.time_zone.clone(),
+            time_zone: e.day_zone_name(c),
             period_start_ms: s.start,
             period_end_ms: s.end,
             label: s.label.clone(),
@@ -516,7 +516,7 @@ pub fn statistics(
 ) -> QResult<Statistics> {
     let (p, word) = period_kind(period_kind_s)?;
     let limit = paging.limit()?;
-    let sig = format!("statistics|{cars:?}|{word}|{}", period.sig());
+    let sig = format!("statistics|{cars:?}|{word}|{}|{}", period.sig(), e.zone_sig());
     let after = read_after(paging, &sig)?;
     let past = |k: &(f64, String)| after.as_ref().is_none_or(|a| cmp_key(k, a, true) == Ordering::Greater);
     // the page's periods, from the calendar alone
@@ -526,7 +526,7 @@ pub fn statistics(
         let c = car_of(e, car)?;
         let Some((lo, end)) = span_of(e, car, period)? else { continue };
         let mut n = 0;
-        for s in slots_back(lo, end, p, tz::zone(&c.time_zone)).take(MAX_SLOTS) {
+        for s in slots_back(lo, end, p, e.day_zone(&c)).take(MAX_SLOTS) {
             let key = (s.start as f64, car.to_string());
             if !past(&key) {
                 continue;
@@ -617,11 +617,12 @@ pub fn mileage(
         g => period_kind(g).map_err(|_| QueryError::bad("group", "day, week, month or year"))?,
     };
     let limit = paging.limit()?;
-    let sig = format!("mileage|{car}|{word}|{}", period.sig());
+    let sig = format!("mileage|{car}|{word}|{}|{}", period.sig(), e.zone_sig());
     let after = read_after(paging, &sig)?;
     let shown = Shown::new(e, car, None)?;
     let Some((lo, end)) = span_of(e, car, period)? else {
-        return Ok(scoped(
+        return Ok(super::scoped_days(
+            e,
             &c,
             Mileage {
                 group: word,
@@ -631,7 +632,7 @@ pub fn mileage(
             },
         ));
     };
-    let all = slots_forward(lo, end, p, tz::zone(&c.time_zone));
+    let all = slots_forward(lo, end, p, e.day_zone(&c));
     let start = after.as_ref().map_or(0, |k| all.partition_point(|s| s.start as f64 <= k.0));
     let page: Vec<Slot> = all.iter().skip(start).take(limit + 1).cloned().collect();
     let more = page.len() > limit;
@@ -671,7 +672,8 @@ pub fn mileage(
     let days = (basis_end - lo) as f64 / DAY as f64;
     let (o0, o1) = odometer_over(&odo, lo, basis_end, None);
     let km_per_year = o0.zip(o1).filter(|_| days >= 7.0).map(|(a, b)| (b - a).max(0.0) / days * 365.25);
-    Ok(scoped(
+    Ok(super::scoped_days(
+        e,
         &c,
         Mileage {
             group: word,
@@ -1045,13 +1047,13 @@ pub fn compare(
         let mut s = Series {
             car: CarRef(car),
             name: c.name.clone(),
-            time_zone: c.time_zone.clone(),
+            time_zone: e.day_zone_name(&c),
             t_ms: Vec::new(),
             values: Vec::new(),
         };
         if let Some((lo, end)) = span_of(e, car, period)? {
             let p = if end - lo > 120 * DAY { P::Week } else { P::Day };
-            let slots = slots_forward(lo, end, p, tz::zone(&c.time_zone));
+            let slots = slots_forward(lo, end, p, e.day_zone(&c));
             let shown = Shown::new(e, car, None)?;
             let push = |s: &mut Series, i: usize, v: Option<f64>, d: i32| {
                 if let Some(v) = r(v, d) {

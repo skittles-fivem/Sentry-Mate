@@ -17,9 +17,11 @@
 // again. prefetch() warms it (a link under the pointer); a page about to be shown reads the warm answer at
 // once. staleTracker() lets a page's first reads take a kept answer at once and says when the fresh one is in
 // (changed or not). Any change that succeeds marks every kept answer as to be asked again; signing out
-// (DELETE session) and a 401 forget them all (clearApiCache()).
+// (DELETE session) and a 401 forget them all (clearApiCache()). The key holds the account's own time zone
+// (time.js getAccountZone()): the server's days follow it, so another zone's kept answer is never used.
 
 import { observeBuild, BUILD_HEADER } from './build.js';
+import { getAccountZone } from './time.js';
 
 export const API_BASE = '/api/v1';
 export const CSRF_HEADER = 'X-Sentry-Mate';
@@ -443,7 +445,10 @@ export function createClient(options = {}) {
     const e = Object.entries(headers).map(([k, v]) => [String(k).toLowerCase(), String(v)]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
     return e.length ? ' ' + JSON.stringify(e) : '';
   }
-  const keyOf = (href, opts) => 'GET ' + href + ' ' + (opts.accept || 'json') + headerKey(opts.headers);
+  // the account's own time zone is part of the key: the server groups days in it, so an answer kept under one zone
+  // is never handed over (not even for a moment) once another is chosen
+  const keyOf = (href, opts) => 'GET ' + href + ' ' + (opts.accept || 'json') + headerKey(opts.headers) + zoneKey();
+  const zoneKey = () => { const z = getAccountZone(); return z ? ` tz:${z}` : ''; };
 
   // key -> { pk: the key without from_ms and to_ms, from, to }, for a read with a to_ms
   function periodKey(key) {

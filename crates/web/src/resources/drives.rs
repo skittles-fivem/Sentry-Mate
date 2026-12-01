@@ -335,9 +335,17 @@ async fn remove_rule(
 }
 
 /// `/cars/{car}/drive-stats?from_ms=&to_ms=&exclude_places=`.
-async fn drive_stats(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
+async fn drive_stats(
+    State(app): State<AppState>,
+    v: Viewer,
+    CarParam(car): CarParam,
+    p: Params,
+) -> ApiResult<Response> {
     let (per, exclude, now) = (period(&p)?, text(&p, "exclude_places")?, app.now());
-    let out = value(&app, move |e| q::drives::drive_stats(e, car, &per, exclude.as_deref(), now)).await?;
+    let z = crate::prefs::account_zone(&app, v.id());
+    let out =
+        value(&app, move |e| q::drives::drive_stats(&e.for_viewer(z.as_deref()), car, &per, exclude.as_deref(), now))
+            .await?;
     crate::csv::answer(&p, "drive-stats", out)
 }
 
@@ -346,10 +354,12 @@ async fn drive_stats(State(app): State<AppState>, CarParam(car): CarParam, p: Pa
 /// `sort=` and `dir=` only the rows they show, in that order (the CSV too: every row they show, sent as it is written).
 async fn logbook(
     State(app): State<AppState>,
+    v: Viewer,
     CarParam(car): CarParam,
     headers: axum::http::HeaderMap,
     p: Params,
 ) -> ApiResult<Response> {
+    let z = crate::prefs::account_zone(&app, v.id());
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
     let format = match p.one_of("format", &["json", "csv", "pdf"])? {
         Some(f) => f,
@@ -359,7 +369,8 @@ async fn logbook(
     };
     let per = period(&p)?;
     if format == "pdf" {
-        let (pdf, name) = run(&app, move |e| q::logbook::logbook_pdf(e, car, &per).map_err(failed)).await?;
+        let (pdf, name) =
+            run(&app, move |e| q::logbook::logbook_pdf(&e.for_viewer(z.as_deref()), car, &per).map_err(failed)).await?;
         return Ok(file(pdf, "application/pdf", &name));
     }
     let mut query = q::logbook::LogQuery {
@@ -374,6 +385,7 @@ async fn logbook(
     if format == "csv" {
         let name = format!("logbook-{}", ids::car(car));
         let rows = run(&app, move |e| {
+            let e = &e.for_viewer(z.as_deref());
             let rows = if filtered {
                 q::logbook::logbook_rows(e, car, &per, &query)
             } else {
@@ -386,7 +398,7 @@ async fn logbook(
     }
     let paged = ["limit", "after", "offset", "at_ms"].iter().any(|k| p.has(k));
     if !paged && !filtered {
-        let out = value(&app, move |e| q::logbook::logbook(e, car, &per)).await?;
+        let out = value(&app, move |e| q::logbook::logbook(&e.for_viewer(z.as_deref()), car, &per)).await?;
         return Ok(axum::Json(out).into_response());
     }
     let max = q::logbook::MAX_LOGBOOK_ROWS as u64;
@@ -394,7 +406,8 @@ async fn logbook(
     query.limit = p.paging()?.limit;
     query.offset = after.or(p.uint("offset", 0, max)?).unwrap_or(0) as usize;
     query.at_ms = if after.is_some() { None } else { p.uint("at_ms", 0, crate::query::MAX_MS)? };
-    let mut out = value(&app, move |e| q::logbook::logbook_page(e, car, &per, &query)).await?;
+    let mut out =
+        value(&app, move |e| q::logbook::logbook_page(&e.for_viewer(z.as_deref()), car, &per, &query)).await?;
     let (offset, shown, total) = (
         out["offset"].as_u64().unwrap_or(0),
         out["items"].as_array().map_or(0, Vec::len) as u64,
@@ -408,9 +421,10 @@ async fn logbook(
 }
 
 /// `/cars/{car}/trip?from_ms=&to_ms=` (default the 7 days before `to_ms`, else now).
-async fn trip(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
+async fn trip(State(app): State<AppState>, v: Viewer, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
     let (per, now) = (period(&p)?, app.now());
-    let out = value(&app, move |e| q::trips::trip(e, car, &per, now)).await?;
+    let z = crate::prefs::account_zone(&app, v.id());
+    let out = value(&app, move |e| q::trips::trip(&e.for_viewer(z.as_deref()), car, &per, now)).await?;
     crate::csv::answer(&p, "trip", out)
 }
 

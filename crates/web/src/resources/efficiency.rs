@@ -28,8 +28,14 @@ async fn efficiency(State(app): State<AppState>, v: Viewer, CarParam(car): CarPa
     pack_answer(&app, &v, &p, "efficiency", car, move |e| b::efficiency(e, car, &per, min, group, now_ms)).await
 }
 
-async fn temperatures(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
+async fn temperatures(
+    State(app): State<AppState>,
+    v: Viewer,
+    CarParam(car): CarParam,
+    p: Params,
+) -> ApiResult<Response> {
     let per = period(&p)?;
     let now_ms = app.now();
-    answer(&app, &p, "temperatures", move |e| b::temperatures(e, car, &per, now_ms)).await
+    let z = crate::prefs::account_zone(&app, v.id());
+    answer(&app, &p, "temperatures", move |e| b::temperatures(&e.for_viewer(z.as_deref()), car, &per, now_ms)).await
 }
