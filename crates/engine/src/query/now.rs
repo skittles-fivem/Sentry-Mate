@@ -114,6 +114,9 @@ pub struct DriveNow {
     pub start_ms: u64,
     pub distance_km: Option<f64>,
     pub energy_kwh: Option<f64>,
+    /// The history has no row of it yet: `drive_id` is the id its row gets (from where it starts), and no page or
+    /// track is there to read until it has.
+    pub provisional: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -874,6 +877,7 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
             start_ms: d.start_ms,
             distance_km: r(s.odometer_km.zip(d.start_odometer_km).map(|(a, b)| a - b).or(d.distance_km), 3),
             energy_kwh: r(d.energy_used_kwh, 3),
+            provisional: false,
         })
         // (a drive the history has no row of yet: its id is the one the row gets, from where it starts)
         .or_else(|| {
@@ -882,6 +886,7 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
                 start_ms: a.start_ms,
                 distance_km: r(s.odometer_km.zip(a.start_odometer_km).map(|(x, y)| (x - y).max(0.0)), 3),
                 energy_kwh: None,
+                provisional: true,
             })
         });
     let charging = s.charging == Some(true);

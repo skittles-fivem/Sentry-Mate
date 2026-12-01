@@ -29,6 +29,7 @@ import { vehicleInfoPanel } from './vehicle-info.js';
 import { batteryRange, batteryHigh, coldSpell, snowVariant, COLD, COLD_BUCKET_MS, COLD_LOOKBACK_MS } from './battery-temp.js';
 import { wallNowBlock } from './wall-connector-live.js';
 import { bannerWords } from './health-test-words.js';
+import { historyRows, trailDriveId } from './provisional.js';
 
 export const id = 'car';
 export const css = true;
@@ -181,7 +182,8 @@ function windowReads(ctx) {
   ], { from, to });
 }
 // the charging chart: the charges that reach into the period, and the curves of the last 10 of them
-const chargesIn = (items, from, to) => items.filter((c) => (c.end_ms ?? to) > from);
+// (a charge under way the history has no row of yet has no curve to read: left out)
+const chargesIn = (items, from, to) => historyRows(items).filter((c) => (c.end_ms ?? to) > from);
 const curveReads = (ctx, charges) => [...charges].sort((a, b) => a.start_ms - b.start_ms).slice(-10)
   .map((c) => ctx.api.get(`cars/${encodeURIComponent(ctx.car.id)}/charges/${encodeURIComponent(c.id)}/curve`, { fields: 'power_kw,volts_v,amps_a,heater_kw,dc_volts_v,dc_amps_a', max_points: 400 }));
 const trailRead = (ctx, driveId) => ctx.api.get(`cars/${encodeURIComponent(ctx.car.id)}/drives/${encodeURIComponent(driveId)}/track`, { simplify_m: 5 });
@@ -190,7 +192,7 @@ export async function prefetch(ctx) {
   const [n, , , , , , charges] = await Promise.all([nowRead(ctx), settingsRead(ctx), todayRead(ctx), ...w, Promise.resolve().then(loadUPlot).catch(() => null)]);
   await Promise.all([
     ...curveReads(ctx, chargesIn(charges?.items || [], w.from, w.to)),
-    n?.state === 'driving' && n.drive?.drive_id ? trailRead(ctx, n.drive.drive_id) : null,
+    trailDriveId(n) ? trailRead(ctx, trailDriveId(n)) : null,
   ]);
 }
 
@@ -364,7 +366,7 @@ export async function mount(ctx) {
   }
 
   /* ---------- the map */
-  let map = null, marker = null, markerKey = null, trailShown = false;
+  let map = null, marker = null, markerKey = null, trailFor = null;
   function paintPlace() {
     const n = now, loc = n.location || {};
     const plat = val(loc.lat), plon = val(loc.lon);
@@ -485,12 +487,19 @@ export async function mount(ctx) {
     marker?.remove();
     marker = carMarker(map, [lon, lat], { tone, heading });
     map.frame(() => map.map.jumpTo({ center: [lon, lat], padding: pad() }));
-    if (n.state === 'driving' && n.drive?.drive_id && !trailShown) {
-      trailShown = true;
-      trailRead(ctx, n.drive.drive_id).then((t) => {
+    // the drive's trail once the history has its row (a drive under way with none yet has no track: it is read
+    // when the row comes, and once per drive)
+    const trailId = trailDriveId(n);
+    if (trailId && trailId !== trailFor) {
+      trailFor = trailId;
+      trailRead(ctx, trailId).then((t) => {
         if (!ctx.alive() || !map) return;
         const coords = (t.features || []).flatMap((f) => f.geometry.coordinates.map((c) => [c[0], c[1]]));
-        if (coords.length > 1) addRoute(map, coords, 'trail', { thin: true });
+        if (coords.length < 2) return;
+        // (a later drive's trail takes the place of the one drawn before)
+        const drawn = map.map.getSource('trail');
+        if (drawn) drawn.setData({ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: coords } });
+        else addRoute(map, coords, 'trail', { thin: true });
       }).catch(() => {});
     }
   }

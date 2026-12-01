@@ -40,6 +40,7 @@ import { flash } from '../core/flash.js';
 import { isAdmin } from '../core/prefs.js';
 import { q, DASH } from '../core/fmt.js';
 import { srcTitle, hasKind } from '../core/source.js';
+import { historyRows } from './provisional.js';
 
 export const id = 'software';
 export const css = true;
@@ -344,8 +345,9 @@ export async function mount(ctx) {
     if (driveCache.has(r.id)) return driveCache.get(r.id);
     const p = `cars/${enc(cid)}/drives`;
     const [b, a] = await Promise.all([
-      ctx.api.get(p, { to_ms: r.between_ms?.[0] ?? r.start_ms, sort: 'start', dir: 'desc', limit: 1 }).then((x) => x.items?.[0] || null).catch(() => null),
-      ctx.api.get(p, { from_ms: r.between_ms?.[1] ?? r.end_ms ?? r.start_ms, sort: 'start', dir: 'asc', limit: 1 }).then((x) => x.items?.[0] || null).catch(() => null),
+      // (two: a drive under way the history has no row of yet, which has no page to link to, may come first)
+      ctx.api.get(p, { to_ms: r.between_ms?.[0] ?? r.start_ms, sort: 'start', dir: 'desc', limit: 2 }).then((x) => historyRows(x.items)[0] || null).catch(() => null),
+      ctx.api.get(p, { from_ms: r.between_ms?.[1] ?? r.end_ms ?? r.start_ms, sort: 'start', dir: 'asc', limit: 1 }).then((x) => historyRows(x.items)[0] || null).catch(() => null),
     ]);
     const out = { before: b, after: a };
     driveCache.set(r.id, out);

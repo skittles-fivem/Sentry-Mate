@@ -230,3 +230,18 @@ fn a_charge_under_way_shows_since_when_and_nothing_else_on_the_first_page_of_the
     // no drives list shows it
     assert!(drives::drives(&k.e, k.car, &DrivesQuery::default(), &Paging::first(10)).unwrap().body.items.is_empty());
 }
+
+#[test]
+fn the_now_says_its_drive_under_way_is_provisional_until_the_history_has_its_row() {
+    let k = kit();
+    let now = crate::now_ms();
+    let start = now - 10 * MIN;
+    under_way(&k, true, start, now - 5_000);
+    // no page or track to read for it yet
+    let d = super::now::now_view(&k.e, k.car).unwrap().drive.unwrap();
+    assert_eq!(d.drive_id, timeline::drive_id(k.car, start).to_string());
+    assert!(d.provisional, "{d:?}");
+    k.e.db().upsert(k.car, &[drive(k.car, start, now - 5_000)]).unwrap();
+    let d = super::now::now_view(&k.e, k.car).unwrap().drive.unwrap();
+    assert!(!d.provisional, "{d:?}");
+}
