@@ -445,17 +445,15 @@ pub struct FullRecord {
     /// The asks kept were of every car: the next run's `all`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queued_all: bool,
-    /// What holds the next run (the first ask's, a new version's grace, as a run of it planned alone would wait; gone
-    /// once an admin asks, as for a run under way).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queued_hold: Option<Hold>,
     /// The days counted when the car under way began (the cars before it).
     #[serde(default)]
     pub car_base_days: u64,
 }
 
 impl FullRecord {
-    /// A new run of these asks (each car with its causes), started at `now`.
+    /// A new run of these asks (each car with its causes), started at `now`, held by `hold`: a new version's grace is
+    /// each car's own ([`CarPart::hold`]: an admin's ask for one car ends that car's alone), what an admin of every
+    /// car chose (paused, tonight) the run's.
     #[allow(clippy::too_many_arguments)]
     pub fn begin(
         id: u64,
@@ -473,8 +471,12 @@ impl FullRecord {
                 Cause::add(&mut causes, c.clone());
             }
         }
-        let parts: Vec<CarPart> =
-            asks.into_iter().map(|(car, causes)| CarPart::asked(car, now, reason, causes)).collect();
+        let grace = hold.filter(|h| h.kind == HoldKind::Grace);
+        let hold = hold.filter(|h| h.kind != HoldKind::Grace);
+        let parts: Vec<CarPart> = asks
+            .into_iter()
+            .map(|(car, causes)| CarPart { hold: grace, ..CarPart::asked(car, now, reason, causes) })
+            .collect();
         FullRecord {
             id,
             all,
@@ -523,13 +525,12 @@ impl FullRecord {
             queued: Vec::new(),
             queued_by: None,
             queued_all: false,
-            queued_hold: None,
             car_base_days: 0,
         }
     }
 
     /// The next run, of the asks taken while this one was being cancelled (`None`: there were none). Each car keeps
-    /// when and why it was taken in.
+    /// when and why it was taken in, and its own grace.
     pub fn from_queue(&self, id: u64, version: String, now: u64) -> Option<FullRecord> {
         if self.queued.is_empty() {
             return None;
@@ -541,7 +542,7 @@ impl FullRecord {
             self.queued_all,
             first.reason,
             self.queued_by.clone(),
-            self.queued_hold,
+            None,
             version,
             now,
         );
@@ -552,6 +553,7 @@ impl FullRecord {
                 Cause::add(&mut r.causes, c.clone());
             }
         }
+        r.turn_at(now);
         Some(r)
     }
 
@@ -605,8 +607,9 @@ impl FullRecord {
         self.turn_at(now);
     }
 
-    /// Keeps an ask that came while it is being cancelled (at `now`), for the next run: of every car (`all`), held
-    /// (`hold`) as it would have started alone, the first ask's hold kept until an admin asks.
+    /// Keeps an ask that came while it is being cancelled (at `now`), for the next run: of every car (`all`), each
+    /// car it adds held by a new version's grace (`hold`) as it would have started alone, until an admin asks for
+    /// that car (another car's ask never ends it).
     pub fn queue(
         &mut self,
         asks: Vec<(CarId, Vec<Cause>)>,
@@ -616,11 +619,6 @@ impl FullRecord {
         hold: Option<Hold>,
         now: u64,
     ) {
-        if self.queued.is_empty() {
-            self.queued_hold = hold;
-        } else if reason == Reason::Owner {
-            self.queued_hold = None;
-        }
         self.queued_all |= all;
         for (car, causes) in asks {
             match self.queued.iter_mut().find(|p| p.car == car) {
@@ -628,8 +626,15 @@ impl FullRecord {
                     for c in causes {
                         Cause::add(&mut p.causes, c);
                     }
+                    if reason == Reason::Owner {
+                        p.hold = None;
+                    }
                 }
-                None => self.queued.push(CarPart::asked(car, now, reason, causes)),
+                None => {
+                    let mut p = CarPart::asked(car, now, reason, causes);
+                    p.hold = hold.filter(|h| reason == Reason::Version && h.kind == HoldKind::Grace);
+                    self.queued.push(p);
+                }
             }
         }
         // (whoever asked starts the next run: this one stays whoever's it was)
@@ -704,6 +709,15 @@ impl FullRecord {
             });
         }
         self.parts.truncate(self.cars.len());
+        // (a new version's grace kept on the whole run by the server before: each car still to do waits it as its own)
+        if let Some(grace) = self.hold.filter(|h| h.kind == HoldKind::Grace) {
+            self.hold = None;
+            if self.running() {
+                for p in self.parts.iter_mut().skip(self.index).filter(|p| p.end.is_none() && p.hold.is_none()) {
+                    p.hold = Some(grace);
+                }
+            }
+        }
     }
 
     /// The car under way's own counts (on top of the cars before it), as its part would end `status` at `now`.
@@ -1240,7 +1254,7 @@ impl Engine {
         let mut v = self.full_last_runs()?;
         v.retain(|x| x.id != r.id);
         // (the asks it kept are the next run's, never this one's)
-        v.push(FullRecord { queued: Vec::new(), queued_by: None, queued_all: false, queued_hold: None, ..r.clone() });
+        v.push(FullRecord { queued: Vec::new(), queued_by: None, queued_all: false, ..r.clone() });
         let newest = |c: &CarId| v.iter().filter(|x| x.cars.contains(c)).map(|x| x.id).max();
         let keep: Vec<bool> = v.iter().map(|x| x.cars.iter().any(|c| newest(c) == Some(x.id))).collect();
         let mut keep = keep.into_iter();
@@ -3173,8 +3187,9 @@ mod tests {
         assert_eq!(r.from_queue(2, "v".into(), 30).and_then(|n| n.by).as_deref(), Some("b"), "the first asker's");
     }
 
-    /// The run of asks kept while a run is being cancelled is of every car when one of them was, and waits as the
-    /// first would have alone (a new version's grace), until an admin asks.
+    /// The run of asks kept while a run is being cancelled is of every car when one of them was, and each car waits as
+    /// it would have alone (a new version's grace, its own), until an admin asks for that car: that car goes first,
+    /// the others keep their grace; an admin's ask kept before a new version's leaves the version's cars their grace.
     #[test]
     fn asks_kept_while_a_run_is_cancelled_keep_their_scope_and_hold() {
         let grace = Hold { kind: HoldKind::Grace, until_ms: Some(1_000) };
@@ -3183,11 +3198,46 @@ mod tests {
         r.queue(vec![(2, Vec::new()), (3, Vec::new())], true, Reason::Version, None, Some(grace), 20);
         let next = r.from_queue(2, "v".into(), 30).expect("a next run");
         assert!(next.all, "of every car");
-        assert!(next.held(30), "it waits its grace: {:?}", next.hold);
-        assert_eq!(next.hold, Some(grace));
+        assert_eq!(next.hold_now(30), Some(grace), "it waits its grace: {next:#?}");
         r.queue(vec![(3, Vec::new())], false, Reason::Owner, Some("b".into()), None, 25);
         let next = r.from_queue(2, "v".into(), 30).expect("a next run");
-        assert!(next.all && next.hold.is_none(), "an admin's ask has it start: {:?}", next.hold);
+        assert!(next.all && !next.held(30), "an admin's ask has their car start: {next:#?}");
+        assert_eq!((next.cars.clone(), next.parts[1].hold), (vec![3, 2], Some(grace)), "car 2 keeps its grace");
+
+        let mut r = FullRecord::begin(1, vec![(1, Vec::new())], false, Reason::Owner, None, None, "v".into(), 10);
+        r.cancel = true;
+        r.queue(vec![(3, Vec::new())], false, Reason::Owner, Some("b".into()), None, 20);
+        r.queue(vec![(2, Vec::new())], false, Reason::Version, None, Some(grace), 25);
+        let next = r.from_queue(2, "v".into(), 30).expect("a next run");
+        assert_eq!((next.cars.clone(), next.parts[1].hold), (vec![3, 2], Some(grace)), "{next:#?}");
+    }
+
+    /// A new version's plan of more cars: each waits its own grace, so an admin's ask for one ends that car's alone
+    /// (it goes first), never the others'; a grace kept on the whole run by the server before is each car's.
+    #[test]
+    fn an_admins_ask_ends_the_grace_of_their_car_alone() {
+        let grace = Hold { kind: HoldKind::Grace, until_ms: Some(1_000) };
+        let asks = vec![(1, Vec::new()), (2, Vec::new())];
+        let mut r = FullRecord::begin(1, asks, false, Reason::Version, None, Some(grace), "v".into(), 10);
+        assert_eq!((r.hold, r.hold_now(20)), (None, Some(grace)), "{r:#?}");
+        r.take_in(vec![(2, vec![Cause::owner(Some("b"))])], false, Reason::Owner, Some("b".into()), None, 20);
+        assert!(!r.held(20), "their car goes at once: {r:#?}");
+        assert_eq!((r.car(), r.parts[1].car, r.parts[1].hold), (Some(2), 1, Some(grace)), "car 1 keeps its grace");
+
+        let mut old = FullRecord::begin(
+            1,
+            vec![(1, Vec::new()), (2, Vec::new())],
+            false,
+            Reason::Version,
+            None,
+            None,
+            "v".into(),
+            10,
+        );
+        old.hold = Some(grace);
+        old.parts.clear();
+        old.mend_parts();
+        assert!(old.hold.is_none() && old.parts.iter().all(|p| p.hold == Some(grace)), "{old:#?}");
     }
 
     /// A run of one car kept by the server before cars had parts, ended done before the audit log had its end: its

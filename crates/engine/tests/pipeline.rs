@@ -1397,7 +1397,7 @@ fn a_planned_full_rebuild_can_be_started_now_put_off_or_paused() {
         let planned = k.engine.full_rebuild_auto_plan(60_000).unwrap().expect("planned");
         let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
         assert!(planned.held(now()), "{planned:#?}");
-        assert_eq!(planned.hold.unwrap().kind, engine::full::HoldKind::Grace);
+        assert_eq!(planned.hold_now(now()).unwrap().kind, engine::full::HoldKind::Grace);
         k.engine.full_rebuild_tick();
         k.engine.idle().await;
         let r = k.engine.full_rebuild_status().unwrap().unwrap();

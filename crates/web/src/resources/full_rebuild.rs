@@ -1219,6 +1219,33 @@ mod tests {
         same_as_alone(&mixed, &solo);
     }
 
+    /// An admin's ask for another car never ends their car's grace: a new version's plan of their car and another
+    /// (the other asked for meanwhile, going first), or kept while a run is being cancelled (an admin's ask for the
+    /// other car kept after it), reads as their car's plan alone, waiting its grace.
+    #[test]
+    fn another_cars_ask_never_ends_their_cars_grace() {
+        let mut mixed = vec![(0, Ev::Version(&[1, 2])), (1, Ev::Ask(&[2], false))];
+        mixed.extend(car_at(2));
+        mixed.extend(car_at(10));
+        mixed.push((17, Ev::End(FullStatus::Done)));
+        let mut solo = vec![(0, Ev::Version(&[1]))];
+        solo.extend(car_at(10));
+        solo.push((17, Ev::End(FullStatus::Done)));
+        same_as_alone(&mixed, &solo);
+
+        let mut mixed =
+            vec![(0, Ev::Ask(&[2], false)), (4, Ev::Cancel), (5, Ev::Version(&[1])), (6, Ev::Ask(&[2], false))];
+        mixed.extend(car_at(1).into_iter().take(3));
+        mixed.push((7, Ev::End(FullStatus::Cancelled)));
+        mixed.extend(car_at(8));
+        mixed.extend(car_at(16));
+        mixed.push((23, Ev::End(FullStatus::Done)));
+        let mut solo = vec![(5, Ev::Version(&[1]))];
+        solo.extend(car_at(16));
+        solo.push((23, Ev::End(FullStatus::Done)));
+        same_as_alone(&mixed, &solo);
+    }
+
     /// An admin cancels a run while their car waits behind another car's turn: theirs reads as their run cancelled
     /// (stopping first, then cancelled when the run ends).
     #[test]
