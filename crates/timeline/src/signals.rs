@@ -510,7 +510,7 @@ pub(crate) const BRICK_EXTREMES_MESSAGE: u32 = 0x332;
 /// Where the pack's bricks are in a DBC set ([`Table::bricks`]).
 #[derive(Debug)]
 pub(crate) struct BrickSignals {
-    /// The signal (its place in message 0x401) of brick `n + 1`'s voltage (the DBC's `Brick<n>`): `None` where the
+    /// The signal (its place in message 0x401) of brick `n + 1`'s voltage (page `n / 3`, bit `16 + 16 * (n % 3)`): `None` where the
     /// message has none.
     pub by_brick: Vec<Option<usize>>,
     /// In message 0x332: the signals of the coolest temperature, the warmest one, the coolest sensor's number and
@@ -527,7 +527,19 @@ fn brick_signals(profile: dbc::Profile, t: &Table) -> Option<BrickSignals> {
     let volts = dbc.messages.get(&BRICK_VOLTAGES_MESSAGE)?;
     let mut by_brick: Vec<Option<usize>> = Vec::new();
     for (i, s) in volts.signals.iter().enumerate() {
-        let Some(n) = s.series.strip_prefix("Brick").and_then(|n| n.parse::<usize>().ok()) else { continue };
+        if !s.series.starts_with("Brick") {
+            continue;
+        }
+        // by place, not by the name's number: page m has the bricks 3m + 1 to 3m + 3 at bits 16, 32 and 48 (the
+        // DBC's page 11 names its first two the other way round: `Brick34` at 16 and `Brick33` at 32)
+        let dbc::Mux::Value(page) = s.mux else { continue };
+        let slot = match (s.start, s.length) {
+            (16, 16) => 0,
+            (32, 16) => 1,
+            (48, 16) => 2,
+            _ => continue,
+        };
+        let n = 3 * page as usize + slot;
         if n >= MAX_BRICKS {
             continue;
         }

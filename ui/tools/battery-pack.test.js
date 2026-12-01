@@ -216,3 +216,81 @@ test('the clock running: a brick’s voltage changes on the open page, with no r
     await context.close();
   } finally { await browser.close(); await server.stop(); }
 });
+
+test('the keyboard: the tiles are one tab stop, the arrows move along the series order, Enter and Space keep a brick', { skip, timeout: 180000 }, async () => {
+  const server = await devServer();
+  const browser = await playwright.chromium.launch();
+  try {
+    const { page, context, errors } = await open(browser, server.origin, 'c1');
+    assert.equal(await page.locator('.bat-pack .pk-b[tabindex="0"]').count(), 1, 'a single tab stop, not 96');
+    assert.equal(await page.locator('.bat-pack .pk-b[role="button"]').count(), 96);
+    await page.locator('.bat-pack .pk-b[tabindex="0"]').focus();
+    assert.match(await page.locator('.pk-read').innerText(), /^Brick 1: /, 'focusing a brick reads it');
+    await page.keyboard.press('ArrowDown');
+    assert.match(await page.locator('.pk-read').innerText(), /^Brick 2: /);
+    await page.keyboard.press('ArrowRight');
+    assert.match(await page.locator('.pk-read').innerText(), /^Brick 3: /);
+    await page.keyboard.press('ArrowUp');
+    assert.match(await page.locator('.pk-read').innerText(), /^Brick 2: /);
+    await page.keyboard.press('End');
+    assert.match(await page.locator('.pk-read').innerText(), /^Brick 96: /);
+    await page.keyboard.press('ArrowDown');
+    assert.match(await page.locator('.pk-read').innerText(), /^Brick 96: /, 'the last brick has no next one');
+    await page.keyboard.press('Home');
+    assert.match(await page.locator('.pk-read').innerText(), /^Brick 1: /);
+    // Enter keeps the brick, the same key again lets it go; Space does the same
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    assert.equal(await page.locator('.pk-b.is-on').count(), 1);
+    assert.equal(await page.locator('.pk-b.is-on').getAttribute('data-n'), '2');
+    assert.equal(await page.locator('.pk-b[data-n="2"]').getAttribute('aria-pressed'), 'true');
+    await page.keyboard.press('End');
+    assert.match(await page.locator('.pk-read').innerText(), /^Brick 96: /, 'the brick under the focus first');
+    await page.keyboard.press('Home');
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Space');
+    assert.equal(await page.locator('.pk-b.is-on').count(), 0);
+    assert.equal(await page.locator('.pk-b[data-n="2"]').getAttribute('aria-pressed'), 'false');
+    // one Tab leaves the pack for the next control, and the readout goes back to what is kept
+    await page.keyboard.press('Tab');
+    assert.equal(await page.evaluate(() => !!document.activeElement?.closest?.('.pk-b')), false);
+    assert.equal(await page.locator('.pk-read').innerText(), 'Point at, tap or focus a brick for its voltage.');
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally { await browser.close(); await server.stop(); }
+});
+
+test('a delta that changes nothing the card shows draws nothing again; a new state does', { skip, timeout: 180000 }, async () => {
+  const server = await devServer(['--freeze-clock', '--now-scene', 'asleep']);
+  const browser = await playwright.chromium.launch();
+  try {
+    const { page, context, errors } = await open(browser, server.origin, 'c1', {
+      prepare: (p) => p.addInitScript(() => {
+        // a stream the test drives by hand: window.__emit('now', { car, now })
+        const listeners = new Map();
+        window.__emit = (type, data) => { for (const f of listeners.get(type) || []) f({ data: JSON.stringify(data), lastEventId: '' }); };
+        window.EventSource = class {
+          constructor() { setTimeout(() => window.__emit('open', null), 0); }
+          addEventListener(type, f) { listeners.set(type, [...(listeners.get(type) || []), f]); }
+          close() {}
+        };
+      }),
+    });
+    const c = await page.evaluate(card);
+    assert.match(c.text, /The car is asleep: these are the voltages it sent last/);
+    await page.evaluate(() => {
+      window.__changes = 0;
+      new MutationObserver((list) => { window.__changes += list.length; }).observe(document.querySelector('.bat-pack'), { subtree: true, childList: true, characterData: true, attributes: true });
+    });
+    // twenty seconds of the car driving off to nowhere: its speed and position, no bricks, no state
+    await page.evaluate(() => { for (let i = 0; i < 20; i++) window.__emit('now', { car: 'c1', now: { at_ms: 1_000_000 + i, drive: { speed_kmh: { value: i, at_ms: 1_000_000 + i } } } }); });
+    await page.waitForTimeout(300);
+    assert.equal(await page.evaluate(() => window.__changes), 0, 'the summary, the side label and the status line were left alone');
+    // the car wakes up: that is a change to show
+    await page.evaluate(() => window.__emit('now', { car: 'c1', now: { state: 'parked' } }));
+    await page.waitForTimeout(300);
+    assert.ok(await page.evaluate(() => window.__changes) > 0, 'a new state is drawn');
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally { await browser.close(); await server.stop(); }
+});

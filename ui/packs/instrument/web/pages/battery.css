@@ -272,6 +272,7 @@
 .pk-b.is-min { box-shadow: 0 0 0 round(2px, var(--e)) var(--snow); }
 .pk-b.is-max { box-shadow: 0 0 0 round(2px, var(--e)) var(--danger); }
 .pk-b.is-on { outline: round(2px, var(--e)) solid var(--text); outline-offset: round(2px, var(--e)); z-index: 1; }
+.pk-b:focus-visible { outline: round(2px, var(--e)) solid var(--live); outline-offset: round(2px, var(--e)); z-index: 2; }
 .pk-key { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.5rem, var(--e)) round(1.25rem, var(--e)); font-size: max(0.78125rem, var(--fs-floor)); color: var(--text-2); }
 .pk-scale { display: inline-flex; align-items: center; gap: round(0.5rem, var(--e)); font-variant-numeric: tabular-nums; }
 .pk-ramp { display: inline-block; width: round(6rem, var(--e)); height: round(0.625rem, var(--e)); border-radius: 99px; box-shadow: inset 0 0 0 1px var(--line);

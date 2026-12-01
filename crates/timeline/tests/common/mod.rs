@@ -253,8 +253,14 @@ impl Bench {
         for ((name, want), got) in values.iter().zip(&back) {
             assert!((want - got).abs() < 1e-6, "{name}: {want} encodes as {got}");
         }
+        self.send_bytes(t_s, bus, id, &bytes);
+    }
+
+    /// One frame of message `id` on `can<bus>` at `t_s` seconds after [`T0`], with these payload bytes as they are
+    /// (for a test that must not depend on how the DBC names the signals).
+    pub fn send_bytes(&mut self, t_s: f64, bus: u8, id: u32, bytes: &[u8]) {
         let mut data = [0u8; 64];
-        data[..bytes.len()].copy_from_slice(&bytes);
+        data[..bytes.len()].copy_from_slice(bytes);
         let frame = logfmt::Frame {
             time_us: T0 * 1000 + (t_s * 1e6) as u64,
             bus,

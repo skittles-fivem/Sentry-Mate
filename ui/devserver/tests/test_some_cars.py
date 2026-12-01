@@ -528,12 +528,21 @@ class SomeCars(ServerCase):
         self.a.error("GET", "/api/v1/cars/c2/now", 404, "no_such_car")
         c2 = self.c.get("/api/v1/cars/c2/now")["bricks"]
         self.assertEqual(c2["count"], 106)
-        theirs = read_events(self.server.port, self.a.cookie, lambda ev: nows_for(ev, "c1"), seconds=8)
+        from .test_live_events import Ticking
+
+        # (read until their own car's second frame: a tick sends each car's first full Now in turn, c1 before c2, so
+        # by a later tick any frame of c2 that was let through is in what was read)
+        with Ticking(self.server.app, 5_000):
+            theirs = read_events(self.server.port, self.a.cookie, lambda ev: len(nows_for(ev, "c1")) >= 2, seconds=12)
         mine = nows_for(theirs, "c1")
-        self.assertTrue(mine, "their own car's Now")
+        self.assertGreaterEqual(len(mine), 2, "their own car's Now, whole and then changed")
         self.assertEqual(mine[0]["bricks"]["count"], 96)
+        self.assertEqual([e["data"]["car"] for e in theirs if e["event"] == "now"], ["c1"] * len(mine))
         self.assertEqual(nows_for(theirs, "c2"), [])
-        self.assertNotIn(json.dumps(c2["v"][:12]), json.dumps(theirs))
+        # (nothing of its pack in any frame: its count, nor a voltage the way the frames write them)
+        self.assertNotIn('"count": 106', json.dumps(theirs))
+        self.assertNotIn(json.dumps(c2["v"][0]), json.dumps(theirs))
+        self.assertNotIn(json.dumps(c2["v"][5]), json.dumps(theirs))
 
 
 class SomeCarsAccounts(ServerCase):

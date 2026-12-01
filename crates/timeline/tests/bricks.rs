@@ -17,11 +17,17 @@ fn volts_of(n: usize) -> f64 {
     f64::from(raw(n)) / 10_000.0
 }
 
-/// One page of 0x401 at `t_s`: the three bricks of `page`, each as `volts` says (V).
+/// One page of 0x401 at `t_s`, built from raw bytes (so it does not depend on how the DBC names the signals): the
+/// page number in byte 0 and bricks `3 * page` to `3 * page + 2` (0 for the first) at bits 16, 32 and 48, each as
+/// `volts` says (V, in 0.1 mV).
 fn page(b: &mut Bench, t_s: f64, page: usize, volts: impl Fn(usize) -> f64) {
-    let names: Vec<String> = (0..3).map(|i| format!("Brick{}", 3 * page + i)).collect();
-    let values: Vec<(&str, f64)> = names.iter().enumerate().map(|(i, n)| (n.as_str(), volts(3 * page + i))).collect();
-    b.send(t_s, 0, 0x401, &values);
+    let mut bytes = [0u8; 8];
+    bytes[0] = page as u8;
+    for i in 0..3 {
+        let raw = (volts(3 * page + i) * 10_000.0).round() as u16;
+        bytes[2 + 2 * i..4 + 2 * i].copy_from_slice(&raw.to_le_bytes());
+    }
+    b.send_bytes(t_s, 0, 0x401, &bytes);
 }
 
 /// A log of `seconds` + 1 seconds, each with a frame of its own (so each has a sample); `frames` sends what the log
@@ -62,6 +68,27 @@ fn a_logs_brick_pages_give_each_brick_its_newest_voltage_and_time() {
     assert_eq!(k.v[3], Some((raw(3), T0 + 1_500)));
     assert_eq!(k.v[95], Some((raw(95), T0 + 1_500)));
     assert_eq!(k.newest_ms(), Some(T0 + 8_500));
+}
+
+#[test]
+fn a_page_gives_its_bricks_by_bit_place_even_where_the_dbc_names_them_in_another_order() {
+    // the DBC's page 11 has `Brick34` at bit 16 and `Brick33` at bit 32; every page puts its lowest brick first
+    let samples = log(4, |b, s| {
+        if s == 1 {
+            let mut bytes = [0u8; 8];
+            bytes[0] = 11;
+            for (i, raw) in [39_100u16, 39_200, 39_300].into_iter().enumerate() {
+                bytes[2 + 2 * i..4 + 2 * i].copy_from_slice(&raw.to_le_bytes());
+            }
+            b.send_bytes(1.5, 0, 0x401, &bytes);
+        }
+    });
+    let k = samples.values().last().unwrap().extra.bricks.as_deref().unwrap();
+    // page 11: bricks 34, 35 and 36 (indexes 33 to 35) at bits 16, 32 and 48
+    assert_eq!(k.v[33], Some((39_100, T0 + 1_500)), "brick 34 is bits 16 to 31");
+    assert_eq!(k.v[34], Some((39_200, T0 + 1_500)), "brick 35 is bits 32 to 47");
+    assert_eq!(k.v[35], Some((39_300, T0 + 1_500)), "brick 36 is bits 48 to 63");
+    assert!(k.v[..33].iter().all(Option::is_none));
 }
 
 #[test]
