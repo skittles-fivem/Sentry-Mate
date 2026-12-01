@@ -155,7 +155,7 @@ fn a_storage_cursor_made_in_one_viewers_zone_is_refused_in_anothers() {
     assert!(page(Some(AUCKLAND), Some(next.clone())).is_ok(), "the same zone takes it");
     for other in [Some(LOS_ANGELES), None] {
         let r = page(other, Some(next.clone()));
-        let Err(query::QueryError::Invalid { fields }) = r else { panic!("{other:?}: {r:?}") };
+        let Err(query::QueryError::BadInput { fields }) = r else { panic!("{other:?}: {r:?}") };
         assert!(fields.contains_key("after"), "{fields:?}");
     }
 }
