@@ -55,7 +55,7 @@ fn ended_with_queue() -> FullRecord {
         1_000,
     );
     r.cancel = true;
-    r.queue(vec![(902, owner("b"))], Reason::Owner, Some("b".into()), 2_000);
+    r.queue(vec![(902, owner("b"))], false, Reason::Owner, Some("b".into()), None, 2_000);
     r.end_at(FullStatus::Cancelled, 3_000);
     r
 }

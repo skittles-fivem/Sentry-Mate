@@ -424,6 +424,13 @@ pub struct FullRecord {
     /// Who asked for the asks kept (`queued`; the first admin's): the next run's `by`, never this one's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_by: Option<String>,
+    /// The asks kept were of every car: the next run's `all`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued_all: bool,
+    /// What holds the next run (the first ask's, a new version's grace, as a run of it planned alone would wait; gone
+    /// once an admin asks, as for a run under way).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_hold: Option<Hold>,
     /// The days counted when the car under way began (the cars before it).
     #[serde(default)]
     pub car_base_days: u64,
@@ -499,6 +506,8 @@ impl FullRecord {
             parts,
             queued: Vec::new(),
             queued_by: None,
+            queued_all: false,
+            queued_hold: None,
             car_base_days: 0,
         }
     }
@@ -510,7 +519,16 @@ impl FullRecord {
             return None;
         }
         let first = self.queued.iter().min_by_key(|p| p.taken_ms)?;
-        let mut r = FullRecord::begin(id, Vec::new(), false, first.reason, self.queued_by.clone(), None, version, now);
+        let mut r = FullRecord::begin(
+            id,
+            Vec::new(),
+            self.queued_all,
+            first.reason,
+            self.queued_by.clone(),
+            self.queued_hold,
+            version,
+            now,
+        );
         r.cars = self.queued.iter().map(|p| p.car).collect();
         r.parts = self.queued.clone();
         for p in &r.parts {
@@ -555,8 +573,23 @@ impl FullRecord {
         }
     }
 
-    /// Keeps an ask that came while it is being cancelled (at `now`), for the next run.
-    pub fn queue(&mut self, asks: Vec<(CarId, Vec<Cause>)>, reason: Reason, by: Option<String>, now: u64) {
+    /// Keeps an ask that came while it is being cancelled (at `now`), for the next run: of every car (`all`), held
+    /// (`hold`) as it would have started alone, the first ask's hold kept until an admin asks.
+    pub fn queue(
+        &mut self,
+        asks: Vec<(CarId, Vec<Cause>)>,
+        all: bool,
+        reason: Reason,
+        by: Option<String>,
+        hold: Option<Hold>,
+        now: u64,
+    ) {
+        if self.queued.is_empty() {
+            self.queued_hold = hold;
+        } else if reason == Reason::Owner {
+            self.queued_hold = None;
+        }
+        self.queued_all |= all;
         for (car, causes) in asks {
             match self.queued.iter_mut().find(|p| p.car == car) {
                 Some(p) => {
@@ -1243,7 +1276,7 @@ impl Engine {
         {
             if r.cancel {
                 // one stopping is not joined (the ask would end with it): it starts the next run once it has ended
-                r.queue(asks, reason, by, now);
+                r.queue(asks, all, reason, by, hold, now);
                 self.full_put(&r)?;
                 return Ok(self.full_rebuild_status()?.unwrap_or(r));
             }
@@ -2955,16 +2988,33 @@ mod tests {
         let ask = |c: CarId, who: &str| vec![(c, vec![Cause::owner(Some(who))])];
         let mut r = FullRecord::begin(1, vec![(1, Vec::new())], false, Reason::Version, None, None, "v".into(), 10);
         r.cancel = true;
-        r.queue(ask(2, "b"), Reason::Owner, Some("b".into()), 20);
+        r.queue(ask(2, "b"), false, Reason::Owner, Some("b".into()), None, 20);
         assert_eq!(r.by, None, "the version's run was started by no one");
         assert_eq!(r.from_queue(2, "v".into(), 30).and_then(|n| n.by).as_deref(), Some("b"));
 
         let mut r = FullRecord::begin(1, ask(1, "a"), false, Reason::Owner, Some("a".into()), None, "v".into(), 10);
         r.cancel = true;
-        r.queue(ask(2, "b"), Reason::Owner, Some("b".into()), 20);
-        r.queue(ask(3, "c"), Reason::Owner, Some("c".into()), 25);
+        r.queue(ask(2, "b"), false, Reason::Owner, Some("b".into()), None, 20);
+        r.queue(ask(3, "c"), false, Reason::Owner, Some("c".into()), None, 25);
         assert_eq!(r.by.as_deref(), Some("a"));
         assert_eq!(r.from_queue(2, "v".into(), 30).and_then(|n| n.by).as_deref(), Some("b"), "the first asker's");
+    }
+
+    /// The run of asks kept while a run is being cancelled is of every car when one of them was, and waits as the
+    /// first would have alone (a new version's grace), until an admin asks.
+    #[test]
+    fn asks_kept_while_a_run_is_cancelled_keep_their_scope_and_hold() {
+        let grace = Hold { kind: HoldKind::Grace, until_ms: Some(1_000) };
+        let mut r = FullRecord::begin(1, vec![(1, Vec::new())], false, Reason::Owner, None, None, "v".into(), 10);
+        r.cancel = true;
+        r.queue(vec![(2, Vec::new()), (3, Vec::new())], true, Reason::Version, None, Some(grace), 20);
+        let next = r.from_queue(2, "v".into(), 30).expect("a next run");
+        assert!(next.all, "of every car");
+        assert!(next.held(30), "it waits its grace: {:?}", next.hold);
+        assert_eq!(next.hold, Some(grace));
+        r.queue(vec![(3, Vec::new())], false, Reason::Owner, Some("b".into()), None, 25);
+        let next = r.from_queue(2, "v".into(), 30).expect("a next run");
+        assert!(next.all && next.hold.is_none(), "an admin's ask has it start: {:?}", next.hold);
     }
 
     #[test]

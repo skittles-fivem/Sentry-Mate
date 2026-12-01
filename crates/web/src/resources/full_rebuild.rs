@@ -968,7 +968,7 @@ mod tests {
                         cars.iter().map(|c| (*c, vec![Cause::owner(Some("root"))])).collect();
                     let by = Some("root".to_string());
                     match &mut self.r {
-                        Some(r) if r.running() && r.cancel => r.queue(asks, Reason::Owner, by, t),
+                        Some(r) if r.running() && r.cancel => r.queue(asks, *all, Reason::Owner, by, None, t),
                         Some(r) if r.running() => r.take_in(asks, *all, Reason::Owner, by, t),
                         _ => {
                             self.ids += 1;

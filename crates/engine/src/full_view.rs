@@ -107,6 +107,8 @@ fn project(r: &FullRecord, seg: &[usize]) -> FullRecord {
     let mut v = r.clone();
     v.queued = Vec::new();
     v.queued_by = None;
+    v.queued_all = false;
+    v.queued_hold = None;
     v.all = false;
     v.cars = parts.iter().map(|p| p.car).collect();
     v.parts = parts.iter().map(|p| (*p).clone()).collect();
@@ -189,7 +191,8 @@ fn project(r: &FullRecord, seg: &[usize]) -> FullRecord {
 fn queued_run(r: &FullRecord, parts: Vec<CarPart>) -> FullRecord {
     let refs: Vec<&CarPart> = parts.iter().collect();
     let first = refs.iter().min_by_key(|p| p.taken_ms).map(|p| (p.taken_ms, p.reason));
-    let mut v = FullRecord::begin(0, Vec::new(), false, r.reason, None, None, r.version.clone(), r.started_ms);
+    // (held as it will start: a new version's grace)
+    let mut v = FullRecord::begin(0, Vec::new(), false, r.reason, None, r.queued_hold, r.version.clone(), r.started_ms);
     v.id = r.id;
     v.causes = causes_of(&refs);
     v.cars = parts.iter().map(|p| p.car).collect();
