@@ -47,7 +47,7 @@ def _all_strings(obj, out):
 
 
 # served as the real server does (docs/ui-api.md names it in prose, "Asking again before a change", with no row of its own)
-UNLISTED = {("DELETE", "/api/v1/accounts/{account}/two-step")}
+UNLISTED: set = set()
 
 
 class Contract(ServerCase):
@@ -265,6 +265,12 @@ class Contract(ServerCase):
                     "Upload-SHA256": hashlib.sha256(data).hexdigest(),
                     "Content-Type": "application/offset+octet-stream"}
 
+        def two_step_off():
+            # (an account whose two-step sign-in is on: the dev server's store says so, no app needed)
+            self.server.app.store.accounts[ctx["account"]]["two_step"] = True
+            return (self.fill("/api/v1/accounts/{account}/two-step", account=ctx["account"]),
+                    {"confirm_password": "sentry-mate-dev"}, None)
+
         return [
             ("PATCH", "/api/v1/me/preferences", lambda: (None, {"theme": "dark"}, None)),
             ("POST", "/api/v1/accounts", lambda: (None, {"name": "contract-watch", "password": "contract-pass-1",
@@ -273,6 +279,7 @@ class Contract(ServerCase):
             ("PATCH", "/api/v1/accounts/{account}",
              lambda: (self.fill("/api/v1/accounts/{account}", account=ctx["account"]),
                       {"version": 1, "name": "contract-watch-2"}, None)),
+            ("DELETE", "/api/v1/accounts/{account}/two-step", two_step_off),
             ("DELETE", "/api/v1/accounts/{account}",
              lambda: (self.fill("/api/v1/accounts/{account}", account=ctx["account"]),
                       {"confirm_password": "sentry-mate-dev"}, None)),
