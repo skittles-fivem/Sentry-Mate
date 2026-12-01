@@ -47,6 +47,7 @@ pub mod compact;
 pub mod costs;
 pub mod firmware;
 pub mod full;
+pub mod full_view;
 pub mod gps_fit;
 pub mod gps_fit_runs;
 mod health;

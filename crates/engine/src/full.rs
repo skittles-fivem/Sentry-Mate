@@ -272,6 +272,45 @@ pub struct FullError {
     pub at_ms: u64,
 }
 
+/// One car of a run ([`FullRecord::parts`], in the order of its `cars`): when and why it was taken in, and how it
+/// ended. What a run shows an account that does not see every car is made of its cars' parts alone
+/// ([`crate::full_view`]): a run of their cars alone, whatever other cars the run holds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CarPart {
+    pub car: CarId,
+    /// When the ask that took it in came (the run's start for a car it held from the start).
+    pub taken_ms: u64,
+    /// Why it was taken in (its first ask's).
+    pub reason: Reason,
+    /// The asks that took it in, each once.
+    #[serde(default)]
+    pub causes: Vec<Cause>,
+    /// How it ended (`None` while it is still to do).
+    #[serde(default)]
+    pub end: Option<PartEnd>,
+    /// The audit log has its end.
+    #[serde(default)]
+    pub audited_end: bool,
+}
+
+/// How a car's part of a run ended, and its own counts then (as [`FullRecord`]'s, of that car alone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartEnd {
+    /// `Done` (switched, or a car removed meanwhile), `Failed` (the run failed on it), `Cancelled` (the run was
+    /// cancelled or failed before it was done).
+    pub status: FullStatus,
+    pub at_ms: u64,
+    pub logs_done: u64,
+    pub logs_total: u64,
+    pub logs_failed: u64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub days_done: u64,
+    pub days_total: u64,
+    /// The run's last progress when it ended (the car's own).
+    pub last_progress_ms: u64,
+}
+
 /// What a car's history looked like when its shadow was started, to tell what changed meanwhile.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Seed {
@@ -375,9 +414,290 @@ pub struct FullRecord {
     /// was not kept; starting it again finishes the switch.
     #[serde(default)]
     pub switch_unfinished: bool,
+    /// Each car of `cars`, in the same order ([`CarPart`]).
+    #[serde(default)]
+    pub parts: Vec<CarPart>,
+    /// The asks taken while it was being cancelled: they start the next run once it has ended (an ask is never
+    /// refused for a run under way, which would tell whoever asked of it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued: Vec<CarPart>,
+    /// The days counted when the car under way began (the cars before it).
+    #[serde(default)]
+    pub car_base_days: u64,
 }
 
 impl FullRecord {
+    /// A new run of these asks (each car with its causes), started at `now`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin(
+        id: u64,
+        asks: Vec<(CarId, Vec<Cause>)>,
+        all: bool,
+        reason: Reason,
+        by: Option<String>,
+        hold: Option<Hold>,
+        version: String,
+        now: u64,
+    ) -> FullRecord {
+        let mut causes = Vec::new();
+        for (_, cs) in &asks {
+            for c in cs {
+                Cause::add(&mut causes, c.clone());
+            }
+        }
+        let parts: Vec<CarPart> = asks
+            .into_iter()
+            .map(|(car, causes)| CarPart { car, taken_ms: now, reason, causes, end: None, audited_end: false })
+            .collect();
+        FullRecord {
+            id,
+            all,
+            cars: parts.iter().map(|p| p.car).collect(),
+            index: 0,
+            phase: Phase::Queued,
+            status: FullStatus::Running,
+            reason,
+            by,
+            version,
+            started_ms: now,
+            finished_ms: None,
+            car_started_ms: now,
+            phase_started_ms: now,
+            logs_done: 0,
+            logs_total: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            days_done: 0,
+            days_total: 0,
+            bytes_copied: 0,
+            base_logs: 0,
+            base_bytes: 0,
+            base_days: 0,
+            car_base_logs: 0,
+            car_base_bytes: 0,
+            car_base_failed: 0,
+            last_progress_ms: now,
+            logs_failed: 0,
+            errors: Vec::new(),
+            error: None,
+            cancel: false,
+            audited_end: false,
+            seed: Seed::default(),
+            causes,
+            hold,
+            fail_at: None,
+            switch_redo: false,
+            switch_step: None,
+            switch_waiting_for: None,
+            switch_bytes: 0,
+            switch_attempts: 0,
+            retry_at_ms: None,
+            switch_unfinished: false,
+            parts,
+            queued: Vec::new(),
+            car_base_days: 0,
+        }
+    }
+
+    /// The next run, of the asks taken while this one was being cancelled (`None`: there were none). Each car keeps
+    /// when and why it was taken in.
+    pub fn from_queue(&self, id: u64, version: String, now: u64) -> Option<FullRecord> {
+        if self.queued.is_empty() {
+            return None;
+        }
+        let first = self.queued.iter().min_by_key(|p| p.taken_ms)?;
+        let mut r = FullRecord::begin(id, Vec::new(), false, first.reason, self.by.clone(), None, version, now);
+        r.cars = self.queued.iter().map(|p| p.car).collect();
+        r.parts = self.queued.clone();
+        for p in &r.parts {
+            for c in &p.causes {
+                Cause::add(&mut r.causes, c.clone());
+            }
+        }
+        Some(r)
+    }
+
+    /// Takes an ask in while it runs (at `now`): each car not still to do is added (one this run did already is
+    /// done again, as a run of its own would do it: a new version's ask names only cars out of date), and the
+    /// causes noted on each car asked for. An admin's ask has it go on now.
+    pub fn take_in(&mut self, asks: Vec<(CarId, Vec<Cause>)>, all: bool, reason: Reason, by: Option<String>, now: u64) {
+        self.mend_parts();
+        let left = self.index.min(self.cars.len());
+        for (car, causes) in asks {
+            for c in &causes {
+                Cause::add(&mut self.causes, c.clone());
+            }
+            let pending = (left..self.cars.len()).find(|i| self.cars[*i] == car);
+            match pending {
+                Some(i) => {
+                    for c in causes {
+                        Cause::add(&mut self.parts[i].causes, c);
+                    }
+                }
+                None => {
+                    self.cars.push(car);
+                    self.parts.push(CarPart { car, taken_ms: now, reason, causes, end: None, audited_end: false });
+                }
+            }
+        }
+        self.all |= all;
+        if reason == Reason::Owner {
+            if self.by.is_none() {
+                self.by = by;
+            }
+            // an admin's ask: it goes on now (a switch waiting to be tried again too)
+            self.hold = None;
+            self.retry_at_ms = None;
+        }
+    }
+
+    /// Keeps an ask that came while it is being cancelled (at `now`), for the next run.
+    pub fn queue(&mut self, asks: Vec<(CarId, Vec<Cause>)>, reason: Reason, by: Option<String>, now: u64) {
+        for (car, causes) in asks {
+            match self.queued.iter_mut().find(|p| p.car == car) {
+                Some(p) => {
+                    for c in causes {
+                        Cause::add(&mut p.causes, c);
+                    }
+                }
+                None => self.queued.push(CarPart { car, taken_ms: now, reason, causes, end: None, audited_end: false }),
+            }
+        }
+        if self.by.is_none() && reason == Reason::Owner {
+            self.by = by;
+        }
+    }
+
+    /// The parts of a record kept before cars had them: each car taken in at the run's start, for its reason and
+    /// causes; the cars before the one under way done, the rest ended as the run did (once it ended).
+    pub(crate) fn mend_parts(&mut self) {
+        while self.parts.len() < self.cars.len() {
+            let i = self.parts.len();
+            let status = if i < self.index {
+                Some(FullStatus::Done)
+            } else if self.running() {
+                None
+            } else if self.status == FullStatus::Done || (i == self.index && self.status == FullStatus::Failed) {
+                Some(self.status)
+            } else {
+                Some(FullStatus::Cancelled)
+            };
+            let at_ms = if i < self.index { self.started_ms } else { self.finished_ms.unwrap_or(self.started_ms) };
+            self.parts.push(CarPart {
+                car: self.cars[i],
+                taken_ms: self.started_ms,
+                reason: self.reason,
+                causes: self.causes.clone(),
+                end: status.map(|status| PartEnd {
+                    status,
+                    at_ms,
+                    logs_done: 0,
+                    logs_total: 0,
+                    logs_failed: 0,
+                    bytes_done: 0,
+                    bytes_total: 0,
+                    days_done: 0,
+                    days_total: 0,
+                    last_progress_ms: at_ms,
+                }),
+                // (a car done before is not told again; one still to do is when it ends)
+                audited_end: status.is_some() && (i < self.index || self.audited_end),
+            });
+        }
+        self.parts.truncate(self.cars.len());
+    }
+
+    /// The car under way's own counts (on top of the cars before it), as its part would end `status` at `now`.
+    fn part_end(&self, status: FullStatus, now: u64) -> PartEnd {
+        PartEnd {
+            status,
+            at_ms: now,
+            logs_done: self.logs_done.saturating_sub(self.car_base_logs),
+            logs_total: self.logs_total.saturating_sub(self.car_base_logs),
+            logs_failed: self.logs_failed.saturating_sub(self.car_base_failed),
+            bytes_done: self.bytes_done.saturating_sub(self.car_base_bytes),
+            bytes_total: self.bytes_total.saturating_sub(self.car_base_bytes),
+            days_done: self.days_done.saturating_sub(self.car_base_days),
+            days_total: self.days_total.saturating_sub(self.car_base_days),
+            last_progress_ms: self.last_progress_ms,
+        }
+    }
+
+    /// The car under way is done (switched, or removed meanwhile): its part ends, the record moves on to the next
+    /// car (the counts go on adding up over the cars).
+    pub fn next_car_at(&mut self, now: u64) {
+        self.mend_parts();
+        let end = self.part_end(FullStatus::Done, now);
+        if let Some(p) = self.parts.get_mut(self.index)
+            && p.end.is_none()
+        {
+            p.end = Some(end);
+        }
+        self.index += 1;
+        self.phase = Phase::Queued;
+        self.car_started_ms = now;
+        self.phase_started_ms = now;
+        self.bytes_copied = 0;
+        self.car_base_logs = self.logs_done;
+        self.car_base_bytes = self.bytes_done;
+        self.car_base_failed = self.logs_failed;
+        self.car_base_days = self.days_done;
+        self.switch_redo = false;
+        self.switch_step = None;
+        self.switch_waiting_for = None;
+        self.switch_bytes = 0;
+        self.switch_attempts = 0;
+        self.retry_at_ms = None;
+    }
+
+    /// The car under way goes on to `phase` at `now`.
+    pub fn phase_at(&mut self, phase: Phase, now: u64) {
+        self.phase_started_ms = now;
+        self.last_progress_ms = now;
+        self.switch_waiting_for = None;
+        self.base_logs = self.logs_done;
+        self.base_bytes = self.bytes_done;
+        // (a restart in the days works out all the car's days again: counted from where the car's began)
+        if self.phase != phase || phase != Phase::Days {
+            self.base_days = self.days_done;
+        }
+        self.phase = phase;
+    }
+
+    /// The run ends `status` at `now`: the car under way's part ends so too (cancelled for a run done), the cars
+    /// still to do cancelled.
+    pub fn end_at(&mut self, status: FullStatus, now: u64) {
+        self.mend_parts();
+        self.status = status;
+        self.finished_ms = Some(now);
+        let current = self.part_end(if status == FullStatus::Done { FullStatus::Cancelled } else { status }, now);
+        let index = self.index;
+        for (i, p) in self.parts.iter_mut().enumerate().skip(index) {
+            if p.end.is_none() {
+                p.end = Some(if i == index {
+                    current
+                } else {
+                    PartEnd {
+                        status: FullStatus::Cancelled,
+                        at_ms: now,
+                        logs_done: 0,
+                        logs_total: 0,
+                        logs_failed: 0,
+                        bytes_done: 0,
+                        bytes_total: 0,
+                        days_done: 0,
+                        days_total: 0,
+                        last_progress_ms: now,
+                    }
+                });
+            }
+        }
+    }
+
+    /// Whether the audit log has its end and each car's.
+    pub fn audited(&self) -> bool {
+        !self.running() && self.audited_end && self.parts.iter().all(|p| p.audited_end)
+    }
     /// Whether it is still under way.
     pub fn running(&self) -> bool {
         self.status == FullStatus::Running
@@ -433,9 +753,11 @@ impl FullRecord {
         }
     }
 
-    /// No progress for [`STALL_MS`] while running.
+    /// No progress for [`STALL_MS`] while running. A car waiting for its turn (queued: the worker takes one car at a
+    /// time) is not stalled; a worker gone says so of its own ([`Engine::full_worker_alive`]).
     pub fn stalled(&self, now: u64) -> bool {
         self.running()
+            && self.phase != Phase::Queued
             && !self.held(now)
             && !self.retry_waits(now)
             && now.saturating_sub(self.last_progress_ms) > STALL_MS
@@ -447,7 +769,8 @@ impl FullRecord {
     }
 
     fn error(&mut self, car: Option<CarId>, log: Option<String>, message: String) {
-        if self.errors.len() < MAX_ERRORS {
+        // (at most so many of each car: another car's errors never push a car's out)
+        if self.errors.iter().filter(|e| e.car == car).count() < MAX_ERRORS {
             self.errors.push(FullError { car, log, message, at_ms: now_ms() });
         }
     }
@@ -462,11 +785,10 @@ pub struct Rates {
     pub eta_ms: Option<u64>,
 }
 
-/// Asking for one while another runs.
+/// Why an ask for one did not start or join one (one under way never refuses it: it is joined, or kept for the run
+/// after one being cancelled).
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
-    #[error("a full rebuild is under way already")]
-    Running(Box<FullRecord>),
     #[error("no such car")]
     NoSuchCar,
     /// A re-dating of the car's stored data is under way ([`crate::rezone`]): it is done first.
@@ -498,21 +820,14 @@ pub(crate) struct Full {
 
 /// The record moves on to the next car (the counts go on adding up over the cars).
 fn next_car(r: &mut FullRecord) {
-    r.index += 1;
-    r.phase = Phase::Queued;
-    r.car_started_ms = now_ms();
-    r.phase_started_ms = now_ms();
-    r.bytes_copied = 0;
-    r.car_base_logs = r.logs_done;
-    r.car_base_bytes = r.bytes_done;
-    r.car_base_failed = r.logs_failed;
-    r.switch_redo = false;
-    r.switch_step = None;
-    r.switch_waiting_for = None;
-    r.switch_bytes = 0;
-    r.switch_attempts = 0;
-    r.retry_at_ms = None;
+    r.next_car_at(now_ms());
 }
+
+/// The cars' last runs (each run that is the last of one of its cars, once): what an account that sees none of the
+/// run under way's cars is shown of the full rebuild ([`Engine::full_rebuild_seen`]).
+const LAST_KEY: &str = "full-last";
+/// The runs that ended and were followed by another before the audit log had their ends.
+const ENDED_KEY: &str = "full-ended";
 
 /// How far the switch under way got, as its folders and shadow tell ([`Engine::full_switch_state`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -700,7 +1015,114 @@ impl Engine {
     }
 
     fn full_get(&self) -> Result<Option<FullRecord>> {
-        records::get(&self.inner.db, NS, KEY)
+        let mut r: Option<FullRecord> = records::get(&self.inner.db, NS, KEY)?;
+        if let Some(r) = &mut r {
+            r.mend_parts();
+        }
+        Ok(r)
+    }
+
+    /// A new record takes the place of `old`, which ended: kept until the audit log has its ends.
+    fn full_replace(&self, old: Option<&FullRecord>, new: &FullRecord) -> Result<()> {
+        if let Some(old) = old.filter(|o| !o.audited()) {
+            let mut ended = self.full_ended_unaudited()?;
+            ended.retain(|x| x.id != old.id);
+            ended.push(old.clone());
+            records::put(&self.inner.db, NS, ENDED_KEY, &ended)?;
+        }
+        self.full_put(new)
+    }
+
+    fn full_ended_unaudited(&self) -> Result<Vec<FullRecord>> {
+        Ok(records::get::<Vec<FullRecord>>(&self.inner.db, NS, ENDED_KEY)?.unwrap_or_default())
+    }
+
+    /// The runs whose ends (or a car's end) the audit log does not have yet: the one under way or the last, and
+    /// those that ended before it.
+    pub fn full_rebuild_to_audit(&self) -> Result<Vec<FullRecord>> {
+        let mut out = self.full_ended_unaudited()?;
+        if let Some(r) = self.full_rebuild_status()?
+            && !r.audited()
+        {
+            out.push(r);
+        }
+        Ok(out)
+    }
+
+    /// The audit log has the end of car `part` (an index into `cars`) of run `id`.
+    pub fn full_rebuild_part_audited(&self, id: u64, part: usize) -> Result<()> {
+        self.full_mark_audited(id, |r| {
+            if let Some(p) = r.parts.get_mut(part) {
+                p.audited_end = true;
+            }
+        })
+    }
+
+    fn full_mark_audited(&self, id: u64, f: impl Fn(&mut FullRecord)) -> Result<()> {
+        let _one = lock(&self.inner.full_start);
+        if let Some(mut r) = self.full_get()?
+            && r.id == id
+        {
+            f(&mut r);
+            self.full_put(&r)?;
+        }
+        let mut ended = self.full_ended_unaudited()?;
+        if ended.iter().any(|x| x.id == id) {
+            for x in ended.iter_mut().filter(|x| x.id == id) {
+                f(x);
+            }
+            ended.retain(|x| !x.audited());
+            records::put(&self.inner.db, NS, ENDED_KEY, &ended)?;
+        }
+        Ok(())
+    }
+
+    /// The full rebuild as an account that sees only the cars `sees` lets through is shown it: a run of their cars
+    /// alone ([`crate::full_view::seen_by`]), or their cars' last run when the one under way holds none of them
+    /// (`None`: none of their cars was ever in one).
+    pub fn full_rebuild_seen(&self, sees: &dyn Fn(CarId) -> bool) -> Result<Option<FullRecord>> {
+        if let Some(r) = self.full_rebuild_status()?
+            && let Some(v) = crate::full_view::seen_by(&r, sees)
+        {
+            return Ok(Some(v));
+        }
+        let last = self.full_last_runs()?.into_iter().filter(|r| r.cars.iter().any(|c| sees(*c))).max_by_key(|r| r.id);
+        Ok(last.and_then(|r| crate::full_view::seen_by(&r, sees)))
+    }
+
+    fn full_last_runs(&self) -> Result<Vec<FullRecord>> {
+        let mut v = records::get::<Vec<FullRecord>>(&self.inner.db, NS, LAST_KEY)?.unwrap_or_default();
+        for r in &mut v {
+            r.mend_parts();
+        }
+        Ok(v)
+    }
+
+    /// Keeps `r` (ended) as the last run of each of its cars; a run that is no car's last any more goes.
+    fn full_keep_last(&self, r: &FullRecord) -> Result<()> {
+        let mut v = self.full_last_runs()?;
+        v.retain(|x| x.id != r.id);
+        v.push(r.clone());
+        let newest = |c: &CarId| v.iter().filter(|x| x.cars.contains(c)).map(|x| x.id).max();
+        let keep: Vec<bool> = v.iter().map(|x| x.cars.iter().any(|c| newest(c) == Some(x.id))).collect();
+        let mut keep = keep.into_iter();
+        v.retain(|_| keep.next().unwrap_or(false));
+        records::put(&self.inner.db, NS, LAST_KEY, &v)
+    }
+
+    /// The last rebuilds as an account that sees only the cars `sees` lets through is shown them, newest first: of
+    /// their cars alone, each run of theirs as its own ([`crate::full_view::entries_seen`]), and the runs of theirs
+    /// that ended in the full rebuild under way, as they would be once it ended.
+    pub fn rebuild_history_seen(&self, sees: &dyn Fn(CarId) -> bool) -> Result<Vec<crate::history::Run>> {
+        let kept = self.rebuild_history()?;
+        let r = self.full_rebuild_status()?;
+        Ok(crate::full_view::history_seen(r.as_ref(), &kept, sees))
+    }
+
+    /// Whether a full rebuild is under way for an account that sees only the cars `sees` lets through (one of
+    /// their cars still to do in it, or asked for while it is being cancelled).
+    pub fn full_rebuild_running_for(&self, sees: &dyn Fn(CarId) -> bool) -> bool {
+        self.full_rebuild_seen(sees).ok().flatten().is_some_and(|r| r.running())
     }
 
     fn full_put(&self, r: &FullRecord) -> Result<()> {
@@ -785,111 +1207,68 @@ impl Engine {
             Reason::Owner => Cause::owner(by.as_deref()),
             Reason::Version => Cause::new("server_update", "Server updated: the logs are decoded differently"),
         };
-        self.full_rebuild_for(cars, all, reason, by, vec![cause], None)
+        let asks = cars.into_iter().map(|c| (c, vec![cause.clone()])).collect();
+        self.full_rebuild_for(asks, all, reason, by, None)
     }
 
-    /// [`Engine::full_rebuild_of`] with its causes, held (`hold`) until it may start. One under way takes the ask in
-    /// (its cars added, its causes noted, started now if it waited) and is returned: two never run one after the
-    /// other for one ask each.
+    /// [`Engine::full_rebuild_of`] with each car's causes, held (`hold`) until it may start. One under way takes
+    /// the ask in (its cars added, its causes noted on each car, started now if it waited) and is returned: two
+    /// never run one after the other for one ask each. One being cancelled keeps the ask for the run that follows
+    /// it, started once it has ended ([`FullRecord::queue`]): an ask is never refused for a run under way.
     pub fn full_rebuild_for(
         &self,
-        cars: Vec<CarId>,
+        asks: Vec<(CarId, Vec<Cause>)>,
         all: bool,
         reason: Reason,
         by: Option<String>,
-        causes: Vec<Cause>,
         hold: Option<Hold>,
     ) -> Result<FullRecord, StartError> {
         self.handle()?;
         // a re-dating of a car's stored data is done first: the rebuild would start from it half moved
-        if let Some(c) = cars.iter().find(|c| self.rezone_pending(**c)) {
+        if let Some((c, _)) = asks.iter().find(|(c, _)| self.rezone_pending(*c)) {
             return Err(StartError::Rezoning(*c));
         }
         let _one = lock(&self.inner.full_start);
-        if let Some(mut r) = self.full_get()?
+        let now = now_ms();
+        let was = self.full_get()?;
+        if let Some(mut r) = was.clone()
             && r.running()
         {
-            // one stopping is not joined: the ask would end with it (asked again once it has ended)
             if r.cancel {
-                return Err(StartError::Running(Box::new(r)));
+                // one stopping is not joined (the ask would end with it): it starts the next run once it has ended
+                r.queue(asks, reason, by, now);
+                self.full_put(&r)?;
+                return Ok(self.full_rebuild_status()?.unwrap_or(r));
             }
-            // the cars this run did not do yet (one it did already is made with this server's decoding)
-            let done: Vec<CarId> = r.cars[..r.index.min(r.cars.len())].to_vec();
-            for c in cars {
-                if !r.cars[r.index.min(r.cars.len())..].contains(&c) && !done.contains(&c) {
-                    r.cars.push(c);
-                }
-            }
-            r.all |= all;
-            for c in causes {
-                Cause::add(&mut r.causes, c);
-            }
-            if reason == Reason::Owner {
-                if r.by.is_none() {
-                    r.by = by;
-                }
-                // an admin's ask: it goes on now (a switch waiting to be tried again too)
-                r.hold = None;
-                r.retry_at_ms = None;
-            }
+            r.take_in(asks, all, reason, by, now);
             self.full_put(&r)?;
             if !r.held(now_ms()) {
                 self.full_spawn();
             }
             return Ok(self.full_rebuild_status()?.unwrap_or(r));
         }
-        let now = now_ms();
-        let id = self.full_get()?.map_or(1, |r| r.id + 1);
-        let r = FullRecord {
-            id,
-            all,
-            cars,
-            index: 0,
-            phase: Phase::Queued,
-            status: FullStatus::Running,
-            reason,
-            by,
-            version: derived_version(),
-            started_ms: now,
-            finished_ms: None,
-            car_started_ms: now,
-            phase_started_ms: now,
-            logs_done: 0,
-            logs_total: 0,
-            bytes_done: 0,
-            bytes_total: 0,
-            days_done: 0,
-            days_total: 0,
-            bytes_copied: 0,
-            base_logs: 0,
-            base_bytes: 0,
-            base_days: 0,
-            car_base_logs: 0,
-            car_base_bytes: 0,
-            car_base_failed: 0,
-            last_progress_ms: now,
-            logs_failed: 0,
-            errors: Vec::new(),
-            error: None,
-            cancel: false,
-            audited_end: false,
-            seed: Seed::default(),
-            causes,
-            hold,
-            fail_at: *lock(&self.inner.full_fail_at),
-            switch_redo: false,
-            switch_step: None,
-            switch_waiting_for: None,
-            switch_bytes: 0,
-            switch_attempts: 0,
-            retry_at_ms: None,
-            switch_unfinished: false,
-        };
-        self.full_put(&r)?;
+        let id = was.as_ref().map_or(1, |r| r.id + 1);
+        let mut r = FullRecord::begin(id, asks, all, reason, by, hold, derived_version(), now);
+        r.fail_at = *lock(&self.inner.full_fail_at);
+        self.full_replace(was.as_ref(), &r)?;
         if !r.held(now) {
             self.full_spawn();
         }
         Ok(r)
+    }
+
+    /// The run that ended (`ended`, written; the start lock held) is followed by the asks it took while it was
+    /// being cancelled, if any: whether a run was started (its worker is the caller's to start, or to go on with).
+    fn full_start_queued(&self, ended: &FullRecord) -> bool {
+        let Some(mut next) = ended.from_queue(ended.id + 1, derived_version(), now_ms()) else { return false };
+        next.fail_at = *lock(&self.inner.full_fail_at);
+        match self.full_replace(Some(ended), &next) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::error!("full rebuild: the run asked for while the last was cancelled was not started: {err}");
+                false
+            }
+        }
     }
 
     /// When the full rebuild under way goes on: now, at a time (tonight), or paused until asked again. A worker on
@@ -977,10 +1356,11 @@ impl Engine {
         if records::get::<String>(&self.inner.db, NS, AUTO_KEY)?.as_deref() == Some(now_v.as_str()) {
             return Ok(None);
         }
-        let causes = self.stale_causes(&stale);
         let every = crate::query::all_cars(self).map_err(|e| crate::Error::Other(e.to_string()))?.len() == stale.len();
         let hold = (grace_ms > 0).then(|| Hold { kind: HoldKind::Grace, until_ms: Some(now_ms() + grace_ms) });
-        let r = self.full_rebuild_for(stale, every, Reason::Version, None, causes, hold)?;
+        // (each car's own causes: a run of some of them alone says only theirs)
+        let asks = stale.iter().map(|c| (*c, self.stale_causes(&[*c]))).collect();
+        let r = self.full_rebuild_for(asks, every, Reason::Version, None, hold)?;
         records::put(&self.inner.db, NS, AUTO_KEY, &now_v)?;
         Ok(Some(r))
     }
@@ -1022,18 +1402,23 @@ impl Engine {
         if !worker && !finish {
             // no worker on it (stopped, or the engine not started): it ends here; the history in use was never
             // touched (a switch under way is finished first, by a worker: below)
-            r.status = FullStatus::Cancelled;
-            r.finished_ms = Some(now_ms());
+            r.end_at(FullStatus::Cancelled, now_ms());
             self.inner.db.remove_shadow(SHADOW)?;
             self.full_ended(&r);
         }
         self.full_put(&r)?;
+        let next = !r.running() && self.full_start_queued(&r);
         if !r.running() {
             self.full_notes_go(&r);
             self.full_left_to_look_at(&r);
         }
         if let Some(j) = job {
             j.cancel_now();
+        }
+        if next {
+            drop(_one);
+            self.full_spawn();
+            return Ok(true);
         }
         if finish {
             // a switch with no worker on it (gone, or waiting to be tried again): finished first, then the run ends
@@ -1046,15 +1431,11 @@ impl Engine {
 
     /// The audit log has a finished full rebuild's end.
     pub fn full_rebuild_audited(&self, id: u64) -> Result<()> {
-        let _one = lock(&self.inner.full_start);
-        if let Some(mut r) = self.full_get()?
-            && r.id == id
-            && !r.running()
-        {
-            r.audited_end = true;
-            self.full_put(&r)?;
-        }
-        Ok(())
+        self.full_mark_audited(id, |r| {
+            if !r.running() {
+                r.audited_end = true;
+            }
+        })
     }
 
     /// Tells the engine that the server is stopping, before its runtime is shut down. The full rebuild's worker is a
@@ -1241,20 +1622,18 @@ impl Engine {
             }
             if r.version != now_v {
                 let stale = self.version_stale();
-                for c in self.stale_causes(&stale) {
-                    Cause::add(&mut r.causes, c);
-                }
-                let left = r.index.min(r.cars.len());
-                for c in stale {
-                    if !r.cars[left..].contains(&c) {
-                        r.cars.push(c);
-                    }
-                }
+                let now = now_ms();
+                // (each car's own causes, noted on it: a car still to do is not taken in again)
+                let asks = stale.iter().map(|c| (*c, self.stale_causes(&[*c]))).collect();
+                r.take_in(asks, false, Reason::Version, None, now);
                 r.version = now_v.clone();
                 if r.phase == Phase::Switching {
-                    // its switch is finished as it was, and the car made again after the others
-                    if let Some(c) = r.car() {
+                    // its switch is finished as it was, and the car made again after the others (as it was taken in)
+                    if let Some(c) = r.car()
+                        && let Some(p) = r.parts.get(r.index).cloned()
+                    {
                         r.cars.push(c);
+                        r.parts.push(p);
                     }
                 } else {
                     // the car under way was being decoded by the old server: started again from its copy
@@ -1282,7 +1661,12 @@ impl Engine {
     fn full_ended(&self, r: &FullRecord) {
         // a re-dating refused while it ran carries on now
         self.rezone_resume();
+        // (each car's last run: what an account that sees none of the next run's cars is shown)
+        if let Err(err) = self.full_keep_last(r) {
+            tracing::warn!("full rebuild: the cars' last run could not be kept: {err}");
+        }
         self.note_rebuild(crate::history::Run {
+            parts: r.parts.clone(),
             kind: "full".into(),
             cars: r.cars.clone(),
             all: r.all,
@@ -1369,10 +1753,11 @@ impl Engine {
                             tracing::error!("full rebuild: {why}");
                             if e.full_get().ok().flatten().is_some_and(|r| r.running() && r.phase == Phase::Switching) {
                                 e.full_retry_later(&why, switch);
+                                false
                             } else {
                                 e.full_failed(&why, false);
+                                e.full_next_queued()
                             }
-                            false
                         }
                         Outcome::Err(err) if switch != SwitchState::Untouched => {
                             e.full_retry_later(&err.to_string(), switch);
@@ -1380,7 +1765,7 @@ impl Engine {
                         }
                         Outcome::Err(err) => {
                             e.full_failed(&err.to_string(), false);
-                            false
+                            e.full_next_queued()
                         }
                         // (a cancel that came in as a pause left the worker: the run is ended cancelled, not left paused)
                         Outcome::Ok => e.full_get().ok().flatten().is_some_and(|r| {
@@ -1397,6 +1782,13 @@ impl Engine {
                 }
             }
         });
+    }
+
+    /// Whether a run follows the one that just failed (the asks it took while it was being cancelled), to go on with.
+    fn full_next_queued(&self) -> bool {
+        // (not when its failure could not be written: the record still says running, tried again later)
+        now_ms() >= lock(&self.inner.full).put_failed_until
+            && self.full_get().ok().flatten().is_some_and(|r| r.running() && !r.held(now_ms()))
     }
 
     /// Whether the switch under way may have touched the car's folder: a switch's note is pending, the shadow is
@@ -1491,8 +1883,7 @@ impl Engine {
                 };
                 r.error(car, None, why.clone());
                 r.error = Some(why);
-                r.status = FullStatus::Failed;
-                r.finished_ms = Some(now_ms());
+                r.end_at(FullStatus::Failed, now_ms());
                 r.retry_at_ms = None;
                 // (the rebuilds' history first, as in [`Engine::full_end`])
                 self.full_ended(&r);
@@ -1512,12 +1903,15 @@ impl Engine {
                 return;
             }
         }
-        if touched {
-            return;
-        }
         // the history in use was never touched: only the shadow goes
-        if let Err(err) = self.inner.db.remove_shadow(SHADOW) {
+        if !touched && let Err(err) = self.inner.db.remove_shadow(SHADOW) {
             tracing::warn!("full rebuild: its shadow could not be removed: {err}");
+        }
+        // the asks taken while it was being cancelled: the next run (started by the worker that ends here)
+        if let Ok(Some(r)) = self.full_get()
+            && !r.running()
+        {
+            self.full_start_queued(&r);
         }
     }
 
@@ -1571,30 +1965,20 @@ impl Engine {
         let mut r = self
             .full_rebuild_status()?
             .ok_or_else(|| crate::Error::Other("the full rebuild's record is gone".into()))?;
-        r.status = status;
-        r.finished_ms = Some(now_ms());
+        r.end_at(status, now_ms());
         self.full_ended(&r);
         self.full_put(&r)?;
         self.full_notes_go(&r);
         if status != FullStatus::Done {
             self.full_left_to_look_at(&r);
         }
+        // the asks taken while it was being cancelled: the next run, which this worker goes on with
+        self.full_start_queued(&r);
         Ok(r)
     }
 
     fn full_phase(&self, phase: Phase) -> Result<FullRecord> {
-        let r = self.full_edit(|r| {
-            r.phase_started_ms = now_ms();
-            r.last_progress_ms = now_ms();
-            r.switch_waiting_for = None;
-            r.base_logs = r.logs_done;
-            r.base_bytes = r.bytes_done;
-            // (a restart in the days works out all the car's days again: counted from where the car's began)
-            if r.phase != phase || phase != Phase::Days {
-                r.base_days = r.days_done;
-            }
-            r.phase = phase;
-        })?;
+        let r = self.full_edit(|r| r.phase_at(phase, now_ms()))?;
         while *lock(&self.inner.full_hold_at) == Some(phase) {
             self.full_not_stopping()?;
             std::thread::sleep(std::time::Duration::from_millis(5));

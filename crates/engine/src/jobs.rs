@@ -427,6 +427,7 @@ impl Engine {
                 started_ms: v.started_ms,
                 finished_ms: finished,
                 logs: v.done,
+                parts: Vec::new(),
             });
             *lock(&st.status) = status;
             *lock(&st.finished_ms) = Some(finished);

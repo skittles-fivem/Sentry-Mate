@@ -182,13 +182,31 @@ impl Shown {
     }
 }
 
-/// The full rebuild's live `job` event as an admin of some cars may see it: its status filtered
-/// ([`crate::resources::full_rebuild::shown_for`]), and its `id` the full rebuild's own `""` whatever the event
-/// carries (the run's id is in the status only when the status names it: a run of none of their cars has none).
-fn job_shown(access: &CarAccess, data: &Value) -> Value {
+/// The full rebuild's live `job` event as an admin of some cars may see it: the status of a run of their cars alone,
+/// read again as their status endpoint answers it ([`crate::resources::full_rebuild::status_seen`]: the event's own
+/// status is every car's run, which no filter of it would make theirs), its `id` the full rebuild's own `""`.
+async fn job_shown(app: &AppState, access: &CarAccess) -> Option<Value> {
+    let e = app.service::<engine::Engine>().ok()?;
+    let access = access.clone();
+    let now = app.now();
+    let status = app
+        .blocking(move |_| {
+            crate::resources::full_rebuild::status_seen(&e, &|c| access.allows(c), now)
+                .map_err(|x| crate::ApiError::server(x.to_string()))
+        })
+        .await
+        .ok()?
+        .0;
+    Some(json!({ "kind": "full_rebuild", "id": "", "status": status }))
+}
+
+/// A car's health as an account that does not see every car is sent it: no `rebuild_speed`, which is the server's
+/// whole decoding (any car's logs, another car's full rebuild).
+fn health_shown(data: &Value) -> Value {
     let mut shown = data.clone();
-    shown["status"] = crate::resources::full_rebuild::shown_for(|c| access.allows(c), shown["status"].take());
-    shown["id"] = json!("");
+    if shown["health"].get("rebuild_speed").is_some() {
+        shown["health"]["rebuild_speed"] = Value::Null;
+    }
     shown
 }
 
@@ -263,11 +281,20 @@ impl St {
                 if data["kind"] != "full_rebuild" {
                     return Ok(Vec::new());
                 }
-                let shown = job_shown(&self.access, data);
+                let Some(shown) = job_shown(&self.app, &self.access).await else { return Ok(Vec::new()) };
                 if !self.shown.changed("job", &shown) {
                     return Ok(Vec::new());
                 }
                 vec![frame("job", self.next_id(), &shown)]
+            }
+            // a car's health to whoever sees the car: its rebuild speed is the server's whole decoding, every car's
+            Event::Live { name: "health", car, admins_only, every_car, data }
+                if !matches!(self.access, CarAccess::All)
+                    && (self.admin || !admins_only)
+                    && car.is_none_or(|c| self.access.allows(c))
+                    && !every_car =>
+            {
+                vec![frame("health", self.next_id(), &health_shown(data))]
             }
             // the connections overview holds every car's rows: an admin of some cars gets their own alone
             Event::Live { name: "connections", data, .. } if self.admin && !matches!(self.access, CarAccess::All) => {

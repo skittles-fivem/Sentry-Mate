@@ -195,13 +195,20 @@ class EventHub:
             if every_car and acc.get("cars") != "all":
                 continue
             if event == "job" and acc.get("cars") != "all":
-                # an admin of some cars hears only the full rebuild's, with their own cars alone (its id the full
-                # rebuild's own ""), and only when that reads otherwise than the last one sent
+                # an admin of some cars hears only the full rebuild's: their status read again, a run of their cars
+                # alone (the event's own status is every car's run), its id the full rebuild's own "", and only when
+                # it reads otherwise than the last one sent
                 if data["kind"] == "full_rebuild":
-                    from .resources.fullrebuild import shown_for
-                    status = shown_for(lambda c: st.sees(acc, c), data["status"])
-                    s.push_shown(event, dict(data, status=status, id=""))
+                    from .conventions import Req
+                    from .resources.fullrebuild import status as full_status
+                    req = Req(self.app, "GET", "/api/v1/system/full-rebuild", {}, {}, b"", {}, {"account": acc})
+                    with st.lock:
+                        status = full_status(req)
+                    s.push_shown(event, {"kind": "full_rebuild", "id": "", "status": status})
                 continue
+            if event == "health" and acc.get("cars") != "all":
+                # (the rebuild speed is the server's whole decoding, any car's)
+                data = dict(data, health=dict(data["health"], rebuild_speed=None))
             if event == "connections" and acc.get("cars") != "all":
                 # as the server: an admin of some cars gets their own cars' rows and those of no car alone, and only
                 # when they read otherwise than the last ones sent (another car's change sends nothing)

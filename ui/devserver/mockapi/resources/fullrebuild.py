@@ -12,6 +12,11 @@ for the car's lock, copying the inputs' series, its worker gone after a panic wi
 with the car half switched). The POST asks for the admin's password again (as tesla.reconfirm); one while another runs joins it
 (`joined: true`). PATCH `{ when }` starts the one under way now, puts it off until tonight or pauses it: a held run
 does not move on the virtual clock. Each status says why it runs (`causes`) and has the last rebuilds (`history`).
+
+An admin of some cars is shown a run of their cars alone (the server's engine::full_view): each car of a run keeps
+its part (when and why it was taken in, `parts`), and their status, history, `joined`, the live `job` event and the
+audit entries of their cars are made of their cars' parts alone, each car at its own turn (`slots`): queued while
+another car's turn runs, done when theirs is.
 """
 
 from __future__ import annotations
@@ -152,33 +157,65 @@ def _release(now, j):
         j["hold"] = None
 
 
-def _view(req, j):
-    """The status of job `j` at the virtual now."""
+def _parts(j):
+    """Each car of the run (the server's FullRecord.parts): when and why it was taken in, its causes."""
+    if "parts" not in j:
+        j["parts"] = [{"car": c, "taken_ms": j["started_ms"], "reason": j["reason"], "causes": list(j.get("causes") or []),
+                       "audited": False} for c in j["cars"]]
+    return j["parts"]
+
+
+def _slots(j):
+    """When each car's turn begins (one after the other, each per_car_ms long), unless the job says."""
+    return j.get("slots") or [j["started_ms"] + i * j["per_car_ms"] for i in range(len(j["cars"]))]
+
+
+def _stop(j, slots):
+    """When the run stopped short, and the index of the car it failed on (None: cancelled); (None, None): it did not."""
+    if j.get("stop"):
+        return j["stop"]["at"], j["stop"]["failed"]
+    if j.get("failed_at"):
+        i = j["failed_at"]["index"]
+        return slots[i] + int(j["failed_at"]["share"] * j["per_car_ms"]), i
+    if j.get("cancelled_ms") is not None:
+        return j["cancelled_ms"], None
+    return None, None
+
+
+def _clock(req, j):
+    """The run's now: a held run does not move on (seen as it was when the hold began)."""
     _settle_hold(req.now, j)
     held = j.get("hold")
-    # a held run does not move on: seen as it was when the hold began
-    now = held["since_ms"] if held else req.now
+    return held["since_ms"] if held else req.now
+
+
+def _view(req, j):
+    """The status of job `j` at the virtual now."""
+    now = _clock(req, j)
+    held = j.get("hold")
     cars = j["cars"]
     per = j["per_car_ms"]
-    total_ms = per * len(cars)
-    elapsed = max(0, now - j["started_ms"])
-    stop = None
-    if j.get("failed_at"):
-        stop = j["failed_at"]["index"] * per + int(j["failed_at"]["share"] * per)
-    if j.get("cancelled_ms") is not None:
-        stop = j["cancelled_ms"] - j["started_ms"]
-    at = min(elapsed, stop) if stop is not None else elapsed
+    slots = _slots(j)
+    stop, failed_i = _stop(j, slots)
+    t = min(now, stop) if stop is not None else now
     state = "running"
-    if j.get("failed_at") and elapsed >= stop:
+    if stop is not None and failed_i is not None and now >= stop:
         state = "failed"
-    elif j.get("cancelled_ms") is not None:
+    elif stop is not None and failed_i is None:
         state = "cancelled"
-    elif elapsed >= total_ms:
-        state, at = "done", total_ms
-    index = min(len(cars) - 1, int(at // per)) if cars else 0
-    within = (at - index * per) / per if per else 1
-    if state == "done":
-        index, within = len(cars), 0
+    elif cars and t >= slots[-1] + per:
+        state = "done"
+    index = next((i for i, s in enumerate(slots) if t < s + per), len(cars))
+    if state == "failed":
+        index = failed_i
+    elif state == "cancelled":
+        index = min(index, len(cars) - 1)
+    elif state == "done":
+        index = len(cars)
+    within = (t - slots[index]) / per if index < len(cars) and per else 0
+    # (a car whose turn has not come yet waits: queued, as a run waits for the server's one worker)
+    behind = within < 0
+    within = max(0.0, within)
     logs_done = logs_total = bytes_done = bytes_total = days_done = days_total = 0
     cur = (0, 0, 0)  # the logs, bytes and days of the car under way
     cur_done = (0, 0, 0)  # and how much of them is done
@@ -200,7 +237,7 @@ def _view(req, j):
         days_done += int(d * f_days)
         cur_done = (int(n * f_dec), int(b * f_dec), int(d * f_days))
     phase = None
-    if state == "running" and held and at == 0:
+    if state == "running" and (behind or (held and index == 0 and t <= slots[0])):
         phase = "queued"
     elif state == "running":
         acc = 0.0
@@ -213,7 +250,7 @@ def _view(req, j):
     shares = dict(SHARES)
     rate = rate_logs = rate_days = None
     eta = None
-    if held:
+    if held or phase == "queued":
         pass
     elif phase == "decoding":
         secs = per * shares["decoding"] / 1000
@@ -223,7 +260,7 @@ def _view(req, j):
         rate_days = cur[2] / (per * shares["days"] / 1000)
         eta = int((days_total - days_done) / rate_days * 1000) if rate_days else None
     elif state == "running":
-        eta = int(total_ms - at)
+        eta = int(slots[-1] + per - t)
     percent = None
     if state == "done" or phase == "switching":
         percent = 100
@@ -234,13 +271,20 @@ def _view(req, j):
     elif phase == "days":
         percent = 100 * min(days_done, days_total) // days_total if days_total else None
     errors = []
-    if state in ("running", "done") and len(cars) and (state == "done" or index > 0 or within > 0.05):
-        errors.append({"car": cars[0], "log": "feedc0ffee42_20261003T0412Z_88.log.xz", "at_ms": j["started_ms"] + per // 2,
-                       "message": "The log feedc0ffee42_20261003T0412Z_88.log.xz could not be decoded: its frames end "
-                                  "half way (the file was cut short); it is left out as any failed log is"})
+    # (the made-up log that could not be decoded is Comet's, c1: once its turn is 5 % through)
+    if "c1" in cars:
+        k = cars.index("c1")
+        if state == "done" or k < index or (k == index and not behind and within > 0.05):
+            errors.append({"car": "c1", "log": "feedc0ffee42_20261003T0412Z_88.log.xz", "at_ms": slots[k] + per // 2,
+                           "message": "The log feedc0ffee42_20261003T0412Z_88.log.xz could not be decoded: its frames "
+                                      "end half way (the file was cut short); it is left out as any failed log is"})
     if state == "failed":
-        errors.append({"car": cars[index], "log": None, "at_ms": j["started_ms"] + at, "message": j["error"]})
-    finished = j["started_ms"] + at if state != "running" else None
+        errors.append({"car": cars[index], "log": None, "at_ms": stop, "message": j["error"]})
+    finished = None
+    if state == "done":
+        finished = slots[-1] + per
+    elif state != "running":
+        finished = t
     sw = j.get("switch") if state == "running" and not held else None
     if sw:
         # (held at its switch: the run's own clock does not move it on)
@@ -265,6 +309,13 @@ def _view(req, j):
                         "days": {"done": cur_done[2], "total": cur[2]},
                         "bytes": {"done": cur_done[1], "total": cur[1], "copied": int(cur[1] * 0.18)},
                         "percent": cp}
+    if phase == "queued":
+        # (waiting for its turn: its last progress is the end of the car before it, or the run's start)
+        last = slots[index - 1] + per if index > 0 else j["started_ms"]
+    elif state == "running":
+        last = sw["since_ms"] if sw else now - 1500
+    else:
+        last = finished
     return {
         "car_progress": car_progress,
         "state": state, "id": str(j["id"]), "scope": j["scope"], "cars": list(cars),
@@ -275,7 +326,7 @@ def _view(req, j):
         "percent": percent, "rate_bytes_per_s": rate, "rate_logs_per_s": rate_logs, "rate_days_per_s": rate_days,
         "eta_ms": eta, "speed": speed(rate_logs) if phase == "decoding" else None,
         "started_ms": j["started_ms"], "finished_ms": finished,
-        "last_progress_ms": (sw["since_ms"] if sw else now - 1500) if state == "running" else finished,
+        "last_progress_ms": last,
         "stalled": bool(sw) and not sw.get("retry_at_ms") and now - sw["since_ms"] > 120_000,
         "errors": errors, "error": j["error"] if state == "failed" else None, "by": j["by"],
         "causes": list(j.get("causes") or []),
@@ -301,13 +352,97 @@ def speed(logs_per_s):
 EVERY_CAR = "Only an admin who sees every car can rebuild every car, or put off, pause or cancel the run."
 
 
-def _causes_shown(causes, all_seen):
-    """The causes of a run (or a past one) as an admin of some cars may read them (the server's causes_shown): none of
-    a run with a car they do not see, else each as it is but an admin's ask, which names no one."""
-    if not all_seen:
-        return []
+# --- what an admin of some cars is shown: a run of their cars alone (the server's engine::full_view)
+
+def _ends(req, j):
+    """Each car's end in run `j` now: (state, at_ms, logs decoded), or None while it is still to do."""
+    v = _view(req, j)
+    now = _clock(req, j)
+    per = j["per_car_ms"]
+    slots = _slots(j)
+    stop, failed_i = _stop(j, slots)
     out = []
-    for c in causes:
+    for i, cid in enumerate(j["cars"]):
+        end = slots[i] + per
+        n = _sizes(req, cid)[0]
+        if end <= now and (stop is None or end <= stop):
+            out.append(("done", end, n))
+        elif v["state"] in ("failed", "cancelled"):
+            share = min(1.0, max(0.0, ((stop - slots[i]) / per - 0.05) / 0.80)) if stop > slots[i] else 0.0
+            out.append(("failed" if i == failed_i else "cancelled", stop, int(n * share)))
+        else:
+            out.append(None)
+    return out
+
+
+def _segments(parts, ends, sees):
+    """The parts `sees` lets through, split into runs of theirs alone: one taken in after the one of theirs before it
+    ended starts another."""
+    segs = []
+    for i, p in enumerate(parts):
+        if not sees(p["car"]):
+            continue
+        if segs:
+            prev = ends[segs[-1][-1]]
+            if not (prev and p["taken_ms"] > prev[1]):
+                segs[-1].append(i)
+                continue
+        segs.append([i])
+    return segs
+
+
+def _causes_of(parts):
+    out = []
+    for p in parts:
+        for c in p["causes"]:
+            if c not in out:
+                out.append(c)
+    return out
+
+
+def _seg_job(j, seg, ends, slots):
+    """The job of the parts `seg` of `j` alone: their cars at their turns, begun when the first was taken in."""
+    parts = [_parts(j)[i] for i in seg]
+    first = min(parts, key=lambda p: p["taken_ms"])
+    stop = None
+    for k, i in enumerate(seg):
+        if ends[i] and ends[i][0] != "done":
+            stop = {"at": ends[i][1], "failed": k if ends[i][0] == "failed" else None}
+            break
+    v_index = next((i for i, e in enumerate(ends) if e is None), None)
+    return dict(j, cars=[p["car"] for p in parts], parts=parts, slots=[slots[i] for i in seg],
+                started_ms=first["taken_ms"], reason=first["reason"], causes=_causes_of(parts), scope="car", by=None,
+                failed_at=None, cancelled_ms=None, stop=stop, id=f"{first['car']}-{first['taken_ms']}",
+                switch=j.get("switch") if v_index in seg else None,
+                switch_unfinished=bool(j.get("switch_unfinished")) and stop is not None and stop["failed"] is not None)
+
+
+def _seg_entry(parts, seg, ends):
+    """A past run of the parts `seg` alone (all ended), as the history has it."""
+    mine = [parts[i] for i in seg]
+    es = [ends[i] for i in seg]
+    bad = next((e for e in es if e[0] != "done"), None)
+    started = min(p["taken_ms"] for p in mine)
+    finished = bad[1] if bad else max(e[1] for e in es)
+    return {"kind": "full", "scope": "car", "cars": [p["car"] for p in mine], "causes": _causes_of(mine),
+            "state": bad[0] if bad else "done", "started_ms": started, "finished_ms": finished,
+            "logs": sum(e[2] for e in es), "took_ms": finished - started}
+
+
+def _entries_seen(h, sees):
+    """A past rebuild as an admin of some cars reads it: a full one as each run of their cars alone it held; another
+    (of one car) when it is of their car; one kept without its cars' parts only when every car of it is theirs."""
+    if h["kind"] == "full" and h.get("parts"):
+        ends = [tuple(p["end"]) for p in h["parts"]]
+        return [_seg_entry(h["parts"], s, ends) for s in reversed(_segments(h["parts"], ends, sees))]
+    if h["cars"] and h.get("scope") != "all" and all(sees(c) for c in h["cars"]):
+        return [{k: x for k, x in dict(h, took_ms=h["finished_ms"] - h["started_ms"]).items() if k != "parts"}]
+    return []
+
+
+def _unnamed(causes):
+    out = []
+    for c in causes or []:
         if c.get("code") == "owner":
             c = _owner(None)
         if c not in out:
@@ -315,91 +450,75 @@ def _causes_shown(causes, all_seen):
     return out
 
 
-def shown_for(sees, v):
-    """The status as an admin of some cars may read it (the server's full_rebuild::shown_for): only their cars, `car`
-    only when theirs, only their cars' errors, no count of cars, no one named in the causes."""
-    v = dict(v)
-    had = bool(v["cars"])
-    hidden_now = v["car"] is not None and not sees(v["car"])
-    any_hidden = any(not sees(c) for c in v["cars"])
-    if "causes" in v:
-        v["causes"] = _causes_shown(v["causes"] or [], not any_hidden)
-    if hidden_now:
-        # what holds a car they do not see is that car's live work
-        v.update(waiting_for=None, switch=None, worker_alive=None, switch_unfinished=False)
-        # (its step, when it last moved on and whether it stalls are that car's work)
-        v.update(phase=None, last_progress_ms=None, stalled=False)
-    if any_hidden:
-        # (when the run began and why are another car's: it may have run before their car was taken in)
-        v.update(started_ms=None, reason=None)
-        own = None if hidden_now else v.get("car_progress")
-        if own is None:
-            v.update(logs={"done": 0, "total": 0, "failed": 0}, days={"done": 0, "total": 0},
-                     bytes={"done": 0, "total": 0, "copied": 0})
-            for k in ("percent", "rate_bytes_per_s", "rate_logs_per_s", "rate_days_per_s", "eta_ms", "speed"):
-                v[k] = None
-        else:
-            for k in ("logs", "days", "bytes", "percent"):
-                v[k] = own[k]
-    if hidden_now:
-        v["car_progress"] = None
-    v["cars"] = [c for c in v["cars"] if sees(c)]
-    v["version"] = dict(v["version"], stale_cars=[c for c in v["version"]["stale_cars"] if sees(c)])
-    hist = []
-    for h in v["history"]:
-        # (a past run with a car they do not see: its logs and how long it took are every car's; when it ended is
-        # their car's too)
-        part = not all(sees(c) for c in h["cars"])
-        h = dict(h, cars=[c for c in h["cars"] if sees(c)])
-        if "causes" in h:
-            h["causes"] = _causes_shown(h["causes"] or [], not part)
-        if part:
-            h.update(logs=None, took_ms=None, started_ms=None)
-        hist.append(h)
-    v["history"] = hist
-    if v["car"] is not None and not sees(v["car"]):
-        v["car"] = None
-    v["errors"] = [e for e in v["errors"] if e["car"] is not None and sees(e["car"])]
-    v["cars_done"] = v["cars_total"] = None
-    v["history"] = [h for h in v["history"] if h["cars"]]
-    # (who started it is an account they may not be told of)
-    v["by"] = None
-    if had and not v["cars"]:
-        # a run of none of their cars: as if none ran
-        for k in ("id", "scope", "car", "reason", "phase", "percent", "rate_bytes_per_s", "rate_logs_per_s",
-                  "rate_days_per_s", "eta_ms", "speed", "started_ms", "finished_ms", "last_progress_ms", "by", "hold"):
-            v[k] = None
-        v.update(waiting_for=None, switch=None, worker_alive=None, switch_unfinished=False, car_progress=None)
-        v.update(state="idle", logs={"done": 0, "total": 0, "failed": 0}, days={"done": 0, "total": 0},
-                 bytes={"done": 0, "total": 0, "copied": 0}, causes=[], stalled=False, cancelling=False)
-    v["error"] = None
-    return v
-
-
-def status(req, car=None):
-    v = _status(req, car)
-    if not every_car(req):
-        v = shown_for(lambda c: req.store.sees(req.account, c), v)
-    return v
-
-
-def _status(req, car=None):
+def _seen_job(req, sees):
+    """The run an admin of some cars is shown (a job of their cars alone), with the runs of theirs that ended in the
+    one under way; None: none of their cars was ever in one."""
     st = req.store
     j = st.full_rebuild
-    base = {"state": "idle", "id": None, "scope": None, "cars": [], "car": None, "cars_done": 0, "cars_total": 0,
+    jobs = [j] if j else []
+    jobs += sorted((x for c, x in getattr(st, "full_last", {}).items() if sees(c) and x is not j),
+                   key=lambda x: -x["id"])
+    for x in jobs:
+        parts = _parts(x)
+        ends = _ends(req, x)
+        segs = _segments(parts, ends, sees)
+        if not segs:
+            continue
+        running = x is j and _view(req, x)["state"] == "running"
+        ended = [_seg_entry(parts, s, ends) for s in segs if all(ends[i] for i in s)] if running else []
+        return _seg_job(x, segs[-1], ends, _slots(x)), list(reversed(ended))
+    return None, []
+
+
+def seen_status(req, car=None):
+    """The status as an admin of some cars reads it: a run of their cars alone (docs/ui-api.md)."""
+    st = req.store
+    sees = lambda c: st.sees(req.account, c)  # noqa: E731
+    _audit(req)
+    j, ended = _seen_job(req, sees)
+    v = _view(req, j) if j else _idle()
+    hist = list(ended)
+    for h in getattr(st, "full_history", []):
+        hist += _entries_seen(h, sees)
+    hist.sort(key=lambda h: -h["finished_ms"])
+    v["history"] = hist[:HISTORY_SHOWN]
+    for h in v["history"]:
+        h["causes"] = _unnamed(h.get("causes"))
+    v["causes"] = _unnamed(v["causes"])
+    v.update(by=None, error=None, speed=None)
+    v["version"] = {"server": SERVER_VERSION, "stale_cars": sorted(c for c in st.full_stale if sees(c)), "auto": _auto(st)}
+    if car is not None:
+        v["this_car"] = bool(j) and car in j["cars"]
+        v["car_stale"] = car in st.full_stale
+    return v
+
+
+def _idle():
+    return {"state": "idle", "id": None, "scope": None, "cars": [], "car": None, "cars_done": 0, "cars_total": 0,
             "reason": None, "phase": None, "logs": {"done": 0, "total": 0, "failed": 0}, "days": {"done": 0, "total": 0},
             "bytes": {"done": 0, "total": 0, "copied": 0}, "percent": None, "rate_bytes_per_s": None,
             "rate_logs_per_s": None, "rate_days_per_s": None, "eta_ms": None, "speed": None,
             "started_ms": None, "finished_ms": None, "last_progress_ms": None, "stalled": False, "errors": [],
             "error": None, "by": None, "causes": [], "hold": None, "cancelling": False, "switch": None,
             "waiting_for": None, "worker_alive": None, "switch_unfinished": False, "car_progress": None}
-    v = _view(req, j) if j else base
-    if j and v["state"] != "running" and not j.get("audited"):
-        _audit_end(req, j, v)
+
+
+def status(req, car=None):
+    if not every_car(req):
+        return seen_status(req, car)
+    return _status(req, car)
+
+
+def _status(req, car=None):
+    st = req.store
+    j = st.full_rebuild
+    _audit(req)
+    v = _view(req, j) if j else _idle()
     if j and v["state"] == "done":
         st.full_stale -= set(j["cars"])
     v["version"] = {"server": SERVER_VERSION, "stale_cars": sorted(st.full_stale), "auto": _auto(st)}
-    v["history"] = [dict(r, took_ms=r["finished_ms"] - r["started_ms"]) for r in getattr(st, "full_history", [])[:HISTORY_SHOWN]]
+    v["history"] = [{k: x for k, x in dict(r, took_ms=r["finished_ms"] - r["started_ms"]).items() if k != "parts"}
+                    for r in getattr(st, "full_history", [])[:HISTORY_SHOWN]]
     if car is not None:
         v["this_car"] = bool(j) and car in j["cars"]
         v["car_stale"] = car in st.full_stale
@@ -414,25 +533,60 @@ def _name(req, cid):
     return req.store.car_meta(cid)["name"]
 
 
-def _audit_end(req, j, v):
+def _many(j):
+    return j["scope"] == "all" or len(set(j["cars"])) > 1
+
+
+def _audit(req):
+    """The ends the audit log does not have yet: each car's on the car as it ends, a run's of more than one car on no
+    car once it ends (and the run into the history, each car with how it ended)."""
+    j = req.store.full_rebuild
+    if not j:
+        return
+    parts = _parts(j)
+    ends = _ends(req, j)
+    for p, e in zip(parts, ends):
+        if e is None or p.get("audited"):
+            continue
+        p["audited"] = True
+        name = _name(req, p["car"])
+        if e[0] == "done":
+            words = f"Full rebuild of {name} done in {-(-(e[1] - p['taken_ms']) // MIN)} min: {e[2]:,} logs decoded again"
+        elif e[0] == "failed":
+            words = f"Full rebuild of {name} failed (the old history was kept): {j['error']}"
+        else:
+            words = f"Full rebuild of {name} cancelled (the car kept its history)"
+        req.store.record(None, "car-full-rebuild", f"car:{p['car']}", words + ".")
+    v = _view(req, j)
+    if v["state"] == "running" or j.get("audited"):
+        return
     j["audited"] = True
-    who = "every car" if j["scope"] == "all" else _name(req, j["cars"][0])
-    target = f"car:{j['cars'][0]}" if j["scope"] == "car" else None
-    if v["state"] == "done":
-        words = f"Full rebuild of {who} done: {v['logs']['total']:,} logs decoded again"
-    elif v["state"] == "failed" and v.get("switch_unfinished"):
-        words = f"Full rebuild of {who} failed during a car's switch (start it again to make the car whole): {v['error']}"
-    elif v["state"] == "failed":
-        words = f"Full rebuild of {who} failed (the old history was kept): {v['error']}"
-    else:
-        words = f"Full rebuild of {who} cancelled (the cars not switched yet kept their history)"
-    req.store.record(None, "car-full-rebuild", target, words + ".")
+    if _many(j):
+        who = "every car" if j["scope"] == "all" else ", ".join(_name(req, c) for c in j["cars"])
+        if v["state"] == "done":
+            words = f"Full rebuild of {who} done: {v['logs']['total']:,} logs decoded again"
+        elif v["state"] == "failed" and v.get("switch_unfinished"):
+            words = f"Full rebuild of {who} failed during a car's switch (start it again to make the car whole): {v['error']}"
+        elif v["state"] == "failed":
+            words = f"Full rebuild of {who} failed (the old history was kept): {v['error']}"
+        else:
+            words = f"Full rebuild of {who} cancelled (the cars not switched yet kept their history)"
+        req.store.record(None, "car-full-rebuild", None, words + ".")
     hist = getattr(req.store, "full_history", None)
     if hist is not None:
         hist.insert(0, {"kind": "full", "scope": j["scope"], "cars": list(j["cars"]), "causes": list(j.get("causes") or []),
                         "state": v["state"], "started_ms": j["started_ms"], "finished_ms": v["finished_ms"] or req.now,
-                        "logs": v["logs"]["done"]})
-        del hist[10:]
+                        "logs": v["logs"]["done"],
+                        "parts": [dict(p, end=list(e)) for p, e in zip(parts, ends)]})
+        del hist[10 * max(1, len(req.store.ds.featured)):]
+
+
+def _seen_running(req):
+    """Whether the asking admin is shown a run under way (theirs, for an admin of some cars)."""
+    j = req.store.full_rebuild
+    if not j:
+        return False
+    return status(req)["state"] == "running"
 
 
 def _start(req, cars, scope):
@@ -443,32 +597,48 @@ def _start(req, cars, scope):
         raise bad_input(bad)
     j = st.full_rebuild
     reconfirm(req, body)
-    who = "every car" if scope == "all" else _name(req, cars[0])
-    target = f"car:{cars[0]}" if scope == "car" else None
+    # (one of theirs under way takes the ask in: `joined`, as the server says it to whoever asked)
+    joined = _seen_running(req)
+    cause = _owner(req.account["name"])
     if j and _view(req, j)["state"] == "running":
-        # one under way takes the ask in: its cars added, the admin's cause noted, started now if it waited (joining
-        # a run with a car the admin does not see is not said: that it ran is that car's)
-        joined = every_car(req) or all(st.sees(req.account, c) for c in j["cars"])
+        # one under way takes the ask in: each car not still to do added (one done already is done again), the
+        # admin's cause noted on each car, started now if it waited
+        index = _view(req, j)["cars_done"]
+        parts = _parts(j)
         for c in cars:
-            if c not in j["cars"]:
+            pending = [p for p in parts[index:] if p["car"] == c]
+            if pending:
+                if cause not in pending[0]["causes"]:
+                    pending[0]["causes"].append(cause)
+            else:
                 j["cars"].append(c)
+                parts.append({"car": c, "taken_ms": req.now, "reason": "owner", "causes": [cause], "audited": False})
         if scope == "all":
             j["scope"] = "all"
-        cause = _owner(req.account["name"])
         if cause not in j["causes"]:
             j["causes"].append(cause)
         _release(req.now, j)
-        st.record(req.account, "car-full-rebuild", target,
-                  f"Asked for a full rebuild while one ran: it does {who} in the same run.")
-        out = status(req, cars[0] if scope == "car" else None)
-        out["joined"] = joined
-        return Response(202, json_bytes(out))
-    st.full_rebuild = _job(cars, scope, "owner", req.account["name"], req.now)
-    st.full_rebuild["id"] = (j["id"] + 1) if j else 1
-    st.record(req.account, "car-full-rebuild", target,
-              f"Started a full rebuild of {who}: everything worked out made again from the stored data.")
+    else:
+        if j:
+            # (each car's last run: what an admin of some cars reads when the next holds none of their cars)
+            if not hasattr(st, "full_last"):
+                st.full_last = {}
+            for c in j["cars"]:
+                st.full_last[c] = j
+        st.full_rebuild = _job(cars, scope, "owner", req.account["name"], req.now)
+        st.full_rebuild["id"] = (j["id"] + 1) if j else 1
+    if scope == "car":
+        st.record(req.account, "car-full-rebuild", f"car:{cars[0]}",
+                  f"Asked for a full rebuild of {_name(req, cars[0])}: everything worked out made again from the "
+                  "stored data.")
+    elif joined:
+        st.record(req.account, "car-full-rebuild", None,
+                  "Asked for a full rebuild of every car while one ran: it does them in the same run.")
+    else:
+        st.record(req.account, "car-full-rebuild", None,
+                  "Started a full rebuild of every car: everything worked out made again from the stored data.")
     out = status(req, cars[0] if scope == "car" else None)
-    out["joined"] = False
+    out["joined"] = joined
     return Response(202, json_bytes(out))
 
 
@@ -525,8 +695,16 @@ def system_patch(req):
     else:
         j["hold"] = {"kind": "paused", "until_ms": None, "since_ms": since}
         words = "Paused the full rebuild of {} (its progress is kept)."
-    who = "every car" if j["scope"] == "all" else _name(req, j["cars"][0])
-    st.record(req.account, "car-full-rebuild", f"car:{j['cars'][0]}" if j["scope"] == "car" else None, words.format(who))
+    # each car still to do on that car (a run of it alone says so to its admins), the run's own on no car
+    still = []
+    for c, e in zip(j["cars"], _ends(req, j)):
+        if e is None and c not in still:
+            still.append(c)
+    for c in still:
+        st.record(req.account, "car-full-rebuild", f"car:{c}", words.format(_name(req, c)))
+    if _many(j):
+        who = "every car" if j["scope"] == "all" else ", ".join(_name(req, c) for c in j["cars"])
+        st.record(req.account, "car-full-rebuild", None, words.format(who))
     return status(req)
 
 
@@ -545,7 +723,6 @@ def system_delete(req):
     j["cancelled_ms"] = held["since_ms"] if held else req.now
     j["hold"] = None
     return status(req)
-
 
 def notices(req):
     """The admins' notices: one under way, one that failed, one offered."""

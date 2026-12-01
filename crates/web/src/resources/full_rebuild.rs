@@ -12,15 +12,21 @@
 //!
 //! A start asks for the admin's own password again (as an account change does: `403 password_needed`, `403
 //! wrong_password`, `401 wrong_code`; every request is over TLS, the policy refuses anything else). The audit log has
-//! its start (`car-full-rebuild`, by the admin) here; its end, its failure or its cancel is written by [`spawn_watch`]
+//! its start (`car-full-rebuild`, by the admin) here; each car's end, and the run's, is written by [`spawn_watch`]
 //! once the engine's record says it ended (after a restart too). The watch also plans the full rebuild a new
 //! server version calls for (the cars whose history was made with another decoding) while the server setting
 //! `full_rebuild.auto` is on, once per version ([`engine::Engine::full_rebuild_auto_plan`]): it starts after a grace
 //! of [`engine::full::AUTO_GRACE_MS`] unless an admin starts it now, puts it off until tonight or pauses it; one that
-//! failed is offered again by the notice, not retried. A start while one runs joins it (its cars added): one run.
+//! failed is offered again by the notice, not retried. A start while one runs joins it (its cars added): one run. One
+//! while it is being cancelled is kept for the run that follows it: an ask is never refused for a run under way.
 //!
 //! Every status says why it runs (`causes`: each with its words and a `link` to the change explained, for a server
 //! update), whether it waits (`hold`), and the last rebuilds of any kind with their causes and times (`history`).
+//!
+//! **An admin of some cars** is shown a run of their cars alone, whatever other cars the run holds
+//! ([`engine::full_view`]): every field of the status, the live `job` event, the history, the `202` of an ask and its
+//! `joined`, a `409` of a rebuild, the audit entries of their cars. It is the record a run of their cars alone would
+//! have, so nothing in it (a field left out, a time, an id, a count) tells of another car.
 
 use crate::accounts_admin::{confirm_code, confirm_password};
 use crate::ctx::{Admin, target};
@@ -32,7 +38,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use engine::Engine;
-use engine::full::{FullRecord, FullStatus, HoldKind, Phase, Reason, StartError, SwitchStep, When};
+use engine::full::{CarPart, FullRecord, FullStatus, HoldKind, Phase, Reason, StartError, SwitchStep, When};
+use engine::history::Run;
 use engine::versions::Cause;
 use model::CarId;
 use serde_json::{Value, json};
@@ -73,26 +80,24 @@ fn hold_word(k: HoldKind) -> &'static str {
     }
 }
 
-/// The last rebuilds, newest first ([`engine::history`]).
+/// A past rebuild as the API answers it.
+pub fn run_json(r: &Run) -> Value {
+    json!({
+        "kind": r.kind,
+        "scope": if r.all { "all" } else { "car" },
+        "cars": r.cars.iter().map(|c| ids::car(*c)).collect::<Vec<_>>(),
+        "causes": causes_json(&r.causes),
+        "state": r.state,
+        "started_ms": r.started_ms,
+        "finished_ms": r.finished_ms,
+        "took_ms": r.took_ms(),
+        "logs": r.logs,
+    })
+}
+
+/// The last rebuilds, newest first ([`engine::history`]), of every car.
 pub fn history_json(e: &Engine) -> Vec<Value> {
-    e.rebuild_history()
-        .unwrap_or_default()
-        .iter()
-        .take(HISTORY_SHOWN)
-        .map(|r| {
-            json!({
-                "kind": r.kind,
-                "scope": if r.all { "all" } else { "car" },
-                "cars": r.cars.iter().map(|c| ids::car(*c)).collect::<Vec<_>>(),
-                "causes": causes_json(&r.causes),
-                "state": r.state,
-                "started_ms": r.started_ms,
-                "finished_ms": r.finished_ms,
-                "took_ms": r.took_ms(),
-                "logs": r.logs,
-            })
-        })
-        .collect()
+    e.rebuild_history().unwrap_or_default().iter().take(HISTORY_SHOWN).map(run_json).collect()
 }
 
 fn phase_word(p: Phase) -> &'static str {
@@ -121,21 +126,14 @@ fn reason_word(r: Reason) -> &'static str {
     }
 }
 
-/// The causes of a run (or a past one) as an admin of some cars may read them, `all_seen` saying whether every car of
-/// it is theirs: of a run with a car they do not see none (any of them may be that car's ask, a server update's too),
-/// else each as it is but an admin's ask, which names no one (who asked is an account they may not be told of).
-fn causes_shown(causes: &mut Value, all_seen: bool) {
+/// An admin's ask names no one to an admin of some cars ("Asked for by an admin": who asked is an account they may
+/// not be told of); each cause once.
+fn unnamed(causes: &mut Value) {
     let Some(list) = causes.as_array_mut() else { return };
-    if !all_seen {
-        list.clear();
-        return;
-    }
-    let owner = Cause::owner(None).text;
+    let owner = cause_json(&Cause::owner(None));
     let mut out: Vec<Value> = Vec::with_capacity(list.len());
-    for mut c in list.drain(..) {
-        if c["code"] == "owner" {
-            c["text"] = json!(owner);
-        }
+    for c in list.drain(..) {
+        let c = if c["code"] == "owner" { owner.clone() } else { c };
         if !out.contains(&c) {
             out.push(c);
         }
@@ -143,137 +141,25 @@ fn causes_shown(causes: &mut Value, all_seen: bool) {
     *list = out;
 }
 
-/// The status as an admin of some cars may see it, `sees` saying which cars: only their cars' ids (in `cars`,
-/// `version.stale_cars`, the history's `cars`), `car` only when it is theirs, only their cars' `errors`, and no
-/// count of the cars (`cars_done`, `cars_total`: they would count cars they do not see). A run with a car they do
-/// not see shows only their own car's progress while it is under way (`car_progress`), none while another is: the
-/// run's counts, speeds and time left add up the other cars'; nor when it began or why (`started_ms`, `reason`). What the car under way waits for, its switch and the
-/// worker are told only of their own car. Who started it (`by`) is not said: an account they may not be told of; nor
-/// in `causes` (an admin's ask reads "Asked for by an admin"), which of a run, or a past one, with a car they do not
-/// see are none ([`causes_shown`]). The live `job` event of the full rebuild reaches them the same way.
-pub fn shown_for(sees: impl Fn(CarId) -> bool, mut v: Value) -> Value {
-    let seen = |x: &Value| x.as_str().and_then(ids::parse_car).is_some_and(&sees);
-    let hidden_now = !v["car"].is_null() && !seen(&v["car"]);
-    let any_hidden = v["cars"].as_array().is_some_and(|a| a.iter().any(|x| !seen(x)));
-    if let Some(c) = v.get_mut("causes") {
-        causes_shown(c, !any_hidden);
-    }
-    if hidden_now {
-        // (what holds a car they do not see is that car's live work)
-        v["waiting_for"] = Value::Null;
-        v["switch"] = Value::Null;
-        v["worker_alive"] = Value::Null;
-        v["switch_unfinished"] = json!(false);
-        // (its step, when it last moved on and whether it stalls are that car's work)
-        v["phase"] = Value::Null;
-        v["last_progress_ms"] = Value::Null;
-        v["stalled"] = json!(false);
-    }
-    if any_hidden {
-        // (when the run began and why are another car's: it may have run before their car was taken in)
-        v["started_ms"] = Value::Null;
-        v["reason"] = Value::Null;
-        let own = if hidden_now { Value::Null } else { v["car_progress"].take() };
-        if own.is_null() {
-            v["logs"] = json!({ "done": 0, "total": 0, "failed": 0 });
-            v["days"] = json!({ "done": 0, "total": 0 });
-            v["bytes"] = json!({ "done": 0, "total": 0, "copied": 0 });
-            for k in ["percent", "rate_bytes_per_s", "rate_logs_per_s", "rate_days_per_s", "eta_ms", "speed"] {
-                v[k] = Value::Null;
-            }
-        } else {
-            // (the speeds and the time left are of the step under way: their own car's alone)
-            for k in ["logs", "days", "bytes", "percent"] {
-                v[k] = own[k].clone();
-            }
-            v["car_progress"] = own;
-        }
-    }
-    if hidden_now {
-        v["car_progress"] = Value::Null;
-    }
-    let keep = |a: &mut Value| {
-        if let Some(list) = a.as_array_mut() {
-            list.retain(|x| seen(x));
-        }
-    };
-    let had = v["cars"].as_array().is_some_and(|a| !a.is_empty());
-    keep(&mut v["cars"]);
-    keep(&mut v["version"]["stale_cars"]);
-    if let Some(h) = v["history"].as_array_mut() {
-        for x in h.iter_mut() {
-            let all_seen = x["cars"].as_array().is_some_and(|a| a.iter().all(&seen));
-            keep(&mut x["cars"]);
-            if let Some(c) = x.get_mut("causes") {
-                causes_shown(c, all_seen);
-            }
-            // (a past run with a car they do not see: its logs and how long it took are every car's; when it ended
-            // is their car's too)
-            if !all_seen {
-                x["logs"] = Value::Null;
-                x["took_ms"] = Value::Null;
-                x["started_ms"] = Value::Null;
-            }
-        }
-        // (a past run of none of their cars is not theirs to know of)
-        h.retain(|x| x["cars"].as_array().is_some_and(|a| !a.is_empty()));
-    }
-    // (who started it is an account they may not be told of)
-    v["by"] = Value::Null;
-    // a run of none of their cars: as if none ran (its progress, times, causes and who asked are about other cars)
-    if had && v["cars"].as_array().is_some_and(Vec::is_empty) {
-        for k in [
-            "id",
-            "scope",
-            "car",
-            "reason",
-            "phase",
-            "percent",
-            "rate_bytes_per_s",
-            "rate_logs_per_s",
-            "rate_days_per_s",
-            "eta_ms",
-            "speed",
-            "started_ms",
-            "finished_ms",
-            "last_progress_ms",
-            "error",
-            "by",
-            "hold",
-        ] {
-            v[k] = Value::Null;
-        }
-        v["state"] = json!("idle");
-        v["logs"] = json!({ "done": 0, "total": 0, "failed": 0 });
-        v["days"] = json!({ "done": 0, "total": 0 });
-        v["bytes"] = json!({ "done": 0, "total": 0, "copied": 0 });
-        v["causes"] = json!([]);
-        v["stalled"] = json!(false);
-        v["cancelling"] = json!(false);
-        v["waiting_for"] = Value::Null;
-        v["switch"] = Value::Null;
-        v["worker_alive"] = Value::Null;
-        v["switch_unfinished"] = json!(false);
-        v["car_progress"] = Value::Null;
-    }
-    // (the run's own error repeats a failing car's message: their cars' errors are in `errors`)
-    v["error"] = Value::Null;
-    if !v["car"].is_null() && !seen(&v["car"]) {
-        v["car"] = Value::Null;
-    }
-    if let Some(list) = v["errors"].as_array_mut() {
-        list.retain(|e| seen(&e["car"]));
-    }
-    v["cars_done"] = Value::Null;
-    v["cars_total"] = Value::Null;
-    v
+/// The server's decoding, and the cars whose history was made with another (those `sees` lets through).
+fn version_json(e: &Engine, sees: &dyn Fn(CarId) -> bool) -> Value {
+    let stale: Vec<String> = e.version_stale().into_iter().filter(|c| sees(*c)).map(ids::car).collect();
+    json!({ "server": engine::full::derived_version(), "stale_cars": stale, "auto": e.full_rebuild_auto() })
 }
 
-/// The status as the API answers it (`None`: none ever ran).
-pub fn status_json(e: &Engine, r: Option<&FullRecord>, now_ms: u64) -> Value {
-    let stale: Vec<String> = e.version_stale().into_iter().map(ids::car).collect();
-    let version =
-        json!({ "server": engine::full::derived_version(), "stale_cars": stale, "auto": e.full_rebuild_auto() });
+/// What a status holds besides its record: the engine's.
+pub struct Around {
+    pub version: Value,
+    pub history: Vec<Value>,
+    /// Whether the run under way has a live worker ([`Engine::full_worker_alive`]).
+    pub worker_alive: Option<bool>,
+    /// How fast its logs are decoded now ([`Engine::rebuild_speed`]).
+    pub speed: Option<Value>,
+}
+
+/// The status of run `r` as the API answers it (`None`: none ever ran).
+pub fn record_json(r: Option<&FullRecord>, now_ms: u64, around: Around) -> Value {
+    let Around { version, history, worker_alive, speed } = around;
     let Some(r) = r else {
         return json!({
             "state": "idle", "id": null, "scope": null, "cars": [], "car": null, "cars_done": 0, "cars_total": 0,
@@ -281,7 +167,7 @@ pub fn status_json(e: &Engine, r: Option<&FullRecord>, now_ms: u64) -> Value {
             "bytes": { "done": 0, "total": 0, "copied": 0 }, "percent": null, "rate_bytes_per_s": null,
             "rate_logs_per_s": null, "rate_days_per_s": null, "eta_ms": null, "speed": null,
             "started_ms": null, "finished_ms": null, "last_progress_ms": null, "stalled": false, "errors": [],
-            "error": null, "by": null, "version": version, "causes": [], "hold": null, "cancelling": false, "history": history_json(e),
+            "error": null, "by": null, "version": version, "causes": [], "hold": null, "cancelling": false, "history": history,
             "switch": null, "waiting_for": null, "worker_alive": null, "switch_unfinished": false, "car_progress": null,
         });
     };
@@ -316,7 +202,7 @@ pub fn status_json(e: &Engine, r: Option<&FullRecord>, now_ms: u64) -> Value {
         "rate_logs_per_s": rates.logs_per_s,
         "rate_days_per_s": rates.days_per_s,
         "eta_ms": rates.eta_ms,
-        "speed": if running && r.phase == Phase::Decoding { e.rebuild_speed() } else { None },
+        "speed": if running && r.phase == Phase::Decoding { speed } else { None },
         "started_ms": r.started_ms,
         "finished_ms": r.finished_ms,
         "last_progress_ms": r.last_progress_ms,
@@ -328,14 +214,79 @@ pub fn status_json(e: &Engine, r: Option<&FullRecord>, now_ms: u64) -> Value {
         "causes": causes_json(&r.causes),
         "hold": hold,
         "cancelling": cancelling,
-        "history": history_json(e),
+        "history": history,
         "switch": switch_json(r, now_ms),
         // what the copy or the switch waits for while the car is busy (its live work or a rebuild job)
         "waiting_for": if running { r.switch_waiting_for.clone() } else { None },
-        "worker_alive": if running { e.full_worker_alive().ok().flatten() } else { None },
+        "worker_alive": if running { worker_alive } else { None },
         "switch_unfinished": r.switch_unfinished,
         "car_progress": if running { car_progress(r) } else { Value::Null },
     })
+}
+
+/// The status as an admin who sees every car reads it: the run as it is (`None`: none ever ran).
+pub fn status_json(e: &Engine, r: Option<&FullRecord>, now_ms: u64) -> Value {
+    let running = r.is_some_and(FullRecord::running);
+    let decoding = r.is_some_and(|r| r.running() && r.phase == Phase::Decoding);
+    record_json(
+        r,
+        now_ms,
+        Around {
+            version: version_json(e, &|_| true),
+            history: history_json(e),
+            worker_alive: if running { e.full_worker_alive().ok().flatten() } else { None },
+            speed: if decoding { e.rebuild_speed().and_then(|s| serde_json::to_value(s).ok()) } else { None },
+        },
+    )
+}
+
+/// The id of a run of an account's cars alone ([`engine::full_view`]): its first car and when that car was taken in.
+/// (The run's own id counts every run of any car.)
+fn seen_id(r: &FullRecord) -> Option<String> {
+    r.parts.iter().min_by_key(|p| p.taken_ms).map(|p: &CarPart| format!("{}-{}", ids::car(p.car), p.taken_ms))
+}
+
+/// The status as an admin of some cars reads it: `r` is the run of their cars alone
+/// ([`Engine::full_rebuild_seen`]), `history` their past runs ([`Engine::rebuild_history_seen`]). Who asked
+/// (`by`, or in an admin's ask's cause) is an account they may not be told of; the run's `error` and the decoding
+/// `speed` are the server's whatever car they are of (their car's errors are in `errors`).
+pub fn seen_json(
+    r: Option<&FullRecord>,
+    history: &[Run],
+    now_ms: u64,
+    version: Value,
+    worker_alive: Option<bool>,
+) -> Value {
+    let history = history.iter().take(HISTORY_SHOWN).map(run_json).collect();
+    let mut v = record_json(r, now_ms, Around { version, history, worker_alive, speed: None });
+    v["id"] = r.and_then(seen_id).map_or(Value::Null, Value::from);
+    v["by"] = Value::Null;
+    v["error"] = Value::Null;
+    unnamed(&mut v["causes"]);
+    if let Some(h) = v["history"].as_array_mut() {
+        for x in h {
+            unnamed(&mut x["causes"]);
+        }
+    }
+    v
+}
+
+/// The full rebuild's record as `v` is shown it: as it is to an admin who sees every car, a run of their cars alone
+/// to another ([`Engine::full_rebuild_seen`]).
+fn record_for(e: &Engine, v: &Viewer) -> engine::Result<Option<FullRecord>> {
+    if v.sees_every_car() { e.full_rebuild_status() } else { e.full_rebuild_seen(&|c| v.sees(c)) }
+}
+
+/// The status as an account that sees only the cars `sees` lets through reads it (the live `job` event too).
+pub fn status_seen(
+    e: &Engine,
+    sees: &dyn Fn(CarId) -> bool,
+    now_ms: u64,
+) -> engine::Result<(Value, Option<FullRecord>)> {
+    let r = e.full_rebuild_seen(sees)?;
+    let history = e.rebuild_history_seen(sees)?;
+    let alive = if r.as_ref().is_some_and(FullRecord::running) { e.full_worker_alive()? } else { None };
+    Ok((seen_json(r.as_ref(), &history, now_ms, version_json(e, sees), alive), r))
 }
 
 /// The car under way's own part of the run (`logs`, `days`, `bytes` and `percent` as the run's, of that car alone):
@@ -409,11 +360,13 @@ async fn read(app: &AppState, car: Option<CarId>, viewer: &Viewer) -> ApiResult<
     let now = app.now();
     let viewer = viewer.clone();
     app.blocking(move |_| {
-        let r = e.full_rebuild_status().map_err(|x| ApiError::server(format!("the full rebuild's record: {x}")))?;
-        let mut v = status_json(&e, r.as_ref(), now);
-        if !viewer.sees_every_car() {
-            v = shown_for(|c| viewer.sees(c), v);
-        }
+        let err = |x: engine::Error| ApiError::server(format!("the full rebuild's record: {x}"));
+        let (mut v, r) = if viewer.sees_every_car() {
+            let r = e.full_rebuild_status().map_err(err)?;
+            (status_json(&e, r.as_ref(), now), r)
+        } else {
+            status_seen(&e, &|c| viewer.sees(c), now).map_err(err)?
+        };
         if let Some(c) = car {
             v["this_car"] = json!(r.as_ref().is_some_and(|r| r.cars.contains(&c)));
             v["car_stale"] = json!(e.version_stale().contains(&c));
@@ -431,24 +384,6 @@ async fn system_status(State(app): State<AppState>, Admin(v): Admin) -> ApiResul
     Ok(Json(read(&app, None, &v).await?))
 }
 
-/// A start refused while the run under way is being cancelled. Of a run with a car `v` does not see, nothing of what
-/// it is of (how many cars, every car): those are other cars'. Of a run of none of their cars (one that reads as none
-/// to them) not even that a full rebuild stops: the server is busy, as it may be for any reason.
-fn running_error(sees: impl Fn(CarId) -> bool, cars: &[CarId], all: bool) -> ApiError {
-    if !cars.iter().any(|c| sees(*c)) {
-        return ApiError::new(503, "busy", "The server is busy: try again in a minute.")
-            .header(axum::http::header::RETRY_AFTER, "60");
-    }
-    if !cars.iter().all(|c| sees(*c)) {
-        return ApiError::conflict("full_rebuild_running", "A full rebuild is stopping: try again once it has ended.");
-    }
-    let what = if all { "every car".to_string() } else { format!("{} car", cars.len()) };
-    ApiError::conflict(
-        "full_rebuild_running",
-        format!("A full rebuild of {what} is under way already: wait for it to end, or cancel it."),
-    )
-}
-
 /// What a full rebuild is of, in words ("every car", "Comet").
 fn of_words(app: &AppState, r: &FullRecord) -> String {
     match (r.all, r.cars.as_slice()) {
@@ -458,11 +393,10 @@ fn of_words(app: &AppState, r: &FullRecord) -> String {
     }
 }
 
-fn audit_target(r: &FullRecord) -> Option<String> {
-    match (r.all, r.cars.as_slice()) {
-        (false, [c]) => Some(target("car", Some(*c), "")),
-        _ => None,
-    }
+/// Whether the run is of more than one car (or every car): its own audit entries, on no car, are the full admins'
+/// alone; each car's are on that car.
+fn of_many(r: &FullRecord) -> bool {
+    r.all || r.cars.iter().any(|c| r.cars.first() != Some(c))
 }
 
 async fn start(
@@ -479,37 +413,51 @@ async fn start(
         v.every_car(EVERY_CAR)?;
     }
     let e = app.service::<Engine>()?;
-    // (one under way takes the ask in: its cars added, one run)
-    let e2 = e.clone();
-    let was = app.blocking(move |_| e2.full_rebuild_status().map_err(|x| ApiError::server(x.to_string()))).await?;
-    // (joining a run with a car `v` does not see is not said: that it ran is that car's)
-    let joined = was.as_ref().is_some_and(|r| r.running() && r.cars.iter().all(|c| v.sees(*c)));
+    // (one of theirs under way takes the ask in: `joined`; one being cancelled keeps it for the run after it)
+    let (e2, v2) = (e.clone(), v.clone());
+    let was = app.blocking(move |_| record_for(&e2, &v2).map_err(|x| ApiError::server(x.to_string()))).await?;
+    let joined = was.as_ref().is_some_and(|r| r.running() && !r.cancel);
     let password = confirm_password(Some(body), headers)?;
     let code = confirm_code(Some(body), headers)?;
     let v2 = v.clone();
     app.blocking(move |app| Ok(app.accounts.confirm(v2.signed_in(), &password, code.as_deref())?)).await?;
     let by = v.name().to_string();
     let e2 = e.clone();
-    let v3 = v.clone();
     let r = app
         .blocking(move |_| match e2.full_rebuild(car, Reason::Owner, Some(by)) {
             Ok(r) => Ok(r),
-            Err(StartError::Running(r)) => Err(running_error(|c| v3.sees(c), &r.cars, r.all)),
             Err(StartError::NoSuchCar) => Err(ApiError::not_found("no_such_car")),
             Err(e @ StartError::Rezoning(_)) => Err(ApiError::conflict("redate_running", e.to_string())),
             Err(StartError::Engine(x)) => Err(ApiError::server(format!("starting the full rebuild: {x}"))),
         })
         .await?;
-    let summary = if joined {
-        format!("Asked for a full rebuild while one ran: it does {} in the same run.", of_words(app, &r))
-    } else {
-        format!(
-            "Started a full rebuild of {}: everything worked out made again from the stored data, beside the history \
-             in use.",
-            of_words(app, &r)
-        )
-    };
-    audit_run(app, v, &r, &summary).await?;
+    match car {
+        // on the car, the same words whatever else runs: whether it joined a run is told to whoever sees the run
+        // (`joined`), and the entry is read by any admin of the car
+        Some(c) => {
+            let summary = format!(
+                "Asked for a full rebuild of {}: everything worked out made again from the stored data, beside the \
+                 history in use.",
+                app.car_name(c)
+            );
+            v.audit(app, "car-full-rebuild", Some(&target("car", Some(c), "")), &summary).await?;
+        }
+        None => {
+            let summary = if joined {
+                format!(
+                    "Asked for a full rebuild of {} while one ran: it does them in the same run.",
+                    of_words(app, &r)
+                )
+            } else {
+                format!(
+                    "Started a full rebuild of {}: everything worked out made again from the stored data, beside the \
+                     history in use.",
+                    of_words(app, &r)
+                )
+            };
+            audit_run(app, v, &summary).await?;
+        }
+    }
     // the open pages hear of it at once, even when it is over before the watcher looks again
     tell_pages(app, json!({ "code": "full_rebuild_running" }));
     let mut out = read(app, car, v).await?;
@@ -518,12 +466,12 @@ async fn start(
     Ok((StatusCode::ACCEPTED, Json(out)).into_response())
 }
 
-/// `PATCH /system/full-rebuild` `{ when }`: the one under way goes on now, waits until tonight
-/// ([`engine::full::TONIGHT_HOUR`] o'clock in the server's time zone), or is paused until started again (its
-/// progress kept). `409 full_rebuild_not_running` when none is under way.
 /// Why an admin of some cars may not act on the run as a whole.
 const EVERY_CAR: &str = "Only an admin who sees every car can rebuild every car, or put off, pause or cancel the run.";
 
+/// `PATCH /system/full-rebuild` `{ when }`: the one under way goes on now, waits until tonight
+/// ([`engine::full::TONIGHT_HOUR`] o'clock in the server's time zone), or is paused until started again (its
+/// progress kept). `409 full_rebuild_not_running` when none is under way.
 async fn when(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> ApiResult<Json<Value>> {
     v.every_car(EVERY_CAR)?;
     body.only(&["when"])?;
@@ -541,31 +489,31 @@ async fn when(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> A
     let Some(r) = r else {
         return Err(ApiError::conflict("full_rebuild_not_running", "No full rebuild is under way."));
     };
-    let of = of_words(&app, &r);
-    let summary = match w {
+    let words = |of: &str| match w {
         When::Now => format!("Started the full rebuild of {of} now."),
         When::Tonight(_) => format!("Put the full rebuild of {of} off until tonight."),
         When::Pause => format!("Paused the full rebuild of {of} (its progress is kept)."),
     };
-    audit_run(&app, &v, &r, &summary).await?;
+    // each car still to do on that car (a run of it alone would say so to its admins), the run's own on none
+    let mut still: Vec<CarId> = r.parts.iter().filter(|p| p.end.is_none()).map(|p| p.car).collect();
+    still.sort_unstable();
+    still.dedup();
+    for c in still {
+        v.audit(&app, "car-full-rebuild", Some(&target("car", Some(c), "")), &words(&app.car_name(c))).await?;
+    }
+    if of_many(&r) {
+        audit_run(&app, &v, &words(&of_words(&app, &r))).await?;
+    }
     Ok(Json(read(&app, None, &v).await?))
 }
 
-/// The audit entry of an admin's change to a full rebuild (`car-full-rebuild`): on its car, or on none for every car.
-async fn audit_run(app: &AppState, v: &crate::Viewer, r: &FullRecord, summary: &str) -> ApiResult<()> {
-    match audit_target(r) {
-        Some(t) => v.audit(app, "car-full-rebuild", Some(&t), summary).await,
-        // every car: the entry names no one car
-        None => {
-            v.mark_audited();
-            let (who, ip) = (v.name().to_string(), v.client().address);
-            let details = crate::ctx::audit_details(None, summary);
-            app.blocking(move |app| {
-                Ok(app.accounts.audit().record(Some(&who), Some(ip), "car-full-rebuild", &details)?)
-            })
-            .await
-        }
-    }
+/// The audit entry of an admin's change to a full rebuild of more than one car (`car-full-rebuild`), on no car: for
+/// the admins who see every car alone (its words name every car of the run).
+async fn audit_run(app: &AppState, v: &crate::Viewer, summary: &str) -> ApiResult<()> {
+    v.mark_audited();
+    let (who, ip) = (v.name().to_string(), v.client().address);
+    let details = crate::ctx::audit_details(None, summary);
+    app.blocking(move |app| Ok(app.accounts.audit().record(Some(&who), Some(ip), "car-full-rebuild", &details)?)).await
 }
 
 async fn car_start(
@@ -596,18 +544,18 @@ async fn cancel(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) ->
     if !was {
         return Err(ApiError::conflict("full_rebuild_not_running", "No full rebuild is under way."));
     }
-    // (its end, cancelled, is written to the audit log by the watch once it stopped)
+    // (its end, cancelled, is written to the audit log by the watch once it stopped: each car's and the run's)
     v.mark_audited();
     Ok(Json(read(&app, None, &v).await?))
 }
 
-/// `POST /cars/{car}/rebuild` (or a repair) while a full rebuild runs: refused, for `v` while it holds a car they see.
-/// One of none of their cars reads as none to them ([`shown_for`]): their car's own work goes on beside it (the
-/// switch of a car waits for a job of the car, as for one that joins the run later), not refused, which would tell
-/// them when another car's run starts and ends.
+/// `POST /cars/{car}/rebuild` (or a repair) while a full rebuild runs: refused while `v` is shown one under way
+/// ([`record_for`]: for an admin of some cars, one with a car of theirs still to do). One of other cars alone, or
+/// whose cars of theirs are done, is none to them: their car's own work goes on beside it (the switch of a car waits
+/// for a job of the car, as for one that joins the run later).
 pub(crate) fn refuse_while_running(e: &Engine, v: &Viewer) -> ApiResult<()> {
-    match e.full_rebuild_status() {
-        Ok(Some(r)) if r.running() && r.cars.iter().any(|c| v.sees(*c)) => Err(ApiError::conflict(
+    match record_for(e, v) {
+        Ok(Some(r)) if r.running() => Err(ApiError::conflict(
             "full_rebuild_running",
             "A full rebuild is under way: it makes the whole history again. Wait for it to end.",
         )),
@@ -716,49 +664,97 @@ fn lower_first(s: &str) -> String {
     c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
 }
 
-/// One look: the end of a finished full rebuild into the audit log, and the one a new version calls for started.
-pub fn watch_once(app: &AppState) {
-    let Ok(e) = app.service::<Engine>() else { return };
-    // a repaired drives table's end (a rebuild of any kind, or an admin's repair, did it)
-    if super::system::audit_repairs(app, &e) > 0 {
-        // (the notice of the damage goes, and one of what could not be recovered may come)
-        tell_pages(app, json!({ "code": "data_repaired" }));
-    }
-    let Ok(r) = e.full_rebuild_status() else { return };
-    if let Some(r) = &r
-        && !r.running()
-        && !r.audited_end
-    {
-        let took = r.finished_ms.map_or(0, |f| f.saturating_sub(r.started_ms));
-        let mins = took.div_ceil(60_000);
-        let of = of_words(app, r);
-        let summary = match r.status {
-            FullStatus::Done => format!(
-                "Full rebuild of {of} done in {mins} min: {} logs decoded again{}.",
-                r.logs_done.saturating_sub(r.logs_failed),
-                // every log that could not be worked on (the list keeps the first ones only), and what else went
-                // wrong
-                match r.logs_failed + r.errors.iter().filter(|e| e.log.is_none()).count() as u64 {
+/// A car's end in a run (`r.parts[i]`), in words for its audit entry: as a run of that car alone says it.
+fn part_words(app: &AppState, r: &FullRecord, i: usize) -> Option<String> {
+    let p = r.parts.get(i)?;
+    let end = p.end?;
+    let name = app.car_name(p.car);
+    let error = || r.error.as_deref().unwrap_or("no reason given").trim_end_matches('.').to_string();
+    Some(match end.status {
+        FullStatus::Done => {
+            let mins = end.at_ms.saturating_sub(p.taken_ms).div_ceil(60_000);
+            // every log that could not be worked on (the list keeps the first ones only), and what else went wrong
+            let problems =
+                end.logs_failed + r.errors.iter().filter(|x| x.car == Some(p.car) && x.log.is_none()).count() as u64;
+            format!(
+                "Full rebuild of {name} done in {mins} min: {} logs decoded again{}.",
+                end.logs_done.saturating_sub(end.logs_failed),
+                match problems {
                     0 => String::new(),
                     1 => ", 1 problem".into(),
                     n => format!(", {n} problems"),
                 }
-            ),
-            FullStatus::Failed if r.switch_unfinished => format!(
-                "Full rebuild of {of} failed during a car's switch (start it again to make the car whole): {}.",
-                r.error.as_deref().unwrap_or("no reason given").trim_end_matches('.')
-            ),
-            FullStatus::Failed => format!(
-                "Full rebuild of {of} failed (the old history was kept): {}.",
-                r.error.as_deref().unwrap_or("no reason given").trim_end_matches('.')
-            ),
-            FullStatus::Cancelled => {
-                format!("Full rebuild of {of} cancelled (the cars not switched yet kept their history).")
+            )
+        }
+        FullStatus::Failed if r.switch_unfinished => format!(
+            "Full rebuild of {name} failed during its switch (start it again to make the car whole): {}.",
+            error()
+        ),
+        FullStatus::Failed => format!("Full rebuild of {name} failed (the old history was kept): {}.", error()),
+        FullStatus::Cancelled => format!("Full rebuild of {name} cancelled (the car kept its history)."),
+        FullStatus::Running => return None,
+    })
+}
+
+/// The run's own end in words, for its entry on no car (the full admins'), as a run of more than one car.
+fn run_words(app: &AppState, r: &FullRecord) -> Option<String> {
+    let took = r.finished_ms.map_or(0, |f| f.saturating_sub(r.started_ms));
+    let mins = took.div_ceil(60_000);
+    let of = of_words(app, r);
+    Some(match r.status {
+        FullStatus::Done => format!(
+            "Full rebuild of {of} done in {mins} min: {} logs decoded again{}.",
+            r.logs_done.saturating_sub(r.logs_failed),
+            match r.logs_failed + r.errors.iter().filter(|e| e.log.is_none()).count() as u64 {
+                0 => String::new(),
+                1 => ", 1 problem".into(),
+                n => format!(", {n} problems"),
             }
-            FullStatus::Running => return,
+        ),
+        FullStatus::Failed if r.switch_unfinished => format!(
+            "Full rebuild of {of} failed during a car's switch (start it again to make the car whole): {}.",
+            r.error.as_deref().unwrap_or("no reason given").trim_end_matches('.')
+        ),
+        FullStatus::Failed => format!(
+            "Full rebuild of {of} failed (the old history was kept): {}.",
+            r.error.as_deref().unwrap_or("no reason given").trim_end_matches('.')
+        ),
+        FullStatus::Cancelled => {
+            format!("Full rebuild of {of} cancelled (the cars not switched yet kept their history).")
+        }
+        FullStatus::Running => return None,
+    })
+}
+
+/// The ends the audit log does not have yet: each car's as it ends (on the car, when it ended: a run of it alone
+/// would end then), and a run's of more than one car once it ends (on no car).
+fn audit_ends(app: &AppState, e: &Engine) {
+    let Ok(runs) = e.full_rebuild_to_audit() else { return };
+    for r in &runs {
+        for (i, p) in r.parts.iter().enumerate() {
+            if p.audited_end {
+                continue;
+            }
+            let Some(summary) = part_words(app, r, i) else { continue };
+            let details = crate::ctx::audit_details(Some(&target("car", Some(p.car), "")), &summary);
+            match app.accounts.audit().record(None, None, "car-full-rebuild", &details) {
+                Ok(()) => {
+                    let _ = e.full_rebuild_part_audited(r.id, i);
+                }
+                Err(err) => tracing::warn!("audit: {err}"),
+            }
+        }
+        if r.running() || r.audited_end {
+            continue;
+        }
+        let written = match run_words(app, r).filter(|_| of_many(r)) {
+            Some(summary) => {
+                let details = crate::ctx::audit_details(None, &summary);
+                app.accounts.audit().record(None, None, "car-full-rebuild", &details)
+            }
+            None => Ok(()),
         };
-        let details = crate::ctx::audit_details(audit_target(r).as_deref(), &summary);
-        match app.accounts.audit().record(None, None, "car-full-rebuild", &details) {
+        match written {
             Ok(()) => {
                 let _ = e.full_rebuild_audited(r.id);
                 // its notice goes (or the failed one comes): the open pages read the notices again
@@ -767,12 +763,23 @@ pub fn watch_once(app: &AppState) {
             Err(err) => tracing::warn!("audit: {err}"),
         }
     }
+}
+
+/// One look: the ends of a full rebuild into the audit log, and the one a new version calls for started.
+pub fn watch_once(app: &AppState) {
+    let Ok(e) = app.service::<Engine>() else { return };
+    // a repaired drives table's end (a rebuild of any kind, or an admin's repair, did it)
+    if super::system::audit_repairs(app, &e) > 0 {
+        // (the notice of the damage goes, and one of what could not be recovered may come)
+        tell_pages(app, json!({ "code": "data_repaired" }));
+    }
+    audit_ends(app, &e);
     // a wait that ended: the worker goes on
     e.full_rebuild_tick();
     // a new version's: planned once per version (one that failed or was cancelled is offered, not run again)
+    let stale = e.version_stale();
     match e.full_rebuild_auto_plan(e.full_rebuild_grace_ms()) {
         Ok(Some(r)) => {
-            let why = r.causes.iter().map(|c| c.text.trim_end_matches('.')).collect::<Vec<_>>().join("; ");
             let when = match r.hold {
                 Some(_) => format!(
                     "it starts in {} min unless an admin chooses otherwise",
@@ -780,14 +787,28 @@ pub fn watch_once(app: &AppState) {
                 ),
                 None => "it started at once".to_string(),
             };
-            let summary = format!("Planned a full rebuild of {} ({why}): {when}.", of_words(app, &r));
-            let details = crate::ctx::audit_details(audit_target(&r).as_deref(), &summary);
-            if let Err(err) = app.accounts.audit().record(None, None, "car-full-rebuild", &details) {
-                tracing::warn!("audit: {err}");
+            let why_of =
+                |causes: &[Cause]| causes.iter().map(|c| c.text.trim_end_matches('.')).collect::<Vec<_>>().join("; ");
+            // each car's on the car, with its own causes (a run of it alone would be planned so)
+            for c in stale {
+                let Some(p) = r.parts.iter().rev().find(|p| p.car == c && p.end.is_none()) else { continue };
+                let summary = format!("Planned a full rebuild of {} ({}): {when}.", app.car_name(c), why_of(&p.causes));
+                let details = crate::ctx::audit_details(Some(&target("car", Some(c), "")), &summary);
+                if let Err(err) = app.accounts.audit().record(None, None, "car-full-rebuild", &details) {
+                    tracing::warn!("audit: {err}");
+                }
+            }
+            let why = why_of(&r.causes);
+            if of_many(&r) {
+                let summary = format!("Planned a full rebuild of {} ({why}): {when}.", of_words(app, &r));
+                let details = crate::ctx::audit_details(None, &summary);
+                if let Err(err) = app.accounts.audit().record(None, None, "car-full-rebuild", &details) {
+                    tracing::warn!("audit: {err}");
+                }
             }
             tracing::info!("full rebuild of {} planned: {why}", of_words(app, &r));
         }
-        Ok(None) | Err(StartError::Running(_)) => {}
+        Ok(None) => {}
         // planned at the next look, once the re-dating is done
         Err(StartError::Rezoning(car)) => {
             tracing::info!("the full rebuild a new version calls for waits for the re-dating of car {car}'s data")
@@ -856,55 +877,303 @@ pub fn spawn_watch(app: AppState) -> tokio::task::JoinHandle<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine::full::FullError;
+    use engine::full_view;
 
-    /// A start refused while another run stops: of a run with a car the admin does not see, nothing of what it is
-    /// of (how many cars, every car); of one of their cars alone, as it is.
-    #[test]
-    fn a_refused_start_says_nothing_of_a_run_of_other_cars() {
-        let sees_1 = |c: CarId| c == 1;
-        for (cars, all) in [(vec![1, 2], false), (vec![1, 2, 3], true)] {
-            let e = running_error(sees_1, &cars, all);
-            assert_eq!((e.status, e.code), (409, "full_rebuild_running"));
-            assert!(!e.message.contains("car") && !e.message.contains(char::is_numeric), "{cars:?}: {}", e.message);
+    /// A second, in ms (the speeds want whole seconds).
+    const S: u64 = 1000;
+    /// The steps of a car under way, as the worker takes them: copied, decoding, half and all its logs decoded, its
+    /// days, its days done, switching, switched (the run moves on to the next car).
+    const STEPS: u8 = 8;
+
+    /// The car under way's step `k` at `t`, as the engine's worker makes it ([`FullRecord`]'s own steps, the job's
+    /// counts as the record takes them in).
+    fn step(r: &mut FullRecord, k: u8, t: u64) {
+        let car = r.car().expect("a car under way");
+        let (logs, days) = (10 * u64::from(car) + 3, u64::from(car) + 2);
+        match k {
+            0 => {
+                r.phase_at(Phase::Copying, t);
+                r.bytes_copied = 500 * u64::from(car);
+                r.logs_done = r.car_base_logs;
+                r.logs_total = r.car_base_logs;
+                r.bytes_done = r.car_base_bytes;
+                r.bytes_total = r.car_base_bytes;
+                r.logs_failed = r.car_base_failed;
+            }
+            1 => {
+                r.phase_at(Phase::Decoding, t);
+                r.days_done = r.base_days;
+                r.days_total = r.base_days + days;
+            }
+            2 => {
+                r.logs_total = r.base_logs + logs;
+                r.logs_done = r.base_logs + logs / 2;
+                r.bytes_total = r.base_bytes + 100 * logs;
+                r.bytes_done = r.base_bytes + 50 * logs;
+                r.last_progress_ms = t;
+            }
+            3 => {
+                r.logs_done = r.base_logs + logs;
+                r.bytes_done = r.bytes_total;
+                r.logs_failed = r.car_base_failed + 1;
+                let log = Some(format!("log-of-car-{car}"));
+                r.errors.push(FullError { car: Some(car), log, message: "It is cut short.".into(), at_ms: t });
+                r.last_progress_ms = t;
+            }
+            4 => {
+                r.phase_at(Phase::Days, t);
+                r.days_done = r.base_days;
+                r.days_total = r.base_days + days;
+            }
+            5 => {
+                r.days_done = r.base_days + days;
+                r.last_progress_ms = t;
+            }
+            6 => {
+                r.phase_at(Phase::Switching, t);
+                r.switch_step = Some(SwitchStep::Swapping);
+            }
+            _ => r.next_car_at(t),
         }
-        // a run of none of their cars: not even that a full rebuild stops
-        let e = running_error(sees_1, &[2, 3, 4], false);
-        assert_eq!((e.status, e.code), (503, "busy"));
-        assert!(!e.message.contains("rebuild") && !e.message.contains("car"), "{}", e.message);
-        let own = running_error(sees_1, &[1], false);
-        assert!(own.message.contains("1 car"), "{}", own.message);
-        let every = running_error(|_| true, &[1, 2, 3], true);
-        assert!(every.message.contains("every car"), "{}", every.message);
     }
 
+    enum Ev {
+        /// An admin's ask for these cars (`true`: every car).
+        Ask(&'static [CarId], bool),
+        Step(u8),
+        Cancel,
+        /// The worker ends the run so (`Failed`: on the car under way).
+        End(FullStatus),
+    }
+
+    /// A car's steps from `t` on, one a second.
+    fn car_at(t: u64) -> Vec<(u64, Ev)> {
+        (0..STEPS).map(|k| (t + u64::from(k), Ev::Step(k))).collect()
+    }
+
+    /// A server's full rebuild as the engine keeps it: the record, and the rebuilds' history (newest first).
+    #[derive(Default)]
+    struct Server {
+        r: Option<FullRecord>,
+        kept: Vec<Run>,
+        ids: u64,
+    }
+
+    impl Server {
+        fn play(&mut self, ev: &Ev, t: u64) {
+            match ev {
+                Ev::Ask(cars, all) => {
+                    let asks: Vec<(CarId, Vec<Cause>)> =
+                        cars.iter().map(|c| (*c, vec![Cause::owner(Some("root"))])).collect();
+                    let by = Some("root".to_string());
+                    match &mut self.r {
+                        Some(r) if r.running() && r.cancel => r.queue(asks, Reason::Owner, by, t),
+                        Some(r) if r.running() => r.take_in(asks, *all, Reason::Owner, by, t),
+                        _ => {
+                            self.ids += 1;
+                            let r = FullRecord::begin(self.ids, asks, *all, Reason::Owner, by, None, "v".into(), t);
+                            self.r = Some(r);
+                        }
+                    }
+                }
+                Ev::Step(k) => step(self.r.as_mut().expect("a run"), *k, t),
+                Ev::Cancel => self.r.as_mut().expect("a run").cancel = true,
+                Ev::End(status) => {
+                    let r = self.r.as_mut().expect("a run");
+                    if *status == FullStatus::Failed {
+                        r.error = Some("The disk is full".into());
+                        r.errors.push(FullError {
+                            car: r.car(),
+                            log: None,
+                            message: "The disk is full".into(),
+                            at_ms: t,
+                        });
+                    }
+                    r.end_at(*status, t);
+                    // (as the engine notes it: the rebuilds' history first)
+                    self.kept.insert(
+                        0,
+                        Run {
+                            kind: "full".into(),
+                            cars: r.cars.clone(),
+                            all: r.all,
+                            causes: r.causes.clone(),
+                            state: state_word(*status).into(),
+                            started_ms: r.started_ms,
+                            finished_ms: t,
+                            logs: r.logs_done,
+                            parts: r.parts.clone(),
+                        },
+                    );
+                    // the asks taken while it was being cancelled: the next run
+                    if let Some(next) = r.from_queue(self.ids + 1, "v".into(), t) {
+                        self.ids += 1;
+                        self.r = Some(next);
+                    }
+                }
+            }
+        }
+
+        /// What the admin of car 1 alone reads at `now` (the status endpoint's and the live `job` event's body).
+        fn seen(&self, now: u64) -> Value {
+            let sees = |c: CarId| c == 1;
+            let r = self.r.as_ref().and_then(|r| full_view::seen_by(r, &sees));
+            let history = full_view::history_seen(self.r.as_ref(), &self.kept, &sees);
+            let alive = r.as_ref().filter(|r| r.running()).map(|_| true);
+            let version = json!({ "server": "v", "stale_cars": [], "auto": true });
+            seen_json(r.as_ref(), &history, now, version, alive)
+        }
+    }
+
+    /// Plays both scripts second by second: at every moment, what the admin of car 1 reads of the `mixed` server's
+    /// run (with cars they do not see) is exactly what they read of the `solo` server's, where car 1 alone ran.
+    fn same_as_alone(mixed: &[(u64, Ev)], solo: &[(u64, Ev)]) {
+        let (mut m, mut s) = (Server::default(), Server::default());
+        let until = mixed.iter().chain(solo).map(|(t, _)| *t).max().unwrap_or(0) + 3;
+        let mut seen_running = false;
+        for second in 0..=until {
+            let t = 1_000_000 + second * S;
+            for (at, ev) in mixed.iter().filter(|(at, _)| *at == second) {
+                m.play(ev, 1_000_000 + at * S);
+            }
+            for (at, ev) in solo.iter().filter(|(at, _)| *at == second) {
+                s.play(ev, 1_000_000 + at * S);
+            }
+            // (also a moment later: the rates and the stall run on the clock)
+            for now in [t, t + S / 2] {
+                let (a, b) = (m.seen(now), s.seen(now));
+                assert_eq!(a, b, "at second {second}: of the run with other cars\n{a:#}\nalone\n{b:#}");
+                let text = a.to_string();
+                assert!(!text.contains("\"c2") && !text.contains("\"c3") && !text.contains("root"), "{text}");
+                seen_running |= a["state"] == "running";
+            }
+        }
+        assert!(seen_running, "the scripts never ran a car of theirs");
+    }
+
+    /// One run of three cars, theirs between two others: theirs waits for its turn (queued), runs, and is done when
+    /// it is, while the run goes on.
     #[test]
-    fn an_admin_of_some_cars_reads_their_cars_of_the_run_alone() {
-        let v = json!({
-            "cars": ["c1", "c2"], "car": "c2", "cars_done": 1, "cars_total": 2,
-            "errors": [{ "car": "c2", "message": "x" }, { "car": "c1", "message": "y" }, { "car": null, "message": "z" }],
-            "version": { "stale_cars": ["c2", "c1"] }, "history": [{ "cars": ["c1", "c2"] }], "percent": 40,
-        });
-        let s = shown_for(|c| c == 1, v.clone());
-        assert_eq!(s["cars"], json!(["c1"]));
-        // a run of none of their cars reads as none: no state, progress or past run of it
-        let mut other = v.clone();
-        other["cars"] = json!(["c2"]);
-        other["state"] = json!("running");
-        other["by"] = json!("owner");
-        other["history"] = json!([{ "cars": ["c2"] }, { "cars": ["c1", "c2"] }]);
-        let o = shown_for(|c| c == 1, other);
-        assert_eq!(
-            (o["state"].clone(), o["by"].clone(), o["percent"].clone()),
-            (json!("idle"), Value::Null, Value::Null)
-        );
-        // the past run with car 2 keeps only their car, and says nothing of when it ran, how long or how much
-        assert_eq!(o["history"], json!([{ "cars": ["c1"], "logs": null, "started_ms": null, "took_ms": null }]));
-        assert_eq!(s["car"], Value::Null);
-        assert_eq!((s["cars_done"].clone(), s["cars_total"].clone()), (Value::Null, Value::Null));
-        assert_eq!(s["errors"], json!([{ "car": "c1", "message": "y" }]));
-        assert_eq!(s["version"]["stale_cars"], json!(["c1"]));
-        assert_eq!(s["history"][0]["cars"], json!(["c1"]));
-        // the run's percent counts car 2's progress too, so it is not theirs to read
-        assert_eq!(s["percent"], Value::Null);
+    fn a_run_with_other_cars_before_and_after_theirs_reads_as_theirs_alone() {
+        let mut mixed = vec![(0, Ev::Ask(&[2, 1, 3], true))];
+        mixed.extend(car_at(1));
+        mixed.extend(car_at(9));
+        mixed.extend(car_at(17));
+        mixed.push((25, Ev::End(FullStatus::Done)));
+        let mut solo = vec![(0, Ev::Ask(&[1], false))];
+        solo.extend(car_at(9));
+        solo.push((16, Ev::End(FullStatus::Done)));
+        same_as_alone(&mixed, &solo);
+    }
+
+    /// Their car's ask joins a run of another car under way, and a third car joins after it: their run begins
+    /// with their ask, why is theirs, and nothing of it before.
+    #[test]
+    fn their_ask_joining_a_run_of_another_car_reads_as_a_run_started_then() {
+        let mut mixed = vec![(0, Ev::Ask(&[2], false)), (3, Ev::Ask(&[1], false)), (12, Ev::Ask(&[3], false))];
+        mixed.extend(car_at(1));
+        mixed.extend(car_at(9));
+        mixed.extend(car_at(17));
+        mixed.push((24, Ev::End(FullStatus::Done)));
+        let mut solo = vec![(3, Ev::Ask(&[1], false))];
+        solo.extend(car_at(9));
+        solo.push((16, Ev::End(FullStatus::Done)));
+        same_as_alone(&mixed, &solo);
+    }
+
+    /// A run that fails on another car before theirs had its turn: theirs reads as cancelled then (and one that
+    /// fails on another car after theirs was done leaves theirs done).
+    #[test]
+    fn a_run_failing_on_another_car_reads_as_theirs_cancelled_or_done() {
+        let mut mixed = vec![(0, Ev::Ask(&[2, 1], false))];
+        mixed.extend(car_at(1).into_iter().take(5));
+        mixed.push((6, Ev::End(FullStatus::Failed)));
+        let solo = vec![(0, Ev::Ask(&[1], false)), (6, Ev::Cancel), (6, Ev::End(FullStatus::Cancelled))];
+        same_as_alone(&mixed, &solo);
+
+        let mut mixed = vec![(0, Ev::Ask(&[1, 3], false))];
+        mixed.extend(car_at(1));
+        mixed.extend(car_at(9).into_iter().take(3));
+        mixed.push((12, Ev::End(FullStatus::Failed)));
+        let mut solo = vec![(0, Ev::Ask(&[1], false))];
+        solo.extend(car_at(1));
+        solo.push((8, Ev::End(FullStatus::Done)));
+        same_as_alone(&mixed, &solo);
+    }
+
+    /// Their ask while a run of another car is being cancelled is kept (never refused: a refusal would tell them of
+    /// that run) and starts the run after it: it reads as their run, queued from their ask on.
+    #[test]
+    fn their_ask_while_another_cars_run_stops_reads_as_their_run_queued() {
+        let mut mixed = vec![(0, Ev::Ask(&[2], false)), (4, Ev::Cancel), (5, Ev::Ask(&[1], false))];
+        mixed.extend(car_at(1).into_iter().take(3));
+        mixed.push((7, Ev::End(FullStatus::Cancelled)));
+        mixed.extend(car_at(8));
+        mixed.push((15, Ev::End(FullStatus::Done)));
+        let mut solo = vec![(5, Ev::Ask(&[1], false))];
+        solo.extend(car_at(8));
+        solo.push((15, Ev::End(FullStatus::Done)));
+        same_as_alone(&mixed, &solo);
+    }
+
+    /// Their car asked for again in the same run, after its part was done: two runs of theirs, the first in their
+    /// history, the second queued behind the other car.
+    #[test]
+    fn their_car_taken_in_again_after_its_turn_reads_as_a_second_run() {
+        let mut mixed = vec![(0, Ev::Ask(&[1, 2], false)), (12, Ev::Ask(&[1], false))];
+        mixed.extend(car_at(1));
+        mixed.extend(car_at(9));
+        mixed.extend(car_at(17));
+        mixed.push((24, Ev::End(FullStatus::Done)));
+        let mut solo = vec![(0, Ev::Ask(&[1], false)), (12, Ev::Ask(&[1], false))];
+        solo.extend(car_at(1));
+        solo.push((8, Ev::End(FullStatus::Done)));
+        solo.extend(car_at(17));
+        solo.push((24, Ev::End(FullStatus::Done)));
+        same_as_alone(&mixed, &solo);
+    }
+
+    /// Their car failing in a run with other cars reads as their run failing (with their car's errors alone).
+    #[test]
+    fn their_car_failing_in_a_run_with_other_cars_reads_as_theirs_failing() {
+        let mut mixed = vec![(0, Ev::Ask(&[3, 1, 2], true))];
+        mixed.extend(car_at(1));
+        mixed.extend(car_at(9).into_iter().take(4));
+        mixed.push((13, Ev::End(FullStatus::Failed)));
+        let mut solo = vec![(0, Ev::Ask(&[1], false))];
+        solo.extend(car_at(9).into_iter().take(4));
+        solo.push((13, Ev::End(FullStatus::Failed)));
+        same_as_alone(&mixed, &solo);
+    }
+
+    /// The history is theirs before it is cut to its length: another car's many runs never push theirs out.
+    #[test]
+    fn their_history_is_filtered_before_it_is_cut() {
+        let run = |cars: Vec<CarId>, at: u64| Run {
+            kind: "car".into(),
+            cars,
+            all: false,
+            causes: Vec::new(),
+            state: "done".into(),
+            started_ms: at,
+            finished_ms: at,
+            logs: 1,
+            parts: Vec::new(),
+        };
+        let mut kept: Vec<Run> = (0..8).map(|i| run(vec![2], 100 - i)).collect();
+        kept.extend((0..6).map(|i| run(vec![1], 50 - i)));
+        let h = full_view::history_seen(None, &kept, &|c| c == 1);
+        let v = seen_json(None, &h, 0, json!({}), None);
+        assert_eq!(v["history"].as_array().map(Vec::len), Some(HISTORY_SHOWN), "{v}");
+        assert!(v["history"].as_array().into_iter().flatten().all(|x| x["cars"] == json!(["c1"])), "{v}");
+    }
+
+    /// An admin's ask names no one to an admin of some cars, in the run and its history.
+    #[test]
+    fn an_admins_ask_names_no_one() {
+        let mut c = json!([cause_json(&Cause::owner(Some("root"))), cause_json(&Cause::owner(Some("other")))]);
+        unnamed(&mut c);
+        assert_eq!(c, json!([cause_json(&Cause::owner(None))]));
     }
 }

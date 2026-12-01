@@ -295,10 +295,15 @@ pub(crate) fn uploads_enabled(e: &Engine, car: model::CarId) -> q::QResult<bool>
     Ok(false)
 }
 
-async fn health(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
+async fn health(State(app): State<AppState>, v: Viewer, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
     let per = period(&p)?;
+    // (the rebuild speed is the server's whole decoding, any car's: for an account that sees every car alone)
+    let every = v.sees_every_car();
     answer(&app, &p, "health", move |e| {
         let mut h = q::system::health(e, car, &per)?;
+        if !every {
+            h.body.rebuild_speed = None;
+        }
         h.body.uploads_enabled = Some(uploads_enabled(e, car)?);
         Ok(h)
     })

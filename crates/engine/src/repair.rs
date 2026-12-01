@@ -197,11 +197,12 @@ impl Engine {
     }
 
     /// Ends the car's repair report when it is running but nothing is left that would end it: no repair under way,
-    /// no rebuild of the car waiting, running or marked, no full rebuild (or the car's last rebuild failed or was
-    /// cancelled). The purposes are put back on what drives there are, and the report says it ended so.
+    /// no rebuild of the car waiting, running or marked, no full rebuild with the car still to do (or the car's last
+    /// rebuild failed or was cancelled). The purposes are put back on what drives there are, and the report says it
+    /// ended so. A full rebuild of other cars alone is not waited for: when it ends is theirs.
     pub fn settle_repair(&self, car: CarId) -> Result<()> {
         let Some(r) = self.repair_report(car)?.filter(RepairReport::running) else { return Ok(()) };
-        if self.repair_running(car) || self.full_rebuild_status().ok().flatten().is_some_and(|f| f.running()) {
+        if self.repair_running(car) || self.full_rebuild_running_for(&|c| c == car) {
             return Ok(());
         }
         let (waiting, failed) = {

@@ -44,7 +44,9 @@ class FullRebuild(ServerCase):
         self.assertIsNone(done["phase"])
         actions = [e for e in self.c.get("/api/v1/audit?limit=100")["items"]
                    if e["action"] == "car-full-rebuild" and e["at_ms"] >= s["started_ms"]]
-        self.assertEqual(len(actions), 3, actions)
+        # the car's ask and every car's (on no car), each car's end on the car, the run's on no car
+        self.assertEqual(len(actions), 2 + len(done["cars"]) + 1, actions)
+        self.assertEqual(sum(1 for e in actions if e["target"] == "car:c1"), 2, actions)
         self.assertEqual(done["history"][0]["kind"], "full")
         self.assertEqual(done["history"][0]["state"], "done")
         self.c.error("DELETE", "/api/v1/system/full-rebuild", 409, "full_rebuild_not_running", body={})

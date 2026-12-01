@@ -216,13 +216,11 @@ async fn another_cars_live_figures_send_an_admin_of_some_cars_no_frame() {
     let text = some.events_for(1500).await;
     publish.await.unwrap();
     let count = |name: &str| text.lines().filter(|l| *l == format!("event: {name}")).count();
-    assert_eq!(count("job"), 1, "{text}");
+    // (the full rebuild's job is their own status read again from the engine, which this server has not: another
+    // car's run sends them nothing, not even the event)
+    assert_eq!(count("job"), 0, "{text}");
     assert_eq!(count("connections"), 1, "{text}");
     assert!(!text.contains("9137") && !text.contains("tesla:1"), "{text}");
-    // the full rebuild's job keeps its own id, "", as the event gives it to everyone
-    let job = text.lines().find(|l| l.starts_with("data: ") && l.contains("full_rebuild")).unwrap();
-    let job: Value = serde_json::from_str(&job["data: ".len()..]).unwrap();
-    assert_eq!((&job["id"], &job["status"]["state"]), (&json!(""), &json!("idle")), "{job}");
 }
 
 /// The filtered live figures an admin of some cars was last sent are forgotten when their cars change: after a
@@ -286,144 +284,65 @@ async fn the_servers_storage_is_for_an_admin_who_sees_every_car() {
     assert_ne!(r.status, 403, "{}", r.text());
 }
 
-/// A full rebuild of three cars, the one under way hidden from an admin of the first: nothing of the hidden car's
-/// live work (what holds it, its switch, the worker) and none of the run's counts, speeds or time left (they add up
-/// the other cars'); once their own car is under way, its own progress alone. A run of none of their cars says
-/// nothing of the worker either.
+/// A full rebuild of three cars, the one under way hidden from an admin of the first, read as a run of their car
+/// alone (`engine::full_view`): their car queued for its turn, nothing of the other cars (no id, count, speed, time,
+/// starter or cause of theirs), and who asked named by no one; then their car's own progress alone.
 #[test]
-fn a_full_rebuild_shows_an_admin_of_some_cars_their_own_cars_progress_alone() {
-    use web::resources::full_rebuild::shown_for;
-    let run = |car: &str| {
-        json!({
-            "state": "running", "id": "7", "scope": "car", "cars": ["c1", "c2", "c3"], "car": car,
-            "cars_done": 1, "cars_total": 3, "reason": "owner", "phase": "switching",
-            "logs": { "done": 900, "total": 1000, "failed": 3 }, "days": { "done": 40, "total": 60 },
-            "bytes": { "done": 9_000, "total": 10_000, "copied": 500 }, "percent": 100,
-            "rate_bytes_per_s": 10.0, "rate_logs_per_s": 1.0, "rate_days_per_s": null, "eta_ms": 5_000,
-            "speed": { "logs_per_s": 1.0 }, "started_ms": 1, "finished_ms": null, "last_progress_ms": 2,
-            "stalled": false, "errors": [], "error": null, "by": "owner",
-            "version": { "server": "x", "stale_cars": [], "auto": true }, "causes": [], "hold": null,
-            "cancelling": false, "history": [{ "kind": "full", "scope": "car", "cars": ["c1", "c2"], "causes": [], "state": "done", "started_ms": 1, "finished_ms": 2, "took_ms": 1, "logs": 900 }],
-            "switch": { "step": "waiting_for_lock", "waiting_for": "the car's live work", "bytes_copied": 5,
-                        "attempts": 1, "retry_at_ms": null },
-            "waiting_for": "the car's live work", "worker_alive": true, "switch_unfinished": true,
-            "car_progress": { "logs": { "done": 90, "total": 100, "failed": 1 }, "days": { "done": 4, "total": 6 },
-                              "bytes": { "done": 900, "total": 1_000, "copied": 500 }, "percent": 100 },
-        })
-    };
-    let sees_1 = |c: model::CarId| c == 1;
-    // another car under way
-    let v = shown_for(sees_1, run("c2"));
-    for k in [
-        "car",
-        "waiting_for",
-        "switch",
-        "worker_alive",
-        "percent",
-        "rate_bytes_per_s",
-        "rate_logs_per_s",
-        "eta_ms",
-        "speed",
-        "car_progress",
-    ] {
-        assert_eq!(v[k], Value::Null, "{k}: {v}");
-    }
-    assert_eq!(v["switch_unfinished"], false);
-    assert_eq!((&v["phase"], &v["last_progress_ms"], &v["stalled"]), (&Value::Null, &Value::Null, &json!(false)));
-    let past = &v["history"][0];
-    assert_eq!(
-        (&past["cars"], &past["logs"], &past["took_ms"]),
-        (&json!(["c1"]), &Value::Null, &Value::Null),
-        "{past}"
+fn a_full_rebuild_with_other_cars_reads_to_an_admin_of_some_cars_as_a_run_of_theirs_alone() {
+    use engine::full::{FullRecord, Phase, Reason};
+    use engine::versions::Cause;
+    use web::resources::full_rebuild::seen_json;
+    let gps = Cause::new("gps_layout", "The car's GPS layout changed: its positions are read again");
+    let mut r = FullRecord::begin(
+        41,
+        vec![(2, vec![Cause::owner(Some("alice")), gps.clone()]), (1, vec![Cause::owner(Some("alice"))])],
+        false,
+        Reason::Owner,
+        Some("alice".into()),
+        None,
+        "v".into(),
+        5_000,
     );
-    assert_eq!(v["logs"], json!({ "done": 0, "total": 0, "failed": 0 }));
-    assert_eq!(v["days"], json!({ "done": 0, "total": 0 }));
-    assert_eq!(v["bytes"], json!({ "done": 0, "total": 0, "copied": 0 }));
-    assert_eq!(v["cars"], json!(["c1"]));
-    for hidden in ["c2", "c3", "live work", "900", "9000"] {
+    r.take_in(
+        vec![(3, vec![Cause::new("server_update", "Server updated: made up")])],
+        false,
+        Reason::Version,
+        None,
+        6_000,
+    );
+    r.phase_at(Phase::Decoding, 7_000);
+    (r.logs_done, r.logs_total, r.bytes_done, r.bytes_total) = (900, 1_000, 9_000, 10_000);
+    let sees_1 = |c: model::CarId| c == 1;
+    let mine = engine::full_view::seen_by(&r, &sees_1).expect("their car is in it");
+    let v = seen_json(Some(&mine), &[], 9_000, json!({}), Some(true));
+    assert_eq!(
+        (v["state"].as_str(), v["phase"].as_str(), v["car"].as_str()),
+        (Some("running"), Some("queued"), Some("c1"))
+    );
+    assert_eq!(
+        (v["cars"].clone(), v["cars_done"].as_u64(), v["cars_total"].as_u64()),
+        (json!(["c1"]), Some(0), Some(1))
+    );
+    assert_eq!((v["started_ms"].as_u64(), v["reason"].as_str()), (Some(5_000), Some("owner")), "{v}");
+    assert_eq!(v["causes"], json!([{ "code": "owner", "text": "Asked for by an admin", "link": null }]), "{v}");
+    assert_eq!(v["logs"], json!({ "done": 0, "total": 0, "failed": 0 }), "{v}");
+    assert_eq!((v["id"].as_str(), &v["by"], &v["speed"]), (Some("c1-5000"), &Value::Null, &Value::Null), "{v}");
+    for hidden in ["c2", "c3", "alice", "GPS", "Server updated", "900", "41"] {
         assert!(!v.to_string().contains(hidden), "{hidden}: {v}");
     }
-    // their own car under way: its own figures
-    let v = shown_for(sees_1, run("c1"));
-    assert_eq!(v["car"], "c1");
-    assert_eq!(v["logs"], json!({ "done": 90, "total": 100, "failed": 1 }));
-    assert_eq!(v["days"], json!({ "done": 4, "total": 6 }));
-    assert_eq!(v["bytes"]["total"], 1_000);
-    assert_eq!(v["car_progress"]["logs"]["done"], 90);
-    assert_eq!(v["waiting_for"], "the car's live work");
-    assert_eq!(v["worker_alive"], true);
-    // a run of none of their cars
-    let v = shown_for(|c| c == 9, run("c2"));
+    // the run of none of their cars: none (their cars' last run is what they read)
+    assert!(engine::full_view::seen_by(&r, &|c| c == 9).is_none());
+    // their own car under way: its own figures alone, on top of none
+    r.next_car_at(8_000);
+    r.phase_at(Phase::Decoding, 9_000);
+    (r.logs_done, r.logs_total) = (900 + 40, 900 + 100);
+    let mine = engine::full_view::seen_by(&r, &sees_1).expect("their car is in it");
+    let v = seen_json(Some(&mine), &[], 10_000, json!({}), Some(true));
     assert_eq!(
-        (v["state"].as_str(), &v["worker_alive"], &v["switch_unfinished"]),
-        (Some("idle"), &Value::Null, &json!(false))
+        (v["phase"].as_str(), v["logs"]["done"].as_u64(), v["logs"]["total"].as_u64()),
+        (Some("decoding"), Some(40), Some(100))
     );
-    // an admin who sees the run's every car: as it is
-    let all = shown_for(|c| c <= 3, run("c2"));
-    assert_eq!((all["logs"]["done"].as_u64(), all["percent"].as_u64()), (Some(900), Some(100)));
-}
-
-/// Who started a full rebuild is an account an admin of some cars may not be told of: no `by`, whichever cars the
-/// run has (theirs among them, or theirs alone).
-#[test]
-fn a_full_rebuild_names_no_starter_to_an_admin_of_some_cars() {
-    use web::resources::full_rebuild::shown_for;
-    let run = |cars: Value, car: &str| {
-        json!({
-            "state": "running", "id": "7", "scope": "car", "cars": cars, "car": car, "cars_done": 0, "cars_total": 2,
-            "reason": "version", "phase": "decoding", "logs": { "done": 1, "total": 2, "failed": 0 },
-            "days": { "done": 0, "total": 0 }, "bytes": { "done": 1, "total": 2, "copied": 0 }, "percent": 50,
-            "errors": [], "error": null, "by": "owner", "history": [], "car_progress": null,
-            "version": { "server": "x", "stale_cars": [], "auto": true },
-        })
-    };
-    for (cars, car) in [(json!(["c1", "c2"]), "c1"), (json!(["c1"]), "c1"), (json!(["c2"]), "c2")] {
-        let v = shown_for(|c| c == 1, run(cars.clone(), car));
-        assert_eq!(v["by"], Value::Null, "{cars}: {v}");
-        assert!(!v.to_string().contains("owner\""), "{v}");
-    }
-}
-
-/// Nor do a full rebuild's causes name who asked (another admin's ask reads "Asked for by an admin"), in the run or
-/// in its history; and of a run, or a past one, with a car they do not see, no cause at all (another car's ask).
-#[test]
-fn a_full_rebuilds_causes_name_no_one_and_no_other_cars_ask_to_an_admin_of_some_cars() {
-    use web::resources::full_rebuild::shown_for;
-    let owner = |who: &str| json!({ "code": "owner", "text": format!("Asked for by {who}"), "link": null });
-    let neutral = json!({ "code": "owner", "text": "Asked for by an admin", "link": null });
-    let gps = json!({ "code": "gps_layout", "text": "The car's GPS layout changed: its positions are read again",
-                      "link": null });
-    let update = json!({ "code": "server_update", "text": "Server updated: made up", "link": "https://example.com/x" });
-    let run = |cars: Value| {
-        json!({
-            "state": "running", "id": "7", "scope": "car", "cars": cars, "car": "c1", "cars_done": 0, "cars_total": 2,
-            "reason": "owner", "phase": "decoding", "logs": { "done": 1, "total": 2, "failed": 0 },
-            "days": { "done": 0, "total": 0 }, "bytes": { "done": 1, "total": 2, "copied": 0 }, "percent": 50,
-            "errors": [], "error": null, "by": "alice", "car_progress": null,
-            "version": { "server": "x", "stale_cars": [], "auto": true },
-            "causes": [owner("alice"), owner("bob"), gps.clone()],
-            "history": [
-                { "kind": "positions", "scope": "car", "cars": ["c1"], "causes": [owner("alice"), gps.clone()],
-                  "state": "done", "started_ms": 1, "finished_ms": 2, "took_ms": 1, "logs": 3 },
-                { "kind": "full", "scope": "car", "cars": ["c1", "c2"], "causes": [update.clone(), gps.clone(), owner("bob")],
-                  "state": "done", "started_ms": 1, "finished_ms": 2, "took_ms": 1, "logs": 3 },
-            ],
-        })
-    };
-    let sees_1 = |c: model::CarId| c == 1;
-    // a run of their car alone: its causes, the asks naming no one
-    let v = shown_for(sees_1, run(json!(["c1"])));
-    assert_eq!(v["causes"], json!([neutral.clone(), gps.clone()]), "{v}");
-    assert_eq!(v["history"][0]["causes"], json!([neutral.clone(), gps.clone()]), "{v}");
-    // a past run with another car: none
-    assert_eq!(v["history"][1]["causes"], json!([]), "{v}");
-    for name in ["alice", "bob", "Server updated"] {
-        assert!(!v.to_string().contains(name), "{name}: {v}");
-    }
-    // a run with another car: none of its causes
-    let v = shown_for(sees_1, run(json!(["c1", "c2"])));
-    assert_eq!(v["causes"], json!([]), "{v}");
-    assert!(!v.to_string().contains("alice") && !v.to_string().contains("bob"), "{v}");
+    assert_eq!(v["car_progress"]["logs"]["done"], 40, "{v}");
 }
 
 /// The audit log of an admin of some cars: no entry about an account they are not told of (made, changed, its

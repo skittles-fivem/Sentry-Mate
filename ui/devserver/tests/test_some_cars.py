@@ -209,14 +209,11 @@ class SomeCars(ServerCase):
                              any(n["code"] == "data_repaired" for n in mine))
 
     def test_8_full_rebuild(self):
-        from mockapi.resources.fullrebuild import shown_for
         pw = {"confirm_password": "sentry-mate-dev"}
         sys = "/api/v1/system/full-rebuild"
-        # idle: nothing to hide but the counts
         idle = self.a.get(sys)
-        self.assertIsNone(idle["cars_done"])
-        self.assertIsNone(idle["cars_total"])
-        # a run of every car: an admin of some cars reads their car alone, with no count
+        self.assertEqual((idle["state"], idle["cars_total"]), ("idle", 0))
+        # a run of every car: an admin of some cars reads a run of their car alone
         self.c.json("POST", sys, pw, expect=202)
         try:
             every = self.c.get(sys)
@@ -226,8 +223,8 @@ class SomeCars(ServerCase):
                 mine = self.a.get(path)
                 self.assertEqual(mine["cars"], ["c1"])
                 self.assertEqual(mine["state"], "running")
-                self.assertIsNone(mine["cars_done"])
-                self.assertIsNone(mine["cars_total"])
+                self.assertEqual((mine["cars_done"], mine["cars_total"], mine["scope"]), (0, 1, "car"))
+                self.assertTrue(mine["id"].startswith("c1-"), mine["id"])
                 self.assertTrue(all(h["cars"] == [c for c in h["cars"] if c == "c1"] for h in mine["history"]))
                 self.assertTrue(set(mine["version"]["stale_cars"]) <= {"c1"})
             self.assertTrue(any(len(h["cars"]) > 1 for h in every["history"]))
@@ -238,106 +235,71 @@ class SomeCars(ServerCase):
             self.assertEqual(self.c.get(sys)["state"], "running")
             own = {"confirm_password": "made-up-pass-9"}
             self.a.error("POST", "/api/v1/cars/c2/full-rebuild", 404, "no_such_car", body=own)
-            self.assertEqual(self.a.json("POST", "/api/v1/cars/c1/full-rebuild", own, expect=202)["cars"], ["c1"])
+            again = self.a.json("POST", "/api/v1/cars/c1/full-rebuild", own, expect=202)
+            self.assertEqual((again["cars"], again["joined"]), (["c1"], True))
         finally:
             self.c.json("DELETE", sys, {})
-        # the filter itself
-        own = {"logs": {"done": 3, "total": 10, "failed": 0}, "days": {"done": 0, "total": 4},
-               "bytes": {"done": 30, "total": 100, "copied": 0}, "percent": 30}
-        v = {"cars": ["c1", "c2"], "car": "c2", "cars_done": 1, "cars_total": 2,
-             "errors": [{"car": "c2", "message": "x"}, {"car": "c1", "message": "y"}, {"car": None, "message": "z"}],
-             "version": {"stale_cars": ["c2", "c1"]}, "history": [{"cars": ["c1", "c2"]}], "percent": 40,
-             "logs": {"done": 13, "total": 30, "failed": 0}, "days": {"done": 1, "total": 9},
-             "bytes": {"done": 130, "total": 300, "copied": 5}, "rate_logs_per_s": 2.0, "eta_ms": 9, "speed": {"x": 1},
-             "waiting_for": "the car", "switch": {"step": "records"}, "worker_alive": True, "switch_unfinished": True,
-             "car_progress": dict(own, percent=55)}
-        sees = lambda c: c == "c1"  # noqa: E731
-        # the car under way is hidden: nothing of its live work, no counts
-        s = shown_for(sees, v)
-        self.assertEqual((s["cars"], s["car"], s["cars_done"], s["cars_total"]), (["c1"], None, None, None))
-        self.assertEqual(s["errors"], [{"car": "c1", "message": "y"}])
-        self.assertEqual(s["version"]["stale_cars"], ["c1"])
-        self.assertEqual(s["history"][0]["cars"], ["c1"])
-        self.assertEqual((s["waiting_for"], s["switch"], s["worker_alive"], s["switch_unfinished"], s["car_progress"]),
-                         (None, None, None, False, None))
-        self.assertEqual((s["percent"], s["rate_logs_per_s"], s["eta_ms"], s["speed"]), (None, None, None, None))
-        self.assertEqual((s["logs"], s["days"]), ({"done": 0, "total": 0, "failed": 0}, {"done": 0, "total": 0}))
-        # their car is under way, another is on the run: its own progress stands for the run's
-        w = shown_for(sees, dict(v, car="c1"))
-        self.assertEqual((w["logs"], w["days"], w["bytes"], w["percent"]), (own["logs"], own["days"], own["bytes"], 55))
-        self.assertEqual(w["car_progress"]["percent"], 55)
-        self.assertEqual((w["rate_logs_per_s"], w["eta_ms"], w["speed"]), (2.0, 9, {"x": 1}))
-        self.assertEqual((w["waiting_for"], w["worker_alive"], w["switch_unfinished"]), ("the car", True, True))
-        # every car of the run is theirs: the run as it is
-        z = shown_for(sees, dict(v, cars=["c1"], car="c1"))
-        self.assertEqual((z["percent"], z["logs"]["total"], z["car_progress"]["percent"]), (40, 30, 55))
-        # a run of none of their cars
-        n = shown_for(lambda c: False, v)
-        self.assertEqual((n["state"] if "state" in n else "idle", n["car_progress"], n["waiting_for"], n["switch"],
-                          n["worker_alive"], n["switch_unfinished"]), ("idle", None, None, None, None, False))
-        self.assertEqual(shown_for(lambda c: True, v)["car"], "c2")
-        self.assertEqual(shown_for(lambda c: True, v)["car_progress"]["percent"], 55)
 
-    def test_8a_live_step_and_past_run_with_another_car(self):
-        from mockapi.resources.fullrebuild import shown_for
-        base = {"cars": ["c1", "c2"], "car": "c2", "cars_done": 1, "cars_total": 2, "errors": [],
-                "version": {"stale_cars": []}, "percent": 40, "phase": "windows", "last_progress_ms": 5000,
-                "stalled": True, "logs": {"done": 1, "total": 3, "failed": 0}, "days": {"done": 0, "total": 1},
-                "bytes": {"done": 0, "total": 1, "copied": 0}, "car_progress": None,
-                "history": [{"cars": ["c1", "c2"], "logs": {"done": 3}, "took_ms": 90, "started_ms": 10, "finished_ms": 99},
-                            {"cars": ["c1"], "logs": {"done": 1}, "took_ms": 40, "started_ms": 20, "finished_ms": 60},
-                            {"cars": ["c2"], "logs": {"done": 2}, "took_ms": 30, "started_ms": 30, "finished_ms": 70}]}
-        sees = lambda c: c == "c1"  # noqa: E731
-        s = shown_for(sees, base)
-        self.assertEqual((s["phase"], s["last_progress_ms"], s["stalled"]), (None, None, False))
-        self.assertEqual(len(s["history"]), 2)
-        mixed, own = s["history"]
-        self.assertEqual(mixed["cars"], ["c1"])
-        self.assertEqual((mixed["logs"], mixed["took_ms"], mixed["started_ms"]), (None, None, None))
-        self.assertEqual(mixed["finished_ms"], 99)
-        self.assertEqual((own["logs"], own["took_ms"], own["started_ms"]), ({"done": 1}, 40, 20))
-        # their own car under way: its step stands
-        w = shown_for(sees, dict(base, car="c1"))
-        self.assertEqual((w["phase"], w["last_progress_ms"], w["stalled"]), ("windows", 5000, True))
+    def test_8a_a_run_with_other_cars_reads_as_a_run_of_theirs_alone(self):
+        """At every moment, a run with cars they do not see (before theirs and after it, or one theirs joined) reads to
+        the admin of c1 exactly as a run of c1 alone at the same turn: queued while another car's turn runs, its own
+        progress, done when its turn ends, and in their history then (the server's engine::full_view)."""
+        from mockapi.conventions import Req
+        from mockapi.resources import fullrebuild as fr
+        app, st = self.server.app, self.server.app.store
+        acc = st.account_by_name("fleet")
+        t0, per = app.clock.now(), fr.FULL_MS
+        histories = {}
 
-    def test_8c_no_starter(self):
-        """Who started a full rebuild is an account an admin of some cars may not be told of: no `by`."""
-        from mockapi.resources.fullrebuild import shown_for
-        base = {"cars": ["c1", "c2"], "car": "c1", "cars_done": 0, "cars_total": 2, "errors": [], "by": "dev",
-                "version": {"stale_cars": []}, "history": [], "logs": {"done": 1, "total": 2, "failed": 0},
-                "days": {"done": 0, "total": 0}, "bytes": {"done": 0, "total": 0, "copied": 0}, "car_progress": None}
-        for cars, car in ((["c1", "c2"], "c1"), (["c1"], "c1"), (["c2"], "c2")):
-            self.assertIsNone(shown_for(lambda c: c == "c1", dict(base, cars=cars, car=car))["by"], cars)
+        def seen(name, job, at):
+            saved = (st.full_rebuild, getattr(st, "full_history", []))
+            st.full_rebuild, st.full_history = job, histories.setdefault(name, [])
+            try:
+                req = Req(app, "GET", "/api/v1/system/full-rebuild", {}, {}, b"", {}, {"account": acc})
+                req.now = at
+                return fr.seen_status(req)
+            finally:
+                st.full_rebuild, st.full_history = saved
 
-    def test_8d_causes_name_no_one_and_no_other_cars_ask(self):
-        """Nor do the causes name who asked (another admin's ask reads "Asked for by an admin"), in the run or its
-        history; a run, or a past one, with a car they do not see has none (another car's ask)."""
-        from mockapi.resources.fullrebuild import shown_for
-        owner = lambda who: {"code": "owner", "text": f"Asked for by {who}", "link": None}  # noqa: E731
-        neutral = {"code": "owner", "text": "Asked for by an admin", "link": None}
-        gps = {"code": "gps_layout", "text": "The car's GPS layout changed: its positions are read again", "link": None}
-        update = {"code": "server_update", "text": "Server updated: made up", "link": "https://example.com/x"}
-        base = {"cars": ["c1"], "car": "c1", "cars_done": 0, "cars_total": 1, "errors": [], "by": "alice",
-                "version": {"stale_cars": []}, "logs": {"done": 1, "total": 2, "failed": 0},
-                "days": {"done": 0, "total": 0}, "bytes": {"done": 0, "total": 0, "copied": 0}, "car_progress": None,
-                "causes": [owner("alice"), owner("bob"), gps],
-                "history": [{"cars": ["c1"], "causes": [owner("alice"), gps], "started_ms": 1, "finished_ms": 2},
-                            {"cars": ["c1", "c2"], "causes": [update, gps, owner("bob")], "started_ms": 1,
-                             "finished_ms": 2}]}
-        sees = lambda c: c == "c1"  # noqa: E731
-        v = shown_for(sees, base)
-        self.assertEqual(v["causes"], [neutral, gps])
-        self.assertEqual(v["history"][0]["causes"], [neutral, gps])
-        self.assertEqual(v["history"][1]["causes"], [])
-        for name in ("alice", "bob", "Server updated"):
-            self.assertNotIn(name, repr(v), name)
-        mixed = shown_for(sees, dict(base, cars=["c1", "c2"]))
-        self.assertEqual(mixed["causes"], [])
-        self.assertNotIn("alice", repr(mixed))
+        # theirs between two others, all taken in at the start
+        mixed = fr._job(["c2", "c1", "c3"], "all", "owner", "dev", t0)
+        solo = dict(fr._job(["c1"], "car", "owner", "dev", t0), slots=[t0 + per])
+        # theirs joining a run of another car a while after it began
+        late = t0 + per // 3
+        joined = fr._job(["c2"], "car", "owner", "dev", t0)
+        fr._parts(joined).append({"car": "c1", "taken_ms": late, "reason": "owner", "causes": [fr._owner("fleet")],
+                                  "audited": False})
+        joined["cars"].append("c1")
+        alone = dict(fr._job(["c1"], "car", "owner", "fleet", late), slots=[t0 + per])
+        ran = set()
+        for at in range(late, t0 + 4 * per, per // 9):
+            for (a, x), (b, y) in ((("mixed", mixed), ("solo", solo)), (("joined", joined), ("alone", alone))):
+                v, w = seen(a, x, at), seen(b, y, at)
+                self.assertEqual(v, w, f"{a} at {at - t0} ms")
+                self.assertNotIn("c2", repr(v["cars"]) + repr(v["history"]) + repr(v["errors"]))
+                ran.add(v["phase"])
+        self.assertTrue({"queued", "decoding", None} <= ran, ran)
 
-    def test_8e_joining_a_run_of_another_car_says_nothing_of_it(self):
-        """Their car's ask while a run of a car they do not see is under way joins it, but tells them nothing of that
-        run: not that it joined one, nor when it began, why, or who asked."""
+    def test_8c_a_run_with_another_car_names_no_one_and_says_nothing_of_it(self):
+        """Their car's ask joining a run of a car they do not see reads as their own run, begun by their ask: who
+        started the other run, its causes and its start are nowhere; an admin's ask reads "Asked for by an admin"."""
+        sys = "/api/v1/system/full-rebuild"
+        self.c.json("POST", "/api/v1/cars/c2/full-rebuild", {"confirm_password": "sentry-mate-dev"}, expect=202)
+        try:
+            self.server.app.clock.advance(20_000)
+            mine = self.a.json("POST", "/api/v1/cars/c1/full-rebuild", {"confirm_password": "made-up-pass-9"},
+                               expect=202)
+            every = self.c.get(sys)
+            self.assertEqual(every["cars"], ["c2", "c1"])
+            self.assertEqual(mine["causes"], [{"code": "owner", "text": "Asked for by an admin", "link": None}])
+            self.assertEqual((mine["by"], mine["reason"], mine["phase"], mine["car"]), (None, "owner", "queued", "c1"))
+            self.assertGreaterEqual(mine["started_ms"], every["started_ms"] + 20_000)
+        finally:
+            self.c.json("DELETE", sys, {})
+
+    def test_8e_joining_a_run_of_another_car_reads_as_their_run_started_then(self):
+        """Their car's ask while a run of a car they do not see is under way joins it, which reads as a run of their car
+        alone started by their ask (`joined` false: no run of theirs was under way), its audit entry on their car."""
         sys = "/api/v1/system/full-rebuild"
         self.c.json("POST", "/api/v1/cars/c2/full-rebuild", {"confirm_password": "sentry-mate-dev"}, expect=202)
         try:
@@ -346,10 +308,13 @@ class SomeCars(ServerCase):
                                expect=202)
             self.assertEqual(self.c.get(sys)["cars"], ["c2", "c1"])
             self.assertFalse(mine["joined"])
-            self.assertEqual((mine["cars"], mine["started_ms"], mine["reason"], mine["causes"], mine["by"]),
-                             (["c1"], None, None, [], None))
+            self.assertEqual((mine["cars"], mine["cars_total"], mine["state"]), (["c1"], 1, "running"))
             again = self.a.get(sys)
-            self.assertEqual((again["started_ms"], again["reason"], again["causes"]), (None, None, []))
+            self.assertEqual({k: v for k, v in mine.items() if k not in ("joined", "this_car", "car_stale")}, again)
+            mine_entries = [e for e in self.a.get("/api/v1/audit?limit=100")["items"] if e["action"] == "car-full-rebuild"]
+            self.assertTrue(any(e["summary"].startswith("Asked for a full rebuild of ") for e in mine_entries),
+                            mine_entries)
+            self.assertNotIn("c2", repr(mine_entries))
         finally:
             self.c.json("DELETE", sys, {})
 
@@ -377,8 +342,8 @@ class SomeCars(ServerCase):
             if every["car"] == "c1":
                 self.assertEqual(mine["car_progress"], cp)
             else:
-                self.assertIsNone(mine["car_progress"])
-                self.assertIsNone(mine["percent"])
+                # (their car waits for its turn: queued, as a run of theirs waits for the server's one worker)
+                self.assertEqual((mine["phase"], mine["percent"], mine["car_progress"]["percent"]), ("queued", 0, 0))
         finally:
             self.c.json("DELETE", sys, {})
 
@@ -401,8 +366,7 @@ class SomeCars(ServerCase):
         self.assertIn("full_rebuild", kinds(theirs))
         self.assertEqual(kinds(theirs), {"full_rebuild"})
         st = next(e for e in theirs if e["event"] == "job")["data"]["status"]
-        self.assertEqual(st["cars"], ["c1"])
-        self.assertIsNone(st["cars_total"])
+        self.assertEqual((st["cars"], st["cars_total"]), (["c1"], 1))
         full = next(e for e in every if e["event"] == "job" and e["data"]["kind"] == "full_rebuild")["data"]["status"]
         self.assertGreater(len(full["cars"]), 1)
 

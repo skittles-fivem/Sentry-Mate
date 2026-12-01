@@ -628,6 +628,14 @@ def log_checks(req, h, waiting):
 
 
 def car_health(req):
+    v = _car_health(req)
+    # (the rebuild speed is the server's whole decoding, any car's: for an account that sees every car alone)
+    if req.account is None or req.account["cars"] != "all":
+        v["rebuild_speed"] = None
+    return v
+
+
+def _car_health(req):
     st = req.store
     cid = req.car
     h = req.history()

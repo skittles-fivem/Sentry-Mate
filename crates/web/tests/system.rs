@@ -811,9 +811,13 @@ async fn a_full_rebuild_asks_the_password_again_runs_one_at_a_time_and_is_audite
     web::resources::full_rebuild::watch_once(&k.s.app);
     web::resources::full_rebuild::watch_once(&k.s.app);
     let entries = full_entries(&k.s.app);
-    assert_eq!(entries.len(), 7, "{entries:#?}");
-    assert!(entries.iter().any(|e| e.contains("Asked for a full rebuild while one ran")), "{entries:#?}");
-    assert!(entries.iter().any(|e| e.contains("Paused the full rebuild")), "{entries:#?}");
+    // the car's ask, pause, put off, cancelled; every car's start; the car's ask that joined it; the car's end and
+    // the run's (of every car, on no car)
+    assert_eq!(entries.len(), 8, "{entries:#?}");
+    let asked = format!("[car:{car}] Asked for a full rebuild of ");
+    assert_eq!(entries.iter().filter(|e| e.starts_with(&asked)).count(), 2, "{entries:#?}");
+    assert!(entries.iter().any(|e| e.starts_with(&format!("[car:{car}] Paused the full rebuild"))), "{entries:#?}");
+    assert!(entries.iter().any(|e| e.starts_with(&format!("[car:{car}] Full rebuild of "))), "{entries:#?}");
     assert!(entries.iter().any(|e| e.contains("off until tonight")), "{entries:#?}");
     // the rebuilds' history: the cancelled one and the one done, newest first, with why
     let h = done["history"].as_array().unwrap();
@@ -823,7 +827,6 @@ async fn a_full_rebuild_asks_the_password_again_runs_one_at_a_time_and_is_audite
     assert!(entries.iter().any(|e| e.contains("Started a full rebuild of every car")), "{entries:#?}");
     assert!(entries.iter().any(|e| e.contains("cancelled")), "{entries:#?}");
     assert!(entries.iter().any(|e| e.contains("Full rebuild of every car done")), "{entries:#?}");
-    assert!(entries.iter().any(|e| e.starts_with(&format!("[car:{car}] Started a full rebuild"))), "{entries:#?}");
     // the setting
     let s = ok(&mut admin, "/api/v1/settings").await;
     assert_eq!(s["full_rebuild"]["auto"], true);
@@ -876,7 +879,9 @@ async fn a_new_decoding_rebuilds_the_cars_made_with_the_old_one_by_itself_or_off
     k.engine.idle().await;
     web::resources::full_rebuild::watch_once(&k.s.app);
     let entries = full_entries(&k.s.app);
-    assert_eq!(entries.len(), 3, "planned, started now, done: {entries:#?}");
+    // planned, started now, done: each on the car, and the run's of every car on no car
+    assert_eq!(entries.len(), 6, "{entries:#?}");
+    assert_eq!(entries.iter().filter(|e| e.starts_with(&format!("[car:{}] ", k.car))).count(), 3, "{entries:#?}");
     assert!(
         entries.iter().any(|e| e.contains("Planned a full rebuild of every car (Server updated: ")),
         "{entries:#?}"
@@ -887,7 +892,7 @@ async fn a_new_decoding_rebuilds_the_cars_made_with_the_old_one_by_itself_or_off
     );
     // a plain restart's look plans nothing more
     web::resources::full_rebuild::watch_once(&k.s.app);
-    assert_eq!(full_entries(&k.s.app).len(), 3);
+    assert_eq!(full_entries(&k.s.app).len(), 6);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1195,7 +1200,8 @@ async fn an_admin_of_some_cars_is_told_only_of_their_damaged_files() {
 }
 
 /// A full rebuild of a car an admin of another car does not see, held at its switch: it reads as none to them, and
-/// their own car's ask joins it without saying so (`joined` false), nor when the run began, why or who asked.
+/// their own car's ask joins it, which reads as a run of their car alone started by their ask (`joined` false, begun
+/// then, theirs the reason and cause, queued for its turn), with its audit entry on their car.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn joining_a_full_rebuild_of_another_car_tells_an_admin_of_some_cars_nothing_of_it() {
     let k = seeded_fleet(&[0, 2], None::<fn(&std::path::Path, &[CarId])>).await;
@@ -1219,15 +1225,35 @@ async fn joining_a_full_rebuild_of_another_car_tells_an_admin_of_some_cars_nothi
     assert_eq!(every["cars"], json!([format!("c{other}"), format!("c{mine}")]), "{every}");
     let v = r.json();
     assert_eq!(v["joined"], false, "{v}");
+    let mine_id = format!("c{mine}");
     assert_eq!(
-        (&v["started_ms"], &v["reason"], &v["causes"], &v["by"]),
-        (&Value::Null, &Value::Null, &json!([]), &Value::Null),
+        (v["state"].as_str(), v["phase"].as_str(), v["car"].as_str(), v["reason"].as_str()),
+        (Some("running"), Some("queued"), Some(mine_id.as_str()), Some("owner")),
         "{v}"
     );
-    assert_eq!(v["cars"], json!([format!("c{mine}")]), "{v}");
-    assert!(!r.text().contains("Asked for by"), "{}", r.text());
-    let again = ok(&mut some, &path).await;
-    assert_eq!((&again["started_ms"], &again["reason"], &again["causes"]), (&Value::Null, &Value::Null, &json!([])));
+    assert!(v["started_ms"].as_u64().is_some_and(|t| t >= every["started_ms"].as_u64().unwrap()), "{v}");
+    assert_eq!(v["causes"], json!([{ "code": "owner", "text": "Asked for by an admin", "link": null }]), "{v}");
+    assert_eq!((&v["by"], &v["cars"], &v["cars_total"]), (&Value::Null, &json!([mine_id]), &json!(1)), "{v}");
+    assert!(v["id"].as_str().is_some_and(|id| id.starts_with(&format!("{mine_id}-"))), "{v}");
+    assert_eq!(v["logs"], json!({ "done": 0, "total": 0, "failed": 0 }), "{v}");
+    assert!(!r.text().contains(&format!("\"c{other}\"")), "{}", r.text());
+    // the same read again (nothing of theirs moved)
+    let mut again = ok(&mut some, &path).await;
+    let mut first = v.clone();
+    for k in ["accepted", "joined"] {
+        first.as_object_mut().unwrap().remove(k);
+    }
+    again["worker_alive"] = first["worker_alive"].clone();
+    assert_eq!(again, first);
+    // their ask is on their car in the audit log, in words that say nothing of the run it joined
+    let entries = full_entries(&k.s.app);
+    assert!(
+        entries.iter().any(|e| e.starts_with(&format!("[car:{mine_id}] Asked for a full rebuild of "))),
+        "{entries:#?}"
+    );
+    // and a rebuild of their car waits for their run, as it would for a run of their car alone
+    let r = some.post(&format!("/api/v1/cars/{mine_id}/rebuild"), json!({})).await;
+    assert_eq!((r.status, r.code().as_deref()), (409, Some("full_rebuild_running")), "{}", r.text());
     k.engine.full_rebuild_crash_at(None);
     let _ = admin.delete("/api/v1/system/full-rebuild", json!({})).await;
 }
