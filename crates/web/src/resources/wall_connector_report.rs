@@ -244,7 +244,14 @@ fn cases(s: &Session, all: &[Session], chs: &[(Charge, At)], cars: &[CarId]) -> 
         let cover = (mine.iter().map(|x| x.2).sum::<u64>() as f64 / len.min(charged) as f64).min(1.0);
         let power = alike(s.power_peak_kw, mine.iter().filter_map(|x| x.0.power_max_kw).reduce(f64::max));
         let wall = s.energy_kwh();
-        let pack: f64 = mine.iter().filter_map(|x| x.0.energy_used_kwh.or(x.0.energy_added_kwh)).sum();
+        // (a charge that belongs to several sessions, the car unplugged and plugged in again while it charged, gives
+        // each its share of its energy, by the time it shares with each: the whole of it is no session's)
+        let share = |ch: &Charge, o: u64| {
+            let others: u64 = all.iter().filter(|x| x.id != s.id).filter_map(|x| belongs(x, ch, all)).sum();
+            o as f64 / (o + others).max(1) as f64
+        };
+        let pack: f64 =
+            mine.iter().filter_map(|x| x.0.energy_used_kwh.or(x.0.energy_added_kwh).map(|k| k * share(x.0, x.2))).sum();
         // (the pack takes less than the wall gives: up to a fifth goes in losses)
         let energy = alike(wall.map(|w| w * 0.9), (pack > 0.0).then_some(pack));
         let at = mine.iter().map(|x| x.1).max().unwrap_or(At::Unknown);

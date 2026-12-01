@@ -1232,6 +1232,70 @@ async fn a_shared_charge_is_split_and_a_guests_session_stays_a_guests() {
     w.svc.stop();
 }
 
+/// A made-up session of `connector` from `start` for `minutes`, `kwh` from the wall at 32 A.
+fn wall_session_min(connector: &str, start: u64, minutes: u64, kwh: f64) -> wallconnector::Session {
+    let mut s = wallconnector::Session::start(connector, start);
+    let v = wallconnector::Vitals {
+        contactor_closed: Some(true),
+        vehicle_connected: Some(true),
+        vehicle_current_a: Some(32.0),
+        grid_v: Some(240.0),
+        session_energy_wh: Some(kwh * 1000.0),
+        ..Default::default()
+    };
+    s.add(start, &wallconnector::Vitals { session_energy_wh: Some(0.0), session_s: Some(0), ..v.clone() });
+    s.add(start + minutes * 60_000 - 60_000, &wallconnector::Vitals { session_s: Some(minutes * 60 - 60), ..v });
+    s.end(start + minutes * 60_000);
+    s
+}
+
+/// A charge split unevenly across two sessions (the car unplugged and plugged in again after half an hour of two
+/// hours): each session is weighed against its own share of the charge's energy, not the whole, so the short one
+/// is the car's too; at the connector's place, and on a connector whose place is not known (which asks more alike
+/// figures).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_uneven_split_of_a_charge_gives_both_sessions_the_car() {
+    let w = world().await;
+    let home = add_home(&w);
+    let a = format!("c{}", w.car);
+    let day = 1_780_000_000_000u64;
+    const H: u64 = 3_600_000;
+    const M: u64 = 60_000;
+    let garage = w
+        .svc
+        .add(wallconnector::Draft {
+            name: "Garage".into(),
+            host: "127.0.0.1".into(),
+            cars: vec![],
+            place: Some(home.id),
+        })
+        .unwrap();
+    let carport = w
+        .svc
+        .add(wallconnector::Draft { name: "Carport".into(), host: "127.0.0.2".into(), cars: vec![], place: None })
+        .unwrap();
+    // 2 h into the pack (13 kWh added, 15 kWh used); the wall's sessions of 30 and 90 minutes, 3.5 and 10.5 kWh
+    let later = day + 3 * 24 * H;
+    for (c, start) in [(&garage.id, day), (&carport.id, later)] {
+        let mut ch = home_charge(w.car, home.id, start, 2, 13.0);
+        ch.energy_used_kwh = Some(15.0);
+        w.db.upsert(w.car, &[ch]).unwrap();
+        w.svc.store().put_session(&wall_session_min(c, start, 30, 3.5)).unwrap();
+        w.svc.store().put_session(&wall_session_min(c, start + 30 * M, 90, 10.5)).unwrap();
+    }
+    let mut admin = w.s.admin().await;
+    for (c, start) in [(&garage.id, day), (&carport.id, later)] {
+        let q = format!("/api/v1/wall-connector-report?connector={c}&from_ms={}&to_ms={}", start - H, start + 4 * H);
+        let auto = (json!(a), json!("auto"), Value::Null);
+        assert_eq!(
+            picks(&mut admin, &q).await,
+            vec![(start, auto.0.clone(), auto.1.clone(), auto.2.clone()), (start + 30 * M, auto.0, auto.1, auto.2)],
+            "{c}"
+        );
+    }
+    w.svc.stop();
+}
+
 /// A car at the connector's place is not picked on its times alone: its charge's energy must be not unlike the
 /// session's. A charge that ends a little into the next session is the first one's alone: how much they share is
 /// told on their own times (the clocks' skew lets a charge be found, it adds no time shared), and one charge is
