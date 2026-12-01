@@ -1194,6 +1194,44 @@ async fn an_admin_of_some_cars_is_told_only_of_their_damaged_files() {
     }
 }
 
+/// A full rebuild of a car an admin of another car does not see, held at its switch: it reads as none to them, and
+/// their own car's ask joins it without saying so (`joined` false), nor when the run began, why or who asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joining_a_full_rebuild_of_another_car_tells_an_admin_of_some_cars_nothing_of_it() {
+    let k = seeded_fleet(&[0, 2], None::<fn(&std::path::Path, &[CarId])>).await;
+    let (mine, other) = (k.ids[0], k.ids[1]);
+    let mut admin = k.s.admin().await;
+    k.engine.full_rebuild_crash_at(Some(engine::full::Phase::Switching));
+    let r = admin
+        .post(
+            &format!("/api/v1/cars/c{other}/full-rebuild"),
+            json!({ "confirm_password": web::testkit::ADMIN_PASSWORD }),
+        )
+        .await;
+    assert_eq!(r.status, 202, "{}", r.text());
+    k.engine.idle().await;
+    let mut some = k.s.admin_of(&mut admin, &[mine]).await;
+    let path = format!("/api/v1/cars/c{mine}/full-rebuild");
+    assert_eq!(ok(&mut some, &path).await["state"], "idle");
+    let r = some.post(&path, json!({ "confirm_password": "a long enough password here" })).await;
+    assert_eq!(r.status, 202, "{}", r.text());
+    let every = ok(&mut admin, "/api/v1/system/full-rebuild").await;
+    assert_eq!(every["cars"], json!([format!("c{other}"), format!("c{mine}")]), "{every}");
+    let v = r.json();
+    assert_eq!(v["joined"], false, "{v}");
+    assert_eq!(
+        (&v["started_ms"], &v["reason"], &v["causes"], &v["by"]),
+        (&Value::Null, &Value::Null, &json!([]), &Value::Null),
+        "{v}"
+    );
+    assert_eq!(v["cars"], json!([format!("c{mine}")]), "{v}");
+    assert!(!r.text().contains("Asked for by"), "{}", r.text());
+    let again = ok(&mut some, &path).await;
+    assert_eq!((&again["started_ms"], &again["reason"], &again["causes"]), (&Value::Null, &Value::Null, &json!([])));
+    k.engine.full_rebuild_crash_at(None);
+    let _ = admin.delete("/api/v1/system/full-rebuild", json!({})).await;
+}
+
 /// An admin's repair (`POST /cars/{car}/repair`): the table is mended in the background and the rebuild that makes
 /// the rest again follows; a second ask while one runs is refused, and only the drives table is repaired.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

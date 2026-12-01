@@ -147,7 +147,7 @@ fn causes_shown(causes: &mut Value, all_seen: bool) {
 /// `version.stale_cars`, the history's `cars`), `car` only when it is theirs, only their cars' `errors`, and no
 /// count of the cars (`cars_done`, `cars_total`: they would count cars they do not see). A run with a car they do
 /// not see shows only their own car's progress while it is under way (`car_progress`), none while another is: the
-/// run's counts, speeds and time left add up the other cars'. What the car under way waits for, its switch and the
+/// run's counts, speeds and time left add up the other cars'; nor when it began or why (`started_ms`, `reason`). What the car under way waits for, its switch and the
 /// worker are told only of their own car. Who started it (`by`) is not said: an account they may not be told of; nor
 /// in `causes` (an admin's ask reads "Asked for by an admin"), which of a run, or a past one, with a car they do not
 /// see are none ([`causes_shown`]). The live `job` event of the full rebuild reaches them the same way.
@@ -170,6 +170,9 @@ pub fn shown_for(sees: impl Fn(CarId) -> bool, mut v: Value) -> Value {
         v["stalled"] = json!(false);
     }
     if any_hidden {
+        // (when the run began and why are another car's: it may have run before their car was taken in)
+        v["started_ms"] = Value::Null;
+        v["reason"] = Value::Null;
         let own = if hidden_now { Value::Null } else { v["car_progress"].take() };
         if own.is_null() {
             v["logs"] = json!({ "done": 0, "total": 0, "failed": 0 });
@@ -474,7 +477,8 @@ async fn start(
     // (one under way takes the ask in: its cars added, one run)
     let e2 = e.clone();
     let was = app.blocking(move |_| e2.full_rebuild_status().map_err(|x| ApiError::server(x.to_string()))).await?;
-    let joined = was.as_ref().is_some_and(FullRecord::running);
+    // (joining a run with a car `v` does not see is not said: that it ran is that car's)
+    let joined = was.as_ref().is_some_and(|r| r.running() && r.cars.iter().all(|c| v.sees(*c)));
     let password = confirm_password(Some(body), headers)?;
     let code = confirm_code(Some(body), headers)?;
     let v2 = v.clone();

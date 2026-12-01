@@ -335,6 +335,24 @@ class SomeCars(ServerCase):
         self.assertEqual(mixed["causes"], [])
         self.assertNotIn("alice", repr(mixed))
 
+    def test_8e_joining_a_run_of_another_car_says_nothing_of_it(self):
+        """Their car's ask while a run of a car they do not see is under way joins it, but tells them nothing of that
+        run: not that it joined one, nor when it began, why, or who asked."""
+        sys = "/api/v1/system/full-rebuild"
+        self.c.json("POST", "/api/v1/cars/c2/full-rebuild", {"confirm_password": "sentry-mate-dev"}, expect=202)
+        try:
+            self.assertEqual(self.a.get(sys)["state"], "idle")
+            mine = self.a.json("POST", "/api/v1/cars/c1/full-rebuild", {"confirm_password": "made-up-pass-9"},
+                               expect=202)
+            self.assertEqual(self.c.get(sys)["cars"], ["c2", "c1"])
+            self.assertFalse(mine["joined"])
+            self.assertEqual((mine["cars"], mine["started_ms"], mine["reason"], mine["causes"], mine["by"]),
+                             (["c1"], None, None, [], None))
+            again = self.a.get(sys)
+            self.assertEqual((again["started_ms"], again["reason"], again["causes"]), (None, None, []))
+        finally:
+            self.c.json("DELETE", sys, {})
+
     def test_8b_car_progress_of_a_running_run(self):
         sys = "/api/v1/system/full-rebuild"
         self.assertIsNone(self.c.get(sys)["car_progress"])

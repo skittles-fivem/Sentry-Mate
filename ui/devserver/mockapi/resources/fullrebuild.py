@@ -330,6 +330,8 @@ def shown_for(sees, v):
         # (its step, when it last moved on and whether it stalls are that car's work)
         v.update(phase=None, last_progress_ms=None, stalled=False)
     if any_hidden:
+        # (when the run began and why are another car's: it may have run before their car was taken in)
+        v.update(started_ms=None, reason=None)
         own = None if hidden_now else v.get("car_progress")
         if own is None:
             v.update(logs={"done": 0, "total": 0, "failed": 0}, days={"done": 0, "total": 0},
@@ -444,7 +446,9 @@ def _start(req, cars, scope):
     who = "every car" if scope == "all" else _name(req, cars[0])
     target = f"car:{cars[0]}" if scope == "car" else None
     if j and _view(req, j)["state"] == "running":
-        # one under way takes the ask in: its cars added, the admin's cause noted, started now if it waited
+        # one under way takes the ask in: its cars added, the admin's cause noted, started now if it waited (joining
+        # a run with a car the admin does not see is not said: that it ran is that car's)
+        joined = every_car(req) or all(st.sees(req.account, c) for c in j["cars"])
         for c in cars:
             if c not in j["cars"]:
                 j["cars"].append(c)
@@ -457,7 +461,7 @@ def _start(req, cars, scope):
         st.record(req.account, "car-full-rebuild", target,
                   f"Asked for a full rebuild while one ran: it does {who} in the same run.")
         out = status(req, cars[0] if scope == "car" else None)
-        out["joined"] = True
+        out["joined"] = joined
         return Response(202, json_bytes(out))
     st.full_rebuild = _job(cars, scope, "owner", req.account["name"], req.now)
     st.full_rebuild["id"] = (j["id"] + 1) if j else 1
