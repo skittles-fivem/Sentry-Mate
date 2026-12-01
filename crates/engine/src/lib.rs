@@ -56,6 +56,7 @@ pub mod invoice_prices;
 pub mod invoices;
 pub mod jobs;
 pub mod live;
+pub mod live_can;
 mod live_gps;
 mod pipeline;
 pub use pipeline::NEW_CAR_NAME;
@@ -360,6 +361,8 @@ pub(crate) struct Inner {
     now_locks: Mutex<HashMap<CarId, Arc<Mutex<()>>>>,
     /// The live fast path ([`live`]).
     pub(crate) live: live::Live,
+    /// The live CAN view, memory only ([`live_can`]).
+    pub(crate) live_can: live_can::LiveCan,
     /// The logs told of and not yet taken, per CAN key, in the order the judge told them: each [`Work::Log`] works
     /// on the first of its key's once it holds the car's lock, so a logger's logs are worked on in the order they
     /// came whichever worker gets the lock first ([`Engine::work_log`]).
@@ -685,6 +688,7 @@ impl Engine {
                 car_waiting: Mutex::new(HashMap::new()),
                 now_locks: Mutex::new(HashMap::new()),
                 live: live::Live::default(),
+                live_can: live_can::LiveCan::default(),
                 told: Arc::default(),
                 claim: Mutex::new(()),
                 car_record: Mutex::new(()),

@@ -206,6 +206,83 @@ fn tyre(mapped: bool, kpa: Option<f64>) -> Option<f64> {
     kpa.filter(|_| mapped)
 }
 
+/// How long after its newest frame arrived the live stream's values stand in for the Now's (ms): past it the car's
+/// stream stopped (out of reach, asleep), and the Now's values, from the logs, are shown again.
+pub const LIVE_FRESH_MS: u64 = 5_000;
+
+/// `slot` takes `x` from the live stream, timed `t_ms`, unless what it holds is newer.
+fn put(slot: &mut Option<engine::query::now::V<f64>>, x: Option<f64>, t_ms: u64) {
+    if let Some(v) = x.filter(|v| v.is_finite())
+        && slot.as_ref().is_none_or(|o| o.at_ms <= t_ms)
+    {
+        *slot = Some(engine::query::now::V { value: v, at_ms: t_ms, origin: model::Origin::Smo });
+    }
+}
+
+/// The car's live values (its live link's stream, memory only: [`engine::Engine::live_can_now`]) over its Now: each
+/// value the stream has, as of its newest frame, and what the car is doing by them (driving in D, R or N or moving;
+/// charging; parked again in P). Values the stream does not carry stay the Now's.
+pub fn with_live(n: &mut NowView, live: &model::Sample) {
+    let t = live.t_ms;
+    let x = &live.extra;
+    put(&mut n.speed_kph, live.speed_kmh, t);
+    put(&mut n.power_kw, live.battery_power_kw, t);
+    put(&mut n.soc_pct, live.car_soc(), t);
+    put(&mut n.range_km, live.range_km, t);
+    put(&mut n.ideal_range_km, live.ideal_range_km, t);
+    put(&mut n.energy_remaining_kwh, live.energy_remaining_kwh, t);
+    put(&mut n.battery_c, live.battery_temp_c, t);
+    put(&mut n.outside_c, live.outside_temp_c, t);
+    put(&mut n.cabin_c, live.inside_temp_c, t);
+    put(&mut n.battery_inlet_c, x.battery_inlet_c, t);
+    put(&mut n.powertrain_inlet_c, x.powertrain_inlet_c, t);
+    put(&mut n.rear_motor_kw, x.rear_motor_kw, t);
+    put(&mut n.front_motor_kw, x.front_motor_kw, t);
+    put(&mut n.rear_motor_c, x.rear_motor_c, t);
+    put(&mut n.front_motor_c, x.front_motor_c, t);
+    put(&mut n.lv_dcdc_a, x.lv_dcdc_a, t);
+    put(&mut n.lv_dcdc_v, x.lv_dcdc_v, t);
+    put(&mut n.lv_battery_a, x.lv_battery_a, t);
+    put(&mut n.set_speed_kph, x.set_speed_kph, t);
+    put(&mut n.speed_limit_kph, x.speed_limit_kph, t);
+    put(&mut n.lv_v, live.lv_voltage_v, t);
+    put(&mut n.pack_v, live.battery_voltage_v, t);
+    // (the Now's pack current is positive into the pack, the samples' out of it)
+    put(&mut n.pack_a, live.battery_current_a.map(|a| -a + 0.0), t);
+    put(&mut n.charge.power_kw, live.charge_power_kw, t);
+    if let Some(g) = live.gear
+        && n.gear.as_ref().is_none_or(|o| o.at_ms <= t)
+    {
+        n.gear = Some(engine::query::now::V {
+            value: engine::query::now::gear_word(g),
+            at_ms: t,
+            origin: model::Origin::Smo,
+        });
+    }
+    let moving = live.speed_kmh.is_some_and(|v| v.abs() > 1.0);
+    let geared = live.gear.is_some_and(|g| matches!(g, model::Gear::D | model::Gear::R | model::Gear::N));
+    if geared || moving {
+        n.driving = true;
+        n.state = "driving";
+    } else if live.charging == Some(true) {
+        n.driving = false;
+        n.state = "charging";
+    } else if live.gear == Some(model::Gear::P) && (n.driving || n.state == "driving") {
+        n.driving = false;
+        n.state = "parked";
+    }
+    let smo = model::Origin::Smo.kind();
+    match n.inputs.iter_mut().find(|i| i.input.kind == smo) {
+        Some(i) => i.last_ms = Some(i.last_ms.unwrap_or(0).max(t)),
+        None => n.inputs.push(engine::query::now::InputNow {
+            input: model::Origin::Smo.into(),
+            last_ms: Some(t),
+            received_ms: None,
+        }),
+    }
+    n.at_ms = Some(n.at_ms.unwrap_or(0).max(t));
+}
+
 /// Every stat of a car's Now, in `c`'s units: `{ <id>: { label, value, unit, text } }`, each id of [`STATS`].
 pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {
     let u = c.units;

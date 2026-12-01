@@ -38,6 +38,8 @@
   {"code":"key-assigned","group":"cars","item":"key"},
   {"code":"key-preferred","group":"cars","item":"key"},
   {"code":"key-unassigned","group":"cars","item":"key"},
+  {"code":"live-link-made","group":"integrations","item":"live-link"},
+  {"code":"live-link-off","group":"integrations","item":"live-link"},
   {"code":"move-cancelled","group":"imports","item":"move"},
   {"code":"move-code-made","group":"imports","item":"move"},
   {"code":"move-undone","group":"imports","item":"move"},

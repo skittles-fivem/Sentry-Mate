@@ -174,6 +174,10 @@ pub struct Uploads {
     bad_tokens: Mutex<Window>,
     per_token: Mutex<Window>,
     refused: Mutex<Option<RefusedCall>>,
+    /// Where the live streams' frames go ([`crate::live`]); none: no live stream.
+    live: Mutex<Option<Arc<dyn crate::live::LiveSink>>>,
+    /// Per live link, the live stream that is current (a newer one ends the older), and the next number.
+    live_streams: Mutex<(HashMap<String, u64>, u64)>,
 }
 
 /// The last call a closed gate refused (a bridge still sending to a server whose data moved away).
@@ -255,12 +259,70 @@ impl Uploads {
             bad_tokens: Mutex::new(Window::new(MAX_BAD_TOKENS, MAX_TRACKED)),
             per_token: Mutex::new(Window::new(MAX_REQUESTS_PER_TOKEN, MAX_TRACKED)),
             refused: Mutex::new(None),
+            live: Mutex::new(None),
+            live_streams: Mutex::new((HashMap::new(), 0)),
         })
     }
 
     /// The last call the closed gate refused, if any.
     pub fn last_refused(&self) -> Option<RefusedCall> {
         self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Live streams go to `sink` from now on ([`crate::live`]).
+    pub fn set_live_sink(&self, sink: Arc<dyn crate::live::LiveSink>) {
+        *self.live.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
+    }
+
+    pub(crate) fn live_sink(&self) -> Option<Arc<dyn crate::live::LiveSink>> {
+        self.live.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// A live stream of `key` begins: its number (the older one of the key is no longer current).
+    /// A wrong live-link token from `ip`: `Err` once the address sent too many (with the upload tokens' count).
+    pub(crate) fn live_bad_token(&self, ip: IpAddr) -> Result<(), ApiError> {
+        let n = lock_window(&self.bad_tokens).hit(&who(ip), Instant::now());
+        if n > MAX_BAD_TOKENS {
+            return Err(ApiError::new(
+                429,
+                "slow_down",
+                "Too many wrong tokens from this address; wait a few minutes.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// A request with a live link's token: `Err` past the token's requests in the window.
+    pub(crate) fn live_request(&self, id: &str) -> Result<(), ApiError> {
+        let n = lock_window(&self.per_token).hit(&format!("live:{id}"), Instant::now());
+        if n > MAX_REQUESTS_PER_TOKEN {
+            return Err(ApiError::new(429, "slow_down", "Too many requests with this token; wait a few minutes."));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn live_begin(&self, key: &str) -> u64 {
+        let mut s = self.live_streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.1 += 1;
+        let n = s.1;
+        s.0.insert(key.to_string(), n);
+        n
+    }
+
+    pub(crate) fn live_current(&self, key: &str, n: u64) -> bool {
+        self.live_streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.get(key) == Some(&n)
+    }
+
+    pub(crate) fn live_end(&self, key: &str, n: u64) {
+        let mut s = self.live_streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.0.get(key) == Some(&n) {
+            s.0.remove(key);
+        }
+    }
+
+    /// Live streams open now.
+    pub fn live_streams(&self) -> usize {
+        self.live_streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.len()
     }
 
     pub fn memory(&self) -> Memory {
@@ -278,7 +340,7 @@ impl Uploads {
 
 type St = AxState<Arc<Uploads>>;
 
-fn conn_of(req_conn: Option<&Conn>) -> Result<Conn, ApiError> {
+pub(crate) fn conn_of(req_conn: Option<&Conn>) -> Result<Conn, ApiError> {
     match req_conn {
         Some(c) if c.tls => Ok(*c),
         _ => Err(ApiError::new(403, "https_only", "Use HTTPS: this address only answers over TLS.")),
@@ -286,7 +348,7 @@ fn conn_of(req_conn: Option<&Conn>) -> Result<Conn, ApiError> {
 }
 
 /// The token's record, or why not. An accepted token is the bridge's last contact (see [`crate::contacts`]).
-async fn authorize(
+pub(crate) async fn authorize(
     up: &Uploads,
     headers: &HeaderMap,
     shown: Option<TokenShown>,
@@ -345,7 +407,7 @@ pub fn bad_token_count(up: &Uploads, ip: IpAddr) -> usize {
 
 /// A closed gate (a server whose data moved away, or one switching to an import) answers every upload path with
 /// its reason, so the bridge keeps its logs and tries again later.
-fn open_for_uploads(up: &Uploads, token: &Token, conn: Conn) -> Result<(), ApiError> {
+pub(crate) fn open_for_uploads(up: &Uploads, token: &Token, conn: Conn) -> Result<(), ApiError> {
     match up.gate.closed() {
         Some(c) => {
             let call = RefusedCall { at_ms: crate::store::now_ms(), car_key: token.vehicle_key.clone(), from: conn.ip };
@@ -613,6 +675,7 @@ pub fn router(up: Arc<Uploads>) -> Router {
         .route("/api/can/logs/ping", get(ping))
         .route("/api/can/logs/status", post(status))
         .route("/api/can/logs/{name}", post(upload))
+        .route(crate::live::PATH, get(crate::live::what).post(crate::live::stream))
         .fallback(not_found)
         .with_state(up)
 }

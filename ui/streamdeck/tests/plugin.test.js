@@ -414,7 +414,7 @@ test('the manifest is this plugin\'s own, beside Sentry Six Manager\'s', () => {
   }
   // no packages: only node's own modules and the plugin's files
   const src = fs.readFileSync(path.join(DIR, m.CodePath), 'utf8');
-  for (const [, mod] of src.matchAll(/require\('([^']+)'\)/g)) assert.ok(['crypto', 'http', 'https', 'net', 'tls', '../stats.js', '../link.js'].includes(mod), mod);
+  for (const [, mod] of src.matchAll(/require\('([^']+)'\)/g)) assert.ok(['crypto', 'http', 'https', 'net', 'string_decoder', 'tls', '../stats.js', '../link.js'].includes(mod), mod);
 });
 
 test('the key picker lists the stats of stats.js, each once', () => {

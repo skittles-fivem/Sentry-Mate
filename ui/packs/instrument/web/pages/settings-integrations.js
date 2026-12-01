@@ -2,7 +2,7 @@
 // owner wants to. The MQTT broker (with a test and live status), the topic layout and its rules, every
 // value Sentry Mate publishes (previewed for a chosen car, each with its unit, source and status),
 // Home Assistant discovery and the entities it gets, the events automations listen to, the read API, the
-// Stream Deck link (pages/stream-deck.js),
+// Stream Deck link (pages/stream-deck.js), the cars' live links (pages/live-links.js),
 // every network connection the server makes, and notes on tools that use the published values.
 //
 // Reading the broker settings, the network list and the broker log is for admins; anyone may read the
@@ -33,6 +33,7 @@ import { teslaSection } from './tesla-account.js';
 import { teslafiSection } from './teslafi-account.js';
 import { teslamateSection } from './teslamate-local.js';
 import { streamDeckSection } from './stream-deck.js';
+import { liveLinksSection } from './live-links.js';
 import { wallConnectorSection } from './wall-connector.js';
 import { connectionsOverview } from './conn-overview.js';
 import { connectionView } from './conn-detail.js';
@@ -324,7 +325,8 @@ export async function mount(ctx) {
   const teslamate = teslamateSection(ctx, { cars: carList });
   const wallConnector = wallConnectorSection(ctx, { cars: carList });
   const deck = streamDeckSection(ctx, { cars: carList });
-  const jumps = [['tesla', 'Tesla account'], ['teslafi', 'TeslaFi'], ['teslamate', 'Local TeslaMate'], ['wall-connector', 'Wall Connector'], ['si-broker', 'Broker'], ['si-topics', 'Topics'], ['si-values', 'Values'], ['si-ha', 'Home Assistant'], ['si-events', 'Events'], ['si-api', 'API'], ['stream-deck', 'Stream Deck'], ['si-network', 'Network'], ['si-works', 'Works with']];
+  const liveLinks = liveLinksSection(ctx, { cars: carList });
+  const jumps = [['tesla', 'Tesla account'], ['teslafi', 'TeslaFi'], ['teslamate', 'Local TeslaMate'], ['wall-connector', 'Wall Connector'], ['si-broker', 'Broker'], ['si-topics', 'Topics'], ['si-values', 'Values'], ['si-ha', 'Home Assistant'], ['si-events', 'Events'], ['si-api', 'API'], ['stream-deck', 'Stream Deck'], ['live-links', 'Live links'], ['si-network', 'Network'], ['si-works', 'Works with']];
   const jumpNav = h('nav', { class: 'si-jump', 'aria-label': 'Sections of this page' },
     jumps.map(([target, label]) => h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => document.getElementById(target)?.scrollIntoView({ behavior: 'smooth', block: 'start' }) }, label)));
 
@@ -828,7 +830,7 @@ export async function mount(ctx) {
     jumpNav,
     h('div', { class: 'si-stack' },
       h('p', { class: 'note saving-note' }, icon('check', 'ico--sm'), ' Switches and single fields save at once and a short note confirms it; the broker connection saves with its button. Nothing leaves the server until publishing is on.'),
-      tesla.el, teslafi.el, teslamate.el, wallConnector.el, brokerPanel, topicsPanel, valuesPanel, haPanel, entitiesPanel, eventsPanel, apiPanel, deck.el, netPanel, worksPanel));
+      tesla.el, teslafi.el, teslamate.el, wallConnector.el, brokerPanel, topicsPanel, valuesPanel, haPanel, entitiesPanel, eventsPanel, apiPanel, deck.el, liveLinks.el, netPanel, worksPanel));
   // where a link to a section lands: its own id, or the name the API gives it (#mqtt is the broker)
   const ALIAS = { mqtt: 'si-broker', broker: 'si-broker', network: 'si-network', overview: 'si-overview' };
   const targetOf = (hash) => {
@@ -926,7 +928,7 @@ export async function mount(ctx) {
   paintHead(); paintBroker(); paintStatus(); paintTopics(); paintValues(); paintHa(); paintEntities();
   eventsPanel.append(...eventsBody());
   paintEvents(); paintNetwork();
-  await Promise.all([valuesTable?.ready, eventsTable?.ready, paintLog(), tesla.load(), teslafi.load(), teslamate.load(), deck.load(), wallConnector.load(), overview?.load(), conn?.view.load()].filter(Boolean));
+  await Promise.all([valuesTable?.ready, eventsTable?.ready, paintLog(), tesla.load(), teslafi.load(), teslamate.load(), deck.load(), liveLinks.load(), wallConnector.load(), overview?.load(), conn?.view.load()].filter(Boolean));
   if (!ctx.alive()) return;
   overview?.start();
   ctx.ready();

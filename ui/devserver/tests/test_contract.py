@@ -178,11 +178,16 @@ class Contract(ServerCase):
                         or "attachment" not in (hd.get("content-disposition") or ""):
                     problems.append(f"GET {path}: {st} {hd.get('content-type')}")
                 continue
-            if pattern.startswith(("/api/v1/deck/now", "/api/v1/deck/wall-connector")):
+            if pattern.startswith(("/api/v1/deck/now", "/api/v1/deck/live", "/api/v1/deck/wall-connector")):
                 # the Stream Deck link's own token, no session
                 anon = Client(self.server.port)
                 st, hd, raw, data = self.call("GET", path, headers={"Authorization": f"Bearer {self.deck_token}"},
                                               client=anon)
+                if pattern == "/api/v1/deck/live":
+                    if st != 200 or not (hd.get("content-type") or "").startswith("text/event-stream") \
+                            or b"event: now" not in raw:
+                        problems.append(f"GET {path}: {st} {hd.get('content-type')} {raw[:80]!r}")
+                    continue
                 if pattern.endswith("{stat}"):
                     if st != 200 or not (hd.get("content-type") or "").startswith("text/plain") or not raw:
                         problems.append(f"GET {path}: {st} {hd.get('content-type')} {raw[:80]!r}")
@@ -434,6 +439,9 @@ class Contract(ServerCase):
             ("POST", "/api/v1/integrations/stream-deck",
              lambda: (None, {"cars": ["c1", "c2"], "confirm_password": "sentry-mate-dev"}, None)),
             ("DELETE", "/api/v1/integrations/stream-deck", lambda: (None, None, None)),
+            ("POST", "/api/v1/integrations/live-links",
+             lambda: (None, {"car": "c1", "confirm_password": "sentry-mate-dev"}, None)),
+            ("DELETE", "/api/v1/integrations/live-links/{car}", lambda: (None, None, None)),
             ("DELETE", "/api/v1/integrations/teslamate",
              lambda: (None, {"confirm_password": "sentry-mate-dev"}, None)),
             ("POST", "/api/v1/system/recovery-key/new", lambda: (None, {"password": "sentry-mate-dev"}, None)),
@@ -546,7 +554,8 @@ class Contract(ServerCase):
                      "export-made", "export-removed", "move-code-made", "move-undone", "recovery-key-new",
                      "recovery-key-shown", "recovery-key-saved",
                      "tesla-poll-changed", "tesla-account-added", "tesla-account-changed", "tesla-car-matched",
-                     "tesla-account-removed", "stream-deck-link-made", "stream-deck-link-off"):
+                     "tesla-account-removed", "stream-deck-link-made", "stream-deck-link-off", "live-link-made",
+                     "live-link-off"):
             self.assertIn(want, actions)
 
     # ------------------------------------------------------------ deliberately absent

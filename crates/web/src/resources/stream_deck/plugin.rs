@@ -90,6 +90,6 @@ mod tests {
             assert_eq!(e.name, format!("{FOLDER}/{name}"));
             assert_eq!(&e.data[..], *data);
         }
-        assert_eq!(version().as_deref(), Some("1.1.0.0"));
+        assert_eq!(version().as_deref(), Some("1.2.0.0"));
     }
 }

@@ -2,8 +2,10 @@
 
 // Sentry Mate Stats, a Stream Deck plugin run by Stream Deck's own Node.js: each key shows one of a car's live values
 // from Sentry Mate (GET /api/v1/deck/now, docs/ui-api.md, "Stream Deck"). The link, the units, the car and how often
-// to ask are shared by every key (global settings); each key picks its stat. One request for all keys, every few
-// seconds while any key is on the deck; a key press asks again at once.
+// to ask are shared by every key (global settings); each key picks its stat. One live stream for all car keys
+// (GET /api/v1/deck/live): an answer each time a value changes, so while the car's live link streams, a key shows a
+// value within a tenth of a second of the car sending it. A server without it (older): one request for all keys
+// every few seconds, and a key press asks again at once. A key is redrawn only when its picture changes.
 //
 // Node, not Stream Deck's browser, so it can trust Sentry Mate's own certificate without installing it: the link
 // carries a pin (pin=cert:<SHA-256 of the server's certificate>). Every connection's certificate is checked against
@@ -19,8 +21,9 @@ const http = require('http');
 const https = require('https');
 const net = require('net');
 const tls = require('tls');
+const { StringDecoder } = require('string_decoder');
 const { DECK_STATS, DECK_WALL_CONNECTOR_STATS } = require('../stats.js');
-const { DECK_PATH, DECK_WALL_CONNECTOR_PATH, pinOf, serverAllowed } = require('../link.js');
+const { DECK_PATH, DECK_WALL_CONNECTOR_PATH, DECK_LIVE_PATH, pinOf, serverAllowed } = require('../link.js');
 
 const LABEL = Object.fromEntries(DECK_STATS);
 const WC_LABEL = Object.fromEntries(DECK_WALL_CONNECTOR_STATS);
@@ -218,6 +221,147 @@ async function fetchJson(cfg, pathOf) {
   }
 }
 
+/** The live stream's path: the car and units, never the token. */
+function livePath(u, cfg) {
+  return nowPath(u, cfg).replace(DECK_PATH, DECK_LIVE_PATH);
+}
+
+/** Reads an event stream's text as it comes: calls `on(name, data)` for each event (comment lines skipped). */
+function sseReader(on) {
+  let text = '';
+  return (chunk) => {
+    text += chunk;
+    if (text.length > 4_000_000) text = '';
+    for (;;) {
+      const end = text.indexOf('\n\n');
+      if (end < 0) return;
+      const block = text.slice(0, end);
+      text = text.slice(end + 2);
+      let name = 'message';
+      const data = [];
+      for (const line of block.split('\n')) {
+        if (line.startsWith(':')) continue;
+        if (line.startsWith('event:')) name = line.slice(6).trim();
+        else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+      }
+      if (data.length) on(name, data.join('\n'));
+    }
+  };
+}
+
+/** Undoes HTTP's chunked coding as bytes come: calls `out(bytes)` with each piece of the body. */
+function dechunker(out) {
+  let buf = Buffer.alloc(0);
+  let state = 'size'; // 'size': its line; 'data': `left` bytes of it; 'crlf': the line end after it; 'done'
+  let left = 0;
+  return (d) => {
+    buf = Buffer.concat([buf, d]);
+    for (;;) {
+      if (state === 'done') return;
+      if (state === 'size') {
+        const nl = buf.indexOf('\r\n');
+        if (nl < 0) return;
+        left = parseInt(buf.subarray(0, nl).toString('latin1'), 16);
+        buf = buf.subarray(nl + 2);
+        if (!Number.isFinite(left) || left < 0) { state = 'done'; return; }
+        state = left === 0 ? 'done' : 'data';
+      } else if (state === 'data') {
+        if (!buf.length) return;
+        const n = Math.min(left, buf.length);
+        out(Buffer.from(buf.subarray(0, n)));
+        buf = buf.subarray(n);
+        left -= n;
+        if (left === 0) state = 'crlf';
+      } else {
+        if (buf.length < 2) return;
+        buf = buf.subarray(2);
+        state = 'size';
+      }
+    }
+  };
+}
+
+/**
+ * Opens the live stream (GET deck/live, pinned as every request): calls `onNow(data)` with each answer, and once,
+ * when it ends, `onEnd({ again })` (the server ended it: open the next), `onEnd({ old: true })` (this server has no
+ * live stream: ask on the timer) or `onEnd({ error })` (a short reason for the keys). Returns { close }.
+ */
+function openLive(cfg, { onNow, onEnd }) {
+  let ended = false;
+  let failed = false; // an error answer: its body is read to its end before the stream is said to end
+  let sock = null;
+  const end = (why) => { if (ended) return; ended = true; if (sock) sock.destroy(); onEnd(why); };
+  (async () => {
+    let u;
+    try { u = new URL(String(cfg.server || '').trim()); } catch { end({ error: 'bad link' }); return; }
+    if (!serverAllowed(u.href)) { end({ error: 'https only' }); return; }
+    const pinText = String(cfg.pin || '').trim();
+    const pin = pinText ? pinOf(pinText) : null;
+    if (pinText && !pin) { end({ error: 'bad link' }); return; }
+    const path = livePath(u, cfg);
+    const auth = `Bearer ${cfg.token}`;
+    try {
+      if (u.protocol === 'https:' && pin) sock = await pinnedSocket(u, pin);
+      else {
+        const host = u.hostname.replace(/^\[|\]$/g, '');
+        const port = Number(u.port) || (u.protocol === 'http:' ? 80 : 443);
+        sock = u.protocol === 'http:' ? net.connect({ host, port }) : tls.connect({ host, port, servername: net.isIP(host) ? undefined : host });
+        await new Promise((res, rej) => { sock.once(u.protocol === 'http:' ? 'connect' : 'secureConnect', res); sock.once('error', rej); });
+      }
+    } catch (err) {
+      end({ error: err.short || (/certificate|self[- ]signed|CERT|VERIFY|SIGNATURE/i.test(String(err.code || err.message)) ? 'cert?' : 'can\'t reach') });
+      return;
+    }
+    if (ended) { sock.destroy(); return; }
+    // quiet for longer than the server's comment lines: gone
+    sock.setTimeout(45_000, () => end({ error: 'can\'t reach' }));
+    let head = Buffer.alloc(0);
+    let body = null;
+    const events = sseReader((name, data) => {
+      let v = null;
+      try { v = JSON.parse(data); } catch { return; }
+      if (name === 'now') onNow(v);
+      else if (name === 'again') end({ again: true });
+      else if (name === 'gone') end({ error: answerError(v?.code === 'no_link' || v?.code === 'no_such_car' ? 404 : 401, JSON.stringify({ error: { code: v?.code } })) });
+    });
+    sock.on('data', (d) => {
+      if (body) { body(d); return; }
+      head = Buffer.concat([head, d]);
+      const at = head.indexOf('\r\n\r\n');
+      if (at < 0) { if (head.length > 65536) end({ error: 'can\'t reach' }); return; }
+      const h = head.subarray(0, at).toString('latin1');
+      const status = Number((/^HTTP\/1\.[01] (\d{3})/.exec(h) || [])[1]);
+      const rest = head.subarray(at + 4);
+      if (status !== 200) {
+        failed = true;
+        // (the error's body, whole, to tell an old server's 404 from a link that is off)
+        const tail = [rest];
+        sock.on('data', (x) => tail.push(x));
+        const finish = () => {
+          let b = Buffer.concat(tail);
+          if (/\r\ntransfer-encoding:\s*chunked/i.test(h)) { const parts = []; dechunker((t) => parts.push(t))(b); b = Buffer.concat(parts); }
+          let code = null;
+          try { code = JSON.parse(b.toString('utf8'))?.error?.code || null; } catch { /* not JSON */ }
+          if (status === 404 && !['no_link', 'no_such_car'].includes(code)) end({ old: true });
+          else end({ error: answerError(status, b.toString('utf8')) });
+        };
+        sock.once('end', finish);
+        sock.once('close', finish);
+        return;
+      }
+      // (a character cut between two pieces is put together before it is read)
+      const text = new StringDecoder('utf8');
+      body = /\r\ntransfer-encoding:\s*chunked/i.test(h) ? dechunker((t) => events(text.write(t))) : (x) => events(text.write(x));
+      if (rest.length) body(rest);
+    });
+    sock.on('end', () => { if (!failed) end({ error: 'can\'t reach' }); });
+    sock.on('close', () => { if (!failed) end({ error: 'can\'t reach' }); });
+    sock.on('error', () => end({ error: 'can\'t reach' }));
+    sock.write(`GET ${path} HTTP/1.1\r\nHost: ${u.host}\r\nAccept: text/event-stream\r\nAuthorization: ${auth}\r\n\r\n`);
+  })();
+  return { close: () => { ended = true; if (sock) sock.destroy(); } };
+}
+
 /** GET the car's values (every key of a car stat); with `after`, the server waits for newer ones (nowPath). */
 const fetchNow = (cfg, after) => fetchJson(cfg, (u, c) => nowPath(u, c, after));
 /** GET the Wall Connectors on the link (every key of a Wall Connector): { data: { items } } or { error }. */
@@ -311,7 +455,10 @@ function keyFace(cfg, stat, last) {
 // (or after WAIT_S): the keys show new data within a second of the server having it. A server that answers such a
 // request at once with nothing newer (one from before waiting requests) is asked on the timer only. The Wall
 // Connectors are not waited for: a waiting request asks for them too once the link's every has gone by since the last.
-function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, setTimer = setInterval, clearTimer = clearInterval, watch = false, now = Date.now }) {
+// live: one stream (openLive) for every car key while any is on the deck; its answers replace the requests for the
+// car's values. It is opened again at once when the server ends it, after a pause (1 s, doubling to 30 s) when it
+// fails, and not again for this link when the server has none (then the requests above, as before).
+function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, setTimer = setInterval, clearTimer = clearInterval, watch = false, now = Date.now, live = null, later = setTimeout }) {
   const DEFAULTS = { server: '', token: '', pin: '', units: '', car: '', every: 5 };
   let cfg = { ...DEFAULTS };
   const keys = new Map(); // context -> { wc: false, stat } | { wc: true, connector, value }
@@ -321,6 +468,12 @@ function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, s
   let timer = null;
   let asking = null;
   let gen = 0; // the settings' version: an answer to older ones is not shown, and asked again
+  let stream = null; // the open live stream: { close }
+  let streaming = false; // it answered: the car's values come from it, not from requests
+  let noLive = false; // this link's server has no live stream
+  let pause = 1000; // before the next try after a failed one
+  let retry = null;
+  const drawn = new Map(); // context -> the picture last sent: a key is redrawn only when it changes
 
   const keyOf = (action, settings) => (action === WC_ACTION
     ? { wc: true, connector: String(settings?.connector || ''), value: settings?.value || 'power' }
@@ -331,7 +484,40 @@ function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, s
     const k = keys.get(context);
     if (!k) return;
     const face = k.wc ? wallConnectorFace(cfg, k, lastWc) : keyFace(cfg, k.stat || 'battery', last);
-    send({ event: 'setImage', context, payload: { image: picture(face), target: 0 } });
+    const image = picture(face);
+    if (drawn.get(context) === image) return;
+    drawn.set(context, image);
+    send({ event: 'setImage', context, payload: { image, target: 0 } });
+  }
+  function stopLive() {
+    if (stream) stream.close();
+    stream = null;
+    streaming = false;
+    if (retry) clearTimeout(retry);
+    retry = null;
+  }
+  function startLive() {
+    if (!live || stream || retry || noLive || !cfg.server || !cfg.token || !any(false)) return;
+    const mine = gen;
+    stream = live(cfg, {
+      onNow: (data) => {
+        if (mine !== gen) return;
+        streaming = true;
+        pause = 1000;
+        last = { data };
+        drawAll();
+      },
+      onEnd: (why) => {
+        if (mine !== gen) return;
+        stream = null;
+        streaming = false;
+        if (why?.old) { noLive = true; ask(); return; }
+        if (why?.again) { startLive(); return; }
+        if (why?.error) { last = { error: why.error }; drawAll(); }
+        retry = later(() => { retry = null; startLive(); }, pause);
+        pause = Math.min(30_000, pause * 2);
+      }
+    });
   }
   const drawAll = () => { for (const c of keys.keys()) draw(c); };
   function ask(waiting) {
@@ -340,8 +526,9 @@ function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, s
     const after = waiting && Number.isFinite(last?.data?.at_ms) ? last.data.at_ms : undefined;
     const began = now();
     const wcDue = !waiting || !lastWc || began - lastWcAt >= Math.max(2, Math.min(300, Number(cfg.every) || 5)) * 1000;
-    // one request for every car key, one for every Wall Connector key (none when there is no key of that kind)
-    const cars = any(false) ? Promise.resolve().then(() => fetch(cfg, after)).catch(() => ({ error: 'can\'t reach' })) : null;
+    // one request for every car key (none while the live stream gives their values), one for every Wall Connector
+    // key (none when there is no key of that kind)
+    const cars = any(false) && !streaming ? Promise.resolve().then(() => fetch(cfg, after)).catch(() => ({ error: 'can\'t reach' })) : null;
     const wcs = any(true) && wcDue ? Promise.resolve().then(() => fetchWc(cfg)).catch(() => ({ error: 'can\'t reach' })) : null;
     asking = Promise.all([cars, wcs]).then(([r, w]) => {
       asking = null;
@@ -350,10 +537,11 @@ function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, s
       if (w) { lastWc = w; lastWcAt = began; }
       drawAll();
       // a key of the other kind came while this was asked: its values are asked for now
-      if ((any(true) && !lastWc) || (any(false) && !last)) return ask();
+      if ((any(true) && !lastWc) || (any(false) && !last && !streaming)) return ask();
       // values: wait for the next ones, unless this server answered a waiting request at once with nothing newer
       const newer = after === undefined || (r?.data?.at_ms ?? -Infinity) > after;
-      if (watch && r?.data && any(false) && (newer || now() - began >= 1000)) setImmediate(() => ask(true));
+      if (watch && !live && r?.data && any(false) && (newer || now() - began >= 1000)) setImmediate(() => ask(true));
+      if (watch && live && noLive && r?.data && any(false) && (newer || now() - began >= 1000)) setImmediate(() => ask(true));
       return undefined;
     });
     return asking;
@@ -361,8 +549,10 @@ function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, s
   function schedule() {
     if (timer) clearTimer(timer);
     timer = null;
+    if (!keys.size || !any(false)) stopLive();
     if (!keys.size) return;
     timer = setTimer(ask, Math.max(2, Math.min(300, Number(cfg.every) || 5)) * 1000);
+    startLive();
     ask();
   }
   /** The key settings ask which connectors are on the link: answered with { connectors: [{ id, name }] } or { error }. */
@@ -382,29 +572,38 @@ function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, s
       // (the whole settings each time: what is left out is not kept from before, a pin least of all)
       cfg = { ...DEFAULTS, ...(payload?.settings || {}) };
       gen++;
+      stopLive();
+      noLive = false;
+      pause = 1000;
       last = null;
       lastWc = null;
       drawAll();
       schedule();
     } else if (event === 'willAppear') {
       keys.set(context, keyOf(action, payload?.settings));
+      drawn.delete(context);
       draw(context);
-      if (keys.size === 1) schedule(); else ask();
+      if (keys.size === 1) schedule(); else { startLive(); ask(); }
     } else if (event === 'willDisappear') {
       keys.delete(context);
-      if (!keys.size) schedule();
+      drawn.delete(context);
+      if (!keys.size || !any(false)) schedule();
     } else if (event === 'didReceiveSettings') {
       keys.set(context, keyOf(action, payload?.settings));
       draw(context);
+      startLive();
       // a key that needs values nothing asked for yet (it was set to a Wall Connector, or the other way)
       if (keys.get(context).wc ? !lastWc : !last) ask();
     } else if (event === 'keyDown') {
+      // (a press while the stream is down tries it again at once)
+      if (retry) { clearTimeout(retry); retry = null; pause = 1000; }
+      startLive();
       ask();
     } else if (event === 'sendToPlugin' && payload?.request === 'connectors') {
       listConnectors(m);
     }
   }
-  return { onMessage, ask, stop: () => { if (timer) clearTimer(timer); } };
+  return { onMessage, ask, stop: () => { if (timer) clearTimer(timer); stopLive(); } };
 }
 
 if (require.main === module) {
@@ -420,7 +619,7 @@ if (require.main === module) {
     onMessage: (m) => plugin.onMessage(m),
     onClose: () => process.exit(0)
   });
-  plugin = createPlugin({ send: sd.send, watch: true });
+  plugin = createPlugin({ send: sd.send, watch: true, live: openLive });
 }
 
-module.exports = { createPlugin, fetchNow, fetchWallConnectors, nowPath, wallConnectorPath, wallConnectorFace, fit, answerError, pinMatches, parts, keyFace, picture, age, streamDeckSocket };
+module.exports = { createPlugin, openLive, livePath, sseReader, dechunker, fetchNow, fetchWallConnectors, nowPath, wallConnectorPath, wallConnectorFace, fit, answerError, pinMatches, parts, keyFace, picture, age, streamDeckSocket };

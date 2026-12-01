@@ -451,7 +451,7 @@ pub(crate) fn state_changes(e: &Engine, car: CarId) -> Option<u64> {
     state_changes_at(n.as_ref(), &spans, now_ms())
 }
 
-pub(crate) fn gear_word(g: Gear) -> &'static str {
+pub fn gear_word(g: Gear) -> &'static str {
     match g {
         Gear::P => "P",
         Gear::R => "R",
