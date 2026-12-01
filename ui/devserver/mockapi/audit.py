@@ -143,6 +143,8 @@ def seed(ds, now):
         (44 * DAY, "alex", "stream-deck-plugin-downloaded", "stream-deck:plugin", None, "Downloaded the Stream Deck plugin 1.0.0.0 (SHA-256 3f2a9c0d41be…)."),
         (44 * DAY - 3 * MIN, "alex", "stream-deck-link-made", "stream-deck:link", None, "Made a Stream Deck link for Comet."),
         (43 * DAY, "alex", "stream-deck-link-off", "stream-deck:link", None, "Turned the Stream Deck link off: its token no longer works."),
+        (42 * DAY, "alex", "live-link-made", "live-link:c1", None, "Made a live link for Comet."),
+        (41 * DAY, "alex", "live-link-off", "live-link:c1", None, "Turned the live link of Comet off: its token no longer works."),
         (120 * DAY, "admin", "wall-connector-added", "wall-connector:wc2", None, "Added the Wall Connector Driveway at 192.0.2.51."),
         (120 * DAY - 3 * MIN, "admin", "wall-connector-tested", None, None, "Tested a Wall Connector at 192.0.2.51: it answered as a Wall Connector."),
         (100 * DAY, "admin", "wall-connector-changed", "wall-connector:wc2", None, "Changed the Wall Connector Driveway: set its cars to c1."),

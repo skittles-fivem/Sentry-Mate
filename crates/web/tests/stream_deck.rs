@@ -713,3 +713,60 @@ async fn an_admin_of_some_cars_sees_and_changes_only_a_link_of_their_cars() {
     let r = some.post(BASE, json!({ "cars": ["c1"], "confirm_password": pw })).await;
     assert_eq!(r.status, 201, "{}", r.text());
 }
+
+/// 0x321 with the battery inlet at `c` °C (bits 0..10, 0.125 °C, -40).
+fn inlet_frame(time_us: u64, c: f64) -> logfmt::Frame {
+    let raw = ((c + 40.0) / 0.125) as u16;
+    let mut data = [0u8; 64];
+    data[0] = raw as u8;
+    data[1] = (raw >> 8) as u8 & 0x03;
+    logfmt::Frame { time_us, bus: 0, id: 0x321, extended: false, len: 8, data }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_links_frames_stand_in_for_the_now_and_the_live_stream_sends_each_change() {
+    let d = deck().await;
+    let mut admin = d.s.admin().await;
+    let token = make(&mut admin, &["c1"]).await["token"].as_str().unwrap().to_string();
+    // without a live link: the Now's value
+    let a = d.read(READ, &token).await.json();
+    assert_eq!((a["live"].clone(), a["stats"]["batteryInletTemp"]["text"].clone()), (json!(false), json!("19 °C")));
+
+    let made = admin
+        .post("/api/v1/integrations/live-links", json!({ "car": "c1", "confirm_password": ADMIN_PASSWORD }))
+        .await
+        .json();
+    let live_token = made["token"].as_str().unwrap().to_string();
+    let sink = web::resources::live_link::sink(&d.s.app);
+    let s2 = sink.clone();
+    let opened = tokio::task::spawn_blocking(move || s2.open(&live_token)).await.unwrap().unwrap();
+    let now_us = || (accounts::system_clock())() * 1000;
+    assert!(sink.frames(&opened.id, &[inlet_frame(now_us(), 24.0)]));
+    let a = d.read(READ, &token).await.json();
+    assert_eq!(a["live"], true);
+    assert_eq!(a["stats"]["batteryInletTemp"]["text"], "24 °C");
+    assert_eq!(a["stats"]["batteryVoltage"]["text"], "398 V", "not in the stream: the Now's");
+
+    // a wrong token never opens a live stream
+    let r = d.read("/api/v1/deck/live", "smd_wrong").await;
+    assert_eq!(r.code().as_deref(), Some("bad_token"));
+
+    // the live stream: the answer at once, then each change of a stat as the frames come
+    let auth = format!("Bearer {token}");
+    let client = d.s.client();
+    let mut st = client.open_stream("/api/v1/deck/live?car=c1", &[("Authorization", &auth)]).await;
+    let first = web::testkit::read_until(&mut st, "24 \u{b0}C", 5_000).await;
+    assert!(first.contains("text/event-stream") && first.contains("event: now"), "{first}");
+    assert!(sink.frames(&opened.id, &[inlet_frame(now_us(), 30.0)]));
+    let next = web::testkit::read_until(&mut st, "30 \u{b0}C", 5_000).await;
+    assert!(next.contains("event: now") && next.contains("\"live\":true"), "{next}");
+    // a frame that changes no stat's text sends nothing
+    assert!(sink.frames(&opened.id, &[inlet_frame(now_us(), 30.01)]));
+    let quiet = web::testkit::read_until(&mut st, "event: now", 600).await;
+    assert!(!quiet.contains("event: now"), "{quiet}");
+    // the deck link turned off: the stream says so and ends
+    admin.delete(BASE, Value::Null).await;
+    assert!(sink.frames(&opened.id, &[inlet_frame(now_us(), 33.0)]));
+    let gone = web::testkit::read_until(&mut st, "event: gone", 5_000).await;
+    assert!(gone.contains("no_link"), "{gone}");
+}

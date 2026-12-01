@@ -418,6 +418,28 @@ impl Client {
         self.send_json("DELETE", path, body).await
     }
 
+    /// Sends a GET to `path` with `headers` (no cookie) and leaves its connection open: for a stream read as it
+    /// comes ([`read_until`]).
+    pub async fn open_stream(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+        let tcp = tokio::net::TcpStream::connect(self.addr).await.unwrap_or_else(|e| panic!("connect: {e}"));
+        let name = ServerName::try_from("localhost").unwrap_or_else(|e| panic!("{e}"));
+        let mut tls = tokio_rustls::TlsConnector::from(self.tls.clone())
+            .connect(name, tcp)
+            .await
+            .unwrap_or_else(|e| panic!("TLS: {e}"));
+        let mut req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n");
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        tls.write_all(req.as_bytes()).await.unwrap_or_else(|e| panic!("write: {e}"));
+        tls
+    }
+
     /// Opens the live stream and reads it for `ms` milliseconds; the frames read.
     pub async fn events_for(&mut self, ms: u64) -> String {
         let tcp = tokio::net::TcpStream::connect(self.addr).await.unwrap_or_else(|e| panic!("connect: {e}"));
@@ -442,4 +464,23 @@ impl Client {
         .await;
         String::from_utf8_lossy(&raw).into_owned()
     }
+}
+
+/// Reads `s` until what was read (from the start of this call) contains `want`, or `ms` pass; what was read.
+pub async fn read_until(s: &mut tokio_rustls::client::TlsStream<tokio::net::TcpStream>, want: &str, ms: u64) -> String {
+    let mut raw = Vec::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(ms), async {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = s.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if String::from_utf8_lossy(&raw).contains(want) {
+                break;
+            }
+        }
+    })
+    .await;
+    String::from_utf8_lossy(&raw).into_owned()
 }

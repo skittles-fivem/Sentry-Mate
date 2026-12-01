@@ -152,6 +152,8 @@ pub struct Inner {
     pub overview: resources::overview::Tracker,
     /// The Stream Deck link ([`resources::stream_deck`]): its sealed file in `dir`, its answers and counters.
     pub deck: resources::stream_deck::Deck,
+    /// The cars' live links ([`resources::live_link`]): their sealed file in `dir`.
+    pub live_links: resources::live_link::LiveLinks,
     services: HashMap<std::any::TypeId, Arc<dyn Any + Send + Sync>>,
 }
 
@@ -271,6 +273,7 @@ impl Builder {
         let release = Arc::new(resources::release::Checker::new(fetch, build, self.clock.clone()));
         let overview = resources::overview::Tracker::open(&self.dir, self.vault.clone());
         let deck = resources::stream_deck::Deck::open(&self.dir, self.vault.clone());
+        let live_links = resources::live_link::LiveLinks::open(&self.dir, self.vault.clone());
         Ok(AppState(Arc::new(Inner {
             accounts: self.accounts,
             vault: self.vault,
@@ -290,6 +293,7 @@ impl Builder {
             release,
             overview,
             deck,
+            live_links,
             services: self.services,
         })))
     }

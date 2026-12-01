@@ -155,6 +155,27 @@ second table.
   waits for one, and through restarts, rebuilds and a move of the server; each change is in the audit log
   (`can-key-renamed`). API: [`PATCH /can-keys/{key}`](ui-api.md) with `{ "name": "..." }`.
 
+## The live stream
+
+The logs come about once a minute. For values as they happen (the Stream Deck's keys), the bridge also streams them
+to a car's **live link**, made by an admin in **Settings → Integrations → Live links** (the password again). The link
+is separate from the upload addresses and tokens: paste it whole into the app's **Live stream** setting, whichever
+servers the logs upload to.
+
+- The link is `https://<server>:<upload port>/api/can/live?token=sml_…&pin=cert:<SHA-256>`. The app checks the
+  server's certificate against the pin (TLS 1.3 only) before it sends the token, and sends it in the
+  `Authorization` header, never in the address.
+- `GET /api/can/live` names the messages to send (`ids`, hex; `paged` those with a multiplexer). Then
+  `POST /api/can/live` is one long request (chunked) whose body is candump lines, `(1700000000.123456) can0
+  132#A01F…`, each written as the frame is seen, of those messages on the car's buses (not the Screenmate's own).
+  An empty line every few seconds while the car is quiet keeps it open; the server ends it after 30 s with nothing
+  (`idleSeconds`) and after 5 minutes (`maxSeconds`, `{ "ended": "again" }`: open the next at once). A new stream
+  of the same link ends the older (`"replaced"`).
+- Answers: `401 bad_token` (no live link has the token: an upload token opens nothing here), `409 no_car` (its car
+  is gone or sold), `404 not_found` (a server whose data moved away). Wrong tokens count with the uploads'.
+- Nothing of it is stored on the server: the values are held in memory for the Stream Deck, and a value no frame
+  repeated for 5 s is gone, as from a log's second. The car's history comes from its logs as before.
+
 ## Did each log arrive intact
 
 The CAN Bridge app asks the upload API which of its logs arrived (`POST /api/can/logs/status` with

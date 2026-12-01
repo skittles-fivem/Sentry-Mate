@@ -1,0 +1,220 @@
+//! The live CAN view: a car's newest values from the CAN Bridge's live stream (`POST /api/can/live`, opened with the
+//! car's own live link: `web::resources::live_link`), the moment each frame was sent, for the Stream Deck.
+//!
+//! Kept in memory only, never written anywhere: no sample, no Now, no log, no record is made of it (the car's logs,
+//! uploaded as before, are its history). A server restart forgets it, and a value no frame repeated for
+//! [`timeline::SampleParams::hold_ms`] is gone from it, as from a log's second.
+//!
+//! The values are made by the same table and rules a log's samples are ([`timeline::SampleBuilder`]); the bridge is
+//! asked only for the messages the live values are read from ([`timeline::live_message_ids`]: none carries a
+//! position), and a frame of any other message, or of the Screenmate's own bus, is dropped here unread.
+
+use crate::{Engine, lock};
+use model::{CarId, Sample};
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use tokio::sync::broadcast;
+
+/// A car's live values are let go this long after its last frame (ms).
+pub const IDLE_MS: u64 = 10 * 60_000;
+/// A car's profile is looked up again after this (ms): a changed setting follows.
+const OPEN_TTL_MS: u64 = 60_000;
+/// The buses whose frames are read: the vehicle bus and the chassis bus (not the Screenmate's own).
+const CAR_BUSES: [u8; 2] = [0, 1];
+/// A frame this far ahead of the server's clock is not read (ms): its values would stay "newest" for that long.
+const AHEAD_MS: u64 = 5_000;
+
+/// One car's live values as they stand ([`Engine::live_can_now`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveCanNow {
+    /// The values as of the newest frame (`t_ms`: that frame's time).
+    pub sample: Sample,
+    /// When the newest frame arrived here (the server's clock, ms).
+    pub arrived_ms: u64,
+    /// Frames read since the server started, of this car.
+    pub frames: u64,
+}
+
+struct CarLive {
+    builder: timeline::SampleBuilder,
+    decoder: dbc::Decoder,
+    ids: HashSet<u32>,
+    now: Option<Sample>,
+    newest_us: u64,
+    arrived_ms: u64,
+    frames: u64,
+}
+
+#[derive(Default)]
+struct State {
+    /// The cars opened for a live stream: (their DBC set, when looked up).
+    open: HashMap<CarId, (dbc::Profile, u64)>,
+    cars: HashMap<CarId, CarLive>,
+}
+
+/// The engine's live CAN view ([`crate::Inner::live_can`]).
+pub(crate) struct LiveCan {
+    state: Mutex<State>,
+    tx: broadcast::Sender<CarId>,
+}
+
+impl Default for LiveCan {
+    fn default() -> Self {
+        LiveCan { state: Mutex::new(State::default()), tx: broadcast::channel(256).0 }
+    }
+}
+
+impl Engine {
+    /// The messages a car's live view reads (`None`: no such car, or it is sold). Reads the db: call it once when
+    /// a live stream opens, before [`Engine::live_can_frames`].
+    pub fn live_can_open(&self, car: CarId) -> Option<Vec<(u32, bool)>> {
+        let db = &self.inner.db;
+        let c = db.car(car).ok().flatten()?;
+        if crate::query::fleet::is_sold(self, car) {
+            return None;
+        }
+        let profile = dbc::Profile::from_name(c.profile().dbc_name());
+        let now = crate::now_ms();
+        let mut st = lock(&self.inner.live_can.state);
+        if st.open.get(&car).is_some_and(|(p, _)| *p != profile) {
+            st.cars.remove(&car);
+        }
+        st.open.insert(car, (profile, now));
+        Some(timeline::live_message_ids(profile))
+    }
+
+    /// Frames of a car's live stream, opened with [`Engine::live_can_open`]: read into its live values, and the car
+    /// told to the live view's listeners. Memory only, never the db; quick. `false`: the car is not open (or its time
+    /// ran out: open it again).
+    pub fn live_can_frames(&self, car: CarId, frames: &[logfmt::Frame]) -> bool {
+        let now = crate::now_ms();
+        {
+            let mut st = lock(&self.inner.live_can.state);
+            let Some(&(profile, at)) = st.open.get(&car) else { return false };
+            if now.saturating_sub(at) > OPEN_TTL_MS {
+                st.open.remove(&car);
+                return false;
+            }
+            // (cars idle for long let go, so the map holds only cars that stream)
+            st.cars.retain(|_, c| now.saturating_sub(c.arrived_ms) <= IDLE_MS);
+            let c = st.cars.entry(car).or_insert_with(|| CarLive {
+                builder: timeline::SampleBuilder::new(profile, timeline::SampleParams::default()),
+                decoder: dbc::Decoder::new(profile, &serde_json::Value::Null),
+                ids: timeline::live_message_ids(profile).into_iter().map(|(id, _)| id).collect(),
+                now: None,
+                newest_us: 0,
+                arrived_ms: now,
+                frames: 0,
+            });
+            let limit_us = now.saturating_add(AHEAD_MS).saturating_mul(1000);
+            let mut read = 0u64;
+            for f in frames {
+                if !CAR_BUSES.contains(&f.bus) || !c.ids.contains(&f.id) || f.time_us > limit_us {
+                    continue;
+                }
+                // (frames of two buses can come a little out of order: an older one still sets its signal, but
+                // the view's time stays the newest frame's)
+                c.builder.feed(&mut c.decoder, f);
+                c.newest_us = c.newest_us.max(f.time_us);
+                read += 1;
+            }
+            // the finished seconds are a log's business: not kept here
+            drop(c.builder.take());
+            if read == 0 {
+                return true;
+            }
+            c.frames += read;
+            c.arrived_ms = now;
+            c.now = Some(c.builder.sample_now(c.newest_us));
+        }
+        let _ = self.inner.live_can.tx.send(car);
+        true
+    }
+
+    /// A car's live values as they stand, while frames came in the last [`IDLE_MS`].
+    pub fn live_can_now(&self, car: CarId) -> Option<LiveCanNow> {
+        let st = lock(&self.inner.live_can.state);
+        let c = st.cars.get(&car)?;
+        let sample = c.now.clone()?;
+        (crate::now_ms().saturating_sub(c.arrived_ms) <= IDLE_MS).then_some(LiveCanNow {
+            sample,
+            arrived_ms: c.arrived_ms,
+            frames: c.frames,
+        })
+    }
+
+    /// Told the car each time its live values change.
+    pub fn live_can_subscribe(&self) -> broadcast::Receiver<CarId> {
+        self.inner.live_can.tx.subscribe()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn kit() -> (tempfile::TempDir, Engine, CarId) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+        let car = db
+            .create_car(model::Car {
+                id: 0,
+                name: "Live".into(),
+                vehicle_keys: Vec::new(),
+                preferred_key: None,
+                vin: None,
+                profile_setting: None,
+                time_zone: "UTC".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: 0,
+                inputs: Default::default(),
+            })
+            .unwrap()
+            .id;
+        let e = Engine::new(db, ingest::Store::new(data.join("can"), v), crate::Options::default());
+        (dir, e, car)
+    }
+
+    fn frame(time_us: u64, bus: u8, id: u32, bytes: &[u8]) -> logfmt::Frame {
+        let mut data = [0u8; 64];
+        data[..bytes.len()].copy_from_slice(bytes);
+        logfmt::Frame { time_us, bus, id, extended: false, len: bytes.len() as u8, data }
+    }
+
+    /// 0x321 with the battery inlet at `c` °C (0..10 bits, 0.125 °C, -40).
+    fn inlet(time_us: u64, bus: u8, c: f64) -> logfmt::Frame {
+        let raw = ((c + 40.0) / 0.125) as u16;
+        frame(time_us, bus, 0x321, &[raw as u8, (raw >> 8) as u8 & 0x03, 0, 0, 0, 0, 0, 0])
+    }
+
+    #[test]
+    fn frames_of_an_open_key_make_its_cars_live_values_in_memory_only() {
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() * 1000;
+        assert!(!e.live_can_frames(car, &[inlet(t, 0, 20.0)]), "not open yet");
+        assert!(e.live_can_open(car + 100).is_none());
+        let ids = e.live_can_open(car).unwrap();
+        assert!(ids.iter().any(|(id, _)| *id == 0x321));
+        let mut rx = e.live_can_subscribe();
+        let before = e.db().entry(car).unwrap().and_then(|x| x.summary.now);
+        assert!(e.live_can_frames(car, &[inlet(t, 0, 20.0), inlet(t + 15_000, 0, 21.5)]));
+        assert_eq!(rx.try_recv().unwrap(), car);
+        let now = e.live_can_now(car).unwrap();
+        assert_eq!(now.sample.t_ms, (t + 15_000) / 1000);
+        assert_eq!(now.sample.extra.battery_inlet_c, Some(21.5));
+        assert_eq!(now.frames, 2);
+        // the Screenmate's own bus and messages not asked for are not read
+        assert!(e.live_can_frames(car, &[inlet(t + 20_000, 3, 30.0), frame(t + 20_000, 0, 0x04F, &[1; 8])]));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(e.live_can_now(car).unwrap().sample.extra.battery_inlet_c, Some(21.5));
+        // nothing of it in the car's Now
+        assert_eq!(e.db().entry(car).unwrap().and_then(|x| x.summary.now), before);
+    }
+}

@@ -142,6 +142,8 @@ const ROUTES: &[(&str, &str, Case)] = &[
     ("PATCH", "/api/v1/me/preferences", Walk),
     ("POST", "/api/v1/integrations/stream-deck", Elsewhere("stream_deck.rs")),
     ("DELETE", "/api/v1/integrations/stream-deck", Elsewhere("stream_deck.rs")),
+    ("POST", "/api/v1/integrations/live-links", Elsewhere("live_link.rs")),
+    ("DELETE", "/api/v1/integrations/live-links/{car}", Elsewhere("live_link.rs")),
     ("POST", "/api/v1/system/recovery-key/show", Elsewhere("recovery_key.rs")),
     ("POST", "/api/v1/system/recovery-key/new", Elsewhere("recovery_key.rs")),
     ("POST", "/api/v1/system/recovery-key/saved", Elsewhere("recovery_key.rs")),

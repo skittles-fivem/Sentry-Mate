@@ -1763,7 +1763,8 @@ async fn start(
         );
     }
     let renewer = Arc::new(site::Renewer { live, offer: Some(offer.clone()), gate: gate.clone() });
-    let side = start_web(data, keys, &v, engine, renewer, net, hashing, claim.clone(), offer.clone(), gate).await?;
+    let side =
+        start_web(data, keys, &v, engine, renewer, net, hashing, claim.clone(), offer.clone(), gate, &up).await?;
     let offer = Arc::new(OfferAndUploads { offer, uploads: up });
     Ok(Instance { server, housekeeping, offer, ticker, confirm, side })
 }
@@ -1781,6 +1782,7 @@ async fn start_web(
     claim: web::moving::ClaimKeep,
     offer: Arc<moving::old::Offer>,
     gate: &gate::Gate,
+    uploads: &Arc<Uploads>,
 ) -> Result<Side, Box<dyn std::error::Error>> {
     let moved = offer.is_moved();
     let (d, k, v2, e2) = (data.to_path_buf(), keys.to_path_buf(), v.clone(), engine.engine.clone());
@@ -1801,6 +1803,10 @@ async fn start_web(
         if !moved {
             drop(web::resources::imports::spawn_rehome(&app));
         }
+    }
+    // the cars' live links open their live CAN view, in memory only (not on a server whose data moved away)
+    if !moved {
+        uploads.set_live_sink(web::resources::live_link::sink(&app));
     }
     let listener = tokio::net::TcpListener::bind((net.bind.as_str(), net.web)).await?;
     tracing::info!("web UI on https://{}:{}/ (TLS 1.3), the same certificate", net.bind, net.web);

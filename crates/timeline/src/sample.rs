@@ -264,9 +264,19 @@ impl SampleBuilder {
         self.best_cand(field, end_us).map(|(v, k, _)| (v, k))
     }
 
+    /// The values as they stand at `time_us` (each signal's last value up to then, held as a second's sample holds
+    /// it), timed to the millisecond: the live view's ([`live_message_ids`]), not a second of the log. The seconds
+    /// finished so far are still made and wait in [`SampleBuilder::take`].
+    pub fn sample_now(&mut self, time_us: u64) -> Sample {
+        self.sample_until(time_us.saturating_add(1), time_us / 1000)
+    }
+
     fn sample(&mut self, sec: u64) -> Sample {
         // (saturating: a frame time near the end of u64 must not overflow)
-        let end_us = sec.saturating_add(1).saturating_mul(1_000_000);
+        self.sample_until(sec.saturating_add(1).saturating_mul(1_000_000), sec.saturating_mul(1000))
+    }
+
+    fn sample_until(&mut self, end_us: u64, t_ms: u64) -> Sample {
         let range_km = self.best(Field::Range, end_us).map(|(v, _)| v);
         let (soc, soc_basis) = self.soc(end_us, range_km);
         let num = |f: Field| self.best(f, end_us).map(|(v, _)| v);
@@ -316,7 +326,7 @@ impl SampleBuilder {
 
         let mut out = Sample {
             extra,
-            t_ms: sec * 1000,
+            t_ms,
             lat,
             lon,
             gps_accuracy_m,
@@ -582,6 +592,64 @@ fn tire_low(bar: &[Option<f64>; 4], recommended: [Option<f64>; 2], mapped: bool)
 /// only when it changes, and before rules-8 every sample made for another value carried its last battery % (and
 /// usable %) with the new time, so a figure hours old could stand over the car's newer one. A % the same as the one
 /// before it in the stream is no new reading and is left out ([`crate::RULES_VERSION`] 8).
+/// The values the live view reads: the fast-changing ones a deck shows (no position, no configuration, no doors).
+const LIVE_FIELDS: &[Field] = &[
+    Field::Speed,
+    Field::Gear,
+    Field::Soc,
+    Field::UsableSoc,
+    Field::Range,
+    Field::IdealRange,
+    Field::EnergyRemaining,
+    Field::BattVolts,
+    Field::BattAmps,
+    Field::BrickTempMax,
+    Field::BrickTempMin,
+    Field::BattTemp,
+    Field::OutsideTemp,
+    Field::InsideTemp,
+    Field::Charging,
+    Field::ChargerPower,
+    Field::ChargeStatus,
+    Field::LvVolts,
+    Field::BattInletTemp,
+    Field::PtInletTemp,
+    Field::RearMotorPower,
+    Field::FrontMotorPower,
+    Field::RearMotorTemp,
+    Field::FrontMotorTemp,
+    Field::LvDcdcAmps,
+    Field::LvDcdcVolts,
+    Field::LvBattAmps,
+    Field::SetSpeed,
+    Field::SpeedLimit,
+    Field::DistanceMiles,
+];
+/// Series the battery % is worked out from besides its fields ([`SampleBuilder::soc`]).
+const LIVE_SERIES: &[&str] = &["BMS_nominalEnergyRemaining", "BMS_nominalFullPackEnergy", "BMS_energyBuffer"];
+
+/// The CAN messages the live view reads, by id, sorted, each with whether it has pages (a multiplexer): what the CAN
+/// Bridge is asked to stream live. None of them carries a position (those fields are not live values).
+pub fn live_message_ids(profile: dbc::Profile) -> Vec<(u32, bool)> {
+    let t = table(profile);
+    let mut wanted: std::collections::HashSet<usize> =
+        LIVE_FIELDS.iter().flat_map(|f| t.fields[*f as usize].iter().copied()).collect();
+    for s in LIVE_SERIES {
+        wanted.extend(t.by_series.get(s).into_iter().flatten().copied());
+    }
+    let gps: std::collections::HashSet<usize> = t.gps.iter().flatten().copied().collect();
+    let dbc = profile.dbc();
+    let mut out: Vec<(u32, bool)> = t
+        .by_message
+        .iter()
+        .filter(|(_, ws)| ws.iter().any(|w| !w.internal && w.cands.iter().any(|c| wanted.contains(c))))
+        .filter(|(_, ws)| !ws.iter().any(|w| w.internal || w.cands.iter().any(|c| gps.contains(c))))
+        .map(|(id, _)| (*id, dbc.messages.get(id).is_some_and(|m| m.mux.is_some())))
+        .collect();
+    out.sort_unstable();
+    out
+}
+
 pub fn drop_carried_soc(points: &mut [Sample]) {
     drop_carried_soc_after(points, None, None);
 }
@@ -1120,5 +1188,45 @@ mod tests {
         let (s, _) = b.finish();
         assert_eq!(s.len(), 2);
         assert_eq!(s[0], Sample { t_ms: T0 / 1000 + 1000, ..Sample::default() });
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod live_tests {
+    use super::*;
+
+    #[test]
+    fn the_live_messages_hold_the_packs_values_and_no_position() {
+        let ids = live_message_ids(dbc::Profile::Tesla3Y);
+        let has = |id: u32| ids.iter().any(|(i, _)| *i == id);
+        assert!(has(0x132), "the pack's volts and amps: {ids:x?}");
+        assert!(has(0x321), "the coolant inlets: {ids:x?}");
+        let t = table(dbc::Profile::Tesla3Y);
+        for g in t.gps.iter().flatten() {
+            for (id, ws) in &t.by_message {
+                if ws.iter().any(|w| w.cands.contains(g)) {
+                    assert!(!has(*id), "{id:x} carries a position");
+                }
+            }
+        }
+        assert!(ids.len() < 60, "{}", ids.len());
+    }
+
+    #[test]
+    fn a_sample_now_is_timed_to_the_millisecond_and_reads_the_newest_values() {
+        let profile = dbc::Profile::Tesla3Y;
+        let mut b = SampleBuilder::new(profile, SampleParams::default());
+        let mut d = dbc::Decoder::new(profile, &serde_json::Value::Null);
+        let mut f =
+            logfmt::Frame { time_us: 1_700_000_000_123_456, bus: 0, id: 0x321, extended: false, len: 8, data: [0; 64] };
+        // VCFRONT_tempCoolantBatInlet: bits 0..10, 0.125 °C, -40
+        let raw: u16 = ((25.0 + 40.0) / 0.125) as u16;
+        f.data[0] = raw as u8;
+        f.data[1] = (raw >> 8) as u8 & 0x03;
+        b.feed(&mut d, &f);
+        let s = b.sample_now(f.time_us);
+        assert_eq!(s.t_ms, 1_700_000_000_123);
+        assert_eq!(s.extra.battery_inlet_c, Some(25.0));
     }
 }

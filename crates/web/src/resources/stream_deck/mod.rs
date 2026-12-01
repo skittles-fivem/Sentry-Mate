@@ -13,6 +13,15 @@
 //! - `GET /api/v1/deck/wall-connector[/<connector>[/<stat>]]` with the same token: the live readings of the Wall
 //!   Connectors on the link ([`wall_connector`]: only a connector that names cars, all of them the link's).
 //!
+//! - `GET /api/v1/deck/live` with the same token (and `car=`, the units, as `deck/now`): a stream of `deck/now`'s
+//!   answers (`text/event-stream`, event `now`), one each time a stat's text changes, at most every
+//!   [`LIVE_GAP_MS`]: while the car's live link streams (its frames, in memory only), as soon as a frame changes a
+//!   value; else as its Now changes. Counts once against [`PER_MINUTE`]; ends after [`LIVE_STREAM_S`] (event
+//!   `again`: the plugin opens the next at once), or when the link stops working (event `gone`).
+//!
+//! While a car's live link streams ([`super::live_link`]), its values stand in for the Now's
+//! ([`stats::with_live`], for [`stats::LIVE_FRESH_MS`] after its newest frame), and the answer says `live: true`.
+//!
 //! The token opens these routes and nothing else (the guard reads no session here, and no other route reads this
 //! token).
 //!
@@ -56,6 +65,14 @@ use vault::Vault;
 
 /// Where the token is read (below `/api/v1`): the route and everything under it.
 pub const READ_PATH: &str = "/deck/now";
+/// The live stream of the answers, read with the same token.
+pub const LIVE_PATH: &str = "/deck/live";
+/// A live stream sends an answer at most this often (ms): a key is redrawn about ten times a second at most.
+pub const LIVE_GAP_MS: u64 = 100;
+/// A live stream is ended after this (s): the plugin opens the next at once.
+pub const LIVE_STREAM_S: u64 = 600;
+/// A comment line on a quiet live stream this often (s), so nothing in between closes it.
+const LIVE_KEEP_S: u64 = 15;
 /// The Wall Connector readings' route, read with the same token.
 pub use wall_connector::READ_PATH as WALL_CONNECTOR_PATH;
 /// An answer is worked out at most this often (every key of a deck asks every few seconds).
@@ -97,6 +114,8 @@ struct Mem {
     link: Option<Option<Link>>,
     /// `<car>|<units>` -> (when, the answer for that car).
     cache: HashMap<String, (u64, Value)>,
+    /// Per car, (when, its Now as worked out then): the live values go over it on every answer.
+    views: HashMap<CarId, (u64, engine::query::now::NowView)>,
     /// Wrong tokens per address: (count, window start).
     wrong: HashMap<IpAddr, (u32, u64)>,
     /// The right token's requests this minute: (count, minute start).
@@ -154,6 +173,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/integrations/stream-deck/plugin", get(download))
         .route("/api/v1/deck/now", get(now_all))
         .route("/api/v1/deck/now/{stat}", get(now_one))
+        .route("/api/v1/deck/live", get(live_stream))
         .route("/api/v1/deck/wall-connector", get(wall_connector::list))
         .route("/api/v1/deck/wall-connector/{connector}", get(wall_connector::one))
         .route("/api/v1/deck/wall-connector/{connector}/{stat}", get(wall_connector::one_stat))
@@ -443,17 +463,33 @@ fn admit(app: &AppState, ip: IpAddr, token: Option<&str>, count: bool) -> ApiRes
     Ok(link)
 }
 
-/// A car's answer (from the last [`CACHE_MS`], else worked out). Blocking.
+/// A car's answer (from the last [`CACHE_MS`], else worked out; while its live link streams, its Now from the last
+/// [`CACHE_MS`] with the live values over it, every time). Blocking.
 fn car_answer(app: &AppState, car: CarId, c: stats::Choice) -> ApiResult<Value> {
     let key = format!("{}|{}", ids::car(car), c.key());
     let now = app.now();
-    if let Some((at, v)) = app.deck.mem().cache.get(&key)
+    let e = app.service::<Engine>()?;
+    let live = e.live_can_now(car).filter(|l| now.saturating_sub(l.arrived_ms) <= stats::LIVE_FRESH_MS);
+    if live.is_none()
+        && let Some((at, v)) = app.deck.mem().cache.get(&key)
         && now.saturating_sub(*at) <= CACHE_MS
     {
         return Ok(v.clone());
     }
-    let e = app.service::<Engine>()?;
-    let view = engine::query::now::now_view(&e, car).map_err(super::now::failed)?;
+    let kept = app.deck.mem().views.get(&car).filter(|(at, _)| now.saturating_sub(*at) <= CACHE_MS).cloned();
+    let mut view = match kept {
+        Some((_, v)) => v,
+        None => {
+            let v = engine::query::now::now_view(&e, car).map_err(super::now::failed)?;
+            let mut m = app.deck.mem();
+            m.views.retain(|_, (at, _)| now.saturating_sub(*at) <= CACHE_MS);
+            m.views.insert(car, (now, v.clone()));
+            v
+        }
+    };
+    if let Some(l) = &live {
+        stats::with_live(&mut view, &l.sample);
+    }
     let age = view.at_ms.map(|at| now.saturating_sub(at) / 1000);
     let v = json!({
         "car": { "id": ids::car(car), "name": own_name(app, car) },
@@ -461,8 +497,12 @@ fn car_answer(app: &AppState, car: CarId, c: stats::Choice) -> ApiResult<Value> 
         "age_s": age,
         "stale": age.is_none_or(|a| a > STALE_S),
         "units": c.json(),
+        "live": live.is_some(),
         "stats": stats::of(&view, c, now),
     });
+    if live.is_some() {
+        return Ok(v);
+    }
     let mut m = app.deck.mem();
     if m.cache.len() >= 64 {
         m.cache.retain(|_, (at, _)| now.saturating_sub(*at) <= CACHE_MS);
@@ -526,7 +566,9 @@ fn wait_of(p: &Params) -> Option<(u64, u64)> {
 /// The kept answers of `car` dropped (its newer values are wanted; other cars' stay).
 fn forget(app: &AppState, car: CarId) {
     let mine = format!("{}|", ids::car(car));
-    app.deck.mem().cache.retain(|k, _| !k.starts_with(&mine));
+    let mut m = app.deck.mem();
+    m.cache.retain(|k, _| !k.starts_with(&mine));
+    m.views.remove(&car);
 }
 
 /// The answer's `at_ms` (0 without one).
@@ -579,6 +621,115 @@ async fn fresh(app: &AppState, ip: IpAddr, token: Option<String>, p: Params, car
         answer_counted(app, ip, token, &p, false)
     })
     .await
+}
+
+/// One car of the link's answer, the token checked again (not counted): for a live stream's next answer.
+/// Blocking.
+fn car_again(app: &AppState, ip: IpAddr, token: Option<&str>, p: &Params, car: CarId) -> ApiResult<Value> {
+    let link = admit(app, ip, token, false)?;
+    if !cars_of(app, &link).contains(&car) {
+        return Err(ApiError::no_such_car());
+    }
+    car_answer(app, car, choice(app, p)?)
+}
+
+/// The body of a live stream: frames from its task.
+struct Frames(tokio::sync::mpsc::Receiver<axum::body::Bytes>);
+
+impl futures_core::Stream for Frames {
+    type Item = Result<axum::body::Bytes, std::convert::Infallible>;
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx).map(|o| o.map(Ok))
+    }
+}
+
+fn event(name: &str, data: &Value) -> axum::body::Bytes {
+    axum::body::Bytes::from(format!("event: {name}\ndata: {data}\n\n"))
+}
+
+/// `GET /deck/live`: `deck/now`'s answer each time a stat's text changes.
+async fn live_stream(
+    State(app): State<AppState>,
+    Extension(conn): Extension<Conn>,
+    headers: HeaderMap,
+    p: Params,
+) -> ApiResult<Response> {
+    let token = token_of(&headers, &p);
+    let e = app.service::<Engine>()?;
+    // (subscribed before the first answer: a change while it is worked out is not missed)
+    let (mut live_rx, mut now_rx) = (e.live_can_subscribe(), e.subscribe());
+    let (t, q) = (token.clone(), p.clone());
+    let first = app.blocking(move |app| now_answer(app, conn.ip, t, &q)).await?;
+    let car = first["car"]["id"].as_str().and_then(ids::parse_car).ok_or_else(ApiError::no_such_car)?;
+    let (tx, out) = tokio::sync::mpsc::channel::<axum::body::Bytes>(8);
+    tokio::spawn(async move {
+        use tokio::sync::broadcast::error::RecvError;
+        use tokio::time::{Duration, Instant};
+        let began = Instant::now();
+        let end = began + Duration::from_secs(LIVE_STREAM_S);
+        if tx.send(event("now", &first)).await.is_err() {
+            return;
+        }
+        let mut last = first["stats"].clone();
+        let mut sent = Instant::now();
+        let mut keep = Instant::now() + Duration::from_secs(LIVE_KEEP_S);
+        loop {
+            let woke = tokio::select! {
+                r = live_rx.recv() => match r {
+                    Ok(c) => c == car,
+                    Err(RecvError::Lagged(_)) => true,
+                    Err(RecvError::Closed) => return,
+                },
+                r = now_rx.recv() => match r {
+                    Ok(engine::Event::Now { car: c, .. }) => c == car,
+                    Ok(_) => false,
+                    Err(RecvError::Lagged(_)) => true,
+                    Err(RecvError::Closed) => return,
+                },
+                () = tokio::time::sleep_until(keep.min(end)) => false,
+            };
+            let now = Instant::now();
+            if now >= end {
+                let _ = tx.send(event("again", &json!({ "after_s": 0 }))).await;
+                return;
+            }
+            if now >= keep {
+                if tx.send(axum::body::Bytes::from_static(b": keep\n\n")).await.is_err() {
+                    return;
+                }
+                keep = now + Duration::from_secs(LIVE_KEEP_S);
+            }
+            if !woke {
+                continue;
+            }
+            tokio::time::sleep_until(sent + Duration::from_millis(LIVE_GAP_MS)).await;
+            let (t, q) = (token.clone(), p.clone());
+            let a = app.blocking(move |app| car_again(app, conn.ip, t.as_deref(), &q, car)).await;
+            match a {
+                Ok(v) if v["stats"] != last => {
+                    last = v["stats"].clone();
+                    sent = Instant::now();
+                    if tx.send(event("now", &v)).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    let _ = tx.send(event("gone", &json!({ "code": err.code }))).await;
+                    return;
+                }
+            }
+        }
+    });
+    let mut res = axum::body::Body::from_stream(Frames(out)).into_response();
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream; charset=utf-8"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    Ok(res)
 }
 
 /// `GET /deck/now/<stat>`: one stat as plain text with its unit (`78%`, `312 km`, `—` without a value).

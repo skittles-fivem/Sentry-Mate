@@ -456,6 +456,16 @@ def now_all(req):
     return _answer_when_newer(req)
 
 
+def live(req):
+    # the stream of answers (the real server sends one each time a stat changes, and `again` after 10 minutes): here
+    # the answer of now and `again` a few seconds later, so the plugin asks again after them
+    a = _answer(req)
+    a["live"] = False
+    body = f"event: now\ndata: {json.dumps(a, separators=(',', ':'), ensure_ascii=False)}\n\n" \
+        'event: again\ndata: {"after_s":3}\n\n'
+    return Response(200, body, "text/event-stream; charset=utf-8", {"Cache-Control": "no-store"})
+
+
 def now_one(req):
     a = _answer_when_newer(req)
     stat = req.params.get("stat", "")
@@ -543,6 +553,7 @@ def register(router):
     router.add("/api/v1/integrations/stream-deck/plugin", GET=download, admin=("GET",))
     router.add("/api/v1/deck/now", GET=now_all, public=("GET",))
     router.add("/api/v1/deck/now/{stat}", GET=now_one, public=("GET",))
+    router.add("/api/v1/deck/live", GET=live, public=("GET",))
     router.add("/api/v1/deck/wall-connector", GET=wc_all, public=("GET",))
     router.add("/api/v1/deck/wall-connector/{connector}", GET=wc_one, public=("GET",))
     router.add("/api/v1/deck/wall-connector/{connector}/{stat}", GET=wc_stat, public=("GET",))

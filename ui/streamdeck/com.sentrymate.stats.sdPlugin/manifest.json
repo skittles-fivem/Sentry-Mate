@@ -1,7 +1,7 @@
 {
   "SDKVersion": 2,
   "Name": "Sentry Mate Stats",
-  "Version": "1.1.0.0",
+  "Version": "1.2.0.0",
   "Author": "Sentry Mate",
   "Description": "Your car's live values from Sentry Mate on Stream Deck keys: state, battery, range, charging, temperatures, tyres and more, and a Wall Connector's power, current, voltage and session energy. Read only, over HTTPS.",
   "URL": "https://github.com/skittles-fivem/sentry-mate/blob/main/docs/ui-api.md#stream-deck",

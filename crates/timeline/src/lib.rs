@@ -50,7 +50,7 @@ pub use facts::{Closed, FactsCollector, LogFacts, NotRecorded};
 pub use firmware::{FirmwareCollector, LogFirmware};
 pub use fuse::{ApiSpan, ApiState, FuseParams, Fused, GpsCross, fixes_apart, fuse, fuse_all, fuse_ordered};
 pub use read::{LogRead, MAX_LOG_SAMPLES, read_log, read_log_with};
-pub use sample::{SampleBuilder, SampleParams};
+pub use sample::{SampleBuilder, SampleParams, live_message_ids};
 pub use states::{MAX_CHARGE_CARRY_MS, MIN_ASLEEP_MS, charge_carry_ms, is_settled};
 pub use timeline::{Input, Loss, Params, RULES_VERSION, Timeline, build, charge_id, drive_id};
 pub use vin::{VinCollector, decode_vin};

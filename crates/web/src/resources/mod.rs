@@ -15,6 +15,7 @@ pub mod fleet;
 pub mod full_rebuild;
 pub mod imports;
 pub mod invoices;
+pub mod live_link;
 pub mod logs;
 pub mod mqtt;
 pub mod notices;
@@ -56,6 +57,7 @@ pub fn routes() -> Router<AppState> {
         .merge(mqtt::routes())
         .merge(certificate::routes())
         .merge(stream_deck::routes())
+        .merge(live_link::routes())
         .merge(imports::routes())
         .merge(system::routes())
         .merge(full_rebuild::routes())
