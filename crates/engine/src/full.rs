@@ -609,6 +609,8 @@ impl FullRecord {
     /// The parts of a record kept before cars had them: each car taken in at the run's start, for its reason and
     /// causes; the cars before the one under way done, the rest ended as the run did (once it ended).
     pub(crate) fn mend_parts(&mut self) {
+        // (a run of one car: its counts are the car's own)
+        let one_car = !self.all && self.cars.len() == 1;
         while self.parts.len() < self.cars.len() {
             let i = self.parts.len();
             let status = if i < self.index {
@@ -626,20 +628,38 @@ impl FullRecord {
                 taken_ms: self.started_ms,
                 reason: self.reason,
                 causes: self.causes.clone(),
-                end: status.map(|status| PartEnd {
-                    status,
-                    at_ms,
-                    logs_done: 0,
-                    logs_total: 0,
-                    logs_failed: 0,
-                    bytes_done: 0,
-                    bytes_total: 0,
-                    days_done: 0,
-                    days_total: 0,
-                    last_progress_ms: at_ms,
+                end: status.map(|status| {
+                    let ended = PartEnd {
+                        status,
+                        at_ms,
+                        logs_done: 0,
+                        logs_total: 0,
+                        logs_failed: 0,
+                        bytes_done: 0,
+                        bytes_total: 0,
+                        days_done: 0,
+                        days_total: 0,
+                        last_progress_ms: at_ms,
+                    };
+                    if !one_car {
+                        return ended;
+                    }
+                    PartEnd {
+                        logs_done: self.logs_done,
+                        logs_total: self.logs_total,
+                        logs_failed: self.logs_failed,
+                        bytes_done: self.bytes_done,
+                        bytes_total: self.bytes_total,
+                        days_done: self.days_done,
+                        days_total: self.days_total,
+                        last_progress_ms: self.last_progress_ms,
+                        ..ended
+                    }
                 }),
-                // (a car done before is not told again; one still to do is when it ends)
-                audited_end: status.is_some() && (i < self.index || self.audited_end),
+                // (what the audit log has of it, as the server before wrote it, one entry once a run ended: for a run
+                // of more cars, on no car, which tells its cars' ends too (the cars before the one under way of one
+                // still running); for a run of one car its car's, owed until the audit log has the run's end)
+                audited_end: status.is_some() && (self.audited_end || !one_car && (i < self.index || !self.running())),
             });
         }
         self.parts.truncate(self.cars.len());
@@ -3027,6 +3047,38 @@ mod tests {
         r.queue(vec![(3, Vec::new())], false, Reason::Owner, Some("b".into()), None, 25);
         let next = r.from_queue(2, "v".into(), 30).expect("a next run");
         assert!(next.all && next.hold.is_none(), "an admin's ask has it start: {:?}", next.hold);
+    }
+
+    /// A run of one car kept by the server before cars had parts, ended done before the audit log had its end: its
+    /// car's entry is still owed (with the run's counts, the car's own); one of more cars has its run's entry alone,
+    /// as before.
+    #[test]
+    fn an_old_run_of_one_car_ended_unaudited_still_owes_its_cars_entry() {
+        let old = |cars: Vec<CarId>| {
+            let mut r = FullRecord::begin(
+                1,
+                cars.into_iter().map(|c| (c, Vec::new())).collect(),
+                false,
+                Reason::Owner,
+                None,
+                None,
+                "v".into(),
+                10,
+            );
+            (r.logs_done, r.logs_total, r.logs_failed) = (40, 40, 1);
+            r.index = r.cars.len();
+            // (as the old server's last move to the next car left them)
+            (r.car_base_logs, r.car_base_failed) = (40, 1);
+            (r.status, r.finished_ms, r.audited_end) = (FullStatus::Done, Some(500), false);
+            r.parts.clear();
+            r.mend_parts();
+            r
+        };
+        let r = old(vec![5]);
+        assert!(!r.parts[0].audited_end, "the car's end is owed");
+        assert_eq!(r.parts[0].end.map(|e| (e.status, e.logs_done, e.logs_failed)), Some((FullStatus::Done, 40, 1)));
+        let r = old(vec![5, 6]);
+        assert!(r.parts.iter().all(|p| p.audited_end) && !r.audited(), "the run's own entry is owed alone");
     }
 
     #[test]
