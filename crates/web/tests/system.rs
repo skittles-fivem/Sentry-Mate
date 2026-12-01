@@ -945,6 +945,36 @@ async fn a_full_rebuild_counts_its_logs_bytes_and_days_and_the_live_stream_sends
     let _ = admin.delete("/api/v1/system/full-rebuild", json!({})).await;
 }
 
+/// On a server where no full rebuild ever ran, an admin of some cars still hears their full rebuild status change
+/// (its `version`: whether automatic full rebuilds are on, their cars out of date): the live look reads theirs again
+/// whether a run is kept or not, as the dev server does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admin_of_some_cars_hears_their_full_rebuild_status_change_with_no_run_kept() {
+    let k = seeded().await;
+    assert!(k.engine.full_rebuild_status().unwrap().is_none(), "no full rebuild ever ran");
+    let mut admin = k.s.admin().await;
+    let mut some = k.s.admin_of(&mut admin, &[k.id]).await;
+    let before = k.engine.full_rebuild_auto();
+    let live = web::live::spawn(k.s.app.clone());
+    let e = k.engine.clone();
+    let change = async move {
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        e.set_full_rebuild_auto(!before);
+    };
+    let (text, ()) = tokio::join!(some.events_for(3500), change);
+    live.abort();
+    k.engine.set_full_rebuild_auto(before);
+    let lines: Vec<&str> = text.lines().collect();
+    let autos: Vec<Value> = lines
+        .windows(3)
+        .filter(|w| w[0] == "event: job")
+        .map(|w| serde_json::from_str::<Value>(w[2].trim_start_matches("data: ")).unwrap())
+        .filter(|j| j["kind"] == "full_rebuild")
+        .map(|j| j["status"]["version"]["auto"].clone())
+        .collect();
+    assert_eq!(autos, vec![json!(before), json!(!before)], "{text}");
+}
+
 /// The audit log's `car-rebuild` sentences, newest first.
 async fn rebuild_entries(admin: &mut Client) -> Vec<String> {
     let page = ok(admin, "/api/v1/audit?limit=100").await;

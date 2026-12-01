@@ -85,12 +85,13 @@ fn asks_kept_while_a_run_was_cancelled_start_after_a_stop_between_its_end_and_th
     });
 }
 
-/// An update to a new decoding cuts a run off: started again, the run takes its own cars out of date in again (a car
-/// it switched already made again, waiting the new version's grace of its own), and no other car; the others are
-/// planned as with no run under way, each joining it held for the new version's grace (as a run of it alone would
-/// wait), seen so by an admin of that car alone.
+/// An update to a new decoding cuts a run off: started again, the run carries on its own cars still to do, and a car
+/// it switched already is done, as it would be had the run ended before the update. With automatic full rebuilds off
+/// it is offered, as every other car out of date (an admin of it alone reads their run done, whatever car kept the run
+/// going); with them on it is planned as with no run under way, joining it held for the new version's grace (as a run
+/// of it alone would wait), with every other car out of date, seen so by an admin of that car alone.
 #[test]
-fn an_update_during_a_run_plans_the_other_cars_with_their_grace() {
+fn an_update_during_a_run_plans_its_cars_switched_and_the_other_cars_with_their_grace() {
     let k = kit();
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     rt.block_on(async {
@@ -113,31 +114,76 @@ fn an_update_during_a_run_plans_the_other_cars_with_their_grace() {
         for c in [901, 903] {
             e.set_car_version(c, "decode-0.rules-0.dbc-00000000").unwrap();
         }
-        let at = engine::now_ms();
+        e.set_full_rebuild_auto(false);
         e.full_resume_for_tests();
-        // 901 taken in again waits none of the pause (it was of the cars still to do then) but the new version's
-        // grace, as a run of it planned alone would; 902, paused, keeps its turn
+        // 901 is not taken in again by the resume: its run is done, as it would be had 902 ended before the update
         let r = e.full_rebuild_status().unwrap().unwrap();
-        assert_eq!(r.cars, vec![901, 902, 901], "{r:#?}");
+        assert_eq!((r.cars.clone(), r.version.clone()), (vec![901, 902], derived_version()), "{r:#?}");
         let paused = r.parts.iter().find(|p| p.car == 902).and_then(|p| p.wait).map(|h| h.kind);
         assert_eq!(paused, Some(HoldKind::Paused), "902 still paused: {r:#?}");
-        let again = r.parts.last().unwrap();
-        assert_eq!((again.car, again.wait), (901, None), "{r:#?}");
-        let grace = again.hold.expect("901 taken in again waits its grace");
-        assert_eq!(grace.kind, HoldKind::Grace);
-        assert!(grace.until_ms.unwrap() >= at + e.full_rebuild_grace_ms(), "{grace:?}");
-        assert_eq!((r.car(), r.hold_now(at).map(|h| h.kind)), (Some(902), Some(HoldKind::Paused)), "{r:#?}");
-        // to an admin of 901 alone: a run of theirs planned by the new version, waiting its grace
         let theirs = e.full_rebuild_seen(&|c| c == 901).unwrap().expect("their run");
-        assert_eq!(theirs.hold_now(at).map(|h| h.kind), Some(HoldKind::Grace), "{theirs:#?}");
-        let r = e.full_rebuild_auto_plan(600_000).unwrap().expect("planned");
+        assert_eq!(theirs.status, FullStatus::Done, "{theirs:#?}");
+        // automatic full rebuilds off: nothing planned, 901 only offered
+        assert!(e.full_rebuild_auto_plan(600_000).unwrap().is_none());
+        assert_eq!(e.full_rebuild_status().unwrap().unwrap().cars, vec![901, 902]);
+
+        // on: 901 and 903 planned, each joining the run waiting its grace; 902, paused, keeps its turn
+        e.set_full_rebuild_auto(true);
+        let at = engine::now_ms();
+        let (r, planned) = e.full_rebuild_auto_plan(600_000).unwrap().expect("planned");
+        assert_eq!(planned, vec![901, 903]);
         assert_eq!(r.cars, vec![901, 902, 901, 903], "{r:#?}");
-        let part = r.parts.last().unwrap();
-        assert_eq!(part.hold.map(|h| h.kind), Some(HoldKind::Grace), "{part:#?}");
-        // to an admin of 903 alone: their run, waiting its grace (and the paused run of other cars is not theirs)
-        let theirs = e.full_rebuild_seen(&|c| c == 903).unwrap().expect("their run");
-        let now = theirs.started_ms + 1;
-        assert_eq!(theirs.hold_now(now).map(|h| h.kind), Some(HoldKind::Grace), "{theirs:#?}");
+        for part in &r.parts[2..] {
+            assert_eq!(part.wait, None, "{part:#?}");
+            let grace = part.hold.expect("a car planned waits its grace");
+            assert_eq!(grace.kind, HoldKind::Grace);
+            assert!(grace.until_ms.unwrap() >= at + 600_000, "{grace:?}");
+        }
+        assert_eq!((r.car(), r.hold_now(at).map(|h| h.kind)), (Some(902), Some(HoldKind::Paused)), "{r:#?}");
+        // to an admin of 901 or 903 alone: their run, planned by the new version, waiting its grace (and the paused
+        // run of other cars is not theirs)
+        for car in [901, 903] {
+            let theirs = e.full_rebuild_seen(&|c| c == car).unwrap().expect("their run");
+            let now = theirs.started_ms + 1;
+            assert_eq!(theirs.hold_now(now).map(|h| h.kind), Some(HoldKind::Grace), "{theirs:#?}");
+        }
+        assert!(e.full_rebuild_auto_plan(600_000).unwrap().is_none(), "planned once");
+        e.idle().await;
+    });
+}
+
+/// A new version's plan takes each car on its own: a car whose stored data is being re-dated is planned once that is
+/// done, and never holds back the plan of another car (whose admins would read when the re-dating ended from when
+/// their car was planned, and its grace counted from then); each car is planned once.
+#[test]
+fn a_cars_re_dating_holds_back_the_new_versions_plan_of_that_car_alone() {
+    let k = kit();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    rt.block_on(async {
+        let e = Engine::new(k.db.clone(), k.store.clone(), Options::default());
+        e.start().unwrap();
+        e.set_full_rebuild_auto(true);
+        for c in [901, 902] {
+            e.set_car_version(c, "decode-0.rules-0.dbc-00000000").unwrap();
+        }
+        let job = "car/902/rezone/tesla_api";
+        k.db.kv().put("engine", job, b"{}").unwrap();
+        let (r, planned) = e.full_rebuild_auto_plan(600_000).unwrap().expect("901 planned");
+        assert_eq!((planned, r.cars.clone()), (vec![901], vec![901]), "{r:#?}");
+        let (first, id) = (r.parts[0].clone(), r.id);
+        // (902 still re-dated: nothing planned, 901 left as it was)
+        let waits = e.full_rebuild_auto_plan(600_000);
+        assert!(matches!(waits, Err(engine::full::StartError::Rezoning(902))), "{waits:?}");
+        assert_eq!(e.full_rebuild_status().unwrap().unwrap().parts, vec![first.clone()]);
+        k.db.kv().delete("engine", job).unwrap();
+        let (r, planned) = e.full_rebuild_auto_plan(600_000).unwrap().expect("902 planned");
+        assert_eq!((planned, r.cars.clone(), r.id), (vec![902], vec![901, 902], id), "{r:#?}");
+        assert_eq!(r.parts[0], first, "901's plan untouched by 902's");
+        assert!(r.parts[1].hold.is_some_and(|h| h.kind == HoldKind::Grace), "{r:#?}");
+        assert!(e.full_rebuild_auto_plan(600_000).unwrap().is_none(), "each car planned once");
+        // what an admin of 901 alone reads is a run of 901 alone, planned when it was
+        let theirs = e.full_rebuild_seen(&|c| c == 901).unwrap().expect("their run");
+        assert_eq!((theirs.cars.clone(), theirs.started_ms), (vec![901], first.taken_ms), "{theirs:#?}");
         e.idle().await;
     });
 }

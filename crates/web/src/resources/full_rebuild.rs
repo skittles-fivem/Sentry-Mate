@@ -821,15 +821,15 @@ pub fn watch_once(app: &AppState) {
     // a wait that ended: the worker goes on
     e.full_rebuild_tick();
     // a new version's: planned once per version (one that failed or was cancelled is offered, not run again)
-    let stale = e.version_stale();
+    // (each car once, on its own: one whose data is being re-dated at a later look, never holding back the others)
     match e.full_rebuild_auto_plan(e.full_rebuild_grace_ms()) {
-        Ok(Some(r)) => {
+        Ok(Some((r, planned))) => {
             // (on the engine's clock, which the plan's wait was set by: its grace is told as the length set, counted
             // from the plan)
             let now = engine::now_ms();
             // each car's on the car, as a run of it alone would be planned: that run's causes (naming no one: the
             // car's admins read it) and its wait
-            for c in stale {
+            for c in planned {
                 let Some(v) = engine::full_view::seen_by(&r, &|x| x == c).filter(FullRecord::running) else { continue };
                 let summary = planned_words(&app.car_name(c), &v, now, true);
                 let details = crate::ctx::audit_details(Some(&target("car", Some(c), "")), &summary);
@@ -850,7 +850,7 @@ pub fn watch_once(app: &AppState) {
             tracing::info!("full rebuild of {} planned: {why}", of_words(app, &r));
         }
         Ok(None) => {}
-        // planned at the next look, once the re-dating is done
+        // planned at a later look, once the re-dating is done
         Err(StartError::Rezoning(car)) => {
             tracing::info!("the full rebuild a new version calls for waits for the re-dating of car {car}'s data")
         }
@@ -1046,7 +1046,7 @@ mod tests {
                     e.full_rebuild_edit_for_tests(|r| r.when_at(*w)).expect("a run");
                 }
                 Ev::Cancel => {
-                    e.full_rebuild_edit_for_tests(|r| r.cancel = true).expect("a run");
+                    e.full_rebuild_edit_for_tests(|r| r.cancel_at(t)).expect("a run");
                 }
                 Ev::End(status) => {
                     if *status == FullStatus::Failed {
@@ -1141,6 +1141,25 @@ mod tests {
         let mut solo = vec![(0, Ev::Ask(&[1], false))];
         solo.extend(car_at(1));
         solo.push((8, Ev::End(FullStatus::Done)));
+        same_as_alone(&mixed, &solo);
+    }
+
+    /// A run cancelled while their car waits its turn behind another car: theirs reads cancelled at once, whatever
+    /// that car does until the run ends (a switch that touched it is finished first), as a run of theirs alone,
+    /// queued, would end.
+    #[test]
+    fn a_run_cancelled_before_their_cars_turn_reads_as_theirs_cancelled_at_once() {
+        // cancelled while the other car is switching: the run ends once its switch is done
+        let mut mixed = vec![(0, Ev::Ask(&[2, 1], false)), (7, Ev::Cancel)];
+        mixed.extend(car_at(1));
+        mixed.push((10, Ev::End(FullStatus::Cancelled)));
+        let solo = vec![(0, Ev::Ask(&[1], false)), (7, Ev::Cancel), (7, Ev::End(FullStatus::Cancelled))];
+        same_as_alone(&mixed, &solo);
+        // cancelled while the other car decodes: the run ends at the worker's next step
+        let mut mixed = vec![(0, Ev::Ask(&[2, 1], false)), (3, Ev::Cancel)];
+        mixed.extend(car_at(1).into_iter().take(3));
+        mixed.push((5, Ev::End(FullStatus::Cancelled)));
+        let solo = vec![(0, Ev::Ask(&[1], false)), (3, Ev::Cancel), (3, Ev::End(FullStatus::Cancelled))];
         same_as_alone(&mixed, &solo);
     }
 

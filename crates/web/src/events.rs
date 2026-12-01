@@ -83,7 +83,7 @@ pub enum Event {
     /// The newest item of each connection's ring ([`model::feed`]): sent as `feed` `{ seqs }` only to admins who see
     /// every car (the rings are about any car; an admin of some cars has no connection feeds).
     Feed { newest: Arc<Vec<model::feed::Newest>> },
-    /// A look at the full rebuild ([`crate::live`]), at each look while one is kept, whatever changed: each stream of
+    /// A look at the full rebuild ([`crate::live`]), at each look at the jobs, whatever changed: each stream of
     /// an admin of some cars reads their own status again and sends it when it changed. Their frames follow changes of
     /// their own view alone, at the looks' own pace, never the `job` event of every car's run (which goes out when any
     /// car's progress moves: their own change sent at once only while a car they may not see is busy).

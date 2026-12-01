@@ -1288,7 +1288,7 @@ fn a_restart_after_a_version_rebuild_ended_does_nothing() {
         let car = the_car(&k);
         assert!(k.engine.full_rebuild_auto_plan(0).unwrap().is_none(), "nothing out of date: nothing planned");
         k.engine.set_car_version(car, "decode-3.rules-1.dbc-00000000").unwrap();
-        let planned = k.engine.full_rebuild_auto_plan(0).unwrap().expect("planned");
+        let planned = k.engine.full_rebuild_auto_plan(0).unwrap().expect("planned").0;
         assert_eq!(planned.reason, engine::full::Reason::Version);
         assert!(planned.causes.iter().any(|c| c.text.contains("positions are worked out differently")));
         assert!(planned.causes.iter().all(|c| c.code == "server_update"), "{:?}", planned.causes);
@@ -1336,7 +1336,7 @@ fn two_version_changes_in_one_update_give_one_rebuild() {
         k.engine.idle().await;
         let car = the_car(&k);
         k.engine.set_car_version(car, "decode-1.rules-1.dbc-00000000").unwrap();
-        let planned = k.engine.full_rebuild_auto_plan(0).unwrap().expect("planned");
+        let planned = k.engine.full_rebuild_auto_plan(0).unwrap().expect("planned").0;
         let links: Vec<&str> = planned.causes.iter().filter_map(|c| c.link.as_deref()).collect();
         assert_eq!(
             links,
@@ -1394,7 +1394,7 @@ fn a_planned_full_rebuild_can_be_started_now_put_off_or_paused() {
         k.engine.idle().await;
         let car = the_car(&k);
         k.engine.set_car_version(car, "decode-3.rules-2.dbc-00000000").unwrap();
-        let planned = k.engine.full_rebuild_auto_plan(60_000).unwrap().expect("planned");
+        let planned = k.engine.full_rebuild_auto_plan(60_000).unwrap().expect("planned").0;
         let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
         assert!(planned.held(now()), "{planned:#?}");
         assert_eq!(planned.hold_now(now()).unwrap().kind, engine::full::HoldKind::Grace);

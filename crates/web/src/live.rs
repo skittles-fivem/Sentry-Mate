@@ -130,13 +130,11 @@ impl Watcher {
         let mut out: Vec<(Topic, Out)> = Vec::new();
         if self.clock() >= self.due.jobs {
             let t0 = self.clock();
-            let (job_out, full_kept) = jobs(app, &e);
-            out.extend(job_out);
-            // (each look while a full rebuild is kept, changed or not: an admin of some cars reads theirs again at this
-            // pace alone, never when another car's progress moves, [`Event::FullRebuildLook`])
-            if full_kept {
-                app.events.publish(Event::FullRebuildLook);
-            }
+            out.extend(jobs(app, &e));
+            // (each look, changed or not, a full rebuild kept or none: an admin of some cars reads theirs again at
+            // this pace alone, never when another car's progress moves, [`Event::FullRebuildLook`]; with none kept
+            // their status still changes, its `version`: their cars out of date, whether automatic rebuilds are on)
+            app.events.publish(Event::FullRebuildLook);
             self.due.jobs = next(t0, self.clock(), JOB_GAP_MS);
         }
         if self.clock() >= self.due.invoices {
@@ -207,12 +205,10 @@ fn job(kind: &'static str, id: &str, status: Value) -> (Topic, Out) {
     (Topic::Job(kind, id.to_string()), ("job", None, true, kind == "invoices", data))
 }
 
-/// The jobs as their status endpoints give them, and whether a full rebuild's record is kept (one ran once).
-fn jobs(app: &AppState, e: &Arc<Engine>) -> (Vec<(Topic, Out)>, bool) {
+/// The jobs as their status endpoints give them.
+fn jobs(app: &AppState, e: &Arc<Engine>) -> Vec<(Topic, Out)> {
     let mut out = Vec::new();
-    let mut full_kept = false;
     if let Ok(r) = e.full_rebuild_status() {
-        full_kept = r.is_some();
         let status = crate::resources::full_rebuild::status_json(e, r.as_ref(), app.now());
         out.push(job("full_rebuild", "", status));
     }
@@ -226,7 +222,7 @@ fn jobs(app: &AppState, e: &Arc<Engine>) -> (Vec<(Topic, Out)>, bool) {
     for (id, v) in crate::resources::imports::views_now(app) {
         out.push(job("import", &id, v));
     }
-    (out, full_kept)
+    out
 }
 
 /// The Supercharger invoices' fetching, per input.

@@ -34,10 +34,12 @@
 //! alone, and a full rebuild is offered (or run by itself, the server's choice: the web side's).
 //!
 //! **At most once per version, never stacked** ([`Engine::full_rebuild_auto_plan`]): the one a new version calls
-//! for is planned once (noted `engine` / `full-auto`: a plain restart plans nothing), with a grace before it starts
-//! (start now, tonight or pause: [`Engine::full_rebuild_when`]). A car's new version is noted only when its switch is
-//! done. A restart under way carries on where it was; one after an update that changed the version again takes the
-//! cars that are now out of date into the same run ([`Engine::full_resume`]). An admin's ask while one runs joins it
+//! for is planned once, each car on its own (noted `engine` / `full-auto`, and `full-auto-cars` while a car's
+//! re-dating holds its plan back: a plain restart plans nothing), with a grace before it starts (start now, tonight or
+//! pause: [`Engine::full_rebuild_when`]). A car's new version is noted only when its switch is done. A restart under
+//! way carries on where it was; one after an update that changed the version again carries its cars still to do on in
+//! the same run, and the other cars now out of date join it as they are planned ([`Engine::full_resume`]). An admin's
+//! ask while one runs joins it
 //! (its cars added, its cause noted): one run, never two back to back. Each run says why it runs ([`Cause`]) and is
 //! kept in the rebuilds' history when it ends ([`crate::history`]).
 
@@ -81,6 +83,9 @@ const NOTE_EVERY_MS: u64 = 2_000;
 pub const FULL_RUN_LOGS: usize = 3_000;
 /// The version whose automatic full rebuild was planned (once per version).
 const AUTO_KEY: &str = "full-auto";
+/// The cars whose automatic full rebuild was planned for a version (with that version) while another car out of date
+/// waited for a re-dating of its data: each car is planned once, on its own ([`Engine::full_rebuild_auto_plan`]).
+const AUTO_CARS_KEY: &str = "full-auto-cars";
 /// How long a new version's full rebuild waits before it starts by itself (an admin can start it now, put it off
 /// until tonight or pause it meanwhile).
 pub const AUTO_GRACE_MS: u64 = 10 * 60_000;
@@ -348,6 +353,24 @@ pub struct PartEnd {
     pub days_total: u64,
     /// The run's last progress when it ended (the car's own).
     pub last_progress_ms: u64,
+}
+
+impl PartEnd {
+    /// A car still to do, cancelled at `now` before its turn: nothing of it done.
+    fn cancelled_at(now: u64) -> PartEnd {
+        PartEnd {
+            status: FullStatus::Cancelled,
+            at_ms: now,
+            logs_done: 0,
+            logs_total: 0,
+            logs_failed: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            days_done: 0,
+            days_total: 0,
+            last_progress_ms: now,
+        }
+    }
 }
 
 /// What a car's history looked like when its shadow was started, to tell what changed meanwhile.
@@ -872,23 +895,20 @@ impl FullRecord {
         let index = self.index;
         for (i, p) in self.parts.iter_mut().enumerate().skip(index) {
             if p.end.is_none() {
-                p.end = Some(if i == index {
-                    current
-                } else {
-                    PartEnd {
-                        status: FullStatus::Cancelled,
-                        at_ms: now,
-                        logs_done: 0,
-                        logs_total: 0,
-                        logs_failed: 0,
-                        bytes_done: 0,
-                        bytes_total: 0,
-                        days_done: 0,
-                        days_total: 0,
-                        last_progress_ms: now,
-                    }
-                });
+                p.end = Some(if i == index { current } else { PartEnd::cancelled_at(now) });
             }
+        }
+    }
+
+    /// An admin who sees every car asks it to stop at `now`: the car under way stops at its worker's next step (a
+    /// switch that touched the car is finished first), and each car after it, still to do, ends cancelled now, as a
+    /// run of that car alone, waiting for its turn, would end at once. So when a car's run ends never tells what the
+    /// car under way was doing (paused, decoding or switching).
+    pub fn cancel_at(&mut self, now: u64) {
+        self.mend_parts();
+        self.cancel = true;
+        for p in self.parts.iter_mut().skip(self.index + 1).filter(|p| p.end.is_none()) {
+            p.end = Some(PartEnd::cancelled_at(now));
         }
     }
 
@@ -1729,23 +1749,47 @@ impl Engine {
     /// can start it now, put it off until tonight or pause it meanwhile). Nothing when automatic full rebuilds are
     /// off, no car is out of date, or it was planned for this version already (a plain restart, or after it ended,
     /// failed or was cancelled: a failed one is offered again, not retried). A run under way takes the cars in
-    /// instead (see [`Engine::full_rebuild_for`]). Returns the run it planned.
-    pub fn full_rebuild_auto_plan(&self, grace_ms: u64) -> Result<Option<FullRecord>, StartError> {
+    /// instead (see [`Engine::full_rebuild_for`]). Each car is planned on its own: a car whose stored data is being
+    /// re-dated is planned at a later look, once that is done, and never holds back the plan of the others (whose
+    /// admins would read when another car's re-dating ended from when theirs was planned). Returns the run it
+    /// planned and the cars it planned now (`Err(Rezoning)`: none, every car left waits for its re-dating).
+    pub fn full_rebuild_auto_plan(&self, grace_ms: u64) -> Result<Option<(FullRecord, Vec<CarId>)>, StartError> {
         let stale = self.version_stale();
         if stale.is_empty() || !self.full_rebuild_auto() {
             return Ok(None);
         }
+        let db = &self.inner.db;
         let now_v = derived_version();
-        if records::get::<String>(&self.inner.db, NS, AUTO_KEY)?.as_deref() == Some(now_v.as_str()) {
+        if records::get::<String>(db, NS, AUTO_KEY)?.as_deref() == Some(now_v.as_str()) {
             return Ok(None);
         }
-        let every = crate::query::all_cars(self).map_err(|e| crate::Error::Other(e.to_string()))?.len() == stale.len();
-        let hold = (grace_ms > 0).then(|| Hold { kind: HoldKind::Grace, until_ms: Some(now_ms() + grace_ms) });
-        // (each car's own causes: a run of some of them alone says only theirs)
-        let asks = stale.iter().map(|c| (*c, self.stale_causes(&[*c]))).collect();
-        let r = self.full_rebuild_for(asks, every, Reason::Version, None, hold)?;
-        records::put(&self.inner.db, NS, AUTO_KEY, &now_v)?;
-        Ok(Some(r))
+        // (the cars planned for this version already, while another waited for its re-dating)
+        let mut planned = match records::get::<(String, Vec<CarId>)>(db, NS, AUTO_CARS_KEY)? {
+            Some((v, cars)) if v == now_v => cars,
+            _ => Vec::new(),
+        };
+        let (waiting, ready): (Vec<CarId>, Vec<CarId>) =
+            stale.iter().copied().filter(|c| !planned.contains(c)).partition(|c| self.rezone_pending(*c));
+        let mut run = None;
+        if !ready.is_empty() {
+            let every =
+                crate::query::all_cars(self).map_err(|e| crate::Error::Other(e.to_string()))?.len() == ready.len();
+            let hold = (grace_ms > 0).then(|| Hold { kind: HoldKind::Grace, until_ms: Some(now_ms() + grace_ms) });
+            // (each car's own causes: a run of some of them alone says only theirs)
+            let asks = ready.iter().map(|c| (*c, self.stale_causes(&[*c]))).collect();
+            run = Some(self.full_rebuild_for(asks, every, Reason::Version, None, hold)?);
+            planned.extend(&ready);
+        }
+        if waiting.is_empty() {
+            records::put(db, NS, AUTO_KEY, &now_v)?;
+        } else if run.is_some() {
+            records::put(db, NS, AUTO_CARS_KEY, &(now_v.clone(), planned))?;
+        }
+        match (run, waiting.first()) {
+            (Some(r), _) => Ok(Some((r, ready))),
+            (None, Some(c)) => Err(StartError::Rezoning(*c)),
+            (None, None) => Ok(None),
+        }
     }
 
     /// Why the history of these cars is out of date: each change between the version it was made with and this
@@ -1770,7 +1814,7 @@ impl Engine {
         if !r.running() {
             return Ok(false);
         }
-        r.cancel = true;
+        r.cancel_at(now_ms());
         let (job, worker) = {
             let f = lock(&self.inner.full);
             (f.job.clone(), f.worker)
@@ -1985,10 +2029,11 @@ impl Engine {
     }
 
     /// Carries on with a full rebuild a restart cut off (from [`Engine::start`], after [`Engine::check_versions`]),
-    /// unless it waits. After an update that changed the decoding again, the same run takes the version on: the cars
-    /// it switched already (made with the old decoding) are added to its cars again, the car under way starts again,
-    /// and the change is noted with its causes on its cars. One run, never a second after it: the other cars now out
-    /// of date join it as a new version's plan has them join ([`Engine::full_rebuild_auto_plan`]).
+    /// unless it waits. After an update that changed the decoding again, the same run takes the version on: the car
+    /// under way starts again (one being switched is finished, then made again after the others), and the change is
+    /// noted with its causes on its cars still to do. One run, never a second after it: the cars it switched already
+    /// and the other cars now out of date join it as a new version's plan has them join
+    /// ([`Engine::full_rebuild_auto_plan`]), as they would had it ended before the update.
     pub(crate) fn full_resume(&self) {
         let now_v = derived_version();
         let run = {
@@ -2016,11 +2061,14 @@ impl Engine {
                 tracing::error!("full rebuild: its record could not be written: {err}");
             }
             if r.version != now_v {
-                // its own cars (each with its own causes, noted on it: a car still to do is not taken in again, one
-                // it switched already is added again waiting the new version's grace, as a run of it planned alone
-                // would); the other cars out of date are planned as with no run under way
-                // ([`Engine::full_rebuild_auto_plan`]: they join it, each waiting its grace), or offered
-                let stale: Vec<CarId> = self.version_stale().into_iter().filter(|c| r.cars.contains(c)).collect();
+                // its own cars still to do (each with its own causes, noted on it: never taken in again); a car it
+                // switched already is done, as it would be had the run ended before the update: it is planned as with
+                // no run under way ([`Engine::full_rebuild_auto_plan`]: only while automatic full rebuilds are on,
+                // joining it waiting its grace, its plan in the audit log), or offered, as every other car out of
+                // date. So whether another car kept the run going over the update never decides what is done of it
+                let pending =
+                    |c: &CarId| r.cars.iter().zip(&r.parts).skip(r.index).any(|(x, p)| x == c && p.end.is_none());
+                let stale: Vec<CarId> = self.version_stale().into_iter().filter(pending).collect();
                 let now = now_ms();
                 let grace = self.full_rebuild_grace_ms();
                 let hold = (grace > 0).then(|| Hold { kind: HoldKind::Grace, until_ms: Some(now + grace) });
@@ -3352,6 +3400,31 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// A run asked to stop ends its cars after the one under way cancelled at once, as a run of each alone waiting for
+    /// its turn would end; the car under way ends with the run (its switch finished first), and the run reaching a
+    /// car cancelled so does not make it the run's car to a viewer of it alone.
+    #[test]
+    fn a_cancel_ends_the_cars_waiting_their_turn_at_once() {
+        let asks = vec![(2, Vec::new()), (1, Vec::new()), (3, Vec::new())];
+        let mut r = FullRecord::begin(1, asks, false, Reason::Owner, None, None, "v".into(), 10);
+        r.phase_at(Phase::Switching, 20);
+        r.cancel_at(30);
+        assert!(r.cancel && r.running());
+        assert_eq!(r.parts[0].end, None, "the car under way ends with the run");
+        for p in &r.parts[1..] {
+            assert_eq!(p.end.map(|e| (e.status, e.at_ms)), Some((FullStatus::Cancelled, 30)), "{p:#?}");
+        }
+        assert!(!r.makes_at(1, 31) && !r.will_make_at(1, 31, || false));
+        // the switch is done (later), then the run ends
+        r.next_car_at(90);
+        let seen = crate::full_view::seen_by(&r, &|c| c == 1).expect("their run");
+        assert_eq!((seen.status, seen.finished_ms, seen.car_started_ms), (FullStatus::Cancelled, Some(30), 10));
+        r.end_at(FullStatus::Cancelled, 100);
+        assert_eq!(r.parts[1].end.map(|e| e.at_ms), Some(30), "{r:#?}");
+        let seen = crate::full_view::seen_by(&r, &|c| c == 1).expect("their run");
+        assert_eq!((seen.status, seen.finished_ms, seen.car_started_ms), (FullStatus::Cancelled, Some(30), 10));
     }
 
     /// An ask kept while a run is being cancelled is credited to whoever asked: the run being cancelled stays its

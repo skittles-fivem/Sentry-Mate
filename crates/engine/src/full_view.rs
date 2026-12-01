@@ -16,7 +16,8 @@
 //! - a car of theirs taken in after the last of theirs ended starts another run of theirs ([`segments`]): what came
 //!   before it is a past run, in their history, as it would be;
 //! - a run that ends before their car's turn ended theirs cancelled, when it ended (a failure is only theirs when it
-//!   was their car's);
+//!   was their car's); a run asked to stop ended theirs then, whatever the car under way does until the run ends
+//!   ([`FullRecord::cancel_at`]);
 //! - asks taken while a run is being cancelled ([`FullRecord::queued`]) are a run of their own, queued, when none of
 //!   theirs is under way;
 //! - a run kept by the server before cars had parts (their parts made up with the run's start and causes, any car's:
@@ -134,7 +135,12 @@ fn project(r: &FullRecord, seg: &[usize]) -> FullRecord {
             let k = parts.iter().position(|p| p.end.is_none()).unwrap_or(parts.len());
             (k, seg.get(k) == Some(&r.index) && r.running(), FullStatus::Running, None)
         }
-        Some((k, e)) => (k, seg.get(k) == Some(&r.index) && e.status != FullStatus::Done, e.status, Some(e.at_ms)),
+        // (their car the run ended on: a car cancelled before its turn, when the run was asked to stop, is not the
+        // run's even once the run reaches it, [`FullRecord::cancel_at`])
+        Some((k, e)) => {
+            let on = seg.get(k) == Some(&r.index) && r.finished_ms == Some(e.at_ms);
+            (k, on && e.status != FullStatus::Done, e.status, Some(e.at_ms))
+        }
     };
     let before = sums(&parts[..k.min(parts.len())]);
     v.index = k;
