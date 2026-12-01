@@ -30,6 +30,9 @@ pub(crate) const OLD_LOG_MS: u64 = 10 * 60_000;
 const READINGS_KEPT: usize = 4;
 /// An API input's newest samples looked at at most: the Now wants the newest values only.
 const API_SAMPLES: usize = 600;
+/// The inputs' pieces of data waiting at most: past it the oldest is left to the pipeline (it brings the Now only
+/// older values than those queued after it).
+pub(crate) const ITEMS_KEPT: usize = 256;
 
 /// One piece of data for the fast path.
 enum Item {
@@ -59,6 +62,10 @@ pub struct LiveStats {
     /// one of the same key came first, the car unknown yet).
     pub logs_read: u64,
     pub logs_skipped: u64,
+    /// Inputs' pieces of data left to the pipeline because the queue was full ([`ITEMS_KEPT`]).
+    pub items_dropped: u64,
+    /// Pieces of data whose work failed or panicked (the fast path goes on with the next).
+    pub failed: u64,
     /// From a log's arrival to its Now on the live stream (ms): the last, and the most since the server started.
     pub last_log_ms: Option<u64>,
     pub max_log_ms: u64,
@@ -78,6 +85,8 @@ pub(crate) struct Live {
     stats: Mutex<LiveStats>,
     /// Per car, the drive or charge its newest values show going on ([`Live::activity`]).
     activity: Mutex<HashMap<CarId, Activity>>,
+    /// Tests: the work of this many next pieces of data panics.
+    pub(crate) panic_next: std::sync::atomic::AtomicU64,
 }
 
 /// What a car does now by its newest values.
@@ -249,7 +258,17 @@ impl Engine {
             return;
         }
         self.inner.outstanding.fetch_add(1, Ordering::SeqCst);
-        lock(&self.inner.live.queue).items.push_back(item);
+        let dropped = {
+            let mut q = lock(&self.inner.live.queue);
+            q.items.push_back(item);
+            let over = q.items.len().saturating_sub(ITEMS_KEPT);
+            q.items.drain(..over);
+            over as u64
+        };
+        if dropped > 0 {
+            self.inner.outstanding.fetch_sub(dropped, Ordering::SeqCst);
+            lock(&self.inner.live.stats).items_dropped += dropped;
+        }
         self.live_drain();
     }
 
@@ -370,7 +389,21 @@ impl Engine {
 }
 
 /// Drains the fast path's queue: the newest log of each key first (a car's Now), then the inputs' values, in turn.
+/// A piece of data whose work panics counts as failed and the next one goes on: the queue is never left marked as
+/// drained by a thread that is gone.
 fn drain(weak: &Weak<Inner>) {
+    // (should the thread end by a panic all the same, the next piece of data starts another)
+    struct Draining<'a>(&'a Weak<Inner>);
+    impl Drop for Draining<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking()
+                && let Some(inner) = self.0.upgrade()
+            {
+                lock(&inner.live.queue).draining = false;
+            }
+        }
+    }
+    let _draining = Draining(weak);
     loop {
         let Some(inner) = weak.upgrade() else { return };
         let e = Engine { inner };
@@ -386,14 +419,122 @@ fn drain(weak: &Weak<Inner>) {
             }
         };
         let Some((log, item)) = next else { return };
-        let r = match (log, item) {
-            (Some((key, name, at)), _) => e.live_log(&key, &name, at),
-            (None, Some(item)) => e.live_item(item),
-            (None, None) => Ok(()),
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let p = &e.inner.live.panic_next;
+            let n = p.load(Ordering::SeqCst);
+            if n > 0 && p.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                std::panic::resume_unwind(Box::new("a test's panic"));
+            }
+            match (log, item) {
+                (Some((key, name, at)), _) => e.live_log(&key, &name, at),
+                (None, Some(item)) => e.live_item(item),
+                (None, None) => Ok(()),
+            }
+        }));
+        let failed = match r {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(err.to_string()),
+            Err(p) => {
+                let why =
+                    p.downcast_ref::<&str>().map(|s| (*s).to_string()).or_else(|| p.downcast_ref::<String>().cloned());
+                Some(format!("panicked: {}", why.unwrap_or_default()))
+            }
         };
-        if let Err(err) = r {
-            tracing::debug!("live fast path: {err}");
+        if let Some(why) = failed {
+            tracing::warn!("live fast path: {why}");
+            lock(&e.inner.live.stats).failed += 1;
         }
         e.inner.outstanding.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn kit() -> (tempfile::TempDir, Engine, CarId) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+        let car = db
+            .create_car(model::Car {
+                id: 0,
+                name: "Fast".into(),
+                vehicle_keys: Vec::new(),
+                preferred_key: None,
+                vin: None,
+                profile_setting: None,
+                time_zone: "UTC".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: 0,
+                inputs: Default::default(),
+            })
+            .unwrap()
+            .id;
+        let e = Engine::new(db, ingest::Store::new(data.join("can"), v), crate::Options::default());
+        (dir, e, car)
+    }
+
+    fn reading(t_ms: u64, outside: f64) -> Sample {
+        Sample { t_ms, outside_temp_c: Some(outside), ..Sample::default() }
+    }
+
+    /// Waits (a few seconds at most) for the fast path to have no piece of data left; whether it got there.
+    fn drained(e: &Engine) -> bool {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while e.inner.outstanding.load(Ordering::SeqCst) > 0 {
+            if std::time::Instant::now() > until {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
+    }
+
+    fn now_at(e: &Engine, car: CarId) -> Option<u64> {
+        e.db().entry(car).unwrap().and_then(|x| x.summary.now).map(|n| n.at_ms)
+    }
+
+    #[test]
+    fn a_piece_of_data_whose_work_panics_leaves_the_fast_path_running_for_the_next() {
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() / 1_000 * 1_000 - 5_000;
+        e.inner.live.panic_next.store(1, Ordering::SeqCst);
+        e.live_points(Input::TeslaApi, car, &[reading(t - 1_000, 1.0)]);
+        e.live_points(Input::TeslaApi, car, &[reading(t, 2.0)]);
+        assert!(drained(&e), "the fast path stopped: {} pieces wait", e.inner.outstanding.load(Ordering::SeqCst));
+        assert!(!lock(&e.inner.live.queue).draining);
+        assert_eq!(now_at(&e, car), Some(t));
+        assert_eq!(e.live_stats().failed, 1);
+        // and later data still goes through
+        e.live_points(Input::TeslaApi, car, &[reading(t + 1_000, 3.0)]);
+        assert!(drained(&e));
+        assert_eq!(now_at(&e, car), Some(t + 1_000));
+    }
+
+    #[test]
+    fn the_queue_of_an_input_s_data_stays_bounded_while_the_now_is_held() {
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() / 1_000 * 1_000 - 600_000;
+        let n = ITEMS_KEPT as u64 + 50;
+        {
+            // the car's Now held (its merge waits): the data piles up
+            let l = e.now_lock(car);
+            let _held = lock(&l);
+            for i in 0..n {
+                e.live_points(Input::TeslaApi, car, &[reading(t + i * 1_000, i as f64)]);
+            }
+            assert!(lock(&e.inner.live.queue).items.len() <= ITEMS_KEPT);
+            assert!(e.inner.outstanding.load(Ordering::SeqCst) <= ITEMS_KEPT as u64 + 1);
+            assert!(e.live_stats().items_dropped >= 49, "{:?}", e.live_stats());
+        }
+        assert!(drained(&e));
+        // the newest data is kept
+        assert_eq!(now_at(&e, car), Some(t + (n - 1) * 1_000));
     }
 }
