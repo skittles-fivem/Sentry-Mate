@@ -3,6 +3,8 @@ health, the network and the Wall Connector report, next to an admin who sees eve
 
 from __future__ import annotations
 
+import json
+
 from .helpers import ServerCase
 from .test_live import read_events
 
@@ -694,8 +696,10 @@ class SomeCarsPaused(ServerCase):
 
     def test_8a3_a_pause_is_of_the_cars_still_to_do_when_it_was_chosen(self):
         """A run paused by an admin who sees every car: their ask for their car, not in it then, reads as a run of their
-        car alone started by that ask (never paused: it goes first, the paused car after it); their car in the run when
-        it was paused reads as their car's run alone paused (the server's per-car wait, engine::full::CarPart::wait)."""
+        car alone started by that ask, waiting for its turn (queued, never paused: the paused car keeps its turn, and
+        that their car waits is all they read of it), then run once the other car's turn is done after it is started
+        again; their car in the run when it was paused reads as their car's run alone paused (the server's per-car
+        wait, engine::full::CarPart::wait)."""
         from mockapi.conventions import Req
         from mockapi.resources import fullrebuild as fr
         app, st = self.server.app, self.server.app.store
@@ -725,18 +729,27 @@ class SomeCarsPaused(ServerCase):
             app.clock.advance(20_000)
             mine = self.a.json("POST", "/api/v1/cars/c1/full-rebuild", {"confirm_password": "made-up-pass-9"},
                                expect=202)
-            self.assertEqual((mine["state"], mine["hold"], mine["joined"]), ("running", None, False), mine)
+            self.assertEqual((mine["state"], mine["phase"], mine["hold"], mine["joined"], mine["worker_alive"]),
+                             ("running", "queued", None, False, None), mine)
+            self.assertNotIn('"c2"', json.dumps(mine))
             asked = next(p["taken_ms"] for p in fr._parts(mixed) if p["car"] == "c1")
             every = self.c.get(sys)
-            self.assertEqual((every["car"], every["hold"]), ("c1", None), every)
-            solo = fr._job(["c1"], "car", "owner", "fleet", asked)
+            self.assertEqual((every["car"], every["hold"]["kind"]), ("c2", "paused"), every)
+            # while the pause lasts their car waits for its turn, nothing of what they read moving
+            first = seen(mixed, asked)
+            self.assertEqual((first["phase"], first["hold"], first["percent"]), ("queued", None, 0), first)
             for at in range(asked, asked + 2 * per, per // 6):
+                self.assertEqual(seen(mixed, at), first, f"at {at - asked} ms")
+            # started again: the other car goes on where it was, then theirs, read as a run of theirs alone that
+            # waited for the server's one worker
+            app.clock.advance(per)
+            self.c.json("PATCH", sys, {"when": "now"})
+            turn = fr._slots(mixed)[mixed["cars"].index("c1")]
+            solo = dict(fr._job(["c1"], "car", "owner", "fleet", asked), slots=[turn])
+            for at in range(asked, turn + 2 * per, per // 6):
                 v, w = seen(mixed, at), seen(solo, at)
                 self.assertEqual(v, w, f"at {at - asked} ms")
-            # then the other car waits its pause again
-            self.assertEqual(seen(mixed, asked + 2 * per)["state"], "done")
-            app.clock.advance(per + 1)
-            self.assertEqual(self.c.get(sys)["hold"]["kind"], "paused")
+            self.assertEqual(seen(mixed, turn + per)["state"], "done")
 
             # their car in the run when it was paused
             t0 = app.clock.now()
@@ -751,5 +764,35 @@ class SomeCarsPaused(ServerCase):
                 v, w = seen(mixed, at), seen(solo, at)
                 self.assertEqual(v, w, f"at {at - paused_at} ms")
                 self.assertEqual(v["hold"], {"kind": "paused", "until_ms": None})
+        finally:
+            st.full_rebuild, st.full_last = before
+
+    def test_8a4_another_cars_ask_leaves_their_paused_car_as_it_was(self):
+        """Their car paused while it is decoded keeps its turn and its progress when an admin asks for a car they do not
+        see: what they read does not move (no turn handed over, nothing of their car made again, which would tell them
+        of the other car's ask), and started again their car goes on where it was, the other car after it."""
+        from mockapi.resources import fullrebuild as fr
+        st = self.server.app.store
+        clock = self.server.app.clock
+        sys = "/api/v1/system/full-rebuild"
+        per = fr.FULL_MS
+        before = (st.full_rebuild, dict(getattr(st, "full_last", {})))
+        try:
+            st.full_rebuild = fr._job(["c1"], "car", "owner", "dev", clock.now())
+            clock.advance(per // 3)
+            self.c.json("PATCH", sys, {"when": "pause"})
+            clock.advance(20_000)
+            paused = self.a.get(sys)
+            self.assertEqual((paused["phase"], paused["hold"]), ("decoding", {"kind": "paused", "until_ms": None}))
+            self.c.json("POST", "/api/v1/cars/c2/full-rebuild", {"confirm_password": "sentry-mate-dev"}, expect=202)
+            clock.advance(20_000)
+            self.assertEqual(self.a.get(sys), paused)
+            every = self.c.get(sys)
+            self.assertEqual((every["car"], every["hold"]["kind"], every["cars"]), ("c1", "paused", ["c1", "c2"]))
+            self.c.json("PATCH", sys, {"when": "now"})
+            again = self.a.get(sys)
+            self.assertEqual((again["phase"], again["hold"], again["started_ms"]), ("decoding", None, paused["started_ms"]))
+            self.assertGreaterEqual(again["logs"]["done"], paused["logs"]["done"])
+            self.assertEqual(self.c.get(sys)["car"], "c1")
         finally:
             st.full_rebuild, st.full_last = before

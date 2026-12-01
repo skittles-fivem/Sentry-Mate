@@ -171,8 +171,8 @@ def _settle_hold(now, j):
         if nxt.get("until_ms") is not None and now >= nxt["until_ms"]:
             _unwait(j)
             return
-        # (a pause or "tonight" of the cars still to do when it was chosen: the run stops when the first of them
-        # has its turn, a car taken in after it having gone first)
+        # (a pause or "tonight" of the cars still to do when it was chosen: the run stops again when the next of them
+        # has its turn)
         slots = _slots(j)
         first = next((i for i, p in enumerate(_parts(j)) if p.get("wait")), None)
         if first is not None and first < len(slots) and now >= slots[first]:
@@ -181,42 +181,23 @@ def _settle_hold(now, j):
             _settle_hold(now, j)
 
 
-def _hold_apart(now, j):
+def _hold_on(now, j):
     """A run put off or paused (the server's per-car wait, engine::full::CarPart::wait: of the cars still to do when it
-    was chosen) once an ask took cars in or ended a car's wait: when no car still to do waits, it goes on; else the
-    cars that wait nothing go before those that wait (after a car under way that waits nothing; a car under way that
-    waits gives its turn and starts again later), and the run stops again when the turn of the first that waits
-    comes."""
+    was chosen) once an ask ended some cars' wait: the car whose turn it is keeps its turn while it still waits (the
+    run waits with it, the cars after it, any taken in since included, queued behind it); once it waits no more the
+    run goes on, and stops again when the turn of the next car that waits comes."""
     h = j.get("hold")
-    h = h if h and h["kind"] in ("paused", "tonight") else None
-    nxt = j.get("hold_next")
-    if not h and not nxt:
+    if not h or h["kind"] not in ("paused", "tonight"):
         return
-    kind, until = (h or nxt)["kind"], (h or nxt)["until_ms"]
     parts = _parts(j)
-    per = j["per_car_ms"]
     slots = _slots(j)
-    clock = h["since_ms"] if h else now
-    index = next((i for i, s in enumerate(slots) if clock < s + per), len(parts))
-    left = parts[index:]
-    if not any(p.get("wait") for p in left):
-        _release(now, j)
+    index = next((i for i, s in enumerate(slots) if h["since_ms"] < s + j["per_car_ms"]), len(parts))
+    if index < len(parts) and parts[index].get("wait"):
         return
-    if all(p.get("wait") for p in left):
-        return
-    keep_head = clock > slots[index] and not left[0].get("wait")
-    if h:
-        _shift(j, h["since_ms"], max(0, now - h["since_ms"]))
-        j["hold"] = None
-    slots = list(_slots(j))
-    start = index + 1 if keep_head else index
-    rest = parts[start:]
-    order = [p for p in rest if not p.get("wait")] + [p for p in rest if p.get("wait")]
-    j["parts"] = parts[:start] + order
-    j["cars"] = [p["car"] for p in j["parts"]]
-    first = slots[index] + per if keep_head else now
-    j["slots"] = slots[:start] + [first + k * per for k in range(len(order))]
-    j["hold_next"] = {"kind": kind, "until_ms": until}
+    _shift(j, h["since_ms"], max(0, now - h["since_ms"]))
+    j["hold"] = None
+    if any(p.get("wait") for p in parts[index:]):
+        j["hold_next"] = {"kind": h["kind"], "until_ms": h["until_ms"]}
 
 
 def _release(now, j):
@@ -522,10 +503,10 @@ def _seg_job(j, seg, ends, slots):
     extra = {}
     h = j.get("hold") if (j.get("hold") or {}).get("kind") in ("paused", "tonight") else j.get("hold_next")
     if h:
-        # (a pause or "tonight" is of the cars still to do when it was chosen: theirs read it only when each of
-        # their cars still to do waits it, as a run of them alone would; the run's clock is the run's)
+        # (a pause or "tonight" is of the cars still to do when it was chosen: theirs read it only when their car whose
+        # turn comes next waits it, as a run of them alone would; the run's clock is the run's)
         left = [_parts(j)[i] for i in seg if ends[i] is None]
-        waits = bool(left) and all(p.get("wait") for p in left)
+        waits = bool(left) and bool(left[0].get("wait"))
         extra["hold_shown"] = {"kind": h["kind"], "until_ms": h["until_ms"]} if waits else None
     return dict(j, **extra, cars=[p["car"] for p in parts], parts=parts, slots=[slots[i] for i in seg],
                 started_ms=first["taken_ms"], reason=first["reason"], causes=_causes_of(parts), scope="car", by=None,
@@ -603,6 +584,9 @@ def seen_status(req, car=None):
         h["causes"] = _unnamed(h.get("causes"))
     v["causes"] = _unnamed(v["causes"])
     v.update(by=None, error=None, speed=None)
+    if v["phase"] == "queued":
+        # (their car waits for its turn: the worker is on another car, maybe held by that car's pause, not theirs)
+        v["worker_alive"] = None
     v["version"] = {"server": SERVER_VERSION, "stale_cars": sorted(c for c in st.full_stale if sees(c)), "auto": _auto(st)}
     if car is not None:
         v["this_car"] = bool(j) and car in j["cars"]
@@ -741,11 +725,12 @@ def _start(req, cars, scope):
         h = j.get("hold")
         if (h and h["kind"] in ("paused", "tonight")) or j.get("hold_next"):
             # (a pause or "tonight" is each car's still to do when it was chosen: an admin's ask ends that of the cars
-            # asked for alone, and a car added waits none of it, as a run of it alone would not)
+            # asked for alone, and a car added waits none of it of its own; the car whose turn it is keeps it while it
+            # waits, the others queued behind it)
             for p in parts[index:]:
                 if p["car"] in cars:
                     p.pop("wait", None)
-            _hold_apart(req.now, j)
+            _hold_on(req.now, j)
         elif h and h["kind"] == "grace" and scope == "car" and not begun:
             # (a new version's grace is each car's own: their car goes now, the others keep theirs)
             _grace_apart(req.now, j, cars)
