@@ -716,16 +716,20 @@ fn a_moment_of_1_ms_then_the_ask_at_the_right_moment_is_taken() {
     });
 }
 
-/// The re-dating of when the Now's values were recorded is made under the car's Now lock: the live fast path, which
-/// takes that lock alone, cannot note a new value's time in between and lose it.
+/// The re-dating of when the Now's values were recorded, of TeslaFi's values no CAN message carries and of the
+/// versions it said is made under the car's Now lock: the live fast path, which takes that lock alone, cannot keep a
+/// newer value (or its time, or its version) in between and lose it.
 #[test]
 fn the_now_s_times_are_dated_again_under_the_now_lock() {
     rt().block_on(async {
         let k = kit();
         let car = new_car(&k);
         let t = moment();
-        // the Now's battery % from a poll read as UTC before the moment: its time is dated again
+        // the Now's battery % from a poll read as UTC before the moment: its time is dated again; and the values no
+        // CAN message carries from a poll then, with the version it said
         poll(&k, car, t - 3 * MIN - 6 * H, 60.0);
+        let off = model::OffCan { locked: Some(true), version: Some("2026.0.1".into()), ..model::OffCan::default() };
+        k.engine.off_can(Input::TeslafiApi, car, t - 3 * MIN - 6 * H, off);
         k.engine.idle().await;
         let writes = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let unlocked = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -737,8 +741,11 @@ fn the_now_s_times_are_dated_again_under_the_now_lock() {
             }
         })));
         rezone(&k, car).unwrap();
+        // (counted before the background's work goes on: the re-dating holds the car's lock throughout, so no other
+        // write of the car's Now is told meanwhile) the Now's times, the values no CAN message carries and the
+        // versions: each written once
+        assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 3, "not each dated again under the hook");
         k.engine.idle().await;
-        assert!(writes.load(std::sync::atomic::Ordering::SeqCst) > 0, "the Now's times were not dated again");
         assert_eq!(unlocked.load(std::sync::atomic::Ordering::SeqCst), 0, "dated again without the Now lock");
     });
 }

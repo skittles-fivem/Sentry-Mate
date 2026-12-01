@@ -827,11 +827,23 @@ impl Engine {
         let db = &self.inner.db;
         let map = |t: u64| redate(t, fz, tz, None);
         let small = job.small.clone();
+        // the values no CAN message carries and the versions, each read, moved and written back under the car's Now
+        // lock, as the car's newest values below: the fast path keeps a newer reading of them, and notes its version,
+        // under that lock alone (never the car's), and would be written over
         if small.off_can_at_ms > 0 {
-            let mut o = records::off_can_of(db, car, input)?;
-            if o.at_ms == small.off_can_at_ms {
-                o.at_ms = map(o.at_ms);
-                records::put_off_can_of(db, car, input, &o)?;
+            let moved = {
+                let l = self.now_lock(car);
+                let _now = lock(&l);
+                let mut o = records::off_can_of(db, car, input)?;
+                let moved = o.at_ms == small.off_can_at_ms;
+                if moved {
+                    o.at_ms = map(o.at_ms);
+                    self.now_written(car);
+                    records::put_off_can_of(db, car, input, &o)?;
+                }
+                moved
+            };
+            if moved {
                 self.rezone_wrote()?;
             }
         }
@@ -840,23 +852,28 @@ impl Engine {
             // place: its first reading, and its last while that is still before the moment (a stretch still going on
             // was read right since)
             let cut = job.cut;
-            let mut all = records::input_versions(db, car)?;
-            for k in &small.versions {
-                let (first, done) =
-                    (map(k.first_ms), |v: &records::VersionSeen| v.input == input && v.version == k.version);
-                if all.iter().any(|v| done(v) && v.first_ms == first && first != k.first_ms) {
-                    continue;
-                }
-                if let Some(v) = all.iter_mut().find(|v| done(v) && v.first_ms == k.first_ms) {
-                    v.first_ms = first;
-                    if v.last_ms < cut {
-                        v.last_ms = map(v.last_ms);
+            {
+                let l = self.now_lock(car);
+                let _now = lock(&l);
+                let mut all = records::input_versions(db, car)?;
+                for k in &small.versions {
+                    let (first, done) =
+                        (map(k.first_ms), |v: &records::VersionSeen| v.input == input && v.version == k.version);
+                    if all.iter().any(|v| done(v) && v.first_ms == first && first != k.first_ms) {
+                        continue;
                     }
-                    v.last_ms = v.last_ms.max(v.first_ms);
+                    if let Some(v) = all.iter_mut().find(|v| done(v) && v.first_ms == k.first_ms) {
+                        v.first_ms = first;
+                        if v.last_ms < cut {
+                            v.last_ms = map(v.last_ms);
+                        }
+                        v.last_ms = v.last_ms.max(v.first_ms);
+                    }
                 }
+                all.sort_by_key(|s| (s.first_ms, s.input));
+                self.now_written(car);
+                records::put_input_versions(db, car, &all)?;
             }
-            all.sort_by_key(|s| (s.first_ms, s.input));
-            records::put_input_versions(db, car, &all)?;
             self.rezone_wrote()?;
         }
         if !small.now_at.is_empty() {
