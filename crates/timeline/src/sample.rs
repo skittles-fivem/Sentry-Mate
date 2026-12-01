@@ -9,7 +9,10 @@
 //! signal sent once a second may not have come yet, and "the first signal with a value decides" could pick a worse
 //! one), and the previous log already gave that second, with the whole context of its own minute.
 
-use crate::signals::{CHARGE_STATUS, Field, KEEP_CLIMATE, Kind, Table, charger_of, gear_of, table};
+use crate::signals::{
+    BRICK_EXTREMES_MESSAGE, BRICK_VOLTAGES_MESSAGE, BrickSignals, CHARGE_STATUS, Field, KEEP_CLIMATE, Kind, Table,
+    charger_of, gear_of, table,
+};
 use crate::vin::VinCollector;
 use model::{ChargeKind, Sample, SampleExtra, SocBasis, VinInfo};
 use std::collections::BTreeMap;
@@ -39,6 +42,12 @@ const AC_CURRENT_A: f64 = 0.5;
 /// The pack's full energy and its buffer are held this long (ms): they change over weeks, and 0x352 sends them on
 /// pages of their own, so one may be a while behind the other.
 const PACK_HOLD_MS: u64 = 120_000;
+/// A brick's voltage is a reading between these (V): the band the battery page's brick figures use. The raw 0 and
+/// 65535 the car sends where it has none are outside.
+const BRICK_MIN_V: f64 = 1.0;
+const BRICK_MAX_V: f64 = 5.0;
+/// The last page of 0x401 (37 pages of 3 bricks).
+const MAX_PAGE: f64 = 36.0;
 /// A range this short (km) is too little to scale a % from.
 const MIN_RANGE_KM: f64 = 10.0;
 
@@ -88,6 +97,9 @@ pub struct SampleBuilder {
     /// Frames of the Screenmate's own GPS (0x04F on its internal bus) taken as the car's position: a log without
     /// any reads the same whatever the car's layout of that frame.
     internal_frames: u64,
+    /// The pack's bricks as the log sent them: the newest voltage of each brick (0x401) and the coolest and warmest
+    /// sensor (0x332), with when each was sent. Fixed memory (at most 111 bricks); the log's last sample takes it.
+    bricks: model::PackBricks,
 }
 
 impl SampleBuilder {
@@ -106,6 +118,7 @@ impl SampleBuilder {
             soc_check: SocCheck::default(),
             internal_gps: None,
             internal_frames: 0,
+            bricks: model::PackBricks::default(),
         }
     }
 
@@ -193,6 +206,17 @@ impl SampleBuilder {
         }
         // only the signals a sample is made of are taken out of the frame (most messages have none)
         let Some((msg, only_internal)) = decoder.message(frame) else { return };
+        // the pack's bricks: 0x401 is theirs alone, 0x332 also has wanted signals (read below)
+        if !only_internal && let Some(bricks) = &self.table.bricks {
+            match msg.id {
+                BRICK_VOLTAGES_MESSAGE => {
+                    self.brick_page(msg, bricks, frame);
+                    return;
+                }
+                BRICK_EXTREMES_MESSAGE => self.brick_temps(msg, bricks, frame),
+                _ => {}
+            }
+        }
         let Some(wanted) = self.table.by_message.get(&msg.id) else { return };
         let bytes = frame.payload();
         let mux_value = msg.mux_value(bytes);
@@ -205,6 +229,48 @@ impl SampleBuilder {
                     let read = self.table.cands[i].read(value);
                     self.put(i, read, frame.time_us);
                 }
+            }
+        }
+    }
+
+    /// One page of 0x401: the voltages of bricks `3 * page + 1` to `3 * page + 3`. A voltage outside what a cell can
+    /// have ([`BRICK_MIN_V`] to [`BRICK_MAX_V`], which leaves out the raw 0 and 65535 the car sends for "no reading")
+    /// is no reading, noted as 0 at its time (it clears what was kept, and a reading of an older log can not bring
+    /// it back).
+    fn brick_page(&mut self, msg: &dbc::Message, bricks: &BrickSignals, frame: &logfmt::Frame) {
+        let bytes = frame.payload();
+        let mux = msg.mux_value(bytes);
+        let Some(page) = mux.filter(|m| m.fract() == 0.0 && (0.0..=MAX_PAGE).contains(m)) else { return };
+        let t_ms = frame.time_us / 1000;
+        for n in 3 * page as usize..3 * page as usize + 3 {
+            let Some(signal) = bricks.by_brick.get(n).copied().flatten() else { continue };
+            let Some(v) = msg.signals[signal].value_in(bytes, mux) else { continue };
+            let raw = if (BRICK_MIN_V..=BRICK_MAX_V).contains(&v) { (v * 10_000.0).round() as u16 } else { 0 };
+            self.bricks.set(n + 1, raw, t_ms);
+        }
+    }
+
+    /// The coolest and warmest temperature sensor of the pack (0x332 page 0), with the sensors' numbers.
+    fn brick_temps(&mut self, msg: &dbc::Message, bricks: &BrickSignals, frame: &logfmt::Frame) {
+        let bytes = frame.payload();
+        let mux = msg.mux_value(bytes);
+        if mux != Some(0.0) {
+            return;
+        }
+        let at_ms = frame.time_us / 1000;
+        let read = |k: usize| {
+            let raw = msg.signals[bricks.temp_signal[k]?].value_in(bytes, mux)?;
+            let c = bricks.temp_cand[k].and_then(|i| self.table.cands[i].read(raw));
+            let sensor = bricks.temp_signal[2 + k]
+                .and_then(|i| msg.signals[i].value_in(bytes, mux))
+                .filter(|n| n.fract() == 0.0 && (0.0..=15.0).contains(n))
+                .map(|n| n as u8);
+            Some(model::BrickTemp { c, sensor: c.and(sensor), at_ms })
+        };
+        let (min, max) = (read(0), read(1));
+        for (kept, new) in [(&mut self.bricks.temp_min, min), (&mut self.bricks.temp_max, max)] {
+            if new.is_some() && kept.is_none_or(|k| k.at_ms <= at_ms) {
+                *kept = new;
             }
         }
     }
@@ -230,6 +296,12 @@ impl SampleBuilder {
         if let (Some(s), false) = (self.second, self.first) {
             let sample = self.sample(s);
             self.out.push(sample);
+        }
+        // the log's newest bricks ride on its last sample (the car's Now takes them from there)
+        if !self.bricks.is_empty()
+            && let Some(last) = self.out.last_mut()
+        {
+            last.extra.bricks = Some(Box::new(std::mem::take(&mut self.bricks)));
         }
         (self.out, self.vin.vin().cloned())
     }
@@ -516,6 +588,8 @@ impl SampleBuilder {
                 (Some(l), Some(r), Some(v)) => Some((l + r) * v / 1000.0),
                 _ => None,
             },
+            // (the log's last sample takes them in `finish`)
+            bricks: None,
         }
     }
 

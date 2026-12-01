@@ -410,6 +410,28 @@ mod tests {
     }
 
     #[test]
+    fn a_brick_change_goes_as_the_bricks_fields_that_changed() {
+        let pack = |at: u64, v: serde_json::Value, cool: serde_json::Value| json!({ "state": "parked", "bricks": { "at_ms": at, "count": 3, "v": v, "coolest_c": cool, "warmest_c": null } });
+        let cool = |c: f64, at: u64| json!({ "value": c, "at_ms": at, "sensor": 3 });
+        let a = pack(1, json!([3.9, 3.91, null]), cool(24.0, 1));
+        // a brick moved: the time and the voltages go (the array whole), the temperature that did not move does not
+        let b = pack(2, json!([3.9, 3.912, null]), cool(24.0, 1));
+        assert_eq!(delta(&a, &b).unwrap(), json!({ "bricks": { "at_ms": 2, "v": [3.9, 3.912, null] } }));
+        // a temperature moved: that pair goes whole
+        let c = pack(3, json!([3.9, 3.912, null]), cool(24.5, 3));
+        assert_eq!(
+            delta(&b, &c).unwrap(),
+            json!({ "bricks": { "at_ms": 3, "coolest_c": { "value": 24.5, "at_ms": 3, "sensor": 3 } } })
+        );
+        // nothing moved: nothing goes
+        assert_eq!(delta(&c, &c), None);
+        // the first bricks go whole; bricks gone are null
+        let none = json!({ "state": "parked", "bricks": null });
+        assert_eq!(delta(&none, &a).unwrap(), json!({ "bricks": a["bricks"] }));
+        assert_eq!(delta(&a, &none).unwrap(), json!({ "bricks": null }));
+    }
+
+    #[test]
     fn engine_events_become_the_web_servers() {
         let mut last = std::collections::HashMap::new();
         let rows = engine::Event::Rows { car: 3, kinds: vec!["drives"], from_ms: 1, to_ms: 2 };

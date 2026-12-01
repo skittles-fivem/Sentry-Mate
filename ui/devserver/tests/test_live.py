@@ -199,6 +199,10 @@ class EventDeltas(ServerCase):
 
         def walk(v, path):
             if isinstance(v, dict):
+                if path[:1] == ["bricks"]:
+                    # the pack's bricks have a shape of their own (the time of the last word, the voltages in one
+                    # array, a temperature with its sensor), none of them a value of one input
+                    return
                 if "at_ms" in v:
                     seen.append(path)
                     self.assertIn("value", v, path)
@@ -430,3 +434,95 @@ class CanExtras(unittest.TestCase):
         self.assertIsNone(o["battery_inlet_c"])
         self.assertEqual(o["rear_motor_c"]["value"], 40.0)
         self.assertEqual(o["battery_c"]["value"], 12.0, "not a CAN-only reading")
+
+
+class Bricks(ServerCase):
+    """The Now's `bricks`: made-up voltages of every brick of the pack in series order (0x401), with the coolest and
+    warmest temperature sensor (0x332). CAN only, and the pack gives no temperature per brick."""
+
+    def test_c1_sends_96_bricks_in_series_order(self):
+        n = self.c.get("/api/v1/cars/c1/now")
+        b = n["bricks"]
+        self.assertEqual(set(b), {"at_ms", "count", "v", "coolest_c", "warmest_c"})
+        self.assertEqual((b["count"], len(b["v"])), (96, 96))
+        self.assertEqual(b["at_ms"], n["at_ms"])
+        self.assertTrue(all(isinstance(x, float) and 3.3 < x < 4.3 and x == round(x, 4) for x in b["v"]), b["v"][:5])
+        self.assertGreater(max(b["v"]) - min(b["v"]), 0.002, "bricks differ from each other")
+        self.assertLess(max(b["v"]) - min(b["v"]), 0.04)
+        # a brick keeps its place between reads (series order is the car's, never sorted)
+        self.assertEqual(self.c.get("/api/v1/cars/c1/now")["bricks"]["v"], b["v"])
+        self.assertIsNotNone(n["battery_c"])
+        cool, warm = b["coolest_c"], b["warmest_c"]
+        self.assertEqual(set(cool), {"value", "at_ms", "sensor"})
+        self.assertLess(cool["value"], warm["value"])
+        self.assertEqual((cool["at_ms"], warm["at_ms"]), (b["at_ms"], b["at_ms"]))
+        for s in (cool["sensor"], warm["sensor"]):
+            self.assertIn(s, range(16))
+        self.assertNotEqual(cool["sensor"], warm["sensor"])
+
+    def test_c2_lfp_pack_sends_106(self):
+        # the made-up LFP car has more bricks than any known layout (the page's plain numbered fallback)
+        b = self.c.get("/api/v1/cars/c2/now")["bricks"]
+        self.assertEqual((b["count"], len(b["v"])), (106, 106))
+        self.assertTrue(all(3.1 < x < 3.5 for x in b["v"]), b["v"][:5])
+
+    def test_legacy_and_api_only_cars_have_null_bricks(self):
+        self.assertIsNone(self.c.get("/api/v1/cars/c3/now")["bricks"], "the legacy S/X set has no 0x401")
+        seen = 0
+        for car in self.c.get("/api/v1/cars?limit=100")["items"]:
+            if self.server.app.ds.history(car["id"]) is None:
+                self.assertIsNone(self.c.get(f"/api/v1/cars/{car['id']}/now")["bricks"], car["id"])
+                seen += 1
+        self.assertGreater(seen, 0, "a car with no CAN data to test")
+
+    def test_bricks_are_not_marked_as_pairs(self):
+        # the pack's bricks are not one input's value: no `sources` anywhere in them, unlike `battery_c`
+        n = self.c.get("/api/v1/cars/c1/now")
+        self.assertIn("sources", n["battery_c"])
+        b = n["bricks"]
+        self.assertNotIn("sources", b)
+        self.assertNotIn("sources", b["coolest_c"])
+        self.assertNotIn("sources", b["warmest_c"])
+
+    def test_drop_stale_bricks_nulls_values_and_keeps_the_time(self):
+        def made():
+            return {"at_ms": 1_000_000, "count": 3, "v": [3.9, 3.91, 3.92],
+                    "coolest_c": {"value": 20.0, "at_ms": 1_000_000, "sensor": 2},
+                    "warmest_c": {"value": 22.0, "at_ms": 1_000_000, "sensor": 5}}
+        b = live.drop_stale_bricks(made(), 1_000_000 + live.CAN_READING_STALE_MS)
+        self.assertEqual(b, made(), "exactly five minutes older is still current")
+        b = live.drop_stale_bricks(made(), 1_000_001 + live.CAN_READING_STALE_MS)
+        self.assertEqual((b["at_ms"], b["count"]), (1_000_000, 3))
+        self.assertEqual(b["v"], [None, None, None])
+        self.assertEqual((b["coolest_c"], b["warmest_c"]), (None, None))
+        self.assertIsNone(live.drop_stale_bricks(None, 5))
+
+
+class BrickScenes(unittest.TestCase):
+    """--now-scene: what each scene does to c1's bricks."""
+
+    def now(self, scene):
+        from .helpers import Running
+        srv = Running(now_scene=scene)
+        try:
+            return srv.client().get("/api/v1/cars/c1/now")
+        finally:
+            srv.close()
+
+    def test_parked_sentry_has_current_bricks(self):
+        n = self.now("parked-sentry")
+        self.assertEqual(n["state"], "parked")
+        self.assertEqual(n["bricks"]["at_ms"], n["at_ms"])
+        self.assertTrue(all(x is not None for x in n["bricks"]["v"]))
+
+    def test_asleep_keeps_the_bricks_of_the_batterys_last_log(self):
+        n = self.now("asleep")
+        self.assertEqual(n["state"], "asleep")
+        self.assertEqual(n["bricks"]["at_ms"], n["at_ms"])
+        self.assertEqual(n["bricks"]["count"], 96)
+        self.assertTrue(all(x is not None for x in n["bricks"]["v"]))
+
+    def test_never_seen_has_none(self):
+        n = self.now("never-seen")
+        self.assertEqual(n["state"], "parked")
+        self.assertIsNone(n["bricks"])

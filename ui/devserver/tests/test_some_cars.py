@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 
 from .helpers import ServerCase
-from .test_live import read_events
+from .test_live import nows_for, read_events
 
 BASE = "/api/v1/integrations/wall-connectors"
 REP = "/api/v1/wall-connector-report"
@@ -520,6 +520,20 @@ class SomeCars(ServerCase):
                 cars(["c1"])
         # their own (no row), every car's, and their own again
         self.assertEqual([e for e, _ in got].count("connections"), 3, got)
+
+
+    def test_9d_another_cars_bricks_send_no_frame(self):
+        """The voltages of every brick of another car's pack (the Now's `bricks`): not read (the car answers as one
+        that does not exist) and not in a frame of their stream; their own car's are."""
+        self.a.error("GET", "/api/v1/cars/c2/now", 404, "no_such_car")
+        c2 = self.c.get("/api/v1/cars/c2/now")["bricks"]
+        self.assertEqual(c2["count"], 106)
+        theirs = read_events(self.server.port, self.a.cookie, lambda ev: nows_for(ev, "c1"), seconds=8)
+        mine = nows_for(theirs, "c1")
+        self.assertTrue(mine, "their own car's Now")
+        self.assertEqual(mine[0]["bricks"]["count"], 96)
+        self.assertEqual(nows_for(theirs, "c2"), [])
+        self.assertNotIn(json.dumps(c2["v"][:12]), json.dumps(theirs))
 
 
 class SomeCarsAccounts(ServerCase):

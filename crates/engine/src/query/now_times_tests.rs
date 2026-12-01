@@ -216,3 +216,105 @@ fn a_battery_inlet_reading_six_minutes_older_than_the_cars_newest_can_data_is_no
     let n = k.e.db().entry(k.car).unwrap().and_then(|x| x.summary.now).unwrap();
     assert_eq!(n.sample.extra.battery_inlet_c, None, "the stored Now (MQTT, the deck) has none either");
 }
+
+/// The coolest and the warmest sensor (°C and number) and when they were sent.
+type Temps = ((f64, u8), (f64, u8), u64);
+
+/// A CAN sample at `t_ms` carrying the pack's bricks: `(brick number, raw voltage in 0.1 mV, when sent)`, and the
+/// sensors.
+fn bricks_frame(t_ms: u64, sent: &[(usize, u16, u64)], temps: Option<Temps>) -> Sample {
+    let mut b = model::PackBricks::default();
+    for &(n, v, at) in sent {
+        b.set(n, v, at);
+    }
+    if let Some(((lo, lo_n), (hi, hi_n), at_ms)) = temps {
+        b.temp_min = Some(model::BrickTemp { c: Some(lo), sensor: Some(lo_n), at_ms });
+        b.temp_max = Some(model::BrickTemp { c: Some(hi), sensor: Some(hi_n), at_ms });
+    }
+    let mut s = pack_frame(t_ms);
+    s.extra.bricks = Some(Box::new(b));
+    s
+}
+
+#[test]
+fn bricks_of_a_log_reach_the_now_with_their_time() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 20_000;
+    let sent = [(1, 39_120, t + 500), (2, 39_118, t + 500), (3, 0, t + 500), (4, 39_100, t + 600)];
+    k.e.note_now_live(k.car, &[bricks_frame(t + 3_000, &sent, Some(((24.0, 3), (26.5, 11), t + 700)))], Input::Smo)
+        .unwrap();
+    let b = now_view(&k.e, k.car).unwrap().bricks.expect("the car sent bricks");
+    assert_eq!((b.at_ms, b.count), (t + 700, 4));
+    assert_eq!(b.v, vec![Some(3.912), Some(3.9118), None, Some(3.91)], "brick 3 said it has no reading");
+    let (cool, warm) = (b.coolest_c.as_ref().unwrap(), b.warmest_c.as_ref().unwrap());
+    assert_eq!((cool.value, cool.sensor, cool.at_ms), (24.0, Some(3), t + 700));
+    assert_eq!((warm.value, warm.sensor, warm.at_ms), (26.5, Some(11), t + 700));
+    // a later sample without bricks leaves them as they are
+    k.e.note_now_live(k.car, &[pack_frame(t + 5_000)], Input::Smo).unwrap();
+    assert_eq!(now_view(&k.e, k.car).unwrap().bricks, Some(b));
+    // and the view says it the way the API does
+    let json = serde_json::to_value(now_view(&k.e, k.car).unwrap()).unwrap();
+    assert_eq!(json["bricks"]["v"][0], serde_json::json!(3.912));
+    assert!(json["bricks"]["v"][2].is_null());
+    assert_eq!(json["bricks"]["coolest_c"]["sensor"], serde_json::json!(3));
+}
+
+#[test]
+fn an_older_log_never_moves_a_brick_back() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 30_000;
+    k.e.note_now_live(
+        k.car,
+        &[bricks_frame(t, &[(1, 39_120, t + 2_000), (2, 39_100, t + 5_000)], Some(((24.0, 3), (26.5, 11), t + 5_000)))],
+        Input::Smo,
+    )
+    .unwrap();
+    // a log whose sample is newer carries a brick 1 reading sent before the kept one, a newer brick 2, a new brick 3,
+    // and temperatures sent before the kept ones
+    let sent = [(1, 39_000, t + 1_000), (2, 39_200, t + 7_000), (3, 39_050, t + 7_000)];
+    k.e.note_now_live(k.car, &[bricks_frame(t + 10_000, &sent, Some(((20.0, 1), (30.0, 2), t + 4_000)))], Input::Smo)
+        .unwrap();
+    let b = now_view(&k.e, k.car).unwrap().bricks.unwrap();
+    assert_eq!(b.v, vec![Some(3.912), Some(3.92), Some(3.905)], "brick 1 stays; 2 and 3 are the newer");
+    assert_eq!(b.at_ms, t + 7_000);
+    assert_eq!(b.coolest_c.map(|c| (c.value, c.sensor)), Some((24.0, Some(3))), "the newer temperature stays");
+}
+
+#[test]
+fn a_brick_more_than_five_minutes_older_than_the_newest_can_data_is_null_in_the_view() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 10 * 60_000;
+    let sent = [(1, 39_120, t), (2, 39_100, t)];
+    k.e.note_now_live(k.car, &[bricks_frame(t, &sent, Some(((24.0, 3), (26.5, 11), t)))], Input::Smo).unwrap();
+    // 0x401 stops; 0x332 goes on every second for six minutes
+    let pack: Vec<Sample> = (1..=360).map(|s| pack_frame(t + s * 1_000)).collect();
+    k.e.note_now_live(k.car, &pack[..240], Input::Smo).unwrap();
+    let b = now_view(&k.e, k.car).unwrap().bricks.unwrap();
+    assert_eq!(b.v, vec![Some(3.912), Some(3.91)], "four minutes on: still the car's");
+    assert_eq!(b.coolest_c.map(|c| c.value), Some(24.0));
+    k.e.note_now_live(k.car, &pack[240..], Input::Smo).unwrap();
+    let b = now_view(&k.e, k.car).unwrap().bricks.expect("the pack is still known");
+    assert_eq!(b.v, vec![None, None], "six minutes on: none, not dimmed");
+    assert_eq!((b.count, b.at_ms), (2, t), "the age of the last word stays");
+    assert!(b.coolest_c.is_none() && b.warmest_c.is_none());
+    let n = k.e.db().entry(k.car).unwrap().and_then(|x| x.summary.now).unwrap();
+    let stored = n.sample.extra.bricks.unwrap();
+    assert_eq!(stored.v, vec![Some((0, t)), Some((0, t))], "the stored Now has none either, and keeps their time");
+    // a reading that comes back is the car's again
+    k.e.note_now_live(k.car, &[bricks_frame(t + 362_000, &[(2, 39_105, t + 361_500)], None)], Input::Smo).unwrap();
+    let b = now_view(&k.e, k.car).unwrap().bricks.unwrap();
+    assert_eq!(b.v, vec![None, Some(3.9105)]);
+}
+
+#[test]
+fn a_car_that_never_sent_bricks_has_null_bricks() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 4_000;
+    k.e.note_now_live(k.car, &[pack_frame(t)], Input::Smo).unwrap();
+    let v = now_view(&k.e, k.car).unwrap();
+    assert!(v.bricks.is_none());
+    assert!(serde_json::to_value(&v).unwrap()["bricks"].is_null());
+    // a car with no Now at all
+    let k = kit();
+    assert!(now_view(&k.e, k.car).unwrap().bricks.is_none());
+}

@@ -551,3 +551,36 @@ async fn rows_are_whole_whatever_the_period_and_the_silent_car_has_a_current_row
     let vals = sig["values"]["DI_vehicleSpeed"].as_array().unwrap();
     assert!(vals.iter().filter_map(Value::as_f64).all(|v| v < 287.0), "no SNA in the buckets: {sig}");
 }
+
+/// The bricks of the pack in the stored Now come out of `/now` as the voltages in series order (null for a brick
+/// that has no reading) with the coolest and warmest sensor, and a car that never sent them has `null`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn now_carries_the_bricks_of_the_stored_now() {
+    let k = seeded().await;
+    let car = k.car.clone();
+    let mut admin = k.s.admin().await;
+    let id = engine::query::all_cars(&k._engine).unwrap()[0];
+    let db = k._engine.db();
+    let before = ok(&mut admin, &format!("/api/v1/cars/{car}/now")).await;
+    assert!(before["bricks"].is_null(), "the made-up day sends no bricks: {before}");
+    let mut now = db.entry(id).unwrap().and_then(|e| e.summary.now).expect("the day left a Now");
+    let t = now.at_ms;
+    let mut b = model::PackBricks::default();
+    for n in 1..=96 {
+        b.set(n, 39_000 + n as u16, t);
+    }
+    // brick 5 said it has no reading
+    b.set(5, 0, t);
+    b.temp_min = Some(model::BrickTemp { c: Some(24.0), sensor: Some(3), at_ms: t });
+    now.sample.extra.bricks = Some(Box::new(b));
+    db.set_now(now).unwrap();
+    let n = ok(&mut admin, &format!("/api/v1/cars/{car}/now")).await;
+    let b = &n["bricks"];
+    assert_eq!((&b["count"], &b["at_ms"]), (&json!(96), &json!(t)), "{b}");
+    let v = b["v"].as_array().unwrap();
+    assert_eq!(v.len(), 96);
+    assert_eq!((&v[0], &v[95]), (&json!(3.9001), &json!(3.9096)));
+    assert!(v[4].is_null(), "no reading is null, never 0.0: {}", v[4]);
+    assert_eq!(b["coolest_c"], json!({ "value": 24.0, "at_ms": t, "sensor": 3 }));
+    assert!(b["warmest_c"].is_null(), "{b}");
+}

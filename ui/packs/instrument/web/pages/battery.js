@@ -10,7 +10,8 @@
 // - Reference values (capacity and range when new, warranty threshold) are the car's settings
 //   (PATCH .../settings, admin), typed in the person's units and checked by the server.
 // Asleep is not unknown: asleep spans are shaded blue and lines go on through them; unknown spans are
-// grey and lines break there. Live: `now` deltas move the Now panel; `rows` events of the car build the page again.
+// grey and lines break there. Live: `now` deltas move the Now and Pack panels; `rows` events of the car build the page again.
+// - The Pack card (pages/battery-pack.js) is a map of the pack with every brick's voltage, read from GET .../now.
 
 import * as state from '../shared/state.js';
 import { h, svg, replace, cssVar, steady, cover } from '../shared/dom.js';
@@ -30,6 +31,7 @@ import { rpx } from '../core/display.js';
 import { srcMark, srcText, srcShort } from '../core/source.js';
 import { onRows } from '../shared/live.js';
 import { healthTestCard } from './battery-health-test.js';
+import { packCard } from './battery-pack.js';
 const CL_IDLE = 'Point at the chart for the values at a time.';
 const LIFE_KINDS = ['smo', 'tesla_api', 'teslafi_api', 'teslamate_local', 'import'];
 const LIFE_WORDS = { smo: 'SMO', tesla_api: 'the Tesla API', teslafi_api: 'TeslaFi', teslamate_local: 'local TeslaMate', import: 'imported history' };
@@ -134,6 +136,7 @@ export function prefetch(ctx) {
   const base = `cars/${enc(ctx.car.id)}`, opt = optsOf(ctx.query), p = ctx.period, now = ctx.api.now();
   return Promise.all([
     ...firstReads(ctx), Promise.resolve().then(loadUPlot).catch(() => null),
+    ctx.api.get(`${base}/now`).catch(() => null), // the Pack card's read
     ctx.api.get(`${base}/battery/capacity`, { group: opt.capGroup, x: opt.capX, limit: 500 }), // the first page of collect()
     ctx.api.get(`${base}/battery/capacity`, { group: 'month', x: opt.capX, limit: 500 }),
     p.from_ms != null ? levelRead(ctx, opt, p.from_ms, p.to_ms ?? now) : null,
@@ -153,6 +156,8 @@ export async function mount(ctx) {
   // Every call starts at once and each section paints when its own answers are in: until then a panel of its
   // kind with a grey block keeps its place, so the page shows what it has instead of waiting for the slowest call.
   const [batP, effRead, totalsRead, settingsRead, ...bySrc] = firstReads(ctx);
+  // the Pack card: its own read of the car's Now (a failure is the card's, not the page's)
+  const pack = packCard(ctx, ctx.api.get(`${base}/now`));
   // (a read that failed is kept: its figures are said as not loaded, not as "not worked out" or as dashes alone)
   let effErr = null, totalsErr = null;
   const effP = effRead.catch((e) => { effErr = e; return null; });
@@ -336,6 +341,7 @@ export async function mount(ctx) {
     h('div', { class: 'bat-grid' },
       panel({ title: 'Now', icon: 'live', cls: 'bat-nowp', side: nowSide }, nowSlot),
       capWait,
+      pack.el,
       rangeWait, lifeWait,
       capHist, refWait),
     h('div', { class: 'bat-history-head' },
@@ -348,7 +354,7 @@ export async function mount(ctx) {
   const uplot = (paint) => async () => { await uplotP; if (ctx.alive()) await paint(); };
   // GET battery failing fails the page (as before); the history sections show their own errors
   await Promise.all([
-    paintTop(), paintLife(), paintRef(),
+    paintTop(), paintLife(), paintRef(), pack.ready,
     uplot(paintCapacity)().catch((e) => replace(capChartSlot, errorState(e, { compact: true, home: false, retry: () => paintCapacity() }))),
     uplot(paintChargeLevel)().catch((e) => replace(clSlot, errorState(e, { compact: true, home: false, retry: () => paintChargeLevel() }))),
     uplot(paintProjected)().catch((e) => replace(prSlot, errorState(e, { compact: true, home: false, retry: () => paintProjected() }))),

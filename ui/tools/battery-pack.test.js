@@ -1,0 +1,218 @@
+// The Battery page's Pack card (ui/packs/instrument/web/pages/battery-pack.js) in Chromium on the dev server: a map of
+// the pack with the voltage of every brick. A Model Y (c1) has 96 bricks in four strips of 25, 23, 25 and 23 tiles
+// numbered in series order, the lowest and highest outlined, a readout of the brick under the pointer, at 1440 and 390
+// px wide in the light and the dark theme, without a horizontal scroll and with tiles a finger can tap; the LFP car
+// (c2) has 106 bricks, drawn as a plain numbered sequence; an asleep car's map is dimmed and says Last known; a car that
+// never sent bricks says so with no tiles; a brick with no reading is an empty tile, never 0 V; and with the clock
+// running, a brick's voltage changes on the open page with no reload.
+// Run: node --test ui/tools/battery-pack.test.js. Skipped when Playwright is not installed.
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('path');
+const { spawn } = require('child_process');
+
+const UI_DIR = path.dirname(__dirname);
+const REPO_DIR = path.dirname(UI_DIR);
+let playwright = null;
+try { playwright = require('playwright'); } catch { /* not installed: skip */ }
+
+function devServer(extra = ['--freeze-clock']) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('python3', [path.join(UI_DIR, 'devserver', 'serve.py'), '--pack', path.join(UI_DIR, 'packs', 'instrument'),
+      '--port', '0', ...extra], { cwd: REPO_DIR, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`no dev server in 60 s: ${err}`)); }, 60000);
+    child.stderr.on('data', (d) => { err = (err + d).slice(-5000); });
+    child.stdout.on('data', (d) => {
+      out += d;
+      const m = /listening on (http:\/\/\S+?)\/?\s/.exec(out);
+      if (m) {
+        clearTimeout(timer);
+        resolve({ origin: m[1], stop: () => new Promise((r) => { child.once('exit', r); child.kill('SIGTERM'); }) });
+      }
+    });
+    child.once('exit', (code) => { clearTimeout(timer); reject(new Error(`the dev server stopped (${code}): ${err}`)); });
+  });
+}
+
+const skip = !playwright && 'Playwright is not installed';
+const READOUT = /^Brick \d+: \d\.\d{4} V \([+−]?\d+ mV\)$/;
+
+async function open(browser, origin, car, { viewport = { width: 1440, height: 900 }, theme = 'dark', prepare } = {}) {
+  const context = await browser.newContext({ viewport, colorScheme: theme });
+  await context.route(/^https?:\/\/(?!127\.0\.0\.1)/, (r) => r.abort()); // nothing leaves the machine
+  const saved = await context.request.patch(`${origin}/api/v1/me/preferences`, { headers: { 'X-Sentry-Mate': '1' }, data: { theme } });
+  assert.equal(saved.status(), 200);
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  if (prepare) await prepare(page);
+  await page.goto(`${origin}/cars/${car}/battery`);
+  await page.waitForFunction(() => document.documentElement.dataset.ready === 'battery', null, { timeout: 30000 });
+  await page.waitForSelector('.bat-pack');
+  return { page, context, errors };
+}
+
+// what the card shows: the tiles by strip, the extremes, the side label, the texts
+function card() {
+  const el = document.querySelector('.bat-pack');
+  const strips = [...el.querySelectorAll('.pk-strip')].map((s) => [...s.querySelectorAll('.pk-b')].map((b) => Number(b.dataset.n)));
+  const tiles = [...el.querySelectorAll('.pk-b')];
+  const doc = document.documentElement;
+  return {
+    strips,
+    tiles: tiles.length,
+    seq: el.querySelectorAll('.pk-seq .pk-b').length,
+    min: el.querySelectorAll('.pk-b.is-min').length,
+    max: el.querySelectorAll('.pk-b.is-max').length,
+    empty: el.querySelectorAll('.pk-b.is-empty').length,
+    stale: !!el.querySelector('.pk-pack.is-stale'),
+    side: el.querySelector('.panel-side')?.textContent.replace(/\s+/g, ' ').trim() ?? '',
+    text: el.innerText,
+    labels: tiles.map((b) => b.getAttribute('aria-label')),
+    heights: tiles.map((b) => b.getBoundingClientRect().height),
+    summary: [...el.querySelectorAll('.pk-sum .metric')].map((m) => m.textContent.replace(/\s+/g, ' ').trim()),
+    overflow: doc.scrollWidth - doc.clientWidth,
+    visible: el.getBoundingClientRect().width > 0,
+  };
+}
+
+for (const [width, height, name] of [[1440, 900, 'desktop'], [390, 844, 'phone']]) {
+  for (const theme of ['light', 'dark']) {
+    test(`c1 ${name} ${theme}: 96 bricks in strips of 25, 23, 25 and 23, the extremes outlined, a readout of the brick under the pointer`,
+      { skip, timeout: 180000 }, async () => {
+        const server = await devServer();
+        const browser = await playwright.chromium.launch();
+        try {
+          const { page, context, errors } = await open(browser, server.origin, 'c1', { viewport: { width, height }, theme });
+          const c = await page.evaluate(card);
+          assert.deepEqual(c.strips.map((s) => s.length), [25, 23, 25, 23]);
+          assert.deepEqual(c.strips.flat(), Array.from({ length: 96 }, (_, i) => i + 1), 'numbered 1 to 96 in order');
+          assert.equal(c.tiles, 96);
+          assert.equal(c.min, 1);
+          assert.equal(c.max, 1);
+          assert.equal(c.empty, 0);
+          assert.equal(c.stale, false);
+          assert.match(c.side, /^Live$/);
+          assert.equal(c.summary.length, 6, JSON.stringify(c.summary));
+          assert.match(c.summary[0], /^Average\s*3\.\d{4}\s*V/, c.summary[0]);
+          assert.match(c.summary[1], /^Spread\s*\d+\s*mV/, c.summary[1]);
+          assert.match(c.summary[2], /^Lowest\s*3\.\d{4}\s*V\s*Brick \d+$/, c.summary[2]);
+          assert.match(c.summary[4], /^Coolest\s*[\d.]+\s*°C\s*Sensor \d+$/, c.summary[4]);
+          assert.ok(c.overflow <= 1, `a horizontal scroll of ${c.overflow} px`);
+          if (name === 'phone') assert.ok(Math.min(...c.heights) >= 24, `a tile ${Math.min(...c.heights)} px tall`);
+          assert.deepEqual(await page.locator('.pk-end').allTextContents(), ['Front', 'Rear'], 'the ends of the pack outline');
+          // pointing at a brick, then tapping one
+          await page.locator('.pk-b[data-n="17"]').hover();
+          assert.match(await page.locator('.pk-read').innerText(), READOUT);
+          assert.match(await page.locator('.pk-read').innerText(), /^Brick 17:/);
+          await page.locator('.pk-b[data-n="60"]').click();
+          await page.mouse.move(2, 2);
+          assert.match(await page.locator('.pk-read').innerText(), /^Brick 60: /, 'a tap keeps its brick');
+          assert.equal(await page.locator('.pk-b.is-on').count(), 1);
+          assert.equal(await page.locator('.pk-b[data-n="60"]').getAttribute('class').then((x) => /is-on/.test(x)), true);
+          assert.deepEqual(errors, []);
+          await context.close();
+        } finally { await browser.close(); await server.stop(); }
+      });
+  }
+}
+
+test('c2 (LFP): 106 bricks, a plain numbered sequence with no pack outline', { skip, timeout: 180000 }, async () => {
+  const server = await devServer();
+  const browser = await playwright.chromium.launch();
+  try {
+    const { page, context, errors } = await open(browser, server.origin, 'c2');
+    const c = await page.evaluate(card);
+    assert.equal(c.seq, 106);
+    assert.equal(c.tiles, 106);
+    assert.deepEqual(c.strips, [], 'no strips for a layout that is not known');
+    assert.equal(await page.locator('.pk-end').count(), 0, 'no front or rear marks for a pack of no known layout');
+    assert.match(c.text, /this pack’s layout \(106 bricks\) is not known/);
+    assert.ok(c.overflow <= 1, `a horizontal scroll of ${c.overflow} px`);
+    await page.locator('.pk-b[data-n="106"]').hover();
+    assert.match(await page.locator('.pk-read').innerText(), /^Brick 106: \d\.\d{4} V \([+−]?\d+ mV\)$/);
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally { await browser.close(); await server.stop(); }
+});
+
+test('an asleep car: the map is dimmed and says Last known with its age', { skip, timeout: 180000 }, async () => {
+  const server = await devServer(['--freeze-clock', '--now-scene', 'asleep']);
+  const browser = await playwright.chromium.launch();
+  try {
+    const { page, context, errors } = await open(browser, server.origin, 'c1');
+    const c = await page.evaluate(card);
+    assert.equal(c.tiles, 96);
+    assert.equal(c.stale, true);
+    assert.match(c.side, /^Last known · .*ago/, c.side);
+    assert.match(c.text, /The car is asleep: these are the voltages it sent last/);
+    assert.equal(await page.locator('.pk-pack.is-stale').evaluate((e) => getComputedStyle(e).opacity), '0.55');
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally { await browser.close(); await server.stop(); }
+});
+
+test('a car that never sent bricks: it says so, with no tiles', { skip, timeout: 180000 }, async () => {
+  const server = await devServer(['--freeze-clock', '--now-scene', 'never-seen']);
+  const browser = await playwright.chromium.launch();
+  try {
+    const { page, context, errors } = await open(browser, server.origin, 'c1');
+    const c = await page.evaluate(card);
+    assert.equal(c.tiles, 0);
+    assert.match(c.text, /No brick voltages yet: the car sends them on its CAN bus \(SMO\) while it is awake\./);
+    assert.doesNotMatch(c.text, /0\.0000/);
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally { await browser.close(); await server.stop(); }
+});
+
+test('a brick with no reading is an empty tile, never 0 V', { skip, timeout: 180000 }, async () => {
+  const server = await devServer();
+  const browser = await playwright.chromium.launch();
+  try {
+    const { page, context, errors } = await open(browser, server.origin, 'c1', {
+      prepare: async (p) => {
+        // brick 5 said it has no reading (and no live event brings the true value back)
+        await p.route('**/api/v1/events**', (r) => r.abort());
+        await p.route('**/api/v1/cars/c1/now', async (route) => {
+          const r = await route.fetch();
+          const j = await r.json();
+          j.bricks.v[4] = null;
+          await route.fulfill({ response: r, json: j });
+        });
+      },
+    });
+    const c = await page.evaluate(card);
+    assert.equal(c.empty, 1);
+    assert.equal(await page.locator('.pk-b[data-n="5"]').getAttribute('class').then((x) => /is-empty/.test(x)), true);
+    assert.equal(c.labels[4], 'Brick 5: no reading');
+    assert.doesNotMatch(c.text + c.labels.join(' '), /0\.0000/);
+    await page.locator('.pk-b[data-n="5"]').hover();
+    assert.equal(await page.locator('.pk-read').innerText(), 'Brick 5: no reading');
+    assert.equal(c.min + c.max, 2, 'the extremes are of the bricks that have a reading');
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally { await browser.close(); await server.stop(); }
+});
+
+test('the clock running: a brick’s voltage changes on the open page, with no reload', { skip, timeout: 240000 }, async () => {
+  const server = await devServer(['--sse-interval-ms', '500']);
+  const browser = await playwright.chromium.launch();
+  try {
+    const { page, context, errors } = await open(browser, server.origin, 'c1');
+    await page.evaluate(() => { window.__same_page = true; });
+    const first = (await page.evaluate(card)).labels;
+    // (the mock's brick noise changes every 5 s)
+    await page.waitForFunction((was) => [...document.querySelectorAll('.bat-pack .pk-b')].map((b) => b.getAttribute('aria-label')).join('|') !== was, first.join('|'), { timeout: 60000 });
+    const next = await page.evaluate(card);
+    assert.equal(next.tiles, 96);
+    assert.notDeepEqual(next.labels, first);
+    assert.equal(await page.evaluate(() => window.__same_page === true), true, 'the page was not loaded again');
+    assert.match(next.side, /^Live$/);
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally { await browser.close(); await server.stop(); }
+});

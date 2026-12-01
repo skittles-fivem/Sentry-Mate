@@ -3408,6 +3408,20 @@ fn overlay(
         set_speed_kph,
         speed_limit_kph
     );
+    // the pack's bricks ([`model::PackBricks`]): each brick and each temperature at its own time, the newer wins (so
+    // an older log never moves one back); an SNA clears one at its time; and newer CAN data clears one more than
+    // [`model::CAN_READING_STALE_MS`] older than itself, as above. SMO only: no API input sends them.
+    if input == Input::Smo {
+        if let Some(b) = s.extra.bricks.as_deref() {
+            to.extra.bricks.get_or_insert_default().merge(b);
+            if let Some(t) = to.extra.bricks.as_deref().and_then(model::PackBricks::newest_ms) {
+                note_at("extra.bricks", t, at, from);
+            }
+        }
+        if let Some(k) = to.extra.bricks.as_deref_mut() {
+            k.age_out(s.t_ms);
+        }
+    }
     take_extra_text!(paint, wheels, spoiler, roof, keep_climate, charge_status, charge_limit_source);
     take_extra!(
         right_hand_drive,

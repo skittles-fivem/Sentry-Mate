@@ -968,12 +968,139 @@ pub struct SampleExtra {
     /// all, which is not listed. Only a CAN sample has it; the car's Now never keeps it.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub signal_ms: std::collections::BTreeMap<String, u64>,
+    /// The voltage of every brick of the pack, with the coolest and warmest temperature sensor (0x401, 0x332): the
+    /// newest value of each, with when it was sent. A CAN log's last sample has it (the whole log's newest), and the
+    /// car's Now keeps it; it is not part of the stored points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bricks: Option<Box<PackBricks>>,
+}
+
+/// The pack's bricks as the car last sent them (0x401 `ID401BrickVoltages`, 0x332 page 0): the latest value of each
+/// brick with its time, never a history. Follows the rule of the [`CAN_READINGS`] (an SNA the car sends clears the
+/// value, one more than [`CAN_READING_STALE_MS`] older than the car's newest CAN data is cleared), but its shape
+/// (many values, each with its time) is its own, so it is not in that list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PackBricks {
+    /// Per brick in series order (index 0 = brick 1 = the DBC's `Brick0`): (voltage in 0.1 mV, when it was sent in
+    /// ms). A voltage of 0 says the car sent no reading for it (SNA or out of range), or the value went stale; its
+    /// time is kept so an older log can not bring an older value back. `None`: never sent.
+    pub v: Vec<Option<(u16, u64)>>,
+    /// The highest brick number ever sent with a real reading (bricks past the pack, sent as SNA, do not count).
+    pub count: u16,
+    /// The coolest temperature sensor of the pack (0x332 page 0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temp_min: Option<BrickTemp>,
+    /// The warmest temperature sensor of the pack.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temp_max: Option<BrickTemp>,
+}
+
+/// The pack's coolest or warmest temperature sensor, as of `at_ms` (the pack gives no temperature per brick).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BrickTemp {
+    /// °C; `None`: the car said it has no reading, or it went stale.
+    pub c: Option<f64>,
+    /// The sensor's number as the car sends it (0 to 15), when it is a sensor number.
+    pub sensor: Option<u8>,
+    pub at_ms: u64,
+}
+
+impl BrickTemp {
+    /// The newer of two (the later time; the second on a tie).
+    fn newer(a: Option<BrickTemp>, b: Option<BrickTemp>) -> Option<BrickTemp> {
+        match (a, b) {
+            (Some(x), Some(y)) => Some(if y.at_ms >= x.at_ms { y } else { x }),
+            (x, y) => y.or(x),
+        }
+    }
+
+    fn aged(self, t_ms: u64) -> BrickTemp {
+        if self.c.is_some() && self.at_ms.saturating_add(CAN_READING_STALE_MS) < t_ms {
+            BrickTemp { c: None, sensor: None, at_ms: self.at_ms }
+        } else {
+            self
+        }
+    }
+}
+
+impl PackBricks {
+    /// Whether the car has sent nothing of its bricks.
+    pub fn is_empty(&self) -> bool {
+        self.count == 0 && self.v.iter().all(Option::is_none) && self.temp_min.is_none() && self.temp_max.is_none()
+    }
+
+    /// Notes brick `n` (1 for the first) as sent at `t_ms`: `volts_x10000` of 0 says no reading. A real reading
+    /// raises the count to at least `n`.
+    pub fn set(&mut self, n: usize, volts_x10000: u16, t_ms: u64) {
+        if n == 0 {
+            return;
+        }
+        if self.v.len() < n {
+            self.v.resize(n, None);
+        }
+        if self.v[n - 1].is_none_or(|(_, t)| t <= t_ms) {
+            self.v[n - 1] = Some((volts_x10000, t_ms));
+        }
+        if volts_x10000 > 0 {
+            self.count = self.count.max(u16::try_from(n).unwrap_or(u16::MAX));
+        }
+    }
+
+    /// Keeps the bricks as long as the highest one that ever had a reading (the car sends SNA for the pages past its
+    /// pack).
+    pub fn trim(&mut self) {
+        self.v.truncate(usize::from(self.count));
+    }
+
+    /// Takes in what `newer` knows: each brick and each temperature from the later of the two (`newer` on a tie),
+    /// the count the highest.
+    pub fn merge(&mut self, newer: &PackBricks) {
+        if self.v.len() < newer.v.len() {
+            self.v.resize(newer.v.len(), None);
+        }
+        for (mine, theirs) in self.v.iter_mut().zip(&newer.v) {
+            match (*mine, *theirs) {
+                (Some((_, a)), Some((_, b))) if b < a => {}
+                (_, Some(_)) => *mine = *theirs,
+                _ => {}
+            }
+        }
+        self.count = self.count.max(newer.count);
+        self.temp_min = BrickTemp::newer(self.temp_min, newer.temp_min);
+        self.temp_max = BrickTemp::newer(self.temp_max, newer.temp_max);
+        self.trim();
+    }
+
+    /// Clears what is more than [`CAN_READING_STALE_MS`] older than `t_ms` (the car's newest CAN data): a brick's
+    /// voltage becomes 0 (no reading, its time kept), a temperature `None`.
+    pub fn age_out(&mut self, t_ms: u64) {
+        for brick in self.v.iter_mut().flatten() {
+            if brick.0 != 0 && brick.1.saturating_add(CAN_READING_STALE_MS) < t_ms {
+                brick.0 = 0;
+            }
+        }
+        self.temp_min = self.temp_min.map(|b| b.aged(t_ms));
+        self.temp_max = self.temp_max.map(|b| b.aged(t_ms));
+    }
+
+    /// When the car last sent anything of its bricks (ms).
+    pub fn newest_ms(&self) -> Option<u64> {
+        self.v
+            .iter()
+            .flatten()
+            .map(|(_, t)| *t)
+            .chain(self.temp_min.map(|b| b.at_ms))
+            .chain(self.temp_max.map(|b| b.at_ms))
+            .max()
+    }
 }
 
 /// The [`SampleExtra`] values only the car's CAN bus gives (no API input sends them), by name: the coolant inlets,
 /// the drive units' power and temperatures, the 12 V system and the speeds. A reading the car says it has none of
 /// (SNA) clears the car's Now's, and the Now does not keep one more than [`CAN_READING_STALE_MS`] older than the
-/// car's newest CAN data (as Sentry Six Manager shows them).
+/// car's newest CAN data (as Sentry Six Manager shows them). The pack's bricks ([`PackBricks`]) follow the same rule
+/// but are not in this list: each brick has its own time.
 pub const CAN_READINGS: &[&str] = &[
     "battery_inlet_c",
     "powertrain_inlet_c",
@@ -1561,5 +1688,80 @@ mod tests {
             assert_eq!(Source::of_site(site).site(), Some(site));
             assert_eq!(Stream::of_site(site).origin(), Origin::Import(site));
         }
+    }
+
+    fn bricks(sent: &[(usize, u16, u64)]) -> PackBricks {
+        let mut b = PackBricks::default();
+        for &(n, v, t) in sent {
+            b.set(n, v, t);
+        }
+        b
+    }
+
+    #[test]
+    fn pack_bricks_merge_keeps_the_newer_of_each_brick() {
+        let mut kept = bricks(&[(1, 39_120, 2_000), (2, 39_100, 5_000), (3, 39_090, 1_000)]);
+        // the newer log has brick 1 and 3 again, the older log brick 2 (an older time) and a fourth brick
+        let other = bricks(&[(1, 39_121, 4_000), (2, 39_000, 3_000), (4, 39_110, 4_000)]);
+        kept.merge(&other);
+        assert_eq!(kept.v[0], Some((39_121, 4_000)));
+        assert_eq!(kept.v[1], Some((39_100, 5_000)), "an older reading never moves a brick back");
+        assert_eq!(kept.v[2], Some((39_090, 1_000)));
+        assert_eq!(kept.v[3], Some((39_110, 4_000)));
+        assert_eq!(kept.count, 4);
+        // the same time: the merged one
+        kept.merge(&bricks(&[(3, 39_095, 1_000)]));
+        assert_eq!(kept.v[2], Some((39_095, 1_000)));
+    }
+
+    #[test]
+    fn an_sna_brick_clears_the_kept_one_at_its_time() {
+        let mut kept = bricks(&[(1, 39_120, 2_000), (2, 39_100, 2_000), (3, 39_090, 2_000)]);
+        kept.merge(&bricks(&[(2, 0, 3_000)]));
+        assert_eq!(kept.v[1], Some((0, 3_000)), "no reading, at the time it was said");
+        // an older log cannot bring the value back
+        kept.merge(&bricks(&[(2, 39_100, 2_500)]));
+        assert_eq!(kept.v[1], Some((0, 3_000)));
+        // a newer one does
+        kept.merge(&bricks(&[(2, 39_101, 3_500)]));
+        assert_eq!(kept.v[1], Some((39_101, 3_500)));
+    }
+
+    #[test]
+    fn a_brick_older_than_five_minutes_of_newer_can_data_is_cleared_but_keeps_its_time() {
+        let mut kept = bricks(&[(1, 39_120, 1_000), (2, 39_100, 200_000)]);
+        kept.temp_min = Some(BrickTemp { c: Some(24.0), sensor: Some(3), at_ms: 1_000 });
+        kept.temp_max = Some(BrickTemp { c: Some(26.5), sensor: Some(11), at_ms: 200_000 });
+        // exactly five minutes older is still current
+        kept.age_out(1_000 + CAN_READING_STALE_MS);
+        assert_eq!(kept.v[0], Some((39_120, 1_000)));
+        kept.age_out(1_001 + CAN_READING_STALE_MS);
+        assert_eq!(kept.v[0], Some((0, 1_000)), "stale: no reading, its time kept");
+        assert_eq!(kept.v[1], Some((39_100, 200_000)));
+        assert_eq!(kept.temp_min, Some(BrickTemp { c: None, sensor: None, at_ms: 1_000 }));
+        assert_eq!(kept.temp_max.and_then(|t| t.c), Some(26.5));
+        assert_eq!(kept.newest_ms(), Some(200_000));
+        assert_eq!(kept.count, 2, "the pack is as big as it was");
+    }
+
+    #[test]
+    fn the_count_is_the_highest_brick_ever_sent_with_a_reading() {
+        // bricks past the pack come as SNA (0): they do not count, and a merge keeps them out
+        let b = bricks(&[(1, 39_120, 1_000), (2, 39_100, 1_000), (3, 0, 1_000), (4, 0, 1_000)]);
+        assert_eq!(b.count, 2);
+        let mut taken = PackBricks::default();
+        taken.merge(&b);
+        assert_eq!((taken.count, taken.v.len()), (2, 2));
+        let mut kept = bricks(&[(5, 39_000, 1_000)]);
+        assert_eq!((kept.count, kept.v.len()), (5, 5));
+        kept.merge(&b);
+        assert_eq!(kept.count, 5, "never goes down");
+        assert_eq!(kept.v[0], Some((39_120, 1_000)));
+        assert_eq!((kept.v[2], kept.v[3]), (Some((0, 1_000)), Some((0, 1_000))), "said to have no reading");
+        assert!(kept.v[4].is_some_and(|b| b.0 == 39_000));
+        assert!(PackBricks::default().is_empty() && !kept.is_empty());
+        // a stored one reads back
+        let json = serde_json::to_string(&kept).unwrap();
+        assert_eq!(serde_json::from_str::<PackBricks>(&json).unwrap(), kept);
     }
 }

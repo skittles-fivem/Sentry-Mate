@@ -497,7 +497,60 @@ pub(crate) struct Table {
     pub gps: Vec<[usize; 3]>,
     /// Wanted series the set doesn't have or whose unit isn't known (for tests and notes).
     pub missing: Vec<&'static str>,
+    /// Where the pack's bricks are in the set (0x401, 0x332); `None` for a set without 0x401 (the legacy S/X one).
+    pub bricks: Option<BrickSignals>,
 }
+
+/// The message with every brick's voltage.
+pub(crate) const BRICK_VOLTAGES_MESSAGE: u32 = 0x401;
+/// The message with the coolest and warmest temperature sensor of the pack (and the bricks with the highest and
+/// lowest voltage).
+pub(crate) const BRICK_EXTREMES_MESSAGE: u32 = 0x332;
+
+/// Where the pack's bricks are in a DBC set ([`Table::bricks`]).
+#[derive(Debug)]
+pub(crate) struct BrickSignals {
+    /// The signal (its place in message 0x401) of brick `n + 1`'s voltage (the DBC's `Brick<n>`): `None` where the
+    /// message has none.
+    pub by_brick: Vec<Option<usize>>,
+    /// In message 0x332: the signals of the coolest temperature, the warmest one, the coolest sensor's number and
+    /// the warmest one's.
+    pub temp_signal: [Option<usize>; 4],
+    /// The candidates (in [`Table::cands`]) that read the coolest and the warmest temperature (the unit's conversion
+    /// and the not available values of the sample's own brick temperatures).
+    pub temp_cand: [Option<usize>; 2],
+}
+
+/// The pack's brick signals in a set.
+fn brick_signals(profile: dbc::Profile, t: &Table) -> Option<BrickSignals> {
+    let dbc = profile.dbc();
+    let volts = dbc.messages.get(&BRICK_VOLTAGES_MESSAGE)?;
+    let mut by_brick: Vec<Option<usize>> = Vec::new();
+    for (i, s) in volts.signals.iter().enumerate() {
+        let Some(n) = s.series.strip_prefix("Brick").and_then(|n| n.parse::<usize>().ok()) else { continue };
+        if n >= MAX_BRICKS {
+            continue;
+        }
+        if by_brick.len() <= n {
+            by_brick.resize(n + 1, None);
+        }
+        by_brick[n] = Some(i);
+    }
+    let extremes = dbc.messages.get(&BRICK_EXTREMES_MESSAGE);
+    let find = |series: &str| extremes.and_then(|m| m.signals.iter().position(|s| s.series == series));
+    let temp_signal = [
+        find("BattBrickTempMin332"),
+        find("BattBrickTempMax332"),
+        find("BattBrickTempMinNum332"),
+        find("BattBrickempMaxNum332"),
+    ];
+    let cand = |series: &str| t.by_series.get(series).and_then(|c| c.first().copied());
+    let temp_cand = [cand("BattBrickTempMin332"), cand("BattBrickTempMax332")];
+    Some(BrickSignals { by_brick, temp_signal, temp_cand })
+}
+
+/// The most bricks a pack has to be told of: 0x401's 37 pages of 3.
+pub(crate) const MAX_BRICKS: usize = 111;
 
 /// One wanted signal of a message ([`Table::by_message`]).
 #[derive(Debug)]
@@ -686,6 +739,7 @@ fn build(profile: dbc::Profile) -> Table {
             t.by_message.insert(m.id, wanted);
         }
     }
+    t.bricks = brick_signals(profile, &t);
     t
 }
 

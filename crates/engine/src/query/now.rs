@@ -119,6 +119,58 @@ pub struct DriveNow {
     pub provisional: bool,
 }
 
+/// The voltage of every brick of the pack and its coolest and warmest temperature sensor ([`NowView::bricks`]).
+/// CAN only (0x401, 0x332); the pack gives no temperature per brick.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BricksView {
+    /// When the car last sent anything of its bricks (also when every value below is out of date).
+    pub at_ms: u64,
+    /// The highest brick number the car ever sent a reading for: the pack's size as far as it is known.
+    pub count: u16,
+    /// Each brick's voltage, V, brick 1 first (`count` of them): null for a brick the car has not sent, says it has
+    /// no reading of (SNA), or whose reading is more than [`model::CAN_READING_STALE_MS`] older than the car's newest
+    /// CAN data.
+    pub v: Vec<Option<f64>>,
+    /// The pack's coolest and warmest temperature sensor, °C (null: not sent, no reading or out of date).
+    pub coolest_c: Option<BrickTempView>,
+    pub warmest_c: Option<BrickTempView>,
+}
+
+/// A temperature sensor of the pack: `{ value, at_ms, sensor }`, the sensor's number as the car sends it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BrickTempView {
+    pub value: f64,
+    pub at_ms: u64,
+    pub sensor: Option<u8>,
+}
+
+/// The car's bricks as the API gives them. A value is the car's current one while it is no more than
+/// [`model::CAN_READING_STALE_MS`] older than the car's newest CAN data (`smo_last`), as the CAN-only readings are
+/// (the pipeline clears one as newer CAN data comes; this covers a Now kept from before); a raw 0 is no reading.
+/// `None` for a car that never sent a brick's voltage.
+fn bricks_view(b: Option<&model::PackBricks>, smo_last: Option<u64>) -> Option<BricksView> {
+    let b = b.filter(|b| b.count > 0)?;
+    let current = |t: u64| smo_last.is_none_or(|l| t.saturating_add(model::CAN_READING_STALE_MS) >= l);
+    let v = (0..usize::from(b.count))
+        .map(|i| match b.v.get(i).copied().flatten() {
+            Some((raw, t)) if raw > 0 && current(t) => Some(f64::from(raw) / 10_000.0),
+            _ => None,
+        })
+        .collect();
+    let temp = |t: Option<model::BrickTemp>| {
+        let t = t?;
+        let value = r(t.c.filter(|_| current(t.at_ms)), 1)?;
+        Some(BrickTempView { value, at_ms: t.at_ms, sensor: t.sensor })
+    };
+    Some(BricksView {
+        at_ms: b.newest_ms().unwrap_or(0),
+        count: b.count,
+        v,
+        coolest_c: temp(b.temp_min),
+        warmest_c: temp(b.temp_max),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Software {
     pub version: Option<String>,
@@ -181,6 +233,9 @@ pub struct NowView {
     /// The cruise / Autopilot set speed and the speed limit the car knows, km/h.
     pub set_speed_kph: Option<V<f64>>,
     pub speed_limit_kph: Option<V<f64>>,
+    /// The voltage of every brick of the pack with its coolest and warmest temperature sensor (CAN only), the
+    /// newest value of each; null for a car that never sent them.
+    pub bricks: Option<BricksView>,
     pub setpoint_left_c: Option<V<f64>>,
     pub setpoint_right_c: Option<V<f64>>,
     pub lv_v: Option<V<f64>>,
@@ -1180,6 +1235,7 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
         lv_battery_a: can(s.extra.lv_battery_a, 3, "extra.lv_battery_a"),
         set_speed_kph: can(s.extra.set_speed_kph, 1, "extra.set_speed_kph"),
         speed_limit_kph: can(s.extra.speed_limit_kph, 1, "extra.speed_limit_kph"),
+        bricks: bricks_view(s.extra.bricks.as_deref(), smo_last),
         setpoint_left_c: None,
         setpoint_right_c: None,
         lv_v: vf(s.lv_voltage_v, 2, t("lv_voltage_v")),

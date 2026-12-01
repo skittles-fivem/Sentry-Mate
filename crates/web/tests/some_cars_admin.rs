@@ -223,6 +223,35 @@ async fn another_cars_live_figures_send_an_admin_of_some_cars_no_frame() {
     assert!(!text.contains("9137") && !text.contains("tesla:1"), "{text}");
 }
 
+/// The voltages of every brick of another car's pack (the `bricks` of its Now): not read through the Now's route (a
+/// hidden car answers as one that does not exist), and not sent in a live frame either.
+#[tokio::test]
+async fn another_cars_bricks_are_neither_read_nor_streamed_to_an_admin_of_some_cars() {
+    use std::sync::Arc;
+    use web::events::Event;
+    let s = TestServer::start(&[1, 2]).await;
+    let mut admin = s.admin().await;
+    let mut some = s.admin_of(&mut admin, &[1]).await;
+    let answer = |r: web::testkit::Res| (r.status, r.json()["error"].clone());
+    let hidden = answer(some.get("/api/v1/cars/c2/now").await);
+    let missing = answer(some.get("/api/v1/cars/c9/now").await);
+    assert_eq!(hidden.0, 404, "{hidden:?}");
+    assert_eq!(hidden, missing, "a hidden car is one that does not exist");
+    let events = s.app.events.clone();
+    let publish = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        for (car, volts) in [(2u32, 3.9871), (1, 3.9123)] {
+            let bricks = json!({ "at_ms": 5, "count": 2, "v": [volts, volts], "coolest_c": null, "warmest_c": null });
+            let whole = Arc::new(json!({ "state": "parked", "bricks": bricks }));
+            events.publish(Event::Now { car, whole: whole.clone(), delta: whole });
+        }
+    });
+    let text = some.events_for(1500).await;
+    publish.await.unwrap();
+    assert!(text.contains("3.9123"), "their own car's bricks: {text}");
+    assert!(!text.contains("3.9871") && !text.contains("\"c2\""), "another car's bricks: {text}");
+}
+
 /// The filtered live figures an admin of some cars was last sent are forgotten when their cars change: after a
 /// while with every car (unfiltered frames), back to their car, the next one goes out although it reads as the one
 /// sent before (the page shows the unfiltered one until then).

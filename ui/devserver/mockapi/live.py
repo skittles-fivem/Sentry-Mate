@@ -9,7 +9,7 @@ from __future__ import annotations
 from . import offcan, placing
 from . import healthtests
 from . import sources as S
-from .util import DAY, HOUR, MIN, r
+from .util import DAY, HOUR, MIN, h01, r
 
 FLEET_STATE = {"drive": "driving", "charge": "charging", "update": "parked", "gap": "unknown"}
 
@@ -374,6 +374,9 @@ def _now_object(app, car_id, t):
         # drive units' power and stator temperatures, the 12 V system, the set speed and the limit (parked: the last
         # drive's with its own time for 5 minutes, then null, as the server gives them)
         **_can_extras(seg.source == "can", driving, vals, ts, since),
+        # the voltage of every brick of the pack, with the coolest and warmest sensor (CAN only: not the legacy S/X)
+        "bricks": None if legacy or seg.source != "can" or soc is None
+        else drop_stale_bricks(bricks_now(car, soc, vals.get("battery_c"), ts), ts),
         "setpoint_left_c": W(vals.get("setpoint_left_c"), ts), "setpoint_right_c": W(vals.get("setpoint_right_c"), ts),
         "lv_v": W(vals.get("lv_v"), ts),
         # the pack's voltage and current (the BMS on the CAN bus; current positive into the pack)
@@ -437,6 +440,41 @@ def _can_extras(can, driving, vals, ts, since):
     }, ts)
 
 
+def bricks_now(car, soc, battery_c, ts):
+    """The Now's `bricks` (0x401's voltages, 0x332's coolest and warmest sensor): made-up and plausible. A Model Y's
+    2170 pack has 96 bricks (so has any NCA/NMC car here); the LFP Model 3 sends 106, which no known layout fits (the
+    page's plain numbered fallback). Each brick has its own fixed offset from the pack's level and a little noise that
+    changes every 5 s (so a page open can be seen to follow); brick 37 sits 9 mV low. `at_ms` is the car's newest."""
+    lfp = car.chemistry == "lfp"
+    n = 106 if lfp else 96
+    base = 3.20 + 0.0015 * soc if lfp else 3.45 + 0.0072 * soc
+    v = []
+    for i in range(n):
+        x = base + (h01("brick", car.id, i) - 0.5) * 0.012 + (h01("brick-n", car.id, i, ts // 5000) - 0.5) * 0.002
+        if i == 36:
+            x -= 0.009
+        v.append(r(x, 4))
+    cool = int(h01("brick-cool", car.id, ts // 60_000) * 16)
+    warm = (cool + 1 + int(h01("brick-warm", car.id, ts // 60_000) * 15)) % 16
+    return {
+        "at_ms": ts, "count": n, "v": v,
+        "coolest_c": None if battery_c is None else {"value": r(battery_c - 1.0, 1), "at_ms": ts, "sensor": cool},
+        "warmest_c": None if battery_c is None else {"value": r(battery_c + 1.0, 1), "at_ms": ts, "sensor": warm},
+    }
+
+
+def drop_stale_bricks(b, newest):
+    """The server's rule on a Now's bricks: each value (a brick's voltage, a temperature) more than
+    `CAN_READING_STALE_MS` older than the car's newest CAN data (`newest`, ms) is null; `at_ms` (the time of the last
+    word) and `count` stay."""
+    if b is None:
+        return None
+    if b["at_ms"] + CAN_READING_STALE_MS < newest:
+        b["v"] = [None] * len(b["v"])
+        b["coolest_c"] = b["warmest_c"] = None
+    return b
+
+
 def now_scene(obj, scene):
     """--now-scene for car c1, parked at home and plugged in, the charge complete (as a car left plugged in overnight).
     `parked-sentry`: parked with Sentry on, only its vehicle bus awake: the doors, modes, display, accessory power and
@@ -488,6 +526,7 @@ def now_scene(obj, scene):
     if scene == "never-seen":
         f.update(display_on=None, accessory_power=None, parking_brake=None)
         obj["battery_inlet_c"] = None
+        obj["bricks"] = None
     c = obj["charge"]
     for k in list(c):
         if isinstance(c[k], dict) and set(c[k]) == {"value", "at_ms"}:
@@ -619,7 +658,7 @@ def synthetic_now(app, car_id, t, meta):
                      "elevation_m": None, "heading_deg": None, "place": None, "address": None},
         "charge": {"status": W("charging" if n["state"] == "charging" else "disconnected", at),
                    "plugged": W(n["plugged"], at), "power_kw": W(n["charge_power_kw"], at)},
-        "awake_reasons": [], "drive": None,
+        "awake_reasons": [], "drive": None, "bricks": None,
         "software": {"version": None, "version_source": None, "version_since_ms": None, "changed_since_ms": None},
     }
 
