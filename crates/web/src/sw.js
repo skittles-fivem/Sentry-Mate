@@ -16,6 +16,9 @@
 // - Who is signed in and which pack they see: signing in or out, a change of preferences or packs, and any 401 on
 //   a read drop the kept answers and the kept page; signing out drops the files too, and so does the message
 //   { type: 'sentry-mate:clear' } from a page. /original and /original/off drop the kept page.
+// - The account's time zone: the server groups a car's days in it, so a read of /me/preferences whose time_zone
+//   is not the one the kept answers were read in (changed on another device, say) drops them before the page gets
+//   it; the page's first reads after a reload then never get another zone's days, not even as a stale answer.
 
 const SHELL = 'sm-shell-v1';
 const ASSETS = 'sm-assets-v1';
@@ -34,6 +37,11 @@ const memory = new Map();
 let memoryBytes = 0;
 // one more on every clear: work started before a clear keeps nothing
 let generation = 0;
+// the account's time zone the kept answers were read in (/me/preferences time_zone; null: Automatic), undefined
+// before a read of the preferences was seen; one more `answersGen` each time the kept answers are dropped for it
+const PREFS = '/api/v1/me/preferences';
+let answersZone;
+let answersGen = 0;
 
 self.addEventListener('install', () => { self.skipWaiting(); });
 
@@ -217,14 +225,26 @@ function api(event, req, path, url) {
     return;
   }
   if ((req.headers.get('accept') || '').includes('text/event-stream')) return;
-  event.respondWith(read(event, req, url.href));
+  event.respondWith(read(event, req, url.href, path));
+}
+
+// The preferences as read: another time zone than the kept answers were read in drops them (and what is being read
+// now keeps nothing), before the page has the preferences and asks for anything in that zone.
+async function noteZone(res) {
+  let zone;
+  try { zone = (await res.clone().json())?.time_zone ?? null; } catch { return; }
+  if (zone === answersZone) return;
+  answersZone = zone;
+  answersGen += 1;
+  memory.clear();
+  memoryBytes = 0;
 }
 
 // the network reads under way that a stale-ok read may join: url -> { joiners: [{ resolve, reject }] }. Only reads
 // sent without a tag (an answer to one is never a 304 that the joiner could not read).
 const underway = new Map();
 
-async function read(event, req, key) {
+async function read(event, req, key, path) {
   if (req.headers.get(STALE_OK) === '1') {
     const e = recall(key);
     if (e) return stale(e);
@@ -233,7 +253,7 @@ async function read(event, req, key) {
     const w = underway.get(key);
     if (w) return new Promise((resolve, reject) => w.joiners.push({ resolve, reject }));
   }
-  const gen = generation;
+  const gen = generation, zgen = answersGen;
   const mine = req.headers.has('if-none-match') || underway.has(key) ? null : { joiners: [] };
   if (mine) underway.set(key, mine);
   const done = () => { if (mine && underway.get(key) === mine) underway.delete(key); };
@@ -254,16 +274,18 @@ async function read(event, req, key) {
     await clear({ files: false });
     return res;
   }
-  if (res.ok) event.waitUntil(remember(key, res.clone(), gen).catch(() => {}));
+  if (res.ok && path === PREFS) await noteZone(res);
+  // (the preferences themselves are of the zone they name)
+  if (res.ok) event.waitUntil(remember(key, res.clone(), gen, path === PREFS ? answersGen : zgen).catch(() => {}));
   return res;
 }
 
-async function remember(key, res, gen) {
+async function remember(key, res, gen, zgen) {
   const type = res.headers.get('content-type') || '';
   if (!/^application\/([\w.-]+\+)?json/i.test(type)) return;
   if (/no-store/i.test(res.headers.get('cache-control') || '')) return;
   const body = await res.arrayBuffer();
-  if (gen !== generation || body.byteLength > MEMORY_BYTES) return;
+  if (gen !== generation || zgen !== answersGen || body.byteLength > MEMORY_BYTES) return;
   forget(key);
   memory.set(key, { body, status: res.status, type, at: Date.now() });
   memoryBytes += body.byteLength;

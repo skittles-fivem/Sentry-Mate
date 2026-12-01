@@ -236,6 +236,39 @@ test('API reads: the network first, the last answer in memory for a stale-ok rea
   assert.ok([...w.caches.store.values()].every((m) => [...m.keys()].every((k) => !k.includes('/api/'))));
 });
 
+test('the account time zone changed on another device: the kept answers of the old zone go before the page reads it', async () => {
+  const w = worker();
+  const stale = { headers: { 'X-Sentry-Mate-Stale-Ok': '1' } };
+  const day = '/api/v1/cars/c1/statistics?period=day';
+  let zone = 'Pacific/Auckland';
+  // (the day the server puts 11:30 PM UTC on: the 13th in Auckland, the 12th in Los Angeles)
+  const date = () => (zone === 'Pacific/Auckland' ? '2026-01-13' : '2026-01-12');
+  w.answer = (url) => (url.endsWith('/me/preferences') ? json({ time_zone: zone }) : json({ time_zone: zone, label: date() }));
+  await w.go('/api/v1/me/preferences');
+  await w.go(day);
+  // the same zone again (a reload): the kept answer stays
+  await w.go('/api/v1/me/preferences');
+  w.answer = () => { throw new TypeError('offline'); };
+  assert.equal((await (await w.go(day, stale)).json()).label, '2026-01-13');
+
+  // Los Angeles, chosen elsewhere; the page reloads: its preferences first, then its first reads stale-ok
+  zone = 'America/Los_Angeles';
+  w.answer = (url) => (url.endsWith('/me/preferences') ? json({ time_zone: zone }) : json({ time_zone: zone, label: date() }));
+  assert.equal((await (await w.go('/api/v1/me/preferences')).json()).time_zone, 'America/Los_Angeles', 'the page gets them');
+  const first = await w.go(day, stale);
+  assert.equal(first.headers.has('X-Sentry-Mate-Stale'), false, 'never the Auckland answer');
+  assert.deepEqual(await first.json(), { time_zone: 'America/Los_Angeles', label: '2026-01-12' });
+  // the preferences themselves are kept (offline, the page still has them)
+  w.answer = () => { throw new TypeError('offline'); };
+  assert.equal((await (await w.go('/api/v1/me/preferences', stale)).json()).time_zone, 'America/Los_Angeles');
+  // Automatic (null) is a zone of its own too
+  zone = null;
+  w.answer = () => json({ time_zone: null });
+  await w.go('/api/v1/me/preferences');
+  w.answer = () => { throw new TypeError('offline'); };
+  await assert.rejects(w.go(day, stale), TypeError, 'nothing of Los Angeles kept');
+});
+
 test('signing out, a 401, a changed pack and the clear message drop what is kept', async () => {
   const w = worker();
   const stale = { headers: { 'X-Sentry-Mate-Stale-Ok': '1' } };
