@@ -78,13 +78,37 @@ async fn list(State(app): State<AppState>, v: crate::Viewer, q: crate::Params) -
             }
             if v.is_admin() {
                 out.extend(super::release::notices(app));
-                out.extend(super::full_rebuild::notices(app));
-                out.extend(super::system::notices(app));
+                if v.sees_every_car() {
+                    // (a full rebuild's notices name the cars of the run: any car)
+                    out.extend(super::full_rebuild::notices(app));
+                    out.extend(super::system::notices(app));
+                } else {
+                    // a car's notices (a rebuild that failed, damaged or repaired files) only when every car they name
+                    // is one this admin sees
+                    out.extend(super::system::notices(app).into_iter().filter(|n| {
+                        let cars = cars_named(n);
+                        !cars.is_empty() && cars.iter().all(|c| v.sees(*c))
+                    }));
+                }
             }
             Ok(out)
         })
         .await?;
     crate::csv::answer(&q, "notices", json!({ "items": items, "next": null }))
+}
+
+/// The cars a notice's `detail` names (`car`, or each of `files[].car`).
+fn cars_named(n: &Notice) -> Vec<model::CarId> {
+    let Some(d) = &n.detail else { return Vec::new() };
+    let mut out: Vec<model::CarId> = d["car"].as_str().and_then(crate::ids::parse_car).into_iter().collect();
+    if let Some(files) = d["files"].as_array() {
+        out.extend(files.iter().filter_map(|f| f["car"].as_str().and_then(crate::ids::parse_car)));
+        // (a file that names no car: not one this admin may be told of)
+        if files.iter().any(|f| f["car"].as_str().is_none()) {
+            return Vec::new();
+        }
+    }
+    out
 }
 
 /// The notices of this server's side of a move: a move code waiting (`move_code_waiting`), a new server copying

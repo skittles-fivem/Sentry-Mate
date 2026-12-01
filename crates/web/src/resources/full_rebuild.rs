@@ -132,13 +132,49 @@ pub fn shown_for(sees: impl Fn(CarId) -> bool, mut v: Value) -> Value {
             list.retain(|x| seen(x));
         }
     };
+    let had = v["cars"].as_array().is_some_and(|a| !a.is_empty());
     keep(&mut v["cars"]);
     keep(&mut v["version"]["stale_cars"]);
     if let Some(h) = v["history"].as_array_mut() {
-        for x in h {
+        for x in h.iter_mut() {
             keep(&mut x["cars"]);
         }
+        // (a past run of none of their cars is not theirs to know of)
+        h.retain(|x| x["cars"].as_array().is_some_and(|a| !a.is_empty()));
     }
+    // a run of none of their cars: as if none ran (its progress, times, causes and who asked are about other cars)
+    if had && v["cars"].as_array().is_some_and(Vec::is_empty) {
+        for k in [
+            "id",
+            "scope",
+            "car",
+            "reason",
+            "phase",
+            "percent",
+            "rate_bytes_per_s",
+            "rate_logs_per_s",
+            "rate_days_per_s",
+            "eta_ms",
+            "speed",
+            "started_ms",
+            "finished_ms",
+            "last_progress_ms",
+            "error",
+            "by",
+            "hold",
+        ] {
+            v[k] = Value::Null;
+        }
+        v["state"] = json!("idle");
+        v["logs"] = json!({ "done": 0, "total": 0, "failed": 0 });
+        v["days"] = json!({ "done": 0, "total": 0 });
+        v["bytes"] = json!({ "done": 0, "total": 0, "copied": 0 });
+        v["causes"] = json!([]);
+        v["stalled"] = json!(false);
+        v["cancelling"] = json!(false);
+    }
+    // (the run's own error repeats a failing car's message: their cars' errors are in `errors`)
+    v["error"] = Value::Null;
     if !v["car"].is_null() && !seen(&v["car"]) {
         v["car"] = Value::Null;
     }
@@ -641,7 +677,8 @@ fn tell_pages(app: &AppState, notice: Value) {
     app.events.publish(crate::events::Event::Notice {
         notice: std::sync::Arc::new(notice),
         admins_only: true,
-        every_car: false,
+        // (the full rebuild's notices name the cars of the run, and a repair's its car)
+        every_car: true,
     });
 }
 
@@ -703,8 +740,20 @@ mod tests {
             "errors": [{ "car": "c2", "message": "x" }, { "car": "c1", "message": "y" }, { "car": null, "message": "z" }],
             "version": { "stale_cars": ["c2", "c1"] }, "history": [{ "cars": ["c1", "c2"] }], "percent": 40,
         });
-        let s = shown_for(|c| c == 1, v);
+        let s = shown_for(|c| c == 1, v.clone());
         assert_eq!(s["cars"], json!(["c1"]));
+        // a run of none of their cars reads as none: no state, progress or past run of it
+        let mut other = v.clone();
+        other["cars"] = json!(["c2"]);
+        other["state"] = json!("running");
+        other["by"] = json!("owner");
+        other["history"] = json!([{ "cars": ["c2"] }, { "cars": ["c1", "c2"] }]);
+        let o = shown_for(|c| c == 1, other);
+        assert_eq!(
+            (o["state"].clone(), o["by"].clone(), o["percent"].clone()),
+            (json!("idle"), Value::Null, Value::Null)
+        );
+        assert_eq!(o["history"], json!([{ "cars": ["c1"] }]));
         assert_eq!(s["car"], Value::Null);
         assert_eq!((s["cars_done"].clone(), s["cars_total"].clone()), (Value::Null, Value::Null));
         assert_eq!(s["errors"], json!([{ "car": "c1", "message": "y" }]));
