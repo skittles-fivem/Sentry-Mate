@@ -1390,6 +1390,47 @@ mod tests {
         assert_eq!(seen["state"], "idle", "{seen:#}");
     }
 
+    /// A run kept by the server before cars had parts, of their car still to do and another car under way, carried on
+    /// by the server's start: their car is a run of theirs from then on (begun then, for what is known of their car
+    /// alone), so what they read and what refuses their car's rebuild agree, and nothing of the other car is told.
+    #[test]
+    fn a_run_kept_before_cars_had_parts_carried_on_shows_their_car_still_to_do_as_theirs() {
+        let gps = Cause::new("gps_layout", "The car's GPS layout changed: its positions are read again");
+        let mut r = FullRecord::begin(
+            7,
+            vec![(2, vec![gps]), (1, vec![Cause::new("server_update", "Server updated: made up")])],
+            false,
+            Reason::Owner,
+            Some("root".into()),
+            None,
+            engine::full::derived_version(),
+            1_000_000,
+        );
+        r.phase_at(Phase::Decoding, 1_001_000);
+        let mut old = serde_json::to_value(&r).expect("a record");
+        old.as_object_mut().expect("an object").remove("parts");
+        let s = Server::new();
+        s.db.kv().put("engine", "full-rebuild", &serde_json::to_vec(&old).expect("its bytes")).expect("kept");
+        let only_1 = |c: CarId| c == 1;
+        s.e.full_resume_for_tests();
+        let now = s.e.full_rebuild_status().expect("read").expect("a run").parts[1].taken_ms;
+        assert!(now > 1_001_000, "begun when carried on, not at the run's start");
+        let seen = s.seen(now + S);
+        assert_eq!(
+            (&seen["state"], &seen["phase"], &seen["cars"], &seen["started_ms"], &seen["hold"]),
+            (&json!("running"), &json!("queued"), &json!(["c1"]), &json!(now), &Value::Null),
+            "{seen:#}"
+        );
+        assert!(s.e.full_rebuild_running_for(&only_1), "refused as their run under way is");
+        assert!(!s.e.full_rebuild_hides_for(&only_1, None), "nothing hidden refuses them");
+        let text = seen.to_string();
+        assert!(!text.contains("gps_layout") && !text.contains("made up") && !text.contains("c2"), "{seen:#}");
+        // (the run as a whole, to an admin who sees every car, is as it was; the car under way's own run began with
+        // its turn)
+        let all = s.e.full_rebuild_status().expect("read").expect("a run");
+        assert_eq!((all.started_ms, all.car(), all.parts[0].taken_ms), (1_000_000, Some(2), 1_000_000), "{all:#?}");
+    }
+
     /// Their car still to do in a run kept by the server before cars had parts, with another car: hidden from them,
     /// yet it holds their car (their car's own rebuild waits for it), and their ask for the car makes it a run of
     /// theirs from that ask on (none of the run's start or causes told).

@@ -769,6 +769,32 @@ impl FullRecord {
         }
     }
 
+    /// A run of more cars kept by the server before cars had parts, under way: each car still to do (its part made up
+    /// with the whole run's start and causes, any car's: [`CarPart::mended`]) is from `now` on a run of its own, as an
+    /// admin's ask for it makes it ([`FullRecord::take_in`]): taken in now (the car under way when its turn began),
+    /// for what is known of the car alone (`of`: its reason and causes), its end owed on the car. So an account that
+    /// sees only some of the run's cars is shown its car still to do as a run of theirs (its rebuild and repairs
+    /// refused as for one), never a run hidden from them that still refuses them. Whether a part changed.
+    pub fn own_mended_at(&mut self, now: u64, of: impl Fn(CarId) -> (Reason, Vec<Cause>)) -> bool {
+        let many = self.cars.iter().any(|c| self.cars.first() != Some(c));
+        if !self.running() || !many {
+            return false;
+        }
+        let begun = (self.phase != Phase::Queued).then_some(self.index);
+        let car_started = self.car_started_ms;
+        let mut changed = false;
+        for (i, p) in self.parts.iter_mut().enumerate().filter(|(_, p)| p.mended && p.end.is_none()) {
+            let (reason, causes) = of(p.car);
+            p.mended = false;
+            p.taken_ms = if begun == Some(i) { car_started.min(now) } else { now };
+            p.reason = reason;
+            p.causes = causes;
+            p.audited_end = false;
+            changed = true;
+        }
+        changed
+    }
+
     /// The car under way's own counts (on top of the cars before it), as its part would end `status` at `now`.
     fn part_end(&self, status: FullStatus, now: u64) -> PartEnd {
         PartEnd {
@@ -1967,6 +1993,22 @@ impl Engine {
             let Some(mut r) = self.full_get().ok().flatten() else { return };
             if !r.running() {
                 return;
+            }
+            // a run of more cars kept by the server before cars had parts: each car still to do is from now on a run
+            // of its own begun now, for what is known of the car alone (shown to its admins as theirs, its rebuild and
+            // repairs refused as for it, never another car's run hidden behind a refusal)
+            let stale = self.version_stale();
+            let of = |c: CarId| {
+                if stale.contains(&c) {
+                    (Reason::Version, self.stale_causes(&[c]))
+                } else {
+                    (Reason::Owner, vec![Cause::owner(None)])
+                }
+            };
+            if r.own_mended_at(now_ms(), of)
+                && let Err(err) = self.full_put(&r)
+            {
+                tracing::error!("full rebuild: its record could not be written: {err}");
             }
             if r.version != now_v {
                 // its own cars (each with its own causes, noted on it: a car still to do is not taken in again); the
