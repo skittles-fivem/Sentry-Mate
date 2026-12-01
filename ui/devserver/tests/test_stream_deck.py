@@ -99,6 +99,22 @@ class StreamDeck(ServerCase):
         for code in ("stream-deck-link-made", "stream-deck-link-off"):
             self.assertIn(code, acts)
 
+    def test_2b_waiting_request(self):
+        import time
+        tok = self.make(["c1"])["token"]
+        at = json.loads(self.read(READ, tok)[1])["at_ms"]
+        # newer already: at once
+        t = time.monotonic()
+        b = json.loads(self.read(f"{READ}?after_ms={at - 1}&wait=5", tok)[1])
+        self.assertGreaterEqual(b["at_ms"], at)
+        self.assertLess(time.monotonic() - t, 1.0)
+        # nothing newer yet: at most the wait (6 s at most), then the values as they are
+        t = time.monotonic()
+        b = json.loads(self.read(f"{READ}?after_ms={at + 3_600_000}&wait=1", tok)[1])
+        self.assertGreaterEqual(time.monotonic() - t, 0.9)
+        self.assertLess(time.monotonic() - t, 3.0)
+        self.assertEqual(set(b), {"car", "at_ms", "age_s", "stale", "units", "stats"})
+
     def test_3_wrong_tokens_slow_down(self):
         made = self.make(["c1"])
         anon = Client(self.server.port)

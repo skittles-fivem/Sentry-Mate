@@ -17,6 +17,7 @@ import json
 import math
 import re
 import secrets
+import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -332,8 +333,8 @@ def _answer_for(req, cid, c):
             "stale": age is None or age > STALE_S, "units": c, "stats": stats_of(n, c, req.now)}
 
 
-def _answer(req):
-    link = _admit(req)
+def _answer(req, link=None):
+    link = link if link is not None else _admit(req)
     c = _choice(req)
     mine = _cars(req, link)
     want = (req.q("car") or "").strip().lower()
@@ -353,12 +354,42 @@ def _answer(req):
     return best
 
 
+# The longest a request with `wait` waits for newer values (s), as the real server's MAX_WAIT_S.
+MAX_WAIT_S = 6
+
+
+def _wait_of(req):
+    try:
+        after = int((req.q("after_ms") or "").strip())
+        wait = min(int((req.q("wait") or "").strip()), MAX_WAIT_S)
+    except ValueError:
+        return None
+    return (after, wait) if wait > 0 else None
+
+
+def _answer_when_newer(req):
+    # with after_ms and wait: the answer waits until the car's values are newer than after_ms, or the wait is over
+    link = _admit(req)
+    a = _answer(req, link)
+    w = _wait_of(req)
+    if w is None or (a["at_ms"] or 0) > w[0]:
+        return a
+    until = time.monotonic() + w[1]
+    while time.monotonic() < until:
+        time.sleep(0.2)
+        req.now = req.app.clock.now()
+        a = _answer(req, link)
+        if (a["at_ms"] or 0) > w[0]:
+            break
+    return a
+
+
 def now_all(req):
-    return _answer(req)
+    return _answer_when_newer(req)
 
 
 def now_one(req):
-    a = _answer(req)
+    a = _answer_when_newer(req)
     stat = req.params.get("stat", "")
     stat = stat[:-4] if stat.endswith(".txt") else stat
     if stat not in a["stats"]:

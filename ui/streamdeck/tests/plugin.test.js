@@ -302,3 +302,32 @@ test('the key picker lists the stats of stats.js, each once', () => {
   // no position on this link, ever
   assert.ok(!ids.some((id) => /lat|lon|location|place|address|elevation|heading/i.test(id)));
 });
+
+test('watching: each answer asks again with its at_ms, and the server\'s newer values show at once', async () => {
+  const sent = [];
+  const asked = [];
+  let at = NOW.at_ms;
+  let clock = 0;
+  const p = plugin.createPlugin({
+    send: (m) => sent.push(m),
+    // the server: newer values for the first two waiting requests, then a wait that ends with nothing newer, then
+    // (an older server) an answer at once with nothing newer
+    fetch: async (cfg, after) => {
+      asked.push(after);
+      if (after !== undefined && asked.length <= 3) at += 1000;
+      else if (after !== undefined && asked.length === 4) clock += 6000;
+      return { data: { ...NOW, at_ms: at } };
+    },
+    setTimer: () => 1,
+    clearTimer: () => {},
+    watch: true,
+    now: () => clock,
+  });
+  p.onMessage({ event: 'willAppear', context: 'a', payload: { settings: { stat: 'battery' } } });
+  p.onMessage({ event: 'didReceiveGlobalSettings', payload: { settings: { server: 'https://sentry.example', token: 't' } } });
+  for (let i = 0; i < 10; i++) await settle();
+  assert.deepEqual(asked, [undefined, NOW.at_ms, NOW.at_ms + 1000, NOW.at_ms + 2000, NOW.at_ms + 2000],
+    'the first ask, two newer answers, a wait with nothing newer, then an answer at once: watching stops');
+  assert.equal(plugin.nowPath(new URL('https://sentry.example'), {}, 5), '/api/v1/deck/now?after_ms=5&wait=6');
+  assert.equal(plugin.nowPath(new URL('https://sentry.example'), {}), '/api/v1/deck/now');
+});

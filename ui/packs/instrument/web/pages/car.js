@@ -231,7 +231,7 @@ export async function mount(ctx) {
   replace(windowSlot, h('div', { class: 'window-head' }, h('h2', { class: 'section-title' }, 'The period')), h('section', { class: 'panel panel-pad' }, wait()), h('section', { class: 'panel panel-pad' }, wait()));
 
   /* ---------- header, banner */
-  // The parts below are drawn again every 2 s while live values come in. redraw() leaves every node that looks
+  // The parts below are drawn again as live values come in (at once, then at most once a second). redraw() leaves every node that looks
   // the same on the page, so the control that has the keyboard focus (Switch car, Timeline, Change order, Full
   // screen, a link in a panel) is still there after an update. Their listeners read `now` when they run.
   function paintHead() {
@@ -417,7 +417,7 @@ export async function mount(ctx) {
     }
   }
   // A map drawn again on a 4K screen takes longer than a frame (far longer without a graphics card), and a car
-  // that is driving moves its marker every 2 s: while the page is being scrolled, and while the map is out of
+  // that is driving moves its marker up to once a second: while the page is being scrolled, and while the map is out of
   // view, the move waits; it is made once the scroll has rested with the map in view.
   const SCROLL_REST_MS = 250;
   let scrolledAt = -Infinity, restT = 0, markerWaits = false, mapSeen = true;
@@ -1020,8 +1020,11 @@ export async function mount(ctx) {
   learnSchedule();
   learnCold();
 
-  // live values: merge `now` deltas, draw again at most every 2 s
+  // live values: merge `now` deltas and draw them at once, then at most once a second (new data shows as it comes;
+  // a burst of values, as in a rebuild, is drawn once a second)
+  const LIVE_DRAW_MS = 1000;
   let pend = 0;
+  let drawn = 0;
   ctx.events('now', (ev) => {
     if (ev.data?.car !== cid || !ev.data.now) return;
     const plugKey = () => `${val(now.charge?.plugged)}|${now.location?.place?.id ?? ''}|${now.state}`;
@@ -1031,7 +1034,7 @@ export async function mount(ctx) {
     if (plugKey() !== before && !(scheduleHint && scheduleFor === now.location?.place?.id)) learnSchedule();
     if (pend) return;
     // (while the page scrolls the panels wait for it to rest: drawn all at once they took tens of ms of a frame)
-    pend = setTimeout(() => afterScroll(() => { pend = 0; if (!ctx.alive()) return; paintHead(); paintInputs(); paintBanner(); paintHealthTest(); paintGauge(); paintPlace(); paintLive(); placeMarker(); learnCold(); }), 2000);
+    pend = setTimeout(() => afterScroll(() => { pend = 0; if (!ctx.alive()) return; drawn = performance.now(); document.documentElement.dataset.liveDrawn = String(Math.round(drawn)); paintHead(); paintInputs(); paintBanner(); paintHealthTest(); paintGauge(); paintPlace(); paintLive(); placeMarker(); learnCold(); }), Math.max(0, drawn + LIVE_DRAW_MS - performance.now()));
   });
   let rowsT = 0;
   ctx.events('rows', (ev) => {

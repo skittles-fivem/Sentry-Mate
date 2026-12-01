@@ -499,3 +499,38 @@ async fn the_link_pins_the_server_certificate_and_the_plugin_checks_it() {
     let unpinned = run(String::new()).await;
     assert_eq!(unpinned, json!({ "error": "cert?" }));
 }
+
+/// A request that waits for newer values: answered as soon as the car's next live values come (not the kept answer),
+/// at once when the values are newer already, and with the same values once the wait is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_request_answers_as_soon_as_newer_values_come() {
+    let d = deck().await;
+    let mut admin = d.s.admin().await;
+    let token = make(&mut admin, &["c1"]).await["token"].as_str().unwrap().to_string();
+    let a = d.read(READ, &token).await.json();
+    let at = a["at_ms"].as_u64().unwrap();
+    // newer already: at once
+    let t = std::time::Instant::now();
+    let b = d.read(&format!("{READ}?after_ms={}&wait=5", at - 1), &token).await.json();
+    assert_eq!(b["at_ms"].as_u64(), Some(at));
+    assert!(t.elapsed() < std::time::Duration::from_secs(1));
+    // nothing new: the same values after the wait
+    let t = std::time::Instant::now();
+    let b = d.read(&format!("{READ}?after_ms={at}&wait=1"), &token).await.json();
+    assert_eq!(b["at_ms"].as_u64(), Some(at));
+    assert!(t.elapsed() >= std::time::Duration::from_millis(900), "{:?}", t.elapsed());
+    // the car's next values come while it waits: answered with them at once
+    let c1 = *d.ids.iter().min().unwrap();
+    let e = d.engine.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let s = Sample { t_ms: at + 1_000, soc: Some(63.0), ..Sample::default() };
+        e.feed_points(model::Input::TeslaApi, c1, vec![s], Vec::new());
+    });
+    let t = std::time::Instant::now();
+    let b = d.read(&format!("{READ}?after_ms={at}&wait=5"), &token).await.json();
+    assert_eq!(b["at_ms"].as_u64(), Some(at + 1_000), "{b}");
+    assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+    // a wait past the most is cut to it, and a bad one is no wait
+    assert_eq!(d.read(&format!("{READ}?after_ms=x&wait=5"), &token).await.status, 200);
+}
