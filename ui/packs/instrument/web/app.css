@@ -1866,3 +1866,11 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
 .wc-charge > .panel-head { margin: 0; }
 .wc-charge > .note { margin: 0; }
 .wc-charge .kv dd { white-space: normal; overflow-wrap: anywhere; }
+
+/* The colour of a brick of the pack by its distance from the pack's average (--k: 0 to 1 of the colour scale; see
+   brickTones in pages/battery-pack-math.js): below the average in the snow blue, above it in red. The Battery page's
+   Pack card (a tile's background, .pk-b) and the Overview's Vehicle view (a rect's fill, .veh-b) both paint with --pk-fill. */
+:is(.pk-b, .veh-b) { --pk-fill: var(--glass-2); }
+:is(.pk-b, .veh-b).lo { --pk-fill: color-mix(in oklab, var(--snow) calc(12% + var(--k, 0) * 43%), var(--glass-2)); }
+:is(.pk-b, .veh-b).hi { --pk-fill: color-mix(in oklab, var(--danger) calc(12% + var(--k, 0) * 43%), var(--glass-2)); }
+:is(.pk-b, .veh-b).is-empty { --pk-fill: transparent; }

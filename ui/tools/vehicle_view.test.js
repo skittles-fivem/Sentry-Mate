@@ -1,0 +1,234 @@
+// The figures behind the Overview's Vehicle view (ui/packs/instrument/web/pages/car-vehicle-math.js): which part each
+// reading belongs to, each part's colour band at its exact edges, what is left out where the car sent nothing, which
+// tyres are drawn on the wheels, and which pack is drawn as strips.
+// Run: node --test ui/tools/vehicle_view.test.js. Needs no browser.
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('path');
+const { pathToFileURL } = require('url');
+
+const MODULE = pathToFileURL(path.join(path.dirname(__dirname), 'packs', 'instrument', 'web', 'pages', 'car-vehicle-math.js')).href;
+const TEMP = pathToFileURL(path.join(path.dirname(__dirname), 'packs', 'instrument', 'web', 'pages', 'battery-temp.js')).href;
+
+const NOW = 1_800_000_000_000;
+const w = (value, at = NOW) => ({ value, at_ms: at });
+// a Now with everything a Model Y sends (made-up values)
+const full = (over = {}) => ({
+  state: 'parked', stale: false, at_ms: NOW,
+  battery_c: w(31), cabin_c: w(22), outside_c: w(18),
+  battery_inlet_c: w(27), powertrain_inlet_c: w(33),
+  front_motor_c: w(58), front_magnet_c: w(51), front_inverter_c: w(44),
+  rear_motor_c: w(96), rear_magnet_c: w(88), rear_inverter_c: w(61),
+  charge_pin1_c: w(24), charge_pin2_c: w(23), charge_pin3_c: w(25),
+  setpoint_left_c: w(21), setpoint_right_c: w(21),
+  tyres_slots_mapped: true, tyres_kpa: [w(290), w(290), w(285), w(285)], tyres_c: [w(38), w(41), w(44), w(46)],
+  bricks: null,
+  ...over,
+});
+const keys = (p) => p.all.map((x) => x.key);
+const brickPack = (count, dev = {}) => ({ at_ms: NOW, count, v: Array.from({ length: count }, (_, i) => 3.9 + (dev[i + 1] ?? 0)), coolest_c: { value: 29.5, at_ms: NOW, sensor: 3 }, warmest_c: { value: 32.5, at_ms: NOW, sensor: 11 } });
+
+test('each part has its own bands at the exact edges', async () => {
+  const { bandIn, EDGES } = await import(MODULE);
+  assert.deepEqual(EDGES.drive, [20, 90, 130]);
+  assert.deepEqual(EDGES.coolant, [10, 45, 60]);
+  assert.deepEqual(EDGES.cabin, [16, 26, 32]);
+  assert.deepEqual(EDGES.tyre, [10, 40, 60]);
+  assert.deepEqual(EDGES.port, [0, 60, 80]);
+  for (const [part, edges] of Object.entries(EDGES)) {
+    const [a, b, c] = edges;
+    assert.equal(bandIn(a - 0.1, edges), 'cold', `${part} just under ${a}`);
+    assert.equal(bandIn(a, edges), 'normal', `${part} at ${a}`);
+    assert.equal(bandIn(b - 0.1, edges), 'normal', `${part} just under ${b}`);
+    assert.equal(bandIn(b, edges), 'warm', `${part} at ${b}`);
+    assert.equal(bandIn(c - 0.1, edges), 'warm', `${part} just under ${c}`);
+    assert.equal(bandIn(c, edges), 'hot', `${part} at ${c}`);
+  }
+  assert.equal(bandIn(null, EDGES.tyre), null);
+  assert.equal(bandIn(NaN, EDGES.tyre), null);
+  // on a part: the pins take them from their own edges (a motor's by the hottest of stator, magnet and inverter)
+  const { pins } = await import(MODULE);
+  const p = pins(full({ rear_motor_c: w(89.9), rear_magnet_c: w(130), rear_inverter_c: w(61) }), {});
+  const rear = p.right.find((x) => x.key === 'rm');
+  assert.deepEqual([rear.main, rear.band], [89.9, 'hot'], 'the stator is shown, the magnet at 130 °C decides the band');
+  const stator = pins(full({ rear_motor_c: w(90), rear_magnet_c: null, rear_inverter_c: null }), {}).right.find((x) => x.key === 'rm');
+  assert.equal(stator.band, 'warm', 'the stator alone: 90 °C is the first warm');
+  const cabin = pins(full({ cabin_c: w(32) }), {}).right.find((x) => x.key === 'cab');
+  assert.equal(cabin.band, 'hot');
+  const tyres = pins(full({ tyres_c: [w(9.9), w(10), w(59.9), w(60)] }), {});
+  assert.deepEqual(['fl', 'fr', 'rl', 'rr'].map((k) => tyres.all.find((x) => x.key === k).band), ['cold', 'normal', 'warm', 'hot']);
+  const port = pins(full({ charge_pin1_c: w(20), charge_pin2_c: w(80), charge_pin3_c: w(25) }), {}).left.find((x) => x.key === 'port');
+  assert.deepEqual([port.main, port.band], [80, 'hot'], 'the hottest pin');
+  assert.deepEqual(port.detail[0].values, [20, 80, 25]);
+});
+
+test('the battery band follows the warmed pack range', async () => {
+  const { batteryBand, pins } = await import(MODULE);
+  const { batteryRange } = await import(TEMP);
+  const plain = batteryRange({ batteryC: 30 });
+  assert.deepEqual([14.9, 15, 34.9, 35, 40, 40.1].map((v) => batteryBand(v, plain)), ['cold', 'normal', 'normal', 'warm', 'warm', 'hot']);
+  // warmed for Supercharging (above 40 °C with the flag on): 40 to 60 °C is the normal band, hot only above 60 °C
+  const warmed = batteryRange({ preconditioning: true, batteryC: 50 });
+  assert.deepEqual([14.9, 15, 45, 59.9, 60, 60.1].map((v) => batteryBand(v, warmed)), ['cold', 'normal', 'normal', 'normal', 'warm', 'hot']);
+  assert.equal(batteryBand(58, batteryRange({ preconditioning: true, batteryC: 58 })), 'normal', 'a warmed pack at 58 °C is normal');
+  assert.equal(batteryBand(58, batteryRange({ batteryC: 58 })), 'hot', 'the same pack not warmed is hot');
+  assert.equal(batteryBand(68, batteryRange({ dc: true, batteryC: 68 })), 'hot', 'fast charging at 68 °C');
+  assert.equal(batteryBand(null, plain), null);
+  // on the pin: the range it is given decides the band and `high` (the Temperatures card's "above the normal range")
+  const hot = pins(full({ battery_c: w(58) }), { br: batteryRange({ batteryC: 58 }) }).left.find((x) => x.key === 'bat');
+  assert.deepEqual([hot.band, hot.high], ['hot', true]);
+  const ok = pins(full({ battery_c: w(58) }), { br: batteryRange({ preconditioning: true, batteryC: 58 }) }).left.find((x) => x.key === 'bat');
+  assert.deepEqual([ok.band, ok.high], ['normal', false]);
+  // no range given: the everyday one
+  assert.equal(pins(full({ battery_c: w(36) }), {}).left.find((x) => x.key === 'bat').band, 'warm');
+});
+
+test('a value never seen is left out; nothing is invented', async () => {
+  const { pins, listGroups } = await import(MODULE);
+  // a Now with nothing: no part, no row, no group
+  for (const n of [null, undefined, {}, { battery_c: null, tyres_c: [null, null, null, null], tyres_kpa: null, bricks: null }]) {
+    const p = pins(n, {});
+    assert.deepEqual([p.left, p.right, p.all], [[], [], []], JSON.stringify(n));
+    assert.deepEqual(listGroups(n), []);
+  }
+  // all the car sends: ten parts, five each side, in the order of the drawing
+  const p = pins(full(), {});
+  assert.deepEqual(p.left.map((x) => x.key), ['fl', 'fm', 'bat', 'port', 'rl']);
+  assert.deepEqual(p.right.map((x) => x.key), ['fr', 'cab', 'cool', 'rm', 'rr']);
+  assert.deepEqual(p.all.map((x) => x.label), ['Front left tyre', 'Front motor', 'Battery', 'Charge port', 'Rear left tyre', 'Front right tyre', 'Cabin', 'Coolant', 'Rear motor', 'Rear right tyre']);
+  // the main value of each
+  const main = Object.fromEntries(p.all.map((x) => [x.key, x.main]));
+  assert.deepEqual(main, { fl: 38, fm: 58, bat: 31, port: 25, rl: 44, fr: 41, cab: 22, cool: 27, rm: 96, rr: 46 });
+  // a part with no main reading is left out whole, whatever else its details have: a motor with a magnet only, a
+  // charge port with no pins, a coolant with neither inlet, a cabin with a set point only, a tyre with no reading
+  const bare = pins(full({ front_motor_c: null, front_inverter_c: null, charge_pin1_c: null, charge_pin2_c: null, charge_pin3_c: null,
+    battery_inlet_c: null, powertrain_inlet_c: null, cabin_c: null, tyres_c: [null, w(41), null, null], tyres_kpa: [null, null, w(285), null] }), {});
+  assert.deepEqual(keys(bare), ['bat', 'rl', 'fr', 'rm'], 'the front motor, the port, the coolant, the cabin and two tyres: left out');
+  // a missing piece of the detail is left out of the line, never a dash
+  const part = pins(full({ rear_magnet_c: null, rear_inverter_c: null }), {}).right.find((x) => x.key === 'rm');
+  assert.deepEqual(part.detail.map((d) => d.label), ['stator']);
+  const cab = pins(full({ setpoint_left_c: null, setpoint_right_c: null, outside_c: null }), {}).right.find((x) => x.key === 'cab');
+  assert.deepEqual(cab.detail, []);
+  // the coolant: the battery's inlet, else the drive unit's
+  const cool = pins(full({ battery_inlet_c: null }), {}).right.find((x) => x.key === 'cool');
+  assert.deepEqual([cool.main, cool.detail.map((d) => d.label)], [33, ['drive inlet']]);
+  // no brake temperature, anywhere: the car sends none
+  for (const x of p.all) assert.ok(!/brake/i.test(x.label + x.key), x.label);
+  assert.ok(!listGroups(full()).some((g) => g.rows.some((r) => /brake/i.test(r.label))));
+  // the list: a row only where the car sent it
+  const groups = listGroups(full({ rear_magnet_c: null, outside_c: null }));
+  const titles = Object.fromEntries(groups.map((g) => [g.title, g.rows.map((r) => r.label)]));
+  assert.deepEqual(titles['Drive units'], ['Front stator', 'Front magnet', 'Front inverter', 'Rear stator', 'Rear inverter']);
+  assert.deepEqual(titles['Tyres and cabin'], ['Front left', 'Front right', 'Rear left', 'Rear right', 'Cabin · set']);
+  assert.deepEqual(titles.Battery, ['Battery inlet', 'Drive inlet'], 'no bricks, so none of the pack figures');
+  assert.deepEqual(listGroups(full({ tyres_c: null, tyres_kpa: null, cabin_c: null, outside_c: null, front_motor_c: null, front_magnet_c: null, front_inverter_c: null, rear_motor_c: null, rear_magnet_c: null, rear_inverter_c: null })).map((g) => g.title), ['Battery']);
+});
+
+test('the drive units with their power, the old and the set points', async () => {
+  const { pins, listGroups, isOld, setpointOf, OLD_MS } = await import(MODULE);
+  // the power only while the page says the car drives (`live`)
+  const live = (pair) => (pair ? pair.value : null);
+  const driving = pins(full({ rear_motor_kw: w(12.3), front_motor_kw: w(-4) }), { live }).right.find((x) => x.key === 'rm');
+  assert.deepEqual(driving.detail.map((d) => d.label ?? d.kind), ['stator', 'magnet', 'inverter', 'power']);
+  const parked = pins(full({ rear_motor_kw: w(12.3) }), { live: () => null }).right.find((x) => x.key === 'rm');
+  assert.deepEqual(parked.detail.map((d) => d.label), ['stator', 'magnet', 'inverter']);
+  // old: more than 10 minutes older than the car's newest value, and a part with no time is not old
+  assert.equal(OLD_MS, 600_000);
+  assert.deepEqual([isOld(NOW - 600_000, NOW), isOld(NOW - 600_001, NOW), isOld(null, NOW), isOld(NOW, null)], [false, true, false, false]);
+  const asleep = pins(full({ battery_c: w(31, NOW - 7_200_000) }), { newest: NOW });
+  const bat = asleep.left.find((x) => x.key === 'bat');
+  assert.deepEqual([bat.old, asleep.right.find((x) => x.key === 'rm').old], [true, false]);
+  // set points: 15 is LO, 28 is HI, the API's words as they are, a number in between itself
+  assert.deepEqual([15, 15.5, 21, 27.5, 28, 'LO', 'HI', null, undefined, '', NaN].map((v) => setpointOf(v === null || v === undefined ? v : w(v))),
+    [{ text: 'LO' }, { value: 15.5 }, { value: 21 }, { value: 27.5 }, { text: 'HI' }, { text: 'LO' }, { text: 'HI' }, null, null, null, null]);
+  const cab = (l, r) => pins(full({ setpoint_left_c: w(l), setpoint_right_c: w(r) }), {}).right.find((x) => x.key === 'cab').detail.find((d) => d.label === 'set').values;
+  assert.deepEqual([cab(21, 21), cab(21, 22.5), cab(15, 28)], [[21], [21, 22.5], ['LO', 'HI']]);
+});
+
+test('the unit goes at the end of each run of one kind, and before a note', async () => {
+  const { withUnits } = await import(MODULE);
+  const t = (label, v, extra = {}) => ({ label, values: [v], kind: 'temperature', digits: 0, ...extra });
+  assert.deepEqual(withUnits([t('stator', 58), t('magnet', 51), t('inverter', 44)]).map((x) => x.unit), [false, false, true]);
+  assert.deepEqual(withUnits([t('stator', 58), { values: [12], kind: 'power' }]).map((x) => x.unit), [true, true], 'two kinds: each has its own');
+  assert.deepEqual(withUnits([t('coolest', 29.5, { note: '(sensor 3)' }), t('warmest', 32.5, { note: '(sensor 11)' })]).map((x) => x.unit), [true, true]);
+  // text breaks a run and has no unit; a set point that is only a word has none either
+  assert.deepEqual(withUnits([t('a', 1), { text: 'brick 3' }, t('b', 2)]).map((x) => [x.kind, x.unit]), [['temperature', true], [null, false], ['temperature', true]]);
+  assert.deepEqual(withUnits([{ label: 'set', values: ['LO', 'HI'], kind: 'temperature' }]).map((x) => [x.kind, x.unit]), [[null, false]]);
+  assert.deepEqual(withUnits([]), []);
+});
+
+test('tyres sit on wheels only when the slots are mapped', async () => {
+  const { pins, listGroups } = await import(MODULE);
+  const mapped = pins(full(), {});
+  const tyres = mapped.all.filter((x) => x.label.endsWith('tyre'));
+  assert.deepEqual(tyres.map((x) => [x.key, x.side]), [['fl', 'left'], ['rl', 'left'], ['fr', 'right'], ['rr', 'right']], 'left of the car first');
+  assert.deepEqual(tyres.map((x) => x.kind), ['temperature', 'temperature', 'temperature', 'temperature']);
+  assert.deepEqual(tyres[0].detail, [{ values: [290], kind: 'pressure' }], 'its pressure under its temperature');
+  // a tyre with a pressure and no temperature: the pressure is the main value, with no band
+  const kpaOnly = pins(full({ tyres_c: [null, null, null, null] }), {}).all.find((x) => x.key === 'fl');
+  assert.deepEqual([kpaOnly.main, kpaOnly.kind, kpaOnly.band], [290, 'pressure', null]);
+  // not mapped: the car's slots are in no wheel's order, so no tyre is a part on a corner at all; the list says
+  // "Sensor 1" to "Sensor 4" (the car's order) with what each reads
+  const slots = full({ tyres_slots_mapped: false });
+  assert.deepEqual(pins(slots, {}).all.filter((x) => x.label.endsWith('tyre')), []);
+  assert.equal(pins(slots, {}).mapped, false);
+  const rows = listGroups(slots).find((g) => g.title === 'Tyres and cabin').rows.filter((r) => r.key.startsWith('tyre-'));
+  assert.deepEqual(rows.map((r) => r.label), ['Sensor 1', 'Sensor 2', 'Sensor 3', 'Sensor 4']);
+  assert.deepEqual(rows.map((r) => r.items.map((i) => i.values[0])), [[38, 290], [41, 290], [44, 285], [46, 285]]);
+  const wheels = listGroups(full()).find((g) => g.title === 'Tyres and cabin').rows.filter((r) => r.key.startsWith('tyre-')).map((r) => r.label);
+  assert.deepEqual(wheels, ['Front left', 'Front right', 'Rear left', 'Rear right']);
+  // a low tyre carries the shared tyre judgment (how far under its pressure)
+  const low = pins(full(), { tyre: { low: [false, false, true, false], against: [290, 290, 290, 290] } }).all.find((x) => x.key === 'rl');
+  assert.deepEqual([low.low, low.under], [true, 5]);
+});
+
+test('only a 96-brick pack is drawn as strips', async () => {
+  const { packView, stripRect } = await import(MODULE);
+  assert.equal(packView(full()), null, 'no bricks: no pack');
+  assert.equal(packView(full({ bricks: { at_ms: NOW, count: 0, v: [] } })), null);
+  const p = packView(full({ bricks: brickPack(96, { 37: -0.009, 14: 0.0095 }) }));
+  assert.equal(p.kind, 'strips');
+  assert.deepEqual(p.strips.map((s) => s.length), [25, 23, 25, 23]);
+  assert.deepEqual(p.strips.map((s) => [s[0].n, s[s.length - 1].n]), [[1, 25], [26, 48], [49, 73], [74, 96]]);
+  assert.deepEqual([p.tones.stats.lo.n, p.tones.stats.hi.n], [37, 14]);
+  const outlined = p.strips.flat().filter((t) => t.min || t.max).map((t) => [t.n, t.min ? 'min' : 'max']);
+  assert.deepEqual(outlined, [[14, 'max'], [37, 'min']]);
+  // any other size (the LFP pack's 106): the floor alone, no tile and no layout guessed
+  for (const count of [95, 97, 106, 108]) {
+    const q = packView(full({ bricks: brickPack(count) }));
+    assert.deepEqual([q.kind, q.strips], ['floor', null], String(count));
+    assert.equal(q.tones.tiles.length, count);
+  }
+  // a brick with no reading is an empty tile, never 0 V
+  const gap = packView(full({ bricks: { ...brickPack(96), v: brickPack(96).v.map((x, i) => (i === 4 ? null : x)) } }));
+  assert.equal(gap.strips[0][4].empty, true);
+  // the tiles lie in four columns whose rows follow each other from the front
+  const [a, b] = [stripRect(0, 0), stripRect(0, 1)];
+  assert.ok(b.y > a.y && b.y - a.y > a.height, 'each tile has its own row');
+  assert.ok(stripRect(1, 0).x > a.x + a.width, 'each strip its own column');
+  assert.equal(stripRect(3, 22).y + stripRect(3, 22).height < 396, true, 'the last tile ends inside the pack');
+});
+
+test('the list says the pack in numbers: the average, the spread, the extremes, the sensors', async () => {
+  const { listGroups } = await import(MODULE);
+  const g = listGroups(full({ bricks: brickPack(96, { 37: -0.008, 14: 0.008 }) })).find((x) => x.title === 'Battery');
+  const by = Object.fromEntries(g.rows.map((r) => [r.key, r]));
+  assert.deepEqual(g.rows.map((r) => r.label), ['Average brick', 'Spread', 'Lowest · highest', 'Coolest · warmest', 'Battery inlet', 'Drive inlet']);
+  assert.ok(Math.abs(by.avg.items[0].values[0] - 3.9) < 1e-9);
+  assert.equal(by.spread.items[0].text, '16 mV');
+  assert.equal(by.extremes.items[0].text, 'brick 37 · brick 14');
+  assert.deepEqual(by.sensors.items.map((i) => i.values[0]), [29.5, 32.5]);
+  assert.equal(by.sensors.title, 'Sensor 3 · Sensor 11');
+  assert.equal(by.avg.at, NOW, 'the time the car sent the bricks');
+  // one sensor only: its own label; no sensor: no row
+  const one = listGroups(full({ bricks: { ...brickPack(96), warmest_c: null } })).find((x) => x.title === 'Battery').rows.find((r) => r.key === 'sensors');
+  assert.equal(one.label, 'Coolest');
+  const none = listGroups(full({ bricks: { ...brickPack(96), coolest_c: null, warmest_c: null } })).find((x) => x.title === 'Battery').rows.map((r) => r.key);
+  assert.ok(!none.includes('sensors'));
+  // the cabin row says its set point; a car with none says only the cabin
+  const rest = (n) => listGroups(n).find((x) => x.title === 'Tyres and cabin').rows.filter((r) => ['cabin', 'outside'].includes(r.key));
+  assert.deepEqual(rest(full()).map((r) => r.label), ['Cabin · set', 'Outside']);
+  assert.deepEqual(rest(full({ setpoint_left_c: null, setpoint_right_c: null })).map((r) => r.label), ['Cabin', 'Outside']);
+});

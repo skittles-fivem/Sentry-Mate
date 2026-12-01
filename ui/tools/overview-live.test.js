@@ -131,3 +131,62 @@ test('the Stream Deck route answers a waiting request as soon as the car has new
     await server.stop();
   }
 });
+
+// Before the page's own scripts: when each `now` event of car c1 came, and each change of the Vehicle view's rear motor
+// line (its stator, magnet and inverter, and its power while driving, which moves with every `now`).
+function instrumentVehicle() {
+  window.__nows = [];
+  window.__vehicle = [];
+  const Real = window.EventSource;
+  window.EventSource = class extends Real {
+    constructor(...a) {
+      super(...a);
+      this.addEventListener('now', (e) => {
+        try { if (JSON.parse(e.data).car === 'c1') window.__nows.push(performance.now()); } catch { /* not JSON */ }
+      });
+    }
+  };
+  let last = null;
+  const read = () => {
+    const el = document.querySelector('.veh .veh-pin[data-part="rear-motor"] .veh-pin-detail');
+    const text = el ? el.textContent : null;
+    if (text !== last) { last = text; window.__vehicle.push({ at: performance.now(), text }); }
+    requestAnimationFrame(read);
+  };
+  requestAnimationFrame(read);
+}
+
+for (const [label, viewport] of [['desktop', { width: 1440, height: 900 }], ['phone', { width: 390, height: 844 }]]) {
+  test(`${label}: the Vehicle view follows a now delta within a second`, { skip: !playwright && 'Playwright is not installed', timeout: 120000 }, async () => {
+    const browser = await playwright.chromium.launch();
+    const server = await devServer(['--sse-interval-ms', '500']);
+    try {
+      const context = await browser.newContext({ viewport });
+      await context.addInitScript(instrumentVehicle);
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      let documents = 0;
+      page.on('request', (r) => { if (r.resourceType() === 'document') documents++; });
+      await page.goto(`${server.origin}/cars/c1`);
+      await page.waitForFunction(() => !!document.documentElement.dataset.ready, null, { timeout: 30000 });
+      // the drive units' line changes as the car drives: four different lines on the page without a reload
+      await page.waitForFunction(() => window.__vehicle.filter((x) => x.text).length >= 4, null, { timeout: 30000 });
+      const r = await page.evaluate(() => {
+        const nows = window.__nows;
+        return window.__vehicle.slice(1).filter((x) => x.text).map((x) => {
+          // how long after the newest `now` event before it the line was drawn
+          const before = nows.filter((t) => t <= x.at);
+          return before.length ? Math.round(x.at - before[before.length - 1]) : null;
+        });
+      });
+      console.log(`${label}: now event to the Vehicle view's drive unit line changed (ms): ${JSON.stringify(r)}`);
+      assert.ok(r.length >= 3 && r.every((ms) => ms != null && ms <= 1100), `${label}: changed after a now (ms): ${JSON.stringify(r)}`);
+      assert.equal(documents, 1, `${label}: never loaded again`);
+      assert.deepEqual(errors, []);
+    } finally {
+      await server.stop();
+      await browser.close();
+    }
+  });
+}

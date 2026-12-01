@@ -19,7 +19,7 @@ import { formatNumber } from '../shared/i18n.js';
 import { panel, metric } from '../core/page.js';
 import { errorState } from '../core/states.js';
 import { agoEl } from '../core/fmt.js';
-import { PACK_STALE_MS, packLayout, brickStats, scaleOf, toneOf, packFresh, mvText } from './battery-pack-math.js';
+import { PACK_STALE_MS, packLayout, brickTones, packFresh, mvText } from './battery-pack-math.js';
 
 export * from './battery-pack-math.js';
 
@@ -103,22 +103,23 @@ export function packCard(ctx, nowP) {
   };
   const showReadout = () => { const t = readoutText(); if (read.textContent !== t) read.textContent = t; };
 
-  function paintTiles(b, stats, scale) {
-    const spread = stats.readings > 1 && stats.hi.v > stats.lo.v;
-    for (let i = 0; i < built.count; i++) {
-      const t = built.tiles[i], x = b.v[i], n = i + 1;
+  // (what each tile is drawn as comes from brickTones, which the Overview's Vehicle view draws from too)
+  function paintTiles(tones) {
+    for (const tile of tones.tiles) {
+      const t = built.tiles[tile.n - 1], n = tile.n;
+      if (!t) continue;
       const cls = ['pk-b'];
       let label;
       let k = null;
-      if (!hasReading(x)) {
+      if (tile.empty) {
         cls.push('is-empty');
         label = `Brick ${n}: no reading`;
       } else {
-        const d = (x - stats.avg) * 1000, tone = toneOf(d, scale), r = Math.round(d);
-        if (tone.side) { cls.push(tone.side); k = tone.k.toFixed(3); }
-        if (spread && stats.lo.n === n) cls.push('is-min');
-        if (spread && stats.hi.n === n) cls.push('is-max');
-        label = `Brick ${n}: ${v4(x)} V, ${r === 0 ? 'at the average' : `${Math.abs(r)} mV ${r > 0 ? 'above' : 'below'} average`}`;
+        const r = Math.round(tile.dMv);
+        if (tile.side) { cls.push(tile.side); k = tile.k.toFixed(3); }
+        if (tile.min) cls.push('is-min');
+        if (tile.max) cls.push('is-max');
+        label = `Brick ${n}: ${v4(tile.x)} V, ${r === 0 ? 'at the average' : `${Math.abs(r)} mV ${r > 0 ? 'above' : 'below'} average`}`;
       }
       if (selected === n) cls.push('is-on');
       const pressed = selected === n ? 'true' : 'false';
@@ -153,7 +154,7 @@ export function packCard(ctx, nowP) {
     }
     empty.hidden = true;
     sum.hidden = body.hidden = false;
-    const stats = brickStats(b.v), scale = scaleOf(stats);
+    const tones = brickTones(b), { stats, scale } = tones;
     last = { b, stats, scale };
     replace(side, fresh ? h('span', { class: 'faint', title: formatDateTime(b.at_ms, tz, { now: nowMs }) }, 'Live') : h('span', { class: 'faint' }, 'Last known · ', agoEl(b.at_ms, tz)));
     const why = 'No reading';
@@ -167,7 +168,7 @@ export function packCard(ctx, nowP) {
       metric('Coolest', cool?.value ?? null, 'temperature', { size: 'sm', digits: 1, why, explain: sensor(cool) }),
       metric('Warmest', warm?.value ?? null, 'temperature', { size: 'sm', digits: 1, why, explain: sensor(warm) }));
     if (!built || built.count !== b.count) { build(b.count); selected = selected != null && selected <= b.count ? selected : null; }
-    paintTiles(b, stats, scale);
+    paintTiles(tones);
     loText.textContent = `−${scale} mV`;
     hiText.textContent = `+${scale} mV`;
     pack.classList.toggle('is-stale', !fresh);

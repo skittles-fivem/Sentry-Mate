@@ -1,0 +1,137 @@
+// The Overview's Vehicle view: a top-down drawing of the car with what the car says of each part beside it (the tyres,
+// the motors, the battery, the charge port, the cabin, the coolant), each coloured cold, normal, warm or hot, and a
+// list of the same readings under it. The battery's 96 bricks are drawn in the drawing as four strips (the same
+// colours as the Battery page's Pack card: `brickTones`). A part the car never sent a reading of is not shown, and
+// nothing is ever a bare dash or "No reading". A value older than 10 minutes against the car's newest says its age and
+// its part is dimmed; the pack is dimmed as last known when the car is asleep or sent no brick for 5 minutes.
+// The figures (the parts, their bands, the list, the pack) are in car-vehicle-math.js; this draws them. Called by
+// car.js's paintLive() on every live draw, so nothing here keeps state or listens to anything.
+// Brakes: the car sends no brake temperature (0x3FE is blanked in override.dbc), so none is shown; the legend says so.
+// The tyre temperatures are drawn only as far as the car sends them (their place in 0x219 is not yet confirmed on current firmware).
+
+import { h, svg, quantity } from '../shared/dom.js';
+import { parts as unitParts, format } from '../shared/units.js';
+import { icon } from '../core/icons.js';
+import { panel, panelLink } from '../core/page.js';
+import { agoEl } from '../core/fmt.js';
+import { snowVariant } from './battery-temp.js';
+import { packFresh } from './battery-pack-math.js';
+import { pins, listGroups, packView, withUnits, stripRect, BAND_WORDS } from './car-vehicle-math.js';
+
+const PART = { fl: 'tyre-fl', fr: 'tyre-fr', rl: 'tyre-rl', rr: 'tyre-rr', fm: 'front-motor', rm: 'rear-motor', bat: 'battery', port: 'charge-port', cab: 'cabin', cool: 'coolant' };
+const MOTORS = new Set(['fm', 'rm']);
+const COVER_TYRE = 'summary.flag.tire_pressure_warning';
+const COVER_ROW = {
+  outside: ['summary.stat.outside_temp', 'overview.stat.outside_temp'],
+  cabin: ['summary.stat.inside_temp', 'overview.stat.inside_temp'],
+};
+const v4 = (v) => v.toFixed(4);
+
+// an item of a line as text: "stator 58", "pins 24 / 23 / 25 °C", "coolest 29.5 °C (sensor 3)", "2.90 bar", "LO"
+function itemText(it) {
+  if (it.text != null) return it.text;
+  let last = null;
+  const values = it.values.map((x) => {
+    if (typeof x !== 'number') return String(x);
+    last = unitParts(x, it.kind, { digits: it.digits });
+    return last.number;
+  });
+  const unit = it.unit && last ? `${last.sep ?? ' '}${last.unit}` : '';
+  return [it.label, values.join(' / ') + unit, it.note].filter(Boolean).join(' ');
+}
+const lineText = (items) => withUnits(items).map(itemText).join(' · ');
+
+/**
+ * The panel for the car's Now `n`. `o`: `car`, `cid`, `tz`, `newest` (the Now's newest time), `aged(pair, content, newest)`
+ * and `live(pair)` of the Overview, `cold` (its cold battery spell) and `br` (the battery's range now), `link(page)`,
+ * `nowMs` (the page's clock), `tyre` (shared/tyres.js tyreView of the Now), `tyreTitle` (its note on tyres whose
+ * wheels are not known), `climateLine` (the set points line, an element or null).
+ */
+export function vehicleView(n, o) {
+  const { car, cid, tz, newest, aged, live, cold, br, link, nowMs, tyre, tyreTitle, climateLine } = o;
+  const pn = pins(n, { br, live, newest, tyre });
+  const byKey = Object.fromEntries(pn.all.map((p) => [p.key, p]));
+  const pack = packView(n);
+  const fresh = pack ? packFresh(n, nowMs) : false;
+
+  /* ---------- a part beside the drawing */
+  const pinEl = (p) => {
+    const word = p.band ? BAND_WORDS[p.band] : null;
+    const swatchTitle = word ? (MOTORS.has(p.key) ? `${word}: by the hottest of its stator, magnet and inverter` : word) : null;
+    const battery = p.key === 'bat';
+    // the snowflake while the battery is cold (only beside its temperature: never on the gauge)
+    const snow = battery && cold?.cold ? h('span', { class: `temp-snow temp-snow--${snowVariant(cid, cold.startMs)}`, role: 'img',
+      title: cold.estimated ? 'Battery cold (estimated from its temperature): some energy and regen are limited until it warms' : 'Battery cold: some energy and regen are limited until it warms',
+      'aria-label': cold.estimated ? 'Battery cold (estimated)' : 'Battery cold' }, icon(`snow-${snowVariant(cid, cold.startMs)}`, 'ico--sm')) : null;
+    const main = quantity(p.main, p.kind, { digits: p.digits });
+    const el = h('div', { class: ['veh-pin', `veh-pin--${p.side === 'left' ? 'l' : 'r'}`, p.old && 'is-old', p.high && 'is-high', p.low && 'is-low'],
+      dataset: { part: PART[p.key], band: p.band || 'none' } },
+    h('span', { class: 'veh-pin-name' }, p.label, snow,
+      swatchTitle ? h('i', { class: ['veh-sw', `b-${p.band}`], role: 'img', title: swatchTitle, 'aria-label': swatchTitle }) : null),
+    h('b', { class: 'veh-pin-main', title: p.high ? `Above the normal range${br?.reason ? ` while ${br.reason}` : ''}` : null }, aged(p.pair, main, newest)),
+    p.detail.length || p.low ? h('span', { class: 'veh-pin-detail' }, lineText(p.detail), p.low && p.under != null ? h('span', { class: 'veh-under' }, `${p.detail.length ? ' · ' : ''}${format(p.under, 'pressure')} under`) : null) : null);
+    if (['fl', 'fr', 'rl', 'rr'].includes(p.key)) el.dataset.cover = COVER_TYRE;
+    return el;
+  };
+
+  /* ---------- the drawing: viewBox 0 0 260 560, the same outline for every model */
+  const band = (key) => (byKey[key]?.band ? `b-${byKey[key].band}` : 'b-none');
+  const old = (key) => !!byKey[key]?.old;
+  const shape = (tag, key, attrs, ...kids) => svg(tag, { ...attrs, class: ['veh-part', band(key), old(key) && 'is-old', attrs.class] }, ...kids);
+  const degree = (key) => `${unitParts(byKey[key].main, 'temperature', { digits: 0 }).number}°`;
+  const motorText = (key, x, y) => (byKey[key] ? svg('text', { class: 'veh-num', x, y, 'text-anchor': 'middle' }, degree(key)) : null);
+  const tiles = pack?.kind === 'strips'
+    ? pack.strips.flatMap((strip, m) => strip.map((t, i) => {
+      const g = stripRect(m, i);
+      return svg('rect', { class: ['veh-b', t.side, t.empty && 'is-empty', t.min && 'is-min', t.max && 'is-max'], ...g, rx: 1.5, vars: { '--k': t.side ? t.k.toFixed(3) : null } },
+        svg('title', null, t.empty ? `Brick ${t.n}: no reading` : `Brick ${t.n}: ${v4(t.x)} V`));
+    })) : [];
+  const drawing = svg('svg', { class: 'veh-car', viewBox: '0 0 260 560', 'aria-hidden': 'true', focusable: 'false' },
+    svg('ellipse', { class: 'veh-mirror', cx: 30, cy: 196, rx: 12, ry: 7 }), svg('ellipse', { class: 'veh-mirror', cx: 230, cy: 196, rx: 12, ry: 7 }),
+    shape('rect', 'fl', { x: 26, y: 70, width: 22, height: 58, rx: 7, class: 'veh-wheel' }), shape('rect', 'fr', { x: 212, y: 70, width: 22, height: 58, rx: 7, class: 'veh-wheel' }),
+    shape('rect', 'rl', { x: 26, y: 402, width: 22, height: 58, rx: 7, class: 'veh-wheel' }), shape('rect', 'rr', { x: 212, y: 402, width: 22, height: 58, rx: 7, class: 'veh-wheel' }),
+    svg('path', { class: 'veh-body', d: 'M130 16 C178 16 206 28 213 62 L219 118 C222 160 217 205 215 245 L215 400 C219 440 222 474 216 506 C208 536 182 546 130 546 C78 546 52 536 44 506 C38 474 41 440 45 400 L45 245 C43 205 38 160 41 118 L47 62 C54 28 82 16 130 16Z' }),
+    svg('path', { class: 'veh-glass', d: 'M62 168 Q130 140 198 168 L192 206 Q130 192 68 206Z' }),
+    svg('path', { class: 'veh-glass veh-glass--roof', d: 'M68 206 Q130 192 192 206 L194 392 Q130 404 66 392Z' }),
+    svg('path', { class: 'veh-glass', d: 'M70 432 Q130 446 190 432 L196 470 Q130 490 64 470Z' }),
+    svg('text', { class: 'veh-end', x: 130, y: 40, 'text-anchor': 'middle' }, 'FRONT · FRUNK'),
+    svg('text', { class: 'veh-end', x: 130, y: 528, 'text-anchor': 'middle' }, 'TRUNK · REAR'),
+    shape('rect', 'fm', { x: 100, y: 80, width: 60, height: 38, rx: 9, class: 'veh-motor' }), motorText('fm', 130, 104),
+    shape('rect', 'rm', { x: 92, y: 410, width: 76, height: 44, rx: 10, class: 'veh-motor' }), motorText('rm', 130, 437),
+    svg('line', { class: 'veh-axle', x1: 48, y1: 99, x2: 100, y2: 99 }), svg('line', { class: 'veh-axle', x1: 160, y1: 99, x2: 212, y2: 99 }),
+    svg('line', { class: 'veh-axle', x1: 48, y1: 431, x2: 92, y2: 431 }), svg('line', { class: 'veh-axle', x1: 168, y1: 431, x2: 212, y2: 431 }),
+    // the pack: its floor in the battery's band, and its bricks as four strips (any pack of another size: the floor alone)
+    pack ? svg('g', { class: ['veh-pack', !fresh && 'is-stale'] }, shape('rect', 'bat', { x: 60, y: 140, width: 140, height: 256, rx: 8, class: 'veh-floor' }), tiles) : null,
+    byKey.port ? shape('circle', 'port', { cx: 46, cy: 384, r: 6, class: 'veh-port' }) : null);
+
+  /* ---------- the list: the same readings by name */
+  const rowEl = (r) => {
+    const el = h('div', { class: 'veh-row', dataset: { row: r.key }, title: r.title || (r.key.startsWith('tyre-') && !pn.mapped ? tyreTitle || null : null) },
+      h('dt', null, r.label), h('dd', null, aged(r.pair, lineText(r.items), newest)));
+    const cv = r.key.startsWith('tyre-') ? COVER_TYRE : COVER_ROW[r.key];
+    if (cv) el.dataset.cover = [].concat(cv).join(' ');
+    return el;
+  };
+  const list = h('div', { class: 'veh-list' }, listGroups(n).map((g) => h('section', { class: 'veh-grp' }, h('h3', { class: 'veh-grp-title' }, g.title), h('dl', null, g.rows.map(rowEl)))));
+
+  /* ---------- what the colours mean */
+  const lower = (b) => BAND_WORDS[b].toLowerCase();
+  const scale = pack?.kind === 'strips' ? pack.tones.scale : null;
+  const legend = h('div', { class: 'veh-legend' },
+    ['cold', 'normal', 'warm', 'hot'].map((b) => h('span', { class: 'veh-key' }, h('i', { class: ['veh-sw', `b-${b}`], 'aria-hidden': 'true' }), lower(b))),
+    scale != null ? h('span', { class: 'veh-key veh-key--pack' }, 'Pack strips: brick voltage ', h('i', { class: 'veh-ramp', 'aria-hidden': 'true' }), ` (−${scale} mV · average · +${scale} mV), lowest and highest outlined`) : null);
+  const tempNote = br?.reason ? h('p', { class: 'temp-note' }, `While ${br.reason}, ${format(br.band[0], 'temperature', { digits: 0 })} to ${format(br.band[1], 'temperature', { digits: 0 })} is normal for the battery.`) : null;
+
+  const model = [car.model, car.config?.trim?.value].filter(Boolean).join(' ');
+  const liveNow = !n.stale && n.state !== 'asleep';
+  return panel({ title: 'Vehicle', icon: 'car', cls: 'veh',
+    side: h('span', { class: 'row veh-side' },
+      h('span', { class: 'faint' }, liveNow ? 'Live' : ['Last known · ', agoEl(newest, tz)], model ? ` · ${model}` : null),
+      pack ? panelLink(link('battery'), 'Brick voltages on Battery', { title: 'The Battery page has the Pack card: every brick with its voltage' }) : null) },
+  h('div', { class: 'veh-stage' },
+    h('div', { class: 'veh-pins veh-pins--l' }, pn.left.map(pinEl)),
+    drawing,
+    h('div', { class: 'veh-pins veh-pins--r' }, pn.right.map(pinEl))),
+  list, tempNote, climateLine, legend,
+  h('p', { class: 'note veh-brake' }, 'No brake temperature: the car does not send one.'));
+}

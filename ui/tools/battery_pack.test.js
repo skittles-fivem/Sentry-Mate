@@ -66,3 +66,36 @@ test('the map is current unless the Now is stale, the car is asleep, or the bric
   assert.equal(mvText(0.4), '0 mV');
   assert.equal(mvText(-0.4), '0 mV');
 });
+
+test('brickTones matches the old tile rules: the card and the Overview draw each brick the same way', async () => {
+  const { brickTones, brickStats, scaleOf, toneOf } = await import(MODULE);
+  // about 3.9 V: brick 1 the lowest (12 mV under 3.9 V), brick 4 with no reading, brick 6 the highest (12 mV over), the rest between
+  const v = [3.888, 3.9, 3.904, null, 3.9004, 3.912];
+  const t = brickTones({ count: 6, v });
+  const stats = brickStats(v), scale = scaleOf(stats);
+  assert.deepEqual(t.stats, stats);
+  assert.equal(t.scale, scale);
+  assert.equal(t.tiles.length, 6);
+  t.tiles.forEach((tile, i) => {
+    assert.equal(tile.n, i + 1);
+    if (v[i] == null) { assert.deepEqual(tile, { n: i + 1, x: null, dMv: null, side: null, k: null, min: false, max: false, empty: true }); return; }
+    const d = (v[i] - stats.avg) * 1000, tone = toneOf(d, scale);
+    assert.equal(tile.x, v[i]);
+    assert.ok(Math.abs(tile.dMv - d) < 1e-9);
+    assert.equal(tile.side, tone.side);
+    assert.equal(tile.k, tone.side ? tone.k : null);
+    assert.equal(tile.empty, false);
+  });
+  // the lowest and the highest are outlined only when the pack has a spread
+  assert.deepEqual(t.tiles.filter((x) => x.min).map((x) => x.n), [1]);
+  assert.deepEqual(t.tiles.filter((x) => x.max).map((x) => x.n), [6]);
+  const flat = brickTones({ count: 3, v: [3.9, 3.9, 3.9] });
+  assert.ok(flat.tiles.every((x) => !x.min && !x.max && x.side === null && x.k === null), 'no spread: nothing outlined, nothing coloured');
+  const one = brickTones({ count: 2, v: [null, 3.9] });
+  assert.ok(!one.tiles[1].min && !one.tiles[1].max, 'one reading: no spread');
+  // the pack's size is its count, not the length of what was sent; no bricks at all is no tile
+  assert.equal(brickTones({ count: 4, v: [3.9] }).tiles.length, 4);
+  assert.equal(brickTones({ count: 4, v: [3.9] }).tiles[3].empty, true);
+  assert.deepEqual(brickTones(null).tiles, []);
+  assert.deepEqual(brickTones({ v: [3.9, 3.91] }).tiles.map((x) => x.n), [1, 2], 'no count: as many as sent');
+});

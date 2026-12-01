@@ -264,12 +264,11 @@
 .pk-seq .pk-b { height: round(1.5rem, var(--e)); }
 .pk-b {
   display: flex; align-items: center; justify-content: center; min-width: 0; height: round(1.125rem, var(--e)); border-radius: round(0.25rem, var(--e));
-  background: var(--glass-2); box-shadow: inset 0 0 0 1px var(--line); color: var(--text);
+  background: var(--pk-fill); box-shadow: inset 0 0 0 1px var(--line); color: var(--text);
   font-size: max(0.6875rem, var(--fs-floor)); font-variant-numeric: tabular-nums; line-height: 1; user-select: none; cursor: default;
 }
-.pk-b.lo { background: color-mix(in oklab, var(--snow) calc(12% + var(--k, 0) * 43%), var(--glass-2)); }
-.pk-b.hi { background: color-mix(in oklab, var(--danger) calc(12% + var(--k, 0) * 43%), var(--glass-2)); }
-.pk-b.is-empty { background: transparent; box-shadow: none; border: 1px dashed var(--line-2); color: var(--text-3); }
+/* (--pk-fill of a lowest, highest or empty brick is in app.css, shared with the Overview's Vehicle view) */
+.pk-b.is-empty { box-shadow: none; border: 1px dashed var(--line-2); color: var(--text-3); }
 .pk-b.is-min { box-shadow: 0 0 0 round(2px, var(--e)) var(--snow); }
 .pk-b.is-max { box-shadow: 0 0 0 round(2px, var(--e)) var(--danger); }
 .pk-b.is-on { outline: round(2px, var(--e)) solid var(--text); outline-offset: round(2px, var(--e)); z-index: 1; }

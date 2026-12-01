@@ -1,14 +1,14 @@
-// The car overview's battery temperature (ui/packs/instrument/web/pages/battery-temp.js and the Temperatures card):
-//   - the bar's range: always 0 to 65 °C, with the cold range (below 10 °C), the everyday 15 to 35 °C and the
-//     Supercharging 40 to 60 °C shaded; 40 to 60 °C is the normal band while the pack is preconditioned for
-//     Supercharging or DC charging; a hotter reading stretches the bar and is never clipped; only above 40 °C (60 °C
-//     while warmed) is it marked high;
+// The car overview's battery temperature (ui/packs/instrument/web/pages/battery-temp.js and the Vehicle view's battery):
+//   - the range: always 0 to 65 °C, with the cold range (below 10 °C), the everyday 15 to 35 °C and the
+//     Supercharging 40 to 60 °C; 40 to 60 °C is the normal band while the pack is preconditioned for
+//     Supercharging or DC charging; a hotter reading stretches the range and is never clipped; only above 40 °C (60 °C
+//     while warmed) is it marked high (the Vehicle view's battery part: its band `data-band`, its `is-high` mark);
 //   - the cold-battery snowflake: on below 10 °C, off above 15 °C (no flicker between); a spell keeps its variant
 //     on every refresh; spells starting in buckets of the other parity get the other variant; about 1 % get C;
-//   - in Chromium on the dev API server: the card with a warmed pack, a heated cold one, a too-hot one and the three
-//     snowflakes; a failing history read is not tried again in the same 15 minutes; a colder live reading shows the
-//     snowflake at once, from the history already read.
-// SHOTS=<folder> also saves screenshots of the card there.
+//   - in Chromium on the dev API server: the Vehicle view with a warmed pack, a heated cold one, a too-hot one and the
+//     three snowflakes; a failing history read is not tried again in the same 15 minutes; a colder live reading shows
+//     the snowflake at once, from the history already read.
+// SHOTS=<folder> also saves screenshots of the Vehicle view there.
 // Run: node --test ui/tools/battery_temp.test.js. The page part is skipped when Playwright is not installed.
 'use strict';
 
@@ -111,7 +111,7 @@ function devServer() {
   });
 }
 
-// the Overview of c1 with its Now's battery temperature, preconditioning and charge kind set, and (for the cold
+// the Overview of c1 (its Vehicle view) with its Now's battery temperature, preconditioning and charge kind set, and (for the cold
 // cases) the battery's lowest temperatures: 20 °C until `coldFrom` (a bucket start), 5 °C from then on
 // `live`: { values: [°C], gate: a promise } sends those battery readings as live updates once the gate opens (else no
 // live updates at all); `seriesFails`: the history read answers 500. `seriesReads` counts the history reads.
@@ -150,48 +150,48 @@ async function overview(browser, server, { batteryC, pre = false, dc = false, co
   });
   await page.goto(`${server.origin}/cars/c1`);
   await page.waitForFunction(() => document.documentElement.dataset.ready === 'car', null, { timeout: 30000 });
-  const card = page.locator('.panel', { has: page.locator('.temp-rows') });
+  const card = page.locator('.panel.veh');
   await card.waitFor();
+  await battery(card).waitFor();
   return { page, context, errors, card, reads };
 }
 
-const battery = (card) => card.locator('.temp-row', { has: card.page().locator('.temp-label', { hasText: /^Battery$/ }) });
+// the battery's part of the view: its reading, its colour band and its snowflake
+function battery(card) { return card.locator('.veh-pin[data-part="battery"]'); }
+const band = (card) => battery(card).getAttribute('data-band');
 
-test('the Temperatures card: a warmed pack, a too-hot one and the three snowflakes', { skip: !playwright && 'Playwright is not installed', timeout: 240000 }, async () => {
+test('the Vehicle view: a warmed pack, a too-hot one and the three snowflakes', { skip: !playwright && 'Playwright is not installed', timeout: 240000 }, async () => {
   const { hash32 } = await import(MODULE);
   const browser = await playwright.chromium.launch();
   const server = await devServer();
   try {
     for (const phone of [false, true]) {
       const size = phone ? 'phone' : 'desktop';
-      // preconditioned at 58 °C: the bar runs to 65 °C (149 °F) with its three bands, not marked high
+      // preconditioned at 58 °C: the 40 to 60 °C band is the normal one, so 58 °C (137 °F) is normal and not marked high
       let o = await overview(browser, server, { batteryC: 58, pre: true, phone });
       await o.card.scrollIntoViewIfNeeded();
-      const axis = await o.card.locator('.temp-axis').textContent();
-      assert.match(axis, /(65|149)\D*$/, axis);
-      assert.match(axis, /cold.*normal.*Supercharging/, axis);
       assert.match(await o.card.locator('.temp-note').textContent(), /^While preconditioning for Supercharging, (40|104)\D+ to (60|140)\D+ is normal for the battery\.$/);
       assert.equal(await battery(o.card).evaluate((e) => e.classList.contains('is-high')), false);
-      const bands = await battery(o.card).locator('.temp-band').evaluateAll((es) => es.map((e) => [e.className, e.style.getPropertyValue('--x'), e.style.getPropertyValue('--w')]));
-      const at = (lo, hi) => [`${(lo / 65 * 100).toFixed(1)}%`, `${((hi - lo) / 65 * 100).toFixed(1)}%`];
-      assert.deepEqual(bands, [['temp-band temp-band--cold', ...at(0, 10)], ['temp-band', ...at(15, 35)], ['temp-band temp-band--super', ...at(40, 60)]]);
+      assert.equal(await band(o.card), 'normal');
+      assert.match(await battery(o.card).locator('.veh-sw').getAttribute('title'), /^Normal/);
       assert.equal(await battery(o.card).locator('.temp-snow').count(), 0, 'warm: no snowflake');
       assert.equal(o.reads.series, 0, 'warm: no history read');
       if (SHOTS) await o.card.screenshot({ path: path.join(SHOTS, `temps-preconditioning-${size}.png`), animations: 'disabled' });
       assert.deepEqual(o.errors, []);
       await o.context.close();
 
-      // a cold pack heated (the same flag): the same 0 to 65 °C bar, no Supercharging note
+      // a cold pack heated (the same flag): cold, with no Supercharging note
       o = await overview(browser, server, { batteryC: 5, pre: true, coldFrom: 0, phone });
-      assert.match(await o.card.locator('.temp-axis').textContent(), /(65|149)\D*$/);
+      assert.equal(await band(o.card), 'cold');
       assert.equal(await o.card.locator('.temp-note').count(), 0);
       await o.context.close();
 
-      // DC charging at 68 °C: the bar stretches to 70 °C (never clipped) and the reading is marked high
+      // DC charging at 68 °C: hot (above the warmed pack's 60 °C) and the reading is marked high
       o = await overview(browser, server, { batteryC: 68, dc: true, phone });
-      assert.match(await o.card.locator('.temp-axis').textContent(), /(70|158)\D*$/);
       assert.match(await o.card.locator('.temp-note').textContent(), /^While fast charging, /);
       assert.equal(await battery(o.card).evaluate((e) => e.classList.contains('is-high')), true);
+      assert.equal(await band(o.card), 'hot');
+      assert.match(await battery(o.card).locator('.veh-pin-main').getAttribute('title'), /^Above the normal range while fast charging$/);
       if (SHOTS) await o.card.screenshot({ path: path.join(SHOTS, `temps-fast-charging-hot-${size}.png`), animations: 'disabled' });
       await o.context.close();
 
@@ -230,9 +230,10 @@ test('the Temperatures card: a warmed pack, a too-hot one and the three snowflak
     await o.context.close();
     // 11 °C (not cold), then 9 °C in the same bucket: the snowflake at once, from the history already read
     o = await overview(browser, server, { batteryC: 11, coldFrom: null, live: { values: [9], gate: new Promise((r) => { open = r; }) } });
-    await o.page.waitForFunction(() => document.querySelector('.temp-rows'), null, { timeout: 15000 });
+    await o.page.waitForFunction(() => document.querySelector('.veh-pin[data-part="battery"]'), null, { timeout: 15000 });
     await o.page.waitForTimeout(1500);
     assert.equal(await battery(o.card).locator('.temp-snow').count(), 0, '11 °C is not cold');
+    assert.equal(await band(o.card), 'cold', '11 °C is under the everyday range (15 °C) though not cold enough for the snowflake');
     const before = o.reads.series;
     assert.equal(before, 1);
     open();

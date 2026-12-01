@@ -1,6 +1,10 @@
-// The Overview's "Doors and modes" card and its neighbours in Chromium on the dev API server: every field shows a real
-// value or is left out, never a bare dash. A value the car does not send now (asleep) is its last known with its age;
-// one the car has never sent is left out (the Temperatures card's battery coolant inlet too); "Sentry event (guess)" shows only while Sentry is on; a Model Y's trunk is its liftgate (one row, "Liftgate"), a Model 3's is "Trunk".
+// The Overview's "Doors and modes" card, its Vehicle view and their neighbours in Chromium on the dev API server: every
+// field shows a real value or is left out, never a bare dash. A value the car does not send now (asleep) is its last
+// known with its age; one the car has never sent is left out (the Vehicle view's parts and list rows too); "Sentry
+// event (guess)" shows only while Sentry is on; a Model Y's trunk is its liftgate (one row, "Liftgate"), a Model 3's is
+// "Trunk". The Vehicle view draws the car with each part's reading beside it (`.veh-pin`), the same readings in a list
+// (`.veh-row`), the pack's 96 bricks as four strips of rects and a note that the car sends no brake temperature; the
+// old Vehicle card is "Car status".
 // Run: node --test ui/tools/overview_flags.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -34,26 +38,46 @@ function devServer(extra) {
 }
 
 // the cards as the page shows them: each one's label → value text, and any bare dash (an element whose whole text is
-// a dash) in the four live cards
+// a dash) in the live cards
 function cards() {
+  const norm = (t) => t.replace(/\s+/g, ' ').trim();
   const panelOf = (title) => [...document.querySelectorAll('.panel')].find((p) => p.querySelector('.panel-title')?.textContent.trim().toLowerCase() === title.toLowerCase());
   const flags = {};
   const doors = panelOf('Doors and modes');
   for (const f of doors ? doors.querySelectorAll('.flag') : []) flags[f.querySelector('dt').textContent.trim()] = f.querySelector('dd').textContent.replace(/\s+/g, ' ').trim();
   const dashes = [];
-  for (const t of ['Doors and modes', 'Vehicle', 'Locks, windows and software', 'Charging now']) {
+  for (const t of ['Doors and modes', 'Vehicle', 'Car status', 'Locks, windows and software', 'Charging now']) {
     const p = panelOf(t);
     if (!p) continue;
     for (const el of p.querySelectorAll('*')) if (!el.children.length && /^[—–-]$/.test(el.textContent.trim())) dashes.push(`${t}: ${el.parentElement.textContent.trim().slice(0, 60)}`);
   }
-  // the Temperatures card: each row's label → its reading
-  const temps = {};
-  const tp = panelOf('Temperatures');
-  for (const row of tp ? tp.querySelectorAll('.temp-row') : []) temps[row.querySelector('.temp-label').textContent.trim()] = row.querySelector('.temp-val').textContent.replace(/\s+/g, ' ').trim();
+  // the Vehicle view: each part beside the drawing by its label, each row of its list, and the drawing itself
   const vp = panelOf('Vehicle');
+  const pins = {};
+  for (const p of vp ? vp.querySelectorAll('.veh-pin') : []) {
+    pins[norm(p.querySelector('.veh-pin-name').textContent)] = {
+      main: norm(p.querySelector('.veh-pin-main').textContent), detail: norm(p.querySelector('.veh-pin-detail')?.textContent ?? '') || null,
+      band: p.dataset.band, old: p.classList.contains('is-old'), part: p.dataset.part,
+    };
+  }
+  const rows = {};
+  for (const r of vp ? vp.querySelectorAll('.veh-row') : []) rows[norm(r.querySelector('dt').textContent)] = norm(r.querySelector('dd').textContent);
+  const box = (el) => { const b = el?.getBoundingClientRect(); return b ? { top: b.top, bottom: b.bottom, left: b.left, right: b.right } : null; };
+  const drawing = {
+    strips: vp ? vp.querySelectorAll('rect.veh-b').length : 0,
+    floor: !!vp?.querySelector('.veh-floor'),
+    packStale: !!vp?.querySelector('.veh-pack.is-stale'),
+    oldParts: vp ? vp.querySelectorAll('svg .veh-part.is-old').length : 0,
+    svg: box(vp?.querySelector('svg.veh-car')), left: box(vp?.querySelector('.veh-pins--l .veh-pin')), right: box(vp?.querySelector('.veh-pins--r .veh-pin')),
+    brake: norm(vp?.querySelector('.veh-brake')?.textContent ?? ''),
+    wide: document.documentElement.scrollWidth > window.innerWidth,
+    swatchTitles: [...(vp ? vp.querySelectorAll('.veh-pin .veh-sw') : [])].map((s) => s.getAttribute('title') === s.getAttribute('aria-label') && !!s.getAttribute('title')),
+  };
+  // Car status (the old Vehicle card): label → value
+  const cs = panelOf('Car status');
   const vehicle = {};
-  for (const dt of vp ? vp.querySelectorAll('dt') : []) vehicle[dt.textContent.trim()] = dt.nextElementSibling?.textContent.replace(/\s+/g, ' ').trim();
-  return { flags, temps, vehicle, dashes, found: !!doors };
+  for (const dt of cs ? cs.querySelectorAll('dt') : []) vehicle[dt.textContent.trim()] = dt.nextElementSibling?.textContent.replace(/\s+/g, ' ').trim();
+  return { flags, vehicle, pins, rows, drawing, dashes, found: !!doors, vehicleCard: !!vp };
 }
 
 async function overview(browser, origin, car, viewport = { width: 1440, height: 900 }) {
@@ -68,29 +92,82 @@ async function overview(browser, origin, car, viewport = { width: 1440, height: 
   await context.close();
   assert.deepEqual(errors, [], `${car}: page errors`);
   assert.ok(r.found, `${car}: the Doors and modes card`);
+  assert.ok(r.vehicleCard, `${car}: the Vehicle view`);
   return r;
 }
 
 const skip = !playwright && 'Playwright is not installed';
+const TYRE = /tyre$/;
+const BRAKE = 'No brake temperature: the car does not send one.';
 
-test('awake: a Model Y has one Liftgate row, a Model 3 one Trunk row, and no card shows a bare dash', { skip, timeout: 180000 }, async () => {
+test('awake: the Vehicle view draws the parts, the pack and the list; a Model Y has one Liftgate row, a Model 3 one Trunk row, and no card shows a bare dash', { skip, timeout: 180000 }, async () => {
   const browser = await playwright.chromium.launch();
   const server = await devServer([]);
   try {
     const y = await overview(browser, server.origin, 'c1');
     assert.ok('Liftgate' in y.flags && !('Trunk' in y.flags), `Model Y: ${JSON.stringify(Object.keys(y.flags))}`);
     assert.deepEqual(y.dashes, []);
-    // the battery's coolant inlet is not on the Overview (the Stream Deck and MQTT still have it)
-    assert.deepEqual(Object.keys(y.temps), ['Outside', 'Cabin', 'Battery'], JSON.stringify(y.temps));
-    // driving: the set speed and the limit beside the speed; the drive units with their power; the 12 V battery's state
+    // driving: every part the car sends, each with its band; no charge port (its door is closed)
+    for (const k of ['Front left tyre', 'Front right tyre', 'Rear left tyre', 'Rear right tyre', 'Front motor', 'Rear motor', 'Battery', 'Cabin', 'Coolant']) assert.ok(k in y.pins, `${k}: ${JSON.stringify(Object.keys(y.pins))}`);
+    assert.ok(!('Charge port' in y.pins), JSON.stringify(Object.keys(y.pins)));
+    for (const [k, p] of Object.entries(y.pins)) assert.match(p.band, /^(cold|normal|warm|hot)$/, `${k}: ${JSON.stringify(p)}`);
+    assert.ok(y.drawing.swatchTitles.length && y.drawing.swatchTitles.every(Boolean), 'each swatch says its band in its title and aria-label');
+    // the drive units: stator, magnet and inverter, with the power beside them while driving
+    assert.match(y.pins['Rear motor'].detail || '', /^stator \d+ · magnet \d+ · inverter \d+ °C · [−-]?[\d.]+ kW$/, JSON.stringify(y.pins['Rear motor']));
+    assert.match(y.pins['Front left tyre'].main, /^\d+ °C$/);
+    assert.match(y.pins['Front left tyre'].detail || '', /\d/, 'its pressure under it');
+    assert.match(y.pins.Battery.detail || '', /^coolest [\d.]+ °C \(sensor \d+\) · warmest [\d.]+ °C \(sensor \d+\)$/, JSON.stringify(y.pins.Battery));
+    // the pack: four strips of 96 bricks, current while the car is awake; the car sends no brake temperature
+    assert.equal(y.drawing.strips, 96);
+    assert.ok(y.drawing.floor && !y.drawing.packStale);
+    assert.equal(y.drawing.brake, BRAKE);
+    // the list: three groups, every row with a reading
+    for (const k of ['Front stator', 'Front magnet', 'Front inverter', 'Rear stator', 'Rear magnet', 'Rear inverter', 'Average brick', 'Spread', 'Lowest · highest', 'Coolest · warmest', 'Battery inlet', 'Drive inlet', 'Front left', 'Rear right', 'Outside']) assert.ok(k in y.rows, `${k}: ${JSON.stringify(Object.keys(y.rows))}`);
+    assert.ok(Object.keys(y.rows).some((k) => /^Cabin/.test(k)), JSON.stringify(Object.keys(y.rows)));
+    assert.match(y.rows.Spread, /^\d+ mV$/);
+    assert.match(y.rows['Average brick'], /^[\d.]+ V$/);
+    assert.match(y.rows['Lowest · highest'], /^brick \d+ · brick \d+$/);
+    // desktop: the left parts are left of the drawing and the right parts right of it
+    assert.ok(y.drawing.left.right <= y.drawing.svg.left + 1 && y.drawing.right.left >= y.drawing.svg.right - 1, JSON.stringify(y.drawing));
+    // Car status keeps the speed, the power and the 12 V battery; the drive units moved to the Vehicle view. Driving: the set speed and the limit beside the speed
     assert.match(y.vehicle.Speed || '', / · set 105 km\/h · limit 100 km\/h$/, JSON.stringify(y.vehicle));
-    assert.match(y.vehicle['Drive units'] || '', /^Rear \d+ °C \([−-]?[\d.]+ kW\), front \d+ °C \([−-]?[\d.]+ kW\) · coolant \d+ °C$/, JSON.stringify(y.vehicle));
+    assert.ok(!('Drive units' in y.vehicle), JSON.stringify(y.vehicle));
     assert.match(y.vehicle['12 V battery'] || '', / V · charging$/);
+    // a Model 3 on a phone (c2: its tyre sensors are not mapped, its 106-brick pack has no known layout, it charges)
     const three = await overview(browser, server.origin, 'c2', { width: 390, height: 844 });
     assert.ok('Trunk' in three.flags && !('Liftgate' in three.flags), `Model 3: ${JSON.stringify(Object.keys(three.flags))}`);
     assert.deepEqual(three.dashes, []);
+    assert.deepEqual(Object.keys(three.pins).filter((k) => TYRE.test(k)), [], 'no tyre on a corner while which wheel each sensor is is not known');
+    for (const k of ['Sensor 1', 'Sensor 2', 'Sensor 3', 'Sensor 4']) assert.match(three.rows[k] || '', /°C · [\d.,]+/, `${k}: ${JSON.stringify(three.rows)}`);
+    assert.ok(!('Front left' in three.rows));
+    assert.equal(three.drawing.strips, 0, 'a pack of 106 bricks is not drawn as strips');
+    assert.ok(three.drawing.floor, 'its floor is');
+    assert.equal(three.drawing.brake, BRAKE);
+    // it charges: the pins of the charge port
+    assert.match(three.pins['Charge port'].main, /^\d+ °C$/);
+    assert.match(three.pins['Charge port'].detail || '', /^pins \d+ \/ \d+ \/ \d+ °C$/);
+    // phone: the drawing across the top, the left parts and the right parts side by side under it, nothing sideways
+    const d = three.drawing;
+    assert.ok(d.svg.bottom <= d.left.top + 1, `the drawing above the parts: ${JSON.stringify(d)}`);
+    assert.ok(d.left.left < d.right.left && Math.abs(d.left.top - d.right.top) < 4, JSON.stringify(d));
+    assert.equal(d.wide, false, 'nothing wider than the window');
     // Sentry is off on both now: no guess shown
     for (const r of [y, three]) if (r.flags.Sentry === 'Off') assert.ok(!('Sentry event (guess)' in r.flags), JSON.stringify(r.flags));
+  } finally { await server.stop(); await browser.close(); }
+});
+
+test('a legacy Model S/X: its one motor, and no pack, tyre or charge port part', { skip, timeout: 180000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer([]);
+  try {
+    const r = await overview(browser, server.origin, 'c3');
+    assert.ok('Rear motor' in r.pins, JSON.stringify(Object.keys(r.pins)));
+    for (const k of ['Front motor', 'Charge port']) assert.ok(!(k in r.pins), `${k}: ${JSON.stringify(Object.keys(r.pins))}`);
+    assert.deepEqual(Object.keys(r.pins).filter((k) => TYRE.test(k)), []);
+    assert.deepEqual([r.drawing.strips, r.drawing.floor], [0, false], 'no pack at all');
+    for (const k of ['Front stator', 'Front magnet', 'Rear magnet', 'Rear inverter', 'Average brick', 'Spread']) assert.ok(!(k in r.rows), `${k}: ${JSON.stringify(Object.keys(r.rows))}`);
+    assert.equal(r.drawing.brake, BRAKE);
+    assert.deepEqual(r.dashes, []);
   } finally { await server.stop(); await browser.close(); }
 });
 
@@ -107,17 +184,30 @@ test('parked with Sentry on, only the vehicle bus awake: the vehicle-bus values 
     assert.equal(r.flags['Accessory power'], 'Off');
     assert.equal(r.flags.Liftgate, 'Closed');
     assert.equal(r.flags.Cable, 'Plugged in');
-    assert.ok(!('Battery inlet' in r.temps), JSON.stringify(r.temps));
-    // parked: no set speed or limit (the Now still has the last drive's, as the server keeps them), the drive units
-    // without their power, the 12 V battery resting
+    // parked: no set speed or limit (the Now still has the last drive's, as the server keeps them) and the 12 V battery resting
     assert.ok(!/set|limit/.test(r.vehicle.Speed || ''), JSON.stringify(r.vehicle));
-    assert.equal(r.vehicle['Drive units'], 'Rear 22 °C, front 20 °C · coolant 20 °C');
     assert.match(r.vehicle['12 V battery'], / V · resting$/);
+    // the drive units, all four temperatures of each, current and without their power
+    assert.equal(r.rows['Rear stator'], '22 °C');
+    assert.equal(r.rows['Front stator'], '20 °C');
+    assert.deepEqual([r.rows['Rear magnet'], r.rows['Rear inverter'], r.rows['Front magnet'], r.rows['Front inverter']], ['21 °C', '20 °C', '19 °C', '18 °C']);
+    assert.equal(r.pins['Rear motor'].main, '22 °C');
+    assert.equal(r.pins['Rear motor'].detail, 'stator 22 · magnet 21 · inverter 20 °C');
+    assert.equal(r.pins['Rear motor'].band, 'normal');
+    assert.ok(!r.pins['Rear motor'].old);
+    // the tyres' temperatures, the coolant at the battery's inlet and the set points
+    assert.match(r.rows['Front left'], /^12 °C · /);
+    assert.match(r.rows['Rear right'], /^13 °C · /);
+    assert.equal(r.rows['Battery inlet'], '18.5 °C');
+    assert.match(r.rows['Cabin · set'] || '', / · 21 °C$/);
+    assert.ok(!('Charge port' in r.pins), 'the port is closed: no pin temperatures');
+    assert.equal(r.drawing.strips, 96);
+    assert.ok(!r.drawing.packStale && r.drawing.oldParts === 0);
     assert.deepEqual(r.dashes, []);
   } finally { await server.stop(); await browser.close(); }
 });
 
-test('asleep: the flags are the last ones sent, each with its age, and no Sentry guess while Sentry is off', { skip, timeout: 180000 }, async () => {
+test('asleep: the flags and the parts are the last ones sent, each with its age, and no Sentry guess while Sentry is off', { skip, timeout: 180000 }, async () => {
   const browser = await playwright.chromium.launch();
   const server = await devServer(['--now-scene', 'asleep']);
   try {
@@ -126,22 +216,43 @@ test('asleep: the flags are the last ones sent, each with its age, and no Sentry
     for (const k of ['Parking brake', 'Centre display', 'Accessory power', 'Sentry', 'Liftgate', 'Front left door']) assert.match(r.flags[k] || '', age, `${k}: ${JSON.stringify(r.flags)}`);
     assert.match(r.flags['Parking brake'], /^On ·/);
     assert.match(r.flags.Sentry, /^Off ·/);
-    assert.ok(!('Battery inlet' in r.temps), JSON.stringify(r.temps));
-    assert.match(r.vehicle['Drive units'], /^Rear 22 °C, front 20 °C · coolant 20 °C · 2 h( \d+ min)? ago$/, JSON.stringify(r.vehicle));
+    // what the car's other inputs read stays as it was when it fell asleep: two hours old, and its part is dimmed
+    const old = /^[\d.]+ °C · 2 h( \d+ min)? ago$/;
+    for (const k of ['Battery', 'Cabin', 'Front left tyre', 'Rear right tyre']) {
+      assert.match(r.pins[k]?.main || '', old, `${k}: ${JSON.stringify(r.pins)}`);
+      assert.equal(r.pins[k].old, true, k);
+    }
+    assert.ok(r.drawing.oldParts > 0, 'the wheels are dimmed');
+    // the pack is dimmed as last known (the car is asleep)
+    assert.ok(r.drawing.packStale, 'the pack is dimmed');
+    assert.equal(r.drawing.strips, 96);
+    // the CAN-only readings were sent two hours before the car's newest CAN data: none, as on the server
+    for (const k of ['Rear motor', 'Front motor', 'Coolant']) assert.ok(!(k in r.pins), `${k}: ${JSON.stringify(Object.keys(r.pins))}`);
+    assert.ok(!('Rear stator' in r.rows) && !('Battery inlet' in r.rows), JSON.stringify(Object.keys(r.rows)));
+    assert.ok(!('Drive units' in r.vehicle), JSON.stringify(r.vehicle));
     assert.ok(!('Sentry event (guess)' in r.flags), JSON.stringify(r.flags));
     assert.deepEqual(r.dashes, []);
   } finally { await server.stop(); await browser.close(); }
 });
 
-test('never seen: the display, accessory power and parking brake are left out, never a dash', { skip, timeout: 180000 }, async () => {
+test('never seen: the display, accessory power, parking brake and the inverter and tyre temperatures are left out, never a dash', { skip, timeout: 180000 }, async () => {
   const browser = await playwright.chromium.launch();
   const server = await devServer(['--now-scene', 'never-seen']);
   try {
     for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
       const r = await overview(browser, server.origin, 'c1', viewport);
       for (const k of ['Centre display', 'Accessory power', 'Parking brake']) assert.ok(!(k in r.flags), `${k}: ${JSON.stringify(r.flags)}`);
-      assert.ok(!('Battery inlet' in r.temps) && 'Battery' in r.temps, JSON.stringify(r.temps));
+      // no inverter, no battery coolant inlet, no tyre temperature, no set point, no bricks: those rows are not there
+      for (const k of ['Front inverter', 'Rear inverter', 'Battery inlet', 'Average brick', 'Spread', 'Cabin · set']) assert.ok(!(k in r.rows), `${k}: ${JSON.stringify(Object.keys(r.rows))}`);
+      assert.ok('Cabin' in r.rows && 'Rear magnet' in r.rows && 'Rear stator' in r.rows, JSON.stringify(Object.keys(r.rows)));
+      assert.doesNotMatch(r.rows['Front left'] || '°C', /°C/, 'a tyre with only its pressure');
+      assert.match(r.pins['Front left tyre'].main, /^[\d.]+ (bar|psi|kPa)$/);
+      assert.equal(r.pins['Front left tyre'].band, 'none');
+      assert.ok('Battery' in r.pins, JSON.stringify(Object.keys(r.pins)));
+      assert.ok(!('Charge port' in r.pins));
+      assert.deepEqual([r.drawing.strips, r.drawing.floor], [0, false], 'no pack');
       assert.equal(r.flags['Sentry event (guess)'], 'None');
+      assert.equal(r.drawing.wide, false);
       assert.deepEqual(r.dashes, []);
     }
   } finally { await server.stop(); await browser.close(); }

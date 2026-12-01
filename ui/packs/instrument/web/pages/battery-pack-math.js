@@ -59,6 +59,28 @@ export function toneOf(dMv, scaleMv) {
 }
 
 /**
+ * What each brick of the pack `b` (the Now's `bricks`: `{ count, v }`) is drawn as, for every view of the pack (the
+ * Battery page's Pack card, the Overview's Vehicle view): `{ stats, scale, tiles }` with `stats` as brickStats, `scale`
+ * as scaleOf and one tile per brick, brick 1 first: `{ n, x, dMv, side, k, min, max, empty }`. `x` is the voltage (null
+ * for no reading: `empty`), `dMv` its distance from the average in mV, `side` and `k` its colour as toneOf gives it
+ * (`side` null, `k` null for a brick at the average), `min` and `max` the lowest and the highest brick (only when the
+ * pack has a spread: a pack whose bricks all read the same has none).
+ */
+export function brickTones(b) {
+  const v = b?.v || [];
+  const count = Number.isInteger(b?.count) && b.count >= 0 ? b.count : v.length;
+  const stats = brickStats(v), scale = scaleOf(stats);
+  const spread = stats.readings > 1 && stats.hi.v > stats.lo.v;
+  const tiles = Array.from({ length: count }, (_, i) => {
+    const n = i + 1, x = v[i];
+    if (!reading(x)) return { n, x: null, dMv: null, side: null, k: null, min: false, max: false, empty: true };
+    const dMv = (x - stats.avg) * 1000, tone = toneOf(dMv, scale);
+    return { n, x, dMv, side: tone.side, k: tone.side ? tone.k : null, min: spread && stats.lo.n === n, max: spread && stats.hi.n === n, empty: false };
+  });
+  return { stats, scale, tiles };
+}
+
+/**
  * Whether the map shows the car as it is: not when the Now is marked stale, the car is asleep (what it sent when it
  * fell asleep is the last it knows), or the bricks were last sent more than 5 minutes before `nowMs`. `now` is the
  * parts of the car's Now the card holds: `{ state, stale, bricks }`.
