@@ -336,7 +336,8 @@ export async function mount(ctx) {
       if (my === 1) { ctx.fail(e, { retry: () => ctx.reload() }); return; }
       // one error with a retry for the whole page: no rows of the old grouping stay under the new one
       table = null;
-      replace(totalsSlot, panel({ title: 'Statistics', icon: 'stats' },
+      // (the grouping stays at hand: another one may load where this one failed)
+      replace(totalsSlot, panel({ title: 'Statistics', icon: 'stats', side: h('span', { class: 'st-filter' }, h('span', { class: 'faint' }, 'One row per'), groupSeg) },
         errorState(e, { retry: () => load(), home: false }),
         h('p', { class: 'note st-fail-note' }, `The statistics per ${GROUP_NAME[group]} could not be loaded, so the totals, the table, the odometer and the milestones are not shown until they load.`)));
       replace(tableSlot); replace(mileSlot); replace(milestonesSlot);
