@@ -359,13 +359,14 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     (F::SetpointLeft, "UI_hvacReqTempSetpointLeft", Number(Q::Temperature, 15.0, 28.0)),
     (F::SetpointRight, "UI_hvacReqTempSetpointRight", Number(Q::Temperature, 15.0, 28.0)),
     // the four tyres' temperatures, 0x219's slots (the slot's wheel is `VCSEC_TPMSLocation`, as the pressures'); read
-    // whole with the pressures (`SampleBuilder::tyres`). Raw 0 (-40 °C) and 255 are no reading. LAYOUT NOT YET
-    // CONFIRMED on current firmware: the byte is the base layout's (pages 0-3, 16|8, offset -40 °C), added to
-    // override.dbc's paged 0x219 next to the locations
-    (F::TireTemp0, "VCSEC_TPMSTemperature0", Number(Q::Temperature, -39.0, 214.0)),
-    (F::TireTemp1, "VCSEC_TPMSTemperature1", Number(Q::Temperature, -39.0, 214.0)),
-    (F::TireTemp2, "VCSEC_TPMSTemperature2", Number(Q::Temperature, -39.0, 214.0)),
-    (F::TireTemp3, "VCSEC_TPMSTemperature3", Number(Q::Temperature, -39.0, 214.0)),
+    // whole with the pressures (`SampleBuilder::tyres`). Raw 0 (-40 °C) and 255 are no reading, and so is anything
+    // above 120 °C (no tyre is that hot; a byte that is not a temperature falls out of the band more often). LAYOUT
+    // NOT YET CONFIRMED on current firmware: the byte is the base layout's (pages 0-3, 16|8, offset -40 °C), added
+    // to override.dbc's paged 0x219 next to the locations
+    (F::TireTemp0, "VCSEC_TPMSTemperature0", Number(Q::Temperature, -39.0, 120.0)),
+    (F::TireTemp1, "VCSEC_TPMSTemperature1", Number(Q::Temperature, -39.0, 120.0)),
+    (F::TireTemp2, "VCSEC_TPMSTemperature2", Number(Q::Temperature, -39.0, 120.0)),
+    (F::TireTemp3, "VCSEC_TPMSTemperature3", Number(Q::Temperature, -39.0, 120.0)),
     (F::DistanceMiles, "UI_distanceUnits", Flag),
     (F::KeepClimate, "UI_hvacReqKeepClimateOn", Named(Names::KeepClimate)),
     // the left body controller (0x102) has the left doors, the right one (0x103) the right doors and the trunk
@@ -972,7 +973,7 @@ mod tests {
     }
 
     #[test]
-    fn tyre_temperatures_read_from_raw_1_to_254_and_the_ends_are_no_reading() {
+    fn tyre_temperatures_read_from_raw_1_to_160_and_the_rest_are_no_reading() {
         let t = table(dbc::Profile::Tesla3Y);
         for i in 0..4 {
             let c = t.cand(&format!("VCSEC_TPMSTemperature{i}"));
@@ -980,6 +981,9 @@ mod tests {
             assert_eq!(c.read(38.0), Some(38.0));
             assert_eq!(c.read(-40.0), None, "raw 0 is no reading");
             assert_eq!(c.read(-39.0), Some(-39.0), "raw 1");
+            assert_eq!(c.read(120.0), Some(120.0), "raw 160, the hottest a tyre reads");
+            assert_eq!(c.read(121.0), None, "raw 161 and up is no tyre temperature");
+            assert_eq!(c.read(214.0), None, "raw 254");
         }
     }
 

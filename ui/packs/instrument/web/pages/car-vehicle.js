@@ -106,13 +106,13 @@ export function vehicleView(n, o) {
 
   /* ---------- the list: the same readings by name */
   const rowEl = (r) => {
-    const el = h('div', { class: 'veh-row', dataset: { row: r.key }, title: r.title || (r.key.startsWith('tyre-') && !pn.mapped ? tyreTitle || null : null) },
-      h('dt', null, r.label), h('dd', null, aged(r.pair, lineText(r.items), newest)));
+    const el = h('div', { class: ['veh-row', r.low && 'is-low'], dataset: { row: r.key }, title: r.title || (r.key.startsWith('tyre-') && !pn.mapped ? tyreTitle || null : null) },
+      h('dt', null, r.label), h('dd', null, aged(r.pair, lineText(r.items), newest), r.low && r.under != null ? h('span', { class: 'veh-under' }, ` · ${format(r.under, 'pressure')} under`) : null));
     const cv = r.key.startsWith('tyre-') ? COVER_TYRE : COVER_ROW[r.key];
     if (cv) el.dataset.cover = [].concat(cv).join(' ');
     return el;
   };
-  const list = h('div', { class: 'veh-list' }, listGroups(n).map((g) => h('section', { class: 'veh-grp' }, h('h3', { class: 'veh-grp-title' }, g.title), h('dl', null, g.rows.map(rowEl)))));
+  const list = h('div', { class: 'veh-list' }, listGroups(n, { tyre }).map((g) => h('section', { class: 'veh-grp' }, h('h3', { class: 'veh-grp-title' }, g.title), h('dl', null, g.rows.map(rowEl)))));
 
   /* ---------- what the colours mean */
   const lower = (b) => BAND_WORDS[b].toLowerCase();

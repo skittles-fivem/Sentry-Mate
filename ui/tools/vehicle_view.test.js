@@ -100,20 +100,21 @@ test('a value never seen is left out; nothing is invented', async () => {
   assert.deepEqual(p.all.map((x) => x.label), ['Front left tyre', 'Front motor', 'Battery', 'Charge port', 'Rear left tyre', 'Front right tyre', 'Cabin', 'Coolant', 'Rear motor', 'Rear right tyre']);
   // the main value of each
   const main = Object.fromEntries(p.all.map((x) => [x.key, x.main]));
-  assert.deepEqual(main, { fl: 38, fm: 58, bat: 31, port: 25, rl: 44, fr: 41, cab: 22, cool: 27, rm: 96, rr: 46 });
+  assert.deepEqual(main, { fl: 38, fm: 58, bat: 31, port: 25, rl: 44, fr: 41, cab: 22, cool: 33, rm: 96, rr: 46 });
   // a part with no main reading is left out whole, whatever else its details have: a motor with a magnet only, a
-  // charge port with no pins, a coolant with neither inlet, a cabin with a set point only, a tyre with no reading
+  // charge port with no pins, a coolant with no drive inlet, a cabin with a set point only, a tyre with no reading
   const bare = pins(full({ front_motor_c: null, front_inverter_c: null, charge_pin1_c: null, charge_pin2_c: null, charge_pin3_c: null,
-    battery_inlet_c: null, powertrain_inlet_c: null, cabin_c: null, tyres_c: [null, w(41), null, null], tyres_kpa: [null, null, w(285), null] }), {});
+    powertrain_inlet_c: null, cabin_c: null, tyres_c: [null, w(41), null, null], tyres_kpa: [null, null, w(285), null] }), {});
   assert.deepEqual(keys(bare), ['bat', 'rl', 'fr', 'rm'], 'the front motor, the port, the coolant, the cabin and two tyres: left out');
   // a missing piece of the detail is left out of the line, never a dash
   const part = pins(full({ rear_magnet_c: null, rear_inverter_c: null }), {}).right.find((x) => x.key === 'rm');
   assert.deepEqual(part.detail.map((d) => d.label), ['stator']);
   const cab = pins(full({ setpoint_left_c: null, setpoint_right_c: null, outside_c: null }), {}).right.find((x) => x.key === 'cab');
   assert.deepEqual(cab.detail, []);
-  // the coolant: the battery's inlet, else the drive unit's
-  const cool = pins(full({ battery_inlet_c: null }), {}).right.find((x) => x.key === 'cool');
-  assert.deepEqual([cool.main, cool.detail.map((d) => d.label)], [33, ['drive inlet']]);
+  // the coolant is the drive unit's inlet alone: the battery's inlet is not on the Overview (the Stream Deck and MQTT have it)
+  const cool = pins(full(), {}).right.find((x) => x.key === 'cool');
+  assert.deepEqual([cool.main, cool.detail, cool.pair], [33, [], full().powertrain_inlet_c]);
+  assert.ok(!pins(full({ powertrain_inlet_c: null }), {}).all.some((x) => x.key === 'cool'), 'a battery inlet alone is no coolant part');
   // no brake temperature, anywhere: the car sends none
   for (const x of p.all) assert.ok(!/brake/i.test(x.label + x.key), x.label);
   assert.ok(!listGroups(full()).some((g) => g.rows.some((r) => /brake/i.test(r.label))));
@@ -122,7 +123,7 @@ test('a value never seen is left out; nothing is invented', async () => {
   const titles = Object.fromEntries(groups.map((g) => [g.title, g.rows.map((r) => r.label)]));
   assert.deepEqual(titles['Drive units'], ['Front stator', 'Front magnet', 'Front inverter', 'Rear stator', 'Rear inverter']);
   assert.deepEqual(titles['Tyres and cabin'], ['Front left', 'Front right', 'Rear left', 'Rear right', 'Cabin · set']);
-  assert.deepEqual(titles.Battery, ['Battery inlet', 'Drive inlet'], 'no bricks, so none of the pack figures');
+  assert.deepEqual(titles.Battery, ['Drive inlet'], 'no bricks, so none of the pack figures, and no battery inlet');
   assert.deepEqual(listGroups(full({ tyres_c: null, tyres_kpa: null, cabin_c: null, outside_c: null, front_motor_c: null, front_magnet_c: null, front_inverter_c: null, rear_motor_c: null, rear_magnet_c: null, rear_inverter_c: null })).map((g) => g.title), ['Battery']);
 });
 
@@ -182,6 +183,21 @@ test('tyres sit on wheels only when the slots are mapped', async () => {
   // a low tyre carries the shared tyre judgment (how far under its pressure)
   const low = pins(full(), { tyre: { low: [false, false, true, false], against: [290, 290, 290, 290] } }).all.find((x) => x.key === 'rl');
   assert.deepEqual([low.low, low.under], [true, 5]);
+  // the list marks a low tyre whether or not the slots are mapped: no pin carries it while they are not, so the list is
+  // where the warning stays (tyre judged against the lower axle's pressure then)
+  const judged = { low: [false, false, true, false], against: [290, 290, 290, 290] };
+  const tyreRows = (n) => listGroups(n, { tyre: judged }).find((g) => g.title === 'Tyres and cabin').rows.filter((r) => r.key.startsWith('tyre-'));
+  for (const n of [full(), slots]) {
+    const r = tyreRows(n);
+    assert.deepEqual(r.map((x) => x.low), [false, false, true, false], JSON.stringify(n.tyres_slots_mapped));
+    assert.deepEqual(r.map((x) => x.under), [null, null, 5, null]);
+  }
+  assert.deepEqual(tyreRows(slots).map((r) => r.label), ['Sensor 1', 'Sensor 2', 'Sensor 3', 'Sensor 4']);
+  assert.deepEqual(pins(slots, { tyre: judged }).all.filter((x) => x.low), [], 'no pin: none is on a corner');
+  // no judgment given: no row is low
+  assert.deepEqual(listGroups(slots).find((g) => g.title === 'Tyres and cabin').rows.filter((r) => r.low), []);
+  // a low tyre with no pressure sent (cannot be) has no distance
+  assert.equal(listGroups(full({ tyres_kpa: [w(290), w(290), null, w(285)] }), { tyre: judged }).find((g) => g.title === 'Tyres and cabin').rows.find((r) => r.key === 'tyre-rl').under, null);
 });
 
 test('only a 96-brick pack is drawn as strips', async () => {
@@ -215,7 +231,7 @@ test('the list says the pack in numbers: the average, the spread, the extremes, 
   const { listGroups } = await import(MODULE);
   const g = listGroups(full({ bricks: brickPack(96, { 37: -0.008, 14: 0.008 }) })).find((x) => x.title === 'Battery');
   const by = Object.fromEntries(g.rows.map((r) => [r.key, r]));
-  assert.deepEqual(g.rows.map((r) => r.label), ['Average brick', 'Spread', 'Lowest · highest', 'Coolest · warmest', 'Battery inlet', 'Drive inlet']);
+  assert.deepEqual(g.rows.map((r) => r.label), ['Average brick', 'Spread', 'Lowest · highest', 'Coolest · warmest', 'Drive inlet']);
   assert.ok(Math.abs(by.avg.items[0].values[0] - 3.9) < 1e-9);
   assert.equal(by.spread.items[0].text, '16 mV');
   assert.equal(by.extremes.items[0].text, 'brick 37 · brick 14');

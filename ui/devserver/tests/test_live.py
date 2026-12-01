@@ -612,7 +612,9 @@ class VehicleScenes(unittest.TestCase):
         gone = n["at_ms"] - 2 * 3_600_000
         for k in ("battery_c", "cabin_c", "outside_c"):
             self.assertEqual(n[k]["at_ms"], gone, k)
-        self.assertTrue(all(w["at_ms"] == gone for w in n["tyres_kpa"] + n["tyres_c"]))
+        self.assertTrue(all(w["at_ms"] == gone for w in n["tyres_kpa"]))
+        # the tyres' temperatures are CAN only too (0x219): two hours behind the newest CAN data, none, as the server has them
+        self.assertEqual(n["tyres_c"], [None] * 4)
         # the CAN-only readings were last sent two hours before the newest CAN data: null, as on the server
         for k in ("rear_motor_c", "rear_magnet_c", "front_inverter_c", "setpoint_left_c"):
             self.assertIsNone(n[k], k)

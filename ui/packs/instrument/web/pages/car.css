@@ -263,7 +263,7 @@
 .veh-pin-main { font-family: var(--font-display); font-size: 1.1875rem; font-weight: 600; --LH: round(calc(1.2 * 1em), 2px); color: var(--text); }
 .veh-pin-main .aged-note { font-size: max(0.75rem, var(--fs-floor)); }
 .veh-pin-detail { overflow-wrap: anywhere; }
-.veh-pin.is-high .veh-pin-main, .veh-pin.is-low .veh-pin-main, .veh-under { color: var(--warm-ink); }
+.veh-pin.is-high .veh-pin-main, .veh-pin.is-low .veh-pin-main, .veh-row.is-low dd, .veh-under { color: var(--warm-ink); }
 .veh-sw { display: inline-block; flex: none; width: round(0.5625rem, var(--e)); height: round(0.5625rem, var(--e)); border-radius: round(0.125rem, var(--e)); background: var(--bc, var(--line-3)); }
 .veh-pin.is-old .veh-sw { opacity: 0.55; filter: saturate(0.35); }
 .veh-car { display: block; width: min(round(18.75rem, var(--e)), 100%); height: auto; justify-self: center; overflow: visible; }

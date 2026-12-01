@@ -3354,6 +3354,17 @@ fn overlay(
         to.tpms_bar = s.tpms_bar;
         to.extra.tires_mapped = s.extra.tires_mapped;
         note("tpms_bar", at, from);
+        // the temperatures are the pressures' own, in their order and from their input: they are replaced with them,
+        // so an all-SNA frame, a frame without them (0x31F's pressures, in wheel order) or an API's pressures leave
+        // none of the earlier ones (in the slots' order, maybe) beside them
+        let field = "extra.tire_temp_c";
+        to.extra.tire_temp_c = if input == Input::Smo { s.extra.tire_temp_c } else { [None; 4] };
+        if to.extra.tire_temp_c.iter().any(Option::is_some) {
+            note(field, at, from);
+        } else {
+            at.remove(field);
+            from.remove(field);
+        }
     }
     // the less frequent values, kept as `extra.<name>`
     macro_rules! take_extra {
@@ -3417,16 +3428,12 @@ fn overlay(
         set_speed_kph,
         speed_limit_kph
     );
-    // the four tyre temperatures are one value like the pressures, in their order (the slots' or the wheels'): all
-    // four from one sample, SMO's alone (0x219 is the only message with them), and cleared like a CAN-only reading
-    // when the car's newer CAN data leaves them more than [`model::CAN_READING_STALE_MS`] behind. The Now shows them
-    // only beside SMO's own pressures, whose order they follow
+    // the four tyre temperatures were taken with the pressures above (SMO's alone: 0x219 is the only message with
+    // them, in the pressures' order) and are cleared like a CAN-only reading when the car's newer CAN data leaves
+    // them more than [`model::CAN_READING_STALE_MS`] behind. The Now shows them only beside SMO's own pressures
     {
         let field = "extra.tire_temp_c";
-        if s.extra.tire_temp_c.iter().any(Option::is_some) && newer(field, s.t_ms, input, at, from, order) {
-            to.extra.tire_temp_c = s.extra.tire_temp_c;
-            note(field, at, from);
-        } else if input == Input::Smo
+        if input == Input::Smo
             && to.extra.tire_temp_c.iter().any(Option::is_some)
             && at.get(field).copied().unwrap_or(to.t_ms).saturating_add(model::CAN_READING_STALE_MS) < s.t_ms
         {

@@ -17,7 +17,7 @@ export const OLD_MS = 10 * 60000;
  */
 export const EDGES = Object.freeze({
   drive: [20, 90, 130],   // the stator, the magnet and the inverter of a drive unit
-  coolant: [10, 45, 60],  // the coolant at the battery's and the powertrain's inlet
+  coolant: [10, 45, 60],  // the coolant at the powertrain's inlet
   cabin: [16, 26, 32],
   tyre: [10, 40, 60],
   port: [0, 60, 80],      // the hottest pin of the charge port
@@ -90,6 +90,12 @@ const hottest = (pairs) => pairs.filter(([v]) => v != null).reduce((m, p) => (m 
 const WHEELS = [['fl', 'Front left'], ['fr', 'Front right'], ['rl', 'Rear left'], ['rr', 'Rear right']];
 const T = (label, v, digits) => (v == null ? null : { label, values: [v], kind: 'temperature', digits });
 
+/** Whether tyre `i` (pressure `kpa`) is low as `shared/tyres.js` judges it, and by how many kPa under the pressure it is judged against. */
+const tyreLow = (tyre, i, kpa) => {
+  const low = tyre?.low?.[i] === true;
+  return { low, under: low && kpa != null && typeof tyre?.against?.[i] === 'number' ? tyre.against[i] - kpa : null };
+};
+
 /**
  * The parts the Vehicle view puts beside the drawing, each left out when the car never sent its main reading:
  * `{ left, right, all }`, each part `{ key, label, side, main, kind, digits, pair, at, old, band, detail, ... }`:
@@ -114,8 +120,7 @@ export function pins(n, { br = null, live = () => null, newest = null, tyre = nu
   WHEELS.forEach(([key, word], i) => {
     if (!mapped) return;
     const c = num(now.tyres_c?.[i]), kpa = num(now.tyres_kpa?.[i]);
-    const low = tyre?.low?.[i] === true;
-    const under = low && kpa != null && typeof tyre?.against?.[i] === 'number' ? tyre.against[i] - kpa : null;
+    const { low, under } = tyreLow(tyre, i, kpa);
     if (c != null) {
       put(key, i % 2 ? 'right' : 'left', { label: `${word} tyre`, main: c, kind: 'temperature', digits: 0, pair: now.tyres_c[i], band: bandIn(c, EDGES.tyre),
         detail: kpa == null ? [] : [{ values: [kpa], kind: 'pressure' }], low, under });
@@ -162,10 +167,10 @@ export function pins(n, { br = null, live = () => null, newest = null, tyre = nu
         T('outside', outside, 1)].filter(Boolean) });
   }
 
-  const bi = num(now.battery_inlet_c), pt = num(now.powertrain_inlet_c);
-  if (bi != null || pt != null) {
-    put('cool', 'right', { label: 'Coolant', main: bi ?? pt, kind: 'temperature', digits: 1, pair: bi != null ? now.battery_inlet_c : now.powertrain_inlet_c, band: bandIn(bi ?? pt, EDGES.coolant),
-      detail: [T('battery inlet', bi, 1), T('drive inlet', pt, 1)].filter(Boolean) });
+  // (the coolant at the battery's inlet is not on the Overview: the Stream Deck and MQTT have it)
+  const pt = num(now.powertrain_inlet_c);
+  if (pt != null) {
+    put('cool', 'right', { label: 'Coolant', main: pt, kind: 'temperature', digits: 1, pair: now.powertrain_inlet_c, band: bandIn(pt, EDGES.coolant), detail: [] });
   }
 
   const order = (keys) => keys.map((k) => parts[k]).filter(Boolean);
@@ -182,11 +187,12 @@ const row = (key, label, items, pair, extra = {}) => {
 /**
  * The list under the drawing: `[{ title, rows }]` in three groups, a row (and a group) left out where the car sent
  * nothing. Drive units: each unit's stator, magnet and inverter. Battery: the average brick, the spread, the lowest and
- * highest brick, the coolest and warmest sensor, the coolant at the battery's and the powertrain's inlet. Tyres and
- * cabin: each tyre's temperature and pressure (by wheel once the sensors are mapped, else "Sensor 1" to "Sensor 4" in
- * the car's own order), the cabin with its set point, the outside temperature.
+ * highest brick, the coolest and warmest sensor, the coolant at the powertrain's inlet (the battery's is not on the
+ * Overview). Tyres and cabin: each tyre's temperature and pressure (by wheel once the sensors are mapped, else "Sensor 1" to "Sensor 4" in
+ * the car's own order; a low one says how far under, mapped or not), the cabin with its set point, the outside temperature.
+ * `opts.tyre`: the tyres as `shared/tyres.js` judges them (`low`, `against`).
  */
-export function listGroups(n) {
+export function listGroups(n, { tyre = null } = {}) {
   const now = n || {};
   const mapped = now.tyres_slots_mapped === true;
   const rows = (...r) => r.filter(Boolean);
@@ -207,12 +213,12 @@ export function listGroups(n) {
     stats && stats.readings > 1 && stats.hi.v > stats.lo.v ? row('extremes', 'Lowest · highest', [{ text: `brick ${stats.lo.n} · brick ${stats.hi.n}` }], bp) : null,
     cool || warm ? row('sensors', cool && warm ? 'Coolest · warmest' : cool ? 'Coolest' : 'Warmest',
       [cool && typeof cool.value === 'number' ? T(null, cool.value, 1) : null, warm && typeof warm.value === 'number' ? T(null, warm.value, 1) : null].filter(Boolean), { at_ms: Math.max(cool?.at_ms ?? 0, warm?.at_ms ?? 0) || null }, { title: sensors }) : null,
-    num(now.battery_inlet_c) == null ? null : row('battery-inlet', 'Battery inlet', [T(null, num(now.battery_inlet_c), 1)], now.battery_inlet_c),
     num(now.powertrain_inlet_c) == null ? null : row('drive-inlet', 'Drive inlet', [T(null, num(now.powertrain_inlet_c), 1)], now.powertrain_inlet_c));
 
   const tyres = WHEELS.map(([key, word], i) => {
     const c = num(now.tyres_c?.[i]), kpa = num(now.tyres_kpa?.[i]);
-    return row(`tyre-${key}`, mapped ? word : `Sensor ${i + 1}`, [T(null, c, 0), kpa == null ? null : { values: [kpa], kind: 'pressure' }].filter(Boolean), c != null ? now.tyres_c[i] : now.tyres_kpa?.[i]);
+    const { low, under } = tyreLow(tyre, i, kpa);
+    return row(`tyre-${key}`, mapped ? word : `Sensor ${i + 1}`, [T(null, c, 0), kpa == null ? null : { values: [kpa], kind: 'pressure' }].filter(Boolean), c != null ? now.tyres_c[i] : now.tyres_kpa?.[i], { low, under });
   });
   const set = [setpointOf(now.setpoint_left_c), setpointOf(now.setpoint_right_c)].filter(Boolean).map((s) => s.text ?? s.value);
   const setWords = set.length === 2 && set[0] === set[1] ? [set[0]] : set;

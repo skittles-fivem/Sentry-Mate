@@ -122,8 +122,9 @@ test('awake: the Vehicle view draws the parts, the pack and the list; a Model Y 
     assert.ok(y.drawing.floor && !y.drawing.packStale);
     assert.equal(y.drawing.brake, BRAKE);
     // the list: three groups, every row with a reading
-    for (const k of ['Front stator', 'Front magnet', 'Front inverter', 'Rear stator', 'Rear magnet', 'Rear inverter', 'Average brick', 'Spread', 'Lowest · highest', 'Coolest · warmest', 'Battery inlet', 'Drive inlet', 'Front left', 'Rear right', 'Outside']) assert.ok(k in y.rows, `${k}: ${JSON.stringify(Object.keys(y.rows))}`);
+    for (const k of ['Front stator', 'Front magnet', 'Front inverter', 'Rear stator', 'Rear magnet', 'Rear inverter', 'Average brick', 'Spread', 'Lowest · highest', 'Coolest · warmest', 'Drive inlet', 'Front left', 'Rear right', 'Outside']) assert.ok(k in y.rows, `${k}: ${JSON.stringify(Object.keys(y.rows))}`);
     assert.ok(Object.keys(y.rows).some((k) => /^Cabin/.test(k)), JSON.stringify(Object.keys(y.rows)));
+    assert.ok(!('Battery inlet' in y.rows), "the battery's coolant inlet is not on the Overview");
     assert.match(y.rows.Spread, /^\d+ mV$/);
     assert.match(y.rows['Average brick'], /^[\d.]+ V$/);
     assert.match(y.rows['Lowest · highest'], /^brick \d+ · brick \d+$/);
@@ -195,10 +196,10 @@ test('parked with Sentry on, only the vehicle bus awake: the vehicle-bus values 
     assert.equal(r.pins['Rear motor'].detail, 'stator 22 · magnet 21 · inverter 20 °C');
     assert.equal(r.pins['Rear motor'].band, 'normal');
     assert.ok(!r.pins['Rear motor'].old);
-    // the tyres' temperatures, the coolant at the battery's inlet and the set points
+    // the tyres' temperatures and the set points (the coolant at the battery's inlet is not on the Overview: the Stream Deck and MQTT have it)
     assert.match(r.rows['Front left'], /^12 °C · /);
     assert.match(r.rows['Rear right'], /^13 °C · /);
-    assert.equal(r.rows['Battery inlet'], '18.5 °C');
+    assert.ok(!('Battery inlet' in r.rows), JSON.stringify(Object.keys(r.rows)));
     assert.match(r.rows['Cabin · set'] || '', / · 21 °C$/);
     assert.ok(!('Charge port' in r.pins), 'the port is closed: no pin temperatures');
     assert.equal(r.drawing.strips, 96);
@@ -218,9 +219,17 @@ test('asleep: the flags and the parts are the last ones sent, each with its age,
     assert.match(r.flags.Sentry, /^Off ·/);
     // what the car's other inputs read stays as it was when it fell asleep: two hours old, and its part is dimmed
     const old = /^[\d.]+ °C · 2 h( \d+ min)? ago$/;
-    for (const k of ['Battery', 'Cabin', 'Front left tyre', 'Rear right tyre']) {
+    for (const k of ['Battery', 'Cabin']) {
       assert.match(r.pins[k]?.main || '', old, `${k}: ${JSON.stringify(r.pins)}`);
       assert.equal(r.pins[k].old, true, k);
+    }
+    // the tyres' pressures are as old; their temperatures are CAN only (0x219), two hours behind the car's newest CAN
+    // data, so none (as on the server): the pressure is the main value, with no band
+    const oldKpa = /^[\d.]+ (bar|psi|kPa) · 2 h( \d+ min)? ago$/;
+    for (const k of ['Front left tyre', 'Rear right tyre']) {
+      assert.match(r.pins[k]?.main || '', oldKpa, `${k}: ${JSON.stringify(r.pins)}`);
+      assert.equal(r.pins[k].old, true, k);
+      assert.equal(r.pins[k].band, 'none', k);
     }
     assert.ok(r.drawing.oldParts > 0, 'the wheels are dimmed');
     // the pack is dimmed as last known (the car is asleep)

@@ -551,13 +551,16 @@ def now_scene(obj, scene):
                   "setpoint_left_c", "setpoint_right_c"):
             obj[k]["at_ms"] = gone
         drop_stale_can(obj, ts)
-        # what the car's other inputs read stays as it was when it fell asleep: the battery's and the cabin's
-        # temperatures and the tyres' (the Vehicle view says each one's age and dims its part)
+        # what the car's other inputs read stays as it was when it fell asleep: the battery's, the cabin's and the
+        # outside temperature and the tyres' pressures (the Vehicle view says each one's age and dims its part). The
+        # tyres' temperatures are CAN only (0x219) like the readings above, two hours behind the newest CAN data: none,
+        # as the server has them (the pressures stay)
         for k in ("battery_c", "cabin_c", "outside_c"):
             obj[k] = W(obj[k]["value"] if obj.get(k) else {"battery_c": 31.0, "cabin_c": 22.0, "outside_c": 18.0}[k], gone)
-        for k in ("tyres_kpa", "tyres_c"):
-            if obj.get(k):
-                obj[k] = [W(w["value"], gone) if w else None for w in obj[k]]
+        if obj.get("tyres_kpa"):
+            obj["tyres_kpa"] = [W(w["value"], gone) if w else None for w in obj["tyres_kpa"]]
+        if obj.get("tyres_c"):
+            obj["tyres_c"] = [None] * 4
     if scene == "never-seen":
         f.update(display_on=None, accessory_power=None, parking_brake=None)
         obj["battery_inlet_c"] = None

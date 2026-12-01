@@ -443,6 +443,37 @@ fn tyre_temps_drop_five_minutes_behind_newer_can() {
 }
 
 #[test]
+fn tyre_temps_leave_with_the_pressures_they_came_with() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 60_000;
+    let temps = [Some(38.0), Some(41.0), Some(44.0), Some(46.0)];
+    let shown = |k: &Kit| now_view(&k.e, k.car).unwrap().tyres_c.map(|x| x.map(|x| x.value));
+    // all four with no reading (SNA) while the pressures go on: none is kept as current
+    k.e.note_now_live(k.car, &[tyre_frame(t, temps)], Input::Smo).unwrap();
+    assert_eq!(shown(&k), temps);
+    k.e.note_now_live(k.car, &[tyre_frame(t + 2_000, [None; 4])], Input::Smo).unwrap();
+    assert_eq!(shown(&k), [None; 4], "all four SNA");
+    let n = k.e.db().entry(k.car).unwrap().and_then(|x| x.summary.now).unwrap();
+    assert_eq!(n.sample.extra.tire_temp_c, [None; 4], "the stored Now has none either");
+    // temperatures in the car's slot order (sensors not mapped), then 0x31F's pressures in wheel order with none of
+    // their own: the slots' temperatures are not put on the wheels
+    let mut slots = tyre_frame(t + 4_000, temps);
+    slots.extra.tires_mapped = Some(false);
+    k.e.note_now_live(k.car, &[slots], Input::Smo).unwrap();
+    let v = now_view(&k.e, k.car).unwrap();
+    assert!(!v.tyres_slots_mapped);
+    assert_eq!(shown(&k), temps, "in the slots' order");
+    k.e.note_now_live(k.car, &[tyre_frame(t + 6_000, [None; 4])], Input::Smo).unwrap();
+    let v = now_view(&k.e, k.car).unwrap();
+    assert!(v.tyres_slots_mapped, "wheel order");
+    assert_eq!(shown(&k), [None; 4], "none in the wrong order");
+    // a frame without pressures (only CAN data of another message) leaves the temperatures of the last ones alone
+    k.e.note_now_live(k.car, &[tyre_frame(t + 8_000, temps)], Input::Smo).unwrap();
+    k.e.note_now_live(k.car, &[pack_frame(t + 10_000)], Input::Smo).unwrap();
+    assert_eq!(shown(&k), temps, "a frame with no pressures changes nothing");
+}
+
+#[test]
 fn setpoints_are_no_longer_hard_coded_none() {
     let k = kit();
     let t = crate::now_ms() / 1_000 * 1_000 - 10_000;
