@@ -9,7 +9,9 @@
 //! **Only the owner's network.** The name is looked up, and every address it gives must be private, link-local,
 //! loopback or unique-local ([`local`]); a name that leads anywhere on the internet is refused
 //! ([`HttpError::NotLocal`]), so the setting cannot be used to make this server fetch from the internet. The
-//! connection goes to the address checked, not a second look-up.
+//! connection goes to the addresses checked, not a second look-up: each in turn until one takes it (a name may give
+//! an IPv6 address the device does not listen on before its IPv4 one, as `localhost` gives `::1` first on many
+//! machines).
 //!
 //! **Caps.** A timeout to connect and one for the whole request, at most [`CAP`] bytes read, and no redirect followed
 //! (hyper never follows one: a 3xx is [`HttpError::Redirect`]). No cookies, no keep-alive: a connection per read.
@@ -154,11 +156,12 @@ impl Http {
         Http { port, timeouts }
     }
 
-    /// The address to connect to: `host` looked up, every address checked to be [`local`].
-    async fn address(&self, host: &str) -> Result<SocketAddr, HttpError> {
+    /// The addresses to connect to, in the order the look-up gave them: `host` looked up, every address checked to be
+    /// [`local`].
+    async fn addresses(&self, host: &str) -> Result<Vec<SocketAddr>, HttpError> {
         let host = host_ok(host).ok_or(HttpError::BadHost)?;
         if let Ok(ip) = host.parse::<IpAddr>() {
-            return if local(ip) { Ok(SocketAddr::new(ip, self.port)) } else { Err(HttpError::NotLocal) };
+            return if local(ip) { Ok(vec![SocketAddr::new(ip, self.port)]) } else { Err(HttpError::NotLocal) };
         }
         let addrs: Vec<SocketAddr> =
             timeout(self.timeouts.connect, tokio::net::lookup_host((host.as_str(), self.port)))
@@ -172,7 +175,20 @@ impl Http {
         if !addrs.iter().all(|a| local(a.ip())) {
             return Err(HttpError::NotLocal);
         }
-        addrs.into_iter().next().ok_or(HttpError::NoHost)
+        Ok(addrs)
+    }
+
+    /// A connection to the first of `addrs` that takes one (each within the connect timeout), and its address.
+    async fn connect(&self, addrs: Vec<SocketAddr>) -> Result<(TcpStream, SocketAddr), HttpError> {
+        let mut failed = HttpError::NoHost;
+        for addr in addrs {
+            match timeout(self.timeouts.connect, TcpStream::connect(addr)).await {
+                Ok(Ok(tcp)) => return Ok((tcp, addr)),
+                Ok(Err(_)) => failed = HttpError::Connect,
+                Err(_) => failed = HttpError::Timeout,
+            }
+        }
+        Err(failed)
     }
 
     /// `GET` of `read` from `host`, read up to [`CAP`] bytes, within the request timeout.
@@ -181,11 +197,7 @@ impl Http {
     }
 
     async fn send(&self, host: &str, read: Read) -> Result<Answer, HttpError> {
-        let addr = self.address(host).await?;
-        let tcp = timeout(self.timeouts.connect, TcpStream::connect(addr))
-            .await
-            .map_err(|_| HttpError::Timeout)?
-            .map_err(|_| HttpError::Connect)?;
+        let (tcp, addr) = self.connect(self.addresses(host).await?).await?;
         let _ = tcp.set_nodelay(true);
         let (mut send, conn) =
             hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await.map_err(|_| HttpError::Protocol)?;
