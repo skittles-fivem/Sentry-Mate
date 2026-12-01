@@ -1052,6 +1052,50 @@ fn api_data_stored_again_after_the_seed_is_built_in_by_a_switch_tried_again_afte
     });
 }
 
+/// A run that failed and whose end could not be written goes on (its record still says it runs): the cars' notes of
+/// the API data stored since their seed stay for its switch, and go once the run's end is written.
+#[test]
+fn a_failed_run_whose_end_was_not_written_keeps_its_note_of_the_api_data_stored() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let since = format!("car/{car}/api_since_seed");
+        e.full_rebuild_switch_test(Some((SwitchStep::CarryingImports, SwitchTest::Fail)));
+        e.full_rebuild_fail_end_put();
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        for _ in 0..60_000 {
+            if !e.full_rebuild_end_put_fail_pending() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!e.full_rebuild_end_put_fail_pending(), "the run's end was never written");
+        let r = e.full_rebuild_status().unwrap().unwrap();
+        assert!(r.running(), "{r:#?}");
+        assert!(
+            k.db.kv().get("engine", &since).unwrap().is_some(),
+            "the note of the API data stored since the seed went with an end that was not written"
+        );
+        // it goes on (as the next look after a while does) once its worker is gone, and ends: the note goes then
+        for _ in 0..60_000 {
+            if e.full_worker_alive().unwrap() == Some(false) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(e.full_worker_alive().unwrap(), Some(false));
+        e.full_rebuild_when(When::Now).unwrap();
+        let r = full_done(&e).await;
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+        assert!(switched(&k, &e, car));
+        assert!(k.db.kv().get("engine", &since).unwrap().is_none(), "the run's note was left behind");
+    });
+}
+
 /// A run that failed half way through a car's records (its worker panicking there every time) leaves the car to the
 /// next run, never redone in place; and the next run carries the history in use's part of the records (its inputs'
 /// days and times), kept by the failed one, with what came since.

@@ -422,6 +422,8 @@ pub(crate) struct Inner {
     pub(crate) full_switch_test: Mutex<Option<(full::SwitchStep, full::SwitchTest)>>,
     /// The wait before a stopped switch is tried again the first time ([`full::RETRY_BASE_MS`] unless a test sets it).
     pub(crate) full_retry_base_ms: AtomicU64,
+    /// A test's failure of the next write of a full rebuild's record that says it ended (once).
+    pub(crate) full_end_put_fail: std::sync::atomic::AtomicBool,
     /// The work items running now ([`Engine::run`]): what each is, its car when it has one, and since when (a full
     /// rebuild waiting for a car names them; one running long is logged).
     pub(crate) working: Mutex<HashMap<u64, Working>>,
@@ -709,6 +711,7 @@ impl Engine {
                 full_hold_at: Mutex::new(None),
                 full_switch_test: Mutex::new(None),
                 full_retry_base_ms: AtomicU64::new(full::RETRY_BASE_MS),
+                full_end_put_fail: std::sync::atomic::AtomicBool::new(false),
                 working: Mutex::new(HashMap::new()),
                 car_holder: Mutex::new(HashMap::new()),
                 noted_spans: AtomicU64::new(0),

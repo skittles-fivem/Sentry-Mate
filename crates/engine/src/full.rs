@@ -703,6 +703,9 @@ impl Engine {
     }
 
     fn full_put(&self, r: &FullRecord) -> Result<()> {
+        if !r.running() && self.inner.full_end_put_fail.swap(false, Ordering::SeqCst) {
+            return Err(crate::Error::Other("the full rebuild's end not written, for a test".into()));
+        }
         records::put(&self.inner.db, NS, KEY, r)
     }
 
@@ -1025,6 +1028,7 @@ impl Engine {
         }
         self.full_put(&r)?;
         if !r.running() {
+            self.full_notes_go(&r);
             self.full_left_to_look_at(&r);
         }
         if let Some(j) = job {
@@ -1162,6 +1166,18 @@ impl Engine {
         self.inner.full_retry_base_ms.store(ms, Ordering::SeqCst);
     }
 
+    /// The next write of the full rebuild's record that says it ended fails, once (tests: an end not written).
+    #[doc(hidden)]
+    pub fn full_rebuild_fail_end_put(&self) {
+        self.inner.full_end_put_fail.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the failure [`Engine::full_rebuild_fail_end_put`] asked for is still to come.
+    #[doc(hidden)]
+    pub fn full_rebuild_end_put_fail_pending(&self) -> bool {
+        self.inner.full_end_put_fail.load(Ordering::SeqCst)
+    }
+
     /// Holds the full rebuild's worker at the start of `phase` until this is called again with another phase or
     /// `None` (tests: a rebuild that runs for as long as a test needs).
     #[doc(hidden)]
@@ -1252,12 +1268,6 @@ impl Engine {
     fn full_ended(&self, r: &FullRecord) {
         // a re-dating refused while it ran carries on now
         self.rezone_resume();
-        // (the API data stored is noted for no run any more: a car's next run notes it again from its own copy)
-        for car in &r.cars {
-            if let Err(err) = records::end_api_since_seed(&self.inner.db, *car) {
-                tracing::warn!("full rebuild: car {car}'s note of the API data stored during the run stays: {err}");
-            }
-        }
         self.note_rebuild(crate::history::Run {
             kind: "full".into(),
             cars: r.cars.clone(),
@@ -1273,6 +1283,18 @@ impl Engine {
             finished_ms: r.finished_ms.unwrap_or_else(now_ms),
             logs: r.logs_done,
         });
+    }
+
+    /// A full rebuild's ended record is written: the API data stored is noted for no run any more (a car's next run
+    /// notes it again from its own copy). Never before that record is written: a run whose end could not be written
+    /// goes on, and its switch needs the note. (Not under the car's lock: a note an input writes back at once stays
+    /// until the car's next run starts its own.)
+    fn full_notes_go(&self, r: &FullRecord) {
+        for car in &r.cars {
+            if let Err(err) = records::end_api_since_seed(&self.inner.db, *car) {
+                tracing::warn!("full rebuild: car {car}'s note of the API data stored during the run stays: {err}");
+            }
+        }
     }
 
     fn full_spawn(&self) {
@@ -1466,6 +1488,7 @@ impl Engine {
                     lock(&self.inner.full).put_failed_until = now_ms().saturating_add(60_000);
                     return;
                 }
+                self.full_notes_go(&r);
                 self.full_left_to_look_at(&r);
             }
             Ok(_) => {}
@@ -1538,6 +1561,7 @@ impl Engine {
         r.finished_ms = Some(now_ms());
         self.full_ended(&r);
         self.full_put(&r)?;
+        self.full_notes_go(&r);
         if status != FullStatus::Done {
             self.full_left_to_look_at(&r);
         }
