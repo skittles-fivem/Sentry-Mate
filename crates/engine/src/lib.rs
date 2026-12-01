@@ -399,6 +399,9 @@ pub(crate) struct Inner {
     pub(crate) hot: Mutex<hot::Hot>,
     /// The pieces of work under way that keep the hot days ([`hot::Keep`]).
     pub(crate) hot_keeping: std::sync::atomic::AtomicUsize,
+    /// The last [`hot::Keep`] let go while the kept days were in use: whoever holds them lets them go
+    /// ([`hot::HotLock`]).
+    pub(crate) hot_let_go: std::sync::atomic::AtomicBool,
     /// The compaction pass under way ([`compact`]), whether it was asked to stop, and whether passes start by
     /// themselves.
     pub(crate) compaction: Mutex<compact::Running>,
@@ -692,6 +695,7 @@ impl Engine {
                 packs: Default::default(),
                 hot: Mutex::new(hot::Hot::default()),
                 hot_keeping: std::sync::atomic::AtomicUsize::new(0),
+                hot_let_go: std::sync::atomic::AtomicBool::new(false),
                 compaction: Mutex::default(),
                 compact_stop: std::sync::atomic::AtomicBool::new(false),
                 compact_steps: Mutex::default(),

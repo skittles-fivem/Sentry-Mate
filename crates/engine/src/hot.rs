@@ -13,6 +13,7 @@
 use crate::{Engine, Result, lock};
 use db::DAY_MS;
 use model::{CarId, Sample, Stream};
+use std::sync::atomic::Ordering::SeqCst;
 
 /// Whole days kept at most: a window's first ones.
 const MAX_DAYS: u64 = 3;
@@ -77,13 +78,58 @@ impl<'e> Keep<'e> {
 
 impl Drop for Keep<'_> {
     fn drop(&mut self) {
-        if self.0.inner.hot_keeping.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1
-            // (the last one lets the days go, unless they are in use now: then they go with the next last one, and
-            // are never answered from meanwhile, no one keeping them)
-            && let Ok(mut hot) = self.0.inner.hot.try_lock()
-            && self.0.inner.hot_keeping.load(std::sync::atomic::Ordering::SeqCst) == 0
-        {
+        let e = self.0;
+        if e.inner.hot_keeping.fetch_sub(1, SeqCst) == 1 {
+            // The last one lets the days go. Never waiting for them: a read holds them across reads of the db, which
+            // can wait for a car's data a while (its copy beside its history), and this one's work is done. When they
+            // are in use, whoever holds them lets them go as it lets them be ([`HotLock`]): the note is made before
+            // the look, so a holder that lets them be after the look finds it.
+            e.inner.hot_let_go.store(true, SeqCst);
+            if let Ok(hot) = e.inner.hot.try_lock() {
+                HotLock::let_go(e, hot);
+            }
+        }
+    }
+}
+
+/// The kept days' lock ([`Engine::hot`]): as it is let be, the days are let go if the last [`Keep`] asked for that
+/// while they were in use (and still no one keeps them).
+pub(crate) struct HotLock<'e> {
+    e: &'e Engine,
+    hot: Option<std::sync::MutexGuard<'e, Hot>>,
+}
+
+impl HotLock<'_> {
+    /// The days let go, if asked for and no one keeps them, with the lock held (`hot`): the ask taken off.
+    fn let_go(e: &Engine, mut hot: std::sync::MutexGuard<'_, Hot>) {
+        if e.inner.hot_keeping.load(SeqCst) == 0 && e.inner.hot_let_go.swap(false, SeqCst) {
             hot.days = None;
+        }
+    }
+}
+
+impl std::ops::Deref for HotLock<'_> {
+    type Target = Hot;
+    fn deref(&self) -> &Hot {
+        self.hot.as_deref().unwrap_or_else(|| unreachable!("the kept days' lock is held until it is let be"))
+    }
+}
+
+impl std::ops::DerefMut for HotLock<'_> {
+    fn deref_mut(&mut self) -> &mut Hot {
+        self.hot.as_deref_mut().unwrap_or_else(|| unreachable!("the kept days' lock is held until it is let be"))
+    }
+}
+
+impl Drop for HotLock<'_> {
+    fn drop(&mut self) {
+        // (let be first, then a look at the ask: one made while this held the lock is seen here; if another has the
+        // lock by then, it looks as it lets it be)
+        drop(self.hot.take());
+        if self.e.inner.hot_let_go.load(SeqCst)
+            && let Ok(hot) = self.e.inner.hot.try_lock()
+        {
+            HotLock::let_go(self.e, hot);
         }
     }
 }
@@ -99,6 +145,11 @@ fn slice(samples: &[Sample], from_ms: u64, to_ms: u64) -> &[Sample] {
 }
 
 impl Engine {
+    /// The kept days, their lock held ([`HotLock`]).
+    pub(crate) fn hot(&self) -> HotLock<'_> {
+        HotLock { e: self, hot: Some(lock(&self.inner.hot)) }
+    }
+
     /// The car's SMO samples in `[from_ms, to_ms)`: [`db::Db::read_points`], through the kept days. A window that
     /// starts in them and ends after them (a rebuild's, which reaches to the car's newest data) is answered from
     /// them up to their end, and from the db after it.
@@ -107,7 +158,7 @@ impl Engine {
         if from_ms >= to_ms {
             return Ok(db.read_points::<Sample>(car, Stream::Smo, from_ms, to_ms)?);
         }
-        let mut hot = lock(&self.inner.hot);
+        let mut hot = self.hot();
         // writes held ([`Engine::smo_hold`]): what is stored, with them laid over it
         if let Some(held) = hot.held.as_ref().and_then(|h| h.get(&car)).filter(|h| !h.is_empty()) {
             let stored = db.read_points::<Sample>(car, Stream::Smo, from_ms, to_ms)?;
@@ -155,7 +206,7 @@ impl Engine {
     /// Replaces the car's SMO samples in `[from_ms, to_ms)`: [`db::Db::write_points`], and the kept days with it.
     pub(crate) fn write_smo_points(&self, car: CarId, from_ms: u64, to_ms: u64, points: &[Sample]) -> Result<()> {
         let mine = self.holds_for(car);
-        let mut hot = lock(&self.inner.hot);
+        let mut hot = self.hot();
         if let Some(held) = hot.held.as_mut().filter(|_| mine) {
             if from_ms < to_ms {
                 // (as a read gives them back: what is not kept of a sample is not kept here either)
@@ -170,14 +221,14 @@ impl Engine {
     /// Holds the cars' SMO writes in memory (`on`) until [`Engine::smo_write_held`] writes them, reads seeing them
     /// laid over what is stored; `false`: no longer, and what was not written is not (as a kill would leave it).
     pub(crate) fn smo_hold(&self, on: bool) {
-        lock(&self.inner.hot).held = on.then(std::collections::BTreeMap::new);
+        self.hot().held = on.then(std::collections::BTreeMap::new);
     }
 
     /// Writes the SMO writes held ([`Engine::smo_hold`]): per car one write over the span they cover, of what they
     /// leave there laid over what is stored (the points the writes one after the other leave), and holds on.
     pub(crate) fn smo_write_held(&self) -> Result<()> {
         let db = &self.inner.db;
-        let mut hot = lock(&self.inner.hot);
+        let mut hot = self.hot();
         let Some(held) = hot.held.as_mut().map(std::mem::take) else { return Ok(()) };
         for (car, writes) in held {
             let (Some(from_ms), Some(to_ms)) =
@@ -235,5 +286,62 @@ impl Engine {
             _ => hot.days = None,
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+
+    /// The last keeper lets the kept days go though a read holds them as it goes (it never waits for them): the read
+    /// lets them go as it ends, and no one keeping them, they cost no memory from then on.
+    #[test]
+    fn the_days_go_with_the_last_keeper_though_a_read_holds_them_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = std::sync::Arc::new(v);
+        let store = ingest::Store::new(data.join("can"), v.clone());
+        let db = db::Db::open(&data, v, db::Options::default()).unwrap();
+        let e = Engine::new(db, store, crate::Options::default());
+        let car = e
+            .db()
+            .create_car(model::Car {
+                id: 0,
+                name: "Made-up Car".into(),
+                vehicle_keys: Vec::new(),
+                preferred_key: None,
+                vin: None,
+                profile_setting: None,
+                time_zone: "UTC".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: 0,
+                inputs: Default::default(),
+            })
+            .unwrap()
+            .id;
+        // an hour of made-up samples, a point a minute
+        let day0 = 20_000 * DAY_MS;
+        let pts: Vec<Sample> =
+            (0..60u64).map(|i| Sample { t_ms: day0 + i * 60_000, soc: Some(50.0), ..Sample::default() }).collect();
+        e.db().write_points(car, Stream::Smo, day0, day0 + DAY_MS, &pts).unwrap();
+        let keep = Keep::new(&e);
+        assert_eq!(e.smo_points(car, day0, day0 + DAY_MS).unwrap().len(), pts.len());
+        assert!(e.hot().days.is_some(), "the day read was not kept");
+        // a read holds the days as the last keeper goes
+        let read = e.hot();
+        drop(keep);
+        assert!(read.days.is_some(), "let go under a read");
+        drop(read);
+        assert!(lock(&e.inner.hot).days.is_none(), "the days stayed, no one keeping them");
+        // the next keeper's days go with it as before
+        let keep = Keep::new(&e);
+        e.smo_points(car, day0, day0 + DAY_MS).unwrap();
+        assert!(e.hot().days.is_some());
+        drop(keep);
+        assert!(lock(&e.inner.hot).days.is_none());
     }
 }
