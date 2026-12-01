@@ -78,7 +78,11 @@ enum Minute {
 }
 
 fn minute(i: u64, what: Minute) -> (String, Vec<u8>, Vec<u8>) {
-    let start = T0_MS + i * 60_000;
+    minute_at(T0_MS + i * 60_000, i, what)
+}
+
+/// A minute's log that starts at `start` (`i`: its number in the key's logs, the first carrying the VIN).
+fn minute_at(start: u64, i: u64, what: Minute) -> (String, Vec<u8>, Vec<u8>) {
     let mut log = String::from("# canbridge v1 app=test\n");
     if i == 0 {
         let mut pages = [[0u8; 8]; 3];
@@ -119,7 +123,8 @@ fn minute(i: u64, what: Minute) -> (String, Vec<u8>, Vec<u8>) {
             log += &frame(t + 6, &[("GPSLatitude04F", LAT), ("GPSLongitude04F", LON), ("GPSAccuracy04F", 5.0)]);
         }
     }
-    let name = format!("{KEY}_20260101T00{i:02}00Z_{}.log.xz", i + 1);
+    let stamp = chrono::DateTime::from_timestamp_millis(start as i64).unwrap().format("%Y%m%dT%H%M%SZ");
+    let name = format!("{KEY}_{stamp}_{}.log.xz", i + 1);
     let mut xz = Vec::new();
     lzma_rs::xz_compress(&mut log.as_bytes(), &mut xz).unwrap();
     let side = serde_json::json!({
@@ -1345,5 +1350,69 @@ fn a_log_that_arrives_while_the_car_is_copied_is_recorded_at_once() {
         eprintln!("live log recorded after {took:?}, the car still being copied: {copying}");
         assert!(took < std::time::Duration::from_secs(5), "the live log took {took:?}");
         assert!(switched(&k, &e, car) || tokio::task::block_in_place(|| decoded(&e, car)) == N as usize + 1);
+    });
+}
+
+/// A long window of noted data (four days of the car's history noted at once, as a rebuild of the car notes its API
+/// data) is built in slices of about a day, each ending at a settled point, the car let go between them: a log
+/// uploaded meanwhile is recorded between two slices, within seconds, not once the whole window is built.
+#[test]
+fn a_long_noted_window_is_built_in_slices_and_a_live_log_gets_in_between() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        // a parked minute every four hours for four days after the first 40 minutes (the hours between them unknown
+        // and long: settled points)
+        const EVERY: u64 = 4 * 3_600_000;
+        const MORE: u64 = 24;
+        for j in 1..=MORE {
+            let (name, log, side) = minute_at(T0_MS + j * EVERY, N - 1 + j, Minute::Parked);
+            upload(&k, &name, &log).await;
+            upload(&k, &format!("{name}.json"), &side).await;
+        }
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let total = (N + MORE) as usize;
+        assert_eq!(tokio::task::block_in_place(|| decoded(&e, car)), total);
+        let end = T0_MS + MORE * EVERY + 60_000;
+        let dirty = format!("car/{car}/api_dirty");
+        k.db.kv().put("engine", &dirty, &serde_json::to_vec(&[(T0_MS, end)]).unwrap()).unwrap();
+        // each slice taking 700 ms, the car held
+        e.noted_spans_pause_for_tests(700);
+        let before = e.noted_spans_for_tests();
+        e.api_build_for_tests(car);
+        for _ in 0..60_000 {
+            if e.noted_spans_for_tests() > before {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(e.noted_spans_for_tests() > before, "the build never began");
+        let (name, log, side) = minute_at(end + 3_600_000, N + MORE, Minute::Parked);
+        let t = std::time::Instant::now();
+        upload(&k, &name, &log).await;
+        upload(&k, &format!("{name}.json"), &side).await;
+        let mut seen = None;
+        for _ in 0..3_000 {
+            if tokio::task::block_in_place(|| decoded(&e, car)) == total + 1 {
+                seen = Some((t.elapsed(), e.noted_spans_for_tests() - before));
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        e.idle().await;
+        e.noted_spans_pause_for_tests(0);
+        let built = e.noted_spans_for_tests() - before;
+        let (took, at) = seen.unwrap_or_else(|| panic!("the live log was never recorded"));
+        eprintln!("live log recorded after {took:?}, {at} of {built} slices built");
+        assert!(built >= 3, "four days were built in {built} pieces, not in slices");
+        assert!(at < built, "the live log was recorded only once every slice was built ({at} of {built})");
+        assert!(took < std::time::Duration::from_secs(5), "the live log took {took:?}");
+        let left: Vec<(u64, u64)> =
+            k.db.kv().get("engine", &dirty).unwrap().map_or_else(Vec::new, |v| serde_json::from_slice(&v).unwrap());
+        assert!(left.is_empty(), "the note was left: {left:?}");
+        assert_eq!(e.stats().failures, 0);
     });
 }

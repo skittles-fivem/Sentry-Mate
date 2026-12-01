@@ -340,6 +340,69 @@ async fn windows_rebuilt_beside_api_inputs_give_the_same_timeline() {
     beside_apis(2, 64).await;
 }
 
+/// A long window of noted data built in slices ([`engine::Options::noted_slice_ms`]), each ending only at a settled
+/// point of what it built, gives the history the window built whole gives, ids included: the same logs and API
+/// inputs (as [`beside_apis`]) through an engine that builds whole and one that slices at `slice_ms`, compared once
+/// the history is in, after a period cutting a drive, and after the car is rebuilt whole (the whole history's API
+/// data noted as one span: the long window). The slicing side asserts it built more pieces, so slicing is known to
+/// have run.
+async fn sliced(days: u32, slice_ms: u64) {
+    let logs: Vec<synth::LogFile> =
+        synth::Scenario::new(7).days(days).rates(synth::Rates::Light).with_trouble(true).logs().collect();
+    let n = logs.len();
+    let whole = Side::with(engine::Options { noted_slice_ms: 0, ..engine::Options::default() }).await;
+    let cut = Side::with(engine::Options { noted_slice_ms: slice_ms, ..engine::Options::default() }).await;
+    let all: Vec<&synth::LogFile> = logs.iter().collect();
+    let o = history::Options {
+        days,
+        end_ms: synth::DEFAULT_START_MS + u64::from(days) * 86_400_000,
+        seed: 5,
+        drives: 6 * days,
+        charges: 2 * days,
+        drive_step_s: 5,
+        teslafi_days: 1,
+        api_days: days,
+        tesla_days: 0,
+        tesla_sentry: false,
+    };
+    for (k, side) in [&whole, &cut].into_iter().enumerate() {
+        side.take(&all[..n / 2]).await;
+        history::run(&side.engine, &o).await.unwrap();
+        side.engine.idle().await;
+        side.take(&all[n / 2..]).await;
+        println!("side {k}: history in");
+    }
+    same("noted slices, the history in", &whole.engine, &cut.engine);
+    records_same("noted slices, the history in", whole.engine.db(), cut.engine.db());
+    let car = whole.cars()[0];
+    let (drives, _) = kinds_of(&whole.engine, car);
+    let d = drives[drives.len() / 2];
+    let to = at(&logs[log_inside(&logs, d.0, d.1).unwrap()]);
+    period("noted slices, a period ending in a drive", &whole, &cut, Some(0), period_from(&logs, d.0), to).await;
+    let (w0, c0) = (whole.engine.noted_spans_for_tests(), cut.engine.noted_spans_for_tests());
+    whole.rebuild().await;
+    cut.rebuild().await;
+    let k = same("noted slices, rebuilt", &whole.engine, &cut.engine);
+    records_same("noted slices, rebuilt", whole.engine.db(), cut.engine.db());
+    let (w, c) = (whole.engine.noted_spans_for_tests() - w0, cut.engine.noted_spans_for_tests() - c0);
+    println!("noted slices, rebuilt: {k} the same (noted pieces {w} whole and {c} sliced)");
+    assert!(c > w, "the long window was not sliced ({c} pieces against {w})");
+    assert_eq!(whole.engine.stats().failures + cut.engine.stats().failures, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_noted_window_built_in_slices_gives_the_history_built_whole() {
+    sliced(1, 3 * 3_600_000).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "long: cargo test --release -p sentry-mate a_long_noted_window -- --ignored --nocapture"]
+async fn a_long_noted_window_built_in_slices_gives_the_history_built_whole_over_days() {
+    for slice_ms in [3 * 3_600_000, 86_400_000] {
+        sliced(4, slice_ms).await;
+    }
+}
+
 /// A full rebuild cut off while it decodes (the server killed, twice, neither time at the end of a run of logs) and
 /// carried on gives the very history an uninterrupted one gives, ids included, and still rebuilds its windows once
 /// per run of logs: the rows in its shadow at or after the logs left are only what its own earlier logs gave, as

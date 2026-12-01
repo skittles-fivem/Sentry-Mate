@@ -1002,14 +1002,15 @@ impl Engine {
 
     /// Rebuilds the window of `car`'s timeline that data in `[a, b]` changes; returns it.
     pub(crate) fn rebuild_span(&self, car: CarId, meta: &mut CarMeta, a: u64, b: u64) -> Result<(u64, u64)> {
+        let (from, to) = self.window_of(car, meta, a, b)?;
+        self.build_window(car, meta, from, to, None)?;
+        Ok((from, to))
+    }
+
+    /// The window of `car`'s timeline that data in `[a, b]` changes: from the settled point (or idle cut point)
+    /// before it to the one after it ([`timeline::rebuild_window`]), or the car's first and newest data.
+    fn window_of(&self, car: CarId, meta: &CarMeta, a: u64, b: u64) -> Result<(u64, u64)> {
         let began = Instant::now();
-        let mut mark = began;
-        let part = |i: usize, mark: &mut Instant| {
-            let now = Instant::now();
-            let us = u64::try_from((now - *mark).as_micros()).unwrap_or(u64::MAX);
-            self.inner.counters.window_parts[i].fetch_add(us, Ordering::Relaxed);
-            *mark = now;
-        };
         let db = &self.inner.db;
         let p = &self.inner.opts.params;
         // First a short stretch around the log (`window_look_ms`): where both bounds are found in it (a cut point
@@ -1062,7 +1063,39 @@ impl Engine {
         let first = meta.first_ms.unwrap_or(a).min(a);
         let from = from.max(first.saturating_sub(1));
         let to = to.unwrap_or_else(|| b.max(meta.newest_ms.unwrap_or(b)).saturating_add(1)).max(from + 1);
+        // (counted with the window's own reading, as when they were one step)
+        let us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.inner.counters.window_parts[0].fetch_add(us, Ordering::Relaxed);
+        self.inner.counters.rebuild_ms.fetch_add(us / 1000, Ordering::Relaxed);
+        Ok((from, to))
+    }
 
+    /// Builds `car`'s timeline over the window `[from, to)` and writes it; returns where what was written ends.
+    ///
+    /// `slice` (a guard, ms): the window is the first slice of a longer one (see [`Engine::rebuild_noted`]), its end
+    /// `to` no settled point, and only what lies before the last settled point (or idle cut point) at least the guard
+    /// before `to` is written: where a late log at that moment would start its window ([`timeline::rebuild_window`]
+    /// on the rows just built), with no state, drive or charge going on across it ([`slice_end`]). Nothing after it
+    /// can change what lies before it, so what is written is what the longer window gives there. `None` (nothing
+    /// written) where there is no such point.
+    fn build_window(
+        &self,
+        car: CarId,
+        meta: &mut CarMeta,
+        from: u64,
+        to: u64,
+        slice: Option<u64>,
+    ) -> Result<Option<u64>> {
+        let began = Instant::now();
+        let mut mark = began;
+        let part = |i: usize, mark: &mut Instant| {
+            let now = Instant::now();
+            let us = u64::try_from((now - *mark).as_micros()).unwrap_or(u64::MAX);
+            self.inner.counters.window_parts[i].fetch_add(us, Ordering::Relaxed);
+            *mark = now;
+        };
+        let db = &self.inner.db;
+        let p = &self.inner.opts.params;
         let t_entries = Instant::now();
         let entries = records::entries_between(db, car, meta, from, to)?;
         let mut logs = Vec::new();
@@ -1108,27 +1141,6 @@ impl Engine {
         part(1, &mut mark);
         let mut fused = timeline::fuse_ordered(&by, &order, fp);
         self.inner.counters.gps_fixes_dropped.fetch_add(fused.fixes_dropped, Ordering::Relaxed);
-        // the car's live position by the same word on SMO's fixes as its history's
-        if fused.gps_distrusted.contains(Input::Smo) {
-            self.note_smo_gps(car, false, to)?;
-        } else if fused.gps_agree.contains(Input::Smo) {
-            self.note_smo_gps(car, true, to)?;
-        }
-        if !fused.gps_disagree.is_empty() {
-            let seen = crate::GpsDisagreement {
-                disagree: fused.gps_disagree,
-                not_used: fused.gps_distrusted,
-                from_ms: from,
-                to_ms: to,
-            };
-            let mut m = crate::lock(&self.inner.gps_cross);
-            if m.get(&car).is_none_or(|x| x.to_ms <= to) {
-                if fused.gps_distrusted.contains(Input::Smo) {
-                    tracing::warn!(car, "SMO's GPS disagrees with the other inputs; its fixes are left out there");
-                }
-                m.insert(car, seen);
-            }
-        }
         fused.samples.retain(|s| s.t_ms >= from && s.t_ms < to);
         fused.marks.retain(|m| m.0 >= from && m.0 < to);
         let seen = records::api_between(db, car, meta, from, to)?;
@@ -1144,25 +1156,65 @@ impl Engine {
             marks: &fused.marks,
             order,
         };
-        let t = timeline::build(&input, p);
+        let mut t = timeline::build(&input, p);
         part(3, &mut mark);
-        self.write_timeline(car, meta, from, to, t)?;
+        let end = match slice {
+            None => to,
+            Some(guard) => match slice_end(&t, from, to.saturating_sub(guard), p, |x| stored_across(db, car, x))? {
+                Some(end) => {
+                    keep_before(&mut t, end);
+                    fused.samples.retain(|s| s.t_ms < end);
+                    end
+                }
+                None => {
+                    let took = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    self.inner.counters.rebuild_ms.fetch_add(took, Ordering::Relaxed);
+                    return Ok(None);
+                }
+            },
+        };
+        // the car's live position by the same word on SMO's fixes as its history's
+        if fused.gps_distrusted.contains(Input::Smo) {
+            self.note_smo_gps(car, false, end)?;
+        } else if fused.gps_agree.contains(Input::Smo) {
+            self.note_smo_gps(car, true, end)?;
+        }
+        if !fused.gps_disagree.is_empty() {
+            let seen = crate::GpsDisagreement {
+                disagree: fused.gps_disagree,
+                not_used: fused.gps_distrusted,
+                from_ms: from,
+                to_ms: end,
+            };
+            let mut m = crate::lock(&self.inner.gps_cross);
+            if m.get(&car).is_none_or(|x| x.to_ms <= end) {
+                if fused.gps_distrusted.contains(Input::Smo) {
+                    tracing::warn!(car, "SMO's GPS disagrees with the other inputs; its fixes are left out there");
+                }
+                m.insert(car, seen);
+            }
+        }
+        // (a slice's cut point at its very end is its own: the next slice starts there and keeps what is after it)
+        let cuts_to = if slice.is_some() { end.saturating_add(1) } else { end };
+        self.write_timeline(car, meta, from, end, cuts_to, t)?;
         // (the battery health tests: a failing one never stops the timeline)
-        if let Err(e) = self.health_tests_after(car, meta, from, to, &fused.samples) {
+        if let Err(e) = self.health_tests_after(car, meta, from, end, &fused.samples) {
             tracing::warn!(car, error = %e, "the battery health tests of a window could not be worked out");
         }
         self.inner.counters.windows.fetch_add(1, Ordering::Relaxed);
         let took = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.inner.counters.rebuild_ms.fetch_add(took, Ordering::Relaxed);
-        Ok((from, to))
+        Ok(Some(end))
     }
 
+    /// Writes the timeline `t` built over `[from, to)`, and its idle cut points over `(from, cuts_to)`.
     fn write_timeline(
         &self,
         car: CarId,
         meta: &mut CarMeta,
         from: u64,
         to: u64,
+        cuts_to: u64,
         mut t: timeline::Timeline,
     ) -> Result<()> {
         let began = Instant::now();
@@ -1233,7 +1285,7 @@ impl Engine {
         db.write_points::<ChargePoint>(car, Source::Live, from, to, &points)?;
         self.inner.counters.window_parts[9].fetch_add(us(t_replace), Ordering::Relaxed);
         let t_cuts = Instant::now();
-        records::replace_cuts(db, car, meta, from, to, &t.cuts)?;
+        records::replace_cuts(db, car, meta, from, cuts_to, &t.cuts)?;
         self.inner.counters.window_parts[10].fetch_add(us(t_cuts), Ordering::Relaxed);
         let rows_written = Instant::now();
         let rows = u64::try_from((rows_written - began).as_micros()).unwrap_or(u64::MAX);
@@ -1345,10 +1397,19 @@ impl Engine {
 
     /// Rebuilds the windows noted for `car` ([`Noted`]) a piece at a time, the car's lock taken for each piece and let go
     /// between them (what waits for the car goes first: [`Engine::let_live_in`]), each piece crossed off the note as
-    /// it is done. A span of a day or less is one piece, as it always was; a longer one (an input's data that came
-    /// during a full rebuild is noted from then to the end of time) is rebuilt a UTC day at a time up to the car's
-    /// newest data, as a rebuild of the car's inputs goes ([`Engine::redo_inputs`]). Stops, the rest noted, once a
-    /// full rebuild of the car is about to switch it ([`Engine::full_wants_car`]): its switch replaces all this.
+    /// it is done. Stops, the rest noted, once a full rebuild of the car is about to switch it
+    /// ([`Engine::full_wants_car`]): its switch replaces all this.
+    ///
+    /// A noted span's window ([`Engine::window_of`]) of about a day or less is one piece, as it always was. A longer
+    /// one (an input's data that came during a full rebuild, noted from then to the end of time; the whole history
+    /// after a rebuild of the car cleared it) is built in slices of about a day ([`crate::Options::noted_slice_ms`]),
+    /// each ending only at a settled point of what it built (the start of a settled span, or an idle cut point, well
+    /// before the slice's end, no drive or charge going on across it: [`slice_end`]), where a log that came after it
+    /// would start its window, so nothing after it changes what lies before it; the next slice starts there. Never at
+    /// midnight or any other set time: a drive or charge going on across it would be cut and give another history.
+    /// The same history as the window built whole, ids included (crates/sentry-mate/src/window_batch.rs). The window
+    /// is carried from slice to slice while nothing else wrote the car between them; else (a live log came) the rest
+    /// of the note gets its window from the rows as they are then, as any noted span does.
     pub(crate) fn rebuild_noted(&self, car: CarId, which: Noted) -> Result<()> {
         let db = &self.inner.db;
         let (get, put): (SpansGet, SpansPut) = match which {
@@ -1359,6 +1420,11 @@ impl Engine {
             Noted::Logs => "the windows its logs left to rebuild",
             Noted::Api => "the stored API data built into the timeline",
         };
+        let slice = self.inner.opts.noted_slice_ms;
+        let guard = slice_guard_ms(&self.inner.opts.params);
+        // (a window built in slices: where the next one starts, the window's end, and the note and the car's data as
+        // the last slice left them)
+        let mut going: Option<(u64, u64, (u64, u64), db::Version)> = None;
         loop {
             if self.full_wants_car(car) {
                 return Ok(());
@@ -1373,35 +1439,64 @@ impl Engine {
                 return put(db, car, &[]);
             }
             let mut meta = records::meta(db, car)?;
-            // (each noted span whole, as one window, as before: a span cut at midnight would cut a drive or charge
-            // that goes on across it and give another history; the car is let go between spans)
-            self.rebuild_span(car, &mut meta, a, b)?;
-            // (tests: a span that takes long, the car held)
+            let (from, to) = match going.take() {
+                Some((at, to, note, seen)) if note == (a, b) && seen == db.version(car) => (at, to),
+                _ => self.window_of(car, &meta, a, b)?,
+            };
+            let end = if slice == 0 || to.saturating_sub(from) <= slice.saturating_add(guard) {
+                self.build_window(car, &mut meta, from, to, None)?;
+                to
+            } else {
+                // (a slice with no settled point clear of its end: twice as long, at most the rest of the window)
+                let mut len = slice.saturating_add(guard);
+                loop {
+                    let e = from.saturating_add(len);
+                    if e >= to {
+                        self.build_window(car, &mut meta, from, to, None)?;
+                        break to;
+                    }
+                    if let Some(end) = self.build_window(car, &mut meta, from, e, Some(guard))? {
+                        break end;
+                    }
+                    len = len.saturating_mul(2);
+                }
+            };
+            // (tests: a piece that takes long, the car held)
             self.inner.noted_spans.fetch_add(1, Ordering::SeqCst);
             let pause = self.inner.noted_pause_ms.load(Ordering::SeqCst);
             if pause > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(pause));
             }
-            let done_to = b;
-            // (the note as it is now, what came meanwhile kept, with the piece done crossed off)
-            let mut left = Vec::new();
-            for (x, y) in get(db, car)? {
-                // (an empty span is no window: dropped)
-                if y <= x {
-                    continue;
+            // What is crossed off: the span, once its window is built to its end; else the part of it before the
+            // slice's end (none when the slice ended before the span or after it: the note stays as it is, so a
+            // restart builds the rest of the window again from the rows then)
+            let done_to = if end >= to { b } else { end.min(b) };
+            if done_to > a {
+                // (the note as it is now, what came meanwhile kept, with the piece done crossed off)
+                let mut left = Vec::new();
+                for (x, y) in get(db, car)? {
+                    // (an empty span is no window: dropped)
+                    if y <= x {
+                        continue;
+                    }
+                    if y <= a || x >= done_to {
+                        left.push((x, y));
+                        continue;
+                    }
+                    if x < a {
+                        left.push((x, a));
+                    }
+                    if y > done_to {
+                        left.push((done_to, y));
+                    }
                 }
-                if y <= a || x >= done_to {
-                    left.push((x, y));
-                    continue;
-                }
-                if x < a {
-                    left.push((x, a));
-                }
-                if y > done_to {
-                    left.push((done_to, y));
-                }
+                put(db, car, &join_spans(left))?;
             }
-            put(db, car, &join_spans(left))?;
+            if end < to
+                && let Some(&note) = join_spans(get(db, car)?).first()
+            {
+                going = Some((end, to, note, db.version(car)));
+            }
         }
     }
 
@@ -1864,6 +1959,81 @@ impl Engine {
         self.emit(Event::Rows { car, kinds: vec!["drives", "charges", "states", "visits"], from_ms, to_ms });
         Ok(())
     }
+}
+
+/// How far before a slice's end its last settled point must lie (ms, at least): the end of a built window says
+/// "no data after here", and the rows near it read what comes after them (a sign of charging carried across a quiet
+/// gap, at most [`timeline::MAX_CHARGE_CARRY_MS`]; whether the car charged as it woke; the newest data still online),
+/// so the point is looked for well clear of it, as a log that came that much later would see it.
+pub(crate) fn slice_guard_ms(p: &timeline::Params) -> u64 {
+    (timeline::MAX_CHARGE_CARRY_MS + TAIL_MARGIN_MS)
+        .max(p.settle_ms.saturating_mul(2))
+        .max(p.charge_gap_ms.saturating_mul(2))
+        .max(p.park_ms.saturating_mul(2))
+        .max(p.join_ms.saturating_mul(2))
+}
+
+/// Where a slice `[from, ..)` of a longer window may end, its timeline `t` built: where a late log at `at` would
+/// start its window on these rows ([`timeline::rebuild_window`]: the start of the last settled span that ends by
+/// then, or the last idle cut point clear of what the log can change), after `from`, with no state, drive or charge
+/// of `t` going on across it, nor a drive or charge stored before (`stored_across`: the rows after it would carry
+/// its id, as built whole). Else the settled point before that one, and so on.
+fn slice_end(
+    t: &timeline::Timeline,
+    from: u64,
+    at: u64,
+    p: &timeline::Params,
+    mut stored_across: impl FnMut(u64) -> Result<bool>,
+) -> Result<Option<u64>> {
+    let mut states = std::borrow::Cow::Borrowed(&t.states);
+    if !states.is_sorted_by_key(|s| s.start_ms) {
+        states.to_mut().sort_by_key(|s| s.start_ms);
+    }
+    let mut cuts = std::borrow::Cow::Borrowed(&t.cuts);
+    if !cuts.is_sorted() {
+        cuts.to_mut().sort_unstable();
+    }
+    let mut at = at;
+    while at > from {
+        let end = timeline::rebuild_window(&states, &cuts, at, at, p).from_ms;
+        if end <= from {
+            return Ok(None);
+        }
+        let across = |a: u64, b: u64| a < end && b > end;
+        if end < at
+            && !states.iter().any(|s| across(s.start_ms, s.end_ms))
+            && !t.drives.iter().any(|d| across(d.start_ms, d.end_ms))
+            && !t.charges.iter().any(|c| across(c.start_ms, c.end_ms))
+            && !stored_across(end)?
+        {
+            return Ok(Some(end));
+        }
+        // (the one before: a late log just before this point would start its window there)
+        at = end.min(at).saturating_sub(1);
+    }
+    Ok(None)
+}
+
+/// Whether a drive or charge worked out from logs that is stored now goes on across `t` (begun before it, ended
+/// after it).
+fn stored_across(db: &db::Db, car: CarId, t: u64) -> Result<bool> {
+    fn across<T: db::Item>(db: &db::Db, car: CarId, t: u64) -> Result<bool> {
+        let q = db::Query { limit: 10, source: Some(Source::Live), ..db::Query::between(t, t.saturating_add(1)) };
+        Ok(db.list::<T>(car, &q)?.items.iter().any(|r| r.start_ms() < t))
+    }
+    Ok(across::<Drive>(db, car, t)? || across::<Charge>(db, car, t)?)
+}
+
+/// Keeps of a slice's timeline what starts before `end` ([`slice_end`]: nothing goes on across it), its cut points
+/// up to `end` itself.
+fn keep_before(t: &mut timeline::Timeline, end: u64) {
+    t.states.retain(|s| s.start_ms < end);
+    t.drives.retain(|d| d.start_ms < end);
+    t.charges.retain(|c| c.start_ms < end);
+    let kept: std::collections::HashSet<_> = t.charges.iter().map(|c| c.id).collect();
+    t.charge_points.retain(|(id, p)| kept.contains(id) && p.t_ms < end);
+    t.positions.retain(|x| x.t_ms < end);
+    t.cuts.retain(|&c| c <= end);
 }
 
 /// Spans joined where they meet or lie close (an hour apart), each at most a day long, so a key's many logs give a
