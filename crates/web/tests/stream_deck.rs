@@ -347,6 +347,13 @@ async fn the_values_as_json_and_text_in_the_units_asked_for() {
         assert_eq!((&parked["stats"][id]["value"], &parked["stats"][id]["text"]), (&Value::Null, &json!("—")), "{id}");
     }
     assert_eq!(parked["stats"]["rearMotorTemp"]["text"], "61 °C");
+
+    // the 12 V battery at 0.15 A rests (under 0.2 A): the Now keeps its current finer than a tenth, which would read 0.2
+    let mut resting = now_of(c1, d.s.app.now(), State::Online, 64.0, false);
+    resting.sample.extra.lv_battery_a = Some(0.15);
+    d.engine.db().set_now(resting).unwrap();
+    d.s.advance(3_500);
+    assert_eq!(d.read(&format!("{READ}/lv12State"), &token).await.text(), "Resting");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -989,8 +989,10 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
         rear_motor_c: vf(s.extra.rear_motor_c, 1, t("extra.rear_motor_c")),
         front_motor_c: vf(s.extra.front_motor_c, 1, t("extra.front_motor_c")),
         lv_dcdc_a: vf(s.extra.lv_dcdc_a, 1, t("extra.lv_dcdc_a")),
-        lv_dcdc_v: vf(s.extra.lv_dcdc_v, 1, t("extra.lv_dcdc_v")),
-        lv_battery_a: vf(s.extra.lv_battery_a, 1, t("extra.lv_battery_a")),
+        // (to the hundredth as lv_v, and the 12 V battery's current to its 5 mA step: its state turns on 0.2 A, so a
+        // tenth would read 0.15 A as 0.2)
+        lv_dcdc_v: vf(s.extra.lv_dcdc_v, 2, t("extra.lv_dcdc_v")),
+        lv_battery_a: vf(s.extra.lv_battery_a, 3, t("extra.lv_battery_a")),
         set_speed_kph: vf(s.extra.set_speed_kph, 1, t("extra.set_speed_kph")),
         speed_limit_kph: vf(s.extra.speed_limit_kph, 1, t("extra.speed_limit_kph")),
         setpoint_left_c: None,
