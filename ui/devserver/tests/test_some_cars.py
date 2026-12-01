@@ -488,6 +488,23 @@ class SomeCarsAccounts(ServerCase):
         self.assertEqual(ok["name"], "wow-renamed")
         self.a.json("DELETE", f"/api/v1/accounts/{made['id']}", {"confirm_password": self.PW})
 
+    def test_2b_a_hidden_car_answers_as_a_missing_one(self):
+        """A car they do not see, given to an account they make or change, answers as one that does not exist (as the
+        server: a different answer would tell them which ids are cars)."""
+        def made(cars):
+            return self.a.error("POST", "/api/v1/accounts", 422, "invalid", body={
+                "name": "wow-cars", "password": self.PW, "role": "watch", "cars": cars, "confirm_password": self.PW})[0]
+        self.assertEqual(made(["c2"]), made(["c99"]))
+        acc = self.a.json("POST", "/api/v1/accounts", {"name": "wow-cars", "password": self.PW, "role": "watch",
+                                                       "cars": ["c1"], "confirm_password": self.PW}, expect=201)
+        try:
+            def changed(cars):
+                return self.a.error("PATCH", f"/api/v1/accounts/{acc['id']}", 422, "invalid", body={
+                    "version": acc["version"], "cars": cars, "confirm_password": self.PW})[0]
+            self.assertEqual(changed(["c1", "c2"]), changed(["c1", "c99"]))
+        finally:
+            self.a.json("DELETE", f"/api/v1/accounts/{acc['id']}", {"confirm_password": self.PW})
+
     def test_3_storage_is_for_every_car(self):
         for m, p in (("GET", "/api/v1/system/storage"), ("GET", "/api/v1/system/storage/detail"),
                      ("POST", "/api/v1/system/storage/compact")):

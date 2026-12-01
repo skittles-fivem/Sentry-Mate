@@ -223,9 +223,18 @@ async fn one(State(app): State<AppState>, Admin(v): Admin, Path(id): Path<String
     .await
 }
 
-/// The cars of a body's `cars`, each one existing.
-fn body_cars(app: &AppState, body: &JsonBody, f: &mut Fields) -> ApiResult<Option<Option<Vec<CarId>>>> {
+/// The cars of a body's `cars`, each one existing, as `v` gives them ([`cars_given`]). What an admin of some cars may
+/// not give is said first: a car they do not see answers as one that does not exist, never "unknown" (which would
+/// tell them which ids are cars).
+fn body_cars(
+    app: &AppState,
+    v: &Viewer,
+    body: &JsonBody,
+    creating: bool,
+    f: &mut Fields,
+) -> ApiResult<Option<Option<Vec<CarId>>>> {
     let cars = body.cars("cars")?;
+    cars_given(v, &cars, creating, f);
     if let Some(Some(list)) = &cars
         && list.iter().any(|c| !app.car_exists(*c))
     {
@@ -262,8 +271,7 @@ async fn create(
         f.add("role", "Must be admin or watch.");
         accounts::Role::WatchOnly
     });
-    let given = body_cars(&app, &body, &mut f)?;
-    cars_given(&v, &given, true, &mut f);
+    let given = body_cars(&app, &v, &body, true, &mut f)?;
     let cars = given.unwrap_or(None);
     no_per_account_two_step(&body, &mut f)?;
     f.invalid()?;
@@ -304,8 +312,7 @@ async fn patch(
         let v2 = v.clone();
         app.blocking(move |app| seen_account(app, &v2, id)).await?;
     }
-    let cars = body_cars(&app, &body, &mut f)?;
-    cars_given(&v, &cars, false, &mut f);
+    let cars = body_cars(&app, &v, &body, false, &mut f)?;
     let password = body.str("password")?.filter(|p| !p.is_empty()).map(|p| Zeroizing::new(p.to_string()));
     if let Some(p) = &password
         && let Err(accounts::Error::WeakPassword(why)) = accounts::check_password("", p)

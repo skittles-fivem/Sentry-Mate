@@ -91,6 +91,31 @@ async fn an_admin_of_some_cars_knows_and_changes_only_the_accounts_of_their_cars
     assert_eq!(r.status, 201, "{}", r.text());
 }
 
+/// A car an admin of some cars does not see, given to an account they make or change, answers as one that does not
+/// exist: the same `422` (a different one would tell them which ids are cars).
+#[tokio::test]
+async fn an_admin_of_some_cars_is_answered_the_same_for_a_hidden_car_and_a_missing_one() {
+    let s = TestServer::start(&[1, 2]).await;
+    let mut admin = s.admin().await;
+    let mut some = s.admin_of(&mut admin, &[1]).await;
+    let answer = |r: web::testkit::Res| (r.status, r.json()["error"].clone());
+    let make =
+        |cars: Value| json!({ "name": "made", "password": PW, "role": "watch", "cars": cars, "confirm_password": PW });
+    let hidden = answer(some.post("/api/v1/accounts", make(json!(["c2"]))).await);
+    let missing = answer(some.post("/api/v1/accounts", make(json!(["c9"]))).await);
+    assert_eq!(hidden.0, 422, "{hidden:?}");
+    assert_eq!(hidden, missing);
+    let r = some.post("/api/v1/accounts", make(json!(["c1"]))).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let made = r.json();
+    let p = format!("/api/v1/accounts/{}", made["id"].as_str().unwrap());
+    let change = |cars: Value| json!({ "version": made["version"], "cars": cars, "confirm_password": PW });
+    let hidden = answer(some.patch(&p, change(json!(["c1", "c2"]))).await);
+    let missing = answer(some.patch(&p, change(json!(["c1", "c9"]))).await);
+    assert_eq!(hidden.0, 422, "{hidden:?}");
+    assert_eq!(hidden, missing);
+}
+
 /// The accounts list of an admin of some cars pages over the accounts they are told of alone: each page is full and
 /// its cursor names the last account it gives, never one they are not told of ("family" sorts before theirs, "owner"
 /// after), nor says that one is there.
