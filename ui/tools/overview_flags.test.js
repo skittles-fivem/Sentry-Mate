@@ -80,9 +80,8 @@ test('awake: a Model Y has one Liftgate row, a Model 3 one Trunk row, and no car
     const y = await overview(browser, server.origin, 'c1');
     assert.ok('Liftgate' in y.flags && !('Trunk' in y.flags), `Model Y: ${JSON.stringify(Object.keys(y.flags))}`);
     assert.deepEqual(y.dashes, []);
-    // the battery's coolant inlet under the battery's own temperature, in the viewer's units
-    assert.deepEqual(Object.keys(y.temps), ['Outside', 'Cabin', 'Battery', 'Battery inlet'], JSON.stringify(y.temps));
-    assert.match(y.temps['Battery inlet'], /^-?\d+(\.\d)? °C$/);
+    // the battery's coolant inlet is not on the Overview (the Stream Deck and MQTT still have it)
+    assert.deepEqual(Object.keys(y.temps), ['Outside', 'Cabin', 'Battery'], JSON.stringify(y.temps));
     // driving: the set speed and the limit beside the speed; the drive units with their power; the 12 V battery's state
     assert.match(y.vehicle.Speed || '', / · set 105 km\/h · limit 100 km\/h$/, JSON.stringify(y.vehicle));
     assert.match(y.vehicle['Drive units'] || '', /^Rear \d+ °C \([−-]?[\d.]+ kW\), front \d+ °C \([−-]?[\d.]+ kW\) · coolant \d+ °C$/, JSON.stringify(y.vehicle));
@@ -108,7 +107,7 @@ test('parked with Sentry on, only the vehicle bus awake: the vehicle-bus values 
     assert.equal(r.flags['Accessory power'], 'Off');
     assert.equal(r.flags.Liftgate, 'Closed');
     assert.equal(r.flags.Cable, 'Plugged in');
-    assert.equal(r.temps['Battery inlet'], '18.5 °C');
+    assert.ok(!('Battery inlet' in r.temps), JSON.stringify(r.temps));
     // parked: no set speed or limit (the Now still has the last drive's, as the server keeps them), the drive units
     // without their power, the 12 V battery resting
     assert.ok(!/set|limit/.test(r.vehicle.Speed || ''), JSON.stringify(r.vehicle));
@@ -127,7 +126,7 @@ test('asleep: the flags are the last ones sent, each with its age, and no Sentry
     for (const k of ['Parking brake', 'Centre display', 'Accessory power', 'Sentry', 'Liftgate', 'Front left door']) assert.match(r.flags[k] || '', age, `${k}: ${JSON.stringify(r.flags)}`);
     assert.match(r.flags['Parking brake'], /^On ·/);
     assert.match(r.flags.Sentry, /^Off ·/);
-    assert.match(r.temps['Battery inlet'], /^18\.5 °C · 2 h( \d+ min)? ago$/);
+    assert.ok(!('Battery inlet' in r.temps), JSON.stringify(r.temps));
     assert.match(r.vehicle['Drive units'], /^Rear 22 °C, front 20 °C · coolant 20 °C · 2 h( \d+ min)? ago$/, JSON.stringify(r.vehicle));
     assert.ok(!('Sentry event (guess)' in r.flags), JSON.stringify(r.flags));
     assert.deepEqual(r.dashes, []);

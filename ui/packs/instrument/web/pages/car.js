@@ -553,16 +553,14 @@ export async function mount(ctx) {
         ...(bands || []).map(([lo, hi, kind]) => h('i', { class: ['temp-band', kind && `temp-band--${kind}`], vars: { '--x': `${p(lo).toFixed(1)}%`, '--w': `${(p(hi) - p(lo)).toFixed(1)}%` } })),
         cv != null ? h('i', { class: 'temp-tick', vars: { '--x': `${p(cv).toFixed(1)}%` } }) : null);
     };
-    // the battery's bands (cold, everyday, Supercharging); the coolant at its inlet is read against them too
+    // the battery's bands (cold, everyday, Supercharging)
     const batteryBands = [[0, COLD.on_c, 'cold'], BATTERY_RANGE.normal.band, [...SUPERCHARGE_BAND, 'super']];
     const setp = (pair) => { const v = val(pair); return v == null ? null : typeof v === 'string' ? v : format(v, 'temperature'); };
     const temps = panel({ title: 'Temperatures', icon: 'thermo', side: h('span', { class: 'faint' }, agoEl(newest, tz)) },
       h('div', { class: 'temp-rows' },
         [['Outside', n.outside_c, null, ['summary.stat.outside_temp', 'overview.stat.outside_temp']],
           ['Cabin', n.cabin_c, [[18, 24]], ['summary.stat.inside_temp', 'overview.stat.inside_temp']],
-          ['Battery', n.battery_c, batteryBands, null],
-          // the coolant at the battery's inlet (CAN only): left out when the car never sent it
-          n.battery_inlet_c ? ['Battery inlet', n.battery_inlet_c, batteryBands, null] : null].filter(Boolean).map(([l, pair, band, cv]) => {
+          ['Battery', n.battery_c, batteryBands, null]].map(([l, pair, band, cv]) => {
           const battery = l === 'Battery';
           const high = battery && batteryHigh(val(pair), br);
           // the snowflake while the battery is cold (only beside its temperature: never on the gauge)
