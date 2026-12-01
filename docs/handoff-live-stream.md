@@ -87,7 +87,7 @@ A separate server with its own data, so the owner's real Sentry Mate is not touc
        environment:
          SENTRY_MATE_UPLOAD_PORT: "700"
          SENTRY_MATE_WEB_PORT: "600"
-         SENTRY_MATE_NAMES: "192.168.1.50"
+         SENTRY_MATE_NAMES: "192.0.2.50"
        # (ports under 1024 for the non-root user it runs as)
        sysctls:
          net.ipv4.ip_unprivileged_port_start: "0"
