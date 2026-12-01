@@ -466,8 +466,15 @@ impl Service {
     /// or charging there, and whether another car charging there now has the session instead, is the caller's to
     /// check (it knows the cars).
     pub fn live_for(&self, car: CarId, at: Option<PlaceId>) -> Option<Live> {
+        self.lives_for(car, at).into_iter().next()
+    }
+
+    /// Every connector [`Service::live_for`] could give, best first: those at `at` before those with no place, then
+    /// the freshest (the caller tries each until one's session is found to be `car`'s).
+    pub fn lives_for(&self, car: CarId, at: Option<PlaceId>) -> Vec<Live> {
         let now = now_ms();
-        self.list()
+        let mut out: Vec<(bool, Live)> = self
+            .list()
             .into_iter()
             .filter(|(c, _)| !c.paused && c.charges(car) && (c.place.is_none() || (at.is_some() && c.place == at)))
             .filter(|(c, st)| {
@@ -481,23 +488,31 @@ impl Service {
             .filter_map(|(c, st)| {
                 let v = st.vitals.as_ref()?;
                 let at_ms = st.vitals_ms?;
-                (now.saturating_sub(at_ms) <= LIVE_MS && v.in_session()).then(|| Live {
-                    connector: c.id.clone(),
-                    name: c.name.clone(),
-                    at_ms,
-                    contactor_closed: v.contactor_closed == Some(true),
-                    vehicle_connected: v.vehicle_connected == Some(true),
-                    current_a: if v.contactor_closed == Some(true) { v.current() } else { Some(0.0) },
-                    voltage_v: v.voltage(),
-                    phases: v.phases(),
-                    power_kw: if v.contactor_closed == Some(true) { v.power_kw() } else { Some(0.0) },
-                    session_energy_kwh: st.session.as_ref().and_then(Session::energy_kwh),
-                    session_start_ms: st.session.as_ref().map(|s| s.start_ms),
-                    handle_temp_c: v.handle_temp_c,
-                    source: model::Origin::WallConnector.label(),
+                let here = c.place.is_some();
+                (now.saturating_sub(at_ms) <= LIVE_MS && v.in_session()).then(|| {
+                    (
+                        here,
+                        Live {
+                            connector: c.id.clone(),
+                            name: c.name.clone(),
+                            at_ms,
+                            contactor_closed: v.contactor_closed == Some(true),
+                            vehicle_connected: v.vehicle_connected == Some(true),
+                            current_a: if v.contactor_closed == Some(true) { v.current() } else { Some(0.0) },
+                            voltage_v: v.voltage(),
+                            phases: v.phases(),
+                            power_kw: if v.contactor_closed == Some(true) { v.power_kw() } else { Some(0.0) },
+                            session_energy_kwh: st.session.as_ref().and_then(Session::energy_kwh),
+                            session_start_ms: st.session.as_ref().map(|s| s.start_ms),
+                            handle_temp_c: v.handle_temp_c,
+                            source: model::Origin::WallConnector.label(),
+                        },
+                    )
                 })
             })
-            .max_by_key(|l| l.at_ms)
+            .collect();
+        out.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.at_ms.cmp(&a.1.at_ms)));
+        out.into_iter().map(|(_, l)| l).collect()
     }
 
     /// What an admin should know about every connector now.

@@ -216,6 +216,18 @@ impl St {
             {
                 vec![frame("notice", self.next_id(), notice)]
             }
+            // a job's status may name any car: an admin of some cars hears only the full rebuild's, with their own cars
+            // alone (an import's rows, an export, the scans and the compaction are of every car)
+            Event::Live { name: "job", data, .. } if self.admin && !matches!(self.access, CarAccess::All) => {
+                if data["kind"] != "full_rebuild" {
+                    return Ok(Vec::new());
+                }
+                let access = self.access.clone();
+                let mut shown = (**data).clone();
+                shown["status"] =
+                    crate::resources::full_rebuild::shown_for(|c| access.allows(c), shown["status"].take());
+                vec![frame("job", self.next_id(), &shown)]
+            }
             // the connections overview holds every car's rows: an admin of some cars gets their own alone
             Event::Live { name: "connections", data, .. } if self.admin && !matches!(self.access, CarAccess::All) => {
                 let access = self.access.clone();

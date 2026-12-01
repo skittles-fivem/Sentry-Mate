@@ -64,6 +64,15 @@ async fn a_session_from_plug_in_to_unplug_and_only_the_four_gets() {
     assert!(s.live_for(1, Some(7)).is_none());
     s.store().assign(&c.id, open.id, None).unwrap();
     assert!(s.live_for(1, Some(7)).is_some());
+    // a connector with no place (it could be anywhere) comes after the one at the car's place, whatever is fresher
+    let loose = s.add(Draft { name: "Loose".into(), host: "localhost".into(), cars: vec![1], place: None }).unwrap();
+    assert!(until(|| s.lives_for(1, Some(7)).len() == 2).await, "{:?}", s.status(&loose.id));
+    let ids: Vec<String> = s.lives_for(1, Some(7)).into_iter().map(|l| l.connector).collect();
+    assert_eq!(ids, [c.id.clone(), loose.id.clone()]);
+    // elsewhere (or nowhere known), only the one with no place
+    let ids: Vec<String> = s.lives_for(1, Some(8)).into_iter().map(|l| l.connector).collect();
+    assert_eq!(ids, vec![loose.id.clone()]);
+    s.remove(&loose.id, s.store().get(&loose.id).unwrap().version).unwrap();
 
     fake.set(|s| {
         s.plugged = false;

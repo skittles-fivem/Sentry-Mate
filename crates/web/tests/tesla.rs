@@ -708,6 +708,10 @@ async fn an_admin_of_some_cars_sees_only_their_cars_tesla_accounts_and_vehicles(
         if e["car"].is_null() {
             assert!(["sign-ins", "accounts", "settings"].contains(&e["group"].as_str().unwrap()), "{e}");
         }
+        // an account's entry says only what it was (it could name and count the cars that account sees)
+        if e["group"] == "accounts" {
+            assert!(!e["summary"].as_str().unwrap().contains("car"), "{e}");
+        }
     }
 
     // the connections overview, the server's health and its network: nothing of the Tesla accounts for them
@@ -730,10 +734,42 @@ async fn an_admin_of_some_cars_sees_only_their_cars_tesla_accounts_and_vehicles(
         (r.json()["tesla"].clone(), r.json()["teslafi"].clone(), r.json()["teslamate_local"].clone()),
         (Value::Null, Value::Null, Value::Null)
     );
+    // nor the data's counts, the engine's work or the caches, which are of every car
+    let hj = r.json();
+    assert_eq!(
+        (hj["db"].clone(), hj["timings_ms"].clone(), hj["ingest"]["cached_cars"].clone()),
+        (Value::Null, Value::Null, Value::Null)
+    );
+    assert!(hj["engine"].as_object().unwrap().values().all(Value::is_null), "{hj}");
+    assert!(!h["db"].is_null() && !h["engine"]["queued"].is_null(), "{h}");
+    // the full rebuild's status names their cars alone, and counts none
+    let r = some.get("/api/v1/system/full-rebuild").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let fj = r.json();
+    assert_eq!((fj["cars_done"].clone(), fj["cars_total"].clone()), (Value::Null, Value::Null), "{fj}");
+    for c in fj["version"]["stale_cars"].as_array().unwrap() {
+        assert_eq!(c, &json!(format!("c{mine}")), "{fj}");
+    }
+    assert!(!r.text().contains(&format!("\"{hid}\"")), "{fj}");
+    // and they act on no run of every car
+    for (m, body) in [
+        ("POST", json!({ "confirm_password": "a long enough password here" })),
+        ("PATCH", json!({ "when": "now" })),
+        ("DELETE", json!({})),
+    ] {
+        let r = match m {
+            "POST" => some.post("/api/v1/system/full-rebuild", body).await,
+            "PATCH" => some.patch("/api/v1/system/full-rebuild", body).await,
+            _ => some.delete("/api/v1/system/full-rebuild", body).await,
+        };
+        assert_eq!((r.status, r.code().as_deref()), (403, Some("not_allowed")), "{m}: {}", r.text());
+    }
     let n = admin.get("/api/v1/network").await.json();
     assert!(n["outbound"].as_array().unwrap().iter().any(|x| x["purpose"] == "tesla"), "{n}");
     let r = some.get("/api/v1/network").await;
     assert_eq!(r.status, 200, "{}", r.text());
+    let mq = r.json()["outbound"].as_array().unwrap().iter().find(|x| x["purpose"] == "mqtt").cloned().unwrap();
+    assert_eq!(mq["last_used_ms"], Value::Null, "when a car's values went out: {mq}");
     assert!(
         r.json()["outbound"].as_array().unwrap().iter().all(|x| ![
             "tesla",

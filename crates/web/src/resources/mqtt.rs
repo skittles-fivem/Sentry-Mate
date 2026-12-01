@@ -746,7 +746,8 @@ async fn test(State(app): State<AppState>, v: Viewer, body: JsonBody) -> ApiResu
 
 async fn network(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value>> {
     // the Tesla, TeslaFi, local TeslaMate and Wall Connector rows say which accounts and connectors there are and
-    // when they were last used (the cars' activity): for an account that sees every car only
+    // when they were last used (the cars' activity), and the MQTT publisher's last use when a car's values went
+    // out: for an account that sees every car only
     let every = v.sees_every_car();
     let e = app.service::<Engine>()?;
     let (ss, m, names, sha256, own) = app
@@ -789,7 +790,7 @@ async fn network(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value
             "preset": ss.tiles.chosen_id(), "enabled": tiles_online, "last_used_ms": null,
         }),
         json!({ "purpose": "geonames_download", "host": geonames, "enabled": false, "last_used_ms": null }),
-        json!({ "purpose": "mqtt", "host": (!mqtt_host.is_empty()).then_some(mqtt_host), "enabled": m.settings.enabled, "last_used_ms": mqtt_used }),
+        json!({ "purpose": "mqtt", "host": (!mqtt_host.is_empty()).then_some(mqtt_host), "enabled": m.settings.enabled, "last_used_ms": if every { mqtt_used } else { None } }),
         super::release::network_row(&app),
     ];
     if every {

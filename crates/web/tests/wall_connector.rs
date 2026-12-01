@@ -1009,6 +1009,14 @@ async fn a_sessions_car_is_picked_without_an_admin() {
         (day + 24 * H, Value::Null, json!("unknown"), json!("no_charge")),
     ];
     assert_eq!(got, want);
+    // the car asleep in the middle: both parts of its charge go with the session (pack kWh, and each part's page)
+    let rep = admin.get(&q).await.json();
+    let six = rep["items"].as_array().unwrap().iter().find(|i| i["start_ms"] == day + 16 * H).unwrap().clone();
+    assert_eq!(six["pack_kwh"], 13.0, "{six}");
+    for part in [day + 16 * H, day + 17 * H + 20 * 60_000] {
+        let r = admin.get(&format!("/api/v1/cars/{b}/charges/{part}")).await.json();
+        assert!(r["wall_connector"]["energy_kwh"].as_f64().is_some_and(|x| x > 0.0), "{part}: {r}");
+    }
 
     // the connector's place unset: the cars' charges still tell (session 8's charge is then a candidate too)
     let (now_c, _) = w.svc.get(&c.id).unwrap();
@@ -1034,6 +1042,12 @@ async fn a_sessions_car_is_picked_without_an_admin() {
     let kept = w.svc.sessions(&c.id).unwrap();
     let one = kept.iter().find(|s| s.id == day).unwrap();
     assert_eq!((one.car, one.assigned), (Some(w.car), false));
+    // a car not known to be at the place (its charge has no position) is kept only later: another car's charge at
+    // the place may still come in
+    assert!(kept.iter().find(|s| s.id == day + 12 * H).unwrap().car.is_none());
+    web::resources::wall_connector::remember_cars_at(&w.s.app, day + 12 * H + 3 * 86_400_000 - 60_000);
+    let later = w.svc.sessions(&c.id).unwrap();
+    assert_eq!(later.iter().find(|s| s.id == day + 12 * H).unwrap().car, Some(other));
     w.db.delete::<model::Charge>(w.car, &[day + 60_000]).unwrap();
     assert_eq!(picks(&mut admin, &q).await[0].1, json!(a), "kept");
     assert!(kept.iter().find(|s| s.id == day + 20 * H).unwrap().car.is_none(), "an unknown car's is not kept");
