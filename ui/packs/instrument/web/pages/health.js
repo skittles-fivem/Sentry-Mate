@@ -936,9 +936,11 @@ async function mountSystem(ctx) {
             h('span', { class: ['bar', memPct > 85 ? 'bar--warm' : null], vars: { '--w': `${Math.min(100, memPct || 0)}%` } }, h('i')),
             h('p', { class: 'explain' }, 'Logs waiting in memory before they are written; full means new uploads wait a moment.')),
           kv([
-            kvRow('Cars open', `${formatNumber(sh.db?.open_cars ?? 0)} of ${formatNumber(sh.db?.cars ?? 0)}`, 'car', { title: 'Car stores kept open for quick answers.' }),
-            kvRow('Open stores take', bytes(sh.db?.open_bytes), 'server'),
-            kvRow('Cars kept in memory', formatNumber(sh.ingest?.cached_cars ?? 0), 'car'),
+            // (the open stores and the cars kept in memory count every car: null for an account that does not see
+            // every car, and then not shown, never as 0)
+            sh.db == null ? null : kvRow('Cars open', `${formatNumber(sh.db.open_cars ?? 0)} of ${formatNumber(sh.db.cars ?? 0)}`, 'car', { title: 'Car stores kept open for quick answers.' }),
+            sh.db == null ? null : kvRow('Open stores take', bytes(sh.db.open_bytes), 'server'),
+            sh.ingest?.cached_cars == null ? null : kvRow('Cars kept in memory', formatNumber(sh.ingest.cached_cars), 'car'),
             kvRow('Address look-ups', [geo ? `${geo.mode === 'online' ? 'Online' : 'Offline'}, ${formatNumber(geo.cache_size ?? 0)} cached` : (sh.geocoder ? `${sh.geocoder.mode}, ${formatNumber(sh.geocoder.cache_size ?? 0)} cached` : DASH),
               // the hit rate is the row's title on a desktop; a phone has no hover, so it is written out there
               sh.geocoder?.hits_pct != null ? h('span', { class: 'hl-phone-only' }, ` · ${formatNumber(sh.geocoder.hits_pct, { maximumFractionDigits: 1 })} % from the cache`) : null], 'globe',
