@@ -22,7 +22,7 @@ import { formatNumber } from '../shared/i18n.js';
 import { panel, metric } from '../core/page.js';
 import { errorState } from '../core/states.js';
 import { agoEl } from '../core/fmt.js';
-import { PACK_STALE_MS, packLayout, brickTones, packFresh, mvText, orientWords, packNote } from './battery-pack-math.js';
+import { PACK_STALE_MS, packLayout, brickTones, packFresh, mvText, orientWords, packNote, drawnOrder, arrowTarget } from './battery-pack-math.js';
 import { loadOrient, saveOrient } from './pack-orient.js';
 
 export * from './battery-pack-math.js';
@@ -57,7 +57,7 @@ export function packCard(ctx, nowP) {
   let hovered = null, focused = null, selected = null, rover = 1, timer = 0;
   let dirty = true, drawnFresh = null, staleKey = null; // what the card drew: again only when the bricks, the state or the age changed
   let orient = loadOrient(cid); // how this car's bricks are numbered (this browser's choice)
-  let built = null; // { count, key, tiles }: the tiles by brick (index = number - 1)
+  let built = null; // { count, key, tiles, order }: the tiles by brick (index = number - 1) and the bricks in the order drawn
   let last = null; // { b, stats, scale } as drawn, for the readout
 
   const side = h('span', { class: 'panel-side' });
@@ -118,7 +118,7 @@ export function packCard(ctx, nowP) {
     pack.classList.toggle('is-seq', layout.kind === 'sequence');
     pack.classList.toggle('is-across', layout.kind === 'modules' && layout.across);
     if (layout.kind === 'modules') { pack.dataset.layout = layout.id; pack.dataset.cells = layout.cells; } else { delete pack.dataset.layout; delete pack.dataset.cells; }
-    built = { count, key: layoutKey(count), tiles };
+    built = { count, key: layoutKey(count), tiles, order: drawnOrder(layout) };
   }
 
   const readoutText = () => {
@@ -274,7 +274,7 @@ export function packCard(ctx, nowP) {
     if (n != null) keep(n);
   });
 
-  /* ---------- the keyboard: one tab stop, the arrows along the series order */
+  /* ---------- the keyboard: one tab stop, the arrows along the drawn order (the series order for the default numbering) */
   const rove = (n) => {
     if (n === rover) return;
     built?.tiles[rover - 1]?.setAttribute('tabindex', '-1');
@@ -296,12 +296,12 @@ export function packCard(ctx, nowP) {
   ctx.on(pack, 'keydown', (e) => {
     const n = numberOf(tileOf(e));
     if (n == null || e.altKey || e.ctrlKey || e.metaKey) return;
-    const count = built?.count || 0;
     if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); keep(n); return; }
-    const to = { ArrowUp: n - 1, ArrowLeft: n - 1, ArrowDown: n + 1, ArrowRight: n + 1, Home: 1, End: count }[e.key];
-    if (to == null) return;
+    if (!['ArrowUp', 'ArrowLeft', 'ArrowDown', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
     e.preventDefault();
-    if (to >= 1 && to <= count) built.tiles[to - 1].focus();
+    // along the drawn order, so the arrows go the way the map does for each numbering choice
+    const to = arrowTarget(built?.order || [], n, e.key);
+    if (to != null) built.tiles[to - 1].focus();
   });
 
   /* ---------- the choice of numbering: kept for this car in this browser, drawn again at once */

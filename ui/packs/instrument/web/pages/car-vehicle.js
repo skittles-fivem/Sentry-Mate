@@ -18,7 +18,7 @@ import { agoEl } from '../core/fmt.js';
 import { snowVariant } from './battery-temp.js';
 import { packFresh } from './battery-pack-math.js';
 import { loadOrient } from './pack-orient.js';
-import { pins, listGroups, packView, withUnits, BAND_WORDS } from './car-vehicle-math.js';
+import { pins, listGroups, packView, ringRect, withUnits, BAND_WORDS } from './car-vehicle-math.js';
 
 const PART = { fl: 'tyre-fl', fr: 'tyre-fr', rl: 'tyre-rl', rr: 'tyre-rr', fm: 'front-motor', rm: 'rear-motor', bat: 'battery', port: 'charge-port', cab: 'cabin', cool: 'coolant' };
 const MOTORS = new Set(['fm', 'rm']);
@@ -82,16 +82,17 @@ export function vehicleView(n, o) {
   const shape = (tag, key, attrs, ...kids) => svg(tag, { ...attrs, class: ['veh-part', band(key), old(key) && 'is-old', attrs.class] }, ...kids);
   const degree = (key) => `${unitParts(byKey[key].main, 'temperature', { digits: 0 }).number}°`;
   const motorText = (key, x, y) => (byKey[key] ? svg('text', { class: 'veh-num', x, y, 'text-anchor': 'middle' }, degree(key)) : null);
-  // the bricks: a rect each, grouped by module; a module of round cells has one pattern over it (the rings), not a node per cell
+  // the bricks: a rect each, grouped by module; a module of round cells has one pattern (the rings) laid over each brick that has a reading, not a node per cell
   const cellsOn = pack?.kind === 'modules' && pack.layout.cells === 'round' && !pack.layout.across;
   const patternId = (m) => `veh-cells-${m}`;
   const modules = pack?.kind === 'modules' ? pack.modules.map((m, i) => {
     const g = m.geometry;
     return svg('g', { class: 'veh-module', dataset: { module: m.number } },
       svg('rect', { class: 'veh-mod', x: g.x - 1, y: g.y - 1, width: g.width + 2, height: g.height + 2, rx: 2.5 }),
-      m.tiles.map((t) => svg('rect', { class: ['veh-b', t.side, t.empty && 'is-empty', t.min && 'is-min', t.max && 'is-max'], ...t.rect, rx: g.pitch > 6 ? 1.5 : 0.4, vars: { '--k': t.side ? t.k.toFixed(3) : null } },
-        svg('title', null, t.empty ? `Brick ${t.n}: no reading` : `Brick ${t.n}: ${v4(t.x)} V`))),
-      cellsOn ? svg('rect', { class: 'veh-cells', x: g.x, y: g.y, width: g.width, height: g.height, fill: `url(#${patternId(i)})` }) : null);
+      m.tiles.map((t) => [svg('rect', { class: ['veh-b', t.side, t.empty && 'is-empty', t.min && 'is-min', t.max && 'is-max'], ...t.rect, rx: g.pitch > 6 ? 1.5 : 0.4, vars: { '--k': t.side ? t.k.toFixed(3) : null } },
+        svg('title', null, t.empty ? `Brick ${t.n}: no reading` : `Brick ${t.n}: ${v4(t.x)} V`)),
+      // the rings over a brick that has a reading, as on the Pack card: none over an empty brick, nor across a lowest / highest outline
+      cellsOn && ringRect(t) ? svg('rect', { class: 'veh-cells', ...ringRect(t), fill: `url(#${patternId(i)})` }) : null]));
   }) : [];
   const patterns = cellsOn ? svg('defs', null, pack.modules.map((m, i) => {
     const g = m.geometry, cw = g.width / 6, r = Math.min(cw, g.pitch / 2) * 0.36;

@@ -60,6 +60,29 @@ export function packLayout(count, orient = DEFAULT_ORIENT) {
   return { kind: 'modules', id, title, count, across, cells, level, sure, mark, modules, orient: o };
 }
 
+/**
+ * The bricks in the order they are drawn: module after module as `layout` (packLayout's) lays them out, each from the
+ * front. For the default numbering that is 1 to N; with "Brick 1 at: Rear" or "Right to left" it is not. Any other
+ * count is a plain grid in series order.
+ */
+export function drawnOrder(layout) {
+  if (layout?.kind === 'modules') return layout.modules.flatMap((m) => m.bricks);
+  return Array.from({ length: Math.max(0, layout?.n | 0) }, (_, i) => i + 1);
+}
+
+/**
+ * Where a key takes the reader from brick `n`, in the order the bricks are drawn (`drawnOrder`'s), so a key goes the way
+ * the map does whatever the numbering: Down and Right to the brick drawn next, Up and Left to the one drawn before,
+ * Home and End to the first and the last drawn. Null when the key is not one of these, `n` is not on the map, or there is
+ * no brick that way (the first has none before it).
+ */
+export function arrowTarget(order, n, key) {
+  const i = order.indexOf(n);
+  if (i < 0) return null;
+  const to = { ArrowUp: i - 1, ArrowLeft: i - 1, ArrowDown: i + 1, ArrowRight: i + 1, Home: 0, End: order.length - 1 }[key];
+  return to != null && to >= 0 && to < order.length ? order[to] : null;
+}
+
 /** The words of the two orientation choices for `layout` (a pack lying across has no left or right to number its modules by). */
 export function orientWords(layout) {
   const across = !!layout?.across;

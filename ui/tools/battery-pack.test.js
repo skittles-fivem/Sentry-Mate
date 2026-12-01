@@ -449,7 +449,42 @@ test('the keyboard: the tiles are one tab stop, the arrows move along the series
   } finally { await browser.close(); await server.stop(); }
 });
 
-test('a delta that changes nothing the card shows draws nothing again; a new state does', { skip, timeout: 180000 }, async () => {
+test('the keyboard follows the drawn order once the numbering is changed: Down goes to the brick drawn below, Right to the module drawn to the right', { skip, timeout: 180000 }, async () => {
+  const server = await devServer();
+  const browser = await playwright.chromium.launch();
+  try {
+    const { page, context, errors } = await open(browser, server.origin, 'c1');
+    const at = async () => (await page.locator('.pk-read').innerText()).match(/^Brick (\d+): /)?.[1];
+    // brick 1 at the rear: module 1 is drawn 23 down to 1, so Down from brick 10 reaches brick 9 and Up brick 11
+    await page.getByLabel('Brick 1 at').selectOption('rear');
+    await page.locator('.pk-b[data-n="10"]').focus();
+    assert.equal(await at(), '10');
+    await page.keyboard.press('ArrowDown');
+    assert.equal(await at(), '9');
+    await page.keyboard.press('ArrowUp');
+    await page.keyboard.press('ArrowUp');
+    assert.equal(await at(), '11');
+    await page.keyboard.press('Home');
+    assert.equal(await at(), '23', 'Home is the first brick drawn');
+    await page.keyboard.press('ArrowUp');
+    assert.equal(await at(), '23', 'nothing is drawn before it');
+    await page.keyboard.press('End');
+    assert.equal(await at(), '74', 'End is the last brick drawn');
+    // modules numbered right to left: the last brick of the module drawn first goes on to the module drawn to its right
+    await page.getByLabel('Brick 1 at').selectOption('front');
+    await page.getByLabel('Modules numbered').selectOption('rtl');
+    await page.locator('.pk-b[data-n="96"]').focus();
+    assert.equal(await at(), '96');
+    await page.keyboard.press('ArrowRight');
+    assert.equal(await at(), '49', 'the module to its right is module 3, drawn next');
+    await page.keyboard.press('ArrowLeft');
+    assert.equal(await at(), '96');
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally { await browser.close(); await server.stop(); }
+});
+
+test('a delta that changes nothing the card shows draws nothing again; a new state does',{ skip, timeout: 180000 }, async () => {
   const server = await devServer(['--freeze-clock', '--now-scene', 'asleep']);
   const browser = await playwright.chromium.launch();
   try {

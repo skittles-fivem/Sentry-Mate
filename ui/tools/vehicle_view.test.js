@@ -291,3 +291,24 @@ test('the list says the pack in numbers: the average, the spread, the extremes, 
   assert.deepEqual(rest(full()).map((r) => r.label), ['Cabin · set', 'Outside']);
   assert.deepEqual(rest(full({ setpoint_left_c: null, setpoint_right_c: null })).map((r) => r.label), ['Cabin', 'Outside']);
 });
+
+test('the ring texture goes over a brick that has a reading only, and stays off the lowest and highest brick’s outline', async () => {
+  const { packView, ringRect } = await import(MODULE);
+  const full96 = brickPack(96, { 37: -0.008, 14: 0.008 });
+  const p = packView(full({ bricks: { ...full96, v: full96.v.map((x, i) => (i === 4 ? null : x)) } }));
+  const tiles = p.modules.flatMap((m) => m.tiles);
+  const empty = tiles.find((t) => t.empty);
+  assert.equal(empty.n, 5);
+  assert.equal(ringRect(empty), null, 'a brick with no reading has no rings, as on the Pack card');
+  const plain = tiles.find((t) => !t.empty && !t.min && !t.max);
+  assert.deepEqual(ringRect(plain), plain.rect, 'a brick with a reading: its own rect');
+  const marked = tiles.filter((t) => t.min || t.max);
+  assert.ok(marked.length > 0);
+  for (const t of marked) {
+    const r = ringRect(t);
+    assert.ok(r.x > t.rect.x && r.y > t.rect.y && r.x + r.width < t.rect.x + t.rect.width && r.y + r.height < t.rect.y + t.rect.height, `brick ${t.n}: inside its outline`);
+    assert.ok(Math.abs(r.x - t.rect.x - 0.8) < 1e-9 && Math.abs(r.width - (t.rect.width - 1.6)) < 1e-9, 'in by half the 1.6 outline');
+  }
+  assert.equal(tiles.filter((t) => ringRect(t)).length, 95, 'one overlay per brick with a reading');
+  assert.equal(ringRect(null), null);
+});

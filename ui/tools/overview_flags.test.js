@@ -70,6 +70,8 @@ function cards() {
     modules: [...(vp ? vp.querySelectorAll('.veh-module') : [])].map((g) => ({ number: Number(g.dataset.module), bricks: [...g.querySelectorAll('rect.veh-b')].map((r) => Number(/\d+/.exec(r.querySelector('title').textContent)[0])) })),
     layout: vp?.querySelector('.veh-pack')?.dataset.layout ?? null,
     cellPatterns: vp ? vp.querySelectorAll('pattern').length : 0,
+    ringRects: vp ? vp.querySelectorAll('rect.veh-cells').length : 0,
+    emptyBricks: vp ? vp.querySelectorAll('rect.veh-b.is-empty').length : 0,
     packNote: norm(vp?.querySelector('.veh-packnote')?.textContent ?? ''),
     floor: !!vp?.querySelector('.veh-floor'),
     packStale: !!vp?.querySelector('.veh-pack.is-stale'),
@@ -133,6 +135,7 @@ test('awake: the Vehicle view draws the parts, the pack and the list; a Model Y 
     assert.deepEqual(y.drawing.modules.map((m) => m.bricks.length), [23, 25, 25, 23]);
     assert.deepEqual(y.drawing.modules.flatMap((m) => m.bricks), Array.from({ length: 96 }, (_, i) => i + 1));
     assert.equal(y.drawing.cellPatterns, 4);
+    assert.equal(y.drawing.ringRects, y.drawing.strips - y.drawing.emptyBricks, 'the rings over each brick that has a reading, none over an empty one');
     assert.match(y.drawing.packNote, /^Pack drawn as the Model 3 and Model Y 2170 pack; the bricks are numbered as chosen for this car on the Battery page\.$/);
     assert.ok(y.drawing.floor && !y.drawing.packStale);
     assert.equal(y.drawing.brake, BRAKE);
@@ -218,7 +221,7 @@ test('parked with Sentry on, only the vehicle bus awake: the vehicle-bus values 
     assert.match(r.rows['Front left'], /^12 °C · /);
     assert.match(r.rows['Rear right'], /^13 °C · /);
     assert.ok(!('Battery inlet' in r.rows), JSON.stringify(Object.keys(r.rows)));
-    assert.match(r.rows['Cabin · set'] || '', / · 21 °C$/);
+    assert.match(r.rows['Cabin · set'] || '', / · 21\.0 °C$/);
     assert.ok(!('Charge port' in r.pins), 'the port is closed: no pin temperatures');
     assert.equal(r.drawing.strips, 96);
     assert.ok(!r.drawing.packStale && r.drawing.oldParts === 0);

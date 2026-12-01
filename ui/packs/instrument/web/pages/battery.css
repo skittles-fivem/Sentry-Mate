@@ -313,7 +313,7 @@
 @container page (min-width: 60rem) {
   /* the readout, the key, the choices and the notes stay in view beside a tall pack (the 110 pack is long) */
   .pk-body { grid-template-columns: minmax(0, round(30rem, var(--e))) minmax(0, 1fr); column-gap: round(2rem, var(--e)); }
-  .pk-side { display: flex; flex-direction: column; gap: round(0.875rem, var(--e)); position: sticky; top: round(1rem, var(--e)); align-self: start; min-width: 0; order: 3; }
+  .pk-side { display: flex; flex-direction: column; gap: round(0.875rem, var(--e)); position: sticky; top: calc(var(--topbar-h) + round(1rem, var(--e))); align-self: start; min-width: 0; order: 3; }
   .pk-pack { align-self: start; }
 }
 @container page (max-width: 50rem) { .pk-sum { grid-template-columns: repeat(3, minmax(0, 1fr)); } }

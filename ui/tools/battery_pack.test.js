@@ -217,3 +217,48 @@ test('brickTones matches the old tile rules: the card and the Overview draw each
   assert.deepEqual(brickTones(null).tiles, []);
   assert.deepEqual(brickTones({ v: [3.9, 3.91] }).tiles.map((x) => x.n), [1, 2], 'no count: as many as sent');
 });
+
+test('the arrows go the way the map is drawn: the drawn order is the numbering’s, whatever the choices', async () => {
+  const { packLayout, drawnOrder, arrowTarget } = await import(MODULE);
+  const seq = (n) => Array.from({ length: n }, (_, i) => i + 1);
+  // the default numbering is drawn 1 to N, so the arrows step by the brick number as before
+  const d = drawnOrder(packLayout(96));
+  assert.deepEqual(d, seq(96));
+  assert.equal(arrowTarget(d, 10, 'ArrowDown'), 11);
+  assert.equal(arrowTarget(d, 10, 'ArrowRight'), 11);
+  assert.equal(arrowTarget(d, 10, 'ArrowUp'), 9);
+  assert.equal(arrowTarget(d, 10, 'ArrowLeft'), 9);
+  assert.equal(arrowTarget(d, 23, 'ArrowDown'), 24, 'the end of a module goes on to the next module');
+  assert.equal(arrowTarget(d, 50, 'Home'), 1);
+  assert.equal(arrowTarget(d, 50, 'End'), 96);
+  assert.equal(arrowTarget(d, 1, 'ArrowUp'), null, 'nothing before the first');
+  assert.equal(arrowTarget(d, 96, 'ArrowDown'), null, 'nothing after the last');
+  // brick 1 at the rear: each module is drawn highest first, so Down (the next one drawn, lower on the map) is the lower number
+  const rear = drawnOrder(packLayout(96, { start: 'rear', order: 'ltr' }));
+  assert.deepEqual(rear.slice(0, 3), [23, 22, 21]);
+  assert.equal(arrowTarget(rear, 10, 'ArrowDown'), 9, 'drawn below brick 10 is brick 9');
+  assert.equal(arrowTarget(rear, 10, 'ArrowUp'), 11, 'drawn above brick 10 is brick 11');
+  assert.equal(arrowTarget(rear, 1, 'ArrowDown'), 48, 'the bottom of module 1 goes on to the top of module 2, which is drawn to its right');
+  assert.equal(arrowTarget(rear, 23, 'ArrowUp'), null, 'the top of the first module drawn');
+  assert.equal(arrowTarget(rear, 60, 'Home'), 23, 'Home is the first brick drawn');
+  assert.equal(arrowTarget(rear, 60, 'End'), 74, 'End is the last brick drawn');
+  // modules numbered right to left: Right from the last brick of a module reaches the module drawn on its right (the lower number)
+  const rtl = drawnOrder(packLayout(96, { start: 'front', order: 'rtl' }));
+  assert.deepEqual(rtl.slice(0, 2), [74, 75], 'module 4 is drawn first, at the left');
+  assert.equal(arrowTarget(rtl, 96, 'ArrowRight'), 49, 'the right of module 4 is module 3, whose first brick is 49');
+  assert.equal(arrowTarget(rtl, 49, 'ArrowLeft'), 96);
+  // every brick is reached once by stepping forward through any numbering, and back again
+  for (const o of [{ start: 'rear', order: 'rtl' }, { start: 'rear', order: 'ltr' }, { start: 'front', order: 'rtl' }]) {
+    for (const count of [96, 106, 108, 110, 92]) {
+      const order = drawnOrder(packLayout(count, o)), seen = [order[0]];
+      for (let n = arrowTarget(order, order[0], 'ArrowDown'); n != null; n = arrowTarget(order, n, 'ArrowDown')) seen.push(n);
+      assert.deepEqual(seen, order, `${count} ${JSON.stringify(o)}`);
+      assert.deepEqual([...order].sort((a, b) => a - b), seq(count), 'each brick once');
+    }
+  }
+  // a pack with no published layout is the plain grid in series order; other keys and bricks that are not there do nothing
+  assert.deepEqual(drawnOrder(packLayout(64)), seq(64));
+  assert.equal(arrowTarget(d, 10, 'a'), null);
+  assert.equal(arrowTarget(d, 200, 'ArrowDown'), null);
+  assert.deepEqual(drawnOrder(null), []);
+});

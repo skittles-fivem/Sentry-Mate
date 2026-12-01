@@ -259,6 +259,20 @@ export function packGeometry(layout) {
   });
 }
 
+/** Half the width of the outline the lowest and the highest brick are drawn with (car.css `.veh-b.is-min` and `.is-max`: 1.6). */
+const OUTLINE_HALF = 0.8;
+
+/**
+ * Where the ring texture of a round-cell pack goes over a brick `tile` (one of packView's, with its `rect`): `null` for
+ * a brick with no reading, as the Pack card draws none there; else its rect, drawn in by half the outline's width on the
+ * lowest and the highest brick so the texture stays off the stroke.
+ */
+export function ringRect(tile) {
+  if (!tile || tile.empty || !tile.rect) return null;
+  const { x, y, width, height } = tile.rect, d = tile.min || tile.max ? Math.min(OUTLINE_HALF, width / 4, height / 4) : 0;
+  return { x: x + d, y: y + d, width: width - 2 * d, height: height - 2 * d };
+}
+
 /**
  * The pack as the drawing shows it: null when the car sent no bricks (a legacy Model S/X or an API-only car has none:
  * no pack is drawn); else `{ kind, at, tones, layout, modules }`. `kind` is 'modules' for a pack whose layout is known
