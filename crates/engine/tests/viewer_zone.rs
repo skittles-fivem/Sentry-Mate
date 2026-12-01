@@ -159,3 +159,18 @@ fn a_storage_cursor_made_in_one_viewers_zone_is_refused_in_anothers() {
         assert!(fields.contains_key("after"), "{fields:?}");
     }
 }
+
+#[test]
+fn a_cars_statistics_say_the_viewers_zone_at_the_top_as_on_each_row() {
+    let k = kit();
+    // 11:30 PM UTC on the 12th: 12:30 PM on the 13th in Auckland, 3:30 PM on the 12th in Los Angeles
+    k.db.upsert(k.car, &[dc_charge(k.car, D0 + 47 * H / 2)]).unwrap();
+    let period = query::Period { from_ms: Some(D0 - DAY), to_ms: Some(D0 + 3 * DAY) };
+    for (zone, want) in [(Some(AUCKLAND), AUCKLAND), (Some(LOS_ANGELES), LOS_ANGELES), (None, CHICAGO)] {
+        let e = k.engine.for_viewer(zone);
+        let s = query::reports::car_statistics(&e, k.car, "day", &period, &query::Paging::default()).unwrap();
+        assert_eq!(s.time_zone, want, "the answer's zone");
+        assert!(!s.body.items.is_empty());
+        assert!(s.body.items.iter().all(|r| r.time_zone == want), "each row's zone: {:?}", s.body.items);
+    }
+}

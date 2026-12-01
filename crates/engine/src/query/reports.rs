@@ -556,7 +556,7 @@ pub fn statistics(
     Ok(Statistics { period: word, cars: Some(cars.iter().map(|&c| CarRef(c)).collect()), items, next })
 }
 
-/// `/cars/{car}/statistics`: [`statistics`] of one car, with its zone.
+/// `/cars/{car}/statistics`: [`statistics`] of one car, with the zone its days are in (the viewer's, else the car's).
 pub fn car_statistics(
     e: &Engine,
     car: CarId,
@@ -567,7 +567,7 @@ pub fn car_statistics(
     let c = car_of(e, car)?;
     let mut s = statistics(e, &[car], period_kind_s, period, paging)?;
     s.cars = None;
-    Ok(scoped(&c, s))
+    Ok(super::scoped_days(e, &c, s))
 }
 
 // ---------------------------------------------------------------- /mileage

@@ -114,6 +114,7 @@ async fn drive_days(c: &mut Client, car: &str) -> (Vec<(String, u64)>, Value) {
     days.sort();
     let zones: std::collections::BTreeSet<String> = rows.iter().map(|x| x["time_zone"].to_string()).collect();
     assert_eq!(zones.len(), 1, "every row in one zone: {zones:?}");
+    assert_eq!(st["time_zone"], rows[0]["time_zone"], "the answer's zone is its rows'");
     (days, rows[0]["time_zone"].clone())
 }
 
