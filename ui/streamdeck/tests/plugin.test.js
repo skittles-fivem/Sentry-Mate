@@ -299,6 +299,9 @@ test('the key picker lists the stats of stats.js, each once', () => {
   }
   const html = fs.readFileSync(path.join(DIR, 'pi.html'), 'utf8');
   assert.ok(html.indexOf('stats.js') < html.indexOf('pi.js') && html.indexOf('link.js') < html.indexOf('pi.js'));
+  // the battery's coolant inlet right after the battery's own temperature
+  assert.equal(ids.indexOf('batteryInletTemp'), ids.indexOf('batteryTemp') + 1);
+  assert.equal(Object.fromEntries(DECK_STATS).batteryInletTemp, 'Battery inlet');
   // no position on this link, ever
   assert.ok(!ids.some((id) => /lat|lon|location|place|address|elevation|heading/i.test(id)));
 });

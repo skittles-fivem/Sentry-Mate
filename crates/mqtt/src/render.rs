@@ -84,6 +84,8 @@ pub enum Field {
     ChargeKind,
     EnergyRemaining,
     BatteryTemp,
+    /// The coolant at the battery's inlet (CAN only).
+    BatteryInletTemp,
     OutsideTemp,
     InsideTemp,
     TireFrontLeft,
@@ -194,7 +196,7 @@ pub enum Field {
 }
 
 impl Field {
-    pub const COUNT: usize = 85;
+    pub const COUNT: usize = 86;
     pub const ALL: [Field; Field::COUNT] = [
         Field::State,
         Field::Driving,
@@ -208,6 +210,7 @@ impl Field {
         Field::ChargeKind,
         Field::EnergyRemaining,
         Field::BatteryTemp,
+        Field::BatteryInletTemp,
         Field::OutsideTemp,
         Field::InsideTemp,
         Field::TireFrontLeft,
@@ -298,6 +301,7 @@ impl Field {
             Field::ChargeKind => "charge_kind",
             Field::EnergyRemaining => "energy_remaining",
             Field::BatteryTemp => "battery_temp",
+            Field::BatteryInletTemp => "battery_inlet_temp",
             Field::OutsideTemp => "outside_temp",
             Field::InsideTemp => "inside_temp",
             Field::TireFrontLeft => "tire_pressure_fl",
@@ -471,6 +475,7 @@ pub fn field_payload(layout: &Layout, field: Field, now: &Now, place: Option<&st
         Field::ChargeKind => s.charge_kind.map(|k| kind_text(k).to_string()),
         Field::EnergyRemaining => text(s.energy_remaining_kwh, 2),
         Field::BatteryTemp => text(s.battery_temp_c.map(|v| u.temperature(v)), 1),
+        Field::BatteryInletTemp => text(x.battery_inlet_c.map(|v| u.temperature(v)), 1),
         Field::OutsideTemp => text(s.outside_temp_c.map(|v| u.temperature(v)), 1),
         Field::InsideTemp => text(s.inside_temp_c.map(|v| u.temperature(v)), 1),
         Field::TireFrontLeft => tire(0),
@@ -886,6 +891,7 @@ pub(crate) mod tests {
                 charging: Some(false),
                 lv_voltage_v: Some(13.456),
                 tpms_bar: [Some(2.9), Some(2.875), None, Some(3.0)],
+                extra: model::SampleExtra { battery_inlet_c: Some(22.375), ..Default::default() },
                 ..Sample::default()
             },
         }
@@ -911,6 +917,7 @@ pub(crate) mod tests {
         assert_eq!(p("power").as_deref(), Some("-0.3"));
         assert_eq!(p("energy_remaining").as_deref(), Some("58.12"));
         assert_eq!(p("battery_temp").as_deref(), Some("21"));
+        assert_eq!(p("battery_inlet_temp").as_deref(), Some("22.4"));
         assert_eq!(p("outside_temp").as_deref(), Some("-3.4"));
         assert_eq!(p("tire_pressure_fl").as_deref(), Some("2.9"));
         assert_eq!(p("tire_pressure_fr").as_deref(), Some("2.88"));
@@ -957,6 +964,7 @@ pub(crate) mod tests {
         assert_eq!(p("range"), "250"); // 402.3 km
         assert_eq!(p("odometer"), "7671.2"); // 12,345.67 km
         assert_eq!(p("battery_temp"), "69.9"); // 21.04 °C
+        assert_eq!(p("battery_inlet_temp"), "72.3"); // 22.375 °C
         assert_eq!(p("outside_temp"), "25.9"); // -3.4 °C
         assert_eq!(p("tire_pressure_fl"), "42.1"); // 2.9 bar
         assert_eq!(p("soc"), "80.5", "percentages don't change");

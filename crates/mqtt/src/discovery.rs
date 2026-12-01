@@ -104,6 +104,7 @@ const ENTITIES: &[Entity] = &[
     text(Field::ChargeKind, "Charger", "mdi:ev-plug-type2", &["ac", "dc"]),
     sensor(Field::EnergyRemaining, "Energy remaining", "energy_storage", Unit::Energy),
     sensor(Field::BatteryTemp, "Battery temperature", "temperature", Unit::Temperature),
+    sensor(Field::BatteryInletTemp, "Battery inlet temperature", "temperature", Unit::Temperature),
     sensor(Field::OutsideTemp, "Outside temperature", "temperature", Unit::Temperature),
     sensor(Field::InsideTemp, "Inside temperature", "temperature", Unit::Temperature),
     sensor(Field::TireFrontLeft, "Tire pressure front left", "pressure", Unit::Pressure),

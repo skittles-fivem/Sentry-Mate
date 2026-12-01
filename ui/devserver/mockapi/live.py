@@ -367,6 +367,9 @@ def _now_object(app, car_id, t):
         "odometer_km": W(odo if odo is None else round(odo, 3), ts),
         "outside_c": W(vals.get("outside_c"), ts), "cabin_c": W(vals.get("cabin_c"), ts),
         "battery_c": W(vals.get("battery_c"), ts),
+        # the coolant at the battery's inlet: CAN only (0x321), a little under the pack while it is cooled
+        "battery_inlet_c": None if seg.source != "can" or vals.get("battery_c") is None
+        else W(round(vals["battery_c"] - (1.5 if driving else 0.5), 1), ts),
         "setpoint_left_c": W(vals.get("setpoint_left_c"), ts), "setpoint_right_c": W(vals.get("setpoint_right_c"), ts),
         "lv_v": W(vals.get("lv_v"), ts),
         # the pack's voltage and current (the BMS on the CAN bus; current positive into the pack)
@@ -393,8 +396,8 @@ def now_scene(obj, scene):
     `parked-sentry`: parked with Sentry on, only its vehicle bus awake: the doors, modes, display, accessory power and
     parking brake (all vehicle-bus messages) current. `asleep`: both buses asleep for 2 hours, Sentry off: the flags
     are the last ones sent when the car fell asleep, older than the newest values (the battery's, from its last log).
-    `never-seen`: as parked-sentry, from a car that never sent its display, accessory power or parking brake (no such
-    message in its logs: the server's flags are null)."""
+    `never-seen`: as parked-sentry, from a car that never sent its display, accessory power, parking brake or battery
+    coolant inlet (no such message in its logs: the server's values are null)."""
     ts = obj["at_ms"]
     gone = ts - 2 * HOUR
     obj.update(state="parked", since_ms=ts - 3 * HOUR, driving=False, drive=None,
@@ -409,6 +412,8 @@ def now_scene(obj, scene):
     f.update(sentry=W(True, ts), sentry_event_guess=W(False, ts), user_present=W(False, ts), climate=W("off", ts),
              keep_climate=W("off", ts), trunk=W(False, ts), frunk=W(False, ts), charge_port_open=W(False, ts),
              display_on=W(False, ts), accessory_power=W(False, ts), parking_brake=W(True, ts))
+    # the battery's coolant inlet (0x321) is a vehicle-bus message too: current while that bus is awake
+    obj["battery_inlet_c"] = W(18.5, ts)
     if scene == "asleep":
         obj.update(state="asleep", since_ms=gone, awake_reasons=[],
                    buses=[{"bus": "vehicle", "awake": False, "at_ms": gone}, {"bus": "chassis", "awake": False, "at_ms": gone}])
@@ -422,8 +427,10 @@ def now_scene(obj, scene):
                     old(v)
         old(f)
         f.update(sentry=W(False, gone), sentry_event_guess=None)
+        obj["battery_inlet_c"] = W(18.5, gone)
     if scene == "never-seen":
         f.update(display_on=None, accessory_power=None, parking_brake=None)
+        obj["battery_inlet_c"] = None
     c = obj["charge"]
     for k in list(c):
         if isinstance(c[k], dict) and set(c[k]) == {"value", "at_ms"}:

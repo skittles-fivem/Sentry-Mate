@@ -816,6 +816,9 @@ pub struct SampleExtra {
     /// The electric parking brake engaged (the rear calipers' own state, 0x288 / 0x228).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parking_brake: Option<bool>,
+    /// The coolant's temperature at the battery's inlet, °C (0x321 `VCFRONT_tempCoolantBatInlet`, vehicle bus).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub battery_inlet_c: Option<f64>,
     /// Keep climate on: `off`, `on`, `dog` or `camp` (the DBC's PARTY).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_climate: Option<String>,

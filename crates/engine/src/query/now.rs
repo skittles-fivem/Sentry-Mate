@@ -160,6 +160,8 @@ pub struct NowView {
     pub outside_c: Option<V<f64>>,
     pub cabin_c: Option<V<f64>>,
     pub battery_c: Option<V<f64>>,
+    /// The coolant at the battery's inlet (CAN only: no API input sends it), °C, last known with its time.
+    pub battery_inlet_c: Option<V<f64>>,
     pub setpoint_left_c: Option<V<f64>>,
     pub setpoint_right_c: Option<V<f64>>,
     pub lv_v: Option<V<f64>>,
@@ -964,6 +966,7 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
         outside_c: vf(s.outside_temp_c, 1, t("outside_temp_c")),
         cabin_c: vf(s.inside_temp_c, 1, t("inside_temp_c")),
         battery_c: vf(s.battery_temp_c, 1, t("battery_temp_c")),
+        battery_inlet_c: vf(s.extra.battery_inlet_c, 1, t("extra.battery_inlet_c")),
         setpoint_left_c: None,
         setpoint_right_c: None,
         lv_v: vf(s.lv_voltage_v, 2, t("lv_voltage_v")),

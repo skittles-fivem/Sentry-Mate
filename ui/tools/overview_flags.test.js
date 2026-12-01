@@ -1,6 +1,6 @@
 // The Overview's "Doors and modes" card and its neighbours in Chromium on the dev API server: every field shows a real
 // value or is left out, never a bare dash. A value the car does not send now (asleep) is its last known with its age;
-// one the car has never sent is left out; "Sentry event (guess)" shows only while Sentry is on; a Model Y's trunk is its liftgate (one row, "Liftgate"), a Model 3's is "Trunk".
+// one the car has never sent is left out (the Temperatures card's battery coolant inlet too); "Sentry event (guess)" shows only while Sentry is on; a Model Y's trunk is its liftgate (one row, "Liftgate"), a Model 3's is "Trunk".
 // Run: node --test ui/tools/overview_flags.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -46,7 +46,11 @@ function cards() {
     if (!p) continue;
     for (const el of p.querySelectorAll('*')) if (!el.children.length && /^[—–-]$/.test(el.textContent.trim())) dashes.push(`${t}: ${el.parentElement.textContent.trim().slice(0, 60)}`);
   }
-  return { flags, dashes, found: !!doors };
+  // the Temperatures card: each row's label → its reading
+  const temps = {};
+  const tp = panelOf('Temperatures');
+  for (const row of tp ? tp.querySelectorAll('.temp-row') : []) temps[row.querySelector('.temp-label').textContent.trim()] = row.querySelector('.temp-val').textContent.replace(/\s+/g, ' ').trim();
+  return { flags, temps, dashes, found: !!doors };
 }
 
 async function overview(browser, origin, car, viewport = { width: 1440, height: 900 }) {
@@ -73,6 +77,9 @@ test('awake: a Model Y has one Liftgate row, a Model 3 one Trunk row, and no car
     const y = await overview(browser, server.origin, 'c1');
     assert.ok('Liftgate' in y.flags && !('Trunk' in y.flags), `Model Y: ${JSON.stringify(Object.keys(y.flags))}`);
     assert.deepEqual(y.dashes, []);
+    // the battery's coolant inlet under the battery's own temperature, in the viewer's units
+    assert.deepEqual(Object.keys(y.temps), ['Outside', 'Cabin', 'Battery', 'Battery inlet'], JSON.stringify(y.temps));
+    assert.match(y.temps['Battery inlet'], /^-?\d+(\.\d)? °C$/);
     const three = await overview(browser, server.origin, 'c2', { width: 390, height: 844 });
     assert.ok('Trunk' in three.flags && !('Liftgate' in three.flags), `Model 3: ${JSON.stringify(Object.keys(three.flags))}`);
     assert.deepEqual(three.dashes, []);
@@ -94,6 +101,7 @@ test('parked with Sentry on, only the vehicle bus awake: the vehicle-bus values 
     assert.equal(r.flags['Accessory power'], 'Off');
     assert.equal(r.flags.Liftgate, 'Closed');
     assert.equal(r.flags.Cable, 'Plugged in');
+    assert.equal(r.temps['Battery inlet'], '18.5 °C');
     assert.deepEqual(r.dashes, []);
   } finally { await server.stop(); await browser.close(); }
 });
@@ -107,6 +115,7 @@ test('asleep: the flags are the last ones sent, each with its age, and no Sentry
     for (const k of ['Parking brake', 'Centre display', 'Accessory power', 'Sentry', 'Liftgate', 'Front left door']) assert.match(r.flags[k] || '', age, `${k}: ${JSON.stringify(r.flags)}`);
     assert.match(r.flags['Parking brake'], /^On ·/);
     assert.match(r.flags.Sentry, /^Off ·/);
+    assert.match(r.temps['Battery inlet'], /^18\.5 °C · 2 h( \d+ min)? ago$/);
     assert.ok(!('Sentry event (guess)' in r.flags), JSON.stringify(r.flags));
     assert.deepEqual(r.dashes, []);
   } finally { await server.stop(); await browser.close(); }
@@ -119,6 +128,7 @@ test('never seen: the display, accessory power and parking brake are left out, n
     for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
       const r = await overview(browser, server.origin, 'c1', viewport);
       for (const k of ['Centre display', 'Accessory power', 'Parking brake']) assert.ok(!(k in r.flags), `${k}: ${JSON.stringify(r.flags)}`);
+      assert.ok(!('Battery inlet' in r.temps) && 'Battery' in r.temps, JSON.stringify(r.temps));
       assert.equal(r.flags['Sentry event (guess)'], 'None');
       assert.deepEqual(r.dashes, []);
     }

@@ -385,6 +385,7 @@ impl SampleBuilder {
             display_on: flag(Field::Display),
             accessory_power: flag(Field::AccessoryPower),
             parking_brake: flag(Field::ParkBrake),
+            battery_inlet_c: num(Field::BattInletTemp),
             keep_climate: word(Field::KeepClimate, &KEEP_CLIMATE),
             door_fl: flag(Field::DoorFl),
             door_fr: flag(Field::DoorFr),

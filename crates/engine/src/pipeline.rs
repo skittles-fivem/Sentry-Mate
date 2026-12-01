@@ -2081,6 +2081,7 @@ fn overlay(
         display_on,
         accessory_power,
         parking_brake,
+        battery_inlet_c,
         door_fl,
         door_fr,
         door_rl,

@@ -546,7 +546,9 @@ export async function mount(ctx) {
       h('div', { class: 'temp-rows' },
         [['Outside', n.outside_c, null, ['summary.stat.outside_temp', 'overview.stat.outside_temp']],
           ['Cabin', n.cabin_c, [18, 24], ['summary.stat.inside_temp', 'overview.stat.inside_temp']],
-          ['Battery', n.battery_c, br.band, null]].map(([l, pair, band, cv]) => {
+          ['Battery', n.battery_c, br.band, null],
+          // the coolant at the battery's inlet (CAN only): left out when the car never sent it
+          n.battery_inlet_c ? ['Battery inlet', n.battery_inlet_c, br.band, null] : null].filter(Boolean).map(([l, pair, band, cv]) => {
           const battery = l === 'Battery';
           const high = battery && batteryHigh(val(pair), br);
           // the snowflake while the battery is cold (only beside its temperature: never on the gauge)
