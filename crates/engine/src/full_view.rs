@@ -9,8 +9,9 @@
 //!
 //! - its cars are theirs, in the run's order; it began when the first of them was taken in, for that ask's reason,
 //!   and its causes are their cars' asks;
-//! - while another car is under way, their next car waits for its turn (`queued`, its counts those of their cars
-//!   done so far), as a run of theirs waits for the server's one worker; once their last car is done, their run is
+//! - while another car is under way, or keeps its turn put off or paused, their next car waits for its turn
+//!   (`queued`, its counts those of their cars done so far), as a run of theirs waits for the server's one worker:
+//!   that their car waits its turn is all they read of the cars before it; once their last car is done, their run is
 //!   done (when that car was), whatever the run goes on with;
 //! - a car of theirs taken in after the last of theirs ended starts another run of theirs ([`segments`]): what came
 //!   before it is a past run, in their history, as it would be;

@@ -62,9 +62,10 @@ thing that does that, how far each one reaches, and the server updates that chan
   they took.
 - **Put off when you choose.** A new version's full rebuild starts after its grace by itself, unless an admin starts
   it now, puts it off until tonight (02:00, the server's time zone) or pauses it (its progress kept); any full
-  rebuild can also be cancelled. A pause or "tonight" is of the cars still to do when it was chosen: a car asked for
-  afterwards waits none of it and goes first (the car under way then starts again from its copy once it goes on),
-  and an admin's ask for a paused car has that car go now, the others staying paused.
+  rebuild can also be cancelled. A pause or "tonight" is of the cars still to do when it was chosen, and the car
+  whose turn it is keeps its turn while it waits (its progress kept): a car asked for afterwards waits none of it of
+  its own but waits for its turn behind it (queued), and an admin's ask for a paused car ends that car's wait alone
+  (it goes when its turn comes), the others staying paused.
 - **A GPS layout change goes a day at a time.** Its logs are decoded again one after the other, a day of them
   (UTC) at a time under the car's lock: their records, samples, newest values and firmware notes are held in
   memory and written at the day's end, and the windows they change are rebuilt once, instead of after each log. The

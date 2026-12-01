@@ -86,8 +86,9 @@ fn asks_kept_while_a_run_was_cancelled_start_after_a_stop_between_its_end_and_th
 }
 
 /// An update to a new decoding cuts a run off: started again, the run takes its own cars out of date in again (a car
-/// it switched already made again), and no other car; the others are planned as with no run under way, each joining
-/// it held for the new version's grace (as a run of it alone would wait), seen so by an admin of that car alone.
+/// it switched already made again, waiting the new version's grace of its own), and no other car; the others are
+/// planned as with no run under way, each joining it held for the new version's grace (as a run of it alone would
+/// wait), seen so by an admin of that car alone.
 #[test]
 fn an_update_during_a_run_plans_the_other_cars_with_their_grace() {
     let k = kit();
@@ -112,14 +113,25 @@ fn an_update_during_a_run_plans_the_other_cars_with_their_grace() {
         for c in [901, 903] {
             e.set_car_version(c, "decode-0.rules-0.dbc-00000000").unwrap();
         }
+        let at = engine::now_ms();
         e.full_resume_for_tests();
-        // (901 taken in again waits none of the pause, which was of the cars still to do then: it may go first)
+        // 901 taken in again waits none of the pause (it was of the cars still to do then) but the new version's
+        // grace, as a run of it planned alone would; 902, paused, keeps its turn
         let r = e.full_rebuild_status().unwrap().unwrap();
-        assert_eq!((r.cars.iter().filter(|c| **c == 901).count(), r.cars.len()), (2, 3), "{r:#?}");
+        assert_eq!(r.cars, vec![901, 902, 901], "{r:#?}");
         let paused = r.parts.iter().find(|p| p.car == 902).and_then(|p| p.wait).map(|h| h.kind);
         assert_eq!(paused, Some(HoldKind::Paused), "902 still paused: {r:#?}");
+        let again = r.parts.last().unwrap();
+        assert_eq!((again.car, again.wait), (901, None), "{r:#?}");
+        let grace = again.hold.expect("901 taken in again waits its grace");
+        assert_eq!(grace.kind, HoldKind::Grace);
+        assert!(grace.until_ms.unwrap() >= at + e.full_rebuild_grace_ms(), "{grace:?}");
+        assert_eq!((r.car(), r.hold_now(at).map(|h| h.kind)), (Some(902), Some(HoldKind::Paused)), "{r:#?}");
+        // to an admin of 901 alone: a run of theirs planned by the new version, waiting its grace
+        let theirs = e.full_rebuild_seen(&|c| c == 901).unwrap().expect("their run");
+        assert_eq!(theirs.hold_now(at).map(|h| h.kind), Some(HoldKind::Grace), "{theirs:#?}");
         let r = e.full_rebuild_auto_plan(600_000).unwrap().expect("planned");
-        assert_eq!(r.cars.last(), Some(&903), "{r:#?}");
+        assert_eq!(r.cars, vec![901, 902, 901, 903], "{r:#?}");
         let part = r.parts.last().unwrap();
         assert_eq!(part.hold.map(|h| h.kind), Some(HoldKind::Grace), "{part:#?}");
         // to an admin of 903 alone: their run, waiting its grace (and the paused run of other cars is not theirs)

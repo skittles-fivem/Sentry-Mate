@@ -297,15 +297,15 @@ pub struct CarPart {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mended: bool,
     /// What holds its turn: a new version's grace when its ask joined a run under way, as a run of it planned alone
-    /// would wait (the run waits for it only when every car still to do waits its own: [`FullRecord::hold_now`];
-    /// else a car that waits none goes first, [`FullRecord::turn_at`]). Gone once an admin asks for the car or starts
-    /// the run now.
+    /// would wait (the run waits for it only when every car still to do waits: [`FullRecord::hold_now`]; else a car
+    /// that waits nothing goes first, [`FullRecord::turn_at`]). Gone once an admin asks for the car or starts the run
+    /// now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<Hold>,
     /// Put off until tonight or paused by an admin who sees every car while the car was still to do
-    /// ([`FullRecord::when_at`]), as a run of it alone would wait: it comes before its grace. A car taken in after
-    /// that waits none of it (it takes the turn: [`FullRecord::turn_at`], [`FullRecord::give_turn_at`]). Gone once
-    /// an admin asks for the car or starts the run now.
+    /// ([`FullRecord::when_at`]), as a run of it alone would wait: it comes before its grace. The car keeps its turn
+    /// while it waits (the run waits with it): a car taken in after that waits none of it of its own, but waits for
+    /// its turn behind it (queued). Gone once an admin asks for the car or starts the run now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<Hold>,
 }
@@ -584,8 +584,9 @@ impl FullRecord {
     /// causes noted on each car asked for. An admin's ask has each car asked for go on now (its grace, and a pause or
     /// a "tonight" an admin who sees every car put on it, end: never another car's). A new version's ask held
     /// (`hold`, its grace) holds the turns of the cars it adds, as a run of them planned alone would wait. A car
-    /// added waits nothing the run's other cars wait (a pause or a "tonight" is of the cars still to do when it was
-    /// chosen, [`FullRecord::when_at`]): a run of it alone would not wait for them.
+    /// added waits no pause or "tonight" of its own (those are of the cars still to do when chosen,
+    /// [`FullRecord::when_at`]), but its turn comes after the cars before it: one of them put off or paused keeps its
+    /// turn, and the car added waits for it (queued).
     pub fn take_in(
         &mut self,
         asks: Vec<(CarId, Vec<Cause>)>,
@@ -897,85 +898,50 @@ impl FullRecord {
         self.hold_now(now).is_some()
     }
 
-    /// What holds it at `now`: the cars still to do each waiting their own ([`CarPart::waits_at`]: put off or paused
-    /// before a new version's grace, what a run of each alone would say first; the one that ends first). The car
-    /// under way waits only what it was put off or paused for (its grace is behind it once its turn began). One of
-    /// them that does not wait has the turn ([`FullRecord::turn_at`], [`FullRecord::give_turn_at`]): a car never
-    /// waits behind another car's wait.
+    /// What holds it at `now`. The car whose turn it is (under way, or next) keeps its turn while it is put off or
+    /// paused ([`CarPart::wait`]): the run waits with it, and the cars after it wait for their turn (queued). Else
+    /// the car under way goes on (its grace is behind it once its turn began); one whose turn has not begun waits its
+    /// own grace only while every car still to do waits too (put off or paused, or its own grace: the one that ends
+    /// first), for a car that waits nothing goes first ([`FullRecord::turn_at`]): a car never waits behind another
+    /// car's grace.
     pub fn hold_now(&self, now: u64) -> Option<Hold> {
         if !self.running() {
             return None;
         }
-        let begun = self.phase != Phase::Queued;
-        let left = self.parts.iter().enumerate().skip(self.index).filter(|(_, p)| p.end.is_none());
-        let holds: Option<Vec<Hold>> = left
-            .map(|(i, p)| if begun && i == self.index { p.wait.filter(|h| h.holds(now)) } else { p.waits_at(now) })
-            .collect();
+        let next = self.parts.get(self.index).filter(|p| p.end.is_none())?;
+        if let Some(h) = next.wait.filter(|h| h.holds(now)) {
+            return Some(h);
+        }
+        if self.phase != Phase::Queued {
+            return None;
+        }
+        let left = self.parts.iter().skip(self.index).filter(|p| p.end.is_none());
+        let holds: Option<Vec<Hold>> = left.map(|p| p.waits_at(now)).collect();
         holds?.into_iter().min_by_key(|h| h.until_ms.unwrap_or(u64::MAX))
     }
 
-    /// Whether the car under way (its turn begun) was put off or paused at `now`: it stops at its next step, and
-    /// goes on once that ends (or gives the turn to a car that waits nothing: [`FullRecord::give_turn_at`]).
-    pub fn car_waits(&self, now: u64) -> bool {
-        self.running()
-            && self.phase != Phase::Queued
-            && self.parts.get(self.index).and_then(|p| p.wait).is_some_and(|h| h.holds(now))
-    }
-
-    /// The turn at `now`, before the next car begins: when that car waits ([`CarPart::waits_at`]) and a car after it
-    /// still to do does not, that one goes first (the cars between keep their order). Whether the order changed.
+    /// The turn at `now`, before the next car begins: when that car waits its own grace alone (not put off or
+    /// paused: such a car keeps its turn) and a car after it still to do waits nothing, that one goes first (the
+    /// cars between keep their order). Whether the order changed.
     pub fn turn_at(&mut self, now: u64) -> bool {
         if !self.running() || self.phase != Phase::Queued || self.parts.len() != self.cars.len() {
             return false;
         }
-        let waits = |p: &CarPart| p.waits_at(now).is_some();
-        if !self.parts.get(self.index).is_some_and(waits) {
+        let Some(next) = self.parts.get(self.index) else { return false };
+        if next.wait.is_some_and(|h| h.holds(now)) || !next.hold.is_some_and(|h| h.holds(now)) {
             return false;
         }
-        let Some(j) = (self.index..self.parts.len()).find(|i| self.parts[*i].end.is_none() && !waits(&self.parts[*i]))
-        else {
-            return false;
-        };
+        let free = |p: &CarPart| p.end.is_none() && p.waits_at(now).is_none();
+        let Some(j) = (self.index..self.parts.len()).find(|i| free(&self.parts[*i])) else { return false };
         self.parts[self.index..=j].rotate_right(1);
         self.cars[self.index..=j].rotate_right(1);
         true
     }
 
-    /// The car under way, put off or paused, gives the turn at `now` to a car after it that waits nothing (one taken
-    /// in after the pause, or asked for since): a run of that car alone would not wait for it. The car under way
-    /// goes back to waiting its turn, its counts as they were when its turn began (it is made again from its copy
-    /// once its wait ends: what it did is dropped with its shadow, the worker's to remove). Not a car whose switch
-    /// touched it (the worker finishes that first). Whether it gave the turn.
-    pub fn give_turn_at(&mut self, now: u64) -> bool {
-        if !self.car_waits(now) || self.held(now) {
-            return false;
-        }
-        self.phase = Phase::Queued;
-        self.logs_done = self.car_base_logs;
-        self.logs_total = self.car_base_logs;
-        self.bytes_done = self.car_base_bytes;
-        self.bytes_total = self.car_base_bytes;
-        self.logs_failed = self.car_base_failed;
-        self.days_done = self.car_base_days;
-        self.days_total = self.car_base_days;
-        self.base_logs = self.car_base_logs;
-        self.base_bytes = self.car_base_bytes;
-        self.base_days = self.car_base_days;
-        self.bytes_copied = 0;
-        self.car_started_ms = now;
-        self.phase_started_ms = now;
-        self.switch_redo = false;
-        self.switch_step = None;
-        self.switch_waiting_for = None;
-        self.switch_bytes = 0;
-        self.switch_attempts = 0;
-        self.retry_at_ms = None;
-        self.turn_at(now)
-    }
-
     /// What an admin who sees every car chose for the run under way: it goes on now (every car's wait and grace
     /// end, a switch waiting to be tried again is tried now), or each car still to do is put off until tonight or
-    /// paused ([`CarPart::wait`]: a car taken in later waits none of it, as a run of it alone would not).
+    /// paused ([`CarPart::wait`]: the car whose turn it is keeps it, and a car taken in later waits none of it of its
+    /// own but waits for its turn behind it).
     pub fn when_at(&mut self, when: When) {
         let wait = match when {
             When::Now => {
@@ -1656,7 +1622,7 @@ impl Engine {
             r
         };
         let now = now_ms();
-        if r.held(now) || r.car_waits(now) {
+        if r.held(now) {
             if let Some(j) = lock(&self.inner.full).job.clone() {
                 j.cancel_now();
             }
@@ -1881,7 +1847,7 @@ impl Engine {
             && r.car() == Some(car)
             && matches!(r.phase, Phase::Queued | Phase::Copying | Phase::Decoding | Phase::Days | Phase::Switching)
             && r.switch_step != Some(SwitchStep::AfterSwitch)
-            && (!(r.held(now_ms()) || r.car_waits(now_ms()) || r.cancel)
+            && (!(r.held(now_ms()) || r.cancel)
                 || (r.phase == Phase::Switching && self.full_switch_state() != SwitchState::Untouched))
     }
 
@@ -2011,21 +1977,25 @@ impl Engine {
                 tracing::error!("full rebuild: its record could not be written: {err}");
             }
             if r.version != now_v {
-                // its own cars (each with its own causes, noted on it: a car still to do is not taken in again); the
-                // other cars out of date are planned as with no run under way ([`Engine::full_rebuild_auto_plan`]:
-                // they join it, each waiting its grace, as a run of them alone would), or offered
+                // its own cars (each with its own causes, noted on it: a car still to do is not taken in again, one
+                // it switched already is added again waiting the new version's grace, as a run of it planned alone
+                // would); the other cars out of date are planned as with no run under way
+                // ([`Engine::full_rebuild_auto_plan`]: they join it, each waiting its grace), or offered
                 let stale: Vec<CarId> = self.version_stale().into_iter().filter(|c| r.cars.contains(c)).collect();
                 let now = now_ms();
+                let grace = self.full_rebuild_grace_ms();
+                let hold = (grace > 0).then(|| Hold { kind: HoldKind::Grace, until_ms: Some(now + grace) });
                 let asks = stale.iter().map(|c| (*c, self.stale_causes(&[*c]))).collect();
-                r.take_in(asks, false, Reason::Version, None, None, now);
+                r.take_in(asks, false, Reason::Version, None, hold, now);
                 r.version = now_v.clone();
                 if r.phase == Phase::Switching {
-                    // its switch is finished as it was, and the car made again after the others (as it was taken in)
+                    // its switch is finished as it was, and the car made again after the others (as it was taken
+                    // in), waiting the new version's grace as a car added again does
                     if let Some(c) = r.car()
                         && let Some(p) = r.parts.get(r.index).cloned()
                     {
                         r.cars.push(c);
-                        r.parts.push(p);
+                        r.parts.push(CarPart { hold: hold.or(p.hold), ..p });
                     }
                 } else {
                     // the car under way was being decoded by the old server: started again from its copy
@@ -2397,12 +2367,9 @@ impl Engine {
         Ok(r)
     }
 
-    /// Whether the worker stops now: cancelled, ended, or held or its car put off or paused (its progress kept).
+    /// Whether the worker stops now: cancelled, ended, or held (its car put off or paused: its progress kept).
     fn full_cancelled(&self) -> bool {
-        self.full_get()
-            .ok()
-            .flatten()
-            .is_none_or(|r| r.cancel || !r.running() || r.held(now_ms()) || r.car_waits(now_ms()))
+        self.full_get().ok().flatten().is_none_or(|r| r.cancel || !r.running() || r.held(now_ms()))
     }
 
     fn full_run(&self) -> Result<()> {
@@ -2416,8 +2383,7 @@ impl Engine {
             // once it is done): a car is never left half switched
             if r.phase == Phase::Switching
                 && let Some(car) = r.car()
-                && (!(r.cancel || r.held(now_ms()) || r.car_waits(now_ms()))
-                    || self.full_switch_state() != SwitchState::Untouched)
+                && (!(r.cancel || r.held(now_ms())) || self.full_switch_state() != SwitchState::Untouched)
             {
                 if self.full_car(car, &r)? {
                     self.full_next()?;
@@ -2433,17 +2399,7 @@ impl Engine {
                 // put off or paused: left as a stop of the server leaves it, carried on when the hold ends
                 return Ok(());
             }
-            if r.car_waits(now_ms()) {
-                // the car under way is put off or paused while a car after it waits nothing (taken in since): that
-                // one has the turn, as a run of it alone would not wait; the car waiting is made again from its copy
-                let mut gave = false;
-                self.full_edit(|r| gave = r.give_turn_at(now_ms()))?;
-                if gave {
-                    self.inner.db.remove_shadow(SHADOW)?;
-                }
-                continue;
-            }
-            // (the next car waits its own grace: one still to do that waits none goes first)
+            // (the next car waits its own grace: one still to do that waits nothing goes first)
             if r.clone().turn_at(now_ms()) {
                 self.full_edit(|r| {
                     r.turn_at(now_ms());
@@ -3551,7 +3507,8 @@ mod tests {
     }
 
     /// A new version's plan paused or put off until tonight reads so at once (the pause comes before each car's
-    /// grace), and an admin's ask for one car ends that car's wait alone: it goes, the other stays paused.
+    /// grace), and an admin's ask for one car ends that car's wait alone: the car whose turn it is keeps it, so the
+    /// car asked for waits for its turn behind it (queued), then goes; Start now ends every car's.
     #[test]
     fn a_planned_run_paused_or_put_off_reads_so_at_once_and_an_ask_ends_its_cars_alone() {
         let grace = Hold { kind: HoldKind::Grace, until_ms: Some(600_000) };
@@ -3563,45 +3520,55 @@ mod tests {
             r.when_at(when);
             assert_eq!(r.hold_now(20), Some(hold), "not its grace: {r:#?}");
             r.take_in(vec![(2, vec![Cause::owner(Some("b"))])], false, Reason::Owner, Some("b".into()), None, 30);
-            assert_eq!((r.held(30), r.car()), (false, Some(2)), "the car asked for goes: {r:#?}");
-            assert_eq!(r.parts[1].waits_at(30), Some(hold), "the other still waits: {r:#?}");
+            assert_eq!(r.parts[1].waits_at(30), None, "the car asked for waits nothing of its own: {r:#?}");
+            assert!(!r.turn_at(30), "the car whose turn it is keeps it: {r:#?}");
+            assert_eq!((r.hold_now(30), r.car()), (Some(hold), Some(1)), "{r:#?}");
+            // to an admin of car 2 alone: their car waits for its turn, and nothing else
+            let theirs = crate::full_view::seen_by(&r, &|c| c == 2).expect("their run");
+            assert_eq!((theirs.hold_now(30), theirs.phase, theirs.cars.clone()), (None, Phase::Queued, vec![2]));
             r.when_at(When::Now);
             assert!(r.parts.iter().all(|p| p.waits_at(30).is_none()), "Start now ends every car's: {r:#?}");
         }
     }
 
-    /// A pause or a "tonight" is of the cars still to do when it was chosen: a car taken in after it (any ask) waits
-    /// none of it, and the car under way, put off or paused, gives it the turn (made again from its copy later), so
-    /// what an admin of that car reads is a run of it alone, not held; a car paused with it reads paused.
+    /// A pause or a "tonight" is of the cars still to do when it was chosen, and the car under way keeps its turn
+    /// while it waits: a car taken in after it (any ask) waits none of it of its own but waits for its turn behind it
+    /// (queued, what an admin of that car alone reads, never paused), and the car under way keeps its progress (no
+    /// turn handed over, nothing made again: what that car's admins read never moves for another car's ask). Once
+    /// the pause ends the car under way goes on, then the car taken in.
     #[test]
-    fn a_car_taken_in_after_a_pause_waits_none_of_it() {
+    fn a_car_taken_in_after_a_pause_waits_its_turn_behind_the_car_paused() {
         let grace = Hold { kind: HoldKind::Grace, until_ms: Some(600_000) };
         for when in [When::Pause, When::Tonight(900_000)] {
             let mut r = FullRecord::begin(1, vec![(2, Vec::new())], false, Reason::Owner, None, None, "v".into(), 10);
             r.phase_at(Phase::Decoding, 20);
             (r.logs_done, r.logs_total) = (5, 9);
             r.when_at(when);
-            assert!(r.held(30) && r.car_waits(30), "{r:#?}");
+            assert!(r.held(30), "{r:#?}");
+            let before = crate::full_view::seen_by(&r, &|c| c == 2).expect("car 2's run");
             r.take_in(vec![(1, vec![Cause::owner(Some("b"))])], false, Reason::Owner, Some("b".into()), None, 40);
-            assert!(!r.held(40) && r.car_waits(40), "their car waits nothing: {r:#?}");
+            assert!(r.held(40), "the run waits with the car paused: {r:#?}");
+            assert_eq!((r.car(), r.phase, r.logs_done, r.logs_total), (Some(2), Phase::Decoding, 5, 9), "{r:#?}");
+            assert_eq!(r.parts[1].wait, None, "car 1 waits nothing of its own: {r:#?}");
+            let after = crate::full_view::seen_by(&r, &|c| c == 2).expect("car 2's run");
+            assert_eq!(after, before, "car 2's admins read nothing of car 1's ask");
             let theirs = crate::full_view::seen_by(&r, &|c| c == 1).expect("their run");
             assert_eq!((theirs.hold_now(40), theirs.phase), (None, Phase::Queued), "{theirs:#?}");
-            assert!(r.give_turn_at(50), "{r:#?}");
-            assert_eq!((r.car(), r.phase, r.logs_done, r.logs_total), (Some(1), Phase::Queued, 0, 0), "{r:#?}");
-            assert!(!r.held(50) && r.parts[1].wait.is_some(), "car 2 still waits: {r:#?}");
-            r.phase_at(Phase::Decoding, 60);
-            r.next_car_at(70);
-            assert!(r.held(70), "then the run waits for car 2: {r:#?}");
+            // the pause ends: car 2 goes on where it was, then car 1
+            r.when_at(When::Now);
+            assert_eq!((r.held(50), r.car(), r.phase, r.logs_done), (false, Some(2), Phase::Decoding, 5), "{r:#?}");
+            r.next_car_at(60);
+            assert_eq!((r.held(60), r.car()), (false, Some(1)), "{r:#?}");
 
-            // a new version's car taken in after the pause waits its grace alone
+            // a new version's car taken in after the pause waits its grace, and its turn behind the car paused
             let mut r = FullRecord::begin(1, vec![(2, Vec::new())], false, Reason::Owner, None, None, "v".into(), 10);
             r.when_at(when);
             r.take_in(vec![(1, Vec::new())], false, Reason::Version, None, Some(grace), 20);
             assert_eq!(r.parts[1].waits_at(20), Some(grace), "{r:#?}");
-            assert!(
-                !r.held(600_000) && r.turn_at(600_000) && r.car() == Some(1),
-                "it goes once its grace ends: {r:#?}"
-            );
+            assert!(r.held(600_000) && !r.turn_at(600_000) && r.car() == Some(2), "car 2 keeps its turn: {r:#?}");
+            let theirs = crate::full_view::seen_by(&r, &|c| c == 1).expect("their run");
+            assert_eq!(theirs.hold_now(20), Some(grace), "their own grace: {theirs:#?}");
+            assert_eq!(theirs.hold_now(600_000), None, "then queued: {theirs:#?}");
 
             // a car paused with it reads paused, as a run of it alone paused
             let mut r = FullRecord::begin(

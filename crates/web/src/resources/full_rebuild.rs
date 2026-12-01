@@ -285,8 +285,11 @@ pub fn status_seen(
 ) -> engine::Result<(Value, Option<FullRecord>)> {
     let r = e.full_rebuild_seen(sees)?;
     let history = e.rebuild_history_seen(sees)?;
-    // (one that waits has no worker owed, as for a run of their cars alone: unless their car is switched)
-    let owed = |r: &FullRecord| r.running() && (!r.held(now_ms) || r.phase == Phase::Switching);
+    // (only while their car's turn runs: one that waits has no worker owed, as for a run of their cars alone, unless
+    // their car is switched; and while their car waits for its turn the worker is on another car, maybe held by that
+    // car's pause, which is not theirs to read)
+    let owed =
+        |r: &FullRecord| r.running() && r.phase != Phase::Queued && (!r.held(now_ms) || r.phase == Phase::Switching);
     let alive = if r.as_ref().is_some_and(owed) { e.full_worker_alive()? } else { None };
     Ok((seen_json(r.as_ref(), &history, now_ms, version_json(e, sees), alive), r))
 }
@@ -928,9 +931,7 @@ mod tests {
     /// counts as the record takes them in).
     fn step(r: &mut FullRecord, k: u8, t: u64) {
         if k == 0 {
-            // (the worker takes the turn first: a car waiting, put off, paused or for its own grace, lets one that
-            // waits nothing go)
-            r.give_turn_at(t);
+            // (the worker takes the turn first: a car waiting its own grace lets one that waits nothing go)
             r.turn_at(t);
         }
         let car = r.car().expect("a car under way");
@@ -1280,27 +1281,63 @@ mod tests {
     }
 
     /// Their ask while a run of another car is paused or put off (by an admin who sees every car, before their car
-    /// was in it): their car waits none of it, as a run of it alone started by their ask would not; it takes the turn
-    /// (the car under way gives it, or one whose turn had not begun lets it go first) and reads as their run started
-    /// then, never paused.
+    /// was in it): the other car keeps its turn, and their car waits none of the pause of its own but waits for its
+    /// turn behind it (queued, never paused: that it waits its turn is all they read of the other car), then runs
+    /// once the other car's turn is done, as a run of it alone started by their ask and kept waiting for the server's
+    /// one worker would read.
     #[test]
-    fn their_ask_joining_a_paused_run_of_another_car_reads_as_a_run_started_then() {
+    fn their_ask_joining_a_paused_run_of_another_car_waits_its_turn() {
         for when in [When::Pause, When::Tonight(1_000_000 + 60 * S)] {
-            // the other car paused while it is decoded
-            let mut mixed = vec![(0, Ev::Ask(&[2], false)), (4, Ev::When(when)), (5, Ev::Ask(&[1], false))];
+            // the other car paused while it is decoded, started now later: it goes on where it was, then theirs
+            let mut mixed = vec![
+                (0, Ev::Ask(&[2], false)),
+                (4, Ev::When(when)),
+                (5, Ev::Ask(&[1], false)),
+                (10, Ev::When(When::Now)),
+            ];
             mixed.extend(car_at(1).into_iter().take(3));
-            mixed.extend(car_at(6));
+            mixed.extend((3..STEPS).map(|k| (8 + u64::from(k), Ev::Step(k))));
+            mixed.extend(car_at(16));
+            mixed.push((23, Ev::End(FullStatus::Done)));
             let mut solo = vec![(5, Ev::Ask(&[1], false))];
-            solo.extend(car_at(6));
-            solo.push((13, Ev::End(FullStatus::Done)));
+            solo.extend(car_at(16));
+            solo.push((23, Ev::End(FullStatus::Done)));
             same_as_alone(&mixed, &solo);
 
-            // a new version's plan of the other car, paused before its turn began
-            let mut mixed = vec![(0, Ev::Version(&[2])), (1, Ev::When(when)), (2, Ev::Ask(&[1], false))];
-            mixed.extend(car_at(3));
+            // a new version's plan of the other car, paused before its turn began: it keeps its turn all the same
+            let mut mixed =
+                vec![(0, Ev::Version(&[2])), (1, Ev::When(when)), (2, Ev::Ask(&[1], false)), (5, Ev::When(When::Now))];
+            mixed.extend(car_at(6));
+            mixed.extend(car_at(14));
+            mixed.push((21, Ev::End(FullStatus::Done)));
             let mut solo = vec![(2, Ev::Ask(&[1], false))];
-            solo.extend(car_at(3));
-            solo.push((10, Ev::End(FullStatus::Done)));
+            solo.extend(car_at(14));
+            solo.push((21, Ev::End(FullStatus::Done)));
+            same_as_alone(&mixed, &solo);
+        }
+    }
+
+    /// Their car paused or put off while it is decoded keeps its turn and its progress when an admin asks for a car
+    /// they do not see meanwhile: no turn is handed over and nothing of their car is made again, so what they read
+    /// never moves for the other car's ask (a reset of their car's progress would tell them of it). Started now, their
+    /// car goes on where it was.
+    #[test]
+    fn another_cars_ask_while_their_car_is_paused_reads_as_nothing() {
+        for when in [When::Pause, When::Tonight(1_000_000 + 60 * S)] {
+            let mut mixed = vec![
+                (0, Ev::Ask(&[1], false)),
+                (4, Ev::When(when)),
+                (5, Ev::Ask(&[2], false)),
+                (8, Ev::When(When::Now)),
+            ];
+            mixed.extend(car_at(1).into_iter().take(3));
+            mixed.extend((3..STEPS).map(|k| (6 + u64::from(k), Ev::Step(k))));
+            mixed.extend(car_at(14));
+            mixed.push((21, Ev::End(FullStatus::Done)));
+            let mut solo = vec![(0, Ev::Ask(&[1], false)), (4, Ev::When(when)), (8, Ev::When(When::Now))];
+            solo.extend(car_at(1).into_iter().take(3));
+            solo.extend((3..STEPS).map(|k| (6 + u64::from(k), Ev::Step(k))));
+            solo.push((13, Ev::End(FullStatus::Done)));
             same_as_alone(&mixed, &solo);
         }
     }
