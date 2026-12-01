@@ -1355,6 +1355,12 @@ impl Engine {
             // (each noted span whole, as one window, as before: a span cut at midnight would cut a drive or charge
             // that goes on across it and give another history; the car is let go between spans)
             self.rebuild_span(car, &mut meta, a, b)?;
+            // (tests: a span that takes long, the car held)
+            self.inner.noted_spans.fetch_add(1, Ordering::SeqCst);
+            let pause = self.inner.noted_pause_ms.load(Ordering::SeqCst);
+            if pause > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(pause));
+            }
             let done_to = b;
             // (the note as it is now, what came meanwhile kept, with the piece done crossed off)
             let mut left = Vec::new();

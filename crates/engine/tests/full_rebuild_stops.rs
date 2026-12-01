@@ -821,3 +821,56 @@ fn a_half_switched_car_is_left_to_its_switch_and_its_records_are_carried_across_
         });
     }
 }
+
+/// The owner's case: a long build of the car's stored API data begun before its full rebuild came to it (many
+/// spans noted, each taking a while with the car held). Once the run comes to the car's days, the build stops at its
+/// next span and the switch gets the car: the run ends well before the build would have.
+#[test]
+fn a_long_build_of_api_data_lets_the_switch_through_between_its_spans() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        // twelve spans of made-up API data to build, far enough apart not to be joined, each taking 700 ms
+        const SPANS: u64 = 12;
+        let spans: Vec<(u64, u64)> =
+            (0..SPANS).map(|i| (T0_MS + (i + 1) * 3 * 3_600_000, T0_MS + (i + 1) * 3 * 3_600_000 + 60_000)).collect();
+        k.db.kv().put("engine", &format!("car/{car}/api_dirty"), &serde_json::to_vec(&spans).unwrap()).unwrap();
+        e.noted_spans_pause_for_tests(700);
+        e.full_rebuild_hold_at(Some(Phase::Decoding));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        for _ in 0..60_000 {
+            if e.full_rebuild_status().unwrap().unwrap().phase == Phase::Decoding {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let before = e.noted_spans_for_tests();
+        e.api_build_for_tests(car);
+        for _ in 0..60_000 {
+            if e.noted_spans_for_tests() > before {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(e.noted_spans_for_tests() > before, "the build never began");
+        e.full_rebuild_hold_at(None);
+        // (counted as the run ends: what follows the switch builds the rest of the note into the new history)
+        let mut built = u64::MAX;
+        for _ in 0..60_000 {
+            if !e.full_rebuild_status().unwrap().unwrap().running() {
+                built = e.noted_spans_for_tests() - before;
+                e.noted_spans_pause_for_tests(0);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let r = full_done(&e).await;
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+        assert!(switched(&k, &e, car));
+        assert!(built < SPANS, "the switch waited for the whole build ({built} of {SPANS} spans)");
+    });
+}
