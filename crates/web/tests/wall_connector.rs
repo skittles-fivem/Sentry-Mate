@@ -1231,3 +1231,49 @@ async fn a_shared_charge_is_split_and_a_guests_session_stays_a_guests() {
     assert_eq!((g["car"].clone(), g["guest"].clone()), (json!(format!("c{}", w.car)), json!(false)));
     w.svc.stop();
 }
+
+/// A car at the connector's place is not picked on its times alone: its charge's energy must be not unlike the
+/// session's. A charge that ends a little into the next session is the first one's alone: how much they share is
+/// told on their own times (the clocks' skew lets a charge be found, it adds no time shared), and one charge is
+/// not given to two sessions unless it holds most of each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sessions_car_needs_alike_figures_and_a_charge_is_one_sessions() {
+    let w = world().await;
+    let home = add_home(&w);
+    let a = format!("c{}", w.car);
+    let day = 1_780_000_000_000u64;
+    const H: u64 = 3_600_000;
+    const M: u64 = 60_000;
+    let c = w
+        .svc
+        .add(wallconnector::Draft {
+            name: "Garage".into(),
+            host: "127.0.0.1".into(),
+            cars: vec![],
+            place: Some(home.id),
+        })
+        .unwrap();
+    let put = |s: wallconnector::Session| w.svc.store().put_session(&s).unwrap();
+    // 1. at home at the time, but 2 kWh into the pack of 15 from the wall: not it
+    put(wall_session_at(&c.id, day, 2, 15.0, 32.0));
+    w.db.upsert(w.car, &[home_charge(w.car, home.id, day, 2, 2.0)]).unwrap();
+    // 2. two sessions one after the other; a short charge of the car (its energy not known) ends 10 minutes into the
+    //    second: it is the first's
+    put(wall_session_at(&c.id, day + 4 * H, 2, 15.0, 32.0));
+    put(wall_session_at(&c.id, day + 6 * H, 2, 15.0, 32.0));
+    let mut short = home_charge(w.car, home.id, day + 6 * H - 12 * M, 1, 1.0);
+    short.end_ms = day + 6 * H + 10 * M;
+    short.energy_added_kwh = None;
+    w.db.upsert(w.car, &[short]).unwrap();
+
+    let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - H, day + 10 * H);
+    let mut admin = w.s.admin().await;
+    let got = picks(&mut admin, &q).await;
+    let unknown = (Value::Null, json!("unknown"), json!("no_charge"));
+    let want = vec![
+        (day, unknown.0.clone(), unknown.1.clone(), unknown.2.clone()),
+        (day + 4 * H, json!(a), json!("auto"), Value::Null),
+        (day + 6 * H, unknown.0.clone(), unknown.1.clone(), unknown.2.clone()),
+    ];
+    assert_eq!(got, want);
+}
