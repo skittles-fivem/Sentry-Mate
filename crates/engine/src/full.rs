@@ -1331,14 +1331,30 @@ impl Engine {
         hold: Option<Hold>,
     ) -> Result<FullRecord, StartError> {
         self.handle()?;
+        let (r, go) = self.full_ask_at(asks, all, reason, by, hold, now_ms())?;
+        if go {
+            self.full_spawn();
+        }
+        Ok(r)
+    }
+
+    /// [`Engine::full_rebuild_for`] at `now`, but its worker: the record the ask leaves, and whether a worker is owed.
+    fn full_ask_at(
+        &self,
+        asks: Vec<(CarId, Vec<Cause>)>,
+        all: bool,
+        reason: Reason,
+        by: Option<String>,
+        hold: Option<Hold>,
+        now: u64,
+    ) -> Result<(FullRecord, bool), StartError> {
         // a re-dating of a car's stored data is done first: the rebuild would start from it half moved
         if let Some((c, _)) = asks.iter().find(|(c, _)| self.rezone_pending(*c)) {
             return Err(StartError::Rezoning(*c));
         }
         let _one = lock(&self.inner.full_start);
         // (asks kept while the last run was being cancelled, never started: they are the run this ask joins)
-        self.full_take_up_queue();
-        let now = now_ms();
+        self.full_take_up_queue(now);
         let was = self.full_get()?;
         if let Some(mut r) = was.clone()
             && (r.running() || !r.queued.is_empty())
@@ -1348,23 +1364,47 @@ impl Engine {
                 // and asks kept that wait for a re-dating of a car's data are joined, to start with them
                 r.queue(asks, all, reason, by, hold, now);
                 self.full_put(&r)?;
-                return Ok(self.full_rebuild_status()?.unwrap_or(r));
+                return Ok((self.full_rebuild_status()?.unwrap_or(r), false));
             }
             r.take_in(asks, all, reason, by, hold, now);
             self.full_put(&r)?;
-            if !r.held(now_ms()) {
-                self.full_spawn();
-            }
-            return Ok(self.full_rebuild_status()?.unwrap_or(r));
+            let go = !r.held(now);
+            return Ok((self.full_rebuild_status()?.unwrap_or(r), go));
         }
         let id = was.as_ref().map_or(1, |r| r.id + 1);
         let mut r = FullRecord::begin(id, asks, all, reason, by, hold, derived_version(), now);
         r.fail_at = *lock(&self.inner.full_fail_at);
         self.full_replace(was.as_ref(), &r)?;
-        if !r.held(now) {
-            self.full_spawn();
-        }
-        Ok(r)
+        let go = !r.held(now);
+        Ok((r, go))
+    }
+
+    /// An ask at `now` as [`Engine::full_rebuild_for`] takes it, with no worker started (tests: a run whose steps the
+    /// test takes, on its own clock).
+    #[doc(hidden)]
+    pub fn full_rebuild_ask_for_tests(
+        &self,
+        asks: Vec<(CarId, Vec<Cause>)>,
+        all: bool,
+        reason: Reason,
+        by: Option<String>,
+        hold: Option<Hold>,
+        now: u64,
+    ) -> Result<FullRecord, StartError> {
+        self.full_ask_at(asks, all, reason, by, hold, now).map(|(r, _)| r)
+    }
+
+    /// Changes the run's record as its worker would (tests: a step of the run, on the test's clock).
+    #[doc(hidden)]
+    pub fn full_rebuild_edit_for_tests(&self, f: impl FnOnce(&mut FullRecord)) -> Result<FullRecord> {
+        self.full_edit(f)
+    }
+
+    /// Ends the run `status` at `now` as its worker does, the run of the asks it kept started after it (tests: on
+    /// the test's clock, with no worker).
+    #[doc(hidden)]
+    pub fn full_rebuild_end_for_tests(&self, status: FullStatus, now: u64) -> Result<FullRecord> {
+        self.full_end_at(status, now)
     }
 
     /// The run that ended (`ended`, written; the start lock held) is followed by the asks it took while it was
@@ -1372,7 +1412,7 @@ impl Engine {
     /// Not while a re-dating of a kept car's data is under way (begun after its ask, or cut off by a stop): the run
     /// would start from it half moved, so it waits for it as an ask does, started by a later look
     /// ([`Engine::full_take_up_queue`]).
-    fn full_start_queued(&self, ended: &FullRecord) -> bool {
+    fn full_start_queued(&self, ended: &FullRecord, now: u64) -> bool {
         if let Some(p) = ended.queued.iter().find(|p| self.rezone_pending(p.car)) {
             tracing::info!(
                 "full rebuild: the run asked for while the last was cancelled waits for car {}'s re-dating",
@@ -1380,7 +1420,7 @@ impl Engine {
             );
             return false;
         }
-        let Some(mut next) = ended.from_queue(ended.id + 1, derived_version(), now_ms()) else { return false };
+        let Some(mut next) = ended.from_queue(ended.id + 1, derived_version(), now) else { return false };
         next.fail_at = *lock(&self.inner.full_fail_at);
         match self.full_replace(Some(ended), &next) {
             Ok(()) => true,
@@ -1394,9 +1434,9 @@ impl Engine {
     /// The run kept ended with asks it took while it was being cancelled that started no run (the server stopped, or
     /// a write failed, between its end and the next run's start): that run starts now (the start lock held; its worker
     /// is the caller's to start). Whether one did.
-    fn full_take_up_queue(&self) -> bool {
+    fn full_take_up_queue(&self, now: u64) -> bool {
         match self.full_get() {
-            Ok(Some(r)) if !r.running() && !r.queued.is_empty() => self.full_start_queued(&r),
+            Ok(Some(r)) if !r.running() && !r.queued.is_empty() => self.full_start_queued(&r, now),
             _ => false,
         }
     }
@@ -1448,7 +1488,7 @@ impl Engine {
         let due = {
             let _one = lock(&self.inner.full_start);
             // (asks kept while the last run was being cancelled that a stop or a failed write left unstarted)
-            self.full_take_up_queue();
+            self.full_take_up_queue(now_ms());
             match self.full_get().ok().flatten() {
                 // (one asked to stop goes to a worker whatever holds it: only a worker ends it; and a switch under
                 // way is finished whatever holds it: a car is never left half switched)
@@ -1542,7 +1582,7 @@ impl Engine {
             self.full_ended(&r);
         }
         self.full_put(&r)?;
-        let next = !r.running() && self.full_start_queued(&r);
+        let next = !r.running() && self.full_start_queued(&r, now_ms());
         if !r.running() {
             self.full_notes_go(&r);
             self.full_left_to_look_at(&r);
@@ -1753,7 +1793,7 @@ impl Engine {
         let run = {
             let _one = lock(&self.inner.full_start);
             // (asks kept while the last run was being cancelled, left unstarted by the stop: their run goes on now)
-            self.full_take_up_queue();
+            self.full_take_up_queue(now_ms());
             let Some(mut r) = self.full_get().ok().flatten() else { return };
             if !r.running() {
                 return;
@@ -2055,7 +2095,7 @@ impl Engine {
         if let Ok(Some(r)) = self.full_get()
             && !r.running()
         {
-            self.full_start_queued(&r);
+            self.full_start_queued(&r, now_ms());
         }
     }
 
@@ -2105,11 +2145,16 @@ impl Engine {
     /// The run ends as `status`. Its entry in the rebuilds' history is written before its record says so: whoever
     /// finds the run ended and reads the history at once (the status answer does both) finds it there.
     fn full_end(&self, status: FullStatus) -> Result<FullRecord> {
+        self.full_end_at(status, now_ms())
+    }
+
+    /// [`Engine::full_end`] at `now`.
+    fn full_end_at(&self, status: FullStatus, now: u64) -> Result<FullRecord> {
         let _one = lock(&self.inner.full_start);
         let mut r = self
             .full_rebuild_status()?
             .ok_or_else(|| crate::Error::Other("the full rebuild's record is gone".into()))?;
-        r.end_at(status, now_ms());
+        r.end_at(status, now);
         self.full_ended(&r);
         self.full_put(&r)?;
         self.full_notes_go(&r);
@@ -2117,7 +2162,7 @@ impl Engine {
             self.full_left_to_look_at(&r);
         }
         // the asks taken while it was being cancelled: the next run, which this worker goes on with
-        self.full_start_queued(&r);
+        self.full_start_queued(&r, now);
         Ok(r)
     }
 

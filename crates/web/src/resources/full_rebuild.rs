@@ -963,6 +963,8 @@ mod tests {
     enum Ev {
         /// An admin's ask for these cars (`true`: every car).
         Ask(&'static [CarId], bool),
+        /// A new version's plan of these cars, each waiting [`GRACE`].
+        Version(&'static [CarId]),
         Step(u8),
         Cancel,
         /// The worker ends the run so (`Failed`: on the car under way).
@@ -974,84 +976,74 @@ mod tests {
         (0..STEPS).map(|k| (t + u64::from(k), Ev::Step(k))).collect()
     }
 
-    /// A server's full rebuild as the engine keeps it: the record, and the rebuilds' history (newest first).
-    #[derive(Default)]
+    /// A new version's grace in these scripts.
+    const GRACE: u64 = 4 * S;
+
+    /// A server: a real engine over a data folder of its own (never started: no worker, the run's steps are the
+    /// script's, on its clock), its full rebuild kept and read as the engine does (its record, its cars' last runs,
+    /// the rebuilds' history and what it keeps of each car).
     struct Server {
-        r: Option<FullRecord>,
-        kept: Vec<Run>,
-        ids: u64,
+        _dir: tempfile::TempDir,
+        db: db::Db,
+        e: Engine,
     }
 
     impl Server {
+        fn new() -> Server {
+            let dir = tempfile::tempdir().expect("a folder");
+            let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+            std::fs::create_dir_all(&data).expect("its data folder");
+            let (v, _) = vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).expect("a vault");
+            let v = std::sync::Arc::new(v);
+            let store = ingest::Store::with_limits(data.join("can"), v.clone(), 0, 200_000, |_| u64::MAX);
+            let db = db::Db::open(&data, v, db::Options::default()).expect("its db");
+            Server { _dir: dir, db: db.clone(), e: Engine::new(db, store, engine::Options::default()) }
+        }
+
         fn play(&mut self, ev: &Ev, t: u64) {
+            let e = &self.e;
             match ev {
                 Ev::Ask(cars, all) => {
-                    let asks: Vec<(CarId, Vec<Cause>)> =
-                        cars.iter().map(|c| (*c, vec![Cause::owner(Some("root"))])).collect();
-                    let by = Some("root".to_string());
-                    match &mut self.r {
-                        Some(r) if r.running() && r.cancel => r.queue(asks, *all, Reason::Owner, by, None, t),
-                        Some(r) if r.running() => r.take_in(asks, *all, Reason::Owner, by, None, t),
-                        _ => {
-                            self.ids += 1;
-                            let r = FullRecord::begin(self.ids, asks, *all, Reason::Owner, by, None, "v".into(), t);
-                            self.r = Some(r);
-                        }
-                    }
+                    let asks = cars.iter().map(|c| (*c, vec![Cause::owner(Some("root"))])).collect();
+                    e.full_rebuild_ask_for_tests(asks, *all, Reason::Owner, Some("root".into()), None, t)
+                        .expect("asked");
                 }
-                Ev::Step(k) => step(self.r.as_mut().expect("a run"), *k, t),
-                Ev::Cancel => self.r.as_mut().expect("a run").cancel = true,
+                Ev::Version(cars) => {
+                    let update = Cause::new("server_update", "Server updated: made up");
+                    let asks = cars.iter().map(|c| (*c, vec![update.clone()])).collect();
+                    let grace = engine::full::Hold { kind: HoldKind::Grace, until_ms: Some(t + GRACE) };
+                    e.full_rebuild_ask_for_tests(asks, false, Reason::Version, None, Some(grace), t).expect("planned");
+                }
+                Ev::Step(k) => {
+                    e.full_rebuild_edit_for_tests(|r| step(r, *k, t)).expect("a run");
+                }
+                Ev::Cancel => {
+                    e.full_rebuild_edit_for_tests(|r| r.cancel = true).expect("a run");
+                }
                 Ev::End(status) => {
-                    let r = self.r.as_mut().expect("a run");
                     if *status == FullStatus::Failed {
-                        r.error = Some("The disk is full".into());
-                        r.errors.push(FullError {
-                            car: r.car(),
-                            log: None,
-                            message: "The disk is full".into(),
-                            at_ms: t,
-                        });
+                        e.full_rebuild_edit_for_tests(|r| {
+                            r.error = Some("The disk is full".into());
+                            let car = r.car();
+                            r.errors.push(FullError { car, log: None, message: "The disk is full".into(), at_ms: t });
+                        })
+                        .expect("a run");
                     }
-                    r.end_at(*status, t);
-                    // (as the engine notes it: the rebuilds' history first)
-                    self.kept.insert(
-                        0,
-                        Run {
-                            kind: "full".into(),
-                            cars: r.cars.clone(),
-                            all: r.all,
-                            causes: r.causes.clone(),
-                            state: state_word(*status).into(),
-                            started_ms: r.started_ms,
-                            finished_ms: t,
-                            logs: r.logs_done,
-                            parts: r.parts.clone(),
-                        },
-                    );
-                    // the asks taken while it was being cancelled: the next run
-                    if let Some(next) = r.from_queue(self.ids + 1, "v".into(), t) {
-                        self.ids += 1;
-                        self.r = Some(next);
-                    }
+                    e.full_rebuild_end_for_tests(*status, t).expect("ended");
                 }
             }
         }
 
-        /// What the admin of car 1 alone reads at `now` (the status endpoint's and the live `job` event's body).
+        /// What the admin of car 1 alone reads at `now`: the status endpoint's body (the live `job` event's too).
         fn seen(&self, now: u64) -> Value {
-            let sees = |c: CarId| c == 1;
-            let r = self.r.as_ref().and_then(|r| full_view::seen_by(r, &sees));
-            let history = full_view::history_seen(self.r.as_ref(), &self.kept, &sees);
-            let alive = r.as_ref().filter(|r| r.running()).map(|_| true);
-            let version = json!({ "server": "v", "stale_cars": [], "auto": true });
-            seen_json(r.as_ref(), &history, now, version, alive)
+            status_seen(&self.e, &|c| c == 1, now).expect("their status").0
         }
     }
 
     /// Plays both scripts second by second: at every moment, what the admin of car 1 reads of the `mixed` server's
     /// run (with cars they do not see) is exactly what they read of the `solo` server's, where car 1 alone ran.
     fn same_as_alone(mixed: &[(u64, Ev)], solo: &[(u64, Ev)]) {
-        let (mut m, mut s) = (Server::default(), Server::default());
+        let (mut m, mut s) = (Server::new(), Server::new());
         let until = mixed.iter().chain(solo).map(|(t, _)| *t).max().unwrap_or(0) + 3;
         let mut seen_running = false;
         for second in 0..=until {
@@ -1167,6 +1159,101 @@ mod tests {
         solo.extend(car_at(9).into_iter().take(4));
         solo.push((13, Ev::End(FullStatus::Failed)));
         same_as_alone(&mixed, &solo);
+    }
+
+    /// A new version's plan of their car while a run of another car is under way: their car joins it, waiting the
+    /// version's grace as a run of it planned alone would (whether the other car's turn ends before the grace or
+    /// after), then its turn.
+    #[test]
+    fn a_new_versions_plan_joining_a_run_of_another_car_reads_as_theirs_planned_alone() {
+        // the grace ends while the other car's turn still runs
+        let mut mixed = vec![(0, Ev::Ask(&[2], false)), (3, Ev::Version(&[1]))];
+        mixed.extend(car_at(1));
+        mixed.extend(car_at(9));
+        mixed.push((16, Ev::End(FullStatus::Done)));
+        let mut solo = vec![(3, Ev::Version(&[1]))];
+        solo.extend(car_at(9));
+        solo.push((16, Ev::End(FullStatus::Done)));
+        same_as_alone(&mixed, &solo);
+
+        // the other car's turn ends first: the run waits for their car's grace
+        let mut mixed = vec![(0, Ev::Ask(&[2], false)), (6, Ev::Version(&[1]))];
+        mixed.extend(car_at(1));
+        mixed.extend(car_at(10));
+        mixed.push((17, Ev::End(FullStatus::Done)));
+        let mut solo = vec![(6, Ev::Version(&[1]))];
+        solo.extend(car_at(10));
+        solo.push((17, Ev::End(FullStatus::Done)));
+        same_as_alone(&mixed, &solo);
+    }
+
+    /// An admin cancels a run while their car waits behind another car's turn: theirs reads as their run cancelled
+    /// (stopping first, then cancelled when the run ends).
+    #[test]
+    fn a_run_cancelled_while_their_car_waits_reads_as_theirs_cancelled() {
+        let mut mixed = vec![(0, Ev::Ask(&[2, 1], false)), (5, Ev::Cancel), (7, Ev::End(FullStatus::Cancelled))];
+        mixed.extend(car_at(1).into_iter().take(4));
+        let solo = vec![(0, Ev::Ask(&[1], false)), (5, Ev::Cancel), (7, Ev::End(FullStatus::Cancelled))];
+        same_as_alone(&mixed, &solo);
+    }
+
+    /// Once their car is done, the run going on with another car (cancelled, or a run of other cars after it) is
+    /// none of theirs: their run reads done, as their last run, and in their history.
+    #[test]
+    fn what_runs_after_their_car_was_done_is_none_of_theirs() {
+        let mut mixed = vec![(0, Ev::Ask(&[1, 2], false)), (12, Ev::Cancel), (13, Ev::End(FullStatus::Cancelled))];
+        mixed.extend(car_at(1));
+        mixed.extend(car_at(9).into_iter().take(3));
+        let mut solo = vec![(0, Ev::Ask(&[1], false))];
+        solo.extend(car_at(1));
+        solo.push((8, Ev::End(FullStatus::Done)));
+        same_as_alone(&mixed, &solo);
+
+        let mut mixed = vec![(0, Ev::Ask(&[1], false))];
+        mixed.extend(car_at(1));
+        mixed.push((8, Ev::End(FullStatus::Done)));
+        mixed.push((9, Ev::Ask(&[2], false)));
+        mixed.extend(car_at(10));
+        mixed.push((17, Ev::End(FullStatus::Done)));
+        let mut solo = vec![(0, Ev::Ask(&[1], false))];
+        solo.extend(car_at(1));
+        solo.push((8, Ev::End(FullStatus::Done)));
+        same_as_alone(&mixed, &solo);
+    }
+
+    /// A run kept by the server before cars had parts, of their car and another: none of it is theirs to read (its
+    /// start and causes are the whole run's, any car's), while it runs and once it ended.
+    #[test]
+    fn a_run_kept_before_cars_had_parts_with_another_car_reads_as_none_of_theirs() {
+        let gps = Cause::new("gps_layout", "The car's GPS layout changed: its positions are read again");
+        let mut r = FullRecord::begin(
+            7,
+            vec![(2, vec![gps]), (1, vec![Cause::owner(Some("root"))])],
+            false,
+            Reason::Owner,
+            Some("root".into()),
+            None,
+            engine::full::derived_version(),
+            1_000_000,
+        );
+        let mut old = serde_json::to_value(&r).expect("a record");
+        old.as_object_mut().expect("an object").remove("parts");
+        let s = Server::new();
+        let put = |v: &Value| {
+            let bytes = serde_json::to_vec(v).expect("its bytes");
+            s.db.kv().put("engine", "full-rebuild", &bytes).expect("kept");
+        };
+        put(&old);
+        let seen = s.seen(1_005_000);
+        assert_eq!(seen["state"], "idle", "{seen:#}");
+        assert!(!seen.to_string().contains("gps_layout"), "{seen:#}");
+        r.status = FullStatus::Cancelled;
+        r.finished_ms = Some(1_009_000);
+        let mut old = serde_json::to_value(&r).expect("a record");
+        old.as_object_mut().expect("an object").remove("parts");
+        put(&old);
+        let seen = s.seen(1_010_000);
+        assert_eq!(seen["state"], "idle", "{seen:#}");
     }
 
     /// The history is theirs before it is cut to its length: another car's many runs never push theirs out.
