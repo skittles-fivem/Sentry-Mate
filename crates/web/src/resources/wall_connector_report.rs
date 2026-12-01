@@ -920,7 +920,7 @@ fn build(
             None if is_guest => "guest".to_string(),
             None => "unknown".to_string(),
         };
-        // the period it falls in (its start, in the viewer.s own time zone, else the server.s; local midnights, DST or not); a key only
+        // the period it falls in (its start, in the viewer's own time zone, else the server's; local midnights, DST or not); a key only
         // for energy drawn
         let (bkey, bstart) = period_of(s.start_ms.max(from), group, tz);
         let b = buckets.entry(bkey).or_insert_with(|| (bstart, Map::new(), 0.0, 0.0));
