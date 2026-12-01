@@ -174,8 +174,12 @@ What is known about that limit, from the Image workflow's runs (ubuntu-latest, 4
   | 168 | nothing kept (new image): everything, dependencies too | 384 / 350 s | engine 102 s, web 84 s, web's build script 62 s | tests (web 1) 3.8 min | 6.5 min |
   | 170 | a line in `model`, `engine` and `web` | 179 / 162 s (cargo 67 s) | engine 49 s, web 22 s | tests (engine 4) 3.3 min | 3.4 min |
   | 171 | the same again | 157 / 144 s | | tests (web 4) 3.6 min (web's test build 99 to 117 s) | 3.7 min |
+  | 178 | the release at opt-level 1 but for the decoding path (below): every workspace crate | 395 / 327 s | engine 85 s, web 83 s | tests (web 1) 3.4 min | 7.1 min (published) |
+  | 180 | a line in `model`, `engine` and `web`, at the new opt-levels | 141 / 122 s | | tests (web 4) 3.5 min | 5.0 min, of which 1.7 min the build jobs waited for a runner (a run of `main` at the same time: 20 jobs at most at once); 3.9 min without |
 
-  So a push now takes 3.5 to 4 minutes, not 3: what is left is each test machine's own start and build (25 s of
+  (Run 179 built everything again: the kept folder held both opt-levels' builds, 4.4 GB, past the 3 GB limit. On
+  `main` the first run after this change keeps nothing anyway: the build image is new.) So a push now takes 3.5 to 4
+  minutes, not 3: what is left is each test machine's own start and build (25 s of
   set-up, then 35 to 50 s for most groups and 100 to 120 s for `web`, whose 45 test binaries are each linked), and the
   image job's fixed part (the kept folder's download, 20 s; the image's check and push, 35 s). Not taken yet: one test
   binary for `web` in place of 45 (a change to how its tests are laid out), a kept build folder for the tests (several
