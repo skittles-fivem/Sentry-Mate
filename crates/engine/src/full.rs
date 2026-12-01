@@ -302,12 +302,33 @@ pub struct CarPart {
     /// the run now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<Hold>,
+    /// Put off until tonight or paused by an admin who sees every car while the car was still to do
+    /// ([`FullRecord::when_at`]), as a run of it alone would wait: it comes before its grace. A car taken in after
+    /// that waits none of it (it takes the turn: [`FullRecord::turn_at`], [`FullRecord::give_turn_at`]). Gone once
+    /// an admin asks for the car or starts the run now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<Hold>,
 }
 
 impl CarPart {
     /// A car taken in at `now` for an ask (`reason`, `causes`), still to do.
     pub fn asked(car: CarId, now: u64, reason: Reason, causes: Vec<Cause>) -> CarPart {
-        CarPart { car, taken_ms: now, reason, causes, end: None, audited_end: false, mended: false, hold: None }
+        CarPart {
+            car,
+            taken_ms: now,
+            reason,
+            causes,
+            end: None,
+            audited_end: false,
+            mended: false,
+            hold: None,
+            wait: None,
+        }
+    }
+
+    /// What holds its turn at `now`: put off or paused before its own grace.
+    pub fn waits_at(&self, now: u64) -> Option<Hold> {
+        self.wait.filter(|h| h.holds(now)).or(self.hold.filter(|h| h.holds(now)))
     }
 }
 
@@ -401,8 +422,9 @@ pub struct FullRecord {
     /// Why it runs: every ask it took in.
     #[serde(default)]
     pub causes: Vec<Cause>,
-    /// It waits or is paused (its progress kept): no worker on it until it ends.
-    #[serde(default)]
+    /// What held the whole run, as the server kept it before each car had its own ([`CarPart::hold`],
+    /// [`CarPart::wait`]): put on the cars still to do when read ([`FullRecord::mend_parts`]), never kept again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<Hold>,
     /// Test only: fail at this phase.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -451,9 +473,9 @@ pub struct FullRecord {
 }
 
 impl FullRecord {
-    /// A new run of these asks (each car with its causes), started at `now`, held by `hold`: a new version's grace is
-    /// each car's own ([`CarPart::hold`]: an admin's ask for one car ends that car's alone), what an admin of every
-    /// car chose (paused, tonight) the run's.
+    /// A new run of these asks (each car with its causes), started at `now`, held by `hold`, each car's own: a new
+    /// version's grace ([`CarPart::hold`]) or what an admin of every car chose (paused, tonight: [`CarPart::wait`]),
+    /// so an admin's ask for one car ends that car's alone.
     #[allow(clippy::too_many_arguments)]
     pub fn begin(
         id: u64,
@@ -472,10 +494,10 @@ impl FullRecord {
             }
         }
         let grace = hold.filter(|h| h.kind == HoldKind::Grace);
-        let hold = hold.filter(|h| h.kind != HoldKind::Grace);
+        let wait = hold.filter(|h| h.kind != HoldKind::Grace);
         let parts: Vec<CarPart> = asks
             .into_iter()
-            .map(|(car, causes)| CarPart { hold: grace, ..CarPart::asked(car, now, reason, causes) })
+            .map(|(car, causes)| CarPart { hold: grace, wait, ..CarPart::asked(car, now, reason, causes) })
             .collect();
         FullRecord {
             id,
@@ -512,7 +534,7 @@ impl FullRecord {
             audited_end: false,
             seed: Seed::default(),
             causes,
-            hold,
+            hold: None,
             fail_at: None,
             switch_redo: false,
             switch_step: None,
@@ -559,19 +581,17 @@ impl FullRecord {
 
     /// Takes an ask in while it runs (at `now`): each car not still to do is added (one this run did already is
     /// done again, as a run of its own would do it: a new version's ask names only cars out of date), and the
-    /// causes noted on each car asked for. An admin's ask has it go on now (and each car asked for). A new version's
-    /// ask held (`hold`, its grace) holds the turns of the cars it adds, as a run of them planned alone would wait.
-    /// The run's own wait ([`FullRecord::hold`]: put off until tonight or paused, by an admin who sees every car) is
-    /// ended only by an ask of one who sees every car (`every_car`): an admin of some cars has their car join it and
-    /// wait with it (read as a run of their car alone put off or paused: their car's own state).
-    #[allow(clippy::too_many_arguments)]
+    /// causes noted on each car asked for. An admin's ask has each car asked for go on now (its grace, and a pause or
+    /// a "tonight" an admin who sees every car put on it, end: never another car's). A new version's ask held
+    /// (`hold`, its grace) holds the turns of the cars it adds, as a run of them planned alone would wait. A car
+    /// added waits nothing the run's other cars wait (a pause or a "tonight" is of the cars still to do when it was
+    /// chosen, [`FullRecord::when_at`]): a run of it alone would not wait for them.
     pub fn take_in(
         &mut self,
         asks: Vec<(CarId, Vec<Cause>)>,
         all: bool,
         reason: Reason,
         by: Option<String>,
-        every_car: bool,
         hold: Option<Hold>,
         now: u64,
     ) {
@@ -598,6 +618,7 @@ impl FullRecord {
                         Cause::add(&mut p.causes, c);
                     }
                     p.hold = None;
+                    p.wait = None;
                     p.audited_end = false;
                 }
                 Some(i) => {
@@ -606,12 +627,13 @@ impl FullRecord {
                     }
                     if reason == Reason::Owner {
                         self.parts[i].hold = None;
+                        self.parts[i].wait = None;
                     }
                 }
                 None => {
                     self.cars.push(car);
                     let mut p = CarPart::asked(car, now, reason, causes);
-                    p.hold = hold.filter(|_| reason == Reason::Version);
+                    p.hold = hold.filter(|h| reason == Reason::Version && h.kind == HoldKind::Grace);
                     self.parts.push(p);
                 }
             }
@@ -621,14 +643,10 @@ impl FullRecord {
             if self.by.is_none() {
                 self.by = by;
             }
-            // an admin's ask: it goes on now (a switch waiting to be tried again too); a wait of the whole run only
-            // for one who sees every car (who alone may put it off or pause it)
-            if every_car {
-                self.hold = None;
-            }
+            // an admin's ask: a switch waiting to be tried again is tried now
             self.retry_at_ms = None;
         }
-        // (a car asked for that waits no grace goes before one whose turn waits its own)
+        // (a car asked for that waits nothing goes before one whose turn waits)
         self.turn_at(now);
     }
 
@@ -696,6 +714,7 @@ impl FullRecord {
             self.parts.push(CarPart {
                 mended: true,
                 hold: None,
+                wait: None,
                 car: self.cars[i],
                 taken_ms: self.started_ms,
                 reason: self.reason,
@@ -736,12 +755,15 @@ impl FullRecord {
             });
         }
         self.parts.truncate(self.cars.len());
-        // (a new version's grace kept on the whole run by the server before: each car still to do waits it as its own)
-        if let Some(grace) = self.hold.filter(|h| h.kind == HoldKind::Grace) {
-            self.hold = None;
-            if self.running() {
-                for p in self.parts.iter_mut().skip(self.index).filter(|p| p.end.is_none() && p.hold.is_none()) {
-                    p.hold = Some(grace);
+        // (a hold kept on the whole run by the server before, a new version's grace or a pause or "tonight" of an admin
+        // who sees every car: each car still to do waits it as its own)
+        if let Some(h) = self.hold.take()
+            && self.running()
+        {
+            for p in self.parts.iter_mut().skip(self.index).filter(|p| p.end.is_none()) {
+                match h.kind {
+                    HoldKind::Grace => p.hold = p.hold.or(Some(h)),
+                    HoldKind::Tonight | HoldKind::Paused => p.wait = Some(h),
                 }
             }
         }
@@ -849,31 +871,38 @@ impl FullRecord {
         self.hold_now(now).is_some()
     }
 
-    /// What holds it at `now`: while the next car's turn has not begun, the cars still to do each waiting their own
-    /// grace ([`CarPart::hold`], what a run of each alone would say first; the one that ends first), else its own
-    /// hold. One of them that does not wait has the turn ([`FullRecord::turn_at`]): a car never waits behind another
-    /// car's grace.
+    /// What holds it at `now`: the cars still to do each waiting their own ([`CarPart::waits_at`]: put off or paused
+    /// before a new version's grace, what a run of each alone would say first; the one that ends first). The car
+    /// under way waits only what it was put off or paused for (its grace is behind it once its turn began). One of
+    /// them that does not wait has the turn ([`FullRecord::turn_at`], [`FullRecord::give_turn_at`]): a car never
+    /// waits behind another car's wait.
     pub fn hold_now(&self, now: u64) -> Option<Hold> {
         if !self.running() {
             return None;
         }
-        let turn = if self.phase == Phase::Queued {
-            let left = self.parts.iter().skip(self.index).filter(|p| p.end.is_none());
-            let graces: Option<Vec<Hold>> = left.map(|p| p.hold.filter(|h| h.holds(now))).collect();
-            graces.and_then(|g| g.into_iter().min_by_key(|h| h.until_ms.unwrap_or(u64::MAX)))
-        } else {
-            None
-        };
-        turn.into_iter().chain(self.hold).find(|h| h.holds(now))
+        let begun = self.phase != Phase::Queued;
+        let left = self.parts.iter().enumerate().skip(self.index).filter(|(_, p)| p.end.is_none());
+        let holds: Option<Vec<Hold>> = left
+            .map(|(i, p)| if begun && i == self.index { p.wait.filter(|h| h.holds(now)) } else { p.waits_at(now) })
+            .collect();
+        holds?.into_iter().min_by_key(|h| h.until_ms.unwrap_or(u64::MAX))
     }
 
-    /// The turn at `now`, before the next car begins: when that car waits its own grace and a car after it still to
-    /// do does not, that one goes first (the cars between keep their order). Whether the order changed.
+    /// Whether the car under way (its turn begun) was put off or paused at `now`: it stops at its next step, and
+    /// goes on once that ends (or gives the turn to a car that waits nothing: [`FullRecord::give_turn_at`]).
+    pub fn car_waits(&self, now: u64) -> bool {
+        self.running()
+            && self.phase != Phase::Queued
+            && self.parts.get(self.index).and_then(|p| p.wait).is_some_and(|h| h.holds(now))
+    }
+
+    /// The turn at `now`, before the next car begins: when that car waits ([`CarPart::waits_at`]) and a car after it
+    /// still to do does not, that one goes first (the cars between keep their order). Whether the order changed.
     pub fn turn_at(&mut self, now: u64) -> bool {
         if !self.running() || self.phase != Phase::Queued || self.parts.len() != self.cars.len() {
             return false;
         }
-        let waits = |p: &CarPart| p.hold.is_some_and(|h| h.holds(now));
+        let waits = |p: &CarPart| p.waits_at(now).is_some();
         if !self.parts.get(self.index).is_some_and(waits) {
             return false;
         }
@@ -884,6 +913,62 @@ impl FullRecord {
         self.parts[self.index..=j].rotate_right(1);
         self.cars[self.index..=j].rotate_right(1);
         true
+    }
+
+    /// The car under way, put off or paused, gives the turn at `now` to a car after it that waits nothing (one taken
+    /// in after the pause, or asked for since): a run of that car alone would not wait for it. The car under way
+    /// goes back to waiting its turn, its counts as they were when its turn began (it is made again from its copy
+    /// once its wait ends: what it did is dropped with its shadow, the worker's to remove). Not a car whose switch
+    /// touched it (the worker finishes that first). Whether it gave the turn.
+    pub fn give_turn_at(&mut self, now: u64) -> bool {
+        if !self.car_waits(now) || self.held(now) {
+            return false;
+        }
+        self.phase = Phase::Queued;
+        self.logs_done = self.car_base_logs;
+        self.logs_total = self.car_base_logs;
+        self.bytes_done = self.car_base_bytes;
+        self.bytes_total = self.car_base_bytes;
+        self.logs_failed = self.car_base_failed;
+        self.days_done = self.car_base_days;
+        self.days_total = self.car_base_days;
+        self.base_logs = self.car_base_logs;
+        self.base_bytes = self.car_base_bytes;
+        self.base_days = self.car_base_days;
+        self.bytes_copied = 0;
+        self.car_started_ms = now;
+        self.phase_started_ms = now;
+        self.switch_redo = false;
+        self.switch_step = None;
+        self.switch_waiting_for = None;
+        self.switch_bytes = 0;
+        self.switch_attempts = 0;
+        self.retry_at_ms = None;
+        self.turn_at(now)
+    }
+
+    /// What an admin who sees every car chose for the run under way: it goes on now (every car's wait and grace
+    /// end, a switch waiting to be tried again is tried now), or each car still to do is put off until tonight or
+    /// paused ([`CarPart::wait`]: a car taken in later waits none of it, as a run of it alone would not).
+    pub fn when_at(&mut self, when: When) {
+        let wait = match when {
+            When::Now => {
+                self.retry_at_ms = None;
+                for p in &mut self.parts {
+                    p.hold = None;
+                    p.wait = None;
+                }
+                None
+            }
+            When::Tonight(at) => Some(Hold { kind: HoldKind::Tonight, until_ms: Some(at) }),
+            When::Pause => Some(Hold { kind: HoldKind::Paused, until_ms: None }),
+        };
+        self.hold = None;
+        if let Some(h) = wait {
+            for p in self.parts.iter_mut().skip(self.index).filter(|p| p.end.is_none()) {
+                p.wait = Some(h);
+            }
+        }
     }
 
     /// The car under way.
@@ -1369,25 +1454,12 @@ impl Engine {
         Ok(Some(r))
     }
 
-    /// Starts a full rebuild of `car` (`None`: every car) in the background. `by`: the admin who asked (one who sees
-    /// every car: [`Engine::full_rebuild_as`]).
+    /// Starts a full rebuild of `car` (`None`: every car) in the background. `by`: the admin who asked.
     pub fn full_rebuild(
         &self,
         car: Option<CarId>,
         reason: Reason,
         by: Option<String>,
-    ) -> Result<FullRecord, StartError> {
-        self.full_rebuild_as(car, reason, by, true)
-    }
-
-    /// [`Engine::full_rebuild`] asked by an admin who sees every car (`every_car`) or some cars: only the first ends
-    /// a wait of the whole run under way ([`FullRecord::take_in`]).
-    pub fn full_rebuild_as(
-        &self,
-        car: Option<CarId>,
-        reason: Reason,
-        by: Option<String>,
-        every_car: bool,
     ) -> Result<FullRecord, StartError> {
         let cars = match car {
             Some(c) => {
@@ -1398,7 +1470,7 @@ impl Engine {
             }
             None => crate::query::all_cars(self).map_err(|e| crate::Error::Other(e.to_string()))?,
         };
-        self.full_rebuild_asked(cars, car.is_none(), reason, by, every_car)
+        self.full_rebuild_of(cars, car.is_none(), reason, by)
     }
 
     /// Starts a full rebuild of these cars (`all`: they are every car) in the background.
@@ -1409,42 +1481,28 @@ impl Engine {
         reason: Reason,
         by: Option<String>,
     ) -> Result<FullRecord, StartError> {
-        self.full_rebuild_asked(cars, all, reason, by, true)
-    }
-
-    /// [`Engine::full_rebuild_of`] asked by an admin who sees every car (`every_car`) or some cars.
-    fn full_rebuild_asked(
-        &self,
-        cars: Vec<CarId>,
-        all: bool,
-        reason: Reason,
-        by: Option<String>,
-        every_car: bool,
-    ) -> Result<FullRecord, StartError> {
         let cause = match reason {
             Reason::Owner => Cause::owner(by.as_deref()),
             Reason::Version => Cause::new("server_update", "Server updated: the logs are decoded differently"),
         };
         let asks = cars.into_iter().map(|c| (c, vec![cause.clone()])).collect();
-        self.full_rebuild_for(asks, all, reason, by, every_car, None)
+        self.full_rebuild_for(asks, all, reason, by, None)
     }
 
     /// [`Engine::full_rebuild_of`] with each car's causes, held (`hold`) until it may start. One under way takes
     /// the ask in (its cars added, its causes noted on each car, started now if it waited) and is returned: two
     /// never run one after the other for one ask each. One being cancelled keeps the ask for the run that follows
     /// it, started once it has ended ([`FullRecord::queue`]): an ask is never refused for a run under way.
-    /// `every_car`: whoever asked sees every car (only their ask ends a wait of the whole run).
     pub fn full_rebuild_for(
         &self,
         asks: Vec<(CarId, Vec<Cause>)>,
         all: bool,
         reason: Reason,
         by: Option<String>,
-        every_car: bool,
         hold: Option<Hold>,
     ) -> Result<FullRecord, StartError> {
         self.handle()?;
-        let (r, go) = self.full_ask_at(asks, all, reason, by, every_car, hold, now_ms())?;
+        let (r, go) = self.full_ask_at(asks, all, reason, by, hold, now_ms())?;
         if go {
             self.full_spawn();
         }
@@ -1452,14 +1510,12 @@ impl Engine {
     }
 
     /// [`Engine::full_rebuild_for`] at `now`, but its worker: the record the ask leaves, and whether a worker is owed.
-    #[allow(clippy::too_many_arguments)]
     fn full_ask_at(
         &self,
         asks: Vec<(CarId, Vec<Cause>)>,
         all: bool,
         reason: Reason,
         by: Option<String>,
-        every_car: bool,
         hold: Option<Hold>,
         now: u64,
     ) -> Result<(FullRecord, bool), StartError> {
@@ -1481,7 +1537,7 @@ impl Engine {
                 self.full_put(&r)?;
                 return Ok((self.full_rebuild_status()?.unwrap_or(r), false));
             }
-            r.take_in(asks, all, reason, by, every_car, hold, now);
+            r.take_in(asks, all, reason, by, hold, now);
             self.full_put(&r)?;
             let go = !r.held(now);
             return Ok((self.full_rebuild_status()?.unwrap_or(r), go));
@@ -1497,18 +1553,16 @@ impl Engine {
     /// An ask at `now` as [`Engine::full_rebuild_for`] takes it, with no worker started (tests: a run whose steps the
     /// test takes, on its own clock).
     #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
     pub fn full_rebuild_ask_for_tests(
         &self,
         asks: Vec<(CarId, Vec<Cause>)>,
         all: bool,
         reason: Reason,
         by: Option<String>,
-        every_car: bool,
         hold: Option<Hold>,
         now: u64,
     ) -> Result<FullRecord, StartError> {
-        self.full_ask_at(asks, all, reason, by, every_car, hold, now).map(|(r, _)| r)
+        self.full_ask_at(asks, all, reason, by, hold, now).map(|(r, _)| r)
     }
 
     /// Changes the run's record as its worker would (tests: a step of the run, on the test's clock).
@@ -1558,8 +1612,9 @@ impl Engine {
         }
     }
 
-    /// When the full rebuild under way goes on: now, at a time (tonight), or paused until asked again. A worker on
-    /// it stops at its next step (its progress kept, as a restart keeps it). `None`: none runs.
+    /// When the full rebuild under way goes on: now, at a time (tonight), or paused until asked again, each car still
+    /// to do ([`FullRecord::when_at`]). A worker on it stops at its next step (its progress kept, as a restart keeps
+    /// it). `None`: none runs.
     pub fn full_rebuild_when(&self, when: When) -> Result<Option<FullRecord>> {
         let r = {
             let _one = lock(&self.inner.full_start);
@@ -1568,22 +1623,14 @@ impl Engine {
                 return Ok(None);
             }
             if when == When::Now {
-                // (a switch waiting to be tried again is tried now, and a car's grace ends)
-                r.retry_at_ms = None;
-                for p in &mut r.parts {
-                    p.hold = None;
-                }
                 lock(&self.inner.full).put_failed_until = 0;
             }
-            r.hold = match when {
-                When::Now => None,
-                When::Tonight(at) => Some(Hold { kind: HoldKind::Tonight, until_ms: Some(at) }),
-                When::Pause => Some(Hold { kind: HoldKind::Paused, until_ms: None }),
-            };
+            r.when_at(when);
             self.full_put(&r)?;
             r
         };
-        if r.held(now_ms()) {
+        let now = now_ms();
+        if r.held(now) || r.car_waits(now) {
             if let Some(j) = lock(&self.inner.full).job.clone() {
                 j.cancel_now();
             }
@@ -1591,7 +1638,8 @@ impl Engine {
             if when == When::Pause {
                 self.full_left_to_look_at(&r);
             }
-        } else {
+        }
+        if !r.held(now) {
             self.full_spawn();
         }
         self.full_rebuild_status()
@@ -1617,8 +1665,11 @@ impl Engine {
                         && !r.retry_waits(now)
                         && now >= lock(&self.inner.full).put_failed_until =>
                 {
-                    if r.hold.is_some() && !r.held(now) {
-                        r.hold = None;
+                    // (a "tonight" whose time came is gone)
+                    if r.parts.iter().any(|p| p.wait.is_some_and(|h| !h.holds(now))) {
+                        for p in r.parts.iter_mut().filter(|p| p.wait.is_some_and(|h| !h.holds(now))) {
+                            p.wait = None;
+                        }
                         if let Err(err) = self.full_put(&r) {
                             tracing::warn!("full rebuild: its record could not be written: {err}");
                         }
@@ -1652,7 +1703,7 @@ impl Engine {
         let hold = (grace_ms > 0).then(|| Hold { kind: HoldKind::Grace, until_ms: Some(now_ms() + grace_ms) });
         // (each car's own causes: a run of some of them alone says only theirs)
         let asks = stale.iter().map(|c| (*c, self.stale_causes(&[*c]))).collect();
-        let r = self.full_rebuild_for(asks, every, Reason::Version, None, true, hold)?;
+        let r = self.full_rebuild_for(asks, every, Reason::Version, None, hold)?;
         records::put(&self.inner.db, NS, AUTO_KEY, &now_v)?;
         Ok(Some(r))
     }
@@ -1773,10 +1824,12 @@ impl Engine {
         if r.car() == Some(car) && r.phase == Phase::Switching && self.full_switch_state() != SwitchState::Untouched {
             return true;
         }
-        if r.cancel || r.hold.is_some_and(|h| h.kind == HoldKind::Paused && h.holds(now_ms())) {
+        if r.cancel {
             return false;
         }
-        r.cars.get(r.index.min(r.cars.len())..).is_some_and(|left| left.contains(&car))
+        let now = now_ms();
+        let paused = |p: &CarPart| p.wait.is_some_and(|h| h.kind == HoldKind::Paused && h.holds(now));
+        r.cars.iter().zip(&r.parts).skip(r.index).any(|(c, p)| *c == car && !paused(p))
     }
 
     /// The run ended or paused with these cars not switched: each is looked at again, so what it owes that was left
@@ -1802,7 +1855,7 @@ impl Engine {
             && r.car() == Some(car)
             && matches!(r.phase, Phase::Queued | Phase::Copying | Phase::Decoding | Phase::Days | Phase::Switching)
             && r.switch_step != Some(SwitchStep::AfterSwitch)
-            && (!(r.held(now_ms()) || r.cancel)
+            && (!(r.held(now_ms()) || r.car_waits(now_ms()) || r.cancel)
                 || (r.phase == Phase::Switching && self.full_switch_state() != SwitchState::Untouched))
     }
 
@@ -1922,7 +1975,7 @@ impl Engine {
                 let stale: Vec<CarId> = self.version_stale().into_iter().filter(|c| r.cars.contains(c)).collect();
                 let now = now_ms();
                 let asks = stale.iter().map(|c| (*c, self.stale_causes(&[*c]))).collect();
-                r.take_in(asks, false, Reason::Version, None, true, None, now);
+                r.take_in(asks, false, Reason::Version, None, None, now);
                 r.version = now_v.clone();
                 if r.phase == Phase::Switching {
                     // its switch is finished as it was, and the car made again after the others (as it was taken in)
@@ -2302,9 +2355,12 @@ impl Engine {
         Ok(r)
     }
 
-    /// Whether the worker stops now: cancelled, ended, or held (put off or paused: its progress kept).
+    /// Whether the worker stops now: cancelled, ended, or held or its car put off or paused (its progress kept).
     fn full_cancelled(&self) -> bool {
-        self.full_get().ok().flatten().is_none_or(|r| r.cancel || !r.running() || r.held(now_ms()))
+        self.full_get()
+            .ok()
+            .flatten()
+            .is_none_or(|r| r.cancel || !r.running() || r.held(now_ms()) || r.car_waits(now_ms()))
     }
 
     fn full_run(&self) -> Result<()> {
@@ -2318,7 +2374,8 @@ impl Engine {
             // once it is done): a car is never left half switched
             if r.phase == Phase::Switching
                 && let Some(car) = r.car()
-                && (!(r.cancel || r.held(now_ms())) || self.full_switch_state() != SwitchState::Untouched)
+                && (!(r.cancel || r.held(now_ms()) || r.car_waits(now_ms()))
+                    || self.full_switch_state() != SwitchState::Untouched)
             {
                 if self.full_car(car, &r)? {
                     self.full_next()?;
@@ -2333,6 +2390,16 @@ impl Engine {
             if r.held(now_ms()) {
                 // put off or paused: left as a stop of the server leaves it, carried on when the hold ends
                 return Ok(());
+            }
+            if r.car_waits(now_ms()) {
+                // the car under way is put off or paused while a car after it waits nothing (taken in since): that
+                // one has the turn, as a run of it alone would not wait; the car waiting is made again from its copy
+                let mut gave = false;
+                self.full_edit(|r| gave = r.give_turn_at(now_ms()))?;
+                if gave {
+                    self.inner.db.remove_shadow(SHADOW)?;
+                }
+                continue;
             }
             // (the next car waits its own grace: one still to do that waits none goes first)
             if r.clone().turn_at(now_ms()) {
@@ -3292,7 +3359,7 @@ mod tests {
         let asks = vec![(1, Vec::new()), (2, Vec::new())];
         let mut r = FullRecord::begin(1, asks, false, Reason::Version, None, Some(grace), "v".into(), 10);
         assert_eq!((r.hold, r.hold_now(20)), (None, Some(grace)), "{r:#?}");
-        r.take_in(vec![(2, vec![Cause::owner(Some("b"))])], false, Reason::Owner, Some("b".into()), true, None, 20);
+        r.take_in(vec![(2, vec![Cause::owner(Some("b"))])], false, Reason::Owner, Some("b".into()), None, 20);
         assert!(!r.held(20), "their car goes at once: {r:#?}");
         assert_eq!((r.car(), r.parts[1].car, r.parts[1].hold), (Some(2), 1, Some(grace)), "car 1 keeps its grace");
 
@@ -3404,13 +3471,13 @@ mod tests {
         let grace = Hold { kind: HoldKind::Grace, until_ms: Some(10_000) };
         let mut r = FullRecord::begin(1, vec![(2, Vec::new())], false, Reason::Owner, None, None, "v".into(), 10);
         r.phase_at(Phase::Decoding, 20);
-        r.take_in(vec![(1, Vec::new())], false, Reason::Version, None, true, Some(grace), 30);
+        r.take_in(vec![(1, Vec::new())], false, Reason::Version, None, Some(grace), 30);
         assert!(!r.held(40), "the car under way goes on");
         r.next_car_at(50);
         assert_eq!(r.hold_now(50), Some(grace), "its turn waits its grace");
         assert!(!r.held(10_000), "until it ends");
         let mut asked = r.clone();
-        asked.take_in(vec![(1, Vec::new())], false, Reason::Owner, Some("b".into()), true, None, 60);
+        asked.take_in(vec![(1, Vec::new())], false, Reason::Owner, Some("b".into()), None, 60);
         assert!(!asked.held(60), "an admin's ask for the car starts it");
     }
 
@@ -3423,46 +3490,115 @@ mod tests {
         let owner = || vec![Cause::owner(Some("b"))];
         let mut r = FullRecord::begin(1, vec![(2, Vec::new())], false, Reason::Owner, None, None, "v".into(), 10);
         r.phase_at(Phase::Decoding, 20);
-        r.take_in(vec![(1, Vec::new())], false, Reason::Version, None, true, Some(grace), 30);
+        r.take_in(vec![(1, Vec::new())], false, Reason::Version, None, Some(grace), 30);
         r.next_car_at(50);
         assert!(r.held(50), "{r:#?}");
-        r.take_in(vec![(3, owner())], false, Reason::Owner, Some("b".into()), true, None, 60);
+        r.take_in(vec![(3, owner())], false, Reason::Owner, Some("b".into()), None, 60);
         assert!(!r.held(60), "the car asked for waits another car's grace: {r:#?}");
         assert_eq!(r.car(), Some(3));
         assert_eq!(r.parts[r.index + 1].hold, Some(grace), "the waiting car keeps its own grace");
 
         let mut r = FullRecord::begin(1, vec![(2, Vec::new())], false, Reason::Owner, None, None, "v".into(), 10);
         r.phase_at(Phase::Decoding, 20);
-        r.take_in(vec![(1, Vec::new())], false, Reason::Version, None, true, Some(grace), 30);
-        r.take_in(vec![(3, owner())], false, Reason::Owner, Some("b".into()), true, None, 40);
+        r.take_in(vec![(1, Vec::new())], false, Reason::Version, None, Some(grace), 30);
+        r.take_in(vec![(3, owner())], false, Reason::Owner, Some("b".into()), None, 40);
         r.next_car_at(50);
         assert_eq!((r.car(), r.held(50)), (Some(3), false), "{r:#?}");
         r.next_car_at(60);
         assert_eq!((r.car(), r.hold_now(60)), (Some(1), Some(grace)), "then the car waiting its grace: {r:#?}");
     }
 
-    /// A run put off until tonight or paused (by an admin who sees every car) goes on only for an ask of one who sees
-    /// every car: an admin of some cars has their car join it and wait with it, read as a run of their car alone
-    /// put off or paused (their car's own state: nothing of the other cars).
+    /// A new version's plan paused or put off until tonight reads so at once (the pause comes before each car's
+    /// grace), and an admin's ask for one car ends that car's wait alone: it goes, the other stays paused.
     #[test]
-    fn only_an_admin_who_sees_every_car_ends_a_wait_of_the_whole_run() {
+    fn a_planned_run_paused_or_put_off_reads_so_at_once_and_an_ask_ends_its_cars_alone() {
+        let grace = Hold { kind: HoldKind::Grace, until_ms: Some(600_000) };
+        let tonight = Hold { kind: HoldKind::Tonight, until_ms: Some(900_000) };
         let paused = Hold { kind: HoldKind::Paused, until_ms: None };
-        let tonight = Hold { kind: HoldKind::Tonight, until_ms: Some(100_000) };
-        let asked = |who: &str| vec![(1, vec![Cause::owner(Some(who))])];
-        for hold in [paused, tonight] {
+        for (when, hold) in [(When::Pause, paused), (When::Tonight(900_000), tonight)] {
+            let asks = vec![(1, Vec::new()), (2, Vec::new())];
+            let mut r = FullRecord::begin(1, asks, false, Reason::Version, None, Some(grace), "v".into(), 10);
+            r.when_at(when);
+            assert_eq!(r.hold_now(20), Some(hold), "not its grace: {r:#?}");
+            r.take_in(vec![(2, vec![Cause::owner(Some("b"))])], false, Reason::Owner, Some("b".into()), None, 30);
+            assert_eq!((r.held(30), r.car()), (false, Some(2)), "the car asked for goes: {r:#?}");
+            assert_eq!(r.parts[1].waits_at(30), Some(hold), "the other still waits: {r:#?}");
+            r.when_at(When::Now);
+            assert!(r.parts.iter().all(|p| p.waits_at(30).is_none()), "Start now ends every car's: {r:#?}");
+        }
+    }
+
+    /// A pause or a "tonight" is of the cars still to do when it was chosen: a car taken in after it (any ask) waits
+    /// none of it, and the car under way, put off or paused, gives it the turn (made again from its copy later), so
+    /// what an admin of that car reads is a run of it alone, not held; a car paused with it reads paused.
+    #[test]
+    fn a_car_taken_in_after_a_pause_waits_none_of_it() {
+        let grace = Hold { kind: HoldKind::Grace, until_ms: Some(600_000) };
+        for when in [When::Pause, When::Tonight(900_000)] {
             let mut r = FullRecord::begin(1, vec![(2, Vec::new())], false, Reason::Owner, None, None, "v".into(), 10);
             r.phase_at(Phase::Decoding, 20);
-            r.hold = Some(hold);
-            let mut some = r.clone();
-            some.take_in(asked("b"), false, Reason::Owner, Some("b".into()), false, None, 30);
-            assert_eq!((some.hold, some.hold_now(30)), (Some(hold), Some(hold)), "the run still waits: {some:#?}");
-            assert_eq!(some.cars, vec![2, 1], "their car joined it");
-            let mine = crate::full_view::seen_by(&some, &|c| c == 1).expect("their car's run");
-            assert_eq!((mine.cars.clone(), mine.hold_now(30)), (vec![1], Some(hold)), "theirs waits too: {mine:#?}");
-            let mut every = r.clone();
-            every.take_in(asked("a"), false, Reason::Owner, Some("a".into()), true, None, 30);
-            assert!(every.hold.is_none() && !every.held(30), "an admin who sees every car starts it: {every:#?}");
+            (r.logs_done, r.logs_total) = (5, 9);
+            r.when_at(when);
+            assert!(r.held(30) && r.car_waits(30), "{r:#?}");
+            r.take_in(vec![(1, vec![Cause::owner(Some("b"))])], false, Reason::Owner, Some("b".into()), None, 40);
+            assert!(!r.held(40) && r.car_waits(40), "their car waits nothing: {r:#?}");
+            let theirs = crate::full_view::seen_by(&r, &|c| c == 1).expect("their run");
+            assert_eq!((theirs.hold_now(40), theirs.phase), (None, Phase::Queued), "{theirs:#?}");
+            assert!(r.give_turn_at(50), "{r:#?}");
+            assert_eq!((r.car(), r.phase, r.logs_done, r.logs_total), (Some(1), Phase::Queued, 0, 0), "{r:#?}");
+            assert!(!r.held(50) && r.parts[1].wait.is_some(), "car 2 still waits: {r:#?}");
+            r.phase_at(Phase::Decoding, 60);
+            r.next_car_at(70);
+            assert!(r.held(70), "then the run waits for car 2: {r:#?}");
+
+            // a new version's car taken in after the pause waits its grace alone
+            let mut r = FullRecord::begin(1, vec![(2, Vec::new())], false, Reason::Owner, None, None, "v".into(), 10);
+            r.when_at(when);
+            r.take_in(vec![(1, Vec::new())], false, Reason::Version, None, Some(grace), 20);
+            assert_eq!(r.parts[1].waits_at(20), Some(grace), "{r:#?}");
+            assert!(
+                !r.held(600_000) && r.turn_at(600_000) && r.car() == Some(1),
+                "it goes once its grace ends: {r:#?}"
+            );
+
+            // a car paused with it reads paused, as a run of it alone paused
+            let mut r = FullRecord::begin(
+                1,
+                vec![(2, Vec::new()), (1, Vec::new())],
+                false,
+                Reason::Owner,
+                None,
+                None,
+                "v".into(),
+                10,
+            );
+            r.phase_at(Phase::Decoding, 20);
+            r.when_at(when);
+            let theirs = crate::full_view::seen_by(&r, &|c| c == 1).expect("their run");
+            assert_eq!(theirs.hold_now(30), r.parts[1].wait, "{theirs:#?}");
         }
+    }
+
+    /// A run paused or put off by the server before each car had its own wait: each car still to do waits it.
+    #[test]
+    fn a_wait_kept_on_the_whole_run_is_each_cars_still_to_do() {
+        let paused = Hold { kind: HoldKind::Paused, until_ms: None };
+        let mut old = FullRecord::begin(
+            1,
+            vec![(1, Vec::new()), (2, Vec::new())],
+            false,
+            Reason::Owner,
+            None,
+            None,
+            "v".into(),
+            10,
+        );
+        old.next_car_at(20);
+        old.hold = Some(paused);
+        old.parts.clear();
+        old.mend_parts();
+        assert_eq!((old.hold, old.parts[0].wait, old.parts[1].wait), (None, None, Some(paused)), "{old:#?}");
+        assert_eq!(old.hold_now(30), Some(paused));
     }
 
     #[test]

@@ -1402,12 +1402,14 @@ fn a_planned_full_rebuild_can_be_started_now_put_off_or_paused() {
         k.engine.idle().await;
         let r = k.engine.full_rebuild_status().unwrap().unwrap();
         assert!(r.held(now()) && r.phase == engine::full::Phase::Queued && r.logs_done == 0, "it waits: {r:#?}");
+        // (paused or put off at once, not still counting down its grace)
         let r = k.engine.full_rebuild_when(engine::full::When::Pause).unwrap().unwrap();
-        assert_eq!(r.hold.unwrap().kind, engine::full::HoldKind::Paused);
+        assert_eq!(r.hold_now(now()).map(|h| h.kind), Some(engine::full::HoldKind::Paused), "{r:#?}");
         let at = engine::full::tonight_ms(now(), "UTC");
         assert!(at > now() && at - now() <= 86_400_000);
         let r = k.engine.full_rebuild_when(engine::full::When::Tonight(at)).unwrap().unwrap();
-        assert_eq!(r.hold, Some(engine::full::Hold { kind: engine::full::HoldKind::Tonight, until_ms: Some(at) }));
+        let tonight = engine::full::Hold { kind: engine::full::HoldKind::Tonight, until_ms: Some(at) };
+        assert_eq!(r.hold_now(now()), Some(tonight), "{r:#?}");
         // an admin's ask joins it, and it goes on now
         let joined = k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, Some("admin".into())).unwrap();
         assert_eq!(joined.id, planned.id, "one run");
@@ -1741,7 +1743,7 @@ fn a_cancel_that_met_a_pause_is_finished_not_kept_paused() {
         e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
         e.idle().await;
         let r = e.full_rebuild_status().unwrap().unwrap();
-        assert!(r.running() && r.cancel && r.hold.is_some(), "the meeting: {r:#?}");
+        assert!(r.running() && r.cancel && r.held(r.phase_started_ms + 60_000), "the meeting: {r:#?}");
         // a paused run has no speed and no time left, whatever the clock says
         let rates = r.rates(r.phase_started_ms + 60_000);
         assert!(rates.eta_ms.is_none() && rates.logs_per_s.is_none() && rates.bytes_per_s.is_none(), "{rates:?}");

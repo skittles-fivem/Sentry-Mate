@@ -308,7 +308,6 @@ fn a_full_rebuild_with_other_cars_reads_to_an_admin_of_some_cars_as_a_run_of_the
         false,
         Reason::Version,
         None,
-        true,
         None,
         6_000,
     );

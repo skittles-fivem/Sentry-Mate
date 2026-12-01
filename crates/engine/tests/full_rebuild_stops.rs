@@ -570,7 +570,7 @@ fn a_restart_mid_switch_finishes_it() {
 }
 
 /// Cancel and Pause pressed while the car is switched: the switch is finished first (no car half switched), then
-/// the run ends cancelled, or waits paused with the car done.
+/// the run ends cancelled, or (paused at its last car: no car left to wait) done.
 #[test]
 fn cancel_or_pause_during_the_switch_finishes_it_first() {
     for what in ["cancel", "pause", "cancel with the worker gone"] {
@@ -611,18 +611,10 @@ fn cancel_or_pause_during_the_switch_finishes_it_first() {
             }
             e.full_rebuild_switch_test(None);
             if what == "pause" {
-                for _ in 0..60_000 {
-                    if e.full_worker_alive().unwrap().is_none() && !e.full_rebuild_worker() {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                let r = e.full_rebuild_status().unwrap().unwrap();
-                assert!(r.running() && r.hold.is_some() && r.index == 1, "paused after the switch: {r:#?}");
-                assert!(switched(&k, &e, car), "pause: the car was left half switched");
-                e.full_rebuild_when(When::Now).unwrap();
+                // (the pause is of the cars still to do: the car switched was the last, so none is left to wait)
                 let r = full_done(&e).await;
-                assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+                assert_eq!((r.status, r.index), (FullStatus::Done, 1), "{r:#?}");
+                assert!(switched(&k, &e, car), "pause: the car was left half switched");
             } else {
                 let r = full_done(&e).await;
                 assert_eq!(r.status, FullStatus::Cancelled, "{what}: {r:#?}");

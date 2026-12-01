@@ -113,10 +113,13 @@ fn an_update_during_a_run_plans_the_other_cars_with_their_grace() {
             e.set_car_version(c, "decode-0.rules-0.dbc-00000000").unwrap();
         }
         e.full_resume_for_tests();
+        // (901 taken in again waits none of the pause, which was of the cars still to do then: it may go first)
         let r = e.full_rebuild_status().unwrap().unwrap();
-        assert_eq!(r.cars, vec![901, 902, 901], "{r:#?}");
+        assert_eq!((r.cars.iter().filter(|c| **c == 901).count(), r.cars.len()), (2, 3), "{r:#?}");
+        let paused = r.parts.iter().find(|p| p.car == 902).and_then(|p| p.wait).map(|h| h.kind);
+        assert_eq!(paused, Some(HoldKind::Paused), "902 still paused: {r:#?}");
         let r = e.full_rebuild_auto_plan(600_000).unwrap().expect("planned");
-        assert_eq!(r.cars, vec![901, 902, 901, 903], "{r:#?}");
+        assert_eq!(r.cars.last(), Some(&903), "{r:#?}");
         let part = r.parts.last().unwrap();
         assert_eq!(part.hold.map(|h| h.kind), Some(HoldKind::Grace), "{part:#?}");
         // to an admin of 903 alone: their run, waiting its grace (and the paused run of other cars is not theirs)
