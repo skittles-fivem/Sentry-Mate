@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
-# Builds the binary the image takes, the way the Dockerfile's `build` stage
-# does (the same Rust image, read from the Dockerfile with its digest; the
-# same `cargo build --release --locked -p sentry-mate`), but with a build
-# folder kept between runs, so a push builds again only the crates it
-# changed. The Image workflow runs it, then builds the image with
+# Builds the binary the image takes, as the Dockerfile's `build` stage does
+# (the same Rust, the same `cargo build --release --locked -p sentry-mate`,
+# a static musl binary), but with a build folder kept between runs, so a push
+# builds again only the crates it changed, and in the Dockerfile's `ci-rust`
+# image (read from the Dockerfile with its digest): a rustc built for glibc,
+# building for <arch>-unknown-linux-musl with musl-tools for ring's C. The
+# alpine image's rustc is built for musl, whose memory allocator made it
+# about 2.5 times as slow: main's push efb64a5 (61 files since the kept
+# build) took 487 s on CI in it, web alone 313 s; the same push took 174 s
+# with a glibc rustc (web 104 s) on a machine where CI's test builds take
+# as long as on CI, and a build from nothing 255 s, where CI took 11.9 min. The Image workflow runs it, then builds the image with
 # build-contexts: binary=OUT, in place of the Dockerfile's two build stages.
 #
 #   .github/build-binary.sh CACHE OUT
@@ -38,15 +44,17 @@ set -euo pipefail
 
 cache="${1:?usage: build-binary.sh CACHE OUT}"
 out="${2:?usage: build-binary.sh CACHE OUT}"
-image="$(awk 'toupper($1) == "FROM" && $2 ~ /^rust:/ { print $2; exit }' Dockerfile)"
-[[ "$image" == *@sha256:* ]] || { echo "::error::no pinned rust image in the Dockerfile"; exit 1; }
+image="$(awk 'toupper($1) == "FROM" && $2 ~ /^rust:/ && tolower($NF) == "ci-rust" { print $2; exit }' Dockerfile)"
+[[ "$image" == *@sha256:* ]] || { echo "::error::no pinned rust image AS ci-rust in the Dockerfile"; exit 1; }
+triple="$(uname -m)-unknown-linux-musl"
 
-# Each crate's folder in target/release/incremental holds its sessions,
+# Each crate's folder in target/<triple>/release/incremental (and
+# target/release/incremental, the build scripts') holds its sessions,
 # s-<time>-<id>-<hash>/ with s-<time>-<id>.lock: all but the newest finished
 # one (and its lock) are removed.
 prune_incremental() {
   local crate newest s
-  for crate in "$1"/release/incremental/*/; do
+  for crate in "$1"/release/incremental/*/ "$1"/*/release/incremental/*/; do
     [ -d "$crate" ] || continue
     newest="$(ls -1dt "$crate"s-*/ 2>/dev/null | grep -v -- '-working/$' | head -1 || true)"
     newest="${newest%/}"
@@ -95,14 +103,19 @@ rm -f "$cache/target/built-from"
 npm ci --prefix ui/tools/bundle --no-audit --no-fund --loglevel=error
 node ui/tools/bundle/bundle.mjs "$cache/ui-bundle"
 
+# musl-tools and the musl target are added as root (a few seconds), then the
+# build runs as the runner's user, so the kept folder stays its own.
 docker run --rm \
-  --user "$(id -u):$(id -g)" \
   -v "$PWD:/src:ro" -v "$cache:/cache" -w /src \
   -e CARGO_HOME=/cache/home -e CARGO_TARGET_DIR=/cache/target -e CARGO_TERM_COLOR=always -e CARGO_PROFILE_RELEASE_INCREMENTAL=true \
   -e SENTRY_MATE_UI_BUNDLE=/cache/ui-bundle \
   -e SENTRY_MATE_BUILD="${BUILD_NUMBER:-}" -e SENTRY_MATE_COMMIT="${GIT_SHA:-}" -e SENTRY_MATE_DATE="${BUILD_DATE:-}" \
+  -e TRIPLE="$triple" -e AS_USER="$(id -u)" -e AS_GROUP="$(id -g)" \
   "$image" \
-  sh -c 'apk info -e musl-dev >/dev/null && cargo build --release --locked -p sentry-mate --timings'
+  sh -ec 'apt-get -qq update && apt-get -qq install -y --no-install-recommends musl-tools >/dev/null
+    rustup target add "$TRIPLE"
+    exec env "CC_$TRIPLE=musl-gcc" setpriv --reuid="$AS_USER" --regid="$AS_GROUP" --clear-groups \
+      cargo build --release --locked -p sentry-mate --target "$TRIPLE" --timings'
 prune_incremental "$cache/target"
 # the slowest units of this build (the report itself is not kept)
 python3 - "$cache"/target/cargo-timings/cargo-timing.html <<'PY' || true
@@ -112,11 +125,11 @@ units.sort(key=lambda u: -u["duration"])
 print("the slowest units: " + ", ".join(f"{u['name']}{' (' + u['target'].strip() + ')' if u.get('target', '').strip() else ''} {u['duration']:.1f} s" for u in units[:8]))
 PY
 rm -rf "$cache/target/cargo-timings"
-du -sh "$cache/target" "$cache/target/release/incremental" "$cache/home" 2>/dev/null || true
+du -sh "$cache/target" "$cache/target/$triple/release/incremental" "$cache/home" 2>/dev/null || true
 git rev-parse HEAD > "$cache/target/built-from"
 
 rm -rf "$out"
 mkdir -p "$out/out"
-cp "$cache/target/release/sentry-mate" "$out/sentry-mate"
+cp "$cache/target/$triple/release/sentry-mate" "$out/sentry-mate"
 install -d -m 700 "$out/out/data" "$out/out/keys"
 "$out/sentry-mate" --version
