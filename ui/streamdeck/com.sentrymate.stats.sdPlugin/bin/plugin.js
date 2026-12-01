@@ -175,17 +175,22 @@ function answerError(status, body) {
   return `HTTP ${status}`;
 }
 
-/** The request's path and query: the car and units, never the token (it goes in a header). */
-function nowPath(u, cfg) {
+/** How long a request waits on the server for newer values (s): below TIMEOUT_MS. */
+const WAIT_S = 6;
+
+/** The request's path and query: the car and units, never the token (it goes in a header); with `after` (the last
+ * answer's at_ms), the server waits up to WAIT_S for newer values before it answers. */
+function nowPath(u, cfg, after) {
   const q = new URLSearchParams();
   if (cfg.units === 'km' || cfg.units === 'mi') q.set('units', cfg.units);
   if (cfg.car) q.set('car', String(cfg.car).trim());
+  if (Number.isFinite(after)) { q.set('after_ms', String(after)); q.set('wait', String(WAIT_S)); }
   const qs = q.toString();
   return `${u.pathname.replace(/\/+$/, '')}${DECK_PATH}${qs ? `?${qs}` : ''}`;
 }
 
 /** GET the link's JSON: { data } or { error: a short reason for the key }. */
-async function fetchNow(cfg) {
+async function fetchNow(cfg, after) {
   let u;
   try { u = new URL(String(cfg.server || '').trim()); } catch { return { error: 'bad link' }; }
   // before any connection: the token never goes over plain http, except to this computer
@@ -193,7 +198,7 @@ async function fetchNow(cfg) {
   const pinText = String(cfg.pin || '').trim();
   const pin = pinText ? pinOf(pinText) : null;
   if (pinText && !pin) return { error: 'bad link' };
-  const path = nowPath(u, cfg);
+  const path = nowPath(u, cfg, after);
   const headers = { Authorization: `Bearer ${cfg.token}` };
   try {
     const r = u.protocol === 'https:' && pin ? await getOver(u, path, await pinnedSocket(u, pin), headers) : await getPlain(u, path, headers);
@@ -262,7 +267,10 @@ function keyFace(cfg, stat, last) {
   return { title, value: p.value, unit: p.unit, foot: age(d.age_s), dim: !!d.stale, ink: stat === 'state' ? STATE_INK[p.value] : null };
 }
 
-function createPlugin({ send, fetch = fetchNow, setTimer = setInterval, clearTimer = clearInterval }) {
+// watch: after each answer, ask again at once with its at_ms, and the server answers as soon as newer values come
+// (or after WAIT_S): the keys show new data within a second of the server having it. A server that answers such a
+// request at once with nothing newer (one from before waiting requests) is asked on the timer only.
+function createPlugin({ send, fetch = fetchNow, setTimer = setInterval, clearTimer = clearInterval, watch = false, now = Date.now }) {
   const DEFAULTS = { server: '', token: '', pin: '', units: '', car: '', every: 5 };
   let cfg = { ...DEFAULTS };
   const keys = new Map(); // context -> { stat }
@@ -277,14 +285,19 @@ function createPlugin({ send, fetch = fetchNow, setTimer = setInterval, clearTim
     send({ event: 'setImage', context, payload: { image: picture(keyFace(cfg, k.stat || 'battery', last)), target: 0 } });
   }
   const drawAll = () => { for (const c of keys.keys()) draw(c); };
-  function ask() {
+  function ask(waiting) {
     if (asking || !cfg.server || !cfg.token || !keys.size) return asking;
     const mine = gen;
-    asking = Promise.resolve().then(() => fetch(cfg)).catch(() => ({ error: 'can\'t reach' })).then((r) => {
+    const after = waiting && Number.isFinite(last?.data?.at_ms) ? last.data.at_ms : undefined;
+    const began = now();
+    asking = Promise.resolve().then(() => fetch(cfg, after)).catch(() => ({ error: 'can\'t reach' })).then((r) => {
       asking = null;
       if (mine !== gen) return ask(); // the link changed meanwhile: ask with the new one
       last = r;
       drawAll();
+      // values: wait for the next ones, unless this server answered a waiting request at once with nothing newer
+      const newer = after === undefined || (r.data?.at_ms ?? -Infinity) > after;
+      if (watch && r.data && keys.size && (newer || now() - began >= 1000)) setImmediate(() => ask(true));
       return undefined;
     });
     return asking;
@@ -335,7 +348,7 @@ if (require.main === module) {
     onMessage: (m) => plugin.onMessage(m),
     onClose: () => process.exit(0)
   });
-  plugin = createPlugin({ send: sd.send });
+  plugin = createPlugin({ send: sd.send, watch: true });
 }
 
 module.exports = { createPlugin, fetchNow, nowPath, answerError, pinMatches, parts, keyFace, picture, age, streamDeckSocket };

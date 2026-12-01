@@ -12,6 +12,10 @@
 //!   values as JSON, or one as plain text with its unit. The token opens these two routes and nothing else (the guard
 //!   reads no session here, and no other route reads this token).
 //!
+//! - `GET /api/v1/deck/now?after_ms=<at_ms>&wait=<s>`: the same, but while the car's values are no newer than
+//!   `after_ms` (the last answer's `at_ms`) the answer waits up to `wait` seconds ([`MAX_WAIT_S`] at most) for its
+//!   next live values, so a deck shows new data as soon as the server has it without asking every second.
+//!
 //! The token is scoped to the cars the admin picked: an answer never names another car, not even its id. A `car=`
 //! that is not one of the link's cars answers as one that does not exist (`404 no_such_car`). The values are the
 //! car's Now ([`engine::query::now::now_view`]), worked out at most every [`CACHE_MS`]; no position is in them.
@@ -54,6 +58,8 @@ pub const PER_MINUTE: u32 = 120;
 /// Wrong tokens from one address in [`WRONG_WINDOW_MS`] before it gets `429` for the rest of the window.
 pub const WRONG_FREE: u32 = 20;
 pub const WRONG_WINDOW_MS: u64 = 10 * 60_000;
+/// The longest a request with `wait` waits for newer values (s): below the plugin's 8 s timeout.
+pub const MAX_WAIT_S: u64 = 6;
 /// A token starts with this (so a leaked one is recognisable).
 pub const TOKEN_PREFIX: &str = "smd_";
 
@@ -456,8 +462,45 @@ async fn now_all(
     p: Params,
 ) -> ApiResult<Response> {
     let token = token_of(&headers, &p);
-    let v = app.blocking(move |app| now_answer(app, conn.ip, token, &p)).await?;
+    let v = answer_when_newer(&app, conn.ip, token, p).await?;
     Ok(Json(v).into_response())
+}
+
+/// `after_ms` and `wait` of a request that waits for newer values (`None`: it answers at once).
+fn wait_of(p: &Params) -> Option<(u64, u64)> {
+    let after = p.get("after_ms")?.trim().parse::<u64>().ok()?;
+    let wait = p.get("wait")?.trim().parse::<u64>().ok()?.min(MAX_WAIT_S);
+    (wait > 0).then_some((after, wait))
+}
+
+/// [`now_answer`], waiting (when asked: [`wait_of`]) for values of the answer's car newer than the asker has: the
+/// engine's next live values of that car (never another car's), or the wait's end, answer again.
+async fn answer_when_newer(app: &AppState, ip: IpAddr, token: Option<String>, p: Params) -> ApiResult<Value> {
+    let wait = wait_of(&p);
+    // (subscribed before the first answer: values that come while it is worked out are not missed)
+    let mut rx = match (wait, app.service::<Engine>()) {
+        (Some(_), Ok(e)) => Some(e.subscribe()),
+        _ => None,
+    };
+    let (t, q) = (token.clone(), p.clone());
+    let v = app.blocking(move |app| now_answer(app, ip, t, &q)).await?;
+    let (Some((after, secs)), Some(rx)) = (wait, rx.as_mut()) else { return Ok(v) };
+    if v["at_ms"].as_u64().unwrap_or(0) > after {
+        return Ok(v);
+    }
+    let Some(car) = v["car"]["id"].as_str().and_then(ids::parse_car) else { return Ok(v) };
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        match tokio::time::timeout_at(until, rx.recv()).await {
+            Ok(Ok(engine::Event::Now { car: c, .. })) if c == car => break,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => break,
+            Ok(Ok(_)) => {}
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => return Ok(v),
+        }
+    }
+    // the newer values, not the kept answer
+    app.deck.mem().cache.clear();
+    app.blocking(move |app| now_answer(app, ip, token, &p)).await
 }
 
 /// `GET /deck/now/<stat>`: one stat as plain text with its unit (`78%`, `312 km`, `—` without a value).

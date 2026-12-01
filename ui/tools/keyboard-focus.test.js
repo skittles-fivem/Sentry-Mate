@@ -103,7 +103,7 @@ for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
 const LIVE_PARTS = '.now-head, .now-inputs, .map-tools, .now-panels, .today-tl, .window-head';
 for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
   test(`${pack}: the car overview's live updates leave the focused control in place`, { skip: SKIP, timeout: 240000 }, async () => {
-    // live values every 0.5 s (the page draws them every 2 s) and a list change every 3 s
+    // live values every 0.5 s (the page draws them at once, then at most once a second) and a list change every 3 s
     await withPack(pack, ['--sse-interval-ms', '500', '--rows-every-s', '3'], async ({ origin, context }) => {
       const { page, errors } = await openPage(context, `${origin}/cars/c1`, 'car');
       await page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {});
