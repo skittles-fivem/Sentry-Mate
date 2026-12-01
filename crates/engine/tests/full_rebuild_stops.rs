@@ -1534,6 +1534,121 @@ fn a_long_noted_window_built_in_slices_never_reads_all_of_its_samples_at_once() 
     });
 }
 
+/// A parked minute every four hours for four days, those `far` far off (made-up places at sea), all decoded, the four
+/// days then noted at once as a rebuild of the car notes its API data. Returns the car.
+async fn four_days_noted(k: &Kit, far: impl Fn(u64) -> bool) -> u32 {
+    const EVERY: u64 = 4 * 3_600_000;
+    const LOGS: u64 = 25;
+    const FAR: (f64, f64) = (-40.0, 150.0);
+    for j in 0..LOGS {
+        let at = if far(j) { FAR } else { (LAT, LON) };
+        let (name, log, side) = minute_where(T0_MS + j * EVERY, j, Minute::Parked, at);
+        upload(k, &name, &log).await;
+        upload(k, &format!("{name}.json"), &side).await;
+    }
+    k.engine.idle().await;
+    let car = the_car(k);
+    assert_eq!(tokio::task::block_in_place(|| decoded(&k.engine, car)), LOGS as usize);
+    let end = T0_MS + (LOGS - 1) * EVERY + 60_000;
+    set_api_noted(k, car, &[(T0_MS, end)]);
+    car
+}
+
+/// The windows of a car's API note built in slices and not yet to their end (`api_dirty_going`).
+fn api_going(k: &Kit, car: u32) -> Vec<(u64, u64, u64)> {
+    k.db.kv()
+        .get("engine", &format!("car/{car}/api_dirty_going"))
+        .unwrap()
+        .map_or_else(Vec::new, |v| serde_json::from_slice(&v).unwrap())
+}
+
+/// Something written to the car after each slice of a long noted window (here a setting, as a live log, an API poll
+/// or a place changed would): the rest of the window is still the window's, its GPS fixes planned again over all of
+/// it from its start, never over the rest alone; and only a few times in all, never once a slice (each reading the
+/// whole rest of the window again).
+#[test]
+fn the_rest_of_a_long_noted_window_is_planned_over_all_of_it_and_a_few_times_at_most() {
+    let rt = rt();
+    rt.block_on(async {
+        // (slices of eight hours: a dozen or so over the four days)
+        let k = kit_with(Options { workers: 2, noted_slice_ms: 8 * 3_600_000, ..Options::default() });
+        let car = four_days_noted(&k, |j| j < 6).await;
+        let e = k.engine.clone();
+        let bumps = Arc::new(AtomicU64::new(0));
+        let (e2, b2) = (e.clone(), bumps.clone());
+        e.noted_piece_hook_for_tests(Some(Arc::new(move |_| {
+            let n = b2.fetch_add(1, Ordering::SeqCst);
+            e2.db().set_setting("tests.bump", serde_json::json!(n)).unwrap();
+        })));
+        e.window_plans_for_tests(car);
+        let pieces = e.noted_spans_for_tests();
+        e.api_build_for_tests(car);
+        e.idle().await;
+        e.noted_piece_hook_for_tests(None);
+        let built = e.noted_spans_for_tests() - pieces;
+        let plans = e.window_plans_for_tests(car);
+        assert!(built >= 5, "the window was built in {built} pieces");
+        assert!(bumps.load(Ordering::SeqCst) >= 5);
+        let start = plans.first().expect("the window was planned").0;
+        assert!(start < T0_MS + 3_600_000, "the window starts at {start}");
+        assert!(plans.iter().all(|p| p.0 == start), "the rest of the window was planned on its own: {plans:?}");
+        assert!(plans.len() <= 3, "planned {} times over {built} pieces: {plans:?}", plans.len());
+        assert!(api_noted(&k, car).is_empty(), "the note was left");
+        assert!(api_going(&k, car).is_empty(), "the window was left noted as going");
+        assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+    });
+}
+
+/// A long noted window whose build stops after its first slice (a restart): the rest is built by the next start as
+/// the window's, its GPS fixes planned over all of it from its start, so the far fixes of its first day are the run
+/// left out as when the window is built whole (planned over the rest alone, they are not in it, and its word and
+/// runs are the rest's).
+#[test]
+fn the_rest_of_a_long_noted_window_after_a_restart_keeps_the_fixes_the_window_built_whole_keeps() {
+    let rt = rt();
+    rt.block_on(async {
+        let far = |j: u64| j < 6;
+        // the window built whole: the fixes it leaves out
+        let whole = {
+            let k = kit_with(Options { workers: 2, noted_slice_ms: 0, ..Options::default() });
+            let car = four_days_noted(&k, far).await;
+            let e = k.engine.clone();
+            let fixes = e.stats().gps_fixes_dropped;
+            e.api_build_for_tests(car);
+            e.idle().await;
+            assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+            e.stats().gps_fixes_dropped - fixes
+        };
+        assert!(whole > 0, "the window built whole left the far fixes out");
+        let k = kit();
+        let car = four_days_noted(&k, far).await;
+        let e = k.engine.clone();
+        e.window_plans_for_tests(car);
+        e.noted_stop_once_for_tests();
+        e.api_build_for_tests(car);
+        e.idle().await;
+        let first = e.window_plans_for_tests(car);
+        let start = first.first().expect("the window was planned").0;
+        assert!(!api_noted(&k, car).is_empty(), "the build did not stop part way");
+        assert_eq!(api_going(&k, car).len(), 1, "the window's rest is not noted as the window's");
+        // the restart: another engine on the same data
+        let again = Engine::new(k.db.clone(), k.store.clone(), Options { workers: 2, ..Options::default() });
+        again.start().unwrap();
+        again.idle().await;
+        again.api_build_for_tests(car);
+        again.idle().await;
+        let plans = again.window_plans_for_tests(car);
+        assert!(api_noted(&k, car).is_empty(), "the note was left");
+        assert!(api_going(&k, car).is_empty(), "the window was left noted as going");
+        assert!(!plans.is_empty() && plans.iter().all(|p| p.0 == start), "the rest was planned on its own: {plans:?}");
+        // (the new engine's count: the window's plan worked out again over all of it, its fixes left out counted
+        // once, the same as built whole; nothing else of the car was built)
+        let after = again.stats().gps_fixes_dropped;
+        assert_eq!(after, whole, "the rest's plan left out other fixes than the window built whole");
+        assert_eq!(again.stats().failures, 0, "{:?}", again.stats().last_error);
+    });
+}
+
 /// A rebuild of the car clears what it makes again a part at a time, the car let go between the parts: a look at the
 /// car's logs that comes meanwhile (a key given to the car, a log's profile change, the look at every car) leaves the
 /// clearing to the rebuild. It never clears the car a second time beside it, over what the rebuild makes again.
@@ -1609,6 +1724,43 @@ fn a_log_worked_on_between_two_parts_of_a_clearing_keeps_its_samples_past_their_
         assert_eq!(job.status, engine::JobStatus::Done, "{job:#?}");
         assert!(parts.load(Ordering::SeqCst) >= 2);
         assert!(seconds(&e) > 0, "the samples of {eleventh} past the parts' boundary were lost");
+        assert_eq!(tokio::task::block_in_place(|| decoded(&e, car)), N as usize);
+        assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+    });
+}
+
+/// A look at the car (of no job, as each start sends one) that comes while a rebuild of a period of the car clears it
+/// leaves the car to the rebuild, owed; the rebuild's own look after the clearing is the job's, which leaves out what
+/// only a look of no job does (a narrow rebuild noted and not done, here the car's positions), and a rebuild of a
+/// period never does it itself. The look owed is asked for again, so the noted rebuild is done, not left to the next
+/// start.
+#[test]
+fn a_look_owed_to_a_period_rebuild_still_does_the_narrow_rebuild_noted() {
+    let rt = rt();
+    rt.block_on(async {
+        // (parts of five minutes: the period's twenty minutes are cleared in four or more)
+        let k = kit_with(Options { workers: 2, clear_part_ms: 5 * 60_000, ..Options::default() });
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.note_positions_redo_for_tests(car).unwrap();
+        let parts = Arc::new(AtomicU64::new(0));
+        let (e2, p2) = (e.clone(), parts.clone());
+        k.engine.clear_part_hook_for_tests(Some(Arc::new(move |c| {
+            // after the rebuild's first part: a look at the car, as a queued comparison runs it
+            if p2.fetch_add(1, Ordering::SeqCst) == 0 {
+                e2.reconcile_car_for_tests(c).unwrap();
+            }
+        })));
+        let scope = engine::Scope { car: Some(car), from_ms: Some(T0_MS), to_ms: Some(T0_MS + 20 * 60_000) };
+        let job = e.rebuild(scope).unwrap();
+        e.idle().await;
+        k.engine.clear_part_hook_for_tests(None);
+        let job = e.job(job.id).unwrap();
+        assert_eq!(job.status, engine::JobStatus::Done, "{job:#?}");
+        assert!(parts.load(Ordering::SeqCst) >= 2, "cleared in {} parts", parts.load(Ordering::SeqCst));
+        assert!(!e.positions_redo_noted(car).unwrap(), "the narrow rebuild noted was left to the next start");
         assert_eq!(tokio::task::block_in_place(|| decoded(&e, car)), N as usize);
         assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
     });

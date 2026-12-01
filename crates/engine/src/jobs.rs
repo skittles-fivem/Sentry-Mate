@@ -634,21 +634,20 @@ impl Engine {
                 records::put_rebuild_mark(db, car, Some(&mark))?;
                 (mark.from_ms, mark.to_ms)
             };
-            // (the job's look at the car below reads it afresh: a look left to the job meanwhile is that one; asked
-            // for again should the job's look fail)
+            // (the job's look at the car below reads it afresh, but is the job's: a look left to the job meanwhile is
+            // one of no job, which also does what only such a look does, as the narrow rebuilds noted; asked for
+            // again after the job's look, whatever its end)
             let owed = clearing.then_look();
             // (what was cleared is cleared by now: a repair that came before this is covered by it)
             let cleared_ms = now_ms();
-            if let Err(e) = self.reconcile_car(car, Some(st)) {
-                if owed {
-                    self.reconcile(Some(car));
-                }
-                return Err(e);
+            let looked = self.reconcile_car(car, Some(st));
+            // (cancelled: the car's window is cleared, the logs this job did not reach are worked on now, in the
+            // background; only those, what it redid is kept)
+            if owed || looked.is_ok() && st.cancelled() {
+                self.reconcile(Some(car));
             }
+            looked?;
             if st.cancelled() {
-                // the car's window is cleared: the logs this job did not reach are worked on now, in the background
-                // (only those: what it redid is kept)
-                self.send(crate::Work::Reconcile { car: Some(car) });
                 break;
             }
             // (a drives table repaired meanwhile: the owner's purposes go back on the drives made again)

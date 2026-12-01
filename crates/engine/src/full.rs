@@ -598,7 +598,8 @@ fn derived_engine_key(car: CarId, key: &str) -> bool {
     let p = format!("car/{car}");
     let Some(rest) = key.strip_prefix(&p) else { return false };
     rest.is_empty()
-        || ["/dirty", "/rebuild", "/fw/history", "/api_dirty", "/health/tests"].contains(&rest)
+        || ["/dirty", "/dirty_going", "/rebuild", "/fw/history", "/api_dirty", "/api_dirty_going", "/health/tests"]
+            .contains(&rest)
         || rest.starts_with("/redo/")
         || rest.starts_with("/day/")
         || rest.starts_with("/fw/day/")
@@ -2306,7 +2307,10 @@ impl Engine {
             }
         }
         for key in sdb.kv().keys(NS)? {
-            if derived_engine_key(car, &key) && key != format!("car/{car}") && key != format!("car/{car}/api_dirty") {
+            // (not copied: the car's meta, and the note of the API data with its windows built in slices, which the
+            // switch works out apart)
+            let api = [format!("car/{car}"), format!("car/{car}/api_dirty"), format!("car/{car}/api_dirty_going")];
+            if derived_engine_key(car, &key) && !api.contains(&key) {
                 copy_key(sdb, db, NS, &key)?;
             }
         }
@@ -2488,6 +2492,8 @@ mod tests {
             "car/7/fw/sum/3",
             "car/7/fw/history",
             "car/7/api_dirty",
+            "car/7/dirty_going",
+            "car/7/api_dirty_going",
             "car/7/redo/positions",
             "car/7/health/tests",
         ] {

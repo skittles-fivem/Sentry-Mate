@@ -475,6 +475,12 @@ pub(crate) struct Inner {
     /// Tests: the noted spans rebuilt ([`Engine::rebuild_noted`]), and a wait after each, the car held.
     pub(crate) noted_spans: AtomicU64,
     pub(crate) noted_pause_ms: AtomicU64,
+    /// Tests: called after each noted piece is built ([`Engine::rebuild_noted`]), the car's lock let go.
+    pub(crate) noted_piece_hook: Mutex<Option<CarHook>>,
+    /// Tests: the next noted piece built stops the build after it, as a crash would, the rest noted.
+    pub(crate) noted_stop_once: std::sync::atomic::AtomicBool,
+    /// Tests: the last few long windows whose GPS fixes were planned ([`Engine::plan_window`]): car, from, to.
+    pub(crate) window_plans: Mutex<Vec<(CarId, u64, u64)>>,
     /// Tests: the most samples read for one fusing of a window or a stretch of one (taken by
     /// [`Engine::fuse_read_most_for_tests`]).
     pub(crate) fuse_read_most: AtomicU64,
@@ -775,6 +781,9 @@ impl Engine {
                 car_holder: Mutex::new(HashMap::new()),
                 noted_spans: AtomicU64::new(0),
                 noted_pause_ms: AtomicU64::new(0),
+                noted_piece_hook: Mutex::new(None),
+                noted_stop_once: std::sync::atomic::AtomicBool::new(false),
+                window_plans: Mutex::new(Vec::new()),
                 fuse_read_most: AtomicU64::new(0),
                 full_log_pause_ms: AtomicU64::new(0),
                 next_working: AtomicU64::new(0),
@@ -1410,6 +1419,27 @@ impl Engine {
     #[doc(hidden)]
     pub fn fuse_read_most_for_tests(&self) -> u64 {
         self.inner.fuse_read_most.swap(0, Ordering::SeqCst)
+    }
+
+    /// Sets what is called after each noted piece is built, the car's lock let go (tests).
+    #[doc(hidden)]
+    pub fn noted_piece_hook_for_tests(&self, hook: Option<CarHook>) {
+        *lock(&self.inner.noted_piece_hook) = hook;
+    }
+
+    /// Makes the next noted piece built stop its build after it, as a crash would, the rest noted (tests).
+    #[doc(hidden)]
+    pub fn noted_stop_once_for_tests(&self) {
+        self.inner.noted_stop_once.store(true, Ordering::SeqCst);
+    }
+
+    /// The long windows of `car` whose GPS fixes were planned since the last call, `(from, to)` (tests).
+    #[doc(hidden)]
+    pub fn window_plans_for_tests(&self, car: CarId) -> Vec<(u64, u64)> {
+        let mut v = lock(&self.inner.window_plans);
+        let out = v.iter().filter(|p| p.0 == car).map(|p| (p.1, p.2)).collect();
+        v.retain(|p| p.0 != car);
+        out
     }
 
     /// The noted spans rebuilt so far (tests).

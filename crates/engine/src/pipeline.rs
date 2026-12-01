@@ -1337,8 +1337,17 @@ impl Engine {
     /// length) at a time, each stretch read under the car's lock and the lock let go between them (what waits for the
     /// car goes first), so neither the car is held nor all of the window's samples are kept for as long as the whole
     /// window takes ([`timeline::plan_fixes`]). The plan the window's samples fused whole give. `None`: a full
-    /// rebuild is about to switch the car ([`Engine::full_wants_car`]), the plan left.
-    fn plan_window(&self, car: CarId, from: u64, to: u64) -> Result<Option<timeline::FixPlan>> {
+    /// rebuild is about to switch the car ([`Engine::full_wants_car`]), the plan left. `count`: its fixes left out are
+    /// counted (the window's first plan).
+    fn plan_window(&self, car: CarId, from: u64, to: u64, count: bool) -> Result<Option<timeline::FixPlan>> {
+        {
+            // (tests: the windows planned, the last few)
+            let mut v = lock(&self.inner.window_plans);
+            if v.len() >= 64 {
+                v.remove(0);
+            }
+            v.push((car, from, to));
+        }
         let step = self.inner.opts.noted_slice_ms.max(1);
         let mut cuts = Vec::new();
         let mut at = from.saturating_add(step);
@@ -1369,7 +1378,9 @@ impl Engine {
         if left {
             return Ok(None);
         }
-        self.inner.counters.gps_fixes_dropped.fetch_add(plan.fixes_dropped, Ordering::Relaxed);
+        if count {
+            self.inner.counters.gps_fixes_dropped.fetch_add(plan.fixes_dropped, Ordering::Relaxed);
+        }
         Ok(Some(plan))
     }
 
@@ -1609,15 +1620,20 @@ impl Engine {
     /// input's fixes are trusted, and which run of fixes is kept, is decided over the whole window, as built whole:
     /// worked out first a stretch at a time, the car let go between them ([`Engine::plan_window`]), then each slice's
     /// samples read and fused on their own with it ([`Engine::fuse_planned`]), the window's last piece as well;
-    /// no hold of the car reads or fuses more than a slice's samples. The window is carried from slice to slice while nothing else wrote the car
-    /// between them; else (a live log came) the rest of the note gets its window from the rows as they are then, as
-    /// any noted span does, and its plan worked out again over that window.
+    /// no hold of the car reads or fuses more than a slice's samples. The window is carried from slice to slice while
+    /// nothing else wrote the car between them. Its start and end are kept beside the rest of it noted
+    /// ([`records::noted_going`]), so the rest is the window's whatever comes between two slices (a live log, a
+    /// change of a place or setting, a restart): its plan worked out again over all of it from its start, as built
+    /// whole, never over the rest alone. A few times at most per window ([`KEEP_AFTER`]): after that the last plan is
+    /// kept for the rest of the window, the car's live data never keeping its window from being built, nor making each
+    /// slice read all the rest of it again.
     pub(crate) fn rebuild_noted(&self, car: CarId, which: Noted) -> Result<()> {
         let db = &self.inner.db;
         let (get, put): (SpansGet, SpansPut) = match which {
             Noted::Logs => (records::dirty, records::put_dirty),
             Noted::Api => (records::api_dirty, records::put_api_dirty),
         };
+        let api = which == Noted::Api;
         let what = match which {
             Noted::Logs => "the windows its logs left to rebuild",
             Noted::Api => "the stored API data built into the timeline",
@@ -1629,9 +1645,8 @@ impl Engine {
         let mut going: Option<(u64, u64, u64, Span, db::Version)> = None;
         // (its plan of the GPS fixes, worked out over all of it, its word noted yet or not)
         let mut planned: Option<(WindowPlan, bool)> = None;
-        // (plans worked out in a row for one span of the note since a window or slice was last built: each made stale
-        // by live data before its use)
-        let mut stale = StalePlans::default();
+        // (the start of the window last planned, and how many plans were worked out for it since this began)
+        let mut plans: (u64, u32) = (u64::MAX, 0);
         loop {
             if self.full_wants_car(car) {
                 return Ok(());
@@ -1641,17 +1656,31 @@ impl Engine {
             let held = lock(&l);
             let by = self.held_by(car, what);
             let spans = join_spans(get(db, car)?);
-            let Some(&(a, b)) = spans.first() else { return Ok(()) };
+            let Some(&(a, b)) = spans.first() else {
+                // (nothing noted: no window is going on either)
+                if !records::noted_going(db, car, api)?.is_empty() {
+                    records::put_noted_going(db, car, api, &[])?;
+                }
+                return Ok(());
+            };
             if db.car(car)?.is_none() {
+                records::put_noted_going(db, car, api, &[])?;
                 return put(db, car, &[]);
             }
             let mut meta = records::meta(db, car)?;
+            // (the windows built in slices whose rest is still noted: one no longer noted is done, or gone)
+            let kept = records::noted_going(db, car, api)?;
+            let mut slices = kept.clone();
+            slices.retain(|&(_, _, at)| spans.iter().any(|&(x, y)| x <= at && at < y));
             // (the window carried on, nothing else having written the car since the last slice or its plan)
             let (carried, start, from, to) = match going.take() {
                 Some((at, start, to, note, seen)) if note == (a, b) && seen == db.version(car) => (true, start, at, to),
                 _ => {
                     let (from, to) = self.window_of(car, &meta, a, b)?;
-                    (false, from, from, to)
+                    // (the rest of a window built in slices, anything having written the car since its last slice or
+                    // a restart between them: the window's start and end are that window's, as built whole)
+                    let (start, to) = window_going(&slices, from, to);
+                    (false, start, from, to)
                 }
             };
             // (long by the window as a whole, from its start: the last piece of a window carried on, however short,
@@ -1660,27 +1689,27 @@ impl Engine {
             // A window built in slices: which input's fixes are trusted and which runs of fixes are kept is decided
             // over all of it, as built whole, worked out first a stretch at a time, the car let go between them
             // (never all of its samples read and fused under the car's lock, nor kept), then each slice read and
-            // fused on its own with it. The plan is kept only for the window it was worked out for, carried on
-            // unchanged: a window of another span of the note, or the rest of one after live data came (its new
-            // fixes in no run planned, its word not on them; the live log's rows, fused as they should be, would be
-            // written over), has its own worked out. (Should live data come during each of a few plans in a row for
-            // one span, the last is kept for the rest of its window, its new seconds fused with it as it is: the car's
-            // live data never keeps its window from being built. Only for that span, and only until anything is
-            // built: [`StalePlans`].)
-            let replan = stale.replan(planned.as_ref().map(|(w, _)| (w.from, w.to)), carried, (a, b), from);
-            if long && replan {
+            // fused on its own with it. The plan is kept only for the window it was worked out for (from its start),
+            // and while that window is carried on unchanged; anything written to the car meanwhile (its new fixes in
+            // no run planned, its word not on them; a live log's rows, fused as they should be, would be written over)
+            // has it worked out again over all of the window. At most [`KEEP_AFTER`] times per window: after that the
+            // last plan is kept for the rest of it, its new seconds fused with it as it is, so the car's live data
+            // never keeps its window from being built, nor makes each slice read all the rest of the window again.
+            if plans.0 != start {
+                plans = (start, 0);
+            }
+            if long && replan(planned.as_ref().map(|(w, _)| w.from), start, carried, plans.1) {
                 going = Some((from, start, to, (a, b), db.version(car)));
                 drop(by);
                 drop(held);
-                let Some(plan) = self.plan_window(car, start, to)? else { return Ok(()) };
+                // (its fixes left out counted once per window, however often it is planned)
+                let Some(plan) = self.plan_window(car, start, to, plans.1 == 0)? else { return Ok(()) };
                 planned = Some((WindowPlan { from: start, to, plan }, false));
-                stale.planned((a, b));
+                plans.1 = plans.1.saturating_add(1);
                 continue;
             }
-            // (a window or slice built: what comes next works out its own plan, unless its window is carried on)
-            stale.built();
             let whole = match planned.as_mut() {
-                Some((w, noted)) if long => {
+                Some((w, noted)) if long && w.from == start => {
                     if !*noted {
                         self.note_gps_word(car, w.plan.cross, w.from, w.to)?;
                         *noted = true;
@@ -1719,18 +1748,38 @@ impl Engine {
             // window carried to the next pass only for that rest, never for another span of the note
             let (left, carry) = noted_after(get(db, car)?, (a, b), end, to);
             put(db, car, &left)?;
+            // (the window's start and end kept beside its rest, so the rest is built as the window's whatever comes
+            // before the next slice; what this piece built is done, and so is this window's rest noted before)
+            slices.retain(|&(s, _, at)| s != start && (at < from || at > end));
+            if end < to {
+                slices.push((start, to, end));
+            }
+            if slices != kept {
+                records::put_noted_going(db, car, api, &slices)?;
+            }
             if let Some(rest) = carry {
                 going = Some((end, start, to, rest, db.version(car)));
+            }
+            drop(by);
+            drop(held);
+            let hook = lock(&self.inner.noted_piece_hook).clone();
+            if let Some(h) = hook {
+                h(car);
+            }
+            // (tests: stopped here, as by a crash, the rest of the window noted)
+            if self.inner.noted_stop_once.swap(false, Ordering::SeqCst) {
+                return Ok(());
             }
         }
     }
 
     /// One car's comparison; `job` counts progress and can stop it.
     pub(crate) fn reconcile_car(&self, car: CarId, job: Option<&crate::jobs::JobState>) -> Result<()> {
-        // (a look left to this one while it cleared the car, and this one then failing: asked for again, never lost)
+        // (a look left to this one while it cleared the car, and this one then failing, or a job's, which leaves out
+        // what only a look of no job does: asked for again, never lost)
         let mut owed = false;
         let r = self.look_at_car(car, job, &mut owed);
-        if r.is_err() && owed {
+        if owed && (r.is_err() || job.is_some()) {
             self.reconcile(Some(car));
         }
         r
@@ -2392,42 +2441,26 @@ pub(crate) struct WindowPlan {
     plan: timeline::FixPlan,
 }
 
-/// The plans worked out in a row for a long window ([`Engine::rebuild_noted`]), each made stale by live data before
-/// its use, and the span of the note they were worked out for.
-#[derive(Debug, Default)]
-struct StalePlans {
-    note: Option<Span>,
-    n: u32,
+/// How many plans of a long window's GPS fixes ([`Engine::plan_window`]) are worked out at most, over all of it, as
+/// something written to the car between its slices makes the last one stale ([`Engine::rebuild_noted`]): after that
+/// the last is kept for the rest of the window, its new seconds fused with it as it is.
+const KEEP_AFTER: u32 = 3;
+
+/// Whether a long window from `start` gets its plan worked out (again) ([`Engine::rebuild_noted`]), the last plan
+/// worked out for the window from `planned` (`None`: none), `plans` of them for this window so far: always where the
+/// last is another window's (or none); else only where the window is not carried on unchanged (something was written
+/// to the car since), and at most [`KEEP_AFTER`] times.
+fn replan(planned: Option<u64>, start: u64, carried: bool, plans: u32) -> bool {
+    planned != Some(start) || !carried && plans < KEEP_AFTER
 }
 
-impl StalePlans {
-    /// How many plans in a row made stale before the last is kept for the rest of its window.
-    const KEEP_AFTER: u32 = 3;
-
-    /// A plan worked out for the note's span `note`: one more in a row for it, else the first.
-    fn planned(&mut self, note: Span) {
-        if self.note == Some(note) {
-            self.n = self.n.saturating_add(1);
-        } else {
-            *self = StalePlans { note: Some(note), n: 1 };
-        }
-    }
-
-    /// A window or slice built: no plan stale in a row any more.
-    fn built(&mut self) {
-        *self = StalePlans::default();
-    }
-
-    /// Whether a long window of the note's span `note`, built from `from`, gets its plan worked out (again), the
-    /// last plan worked out over `plan` (`[from, to)`): not while its window is carried on unchanged; else always,
-    /// but where live data made a few plans in a row stale for this same span and `from` lies in the last one's
-    /// window (that one is kept, its new seconds fused with it as it is). Never one worked out for another span.
-    fn replan(&self, plan: Option<Span>, carried: bool, note: Span, from: u64) -> bool {
-        match plan {
-            None => true,
-            Some(_) if carried => false,
-            Some((f, t)) => self.note != Some(note) || self.n < Self::KEEP_AFTER || from < f || from >= t,
-        }
+/// The window `[from, to)` of the note's first span ([`Engine::window_of`]) as it is built: where it is the rest of a
+/// window built in slices (`slices`: each one's start, end, and where its rest noted starts, [`records::noted_going`]),
+/// that window from its start, to its end or further (data came after it); else itself. Returns its start and end.
+fn window_going(slices: &[(u64, u64, u64)], from: u64, to: u64) -> (u64, u64) {
+    match slices.iter().find(|&&(s, _, at)| s <= from && from <= at && at < to) {
+        Some(&(s, t, _)) => (s, to.max(t)),
+        None => (from, to),
     }
 }
 
@@ -2915,44 +2948,42 @@ mod noted_tests {
         assert_eq!((left, carry), (vec![(8 * H, 20 * H), (40 * H, 50 * H)], Some((8 * H, 20 * H))));
     }
 
-    /// The last of a few plans made stale in a row by live data is kept only for the span of the note it was worked
-    /// out for: another span whose window starts inside it (one noted before it, long, or short and built first) gets
-    /// its own, and once anything is built the count starts again.
+    /// A window's plan is worked out again as something written to the car makes it stale, a few times at most per
+    /// window however many slices it has (never once per slice, each reading all the rest of the window); never kept
+    /// for another window, and kept while the window is carried on unchanged.
     #[test]
-    fn a_stale_plan_is_never_kept_for_another_span_of_the_note() {
-        use super::StalePlans;
-        let x = (30 * H, 40 * H);
-        let y = (10 * H, 20 * H);
-        // X's window, its plan reaching far past it
-        let plan = Some((5 * H, 200 * H));
-        let mut s = StalePlans::default();
-        assert!(s.replan(None, false, x, 5 * H));
-        for i in 0..3 {
-            assert!(s.replan(plan, false, x, 5 * H), "plan {i} of X");
-            s.planned(x);
+    fn a_windows_plan_is_worked_out_again_a_few_times_at_most() {
+        use super::{KEEP_AFTER, replan};
+        // none yet, or another window's: worked out
+        assert!(replan(None, 5 * H, true, 0));
+        assert!(replan(Some(4 * H), 5 * H, true, 7));
+        // carried on unchanged: kept
+        assert!(!replan(Some(5 * H), 5 * H, true, 1));
+        // made stale between slices: worked out again, up to the cap, counted per window (not per slice)
+        for n in 1..KEEP_AFTER {
+            assert!(replan(Some(5 * H), 5 * H, false, n), "plan {n}");
         }
-        // X itself, after three stale plans: the last kept for the rest of its window, not outside it
-        assert!(!s.replan(plan, false, x, 5 * H));
-        assert!(!s.replan(plan, false, x, 50 * H));
-        assert!(s.replan(plan, false, x, 200 * H));
-        assert!(s.replan(plan, false, x, 4 * H));
-        // a long span Y noted before X, its window starting inside X's plan: its own worked out
-        assert!(s.replan(plan, false, y, 5 * H));
-        assert!(s.replan(plan, false, y, 6 * H));
-        // the count is for one span: Y's first plan begins it again, and X then works out its own too
-        s.planned(y);
-        assert!(s.replan(plan, false, y, 6 * H));
-        assert!(s.replan(plan, false, x, 6 * H));
-        // a window carried on unchanged keeps its plan
-        assert!(!s.replan(plan, true, y, 6 * H));
-        // X's plans stale three times, then a short Y built whole: X's plan worked out again
-        let mut s = StalePlans::default();
-        for _ in 0..3 {
-            s.planned(x);
-        }
-        assert!(!s.replan(plan, false, x, 6 * H));
-        s.built();
-        assert!(s.replan(plan, false, x, 6 * H));
+        assert!(!replan(Some(5 * H), 5 * H, false, KEEP_AFTER));
+        assert!(!replan(Some(5 * H), 5 * H, false, KEEP_AFTER + 10));
+    }
+
+    /// The rest of a window built in slices, its window worked out again from the rows (something written to the car
+    /// between two slices, or a restart), is built as the window's: from its start, to its end or further. Another
+    /// span's window is its own.
+    #[test]
+    fn the_rest_of_a_window_built_in_slices_is_that_windows() {
+        use super::window_going;
+        // a window [5, 200) built in slices up to 50: its rest's window from the settled point there
+        let slices = [(5 * H, 200 * H, 50 * H)];
+        assert_eq!(window_going(&slices, 50 * H, 200 * H), (5 * H, 200 * H));
+        // the rest's window ending sooner (a settled point found after the rest's span), or later (data came)
+        assert_eq!(window_going(&slices, 48 * H, 120 * H), (5 * H, 200 * H));
+        assert_eq!(window_going(&slices, 50 * H, 230 * H), (5 * H, 230 * H));
+        // a window before the rest (a live log's in what is built), or after it, or one starting before the window
+        assert_eq!(window_going(&slices, 20 * H, 30 * H), (20 * H, 30 * H));
+        assert_eq!(window_going(&slices, 60 * H, 90 * H), (60 * H, 90 * H));
+        assert_eq!(window_going(&slices, 2 * H, 90 * H), (2 * H, 90 * H));
+        assert_eq!(window_going(&[], 50 * H, 200 * H), (50 * H, 200 * H));
     }
 }
 
