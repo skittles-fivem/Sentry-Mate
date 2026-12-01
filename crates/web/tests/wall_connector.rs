@@ -1171,3 +1171,63 @@ async fn an_admin_of_some_cars_sees_and_changes_only_their_cars_sessions() {
     assert_eq!(r.code().as_deref(), Some("no_such_wall_connector"));
     w.svc.stop();
 }
+
+/// A charge that spans two sessions (the car unplugged and plugged in again while it charged) gives each its share
+/// of the pack's energy, never the whole to both; and an admin can say a session was none of the cars here (a
+/// guest's car): no car is looked for again, it is not an unknown car's, and it can be taken back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_charge_is_split_and_a_guests_session_stays_a_guests() {
+    let w = world().await;
+    let home = add_home(&w);
+    let day = 1_780_000_000_000u64;
+    const H: u64 = 3_600_000;
+    let c = w
+        .svc
+        .add(wallconnector::Draft {
+            name: "Garage".into(),
+            host: "127.0.0.1".into(),
+            cars: vec![],
+            place: Some(home.id),
+        })
+        .unwrap();
+    // one charge of 2 h and 13 kWh into the pack; two sessions of 1 h each over it
+    w.db.upsert(w.car, &[home_charge(w.car, home.id, day, 2, 13.0)]).unwrap();
+    w.svc.store().put_session(&wall_session_at(&c.id, day, 1, 7.0, 32.0)).unwrap();
+    w.svc.store().put_session(&wall_session_at(&c.id, day + H, 1, 7.0, 32.0)).unwrap();
+    // a session no car of ours charged (a guest's), at another time
+    w.svc.store().put_session(&wall_session_at(&c.id, day + 5 * H, 1, 9.0, 32.0)).unwrap();
+    let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - H, day + 10 * H);
+    let mut admin = w.s.admin().await;
+    let rep = admin.get(&q).await.json();
+    let item = |rep: &Value, start: u64| {
+        rep["items"].as_array().unwrap().iter().find(|i| i["start_ms"] == start).unwrap().clone()
+    };
+    let (a, b) = (item(&rep, day), item(&rep, day + H));
+    let pack = a["pack_kwh"].as_f64().unwrap() + b["pack_kwh"].as_f64().unwrap();
+    assert!((pack - 13.0).abs() < 0.05, "each its share, 13 kWh in all: {a} {b}");
+    assert!((a["pack_kwh"].as_f64().unwrap() - 6.5).abs() < 0.1, "{a}");
+    assert_eq!(rep["unknown"]["sessions"], 1, "the guest's, before an admin says so: {rep}");
+
+    // the guest's
+    let path = format!("{T}/{}/sessions/{}/car", c.id, day + 5 * H);
+    let r = admin.put(&path, json!({ "car": "none" })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!((r.json()["car"].clone(), r.json()["assigned"].clone()), (json!("none"), json!(true)));
+    let rep = admin.get(&q).await.json();
+    let g = item(&rep, day + 5 * H);
+    assert_eq!((g["car"].clone(), g["car_by"].clone(), g["guest"].clone()), (Value::Null, json!("admin"), json!(true)));
+    assert_eq!(rep["unknown"], Value::Null, "{rep}");
+    assert_eq!(rep["guest"]["sessions"], 1, "{rep}");
+    // a car of ours charging then would change nothing: no car is looked for again, kept or not
+    w.db.upsert(w.car, &[home_charge(w.car, home.id, day + 5 * H, 1, 8.0)]).unwrap();
+    web::resources::wall_connector::remember_cars_at(&w.s.app, day + 9 * H);
+    assert_eq!(item(&admin.get(&q).await.json(), day + 5 * H)["guest"], true);
+    let audit = admin.get("/api/v1/audit?limit=20").await.json();
+    assert!(audit.to_string().contains("none of the cars here"), "{audit}");
+    // taken back: worked out again
+    let r = admin.put(&path, json!({ "car": null })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let g = item(&admin.get(&q).await.json(), day + 5 * H);
+    assert_eq!((g["car"].clone(), g["guest"].clone()), (json!(format!("c{}", w.car)), json!(false)));
+    w.svc.stop();
+}

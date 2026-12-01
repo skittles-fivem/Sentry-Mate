@@ -53,6 +53,17 @@ pub struct Point {
     pub handle_temp_c: Option<f64>,
 }
 
+/// What an admin said a session charged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Said {
+    /// That car.
+    Car(model::CarId),
+    /// None of the cars here: a guest's (no car is looked for again).
+    NoneOfOurs,
+    /// Nothing: the car is worked out.
+    NotSaid,
+}
+
 /// A session of one connector.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Session {
