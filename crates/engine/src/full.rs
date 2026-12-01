@@ -1091,14 +1091,16 @@ impl Engine {
         }
     }
 
-    /// Whether a full rebuild under way is about to switch `car` (its days step or its switch, not yet asking for what
+    /// Whether a full rebuild under way is making `car` now (from its copy to its switch, not yet asking for what
     /// follows it; not held without having touched the car): work in place on the car's history that the switch
-    /// replaces (a look at its logs, its noted windows) is left to it, the switch asking for a look once done.
+    /// replaces (a look at its logs, its noted windows) is left to it, the switch asking for a look once done. From
+    /// the copy on, not only at the switch: a look begun at a start would otherwise keep the copy waiting for the car
+    /// log after log, each decoded again with its window out to the newest API data.
     pub(crate) fn full_wants_car(&self, car: CarId) -> bool {
         let Ok(Some(r)) = self.full_get() else { return false };
         r.running()
             && r.car() == Some(car)
-            && matches!(r.phase, Phase::Days | Phase::Switching)
+            && matches!(r.phase, Phase::Queued | Phase::Copying | Phase::Decoding | Phase::Days | Phase::Switching)
             && r.switch_step != Some(SwitchStep::AfterSwitch)
             && (!(r.held(now_ms()) || r.cancel)
                 || (r.phase == Phase::Switching && self.full_switch_state() != SwitchState::Untouched))
