@@ -567,23 +567,8 @@ impl Engine {
     pub(crate) fn work_api_build(&self, car: CarId) -> Result<()> {
         lock(&self.inner.api_pending).remove(&car);
         lock(&self.inner.api_built).insert(car, now_ms());
-        let l = self.car_lock(car);
-        let _held = self.lock_live(car, &l);
-        self.api_build_locked(car)
-    }
-
-    /// The car's lock held.
-    pub(crate) fn api_build_locked(&self, car: CarId) -> Result<()> {
-        let db = &self.inner.db;
-        let dirty = records::api_dirty(db, car)?;
-        if dirty.is_empty() || db.car(car)?.is_none() {
-            return Ok(());
-        }
-        let mut meta = records::meta(db, car)?;
-        for (a, b) in join_spans(dirty) {
-            self.rebuild_span(car, &mut meta, a, b)?;
-        }
-        records::put_api_dirty(db, car, &[])
+        // (a piece at a time, the car's lock let go between them)
+        self.rebuild_noted(car, crate::pipeline::Noted::Api)
     }
 
     /// The span of the car's API data (the Tesla API's and TeslaFi's), when it has some: what a rebuild of the car

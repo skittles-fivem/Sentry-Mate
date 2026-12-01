@@ -420,6 +420,8 @@ pub(crate) struct Inner {
     /// The work items running now ([`Engine::run`]): what each is, its car when it has one, and since when (a full
     /// rebuild waiting for a car names them; one running long is logged).
     pub(crate) working: Mutex<HashMap<u64, Working>>,
+    /// What holds each car's lock now, where the holder says so ([`Engine::held_by`]): what, since when, its token.
+    car_holder: Mutex<HashMap<CarId, (String, u64, u64)>>,
     next_working: AtomicU64,
     /// The windows the full rebuilds' decoding rebuilt beside the history (their own engine's count, added up).
     pub(crate) full_windows: AtomicU64,
@@ -691,6 +693,7 @@ impl Engine {
                 full_switch_test: Mutex::new(None),
                 full_retry_base_ms: AtomicU64::new(full::RETRY_BASE_MS),
                 working: Mutex::new(HashMap::new()),
+                car_holder: Mutex::new(HashMap::new()),
                 next_working: AtomicU64::new(0),
                 full_windows: AtomicU64::new(0),
                 fw_held: Mutex::new(None),
@@ -1196,6 +1199,37 @@ impl Drop for WorkingGuard {
 pub(crate) fn long_for(ms: u64) -> String {
     let s = ms / 1000;
     if s < 60 { format!("{s} s") } else { format!("{} min {} s", s / 60, s % 60) }
+}
+
+/// Says what holds a car's lock while it lives ([`Engine::held_by`]).
+pub(crate) struct HeldBy {
+    e: Engine,
+    car: CarId,
+    token: u64,
+}
+
+impl Drop for HeldBy {
+    fn drop(&mut self) {
+        let mut h = lock(&self.e.inner.car_holder);
+        if h.get(&self.car).is_some_and(|x| x.2 == self.token) {
+            h.remove(&self.car);
+        }
+    }
+}
+
+impl Engine {
+    /// Notes that `what` holds `car`'s lock (taken just before) until the returned guard goes: a full rebuild waiting
+    /// for the car names it.
+    pub(crate) fn held_by(&self, car: CarId, what: &str) -> HeldBy {
+        let token = self.inner.next_working.fetch_add(1, Ordering::SeqCst);
+        lock(&self.inner.car_holder).insert(car, (what.to_string(), now_ms(), token));
+        HeldBy { e: self.clone(), car, token }
+    }
+
+    /// What holds `car`'s lock now and since when, where the holder said so.
+    pub(crate) fn car_holder(&self, car: CarId) -> Option<(String, u64)> {
+        lock(&self.inner.car_holder).get(&car).map(|(w, at, _)| (w.clone(), *at))
+    }
 }
 
 /// A work item or a rebuild job running this long is logged (and again every [`LONG_WORK_MS`]).
