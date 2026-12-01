@@ -46,13 +46,14 @@ That is the **fast set**: every unit test and the quick integration tests (cargo
 still takes each main feature end to end at least
 once: logs uploaded, checked and decoded into a drive and a charge on the web API (one made-up light day), sign-in and
 accounts, places, the TeslaMate, TeslaFi and CAN imports, the Tesla API client against its fake server, moving and the export
-file, the certificate, the server settings and MQTT, and the packs served. CI runs it in four parts on four machines
-at once, each part a plain `cargo test`; run one part locally the same way:
+file, the certificate, the server settings and MQTT, and the packs served. CI runs it in five groups of crates on
+thirteen machines at once (below); run one group locally the same way:
 
 ```bash
 cargo test --locked -p web
 cargo test --locked -p synth -p engine -p moving
-cargo test --locked -p import -p places -p sentry-mate -p accounts -p timeline
+cargo test --locked -p import -p places -p timeline
+cargo test --locked -p sentry-mate -p accounts
 cargo test --locked --workspace --exclude web --exclude synth --exclude engine --exclude moving \
   --exclude import --exclude places --exclude sentry-mate --exclude accounts --exclude timeline
 ```
@@ -60,7 +61,10 @@ cargo test --locked --workspace --exclude web --exclude synth --exclude engine -
 The **full set** adds the slow tests, marked `#[ignore = "slow: full tests (cargo test -- --include-ignored)"]`:
 the tests that each decode several days of made-up logs through the whole engine at opt-level 0 (reports, places,
 charges, battery, settings, drives, the system pages; 3 to 6 minutes each on CI's 4 cores), the long move, the
-2,000-car upload and database, and the big CAN export imported in bounded memory. They take most of half an hour more:
+2,000-car upload and database, the big CAN export imported in bounded memory, the one-day `window_batch` comparisons
+that take over a minute (`crates/sentry-mate/src/window_batch.rs`: window batches, periods, full rebuilds and GPS
+layout changes, 1 to 11 minutes each; the quicker ones stay in the fast set beside the engine's own tests), and a
+whole day of driving polled from Tesla's API (an hour of it stays in the fast set). They take most of half an hour more:
 
 ```bash
 cargo test --workspace --locked -- --include-ignored --skip measure_ --skip perf_
@@ -71,19 +75,24 @@ cargo test --workspace --locked -- --include-ignored --skip measure_ --skip perf
 `--skip perf_` leaves out the pages' time budget, which only means something in a release build:
 `cargo test --release --locked -p sentry-mate perf_ -- --ignored --nocapture`, about 6 minutes; the Full tests workflow
 runs it after the rest. How the pages are timed: [`docs/plans/performance.md`](plans/performance.md).) Only the slow ones: `cargo test --workspace --locked -- --ignored`. One file's, for example:
-`cargo test --workspace --locked --test places -- --include-ignored`. A test that takes more than about 20 seconds
-on 4 cores belongs in the full set; a feature whose only tests are slow gets a small fast one too (no logs, or one
+`cargo test --workspace --locked --test places -- --include-ignored`. A test that takes more than about a minute
+on CI (4 cores, beside three others) belongs in the full set; a feature whose only tests are slow gets a small fast one too (no logs, or one
 light day).
 
 ## CI and the published image
 
 CI is [`.github/workflows/image.yml`](../.github/workflows/image.yml). It runs on a push to `main` that changes code
 (a push that changes only `README.md`, `docs/` or `truenas/` runs nothing), and by hand (*Actions → Image → Run
-workflow*). The owner's limit is 5 minutes for the whole run.
-First the gates (above), once: the fast set in its four parts (on five machines: `web` on two), and `cargo fmt` with
-clippy (both commands) beside them on a machine of its own. Each part builds its test binaries once and
-[`.github/run-tests.py`](../.github/run-tests.py) runs them as many at a time as the machine has cores, with the doc
-tests beside them; the log ends with the slowest binaries.
+workflow*). The owner's limit is 3 minutes for the whole run.
+First the gates (above), once: the fast set in its five groups on thirteen machines (`web` on four; `synth`, `engine`
+and `moving` on four; every other crate on three; `import`, `places` and `timeline` on one; `sentry-mate` and
+`accounts` on one), and `cargo fmt` with clippy (both commands) beside them on a machine of its own. Each machine
+builds its group's test binaries once and [`.github/run-tests.py`](../.github/run-tests.py) runs its share of them as
+many at a time as the machine has cores, with the doc tests beside them; the log ends with the slowest. A group's
+binaries are dealt out to its machines by the times they took (`SLOW` in `image.yml`), and a test named there on its
+own (`PACKAGE/TARGET::TEST`) runs as a unit of its own, dealt out like a binary, with the rest of its binary run
+without it: one binary's slow tests then run on several cores and machines at once. A test named there that is gone
+fails the run, so the list follows the tests.
 
 What is known about that limit, from the Image workflow's runs (ubuntu-latest, 4 cores):
 
@@ -139,6 +148,38 @@ What is known about that limit, from the Image workflow's runs (ubuntu-latest, 4
   workspace crates for the tests (a change to `engine` or `web` builds most of them again anyway), merging the two
   clippy commands (the one without `dev-seed` checks the binary as released; clippy ends at about 2.5 minutes, before
   the tests).
+
+- Runs 145 to 159 of `main` took 14 to 22 minutes (run 158, efb64a5: 18.7). Two causes:
+  - `tests (sentry-mate)` was one test binary, `sentry-mate`'s own unit tests, of 1,031 s: ten one-day
+    `window_batch` comparisons of 1 to 11 minutes each (timed one by one with libtest's `--report-time`). They are in the
+    full set now, with the day of Tesla polls (117 s; an hour stays) and a 2-day, 2-car decode that only checked a cost
+    of minus zero (96 s; the check is in the one-day charges test now).
+  - The image's binary: the kept build folder was found and used (dependencies never built again), but `main`'s
+    pushes change 20 to 70 files, and the build took 5 to 8 minutes, `web` alone 150 to 310 s. Not the cache: the
+    alpine image's rustc is itself a musl program, and musl's memory allocator made it about 2.5 times as slow. The same
+    push (50ce06d to efb64a5) took 174 s with a rustc built for glibc (`web` 104 s), against 487 s on CI (`web` 313 s),
+    on a machine where CI's test builds take as long as on CI; a build from nothing 255 s against 11.9 minutes. The
+    binary is now built in the Dockerfile's `ci-rust` image (`rust:<same version>-slim`, pinned by digest) for
+    `<arch>-unknown-linux-musl`, with Debian's `musl-tools` for `ring`'s C: the same Rust, target and command, a
+    static binary as before. `repo_hygiene.rs` fails when the two images' Rust versions differ. (Tried and not
+    taken: a lower `opt-level` for the release, 152 s at 1 and 209 s at 2 against 315 s at 3 for every workspace crate,
+    which would change the binary; release builds without incremental, 178 s against 192 s for that push, but much
+    slower for a small change.)
+- Measured on the throwaway branch `ci-speed-2` (runs by hand, each keeping a build folder of its own as above;
+  `sentry-mate`'s tests failed on a test that failed on `main` too, so nothing was published):
+
+  | Run | What changed since the kept build | Binary build job (amd64 / arm64) | Slowest units | Slowest tests job | Whole run |
+  |---|---|---|---|---|---|
+  | 158 (`main`, before) | 61 files (17 commits) | 594 / 549 s (alpine) | web 313 s, engine 205 s | tests (sentry-mate) 18.7 min | 19 min |
+  | 168 | nothing kept (new image): everything, dependencies too | 384 / 350 s | engine 102 s, web 84 s, web's build script 62 s | tests (web 1) 3.8 min | 6.5 min |
+  | 170 | a line in `model`, `engine` and `web` | 179 / 162 s (cargo 67 s) | engine 49 s, web 22 s | tests (engine 4) 3.3 min | 3.4 min |
+  | 171 | the same again | 157 / 144 s | | tests (web 4) 3.6 min (web's test build 99 to 117 s) | 3.7 min |
+
+  So a push now takes 3.5 to 4 minutes, not 3: what is left is each test machine's own start and build (25 s of
+  set-up, then 35 to 50 s for most groups and 100 to 120 s for `web`, whose 45 test binaries are each linked), and the
+  image job's fixed part (the kept folder's download, 20 s; the image's check and push, 35 s). Not taken yet: one test
+  binary for `web` in place of 45 (a change to how its tests are laid out), a kept build folder for the tests (several
+  GB each to download).
 
 The times of each job are on the run's page (*Actions → Image*).
 
