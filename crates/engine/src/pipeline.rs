@@ -338,6 +338,7 @@ impl Engine {
 
     /// Gives a CAN key to a car (a waiting key, or one moved from another car), then works on its logs.
     pub fn assign_key(&self, key: &str, car: CarId) -> Result<()> {
+        let mut dropped = None;
         {
             let _one = lock(&self.inner.claim);
             let db = &self.inner.db;
@@ -357,47 +358,57 @@ impl Engine {
                 // what the key's logs gave the car it leaves goes with it: its trips and positions are the other car's
                 let l = self.car_lock(other);
                 let _held = lock(&l);
-                self.drop_key(other, key)?;
+                dropped = self.drop_key(other, key)?.map(|d| (other, d));
             }
             self.add_key(car, key)?;
         }
         self.reconcile(Some(car));
+        if let Some((other, d)) = dropped {
+            self.drop_key_rest(other, d)?;
+        }
         Ok(())
     }
 
     /// Takes a CAN key from its car (what its logs gave the car goes with it); it then waits for an admin.
     pub fn unassign_key(&self, key: &str) -> Result<()> {
-        let _one = lock(&self.inner.claim);
-        let db = &self.inner.db;
-        let Some(car) = db.car_for_key(key)? else { return Ok(()) };
-        {
-            let _record = lock(&self.inner.car_record);
-            if let Some(mut c) = db.car(car)? {
-                c.vehicle_keys.retain(|k| k != key);
-                if c.preferred_key.as_deref() == Some(key) {
-                    c.preferred_key = None;
+        let (car, dropped) = {
+            let _one = lock(&self.inner.claim);
+            let db = &self.inner.db;
+            let Some(car) = db.car_for_key(key)? else { return Ok(()) };
+            {
+                let _record = lock(&self.inner.car_record);
+                if let Some(mut c) = db.car(car)? {
+                    c.vehicle_keys.retain(|k| k != key);
+                    if c.preferred_key.as_deref() == Some(key) {
+                        c.preferred_key = None;
+                    }
+                    db.update_car(c)?;
                 }
-                db.update_car(c)?;
             }
+            let dropped = {
+                let l = self.car_lock(car);
+                let _held = lock(&l);
+                self.drop_key(car, key)?
+            };
+            let book = self.handle()?.block_on(self.inner.judge.book(key));
+            let now = now_ms();
+            let mut w = records::waiting_keys(db)?;
+            w.insert(
+                key.to_string(),
+                records::WaitingKey {
+                    first_seen_ms: book.logs.values().map(|r| r.arrived_ms).min().unwrap_or(now),
+                    last_upload_ms: book.logs.values().map(|r| r.arrived_ms).max().unwrap_or(now),
+                    logs_waiting: book.logs.values().filter(|r| r.status != ingest::judge::Status::Waiting).count()
+                        as u64,
+                    held: true,
+                },
+            );
+            records::put_waiting_keys(db, &w)?;
+            (car, dropped)
+        };
+        if let Some(d) = dropped {
+            self.drop_key_rest(car, d)?;
         }
-        {
-            let l = self.car_lock(car);
-            let _held = lock(&l);
-            self.drop_key(car, key)?;
-        }
-        let book = self.handle()?.block_on(self.inner.judge.book(key));
-        let now = now_ms();
-        let mut w = records::waiting_keys(db)?;
-        w.insert(
-            key.to_string(),
-            records::WaitingKey {
-                first_seen_ms: book.logs.values().map(|r| r.arrived_ms).min().unwrap_or(now),
-                last_upload_ms: book.logs.values().map(|r| r.arrived_ms).max().unwrap_or(now),
-                logs_waiting: book.logs.values().filter(|r| r.status != ingest::judge::Status::Waiting).count() as u64,
-                held: true,
-            },
-        );
-        records::put_waiting_keys(db, &w)?;
         Ok(())
     }
 
@@ -452,11 +463,14 @@ impl Engine {
         Ok(Some(car))
     }
 
-    /// Takes out of `car` everything one key's logs gave it (the car's lock held): their entries, their samples (the
-    /// car's other keys' come back where they shared seconds) and the windows they were in, rebuilt without them.
-    fn drop_key(&self, car: CarId, key: &str) -> Result<()> {
+    /// Takes out of `car` the entries of one key's logs (the car's lock held), and notes the windows they were in
+    /// dirty; returns what is left to do once the car's lock (and the claim of keys) is let go
+    /// ([`Engine::drop_key_rest`]: their samples, the windows rebuilt without them). `None`: the key gave it nothing.
+    fn drop_key(&self, car: CarId, key: &str) -> Result<Option<DroppedKey>> {
         let db = &self.inner.db;
-        let Some(c) = db.car(car)? else { return Ok(()) };
+        if db.car(car)?.is_none() {
+            return Ok(None);
+        }
         let mut meta = records::meta(db, car)?;
         let mut spans = Vec::new();
         let mut sample_spans = Vec::new();
@@ -484,7 +498,7 @@ impl Engine {
             }
         }
         if spans.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         records::put_meta(db, car, &meta)?;
         self.fw_forget(car, &names)?;
@@ -493,16 +507,33 @@ impl Engine {
         let mut dirty = records::dirty(db, car)?;
         dirty.extend(spans.iter().copied());
         records::put_dirty(db, car, &dirty)?;
-        for (a, b) in join_spans(sample_spans) {
+        Ok(Some(DroppedKey { spans, samples: join_spans(sample_spans) }))
+    }
+
+    /// The rest of [`Engine::drop_key`]: the dropped key's samples taken out (the car's other keys' come back where
+    /// they shared seconds), a span at a time, then the windows they were in rebuilt without them
+    /// ([`Engine::rebuild_dirty`]), the car's lock taken for each piece and let go between them (what waits for the
+    /// car goes first): a key with years of logs held the car (and every key's claim) for as long as all of it took.
+    /// The windows are noted again once the samples are out, so a rebuild of them that ran meanwhile, on the samples
+    /// before, is done again.
+    fn drop_key_rest(&self, car: CarId, d: DroppedKey) -> Result<()> {
+        let db = &self.inner.db;
+        for (a, b) in d.samples {
+            self.let_live_in(car);
+            let l = self.car_lock(car);
+            let _held = lock(&l);
+            let _by = self.held_by(car, "the samples of a CAN key taken from it");
+            let Some(c) = db.car(car)? else { return Ok(()) };
             self.write_samples(car, &c, "", a, b, None)?;
         }
-        for &(a, b) in &spans {
-            self.rebuild_span(car, &mut meta, a, b)?;
+        {
+            let l = self.car_lock(car);
+            let _held = lock(&l);
+            let mut dirty = records::dirty(db, car)?;
+            dirty.extend(d.spans.iter().copied());
+            records::put_dirty(db, car, &dirty)?;
         }
-        let mut dirty = records::dirty(db, car)?;
-        dirty.retain(|s| !spans.contains(s));
-        records::put_dirty(db, car, &dirty)?;
-        Ok(())
+        self.rebuild_dirty(car)
     }
 
     /// One log told of by the judge: the first of its key's told and not yet taken (`name` where none is noted), so
@@ -2019,6 +2050,15 @@ impl Engine {
         self.emit(Event::Rows { car, kinds: vec!["drives", "charges", "states", "visits"], from_ms, to_ms });
         Ok(())
     }
+}
+
+/// What is left to do of a CAN key taken from a car ([`Engine::drop_key`]), once the car's lock is let go.
+#[must_use]
+pub(crate) struct DroppedKey {
+    /// The windows its logs were in, noted dirty.
+    spans: Vec<(u64, u64)>,
+    /// Where its logs' samples were.
+    samples: Vec<(u64, u64)>,
 }
 
 /// How far before a slice's end its last settled point must lie (ms, at least): the end of a built window says
