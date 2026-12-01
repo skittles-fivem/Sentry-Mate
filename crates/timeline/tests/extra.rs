@@ -228,3 +228,31 @@ fn the_pack_pages_give_the_buffer_and_the_energy_still_to_charge_and_sna_gives_n
     assert_eq!(x.energy_to_charge_kwh, Some(48.64));
     assert_eq!(s[&5].extra.energy_to_charge_kwh, None, "SNA is not a reading");
 }
+
+#[test]
+fn display_accessory_power_and_parking_brake() {
+    let mut b = Bench::new();
+    for s in 0..30 {
+        let t = s as f64 + 0.5;
+        // a car that sends the older UI_status (0x353) and no 0x00C: its screen is still read
+        b.send(t, 0, 0x353, &[("UI_displayOn", if s < 20 { 1.0 } else { 0.0 })]);
+        b.send(t, 0, 0x273, &[("UI_accessoryPowerRequest", 1.0)]);
+        // the left caliper: ParkEngaged (3), then Disengaging (10, on the move: not available), then DriveReleased (1)
+        let left = if s < 10 {
+            3.0
+        } else if s < 20 {
+            10.0
+        } else {
+            1.0
+        };
+        b.send(t, 0, 0x288, &[("EPBLunitStatus288", left)]);
+        // the right one says engaged throughout: read only where the left one says nothing
+        b.send(t, 0, 0x228, &[("EPBRunitStatus228", 3.0)]);
+    }
+    let s = b.finish();
+    let x = &s[&5].extra;
+    assert_eq!((x.display_on, x.accessory_power, x.parking_brake), (Some(true), Some(true), Some(true)));
+    assert_eq!(s[&15].extra.parking_brake, Some(true), "the left one moving: the right one's");
+    let x = &s[&25].extra;
+    assert_eq!((x.display_on, x.parking_brake), (Some(false), Some(false)));
+}

@@ -135,6 +135,7 @@
 .charge-word b { font-size: 1.0625rem; font-weight: 600; }
 .charge-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: round(1rem, var(--e)) round(1.125rem, var(--e)); }
 .charge-grid .metric-value { font-size: 1.125rem; white-space: normal; }
+.charge-absent { margin-top: round(0.75rem, var(--e)); }
 .is-charging { border-color: var(--warm-line); }
 
 /* the period */

@@ -103,9 +103,11 @@ pub(crate) enum Field {
     PtcVolts,
     HeatingActive,
     WasteHeat,
+    AccessoryPower,
+    ParkBrake,
 }
 
-pub(crate) const FIELDS: usize = Field::WasteHeat as usize + 1;
+pub(crate) const FIELDS: usize = Field::ParkBrake as usize + 1;
 
 /// How a signal's value is read.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -155,6 +157,9 @@ pub(crate) enum Names {
     Cable,
     /// Which side the steering wheel is: `LEFT` 0, `RIGHT` 1.
     Side,
+    /// An electric parking brake caliper (`EPB*unitStatus`): `ParkEngaged` 1, `DriveReleased` 0; `Engaging`,
+    /// `Disengaging` (on the move) and the rest not available.
+    Epb,
 }
 
 /// The words of [`Names::KeepClimate`] codes.
@@ -279,8 +284,16 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     (F::Heading, "UI_gpsVehicleHeading", Number(Q::Angle, 0.0, 360.0)),
     (F::Sentry, "UIsentryMode284", Flag),
     (F::Service, "UIserviceMode284", Flag),
-    // 0x00C (UI_status); 0x353 has a signal of the same name
+    // 0x00C (UI_status), else 0x353 (the older UI_status, with a signal of the same name): a car that sends only one
+    // of them still says whether its screen is on
     (F::Display, "UI_displayOn_00C", Flag),
+    (F::Display, "UI_displayOn_353", Flag),
+    // 0x273 UI_vehicleControl: the screen's "keep accessory power on" (the outlets stay powered while parked)
+    (F::AccessoryPower, "UI_accessoryPowerRequest", Flag),
+    // the parking brake: the rear calipers' own state, left (0x288) else right (0x228). Not used: DI_epbRequest and
+    // UI_parkBrakeRequest (requests, not the brake's state)
+    (F::ParkBrake, "EPBLunitStatus288", Named(Names::Epb)),
+    (F::ParkBrake, "EPBRunitStatus228", Named(Names::Epb)),
     (F::KeepClimate, "UI_hvacReqKeepClimateOn", Named(Names::KeepClimate)),
     // the left body controller (0x102) has the left doors, the right one (0x103) the right doors and the trunk
     (F::DoorFl, "VCLEFT_frontLatchStatus", Named(Names::Latch)),
@@ -513,6 +526,11 @@ fn named_code(rule: Names, name: &str) -> Option<f64> {
             "RIGHT" => 1,
             _ => return None,
         },
+        Names::Epb => match n.as_str() {
+            "PARKENGAGED" => 1,
+            "DRIVERELEASED" => 0,
+            _ => return None,
+        },
     };
     Some(f64::from(code))
 }
@@ -730,6 +748,16 @@ mod tests {
         assert_eq!(t.cand("CP_chargeCableState").read(1.0), Some(0.0), "NOT_CONNECTED");
         assert_eq!(t.cand("CP_chargeCableState").read(0.0), None, "UNKNOWN_SNA");
         assert_eq!(t.cand("UI_hvacReqKeepClimateOn").read(3.0), Some(3.0), "PARTY");
+        // the parking brake: engaged 1, released 0, on the move not available
+        for name in ["EPBLunitStatus288", "EPBRunitStatus228"] {
+            let epb = t.cand(name);
+            assert_eq!(
+                (epb.read(3.0), epb.read(1.0), epb.read(8.0), epb.read(10.0)),
+                (Some(1.0), Some(0.0), None, None)
+            );
+        }
+        assert_eq!(t.fields[Field::Display as usize].len(), 2, "0x00C, else 0x353");
+        assert_eq!(t.cand("UI_accessoryPowerRequest").read(1.0), Some(1.0));
         let paint = t.cand("GTW_exteriorColor");
         assert_eq!((paint.label(6.0), paint.label(4.0)), ("pearl_white".to_string(), "code_4".to_string()));
         let dest = t.cand("UI_energyAtDestination");

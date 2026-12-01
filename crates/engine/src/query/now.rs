@@ -723,6 +723,20 @@ fn charge_figures(
     Ok((added, to_full_kwh, to_full_min, finish_ms, eta))
 }
 
+/// Two values this far apart in time were read together (a Sentry event guess).
+const TOGETHER_MS: u64 = 10 * 60_000;
+
+/// A guess that Sentry mode saw something: the centre display came on while Sentry was on and nobody was in the car
+/// (Sentry wakes the screen when it alerts; it stays dark while it only watches). Null unless Sentry is on: then
+/// `false` ("none seen") unless the display was on at about the time Sentry was last read. At the newer of the two.
+fn sentry_event_guess(sentry: Option<V<bool>>, display: Option<V<bool>>, present: Option<V<bool>>) -> Option<V<bool>> {
+    let s = sentry.filter(|s| s.value)?;
+    let lit = display.filter(|d| d.value && d.at_ms.abs_diff(s.at_ms) <= TOGETHER_MS);
+    let nobody = present.is_none_or(|p| !p.value || p.at_ms.abs_diff(s.at_ms) > TOGETHER_MS);
+    let at_ms = lit.map_or(s.at_ms, |d| d.at_ms.max(s.at_ms));
+    Some(V { value: lit.is_some() && nobody, at_ms, origin: s.origin })
+}
+
 /// The car's Now.
 pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
     let c = car_of(e, car)?;
@@ -970,12 +984,15 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
                 (true, _) => "on",
                 (false, _) => "off",
             };
+            let sentry = can(x.sentry_mode, "sentry_mode").or_else(|| m.and_then(|m| v(m.sentry_mode, api_at)));
+            let user_present =
+                can(x.user_present, "user_present").or_else(|| m.and_then(|m| v(m.user_present, api_at)));
+            let display_on = can(x.display_on, "display_on");
             serde_json::json!({
-                "sentry": can(x.sentry_mode, "sentry_mode").or_else(|| m.and_then(|m| v(m.sentry_mode, api_at))),
-                "sentry_event_guess": null,
+                "sentry": sentry,
+                "sentry_event_guess": sentry_event_guess(sentry, display_on, user_present),
                 "service_mode": can(x.service_mode, "service_mode"),
-                "user_present": can(x.user_present, "user_present")
-                    .or_else(|| m.and_then(|m| v(m.user_present, api_at))),
+                "user_present": user_present,
                 "keep_climate": v(x.keep_climate.clone(), t("extra.keep_climate"))
                     .or_else(|| m.and_then(|m| v(m.climate_keeper_mode.clone(), api_at))),
                 "climate": v(x.climate_on.map(|on| climate_word(on, x.preconditioning_cabin)), t("extra.climate_on"))
@@ -984,15 +1001,16 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
                     .or_else(|| m.and_then(|m| v(m.preconditioning, api_at))),
                 "keep_warm": can(x.keep_warm, "keep_warm"),
                 "battery_health_test": super::health_test::now_flag(e, car)?,
-                "accessory_power": null, "parking_brake": null, "reduced_range": null,
+                "accessory_power": can(x.accessory_power, "accessory_power"),
+                "parking_brake": can(x.parking_brake, "parking_brake"),
+                "reduced_range": null,
                 "doors": {
                     "fl": can(x.door_fl, "door_fl"), "fr": can(x.door_fr, "door_fr"),
                     "rl": can(x.door_rl, "door_rl"), "rr": can(x.door_rr, "door_rr"),
                 },
                 "trunk": can(x.trunk_open, "trunk_open"), "frunk": can(x.frunk_open, "frunk_open"),
-                "liftgate_deg": null,
                 "charge_port_open": can(x.charge_port_open, "charge_port_open"),
-                "display_on": can(x.display_on, "display_on"),
+                "display_on": display_on,
             })
         },
         charge,
@@ -1031,6 +1049,26 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
 mod tests {
     use super::*;
     use model::StateSpan;
+
+    #[test]
+    fn a_sentry_event_is_guessed_only_while_sentry_is_on() {
+        const MIN: u64 = 60_000;
+        let at = 1_767_225_600_000;
+        let b = |value: bool, at_ms: u64| Some(V { value, at_ms, origin: model::Origin::Smo });
+        let guess = |s, d, p| sentry_event_guess(s, d, p).map(|g| (g.value, g.at_ms));
+        // Sentry off or not known: no guess at all (the page hides it)
+        assert_eq!(guess(b(false, at), b(true, at), None), None);
+        assert_eq!(guess(None, b(true, at), None), None);
+        // on, the display dark or never read: none seen, at Sentry's time
+        assert_eq!(guess(b(true, at), b(false, at), None), Some((false, at)));
+        assert_eq!(guess(b(true, at), None, None), Some((false, at)));
+        // on, the display lit at about the same time and nobody in the car: likely
+        assert_eq!(guess(b(true, at), b(true, at + 2 * MIN), b(false, at)), Some((true, at + 2 * MIN)));
+        // the display lit hours before (a value kept from an older log): not this Sentry spell
+        assert_eq!(guess(b(true, at), b(true, at - 3 * 60 * MIN), None), Some((false, at)));
+        // someone in the car lit it
+        assert_eq!(guess(b(true, at), b(true, at), b(true, at)), Some((false, at)));
+    }
 
     #[test]
     fn past_the_limit_takes_the_cars_own_percent_and_a_limit_no_older_than_it() {
