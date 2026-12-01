@@ -1560,8 +1560,8 @@ async fn full_over(e: &engine::Engine) -> engine::full::FullRecord {
 /// A full rebuild's switch gives the car the Now its new history works out (the position read with the layout in
 /// use), not the one worked out with the old decoding: a layout set and its own rebuild let go before it started, then
 /// a full rebuild (which reads the logs with it), against a car whose layout change was rebuilt: everything stored the
-/// same, its summary (the Now) included. The change still noted is noted again at the switch, at a later generation
-/// than the one the history in use had, so a job that began with that one does not take it away when it ends.
+/// same, its summary (the Now) included. The change noted before it is not owed after the switch: the full rebuild read
+/// every log with the layout of now.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_rebuild_gives_the_car_the_now_of_its_new_history() {
     let logs: Vec<synth::LogFile> =
@@ -1600,11 +1600,11 @@ async fn a_full_rebuild_gives_the_car_the_now_of_its_new_history() {
     })));
     full.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
     assert_eq!(full_over(&full.engine).await.status, engine::full::FullStatus::Done);
-    // (noted again at the switch, later than before; a job that began with the older one ends: it stays)
-    let after = full.engine.positions_redo_for_tests(car).unwrap();
-    assert!(after > before, "{after} after {before}");
+    // (the full rebuild read every log with the layout of now: the switch owes no positions' rebuild, and a job that
+    // began with the note the history in use had ends without bringing one back)
+    assert_eq!(full.engine.positions_redo_for_tests(car), None);
     full.engine.positions_redo_done_for_tests(car, before).unwrap();
-    assert_eq!(full.engine.positions_redo_for_tests(car), Some(after));
+    assert_eq!(full.engine.positions_redo_for_tests(car), None);
     drop(open);
     settled(&full.engine, car).await;
     let job = narrow.engine.set_gps_layout(car, Some(moved)).unwrap().unwrap();
