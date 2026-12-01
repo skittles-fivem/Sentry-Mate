@@ -172,7 +172,7 @@ pub fn shown_for(sees: impl Fn(CarId) -> bool, mut v: Value) -> Value {
     keep(&mut v["version"]["stale_cars"]);
     if let Some(h) = v["history"].as_array_mut() {
         for x in h.iter_mut() {
-            let all_seen = x["cars"].as_array().is_some_and(|a| a.iter().all(|c| seen(c)));
+            let all_seen = x["cars"].as_array().is_some_and(|a| a.iter().all(&seen));
             keep(&mut x["cars"]);
             // (a past run with a car they do not see: its logs and how long it took are every car's; when it ended
             // is their car's too)
