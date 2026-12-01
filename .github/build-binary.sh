@@ -104,7 +104,8 @@ npm ci --prefix ui/tools/bundle --no-audit --no-fund --loglevel=error
 node ui/tools/bundle/bundle.mjs "$cache/ui-bundle"
 
 # musl-tools and the musl target are added as root (a few seconds), then the
-# build runs as the runner's user, so the kept folder stays its own.
+# build runs as the runner's user, so the kept folder stays its own (HOME
+# away from root's: cargo reads its git config there to list a crate's files).
 docker run --rm \
   -v "$PWD:/src:ro" -v "$cache:/cache" -w /src \
   -e CARGO_HOME=/cache/home -e CARGO_TARGET_DIR=/cache/target -e CARGO_TERM_COLOR=always -e CARGO_PROFILE_RELEASE_INCREMENTAL=true \
@@ -114,7 +115,7 @@ docker run --rm \
   "$image" \
   sh -ec 'apt-get -qq update && apt-get -qq install -y --no-install-recommends musl-tools >/dev/null
     rustup target add "$TRIPLE"
-    exec env "CC_$TRIPLE=musl-gcc" setpriv --reuid="$AS_USER" --regid="$AS_GROUP" --clear-groups \
+    exec env "CC_$TRIPLE=musl-gcc" HOME=/tmp setpriv --reuid="$AS_USER" --regid="$AS_GROUP" --clear-groups \
       cargo build --release --locked -p sentry-mate --target "$TRIPLE" --timings'
 prune_incremental "$cache/target"
 # the slowest units of this build (the report itself is not kept)
