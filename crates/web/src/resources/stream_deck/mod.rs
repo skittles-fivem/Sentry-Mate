@@ -513,7 +513,7 @@ fn car_answer(app: &AppState, car: CarId, c: stats::Choice) -> ApiResult<Value> 
                 m.history.clone_from(&kept.history);
             }
         }
-        engine::query::now::with_live(&mut kept.view, &l.sample, l.seen, kept.history.as_ref(), now);
+        engine::query::now::with_live(&mut kept.view, l, kept.history.as_ref(), now);
     }
     let view = kept.view;
     let age = view.at_ms.map(|at| now.saturating_sub(at) / 1000);
@@ -673,6 +673,14 @@ impl futures_core::Stream for Frames {
     }
 }
 
+/// What a key shows of an answer: each stat's text (a value that changes within the same text redraws nothing).
+fn texts(v: &Value) -> Value {
+    match v["stats"].as_object() {
+        Some(m) => Value::Object(m.iter().map(|(k, s)| (k.clone(), s["text"].clone())).collect()),
+        None => Value::Null,
+    }
+}
+
 fn event(name: &str, data: &Value) -> axum::body::Bytes {
     axum::body::Bytes::from(format!("event: {name}\ndata: {data}\n\n"))
 }
@@ -700,27 +708,28 @@ async fn live_stream(
         if tx.send(event("now", &first)).await.is_err() {
             return;
         }
-        let mut last = first["stats"].clone();
+        let mut last = texts(&first);
         let mut last_live = first["live"] == true;
         let mut sent = Instant::now();
         let mut keep = Instant::now() + Duration::from_secs(LIVE_KEEP_S);
         let mut recheck = Instant::now() + Duration::from_millis(LIVE_RECHECK_MS);
         loop {
-            let woke = tokio::select! {
+            // (woke, and whether by a new Now of the car: then its kept answers are older than it)
+            let (woke, newer) = tokio::select! {
                 r = live_rx.recv() => match r {
-                    Ok(c) => c == car,
-                    Err(RecvError::Lagged(_)) => true,
+                    Ok(c) => (c == car, false),
+                    Err(RecvError::Lagged(_)) => (true, false),
                     Err(RecvError::Closed) => return,
                 },
                 r = now_rx.recv() => match r {
-                    Ok(engine::Event::Now { car: c, .. }) => c == car,
-                    Ok(_) => false,
-                    Err(RecvError::Lagged(_)) => true,
+                    Ok(engine::Event::Now { car: c, .. }) => (c == car, c == car),
+                    Ok(_) => (false, false),
+                    Err(RecvError::Lagged(_)) => (true, true),
                     Err(RecvError::Closed) => return,
                 },
-                () = tokio::time::sleep_until(keep.min(end)) => false,
+                () = tokio::time::sleep_until(keep.min(end)) => (false, false),
                 // (while live: the car's stream may stop, and nothing else would wake this)
-                () = tokio::time::sleep_until(recheck), if last_live => true,
+                () = tokio::time::sleep_until(recheck), if last_live => (true, false),
             };
             let now = Instant::now();
             if now >= end {
@@ -739,10 +748,17 @@ async fn live_stream(
             recheck = Instant::now() + Duration::from_millis(LIVE_RECHECK_MS);
             tokio::time::sleep_until(sent + Duration::from_millis(LIVE_GAP_MS)).await;
             let (t, q) = (token.clone(), p.clone());
-            let a = app.blocking(move |app| car_again(app, conn.ip, t.as_deref(), &q, car)).await;
+            let a = app
+                .blocking(move |app| {
+                    if newer {
+                        forget(app, car);
+                    }
+                    car_again(app, conn.ip, t.as_deref(), &q, car)
+                })
+                .await;
             match a {
-                Ok(v) if v["stats"] != last || (v["live"] == true) != last_live => {
-                    last = v["stats"].clone();
+                Ok(v) if texts(&v) != last || (v["live"] == true) != last_live => {
+                    last = texts(&v);
                     last_live = v["live"] == true;
                     sent = Instant::now();
                     if tx.send(event("now", &v)).await.is_err() {

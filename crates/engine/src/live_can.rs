@@ -23,6 +23,10 @@ const OPEN_TTL_MS: u64 = 60_000;
 const CAR_BUSES: [u8; 2] = [0, 1];
 /// A frame this far ahead of the server's clock is not read (ms): its values would stay "newest" for that long.
 const AHEAD_MS: u64 = 5_000;
+/// Frames that come again after a pause this long (by their own times, ms) start what the stream "has carried" anew:
+/// the values held from before the pause ran out, and one not sent again yet is not one the stream stopped giving.
+/// (The bridge sends each message at least once a second.)
+const RESUME_GAP_MS: u64 = 3_000;
 
 /// One car's live values as they stand ([`Engine::live_can_now`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -35,9 +39,17 @@ pub struct LiveCanNow {
     pub age_ms: u64,
     /// Frames read since the server started, of this car.
     pub frames: u64,
-    /// Which live values the stream has carried ([`crate::query::now::live_seen`]): one it no longer gives is shown as
-    /// none, not as an older value ([`crate::query::now::with_live`]).
+    /// Which live values the stream has carried since it last came again after a pause
+    /// ([`crate::query::now::live_seen`]): one it no longer gives is shown as none, not as an older value
+    /// ([`crate::query::now::with_live`]).
     pub seen: u64,
+    /// The last gear and charging-or-not the stream gave, however long ago (what the car does is judged by them when
+    /// the newest values have none, as the Now keeps its last value).
+    pub gear_held: Option<model::Gear>,
+    pub charging_held: Option<bool>,
+    /// When (frame time, ms) the car's own time to full last changed to its value now: the car gives whole minutes,
+    /// so the minutes count down from there, not from each newer frame.
+    pub time_to_full_since_ms: Option<u64>,
 }
 
 struct CarLive {
@@ -46,6 +58,10 @@ struct CarLive {
     ids: HashSet<u32>,
     now: Option<Sample>,
     seen: u64,
+    gear_held: Option<model::Gear>,
+    charging_held: Option<bool>,
+    /// The car's own time to full and when it changed to it (frame time, ms).
+    time_to_full: Option<(f64, u64)>,
     newest_us: u64,
     arrived_ms: u64,
     frames: u64,
@@ -109,11 +125,15 @@ impl Engine {
                 ids: timeline::live_message_ids(profile).into_iter().map(|(id, _)| id).collect(),
                 now: None,
                 seen: 0,
+                gear_held: None,
+                charging_held: None,
+                time_to_full: None,
                 newest_us: 0,
                 arrived_ms: now,
                 frames: 0,
             });
             let limit_us = now.saturating_add(AHEAD_MS).saturating_mul(1000);
+            let before_us = c.newest_us;
             let mut read = 0u64;
             for f in frames {
                 if !CAR_BUSES.contains(&f.bus) || !c.ids.contains(&f.id) || f.time_us > limit_us {
@@ -133,7 +153,17 @@ impl Engine {
             c.frames += read;
             c.arrived_ms = now;
             let sample = c.builder.sample_now(c.newest_us);
+            if before_us > 0 && c.newest_us.saturating_sub(before_us) > RESUME_GAP_MS.saturating_mul(1000) {
+                c.seen = 0;
+            }
             c.seen |= crate::query::now::live_seen(&sample);
+            c.gear_held = sample.gear.or(c.gear_held);
+            c.charging_held = sample.charging.or(c.charging_held);
+            c.time_to_full = match (sample.extra.time_to_full_min, c.time_to_full) {
+                (None, _) => None,
+                (Some(m), Some((held, since))) if held == m => Some((held, since)),
+                (Some(m), _) => Some((m, sample.t_ms)),
+            };
             c.now = Some(sample);
         }
         let _ = self.inner.live_can.tx.send(car);
@@ -152,6 +182,9 @@ impl Engine {
             age_ms,
             frames: c.frames,
             seen: c.seen,
+            gear_held: c.gear_held,
+            charging_held: c.charging_held,
+            time_to_full_since_ms: c.time_to_full.map(|(_, since)| since),
         })
     }
 

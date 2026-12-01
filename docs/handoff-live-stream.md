@@ -47,8 +47,9 @@ Still from the logs:
 
 Branch `claude/youthful-hamilton-t25tx3` in both repos (not merged to `main`):
 - **SMO:** `1d862e0` (live stream).
-- **Sentry-Mate:** `1dd19ab` (live links, intake, deck, plugin, UI) and `7994fad` (the five fixes: charge word,
-  two-way state, live charge figures, stop → back to the Now, a value going not available → none).
+- **Sentry-Mate:** `1dd19ab` (live links, intake, deck, plugin, UI), `7994fad` (the five fixes: charge word,
+  two-way state, live charge figures, stop → back to the Now, a value going not available → none), then the
+  review's fixes.
 
 Tested in the cloud, never on the car or a real Stream Deck:
 - **Sentry Mate:** clippy clean; the timeline, engine, ingest and web tests pass, including end-to-end tests that
@@ -56,8 +57,13 @@ Tested in the cloud, never on the car or a real Stream Deck:
   The Stream Deck plugin tests (34) and the shared UI tests (277) pass.
 - **SMO:** all 203 unit tests pass, `LiveFeedTest` among them (a local TLS server: the link, the asked-for ids only,
   sent at once, the change/interval/refresh rules, reconnects, a refused token, a wrong pin).
-- An independent review of `7994fad` was still running when this was written. Run `/code-review` on that commit
-  before relying on it.
+- An independent review of `7994fad` (4 lenses, each finding put to 3 skeptics) confirmed 5 bugs, all fixed in the
+  next Sentry-Mate commit on the branch, each with a test that fails without its fix:
+  - parked flickering back to driving when the gear goes not available;
+  - the last session's API energy added at a charge's start;
+  - done at flipping between two minutes (and `deck/live` sending ten events a second);
+  - values blanking when frames come again after a pause;
+  - a new Now right after the stream stops answered from the kept answer.
 
 **No SMO APK has this yet.** CI (`.github/workflows/build.yml`) builds and publishes `build-N` only on pushes to
 `main`. Either merge the branch into `main`, or build it locally (below).
