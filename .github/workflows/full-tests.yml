@@ -3,9 +3,12 @@ name: Full tests
 # Every test, the slow ones too (cargo test -- --include-ignored): the tests
 # that decode several days of made-up logs each through the whole engine, and
 # the long move and scale tests. The Image workflow runs only the fast set on
-# a push, so that a push to main takes about 5 minutes; this runs the rest
-# once a week (Monday 03:17 UTC) and by hand (Actions > Full tests > Run
-# workflow). It publishes nothing and holds no token that can write.
+# a push, so that a push to main takes about 3 minutes; this runs the slow
+# ones beside it on every push to main that changes code (only the #[ignore]d
+# ones: the Image workflow ran the rest), never holding the image back, a
+# failure shown on the Actions page; and every test once a week (Monday
+# 03:17 UTC) and by hand (Actions > Full tests > Run workflow). It publishes
+# nothing and holds no token that can write.
 # The measurements (measure_*: crates/db/tests/compression.rs, the pages'
 # times in crates/sentry-mate/src/perf.rs) are left out: they are for a
 # --release run by hand, not checks. The pages' time budget (perf_*) runs in
@@ -14,6 +17,9 @@ name: Full tests
 # crates/sentry-mate/tests/repo_hygiene.rs fails on an unpinned one.
 
 on:
+  push:
+    branches: [main]
+    paths-ignore: ['README.md', 'docs/**', 'truenas/**', 'ui/archived/**']
   schedule:
     - cron: '17 3 * * 1'
   workflow_dispatch:
@@ -21,9 +27,11 @@ on:
 permissions:
   contents: read
 
+# On main a newer push waits for the running one (GitHub keeps one waiting,
+# the newest): each run that starts finishes, so a failure is always seen.
 concurrency:
   group: full-tests-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 defaults:
   run:
@@ -43,6 +51,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --workspace --locked --no-fail-fast -- --include-ignored --skip measure_ --skip perf_
+      # (a push: the slow ones only; the weekly run and a run by hand: all of them)
+      - run: >-
+          cargo test --workspace --locked --no-fail-fast --
+          ${{ github.event_name == 'push' && '--ignored' || '--include-ignored' }} --skip measure_ --skip perf_
       # the pages' time budget on a 4-month made-up history (docs/plans/performance.md): a release build
       - run: cargo test --release --locked -p sentry-mate perf_ -- --ignored --nocapture
