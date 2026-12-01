@@ -137,13 +137,17 @@ jobs:
       # 3 s. PACKAGE/TARGET for a whole binary, PACKAGE/TARGET::TEST for one test on its own (and its binary without
       # it): one binary's slow tests then run on several cores and machines.
       SLOW: >-
-        web/charges=35 web/system=70 web/drives_checks=50 web/can_log_downloads=45 web/audit_log=40
-        web/now_timeline=35 web/gps_fit=35 web/imports_kept=25 web/log_queries=20 web/unsigned_logs=20
-        web/missing_logs=17 web/imports_teslafi=15 web/long_series=11 web/auth_attacks=10 web/data_sources=10
-        engine/pipeline=70 engine/engine=45 engine/full_rebuild_stops=50 engine/positions_live=20
-        engine/tesla_input=45 engine/teslafi_rezone=37 engine/can_import=22 engine/charge_now=8
+        web/system=45 web/unsigned_logs=53 web/gps_fit=51 web/imports_kept=48 web/charges=48 web/drives_checks=47
+        web/can_log_downloads=44 web/now_timeline=40 web/missing_logs=40 web/audit_log=39 web/imports_teslafi=30
+        web/log_queries=22 web/imports=14 web/auth_attacks=13 web/long_series=13 web/data_sources=10
+        web/system::a_rebuild_is_audited_when_it_ends_whatever_became_of_its_request=30
+        web/system::a_rebuild_that_fails_says_why_in_its_answer_the_audit_log_and_a_notice=30
+        web/system::a_full_rebuild_counts_its_logs_bytes_and_days_and_the_live_stream_sends_its_progress=28
+        web/system::a_full_rebuild_asks_the_password_again_runs_one_at_a_time_and_is_audited=26
+        engine/pipeline=80 engine/engine=75 engine/full_rebuild_stops=58 engine/positions_live=24
+        engine/tesla_input=45 engine/teslafi_rezone=37 engine/can_import=22 engine/charge_now=10
         engine/pipeline::a_rebuild_sends_the_newest_values_once_a_second_and_the_last_at_its_end=70
-        engine/engine::gps_fit::tests::a_longitude_one_bit_off_and_one_moved_are_found=40
+        engine/engine::gps_fit::tests::a_longitude_one_bit_off_and_one_moved_are_found=54
         engine/engine::gps_fit::tests::pairs_of_wrong_moments_are_left_out_before_scoring=95
         engine/full_rebuild_stops::a_worker_panic_mid_switch_is_tried_again_and_finishes=92
         engine/full_rebuild_stops::a_restart_mid_switch_finishes_it=90
@@ -151,16 +155,19 @@ jobs:
         engine/full_rebuild_stops::a_job_holding_the_cars_lock_lets_the_switch_in=55
         engine/full_rebuild_stops::a_stop_after_the_shadow_went_still_owes_the_whole_rebuild_a_key_change_asked=40
         engine/full_rebuild_stops::a_switch_that_panics_every_time_fails_after_its_tries=40
-        moving/direct_move=25 moving/memory=47 moving/export_import=14 synth/end_to_end=19
+        moving/direct_move=28 moving/memory=47 moving/export_import=14 synth/end_to_end=19
         synth/prefix_and_trouble=29 synth/timeline=10
-        logfmt/unpackers=80 kept/packs=40 db/small=37 db/kv=68 db/packs=62 db/segments=27 db/compression=17
-        ingest/packs=5 ingest/api=14 ingest/checks=20 ingest/judge_speed=11 ingest/slots=6 tesla/poller=5
+        logfmt/unpackers=45 logfmt/unpackers::whole_logs_unpack_to_the_same_bytes=50
+        kept/packs=68 db/small=13 db/kv=68 db/packs=62 db/segments=27 db/compression=22
+        ingest/packs=8 ingest/api=22 ingest/checks=22 ingest/judge_speed=17 ingest/slots=6 tesla/poller=10
         kept/packs::a_made_up_dump_and_teslafi_months_pack_small_and_come_back_byte_for_byte=60
-        ingest/packs::a_day_larger_than_a_pack_may_be_keeps_the_rest_in_the_folder=41
-        db/small::random_days_come_back_bit_for_bit=34
-        timeline/decode_speed=60 import/teslafi=36 import/teslafi_scale=31 places/geofence=22 places/offline=15
-        import/stream=13 timeline/decode_speed::feeding_frames_gives_what_every_decoded_signal_gives=60
-        sentry-mate/sentry-mate=50 accounts/storage=7 accounts/accounts=5
+        ingest/packs::a_day_larger_than_a_pack_may_be_keeps_the_rest_in_the_folder=50
+        db/small::random_days_come_back_bit_for_bit=68
+        timeline/decode_speed=78 timeline/decode_speed::feeding_frames_gives_what_every_decoded_signal_gives=60
+        import/teslafi=36 import/teslafi_scale=31 places/geofence=22 places/offline=15 import/stream=13
+        sentry-mate/sentry-mate=35 accounts/storage=15 accounts/accounts=9
+        sentry-mate/sentry-mate::window_batch::a_full_rebuild_carried_on_after_a_restart_gives_the_same_timeline_per_run_of_logs=55
+        sentry-mate/sentry-mate::window_batch::logs_read_ahead_on_other_cores_give_the_same_history=40
       REST: >-
         --workspace --exclude web --exclude synth --exclude engine --exclude moving
         --exclude import --exclude places --exclude sentry-mate --exclude accounts --exclude timeline
@@ -256,6 +263,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           image="$(awk 'toupper($1) == "FROM" && $2 ~ /^rust:/ && tolower($NF) == "ci-rust" { print $2; exit }' Dockerfile)"
+          # (pulled in the background meanwhile: build-binary.sh needs it after the kept folder's download)
+          nohup docker pull -q "$image" >/dev/null 2>&1 &
           name="kept-build-${{ matrix.arch }}-$(printf %s "$image" | sha256sum | cut -c1-16)"
           echo "name=$name" >> "$GITHUB_OUTPUT"
           run="$(curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
