@@ -1523,9 +1523,10 @@ impl Engine {
         if let Some(mut m) = records::rebuild_mark(db, car)?
             && !m.cleared
         {
+            // (a part at a time, the car let go between them)
+            self.clear_in_parts(car, m.from_ms, m.to_ms)?;
             let l = self.car_lock(car);
             let _held = lock(&l);
-            self.clear_window(car, m.from_ms, m.to_ms)?;
             m.cleared = true;
             records::put_rebuild_mark(db, car, Some(&m))?;
         }
@@ -1862,6 +1863,59 @@ impl Engine {
     /// Takes out everything worked out from CAN logs for `[from_ms, to_ms)`, and the records of the logs that start in
     /// it, so they are worked on again. Imported rows stay.
     pub(crate) fn clear_window(&self, car: CarId, from_ms: u64, to_ms: u64) -> Result<()> {
+        let (from_ms, to_ms) = self.clear_part(car, from_ms, to_ms)?;
+        self.clear_done(car, from_ms, to_ms)
+    }
+
+    /// [`Engine::clear_window`] a part at a time, oldest first, the car's lock taken for each part (about a week of
+    /// the car's data) and let go between them (what waits for the car goes first: [`Engine::let_live_in`]): the
+    /// clearing of a car's whole history (a rebuild of the car) held its live data for as long as every day of it
+    /// took. The same as one clearing: each part takes out what starts in it; what follows the clearing of all of it
+    /// ([`Engine::clear_done`]) is done once, after the last part. The rebuild's mark says not cleared yet meanwhile,
+    /// so a restart clears it all again (the same every time); a log that came meanwhile, in a part not cleared yet,
+    /// is cleared with it and worked on again with the rest.
+    pub(crate) fn clear_in_parts(&self, car: CarId, from_ms: u64, to_ms: u64) -> Result<()> {
+        let part = self.inner.opts.clear_part_ms;
+        let db = &self.inner.db;
+        let meta = records::meta(db, car)?;
+        let api = self.api_span(car)?;
+        // (where the car's data lies: nothing to clear before or after it, those parts are not cut)
+        let lo = [meta.first_ms, api.map(|a| a.0)].into_iter().flatten().min();
+        let hi = [meta.newest_ms, api.map(|a| a.1)].into_iter().flatten().max();
+        let mut ends = Vec::new();
+        if let (Some(lo), Some(hi)) = (lo, hi)
+            && part > 0
+        {
+            let mut e = lo.saturating_add(part);
+            while e < hi.min(to_ms) {
+                if e > from_ms {
+                    ends.push(e);
+                }
+                e = e.saturating_add(part);
+            }
+        }
+        ends.push(to_ms);
+        let (mut at, mut lo, mut hi) = (from_ms, from_ms, to_ms);
+        for end in ends {
+            if end <= at {
+                continue;
+            }
+            self.let_live_in(car);
+            let l = self.car_lock(car);
+            let _held = lock(&l);
+            let _by = self.held_by(car, "the clearing of what its rebuild makes again");
+            let (x, y) = self.clear_part(car, at, end)?;
+            (lo, hi) = (lo.min(x), hi.max(y));
+            at = end;
+        }
+        let l = self.car_lock(car);
+        let _held = lock(&l);
+        self.clear_done(car, lo, hi)
+    }
+
+    /// The part of [`Engine::clear_window`] that takes out what starts in `[from_ms, to_ms)` (grown over a damaged
+    /// file); returns the window it took out.
+    fn clear_part(&self, car: CarId, from_ms: u64, to_ms: u64) -> Result<(u64, u64)> {
         let db = &self.inner.db;
         // software updates the Tesla API named are not made again from logs: they stay
         let api_updates: Vec<db::UpdateRow> = all_rows::<db::UpdateRow>(db, car, from_ms, to_ms, Some(Source::Live))?
@@ -1914,21 +1968,12 @@ impl Engine {
             if !api_updates.is_empty() {
                 db.replace_window::<db::UpdateRow>(car, asked_from, asked_to, &api_updates)?;
             }
-            return self.clear_window(car, from_ms, to_ms);
+            return self.clear_part(car, from_ms, to_ms);
         }
         if !api_updates.is_empty() {
             db.replace_window::<db::UpdateRow>(car, from_ms, to_ms, &api_updates)?;
         }
         let mut meta = records::meta(db, car)?;
-        // the Tesla API's data in the window is built again from what is stored
-        if let Some((a, b)) = self.api_span(car)? {
-            let (a, b) = (a.max(from_ms), b.min(to_ms));
-            if b > a {
-                let mut dirty = records::api_dirty(db, car)?;
-                dirty.push((a, b));
-                records::put_api_dirty(db, car, &join_spans(dirty))?;
-            }
-        }
         let days: Vec<u32> = meta
             .days
             .range(records::day_of(from_ms)..=records::day_of(to_ms.saturating_sub(1).max(from_ms)))
@@ -1952,9 +1997,24 @@ impl Engine {
             }
         }
         records::put_meta(db, car, &meta)?;
-        // the fingerprints of those logs go too, and the updates found from them are found again (the rows in the
-        // window went with the window)
+        // the fingerprints of those logs go too (the updates found from them are found again once all is cleared)
         self.fw_forget(car, &names)?;
+        Ok((from_ms, to_ms))
+    }
+
+    /// What follows the clearing of `[from_ms, to_ms)`: the Tesla API's data there noted to be built again from what
+    /// is stored, the software updates found again from the logs' fingerprints left (the rows in the window went
+    /// with it), and the change told.
+    fn clear_done(&self, car: CarId, from_ms: u64, to_ms: u64) -> Result<()> {
+        let db = &self.inner.db;
+        if let Some((a, b)) = self.api_span(car)? {
+            let (a, b) = (a.max(from_ms), b.min(to_ms));
+            if b > a {
+                let mut dirty = records::api_dirty(db, car)?;
+                dirty.push((a, b));
+                records::put_api_dirty(db, car, &join_spans(dirty))?;
+            }
+        }
         self.fw_sync_rows(car, &crate::firmware::history(db, car)?)?;
         self.emit(Event::Rows { car, kinds: vec!["drives", "charges", "states", "visits"], from_ms, to_ms });
         Ok(())

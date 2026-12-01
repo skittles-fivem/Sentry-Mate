@@ -170,10 +170,14 @@ pub struct Options {
     /// far it starts: crates/sentry-mate/src/window_batch.rs). Two hours: a car in sentry mode has a cut point every
     /// five minutes, and the stretch read is then about 50 state spans, not two days' of them.
     pub window_look_ms: u64,
-    /// A window of the noted data (a log's, an input's: [`Engine::rebuild_noted`]) longer than this (ms, and a guard)
+    /// A window of the noted data (a log's, an input's: `Engine::rebuild_noted`) longer than this (ms, and a guard)
     /// is built in slices that end only at settled points, the car's lock let go between them: the same history as
     /// built whole (crates/sentry-mate/src/window_batch.rs). `0`: whole, as before, for the comparison.
     pub noted_slice_ms: u64,
+    /// A rebuild clears what it makes again a part of this much of the car's data at a time (ms), the car's lock let
+    /// go between the parts (`Engine::clear_in_parts`): the same as cleared at once. `0`: at once, as before, for
+    /// the comparison.
+    pub clear_part_ms: u64,
     /// The newest values of a car are sent to the live stream at most this often (ms) while a rebuild of the car
     /// runs, and once more when it ends if one was held back ([`Engine::send_now`]). Live ingest outside a rebuild
     /// is never held back. `0`: after every window.
@@ -205,6 +209,7 @@ impl Default for Options {
             read_ahead: ahead::Ahead::threads(),
             window_look_ms: 2 * 3_600_000,
             noted_slice_ms: records::DAY_MS,
+            clear_part_ms: 7 * records::DAY_MS,
             rebuild_now_gap_ms: 1_000,
             clock: now_ms,
             live_now: true,

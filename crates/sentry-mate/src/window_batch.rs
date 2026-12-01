@@ -347,11 +347,29 @@ async fn windows_rebuilt_beside_api_inputs_give_the_same_timeline() {
 /// data noted as one span: the long window). The slicing side asserts it built more pieces, so slicing is known to
 /// have run.
 async fn sliced(days: u32, slice_ms: u64) {
+    let cut = engine::Options { noted_slice_ms: slice_ms, clear_part_ms: 0, ..engine::Options::default() };
+    let (w, c) = against_whole("noted slices", days, cut).await;
+    assert!(c > w, "the long window was not sliced ({c} pieces against {w})");
+}
+
+/// A rebuild that clears what it makes again a part at a time ([`engine::Options::clear_part_ms`], the car let go
+/// between the parts) gives the history one cleared at once gives, as [`sliced`] compares (parts of 3 hours: a day's
+/// data is cleared in eight or more).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rebuild_cleared_in_parts_gives_the_history_cleared_at_once() {
+    let cut = engine::Options { noted_slice_ms: 0, clear_part_ms: 3 * 3_600_000, ..engine::Options::default() };
+    against_whole("cleared in parts", 1, cut).await;
+}
+
+/// The same logs and API inputs through an engine that builds every noted window whole and clears at once, and one
+/// with `cut`'s options: compared once the history is in, after a period ending in a drive, and after the car is
+/// rebuilt whole. Returns how many noted pieces each built in the rebuild.
+async fn against_whole(what: &str, days: u32, cut: engine::Options) -> (u64, u64) {
     let logs: Vec<synth::LogFile> =
         synth::Scenario::new(7).days(days).rates(synth::Rates::Light).with_trouble(true).logs().collect();
     let n = logs.len();
-    let whole = Side::with(engine::Options { noted_slice_ms: 0, ..engine::Options::default() }).await;
-    let cut = Side::with(engine::Options { noted_slice_ms: slice_ms, ..engine::Options::default() }).await;
+    let whole = Side::with(engine::Options { noted_slice_ms: 0, clear_part_ms: 0, ..engine::Options::default() }).await;
+    let cut = Side::with(cut).await;
     let all: Vec<&synth::LogFile> = logs.iter().collect();
     let o = history::Options {
         days,
@@ -372,22 +390,23 @@ async fn sliced(days: u32, slice_ms: u64) {
         side.take(&all[n / 2..]).await;
         println!("side {k}: history in");
     }
-    same("noted slices, the history in", &whole.engine, &cut.engine);
-    records_same("noted slices, the history in", whole.engine.db(), cut.engine.db());
+    same(&format!("{what}, the history in"), &whole.engine, &cut.engine);
+    records_same(&format!("{what}, the history in"), whole.engine.db(), cut.engine.db());
     let car = whole.cars()[0];
     let (drives, _) = kinds_of(&whole.engine, car);
     let d = drives[drives.len() / 2];
     let to = at(&logs[log_inside(&logs, d.0, d.1).unwrap()]);
-    period("noted slices, a period ending in a drive", &whole, &cut, Some(0), period_from(&logs, d.0), to).await;
+    let p = format!("{what}, a period ending in a drive");
+    period(&p, &whole, &cut, Some(0), period_from(&logs, d.0), to).await;
     let (w0, c0) = (whole.engine.noted_spans_for_tests(), cut.engine.noted_spans_for_tests());
     whole.rebuild().await;
     cut.rebuild().await;
-    let k = same("noted slices, rebuilt", &whole.engine, &cut.engine);
-    records_same("noted slices, rebuilt", whole.engine.db(), cut.engine.db());
+    let k = same(&format!("{what}, rebuilt"), &whole.engine, &cut.engine);
+    records_same(&format!("{what}, rebuilt"), whole.engine.db(), cut.engine.db());
     let (w, c) = (whole.engine.noted_spans_for_tests() - w0, cut.engine.noted_spans_for_tests() - c0);
-    println!("noted slices, rebuilt: {k} the same (noted pieces {w} whole and {c} sliced)");
-    assert!(c > w, "the long window was not sliced ({c} pieces against {w})");
+    println!("{what}, rebuilt: {k} the same (noted pieces {w} and {c})");
     assert_eq!(whole.engine.stats().failures + cut.engine.stats().failures, 0);
+    (w, c)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -401,6 +420,8 @@ async fn a_long_noted_window_built_in_slices_gives_the_history_built_whole_over_
     for slice_ms in [3 * 3_600_000, 86_400_000] {
         sliced(4, slice_ms).await;
     }
+    let cut = engine::Options { noted_slice_ms: 0, clear_part_ms: 86_400_000, ..engine::Options::default() };
+    against_whole("cleared in parts over days", 4, cut).await;
 }
 
 /// A full rebuild cut off while it decodes (the server killed, twice, neither time at the end of a run of logs) and

@@ -598,15 +598,21 @@ impl Engine {
             // (the narrow rebuilds asked for up to now are done by this one; one asked for meanwhile is not)
             let (gen_p, gen_i) = (records::redo(db, car, Redo::Positions)?, records::redo(db, car, Redo::Inputs)?);
             let mut window = (from_ms, to_ms);
-            {
+            let mut mark = {
                 let l = self.car_lock(car);
                 let _held = lock(&l);
                 // (before the clearing: it takes the row away that tells)
                 let cut_from_ms = if to_ms == u64::MAX { None } else { self.cut_from(car, to_ms)? };
                 let end_clear = to_ms == u64::MAX || cut_from_ms.is_none();
-                let mut mark = RebuildMark { from_ms, to_ms, started_ms, cleared: false, end_clear, cut_from_ms };
+                let mark = RebuildMark { from_ms, to_ms, started_ms, cleared: false, end_clear, cut_from_ms };
                 records::put_rebuild_mark(db, car, Some(&mark))?;
-                self.clear_window(car, from_ms, to_ms)?;
+                mark
+            };
+            // (a part at a time, the car let go between them: the whole history's clearing held it for long)
+            self.clear_in_parts(car, from_ms, to_ms)?;
+            {
+                let l = self.car_lock(car);
+                let _held = lock(&l);
                 window = records::rebuild_mark(db, car)?.map_or(window, |m| (m.from_ms, m.to_ms));
                 // (a window grown over a damaged file: its end is another)
                 if records::rebuild_mark(db, car)?.is_some_and(|m| (m.from_ms, m.to_ms) != (from_ms, to_ms)) {
