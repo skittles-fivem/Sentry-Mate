@@ -1339,6 +1339,12 @@ impl Engine {
         let db = &self.inner.db;
         let rt = self.handle()?;
         let Some(c) = db.car(car)? else { return Ok(()) };
+        // a car a full rebuild is switching: left to it (the switch asks for this look once it is done, on the new
+        // history; done now on the old one it would only keep the switch waiting for the car)
+        if job.is_none() && self.full_switching(car) {
+            tracing::info!("car {car}: its look at the stored logs waits for its full rebuild's switch");
+            return Ok(());
+        }
         // a rebuild cut off by a restart: its clearing again (it is the same every time), then its logs below
         if let Some(mut m) = records::rebuild_mark(db, car)?
             && !m.cleared
@@ -1589,6 +1595,11 @@ impl Engine {
                 }
                 run_day = day;
                 let read = ahead.and_then(|a| a.take(&name));
+                // (a look at the car in place lets in what waits for the car between its logs: a full rebuild's
+                // copy or switch, live work; the lock is not fair and it takes it again at once)
+                if job.is_none() {
+                    self.let_live_in(car);
+                }
                 let l = self.car_lock(car);
                 let held = lock(&l);
                 let r = self.log_read(car, &key, &name, false, each, read);

@@ -1091,6 +1091,18 @@ impl Engine {
         }
     }
 
+    /// Whether a full rebuild under way is switching `car` now (its switch asks for a look at the car once done).
+    /// Not once it asks for what follows it (that look is the one it asks for), nor while it is held without having
+    /// touched the car (it may stay so).
+    pub(crate) fn full_switching(&self, car: CarId) -> bool {
+        let Ok(Some(r)) = self.full_get() else { return false };
+        r.running()
+            && r.phase == Phase::Switching
+            && r.car() == Some(car)
+            && r.switch_step != Some(SwitchStep::AfterSwitch)
+            && (!(r.held(now_ms()) || r.cancel) || self.full_switch_state() != SwitchState::Untouched)
+    }
+
     /// Notes a rebuild of the car's positions as a GPS layout change does (tests).
     #[doc(hidden)]
     pub fn note_positions_redo_for_tests(&self, car: CarId) -> Result<()> {
