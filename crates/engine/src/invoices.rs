@@ -183,8 +183,10 @@ impl Engine {
     }
 
     fn invoice_bump(&self) {
+        // (one step under the lock: whoever sees the new stamp finds nothing kept from before it)
+        let mut kept = lock(&self.inner.invoice_all);
         self.inner.invoice_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        *lock(&self.inner.invoice_all) = None;
+        *kept = None;
     }
 
     /// Every session kept (in memory while none changes).
@@ -192,8 +194,14 @@ impl Engine {
         if let Some(s) = lock(&self.inner.invoice_all).clone() {
             return Ok(s);
         }
+        // a read that a write overtook is not kept: kept, it would hide the write's sessions until the next one
+        // (a charge's invoices gone from its page while its matches are worked out again)
+        let stamp = self.invoice_stamp();
         let all = Arc::new(read_all(self)?);
-        *lock(&self.inner.invoice_all) = Some(all.clone());
+        let mut kept = lock(&self.inner.invoice_all);
+        if self.invoice_stamp() == stamp {
+            *kept = Some(all.clone());
+        }
         Ok(all)
     }
 
