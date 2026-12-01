@@ -14,7 +14,6 @@ import { icon } from '../core/icons.js';
 import { pageHead, panel, csvButton } from '../core/page.js';
 import { activityStrip, KINDS as STRIP_KINDS } from '../core/strip.js';
 import { openCarSwitcher } from '../core/carswitch.js';
-import { openPeriodPicker } from '../core/period.js';
 import { emptyState, errorWords } from '../core/states.js';
 import { when, ago, statePill, spotText, dateTime } from '../core/fmt.js';
 import { srcText, srcTitle, isImported, hasKind } from '../core/source.js';
@@ -306,12 +305,11 @@ export async function mount(ctx) {
   }
 
   replace(root,
-    pageHead({
+    cover(pageHead({
       eyebrow: car.name, title: 'Timeline', sub: [period.label, `times in ${tz.replace(/_/g, ' ')}`],
       actions: [h('button', { class: 'btn', type: 'button', onclick: openCarSwitcher, cover: ['timeline.filter.car', 'states.filter.car'] }, icon('car'), 'Switch car')],
-    }),
+    }), ['timeline.control.time_range', 'states.control.time_range']), // the period is the top bar's picker
     h('div', { class: 'toolbar tl-filters' },
-      h('button', { class: 'btn', type: 'button', onclick: (e) => openPeriodPicker(e.currentTarget), cover: ['timeline.control.time_range', 'states.control.time_range'] }, icon('calendar', 'ico--sm'), period.preset === 'custom' ? 'Custom period' : period.label, icon('chev-d', 'ico--sm')),
       kindBtns,
       h('span', { cover: ['timeline.filter.address'] }, placeSel),
       h('label', { class: 'field field--search' }, icon('search'), textIn)),

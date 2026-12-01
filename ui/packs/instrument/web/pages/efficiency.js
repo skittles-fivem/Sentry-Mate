@@ -15,7 +15,7 @@
 // Live: a drive or charge of a car shown that starts or ends ("rows" events) builds the page again.
 
 import * as state from '../shared/state.js';
-import { h, replace, cssVar, steady } from '../shared/dom.js';
+import { h, replace, cssVar, steady, cover } from '../shared/dom.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
 import { format, convert, toMetric, unitLabel, getUnits } from '../shared/units.js';
 import { formatDateTime, formatDate } from '../shared/time.js';
@@ -25,7 +25,6 @@ import { pageHead, panel, metric, csvButton, note, tag } from '../core/page.js';
 import { dataTable, cardLabels } from '../core/table.js';
 import { emptyState, errorState } from '../core/states.js';
 import { loadUPlot, mountPlot, timeAxis, TIME_INCRS, valueAxis, colors, hexA } from '../core/chart.js';
-import { openPeriodPicker } from '../core/period.js';
 import { openCarSwitcher, soldParts, soldToggle } from '../core/carswitch.js';
 import { rpx } from '../core/display.js';
 import { srcMark } from '../core/source.js';
@@ -71,21 +70,18 @@ export async function mount(ctx) {
   let eff = null, temps = {}, dataStart = null, fromMs = 0, toMs = 0, span = 1;
 
   /* ---------- head and filters */
-  const periodBtn = h('button', { class: 'btn', type: 'button', cover: ['ef.filter.time_range', 'tp.filter.time_range'], title: 'Choose the period (shared by every page)', onclick: (e) => openPeriodPicker(e.currentTarget) },
-    icon('calendar', 'ico--sm'), period.label, icon('chev-d', 'ico--sm'));
-  const head = pageHead({
+  const head = cover(pageHead({
     eyebrow: car.name, title: 'Efficiency and temperatures',
     sub: [period.label, `Times and days in the car’s zone (${tz})`],
     purpose: 'How much energy driving takes, how the weather changes it, and the temperatures the car saw. Energy is measured by the pack, so no estimate is needed.',
     actions: [h('button', { class: 'btn', type: 'button', onclick: openCarSwitcher, cover: 'tp.filter.car', title: 'Show another car on this page' }, icon('car'), 'Switch car')],
-  });
+  }), ['ef.filter.time_range', 'tp.filter.time_range']); // the period is the top bar's picker
 
   const segMin = segment(DIST_CHOICES.map((v) => [v, `${v} ${dUnit}`]), opt.minD, (v) => { opt.minD = v; ctx.setQuery({ min_d: v === 1 ? null : String(v), group: null }); opt.group = null; refreshEfficiency(); }, 'Minimum drive distance');
   const segT = segment(TEMP_CHOICES[fahr ? 'f' : 'c'].map((v) => [v, `${v} ${unitLabel('temperature')}`]), opt.tgW, (v) => { opt.tgW = v; ctx.setQuery({ tg_w: v === (fahr ? 10 : 5) ? null : String(v), group: null }); opt.group = null; refreshEfficiency(); }, 'Temperature group width');
   const carsBox = h('div', { class: 'ef-cars' });
   const filters = h('section', { class: 'panel panel-pad ef-filters', 'aria-label': 'Filters' },
     h('div', { class: 'ef-filter-row' },
-      h('div', { class: 'filter' }, h('span', { class: 'form-label' }, 'Period'), periodBtn),
       h('div', { class: 'filter', cover: 'ef.filter.min_distance', title: 'Drives shorter than this are left out of every efficiency figure on this page' }, h('span', { class: 'form-label' }, 'Shortest drive'), segMin),
       h('div', { class: 'filter', title: 'How wide each outside-temperature group is' }, h('span', { class: 'form-label' }, 'Temperature groups'), segT),
       carsBox),

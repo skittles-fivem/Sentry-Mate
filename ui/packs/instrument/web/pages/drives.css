@@ -98,14 +98,11 @@
 }
 
 /* ------------------------------------------------------------ phone (<html data-phone>)
-   The filter bar is one column of full-width controls: the period, the place (and where), the text box,
+   The filter bar is one column of full-width controls: the place (and where), the text box,
    then "More filters" folding the rest (distance, speed, source, flags, basis, places left out, the hint). */
 :root[data-phone] .drives-filters { display: grid; grid-template-columns: minmax(0, 1fr); gap: round(0.5rem, var(--e)); }
-:root[data-phone] .drives-filters > .drv-period { justify-content: flex-start; width: 100%; }
 :root[data-phone="short"] .drives-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 :root[data-phone="short"] .drives-filters > :is(.filter-place, .drv-more) { grid-column: 1 / -1; }
-:root[data-phone="short"] .drives-filters > .filter-place { grid-row: 2; }
-:root[data-phone] .drives-filters > .drv-period > .ico:last-child { margin-left: auto; }
 :root[data-phone] .drives-filters .filter-place { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: round(0.5rem, var(--e)); }
 :root[data-phone] .drives-filters .filter-place > .ico { display: none; }
 :root[data-phone] .drives-filters .filter-place .select { width: 100%; max-width: none; min-width: 0; }

@@ -13,7 +13,7 @@
 // grey and lines break there. Live: `now` deltas move the Now panel; `rows` events of the car build the page again.
 
 import * as state from '../shared/state.js';
-import { h, svg, replace, cssVar, steady } from '../shared/dom.js';
+import { h, svg, replace, cssVar, steady, cover } from '../shared/dom.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
 import { format, formatMoney, convert, toMetric, unitLabel, getUnits } from '../shared/units.js';
 import { formatDateTime, formatDate, formatTime, formatDuration, startOf, toIsoZoned } from '../shared/time.js';
@@ -23,7 +23,6 @@ import { pageHead, panel, metric, csvButton, note, tag, kv } from '../core/page.
 import { dataTable } from '../core/table.js';
 import { emptyState, errorState } from '../core/states.js';
 import { loadUPlot, mountPlot, timeAxis, valueAxis, colors, hexA, areaFill } from '../core/chart.js';
-import { openPeriodPicker } from '../core/period.js';
 import { openCarSwitcher } from '../core/carswitch.js';
 import { field, form, showApiError } from '../core/form.js';
 import { flash } from '../core/flash.js';
@@ -180,11 +179,9 @@ export async function mount(ctx) {
   const waitPanel = (title, ic, cls) => panel({ title, icon: ic, cls }, h('div', { class: 'skel skel--block', 'aria-hidden': 'true' }));
 
   /* ---------- the head */
-  const periodBtn = (cv) => h('button', { class: 'btn btn--sm', type: 'button', cover: cv, title: 'Choose the period (shared by every page)', onclick: (e) => openPeriodPicker(e.currentTarget) },
-    icon('calendar', 'ico--sm'), period.label, icon('chev-d', 'ico--sm'));
   // the chemistry and the time of the readings come with GET battery; the line keeps its height until then
   const chemEl = h('span', null, '\u00a0'), asOfEl = h('span', null, '\u00a0');
-  const head = pageHead({
+  const head = cover(pageHead({
     eyebrow: car.name, title: 'Battery',
     sub: [chemEl, asOfEl],
     purpose: 'Health, capacity and range describe the whole life of the car. Charge level, projected range and parked drain follow the period.',
@@ -192,7 +189,7 @@ export async function mount(ctx) {
       h('button', { class: 'btn', type: 'button', onclick: openCarSwitcher, cover: ['bh.filter.car', 'cl.filter.car', 'pr.section.per_car', 'vd.section.per_car'], title: 'Show another car on this page' }, icon('car'), 'Switch car'),
       h('a', { class: 'btn', href: state.buildUrl('statistics', { query: { cars: 'all', metric: 'capacity' } }), title: 'Capacity and range of several cars side by side' }, icon('stats'), 'Compare cars'),
     ],
-  });
+  }), ['cl.filter.time_range', 'pr.filter.time_range', 'vd.filter.time_range']); // the period is the top bar's picker
 
   /* ---------- Now */
   const nowSlot = h('div', { class: 'bat-now' });
@@ -343,8 +340,7 @@ export async function mount(ctx) {
       capHist, refWait),
     h('div', { class: 'bat-history-head' },
       h('h2', { class: 'section-title' }, 'In the period'),
-      periodBtn(['cl.filter.time_range', 'pr.filter.time_range', 'vd.filter.time_range']),
-      h('span', { class: 'faint' }, `Times in the car’s zone. Shaded blue: asleep (the battery holds). Grey: unknown, no log.`)),
+      h('span', { class: 'faint' }, `${period.label}. Times in the car’s zone. Shaded blue: asleep (the battery holds). Grey: unknown, no log.`)),
     clPanel, prPanel, vdSlot));
 
   for (const slot of [capChartSlot, clSlot, prSlot, vdSlot]) slot.append(h('div', { class: 'skel skel--block', 'aria-hidden': 'true' }));

@@ -12,14 +12,13 @@
 // - Live: a drive that starts or ends ("rows" events with kind "drives") loads the rows in view again.
 
 import * as state from '../shared/state.js';
-import { h, replace, keepFocus } from '../shared/dom.js';
+import { h, replace, keepFocus, cover } from '../shared/dom.js';
 import { formatDate, formatTime, formatDuration, dayKey, MINUTE } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, metric, figures } from '../core/page.js';
 import { windowTable } from '../core/table.js';
 import { emptyState, skel } from '../core/states.js';
-import { openPeriodPicker } from '../core/period.js';
 import { openCarSwitcher } from '../core/carswitch.js';
 import { openDialog, confirmDialog } from '../core/dialog.js';
 import { field, form, showApiError } from '../core/form.js';
@@ -68,12 +67,12 @@ export async function mount(ctx) {
     class: 'btn', href: ctx.api.url(path, { ...ctx.params, format: 'pdf' }), download: `logbook-${cid}.pdf`,
     title: 'A plain landscape table for a tax office: times in the car’s zone, the warnings about missing distance and the totals per purpose.',
   }, icon('download', 'ico--sm'), 'Download PDF');
-  const head = pageHead({
+  const head = cover(pageHead({
     eyebrow: car.name, title: 'Logbook',
     sub: [period.label, `times in ${tz.replace(/_/g, ' ')}`, 'distances by odometer'],
     purpose: 'Every drive of the period with its odometer readings, addresses and purpose, numbered for a tax or expense claim. The continuity check shows where distance was driven without a log, so the rows add up to the odometer.',
     actions: [pdfLink],
-  });
+  }), 'dt.filter.time_range'); // the period is the top bar's picker (this year by default)
 
   /* ---------- filters */
   const segBtns = {};
@@ -86,16 +85,12 @@ export async function mount(ctx) {
   const filters = h('section', { class: 'panel panel-pad lb-filters', 'aria-label': 'What the logbook covers' },
     h('div', { class: 'filter-bar' },
       h('button', {
-        class: 'btn', type: 'button', cover: 'dt.filter.time_range', onclick: (e) => openPeriodPicker(e.currentTarget),
-        title: 'The period of the logbook (the same picker as in the top bar). This year is the default; any year or range works. A drive belongs to it when it started in it.',
-      }, icon('calendar', 'ico--sm'), period.label, icon('chev-d', 'ico--sm')),
-      h('button', {
         class: 'btn', type: 'button', cover: 'dt.control.per_car', onclick: openCarSwitcher,
         title: 'A logbook is kept per car. Switch to another car; the period stays.',
       }, icon('car', 'ico--sm'), h('span', { class: 'name-cut' }, car.name), icon('chev-d', 'ico--sm')),
       h('span', { class: 'lb-filter-label' }, 'Purpose'), seg),
     h('p', { class: 'note' }, icon('info', 'ico--sm'),
-      ' One car per logbook, as a tax office asks. The purpose filter narrows the table and its CSV only; totals, numbers and the continuity check always cover the whole period.'));
+      ' One car per logbook, as a tax office asks. A drive belongs to the period (the top bar’s) when it started in it. The purpose filter narrows the table and its CSV only; totals, numbers and the continuity check always cover the whole period.'));
 
   /* ---------- totals per purpose and export */
   const totalsSlot = h('div', { class: 'lb-totals' });
