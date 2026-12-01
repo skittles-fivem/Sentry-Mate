@@ -72,7 +72,8 @@ fn now_of(car: CarId, at_ms: u64, state: State, soc: f64, charging: bool) -> Now
             lv_dcdc_a: Some(21.5),
             lv_dcdc_v: Some(14.0),
             lv_battery_a: Some(-3.0),
-            set_speed_kph: Some(104.6),
+            // 60 mph, under the limit: each stat must read its own signal
+            set_speed_kph: Some(96.560_64),
             // 65 mph
             speed_limit_kph: Some(104.607_36),
             ..Default::default()
@@ -273,7 +274,7 @@ async fn the_values_as_json_and_text_in_the_units_asked_for() {
         ]
         .map(text),
         [
-            "105 km/h",
+            "97 km/h",
             "105 km/h",
             "398 V",
             "12.0 A",
@@ -314,7 +315,7 @@ async fn the_values_as_json_and_text_in_the_units_asked_for() {
     assert_eq!(mi["stats"]["batteryTemp"]["text"], "70 °F");
     assert_eq!(mi["stats"]["batteryInletTemp"]["text"], "67 °F"); // 19.4 °C
     assert_eq!(mi["stats"]["speedLimit"]["text"], "65 mph");
-    assert_eq!(mi["stats"]["setSpeed"]["text"], "65 mph");
+    assert_eq!(mi["stats"]["setSpeed"]["text"], "60 mph");
     assert_eq!(mi["stats"]["rearMotorTemp"]["text"], "142 °F");
     assert_eq!(mi["stats"]["tyreFL"]["unit"], "psi");
     let mixed = d.read(&format!("{READ}?units=km&temperature=f&range=ideal"), &token).await.json();
