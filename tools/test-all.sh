@@ -13,6 +13,9 @@
 # Optional speed-ups it uses when present: mold (sudo apt-get install mold), cargo-nextest
 # (cargo install cargo-nextest --locked), Playwright's Chromium (npx playwright install chromium) for the page checks.
 set -uo pipefail
+# The checks run in UTC, as on CI's machines: some UI tests print the browser's zone (TeslaFi's
+# "since 0:00 UTC"), and a machine in another zone would fail them for that alone.
+export TZ=UTC
 cd "$(dirname "$0")/.."
 
 slow=0 rust=1 ui=1 no_ui=0
