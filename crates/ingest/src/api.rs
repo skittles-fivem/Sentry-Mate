@@ -292,7 +292,8 @@ impl Uploads {
         Ok(())
     }
 
-    /// A request with a live link's token: `Err` past the token's requests in the window.
+    /// A live stream's request (`id`: its link's stream, or its upload token): `Err` past the token's requests in the
+    /// window.
     pub(crate) fn live_request(&self, id: &str) -> Result<(), ApiError> {
         let n = lock_window(&self.per_token).hit(&format!("live:{id}"), Instant::now());
         if n > MAX_REQUESTS_PER_TOKEN {

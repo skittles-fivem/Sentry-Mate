@@ -1,10 +1,12 @@
-"""A car's live link (docs/ui-api.md, "Integrations: Live links"): where its CAN Bridge streams the car's values as
-each CAN frame is seen, with a token of its own, separate from the upload tokens. One per car.
+"""A car's live stream (docs/ui-api.md, "Integrations: Live links"): where its CAN Bridge streams the car's values as
+each CAN frame is seen. The car's upload token opens it while an admin has the car's live stream on (off by default);
+a car's live link, with a token of its own, opens it too (older CAN Bridge apps). One link per car.
 
-As the real server: making one asks for the admin's own password again (and the code with two-step sign-in on); the
-token is answered once, in the whole link, and only its SHA-256 is kept; a new link of a car stops its older one; an
-admin of some cars sees and changes only their cars' links. The stream itself (`/api/can/live`) is on the real
-server's upload port only: the dev server has none.
+As the real server: turning a car's live stream on, and making a link, ask for the admin's own password again (and the
+code with two-step sign-in on); a link's token is answered once, in the whole link, and only its SHA-256 is kept; a new
+link of a car stops its older one; an admin of some cars sees and changes only their cars' streams and links. The
+stream itself (`/api/can/live`) is on the real server's upload port only: the dev server has none, so no car has a
+newest frame here (`last_frame_ms` null).
 """
 
 from __future__ import annotations
@@ -12,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import secrets
 
-from ..errors import ApiError, invalid
+from ..errors import ApiError, bad_input, invalid
 from .integrations import bridge_address, cert_sha256
 from .tesla import _only, reconfirm
 
@@ -24,6 +26,12 @@ def _state(st):
     if not hasattr(st, "live_links"):
         st.live_links = {}
     return st.live_links
+
+
+def _streams(st):
+    if not hasattr(st, "live_streams"):
+        st.live_streams = {}
+    return st.live_streams
 
 
 def _name(st, cid):
@@ -38,13 +46,20 @@ def _pin(st):
     return f"cert:{sha.replace(':', '').lower()}" if sha else None
 
 
+def _order(items):
+    return sorted(items, key=lambda kv: (len(kv[0]), kv[0]))
+
+
 def view(req):
     st = req.store
-    links = [{"car": {"id": cid, "name": _name(st, cid)}, "made_ms": link["made_ms"]}
-             for cid, link in sorted(_state(st).items(), key=lambda kv: (len(kv[0]), kv[0]))
-             if req.ds.exists(cid) and st.sees(req.account, cid)]
+    seen = lambda cid: req.ds.exists(cid) and st.sees(req.account, cid)  # noqa: E731
+    streams = [{"car": {"id": cid, "name": _name(st, cid)}, "since_ms": on["since_ms"], "last_frame_ms": None}
+               for cid, on in _order(_streams(st).items()) if seen(cid)]
+    links = [{"car": {"id": cid, "name": _name(st, cid)}, "made_ms": link["made_ms"], "last_frame_ms": None}
+             for cid, link in _order(_state(st).items()) if seen(cid)]
     address = bridge_address(req)
-    return {"links": links, "address": address.replace("/api/can/logs", PATH) if address else None, "pin": _pin(st)}
+    return {"streams": streams, "links": links, "address": address.replace("/api/can/logs", PATH) if address else None,
+            "pin": _pin(st)}
 
 
 def get(req):
@@ -77,12 +92,44 @@ def post(req):
     return out
 
 
-def delete(req):
+def _car(req):
     cid = req.params["car"]
+    if not req.ds.exists(cid) or not req.store.sees(req.account, cid):
+        raise ApiError(404, "no_such_car", "There is no such car, or your account may not see it.")
+    return cid
+
+
+def patch(req):
+    cid = _car(req)
+    body = req.json()
+    _only(body, ("stream", "confirm_password", "code"))
+    on = body.get("stream")
+    if not isinstance(on, bool):
+        raise bad_input({"stream": "Required: true or false."})
+    if on:
+        reconfirm(req, body)
+    st = req.store
+    streams = _streams(st)
+    if (cid in streams) != on:
+        with st.lock:
+            if on:
+                streams[cid] = {"since_ms": req.now, "by": req.account["name"]}
+            else:
+                del streams[cid]
+            st.rev += 1
+        name = _name(st, cid) or f"car {cid}"
+        if on:
+            st.record(req.account, "live-stream-enabled", f"live-link:{cid}",
+                      f"Turned the live stream of {name} on: its upload tokens stream its values.")
+        else:
+            st.record(req.account, "live-stream-disabled", f"live-link:{cid}", f"Turned the live stream of {name} off.")
+    return view(req)
+
+
+def delete(req):
+    cid = _car(req)
     st = req.store
     links = _state(st)
-    if not req.ds.exists(cid) or not st.sees(req.account, cid):
-        raise ApiError(404, "no_such_car", "There is no such car, or your account may not see it.")
     if cid not in links:
         raise ApiError(404, "no_link", "This car has no live link.")
     with st.lock:
@@ -95,4 +142,4 @@ def delete(req):
 
 def register(router):
     router.add(BASE, GET=get, POST=post, admin=("GET", "POST"))
-    router.add(BASE + "/{car}", DELETE=delete, admin=("DELETE",))
+    router.add(BASE + "/{car}", PATCH=patch, DELETE=delete, admin=("PATCH", "DELETE"))

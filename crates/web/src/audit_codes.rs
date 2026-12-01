@@ -91,6 +91,8 @@ pub const CODES: &[Code] = &[
     c("key-unassigned", CARS, Some("key"), "Took a key from a car"),
     c("live-link-made", INT, Some("live-link"), "Made a car's live link"),
     c("live-link-off", INT, Some("live-link"), "Turned a car's live link off"),
+    c("live-stream-disabled", INT, Some("live-link"), "Turned a car's live stream off"),
+    c("live-stream-enabled", INT, Some("live-link"), "Turned a car's live stream on"),
     c("move-cancelled", IMP, Some("move"), "Cancelled the move"),
     c("move-code-made", IMP, Some("move"), "Made a move code"),
     c("move-undone", IMP, Some("move"), "Undid the move"),

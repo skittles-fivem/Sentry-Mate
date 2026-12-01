@@ -1,5 +1,4 @@
-//! The CAN Bridge's live stream, on the upload port but with a link of its own (a car's live link, made by an admin:
-//! its own token, not an upload token, so it never shares a server slot or a token with the log uploads):
+//! The CAN Bridge's live stream, on the upload port:
 //!
 //! - `GET /api/can/live`: `{ car, ids, paged, maxSeconds, idleSeconds }`, the messages to stream (hex ids; `paged`:
 //!   those with a multiplexer).
@@ -7,11 +6,15 @@
 //!   written as the frames are seen, of those messages only. Read as they come and handed to a [`LiveSink`] (the
 //!   engine's live CAN view, memory only): nothing of it is stored.
 //!
-//! `Authorization: Bearer <the live link's token>`, TLS 1.3 like the uploads. One stream per link: a new one ends the
-//! older (`200 { "ended": "replaced" }`). A stream ends after [`MAX_STREAM`] (`"again"`: the bridge opens the next
-//! at once) or when nothing came for [`IDLE`] (the bridge sends an empty line every few seconds while the car is
-//! quiet). `404 not_found` on a server without live links; `401 bad_token` for a token that is no live link's;
-//! `409 no_car` while its car is gone or sold.
+//! `Authorization: Bearer <token>`, TLS 1.3 like the uploads: the car's upload token (its car's live stream, while an
+//! admin has it on), or a car's live link's own token (older CAN Bridge apps). One stream per link, and one per car
+//! for its upload tokens: a new one ends the older (`200 { "ended": "replaced" }`). A stream ends after
+//! [`MAX_STREAM`] (`"again"`: the bridge opens the next at once) or when nothing came for [`IDLE`] (the bridge sends an
+//! empty line every few seconds while the car is quiet), and at its next frames once its link is made again or
+//! turned off (`"bad_token"`) or its car's live stream is turned off (`"live_off"`). `404 not_found` on a server
+//! without live streams; `401 bad_token` for a token that is neither an upload token in use nor a live link's;
+//! `404 live_off` for an upload token while its car's live stream is off; `409 no_car` while its car is gone or sold
+//! (or an upload token has no car yet).
 
 use crate::api::{Conn, Uploads};
 use crate::error::ApiError;
@@ -22,13 +25,15 @@ use http_body_util::BodyExt;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Why a live link's token opens nothing.
+/// Why a token opens nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
     /// No live link has this token.
     BadToken,
-    /// Its car is gone or sold.
+    /// Its car is gone or sold (an upload token: or it has no car yet).
     NoCar,
+    /// An upload token whose car's live stream is off.
+    Off,
 }
 
 /// A live link opened by its token.
@@ -41,10 +46,13 @@ pub struct Opened {
     pub ids: Vec<(u32, bool)>,
 }
 
-/// Where the live view reads a CAN Bridge's frames, and whose live links open it.
+/// Where the live view reads a CAN Bridge's frames, and whose live links and upload tokens open it.
 pub trait LiveSink: Send + Sync {
     /// The live link of `token`. May read files and the db (called off the async threads).
     fn open(&self, token: &str) -> Result<Opened, Refused>;
+    /// The live stream of an upload token's car (`Refused::Off` while that car's live stream is off). May read files
+    /// and the db (called off the async threads).
+    fn open_upload(&self, token: &crate::tokens::Token) -> Result<Opened, Refused>;
     /// Frames of an opened link (its `id`): quick, memory only. `false`: open it again.
     fn frames(&self, id: &str, frames: &[logfmt::Frame]) -> bool;
 }
@@ -82,10 +90,31 @@ fn token_of(h: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The live sink's open of a token, off the async threads.
-async fn open_token(sink: &Arc<dyn LiveSink>, token: &str) -> Result<Opened, Refused> {
+/// The live sink's open of a token, off the async threads: a live link's, else an upload token's (its car's live
+/// stream). With what the request counts against: the link's stream, or the upload token (none for a wrong token).
+async fn open_token(up: &Uploads, sink: &Arc<dyn LiveSink>, token: &str) -> (Result<Opened, Refused>, Option<String>) {
     let (s, t) = (sink.clone(), token.to_string());
-    tokio::task::spawn_blocking(move || s.open(&t)).await.unwrap_or(Err(Refused::NoCar))
+    match tokio::task::spawn_blocking(move || s.open(&t)).await.unwrap_or(Err(Refused::NoCar)) {
+        Err(Refused::BadToken) => {}
+        r => {
+            let key = r.as_ref().ok().map(|o| o.id.clone());
+            return (r, key);
+        }
+    }
+    let Some(t) = up.tokens.find(token).await else {
+        return (Err(Refused::BadToken), None);
+    };
+    let key = format!("upload:{}", t.id);
+    let s = sink.clone();
+    (tokio::task::spawn_blocking(move || s.open_upload(&t)).await.unwrap_or(Err(Refused::NoCar)), Some(key))
+}
+
+fn live_off() -> ApiError {
+    ApiError::new(
+        404,
+        "live_off",
+        "This car's live stream is off: an admin turns it on in Settings, Integrations, Live feed.",
+    )
 }
 
 /// The request's live link (TLS, the server takes live streams, the token right and within its requests).
@@ -106,14 +135,17 @@ async fn admit_with(
     let Some(sink) = up.live_sink() else {
         return Err(ApiError::new(404, "not_found", "Nothing here."));
     };
-    let bad = || ApiError::new(401, "bad_token", "No token, or not a live link's: make a new live link.");
+    let bad = || ApiError::new(401, "bad_token", "No token, or not an upload token in use nor a live link's.");
     let Some(token) = token else {
         up.live_bad_token(conn.ip)?;
         return Err(bad());
     };
-    match open_token(&sink, &token).await {
+    let (opened, counts) = open_token(up, &sink, &token).await;
+    if let Some(key) = counts {
+        up.live_request(&key)?;
+    }
+    match opened {
         Ok(o) => {
-            up.live_request(&o.id)?;
             if let Some(crate::api::TokenShown(shown)) = shown {
                 shown();
             }
@@ -123,7 +155,10 @@ async fn admit_with(
             up.live_bad_token(conn.ip)?;
             Err(bad())
         }
-        Err(Refused::NoCar) => Err(ApiError::new(409, "no_car", "This live link's car is gone or sold.")),
+        Err(Refused::NoCar) => {
+            Err(ApiError::new(409, "no_car", "This token's car is gone or sold, or it has none yet."))
+        }
+        Err(Refused::Off) => Err(live_off()),
     }
 }
 
@@ -198,13 +233,15 @@ pub(crate) async fn stream(State(up): State<Arc<Uploads>>, req: Request) -> Resu
         }
         read += frames.len() as u64;
         if !sink.frames(&key, &frames) {
-            match open_token(&sink, &token).await {
+            match open_token(&up, &sink, &token).await.0 {
                 Ok(o) if o.id == key => {
                     sink.frames(&key, &frames);
                 }
-                // (the link was made again or turned off meanwhile)
+                // (the link was made again or turned off meanwhile, or the upload token revoked)
                 Ok(_) | Err(Refused::BadToken) => break "bad_token",
                 Err(Refused::NoCar) => break "no_car",
+                // (the car's live stream was turned off)
+                Err(Refused::Off) => break "live_off",
             }
         }
     };

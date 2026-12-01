@@ -2,7 +2,7 @@
 // owner wants to. The MQTT broker (with a test and live status), the topic layout and its rules, every
 // value Sentry Mate publishes (previewed for a chosen car, each with its unit, source and status),
 // Home Assistant discovery and the entities it gets, the events automations listen to, the read API, the
-// Stream Deck link (pages/stream-deck.js), the cars' live links (pages/live-links.js),
+// Stream Deck link (pages/stream-deck.js), the cars' live feed (pages/live-links.js),
 // every network connection the server makes, and notes on tools that use the published values.
 //
 // Reading the broker settings, the network list and the broker log is for admins; anyone may read the
@@ -10,9 +10,11 @@
 // at once (PUT settings/mqtt with the whole setting and its version); the connection has a Save button,
 // because host, port, TLS, pin and password are checked together.
 //
-// Admins get two tabs: Overview (every connection the server keeps, pages/conn-overview.js; the default) and
-// Details (everything above). The tab is in the address (?tab=details); a link to a section (#tesla,
-// #si-network, ...) opens the tab that holds it and scrolls there. A row of the Overview opens that connection's
+// Admins get three tabs: Overview (every connection the server keeps, pages/conn-overview.js; the default),
+// Details (everything above but the live feed) and Live feed (the cars' live stream switches and live links,
+// pages/live-links.js; for anyone else a section of the page). The tab is in the address (?tab=details,
+// ?tab=live); a link to a section (#tesla, #si-network, #live-links, ...) opens the tab that holds it and scrolls
+// there. A row of the Overview opens that connection's
 // own view (pages/conn-detail.js: what came in on it, live) in place of the tabs, ?conn=<id> in the address
 // (and ?key= for a CAN key from Data health); its back link and Back return to the Overview.
 
@@ -326,7 +328,8 @@ export async function mount(ctx) {
   const wallConnector = wallConnectorSection(ctx, { cars: carList });
   const deck = streamDeckSection(ctx, { cars: carList });
   const liveLinks = liveLinksSection(ctx, { cars: carList });
-  const jumps = [['tesla', 'Tesla account'], ['teslafi', 'TeslaFi'], ['teslamate', 'Local TeslaMate'], ['wall-connector', 'Wall Connector'], ['si-broker', 'Broker'], ['si-topics', 'Topics'], ['si-values', 'Values'], ['si-ha', 'Home Assistant'], ['si-events', 'Events'], ['si-api', 'API'], ['stream-deck', 'Stream Deck'], ['live-links', 'Live links'], ['si-network', 'Network'], ['si-works', 'Works with']];
+  // (for an admin the live feed is a tab of its own, not a section of Details)
+  const jumps = [['tesla', 'Tesla account'], ['teslafi', 'TeslaFi'], ['teslamate', 'Local TeslaMate'], ['wall-connector', 'Wall Connector'], ['si-broker', 'Broker'], ['si-topics', 'Topics'], ['si-values', 'Values'], ['si-ha', 'Home Assistant'], ['si-events', 'Events'], ['si-api', 'API'], ['stream-deck', 'Stream Deck'], ...(admin ? [] : [['live-links', 'Live feed']]), ['si-network', 'Network'], ['si-works', 'Works with']];
   const jumpNav = h('nav', { class: 'si-jump', 'aria-label': 'Sections of this page' },
     jumps.map(([target, label]) => h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => document.getElementById(target)?.scrollIntoView({ behavior: 'smooth', block: 'start' }) }, label)));
 
@@ -825,12 +828,16 @@ export async function mount(ctx) {
       works('Smart mirrors and wall screens', 'projects.magic-mirror', 'A status tile on a mirror or wall display, from MQTT or the API.', [code('soc'), ', ', code('range'), ', ', code('state'), ', ', code('updated'), '.']),
       works('Garage door openers', 'projects.geogdo', 'Openers that act on arrival and departure, for several cars, by zone or saved place. Values are about 75 s late: good for closing behind you, late for opening.', [code('location'), ', ', code('place'), ' and drive events.'])));
 
-  /* ---------- put it together: for admins, the Overview and Details tabs */
+  /* ---------- put it together: for admins, the Overview, Details and Live feed tabs */
   const details = h('div', { class: 'si-tabpanel', id: 'si-details', role: admin ? 'tabpanel' : null, 'aria-labelledby': admin ? 'si-tab-details' : null, tabindex: admin ? '-1' : null },
     jumpNav,
     h('div', { class: 'si-stack' },
       h('p', { class: 'note saving-note' }, icon('check', 'ico--sm'), ' Switches and single fields save at once and a short note confirms it; the broker connection saves with its button. Nothing leaves the server until publishing is on.'),
-      tesla.el, teslafi.el, teslamate.el, wallConnector.el, brokerPanel, topicsPanel, valuesPanel, haPanel, entitiesPanel, eventsPanel, apiPanel, deck.el, liveLinks.el, netPanel, worksPanel));
+      tesla.el, teslafi.el, teslamate.el, wallConnector.el, brokerPanel, topicsPanel, valuesPanel, haPanel, entitiesPanel, eventsPanel, apiPanel, deck.el, admin ? null : liveLinks.el, netPanel, worksPanel));
+  const livePanel = admin ? h('div', { class: 'si-tabpanel', id: 'si-live', role: 'tabpanel', 'aria-labelledby': 'si-tab-live', tabindex: '-1' },
+    h('div', { class: 'si-stack' }, liveLinks.el)) : null;
+  const TABS = ['overview', 'details', 'live'];
+  const tabOfQuery = (q) => (TABS.includes(q) ? q : 'overview');
   // where a link to a section lands: its own id, or the name the API gives it (#mqtt is the broker)
   const ALIAS = { mqtt: 'si-broker', broker: 'si-broker', network: 'si-network', overview: 'si-overview' };
   const targetOf = (hash) => {
@@ -861,6 +868,7 @@ export async function mount(ctx) {
     tabs.hidden = true;
     overviewPanel.hidden = true;
     details.hidden = true;
+    livePanel.hidden = true;
     return view.load();
   }
   function openConn(id) {
@@ -885,7 +893,10 @@ export async function mount(ctx) {
     for (const [v, b] of Object.entries(tabBtns)) { b.setAttribute('aria-selected', String(v === next)); b.tabIndex = v === next ? 0 : -1; }
     overviewPanel.hidden = next !== 'overview' || !!conn;
     details.hidden = next !== 'details' || !!conn;
+    livePanel.hidden = next !== 'live' || !!conn;
   }
+  // the tab that holds an element of the page (none: outside the tabs)
+  const tabOf = (el) => (!el || !admin ? null : overviewPanel.contains(el) ? 'overview' : details.contains(el) ? 'details' : livePanel.contains(el) ? 'live' : null);
   // a tab chosen here: in the address (replace; a row's link pushes, so Back returns to the overview)
   function openTab(next, { push = false, target = null } = {}) {
     showTab(next);
@@ -897,31 +908,36 @@ export async function mount(ctx) {
     }
   }
   if (admin) {
-    overview = connectionsOverview(ctx, { onLocal: (hash) => openTab(hash === 'si-overview' ? 'overview' : 'details', { push: true, target: hash }), onOpen: (id) => openConn(id), opens: viewable });
+    overview = connectionsOverview(ctx, { onLocal: (hash) => openTab(hash === 'si-overview' ? 'overview' : tabOf(targetOf(hash)) || 'details', { push: true, target: hash }), onOpen: (id) => openConn(id), opens: viewable });
     overviewPanel = h('div', { class: 'si-tabpanel', id: 'si-overview', role: 'tabpanel', 'aria-labelledby': 'si-tab-overview', tabindex: '-1' }, overview.el);
     const tabBtn = (v, label, ic) => h('button', {
       class: 'seg-btn', type: 'button', role: 'tab', id: `si-tab-${v}`, 'aria-controls': `si-${v}`,
       onclick: () => { if (tab !== v) openTab(v); },
-      onkeydown: (e) => { if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { const o = v === 'overview' ? 'details' : 'overview'; openTab(o); tabBtns[o].focus(); e.preventDefault(); } },
+      onkeydown: (e) => {
+        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+        const o = TABS[(TABS.indexOf(v) + (e.key === 'ArrowRight' ? 1 : TABS.length - 1)) % TABS.length];
+        openTab(o); tabBtns[o].focus(); e.preventDefault();
+      },
     }, icon(ic, 'ico--sm'), label);
-    tabBtns = { overview: tabBtn('overview', 'Overview', 'pulse'), details: tabBtn('details', 'Details', 'settings') };
-    tabs = h('div', { class: 'seg si-tabs', role: 'tablist', 'aria-label': 'Integrations' }, tabBtns.overview, tabBtns.details);
+    tabBtns = { overview: tabBtn('overview', 'Overview', 'pulse'), details: tabBtn('details', 'Details', 'settings'), live: tabBtn('live', 'Live feed', 'monitor') };
+    tabs = h('div', { class: 'seg si-tabs', role: 'tablist', 'aria-label': 'Integrations' }, tabBtns.overview, tabBtns.details, tabBtns.live);
   }
   const notAdmin = admin ? null : h('p', { class: 'note si-admin-note', cover: ['conn.overview.rows', 'conn.overview.status', 'conn.overview.sparkline', 'conn.overview.problems'] },
     icon('lock', 'ico--sm'), ' An admin also sees an overview of every connection the server keeps here: is it live, when it last worked, its errors and problems.');
   replace(ctx.view,
     pageHead({ title: ctx.info.title, purpose: ctx.info.purpose, actions: headSlot }),
-    tabs, notAdmin, overviewPanel, details, connPanel);
-  // the tab: a link to a section of Details opens Details; else the address's (Overview by default)
+    tabs, notAdmin, overviewPanel, details, livePanel, connPanel);
+  // the tab: a link to a section of Details or of the Live feed (#live-links) opens that tab; else the address's
+  // (Overview by default)
   const hash = decodeURIComponent(location.hash.slice(1) || '');
   const hashEl = hash ? targetOf(hash) : null;
   let aliasScroll = null;
   if (admin) {
-    const fromHash = hashEl ? (overviewPanel.contains(hashEl) ? 'overview' : details.contains(hashEl) ? 'details' : null) : null;
-    showTab(fromHash || (ctx.query.tab === 'details' ? 'details' : 'overview'));
+    const fromHash = tabOf(hashEl);
+    showTab(fromHash || tabOfQuery(ctx.query.tab));
     if (ctx.query.conn && !fromHash) showConn(ctx.query.conn, ctx.query.key || null);
-    if (fromHash === 'details' && ctx.query.tab !== 'details') ctx.setQuery({ tab: 'details' });
-    if (fromHash === 'details') try { history.replaceState(history.state, '', `${location.pathname}${location.search}#${encodeURIComponent(hash)}`); } catch { /* kept */ }
+    if (fromHash && fromHash !== 'overview' && ctx.query.tab !== fromHash) ctx.setQuery({ tab: fromHash });
+    if (fromHash && fromHash !== 'overview') try { history.replaceState(history.state, '', `${location.pathname}${location.search}#${encodeURIComponent(hash)}`); } catch { /* kept */ }
   }
   // the router scrolls to an element with the hash's id itself; an alias (#mqtt) is scrolled to here
   if (hashEl && hashEl.id !== hash) aliasScroll = hashEl;
@@ -938,7 +954,7 @@ export async function mount(ctx) {
     let el = null;
     try { el = targetOf(decodeURIComponent(location.hash.slice(1) || '')); } catch { return; }
     if (!el) return;
-    if (admin) { const t = overviewPanel.contains(el) ? 'overview' : details.contains(el) ? 'details' : null; if (t && t !== tab) showTab(t); }
+    if (admin) { const t = tabOf(el); if (t && t !== tab) showTab(t); }
     requestAnimationFrame(() => { if (ctx.alive()) scrollToEl(el); });
   });
 
@@ -948,7 +964,7 @@ export async function mount(ctx) {
       if (query.car && query.car !== carId) { ctx.reload(); return; }
       if (!admin) return;
       showConn(query.conn || null, query.key || null);
-      showTab(query.tab === 'details' ? 'details' : 'overview');
+      showTab(tabOfQuery(query.tab));
     },
   };
 }

@@ -74,7 +74,8 @@ chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
 synth = { path = "../synth" }
 # its own test server (web::testkit) in the tests here
 web = { path = ".", features = ["testkit"] }
-http-body-util = "0.1"
+# (channel: a live stream's body that comes in pieces, in the live link's tests)
+http-body-util = { version = "0.1", features = ["channel"] }
 # an HTTP/2 client for the web port's h2 test
 hyper = { version = "1", features = ["client", "http2"] }
 tempfile = "3"

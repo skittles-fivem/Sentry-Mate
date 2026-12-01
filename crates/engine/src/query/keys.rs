@@ -252,13 +252,23 @@ fn tokens(e: &Engine) -> QResult<Vec<(Token, Option<CarId>)>> {
     let made_for = records::token_cars(e.db())?;
     let mut out = Vec::new();
     for tok in list {
-        let car = match &tok.vehicle_key {
-            Some(k) => e.db().car_for_key(k)?,
-            None => made_for.get(&tok.id).copied().filter(|&c| e.db().car(c).ok().flatten().is_some()),
-        };
+        let car = car_by(e, &tok, &made_for)?;
         out.push((tok, car));
     }
     Ok(out)
+}
+
+fn car_by(e: &Engine, t: &Token, made_for: &std::collections::BTreeMap<String, CarId>) -> QResult<Option<CarId>> {
+    Ok(match &t.vehicle_key {
+        Some(k) => e.db().car_for_key(k)?,
+        None => made_for.get(&t.id).copied().filter(|&c| e.db().car(c).ok().flatten().is_some()),
+    })
+}
+
+/// The car an upload token belongs to (by its key, else the car it was made for), none while it has none yet: the
+/// car whose live stream it opens. Blocking.
+pub fn car_of_token(e: &Engine, t: &Token) -> QResult<Option<CarId>> {
+    car_by(e, t, &records::token_cars(e.db())?)
 }
 
 fn row(e: &Engine, t: &Token, car: Option<CarId>) -> QResult<TokenRow> {

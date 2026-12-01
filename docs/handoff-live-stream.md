@@ -17,7 +17,9 @@ them in **RAM only**. They are never stored, never in the Now or the history, an
   - Pinned TLS 1.3, token in the header, nothing written to storage.
   - "Live stream only on Wi-Fi" is off by default.
 - **Sentry Mate**:
-  - **Live links**: Settings → Integrations → Live links, one per car, an `sml_` token kept as its SHA-256.
+  - **Live feed** (Settings → Integrations, its own tab): each car's live stream switch, off by default; while on,
+    the car's upload token opens the stream. Below it the **live links** for older apps, one per car, an `sml_`
+    token kept as its SHA-256.
   - The upload port takes the live stream (`crates/ingest/src/live.rs`).
   - The engine's RAM-only live view (`crates/engine/src/live_can.rs`).
   - `engine::query::now::with_live` puts the live values over the Now by the Now's own rules: the charge word and
@@ -114,8 +116,9 @@ A separate server with its own data, so the owner's real Sentry Mate is not touc
    - In the SMO add the test server as an extra upload server (More upload servers, type Sentry Mate, address
      `https://<PC IP>:700/api/can/logs`, the token, the certificate SHA-256).
    - Wait for one log (about a minute).
-6. Settings → Integrations → **Live links** → Make a live link for that car. Copy the link (shown once):
-   `https://<PC IP>:700/api/can/live?token=sml_…&pin=cert:…`.
+6. Settings → Integrations → **Live feed** → turn the car's live stream on (an app that streams with its upload
+   token needs nothing more). For an app that takes a live link: make one for that car below it and copy the link
+   (shown once): `https://<PC IP>:700/api/can/live?token=sml_…&pin=cert:…`.
 7. Settings → Integrations → **Stream Deck** → make a link for the car, and download the plugin (1.2.0.0).
 
 Allow ports 600 and 700 in the Windows firewall for the private network. Forward 700 on the router only for
