@@ -28,6 +28,29 @@ debug = "line-tables-only"
 opt-level = 2
 debug = false
 
+# tools/test-all.sh: the tests as fast as a machine runs them. The dev profile with no debug info, and the crates that
+# decode logs lightly optimised (their multi-day decodes run several times faster for a few seconds more of building).
+[profile.fasttest]
+inherits = "dev"
+debug = false
+
+[profile.fasttest.package.engine]
+opt-level = 1
+[profile.fasttest.package.timeline]
+opt-level = 1
+[profile.fasttest.package.dbc]
+opt-level = 1
+[profile.fasttest.package.logfmt]
+opt-level = 1
+[profile.fasttest.package.db]
+opt-level = 1
+[profile.fasttest.package.synth]
+opt-level = 1
+[profile.fasttest.package.model]
+opt-level = 1
+[profile.fasttest.package.gate]
+opt-level = 1
+
 # The release build (the Docker image): no link-time optimisation and the default 16 codegen units. With full LTO and
 # one codegen unit the workspace's own crates alone took 9 minutes per arch in the image build (runs 13 and 15 of the
 # Image workflow), on the path of every push to main; the owner's limit is 5 minutes for the whole run.
