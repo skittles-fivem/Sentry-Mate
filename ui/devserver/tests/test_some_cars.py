@@ -446,7 +446,10 @@ class SomeCars(ServerCase):
         self.assertEqual([e for e, _ in got].count("connections"), 1, got)
         self.assertNotIn("9137", repr(got))
         job = next(d for e, d in got if e == "job")
-        self.assertEqual((job["id"], job["status"]["state"]), ("", "idle"))
+        # (their status as they read it: idle, or how their car's last run ended when an earlier test ran one)
+        self.assertEqual(job["id"], "")
+        self.assertNotEqual(job["status"]["state"], "running")
+        self.assertEqual(job["status"], self.a.get("/api/v1/system/full-rebuild"))
         self.assertNotIn("tesla:1", repr(got))
 
 
