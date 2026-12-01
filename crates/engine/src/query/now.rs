@@ -753,7 +753,8 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
     let n = db.entry(car)?.and_then(|x| x.summary.now);
     let meta = records::meta(db, car)?;
     // when the newest data arrived: SMO's newest log, or the Tesla API's newest reading
-    let received_ms = meta.received_ms();
+    // (the live fast path sees new data before the pipeline's records note it)
+    let received_ms = meta.received_ms().max(e.inner.live.arrived_ms(car));
     let now = now_ms();
     let mut s: Sample = n.as_ref().map(|n| n.sample.clone()).unwrap_or_default();
     s.odometer_km = possible_odometer(s.odometer_km);
@@ -925,7 +926,12 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
                 v.push(InputNow { input: model::Origin::Smo.into(), last_ms: Some(t), received_ms: None });
             }
             for i in model::Input::apis() {
-                if let (Some(t), received) = meta.api_times(i) {
+                let (last, received) = meta.api_times(i);
+                let received = received.max(e.inner.live.arrived_of(car, i));
+                // (data the fast path saw first counts from the Now's values of that input)
+                let last =
+                    last.max(times.iter().filter(|(f, _)| from.get(f.as_str()) == Some(&i)).map(|(_, t)| *t).max());
+                if let Some(t) = last {
                     v.push(InputNow { input: model::Origin::from(i).into(), last_ms: Some(t), received_ms: received });
                 }
             }

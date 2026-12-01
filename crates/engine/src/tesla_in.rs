@@ -55,6 +55,11 @@ pub fn span_of(f: &tesla::ApiFact) -> ApiSpan {
 
 /// The API's samples as the timeline takes them: on whole seconds, one per second, and parked when the car answered
 /// with no gear and no speed (the API sends no gear while parked).
+/// [`normalize`] for the live fast path.
+pub(crate) fn normalized(samples: Vec<Sample>) -> Vec<Sample> {
+    normalize(samples)
+}
+
 fn normalize(mut samples: Vec<Sample>) -> Vec<Sample> {
     for s in &mut samples {
         s.t_ms -= s.t_ms % 1000;
@@ -342,6 +347,8 @@ impl Engine {
         if (samples.is_empty() && facts.is_empty()) || input == Input::Smo || crate::query::fleet::is_sold(self, car) {
             return;
         }
+        // the car's Now at once (the fast path), the history in the background
+        self.live_points(input, car, &samples);
         self.send(Work::ApiData { input, car, samples, facts });
     }
 
@@ -360,6 +367,7 @@ impl Engine {
         if input == Input::Smo || crate::query::fleet::is_sold(self, car) {
             return;
         }
+        self.live_meta(input, car, &meta);
         self.send(Work::ApiMeta { input, car, meta: Box::new(meta) });
     }
 
@@ -368,27 +376,60 @@ impl Engine {
         if values.is_empty() || crate::query::fleet::is_sold(self, car) {
             return;
         }
+        self.live_off_can(input, car, at_ms, &values);
         self.send(Work::OffCan { input, car, at_ms, values: Box::new(values) });
     }
 
     /// Keeps an input's values no CAN message carries (its newest reading wins) and tells the car's Now.
     pub(crate) fn work_off_can(&self, input: Input, car: CarId, at_ms: u64, values: model::OffCan) -> Result<()> {
-        {
+        let newer = {
             let l = self.car_lock(car);
             let _held = self.lock_live(car, &l);
-            let db = &self.inner.db;
-            if db.car(car)?.is_none() || records::off_can_of(db, car, input)?.at_ms > at_ms {
-                return Ok(());
-            }
-            if let Some(v) = values.version.as_deref() {
-                records::note_input_version(db, car, input, v, at_ms)?;
-            }
-            records::put_off_can_of(db, car, input, &records::TeslafiOffCan { at_ms, values })?;
-        }
-        if let Ok(now) = crate::query::now::now_view(self, car) {
+            self.put_off_can(input, car, at_ms, values)?
+        };
+        // (the fast path sent it already when it kept it first)
+        if newer && let Ok(now) = crate::query::now::now_view(self, car) {
             self.emit(Event::Now { car, now: Box::new(now) });
         }
         Ok(())
+    }
+
+    /// Keeps an input's values no CAN message carries, unless a newer reading is kept (or the very same one):
+    /// whether they were kept. Under the car's Now lock only ([`Engine::now_lock`]), so the fast path can.
+    pub(crate) fn put_off_can(&self, input: Input, car: CarId, at_ms: u64, values: model::OffCan) -> Result<bool> {
+        let l = self.now_lock(car);
+        let _now = lock(&l);
+        let db = &self.inner.db;
+        if db.car(car)?.is_none() {
+            return Ok(false);
+        }
+        let kept = records::off_can_of(db, car, input)?;
+        if kept.at_ms > at_ms || (kept.at_ms == at_ms && kept.values == values) {
+            return Ok(false);
+        }
+        if let Some(v) = values.version.as_deref() {
+            records::note_input_version(db, car, input, v, at_ms)?;
+        }
+        records::put_off_can_of(db, car, input, &records::TeslafiOffCan { at_ms, values })?;
+        Ok(true)
+    }
+
+    /// An API input's values beside its samples kept for the car's Now (the fast path: the version and the name
+    /// they may give are the background's, [`Engine::work_api_meta`]); whether they were newer than those kept.
+    pub(crate) fn put_api_meta_values(&self, input: Input, car: CarId, meta: tesla::ApiMeta) -> Result<bool> {
+        let l = self.now_lock(car);
+        let _now = lock(&l);
+        let db = &self.inner.db;
+        if db.car(car)?.is_none() {
+            return Ok(false);
+        }
+        let mut rec = records::api_meta(db, car, input)?;
+        if meta.at_ms <= rec.meta.at_ms {
+            return Ok(false);
+        }
+        rec.meta = meta;
+        records::put_api_meta(db, car, input, &rec)?;
+        Ok(true)
     }
 
     /// Whether SMO sends live data for the car (its newest log came in the last few minutes).
@@ -605,6 +646,9 @@ impl Engine {
     pub(crate) fn work_api_meta(&self, input: Input, car: CarId, meta: tesla::ApiMeta) -> Result<()> {
         let l = self.car_lock(car);
         let _held = self.lock_live(car, &l);
+        // (the fast path may keep the values meanwhile: the record is read, changed and written under the Now lock)
+        let nl = self.now_lock(car);
+        let _now = lock(&nl);
         let db = &self.inner.db;
         if db.car(car)?.is_none() {
             return Ok(());

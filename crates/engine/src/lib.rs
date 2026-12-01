@@ -55,6 +55,7 @@ pub mod importer;
 pub mod invoice_prices;
 pub mod invoices;
 pub mod jobs;
+pub mod live;
 mod live_gps;
 mod pipeline;
 pub use pipeline::NEW_CAR_NAME;
@@ -174,6 +175,9 @@ pub struct Options {
     pub rebuild_now_gap_ms: u64,
     /// The clock the throttle above reads (ms since the epoch); a test sets its own.
     pub clock: fn() -> u64,
+    /// The live fast path ([`live`]): new data brings the car's Now up to date and onto the live stream as it
+    /// arrives, without waiting for the car's history work. On by default.
+    pub live_now: bool,
 }
 
 impl Default for Options {
@@ -197,6 +201,7 @@ impl Default for Options {
             window_look_ms: 2 * 3_600_000,
             rebuild_now_gap_ms: 1_000,
             clock: now_ms,
+            live_now: true,
         }
     }
 }
@@ -351,6 +356,10 @@ pub(crate) struct Inner {
     /// Live work (a log, an input's data) waiting for a car's lock: a long job of the car lets it in between its steps
     /// ([`Engine::let_live_in`]).
     car_waiting: Mutex<HashMap<CarId, Arc<LiveWait>>>,
+    /// Per car, the lock around a change to its Now ([`Engine::now_lock`]).
+    now_locks: Mutex<HashMap<CarId, Arc<Mutex<()>>>>,
+    /// The live fast path ([`live`]).
+    pub(crate) live: live::Live,
     /// The logs told of and not yet taken, per CAN key, in the order the judge told them: each [`Work::Log`] works
     /// on the first of its key's once it holds the car's lock, so a logger's logs are worked on in the order they
     /// came whichever worker gets the lock first ([`Engine::work_log`]).
@@ -654,6 +663,8 @@ impl Engine {
                 rx: Mutex::new(Some(rx)),
                 car_locks: Mutex::new(HashMap::new()),
                 car_waiting: Mutex::new(HashMap::new()),
+                now_locks: Mutex::new(HashMap::new()),
+                live: live::Live::default(),
                 told: Arc::default(),
                 claim: Mutex::new(()),
                 car_record: Mutex::new(()),
@@ -816,7 +827,12 @@ impl Engine {
     /// What to give [`ingest::Judge::on_judged`]: it notes the log and returns at once.
     pub fn listener(&self) -> ingest::OnJudged {
         let (tx, outstanding, told) = (self.inner.tx.clone(), self.inner.outstanding.clone(), self.inner.told.clone());
+        let weak = Arc::downgrade(&self.inner);
         Arc::new(move |j: &ingest::Judged| {
+            // the car's Now from the log at once (the fast path), whatever the car's history work waits for
+            if j.record.usable() {
+                live::log_told(&weak, &j.key, &j.name, j.record.arrived_ms);
+            }
             // (a send fails only once the engine is gone; the next start's reconcile finds the log)
             outstanding.fetch_add(1, Ordering::SeqCst);
             // noted in the order told, before the work goes out (see `told`)

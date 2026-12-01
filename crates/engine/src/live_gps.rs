@@ -155,6 +155,8 @@ impl Engine {
     /// stays as it is.
     pub(crate) fn now_position_from_apis(&self, car: CarId) -> Result<()> {
         let db = self.db();
+        let l = self.now_lock(car);
+        let _now = crate::lock(&l);
         let Some(mut n) = db.entry(car)?.and_then(|e| e.summary.now) else { return Ok(()) };
         let mut from = records::now_from(db, car)?;
         if n.sample.lat.is_none() || from.contains_key("lat") {
