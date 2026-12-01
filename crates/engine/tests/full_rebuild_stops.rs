@@ -625,6 +625,46 @@ fn cancel_or_pause_during_the_switch_finishes_it_first() {
     }
 }
 
+/// An admin's ask for another car while the switch of the car under way waits to be tried again starts no worker:
+/// the switch is not tried before its wait ends (its attempts and its time to try again are as they were), so its
+/// admins never see that wait end early for an ask they cannot see.
+#[test]
+fn another_cars_ask_starts_no_worker_while_the_switch_waits_to_be_tried_again() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.full_rebuild_retry_base_ms(3_600_000);
+        e.full_rebuild_switch_test(Some((SwitchStep::Records, SwitchTest::Panic(1))));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        let before = switch_to_try_again(&e);
+        // (the next attempt would be let through: one made early would end the wait at once)
+        e.full_rebuild_switch_test(None);
+        let other = car + 1;
+        let causes = vec![engine::versions::Cause::owner(Some("someone"))];
+        e.full_rebuild_for(vec![(other, causes)], false, engine::full::Reason::Owner, Some("someone".into()), None)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let r = e.full_rebuild_status().unwrap().unwrap();
+        let alive = e.full_worker_alive().unwrap();
+        assert_eq!(
+            (r.retry_at_ms, r.switch_attempts, r.phase, alive),
+            (before.retry_at_ms, before.switch_attempts, engine::full::Phase::Switching, Some(false)),
+            "{r:#?}"
+        );
+        assert!(r.cars.contains(&other), "{r:#?}");
+        // (cancelled: the switch is finished first, then the run ends)
+        assert!(e.cancel_full_rebuild().unwrap());
+        let r = full_done(&e).await;
+        assert_eq!(r.status, FullStatus::Cancelled, "{r:#?}");
+        assert!(switched(&k, &e, car));
+        assert_eq!(k.db.shadow_bytes(engine::full::SHADOW), 0);
+    });
+}
+
 /// The status names each step of the switch as it starts.
 #[test]
 fn the_status_names_each_step_of_the_switch() {

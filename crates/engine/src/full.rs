@@ -971,19 +971,12 @@ impl FullRecord {
         }
     }
 
-    /// Whether the run's turns reach `car` (still to do) at `now` without waiting on a pause: never past a car
-    /// paused, which keeps its turn and may stay so.
-    pub(crate) fn reaches_at(&self, car: CarId, now: u64) -> bool {
+    /// Whether `car` is still to do at `now` and not paused itself: decided from the car's own part alone, never from
+    /// another car's wait (a car behind a paused car it is not shown waits its turn as behind any other, and what
+    /// it owes waits for the run as then: whether that car is paused, put off or under way never tells on it).
+    pub(crate) fn makes_at(&self, car: CarId, now: u64) -> bool {
         let paused = |p: &CarPart| p.wait.is_some_and(|h| h.kind == HoldKind::Paused && h.holds(now));
-        for (c, p) in self.cars.iter().zip(&self.parts).skip(self.index).filter(|(_, p)| p.end.is_none()) {
-            if paused(p) {
-                return false;
-            }
-            if *c == car {
-                return true;
-            }
-        }
-        false
+        self.cars.iter().zip(&self.parts).skip(self.index).any(|(c, p)| *c == car && p.end.is_none() && !paused(p))
     }
 
     /// The car under way.
@@ -1554,14 +1547,16 @@ impl Engine {
             }
             r.take_in(asks, all, reason, by, hold, now);
             self.full_put(&r)?;
-            let go = !r.held(now);
+            // (a switch waiting to be tried again is not tried now for an ask of another car: a worker started would
+            // try it at once, ending the wait its admins read early; an ask for that car cleared it above)
+            let go = !r.held(now) && !r.retry_waits(now);
             return Ok((self.full_rebuild_status()?.unwrap_or(r), go));
         }
         let id = was.as_ref().map_or(1, |r| r.id + 1);
         let mut r = FullRecord::begin(id, asks, all, reason, by, hold, derived_version(), now);
         r.fail_at = *lock(&self.inner.full_fail_at);
         self.full_replace(was.as_ref(), &r)?;
-        let go = !r.held(now);
+        let go = !r.held(now) && !r.retry_waits(now);
         Ok((r, go))
     }
 
@@ -1828,8 +1823,9 @@ impl Engine {
     }
 
     /// Whether a full rebuild under way will make `car` again: the car under way until its switch is wholly done
-    /// (a retry's wait or a restart included), or one after it. Not one paused, nor one behind a car paused (a paused
-    /// car keeps its turn: they may stay so, and what the car owes is done in place meanwhile), nor one stopping.
+    /// (a retry's wait or a restart included), or one after it. Not one paused itself (what it owes is done in place
+    /// meanwhile), nor one stopping. A car behind another car paused is still made by it ([`FullRecord::makes_at`]:
+    /// the other car's wait never decides what is done of this one, which would tell its admins of that wait).
     pub(crate) fn full_will_make(&self, car: CarId) -> bool {
         let Ok(Some(r)) = self.full_get() else { return false };
         if !r.running() {
@@ -1842,7 +1838,7 @@ impl Engine {
         if r.cancel {
             return false;
         }
-        r.reaches_at(car, now_ms())
+        r.makes_at(car, now_ms())
     }
 
     /// The run ended or paused with these cars not switched: each is looked at again, so what it owes that was left
@@ -3652,21 +3648,33 @@ mod tests {
         assert_eq!((r.car(), r.held(40)), (Some(3), false), "{r:#?}");
     }
 
-    /// A paused car keeps its turn: a car behind it is not reached while the pause holds (what it owes is done in
-    /// place meanwhile), its own wait ended by its admin's ask or none of its own; Start now reaches it again.
+    /// Whether the run still makes a car is the car's own part alone: one paused itself is not (what it owes is done
+    /// in place meanwhile); one behind a car paused, put off or under way is, the same in each (its own wait ended by
+    /// its admin's ask, or none of its own), so what is done of it never tells its admins which the other car is.
     #[test]
-    fn a_car_behind_a_paused_car_is_not_reached_while_paused() {
+    fn whether_a_car_is_made_is_its_own_part_alone() {
         let asks = vec![(1, Vec::new()), (2, Vec::new())];
-        let mut r = FullRecord::begin(1, asks, false, Reason::Owner, None, None, "v".into(), 10);
-        assert!(r.reaches_at(1, 20) && r.reaches_at(2, 20));
+        let base = FullRecord::begin(1, asks, false, Reason::Owner, None, None, "v".into(), 10);
+        assert!(base.makes_at(1, 20) && base.makes_at(2, 20) && !base.makes_at(3, 20));
+        let mut seen = Vec::new();
+        for when in [None, Some(When::Tonight(1_000_000)), Some(When::Pause)] {
+            let mut r = base.clone();
+            if let Some(w) = when {
+                r.when_at(w);
+            }
+            r.take_in(vec![(2, vec![Cause::owner(Some("b"))])], false, Reason::Owner, Some("b".into()), None, 30);
+            r.take_in(vec![(3, vec![Cause::owner(Some("c"))])], false, Reason::Owner, Some("c".into()), None, 30);
+            assert_eq!((r.parts[1].wait, r.parts[2].wait), (None, None), "{r:#?}");
+            assert_eq!(r.makes_at(1, 40), when != Some(When::Pause), "{when:?}: {r:#?}");
+            seen.push((r.makes_at(2, 40), r.makes_at(3, 40)));
+        }
+        assert_eq!(seen, vec![(true, true); 3], "car 1's wait told on cars 2 and 3");
+        // car 2 paused itself is not made; Start now makes every car again
+        let mut r = base.clone();
         r.when_at(When::Pause);
-        r.take_in(vec![(2, vec![Cause::owner(Some("b"))])], false, Reason::Owner, Some("b".into()), None, 30);
-        r.take_in(vec![(3, vec![Cause::owner(Some("c"))])], false, Reason::Owner, Some("c".into()), None, 30);
-        assert_eq!(r.parts[1].wait, None, "{r:#?}");
-        assert!(!r.reaches_at(1, 40) && !r.reaches_at(2, 40) && !r.reaches_at(3, 40), "{r:#?}");
+        assert!(!r.makes_at(2, 40));
         r.when_at(When::Now);
-        assert!(r.reaches_at(1, 50) && r.reaches_at(2, 50) && r.reaches_at(3, 50), "{r:#?}");
-        assert!(!r.reaches_at(4, 50));
+        assert!(r.makes_at(1, 50) && r.makes_at(2, 50) && !r.makes_at(4, 50), "{r:#?}");
     }
 
     /// A run paused or put off by the server before each car had its own wait: each car still to do waits it.
