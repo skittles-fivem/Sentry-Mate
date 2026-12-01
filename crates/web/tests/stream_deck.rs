@@ -96,7 +96,7 @@ fn now_of(car: CarId, at_ms: u64, state: State, soc: f64, charging: bool) -> Now
     }
 }
 
-/// c1 Blue (fresh), c2 Red (charging, a minute old), c3 Grey (asleep for two days).
+/// c1 Blue (fresh, driving), c2 Red (charging, a minute old), c3 Grey (asleep for two days).
 async fn deck() -> Deck {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
@@ -108,7 +108,8 @@ async fn deck() -> Deck {
     let a = db.create_car(made_up_car("Blue", 'Y', "GCEK0R")).unwrap();
     let b = db.create_car(made_up_car("Red", '3', "E1EA7N")).unwrap();
     let c = db.create_car(made_up_car("Grey", 'S', "A1E26P")).unwrap();
-    db.set_now(now_of(a.id, now - 5_000, State::Online, 64.0, false)).unwrap();
+    // (driving: the set speed, the limit and the drive units' power show only then)
+    db.set_now(Now { driving: true, ..now_of(a.id, now - 5_000, State::Online, 64.0, false) }).unwrap();
     db.set_now(now_of(b.id, now - 60_000, State::Online, 41.0, true)).unwrap();
     db.set_now(now_of(c.id, now - 2 * 86_400_000, State::Asleep, 7.0, false)).unwrap();
     let store = ingest::Store::new(data.join("can"), v);
@@ -334,6 +335,17 @@ async fn the_values_as_json_and_text_in_the_units_asked_for() {
     // the charging car: its charge power, by its name
     let red = d.read(&format!("{READ}?car=red"), &token).await.json();
     assert_eq!(red["car"]["id"], "c2");
+
+    // parked: the last drive's set speed, limit and drive units' power stay in the Now (no frame clears them) but
+    // are not shown; the motors' temperatures are
+    let c1 = *d.ids.iter().min().unwrap();
+    d.engine.db().set_now(now_of(c1, d.s.app.now(), State::Online, 64.0, false)).unwrap();
+    d.s.advance(3_500);
+    let parked = d.read(READ, &token).await.json();
+    for id in ["setSpeed", "speedLimit", "rearMotorPower", "frontMotorPower"] {
+        assert_eq!((&parked["stats"][id]["value"], &parked["stats"][id]["text"]), (&Value::Null, &json!("—")), "{id}");
+    }
+    assert_eq!(parked["stats"]["rearMotorTemp"]["text"], "61 °C");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

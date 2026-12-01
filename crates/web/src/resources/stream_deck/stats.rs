@@ -163,6 +163,19 @@ fn done_at(charging: bool, finish_ms: Option<u64>, to_full: Option<(f64, u64)>) 
     finish_ms.or_else(|| to_full.map(|(m, at)| at + (m.max(0.0) * 60_000.0) as u64))
 }
 
+/// How much older than the Now's newest sample a value shown only while driving may be, ms: the car sends these
+/// every second or faster while it drives, and keeps no value it does not send (an SNA or NONE frame, a sleeping
+/// chassis bus), so an older one is the last drive's, not now's.
+pub const LIVE_MS: u64 = 5_000;
+
+/// A value shown only while the car drives (the set speed, the speed limit, each drive unit's power): while it
+/// drives and the value is its own reading from about the newest sample (within [`LIVE_MS`]); none otherwise.
+fn while_driving(driving: bool, newest_ms: Option<u64>, x: Option<&engine::query::now::V<f64>>) -> Option<f64> {
+    let x = x?;
+    let newest = newest_ms?;
+    (driving && newest.saturating_sub(x.at_ms) <= LIVE_MS).then_some(x.value)
+}
+
 /// The 12 V system's power, W: the DC-DC converter's bus voltage (else the 12 V battery's) times its output
 /// current, as Sentry Six Manager works it out.
 fn lv12_power(volts: Option<f64>, amps: Option<f64>) -> Option<f64> {
@@ -210,6 +223,9 @@ pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {
     let done = done_at(charging, ch.finish_ms, ch.to_full_min.as_ref().map(|v| (v.value, v.at_ms)));
     let kw_dp = |x: Option<f64>| if x.is_some_and(|x| x.abs() >= 100.0) { 0 } else { 1 };
     let charge_kw = while_charging(val(&ch.power_kw));
+    let driving = n.driving || n.state == "driving";
+    let live = |x: &Option<engine::query::now::V<f64>>| while_driving(driving, n.at_ms, x.as_ref());
+    let (rear_kw, front_kw) = (live(&n.rear_motor_kw), live(&n.front_motor_kw));
     let mut out = Map::new();
     for (id, label) in STATS {
         let v = match *id {
@@ -219,8 +235,9 @@ pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {
             "speed" => number(label, dist(val(&n.speed_kph)), 0, speed_unit),
             "gear" => word(label, n.gear.as_ref().map(|g| g.value.to_string())),
             "power" => number(label, val(&n.power_kw), 0, "kW"),
-            "setSpeed" => number(label, dist(val(&n.set_speed_kph)), 0, speed_unit),
-            "speedLimit" => number(label, dist(val(&n.speed_limit_kph)), 0, speed_unit),
+            // (the speed limit is the map's: shown only while driving, never kept for a parked car)
+            "setSpeed" => number(label, dist(live(&n.set_speed_kph)), 0, speed_unit),
+            "speedLimit" => number(label, dist(live(&n.speed_limit_kph)), 0, speed_unit),
             "batteryVoltage" => number(label, val(&n.pack_v), 0, "V"),
             // as Sentry Six Manager shows it: positive out of the pack (the Now's pack_a is positive into it), a tenth of an
             // amp below 100 A (digits_for, lean/src/can/now.rs:192-200)
@@ -228,8 +245,8 @@ pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {
                 let amps = val(&n.pack_a).map(|a| -a + 0.0);
                 number(label, amps, kw_dp(amps), "A")
             }
-            "rearMotorPower" => number(label, val(&n.rear_motor_kw), kw_dp(val(&n.rear_motor_kw)), "kW"),
-            "frontMotorPower" => number(label, val(&n.front_motor_kw), kw_dp(val(&n.front_motor_kw)), "kW"),
+            "rearMotorPower" => number(label, rear_kw, kw_dp(rear_kw), "kW"),
+            "frontMotorPower" => number(label, front_kw, kw_dp(front_kw), "kW"),
             "chargeStatus" => word(label, ch.status.as_ref().map(|s| capital(s.value))),
             "chargePower" => number(label, charge_kw, kw_dp(charge_kw), "kW"),
             "energyAdded" => number(label, val(&ch.added_kwh), 1, "kWh"),
@@ -327,6 +344,19 @@ mod tests {
         assert_eq!(done_at(true, None, Some((-5.0, 1_000))), Some(1_000));
         assert_eq!(tyre(true, Some(290.0)), Some(290.0));
         assert_eq!(tyre(false, Some(290.0)), None, "a slot is not a wheel");
+    }
+
+    #[test]
+    fn the_set_speed_the_limit_and_the_motors_power_only_while_driving_and_current() {
+        let v = |at_ms: u64| engine::query::now::V { value: 104.6, at_ms, origin: model::Origin::Smo };
+        let newest = Some(100_000);
+        assert_eq!(while_driving(true, newest, Some(&v(100_000))), Some(104.6));
+        assert_eq!(while_driving(true, newest, Some(&v(100_000 - LIVE_MS))), Some(104.6));
+        // the last drive's value, kept while SNA frames or a sleeping chassis bus send none
+        assert_eq!(while_driving(true, newest, Some(&v(100_000 - LIVE_MS - 1))), None, "older than the newest sample");
+        assert_eq!(while_driving(false, newest, Some(&v(100_000))), None, "parked");
+        assert_eq!(while_driving(true, None, Some(&v(100_000))), None, "no sample");
+        assert_eq!(while_driving(true, newest, None), None);
     }
 
     #[test]
