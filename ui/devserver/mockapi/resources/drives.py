@@ -77,6 +77,11 @@ def _filtered(req, h):
     eff = req.enum("efficiency", ("plain", "hill_corrected"), "plain")
     rows = []
     for d in _drives(req, h, a, b, source):
+        # --provisional: the drive under way is filtered as the server's provisional row, on its blanked values
+        # (drives.rs provisional_row): it has no place yet, so a filter by place never keeps it
+        prov = req.app.cfg.provisional and in_progress(d, req.now)
+        if prov and places:
+            continue
         if places:
             a_pid, b_pid = drive_pids(req.app, d)
             s_ok = a_pid in places
@@ -86,6 +91,8 @@ def _filtered(req, h):
         row = cached_drive_row(req, h, d)
         if source != "all":  # one source alone: nothing filled from an import
             row = gapfill.unfill(row)
+        if prov:
+            row = provisional_drive(row)
         if min_d is not None and (row["distance_km"] or 0) < min_d:
             continue
         if min_v is not None and (row["speed_avg_kph"] or 0) < min_v:
@@ -104,7 +111,7 @@ def _filtered(req, h):
                                           (row["purpose"] or {}).get("relation")])).lower()
             if q not in text:
                 continue
-        if eff == "hill_corrected":
+        if eff == "hill_corrected" and not prov:  # (a provisional row has no efficiency)
             hill = row["_whkm_hill"]
             row["wh_per_km"] = r(hill, 1)
             # the efficiency score follows the same basis: rated consumption against the hill-corrected one
@@ -138,8 +145,6 @@ def list_drives(req):
     history, rows = provisional_split(req.app, _filtered(req, h) if h else [], sort)
     rev = d == "desc"
     items, nxt = page(req, rows, key=lambda x: (nk(SORTS[sort](x), rev), x["start_ms"], x["id"]), reverse=rev)
-    if req.app.cfg.provisional:
-        items = [provisional_drive(x) if x["flags"]["in_progress"] else x for x in items]
     eff = req.enum("efficiency", ("plain", "hill_corrected"), "plain")
     return {"car": req.car, "time_zone": req.tz(), "items": items, "next": nxt, "summary": summary(history, eff)}
 

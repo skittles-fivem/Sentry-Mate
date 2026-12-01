@@ -67,13 +67,21 @@ def _filtered(req, car_ids):
         if h is None:
             continue
         for c in _charges_of(req, h, a, b, source):
+            # --provisional: the charge under way is filtered as the server's provisional row, its place, kind and
+            # cost not known yet (charges.rs provisional_row): never by a place or a place kind, by a kind only when
+            # that is unknown, and by the rest on its blanked values
+            prov = req.app.cfg.provisional and in_progress(c, req.now)
+            if prov and (places or pkind or (kind and kind != "unknown")):
+                continue
             if places and piece_pid(req.app, c) not in places:
                 continue
-            if kind and c.ckind != kind:
+            if kind and not prov and c.ckind != kind:
                 continue
             x = cached_charge_row(req, h, c)
             if source != "all":  # one source alone: nothing filled from an import
                 x = gapfill.unfill(x)
+            if prov:
+                x = provisional_charge(x)
             if pkind:
                 pk = (x["place"] or {}).get("kind") or "none"
                 if pk != pkind:
@@ -123,8 +131,6 @@ def _list(req, car_ids, one_car):
     history, rows = provisional_split(req.app, _filtered(req, car_ids), sort)
     rev = d == "desc"
     items, nxt = page(req, rows, key=lambda x: (nk(SORTS[sort](x), rev), x["start_ms"], x["id"]), reverse=rev)
-    if req.app.cfg.provisional:
-        items = [provisional_charge(x) if x["flags"]["in_progress"] else x for x in items]
     out = {"items": items, "next": nxt, "totals": totals(history)}
     if one_car:
         out.update({"car": req.car, "time_zone": req.tz()})

@@ -5,6 +5,8 @@ of lists sorted by anything else, and the Now's drive says so."""
 
 from __future__ import annotations
 
+from urllib.parse import quote
+
 from .helpers import ServerCase
 
 # the fields a provisional row has a value for, besides its id, car and time zone
@@ -52,3 +54,28 @@ class Behind(ServerCase):
         self.assertEqual(page["totals"]["count"], len(self.walk("/api/v1/cars/c2/charges", limit=200)) - 1)
         long = self.walk("/api/v1/cars/c2/charges?sort=duration", limit=200)
         self.assertFalse(any(x["flags"]["provisional"] for x in long))
+
+    def test_a_filter_by_what_the_charge_under_way_does_not_show_yet_leaves_it_out(self):
+        p = self.c.get("/api/v1/cars/c2/charges?limit=1")["items"][0]
+        self.assertTrue(p["flags"]["provisional"])
+        # what the history will say of it: its place and kind (the detail is the history's row)
+        real = self.c.get(f"/api/v1/cars/c2/charges/{p['id']}")
+        self.assertIsNotNone(real["place"])
+        self.assertIsNotNone(real["kind"])
+        for q in (f"place_kind={real['place']['kind']}", f"kind={real['kind']}", f"places={real['place']['id']}",
+                  "place_kind=none", f"q={quote(real['place']['name'])}"):
+            for path in ("/api/v1/cars/c2/charges", "/api/v1/charges"):
+                items = self.walk(f"{path}?{q}", limit=200)
+                self.assertFalse(any(x["flags"]["provisional"] for x in items), f"{path}?{q}")
+        # its kind is not known yet: kind=unknown keeps it
+        items = self.c.get("/api/v1/cars/c2/charges?kind=unknown&limit=5")["items"]
+        self.assertEqual([x["id"] for x in items if x["flags"]["provisional"]], [p["id"]])
+
+    def test_a_filter_by_place_leaves_the_drive_under_way_out(self):
+        p = self.c.get("/api/v1/cars/c1/drives?limit=1")["items"][0]
+        self.assertTrue(p["flags"]["provisional"])
+        real = self.c.get(f"/api/v1/cars/c1/drives/{p['id']}")
+        pid = (real["start"]["place"] or {}).get("id")
+        self.assertIsNotNone(pid)
+        items = self.walk(f"/api/v1/cars/c1/drives?places={quote(str(pid))}", limit=200)
+        self.assertFalse(any(x["flags"]["provisional"] for x in items))
