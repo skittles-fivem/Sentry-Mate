@@ -1629,8 +1629,9 @@ impl Engine {
         let mut going: Option<(u64, u64, u64, Span, db::Version)> = None;
         // (its plan of the GPS fixes, worked out over all of it, its word noted yet or not)
         let mut planned: Option<(WindowPlan, bool)> = None;
-        // (plans worked out since a slice was last built with one: each made stale by live data before its use)
-        let mut unused = 0u32;
+        // (plans worked out in a row for one span of the note since a window or slice was last built: each made stale
+        // by live data before its use)
+        let mut stale = StalePlans::default();
         loop {
             if self.full_wants_car(car) {
                 return Ok(());
@@ -1660,26 +1661,22 @@ impl Engine {
             // fused on its own with it. The plan is kept only for the window it was worked out for, carried on
             // unchanged: a window of another span of the note, or the rest of one after live data came (its new
             // fixes in no run planned, its word not on them; the live log's rows, fused as they should be, would be
-            // written over), has its own worked out. (Should live data come during each of a few plans in a row, the
-            // last is kept for the rest of its window, its new seconds fused with it as it is: the car's live data
-            // never keeps its window from being built.)
-            let replan = match planned.as_ref() {
-                None => true,
-                Some(_) if carried => false,
-                Some((w, _)) => unused < 3 || from < w.from || from >= w.to,
-            };
+            // written over), has its own worked out. (Should live data come during each of a few plans in a row for
+            // one span, the last is kept for the rest of its window, its new seconds fused with it as it is: the car's
+            // live data never keeps its window from being built. Only for that span, and only until anything is
+            // built: [`StalePlans`].)
+            let replan = stale.replan(planned.as_ref().map(|(w, _)| (w.from, w.to)), carried, (a, b), from);
             if long && replan {
                 going = Some((from, start, to, (a, b), db.version(car)));
                 drop(by);
                 drop(held);
                 let Some(plan) = self.plan_window(car, start, to)? else { return Ok(()) };
                 planned = Some((WindowPlan { from: start, to, plan }, false));
-                unused += 1;
+                stale.planned((a, b));
                 continue;
             }
-            if long {
-                unused = 0;
-            }
+            // (a window or slice built: what comes next works out its own plan, unless its window is carried on)
+            stale.built();
             let whole = match planned.as_mut() {
                 Some((w, noted)) if long => {
                     if !*noted {
@@ -2393,6 +2390,45 @@ pub(crate) struct WindowPlan {
     plan: timeline::FixPlan,
 }
 
+/// The plans worked out in a row for a long window ([`Engine::rebuild_noted`]), each made stale by live data before
+/// its use, and the span of the note they were worked out for.
+#[derive(Debug, Default)]
+struct StalePlans {
+    note: Option<Span>,
+    n: u32,
+}
+
+impl StalePlans {
+    /// How many plans in a row made stale before the last is kept for the rest of its window.
+    const KEEP_AFTER: u32 = 3;
+
+    /// A plan worked out for the note's span `note`: one more in a row for it, else the first.
+    fn planned(&mut self, note: Span) {
+        if self.note == Some(note) {
+            self.n = self.n.saturating_add(1);
+        } else {
+            *self = StalePlans { note: Some(note), n: 1 };
+        }
+    }
+
+    /// A window or slice built: no plan stale in a row any more.
+    fn built(&mut self) {
+        *self = StalePlans::default();
+    }
+
+    /// Whether a long window of the note's span `note`, built from `from`, gets its plan worked out (again), the
+    /// last plan worked out over `plan` (`[from, to)`): not while its window is carried on unchanged; else always,
+    /// but where live data made a few plans in a row stale for this same span and `from` lies in the last one's
+    /// window (that one is kept, its new seconds fused with it as it is). Never one worked out for another span.
+    fn replan(&self, plan: Option<Span>, carried: bool, note: Span, from: u64) -> bool {
+        match plan {
+            None => true,
+            Some(_) if carried => false,
+            Some((f, t)) => self.note != Some(note) || self.n < Self::KEEP_AFTER || from < f || from >= t,
+        }
+    }
+}
+
 /// How far before a slice's end its last settled point must lie (ms, at least): the end of a built window says
 /// "no data after here", and the rows near it read what comes after them (a sign of charging carried across a quiet
 /// gap, at most [`timeline::MAX_CHARGE_CARRY_MS`]; whether the car charged as it woke; the newest data still online),
@@ -2875,6 +2911,46 @@ mod noted_tests {
         // a slice inside the span: the rest of it carried, as before
         let (left, carry) = noted_after(vec![(0, 20 * H), (40 * H, 50 * H)], (0, 20 * H), 8 * H, 30 * H);
         assert_eq!((left, carry), (vec![(8 * H, 20 * H), (40 * H, 50 * H)], Some((8 * H, 20 * H))));
+    }
+
+    /// The last of a few plans made stale in a row by live data is kept only for the span of the note it was worked
+    /// out for: another span whose window starts inside it (one noted before it, long, or short and built first) gets
+    /// its own, and once anything is built the count starts again.
+    #[test]
+    fn a_stale_plan_is_never_kept_for_another_span_of_the_note() {
+        use super::StalePlans;
+        let x = (30 * H, 40 * H);
+        let y = (10 * H, 20 * H);
+        // X's window, its plan reaching far past it
+        let plan = Some((5 * H, 200 * H));
+        let mut s = StalePlans::default();
+        assert!(s.replan(None, false, x, 5 * H));
+        for i in 0..3 {
+            assert!(s.replan(plan, false, x, 5 * H), "plan {i} of X");
+            s.planned(x);
+        }
+        // X itself, after three stale plans: the last kept for the rest of its window, not outside it
+        assert!(!s.replan(plan, false, x, 5 * H));
+        assert!(!s.replan(plan, false, x, 50 * H));
+        assert!(s.replan(plan, false, x, 200 * H));
+        assert!(s.replan(plan, false, x, 4 * H));
+        // a long span Y noted before X, its window starting inside X's plan: its own worked out
+        assert!(s.replan(plan, false, y, 5 * H));
+        assert!(s.replan(plan, false, y, 6 * H));
+        // the count is for one span: Y's first plan begins it again, and X then works out its own too
+        s.planned(y);
+        assert!(s.replan(plan, false, y, 6 * H));
+        assert!(s.replan(plan, false, x, 6 * H));
+        // a window carried on unchanged keeps its plan
+        assert!(!s.replan(plan, true, y, 6 * H));
+        // X's plans stale three times, then a short Y built whole: X's plan worked out again
+        let mut s = StalePlans::default();
+        for _ in 0..3 {
+            s.planned(x);
+        }
+        assert!(!s.replan(plan, false, x, 6 * H));
+        s.built();
+        assert!(s.replan(plan, false, x, 6 * H));
     }
 }
 
