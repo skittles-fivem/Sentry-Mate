@@ -211,6 +211,8 @@ pub enum SwitchTest {
     /// At [`SwitchStep::Records`] only: it stops as a stop of the server would, half way through the records (the
     /// derived keys deleted, the new ones not written).
     CrashMidway,
+    /// At [`SwitchStep::Records`] only: the worker panics half way through the records, this many times.
+    PanicMidway(u32),
 }
 
 /// Why a full rebuild runs.
@@ -635,6 +637,30 @@ fn inputs_meta(m: &CarMeta) -> CarMeta {
     }
 }
 
+/// Where a switch keeps the history in use's part of the car's records while it switches them
+/// ([`Engine::full_switch_records`]).
+fn carry_key(car: CarId) -> String {
+    format!("car/{car}/full_carry")
+}
+
+/// The inputs' part of two records of a car (one kept, one now), joined: every day of each, the newest times.
+fn merged_inputs(a: &CarMeta, b: &CarMeta) -> CarMeta {
+    let union =
+        |x: &std::collections::BTreeSet<u32>, y: &std::collections::BTreeSet<u32>| x.union(y).copied().collect();
+    let mut m = b.clone();
+    m.api_days = union(&a.api_days, &b.api_days);
+    m.api_last_ms = a.api_last_ms.max(b.api_last_ms);
+    m.api_received_ms = a.api_received_ms.max(b.api_received_ms);
+    m.teslafi_days = union(&a.teslafi_days, &b.teslafi_days);
+    m.teslafi_last_ms = a.teslafi_last_ms.max(b.teslafi_last_ms);
+    m.teslafi_received_ms = a.teslafi_received_ms.max(b.teslafi_received_ms);
+    m.tmlocal_days = union(&a.tmlocal_days, &b.tmlocal_days);
+    m.tmlocal_last_ms = a.tmlocal_last_ms.max(b.tmlocal_last_ms);
+    m.tmlocal_received_ms = a.tmlocal_received_ms.max(b.tmlocal_received_ms);
+    m.last_arrived_ms = a.last_arrived_ms.max(b.last_arrived_ms);
+    m
+}
+
 fn api_lasts(m: &CarMeta) -> Vec<Option<u64>> {
     model::Input::apis().map(|i| m.api_times(i).0).collect()
 }
@@ -1040,7 +1066,14 @@ impl Engine {
     /// done in place meanwhile) nor one stopping.
     pub(crate) fn full_will_make(&self, car: CarId) -> bool {
         let Ok(Some(r)) = self.full_get() else { return false };
-        if !r.running() || r.cancel || r.hold.is_some_and(|h| h.kind == HoldKind::Paused && h.holds(now_ms())) {
+        if !r.running() {
+            return false;
+        }
+        // (a switch that touched the car is finished whatever is asked: the car is its until then)
+        if r.car() == Some(car) && r.phase == Phase::Switching && self.full_switch_state() != SwitchState::Untouched {
+            return true;
+        }
+        if r.cancel || r.hold.is_some_and(|h| h.kind == HoldKind::Paused && h.holds(now_ms())) {
             return false;
         }
         r.cars.get(r.index.min(r.cars.len())..).is_some_and(|left| left.contains(&car))
@@ -1050,6 +1083,10 @@ impl Engine {
     /// to the run (a noted rebuild of its positions or inputs) is done in place now.
     fn full_left_to_look_at(&self, r: &FullRecord) {
         for &c in r.cars.get(r.index.min(r.cars.len())..).unwrap_or_default() {
+            // (not a car half switched: a run started again finishes it, never a redo in place on it)
+            if r.switch_unfinished && r.car() == Some(c) {
+                continue;
+            }
             self.send(Work::Reconcile { car: Some(c) });
         }
     }
@@ -1730,10 +1767,13 @@ impl Engine {
                 self.repair_drives_locked(car)?;
             }
         }
-        // (what an earlier run's switch of the car kept to carry is not this one's)
-        db.kv().delete(NS, &format!("car/{car}/full_carry"))?;
         let (shadow, bytes) = db.shadow(SHADOW, car)?;
-        let real_meta = records::meta(db, car)?;
+        // (a switch of the car that stopped half way through its records, in a run before this one, kept the history
+        // in use's part of them: it is the car's still, with what came since, until a switch of the car is done)
+        let real_meta = match records::get::<(CarMeta, Vec<(u64, u64)>)>(db, NS, &carry_key(car))? {
+            Some((m, _)) => merged_inputs(&m, &records::meta(db, car)?),
+            None => records::meta(db, car)?,
+        };
         // the engine's keys of the car that are not worked out from its logs, and the places' extras
         for key in db.kv().keys(NS)? {
             let mine = key.starts_with(&car_prefix(car)) && !derived_engine_key(car, &key);
@@ -2067,23 +2107,26 @@ impl Engine {
         // What the history in use gives the new one (its inputs' part of the record, the API data to build in), kept
         // before its keys are deleted below: an attempt cut off between them carries these, never the empty record
         // the deletion left.
-        let carry_key = format!("car/{car}/full_carry");
-        let (real_meta, dirty) = match records::get::<(CarMeta, Vec<(u64, u64)>)>(db, NS, &carry_key)? {
-            Some(kept) => kept,
-            None => {
-                let real_meta = records::meta(db, car)?;
-                let mut dirty = records::api_dirty(db, car)?;
-                dirty.extend(records::api_dirty(sdb, car)?);
-                let lasts = api_lasts(&real_meta);
-                if lasts != seed.api_last {
-                    // API data came during the rebuild: built in again from the oldest newest-data then
-                    let from = seed.api_last.iter().flatten().min().copied().unwrap_or(0);
-                    dirty.push((from.saturating_sub(records::DAY_MS), u64::MAX));
-                }
-                records::put(db, NS, &carry_key, &(real_meta.clone(), dirty.clone()))?;
-                (real_meta, dirty)
-            }
+        let carry_key = carry_key(car);
+        // (what an attempt before this one kept, with what came since: an input's data that arrived between two
+        // attempts is in the record now, the rest only in what was kept)
+        let kept: Option<(CarMeta, Vec<(u64, u64)>)> = records::get(db, NS, &carry_key)?;
+        let now_meta = records::meta(db, car)?;
+        let real_meta = match &kept {
+            Some((m, _)) => merged_inputs(m, &now_meta),
+            None => now_meta,
         };
+        let mut dirty = kept.map(|(_, d)| d).unwrap_or_default();
+        dirty.extend(records::api_dirty(db, car)?);
+        dirty.extend(records::api_dirty(sdb, car)?);
+        let lasts = api_lasts(&real_meta);
+        if lasts != seed.api_last {
+            // API data came during the rebuild: built in again from the oldest newest-data then
+            let from = seed.api_last.iter().flatten().min().copied().unwrap_or(0);
+            dirty.push((from.saturating_sub(records::DAY_MS), u64::MAX));
+        }
+        let dirty = crate::pipeline::join_spans(dirty);
+        records::put(db, NS, &carry_key, &(inputs_meta(&real_meta), dirty.clone()))?;
         for key in db.kv().keys(NS)? {
             if derived_engine_key(car, &key) {
                 db.kv().delete(NS, &key)?;
@@ -2108,9 +2151,21 @@ impl Engine {
                 }
             }
         }
-        if lock(&self.inner.full_switch_test).is_some_and(|t| t == (SwitchStep::Records, SwitchTest::CrashMidway)) {
-            *lock(&self.inner.full_switch_test) = None;
-            return Err(crate::Error::Other(CRASHED.into()));
+        let t = *lock(&self.inner.full_switch_test);
+        match t {
+            Some((SwitchStep::Records, SwitchTest::CrashMidway)) => {
+                *lock(&self.inner.full_switch_test) = None;
+                return Err(crate::Error::Other(CRASHED.into()));
+            }
+            Some((SwitchStep::Records, SwitchTest::PanicMidway(n))) if n > 0 => {
+                *lock(&self.inner.full_switch_test) =
+                    (n > 1).then_some((SwitchStep::Records, SwitchTest::PanicMidway(n - 1)));
+                #[allow(clippy::panic)]
+                {
+                    panic!("a test's panic half way through the records");
+                }
+            }
+            _ => {}
         }
         let mut meta = records::meta(sdb, car)?;
         let inputs = inputs_meta(&real_meta);
