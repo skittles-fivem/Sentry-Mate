@@ -126,18 +126,31 @@ fn same(what: &str, a: &engine::Engine, b: &engine::Engine) -> usize {
     same_in(what, a.db(), b.db())
 }
 
+/// [`same`], the two sides named as they are in a failure (`sides`: `a`'s, then `b`'s).
+fn same_as(what: &str, a: &engine::Engine, b: &engine::Engine, sides: (&str, &str)) -> usize {
+    same_in_as(what, a.db(), b.db(), sides)
+}
+
 /// [`same`], of two data folders (two full rebuilds' shadows).
 fn same_in(what: &str, a: &db::Db, b: &db::Db) -> usize {
+    same_in_as(what, a, b, ("after every log", "once per run"))
+}
+
+/// [`same_in`], the two sides named as they are in a failure (`sides`: `a`'s, then `b`'s).
+fn same_in_as(what: &str, a: &db::Db, b: &db::Db, sides: (&str, &str)) -> usize {
     let (x, y) = (stored_in(a), stored_in(b));
     assert_eq!(x.len(), y.len(), "{what}: the same cars");
+    let w = sides.0.len().max(sides.1.len()) + 1;
     let mut n = 0;
     for ((name, p), (_, q)) in x.iter().zip(&y) {
         if let Some(i) = (0..p.len().max(q.len())).find(|&i| p.get(i) != q.get(i)) {
             panic!(
-                "{what}: {name} differ at {i} of {} and {}:\n after every log: {:?}\n once per run:    {:?}",
+                "{what}: {name} differ at {i} of {} and {}:\n {:w$} {:?}\n {:w$} {:?}",
                 p.len(),
                 q.len(),
+                format!("{}:", sides.0),
                 p.get(i),
+                format!("{}:", sides.1),
                 q.get(i)
             );
         }
@@ -390,7 +403,8 @@ async fn against_whole(what: &str, days: u32, cut: engine::Options) -> (u64, u64
         side.take(&all[n / 2..]).await;
         println!("side {k}: history in");
     }
-    same(&format!("{what}, the history in"), &whole.engine, &cut.engine);
+    let sides = ("built whole", "sliced");
+    same_as(&format!("{what}, the history in"), &whole.engine, &cut.engine, sides);
     records_same(&format!("{what}, the history in"), whole.engine.db(), cut.engine.db());
     let car = whole.cars()[0];
     let (drives, _) = kinds_of(&whole.engine, car);
@@ -401,7 +415,7 @@ async fn against_whole(what: &str, days: u32, cut: engine::Options) -> (u64, u64
     let (w0, c0) = (whole.engine.noted_spans_for_tests(), cut.engine.noted_spans_for_tests());
     whole.rebuild().await;
     cut.rebuild().await;
-    let k = same(&format!("{what}, rebuilt"), &whole.engine, &cut.engine);
+    let k = same_as(&format!("{what}, rebuilt"), &whole.engine, &cut.engine, sides);
     records_same(&format!("{what}, rebuilt"), whole.engine.db(), cut.engine.db());
     let (w, c) = (whole.engine.noted_spans_for_tests() - w0, cut.engine.noted_spans_for_tests() - c0);
     println!("{what}, rebuilt: {k} the same (noted pieces {w} and {c})");

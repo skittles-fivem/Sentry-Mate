@@ -1349,9 +1349,13 @@ impl Engine {
             v.push((car, from, to));
         }
         let step = self.inner.opts.noted_slice_ms.max(1);
+        // (cuts only as far as the car's data goes: a window noted to the end of time, as an input's data that came
+        // during a full rebuild is, ends at u64::MAX, and a cut a slice apart up to there is ~2e11 of them; the last
+        // stretch reads all after the last cut to the window's end, data stored since the meta was read included)
+        let last = data_end(&records::meta(&self.inner.db, car)?, from, to);
         let mut cuts = Vec::new();
         let mut at = from.saturating_add(step);
-        while at < to {
+        while at < last {
             cuts.push(at);
             at = at.saturating_add(step);
         }
@@ -1685,7 +1689,8 @@ impl Engine {
             };
             // (long by the window as a whole, from its start: the last piece of a window carried on, however short,
             // is built with the window's plan as its slices before it were, never fused on its own)
-            let long = slice != 0 && to.saturating_sub(start) > slice.saturating_add(guard);
+            // (as far as the car's data goes: a window noted to the end of time over little data is not long)
+            let long = slice != 0 && data_end(&meta, start, to).saturating_sub(start) > slice.saturating_add(guard);
             // A window built in slices: which input's fixes are trusted and which runs of fixes are kept is decided
             // over all of it, as built whole, worked out first a stretch at a time, the car let go between them
             // (never all of its samples read and fused under the car's lock, nor kept), then each slice read and
@@ -1724,11 +1729,12 @@ impl Engine {
                 self.build_window(car, &mut meta, from, to, None, None)?;
                 to
             } else {
-                // (a slice with no settled point clear of its end: twice as long, at most the rest of the window)
+                // (a slice with no settled point clear of its end: twice as long, at most the rest of the window; one
+                // reaching past the car's data is the rest of the window, never doubled on to a window's open end)
                 let mut len = slice.saturating_add(guard);
                 loop {
                     let e = from.saturating_add(len);
-                    if e >= to {
+                    if e >= to || e > data_end(&meta, from, to).saturating_add(guard) {
                         self.build_window(car, &mut meta, from, to, None, whole)?;
                         break to;
                     }
@@ -2485,6 +2491,13 @@ pub(crate) fn slice_guard_ms(p: &timeline::Params) -> u64 {
         .max(p.join_ms.saturating_mul(2))
 }
 
+/// The end of the window `[from, to)` as far as the car's data goes (`meta`: just past its newest data of any input,
+/// never past `to` nor before `from`). A window noted to the end of time (`to` u64::MAX: an input's data that came
+/// during a full rebuild) is walked a slice at a time only this far, never to its open end.
+pub(crate) fn data_end(meta: &CarMeta, from: u64, to: u64) -> u64 {
+    to.min(meta.newest_ms.map_or(from, |n| n.saturating_add(1)).max(from))
+}
+
 /// Where a slice `[from, ..)` of a longer window may end, its timeline `t` built: where a late log at `at` would
 /// start its window on these rows ([`timeline::rebuild_window`]: the start of the last settled span that ends by
 /// then, or the last idle cut point clear of what the log can change), after `from`, with no state, drive or charge
@@ -3025,6 +3038,73 @@ mod noted_tests {
         assert_eq!(slices, vec![(5 * H, 200 * H, 100 * H)]);
         going_after(&mut slices, 5 * H, 100 * H, 200 * H, 200 * H);
         assert!(slices.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use crate::records::{self, DAY_MS};
+    use crate::{Engine, Options};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// A made-up car's engine, with no data and no work of its own.
+    fn engine() -> (Engine, model::CarId, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+        let car = db
+            .create_car(model::Car {
+                id: 0,
+                name: "Plan".into(),
+                vehicle_keys: Vec::new(),
+                preferred_key: None,
+                vin: None,
+                profile_setting: None,
+                time_zone: "UTC".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: 0,
+                inputs: Default::default(),
+            })
+            .unwrap()
+            .id;
+        let store = ingest::Store::new(data.join("can"), v);
+        (Engine::new(db, store, Options::default()), car, dir)
+    }
+
+    /// A window noted to the end of time (an input's data that came during a full rebuild) is planned a slice at a
+    /// time only as far as the car's data goes: cut a day apart up to u64::MAX, its cuts alone (~2e11) took all the
+    /// memory there was.
+    #[test]
+    fn a_window_noted_to_the_end_of_time_is_planned_as_far_as_its_data() {
+        let (e, car, _dir) = engine();
+        // 2026-01-02T00:00:00Z
+        let x = 1_767_312_000_000;
+        for newest in [None, Some(x + 3 * DAY_MS + 5)] {
+            let mut meta = records::meta(&e.inner.db, car).unwrap();
+            meta.newest_ms = newest;
+            records::put_meta(&e.inner.db, car, &meta).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let e2 = e.clone();
+            std::thread::spawn(move || {
+                tx.send(e2.plan_window(car, x, u64::MAX, false).map(|p| p.is_some())).ok();
+            });
+            let got = rx.recv_timeout(Duration::from_secs(20));
+            assert!(matches!(got, Ok(Ok(true))), "newest {newest:?}: {got:?}");
+            assert_eq!(e.window_plans_for_tests(car).last(), Some(&(x, u64::MAX)));
+        }
+        // and the window's end as far as the data goes
+        let mut meta = records::meta(&e.inner.db, car).unwrap();
+        meta.newest_ms = Some(x + DAY_MS);
+        assert_eq!(super::data_end(&meta, x, u64::MAX), x + DAY_MS + 1);
+        assert_eq!(super::data_end(&meta, x, x + 10), x + 10);
+        assert_eq!(super::data_end(&meta, x + 2 * DAY_MS, u64::MAX), x + 2 * DAY_MS);
+        meta.newest_ms = None;
+        assert_eq!(super::data_end(&meta, x, u64::MAX), x);
     }
 }
 

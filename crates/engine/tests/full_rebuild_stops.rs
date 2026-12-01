@@ -134,10 +134,17 @@ fn minute_of(
         let charging = matches!(what, Minute::Charging);
         log += &frame(t + 3, &[("BMS_uiChargeStatus", if charging { 3.0 } else { 0.0 })]);
         if k % 10 == 0 {
-            log += &frame(t + 4, &[("UI_odometer", 12_345.0 + i as f64 * 0.5)]);
+            // a drive moves at 36 km/h (0.01 km a second) for its first fifty seconds, half a kilometre in all: its
+            // odometer from the minute's own to the next minute's, its fixes from half a kilometre west of `at` to
+            // `at` (a degree of longitude is about 110 km here), so the minutes after it read as they do after a
+            // parked one, and the timeline keeps it as a drive
+            let driven_km = if matches!(what, Minute::Drive) { 0.01 * k.min(500) as f64 * 0.1 } else { 0.5 };
+            let odo = 12_345.0 + i as f64 * 0.5 + if matches!(what, Minute::Drive) { driven_km } else { 0.0 };
+            let lon = at.1 - (0.5 - driven_km) / 110.0;
+            log += &frame(t + 4, &[("UI_odometer", odo)]);
             log += &frame(t + 5, &[("SOCUI292", 70.0)]);
             log += &frame(t + 5, &[("UI_Range", 200.0)]);
-            log += &frame(t + 6, &[("GPSLatitude04F", at.0), ("GPSLongitude04F", at.1), ("GPSAccuracy04F", 5.0)]);
+            log += &frame(t + 6, &[("GPSLatitude04F", at.0), ("GPSLongitude04F", lon), ("GPSAccuracy04F", 5.0)]);
         }
     }
     let stamp = chrono::DateTime::from_timestamp_millis(start as i64).unwrap().format("%Y%m%dT%H%M%SZ");
@@ -1782,6 +1789,21 @@ async fn send_key2(k: &Kit) -> u32 {
     k.db.car_for_key(KEY2).unwrap().expect("a car for the second key")
 }
 
+/// `KEY2`'s logs, its key given to `car`, all worked on into the car: its first log names its own car's VIN, another
+/// than `car`'s, so it is left out (`other_vin`), as any log naming another car's VIN is; the other four decoded.
+fn key2_worked_into(e: &Engine, car: u32, why: &str) {
+    let logs = query::system::logs(e, car, &Period::all(), &Paging::first(200)).unwrap().body.items;
+    let key2: Vec<_> = logs.iter().filter(|l| l.name.starts_with(KEY2)).collect();
+    let words: Vec<_> = key2.iter().map(|l| (l.name.as_str(), l.decoded)).collect();
+    assert_eq!(key2.len(), KEY2_LOGS as usize, "{why}: {words:?}");
+    assert_eq!(
+        logs.iter().filter(|l| l.decoded == "decoded").count(),
+        (N + KEY2_LOGS - 1) as usize,
+        "{why}: {words:?}"
+    );
+    assert_eq!(key2.iter().filter(|l| l.decoded == "left_out").count(), 1, "only the log naming KEY2's VIN: {words:?}");
+}
+
 /// The car's rebuild mark as a restart leaves a whole-history rebuild cut off before its clearing was done.
 fn cut_off_rebuild(k: &Kit, car: u32) {
     let mark = serde_json::json!({ "from_ms": 0, "to_ms": u64::MAX, "started_ms": 1, "cleared": false });
@@ -1830,11 +1852,13 @@ fn a_key_given_to_the_car_while_a_look_clears_it_has_its_logs_worked_on_by_that_
         e.idle().await;
         k.engine.clear_part_hook_for_tests(None);
         assert!(parts.load(Ordering::SeqCst) >= 2, "cleared in {} parts", parts.load(Ordering::SeqCst));
-        assert_eq!(
-            tokio::task::block_in_place(|| decoded(&e, car)),
-            (N + KEY2_LOGS) as usize,
-            "the logs of the key given to the car during the clearing were not worked on into it"
-        );
+        tokio::task::block_in_place(|| {
+            key2_worked_into(
+                &e,
+                car,
+                "the logs of the key given to the car during the clearing were not worked on into it",
+            )
+        });
         assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
     });
 }
@@ -1870,11 +1894,9 @@ fn a_look_left_to_a_clearing_that_ends_part_way_is_asked_for_again() {
         e.idle().await;
         k.engine.clear_part_hook_for_tests(None);
         assert!(parts.load(Ordering::SeqCst) >= 2, "the clearing was never done again");
-        assert_eq!(
-            tokio::task::block_in_place(|| decoded(&e, car)),
-            (N + KEY2_LOGS) as usize,
-            "the look left to the clearing that failed was never made"
-        );
+        tokio::task::block_in_place(|| {
+            key2_worked_into(&e, car, "the look left to the clearing that failed was never made")
+        });
     });
 }
 
