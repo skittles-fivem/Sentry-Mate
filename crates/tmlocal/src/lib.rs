@@ -1027,6 +1027,9 @@ impl<S: Sink> mqtt::Handler for Live<S> {
     }
 
     fn message(&mut self, topic: &str, payload: &[u8], retained: bool, now_ms: u64) {
+        // the settings as they stand (a car matched again or left out since the last tick: its values go where they
+        // now belong, or nowhere)
+        self.sync();
         let Some((id, name)) = map::split_topic(&self.config.mqtt.prefix, topic) else { return };
         {
             // the connection's ring of what came in: the topic and its value (where the car is, marked private)
@@ -1093,7 +1096,8 @@ impl<S: Sink> mqtt::Handler for Live<S> {
                 }
             });
         }
-        // a sample goes out as the value arrives (the one a second limit holds: what it holds back goes at `wake_at`)
+        // a sample goes out once the reading's burst of topics is over (what the wait or the one a second limit holds
+        // back goes at `wake_at`)
         if !self.config.paused {
             self.send_cars(now_ms);
         }

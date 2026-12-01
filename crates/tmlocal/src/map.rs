@@ -25,6 +25,14 @@ pub const PAIR_WAIT_MS: u64 = 250;
 /// unchanged and the position goes out.
 pub const PAIR_GIVE_UP_MS: u64 = 2_000;
 
+/// TeslaMate sends one reading as a burst of topics a few milliseconds apart (speed, power, odometer, latitude,
+/// longitude...). A sample waits until the car has been quiet this long, so one reading is one sample (not its first
+/// topic with the rest of the last reading, and the rest a second later).
+pub const SETTLE_MS: u64 = 50;
+
+/// A burst that never goes quiet waits no longer than this after its first message.
+pub const SETTLE_MAX_MS: u64 = 250;
+
 /// A topic's place: `<prefix>/cars/<id>/<name>` → (`id`, `name`). Anything else (another prefix, more levels, an id
 /// that is not a number): `None`.
 pub fn split_topic<'a>(prefix: &str, topic: &'a str) -> Option<(&'a str, &'a str)> {
@@ -290,6 +298,8 @@ pub struct Car {
     last_emit_ms: u64,
     last_meta_ms: u64,
     pub last_message_ms: Option<u64>,
+    /// When the current burst of messages began (the first after a [`SETTLE_MS`] quiet gap).
+    burst_since_ms: u64,
     /// Which half of the position changed since the last whole one (latitude, longitude), and since when.
     half: (bool, bool),
     half_since_ms: u64,
@@ -470,6 +480,9 @@ impl Car {
     }
 
     fn apply_one(&mut self, name: &str, payload: &str, now_ms: u64) -> Applied {
+        if self.last_message_ms.is_none_or(|t| now_ms >= t.saturating_add(SETTLE_MS)) {
+            self.burst_since_ms = now_ms;
+        }
         self.last_message_ms = Some(now_ms);
         // TeslaMate publishes `nil` (Elixir's null) for a value it does not have, as for the route when none is set:
         // no value, as an empty payload, on every topic
@@ -502,6 +515,10 @@ impl Car {
         // a lone half held back from its sample goes out (as a position) once it has waited out PAIR_GIVE_UP_MS
         let give_up = self.half != (false, false) && now_ms >= self.half_since_ms.saturating_add(PAIR_GIVE_UP_MS);
         if !(self.dirty || give_up) || (self.last_emit_ms != 0 && now_ms < self.last_emit_ms + every_ms) {
+            return None;
+        }
+        if self.dirty && now_ms < self.settled_at() {
+            // the rest of this reading is still coming
             return None;
         }
         let mut no_position = false;
@@ -549,13 +566,20 @@ impl Car {
         any.then_some(s)
     }
 
+    /// When the burst of messages being taken is over: [`SETTLE_MS`] after its last message, at most
+    /// [`SETTLE_MAX_MS`] after its first.
+    fn settled_at(&self) -> u64 {
+        let Some(last) = self.last_message_ms else { return 0 };
+        last.saturating_add(SETTLE_MS).min(self.burst_since_ms.saturating_add(SETTLE_MAX_MS))
+    }
+
     /// When [`Car::take`] has something to send, if it has (a sample waiting for its second to pass, for the other
     /// half of a position, or a lone half to be given up): the time to ask again, ms. `None`: nothing waits.
     pub fn next_due(&self, every_ms: u64) -> Option<u64> {
         let rate = if self.last_emit_ms == 0 { 0 } else { self.last_emit_ms.saturating_add(every_ms) };
         let mut due = None;
         if self.dirty {
-            let mut at = rate;
+            let mut at = rate.max(self.settled_at());
             if self.half != (false, false) {
                 at = at.max(self.half_since_ms.saturating_add(PAIR_WAIT_MS));
             }
@@ -735,7 +759,7 @@ mod tests {
         let mut c = Car::default();
         c.apply("latitude", "45.0", 1_000);
         c.apply("longitude", "-93.0", 1_000);
-        assert!(c.take(1_000, 1_000).is_some());
+        assert!(c.take(1_100, 1_000).is_some());
         c.apply("latitude", "45.01", 3_000);
         c.apply("speed", "30", 3_100);
         // the wait is over (250 ms) and the longitude has not come: the speed goes out, the position does not
@@ -753,12 +777,12 @@ mod tests {
         let mut c = Car::default();
         assert_eq!(c.next_due(1_000), None);
         c.apply("speed", "10", 5_000);
-        assert_eq!(c.next_due(1_000), Some(0), "the first sample goes at once");
-        assert!(c.take(5_010, 1_000).is_some());
+        assert_eq!(c.next_due(1_000), Some(5_050), "the first sample goes once the burst is over");
+        assert!(c.take(5_050, 1_000).is_some());
         c.apply("speed", "11", 5_200);
-        assert_eq!(c.next_due(1_000), Some(6_010), "a second after the last sample");
+        assert_eq!(c.next_due(1_000), Some(6_050), "a second after the last sample");
         assert!(c.take(5_300, 1_000).is_none());
-        assert!(c.take(6_010, 1_000).is_some());
+        assert!(c.take(6_050, 1_000).is_some());
         assert_eq!(c.next_due(1_000), None);
         // a new latitude: the wait for the longitude, then the give-up of the lone half
         c.apply("latitude", "45.5", 9_000);
@@ -770,6 +794,34 @@ mod tests {
     }
 
     #[test]
+    fn one_burst_of_topics_is_one_sample() {
+        let mut c = Car::default();
+        c.apply("speed", "10", 1_000);
+        c.apply("odometer", "100", 1_000);
+        c.apply("latitude", "45.0", 1_000);
+        c.apply("longitude", "-93.0", 1_000);
+        assert!(c.take(1_100, 1_000).is_some());
+        // the next reading: speed first, the rest a few ms later; asked as each topic arrives
+        c.apply("speed", "20", 5_000);
+        assert!(c.take(5_000, 1_000).is_none(), "not the new speed with the old place");
+        c.apply("odometer", "100.1", 5_004);
+        assert!(c.take(5_004, 1_000).is_none());
+        c.apply("latitude", "45.01", 5_008);
+        c.apply("longitude", "-93.01", 5_012);
+        assert!(c.take(5_012, 1_000).is_none());
+        assert_eq!(c.next_due(1_000), Some(5_062), "once the car is quiet");
+        let s = c.take(5_062, 1_000).unwrap();
+        assert_eq!((s.t_ms, s.speed_kmh, s.odometer_km), (5_000, Some(20.0), Some(100.1)));
+        assert_eq!((s.lat, s.lon), (Some(45.01), Some(-93.01)));
+        // a stream that never goes quiet still goes out, SETTLE_MAX_MS after its first message
+        for t in (8_000..8_400).step_by(20) {
+            c.apply("power", &format!("{}", t - 7_990), t);
+        }
+        assert_eq!(c.next_due(1_000), Some(8_250));
+        assert!(c.take(8_250, 1_000).is_some());
+    }
+
+    #[test]
     fn no_topic_says_the_charger_so_the_samples_leave_it_unknown() {
         // (phases, voltage and power are kept; the charge's kind is told from them when read, said to be inferred)
         let mut c = Car::default();
@@ -778,12 +830,12 @@ mod tests {
         c.apply("charger_phases", "2", 1_000);
         c.apply("charger_voltage", "231", 1_000);
         c.apply("charger_power", "11", 1_000);
-        let s = c.take(1_000, 1_000).unwrap();
+        let s = c.take(1_100, 1_000).unwrap();
         assert_eq!((s.charge_kind, s.extra.charger_phases, s.charger_voltage_v), (None, Some(3.0), Some(231.0)));
         c.apply("charger_phases", "nil", 2_000);
         c.apply("charger_voltage", "389", 2_000);
         c.apply("charger_power", "140", 2_000);
-        let s = c.take(2_000, 1_000).unwrap();
+        let s = c.take(2_100, 1_000).unwrap();
         assert_eq!((s.charge_kind, s.charge_power_kw), (None, Some(140.0)));
     }
 
@@ -854,7 +906,7 @@ mod tests {
         let o = c.take_meta(1_000 + META_EVERY_MS).unwrap();
         assert_eq!(o.off_can.route_destination, None, "no route, not a route to \"nil\"");
         assert_eq!((o.off_can.route_km, o.off_can.version.as_deref(), o.locked), (None, None, None));
-        let s = c.take(2_000, 1_000).unwrap();
+        let s = c.take(2_100, 1_000).unwrap();
         assert_eq!((s.speed_kmh, s.gear), (None, None));
         // (the battery % it still has is not sent again with this time: it came at 1)
         assert_eq!(s.soc, None);
