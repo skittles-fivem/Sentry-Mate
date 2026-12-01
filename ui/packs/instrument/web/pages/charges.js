@@ -32,6 +32,7 @@ import { rpx } from '../core/display.js';
 import { srcTitle, sourceOptions, filterWord } from '../core/source.js';
 import { soldParts, soldToggle } from '../core/carswitch.js';
 import { costSourceLabel } from '../shared/invoices.js';
+import { seed, turned } from './provisional.js';
 
 export const id = 'charges';
 export const css = true;
@@ -956,17 +957,15 @@ export async function mount(ctx) {
     if (ev.data?.kinds && !ev.data.kinds.includes('charges')) return;
     refreshSoon();
   });
-  // a car began or stopped charging by its live values (before the history has a row of it): the first page shows a
-  // charge under way from those values (flags.provisional), so the page loads again then too. (A `now` event carries
-  // the state only when it changed; the first one seen of a car may be a change from charging.)
+  // a car began or stopped charging by its live values (before the history has a row of it): the list shows a
+  // charge under way from those values (flags.provisional), so the page loads again then, and only then (another
+  // change of state, parked to asleep, loads nothing). The states start from the fleet read of this load (a load
+  // makes the page again, and a `now` event carries the state only when it changed).
   const liveStates = new Map();
+  for (const c of fleet) if (viewCars.includes(c.id)) seed(liveStates, c.id, c.now?.state);
   ctx.events('now', (ev) => {
     const car = ev.data?.car;
-    const st = viewCars.includes(car) ? ev.data.now?.state : null;
-    if (typeof st !== 'string' || st === liveStates.get(car)) return;
-    const was = liveStates.get(car);
-    liveStates.set(car, st);
-    if (was == null || was === 'charging' || st === 'charging') refreshSoon();
+    if (viewCars.includes(car) && turned(liveStates, car, ev.data.now?.state, 'charging')) refreshSoon();
   });
   ctx.onCleanup(() => clearTimeout(rowsTimer));
 
