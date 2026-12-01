@@ -106,6 +106,7 @@ fn project(r: &FullRecord, seg: &[usize]) -> FullRecord {
     let parts: Vec<&CarPart> = seg.iter().map(|i| &r.parts[*i]).collect();
     let mut v = r.clone();
     v.queued = Vec::new();
+    v.queued_by = None;
     v.all = false;
     v.cars = parts.iter().map(|p| p.car).collect();
     v.parts = parts.iter().map(|p| (*p).clone()).collect();

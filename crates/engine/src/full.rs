@@ -421,6 +421,9 @@ pub struct FullRecord {
     /// refused for a run under way, which would tell whoever asked of it).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued: Vec<CarPart>,
+    /// Who asked for the asks kept (`queued`; the first admin's): the next run's `by`, never this one's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_by: Option<String>,
     /// The days counted when the car under way began (the cars before it).
     #[serde(default)]
     pub car_base_days: u64,
@@ -495,6 +498,7 @@ impl FullRecord {
             switch_unfinished: false,
             parts,
             queued: Vec::new(),
+            queued_by: None,
             car_base_days: 0,
         }
     }
@@ -506,7 +510,7 @@ impl FullRecord {
             return None;
         }
         let first = self.queued.iter().min_by_key(|p| p.taken_ms)?;
-        let mut r = FullRecord::begin(id, Vec::new(), false, first.reason, self.by.clone(), None, version, now);
+        let mut r = FullRecord::begin(id, Vec::new(), false, first.reason, self.queued_by.clone(), None, version, now);
         r.cars = self.queued.iter().map(|p| p.car).collect();
         r.parts = self.queued.clone();
         for p in &r.parts {
@@ -563,8 +567,9 @@ impl FullRecord {
                 None => self.queued.push(CarPart { car, taken_ms: now, reason, causes, end: None, audited_end: false }),
             }
         }
-        if self.by.is_none() && reason == Reason::Owner {
-            self.by = by;
+        // (whoever asked starts the next run: this one stays whoever's it was)
+        if self.queued_by.is_none() && reason == Reason::Owner {
+            self.queued_by = by;
         }
     }
 
@@ -2941,6 +2946,25 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// An ask kept while a run is being cancelled is credited to whoever asked: the run being cancelled stays its
+    /// starter's (none for a new version's), and the run of the asks kept is the asker's.
+    #[test]
+    fn asks_kept_while_a_run_is_cancelled_are_the_askers_not_the_runs() {
+        let ask = |c: CarId, who: &str| vec![(c, vec![Cause::owner(Some(who))])];
+        let mut r = FullRecord::begin(1, vec![(1, Vec::new())], false, Reason::Version, None, None, "v".into(), 10);
+        r.cancel = true;
+        r.queue(ask(2, "b"), Reason::Owner, Some("b".into()), 20);
+        assert_eq!(r.by, None, "the version's run was started by no one");
+        assert_eq!(r.from_queue(2, "v".into(), 30).and_then(|n| n.by).as_deref(), Some("b"));
+
+        let mut r = FullRecord::begin(1, ask(1, "a"), false, Reason::Owner, Some("a".into()), None, "v".into(), 10);
+        r.cancel = true;
+        r.queue(ask(2, "b"), Reason::Owner, Some("b".into()), 20);
+        r.queue(ask(3, "c"), Reason::Owner, Some("c".into()), 25);
+        assert_eq!(r.by.as_deref(), Some("a"));
+        assert_eq!(r.from_queue(2, "v".into(), 30).and_then(|n| n.by).as_deref(), Some("b"), "the first asker's");
     }
 
     #[test]
