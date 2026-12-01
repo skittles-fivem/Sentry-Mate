@@ -15,6 +15,7 @@
 import { normalizePeriod, PRESETS } from './time.js';
 import { unready } from './dom.js';
 import * as api from './api.js';
+import { forgetOrient } from './orientstore.js';
 
 /** Page id -> routes, the most specific first. ':car', ':drive' and ':charge' are path parameters. */
 export const ROUTES = Object.freeze([
@@ -340,8 +341,9 @@ export function configureCarMemory({ save, delayMs } = {}) {
   carMem = null; pendingCar = null;
   if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
 }
-/** Forget the last car here (it was not found, or the account may not see it). */
+/** Forget the last car here (it was not found, or the account may not see it), and the pack numbering kept for it. */
 export function forgetCar(id) {
+  if (id) forgetOrient(id); // the pack numbering kept under the car's id
   if (!id || lastOpened() === String(id)) writeStore('localStorage', KEY_CAR, null);
   const c = readStore('localStorage', KEY_CAR_PREFS);
   if (c && id && (c.main_car === String(id) || c.last_car === String(id))) {

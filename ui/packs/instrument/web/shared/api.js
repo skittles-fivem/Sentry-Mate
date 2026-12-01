@@ -22,6 +22,7 @@
 
 import { observeBuild, BUILD_HEADER } from './build.js';
 import { getAccountZone } from './time.js';
+import { forgetAllOrients } from './orientstore.js';
 
 export const API_BASE = '/api/v1';
 export const CSRF_HEADER = 'X-Sentry-Mate';
@@ -328,6 +329,7 @@ export function createClient(options = {}) {
           clearCache();
           // the routers' note that this browser is signed in (prefetch.js signedInHint) is no longer true
           try { globalThis.localStorage?.removeItem('sentrymate.signed-in'); } catch { /* storage off */ }
+          forgetAllOrients(); // and the pack numbering kept under each car's id
           emit('unauthorized', { method, path });
         }
         if (res.status === 304 && etag) return NOT_MODIFIED;

@@ -84,6 +84,22 @@ test('a 401 tells the frame to show sign-in', async () => {
   assert.deepEqual(seen, ['me', 'me/preferences']);
 });
 
+test('a 401 forgets the sign-in note and the pack numbering kept under each car id, nothing else', async () => {
+  const store = { 'sentrymate.signed-in': '1', 'sentrymate.pack-orient.c1': 'x', 'sentrymate.pack-orient.c2': 'x', 'sentrymate.theme': 'dark' };
+  const real = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, writable: true, value: {
+    getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); }, removeItem: (k) => { delete store[k]; },
+    key: (i) => Object.keys(store)[i] ?? null, get length() { return Object.keys(store).length; },
+  } });
+  try {
+    const api = createClient({ fetch: fakeFetch(() => json(401, { error: { code: 'signed_out' } })) });
+    await assert.rejects(api.get('me'), (e) => e.status === 401);
+    assert.deepEqual(Object.keys(store), ['sentrymate.theme']);
+  } finally {
+    if (real) Object.defineProperty(globalThis, 'localStorage', real); else delete globalThis.localStorage;
+  }
+});
+
 test('a 403 two_step_setup tells the frame this account may only set two-step sign-in up', async () => {
   const api = createClient({ fetch: fakeFetch((url) => (url.includes('csrf')
     ? json(403, { error: { code: 'csrf' } }) : json(403, { error: { code: 'two_step_setup', message: 'Set up two-step sign-in for your account first.' } }))) });

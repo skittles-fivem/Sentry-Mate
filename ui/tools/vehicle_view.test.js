@@ -312,3 +312,18 @@ test('the ring texture goes over a brick that has a reading only, and stays off 
   assert.equal(tiles.filter((t) => ringRect(t)).length, 95, 'one overlay per brick with a reading');
   assert.equal(ringRect(null), null);
 });
+
+test('the lowest and highest brick’s outline is 1.6 wide, and at most half the height of a thin row so the brick’s colour shows', async () => {
+  const { packView, outlineWidth } = await import(MODULE);
+  const tall = packView(full({ bricks: brickPack(96, { 37: -0.008, 14: 0.008 }) })).modules.flatMap((m) => m.tiles).filter((t) => t.min || t.max);
+  assert.ok(tall.length > 0);
+  for (const t of tall) assert.equal(outlineWidth(t), 1.6, `brick ${t.n}: a band of the 96 pack keeps the full outline`);
+  const across = packView(full({ bricks: brickPack(110, { 57: -0.008, 3: 0.008 }) })).modules.flatMap((m) => m.tiles).filter((t) => t.min || t.max);
+  assert.equal(across.length, 2);
+  for (const t of across) {
+    assert.ok(t.rect.height < 2, `brick ${t.n}: a thin row (${t.rect.height})`);
+    assert.ok(Math.abs(outlineWidth(t) - t.rect.height / 2) < 1e-9 && outlineWidth(t) < 1.6, 'half its height at most');
+  }
+  assert.equal(outlineWidth(null), 1.6);
+  assert.equal(outlineWidth({ rect: { height: 0 } }), 1.6);
+});

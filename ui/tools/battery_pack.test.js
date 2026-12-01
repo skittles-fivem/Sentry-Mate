@@ -98,9 +98,9 @@ test('the card note says that Tesla does not publish brick 1, which layout, how 
   assert.match(n96, /The brick numbers on the tiles are always the car’s own\./);
   assert.match(packNote(packLayout(96, { start: 'rear', order: 'rtl' })), /modules numbered right to left, brick 1 at the rear/);
   assert.match(packNote(packLayout(106)), /How sure: high\./);
-  assert.match(packNote(packLayout(108)), /Probable layout: .*How sure: low/);
-  assert.match(packNote(packLayout(92)), /Estimated layout: .*How sure: low/);
-  assert.match(packNote(packLayout(110)), /5 modules of 22 bricks\. How sure: medium for a Model S, low for a Model X/);
+  assert.match(packNote(packLayout(108)), /Probable layout: .*How sure: low, from a single report\./);
+  assert.match(packNote(packLayout(92)), /Estimated layout: .*How sure: low\./);
+  assert.match(packNote(packLayout(110)), /5 modules of 22 bricks\. How sure: medium for a Model S, low for a Model X\./);
   const unknown = packNote(packLayout(64));
   assert.match(unknown, /Layout not published for this pack \(64 bricks\)/);
   assert.match(unknown, /always the car’s own/);
@@ -133,6 +133,54 @@ test('the choice of numbering is kept per car in this browser only, and a broken
     Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw new Error('blocked'); } });
     assert.deepEqual(saveOrient('c5', { start: 'rear' }), { start: 'rear', order: 'ltr' });
     assert.deepEqual(loadOrient('c5'), { start: 'rear', order: 'ltr' });
+  } finally {
+    if (real) Object.defineProperty(globalThis, 'localStorage', real); else delete globalThis.localStorage;
+  }
+});
+
+test('a choice storage could not keep wins over the older one it still has, and a lost car or a sign-out forgets the choice', async () => {
+  const store = {};
+  let full = false;
+  const real = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: (k) => (k in store ? store[k] : null),
+    setItem: (k, v) => { if (full) throw new Error('QuotaExceededError'); store[k] = String(v); },
+    removeItem: (k) => { delete store[k]; },
+    key: (i) => Object.keys(store)[i] ?? null,
+    get length() { return Object.keys(store).length; },
+  } });
+  try {
+    const { loadOrient, saveOrient, forgetOrient } = await import(pathToFileURL(path.join(path.dirname(MODULE_PATH), 'pack-orient.js')).href);
+    const { forgetAllOrients } = await import(pathToFileURL(path.join(path.dirname(MODULE_PATH), '..', 'shared', 'orientstore.js')).href);
+    saveOrient('f1', { start: 'rear', order: 'rtl' });
+    full = true; // storage at its quota: reads work, writes throw
+    assert.deepEqual(saveOrient('f1', { start: 'front', order: 'rtl' }), { start: 'front', order: 'rtl' });
+    assert.deepEqual(loadOrient('f1'), { start: 'front', order: 'rtl' }, 'the choice just made, not the stored older one: the card and the view agree');
+    assert.deepEqual(JSON.parse(store['sentrymate.pack-orient.f1']), { start: 'rear', order: 'rtl' }, 'storage kept the old one');
+    full = false; // room again: the next choice is stored and storage is the truth
+    saveOrient('f1', { start: 'rear', order: 'ltr' });
+    assert.deepEqual(loadOrient('f1'), { start: 'rear', order: 'ltr' });
+    assert.deepEqual(JSON.parse(store['sentrymate.pack-orient.f1']), { start: 'rear', order: 'ltr' });
+    // a car the account loses: its key and its memory go, another car's stay
+    saveOrient('f2', { start: 'rear', order: 'ltr' });
+    full = true;
+    saveOrient('f3', { start: 'rear', order: 'rtl' }); // held in memory only
+    full = false;
+    forgetOrient('f1');
+    forgetOrient('f3');
+    assert.deepEqual(Object.keys(store), ['sentrymate.pack-orient.f2']);
+    assert.deepEqual(loadOrient('f1'), { start: 'front', order: 'ltr' });
+    assert.deepEqual(loadOrient('f3'), { start: 'front', order: 'ltr' }, 'the memory of it is gone too');
+    assert.deepEqual(loadOrient('f2'), { start: 'rear', order: 'ltr' });
+    // a sign-out: every car's, and nothing else in storage
+    store['sentrymate.signed-in'] = '1';
+    full = true;
+    saveOrient('f4', { start: 'rear', order: 'rtl' });
+    full = false;
+    forgetAllOrients();
+    assert.deepEqual(Object.keys(store), ['sentrymate.signed-in']);
+    assert.deepEqual(loadOrient('f2'), { start: 'front', order: 'ltr' });
+    assert.deepEqual(loadOrient('f4'), { start: 'front', order: 'ltr' });
   } finally {
     if (real) Object.defineProperty(globalThis, 'localStorage', real); else delete globalThis.localStorage;
   }

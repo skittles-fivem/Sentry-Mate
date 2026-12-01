@@ -72,6 +72,10 @@ function cards() {
     cellPatterns: vp ? vp.querySelectorAll('pattern').length : 0,
     ringRects: vp ? vp.querySelectorAll('rect.veh-cells').length : 0,
     emptyBricks: vp ? vp.querySelectorAll('rect.veh-b.is-empty').length : 0,
+    // the lowest and highest brick's outline: its own rect, drawn after every brick so none paints over it
+    markedBricks: vp ? vp.querySelectorAll('rect.veh-b.is-min, rect.veh-b.is-max').length : 0,
+    outlines: vp ? vp.querySelectorAll('rect.veh-out').length : 0,
+    outlinesLast: vp ? [...vp.querySelectorAll('rect.veh-out')].every((o) => ![...vp.querySelectorAll('rect.veh-b')].some((b) => o.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)) : false,
     packNote: norm(vp?.querySelector('.veh-packnote')?.textContent ?? ''),
     floor: !!vp?.querySelector('.veh-floor'),
     packStale: !!vp?.querySelector('.veh-pack.is-stale'),
@@ -136,6 +140,8 @@ test('awake: the Vehicle view draws the parts, the pack and the list; a Model Y 
     assert.deepEqual(y.drawing.modules.flatMap((m) => m.bricks), Array.from({ length: 96 }, (_, i) => i + 1));
     assert.equal(y.drawing.cellPatterns, 4);
     assert.equal(y.drawing.ringRects, y.drawing.strips - y.drawing.emptyBricks, 'the rings over each brick that has a reading, none over an empty one');
+    assert.ok(y.drawing.markedBricks > 0 && y.drawing.outlines === y.drawing.markedBricks, 'one outline for each lowest and highest brick');
+    assert.ok(y.drawing.outlinesLast, 'the outlines come after every brick');
     assert.match(y.drawing.packNote, /^Pack drawn as the Model 3 and Model Y 2170 pack; the bricks are numbered as chosen for this car on the Battery page\.$/);
     assert.ok(y.drawing.floor && !y.drawing.packStale);
     assert.equal(y.drawing.brake, BRAKE);

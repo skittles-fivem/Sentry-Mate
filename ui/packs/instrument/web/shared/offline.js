@@ -7,6 +7,8 @@
 // crates/web/src/sw.js). Only over HTTPS: the dev server is plain HTTP and has no /sw.js. It never throws and
 // logs nothing. clearServiceWorker() drops everything the worker keeps (call it on sign-out).
 
+import { forgetAllOrients } from './orientstore.js';
+
 export const SCRIPT = '/sw.js';
 const PREFIX = 'sm-';
 const REPLY_MS = 1000;
@@ -94,6 +96,7 @@ function ask(worker, g, msg) {
 export async function clearServiceWorker(g = globalThis) {
   // the routers' note that this browser is signed in (prefetch.js signedInHint)
   try { g.localStorage?.removeItem('sentrymate.signed-in'); } catch { /* storage off */ }
+  forgetAllOrients(g); // and the pack numbering kept under each car's id
   const tasks = [];
   const sw = g.navigator && g.navigator.serviceWorker;
   if (sw && sw.controller) {

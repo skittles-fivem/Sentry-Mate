@@ -274,6 +274,16 @@ export function ringRect(tile) {
 }
 
 /**
+ * The stroke width of the outline drawn round the lowest and the highest brick (`tile` as packView has it, with its `rect`):
+ * the outline's 1.6, but never more than half the brick's height, so a thin row of the pack lying across (110: about 1.57
+ * tall) keeps half its own colour showing inside the stroke.
+ */
+export function outlineWidth(tile) {
+  const h = tile?.rect?.height;
+  return Math.min(2 * OUTLINE_HALF, Number.isFinite(h) && h > 0 ? h / 2 : 2 * OUTLINE_HALF);
+}
+
+/**
  * The pack as the drawing shows it: null when the car sent no bricks (a legacy Model S/X or an API-only car has none:
  * no pack is drawn); else `{ kind, at, tones, layout, modules }`. `kind` is 'modules' for a pack whose layout is known
  * (the Battery page's Pack card has the same one, numbered by `orient`, the choice kept for the car) and `modules` then

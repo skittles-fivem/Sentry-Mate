@@ -18,7 +18,7 @@ import { agoEl } from '../core/fmt.js';
 import { snowVariant } from './battery-temp.js';
 import { packFresh } from './battery-pack-math.js';
 import { loadOrient } from './pack-orient.js';
-import { pins, listGroups, packView, ringRect, withUnits, BAND_WORDS } from './car-vehicle-math.js';
+import { pins, listGroups, packView, ringRect, outlineWidth, withUnits, BAND_WORDS } from './car-vehicle-math.js';
 
 const PART = { fl: 'tyre-fl', fr: 'tyre-fr', rl: 'tyre-rl', rr: 'tyre-rr', fm: 'front-motor', rm: 'rear-motor', bat: 'battery', port: 'charge-port', cab: 'cabin', cool: 'coolant' };
 const MOTORS = new Set(['fm', 'rm']);
@@ -94,6 +94,9 @@ export function vehicleView(n, o) {
       // the rings over a brick that has a reading, as on the Pack card: none over an empty brick, nor across a lowest / highest outline
       cellsOn && ringRect(t) ? svg('rect', { class: 'veh-cells', ...ringRect(t), fill: `url(#${patternId(i)})` }) : null]));
   }) : [];
+  // the lowest and the highest brick's outline, drawn after every brick so no later brick paints over it (the 110 pack's rows are 0.5 apart)
+  const outlines = pack?.kind === 'modules' ? svg('g', { class: 'veh-outlines', 'aria-hidden': 'true' },
+    pack.modules.flatMap((m) => m.tiles.filter((t) => (t.min || t.max) && t.rect).map((t) => svg('rect', { class: ['veh-out', t.min && 'is-min', t.max && 'is-max'], ...t.rect, rx: m.geometry.pitch > 6 ? 1.5 : 0.4, 'stroke-width': outlineWidth(t).toFixed(2) })))) : null;
   const patterns = cellsOn ? svg('defs', null, pack.modules.map((m, i) => {
     const g = m.geometry, cw = g.width / 6, r = Math.min(cw, g.pitch / 2) * 0.36;
     return svg('pattern', { id: patternId(i), x: g.x, y: g.y, width: cw, height: g.pitch, patternUnits: 'userSpaceOnUse' },
@@ -115,7 +118,7 @@ export function vehicleView(n, o) {
     svg('line', { class: 'veh-axle', x1: 48, y1: 431, x2: 92, y2: 431 }), svg('line', { class: 'veh-axle', x1: 168, y1: 431, x2: 212, y2: 431 }),
     // the pack: its floor in the battery's band, and its bricks by module (a pack whose layout is not published: the floor alone)
     patterns,
-    pack ? svg('g', { class: ['veh-pack', !fresh && 'is-stale'], dataset: { layout: pack.kind === 'modules' ? pack.layout.id : 'none' } }, shape('rect', 'bat', { x: 60, y: 140, width: 140, height: 256, rx: 8, class: 'veh-floor' }), modules) : null,
+    pack ? svg('g', { class: ['veh-pack', !fresh && 'is-stale'], dataset: { layout: pack.kind === 'modules' ? pack.layout.id : 'none' } }, shape('rect', 'bat', { x: 60, y: 140, width: 140, height: 256, rx: 8, class: 'veh-floor' }), modules, outlines) : null,
     byKey.port ? shape('circle', 'port', { cx: 46, cy: 384, r: 6, class: 'veh-port' }) : null);
 
   /* ---------- the list: the same readings by name */

@@ -197,7 +197,7 @@ test('the 96-brick pack has the cell texture on its tiles (a background, not a n
 });
 
 // each pack the brick count can pick, with --pack-bricks (car c1): modules, whether it lies across the car, its mark
-for (const [count, sizes, across, mark, sure] of [[110, [22, 22, 22, 22, 22], true, null, 'medium for a Model S, low for a Model X'], [108, [26, 28, 28, 26], false, 'Probable layout', 'low'], [92, [23, 23, 23, 23], false, 'Estimated layout', 'low']]) {
+for (const [count, sizes, across, mark, sure] of [[110, [22, 22, 22, 22, 22], true, null, 'medium for a Model S, low for a Model X'], [108, [26, 28, 28, 26], false, 'Probable layout', 'low, from a single report'], [92, [23, 23, 23, 23], false, 'Estimated layout', 'low']]) {
   test(`--pack-bricks ${count}: ${sizes.length} modules of ${[...new Set(sizes)].join(' and ')}${across ? ', lying across the car' : ''}${mark ? `, marked "${mark}"` : ''}`, { skip, timeout: 180000 }, async () => {
     const server = await devServer(['--freeze-clock', '--pack-bricks', String(count)]);
     const browser = await playwright.chromium.launch();
@@ -213,11 +213,20 @@ for (const [count, sizes, across, mark, sure] of [[110, [22, 22, 22, 22, 22], tr
         else assert.equal(await page.locator('.pk-flag').count(), 0);
         assert.ok(c.text.includes(`How sure: ${sure}.`), c.text);
         assert.ok(c.overflow <= 1, `a horizontal scroll of ${c.overflow} px`);
+        // the lowest and highest brick's ring is raised over the next tile, which would paint over its edge in the thin rows
+        const raised = await page.evaluate(() => [...document.querySelectorAll('.bat-pack .pk-b.is-min, .bat-pack .pk-b.is-max')].map((t) => getComputedStyle(t).zIndex));
+        assert.ok(raised.length > 0 && raised.every((z) => Number(z) >= 1), JSON.stringify(raised));
         if (across) {
           // the modules are stacked front to rear, each as wide as the pack, each brick a thin row running side to side
           const g = await page.evaluate(() => [...document.querySelectorAll('.bat-pack .pk-strip')].map((s) => { const r = s.getBoundingClientRect(), b = s.querySelector('.pk-b').getBoundingClientRect(); return { top: r.top, bottom: r.bottom, width: r.width, bw: b.width, bh: b.height }; }));
           for (let i = 1; i < g.length; i++) assert.ok(g[i].top >= g[i - 1].bottom - 1, 'front to rear');
-          assert.ok(g.every((x) => Math.abs(x.bw - x.width) <= 1 && x.bh < 24), JSON.stringify(g[0]));
+          // (a thin row on a wide screen; on the phone every row is a tap target of at least 24 px)
+          assert.ok(g.every((x) => Math.abs(x.bw - x.width) <= 1 && (viewport.width === 390 ? x.bh >= 24 : x.bh < 24)), JSON.stringify(g[0]));
+          if (viewport.width === 390) {
+            const rows = await page.evaluate(() => [...document.querySelectorAll('.bat-pack .pk-b')].map((t) => t.getBoundingClientRect().height));
+            assert.equal(rows.length, count);
+            assert.ok(Math.min(...rows) >= 24, `a row ${Math.min(...rows)} px tall`);
+          }
           assert.match(await page.locator('.pk-cap').first().innerText(), /^Module 1 · 22 bricks$/);
           await page.locator('.pk-b[data-n="100"]').hover();
           assert.match(await page.locator('.pk-read').innerText(), /^Brick 100: /);

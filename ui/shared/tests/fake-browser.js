@@ -10,6 +10,8 @@ function memoryStorage() {
     setItem: (k, v) => { m.set(k, String(v)); },
     removeItem: (k) => { m.delete(k); },
     clear: () => m.clear(),
+    key: (i) => [...m.keys()][i] ?? null,
+    get length() { return m.size; },
   };
 }
 const define = (k, v) => Object.defineProperty(g, k, { value: v, configurable: true, writable: true });

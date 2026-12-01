@@ -285,8 +285,9 @@
 .veh-cell { fill: none; stroke: color-mix(in srgb, var(--text) 20%, transparent); stroke-width: 0.5; }
 .veh-packnote { margin: round(0.375rem, var(--e)) 0 0; }
 .veh-b.is-empty { fill: none; stroke: var(--line-2); stroke-width: 0.8; stroke-dasharray: 2 2; }
-.veh-b.is-min { stroke: var(--snow); stroke-width: 1.6; }
-.veh-b.is-max { stroke: var(--danger); stroke-width: 1.6; }
+.veh-out { fill: none; pointer-events: none; }
+.veh-out.is-min { stroke: var(--snow); }
+.veh-out.is-max { stroke: var(--danger); }
 .veh-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, round(15rem, var(--e))), 1fr)); gap: var(--gap) round(1.5rem, var(--e)); padding-top: round(0.875rem, var(--e)); border-top: 1px solid var(--line); }
 .veh-grp { min-width: 0; }
 .veh-grp-title { margin: 0 0 round(0.25rem, var(--e)); font-size: max(0.75rem, var(--fs-floor)); font-weight: 600; color: var(--text-2); }

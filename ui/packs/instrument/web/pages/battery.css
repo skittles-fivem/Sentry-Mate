@@ -283,10 +283,11 @@
 }
 .pk-pack[data-cells="round"] .pk-b.is-empty { background-image: none; }
 .pk-b.is-empty { box-shadow: none; border: 1px dashed var(--line-2); color: var(--text-3); }
-.pk-b.is-min { box-shadow: 0 0 0 round(2px, var(--e)) var(--snow); }
-.pk-b.is-max { box-shadow: 0 0 0 round(2px, var(--e)) var(--danger); }
-.pk-b.is-on { outline: round(2px, var(--e)) solid var(--text); outline-offset: round(2px, var(--e)); z-index: 1; }
-.pk-b:focus-visible { outline: round(2px, var(--e)) solid var(--live); outline-offset: round(2px, var(--e)); z-index: 2; }
+/* (z-index: the ring of the lowest and the highest brick is raised over the next tile, which would paint over its edge where the gap is under 2 px) */
+.pk-b.is-min { box-shadow: 0 0 0 round(2px, var(--e)) var(--snow); z-index: 1; }
+.pk-b.is-max { box-shadow: 0 0 0 round(2px, var(--e)) var(--danger); z-index: 1; }
+.pk-b.is-on { outline: round(2px, var(--e)) solid var(--text); outline-offset: round(2px, var(--e)); z-index: 2; }
+.pk-b:focus-visible { outline: round(2px, var(--e)) solid var(--live); outline-offset: round(2px, var(--e)); z-index: 3; }
 .pk-key { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.5rem, var(--e)) round(1.25rem, var(--e)); font-size: max(0.78125rem, var(--fs-floor)); color: var(--text-2); }
 .pk-scale { display: inline-flex; align-items: center; gap: round(0.5rem, var(--e)); font-variant-numeric: tabular-nums; }
 .pk-ramp { display: inline-block; width: round(6rem, var(--e)); height: round(0.625rem, var(--e)); border-radius: 99px; box-shadow: inset 0 0 0 1px var(--line);
@@ -321,5 +322,6 @@
 /* phone: the modules stay upright (laid down, a tile would be 13 px wide), each tile at least 24 px tall to tap */
 :root[data-phone] .pk-pack { max-width: none; }
 :root[data-phone] .pk-b { height: round(1.5rem, var(--e)); }
-:root[data-phone] .pk-pack.is-across .pk-b { height: round(0.625rem, var(--e)); } /* (110 rows: 110 of them at 24 px would be 2600 px) */
+/* the pack lying across (110): every row is a tap target too, so each is at least 24 px tall as above (the card is long, about 2900 px, but a tap picks the brick it is on) with only a thin gap between rows */
+:root[data-phone] .pk-pack.is-across .pk-strip { gap: round(0.125rem, var(--e)); }
 :root[data-phone] .pk-strip { gap: round(0.25rem, var(--e)); }

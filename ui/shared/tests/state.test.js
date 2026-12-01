@@ -279,3 +279,13 @@ test('on the car overview, which has a period of its own, a #hash is the same ro
   assert.equal(htmlEl().dataset.ready, 'car', 'the page stays ready');
   assert.equal(told, 0);
 });
+
+test('forgetCar forgets the pack numbering kept under that car id and no other car\'s', () => {
+  localStorage.setItem('sentrymate.pack-orient.c1', '{"start":"rear","order":"ltr"}');
+  localStorage.setItem('sentrymate.pack-orient.c2', '{"start":"rear","order":"rtl"}');
+  S.forgetCar('c1');
+  assert.equal(localStorage.getItem('sentrymate.pack-orient.c1'), null);
+  assert.ok(localStorage.getItem('sentrymate.pack-orient.c2'));
+  S.forgetCar(null);
+  assert.ok(localStorage.getItem('sentrymate.pack-orient.c2'), 'no car named: no car\'s numbering goes');
+});

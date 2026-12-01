@@ -483,7 +483,8 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
       car = await scope.get(api.apiPath`cars/${s.car}`, null, { maxAgeMs: 15000 });
     } catch (err) {
       if (api.isAbort(err) || !alive()) return;
-      if (err.status === 404) state.forgetCar(s.car);
+      // not found, or not for this account (a 403 that is not the two-step set-up): the id is not kept in this browser
+      if (err.status === 404 || (err.status === 403 && err.code !== 'two_step_setup')) state.forgetCar(s.car);
       frame.update({ s, info, car: null, period: null });
       docTitle(info.title);
       showError(err.status === 404 ? Object.assign(err, { message: 'There is no car at this address, or your account may not see it.' }) : err);
