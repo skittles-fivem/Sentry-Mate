@@ -514,17 +514,18 @@ async fn the_floors_hold_whatever_is_asked() {
 /// the full set: 34,560 requests took about 2 minutes).
 #[tokio::test]
 async fn no_cap_of_its_own_an_hour_of_driving_makes_every_request() {
-    driving_makes_every_request(3_600_000).await;
+    driving_makes_every_request(false, 3_600_000).await;
 }
 
 #[tokio::test]
 #[ignore = "slow: full tests (cargo test -- --include-ignored)"]
 async fn no_cap_of_its_own_a_day_of_driving_makes_every_request() {
-    driving_makes_every_request(86_400_000).await;
+    driving_makes_every_request(true, 86_400_000).await;
 }
 
-/// Driving for `span` ms from midnight UTC: a look every 2.5 s all through, none held back.
-async fn driving_makes_every_request(span: u64) {
+/// Driving for `span` ms (from the next midnight UTC, or from the start): a look every 2.5 s all through, none held
+/// back.
+async fn driving_makes_every_request(from_midnight: bool, span: u64) {
     let mut r = rig(Some(Match::Car { car: 7 }), tesla::Cadence::default());
     let mut d = parked_data();
     d["drive_state"]["shift_state"] = json!("D");
@@ -532,8 +533,8 @@ async fn driving_makes_every_request(span: u64) {
         w.state = Some(CarState::Online);
         w.data = Some(d);
     });
-    // from midnight UTC on: every 2.5 s, all through
-    let start = (T0 / 86_400_000 + 1) * 86_400_000 - T0;
+    // from midnight UTC on (a whole day of the UTC clock), or from a minute in: every 2.5 s, all through
+    let start = if from_midnight { (T0 / 86_400_000 + 1) * 86_400_000 - T0 } else { 60_000 };
     r.run(start).await;
     let before = looks(&r).len();
     r.run(start + span).await;
