@@ -520,7 +520,7 @@ class Bricks(ServerCase):
         self.assertNotEqual(cool["sensor"], warm["sensor"])
 
     def test_c2_lfp_pack_sends_106(self):
-        # the made-up LFP car has more bricks than any known layout (the page's plain numbered fallback)
+        # the made-up LFP car's prismatic pack: 4 modules of 25, 28, 28 and 25 (the Model 3 LFP layout)
         b = self.c.get("/api/v1/cars/c2/now")["bricks"]
         self.assertEqual((b["count"], len(b["v"])), (106, 106))
         self.assertTrue(all(3.1 < x < 3.5 for x in b["v"]), b["v"][:5])
@@ -555,6 +555,40 @@ class Bricks(ServerCase):
         self.assertEqual(b["v"], [None, None, None])
         self.assertEqual((b["coolest_c"], b["warmest_c"]), (None, None))
         self.assertIsNone(live.drop_stale_bricks(None, 5))
+
+
+class PackBricks(unittest.TestCase):
+    """--pack-bricks: car c1 reports another brick count, so the other pack layouts (and the unknown one) can be seen."""
+
+    def bricks(self, **kw):
+        from .helpers import Running
+        srv = Running(**kw)
+        try:
+            c = srv.client()
+            return c.get("/api/v1/cars/c1/now")["bricks"], c.get("/api/v1/cars/c2/now")["bricks"]
+        finally:
+            srv.close()
+
+    def test_the_usual_counts_without_the_option(self):
+        c1, c2 = self.bricks()
+        self.assertEqual((c1["count"], c2["count"]), (96, 106))
+
+    def test_c1_reports_the_count_asked_for_and_c2_keeps_its_own(self):
+        for n in (110, 108, 92, 64):
+            c1, c2 = self.bricks(pack_bricks=n)
+            self.assertEqual((c1["count"], len(c1["v"])), (n, n), n)
+            self.assertEqual(c2["count"], 106, "only c1 is changed")
+            self.assertTrue(all(isinstance(x, float) and 3.3 < x < 4.3 for x in c1["v"]), n)
+
+    def test_the_count_is_checked(self):
+        import contextlib
+        import io
+        from mockapi.config import parse_args
+        from .helpers import PACK
+        self.assertEqual(parse_args(["--pack", PACK, "--pack-bricks", "110"]).pack_bricks, 110)
+        for bad in ("-1", "401"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                parse_args(["--pack", PACK, "--pack-bricks", bad])
 
 
 class BrickScenes(unittest.TestCase):

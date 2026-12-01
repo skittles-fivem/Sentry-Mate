@@ -1,7 +1,8 @@
 // The Overview's Vehicle view: a top-down drawing of the car with what the car says of each part beside it (the tyres,
 // the motors, the battery, the charge port, the cabin, the coolant), each coloured cold, normal, warm or hot, and a
-// list of the same readings under it. The battery's 96 bricks are drawn in the drawing as four strips (the same
-// colours as the Battery page's Pack card: `brickTones`). A part the car never sent a reading of is not shown, and
+// list of the same readings under it. The battery's bricks are drawn in the drawing as the real layout of the pack the
+// brick count picks (the same layout, numbering and colours as the Battery page's Pack card: `packLayout`, the car's
+// choice of numbering from pack-orient.js, `brickTones`). A part the car never sent a reading of is not shown, and
 // nothing is ever a bare dash or "No reading". A value older than 10 minutes against the car's newest says its age and
 // its part is dimmed; the pack is dimmed as last known when the car is asleep or sent no brick for 5 minutes.
 // The figures (the parts, their bands, the list, the pack) are in car-vehicle-math.js; this draws them. Called by
@@ -16,7 +17,8 @@ import { panel, panelLink } from '../core/page.js';
 import { agoEl } from '../core/fmt.js';
 import { snowVariant } from './battery-temp.js';
 import { packFresh } from './battery-pack-math.js';
-import { pins, listGroups, packView, withUnits, stripRect, BAND_WORDS } from './car-vehicle-math.js';
+import { loadOrient } from './pack-orient.js';
+import { pins, listGroups, packView, withUnits, BAND_WORDS } from './car-vehicle-math.js';
 
 const PART = { fl: 'tyre-fl', fr: 'tyre-fr', rl: 'tyre-rl', rr: 'tyre-rr', fm: 'front-motor', rm: 'rear-motor', bat: 'battery', port: 'charge-port', cab: 'cabin', cool: 'coolant' };
 const MOTORS = new Set(['fm', 'rm']);
@@ -51,7 +53,7 @@ export function vehicleView(n, o) {
   const { car, cid, tz, newest, aged, live, cold, br, link, nowMs, tyre, tyreTitle, climateLine } = o;
   const pn = pins(n, { br, live, newest, tyre });
   const byKey = Object.fromEntries(pn.all.map((p) => [p.key, p]));
-  const pack = packView(n);
+  const pack = packView(n, o.orient || loadOrient(cid));
   const fresh = pack ? packFresh(n, nowMs) : false;
 
   /* ---------- a part beside the drawing */
@@ -80,12 +82,22 @@ export function vehicleView(n, o) {
   const shape = (tag, key, attrs, ...kids) => svg(tag, { ...attrs, class: ['veh-part', band(key), old(key) && 'is-old', attrs.class] }, ...kids);
   const degree = (key) => `${unitParts(byKey[key].main, 'temperature', { digits: 0 }).number}°`;
   const motorText = (key, x, y) => (byKey[key] ? svg('text', { class: 'veh-num', x, y, 'text-anchor': 'middle' }, degree(key)) : null);
-  const tiles = pack?.kind === 'strips'
-    ? pack.strips.flatMap((strip, m) => strip.map((t, i) => {
-      const g = stripRect(m, i);
-      return svg('rect', { class: ['veh-b', t.side, t.empty && 'is-empty', t.min && 'is-min', t.max && 'is-max'], ...g, rx: 1.5, vars: { '--k': t.side ? t.k.toFixed(3) : null } },
-        svg('title', null, t.empty ? `Brick ${t.n}: no reading` : `Brick ${t.n}: ${v4(t.x)} V`));
-    })) : [];
+  // the bricks: a rect each, grouped by module; a module of round cells has one pattern over it (the rings), not a node per cell
+  const cellsOn = pack?.kind === 'modules' && pack.layout.cells === 'round' && !pack.layout.across;
+  const patternId = (m) => `veh-cells-${m}`;
+  const modules = pack?.kind === 'modules' ? pack.modules.map((m, i) => {
+    const g = m.geometry;
+    return svg('g', { class: 'veh-module', dataset: { module: m.number } },
+      svg('rect', { class: 'veh-mod', x: g.x - 1, y: g.y - 1, width: g.width + 2, height: g.height + 2, rx: 2.5 }),
+      m.tiles.map((t) => svg('rect', { class: ['veh-b', t.side, t.empty && 'is-empty', t.min && 'is-min', t.max && 'is-max'], ...t.rect, rx: g.pitch > 6 ? 1.5 : 0.4, vars: { '--k': t.side ? t.k.toFixed(3) : null } },
+        svg('title', null, t.empty ? `Brick ${t.n}: no reading` : `Brick ${t.n}: ${v4(t.x)} V`))),
+      cellsOn ? svg('rect', { class: 'veh-cells', x: g.x, y: g.y, width: g.width, height: g.height, fill: `url(#${patternId(i)})` }) : null);
+  }) : [];
+  const patterns = cellsOn ? svg('defs', null, pack.modules.map((m, i) => {
+    const g = m.geometry, cw = g.width / 6, r = Math.min(cw, g.pitch / 2) * 0.36;
+    return svg('pattern', { id: patternId(i), x: g.x, y: g.y, width: cw, height: g.pitch, patternUnits: 'userSpaceOnUse' },
+      [[cw / 2, 0.27], [0, 0.73], [cw, 0.73]].map(([cx, f]) => svg('circle', { class: 'veh-cell', cx, cy: g.pitch * f, r })));
+  })) : null;
   const drawing = svg('svg', { class: 'veh-car', viewBox: '0 0 260 560', 'aria-hidden': 'true', focusable: 'false' },
     svg('ellipse', { class: 'veh-mirror', cx: 30, cy: 196, rx: 12, ry: 7 }), svg('ellipse', { class: 'veh-mirror', cx: 230, cy: 196, rx: 12, ry: 7 }),
     shape('rect', 'fl', { x: 26, y: 70, width: 22, height: 58, rx: 7, class: 'veh-wheel' }), shape('rect', 'fr', { x: 212, y: 70, width: 22, height: 58, rx: 7, class: 'veh-wheel' }),
@@ -100,8 +112,9 @@ export function vehicleView(n, o) {
     shape('rect', 'rm', { x: 92, y: 410, width: 76, height: 44, rx: 10, class: 'veh-motor' }), motorText('rm', 130, 437),
     svg('line', { class: 'veh-axle', x1: 48, y1: 99, x2: 100, y2: 99 }), svg('line', { class: 'veh-axle', x1: 160, y1: 99, x2: 212, y2: 99 }),
     svg('line', { class: 'veh-axle', x1: 48, y1: 431, x2: 92, y2: 431 }), svg('line', { class: 'veh-axle', x1: 168, y1: 431, x2: 212, y2: 431 }),
-    // the pack: its floor in the battery's band, and its bricks as four strips (any pack of another size: the floor alone)
-    pack ? svg('g', { class: ['veh-pack', !fresh && 'is-stale'] }, shape('rect', 'bat', { x: 60, y: 140, width: 140, height: 256, rx: 8, class: 'veh-floor' }), tiles) : null,
+    // the pack: its floor in the battery's band, and its bricks by module (a pack whose layout is not published: the floor alone)
+    patterns,
+    pack ? svg('g', { class: ['veh-pack', !fresh && 'is-stale'], dataset: { layout: pack.kind === 'modules' ? pack.layout.id : 'none' } }, shape('rect', 'bat', { x: 60, y: 140, width: 140, height: 256, rx: 8, class: 'veh-floor' }), modules) : null,
     byKey.port ? shape('circle', 'port', { cx: 46, cy: 384, r: 6, class: 'veh-port' }) : null);
 
   /* ---------- the list: the same readings by name */
@@ -116,10 +129,13 @@ export function vehicleView(n, o) {
 
   /* ---------- what the colours mean */
   const lower = (b) => BAND_WORDS[b].toLowerCase();
-  const scale = pack?.kind === 'strips' ? pack.tones.scale : null;
+  const scale = pack?.kind === 'modules' ? pack.tones.scale : null;
   const legend = h('div', { class: 'veh-legend' },
     ['cold', 'normal', 'warm', 'hot'].map((b) => h('span', { class: 'veh-key' }, h('i', { class: ['veh-sw', `b-${b}`], 'aria-hidden': 'true' }), lower(b))),
-    scale != null ? h('span', { class: 'veh-key veh-key--pack' }, 'Pack strips: brick voltage ', h('i', { class: 'veh-ramp', 'aria-hidden': 'true' }), ` (−${scale} mV · average · +${scale} mV), lowest and highest outlined`) : null);
+    scale != null ? h('span', { class: 'veh-key veh-key--pack' }, 'Pack bricks: voltage ', h('i', { class: 'veh-ramp', 'aria-hidden': 'true' }), ` (−${scale} mV · average · +${scale} mV), lowest and highest outlined`) : null);
+  const packNote = pack ? h('p', { class: 'note veh-packnote' }, pack.kind === 'modules'
+    ? `Pack drawn as the ${pack.layout.title}${pack.layout.mark ? ` (${pack.layout.mark} layout)` : ''}; the bricks are numbered as chosen for this car on the Battery page.`
+    : 'Layout not published for this pack: its bricks are not drawn here, only the pack’s outline.') : null;
   const tempNote = br?.reason ? h('p', { class: 'temp-note' }, `While ${br.reason}, ${format(br.band[0], 'temperature', { digits: 0 })} to ${format(br.band[1], 'temperature', { digits: 0 })} is normal for the battery.`) : null;
 
   const model = [car.model, car.config?.trim?.value].filter(Boolean).join(' ');
@@ -132,6 +148,6 @@ export function vehicleView(n, o) {
     h('div', { class: 'veh-pins veh-pins--l' }, pn.left.map(pinEl)),
     drawing,
     h('div', { class: 'veh-pins veh-pins--r' }, pn.right.map(pinEl))),
-  list, tempNote, climateLine, legend,
+  list, tempNote, climateLine, legend, packNote,
   h('p', { class: 'note veh-brake' }, 'No brake temperature: the car does not send one.'));
 }

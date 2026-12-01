@@ -3,8 +3,9 @@
 // known with its age; one the car has never sent is left out (the Vehicle view's parts and list rows too); "Sentry
 // event (guess)" shows only while Sentry is on; a Model Y's trunk is its liftgate (one row, "Liftgate"), a Model 3's is
 // "Trunk". The Vehicle view draws the car with each part's reading beside it (`.veh-pin`), the same readings in a list
-// (`.veh-row`), the pack's 96 bricks as four strips of rects and a note that the car sends no brake temperature; the
-// old Vehicle card is "Car status".
+// (`.veh-row`), the pack's bricks as rects grouped by module in the layout the brick count picks (96, 106, 108, 110, 92;
+// any other count: the floor alone) numbered as the car's choice in this browser says, and a note that the car sends no
+// brake temperature; the old Vehicle card is "Car status".
 // Run: node --test ui/tools/overview_flags.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -65,6 +66,11 @@ function cards() {
   const box = (el) => { const b = el?.getBoundingClientRect(); return b ? { top: b.top, bottom: b.bottom, left: b.left, right: b.right } : null; };
   const drawing = {
     strips: vp ? vp.querySelectorAll('rect.veh-b').length : 0,
+    // the modules as drawn (left to right, or front to rear): the module's number and its bricks from the front
+    modules: [...(vp ? vp.querySelectorAll('.veh-module') : [])].map((g) => ({ number: Number(g.dataset.module), bricks: [...g.querySelectorAll('rect.veh-b')].map((r) => Number(/\d+/.exec(r.querySelector('title').textContent)[0])) })),
+    layout: vp?.querySelector('.veh-pack')?.dataset.layout ?? null,
+    cellPatterns: vp ? vp.querySelectorAll('pattern').length : 0,
+    packNote: norm(vp?.querySelector('.veh-packnote')?.textContent ?? ''),
     floor: !!vp?.querySelector('.veh-floor'),
     packStale: !!vp?.querySelector('.veh-pack.is-stale'),
     oldParts: vp ? vp.querySelectorAll('svg .veh-part.is-old').length : 0,
@@ -80,8 +86,10 @@ function cards() {
   return { flags, vehicle, pins, rows, drawing, dashes, found: !!doors, vehicleCard: !!vp };
 }
 
-async function overview(browser, origin, car, viewport = { width: 1440, height: 900 }) {
+async function overview(browser, origin, car, viewport = { width: 1440, height: 900 }, orient = null) {
   const context = await browser.newContext({ viewport });
+  // the car's choice of numbering, as the Battery page's Pack card keeps it in this browser
+  if (orient) await context.addInitScript(([k, v]) => { try { localStorage.setItem(k, v); } catch { /* storage off */ } }, [`sentrymate.pack-orient.${car}`, JSON.stringify(orient)]);
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
@@ -117,8 +125,15 @@ test('awake: the Vehicle view draws the parts, the pack and the list; a Model Y 
     assert.match(y.pins['Front left tyre'].main, /^\d+ °C$/);
     assert.match(y.pins['Front left tyre'].detail || '', /\d/, 'its pressure under it');
     assert.match(y.pins.Battery.detail || '', /^coolest [\d.]+ °C \(sensor \d+\) · warmest [\d.]+ °C \(sensor \d+\)$/, JSON.stringify(y.pins.Battery));
-    // the pack: four strips of 96 bricks, current while the car is awake; the car sends no brake temperature
+    // the pack: the 96 bricks in four modules of 23, 25, 25 and 23 numbered 1 to 96 left to right with brick 1 at the front,
+    // each module a ringed band texture (one pattern each), current while the car is awake; the car sends no brake temperature
     assert.equal(y.drawing.strips, 96);
+    assert.equal(y.drawing.layout, 'model-3y-2170');
+    assert.deepEqual(y.drawing.modules.map((m) => m.number), [1, 2, 3, 4]);
+    assert.deepEqual(y.drawing.modules.map((m) => m.bricks.length), [23, 25, 25, 23]);
+    assert.deepEqual(y.drawing.modules.flatMap((m) => m.bricks), Array.from({ length: 96 }, (_, i) => i + 1));
+    assert.equal(y.drawing.cellPatterns, 4);
+    assert.match(y.drawing.packNote, /^Pack drawn as the Model 3 and Model Y 2170 pack; the bricks are numbered as chosen for this car on the Battery page\.$/);
     assert.ok(y.drawing.floor && !y.drawing.packStale);
     assert.equal(y.drawing.brake, BRAKE);
     // the list: three groups, every row with a reading
@@ -134,14 +149,17 @@ test('awake: the Vehicle view draws the parts, the pack and the list; a Model Y 
     assert.match(y.vehicle.Speed || '', / · set 105 km\/h · limit 100 km\/h$/, JSON.stringify(y.vehicle));
     assert.ok(!('Drive units' in y.vehicle), JSON.stringify(y.vehicle));
     assert.match(y.vehicle['12 V battery'] || '', / V · charging$/);
-    // a Model 3 on a phone (c2: its tyre sensors are not mapped, its 106-brick pack has no known layout, it charges)
+    // a Model 3 on a phone (c2: its tyre sensors are not mapped, its 106-brick LFP pack is four modules of 25, 28, 28 and 25, it charges)
     const three = await overview(browser, server.origin, 'c2', { width: 390, height: 844 });
     assert.ok('Trunk' in three.flags && !('Liftgate' in three.flags), `Model 3: ${JSON.stringify(Object.keys(three.flags))}`);
     assert.deepEqual(three.dashes, []);
     assert.deepEqual(Object.keys(three.pins).filter((k) => TYRE.test(k)), [], 'no tyre on a corner while which wheel each sensor is is not known');
     for (const k of ['Sensor 1', 'Sensor 2', 'Sensor 3', 'Sensor 4']) assert.match(three.rows[k] || '', /°C · [\d.,]+/, `${k}: ${JSON.stringify(three.rows)}`);
     assert.ok(!('Front left' in three.rows));
-    assert.equal(three.drawing.strips, 0, 'a pack of 106 bricks is not drawn as strips');
+    assert.equal(three.drawing.strips, 106);
+    assert.equal(three.drawing.layout, 'model-3-lfp');
+    assert.deepEqual(three.drawing.modules.map((m) => m.bricks.length), [25, 28, 28, 25]);
+    assert.equal(three.drawing.cellPatterns, 0, 'prismatic cells: plain slabs, no ring texture');
     assert.ok(three.drawing.floor, 'its floor is');
     assert.equal(three.drawing.brake, BRAKE);
     // it charges: the pins of the charge port
@@ -165,7 +183,7 @@ test('a legacy Model S/X: its one motor, and no pack, tyre or charge port part',
     assert.ok('Rear motor' in r.pins, JSON.stringify(Object.keys(r.pins)));
     for (const k of ['Front motor', 'Charge port']) assert.ok(!(k in r.pins), `${k}: ${JSON.stringify(Object.keys(r.pins))}`);
     assert.deepEqual(Object.keys(r.pins).filter((k) => TYRE.test(k)), []);
-    assert.deepEqual([r.drawing.strips, r.drawing.floor], [0, false], 'no pack at all');
+    assert.deepEqual([r.drawing.strips, r.drawing.floor, r.drawing.modules], [0, false, []], 'no pack at all');
     for (const k of ['Front stator', 'Front magnet', 'Rear magnet', 'Rear inverter', 'Average brick', 'Spread']) assert.ok(!(k in r.rows), `${k}: ${JSON.stringify(Object.keys(r.rows))}`);
     assert.equal(r.drawing.brake, BRAKE);
     assert.deepEqual(r.dashes, []);
@@ -264,5 +282,45 @@ test('never seen: the display, accessory power, parking brake and the inverter a
       assert.equal(r.drawing.wide, false);
       assert.deepEqual(r.dashes, []);
     }
+  } finally { await server.stop(); await browser.close(); }
+});
+
+test('the Vehicle view draws the layout the brick count picks: 110 across the car, 108 and 92 as guesses, any other count the floor alone', { skip, timeout: 240000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  try {
+    for (const [count, layout, sizes, patterns] of [[110, 'model-sx-2021', [22, 22, 22, 22, 22], 0], [108, 'model-3y-lfp-later', [26, 28, 28, 26], 0], [92, 'model-y-4680', [23, 23, 23, 23], 4]]) {
+      const server = await devServer(['--pack-bricks', String(count)]);
+      try {
+        const r = await overview(browser, server.origin, 'c1');
+        assert.equal(r.drawing.layout, layout, String(count));
+        assert.deepEqual(r.drawing.modules.map((m) => m.bricks.length), sizes, String(count));
+        assert.equal(r.drawing.strips, count);
+        assert.equal(r.drawing.cellPatterns, patterns, String(count));
+        assert.ok(r.drawing.floor);
+        if (count !== 110) assert.match(r.drawing.packNote, /layout\)/, 'a guess says so');
+      } finally { await server.stop(); }
+    }
+    const server = await devServer(['--pack-bricks', '64']);
+    try {
+      const r = await overview(browser, server.origin, 'c1');
+      assert.deepEqual([r.drawing.strips, r.drawing.modules, r.drawing.layout], [0, [], 'none']);
+      assert.ok(r.drawing.floor, 'the floor alone');
+      assert.match(r.drawing.packNote, /^Layout not published for this pack/);
+    } finally { await server.stop(); }
+  } finally { await browser.close(); }
+});
+
+test('the Vehicle view numbers the bricks as the car’s choice on the Battery page says, and no other car’s', { skip, timeout: 180000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer([]);
+  try {
+    const flipped = await overview(browser, server.origin, 'c1', { width: 1440, height: 900 }, { start: 'rear', order: 'rtl' });
+    assert.deepEqual(flipped.drawing.modules.map((m) => m.number), [4, 3, 2, 1], 'module 1 at the right');
+    assert.deepEqual(flipped.drawing.modules[3].bricks.slice(0, 2), [23, 22], 'brick 1 at the rear');
+    assert.equal(flipped.drawing.modules[3].bricks[22], 1);
+    assert.deepEqual(flipped.drawing.modules.map((m) => m.bricks.length), [23, 25, 25, 23], 'the shapes stay');
+    // the choice is c1's: c2 keeps the default
+    const other = await overview(browser, server.origin, 'c2', { width: 1440, height: 900 }, null);
+    assert.deepEqual(other.drawing.modules.map((m) => m.number), [1, 2, 3, 4]);
   } finally { await server.stop(); await browser.close(); }
 });

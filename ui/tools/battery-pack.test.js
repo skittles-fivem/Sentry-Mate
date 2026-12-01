@@ -1,8 +1,11 @@
 // The Battery page's Pack card (ui/packs/instrument/web/pages/battery-pack.js) in Chromium on the dev server: a map of
-// the pack with the voltage of every brick. A Model Y (c1) has 96 bricks in four strips of 25, 23, 25 and 23 tiles
-// numbered in series order, the lowest and highest outlined, a readout of the brick under the pointer, at 1440 and 390
-// px wide in the light and the dark theme, without a horizontal scroll and with tiles a finger can tap; the LFP car
-// (c2) has 106 bricks, drawn as a plain numbered sequence; an asleep car's map is dimmed and says Last known; a car that
+// the pack with the voltage of every brick, drawn as the real layout the brick count picks. A Model Y (c1) has 96 bricks
+// in four modules of 23, 25, 25 and 23 tiles numbered 1 to 96, the lowest and highest outlined, a readout of the brick
+// under the pointer, at 1440 and 390 px wide in the light and the dark theme, without a horizontal scroll and with tiles a
+// finger can tap; the LFP car (c2) has 106 bricks in modules of 25, 28, 28 and 25; --pack-bricks gives c1 110 (five
+// modules across the car), 108 and 92 (marked as guesses) or a count with no published layout (a plain numbered grid);
+// the two numbering choices (Brick 1 at, Modules numbered) renumber the map, are kept for the car in this browser and
+// are the same in the Overview's Vehicle view; an asleep car's map is dimmed and says Last known; a car that
 // never sent bricks says so with no tiles; a brick with no reading is an empty tile, never 0 V; and with the clock
 // running, a brick's voltage changes on the open page with no reload; and the panel grid has no empty columns at any
 // width tier, the Pack card on the last row.
@@ -82,14 +85,15 @@ function card() {
 
 for (const [width, height, name] of [[1440, 900, 'desktop'], [390, 844, 'phone']]) {
   for (const theme of ['light', 'dark']) {
-    test(`c1 ${name} ${theme}: 96 bricks in strips of 25, 23, 25 and 23, the extremes outlined, a readout of the brick under the pointer`,
+    test(`c1 ${name} ${theme}: 96 bricks in modules of 23, 25, 25 and 23, the extremes outlined, a readout of the brick under the pointer`,
       { skip, timeout: 180000 }, async () => {
         const server = await devServer();
         const browser = await playwright.chromium.launch();
         try {
           const { page, context, errors } = await open(browser, server.origin, 'c1', { viewport: { width, height }, theme });
           const c = await page.evaluate(card);
-          assert.deepEqual(c.strips.map((s) => s.length), [25, 23, 25, 23]);
+          assert.deepEqual(c.strips.map((s) => s.length), [23, 25, 25, 23]);
+          assert.deepEqual(c.strips.map((s) => [s[0], s[s.length - 1]]), [[1, 23], [24, 48], [49, 73], [74, 96]], 'module 1 on the left, brick 1 at the front');
           assert.deepEqual(c.strips.flat(), Array.from({ length: 96 }, (_, i) => i + 1), 'numbered 1 to 96 in order');
           assert.equal(c.tiles, 96);
           assert.equal(c.min, 1);
@@ -150,20 +154,175 @@ for (const width of [1440, 1100, 800, 2800]) {
   });
 }
 
-test('c2 (LFP): 106 bricks, a plain numbered sequence with no pack outline', { skip, timeout: 180000 }, async () => {
+test('c2 (LFP): 106 bricks in four modules of 25, 28, 28 and 25 slabs, high certainty, no texture', { skip, timeout: 180000 }, async () => {
   const server = await devServer();
   const browser = await playwright.chromium.launch();
   try {
     const { page, context, errors } = await open(browser, server.origin, 'c2');
     const c = await page.evaluate(card);
-    assert.equal(c.seq, 106);
+    assert.deepEqual(c.strips.map((s) => s.length), [25, 28, 28, 25]);
+    assert.deepEqual(c.strips.flat(), Array.from({ length: 106 }, (_, i) => i + 1));
     assert.equal(c.tiles, 106);
-    assert.deepEqual(c.strips, [], 'no strips for a layout that is not known');
-    assert.equal(await page.locator('.pk-end').count(), 0, 'no front or rear marks for a pack of no known layout');
-    assert.match(c.text, /this pack’s layout \(106 bricks\) is not known/);
+    assert.equal(c.seq, 0, 'not the plain grid');
+    assert.equal(await page.locator('.pk-end').count(), 2, 'the front and rear of the pack outline');
+    assert.equal(await page.locator('.pk-pack').getAttribute('data-cells'), 'slab');
+    assert.equal(await page.locator('.pk-flag').count(), 0, 'a known layout is not marked as a guess');
+    assert.match(c.text, /Model 3 LFP pack \(prismatic cells\), 4 modules of 25 and 28 bricks\. How sure: high\./);
+    assert.match(c.text, /Tesla does not publish where brick 1 is/);
+    assert.match(c.text, /The brick numbers on the tiles are always the car’s own\./);
+    // the outer modules are 25/28 as long as the centre ones, centred on them
+    const h = await page.evaluate(() => [...document.querySelectorAll('.bat-pack .pk-strip')].map((s) => { const bs = s.querySelectorAll('.pk-b'), b = bs[0].getBoundingClientRect(), e = bs[bs.length - 1].getBoundingClientRect(); return [b.top, e.bottom]; }));
+    assert.ok(h[1][0] < h[0][0] && h[1][1] > h[0][1], 'the centre modules stick out at both ends');
     assert.ok(c.overflow <= 1, `a horizontal scroll of ${c.overflow} px`);
     await page.locator('.pk-b[data-n="106"]').hover();
     assert.match(await page.locator('.pk-read').innerText(), /^Brick 106: \d\.\d{4} V \([+−]?\d+ mV\)$/);
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally { await browser.close(); await server.stop(); }
+});
+
+test('the 96-brick pack has the cell texture on its tiles (a background, not a node per cell) and the module captions', { skip, timeout: 180000 }, async () => {
+  const server = await devServer();
+  const browser = await playwright.chromium.launch();
+  try {
+    const { page, context, errors } = await open(browser, server.origin, 'c1');
+    assert.equal(await page.locator('.pk-pack').getAttribute('data-cells'), 'round');
+    assert.notEqual(await page.locator('.pk-b[data-n="5"]').evaluate((e) => getComputedStyle(e).backgroundImage), 'none', 'the ring texture');
+    assert.equal(await page.locator('.pk-b > *').count(), 0, 'no node per cell');
+    assert.deepEqual(await page.locator('.pk-cap').allTextContents(), ['23 bricks', '25 bricks', '25 bricks', '23 bricks']);
+    assert.equal(await page.locator('.pk-strip').nth(1).getAttribute('aria-label'), 'Module 2, bricks 24 to 48');
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally { await browser.close(); await server.stop(); }
+});
+
+// each pack the brick count can pick, with --pack-bricks (car c1): modules, whether it lies across the car, its mark
+for (const [count, sizes, across, mark, sure] of [[110, [22, 22, 22, 22, 22], true, null, 'medium for a Model S, low for a Model X'], [108, [26, 28, 28, 26], false, 'Probable layout', 'low'], [92, [23, 23, 23, 23], false, 'Estimated layout', 'low']]) {
+  test(`--pack-bricks ${count}: ${sizes.length} modules of ${[...new Set(sizes)].join(' and ')}${across ? ', lying across the car' : ''}${mark ? `, marked "${mark}"` : ''}`, { skip, timeout: 180000 }, async () => {
+    const server = await devServer(['--freeze-clock', '--pack-bricks', String(count)]);
+    const browser = await playwright.chromium.launch();
+    try {
+      for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+        const { page, context, errors } = await open(browser, server.origin, 'c1', { viewport });
+        const c = await page.evaluate(card);
+        assert.deepEqual(c.strips.map((s) => s.length), sizes);
+        assert.deepEqual(c.strips.flat(), Array.from({ length: count }, (_, i) => i + 1), 'numbered in order by default');
+        assert.equal(c.seq, 0);
+        assert.equal(await page.locator('.pk-pack.is-across').count(), across ? 1 : 0);
+        if (mark) assert.equal(await page.locator('.pk-flag').innerText(), mark);
+        else assert.equal(await page.locator('.pk-flag').count(), 0);
+        assert.ok(c.text.includes(`How sure: ${sure}.`), c.text);
+        assert.ok(c.overflow <= 1, `a horizontal scroll of ${c.overflow} px`);
+        if (across) {
+          // the modules are stacked front to rear, each as wide as the pack, each brick a thin row running side to side
+          const g = await page.evaluate(() => [...document.querySelectorAll('.bat-pack .pk-strip')].map((s) => { const r = s.getBoundingClientRect(), b = s.querySelector('.pk-b').getBoundingClientRect(); return { top: r.top, bottom: r.bottom, width: r.width, bw: b.width, bh: b.height }; }));
+          for (let i = 1; i < g.length; i++) assert.ok(g[i].top >= g[i - 1].bottom - 1, 'front to rear');
+          assert.ok(g.every((x) => Math.abs(x.bw - x.width) <= 1 && x.bh < 24), JSON.stringify(g[0]));
+          assert.match(await page.locator('.pk-cap').first().innerText(), /^Module 1 · 22 bricks$/);
+          await page.locator('.pk-b[data-n="100"]').hover();
+          assert.match(await page.locator('.pk-read').innerText(), /^Brick 100: /);
+        } else if (viewport.width === 390) {
+          assert.ok(Math.min(...c.heights) >= 24, `a tile ${Math.min(...c.heights)} px tall`);
+        }
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
+    } finally { await browser.close(); await server.stop(); }
+  });
+}
+
+test('a pack with no published layout (64 bricks): the plain numbered grid and a note that says so, no numbering choices', { skip, timeout: 180000 }, async () => {
+  const server = await devServer(['--freeze-clock', '--pack-bricks', '64']);
+  const browser = await playwright.chromium.launch();
+  try {
+    const { page, context, errors } = await open(browser, server.origin, 'c1');
+    const c = await page.evaluate(card);
+    assert.equal(c.seq, 64);
+    assert.deepEqual(c.strips, []);
+    assert.equal(await page.locator('.pk-end').count(), 0, 'no front or rear for a layout that is not known');
+    assert.match(c.text, /Layout not published for this pack \(64 bricks\)/);
+    assert.match(c.text, /The brick numbers on the tiles are always the car’s own\./);
+    assert.equal(await page.locator('.pk-orient').isVisible(), false, 'nothing to number differently');
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally { await browser.close(); await server.stop(); }
+});
+
+test('the numbering choices: Brick 1 at and Modules numbered renumber the map, are kept for this car in this browser only, and the Overview follows', { skip, timeout: 240000 }, async () => {
+  const server = await devServer();
+  const browser = await playwright.chromium.launch();
+  const KEY = (id) => `sentrymate.pack-orient.${id}`;
+  try {
+    const { page, context, errors } = await open(browser, server.origin, 'c1');
+    const start = page.getByLabel('Brick 1 at'), order = page.getByLabel('Modules numbered');
+    assert.equal(await start.inputValue(), 'front');
+    assert.equal(await order.inputValue(), 'ltr');
+    assert.deepEqual(await order.locator('option').allTextContents(), ['Left to right', 'Right to left']);
+    assert.deepEqual(await start.locator('option').allTextContents(), ['Front', 'Rear']);
+    assert.match(await page.locator('.pk-note').innerText(), /modules numbered left to right, brick 1 at the front of each module/);
+    // brick 1 at the rear: the same bricks upside down in each module, the modules as they were
+    await start.selectOption('rear');
+    let c = await page.evaluate(card);
+    assert.deepEqual(c.strips.map((s) => [s[0], s[s.length - 1]]), [[23, 1], [48, 24], [73, 49], [96, 74]]);
+    assert.match(await page.locator('.pk-note').innerText(), /brick 1 at the rear of each module/);
+    // modules numbered right to left: the left module is number 4 (bricks 74 to 96)
+    await order.selectOption('rtl');
+    c = await page.evaluate(card);
+    assert.deepEqual(c.strips.map((s) => [s[0], s[s.length - 1]]), [[96, 74], [73, 49], [48, 24], [23, 1]]);
+    assert.deepEqual(await page.locator('.pk-strip').evaluateAll((els) => els.map((e) => e.getAttribute('aria-label'))), ['Module 4, bricks 74 to 96', 'Module 3, bricks 49 to 73', 'Module 2, bricks 24 to 48', 'Module 1, bricks 1 to 23']);
+    assert.deepEqual(c.strips.map((s) => s.length), [23, 25, 25, 23], 'the shapes stay');
+    assert.match(await page.locator('.pk-note').innerText(), /modules numbered right to left, brick 1 at the rear/);
+    assert.equal(await page.locator('.pk-b').count(), 96, 'still one tile per brick');
+    assert.equal(await page.locator('.pk-b[tabindex="0"]').count(), 1, 'still one tab stop');
+    // the readout of a brick is the car's own number whatever the choice
+    await page.locator('.pk-b[data-n="1"]').hover();
+    assert.match(await page.locator('.pk-read').innerText(), /^Brick 1: /);
+    // kept in this browser under the car's id, nothing for another car
+    const stored = await page.evaluate(() => Object.fromEntries(Object.entries(localStorage).filter(([k]) => k.startsWith('sentrymate.pack-orient.'))));
+    assert.deepEqual(stored, { [KEY('c1')]: JSON.stringify({ start: 'rear', order: 'rtl' }) });
+    // no request carries the choice: it is not sent to the server
+    // a reload keeps it
+    await page.reload();
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'battery', null, { timeout: 30000 });
+    await page.waitForSelector('.bat-pack .pk-b');
+    assert.equal(await page.getByLabel('Brick 1 at').inputValue(), 'rear');
+    assert.equal(await page.getByLabel('Modules numbered').inputValue(), 'rtl');
+    assert.deepEqual((await page.evaluate(card)).strips.map((s) => s[0]), [96, 73, 48, 23]);
+    // the Overview's Vehicle view draws the same numbering (module 1 at the right, brick 1 at the rear)
+    await page.goto(`${server.origin}/cars/c1`);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'car' && document.querySelector('.veh-module'), null, { timeout: 30000 });
+    const view = await page.evaluate(() => [...document.querySelectorAll('.veh .veh-module')].map((g) => [Number(g.dataset.module), Number(/\d+/.exec(g.querySelector('rect.veh-b title').textContent)[0])]));
+    assert.deepEqual(view, [[4, 96], [3, 73], [2, 48], [1, 23]]);
+    // another car (c2) in the same browser is not changed
+    await page.goto(`${server.origin}/cars/c2/battery`);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'battery', null, { timeout: 30000 });
+    await page.waitForSelector('.bat-pack .pk-b');
+    assert.equal(await page.getByLabel('Brick 1 at').inputValue(), 'front');
+    assert.deepEqual((await page.evaluate(card)).strips.map((s) => s[0]), [1, 26, 54, 82]);
+    // going back to the defaults forgets the choice
+    await page.goto(`${server.origin}/cars/c1/battery`);
+    await page.waitForSelector('.bat-pack .pk-b');
+    await page.getByLabel('Brick 1 at').selectOption('front');
+    await page.getByLabel('Modules numbered').selectOption('ltr');
+    assert.deepEqual(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('sentrymate.pack-orient.'))), []);
+    assert.deepEqual((await page.evaluate(card)).strips.map((s) => s[0]), [1, 24, 49, 74]);
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally { await browser.close(); await server.stop(); }
+});
+
+test('the numbering choices of the pack lying across (110): modules numbered front to rear or rear to front', { skip, timeout: 180000 }, async () => {
+  const server = await devServer(['--freeze-clock', '--pack-bricks', '110']);
+  const browser = await playwright.chromium.launch();
+  try {
+    const { page, context, errors } = await open(browser, server.origin, 'c1');
+    assert.deepEqual(await page.getByLabel('Modules numbered').locator('option').allTextContents(), ['Front to rear', 'Rear to front'], 'there is no left or right to number them by');
+    assert.deepEqual((await page.evaluate(card)).strips.map((s) => s[0]), [1, 23, 45, 67, 89]);
+    await page.getByLabel('Modules numbered').selectOption('rtl');
+    assert.deepEqual((await page.evaluate(card)).strips.map((s) => s[0]), [89, 67, 45, 23, 1]);
+    assert.match(await page.locator('.pk-note').innerText(), /modules numbered rear to front/);
+    await page.getByLabel('Brick 1 at').selectOption('rear');
+    assert.deepEqual((await page.evaluate(card)).strips[0].slice(0, 2), [110, 109]);
     assert.deepEqual(errors, []);
     await context.close();
   } finally { await browser.close(); await server.stop(); }

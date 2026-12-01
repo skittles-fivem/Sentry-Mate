@@ -378,7 +378,7 @@ def _now_object(app, car_id, t):
                       charging=state == "charging"),
         # the voltage of every brick of the pack, with the coolest and warmest sensor (CAN only: not the legacy S/X)
         "bricks": None if legacy or seg.source != "can" or soc is None
-        else drop_stale_bricks(bricks_now(car, soc, vals.get("battery_c"), ts), ts),
+        else drop_stale_bricks(bricks_now(car, soc, vals.get("battery_c"), ts, count=pack_bricks(app, car)), ts),
         "setpoint_left_c": W(vals.get("setpoint_left_c"), ts), "setpoint_right_c": W(vals.get("setpoint_right_c"), ts),
         "lv_v": W(vals.get("lv_v"), ts),
         # the pack's voltage and current (the BMS on the CAN bus; current positive into the pack)
@@ -460,13 +460,21 @@ def _can_extras(can, driving, vals, ts, since, legacy=False, port_open=False, ch
     }, ts)
 
 
-def bricks_now(car, soc, battery_c, ts):
+def pack_bricks(app, car):
+    """--pack-bricks: the brick count car c1 reports instead of its own 96 (110: a Model S/X's five modules lying across
+    the car; 108, 92: the guessed layouts; any other number, say 64: a pack with no published layout). 0: as the car has it."""
+    n = getattr(app.cfg, "pack_bricks", 0)
+    return n if n and car.id == "c1" else None
+
+
+def bricks_now(car, soc, battery_c, ts, count=None):
     """The Now's `bricks` (0x401's voltages, 0x332's coolest and warmest sensor): made-up and plausible. A Model Y's
-    2170 pack has 96 bricks (so has any NCA/NMC car here); the LFP Model 3 sends 106, which no known layout fits (the
-    page's plain numbered fallback). Each brick has its own fixed offset from the pack's level and a little noise that
-    changes every 5 s (so a page open can be seen to follow); brick 37 sits 9 mV low. `at_ms` is the car's newest."""
+    2170 pack has 96 bricks (so has any NCA/NMC car here); the LFP Model 3 sends 106 (its prismatic cells' layout: 4
+    modules of 25, 28, 28 and 25). `count` is another number for a page to be seen with (--pack-bricks). Each brick has
+    its own fixed offset from the pack's level and a little noise that changes every 5 s (so a page open can be seen to
+    follow); brick 37 sits 9 mV low. `at_ms` is the car's newest."""
     lfp = car.chemistry == "lfp"
-    n = 106 if lfp else 96
+    n = count or (106 if lfp else 96)
     base = 3.20 + 0.0015 * soc if lfp else 3.45 + 0.0072 * soc
     v = []
     for i in range(n):

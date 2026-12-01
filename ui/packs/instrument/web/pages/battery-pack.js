@@ -1,13 +1,16 @@
 // The Pack card of Battery (/cars/{car}/battery): a top-down map of the battery pack with the voltage of every brick.
-// A Model 3/Y long range pack has 96 bricks in four modules of 25, 23, 25 and 23, drawn as four tall strips side by
-// side, each a single column of tiles in series order (bricks 1-25, 26-48, 49-73, 74-96), with the pack's front and
-// rear marked on its outline. Each tile is coloured by its distance from the pack's average (blue below, red above,
-// the scale in mV), the lowest and highest brick are outlined, and pointing at, tapping or focusing a brick says its
-// number and voltage. From the keyboard the tiles are one tab stop: the arrows, Home and End move along the series
-// order, Enter or Space keeps a brick. Any other pack size is a plain numbered sequence, since no layout of it is known.
-// What the map says and does not say: the bricks are in series order by number. Which end of a module faces the front
-// and the order of the modules across the pack are not known, so the number is on every tile. The car gives no
-// temperature per brick, only its coolest and warmest sensor, which the summary shows.
+// The pack is drawn as the real layout the car's brick count picks (battery-pack-math.js: 96 the Model 3/Y 2170 pack in
+// four modules of 23, 25, 25 and 23, 106 and 108 the Model 3 LFP packs, 110 the Model S/X pack with five modules lying
+// across the car, 92 the 4680 pack; any other count a plain numbered grid that says no layout is published). Each module
+// is a column of bricks, each brick a band of cells with its number, with the pack's front and rear marked on its
+// outline. Each tile is coloured by its distance from the pack's average (blue below, red above, the scale in mV), the
+// lowest and highest brick are outlined, and pointing at, tapping or focusing a brick says its number and voltage. From
+// the keyboard the tiles are one tab stop: the arrows, Home and End move along the series order, Enter or Space keeps a
+// brick.
+// What the map says and does not say: Tesla does not publish which module is number 1 or which end of a module is brick
+// 1, so the card has two choices per car ("Brick 1 at", "Modules numbered"), kept in this browser (pack-orient.js), and
+// the number on every tile is always the car's own. The car gives no temperature per brick, only its coolest and warmest
+// sensor, which the summary shows.
 // API: GET cars/{car}/now (`bricks`: { at_ms, count, v, coolest_c, warmest_c }; v in V, brick 1 first, null for a brick
 // with no reading) and the `now` events of the car (the deltas are merged as the Overview does). The car sends a brick
 // about once per uploaded log, so the map is as live as a log: it says Live while current, and Last known, dimmed,
@@ -19,13 +22,13 @@ import { formatNumber } from '../shared/i18n.js';
 import { panel, metric } from '../core/page.js';
 import { errorState } from '../core/states.js';
 import { agoEl } from '../core/fmt.js';
-import { PACK_STALE_MS, packLayout, brickTones, packFresh, mvText } from './battery-pack-math.js';
+import { PACK_STALE_MS, packLayout, brickTones, packFresh, mvText, orientWords, packNote } from './battery-pack-math.js';
+import { loadOrient, saveOrient } from './pack-orient.js';
 
 export * from './battery-pack-math.js';
 
 const IDLE = 'Point at, tap or focus a brick for its voltage.';
 const NO_PACK = 'No brick voltages yet: the car sends them on its CAN bus (SMO) while it is awake.';
-const NOTE_STRIPS = 'Bricks are in series order by number. Which end of a module faces the front, and the order of the modules across the pack, are not known. The pack reports only its coolest and warmest temperature sensor.';
 
 const v4 = (v) => formatNumber(v, { minimumFractionDigits: 4, maximumFractionDigits: 4 });
 const hasReading = (x) => typeof x === 'number' && Number.isFinite(x) && x > 0;
@@ -53,7 +56,8 @@ export function packCard(ctx, nowP) {
   let failed = false; // the read failed and nothing has asked again: the events are not kept
   let hovered = null, focused = null, selected = null, rover = 1, timer = 0;
   let dirty = true, drawnFresh = null, staleKey = null; // what the card drew: again only when the bricks, the state or the age changed
-  let built = null; // { count, tiles }: the tiles by brick (index = number - 1)
+  let orient = loadOrient(cid); // how this car's bricks are numbered (this browser's choice)
+  let built = null; // { count, key, tiles }: the tiles by brick (index = number - 1)
   let last = null; // { b, stats, scale } as drawn, for the readout
 
   const side = h('span', { class: 'panel-side' });
@@ -68,30 +72,53 @@ export function packCard(ctx, nowP) {
     h('span', { class: 'pk-sw' }, h('i', { class: 'pk-swatch is-max' }), 'Highest'),
     h('span', { class: 'pk-sw' }, h('i', { class: 'pk-swatch is-empty' }), 'No reading'));
   const staleEl = h('p', { class: 'note pk-stale', role: 'status', hidden: true });
-  const noteEl = h('p', { class: 'note pk-note' }, NOTE_STRIPS);
-  const body = h('div', { class: 'pk-body', hidden: true }, read, pack, key, h('div', { class: 'pk-notes' }, staleEl, noteEl));
+  const noteEl = h('p', { class: 'note pk-note' });
+  // the two choices of how the bricks are numbered; only for a layout that is known
+  const choice = (name, options) => {
+    const labelText = h('span', { class: 'pk-choice-name' });
+    const sel = h('select', { class: 'select pk-sel', dataset: { orient: name } }, options.map((o) => h('option', { value: o }, o)));
+    return { el: h('label', { class: 'pk-choice' }, labelText, sel), labelText, sel };
+  };
+  const startChoice = choice('start', ['front', 'rear']), orderChoice = choice('order', ['ltr', 'rtl']);
+  const orientEl = h('div', { class: 'pk-orient', hidden: true }, startChoice.el, orderChoice.el);
+  const body = h('div', { class: 'pk-body', hidden: true }, pack, h('div', { class: 'pk-side' }, read, key, orientEl, h('div', { class: 'pk-notes' }, staleEl, noteEl)));
   const empty = h('p', { class: 'note pk-empty', hidden: true }, NO_PACK);
   const failure = h('div', { class: 'pk-failure', hidden: true });
   const el = panel({ title: 'Pack', icon: 'battery', cls: 'bat-pack', side }, wait, failure, sum, body, empty);
 
   /* ---------- the tiles: built once per brick count, then only repainted */
+  const layoutKey = (count) => `${count} ${orient.start} ${orient.order}`;
   function build(count) {
-    const layout = packLayout(count);
+    const layout = packLayout(count, orient);
     if (!(rover >= 1 && rover <= count)) rover = 1;
     const tiles = new Array(count);
     const tile = (n) => (tiles[n - 1] = h('span', { class: 'pk-b', role: 'button', tabindex: n === rover ? '0' : '-1', 'aria-pressed': 'false', dataset: { n } }, String(n)));
-    if (layout.kind === 'strips') {
-      const strips = layout.strips.map((ns, i) => h('div', { class: 'pk-strip', role: 'group', 'aria-label': `Module ${i + 1}, bricks ${ns[0]} to ${ns[ns.length - 1]}` }, ns.map(tile)));
-      replace(pack, h('span', { class: 'pk-end', 'aria-hidden': 'true' }, 'Front'), h('div', { class: 'pk-strips' }, strips), h('span', { class: 'pk-end', 'aria-hidden': 'true' }, 'Rear'));
-      pack.setAttribute('aria-label', `Brick voltages, ${count} bricks in ${layout.strips.length} modules`);
-      replace(noteEl, NOTE_STRIPS);
+    if (layout.kind === 'modules') {
+      const strips = layout.modules.map((m) => {
+        const lo = Math.min(...m.bricks), hi = Math.max(...m.bricks);
+        const cap = h('span', { class: 'pk-cap', 'aria-hidden': 'true' }, layout.across ? `Module ${m.number} · ${m.n} bricks` : `${m.n} bricks`);
+        return h('div', { class: 'pk-strip', role: 'group', 'aria-label': `Module ${m.number}, bricks ${lo} to ${hi}`, dataset: { module: m.number } }, layout.across ? cap : null, m.bricks.map(tile), layout.across ? null : cap);
+      });
+      replace(pack, h('span', { class: 'pk-end', 'aria-hidden': 'true' }, 'Front'), h('div', { class: 'pk-strips', style: { '--mods': layout.modules.length } }, strips), h('span', { class: 'pk-end', 'aria-hidden': 'true' }, 'Rear'),
+        layout.mark ? h('span', { class: 'pk-flag' }, `${layout.mark[0].toUpperCase()}${layout.mark.slice(1)} layout`) : null);
+      pack.setAttribute('aria-label', `Brick voltages, ${count} bricks in ${layout.modules.length} modules${layout.mark ? ` (${layout.mark} layout)` : ''}`);
+      const w = orientWords(layout);
+      startChoice.labelText.textContent = w.start.label;
+      orderChoice.labelText.textContent = w.order.label;
+      [...startChoice.sel.options].forEach((o) => { o.textContent = w.start[o.value]; });
+      [...orderChoice.sel.options].forEach((o) => { o.textContent = w.order[o.value]; });
+      startChoice.sel.value = orient.start;
+      orderChoice.sel.value = orient.order;
     } else {
       replace(pack, h('div', { class: 'pk-seq' }, Array.from({ length: count }, (_, i) => tile(i + 1))));
       pack.setAttribute('aria-label', `Brick voltages, ${count} bricks`);
-      replace(noteEl, `Drawn in series order; this pack’s layout (${count} bricks) is not known. The pack reports only its coolest and warmest temperature sensor.`);
     }
+    replace(noteEl, packNote(layout));
+    orientEl.hidden = layout.kind !== 'modules';
     pack.classList.toggle('is-seq', layout.kind === 'sequence');
-    built = { count, tiles };
+    pack.classList.toggle('is-across', layout.kind === 'modules' && layout.across);
+    if (layout.kind === 'modules') { pack.dataset.layout = layout.id; pack.dataset.cells = layout.cells; } else { delete pack.dataset.layout; delete pack.dataset.cells; }
+    built = { count, key: layoutKey(count), tiles };
   }
 
   const readoutText = () => {
@@ -167,7 +194,7 @@ export function packCard(ctx, nowP) {
       metric('Highest', stats.hi?.v ?? null, 'voltage', { size: 'sm', digits: 4, why, explain: stats.hi ? `Brick ${stats.hi.n}` : null }),
       metric('Coolest', cool?.value ?? null, 'temperature', { size: 'sm', digits: 1, why, explain: sensor(cool) }),
       metric('Warmest', warm?.value ?? null, 'temperature', { size: 'sm', digits: 1, why, explain: sensor(warm) }));
-    if (!built || built.count !== b.count) { build(b.count); selected = selected != null && selected <= b.count ? selected : null; }
+    if (!built || built.key !== layoutKey(b.count)) { build(b.count); selected = selected != null && selected <= b.count ? selected : null; }
     paintTiles(tones);
     loText.textContent = `−${scale} mV`;
     hiText.textContent = `+${scale} mV`;
@@ -276,6 +303,16 @@ export function packCard(ctx, nowP) {
     e.preventDefault();
     if (to >= 1 && to <= count) built.tiles[to - 1].focus();
   });
+
+  /* ---------- the choice of numbering: kept for this car in this browser, drawn again at once */
+  const chose = () => {
+    orient = saveOrient(cid, { start: startChoice.sel.value, order: orderChoice.sel.value });
+    hovered = focused = null;
+    dirty = true;
+    paint();
+  };
+  ctx.on(startChoice.sel, 'change', chose);
+  ctx.on(orderChoice.sel, 'change', chose);
 
   /* ---------- the first draw */
   const draw = async (p) => {

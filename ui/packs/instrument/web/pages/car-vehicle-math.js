@@ -6,7 +6,7 @@
 // (The tyre temperatures are the least certain: where 0x219 carries them on current firmware is not yet confirmed.)
 
 import { BATTERY_RANGE, batteryHigh, batteryRange } from './battery-temp.js';
-import { brickTones, packLayout } from './battery-pack-math.js';
+import { brickTones, packLayout, DEFAULT_ORIENT } from './battery-pack-math.js';
 
 /** A value is old when it is more than this older than the car's newest value (ms): `aged()` of the Overview's rule. */
 export const OLD_MS = 10 * 60000;
@@ -231,23 +231,49 @@ export function listGroups(n, { tyre = null } = {}) {
   return [{ title: 'Drive units', rows: drive }, { title: 'Battery', rows: pack }, { title: 'Tyres and cabin', rows: rest }].filter((g) => g.rows.length);
 }
 
-/** The geometry of one brick's rect on the drawing (viewBox 0 0 260 560): strip `m` (0 to 3), tile `i` from the front. */
-export function stripRect(m, i) {
-  const h = 240 / 25;
-  return { x: 65 + m * 33.5, y: 148 + i * h, width: 30, height: h - 1.2 };
+/** Where the pack lies on the drawing (viewBox 0 0 260 560): under the glass roof, between the axles. */
+export const PACK_BOX = { x: 60, y: 140, width: 140, height: 256 };
+const MODULE_GAP = 4;
+
+/**
+ * The geometry of a known layout (`packLayout`'s `{ kind: 'modules' }`) in the pack's box: one entry per module, in the
+ * layout's order, `{ x, y, width, height, pitch, tiles }` with a rect `{ x, y, width, height }` per brick of
+ * `module.bricks` (same order: from the front). The modules lie side by side, each as long as its bricks (an outer
+ * module shorter than a centre one is centred against it), a brick a band across its module; the pack lying across
+ * (110) stacks its five modules front to rear, each brick a thin row.
+ */
+export function packGeometry(layout) {
+  const mods = layout.modules, n = mods.length, box = PACK_BOX, pad = 6;
+  if (layout.across) {
+    const height = (box.height - 2 * pad - (n - 1) * MODULE_GAP) / n, width = box.width - 2 * pad;
+    return mods.map((m, i) => {
+      const y = box.y + pad + i * (height + MODULE_GAP), x = box.x + pad, pitch = height / m.n, gap = pitch > 6 ? 1.2 : 0.5;
+      return { x, y, width, height, pitch, tiles: m.bricks.map((_, k) => ({ x, y: y + k * pitch + gap / 2, width, height: pitch - gap })) };
+    });
+  }
+  const width = (box.width - (n - 1) * MODULE_GAP) / n, longest = Math.max(...mods.map((m) => m.len)), full = box.height - 2 * pad;
+  return mods.map((m, i) => {
+    const height = full * m.len / longest, x = box.x + i * (width + MODULE_GAP), y = box.y + (box.height - height) / 2;
+    const pitch = height / m.n, gap = pitch > 6 ? 1.2 : 0.5;
+    return { x, y, width, height, pitch, tiles: m.bricks.map((_, k) => ({ x, y: y + k * pitch + gap / 2, width, height: pitch - gap })) };
+  });
 }
 
 /**
  * The pack as the drawing shows it: null when the car sent no bricks (a legacy Model S/X or an API-only car has none:
- * no pack is drawn); else `{ kind, at, tones, strips }`. `kind` is 'strips' only for a pack of 96 bricks (four modules
- * of 25, 23, 25 and 23, as the Battery page's Pack card has it) and `strips` then its four columns of tiles
- * (`brickTones`' tiles in series order); any other pack is 'floor': its outline alone, no tile, since no layout of it
- * is known.
+ * no pack is drawn); else `{ kind, at, tones, layout, modules }`. `kind` is 'modules' for a pack whose layout is known
+ * (the Battery page's Pack card has the same one, numbered by `orient`, the choice kept for the car) and `modules` then
+ * one entry per module: `{ number, n, geometry, tiles }` with `geometry` as packGeometry gives it and `tiles` the
+ * module's bricks from the front (`brickTones`' tile of each, with its `rect`); any other pack is 'floor': its outline
+ * alone, no tile, since no layout of it is published.
  */
-export function packView(n) {
+export function packView(n, orient = DEFAULT_ORIENT) {
   const b = n?.bricks;
   if (!b || !(b.count > 0)) return null;
-  const layout = packLayout(b.count);
+  const layout = packLayout(b.count, orient);
   const tones = brickTones(b);
-  return { kind: layout.kind === 'strips' ? 'strips' : 'floor', at: b.at_ms ?? null, tones, strips: layout.kind === 'strips' ? layout.strips.map((ns) => ns.map((k) => tones.tiles[k - 1])) : null };
+  if (layout.kind !== 'modules') return { kind: 'floor', at: b.at_ms ?? null, tones, layout, modules: null };
+  const geo = packGeometry(layout);
+  const modules = layout.modules.map((m, i) => ({ number: m.number, n: m.n, geometry: geo[i], tiles: m.bricks.map((k, j) => ({ ...tones.tiles[k - 1], rect: geo[i].tiles[j] })) }));
+  return { kind: 'modules', at: b.at_ms ?? null, tones, layout, modules };
 }

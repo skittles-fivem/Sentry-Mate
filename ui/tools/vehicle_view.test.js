@@ -1,6 +1,6 @@
 // The figures behind the Overview's Vehicle view (ui/packs/instrument/web/pages/car-vehicle-math.js): which part each
 // reading belongs to, each part's colour band at its exact edges, what is left out where the car sent nothing, which
-// tyres are drawn on the wheels, and which pack is drawn as strips.
+// tyres are drawn on the wheels, and how the pack's bricks lie on the drawing (the layout the brick count picks).
 // Run: node --test ui/tools/vehicle_view.test.js. Needs no browser.
 'use strict';
 
@@ -200,31 +200,74 @@ test('tyres sit on wheels only when the slots are mapped', async () => {
   assert.equal(listGroups(full({ tyres_kpa: [w(290), w(290), null, w(285)] }), { tyre: judged }).find((g) => g.title === 'Tyres and cabin').rows.find((r) => r.key === 'tyre-rl').under, null);
 });
 
-test('only a 96-brick pack is drawn as strips', async () => {
-  const { packView, stripRect } = await import(MODULE);
+test('the pack is drawn as the layout its brick count picks; any other count is the floor alone', async () => {
+  const { packView } = await import(MODULE);
   assert.equal(packView(full()), null, 'no bricks: no pack');
   assert.equal(packView(full({ bricks: { at_ms: NOW, count: 0, v: [] } })), null);
   const p = packView(full({ bricks: brickPack(96, { 37: -0.009, 14: 0.0095 }) }));
-  assert.equal(p.kind, 'strips');
-  assert.deepEqual(p.strips.map((s) => s.length), [25, 23, 25, 23]);
-  assert.deepEqual(p.strips.map((s) => [s[0].n, s[s.length - 1].n]), [[1, 25], [26, 48], [49, 73], [74, 96]]);
+  assert.equal(p.kind, 'modules');
+  assert.deepEqual(p.modules.map((m) => m.tiles.length), [23, 25, 25, 23]);
+  assert.deepEqual(p.modules.map((m) => [m.tiles[0].n, m.tiles[m.tiles.length - 1].n]), [[1, 23], [24, 48], [49, 73], [74, 96]]);
   assert.deepEqual([p.tones.stats.lo.n, p.tones.stats.hi.n], [37, 14]);
-  const outlined = p.strips.flat().filter((t) => t.min || t.max).map((t) => [t.n, t.min ? 'min' : 'max']);
-  assert.deepEqual(outlined, [[14, 'max'], [37, 'min']]);
-  // any other size (the LFP pack's 106): the floor alone, no tile and no layout guessed
-  for (const count of [95, 97, 106, 108]) {
+  const outlined = p.modules.flatMap((m) => m.tiles).filter((t) => t.min || t.max).map((t) => [t.n, t.min ? 'min' : 'max']);
+  assert.deepEqual(outlined.sort((x, y) => x[0] - y[0]), [[14, 'max'], [37, 'min']]);
+  for (const [count, sizes] of [[106, [25, 28, 28, 25]], [108, [26, 28, 28, 26]], [110, [22, 22, 22, 22, 22]], [92, [23, 23, 23, 23]]]) {
     const q = packView(full({ bricks: brickPack(count) }));
-    assert.deepEqual([q.kind, q.strips], ['floor', null], String(count));
+    assert.equal(q.kind, 'modules', String(count));
+    assert.deepEqual(q.modules.map((m) => m.tiles.length), sizes, String(count));
+    assert.deepEqual(q.modules.flatMap((m) => m.tiles.map((t) => t.n)).sort((x, y) => x - y), Array.from({ length: count }, (_, i) => i + 1), `${count}: every brick once`);
+  }
+  // any other size: the floor alone, no tile and no layout guessed
+  for (const count of [64, 95, 97, 107, 109, 111]) {
+    const q = packView(full({ bricks: brickPack(count) }));
+    assert.deepEqual([q.kind, q.modules], ['floor', null], String(count));
     assert.equal(q.tones.tiles.length, count);
   }
   // a brick with no reading is an empty tile, never 0 V
   const gap = packView(full({ bricks: { ...brickPack(96), v: brickPack(96).v.map((x, i) => (i === 4 ? null : x)) } }));
-  assert.equal(gap.strips[0][4].empty, true);
-  // the tiles lie in four columns whose rows follow each other from the front
-  const [a, b] = [stripRect(0, 0), stripRect(0, 1)];
-  assert.ok(b.y > a.y && b.y - a.y > a.height, 'each tile has its own row');
-  assert.ok(stripRect(1, 0).x > a.x + a.width, 'each strip its own column');
-  assert.equal(stripRect(3, 22).y + stripRect(3, 22).height < 396, true, 'the last tile ends inside the pack');
+  assert.equal(gap.modules[0].tiles[4].empty, true);
+});
+
+test('the bricks lie on the drawing as the pack does: modules side by side, the centre ones longer, 110 across the car', async () => {
+  const { packView, PACK_BOX } = await import(MODULE);
+  const inside = (r) => r.x >= PACK_BOX.x - 0.01 && r.y >= PACK_BOX.y - 0.01 && r.x + r.width <= PACK_BOX.x + PACK_BOX.width + 0.01 && r.y + r.height <= PACK_BOX.y + PACK_BOX.height + 0.01;
+  const pack = (count, orient) => packView(full({ bricks: brickPack(count) }), orient);
+  // 96: four equal widths, side by side from the left; the centre two the longest (1854 against 1715 mm), the outer ones centred on them
+  const p = pack(96), g = p.modules.map((m) => m.geometry);
+  assert.equal(new Set(g.map((x) => x.width.toFixed(3))).size, 1, 'all the same width');
+  for (let i = 1; i < 4; i++) assert.ok(g[i].x > g[i - 1].x + g[i - 1].width, 'each module its own column, left to right');
+  assert.ok(Math.abs(g[1].height / g[0].height - 1854 / 1715) < 1e-9, 'the centre modules are 1854 / 1715 as long');
+  assert.equal(g[1].height, g[2].height);
+  assert.ok(g[1].y < g[0].y && g[1].y + g[1].height > g[0].y + g[0].height, 'the centre modules stick out at both ends');
+  assert.ok(Math.abs((g[0].y - g[1].y) - ((g[1].y + g[1].height) - (g[0].y + g[0].height))) < 1e-9, 'the outer ones centred lengthwise');
+  // a brick is a band across its module, the next one below it
+  for (const m of p.modules) {
+    m.tiles.forEach((t, i) => {
+      assert.ok(inside(t.rect), `brick ${t.n} inside the pack`);
+      assert.equal(t.rect.width, m.geometry.width);
+      if (i) assert.ok(t.rect.y >= m.tiles[i - 1].rect.y + m.tiles[i - 1].rect.height, 'rows follow each other from the front');
+    });
+  }
+  // 106: the outer modules 25/28 as long as the centre ones; 92: all equal
+  const q = pack(106).modules.map((m) => m.geometry);
+  assert.ok(Math.abs(q[0].height / q[1].height - 25 / 28) < 1e-9);
+  assert.equal(new Set(pack(92).modules.map((m) => m.geometry.height.toFixed(3))).size, 1);
+  // 110: five modules stacked front to rear, each as wide as the pack, bricks as thin rows
+  const s = pack(110), sg = s.modules.map((m) => m.geometry);
+  assert.equal(sg.length, 5);
+  for (let i = 1; i < 5; i++) assert.ok(sg[i].y > sg[i - 1].y + sg[i - 1].height, 'front to rear');
+  assert.ok(sg.every((x) => x.width > 120 && x.width === sg[0].width), 'each module spans the pack');
+  for (const m of s.modules) {
+    assert.equal(m.tiles.length, 22);
+    assert.ok(m.tiles.every((t) => inside(t.rect) && t.rect.width === m.geometry.width && t.rect.height < 3), 'thin rows running side to side');
+  }
+  // the numbering follows the orientation: module 1 at the right and brick 1 at the rear
+  const r = pack(96, { start: 'rear', order: 'rtl' });
+  assert.deepEqual(r.modules.map((m) => m.number), [4, 3, 2, 1]);
+  assert.deepEqual(r.modules[3].tiles.map((t) => t.n).slice(0, 2), [23, 22], 'module 1: brick 23 at the front, brick 1 at the rear');
+  assert.equal(r.modules[3].tiles[22].n, 1);
+  assert.equal(r.modules[3].tiles[22].rect.y > r.modules[3].tiles[0].rect.y, true);
+  assert.equal(pack(110, { start: 'front', order: 'rtl' }).modules[0].tiles[0].n, 89, 'rear to front: the first module drawn (the front) is number 5');
 });
 
 test('the list says the pack in numbers: the average, the spread, the extremes, the sensors', async () => {
