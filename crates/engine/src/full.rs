@@ -213,6 +213,9 @@ pub enum SwitchTest {
     CrashMidway,
     /// At [`SwitchStep::Records`] only: the worker panics half way through the records, this many times.
     PanicMidway(u32),
+    /// At [`SwitchStep::Records`] only: it fails with an error (once) just after the records are switched, before
+    /// the shadow goes.
+    FailAfter,
 }
 
 /// Why a full rebuild runs.
@@ -2121,6 +2124,13 @@ impl Engine {
             }
             self.full_switch_step(SwitchStep::Records)?;
             self.full_switch_records(car, sdb, &seed)?;
+            {
+                let mut t = lock(&self.inner.full_switch_test);
+                if *t == Some((SwitchStep::Records, SwitchTest::FailAfter)) {
+                    *t = None;
+                    return Err(crate::Error::Other("stopped just after the switch's records for a test".into()));
+                }
+            }
             // The positions are owed again when a GPS layout was set while the run went on (its logs were decoded
             // with the layout of its start: compared here, under the lock a layout's note is taken under), or when
             // a change of it was still noted (its own rebuild let go or still settling: the Now may keep a position
@@ -2146,6 +2156,12 @@ impl Engine {
         lock(&self.inner.version_stale).remove(&car);
         self.full_edit(|r| r.switch_redo = redo)?;
         db.remove_shadow(SHADOW)?;
+        // (the note of the API data stored since the seed kept until here: an attempt again after the records were
+        // switched carries what was stored after the seed from it, as the first did. One left by a stop here goes
+        // as the run ends)
+        if let Err(err) = records::end_api_since_seed(db, car) {
+            tracing::warn!("full rebuild: car {car}'s note of the API data stored during the run stays: {err}");
+        }
         self.full_switch_step(SwitchStep::AfterSwitch)?;
         self.emit(Event::Rows {
             car,
@@ -2283,7 +2299,6 @@ impl Engine {
         }
         records::put_api_dirty(db, car, &crate::pipeline::join_spans(dirty))?;
         records::put_rebuild_mark(db, car, None)?;
-        records::end_api_since_seed(db, car)?;
         db.kv().delete(NS, &carry_key)?;
         Ok(())
     }

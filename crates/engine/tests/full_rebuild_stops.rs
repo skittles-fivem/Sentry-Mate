@@ -975,6 +975,83 @@ fn api_data_stored_during_the_run_inside_a_span_noted_before_is_built_in_at_the_
     });
 }
 
+/// The API data noted on the history in use, set to `spans` (made up: nothing built yet).
+fn set_api_noted(k: &Kit, car: u32, spans: &[(u64, u64)]) {
+    k.db.kv().put("engine", &format!("car/{car}/api_dirty"), &serde_json::to_vec(spans).unwrap()).unwrap();
+}
+
+/// Waits until the switch stopped once, its worker gone, waiting to be tried again (no tick yet).
+fn switch_to_try_again(e: &Engine) -> engine::full::FullRecord {
+    for _ in 0..60_000 {
+        let r = e.full_rebuild_status().unwrap().unwrap();
+        if r.retry_at_ms.is_some() && e.full_worker_alive().unwrap() == Some(false) {
+            return r;
+        }
+        assert!(r.running(), "ended before the switch was to be tried again: {r:#?}");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("the switch never stopped to be tried again");
+}
+
+/// API data stored after the seed exactly over a span the history in use had noted then (a batch sent again: the note
+/// does not change) is built into the new history when the switch stops just after its records and is tried again:
+/// what was stored since the seed is noted until the shadow goes, not only until the records are switched.
+#[test]
+fn api_data_stored_again_after_the_seed_is_built_in_by_a_switch_tried_again_after_its_records() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        // the input's newest data a day on (what is stored below never moves it), then five minutes noted before the
+        // run, not built yet: the span their store notes, alone
+        store_api(&e, car, T0_MS + 86_400_000, 1);
+        set_api_noted(&k, car, &[]);
+        let t = T0_MS + 3 * 3_600_000;
+        store_api(&e, car, t, 5);
+        let then = api_noted(&k, car);
+        assert_eq!(then.len(), 1, "{then:?}");
+        let (a, b) = then[0];
+        assert!(a <= t && b > t + 4 * 60_000, "{then:?}");
+        // the same five minutes sent again just after the copy
+        let e2 = e.clone();
+        let stored = once_copied(&e, move || store_api(&e2, car, t, 5));
+        e.full_rebuild_retry_base_ms(1);
+        e.full_rebuild_switch_test(Some((SwitchStep::Records, SwitchTest::FailAfter)));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        let r = switch_to_try_again(&e);
+        e.full_rebuild_seed_hook(None);
+        assert!(stored.load(Ordering::SeqCst), "the hook was never called");
+        assert_eq!(r.switch_step, Some(SwitchStep::Records), "{r:#?}");
+        e.full_rebuild_switch_test(Some((SwitchStep::AfterSwitch, SwitchTest::Hold)));
+        // tried again, held once it is done
+        let mut held = None;
+        for _ in 0..60_000 {
+            let r = e.full_rebuild_status().unwrap().unwrap();
+            if r.running() && r.phase == Phase::Switching && r.switch_step == Some(SwitchStep::AfterSwitch) {
+                held = Some(r);
+                break;
+            }
+            assert!(r.running(), "ended before the switch was tried again: {r:#?}");
+            e.full_rebuild_tick();
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let r = held.unwrap_or_else(|| panic!("the switch was never tried again"));
+        assert_eq!(r.switch_attempts, 1, "{r:#?}");
+        let noted = api_noted(&k, car);
+        e.full_rebuild_switch_test(None);
+        assert!(
+            noted.iter().any(|&(x, y)| x <= a && y >= b),
+            "the API data stored again after the seed is not built in by the switch tried again: {noted:?}"
+        );
+        let r = full_done_ticking(&e).await;
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+        assert!(switched(&k, &e, car));
+    });
+}
+
 /// A run that failed half way through a car's records (its worker panicking there every time) leaves the car to the
 /// next run, never redone in place; and the next run carries the history in use's part of the records (its inputs'
 /// days and times), kept by the failed one, with what came since.
