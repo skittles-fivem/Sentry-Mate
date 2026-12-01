@@ -89,9 +89,14 @@ pub(super) struct Attributed {
     pub connector: Connector,
     pub session: Session,
     pub car: Option<CarId>,
+    /// The car's charge that shares the session most.
     pub charge: Option<Charge>,
+    /// Every charge of the car the session went to (a car asleep in the middle has its charge in parts).
+    pub charges: Vec<Charge>,
     pub how: How,
     pub why: Option<Why>,
+    /// The car found is known to be at the connector's place (its charge's position, or its live one).
+    pub here: bool,
 }
 
 /// A car's clock and the connector's may differ: a charge's times are widened by this much when they are laid over
@@ -171,6 +176,8 @@ struct Case {
     car: CarId,
     /// Its charge that overlaps the session most (none: told from its live values alone).
     charge: Option<Charge>,
+    /// All its charges counted for the session.
+    charges: Vec<Charge>,
     at: At,
     /// How much of the shorter of the session and its charges they share and how alike their power and energy are
     /// (up to 3), and, for a session going on, how alike its charger's power is now (up to 3 more).
@@ -225,7 +232,8 @@ fn cases(s: &Session, chs: &[(Charge, At)], cars: &[CarId]) -> Vec<Case> {
             }
         };
         let score = cover + power.unwrap_or(0.5) + energy.unwrap_or(0.5);
-        out.push(Case { car, charge: Some((*best).clone()), at, score, strong });
+        let charges = mine.iter().map(|x| x.0.clone()).collect();
+        out.push(Case { car, charge: Some((*best).clone()), charges, at, score, strong });
     }
     out
 }
@@ -249,7 +257,14 @@ fn live_cases(e: &Engine, place: Option<&model::Place>, power_kw: Option<f64>, c
         let power = alike(power_kw, v.charge.power_kw.as_ref().map(|p| p.value));
         // (at the place: it; where it is not known, only with the connector's power)
         let strong = here == At::Here || power.is_some_and(|p| p >= STRONG_LIVE_POWER);
-        out.push(Case { car, charge: None, at: here, score: 1.0 + power.unwrap_or(0.5) * 2.0, strong });
+        out.push(Case {
+            car,
+            charge: None,
+            charges: Vec::new(),
+            at: here,
+            score: 1.0 + power.unwrap_or(0.5) * 2.0,
+            strong,
+        });
     }
     out
 }
@@ -300,12 +315,15 @@ pub(super) fn attributed(
         let place = c.place.and_then(|p| places.get(p));
         let chs = charges(e, &cands, place, lo, hi);
         for s in sessions {
-            let best_of = |car: CarId| cases(&s, &chs, &[car]).pop().and_then(|x| x.charge);
-            let (car, charge, how, why) = if s.assigned {
-                (s.car, s.car.and_then(best_of), How::Admin, None)
+            let of = |car: Option<CarId>| {
+                car.and_then(|car| cases(&s, &chs, &[car]).pop())
+                    .map_or((None, Vec::new(), false), |x| (x.charge, x.charges, x.at == At::Here))
+            };
+            let (car, (charge, charges, here), how, why) = if s.assigned {
+                (s.car, of(s.car), How::Admin, None)
             } else if let Some(car) = s.car {
                 // kept when it ended
-                (Some(car), best_of(car), How::Auto, None)
+                (Some(car), of(Some(car)), How::Auto, None)
             } else {
                 let mut found = cases(&s, &chs, &cands);
                 if s.is_open() && st.session.as_ref().is_some_and(|o| o.id == s.id) {
@@ -324,11 +342,14 @@ pub(super) fn attributed(
                     }
                 }
                 match pick(found) {
-                    Ok(x) => (Some(x.car), x.charge, How::Auto, None),
-                    Err(w) => (None, None, How::Unknown, Some(w)),
+                    Ok(x) => {
+                        let here = x.at == At::Here;
+                        (Some(x.car), (x.charge, x.charges, here), How::Auto, None)
+                    }
+                    Err(w) => (None, (None, Vec::new(), false), How::Unknown, Some(w)),
                 }
             };
-            out.push(Attributed { connector: c.clone(), session: s, car, charge, how, why });
+            out.push(Attributed { connector: c.clone(), session: s, car, charge, charges, how, why, here });
         }
     }
     out.sort_by_key(|a| std::cmp::Reverse(a.session.start_ms));
@@ -343,7 +364,10 @@ pub fn remember(e: &Engine, svc: &WallConnectorService, now_ms: u64) {
     let from = now_ms.saturating_sub(REMEMBER_FOR_MS);
     for a in attributed(e, svc, None, from, now_ms + 1) {
         let s = &a.session;
-        let settled = s.end_ms.is_some_and(|end| end + SETTLE_MS <= now_ms && end >= from);
+        // (a car not known to be at the place, its charge's position missing or the connector's place unset, is kept
+        // only later: a charge of another car at the place may still come in and tell it otherwise)
+        let wait = if a.here { SETTLE_MS } else { SETTLE_ELSEWHERE_MS };
+        let settled = s.end_ms.is_some_and(|end| end + wait <= now_ms && end >= from);
         if settled
             && !s.assigned
             && s.car.is_none()
@@ -362,6 +386,9 @@ pub const REMEMBER_FOR_MS: u64 = 3 * DAY_MS;
 /// A session's car is kept only once it ended this long ago: the cars' charges have come in (TeslaFi's polls, a
 /// car's logs sent once it is home), so a car that left just before is not kept for want of the right one's.
 pub const SETTLE_MS: u64 = 2 * 3_600_000;
+/// A car found whose place is not known is kept only this long after the session ended (within
+/// [`REMEMBER_FOR_MS`]): until then it is worked out again as it is read.
+pub const SETTLE_ELSEWHERE_MS: u64 = 2 * DAY_MS;
 
 fn round(x: f64, places: i32) -> f64 {
     (x * 10f64.powi(places)).round() / 10f64.powi(places)
@@ -528,7 +555,8 @@ fn build(
         };
         let s = &a.session;
         let kwh = s.energy_kwh().unwrap_or(0.0);
-        let pack = a.charge.as_ref().and_then(|c| c.energy_added_kwh);
+        // (every charge of the session's car: a car asleep in the middle has it in parts)
+        let pack = a.charges.iter().filter_map(|c| c.energy_added_kwh).reduce(|x, y| x + y);
         let c = cost(e, a, kwh);
         totals.add(kwh, pack, c.as_ref());
         match mine {
