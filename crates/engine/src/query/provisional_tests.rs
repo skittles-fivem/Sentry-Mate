@@ -17,6 +17,7 @@ struct Kit {
     e: Engine,
     car: CarId,
     other: CarId,
+    _rt: tokio::runtime::Runtime,
 }
 
 fn kit() -> Kit {
@@ -45,7 +46,11 @@ fn kit() -> Kit {
     };
     let (car, other) = (new_car("Under way"), new_car("Someone else's"));
     let e = Engine::new(db, ingest::Store::new(data.join("can"), v), crate::Options::default());
-    Kit { _dir: dir, e, car, other }
+    // a runtime for the queries, as a started engine has (a charges list reads the keys' chains on it), without the
+    // engine's own work
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    *crate::lock(&e.inner.handle) = Some(rt.handle().clone());
+    Kit { _dir: dir, e, car, other, _rt: rt }
 }
 
 /// The car's Now at `at` (driving, or charging) and the fast path's view of its seconds from `start` to `at`.
@@ -61,7 +66,11 @@ fn under_way(k: &Kit, driving: bool, start: u64, at: u64) {
     let samples: Vec<Sample> = (start..=at).step_by(MIN as usize).chain([at]).map(second).collect();
     let now = Now { car: k.car, at_ms: at, state: Some(State::Online), driving, sample: second(at), ..Now::default() };
     k.e.db().set_now(now).unwrap();
-    k.e.inner.live.note_activity(k.car, Input::Smo, &samples, at);
+    // each second as it came, the car's Now then being that second (seconds more than `OLD_LOG_MS` older than the
+    // Now they come with say nothing new: a charge longer than that told in one go would start late)
+    for s in &samples {
+        k.e.inner.live.note_activity(k.car, Input::Smo, std::slice::from_ref(s), s.t_ms);
+    }
 }
 
 fn drive(car: CarId, start: u64, end: u64) -> Drive {
