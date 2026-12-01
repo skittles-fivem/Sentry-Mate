@@ -17,6 +17,8 @@ struct Seeded {
     data: std::path::PathBuf,
     car: String,
     id: CarId,
+    /// Every car seeded (`id` is the first).
+    ids: Vec<CarId>,
     from: u64,
     _dir: tempfile::TempDir,
 }
@@ -80,6 +82,16 @@ async fn seeded_then(damage: impl FnOnce(&std::path::Path, CarId)) -> Seeded {
 }
 
 async fn seeded_or(damage: Option<impl FnOnce(&std::path::Path, CarId)>) -> Seeded {
+    let damage = damage.map(|d| move |data: &std::path::Path, ids: &[CarId]| d(data, ids[0]));
+    seeded_fleet(&[0], damage).await
+}
+
+/// [`seeded_then`] for two cars (made with the scenario's car numbers 0 and 2): `damage` gets both their ids.
+async fn seeded_two_then(damage: impl FnOnce(&std::path::Path, &[CarId])) -> Seeded {
+    seeded_fleet(&[0, 2], Some(damage)).await
+}
+
+async fn seeded_fleet(nums: &[u32], damage: Option<impl FnOnce(&std::path::Path, &[CarId])>) -> Seeded {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
@@ -90,30 +102,40 @@ async fn seeded_or(damage: Option<impl FnOnce(&std::path::Path, CarId)>) -> Seed
     let engine = Engine::new(db.clone(), store.clone(), engine::Options { workers: 2, ..engine::Options::default() });
     let judge = ingest::Judge::new(store.clone()).on_judged(engine.listener());
     engine.start().unwrap();
-    let sc = synth::Scenario::new(11).days(1).rates(synth::Rates::Light).with_trouble(true);
-    let from = sc.start_ms;
-    for log in sc.logs() {
-        put(&store, &judge, &log.name, &log.bytes).await;
-        put(&store, &judge, &log.sidecar_name(), &log.sidecar_bytes()).await;
+    let mut from = 0;
+    for n in nums {
+        let sc = synth::Scenario::new(11).days(1).rates(synth::Rates::Light).with_trouble(true).car(*n);
+        // (a new key whose logs name another VIN prefix makes a car of its own: the other cars are Model 3s)
+        let sc = if *n != 0 { sc.model(synth::CarModel::Three) } else { sc };
+        from = sc.start_ms;
+        for log in sc.logs() {
+            put(&store, &judge, &log.name, &log.bytes).await;
+            put(&store, &judge, &log.sidecar_name(), &log.sidecar_bytes()).await;
+        }
     }
     engine.idle().await;
-    let cars = engine::query::all_cars(&engine).unwrap();
-    assert_eq!(cars.len(), 1, "{cars:?}");
-    let id = cars[0];
-    // a made-up imported drive a minute after the first CAN drive began (inside the CAN history)
-    let paging = engine::query::Paging::first(1);
-    let first = tokio::task::block_in_place(|| {
-        engine::query::drives::drives(&engine, id, &Default::default(), &paging).unwrap().body.items
-    });
-    let at = first.first().map_or(from + 2 * 3_600_000, |d| d.start_ms + 60_000);
-    db.upsert(id, &[imported_drive(id, at)]).unwrap();
+    let mut ids = engine::query::all_cars(&engine).unwrap();
+    ids.sort();
+    assert_eq!(ids.len(), nums.len(), "{ids:?}");
+    let id = ids[0];
+    for car in &ids {
+        // a made-up imported drive a minute after the first CAN drive began (inside the CAN history)
+        let paging = engine::query::Paging::first(1);
+        let first = tokio::task::block_in_place(|| {
+            engine::query::drives::drives(&engine, *car, &Default::default(), &paging).unwrap().body.items
+        });
+        let at = first.first().map_or(from + 2 * 3_600_000, |d| d.start_ms + 60_000);
+        db.upsert(*car, &[imported_drive(*car, at)]).unwrap();
+    }
     let (engine, db) = match damage {
         None => (engine, db),
         Some(damage) => {
             // the files as an idle server leaves them (each table and each day one sealed file), then the restart
-            db.settle(id, u64::MAX).unwrap();
+            for car in &ids {
+                db.settle(*car, u64::MAX).unwrap();
+            }
             drop((engine, db));
-            damage(&data, id);
+            damage(&data, &ids);
             let db = db::Db::open(&data, v, db::Options::default()).unwrap();
             let opts = engine::Options { workers: 2, ..engine::Options::default() };
             let engine = Engine::new(db.clone(), store.clone(), opts);
@@ -124,7 +146,7 @@ async fn seeded_or(damage: Option<impl FnOnce(&std::path::Path, CarId)>) -> Seed
     };
     let (e2, d2) = (engine.clone(), db.clone());
     let s = TestServer::start_with(move |b| b.cars(Arc::new(EngineCars(d2))).service(Arc::new(e2))).await;
-    Seeded { s, engine, db, data, car: format!("c{id}"), id, from, _dir: dir }
+    Seeded { s, engine, db, data, car: format!("c{id}"), id, ids, from, _dir: dir }
 }
 
 async fn ok(c: &mut Client, path: &str) -> Value {
@@ -1124,6 +1146,52 @@ async fn a_damaged_table_is_said_in_a_notice_with_what_to_do() {
     assert!(said[0].contains("1 thing could not be recovered"), "{said:#?}");
     web::resources::full_rebuild::watch_once(&k.s.app);
     assert_eq!(entries_of(&k.s.app, "table-repaired").len(), 1, "written once");
+}
+
+/// Two cars each have a damaged drives table: an admin of one car is told only of that car's file (the other car's
+/// file and id are nowhere in what they get), and the full admin is told of both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admin_of_some_cars_is_told_only_of_their_damaged_files() {
+    let k = seeded_two_then(|data, ids| {
+        for id in ids {
+            cut(&data.join("db/cars").join(id.to_string()).join("drives.snap"));
+        }
+    })
+    .await;
+    let (a, b) = (k.ids[0], k.ids[1]);
+    let mut admin = k.s.admin().await;
+    // the damage is found when a page reads the file
+    for id in [a, b] {
+        let r = admin.get(&format!("/api/v1/cars/c{id}/drives")).await;
+        assert_eq!(r.status, 500, "{}", r.text());
+    }
+    let files_of = |notices: &Value| -> Vec<String> {
+        let n = notices["items"].as_array().unwrap().iter().find(|n| n["code"] == "data_damaged").expect("a notice");
+        n["detail"]["files"].as_array().unwrap().iter().map(|f| f["file"].as_str().unwrap().to_string()).collect()
+    };
+    let file = |id: CarId| format!("db/cars/{id}/drives.snap");
+
+    let mut both = files_of(&ok(&mut admin, "/api/v1/notices").await);
+    both.sort();
+    assert_eq!(both, vec![file(a), file(b)]);
+
+    for (mine, other) in [(a, b), (b, a)] {
+        let mut limited = k.s.admin_of(&mut admin, &[mine]).await;
+        let notices = ok(&mut limited, "/api/v1/notices").await;
+        assert_eq!(files_of(&notices), vec![file(mine)], "{notices}");
+        let text = notices.to_string();
+        // (the next admin is made under the same name)
+        let all = admin.get("/api/v1/accounts").await.json();
+        let fleet = all["items"].as_array().unwrap().iter().find(|a| a["name"] == "fleet").unwrap()["id"].clone();
+        let r = admin
+            .delete(
+                &format!("/api/v1/accounts/{}", fleet.as_str().unwrap()),
+                json!({ "confirm_password": web::testkit::ADMIN_PASSWORD }),
+            )
+            .await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert!(!text.contains(&file(other)) && !text.contains(&format!("\"c{other}\"")), "{text}");
+    }
 }
 
 /// An admin's repair (`POST /cars/{car}/repair`): the table is mended in the background and the rebuild that makes
