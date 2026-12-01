@@ -119,7 +119,7 @@ pub(crate) fn merge_points<P: db::Point>(old: Vec<P>, new: &[P]) -> Vec<P> {
 }
 
 /// Whether a log's own frames name another car than the one whose VIN came from frames.
-fn other_vin(c: &Car, seen: Option<&VinInfo>) -> bool {
+pub(crate) fn other_vin(c: &Car, seen: Option<&VinInfo>) -> bool {
     match (&c.vin, seen) {
         (Some(have), Some(v)) => have.via != 0 && v.via != 0 && have.vin_prefix != v.vin_prefix,
         _ => false,
@@ -522,7 +522,9 @@ impl Engine {
         let _held = self.lock_live(car, &l);
         let name = self.take_told(key).unwrap_or_else(|| name.to_string());
         let _hot = crate::hot::Keep::new(self);
-        self.log_locked(car, key, &name, false, true)
+        // (the live fast path's reading of the log, when it made one: not decoded again)
+        let read = self.inner.live.take_reading(&name);
+        self.log_read(car, key, &name, false, true, read)
     }
 
     /// The first log of `key` told and not yet taken (see `Inner::told`).
@@ -856,9 +858,23 @@ impl Engine {
     /// (by default SMO's over the API's) beats the lower one's for a minute (the API's time lags). The charge's kind and power (and its phases, current limit and its source, and the time to full) go once
     /// the newest values say the car is not charging, or it drives.
     pub(crate) fn note_now_from(&self, car: CarId, samples: &[Sample], input: Input) -> Result<()> {
+        let l = self.now_lock(car);
+        let _now = lock(&l);
+        self.note_now_locked(car, samples, input, false)
+    }
+
+    /// [`Self::note_now_from`] for the live fast path ([`crate::live`]): straight into the stored Now, never into
+    /// the Now a rebuild holds (that one is written later, and only where it is newer).
+    pub(crate) fn note_now_live(&self, car: CarId, samples: &[Sample], input: Input) -> Result<()> {
+        let l = self.now_lock(car);
+        let _now = lock(&l);
+        self.note_now_locked(car, samples, input, true)
+    }
+
+    fn note_now_locked(&self, car: CarId, samples: &[Sample], input: Input, live: bool) -> Result<()> {
         let Some(last) = samples.last() else { return Ok(()) };
         let db = &self.inner.db;
-        let held = lock(&self.inner.now_held).as_ref().map(|h| h.get(&car).cloned());
+        let held = if live { None } else { lock(&self.inner.now_held).as_ref().map(|h| h.get(&car).cloned()) };
         let kept = match held {
             Some(Some(n)) => Some(n),
             _ => db.entry(car)?.and_then(|e| e.summary.now),
@@ -941,7 +957,7 @@ impl Engine {
         records::put_now_at(db, car, &at)?;
         records::put_now_from(db, car, &from)?;
         // a full rebuild's day of logs: held, written with the day's records (as `set_now`, the newer one kept)
-        let mine = self.holds_for(car);
+        let mine = !live && self.holds_for(car);
         if let Some(h) = lock(&self.inner.now_held).as_mut().filter(|_| mine) {
             if kept.as_ref().is_none_or(|k| k.at_ms <= now.at_ms) {
                 h.insert(car, now);

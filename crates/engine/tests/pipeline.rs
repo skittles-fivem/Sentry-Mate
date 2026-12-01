@@ -1818,7 +1818,13 @@ fn a_rebuild_sends_the_newest_values_once_a_second_and_the_last_at_its_end() {
         assert!(windows >= 30, "{windows} windows");
         // (the clock stood still: logs told outside a rebuild are not held back)
         let live = nows(&mut rx);
-        assert_eq!(live.len() as u64, windows, "a newest-values event for every window of the live logs");
+        // (each live log's newest values go out twice: as soon as it arrives, from the live fast path, and once its
+        // window is rebuilt)
+        assert!(
+            live.len() as u64 >= windows && live.len() as u64 <= windows + 40,
+            "a newest-values event for every window of the live logs and every log: {} for {windows}",
+            live.len()
+        );
 
         // the clock standing still: the first window's, then the one the rebuild's end sends
         let before = k.engine.stats().windows_rebuilt;
@@ -2337,4 +2343,88 @@ fn a_repair_no_rebuild_follows_is_ended_and_says_so() {
         assert!(r.notes.iter().any(|n| n.contains("did not end")), "{:?}", r.notes);
         assert!(!r.lost.iter().any(|l| l.what == "drives made from logs" && !l.why.contains("did not end")), "{r:#?}");
     });
+}
+
+/// The live fast path: a log uploaded while long work holds the car's lock reaches the car's Now and the live stream
+/// within a second or two, not when the work lets go; the history's later pass over it moves nothing back.
+#[test]
+fn a_new_log_reaches_the_now_at_once_while_long_work_holds_the_car() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send(&k, 0).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let before = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap().at_ms.unwrap();
+        let mut events = k.engine.subscribe();
+        // long work of the car: its lock held for 8 s
+        let e = k.engine.clone();
+        let hold = std::thread::spawn(move || e.hold_car_lock_for_tests(car, std::time::Duration::from_secs(8)));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let began = std::time::Instant::now();
+        send(&k, 1).await;
+        let at = loop {
+            let left = std::time::Duration::from_secs(5).saturating_sub(began.elapsed());
+            match tokio::time::timeout(left, events.recv()).await {
+                Ok(Ok(engine::Event::Now { car: c, now })) if c == car && now.at_ms > Some(before) => {
+                    break now.at_ms.unwrap();
+                }
+                Ok(_) => {}
+                Err(_) => panic!("no newer Now on the live stream within 5 s"),
+            }
+        };
+        let took = began.elapsed();
+        eprintln!("upload to the live Now on the stream: {took:?}");
+        assert!(took < std::time::Duration::from_secs(2), "the live Now took {took:?}");
+        assert!(!hold.is_finished(), "the car's lock is still held");
+        assert!(at >= T0_MS + 60_000, "the new log's time: {at}");
+        // the Now read (as /now and the Stream Deck read it) shows it too, with when it arrived
+        let n = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+        assert_eq!(n.at_ms, Some(at));
+        assert!(n.received_ms.is_some_and(|r| r + 5_000 > engine_now()), "{:?}", n.received_ms);
+        let s = k.engine.live_stats();
+        assert!(s.logs_read >= 1 && s.last_log_ms.is_some_and(|ms| ms < 2_000), "{s:?}");
+        tokio::task::block_in_place(|| hold.join().unwrap());
+        k.engine.idle().await;
+        // the history's pass: the same Now, and the log decoded once
+        let after = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+        assert_eq!(after.at_ms, Some(at));
+        assert_eq!(k.engine.stats().logs_decoded, 2);
+        assert_eq!(k.engine.stats().failures, 0, "{:?}", k.engine.stats().last_error);
+    });
+}
+
+/// An API input's newest values reach the Now while long work holds the car's lock.
+#[test]
+fn an_api_reading_reaches_the_now_at_once_while_long_work_holds_the_car() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send(&k, 0).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let hold = std::thread::spawn(move || e.hold_car_lock_for_tests(car, std::time::Duration::from_secs(6)));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let t = T0_MS + 10 * 60_000;
+        let s = model::Sample { t_ms: t, outside_temp_c: Some(-3.5), ..model::Sample::default() };
+        let began = std::time::Instant::now();
+        k.engine.feed_points(model::Input::TeslaApi, car, vec![s], Vec::new());
+        let n = loop {
+            let n = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+            if n.at_ms == Some(t) {
+                break n;
+            }
+            assert!(began.elapsed() < std::time::Duration::from_secs(2), "the API's value took too long");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert!(!hold.is_finished());
+        assert_eq!(n.outside_c.map(|v| v.value), Some(-3.5));
+        tokio::task::block_in_place(|| hold.join().unwrap());
+        k.engine.idle().await;
+    });
+}
+
+fn engine_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
 }
