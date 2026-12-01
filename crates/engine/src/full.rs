@@ -611,6 +611,12 @@ impl FullRecord {
     pub(crate) fn mend_parts(&mut self) {
         // (a run of one car: its counts are the car's own)
         let one_car = !self.all && self.cars.len() == 1;
+        if self.parts.is_empty() && self.running() && self.car_base_days == 0 {
+            // the days the cars before the one under way counted (kept by the server before only as its step's
+            // start): from its step's start before its switch, none known of it once switching (its own days then 0,
+            // never the cars' before it)
+            self.car_base_days = if self.phase == Phase::Switching { self.days_done } else { self.base_days };
+        }
         while self.parts.len() < self.cars.len() {
             let i = self.parts.len();
             let status = if i < self.index {
@@ -3079,6 +3085,29 @@ mod tests {
         assert_eq!(r.parts[0].end.map(|e| (e.status, e.logs_done, e.logs_failed)), Some((FullStatus::Done, 40, 1)));
         let r = old(vec![5, 6]);
         assert!(r.parts.iter().all(|p| p.audited_end) && !r.audited(), "the run's own entry is owed alone");
+    }
+
+    /// A run kept by the server before cars had parts, under way at its second car: that car's end counts its own
+    /// days, not the first car's too.
+    #[test]
+    fn an_old_run_under_way_counts_the_days_of_its_car_under_way_alone() {
+        let mut r = FullRecord::begin(
+            1,
+            vec![(5, Vec::new()), (6, Vec::new())],
+            false,
+            Reason::Owner,
+            None,
+            None,
+            "v".into(),
+            10,
+        );
+        // car 5 done with its 30 days, car 6 in its days step (4 of its 20 so far), as the old server kept it
+        (r.index, r.phase, r.days_done, r.days_total, r.base_days) = (1, Phase::Days, 34, 50, 30);
+        r.parts.clear();
+        r.mend_parts();
+        r.days_done = 50;
+        r.next_car_at(100);
+        assert_eq!(r.parts[1].end.map(|e| (e.days_done, e.days_total)), Some((20, 20)));
     }
 
     #[test]
