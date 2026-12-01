@@ -2389,7 +2389,16 @@ fn a_new_log_reaches_the_now_at_once_while_long_work_holds_the_car() {
         let n = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
         assert_eq!(n.at_ms, Some(at));
         assert!(n.received_ms.is_some_and(|r| r + 5_000 > engine_now()), "{:?}", n.received_ms);
-        let s = k.engine.live_stats();
+        // (the fast path notes how long the log took just after it sends the Now: on a slow machine the test can
+        // read the stats between the two, so it waits a moment for them)
+        let waited = std::time::Instant::now();
+        let s = loop {
+            let s = k.engine.live_stats();
+            if s.last_log_ms.is_some() || waited.elapsed() > std::time::Duration::from_secs(5) {
+                break s;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
         assert!(s.logs_read >= 1 && s.last_log_ms.is_some_and(|ms| ms < 2_000), "{s:?}");
         tokio::task::block_in_place(|| hold.join().unwrap());
         k.engine.idle().await;
