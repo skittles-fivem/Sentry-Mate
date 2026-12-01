@@ -620,6 +620,47 @@ pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<Stat
     Ok(StateNow { state, spans, drive, charge, provisional, since_ms })
 }
 
+/// A drive or charge under way that the history has no row of yet ([`provisional_of`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Provisional {
+    pub activity: crate::live::Activity,
+    /// The time of the car's Now (its newest values).
+    pub at_ms: u64,
+    /// The odometer of the car's Now (the distance so far, from the activity's start).
+    pub odometer_km: Option<f64>,
+}
+
+/// The drive (`doing`: driving) or charge under way that the history has no row of yet, as the car's Now shows it
+/// ([`StateNow::provisional`]): what the first page of the drives or charges list shows meanwhile. `None` also once
+/// the history's newest live row of that kind reaches into it (the car's work caught up part way: that row is the
+/// list's, never both), and while the car's Now is stale (its data stopped over [`STALE_MS`] ago: the history gets
+/// to its logs long before that, and a list never shows a drive "under way" whose data stopped).
+pub(crate) fn provisional_of(e: &Engine, car: CarId, doing: crate::live::Doing) -> QResult<Option<Provisional>> {
+    let db = e.db();
+    let n = db.entry(car)?.and_then(|x| x.summary.now);
+    let at = n.as_ref().map_or(0, |n| n.at_ms);
+    // (the quick look first: most cars have no drive or charge under way the history lacks)
+    if e.inner.live.activity(car, at).is_none_or(|a| a.doing != doing) {
+        return Ok(None);
+    }
+    if now_ms().saturating_sub(at) > STALE_MS {
+        return Ok(None);
+    }
+    let Some(activity) = state_now(e, car, n.as_ref())?.provisional.filter(|a| a.doing == doing) else {
+        return Ok(None);
+    };
+    let q = db::Query { source: Some(Source::Live), ..db::Query::default().limit(1) };
+    let newest_end = match doing {
+        crate::live::Doing::Driving => db.list::<Drive>(car, &q)?.items.into_iter().next().map(|d| d.end_ms),
+        crate::live::Doing::Charging => db.list::<model::Charge>(car, &q)?.items.into_iter().next().map(|c| c.end_ms),
+    };
+    if newest_end.is_some_and(|end| end >= activity.start_ms) {
+        return Ok(None);
+    }
+    let odometer_km = possible_odometer(n.and_then(|n| n.sample.odometer_km));
+    Ok(Some(Provisional { activity, at_ms: at, odometer_km }))
+}
+
 /// No car reads past 2,000,000 km: a Now kept before the CAN odometer's "not available" (4,294,967 km) was read as
 /// such shows no odometer rather than that.
 fn possible_odometer(km: Option<f64>) -> Option<f64> {

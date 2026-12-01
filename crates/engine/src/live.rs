@@ -96,6 +96,8 @@ pub(crate) struct Activity {
     /// The newest second that showed it.
     pub(crate) last_ms: u64,
     pub(crate) start_odometer_km: Option<f64>,
+    /// The inputs whose values showed it (where a row made from it says its data came from).
+    pub(crate) inputs: model::Inputs,
 }
 
 /// What a second shows the car doing: driving (in D, R or N, or moving), charging, neither, or nothing said.
@@ -143,9 +145,9 @@ impl Live {
         lock(&self.activity).get(&car).filter(|a| a.last_ms.saturating_add(120_000) >= at_ms).cloned()
     }
 
-    /// Follows what the car does from its newest seconds (`samples`, oldest first; those before what was seen, or
-    /// more than [`OLD_LOG_MS`] before the car's Now `at_ms`, say nothing new).
-    pub(crate) fn note_activity(&self, car: CarId, samples: &[Sample], at_ms: u64) {
+    /// Follows what the car does from its newest seconds (`samples` of `input`, oldest first; those before what was
+    /// seen, or more than [`OLD_LOG_MS`] before the car's Now `at_ms`, say nothing new).
+    pub(crate) fn note_activity(&self, car: CarId, input: Input, samples: &[Sample], at_ms: u64) {
         let mut m = lock(&self.activity);
         let mut a = m.remove(&car);
         let seen = a.as_ref().map_or(0, |a| a.last_ms);
@@ -160,10 +162,19 @@ impl Live {
                 (Some(mut a), Some(d)) if a.doing == d && s.t_ms <= a.last_ms.saturating_add(120_000) => {
                     a.last_ms = s.t_ms;
                     a.start_odometer_km = a.start_odometer_km.or(s.odometer_km);
+                    a.inputs.insert(input);
                     Some(a)
                 }
                 (_, Some(d)) => {
-                    Some(Activity { doing: d, start_ms: s.t_ms, last_ms: s.t_ms, start_odometer_km: s.odometer_km })
+                    let mut inputs = model::Inputs::NONE;
+                    inputs.insert(input);
+                    Some(Activity {
+                        doing: d,
+                        start_ms: s.t_ms,
+                        last_ms: s.t_ms,
+                        start_odometer_km: s.odometer_km,
+                        inputs,
+                    })
                 }
                 (_, None) => None,
             };

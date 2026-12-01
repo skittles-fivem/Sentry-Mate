@@ -14,6 +14,9 @@ use std::collections::BinaryHeap;
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct DriveFlags {
     pub in_progress: bool,
+    /// A drive under way that the history has no row of yet (its logs wait for the car's work): shown from the car's
+    /// newest values on the list's first page only, with no detail page and none of the figures the row will have.
+    pub provisional: bool,
     /// How long the drive has no data (stretches between its samples longer than [`gap_limit`] where the records say
     /// logs are missing, failed their check, paused or lost frames): the same in the list and the detail.
     pub gap_ms: u64,
@@ -181,6 +184,71 @@ pub(crate) fn view(c: &Car, d: &Drive, x: &Ctx) -> DriveView {
         flags: DriveFlags { in_progress: live, ..DriveFlags::default() },
         purpose: None,
     }
+}
+
+/// The row of a drive under way that the history has no row of yet ([`super::now::provisional_of`]): the id its row
+/// will get (from where it starts), its start, the time and the odometer distance so far, and where its values came
+/// from. Nothing else is known yet, so every other figure is null (never a guess).
+pub(crate) fn provisional_view(c: &Car, p: &super::now::Provisional, x: &Ctx) -> DriveView {
+    let a = &p.activity;
+    let distance = p.odometer_km.zip(a.start_odometer_km).map(|(now, start)| (now - start).max(0.0));
+    DriveView {
+        id: timeline::drive_id(c.id, a.start_ms).to_string(),
+        car: CarRef(c.id),
+        time_zone: c.time_zone.clone(),
+        start_ms: a.start_ms,
+        end_ms: None,
+        duration_ms: x.now_ms.max(p.at_ms).saturating_sub(a.start_ms),
+        start: where_of(&x.places, None, None, None, None),
+        end: where_of(&x.places, None, None, None, Some("Driving now")),
+        start_odometer_km: r(a.start_odometer_km, 3),
+        end_odometer_km: None,
+        distance_km: r(distance, 3),
+        speed_avg_kph: None,
+        speed_max_kph: None,
+        power_max_kw: None,
+        power_min_kw: None,
+        energy_kwh: None,
+        energy_basis: if a.inputs.is_empty() || a.inputs.contains(model::Input::Smo) {
+            "measured"
+        } else {
+            "estimated"
+        },
+        regen_kwh: None,
+        wh_per_km: None,
+        efficiency_pct: None,
+        start_soc_pct: None,
+        end_soc_pct: None,
+        start_range_km: None,
+        end_range_km: None,
+        outside_avg_c: None,
+        cabin_avg_c: None,
+        climb_m: None,
+        descent_m: None,
+        hvac_kwh: None,
+        from: super::Sources::of(Source::Live, a.inputs),
+        value_sources: Default::default(),
+        flags: DriveFlags { in_progress: true, provisional: true, ..DriveFlags::default() },
+        purpose: None,
+    }
+}
+
+/// The provisional row ([`provisional_view`]) of the car's drive under way, when it passes the list's filters: its
+/// start in the period, its inputs those `source=` asks for, and every other filter.
+fn provisional_row(e: &Engine, c: &Car, q: &DrivesQuery) -> QResult<Option<DriveView>> {
+    let Some(p) = super::now::provisional_of(e, c.id, crate::live::Doing::Driving)? else { return Ok(None) };
+    let x = ctx(e, c)?;
+    let f = Filter::new(q, &x.places)?;
+    let (a, b) = q.period.bounds()?;
+    let (start, inputs) = (p.activity.start_ms, p.activity.inputs);
+    if !(a..b).contains(&start) || f.source.is_some_and(|s| !s.keeps(Source::Live, inputs)) {
+        return Ok(None);
+    }
+    if !Shown::new(e, c.id, f.source)?.keep(Source::Live, inputs, start) {
+        return Ok(None);
+    }
+    let v = provisional_view(c, &p, &x);
+    Ok(f.keeps(&v).then_some(v))
 }
 
 /// [`view`] of a drive with the values the chosen import fills where the live row has none ([`super::gapfill`]),
@@ -723,8 +791,15 @@ pub fn drives(e: &Engine, car: CarId, q: &DrivesQuery, paging: &Paging) -> QResu
     let desc = super::parse_dir(q.dir.as_deref(), true)?;
     let limit = paging.limit()?;
     let sig = format!("drives|{car}|{}|{q:?}", q.period.sig());
-    let mut best = Best::new(limit + 1, desc, super::read_after(paging, &sig)?);
+    let after = super::read_after(paging, &sig)?;
+    let first_page = after.is_none();
+    let mut best = Best::new(limit + 1, desc, after);
     let summary = pass(e, &c, q, desc, |key, v| best.offer(key, v))?;
+    // the drive under way the history has no row of yet: on the first page only, ranked as any row (the summary
+    // counts the history's rows alone)
+    if first_page && let Some(v) = provisional_row(e, &c, q)? {
+        best.offer(sort_key(sort_of(q)?, &v, desc), v);
+    }
     let (items, next) = page_of(best, limit, &sig)?;
     Ok(scoped(&c, DrivesPage { items, next, summary }))
 }

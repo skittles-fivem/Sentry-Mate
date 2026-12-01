@@ -34,6 +34,8 @@ pub(crate) mod odometer;
 pub mod pack_logs;
 pub mod parked;
 pub mod places;
+#[cfg(test)]
+mod provisional_tests;
 pub mod published;
 pub mod reports;
 pub(crate) mod screen_first;

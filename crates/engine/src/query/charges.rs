@@ -53,6 +53,10 @@ pub struct PricePerKwh {
 pub struct ChargeFlags {
     pub in_progress: bool,
     pub gap_ms: u64,
+    /// A charge under way that the history has no row of yet (its logs wait for the car's work): shown from the car's
+    /// newest values on the list's first page only, with no detail page, no cost and none of the figures the row
+    /// will have.
+    pub provisional: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -581,8 +585,77 @@ fn view_with(c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> ChargeV
         from: super::Sources::of(ch.source, ch.inputs),
         value_sources: Default::default(),
         has_gaps: false,
-        flags: ChargeFlags { in_progress: live, gap_ms: 0 },
+        flags: ChargeFlags { in_progress: live, gap_ms: 0, provisional: false },
     }
+}
+
+/// The row of a charge under way that the history has no row of yet ([`super::now::provisional_of`]): the id its row
+/// will get (from where it starts), its start, the time charging so far, and where its values came from. Nothing
+/// else is known yet (no energy, power, level, place or cost), so every other figure is null (never a guess).
+pub(crate) fn provisional_view(c: &Car, p: &super::now::Provisional) -> ChargeView {
+    let a = &p.activity;
+    ChargeView {
+        id: timeline::charge_id(c.id, a.start_ms).to_string(),
+        car: CarRef(c.id),
+        time_zone: c.time_zone.clone(),
+        start_ms: a.start_ms,
+        end_ms: None,
+        charging_ms: p.at_ms.saturating_sub(a.start_ms),
+        plugged_ms: None,
+        kind: None,
+        kind_inferred: false,
+        kind_note: None,
+        fast_charger: None,
+        place: None,
+        address: Address::default(),
+        position: None,
+        odometer_km: None,
+        energy_added_kwh: None,
+        energy_note: None,
+        energy_grid_kwh: None,
+        dc_inlet_kwh: None,
+        losses_kwh: None,
+        efficiency_pct: None,
+        efficiency_note: None,
+        cost: None,
+        price_per_kwh: None,
+        start_soc_pct: None,
+        end_soc_pct: None,
+        start_range_km: None,
+        end_range_km: None,
+        range_added_km: None,
+        range_per_hour_km: None,
+        power_max_kw: None,
+        power_avg_kw: None,
+        power_avg_note: None,
+        outside_avg_c: None,
+        battery_avg_c: None,
+        from: super::Sources::of(Source::Live, a.inputs),
+        value_sources: Default::default(),
+        has_gaps: false,
+        flags: ChargeFlags { in_progress: true, gap_ms: 0, provisional: true },
+    }
+}
+
+/// The provisional row ([`provisional_view`]) of `car`'s charge under way, when it passes the list's filters: its
+/// start in the period, its inputs those `source=` asks for, and every other filter (it has no place, so a place
+/// filter never keeps it; its kind is unknown).
+fn provisional_row(e: &Engine, car: CarId, flt: &Filter) -> QResult<Option<ChargeView>> {
+    let Some(p) = super::now::provisional_of(e, car, crate::live::Doing::Charging)? else { return Ok(None) };
+    let (a, b) = flt.q.period.bounds()?;
+    let (start, inputs) = (p.activity.start_ms, p.activity.inputs);
+    if !(a..b).contains(&start) || flt.source.is_some_and(|s| !s.keeps(Source::Live, inputs)) {
+        return Ok(None);
+    }
+    let kinds = flt.q.kind.as_deref().filter(|k| !k.is_empty());
+    if flt.places.is_some() || kinds.is_some_and(|k| !k.split(',').any(|w| w == "unknown")) {
+        return Ok(None);
+    }
+    if !Shown::new(e, car, flt.source)?.keep(Source::Live, inputs, start) {
+        return Ok(None);
+    }
+    let v = provisional_view(&car_of(e, car)?, &p);
+    Ok(flt.matches(&v).then_some(v))
 }
 
 /// Why a charge's energies are not compared ([`ChargeView::efficiency_note`]).
@@ -983,7 +1056,8 @@ impl HoleWindow {
 /// day of each other, so a page costs about the records of the days it shows.
 fn mark_gaps(e: &Engine, rows: &mut [ChargeView]) -> QResult<()> {
     let mut by_car: BTreeMap<CarId, Vec<usize>> = BTreeMap::new();
-    for (i, v) in rows.iter().enumerate() {
+    // (a provisional row's stretch is not in the records yet: it has no gaps to show)
+    for (i, v) in rows.iter().enumerate().filter(|(_, v)| !v.flags.provisional) {
         by_car.entry(v.car.0).or_default().push(i);
     }
     for (car, mut idx) in by_car {
@@ -1165,11 +1239,22 @@ pub fn charges(e: &Engine, cars: &[CarId], q: &ChargesQuery, paging: &Paging) ->
     let after = read_cursor(paging, &sig)?;
     let mut acc = Acc::default();
     let mut best = Best::new(limit, desc, after);
+    let first_page = after.is_none();
     each_view(e, cars, &flt, desc, |c, ch, v| {
         acc.add(&v);
         best.offer((sort_key(sort, &v), c.id, ch.id), v);
         Ok(true)
     })?;
+    // each car's charge under way the history has no row of yet: on the first page only, ranked as any row (the
+    // totals count the history's rows alone). `cars` are the cars the account sees.
+    if first_page {
+        for &car in cars {
+            if let Some(v) = provisional_row(e, car, &flt)? {
+                let id = timeline::charge_id(car, v.start_ms);
+                best.offer((sort_key(sort, &v), car, id), v);
+            }
+        }
+    }
     let (mut items, last) = best.page();
     if !flt.gaps {
         mark_gaps(e, &mut items)?;
