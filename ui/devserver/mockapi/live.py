@@ -370,6 +370,9 @@ def _now_object(app, car_id, t):
         # the coolant at the battery's inlet: CAN only (0x321), a little under the pack while it is cooled
         "battery_inlet_c": None if seg.source != "can" or vals.get("battery_c") is None
         else W(round(vals["battery_c"] - (1.5 if driving else 0.5), 1), ts),
+        # the values Sentry Six Manager's Stream Deck plugin shows too (CAN only): the powertrain's coolant inlet, the
+        # drive units' power and stator temperatures, the 12 V system, and while driving the set speed and the limit
+        **_can_extras(seg.source == "can", driving, vals, ts),
         "setpoint_left_c": W(vals.get("setpoint_left_c"), ts), "setpoint_right_c": W(vals.get("setpoint_right_c"), ts),
         "lv_v": W(vals.get("lv_v"), ts),
         # the pack's voltage and current (the BMS on the CAN bus; current positive into the pack)
@@ -389,6 +392,29 @@ def _now_object(app, car_id, t):
         "software": software_at(app, h, ts),
     }
     return obj
+
+
+def _can_extras(can, driving, vals, ts):
+    """The Now's CAN-only values of the drive units, the 12 V system and the speeds (made-up, plausible figures)."""
+    keys = ("powertrain_inlet_c", "rear_motor_kw", "front_motor_kw", "rear_motor_c", "front_motor_c", "lv_dcdc_a",
+            "lv_dcdc_v", "lv_battery_a", "set_speed_kph", "speed_limit_kph")
+    if not can:
+        return dict.fromkeys(keys)
+    out = vals.get("outside_c")
+    power = vals.get("power_kw") or 0.0
+    warm = (out if out is not None else 15.0) + 4.0
+    return {
+        "powertrain_inlet_c": W(round(warm + (18.0 if driving else 2.0), 1), ts),
+        "rear_motor_kw": W(round(power * 0.7, 1) if driving else 0.0, ts),
+        "front_motor_kw": W(round(power * 0.3, 1) if driving else 0.0, ts),
+        "rear_motor_c": W(round(warm + (42.0 if driving else 6.0)), ts),
+        "front_motor_c": W(round(warm + (30.0 if driving else 4.0)), ts),
+        "lv_dcdc_a": W(24.5 if driving else 9.5, ts),
+        "lv_dcdc_v": W(14.1, ts),
+        "lv_battery_a": W(0.6 if driving else 0.1, ts),
+        "set_speed_kph": W(105.0, ts) if driving else None,
+        "speed_limit_kph": W(100.0, ts) if driving else None,
+    }
 
 
 def now_scene(obj, scene):
@@ -414,6 +440,10 @@ def now_scene(obj, scene):
              display_on=W(False, ts), accessory_power=W(False, ts), parking_brake=W(True, ts))
     # the battery's coolant inlet (0x321) is a vehicle-bus message too: current while that bus is awake
     obj["battery_inlet_c"] = W(18.5, ts)
+    # parked: the drive units still, no set speed or limit (the chassis bus sleeps)
+    obj.update(set_speed_kph=None, speed_limit_kph=None, rear_motor_kw=W(0.0, ts), front_motor_kw=W(0.0, ts),
+               rear_motor_c=W(22.0, ts), front_motor_c=W(20.0, ts), powertrain_inlet_c=W(19.5, ts),
+               lv_dcdc_a=W(9.5, ts), lv_dcdc_v=W(14.1, ts), lv_battery_a=W(0.1, ts))
     if scene == "asleep":
         obj.update(state="asleep", since_ms=gone, awake_reasons=[],
                    buses=[{"bus": "vehicle", "awake": False, "at_ms": gone}, {"bus": "chassis", "awake": False, "at_ms": gone}])
@@ -428,6 +458,9 @@ def now_scene(obj, scene):
         old(f)
         f.update(sentry=W(False, gone), sentry_event_guess=None)
         obj["battery_inlet_c"] = W(18.5, gone)
+        for k in ("rear_motor_kw", "front_motor_kw", "rear_motor_c", "front_motor_c", "powertrain_inlet_c", "lv_dcdc_a",
+                  "lv_dcdc_v", "lv_battery_a"):
+            obj[k]["at_ms"] = gone
     if scene == "never-seen":
         f.update(display_on=None, accessory_power=None, parking_brake=None)
         obj["battery_inlet_c"] = None

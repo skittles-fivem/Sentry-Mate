@@ -86,6 +86,10 @@ pub enum Field {
     BatteryTemp,
     /// The coolant at the battery's inlet (CAN only).
     BatteryInletTemp,
+    /// The coolant at the powertrain's inlet, the drive units' stator end windings (CAN only).
+    PowertrainInletTemp,
+    RearMotorTemp,
+    FrontMotorTemp,
     OutsideTemp,
     InsideTemp,
     TireFrontLeft,
@@ -196,7 +200,7 @@ pub enum Field {
 }
 
 impl Field {
-    pub const COUNT: usize = 86;
+    pub const COUNT: usize = 89;
     pub const ALL: [Field; Field::COUNT] = [
         Field::State,
         Field::Driving,
@@ -211,6 +215,9 @@ impl Field {
         Field::EnergyRemaining,
         Field::BatteryTemp,
         Field::BatteryInletTemp,
+        Field::PowertrainInletTemp,
+        Field::RearMotorTemp,
+        Field::FrontMotorTemp,
         Field::OutsideTemp,
         Field::InsideTemp,
         Field::TireFrontLeft,
@@ -302,6 +309,9 @@ impl Field {
             Field::EnergyRemaining => "energy_remaining",
             Field::BatteryTemp => "battery_temp",
             Field::BatteryInletTemp => "battery_inlet_temp",
+            Field::PowertrainInletTemp => "powertrain_inlet_temp",
+            Field::RearMotorTemp => "rear_motor_temp",
+            Field::FrontMotorTemp => "front_motor_temp",
             Field::OutsideTemp => "outside_temp",
             Field::InsideTemp => "inside_temp",
             Field::TireFrontLeft => "tire_pressure_fl",
@@ -476,6 +486,9 @@ pub fn field_payload(layout: &Layout, field: Field, now: &Now, place: Option<&st
         Field::EnergyRemaining => text(s.energy_remaining_kwh, 2),
         Field::BatteryTemp => text(s.battery_temp_c.map(|v| u.temperature(v)), 1),
         Field::BatteryInletTemp => text(x.battery_inlet_c.map(|v| u.temperature(v)), 1),
+        Field::PowertrainInletTemp => text(x.powertrain_inlet_c.map(|v| u.temperature(v)), 1),
+        Field::RearMotorTemp => text(x.rear_motor_c.map(|v| u.temperature(v)), 1),
+        Field::FrontMotorTemp => text(x.front_motor_c.map(|v| u.temperature(v)), 1),
         Field::OutsideTemp => text(s.outside_temp_c.map(|v| u.temperature(v)), 1),
         Field::InsideTemp => text(s.inside_temp_c.map(|v| u.temperature(v)), 1),
         Field::TireFrontLeft => tire(0),
@@ -891,7 +904,11 @@ pub(crate) mod tests {
                 charging: Some(false),
                 lv_voltage_v: Some(13.456),
                 tpms_bar: [Some(2.9), Some(2.875), None, Some(3.0)],
-                extra: model::SampleExtra { battery_inlet_c: Some(22.375), ..Default::default() },
+                extra: model::SampleExtra {
+                    battery_inlet_c: Some(22.375),
+                    rear_motor_c: Some(61.0),
+                    ..Default::default()
+                },
                 ..Sample::default()
             },
         }
@@ -918,6 +935,8 @@ pub(crate) mod tests {
         assert_eq!(p("energy_remaining").as_deref(), Some("58.12"));
         assert_eq!(p("battery_temp").as_deref(), Some("21"));
         assert_eq!(p("battery_inlet_temp").as_deref(), Some("22.4"));
+        assert_eq!(p("rear_motor_temp").as_deref(), Some("61"));
+        assert_eq!(p("front_motor_temp"), None, "not sent by the car: not published");
         assert_eq!(p("outside_temp").as_deref(), Some("-3.4"));
         assert_eq!(p("tire_pressure_fl").as_deref(), Some("2.9"));
         assert_eq!(p("tire_pressure_fr").as_deref(), Some("2.88"));

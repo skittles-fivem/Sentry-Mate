@@ -244,6 +244,8 @@ mod tests {
         // what each waiting car costs while the broker is away (`limits.max_pending_cars` of them at most)
         let size = std::mem::size_of::<NowItem>();
         eprintln!("a waiting state: {size} bytes plus the car's name and place");
-        assert!(size < 1100, "{size}");
+        // (about 1.2 kB since the drive units', 12 V and coolant values the Stream Deck shows joined the sample's
+        // extra values, from about 1.1 kB)
+        assert!(size < 1300, "{size}");
     }
 }

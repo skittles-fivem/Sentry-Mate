@@ -270,3 +270,52 @@ fn the_battery_coolant_inlet_and_sna_gives_none() {
     assert_eq!(s[&2].extra.battery_inlet_c, Some(23.625));
     assert_eq!(s[&7].extra.battery_inlet_c, None, "SNA is not a reading");
 }
+
+#[test]
+fn the_drive_units_the_12_v_system_the_powertrain_coolant_and_the_speeds_as_sentry_six_manager_reads_them() {
+    let mut b = Bench::new();
+    for s in 0..8 {
+        let t = f64::from(s) + 0.5;
+        // the powertrain's coolant inlet (2047, 215.875 °C, is SNA)
+        let pt = if s < 4 { 31.5 } else { 215.875 };
+        b.send(t, 0, 0x321, &[("VCFRONT_tempCoolantBatInlet", 23.625), ("VCFRONT_tempCoolantPTInlet", pt)]);
+        b.send(t, 0, 0x266, &[("RearPower266", 42.5)]);
+        b.send(t, 0, 0x2E5, &[("FrontPower2E5", -7.5)]);
+        // the drive units' debug page 72: the stator end windings
+        b.send(t, 0, 0x7D5, &[("DIR_statorEndWindingTemp", 61.0)]);
+        b.send(t, 0, 0x757, &[("DIF_statorEndWindingTemp", 48.0)]);
+        b.send(t, 0, 0x2B4, &[("PCS_dcdcLvBusVolt", 14.25), ("PCS_dcdcLvOutputCurrent", 21.5)]);
+        b.send(t, 0, 0x261, &[("v12vBattCurrent261", 1.25)]);
+        // the set speed (4095 is SNA) and the speed limit in the car's units: miles here
+        let set = if s < 4 { 104.6 } else { 409.5 };
+        b.send(t, 1, 0x2B9, &[("DAS_setSpeed", set)]);
+        b.send(t, 1, 0x399, &[("DAS_fusedSpeedLimit", 65.0)]);
+        b.send(t, 0, 0x293, &[("UI_distanceUnits", 1.0)]);
+    }
+    let s = b.finish();
+    let x = &s[&2].extra;
+    assert_eq!(x.powertrain_inlet_c, Some(31.5));
+    assert_eq!((x.rear_motor_kw, x.front_motor_kw), (Some(42.5), Some(-7.5)));
+    assert_eq!((x.rear_motor_c, x.front_motor_c), (Some(61.0), Some(48.0)));
+    assert_eq!((x.lv_dcdc_v, x.lv_dcdc_a, x.lv_battery_a), (Some(14.25), Some(21.5), Some(1.25)));
+    assert!((x.set_speed_kph.unwrap() - 104.6).abs() < 1e-9);
+    assert!((x.speed_limit_kph.unwrap() - 65.0 * 1.609_344).abs() < 1e-9, "65 mph");
+    let x = &s[&7].extra;
+    assert_eq!((x.powertrain_inlet_c, x.set_speed_kph), (None, None), "SNA is not a reading");
+}
+
+#[test]
+fn a_speed_limit_waits_for_the_cars_units() {
+    let mut b = Bench::new();
+    for s in 0..8 {
+        let t = f64::from(s) + 0.5;
+        b.send(t, 1, 0x399, &[("DAS_fusedSpeedLimit", 80.0)]);
+        b.send(t, 0, 0x321, &[("VCFRONT_tempCoolantBatInlet", 23.625)]);
+        if s >= 4 {
+            b.send(t, 0, 0x293, &[("UI_distanceUnits", 0.0)]);
+        }
+    }
+    let s = b.finish();
+    assert_eq!(s[&2].extra.speed_limit_kph, None, "kph or mph: not known yet");
+    assert_eq!(s[&6].extra.speed_limit_kph, Some(80.0));
+}

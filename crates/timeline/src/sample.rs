@@ -386,6 +386,18 @@ impl SampleBuilder {
             accessory_power: flag(Field::AccessoryPower),
             parking_brake: flag(Field::ParkBrake),
             battery_inlet_c: num(Field::BattInletTemp),
+            powertrain_inlet_c: num(Field::PtInletTemp),
+            rear_motor_kw: num(Field::RearMotorPower),
+            front_motor_kw: num(Field::FrontMotorPower),
+            rear_motor_c: num(Field::RearMotorTemp),
+            front_motor_c: num(Field::FrontMotorTemp),
+            lv_dcdc_a: num(Field::LvDcdcAmps),
+            lv_dcdc_v: num(Field::LvDcdcVolts),
+            lv_battery_a: num(Field::LvBattAmps),
+            set_speed_kph: num(Field::SetSpeed),
+            // in the car's own units: only once the car has said which
+            speed_limit_kph: num(Field::SpeedLimit)
+                .and_then(|l| flag(Field::DistanceMiles).map(|mi| if mi { l * crate::units::KM_PER_MI } else { l })),
             keep_climate: word(Field::KeepClimate, &KEEP_CLIMATE),
             door_fl: flag(Field::DoorFl),
             door_fr: flag(Field::DoorFr),

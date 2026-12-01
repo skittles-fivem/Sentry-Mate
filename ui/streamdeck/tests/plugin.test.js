@@ -302,6 +302,11 @@ test('the key picker lists the stats of stats.js, each once', () => {
   // the battery's coolant inlet right after the battery's own temperature
   assert.equal(ids.indexOf('batteryInletTemp'), ids.indexOf('batteryTemp') + 1);
   assert.equal(Object.fromEntries(DECK_STATS).batteryInletTemp, 'Battery inlet');
+  // every stat Sentry Six Manager's plugin has, but its elevation (no position on this link)
+  for (const id of ['speed', 'battery', 'range', 'gear', 'batteryVoltage', 'batteryCurrent', 'batteryTemp', 'outsideTemp', 'insideTemp',
+    'batteryInletTemp', 'powertrainInletTemp', 'rearMotorPower', 'frontMotorPower', 'rearMotorTemp', 'frontMotorTemp', 'lv12',
+    'lv12Current', 'lv12Power', 'lv12State', 'tyreFL', 'tyreFR', 'tyreRL', 'tyreRR', 'chargeStatus', 'chargePower', 'timeToFull',
+    'energyLeft', 'odometer', 'setSpeed', 'speedLimit']) assert.ok(ids.includes(id), id);
   // no position on this link, ever
   assert.ok(!ids.some((id) => /lat|lon|location|place|address|elevation|heading/i.test(id)));
 });

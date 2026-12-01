@@ -58,7 +58,25 @@ fn now_of(car: CarId, at_ms: u64, state: State, soc: f64, charging: bool) -> Now
         outside_temp_c: Some(4.0),
         battery_temp_c: Some(21.0),
         // the coolant at the battery's inlet (CAN only)
-        extra: model::SampleExtra { battery_inlet_c: Some(19.4), ..Default::default() },
+        battery_voltage_v: Some(398.0),
+        // positive out of the pack
+        battery_current_a: Some(12.0),
+        // the values Sentry Six Manager's plugin shows too (CAN only)
+        extra: model::SampleExtra {
+            battery_inlet_c: Some(19.4),
+            powertrain_inlet_c: Some(31.5),
+            rear_motor_kw: Some(42.5),
+            front_motor_kw: Some(-7.5),
+            rear_motor_c: Some(61.0),
+            front_motor_c: Some(48.0),
+            lv_dcdc_a: Some(21.5),
+            lv_dcdc_v: Some(14.0),
+            lv_battery_a: Some(-3.0),
+            set_speed_kph: Some(104.6),
+            // 65 mph
+            speed_limit_kph: Some(104.607_36),
+            ..Default::default()
+        },
         lv_voltage_v: Some(12.4),
         // a made-up spot: the link must never answer it
         lat: Some(52.123_456),
@@ -236,6 +254,38 @@ async fn the_values_as_json_and_text_in_the_units_asked_for() {
     assert_eq!(a["stats"]["batteryTemp"]["text"], "21 °C");
     assert_eq!(a["stats"]["batteryInletTemp"]["text"], "19 °C");
     assert_eq!(a["stats"]["batteryInletTemp"]["label"], "Battery inlet");
+    let text = |id: &str| a["stats"][id]["text"].as_str().unwrap().to_string();
+    assert_eq!(
+        [
+            "setSpeed",
+            "speedLimit",
+            "batteryVoltage",
+            "batteryCurrent",
+            "rearMotorPower",
+            "frontMotorPower",
+            "powertrainInletTemp",
+            "rearMotorTemp",
+            "frontMotorTemp",
+            "lv12Current",
+            "lv12Power",
+            "lv12State"
+        ]
+        .map(text),
+        [
+            "105 km/h",
+            "105 km/h",
+            "398 V",
+            "12 A",
+            "42.5 kW",
+            "-7.5 kW",
+            "32 °C",
+            "61 °C",
+            "48 °C",
+            "21.5 A",
+            "301 W",
+            "Discharging"
+        ]
+    );
     // the made-up car's sensor slots are not known to be its wheels: no tyre is named by a slot's pressure
     let d1 = d.read("/api/v1/cars/c1/now", &token).await;
     assert_eq!(d1.status, 401, "(the token reads only its own routes)");
@@ -262,6 +312,9 @@ async fn the_values_as_json_and_text_in_the_units_asked_for() {
     assert_eq!(mi["stats"]["odometer"]["text"], "7671 mi");
     assert_eq!(mi["stats"]["batteryTemp"]["text"], "70 °F");
     assert_eq!(mi["stats"]["batteryInletTemp"]["text"], "67 °F"); // 19.4 °C
+    assert_eq!(mi["stats"]["speedLimit"]["text"], "65 mph");
+    assert_eq!(mi["stats"]["setSpeed"]["text"], "65 mph");
+    assert_eq!(mi["stats"]["rearMotorTemp"]["text"], "142 °F");
     assert_eq!(mi["stats"]["tyreFL"]["unit"], "psi");
     let mixed = d.read(&format!("{READ}?units=km&temperature=f&range=ideal"), &token).await.json();
     assert_eq!(mixed["units"], json!({ "distance": "km", "temperature": "f", "pressure": "bar", "range": "ideal" }));

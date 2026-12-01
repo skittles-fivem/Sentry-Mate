@@ -50,7 +50,10 @@ function cards() {
   const temps = {};
   const tp = panelOf('Temperatures');
   for (const row of tp ? tp.querySelectorAll('.temp-row') : []) temps[row.querySelector('.temp-label').textContent.trim()] = row.querySelector('.temp-val').textContent.replace(/\s+/g, ' ').trim();
-  return { flags, temps, dashes, found: !!doors };
+  const vp = panelOf('Vehicle');
+  const vehicle = {};
+  for (const dt of vp ? vp.querySelectorAll('dt') : []) vehicle[dt.textContent.trim()] = dt.nextElementSibling?.textContent.replace(/\s+/g, ' ').trim();
+  return { flags, temps, vehicle, dashes, found: !!doors };
 }
 
 async function overview(browser, origin, car, viewport = { width: 1440, height: 900 }) {
@@ -80,6 +83,10 @@ test('awake: a Model Y has one Liftgate row, a Model 3 one Trunk row, and no car
     // the battery's coolant inlet under the battery's own temperature, in the viewer's units
     assert.deepEqual(Object.keys(y.temps), ['Outside', 'Cabin', 'Battery', 'Battery inlet'], JSON.stringify(y.temps));
     assert.match(y.temps['Battery inlet'], /^-?\d+(\.\d)? °C$/);
+    // driving: the set speed and the limit beside the speed; the drive units with their power; the 12 V battery's state
+    assert.match(y.vehicle.Speed || '', / · set 105 km\/h · limit 100 km\/h$/, JSON.stringify(y.vehicle));
+    assert.match(y.vehicle['Drive units'] || '', /^Rear \d+ °C \([−-]?[\d.]+ kW\), front \d+ °C \([−-]?[\d.]+ kW\) · coolant \d+ °C$/, JSON.stringify(y.vehicle));
+    assert.match(y.vehicle['12 V battery'] || '', / V · charging$/);
     const three = await overview(browser, server.origin, 'c2', { width: 390, height: 844 });
     assert.ok('Trunk' in three.flags && !('Liftgate' in three.flags), `Model 3: ${JSON.stringify(Object.keys(three.flags))}`);
     assert.deepEqual(three.dashes, []);
@@ -102,6 +109,9 @@ test('parked with Sentry on, only the vehicle bus awake: the vehicle-bus values 
     assert.equal(r.flags.Liftgate, 'Closed');
     assert.equal(r.flags.Cable, 'Plugged in');
     assert.equal(r.temps['Battery inlet'], '18.5 °C');
+    // parked: no set speed or limit, the drive units without their power, the 12 V battery resting
+    assert.equal(r.vehicle['Drive units'], 'Rear 22 °C, front 20 °C · coolant 20 °C');
+    assert.match(r.vehicle['12 V battery'], / V · resting$/);
     assert.deepEqual(r.dashes, []);
   } finally { await server.stop(); await browser.close(); }
 });
@@ -116,6 +126,7 @@ test('asleep: the flags are the last ones sent, each with its age, and no Sentry
     assert.match(r.flags['Parking brake'], /^On ·/);
     assert.match(r.flags.Sentry, /^Off ·/);
     assert.match(r.temps['Battery inlet'], /^18\.5 °C · 2 h( \d+ min)? ago$/);
+    assert.match(r.vehicle['Drive units'], /^Rear 22 °C, front 20 °C · coolant 20 °C · 2 h( \d+ min)? ago$/, JSON.stringify(r.vehicle));
     assert.ok(!('Sentry event (guess)' in r.flags), JSON.stringify(r.flags));
     assert.deepEqual(r.dashes, []);
   } finally { await server.stop(); await browser.close(); }

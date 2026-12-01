@@ -291,6 +291,16 @@ def stats_of(n, c, now):
     tyres = (n.get("tyres_kpa") or [None] * 4) if n.get("tyres_slots_mapped") else [None] * 4
     soft = (n.get("software") or {}).get("version") or val((n.get("off_can") or {}).get("version"))
     st = n.get("state")
+    tu = "°C" if c["temperature"] == "c" else "°F"
+    su = "km/h" if km else "mph"
+    def kw_dp(x):
+        return 0 if x is not None and abs(x) >= 100 else 1
+    pack_a = val(n.get("pack_a"))
+    lv_a, lv_v = val(n.get("lv_dcdc_a")), val(n.get("lv_dcdc_v"))
+    lv_v = lv_v if lv_v is not None else val(n.get("lv_v"))
+    lv_w = lv_v * lv_a if lv_v is not None and lv_a is not None else None
+    lv_b = val(n.get("lv_battery_a"))
+    lv_state = None if lv_b is None else "Resting" if abs(lv_b) < 0.2 else "Charging" if lv_b > 0 else "Discharging"
     out = {}
     for sid, label in stats_list():
         d = {
@@ -300,6 +310,13 @@ def stats_of(n, c, now):
             "speed": lambda: _number(label, dist(val(n.get("speed_kph"))), 0, "km/h" if km else "mph"),
             "gear": lambda: _word(label, val(n.get("gear"))),
             "power": lambda: _number(label, val(n.get("power_kw")), 0, "kW"),
+            "setSpeed": lambda: _number(label, dist(val(n.get("set_speed_kph"))), 0, su),
+            "speedLimit": lambda: _number(label, dist(val(n.get("speed_limit_kph"))), 0, su),
+            "batteryVoltage": lambda: _number(label, val(n.get("pack_v")), 0, "V"),
+            # positive out of the pack, as Sentry Six Manager shows it (the Now's pack_a is positive into it)
+            "batteryCurrent": lambda: _number(label, None if pack_a is None else -pack_a + 0.0, 0, "A"),
+            "rearMotorPower": lambda: _number(label, val(n.get("rear_motor_kw")), kw_dp(val(n.get("rear_motor_kw"))), "kW"),
+            "frontMotorPower": lambda: _number(label, val(n.get("front_motor_kw")), kw_dp(val(n.get("front_motor_kw"))), "kW"),
             "chargeStatus": lambda: _word(label, _capital(val(ch.get("status"))) if val(ch.get("status")) else None),
             "chargePower": lambda: _number(label, ckw, 0 if ckw is not None and abs(ckw) >= 100 else 1, "kW"),
             "energyAdded": lambda: _number(label, val(ch.get("added_kwh")), 1, "kWh"),
@@ -310,8 +327,10 @@ def stats_of(n, c, now):
             "chargeLimit": lambda: _number(label, val(ch.get("limit_pct")), 0, "%"),
             "energyLeft": lambda: _number(label, val(n.get("energy_remaining_kwh")), 1, "kWh"),
             "batteryTemp": lambda: _number(label, temp(val(n.get("battery_c"))), 0, "°C" if c["temperature"] == "c" else "°F"),
-            "batteryInletTemp": lambda: _number(label, temp(val(n.get("battery_inlet_c"))), 0,
-                                                "°C" if c["temperature"] == "c" else "°F"),
+            "batteryInletTemp": lambda: _number(label, temp(val(n.get("battery_inlet_c"))), 0, tu),
+            "powertrainInletTemp": lambda: _number(label, temp(val(n.get("powertrain_inlet_c"))), 0, tu),
+            "rearMotorTemp": lambda: _number(label, temp(val(n.get("rear_motor_c"))), 0, tu),
+            "frontMotorTemp": lambda: _number(label, temp(val(n.get("front_motor_c"))), 0, tu),
             "insideTemp": lambda: _number(label, temp(val(n.get("cabin_c"))), 0, "°C" if c["temperature"] == "c" else "°F"),
             "outsideTemp": lambda: _number(label, temp(val(n.get("outside_c"))), 0, "°C" if c["temperature"] == "c" else "°F"),
             "tyreFL": lambda: _number(label, None if val(tyres[0]) is None else pres(val(tyres[0])), pres_dp, pres_unit),
@@ -319,6 +338,9 @@ def stats_of(n, c, now):
             "tyreRL": lambda: _number(label, None if val(tyres[2]) is None else pres(val(tyres[2])), pres_dp, pres_unit),
             "tyreRR": lambda: _number(label, None if val(tyres[3]) is None else pres(val(tyres[3])), pres_dp, pres_unit),
             "lv12": lambda: _number(label, val(n.get("lv_v")), 1, "V"),
+            "lv12Current": lambda: _number(label, lv_a, 1, "A"),
+            "lv12Power": lambda: _number(label, lv_w, 0, "W"),
+            "lv12State": lambda: _word(label, lv_state),
             "odometer": lambda: _number(label, dist(val(n.get("odometer_km"))), 0, "km" if km else "mi"),
             "software": lambda: _word(label, soft),
         }.get(sid, lambda: _stat(label, None, ""))

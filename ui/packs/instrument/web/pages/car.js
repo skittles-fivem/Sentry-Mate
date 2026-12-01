@@ -604,13 +604,30 @@ export async function mount(ctx) {
       ? [srcShort, sw.version_since_ms ? `since ${formatDate(sw.version_since_ms, tz, { weekday: false })}` : null].filter(Boolean).join(', ')
       : 'not on the CAN bus; TeslaMate, TeslaFi, the Tesla API, an import or you can give it (Software)';
     const speedV = val(n.speed_kph), powerV = val(n.power_kw);
+    // while driving: the cruise / Autopilot set speed and the speed limit the car knows, beside the speed
+    const drivingNow = n.state === 'driving' || n.driving;
+    const speedExtra = drivingNow ? [[val(n.set_speed_kph), 'set'], [val(n.speed_limit_kph), 'limit']].filter(([x]) => x != null) : [];
+    // the 12 V battery's state by its own current (positive charging it), as Sentry Six Manager words it
+    const lvA = val(n.lv_battery_a);
+    const lvState = lvA == null ? null : Math.abs(lvA) < 0.2 ? 'resting' : lvA > 0 ? 'charging' : 'discharging';
+    const lvDcdc = val(n.lv_dcdc_a);
+    // the drive units' stator temperatures and the powertrain's coolant (CAN only), their power while driving
+    const units = [['Rear', n.rear_motor_c, n.rear_motor_kw], ['Front', n.front_motor_c, n.front_motor_kw]].filter(([, c]) => val(c) != null);
+    const ptC = val(n.powertrain_inlet_c);
+    const unitsPair = units[0]?.[1] || n.powertrain_inlet_c;
     const vehicle = panel({ title: 'Vehicle', icon: 'car', cover: 'nr.dash.panel.car-status' },
       kv([
         // (a value the car has never sent is left out: no bare dash)
-        speedV == null ? null : ['Speed', aged(n.speed_kph, format(speedV, 'speed'), newest), { icon: 'steer', cover: 'summary.stat.speed', title: n.state === 'driving' ? 'Speed the car shows' : 'Standing still' }],
+        speedV == null ? null : ['Speed', aged(n.speed_kph, h('span', { class: 'kv-pieces' }, h('span', null, format(speedV, 'speed')), speedExtra.flatMap(([x, w]) => [h('span', { class: 'faint kv-sep' }, ' · '), h('span', { class: 'faint' }, `${w} ${format(x, 'speed', { digits: 0 })}`)])), newest), { icon: 'steer', cover: 'summary.stat.speed', title: n.state === 'driving' ? 'Speed the car shows' : 'Standing still' }],
         // (the server's power is out of the pack, so below zero it flows in: shown as its size with which way it goes)
         powerV == null ? null : ['Power', aged(n.power_kw, h('span', null, format(powerV != null && powerV < -0.05 ? -powerV : powerV, 'power'), powerV != null && powerV < -0.05 ? h('span', { class: 'faint' }, n.state === 'driving' || n.driving ? ' regen' : ' into the pack') : null), newest), { icon: 'bolt', title: 'Power out of the battery, or into it while it charges or regenerates. Into the pack is less than from the charger: the car uses some, and while charging it may heat the battery.' }],
-        val(n.lv_v) == null ? null : ['12 V battery', aged(n.lv_v, format(val(n.lv_v), 'voltage'), newest), { icon: 'battery' }],
+        val(n.lv_v) == null ? null : ['12 V battery', aged(n.lv_v, h('span', null, format(val(n.lv_v), 'voltage'), lvState ? h('span', { class: 'faint' }, ` · ${lvState}`) : null), newest),
+          { icon: 'battery', title: [lvA != null ? `The 12 V battery's own current: ${Math.abs(lvA).toFixed(1)} A ${lvA >= 0 ? 'in' : 'out'}` : null, lvDcdc != null ? `the DC-DC converter gives ${lvDcdc.toFixed(1)} A` : null].filter(Boolean).join('; ') || null }],
+        !units.length && ptC == null ? null : ['Drive units', aged(unitsPair, h('span', { class: 'kv-pieces' },
+          units.flatMap(([l, c, kw], i) => [i ? h('span', { class: 'kv-sep' }, ', ') : null, h('span', null, `${i ? l.toLowerCase() : l} ${format(val(c), 'temperature', { digits: 0 })}${drivingNow && val(kw) != null ? ` (${format(val(kw), 'power')})` : ''}`)]),
+          ptC != null && units.length ? h('span', { class: 'faint kv-sep' }, ' · ') : null,
+          ptC != null ? h('span', { class: 'faint' }, `coolant ${format(ptC, 'temperature', { digits: 0 })}`) : null), newest),
+          { icon: 'thermo', title: "The motors' stator temperatures and the coolant at the powertrain's inlet, as the car sends them" }],
         val(n.odometer_km) == null ? null : ['Odometer', h('a', { class: 'link', href: ctx.link('statistics'), title: 'Distance over time on Statistics' }, format(val(n.odometer_km), 'odometer')), { icon: 'odo', cover: ['summary.stat.odometer', 'overview.stat.odometer', 'overview.link.mileage'] }],
         ['Software', h('a', { class: 'link', href: ctx.link('software'), title: sw.version ? `Version ${srcWord || 'from another input'}${sw.version_since_ms ? `, since ${formatDate(sw.version_since_ms, tz, { weekday: false })}` : ''} (the car sends no version text on CAN)` : `Not known: ${swFrom}` }, sw.version || 'not known'), { icon: 'chip', cover: ['summary.stat.version', 'overview.stat.firmware', 'overview.link.updates'] }],
         ['Firmware', h('span', { class: 'car-fw-links' },

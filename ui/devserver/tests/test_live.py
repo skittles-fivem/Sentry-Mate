@@ -16,7 +16,8 @@ from .helpers import NOW, ServerCase
 
 VALUES = ["speed_kph", "power_kw", "soc_pct", "soc_bms_pct", "usable_soc_pct", "range_km", "ideal_range_km",
           "est_range_km", "energy_remaining_kwh", "odometer_km", "outside_c", "cabin_c", "battery_c",
-          "battery_inlet_c", "setpoint_left_c", "setpoint_right_c", "lv_v", "pack_v", "pack_a", "gear"]
+          "battery_inlet_c", "powertrain_inlet_c", "rear_motor_kw", "front_motor_kw", "rear_motor_c",
+          "front_motor_c", "lv_dcdc_a", "lv_dcdc_v", "lv_battery_a", "set_speed_kph", "speed_limit_kph", "setpoint_left_c", "setpoint_right_c", "lv_v", "pack_v", "pack_a", "gear"]
 FLAGS = ["sentry", "sentry_event_guess", "service_mode", "user_present", "keep_climate", "climate",
          "battery_preconditioning", "keep_warm", "accessory_power", "parking_brake", "reduced_range", "trunk", "frunk",
          "charge_port_open", "display_on"]
@@ -60,6 +61,9 @@ class Now(ServerCase):
         self.assertGreater(n["delay_s"], 30)
         # the battery's coolant inlet: CAN only, a little under the pack while driving
         self.assertAlmostEqual(n["battery_inlet_c"]["value"], n["battery_c"]["value"] - 1.5, places=1)
+        # the drive units, the 12 V system and the speeds (CAN only), as Sentry Six Manager's plugin shows them
+        self.assertGreater(n["rear_motor_c"]["value"], n["outside_c"]["value"])
+        self.assertEqual((n["set_speed_kph"]["value"], n["speed_limit_kph"]["value"]), (105.0, 100.0))
         self.assertEqual(len(n["tyres_kpa"]), 4)
         self.assertEqual(n["tyre_recommended_kpa"]["value"], 290)
         d = self.c.get(f"/api/v1/cars/c1/drives/{n['drive']['drive_id']}")

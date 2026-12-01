@@ -160,6 +160,21 @@ class StreamDeckStats(unittest.TestCase):
         s = stats_of(self.now(), self.C, 5_000_000)["batteryInletTemp"]
         self.assertEqual((s["label"], s["value"], s["text"]), ("Battery inlet", None, "—"))
 
+    def test_the_stats_sentry_six_manager_shows_too(self):
+        from mockapi.resources.stream_deck import stats_of
+        w = lambda v: {"value": v, "at_ms": 1}
+        n = self.now(pack_v=w(398.0), pack_a=w(-12.0), lv_dcdc_a=w(21.5), lv_dcdc_v=w(14.0), lv_battery_a=w(-3.0),
+                     rear_motor_kw=w(42.5), speed_limit_kph=w(104.60736), rear_motor_c=w(61.0))
+        s = stats_of(n, self.C, 5_000_000)
+        self.assertEqual([s[k]["text"] for k in ("batteryVoltage", "batteryCurrent", "lv12Current", "lv12Power",
+                                                 "lv12State", "rearMotorPower", "speedLimit", "rearMotorTemp")],
+                         ["398 V", "12 A", "21.5 A", "301 W", "Discharging", "42.5 kW", "105 km/h", "61 °C"])
+        mi = stats_of(n, dict(self.C, distance="mi", temperature="f"), 5_000_000)
+        self.assertEqual((mi["speedLimit"]["text"], mi["rearMotorTemp"]["text"]), ("65 mph", "142 °F"))
+        self.assertEqual(stats_of(self.now(lv_battery_a=w(0.1)), self.C, 5_000_000)["lv12State"]["text"], "Resting")
+        for k in ("setSpeed", "frontMotorTemp", "powertrainInletTemp"):
+            self.assertEqual(s[k]["text"], "—", k)
+
     def test_tyres_only_while_the_slots_are_the_wheels(self):
         from mockapi.resources.stream_deck import stats_of
         self.assertEqual(stats_of(self.now(), self.C, 5_000_000)["tyreFL"]["text"], "2.9 bar")

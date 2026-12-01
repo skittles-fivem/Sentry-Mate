@@ -819,6 +819,36 @@ pub struct SampleExtra {
     /// The coolant's temperature at the battery's inlet, °C (0x321 `VCFRONT_tempCoolantBatInlet`, vehicle bus).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub battery_inlet_c: Option<f64>,
+    /// The coolant's temperature at the powertrain's inlet, °C (0x321 `VCFRONT_tempCoolantPTInlet`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub powertrain_inlet_c: Option<f64>,
+    /// The rear drive unit's power, kW, positive driving (0x266 `RearPower266`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rear_motor_kw: Option<f64>,
+    /// The front drive unit's power, kW, positive driving (0x2E5 `FrontPower2E5`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub front_motor_kw: Option<f64>,
+    /// The rear drive unit's stator end winding temperature, °C (`DIR_statorEndWindingTemp`; legacy S/X `MotorTemp306`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rear_motor_c: Option<f64>,
+    /// The front drive unit's stator end winding temperature, °C (`DIF_statorEndWindingTemp`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub front_motor_c: Option<f64>,
+    /// The DC-DC converter's 12 V output current, A (`PCS_dcdcLvOutputCurrent`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lv_dcdc_a: Option<f64>,
+    /// The DC-DC converter's 12 V bus voltage, V (`PCS_dcdcLvBusVolt`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lv_dcdc_v: Option<f64>,
+    /// The 12 V battery's current, A, positive charging it (0x261 `v12vBattCurrent261`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lv_battery_a: Option<f64>,
+    /// The cruise / Autopilot set speed, km/h (`DAS_setSpeed`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub set_speed_kph: Option<f64>,
+    /// The speed limit the car knows, km/h (`DAS_fusedSpeedLimit`, else `UI_mppSpeedLimit`, both in the car's own display units, converted by `UI_distanceUnits`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed_limit_kph: Option<f64>,
     /// Keep climate on: `off`, `on`, `dog` or `camp` (the DBC's PARTY).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_climate: Option<String>,

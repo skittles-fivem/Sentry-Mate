@@ -16,8 +16,14 @@ pub const STATS: &[(&str, &str)] = &[
     ("battery", "Battery"),
     ("range", "Range"),
     ("speed", "Speed"),
+    ("setSpeed", "Set speed"),
+    ("speedLimit", "Speed limit"),
     ("gear", "Gear"),
     ("power", "Power"),
+    ("batteryVoltage", "Battery volts"),
+    ("batteryCurrent", "Battery amps"),
+    ("rearMotorPower", "R motor power"),
+    ("frontMotorPower", "F motor power"),
     ("chargeStatus", "Charging"),
     ("chargePower", "Charge power"),
     ("energyAdded", "Energy added"),
@@ -28,6 +34,9 @@ pub const STATS: &[(&str, &str)] = &[
     ("energyLeft", "Energy left"),
     ("batteryTemp", "Battery temp"),
     ("batteryInletTemp", "Battery inlet"),
+    ("powertrainInletTemp", "PT inlet temp"),
+    ("rearMotorTemp", "R motor temp"),
+    ("frontMotorTemp", "F motor temp"),
     ("insideTemp", "Inside temp"),
     ("outsideTemp", "Outside temp"),
     ("tyreFL", "Tyre FL"),
@@ -35,6 +44,9 @@ pub const STATS: &[(&str, &str)] = &[
     ("tyreRL", "Tyre RL"),
     ("tyreRR", "Tyre RR"),
     ("lv12", "12 V battery"),
+    ("lv12Current", "12 V current"),
+    ("lv12Power", "12 V power"),
+    ("lv12State", "12 V state"),
     ("odometer", "Odometer"),
     ("software", "Software"),
 ];
@@ -151,6 +163,23 @@ fn done_at(charging: bool, finish_ms: Option<u64>, to_full: Option<(f64, u64)>) 
     finish_ms.or_else(|| to_full.map(|(m, at)| at + (m.max(0.0) * 60_000.0) as u64))
 }
 
+/// The 12 V system's power, W: the DC-DC converter's bus voltage (else the 12 V battery's) times its output
+/// current, as Sentry Six Manager works it out.
+fn lv12_power(volts: Option<f64>, amps: Option<f64>) -> Option<f64> {
+    Some(volts? * amps?)
+}
+
+/// The 12 V battery's state by its current (positive charging it), as Sentry Six Manager words it.
+fn lv12_state(amps: f64) -> &'static str {
+    if amps.abs() < 0.2 {
+        "Resting"
+    } else if amps > 0.0 {
+        "Charging"
+    } else {
+        "Discharging"
+    }
+}
+
 /// A tyre's pressure for its wheel: only while the car's sensor slots are known to be the wheels (else a slot's
 /// pressure would be shown as another wheel's): none then.
 fn tyre(mapped: bool, kpa: Option<f64>) -> Option<f64> {
@@ -190,6 +219,13 @@ pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {
             "speed" => number(label, dist(val(&n.speed_kph)), 0, speed_unit),
             "gear" => word(label, n.gear.as_ref().map(|g| g.value.to_string())),
             "power" => number(label, val(&n.power_kw), 0, "kW"),
+            "setSpeed" => number(label, dist(val(&n.set_speed_kph)), 0, speed_unit),
+            "speedLimit" => number(label, dist(val(&n.speed_limit_kph)), 0, speed_unit),
+            "batteryVoltage" => number(label, val(&n.pack_v), 0, "V"),
+            // as Sentry Six Manager shows it: positive out of the pack (the Now's pack_a is positive into it)
+            "batteryCurrent" => number(label, val(&n.pack_a).map(|a| -a + 0.0), 0, "A"),
+            "rearMotorPower" => number(label, val(&n.rear_motor_kw), kw_dp(val(&n.rear_motor_kw)), "kW"),
+            "frontMotorPower" => number(label, val(&n.front_motor_kw), kw_dp(val(&n.front_motor_kw)), "kW"),
             "chargeStatus" => word(label, ch.status.as_ref().map(|s| capital(s.value))),
             "chargePower" => number(label, charge_kw, kw_dp(charge_kw), "kW"),
             "energyAdded" => number(label, val(&ch.added_kwh), 1, "kWh"),
@@ -206,6 +242,9 @@ pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {
             "energyLeft" => number(label, val(&n.energy_remaining_kwh), 1, "kWh"),
             "batteryTemp" => number(label, temp(val(&n.battery_c)), 0, temp_unit),
             "batteryInletTemp" => number(label, temp(val(&n.battery_inlet_c)), 0, temp_unit),
+            "powertrainInletTemp" => number(label, temp(val(&n.powertrain_inlet_c)), 0, temp_unit),
+            "rearMotorTemp" => number(label, temp(val(&n.rear_motor_c)), 0, temp_unit),
+            "frontMotorTemp" => number(label, temp(val(&n.front_motor_c)), 0, temp_unit),
             "insideTemp" => number(label, temp(val(&n.cabin_c)), 0, temp_unit),
             "outsideTemp" => number(label, temp(val(&n.outside_c)), 0, temp_unit),
             "tyreFL" | "tyreFR" | "tyreRL" | "tyreRR" => {
@@ -213,6 +252,9 @@ pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {
                 number(label, tyre(n.tyres_slots_mapped, val(&n.tyres_kpa[i])).map(pres), pres_dp, pres_unit)
             }
             "lv12" => number(label, val(&n.lv_v), 1, "V"),
+            "lv12Current" => number(label, val(&n.lv_dcdc_a), 1, "A"),
+            "lv12Power" => number(label, lv12_power(val(&n.lv_dcdc_v).or(val(&n.lv_v)), val(&n.lv_dcdc_a)), 0, "W"),
+            "lv12State" => word(label, val(&n.lv_battery_a).map(|a| lv12_state(a).to_string())),
             "odometer" => number(label, dist(val(&n.odometer_km)), 0, dist_unit),
             "software" => {
                 word(label, n.software.version.clone().or_else(|| n.off_can.version.as_ref().map(|v| v.value.clone())))
@@ -281,6 +323,16 @@ mod tests {
         assert_eq!(done_at(true, None, Some((-5.0, 1_000))), Some(1_000));
         assert_eq!(tyre(true, Some(290.0)), Some(290.0));
         assert_eq!(tyre(false, Some(290.0)), None, "a slot is not a wheel");
+    }
+
+    #[test]
+    fn the_12_v_systems_power_and_state() {
+        assert_eq!(lv12_power(Some(14.0), Some(20.5)), Some(287.0));
+        assert_eq!(lv12_power(None, Some(20.5)), None);
+        assert_eq!(lv12_state(0.15), "Resting");
+        assert_eq!(lv12_state(-0.15), "Resting");
+        assert_eq!(lv12_state(1.2), "Charging");
+        assert_eq!(lv12_state(-3.0), "Discharging");
     }
 
     #[test]
