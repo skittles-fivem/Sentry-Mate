@@ -294,11 +294,7 @@ pub fn fuse_all(smo: &[Sample], lower: &[(&[Sample], Inputs)], p: &FuseParams) -
 /// value by value. Inside an input's coverage its seconds are the seconds (SMO's coverage is
 /// [`FuseParams::smo_gap_ms`], an API's [`FuseParams::api_gap_ms`]); outside it the next input's are.
 pub fn fuse_ordered(by_input: &[(&[Sample], Input)], order: &SourceOrder, p: &FuseParams) -> Fused {
-    let layers: Vec<(&[Sample], Inputs)> = order
-        .iter()
-        .map(|i| (by_input.iter().find(|(_, x)| *x == i).map_or(&[][..], |(s, _)| *s), Inputs::from(i)))
-        .collect();
-    layered(&layers, p)
+    layered(&layers_of(by_input, order), p)
 }
 
 /// How long a gap between two of an input's samples still counts as its coverage.
@@ -314,7 +310,145 @@ fn gap_of(inputs: Inputs, p: &FuseParams) -> u64 {
 /// and the samples and their inputs are kept side by side, so the samples given back are the ones laid, not copied
 /// again.
 fn layered(layers: &[(&[Sample], Inputs)], p: &FuseParams) -> Fused {
-    let GpsCross { disagree: gps_disagree, distrusted: gps_distrusted, agree: gps_agree } = gps_cross_check(layers);
+    let mut f = laid(layers, p, gps_cross_check(layers));
+    f.fixes_dropped = crate::calc::drop_bad_fixes(&mut f.samples, crate::calc::MAX_FIX_KMH);
+    f
+}
+
+/// [`fuse_ordered`] with the GPS word `cross` given, the fixes as laid (none taken out): the seconds of a stretch of
+/// a longer window whose word is the window's ([`FixPlan`]).
+pub fn fuse_ordered_laid(
+    by_input: &[(&[Sample], Input)],
+    order: &SourceOrder,
+    p: &FuseParams,
+    cross: GpsCross,
+) -> Fused {
+    let layers = layers_of(by_input, order);
+    laid(&layers, p, cross)
+}
+
+/// [`fuse_ordered`] of a stretch of a longer window, with the window's [`FixPlan`]: its GPS word, and its runs of
+/// fixes left out. Read as [`fuse_ordered`] reads a window, every second of the stretch is the window's own (the
+/// fixes impossible in themselves taken out as always; `fixes_dropped` counts those and the plan's in the stretch).
+pub fn fuse_ordered_planned(
+    by_input: &[(&[Sample], Input)],
+    order: &SourceOrder,
+    p: &FuseParams,
+    plan: &FixPlan,
+) -> Fused {
+    let layers = layers_of(by_input, order);
+    let mut f = laid(&layers, p, plan.cross);
+    let mut dropped = 0u64;
+    let mut runs = plan.left_out.iter().peekable();
+    for x in &mut f.samples {
+        let out = match crate::calc::fix_of(x) {
+            crate::calc::Fix::None => false,
+            crate::calc::Fix::Bad => true,
+            crate::calc::Fix::Real => {
+                while runs.next_if(|r| r.1 < x.t_ms).is_some() {}
+                runs.peek().is_some_and(|r| r.0 <= x.t_ms)
+            }
+        };
+        if out {
+            (x.lat, x.lon, x.gps_accuracy_m) = (None, None, None);
+            dropped += 1;
+        }
+    }
+    f.fixes_dropped = dropped;
+    f
+}
+
+/// The layers of [`fuse_ordered`], highest first.
+fn layers_of<'a>(by_input: &[(&'a [Sample], Input)], order: &SourceOrder) -> Vec<(&'a [Sample], Inputs)> {
+    order
+        .iter()
+        .map(|i| (by_input.iter().find(|(_, x)| *x == i).map_or(&[][..], |(s, _)| *s), Inputs::from(i)))
+        .collect()
+}
+
+/// What decides a long window's fixes, worked out over all of it a stretch at a time ([`CrossTally`],
+/// [`crate::FixRuns`]) and given to each stretch fused on its own ([`fuse_ordered_planned`]): the GPS word on the
+/// inputs' fixes, and the times (first, last, both in) of the runs of fixes left out, by time. Each stretch so keeps
+/// the fixes the window fused whole keeps.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FixPlan {
+    pub cross: GpsCross,
+    pub left_out: Vec<(u64, u64)>,
+    /// The fixes the window fused whole takes out: the plan's, and those impossible in themselves.
+    pub fixes_dropped: u64,
+}
+
+/// How far around a stretch of a longer window each input's samples are read for [`plan_fixes`] and
+/// [`fuse_ordered_planned`] (no further than the window's own reading, [`FuseParams::read_margin_ms`]): every second
+/// of the stretch then fuses as in the window (a second looks at the layer below it within the longest hold time,
+/// and at its own layer within its coverage gap, layer by layer), and each of its fixes finds those of the other
+/// inputs it is compared with ([`gps_cross_check`]).
+pub fn stretch_margin_ms(p: &FuseParams, order: &SourceOrder) -> u64 {
+    let layers = order.iter().count() as u64;
+    (layers + 1).saturating_mul(p.margin_ms().saturating_add(p.smo_gap_ms.max(p.api_gap_ms))).saturating_add(CROSS_MS)
+}
+
+/// The [`FixPlan`] of a long window, worked out a stretch at a time, so no more than a stretch's samples are held at
+/// once: `stretches` cut the window, in time order, each `(from, to)` (`None`: the window's own end), and
+/// `read(from, to)` gives each input's samples of the stretch and of [`stretch_margin_ms`] around it (no further
+/// than the window's reading). Each stretch is read three times: the inputs' fixes counted, compared, then fused for
+/// the runs of fixes. The plan is the one the window's samples read and fused whole give ([`fuse_ordered`]).
+pub fn plan_fixes<E>(
+    order: &SourceOrder,
+    p: &FuseParams,
+    stretches: &[(Option<u64>, Option<u64>)],
+    mut read: impl FnMut(Option<u64>, Option<u64>) -> Result<Vec<(Vec<Sample>, Input)>, E>,
+) -> Result<FixPlan, E> {
+    let order_in: Vec<Input> = order.iter().collect();
+    let inputs: Vec<Inputs> = order_in.iter().map(|&i| Inputs::from(i)).collect();
+    let owns = |(from, to): (Option<u64>, Option<u64>), t: u64| from.is_none_or(|f| t >= f) && to.is_none_or(|e| t < e);
+    let layer = |data: &[(Vec<Sample>, Input)], i: Input| -> Vec<Sample> {
+        data.iter().find(|(_, x)| *x == i).map_or_else(Vec::new, |(s, _)| s.clone())
+    };
+    // each input's real fixes over all of the window
+    let mut totals = vec![0usize; order_in.len()];
+    for &s in stretches {
+        let data = read(s.0, s.1)?;
+        for (k, &i) in order_in.iter().enumerate() {
+            if let Some((v, _)) = data.iter().find(|(_, x)| *x == i) {
+                totals[k] +=
+                    v.iter().filter(|x| owns(s, x.t_ms) && crate::calc::fix_of(x) == crate::calc::Fix::Real).count();
+            }
+        }
+    }
+    // the inputs' fixes compared
+    let mut tally = CrossTally::new(totals);
+    for &s in stretches {
+        let data = read(s.0, s.1)?;
+        let around: Vec<Vec<Sample>> = order_in.iter().map(|&i| layer(&data, i)).collect();
+        let own: Vec<Vec<Sample>> =
+            around.iter().map(|v| v.iter().filter(|x| owns(s, x.t_ms)).cloned().collect()).collect();
+        let own: Vec<&[Sample]> = own.iter().map(Vec::as_slice).collect();
+        let around: Vec<&[Sample]> = around.iter().map(Vec::as_slice).collect();
+        tally.add(&own, &around);
+    }
+    let cross = tally.word(&inputs);
+    // the runs of fixes of the samples fused with that word
+    let mut runs = crate::calc::FixRuns::new(crate::calc::MAX_FIX_KMH);
+    let mut bad = 0u64;
+    for &s in stretches {
+        let data = read(s.0, s.1)?;
+        let by: Vec<(&[Sample], Input)> = data.iter().map(|(v, i)| (v.as_slice(), *i)).collect();
+        let f = fuse_ordered_laid(&by, order, p, cross);
+        for x in f.samples.iter().filter(|x| owns(s, x.t_ms)) {
+            if runs.push(x) == crate::calc::Fix::Bad {
+                bad += 1;
+            }
+        }
+    }
+    let left = runs.left_out();
+    let fixes_dropped = bad + left.iter().map(|r| (r.last - r.first + 1) as u64).sum::<u64>();
+    Ok(FixPlan { cross, left_out: left.iter().map(|r| (r.from.2, r.to.2)).collect(), fixes_dropped })
+}
+
+/// The layers laid one over the other with the GPS word `cross`, the fixes as laid.
+fn laid(layers: &[(&[Sample], Inputs)], p: &FuseParams, cross: GpsCross) -> Fused {
+    let GpsCross { disagree: gps_disagree, distrusted: gps_distrusted, agree: gps_agree } = cross;
     let mut below = Laid::default();
     for (samples, inputs) in layers.iter().rev() {
         // a distrusted input's samples without their fixes (its other values stay)
@@ -326,10 +460,9 @@ fn layered(layers: &[(&[Sample], Inputs)], p: &FuseParams) -> Fused {
             lay(&top, *inputs, blind, &below, gap_of(*inputs, p), p)
         };
     }
-    let Laid { mut samples, inputs } = below;
+    let Laid { samples, inputs } = below;
     let marks = samples.iter().zip(&inputs).filter(|(_, i)| **i != Inputs::SMO).map(|(s, i)| (s.t_ms, *i)).collect();
-    let fixes_dropped = crate::calc::drop_bad_fixes(&mut samples, crate::calc::MAX_FIX_KMH);
-    Fused { samples, marks, fixes_dropped, gps_disagree, gps_distrusted, gps_agree }
+    Fused { samples, marks, fixes_dropped: 0, gps_disagree, gps_distrusted, gps_agree }
 }
 
 /// Samples laid one input over another (one per second, by time), and beside each the inputs its values came from.
@@ -365,36 +498,108 @@ pub fn fixes_apart(a: (u64, f64, f64), b: (u64, f64, f64)) -> bool {
 /// Whether two inputs' fixes agree: `None` with too few of about the same moments, else whether most of those
 /// pairs are close.
 fn fixes_agree(a: &[Sample], b: &[Sample]) -> Option<bool> {
-    let fixes = |s: &[Sample]| -> Vec<(u64, f64, f64)> {
-        let mut v: Vec<(u64, f64, f64)> = s
-            .iter()
-            .filter_map(|x| Some((x.t_ms, x.lat?, x.lon?)))
-            .filter(|f| crate::calc::real_fix(f.1, f.2))
-            .collect();
-        v.sort_by_key(|f| f.0);
-        v
-    };
-    let (a, b) = (fixes(a), fixes(b));
-    if a.is_empty() || b.is_empty() {
-        return None;
-    }
-    let step = a.len().div_ceil(CROSS_MAX).max(1);
-    let (mut compared, mut apart) = (0usize, 0usize);
-    for &(t, la, lo) in a.iter().step_by(step) {
-        let i = b.partition_point(|f| f.0 < t);
-        let near = [i.checked_sub(1), Some(i)]
-            .into_iter()
-            .flatten()
-            .filter_map(|j| b.get(j))
-            .filter(|f| f.0.abs_diff(t) <= CROSS_MS)
-            .min_by_key(|f| f.0.abs_diff(t));
-        let Some(&f) = near else { continue };
-        compared += 1;
-        if fixes_apart((t, la, lo), f) {
-            apart += 1;
+    let (a, b) = (fixes_of(a), fixes_of(b));
+    let mut t = Tally::default();
+    t.add(&a, 0, a.len(), &b);
+    t.agree(a.len(), b.len())
+}
+
+/// An input's real fixes `(ms, lat, lon)`, by time (those of the same time in the order given).
+fn fixes_of(s: &[Sample]) -> Vec<(u64, f64, f64)> {
+    let mut v: Vec<(u64, f64, f64)> =
+        s.iter().filter_map(|x| Some((x.t_ms, x.lat?, x.lon?))).filter(|f| crate::calc::real_fix(f.1, f.2)).collect();
+    v.sort_by_key(|f| f.0);
+    v
+}
+
+/// Of input `a`'s fixes compared with input `b`'s ([`fixes_agree`]): how many found one of `b`'s of about the same
+/// moment, and how many of those were apart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Tally {
+    compared: usize,
+    apart: usize,
+}
+
+impl Tally {
+    /// `a`'s fixes (`a`: a run of them, `before` of `a`'s fixes coming before it) compared, every `a_total`'s
+    /// [`CROSS_MAX`]th from the first of all, with `b`'s fixes around them (at least [`CROSS_MS`] each side).
+    fn add(&mut self, a: &[(u64, f64, f64)], before: usize, a_total: usize, b: &[(u64, f64, f64)]) {
+        let step = a_total.div_ceil(CROSS_MAX).max(1);
+        for (k, &(t, la, lo)) in a.iter().enumerate() {
+            if !(before + k).is_multiple_of(step) {
+                continue;
+            }
+            let i = b.partition_point(|f| f.0 < t);
+            let near = [i.checked_sub(1), Some(i)]
+                .into_iter()
+                .flatten()
+                .filter_map(|j| b.get(j))
+                .filter(|f| f.0.abs_diff(t) <= CROSS_MS)
+                .min_by_key(|f| f.0.abs_diff(t));
+            let Some(&f) = near else { continue };
+            self.compared += 1;
+            if fixes_apart((t, la, lo), f) {
+                self.apart += 1;
+            }
         }
     }
-    (compared >= CROSS_MIN).then_some(apart * 2 <= compared)
+
+    /// The word on two inputs with `a_total` and `b_total` fixes ([`fixes_agree`]).
+    fn agree(&self, a_total: usize, b_total: usize) -> Option<bool> {
+        if a_total == 0 || b_total == 0 {
+            return None;
+        }
+        (self.compared >= CROSS_MIN).then_some(self.apart * 2 <= self.compared)
+    }
+}
+
+/// [`gps_cross_check`] over a long window a stretch at a time: only the comparisons are kept, never the samples.
+/// Made with each input's number of real fixes over all of the window ([`CrossTally::count`]), then given every
+/// stretch in time order ([`CrossTally::add`]); [`CrossTally::word`] is then the word on the window's samples.
+#[derive(Debug, Clone)]
+pub struct CrossTally {
+    totals: Vec<usize>,
+    seen: Vec<usize>,
+    tally: Vec<Vec<Tally>>,
+}
+
+impl CrossTally {
+    /// `totals`: each layer's real fixes over all of the window, the layers highest first.
+    pub fn new(totals: Vec<usize>) -> Self {
+        let n = totals.len();
+        CrossTally { totals, seen: vec![0; n], tally: vec![vec![Tally::default(); n]; n] }
+    }
+
+    /// A stretch: per layer, `own` its samples of the stretch (each of the window's in exactly one stretch, the
+    /// stretches in time order), and `around` its samples of the stretch and of at least [`CROSS_MS`] each side.
+    pub fn add(&mut self, own: &[&[Sample]], around: &[&[Sample]]) {
+        let own: Vec<Vec<(u64, f64, f64)>> = own.iter().map(|s| fixes_of(s)).collect();
+        let around: Vec<Vec<(u64, f64, f64)>> = around.iter().map(|s| fixes_of(s)).collect();
+        let n = self.totals.len();
+        for i in 0..n {
+            for j in i + 1..n {
+                let (seen, total) = (self.seen[i], self.totals[i]);
+                self.tally[i][j].add(&own[i], seen, total, &around[j]);
+            }
+        }
+        for (s, o) in self.seen.iter_mut().zip(&own) {
+            *s += o.len();
+        }
+    }
+
+    /// The word on the window's fixes, `inputs` the layers' (highest first): as [`gps_cross_check`] gives it.
+    pub fn word(&self, inputs: &[Inputs]) -> GpsCross {
+        let n = self.totals.len();
+        let mut agree = vec![vec![None; n]; n];
+        for i in 0..n {
+            for j in i + 1..n {
+                let r = self.tally[i][j].agree(self.totals[i], self.totals[j]);
+                agree[i][j] = r;
+                agree[j][i] = r;
+            }
+        }
+        cross_word(&agree, inputs)
+    }
 }
 
 /// What [`gps_cross_check`] found.
@@ -422,13 +627,20 @@ pub fn gps_cross_check(layers: &[(&[Sample], Inputs)]) -> GpsCross {
             agree[j][i] = r;
         }
     }
+    let inputs: Vec<Inputs> = layers.iter().map(|l| l.1).collect();
+    cross_word(&agree, &inputs)
+}
+
+/// The word of [`gps_cross_check`] from whether each two layers' fixes agree.
+fn cross_word(agree: &[Vec<Option<bool>>], inputs: &[Inputs]) -> GpsCross {
+    let n = inputs.len();
     let agrees = |i: usize| (0..n).any(|j| agree[i][j] == Some(true));
     let mut disagree = Inputs::NONE;
     let mut distrusted = Inputs::NONE;
     let mut agree_with = Inputs::NONE;
     for i in 0..n {
         if agrees(i) {
-            agree_with = agree_with.union(layers[i].1);
+            agree_with = agree_with.union(inputs[i]);
         }
         let against: Vec<usize> = (0..n).filter(|&j| agree[i][j] == Some(false)).collect();
         if against.is_empty() {
@@ -437,10 +649,10 @@ pub fn gps_cross_check(layers: &[(&[Sample], Inputs)]) -> GpsCross {
         if agrees(i) {
             continue;
         }
-        disagree = disagree.union(layers[i].1);
+        disagree = disagree.union(inputs[i]);
         let outvoted = against.iter().any(|&j| agrees(j));
-        if outvoted || layers[i].1 == Inputs::SMO {
-            distrusted = distrusted.union(layers[i].1);
+        if outvoted || inputs[i] == Inputs::SMO {
+            distrusted = distrusted.union(inputs[i]);
         }
     }
     GpsCross { disagree, distrusted, agree: agree_with }
@@ -537,6 +749,84 @@ mod tests {
             inside_temp_c: Some(21.0),
             ..Sample::default()
         }
+    }
+
+    /// A long window fused a stretch at a time with its [`FixPlan`] ([`plan_fixes`], [`fuse_ordered_planned`]) gives
+    /// the very seconds the window fused whole gives, though a stretch fused on its own decides otherwise: made-up
+    /// four hours, SMO driving the first quarter of each half hour, its longitude shifted in the first (a decode
+    /// mistake: one stretch alone distrusts SMO, the window keeps it and leaves that run of fixes out), a few
+    /// placeholders and half fixes, the Tesla API every 10 s and TeslaFi every minute where the car is.
+    #[test]
+    fn a_window_fused_a_stretch_at_a_time_with_its_plan_is_the_window_fused_whole() {
+        let at = |t: u64| (1.0 + (t % 1800) as f64 * 1e-5, 2.0);
+        let mut smo_s = Vec::new();
+        for t in 0..4 * 3600u64 {
+            if t % 1800 >= 900 {
+                continue;
+            }
+            let (lat, lon) = at(t);
+            let lon = if t < 1800 { lon - 16.777216 } else { lon };
+            let mut x = Sample { lat: Some(lat), lon: Some(lon), ..smo(t) };
+            if t % 997 == 0 {
+                x.lat = Some(crate::FIX_PLACEHOLDER_DEG);
+            }
+            if t % 1301 == 0 {
+                x.lon = None;
+            }
+            smo_s.push(x);
+        }
+        let api_s: Vec<Sample> = (0..4 * 360u64)
+            .map(|i| {
+                let (lat, lon) = at(i * 10 + 3);
+                Sample { lat: Some(lat), lon: Some(lon), ..api(i * 10 + 3) }
+            })
+            .collect();
+        let fi: Vec<Sample> = (0..4 * 60u64)
+            .map(|i| {
+                let (lat, lon) = at(i * 60 + 7);
+                Sample { lat: Some(lat), lon: Some(lon), ..api(i * 60 + 7) }
+            })
+            .collect();
+        let all = [(smo_s, Input::Smo), (api_s, Input::TeslaApi), (fi, Input::TeslafiApi)];
+        let order = SourceOrder::default();
+        let p = FuseParams::default();
+        let by: Vec<(&[Sample], Input)> = all.iter().map(|(v, i)| (v.as_slice(), *i)).collect();
+        let whole = fuse_ordered(&by, &order, &p);
+        assert!(whole.fixes_dropped > 800, "the first half hour's SMO fixes left out: {}", whole.fixes_dropped);
+        assert!(whole.gps_distrusted.is_empty());
+        // stretches of twenty minutes, each read a margin around
+        let m = stretch_margin_ms(&p, &order);
+        let cuts: Vec<u64> = (1..12).map(|k| k * 1_200_000).collect();
+        let mut stretches = vec![(None, Some(cuts[0]))];
+        stretches.extend(cuts.windows(2).map(|w| (Some(w[0]), Some(w[1]))));
+        stretches.push((cuts.last().copied(), None));
+        let read = |from: Option<u64>, to: Option<u64>| -> Result<Vec<(Vec<Sample>, Input)>, ()> {
+            let (lo, hi) = (from.map_or(0, |f| f.saturating_sub(m)), to.map_or(u64::MAX, |e| e.saturating_add(m)));
+            Ok(all
+                .iter()
+                .map(|(v, i)| (v.iter().filter(|x| x.t_ms >= lo && x.t_ms < hi).cloned().collect(), *i))
+                .collect())
+        };
+        let plan = plan_fixes(&order, &p, &stretches, read).unwrap();
+        assert_eq!(
+            plan.cross,
+            GpsCross { disagree: whole.gps_disagree, distrusted: whole.gps_distrusted, agree: whole.gps_agree }
+        );
+        assert_eq!(plan.fixes_dropped, whole.fixes_dropped);
+        let (mut planned, mut alone) = (Fused::default(), Vec::new());
+        for &(from, to) in &stretches {
+            let data = read(from, to).unwrap();
+            let by: Vec<(&[Sample], Input)> = data.iter().map(|(v, i)| (v.as_slice(), *i)).collect();
+            let owns = |t: u64| from.is_none_or(|f| t >= f) && to.is_none_or(|e| t < e);
+            let f = fuse_ordered_planned(&by, &order, &p, &plan);
+            planned.samples.extend(f.samples.into_iter().filter(|x| owns(x.t_ms)));
+            planned.marks.extend(f.marks.into_iter().filter(|x| owns(x.0)));
+            alone.extend(fuse_ordered(&by, &order, &p).samples.into_iter().filter(|x| owns(x.t_ms)));
+        }
+        assert!(alone != whole.samples, "a stretch fused on its own gives the window's seconds: nothing is shown");
+        assert_eq!(planned.samples.len(), whole.samples.len());
+        assert!(planned.samples == whole.samples, "the stretches fused with the plan are not the window fused whole");
+        assert_eq!(planned.marks, whole.marks);
     }
 
     #[test]

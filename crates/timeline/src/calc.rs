@@ -190,56 +190,121 @@ fn reachable(a: (f64, f64, u64), b: (f64, f64, u64), max_kmh: f64) -> bool {
 /// were taken out.
 pub fn drop_bad_fixes(s: &mut [Sample], max_kmh: f64) -> u64 {
     let mut dropped = 0u64;
-    let mut fixes: Vec<(usize, (f64, f64, u64))> = Vec::new();
+    let mut runs = FixRuns::new(max_kmh);
+    // (the samples of the real fixes, in the order given to `runs`)
+    let mut at: Vec<usize> = Vec::new();
     for (i, x) in s.iter_mut().enumerate() {
-        match (x.lat, x.lon) {
-            (Some(lat), Some(lon)) if real_fix(lat, lon) => fixes.push((i, (lat, lon, x.t_ms))),
-            (None, None) => {}
-            _ => {
-                // half a fix, or a placeholder
+        match runs.push(x) {
+            Fix::Real => at.push(i),
+            Fix::None => {}
+            Fix::Bad => {
                 (x.lat, x.lon, x.gps_accuracy_m) = (None, None, None);
                 dropped += 1;
             }
         }
     }
-    // runs of fixes whose every step is possible: (first, last) indexes into `fixes`
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for k in 0..fixes.len() {
-        match runs.last_mut() {
-            Some(r) if reachable(fixes[r.1].1, fixes[k].1, max_kmh) => r.1 = k,
-            _ => runs.push((k, k)),
-        }
-    }
-    if runs.len() < 2 {
-        return dropped;
-    }
-    // the chain of runs with the most fixes: best[j] = (fixes in the best chain ending with run j, the run before)
-    let size = |r: (usize, usize)| r.1 - r.0 + 1;
-    let mut best: Vec<(usize, Option<usize>)> = Vec::with_capacity(runs.len());
-    for j in 0..runs.len() {
-        let mut pick = (size(runs[j]), None);
-        for i in j.saturating_sub(RUN_LOOKBACK)..j {
-            let n = best[i].0 + size(runs[j]);
-            if n > pick.0 && reachable(fixes[runs[i].1].1, fixes[runs[j].0].1, max_kmh) {
-                pick = (n, Some(i));
-            }
-        }
-        best.push(pick);
-    }
-    let mut keep = vec![false; runs.len()];
-    let mut at = best.iter().enumerate().max_by(|a, b| a.1.0.cmp(&b.1.0).then(b.0.cmp(&a.0))).map(|(j, _)| j);
-    while let Some(j) = at {
-        keep[j] = true;
-        at = best[j].1;
-    }
-    for run in runs.iter().zip(&keep).filter(|(_, k)| !**k).map(|(r, _)| r) {
-        for &(i, _) in &fixes[run.0..=run.1] {
+    for run in runs.left_out() {
+        for &i in &at[run.first..=run.last] {
             let x = &mut s[i];
             (x.lat, x.lon, x.gps_accuracy_m) = (None, None, None);
             dropped += 1;
         }
     }
     dropped
+}
+
+/// What a sample's fix is to [`drop_bad_fixes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fix {
+    /// None at all.
+    None,
+    /// Half a fix, or a placeholder: always taken out.
+    Bad,
+    /// A real one, in a run ([`FixRuns`]).
+    Real,
+}
+
+/// What `x`'s fix is ([`Fix`]).
+pub fn fix_of(x: &Sample) -> Fix {
+    match (x.lat, x.lon) {
+        (Some(lat), Some(lon)) if real_fix(lat, lon) => Fix::Real,
+        (None, None) => Fix::None,
+        _ => Fix::Bad,
+    }
+}
+
+/// A run of real fixes whose every step is possible ([`FixRuns`]): the first and the last (their number among the
+/// real fixes given, and their latitude, longitude and time).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FixRun {
+    pub first: usize,
+    pub last: usize,
+    pub from: (f64, f64, u64),
+    pub to: (f64, f64, u64),
+}
+
+impl FixRun {
+    fn size(&self) -> usize {
+        self.last - self.first + 1
+    }
+}
+
+/// [`drop_bad_fixes`]'s runs of fixes, made one sample at a time (in order), so the runs left out can be found over
+/// more samples than are held at once: only the runs are kept, never the samples.
+#[derive(Debug, Clone)]
+pub struct FixRuns {
+    max_kmh: f64,
+    runs: Vec<FixRun>,
+    real: usize,
+}
+
+impl FixRuns {
+    pub fn new(max_kmh: f64) -> Self {
+        FixRuns { max_kmh, runs: Vec::new(), real: 0 }
+    }
+
+    /// The next sample: what its fix is, a real one added to the runs.
+    pub fn push(&mut self, x: &Sample) -> Fix {
+        let kind = fix_of(x);
+        if let (Fix::Real, Some(lat), Some(lon)) = (kind, x.lat, x.lon) {
+            let f = (lat, lon, x.t_ms);
+            let k = self.real;
+            self.real += 1;
+            match self.runs.last_mut() {
+                Some(r) if reachable(r.to, f, self.max_kmh) => (r.last, r.to) = (k, f),
+                _ => self.runs.push(FixRun { first: k, last: k, from: f, to: f }),
+            }
+        }
+        kind
+    }
+
+    /// The runs left out: all but the chain of runs with the most fixes in which each can be reached from the one
+    /// before it.
+    pub fn left_out(&self) -> Vec<FixRun> {
+        let runs = &self.runs;
+        if runs.len() < 2 {
+            return Vec::new();
+        }
+        // the chain of runs with the most fixes: best[j] = (fixes in the best chain ending with run j, the run before)
+        let mut best: Vec<(usize, Option<usize>)> = Vec::with_capacity(runs.len());
+        for j in 0..runs.len() {
+            let mut pick = (runs[j].size(), None);
+            for i in j.saturating_sub(RUN_LOOKBACK)..j {
+                let n = best[i].0 + runs[j].size();
+                if n > pick.0 && reachable(runs[i].to, runs[j].from, self.max_kmh) {
+                    pick = (n, Some(i));
+                }
+            }
+            best.push(pick);
+        }
+        let mut keep = vec![false; runs.len()];
+        let mut at = best.iter().enumerate().max_by(|a, b| a.1.0.cmp(&b.1.0).then(b.0.cmp(&a.0))).map(|(j, _)| j);
+        while let Some(j) = at {
+            keep[j] = true;
+            at = best[j].1;
+        }
+        runs.iter().zip(&keep).filter(|(_, k)| !**k).map(|(r, _)| *r).collect()
+    }
 }
 
 /// A jump between one drive's end and the next drive's start at least this long (km) is no drive that was missed:

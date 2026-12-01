@@ -45,10 +45,15 @@ mod units;
 pub mod vin;
 mod window;
 
-pub use calc::{DriveEnds, FIX_PLACEHOLDER_DEG, MAX_FIX_KMH, drop_bad_fixes, far_islands, real_fix};
+pub use calc::{
+    DriveEnds, FIX_PLACEHOLDER_DEG, Fix, FixRun, FixRuns, MAX_FIX_KMH, drop_bad_fixes, far_islands, fix_of, real_fix,
+};
 pub use facts::{Closed, FactsCollector, LogFacts, NotRecorded};
 pub use firmware::{FirmwareCollector, LogFirmware};
-pub use fuse::{ApiSpan, ApiState, FuseParams, Fused, GpsCross, fixes_apart, fuse, fuse_all, fuse_ordered};
+pub use fuse::{
+    ApiSpan, ApiState, CrossTally, FixPlan, FuseParams, Fused, GpsCross, fixes_apart, fuse, fuse_all, fuse_ordered,
+    fuse_ordered_laid, fuse_ordered_planned, plan_fixes, stretch_margin_ms,
+};
 pub use read::{LogRead, MAX_LOG_SAMPLES, read_log, read_log_with};
 pub use sample::{SampleBuilder, SampleParams, live_message_ids};
 pub use states::{MAX_CHARGE_CARRY_MS, MIN_ASLEEP_MS, charge_carry_ms, is_settled};
