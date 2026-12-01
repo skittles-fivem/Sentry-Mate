@@ -656,7 +656,9 @@ fn a_job_holding_the_cars_lock_lets_the_switch_in() {
         let mut waited_for = None;
         for _ in 0..600_000 {
             let r = e.full_rebuild_status().unwrap().unwrap();
-            if waited_for.is_none() && r.switch_step == Some(SwitchStep::WaitingForLock) {
+            // (the copy and the switch both wait for the car; whichever waited past a moment noted what held it: the
+            // switch, let in between the job's steps, may get the car before its wait is noted)
+            if waited_for.is_none() {
                 waited_for = r.switch_waiting_for.clone();
             }
             if !r.running() {
