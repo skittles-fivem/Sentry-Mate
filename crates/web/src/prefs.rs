@@ -179,7 +179,19 @@ pub fn view(app: &AppState, id: AccountId, access: &CarAccess) -> ApiResult<Valu
         "pinned_cars": visible(app, access, own.get("pinned_cars")),
         "main_car": visible_one(app, access, own.get("main_car")),
         "last_car": visible_one(app, access, own.get("last_car")),
+        "time_zone": own.get("time_zone").filter(|z| z.as_str().is_some_and(is_zone)).cloned().unwrap_or(Value::Null),
     }))
+}
+
+/// An IANA time zone the server knows (`America/Chicago`, `Pacific/Auckland`, `UTC`).
+fn is_zone(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.parse::<chrono_tz::Tz>().is_ok()
+}
+
+/// The account's own time zone (`/me/preferences` `time_zone`), when it chose one: the zone everything it is shown is
+/// said in. None: Automatic (each car's own zone).
+pub fn account_zone(app: &AppState, id: AccountId) -> Option<String> {
+    app.prefs.own(id).ok()?.get("time_zone")?.as_str().filter(|z| is_zone(z)).map(str::to_string)
 }
 
 /// [`view`] off the async threads.
@@ -206,6 +218,7 @@ const KEYS: &[&str] = &[
     "pinned_cars",
     "main_car",
     "last_car",
+    "time_zone",
 ];
 
 /// A preference in words, for the audit log ("Changed: text size, units").
@@ -224,6 +237,7 @@ fn key_words(key: &str) -> &'static str {
         "pinned_cars" => "pinned cars",
         "main_car" => "main car",
         "last_car" => "last car shown",
+        "time_zone" => "time zone",
         _ => "other",
     }
 }
@@ -335,6 +349,14 @@ async fn patch_prefs(
     }
     check_cars(&app, &v, &body, "car_order", MAX_CAR_ORDER, &mut bad, &mut rule);
     check_cars(&app, &v, &body, "pinned_cars", MAX_PINNED, &mut bad, &mut rule);
+    match body.get("time_zone") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(z)) if is_zone(z) => {}
+        Some(Value::String(_)) => {
+            rule.add("time_zone", "An IANA time zone such as America/Chicago, or null for each car's own.")
+        }
+        Some(_) => bad.add("time_zone", "Must be an IANA time zone, or null."),
+    }
     for k in ["main_car", "last_car"] {
         match body.get(k) {
             None | Some(Value::Null) => {}
@@ -375,7 +397,7 @@ async fn patch_prefs(
                                 .unwrap_or_default();
                             own.insert(k, Value::Array(list));
                         }
-                        "main_car" | "last_car" if val.is_null() => {
+                        "main_car" | "last_car" | "time_zone" if val.is_null() => {
                             own.remove(&k);
                         }
                         _ => {

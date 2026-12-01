@@ -7,24 +7,52 @@
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-/** "Nov 22", with the year when it is not `nowMs`'s year ("Nov 22, 2025"). UTC: a build has no car's zone. */
-export function buildDate(ms, nowMs = Date.now()) {
-  if (!Number.isFinite(ms)) return '';
+// { y, m (0..11), d, hh, mm } of a time in a time zone (an IANA name; null or one the browser does not know: UTC)
+function civil(ms, tz) {
+  if (tz) {
+    try {
+      const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz, year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', hourCycle: 'h23' })
+        .formatToParts(new Date(ms)).map((x) => [x.type, x.value]));
+      return { y: Number(p.year), m: Number(p.month) - 1, d: Number(p.day), hh: Number(p.hour) % 24, mm: Number(p.minute) };
+    } catch { /* a zone this browser does not know: UTC */ }
+  }
   const d = new Date(ms);
-  const day = `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}`;
-  return d.getUTCFullYear() === new Date(nowMs).getUTCFullYear() ? day : `${day}, ${d.getUTCFullYear()}`;
+  return { y: d.getUTCFullYear(), m: d.getUTCMonth(), d: d.getUTCDate(), hh: d.getUTCHours(), mm: d.getUTCMinutes() };
+}
+
+/**
+ * "Nov 22", with the year when it is not `nowMs`'s year ("Nov 22, 2025"), in the time zone `tz` the page shows its
+ * times in (a build at 01:14 UTC on Dec 1 is Nov 30 in Chicago); without one, UTC.
+ */
+export function buildDate(ms, nowMs = Date.now(), tz = null) {
+  if (!Number.isFinite(ms)) return '';
+  const c = civil(ms, tz);
+  const day = `${MONTHS[c.m]} ${c.d}`;
+  return c.y === civil(nowMs, tz).y ? day : `${day}, ${c.y}`;
+}
+
+/** The time of a build for a hover title: "Nov 30, 2026, 7:14 PM CST" in `tz` (without one, "… UTC"). */
+export function buildTime(ms, tz = null) {
+  if (!Number.isFinite(ms)) return '';
+  const c = civil(ms, tz);
+  let zone = 'UTC';
+  if (tz) {
+    try { zone = new Intl.DateTimeFormat('en-US', { timeZone: tz, timeZoneName: 'short' }).formatToParts(new Date(ms)).find((x) => x.type === 'timeZoneName')?.value || tz; } catch { zone = 'UTC'; }
+  }
+  const h12 = c.hh % 12 || 12;
+  return `${MONTHS[c.m]} ${c.d}, ${c.y}, ${h12}:${String(c.mm).padStart(2, '0')} ${c.hh < 12 ? 'AM' : 'PM'} ${zone}`;
 }
 
 const buildNumber = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : null);
 
-/** "0.1.0 · build 41 · Nov 22"; a build with no number (a local one): "0.1.0 · dev build". `about` is GET /about. */
-export function buildLabel(about, nowMs = Date.now()) {
+/** "0.1.0 · build 41 · Nov 22" (the date in `tz`); a build with no number (a local one): "0.1.0 · dev build". `about` is GET /about. */
+export function buildLabel(about, nowMs = Date.now(), tz = null) {
   const b = about?.build;
   const version = b?.version || about?.version || '';
   const n = b && !b.dev ? buildNumber(b.number) : null;
   if (n == null) return `${version} · dev build`.replace(/^ · /, '');
   const parts = [version, `build ${n}`];
-  if (Number.isFinite(b.built_ms)) parts.push(buildDate(b.built_ms, nowMs));
+  if (Number.isFinite(b.built_ms)) parts.push(buildDate(b.built_ms, nowMs, tz));
   return parts.filter(Boolean).join(' · ');
 }
 
@@ -33,31 +61,38 @@ const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 /** "4 changes" / "1 change". */
 export const changesText = (n) => plural(Number(n) || 0, 'change', 'changes');
 
-/** The hover title of this build: "commit 2f44a52" (empty for a local build). Put it on the element showing buildLabel. */
-export function buildTitle(about) {
+/**
+ * The hover title of this build: "commit 2f44a52", and with `tz` its time too ("commit 2f44a52 · built Nov 30, 2026,
+ * 7:14 PM CST"); empty for a local build. Put it on the element showing buildLabel.
+ */
+export function buildTitle(about, tz = undefined) {
   const b = about?.build;
-  return b && !b.dev && b.short ? `commit ${b.short}` : '';
+  if (!b || b.dev || !b.short) return '';
+  return tz !== undefined && Number.isFinite(b.built_ms) ? `commit ${b.short} · built ${buildTime(b.built_ms, tz)}` : `commit ${b.short}`;
 }
 
-/** "build 42, Nov 21, 4 changes" for GET /release's `newest` (no number known: "Nov 21, 4 changes"). */
-export function newestText(newest, nowMs = Date.now()) {
+/** "build 42, Nov 21, 4 changes" for GET /release's `newest` (no number known: "Nov 21, 4 changes"), the date in `tz`. */
+export function newestText(newest, nowMs = Date.now(), tz = null) {
   if (!newest) return '';
   const n = buildNumber(newest.build);
-  return [n == null ? '' : `build ${n}`, buildDate(newest.date_ms, nowMs), changesText(newest.changes)].filter(Boolean).join(', ');
+  return [n == null ? '' : `build ${n}`, buildDate(newest.date_ms, nowMs, tz), changesText(newest.changes)].filter(Boolean).join(', ');
 }
 
-/** The hover title of a newer build: "commit 9c1e7d3". */
-export const newestTitle = (newest) => (newest?.short ? `commit ${newest.short}` : '');
+/** The hover title of a newer build: "commit 9c1e7d3", and with `tz` when it was published ("… · published Nov 30, 2026, 7:14 PM CST"). */
+export const newestTitle = (newest, tz = undefined) => {
+  if (!newest?.short) return tz !== undefined && Number.isFinite(newest?.date_ms) ? `Published ${buildTime(newest.date_ms, tz)}` : '';
+  return tz !== undefined && Number.isFinite(newest.date_ms) ? `commit ${newest.short} · published ${buildTime(newest.date_ms, tz)}` : `commit ${newest.short}`;
+};
 
 /**
  * The one-line status of GET /release: { tone: 'off'|'wait'|'ok'|'newer'|'error', text }.
  *   off: "Off" · never: "Not checked yet" · checking: "Checking…" · up_to_date: "Up to date"
  *   newer: "A newer build is ready: build 42, Nov 21, 4 changes" · error: "Could not check: <message>"
  */
-export function releaseStatus(r, nowMs = Date.now()) {
+export function releaseStatus(r, nowMs = Date.now(), tz = null) {
   switch (r?.status) {
     case 'up_to_date': return { tone: 'ok', text: 'Up to date' };
-    case 'newer': return { tone: 'newer', text: `A newer build is ready: ${newestText(r.newest, nowMs)}` };
+    case 'newer': return { tone: 'newer', text: `A newer build is ready: ${newestText(r.newest, nowMs, tz)}` };
     case 'error': return { tone: 'error', text: `Could not check: ${r.error?.message || 'no answer'}` };
     case 'checking': return { tone: 'wait', text: 'Checking…' };
     case 'never': return { tone: 'wait', text: 'Not checked yet' };
@@ -104,27 +139,28 @@ export function dismissRelease(notice) {
  * holds the release check's switch (#release-check; `RELEASE_SETTING` names where it is).
  *   { on, tone, rows: [{ key, label, text, title, badge, tone }], how, doc, busy }
  * rows: this (version and build), built (when it was built), newest (the newest published build and whether it is
- * newer), checked (when the check last asked). `release` null: the server did not answer.
+ * newer), checked (when the check last asked). `release` null: the server did not answer. Dates are in `tz` (the zone
+ * the page shows its times in), each row's title the full time.
  */
-export function serverUpdates(about, release, nowMs = Date.now()) {
+export function serverUpdates(about, release, nowMs = Date.now(), tz = null) {
   const b = about?.build || {};
   const cur = release?.current || {};
   const version = b.version || about?.version || '';
   const n = b.dev ? null : buildNumber(b.number ?? cur.number);
   const builtMs = Number.isFinite(b.built_ms) ? b.built_ms : cur.built_ms;
   const on = !!release?.enabled;
-  const st = release ? releaseStatus(release, nowMs) : { tone: 'error', text: 'Could not read the release check' };
+  const st = release ? releaseStatus(release, nowMs, tz) : { tone: 'error', text: 'Could not read the release check' };
   const rows = [
     { key: 'this', label: 'This server', text: [version, n == null ? 'dev build' : `build ${n}`].filter(Boolean).join(' · '), title: buildTitle(about) },
-    { key: 'built', label: 'Built', text: Number.isFinite(builtMs) ? buildDate(builtMs, nowMs) : '—' },
+    { key: 'built', label: 'Built', text: Number.isFinite(builtMs) ? buildDate(builtMs, nowMs, tz) : '—', title: Number.isFinite(builtMs) ? buildTime(builtMs, tz) : '' },
   ];
   const s = release?.status;
   let newest;
-  if (s === 'newer') newest = { text: newestText(release.newest, nowMs), title: newestTitle(release.newest), badge: 'Newer', tone: 'newer' };
+  if (s === 'newer') newest = { text: newestText(release.newest, nowMs, tz), title: newestTitle(release.newest, tz), badge: 'Newer', tone: 'newer' };
   else if (s === 'up_to_date') {
     const nn = buildNumber(release.newest?.build);
-    newest = { text: [nn == null ? '' : `build ${nn}`, buildDate(release.newest?.date_ms, nowMs)].filter(Boolean).join(', ') || 'This build',
-      title: newestTitle(release.newest), badge: 'Up to date', tone: 'ok' };
+    newest = { text: [nn == null ? '' : `build ${nn}`, buildDate(release.newest?.date_ms, nowMs, tz)].filter(Boolean).join(', ') || 'This build',
+      title: newestTitle(release.newest, tz), badge: 'Up to date', tone: 'ok' };
   } else if (s === 'error') newest = { text: st.text, tone: 'error' };
   else if (s === 'checking' || s === 'never') newest = { text: st.text, tone: 'wait' };
   else if (!release) newest = { text: st.text, tone: 'error' };

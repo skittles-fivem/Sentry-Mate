@@ -25,7 +25,7 @@ import { teslaCarStatus, lastErrorText, teslaAccountHref } from './tesla-account
 import { h, replace, cover } from '../shared/dom.js';
 import { format, convert } from '../shared/units.js';
 import { column, downloadCsv, csvFilename } from '../shared/csv.js';
-import { formatDateTime, formatDuration, formatDayKey, dayStart, HOUR } from '../shared/time.js';
+import { formatDateTime, formatDuration, formatDayKey, dayStart, HOUR, shownZone } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, metric, figures, pill, tag, kv, csvButton, panelLink } from '../core/page.js';
@@ -1005,7 +1005,7 @@ async function mountSystem(ctx) {
       { key: 'name', label: 'Car', sort: 'name', render: (c) => h('a', { class: 'cell-text', href: state.buildUrl('health', { car: c.id }), title: 'This car’s data health' },
         h('span', { class: 'main' }, c.name || c.id), h('span', { class: 'sub' }, [c.model, c.year].filter(Boolean).join(' · '))), csv: { label: 'Car', value: (c) => c.name || c.id } },
       { key: 'state', label: 'Now', render: (c) => statePill(c.now?.state || 'unknown', { stale: c.now?.stale }), csv: { label: 'Now', value: (c) => stateLabel(c.now?.state || 'unknown') } },
-      { key: 'last', label: 'Last data', num: true, sort: 'last_activity', render: (c) => (c.now?.received_ms != null ? agoEl(c.now.received_ms, c.time_zone) : h('span', { class: 'faint' }, 'none yet')), csv: { label: 'Last data (UTC)', value: (c) => iso(c.now?.received_ms) } },
+      { key: 'last', label: 'Last data', num: true, sort: 'last_activity', render: (c) => (c.now?.received_ms != null ? agoEl(c.now.received_ms, shownZone(c.time_zone)) : h('span', { class: 'faint' }, 'none yet')), csv: { label: 'Last data (UTC)', value: (c) => iso(c.now?.received_ms) } },
       { key: 'status', label: 'Data', render: (c) => {
         const bad = (c.attention || []).filter((a) => a === 'upload_silence' || a === 'trust_failed');
         return bad.length ? h('span', { class: 'hl-flags' }, bad.map((a) => pill(REASONS[a].title, { tone: 'warm', ic: 'warn' })))

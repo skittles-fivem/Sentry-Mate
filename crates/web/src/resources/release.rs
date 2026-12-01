@@ -270,13 +270,33 @@ pub fn about_build(app: &AppState) -> Value {
             "built_ms": b.built_ms, "dev": b.dev() })
 }
 
-/// The admins' `release_available` notice, while a newer build is published.
-pub fn notices(app: &AppState) -> Vec<Notice> {
+/// The offset from UTC at a time, in ms, of the zone a viewer is shown times in: the account's own time zone
+/// (`/me/preferences` `time_zone`) when it chose one, else the server's (`/settings` `default_time_zone`; UTC without
+/// an engine). Build dates are said in it, as pages show them.
+fn viewer_offset(app: &AppState, account_zone: Option<&str>) -> impl Fn(u64) -> i64 {
+    use chrono::{Offset, TimeZone};
+    let tz = match account_zone {
+        Some(z) => Some(engine::tz::zone(z)),
+        None => app.service::<engine::Engine>().ok().map(|e| engine::tz::zone(&e.default_time_zone())),
+    };
+    move |ms: u64| {
+        let Some(tz) = tz else { return 0 };
+        let Some(t) = i64::try_from(ms).ok().and_then(chrono::DateTime::from_timestamp_millis) else { return 0 };
+        i64::from(tz.offset_from_utc_datetime(&t.naive_utc()).fix().local_minus_utc()) * 1000
+    }
+}
+
+/// The admins' `release_available` notice, while a newer build is published; its date in `account_zone` (the
+/// viewer's own time zone) when given, else the server's.
+pub fn notices(app: &AppState, account_zone: Option<&str>) -> Vec<Notice> {
     let Some(n) = app.release.newer() else { return Vec::new() };
     vec![Notice {
         code: "release_available",
         level: "info",
-        message: format!("A newer build is ready: {}.", n.summary(app.release.now())),
+        message: format!(
+            "A newer build is ready: {}.",
+            n.summary_in(app.release.now(), &viewer_offset(app, account_zone))
+        ),
         since_ms: n.date_ms,
         fix_link: Some("/help#about"),
         detail: Some(json!({ "version": n.short, "commit": n.commit, "build": n.build, "changes": n.changes,

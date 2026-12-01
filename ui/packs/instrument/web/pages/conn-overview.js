@@ -13,7 +13,7 @@ import { h, svg, replace } from '../shared/dom.js';
 import { scrollBox } from '../shared/scrollbox.js';
 import { buildUrl } from '../shared/state.js';
 import { formatNumber } from '../shared/i18n.js';
-import { formatDuration } from '../shared/time.js';
+import { formatDuration, startOf, zoneName, HOUR } from '../shared/time.js';
 import { icon } from '../core/icons.js';
 import { panel, note } from '../core/page.js';
 import { errorWords } from '../core/states.js';
@@ -146,6 +146,17 @@ function spark() {
 
 /* ---------------------------------------------------------------------- one connection */
 
+/**
+ * A connection's tries "today" in the viewer's own day: the hourly counters (`hourly`, the last 24 hours, oldest first)
+ * from the hour that holds the viewer's midnight on (in a zone whose midnight is not on the hour, that hour counts
+ * whole). Without hourly counters: the server's own count, since midnight UTC (`utc: true`).
+ */
+export function todayCount(c, midnightMs) {
+  const hourly = Array.isArray(c?.hourly) ? c.hourly : null;
+  if (!hourly?.length || !Number.isFinite(midnightMs) || !hourly.every((x) => Number.isFinite(x?.hour_ms))) return { count: c?.today?.count ?? 0, utc: true };
+  return { count: hourly.reduce((n, x) => n + (x.hour_ms + HOUR > midnightMs ? (x.count || 0) : 0), 0), utc: false };
+}
+
 function connRow(onLink, onOpen, opens) {
   let c = null;
   const st = h('div', { class: 'co-c co-st' });
@@ -185,7 +196,7 @@ function connRow(onLink, onOpen, opens) {
   const viewHref = () => (can() ? buildUrl('settings-integrations', { query: { conn: c.id } }) : c?.link || '#');
   const el = h('a', { class: 'co-row', href: '#', onclick: open }, st, name, contact.el, today.el, ok.el, up.el, spc);
 
-  function paint(next) {
+  function paint(next, day = null) {
     c = next;
     setAttr(el, 'href', viewHref());
     if (can()) setAttr(el, 'title', 'Open to see what comes in on it, live');
@@ -202,11 +213,13 @@ function connRow(onLink, onOpen, opens) {
     setAttr(miss, 'title', nMiss ? `${n0(nMiss)} ${nMiss === 1 ? 'log is' : 'logs are'} missing on the server; the car was asked to send ${nMiss === 1 ? 'it' : 'them'} again.` : '');
     setText(pace, `${cap(UNIT[c.unit]?.[1] || 'tries')} · ${paceText(c)}`);
     const capN = c.today?.cap;
-    setText(today.v, capN != null ? `${n0(c.today?.count)} of ${n0(capN)}` : n0(c.today?.count));
-    setText(today.s, capN != null ? `${unitWord(c, 2)}; cap per UTC day` : `${unitWord(c, c.today?.count)} since 0:00 UTC`);
+    // today in the viewer's own day (the account's zone, else the page's), from the hourly counters
+    const td = capN != null || !day ? { count: c.today?.count ?? 0, utc: true } : todayCount(c, day.midnight);
+    setText(today.v, capN != null ? `${n0(td.count)} of ${n0(capN)}` : n0(td.count));
+    setText(today.s, capN != null ? `${unitWord(c, 2)}; cap per UTC day` : `${unitWord(c, td.count)} since 0:00 ${td.utc ? 'UTC' : day.zone}`);
     bar.hidden = capN == null;
     if (capN != null) {
-      const f = Math.min(1, (c.today?.count || 0) / Math.max(1, capN));
+      const f = Math.min(1, (td.count || 0) / Math.max(1, capN));
       bar.style.setProperty('--w', `${(f * 100).toFixed(1)}%`);
       bar.classList.toggle('bar--warm', f >= 0.8);
     }
@@ -341,7 +354,10 @@ export function connectionsOverview(ctx, { onLocal, onOpen = null, opens = null 
       rows.clear(); for (const [k, v] of next) rows.set(k, v);
       replace(list, [...rows.values()].map((r) => r.el));
     }
-    conns.forEach((c) => rows.get(c.id).paint(c));
+    // the viewer's day: midnight in the zone the page shows times in (the account's own, else the car's or this browser's)
+    const t0 = now();
+    const day = ctx.tz ? { midnight: startOf(t0, 'day', ctx.tz), zone: zoneName(t0, ctx.tz) } : null;
+    conns.forEach((c) => rows.get(c.id).paint(c, day));
     const ps = data.problems || [];
     const pids = ps.map((p) => p.id);
     if (pids.join('\n') !== [...probs.keys()].join('\n')) {

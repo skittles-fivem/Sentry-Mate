@@ -26,7 +26,7 @@
 import * as state from '../shared/state.js';
 import { h, replace, cover, setVars, disclose } from '../shared/dom.js';
 import { column } from '../shared/csv.js';
-import { formatDate, formatTime, formatDateTime, formatDuration, HOUR } from '../shared/time.js';
+import { formatDate, formatTime, formatDateTime, formatDuration, HOUR, shownZone } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, metric, figures, pill, tag } from '../core/page.js';
@@ -480,7 +480,7 @@ export async function mount(ctx) {
     const key = JSON.stringify(fw);
     if (key === fwKey) return;
     fwKey = key;
-    const ftz = fw.time_zone || tz;
+    const ftz = shownZone(fw.time_zone || tz);
     const day = (ms) => formatDate(ms, ftz, { year: true });
     const mods = fw.modules || [];
     replace(fwSlot,

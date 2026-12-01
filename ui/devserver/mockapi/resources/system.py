@@ -499,10 +499,18 @@ def release_notice(req):
         return None
     nw = s["newest"]
     import datetime
-    d = datetime.datetime.fromtimestamp(nw["date_ms"] / 1000, datetime.timezone.utc)
-    # named by its number, as the real server does (crates/release Newest::summary); the commit is in `detail`
+    # the date in the viewer's time zone (the account's own, else default_time_zone, else UTC), as the real server
+    # says it (crates/release Newest::summary_in): a build at 01:14 UTC on Dec 1 is Nov 30 in Chicago
+    try:
+        # the viewer's own time zone when the account chose one, else the server's
+        own = req.store.get_prefs(req.account).get("time_zone") if req.account else None
+        tz = ZoneInfo(own or req.store.server_settings.get("default_time_zone") or "UTC")
+    except (ZoneInfoNotFoundError, ValueError):
+        tz = datetime.timezone.utc
+    d = datetime.datetime.fromtimestamp(nw["date_ms"] / 1000, tz)
+    # named by its number, as the real server does; the commit is in `detail`
     when = f"{d.strftime('%b')} {d.day}" + ("" if d.year == datetime.datetime.fromtimestamp(
-        req.app.cfg.now_ms / 1000, datetime.timezone.utc).year else f", {d.year}")
+        req.app.cfg.now_ms / 1000, tz).year else f", {d.year}")
     changes = "1 change" if nw["changes"] == 1 else f"{nw['changes']} changes"
     number = f"build {nw['build']}" if nw.get("build") is not None else ""
     msg = f"A newer build is ready: {', '.join(x for x in (number, when, changes) if x)}."

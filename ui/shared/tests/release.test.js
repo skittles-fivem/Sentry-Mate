@@ -61,7 +61,7 @@ test('server updates card: this build, the newest, last checked, in every state 
   assert.equal(row(off, 'checked').text, '—');
   const newest = { short: '9c1e7d3', build: 42, date_ms: Date.UTC(2026, 10, 21), changes: 4 };
   const newer = r.serverUpdates(about, { enabled: true, status: 'newer', checked_ms: NOW - 2 * 3600e3, newest }, NOW);
-  assert.deepEqual([row(newer, 'newest').text, row(newer, 'newest').badge, row(newer, 'newest').title], ['build 42, Nov 21, 4 changes', 'Newer', 'commit 9c1e7d3']);
+  assert.deepEqual([row(newer, 'newest').text, row(newer, 'newest').badge, row(newer, 'newest').title], ['build 42, Nov 21, 4 changes', 'Newer', 'commit 9c1e7d3 · published Nov 21, 2026, 12:00 AM UTC']);
   assert.equal(row(newer, 'checked').text, '2 h ago');
   const same = r.serverUpdates(about, { enabled: true, status: 'up_to_date', checked_ms: NOW, newest: { build: 41, date_ms: Date.UTC(2026, 10, 20), changes: 0 } }, NOW);
   assert.deepEqual([row(same, 'newest').text, row(same, 'newest').badge], ['build 41, Nov 20', 'Up to date']);
@@ -75,4 +75,30 @@ test('server updates card: this build, the newest, last checked, in every state 
   assert.equal(row(r.serverUpdates({ version: '0.1.0', build: { dev: true } }, null, NOW), 'this').text, '0.1.0 · dev build');
   assert.equal(off.doc.href, null);
   assert.equal(r.updatingDoc({ links: { source: 'https://example.org/owner/app/' } }).href, 'https://example.org/owner/app/blob/main/docs/install.md#updating');
+});
+
+test('build dates in the page\'s time zone: a build just after midnight UTC is the day before in Chicago', async () => {
+  const r = await load();
+  const built = Date.UTC(2026, 11, 1, 1, 14); // 01:14 UTC on Dec 1 = 7:14 PM CST on Nov 30
+  const now = built + 3600e3;
+  const about = { version: '0.1.0', build: { version: '0.1.0', number: 164, short: '2f44a52', built_ms: built, dev: false } };
+  assert.equal(r.buildDate(built, now), 'Dec 1', 'UTC without a zone');
+  assert.equal(r.buildDate(built, now, 'America/Chicago'), 'Nov 30');
+  assert.equal(r.buildDate(built, now, 'Europe/Berlin'), 'Dec 1');
+  assert.equal(r.buildDate(built, now, 'Not/AZone'), 'Dec 1', 'a zone the browser does not know: UTC');
+  assert.equal(r.buildLabel(about, now, 'America/Chicago'), '0.1.0 · build 164 · Nov 30');
+  assert.equal(r.buildTime(built, 'America/Chicago'), 'Nov 30, 2026, 7:14 PM CST');
+  assert.equal(r.buildTitle(about, 'America/Chicago'), 'commit 2f44a52 · built Nov 30, 2026, 7:14 PM CST');
+  assert.equal(r.buildTitle(about), 'commit 2f44a52', 'no zone given: the commit alone');
+  const newest = { short: '9c1e7d3', build: 165, date_ms: built, changes: 2 };
+  assert.equal(r.newestText(newest, now, 'America/Chicago'), 'build 165, Nov 30, 2 changes');
+  assert.equal(r.releaseStatus({ status: 'newer', newest }, now, 'America/Chicago').text, 'A newer build is ready: build 165, Nov 30, 2 changes');
+  const u = r.serverUpdates(about, { enabled: true, status: 'newer', checked_ms: now, newest }, now, 'America/Chicago');
+  const row = (k) => u.rows.find((x) => x.key === k);
+  assert.deepEqual([row('built').text, row('built').title], ['Nov 30', 'Nov 30, 2026, 7:14 PM CST']);
+  assert.deepEqual([row('newest').text, row('newest').title], ['build 165, Nov 30, 2 changes', 'commit 9c1e7d3 · published Nov 30, 2026, 7:14 PM CST']);
+  // New Year in Chicago: still last year there, so no year shown on Dec 31 while it is Dec 31
+  const ny = Date.UTC(2027, 0, 1, 1, 0);
+  assert.equal(r.buildDate(ny, ny, 'America/Chicago'), 'Dec 31');
+  assert.equal(r.buildDate(ny, ny + 86400e3, 'America/Chicago'), 'Dec 31, 2026');
 });

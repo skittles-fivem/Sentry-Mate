@@ -71,10 +71,15 @@ impl Build {
     /// How pages show it: `0.1.0 · build 41 · Nov 22` (the year added when not `now_ms`'s), the date left out when
     /// unknown. A build with no number (a local one) is `0.1.0 · dev build`: the commit is never in the label.
     pub fn label(&self, now_ms: u64) -> String {
+        self.label_in(now_ms, &|_| 0)
+    }
+
+    /// [`Build::label`] with the date in a time zone: `offset(ms)` is the zone's offset from UTC at that time, in ms.
+    pub fn label_in(&self, now_ms: u64, offset: &dyn Fn(u64) -> i64) -> String {
         let Some(n) = self.number.filter(|_| !self.dev()) else { return format!("{} · dev build", self.version) };
         let mut parts = vec![self.version.clone(), format!("build {n}")];
         if let Some(d) = self.built_ms {
-            parts.push(build_date(d, now_ms));
+            parts.push(build_date_in(d, now_ms, offset));
         }
         parts.join(" · ")
     }
@@ -84,12 +89,18 @@ impl Newest {
     /// `build 42, Nov 22, 1 change`: the newer build as the notice and the pages name it (without a run number,
     /// only the date and the count; the commit stays in the change list).
     pub fn summary(&self, now_ms: u64) -> String {
+        self.summary_in(now_ms, &|_| 0)
+    }
+
+    /// [`Newest::summary`] with the date in a time zone (the server's: a build published at 01:14 UTC on Dec 1 is
+    /// Nov 30 in Chicago): `offset(ms)` is the zone's offset from UTC at that time, in ms.
+    pub fn summary_in(&self, now_ms: u64, offset: &dyn Fn(u64) -> i64) -> String {
         let mut parts = Vec::new();
         if let Some(n) = self.build {
             parts.push(format!("build {n}"));
         }
         if let Some(d) = self.date_ms {
-            parts.push(build_date(d, now_ms));
+            parts.push(build_date_in(d, now_ms, offset));
         }
         parts.push(if self.changes == 1 { "1 change".into() } else { format!("{} changes", self.changes) });
         parts.join(", ")
@@ -111,10 +122,18 @@ fn civil(ms: u64) -> (i64, i64, i64) {
 
 /// `Nov 22` (UTC), with the year when it is not `now_ms`'s year: `Nov 22, 2025`.
 pub fn build_date(ms: u64, now_ms: u64) -> String {
+    build_date_in(ms, now_ms, &|_| 0)
+}
+
+/// [`build_date`] in a time zone: `offset(ms)` is the zone's offset from UTC at that time, in ms (both the date and
+/// "this year" are the zone's).
+pub fn build_date_in(ms: u64, now_ms: u64, offset: &dyn Fn(u64) -> i64) -> String {
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    let (y, m, d) = civil(ms);
+    let local =
+        |t: u64| u64::try_from(i64::try_from(t).unwrap_or(i64::MAX).saturating_add(offset(t)).max(0)).unwrap_or(0);
+    let (y, m, d) = civil(local(ms));
     let month = MONTHS.get(usize::try_from(m - 1).unwrap_or(0)).copied().unwrap_or("Jan");
-    if y == civil(now_ms).0 { format!("{month} {d}") } else { format!("{month} {d}, {y}") }
+    if y == civil(local(now_ms)).0 { format!("{month} {d}") } else { format!("{month} {d}, {y}") }
 }
 
 /// A full commit id: 40 hex characters, lower case.
@@ -251,5 +270,34 @@ mod tests {
         assert_eq!(n.summary(NOV_22), "Nov 22, 4 changes");
         assert_eq!(build_date(0, NOV_22), "Jan 1, 1970");
         assert_eq!(build_date(NOV_22 + 2 * 86_400_000, NOV_22), "Nov 24");
+    }
+
+    #[test]
+    fn a_date_in_the_servers_zone() {
+        // built 01:14 UTC on Dec 1: in Chicago (UTC-6) still Nov 30, in Berlin (UTC+1) Dec 1
+        let dec1 = NOV_22 + 9 * 86_400_000 + 74 * 60_000;
+        let chicago = |_: u64| -6 * 3_600_000;
+        let berlin = |_: u64| 3_600_000;
+        assert_eq!(build_date(dec1, dec1), "Dec 1");
+        assert_eq!(build_date_in(dec1, dec1, &chicago), "Nov 30");
+        assert_eq!(build_date_in(dec1, dec1, &berlin), "Dec 1");
+        let b = Build::from_parts("0.1.0", Some("164"), Some(SHA), Some("2026-12-01T01:14:00Z"));
+        assert_eq!(b.built_ms, Some(dec1));
+        assert_eq!(b.label_in(dec1, &chicago), "0.1.0 · build 164 · Nov 30");
+        let n = Newest {
+            commit: SHA.into(),
+            short: "2f44a52".into(),
+            date_ms: Some(dec1),
+            build: Some(164),
+            changes: 2,
+            titles: vec![],
+            more: 0,
+            compare_url: String::new(),
+        };
+        assert_eq!(n.summary_in(dec1, &chicago), "build 164, Nov 30, 2 changes");
+        // New Year's Eve in Chicago is still last year there
+        let jan1 = 1_798_761_600_000 + 3_600_000; // 2027-01-01T01:00Z
+        assert_eq!(build_date_in(jan1, jan1, &chicago), "Dec 31");
+        assert_eq!(build_date_in(jan1, jan1 + 86_400_000, &chicago), "Dec 31, 2026");
     }
 }

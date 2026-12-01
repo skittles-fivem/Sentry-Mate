@@ -11,7 +11,7 @@ import * as state from '../shared/state.js';
 import { h, replace, setVars, cssVar } from '../shared/dom.js';
 import { downloadCsv, csvFilename, column } from '../shared/csv.js';
 import { format, formatMoney, formatMoneyList, unitLabel, rangeLabel } from '../shared/units.js';
-import { formatTime, formatDate, formatDuration, buckets, bucketKey } from '../shared/time.js';
+import { formatTime, formatDate, formatDuration, buckets, bucketKey, shownZone } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
 import { spotText } from '../core/fmt.js';
@@ -149,7 +149,7 @@ export async function mount(ctx) {
   const multi = !fixedCar;
   const carsParam = fixedCar ? null : (chosen === 'all' ? 'all' : viewCars.join(','));
   const carName = (cid) => carById.get(cid)?.name || cid;
-  const carZone = (cid) => carById.get(cid)?.time_zone || tz;
+  const carZone = (cid) => shownZone(carById.get(cid)?.time_zone || tz);
   const scopeName = fixedCar ? fixedCar.name : chosen === 'all' ? (fleet.length === 1 ? fleet[0].name : fleet.length ? `All ${formatNumber(fleet.length)} cars` : 'No car yet') : viewCars.length === 1 ? carName(viewCars[0]) : `${formatNumber(viewCars.length)} cars`;
   const listPath = fixedCar ? `cars/${enc(fixedCar.id)}/charges` : 'charges';
   const statsPath = fixedCar ? `cars/${enc(fixedCar.id)}/charging-stats` : 'charging-stats';
@@ -345,8 +345,8 @@ export async function mount(ctx) {
   const columns = [
     multi ? { key: 'car', label: 'Car', cls: 'col-car', render: (c) => h('span', { class: 'car-name', title: carName(c.car) }, carName(c.car)), csv: (c) => carName(c.car) } : null,
     { key: 'start', label: 'Start', sort: 'start', firstDir: 'desc', cover: ['charges.table.date', 'charges.link.view_details', 'charges.table.odometer'], title: 'Start, then end; the odometer in the date’s title', render: (c) => h('span', { class: 'cell-text' },
-      h('a', { class: 'main', href: state.buildUrl('charge', { car: c.car, charge: c.id }), title: c.odometer_km != null ? `Odometer ${format(c.odometer_km, 'odometer')}` : null }, `${formatDate(c.start_ms, c.time_zone || tz, { year: false })}, ${formatTime(c.start_ms, c.time_zone || tz)}`),
-      h('span', { class: 'sub start-sub' }, c.end_ms ? `to ${formatTime(c.end_ms, c.time_zone || tz)}` : h('span', { class: 'tag tag--live' }, 'charging now'),
+      h('a', { class: 'main', href: state.buildUrl('charge', { car: c.car, charge: c.id }), title: c.odometer_km != null ? `Odometer ${format(c.odometer_km, 'odometer')}` : null }, `${formatDate(c.start_ms, shownZone(c.time_zone || tz), { year: false })}, ${formatTime(c.start_ms, shownZone(c.time_zone || tz))}`),
+      h('span', { class: 'sub start-sub' }, c.end_ms ? `to ${formatTime(c.end_ms, shownZone(c.time_zone || tz))}` : h('span', { class: 'tag tag--live' }, 'charging now'),
         c.has_gaps ? h('span', { class: 'flag-ico', title: `Data missing for ${formatDuration(c.flags?.gap_ms || 0)} inside this charge` }, icon('warn', 'ico--sm')) : null)),
       csv: (c) => iso(c.start_ms) },
     { key: 'place', label: 'Place', cls: 'col-place', cover: ['charges.table.location', 'charges.link.geofence'], render: (c) => {
@@ -404,8 +404,8 @@ export async function mount(ctx) {
     columns: [
       multi ? { key: 'car', label: 'Car', render: (c) => carName(c.car), csv: (c) => carName(c.car) } : null,
       { key: 'id', label: 'Charge', cover: 'charges.incomplete.col.id', render: (c) => h('a', { class: 'main mono', href: state.buildUrl('charge', { car: c.car, charge: c.id }) }, c.id), csv: (c) => c.id },
-      { key: 'start', label: 'Start', cover: 'charges.incomplete.col.start_date', render: (c) => `${formatDate(c.start_ms, c.time_zone || tz, { year: false })}, ${formatTime(c.start_ms, c.time_zone || tz)}`, csv: (c) => iso(c.start_ms) },
-      { key: 'end', label: 'Last recorded', cover: 'charges.incomplete.col.end_date', render: (c) => (c.end_ms ? formatTime(c.end_ms, c.time_zone || tz) : 'still going'), csv: (c) => iso(c.end_ms) },
+      { key: 'start', label: 'Start', cover: 'charges.incomplete.col.start_date', render: (c) => `${formatDate(c.start_ms, shownZone(c.time_zone || tz), { year: false })}, ${formatTime(c.start_ms, shownZone(c.time_zone || tz))}`, csv: (c) => iso(c.start_ms) },
+      { key: 'end', label: 'Last recorded', cover: 'charges.incomplete.col.end_date', render: (c) => (c.end_ms ? formatTime(c.end_ms, shownZone(c.time_zone || tz)) : 'still going'), csv: (c) => iso(c.end_ms) },
       { key: 'why', label: 'What is missing', render: (c) => (c.flags?.in_progress || c.end_ms == null ? 'Under way; it ends when the next logs arrive' : `No data for ${formatDuration(c.flags?.gap_ms || 0)} inside it; open it to see where`) },
       { key: 'added', label: 'Added', num: true, cover: 'charges.incomplete.col.energy_added', render: (c) => format(c.energy_added_kwh, 'energy'), csv: column('Energy added', 'energy_added_kwh', 'energy') },
       { key: 'grid', label: 'From grid', num: true, cover: 'charges.incomplete.col.energy_used', render: (c) => (c.energy_grid_kwh != null ? format(c.energy_grid_kwh, 'energy') : h('span', { class: 'faint' }, c.kind === 'dc' ? 'not measured (DC)' : '—')), csv: column('Energy from grid', 'energy_grid_kwh', 'energy') },
@@ -753,7 +753,7 @@ export async function mount(ctx) {
             const i = u.cursor.idx;
             if (i == null || u.cursor.left < 0) { idleDelta(); return; }
             const r = rows[i];
-            replace(deltaRead, `${multi ? `${carName(r.car)} · ` : ''}${formatDate(r.start_ms, r.time_zone || tz, { year: false })}, ${formatTime(r.start_ms, r.time_zone || tz)} · `, h('b', null, `${pct(r.start_soc_pct)} → ${pct(r.end_soc_pct)}`), ` · ${KIND[r.kind] || 'Unknown'} · ${placeLabel(r)}`);
+            replace(deltaRead, `${multi ? `${carName(r.car)} · ` : ''}${formatDate(r.start_ms, shownZone(r.time_zone || tz), { year: false })}, ${formatTime(r.start_ms, shownZone(r.time_zone || tz))} · `, h('b', null, `${pct(r.start_soc_pct)} → ${pct(r.end_soc_pct)}`), ` · ${KIND[r.kind] || 'Unknown'} · ${placeLabel(r)}`);
             const k = colIndex.get(bucketKey(r.start_ms, unit, tz));
             showCol(k ?? null, true);
             u.redraw(false, false);
@@ -881,7 +881,7 @@ export async function mount(ctx) {
     if (!sessions.length) { replace(plotEl, h('div', { class: 'map-fallback' }, `${carName(curveCar)} did not fast-charge in this period.`)); return; }
     await loadUPlot();
     if (!ctx.alive()) return;
-    const tzc = data.time_zone || tz;
+    const tzc = shownZone(data.time_zone || tz);
     const maxP = Math.max(10, ...sessions.flatMap((s) => s.points.map((p) => p.power_kw || 0)));
     let dots = [], hover = null;
     const make = (width, height) => {

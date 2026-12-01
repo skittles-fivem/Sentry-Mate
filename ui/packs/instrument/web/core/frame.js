@@ -11,7 +11,7 @@ import * as api from '../shared/api.js';
 import * as state from '../shared/state.js';
 import { buildLabel, buildTitle } from '../shared/release.js';
 import { h, replace, cover, safeUrl } from '../shared/dom.js';
-import { formatTime, zoneName } from '../shared/time.js';
+import { formatTime, zoneName, shownZone } from '../shared/time.js';
 import { liveWords } from '../shared/live.js';
 import { format } from '../shared/units.js';
 import { icon, brandMark } from './icons.js';
@@ -22,7 +22,7 @@ import { openCarSwitcher, carLink, SWITCH_KEYS } from './carswitch.js';
 import { accountMenu, toggleAccountMenu, roleText } from './account.js';
 import { initNotices, loadNotices, onNotices } from './notices.js';
 import { initFlash } from './flash.js';
-import { applyPrefs, getMe } from './prefs.js';
+import { applyPrefs, getMe, onPrefs } from './prefs.js';
 import { onSession } from './session.js';
 import { signedInHint } from '../shared/prefetch.js';
 import { refreshAgo, stateLabel, carMeta } from './fmt.js';
@@ -209,8 +209,9 @@ function showFreshness(info) {
 }
 
 function tickClock() {
+  paintVersion();
   if (!els.clock) return;
-  const tz = shown.tz;
+  const tz = shownZone(shown.tz); // the account's own zone when it chose one, else the car's
   els.clock.hidden = !tz;
   if (tz) els.clock.textContent = `${formatTime(api.now(), tz)} ${zoneName(api.now(), tz)}`;
 }
@@ -267,11 +268,23 @@ function buildFooter() {
   Object.assign(els, { version, update });
 }
 
+// the build in the footer, its date in the zone of the clock at the top (else this browser's), the build's time on
+// hover; drawn again when that zone changes
+let aboutRead = null;
+const browserZone = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || null; } catch { return null; } };
+function paintVersion() {
+  if (!aboutRead || !els.version) return;
+  const tz = shownZone(shown.tz) || browserZone();
+  const text = `Sentry Mate ${buildLabel(aboutRead, api.now(), tz)} · ${aboutRead.ui_pack?.name || 'Instrument'} ${aboutRead.ui_pack?.version || ''}`.trim();
+  if (els.version.textContent !== text) els.version.textContent = text;
+  const title = buildTitle(aboutRead, tz);
+  if (els.version.title !== title) els.version.title = title;
+}
+
 async function loadAbout() {
   try {
-    const a = await api.get('about', null, { maxAgeMs: 600000 });
-    els.version.textContent = `Sentry Mate ${buildLabel(a)} · ${a.ui_pack?.name || 'Instrument'} ${a.ui_pack?.version || ''}`.trim();
-    els.version.title = buildTitle(a);
+    aboutRead = await api.get('about', null, { maxAgeMs: 600000 });
+    paintVersion();
   } catch { /* the footer keeps the plain name */ }
 }
 
@@ -383,6 +396,7 @@ export function initFrame() {
   showFreshness(api.eventsState());
   document.addEventListener('keydown', onKey);
   setInterval(() => { tickClock(); refreshAgo(); }, 15000);
+  onPrefs(() => tickClock()); // the account's own time zone changed: the clock and the footer say it at once
   // a browser signed in last time asks for the frame's first reads with the session check, not after it: the first
   // page waits for the notices bar (a signed-out browser's answers are 401s, forgotten; signing in asks again)
   let early = signedInHint();

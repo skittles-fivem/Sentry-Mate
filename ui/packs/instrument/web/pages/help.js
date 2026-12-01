@@ -119,7 +119,7 @@ export async function mount(ctx) {
   const pack = about.ui_pack || {};
   const apiMismatch = pack.api != null && about.api_version != null && String(pack.api) !== String(about.api_version);
   const versionCell = h('div', { class: 'help-version' },
-    h('span', { class: 'help-version-main mono', title: buildTitle(about) || null }, buildLabel(about, ctx.api.now()) || '—'),
+    h('span', { class: 'help-version-main mono', title: buildTitle(about, ctx.tz) || null }, buildLabel(about, ctx.api.now(), ctx.tz) || '—'),
     about.dev_server ? pill('Dev server, made-up data', { tone: 'warm', ic: 'warn' }) : null);
 
   const releaseCell = h('div', { class: 'help-release' });
@@ -127,7 +127,7 @@ export async function mount(ctx) {
     const now = ctx.api.now();
     const n = (list || []).find((x) => x.code === 'release_available');
     const turnLink = ctx.admin ? h('a', { class: 'link', href: `${state.buildUrl('settings-server')}#release-check` }, 'Release check in Settings: Server and access') : null;
-    const st = release ? releaseStatus(release, now) : null;
+    const st = release ? releaseStatus(release, now, ctx.tz) : null;
     const when = release ? checkedAgo(release, now) : '';
     if (!release) {
       replace(releaseCell, h('span', null, 'Could not read the release check'), h('span', { class: 'explain' }, 'The server did not answer; try again later.'));

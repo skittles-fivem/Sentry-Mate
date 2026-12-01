@@ -3,6 +3,7 @@
 // itself when a car is added, renamed or changes state (live events). Each person can pin cars; pinned
 // cars come first in "Your order" (preferences pinned_cars).
 
+import { shownZone } from '../shared/time.js';
 import * as state from '../shared/state.js';
 import { h, replace, setVars } from '../shared/dom.js';
 import { format } from '../shared/units.js';
@@ -150,7 +151,7 @@ export async function mount(ctx) {
       srcMark(c, { short: true, cls: 'car-src' })) },
     { key: 'state', label: 'State', render: (c) => isSold(c) ? h('span', { class: 'cell-since' }, h('b', { class: 'sold-word' }, 'Sold'), h('span', null, c.sold_date ? `on ${c.sold_date}` : 'date not given')) : h('span', { class: 'cell-since' },
       statePill(c.now?.state, { stale: c.now?.stale }),
-      h('span', null, c.now?.since_ms ? `since ${when(c.now.since_ms, c.time_zone)}` : 'no data yet')) },
+      h('span', null, c.now?.since_ms ? `since ${when(c.now.since_ms, shownZone(c.time_zone))}` : 'no data yet')) },
     { key: 'soc', label: 'Battery', sort: 'soc', firstDir: 'desc', title: 'Battery charge and estimated range, last known value', render: (c) => {
       if (isSold(c)) return soldCell(c);
       const soc = c.now?.soc_pct;
@@ -166,9 +167,9 @@ export async function mount(ctx) {
     } },
     { key: 'age', label: 'Data', sort: 'last_activity', firstDir: 'desc', title: 'When the newest value was recorded. Logs arrive about a minute after the car records them; stale means no upload for over an hour.', render: (c) => {
       const n = c.now || {};
-      if (isSold(c)) return h('span', { class: 'cell-since' }, h('span', { class: 'age age--old' }, n.at_ms ? agoEl(n.at_ms, c.time_zone) : 'no data'), h('span', null, 'history kept'));
+      if (isSold(c)) return h('span', { class: 'cell-since' }, h('span', { class: 'age age--old' }, n.at_ms ? agoEl(n.at_ms, shownZone(c.time_zone)) : 'no data'), h('span', null, 'history kept'));
       return h('span', { class: 'cell-since' },
-        h('span', { class: ['age', n.stale ? 'age--stale' : n.state === 'driving' || n.state === 'charging' ? 'age--fresh' : 'age--old'] }, n.stale ? icon('clock') : null, n.at_ms ? agoEl(n.at_ms, c.time_zone) : 'no data'),
+        h('span', { class: ['age', n.stale ? 'age--stale' : n.state === 'driving' || n.state === 'charging' ? 'age--fresh' : 'age--old'] }, n.stale ? icon('clock') : null, n.at_ms ? agoEl(n.at_ms, shownZone(c.time_zone)) : 'no data'),
         n.stale ? h('span', null, 'last known state') : null);
     } },
     { key: 'pin', label: 'Order', cls: 'col-pin', csv: false, render: pinBtn },
