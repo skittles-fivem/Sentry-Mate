@@ -19,7 +19,7 @@ import { h, replace, cssVar } from '../shared/dom.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
 import { format, formatMoney } from '../shared/units.js';
 import { formatNumber, compareText } from '../shared/i18n.js';
-import { startOf, addPeriod } from '../shared/time.js';
+import { startOf, addPeriod, shownZone } from '../shared/time.js';
 import { dropJumps, lineOf } from '../shared/tracks.js';
 import { icon } from '../core/icons.js';
 import { soldParts, soldToggle } from '../core/carswitch.js';
@@ -74,7 +74,7 @@ export async function mount(ctx) {
   const carName = (cid) => carById.get(cid)?.name || cid;
   const carTz = (cid) => carById.get(cid)?.time_zone || ctx.tz;
   const colorOf = new Map(viewCars.map((cid, i) => [cid, CAR_COLORS[i % CAR_COLORS.length]]));
-  const rowTz = (r) => r.time_zone || (r.car ? carTz(r.car) : r.cars?.length === 1 ? carTz(r.cars[0]) : ctx.tz);
+  const rowTz = (r) => shownZone(r.time_zone || (r.car ? carTz(r.car) : r.cars?.length === 1 ? carTz(r.cars[0]) : ctx.tz));
   const scopeName = chosen === 'all' ? (fleet.length === 1 ? fleet[0].name : `All ${formatNumber(fleet.length)} cars`)
     : viewCars.length === 1 ? carName(viewCars[0]) : `${formatNumber(viewCars.length)} cars`;
   const fileBase = chosen === 'all' ? 'all-cars' : viewCars.map(carName).join('-');

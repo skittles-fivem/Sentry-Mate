@@ -79,6 +79,7 @@ DEFAULT_PREFS = {
     "pinned_cars": [],
     "main_car": None,
     "last_car": None,
+    "time_zone": None,  # the account's own time zone (IANA), None: Automatic (each car's own)
 }
 
 

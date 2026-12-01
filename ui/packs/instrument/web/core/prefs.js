@@ -7,6 +7,7 @@
 import * as api from '../shared/api.js';
 import { setUnits } from '../shared/units.js';
 import { setLocale } from '../shared/i18n.js';
+import { setAccountZone } from '../shared/time.js';
 import { applyInterface, applyTheme } from './display.js';
 import { setCarPrefs } from '../shared/state.js';
 
@@ -30,6 +31,7 @@ export function applyPrefs(p) {
   prefs = p;
   setCarPrefs(p); // main_car / last_car: the car pages without one in the address show
   setUnits(p);
+  setAccountZone(p.time_zone || null); // the account's own time zone, or Automatic (each car's)
   setLocale(p.language || 'auto'); // also sets <html lang>: en-GB, or the language the text is really in
   if (p.theme) applyTheme(p.theme);
   if (p.interface_size != null || p.follow_screen != null) {

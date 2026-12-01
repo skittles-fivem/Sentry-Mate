@@ -17,6 +17,7 @@
 import { h, replace, setVars } from '../shared/dom.js';
 import { compactionProgress, laterCompaction } from '../shared/compaction.js';
 import * as state from '../shared/state.js';
+import { shownZone, getAccountZone } from '../shared/time.js';
 import { format } from '../shared/units.js';
 import { icon } from '../core/icons.js';
 import { tip } from '../core/tip.js';
@@ -129,9 +130,10 @@ export async function mount(ctx) {
   // Main car, else the last one opened), else this browser's
   const clockId = state.preferredCar(S.cars);
   const clockCar = S.cars.find((c) => c.id === clockId) || null;
-  const tz = clockCar?.time_zone || ctx.tz;
+  const tz = shownZone(clockCar?.time_zone || ctx.tz);
   const zone = tzName(tz);
-  const zoneText = clockCar?.time_zone ? `${zone}, ${clockCar.name}'s time zone like the clock at the top` : `${zone}, this browser's time zone`;
+  const zoneText = getAccountZone() ? `${zone}, your own time zone (Settings: Display and units) like the clock at the top`
+    : clockCar?.time_zone ? `${zone}, ${clockCar.name}'s time zone like the clock at the top` : `${zone}, this browser's time zone`;
   const isoNote = `ISO 8601 with its UTC offset, ${tz}`;
 
   /* ---------------------------------------------------------------- how this server is reached */
@@ -1065,7 +1067,7 @@ export async function mount(ctx) {
     if (ctx.alive()) paintUpdates();
   }
   function paintUpdates() {
-    const u = serverUpdates(S.about, S.release, ctx.api.now());
+    const u = serverUpdates(S.about, S.release, ctx.api.now(), tz);
     const busy = updChecking || u.busy;
     replace(updBox,
       kv(u.rows.map((r) => [r.label, h('span', { class: ['ss-upd-val', `ss-upd-val--${r.tone || 'plain'}`] },

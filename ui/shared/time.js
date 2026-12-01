@@ -39,6 +39,19 @@ function zone(tz) {
   return 'UTC';
 }
 
+/* ------------------------------------------------------------------ the account's own zone */
+
+// The account's own time zone (`/me/preferences` `time_zone`), set by the pack when the preferences load; null:
+// Automatic, each car's own zone. Pages show every time in shownZone(theirZone): the account's zone when it chose
+// one. (Car data stays grouped by day in the car's zone on the server; this changes what times say, not the groups.)
+let accountZone = null;
+/** Sets the account's own zone (an IANA name), or null for Automatic. A zone the browser does not know is ignored. */
+export function setAccountZone(tz) { accountZone = isValidZone(tz) ? tz : null; }
+/** The account's own zone, or null (Automatic). */
+export const getAccountZone = () => accountZone;
+/** The zone to show a time in: the account's own when it chose one, else the zone given (a car's, a place's). */
+export const shownZone = (tz) => accountZone || tz;
+
 const partsFormats = new Map();
 function partsFormat(tz) {
   let f = partsFormats.get(tz);

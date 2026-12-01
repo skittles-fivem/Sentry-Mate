@@ -300,7 +300,7 @@ def get_prefs(req):
 PREF_WORDS = {"units": "units", "range": "range kind", "theme": "theme", "language": "language",
               "interface_size": "text size", "follow_screen": "follow the screen", "map_colors": "map colours",
               "map_style": "map style", "car_order": "car order", "pinned_cars": "pinned cars", "main_car": "main car",
-              "last_car": "last car"}
+              "last_car": "last car", "time_zone": "time zone"}
 
 
 def patch_prefs(req):
@@ -308,7 +308,7 @@ def patch_prefs(req):
     body = req.json()
     bad, rule = {}, {}
     allowed = {"units", "range", "theme", "language", "interface_size", "follow_screen", "map_colors", "map_style", "ui_pack",
-               "car_order", "pinned_cars", "main_car", "last_car"}
+               "car_order", "pinned_cars", "main_car", "last_car", "time_zone"}
     for k in body:
         if k not in allowed:
             bad[k] = "Unknown field."
@@ -354,6 +354,15 @@ def patch_prefs(req):
                 rule[k] = f"At most {most} cars."
             elif any(not req.ds.exists(c) or not st.sees(req.account, c) for c in v):
                 rule[k] = "Unknown car in the list."
+    if "time_zone" in body and body["time_zone"] is not None:
+        if not isinstance(body["time_zone"], str):
+            bad["time_zone"] = "Must be an IANA time zone, or null."
+        else:
+            try:
+                from zoneinfo import ZoneInfo
+                ZoneInfo(body["time_zone"])
+            except Exception:  # noqa: BLE001 (any name zoneinfo does not take)
+                rule["time_zone"] = "An IANA time zone such as America/Chicago, or null for each car's own."
     for k in ("main_car", "last_car"):
         if k in body and body[k] is not None:
             if not isinstance(body[k], str):

@@ -15,7 +15,7 @@ import { h, replace, cssVar } from '../shared/dom.js';
 import { format, formatMoney, formatMoneyList, convert, toMetric, unitLabel } from '../shared/units.js';
 import { formatNumber } from '../shared/i18n.js';
 import * as TI from '../shared/tiers.js';
-import { dayKey, dayStart, addDays } from '../shared/time.js';
+import { dayKey, dayStart, addDays, shownZone } from '../shared/time.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, metric, note } from '../core/page.js';
 import { dataTable } from '../core/table.js';
@@ -193,7 +193,7 @@ function examplesLine(ctx, e, cars = [], { done = false } = {}) {
         const c = byId[x.car];
         const isDrive = x.kind === 'drive';
         const href = isDrive ? state.buildUrl('drive', { car: x.car, drive: x.id }) : state.buildUrl('charge', { car: x.car, charge: x.id });
-        const when = x.start_ms != null ? dateTime(x.start_ms, c?.time_zone || ctx.tz) : 'time not known';
+        const when = x.start_ms != null ? dateTime(x.start_ms, shownZone(c?.time_zone || ctx.tz)) : 'time not known';
         const change = done && x.change === 'repriced' ? 'repriced' : CHANGE_WORD[x.change] || x.change;
         return h('li', null,
           icon(isDrive ? 'route' : 'bolt', 'ico--sm'),
@@ -564,7 +564,7 @@ async function mountEditor(ctx, q) {
       const la = now?.location?.lat?.value, lo = now?.location?.lon?.value;
       if (la != null && lo != null) {
         start = { lat: la, lon: lo, radius_m: R_NEW };
-        startNote = `Starts at ${c.name}’s last recorded position (${dateTime(now.location.lat.at_ms, c.time_zone || ctx.tz)}), with a ${format(R_NEW, 'length')} circle. Move it on the map.`;
+        startNote = `Starts at ${c.name}’s last recorded position (${dateTime(now.location.lat.at_ms, shownZone(c.time_zone || ctx.tz))}), with a ${format(R_NEW, 'length')} circle. Move it on the map.`;
         break;
       }
     }
@@ -1145,7 +1145,7 @@ async function mountEditor(ctx, q) {
 
   /* ---------- layout */
   const defaultsNote = h('p', { class: 'pl-hint-line pl-defaults', cover: 'web.geofences.form.defaults' }, icon('info', 'ico--sm'),
-    h('span', null, cur ? `Created ${cur.created_ms ? dateTime(cur.created_ms, cur.time_zone || ctx.tz) : 'before records began'}. Move the circle on the map or type the centre.` : startNote));
+    h('span', null, cur ? `Created ${cur.created_ms ? dateTime(cur.created_ms, shownZone(cur.time_zone || ctx.tz)) : 'before records began'}. Move the circle on the map or type the centre.` : startNote));
   const entryNote = h('p', { class: 'faint pl-entry', cover: 'web.geofences.form.entry-from-dashboards' },
     cur ? 'A place name on a drive, charge or stop opens this editor.' : 'A drive, charge or stop without a place opens a new place at its spot; a place name opens its editor.');
   const detailsPanel = panel({ title: 'Place', icon: 'pin', cls: 'pl-details' },

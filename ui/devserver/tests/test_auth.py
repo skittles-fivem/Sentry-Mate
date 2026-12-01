@@ -306,7 +306,7 @@ class Preferences(ServerCase):
     def test_get_patch(self):
         p = self.c.get("/api/v1/me/preferences")
         self.assertEqual(set(p), {"units", "range", "theme", "language", "interface_size", "follow_screen", "map_colors",
-                                  "map_style", "ui_pack", "car_order", "pinned_cars", "main_car", "last_car"})
+                                  "map_style", "ui_pack", "car_order", "pinned_cars", "main_car", "last_car", "time_zone"})
         self.assertEqual((p["main_car"], p["last_car"]), (None, None))
         self.assertEqual(p["map_colors"], "dimmed")
         self.assertIs(p["follow_screen"], True)

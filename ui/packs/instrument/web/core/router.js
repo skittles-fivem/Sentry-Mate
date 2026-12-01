@@ -24,7 +24,7 @@ import * as state from '../shared/state.js';
 import { loadPage, reloadPage, isPageFailed } from '../shared/build.js';
 import { scrolling, afterScroll, SCROLL_REST_MS } from './stage.js';
 import { h, replace, holdScroll, builtWith, ready as markReady, failed as markFailed, unready, setTitle as docTitle, on } from '../shared/dom.js';
-import { resolvePeriod, periodParams } from '../shared/time.js';
+import { resolvePeriod, periodParams, shownZone } from '../shared/time.js';
 import { pageInfo } from './pages.js';
 import * as frame from './frame.js';
 import * as session from './session.js';
@@ -106,7 +106,7 @@ async function warm(s) {
     car = await api.prefetch(api.apiPath`cars/${s.car}`, null, { maxAgeMs: 15000 });
     if (!car) return;
   }
-  const tz = car?.time_zone || fallbackZone;
+  const tz = shownZone(car?.time_zone || fallbackZone); // the account's own zone when it chose one
   const period = periodOf(s, info, tz, { warming: true });
   const mod = await modP;
   if (mod.css) pageSheet(id, new URL(`../pages/${id}.css`, import.meta.url).href, { on: false });
@@ -457,7 +457,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
     }
     if (!alive()) return;
   }
-  const tz = car?.time_zone || fallbackZone;
+  const tz = shownZone(car?.time_zone || fallbackZone); // the account's own zone when it chose one
   const period = periodOf(s, info, tz);
 
   frame.update({ s, info, car, period, tz });

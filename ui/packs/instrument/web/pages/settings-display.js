@@ -141,9 +141,26 @@ export async function mount(ctx) {
     paintMainCar(pp?.main_car ?? null);
     paintSwitch();
     paintLangExample();
+    paintZone(pp);
   }));
   ctx.onCleanup(onLocaleChange(() => { paintExample(); paintLangExample(); }));
   const browserLang = (navigator.languages && navigator.languages[0]) || navigator.language || 'unknown';
+  // the account's own time zone: Automatic (each car's own, as before) or one zone for everything shown
+  const browserZone = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch { return ''; } })();
+  const allZones = (() => { try { return Intl.supportedValuesOf('timeZone'); } catch { return []; } })();
+  const zoneSel = h('select', { class: 'select', id: 'set-zone', 'aria-label': 'Time zone',
+    onchange: (e) => savePref({ time_zone: e.target.value || null }, 'Time zone') });
+  const zoneExample = h('p', { class: 'setting-note' });
+  const paintZone = (pp) => {
+    const cur = pp?.time_zone || '';
+    const list = [...new Set([...(cur ? [cur] : []), ...(browserZone ? [browserZone] : []), 'UTC', ...allZones])];
+    replace(zoneSel, h('option', { value: '', selected: !cur }, 'Automatic: each car\'s own time zone'),
+      list.map((z) => h('option', { value: z, selected: z === cur }, z === browserZone ? `${z.replace(/_/g, ' ')} (this browser)` : z.replace(/_/g, ' '))));
+    replace(zoneExample, icon('info', 'ico--sm'), ' ', cur
+      ? ['Every time and date is shown in ', h('b', null, cur.replace(/_/g, ' ')), ': the clock at the top, drives, charges, build dates and Connections\' "Today". Days of a car\'s data (statistics, the logbook) stay the car\'s own days.']
+      : 'Times are shown in the zone of the car they belong to, and pages without a car in the main car\'s.');
+  };
+  paintZone(p);
   const lang = h('select', { class: 'select', 'aria-label': 'Language and number style', onchange: (e) => savePref({ language: e.target.value }, 'Language') },
     LOCALES.map(([v, l]) => h('option', { value: v, selected: (p.language || 'auto') === v || (v === 'en-US' && p.language === 'en') }, v === 'auto' ? `${l} (${browserLang})` : l)));
   // every pack the server offers (GET /ui-packs); the one running now is the served pack
@@ -185,6 +202,8 @@ export async function mount(ctx) {
     setting('Language', 'The text is in English for now. This sets how numbers and dates are written. "This browser\'s language" follows the language your browser asks for; the app tells the browser which language the page is in.',
       [lang, langExample],
       ['shell.locale', 'web.settings.general.ui-language', 'web.shell.locale-negotiation']),
+    setting('Time zone', 'The zone you see every time and date in, on every device you sign in on. Automatic shows each car\'s times in its own zone.',
+      [zoneSel, zoneExample]),
     setting('UI pack', `The design of the whole app. ${about?.ui_pack?.name ? `This page is the ${about.ui_pack.name} pack ${about.ui_pack.version || ''}.` : ''} Your choice is used the next time the app loads where the server offers that pack.`,
       [h('div', { class: 'row pack-row' }, packSel, switchBtn), switchNote]),
     setting('Main car', 'The car shown on pages without one in their address: the sidebar on All cars, the days on Travel, and links to car pages. With none, the car you looked at last is shown.',

@@ -1155,6 +1155,25 @@ async fn release_check_against_a_fake_github() {
     assert_eq!(notice["level"], "info");
     assert_eq!(notice["fix_link"], "/help#about");
     assert_eq!(notice["message"], "A newer build is ready: build 57, Nov 24, 2 changes.");
+    // the date is said in the server's time zone: 10:00 UTC on Nov 24 is already Nov 25 at UTC+14
+    let v = ok(&mut admin, "/api/v1/settings").await["version"].as_u64().unwrap();
+    let r = admin.patch("/api/v1/settings", json!({ "version": v, "default_time_zone": "Pacific/Kiritimati" })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let items = ok(&mut admin, "/api/v1/notices").await["items"].clone();
+    let zoned = items.as_array().unwrap().iter().find(|i| i["code"] == "release_available").cloned().unwrap();
+    assert_eq!(zoned["message"], "A newer build is ready: build 57, Nov 25, 2 changes.");
+    // an account that chose its own time zone is told the date in it: still Nov 24 in Los Angeles
+    let r = admin.patch("/api/v1/me/preferences", json!({ "time_zone": "Not/AZone" })).await;
+    assert_eq!((r.status, r.code()), (422, Some("invalid".into())), "{}", r.text());
+    let r = admin.patch("/api/v1/me/preferences", json!({ "time_zone": "America/Los_Angeles" })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json()["time_zone"], "America/Los_Angeles");
+    let items = ok(&mut admin, "/api/v1/notices").await["items"].clone();
+    let mine = items.as_array().unwrap().iter().find(|i| i["code"] == "release_available").cloned().unwrap();
+    assert_eq!(mine["message"], "A newer build is ready: build 57, Nov 24, 2 changes.");
+    // back to Automatic: the server's zone again
+    let r = admin.patch("/api/v1/me/preferences", json!({ "time_zone": null })).await;
+    assert_eq!((r.status, r.json()["time_zone"].clone()), (200, Value::Null), "{}", r.text());
     assert_eq!(notice["detail"]["commit"], NEWEST_BUILD);
     assert_eq!(notice["detail"]["version"], "abc1234");
     assert_eq!(notice["detail"]["build"], 57);
