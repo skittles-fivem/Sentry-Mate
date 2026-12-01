@@ -178,7 +178,10 @@ impl Filter {
 /// What making a car's stops needs.
 struct Stops<'a> {
     e: &'a Engine,
+    /// The car as it is (its own zone): what its charges are priced by.
     c: Car,
+    /// The zone the visits are put on days by: the viewer's own, else the car's ([`Engine::day_zone_name`]).
+    day_zone: String,
     shown: Shown,
     places: std::sync::Arc<crate::placing::Places>,
     live: Option<u64>,
@@ -242,9 +245,9 @@ fn imported_history_end(e: &Engine, car: CarId) -> QResult<Option<u64>> {
 
 impl<'a> Stops<'a> {
     fn new(e: &'a Engine, car: CarId) -> QResult<Stops<'a>> {
-        // visits are put on the days of the viewer's own zone, else the car's ([`Engine::day_zone_name`])
-        let mut c = car_of(e, car)?;
-        c.time_zone = e.day_zone_name(&c);
+        // the car stays as it is (money is in its own zone); only the days follow the viewer's
+        let c = car_of(e, car)?;
+        let day_zone = e.day_zone_name(&c);
         let live = super::drives::ctx(e, &c)?.live;
         let still = still_unknown(e, car)?;
         let history_end = imported_history_end(e, car)?;
@@ -259,6 +262,7 @@ impl<'a> Stops<'a> {
             still,
             history_end,
             c,
+            day_zone,
             towns: e.offline_towns(),
             found: Default::default(),
         })
@@ -313,7 +317,7 @@ impl<'a> Stops<'a> {
         Some(Visit {
             id: format!("c{car}-{}", d.end_ms),
             car: CarRef(car),
-            time_zone: self.c.time_zone.clone(),
+            time_zone: self.day_zone.clone(),
             arrived_ms: d.end_ms,
             left_ms: next.map(|n| n.start_ms),
             lat: r(Some(at.lat), 6).unwrap_or(at.lat),
@@ -921,7 +925,7 @@ pub fn visit_days(e: &Engine, cars: &[CarId], q: &VisitsQuery, paging: &Paging) 
     let mut best: Best<VisitDay> = Best::new(limit + 1, true, after.clone());
     for &car in cars {
         let st = Stops::new(e, car)?;
-        let z = tz::zone(&st.c.time_zone);
+        let z = tz::zone(&st.day_zone);
         let mut per: BTreeMap<chrono::NaiveDate, VisitDay> = BTreeMap::new();
         let mut done_days = 0usize;
         st.walk(f.a, f.b, true, |mut v| {
@@ -943,7 +947,7 @@ pub fn visit_days(e: &Engine, cars: &[CarId], q: &VisitsQuery, paging: &Paging) 
                 let row = per.entry(*d).or_insert_with(|| VisitDay {
                     date: d.format("%Y-%m-%d").to_string(),
                     car: CarRef(car),
-                    time_zone: st.c.time_zone.clone(),
+                    time_zone: st.day_zone.clone(),
                     first_ms: x,
                     last_ms: y,
                     drives: Vec::new(),
