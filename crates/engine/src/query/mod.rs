@@ -47,6 +47,8 @@ pub mod system;
 pub mod timeline;
 pub mod travel;
 pub mod trips;
+#[cfg(test)]
+mod under_way_tests;
 pub mod vehicle;
 
 use crate::Engine;

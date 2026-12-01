@@ -123,7 +123,14 @@ pub(crate) fn ctx(e: &Engine, c: &Car) -> QResult<Ctx> {
             .and_then(|p| p.items.into_iter().next())
             .filter(|d| {
                 let activity = e.inner.live.activity(c.id, n.at_ms);
-                super::now::row_under_way(d.end_ms, n.at_ms, activity.as_ref(), crate::live::Doing::Driving)
+                super::now::row_under_way(
+                    e,
+                    d.end_ms,
+                    d.inputs,
+                    n.at_ms,
+                    activity.as_ref(),
+                    crate::live::Doing::Driving,
+                )
             })
             .map(|d| d.id)
     });

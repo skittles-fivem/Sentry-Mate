@@ -583,15 +583,15 @@ pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<Stat
     let spans = super::timeline::newest_spans(e, car, 8)?;
     let state = state_word_with(n, &spans);
     // the drive or charge the newest values show going on: a history row that ends within the gap that joins one
-    // (two minutes for a drive, five for a charge) before it began is the same one, its start the row's (after a
-    // restart the newest values may show it from a later second than the row's end, while the car's work is behind)
+    // (the timeline's: [`row_under_way`]) before it began is the same one, its start the row's (after a restart the
+    // newest values may show it from a later second than the row's end, while the car's work is behind)
     let activity = e.inner.live.activity(car, at);
     let drive = if n.is_some_and(|n| n.driving) {
         db.list::<Drive>(car, &db::Query { source: Some(Source::Live), ..db::Query::default().limit(1) })?
             .items
             .into_iter()
             .next()
-            .filter(|d| row_under_way(d.end_ms, at, activity.as_ref(), crate::live::Doing::Driving))
+            .filter(|d| row_under_way(e, d.end_ms, d.inputs, at, activity.as_ref(), crate::live::Doing::Driving))
     } else {
         None
     };
@@ -600,7 +600,7 @@ pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<Stat
             .items
             .into_iter()
             .next()
-            .filter(|ch| row_under_way(ch.end_ms, at, activity.as_ref(), crate::live::Doing::Charging))
+            .filter(|ch| row_under_way(e, ch.end_ms, ch.inputs, at, activity.as_ref(), crate::live::Doing::Charging))
     } else {
         None
     };
@@ -627,23 +627,33 @@ pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<Stat
     Ok(StateNow { state, spans, drive, charge, provisional, since_ms })
 }
 
-/// Whether the history's newest live drive (`doing`: driving) or charge row, ending at `end_ms`, is the one going on
-/// at `at` (the time of the car's Now, which says it is driving or charging): it ends within the gap that joins one
-/// (two minutes for a drive, five for a charge) of `at`, or the newest values (`activity`, the fast path's) show it
-/// going on from within that gap after its end. [`state_now`] and the drives and charges lists ask this alike, so the
-/// row the Now is on is the one a list shows in progress.
+/// Whether the history's newest live drive (`doing`: driving) or charge row, ending at `end_ms` and made from
+/// `inputs`, is the one going on at `at` (the time of the car's Now, which says it is driving or charging): `at` is
+/// within the gap that joins one after its end, or the newest values (`activity`, the fast path's) show it going on
+/// from within that gap. The gap is the one the engine's timeline splits at ([`timeline::Params`]): for a drive
+/// `park_ms` (the longer `api_park_ms` for a row from the APIs alone, read far apart), for a charge `charge_gap_ms`;
+/// anything that starts later is a drive or charge of its own in the history too. [`state_now`] and the drives and
+/// charges lists ask this alike, so the row the Now is on is the one a list shows in progress.
 pub(crate) fn row_under_way(
+    e: &Engine,
     end_ms: u64,
+    inputs: model::Inputs,
     at: u64,
     activity: Option<&crate::live::Activity>,
     doing: crate::live::Doing,
 ) -> bool {
-    let gap = match doing {
-        crate::live::Doing::Driving => 120_000,
-        crate::live::Doing::Charging => 300_000,
+    let p = &e.inner.opts.params;
+    // (as the timeline splits them: a drive ends once the car has been parked park_ms from its end, so one that
+    // moves again by then goes on; a charge goes on after a stop shorter than charge_gap_ms)
+    let joins = |t: u64| match doing {
+        crate::live::Doing::Driving => {
+            let api_only = !inputs.is_empty() && !inputs.contains(model::Input::Smo);
+            let park = if api_only { p.park_ms.max(p.api_park_ms) } else { p.park_ms };
+            t <= end_ms.saturating_add(park)
+        }
+        crate::live::Doing::Charging => t < end_ms.saturating_add(p.charge_gap_ms),
     };
-    let end = end_ms.saturating_add(gap);
-    end >= at || activity.is_some_and(|a| a.doing == doing && a.start_ms <= end)
+    joins(at) || activity.is_some_and(|a| a.doing == doing && joins(a.start_ms))
 }
 
 /// A drive or charge under way that the history has no row of yet ([`provisional_of`]).
