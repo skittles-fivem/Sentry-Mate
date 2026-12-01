@@ -742,11 +742,15 @@ async fn an_admin_of_some_cars_sees_only_their_cars_tesla_accounts_and_vehicles(
     );
     assert!(hj["engine"].as_object().unwrap().values().all(Value::is_null), "{hj}");
     assert!(!h["db"].is_null() && !h["engine"]["queued"].is_null(), "{h}");
-    // the full rebuild's status names their cars alone, and counts none
+    // the full rebuild's status names their cars alone, idle with nothing counted
     let r = some.get("/api/v1/system/full-rebuild").await;
     assert_eq!(r.status, 200, "{}", r.text());
     let fj = r.json();
-    assert_eq!((fj["cars_done"].clone(), fj["cars_total"].clone()), (Value::Null, Value::Null), "{fj}");
+    assert_eq!(
+        (fj["state"].clone(), fj["cars"].clone(), fj["cars_done"].clone(), fj["cars_total"].clone()),
+        (json!("idle"), json!([]), json!(0), json!(0)),
+        "{fj}"
+    );
     for c in fj["version"]["stale_cars"].as_array().unwrap() {
         assert_eq!(c, &json!(format!("c{mine}")), "{fj}");
     }
