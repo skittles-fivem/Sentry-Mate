@@ -91,6 +91,43 @@ async fn an_admin_of_some_cars_knows_and_changes_only_the_accounts_of_their_cars
     assert_eq!(r.status, 201, "{}", r.text());
 }
 
+/// The accounts list of an admin of some cars pages over the accounts they are told of alone: each page is full and
+/// its cursor names the last account it gives, never one they are not told of ("family" sorts before theirs, "owner"
+/// after), nor says that one is there.
+#[tokio::test]
+async fn the_accounts_pages_of_an_admin_of_some_cars_name_no_hidden_account() {
+    let s = TestServer::start(&[1, 2]).await;
+    let mut admin = s.admin().await;
+    let _ = s.watch(&mut admin, &[2]).await;
+    let r = admin
+        .post(
+            "/api/v1/accounts",
+            json!({ "name": "mine-watch", "password": WATCH_PASSWORD, "role": "watch", "cars": ["c1"],
+                    "confirm_password": ADMIN_PASSWORD }),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let mut some = s.admin_of(&mut admin, &[1]).await;
+    let mut names = Vec::new();
+    let mut path = "/api/v1/accounts?limit=1".to_string();
+    for _ in 0..10 {
+        let r = some.get(&path).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        let page = r.json();
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{page}");
+        names.push(items[0]["name"].as_str().unwrap().to_string());
+        let Some(next) = page["next"].as_str() else { break };
+        // the cursor is signed, not hidden: its first part is the name it pages on
+        use base64::Engine as _;
+        let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(next.split('.').next().unwrap()).unwrap();
+        let key: String = serde_json::from_slice(&key).unwrap();
+        assert!(["fleet", "mine-watch"].contains(&key.as_str()), "{key}");
+        path = format!("/api/v1/accounts?limit=1&after={next}");
+    }
+    assert_eq!(names, ["fleet", "mine-watch"]);
+}
+
 #[tokio::test]
 async fn the_servers_storage_is_for_an_admin_who_sees_every_car() {
     let s = TestServer::start(&[1, 2]).await;

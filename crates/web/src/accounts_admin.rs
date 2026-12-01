@@ -174,20 +174,38 @@ async fn list(State(app): State<AppState>, Admin(v): Admin, q: Params) -> ApiRes
     let (limit, after) = if q.wants_csv()? { (usize::MAX - 1, None) } else { (paging.limit, after) };
     let q2 = q.clone();
     app.blocking(move |app| {
-        let mut page = app.accounts.list(after.as_deref(), limit + 1);
-        let more = page.len() > limit;
-        page.truncate(limit);
-        let next = match (more, page.last()) {
-            (true, Some(last)) => Some(app.next_cursor(&q2, &last.name)?),
-            _ => None,
-        };
-        let mut items = Vec::with_capacity(page.len());
-        for a in &page {
-            let cars = app.accounts.car_access(a.id)?;
-            if account_seen(&v, &cars) {
+        // pages over the accounts `v` is told of alone: a page of an admin of some cars is read on until it is full,
+        // and its cursor names the last account it gives (never one they are not told of, nor a hint that one is
+        // there)
+        let chunk = limit.saturating_add(1);
+        let mut from = after;
+        let mut items = Vec::new();
+        let mut last_name: Option<String> = None;
+        let mut more = false;
+        'read: loop {
+            let raw = app.accounts.list(from.as_deref(), chunk);
+            let end = raw.len() < chunk;
+            for a in &raw {
+                from = Some(a.name.clone());
+                let cars = app.accounts.car_access(a.id)?;
+                if !account_seen(&v, &cars) {
+                    continue;
+                }
+                if items.len() == limit {
+                    more = true;
+                    break 'read;
+                }
                 items.push(account_json(app, a, &cars));
+                last_name = Some(a.name.clone());
+            }
+            if end {
+                break;
             }
         }
+        let next = match (more, &last_name) {
+            (true, Some(last)) => Some(app.next_cursor(&q2, last)?),
+            _ => None,
+        };
         // (an admin of some cars is told of the accounts of their cars alone, not how many others there are)
         let total = if v.sees_every_car() { json!(app.accounts.count()) } else { Value::Null };
         crate::csv::answer(&q2, "accounts", json!({ "items": items, "next": next, "total": total }))
