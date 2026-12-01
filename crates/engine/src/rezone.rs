@@ -34,6 +34,25 @@ use timeline::ApiSpan;
 
 const DAY_MS: u64 = records::DAY_MS;
 
+/// The car's lock held by a re-dating, let go between its days ([`CarHeld::let_in`]).
+pub(crate) struct CarHeld<'a> {
+    l: &'a std::sync::Mutex<()>,
+    _held: Option<std::sync::MutexGuard<'a, ()>>,
+}
+
+impl<'a> CarHeld<'a> {
+    fn new(l: &'a std::sync::Mutex<()>) -> CarHeld<'a> {
+        CarHeld { l, _held: Some(lock(l)) }
+    }
+
+    /// Lets the car's lock go, what waited for it goes first ([`Engine::let_live_in`]), and takes it again.
+    fn let_in(&mut self, e: &Engine, car: CarId) {
+        self._held = None;
+        e.let_live_in(car);
+        self._held = Some(lock(self.l));
+    }
+}
+
 /// What was dated again.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rezoned {
@@ -388,8 +407,8 @@ impl Engine {
         }
         let r = {
             let l = self.car_lock(car);
-            let _held = lock(&l);
-            self.rezone_locked(input, car, from, to, before_ms)?
+            let mut held = CarHeld::new(&l);
+            self.rezone_locked(input, car, from, to, before_ms, &mut held)?
         };
         Ok(r)
     }
@@ -493,7 +512,15 @@ impl Engine {
         });
     }
 
-    fn rezone_locked(&self, input: Input, car: CarId, from: &str, to: &str, before_ms: u64) -> Result<Rezoned> {
+    fn rezone_locked(
+        &self,
+        input: Input,
+        car: CarId,
+        from: &str,
+        to: &str,
+        before_ms: u64,
+        held: &mut CarHeld<'_>,
+    ) -> Result<Rezoned> {
         let db = &self.inner.db;
         if db.car(car)?.is_none() {
             return Err(Error::Other("no such car".into()));
@@ -507,7 +534,7 @@ impl Engine {
         // a job under way is done first, as it was asked
         // (one asked otherwise answers as done: what was done is in what it owes, [`Engine::rezone_owed`])
         if let Some(j) = records::get::<Job>(db, records::NS, &key)? {
-            let ran = self.rezone_run(input, car, &key, j)?;
+            let ran = self.rezone_run(input, car, &key, j, held)?;
             if self.rezone_same_done(input, car, fz, tz, before_ms)? {
                 return Ok(ran);
             }
@@ -566,7 +593,7 @@ impl Engine {
         }
         records::put(db, records::NS, &key, &j)?;
         self.rezone_wrote()?;
-        self.rezone_run(input, car, &key, j)
+        self.rezone_run(input, car, &key, j, held)
     }
 
     /// Whether a re-dating of `input`'s data for `car` from `fz` to `tz` before `before_ms` is done.
@@ -579,12 +606,25 @@ impl Engine {
     }
 
     /// Does a job (the days not done yet, then the small records, then what is noted), notes it done.
-    fn rezone_run(&self, input: Input, car: CarId, key: &str, mut job: Job) -> Result<Rezoned> {
+    ///
+    /// The car's lock (`held`) is let go between the days, what waits for it going first: years of an input's data
+    /// held the car's live data for as long as all its days took. A day is done whole under the lock, from the data as
+    /// it is then (the job keeps it first), and live data never lands on the days moved (it is stored after the
+    /// moment): the same as done in one go.
+    fn rezone_run(&self, input: Input, car: CarId, key: &str, mut job: Job, held: &mut CarHeld<'_>) -> Result<Rezoned> {
         let db = &self.inner.db;
         let (fz, tz) = (crate::tz::zone(&job.from), crate::tz::zone(&job.to));
         let key = key.to_string();
         let cut = job.cut;
+        let mut first = true;
         while job.next < job.days.len() {
+            if !first {
+                held.let_in(self, car);
+                if db.car(car)?.is_none() {
+                    return Err(Error::Other("no such car".into()));
+                }
+            }
+            first = false;
             let d = job.days[job.next];
             self.rezone_day(input, car, fz, tz, &key, &mut job, d)?;
         }
