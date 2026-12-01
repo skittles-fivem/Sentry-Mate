@@ -341,9 +341,9 @@ export async function mount(ctx) {
     h('div', { class: 'bat-grid' },
       panel({ title: 'Now', icon: 'live', cls: 'bat-nowp', side: nowSide }, nowSlot),
       capWait,
-      pack.el,
       rangeWait, lifeWait,
-      capHist, refWait),
+      capHist, refWait,
+      pack.el), // last: it spans all 12 columns, so every tier's rows above it still add up to 12
     h('div', { class: 'bat-history-head' },
       h('h2', { class: 'section-title' }, 'In the period'),
       h('span', { class: 'faint' }, `${period.label}. Times in the car’s zone. Shaded blue: asleep (the battery holds). Grey: unknown, no log.`)),

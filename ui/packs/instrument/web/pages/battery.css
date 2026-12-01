@@ -246,7 +246,8 @@
   .ht-figures { grid-template-columns: minmax(0, 1fr); }
 }
 
-/* the Pack card (pages/battery-pack.js): a top-down map of the pack, a tile per brick in series order */
+/* the Pack card (pages/battery-pack.js): a top-down map of the pack, a tile per brick in series order. It is the last
+   child of .bat-grid so its full-width row never splits the rows of the other panels at any tier. */
 .bat-pack { grid-column: span 12; }
 .pk-sum { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: round(1rem, var(--e)) round(1.25rem, var(--e)); margin-bottom: round(1.25rem, var(--e)); }
 .pk-sum[hidden], .pk-body[hidden], .pk-failure[hidden], .pk-empty[hidden], .pk-stale[hidden] { display: none; }

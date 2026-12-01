@@ -4,7 +4,8 @@
 // px wide in the light and the dark theme, without a horizontal scroll and with tiles a finger can tap; the LFP car
 // (c2) has 106 bricks, drawn as a plain numbered sequence; an asleep car's map is dimmed and says Last known; a car that
 // never sent bricks says so with no tiles; a brick with no reading is an empty tile, never 0 V; and with the clock
-// running, a brick's voltage changes on the open page with no reload.
+// running, a brick's voltage changes on the open page with no reload; and the panel grid has no empty columns at any
+// width tier, the Pack card on the last row.
 // Run: node --test ui/tools/battery-pack.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -118,6 +119,35 @@ for (const [width, height, name] of [[1440, 900, 'desktop'], [390, 844, 'phone']
         } finally { await browser.close(); await server.stop(); }
       });
   }
+}
+
+// every row of the panel grid is filled edge to edge at each width tier, the Pack card included (no empty columns)
+for (const width of [1440, 1100, 800, 2800]) {
+  test(`c1 at ${width} px: the panel grid has no holes, the Pack card on a row of its own`, { skip, timeout: 180000 }, async () => {
+    const server = await devServer();
+    const browser = await playwright.chromium.launch();
+    try {
+      const { page, context, errors } = await open(browser, server.origin, 'c1', { viewport: { width, height: 1000 } });
+      const rows = await page.evaluate(() => {
+        const grid = document.querySelector('.bat-grid');
+        const right = grid.getBoundingClientRect().right;
+        const byTop = new Map();
+        for (const p of grid.children) {
+          const r = p.getBoundingClientRect();
+          if (!r.width) continue;
+          const key = Math.round(r.top);
+          if (!byTop.has(key)) byTop.set(key, []);
+          byTop.get(key).push({ cls: p.className, right: r.right });
+        }
+        return { right, rows: [...byTop.values()].map((row) => ({ cls: row.map((x) => x.cls.split(' ').find((c) => c.startsWith('bat-'))), edge: Math.max(...row.map((x) => x.right)) })) };
+      });
+      for (const row of rows.rows) assert.ok(Math.abs(row.edge - rows.right) <= 2, `a row of ${row.cls.join(', ')} stops ${Math.round(rows.right - row.edge)} px short of the grid edge`);
+      const last = rows.rows[rows.rows.length - 1];
+      assert.deepEqual(last.cls, ['bat-pack'], 'the Pack card is a full row of its own');
+      assert.deepEqual(errors, []);
+      await context.close();
+    } finally { await browser.close(); await server.stop(); }
+  });
 }
 
 test('c2 (LFP): 106 bricks, a plain numbered sequence with no pack outline', { skip, timeout: 180000 }, async () => {
