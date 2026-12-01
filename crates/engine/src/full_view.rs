@@ -121,7 +121,12 @@ fn project(r: &FullRecord, seg: &[usize]) -> FullRecord {
         v.started_ms = first.taken_ms;
         v.reason = first.reason;
     }
-    v.errors.retain(|e| e.car.is_some_and(|c| v.cars.contains(&c)));
+    // (their cars' errors from this run of theirs alone: one of an earlier run of theirs in the same run, before
+    // their car was taken in again, is that run's, in their history)
+    let span_end = parts.iter().map(|p| p.end.map(|e| e.at_ms)).collect::<Option<Vec<_>>>();
+    let span_end = span_end.and_then(|ends| ends.into_iter().max()).unwrap_or(u64::MAX);
+    let since = v.started_ms;
+    v.errors.retain(|e| e.car.is_some_and(|c| v.cars.contains(&c)) && e.at_ms >= since && e.at_ms <= span_end);
     // where it stands: their car under way (the run's own), the first of theirs still to do, or how it ended
     let (k, current, status, finished) = match ending(&parts) {
         None => {
