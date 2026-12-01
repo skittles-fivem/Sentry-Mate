@@ -422,6 +422,9 @@ pub(crate) struct Inner {
     pub(crate) working: Mutex<HashMap<u64, Working>>,
     /// What holds each car's lock now, where the holder says so ([`Engine::held_by`]): what, since when, its token.
     car_holder: Mutex<HashMap<CarId, (String, u64, u64)>>,
+    /// Tests: the noted spans rebuilt ([`Engine::rebuild_noted`]), and a wait after each, the car held.
+    pub(crate) noted_spans: AtomicU64,
+    pub(crate) noted_pause_ms: AtomicU64,
     next_working: AtomicU64,
     /// The windows the full rebuilds' decoding rebuilt beside the history (their own engine's count, added up).
     pub(crate) full_windows: AtomicU64,
@@ -694,6 +697,8 @@ impl Engine {
                 full_retry_base_ms: AtomicU64::new(full::RETRY_BASE_MS),
                 working: Mutex::new(HashMap::new()),
                 car_holder: Mutex::new(HashMap::new()),
+                noted_spans: AtomicU64::new(0),
+                noted_pause_ms: AtomicU64::new(0),
                 next_working: AtomicU64::new(0),
                 full_windows: AtomicU64::new(0),
                 fw_held: Mutex::new(None),
@@ -1224,6 +1229,30 @@ impl Engine {
         let token = self.inner.next_working.fetch_add(1, Ordering::SeqCst);
         lock(&self.inner.car_holder).insert(car, (what.to_string(), now_ms(), token));
         HeldBy { e: self.clone(), car, token }
+    }
+
+    /// Makes each noted span rebuilt take `ms` longer, the car held (tests: a long build of stored API data).
+    #[doc(hidden)]
+    pub fn noted_spans_pause_for_tests(&self, ms: u64) {
+        self.inner.noted_pause_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// The noted spans rebuilt so far (tests).
+    #[doc(hidden)]
+    pub fn noted_spans_for_tests(&self) -> u64 {
+        self.inner.noted_spans.load(Ordering::SeqCst)
+    }
+
+    /// Asks for the car's stored API data to be built into its timeline, as an input's arrival does (tests).
+    #[doc(hidden)]
+    pub fn api_build_for_tests(&self, car: CarId) {
+        self.send(Work::ApiBuild { car });
+    }
+
+    /// What holds `car`'s lock now, where the holder said so (tests).
+    #[doc(hidden)]
+    pub fn car_holder_for_tests(&self, car: CarId) -> Option<String> {
+        self.car_holder(car).map(|h| h.0)
     }
 
     /// What holds `car`'s lock now and since when, where the holder said so.
