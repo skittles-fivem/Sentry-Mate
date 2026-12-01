@@ -11,6 +11,9 @@
 //   - the short panels and the certificate sit in at most two rows; the certificate's SHA-256 is one line with its
 //     Copy, Make a new certificate is in its head, and the recovery key and the encryption at rest are rows of the
 //     same panel; How to update is behind an "i";
+//   - Storage's figures are one line and the space by kind is in columns; the full rebuild's explanation is one line
+//     (the rest behind an "i"), its lines are in columns with the problems and recent rebuilds right under them, and
+//     Rebuild automatically is in its head;
 //   - every explanation that is no longer on the page is behind a focusable "i" (a toggletip) that the keyboard opens;
 //   - a compaction that failed shows its reason in the Storage panel, and still does after the next read;
 //   - a link to #storage while the page is open scrolls to that panel.
@@ -133,6 +136,21 @@ test('Server and access: no access panel, sessions and audit log side by side, e
     assert.ok(wide[3].x > wide[1].x && Math.abs(wide[3].y - wide[0].y) < 2, `the certificate beside the others: ${JSON.stringify(wide)}`);
     const [st, fr, mv] = await Promise.all(['#storage', '#full-rebuild', '#move'].map((sel) => page.locator(sel).boundingBox()));
     assert.ok(Math.abs(st.y - fr.y) < 2 && fr.x > st.x + st.width - 2 && mv.y > fr.y + fr.height - 2, `Storage beside the full rebuild, the move under them: ${JSON.stringify([st, fr, mv])}`);
+    // Storage: its four figures in one line, the space by kind in two columns or more
+    const figTops = await page.locator('#storage .st-fig').evaluateAll((els) => els.map((e) => Math.round(e.getBoundingClientRect().top)));
+    assert.equal(figTops.length, 4);
+    assert.equal(new Set(figTops).size, 1, `the four figures in one line: ${figTops}`);
+    const groupXs = await page.locator('#storage .st-group').evaluateAll((els) => els.map((e) => Math.round(e.getBoundingClientRect().left)));
+    assert.ok(new Set(groupXs).size >= 2, `the space by kind in columns: ${groupXs}`);
+    // Full rebuild: the automatic run's switch in the head, the explanation one line with the rest behind an "i", the
+    // lines two or more abreast, the problems and the recent rebuilds right under them
+    const frp = page.locator('#full-rebuild');
+    assert.equal(await frp.locator('.panel-head #ss-fr-auto').count(), 1, 'Rebuild automatically in the head');
+    assert.match(await frp.locator('.fr-explain .tip-text').textContent(), /never changes the stored logs/i);
+    const lineXs = await frp.locator('.fr-line').evaluateAll((els) => els.map((e) => Math.round(e.getBoundingClientRect().left)));
+    assert.ok(new Set(lineXs).size >= 2, `the lines in columns: ${lineXs}`);
+    const gap = await frp.evaluate((el) => el.querySelector('.fr-errors-box').getBoundingClientRect().top - el.querySelector('.fr-lines').getBoundingClientRect().bottom);
+    assert.ok(gap < 24, `the problems right under the lines, not ${gap} px below`);
     const sha2 = await page.locator('.ss-safety .ss-sha').evaluate((e) => e.getBoundingClientRect().height < 2 * parseFloat(getComputedStyle(e).lineHeight));
     assert.ok(sha2, 'the SHA-256 on one line');
   });

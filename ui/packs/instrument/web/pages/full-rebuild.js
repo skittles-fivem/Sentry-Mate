@@ -16,6 +16,7 @@ import { icon } from '../core/icons.js';
 import { flash } from '../core/flash.js';
 import { confirmDialog } from '../core/dialog.js';
 import { errorWords } from '../core/states.js';
+import { tip } from '../core/tip.js';
 import { askPassword } from './settings-server-move.js';
 
 const enc = encodeURIComponent;
@@ -27,8 +28,10 @@ const TONE_BAR = { warn: 'bar--warm', error: 'bar--low', off: 'bar--muted' };
  * car: the car ({ id, name }) for one car, null for every car. carName(id): a car's name in the lines.
  * label: the button's words while none runs (BUTTON or BUTTON_ALL by default).
  * onStatus(status) after every read; onEnded(status) once when a run seen running has ended.
+ * brief: the explanation in one line with its two paragraphs behind an "i" (a page short of room), and the problems
+ * and recent rebuilds a line each, an empty one taking no room (fr--brief).
  */
-export function fullRebuild(ctx, { car = null, carName = (id) => id, label = null, onStatus = null, onEnded = null } = {}) {
+export function fullRebuild(ctx, { car = null, carName = (id) => id, label = null, onStatus = null, onEnded = null, brief = false } = {}) {
   const start = label || (car ? fr.BUTTON : fr.BUTTON_ALL);
   const path = car ? `cars/${enc(car.id)}/full-rebuild` : 'system/full-rebuild';
   let S = null;
@@ -62,9 +65,10 @@ export function fullRebuild(ctx, { car = null, carName = (id) => id, label = nul
       h('p', { class: 'fr-errors-head' }, fr.HISTORY_TITLE),
       h('ul', { class: 'fr-history' }, hist)));
 
-  const el = h('div', { class: 'fr' },
+  const el = h('div', { class: ['fr', brief && 'fr--brief'] },
     h('div', { class: 'fr-about' },
-      fr.EXPLAIN.map((t) => h('p', { class: 'fr-explain' }, t)),
+      brief ? h('p', { class: 'fr-explain' }, fr.EXPLAIN_BRIEF, tip(fr.EXPLAIN.join(' '), 'the full rebuild'))
+        : fr.EXPLAIN.map((t) => h('p', { class: 'fr-explain' }, t)),
       stale,
       h('div', { class: 'row fr-acts' }, btn, whenBtns)),
     panelEl);

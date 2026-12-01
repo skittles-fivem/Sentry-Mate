@@ -1000,7 +1000,7 @@ export async function mount(ctx) {
         : '';
       staleLine.hidden = !ids.length;
     };
-    full = fullRebuild(ctx, { carName: (c) => carName.get(c) || c, onStatus: (st) => paintStale(st) });
+    full = fullRebuild(ctx, { carName: (c) => carName.get(c) || c, onStatus: (st) => paintStale(st), brief: true });
     // full_rebuild.auto: saved at once with the settings' version
     const autoOn = () => S.settings.full_rebuild?.auto ?? true;
     const autoState = h('label', { for: 'ss-fr-auto' }, autoOn() ? 'On' : 'Off');
@@ -1022,11 +1022,12 @@ export async function mount(ctx) {
         autoInput.checked = autoOn();
         autoState.textContent = autoOn() ? 'On' : 'Off';
       } });
-    fullPanel = panel({ title: 'Full rebuild', icon: 'reset', pad: true, id: 'full-rebuild' },
-      full.el, staleLine,
-      setting(['Rebuild automatically', tip('When a new server version decodes the stored logs differently, the cars whose history was made the old way are rebuilt by themselves, once for that version: 10 minutes after the start, unless you start it now, put it off until tonight or pause it. Off, a notice offers it instead.', 'Rebuild automatically')],
-        'When a new server version decodes the logs differently.',
-        h('div', { class: 'switch-row switch-row--inline' }, h('span', { class: 'switch' }, autoInput, h('i', { 'aria-hidden': 'true' })), autoState)));
+    // the automatic run's switch in the panel's head, the cars made the old way under it, then the block
+    const autoRow = h('div', { class: 'ss-fr-autorow' },
+      h('span', { class: 'ss-fr-autolabel' }, 'Rebuild automatically', tip('When a new server version decodes the stored logs differently, the cars whose history was made the old way are rebuilt by themselves, once for that version: 10 minutes after the start, unless you start it now, put it off until tonight or pause it. Off, a notice offers it instead.', 'Rebuild automatically')),
+      h('div', { class: 'switch-row switch-row--inline' }, h('span', { class: 'switch' }, autoInput, h('i', { 'aria-hidden': 'true' })), autoState));
+    fullPanel = panel({ title: 'Full rebuild', icon: 'reset', pad: true, id: 'full-rebuild', cls: 'ss-fr', side: autoRow },
+      staleLine, full.el);
   }
 
   // Change names: the list for the next certificate, saved here; then, if the server makes its own, a new one
