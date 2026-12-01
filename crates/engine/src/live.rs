@@ -212,7 +212,7 @@ pub(crate) fn log_told(inner: &Weak<Inner>, key: &str, name: &str, arrived_ms: u
     if !inner.opts.live_now {
         return;
     }
-    let e = Engine { inner };
+    let e = Engine { inner, view_zone: None };
     let replaced = {
         let mut q = lock(&e.inner.live.queue);
         let newer = q.logs.get(key).is_none_or(|(n, _)| records::name_start_ms(n) <= records::name_start_ms(name));
@@ -432,7 +432,7 @@ fn drain(weak: &Weak<Inner>) {
     let _draining = Draining(weak);
     loop {
         let Some(inner) = weak.upgrade() else { return };
-        let e = Engine { inner };
+        let e = Engine { inner, view_zone: None };
         let next = {
             let mut q = lock(&e.inner.live.queue);
             if let Some(key) = q.logs.keys().next().cloned() {
