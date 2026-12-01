@@ -1322,9 +1322,8 @@ impl Engine {
             let points = match input {
                 _ if lo >= hi => Vec::new(),
                 Input::Smo => self.smo_points(car, lo, hi)?,
-                Input::TeslaApi | Input::TeslafiApi | Input::TeslamateLocal => {
-                    db.read_points::<Sample>(car, Stream::from(input), lo, hi)?
-                }
+                Input::TeslaApi | Input::TeslafiApi => db.read_points::<Sample>(car, Stream::from(input), lo, hi)?,
+                Input::TeslamateLocal => Engine::teslamate_points(db, car, lo, hi)?,
                 // in no car's order
                 Input::WallConnector => Vec::new(),
             };
