@@ -1444,9 +1444,25 @@ fn a_long_noted_window_is_built_in_slices_and_a_live_log_gets_in_between() {
 /// ones (fused on its own, it kept the far run and left out the right one).
 #[test]
 fn a_long_noted_window_built_in_slices_keeps_the_fixes_the_window_built_whole_keeps() {
+    // the first day's six far off
+    slices_keep_the_fixes_kept_whole(|j| j < 6);
+}
+
+/// As [`a_long_noted_window_built_in_slices_keeps_the_fixes_the_window_built_whole_keeps`], the far fixes on the
+/// last day: the window's last piece, no longer than a slice once the slices before it are built, is built with the
+/// window's plan as they were. Fused on its own (all of it far off) it kept the far run, which the window built whole
+/// leaves out.
+#[test]
+fn the_last_piece_of_a_long_noted_window_keeps_the_fixes_the_window_built_whole_keeps() {
+    // the last eight (the last 28 hours) far off
+    slices_keep_the_fixes_kept_whole(|j| j >= 17);
+}
+
+/// A parked minute every four hours for four days, those `far` far off (made-up places at sea), the four days noted
+/// at once and built whole and in slices of a day: the slices leave out the very fixes the window built whole does.
+fn slices_keep_the_fixes_kept_whole(far: impl Fn(u64) -> bool) {
     let rt = rt();
     rt.block_on(async {
-        // a parked minute every four hours for four days, the first day's six far off (made-up places at sea)
         const EVERY: u64 = 4 * 3_600_000;
         const LOGS: u64 = 25;
         const FAR: (f64, f64) = (-40.0, 150.0);
@@ -1454,7 +1470,7 @@ fn a_long_noted_window_built_in_slices_keeps_the_fixes_the_window_built_whole_ke
         for slice_ms in [0, Options::default().noted_slice_ms] {
             let k = kit_with(Options { workers: 2, noted_slice_ms: slice_ms, ..Options::default() });
             for j in 0..LOGS {
-                let at = if j < 6 { FAR } else { (LAT, LON) };
+                let at = if far(j) { FAR } else { (LAT, LON) };
                 let (name, log, side) = minute_where(T0_MS + j * EVERY, j, Minute::Parked, at);
                 upload(&k, &name, &log).await;
                 upload(&k, &format!("{name}.json"), &side).await;

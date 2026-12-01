@@ -1608,8 +1608,8 @@ impl Engine {
     /// The same history as the window built whole, ids included (crates/sentry-mate/src/window_batch.rs). Which
     /// input's fixes are trusted, and which run of fixes is kept, is decided over the whole window, as built whole:
     /// worked out first a stretch at a time, the car let go between them ([`Engine::plan_window`]), then each slice's
-    /// samples read and fused on their own with it ([`Engine::fuse_planned`]); no hold of the car reads or fuses
-    /// more than a slice's samples. The window is carried from slice to slice while nothing else wrote the car
+    /// samples read and fused on their own with it ([`Engine::fuse_planned`]), the window's last piece as well;
+    /// no hold of the car reads or fuses more than a slice's samples. The window is carried from slice to slice while nothing else wrote the car
     /// between them; else (a live log came) the rest of the note gets its window from the rows as they are then, as
     /// any noted span does, and its plan worked out again over that window.
     pub(crate) fn rebuild_noted(&self, car: CarId, which: Noted) -> Result<()> {
@@ -1654,7 +1654,9 @@ impl Engine {
                     (false, from, from, to)
                 }
             };
-            let long = slice != 0 && to.saturating_sub(from) > slice.saturating_add(guard);
+            // (long by the window as a whole, from its start: the last piece of a window carried on, however short,
+            // is built with the window's plan as its slices before it were, never fused on its own)
+            let long = slice != 0 && to.saturating_sub(start) > slice.saturating_add(guard);
             // A window built in slices: which input's fixes are trusted and which runs of fixes are kept is decided
             // over all of it, as built whole, worked out first a stretch at a time, the car let go between them
             // (never all of its samples read and fused under the car's lock, nor kept), then each slice read and
