@@ -29,10 +29,15 @@ const AHEAD_MS: u64 = 5_000;
 pub struct LiveCanNow {
     /// The values as of the newest frame (`t_ms`: that frame's time).
     pub sample: Sample,
-    /// When the newest frame arrived here (the server's clock, ms).
+    /// When the newest frame arrived here (the server's clock, ms), and how long ago that was when this was read (by
+    /// the same clock: compare freshness with this, not with another clock).
     pub arrived_ms: u64,
+    pub age_ms: u64,
     /// Frames read since the server started, of this car.
     pub frames: u64,
+    /// Which live values the stream has carried ([`crate::query::now::live_seen`]): one it no longer gives is shown as
+    /// none, not as an older value ([`crate::query::now::with_live`]).
+    pub seen: u64,
 }
 
 struct CarLive {
@@ -40,6 +45,7 @@ struct CarLive {
     decoder: dbc::Decoder,
     ids: HashSet<u32>,
     now: Option<Sample>,
+    seen: u64,
     newest_us: u64,
     arrived_ms: u64,
     frames: u64,
@@ -102,6 +108,7 @@ impl Engine {
                 decoder: dbc::Decoder::new(profile, &serde_json::Value::Null),
                 ids: timeline::live_message_ids(profile).into_iter().map(|(id, _)| id).collect(),
                 now: None,
+                seen: 0,
                 newest_us: 0,
                 arrived_ms: now,
                 frames: 0,
@@ -125,7 +132,9 @@ impl Engine {
             }
             c.frames += read;
             c.arrived_ms = now;
-            c.now = Some(c.builder.sample_now(c.newest_us));
+            let sample = c.builder.sample_now(c.newest_us);
+            c.seen |= crate::query::now::live_seen(&sample);
+            c.now = Some(sample);
         }
         let _ = self.inner.live_can.tx.send(car);
         true
@@ -136,10 +145,13 @@ impl Engine {
         let st = lock(&self.inner.live_can.state);
         let c = st.cars.get(&car)?;
         let sample = c.now.clone()?;
-        (crate::now_ms().saturating_sub(c.arrived_ms) <= IDLE_MS).then_some(LiveCanNow {
+        let age_ms = crate::now_ms().saturating_sub(c.arrived_ms);
+        (age_ms <= IDLE_MS).then_some(LiveCanNow {
             sample,
             arrived_ms: c.arrived_ms,
+            age_ms,
             frames: c.frames,
+            seen: c.seen,
         })
     }
 

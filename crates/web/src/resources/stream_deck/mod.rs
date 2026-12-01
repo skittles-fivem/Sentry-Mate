@@ -19,8 +19,10 @@
 //!   value; else as its Now changes. Counts once against [`PER_MINUTE`]; ends after [`LIVE_STREAM_S`] (event
 //!   `again`: the plugin opens the next at once), or when the link stops working (event `gone`).
 //!
-//! While a car's live link streams ([`super::live_link`]), its values stand in for the Now's
-//! ([`stats::with_live`], for [`stats::LIVE_FRESH_MS`] after its newest frame), and the answer says `live: true`.
+//! While a car's live link streams ([`super::live_link`]), its values are put over the Now by the Now's own rules
+//! ([`engine::query::now::with_live`], for [`stats::LIVE_FRESH_MS`] after its newest frame), and the answer says
+//! `live: true`. A live stream of answers looks again every [`LIVE_RECHECK_MS`] while its last answer was live, so the
+//! keys go back to the Now's values once the car's stream stops.
 //!
 //! The token opens these routes and nothing else (the guard reads no session here, and no other route reads this
 //! token).
@@ -73,6 +75,9 @@ pub const LIVE_GAP_MS: u64 = 100;
 pub const LIVE_STREAM_S: u64 = 600;
 /// A comment line on a quiet live stream this often (s), so nothing in between closes it.
 const LIVE_KEEP_S: u64 = 15;
+/// While a live stream's last answer was live, it looks again this often (ms) with no frame or Now to wake it: the
+/// car's stream may have stopped.
+pub const LIVE_RECHECK_MS: u64 = 1_000;
 /// The Wall Connector readings' route, read with the same token.
 pub use wall_connector::READ_PATH as WALL_CONNECTOR_PATH;
 /// An answer is worked out at most this often (every key of a deck asks every few seconds).
@@ -114,12 +119,21 @@ struct Mem {
     link: Option<Option<Link>>,
     /// `<car>|<units>` -> (when, the answer for that car).
     cache: HashMap<String, (u64, Value)>,
-    /// Per car, (when, its Now as worked out then): the live values go over it on every answer.
-    views: HashMap<CarId, (u64, engine::query::now::NowView)>,
+    /// Per car, (when, its Now as worked out then, and its charge history once a live answer needed it): the live
+    /// values go over it on every answer.
+    views: HashMap<CarId, View>,
     /// Wrong tokens per address: (count, window start).
     wrong: HashMap<IpAddr, (u32, u64)>,
     /// The right token's requests this minute: (count, minute start).
     used: (u32, u64),
+}
+
+/// A car's Now kept for [`CACHE_MS`] ([`Mem::views`]).
+#[derive(Clone)]
+struct View {
+    at: u64,
+    view: engine::query::now::NowView,
+    history: Option<engine::query::now::ChargeHistory>,
 }
 
 /// The link's state: the sealed file, and in memory the answers of the last few seconds and the counters.
@@ -469,27 +483,39 @@ fn car_answer(app: &AppState, car: CarId, c: stats::Choice) -> ApiResult<Value> 
     let key = format!("{}|{}", ids::car(car), c.key());
     let now = app.now();
     let e = app.service::<Engine>()?;
-    let live = e.live_can_now(car).filter(|l| now.saturating_sub(l.arrived_ms) <= stats::LIVE_FRESH_MS);
+    // (its age by the live view's own clock)
+    let live = e.live_can_now(car).filter(|l| l.age_ms <= stats::LIVE_FRESH_MS);
     if live.is_none()
         && let Some((at, v)) = app.deck.mem().cache.get(&key)
         && now.saturating_sub(*at) <= CACHE_MS
     {
         return Ok(v.clone());
     }
-    let kept = app.deck.mem().views.get(&car).filter(|(at, _)| now.saturating_sub(*at) <= CACHE_MS).cloned();
-    let mut view = match kept {
-        Some((_, v)) => v,
+    let kept = app.deck.mem().views.get(&car).filter(|k| now.saturating_sub(k.at) <= CACHE_MS).cloned();
+    let mut kept = match kept {
+        Some(k) => k,
         None => {
-            let v = engine::query::now::now_view(&e, car).map_err(super::now::failed)?;
+            let view = engine::query::now::now_view(&e, car).map_err(super::now::failed)?;
+            let k = View { at: now, view, history: None };
             let mut m = app.deck.mem();
-            m.views.retain(|_, (at, _)| now.saturating_sub(*at) <= CACHE_MS);
-            m.views.insert(car, (now, v.clone()));
-            v
+            m.views.retain(|_, k| now.saturating_sub(k.at) <= CACHE_MS);
+            m.views.insert(car, k.clone());
+            k
         }
     };
     if let Some(l) = &live {
-        stats::with_live(&mut view, &l.sample);
+        // (the charge's history only while the car charges: the figures are worked out again from the live values)
+        let charging = l.sample.charging == Some(true) || kept.view.state == "charging";
+        if charging && kept.history.is_none() {
+            let h = engine::query::now::charge_history(&e, car, &kept.view, now).map_err(super::now::failed)?;
+            kept.history = Some(h);
+            if let Some(m) = app.deck.mem().views.get_mut(&car) {
+                m.history.clone_from(&kept.history);
+            }
+        }
+        engine::query::now::with_live(&mut kept.view, &l.sample, l.seen, kept.history.as_ref(), now);
     }
+    let view = kept.view;
     let age = view.at_ms.map(|at| now.saturating_sub(at) / 1000);
     let v = json!({
         "car": { "id": ids::car(car), "name": own_name(app, car) },
@@ -567,6 +593,7 @@ fn wait_of(p: &Params) -> Option<(u64, u64)> {
 fn forget(app: &AppState, car: CarId) {
     let mine = format!("{}|", ids::car(car));
     let mut m = app.deck.mem();
+    // (and its kept Now with it)
     m.cache.retain(|k, _| !k.starts_with(&mine));
     m.views.remove(&car);
 }
@@ -674,8 +701,10 @@ async fn live_stream(
             return;
         }
         let mut last = first["stats"].clone();
+        let mut last_live = first["live"] == true;
         let mut sent = Instant::now();
         let mut keep = Instant::now() + Duration::from_secs(LIVE_KEEP_S);
+        let mut recheck = Instant::now() + Duration::from_millis(LIVE_RECHECK_MS);
         loop {
             let woke = tokio::select! {
                 r = live_rx.recv() => match r {
@@ -690,6 +719,8 @@ async fn live_stream(
                     Err(RecvError::Closed) => return,
                 },
                 () = tokio::time::sleep_until(keep.min(end)) => false,
+                // (while live: the car's stream may stop, and nothing else would wake this)
+                () = tokio::time::sleep_until(recheck), if last_live => true,
             };
             let now = Instant::now();
             if now >= end {
@@ -705,12 +736,14 @@ async fn live_stream(
             if !woke {
                 continue;
             }
+            recheck = Instant::now() + Duration::from_millis(LIVE_RECHECK_MS);
             tokio::time::sleep_until(sent + Duration::from_millis(LIVE_GAP_MS)).await;
             let (t, q) = (token.clone(), p.clone());
             let a = app.blocking(move |app| car_again(app, conn.ip, t.as_deref(), &q, car)).await;
             match a {
-                Ok(v) if v["stats"] != last => {
+                Ok(v) if v["stats"] != last || (v["live"] == true) != last_live => {
                     last = v["stats"].clone();
+                    last_live = v["live"] == true;
                     sent = Instant::now();
                     if tx.send(event("now", &v)).await.is_err() {
                         return;
