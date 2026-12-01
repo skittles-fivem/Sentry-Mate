@@ -196,8 +196,38 @@ const STRONG_ALIKE: f64 = 0.7;
 /// A car charging now whose place is not known: its charger's power this alike to the connector's.
 const STRONG_LIVE_POWER: f64 = 0.85;
 
-/// Each car's case for session `s` from its charges `chs` (none when no charge of it overlaps).
-fn cases(s: &Session, chs: &[(Charge, At)], cars: &[CarId]) -> Vec<Case> {
+/// A car at the connector's place whose figures are known must have them at least this alike to the session's: its
+/// charge's energy (else its power), or its charger's power now.
+const HERE_ALIKE: f64 = 0.4;
+const HERE_LIVE_POWER: f64 = 0.5;
+
+/// Whether `ch` belongs to session `s` of a connector whose sessions are `all`: it shares at least half of the
+/// shorter of the two (one that only touches the session, the car leaving just before or plugging in just after,
+/// is not part of it), on their own times (the clocks' skew lets a charge be found, it adds nothing to how much they
+/// share); and of the connector's sessions it shares most with this one, unless it holds most of this one too (a
+/// charge going on over two sessions, the connector's session cut in two, is each one's).
+fn belongs(s: &Session, ch: &Charge, all: &[Session]) -> Option<u64> {
+    overlap(s, ch)?;
+    let o = s.overlap_ms(ch.start_ms, ch.end_ms);
+    let real = s.end_ms.unwrap_or(s.last_ms).saturating_sub(s.start_ms).max(1);
+    let charge_len = ch.end_ms.saturating_sub(ch.start_ms).max(1);
+    if o == 0 || o.saturating_mul(2) < charge_len.min(real) {
+        return None;
+    }
+    if o.saturating_mul(2) >= real {
+        return Some(o);
+    }
+    let theirs = |x: &Session| x.overlap_ms(ch.start_ms, ch.end_ms);
+    let beaten = all.iter().filter(|x| x.id != s.id).any(|x| {
+        let t = theirs(x);
+        t > o || (t == o && x.start_ms < s.start_ms)
+    });
+    (!beaten).then_some(o)
+}
+
+/// Each car's case for session `s` (of a connector whose sessions are `all`) from its charges `chs` (none when no
+/// charge of it belongs to the session).
+fn cases(s: &Session, all: &[Session], chs: &[(Charge, At)], cars: &[CarId]) -> Vec<Case> {
     let real = s.end_ms.unwrap_or(s.last_ms).saturating_sub(s.start_ms).max(1);
     let len = real.max(60_000);
     let mut out = Vec::new();
@@ -205,10 +235,7 @@ fn cases(s: &Session, chs: &[(Charge, At)], cars: &[CarId]) -> Vec<Case> {
         let mine: Vec<(&Charge, At, u64)> = chs
             .iter()
             .filter(|(ch, _)| ch.car == car)
-            .filter_map(|(ch, a)| overlap(s, ch).map(|o| (ch, *a, o)))
-            // (a charge that only touches the session, the car leaving just before or plugging in just after, is not
-            // part of it: each counted one shares at least half of the shorter of it and the session)
-            .filter(|(ch, _, o)| o.saturating_mul(2) >= ch.end_ms.saturating_sub(ch.start_ms).max(1).min(real))
+            .filter_map(|(ch, a)| belongs(s, ch, all).map(|o| (ch, *a, o)))
             .collect();
         let Some((best, _, _)) = mine.iter().max_by_key(|x| x.2) else { continue };
         // (a car asleep in the middle of a session has its charge in two: they are summed; a session longer than the
@@ -222,7 +249,8 @@ fn cases(s: &Session, chs: &[(Charge, At)], cars: &[CarId]) -> Vec<Case> {
         let energy = alike(wall.map(|w| w * 0.9), (pack > 0.0).then_some(pack));
         let at = mine.iter().map(|x| x.1).max().unwrap_or(At::Unknown);
         let strong = match at {
-            At::Here => cover >= STRONG_COVER_HERE,
+            // (at the place, and its figures not unlike the session's where they are known)
+            At::Here => cover >= STRONG_COVER_HERE && energy.or(power).is_none_or(|x| x >= HERE_ALIKE),
             _ => {
                 cover >= STRONG_COVER_UNKNOWN
                     && match energy {
@@ -255,8 +283,12 @@ fn live_cases(e: &Engine, place: Option<&model::Place>, power_kw: Option<f64>, c
             continue;
         }
         let power = alike(power_kw, v.charge.power_kw.as_ref().map(|p| p.value));
-        // (at the place: it; where it is not known, only with the connector's power)
-        let strong = here == At::Here || power.is_some_and(|p| p >= STRONG_LIVE_POWER);
+        // (at the place: it, unless its charger's power is unlike the connector's; where it is not known, only with
+        // the connector's power)
+        let strong = match here {
+            At::Here => power.is_none_or(|p| p >= HERE_LIVE_POWER),
+            _ => power.is_some_and(|p| p >= STRONG_LIVE_POWER),
+        };
         out.push(Case {
             car,
             charge: None,
@@ -314,9 +346,10 @@ pub(super) fn attributed(
         );
         let place = c.place.and_then(|p| places.get(p));
         let chs = charges(e, &cands, place, lo, hi);
-        for s in sessions {
+        for s in &sessions {
+            let s = s.clone();
             let of = |car: Option<CarId>| {
-                car.and_then(|car| cases(&s, &chs, &[car]).pop())
+                car.and_then(|car| cases(&s, &sessions, &chs, &[car]).pop())
                     .map_or((None, Vec::new(), false), |x| (x.charge, x.charges, x.at == At::Here))
             };
             let (car, (charge, charges, here), how, why) = if s.assigned {
@@ -325,7 +358,7 @@ pub(super) fn attributed(
                 // kept when it ended
                 (Some(car), of(Some(car)), How::Auto, None)
             } else {
-                let mut found = cases(&s, &chs, &cands);
+                let mut found = cases(&s, &sessions, &chs, &cands);
                 if s.is_open() && st.session.as_ref().is_some_and(|o| o.id == s.id) {
                     // a session going on: the cars that charge now say it at once, beside their charges so far
                     let power = st.vitals.as_ref().filter(|_| !c.paused).and_then(|v| v.power_kw());
