@@ -245,3 +245,18 @@ fn the_now_says_its_drive_under_way_is_provisional_until_the_history_has_its_row
     let d = super::now::now_view(&k.e, k.car).unwrap().drive.unwrap();
     assert!(!d.provisional, "{d:?}");
 }
+
+#[test]
+fn a_charge_under_way_is_at_no_place_kind_its_place_being_unknown_yet() {
+    let k = kit();
+    let now = crate::now_ms();
+    under_way(&k, false, now - 30 * MIN, now - 5_000);
+    let all = charges::car_charges(&k.e, k.car, &ChargesQuery::default(), &Paging::first(10)).unwrap().items;
+    assert_eq!(all.iter().map(|c| c.flags.provisional).collect::<Vec<_>>(), [true]);
+    // not "at no saved place": it may be at home or at a Supercharger
+    for kind in ["none", "home", "charger"] {
+        let q = ChargesQuery { place_kind: Some(kind.into()), ..ChargesQuery::default() };
+        let rows = charges::car_charges(&k.e, k.car, &q, &Paging::first(10)).unwrap().items;
+        assert!(rows.is_empty(), "place_kind={kind}: {rows:?}");
+    }
+}

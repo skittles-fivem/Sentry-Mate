@@ -638,8 +638,8 @@ pub(crate) fn provisional_view(c: &Car, p: &super::now::Provisional) -> ChargeVi
 }
 
 /// The provisional row ([`provisional_view`]) of `car`'s charge under way, when it passes the list's filters: its
-/// start in the period, its inputs those `source=` asks for, and every other filter (it has no place, so a place
-/// filter never keeps it; its kind is unknown).
+/// start in the period, its inputs those `source=` asks for, and every other filter (its place is not known yet,
+/// so no place filter keeps it, `place_kind=none` neither; its kind is unknown).
 fn provisional_row(e: &Engine, car: CarId, flt: &Filter) -> QResult<Option<ChargeView>> {
     let Some(p) = super::now::provisional_of(e, car, crate::live::Doing::Charging)? else { return Ok(None) };
     let (a, b) = flt.q.period.bounds()?;
@@ -648,7 +648,8 @@ fn provisional_row(e: &Engine, car: CarId, flt: &Filter) -> QResult<Option<Charg
         return Ok(None);
     }
     let kinds = flt.q.kind.as_deref().filter(|k| !k.is_empty());
-    if flt.places.is_some() || kinds.is_some_and(|k| !k.split(',').any(|w| w == "unknown")) {
+    let place_kind = flt.q.place_kind.as_deref().is_some_and(|k| !k.is_empty());
+    if flt.places.is_some() || place_kind || kinds.is_some_and(|k| !k.split(',').any(|w| w == "unknown")) {
         return Ok(None);
     }
     if !Shown::new(e, car, flt.source)?.keep(Source::Live, inputs, start) {
