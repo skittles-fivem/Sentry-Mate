@@ -911,6 +911,10 @@ mod tests {
     /// The car under way's step `k` at `t`, as the engine's worker makes it ([`FullRecord`]'s own steps, the job's
     /// counts as the record takes them in).
     fn step(r: &mut FullRecord, k: u8, t: u64) {
+        if k == 0 {
+            // (the worker takes the turn first: a car waiting its own grace lets one that waits none go)
+            r.turn_at(t);
+        }
         let car = r.car().expect("a car under way");
         let (logs, days) = (10 * u64::from(car) + 3, u64::from(car) + 2);
         match k {
@@ -1184,6 +1188,34 @@ mod tests {
         let mut solo = vec![(6, Ev::Version(&[1]))];
         solo.extend(car_at(10));
         solo.push((17, Ev::End(FullStatus::Done)));
+        same_as_alone(&mixed, &solo);
+    }
+
+    /// Their ask while the run's next car (one they do not see) waits a new version's grace, or before that car's turn
+    /// came: their car goes when the car before it is done, never waiting behind the other car's grace (which goes on
+    /// after theirs), so their run reads as theirs alone, its worker too.
+    #[test]
+    fn their_ask_never_waits_behind_another_cars_grace() {
+        // asked while the other car's turn waits its grace
+        let mut mixed = vec![(0, Ev::Ask(&[2], false)), (6, Ev::Version(&[3])), (9, Ev::Ask(&[1], false))];
+        mixed.extend(car_at(1));
+        mixed.extend(car_at(10));
+        mixed.extend(car_at(18));
+        mixed.push((25, Ev::End(FullStatus::Done)));
+        let mut solo = vec![(9, Ev::Ask(&[1], false))];
+        solo.extend(car_at(10));
+        solo.push((17, Ev::End(FullStatus::Done)));
+        same_as_alone(&mixed, &solo);
+
+        // asked before that turn came: theirs is next once the car before it is done
+        let mut mixed = vec![(0, Ev::Ask(&[2], false)), (6, Ev::Version(&[3])), (7, Ev::Ask(&[1], false))];
+        mixed.extend(car_at(1));
+        mixed.extend(car_at(9));
+        mixed.extend(car_at(17));
+        mixed.push((24, Ev::End(FullStatus::Done)));
+        let mut solo = vec![(7, Ev::Ask(&[1], false))];
+        solo.extend(car_at(9));
+        solo.push((16, Ev::End(FullStatus::Done)));
         same_as_alone(&mixed, &solo);
     }
 

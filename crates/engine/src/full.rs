@@ -297,8 +297,9 @@ pub struct CarPart {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mended: bool,
     /// What holds its turn: a new version's grace when its ask joined a run under way, as a run of it planned alone
-    /// would wait (the run waits for it when its turn comes first: [`FullRecord::hold_now`]). Gone once an admin asks
-    /// for the car or starts the run now.
+    /// would wait (the run waits for it only when every car still to do waits its own: [`FullRecord::hold_now`];
+    /// else a car that waits none goes first, [`FullRecord::turn_at`]). Gone once an admin asks for the car or starts
+    /// the run now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<Hold>,
 }
@@ -600,6 +601,8 @@ impl FullRecord {
             self.hold = None;
             self.retry_at_ms = None;
         }
+        // (a car asked for that waits no grace goes before one whose turn waits its own)
+        self.turn_at(now);
     }
 
     /// Keeps an ask that came while it is being cancelled (at `now`), for the next run: of every car (`all`), held
@@ -744,6 +747,7 @@ impl FullRecord {
         self.switch_bytes = 0;
         self.switch_attempts = 0;
         self.retry_at_ms = None;
+        self.turn_at(now);
     }
 
     /// The car under way goes on to `phase` at `now`.
@@ -804,14 +808,41 @@ impl FullRecord {
         self.hold_now(now).is_some()
     }
 
-    /// What holds it at `now`: the grace of the car whose turn has come and not begun (its ask joined the run under
-    /// way: [`CarPart::hold`], what a run of it alone would say first), else its own hold.
+    /// What holds it at `now`: while the next car's turn has not begun, the cars still to do each waiting their own
+    /// grace ([`CarPart::hold`], what a run of each alone would say first; the one that ends first), else its own
+    /// hold. One of them that does not wait has the turn ([`FullRecord::turn_at`]): a car never waits behind another
+    /// car's grace.
     pub fn hold_now(&self, now: u64) -> Option<Hold> {
         if !self.running() {
             return None;
         }
-        let turn = self.parts.get(self.index).and_then(|p| p.hold).filter(|_| self.phase == Phase::Queued);
+        let turn = if self.phase == Phase::Queued {
+            let left = self.parts.iter().skip(self.index).filter(|p| p.end.is_none());
+            let graces: Option<Vec<Hold>> = left.map(|p| p.hold.filter(|h| h.holds(now))).collect();
+            graces.and_then(|g| g.into_iter().min_by_key(|h| h.until_ms.unwrap_or(u64::MAX)))
+        } else {
+            None
+        };
         turn.into_iter().chain(self.hold).find(|h| h.holds(now))
+    }
+
+    /// The turn at `now`, before the next car begins: when that car waits its own grace and a car after it still to
+    /// do does not, that one goes first (the cars between keep their order). Whether the order changed.
+    pub fn turn_at(&mut self, now: u64) -> bool {
+        if !self.running() || self.phase != Phase::Queued || self.parts.len() != self.cars.len() {
+            return false;
+        }
+        let waits = |p: &CarPart| p.hold.is_some_and(|h| h.holds(now));
+        if !self.parts.get(self.index).is_some_and(waits) {
+            return false;
+        }
+        let Some(j) = (self.index..self.parts.len()).find(|i| self.parts[*i].end.is_none() && !waits(&self.parts[*i]))
+        else {
+            return false;
+        };
+        self.parts[self.index..=j].rotate_right(1);
+        self.cars[self.index..=j].rotate_right(1);
+        true
     }
 
     /// The car under way.
@@ -2217,6 +2248,13 @@ impl Engine {
                 // put off or paused: left as a stop of the server leaves it, carried on when the hold ends
                 return Ok(());
             }
+            // (the next car waits its own grace: one still to do that waits none goes first)
+            if r.clone().turn_at(now_ms()) {
+                self.full_edit(|r| {
+                    r.turn_at(now_ms());
+                })?;
+                continue;
+            }
             let Some(car) = r.car() else {
                 self.full_end(FullStatus::Done)?;
                 return Ok(());
@@ -3223,6 +3261,33 @@ mod tests {
         let mut asked = r.clone();
         asked.take_in(vec![(1, Vec::new())], false, Reason::Owner, Some("b".into()), None, 60);
         assert!(!asked.held(60), "an admin's ask for the car starts it");
+    }
+
+    /// An admin's ask for another car while the next car's turn waits its own grace: the asked car goes at once (a
+    /// car never waits behind another car's grace), and the waiting car keeps its grace; one asked before that turn
+    /// came goes first when it comes.
+    #[test]
+    fn an_admins_ask_for_another_car_goes_before_a_car_waiting_its_grace() {
+        let grace = Hold { kind: HoldKind::Grace, until_ms: Some(10_000) };
+        let owner = || vec![Cause::owner(Some("b"))];
+        let mut r = FullRecord::begin(1, vec![(2, Vec::new())], false, Reason::Owner, None, None, "v".into(), 10);
+        r.phase_at(Phase::Decoding, 20);
+        r.take_in(vec![(1, Vec::new())], false, Reason::Version, None, Some(grace), 30);
+        r.next_car_at(50);
+        assert!(r.held(50), "{r:#?}");
+        r.take_in(vec![(3, owner())], false, Reason::Owner, Some("b".into()), None, 60);
+        assert!(!r.held(60), "the car asked for waits another car's grace: {r:#?}");
+        assert_eq!(r.car(), Some(3));
+        assert_eq!(r.parts[r.index + 1].hold, Some(grace), "the waiting car keeps its own grace");
+
+        let mut r = FullRecord::begin(1, vec![(2, Vec::new())], false, Reason::Owner, None, None, "v".into(), 10);
+        r.phase_at(Phase::Decoding, 20);
+        r.take_in(vec![(1, Vec::new())], false, Reason::Version, None, Some(grace), 30);
+        r.take_in(vec![(3, owner())], false, Reason::Owner, Some("b".into()), None, 40);
+        r.next_car_at(50);
+        assert_eq!((r.car(), r.held(50)), (Some(3), false), "{r:#?}");
+        r.next_car_at(60);
+        assert_eq!((r.car(), r.hold_now(60)), (Some(1), Some(grace)), "then the car waiting its grace: {r:#?}");
     }
 
     #[test]
