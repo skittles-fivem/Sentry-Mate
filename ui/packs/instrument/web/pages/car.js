@@ -115,6 +115,9 @@ function via(pair) {
 // and the Live inputs line names the inputs
 const srcTitle = (pair) => { const x = pair && typeof pair === 'object' ? pair.sources?.[0] : null; return x && x.kind !== 'smo' ? (x.label || x.kind) : null; };
 const withVia = (pair, content) => { const t = srcTitle(pair); return t ? h('span', { class: 'aged', title: t }, content) : content; };
+// how much older than the newest sample a value shown only while driving may be (the set speed, the speed limit, the
+// drive units' power), ms: as LIVE_MS of the Stream Deck's stats (crates/web/src/resources/stream_deck/stats.rs)
+const LIVE_MS = 5000;
 // a value with its own age when it is older than the snapshot (a tyre read an hour ago), and its input
 function aged(pair, content, newest) {
   const t = at(pair);
@@ -604,9 +607,13 @@ export async function mount(ctx) {
       ? [srcShort, sw.version_since_ms ? `since ${formatDate(sw.version_since_ms, tz, { weekday: false })}` : null].filter(Boolean).join(', ')
       : 'not on the CAN bus; TeslaMate, TeslaFi, the Tesla API, an import or you can give it (Software)';
     const speedV = val(n.speed_kph), powerV = val(n.power_kw);
-    // while driving: the cruise / Autopilot set speed and the speed limit the car knows, beside the speed
+    // while driving: the cruise / Autopilot set speed and the speed limit the car knows, beside the speed. These and
+    // the drive units' power show only while driving and only as their own reading from about the newest sample
+    // (within LIVE_MS, as the Stream Deck's): the Now keeps the last drive's when the car stops sending them (SNA or
+    // NONE frames, a sleeping chassis bus), which is not now's
     const drivingNow = n.state === 'driving' || n.driving;
-    const speedExtra = drivingNow ? [[val(n.set_speed_kph), 'set'], [val(n.speed_limit_kph), 'limit']].filter(([x]) => x != null) : [];
+    const live = (pair) => (drivingNow && at(pair) != null && newest != null && newest - at(pair) <= LIVE_MS ? val(pair) : null);
+    const speedExtra = [[live(n.set_speed_kph), 'set'], [live(n.speed_limit_kph), 'limit']].filter(([x]) => x != null);
     // the 12 V battery's state by its own current (positive charging it), as Sentry Six Manager words it
     const lvA = val(n.lv_battery_a);
     const lvState = lvA == null ? null : Math.abs(lvA) < 0.2 ? 'resting' : lvA > 0 ? 'charging' : 'discharging';
@@ -622,9 +629,9 @@ export async function mount(ctx) {
         // (the server's power is out of the pack, so below zero it flows in: shown as its size with which way it goes)
         powerV == null ? null : ['Power', aged(n.power_kw, h('span', null, format(powerV != null && powerV < -0.05 ? -powerV : powerV, 'power'), powerV != null && powerV < -0.05 ? h('span', { class: 'faint' }, n.state === 'driving' || n.driving ? ' regen' : ' into the pack') : null), newest), { icon: 'bolt', title: 'Power out of the battery, or into it while it charges or regenerates. Into the pack is less than from the charger: the car uses some, and while charging it may heat the battery.' }],
         val(n.lv_v) == null ? null : ['12 V battery', aged(n.lv_v, h('span', null, format(val(n.lv_v), 'voltage'), lvState ? h('span', { class: 'faint' }, ` · ${lvState}`) : null), newest),
-          { icon: 'battery', title: [lvA != null ? `The 12 V battery's own current: ${Math.abs(lvA).toFixed(1)} A ${lvA >= 0 ? 'in' : 'out'}` : null, lvDcdc != null ? `the DC-DC converter gives ${lvDcdc.toFixed(1)} A` : null].filter(Boolean).join('; ') || null }],
+          { icon: 'battery', title: [lvA != null ? `The 12 V battery's own current: ${Math.abs(lvA).toFixed(2)} A ${lvA >= 0 ? 'in' : 'out'}` : null, lvDcdc != null ? `the DC-DC converter gives ${lvDcdc.toFixed(1)} A` : null].filter(Boolean).join('; ') || null }],
         !units.length && ptC == null ? null : ['Drive units', aged(unitsPair, h('span', { class: 'kv-pieces' },
-          units.flatMap(([l, c, kw], i) => [i ? h('span', { class: 'kv-sep' }, ', ') : null, h('span', null, `${i ? l.toLowerCase() : l} ${format(val(c), 'temperature', { digits: 0 })}${drivingNow && val(kw) != null ? ` (${format(val(kw), 'power')})` : ''}`)]),
+          units.flatMap(([l, c, kw], i) => [i ? h('span', { class: 'kv-sep' }, ', ') : null, h('span', null, `${i ? l.toLowerCase() : l} ${format(val(c), 'temperature', { digits: 0 })}${live(kw) != null ? ` (${format(live(kw), 'power')})` : ''}`)]),
           ptC != null && units.length ? h('span', { class: 'faint kv-sep' }, ' · ') : null,
           ptC != null ? h('span', { class: 'faint' }, `coolant ${format(ptC, 'temperature', { digits: 0 })}`) : null), newest),
           { icon: 'thermo', title: "The motors' stator temperatures and the coolant at the powertrain's inlet, as the car sends them" }],
