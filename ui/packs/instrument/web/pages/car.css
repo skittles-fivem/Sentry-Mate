@@ -307,7 +307,7 @@
 .veh-car.is-painted .veh-body { fill: var(--veh-paint, #b8bcc0); }
 .veh-car.is-painted .veh-mirror { fill: color-mix(in srgb, var(--veh-paint, #b8bcc0) 78%, var(--veh-ink, #16181b)); }
 .veh-car.is-painted .veh-glass { fill: color-mix(in srgb, var(--veh-ink, #16181b) 22%, var(--veh-paint, #b8bcc0)); }
-.veh-car.is-painted .veh-end { fill: var(--veh-ink, #16181b); opacity: 0.6; }
+.veh-car.is-painted .veh-end { fill: var(--veh-ink, #16181b); }
 /* The car's own picture (pages/car-picture.js) fills the frame; the parts are drawn over it: the wheels as rings (the picture's
    own wheels show through), the motors as solid pills so their figures read on any picture, the axles with a halo. */
 .veh-pic { overflow: hidden; }

@@ -123,7 +123,9 @@ def _jpeg(b):
         end = at + n
         seg = b[at + 2:end]
         if m in (0xC0, 0xC1, 0xC2):
-            if len(seg) < 6:
+            # one frame header only (a decoder sets the image up from the first one, so a second would let the size
+            # that was checked differ from the size that is drawn)
+            if len(seg) < 6 or dims is not None:
                 raise refused(CUT)
             dims = (struct.unpack(">H", seg[3:5])[0], struct.unpack(">H", seg[1:3])[0])
             keep = True

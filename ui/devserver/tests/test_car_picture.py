@@ -168,6 +168,24 @@ class Pictures(ServerCase):
             self.assertIsInstance(e["fields"]["body"], str, what)
         self.assertEqual(self.version("c1"), v, "nothing was kept")
 
+    def test_a_jpeg_with_a_second_frame_header_is_refused(self):
+        v = self.version("c1")
+
+        def seg(m, d):
+            return bytes((0xFF, m)) + struct.pack(">H", len(d) + 2) + d
+
+        def sof(w, h):
+            return seg(0xC0, bytes([8]) + struct.pack(">HH", h, w) + bytes([1, 1, 0x11, 0]))
+        scan = seg(0xDA, bytes([1, 1, 0, 0, 63, 0])) + b"\x12\x34"
+        tables = b"\xff\xd8" + seg(0xDB, b"\0" * 65)
+        for what, data in (("after a scan", tables + sof(65000, 65000) + scan + sof(1000, 2000) + scan + b"\xff\xd9"),
+                           ("before the scan", tables + sof(65000, 65000) + sof(1000, 2000) + scan + b"\xff\xd9")):
+            st, hd, raw = self.put("c1", v, data)
+            self.assertEqual((st, json.loads(raw)["error"]["code"]), (422, "picture_invalid"), what)
+        self.assertEqual(self.version("c1"), v, "nothing was kept")
+        st, hd, raw = self.put("c1", v, tables + sof(1000, 2000) + scan + b"\xff\xd9")
+        self.assertEqual(st, 200)
+
     def test_over_one_mib_413(self):
         # (a body of 1 MiB and a byte is refused by its Content-Length alone, before any of it is read)
         v = self.version("c1")

@@ -490,9 +490,14 @@ pub struct PictureInfo {
     pub updated_ms: u64,
 }
 
-/// What is kept of a car's picture besides its bytes (`car/{car}/picture`), in the owner's record.
+/// What is kept of a car's picture besides its bytes, in the owner's record. The bytes are under the key this names
+/// (`car/{car}/picture/{etag}`), so a new picture never replaces the old one's bytes before the record that names it
+/// is written.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct PictureMeta {
+    /// The db key of the bytes, empty in a record written before it was kept (the car's one fixed key then).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    key: String,
     kind: PictureKind,
     etag: String,
     width: u32,
@@ -502,6 +507,10 @@ struct PictureMeta {
 }
 
 impl PictureMeta {
+    fn bytes_key(&self, car: CarId) -> String {
+        if self.key.is_empty() { picture_key(car) } else { self.key.clone() }
+    }
+
     fn info(&self) -> PictureInfo {
         PictureInfo {
             etag: self.etag.clone(),
@@ -543,7 +552,7 @@ struct Owner {
     sold: bool,
     #[serde(default)]
     sold_date: Option<String>,
-    /// The top-down picture's facts; its bytes are the db's key `car/{car}/picture`.
+    /// The top-down picture's facts; its bytes are the db's key it names.
     #[serde(default)]
     picture: Option<PictureMeta>,
 }
@@ -1124,8 +1133,22 @@ pub fn patch_car(e: &Engine, car: CarId, body: &Body) -> QResult<Patched<CarDeta
     Ok(Patched::Done(self::car(e, car)?))
 }
 
+/// The key of the car's picture bytes before they were kept by etag (still read, and left when a picture is replaced).
 fn picture_key(car: CarId) -> String {
     format!("car/{car}/picture")
+}
+
+/// The key a picture of this etag is kept under.
+fn picture_key_of(car: CarId, etag: &str) -> String {
+    format!("car/{car}/picture/{etag}")
+}
+
+/// Takes bytes away that no record names any more. A failure is only logged: the change is already made, and what
+/// stays is unreachable.
+fn drop_picture_bytes(e: &Engine, car: CarId, key: &str) {
+    if let Err(err) = e.db().kv().delete(NS, key) {
+        tracing::warn!(car, error = %err, "a car's old picture bytes could not be removed");
+    }
 }
 
 fn crop_invalid(why: &'static str) -> QueryError {
@@ -1144,17 +1167,16 @@ pub struct StoredPicture {
 /// `GET /cars/{car}/picture`: the car's picture, `None` when it has none (or the bytes are gone or are not a picture).
 pub fn picture(e: &Engine, car: CarId) -> QResult<Option<StoredPicture>> {
     e.db().entry(car)?.ok_or(QueryError::NoSuchCar)?;
-    if owner(e, car)?.picture.is_none() {
-        return Ok(None);
-    }
-    let Some(bytes) = e.db().kv().get(NS, &picture_key(car))? else { return Ok(None) };
+    let Some(meta) = owner(e, car)?.picture else { return Ok(None) };
+    let Some(bytes) = e.db().kv().get(NS, &meta.bytes_key(car))? else { return Ok(None) };
     let Some(kind) = PictureKind::of(&bytes) else { return Ok(None) };
     Ok(Some(StoredPicture { kind, etag: car_picture::etag(&bytes), bytes }))
 }
 
 /// `PUT /cars/{car}/picture`: keeps a checked and cleaned picture ([`car_picture::clean`]) with the crop box the
 /// drawing shows (the whole picture when none is given). One change at a time, with the car's `version`: the
-/// bytes are written first, then the record that names them.
+/// bytes are written first under a key of their own etag, then the record that names them, then the old bytes are
+/// taken away. A failed write of the record leaves the old picture whole.
 pub fn put_picture(
     e: &Engine,
     car: CarId,
@@ -1170,17 +1192,30 @@ pub fn put_picture(
     if version != o.car_changes + 1 {
         return Ok(Patched::Stale { version: o.car_changes + 1 });
     }
-    e.db().kv().put(NS, &picture_key(car), &pic.bytes)?;
+    let etag = car_picture::etag(&pic.bytes);
+    let key = picture_key_of(car, &etag);
+    let old = o.picture.as_ref().map(|m| m.bytes_key(car));
+    e.db().kv().put(NS, &key, &pic.bytes)?;
     o.picture = Some(PictureMeta {
+        key: key.clone(),
         kind: pic.kind,
-        etag: car_picture::etag(&pic.bytes),
+        etag,
         width: pic.width,
         height: pic.height,
         crop,
         updated_ms: now_ms(),
     });
     o.car_changes += 1;
-    put_owner(e, car, &o)?;
+    if let Err(err) = put_owner(e, car, &o) {
+        // the record still names the old bytes: the new ones are not wanted (unless they are the same key)
+        if old.as_deref() != Some(key.as_str()) {
+            drop_picture_bytes(e, car, &key);
+        }
+        return Err(err);
+    }
+    if let Some(old) = old.filter(|k| *k != key) {
+        drop_picture_bytes(e, car, &old);
+    }
     Ok(Patched::Done(self::car(e, car)?))
 }
 
@@ -1203,7 +1238,7 @@ pub fn patch_picture_crop(e: &Engine, car: CarId, version: u64, crop: Crop) -> Q
 }
 
 /// `DELETE /cars/{car}/picture`: takes the picture away (`404 no_picture` when there is none): the record first, then
-/// the bytes.
+/// the bytes (a failure to remove them is logged and does not undo the change).
 pub fn delete_picture(e: &Engine, car: CarId, version: u64) -> QResult<Patched<CarDetail>> {
     let _one = crate::lock(&e.inner.claim);
     e.db().entry(car)?.ok_or(QueryError::NoSuchCar)?;
@@ -1211,12 +1246,10 @@ pub fn delete_picture(e: &Engine, car: CarId, version: u64) -> QResult<Patched<C
     if version != o.car_changes + 1 {
         return Ok(Patched::Stale { version: o.car_changes + 1 });
     }
-    if o.picture.take().is_none() {
-        return Err(QueryError::NotFound("no_picture"));
-    }
+    let Some(old) = o.picture.take() else { return Err(QueryError::NotFound("no_picture")) };
     o.car_changes += 1;
     put_owner(e, car, &o)?;
-    e.db().kv().delete(NS, &picture_key(car))?;
+    drop_picture_bytes(e, car, &old.bytes_key(car));
     Ok(Patched::Done(self::car(e, car)?))
 }
 

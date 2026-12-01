@@ -28,7 +28,7 @@ import { dataNote } from '../shared/teslafi-data.js';
 import { vehicleInfoPanel } from './vehicle-info.js';
 import { batteryRange, coldSpell, COLD, COLD_BUCKET_MS, COLD_LOOKBACK_MS } from './battery-temp.js';
 import { vehicleView } from './car-vehicle.js';
-import { pictureFor, pictureState } from './car-picture.js';
+import { pictureFor, pictureState, retryPicture } from './car-picture.js';
 import { paintOf } from './car-paint.js';
 import { setpointOf } from './car-vehicle-math.js';
 import { wallNowBlock } from './wall-connector-live.js';
@@ -203,6 +203,10 @@ export async function prefetch(ctx) {
 export async function mount(ctx) {
   const { car, tz } = ctx;
   const cid = car.id;
+  // a picture that failed to load when this page was last open is asked for again now, once; the one function
+  // below is what every draw passes while it loads, so a slow load leaves one redraw waiting and not one per draw
+  retryPicture(cid);
+  const pictureReady = () => { if (ctx.alive()) paintLive(); };
   const root = h('div', { class: 'car-page', cover: ['shots.web-interface', 'shots.overview'] });
   replace(ctx.view, root);
 
@@ -588,7 +592,7 @@ export async function mount(ctx) {
     // while driving, `live`, is beside each motor)
     // (the car's own picture loads once, here, when this view is first drawn; each draw reads what has loaded)
     const vehiclePanel = vehicleView(n, { car, cid, tz, newest, aged, live, cold, br, link: (page) => ctx.link(page), nowMs: ctx.api.now(), tyre: tv, tyreTitle: tyresTitle(n) || null, climateLine,
-      picture: pictureFor(car, () => { if (ctx.alive()) paintLive(); }), pictureState: pictureState(car), paint: paintOf(car) });
+      picture: pictureFor(car, pictureReady), pictureState: pictureState(car), paint: paintOf(car) });
     const vehicle = panel({ title: 'Car status', icon: 'car', cover: 'nr.dash.panel.car-status' },
       kv([
         // (a value the car has never sent is left out: no bare dash)

@@ -5,7 +5,8 @@
 // keeps the bytes between visits and asks again each time (`private, no-cache`, a 304 when nothing changed), and a new
 // picture has a new address, so it replaces the old one at once. Until it has loaded, and when it cannot (the file is
 // gone, the server is not reached), the drawn car is shown, painted in the car's colour (pages/car-paint.js); a
-// picture that failed is not asked for again until its etag changes.
+// picture that failed is not asked for again while the page stays open, until its etag changes; opening the page
+// again (retryPicture) asks again.
 //
 // The picture is laid in a nested <svg> whose viewBox is the crop box in the picture's own pixels, over the drawing's
 // 0 0 260 560, so the box fills the drawing exactly and everything drawn over it keeps its place (pages/car-picture-math.js).
@@ -23,7 +24,7 @@ const kept = new Map();
 /**
  * The picture of a car `{ id, picture }` as the drawing needs it, `{ url, W, H, crop, etag }`: null when the car has
  * none, and while it is loading or when it failed (the drawn car stands in). The first call for an etag starts the
- * load; `onReady` is called once when it has loaded.
+ * load; `onReady` is called once when it has loaded (a page passes the same function on every draw: it is kept once).
  */
 export function pictureFor(car, onReady = null) {
   const p = car?.picture;
@@ -61,6 +62,9 @@ export function pictureState(car) {
 
 /** Forgets what is kept of a car's picture (after it was changed or removed here). */
 export function forgetPicture(cid) { kept.delete(cid); }
+
+/** When a page is opened: a picture that failed before is asked for again (one that is loading or loaded is kept). */
+export function retryPicture(cid) { if (kept.get(cid)?.state === 'failed') kept.delete(cid); }
 
 /**
  * The picture in the drawing's frame: a nested <svg> over 0 0 260 560 whose viewBox is the crop box, with the

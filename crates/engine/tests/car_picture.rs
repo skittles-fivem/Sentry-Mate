@@ -130,8 +130,45 @@ fn put_get_delete_round_trip() {
     let d = done(fleet::delete_picture(e, car, 3).unwrap());
     assert_eq!((d.version, d.picture), (4, None));
     assert!(fleet::picture(e, car).unwrap().is_none());
-    assert!(k.db.kv().get("fleet", &format!("car/{car}/picture")).unwrap().is_none());
+    assert!(picture_keys(&k).is_empty(), "no picture bytes are left");
     assert!(no_picture(fleet::delete_picture(e, car, 4)));
+}
+
+/// The keys of the fleet namespace that hold bytes of this car's picture.
+fn picture_keys(k: &Kit) -> Vec<String> {
+    let prefix = format!("car/{}/picture", k.car);
+    k.db.kv().keys("fleet").unwrap().into_iter().filter(|key| key.starts_with(&prefix)).collect()
+}
+
+#[test]
+fn a_new_picture_takes_the_old_ones_bytes_away_and_a_stray_write_changes_nothing() {
+    let k = kit();
+    let (e, car) = (&k.engine, k.car);
+    let a = picture(390, 844);
+    let first = done(fleet::put_picture(e, car, 1, &a, None).unwrap()).picture.unwrap();
+    assert_eq!(picture_keys(&k).len(), 1);
+
+    // bytes written for a picture whose record never followed (the write of the record failed): the car's picture
+    // is still the old one, bytes and facts, and the detail still describes it
+    let b = car_picture::clean(&png(2000, 1000, b"", b"made-up pixels of another picture")).unwrap();
+    k.db.kv().put("fleet", &format!("car/{car}/picture/{}", car_picture::etag(&b.bytes)), &b.bytes).unwrap();
+    let got = fleet::picture(e, car).unwrap().unwrap();
+    assert_eq!((got.bytes, got.etag), (a.bytes.clone(), first.etag.clone()));
+    assert_eq!(fleet::car(e, car).unwrap().picture, Some(first.clone()));
+    assert_eq!(picture_keys(&k).len(), 2);
+
+    // the real change: the new bytes are served, and only they are kept
+    let second = done(fleet::put_picture(e, car, 2, &b, None).unwrap()).picture.unwrap();
+    assert_ne!(second.etag, first.etag);
+    let got = fleet::picture(e, car).unwrap().unwrap();
+    assert_eq!((got.bytes, got.etag), (b.bytes.clone(), second.etag.clone()));
+    assert_eq!(picture_keys(&k).len(), 1);
+
+    // the same bytes again keep their key (nothing is lost by taking "the old" ones away)
+    let third = done(fleet::put_picture(e, car, 3, &b, None).unwrap()).picture.unwrap();
+    assert_eq!(third.etag, second.etag);
+    assert_eq!(fleet::picture(e, car).unwrap().unwrap().bytes, b.bytes);
+    assert_eq!(picture_keys(&k).len(), 1);
 }
 
 #[test]

@@ -158,7 +158,7 @@
 .pic-thumb .veh-mirror { fill: color-mix(in srgb, var(--veh-paint, #b8bcc0) 78%, var(--veh-ink, #16181b)); }
 .pic-thumb .veh-glass { fill: color-mix(in srgb, var(--veh-ink, #16181b) 22%, var(--veh-paint, #b8bcc0)); }
 .pic-thumb .veh-glass--roof { opacity: 0.4; }
-.pic-thumb .veh-end { fill: var(--veh-ink, #16181b); font-size: 11px; font-weight: 600; letter-spacing: 1px; opacity: 0.6; }
+.pic-thumb .veh-end { fill: var(--veh-ink, #16181b); font-size: 11px; font-weight: 600; letter-spacing: 1px; }
 .pic-thumb .veh-pic { overflow: hidden; }
 /* the drawing's parts, outlined */
 .pic-ol { fill: none; stroke: var(--text); stroke-width: 2; stroke-dasharray: 5 3; paint-order: stroke; }

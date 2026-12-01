@@ -17,8 +17,12 @@ export const isHex = (v) => typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v)
  */
 export function normalizeName(name) {
   let s = String(name ?? '').toLowerCase().replace(/[^a-z]/g, '');
-  for (const suffix of ['multicoat', 'tricoat', 'metallic', 'paint']) {
-    if (s.length > suffix.length && s.endsWith(suffix)) s = s.slice(0, -suffix.length);
+  // (repeated until none is left at the end: `Midnight Silver Metallic Paint` loses both words)
+  for (let cut = true; cut;) {
+    cut = false;
+    for (const suffix of ['multicoat', 'tricoat', 'metallic', 'paint']) {
+      if (s.length > suffix.length && s.endsWith(suffix)) { s = s.slice(0, -suffix.length); cut = true; }
+    }
   }
   return s;
 }

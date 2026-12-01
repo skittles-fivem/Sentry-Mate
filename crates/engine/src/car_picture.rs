@@ -265,7 +265,9 @@ fn jpeg(b: &[u8]) -> Result<(u32, u32, Vec<u8>), Why> {
         let seg = &b[at + 2..end];
         let keep = match m {
             0xC0..=0xC2 => {
-                if seg.len() < 6 {
+                // one frame header only: a decoder sets the image up from the first one, so a second (after or
+                // before a scan) would let the size that was checked differ from the size that is drawn
+                if seg.len() < 6 || dims.is_some() {
                     return Err(CUT);
                 }
                 dims = Some((be16(&seg[3..]), be16(&seg[1..])));
@@ -626,6 +628,47 @@ mod tests {
         let sof = arith.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
         arith[sof + 1] = 0xC9;
         assert!(matches!(clean(&arith), Err(Why::Invalid(_))));
+    }
+
+    #[test]
+    fn jpeg_with_a_second_frame_header_refused() {
+        // a huge first frame header, a scan, then a second one that passes the size limits: a decoder sets up the
+        // first, so the file is refused whichever of the two a check would read
+        let sof = |w: u16, h: u16| {
+            let mut d = vec![8];
+            d.extend_from_slice(&h.to_be_bytes());
+            d.extend_from_slice(&w.to_be_bytes());
+            d.extend_from_slice(&[1, 1, 0x11, 0]);
+            segment(0xC0, &d)
+        };
+        let scan = |f: &mut Vec<u8>| {
+            f.extend(segment(0xDA, &[1, 1, 0, 0, 63, 0]));
+            f.extend_from_slice(&[0x12, 0x34]);
+        };
+        let mut after_scan = vec![0xFF, 0xD8];
+        after_scan.extend(segment(0xDB, &[0; 65]));
+        after_scan.extend(sof(65000, 65000));
+        after_scan.extend(segment(0xC4, &[0; 20]));
+        scan(&mut after_scan);
+        after_scan.extend(sof(1000, 2000));
+        scan(&mut after_scan);
+        after_scan.extend_from_slice(&[0xFF, 0xD9]);
+        assert_eq!(clean(&after_scan), Err(CUT));
+        // two frame headers before the scan
+        let mut before_scan = vec![0xFF, 0xD8];
+        before_scan.extend(segment(0xDB, &[0; 65]));
+        before_scan.extend(sof(65000, 65000));
+        before_scan.extend(sof(1000, 2000));
+        scan(&mut before_scan);
+        before_scan.extend_from_slice(&[0xFF, 0xD9]);
+        assert_eq!(clean(&before_scan), Err(CUT));
+        // the same file with only the second frame header is fine
+        let mut one = vec![0xFF, 0xD8];
+        one.extend(segment(0xDB, &[0; 65]));
+        one.extend(sof(1000, 2000));
+        scan(&mut one);
+        one.extend_from_slice(&[0xFF, 0xD9]);
+        assert_eq!(clean(&one).map(|c| (c.width, c.height)), Ok((1000, 2000)));
     }
 
     #[test]

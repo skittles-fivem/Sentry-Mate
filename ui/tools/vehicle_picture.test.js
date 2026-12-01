@@ -208,6 +208,13 @@ test('a picture that cannot be loaded leaves the drawn car and says so', { skip,
     await c2.page.waitForTimeout(2500);
     assert.equal(c2.seen.requests.filter((r) => r.startsWith('GET')).length, 1, c2.seen.requests.join());
     await shot(c2.page, 'vehicle-picture-failed');
+    // one failure is not for the session: leaving the page inside the app and coming back asks again
+    await c2.page.locator('a.link[title="Distance over time on Statistics"]').first().click();
+    await c2.page.waitForFunction(() => !document.querySelector('.panel.veh'), null, { timeout: 20000 });
+    await c2.page.goBack();
+    await c2.page.waitForSelector('.panel.veh .veh-picnote', { timeout: 20000 });
+    await c2.page.waitForFunction(() => document.querySelector('.panel.veh .veh-picnote')?.textContent.includes('could not be loaded'), null, { timeout: 20000 });
+    assert.equal(c2.seen.requests.filter((r) => r.startsWith('GET')).length, 2, c2.seen.requests.join());
     await c2.context.close();
   } finally {
     await browser.close();
