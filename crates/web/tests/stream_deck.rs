@@ -608,7 +608,70 @@ async fn a_waiting_request_answers_as_soon_as_newer_values_come() {
     let t = std::time::Instant::now();
     let b = d.read(&format!("{READ}?after_ms={at}&wait=5"), &token).await.json();
     assert_eq!(b["at_ms"].as_u64(), Some(at + 1_000), "{b}");
-    assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+    // (newer values are answered WATCH_GAP_MS after the request came at the soonest)
+    assert!(
+        t.elapsed() < std::time::Duration::from_millis(web::resources::stream_deck::WATCH_GAP_MS + 1_000),
+        "{:?}",
+        t.elapsed()
+    );
     // a wait past the most is cut to it, and a bad one is no wait
     assert_eq!(d.read(&format!("{READ}?after_ms=x&wait=5"), &token).await.status, 200);
+}
+
+/// A Now of the car that brings nothing newer (an older value merged, the Now sent again) does not end a waiting
+/// request: it waits on for newer values, or to the end of its wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_request_waits_on_through_a_now_with_nothing_newer() {
+    let d = deck().await;
+    let mut admin = d.s.admin().await;
+    let token = make(&mut admin, &["c1"]).await["token"].as_str().unwrap().to_string();
+    let at = d.read(READ, &token).await.json()["at_ms"].as_u64().unwrap();
+    let c1 = *d.ids.iter().min().unwrap();
+    let listening = d.engine.listeners();
+    let older = async {
+        // once the request listens: a value older than the car's Now (its Now is sent again, no newer)
+        while d.engine.listeners() <= listening {
+            tokio::task::yield_now().await;
+        }
+        let s = Sample { t_ms: at - 10_000, soc: Some(60.0), ..Sample::default() };
+        d.engine.feed_points(model::Input::TeslaApi, c1, vec![s], Vec::new());
+    };
+    let t = std::time::Instant::now();
+    let path = format!("{READ}?after_ms={at}&wait=1");
+    let (r, ()) = tokio::join!(d.read(&path, &token), older);
+    assert_eq!(r.json()["at_ms"].as_u64(), Some(at));
+    assert!(t.elapsed() >= std::time::Duration::from_millis(900), "answered after {:?}", t.elapsed());
+}
+
+/// A waiting request that newer values end counts once against the link's budget, so the deck's next values reach
+/// it with the minute's last request, and it is answered no sooner than WATCH_GAP_MS after it came.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_request_counts_once_against_the_budget() {
+    use web::resources::stream_deck::{PER_MINUTE, WATCH_GAP_MS};
+    let d = deck().await;
+    let mut admin = d.s.admin().await;
+    let token = make(&mut admin, &["c1"]).await["token"].as_str().unwrap().to_string();
+    // a new minute: all but one of its requests
+    d.s.advance(61_000);
+    let at = d.read(READ, &token).await.json()["at_ms"].as_u64().unwrap();
+    for _ in 0..PER_MINUTE - 2 {
+        assert_eq!(d.read(&format!("{READ}/battery"), &token).await.status, 200);
+    }
+    let c1 = *d.ids.iter().min().unwrap();
+    let listening = d.engine.listeners();
+    let newer = async {
+        while d.engine.listeners() <= listening {
+            tokio::task::yield_now().await;
+        }
+        let s = Sample { t_ms: at + 1_000, soc: Some(63.0), ..Sample::default() };
+        d.engine.feed_points(model::Input::TeslaApi, c1, vec![s], Vec::new());
+    };
+    let t = std::time::Instant::now();
+    let path = format!("{READ}?after_ms={at}&wait=5");
+    let (r, ()) = tokio::join!(d.read(&path, &token), newer);
+    assert_eq!(r.status, 200, "{:?}", r.code());
+    assert!(r.json()["at_ms"].as_u64() > Some(at), "{}", r.json());
+    assert!(t.elapsed() >= std::time::Duration::from_millis(WATCH_GAP_MS - 100), "answered after {:?}", t.elapsed());
+    // that was the minute's last
+    assert_eq!(d.read(READ, &token).await.status, 429);
 }

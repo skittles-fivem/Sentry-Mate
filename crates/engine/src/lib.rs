@@ -909,6 +909,11 @@ impl Engine {
         self.inner.events.subscribe()
     }
 
+    /// How many receivers of [`Engine::subscribe`] there are now (tests: a request waiting for new values has one).
+    pub fn listeners(&self) -> usize {
+        self.inner.events.receiver_count()
+    }
+
     /// Marks `car` as being rebuilt until the answer is dropped.
     pub(crate) fn rebuilding(&self, car: CarId) -> Rebuilding {
         lock(&self.inner.now_sent).entry(car).or_default().rebuilding += 1;
