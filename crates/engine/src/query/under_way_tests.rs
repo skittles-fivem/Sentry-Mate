@@ -17,6 +17,7 @@ struct Kit {
     _dir: tempfile::TempDir,
     e: Engine,
     car: CarId,
+    _rt: tokio::runtime::Runtime,
 }
 
 fn kit() -> Kit {
@@ -43,7 +44,11 @@ fn kit() -> Kit {
         .unwrap()
         .id;
     let e = Engine::new(db, ingest::Store::new(data.join("can"), v), crate::Options::default());
-    Kit { _dir: dir, e, car }
+    // a runtime for the queries, as a started engine has (a charges list reads the keys' chains on it), without the
+    // engine's own work
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    *crate::lock(&e.inner.handle) = Some(rt.handle().clone());
+    Kit { _dir: dir, e, car, _rt: rt }
 }
 
 /// The car's Now at `at` (driving, or charging) and the fast path's view of its seconds from `start` to `at`.
