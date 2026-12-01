@@ -1178,7 +1178,12 @@ struct Storage {
     full_in_days: Option<u64>,
 }
 
-async fn system_storage(State(app): State<AppState>, p: Params) -> ApiResult<Response> {
+/// Why an admin of some cars may not read or pack the server's storage.
+const STORAGE_EVERY_CAR: &str =
+    "The server's storage is only for an admin who sees every car: its figures and its growth by day are every car's.";
+
+async fn system_storage(State(app): State<AppState>, v: Viewer, p: Params) -> ApiResult<Response> {
+    v.every_car(STORAGE_EVERY_CAR)?;
     let now_ms = app.now();
     let e = app.service::<Engine>()?;
     let data = e.store().dir().parent().map(std::path::Path::to_path_buf);
@@ -1196,7 +1201,8 @@ async fn system_storage(State(app): State<AppState>, p: Params) -> ApiResult<Res
 
 /// `/system/storage/detail`: what the data folder takes by category (one walk over it), the disk's free space, and
 /// compaction as it is now. For the Storage panel of Settings: Server and access.
-async fn storage_detail(State(app): State<AppState>, p: Params) -> ApiResult<Json<Value>> {
+async fn storage_detail(State(app): State<AppState>, v: Viewer, p: Params) -> ApiResult<Json<Value>> {
+    v.every_car(STORAGE_EVERY_CAR)?;
     p.wants_csv()?;
     let e = app.service::<Engine>()?;
     let body = app
@@ -1218,6 +1224,7 @@ async fn storage_detail(State(app): State<AppState>, p: Params) -> ApiResult<Jso
 /// `POST /system/storage/compact`: starts a compaction pass in the background unless one runs. Nothing is lost by
 /// it (docs/plans/storage.md); the answer is the compaction as it is right after.
 async fn storage_compact(State(app): State<AppState>, v: Viewer) -> ApiResult<Response> {
+    v.every_car(STORAGE_EVERY_CAR)?;
     let e = app.service::<Engine>()?;
     let was = e.compaction();
     let now = app

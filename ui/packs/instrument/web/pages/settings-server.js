@@ -846,7 +846,9 @@ export async function mount(ctx) {
     leadKind = kind;
     replace(prog.lead, kind === 'run' ? h('span', { class: 'mv-spin', 'aria-hidden': 'true' }) : icon(kind === 'bad' ? 'warn' : 'info', 'ico--sm'));
   }
-  const storagePanel = admin ? panel({ title: 'Storage', icon: 'server', pad: true, cls: 'st', id: 'storage', side: h('span', { class: 'row st-side' }, storCsv, compactBtn) },
+  // the server's storage is every car's: for an admin who sees every car only (the server answers 403 to another)
+  const everyCarStorage = admin && ctx.me?.cars === 'all';
+  const storagePanel = everyCarStorage ? panel({ title: 'Storage', icon: 'server', pad: true, cls: 'st', id: 'storage', side: h('span', { class: 'row st-side' }, storCsv, compactBtn) },
     storFigs, storList, storLine) : null;
   const fig = (label, value, title = null) => h('div', { class: 'st-fig', title }, h('dt', null, label), h('dd', null, value));
   let groupsSig = null;
@@ -937,7 +939,7 @@ export async function mount(ctx) {
   }
   let storLive = null;
   let storFirst = null;
-  const storReady = admin ? new Promise((res) => { storFirst = res; }) : null;
+  const storReady = storagePanel ? new Promise((res) => { storFirst = res; }) : null;
   if (storagePanel) {
     storLive = follow(ctx.api, {
       type: 'job', match: jobOf('compaction'), pick: (d) => laterCompaction(S.storage?.compaction, d.status), // (a failed pass keeps its reason)

@@ -126,6 +126,8 @@ export async function mount(ctx) {
     const rows = rep.cars.map((c) => ({ key: c.car, name: c.name, kind: 'car', ...c }));
     // (no row for an unknown car without sessions)
     if (rep.unknown?.sessions) rows.push({ key: 'unknown', name: 'Unknown car', kind: 'unknown', car: null, ...rep.unknown });
+    // (the sessions an admin said were none of the cars here)
+    if (rep.guest?.sessions) rows.push({ key: 'guest', name: 'Not one of our cars', kind: 'guest', car: null, ...rep.guest });
     const swatch = (r) => h('i', { class: 'wcr-swatch', vars: { '--c': `var(${r.kind === 'car' ? carColor.get(r.car) : UNKNOWN_COLOR})` } });
     const t = dataTable(ctx, {
       title: 'Per car', icon: 'car', label: 'Energy from the Wall Connector per car', rows, csv: false,
@@ -147,10 +149,10 @@ export async function mount(ctx) {
   /* ---------- the chart */
   function paintChart() {
     const bs = rep.buckets;
-    const keys = [...rep.cars.map((c) => c.car), ...(rep.unknown?.sessions ? ['unknown'] : [])]
+    const keys = [...rep.cars.map((c) => c.car), ...(rep.unknown?.sessions ? ['unknown'] : []), ...(rep.guest?.sessions ? ['guest'] : [])]
       .filter((k) => bs.some((b) => (b.by_car[k] || 0) > 0));
-    const nameOf = (k) => (k === 'unknown' ? 'Unknown car' : rep.cars.find((c) => c.car === k)?.name || k);
-    const colorOf = (k) => (k === 'unknown' ? UNKNOWN_COLOR : carColor.get(k) || CAR_COLORS[0]);
+    const nameOf = (k) => (k === 'unknown' ? 'Unknown car' : k === 'guest' ? 'Not one of our cars' : rep.cars.find((c) => c.car === k)?.name || k);
+    const colorOf = (k) => (k === 'unknown' || k === 'guest' ? UNKNOWN_COLOR : carColor.get(k) || CAR_COLORS[0]);
     const xs = bs.map((_, i) => i);
     const label = (i) => {
       const b = bs[i];
@@ -231,19 +233,24 @@ export async function mount(ctx) {
     return null;
   }
   function carCell(s) {
-    if (!admin) return s.car ? h('span', null, s.car_name || s.car, ' ', how(s)) : h('span', null, h('span', { class: 'warn' }, 'Unknown car'), ' ', how(s));
+    if (!admin) {
+      if (s.guest) return h('span', { class: 'faint' }, 'Not one of our cars');
+      return s.car ? h('span', null, s.car_name || s.car, ' ', how(s)) : h('span', null, h('span', { class: 'warn' }, 'Unknown car'), ' ', how(s));
+    }
     const opts = [];
     // (a car found without an admin can be taken back too: it is worked out again from the charges)
-    if (s.assigned || !s.car || s.car_by === 'auto') opts.push(h('option', { value: '' }, s.car ? 'Work it out again' : 'Unknown car'));
+    if (s.assigned || !s.car || s.car_by === 'auto') opts.push(h('option', { value: '' }, s.car || s.guest ? 'Work it out again' : 'Unknown car'));
     for (const c of fleet) opts.push(h('option', { value: c.id, selected: c.id === s.car }, c.name));
     if (s.car && !fleet.some((c) => c.id === s.car)) opts.push(h('option', { value: s.car, selected: true }, s.car_name || s.car));
+    // a guest's car: none of the cars here (no car is looked for again)
+    opts.push(h('option', { value: 'none' }, 'Not one of our cars'));
     const sel = h('select', { class: 'select wcr-assign', 'aria-label': `Car of the session at ${dateTime(s.start_ms, tz)}` }, opts);
-    sel.value = s.car || '';
+    sel.value = s.guest ? 'none' : s.car || '';
     sel.addEventListener('change', async () => {
       sel.disabled = true;
       try {
         await ctx.api.put(`integrations/wall-connectors/${enc(s.connector)}/sessions/${enc(s.session)}/car`, { car: sel.value || null });
-        flash(sel.value ? 'Car set for that session.' : 'It is worked out from the charges again.');
+        flash(sel.value === 'none' ? 'Set as none of your cars: no car is looked for again.' : sel.value ? 'Car set for that session.' : 'It is worked out from the charges again.');
         await load();
       } catch (e) { if (e?.name !== 'AbortError') flash(errorWords(e).text, { kind: 'error' }); sel.disabled = false; }
     });

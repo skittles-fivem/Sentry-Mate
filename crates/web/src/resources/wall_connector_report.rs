@@ -528,6 +528,14 @@ fn build(
     let sees_all = sees_every;
     let rows: Vec<Attributed> =
         attributed(e, svc, only, from, to).into_iter().filter(|a| sees_connector(v, &a.connector)).collect();
+    // how long each charge is shared with the sessions it went with, at any connector and a day either side of the
+    // period: a charge that spans two sessions gives each its share of the pack's energy, never the whole to both
+    let mut shared: std::collections::HashMap<(CarId, u64), u64> = std::collections::HashMap::new();
+    for a in attributed(e, svc, None, from.saturating_sub(DAY_MS), to.saturating_add(DAY_MS)) {
+        for ch in &a.charges {
+            *shared.entry((ch.car, ch.id)).or_default() += a.session.overlap_ms(ch.start_ms, ch.end_ms).max(1);
+        }
+    }
     // the places this account may see a connector's place of
     let asker = super::places::asker(e, v).ok();
     let place_shown = |p: PlaceId| {
@@ -540,6 +548,8 @@ fn build(
     let mut totals = Sum::default();
     let mut by_car: BTreeMap<CarId, Sum> = BTreeMap::new();
     let mut unknown = Sum::default();
+    // the sessions an admin said were none of the cars here (a guest's)
+    let mut guest = Sum::default();
     // one bucket per day or week (from Monday) of the period, empty ones too: the chart plots them in a row
     let mut buckets: BTreeMap<String, (u64, Map<String, Value>, f64, f64)> =
         periods.into_iter().map(|(k, start)| (k, (start, Map::new(), 0.0, 0.0))).collect();
@@ -554,16 +564,31 @@ fn build(
             None => continue,
         };
         let s = &a.session;
+        let is_guest = mine.is_none() && a.how == How::Admin;
         let kwh = s.energy_kwh().unwrap_or(0.0);
-        // (every charge of the session's car: a car asleep in the middle has it in parts)
-        let pack = a.charges.iter().filter_map(|c| c.energy_added_kwh).reduce(|x, y| x + y);
+        // (every charge of the session's car: a car asleep in the middle has it in parts; a charge shared with another
+        // session gives this one its share, by how long each shares it)
+        let pack = a
+            .charges
+            .iter()
+            .filter_map(|c| {
+                let mine = s.overlap_ms(c.start_ms, c.end_ms).max(1) as f64;
+                let all = shared.get(&(c.car, c.id)).copied().unwrap_or(0).max(1) as f64;
+                c.energy_added_kwh.map(|k| k * (mine / all).min(1.0))
+            })
+            .reduce(|x, y| x + y);
         let c = cost(e, a, kwh);
         totals.add(kwh, pack, c.as_ref());
         match mine {
             Some(car) => by_car.entry(car).or_default().add(kwh, pack, c.as_ref()),
+            None if is_guest => guest.add(kwh, pack, c.as_ref()),
             None => unknown.add(kwh, pack, c.as_ref()),
         }
-        let key = mine.map_or_else(|| "unknown".to_string(), ids::car);
+        let key = match mine {
+            Some(car) => ids::car(car),
+            None if is_guest => "guest".to_string(),
+            None => "unknown".to_string(),
+        };
         // the period it falls in (its start, in the server's time zone; local midnights, DST or not); a key only
         // for energy drawn
         let (bkey, bstart) = period_of(s.start_ms.max(from), group, tz);
@@ -588,6 +613,8 @@ fn build(
             "car_name": a.car.map(|c| app.car_name(c)),
             "assigned": s.assigned,
             "car_by": a.how.word(),
+            // (an admin said it was none of the cars here)
+            "guest": is_guest,
             // (why no car could be told says that other cars charged then: for an account that sees every car only)
             "unknown_why": if sees_every { a.why.map(Why::word) } else { None },
             "energy_kwh": round(kwh, 3),
@@ -671,6 +698,7 @@ fn build(
         "totals": t,
         "cars": cars,
         "unknown": if sees_all && unknown.sessions > 0 { sum_json(&unknown) } else { Value::Null },
+        "guest": if sees_all && guest.sessions > 0 { sum_json(&guest) } else { Value::Null },
         "buckets": buckets,
         "items": items,
         "source": model::Origin::WallConnector.label(),
@@ -688,7 +716,14 @@ async fn assign(
 ) -> ApiResult<Json<Value>> {
     body.only(&["car"])?;
     let n: u64 = session.parse().map_err(|_| ApiError::not_found("no_such_session"))?;
-    let car = body.car(&app, &v, "car")?;
+    // `"none"`: none of the cars here (a guest's car): no car is looked for again
+    let none = body.get("car").and_then(Value::as_str) == Some("none");
+    let car = if none { None } else { body.car(&app, &v, "car")? };
+    let said = match (none, car) {
+        (true, _) => wallconnector::Said::NoneOfOurs,
+        (false, Some(c)) => wallconnector::Said::Car(c),
+        (false, None) => wallconnector::Said::NotSaid,
+    };
     let svc: Arc<WallConnectorService> = app.service::<WallConnectorService>()?;
     let (before, name) = {
         let (svc, id) = (svc.clone(), id.clone());
@@ -708,7 +743,7 @@ async fn assign(
                     return Err(ApiError::not_found("no_such_session"));
                 }
             }
-            let before = svc.assign(&id, n, car).map_err(|e| match e {
+            let before = svc.say(&id, n, said).map_err(|e| match e {
                 ServiceError::NotFound => ApiError::not_found("no_such_session"),
                 e => ApiError::server(format!("wall connector: {e}")),
             })?;
@@ -716,20 +751,36 @@ async fn assign(
         })
         .await?
     };
-    if before == car {
+    let (before_car, before_said) = before;
+    let was = match (before_car, before_said) {
+        (Some(c), true) => wallconnector::Said::Car(c),
+        (None, true) => wallconnector::Said::NoneOfOurs,
+        _ => wallconnector::Said::NotSaid,
+    };
+    // (taking back a car kept without an admin is a change too)
+    if was == said && !(said == wallconnector::Said::NotSaid && before_car.is_some()) {
         v.mark_audited();
     } else {
-        let summary = match car {
-            Some(c) => {
+        let summary = match said {
+            wallconnector::Said::Car(c) => {
                 let cn = app.blocking(move |app| Ok(app.car_name(c))).await?;
                 format!("Said a session of the Wall Connector {name} charged {cn}.")
             }
-            None => format!("Took back which car a session of the Wall Connector {name} charged: worked out again."),
+            wallconnector::Said::NoneOfOurs => {
+                format!("Said a session of the Wall Connector {name} charged none of the cars here (a guest's).")
+            }
+            wallconnector::Said::NotSaid => {
+                format!("Took back which car a session of the Wall Connector {name} charged: worked out again.")
+            }
         };
-        let t = target_of_car(&super::wall_connector::target(&id), car.or(before));
+        let t = target_of_car(&super::wall_connector::target(&id), car.or(before_car));
         v.audit(&app, "wall-connector-session-assigned", Some(&t), &summary).await?;
     }
-    Ok(Json(json!({ "session": n.to_string(), "car": car.map(ids::car), "assigned": car.is_some() })))
+    Ok(Json(json!({
+        "session": n.to_string(),
+        "car": if none { json!("none") } else { json!(car.map(ids::car)) },
+        "assigned": said != wallconnector::Said::NotSaid,
+    })))
 }
 
 #[cfg(test)]
