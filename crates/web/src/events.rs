@@ -164,12 +164,12 @@ struct St {
 /// The live figures an admin of some cars was last sent, filtered, per topic: one that reads the same once filtered
 /// is not sent again (a frame for each change of another car's would tell them when it is busy, and how fast).
 #[derive(Default)]
-struct Shown(HashMap<&'static str, Value>);
+struct Shown(HashMap<String, Value>);
 
 impl Shown {
     /// Whether `v` (compared without its `read_ms`) differs from the one last sent on `topic`; noted as sent when it
     /// does.
-    fn changed(&mut self, topic: &'static str, v: &Value) -> bool {
+    fn changed(&mut self, topic: &str, v: &Value) -> bool {
         let mut key = v.clone();
         if let Some(o) = key.as_object_mut() {
             o.remove("read_ms");
@@ -177,9 +177,18 @@ impl Shown {
         if self.0.get(topic) == Some(&key) {
             return false;
         }
-        self.0.insert(topic, key);
+        self.0.insert(topic.to_string(), key);
         true
     }
+}
+
+/// A car's `health` event as an account that does not see every car is sent it ([`health_shown`]): `None` when it
+/// reads as the last one of the car sent (the speed left out is the server's whole decoding, which moves with any
+/// car's: a frame for each of its changes would tell when another car is busy).
+fn health_for(shown: &mut Shown, car: Option<CarId>, data: &Value) -> Option<Value> {
+    let v = health_shown(data);
+    let topic = car.map_or_else(|| "health".to_string(), |c| format!("health:{}", ids::car(c)));
+    shown.changed(&topic, &v).then_some(v)
 }
 
 /// The full rebuild's live `job` event as an admin of some cars may see it: the status of a run of their cars alone,
@@ -294,7 +303,8 @@ impl St {
                     && car.is_none_or(|c| self.access.allows(c))
                     && !every_car =>
             {
-                vec![frame("health", self.next_id(), &health_shown(data))]
+                let Some(shown) = health_for(&mut self.shown, *car, data) else { return Ok(Vec::new()) };
+                vec![frame("health", self.next_id(), &shown)]
             }
             // the connections overview holds every car's rows: an admin of some cars gets their own alone
             Event::Live { name: "connections", data, .. } if self.admin && !matches!(self.access, CarAccess::All) => {
@@ -435,5 +445,19 @@ mod tests {
         let many: Vec<CarId> = (0..101).collect();
         assert_eq!(changes(&only(&[]), &only(&many)), vec![(None, FleetChange::ListChanged)]);
         assert!(changes(&CarAccess::All, &CarAccess::All).is_empty());
+    }
+
+    /// A car's health to an account that does not see every car: its rebuild speed (the server's whole decoding)
+    /// left out, and a frame that reads as the last one of the car once it is left out not sent again, so another
+    /// car's decoding sends them nothing; a change of the car's own goes out.
+    #[test]
+    fn a_cars_health_is_sent_again_only_when_it_reads_otherwise_without_the_speed() {
+        let mut shown = Shown::default();
+        let health = |speed: f64, pending: bool| json!({ "car": "c1", "health": { "rebuild_pending": pending, "rebuild_speed": { "logs_per_s": speed } } });
+        let first = health_for(&mut shown, Some(1), &health(3.0, true)).expect("the first goes out");
+        assert_eq!(first["health"]["rebuild_speed"], Value::Null);
+        assert_eq!(health_for(&mut shown, Some(1), &health(4.5, true)), None, "another car's decoding moved the speed");
+        assert!(health_for(&mut shown, Some(2), &health(4.5, true)).is_some(), "each car's own");
+        assert!(health_for(&mut shown, Some(1), &health(4.5, false)).is_some(), "the car's own change");
     }
 }

@@ -405,6 +405,34 @@ class SomeCars(ServerCase):
         self.assertNotIn("tesla:1", repr(got))
 
 
+    def test_9b2_another_cars_decoding_sends_no_health_frame(self):
+        """A car's health whose rebuild speed (the server's whole decoding, any car's) alone moved sends an account
+        that does not see every car no new frame (as the server: one for each would tell them when another car is
+        busy), each car's own figures compared alone; an admin of every car gets each with its speed."""
+        st, hub = self.server.app.store, self.server.app.events
+        some = hub.subscribe({"account": st.account_by_name("fleet"), "token": "test-health-some"})
+        every = hub.subscribe({"account": st.account_by_name("admin"), "token": "test-health-every"})
+
+        def health(speed):
+            hub.publish("health", {"car": "c1", "health": {"rebuild_pending": True,
+                                                            "rebuild_speed": {"logs_per_s": speed}}}, car="c1")
+
+        def drain(s):
+            out = []
+            while not s.q.empty():
+                out.append(s.q.get_nowait())
+            return [d for e, d in out if e == "health"]
+        try:
+            for speed in (3.0, 4.5, 6.0):
+                health(speed)
+            theirs, all_cars = drain(some), drain(every)
+        finally:
+            hub.unsubscribe(some)
+            hub.unsubscribe(every)
+        self.assertEqual(len(theirs), 1, theirs)
+        self.assertIsNone(theirs[0]["health"]["rebuild_speed"])
+        self.assertEqual([d["health"]["rebuild_speed"]["logs_per_s"] for d in all_cars], [3.0, 4.5, 6.0])
+
     def test_9c_a_change_of_their_cars_sends_their_filtered_figures_again(self):
         """The filtered figures last sent are forgotten when their cars change (as the server): after a while with
         every car (unfiltered frames), back to their car, the next one goes out although it reads as the one before."""

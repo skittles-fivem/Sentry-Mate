@@ -76,14 +76,15 @@ class Stream:
         self.closed = False
         self.shown = {}  # an admin of some cars' live figures as last sent, filtered, per topic
 
-    def push_shown(self, event, data):
+    def push_shown(self, event, data, topic=None):
         """Queue a filtered live figure of an admin of some cars only when it differs (leaving out `read_ms`) from
-        the one last sent on its topic, as the server: a frame for each change of another car's would tell them
-        when that car is busy."""
+        the one last sent on its topic (`topic`, else the event's), as the server: a frame for each change of another
+        car's would tell them when that car is busy."""
+        topic = topic or event
         key = _comparable(data)
-        if self.shown.get(event) == key:
+        if self.shown.get(topic) == key:
             return
-        self.shown[event] = key
+        self.shown[topic] = key
         self.push(event, data)
 
     def push(self, event, data):
@@ -207,8 +208,11 @@ class EventHub:
                     s.push_shown(event, {"kind": "full_rebuild", "id": "", "status": status})
                 continue
             if event == "health" and acc.get("cars") != "all":
-                # (the rebuild speed is the server's whole decoding, any car's)
-                data = dict(data, health=dict(data["health"], rebuild_speed=None))
+                # (the rebuild speed is the server's whole decoding, any car's: left out, and a car's health that then
+                # reads as the last one sent of it is not sent again, so another car's decoding sends nothing)
+                shown = dict(data, health=dict(data["health"], rebuild_speed=None))
+                s.push_shown(event, shown, topic=f"health:{car}")
+                continue
             if event == "connections" and acc.get("cars") != "all":
                 # as the server: an admin of some cars gets their own cars' rows and those of no car alone, and only
                 # when they read otherwise than the last ones sent (another car's change sends nothing)
