@@ -203,16 +203,59 @@ class SomeCars(ServerCase):
         finally:
             self.c.json("DELETE", sys, {})
         # the filter itself
+        own = {"logs": {"done": 3, "total": 10, "failed": 0}, "days": {"done": 0, "total": 4},
+               "bytes": {"done": 30, "total": 100, "copied": 0}, "percent": 30}
         v = {"cars": ["c1", "c2"], "car": "c2", "cars_done": 1, "cars_total": 2,
              "errors": [{"car": "c2", "message": "x"}, {"car": "c1", "message": "y"}, {"car": None, "message": "z"}],
-             "version": {"stale_cars": ["c2", "c1"]}, "history": [{"cars": ["c1", "c2"]}], "percent": 40}
-        s = shown_for(lambda c: c == "c1", v)
+             "version": {"stale_cars": ["c2", "c1"]}, "history": [{"cars": ["c1", "c2"]}], "percent": 40,
+             "logs": {"done": 13, "total": 30, "failed": 0}, "days": {"done": 1, "total": 9},
+             "bytes": {"done": 130, "total": 300, "copied": 5}, "rate_logs_per_s": 2.0, "eta_ms": 9, "speed": {"x": 1},
+             "waiting_for": "the car", "switch": {"step": "records"}, "worker_alive": True, "switch_unfinished": True,
+             "car_progress": dict(own, percent=55)}
+        sees = lambda c: c == "c1"  # noqa: E731
+        # the car under way is hidden: nothing of its live work, no counts
+        s = shown_for(sees, v)
         self.assertEqual((s["cars"], s["car"], s["cars_done"], s["cars_total"]), (["c1"], None, None, None))
         self.assertEqual(s["errors"], [{"car": "c1", "message": "y"}])
         self.assertEqual(s["version"]["stale_cars"], ["c1"])
         self.assertEqual(s["history"][0]["cars"], ["c1"])
-        self.assertEqual(s["percent"], 40)
+        self.assertEqual((s["waiting_for"], s["switch"], s["worker_alive"], s["switch_unfinished"], s["car_progress"]),
+                         (None, None, None, False, None))
+        self.assertEqual((s["percent"], s["rate_logs_per_s"], s["eta_ms"], s["speed"]), (None, None, None, None))
+        self.assertEqual((s["logs"], s["days"]), ({"done": 0, "total": 0, "failed": 0}, {"done": 0, "total": 0}))
+        # their car is under way, another is on the run: its own progress stands for the run's
+        w = shown_for(sees, dict(v, car="c1"))
+        self.assertEqual((w["logs"], w["days"], w["bytes"], w["percent"]), (own["logs"], own["days"], own["bytes"], 55))
+        self.assertEqual(w["car_progress"]["percent"], 55)
+        self.assertEqual((w["rate_logs_per_s"], w["eta_ms"], w["speed"]), (2.0, 9, {"x": 1}))
+        self.assertEqual((w["waiting_for"], w["worker_alive"], w["switch_unfinished"]), ("the car", True, True))
+        # every car of the run is theirs: the run as it is
+        z = shown_for(sees, dict(v, cars=["c1"], car="c1"))
+        self.assertEqual((z["percent"], z["logs"]["total"], z["car_progress"]["percent"]), (40, 30, 55))
+        # a run of none of their cars
+        n = shown_for(lambda c: False, v)
+        self.assertEqual((n["state"] if "state" in n else "idle", n["car_progress"], n["waiting_for"], n["switch"],
+                          n["worker_alive"], n["switch_unfinished"]), ("idle", None, None, None, None, False))
         self.assertEqual(shown_for(lambda c: True, v)["car"], "c2")
+        self.assertEqual(shown_for(lambda c: True, v)["car_progress"]["percent"], 55)
+
+    def test_8b_car_progress_of_a_running_run(self):
+        sys = "/api/v1/system/full-rebuild"
+        self.assertIsNone(self.c.get(sys)["car_progress"])
+        self.c.json("POST", sys, {"confirm_password": "sentry-mate-dev"}, expect=202)
+        try:
+            every = self.c.get(sys)
+            cp = every["car_progress"]
+            self.assertEqual(set(cp), {"logs", "days", "bytes", "percent"})
+            self.assertLessEqual(cp["logs"]["done"], cp["logs"]["total"])
+            mine = self.a.get(sys)
+            if every["car"] == "c1":
+                self.assertEqual(mine["car_progress"], cp)
+            else:
+                self.assertIsNone(mine["car_progress"])
+                self.assertIsNone(mine["percent"])
+        finally:
+            self.c.json("DELETE", sys, {})
 
     def test_9_live_job_event(self):
         from .test_live_events import Ticking
@@ -237,6 +280,81 @@ class SomeCars(ServerCase):
         self.assertIsNone(st["cars_total"])
         full = next(e for e in every if e["event"] == "job" and e["data"]["kind"] == "full_rebuild")["data"]["status"]
         self.assertGreater(len(full["cars"]), 1)
+
+
+class SomeCarsAccounts(ServerCase):
+    """An admin of some cars is told only of accounts whose cars are a list of cars they all see."""
+
+    a = None
+    PW = "made-up-pass-9"
+
+    def setUp(self):
+        if self.a is None:
+            type(self).a = self.limited_admin("fleet-acc")
+
+    def make(self, name, cars, role="watch"):
+        return self.c.json("POST", "/api/v1/accounts", {"name": name, "password": self.PW, "role": role, "cars": cars,
+                                                        "confirm_password": "sentry-mate-dev"}, expect=201)
+
+    def test_1_list_and_one(self):
+        inside = self.make("wow-inside", ["c1"])
+        other = self.make("wow-other", ["c2"])
+        mixed = self.make("wow-mixed", ["c1", "c2"])
+        everyone = self.make("wow-every", "all")
+        d = self.a.get("/api/v1/accounts?limit=100")
+        ids = {x["id"] for x in d["items"]}
+        self.assertIsNone(d["total"])
+        self.assertIn(inside["id"], ids)
+        self.assertTrue(ids.isdisjoint({other["id"], mixed["id"], everyone["id"]}))
+        self.assertTrue(all(x["cars"] != "all" and set(x["cars"]) <= {"c1"} for x in d["items"]))
+        self.assertIn(next(x["id"] for x in d["items"] if x["name"] == "fleet-acc"), ids)  # their own
+        self.assertIsNotNone(self.c.get("/api/v1/accounts?limit=100")["total"])
+        self.a.get(f"/api/v1/accounts/{inside['id']}")
+        for hidden in (other, mixed, everyone):
+            self.a.error("GET", f"/api/v1/accounts/{hidden['id']}", 404, "no_such_account")
+            self.a.error("PATCH", f"/api/v1/accounts/{hidden['id']}", 404, "no_such_account",
+                         body={"version": hidden["version"], "name": "zz"})
+            self.a.error("DELETE", f"/api/v1/accounts/{hidden['id']}", 404, "no_such_account",
+                         body={"confirm_password": self.PW})
+            self.a.error("DELETE", f"/api/v1/accounts/{hidden['id']}/two-step", 404, "no_such_account",
+                         body={"confirm_password": self.PW})
+        gone = self.a.error("GET", "/api/v1/accounts/a999999", 404, "no_such_account")[0]
+        self.assertEqual(gone, self.a.error("GET", f"/api/v1/accounts/{other['id']}", 404, "no_such_account")[0])
+
+    def test_2_cars_they_give(self):
+        for body in ({}, {"cars": "all"}, {"cars": ["c2"]}, {"cars": ["c1", "c2"]}):
+            e, _ = self.a.error("POST", "/api/v1/accounts", 422, "invalid", body={
+                "name": "wow-new", "password": self.PW, "role": "watch", "confirm_password": self.PW, **body})
+            self.assertEqual(e["fields"]["cars"], "Pick cars you see: an admin of some cars gives an account only those.")
+        made = self.a.json("POST", "/api/v1/accounts", {"name": "wow-new", "password": self.PW, "role": "watch",
+                                                        "cars": ["c1"], "confirm_password": self.PW}, expect=201)
+        self.assertEqual(made["cars"], ["c1"])
+        for cars in ("all", ["c2"]):
+            self.a.error("PATCH", f"/api/v1/accounts/{made['id']}", 422, "invalid",
+                         body={"version": made["version"], "cars": cars, "confirm_password": self.PW})
+        me = next(x for x in self.a.get("/api/v1/accounts?limit=100")["items"] if x["name"] == "fleet-acc")
+        self.a.error("PATCH", f"/api/v1/accounts/{me['id']}", 422, "invalid",
+                     body={"version": me["version"], "cars": "all", "confirm_password": self.PW})
+        ok = self.a.json("PATCH", f"/api/v1/accounts/{made['id']}", {"version": made["version"], "name": "wow-renamed",
+                                                                      "confirm_password": self.PW})
+        self.assertEqual(ok["name"], "wow-renamed")
+        self.a.json("DELETE", f"/api/v1/accounts/{made['id']}", {"confirm_password": self.PW})
+
+    def test_3_storage_is_for_every_car(self):
+        for m, p in (("GET", "/api/v1/system/storage"), ("GET", "/api/v1/system/storage/detail"),
+                     ("POST", "/api/v1/system/storage/compact")):
+            self.a.error(m, p, 403, "not_allowed", body={} if m == "POST" else None)
+            self.c.request(m, p, {} if m == "POST" else None)
+        self.c.get("/api/v1/system/storage")
+        self.c.get("/api/v1/system/storage/detail")
+
+    def test_4_storage_event_only_for_every_car(self):
+        from .test_live_events import Ticking
+        with Ticking(self.server.app, 5_000):
+            theirs = read_events(self.server.port, self.a.cookie, lambda ev: any(e["event"] == "job" for e in ev), seconds=8)
+            every = read_events(self.server.port, self.c.cookie, lambda ev: any(e["event"] == "storage" for e in ev), seconds=8)
+        self.assertFalse(any(e["event"] == "storage" for e in theirs))
+        self.assertTrue(any(e["event"] == "storage" for e in every))
 
 
 class SomeCarsWallConnectors(ServerCase):
