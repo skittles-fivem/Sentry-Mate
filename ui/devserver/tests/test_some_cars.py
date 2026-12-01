@@ -419,11 +419,16 @@ class SomeCars(ServerCase):
 
     def test_9b_another_cars_live_figures_send_no_frame(self):
         """A change of another car's alone sends an admin of some cars no new `job` or `connections` frame (one for
-        each would tell them when that car is busy), and a run of none of their cars has no id in the event."""
+        each would tell them when that car is busy), and a run of none of their cars has no id in the event: the jobs'
+        events send them nothing at all, their status is read again at each look at the full rebuild alone (sent once,
+        then not again while it reads the same)."""
         st, hub = self.server.app.store, self.server.app.events
         acc = st.account_by_name("fleet")
         s = hub.subscribe({"account": acc, "token": "test-shown"})
         try:
+            # the full rebuild's job event alone (every car's run) sends them nothing
+            hub.publish("job", {"kind": "full_rebuild", "id": "9137", "status": {"state": "running"}}, admins_only=True)
+            self.assertTrue(s.q.empty(), list(s.q.queue))
             for done in (10, 20, 30):
                 status = {"state": "running", "id": "9137", "scope": "car", "cars": ["c2"], "car": "c2",
                           "cars_done": 0, "cars_total": 1, "reason": "owner", "phase": "decoding",
@@ -439,6 +444,7 @@ class SomeCars(ServerCase):
                 hub.publish("connections", {"read_ms": done, "problems": [], "totals": {"ok": 1},
                                             "connections": [{"kind": "tesla", "id": "tesla:1", "status": "ok",
                                                              "count": done}]}, admins_only=True)
+                hub.full_look()
             got = []
             while not s.q.empty():
                 got.append(s.q.get_nowait())

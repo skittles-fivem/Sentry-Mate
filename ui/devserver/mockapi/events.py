@@ -196,16 +196,9 @@ class EventHub:
             if every_car and acc.get("cars") != "all":
                 continue
             if event == "job" and acc.get("cars") != "all":
-                # an admin of some cars hears only the full rebuild's: their status read again, a run of their cars
-                # alone (the event's own status is every car's run), its id the full rebuild's own "", and only when
-                # it reads otherwise than the last one sent
-                if data["kind"] == "full_rebuild":
-                    from .conventions import Req
-                    from .resources.fullrebuild import status as full_status
-                    req = Req(self.app, "GET", "/api/v1/system/full-rebuild", {}, {}, b"", {}, {"account": acc})
-                    with st.lock:
-                        status = full_status(req)
-                    s.push_shown(event, {"kind": "full_rebuild", "id": "", "status": status})
+                # an admin of some cars hears none of the jobs' events (as the server): the full rebuild's is every
+                # car's run, and when it goes out tells when another car's progress moved; theirs is read again at
+                # each look instead (full_look)
                 continue
             if event == "health" and acc.get("cars") != "all":
                 # (the rebuild speed is the server's whole decoding, any car's: left out, and a car's health that then
@@ -219,6 +212,25 @@ class EventHub:
                 s.push_shown(event, connections_for(lambda c: st.sees(acc, c), data))
                 continue
             s.push(event, data)
+
+    def full_look(self):
+        """A look at the full rebuild (each look at the jobs, changed or not, as the server's `FullRebuildLook`): each
+        admin of some cars gets their status read again, a run of their cars alone, its id the full rebuild's own "",
+        only when it reads otherwise than the last one sent. Their frames follow their own view at the looks' pace,
+        never another car's progress."""
+        from .conventions import Req
+        from .resources.fullrebuild import status as full_status
+        st = self.app.store
+        with self.lock:
+            targets = list(self.streams)
+        for s in targets:
+            acc = s.session["account"]
+            if acc.get("role") != "admin" or acc.get("cars") == "all":
+                continue
+            req = Req(self.app, "GET", "/api/v1/system/full-rebuild", {}, {}, b"", {}, {"account": acc})
+            with st.lock:
+                status = full_status(req)
+            s.push_shown("job", {"kind": "full_rebuild", "id": "", "status": status})
 
     def account_cars_changed(self, account, old, new, prefs):
         """An account's car list changed: its streams get a `fleet` event per car added or removed (one
@@ -388,8 +400,11 @@ class EventHub:
             self.notch_at = None
         admins = any(s.session["account"].get("role") == "admin" for s in streams)
         out = []
+        looked = False
         if admins:
+            before = self.due.get("jobs")
             out += self._group_due("jobs", JOB_GAP_S, self._jobs)
+            looked = self.due.get("jobs") != before  # (the jobs were looked at this round)
             out += self._group_due("invoices", JOB_GAP_S * 2, self._invoices)
         out += self._group_due("health", HEALTH_GAP_S, self._health)
         if admins:
@@ -401,6 +416,8 @@ class EventHub:
             if self.throttle.offer(topic, data, gap, now):
                 # `feed` only for admins who see every car (a ring is about any car); `connections` filtered by publish
                 self.publish(name, data, car=car, admins_only=admins_only, every_car=name in ("feed", "storage"))
+        if looked:
+            self._safely(self.full_look)
 
     def tick(self):
         app = self.app
