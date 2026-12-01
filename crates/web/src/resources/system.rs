@@ -1281,5 +1281,19 @@ async fn system_health(State(app): State<AppState>, v: crate::Viewer, p: Params)
         "housekeeping_last_ms": null,
         "timings_ms": timings,
     });
+    let mut v = v;
+    if !every {
+        // the data's counts, the engine's work and the caches are of every car: an account that does not see every
+        // car gets the versions, uptime and settings alone
+        for k in ["db", "timings_ms"] {
+            v[k] = Value::Null;
+        }
+        v["ingest"]["cached_cars"] = Value::Null;
+        if let Some(m) = v["engine"].as_object_mut() {
+            for x in m.values_mut() {
+                *x = Value::Null;
+            }
+        }
+    }
     Ok(axum::response::IntoResponse::into_response(Json(v)))
 }
