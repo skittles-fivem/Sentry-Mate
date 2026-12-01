@@ -432,8 +432,13 @@ async fn system_status(State(app): State<AppState>, Admin(v): Admin) -> ApiResul
 }
 
 /// A start refused while the run under way is being cancelled. Of a run with a car `v` does not see, nothing of what
-/// it is of (how many cars, every car): those are other cars'.
+/// it is of (how many cars, every car): those are other cars'. Of a run of none of their cars (one that reads as none
+/// to them) not even that a full rebuild stops: the server is busy, as it may be for any reason.
 fn running_error(sees: impl Fn(CarId) -> bool, cars: &[CarId], all: bool) -> ApiError {
+    if !cars.iter().any(|c| sees(*c)) {
+        return ApiError::new(503, "busy", "The server is busy: try again in a minute.")
+            .header(axum::http::header::RETRY_AFTER, "60");
+    }
     if !cars.iter().all(|c| sees(*c)) {
         return ApiError::conflict("full_rebuild_running", "A full rebuild is stopping: try again once it has ended.");
     }
@@ -596,10 +601,13 @@ async fn cancel(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) ->
     Ok(Json(read(&app, None, &v).await?))
 }
 
-/// `POST /cars/{car}/rebuild` while a full rebuild runs: refused.
-pub(crate) fn refuse_while_running(e: &Engine) -> ApiResult<()> {
+/// `POST /cars/{car}/rebuild` (or a repair) while a full rebuild runs: refused, for `v` while it holds a car they see.
+/// One of none of their cars reads as none to them ([`shown_for`]): their car's own work goes on beside it (the
+/// switch of a car waits for a job of the car, as for one that joins the run later), not refused, which would tell
+/// them when another car's run starts and ends.
+pub(crate) fn refuse_while_running(e: &Engine, v: &Viewer) -> ApiResult<()> {
     match e.full_rebuild_status() {
-        Ok(Some(r)) if r.running() => Err(ApiError::conflict(
+        Ok(Some(r)) if r.running() && r.cars.iter().any(|c| v.sees(*c)) => Err(ApiError::conflict(
             "full_rebuild_running",
             "A full rebuild is under way: it makes the whole history again. Wait for it to end.",
         )),
@@ -854,11 +862,15 @@ mod tests {
     #[test]
     fn a_refused_start_says_nothing_of_a_run_of_other_cars() {
         let sees_1 = |c: CarId| c == 1;
-        for (cars, all) in [(vec![2, 3, 4], false), (vec![1, 2], false), (vec![1, 2, 3], true)] {
+        for (cars, all) in [(vec![1, 2], false), (vec![1, 2, 3], true)] {
             let e = running_error(sees_1, &cars, all);
             assert_eq!((e.status, e.code), (409, "full_rebuild_running"));
             assert!(!e.message.contains("car") && !e.message.contains(char::is_numeric), "{cars:?}: {}", e.message);
         }
+        // a run of none of their cars: not even that a full rebuild stops
+        let e = running_error(sees_1, &[2, 3, 4], false);
+        assert_eq!((e.status, e.code), (503, "busy"));
+        assert!(!e.message.contains("rebuild") && !e.message.contains("car"), "{}", e.message);
         let own = running_error(sees_1, &[1], false);
         assert!(own.message.contains("1 car"), "{}", own.message);
         let every = running_error(|_| true, &[1, 2, 3], true);

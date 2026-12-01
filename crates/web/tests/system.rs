@@ -1232,6 +1232,34 @@ async fn joining_a_full_rebuild_of_another_car_tells_an_admin_of_some_cars_nothi
     let _ = admin.delete("/api/v1/system/full-rebuild", json!({})).await;
 }
 
+/// A full rebuild of a car an admin of another car does not see refuses no rebuild of their car (a `409
+/// full_rebuild_running` would tell them when that run starts and ends); the admin who sees every car is refused as
+/// before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_rebuild_of_another_car_refuses_an_admin_of_some_cars_no_rebuild_of_theirs() {
+    let k = seeded_fleet(&[0, 2], None::<fn(&std::path::Path, &[CarId])>).await;
+    let (mine, other) = (k.ids[0], k.ids[1]);
+    let mut admin = k.s.admin().await;
+    k.engine.full_rebuild_crash_at(Some(engine::full::Phase::Switching));
+    let r = admin
+        .post(
+            &format!("/api/v1/cars/c{other}/full-rebuild"),
+            json!({ "confirm_password": web::testkit::ADMIN_PASSWORD }),
+        )
+        .await;
+    assert_eq!(r.status, 202, "{}", r.text());
+    k.engine.idle().await;
+    let rebuild = format!("/api/v1/cars/c{mine}/rebuild");
+    let r = admin.post(&rebuild, json!({})).await;
+    assert_eq!((r.status, r.code().as_deref()), (409, Some("full_rebuild_running")), "{}", r.text());
+    let mut some = k.s.admin_of(&mut admin, &[mine]).await;
+    let r = some.post(&rebuild, json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(!r.text().contains("full_rebuild"), "{}", r.text());
+    k.engine.full_rebuild_crash_at(None);
+    let _ = admin.delete("/api/v1/system/full-rebuild", json!({})).await;
+}
+
 /// An admin's repair (`POST /cars/{car}/repair`): the table is mended in the background and the rebuild that makes
 /// the rest again follows; a second ask while one runs is refused, and only the drives table is repaired.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

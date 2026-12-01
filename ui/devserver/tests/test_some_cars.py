@@ -353,6 +353,17 @@ class SomeCars(ServerCase):
         finally:
             self.c.json("DELETE", sys, {})
 
+    def test_8f_a_run_of_another_car_refuses_no_rebuild_of_theirs(self):
+        """A full rebuild of a car they do not see refuses no rebuild of their car (a 409 would tell them when that run
+        starts and ends); the admin who sees every car is refused as before."""
+        sys = "/api/v1/system/full-rebuild"
+        self.c.json("POST", "/api/v1/cars/c2/full-rebuild", {"confirm_password": "sentry-mate-dev"}, expect=202)
+        try:
+            self.c.error("POST", "/api/v1/cars/c1/rebuild", 409, "full_rebuild_running", body={})
+            self.assertEqual(self.a.json("POST", "/api/v1/cars/c1/rebuild", {})["status"], "done")
+        finally:
+            self.c.json("DELETE", sys, {})
+
     def test_8b_car_progress_of_a_running_run(self):
         sys = "/api/v1/system/full-rebuild"
         self.assertIsNone(self.c.get(sys)["car_progress"])

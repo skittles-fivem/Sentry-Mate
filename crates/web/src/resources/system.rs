@@ -337,9 +337,10 @@ async fn rebuild(
     // The job is followed by a task of its own, which writes the audit entry when it ends, by how it ended. It is
     // set to follow the job in the same step that starts it: a request that goes away meanwhile (a closed page, a
     // timeout), even while the job is being started, or that gives up waiting changes neither.
+    let v2 = v.clone();
     let (job, mut end) = app
         .blocking(move |app| {
-            super::full_rebuild::refuse_while_running(&e2)?;
+            super::full_rebuild::refuse_while_running(&e2, &v2)?;
             let job = e2
                 .rebuild_because(
                     engine::Scope { car: Some(car), from_ms: from, to_ms: to },
@@ -460,7 +461,7 @@ async fn start_repair(
         return Err(ApiError::invalid("table", "Only the drives table is repaired: \"drives\"."));
     }
     let e = app.service::<Engine>()?;
-    super::full_rebuild::refuse_while_running(&e)?;
+    super::full_rebuild::refuse_while_running(&e, &v)?;
     // an import writes the car's rows meanwhile: wait for it
     if app.service::<super::imports::Imports>().is_ok_and(|im| im.running() > 0) {
         return Err(ApiError::conflict(
