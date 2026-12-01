@@ -664,7 +664,11 @@ def _start(req, cars, scope):
             j["causes"].append(cause)
         begun = _view(req, j)["cars_done"]  # (a grace whose time came is settled first)
         h = j.get("hold")
-        if h and h["kind"] == "grace" and scope == "car" and not begun:
+        if h and h["kind"] in ("paused", "tonight") and not every_car(req):
+            # (a pause or "tonight" of the whole run, set by an admin who sees every car, is ended only by one: an
+            # admin of some cars has their car join the run and wait with it, read as a run of their car paused)
+            pass
+        elif h and h["kind"] == "grace" and scope == "car" and not begun:
             # (a new version's grace is each car's own: their car goes now, the others keep theirs)
             _grace_apart(req.now, j, cars)
         else:

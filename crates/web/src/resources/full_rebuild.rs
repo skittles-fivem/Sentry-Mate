@@ -430,9 +430,11 @@ async fn start(
     let v2 = v.clone();
     app.blocking(move |app| Ok(app.accounts.confirm(v2.signed_in(), &password, code.as_deref())?)).await?;
     let by = v.name().to_string();
+    // (only an admin who sees every car ends a wait of the whole run: another's car joins it and waits with it)
+    let every = v.sees_every_car();
     let e2 = e.clone();
     let r = app
-        .blocking(move |_| match e2.full_rebuild(car, Reason::Owner, Some(by)) {
+        .blocking(move |_| match e2.full_rebuild_as(car, Reason::Owner, Some(by), every) {
             Ok(r) => Ok(r),
             Err(StartError::NoSuchCar) => Err(ApiError::not_found("no_such_car")),
             Err(e @ StartError::Rezoning(_)) => Err(ApiError::conflict("redate_running", e.to_string())),
@@ -1023,14 +1025,15 @@ mod tests {
             match ev {
                 Ev::Ask(cars, all) => {
                     let asks = cars.iter().map(|c| (*c, vec![Cause::owner(Some("root"))])).collect();
-                    e.full_rebuild_ask_for_tests(asks, *all, Reason::Owner, Some("root".into()), None, t)
+                    e.full_rebuild_ask_for_tests(asks, *all, Reason::Owner, Some("root".into()), true, None, t)
                         .expect("asked");
                 }
                 Ev::Version(cars) => {
                     let update = Cause::new("server_update", "Server updated: made up");
                     let asks = cars.iter().map(|c| (*c, vec![update.clone()])).collect();
                     let grace = engine::full::Hold { kind: HoldKind::Grace, until_ms: Some(t + GRACE) };
-                    e.full_rebuild_ask_for_tests(asks, false, Reason::Version, None, Some(grace), t).expect("planned");
+                    e.full_rebuild_ask_for_tests(asks, false, Reason::Version, None, true, Some(grace), t)
+                        .expect("planned");
                 }
                 Ev::Step(k) => {
                     e.full_rebuild_edit_for_tests(|r| step(r, *k, t)).expect("a run");
@@ -1409,12 +1412,13 @@ mod tests {
             false,
             Reason::Owner,
             Some("alice".into()),
+            true,
             None,
             1_500,
         );
         let update = Cause::new("server_update", "Server updated: made up.");
         let asks = vec![(1, vec![update.clone()]), (3, vec![update])];
-        r.take_in(asks, false, Reason::Version, None, Some(grace), 2_000);
+        r.take_in(asks, false, Reason::Version, None, true, Some(grace), 2_000);
         let one = full_view::seen_by(&r, &|c| c == 1).expect("car 1's run");
         assert_eq!(
             planned_words("Comet", &one, 2_000, true),
@@ -1426,6 +1430,38 @@ mod tests {
             "Planned a full rebuild of Nova (Server updated: made up): it starts in 10 min unless an admin chooses \
              otherwise."
         );
+    }
+
+    /// A run paused by an admin who sees every car stays paused when an admin of some cars asks for their car: it
+    /// joins the run and their status reads it paused, as a run of their car alone paused; an ask of an admin who sees
+    /// every car starts it.
+    #[test]
+    fn an_admin_of_some_cars_asking_leaves_a_paused_run_paused() {
+        let s = Server::new();
+        let t = 1_000_000;
+        let ask = |car: CarId| vec![(car, vec![Cause::owner(Some("root"))])];
+        s.e.full_rebuild_ask_for_tests(ask(2), false, Reason::Owner, Some("root".into()), true, None, t)
+            .expect("asked");
+        s.e.full_rebuild_edit_for_tests(|r| {
+            r.phase_at(Phase::Decoding, t);
+            r.hold = Some(engine::full::Hold { kind: HoldKind::Paused, until_ms: None });
+        })
+        .expect("paused");
+        let r =
+            s.e.full_rebuild_ask_for_tests(ask(1), false, Reason::Owner, Some("carol".into()), false, None, t + S)
+                .expect("joined");
+        assert!(r.held(t + S) && r.cars.contains(&1), "{r:#?}");
+        let v = s.seen(t + 2 * S);
+        assert_eq!(
+            (v["state"].as_str(), v["hold"]["kind"].as_str(), v["cars"].clone()),
+            (Some("running"), Some("paused"), json!(["c1"])),
+            "{v:#}"
+        );
+        let r =
+            s.e.full_rebuild_ask_for_tests(ask(1), false, Reason::Owner, Some("root".into()), true, None, t + 3 * S)
+                .expect("asked");
+        assert!(r.hold.is_none() && !r.held(t + 3 * S), "{r:#?}");
+        assert!(s.seen(t + 3 * S)["hold"].is_null());
     }
 
     /// An admin's ask names no one to an admin of some cars, in the run and its history.
