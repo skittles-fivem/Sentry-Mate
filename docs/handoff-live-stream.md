@@ -1,0 +1,147 @@
+# Handoff: Stream Deck live stream, test it locally
+
+Written 2026-12-01 at the end of a Claude Code cloud session, for a Claude Code session on the owner's own PC. The
+same file is in both repos (`SMO/HANDOFF-live-stream.md`, `Sentry-Mate/docs/handoff-live-stream.md`).
+
+## What was built
+
+The Stream Deck keys lagged about a minute behind the car, because they read Sentry Mate's Now, which is built from
+SMO's minute-long logs. Now the SMO streams the CAN frames those keys read, as it sees them, and Sentry Mate keeps
+them in **RAM only**. They are never stored, never in the Now or the history, and the logs upload as before.
+
+- **SMO** (`log/LiveFeed.kt`): its own **Live link** setting (Servers → Live stream (Stream Deck)), separate from the
+  upload servers.
+  - `GET /api/can/live` names the message ids to send.
+  - Then one chunked `POST /api/can/live` of candump lines, on buses 0/1 only.
+  - A message is sent when its bytes change, at most every 100 ms (`liveMinMs`) and at least once a second.
+  - Pinned TLS 1.3, token in the header, nothing written to storage.
+  - "Live stream only on Wi-Fi" is off by default.
+- **Sentry Mate**:
+  - **Live links**: Settings → Integrations → Live links, one per car, an `sml_` token kept as its SHA-256.
+  - The upload port takes the live stream (`crates/ingest/src/live.rs`).
+  - The engine's RAM-only live view (`crates/engine/src/live_can.rs`).
+  - `engine::query::now::with_live` puts the live values over the Now by the Now's own rules: the charge word and
+    figures, a state that follows the stream both ways, and a value the stream stops giving shown as none.
+  - `GET /api/v1/deck/live` pushes the deck's answer each time a stat's text changes, at most every 100 ms, and goes
+    back to the Now within about 6 s of the stream stopping.
+- **Stream Deck plugin 1.2.0.0**: one `deck/live` stream for all car keys, a key redrawn only when its picture
+  changes, and polling against an older server.
+
+Streamed messages on a Model Y: 0x118, 0x132, 0x13D, 0x204, 0x20C, 0x212, 0x23D, 0x243, 0x257, 0x261, 0x266, 0x292,
+0x293, 0x2B4, 0x2B9, 0x2E5, 0x321, 0x332, 0x333, 0x33A, 0x352, 0x399, 0x3D9, 0x757, 0x7D5.
+- None of them is a position.
+- 0x3D9 carries the GPS heading next to the speed and speed limit it is sent for; the heading is not used live.
+
+Keys that update live:
+- **Always:** battery %, range, energy left, power, battery volts and amps, battery temp, both coolant inlets, both
+  motor temps, inside and outside temp, speed, gear, the four 12 V keys, the charging word, charge limit.
+- **While charging:** charge power, still to add, time to full, done at.
+- **While driving:** set speed, speed limit, both motor kW.
+
+Still from the logs:
+- energy added at the very start of a charge, until the charge has a row;
+- tyres, odometer, software;
+- an "ideal" range key on this Model Y (its CAN ideal range fails the sanity check, so the Tesla API's is shown).
+
+## Where it is
+
+Branch `claude/youthful-hamilton-t25tx3` in both repos (not merged to `main`):
+- **SMO:** `1d862e0` (live stream).
+- **Sentry-Mate:** `1dd19ab` (live links, intake, deck, plugin, UI) and `7994fad` (the five fixes: charge word,
+  two-way state, live charge figures, stop → back to the Now, a value going not available → none).
+
+Tested in the cloud, never on the car or a real Stream Deck:
+- **Sentry Mate:** clippy clean; the timeline, engine, ingest and web tests pass, including end-to-end tests that
+  send DBC-encoded frames through a live link and read `deck/now` and `deck/live`. The dev-server tests (570) pass.
+  The Stream Deck plugin tests (34) and the shared UI tests (277) pass.
+- **SMO:** all 203 unit tests pass, `LiveFeedTest` among them (a local TLS server: the link, the asked-for ids only,
+  sent at once, the change/interval/refresh rules, reconnects, a refused token, a wrong pin).
+- An independent review of `7994fad` was still running when this was written. Run `/code-review` on that commit
+  before relying on it.
+
+**No SMO APK has this yet.** CI (`.github/workflows/build.yml`) builds and publishes `build-N` only on pushes to
+`main`. Either merge the branch into `main`, or build it locally (below).
+
+## Run a test Sentry Mate on this PC (web 600, upload/live 700)
+
+A separate server with its own data, so the owner's real Sentry Mate is not touched. Docker Desktop is needed.
+
+1. Pull the branch in both repos:
+   `git fetch origin claude/youthful-hamilton-t25tx3` then `git checkout claude/youthful-hamilton-t25tx3`.
+2. Make a folder outside the repos, e.g. `C:\sentry-mate-test`, with `data` and `keys` folders in it, and this
+   `docker-compose.yml`. Set the `build` path to the Sentry-Mate checkout, and `SENTRY_MATE_NAMES` to this PC's LAN
+   IP (it goes into the certificate on first start, and so into the links):
+
+   ```yaml
+   services:
+     sentry-mate-test:
+       build: C:/path/to/Sentry-Mate
+       container_name: sentry-mate-test
+       restart: unless-stopped
+       environment:
+         SENTRY_MATE_UPLOAD_PORT: "700"
+         SENTRY_MATE_WEB_PORT: "600"
+         SENTRY_MATE_NAMES: "192.168.1.50"
+       # (ports under 1024 for the non-root user it runs as)
+       sysctls:
+         net.ipv4.ip_unprivileged_port_start: "0"
+       ports:
+         - "700:700"
+         - "600:600"
+       volumes:
+         - ./data:/data
+         - ./keys:/keys
+       user: "1000:1000"
+       read_only: true
+       cap_drop: [ALL]
+       security_opt: ["no-new-privileges:true"]
+   ```
+3. `docker compose up -d --build`, then `docker logs sentry-mate-test`. Note:
+   - the certificate SHA-256;
+   - the one-time setup code;
+   - the recovery key in `keys\RECOVERY-KEY.txt`. A test server, but keep it until the test is over.
+4. Open `https://<PC IP>:600/` (the browser warns once: compare the SHA-256) and make the first admin with the
+   setup code.
+5. **A car first.** A car appears when its first log arrives.
+   - Make an upload token: Settings → Cars, or
+     `docker exec sentry-mate-test /sentry-mate token new --car "Model Y"`.
+   - In the SMO add the test server as an extra upload server (More upload servers, type Sentry Mate, address
+     `https://<PC IP>:700/api/can/logs`, the token, the certificate SHA-256).
+   - Wait for one log (about a minute).
+6. Settings → Integrations → **Live links** → Make a live link for that car. Copy the link (shown once):
+   `https://<PC IP>:700/api/can/live?token=sml_…&pin=cert:…`.
+7. Settings → Integrations → **Stream Deck** → make a link for the car, and download the plugin (1.2.0.0).
+
+Allow ports 600 and 700 in the Windows firewall for the private network. Forward 700 on the router only for
+streaming while the car is away from home. That exposes the upload port: TLS 1.3 and tokens only, but open to the
+internet. Never forward 600.
+
+## Build and install the SMO
+
+- **Locally, signed:** the keystore and password are in `..\screenmate-can-bridge-keys\` (never commit them).
+  `set CANBRIDGE_KEYSTORE=...\canbridge-release.jks`, `set CANBRIDGE_KEYSTORE_PASSWORD=...`, then
+  `gradlew.bat :app:assembleRelease`. Install with `adb install -r app\build\outputs\apk\release\app-release.apk`
+  (DEV USB-C port, or adb over Wi-Fi).
+- **Or merge to `main`**, and the app's updater installs the next `build-N`.
+
+Then in the app: Servers → **Live stream (Stream Deck)** → paste the live link → Apply & restart. The status screen
+shows a `live :` line (streaming, frames and data sent, or why not).
+
+## What to check on the car
+
+- Plugin installed, the Stream Deck link pasted, a few **Car stat** keys (Battery volts, Power, Battery inlet, State,
+  Charging, Time to full).
+- Keys follow within a fraction of a second while the SMO's `live :` line says streaming.
+  - A drive: Driving, speed, motor kW.
+  - Back in P: Parked, and the driving-only keys blank.
+  - Plug in: Charging, charge power, time to full, still to add.
+  - Charge complete: Parked, the charge figures blank.
+- Turn the live link off in the app (or stop the server): within about 6 s the keys show the Now's values again.
+- Data use: the `live :` line shows bytes sent. If too much on mobile data, raise "Fastest per value" or tick "Live
+  stream only on Wi-Fi".
+
+## After the test
+
+Remove the test server from the SMO's upload servers. With it gone for good, logs would otherwise wait for it on the
+Screenmate up to "Keep up to (GB)". Then point the live link at the real Sentry Mate once it runs this branch (make a
+live link there and paste it).
