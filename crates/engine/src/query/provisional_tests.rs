@@ -306,3 +306,46 @@ fn oldest_first_the_charge_under_way_is_on_the_last_page_and_a_list_by_duration_
     assert_eq!(rows.len(), 3);
     assert!(rows.iter().all(|c| !c.flags.provisional));
 }
+
+#[test]
+fn a_drive_seen_again_soon_after_the_history_s_row_ends_is_that_row_not_a_second_one() {
+    let k = kit();
+    let now = crate::now_ms();
+    // the history's row of the drive ends a minute before the newest values show it going on (a restart while the
+    // car's work is behind: the fast path sees the drive from its newest log only)
+    let began = now - 30 * MIN;
+    let row = drive(k.car, began, now - 11 * MIN);
+    k.e.db().upsert(k.car, std::slice::from_ref(&row)).unwrap();
+    under_way(&k, true, now - 10 * MIN, now - 5_000);
+    let rows = drives::drives(&k.e, k.car, &DrivesQuery::default(), &Paging::first(10)).unwrap().body.items;
+    assert_eq!(
+        rows.iter().map(|d| (d.id.clone(), d.flags.provisional)).collect::<Vec<_>>(),
+        [(row.id.to_string(), false)]
+    );
+    let n = super::now::now_view(&k.e, k.car).unwrap();
+    let d = n.drive.unwrap();
+    assert_eq!((d.drive_id.as_str(), d.provisional, d.start_ms), (row.id.to_string().as_str(), false, began));
+    assert_eq!(n.since_ms, Some(began));
+    // one that began well after the row ended is a drive of its own
+    let k = kit();
+    k.e.db().upsert(k.car, &[drive(k.car, began, now - 13 * MIN)]).unwrap();
+    under_way(&k, true, now - 10 * MIN, now - 5_000);
+    let rows = drives::drives(&k.e, k.car, &DrivesQuery::default(), &Paging::first(10)).unwrap().body.items;
+    assert_eq!(rows.iter().map(|d| d.flags.provisional).collect::<Vec<_>>(), [true, false]);
+}
+
+#[test]
+fn a_charge_seen_again_soon_after_the_history_s_row_ends_is_that_row_not_a_second_one() {
+    let k = kit();
+    let now = crate::now_ms();
+    let began = now - 60 * MIN;
+    let row = charge(k.car, began, now - 14 * MIN);
+    k.e.db().upsert(k.car, std::slice::from_ref(&row)).unwrap();
+    under_way(&k, false, now - 10 * MIN, now - 5_000);
+    let rows = charges::car_charges(&k.e, k.car, &ChargesQuery::default(), &Paging::first(10)).unwrap().items;
+    assert_eq!(
+        rows.iter().map(|c| (c.id.clone(), c.flags.provisional)).collect::<Vec<_>>(),
+        [(row.id.to_string(), false)]
+    );
+    assert_eq!(super::now::now_view(&k.e, k.car).unwrap().since_ms, Some(began));
+}

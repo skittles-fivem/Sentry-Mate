@@ -582,12 +582,19 @@ pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<Stat
     // the end of the newest log)
     let spans = super::timeline::newest_spans(e, car, 8)?;
     let state = state_word_with(n, &spans);
+    // the drive or charge the newest values show going on: a history row that ends within the gap that joins one
+    // (two minutes for a drive, five for a charge) before it began is the same one, its start the row's (after a
+    // restart the newest values may show it from a later second than the row's end, while the car's work is behind)
+    let activity = e.inner.live.activity(car, at);
+    let joins = |end_ms: u64, gap: u64, doing: crate::live::Doing| {
+        activity.as_ref().is_some_and(|a| a.doing == doing && a.start_ms <= end_ms.saturating_add(gap))
+    };
     let drive = if n.is_some_and(|n| n.driving) {
         db.list::<Drive>(car, &db::Query { source: Some(Source::Live), ..db::Query::default().limit(1) })?
             .items
             .into_iter()
             .next()
-            .filter(|d| d.end_ms + 120_000 >= at)
+            .filter(|d| d.end_ms + 120_000 >= at || joins(d.end_ms, 120_000, crate::live::Doing::Driving))
     } else {
         None
     };
@@ -596,12 +603,12 @@ pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<Stat
             .items
             .into_iter()
             .next()
-            .filter(|ch| ch.end_ms + 300_000 >= at)
+            .filter(|ch| ch.end_ms + 300_000 >= at || joins(ch.end_ms, 300_000, crate::live::Doing::Charging))
     } else {
         None
     };
     // the history has no row of the drive or charge going on yet: the one the newest values show
-    let provisional = e.inner.live.activity(car, at).filter(|a| match (state, a.doing) {
+    let provisional = activity.filter(|a| match (state, a.doing) {
         ("driving", crate::live::Doing::Driving) => drive.is_none(),
         ("charging", crate::live::Doing::Charging) => charge.is_none(),
         _ => false,
