@@ -79,6 +79,8 @@ fn frame(t_ms: u64, values: &[(&str, f64)]) -> String {
 enum Minute {
     /// Driving in D for 50 s at 36 km/h, then P.
     Drive,
+    /// Driving in D at 36 km/h all the minute (a drive that goes on).
+    Driving,
     Parked,
     /// Charging at 10 kW.
     Charging,
@@ -119,14 +121,18 @@ fn minute_of(key: &str, i: u64, what: Minute, lon0: f64, vin: Option<&[u8; 17]>)
     for k in 0..600u64 {
         let t = start + 10 + k * 100;
         let secs = (t - T0_MS) as f64 / 1000.0;
-        let moving = matches!(what, Minute::Drive) && k < 500;
-        let driven_s = if i == 0 { secs.min(50.0) } else { 50.0 };
+        let moving = matches!(what, Minute::Drive) && k < 500 || matches!(what, Minute::Driving);
+        let driven_s = match what {
+            Minute::Driving => (t - start) as f64 / 1000.0,
+            _ if i == 0 => secs.min(50.0),
+            _ => 50.0,
+        };
         let odo = odo0 + 36.0 * driven_s / 3600.0;
         let gear = if moving { 4.0 } else { 1.0 };
         log += &frame(t, &[("DI_gear", gear)]);
         log += &frame(t + 1, &[("DI_vehicleSpeed", if moving { 36.0 } else { 0.0 })]);
         let amps = match what {
-            Minute::Drive if moving => 25.0,
+            Minute::Drive | Minute::Driving if moving => 25.0,
             Minute::Charging => -25.0,
             _ => 0.5,
         };
@@ -2427,4 +2433,50 @@ fn an_api_reading_reaches_the_now_at_once_while_long_work_holds_the_car() {
 
 fn engine_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
+}
+
+/// A drive that starts while long work holds the car's lock shows on the car's Now as it goes (from when it began),
+/// before the history has a row of it; the history's row takes its place once the car's work gets to its log.
+#[test]
+fn a_drive_under_way_shows_on_the_now_before_the_history_has_it() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        for (i, what) in [Minute::Parked, Minute::Parked].into_iter().enumerate() {
+            let (name, log, side) = minute_of(KEY, i as u64, what, LON, (i == 0).then_some(VIN));
+            upload(&k, &name, &log).await;
+            upload(&k, &format!("{name}.json"), &side).await;
+        }
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let hold = std::thread::spawn(move || e.hold_car_lock_for_tests(car, std::time::Duration::from_secs(6)));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let (name, log, side) = minute_of(KEY, 5, Minute::Driving, LON, None);
+        upload(&k, &name, &log).await;
+        upload(&k, &format!("{name}.json"), &side).await;
+        let start = T0_MS + 5 * 60_000;
+        let began = std::time::Instant::now();
+        let n = loop {
+            let n = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+            if n.drive.is_some() {
+                break n;
+            }
+            assert!(began.elapsed() < std::time::Duration::from_secs(3), "no drive on the Now: {:?}", n.state);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert!(!hold.is_finished(), "the car's lock is still held");
+        assert!(drives(&k, car).is_empty(), "the history has no drive yet");
+        let d = n.drive.unwrap();
+        assert!((start..start + 2_000).contains(&d.start_ms), "{d:?}");
+        assert_eq!(n.since_ms, Some(d.start_ms));
+        assert!(d.distance_km.is_some_and(|km| km > 0.0), "{d:?}");
+        tokio::task::block_in_place(|| hold.join().unwrap());
+        k.engine.idle().await;
+        let ds = drives(&k, car);
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        let n = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+        // the history's row in its place
+        assert_eq!(n.drive.as_ref().map(|x| x.drive_id.as_str()), Some(ds[0].id.as_str()), "{:?}", n.drive);
+    });
 }

@@ -546,6 +546,9 @@ pub(crate) struct StateNow {
     pub drive: Option<Drive>,
     /// The live charge under way (while charging).
     pub charge: Option<model::Charge>,
+    /// The drive or charge under way as the car's newest values show it, while the history has no row of it yet
+    /// (its logs wait for the car's work): what the Now shows meanwhile.
+    pub provisional: Option<crate::live::Activity>,
     /// The drive's or charge's start, else the start of the newest span of the state the car is in.
     pub since_ms: Option<u64>,
 }
@@ -576,6 +579,12 @@ pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<Stat
     } else {
         None
     };
+    // the history has no row of the drive or charge going on yet: the one the newest values show
+    let provisional = e.inner.live.activity(car, at).filter(|a| match (state, a.doing) {
+        ("driving", crate::live::Doing::Driving) => drive.is_none(),
+        ("charging", crate::live::Doing::Charging) => charge.is_none(),
+        _ => false,
+    });
     let want = match state {
         "asleep" => Some(State::Asleep),
         "unknown" => Some(State::Unknown),
@@ -587,9 +596,10 @@ pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<Stat
         "charging" => charge.as_ref().map(|ch| ch.start_ms),
         _ => None,
     }
+    .or_else(|| provisional.as_ref().map(|a| a.start_ms))
     .or_else(|| want.and_then(|w| spans.iter().find(|s| s.state == w)).map(|s| s.start_ms))
     .or_else(|| spans.first().map(|s| s.start_ms));
-    Ok(StateNow { state, spans, drive, charge, since_ms })
+    Ok(StateNow { state, spans, drive, charge, provisional, since_ms })
 }
 
 /// No car reads past 2,000,000 km: a Now kept before the CAN odometer's "not available" (4,294,967 km) was read as
@@ -782,7 +792,8 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
     let first = |get: &dyn Fn(&tesla::ApiMeta) -> Option<f64>, d: i32| {
         beside.iter().find_map(|(at, meta)| vf(get(meta), d, *at))
     };
-    let StateNow { state, spans, drive, charge: current_charge, since_ms } = state_now(e, car, n.as_ref())?;
+    let StateNow { state, spans, drive, charge: current_charge, provisional, since_ms } =
+        state_now(e, car, n.as_ref())?;
     let places = e.places();
     let location = match (s.lat, s.lon) {
         (Some(lat), Some(lon)) => Some(Location {
@@ -798,12 +809,22 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
         _ => None,
     };
     let driving = n.as_ref().is_some_and(|n| n.driving);
-    let drive = drive.map(|d| DriveNow {
-        drive_id: d.id.to_string(),
-        start_ms: d.start_ms,
-        distance_km: r(s.odometer_km.zip(d.start_odometer_km).map(|(a, b)| a - b).or(d.distance_km), 3),
-        energy_kwh: r(d.energy_used_kwh, 3),
-    });
+    let drive = drive
+        .map(|d| DriveNow {
+            drive_id: d.id.to_string(),
+            start_ms: d.start_ms,
+            distance_km: r(s.odometer_km.zip(d.start_odometer_km).map(|(a, b)| a - b).or(d.distance_km), 3),
+            energy_kwh: r(d.energy_used_kwh, 3),
+        })
+        // (a drive the history has no row of yet: its id is the one the row gets, from where it starts)
+        .or_else(|| {
+            provisional.as_ref().filter(|a| a.doing == crate::live::Doing::Driving).map(|a| DriveNow {
+                drive_id: timeline::drive_id(car, a.start_ms).to_string(),
+                start_ms: a.start_ms,
+                distance_km: r(s.odometer_km.zip(a.start_odometer_km).map(|(x, y)| (x - y).max(0.0)), 3),
+                energy_kwh: None,
+            })
+        });
     let charging = s.charging == Some(true);
     let charge_id = current_charge.as_ref().map(|ch| ch.id.to_string());
     // the buses: those of the newest awake span while the car is awake, else none

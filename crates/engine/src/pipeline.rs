@@ -964,7 +964,10 @@ impl Engine {
             }
             return Ok(());
         }
+        let at_ms = now.at_ms;
         db.set_now(now)?;
+        // the drive or charge going on, for the Now until the history has it
+        self.inner.live.note_activity(car, samples, at_ms);
         Ok(())
     }
 
