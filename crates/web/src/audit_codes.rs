@@ -200,12 +200,12 @@ pub fn find(code: &str) -> Option<&'static Code> {
     CODES.binary_search_by(|c| c.code.cmp(code)).ok().map(|i| &CODES[i])
 }
 
-/// The group of a code (`other` for one the table does not know).
 /// The code's own sentence ("Changed an account."), for an entry whose stored one may not be shown.
 pub fn said_of(code: &str) -> String {
     find(code).map_or_else(|| "A change.".to_string(), |c| format!("{}.", c.said))
 }
 
+/// The group of a code (`other` for one the table does not know).
 pub fn group_of(code: &str) -> &'static str {
     find(code).map_or(OTHER, |c| c.group)
 }

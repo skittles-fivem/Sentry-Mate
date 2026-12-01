@@ -405,9 +405,22 @@ def notices(req):
         from .wall_connector import notices as wall_connector_notices
         items += wall_connector_notices(req)
         from .fullrebuild import notices as full_notices
-        items += full_notices(req)
+        if req.account["cars"] == "all":
+            items += full_notices(req)  # (they name the cars of the run: any car)
         from .repair import notices as repair_notices
         items += repair_notices(req)
+    if req.is_admin and req.account["cars"] != "all":
+        # as the server: a car's notices only when every car they name is one this admin sees
+        def cars_named(n):
+            d = n.get("detail") or {}
+            cars = [d["car"]] if isinstance(d.get("car"), str) else []
+            files = d.get("files") or []
+            if any(not isinstance(f.get("car"), str) for f in files):
+                return []
+            return cars + [f["car"] for f in files]
+        per_car = ("data_damaged", "data_repaired", "rebuild_failed")
+        items = [n for n in items if n["code"] not in per_car
+                 or (cars_named(n) and all(req.store.sees(req.account, c) for c in cars_named(n)))]
     return {"items": items, "next": None}
 
 

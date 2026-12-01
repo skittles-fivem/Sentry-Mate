@@ -156,6 +156,19 @@ class SomeCars(ServerCase):
         self.c.json("PUT", path(unk), {"car": "c3"})
         self.c.json("PUT", path(unk), {"car": None})
 
+    def test_7b_notices_of_other_cars(self):
+        every = {n["code"]: n for n in self.c.get("/api/v1/notices")["items"]}
+        mine = self.a.get("/api/v1/notices")["items"]
+        for n in mine:
+            self.assertFalse(n["code"].startswith("full_rebuild_"), n)
+            d = n.get("detail") or {}
+            for c in [d.get("car")] + [f.get("car") for f in d.get("files", [])]:
+                self.assertIn(c, (None, "c1"), n)
+        # (the mock's damaged-drives notice is of Comet, c1: theirs)
+        if "data_repaired" in every:
+            self.assertEqual(every["data_repaired"]["detail"].get("car") == "c1",
+                             any(n["code"] == "data_repaired" for n in mine))
+
     def test_8_full_rebuild(self):
         from mockapi.resources.fullrebuild import shown_for
         pw = {"confirm_password": "sentry-mate-dev"}
