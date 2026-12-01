@@ -76,6 +76,38 @@ pub(crate) struct Live {
     /// Logs read here, for the pipeline ([`Live::take_reading`]).
     readings: Mutex<VecDeque<(String, crate::ahead::Read)>>,
     stats: Mutex<LiveStats>,
+    /// Per car, the drive or charge its newest values show going on ([`Live::activity`]).
+    activity: Mutex<HashMap<CarId, Activity>>,
+}
+
+/// What a car does now by its newest values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Doing {
+    Driving,
+    Charging,
+}
+
+/// A drive or a charge going on now, as the car's newest values show it ([`Live::activity`]): what the car's Now
+/// shows until the history has the drive or charge (its row is made once the car's work gets to the logs).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Activity {
+    pub(crate) doing: Doing,
+    pub(crate) start_ms: u64,
+    /// The newest second that showed it.
+    pub(crate) last_ms: u64,
+    pub(crate) start_odometer_km: Option<f64>,
+}
+
+/// What a second shows the car doing: driving (in D, R or N, or moving), charging, neither, or nothing said.
+fn doing_of(s: &Sample) -> Option<Option<Doing>> {
+    let moving = s.speed_kmh.map(|v| v.abs() > 1.0);
+    let geared = s.gear.map(|g| matches!(g, model::Gear::D | model::Gear::R | model::Gear::N));
+    match (geared.or(moving), s.charging) {
+        (Some(true), _) => Some(Some(Doing::Driving)),
+        (_, Some(true)) => Some(Some(Doing::Charging)),
+        (Some(false), _) | (_, Some(false)) => Some(None),
+        (None, None) => None,
+    }
 }
 
 impl Live {
@@ -103,6 +135,42 @@ impl Live {
     /// When the car's newest data of `input` arrived as the fast path saw it.
     pub(crate) fn arrived_of(&self, car: CarId, input: Input) -> Option<u64> {
         lock(&self.arrived).get(&(car, input)).copied()
+    }
+
+    /// The drive or charge the car's newest values show going on (`None`: neither, or no values for two minutes
+    /// before `at_ms`, the car's Now).
+    pub(crate) fn activity(&self, car: CarId, at_ms: u64) -> Option<Activity> {
+        lock(&self.activity).get(&car).filter(|a| a.last_ms.saturating_add(120_000) >= at_ms).cloned()
+    }
+
+    /// Follows what the car does from its newest seconds (`samples`, oldest first; those before what was seen, or
+    /// more than [`OLD_LOG_MS`] before the car's Now `at_ms`, say nothing new).
+    pub(crate) fn note_activity(&self, car: CarId, samples: &[Sample], at_ms: u64) {
+        let mut m = lock(&self.activity);
+        let mut a = m.remove(&car);
+        let seen = a.as_ref().map_or(0, |a| a.last_ms);
+        for s in samples.iter().filter(|s| s.t_ms > seen && s.t_ms.saturating_add(OLD_LOG_MS) >= at_ms) {
+            let Some(doing) = doing_of(s) else {
+                if let Some(a) = a.as_mut() {
+                    a.start_odometer_km = a.start_odometer_km.or(s.odometer_km);
+                }
+                continue;
+            };
+            a = match (a, doing) {
+                (Some(mut a), Some(d)) if a.doing == d && s.t_ms <= a.last_ms.saturating_add(120_000) => {
+                    a.last_ms = s.t_ms;
+                    a.start_odometer_km = a.start_odometer_km.or(s.odometer_km);
+                    Some(a)
+                }
+                (_, Some(d)) => {
+                    Some(Activity { doing: d, start_ms: s.t_ms, last_ms: s.t_ms, start_odometer_km: s.odometer_km })
+                }
+                (_, None) => None,
+            };
+        }
+        if let Some(a) = a {
+            m.insert(car, a);
+        }
     }
 
     fn note_arrived(&self, car: CarId, input: Input, at: u64) {
@@ -220,13 +288,8 @@ impl Engine {
         let Some((bytes, side)) = &stored else { return Ok(()) };
         let profile = c.profile().dbc_name().to_string();
         let gps = self.gps_layout(car)?;
-        let decoded = timeline::read_log_with(
-            bytes,
-            side,
-            dbc::Profile::from_name(&profile),
-            self.inner.opts.sample,
-            gps.clone(),
-        );
+        let decoded =
+            timeline::read_log_with(bytes, side, dbc::Profile::from_name(&profile), self.inner.opts.sample, gps);
         lock(&self.inner.live.stats).logs_read += 1;
         let usable = match &decoded {
             Ok(r) => !crate::pipeline::other_vin(&c, r.vin.as_ref()) && !r.samples.is_empty(),
