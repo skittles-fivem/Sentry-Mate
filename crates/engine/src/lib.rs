@@ -475,6 +475,9 @@ pub(crate) struct Inner {
     /// Tests: the noted spans rebuilt ([`Engine::rebuild_noted`]), and a wait after each, the car held.
     pub(crate) noted_spans: AtomicU64,
     pub(crate) noted_pause_ms: AtomicU64,
+    /// Tests: the most samples read for one fusing of a window or a stretch of one (taken by
+    /// [`Engine::fuse_read_most_for_tests`]).
+    pub(crate) fuse_read_most: AtomicU64,
     /// Tests: a wait after each log a full rebuild decodes.
     pub(crate) full_log_pause_ms: AtomicU64,
     next_working: AtomicU64,
@@ -772,6 +775,7 @@ impl Engine {
                 car_holder: Mutex::new(HashMap::new()),
                 noted_spans: AtomicU64::new(0),
                 noted_pause_ms: AtomicU64::new(0),
+                fuse_read_most: AtomicU64::new(0),
                 full_log_pause_ms: AtomicU64::new(0),
                 next_working: AtomicU64::new(0),
                 full_windows: AtomicU64::new(0),
@@ -1391,6 +1395,12 @@ impl Engine {
     #[doc(hidden)]
     pub fn full_rebuild_log_pause_for_tests(&self, ms: u64) {
         self.inner.full_log_pause_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// The most samples read for one fusing of a window, or of a stretch of one, since the last call (tests).
+    #[doc(hidden)]
+    pub fn fuse_read_most_for_tests(&self) -> u64 {
+        self.inner.fuse_read_most.swap(0, Ordering::SeqCst)
     }
 
     /// The noted spans rebuilt so far (tests).

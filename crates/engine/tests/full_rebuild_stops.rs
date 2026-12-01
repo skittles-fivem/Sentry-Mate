@@ -1483,6 +1483,41 @@ fn a_long_noted_window_built_in_slices_keeps_the_fixes_the_window_built_whole_ke
     });
 }
 
+/// A long noted window built in slices never reads (under the car's lock, and so into memory) all of the window's
+/// samples at once: which fixes are kept over all of it is worked out a stretch at a time, and each slice reads its
+/// own. Four days noted at once, as a rebuild of the car notes its API data: no fusing reads half of their samples.
+#[test]
+fn a_long_noted_window_built_in_slices_never_reads_all_of_its_samples_at_once() {
+    use model::{Sample, Stream};
+    let rt = rt();
+    rt.block_on(async {
+        const EVERY: u64 = 4 * 3_600_000;
+        const LOGS: u64 = 25;
+        let k = kit();
+        for j in 0..LOGS {
+            let (name, log, side) = minute_at(T0_MS + j * EVERY, j, Minute::Parked);
+            upload(&k, &name, &log).await;
+            upload(&k, &format!("{name}.json"), &side).await;
+        }
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        assert_eq!(tokio::task::block_in_place(|| decoded(&e, car)), LOGS as usize);
+        let end = T0_MS + (LOGS - 1) * EVERY + 60_000;
+        let total = e.db().read_points::<Sample>(car, Stream::Smo, T0_MS, end).unwrap().len() as u64;
+        let dirty = format!("car/{car}/api_dirty");
+        k.db.kv().put("engine", &dirty, &serde_json::to_vec(&[(T0_MS, end)]).unwrap()).unwrap();
+        let pieces = e.noted_spans_for_tests();
+        e.fuse_read_most_for_tests();
+        e.api_build_for_tests(car);
+        e.idle().await;
+        let most = e.fuse_read_most_for_tests();
+        assert!(e.noted_spans_for_tests() - pieces >= 3, "the window was not sliced");
+        assert!(most > 0 && most * 2 < total, "a fusing read {most} of the window's {total} samples at once");
+        assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+    });
+}
+
 /// A rebuild of the car clears what it makes again a part at a time, the car let go between the parts: a look at the
 /// car's logs that comes meanwhile (a key given to the car, a log's profile change, the look at every car) leaves the
 /// clearing to the rebuild. It never clears the car a second time beside it, over what the rebuild makes again.
