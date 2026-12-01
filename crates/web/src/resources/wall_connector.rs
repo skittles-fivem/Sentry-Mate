@@ -590,21 +590,37 @@ pub fn live_of_car(app: &AppState, e: &Engine, car: CarId, view: &engine::query:
     if !(plugged || charging) || !ac {
         return Value::Null;
     }
-    let Some(live) = s.live_for(car, place) else { return Value::Null };
-    // current flowing while this car does not charge: another car's charge
-    if live.contactor_closed && !charging {
-        return Value::Null;
-    }
-    let Ok((c, _)) = s.get(&live.connector) else { return Value::Null };
-    let shared = c.place.is_none() || c.cars.is_empty() || c.cars.iter().any(|o| *o != car);
-    if shared {
-        let Some(start) = live.session_start_ms else { return Value::Null };
-        let rows = super::wall_connector_report::attributed(e, &s, Some(&c.id), start, wallconnector::now_ms() + 1);
-        if !rows.iter().any(|a| a.session.id == start && a.car == Some(car)) {
-            return Value::Null;
+    // (each connector that could be the car's, the one at its place first: the first whose session is the car's)
+    for live in s.lives_for(car, place) {
+        if let Some(v) = live_shown(e, &s, car, charging, live) {
+            return v;
         }
     }
-    word(&live)
+    Value::Null
+}
+
+/// One connector's live block for `car` ([`live_of_car`]), when it may be shown.
+fn live_shown(
+    e: &Engine,
+    s: &WallConnectorService,
+    car: CarId,
+    charging: bool,
+    live: wallconnector::Live,
+) -> Option<Value> {
+    // current flowing while this car does not charge: another car's charge
+    if live.contactor_closed && !charging {
+        return None;
+    }
+    let (c, _) = s.get(&live.connector).ok()?;
+    let shared = c.place.is_none() || c.cars.is_empty() || c.cars.iter().any(|o| *o != car);
+    if shared {
+        let start = live.session_start_ms?;
+        let rows = super::wall_connector_report::attributed(e, s, Some(&c.id), start, wallconnector::now_ms() + 1);
+        if !rows.iter().any(|a| a.session.id == start && a.car == Some(car)) {
+            return None;
+        }
+    }
+    Some(word(&live))
 }
 
 /// A charge's energy from the wall, for its detail: `{ connector, name, energy_kwh, efficiency, losses_kwh, cost,
@@ -618,7 +634,7 @@ pub fn wall_of_charge(app: &AppState, e: &Engine, ch: &model::Charge) -> Value {
     }
     let rows = super::wall_connector_report::attributed(e, &s, None, ch.start_ms, ch.end_ms);
     let mut by: std::collections::BTreeMap<String, (Connector, Vec<&Session>)> = std::collections::BTreeMap::new();
-    for a in rows.iter().filter(|a| a.car == Some(ch.car) && a.charge.as_ref().is_some_and(|x| x.id == ch.id)) {
+    for a in rows.iter().filter(|a| a.car == Some(ch.car) && a.charges.iter().any(|x| x.id == ch.id)) {
         by.entry(a.connector.id.clone()).or_insert_with(|| (a.connector.clone(), Vec::new())).1.push(&a.session);
     }
     let best = by

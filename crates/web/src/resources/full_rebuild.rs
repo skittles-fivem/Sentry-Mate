@@ -25,7 +25,7 @@
 use crate::accounts_admin::{confirm_code, confirm_password};
 use crate::ctx::{Admin, target};
 use crate::resources::notices::Notice;
-use crate::{ApiError, ApiResult, AppState, CarParam, JsonBody, ids};
+use crate::{ApiError, ApiResult, AppState, CarParam, JsonBody, Viewer, ids};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -121,6 +121,35 @@ fn reason_word(r: Reason) -> &'static str {
     }
 }
 
+/// The status as an admin of some cars may see it, `sees` saying which cars: only their cars' ids (in `cars`,
+/// `version.stale_cars`, the history's `cars`), `car` only when it is theirs, only their cars' `errors`, and no
+/// count of the cars (`cars_done`, `cars_total`: they would count cars they do not see). The live `job` event of
+/// the full rebuild reaches them the same way.
+pub fn shown_for(sees: impl Fn(CarId) -> bool, mut v: Value) -> Value {
+    let seen = |x: &Value| x.as_str().and_then(ids::parse_car).is_some_and(&sees);
+    let keep = |a: &mut Value| {
+        if let Some(list) = a.as_array_mut() {
+            list.retain(|x| seen(x));
+        }
+    };
+    keep(&mut v["cars"]);
+    keep(&mut v["version"]["stale_cars"]);
+    if let Some(h) = v["history"].as_array_mut() {
+        for x in h {
+            keep(&mut x["cars"]);
+        }
+    }
+    if !v["car"].is_null() && !seen(&v["car"]) {
+        v["car"] = Value::Null;
+    }
+    if let Some(list) = v["errors"].as_array_mut() {
+        list.retain(|e| seen(&e["car"]));
+    }
+    v["cars_done"] = Value::Null;
+    v["cars_total"] = Value::Null;
+    v
+}
+
 /// The status as the API answers it (`None`: none ever ran).
 pub fn status_json(e: &Engine, r: Option<&FullRecord>, now_ms: u64) -> Value {
     let stale: Vec<String> = e.version_stale().into_iter().map(ids::car).collect();
@@ -197,12 +226,16 @@ pub fn percent(r: &FullRecord) -> Option<u64> {
     }
 }
 
-async fn read(app: &AppState, car: Option<CarId>) -> ApiResult<Value> {
+async fn read(app: &AppState, car: Option<CarId>, viewer: &Viewer) -> ApiResult<Value> {
     let e = app.service::<Engine>()?;
     let now = app.now();
+    let viewer = viewer.clone();
     app.blocking(move |_| {
         let r = e.full_rebuild_status().map_err(|x| ApiError::server(format!("the full rebuild's record: {x}")))?;
         let mut v = status_json(&e, r.as_ref(), now);
+        if !viewer.sees_every_car() {
+            v = shown_for(|c| viewer.sees(c), v);
+        }
         if let Some(c) = car {
             v["this_car"] = json!(r.as_ref().is_some_and(|r| r.cars.contains(&c)));
             v["car_stale"] = json!(e.version_stale().contains(&c));
@@ -212,12 +245,12 @@ async fn read(app: &AppState, car: Option<CarId>) -> ApiResult<Value> {
     .await
 }
 
-async fn car_status(State(app): State<AppState>, Admin(_): Admin, CarParam(car): CarParam) -> ApiResult<Json<Value>> {
-    Ok(Json(read(&app, Some(car)).await?))
+async fn car_status(State(app): State<AppState>, Admin(v): Admin, CarParam(car): CarParam) -> ApiResult<Json<Value>> {
+    Ok(Json(read(&app, Some(car), &v).await?))
 }
 
-async fn system_status(State(app): State<AppState>, Admin(_): Admin) -> ApiResult<Json<Value>> {
-    Ok(Json(read(&app, None).await?))
+async fn system_status(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<Json<Value>> {
+    Ok(Json(read(&app, None, &v).await?))
 }
 
 fn running_error(r: &FullRecord) -> ApiError {
@@ -252,6 +285,11 @@ async fn start(
     body: &JsonBody,
 ) -> ApiResult<Response> {
     body.only(&["confirm_password", "code"])?;
+    // a full rebuild of every car (or putting off, pausing or cancelling the run, which may hold any car) is for an
+    // admin who sees every car; one of a car is for whoever sees it
+    if car.is_none() {
+        v.every_car(EVERY_CAR)?;
+    }
     let e = app.service::<Engine>()?;
     // (one under way takes the ask in: its cars added, one run)
     let e2 = e.clone();
@@ -284,7 +322,7 @@ async fn start(
     audit_run(app, v, &r, &summary).await?;
     // the open pages hear of it at once, even when it is over before the watcher looks again
     tell_pages(app, json!({ "code": "full_rebuild_running" }));
-    let mut out = read(app, car).await?;
+    let mut out = read(app, car, v).await?;
     out["accepted"] = json!(true);
     out["joined"] = json!(joined);
     Ok((StatusCode::ACCEPTED, Json(out)).into_response())
@@ -293,7 +331,11 @@ async fn start(
 /// `PATCH /system/full-rebuild` `{ when }`: the one under way goes on now, waits until tonight
 /// ([`engine::full::TONIGHT_HOUR`] o'clock in the server's time zone), or is paused until started again (its
 /// progress kept). `409 full_rebuild_not_running` when none is under way.
+/// Why an admin of some cars may not act on the run as a whole.
+const EVERY_CAR: &str = "Only an admin who sees every car can rebuild every car, or put off, pause or cancel the run.";
+
 async fn when(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> ApiResult<Json<Value>> {
+    v.every_car(EVERY_CAR)?;
     body.only(&["when"])?;
     let word = body.get("when").and_then(Value::as_str).unwrap_or_default().to_string();
     let e = app.service::<Engine>()?;
@@ -316,7 +358,7 @@ async fn when(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> A
         When::Pause => format!("Paused the full rebuild of {of} (its progress is kept)."),
     };
     audit_run(&app, &v, &r, &summary).await?;
-    Ok(Json(read(&app, None).await?))
+    Ok(Json(read(&app, None, &v).await?))
 }
 
 /// The audit entry of an admin's change to a full rebuild (`car-full-rebuild`): on its car, or on none for every car.
@@ -356,6 +398,7 @@ async fn system_start(
 }
 
 async fn cancel(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> ApiResult<Json<Value>> {
+    v.every_car(EVERY_CAR)?;
     body.only(&[])?;
     let e = app.service::<Engine>()?;
     let e2 = e.clone();
@@ -365,7 +408,7 @@ async fn cancel(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) ->
     }
     // (its end, cancelled, is written to the audit log by the watch once it stopped)
     v.mark_audited();
-    Ok(Json(read(&app, None).await?))
+    Ok(Json(read(&app, None, &v).await?))
 }
 
 /// `POST /cars/{car}/rebuild` while a full rebuild runs: refused.
@@ -605,4 +648,26 @@ pub fn spawn_watch(app: AppState) -> tokio::task::JoinHandle<()> {
             tokio::time::sleep(WATCH_EVERY).await;
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_admin_of_some_cars_reads_their_cars_of_the_run_alone() {
+        let v = json!({
+            "cars": ["c1", "c2"], "car": "c2", "cars_done": 1, "cars_total": 2,
+            "errors": [{ "car": "c2", "message": "x" }, { "car": "c1", "message": "y" }, { "car": null, "message": "z" }],
+            "version": { "stale_cars": ["c2", "c1"] }, "history": [{ "cars": ["c1", "c2"] }], "percent": 40,
+        });
+        let s = shown_for(|c| c == 1, v);
+        assert_eq!(s["cars"], json!(["c1"]));
+        assert_eq!(s["car"], Value::Null);
+        assert_eq!((s["cars_done"].clone(), s["cars_total"].clone()), (Value::Null, Value::Null));
+        assert_eq!(s["errors"], json!([{ "car": "c1", "message": "y" }]));
+        assert_eq!(s["version"]["stale_cars"], json!(["c1"]));
+        assert_eq!(s["history"][0]["cars"], json!(["c1"]));
+        assert_eq!(s["percent"], 40);
+    }
 }

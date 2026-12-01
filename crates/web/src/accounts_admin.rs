@@ -461,7 +461,12 @@ async fn audit(State(app): State<AppState>, Admin(v): Admin, q: Params) -> ApiRe
                     break 'pages;
                 }
                 let (target, summary, car) = split_details(&e.details);
-                let row = crate::audit_codes::readable(&e.action, target, car, summary);
+                let mut row = crate::audit_codes::readable(&e.action, target, car, summary);
+                // an account's entry may name the cars it sees, and count them: an admin of some cars reads only the
+                // code's own sentence (which account it was is in `target`)
+                if !v.sees_every_car() && crate::audit_codes::group_of(&row.action) == "accounts" {
+                    row.summary = crate::audit_codes::said_of(&row.action);
+                }
                 let group = crate::audit_codes::group_of(&row.action);
                 if !filter.keeps(group, e.account.as_deref()) || !entry_seen(&v, group, row.car.as_deref()) {
                     continue;
