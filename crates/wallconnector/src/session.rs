@@ -104,6 +104,11 @@ pub struct Session {
     /// the car again only when the cars' charges and live values tell none (better evidence changes it).
     #[serde(default)]
     pub auto_car: Option<model::CarId>,
+    /// Whether `auto_car` was found with a charge of that car's own, not from the cars' live values alone (another car's
+    /// Now may have been late then): only a car found with a charge settles a tie between cars whose charges are alike.
+    /// Written with `auto_car`, and false without it.
+    #[serde(default)]
+    pub auto_charged: bool,
     #[serde(default)]
     pub points: Vec<Point>,
     // sums for the averages (kept so an open session reloaded after a restart goes on with them)
@@ -389,6 +394,7 @@ impl Builder {
             s.car = None;
             s.assigned = false;
             s.auto_car = None;
+            s.auto_charged = false;
             s
         });
         Builder { connector: connector.to_string(), open, market: Market::Unknown }
@@ -828,15 +834,15 @@ mod tests {
     fn a_builder_goes_on_from_an_open_session_without_any_car() {
         // the poller writes what it reads: the word, the car and the car found are the store's, never put back
         let mut open = Session::start("wc1", 1000);
-        (open.car, open.assigned, open.auto_car) = (Some(3), true, Some(4));
+        (open.car, open.assigned, open.auto_car, open.auto_charged) = (Some(3), true, Some(4), true);
         let b = Builder::new("wc1", Some(open.clone()));
         let kept = b.open().unwrap();
-        assert_eq!((kept.car, kept.assigned, kept.auto_car), (None, false, None));
+        assert_eq!((kept.car, kept.assigned, kept.auto_car, kept.auto_charged), (None, false, None, false));
         assert_eq!((kept.id, kept.start_ms), (open.id, open.start_ms));
         // a session saved before the field existed reads as one with no car found
         let old: Session =
             serde_json::from_str(r#"{"id": 5, "connector": "wc1", "start_ms": 5, "last_ms": 5}"#).unwrap();
-        assert_eq!(old.auto_car, None);
+        assert_eq!((old.auto_car, old.auto_charged), (None, false));
     }
 
     #[test]

@@ -362,18 +362,19 @@ fn live_cases(e: &Engine, place: Option<&model::Place>, power_kw: Option<f64>, c
 /// `prior` is the car found for the session before (an open one's, kept so a restart does not lose it), when it may
 /// still be one (it is a candidate, no charge of it at another place belongs to the session, no other connector's
 /// session at once has it): it is the car only where the evidence tells none (no strong case, or the strong cases
-/// include it and none is a clear best, unless all of those are told by their live values alone: the car found before
-/// came from such values too, as the others' were late), and only once every session has been given its car by its
-/// evidence alone ([`settle`]), so that it never takes a car from a session that evidence tells it for. Evidence that
-/// tells one car, or a clear best, changes it. A charge of that car that belongs to the session yet is not enough for it (a weak
-/// case: it shares too little, or its energy is unlike the wall's) is evidence against it, not an absence of
-/// evidence: then the car found before is not the car either, unless the weakness may come from a part of that car's
-/// charging that is missing ([`lacks_a_part`], a charge split by a restart whose first part is not in the db): then it
-/// is the car, with its charge.
-fn pick(cases: Vec<Case>, prior: Option<CarId>) -> Result<Case, Why> {
+/// include it and none is a clear best, unless all of those are told by their live values alone, or it was itself
+/// found from live values alone ([`Prior::charged`]): it came from such values while the others' were late, so it is
+/// no better evidence than theirs, charges that came in since or not), and only once every session has been given its
+/// car by its evidence alone ([`settle`]), so that it never takes a car from a session that evidence tells it for.
+/// Evidence that tells one car, or a clear best, changes it. A charge of that car that belongs to the session yet is
+/// not enough for it (a weak case: it shares too little, or its energy is unlike the wall's) is evidence against it,
+/// not an absence of evidence: then the car found before is not the car either, unless the weakness may come from a
+/// part of that car's charging that is missing ([`lacks_a_part`], a charge split by a restart whose first part is not
+/// in the db): then it is the car, with its charge.
+fn pick(cases: Vec<Case>, prior: Option<Prior>) -> Result<Case, Why> {
     let (mut cases, weak): (Vec<Case>, Vec<Case>) = cases.into_iter().partition(|c| c.strong);
     if cases.is_empty() {
-        return match prior {
+        return match prior.map(|p| p.car) {
             Some(car) => match weak.into_iter().find(|c| c.car == car) {
                 None => Ok(Case::prior(car)),
                 Some(c) if c.partial => Ok(c),
@@ -390,9 +391,12 @@ fn pick(cases: Vec<Case>, prior: Option<CarId>) -> Result<Case, Why> {
         return Ok(cases.swap_remove(0));
     }
     // (cars told by their live values alone, none with a charge yet: the car found before was itself found from such
-    // values, when the others' had not come in yet, so it is no better evidence than theirs and settles no tie)
+    // values, when the others' had not come in yet, so it is no better evidence than theirs and settles no tie; nor
+    // does a car found from such values alone settle a tie of charges that came in since: the others' were late then
+    // too, and nothing says its own charge is the better one)
     let live_only = cases.iter().all(|c| c.charge.is_none());
-    match prior.filter(|_| !live_only).and_then(|car| cases.iter().position(|c| c.car == car)) {
+    let prior = prior.filter(|p| p.charged && !live_only);
+    match prior.and_then(|p| cases.iter().position(|c| c.car == p.car)) {
         Some(i) => Ok(cases.swap_remove(i)),
         None => Err(Why::Several),
     }
@@ -446,12 +450,20 @@ fn live_is_current(open: &Session, now_ms: u64) -> bool {
     now_ms.saturating_sub(open.last_ms) <= wallconnector::session::GAP_MS
 }
 
+/// The car found for a session before ([`Session::auto_car`]), and whether it was found with a charge of its own
+/// ([`Session::auto_charged`]) or from the cars' live values alone.
+#[derive(Clone, Copy)]
+struct Prior {
+    car: CarId,
+    charged: bool,
+}
+
 /// A session waiting for its car to be found: where it is in the list and the cars' cases for it.
 struct Open {
     at: usize,
     found: Vec<Case>,
     /// The car found for it before, when it may still be one (a candidate): see [`pick`].
-    prior: Option<CarId>,
+    prior: Option<Prior>,
 }
 
 /// Gives the session `o` its car from its cases, without a car a session of another connector at the same time has
@@ -466,7 +478,7 @@ fn settle(out: &mut [Attributed], o: &Open, with_prior: bool) -> bool {
         .filter_map(|x| x.car)
         .collect();
     let prior = match o.prior.filter(|_| with_prior) {
-        Some(car) if taken.contains(&car) => return false,
+        Some(p) if taken.contains(&p.car) => return false,
         prior => prior,
     };
     let found: Vec<Case> = o.found.iter().filter(|x| !taken.contains(&x.car)).cloned().collect();
@@ -594,7 +606,8 @@ fn attributed_as(
                     .filter(|&car| {
                         settling || prior_applies(s, now_ms, prior_wait(found.iter().find(|x| x.car == car)))
                     })
-                    .filter(|car| !away.iter().any(|(ch, _)| ch.car == *car && belongs(s, ch, &sessions).is_some()));
+                    .filter(|car| !away.iter().any(|(ch, _)| ch.car == *car && belongs(s, ch, &sessions).is_some()))
+                    .map(|car| Prior { car, charged: s.auto_charged });
                 open.push(Open { at: out.len(), found, prior });
                 (None, (None, Vec::new(), false), How::Unknown)
             };
@@ -633,7 +646,8 @@ fn attributed_as(
 /// Keeps the car of each session that ended in the last [`REMEMBER_FOR_MS`] and that no admin gave one, once it is
 /// found ([`attributed`]): from then on it no longer follows the cars' charges (a charge dated again by a rebuild
 /// does not move it). An admin's word still wins, and taking it back ("work it out again") lets it be found again.
-/// The car found for a session still going on is written down too, without being kept (`auto_car`, used by `pick`).
+/// The car found for a session still going on is written down too, without being kept (`auto_car`, used by `pick`),
+/// with whether a charge of its own told it (`auto_charged`: a car found from live values alone settles no tie).
 /// The car found before counts here whatever the session's age (`attributed_as`): a car only it tells, with its
 /// charge (a charge with a part missing, a tie it settles), is kept once the session settled, when a read no longer
 /// uses it.
@@ -649,8 +663,8 @@ pub fn remember(e: &Engine, svc: &WallConnectorService, now_ms: u64) {
             && s.car.is_none()
             && a.how == How::Auto
             && let Some(car) = a.car
-            && s.auto_car != Some(car)
-            && let Err(err) = svc.note_auto(&a.connector.id, s.id, car)
+            && (s.auto_car != Some(car) || (a.charge.is_some() && !s.auto_charged))
+            && let Err(err) = svc.note_auto(&a.connector.id, s.id, car, a.charge.is_some())
         {
             tracing::warn!(connector = %a.connector.id, error = %err, "a Wall Connector session's car found was not noted");
         }
@@ -1102,6 +1116,16 @@ mod tests {
         assert_eq!(weeks[2].1 - weeks[1].1, 7 * 86_400_000 + 3_600_000);
     }
 
+    /// The car found before, found with a charge of its own.
+    fn told(car: CarId) -> Option<Prior> {
+        Some(Prior { car, charged: true })
+    }
+
+    /// The car found before, found from the cars' live values alone.
+    fn live_told(car: CarId) -> Option<Prior> {
+        Some(Prior { car, charged: false })
+    }
+
     fn case(car: CarId, strong: bool, score: f64, at: At) -> Case {
         Case { car, charge: None, charges: Vec::new(), at, score, strong, partial: false }
     }
@@ -1159,45 +1183,58 @@ mod tests {
         assert_eq!(none(pick(weak(), None)), Err(Why::NoCharge));
         // (its own charge belongs to the session and is not enough for it: that is evidence against it, whatever the
         // car found before, at the place or where it is not known)
-        assert_eq!(none(pick(weak(), Some(2))), Err(Why::NoCharge));
-        assert_eq!(none(pick(vec![case(1, false, 2.0, At::Unknown)], Some(1))), Err(Why::NoCharge));
+        assert_eq!(none(pick(weak(), told(2))), Err(Why::NoCharge));
+        assert_eq!(none(pick(vec![case(1, false, 2.0, At::Unknown)], told(1))), Err(Why::NoCharge));
         // (unless its weakness may come from a part of its charging that is missing: then it is the car, with that case)
         let partial = || {
             let mut c = case(2, false, 1.0, At::Here);
             c.partial = true;
             vec![case(1, false, 2.0, At::Here), c]
         };
-        assert_eq!(pick(partial(), Some(2)).map(|c| (c.car, c.at)), Ok((2, At::Here)));
-        assert_eq!(none(pick(partial(), Some(1))), Err(Why::NoCharge));
+        assert_eq!(pick(partial(), told(2)).map(|c| (c.car, c.at)), Ok((2, At::Here)));
+        assert_eq!(none(pick(partial(), told(1))), Err(Why::NoCharge));
         assert_eq!(none(pick(partial(), None)), Err(Why::NoCharge));
         // (a weak case of another car says nothing of it)
-        assert_eq!(none(pick(weak(), Some(3))), Ok(3));
-        assert_eq!(none(pick(Vec::new(), Some(3))), Ok(3));
-        assert_eq!(pick(Vec::new(), Some(3)).map(|c| c.at), Ok(At::Unknown));
+        assert_eq!(none(pick(weak(), told(3))), Ok(3));
+        assert_eq!(none(pick(Vec::new(), told(3))), Ok(3));
+        assert_eq!(pick(Vec::new(), told(3)).map(|c| c.at), Ok(At::Unknown));
         assert_eq!(none(pick(Vec::new(), None)), Err(Why::NoCharge));
         // one strong case that is another car: the evidence changes it
         let one = vec![case(2, true, 2.5, At::Here), case(1, false, 2.0, At::Here)];
-        assert_eq!(none(pick(one, Some(1))), Ok(2));
+        assert_eq!(none(pick(one, told(1))), Ok(2));
         // a clear best of several: it, not the car found before
         let best = vec![case(1, true, 1.0, At::Unknown), case(2, true, 2.0, At::Unknown)];
-        assert_eq!(none(pick(best, Some(1))), Ok(2));
+        assert_eq!(none(pick(best, told(1))), Ok(2));
         // several alike: the car found before when it is one of them, else none can be told
         let alike = || vec![charged(1, true, 2.0, At::Unknown), charged(2, true, 2.1, At::Unknown)];
         assert_eq!(none(pick(alike(), None)), Err(Why::Several));
-        assert_eq!(none(pick(alike(), Some(1))), Ok(1));
-        assert_eq!(none(pick(alike(), Some(3))), Err(Why::Several));
+        assert_eq!(none(pick(alike(), told(1))), Ok(1));
+        assert_eq!(none(pick(alike(), told(3))), Err(Why::Several));
         // (not when every one of them is told by its live values alone, no charge yet: the car found before was found
         // from such values while the others' came late, so it is no better than theirs; one with a charge is evidence)
         let live = |car: CarId, score: f64| case(car, true, score, At::Here);
         let with_charge = |car: CarId, score: f64| charged(car, true, score, At::Here);
         let both_live = || vec![live(1, 3.0), live(2, 3.0)];
-        assert_eq!(none(pick(both_live(), Some(1))), Err(Why::Several));
+        assert_eq!(none(pick(both_live(), told(1))), Err(Why::Several));
         assert_eq!(none(pick(both_live(), None)), Err(Why::Several));
-        assert_eq!(none(pick(vec![with_charge(1, 3.0), live(2, 3.0)], Some(1))), Ok(1));
-        assert_eq!(none(pick(vec![live(1, 3.0), with_charge(2, 3.0)], Some(1))), Ok(1));
+        assert_eq!(none(pick(vec![with_charge(1, 3.0), live(2, 3.0)], told(1))), Ok(1));
+        assert_eq!(none(pick(vec![live(1, 3.0), with_charge(2, 3.0)], told(1))), Ok(1));
         // (a clear best still wins, and a single one is the car, whatever the car found before)
-        assert_eq!(none(pick(vec![live(1, 3.0), live(2, 3.6)], Some(1))), Ok(2));
-        assert_eq!(none(pick(vec![live(2, 3.0)], Some(1))), Ok(2));
+        assert_eq!(none(pick(vec![live(1, 3.0), live(2, 3.6)], told(1))), Ok(2));
+        assert_eq!(none(pick(vec![live(2, 3.0)], told(1))), Ok(2));
+        // a car found from live values alone settles no tie either, charges that came in since or not: its charge was
+        // not there when it was found, as the others' were not, so nothing says it is the better one
+        assert_eq!(none(pick(alike(), live_told(1))), Err(Why::Several));
+        assert_eq!(none(pick(vec![with_charge(1, 3.0), with_charge(2, 3.0)], live_told(1))), Err(Why::Several));
+        assert_eq!(none(pick(vec![with_charge(1, 3.0), with_charge(2, 3.0)], told(1))), Ok(1));
+        // (it is still the car where the evidence tells none, with the case a part missing allows, and a clear best or
+        // a single case still wins)
+        assert_eq!(none(pick(Vec::new(), live_told(3))), Ok(3));
+        assert_eq!(none(pick(weak(), live_told(3))), Ok(3));
+        assert_eq!(none(pick(partial(), live_told(2))), Ok(2));
+        assert_eq!(none(pick(partial(), live_told(1))), Err(Why::NoCharge));
+        let best = vec![charged(1, true, 1.0, At::Unknown), charged(2, true, 2.0, At::Unknown)];
+        assert_eq!(none(pick(best, live_told(1))), Ok(2));
     }
 
     #[test]

@@ -1537,9 +1537,12 @@ async fn the_car_found_from_live_values_does_not_settle_a_tie_of_cars_told_by_th
     let now = (accounts::system_clock())();
     let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", now - 3_600_000, now + 60_000);
     let said = |w: &World| w.svc.sessions(&c.id).unwrap().into_iter().find(|s| s.id == open.id).unwrap().auto_car;
+    let charged =
+        |w: &World| w.svc.sessions(&c.id).unwrap().into_iter().find(|s| s.id == open.id).unwrap().auto_charged;
     assert_eq!(picks(&mut admin, &q).await[0].1, json!(a));
     web::resources::wall_connector::remember_cars(&w.s.app);
     assert_eq!(said(&w), Some(w.car));
+    assert!(!charged(&w), "found from its live values alone: no charge of it is built");
 
     // the second car's Now catches up with the same figures: nothing tells them apart, the first is not the car
     w.db.set_now(now_at_home(other, true)).unwrap();
@@ -1548,6 +1551,7 @@ async fn the_car_found_from_live_values_does_not_settle_a_tie_of_cars_told_by_th
         assert_eq!((p[0].1.clone(), p[0].2.clone(), p[0].3.clone()), (Value::Null, json!("unknown"), json!("several")));
         web::resources::wall_connector::remember_cars(&w.s.app);
         assert_eq!(said(&w), Some(w.car), "what was written down is left as it was");
+        assert!(!charged(&w));
     }
 
     // the second car stops charging: the first is the one that charges, as before
@@ -1723,7 +1727,7 @@ async fn the_car_found_before_is_dropped_when_its_charge_at_that_time_was_at_ano
         .unwrap();
     w.svc.store().put_session(&wall_session_at(&c.id, day, 2, 15.0, 32.0)).unwrap();
     // an earlier upkeep wrote the car down for it (its Now said it charged there)
-    assert!(w.svc.note_auto(&c.id, day, w.car).unwrap());
+    assert!(w.svc.note_auto(&c.id, day, w.car, false).unwrap());
     let mut admin = w.s.admin().await;
     let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - H, day + 6 * H);
     // nothing else tells: it is the car
@@ -1768,8 +1772,8 @@ async fn the_car_found_before_never_takes_a_car_from_a_session_the_evidence_tell
     // minutes with the left one, and only the first car's charge goes with it (the second's ends 10 minutes in)
     w.svc.store().put_session(&wall_session_at(&w1.id, day, 2, 22.0, 32.0)).unwrap();
     w.svc.store().put_session(&wall_session_min(&w2.id, day + 110 * M, 130, 18.0)).unwrap();
-    // an earlier upkeep wrote the first car down for the left one
-    assert!(w.svc.note_auto(&w1.id, day, w.car).unwrap());
+    // an earlier upkeep wrote the first car down for the left one (told by a charge of its own)
+    assert!(w.svc.note_auto(&w1.id, day, w.car, true).unwrap());
     let mut admin = w.s.admin().await;
     let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - H, day + 6 * H);
     for _ in 0..2 {
@@ -1810,8 +1814,8 @@ async fn the_car_found_before_is_not_the_car_of_a_session_that_ended_long_ago_no
     let (old, recent) = (now - 8 * H, now - 3 * H);
     w.svc.store().put_session(&wall_session_at(&c.id, old, 2, 15.0, 32.0)).unwrap();
     w.svc.store().put_session(&wall_session_at(&c.id, recent, 2, 15.0, 32.0)).unwrap();
-    assert!(w.svc.note_auto(&c.id, old, w.car).unwrap());
-    assert!(w.svc.note_auto(&c.id, recent, w.car).unwrap());
+    assert!(w.svc.note_auto(&c.id, old, w.car, false).unwrap());
+    assert!(w.svc.note_auto(&c.id, recent, w.car, false).unwrap());
     let mut admin = w.s.admin().await;
     let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", old - H, now + H);
     assert_eq!(
@@ -1857,7 +1861,7 @@ async fn the_car_found_before_is_not_the_car_when_its_own_charge_at_the_place_is
         })
         .unwrap();
     w.svc.store().put_session(&wall_session_at(&c.id, day, 2, 15.0, 32.0)).unwrap();
-    assert!(w.svc.note_auto(&c.id, day, w.car).unwrap());
+    assert!(w.svc.note_auto(&c.id, day, w.car, false).unwrap());
     let mut admin = w.s.admin().await;
     let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - H, day + 6 * H);
     // nothing else tells: it is the car
@@ -1894,7 +1898,7 @@ async fn the_car_found_before_is_the_car_when_the_first_part_of_its_split_charge
         .unwrap();
     // 2 hours, 15 kWh from the wall; an earlier upkeep wrote the car down for it
     w.svc.store().put_session(&wall_session_at(&c.id, day, 2, 15.0, 32.0)).unwrap();
-    assert!(w.svc.note_auto(&c.id, day, w.car).unwrap());
+    assert!(w.svc.note_auto(&c.id, day, w.car, false).unwrap());
     // its charge is the second hour only (the first part was lost with the restart): 2 kWh into the pack
     w.db.upsert(w.car, &[home_charge(w.car, home.id, day + H, 1, 2.0)]).unwrap();
     let mut admin = w.s.admin().await;
@@ -1952,7 +1956,7 @@ async fn a_car_only_the_car_found_before_tells_is_kept_with_its_charge_when_the_
     // 2 hours, 15 kWh from the wall; the first car was found for it while it went on; its charge is the second hour
     // only (the first part was lost with a restart)
     w.svc.store().put_session(&wall_session_at(&c.id, day, 2, 15.0, 32.0)).unwrap();
-    assert!(w.svc.note_auto(&c.id, day, w.car).unwrap());
+    assert!(w.svc.note_auto(&c.id, day, w.car, false).unwrap());
     w.db.upsert(w.car, &[home_charge(w.car, home.id, day + H, 1, 2.0)]).unwrap();
     assert_eq!(picks(&mut admin, &q).await, vec![(day, json!(a), json!("auto"), Value::Null)]);
     // not settled yet (the session ended at day + 2 h): nothing is kept
@@ -1974,13 +1978,72 @@ async fn a_car_only_the_car_found_before_tells_is_kept_with_its_charge_when_the_
     w.db.upsert(other, &[home_charge(other, home.id, day, 2, 13.8)]).unwrap();
     let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - H, day + 6 * H);
     assert_eq!(picks(&mut admin, &q).await, vec![(day, Value::Null, json!("unknown"), json!("several"))]);
-    assert!(w.svc.note_auto(&c.id, day, w.car).unwrap());
+    // (written down with a charge of its own: a car found from live values alone settles no tie, see the test below)
+    assert!(w.svc.note_auto(&c.id, day, w.car, true).unwrap());
     // (the reads' clock is the real one, so the session has just ended for them: the car found before settles the tie)
     assert_eq!(picks(&mut admin, &q).await, vec![(day, json!(a), json!("auto"), Value::Null)]);
     web::resources::wall_connector::remember_cars_at(&w.s.app, day + 4 * H - M);
     assert_eq!(kept(&w, day), (None, Some(w.car)));
     web::resources::wall_connector::remember_cars_at(&w.s.app, day + 4 * H);
     assert_eq!(kept(&w, day), (Some(w.car), None));
+    w.svc.stop();
+}
+
+/// The car found for a session from the cars' live values alone (another car's Now was late then) settles no tie of two
+/// alike charges that come in later, whatever the session's age: the report keeps the session unknown (several) and the
+/// upkeep keeps no car for it once it settled. The same car found with a charge of its own does settle it (a car found
+/// from live values alone is marked as found with a charge once a charge tells it, and never marked back).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_car_found_from_live_values_alone_settles_no_tie_of_charges_that_come_in_later() {
+    const H: u64 = 3_600_000;
+    const M: u64 = 60_000;
+    let w = world().await;
+    let other = second_car(&w);
+    let home = add_home(&w);
+    let a = format!("c{}", w.car);
+    let day = (accounts::system_clock())() - 3 * H;
+    let c = w
+        .svc
+        .add(wallconnector::Draft {
+            name: "Garage".into(),
+            host: "127.0.0.1".into(),
+            cars: vec![],
+            place: Some(home.id),
+        })
+        .unwrap();
+    let state = |w: &World| {
+        let s = w.svc.sessions(&c.id).unwrap().into_iter().find(|s| s.id == day).unwrap();
+        (s.car, s.auto_car, s.auto_charged)
+    };
+    let mut admin = w.s.admin().await;
+    let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - H, day + 6 * H);
+
+    // while the session went on the first car alone said it charged (the second's Now was late): the upkeep wrote it down
+    // from live values alone. The two cars' charges of the session came in later, with the same figures.
+    w.svc.store().put_session(&wall_session_at(&c.id, day, 2, 15.0, 32.0)).unwrap();
+    assert!(w.svc.note_auto(&c.id, day, w.car, false).unwrap());
+    assert!(!w.svc.note_auto(&c.id, day, w.car, false).unwrap(), "it was noted already");
+    w.db.upsert(w.car, &[home_charge(w.car, home.id, day, 2, 13.8)]).unwrap();
+    w.db.upsert(other, &[home_charge(other, home.id, day, 2, 13.8)]).unwrap();
+    assert_eq!(state(&w), (None, Some(w.car), false));
+    // (the session has just ended for the reads: the car found before would count if it were found with a charge)
+    for _ in 0..2 {
+        assert_eq!(picks(&mut admin, &q).await, vec![(day, Value::Null, json!("unknown"), json!("several"))]);
+    }
+    // the upkeep keeps no car for it, not when it settled either: nothing tells the cars apart
+    web::resources::wall_connector::remember_cars_at(&w.s.app, day + 4 * H);
+    assert_eq!(state(&w), (None, Some(w.car), false));
+
+    // the same car found with a charge of its own settles the tie: it is written again, once, and never marked back
+    assert!(w.svc.note_auto(&c.id, day, w.car, true).unwrap());
+    assert!(!w.svc.note_auto(&c.id, day, w.car, true).unwrap());
+    assert!(!w.svc.note_auto(&c.id, day, w.car, false).unwrap());
+    assert_eq!(state(&w), (None, Some(w.car), true));
+    assert_eq!(picks(&mut admin, &q).await, vec![(day, json!(a), json!("auto"), Value::Null)]);
+    web::resources::wall_connector::remember_cars_at(&w.s.app, day + 4 * H - M);
+    assert_eq!(state(&w), (None, Some(w.car), true));
+    web::resources::wall_connector::remember_cars_at(&w.s.app, day + 4 * H);
+    assert_eq!(state(&w), (Some(w.car), None, false));
     w.svc.stop();
 }
 
@@ -2011,7 +2074,7 @@ async fn a_car_the_car_found_before_settles_where_the_place_is_not_known_shows_u
     let mut admin = w.s.admin().await;
     let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", start - H, now + H);
     assert_eq!(picks(&mut admin, &q).await, vec![(start, Value::Null, json!("unknown"), json!("several"))]);
-    assert!(w.svc.note_auto(&c.id, start, w.car).unwrap());
+    assert!(w.svc.note_auto(&c.id, start, w.car, true).unwrap());
     // (the reads' clock is the real one: the session ended 6 hours ago, more than the 2 hours of a car at the place)
     assert_eq!(picks(&mut admin, &q).await, vec![(start, json!(a), json!("auto"), Value::Null)]);
     let item = admin.get(&q).await.json()["items"][0].clone();

@@ -325,14 +325,18 @@ async fn a_restart_keeps_the_car_found_for_the_open_session_and_the_detail_shows
     assert!(until(|| s.status(&c.id).session.is_some()).await);
     let started = s.status(&c.id).session.unwrap().start_ms;
     // the server's upkeep found car 4 for it
-    assert!(s.note_auto(&c.id, started, 4).unwrap());
-    assert!(!s.note_auto(&c.id, started, 4).unwrap(), "it was noted already");
+    assert!(s.note_auto(&c.id, started, 4, false).unwrap());
+    assert!(!s.note_auto(&c.id, started, 4, false).unwrap(), "it was noted already");
+    // found with a charge of its own later: written again, once, and never marked back as found from live values alone
+    assert!(s.note_auto(&c.id, started, 4, true).unwrap());
+    assert!(!s.note_auto(&c.id, started, 4, true).unwrap());
+    assert!(!s.note_auto(&c.id, started, 4, false).unwrap());
     // the poller goes on writing (its saves, then its stop) and never takes it back
     let wrote = s.status(&c.id).session.unwrap().last_ms;
     assert!(until(|| s.status(&c.id).session.is_some_and(|x| x.last_ms > wrote)).await);
     s.stop();
     let listed = s.sessions(&c.id).unwrap().into_iter().find(|x| x.id == started).unwrap();
-    assert_eq!((listed.car, listed.assigned, listed.auto_car), (None, false, Some(4)));
+    assert_eq!((listed.car, listed.assigned, listed.auto_car, listed.auto_charged), (None, false, Some(4), true));
 
     // the server comes back while the connector does not answer: its open session is the status's from the start (the
     // cars charging now can be laid over it before a first read), and the poller's copy carries no car
@@ -348,7 +352,7 @@ async fn a_restart_keeps_the_car_found_for_the_open_session_and_the_detail_shows
     let listed = s2.sessions(&c.id).unwrap().into_iter().find(|x| x.id == started).unwrap();
     let one = s2.session(&c.id, started).unwrap();
     for x in [&listed, &one] {
-        assert_eq!((x.car, x.assigned, x.auto_car), (None, false, Some(4)), "{x:?}");
+        assert_eq!((x.car, x.assigned, x.auto_car, x.auto_charged), (None, false, Some(4), true), "{x:?}");
     }
     assert!(!one.points.is_empty(), "the detail has its curve");
 
@@ -357,12 +361,15 @@ async fn a_restart_keeps_the_car_found_for_the_open_session_and_the_detail_shows
     let listed = s2.sessions(&c.id).unwrap().into_iter().find(|x| x.id == started).unwrap();
     let one = s2.session(&c.id, started).unwrap();
     for x in [&listed, &one] {
-        assert_eq!((x.car, x.assigned, x.auto_car), (Some(5), true, None), "{x:?}");
+        assert_eq!((x.car, x.assigned, x.auto_car, x.auto_charged), (Some(5), true, None, false), "{x:?}");
     }
-    assert!(!s2.note_auto(&c.id, started, 6).unwrap());
-    // taking the word back leaves no car found: it is worked out again
+    assert!(!s2.note_auto(&c.id, started, 6, false).unwrap());
+    // taking the word back leaves no car found: it is worked out again, from nothing found before (not as one found
+    // with a charge)
     s2.store().assign(&c.id, started, None).unwrap();
-    assert!(s2.note_auto(&c.id, started, 6).unwrap());
+    assert!(s2.note_auto(&c.id, started, 6, false).unwrap());
+    let again = s2.sessions(&c.id).unwrap().into_iter().find(|x| x.id == started).unwrap();
+    assert_eq!((again.auto_car, again.auto_charged), (Some(6), false));
     s2.stop();
 }
 
