@@ -1,0 +1,817 @@
+#![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+//! A new log shows within seconds whatever runs on its car (made-up data only): its Now at once, and its history (the
+//! log recorded, the timeline over its minute never "no log") while a full rebuild is queued, copies, decodes, works
+//! out its days or switches, while a build of stored API data, a re-dating, a positions rebuild or a rebuild job holds
+//! the car between its pieces, and while another car's lock is held. Across a full rebuild's switch each log is in
+//! the new history once.
+
+use dbc::{Mux, Profile, Signal};
+use engine::full::{FullStatus, Phase, SwitchStep, SwitchTest, When};
+use engine::query::{self, Paging, Period};
+use engine::{Engine, NewKeys, Options};
+use ingest::{Judge, Store};
+use sha2::{Digest, Sha256};
+use std::fmt::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const KEY: &str = "feedc0ffee42";
+const KEY_B: &str = "beadfacade77";
+const T0_MS: u64 = 1_767_225_600_000;
+const VIN: &[u8; 17] = b"XP7YGCEK0RB000042";
+const VIN_B: &[u8; 17] = b"XP7YGCEK0RB000077";
+const LAT: f64 = 10.0;
+const LON: f64 = -30.0;
+/// The logs every test starts with (one a minute from [`T0_MS`]).
+const N: u64 = 20;
+/// How soon a new log's Now must show, and its history.
+const NOW_WITHIN: Duration = Duration::from_secs(2);
+const HISTORY_WITHIN: Duration = Duration::from_secs(8);
+
+fn signal(series: &str) -> &'static Signal {
+    Profile::Tesla3Y
+        .dbc()
+        .messages
+        .values()
+        .flat_map(|m| m.signals.iter())
+        .find(|s| s.series == series || s.name == series)
+        .unwrap()
+}
+
+fn put(bytes: &mut [u8], sig: &Signal, value: f64) {
+    let mut raw = ((value - sig.offset) / sig.factor).round() as i64;
+    if raw < 0 {
+        raw += 1i64 << sig.length;
+    }
+    let mut set = |bit: u32, on: bool| {
+        if on {
+            bytes[(bit >> 3) as usize] |= 1 << (bit & 7);
+        }
+    };
+    if sig.little {
+        for i in 0..sig.length {
+            set(sig.start + i, (raw >> i) & 1 == 1);
+        }
+    } else {
+        let mut bit = sig.start;
+        for i in (0..sig.length).rev() {
+            set(bit, (raw >> i) & 1 == 1);
+            bit = if bit & 7 == 0 { bit + 15 } else { bit - 1 };
+        }
+    }
+}
+
+fn frame(t_ms: u64, values: &[(&str, f64)]) -> String {
+    let first = signal(values[0].0);
+    let msg = &Profile::Tesla3Y.dbc().messages[&first.message_id];
+    let mut bytes = vec![0u8; msg.size as usize];
+    for &(series, v) in values {
+        let sig = signal(series);
+        if let (Mux::Value(m), Some(i)) = (sig.mux, msg.mux) {
+            put(&mut bytes, &msg.signals[i], m as f64);
+        }
+        put(&mut bytes, sig, v);
+    }
+    let iface = match msg.bus.as_str() {
+        "VehicleBus" => "can0",
+        "ChassisBus" => "can1",
+        other => panic!("{other}"),
+    };
+    let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+    format!("({}.{:06}) {iface} {:03X}#{hex}\n", t_ms / 1000, (t_ms % 1000) * 1000, msg.id)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Minute {
+    Drive,
+    Parked,
+    Charging,
+}
+
+/// The log of minute `i` (from [`T0_MS`]) of the logger `key` in the car `vin`: its name, packed log and sidecar.
+fn minute_of(key: &str, vin: &[u8; 17], i: u64, what: Minute) -> (String, Vec<u8>, Vec<u8>) {
+    let start = T0_MS + i * 60_000;
+    let mut log = String::from("# canbridge v1 app=test\n");
+    if i == 0 || what == Minute::Drive {
+        let mut pages = [[0u8; 8]; 3];
+        pages[0][0] = 0x10;
+        pages[0][5..8].copy_from_slice(&vin[0..3]);
+        pages[1][0] = 0x11;
+        pages[1][1..8].copy_from_slice(&vin[3..10]);
+        pages[2][0] = 0x12;
+        pages[2][1..8].copy_from_slice(&vin[10..17]);
+        for (k, p) in pages.iter().enumerate() {
+            let hex: String = p.iter().map(|b| format!("{b:02X}")).collect();
+            writeln!(log, "({}.{:06}) can0 405#{hex}", start / 1000, 5000 + k * 1000).unwrap();
+        }
+    }
+    log += &frame(start + 8, &[("GTW_drivetrainType", 1.0), ("GTW_rightHandDrive", 0.0)]);
+    log += &frame(
+        start + 9,
+        &[("GTW_chassisType", 3.0), ("GTW_performancePackage", 0.0), ("GTW_packEnergy", 4.0), ("GTW_wheelType", 1.0)],
+    );
+    for k in 0..600u64 {
+        let t = start + 10 + k * 100;
+        let moving = what == Minute::Drive && k < 500;
+        log += &frame(t, &[("DI_gear", if moving { 4.0 } else { 1.0 })]);
+        log += &frame(t + 1, &[("DI_vehicleSpeed", if moving { 36.0 } else { 0.0 })]);
+        let amps = match what {
+            Minute::Drive if moving => 25.0,
+            Minute::Charging => -25.0,
+            _ => 0.5,
+        };
+        log += &frame(t + 2, &[("BattVoltage132", 400.0), ("SmoothBattCurrent132", amps)]);
+        let charging = what == Minute::Charging;
+        log += &frame(t + 3, &[("BMS_uiChargeStatus", if charging { 3.0 } else { 0.0 })]);
+        if k % 10 == 0 {
+            log += &frame(t + 4, &[("UI_odometer", 12_345.0 + i as f64 * 0.5)]);
+            log += &frame(t + 5, &[("SOCUI292", 70.0)]);
+            log += &frame(t + 5, &[("UI_Range", 200.0)]);
+            log += &frame(t + 6, &[("GPSLatitude04F", LAT), ("GPSLongitude04F", LON), ("GPSAccuracy04F", 5.0)]);
+        }
+    }
+    let at = chrono::DateTime::from_timestamp_millis(start as i64).unwrap();
+    let name = format!("{key}_{}Z_{}.log.xz", at.format("%Y%m%dT%H%M%S"), i + 1);
+    let mut xz = Vec::new();
+    lzma_rs::xz_compress(&mut log.as_bytes(), &mut xz).unwrap();
+    let side = serde_json::json!({
+        "format": "canbridge-candump-xz/1",
+        "start_wall_ms": start,
+        "end_wall_ms": start + 60_000,
+        "closed_because": "rotate",
+    });
+    (name, xz, serde_json::to_vec(&side).unwrap())
+}
+
+fn minute(i: u64, what: Minute) -> (String, Vec<u8>, Vec<u8>) {
+    minute_of(KEY, VIN, i, what)
+}
+
+/// What minute `i` of the starting logs is.
+fn what_of(i: u64) -> Minute {
+    match i {
+        0 | 1 => Minute::Drive,
+        4 | 5 => Minute::Charging,
+        _ => Minute::Parked,
+    }
+}
+
+struct Kit {
+    _dir: tempfile::TempDir,
+    store: Store,
+    judge: Judge,
+    engine: Engine,
+    db: db::Db,
+}
+
+fn kit_with(opts: Options) -> Kit {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+    std::fs::create_dir_all(&data).unwrap();
+    let (v, _) = vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+    let v = Arc::new(v);
+    let store = Store::with_limits(data.join("can"), v.clone(), 0, 200_000, |_| u64::MAX);
+    let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+    let engine = Engine::new(db.clone(), store.clone(), opts);
+    let judge = Judge::new(store.clone()).on_judged(engine.listener());
+    engine.start().unwrap();
+    Kit { _dir: dir, store, judge, engine, db }
+}
+
+fn kit() -> Kit {
+    kit_with(Options { workers: 2, ..Options::default() })
+}
+
+async fn upload_with(k: &Kit, judge: &Judge, name: &str, bytes: &[u8]) {
+    let sha = hex::encode(Sha256::digest(bytes));
+    let r = k.store.receive(name, bytes.to_vec().into(), 0, bytes.len() as u64, &sha).await.unwrap();
+    assert!(r.complete);
+    judge.arrived(name).await.unwrap();
+}
+
+/// Uploads a log and its sidecar as a CAN Bridge does; its name.
+async fn send(k: &Kit, log: (String, Vec<u8>, Vec<u8>)) -> String {
+    let (name, bytes, side) = log;
+    upload_with(k, &k.judge, &name, &bytes).await;
+    upload_with(k, &k.judge, &format!("{name}.json"), &side).await;
+    name
+}
+
+/// The starting logs, worked on.
+async fn send_all(k: &Kit) {
+    for i in 0..N {
+        send(k, minute(i, what_of(i))).await;
+    }
+    k.engine.idle().await;
+}
+
+fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap()
+}
+
+fn the_car(k: &Kit) -> u32 {
+    k.db.car_for_key(KEY).unwrap().expect("a car for the key")
+}
+
+/// The names of the logs the car's history in use has decoded.
+fn decoded_names(e: &Engine, car: u32) -> Vec<String> {
+    tokio::task::block_in_place(|| {
+        query::system::logs(e, car, &Period::all(), &Paging::first(500))
+            .unwrap()
+            .body
+            .items
+            .into_iter()
+            .filter(|l| l.decoded == "decoded")
+            .map(|l| l.name)
+            .collect()
+    })
+}
+
+fn decoded(e: &Engine, car: u32) -> usize {
+    decoded_names(e, car).len()
+}
+
+/// The car's Now's time.
+fn now_at(k: &Kit, car: u32) -> Option<u64> {
+    k.db.entry(car).unwrap().and_then(|x| x.summary.now).map(|n| n.at_ms)
+}
+
+/// The timeline row over the middle of minute `i`: its kind and its gap's word.
+fn row_over(e: &Engine, car: u32, i: u64) -> Option<(&'static str, Option<&'static str>)> {
+    let t = T0_MS + i * 60_000 + 30_000;
+    let rows = tokio::task::block_in_place(|| {
+        query::timeline::timeline(e, car, &Default::default(), &Paging::first(500)).unwrap().body.items
+    });
+    rows.iter().find(|r| r.start_ms <= t && r.end_ms.is_none_or(|x| x > t)).map(|r| (r.kind, r.gap_reason))
+}
+
+/// Whether minute `i` shows in the history in use: its log decoded, and the timeline over it not "no log".
+fn shows(e: &Engine, car: u32, name: &str, i: u64) -> bool {
+    decoded_names(e, car).iter().any(|n| n == name) && row_over(e, car, i).is_some_and(|(_, why)| why != Some("no_log"))
+}
+
+/// Sends minute `i` and asserts its Now within [`NOW_WITHIN`] and its history within [`HISTORY_WITHIN`], `still()`
+/// true all along (the phase the test holds the car in has not ended); how long the history took.
+async fn sends_and_shows(k: &Kit, car: u32, i: u64, still: &dyn Fn() -> bool) -> Duration {
+    let began = Instant::now();
+    let name = send(k, minute(i, Minute::Parked)).await;
+    let start = T0_MS + i * 60_000;
+    let mut now_ok = false;
+    loop {
+        let took = began.elapsed();
+        if !now_ok && now_at(k, car).is_some_and(|t| t >= start) {
+            now_ok = true;
+            assert!(took <= NOW_WITHIN, "the Now took {took:?}");
+        }
+        if now_ok && shows(&k.engine, car, &name, i) {
+            assert!(still(), "the phase held ended before the log showed");
+            return took;
+        }
+        assert!(took <= HISTORY_WITHIN, "minute {i} not in the history after {took:?} (Now shown: {now_ok})");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn full_done(e: &Engine) -> engine::full::FullRecord {
+    for _ in 0..12_000 {
+        let r = e.full_rebuild_status().unwrap().unwrap();
+        if !r.running() {
+            e.idle().await;
+            return r;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the full rebuild did not end");
+}
+
+/// Waits until the run is at `phase` (and `step`, when given).
+fn at_phase(e: &Engine, phase: Phase, step: Option<SwitchStep>) {
+    for _ in 0..60_000 {
+        let r = e.full_rebuild_status().unwrap().unwrap();
+        if r.running() && r.phase == phase && step.is_none_or(|s| r.switch_step == Some(s)) {
+            return;
+        }
+        assert!(r.running(), "ended before {phase:?}: {r:#?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("never at {phase:?} {step:?}");
+}
+
+fn at(e: &Engine, phase: Phase) -> bool {
+    e.full_rebuild_status().unwrap().is_some_and(|r| r.running() && r.phase == phase)
+}
+
+/// The SMO samples of the car's first `minutes` minutes: their count, and whether any second is there twice.
+fn samples(k: &Kit, car: u32, minutes: u64) -> (usize, bool) {
+    let pts = k.db.read_points::<model::Sample>(car, model::Stream::Smo, T0_MS, T0_MS + minutes * 60_000).unwrap();
+    let mut t: Vec<u64> = pts.iter().map(|s| s.t_ms).collect();
+    let n = t.len();
+    t.dedup();
+    (n, t.len() != n)
+}
+
+#[test]
+fn log_shows_while_full_queued() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        // (held at its first step: the run waits its turn)
+        e.full_rebuild_hold_at(Some(Phase::Copying));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        at_phase(&e, Phase::Copying, None);
+        sends_and_shows(&k, car, N, &|| at(&e, Phase::Copying)).await;
+        e.full_rebuild_hold_at(None);
+        assert_eq!(full_done(&e).await.status, FullStatus::Done);
+        assert_eq!(decoded(&e, car), N as usize + 1);
+    });
+}
+
+#[test]
+fn log_shows_while_waiting_for_car_behind_api_build() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        // stored API data to build, each span long (the car held 3 s per piece): ten of them, 30 s in all
+        const SPANS: u64 = 10;
+        let spans: Vec<(u64, u64)> =
+            (0..SPANS).map(|i| (T0_MS + (i + 1) * 3 * 3_600_000, T0_MS + (i + 1) * 3 * 3_600_000 + 60_000)).collect();
+        k.db.kv().put("engine", &format!("car/{car}/api_dirty"), &serde_json::to_vec(&spans).unwrap()).unwrap();
+        e.noted_spans_pause_for_tests(3_000);
+        let before = e.noted_spans_for_tests();
+        e.api_build_for_tests(car);
+        while e.noted_spans_for_tests() == before && e.car_holder_for_tests(car).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let took = sends_and_shows(&k, car, N, &|| e.noted_spans_for_tests() - before < SPANS).await;
+        eprintln!("the log showed {took:?} after it came, the API build going on");
+        e.noted_spans_pause_for_tests(0);
+        e.idle().await;
+    });
+}
+
+#[test]
+fn log_shows_during_copy() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let (in_hook, go) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (h, g) = (in_hook.clone(), go.clone());
+        e.full_rebuild_seed_hook(Some(Arc::new(move || {
+            h.store(true, Ordering::SeqCst);
+            while !g.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        while !in_hook.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        sends_and_shows(&k, car, N, &|| !go.load(Ordering::SeqCst)).await;
+        go.store(true, Ordering::SeqCst);
+        assert_eq!(full_done(&e).await.status, FullStatus::Done);
+        assert_eq!(decoded(&e, car), N as usize + 1, "the log that came during the copy is in the new history");
+    });
+}
+
+#[test]
+fn log_shows_during_decoding() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.full_rebuild_log_pause_for_tests(300);
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        at_phase(&e, Phase::Decoding, None);
+        sends_and_shows(&k, car, N, &|| at(&e, Phase::Decoding)).await;
+        e.full_rebuild_log_pause_for_tests(0);
+        assert_eq!(full_done(&e).await.status, FullStatus::Done);
+        assert_eq!(decoded(&e, car), N as usize + 1, "the log that came during the decoding is in the new history");
+    });
+}
+
+#[test]
+fn log_shows_during_days() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.full_rebuild_hold_at(Some(Phase::Days));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        at_phase(&e, Phase::Days, None);
+        sends_and_shows(&k, car, N, &|| at(&e, Phase::Days)).await;
+        e.full_rebuild_hold_at(None);
+        assert_eq!(full_done(&e).await.status, FullStatus::Done);
+        assert_eq!(decoded(&e, car), N as usize + 1, "the log that came during the days is in the new history");
+    });
+}
+
+/// Held just after the switch's copy of the series made while the car is in use, before the switch takes the car.
+#[test]
+fn log_shows_during_switch_copy() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.full_rebuild_switch_test(Some((SwitchStep::WaitingForLock, SwitchTest::Hold)));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        at_phase(&e, Phase::Switching, Some(SwitchStep::WaitingForLock));
+        sends_and_shows(&k, car, N, &|| at(&e, Phase::Switching)).await;
+        e.full_rebuild_switch_test(None);
+        assert_eq!(full_done(&e).await.status, FullStatus::Done);
+        assert_eq!(
+            decoded(&e, car),
+            N as usize + 1,
+            "the log that came before the switch's hold is in the new history"
+        );
+    });
+}
+
+/// A log that came while the run went on is in the new history once: its samples are not there twice, and nothing of
+/// it is missing.
+#[test]
+fn log_kept_across_switch_no_gap_no_duplicate() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.full_rebuild_hold_at(Some(Phase::Days));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        at_phase(&e, Phase::Days, None);
+        for i in N..N + 3 {
+            send(&k, minute(i, Minute::Parked)).await;
+        }
+        let names: Vec<String> = (N..N + 3).map(|i| minute(i, Minute::Parked).0).collect();
+        while !names.iter().all(|n| decoded_names(&e, car).contains(n)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (before, twice) = samples(&k, car, N + 3);
+        assert!(!twice, "a second twice before the switch");
+        e.full_rebuild_hold_at(None);
+        assert_eq!(full_done(&e).await.status, FullStatus::Done);
+        let (after, twice) = samples(&k, car, N + 3);
+        assert!(!twice, "a second twice in the new history");
+        assert_eq!(after, before, "the samples of the logs before and after the switch");
+        assert_eq!(decoded(&e, car), N as usize + 3);
+        for (n, i) in names.iter().zip(N..) {
+            assert!(shows(&e, car, n, i), "minute {i} not in the new history");
+        }
+    });
+}
+
+/// More logs than the switch takes under its hold come while the days are worked out; the run is paused then, and
+/// started again: the new history has them all, each once.
+#[test]
+fn paused_car_catches_up_on_resume() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.full_rebuild_hold_at(Some(Phase::Days));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        at_phase(&e, Phase::Days, None);
+        let more = engine::full::CATCH_UP_LAST as u64 + 3;
+        for i in N..N + more {
+            send(&k, minute(i, Minute::Parked)).await;
+        }
+        e.full_rebuild_when(When::Pause).unwrap();
+        e.full_rebuild_hold_at(None);
+        for _ in 0..20_000 {
+            if e.full_worker_alive().unwrap() == Some(false) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let r = e.full_rebuild_status().unwrap().unwrap();
+        assert!(r.running(), "{r:#?}");
+        e.full_rebuild_when(When::Now).unwrap();
+        assert_eq!(full_done(&e).await.status, FullStatus::Done);
+        assert_eq!(decoded(&e, car), (N + more) as usize);
+        assert!(!samples(&k, car, N + more).1, "a second twice in the new history");
+    });
+}
+
+#[test]
+fn cancel_during_catch_up_ends_at_once() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.full_rebuild_hold_at(Some(Phase::Days));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        at_phase(&e, Phase::Days, None);
+        let more = 20;
+        for i in N..N + more {
+            send(&k, minute(i, Minute::Parked)).await;
+        }
+        e.full_rebuild_hold_at(None);
+        assert!(e.cancel_full_rebuild().unwrap());
+        let began = Instant::now();
+        let r = full_done(&e).await;
+        assert_eq!(r.status, FullStatus::Cancelled, "{r:#?}");
+        assert!(began.elapsed() < Duration::from_secs(10), "the cancel took {:?}", began.elapsed());
+        // the history in use kept them all, as they came
+        assert_eq!(decoded(&e, car), (N + more) as usize);
+        assert_eq!(k.db.shadow_bytes(engine::full::SHADOW), 0);
+    });
+}
+
+/// A stop of the server once the catch-up is done (at the switch's start): a start over the same data switches the
+/// car with every log once.
+#[test]
+fn restart_mid_catch_up_is_idempotent() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.full_rebuild_hold_at(Some(Phase::Days));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        at_phase(&e, Phase::Days, None);
+        let more = engine::full::CATCH_UP_LAST as u64 + 2;
+        for i in N..N + more {
+            send(&k, minute(i, Minute::Parked)).await;
+        }
+        e.idle().await;
+        e.full_rebuild_crash_at(Some(Phase::Switching));
+        e.full_rebuild_hold_at(None);
+        for _ in 0..60_000 {
+            if e.full_worker_alive().unwrap() == Some(false) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let again = Engine::new(k.db.clone(), k.store.clone(), Options { workers: 2, ..Options::default() });
+        again.start().unwrap();
+        assert_eq!(full_done(&again).await.status, FullStatus::Done);
+        assert_eq!(decoded(&again, car), (N + more) as usize);
+        assert!(!samples(&k, car, N + more).1, "a second twice in the new history");
+        assert_eq!(engine::full::car_version(&k.db, car).unwrap(), Some(engine::full::derived_version()));
+    });
+}
+
+/// A span of stored API data to the end of time (as a full rebuild's switch notes one) rebuilt in pieces cut at the
+/// car's cut points gives the history the whole span gives (the drive across midnight that cutting at midnight split
+/// stays one drive).
+#[test]
+fn long_api_span_rebuilt_at_cut_points_same_history() {
+    let history = |whole: bool| -> (u64, serde_json::Value, serde_json::Value) {
+        rt().block_on(async {
+            let k = kit();
+            // three days of a few minutes each, parked between, a drive across the first midnight
+            let mut mins: Vec<(u64, Minute)> = Vec::new();
+            for day in 0..3u64 {
+                for m in 0..12u64 {
+                    mins.push((day * 1_440 + m, if m < 2 { Minute::Drive } else { Minute::Parked }));
+                }
+                mins.push((day * 1_440 + 1_438, Minute::Drive));
+                mins.push((day * 1_440 + 1_439, Minute::Drive));
+            }
+            for (i, what) in mins {
+                send(&k, minute(i, what)).await;
+            }
+            k.engine.idle().await;
+            let car = the_car(&k);
+            let e = k.engine.clone();
+            e.noted_spans_whole_for_tests(whole);
+            let span = vec![(T0_MS.saturating_sub(86_400_000), u64::MAX)];
+            k.db.kv().put("engine", &format!("car/{car}/api_dirty"), &serde_json::to_vec(&span).unwrap()).unwrap();
+            let before = e.noted_spans_for_tests();
+            e.api_build_for_tests(car);
+            e.idle().await;
+            let pieces = e.noted_spans_for_tests() - before;
+            let drives = tokio::task::block_in_place(|| {
+                serde_json::to_value(
+                    query::drives::drives(&e, car, &Default::default(), &Paging::first(500)).unwrap().body,
+                )
+                .unwrap()
+            });
+            let rows = tokio::task::block_in_place(|| {
+                let mut v = serde_json::to_value(
+                    query::timeline::timeline(&e, car, &Default::default(), &Paging::first(500)).unwrap().body.items,
+                )
+                .unwrap();
+                // (the row still going ends at now, which moves)
+                if let Some(a) = v.as_array_mut() {
+                    a.retain(|r| r["end_ms"].is_u64());
+                }
+                v
+            });
+            (pieces, drives, rows)
+        })
+    };
+    let (pieces, drives_cut, rows_cut) = history(false);
+    let (whole, drives_whole, rows_whole) = history(true);
+    assert_eq!(whole, 1, "the whole span is one piece");
+    assert!(pieces > 1, "the span was not cut at a cut point: {pieces} piece");
+    assert_eq!(drives_cut, drives_whole, "the drives rebuilt in pieces differ from the whole span's");
+    assert_eq!(rows_cut, rows_whole, "the timeline rebuilt in pieces differs from the whole span's");
+}
+
+/// A car whose lock a long job holds, with work of its own waiting for a worker: another car's new log goes on.
+#[test]
+fn one_stuck_car_does_not_stall_other_cars() {
+    rt().block_on(async {
+        let k = kit_with(Options { workers: 1, new_keys: NewKeys::NewCar, ..Options::default() });
+        send_all(&k).await;
+        let car = the_car(&k);
+        for i in 0..3 {
+            send(&k, minute_of(KEY_B, VIN_B, i, Minute::Parked)).await;
+        }
+        k.engine.idle().await;
+        let car_b = k.db.car_for_key(KEY_B).unwrap().expect("a car for the second key");
+        assert_ne!(car, car_b);
+        let e = k.engine.clone();
+        // the first car held for 20 s, its logs and a build of its API data (the only worker's place) waiting
+        let held = {
+            let e = e.clone();
+            std::thread::spawn(move || e.hold_car_lock_for_tests(car, Duration::from_secs(20)))
+        };
+        while !e.car_lock_held_for_tests(car) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        e.api_build_for_tests(car);
+        send(&k, minute(N, Minute::Parked)).await;
+        let began = Instant::now();
+        let name = send(&k, minute_of(KEY_B, VIN_B, 3, Minute::Parked)).await;
+        while !decoded_names(&e, car_b).contains(&name) {
+            assert!(began.elapsed() < HISTORY_WITHIN, "the other car's log waited {:?}", began.elapsed());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(e.car_lock_held_for_tests(car), "the first car was let go before the other car's log went in");
+        held.join().unwrap();
+        e.idle().await;
+        assert_eq!(decoded(&e, car), N as usize + 1);
+    });
+}
+
+/// A CAN import's logs of the car stored in bulk: a live log that comes after them is worked on before they are all
+/// done.
+#[test]
+fn live_log_beats_bulk_import() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let bulk = Judge::new(k.store.clone()).on_judged(e.bulk_listener());
+        // a backlog of 60 older logs from the day before, then a new log
+        let old: Vec<String> = {
+            let mut v = Vec::new();
+            for i in 0..60u64 {
+                let (name, bytes, side) = minute(i, Minute::Parked);
+                let name = name.replace("20260101T", "20251231T");
+                upload_with(&k, &bulk, &name, &bytes).await;
+                upload_with(&k, &bulk, &format!("{name}.json"), &side).await;
+                v.push(name);
+            }
+            v
+        };
+        let began = Instant::now();
+        let name = send(&k, minute(N, Minute::Parked)).await;
+        while !decoded_names(&e, car).contains(&name) {
+            assert!(began.elapsed() < HISTORY_WITHIN, "the live log waited {:?} behind the import", began.elapsed());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let bulk_done = decoded_names(&e, car).iter().filter(|n| old.contains(n)).count();
+        eprintln!("the live log went in with {bulk_done} of {} imported logs done", old.len());
+        assert!(bulk_done < old.len(), "the live log waited for the whole import");
+        e.idle().await;
+    });
+}
+
+/// TeslaFi's data of many days dated again: a new log of the car waits a day's re-dating at most.
+#[test]
+fn log_during_rezone_waits_a_day_at_most() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        // a reading every 10 minutes over the 30 days before the logs
+        let samples: Vec<model::Sample> = (0..30 * 144u64)
+            .map(|j| model::Sample {
+                t_ms: T0_MS - 30 * 86_400_000 + j * 600_000,
+                outside_temp_c: Some(10.0),
+                ..model::Sample::default()
+            })
+            .collect();
+        tokio::task::block_in_place(|| e.api_store_for_tests(model::Input::TeslafiApi, car, samples, vec![])).unwrap();
+        e.idle().await;
+        let done = Arc::new(AtomicBool::new(false));
+        let rezone = {
+            let (e, done) = (e.clone(), done.clone());
+            std::thread::spawn(move || {
+                let r = e.api_rezone(model::Input::TeslafiApi, car, "UTC", "America/Chicago", T0_MS);
+                done.store(true, Ordering::SeqCst);
+                r
+            })
+        };
+        let took = sends_and_shows(&k, car, N, &|| true).await;
+        eprintln!("the log showed {took:?} after it came (re-dating done by then: {})", done.load(Ordering::SeqCst));
+        rezone.join().unwrap().unwrap();
+        e.idle().await;
+    });
+}
+
+/// A GPS layout change's rebuild of the car's positions: a new log goes in between its holds.
+#[test]
+fn log_during_positions_redo() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let layout: model::gps::GpsLayout = "lat 0|28@1- (1e-6,0); lon 28|28@1- (1e-6,16.777216)".parse().unwrap();
+        tokio::task::block_in_place(|| e.set_gps_layout(car, Some(layout))).unwrap();
+        // (its settle, then the job)
+        while !e.jobs().iter().any(|j| j.car == Some(car) && j.status == engine::JobStatus::Running) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        sends_and_shows(&k, car, N, &|| true).await;
+        e.idle().await;
+        assert_eq!(decoded(&e, car), N as usize + 1);
+    });
+}
+
+/// A rebuild job of the car: a new log goes in between its logs.
+#[test]
+fn log_during_rebuild_job() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        tokio::task::block_in_place(|| e.rebuild(engine::Scope::car(car))).unwrap();
+        while !e.jobs().iter().any(|j| j.car == Some(car) && j.status == engine::JobStatus::Running) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        sends_and_shows(&k, car, N, &|| true).await;
+        e.idle().await;
+        assert_eq!(decoded(&e, car), N as usize + 1);
+    });
+}
+
+/// Logs that arrived while the car is held, not worked on yet: the timeline says they are arriving, not that no log
+/// came.
+#[test]
+fn arrived_not_built_reads_arriving_not_no_log() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let held = {
+            let e = e.clone();
+            std::thread::spawn(move || e.hold_car_lock_for_tests(car, Duration::from_secs(15)))
+        };
+        while !e.car_lock_held_for_tests(car) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // twelve minutes: more than a gap row's least
+        for i in N..N + 12 {
+            send(&k, minute(i, Minute::Parked)).await;
+        }
+        assert!(e.car_lock_held_for_tests(car), "the car was let go too soon for the test");
+        for i in [N, N + 6, N + 11] {
+            let row = row_over(&e, car, i);
+            assert_eq!(row, Some(("gap", Some("arriving"))), "minute {i}: {row:?}");
+        }
+        held.join().unwrap();
+        e.idle().await;
+        for i in [N, N + 6, N + 11] {
+            assert_ne!(row_over(&e, car, i).map(|r| r.0), Some("gap"), "minute {i} once worked on");
+        }
+    });
+}
+
+/// After a restart, the Overview's Now counts from when the newest log arrived: fresh, not old data.
+#[test]
+fn overview_fresh_after_restart() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let arrived = engine::now_ms();
+        send(&k, minute(N, Minute::Parked)).await;
+        k.engine.idle().await;
+        let again = Engine::new(k.db.clone(), k.store.clone(), Options { workers: 2, ..Options::default() });
+        again.start().unwrap();
+        again.idle().await;
+        let v = tokio::task::block_in_place(|| query::now::now_view(&again, car)).unwrap();
+        assert!(v.received_ms.is_some_and(|t| t + 5_000 >= arrived), "received {:?}, arrived {arrived}", v.received_ms);
+        assert!(!v.stale, "the Now reads as old data after a restart");
+    });
+}

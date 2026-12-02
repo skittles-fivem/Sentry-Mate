@@ -490,6 +490,9 @@ pub(crate) struct Inner {
     /// Tests: the most samples read for one fusing of a window or a stretch of one (taken by
     /// [`Engine::fuse_read_most_for_tests`]).
     pub(crate) fuse_read_most: AtomicU64,
+    /// Tests: each noted window built whole, never in slices (the history the slices must give), as
+    /// [`Options::noted_slice_ms`] `0` does.
+    pub(crate) noted_whole: std::sync::atomic::AtomicBool,
     /// Tests: a wait after each log a full rebuild decodes.
     pub(crate) full_log_pause_ms: AtomicU64,
     next_working: AtomicU64,
@@ -792,6 +795,7 @@ impl Engine {
                 noted_stop_once: std::sync::atomic::AtomicBool::new(false),
                 window_plans: Mutex::new(Vec::new()),
                 fuse_read_most: AtomicU64::new(0),
+                noted_whole: std::sync::atomic::AtomicBool::new(false),
                 full_log_pause_ms: AtomicU64::new(0),
                 next_working: AtomicU64::new(0),
                 full_windows: AtomicU64::new(0),
@@ -1511,6 +1515,13 @@ impl Engine {
     #[doc(hidden)]
     pub fn noted_spans_pause_for_tests(&self, ms: u64) {
         self.inner.noted_pause_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// Builds each noted window whole instead of in slices, as [`Options::noted_slice_ms`] `0` does, on an engine
+    /// running (tests: the history the slices must give).
+    #[doc(hidden)]
+    pub fn noted_spans_whole_for_tests(&self, whole: bool) {
+        self.inner.noted_whole.store(whole, Ordering::SeqCst);
     }
 
     /// Makes a full rebuild's decoding wait `ms` after each log (tests: a decoding that takes a while).

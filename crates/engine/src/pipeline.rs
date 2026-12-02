@@ -1658,7 +1658,8 @@ impl Engine {
             Noted::Logs => "the windows its logs left to rebuild",
             Noted::Api => "the stored API data built into the timeline",
         };
-        let slice = self.inner.opts.noted_slice_ms;
+        // (tests: each window whole, the history its slices must give)
+        let slice = if self.inner.noted_whole.load(Ordering::SeqCst) { 0 } else { self.inner.opts.noted_slice_ms };
         let guard = slice_guard_ms(&self.inner.opts.params);
         // (a window built in slices: where the next one starts, the window's start and end, the note and the car's
         // data as the last slice left them)

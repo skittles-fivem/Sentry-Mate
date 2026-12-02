@@ -1534,4 +1534,28 @@ mod tests {
         cut_parked(&mut rows, 10 * H, 11 * H, 30 * H);
         assert_eq!(rows.iter().map(|r| r.start_ms).collect::<Vec<_>>(), vec![2 * H, 11 * H]);
     }
+
+    /// The time after the newest data: arriving where logs came that are not worked on yet, no log elsewhere; a log
+    /// that opened within a minute of the last data covers from it.
+    #[test]
+    fn the_tail_is_arriving_where_logs_came_and_no_log_elsewhere() {
+        const M: u64 = 60_000;
+        let t = 100 * M;
+        assert_eq!(tail_unknowns(t, t + 30 * M, &[]), vec![(t, t + 30 * M, Some("no_log"))]);
+        let pending = [(t + 30_000, t + 12 * M), (t + 20 * M, t + 21 * M)];
+        assert_eq!(
+            tail_unknowns(t, t + 30 * M, &pending),
+            vec![
+                (t, t + 12 * M, Some("arriving")),
+                (t + 12 * M, t + 20 * M, Some("no_log")),
+                (t + 20 * M, t + 21 * M, Some("arriving")),
+                (t + 21 * M, t + 30 * M, Some("no_log")),
+            ]
+        );
+        // (logs before the newest data, or after now, say nothing of the tail)
+        assert_eq!(
+            tail_unknowns(t, t + 5 * M, &[(0, t), (t + 9 * M, t + 10 * M)]),
+            vec![(t, t + 5 * M, Some("no_log"))]
+        );
+    }
 }
