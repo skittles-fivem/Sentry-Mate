@@ -23,9 +23,14 @@
 //! that the engine works through later (after a stop, or a car that uploads a backlog) is no lump in the hour it was
 //! worked on, and the 24 hour chart shows when the logs came. The logs left out are the errors; the server does not
 //! know when each arrived, so each look puts the ones it found on the newest hours (up to now) with logs that are not
-//! errors yet, and the tries stay the logs that arrived (tries, ok and errors add up over any span; only errors with no
-//! log of the week to blame add tries of their own, in the hour they were found); the kinds of those errors go to the
-//! same hours as the errors, so an hour's errors and its kinds match over any span. (Without upload tokens, the logs worked on are the tries, as the other connections' counters grow.) The
+//! errors yet, and the tries stay the logs that arrived (tries, ok and errors add up over any span). Errors with no
+//! arrival to blame add tries of their own, in the hour they were found, kept apart from the arrivals so logs that
+//! arrive in that hour later stack on top of them: errors with no log of the week to blame, and errors beyond the
+//! growth of the logs worked on (a log decoded before and left out now, after a key change, a repair or a rehome, is no
+//! log that arrived, so it never turns the good uploads of the hours before red). A Sentry Six import is no arrival the
+//! server counts, so its errors cannot be told from logs left out later and are put on the arrival hours. The kinds of
+//! those errors go to the same hours as the errors, so an hour's errors and its kinds match over any span. (Without
+//! upload tokens, the logs worked on are the tries, as the other connections' counters grow.) The
 //! looks are not left to the pages: the server's upkeep makes one every minute ([`upkeep`]) whether a page is open or
 //! not. A car marked sold has no row (nothing to say about a car that is not in use); its counters age out as any do.
 //!
@@ -315,6 +320,10 @@ pub struct Reading {
     /// The counters are totals that fall when something is worked on again or removed (not only when they start
     /// again): a fall is no new work, and nothing is counted until they pass where they were.
     pub totals: bool,
+    /// A CAN Bridge row whose tries are the logs that arrived (so `count` is empty): the logs worked on so far,
+    /// decoded and left out, a total that falls. Errors found beyond its growth are old logs worked on again, not
+    /// the logs that arrived since (see [`Tracker::observe`]).
+    pub worked: Option<u64>,
 }
 
 /// Grown by: `new` against `old`, a counter that starts again lower counting from 0.
@@ -431,6 +440,7 @@ fn smo_rows(e: &Engine, now: u64) -> Vec<Row> {
         if let Some(c) = contacts {
             let first_hour = (now / HOUR_MS + 1).saturating_sub(HOURS);
             r.arrivals = Some(c.arrivals(keys(), first_hour * HOUR_MS));
+            r.reading.worked = r.reading.count;
             r.reading.count = None;
         }
         r.error_kinds = Some(
@@ -947,6 +957,10 @@ struct Bucket {
     errors: u64,
     /// Tries that were expected, not errors ([`Reading::expected`]).
     expected: u64,
+    /// Of `count`, the tries of their own that are errors with no arrival to blame (a CAN Bridge's logs worked on
+    /// again, or left out with no log of the week to blame): `count` is the logs that arrived and these, so an
+    /// arrival in the same hour never takes their place.
+    extra: u64,
     /// The errors by kind, those the source names.
     kinds: BTreeMap<String, u64>,
     /// Seen other than `off` in this hour.
@@ -996,6 +1010,9 @@ struct Saved {
     /// Per connection: the errors by kind per hour with any (older files have none).
     #[serde(default)]
     kinds: BTreeMap<String, Vec<HourKinds>>,
+    /// Per connection: `[hour, extra]` per hour with any (older files have none).
+    #[serde(default)]
+    extra: BTreeMap<String, Vec<[u64; 2]>>,
 }
 
 /// The hourly counters and the problem log (one per server, on [`AppState::overview`]).
@@ -1035,6 +1052,13 @@ impl Tracker {
                         for [h, n] in hours {
                             if let Some(b) = st.counters.get_mut(&id).and_then(|m| m.get_mut(&h)) {
                                 b.expected = n;
+                            }
+                        }
+                    }
+                    for (id, hours) in s.extra {
+                        for [h, n] in hours {
+                            if let Some(b) = st.counters.get_mut(&id).and_then(|m| m.get_mut(&h)) {
+                                b.extra = n;
                             }
                         }
                     }
@@ -1134,6 +1158,8 @@ impl Tracker {
             };
             // the errors found by this look of a row whose tries are the logs that arrived (placed below)
             let mut found = 0;
+            // of them, the logs worked on again (not logs that arrived since): tries of their own, in this hour
+            let mut again = 0;
             // the kinds of those errors: they go to the hours the errors do (see below)
             let mut found_kinds: Vec<(String, u64)> = Vec::new();
             if let Some(old) = before {
@@ -1151,7 +1177,11 @@ impl Tracker {
                     let b = st.counters.entry(r.id.clone()).or_default().entry(hour).or_default();
                     if r.arrivals.is_some() {
                         // the tries are the arrivals', never added here: the errors go to the hours the logs arrived in
-                        found = errors;
+                        // errors beyond the growth of the logs worked on are old logs worked on again (a key changed,
+                        // a repair, a rehome: a log decoded before is left out now), not logs that arrived: they would
+                        // only turn the good uploads of the hours before red
+                        found = r.reading.worked.map_or(errors, |w| errors.min(grown(old.worked, Some(w), true)));
+                        again = errors - found;
                         found_kinds = kinds;
                     } else {
                         b.count += count;
@@ -1169,13 +1199,14 @@ impl Tracker {
             // look twice or after a restart adds nothing). The logs left out were among them, so the errors found by
             // this look are put on the newest hours up to now with logs that are not errors yet (a log is left out
             // after it arrived, in a later hour): the tries stay the logs that arrived, and the hours, the day and the
-            // week add up. Only errors with no such log left (none of that week's) add tries of their own.
+            // week add up. Errors with no such log left (none of that week's), and old logs worked on again, add tries
+            // of their own, kept as `extra` so the arrivals of the same hour stack on top of them.
             if let Some(arrived) = &r.arrivals {
                 let hours = st.counters.entry(r.id.clone()).or_default();
                 let mut changed = false;
                 for (h, n) in arrived {
                     let b = hours.entry(*h).or_default();
-                    let count = (*n).max(b.errors);
+                    let count = (*n + b.extra).max(b.errors);
                     if b.count != count {
                         b.count = count;
                         b.ok = count - b.errors;
@@ -1201,12 +1232,15 @@ impl Tracker {
                         changed = true;
                     }
                 }
+                left += again;
                 if left > 0 {
-                    // no log of the week to blame: the hour the errors were found in has as many tries as errors
+                    // no log of the week to blame, or logs worked on again: each is a try of its own, an error, in the
+                    // hour the errors were found in. Kept apart from the arrivals ([`Bucket::extra`]), so logs that
+                    // arrive in this hour later stack on top of them
                     let b = hours.entry(hour).or_default();
                     b.errors += left;
-                    b.count = b.count.max(b.errors);
-                    b.ok = b.count - b.errors;
+                    b.extra += left;
+                    b.count += left;
                     match placed.iter_mut().find(|(h, _)| *h == hour) {
                         Some((_, n)) => *n += left,
                         None => placed.push((hour, left)),
@@ -1335,8 +1369,12 @@ impl Tracker {
                 .collect();
             let mut expected: BTreeMap<String, Vec<[u64; 2]>> = BTreeMap::new();
             let mut kinds: BTreeMap<String, Vec<HourKinds>> = BTreeMap::new();
+            let mut extra: BTreeMap<String, Vec<[u64; 2]>> = BTreeMap::new();
             for (id, m) in &st.counters {
                 for (h, b) in m {
+                    if b.extra > 0 {
+                        extra.entry(id.clone()).or_default().push([*h, b.extra]);
+                    }
                     if b.expected > 0 {
                         expected.entry(id.clone()).or_default().push([*h, b.expected]);
                     }
@@ -1345,7 +1383,7 @@ impl Tracker {
                     }
                 }
             }
-            let saved = Saved { v: 1, seq: st.seq, counters, problems: st.problems.clone(), expected, kinds };
+            let saved = Saved { v: 1, seq: st.seq, counters, problems: st.problems.clone(), expected, kinds, extra };
             st.saved_ms = now;
             st.dirty = false;
             serde_json::to_vec(&saved).map_err(std::io::Error::other)?
@@ -1445,6 +1483,7 @@ mod tests {
             ],
             expected: BTreeMap::from([("geocoding".to_string(), vec![[hour, 2]])]),
             kinds: BTreeMap::new(),
+            extra: BTreeMap::new(),
         };
         v.write_file(&data.join(FILE), LABEL, &serde_json::to_vec(&saved).unwrap()).unwrap();
         let t = Tracker::open(&data, v);

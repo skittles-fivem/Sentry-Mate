@@ -9,10 +9,11 @@ The Stream Deck keys lagged about a minute behind the car, because they read Sen
 SMO's minute-long logs. Now the SMO streams the CAN frames those keys read, as it sees them, and Sentry Mate keeps
 them in **RAM only**. They are never stored, never in the Now or the history, and the logs upload as before.
 
-- **SMO** (`log/LiveFeed.kt`): its own **Live link** setting (Servers → Live stream (Stream Deck)), separate from the
-  upload servers. Sentry Mate makes no live links any more (the car's Live stream switch and its upload token replace
-  them), so the app has to stream with the server's upload token: an app that still streams to a live link gets
-  `401 bad_token`.
+- **SMO** (`log/LiveFeed.kt`): every **Sentry Mate** upload server also gets the live stream, with its own address,
+  certificate pin and upload token, whenever the car's Live stream switch is on in Sentry Mate (`404 live_off` while
+  it is off: shown as off, not a problem, asked again every minute). There is no Live link setting and no live token.
+  Sentry Mate makes no live links any more (the car's Live stream switch and its upload token replace them), so the
+  SMO build has to be `aeada22` or later: `1d862e0` streams only to a pasted live link and gets `401 bad_token`.
   - `GET /api/can/live` names the message ids to send.
   - Then one chunked `POST /api/can/live` of candump lines, on buses 0/1 only.
   - A message is sent when its bytes change, at most every 100 ms (`liveMinMs`) and at least once a second.
@@ -49,7 +50,9 @@ Still from the logs:
 ## Where it is
 
 Branch `claude/youthful-hamilton-t25tx3` in both repos (not merged to `main`):
-- **SMO:** `1d862e0` (live stream).
+- **SMO:** `1d862e0` (live stream, to a pasted live link: it no longer works with this server) and, on SMO's `main`,
+  `aeada22` (every Sentry Mate upload server streams with its own address, pin and upload token): the build to test
+  with.
 - **Sentry-Mate:** `1dd19ab` (live links, intake, deck, plugin, UI), `7994fad` (the five fixes: charge word,
   two-way state, live charge figures, stop → back to the Now, a value going not available → none), then the
   review's fixes.
@@ -58,7 +61,7 @@ Tested in the cloud, never on the car or a real Stream Deck:
 - **Sentry Mate:** clippy clean; the timeline, engine, ingest and web tests pass, including end-to-end tests that
   send DBC-encoded frames to the live view and read `deck/now` and `deck/live`. The dev-server tests (570) pass.
   The Stream Deck plugin tests (34) and the shared UI tests (277) pass.
-- **SMO:** all 203 unit tests pass, `LiveFeedTest` among them (a local TLS server: the link, the asked-for ids only,
+- **SMO:** all 203 unit tests pass, `LiveFeedTest` among them (a local TLS server: the link, then built from the upload server's address, pin and token, the asked-for ids only,
   sent at once, the change/interval/refresh rules, reconnects, a refused token, a wrong pin).
 - An independent review of `7994fad` (4 lenses, each finding put to 3 skeptics) confirmed 5 bugs, all fixed in the
   next Sentry-Mate commit on the branch, each with a test that fails without its fix:
@@ -68,8 +71,9 @@ Tested in the cloud, never on the car or a real Stream Deck:
   - values blanking when frames come again after a pause;
   - a new Now right after the stream stops answered from the kept answer.
 
-**No SMO APK has this yet.** CI (`.github/workflows/build.yml`) builds and publishes `build-N` only on pushes to
-`main`. Either merge the branch into `main`, or build it locally (below).
+**No SMO APK of `1d862e0` has this.** CI (`.github/workflows/build.yml`) builds and publishes `build-N` only on pushes
+to `main`. SMO `aeada22` is on SMO's `main`: take the `build-N` of a push at or after it, or build it locally (below).
+Sentry Mate's own branch is not merged to `main`.
 
 ## Run a test Sentry Mate on this PC (web 600, upload/live 700)
 
@@ -117,8 +121,8 @@ A separate server with its own data, so the owner's real Sentry Mate is not touc
    - In the SMO add the test server as an extra upload server (More upload servers, type Sentry Mate, address
      `https://<PC IP>:700/api/can/logs`, the token, the certificate SHA-256).
    - Wait for one log (about a minute).
-6. Settings → Cars → the car → Uploads, tokens and keys → **Live stream** → turn the car's live stream on (an app that streams with its upload
-   token needs nothing more).
+6. Settings → Cars → the car → Uploads, tokens and keys → **Live stream** → turn the car's live stream on (nothing to paste
+   into the SMO: it streams with the upload server's own address, pin and token, from SMO `aeada22`).
 7. Settings → Integrations → **Stream Deck** → make a link for the car, and download the plugin (1.2.0.0).
 
 Allow ports 600 and 700 in the Windows firewall for the private network. Forward 700 on the router only for
@@ -133,8 +137,9 @@ internet. Never forward 600.
   (DEV USB-C port, or adb over Wi-Fi).
 - **Or merge to `main`**, and the app's updater installs the next `build-N`.
 
-Then in the app: Servers → **Live stream (Stream Deck)** → Apply & restart (an app that has a live link set has to
-stream with the upload token instead: Sentry Mate makes no live links any more). The status screen shows a `live :` line (streaming, frames and data sent, or why not).
+Then in the app: add the test server as a Sentry Mate upload server and Apply & restart. There is no live link to paste:
+the **Live stream (Stream Deck)** section only has "Fastest per value" and "Live stream only on Wi-Fi", and the server's
+card on the Status tab has the Live line (streaming, frames and data sent, off in Sentry Mate, or why not). The app's own help text there still names the old place (Settings → Integrations → Live links) for the switch: it is on the car's page now.
 
 ## What to check on the car
 
@@ -145,7 +150,7 @@ stream with the upload token instead: Sentry Mate makes no live links any more).
   - Back in P: Parked, and the driving-only keys blank.
   - Plug in: Charging, charge power, time to full, still to add.
   - Charge complete: Parked, the charge figures blank.
-- Turn the car's live stream off (Settings → Cars → the car → Live stream, or in the app, or stop the server): within about 6 s the keys show the Now's values again.
+- Turn the car's live stream off (Settings → Cars → the car → Live stream, or stop the server): within about 6 s the keys show the Now's values again.
 - Data use: the `live :` line shows bytes sent. If too much on mobile data, raise "Fastest per value" or tick "Live
   stream only on Wi-Fi".
 

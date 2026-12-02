@@ -514,6 +514,106 @@ async fn a_can_bridge_s_kinds_of_errors_found_in_a_later_hour_go_with_the_errors
     );
 }
 
+/// Errors with no log of the week to blame (a log left out that never counted as an arrival, such as an import) are
+/// tries of their own in the hour they were found, and logs that arrive in that hour later stack on top of them
+/// instead of being taken in as those tries: 3 errors then 3 good logs in an hour are 6 tries, 3 of them ok.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_can_bridge_s_errors_with_no_log_to_blame_keep_their_tries_when_logs_arrive_in_the_hour_later() {
+    let t = setup_with(true).await;
+    let mut admin = t.s.admin().await;
+    let key = "k0000000000000001";
+    let c = t.tokens.as_ref().unwrap().contacts();
+    let app = &t.s.app;
+    let now = app.now();
+    let h0 = now - now % HOUR_MS;
+    // the first look takes the car's numbers in (none yet)
+    web::resources::overview::upkeep(app);
+
+    // 3 logs are left out and none arrived in the week: 3 tries of their own, 3 errors, in this hour
+    let mut m = engine::records::CarMeta { decoded: 0, holes: 3, ..Default::default() };
+    m.holes_by.insert("failed_check".into(), 3);
+    engine::records::put_car_meta(t._engine.db(), 1, &m).unwrap();
+    web::resources::overview::upkeep(app);
+    assert_eq!(app.overview.sum("smo:c1", h0, h0 + HOUR_MS - 1), (3, 0, 3));
+
+    // 3 good logs arrive later in the same hour: they are 3 more tries, ok, not the 3 tries of the errors
+    for i in 0..3 {
+        c.log_arrived_at(key, h0 + 5_000 + i);
+    }
+    web::resources::overview::upkeep(app);
+    assert_eq!(app.overview.sum("smo:c1", h0, h0 + HOUR_MS - 1), (6, 3, 3));
+    // a look again counts nothing twice
+    web::resources::overview::upkeep(app);
+    assert_eq!(app.overview.sum("smo:c1", h0, h0 + HOUR_MS - 1), (6, 3, 3));
+
+    let smo = conn(&overview(&mut admin).await, "smo:c1");
+    assert_eq!(smo["hourly"][23], json!({ "hour_ms": h0, "count": 6, "errors": 3 }), "{smo}");
+    assert_eq!(
+        (smo["day"]["count"].clone(), smo["day"]["ok"].clone(), smo["day"]["errors"].clone()),
+        (json!(6), json!(3), json!(3)),
+        "{smo}"
+    );
+    assert_eq!(smo["day"]["success_pct"], json!(50.0), "{smo}");
+    assert_eq!(smo["week"]["count"], json!(6), "{smo}");
+}
+
+/// Errors that are old logs worked on again (a key changed, a repair, a rehome: logs decoded before are left out now)
+/// are no logs that arrived since, so they are not put on the hours of good uploads: they are tries of their own in the
+/// hour they were found. Logs that arrive and are left out after that are put on the arrival hours as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_can_bridge_s_logs_worked_on_again_do_not_turn_the_good_uploads_of_earlier_hours_red() {
+    let t = setup_with(true).await;
+    let mut admin = t.s.admin().await;
+    let key = "k0000000000000001";
+    let c = t.tokens.as_ref().unwrap().contacts();
+    let app = &t.s.app;
+    let now = app.now();
+    let h0 = now - now % HOUR_MS;
+    // 6 logs arrived: 4 two hours ago and 2 an hour ago; the first look takes the car's numbers in (none yet)
+    for (ago, n) in [(2u64, 4u64), (1, 2)] {
+        for i in 0..n {
+            c.log_arrived_at(key, h0 - ago * HOUR_MS + 1_000 + i);
+        }
+    }
+    web::resources::overview::upkeep(app);
+    // the engine works through them all, none left out
+    let mut m = engine::records::CarMeta { decoded: 6, ..Default::default() };
+    engine::records::put_car_meta(t._engine.db(), 1, &m).unwrap();
+    web::resources::overview::upkeep(app);
+    assert_eq!(app.overview.sum("smo:c1", h0 - 23 * HOUR_MS, h0 + HOUR_MS - 1), (6, 6, 0));
+
+    // a key is changed and 4 of the logs decoded before are left out now: the logs worked on are the same 6, so no
+    // log arrived that these could be; the hours of the good uploads stay, and the 4 are tries of this hour
+    m.decoded = 2;
+    m.holes = 4;
+    m.holes_by.insert("failed_check".into(), 4);
+    engine::records::put_car_meta(t._engine.db(), 1, &m).unwrap();
+    web::resources::overview::upkeep(app);
+    assert_eq!(app.overview.sum("smo:c1", h0 - 2 * HOUR_MS, h0 - HOUR_MS - 1), (4, 4, 0));
+    assert_eq!(app.overview.sum("smo:c1", h0 - HOUR_MS, h0 - 1), (2, 2, 0));
+    assert_eq!(app.overview.sum("smo:c1", h0, h0 + HOUR_MS - 1), (4, 0, 4));
+    let smo = conn(&overview(&mut admin).await, "smo:c1");
+    assert_eq!(
+        (smo["day"]["count"].clone(), smo["day"]["ok"].clone(), smo["day"]["errors"].clone()),
+        (json!(10), json!(6), json!(4)),
+        "{smo}"
+    );
+    assert_eq!(smo["day"]["by_kind"], json!([{ "kind": "failed_check", "count": 4, "link": "/cars/c1/health" }]));
+
+    // 2 more logs arrive this hour and 1 of them is left out: new logs are put on the arrival hours as before, here
+    // this hour, whose 4 tries of its own and 2 arrivals are 6 tries
+    for i in 0..2 {
+        c.log_arrived_at(key, h0 + 5_000 + i);
+    }
+    m.decoded = 3;
+    m.holes = 5;
+    m.holes_by.insert("failed_check".into(), 5);
+    engine::records::put_car_meta(t._engine.db(), 1, &m).unwrap();
+    web::resources::overview::upkeep(app);
+    assert_eq!(app.overview.sum("smo:c1", h0, h0 + HOUR_MS - 1), (6, 1, 5));
+    assert_eq!(app.overview.sum("smo:c1", h0 - 23 * HOUR_MS, h0 + HOUR_MS - 1), (12, 7, 5));
+}
+
 /// A car marked sold has no CAN Bridge row (no state, count or problem on the Connections table), so a quiet bridge
 /// of a sold car is no open problem; a car marked not sold has its row again.
 #[tokio::test(flavor = "multi_thread")]
