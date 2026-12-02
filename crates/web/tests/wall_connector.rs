@@ -1920,6 +1920,128 @@ async fn the_car_found_before_is_the_car_when_the_first_part_of_its_split_charge
     w.svc.stop();
 }
 
+/// A car that only the car found before tells, with a charge of its own (the charge whose first part is missing, or
+/// one of two alike charges the car found before settles), shown while the session has just ended, is kept by the
+/// upkeep once the session settled (two hours after it ended), not lost then: the reads stop using the car found
+/// before at that moment, so the upkeep must still count it, and it keeps nothing before the session settled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_car_only_the_car_found_before_tells_is_kept_with_its_charge_when_the_session_settles() {
+    const H: u64 = 3_600_000;
+    const M: u64 = 60_000;
+    let w = world().await;
+    let other = second_car(&w);
+    let home = add_home(&w);
+    let a = format!("c{}", w.car);
+    let day = (accounts::system_clock())() - 3 * H;
+    let c = w
+        .svc
+        .add(wallconnector::Draft {
+            name: "Garage".into(),
+            host: "127.0.0.1".into(),
+            cars: vec![],
+            place: Some(home.id),
+        })
+        .unwrap();
+    let kept = |w: &World, start: u64| {
+        let s = w.svc.sessions(&c.id).unwrap().into_iter().find(|s| s.id == start).unwrap();
+        (s.car, s.auto_car)
+    };
+    let mut admin = w.s.admin().await;
+    let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - H, day + 6 * H);
+
+    // 2 hours, 15 kWh from the wall; the first car was found for it while it went on; its charge is the second hour
+    // only (the first part was lost with a restart)
+    w.svc.store().put_session(&wall_session_at(&c.id, day, 2, 15.0, 32.0)).unwrap();
+    assert!(w.svc.note_auto(&c.id, day, w.car).unwrap());
+    w.db.upsert(w.car, &[home_charge(w.car, home.id, day + H, 1, 2.0)]).unwrap();
+    assert_eq!(picks(&mut admin, &q).await, vec![(day, json!(a), json!("auto"), Value::Null)]);
+    // not settled yet (the session ended at day + 2 h): nothing is kept
+    web::resources::wall_connector::remember_cars_at(&w.s.app, day + 4 * H - M);
+    assert_eq!(kept(&w, day), (None, Some(w.car)));
+    // settled: the car is kept, with the charge that tells it
+    web::resources::wall_connector::remember_cars_at(&w.s.app, day + 4 * H);
+    assert_eq!(kept(&w, day), (Some(w.car), None));
+    let item = admin.get(&q).await.json()["items"][0].clone();
+    assert_eq!((item["car"].clone(), item["car_by"].clone()), (json!(a), json!("auto")), "{item}");
+    assert_eq!(item["pack_kwh"], 2.0, "{item}");
+    assert_eq!(item["charge"], json!((day + H).to_string()), "{item}");
+
+    // two cars with the same charge of the same session: the car found before settles the tie while the session has
+    // just ended, and is kept once it settled
+    let day = day + 10 * H;
+    w.svc.store().put_session(&wall_session_at(&c.id, day, 2, 15.0, 32.0)).unwrap();
+    w.db.upsert(w.car, &[home_charge(w.car, home.id, day, 2, 13.8)]).unwrap();
+    w.db.upsert(other, &[home_charge(other, home.id, day, 2, 13.8)]).unwrap();
+    let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - H, day + 6 * H);
+    assert_eq!(picks(&mut admin, &q).await, vec![(day, Value::Null, json!("unknown"), json!("several"))]);
+    assert!(w.svc.note_auto(&c.id, day, w.car).unwrap());
+    // (the reads' clock is the real one, so the session has just ended for them: the car found before settles the tie)
+    assert_eq!(picks(&mut admin, &q).await, vec![(day, json!(a), json!("auto"), Value::Null)]);
+    web::resources::wall_connector::remember_cars_at(&w.s.app, day + 4 * H - M);
+    assert_eq!(kept(&w, day), (None, Some(w.car)));
+    web::resources::wall_connector::remember_cars_at(&w.s.app, day + 4 * H);
+    assert_eq!(kept(&w, day), (Some(w.car), None));
+    w.svc.stop();
+}
+
+/// A car marked sold is a candidate for the sessions that began before its sale ended (its charges tell their car, and
+/// the upkeep keeps it), not for the later ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sold_car_is_still_a_candidate_for_the_sessions_before_its_sale() {
+    const H: u64 = 3_600_000;
+    const DAY: u64 = 86_400_000;
+    let w = world().await;
+    let sold = second_car(&w);
+    let home = add_home(&w);
+    let b = format!("c{sold}");
+    // 2026-05-28; the car is sold on 2026-06-10
+    let before = 1_780_000_000_000u64;
+    let after = before + 20 * DAY;
+    let c = w
+        .svc
+        .add(wallconnector::Draft {
+            name: "Garage".into(),
+            host: "127.0.0.1".into(),
+            cars: vec![],
+            place: Some(home.id),
+        })
+        .unwrap();
+    let mut admin = w.s.admin().await;
+    let r = admin
+        .patch(&format!("/api/v1/cars/{b}"), json!({ "version": 1, "sold": true, "sold_date": "2026-06-10" }))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    for start in [before, after] {
+        w.svc.store().put_session(&wall_session_at(&c.id, start, 2, 15.0, 32.0)).unwrap();
+        w.db.upsert(sold, &[home_charge(sold, home.id, start + 60_000, 2, 13.8)]).unwrap();
+    }
+    let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", before - H, after + 6 * H);
+    let got = picks(&mut admin, &q).await;
+    assert_eq!(
+        got,
+        vec![
+            (before, json!(b), json!("auto"), Value::Null),
+            (after, Value::Null, json!("unknown"), json!("no_charge")),
+        ]
+    );
+    let item = admin.get(&q).await.json()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["start_ms"] == before)
+        .cloned()
+        .unwrap();
+    assert_eq!(item["charge"], json!((before + 60_000).to_string()), "{item}");
+    assert_eq!(item["pack_kwh"], 13.8, "{item}");
+    // the upkeep keeps the sold car for the session before its sale, nothing for the one after
+    web::resources::wall_connector::remember_cars_at(&w.s.app, before + 4 * H);
+    let car_of = |start: u64| w.svc.sessions(&c.id).unwrap().into_iter().find(|s| s.id == start).unwrap().car;
+    assert_eq!(car_of(before), Some(sold));
+    web::resources::wall_connector::remember_cars_at(&w.s.app, after + 4 * H);
+    assert_eq!(car_of(after), None);
+    w.svc.stop();
+}
+
 /// A connector that stays out of reach after a restart keeps the session the store held open as its status (it was
 /// read a minute before the restart), but the cars charging now are laid over it only while the connector's reading
 /// of it is current: later, no car's Now says who is on it, and none is written down for it (a car charging while the

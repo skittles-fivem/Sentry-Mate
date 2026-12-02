@@ -512,6 +512,13 @@ pub fn is_sold(e: &Engine, car: CarId) -> bool {
     owner(e, car).is_ok_and(|o| o.sold)
 }
 
+/// When an admin marked the car sold: `None` while it is not; else the day typed (`YYYY-MM-DD`), itself `None` when
+/// no day was typed.
+pub fn sold_on(e: &Engine, car: CarId) -> Option<Option<String>> {
+    let o = owner(e, car).ok()?;
+    o.sold.then_some(o.sold_date)
+}
+
 fn owner(e: &Engine, car: CarId) -> QResult<Owner> {
     Ok(records::get(e.db(), NS, &owner_key(car))?.unwrap_or_default())
 }

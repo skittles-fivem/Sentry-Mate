@@ -8,8 +8,9 @@
 //! no position, or a connector without a place: a place not known), and for a session going on their live values;
 //! one car is it, of several the only one known to be at the place or the clear best match of coverage, power and
 //! energy, else an unknown car's (with why). A DC charge is never a Wall Connector's. One car is never given to
-//! sessions of two connectors at once. A car marked sold is never one of the cars looked for (its charges and live
-//! values tell no session's car; an admin's word and a car kept before still name it, with its charges). The car found for a session going on
+//! sessions of two connectors at once. A car marked sold is never one of the cars looked for by its live values, nor
+//! for a session that began after the day it was sold (its charges tell no such session's car; with no day typed,
+//! none); an admin's word and a car kept before still name it, with its charges. The car found for a session going on
 //! is written down as it is found ([`remember`]), so that a restart does not lose it: it is the car again only where
 //! the charges and live values tell none (or several alike including it) and no charge of that car that belongs to the
 //! session speaks against it, and better evidence changes it. It is so only for a session going on or one that ended
@@ -411,6 +412,19 @@ fn prior_applies(s: &Session, now_ms: u64) -> bool {
     s.end_ms.is_none_or(|end| end.saturating_add(SETTLE_MS) > now_ms)
 }
 
+/// From when a car marked sold is no candidate for a session: sessions that begin at or after the returned moment (the
+/// end of the day it was sold, in the car's time zone). `None` while the car is not sold; `Some(0)` when no day was
+/// typed (nothing says which sessions it charged: none), or one that is not a date.
+fn sold_from(e: &Engine, car: CarId) -> Option<u64> {
+    let day = engine::query::fleet::sold_on(e, car)?;
+    let zone = e.db().car(car).ok().flatten().map(|c| c.time_zone).unwrap_or_else(|| "UTC".into());
+    let end = day
+        .and_then(|d| chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok())
+        .and_then(|d| d.succ_opt())
+        .map(|d| engine::tz::start_of(d, engine::tz::zone(&zone)));
+    Some(end.unwrap_or(0))
+}
+
 /// Whether the connector's reading of `open` (its open session, as the poller has it) is current at `now_ms`: its last
 /// reading is no older than a gap. A connector that stays out of reach (a restart with the connector away, Wi-Fi
 /// down) keeps its last session as its status for as long as it is silent, but who charges now tells nothing of it.
@@ -470,6 +484,22 @@ pub(super) fn attributed(
     to: u64,
     now_ms: u64,
 ) -> Vec<Attributed> {
+    attributed_as(e, svc, only, from, to, now_ms, false)
+}
+
+/// [`attributed`], and with `settling` (the upkeep deciding which car to keep: [`remember`]) the car found for a
+/// session before counts whatever its age: a car is kept only once the session is older than [`SETTLE_MS`], when
+/// [`prior_applies`] no longer holds, so a car that only the car found before tells (a charge with a part missing, a tie
+/// it settles) would never be kept otherwise.
+fn attributed_as(
+    e: &Engine,
+    svc: &WallConnectorService,
+    only: Option<&str>,
+    from: u64,
+    to: u64,
+    now_ms: u64,
+    settling: bool,
+) -> Vec<Attributed> {
     let all_cars = engine::query::all_cars(e).unwrap_or_default();
     let places = e.places();
     let near = |s: &Session, from: u64, to: u64| s.start_ms < to && s.end_ms.unwrap_or(s.last_ms) >= from;
@@ -487,9 +517,18 @@ pub(super) fn attributed(
         if sessions.is_empty() {
             continue;
         }
-        // (a car marked sold is never a candidate: an admin's word, or a car kept before, still names one)
+        // (a car marked sold is a candidate only for the sessions that began before its sale ended: its charges of
+        // those still tell their car, as they did before; its live values never do, they are stale. An admin's word, or
+        // a car kept before, still names one)
         let named = if c.cars.is_empty() { &all_cars } else { &c.cars };
-        let cands: Vec<CarId> = named.iter().copied().filter(|car| !engine::query::fleet::is_sold(e, *car)).collect();
+        let sold: Vec<(CarId, u64)> = named.iter().filter_map(|&car| Some((car, sold_from(e, car)?))).collect();
+        let cands_for = |s: &Session| -> Vec<CarId> {
+            named
+                .iter()
+                .copied()
+                .filter(|car| sold.iter().find(|x| x.0 == *car).is_none_or(|x| s.start_ms < x.1))
+                .collect()
+        };
         let (lo, hi) = (
             sessions.iter().map(|s| s.start_ms).min().unwrap_or(from),
             sessions.iter().map(|s| s.end_ms.unwrap_or(s.last_ms)).max().unwrap_or(to),
@@ -511,6 +550,7 @@ pub(super) fn attributed(
                 // kept when it ended
                 (Some(car), of(Some(car)), How::Auto)
             } else {
+                let cands = cands_for(s);
                 let mut found = cases(s, &sessions, &chs, &cands);
                 if s.is_open() && st.session.as_ref().is_some_and(|o| o.id == s.id && live_is_current(o, now_ms)) {
                     // a session going on: the cars that charge now say it at once, beside their charges so far (only
@@ -531,10 +571,12 @@ pub(super) fn attributed(
                 }
                 // (not once the session ended and its charges had time to come in, nor when a charge of that car at
                 // another place belongs to the session: it was away then)
-                let prior =
-                    s.auto_car.filter(|_| prior_applies(s, now_ms)).filter(|car| cands.contains(car)).filter(|car| {
-                        !away.iter().any(|(ch, _)| ch.car == *car && belongs(s, ch, &sessions).is_some())
-                    });
+                // (the upkeep settling which car to keep takes it whatever the session's age: see `attributed_as`)
+                let prior = s
+                    .auto_car
+                    .filter(|_| settling || prior_applies(s, now_ms))
+                    .filter(|car| cands.contains(car))
+                    .filter(|car| !away.iter().any(|(ch, _)| ch.car == *car && belongs(s, ch, &sessions).is_some()));
                 open.push(Open { at: out.len(), found, prior });
                 (None, (None, Vec::new(), false), How::Unknown)
             };
@@ -574,10 +616,13 @@ pub(super) fn attributed(
 /// found ([`attributed`]): from then on it no longer follows the cars' charges (a charge dated again by a rebuild
 /// does not move it). An admin's word still wins, and taking it back ("work it out again") lets it be found again.
 /// The car found for a session still going on is written down too, without being kept (`auto_car`, used by `pick`).
+/// The car found before counts here whatever the session's age (`attributed_as`): a car only it tells, with its
+/// charge (a charge with a part missing, a tie it settles), is kept once the session settled, when a read no longer
+/// uses it.
 /// The server's upkeep, every minute, off the async threads.
 pub fn remember(e: &Engine, svc: &WallConnectorService, now_ms: u64) {
     let from = now_ms.saturating_sub(REMEMBER_FOR_MS);
-    for a in attributed(e, svc, None, from, now_ms + 1, now_ms) {
+    for a in attributed_as(e, svc, None, from, now_ms + 1, now_ms, true) {
         let s = &a.session;
         // a session going on: the car found is written down as it is (not kept: it may still change), so that a restart
         // does not lose it
