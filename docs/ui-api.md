@@ -295,7 +295,7 @@ A car's CAN Bridge streams the car's values here as each CAN frame is seen, for 
 
 | Resource | Methods | Fields and notes | Pages |
 |---|---|---|---|
-| LiveStreams | | `{ streams: [{ car: { id, name }, since_ms, last_frame_ms }] }`: the cars the admin sees whose live stream is on (a car missing from `streams` is off); `last_frame_ms` is when the car's newest live frame arrived (from the live view in memory; null after 10 minutes without one). | |
+| LiveStreams | | `{ streams: [{ car: { id, name }, since_ms, last_frame_ms, age_ms }] }`: the cars the admin sees whose live stream is on (a car missing from `streams` is off); `last_frame_ms` is when the car's newest live frame arrived (from the live view in memory; null after 10 minutes without one) and `age_ms` how long ago that was by the server's own clock (null with it), so a page never compares `last_frame_ms` with its own clock. The car's page asks again about every 3 seconds while it is open, on screen and the stream is on, and draws only the state ("Nothing received yet", "Streaming now" for a frame in the last 10 seconds, "Last frame ..."). | |
 | `/api/v1/integrations/live-links` | GET (admin) | GET LiveStreams. | Settings: Cars |
 | `/api/v1/integrations/live-links/{car}` | PATCH (admin) | PATCH `{ stream: true \| false, confirm_password, code? }` (the password only to turn it on) turns the car's live stream on or off and answers LiveStreams (`409 car_sold` to turn on one of a sold car); off ends a stream of its upload tokens at its next frames. The same state again changes nothing and writes no entry. | Settings: Cars |
 

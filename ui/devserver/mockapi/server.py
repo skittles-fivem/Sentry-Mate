@@ -245,6 +245,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.send(405, b"", None, {"Allow": "POST"}, api=True)
                 return self.send(200, json_bytes({"build": self.app.new_build()}), "application/json; charset=utf-8",
                                  api=True)
+            if path == "/__dev/live-frame":  # the dev server only: a CAN frame of a car's live stream arrives now
+                if method != "POST":
+                    return self.send(405, b"", None, {"Allow": "POST"}, api=True)
+                try:
+                    out = resources.live_links.dev_frame(self.app, self.read_body())
+                except ApiError as e:
+                    return self.send_error_obj(e)
+                return self.send(200, json_bytes(out), "application/json; charset=utf-8", api=True)
             if path.startswith("/api/"):
                 return self.api(method, path, parts.query)
             # a file under a build's address (/_v/<build>/core/app.js): the file of that path now, as the real

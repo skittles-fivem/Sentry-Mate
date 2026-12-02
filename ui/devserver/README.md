@@ -71,6 +71,11 @@ Every answer names the build of the interface in `X-Sentry-Mate-Build`, as the r
 tab open across it loads its next page in full (`ui/tools/server-update.test.js`). A file under a build's address
 (`/_v/<build>/core/app.js`) is the file of that path now, as the real server answers a tab loaded before an update.
 
+`POST /__dev/live-frame` `{ car, age_ms? }` (the dev server only, no sign-in) stands for a CAN frame of a car's live stream
+arriving `age_ms` ago (default now): the car's entry in `GET /integrations/live-links` then has `last_frame_ms` and
+`age_ms` (by the server's clock; both null again 10 minutes later or once the stream is turned off). `409 live_off` while
+the car's stream is off (`ui/tools/live-feed.test.js`).
+
 ### Signing in
 
 Unless `--signed-out` is given, the first request without a session cookie signs in the default account

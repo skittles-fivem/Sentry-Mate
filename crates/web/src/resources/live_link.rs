@@ -3,8 +3,9 @@
 //! then).
 //!
 //! - `GET /api/v1/integrations/live-links` (admin): the live streams that are on, of the cars the admin sees
-//!   (`{ car: { id, name }, since_ms, last_frame_ms }`; `last_frame_ms`: when the car's newest live frame arrived, from
-//!   its live view in memory).
+//!   (`{ car: { id, name }, since_ms, last_frame_ms, age_ms }`; `last_frame_ms`: when the car's newest live frame
+//!   arrived, from its live view in memory; `age_ms`: how long ago that was by the server's own clock, so a page that
+//!   polls this never compares `last_frame_ms` with its own clock; both `null` while nothing has arrived).
 //! - `PATCH /api/v1/integrations/live-links/{car}` `{ stream, confirm_password?, code? }` (admin; the password again
 //!   to turn it on): the car's live stream on or off. Off ends a stream of its upload tokens at its next frames.
 //!   Audited (`live-stream-enabled`, `live-stream-disabled`).
@@ -123,15 +124,16 @@ fn answer(app: &AppState, v: &Viewer) -> ApiResult<Value> {
     let seen = |car: &str| ids::parse_car(car).filter(|c| app.car_exists(*c) && v.sees(*c));
     // when the car's newest live frame arrived (its live view, memory only: none after 10 minutes without one)
     let engine = app.service::<Engine>().ok();
-    let last = |car: CarId| engine.as_ref().and_then(|e| e.live_can_now(car)).map(|n| n.arrived_ms);
+    let last = |car: CarId| engine.as_ref().and_then(|e| e.live_can_now(car)).map(|n| (n.arrived_ms, n.age_ms));
     let streams: Vec<Value> = app
         .live_streams
         .streams()?
         .into_iter()
         .filter_map(|o| {
             let car = seen(&o.car)?;
+            let (arrived, age) = last(car).unzip();
             Some(json!({ "car": { "id": o.car, "name": app.car_name(car) }, "since_ms": o.since_ms,
-                         "last_frame_ms": last(car) }))
+                         "last_frame_ms": arrived, "age_ms": age }))
         })
         .collect();
     Ok(json!({ "streams": streams }))

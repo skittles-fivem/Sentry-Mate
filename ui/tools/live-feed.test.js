@@ -4,7 +4,10 @@
 // section on Settings: Integrations any more, and the old address of it (?tab=live, #live-links) goes to the car's page.
 // A sold car's switch is disabled with a note (and the server refuses to turn it on) unless its stream is on, when it stays
 // enabled to be turned off. An admin of some cars gets their own
-// cars alone. The older live links are gone: nothing to make, no links in the answer.
+// cars alone. The older live links are gone: nothing to make, no links in the answer. The state follows the stream by
+// itself: with the switch on and no frame it says "Nothing received yet"; when frames arrive (the dev server's
+// POST /__dev/live-frame) it flips to "Streaming now", and to "Last frame ..." once the newest is older, from the
+// server's `age_ms`, polled every 3 s, with no reload and only the state cell drawn again.
 // Run: node --test ui/tools/live-feed.test.js. `PACKS=a,b` runs only those. Skipped when Playwright is not installed.
 'use strict';
 
@@ -101,6 +104,21 @@ for (const pack of PACKS) {
       await page.waitForFunction(() => document.querySelector('#ll-stream-c1')?.checked
         && document.querySelector('label[for="ll-stream-c1"]')?.textContent === 'Enabled');
       assert.deepEqual(await sw(page, 'c1'), { checked: true, disabled: false, label: 'Enabled', state: 'Nothing received yet' });
+
+      // frames arrive (the dev server's stand-in for the CAN Bridge streaming): the state flips by itself, no reload,
+      // and only the state cell is drawn again (the switch is the very element it was)
+      await page.evaluate(() => { window.__noReload = 1; document.querySelector('#ll-stream-c1').__same = 1; });
+      const frame = (data) => every.request.post(`${server.origin}/__dev/live-frame`, { data });
+      assert.equal((await frame({ car: 'c1' })).status(), 200);
+      await page.waitForFunction(() => /Streaming now/.test(document.querySelector('#live-stream .ll-state')?.textContent || ''), null, { timeout: 15000 });
+      assert.deepEqual(await page.evaluate(() => [window.__noReload, document.querySelector('#ll-stream-c1').__same]), [1, 1], `${pack}: no reload, the switch was not drawn again`);
+      // and the other way: the newest frame is older than 10 s by the server's clock
+      assert.equal((await frame({ car: 'c1', age_ms: 120000 })).status(), 200);
+      await page.waitForFunction(() => /^Last frame /.test(document.querySelector('#live-stream .ll-state')?.textContent || ''), null, { timeout: 15000 });
+      assert.match((await sw(page, 'c1')).state, /^Last frame 2 min/, `${pack}: the age is the server's`);
+      assert.equal((await frame({ car: 'c1', age_ms: 0 })).status(), 200);
+      await page.waitForFunction(() => /Streaming now/.test(document.querySelector('#live-stream .ll-state')?.textContent || ''), null, { timeout: 15000 });
+
       const got = await streams(every, base);
       assert.deepEqual(got.streams.map((x) => x.car.id), ['c1']);
       assert.deepEqual(Object.keys(got), ['streams'], `${pack}: no links, address or pin in the answer`);

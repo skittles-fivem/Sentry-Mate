@@ -622,13 +622,26 @@ async function mountCar(ctx) {
   const liveError = (e) => (e?.code === 'no_such_car' ? 'There is no such car, or your account may not see it.'
     : e?.code === 'car_sold' ? 'A sold car is not read, so its live stream stays off.' : errText(e));
 
-  function liveState(on, last) {
-    if (last && Date.now() - last <= LIVE_NOW_MS) return pill('Streaming now', { tone: 'live' });
-    if (last) return h('span', { class: 'faint', title: dateTime(last, tz()) }, `Last frame ${ago(last)}`);
+  // The state is read from the server's own age of the newest frame (`age_ms`, by its clock), never from this
+  // browser's clock: a computer whose clock is off would show a stream that runs as stopped, or the other way round.
+  function liveState(on, s) {
+    const age = s?.age_ms ?? null;
+    if (age != null && age <= LIVE_NOW_MS) return pill('Streaming now', { tone: 'live' });
+    if (age != null) {
+      const last = s.last_frame_ms ?? null;
+      return h('span', { class: 'faint', title: last != null ? dateTime(last, tz()) : null }, `Last frame ${ago(ctx.api.now() - age)}`);
+    }
     return h('span', { class: 'faint' }, on ? 'Nothing received yet' : 'Off');
   }
 
+  // the state cell alone is repainted as the stream is polled (the switch, its focus and a dialog stay as they are)
+  let liveStateEl = null;
+  function paintLiveState() {
+    if (liveStateEl?.isConnected) replace(liveStateEl, liveState(!!liveOf(), liveOf()));
+  }
+
   function paintLive() {
+    liveStateEl = null;
     const sold = !!car().sold;
     const s = liveOf();
     const on = !!s;
@@ -644,7 +657,7 @@ async function mountCar(ctx) {
       control = h('div', { class: 'sc-live-row' },
         h('div', { class: 'switch-row si-switch' }, h('span', { class: 'switch' }, input, h('i', { 'aria-hidden': 'true' })),
           h('label', { for: id }, on ? 'Enabled' : 'Disabled')),
-        h('span', { class: 'll-state' }, liveState(on, s?.last_frame_ms ?? null)));
+        (liveStateEl = h('span', { class: 'll-state' }, liveState(on, s))));
     }
     replace(liveSlot, panel({ title: 'Live stream', icon: 'monitor', id: 'live-stream',
       side: S.live ? (on ? pill('On', { tone: 'live' }) : pill('Off')) : null },
@@ -682,7 +695,32 @@ async function mountCar(ctx) {
     S.live = got;
     keepFocus(liveSlot, paintLive);
     flash(on ? `The live stream of ${car().name} is enabled.` : `The live stream of ${car().name} is disabled.`);
+    pollLive();
   }
+
+  /* The state follows the stream by itself: while the page is open (not while the tab is hidden) and the car's
+     stream is on, the server is asked every few seconds when its newest frame arrived and how long ago that was.
+     Only the state cell is repainted, and only from a stream that is on in this page too (the switch is never moved
+     by a poll that crossed a change of the switch). */
+  const LIVE_POLL_MS = 3000;
+  let polling = false;
+  async function pollLive() {
+    if (!ctx.alive() || document.hidden || polling || !admin || !liveOf()) return;
+    polling = true;
+    try {
+      const got = await ctx.api.get('integrations/live-links');
+      const mine = got?.streams?.find((x) => x.car.id === cid);
+      const was = liveOf();
+      if (!ctx.alive() || !mine || !was) return;
+      was.last_frame_ms = mine.last_frame_ms ?? null;
+      was.age_ms = mine.age_ms ?? null;
+      paintLiveState();
+    } catch { /* the next poll tries again: the state shown stays */ } finally { polling = false; }
+  }
+  ctx.every(LIVE_POLL_MS, pollLive);
+  const liveSeen = () => { if (!document.hidden) pollLive(); };
+  document.addEventListener('visibilitychange', liveSeen);
+  ctx.onCleanup(() => document.removeEventListener('visibilitychange', liveSeen));
 
   /* ---- Time zone */
   const ZONES = (() => { try { return Intl.supportedValuesOf('timeZone'); } catch { return []; } })();

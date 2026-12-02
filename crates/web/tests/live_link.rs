@@ -127,6 +127,7 @@ async fn a_cars_upload_token_streams_live_only_while_its_cars_live_stream_is_on(
     assert_eq!(streams(&r.json()), vec!["c1"]);
     assert_eq!(r.json()["streams"][0]["car"]["name"], "Blue");
     assert_eq!(r.json()["streams"][0]["last_frame_ms"], Value::Null, "nothing streamed yet");
+    assert_eq!(r.json()["streams"][0]["age_ms"], Value::Null, "nothing streamed yet: no age either");
 
     // Blue's upload token opens Blue's live view; Red's opens nothing of Blue's (its own car's stream is off)
     let (s, b) = call(&p, "GET", &blue, "".into()).await;
@@ -152,6 +153,12 @@ async fn a_cars_upload_token_streams_live_only_while_its_cars_live_stream_is_on(
     assert!(p.engine.live_can_now(p.cars[1]).is_none(), "Red's view untouched");
     let v = admin.get(BASE).await.json();
     assert_eq!(v["streams"][0]["last_frame_ms"], json!(first.arrived_ms), "{v}");
+    // the server tells how long ago that was by its own clock (the page never compares with its clock)
+    let age = v["streams"][0]["age_ms"].as_u64().unwrap_or_else(|| panic!("age_ms is a number once a frame came: {v}"));
+    assert!(age < 5_000, "the frame just arrived: {v}");
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let later = admin.get(BASE).await.json()["streams"][0]["age_ms"].as_u64().unwrap();
+    assert!(later >= age + 50, "the age grows with the server's clock: {age} then {later}");
 
     // turned off: the stream ends at its next frames, which are not read
     let r = admin.patch(&on, json!({ "stream": false })).await;
