@@ -1435,6 +1435,41 @@ fn a_gps_layout_change_rebuilds_positions_only() {
     });
 }
 
+/// A GPS layout change that holds a day's Now writes it under the car's Now lock, as every other change of the Now:
+/// the live fast path, which takes that lock alone, cannot merge onto the older stored Now between the held Now being
+/// taken out and stored and have its newer write win over the day's.
+#[test]
+fn a_gps_layout_change_writes_the_days_now_under_the_now_lock() {
+    rt().block_on(async {
+        let k = kit();
+        let trip = Trip { a: 70, b: 250 };
+        for i in 0..2 {
+            send_smo(&k, i, trip).await;
+        }
+        for i in 2..5 {
+            send_internal_gps(&k, i, trip).await;
+        }
+        k.engine.idle().await;
+        let car = k.db.car_for_key(KEY).unwrap().unwrap();
+        let writes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let unlocked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (w, u) = (writes.clone(), unlocked.clone());
+        k.engine.now_write_hook_set(Some(Arc::new(move |e: &Engine, c: u32| {
+            w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if !e.now_lock_held_for_tests(c) {
+                u.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        })));
+        let layout: model::gps::GpsLayout = "lat 0|28@1- (1e-6,0); lon 28|28@1- (1e-6,16.777216)".parse().unwrap();
+        let job = k.engine.set_gps_layout(car, Some(layout)).unwrap().unwrap();
+        let done = job_done(&k, job.id).await;
+        assert_eq!(done.status, engine::JobStatus::Done, "{done:?}");
+        assert!(writes.load(std::sync::atomic::Ordering::SeqCst) > 0, "the day's held Now was not written");
+        assert_eq!(unlocked.load(std::sync::atomic::Ordering::SeqCst), 0, "written without the Now lock");
+        assert!(!k.engine.now_lock_held_for_tests(car), "the Now lock is let go after the write");
+    });
+}
+
 /// Saves in a row (a GPS layout set three times, the car's source order twice) are one rebuild of the car, and the
 /// same setting saved again while that one runs is one more after it, never one per save.
 #[test]

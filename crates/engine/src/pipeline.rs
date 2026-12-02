@@ -1239,14 +1239,24 @@ impl Engine {
         *lock(&self.inner.now_held) = on.then(std::collections::BTreeMap::new);
     }
 
-    /// Writes the cars' Now held ([`Engine::now_hold`]), as the last log's would have been, and holds on.
+    /// Writes the cars' Now held ([`Engine::now_hold`]), as the last log's would have been, and holds on. Each car's
+    /// Now is taken out of the held ones and stored under the car's Now lock, so the live path ([`Engine::note_now_live`],
+    /// which takes that lock alone) reads either the held Now or the stored one, never the older stored one while the
+    /// held one is on its way (its merge written first would win over the held Now, and the values of the day's
+    /// newest Now would be lost while their times, held with the day's records, stayed).
     pub(crate) fn now_write_held(&self) -> Result<()> {
-        let held = match lock(&self.inner.now_held).as_mut() {
-            Some(h) => std::mem::take(h),
+        let cars: Vec<CarId> = match lock(&self.inner.now_held).as_ref() {
+            Some(h) => h.keys().copied().collect(),
             None => return Ok(()),
         };
-        for now in held.into_values() {
-            self.inner.db.set_now(now)?;
+        for car in cars {
+            let l = self.now_lock(car);
+            let _now = lock(&l);
+            let held = lock(&self.inner.now_held).as_mut().and_then(|h| h.remove(&car));
+            if let Some(now) = held {
+                self.now_written(car);
+                self.inner.db.set_now(now)?;
+            }
         }
         Ok(())
     }
