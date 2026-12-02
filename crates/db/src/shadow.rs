@@ -44,6 +44,12 @@ pub struct ShadowReport {
     pub locked_bytes: u64,
 }
 
+/// A switch's copy made while the car was in use ([`Db::adopt_prepare`]), finished by [`Db::adopt_finish`].
+pub struct AdoptPrep {
+    mirror: Mirror,
+    from_rel: String,
+}
+
 /// How far a switch is ([`Db::adopt_car_with`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdoptProgress {
@@ -418,6 +424,16 @@ impl Db {
     /// [`Db::adopt_car`], telling `progress` the bytes copied as they go and when the swap starts (the copy's last
     /// pass done, the car's lock held: `progress` must not wait for the car).
     pub fn adopt_car_with(&self, car: CarId, shadow: &Db, progress: &dyn Fn(AdoptProgress)) -> Result<()> {
+        let prep = self.adopt_prepare(car, shadow, progress)?;
+        self.adopt_finish(car, shadow, prep, progress)
+    }
+
+    /// The first part of [`Db::adopt_car_with`], made while the car is in use (no lock of the car's held by the
+    /// caller, nor taken here but the shadow's own): the newest copy of the series the shadow does not make (every
+    /// stream but SMO's) and the files put aside, put in the shadow. The shadow may be written meanwhile and after
+    /// (its own SMO series, its tables): [`Db::adopt_finish`] copies again only what changed in the car's folder
+    /// since, under the car's lock, then swaps the folders.
+    pub fn adopt_prepare(&self, car: CarId, shadow: &Db, progress: &dyn Fn(AdoptProgress)) -> Result<AdoptPrep> {
         let from_rel = shadow
             .data_dir()
             .strip_prefix(self.data_dir())
@@ -427,6 +443,42 @@ impl Db {
         if !shadow_name_ok(&from_rel) {
             return Err(Error::invalid("a shadow is a folder of the data folder named with a dot first"));
         }
+        let ctx = &self.inner.ctx;
+        let (real, new) = (self.car_dir(car), shadow.car_dir(car));
+        // the streams the shadow keeps as copied: their newest files (written while it was built), copied while the
+        // car is in use, then, under its lock, only what changed since (a car's pages keep answering meanwhile)
+        {
+            // (the shadow's cached data of the car dropped first: its copies of those streams go)
+            let shadow_slot = shadow.inner.cars.get(car);
+            let mut sdata = shadow_slot.lock();
+            sdata.unload();
+            let new_seg = new.join("seg");
+            std::fs::create_dir_all(&new_seg)?;
+            for e in std::fs::read_dir(&new_seg)? {
+                let p = e?.path();
+                if p.is_dir() && !smo_series(&p) {
+                    std::fs::remove_dir_all(&p)?;
+                }
+            }
+        }
+        // (the files put aside, a repair after the shadow was copied: never lost with the folder that is swapped out)
+        let mut m = Mirror::default();
+        let copied = |b: u64| progress(AdoptProgress::Copied(b));
+        m.streams(ctx, &real, &new, false, &copied)?;
+        Ok(AdoptPrep { mirror: m, from_rel })
+    }
+
+    /// The rest of [`Db::adopt_car_with`] after [`Db::adopt_prepare`] (the caller holds the car's lock, so nothing
+    /// writes its folder or the shadow meanwhile): what changed in the car's streams since the copy, copied again,
+    /// then the folders swapped (crash-safe), and the car's summary takes the shadow's counts.
+    pub fn adopt_finish(
+        &self,
+        car: CarId,
+        shadow: &Db,
+        prep: AdoptPrep,
+        progress: &dyn Fn(AdoptProgress),
+    ) -> Result<()> {
+        let AdoptPrep { mirror: mut m, from_rel } = prep;
         // every table read in the shadow, so its summary counts what is there
         for t in [crate::Table::Drives, crate::Table::Charges, crate::Table::States, crate::Table::Updates] {
             shadow.count_table(car, t)?;
@@ -437,20 +489,7 @@ impl Db {
         sdata.unload();
         let ctx = &self.inner.ctx;
         let (real, new) = (self.car_dir(car), shadow.car_dir(car));
-        // the streams the shadow keeps as copied: their newest files (written while it was built), copied while the
-        // car is in use, then, under its lock, only what changed since (a car's pages keep answering meanwhile)
-        let new_seg = new.join("seg");
-        std::fs::create_dir_all(&new_seg)?;
-        for e in std::fs::read_dir(&new_seg)? {
-            let p = e?.path();
-            if p.is_dir() && !smo_series(&p) {
-                std::fs::remove_dir_all(&p)?;
-            }
-        }
-        // (the files put aside, a repair after the shadow was copied: never lost with the folder that is swapped out)
-        let mut m = Mirror::default();
         let copied = |b: u64| progress(AdoptProgress::Copied(b));
-        m.streams(ctx, &real, &new, false, &copied)?;
         let trash = self.inner.dir.join("trash");
         std::fs::create_dir_all(&trash)?;
         let old = trash.join(format!("{car}-replaced"));

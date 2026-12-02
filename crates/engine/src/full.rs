@@ -20,12 +20,15 @@
 //! **How** ([`Engine::full_rebuild`]): one car at a time, one full rebuild at a time. For each car a shadow db is
 //! started ([`db::Db::shadow`]: the car's folder copied without its SMO series, its kept keys copied in), a second
 //! engine over it ([`Engine::shadow_of`]) clears what was worked out from CAN logs and decodes every log again as a
-//! rebuild does, then works out the pack's day readings, then the car is switched to it under its lock
-//! ([`db::Db::adopt_car`], then its records: the derived keys replaced, the kept ones left; the drives and charges
-//! made again take the ids they have in the history in use first, so the costs and purposes kept by id stay with
-//! them). Until the switch the pages read the old history (and new logs keep going into it: they are found not
-//! recorded after the switch and decoded again then); a failure, a cancel or a crash before the switch leaves it as
-//! it was. The job's record is kept (`engine` / `full-rebuild`), so a restart carries on where it was: decoding goes
+//! rebuild does, then works out the pack's day readings, then decodes into it the logs that arrived meanwhile (a
+//! catch-up, over and over until a few are left: [`Engine::full_catch_up`]), then the car is switched to it: the
+//! inputs' series copied in while the car is in use ([`db::Db::adopt_prepare`]), then under its lock, for seconds, the
+//! last few logs that came, what changed in the series since, the swap ([`db::Db::adopt_finish`]) and its records (the
+//! derived keys replaced, the kept ones left; the drives and charges made again take the ids they have in the
+//! history in use first, so the costs and purposes kept by id stay with them). Until the switch the pages read the
+//! old history, and new logs keep going into it as they come; the same logs are in the new history when it goes in,
+//! each once (the shadow makes its own SMO series). A failure, a cancel or a crash before the switch leaves it as it
+//! was. The job's record is kept (`engine` / `full-rebuild`), so a restart carries on where it was: decoding goes
 //! on with the logs the shadow has not recorded, a switch cut off is finished.
 //!
 //! **Versions** ([`derived_version`]): the decoder's version, the timeline's rules and a digest of the DBC sets the
@@ -56,6 +59,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The shadow's folder in the data folder (a dot first: a move or an export never carries it).
 pub const SHADOW: &str = ".full-rebuild";
+/// The logs that came during a car's run left for its switch to decode under its hold, at most: the catch-up before
+/// the switch goes on until no more are left ([`Engine::full_catch_up`]).
+pub const CATCH_UP_LAST: usize = 5;
+/// Kept in the shadow once its days are worked out whole: a pause or a stop in the catch-up after them does not work
+/// them out again.
+const DAYS_DONE_KEY: &str = "full-days-done";
 /// The job's record.
 const KEY: &str = "full-rebuild";
 /// A job's errors kept at most.
@@ -2588,13 +2597,110 @@ impl Engine {
         }
         self.full_not_stopping()?;
         self.full_phase(Phase::Days)?;
-        self.full_days(car, &se)?;
-        if self.full_cancelled() {
+        // (days worked out whole before a pause or a stop in the catch-up below are not worked out again)
+        if !records::get::<bool>(&se.inner.db, NS, DAYS_DONE_KEY)?.unwrap_or(false) {
+            self.full_days(car, &se)?;
+            if self.full_cancelled() {
+                return Ok(false);
+            }
+            records::put(&se.inner.db, NS, DAYS_DONE_KEY, &true)?;
+        }
+        // the logs that arrived while the car was made again, into the new history now (the history in use had them
+        // as they came); the last few under the switch's hold
+        if !self.full_catch_up(car, &se)? {
             return Ok(false);
         }
         self.full_runtime_there()?;
         self.full_phase(Phase::Switching)?;
         self.full_switch(car, &se)
+    }
+
+    /// The logs of the car's keys the judge holds (not waiting for their sidecar) that the shadow has no record of:
+    /// those that arrived after the shadow's decoding read the judge's book, oldest first. Worked out from the judge
+    /// and the shadow alone, so a restart or a pause finds the same.
+    fn full_pending(&self, car: CarId, se: &Engine) -> Result<Vec<(u64, String, String)>> {
+        let sdb = &se.inner.db;
+        let rt = self.handle()?;
+        let Some(c) = sdb.car(car)? else { return Ok(Vec::new()) };
+        let mut out = Vec::new();
+        let mut day: Option<(u32, Arc<records::DayRec>)> = None;
+        for key in &c.vehicle_keys {
+            let book = rt.block_on(self.inner.judge.book(key));
+            for (name, r) in book.logs {
+                if r.status == ingest::judge::Status::Waiting {
+                    continue;
+                }
+                let Some(start) = records::name_start_ms(&name) else { continue };
+                let d = records::day_of(start);
+                if day.as_ref().is_none_or(|(x, _)| *x != d) {
+                    day = Some((d, records::day_shared(sdb, car, d)?));
+                }
+                if day.as_ref().is_some_and(|(_, rec)| !rec.logs.contains_key(&name)) {
+                    out.push((start, key.clone(), name));
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// Decodes the logs that arrived during the run into the shadow ([`Engine::full_pending`]), with the shadow's own
+    /// engine (never the car's lock in use: the car's live work goes on in the history in use meanwhile), over and over
+    /// until at most [`CATCH_UP_LAST`] are left, for the switch to take under its hold. A log that cannot be worked on
+    /// is tried once per catch-up. `false`: stopped by a cancel or a pause (asked between logs: a pause keeps the car's
+    /// turn and its phase, and the next run of it goes on from what the shadow has).
+    fn full_catch_up(&self, car: CarId, se: &Engine) -> Result<bool> {
+        let mut tried = std::collections::HashSet::new();
+        loop {
+            self.full_not_stopping()?;
+            if self.full_cancelled() {
+                return Ok(false);
+            }
+            let todo: Vec<(u64, String, String)> =
+                self.full_pending(car, se)?.into_iter().filter(|(_, _, n)| !tried.contains(n)).collect();
+            if todo.len() <= CATCH_UP_LAST {
+                return Ok(true);
+            }
+            tracing::info!("full rebuild: car {car}: {} logs that came meanwhile, into its new history", todo.len());
+            for (_, key, name) in todo {
+                if self.full_cancelled() {
+                    // (what is decoded keeps its windows noted: rebuilt when the catch-up goes on)
+                    return Ok(false);
+                }
+                self.full_not_stopping()?;
+                self.full_catch_up_log(car, se, &key, &name);
+                tried.insert(name);
+            }
+            se.rebuild_dirty(car)?;
+        }
+    }
+
+    /// The logs that came since the last catch-up, all of them, into the shadow (the car's lock in use held by the
+    /// switch, so the history in use takes none meanwhile): every log the judge held when the switch began is in the
+    /// new history before it goes in.
+    fn full_catch_up_locked(&self, car: CarId, se: &Engine) -> Result<()> {
+        let todo = self.full_pending(car, se)?;
+        if todo.is_empty() {
+            return Ok(());
+        }
+        for (_, key, name) in todo {
+            self.full_catch_up_log(car, se, &key, &name);
+        }
+        se.rebuild_dirty(car)
+    }
+
+    /// One log into the shadow, its window left noted for the shadow's [`Engine::rebuild_dirty`]; a failure is the
+    /// run's error to show (the log is looked at again after the switch, in place).
+    fn full_catch_up_log(&self, car: CarId, se: &Engine, key: &str, name: &str) {
+        let l = se.car_lock(car);
+        let _held = lock(&l);
+        if let Err(err) = se.log_locked(car, key, name, false, false) {
+            tracing::warn!("full rebuild: car {car}: the log {name} that came meanwhile: {err}");
+            let msg = err.to_string();
+            if let Err(e) = self.full_edit(|r| r.error(Some(car), Some(name.to_string()), msg)) {
+                tracing::warn!("full rebuild: its record could not be written: {e}");
+            }
+        }
     }
 
     /// Whether a full rebuild's logs (`job`, the first of them starting at `first`, `skipped` done before a restart)
@@ -2941,19 +3047,36 @@ impl Engine {
         let db = &self.inner.db;
         let sdb = &se.inner.db;
         let seed = self.full_get()?.map(|r| r.seed).unwrap_or_default();
+        // (a switch whose folder an attempt before swapped is finished whatever is asked meanwhile: its wait for the
+        // car gives up only for a stop of the server)
+        let untouched = sdb.car_folder_exists(car);
+        // The inputs' series (the APIs' and the imports') copied into the new history while the car is in use, the
+        // car not held: under the hold below only what changed since is copied again. (A stop here leaves the car as
+        // it was: the copy is made again by the next attempt.)
+        let mut prep = if untouched {
+            Some(db.adopt_prepare(car, sdb, &|p| {
+                if let db::AdoptProgress::Copied(bytes) = p {
+                    self.full_switch_bytes(bytes);
+                }
+            })?)
+        } else {
+            None
+        };
         let (redo, positions) = {
             self.full_switch_step(SwitchStep::WaitingForLock)?;
             let l = self.car_lock(car);
-            // (a switch whose folder an attempt before swapped is finished whatever is asked meanwhile: its wait for
-            // the car gives up only for a stop of the server)
-            let untouched = sdb.car_folder_exists(car);
             let Some(_held) = self.full_car_lock(car, &l, Some(SwitchStep::WaitingForLock), untouched)? else {
                 return Ok(false);
             };
+            let _by = self.held_by(car, "its full rebuild's switch");
             // the positions' rebuild noted on the history in use, before the switch takes the note away with the rest
             // of the old history's
             let noted = records::redo(db, car, records::Redo::Positions)?;
             if sdb.car_folder_exists(car) {
+                // the logs that came since the catch-up before the switch (a few at most), into the new history: the
+                // car held, the history in use takes none meanwhile, so every log the judge holds now is in the new
+                // history before it goes in
+                self.full_catch_up_locked(car, se)?;
                 // what came meanwhile and is not made again: imported rows (an import ran) and the updates the
                 // Tesla API named
                 self.full_switch_step(SwitchStep::CarryingImports)?;
@@ -2982,7 +3105,7 @@ impl Engine {
                 self.full_switch_step(SwitchStep::CopyingSeries)?;
                 // (the bytes are written from inside the copy, the car's lock held: the record's lock after it)
                 let swap_err = std::cell::RefCell::new(None);
-                db.adopt_car_with(car, sdb, &|p| match p {
+                let progress = |p: db::AdoptProgress| match p {
                     db::AdoptProgress::Copied(bytes) => self.full_switch_bytes(bytes),
                     db::AdoptProgress::Swapping(bytes) => {
                         if let Err(err) = self.full_edit(|r| {
@@ -2994,7 +3117,14 @@ impl Engine {
                             *swap_err.borrow_mut() = Some(err);
                         }
                     }
-                })?;
+                };
+                // (only what changed since the copy made before the hold: the car is held for seconds, not for the
+                // whole copy)
+                let prep = match prep.take() {
+                    Some(p) => p,
+                    None => db.adopt_prepare(car, sdb, &progress)?,
+                };
+                db.adopt_finish(car, sdb, prep, &progress)?;
                 if let Some(err) = swap_err.into_inner() {
                     return Err(err);
                 }
