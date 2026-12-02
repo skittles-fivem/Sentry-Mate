@@ -27,7 +27,7 @@ const PACKS = [['instrument', 'Instrument']];
 const LOCALES = [['auto', "This browser's language"], ['en-US', 'English (United States)'], ['en-GB', 'English (United Kingdom)'], ['de-DE', 'German number and date style'], ['fr-FR', 'French number and date style'], ['nl-NL', 'Dutch number and date style']].filter(([v]) => v === 'auto' || isSupportedLocale(v));
 
 
-const UNIT_WORDS = { km: 'km', mi: 'miles', c: '°C', f: '°F', bar: 'bar', psi: 'psi', rated: 'rated', ideal: 'ideal' };
+const UNIT_WORDS = { km: 'km', mi: 'miles', c: '°C', f: '°F', bar: 'bar', psi: 'psi', car: 'as the car shows', ideal: 'ideal' };
 
 // a row: the label and its explanation on the left, the control on the right
 const setting = (title, text, control, cover = null) => h('div', { class: 'setting', cover }, h('div', null, h('h3', null, title), h('p', null, text)), h('div', { class: 'setting-control' }, control));
@@ -81,7 +81,7 @@ export async function mount(ctx) {
   const segDist = choice('Distance', [['km', 'km and km/h'], ['mi', 'miles and mph']], u.distance, (v) => savePref({ units: { distance: v } }, 'Distance unit'));
   const segTemp = choice('Temperature', [['c', '°C'], ['f', '°F']], u.temperature, (v) => savePref({ units: { temperature: v } }, 'Temperature unit'));
   const segPres = choice('Pressure', [['bar', 'bar'], ['psi', 'psi']], u.pressure, (v) => savePref({ units: { pressure: v } }, 'Pressure unit'));
-  const segRange = choice('Range', [['rated', 'Rated'], ['ideal', 'Ideal']], u.range, (v) => savePref({ range: v }, 'Range'));
+  const segRange = choice('Range', [['car', 'As the car shows'], ['ideal', 'Ideal']], u.range, (v) => savePref({ range: v }, 'Range'));
   // the server default under each choice, so a person sees what they override
   const defNote = () => h('p', { class: 'setting-note' });
   const defs = { distance: defNote(), temperature: defNote(), pressure: defNote(), range: defNote() };
@@ -106,7 +106,7 @@ export async function mount(ctx) {
     setting('Distance and speed', 'Kilometres or miles, everywhere: drives, range, speed, efficiency, place radius.', [segDist, defs.distance], 'web.settings.general.unit-length'),
     setting('Temperature', 'Outside, cabin and battery temperatures.', [segTemp, defs.temperature], 'web.settings.general.unit-temperature'),
     setting('Tyre pressure', 'All four tyres and the recommended pressure.', [segPres, defs.pressure], 'web.settings.general.unit-pressure'),
-    setting('Range', 'Rated range follows the official test cycle; ideal range is what the car calls typical range. Consumption is measured from the pack either way, so this only changes which range figure you see.',
+    setting('Range', 'As the car shows is the range on the car’s own screen (the default); ideal range is the higher figure the car calls typical range. Consumption is measured from the pack either way, so this only changes which range figure you see.',
       [segRange, defs.range], 'web.settings.general.preferred-range'),
     example);
 
@@ -238,7 +238,7 @@ export async function mount(ctx) {
             sChoice('Default distance', [['km', 'km'], ['mi', 'mi']], server.units?.distance, (v) => patch({ units: { distance: v } }, 'Default distance unit')),
             sChoice('Default temperature', [['c', '°C'], ['f', '°F']], server.units?.temperature, (v) => patch({ units: { temperature: v } }, 'Default temperature unit')),
             sChoice('Default pressure', [['bar', 'bar'], ['psi', 'psi']], server.units?.pressure, (v) => patch({ units: { pressure: v } }, 'Default pressure unit')))),
-        setting('Range', 'Rated or ideal, for accounts that have not chosen.', sChoice('Default range', [['rated', 'Rated'], ['ideal', 'Ideal']], server.range, (v) => patch({ range: v }, 'Default range'))),
+        setting('Range', 'As the car shows, or ideal, for accounts that have not chosen.', sChoice('Default range', [['car', 'As the car shows'], ['ideal', 'Ideal']], server.range, (v) => patch({ range: v }, 'Default range'))),
         h('p', { class: 'setting-note' }, 'A fresh server starts from the distance unit set on the car’s own screen, once its CAN Bridge has sent it.')));
   }
   paintServer();

@@ -67,7 +67,7 @@ SETUP_COOKIE = "sentry-mate-setup"
 
 DEFAULT_PREFS = {
     "units": {"distance": "km", "temperature": "c", "pressure": "bar"},
-    "range": "rated",
+    "range": "car",
     "theme": "device",
     "language": "auto",
     "interface_size": 100,

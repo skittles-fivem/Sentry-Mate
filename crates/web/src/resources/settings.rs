@@ -714,9 +714,10 @@ fn patched(app: &AppState, v: &Viewer, cur: &ServerSettings, body: &JsonBody) ->
     }
     match body.get("range") {
         None => {}
-        Some(Value::String(s)) if s == "rated" => new.range = units::Range::Rated,
-        Some(Value::String(s)) if s == "ideal" => new.range = units::Range::Ideal,
-        Some(Value::String(_)) => rule.add("range", "Must be rated or ideal."),
+        Some(Value::String(s)) => match units::Range::parse(s) {
+            Some(r) => new.range = r,
+            None => rule.add("range", "Must be car or ideal."),
+        },
         Some(_) => bad.add("range", "Must be text."),
     }
     if let Some(order) = body.get("car_order") {

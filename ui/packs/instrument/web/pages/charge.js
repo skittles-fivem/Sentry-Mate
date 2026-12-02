@@ -158,7 +158,7 @@ export async function mount(ctx) {
   const avgTemp = metric('Outside', c.outside_avg_c, 'temperature', { cover: 'cd.stat.avg_temp', explain: c.battery_avg_c != null ? `average; battery ${format(c.battery_avg_c, 'temperature')}` : 'average of the session', why });
   const socFrom = clamp(c.start_soc_pct ?? 0, 0, 100), socTo = clamp(c.end_soc_pct ?? 0, 0, 100);
   const socAdded = c.end_soc_pct != null && c.start_soc_pct != null ? c.end_soc_pct - c.start_soc_pct : null;
-  const rangeName = getUnits().range === 'ideal' ? 'Rated range (charges keep rated range only)' : 'Rated range';
+  const rangeName = getUnits().range === 'ideal' ? 'Range as the car shows (charges keep no ideal range)' : 'Range as the car shows';
   const stats = panel({ title: 'Figures', icon: 'stats', cls: 'charge-figures-panel', side: live ? h('span', { class: 'pill pill--warm' }, icon('bolt'), 'so far') : null },
     h('div', { class: 'charge-figures' },
       metric('Charging time', c.charging_ms, 'duration', { cover: 'cd.stat.duration', explain: c.plugged_ms != null ? `plugged in for ${formatDuration(c.plugged_ms)}` : 'first to last charging second' }),
@@ -175,7 +175,7 @@ export async function mount(ctx) {
           h('b', null, format(socAdded, 'percent', { sign: true })), ' · ', format(c.range_added_km, 'range', { sign: true }),
           c.energy_added_kwh && socAdded > 0 ? h('span', { class: 'faint' }, ` · ${format(c.energy_added_kwh / socAdded, 'energy')} per %`) : null)),
       h('div', { class: 'r', cover: ['cd.stat.soc_end', 'cd.stat.range_end'] }, h('span', { class: 'lbl' }, live ? 'Now' : 'End'), h('b', null, format(c.end_soc_pct, 'percent')), h('span', null, format(c.end_range_km, 'range')))),
-    h('p', { class: 'note' }, `Battery % as the car's screen shows it; range is ${rangeName.toLowerCase()}.`),
+    h('p', { class: 'note' }, `Battery % and range as the car's screen shows them${getUnits().range === 'ideal' ? ' (charges keep no ideal range)' : ''}.`),
     h('dl', { class: 'charge-facts' },
       h('dt', null, 'Odometer'), h('dd', null, format(c.odometer_km, 'odometer')),
       c.fast_charger ? [h('dt', null, 'Charger'), h('dd', null, [c.fast_charger.brand, c.fast_charger.type === 'supercharger' ? 'Supercharger' : c.fast_charger.type, c.fast_charger.class].filter(Boolean).join(' '))] : null,
@@ -214,7 +214,7 @@ export async function mount(ctx) {
   const col = (f) => curve?.values?.[f] || [];
   const rowsCsv = () => t.map((ms, i) => Object.fromEntries([['t', ms], ...FIELDS.map((f) => [f, col(f)[i] ?? null])]));
   const curveCols = [timeColumn('Time', 't', tz), column('Battery', 'soc_pct', 'percent'), column('Usable', 'usable_soc_pct', 'percent'),
-    column('Power into the pack', 'power_kw', 'power'), column('AC line power', 'ac_line_kw', 'power'), column('Rated range', 'range_km', 'range'),
+    column('Power into the pack', 'power_kw', 'power'), column('AC line power', 'ac_line_kw', 'power'), column('Range as the car shows', 'range_km', 'range'),
     column('Battery temperature', 'battery_c', 'temperature'), column('Outside', 'outside_c', 'temperature'), column('Battery heating', 'heater_kw', 'power'),
     column('AC line voltage', 'ac_volts_v', 'voltage'), column('AC line current', 'ac_amps_a', 'current'), column('Pilot current', 'pilot_a', 'current'),
     column('Phases', 'phases'), column('Current set by', 'limit_source'), column('Charger voltage (DC)', 'dc_volts_v', 'voltage'),

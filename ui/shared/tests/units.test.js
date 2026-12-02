@@ -1,4 +1,4 @@
-// Tests for units.js: conversions, precision per kind, blanks, money, field kinds, rated or ideal range.
+// Tests for units.js: conversions, precision per kind, blanks, money, field kinds, range as the car shows or ideal.
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import * as U from '../units.js';
@@ -11,7 +11,7 @@ const f = (...a) => sp(U.format(...a));
 
 beforeEach(() => {
   setLocale('en-US');
-  U.setUnits({ distance: 'km', temperature: 'c', pressure: 'bar', range: 'rated' });
+  U.setUnits({ distance: 'km', temperature: 'c', pressure: 'bar', range: 'car' });
   U.setMissingText(null);
 });
 
@@ -156,23 +156,42 @@ test('settings: only allowed values, listeners told once per change', () => {
   U.setUnits({ distance: 'mi' });
   U.setUnits({ distance: 'furlong', temperature: 'k' });
   assert.deepEqual(seen, ['mi']);
-  assert.deepEqual(U.getUnits(), { distance: 'mi', temperature: 'c', pressure: 'bar', range: 'rated' });
+  assert.deepEqual(U.getUnits(), { distance: 'mi', temperature: 'c', pressure: 'bar', range: 'car' });
   off();
   U.setUnits({ distance: 'km' });
   assert.deepEqual(seen, ['mi']);
   assert.throws(() => U.format(1, 'furlongs'), RangeError);
 });
 
-test('rated or ideal range', () => {
+test('range as the car shows, or ideal', () => {
   const now = { range_km: 300, ideal_range_km: 320 };
   assert.equal(U.rangeValue(now), 300);
-  assert.equal(U.rangeLabel(), 'Rated range');
+  assert.equal(U.rangeLabel(), 'Range as the car shows');
   U.setUnits({ range: 'ideal' });
   assert.equal(U.rangeValue(now), 320);
   assert.equal(U.rangeField('start_range_km'), 'start_ideal_range_km');
   assert.equal(U.rangeValue({ start_range_km: 250 }, 'start_range_km'), 250);
   assert.equal(U.rangeValue({ ideal_range_km: null, range_km: 1 }), null);
   assert.equal(U.rangeLabel(), 'Ideal range');
+  // the range the car shows is the default, and what is read for it is the plain range field
+  assert.equal(U.DEFAULT_UNITS.range, 'car');
+  U.setUnits({ range: 'car' });
+  assert.equal(U.getUnits().range, 'car');
+  assert.equal(U.rangeField(), 'range_km');
+  assert.equal(U.rangeValue(now), 300);
+});
+
+test('rated, the old name of the range the car shows, is taken as car; other words are not', () => {
+  U.setUnits({ range: 'ideal' });
+  U.setUnits({ range: 'rated' });
+  assert.equal(U.getUnits().range, 'car');
+  assert.equal(U.rangeLabel(), 'Range as the car shows');
+  U.setUnits({ range: 'ideal' });
+  U.setUnits({ units: { distance: 'mi' }, range: 'rated' });
+  assert.deepEqual([U.getUnits().range, U.getUnits().distance], ['car', 'mi']);
+  U.setUnits({ range: 'far' });
+  U.setUnits({ range: 'constructor' });
+  assert.equal(U.getUnits().range, 'car', 'a word that is not a range keeps the current one');
 });
 
 test('a byte size that rounds up to 1,000 steps to the next unit, and 10 and more has no decimal', () => {

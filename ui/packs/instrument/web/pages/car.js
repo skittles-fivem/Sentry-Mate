@@ -346,14 +346,14 @@ export async function mount(ctx) {
       h('div', { class: 'gauge-main' },
         h('div', {
           class: ['gauge-wrap', `gauge--${tone}`], role: 'img', cover: ['overview.stat.battery_level', 'nr.dash.battery-level', 'nr.dash.battery-level.bands', 'summary.stat.soc'],
-          'aria-label': `Battery ${pct(soc)}${usable != null && Math.abs(usable - soc) >= 0.5 ? `, usable ${pct(usable)}` : ''}, ${format(val(rangePair), 'range')} ${ideal ? 'ideal' : 'rated'} range${limit != null ? `, charge limit ${pct(limit)}` : ''}. Bands: under 20 %, 20 to 80 %, over 80 %.`,
+          'aria-label': `Battery ${pct(soc)}${usable != null && Math.abs(usable - soc) >= 0.5 ? `, usable ${pct(usable)}` : ''}, ${format(val(rangePair), 'range')} ${ideal ? 'ideal range' : 'range as the car shows'}${limit != null ? `, charge limit ${pct(limit)}` : ''}. Bands: under 20 %, 20 to 80 %, over 80 %.`,
         }, g, label,
         h('div', { class: 'gauge-center' },
           h('div', { class: 'gauge-soc' }, soc != null ? format(soc, 'percent', { unit: false }) : '—', h('sup', null, '%')),
           socOld ? h('div', { class: 'gauge-caption', title: `Recorded ${ago(socAt)}${n.soc_pct.sources?.[0]?.label ? `; ${n.soc_pct.sources[0].label}` : ''}` }, `as of ${ago(socAt)}`) : null,
           usable != null && soc != null && (usable > 0 || soc < 5) && Math.abs(usable - soc) >= 0.5 ? h('div', { class: 'gauge-caption gauge-usable', title: 'The cold battery locks part of the charge; this much can be used now.' }, `${pct(usable)} usable`, via(n.usable_soc_pct)) : null,
           h('div', { class: 'gauge-range', cover: ['summary.stat.range_preferred', 'overview.stat.range', 'nr.dash.ideal-range'] }, aged(rangePair, format(val(rangePair), 'range'), n.at_ms)),
-          h('div', { class: 'gauge-caption' }, `${ideal ? 'ideal' : 'rated'} range${n.stale ? ', last known' : ''}`))),
+          h('div', { class: 'gauge-caption' }, `${ideal ? 'ideal range' : 'range as the car shows'}${n.stale ? ', last known' : ''}`))),
         h('div', { class: 'gauge-status' }, pills)),
       h('div', { class: 'gauge-stats' },
         metric('Charge limit', limit == null ? null : withVia(c.limit_pct, quantity(limit, 'percent')), null, { size: 'sm', cover: ['summary.stat.charge_limit', 'nr.dash.charge-limit'], why: val(c.plugged) ? 'Not sent yet' : 'Not plugged in' }),
@@ -937,7 +937,7 @@ export async function mount(ctx) {
     const entries = [
       { key: 'soc', label: 'Battery', color: '--c-soc', plot: 'batt', index: 1, idle: s0 != null ? `${pct(s0)} – ${pct(s1)}` : 'no data' },
       { key: 'usable', label: 'Usable', color: '--c-power', plot: 'batt', index: 2, idle: span(usable, 'percent') },
-      { key: 'range', label: rk === 'ideal_range_km' ? 'Ideal range' : 'Rated range', color: '--live', plot: 'batt', index: 3, idle: r0 != null ? `${formatNumber(r0, { maximumFractionDigits: 0 })} – ${formatNumber(r1, { maximumFractionDigits: 0 })} ${unitLabel('range')}` : 'no data' },
+      { key: 'range', label: rk === 'ideal_range_km' ? 'Ideal range' : 'Range as the car shows', color: '--live', plot: 'batt', index: 3, idle: r0 != null ? `${formatNumber(r0, { maximumFractionDigits: 0 })} – ${formatNumber(r1, { maximumFractionDigits: 0 })} ${unitLabel('range')}` : 'no data' },
     ];
     const leg = legendChips(legendHost, entries, plots, xs.length, (i) => [pct(soc[i]), pct(usable[i]), format(rangeKm[i], 'range')]);
     const make = (width, height) => {

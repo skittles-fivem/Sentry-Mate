@@ -28,13 +28,27 @@ pub enum Pressure {
     Psi,
 }
 
-/// Rated or ideal range.
+/// Which range is shown: the one the car's own screen shows (`car`, the default), or the ideal range. The car's
+/// screen figure is the rated range (a Model 3 or Y shows only that), so `car` reads `range_km`; `rated`, what it was
+/// called before, is still accepted everywhere and means `car` ([`Range::parse`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Range {
     #[default]
-    Rated,
+    #[serde(alias = "rated")]
+    Car,
     Ideal,
+}
+
+impl Range {
+    /// The range a word names: `car` (or `rated`, its old name) or `ideal`.
+    pub fn parse(word: &str) -> Option<Range> {
+        match word {
+            "car" | "rated" => Some(Range::Car),
+            "ideal" => Some(Range::Ideal),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -48,7 +62,9 @@ pub struct Units {
 pub const DISTANCE: &[&str] = &["km", "mi"];
 pub const TEMPERATURE: &[&str] = &["c", "f"];
 pub const PRESSURE: &[&str] = &["bar", "psi"];
-pub const RANGE: &[&str] = &["rated", "ideal"];
+pub const RANGE: &[&str] = &["car", "ideal"];
+/// Words that are also taken for a range, as the one in [`RANGE`] they stand for ([`Range::parse`]).
+pub const RANGE_ALSO: &[&str] = &["rated"];
 
 /// What everyone's preferences start from until they choose (server-wide, `/api/v1/settings`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -74,4 +90,26 @@ pub fn kpa_to_psi(kpa: f64) -> f64 {
 
 pub fn kpa_to_bar(kpa: f64) -> f64 {
     kpa / 100.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_range_the_car_shows_is_the_default_and_rated_is_its_old_name() {
+        assert_eq!(Range::default(), Range::Car);
+        assert_eq!(serde_json::to_value(Range::Car).unwrap(), "car");
+        assert_eq!(serde_json::to_value(Range::Ideal).unwrap(), "ideal");
+        // a settings file written before `car` holds `rated`
+        assert_eq!(serde_json::from_str::<Range>("\"rated\"").unwrap(), Range::Car);
+        assert_eq!(serde_json::from_str::<Range>("\"car\"").unwrap(), Range::Car);
+        assert_eq!(serde_json::from_str::<Range>("\"ideal\"").unwrap(), Range::Ideal);
+        assert_eq!(
+            ["car", "rated", "ideal", "far", ""].map(Range::parse),
+            [Some(Range::Car), Some(Range::Car), Some(Range::Ideal), None, None]
+        );
+        // every word of RANGE and RANGE_ALSO names a range
+        assert!(RANGE.iter().chain(RANGE_ALSO).all(|w| Range::parse(w).is_some()));
+    }
 }

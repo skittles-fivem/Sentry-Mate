@@ -431,8 +431,8 @@ fn choice(app: &AppState, p: &Params) -> ApiResult<stats::Choice> {
     if let Some(v) = pick("pressure", crate::units::PRESSURE)? {
         c.units.pressure = if v == "bar" { Pressure::Bar } else { Pressure::Psi };
     }
-    if let Some(v) = pick("range", crate::units::RANGE)? {
-        c.range = if v == "rated" { Range::Rated } else { Range::Ideal };
+    if let Some(v) = pick("range", &[crate::units::RANGE, crate::units::RANGE_ALSO].concat())? {
+        c.range = Range::parse(&v).unwrap_or_default();
     }
     Ok(c)
 }

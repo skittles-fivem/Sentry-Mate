@@ -289,7 +289,7 @@ def delete_one_session(req):
 # ------------------------------------------------------------------ preferences
 
 UNITS = {"distance": ("km", "mi"), "temperature": ("c", "f"), "pressure": ("bar", "psi")}
-PREF_ENUMS = {"range": ("rated", "ideal"), "theme": ("light", "dark", "device"), "map_colors": ("dimmed", "original")}
+PREF_ENUMS = {"range": ("car", "ideal"), "theme": ("light", "dark", "device"), "map_colors": ("dimmed", "original")}
 
 
 def get_prefs(req):
@@ -322,6 +322,8 @@ def patch_prefs(req):
                     bad[f"units.{k}"] = "Unknown unit."
                 elif v not in UNITS[k]:
                     rule[f"units.{k}"] = "Must be one of: " + ", ".join(UNITS[k]) + "."
+    if body.get("range") == "rated":  # what "car" (the range the car's screen shows) was called: kept as "car"
+        body["range"] = "car"
     for k, vals in PREF_ENUMS.items():
         if k in body and body[k] not in vals:
             rule[k] = "Must be one of: " + ", ".join(vals) + "."

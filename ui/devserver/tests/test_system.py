@@ -39,6 +39,29 @@ class DefaultTimeZone(ServerCase):
         self.assertEqual(t["default_time_zone"], "Europe/Berlin")
 
 
+class RangeShown(ServerCase):
+    """The range is the one the car's own screen shows ("car", the default) or the ideal range; "rated", what
+    "car" was called, is still taken and answered as "car"."""
+
+    def test_car_is_the_default_and_rated_is_its_old_name(self):
+        s = self.c.get("/api/v1/settings")
+        self.assertEqual(s["range"], "car")
+        self.assertEqual(self.c.get("/api/v1/me/preferences")["range"], "car")
+        t = self.c.json("PATCH", "/api/v1/settings", {"version": s["version"], "range": "ideal"})
+        self.assertEqual(t["range"], "ideal")
+        self.assertEqual(self.c.get("/api/v1/me/preferences")["range"], "ideal")  # an account that never chose follows
+        u = self.c.json("PATCH", "/api/v1/settings", {"version": t["version"], "range": "rated"})
+        self.assertEqual(u["range"], "car")
+        e, _ = self.c.error("PATCH", "/api/v1/settings", 422, "invalid", body={"version": u["version"], "range": "far"})
+        self.assertIn("range", e["fields"])
+        # the account's own choice: "rated" is kept as "car"
+        self.assertEqual(self.c.json("PATCH", "/api/v1/me/preferences", {"range": "ideal"})["range"], "ideal")
+        self.assertEqual(self.c.json("PATCH", "/api/v1/me/preferences", {"range": "rated"})["range"], "car")
+        self.assertEqual(self.c.get("/api/v1/me/preferences")["range"], "car")
+        e, _ = self.c.error("PATCH", "/api/v1/me/preferences", 422, "invalid", body={"range": "far"})
+        self.assertIn("range", e["fields"])
+
+
 class Settings(ServerCase):
     def test_1_checks(self):
         s = self.c.get("/api/v1/settings")

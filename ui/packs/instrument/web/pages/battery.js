@@ -162,16 +162,16 @@ export async function mount(ctx) {
   const bySrcP = Promise.all(bySrc.map((p) => p.catch(() => null)));
   const uplotP = loadUPlot().catch(() => null);
   // filled when GET battery (and efficiency) is in; the sections below read them then
-  let bat = {}, totals = null, settings = null, eff = null, lifeKinds = [], cap = {}, life = {}, fr = {}, toIdeal = null, rangeWord = 'rated', rng = {};
+  let bat = {}, totals = null, settings = null, eff = null, lifeKinds = [], cap = {}, life = {}, fr = {}, toIdeal = null, rangeWord = 'the car’s', rng = {};
   const batReady = Promise.all([batP, effP]).then(([b, e]) => {
     bat = b; eff = e;
     cap = bat.capacity || {}; life = bat.lifetime || {};
     // /battery sends rated range; with the ideal preference it is turned into ideal range by the two energy
-    // factors (the same energy over a smaller factor), and stays labelled rated when a factor is missing
+    // factors (the same energy over a smaller factor), and stays the range as the car shows it when a factor is missing
     fr = eff?.factor || {};
     toIdeal = getUnits().range === 'ideal' && fr.rated_wh_per_km > 0 && fr.ideal_wh_per_km > 0 ? fr.rated_wh_per_km / fr.ideal_wh_per_km : null;
     const rng0 = bat.range || {};
-    rangeWord = toIdeal ? 'ideal' : 'rated';
+    rangeWord = toIdeal ? 'ideal' : 'the car’s';
     const rk = (km) => (km == null ? km : toIdeal ? km * toIdeal : km);
     rng = { ...rng0, full_now_km: rk(rng0.full_now_km), full_now_from_energy_km: rk(rng0.full_now_from_energy_km), full_new_km: rk(rng0.full_new_km), lost_km: rk(rng0.lost_km) };
   });
@@ -279,7 +279,7 @@ export async function mount(ctx) {
     /* ---------- Full-charge range */
     const rangePanel = panel({ title: 'Full-charge range', icon: 'gauge', cls: 'bat-range' },
       h('div', { class: 'range-figs' },
-        metric('At 100 % now', rng.full_now_km, 'range', { size: 'lg', cover: 'bh.ranges.max_now', explain: `The ${rangeWord} range the car would show at a full charge${toIdeal ? ' (worked out from rated range with the two energy factors)' : ''}. From energy: ${format(rng.full_now_from_energy_km, 'range')}.`, why: 'Not enough readings' }),
+        metric('At 100 % now', rng.full_now_km, 'range', { size: 'lg', cover: 'bh.ranges.max_now', explain: `The ${toIdeal ? 'ideal ' : ''}range the car would show at a full charge${toIdeal ? ' (worked out from rated range with the two energy factors)' : ''}. From energy: ${format(rng.full_now_from_energy_km, 'range')}.`, why: 'Not enough readings' }),
         metric('At 100 % when new', rng.full_new_km, 'range', { cover: 'bh.ranges.max_new', explain: rng.new_source ? `Source: ${RANGE_SOURCE[rng.new_source] || rng.new_source}.` : null, why: 'Not known: type it under Reference values' }),
         metric('Range lost', rng.lost_km == null ? null : rng.lost_km, 'range', { cover: 'bh.ranges.lost', explain: rng.lost_km != null && rng.full_new_km ? `${formatNumber((rng.lost_km / rng.full_new_km) * 100, { maximumFractionDigits: 1 })} % of the range when new.` : 'When new minus now.', why: 'Needs a “when new” value' })),
       h('div', { class: 'range-bar', role: 'img', 'aria-label': `Range now ${format(rng.full_now_km, 'range')} of ${format(rng.full_new_km, 'range')} when new`,

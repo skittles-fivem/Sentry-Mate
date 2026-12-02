@@ -238,7 +238,7 @@ pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {
     let while_charging = |x: Option<f64>| x.filter(|_| charging);
     let range = match c.range {
         Range::Ideal => val(&n.ideal_range_km).or(val(&n.range_km)),
-        Range::Rated => val(&n.range_km),
+        Range::Car => val(&n.range_km),
     };
     let to_full_min = while_charging(val(&ch.to_full_min));
     let done = done_at(charging, ch.finish_ms, ch.to_full_min.as_ref().map(|v| (v.value, v.at_ms)));

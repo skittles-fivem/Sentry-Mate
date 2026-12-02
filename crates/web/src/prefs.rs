@@ -191,7 +191,8 @@ pub fn view(app: &AppState, id: AccountId, access: &CarAccess) -> ApiResult<Valu
     let order = own.get("car_order").cloned().unwrap_or(order_default);
     Ok(json!({
         "units": u,
-        "range": pick("range", serde_json::to_value(d.range)?),
+        // what was kept as `rated` (before `car`) reads as `car`
+        "range": serde_json::to_value(own.get("range").and_then(Value::as_str).and_then(units::Range::parse).unwrap_or(d.range))?,
         "theme": pick("theme", json!("device")),
         "language": pick("language", json!("auto")),
         "interface_size": pick("interface_size", json!(100)),
@@ -326,7 +327,12 @@ async fn patch_prefs(
             }
         }
     }
-    for (k, allowed) in [("range", units::RANGE), ("theme", THEMES), ("map_colors", MAP_COLORS)] {
+    if let Some(val) = body.get("range")
+        && val.as_str().and_then(units::Range::parse).is_none()
+    {
+        rule.add("range", &format!("Must be one of: {}.", units::RANGE.join(", ")));
+    }
+    for (k, allowed) in [("theme", THEMES), ("map_colors", MAP_COLORS)] {
         if let Some(val) = body.get(k)
             && !val.as_str().is_some_and(|s| allowed.contains(&s))
         {
@@ -423,6 +429,11 @@ async fn patch_prefs(
                         }
                         "main_car" | "last_car" | "time_zone" if val.is_null() => {
                             own.remove(&k);
+                        }
+                        // `rated`, the old name of `car`, is kept as `car`
+                        "range" => {
+                            let r = val.as_str().and_then(units::Range::parse).unwrap_or_default();
+                            own.insert(k, serde_json::to_value(r)?);
                         }
                         _ => {
                             own.insert(k, val);

@@ -121,7 +121,7 @@ async fn server_settings_read_and_change_without_logs() {
     let mut admin = t.s.admin().await;
     let s = ok(&mut admin, "/api/v1/settings").await;
     assert_eq!(s["units"], json!({ "distance": "km", "temperature": "c", "pressure": "bar" }));
-    assert_eq!(s["range"], "rated");
+    assert_eq!(s["range"], "car");
     assert_eq!(s["tiles"]["mode"], "offline");
     assert_eq!(s["host_names"], json!(["sentry-mate.test"]));
     let v1 = s["version"].as_u64().unwrap();
@@ -139,11 +139,31 @@ async fn server_settings_read_and_change_without_logs() {
     assert_eq!(r.status, 200, "{}", r.text());
     let s = r.json();
     assert_eq!(s["units"], json!({ "distance": "km", "temperature": "c", "pressure": "psi" }));
-    assert_eq!((&s["range"], &s["version"]), (&json!("rated"), &json!(v1 + 1)));
+    assert_eq!((&s["range"], &s["version"]), (&json!("car"), &json!(v1 + 1)));
     let r = admin.patch("/api/v1/settings", json!({ "version": v1, "range": "ideal" })).await;
     assert_eq!(r.status, 409, "{}", r.text());
     assert_eq!(ok(&mut admin, "/api/v1/settings").await["units"]["pressure"], "psi");
     assert_eq!(t.s.client().get("/api/v1/settings").await.status, 401);
+
+    // the range: `car` (the range the car's screen shows) is the default, `ideal` the other choice, and `rated`, what
+    // `car` was called, is still taken and answered as `car`
+    let r = admin.patch("/api/v1/settings", json!({ "version": v1 + 1, "range": "ideal" })).await;
+    assert_eq!((r.status, &r.json()["range"]), (200, &json!("ideal")), "{}", r.text());
+    assert_eq!(ok(&mut admin, "/api/v1/me/preferences").await["range"], "ideal", "an account that never chose follows");
+    let r = admin.patch("/api/v1/settings", json!({ "version": v1 + 2, "range": "rated" })).await;
+    assert_eq!((r.status, &r.json()["range"]), (200, &json!("car")), "{}", r.text());
+    let r = admin.patch("/api/v1/settings", json!({ "version": v1 + 3, "range": "far" })).await;
+    assert_eq!((r.status, r.code().as_deref()), (422, Some("invalid")), "{}", r.text());
+    // the account's own choice: kept as `car` when sent as `rated`, and it wins over the server's default
+    let r = admin.patch("/api/v1/settings", json!({ "version": v1 + 3, "range": "ideal" })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = admin.patch("/api/v1/me/preferences", json!({ "range": "rated" })).await;
+    assert_eq!((r.status, &r.json()["range"]), (200, &json!("car")), "{}", r.text());
+    assert_eq!(ok(&mut admin, "/api/v1/me/preferences").await["range"], "car");
+    let r = admin.patch("/api/v1/me/preferences", json!({ "range": "ideal" })).await;
+    assert_eq!((r.status, &r.json()["range"]), (200, &json!("ideal")), "{}", r.text());
+    let r = admin.patch("/api/v1/me/preferences", json!({ "range": "far" })).await;
+    assert_eq!((r.status, r.code().as_deref()), (422, Some("invalid")), "{}", r.text());
 }
 
 /// The time zone new cars start in: the engine's (UTC here, the container's `TZ` in the real server) until one is
@@ -195,7 +215,7 @@ async fn server_settings() {
     // the defaults: every part there, the certificate's names as host names
     let s = ok(&mut admin, "/api/v1/settings").await;
     assert_eq!(s["units"], json!({ "distance": "km", "temperature": "c", "pressure": "bar" }));
-    assert_eq!(s["range"], "rated");
+    assert_eq!(s["range"], "car");
     assert_eq!(s["car_order"], json!([]));
     assert_eq!(s["geocode"]["mode"], "offline");
     assert_eq!(s["geocode"]["dataset"], "cities1000");

@@ -23,7 +23,7 @@ def server_settings(now):
     return {
         "version": 1,
         "units": {"distance": "km", "temperature": "c", "pressure": "bar"},
-        "range": "rated",
+        "range": "car",
         "car_order": [],
         "geocode": {"mode": "offline", "dataset": "made-up offline set", "url": None, "language": "en",
                     "rounding_m": 10},

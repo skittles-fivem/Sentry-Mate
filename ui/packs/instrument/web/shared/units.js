@@ -17,8 +17,10 @@ export const KM_PER_MI = 1.609344;
 export const FT_PER_M = 1 / 0.3048;
 export const PSI_PER_KPA = 0.14503773773;
 
-export const DEFAULT_UNITS = Object.freeze({ distance: 'km', temperature: 'c', pressure: 'bar', range: 'rated' });
-const ALLOWED = { distance: ['km', 'mi'], temperature: ['c', 'f'], pressure: ['bar', 'psi'], range: ['rated', 'ideal'] };
+export const DEFAULT_UNITS = Object.freeze({ distance: 'km', temperature: 'c', pressure: 'bar', range: 'car' });
+const ALLOWED = { distance: ['km', 'mi'], temperature: ['c', 'f'], pressure: ['bar', 'psi'], range: ['car', 'ideal'] };
+// Words that stand for an allowed one: 'rated' is what 'car' was called (a preference kept before it, a saved link, a script).
+const ALIASES = { range: { rated: 'car' } };
 
 let units = { ...DEFAULT_UNITS };
 const listeners = new Set();
@@ -31,7 +33,10 @@ const listeners = new Set();
 export function setUnits(prefs = {}) {
   const flat = { ...(prefs.units || {}), ...prefs };
   const next = { ...units };
-  for (const k of Object.keys(ALLOWED)) if (ALLOWED[k].includes(flat[k])) next[k] = flat[k];
+  for (const k of Object.keys(ALLOWED)) {
+    const word = ALIASES[k]?.[flat[k]] ?? flat[k];
+    if (ALLOWED[k].includes(word)) next[k] = word;
+  }
   const changed = Object.keys(next).some((k) => next[k] !== units[k]);
   units = next;
   if (changed) for (const f of [...listeners]) { try { f({ ...units }); } catch (e) { console.error(e); } }
@@ -296,10 +301,13 @@ export function formatMoneyList(list, opts = {}) {
   return shown.length ? shown.join(' + ') : DASH;
 }
 
-/* ------------------------------------------------------------------ rated or ideal range */
+/* ------------------------------------------------------------------ range as the car shows, or ideal */
 
-/** 'Rated range' or 'Ideal range', from the person's choice. */
-export const rangeLabel = () => (units.range === 'ideal' ? t('Ideal range') : t('Rated range'));
+/**
+ * 'Range as the car shows' (the default: the figure on the car's own screen, `range_km`) or 'Ideal range',
+ * from the person's choice.
+ */
+export const rangeLabel = () => (units.range === 'ideal' ? t('Ideal range') : t('Range as the car shows'));
 
 /**
  * The field to read for a range in the person's choice: 'range_km' -> 'ideal_range_km' when ideal is
@@ -310,7 +318,7 @@ export function rangeField(field = 'range_km') {
 }
 
 /**
- * The range value from an API object in the person's choice of rated or ideal. When the object has no
+ * The range value from an API object in the person's choice (as the car shows it, or ideal). When the object has no
  * ideal twin of the field, the field itself is used (the server then already follows the preference).
  */
 export function rangeValue(obj, field = 'range_km') {

@@ -315,7 +315,7 @@ async fn the_values_as_json_and_text_in_the_units_asked_for() {
 
     // the token in the query works too; units
     let mi = d.s.client().get(&format!("{READ}?token={token}&units=mi")).await.json();
-    assert_eq!(mi["units"], json!({ "distance": "mi", "temperature": "f", "pressure": "psi", "range": "rated" }));
+    assert_eq!(mi["units"], json!({ "distance": "mi", "temperature": "f", "pressure": "psi", "range": "car" }));
     assert_eq!(mi["stats"]["odometer"]["text"], "7671 mi");
     assert_eq!(mi["stats"]["batteryTemp"]["text"], "69.8 °F");
     assert_eq!(mi["stats"]["batteryInletTemp"]["text"], "66.9 °F"); // 19.4 °C
@@ -326,6 +326,14 @@ async fn the_values_as_json_and_text_in_the_units_asked_for() {
     let mixed = d.read(&format!("{READ}?units=km&temperature=f&range=ideal"), &token).await.json();
     assert_eq!(mixed["units"], json!({ "distance": "km", "temperature": "f", "pressure": "bar", "range": "ideal" }));
     assert_eq!(mixed["stats"]["range"]["text"], "314 km", "the ideal range: 64 % of 490 km");
+    // the range the car shows (the default): `range=car`, and `rated`, what it was called, say the same
+    let shown = d.read(&format!("{READ}?units=km&range=car"), &token).await.json();
+    assert_eq!(shown["units"]["range"], "car");
+    assert_eq!(shown["stats"]["range"]["text"], "288 km", "the car's own range: 64 % of 450 km");
+    let old = d.read(&format!("{READ}?units=km&range=rated"), &token).await.json();
+    assert_eq!((&old["units"]["range"], &old["stats"]["range"]["text"]), (&json!("car"), &json!("288 km")));
+    let r = d.read(&format!("{READ}?range=far"), &token).await;
+    assert_eq!((r.status, r.code().as_deref()), (400, Some("bad_input")));
     let r = d.read(&format!("{READ}?units=furlongs"), &token).await;
     assert_eq!((r.status, r.code().as_deref()), (400, Some("bad_input")));
 

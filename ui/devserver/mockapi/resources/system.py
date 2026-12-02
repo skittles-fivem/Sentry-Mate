@@ -121,10 +121,11 @@ def patch_settings(req):
     sub("import_gap_fill", {"enabled": bool})
     sub("full_rebuild", {"auto": bool})
     if "range" in body:
-        if body["range"] not in ("rated", "ideal"):
-            rule["range"] = "Must be rated or ideal."
+        # "rated", what "car" (the range the car's screen shows) was called, is still taken and kept as "car"
+        if body["range"] not in ("car", "rated", "ideal"):
+            rule["range"] = "Must be car or ideal."
         else:
-            new["range"] = body["range"]
+            new["range"] = "car" if body["range"] == "rated" else body["range"]
     if "car_order" in body:
         v = body["car_order"]
         if not isinstance(v, list) or not all(isinstance(x, str) for x in v):

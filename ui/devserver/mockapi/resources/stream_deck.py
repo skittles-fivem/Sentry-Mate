@@ -230,9 +230,10 @@ def _admit(req):
 def _choice(req):
     ss = req.store.server_settings
     units = dict(ss["units"])
-    rng = ss.get("range", "rated")
+    rng = ss.get("range", "car")
+    # "rated", what "car" (the range the car's screen shows) was called, is still taken and answered as "car"
     allowed = {"units": ("km", "mi"), "distance": ("km", "mi"), "temperature": ("c", "f"), "pressure": ("bar", "psi"),
-               "range": ("rated", "ideal")}
+               "range": ("car", "ideal", "rated")}
     got = {}
     for k, vals in allowed.items():
         v = req.q(k)
@@ -248,7 +249,8 @@ def _choice(req):
     for k in ("distance", "temperature", "pressure"):
         if k in got:
             units[k] = got[k]
-    return {**units, "range": got.get("range", rng)}
+    shown = got.get("range", rng)
+    return {**units, "range": "car" if shown == "rated" else shown}
 
 
 def _half_away(x, dp=0):

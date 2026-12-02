@@ -80,6 +80,12 @@ class StreamDeck(ServerCase):
         if km["stats"]["odometer"]["value"] is not None:
             self.assertTrue(mi["stats"]["odometer"]["text"].endswith(" mi"))
         anon.error("GET", f"{READ}?token={tok}&units=furlongs", 400, "bad_input")
+        # the range: the car's own (the default), its old name "rated" says the same, and ideal is the other
+        self.assertEqual(km["units"]["range"], "car")
+        for word in ("car", "rated"):
+            self.assertEqual(anon.get(f"{READ}?token={tok}&range={word}")["units"]["range"], "car")
+        self.assertEqual(anon.get(f"{READ}?token={tok}&range=ideal")["units"]["range"], "ideal")
+        anon.error("GET", f"{READ}?token={tok}&range=far", 400, "bad_input")
 
         # another car, by id or name, is no car at all; the link's own car by its name is
         other = anon.request("GET", f"{READ}?token={tok}&car=c2")
@@ -303,7 +309,7 @@ class StreamDeckWatch(ServerCase):
 class StreamDeckStats(unittest.TestCase):
     """The mock's stats follow the real server's rules (crates/web/src/resources/stream_deck/stats.rs)."""
 
-    C = {"distance": "km", "temperature": "c", "pressure": "bar", "range": "rated"}
+    C = {"distance": "km", "temperature": "c", "pressure": "bar", "range": "car"}
 
     def now(self, **over):
         n = {"state": "charging", "at_ms": 5_000_000, "time_zone": "UTC", "tyres_slots_mapped": True,
