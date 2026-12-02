@@ -128,12 +128,14 @@ const TRUST_REASONS = {
 // that was left out says which way: failed_check is its signature, hash or chain; unreadable is a stored log that
 // could not be decoded; other_vin is a log whose frames name another car
 const SPAN_REASONS = {
-  no_log: 'no log arrived', not_recorded: 'recording was paused', dropped_frames: 'the bridge dropped frames',
+  no_log: 'no log arrived', arriving: 'a log arrived and is being added', not_recorded: 'recording was paused',
+  dropped_frames: 'the bridge dropped frames',
   failed_check: 'the log failed its check', unreadable: 'the log could not be read', other_vin: 'the log names another car’s VIN',
   chain_gap: 'a log is missing from the chain', paused: 'recording was paused',
 };
 const GAP_CAUSES = {
   no_log: ['No log', 'Nothing arrived for this time.'],
+  arriving: ['Arriving', 'A log arrived for this time and is being added.'],
   not_recorded: ['Not recorded', 'The car moved while the bridge was not recording.'],
   chain_gap: ['Chain gap', 'A log in the hash chain is missing.'],
   unknown: ['Unknown', 'The data here could not be used: a log failed its check, could not be read, names another car or lost frames.'],

@@ -898,6 +898,16 @@ fn sentry_event_guess(
     Some(V { value: lit.is_some() && nobody && !kept_lit, at_ms, origin: s.origin })
 }
 
+/// When the car's newest data arrived: its newest log or an API's newest reading. A log counts from its arrival, not
+/// from when the car's work got to it: the upload server's contacts say when each key's newest log arrived (kept
+/// across a restart), and the live fast path sees a log as it comes; the records note it only once the log is worked
+/// on, which a long rebuild of the car can hold back. Read from memory only (no question to the judge: this is worked
+/// out for every Now sent).
+pub(crate) fn received_of(e: &Engine, c: &model::Car, meta: &records::CarMeta) -> Option<u64> {
+    let uploaded = e.contacts().and_then(|x| c.vehicle_keys.iter().filter_map(|k| x.newest_log(k)).max());
+    meta.received_ms().max(e.inner.live.arrived_ms(c.id)).max(uploaded)
+}
+
 /// The car's Now.
 pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
     let c = car_of(e, car)?;
@@ -905,8 +915,7 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
     let n = db.entry(car)?.and_then(|x| x.summary.now);
     let meta = records::meta(db, car)?;
     // when the newest data arrived: SMO's newest log, or the Tesla API's newest reading
-    // (the live fast path sees new data before the pipeline's records note it)
-    let received_ms = meta.received_ms().max(e.inner.live.arrived_ms(car));
+    let received_ms = received_of(e, &c, &meta);
     let now = now_ms();
     let mut s: Sample = n.as_ref().map(|n| n.sample.clone()).unwrap_or_default();
     s.odometer_km = possible_odometer(s.odometer_km);

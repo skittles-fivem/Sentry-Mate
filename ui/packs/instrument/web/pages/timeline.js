@@ -32,6 +32,7 @@ const KIND = {
 const KIND_COUNT = Object.keys(KIND).length;
 const GAP = {
   no_log: 'No log arrived for this time.',
+  arriving: 'A log arrived for this time and is being added.',
   not_recorded: 'Recording was paused on the CAN Bridge.',
   failed_check: 'A log failed its check, so its data is not used.',
   unreadable: 'A log could not be read, so its data is not used.',

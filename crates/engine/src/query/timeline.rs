@@ -500,8 +500,10 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
         let mut unknowns: Vec<(u64, u64, Option<&'static str>)> =
             states.iter().filter(|s| s.state == State::Unknown).map(|s| (s.start_ms, s.end_ms, None)).collect();
         if let Some(t) = data_end.filter(|&t| t < now) {
-            // no log has come since the newest data
-            unknowns.push((t, now, Some("no_log")));
+            // no log has come since the newest data, but for the logs that arrived and are not worked on yet: those
+            // are on their way into the history, not missing
+            let pending = pending_spans(e, car).unwrap_or_default();
+            unknowns.extend(tail_unknowns(t, now, &pending));
         }
         let now_soc = db.entry(car)?.and_then(|x| x.summary.now).map(|n| (n.sample.car_soc(), n.sample.range_km));
         // why the unknown spans are unknown, read once the first one is met
@@ -1144,7 +1146,7 @@ pub struct GapRow {
     pub odometer_jump_km: Option<f64>,
     pub from_place: Option<super::PlaceBrief>,
     pub to_place: Option<super::PlaceBrief>,
-    /// `no_log`, `not_recorded`, `chain_gap`, `unknown`.
+    /// `no_log`, `not_recorded`, `chain_gap`, `unknown`, `arriving` (logs that arrived and are not worked on yet).
     pub cause: &'static str,
     pub gap_reason: &'static str,
     #[serde(flatten)]
@@ -1153,8 +1155,8 @@ pub struct GapRow {
 }
 
 /// A span the car's records say has no usable data, and why: the timeline's word (`failed_check`, `unreadable`,
-/// `other_vin`, `dropped_frames`, `not_recorded`, `no_log`) and the gap's cause (`unknown`, `not_recorded`,
-/// `chain_gap`, `no_log`).
+/// `other_vin`, `dropped_frames`, `not_recorded`, `arriving`, `no_log`) and the gap's cause (`unknown`,
+/// `not_recorded`, `chain_gap`, `arriving`, `no_log`).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Why {
     pub from_ms: u64,
@@ -1179,13 +1181,112 @@ pub(crate) fn hole_why(reason: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// How far before the car's newest data the judge's book is looked through for logs that arrived and are not worked
+/// on yet ([`pending_spans`]): a backlog told while the server runs is in the engine's own list of logs told.
+const PENDING_LOOK_MS: u64 = 2 * 86_400_000;
+
+/// The time the car's logs that arrived and are not worked on yet cover, each log as the minute its name starts,
+/// joined where they meet, oldest first: the logs of the car's keys told and not yet taken by the car's lane, and those
+/// of the judge's book (not waiting for a sidecar) from two days before the car's newest data on with no record yet
+/// (a restart: the lane's list starts empty). Of the car's own keys only: what the timeline says "arriving" for.
+pub(crate) fn pending_spans(e: &Engine, car: CarId) -> QResult<Vec<(u64, u64)>> {
+    use crate::records;
+    let c = car_of(e, car)?;
+    let db = e.db();
+    let meta = records::meta(db, car)?;
+    let rt = e.handle()?;
+    let at: Vec<(&String, Option<(u64, usize)>)> =
+        c.vehicle_keys.iter().map(|k| (k, rt.block_on(e.judge().changes(k)))).collect();
+    let since = meta.newest_ms.unwrap_or(0).saturating_sub(PENDING_LOOK_MS);
+    // (kept while the keys' records and the car's records of its logs stay the same)
+    let extra = crate::memo::key(&(&at, since, meta.last_done_ms, meta.decoded, meta.holes));
+    let booked = e.memo(car, "pending-logs", crate::memo::On::Imported, extra, || -> QResult<Vec<u64>> {
+        let mut out = Vec::new();
+        let mut day: Option<(u32, std::sync::Arc<records::DayRec>)> = None;
+        for key in &c.vehicle_keys {
+            let book = rt.block_on(e.judge().book(key));
+            for (name, r) in book.logs {
+                if r.status == ingest::judge::Status::Waiting {
+                    continue;
+                }
+                let Some(start) = records::name_start_ms(&name).filter(|&s| s >= since) else { continue };
+                let d = records::day_of(start);
+                if day.as_ref().is_none_or(|(x, _)| *x != d) {
+                    day = Some((d, records::day_shared(db, car, d)?));
+                }
+                if day.as_ref().is_some_and(|(_, rec)| !rec.logs.contains_key(&name)) {
+                    out.push(start);
+                }
+            }
+        }
+        Ok(out)
+    })?;
+    let mut starts: Vec<u64> = booked.as_ref().clone();
+    {
+        let told = crate::lock(&e.inner.told);
+        for key in &c.vehicle_keys {
+            if let Some(q) = told.get(key) {
+                starts.extend(q.iter().filter_map(|n| records::name_start_ms(n)));
+            }
+        }
+    }
+    starts.sort_unstable();
+    starts.dedup();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for s in starts {
+        let end = s.saturating_add(60_000);
+        match out.last_mut() {
+            Some(l) if s <= l.1.saturating_add(NEAR_MS) => l.1 = l.1.max(end),
+            _ => out.push((s, end)),
+        }
+    }
+    Ok(out)
+}
+
+/// The tail after the car's newest data (`[t, now)`) as unknown spans with their word: where logs arrived that are
+/// not worked on yet ([`pending_spans`]) `arriving`, elsewhere `no_log` (no log came for that time).
+fn tail_unknowns(t: u64, now: u64, pending: &[(u64, u64)]) -> Vec<(u64, u64, Option<&'static str>)> {
+    let mut out = Vec::new();
+    let mut at = t;
+    for &(a, b) in pending {
+        let (a, b) = (a.max(at), b.min(now));
+        if b <= a {
+            continue;
+        }
+        // (a log that starts within a minute of the last data covers from it on: the minute a log names is when it
+        // opened, a little after the frames before it)
+        let start = if a > at.saturating_add(60_000) {
+            out.push((at, a, Some("no_log")));
+            a
+        } else {
+            at
+        };
+        out.push((start, b, Some("arriving")));
+        at = b;
+    }
+    if at < now {
+        out.push((at, now, Some("no_log")));
+    }
+    out
+}
+
+/// The logs that arrived and are not worked on yet in `[a, b)`, as reasons ([`pending_spans`]): `arriving`.
+pub(crate) fn pending_why(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec<Why>> {
+    Ok(pending_spans(e, car)?
+        .into_iter()
+        .filter(|&(x, y)| y > a && x < b)
+        .map(|(x, y)| Why { from_ms: x, to_ms: y, reason: "arriving", cause: "arriving" })
+        .collect())
+}
+
 /// The reasons the records keep for `[a, b)`: logs left out (failed their check, named another VIN, could not be
-/// read, or never stored), pauses in recording and lost frames of decoded logs, and gaps in each key's chain.
+/// read, or never stored), pauses in recording and lost frames of decoded logs, gaps in each key's chain, and logs
+/// that arrived and are not worked on yet.
 pub(crate) fn why_unknown(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec<Why>> {
     use crate::records::{self, Outcome};
     let db = e.db();
     let meta = records::meta(db, car)?;
-    let mut out = Vec::new();
+    let mut out = pending_why(e, car, a, b)?;
     for (_, en) in records::entries_between(db, car, &meta, a, b)? {
         match &en.outcome {
             Outcome::Hole { from_ms, to_ms, reason } => {
@@ -1263,7 +1364,7 @@ fn chain_gaps_of(e: &Engine, c: &model::Car) -> QResult<Vec<(u64, u64)>> {
 
 /// Why `[x, y)` is unknown: the timeline's word and the gap's cause. A log that failed its check comes first, then
 /// one that could not be read, one that named another VIN and one that lost frames, then a gap in the chain, then a
-/// pause in recording; else no log came.
+/// pause in recording, then a log that arrived and is not worked on yet (`arriving`); else no log came.
 pub(crate) fn classify(why: &[Why], x: u64, y: u64) -> (&'static str, &'static str) {
     let near = |w: &&Why| w.from_ms < y.saturating_add(NEAR_MS) && w.to_ms.saturating_add(NEAR_MS) > x;
     let first = |reason: &str, cause: &str| why.iter().filter(near).find(|w| w.reason == reason && w.cause == cause);
@@ -1274,6 +1375,7 @@ pub(crate) fn classify(why: &[Why], x: u64, y: u64) -> (&'static str, &'static s
         ("dropped_frames", "unknown"),
         ("no_log", "chain_gap"),
         ("not_recorded", "not_recorded"),
+        ("arriving", "arriving"),
     ];
     for (reason, cause) in order {
         if let Some(w) = first(reason, cause) {

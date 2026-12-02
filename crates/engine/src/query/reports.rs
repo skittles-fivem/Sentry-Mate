@@ -816,9 +816,10 @@ pub struct GapRow {
     pub odometer_jump_km: Option<f64>,
     pub from_place: Option<PlaceBrief>,
     pub to_place: Option<PlaceBrief>,
-    /// `no_log`, `not_recorded`, `chain_gap`, `unknown`.
+    /// `no_log`, `not_recorded`, `chain_gap`, `unknown`, `arriving` (logs that arrived and are not worked on yet).
     pub cause: &'static str,
-    /// The timeline's word: `no_log`, `not_recorded`, `failed_check`, `unreadable`, `other_vin`, `dropped_frames`.
+    /// The timeline's word: `no_log`, `not_recorded`, `failed_check`, `unreadable`, `other_vin`, `dropped_frames`,
+    /// `arriving`.
     pub gap_reason: &'static str,
     #[serde(flatten)]
     pub from: super::Sources,
@@ -832,7 +833,8 @@ fn reasons(e: &Engine, car: CarId, a: u64, b: u64, chain: &[(u64, u64)]) -> QRes
     use super::timeline::Why;
     use crate::records::{self, Outcome};
     let meta = records::meta(e.db(), car)?;
-    let mut out = Vec::new();
+    // (logs that arrived and are not worked on yet: on their way, not missing)
+    let mut out = super::timeline::pending_why(e, car, a, b)?;
     for (_, en) in records::entries_between(e.db(), car, &meta, a, b)? {
         match &en.outcome {
             Outcome::Hole { from_ms, to_ms, reason } => {

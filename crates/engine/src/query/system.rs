@@ -1451,7 +1451,8 @@ pub fn health(e: &Engine, car: CarId, period: &Period) -> QResult<Scoped<Health>
     let (a, b) = period.window(30 * 86_400_000, end)?;
     let Verdict { keys, waiting, last_upload, newest_log, last_trust, rebuild_pending, missing, reasons } =
         verdict(e, &c, &meta, now)?;
-    let mut why: Vec<Why> = Vec::new();
+    // (logs that arrived and are not worked on yet: on their way, not missing)
+    let mut why: Vec<Why> = super::timeline::pending_why(e, car, a, b)?;
     let mut chain_gaps = Newest::new();
     for (x, y) in super::timeline::chain_gaps(e, car)? {
         if y > a && x < b {
