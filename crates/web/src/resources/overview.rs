@@ -55,6 +55,9 @@ pub const SAVE_EVERY_MS: u64 = 5 * 60_000;
 /// Their file, in the web folder (sealed).
 pub const FILE: &str = "overview.sealed";
 const LABEL: &str = "web/overview";
+/// Ids of connections an older server listed (the online map tiles, the address lookup) and this one does not; what
+/// the file holds of them is dropped as it is read.
+const RETIRED: [&str; 2] = ["tiles", "geocoding"];
 const HOUR_MS: u64 = 3_600_000;
 const DAY_MS: u64 = 24 * HOUR_MS;
 const WEEK_MS: u64 = HOURS * HOUR_MS;
@@ -976,8 +979,10 @@ impl Tracker {
             Ok(Some(raw)) => match serde_json::from_slice::<Saved>(&raw) {
                 Ok(s) => {
                     st.seq = s.seq;
-                    st.problems = s.problems;
-                    for (id, hours) in s.counters {
+                    // a file of an older server may hold problems and counters of connections the overview no longer lists
+                    st.problems =
+                        s.problems.into_iter().filter(|p| !RETIRED.contains(&p.connection.as_str())).collect();
+                    for (id, hours) in s.counters.into_iter().filter(|(id, _)| !RETIRED.contains(&id.as_str())) {
                         let m = hours
                             .into_iter()
                             .map(|[h, count, ok, errors, on]| {
@@ -1276,6 +1281,55 @@ mod tests {
         assert_eq!(mine["totals"]["live"], 1);
         assert_eq!(mine["totals"]["problem"], 0);
         assert_eq!(mine["totals"]["idle"], 1);
+    }
+
+    #[test]
+    fn a_saved_file_of_an_older_server_loses_the_problems_and_counters_of_the_map_tiles_and_the_address_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let now = 1_000 * WEEK_MS;
+        let problem = |id: &str, connection: &str, end_ms: Option<u64>| Problem {
+            id: id.into(),
+            connection: connection.into(),
+            kind: "x".into(),
+            label: "A connection".into(),
+            start_ms: now - HOUR_MS,
+            end_ms,
+            code: None,
+            message: None,
+        };
+        let hour = now / HOUR_MS;
+        let saved = Saved {
+            v: 1,
+            seq: 4,
+            counters: BTreeMap::from([
+                ("geocoding".to_string(), vec![[hour, 3, 2, 1, 1]]),
+                ("tiles".to_string(), vec![[hour, 5, 5, 0, 1]]),
+                ("mqtt".to_string(), vec![[hour, 7, 7, 0, 1]]),
+            ]),
+            problems: vec![
+                problem("p1", "geocoding", None),
+                problem("p2", "tiles", Some(now - 60_000)),
+                problem("p3", "mqtt", Some(now - 60_000)),
+                problem("p4", "geocoding", Some(now - 2 * HOUR_MS)),
+            ],
+            expected: BTreeMap::from([("geocoding".to_string(), vec![[hour, 2]])]),
+            kinds: BTreeMap::new(),
+        };
+        v.write_file(&data.join(FILE), LABEL, &serde_json::to_vec(&saved).unwrap()).unwrap();
+        let t = Tracker::open(&data, v);
+        let listed = t.problems_json(now);
+        let ids: Vec<&str> = listed.iter().map(|p| p["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["p3"], "only the problem of a connection the overview still has is kept");
+        assert_eq!(t.sum("geocoding", 0, now), (0, 0, 0));
+        assert_eq!(t.sum("tiles", 0, now), (0, 0, 0));
+        assert_eq!(t.sum("mqtt", 0, now), (7, 7, 0));
+        // a look at the rows afterwards brings none of them back
+        t.observe(&[], now);
+        assert!(t.problems_json(now).iter().all(|p| p["connection"] == "mqtt"));
     }
 
     #[test]

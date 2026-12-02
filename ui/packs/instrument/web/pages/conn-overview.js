@@ -424,7 +424,7 @@ export function overviewCard(ctx, admin) {
     h('span', { class: 'co-card-text' },
       h('span', { class: 'co-card-title' }, 'Connections overview'),
       h('span', { class: 'co-card-sub' }, admin
-        ? 'Every input and outside service the server keeps (CAN Bridge, Tesla, TeslaFi, TeslaMate, MQTT, maps): is it live, when it last worked, its errors and problems.'
+        ? 'Every input and outside service the server keeps (CAN Bridge, Tesla, TeslaFi, TeslaMate, MQTT, release check): is it live, when it last worked, its errors and problems.'
         : 'Every input and outside service the server keeps, in Settings: Integrations. Only an admin sees it.'),
       counts),
     h('span', { class: 'co-card-go' }, 'Open', icon('chev-r', 'ico--sm')));
