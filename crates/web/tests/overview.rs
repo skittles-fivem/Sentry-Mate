@@ -114,7 +114,7 @@ async fn a_can_bridge_s_last_contact_is_its_last_request() {
     let smo = conn(&o, "smo:c1");
     assert_eq!((smo["status"].clone(), smo["status_reason"].clone()), (json!("idle"), json!("no_upload_yet")), "{smo}");
     assert_eq!((smo["last_ok_ms"].clone(), smo["newest_log_ms"].clone()), (json!(null), json!(null)));
-    assert_eq!(conn(&o, "tiles")["newest_log_ms"], json!(null), "only on CAN Bridge rows");
+    assert_eq!(conn(&o, "mqtt")["newest_log_ms"], json!(null), "only on CAN Bridge rows");
 
     // the bridge pinged a minute ago; its newest log came three hours ago
     let now = o["read_ms"].as_u64().unwrap();
@@ -167,20 +167,22 @@ async fn connections_counters_and_problems() {
     // every connection, in the fixed order; nothing set up yet
     let o = overview(&mut admin).await;
     let ids: Vec<&str> = o["connections"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["smo:c1", "teslamate_mqtt", "teslamate_db", "mqtt", "tiles", "geocoding", "release_check"]);
+    assert_eq!(ids, ["smo:c1", "teslamate_mqtt", "teslamate_db", "mqtt", "release_check"]);
+    // the online map tiles and the address lookup work as before, but are no rows of this list
+    assert!(!ids.iter().any(|id| matches!(*id, "tiles" | "geocoding")), "{ids:?}");
     let smo = conn(&o, "smo:c1");
     assert_eq!(
         (smo["kind"].clone(), smo["car"].clone(), smo["status"].clone(), smo["status_reason"].clone()),
         (json!("smo"), json!("c1"), json!("idle"), json!("no_upload_yet"))
     );
     assert_eq!((smo["unit"].clone(), smo["link"].clone()), (json!("uploads"), json!("/cars/c1/health")));
-    let tiles = conn(&o, "tiles");
-    assert_eq!((tiles["status"].clone(), tiles["status_reason"].clone()), (json!("off"), json!("offline_mode")));
-    assert_eq!(tiles["uptime"], json!({ "day_pct": null, "week_pct": null }), "off all the time");
+    let mqtt = conn(&o, "mqtt");
+    assert_eq!((mqtt["status"].clone(), mqtt["status_reason"].clone()), (json!("off"), json!("not_added")));
+    assert_eq!(mqtt["uptime"], json!({ "day_pct": null, "week_pct": null }), "off all the time");
     let rc = conn(&o, "release_check");
     assert_eq!((rc["status"].clone(), rc["status_reason"].clone()), (json!("off"), json!("turned_off")));
     assert_eq!(conn(&o, "teslamate_mqtt")["status_reason"], "not_added");
-    assert_eq!(o["totals"], json!({ "live": 0, "idle": 1, "paused": 0, "off": 6, "problem": 0 }));
+    assert_eq!(o["totals"], json!({ "live": 0, "idle": 1, "paused": 0, "off": 4, "problem": 0 }));
     assert_eq!(o["problems"], json!([]));
     let now = o["read_ms"].as_u64().unwrap();
     assert_eq!(rc["hourly"].as_array().unwrap().len(), 24);
@@ -192,12 +194,12 @@ async fn connections_counters_and_problems() {
 
     // counters: some now, some 3 hours ago, some 2 days ago
     let app = &t.s.app;
-    app.overview.record("geocoding", now, 4, 1);
-    app.overview.record("geocoding", now - 3 * HOUR_MS, 6, 0);
-    app.overview.record("geocoding", now - 48 * HOUR_MS, 10, 2);
-    app.overview.record("geocoding", now - 200 * HOUR_MS, 99, 0);
+    app.overview.record("mqtt", now, 4, 1);
+    app.overview.record("mqtt", now - 3 * HOUR_MS, 6, 0);
+    app.overview.record("mqtt", now - 48 * HOUR_MS, 10, 2);
+    app.overview.record("mqtt", now - 200 * HOUR_MS, 99, 0);
     let o = overview(&mut admin).await;
-    let g = conn(&o, "geocoding");
+    let g = conn(&o, "mqtt");
     assert_eq!(
         g["day"],
         json!({ "count": 10, "ok": 9, "errors": 1, "success_pct": 90.0, "expected": 0, "by_kind": [] })
@@ -266,12 +268,12 @@ async fn connections_counters_and_problems() {
     app.overview.save(app.now()).unwrap();
     let again = Tracker::open(&app.dir, app.vault.clone());
     let n = app.now();
-    assert_eq!(again.sum("geocoding", n - 7 * 24 * HOUR_MS, n), (20, 17, 3));
+    assert_eq!(again.sum("mqtt", n - 7 * 24 * HOUR_MS, n), (20, 17, 3));
     assert_eq!(again.sum("release_check", n - 24 * HOUR_MS, n), (2, 1, 1));
     // a damaged file starts empty
     std::fs::write(app.dir.join(web::resources::overview::FILE), b"not sealed").unwrap();
     let empty = Tracker::open(&app.dir, app.vault.clone());
-    assert_eq!(empty.sum("geocoding", 0, n), (0, 0, 0));
+    assert_eq!(empty.sum("mqtt", 0, n), (0, 0, 0));
 }
 
 /// The CAN Bridge row's errors are the logs the engine left out of the car's history. They are named by why (with the
@@ -284,7 +286,7 @@ async fn a_can_bridge_s_errors_are_named_and_a_mended_log_is_no_new_error() {
     // the first look takes the car's numbers in (none yet)
     let o = overview(&mut admin).await;
     assert_eq!(conn(&o, "smo:c1")["day"]["by_kind"], json!([]));
-    assert_eq!(conn(&o, "tiles")["day"]["by_kind"], json!([]), "only a CAN Bridge row names its errors");
+    assert_eq!(conn(&o, "mqtt")["day"]["by_kind"], json!([]), "only a CAN Bridge row names its errors");
 
     let set = |decoded: u64, could_not_sign: u64, failed_check: u64, not_stored: u64| {
         let mut m = engine::records::CarMeta { decoded, ..Default::default() };

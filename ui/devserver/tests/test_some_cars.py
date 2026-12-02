@@ -87,7 +87,7 @@ class SomeCars(ServerCase):
         kinds_every = {c["kind"] for c in every["connections"]}
         self.assertTrue({"tesla", "teslafi", "wall_connector", "teslamate_mqtt", "teslamate_db", "mqtt"} & kinds_every)
         self.assertGreater(len([c for c in every["connections"] if c["kind"] == "smo"]), 1)
-        self.assertEqual({c["kind"] for c in mine["connections"]} - {"smo"}, {"tiles", "geocoding", "release_check"})
+        self.assertEqual({c["kind"] for c in mine["connections"]} - {"smo"}, {"release_check"})
         self.assertEqual([c["car"] for c in mine["connections"] if c["kind"] == "smo"], ["c1"])
         ids = {c["id"] for c in mine["connections"]}
         self.assertTrue(all(p["connection"] in ids for p in mine["problems"]))
@@ -110,7 +110,7 @@ class SomeCars(ServerCase):
         every = next(e for e in ev if e["event"] == "connections")["data"]
         self.assertTrue(any(c["kind"] == "tesla" for c in every["connections"]))
         mine = next(e for e in theirs if e["event"] == "connections")["data"]
-        self.assertEqual({c["kind"] for c in mine["connections"]} - {"smo"}, {"tiles", "geocoding", "release_check"})
+        self.assertEqual({c["kind"] for c in mine["connections"]} - {"smo"}, {"release_check"})
         self.assertEqual([c["car"] for c in mine["connections"] if c["kind"] == "smo"], ["c1"])
         self.assertEqual(sum(mine["totals"].values()), len(mine["connections"]))
 

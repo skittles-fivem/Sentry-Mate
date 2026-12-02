@@ -2,7 +2,7 @@
 page, with made-up hourly counters for 7 days and the problems of that week.
 
 Built from the mock's own state: the cars of the dataset (the CAN Bridge, one row per car), the Tesla and TeslaFi
-accounts (tesla.py, teslafi.py), local TeslaMate (teslamate.py), the MQTT settings, the map tiles, address lookup
+accounts (tesla.py, teslafi.py), local TeslaMate (teslamate.py), the MQTT settings
 and the release check (server settings). Nothing is stored: each hour's counters are worked out from the seed and
 the hour (a featured car's uploads from the minutes it was awake, so nothing comes while it sleeps; the others from
 a day-time shape), and the current hour's grow with the virtual clock. Past problems are made up relative to the
@@ -387,22 +387,6 @@ def _server_rows(req, now):
         c.last_ok_ms = now - now % 1000 - 1000
     out.append(c)
 
-    c = Conn("tiles", "tiles", "Online map tiles", "/settings/display#maps", "requests")
-    if ss["tiles"]["mode"] == "online":
-        c.rate = lambda a, b: int(350 * _day_shape(a, SERVER_ZONE) ** 2 * _noise(seed, "tiles", a) * part(a, b))
-        c.last_ok_ms = now - now % MIN - 3 * MIN
-    else:
-        c.status, c.reason = "off", "offline_mode"
-    out.append(c)
-
-    c = Conn("geocoding", "geocoding", "Address lookup", "/settings/display#addresses", "requests")
-    if ss["geocode"]["mode"] == "online" and ss["geocode"].get("url"):
-        c.rate = lambda a, b: int(9 * _day_shape(a, SERVER_ZONE) * _noise(seed, "geo", a) * part(a, b))
-        c.last_ok_ms = now - now % MIN - 40 * MIN
-    else:
-        c.status, c.reason = "off", "offline_mode"
-    out.append(c)
-
     c = Conn("release_check", "release_check", "Release check", "/settings/display#release", "requests")
     checked = st.release_checked_ms
     if ss["release_check"]["enabled"]:
@@ -452,8 +436,6 @@ def _seeded_problems(req, conns):
          "Local TeslaMate's MQTT broker refused the connection."),
         ("mqtt", d0 - 3 * DAY + 22 * HOUR + j("mqtt"), 12 * MIN, "connection_refused",
          "broker.local:8883 refused the connection."),
-        ("tiles", d0 - 6 * DAY + 20 * HOUR + j("tiles"), 25 * MIN, "unreachable",
-         "The tile server did not answer (timed out)."),
     ]
     by_id = {c.id: c for c in conns}
     out = []
@@ -623,9 +605,9 @@ def overview(req):
     conns += _tesla_rows(req, now) + _teslafi_rows(req, now) + _wall_rows(req, now) + _teslamate_rows(req, now) + _server_rows(req, now)
     shown = req.account["cars"] != "all"
     if shown:
-        # an admin of some cars: the CAN Bridge rows of their cars and the rows about no car (tiles, address lookups,
-        # release check); nothing of the Tesla, TeslaFi, TeslaMate, Wall Connector or MQTT connections
-        conns = [c for c in conns if c.kind in ("tiles", "geocoding", "release_check")
+        # an admin of some cars: the CAN Bridge rows of their cars and the row about no car (the release
+        # check); nothing of the Tesla, TeslaFi, TeslaMate, Wall Connector or MQTT connections
+        conns = [c for c in conns if c.kind == "release_check"
                  or (c.kind == "smo" and req.store.sees(req.account, c.car))]
     problems = _problems(req, conns, now)
     totals = {s: 0 for s in STATUSES}

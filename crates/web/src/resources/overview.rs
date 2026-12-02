@@ -3,7 +3,7 @@
 //! what went wrong.
 //!
 //! Built from what the server already keeps: each input's own status (the [`tesla`], [`teslafi`] and [`tmlocal`]
-//! services), the MQTT publisher's counters, the release check, the saved map and address settings, and each car's
+//! services), the MQTT publisher's counters, the release check, and each car's
 //! upload record (the engine's car meta: logs worked on, logs left out, when the newest arrived) with its CAN Bridge's
 //! last contact (the last request the upload server accepted from it, see `ingest::contacts`: a CAN Bridge row's
 //! `last_ok_ms` and whether it is live). On top of that, the [`Tracker`] keeps small hourly counters per connection
@@ -73,8 +73,7 @@ async fn overview(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<Jso
 }
 
 /// The overview as `v` may see it. An admin who sees every car: all of it. An admin of some cars: the CAN Bridge
-/// rows of their cars and the connections about no car (the map tiles, the address lookups, the release check),
-/// with their problems and totals; nothing of the Tesla, TeslaFi, local TeslaMate, Wall Connector or MQTT
+/// rows of their cars and the connections about no car (the release check), with their problems and totals; nothing of the Tesla, TeslaFi, local TeslaMate, Wall Connector or MQTT
 /// connections (their accounts, counts, errors and pace are of every car they read or publish) nor of another car's
 /// bridge. (The live `connections` event is only for admins who see every car: [`crate::live`].)
 pub fn shown_to(v: &crate::Viewer, all: Value) -> Value {
@@ -88,7 +87,7 @@ pub fn shown_to(v: &crate::Viewer, all: Value) -> Value {
 /// `connections` event sends it filtered the same way).
 pub fn shown_for(sees: impl Fn(CarId) -> bool, mut all: Value) -> Value {
     let keep = |c: &Value| match c["kind"].as_str() {
-        Some("tiles" | "geocoding" | "release_check") => true,
+        Some("release_check") => true,
         Some("smo") => c["car"].as_str().and_then(ids::parse_car).is_some_and(&sees),
         _ => false,
     };
@@ -141,8 +140,6 @@ pub enum Kind {
     TeslamateDb,
     WallConnector,
     Mqtt,
-    Tiles,
-    Geocoding,
     ReleaseCheck,
 }
 
@@ -156,8 +153,6 @@ impl Kind {
             Kind::TeslamateDb => "teslamate_db",
             Kind::WallConnector => "wall_connector",
             Kind::Mqtt => "mqtt",
-            Kind::Tiles => "tiles",
-            Kind::Geocoding => "geocoding",
             Kind::ReleaseCheck => "release_check",
         }
     }
@@ -168,16 +163,12 @@ impl Kind {
 pub enum Other {
     /// The MQTT broker the server publishes to.
     Mqtt,
-    /// Online map tiles (the browsers load them).
-    Tiles,
-    /// Address lookup.
-    Geocoding,
     /// The daily release check.
     ReleaseCheck,
 }
 
 impl Other {
-    pub const ALL: [Other; 4] = [Other::Mqtt, Other::Tiles, Other::Geocoding, Other::ReleaseCheck];
+    pub const ALL: [Other; 2] = [Other::Mqtt, Other::ReleaseCheck];
 
     /// Its connection id (one connection each).
     pub fn id(self) -> &'static str {
@@ -187,8 +178,6 @@ impl Other {
     pub fn kind(self) -> Kind {
         match self {
             Other::Mqtt => Kind::Mqtt,
-            Other::Tiles => Kind::Tiles,
-            Other::Geocoding => Kind::Geocoding,
             Other::ReleaseCheck => Kind::ReleaseCheck,
         }
     }
@@ -349,7 +338,6 @@ impl Reading {
 /// Every connection now, in the overview's order, and the time it was read.
 fn collect(app: &AppState, now: u64) -> Vec<Row> {
     let e = app.service::<Engine>().ok();
-    let settings = e.as_ref().and_then(|e| super::settings::load(e, &[]).ok()).unwrap_or_default();
     let mut rows = Vec::new();
     for input in Input::ALL {
         match input {
@@ -366,8 +354,6 @@ fn collect(app: &AppState, now: u64) -> Vec<Row> {
     for o in Other::ALL {
         rows.push(match o {
             Other::Mqtt => mqtt_row(app, e.as_deref(), now),
-            Other::Tiles => tiles_row(&settings),
-            Other::Geocoding => geocoding_row(app, &settings, now),
             Other::ReleaseCheck => release_row(&app.release.state()),
         });
     }
@@ -720,34 +706,6 @@ fn error_reason(code: &str) -> &str {
     }
 }
 
-/// Online map tiles: the browsers load them from the tile server (nothing goes through this server).
-fn tiles_row(settings: &super::settings::ServerSettings) -> Row {
-    let mut r = Row::new(Other::Tiles.id(), Kind::Tiles, "Online map tiles", "requests", "/settings/display#maps");
-    if settings.tiles.mode == "online" {
-        r.set(Status::Live, Some("loaded_by_browsers"));
-    } else {
-        r.set(Status::Off, Some("offline_mode"));
-    }
-    r
-}
-
-/// Address lookup: online only when chosen (no lookup runs yet: its counters wait for one, [`Tracker::record`]).
-fn geocoding_row(app: &AppState, settings: &super::settings::ServerSettings, now: u64) -> Row {
-    let mut r =
-        Row::new(Other::Geocoding.id(), Kind::Geocoding, "Address lookup", "requests", "/settings/display#addresses");
-    if settings.geocode.mode != "online" {
-        r.set(Status::Off, Some("offline_mode"));
-        return r;
-    }
-    let (_, ok, errors) = app.overview.sum(Other::Geocoding.id(), now.saturating_sub(DAY_MS), now);
-    match (ok, errors) {
-        (0, 0) => r.set(Status::Idle, None),
-        (0, _) => r.set(Status::Problem, Some("unreachable")),
-        _ => r.set(Status::Live, None),
-    }
-    r
-}
-
 /// The daily release check.
 fn release_row(st: &CheckState) -> Row {
     let mut r = Row::new(
@@ -1056,7 +1014,7 @@ impl Tracker {
     }
 
     /// Adds `count` tries, `errors` of them failed, to the hour of `at_ms` of connection `id` (a connection's id as
-    /// the overview gives it: `tesla:ta1`, `geocoding`...). For a counter the server keeps itself.
+    /// the overview gives it: `tesla:ta1`, `release_check`...). For a counter the server keeps itself.
     pub fn record(&self, id: &str, at_ms: u64, count: u64, errors: u64) {
         if count == 0 && errors == 0 {
             return;
@@ -1305,7 +1263,7 @@ mod tests {
                 { "id": "smo:c2", "kind": "smo", "car": "c2", "status": "problem" },
                 { "id": "tesla:ta1", "kind": "tesla", "car": null, "status": "problem" },
                 { "id": "wall_connector:wc1", "kind": "wall_connector", "car": null, "status": "live" },
-                { "id": "tiles", "kind": "tiles", "car": null, "status": "idle" },
+                { "id": "release_check", "kind": "release_check", "car": null, "status": "idle" },
             ],
             "problems": [{ "connection": "smo:c2" }, { "connection": "tesla:ta1" }, { "connection": "smo:c1" }],
             "totals": { "live": 2, "problem": 2, "idle": 1 },
@@ -1313,7 +1271,7 @@ mod tests {
         let mine = shown_for(|c| c == 1, all);
         let ids: Vec<&str> =
             mine["connections"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
-        assert_eq!(ids, ["smo:c1", "tiles"]);
+        assert_eq!(ids, ["smo:c1", "release_check"]);
         assert_eq!(mine["problems"], json!([{ "connection": "smo:c1" }]));
         assert_eq!(mine["totals"]["live"], 1);
         assert_eq!(mine["totals"]["problem"], 0);

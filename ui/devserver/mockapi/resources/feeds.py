@@ -269,7 +269,8 @@ def feed(req):
 def seqs(req):
     """The `feed` live event's body: each connection's newest seq."""
     from .overview import overview
-    ids = [c["id"] for c in overview(req)["connections"] if kind_of(c["id"])]
+    # every ring, as the real server's: the map tiles and the address lookup keep one though the overview has no row for them
+    ids = [c["id"] for c in overview(req)["connections"] if kind_of(c["id"])] + ["tiles", "geocoding"]
     return {"seqs": {cid: newest(req, cid) for cid in ids if newest(req, cid)}}
 
 

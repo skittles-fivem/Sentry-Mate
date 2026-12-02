@@ -124,9 +124,9 @@ class Throttle:
 
 def connections_for(sees, data):
     """The connections overview as an admin of some cars gets it (the server's `overview::shown_for`): the CAN Bridge
-    rows of the cars `sees` and the rows of no car, with their problems and the totals recounted."""
+    rows of the cars `sees` and the row of no car (the release check), with their problems and the totals recounted."""
     keep = [c for c in data.get("connections", [])
-            if c.get("kind") in ("tiles", "geocoding", "release_check")
+            if c.get("kind") == "release_check"
             or (c.get("kind") == "smo" and c.get("car") and sees(c["car"]))]
     ids = {c["id"] for c in keep}
     totals = {k: 0 for k in data.get("totals", {})}

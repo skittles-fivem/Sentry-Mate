@@ -45,7 +45,6 @@ const REASON = {
   parked: 'Car parked, nothing new',
   not_added: 'Not set up',
   turned_off: 'Turned off',
-  offline_mode: 'Offline mode: no lookups',
   paused: 'Paused by an admin',
   token_refused: 'Token refused: give a new one',
   sign_in_needed: 'Sign in again',

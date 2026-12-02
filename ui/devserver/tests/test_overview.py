@@ -10,7 +10,7 @@ from .helpers import NOW, Running, ServerCase
 HOUR = 3_600_000
 DAY = 86_400_000
 PATH = "/api/v1/integrations/overview"
-KINDS = ("smo", "tesla", "teslafi", "teslamate_mqtt", "teslamate_db", "wall_connector", "mqtt", "tiles", "geocoding", "release_check")
+KINDS = ("smo", "tesla", "teslafi", "teslamate_mqtt", "teslamate_db", "wall_connector", "mqtt", "release_check")
 STATUSES = ("live", "idle", "paused", "off", "problem")
 CONN_KEYS = {"id", "kind", "label", "car", "account", "status", "status_reason", "last_ok_ms", "next_ms", "pace",
              "pace_s", "unit", "today", "day", "week", "uptime", "last_error", "hourly", "missing_logs",
@@ -27,7 +27,9 @@ class Overview(ServerCase):
         ids = [c["id"] for c in d["connections"]]
         self.assertEqual(ids, ["smo:c1", "smo:c2", "smo:c3", "tesla:ta1", "teslafi:fa1",
                                "wall_connector:wc1", "wall_connector:wc2", "wall_connector:wc3", "teslamate_mqtt",
-                               "teslamate_db", "mqtt", "tiles", "geocoding", "release_check"])
+                               "teslamate_db", "mqtt", "release_check"])
+        # the online map tiles and the address lookup work as before, but are no rows of this list
+        self.assertFalse({"tiles", "geocoding"} & set(ids))
         for c in d["connections"]:
             self.assertEqual(set(c), CONN_KEYS, c["id"])
             self.assertIn(c["kind"], KINDS)
@@ -54,8 +56,7 @@ class Overview(ServerCase):
             if c["kind"] in ("tesla", "teslafi"):
                 self.assertEqual(c["id"], f"{c['kind']}:{c['account']}")
             # where each is changed, as the real server names it (crates/web/src/resources/overview.rs)
-            where = {"tiles": "/settings/display#maps", "geocoding": "/settings/display#addresses",
-                     "release_check": "/settings/display#release"}
+            where = {"release_check": "/settings/display#release"}
             if c["kind"] in where:
                 self.assertEqual(c["link"], where[c["kind"]])
         by = {c["id"]: c for c in d["connections"]}
@@ -111,9 +112,8 @@ class Overview(ServerCase):
         # nothing comes from a CAN Bridge while its car sleeps or stays quiet
         self.assertEqual(sum(h["count"] for h in by["smo:c3"]["hourly"]), 0)
         self.assertIn(0, [h["count"] for h in by["smo:c1"]["hourly"]])
-        # the tiles follow the day: nothing at night
-        self.assertIn(0, [h["count"] for h in by["tiles"]["hourly"]])
-        self.assertGreater(max(h["count"] for h in by["tiles"]["hourly"]), 100)
+        # the MQTT broker follows the day
+        self.assertGreater(max(h["count"] for h in by["mqtt"]["hourly"]), 100)
 
     def test_problems(self):
         d = self.c.get(PATH)

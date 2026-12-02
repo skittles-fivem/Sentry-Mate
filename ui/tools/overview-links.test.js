@@ -1,8 +1,7 @@
-// The connections overview's links in Chromium on the dev API server, in every built-in pack (Instrument; the others are archived): the rows for the online
-// map tiles, the address lookup and the release check name where each is changed
-// (`/settings/display#maps`, `#addresses`, `#release`, as the real server sends them), and each opens the section
-// where it lives now (shared/state.js MOVED: `#map-tiles` and `#address-lookup` of Settings: Maps and addresses,
-// `#release-check` of Settings: Server and access), drawn and scrolled to.
+// The connections overview's link in Chromium on the dev API server, in every built-in pack (Instrument; the others are archived): the row for the
+// release check names where it is changed (`/settings/display#release`, as the real server sends it), and opens the
+// section where it lives now (shared/state.js MOVED: `#release-check` of Settings: Server and access), drawn and
+// scrolled to. (The online map tiles and the address lookup are no rows of the overview.)
 // Run: node --test ui/tools/overview-links.test.js. `PACKS=a,b` runs only those. Skipped when Playwright is not installed.
 'use strict';
 
@@ -20,8 +19,6 @@ try { playwright = require('playwright'); } catch { /* not installed: skip */ }
 const PACKS = (process.env.PACKS || BUILTIN_PACKS.join(',')).split(',').filter(Boolean);
 // the link the real server sends, and where the pack opens it: the page, its address and the section's id
 const LINKS = {
-  tiles: { link: '/settings/display#maps', page: 'settings-maps', at: '/settings/maps#map-tiles' },
-  geocoding: { link: '/settings/display#addresses', page: 'settings-maps', at: '/settings/maps#address-lookup' },
   release_check: { link: '/settings/display#release', page: 'settings-server', at: '/settings/server#release-check' },
 };
 
@@ -45,13 +42,14 @@ function devServer(pack) {
 }
 
 for (const pack of PACKS) {
-  test(`${pack}: the overview's links for map tiles, address lookup and release check open their section`, { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async () => {
+  test(`${pack}: the overview's link for the release check opens its section`, { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async () => {
     const browser = await playwright.chromium.launch();
     const server = await devServer(pack);
     try {
       const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
       const overview = await (await context.request.get(`${server.origin}/api/v1/integrations/overview`)).json();
       const rows = overview.connections || overview.items;
+      assert.ok(!rows.some((r) => r.kind === 'tiles' || r.kind === 'geocoding'), 'the overview has no map tiles or address lookup row');
       for (const [kind, want] of Object.entries(LINKS)) {
         const row = rows.find((r) => r.kind === kind);
         assert.ok(row, `the overview has a ${kind} row`);

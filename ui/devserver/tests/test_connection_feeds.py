@@ -104,7 +104,7 @@ class Feeds(ServerCase):
                                    and any(e["event"] == "connections" for e in ev), seconds=6)
         # (the connections overview: theirs holds their own car's CAN Bridge row and the rows of no car alone)
         mine = next(e for e in theirs if e["event"] == "connections")["data"]
-        self.assertTrue(all(c["kind"] in ("smo", "tiles", "geocoding", "release_check") for c in mine["connections"]))
+        self.assertTrue(all(c["kind"] in ("smo", "release_check") for c in mine["connections"]))
         self.assertTrue(all(c["car"] == "c1" for c in mine["connections"] if c["kind"] == "smo"))
         self.assertNotIn("feed", {e["event"] for e in theirs})
         self.assertIn("connections", {e["event"] for e in everyone})

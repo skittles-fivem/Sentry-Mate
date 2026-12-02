@@ -164,10 +164,10 @@ Decisions on points the API document left open are at the end of `docs/ui-api.md
 
 `GET /api/v1/integrations/overview` (admin; `watch` gets `403`, like every `/integrations` route) lists the CAN
 Bridge of each car (the sold car `c0` has none), the Tesla and TeslaFi accounts, local TeslaMate (MQTT, database),
-the MQTT broker, online map tiles, address lookup and the release check, in that order, from the mock's own state
+the MQTT broker and the release check, in that order, from the mock's own state
 (`mockapi/resources/overview.py`). With the default flags: `c1` and `c2` live (driving, charging), `c3` in
 `problem` (`quiet`: its CAN Bridge has sent nothing since the log that failed its check, about 55 h before "now";
-the one open problem), TeslaFi `idle` (`parked`: it reads `c3`), the TeslaMate database, address lookup (offline)
+the one open problem), TeslaFi `idle` (`parked`: it reads `c3`), the TeslaMate database
 and the release check `off`. Synthetic cars are live when driving, charging or parked, else `idle` (`car_asleep`).
 `--teslamate-trouble`, `--release-check error`, a Tesla sign-in refused or TeslaFi token refused put that
 connection in `problem` with an open problem since its error.
@@ -175,8 +175,8 @@ connection in `problem` with an open problem since its error.
 The hourly counters are worked out, never stored: a featured car's CAN Bridge sends a log a minute while the car
 is awake (nothing while it sleeps), the Tesla and TeslaFi counts follow their paces and their cars, the rest
 follow a day-time shape (Pacific time); the odd failed try is marked, and a try inside a problem counts as an
-error. The five resolved problems of the week (`c1`'s CAN Bridge offline for the afternoon two days before, as in
-its sources; Tesla, TeslaMate's broker, the MQTT broker, the tiles: 12 minutes to 6 hours) are fixed relative to
+error. The four resolved problems of the week (`c1`'s CAN Bridge offline for the afternoon two days before, as in
+its sources; Tesla, TeslaMate's broker, the MQTT broker: 12 minutes to 6 hours) are fixed relative to
 `--now-ms`; `uptime` is the share of the period outside the connection's problems. On a running clock the current
 hour's count grows, `last_ok_ms` and the open problem's `duration_ms` move on, and the list keeps its order.
 
