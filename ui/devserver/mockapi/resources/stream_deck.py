@@ -480,17 +480,37 @@ def now_one(req):
 def on_link(wc_cars, mine, existing=None):
     """Whether a connector naming `wc_cars` is on a link of `mine` (as the server): it names cars, and all of them are
     the link's; or it names none (it could charge any car), the link has cars and every one of `existing` (the cars a
-    link must read for that: every car that exists, a sold one too; `None`: not known) is among them."""
+    link must read for that: every car that exists, a sold one too unless the link's maker is now an admin who sees
+    every car; `None`: not known) is among them."""
     if wc_cars:
         return all(c in mine for c in wc_cars)
     return bool(mine) and existing is not None and all(c in mine for c in existing)
 
 
-def _cars_to_cover(req):
+def _maker_sees_every_car(req, link):
+    """Whether the account that made the link is, now, an admin who sees every car (as the server): an account of that
+    name exists, was there when the link was made, is an admin and is not limited to some cars. Gone, demoted or limited
+    to some cars: no."""
+    a = req.store.account_by_name(link.get("made_by"))
+    return bool(a) and a["role"] == "admin" and a["cars"] == "all" and a["created_ms"] <= link["made_ms"]
+
+
+def _sold(req, cid):
+    try:
+        return bool(req.store.car_meta(cid).get("sold"))
+    except Exception:  # noqa: BLE001 - a sold flag that cannot be read: the car counts
+        return False
+
+
+def _cars_to_cover(req, link):
     """Every car that exists, a sold one too (a flag the owner can take off again: it is still in the fleet and an admin
-    of some cars does not see it)."""
+    of some cars does not see it); the sold cars left out only when the link's maker is, now, an admin who sees every
+    car (they see the sold car anyway)."""
     ds = req.ds
-    return list(ds.car_ids_featured()) + [f"c{i}" for i in range(4, ds.synthetic.n + 1)]
+    cars = list(ds.car_ids_featured()) + [f"c{i}" for i in range(4, ds.synthetic.n + 1)]
+    if _maker_sees_every_car(req, link):
+        cars = [c for c in cars if not _sold(req, c)]
+    return cars
 
 
 def _wc_item(app, wc, now):
@@ -521,7 +541,7 @@ def _wc_items(req):
     mine = _cars(req, link)
     items = sorted(wall_connector._t(req)["items"].values(), key=lambda w: w["id"])
     assign = wall_connector._t(req).get("assign", {})
-    existing = _cars_to_cover(req) if any(not w["cars"] for w in items) else None
+    existing = _cars_to_cover(req, link) if any(not w["cars"] for w in items) else None
 
     def open_on_link(wc):
         # as the server: an admin's word that the open session is a car's outside the link takes it off the link

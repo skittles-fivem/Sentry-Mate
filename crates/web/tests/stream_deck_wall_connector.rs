@@ -2,7 +2,7 @@
 //! The Stream Deck link's Wall Connector readings (`GET /api/v1/deck/wall-connector...`) through the real router
 //! (web::testkit, over TLS): a link sees a connector only when the connector names cars and every one of them is
 //! one of the link's cars that still exist, or when it names none and the link's cars are every car that exists (a
-//! sold car is one too); any other connector (another car's, one that names two cars of which one is outside the
+//! sold car is one too, unless the link's maker is now an admin of every car: then it need not be read); any other connector (another car's, one that names two cars of which one is outside the
 //! link, one that names none on a link of some cars) is not listed and answers exactly as a connector that does not
 //! exist; a connector whose open session an admin said is another car's is off the link while it is open; the token
 //! opens these routes and the `deck/now` ones and nothing else; the rate limits are the link's own. The connectors
@@ -412,33 +412,139 @@ async fn a_connector_that_names_no_car_is_on_a_link_of_every_car_and_on_no_other
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_connector_that_names_no_car_follows_the_cars_that_exist_a_sold_one_too() {
+async fn a_link_made_by_an_admin_of_every_car_need_not_read_a_sold_car_to_show_a_connector_that_names_no_car() {
     let w = world().await;
     let mut admin = w.s.admin().await;
     let some = w.link(&mut admin, &["c1"]).await;
-    assert!(!w.ids(&some).await.contains(&"wc4".to_string()), "car B exists and is not the link's");
+    assert!(!w.ids(&some).await.contains(&"wc4".to_string()), "car B exists, is not sold and is not the link's");
 
-    // car B is marked sold: that is a flag the owner can take off again, B is still a car in the fleet and can still
-    // plug in without any charge of it read to tell its session, so a link of car A alone is still not a link of
-    // every car
+    // car B is marked sold (the owner's case: one car in use, one sold, a link of the car in use made by the admin who
+    // sees both): the sold car is left out of the cars the link must read, so the link of car A is a link of every car
+    // in use, the same link, at once
     let r = admin.patch("/api/v1/cars/c2", json!({ "version": 1, "sold": true, "sold_date": "2026-03-14" })).await;
     assert_eq!(r.status, 200, "{}", r.text());
-    assert_eq!(w.ids(&some).await, ["wc1", "wc5"]);
-    // and what names the sold car is still not the link's
-    let r = w.read(&format!("{WC}/wc2"), &some).await;
-    assert_eq!((r.status, r.code().as_deref()), (404, Some("no_such_wall_connector")));
-    // a link that reads the sold car too is the link of every car
-    let both = w.link(&mut admin, &["c1", "c2"]).await;
-    assert!(w.ids(&both).await.contains(&"wc4".to_string()), "a link of every car, the sold one too");
+    assert_eq!(w.ids(&some).await, ["wc1", "wc4", "wc5"]);
+    let r = w.read(&format!("{WC}/wc4"), &some).await;
+    assert_eq!((r.status, r.json()["connector"].clone()), (200, json!({ "id": "wc4", "name": "Any car" })));
+    assert_eq!(w.read(&format!("{WC}/wc4/amps"), &some).await.text(), "34.0 A");
+    // what names the sold car is still not the link's
+    for path in [format!("{WC}/wc2"), format!("{WC}/wc3")] {
+        let r = w.read(&path, &some).await;
+        assert_eq!((r.status, r.code().as_deref()), (404, Some("no_such_wall_connector")), "{path}");
+    }
+    // another car that exists and is not sold (and not the link's): it counts, so the connector is off the link again
+    w.cars.lock().unwrap().insert(NEW_CAR);
+    assert_eq!(w.ids(&some).await, ["wc1", "wc5"], "a car in use that the link does not read");
+    w.cars.lock().unwrap().remove(&NEW_CAR);
+    assert_eq!(w.ids(&some).await, ["wc1", "wc4", "wc5"]);
+    // the car is not sold any more: it counts again, the same link, at once
+    let r = admin.patch("/api/v1/cars/c2", json!({ "version": 2, "sold": false })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(w.ids(&some).await, ["wc1", "wc5"], "car B is in use again, and not the link's");
 
-    // a car added later that the link does not read (a new car is in the directory): the connector leaves the link at
-    // once, the same link
+    // a link that reads both cars has it, sold or not
+    let both = w.link(&mut admin, &["c1", "c2"]).await;
+    assert!(w.ids(&both).await.contains(&"wc4".to_string()), "a link of both cars");
+
+    // a car that is not sold, added later and not read by the link (a new car is in the directory): the connector
+    // leaves the link at once, the same link
     w.cars.lock().unwrap().insert(NEW_CAR);
     assert!(!w.ids(&both).await.contains(&"wc4".to_string()), "a car the link does not read now exists");
     assert_eq!(w.ids(&both).await, ["wc1", "wc2", "wc3", "wc5"]);
     // (a car that is gone again: it is back)
     w.cars.lock().unwrap().remove(&NEW_CAR);
     assert!(w.ids(&both).await.contains(&"wc4".to_string()));
+    w.stop();
+}
+
+/// A second admin who sees every car (`second`), made by `admin`: the client signed in, the account's id and version.
+async fn second_admin(w: &World, admin: &mut Client) -> (Client, String, Value) {
+    let password = "a long enough password here";
+    let r = admin
+        .post(
+            "/api/v1/accounts",
+            json!({ "name": "second", "password": password, "role": "admin", "cars": "all",
+                    "confirm_password": ADMIN_PASSWORD }),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let (id, version) = (r.json()["id"].as_str().unwrap().to_string(), r.json()["version"].clone());
+    let mut c = w.s.client();
+    let r = c.post("/api/v1/session", json!({ "name": "second", "password": password })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    (c, id, version)
+}
+
+/// Car B marked sold, then a link of car A made by `second` (who sees every car): its token.
+async fn second_makes_a_link_of_a(w: &World, admin: &mut Client, second: &mut Client) -> String {
+    let r = admin.patch("/api/v1/cars/c2", json!({ "version": 1, "sold": true, "sold_date": "2026-03-14" })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = second.post(BASE, json!({ "cars": ["c1"], "confirm_password": "a long enough password here" })).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let token = r.json()["token"].as_str().unwrap().to_string();
+    assert_eq!(w.ids(&token).await, ["wc1", "wc4", "wc5"], "made by an admin of every car, car B sold");
+    token
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_maker_who_is_later_limited_to_some_cars_or_made_a_watcher_takes_the_connector_off_the_link_again() {
+    let w = world().await;
+    let mut admin = w.s.admin().await;
+    let (mut second, id, version) = second_admin(&w, &mut admin).await;
+    let token = second_makes_a_link_of_a(&w, &mut admin, &mut second).await;
+
+    // limited to car A (an admin of some cars now): the sold car B counts again, the same link, at once
+    let r = admin
+        .patch(
+            &format!("/api/v1/accounts/{id}"),
+            json!({ "version": version, "cars": ["c1"], "confirm_password": ADMIN_PASSWORD }),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(w.ids(&token).await, ["wc1", "wc5"], "the maker is an admin of some cars now");
+    let gone = w.read(&format!("{WC}/wc4"), &token).await;
+    assert_eq!((gone.status, gone.code().as_deref()), (404, Some("no_such_wall_connector")));
+
+    // every car again: back
+    let r = admin
+        .patch(
+            &format!("/api/v1/accounts/{id}"),
+            json!({ "version": r.json()["version"].clone(), "cars": "all", "confirm_password": ADMIN_PASSWORD }),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(w.ids(&token).await, ["wc1", "wc4", "wc5"], "an admin of every car again");
+
+    // a watcher (every car, but not an admin): not a maker who is known to see every car
+    let r = admin
+        .patch(
+            &format!("/api/v1/accounts/{id}"),
+            json!({ "version": r.json()["version"].clone(), "role": "watch", "confirm_password": ADMIN_PASSWORD }),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(w.ids(&token).await, ["wc1", "wc5"], "the maker is not an admin now");
+    w.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_maker_who_is_removed_takes_the_connector_off_the_link_and_a_later_account_of_the_name_does_not_bring_it_back()
+ {
+    let w = world().await;
+    let mut admin = w.s.admin().await;
+    let (mut second, id, _) = second_admin(&w, &mut admin).await;
+    let token = second_makes_a_link_of_a(&w, &mut admin, &mut second).await;
+
+    let r = admin.delete(&format!("/api/v1/accounts/{id}"), json!({ "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(w.ids(&token).await, ["wc1", "wc5"], "the maker is gone: the sold car counts");
+    let gone = w.read(&format!("{WC}/wc4"), &token).await;
+    assert_eq!((gone.status, gone.code().as_deref()), (404, Some("no_such_wall_connector")));
+
+    // an admin of every car who takes the name later did not make the link
+    w.s.advance(5_000);
+    let _later = second_admin(&w, &mut admin).await;
+    assert_eq!(w.ids(&token).await, ["wc1", "wc5"], "an account of the same name made later is not the maker");
     w.stop();
 }
 

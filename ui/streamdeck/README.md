@@ -9,8 +9,9 @@ it installs beside Sentry Six Manager's.
 Two actions: **Car stat** (one of the car's live values, `GET /api/v1/deck/now`) and **Wall Connector** (one
 connector's power in kW, the default, or its current, voltage or session energy, `GET /api/v1/deck/wall-connector`;
 the same link and token). A Wall Connector is on the link when it names cars and all of them are the link's
-cars, or when it names none and the link's cars are every car that exists; any other (one that names a car outside the
-link, or none on a link of some cars) is not offered and its key says `connector?`
+cars, or when it names none and the link's cars are every car that exists (a sold car need not be one of them when the
+admin who made the link sees every car); any other (one that names a car outside the link, or none on a link of some
+cars) is not offered and its key says `connector?`
 (`docs/ui-api.md`, "Wall Connectors on the link").
 
 - `stats.js`: the one list of stats (`[id, label]`, `DECK_STATS`) and the Wall Connector's four values

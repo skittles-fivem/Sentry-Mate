@@ -12,13 +12,16 @@
 //! **Which connectors are on the link.** The link never shows data, ids or activity of a car it cannot see, so a
 //! connector is on it only when it names cars and every one of them is one of the link's cars that still exist, or
 //! when it names none (it could charge any car) and the link's cars are every car that exists on the server (there
-//! is no other car for it to tell of). A connector that is not on the link is not
+//! is no other car for it to tell of). A car an admin marked sold counts as one that exists, unless the account that
+//! made the link is, now, an admin who sees every car (it sees the sold car too, so the link shows nothing its maker
+//! could not see): then the link need not read the sold cars. The maker gone, unknown, demoted or limited to some
+//! cars, and the sold car counts again. A connector that is not on the link is not
 //! listed and a request for it answers as one that does not exist (`404 no_such_wall_connector`, the same code and
 //! body as a made-up id). Nor is one whose open session an admin said a car outside the link charged (or whose
 //! attribution names one): it is off the link for as long as that session is open. Nothing in an answer names a
 //! car, a serial number, the connector's address or its place.
 
-use super::{CACHE_MS, STALE_S, admit, cars_of, stats::number, token_of};
+use super::{CACHE_MS, Link, STALE_S, admit, cars_of, made_by_every_car_admin, stats::number, token_of};
 use crate::resources::wall_connector::WallConnectorService;
 use crate::{ApiError, ApiResult, AppState, Conn, Params};
 use axum::extract::{Path, State};
@@ -48,10 +51,20 @@ pub fn on_link(cars: &[CarId], mine: &[CarId], existing: Option<&[CarId]>) -> bo
 
 /// The cars a link must read for a connector that names none to be on it: every car that exists, one an admin marked
 /// sold too (that is a reversible flag: the car is still in the fleet, an admin of some cars does not see it, and it
-/// can still plug in without any charge of it being read to tell its session). `None`: the server cannot list its
-/// cars.
-fn cars_to_cover(app: &AppState) -> Option<Vec<CarId>> {
-    app.cars_existing()
+/// can still plug in without any charge of it being read to tell its session). Only when the link's maker is, now, an
+/// admin who sees every car are the sold cars left out: the maker sees them anyway, so the link shows nothing the
+/// maker could not see. The maker gone, unknown or limited to some cars, a car whose sold flag cannot be read, or an
+/// engine that is not there: the sold car counts. `None`: the server cannot list its cars.
+fn cars_to_cover(app: &AppState, link: &Link) -> Option<Vec<CarId>> {
+    let all = app.cars_existing()?;
+    let engine = app.service::<Engine>().ok();
+    let every = engine.is_some() && made_by_every_car_admin(app, link);
+    Some(cover(all, every, |c| engine.as_ref().is_some_and(|e| engine::query::fleet::is_sold(e, c))))
+}
+
+/// The cars of `all` a link must read: every one, or (`maker_sees_every_car`) those that are not `sold`.
+fn cover(all: Vec<CarId>, maker_sees_every_car: bool, sold: impl Fn(CarId) -> bool) -> Vec<CarId> {
+    if maker_sees_every_car { all.into_iter().filter(|c| !sold(*c)).collect() } else { all }
 }
 
 /// Whether a link of `mine` has cars and every car that exists (`existing`, `None`: not known) is one of them.
@@ -122,14 +135,15 @@ fn item(c: &Connector, st: &Status, now_ms: u64) -> Value {
 
 /// The link's connectors as answers (from the last [`CACHE_MS`] when nothing that decides who is on the link, or
 /// which session is open, has changed since). Blocking.
-fn items(app: &AppState, mine: &[CarId]) -> ApiResult<Vec<Value>> {
+fn items(app: &AppState, link: &Link, mine: &[CarId]) -> ApiResult<Vec<Value>> {
     let Ok(svc) = app.service::<WallConnectorService>() else { return Ok(Vec::new()) };
     let engine = app.service::<Engine>().ok();
-    let existing = cars_to_cover(app);
+    let existing = cars_to_cover(app, link);
     let on = visible(&svc, mine, existing.as_deref());
     let now = wallconnector::now_ms();
-    // the key says which cars the link reads, whether they are every car that exists (a connector that names none is
-    // on the link then), and which connectors (and versions, and open sessions) the answer is for: a change of any is
+    // the key says which cars the link reads, whether they are every car it must read (a connector that names none is
+    // on the link then; who made the link now, and which cars are sold, decide which cars it must read, so they are
+    // in this one answer), and which connectors (and versions, and open sessions) the answer is for: a change of any is
     // new (and a link never gets the answer made for another link's cars)
     let key = format!(
         "wall-connector|{}|{}|{}",
@@ -170,7 +184,7 @@ fn items(app: &AppState, mine: &[CarId]) -> ApiResult<Vec<Value>> {
 fn answer(app: &AppState, ip: IpAddr, token: Option<String>, which: Option<&str>) -> ApiResult<Vec<Value>> {
     let link = admit(app, ip, token.as_deref(), true)?;
     let mine = cars_of(app, &link);
-    let all = items(app, &mine)?;
+    let all = items(app, &link, &mine)?;
     let Some(want) = which.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(all) };
     let w = want.to_lowercase();
     // only the link's own connectors are looked at: any other answers as none at all
@@ -326,6 +340,52 @@ mod tests {
         assert!(!on_link(&[], &[1], None));
         assert!(!on_link(&[], &[], None));
         assert!(!on_link(&[], &[], Some(&[1, 2])));
+    }
+
+    #[test]
+    fn a_sold_car_need_not_be_read_by_a_link_made_by_an_admin_of_every_car_only() {
+        // cars 1 (not sold) and 2 (sold): the owner's case, a link of car 1 made by an admin of every car
+        let sold = |c: CarId| c == 2;
+        let must = cover(vec![1, 2], true, sold);
+        assert_eq!(must, [1]);
+        assert!(on_link(&[], &[1], Some(must.as_slice())), "the sold car is left out for such a maker");
+        // any other maker (some cars, demoted, gone, unknown): the sold car counts, as before
+        let must = cover(vec![1, 2], false, sold);
+        assert_eq!(must, [1, 2]);
+        assert!(!on_link(&[], &[1], Some(must.as_slice())));
+        // a car that is not sold still counts for an admin of every car
+        let must = cover(vec![1, 2, 3], true, sold);
+        assert_eq!(must, [1, 3]);
+        assert!(!on_link(&[], &[1], Some(must.as_slice())), "car 3 is not sold and not on the link");
+        assert!(on_link(&[], &[1, 3], Some(must.as_slice())));
+        // nothing left to read (every car sold): a link that has a car is covered, one of no cars is not
+        let must = cover(vec![2], true, sold);
+        assert!(must.is_empty());
+        assert!(on_link(&[], &[2], Some(must.as_slice())));
+        assert!(!on_link(&[], &[], Some(must.as_slice())));
+    }
+
+    #[test]
+    fn only_an_account_that_is_now_an_admin_of_every_car_is_a_maker_who_sees_every_car() {
+        use super::super::maker_sees_every_car;
+        let account = |role, cars, created_ms| accounts::AccountView {
+            id: 1,
+            name: "owner".into(),
+            role,
+            two_step: false,
+            cars,
+            ui_pack: None,
+            created_ms,
+            password_needed: false,
+        };
+        assert!(maker_sees_every_car(&account(accounts::Role::Admin, None, 100), 200));
+        assert!(maker_sees_every_car(&account(accounts::Role::Admin, None, 200), 200));
+        // an admin of some cars (or of none), or a watcher, whatever cars: not
+        assert!(!maker_sees_every_car(&account(accounts::Role::Admin, Some(2), 100), 200));
+        assert!(!maker_sees_every_car(&account(accounts::Role::Admin, Some(0), 100), 200));
+        assert!(!maker_sees_every_car(&account(accounts::Role::WatchOnly, None, 100), 200));
+        // an account of the same name made after the link was: not the one that made it
+        assert!(!maker_sees_every_car(&account(accounts::Role::Admin, None, 201), 200));
     }
 
     #[test]

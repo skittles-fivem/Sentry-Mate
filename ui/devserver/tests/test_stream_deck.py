@@ -140,7 +140,8 @@ class StreamDeck(ServerCase):
 
 class StreamDeckWallConnector(ServerCase):
     """The Wall Connector readings of the link: a connector that names cars, all of them the link's, or one that names
-    none when the link's cars are every car that exists (a sold one too). The mock's connectors: wc1
+    none when the link's cars are every car that exists (a sold one too, unless the link's maker is now an admin who
+    sees every car). The mock's connectors: wc1
     "Garage" names c2, wc2 "Driveway" names c1, wc3 "Old garage" names no car."""
 
     def make(self, cars):
@@ -202,18 +203,65 @@ class StreamDeckWallConnector(ServerCase):
         st, _, raw = anon.request("GET", f"{WC}/wc2", headers={"Authorization": f"Bearer {only}"})
         self.assertEqual((st, raw), (404, nothing))
 
-    def test_5_a_connector_that_names_no_car_is_on_a_link_of_every_car_only(self):
-        # the mock's cars: c1, c2 and c3, and c0 (Ember, sold: a sold car is still a car the link must read)
+    def test_5_a_connector_that_names_no_car_is_on_a_link_of_every_car_in_use(self):
+        # the mock's cars: c1, c2 and c3, and c0 (Ember, sold). The link is made by the admin of every car, who sees the
+        # sold car too: it need not be read, any other car must be
         every = self.make(["c0", "c1", "c2", "c3"])
         self.assertEqual(self.ids(every), ["wc1", "wc2", "wc3"])
         _, raw = self.read(f"{WC}/wc3", every)
         self.assertEqual(json.loads(raw)["connector"], {"id": "wc3", "name": "Old garage"})
         _, raw = self.read(f"{WC}/OLD%20GARAGE", every)
         self.assertEqual(json.loads(raw)["connector"]["id"], "wc3", "by name, any case")
-        for cars in (["c1"], ["c1", "c2"], ["c1", "c3"], ["c2", "c3"], ["c1", "c2", "c3"]):
+        in_use = self.make(["c1", "c2", "c3"])
+        self.assertEqual(self.ids(in_use), ["wc1", "wc2", "wc3"], "every car that is not sold")
+        for cars in (["c1"], ["c1", "c2"], ["c1", "c3"], ["c2", "c3"], ["c0", "c1", "c2"], ["c0"]):
             tok = self.make(cars)
             self.assertNotIn("wc3", self.ids(tok), cars)
             self.read(f"{WC}/wc3", tok, expect=404)
+
+    def second_admin(self, name):
+        """A client signed in as a new admin of every car (made by the first), and its account id."""
+        pw = "made-up-pass-9"
+        made = self.c.json("POST", "/api/v1/accounts", {"name": name, "password": pw, "role": "admin", "cars": "all",
+                                                         "confirm_password": PW}, expect=201)
+        a = self.server.client()
+        a.cookie = "sentry-mate=out"
+        a.json("POST", "/api/v1/session", {"name": name, "password": pw})
+        return a, made["id"], pw
+
+    def test_6_a_link_made_by_an_admin_of_some_cars_still_reads_a_sold_car(self):
+        self.make(["c1", "c2", "c3"])  # a link of cars they see: theirs to replace
+        a = self.limited_admin("someone", ("c1", "c2", "c3"))
+        tok =a.json("POST", BASE, {"cars": ["c1", "c2", "c3"], "confirm_password": "made-up-pass-9"},
+                     expect=201)["token"]
+        self.assertEqual(self.ids(tok), ["wc1", "wc2"], "c0 is sold and not theirs, and still a car it could be")
+        self.read(f"{WC}/wc3", tok, expect=404)
+
+    def test_7_a_maker_who_is_demoted_limited_or_removed_takes_the_connector_off_the_link(self):
+        a, acc, pw = self.second_admin("maker")
+        tok = a.json("POST", BASE, {"cars": ["c1", "c2", "c3"], "confirm_password": pw}, expect=201)["token"]
+        self.assertEqual(self.ids(tok), ["wc1", "wc2", "wc3"])
+        version = self.c.get(f"/api/v1/accounts/{acc}")["version"]
+        # limited to some cars: the sold car counts again, the same link
+        limited = self.c.json("PATCH", f"/api/v1/accounts/{acc}",
+                              {"version": version, "cars": ["c1", "c2", "c3"], "confirm_password": PW})
+        self.assertEqual(self.ids(tok), ["wc1", "wc2"])
+        self.read(f"{WC}/wc3", tok, expect=404)
+        # every car again: back
+        every = self.c.json("PATCH", f"/api/v1/accounts/{acc}",
+                            {"version": limited["version"], "cars": "all", "confirm_password": PW})
+        self.assertEqual(self.ids(tok), ["wc1", "wc2", "wc3"])
+        # a watcher: not an admin
+        watch = self.c.json("PATCH", f"/api/v1/accounts/{acc}",
+                            {"version": every["version"], "role": "watch", "confirm_password": PW})
+        self.assertEqual(self.ids(tok), ["wc1", "wc2"])
+        self.c.json("PATCH", f"/api/v1/accounts/{acc}",
+                    {"version": watch["version"], "role": "admin", "confirm_password": PW})
+        self.assertEqual(self.ids(tok), ["wc1", "wc2", "wc3"], "an admin of every car again")
+        # removed: gone
+        self.c.json("DELETE", f"/api/v1/accounts/{acc}", {"confirm_password": PW})
+        self.assertEqual(self.ids(tok), ["wc1", "wc2"])
+        self.read(f"{WC}/wc3", tok, expect=404)
 
     def test_4_an_open_session_said_to_be_another_cars_takes_the_connector_off_the_link(self):
         rep = self.c.get("/api/v1/wall-connector-report")

@@ -36,8 +36,10 @@ function show(said) {
 function saveKey() {
   send({ event: 'setSettings', context: uuid, payload: isWc ? { connector: $('connector').value, value: $('value').value } : { stat: $('stat').value } });
 }
-// What to do when the link has no Wall Connector: the server shows one only when every car it charges is a car of the link.
-const NO_CONNECTOR ='No Wall Connector is on this link. In Sentry Mate, open Settings → Integrations → Wall Connector, edit the connector and tick the cars it charges under "Cars that charge here": all of them must be cars this link reads. A connector with no car ticked shows here only when this link reads every car.';
+// What to do when the link has no Wall Connector: the server shows one only when every car it charges is a car of the link
+// (one that names none: when the link reads every car that is not sold, or every car at all when the link's maker is not
+// an admin of every car).
+const NO_CONNECTOR ='No Wall Connector is on this link. In Sentry Mate, open Settings → Integrations → Wall Connector, edit the connector and tick the cars it charges under "Cars that charge here": all of them must be cars this link reads. A connector with no car ticked shows here only when this link reads every car in use (a sold car need not be read when an admin who sees every car made the link).';
 
 /** Asks the plugin for the connectors on the link (it answers with sendToPropertyInspector). */
 function askConnectors() {

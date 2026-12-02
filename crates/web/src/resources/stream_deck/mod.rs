@@ -222,6 +222,19 @@ fn cars_of(app: &AppState, l: &Link) -> Vec<CarId> {
     l.cars.iter().filter_map(|c| ids::parse_car(c)).filter(|c| app.car_exists(*c)).collect()
 }
 
+/// Whether the account that made the link, as it is now, is an admin who sees every car: the account of that name
+/// exists, was there when the link was made (a later one of the same name is another's), is an admin and is not
+/// limited to some cars. Gone, unknown, demoted, or limited to some cars: not (a link of theirs does not read what
+/// they cannot see now).
+fn made_by_every_car_admin(app: &AppState, l: &Link) -> bool {
+    app.accounts.account_named(&l.made_by).is_some_and(|a| maker_sees_every_car(&a, l.made_ms))
+}
+
+/// [`made_by_every_car_admin`] of the maker's account `a` and the time the link was made.
+fn maker_sees_every_car(a: &accounts::AccountView, made_ms: u64) -> bool {
+    a.role == accounts::Role::Admin && a.cars.is_none() && a.created_ms <= made_ms
+}
+
 const EVERY_CAR: &str = "Only an admin who sees every car can make a new Stream Deck link, or turn it off, while it reads a car \
      they do not see.";
 

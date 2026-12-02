@@ -1299,6 +1299,11 @@ impl Accounts {
         self.index().by_id.get(&id).map(Summary::view)
     }
 
+    /// The account now named `name` (any case), `None` when there is none (it was removed, or never was).
+    pub fn account_named(&self, name: &str) -> Option<AccountView> {
+        self.index().find(&name_key(name)).map(Summary::view)
+    }
+
     /// Accounts in name order, `limit` at a time, after the name `after` (for the next page).
     pub fn list(&self, after: Option<&str>, limit: usize) -> Vec<AccountView> {
         let idx = self.index();
