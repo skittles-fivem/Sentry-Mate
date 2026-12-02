@@ -107,6 +107,8 @@ pub(super) struct Attributed {
     pub why: Option<Why>,
     /// The car found is known to be at the connector's place (its charge's position, or its live one).
     pub here: bool,
+    /// The car found was told by its charges alone ([`Case::by_charge`]): what the upkeep notes as found with a charge.
+    pub by_charge: bool,
 }
 
 /// A car's clock and the connector's may differ: a charge's times are widened by this much when they are laid over
@@ -198,13 +200,26 @@ struct Case {
     /// A weak case whose weakness may come from a part of the car's charging that is missing (see [`lacks_a_part`]):
     /// it says nothing against the car found for the session before.
     partial: bool,
+    /// Strong from its charges alone, before any live values are laid over it: a car whose charge of the session is
+    /// weak and that its live values alone made strong was not told by a charge, so it is not noted as found with one
+    /// ([`remember`]) and settles no tie later.
+    by_charge: bool,
 }
 
 impl Case {
     /// The car found for the session before, with nothing but that to say for it (no charge, nor live values, tells
     /// it now): its place is not known and it ranks last.
     fn prior(car: CarId) -> Case {
-        Case { car, charge: None, charges: Vec::new(), at: At::Unknown, score: 0.0, strong: true, partial: false }
+        Case {
+            car,
+            charge: None,
+            charges: Vec::new(),
+            at: At::Unknown,
+            score: 0.0,
+            strong: true,
+            partial: false,
+            by_charge: false,
+        }
     }
 }
 
@@ -302,7 +317,7 @@ fn cases(s: &Session, all: &[Session], chs: &[(Charge, At)], cars: &[CarId]) -> 
                 lacks_a_part(w * 0.9 * part, pack, s.start_ms, first)
             });
         let charges = mine.iter().map(|x| x.0.clone()).collect();
-        out.push(Case { car, charge: Some((*best).clone()), charges, at, score, strong, partial });
+        out.push(Case { car, charge: Some((*best).clone()), charges, at, score, strong, partial, by_charge: strong });
     }
     out
 }
@@ -350,6 +365,7 @@ fn live_cases(e: &Engine, place: Option<&model::Place>, power_kw: Option<f64>, c
             score: 1.0 + power.unwrap_or(0.5) * 2.0,
             strong,
             partial: false,
+            by_charge: false,
         });
     }
     out
@@ -491,6 +507,7 @@ fn settle(out: &mut [Attributed], o: &Open, with_prior: bool) -> bool {
         Ok(x) => {
             a.here = x.at == At::Here;
             (a.car, a.charge, a.charges, a.how, a.why) = (Some(x.car), x.charge, x.charges, How::Auto, None);
+            a.by_charge = x.by_charge;
             true
         }
         Err(w) => {
@@ -591,7 +608,8 @@ fn attributed_as(
                     for l in live_cases(e, place, power, &cands) {
                         match found.iter_mut().find(|x| x.car == l.car) {
                             Some(x) => {
-                                // (its charge and its live values both say it)
+                                // (its charge and its live values both say it; `by_charge` stays what its charges
+                                // alone said: a weak charge made strong by live values is no charge that told it)
                                 x.score += l.score;
                                 x.strong |= l.strong;
                                 x.at = x.at.max(l.at);
@@ -624,6 +642,7 @@ fn attributed_as(
                 how,
                 why: None,
                 here,
+                by_charge: false,
             });
         }
     }
@@ -651,7 +670,8 @@ fn attributed_as(
 /// found ([`attributed`]): from then on it no longer follows the cars' charges (a charge dated again by a rebuild
 /// does not move it). An admin's word still wins, and taking it back ("work it out again") lets it be found again.
 /// The car found for a session still going on is written down too, without being kept (`auto_car`, used by `pick`),
-/// with whether a charge of its own told it (`auto_charged`: a car found from live values alone settles no tie).
+/// with whether a charge of its own told it (`auto_charged`: a car found from live values alone settles no tie; a car
+/// whose charge of the session is weak and that its live values made strong counts as found from live values alone).
 /// The car found before counts here whatever the session's age (`attributed_as`): a car only it tells, with its
 /// charge (a charge with a part missing, a tie it settles), is kept once the session settled, when a read no longer
 /// uses it.
@@ -667,8 +687,8 @@ pub fn remember(e: &Engine, svc: &WallConnectorService, now_ms: u64) {
             && s.car.is_none()
             && a.how == How::Auto
             && let Some(car) = a.car
-            && (s.auto_car != Some(car) || (a.charge.is_some() && !s.auto_charged))
-            && let Err(err) = svc.note_auto(&a.connector.id, s.id, car, a.charge.is_some())
+            && (s.auto_car != Some(car) || (a.by_charge && !s.auto_charged))
+            && let Err(err) = svc.note_auto(&a.connector.id, s.id, car, a.by_charge)
         {
             tracing::warn!(connector = %a.connector.id, error = %err, "a Wall Connector session's car found was not noted");
         }
@@ -1131,7 +1151,7 @@ mod tests {
     }
 
     fn case(car: CarId, strong: bool, score: f64, at: At) -> Case {
-        Case { car, charge: None, charges: Vec::new(), at, score, strong, partial: false }
+        Case { car, charge: None, charges: Vec::new(), at, score, strong, partial: false, by_charge: false }
     }
 
     /// A case told by a charge of the car (as well as, maybe, its live values).
@@ -1162,7 +1182,7 @@ mod tests {
             inputs: Default::default(),
             rules_version: 0,
         };
-        Case { charge: Some(ch.clone()), charges: vec![ch], ..case(car, strong, score, at) }
+        Case { charge: Some(ch.clone()), charges: vec![ch], by_charge: strong, ..case(car, strong, score, at) }
     }
 
     #[test]
@@ -1242,6 +1262,14 @@ mod tests {
         assert_eq!(none(pick(weak(), live_told(2))), Err(Why::NoCharge));
         let best = vec![charged(1, true, 1.0, At::Unknown), charged(2, true, 2.0, At::Unknown)];
         assert_eq!(none(pick(best, live_told(1))), Ok(2));
+        // the case picked says whether its charges alone told it: a weak charge its live values made strong did not
+        let by_charge = |r: Result<Case, Why>| r.map(|c| (c.car, c.charge.is_some(), c.by_charge));
+        let mut merged = charged(1, false, 3.0, At::Here);
+        merged.strong = true;
+        assert_eq!(by_charge(pick(vec![merged], None)), Ok((1, true, false)));
+        assert_eq!(by_charge(pick(vec![charged(1, true, 3.0, At::Here)], None)), Ok((1, true, true)));
+        assert_eq!(by_charge(pick(vec![live(1, 3.0)], None)), Ok((1, false, false)));
+        assert_eq!(by_charge(pick(Vec::new(), told(1))), Ok((1, false, false)));
     }
 
     #[test]

@@ -1560,6 +1560,52 @@ async fn the_car_found_from_live_values_does_not_settle_a_tie_of_cars_told_by_th
     w.svc.stop();
 }
 
+/// A car found for an open session because its live values say it charges here, while a charge of it that belongs to
+/// the session is weak (it charged on another charger at the place: its pack took far more than this wall gave), was
+/// told by its live values alone: the upkeep writes it down as found from live values, not with a charge, so it settles
+/// no tie of charges later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_car_its_live_values_alone_make_strong_over_a_weak_charge_is_noted_as_found_from_live_values() {
+    use std::sync::atomic::Ordering::SeqCst;
+    const H: u64 = 3_600_000;
+    let w = world().await;
+    let other = second_car(&w);
+    let home = add_home(&w);
+    let a = format!("c{}", w.car);
+    w.fake.charging.store(true, SeqCst);
+    let c = w
+        .svc
+        .add(wallconnector::Draft {
+            name: "Garage".into(),
+            host: "127.0.0.1".into(),
+            cars: vec![],
+            place: Some(home.id),
+        })
+        .unwrap();
+    let mut admin = w.s.admin().await;
+    // the first car says it charges at home, the second's Now is late
+    w.db.set_now(now_at_home(w.car, true)).unwrap();
+    w.db.set_now(now_at_home(other, false)).unwrap();
+    assert!(until(|| w.svc.status(&c.id).session.is_some_and(|x| x.last_ms > x.start_ms)).await);
+    let open = w.svc.status(&c.id).session.unwrap();
+    // its charge at home over the session: 20 kWh into the pack, far from the wall's few Wh, so a weak case
+    w.db.upsert(w.car, &[home_charge(w.car, home.id, open.start_ms - H, 2, 20.0)]).unwrap();
+    // (the server's clock stood still from its start, before the session began: it is brought to the real time)
+    let now = (accounts::system_clock())();
+    w.s.clock_ms.store(now, SeqCst);
+    let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", now - 3_600_000, now + 60_000);
+    let state = |w: &World| {
+        let s = w.svc.sessions(&c.id).unwrap().into_iter().find(|s| s.id == open.id).unwrap();
+        (s.car, s.auto_car, s.auto_charged)
+    };
+    assert_eq!(picks(&mut admin, &q).await[0].1, json!(a));
+    for _ in 0..2 {
+        web::resources::wall_connector::remember_cars(&w.s.app);
+        assert_eq!(state(&w), (None, Some(w.car), false), "its weak charge did not tell it: its live values did");
+    }
+    w.svc.stop();
+}
+
 /// A car marked sold is never one of the cars a session is told from: its stale "charging" Now neither is picked nor
 /// makes the car in use ambiguous, nor do its charges (a session kept for it before it was sold still names it).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
