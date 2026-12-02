@@ -299,16 +299,61 @@ impl Service {
         }
     }
 
-    /// Every connector with its status, oldest first.
+    /// Every connector with its status, oldest first (its open session read for its part number,
+    /// [`Service::status_for`]).
     pub fn list(&self) -> Vec<(Connector, Status)> {
-        self.inner.store.list().unwrap_or_default().into_iter().map(|c| (c.clone(), self.status(&c.id))).collect()
+        self.inner
+            .store
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| {
+                let st = self.status_for(&c);
+                (c, st)
+            })
+            .collect()
     }
 
     pub fn get(&self, id: &str) -> Result<(Connector, Status), ServiceError> {
         let c = self.inner.store.get(id)?;
-        Ok((c, self.status(id)))
+        let st = self.status_for(&c);
+        Ok((c, st))
     }
 
+    /// `c`'s status as a view shows it: its open session read for its part number ([`Service::open_as_read`]). The
+    /// task's own status ([`Service::status`]) keeps it as it goes on from what was saved.
+    fn status_for(&self, c: &Connector) -> Status {
+        let mut st = self.status(&c.id);
+        st.session = st.session.take().map(|open| self.open_as_read(c, open));
+        st
+    }
+
+    /// The open session `open` of connector `c` (without its curve) as it is read for its part number
+    /// ([`Session::for_market`]). The poller goes on from the session as it was saved, so one open across an upgrade
+    /// still has the 3 phases, the peak power and the summed energy the version before saved, and a view would show
+    /// them until it ends. One that reads the same (every session the poller began itself) is returned as it is; for
+    /// one that does not, its curve is read from the log, so that its summed energy is put right step by step as the
+    /// session detail puts it, not estimated.
+    fn open_as_read(&self, c: &Connector, open: Session) -> Session {
+        let market = c.session_market();
+        if market != Market::NorthAmerica || open.clone().for_market(market) == open {
+            return open;
+        }
+        let points = self
+            .inner
+            .store
+            .sessions_saved(&c.id)
+            .ok()
+            .and_then(|all| all.into_iter().find(|s| s.id == open.id))
+            .map(|s| s.points)
+            .unwrap_or_default();
+        let mut full = open;
+        full.points = points;
+        full.summary_for_market(market)
+    }
+
+    /// The task's own status of connector `id`: its open session as the poller goes on with it (as saved, never read
+    /// for a part number; [`Service::get`] and [`Service::list`] give the one a view shows).
     pub fn status(&self, id: &str) -> Status {
         let shared = lock(&self.inner.tasks).get(id).map(|t| t.shared.clone());
         shared.map(|s| lock(&s.status).clone()).unwrap_or_default()
@@ -323,13 +368,14 @@ impl Service {
 
     /// Connector `id`'s sessions without their curves, newest first; the open one with its newest totals.
     pub fn sessions(&self, id: &str) -> Result<Vec<Session>, ServiceError> {
-        self.inner.store.get(id)?;
+        let conn = self.inner.store.get(id)?;
         let mut all: Vec<Session> = self.inner.store.summaries(id)?.as_ref().clone();
         if let Some(open) = self.status(id).session
             && let Some(s) = all.iter_mut().find(|s| s.id == open.id)
         {
             let (car, assigned) = (s.car, s.assigned);
-            *s = open;
+            // (the open one is read for the part number like the saved ones: it may be one saved by the version before)
+            *s = self.open_as_read(&conn, open);
             if assigned {
                 (s.car, s.assigned) = (car, true);
             }
@@ -371,15 +417,22 @@ impl Service {
 
     /// One session with its curve (`id` its start time).
     pub fn session(&self, connector: &str, id: u64) -> Result<Session, ServiceError> {
-        self.inner.store.get(connector)?;
-        let mut s =
-            self.inner.store.sessions(connector)?.into_iter().find(|s| s.id == id).ok_or(ServiceError::NotFound)?;
+        let conn = self.inner.store.get(connector)?;
+        // as saved: the open session's totals (as the poller goes on from the saved one) are read for the part number
+        // together with its saved curve, so that a summed energy is put right from both
+        let mut s = self
+            .inner
+            .store
+            .sessions_saved(connector)?
+            .into_iter()
+            .find(|s| s.id == id)
+            .ok_or(ServiceError::NotFound)?;
         if let Some(open) = self.status(connector).session.filter(|o| o.id == id) {
             let points = std::mem::take(&mut s.points);
             s = open;
             s.points = points;
         }
-        Ok(s)
+        Ok(s.for_market(conn.session_market()))
     }
 
     fn check_host(&self, host: &str, except: Option<&str>) -> Result<String, ServiceError> {
@@ -615,4 +668,101 @@ pub fn overlaps(s: &Session, from_ms: u64, to_ms: u64) -> Option<u64> {
     let o = s.overlap_ms(from_ms, to_ms);
     let shorter = to_ms.saturating_sub(from_ms).min(s.overlap_ms(0, u64::MAX));
     (o > 0 && o >= MIN_OVERLAP_MS.min(shorter / 2)).then_some(o)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The owner's 48 A charge as the version that added the three channels up saved it while it was still open: 3
+    /// phases, 15.0 kW, an energy with no count from the connector summed from it (a step of the curve, 5 min, 1250 Wh).
+    fn saved_open(connector: &str) -> Session {
+        let mut x = Session::start(connector, 1_000);
+        x.charged = true;
+        x.energy_source = EnergySource::Summed;
+        x.current_peak_a = Some(48.5);
+        x.voltage_avg_v = Some(238.7);
+        x.phases = Some(3);
+        x.power_peak_kw = Some(15.0);
+        for i in 0..4u64 {
+            let (kw, amps) = if i < 3 { (15.0, 48.5) } else { (0.0, 0.0) };
+            x.points.push(session::Point {
+                t_ms: 1_000 + i * 300_000,
+                current_a: Some(amps),
+                voltage_v: Some(238.7),
+                power_kw: Some(kw),
+                energy_wh: Some(i as f64 * 1250.0),
+                handle_temp_c: None,
+            });
+        }
+        x.last_ms = 901_000;
+        x.energy_wh = Some(3750.0);
+        x
+    }
+
+    #[test]
+    fn an_open_session_from_an_old_save_is_read_for_the_part_number_in_every_view() {
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = Vault::create(&data, &t.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let svc = Service::new(&data, Arc::new(v), Options::default());
+        let c =
+            svc.add(Draft { name: "Garage".into(), host: "127.0.0.1".into(), cars: vec![1], place: Some(7) }).unwrap();
+        let x = saved_open(&c.id);
+        svc.store().put_session(&x).unwrap();
+        // what the poller holds after it went on from the saved session (the maxima keep the saved 3 phases and
+        // 15.0 kW), and a reading of a car that charges now
+        {
+            let shared = svc.shared(&c.id);
+            let mut st = lock(&shared.status);
+            st.session = Some(x.summary());
+            st.vitals =
+                Some(Vitals { contactor_closed: Some(true), vehicle_connected: Some(true), ..Vitals::default() });
+            st.vitals_ms = Some(now_ms());
+        }
+        let right_kw: f64 = 48.5 * 238.7 / 1000.0;
+        let right_wh = 3750.0 * right_kw / 15.0;
+        let shows =
+            |s: &Session| (s.phases, s.power_peak_kw.map(|p| (p * 1e6).round()), s.energy_wh.map(|e| e.round()));
+        let as_saved = (Some(3), Some(15.0e6), Some(3750.0));
+        let as_read = (Some(1), Some((right_kw * 1e6).round()), Some(right_wh.round()));
+        let live_kwh = |svc: &Service| svc.live_for(1, Some(7)).and_then(|l| l.session_energy_kwh);
+        let views = |svc: &Service| {
+            let listed = svc.sessions(&c.id).unwrap().into_iter().find(|s| s.id == x.id).unwrap();
+            let shown = svc.get(&c.id).unwrap().1.session.unwrap();
+            let all = svc.list().into_iter().next().unwrap().1.session.unwrap();
+            let one = svc.session(&c.id, x.id).unwrap();
+            (shows(&listed), shows(&shown), shows(&all), shows(&one), one)
+        };
+
+        // the part number is not known yet: everything as saved
+        let (listed, shown, all, one, _) = views(&svc);
+        assert_eq!([listed, shown, all, one], [as_saved; 4]);
+        assert_eq!(live_kwh(&svc), Some(3.75));
+
+        // read for a North American connector: the open session says what the curve and the stored ones say
+        svc.store().note(&c.id, |c| c.identity.part_number = Some("1457768-02-H".into())).unwrap();
+        let (listed, shown, all, one, full) = views(&svc);
+        assert_eq!([listed, shown, all, one], [as_read; 4]);
+        assert!((live_kwh(&svc).unwrap() - right_wh / 1000.0).abs() < 1e-6, "{:?}", live_kwh(&svc));
+        // (the detail's totals and its curve agree, and the curve is the corrected one)
+        assert_eq!(full.energy_wh, full.points.last().unwrap().energy_wh);
+        assert_eq!(full.points.len(), 4);
+        assert!((full.points[1].power_kw.unwrap() - right_kw).abs() < 1e-9);
+        // the saved copy and the task's own status stay as they were: only what is read is put right
+        assert_eq!(shows(&svc.store().sessions_saved(&c.id).unwrap()[0]), as_saved);
+        assert_eq!(shows(&svc.status(&c.id).session.unwrap()), as_saved);
+
+        // a session that reads the same already (one the poller began) is not changed by reading it again
+        let right = svc.get(&c.id).unwrap().1.session.unwrap();
+        lock(&svc.shared(&c.id).status).session = Some(right.clone());
+        assert_eq!(svc.get(&c.id).unwrap().1.session, Some(right));
+
+        // another part number reads it as it was saved
+        lock(&svc.shared(&c.id).status).session = Some(x.summary());
+        svc.store().note(&c.id, |c| c.identity.part_number = Some("TEST-PART-01".into())).unwrap();
+        let (listed, shown, all, one, _) = views(&svc);
+        assert_eq!([listed, shown, all, one], [as_saved; 4]);
+    }
 }

@@ -640,8 +640,19 @@ async fn an_open_session_the_poller_goes_on_with_is_written_as_it_was_saved_not_
     assert_eq!(one.points[0].energy_wh, Some(0.0));
     assert_eq!(one.points[3].energy_wh, Some(3750.0), "the curve's summed energy as it was saved");
     assert_eq!(one.points[1].power_kw, Some(15.0));
-    // and for the part number it reads as before
+    // and for the part number it reads as before: the open session's own totals too (the task's copy of it still has
+    // the saved 3 phases and 15.0 kW, the maxima of what it went on from)
     s.store().note(&c.id, |c| c.identity.part_number = Some("1457768-02-H".into())).unwrap();
+    assert_eq!(s.status(&c.id).session.unwrap().phases, Some(3));
+    let right_kw = 48.5 * 238.7 / 1000.0;
     let one = s.session(&c.id, x.id).unwrap();
-    assert_eq!((one.phases, one.points[1].power_kw), (Some(1), Some(48.5 * 238.7 / 1000.0)));
+    assert_eq!((one.phases, one.points[1].power_kw), (Some(1), Some(right_kw)));
+    assert!((one.power_peak_kw.unwrap() - right_kw).abs() < 1e-6, "{:?}", one.power_peak_kw);
+    // (the list, the connector's status and the detail say the same of it)
+    let listed = s.sessions(&c.id).unwrap().into_iter().find(|y| y.id == x.id).unwrap();
+    assert_eq!((listed.phases, listed.energy_wh), (one.phases, one.energy_wh));
+    assert!((listed.power_peak_kw.unwrap() - right_kw).abs() < 1e-6, "{:?}", listed.power_peak_kw);
+    let shown = s.get(&c.id).unwrap().1.session.unwrap();
+    assert_eq!((shown.phases, shown.energy_wh), (one.phases, one.energy_wh));
+    assert!((shown.power_peak_kw.unwrap() - right_kw).abs() < 1e-6, "{:?}", shown.power_peak_kw);
 }
