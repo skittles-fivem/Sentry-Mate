@@ -366,6 +366,36 @@ async fn a_restart_keeps_the_car_found_for_the_open_session_and_the_detail_shows
     s2.stop();
 }
 
+/// A session the store held open from before a gap longer than the session gap is not the connector's session
+/// going on before a good read has said so (another plug-in may have come in the gap): the cars charging now are not
+/// laid over it, nor is a car written down for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_does_not_show_an_open_session_older_than_a_gap_before_a_read() {
+    let fake = start(Scene { plugged: true, charging: true, session_wh: 800.0, ..Scene::default() }).await;
+    let (_t, data, v) = vault();
+    let s = Service::new(&data, v.clone(), options(fake.port));
+    s.start();
+    let c = s.add(draft("Garage")).unwrap();
+    assert!(until(|| s.status(&c.id).session.is_some()).await);
+    s.stop();
+    // the server was off for an hour: its last reading of the session is an hour old
+    let mut open = s.sessions(&c.id).unwrap().into_iter().find(|x| x.is_open()).unwrap();
+    let hour_ago = wallconnector::now_ms() - 3_600_000;
+    open.start_ms = hour_ago - 60_000;
+    open.last_ms = hour_ago;
+    s.store().put_session(&open).unwrap();
+
+    // it comes back while the connector does not answer: no session is the status's, no read told it was going on
+    fake.set(|x| x.mode = Mode::Silent);
+    let s2 = Service::new(&data, v, options(fake.port));
+    s2.start();
+    assert!(until(|| s2.status(&c.id).errors >= 1).await, "{:?}", s2.status(&c.id));
+    let st = s2.status(&c.id);
+    assert!(st.vitals.is_none(), "nothing was read");
+    assert!(st.session.is_none(), "a session an hour old is not going on: {:?}", st.session);
+    s2.stop();
+}
+
 #[test]
 fn an_admins_word_on_the_car_never_rolls_back_the_pollers_writes() {
     let (_t, data, v) = vault();

@@ -1603,3 +1603,132 @@ async fn a_charge_split_by_a_restart_still_gives_its_session_the_car() {
     assert_eq!(p, vec![(day, json!(a), json!("auto"), Value::Null)]);
     w.svc.stop();
 }
+
+/// A car marked sold is left out of the cars a session is looked for, not out of its charges: a session kept for it
+/// before it was sold still has its charge (the report's pack energy, efficiency and the charge's id), and the
+/// charge's page its energy from the wall.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_kept_for_a_sold_car_keeps_its_charge_and_the_charge_page_its_wall_energy() {
+    let w = world().await;
+    let sold = second_car(&w);
+    let home = add_home(&w);
+    let b = format!("c{sold}");
+    let day = 1_780_000_000_000u64;
+    const H: u64 = 3_600_000;
+    let c = w
+        .svc
+        .add(wallconnector::Draft {
+            name: "Garage".into(),
+            host: "127.0.0.1".into(),
+            cars: vec![],
+            place: Some(home.id),
+        })
+        .unwrap();
+    let mut admin = w.s.admin().await;
+    let r = admin
+        .patch(&format!("/api/v1/cars/{b}"), json!({ "version": 1, "sold": true, "sold_date": "2026-03-14" }))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    // a session kept for the car before it was sold, and the car's charge of it
+    let mut kept = wall_session_at(&c.id, day, 2, 15.0, 32.0);
+    kept.car = Some(sold);
+    w.svc.store().put_session(&kept).unwrap();
+    w.db.upsert(sold, &[home_charge(sold, home.id, day + 60_000, 2, 13.8)]).unwrap();
+
+    let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - H, day + 6 * H);
+    let r = admin.get(&q).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let item = r.json()["items"][0].clone();
+    assert_eq!((item["car"].clone(), item["car_by"].clone()), (json!(b), json!("auto")), "{item}");
+    assert_eq!(item["charge"], json!((day + 60_000).to_string()), "the sold car's charge goes with its session");
+    assert_eq!(item["pack_kwh"], 13.8, "{item}");
+    assert_eq!(item["efficiency"], 0.92, "{item}");
+
+    // the charge's page has its energy from the wall (the session is the sold car's)
+    let r = admin.get(&format!("/api/v1/cars/{b}/charges/{}", day + 60_000)).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let wc = r.json()["wall_connector"].clone();
+    assert_eq!(wc["name"], "Garage", "{wc}");
+    let kwh = wc["energy_kwh"].as_f64().unwrap();
+    assert!((14.0..=15.0).contains(&kwh), "{wc}");
+    w.svc.stop();
+}
+
+/// The car found for a session before is no evidence against a charge of that car at another place that belongs to
+/// the session: it was away, so it is not the car (the car found stays only where nothing tells otherwise).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_car_found_before_is_dropped_when_its_charge_at_that_time_was_at_another_place() {
+    let w = world().await;
+    let home = add_home(&w);
+    let a = format!("c{}", w.car);
+    let day = 1_780_000_000_000u64;
+    const H: u64 = 3_600_000;
+    let c = w
+        .svc
+        .add(wallconnector::Draft {
+            name: "Garage".into(),
+            host: "127.0.0.1".into(),
+            cars: vec![],
+            place: Some(home.id),
+        })
+        .unwrap();
+    w.svc.store().put_session(&wall_session_at(&c.id, day, 2, 15.0, 32.0)).unwrap();
+    // an earlier upkeep wrote the car down for it (its Now said it charged there)
+    assert!(w.svc.note_auto(&c.id, day, w.car).unwrap());
+    let mut admin = w.s.admin().await;
+    let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - H, day + 6 * H);
+    // nothing else tells: it is the car
+    assert_eq!(picks(&mut admin, &q).await, vec![(day, json!(a), json!("auto"), Value::Null)]);
+    // its charge of that time, far from the connector's place, tells it was away: no car is told
+    let mut away = home_charge(w.car, home.id, day, 2, 13.8);
+    away.place = None;
+    away.position = Some(model::Position { lat: 40.0, lon: 10.0, ..model::Position::default() });
+    w.db.upsert(w.car, &[away]).unwrap();
+    assert_eq!(
+        picks(&mut admin, &q).await,
+        vec![(day, Value::Null, json!("unknown"), json!("no_charge"))],
+        "the car found before is not kept over a charge of it elsewhere"
+    );
+    w.svc.stop();
+}
+
+/// The car found for a session before settles a tie only after every session has been given its car by its evidence:
+/// two cars fit the left connector's session alike (and the car found for it is the first), only the first fits the
+/// right connector's session at once, so the right one has it and the left one stays unknown (it never takes it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_car_found_before_never_takes_a_car_from_a_session_the_evidence_tells_it_for() {
+    let w = world().await;
+    let other = second_car(&w);
+    let home = add_home(&w);
+    let a = format!("c{}", w.car);
+    let day = 1_780_000_000_000u64;
+    const H: u64 = 3_600_000;
+    const M: u64 = 60_000;
+    let add = |name: &str, host: &str| {
+        w.svc
+            .add(wallconnector::Draft { name: name.into(), host: host.into(), cars: vec![], place: Some(home.id) })
+            .unwrap()
+    };
+    let (w1, w2) = (add("Garage left", "127.0.0.1"), add("Garage right", "127.0.0.2"));
+    // the first car charged 4 hours (20 kWh into the pack), the second the first 2 hours (20 kWh)
+    w.db.upsert(w.car, &[home_charge(w.car, home.id, day, 4, 20.0)]).unwrap();
+    w.db.upsert(other, &[home_charge(other, home.id, day, 2, 20.0)]).unwrap();
+    // left: 2 hours, 22 kWh: both charges fit alike. Right: from 1 h 50 min on, 130 minutes, 18 kWh: it shares 10
+    // minutes with the left one, and only the first car's charge goes with it (the second's ends 10 minutes in)
+    w.svc.store().put_session(&wall_session_at(&w1.id, day, 2, 22.0, 32.0)).unwrap();
+    w.svc.store().put_session(&wall_session_min(&w2.id, day + 110 * M, 130, 18.0)).unwrap();
+    // an earlier upkeep wrote the first car down for the left one
+    assert!(w.svc.note_auto(&w1.id, day, w.car).unwrap());
+    let mut admin = w.s.admin().await;
+    let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - H, day + 6 * H);
+    for _ in 0..2 {
+        assert_eq!(
+            picks(&mut admin, &q).await,
+            vec![
+                (day, Value::Null, json!("unknown"), json!("several")),
+                (day + 110 * M, json!(a), json!("auto"), Value::Null),
+            ]
+        );
+    }
+    w.svc.stop();
+}

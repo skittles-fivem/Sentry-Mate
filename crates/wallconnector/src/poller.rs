@@ -373,8 +373,13 @@ impl Poller {
             if restored {
                 // the session the store held open is the connector's until a reading says otherwise: it is the
                 // session going on from the start (before the first good read), so what tells its car (the cars
-                // charging now) can already be laid over it
-                lock(&self.shared.status).session = b.open().map(Session::summary);
+                // charging now) can already be laid over it. Only while it is no older than a gap: a session whose
+                // last reading is older is ended by the first good read (it is not the plug-in going on), so the
+                // cars charging now are not laid over it, nor written down for it
+                lock(&self.shared.status).session = b
+                    .open()
+                    .filter(|s| now_ms().saturating_sub(s.last_ms) <= crate::session::GAP_MS)
+                    .map(Session::summary);
             }
             // (the part number is read after the first vitals, so a new connector's first readings are counted by
             // the voltages alone)

@@ -9,7 +9,7 @@
 //! one car is it, of several the only one known to be at the place or the clear best match of coverage, power and
 //! energy, else an unknown car's (with why). A DC charge is never a Wall Connector's. One car is never given to
 //! sessions of two connectors at once. A car marked sold is never one of the cars looked for (its charges and live
-//! values are left out; an admin's word and a car kept before still name it). The car found for a session going on
+//! values tell no session's car; an admin's word and a car kept before still name it, with its charges). The car found for a session going on
 //! is written down as it is found ([`remember`]), so that a restart does not lose it: it is the car again only where
 //! the charges and live values tell none (or several alike including it), and better evidence changes it. Once a
 //! session ended the car found is kept on it ([`remember`]).
@@ -146,8 +146,9 @@ fn at(place: Option<&model::Place>, pos: Option<(f64, f64)>) -> At {
     }
 }
 
-/// The cars' AC charges from `from` to `to` (a day either side) that are not at another place than the connector's:
-/// the charges a Wall Connector there can have given (DC is never a Wall Connector's).
+/// The cars' AC charges from `from` to `to` (a day either side), with where each is against the connector's place
+/// (DC is never a Wall Connector's). Those at another place than the connector's are not the charges a Wall Connector
+/// there can have given: the caller sets them apart (they still tell their car was elsewhere).
 fn charges(e: &Engine, cars: &[CarId], place: Option<&model::Place>, from: u64, to: u64) -> Vec<(Charge, At)> {
     let mut out = Vec::new();
     for c in cars {
@@ -160,9 +161,7 @@ fn charges(e: &Engine, cars: &[CarId], place: Option<&model::Place>, from: u64, 
         if let Ok(p) = e.db().list::<Charge>(*c, &q) {
             for ch in p.items.into_iter().filter(|ch| ch.kind != Some(ChargeKind::Dc)) {
                 let where_ = at(place, ch.position.as_ref().map(|p| (p.lat, p.lon)));
-                if where_ != At::Elsewhere {
-                    out.push((ch, where_));
-                }
+                out.push((ch, where_));
             }
         }
     }
@@ -176,6 +175,7 @@ fn alike(a: Option<f64>, b: Option<f64>) -> Option<f64> {
 }
 
 /// One car's case for a session.
+#[derive(Clone)]
 struct Case {
     car: CarId,
     /// Its charge that overlaps the session most (none: told from its live values alone).
@@ -336,9 +336,11 @@ fn live_cases(e: &Engine, place: Option<&model::Place>, power_kw: Option<f64>, c
 /// all: no charge fits).
 ///
 /// `prior` is the car found for the session before (an open one's, kept so a restart does not lose it), when it may
-/// still be one (it is a candidate, no other connector's session at once has it): it is the car only where the
-/// evidence tells none (no strong case, or the strong cases include it and none is a clear best). Evidence that
-/// tells one car, or a clear best, changes it.
+/// still be one (it is a candidate, no charge of it at another place belongs to the session, no other connector's
+/// session at once has it): it is the car only where the evidence tells none (no strong case, or the strong cases
+/// include it and none is a clear best), and only once every session has been given its car by its evidence alone
+/// ([`settle`]), so that it never takes a car from a session that evidence tells it for. Evidence that tells one
+/// car, or a clear best, changes it.
 fn pick(cases: Vec<Case>, prior: Option<CarId>) -> Result<Case, Why> {
     let (mut cases, weak): (Vec<Case>, Vec<Case>) = cases.into_iter().partition(|c| c.strong);
     if cases.is_empty() {
@@ -377,6 +379,36 @@ struct Open {
     prior: Option<CarId>,
 }
 
+/// Gives the session `o` its car from its cases, without a car a session of another connector at the same time has
+/// (an admin's word, one kept, or one found before it), and with the car found for it before only when `with_prior`
+/// and that car is free (when it is not, the session stays as an earlier go left it). Whether it was given a car; when
+/// not, the session says why.
+fn settle(out: &mut [Attributed], o: &Open, with_prior: bool) -> bool {
+    let s = &out[o.at];
+    let taken: Vec<CarId> = out
+        .iter()
+        .filter(|x| x.car.is_some() && x.connector.id != s.connector.id && at_once(&x.session, &s.session))
+        .filter_map(|x| x.car)
+        .collect();
+    let prior = match o.prior.filter(|_| with_prior) {
+        Some(car) if taken.contains(&car) => return false,
+        prior => prior,
+    };
+    let found: Vec<Case> = o.found.iter().filter(|x| !taken.contains(&x.car)).cloned().collect();
+    let a = &mut out[o.at];
+    match pick(found, prior) {
+        Ok(x) => {
+            a.here = x.at == At::Here;
+            (a.car, a.charge, a.charges, a.how, a.why) = (Some(x.car), x.charge, x.charges, How::Auto, None);
+            true
+        }
+        Err(w) => {
+            a.why = Some(w);
+            false
+        }
+    }
+}
+
 /// Every session of the connectors (one, or all) from `from` to `to`, with its car (see the module's notes). One car
 /// is never given to sessions of two connectors at once: the car an admin gave or one kept is the session's alone,
 /// and of the sessions a car would be found for, the one it matches best has it (the others are worked out without
@@ -413,7 +445,11 @@ pub(super) fn attributed(
             sessions.iter().map(|s| s.end_ms.unwrap_or(s.last_ms)).max().unwrap_or(to),
         );
         let place = c.place.and_then(|p| places.get(p));
-        let chs = charges(e, &cands, place, lo, hi);
+        // (the charges of every car the connector names, a sold car's too: a session kept for it or given it by an admin
+        // still has its charge, pack energy and cost, and the charge's page its energy from the wall; only `cands` are
+        // looked for. Those at another place are no case, but they say their car was away then)
+        let (away, chs): (Vec<_>, Vec<_>) =
+            charges(e, named, place, lo, hi).into_iter().partition(|(_, a)| *a == At::Elsewhere);
         for s in &sessions {
             let of = |car: Option<CarId>| {
                 car.and_then(|car| cases(s, &sessions, &chs, &[car]).pop())
@@ -441,7 +477,11 @@ pub(super) fn attributed(
                         }
                     }
                 }
-                let prior = s.auto_car.filter(|car| cands.contains(car));
+                // (not when a charge of that car at another place belongs to the session: it was away then)
+                let prior = s
+                    .auto_car
+                    .filter(|car| cands.contains(car))
+                    .filter(|car| !away.iter().any(|(ch, _)| ch.car == *car && belongs(s, ch, &sessions).is_some()));
                 open.push(Open { at: out.len(), found, prior });
                 (None, (None, Vec::new(), false), How::Unknown)
             };
@@ -461,23 +501,17 @@ pub(super) fn attributed(
     // at the same time has (an admin's word, one kept, or one found before it)
     let best = |o: &Open| o.found.iter().filter(|x| x.strong).map(|x| x.score).fold(f64::NEG_INFINITY, f64::max);
     open.sort_by(|a, b| best(b).total_cmp(&best(a)));
-    for o in open {
-        let s = &out[o.at];
-        let taken: Vec<CarId> = out
-            .iter()
-            .filter(|x| x.car.is_some() && x.connector.id != s.connector.id && at_once(&x.session, &s.session))
-            .filter_map(|x| x.car)
-            .collect();
-        let found: Vec<Case> = o.found.into_iter().filter(|x| !taken.contains(&x.car)).collect();
-        let prior = o.prior.filter(|car| !taken.contains(car));
-        let a = &mut out[o.at];
-        match pick(found, prior) {
-            Ok(x) => {
-                a.here = x.at == At::Here;
-                (a.car, a.charge, a.charges, a.how) = (Some(x.car), x.charge, x.charges, How::Auto);
-            }
-            Err(w) => a.why = Some(w),
+    // (the car found for a session before is the car only where the evidence tells none, and a session that has no
+    // other car to tell by must not take from one whose evidence tells that car: so every session goes by its evidence
+    // alone first, and the ones it told none for go again, in the same order, with the car found before)
+    let mut undecided: Vec<&Open> = Vec::new();
+    for o in &open {
+        if !settle(&mut out, o, false) {
+            undecided.push(o);
         }
+    }
+    for o in undecided.into_iter().filter(|o| o.prior.is_some()) {
+        settle(&mut out, o, true);
     }
     out.retain(|a| only.is_none_or(|o| o == a.connector.id) && near(&a.session, from, to));
     out.sort_by_key(|a| std::cmp::Reverse(a.session.start_ms));
