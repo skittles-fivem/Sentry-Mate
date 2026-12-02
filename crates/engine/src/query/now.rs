@@ -1316,7 +1316,7 @@ pub fn live_seen(s: &Sample) -> u64 {
     bits
 }
 
-/// A car's live values (its live link's stream, memory only: [`crate::Engine::live_can_now`]) put over its Now by
+/// A car's live values (its live feed, memory only: [`crate::Engine::live_can_now`]) put over its Now by
 /// the Now's own rules, as of the stream's newest frame (`live.t_ms`):
 ///
 /// - Each value the stream carries stands in for the Now's, unless the Now's is newer (another input's). A value the

@@ -143,8 +143,6 @@ def seed(ds, now):
         (44 * DAY, "alex", "stream-deck-plugin-downloaded", "stream-deck:plugin", None, "Downloaded the Stream Deck plugin 1.0.0.0 (SHA-256 3f2a9c0d41be…)."),
         (44 * DAY - 3 * MIN, "alex", "stream-deck-link-made", "stream-deck:link", None, "Made a Stream Deck link for Comet."),
         (43 * DAY, "alex", "stream-deck-link-off", "stream-deck:link", None, "Turned the Stream Deck link off: its token no longer works."),
-        (42 * DAY, "alex", "live-link-made", "live-link:c1", None, "Made a live link for Comet."),
-        (41 * DAY, "alex", "live-link-off", "live-link:c1", None, "Turned the live link of Comet off: its token no longer works."),
         (40 * DAY, "alex", "live-stream-enabled", "live-link:c1", None,
          "Turned the live stream of Comet on: its upload tokens stream its values."),
         (39 * DAY, "alex", "live-stream-disabled", "live-link:c1", None, "Turned the live stream of Comet off."),

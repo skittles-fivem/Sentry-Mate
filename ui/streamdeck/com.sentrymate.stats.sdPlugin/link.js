@@ -8,7 +8,7 @@
 var DECK_PATH = '/api/v1/deck/now';
 // The Wall Connector readings of the same link (the same token, the same server).
 var DECK_WALL_CONNECTOR_PATH = '/api/v1/deck/wall-connector';
-// The car's values as a stream: an answer each time a value changes (while the car's live link streams, as each CAN
+// The car's values as a stream: an answer each time a value changes (while the car's live feed streams, as each CAN
 // frame comes). The same token.
 var DECK_LIVE_PATH = '/api/v1/deck/live';
 

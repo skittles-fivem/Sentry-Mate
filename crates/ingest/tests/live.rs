@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
-//! The live stream (`/api/can/live`, a live link's own token, or an upload token while its car's live stream is on):
-//! what to send, the body's frames reach the sink as they come, nothing is stored, an upload token's stream ends
-//! once its car's stream is turned off.
+//! The live stream (`/api/can/live`, an upload token while its car's live stream is on): what to send, the body's
+//! frames reach the sink as they come, nothing is stored, the stream ends once its car's stream is turned off or the
+//! token is revoked, and a token that is not an upload token (an older live link's) opens nothing.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -13,11 +13,10 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 
-const LIVE: &str = "sml_live-token";
-
 #[derive(Default)]
 struct Fake {
     frames: Mutex<Vec<(String, u32, u64)>>,
+    /// The upload token's car is gone or sold.
     sold: Mutex<bool>,
     /// The upload token's car's live stream is on.
     on: Mutex<bool>,
@@ -26,21 +25,15 @@ struct Fake {
 const UPLOAD_STREAM: &str = "c1:upload";
 
 impl LiveSink for Fake {
-    fn open(&self, token: &str) -> Result<Opened, Refused> {
-        if token != LIVE {
-            return Err(Refused::BadToken);
-        }
+    fn open_upload(&self, token: &ingest::tokens::Token) -> Result<Opened, Refused> {
+        assert_eq!(token.car, "Model Y");
         if *self.sold.lock().unwrap() {
             return Err(Refused::NoCar);
         }
-        Ok(Opened { id: "link-c1".into(), car: "c1".into(), ids: vec![(0x132, false), (0x352, true)] })
-    }
-    fn open_upload(&self, token: &ingest::tokens::Token) -> Result<Opened, Refused> {
-        assert_eq!(token.car, "Model Y");
         if !*self.on.lock().unwrap() {
             return Err(Refused::Off);
         }
-        Ok(Opened { id: UPLOAD_STREAM.into(), car: "c1".into(), ids: vec![(0x132, false)] })
+        Ok(Opened { id: UPLOAD_STREAM.into(), car: "c1".into(), ids: vec![(0x132, false), (0x352, true)] })
     }
     fn frames(&self, key: &str, frames: &[logfmt::Frame]) -> bool {
         if key == UPLOAD_STREAM && !*self.on.lock().unwrap() {
@@ -100,12 +93,10 @@ fn files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 }
 
 #[tokio::test]
-async fn a_live_links_token_or_an_upload_token_while_its_cars_stream_is_on_opens_the_stream() {
+async fn an_upload_token_while_its_cars_stream_is_on_opens_the_stream() {
     let t = setup().await;
-    let (s, b) = call(&t, "GET", "/api/can/live", LIVE, Body::empty()).await;
-    assert_eq!((s, b["code"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")), "no live links here");
     let (s, b) = call(&t, "GET", "/api/can/live", &t.token, Body::empty()).await;
-    assert_eq!((s, b["code"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")), "nor with an upload token");
+    assert_eq!((s, b["code"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")), "no live streams here");
     let fake = Arc::new(Fake::default());
     t.up.set_live_sink(fake.clone());
     // an upload token: its car's live stream, off until an admin turns it on
@@ -117,29 +108,30 @@ async fn a_live_links_token_or_an_upload_token_while_its_cars_stream_is_on_opens
     *fake.on.lock().unwrap() = true;
     let (s, b) = call(&t, "GET", "/api/can/live", &t.token, Body::empty()).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!((b["car"].as_str(), b["ids"].clone()), (Some("c1"), serde_json::json!(["132"])));
-    // a token that is neither: as before
-    let (s, b) = call(&t, "GET", "/api/can/live", "smt_not-a-token", Body::empty()).await;
-    assert_eq!((s, b["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("bad_token")));
-    let (_, b) = call(&t, "GET", "/api/can/logs/ping", &t.token, Body::empty()).await;
-    assert!(b.get("live").is_none(), "the uploads' ping says nothing of it");
-    let (s, b) = call(&t, "GET", "/api/can/live", LIVE, Body::empty()).await;
-    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b["car"], "c1");
     assert_eq!(b["ids"], serde_json::json!(["132", "352"]));
     assert_eq!(b["paged"], serde_json::json!(["352"]));
-    assert_eq!(b["car"], "c1");
+    // a token that is not an upload token (a made-up one, or an older live link's): no stream
+    for wrong in ["smt_not-a-token", "sml_an-older-live-links-token"] {
+        let (s, b) = call(&t, "GET", "/api/can/live", wrong, Body::empty()).await;
+        assert_eq!((s, b["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("bad_token")), "{wrong}");
+    }
+    let (_, b) = call(&t, "GET", "/api/can/logs/ping", &t.token, Body::empty()).await;
+    assert!(b.get("live").is_none(), "the uploads' ping says nothing of it");
+    // its car gone or sold
+    *fake.sold.lock().unwrap() = true;
+    let (s, b) = call(&t, "POST", "/api/can/live", &t.token, Body::from("")).await;
+    assert_eq!((s, b["code"].as_str()), (StatusCode::CONFLICT, Some("no_car")));
+    *fake.sold.lock().unwrap() = false;
     // a revoked upload token: as a wrong one
     t.up.tokens.revoke(&t.token_id).await.unwrap();
     let (s, b) = call(&t, "GET", "/api/can/live", &t.token, Body::empty()).await;
     assert_eq!((s, b["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("bad_token")));
-    *fake.sold.lock().unwrap() = true;
-    let (s, b) = call(&t, "POST", "/api/can/live", LIVE, Body::from("")).await;
-    assert_eq!((s, b["code"].as_str()), (StatusCode::CONFLICT, Some("no_car")));
     // wrong tokens count with the uploads' ones
     for _ in 0..30 {
-        call(&t, "GET", "/api/can/live", "sml_wrong", Body::empty()).await;
+        call(&t, "GET", "/api/can/live", "smt_wrong", Body::empty()).await;
     }
-    let (s, _) = call(&t, "GET", "/api/can/live", "sml_wrong", Body::empty()).await;
+    let (s, _) = call(&t, "GET", "/api/can/live", "smt_wrong", Body::empty()).await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
 }
 
@@ -173,7 +165,9 @@ async fn an_upload_tokens_stream_ends_at_its_next_frames_once_its_cars_stream_is
 async fn its_frames_reach_the_sink_as_they_come_and_nothing_is_stored() {
     let t = setup().await;
     let fake = Arc::new(Fake::default());
+    *fake.on.lock().unwrap() = true;
     t.up.set_live_sink(fake.clone());
+    let token = t.token.clone();
     let before = files(&t.data);
 
     // a body that comes in pieces, a line cut between two
@@ -181,7 +175,7 @@ async fn its_frames_reach_the_sink_as_they_come_and_nothing_is_stored() {
     let body = Body::new(rx);
     let t2 = Arc::new(t);
     let t3 = t2.clone();
-    let req = tokio::spawn(async move { call(&t3, "POST", "/api/can/live", LIVE, body).await });
+    let req = tokio::spawn(async move { call(&t3, "POST", "/api/can/live", &token, body).await });
     tx.send_data("(1700000000.000001) can0 132#0102030405060708\n(1700000000.0".into()).await.unwrap();
     let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while fake.frames.lock().unwrap().is_empty() {
@@ -197,10 +191,38 @@ async fn its_frames_reach_the_sink_as_they_come_and_nothing_is_stored() {
     assert_eq!(
         got,
         vec![
-            ("link-c1".to_string(), 0x132, 1_700_000_000_000_001),
-            ("link-c1".to_string(), 0x352, 1_700_000_000_000_002)
+            (UPLOAD_STREAM.to_string(), 0x132, 1_700_000_000_000_001),
+            (UPLOAD_STREAM.to_string(), 0x352, 1_700_000_000_000_002)
         ]
     );
     assert_eq!(t2.up.live_streams(), 0);
     assert_eq!(files(&t2.data), before, "a live stream stores nothing");
+}
+
+#[tokio::test]
+async fn an_upload_tokens_stream_ends_at_its_next_frames_once_the_token_is_revoked() {
+    let t = Arc::new(setup().await);
+    let fake = Arc::new(Fake::default());
+    *fake.on.lock().unwrap() = true;
+    t.up.set_live_sink(fake.clone());
+    let (mut tx, rx) = http_body_util::channel::Channel::<axum::body::Bytes, axum::Error>::new(8);
+    let t2 = t.clone();
+    let req = tokio::spawn(async move {
+        let token = t2.token.clone();
+        call(&t2, "POST", "/api/can/live", &token, Body::new(rx)).await
+    });
+    tx.send_data("(1700000000.000001) can0 132#0102030405060708\n".into()).await.unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while fake.frames.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < until, "the first frame did not come");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // the car's stream is refused by the sink at the next frames (as when it is turned off), and the token is gone
+    *fake.on.lock().unwrap() = false;
+    t.up.tokens.revoke(&t.token_id).await.unwrap();
+    tx.send_data("(1700000000.000002) can0 132#0102030405060708\n".into()).await.unwrap();
+    let (s, b) = req.await.unwrap();
+    assert_eq!((s, b["ended"].as_str()), (StatusCode::OK, Some("bad_token")), "{b}");
+    assert_eq!(fake.frames.lock().unwrap().len(), 1, "nothing after it was revoked");
+    assert_eq!(t.up.live_streams(), 0);
 }

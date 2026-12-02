@@ -11,7 +11,7 @@
 // because host, port, TLS, pin and password are checked together.
 //
 // Admins get three tabs: Overview (every connection the server keeps, pages/conn-overview.js; the default),
-// Details (everything above but the live feed) and Live feed (the cars' live stream switches and live links,
+// Details (everything above but the live feed) and Live feed (the cars' live stream switches,
 // pages/live-links.js; for anyone else a section of the page). The tab is in the address (?tab=details,
 // ?tab=live); a link to a section (#tesla, #si-network, #live-links, ...) opens the tab that holds it and scrolls
 // there. A row of the Overview opens that connection's

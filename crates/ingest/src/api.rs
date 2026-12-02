@@ -176,7 +176,7 @@ pub struct Uploads {
     refused: Mutex<Option<RefusedCall>>,
     /// Where the live streams' frames go ([`crate::live`]); none: no live stream.
     live: Mutex<Option<Arc<dyn crate::live::LiveSink>>>,
-    /// Per live link, the live stream that is current (a newer one ends the older), and the next number.
+    /// Per live stream key, the live stream that is current (a newer one ends the older), and the next number.
     live_streams: Mutex<(HashMap<String, u64>, u64)>,
 }
 
@@ -278,8 +278,7 @@ impl Uploads {
         self.live.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
-    /// A live stream of `key` begins: its number (the older one of the key is no longer current).
-    /// A wrong live-link token from `ip`: `Err` once the address sent too many (with the upload tokens' count).
+    /// A wrong token from `ip` at the live stream: `Err` once the address sent too many (counted with the uploads').
     pub(crate) fn live_bad_token(&self, ip: IpAddr) -> Result<(), ApiError> {
         let n = lock_window(&self.bad_tokens).hit(&who(ip), Instant::now());
         if n > MAX_BAD_TOKENS {
@@ -292,7 +291,7 @@ impl Uploads {
         Ok(())
     }
 
-    /// A live stream's request (`id`: its link's stream, or its upload token): `Err` past the token's requests in the
+    /// A live stream's request (`id`: its upload token): `Err` past the token's requests in the
     /// window.
     pub(crate) fn live_request(&self, id: &str) -> Result<(), ApiError> {
         let n = lock_window(&self.per_token).hit(&format!("live:{id}"), Instant::now());
@@ -302,6 +301,7 @@ impl Uploads {
         Ok(())
     }
 
+    /// A live stream of `key` begins: its number (the older one of the key is no longer current).
     pub(crate) fn live_begin(&self, key: &str) -> u64 {
         let mut s = self.live_streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         s.1 += 1;

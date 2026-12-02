@@ -737,24 +737,17 @@ fn inlet_frame(time_us: u64, c: f64) -> logfmt::Frame {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_live_links_frames_stand_in_for_the_now_and_the_live_stream_sends_each_change() {
+async fn a_live_feeds_frames_stand_in_for_the_now_and_the_live_stream_sends_each_change() {
     let d = deck().await;
     let mut admin = d.s.admin().await;
     let token = make(&mut admin, &["c1"]).await["token"].as_str().unwrap().to_string();
-    // without a live link: the Now's value
+    // without a live feed: the Now's value
     let a = d.read(READ, &token).await.json();
     assert_eq!((a["live"].clone(), a["stats"]["batteryInletTemp"]["text"].clone()), (json!(false), json!("19.4 °C")));
 
-    let made = admin
-        .post("/api/v1/integrations/live-links", json!({ "car": "c1", "confirm_password": ADMIN_PASSWORD }))
-        .await
-        .json();
-    let live_token = made["token"].as_str().unwrap().to_string();
-    let sink = web::resources::live_link::sink(&d.s.app);
-    let s2 = sink.clone();
-    let opened = tokio::task::spawn_blocking(move || s2.open(&live_token)).await.unwrap().unwrap();
+    let feed = live_feed_of(&d, "c1");
     let now_us = || (accounts::system_clock())() * 1000;
-    assert!(sink.frames(&opened.id, &[inlet_frame(now_us(), 24.0)]));
+    assert!(feed.frames(&[inlet_frame(now_us(), 24.0)]));
     let a = d.read(READ, &token).await.json();
     assert_eq!(a["live"], true);
     assert_eq!(a["stats"]["batteryInletTemp"]["text"], "24.0 °C");
@@ -770,16 +763,16 @@ async fn a_live_links_frames_stand_in_for_the_now_and_the_live_stream_sends_each
     let mut st = client.open_stream("/api/v1/deck/live?car=c1", &[("Authorization", &auth)]).await;
     let first = web::testkit::read_until(&mut st, "24 \u{b0}C", 5_000).await;
     assert!(first.contains("text/event-stream") && first.contains("event: now"), "{first}");
-    assert!(sink.frames(&opened.id, &[inlet_frame(now_us(), 30.0)]));
+    assert!(feed.frames(&[inlet_frame(now_us(), 30.0)]));
     let next = web::testkit::read_until(&mut st, "30 \u{b0}C", 5_000).await;
     assert!(next.contains("event: now") && next.contains("\"live\":true"), "{next}");
     // a frame that changes no stat's text sends nothing
-    assert!(sink.frames(&opened.id, &[inlet_frame(now_us(), 30.01)]));
+    assert!(feed.frames(&[inlet_frame(now_us(), 30.01)]));
     let quiet = web::testkit::read_until(&mut st, "event: now", 600).await;
     assert!(!quiet.contains("event: now"), "{quiet}");
     // the deck link turned off: the stream says so and ends
     admin.delete(BASE, Value::Null).await;
-    assert!(sink.frames(&opened.id, &[inlet_frame(now_us(), 33.0)]));
+    assert!(feed.frames(&[inlet_frame(now_us(), 33.0)]));
     let gone = web::testkit::read_until(&mut st, "event: gone", 5_000).await;
     assert!(gone.contains("no_link"), "{gone}");
 }
@@ -793,17 +786,27 @@ fn can_frame(id: u32, values: &[(&str, f64)], time_us: u64) -> logfmt::Frame {
     logfmt::Frame { time_us, bus: 0, id, extended: false, len: bytes.len() as u8, data }
 }
 
-/// The car's live link opened on the upload port's sink: (the sink, the stream id).
-async fn live_link_of(d: &Deck, admin: &mut Client, car: &str) -> (Arc<dyn ingest::live::LiveSink>, String) {
-    let made = admin
-        .post("/api/v1/integrations/live-links", json!({ "car": car, "confirm_password": ADMIN_PASSWORD }))
-        .await
-        .json();
-    let token = made["token"].as_str().unwrap().to_string();
-    let sink = web::resources::live_link::sink(&d.s.app);
-    let s2 = sink.clone();
-    let opened = tokio::task::spawn_blocking(move || s2.open(&token)).await.unwrap().unwrap();
-    (sink, opened.id)
+/// A car's live feed as the upload port's stream hands it frames (the engine's live view, opened as a stream opens it;
+/// the upload token and the car's live stream switch belong to the port, not to what the Stream Deck reads).
+struct Feed {
+    engine: Engine,
+    car: CarId,
+}
+
+impl Feed {
+    fn frames(&self, frames: &[logfmt::Frame]) -> bool {
+        self.engine.live_can_frames(self.car, frames)
+    }
+}
+
+/// The live feed of the car named `c1`, `c2`... (the cars in the order they were made).
+fn live_feed_of(d: &Deck, car: &str) -> Feed {
+    let mut ids: Vec<CarId> = d.ids.iter().copied().collect();
+    ids.sort();
+    let n: usize = car.strip_prefix('c').unwrap().parse().unwrap();
+    let car = ids[n - 1];
+    assert!(d.engine.live_can_open(car).is_some(), "the car is open for a live stream");
+    Feed { engine: d.engine.clone(), car }
 }
 
 fn now_us() -> u64 {
@@ -819,7 +822,7 @@ async fn a_charge_follows_the_live_stream_its_word_its_figures_and_its_end() {
         let (d, token) = (&d, token.clone());
         async move { d.read(&format!("{READ}?car={car}"), &token).await.json() }
     };
-    let (sink, red) = live_link_of(&d, &mut admin, "c2").await;
+    let red = live_feed_of(&d, "c2");
     // Red charges (its Now, a minute old): the stream says so, with the car's own figures
     let t = now_us();
     let charging = [
@@ -832,7 +835,7 @@ async fn a_charge_follows_the_live_stream_its_word_its_figures_and_its_end() {
         can_frame(0x352, &[("BMS_energyToChargeComplete", 20.0)], t),
         can_frame(0x333, &[("UI_chargeTerminationPct", 80.0)], t),
     ];
-    assert!(sink.frames(&red, &charging));
+    assert!(red.frames(&charging));
     let a = read("c2").await;
     assert_eq!(a["live"], true, "{a}");
     let st = &a["stats"];
@@ -851,11 +854,11 @@ async fn a_charge_follows_the_live_stream_its_word_its_figures_and_its_end() {
         &[("BattVoltage132", 400.0), ("SmoothBattCurrent132", 25.0), ("ChargeHoursRemaining132", 90.0)],
         later,
     )];
-    assert!(sink.frames(&red, &again));
+    assert!(red.frames(&again));
     assert_eq!(read("c2").await["stats"]["doneAt"]["value"].as_u64(), Some(done), "the same minutes, the same end");
 
     // the charge is done: the word, the state and every charge figure follow at once
-    assert!(sink.frames(&red, &[can_frame(0x212, &[("BMS_uiChargeStatus", 4.0)], now_us())]));
+    assert!(red.frames(&[can_frame(0x212, &[("BMS_uiChargeStatus", 4.0)], now_us())]));
     let st = read("c2").await["stats"].clone();
     assert_eq!(st["chargeStatus"]["text"], "Complete", "{st}");
     assert_eq!(st["state"]["text"], "Parked", "no longer charging: {st}");
@@ -864,18 +867,18 @@ async fn a_charge_follows_the_live_stream_its_word_its_figures_and_its_end() {
     }
 
     // a value the stream carried and now says is not available is none, not the Now's older one
-    assert!(sink.frames(&red, &[inlet_frame(now_us(), 24.0)]));
+    assert!(red.frames(&[inlet_frame(now_us(), 24.0)]));
     assert_eq!(read("c2").await["stats"]["batteryInletTemp"]["text"], "24.0 °C");
     // (1023 raw: SNA)
-    assert!(sink.frames(&red, &[inlet_frame(now_us(), 1023.0 * 0.125 - 40.0)]));
+    assert!(red.frames(&[inlet_frame(now_us(), 1023.0 * 0.125 - 40.0)]));
     assert_eq!(read("c2").await["stats"]["batteryInletTemp"]["text"], "—", "not available: none");
 
     // a car asleep in its Now whose frames come is awake: charging, then parked
-    let (sink3, grey) = live_link_of(&d, &mut admin, "c3").await;
+    let grey = live_feed_of(&d, "c3");
     assert_eq!(read("c3").await["stats"]["state"]["text"], "Asleep");
-    assert!(sink3.frames(&grey, &[can_frame(0x212, &[("BMS_uiChargeStatus", 3.0)], now_us())]));
+    assert!(grey.frames(&[can_frame(0x212, &[("BMS_uiChargeStatus", 3.0)], now_us())]));
     assert_eq!(read("c3").await["stats"]["state"]["text"], "Charging");
-    assert!(sink3.frames(&grey, &[can_frame(0x212, &[("BMS_uiChargeStatus", 0.0)], now_us())]));
+    assert!(grey.frames(&[can_frame(0x212, &[("BMS_uiChargeStatus", 0.0)], now_us())]));
     let st = read("c3").await["stats"].clone();
     assert_eq!(
         (st["state"]["text"].clone(), st["chargeStatus"]["text"].clone()),
@@ -888,8 +891,8 @@ async fn when_the_cars_stream_stops_the_live_stream_goes_back_to_the_now_by_itse
     let d = deck().await;
     let mut admin = d.s.admin().await;
     let token = make(&mut admin, &["c2"]).await["token"].as_str().unwrap().to_string();
-    let (sink, red) = live_link_of(&d, &mut admin, "c2").await;
-    assert!(sink.frames(&red, &[inlet_frame(now_us(), 30.0)]));
+    let red = live_feed_of(&d, "c2");
+    assert!(red.frames(&[inlet_frame(now_us(), 30.0)]));
     let auth = format!("Bearer {token}");
     let client = d.s.client();
     let mut st = client.open_stream("/api/v1/deck/live?car=c2", &[("Authorization", &auth)]).await;
@@ -913,7 +916,7 @@ async fn a_drive_follows_the_live_stream_into_driving_and_back_to_parked() {
     let mut admin = d.s.admin().await;
     let token = make(&mut admin, &["c3"]).await["token"].as_str().unwrap().to_string();
     let read = || async { d.read(&format!("{READ}?car=c3"), &token).await.json()["stats"].clone() };
-    let (sink, grey) = live_link_of(&d, &mut admin, "c3").await;
+    let grey = live_feed_of(&d, "c3");
     assert_eq!(read().await["state"]["text"], "Asleep");
     // (DI_gear 4: D)
     let t = now_us();
@@ -922,14 +925,14 @@ async fn a_drive_follows_the_live_stream_into_driving_and_back_to_parked() {
         can_frame(0x257, &[("DI_vehicleSpeed", 50.0)], t),
         can_frame(0x266, &[("RearPower266", 42.5)], t),
     ];
-    assert!(sink.frames(&grey, &driving));
+    assert!(grey.frames(&driving));
     let st = read().await;
     assert_eq!((st["state"]["text"].clone(), st["gear"]["text"].clone()), (json!("Driving"), json!("D")), "{st}");
     assert_eq!(st["rearMotorPower"]["value"], json!(42.5), "shown while driving: {st}");
     // (1: P) parked again: the values shown only while driving go
     let t = now_us();
     let parked = [can_frame(0x118, &[("DI_gear", 1.0)], t), can_frame(0x257, &[("DI_vehicleSpeed", 0.0)], t)];
-    assert!(sink.frames(&grey, &parked));
+    assert!(grey.frames(&parked));
     let st = read().await;
     assert_eq!((st["state"]["text"].clone(), st["gear"]["text"].clone()), (json!("Parked"), json!("P")), "{st}");
     assert_eq!(st["rearMotorPower"]["value"], Value::Null, "{st}");
@@ -941,18 +944,18 @@ async fn parked_stays_parked_when_the_gear_goes_not_available_though_the_now_sti
     let mut admin = d.s.admin().await;
     let token = make(&mut admin, &["c1"]).await["token"].as_str().unwrap().to_string();
     let read = || async { d.read(&format!("{READ}?car=c1"), &token).await.json()["stats"].clone() };
-    let (sink, blue) = live_link_of(&d, &mut admin, "c1").await;
+    let blue = live_feed_of(&d, "c1");
     // Blue's Now (its last log) says driving; the stream says P
     assert_eq!(read().await["state"]["text"], "Driving");
     let t = now_us();
     let parked = [can_frame(0x118, &[("DI_gear", 1.0)], t), can_frame(0x257, &[("DI_vehicleSpeed", 0.0)], t)];
-    assert!(sink.frames(&blue, &parked));
+    assert!(blue.frames(&parked));
     assert_eq!(read().await["state"]["text"], "Parked");
     // the inverter sleeps: its gear says not available (7) while other frames come. Still parked (the last gear
     // holds for what the car does), the gear key none
     let t = now_us();
     let asleep_inverter = [can_frame(0x118, &[("DI_gear", 7.0)], t), can_frame(0x257, &[("DI_vehicleSpeed", 0.0)], t)];
-    assert!(sink.frames(&blue, &asleep_inverter));
+    assert!(blue.frames(&asleep_inverter));
     let st = read().await;
     assert_eq!((st["state"]["text"].clone(), st["gear"]["text"].clone()), (json!("Parked"), json!("—")), "{st}");
 }
@@ -963,14 +966,14 @@ async fn frames_that_come_again_after_a_pause_blank_nothing_not_sent_again_yet()
     let mut admin = d.s.admin().await;
     let token = make(&mut admin, &["c2"]).await["token"].as_str().unwrap().to_string();
     let read = || async { d.read(&format!("{READ}?car=c2"), &token).await.json()["stats"].clone() };
-    let (sink, red) = live_link_of(&d, &mut admin, "c2").await;
+    let red = live_feed_of(&d, "c2");
     // the inlet 6 s ago, then a pause, then another message: the inlet has run out, but it is not "no longer given"
-    assert!(sink.frames(&red, &[inlet_frame(now_us() - 6_000_000, 24.0)]));
-    assert!(sink.frames(&red, &[can_frame(0x212, &[("BMS_uiChargeStatus", 3.0)], now_us())]));
+    assert!(red.frames(&[inlet_frame(now_us() - 6_000_000, 24.0)]));
+    assert!(red.frames(&[can_frame(0x212, &[("BMS_uiChargeStatus", 3.0)], now_us())]));
     let st = read().await;
     assert_eq!(st["batteryInletTemp"]["text"], "19.4 °C", "the Now's, not none: {st}");
     // and once it is sent and then not available, none
-    assert!(sink.frames(&red, &[inlet_frame(now_us(), 24.0)]));
-    assert!(sink.frames(&red, &[inlet_frame(now_us(), 1023.0 * 0.125 - 40.0)]));
+    assert!(red.frames(&[inlet_frame(now_us(), 24.0)]));
+    assert!(red.frames(&[inlet_frame(now_us(), 1023.0 * 0.125 - 40.0)]));
     assert_eq!(read().await["batteryInletTemp"]["text"], "—");
 }

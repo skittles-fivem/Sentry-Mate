@@ -89,6 +89,7 @@ pub const CODES: &[Code] = &[
     c("key-assigned", CARS, Some("key"), "Gave a car a key"),
     c("key-preferred", CARS, Some("key"), "Chose a car's preferred key"),
     c("key-unassigned", CARS, Some("key"), "Took a key from a car"),
+    // (the next two are retired: an older version made and turned off a car's live links; its entries still read)
     c("live-link-made", INT, Some("live-link"), "Made a car's live link"),
     c("live-link-off", INT, Some("live-link"), "Turned a car's live link off"),
     c("live-stream-disabled", INT, Some("live-link"), "Turned a car's live stream off"),

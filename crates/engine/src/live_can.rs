@@ -1,5 +1,6 @@
 //! The live CAN view: a car's newest values from the CAN Bridge's live stream (`POST /api/can/live`, opened with the
-//! car's own live link: `web::resources::live_link`), the moment each frame was sent, for the Stream Deck.
+//! car's own upload token while its live stream is on: `web::resources::live_link`), the moment each frame was sent,
+//! for the Stream Deck.
 //!
 //! Kept in memory only, never written anywhere: no sample, no Now, no log, no record is made of it (the car's logs,
 //! uploaded as before, are its history). A server restart forgets it, and a value no frame repeated for

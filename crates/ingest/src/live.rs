@@ -7,14 +7,12 @@
 //!   engine's live CAN view, memory only): nothing of it is stored.
 //!
 //! `Authorization: Bearer <token>`, TLS 1.3 like the uploads: the car's upload token (its car's live stream, while an
-//! admin has it on), or a car's live link's own token (older CAN Bridge apps). One stream per link, and one per car
-//! for its upload tokens: a new one ends the older (`200 { "ended": "replaced" }`). A stream ends after
+//! admin has it on). One stream per car: a new one ends the older (`200 { "ended": "replaced" }`). A stream ends after
 //! [`MAX_STREAM`] (`"again"`: the bridge opens the next at once) or when nothing came for [`IDLE`] (the bridge sends an
-//! empty line every few seconds while the car is quiet), and at its next frames once its link is made again or
-//! turned off (`"bad_token"`) or its car's live stream is turned off (`"live_off"`). `404 not_found` on a server
-//! without live streams; `401 bad_token` for a token that is neither an upload token in use nor a live link's;
-//! `404 live_off` for an upload token while its car's live stream is off; `409 no_car` while its car is gone or sold
-//! (or an upload token has no car yet).
+//! empty line every few seconds while the car is quiet), and at its next frames once its upload token is revoked
+//! (`"bad_token"`) or its car's live stream is turned off (`"live_off"`). `404 not_found` on a server without live
+//! streams; `401 bad_token` for a token that is not an upload token in use; `404 live_off` while its car's live
+//! stream is off; `409 no_car` while its car is gone or sold (or the upload token has no car yet).
 
 use crate::api::{Conn, Uploads};
 use crate::error::ApiError;
@@ -28,32 +26,30 @@ use std::time::Duration;
 /// Why a token opens nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
-    /// No live link has this token.
+    /// It is not an upload token in use.
     BadToken,
-    /// Its car is gone or sold (an upload token: or it has no car yet).
+    /// Its car is gone or sold (or the upload token has no car yet).
     NoCar,
     /// An upload token whose car's live stream is off.
     Off,
 }
 
-/// A live link opened by its token.
+/// A live stream opened by an upload token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Opened {
-    /// The link (one stream at a time per link), and its car as the bridge is told it (`c1`).
+    /// The stream (one at a time per car), and its car as the bridge is told it (`c1`).
     pub id: String,
     pub car: String,
     /// The messages its live view reads: `(id, has pages)`.
     pub ids: Vec<(u32, bool)>,
 }
 
-/// Where the live view reads a CAN Bridge's frames, and whose live links and upload tokens open it.
+/// Where the live view reads a CAN Bridge's frames, and whose upload tokens open it.
 pub trait LiveSink: Send + Sync {
-    /// The live link of `token`. May read files and the db (called off the async threads).
-    fn open(&self, token: &str) -> Result<Opened, Refused>;
     /// The live stream of an upload token's car (`Refused::Off` while that car's live stream is off). May read files
     /// and the db (called off the async threads).
     fn open_upload(&self, token: &crate::tokens::Token) -> Result<Opened, Refused>;
-    /// Frames of an opened link (its `id`): quick, memory only. `false`: open it again.
+    /// Frames of an opened stream (its `id`): quick, memory only. `false`: open it again.
     fn frames(&self, id: &str, frames: &[logfmt::Frame]) -> bool;
 }
 
@@ -90,17 +86,9 @@ fn token_of(h: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The live sink's open of a token, off the async threads: a live link's, else an upload token's (its car's live
-/// stream). With what the request counts against: the link's stream, or the upload token (none for a wrong token).
+/// The live sink's open of an upload token (its car's live stream), off the async threads. With what the request
+/// counts against: the upload token (none for a wrong token).
 async fn open_token(up: &Uploads, sink: &Arc<dyn LiveSink>, token: &str) -> (Result<Opened, Refused>, Option<String>) {
-    let (s, t) = (sink.clone(), token.to_string());
-    match tokio::task::spawn_blocking(move || s.open(&t)).await.unwrap_or(Err(Refused::NoCar)) {
-        Err(Refused::BadToken) => {}
-        r => {
-            let key = r.as_ref().ok().map(|o| o.id.clone());
-            return (r, key);
-        }
-    }
     let Some(t) = up.tokens.find(token).await else {
         return (Err(Refused::BadToken), None);
     };
@@ -117,7 +105,7 @@ fn live_off() -> ApiError {
     )
 }
 
-/// The request's live link (TLS, the server takes live streams, the token right and within its requests).
+/// The request's live stream (TLS, the server takes live streams, the token right and within its requests).
 /// What is read of the request before any wait (a request is not shared between threads).
 type Asked = (Conn, Option<String>, Option<crate::api::TokenShown>);
 
@@ -135,7 +123,7 @@ async fn admit_with(
     let Some(sink) = up.live_sink() else {
         return Err(ApiError::new(404, "not_found", "Nothing here."));
     };
-    let bad = || ApiError::new(401, "bad_token", "No token, or not an upload token in use nor a live link's.");
+    let bad = || ApiError::new(401, "bad_token", "No token, or not an upload token in use.");
     let Some(token) = token else {
         up.live_bad_token(conn.ip)?;
         return Err(bad());
@@ -237,7 +225,7 @@ pub(crate) async fn stream(State(up): State<Arc<Uploads>>, req: Request) -> Resu
                 Ok(o) if o.id == key => {
                     sink.frames(&key, &frames);
                 }
-                // (the link was made again or turned off meanwhile, or the upload token revoked)
+                // (the upload token was revoked meanwhile)
                 Ok(_) | Err(Refused::BadToken) => break "bad_token",
                 Err(Refused::NoCar) => break "no_car",
                 // (the car's live stream was turned off)
@@ -272,7 +260,8 @@ mod tests {
 
     #[test]
     fn the_answer_names_ids_in_hex() {
-        let v = what_entry(&Opened { id: "l1".into(), car: "c1".into(), ids: vec![(0x132, false), (0x352, true)] });
+        let v =
+            what_entry(&Opened { id: "c1:upload".into(), car: "c1".into(), ids: vec![(0x132, false), (0x352, true)] });
         assert_eq!(v["ids"], serde_json::json!(["132", "352"]));
         assert_eq!(v["paged"], serde_json::json!(["352"]));
         assert_eq!(v["path"], PATH);

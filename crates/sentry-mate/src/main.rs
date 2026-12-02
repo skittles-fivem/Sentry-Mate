@@ -1804,8 +1804,10 @@ async fn start_web(
             drop(web::resources::imports::spawn_rehome(&app));
         }
     }
-    // the cars' live links open their live CAN view, in memory only (not on a server whose data moved away)
+    // the cars' upload tokens open their live CAN view while their live stream is on, in memory only; the file of the
+    // old live links is taken away (neither on a server whose data moved away)
     if !moved {
+        web::resources::live_link::forget_old_links(&app);
         uploads.set_live_sink(web::resources::live_link::sink(&app));
     }
     let listener = tokio::net::TcpListener::bind((net.bind.as_str(), net.web)).await?;

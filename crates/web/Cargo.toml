@@ -67,14 +67,14 @@ hex = "0.4"
 sha2 = "0.10"
 
 [dev-dependencies]
-# the live link's tests send real CAN frames, encoded from the DBC
+# the live feed's tests send real CAN frames, encoded from the DBC
 dbc = { path = "../dbc" }
 # a time zone for the TeslaFi poller in the plain export test
 chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
 synth = { path = "../synth" }
 # its own test server (web::testkit) in the tests here
 web = { path = ".", features = ["testkit"] }
-# (channel: a live stream's body that comes in pieces, in the live link's tests)
+# (channel: a live stream's body that comes in pieces, in the live feed's tests)
 http-body-util = { version = "0.1", features = ["channel"] }
 # an HTTP/2 client for the web port's h2 test
 hyper = { version = "1", features = ["client", "http2"] }

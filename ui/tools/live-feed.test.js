@@ -1,8 +1,8 @@
 // Settings: Integrations, the Live feed tab, in Chromium on the dev API server (Instrument; the others are archived):
 // its own tab (?tab=live, and a link to #live-links opens it), each car's Live stream switch first (Disabled by
-// default; Enabled asks for the password again, Cancel leaves it off; Disabled at once) with its state, and below it
-// the live links "for older CAN Bridge apps"; Details no longer holds it. An admin of some cars sees their own cars
-// alone: no other car's switch, name or state, even one whose stream is on.
+// default; Enabled asks for the password again, Cancel leaves it off; Disabled at once) with its state, and nothing
+// else (the older live links are gone: no section, no links in the answer, none to make); Details no longer holds it.
+// An admin of some cars sees their own cars alone: no other car's switch, name or state, even one whose stream is on.
 // Run: node --test ui/tools/live-feed.test.js. `PACKS=a,b` runs only those. Skipped when Playwright is not installed.
 'use strict';
 
@@ -78,12 +78,10 @@ for (const pack of PACKS) {
       assert.ok(await page.$eval('#si-live', (p) => !!p.querySelector('#live-links')), `${pack}: the section is on the tab`);
       assert.equal(await page.$('#si-details #live-links'), null, `${pack}: not in Details`);
       assert.ok(!(await page.$eval('#si-details .si-jump', (n) => n.textContent || '')).includes('Live'), `${pack}: no jump to it in Details`);
-      // the switches first, the older links below
-      assert.ok(await page.evaluate(() => {
-        const a = document.getElementById('ll-streams'), b = document.getElementById('ll-older');
-        return !!(a && b && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
-      }), `${pack}: switches before the older links`);
-      assert.ok((await page.$eval('#ll-older', (n) => n.textContent || '')).includes('for older CAN Bridge apps'));
+      // the switches alone: the older live links are gone
+      assert.equal(await page.$('#ll-older'), null, `${pack}: no older live links panel`);
+      assert.ok(!/live link/i.test(await page.$eval('#live-links', (n) => n.textContent || '')), `${pack}: no word of live links`);
+      assert.equal(await page.$('#live-links button.btn'), null, `${pack}: nothing to make or turn off`);
       const before = await switches(page);
       assert.ok(before.length >= 2, `${pack}: a switch per car: ${JSON.stringify(before)}`);
       for (const s of before) assert.deepEqual([s.checked, s.label, s.state], [false, 'Disabled', 'Off'], `${pack}: ${s.car} off by default`);
@@ -100,6 +98,12 @@ for (const pack of PACKS) {
       assert.deepEqual([s.checked, s.label, s.state], [true, 'Enabled', 'Nothing received yet']);
       const got = await (await every.request.get(`${base}/integrations/live-links`, { headers: H })).json();
       assert.deepEqual(got.streams.map((x) => x.car.id), [c1]);
+      assert.deepEqual(Object.keys(got), ['streams'], `${pack}: no links, address or pin in the answer`);
+      // (links cannot be made or turned off any more)
+      const made = await every.request.post(`${base}/integrations/live-links`, { headers: H, data: { car: c1, confirm_password: PASSWORD } });
+      assert.equal(made.status(), 405, await made.text());
+      const gone = await every.request.delete(`${base}/integrations/live-links/${c1}`, { headers: H });
+      assert.equal(gone.status(), 405, await gone.text());
 
       // Cancel: stays Disabled, nothing sent
       await page.click(`label[for="ll-stream-${c2}"]`);
@@ -147,11 +151,9 @@ for (const pack of PACKS) {
       const cars = (await (await every.request.get(`${base}/cars?limit=200`, { headers: H })).json()).items;
       const other = cars.find((c) => c.id === 'c2');
       assert.ok(other, `${pack}: the dev server has a c2`);
-      // the other car's stream is on, and it has a link
+      // the other car's stream is on
       const on = await every.request.patch(`${base}/integrations/live-links/c2`, { headers: H, data: { stream: true, confirm_password: PASSWORD } });
       assert.equal(on.status(), 200, await on.text());
-      const link = await every.request.post(`${base}/integrations/live-links`, { headers: H, data: { car: 'c2', confirm_password: PASSWORD } });
-      assert.equal(link.status(), 201, await link.text());
       const made = await every.request.post(`${base}/accounts`, { headers: H,
         data: { name: 'fleet', password: 'made-up-pass-9', role: 'admin', cars: ['c1'], confirm_password: PASSWORD } });
       assert.equal(made.status(), 201, await made.text());

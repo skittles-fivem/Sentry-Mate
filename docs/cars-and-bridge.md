@@ -160,21 +160,19 @@ second table.
 The logs come about once a minute. For values as they happen (the Stream Deck's keys), the bridge also streams them
 to the upload port's `/api/can/live`. An admin turns a car's **live stream** on in **Settings → Integrations → Live
 feed** (the password again; off until then): the bridge then streams with the car's upload token, which it has
-already. An older app streams to a car's **live link** instead, made on the same tab (the password again): separate
-from the upload addresses and tokens, pasted whole into the app's **Live stream** setting, and working whatever the
-switch says.
+already. There is nothing to paste: the stream goes to the same server, port and certificate pin as the uploads
+(TLS 1.3 only), and the token is sent in the `Authorization` header, never in the address. (Older versions also
+had a **live link** per car, made on the same tab, for older apps. They are gone: an app that still streams with
+one gets `401 bad_token` and has to use the car's upload token.)
 
-- The link is `https://<server>:<upload port>/api/can/live?token=sml_…&pin=cert:<SHA-256>`. The app checks the
-  server's certificate against the pin (TLS 1.3 only) before it sends the token, and sends it in the
-  `Authorization` header, never in the address.
 - `GET /api/can/live` names the messages to send (`ids`, hex; `paged` those with a multiplexer). Then
   `POST /api/can/live` is one long request (chunked) whose body is candump lines, `(1700000000.123456) can0
   132#A01F…`, each written as the frame is seen, of those messages on the car's buses (not the Screenmate's own).
   An empty line every few seconds while the car is quiet keeps it open; the server ends it after 30 s with nothing
   (`idleSeconds`) and after 5 minutes (`maxSeconds`, `{ "ended": "again" }`: open the next at once). A new stream
-  of the same link (or of the car's upload tokens) ends the older (`"replaced"`).
+  of the car's upload tokens ends the older (`"replaced"`).
 - Answers: `404 live_off` (an upload token while its car's live stream is off; a stream running when it is turned
-  off ends at its next frames, `"live_off"`), `401 bad_token` (neither an upload token in use nor a live link's),
+  off ends at its next frames, `"live_off"`), `401 bad_token` (not an upload token in use),
   `409 no_car` (its car is gone or sold, or an upload token has no car yet), `404 not_found` (a server whose data
   moved away). Wrong tokens count with the uploads'.
 - Nothing of it is stored on the server: the values are held in memory for the Stream Deck, and a value no frame

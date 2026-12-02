@@ -145,6 +145,7 @@ const BY_GROUP = {
     'teslamate-local-pin-mismatch': 'The local TeslaMate’s certificate changed',
     'teslamate-local-quiet': 'The local TeslaMate went quiet',
     'teslamate-local-catchup-failed': 'Could not catch up from the local TeslaMate',
+    // (retired: an older version made and turned off a car's live links; its entries still read)
     'live-link-made': 'Made a car’s live link',
     'live-link-off': 'Turned a car’s live link off',
     'live-stream-enabled': 'Turned a car’s live stream on',

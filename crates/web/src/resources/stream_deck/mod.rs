@@ -17,11 +17,11 @@
 //!
 //! - `GET /api/v1/deck/live` with the same token (and `car=`, the units, as `deck/now`): a stream of `deck/now`'s
 //!   answers (`text/event-stream`, event `now`), one each time a stat's text changes, at most every
-//!   [`LIVE_GAP_MS`]: while the car's live link streams (its frames, in memory only), as soon as a frame changes a
+//!   [`LIVE_GAP_MS`]: while the car's live feed streams (its frames, in memory only), as soon as a frame changes a
 //!   value; else as its Now changes. Counts once against [`PER_MINUTE`]; ends after [`LIVE_STREAM_S`] (event
-//!   `again`: the plugin opens the next at once), or when the link stops working (event `gone`).
+//!   `again`: the plugin opens the next at once), or when the deck link stops working (event `gone`).
 //!
-//! While a car's live link streams ([`super::live_link`]), its values are put over the Now by the Now's own rules
+//! While a car's live feed streams ([`super::live_link`]), its values are put over the Now by the Now's own rules
 //! ([`engine::query::now::with_live`], for [`stats::LIVE_FRESH_MS`] after its newest frame), and the answer says
 //! `live: true`. A live stream of answers looks again every [`LIVE_RECHECK_MS`] while its last answer was live, so the
 //! keys go back to the Now's values once the car's stream stops.
@@ -492,7 +492,7 @@ fn admit(app: &AppState, ip: IpAddr, token: Option<&str>, count: bool) -> ApiRes
     Ok(link)
 }
 
-/// A car's answer (from the last [`CACHE_MS`], else worked out; while its live link streams, its Now from the last
+/// A car's answer (from the last [`CACHE_MS`], else worked out; while its live feed streams, its Now from the last
 /// [`CACHE_MS`] with the live values over it, every time). Blocking.
 fn car_answer(app: &AppState, car: CarId, c: stats::Choice) -> ApiResult<Value> {
     let key = format!("{}|{}", ids::car(car), c.key());

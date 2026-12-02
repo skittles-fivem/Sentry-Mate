@@ -3,7 +3,7 @@
 // Sentry Mate Stats, a Stream Deck plugin run by Stream Deck's own Node.js: each key shows one of a car's live values
 // from Sentry Mate (GET /api/v1/deck/now, docs/ui-api.md, "Stream Deck"). The link, the units, the car and how often
 // to ask are shared by every key (global settings); each key picks its stat. One live stream for all car keys
-// (GET /api/v1/deck/live): an answer each time a value changes, so while the car's live link streams, a key shows a
+// (GET /api/v1/deck/live): an answer each time a value changes, so while the car's live feed streams, a key shows a
 // value within a tenth of a second of the car sending it. A server without it (older): one request for all keys
 // every few seconds, and a key press asks again at once. A key is redrawn only when its picture changes.
 //
