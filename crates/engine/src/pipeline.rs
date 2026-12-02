@@ -1684,7 +1684,10 @@ impl Engine {
                     // (the rest of a window built in slices, anything having written the car since its last slice or
                     // a restart between them: the window's start and end are that window's, as built whole)
                     let (start, to) = window_going(&slices, from, to);
-                    (false, start, from, to)
+                    // (its next piece from where the rest starts, as when carried on: the window worked out again
+                    // from the rows may start before it, at the window's start, and a piece from there ends where the
+                    // last one did, the rest never built)
+                    (false, start, rest_from(&slices, a, from, to), to)
                 }
             };
             // (long by the window as a whole, from its start: the last piece of a window carried on, however short,
@@ -2467,6 +2470,18 @@ fn window_going(slices: &[(u64, u64, u64)], from: u64, to: u64) -> (u64, u64) {
     }
 }
 
+/// Where the next piece of the note's first span (from `a`) starts, its window `[from, to)` worked out again from the
+/// rows ([`Engine::window_of`]): where it is the rest of a window built in slices ([`window_going`]) and nothing noted
+/// starts before the rest, at the rest's start, as when the window is carried on (the window worked out again may
+/// start before it, as far back as the window's start: a piece from there ends again where the last one did, and the
+/// rest is never built); else `from`.
+fn rest_from(slices: &[(u64, u64, u64)], a: u64, from: u64, to: u64) -> u64 {
+    match slices.iter().find(|&&(s, _, at)| s <= from && from <= at && at < to) {
+        Some(&(_, _, at)) if at <= a => at,
+        _ => from,
+    }
+}
+
 /// The windows built in slices whose rest is still noted (`slices`, as [`window_going`] reads them) once a piece
 /// `[from, end)` of the window from `start` to `to` is built ([`Engine::rebuild_noted`]): this window's rest noted
 /// before is done, and so is another's whose rest starts in what this piece built; one whose rest starts at `end` or
@@ -3006,6 +3021,42 @@ mod noted_tests {
         assert_eq!(window_going(&slices, 60 * H, 90 * H), (60 * H, 90 * H));
         assert_eq!(window_going(&slices, 2 * H, 90 * H), (2 * H, 90 * H));
         assert_eq!(window_going(&[], 50 * H, 200 * H), (50 * H, 200 * H));
+    }
+
+    /// The rest of a window built in slices, worked out again from the rows after each slice (something written to
+    /// the car each time), is built on from where the rest starts: the window worked out again starts back at the
+    /// window's start (the slice ended a minute in, at an idle point after its first log), and a piece from there
+    /// ended there again, forever. The passes of [`Engine::rebuild_noted`] played out, a pass at most per settled
+    /// point (a few dozen at most here, never without end).
+    #[test]
+    fn the_rest_of_a_window_worked_out_again_after_each_slice_is_built_to_its_end() {
+        use super::{going_after, noted_after, rest_from, window_going};
+        // the settled points of a window [5, 200): a slice from `from` ends at the first one after it
+        let points = [5 * H + 60_000, 50 * H, 120 * H];
+        let end_of = |from: u64| points.iter().copied().find(|&p| p > from).unwrap_or(200 * H);
+        // the window of a span from `a` worked out from the rows: from the settled point before it (or the start)
+        let window_of = |a: u64| (points.iter().copied().rev().find(|&p| p < a).unwrap_or(5 * H), 200 * H);
+        let mut note = vec![(5 * H, 200 * H)];
+        let mut slices: Vec<(u64, u64, u64)> = Vec::new();
+        let mut passes = 0;
+        while let Some(&(a, b)) = note.first() {
+            passes += 1;
+            assert!(passes <= 3 * points.len() + 3, "no end: still noted {note:?}, going {slices:?}");
+            let (from, to) = window_of(a);
+            let (start, to) = window_going(&slices, from, to);
+            let from = rest_from(&slices, a, from, to);
+            let end = end_of(from);
+            assert!(end > from, "a piece [{from}, {end}) built nothing");
+            note = noted_after(note, (a, b), end, to).0;
+            going_after(&mut slices, start, from, end, to);
+        }
+        assert!(slices.is_empty(), "{slices:?}");
+        // a span noted before the rest (a live log in what is built): its own window, from where it starts
+        let slices = [(5 * H, 200 * H, 50 * H)];
+        assert_eq!(rest_from(&slices, 50 * H, 5 * H, 200 * H), 50 * H);
+        assert_eq!(rest_from(&slices, 40 * H, 30 * H, 200 * H), 30 * H);
+        assert_eq!(rest_from(&slices, 60 * H, 60 * H, 200 * H), 60 * H);
+        assert_eq!(rest_from(&[], 50 * H, 5 * H, 200 * H), 5 * H);
     }
 
     /// Another window's record of its rest is crossed off only where a piece built past the rest's start: a short
