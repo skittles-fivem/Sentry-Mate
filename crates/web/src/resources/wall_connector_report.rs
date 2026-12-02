@@ -8,7 +8,11 @@
 //! no position, or a connector without a place: a place not known), and for a session going on their live values;
 //! one car is it, of several the only one known to be at the place or the clear best match of coverage, power and
 //! energy, else an unknown car's (with why). A DC charge is never a Wall Connector's. One car is never given to
-//! sessions of two connectors at once. Once a session ended the car found is kept on it ([`remember`]).
+//! sessions of two connectors at once. A car marked sold is never one of the cars looked for (its charges and live
+//! values are left out; an admin's word and a car kept before still name it). The car found for a session going on
+//! is written down as it is found ([`remember`]), so that a restart does not lose it: it is the car again only where
+//! the charges and live values tell none (or several alike including it), and better evidence changes it. Once a
+//! session ended the car found is kept on it ([`remember`]).
 //!
 //! **Who sees what.** Every signed-in account reads it, over the cars it may see: those cars' sessions in detail,
 //! nothing of the rest: other cars' sessions (and an unknown car's, for an account that does not see every car,
@@ -187,6 +191,14 @@ struct Case {
     strong: bool,
 }
 
+impl Case {
+    /// The car found for the session before, with nothing but that to say for it (no charge, nor live values, tells
+    /// it now): its place is not known and it ranks last.
+    fn prior(car: CarId) -> Case {
+        Case { car, charge: None, charges: Vec::new(), at: At::Unknown, score: 0.0, strong: true }
+    }
+}
+
 /// A car's charges at the connector's place must share at least this much of the shorter of the session and them.
 const STRONG_COVER_HERE: f64 = 0.5;
 /// Charges whose place is not known (no position, or a connector without a place) must share this much, and their
@@ -252,8 +264,15 @@ fn cases(s: &Session, all: &[Session], chs: &[(Charge, At)], cars: &[CarId]) -> 
         };
         let pack: f64 =
             mine.iter().filter_map(|x| x.0.energy_used_kwh.or(x.0.energy_added_kwh).map(|k| k * share(x.0, x.2))).sum();
+        // (a part of the car's charging that has no energy, such as a charge split in two by a restart whose first part
+        // the pack did not count, is no part of the pack's energy: the wall's is weighed for the time that has one)
+        let (counted, all_time) = mine.iter().fold((0u64, 0u64), |(c, a), x| {
+            let known = x.0.energy_used_kwh.or(x.0.energy_added_kwh).is_some();
+            (if known { c + x.2 } else { c }, a + x.2)
+        });
+        let part = if pack > 0.0 && counted > 0 && counted < all_time { counted as f64 / all_time as f64 } else { 1.0 };
         // (the pack takes less than the wall gives: up to a fifth goes in losses)
-        let energy = alike(wall.map(|w| w * 0.9), (pack > 0.0).then_some(pack));
+        let energy = alike(wall.map(|w| w * 0.9 * part), (pack > 0.0).then_some(pack));
         let at = mine.iter().map(|x| x.1).max().unwrap_or(At::Unknown);
         let strong = match at {
             // (at the place, and its figures not unlike the session's where they are known)
@@ -278,6 +297,10 @@ fn cases(s: &Session, all: &[Session], chs: &[(Charge, At)], cars: &[CarId]) -> 
 fn live_cases(e: &Engine, place: Option<&model::Place>, power_kw: Option<f64>, cars: &[CarId]) -> Vec<Case> {
     let mut out = Vec::new();
     for &car in cars {
+        // (a car marked sold is never the one charging: its last values are stale, it is not a candidate)
+        if engine::query::fleet::is_sold(e, car) {
+            continue;
+        }
         let Ok(v) = engine::query::now::now_view(e, car) else { continue };
         let charging = v.state == "charging" || v.charge.status.as_ref().is_some_and(|x| x.value == "charging");
         let ac = v.charge.kind.as_ref().is_none_or(|k| k.value != "dc");
@@ -311,10 +334,19 @@ fn live_cases(e: &Engine, place: Option<&model::Place>, power_kw: Option<f64>, c
 /// The car of a session no admin gave one, from the cases: of the strong ones, one car, or of several the one at the
 /// place when only it is known to be, else the clear best match; `Err` says why there is none (no strong case at
 /// all: no charge fits).
-fn pick(cases: Vec<Case>) -> Result<Case, Why> {
-    let mut cases: Vec<Case> = cases.into_iter().filter(|c| c.strong).collect();
+///
+/// `prior` is the car found for the session before (an open one's, kept so a restart does not lose it), when it may
+/// still be one (it is a candidate, no other connector's session at once has it): it is the car only where the
+/// evidence tells none (no strong case, or the strong cases include it and none is a clear best). Evidence that
+/// tells one car, or a clear best, changes it.
+fn pick(cases: Vec<Case>, prior: Option<CarId>) -> Result<Case, Why> {
+    let (mut cases, weak): (Vec<Case>, Vec<Case>) = cases.into_iter().partition(|c| c.strong);
     if cases.is_empty() {
-        return Err(Why::NoCharge);
+        // (its own case, weak as it is, says where it is and what it shared)
+        return match prior {
+            Some(car) => Ok(weak.into_iter().find(|c| c.car == car).unwrap_or_else(|| Case::prior(car))),
+            None => Err(Why::NoCharge),
+        };
     }
     if cases.iter().filter(|c| c.at == At::Here).count() == 1 && cases.len() > 1 {
         cases.retain(|c| c.at == At::Here);
@@ -323,7 +355,10 @@ fn pick(cases: Vec<Case>) -> Result<Case, Why> {
     if cases.len() == 1 || cases[0].score - cases[1].score >= CLEAR_LEAD {
         return Ok(cases.swap_remove(0));
     }
-    Err(Why::Several)
+    match prior.and_then(|car| cases.iter().position(|c| c.car == car)) {
+        Some(i) => Ok(cases.swap_remove(i)),
+        None => Err(Why::Several),
+    }
 }
 
 /// Two sessions of different connectors overlap so much that one car cannot have charged on both: they share more
@@ -338,6 +373,8 @@ fn at_once(a: &Session, b: &Session) -> bool {
 struct Open {
     at: usize,
     found: Vec<Case>,
+    /// The car found for it before, when it may still be one (a candidate): see [`pick`].
+    prior: Option<CarId>,
 }
 
 /// Every session of the connectors (one, or all) from `from` to `to`, with its car (see the module's notes). One car
@@ -368,7 +405,9 @@ pub(super) fn attributed(
         if sessions.is_empty() {
             continue;
         }
-        let cands: Vec<CarId> = if c.cars.is_empty() { all_cars.clone() } else { c.cars.clone() };
+        // (a car marked sold is never a candidate: an admin's word, or a car kept before, still names one)
+        let named = if c.cars.is_empty() { &all_cars } else { &c.cars };
+        let cands: Vec<CarId> = named.iter().copied().filter(|car| !engine::query::fleet::is_sold(e, *car)).collect();
         let (lo, hi) = (
             sessions.iter().map(|s| s.start_ms).min().unwrap_or(from),
             sessions.iter().map(|s| s.end_ms.unwrap_or(s.last_ms)).max().unwrap_or(to),
@@ -402,7 +441,8 @@ pub(super) fn attributed(
                         }
                     }
                 }
-                open.push(Open { at: out.len(), found });
+                let prior = s.auto_car.filter(|car| cands.contains(car));
+                open.push(Open { at: out.len(), found, prior });
                 (None, (None, Vec::new(), false), How::Unknown)
             };
             out.push(Attributed {
@@ -429,8 +469,9 @@ pub(super) fn attributed(
             .filter_map(|x| x.car)
             .collect();
         let found: Vec<Case> = o.found.into_iter().filter(|x| !taken.contains(&x.car)).collect();
+        let prior = o.prior.filter(|car| !taken.contains(car));
         let a = &mut out[o.at];
-        match pick(found) {
+        match pick(found, prior) {
             Ok(x) => {
                 a.here = x.at == At::Here;
                 (a.car, a.charge, a.charges, a.how) = (Some(x.car), x.charge, x.charges, How::Auto);
@@ -445,11 +486,24 @@ pub(super) fn attributed(
 /// Keeps the car of each session that ended in the last [`REMEMBER_FOR_MS`] and that no admin gave one, once it is
 /// found ([`attributed`]): from then on it no longer follows the cars' charges (a charge dated again by a rebuild
 /// does not move it). An admin's word still wins, and taking it back ("work it out again") lets it be found again.
+/// The car found for a session still going on is written down too, without being kept (`auto_car`, used by `pick`).
 /// The server's upkeep, every minute, off the async threads.
 pub fn remember(e: &Engine, svc: &WallConnectorService, now_ms: u64) {
     let from = now_ms.saturating_sub(REMEMBER_FOR_MS);
     for a in attributed(e, svc, None, from, now_ms + 1) {
         let s = &a.session;
+        // a session going on: the car found is written down as it is (not kept: it may still change), so that a restart
+        // does not lose it
+        if s.is_open()
+            && !s.assigned
+            && s.car.is_none()
+            && a.how == How::Auto
+            && let Some(car) = a.car
+            && s.auto_car != Some(car)
+            && let Err(err) = svc.note_auto(&a.connector.id, s.id, car)
+        {
+            tracing::warn!(connector = %a.connector.id, error = %err, "a Wall Connector session's car found was not noted");
+        }
         // (a car not known to be at the place, its charge's position missing or the connector's place unset, is kept
         // only later: a charge of another car at the place may still come in and tell it otherwise)
         let wait = if a.here { SETTLE_MS } else { SETTLE_ELSEWHERE_MS };
@@ -894,6 +948,34 @@ mod tests {
         assert_eq!(keys, ["2026-10-19", "2026-10-26", "2026-11-02", "2026-11-09"]);
         // the week of the change is an hour longer: its start is still a local midnight
         assert_eq!(weeks[2].1 - weeks[1].1, 7 * 86_400_000 + 3_600_000);
+    }
+
+    fn case(car: CarId, strong: bool, score: f64, at: At) -> Case {
+        Case { car, charge: None, charges: Vec::new(), at, score, strong }
+    }
+
+    #[test]
+    fn the_car_found_before_is_the_car_only_where_the_evidence_tells_none() {
+        let none = |r: Result<Case, Why>| r.map(|c| c.car);
+        // no strong case: none, or the car found before (its own weak case when it has one, else just it)
+        let weak = vec![case(1, false, 2.0, At::Here), case(2, false, 1.0, At::Here)];
+        assert_eq!(none(pick(weak, None)), Err(Why::NoCharge));
+        let weak = vec![case(1, false, 2.0, At::Here), case(2, false, 1.0, At::Here)];
+        let got = pick(weak, Some(2)).unwrap();
+        assert_eq!((got.car, got.at, got.strong), (2, At::Here, false), "its own case, as it is");
+        assert_eq!(none(pick(Vec::new(), Some(3))), Ok(3));
+        assert_eq!(pick(Vec::new(), Some(3)).map(|c| c.at), Ok(At::Unknown));
+        // one strong case that is another car: the evidence changes it
+        let one = vec![case(2, true, 2.5, At::Here), case(1, false, 2.0, At::Here)];
+        assert_eq!(none(pick(one, Some(1))), Ok(2));
+        // a clear best of several: it, not the car found before
+        let best = vec![case(1, true, 1.0, At::Unknown), case(2, true, 2.0, At::Unknown)];
+        assert_eq!(none(pick(best, Some(1))), Ok(2));
+        // several alike: the car found before when it is one of them, else none can be told
+        let alike = || vec![case(1, true, 2.0, At::Unknown), case(2, true, 2.1, At::Unknown)];
+        assert_eq!(none(pick(alike(), None)), Err(Why::Several));
+        assert_eq!(none(pick(alike(), Some(1))), Ok(1));
+        assert_eq!(none(pick(alike(), Some(3))), Err(Why::Several));
     }
 
     #[test]

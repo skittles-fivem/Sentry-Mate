@@ -1431,3 +1431,175 @@ async fn a_sessions_car_needs_alike_figures_and_a_charge_is_one_sessions() {
     let narrow = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day + 6 * H + 1, day + 7 * H);
     assert_eq!(picks(&mut admin, &narrow).await, want[2..].to_vec());
 }
+
+/// The car found for the session going on is written down by the server's upkeep (not kept: it may still change), so
+/// that a restart (the car's Now no longer saying it charges, no charge of it built yet) does not lose it; evidence
+/// that tells another car changes it; an admin's word wins over it, and taking the word back works it out again from
+/// nothing found before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_car_found_for_an_open_session_survives_a_restart_and_better_evidence_or_a_word_changes_it() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let w = world().await;
+    let other = second_car(&w);
+    let home = add_home(&w);
+    let (a, b) = (format!("c{}", w.car), format!("c{other}"));
+    w.fake.charging.store(true, SeqCst);
+    let c = w
+        .svc
+        .add(wallconnector::Draft {
+            name: "Garage".into(),
+            host: "127.0.0.1".into(),
+            cars: vec![],
+            place: Some(home.id),
+        })
+        .unwrap();
+    let mut admin = w.s.admin().await;
+    w.db.set_now(now_at_home(w.car, true)).unwrap();
+    w.db.set_now(now_at_home(other, false)).unwrap();
+    assert!(until(|| w.svc.status(&c.id).session.is_some_and(|x| x.last_ms > x.start_ms)).await);
+    let open = w.svc.status(&c.id).session.unwrap();
+    let now = (accounts::system_clock())();
+    let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", now - 3_600_000, now + 60_000);
+    let said = |w: &World| {
+        let s = w.svc.sessions(&c.id).unwrap().into_iter().find(|s| s.id == open.id).unwrap();
+        (s.car, s.assigned, s.auto_car)
+    };
+    let car_by = |p: &[(u64, Value, Value, Value)]| (p[0].1.clone(), p[0].2.clone());
+
+    // the first car says it charges at home, the only one: it is the car, and it is written down, not kept
+    let p = picks(&mut admin, &q).await;
+    assert_eq!(car_by(&p), (json!(a), json!("auto")), "{p:?}");
+    assert_eq!(said(&w), (None, false, None));
+    web::resources::wall_connector::remember_cars(&w.s.app);
+    assert_eq!(said(&w), (None, false, Some(w.car)));
+
+    // the server restarts: the car's Now no longer says it charges and no charge of it is built, yet it is the car
+    w.svc.stop();
+    w.db.set_now(now_at_home(w.car, false)).unwrap();
+    w.svc.start();
+    let p = picks(&mut admin, &q).await;
+    assert_eq!(car_by(&p), (json!(a), json!("auto")), "{p:?}");
+    assert!(until(|| w.svc.status(&c.id).session.is_some_and(|x| x.id == open.id && x.last_ms > open.last_ms)).await);
+    let p = picks(&mut admin, &q).await;
+    assert_eq!(car_by(&p), (json!(a), json!("auto")), "{p:?}");
+    assert_eq!(said(&w), (None, false, Some(w.car)), "the poller's saves leave it");
+
+    // better evidence changes it: the second car says it charges at home with the connector's power
+    w.db.set_now(now_at_home(other, true)).unwrap();
+    let p = picks(&mut admin, &q).await;
+    assert_eq!(car_by(&p), (json!(b), json!("auto")), "{p:?}");
+    web::resources::wall_connector::remember_cars(&w.s.app);
+    assert_eq!(said(&w), (None, false, Some(other)));
+
+    // an admin's word wins and leaves no car found; taken back, it is worked out again from nothing: no car is told
+    let path = format!("{T}/{}/sessions/{}/car", c.id, open.id);
+    let r = admin.put(&path, json!({ "car": a })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let p = picks(&mut admin, &q).await;
+    assert_eq!(car_by(&p), (json!(a), json!("admin")), "{p:?}");
+    assert_eq!(said(&w), (Some(w.car), true, None));
+    web::resources::wall_connector::remember_cars(&w.s.app);
+    assert_eq!(said(&w), (Some(w.car), true, None), "nothing is written down over a word");
+    w.db.set_now(now_at_home(other, false)).unwrap();
+    let r = admin.put(&path, json!({ "car": null })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let p = picks(&mut admin, &q).await;
+    assert_eq!((car_by(&p), p[0].3.clone()), ((Value::Null, json!("unknown")), json!("no_charge")), "{p:?}");
+    w.svc.stop();
+}
+
+/// A car marked sold is never one of the cars a session is told from: its stale "charging" Now neither is picked nor
+/// makes the car in use ambiguous, nor do its charges (a session kept for it before it was sold still names it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sold_car_is_never_a_candidate_for_a_session_and_makes_none_ambiguous() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let w = world().await;
+    let sold = second_car(&w);
+    let home = add_home(&w);
+    let (a, b) = (format!("c{}", w.car), format!("c{sold}"));
+    let day = 1_780_000_000_000u64;
+    const H: u64 = 3_600_000;
+    w.fake.charging.store(true, SeqCst);
+    // (a connector that names no car: every car was looked at, the sold one too, before)
+    let c = w
+        .svc
+        .add(wallconnector::Draft {
+            name: "Garage".into(),
+            host: "127.0.0.1".into(),
+            cars: vec![],
+            place: Some(home.id),
+        })
+        .unwrap();
+    let mut admin = w.s.admin().await;
+    let r = admin
+        .patch(&format!("/api/v1/cars/{b}"), json!({ "version": 1, "sold": true, "sold_date": "2026-03-14" }))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    // both say they charge at home with the connector's power (the sold car's Now is a stale one from before the sale)
+    w.db.set_now(now_at_home(w.car, true)).unwrap();
+    w.db.set_now(now_at_home(sold, true)).unwrap();
+    assert!(until(|| w.svc.status(&c.id).session.is_some_and(|x| x.last_ms > x.start_ms)).await);
+    let now = (accounts::system_clock())();
+    let open = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", now - 3_600_000, now + 60_000);
+    let p = picks(&mut admin, &open).await;
+    assert_eq!((p[0].1.clone(), p[0].2.clone(), p[0].3.clone()), (json!(a), json!("auto"), Value::Null), "{p:?}");
+    // only the sold car says it charges: no car is told, never the sold one
+    w.db.set_now(now_at_home(w.car, false)).unwrap();
+    let p = picks(&mut admin, &open).await;
+    assert_eq!((p[0].1.clone(), p[0].2.clone(), p[0].3.clone()), (Value::Null, json!("unknown"), json!("no_charge")));
+
+    // closed sessions: one only the sold car's charge fits is no car's; one kept for it before it was sold names it
+    let put = |s: wallconnector::Session| w.svc.store().put_session(&s).unwrap();
+    put(wall_session_at(&c.id, day, 2, 15.0, 32.0));
+    w.db.upsert(sold, &[home_charge(sold, home.id, day + 60_000, 2, 13.8)]).unwrap();
+    let mut kept = wall_session_at(&c.id, day + 4 * H, 2, 15.0, 32.0);
+    kept.car = Some(sold);
+    put(kept);
+    let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - H, day + 10 * H);
+    let got = picks(&mut admin, &q).await;
+    assert_eq!(
+        got,
+        vec![
+            (day, Value::Null, json!("unknown"), json!("no_charge")),
+            (day + 4 * H, json!(b), json!("auto"), Value::Null),
+        ]
+    );
+    // the car in use charging there then is picked as before
+    w.db.upsert(w.car, &[home_charge(w.car, home.id, day + 60_000, 2, 13.8)]).unwrap();
+    assert_eq!(picks(&mut admin, &q).await[0].1, json!(a));
+    w.svc.stop();
+}
+
+/// A charge split in two by a restart, the part before it with no energy: the wall's energy is weighed for the time
+/// that has one, so the car's charge still tells its session (without it the pack's energy of the second part alone
+/// is far below the wall's and the car is no one's).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_charge_split_by_a_restart_still_gives_its_session_the_car() {
+    let w = world().await;
+    let home = add_home(&w);
+    let a = format!("c{}", w.car);
+    let day = 1_780_000_000_000u64;
+    const H: u64 = 3_600_000;
+    let c = w
+        .svc
+        .add(wallconnector::Draft {
+            name: "Garage".into(),
+            host: "127.0.0.1".into(),
+            cars: vec![],
+            place: Some(home.id),
+        })
+        .unwrap();
+    // 3 hours, 21 kWh from the wall; the car's charge: the first 2.5 hours (no energy counted), then 3 kWh in half an hour
+    w.svc.store().put_session(&wall_session_at(&c.id, day, 3, 21.0, 32.0)).unwrap();
+    let mut first = home_charge(w.car, home.id, day, 3, 0.0);
+    first.end_ms = day + 5 * H / 2;
+    first.energy_added_kwh = None;
+    let mut second = home_charge(w.car, home.id, day + 5 * H / 2, 1, 3.0);
+    second.end_ms = day + 3 * H;
+    w.db.upsert(w.car, &[first, second]).unwrap();
+    let mut admin = w.s.admin().await;
+    let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - H, day + 6 * H);
+    let p = picks(&mut admin, &q).await;
+    assert_eq!(p, vec![(day, json!(a), json!("auto"), Value::Null)]);
+    w.svc.stop();
+}
