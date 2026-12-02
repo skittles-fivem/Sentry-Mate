@@ -13,7 +13,7 @@ CODES_FILE = os.path.normpath(os.path.join(ROOT, "..", "shared", "audit-codes.js
 GROUPS = ("sign-ins", "accounts", "settings", "cars", "integrations", "imports")
 KINDS = {"car", "live-link", "drive", "charge", "update", "trip", "place", "import", "export", "move", "account", "session",
          "key", "token", "server", "settings", "tesla", "teslafi", "teslamate", "wall-connector", "ui-pack", "import-hold",
-         "stream-deck"}
+         "stream-deck", "connection"}
 
 
 def codes():

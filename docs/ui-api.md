@@ -480,7 +480,7 @@ America/Chicago", "Changed: text size, units", "Checked GitHub for a newer build
   `key:<car>:<key>` · `token:<car>:<id>` (`token:<id>` for a new car's token) · `server:<what>`
   (`server:certificate`, `server:release`, `server:recovery-key`) · `settings:server|mqtt|tesla|teslafi` (the server
   settings, the MQTT settings, an input's pace) · `tesla:<account>[:<vehicle>]` · `teslafi:<account>[:<vehicle>]` ·
-  `teslamate:local` (the local TeslaMate connection) · `stream-deck:link|plugin` (the Stream Deck link, its plugin) · `live-link:<car>` (a car's live feed) · `ui-pack:<id>` (a design). For a car match
+  `teslamate:local` (the local TeslaMate connection) · `stream-deck:link|plugin` (the Stream Deck link, its plugin) · `live-link:<car>` (a car's live feed) · `ui-pack:<id>` (a design) · `connection:<id>` (a connection's overview id: `smo:<car>` for a CAN Bridge, with the car; `tesla:<account>`, `mqtt`, ...). For a car match
   (`tesla-car-matched`, `teslafi-car-matched`, `teslamate-local-car-matched`) `target` is the integration's item and
   `car` the Sentry Mate car it was matched to. `auditItem()` in `ui/shared/audit.js` turns a target into words and a
   link; a kind it does not know reads "Something else".
