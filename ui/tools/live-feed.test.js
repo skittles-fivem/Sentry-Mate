@@ -7,7 +7,8 @@
 // cars alone. The older live links are gone: nothing to make, no links in the answer. The state follows the stream by
 // itself: with the switch on and no frame it says "Nothing received yet"; when frames arrive (the dev server's
 // POST /__dev/live-frame) it flips to "Streaming now", and to "Last frame ..." once the newest is older, from the
-// server's `age_ms`, polled every 3 s, with no reload and only the state cell drawn again.
+// server's `age_ms`, polled every 3 s, with no reload and only the state cell drawn again; a stream that had frames and
+// has none for 10 minutes says "No frame for over 10 minutes", and one found turned off elsewhere says so and is not asked again.
 // Run: node --test ui/tools/live-feed.test.js. `PACKS=a,b` runs only those. Skipped when Playwright is not installed.
 'use strict';
 
@@ -148,6 +149,51 @@ for (const pack of PACKS) {
       // the Connections table's row of the car opens the car's CAN Bridge settings
       const ov = await (await every.request.get(`${base}/integrations/overview`, { headers: H })).json();
       assert.equal(ov.connections.find((c) => c.id === 'smo:c1').link, '/settings/cars/c1#live-stream');
+      await every.close();
+    } finally {
+      await server.stop();
+      await browser.close();
+    }
+  });
+
+  test(`${pack}: the state says so when a stream that had frames goes quiet for 10 minutes, and when it is turned off elsewhere`, { skip: !playwright && 'Playwright is not installed', timeout: 240000 }, async () => {
+    const browser = await playwright.chromium.launch();
+    const server = await devServer(pack);
+    try {
+      const every = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const base = `${server.origin}/api/v1`;
+      const patch = (stream) => every.request.patch(`${base}/integrations/live-links/c1`, { headers: H, data: stream ? { stream, confirm_password: PASSWORD } : { stream } });
+      const frame = (data) => every.request.post(`${server.origin}/__dev/live-frame`, { data });
+      assert.equal((await patch(true)).status(), 200);
+      assert.equal((await frame({ car: 'c1' })).status(), 200);
+      const { page, errors } = await open(every, `${server.origin}/settings/cars/c1#live-stream`);
+      await page.waitForSelector('#live-stream #ll-stream-c1');
+      const waitState = (re) => page.waitForFunction((s) => new RegExp(s).test((document.querySelector('#live-stream .ll-state')?.textContent || '').trim()), re, { timeout: 15000 });
+      assert.match((await sw(page, 'c1')).state, /Streaming now/);
+
+      // no frame for 10 minutes: the server forgets the newest (no age), and the page says that, not "Nothing received yet"
+      assert.equal((await frame({ car: 'c1', age_ms: 700000 })).status(), 200);
+      await waitState('^No frame for over 10 minutes$');
+      assert.deepEqual(await sw(page, 'c1'), { checked: true, disabled: false, label: 'Enabled', state: 'No frame for over 10 minutes' }, `${pack}: not "Nothing received yet"`);
+      // a frame again
+      assert.equal((await frame({ car: 'c1' })).status(), 200);
+      await waitState('Streaming now');
+
+      // turned off elsewhere (another admin, another browser): the state says so and the asking stops
+      let asks = 0;
+      page.on('request', (r) => { if (r.method() === 'GET' && /\/api\/v1\/integrations\/live-links(\?|$)/.test(r.url())) asks++; });
+      assert.equal((await patch(false)).status(), 200);
+      await waitState('^Turned off elsewhere');
+      const asked = asks;
+      await page.waitForTimeout(7000);
+      assert.equal(asks, asked, `${pack}: no more asking once the stream is found off`);
+      assert.equal((await sw(page, 'c1')).checked, true, `${pack}: the switch is not moved by a poll`);
+      // the switch is still the admin's: used, it turns the stream off here too
+      await page.click('label[for="ll-stream-c1"]');
+      await page.waitForFunction(() => document.querySelector('label[for="ll-stream-c1"]')?.textContent === 'Disabled');
+      assert.deepEqual(await sw(page, 'c1'), { checked: false, disabled: false, label: 'Disabled', state: 'Off' });
+      assert.deepEqual(errors, []);
+      await page.close();
       await every.close();
     } finally {
       await server.stop();

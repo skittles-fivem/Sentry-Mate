@@ -255,6 +255,8 @@ class Clear(ServerCase):
         self.assertEqual(self.c.request("GET", f"{PATH}/smo:c1/clear")[0], 405)
 
     def test_5_an_admin_of_some_cars_clears_only_their_own_can_bridges(self):
+        # (the tests of this class share one server and their clears stay: read the rows as they are now)
+        before = self.c.get(PATH)
         a = self.limited_admin("fleet", ("c1",))
         d = self.clear("smo:c1", client=a)
         self.assertEqual({c["id"] for c in d["connections"]}, {"smo:c1", "release_check"})
@@ -265,8 +267,11 @@ class Clear(ServerCase):
             self.assertEqual(a.error("POST", f"{PATH}/{cid}/clear", 404, "no_such_connection")[0], missing, cid)
         # the release check they see, but it is about no car of theirs
         a.error("POST", f"{PATH}/release_check/clear", 403, "not_allowed")
-        # and nothing of the other rows changed
-        self.assertGreater(self.conn(self.c.get(PATH), "smo:c2")["week"]["count"], 0)
+        # and nothing of the other rows changed (smo:c2 and the others are as they were, whatever earlier tests cleared)
+        after = self.c.get(PATH)
+        for c in before["connections"]:
+            if c["id"] != "smo:c1":
+                self.assertEqual(self.conn(after, c["id"]), c, c["id"])
         # their own audit view has the entry (it names their car); the other cars' entries are not in it
         mine = [i for i in a.get("/api/v1/audit?limit=100")["items"] if i["action"] == "connection-counters-cleared"]
         self.assertEqual({i["target"] for i in mine}, {"connection:smo:c1"})

@@ -624,13 +624,17 @@ async function mountCar(ctx) {
 
   // The state is read from the server's own age of the newest frame (`age_ms`, by its clock), never from this
   // browser's clock: a computer whose clock is off would show a stream that runs as stopped, or the other way round.
+  // `s.gone`: the poll found the stream off on the server (turned off elsewhere); `s.quiet`: a frame had come and none
+  // has for the 10 minutes the server remembers one (it then tells no age, as it does for a car that never sent one).
   function liveState(on, s) {
+    if (s?.gone) return h('span', { class: 'faint' }, 'Turned off elsewhere. Reload the page.');
     const age = s?.age_ms ?? null;
     if (age != null && age <= LIVE_NOW_MS) return pill('Streaming now', { tone: 'live' });
     if (age != null) {
       const last = s.last_frame_ms ?? null;
       return h('span', { class: 'faint', title: last != null ? dateTime(last, tz()) : null }, `Last frame ${ago(ctx.api.now() - age)}`);
     }
+    if (on && s?.quiet) return h('span', { class: 'faint' }, 'No frame for over 10 minutes');
     return h('span', { class: 'faint' }, on ? 'Nothing received yet' : 'Off');
   }
 
@@ -701,17 +705,24 @@ async function mountCar(ctx) {
   /* The state follows the stream by itself: while the page is open (not while the tab is hidden) and the car's
      stream is on, the server is asked every few seconds when its newest frame arrived and how long ago that was.
      Only the state cell is repainted, and only from a stream that is on in this page too (the switch is never moved
-     by a poll that crossed a change of the switch). */
+     by a poll that crossed a change of the switch). A stream the server no longer lists is off there (turned off
+     elsewhere): the state says so and the polling stops; the switch stays as it is until it is used or the page is
+     read again. A frame that was there and is not any more (10 minutes without one) is said so, not "Nothing
+     received yet". */
   const LIVE_POLL_MS = 3000;
   let polling = false;
   async function pollLive() {
-    if (!ctx.alive() || document.hidden || polling || !admin || !liveOf()) return;
+    if (!ctx.alive() || document.hidden || polling || !admin || !liveOf() || liveOf().gone) return;
     polling = true;
+    const asked = S.live;
     try {
       const got = await ctx.api.get('integrations/live-links');
       const mine = got?.streams?.find((x) => x.car.id === cid);
       const was = liveOf();
-      if (!ctx.alive() || !mine || !was) return;
+      // (a switch used or a page read again while this was asked: the answer is about the stream before it)
+      if (!ctx.alive() || !was || S.live !== asked || !Array.isArray(got?.streams)) return;
+      if (!mine) { was.gone = true; paintLiveState(); return; }
+      was.quiet = mine.age_ms == null && (was.age_ms != null || was.quiet === true);
       was.last_frame_ms = mine.last_frame_ms ?? null;
       was.age_ms = mine.age_ms ?? null;
       paintLiveState();

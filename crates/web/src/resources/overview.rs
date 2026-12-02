@@ -1191,11 +1191,21 @@ impl Tracker {
     /// are dropped, and what the sources counted until now is never counted again (the look just made keeps what each
     /// source had, so only what grows from here is added; a CAN Bridge's logs that had arrived are left out by the hour
     /// they arrived in, see [`Cleared`]). The problem log stays: it is a record of what happened, not a counter, so a
-    /// connection's problems (and the uptime worked out from them) are as before. Logs, and the logs left out, are not
-    /// touched. Saved with the next [`Tracker::save`].
+    /// connection's problems (and the uptime worked out from them) are as before. So do the hours it was seen on
+    /// ([`Bucket::on`]): an uptime is worked out for a connection that is off now only when it was on in the span, and
+    /// that is no counter either. Logs, and the logs left out, are not touched. Saved with the next [`Tracker::save`].
     fn clear(&self, row: &Row, now: u64) {
         let mut st = self.lock();
-        st.counters.remove(&row.id);
+        let none_left = st.counters.get_mut(&row.id).is_none_or(|m| {
+            m.retain(|_, b| b.on);
+            for b in m.values_mut() {
+                *b = Bucket { on: true, ..Bucket::default() };
+            }
+            m.is_empty()
+        });
+        if none_left {
+            st.counters.remove(&row.id);
+        }
         match &row.arrivals {
             Some(a) => {
                 let arrived = a.get(&(now / HOUR_MS)).copied().unwrap_or(0);
@@ -1704,6 +1714,35 @@ mod tests {
         t.observe(&[row(35, 5)], now + 60_000);
         assert_eq!(t.sum("mqtt", 0, now + 60_000), (5, 4, 1));
         assert_eq!(t.sum("tesla:ta1", 0, now), (0, 0, 0));
+    }
+
+    /// A connection that is off now was on earlier in the span: clearing it drops its counts, not the hours it was seen
+    /// on, so its uptime (worked out from the problem log, which stays) is as it was and not "never on" (`None`).
+    #[test]
+    fn clearing_a_connection_that_is_off_now_keeps_its_uptime() {
+        let t = Tracker::in_memory();
+        let now = 1_000 * WEEK_MS + 30 * 60_000;
+        let row = |status: Status| {
+            let mut r = Row::new("mqtt", Kind::Mqtt, "MQTT broker", "messages", "/settings/integrations");
+            r.status = status;
+            r.reading = Reading { count: Some(10), errors: Some(0), ..Reading::default() };
+            r
+        };
+        // on 3 hours ago, in a problem from 2 hours ago to 1 hour ago, on again, and off now
+        t.observe(&[row(Status::Live)], now - 3 * HOUR_MS);
+        t.observe(&[row(Status::Problem)], now - 2 * HOUR_MS);
+        t.observe(&[row(Status::Live)], now - HOUR_MS);
+        t.observe(&[row(Status::Off)], now - 60_000);
+        let (day, week) = (t.uptime("mqtt", Status::Off, now, DAY_MS), t.uptime("mqtt", Status::Off, now, WEEK_MS));
+        assert_eq!((day, week), (Some(95.8), Some(99.4)), "an hour of the day in a problem");
+        t.clear(&row(Status::Off), now);
+        assert_eq!(t.sum("mqtt", 0, now), (0, 0, 0), "the counts are gone");
+        assert_eq!(t.uptime("mqtt", Status::Off, now, DAY_MS), day, "the uptime of the day is as it was");
+        assert_eq!(t.uptime("mqtt", Status::Off, now, WEEK_MS), week, "the uptime of the week is as it was");
+        // one that was never on in the span has none, cleared or not
+        t.clear(&row(Status::Off), now);
+        assert_eq!(t.uptime("mqtt", Status::Off, now, HOUR_MS / 4), None, "off for the whole quarter hour");
+        assert_eq!(t.uptime("tesla:ta1", Status::Off, now, DAY_MS), None);
     }
 
     #[test]
