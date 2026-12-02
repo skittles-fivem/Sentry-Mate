@@ -172,7 +172,8 @@ one gets `401 bad_token` and has to use the car's upload token.)
   (`idleSeconds`) and after 5 minutes (`maxSeconds`, `{ "ended": "again" }`: open the next at once). A new stream
   of the car's upload tokens ends the older (`"replaced"`).
 - Answers: `404 live_off` (an upload token while its car's live stream is off; a stream running when it is turned
-  off ends at its next frames, `"live_off"`), `401 bad_token` (not an upload token in use),
+  off ends at its next frames, `"live_off"`; one whose upload token is revoked ends within a second of the next data,
+  `"bad_token"`), `401 bad_token` (not an upload token in use),
   `409 no_car` (its car is gone or sold, or an upload token has no car yet), `404 not_found` (a server whose data
   moved away). Wrong tokens count with the uploads'.
 - Nothing of it is stored on the server: the values are held in memory for the Stream Deck, and a value no frame

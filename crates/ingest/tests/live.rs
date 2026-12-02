@@ -200,7 +200,7 @@ async fn its_frames_reach_the_sink_as_they_come_and_nothing_is_stored() {
 }
 
 #[tokio::test]
-async fn an_upload_tokens_stream_ends_at_its_next_frames_once_the_token_is_revoked() {
+async fn an_upload_tokens_stream_ends_once_the_token_is_revoked_while_its_car_stream_is_still_on() {
     let t = Arc::new(setup().await);
     let fake = Arc::new(Fake::default());
     *fake.on.lock().unwrap() = true;
@@ -217,9 +217,10 @@ async fn an_upload_tokens_stream_ends_at_its_next_frames_once_the_token_is_revok
         assert!(std::time::Instant::now() < until, "the first frame did not come");
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    // the car's stream is refused by the sink at the next frames (as when it is turned off), and the token is gone
-    *fake.on.lock().unwrap() = false;
+    // only the token is revoked: the car's switch stays on, and the sink would take the frames; the stream looks at its
+    // token again within TOKEN_RECHECK, so the data after that ends it
     t.up.tokens.revoke(&t.token_id).await.unwrap();
+    tokio::time::sleep(ingest::live::TOKEN_RECHECK + std::time::Duration::from_millis(200)).await;
     tx.send_data("(1700000000.000002) can0 132#0102030405060708\n".into()).await.unwrap();
     let (s, b) = req.await.unwrap();
     assert_eq!((s, b["ended"].as_str()), (StatusCode::OK, Some("bad_token")), "{b}");

@@ -9,8 +9,9 @@
 //! `Authorization: Bearer <token>`, TLS 1.3 like the uploads: the car's upload token (its car's live stream, while an
 //! admin has it on). One stream per car: a new one ends the older (`200 { "ended": "replaced" }`). A stream ends after
 //! [`MAX_STREAM`] (`"again"`: the bridge opens the next at once) or when nothing came for [`IDLE`] (the bridge sends an
-//! empty line every few seconds while the car is quiet), and at its next frames once its upload token is revoked
-//! (`"bad_token"`) or its car's live stream is turned off (`"live_off"`). `404 not_found` on a server without live
+//! empty line every few seconds while the car is quiet), at its next frames once its car's live stream is turned off
+//! (`"live_off"`), and within [`TOKEN_RECHECK`] of the next data once its upload token is revoked (`"bad_token"`: the
+//! token is looked at again that often, not at each frame). `404 not_found` on a server without live
 //! streams; `401 bad_token` for a token that is not an upload token in use; `404 live_off` while its car's live
 //! stream is off; `409 no_car` while its car is gone or sold (or the upload token has no car yet).
 
@@ -59,6 +60,8 @@ pub const PATH: &str = "/api/can/live";
 pub const MAX_STREAM: Duration = Duration::from_secs(300);
 /// A stream with nothing for this long is ended.
 pub const IDLE: Duration = Duration::from_secs(30);
+/// A running stream looks at its upload token again this often (while data comes), so a revoked token ends it.
+pub const TOKEN_RECHECK: Duration = Duration::from_secs(1);
 /// A line longer than this is not a frame (dropped whole).
 const MAX_LINE: usize = 256;
 
@@ -199,6 +202,7 @@ pub(crate) async fn stream(State(up): State<Arc<Uploads>>, req: Request) -> Resu
     let mut lines = Lines::default();
     let mut frames = Vec::new();
     let mut read = 0u64;
+    let mut looked = tokio::time::Instant::now();
     let ended = loop {
         if !up.live_current(&key, generation) {
             break "replaced";
@@ -214,6 +218,13 @@ pub(crate) async fn stream(State(up): State<Arc<Uploads>>, req: Request) -> Resu
                 Err(_) => continue,
             },
         };
+        // (a revoked upload token ends the stream even while its car's switch is on)
+        if looked.elapsed() >= TOKEN_RECHECK {
+            if up.tokens.find(&token).await.is_none() {
+                break "bad_token";
+            }
+            looked = tokio::time::Instant::now();
+        }
         frames.clear();
         lines.frames(&piece, &mut frames);
         if frames.is_empty() {
