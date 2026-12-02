@@ -115,8 +115,14 @@ function cell(cls, label) {
 const setText = (el, text) => { const t = text ?? ''; if (el.textContent !== t) el.textContent = t; };
 const setAttr = (el, k, v) => { const s = String(v); if (el.getAttribute(k) !== s) el.setAttribute(k, s); };
 
-// the 24 hours as bars: height by count (against the row's busiest hour), an hour with errors in red
+// the 24 hours as bars: height by count, an hour with errors in red. The bars are scaled against the 90th percentile of the
+// hours that had any, not against the very busiest hour: a day of logs that all came in one hour (31 000) must not leave
+// every other hour (a few hundred) a sliver. The busiest hours are drawn full height.
 const SP_W = 4, SP_H = 24;
+export function sparkMax(counts) {
+  const some = counts.filter((n) => n > 0).sort((a, b) => a - b);
+  return some.length ? Math.max(1, some[Math.ceil(some.length * 0.9) - 1]) : 1;
+}
 function spark() {
   const bars = Array.from({ length: 24 }, (_, i) => svg('rect', { x: i * SP_W + 0.5, y: SP_H - 1, width: SP_W - 1, height: 1, class: 'co-sp-zero' }));
   const title = svg('title');
@@ -124,13 +130,14 @@ function spark() {
   function paint(c) {
     const hourly = (c.hourly || []).slice(-24);
     while (hourly.length < 24) hourly.unshift({ count: 0, errors: 0 });
-    const max = Math.max(1, ...hourly.map((x) => x.count || 0));
+    const max = sparkMax(hourly.map((x) => x.count || 0));
     let errHours = 0;
     hourly.forEach((x, i) => {
       const r = bars[i];
       const n = x.count || 0, e = x.errors || 0;
       if (e) errHours++;
-      const hgt = e ? Math.max(8, (n / max) * SP_H) : n ? Math.max(2, (n / max) * SP_H) : 1;
+      const full = Math.min(1, n / max) * SP_H;
+      const hgt = e ? Math.max(8, full) : n ? Math.max(2, full) : 1;
       setAttr(r, 'y', +(SP_H - hgt).toFixed(2));
       setAttr(r, 'height', +hgt.toFixed(2));
       setAttr(r, 'class', e ? 'co-sp-err' : n ? 'co-sp-bar' : 'co-sp-zero');
