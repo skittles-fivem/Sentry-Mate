@@ -25,7 +25,7 @@
 //!   `/_v/<version>/`, cached for good ([`IMMUTABLE`]), and preloads the modules the first page needs ([`index`]);
 //!   any other address of a file is `no-cache` (an old version's address too: it gives the current file, so a tab
 //!   open across an update keeps working). Every answer says which build of the packs the server runs
-//!   ([`BUILD_HEADER`]). A path with no file extension that is no file gets `index.html` (the pages'
+//!   ([`BUILD_HEADER`]), and `index.html` says it too ([`index::BUILD_META`]): the build the page itself is. A path with no file extension that is no file gets `index.html` (the pages'
 //!   own routes); `mock-api.js` and the like are never served.
 //!
 //! The API (all under `/api/v1`):
@@ -305,8 +305,11 @@ pub struct Loaded {
     /// A hash of every file it serves (its own and its base's): the `/_v/<version>/` its pages load their files
     /// under, cached for good ([`index`]).
     pub version: String,
-    /// The `index.html` it serves: its own (or its base's) with the files it loads under `/_v/<version>/` and the
-    /// modules the first page needs preloaded ([`index::rewrite`]).
+    /// The build of the server that serves it ([`Packs::build`]; empty until [`Loaded::set_build`]), named in
+    /// `index`.
+    pub build: String,
+    /// The `index.html` it serves: its own (or its base's) with the files it loads under `/_v/<version>/`, the
+    /// modules the first page needs preloaded and the build named ([`index::rewrite`]).
     pub index: Option<PackFile>,
     /// The pack as a zip (its own files), built the first time someone downloads it.
     zip: std::sync::OnceLock<Bytes>,
@@ -358,8 +361,31 @@ impl Loaded {
             h.update(b.version.as_bytes());
         }
         let version = hex::encode(&h.finalize()[..8]);
-        let source = files.get("index.html").or_else(|| base.as_ref().and_then(|b| b.files.get("index.html")));
-        let index = source.map(|src| {
+        // an uploaded pack is served by the server its base was: the same build
+        let build = base.as_ref().map(|b| b.build.clone()).unwrap_or_default();
+        let mut l = Loaded {
+            meta,
+            ui_json,
+            files,
+            bundle,
+            base,
+            version,
+            build: String::new(),
+            index: None,
+            zip: std::sync::OnceLock::new(),
+        };
+        l.set_build(&build);
+        l
+    }
+
+    /// Names `build` (the server's [`Packs::build`]) in the `index.html` it serves ([`index::BUILD_META`]): the
+    /// page can tell a server that runs another build from the one it was loaded from.
+    pub fn set_build(&mut self, build: &str) {
+        self.build = build.to_string();
+        let source =
+            self.files.get("index.html").or_else(|| self.base.as_ref().and_then(|b| b.files.get("index.html")));
+        self.index = source.map(|src| {
+            let (files, bundle, base) = (&self.files, &self.bundle, &self.base);
             let has = |p: &str| {
                 bundle.contains_key(p)
                     || files.contains_key(p)
@@ -372,13 +398,12 @@ impl Loaded {
                     .or_else(|| base.as_ref().and_then(|b| b.files.get(p)))
                     .map(|f| f.bytes.clone())
             };
-            let html = index::rewrite(&String::from_utf8_lossy(&src.bytes), &version, &has, &read);
+            let html = index::rewrite(&String::from_utf8_lossy(&src.bytes), &self.version, build, &has, &read);
             let bytes = Bytes::from(html);
             let sum = Sha256::digest(&bytes);
-            let etag = format!("\"{}-{}\"", meta.id, hex::encode(&sum[..12]));
+            let etag = format!("\"{}-{}\"", self.meta.id, hex::encode(&sum[..12]));
             PackFile::new("index.html", bytes, etag, "text/html; charset=utf-8", &sum)
         });
-        Loaded { meta, ui_json, files, bundle, base, version, index, zip: std::sync::OnceLock::new() }
     }
 
     /// The pack as a zip (`ui.json` and `web/`), built once and shared by every download of it.
@@ -437,7 +462,7 @@ pub struct Packs {
 /// The header every answer carries with [`Packs::build`].
 pub const BUILD_HEADER: &str = "x-sentry-mate-build";
 
-fn build_of(builtin: &[Arc<Loaded>]) -> String {
+fn build_of(builtin: &[Loaded]) -> String {
     let mut h = Sha256::new();
     for b in builtin {
         h.update(b.meta.id.as_bytes());
@@ -504,11 +529,20 @@ impl Packs {
             };
             let list = b.files.iter().map(|(p, d)| (p.to_string(), Bytes::from_static(d))).collect();
             let bundle = b.bundle.iter().map(|(p, d)| (p.to_string(), Bytes::from_static(d))).collect();
-            builtin.push(Arc::new(Loaded::bundled(meta, Bytes::from_static(b.ui_json), list, bundle)));
+            builtin.push(Loaded::bundled(meta, Bytes::from_static(b.ui_json), list, bundle));
         }
         if builtin.is_empty() {
             return Err(other("no built-in UI pack was embedded"));
         }
+        // the build is worked out from the built-in packs' versions, then named in their pages
+        let build = build_of(&builtin);
+        let builtin: Vec<Arc<Loaded>> = builtin
+            .into_iter()
+            .map(|mut l| {
+                l.set_build(&build);
+                Arc::new(l)
+            })
+            .collect();
         // a damaged list or choice is put aside: a broken pack can't keep the server from starting
         let index_file = dir.join("index.sealed");
         let index = match vault.read_file(&index_file, INDEX_LABEL).map_err(other).and_then(|raw| match raw {
@@ -530,7 +564,6 @@ impl Packs {
                 DEFAULT_PACK.to_string()
             }
         };
-        let build = build_of(&builtin);
         let packs = Packs {
             dir,
             vault,
@@ -549,8 +582,10 @@ impl Packs {
     }
 
     /// Which build of the interface this server runs: a short hash of every built-in pack's version, so it changes
-    /// with any of their files (a new image). Every answer carries it in [`BUILD_HEADER`]: a tab opened before an
-    /// update sees it change and loads its next page in full instead of mixing its old modules with new files.
+    /// with any of their files (a new image). Every answer carries it in [`BUILD_HEADER`] and every `index.html`
+    /// names it ([`index::BUILD_META`]): a tab opened before an update sees it change and loads its next page in full
+    /// instead of mixing its old modules with new files, and a page a cache kept from before an update (drawn from
+    /// the service worker's kept copy) sees that it is not the build the server runs and loads itself again once.
     pub fn build(&self) -> &str {
         &self.build
     }

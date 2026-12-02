@@ -9,6 +9,7 @@ import threading
 
 from .helpers import DAY, NOW, Running, ServerCase
 from .test_live import read_events
+from mockapi.server import name_build  # noqa: E402
 
 PACKS = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "packs"))
 
@@ -549,7 +550,7 @@ class UiPacks(ServerCase):
             st, _hd, body = self.c.request("GET", "/settings/display")
             self.assertEqual(st, 200)
             with open(os.path.join(PACKS, "instrument", "web", "index.html"), "rb") as f:
-                self.assertEqual(body, f.read())
+                self.assertEqual(body, name_build(f.read(), self.server.app.build))
         finally:
             p = self.c.json("PATCH", "/api/v1/me/preferences", {"ui_pack": None})
         self.assertEqual(p["ui_pack"], "instrument")
@@ -565,7 +566,7 @@ class UiPacks(ServerCase):
             st, _hd, body = self.c.request("GET", "/settings/display")
             self.assertEqual(st, 200)
             with open(os.path.join(PACKS, "instrument", "web", "index.html"), "rb") as f:
-                self.assertEqual(body, f.read())
+                self.assertEqual(body, name_build(f.read(), self.server.app.build))
         finally:
             self.c.json("PATCH", "/api/v1/me/preferences", {"ui_pack": None})
 

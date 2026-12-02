@@ -24,6 +24,25 @@ class Build(ServerCase):
         for path in ("/health", "/api/v1/me", "/"):
             self.assertEqual(c.request("GET", path)[1].get("x-sentry-mate-build"), after, path)
 
+    def test_the_page_names_the_build_it_is(self):
+        """index.html names the build right after <head> (<meta name="sentry-mate-build">), as the real server: a
+        page a cache kept from before an update can tell (ui/shared/build.js)."""
+        c = self.c
+        st, hd, page = c.request("GET", "/settings/integrations")
+        self.assertEqual(st, 200)
+        build = hd.get("x-sentry-mate-build")
+        meta = f'<meta name="sentry-mate-build" content="{build}">'.encode()
+        self.assertEqual(page.count(meta), 1, page[:400])
+        self.assertLess(page.index(meta), page.index(b"<script"))
+        after = c.json("POST", "/__dev/new-build")["build"]
+        st, hd, page = c.request("GET", "/")
+        self.assertEqual(hd.get("x-sentry-mate-build"), after)
+        self.assertIn(f'<meta name="sentry-mate-build" content="{after}">'.encode(), page)
+        self.assertNotIn(meta, page)
+        # a file is never changed
+        st, _, js = c.request("GET", "/core/app.js")
+        self.assertNotIn(b"sentry-mate-build", js)
+
     def test_a_file_under_an_old_build_is_the_file_now(self):
         c = self.c
         st, hd, plain = c.request("GET", "/pages/health.js")

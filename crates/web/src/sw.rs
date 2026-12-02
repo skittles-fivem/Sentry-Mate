@@ -4,8 +4,11 @@
 //! cannot change it. `no-cache` with an `ETag` (`304` when unchanged): the browser checks it for updates on every
 //! load. The same CSP as the pack files. Brotli or gzip when the request accepts it.
 //!
-//! What the worker keeps: the page (`index.html`) in `sm-shell-v1`, answered at once and checked again behind;
-//! the files under `/_v/<version>/` in `sm-assets-v1`, cache first (they never change); the last JSON answer of
+//! What the worker keeps: the page (`index.html`) in `sm-shell-v2`, answered at once and checked again behind (the
+//! network first for a full load past the cache, `?_fresh=`, and when the kept page is of another build than an
+//! answer said the server runs, `X-Sentry-Mate-Build`; such a kept page is dropped); the files under
+//! `/_v/<version>/` in `sm-assets-v2`, cache first (they never change; only answers the server sends `immutable`
+//! are kept, never an older version's address answered with the current file); the last JSON answer of
 //! each API `GET` in the worker's memory only, for a page that asks for it (`X-Sentry-Mate-Stale-Ok: 1`) or when
 //! offline. Signing out or in, a change of preferences or packs, and any `401` clear what it keeps.
 

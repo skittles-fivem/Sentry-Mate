@@ -432,6 +432,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 data = f.read()
         except OSError:
             return self.send(404, b"Not found", "text/plain; charset=utf-8")
+        if full.endswith("index.html"):
+            data = name_build(data, self.app.build)
         ext = os.path.splitext(full)[1].lower()
         ctype = TYPES.get(ext) or mimetypes.guess_type(full)[0] or "application/octet-stream"
         headers = {"Set-Cookie": cookie} if cookie else {}
@@ -439,6 +441,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 NEVER_SERVED = ("mock-api.js", "mock-api.mjs")  # the packs' made-up stand-in for the API, as the real server's list
+
+# The <meta> that names the build a page is, put right after <head> as the real server does
+# (crates/web/src/packs/index.rs, BUILD_META; ui/shared/build.js reads it).
+BUILD_META = "sentry-mate-build"
+_HEAD = re.compile(rb"<head(?=[\s>])[^>]*>", re.IGNORECASE)
+
+
+def name_build(html, build):
+    """index.html with the build it is named once right after <head> (as it is when there is no <head>)."""
+    m = _HEAD.search(html)
+    if not m or not re.fullmatch(r"[A-Za-z0-9_-]+", build or ""):
+        return html
+    meta = f'\n  <meta name="{BUILD_META}" content="{build}">'.encode()
+    return html[:m.end()] + meta + html[m.end():]
 
 
 def parse_query(text):

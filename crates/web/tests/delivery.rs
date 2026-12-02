@@ -187,6 +187,69 @@ async fn an_old_version_gets_the_current_files_and_the_build_is_named() {
     assert_eq!(c.get("/_v/0123456789abcdef/../ui.json").await.status, 404);
 }
 
+/// What each kind of address is cached as, so the first load after an update runs the new interface: the page and
+/// every unversioned address are checked again on every load (`no-cache`, never a `max-age`), only the current
+/// version's files are kept for good, the worker's script is checked every time, and the page names the build it
+/// is (`<meta name="sentry-mate-build">`, the value of `X-Sentry-Mate-Build`), so a page a cache kept from an older
+/// build can tell.
+#[tokio::test]
+async fn each_kind_of_address_is_cached_as_it_should_be_and_the_page_names_its_build() {
+    let s = server().await;
+    let mut c = s.client();
+    let index = c.get("/").await;
+    let html = index.text();
+    let build = index.header("x-sentry-mate-build").unwrap().to_string();
+    let meta = format!("<meta name=\"{}\" content=\"{build}\">", web::packs::index::BUILD_META);
+    assert_eq!(html.matches(&meta).count(), 1, "the page names the build it is: {html}");
+    assert!(html.find(&meta) < html.find("<script"), "before any script reads it");
+    let app = versioned(&index, "core/app.js");
+    let version = app.trim_start_matches("/_v/").split('/').next().unwrap().to_string();
+
+    let no_cache = |r: &Res, what: &str| {
+        assert_eq!(r.status, 200, "{what}");
+        assert_eq!(r.header("cache-control"), Some("no-cache"), "{what}: checked again on every load");
+    };
+    // the page, under every address that gives it
+    for path in ["/", "/index.html", "/settings/integrations", "/cars/c1/health"] {
+        let r = c.get(path).await;
+        no_cache(&r, path);
+        assert!(r.header("etag").is_some(), "{path}: a 304 when unchanged");
+        assert!(r.text().contains(&meta), "{path}: names the build");
+        assert_eq!(r.header("x-sentry-mate-build"), Some(build.as_str()), "{path}");
+    }
+    // the current version's files, every kind: kept for good
+    for path in [
+        "core/app.js",
+        "core/router.js",
+        "pages/settings-integrations.js",
+        "pages/health.css",
+        "app.css",
+        "boot.js",
+        "fonts/inter-regular.woff2",
+        "favicon.svg",
+        "manifest.webmanifest",
+    ] {
+        let r = c.get(&format!("/_v/{version}/{path}")).await;
+        if r.status == 404 {
+            continue; // a file this build of the pack does not have
+        }
+        assert_eq!(r.header("cache-control"), Some(web::packs::IMMUTABLE), "{path}");
+        assert!(!r.header("vary").unwrap_or("").contains("Cookie"), "{path}: the same for whoever asks");
+        // the same file at its plain address or under another version: checked again every time
+        no_cache(&c.get(&format!("/{path}")).await, path);
+        no_cache(&c.get(&format!("/_v/0123456789abcdef/{path}")).await, path);
+    }
+    // the service worker's script: checked every time, never kept for good
+    let sw = c.get("/sw.js").await;
+    no_cache(&sw, "/sw.js");
+    assert!(sw.header("etag").is_some());
+    // and nothing a browser would keep with a lifetime of its own except the versioned files
+    for path in ["/", "/sw.js", "/core/app.js", "/health"] {
+        let cc = c.get(path).await.header("cache-control").unwrap_or("").to_string();
+        assert!(!cc.contains("max-age") && !cc.contains("immutable"), "{path}: {cc}");
+    }
+}
+
 #[tokio::test]
 async fn api_answers_are_compressed_and_come_back_304() {
     let s = server().await;

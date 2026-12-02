@@ -5,7 +5,17 @@
 //
 // Every answer of the server carries X-Sentry-Mate-Build: a short hash of the UI packs it serves, which changes
 // with a new image. api.js hands each API answer's value to observeBuild(); watchBuild() also asks /health when
-// the tab comes back into view and every few minutes. The first value seen is the build this tab loaded.
+// the tab comes back into view and every few minutes. The build this tab loaded is the one its page names
+// (<meta name="sentry-mate-build">, which the server puts in index.html); a page without it takes the first value
+// an answer gives.
+//
+// A page drawn from a copy kept from before an update (the service worker draws its kept page at once and fetches
+// the new one behind it) is the old build while the server already runs the new one. While the tab is starting
+// (before its first page is drawn, nothing clicked or typed, at most START_MS), the first answer that names another
+// build loads the address in full once, past the cache (FRESH_PARAM: the service worker then asks the network
+// first), so the new interface runs. A load for the same two builds is not made again within RELOAD_WINDOW_MS
+// (sessionStorage): a copy that stays old (a proxy's cache, say) never makes the tab load again and again; without
+// storage the tab can't tell, and loads nothing by itself.
 //
 // A tab open across an update still has the old modules in memory, and a page module it imports now comes from
 // the new build: the two may not fit (an export that moved). So the routers load a page with loadPage():
@@ -39,8 +49,42 @@ const STALE_MS = 30000;
 const CHECK_WAIT_MS = 1500;
 // how long /health may take to answer before a page file that failed counts as "the server is away"
 const AWAY_AFTER_MS = 4000;
+/** The <meta> of index.html that names the build the page is. */
+export const BUILD_META = 'sentry-mate-build';
+// a tab is starting for at most this long after it loaded (see the notes at the top)
+const START_MS = 20000;
+// a load for another build is made once per pair of builds within this
+const BUILD_RELOAD_KEY = 'sentrymate.build-reload';
+const RELOAD_WINDOW_MS = 60000;
 
-let loaded = null, latest = null, seenAt = 0;
+// the build this page names, else null
+function pageBuild() {
+  try {
+    const v = globalThis.document?.querySelector?.(`meta[name="${BUILD_META}"]`)?.getAttribute?.('content');
+    return typeof v === 'string' && v.trim() ? v.trim() : null;
+  } catch { return null; }
+}
+
+let loaded = pageBuild(), latest = null, seenAt = 0;
+// whether `loaded` is the page's own build (else the first answer's)
+const named = loaded !== null;
+let started = false;
+
+/** The tab's first page is drawn: from now on a new build waits for the next page (loadPage), it never reloads the page shown. */
+export function firstPageDrawn() { started = true; }
+
+(function watchStart() {
+  const doc = globalThis.document;
+  if (!doc || typeof doc.addEventListener !== 'function') return;
+  // the person did something: a load now could lose it
+  for (const type of ['pointerdown', 'keydown']) doc.addEventListener(type, firstPageDrawn, { capture: true, once: true });
+})();
+
+function starting() {
+  if (started) return false;
+  const now = globalThis.performance?.now?.();
+  return typeof now === 'number' && now < START_MS;
+}
 
 /** Feed the X-Sentry-Mate-Build value of an answer (null or '' is ignored). */
 export function observeBuild(value) {
@@ -50,6 +94,29 @@ export function observeBuild(value) {
   if (loaded === null) loaded = v;
   latest = v;
   seenAt = Date.now();
+  // a page from a copy kept from another build, still starting: load it in full once, now
+  if (named && latest !== loaded && starting() && mayLoadForBuild()) {
+    started = true;
+    reloadPage();
+  }
+}
+
+/**
+ * Whether the tab may load its address in full for the build the server runs now. A page that took its build from
+ * an answer always may (its next document learns the build again). A page that names its own build may once per
+ * pair of builds within RELOAD_WINDOW_MS, and not at all without storage: a document that comes back the same old
+ * build never loads again and again.
+ */
+function mayLoadForBuild() {
+  if (!named) return true;
+  const st = storage();
+  if (!st) return false;
+  try {
+    const prev = JSON.parse(st.getItem(BUILD_RELOAD_KEY) || 'null');
+    if (prev && prev.from === loaded && prev.to === latest && Date.now() - prev.at < RELOAD_WINDOW_MS) return false;
+    st.setItem(BUILD_RELOAD_KEY, JSON.stringify({ from: loaded, to: latest, at: Date.now() }));
+    return true;
+  } catch { return false; }
 }
 
 /** True once an answer named another build than the first one this tab saw. */
@@ -141,7 +208,7 @@ export async function loadPage(load, { href = globalThis.location?.href, fetch =
   watchBuild();
   // a tab that heard nothing from the server for a while asks first (the update may have come in the meantime)
   if (latest !== null && Date.now() - seenAt > STALE_MS) await Promise.race([checkBuild(), new Promise((r) => setTimeout(r, CHECK_WAIT_MS))]);
-  if (buildChanged() && href) { reloadPage(href); return never(); }
+  if (buildChanged() && href && mayLoadForBuild()) { reloadPage(href); return never(); }
   return Promise.resolve().then(load).then((mod) => {
     const st = storage();
     try { if (st?.getItem(RETRY_KEY)) st.removeItem(RETRY_KEY); } catch { /* no storage: nothing to forget */ }

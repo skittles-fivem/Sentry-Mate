@@ -47,8 +47,8 @@ fn the_script_keeps_to_its_rules() {
     let js = web::sw::SCRIPT;
     for want in [
         // versioned cache names; older names go on activation
-        "const SHELL = 'sm-shell-v1';",
-        "const ASSETS = 'sm-assets-v1';",
+        "const SHELL = 'sm-shell-v2';",
+        "const ASSETS = 'sm-assets-v2';",
         "if (!CURRENT.includes(name)) await caches.delete(name);",
         "self.skipWaiting()",
         "self.clients.claim()",
@@ -58,6 +58,17 @@ fn the_script_keeps_to_its_rules() {
         // the page: only navigations that are no file
         "if (req.mode === 'navigate' && !last.includes('.')) return event.respondWith(shell(event, req));",
         "path === '/original' || path === '/original/off'",
+        // after an update the new page runs: a full load past the cache and a kept page of another build than the
+        // server runs ask the network first, an answer naming another build drops such a kept page, and only a
+        // version's own files (immutable) are kept under its address
+        "const BUILD = 'X-Sentry-Mate-Build';",
+        "const FRESH = '_fresh';",
+        "const other = serverBuild !== null && keptBuild !== null && keptBuild !== serverBuild;",
+        "if (fresh || other) {",
+        "if (was && was !== serverBuild) await cache.delete(SHELL_KEY);",
+        "if (lasting(res)) event.waitUntil(keepFile(key, res.clone(), gen));",
+        "if (lasting(res)) await keepFile(key, res, gen);",
+        "return keepable(res) && /\\bimmutable\\b/i.test(res.headers.get('cache-control') || '');",
         // the API: the live stream as it is, answers in memory only
         "if (path === '/api/v1/events' || path.startsWith('/api/v1/events/')) return;",
         "const memory = new Map();",
@@ -81,6 +92,14 @@ fn the_script_keeps_to_its_rules() {
     ] {
         assert!(js.contains(want), "sw.js: {want}");
     }
+    // the page's side of it (ui/shared/build.js): the same full-load parameter, and the same name of the build's
+    // <meta> as the server puts in index.html
+    let page = include_str!("../../../ui/shared/build.js");
+    assert!(page.contains("export const FRESH_PARAM = '_fresh';"), "build.js FRESH_PARAM");
+    assert!(
+        page.contains(&format!("export const BUILD_META = '{}';", web::packs::index::BUILD_META)),
+        "build.js BUILD_META"
+    );
     // API answers stay in memory: the function that keeps them never opens Cache Storage
     let remember = &js[js.find("async function remember").unwrap()..];
     let remember = &remember[..remember.find("\nfunction ").unwrap()];

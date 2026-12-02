@@ -7,6 +7,10 @@
 //! - The modules the first page needs (the static `import`s of each `<script type="module">`, all the way down) are
 //!   named with `<link rel="modulepreload">` after it, so the browser asks for them all at once instead of one
 //!   level after another.
+//! - The build of the interface the server runs ([`super::Packs::build`], the value of [`super::BUILD_HEADER`]) is
+//!   named in `<meta name="sentry-mate-build">` ([`BUILD_META`]) right after `<head>`: the page knows which build it
+//!   was loaded from, so a page a cache kept from before an update (the service worker's kept page) can tell that
+//!   the server runs another one and load itself again (ui/shared/build.js).
 //!
 //! Nothing else changes: a page that works served as it is works rewritten.
 
@@ -15,15 +19,26 @@ use bytes::Bytes;
 /// Where a pack's files are under their version: `/_v/<version>/<path>`.
 pub const PREFIX: &str = "/_v/";
 
+/// The name of the `<meta>` that says which build a page was served from.
+pub const BUILD_META: &str = "sentry-mate-build";
+
 /// Modules preloaded at most (a pack with more still works; they just load as the browser finds them).
 const MAX_PRELOADS: usize = 200;
 
-/// `html` with the pack's files under `/_v/<version>/` and its first modules preloaded. `has` says whether the pack
-/// has a file (`core/app.js`), `read` gives its bytes.
-pub fn rewrite(html: &str, version: &str, has: &dyn Fn(&str) -> bool, read: &dyn Fn(&str) -> Option<Bytes>) -> String {
+/// `html` with the pack's files under `/_v/<version>/`, its first modules preloaded and the `build` it is served
+/// from named ([`BUILD_META`]; not when `build` is empty or holds anything but letters, digits, `-` and `_`).
+/// `has` says whether the pack has a file (`core/app.js`), `read` gives its bytes.
+pub fn rewrite(
+    html: &str,
+    version: &str,
+    build: &str,
+    has: &dyn Fn(&str) -> bool,
+    read: &dyn Fn(&str) -> Option<Bytes>,
+) -> String {
     let prefix = format!("{PREFIX}{version}/");
     let mut out = String::with_capacity(html.len() + 4096);
     let mut rest = html;
+    let mut named = build.is_empty() || !build.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     while let Some(start) = rest.find('<') {
         out.push_str(&rest[..start]);
         let tag_end = match rest[start..].find('>') {
@@ -32,6 +47,10 @@ pub fn rewrite(html: &str, version: &str, has: &dyn Fn(&str) -> bool, read: &dyn
         };
         let tag = &rest[start..tag_end];
         out.push_str(&rewrite_tag(tag, &prefix, has));
+        if !named && is_head(tag) {
+            out.push_str(&format!("\n  <meta name=\"{BUILD_META}\" content=\"{build}\">"));
+            named = true;
+        }
         if let Some(entry) = module_entry(tag).filter(|p| has(p)) {
             for m in module_graph(&entry, has, read) {
                 out.push_str(&format!("\n  <link rel=\"modulepreload\" href=\"{prefix}{m}\">"));
@@ -41,6 +60,12 @@ pub fn rewrite(html: &str, version: &str, has: &dyn Fn(&str) -> bool, read: &dyn
     }
     out.push_str(rest);
     out
+}
+
+/// Whether a tag opens `<head>` (`<head>` or `<head ...>`, any case).
+fn is_head(tag: &str) -> bool {
+    let t = tag.as_bytes();
+    t.len() >= 6 && t[1..5].eq_ignore_ascii_case(b"head") && matches!(t[5], b'>' | b' ' | b'\t' | b'\n' | b'\r')
 }
 
 /// A tag with its `src` and `href` values that name a pack file put under `prefix`. Comments and the text between
@@ -183,7 +208,24 @@ mod tests {
         let p = pack();
         let has = |x: &str| p.contains_key(x);
         let read = |x: &str| p.get(x).map(|s| Bytes::from_static(s.as_bytes()));
-        rewrite(html, "abc", &has, &read)
+        rewrite(html, "abc", "", &has, &read)
+    }
+
+    #[test]
+    fn the_build_is_named_once_right_after_head() {
+        let p = pack();
+        let has = |x: &str| p.contains_key(x);
+        let read = |x: &str| p.get(x).map(|s| Bytes::from_static(s.as_bytes()));
+        let html =
+            r#"<!doctype html><html><HEAD lang="en"><script src="/boot.js"></script></HEAD><body><header>x</header>"#;
+        let out = rewrite(html, "abc", "0a1b2c3d4e5f6071", &has, &read);
+        let meta = r#"<meta name="sentry-mate-build" content="0a1b2c3d4e5f6071">"#;
+        assert_eq!(out.matches(meta).count(), 1, "{out}");
+        assert!(out.find(meta) < out.find("/_v/abc/boot.js"), "before the first script: {out}");
+        assert!(!out.contains("<header>\n  <meta"), "<header> is not <head>: {out}");
+        assert!(!rewrite(html, "abc", "", &has, &read).contains(BUILD_META), "no build: no meta");
+        assert!(!rewrite(html, "abc", "a\"><script>", &has, &read).contains(BUILD_META), "only a plain word");
+        assert!(!rewrite("<p>no head</p>", "abc", "abc", &has, &read).contains(BUILD_META));
     }
 
     #[test]

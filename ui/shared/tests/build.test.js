@@ -120,6 +120,70 @@ test('a page file that fails while the server gives no answer is "no answer from
   assert.equal(loc2.replaced.length, 1);
 });
 
+// a page that names its build (index.html's <meta name="sentry-mate-build">), for the modules imported while it is set
+function namedPage(build, t) {
+  const doc = globalThis.document;
+  const had = Object.prototype.hasOwnProperty.call(doc, 'querySelector');
+  const before = doc.querySelector;
+  doc.querySelector = (sel) => (sel === `meta[name="${shared.BUILD_META}"]` ? { getAttribute: (a) => (a === 'content' ? build : null) } : null);
+  t.after(() => { if (had) doc.querySelector = before; else delete doc.querySelector; });
+}
+
+test('a page drawn from a copy of an older build loads itself in full once while starting, never again for the same builds', async (t) => {
+  sessionStorage.clear();
+  namedPage('old0old0old0old0', t);
+  const b = await fresh('named');
+  assert.equal(b.loadedBuild(), 'old0old0old0old0', 'the page\'s own build, before any answer');
+  const loc = fakeLocation('https://sm.example/settings/integrations?tab=x', t);
+  b.observeBuild('old0old0old0old0');
+  assert.equal(loc.replaced.length, 0, 'the same build: nothing to do');
+  b.observeBuild('new1new1new1new1');
+  assert.equal(loc.replaced.length, 1, 'the server runs another build: one full load');
+  const u = new URL(loc.replaced[0]);
+  assert.equal(u.pathname, '/settings/integrations');
+  assert.equal(u.searchParams.get('tab'), 'x');
+  assert.ok(u.searchParams.get(b.FRESH_PARAM), 'past the cache (the service worker asks the network first)');
+  b.observeBuild('new1new1new1new1');
+  assert.equal(loc.replaced.length, 1, 'once');
+
+  // the document that comes back is the same old build (a cache that stays old): no second load, no loop
+  const again = await fresh('named-again');
+  const loc2 = fakeLocation('https://sm.example/settings/integrations', t);
+  again.observeBuild('new1new1new1new1');
+  assert.equal(loc2.replaced.length, 0);
+  const mod = { mount() {} };
+  assert.equal(await again.loadPage(async () => mod), mod, 'and its pages load as modules, as before');
+  assert.equal(loc2.replaced.length, 0);
+});
+
+test('a page that names its build waits for the next page once it is drawn or the person did something', async (t) => {
+  sessionStorage.clear();
+  namedPage('old2old2old2old2', t);
+  const b = await fresh('named-drawn');
+  const loc = fakeLocation('https://sm.example/settings/integrations', t);
+  b.firstPageDrawn();
+  b.observeBuild('new3new3new3new3');
+  assert.equal(loc.replaced.length, 0, 'the page shown stays (a form may be half filled)');
+  assert.equal(b.buildChanged(), true);
+  // the next page: a full load, once
+  b.loadPage(async () => ({}));
+  await flush();
+  assert.equal(loc.replaced.length, 1);
+});
+
+test('without storage a page that names its build loads nothing by itself (it could not tell it already did)', async (t) => {
+  namedPage('old4old4old4old4', t);
+  const b = await fresh('named-nostore');
+  const loc = fakeLocation('https://sm.example/cars/c1/health', t);
+  const desc = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, get() { throw new Error('blocked'); } });
+  t.after(() => Object.defineProperty(globalThis, 'sessionStorage', desc));
+  b.observeBuild('new5new5new5new5');
+  assert.equal(loc.replaced.length, 0);
+  const mod = {};
+  assert.equal(await b.loadPage(async () => mod), mod);
+});
+
 test('the words of a page that could not load', () => {
   assert.equal(shared.PAGE_FAILED.code, 'page_failed');
   assert.equal(shared.PAGE_FAILED.title, 'Sentry Mate was updated or a file could not load');

@@ -12,7 +12,7 @@ function page({ protocol = 'https:', secure = true, sw = true } = {}) {
   const log = [];
   const controller = { postMessage: (m, ports) => { log.push(['controller', m.type]); if (ports) ports[0].postMessage('done'); } };
   const reg = { active: { postMessage: (m) => log.push(['active', m.type]) } };
-  const names = new Set(['sm-shell-v1', 'sm-assets-v1', 'other']);
+  const names = new Set(['sm-shell-v2', 'sm-assets-v2', 'other']);
   const g = {
     isSecureContext: secure,
     location: { protocol },
@@ -165,12 +165,18 @@ const html = (v) => new Response(`<script src="/_v/${v}/core/app.js" type="modul
   { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' } });
 const json = (body, headers = {}) => new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-cache', ...headers } });
 const nav = { mode: 'navigate' };
+// a file of the version its address names, as the server sends one (kept for good)
+const ownFile = (body) => new Response(body, { headers: { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'public, max-age=31536000, immutable' } });
+// the page of a build, as the server sends it (every answer names the build the server runs)
+const built = (v, build) => new Response(`<meta name="sentry-mate-build" content="${build}"><script src="/_v/${v}/core/app.js" type="module"></script>`,
+  { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache', 'X-Sentry-Mate-Build': build } });
+const settle = () => new Promise((r) => setTimeout(r, 10));
 
 test('the page: the network the first time, then the kept copy at once while the network refreshes it', async () => {
   const w = worker();
   w.answer = () => html('aaa');
   assert.match(await (await w.go('/cars/c1', nav)).text(), /_v\/aaa/);
-  assert.equal(w.caches.store.get('sm-shell-v1')?.size || 0, 0, 'a first navigation is not kept (it may come from another site, signed out)');
+  assert.equal(w.caches.store.get('sm-shell-v2')?.size || 0, 0, 'a first navigation is not kept (it may come from another site, signed out)');
   await w.message({ type: 'sentry-mate:warm' });
   w.answer = () => html('bbb');
   assert.match(await (await w.go('/cars/c1/drives', nav)).text(), /_v\/aaa/, 'the kept page first');
@@ -183,12 +189,12 @@ test('the page: the network the first time, then the kept copy at once while the
   await w.go('/favicon.svg', nav);
   assert.equal(await w.go('/api/v1/events', nav), null, 'the live stream goes as it is');
   await w.go('/original', nav);
-  assert.equal(w.caches.store.has('sm-shell-v1'), false, '/original drops the kept page');
+  assert.equal(w.caches.store.has('sm-shell-v2'), false, '/original drops the kept page');
 });
 
 test('files under /_v/: cache first; a new version drops the old ones', async () => {
   const w = worker();
-  w.answer = (url) => (url.includes('/_v/') ? new Response(`file ${url}`) : html('aaa'));
+  w.answer = (url) => (url.includes('/_v/') ? ownFile(`file ${url}`) : html('aaa'));
   await w.go('/', nav);
   await w.message({ type: 'sentry-mate:warm' });
   await w.go('/_v/aaa/core/app.js');
@@ -196,19 +202,87 @@ test('files under /_v/: cache first; a new version drops the old ones', async ()
   assert.equal(await (await w.go('/_v/aaa/core/app.js')).text(), `file ${ORIGIN}/_v/aaa/core/app.js`);
   assert.deepEqual(w.asked, [], 'no network for a kept file');
   // the server moves on: the old page answers this load (its files stay), the next load drops them
-  w.answer = (url) => (url.includes('/_v/') ? new Response(`file ${url}`) : html('bbb'));
+  w.answer = (url) => (url.includes('/_v/') ? ownFile(`file ${url}`) : html('bbb'));
   await w.go('/', nav);
-  assert.ok(w.caches.store.get('sm-assets-v1').has(`${ORIGIN}/_v/aaa/core/app.js`));
+  assert.ok(w.caches.store.get('sm-assets-v2').has(`${ORIGIN}/_v/aaa/core/app.js`));
   await w.go('/', nav);
-  assert.ok(!w.caches.store.get('sm-assets-v1').has(`${ORIGIN}/_v/aaa/core/app.js`));
+  assert.ok(!w.caches.store.get('sm-assets-v2').has(`${ORIGIN}/_v/aaa/core/app.js`));
   // warm: the page's files, fetched and kept
   await w.message({ type: 'sentry-mate:warm' });
-  assert.ok(w.caches.store.get('sm-assets-v1').has(`${ORIGIN}/_v/bbb/core/x.js`));
+  assert.ok(w.caches.store.get('sm-assets-v2').has(`${ORIGIN}/_v/bbb/core/x.js`));
   // and the files the page says it loaded: this version's only
   await w.message({ type: 'sentry-mate:warm', files: ['/_v/bbb/pages/car.js', '/_v/aaa/pages/old.js', '/_v/bbb/../x.js', 7, '/favicon.svg'] });
-  const kept = [...w.caches.store.get('sm-assets-v1').keys()];
+  const kept = [...w.caches.store.get('sm-assets-v2').keys()];
   assert.ok(kept.includes(`${ORIGIN}/_v/bbb/pages/car.js`));
   assert.ok(!kept.some((k) => /old\.js|favicon|\.\./.test(k)), kept.join(' '));
+});
+
+test('an older version\'s address answered with the current file is never kept under it', async () => {
+  const w = worker();
+  w.answer = (url) => (url.includes('/_v/') ? new Response(`now ${url}`, { headers: { 'Cache-Control': 'no-cache' } }) : html('bbb'));
+  await w.go('/', nav);
+  await w.message({ type: 'sentry-mate:warm', files: ['/_v/bbb/pages/car.js'] });
+  assert.equal(await (await w.go('/_v/aaa/pages/old.js')).text(), `now ${ORIGIN}/_v/aaa/pages/old.js`, 'the tab gets the file');
+  await settle();
+  const kept = [...(w.caches.store.get('sm-assets-v2')?.keys() || [])];
+  assert.deepEqual(kept, [], `nothing the server did not send as that version's own: ${kept.join(' ')}`);
+  // the next ask goes to the network again
+  w.asked.length = 0;
+  await w.go('/_v/aaa/pages/old.js');
+  assert.deepEqual(w.asked, [`${ORIGIN}/_v/aaa/pages/old.js`]);
+});
+
+test('after a server update the new page runs: a load past the cache asks the network first, offline the kept page', async () => {
+  const w = worker();
+  w.answer = () => built('aaa', 'b1');
+  await w.go('/', nav);
+  await w.message({ type: 'sentry-mate:warm' });
+  // the update; the worker has not heard of it yet: the kept page at once (the page itself loads again, build.js)
+  w.answer = (url) => (url.includes('/api/') ? json({ ok: 1 }, { 'X-Sentry-Mate-Build': 'b2' }) : built('bbb', 'b2'));
+  assert.match(await (await w.go('/settings/integrations', nav)).text(), /_v\/aaa/);
+  // the page's full load past the cache: the network, whatever is kept
+  w.asked.length = 0;
+  const fresh = await w.go('/settings/integrations?_fresh=k1', nav);
+  assert.match(await fresh.text(), /_v\/bbb/);
+  assert.ok(w.asked.includes(`${ORIGIN}/settings/integrations?_fresh=k1`), w.asked.join(' '));
+  await settle();
+  // and the page kept now is the new one
+  assert.match(await (await w.go('/', nav)).text(), /_v\/bbb/);
+  // offline, a load past the cache still draws the kept page
+  w.answer = () => { throw new TypeError('offline'); };
+  assert.match(await (await w.go('/cars/c1?_fresh=k2', nav)).text(), /_v\/bbb/);
+  // the server failing is like offline
+  w.answer = () => new Response('oops', { status: 502, headers: { 'Content-Type': 'text/plain' } });
+  assert.match(await (await w.go('/cars/c1?_fresh=k3', nav)).text(), /_v\/bbb/);
+});
+
+test('an answer naming another build drops a kept page of the old build; a kept page of another build asks the network first', async () => {
+  const w = worker();
+  w.answer = (url) => (url.includes('/api/') ? json({ ok: 1 }, { 'X-Sentry-Mate-Build': 'b1' }) : built('aaa', 'b1'));
+  await w.go('/', nav);
+  await w.message({ type: 'sentry-mate:warm' });
+  await w.go('/api/v1/cars');
+  await settle();
+  assert.ok(w.caches.store.get('sm-shell-v2').size, 'the page of b1 is kept');
+  // the update: any answer that names b2 drops the kept page of b1
+  w.answer = (url) => (url.includes('/api/') ? json({ ok: 2 }, { 'X-Sentry-Mate-Build': 'b2' }) : built('bbb', 'b2'));
+  await w.go('/api/v1/cars');
+  await settle();
+  assert.equal(w.caches.store.get('sm-shell-v2').size, 0, 'the page of b1 went');
+  // so the next load is the network's
+  assert.match(await (await w.go('/cars/c1', nav)).text(), /_v\/bbb/);
+
+  // a page of b1 kept again (a refresh that came in late): with b2 seen, the network first
+  const old = basic(built('aaa', 'b1'));
+  await (await w.caches.open('sm-shell-v2')).put('/', old);
+  w.asked.length = 0;
+  assert.match(await (await w.go('/cars/c1', nav)).text(), /_v\/bbb/, 'not the page of another build');
+  assert.ok(w.asked.includes(`${ORIGIN}/cars/c1`), w.asked.join(' '));
+  // offline it is still drawn
+  await settle();
+  await (await w.caches.open('sm-shell-v2')).put('/', basic(built('aaa', 'b1')));
+  w.answer = () => { throw new TypeError('offline'); };
+  assert.match(await (await w.go('/cars/c1', nav)).text(), /_v\/aaa/, 'offline: the kept page, whatever its build');
 });
 
 test('API reads: the network first, the last answer in memory for a stale-ok read and offline', async () => {
@@ -273,7 +347,7 @@ test('signing out, a 401, a changed pack and the clear message drop what is kept
   const w = worker();
   const stale = { headers: { 'X-Sentry-Mate-Stale-Ok': '1' } };
   const fill = async () => {
-    w.answer = (url) => (url.includes('/api/') ? json({ ok: 1 }) : url.includes('/_v/') ? new Response('f') : html('aaa'));
+    w.answer = (url) => (url.includes('/api/') ? json({ ok: 1 }) : url.includes('/_v/') ? ownFile('f') : html('aaa'));
     await w.go('/', nav);
     await w.go('/_v/aaa/core/app.js');
     await w.go('/api/v1/cars');
@@ -295,14 +369,14 @@ test('signing out, a 401, a changed pack and the clear message drop what is kept
   await fill();
   w.answer = () => json({ ok: 1 });
   await w.go('/api/v1/me/preferences', { method: 'PATCH' });
-  assert.equal(w.caches.store.has('sm-shell-v1'), false, 'a change of preferences: the page');
-  assert.ok(w.caches.store.has('sm-assets-v1'), 'but not the files');
+  assert.equal(w.caches.store.has('sm-shell-v2'), false, 'a change of preferences: the page');
+  assert.ok(w.caches.store.has('sm-assets-v2'), 'but not the files');
   assert.equal(await memoryHas(), false);
 
   await fill();
   w.answer = () => new Response('{}', { status: 401, headers: { 'Content-Type': 'application/json' } });
   await w.go('/api/v1/fleet');
-  assert.equal(w.caches.store.has('sm-shell-v1'), false, 'a 401: the page');
+  assert.equal(w.caches.store.has('sm-shell-v2'), false, 'a 401: the page');
   assert.equal(await memoryHas(), false);
 
   await fill();

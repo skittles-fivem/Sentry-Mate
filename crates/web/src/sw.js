@@ -3,7 +3,16 @@
 //
 // - The page (index.html: a GET navigation of this site that is no file, not /api/, /_v/ or /original): the kept
 //   copy at once when there is one, while the network's copy is fetched behind it and kept for the next load.
-// - Files under /_v/<version>/: the kept copy first; they never change. Once a new page names another version,
+//   The network first (the kept copy only when it fails) for a full load past the cache (the page's `?_fresh=`,
+//   ui/shared/build.js reloadPage) and when the kept copy is of another build than the server was last seen to
+//   run (X-Sentry-Mate-Build of any answer): after an update the page that runs is the new one.
+// - The build: every answer from the network says which build the server runs. Once one names another build than
+//   the kept page's, the kept page goes (the next load asks the network), so a server update never leaves an old
+//   page kept. The page itself names its build too, and loads itself again once when it was drawn from an older
+//   copy (ui/shared/build.js).
+// - Files under /_v/<version>/: the kept copy first; they never change. Only an answer the server says is that
+//   version's own file (`immutable`) is kept: an older version's address gives the current file, `no-cache`, which
+//   is never kept under the old address. Once a new page names another version,
 //   the files of older versions go. After the first page is drawn, the files the page names, and those it loaded
 //   before this worker answered it (its page module, that module's parts, the fonts it drew with), are kept.
 // - Other files of the site: the network; the kept copy only when the network fails.
@@ -20,8 +29,10 @@
 //   is not the one the kept answers were read in (changed on another device, say) drops them before the page gets
 //   it; the page's first reads after a reload then never get another zone's days, not even as a stale answer.
 
-const SHELL = 'sm-shell-v1';
-const ASSETS = 'sm-assets-v1';
+// v2: the copies kept before the build rules above go once (files of a newer build may be kept under an older
+// version's address)
+const SHELL = 'sm-shell-v2';
+const ASSETS = 'sm-assets-v2';
 const CURRENT = [SHELL, ASSETS];
 // the one kept page, whatever address asked for it (every page address gets the same index.html)
 const SHELL_KEY = '/';
@@ -31,6 +42,12 @@ const MEMORY_AGE_MS = 10 * 60 * 1000;
 const STALE_OK = 'X-Sentry-Mate-Stale-Ok';
 const STALE = 'X-Sentry-Mate-Stale';
 const VERSIONED = /^\/_v\/([^/]+)\//;
+// which build of the interface an answer is from (crates/web/src/packs/mod.rs BUILD_HEADER)
+const BUILD = 'X-Sentry-Mate-Build';
+// a full load past the cache (ui/shared/build.js FRESH_PARAM)
+const FRESH = '_fresh';
+// the build the server was last seen to run (null: no answer from the network yet since this worker started)
+let serverBuild = null;
 
 // url -> { body: ArrayBuffer, status, type, at }; in the order they were kept (the oldest first)
 const memory = new Map();
@@ -85,12 +102,43 @@ async function shell(event, req) {
   // With nothing kept the page goes to the network as it is, and is not kept from here: a navigation from another
   // site carries no session cookie (SameSite=Strict), so its answer may be the signed-out page. The page keeps
   // itself once it runs (the 'sentry-mate:warm' message, a request of this site's own).
-  if (!kept) return fetch(req);
-  const served = kept.clone();
-  // the refresh behind the kept page is this worker's own request, so it carries the session cookie
+  if (!kept) return fetch(req).then((res) => { noteBuild(event, res); return res; });
+  // a full load past the cache, or a kept page of another build than the server runs: the network first
+  const keptBuild = kept.headers.get(BUILD);
+  const fresh = new URL(req.url).searchParams.has(FRESH);
+  const other = serverBuild !== null && keptBuild !== null && keptBuild !== serverBuild;
+  // the refresh of the kept page is this worker's own request, so it carries the session cookie
   const network = fetch(req.url, { credentials: 'same-origin', cache: 'no-cache', redirect: 'manual' });
-  event.waitUntil(network.then((res) => keepShell(res, gen, served), () => {}).catch(() => {}));
+  // (the build is noted once the refresh is kept: the kept page it drops is never the one just kept)
+  const refresh = (served) => network.then(async (res) => { await keepShell(res, gen, served); noteBuild(event, res); }, () => {});
+  if (fresh || other) {
+    event.waitUntil(refresh(null).catch(() => {}));
+    try {
+      const res = await fetch(req);
+      // the server failing: the kept page, as offline
+      return res.status >= 500 ? kept : res;
+    } catch {
+      return kept; // offline: the kept page
+    }
+  }
+  event.waitUntil(refresh(kept.clone()).catch(() => {}));
   return kept;
+}
+
+// An answer from the network: the build the server runs. Another one than seen before drops the kept page when it is
+// of another build (the next load asks the network for the page; the refresh under way may already have kept the
+// new one, which stays).
+function noteBuild(event, res) {
+  const b = res && res.headers && res.headers.get(BUILD);
+  if (!b || b === serverBuild) return;
+  serverBuild = b;
+  const drop = (async () => {
+    const cache = await caches.open(SHELL);
+    const kept = await cache.match(SHELL_KEY);
+    const was = kept && kept.headers.get(BUILD);
+    if (was && was !== serverBuild) await cache.delete(SHELL_KEY);
+  })().catch(() => {});
+  try { event.waitUntil(drop); } catch { /* the event is over: the work still runs while the worker does */ }
 }
 
 // Keeps a page answer for the next load, then drops the files of versions the pages no longer name (the one the
@@ -132,7 +180,8 @@ async function asset(event, req, url) {
   } catch { /* no cache: the network */ }
   const gen = generation;
   const res = await fetch(req);
-  if (keepable(res)) event.waitUntil(keepFile(key, res.clone(), gen));
+  noteBuild(event, res);
+  if (lasting(res)) event.waitUntil(keepFile(key, res.clone(), gen));
   return res;
 }
 
@@ -141,6 +190,7 @@ async function file(event, req, url) {
   const gen = generation;
   try {
     const res = await fetch(req);
+    noteBuild(event, res);
     if (keepable(res)) event.waitUntil(keepFile(key, res.clone(), gen));
     return res;
   } catch (err) {
@@ -152,6 +202,12 @@ async function file(event, req, url) {
 
 function keepable(res) {
   return res.status === 200 && res.type === 'basic' && !/no-store/i.test(res.headers.get('cache-control') || '');
+}
+
+// a file under /_v/<version>/ that is that version's own (the server says it never changes): an older version's
+// address answers with the current file, `no-cache`, and that is never kept under the old address
+function lasting(res) {
+  return keepable(res) && /\bimmutable\b/i.test(res.headers.get('cache-control') || '');
 }
 
 async function keepFile(key, res, gen) {
@@ -198,7 +254,7 @@ async function warm(files) {
       warming.add(key);
       try {
         const res = await fetch(key, { credentials: 'same-origin' });
-        if (keepable(res)) await keepFile(key, res, gen);
+        if (lasting(res)) await keepFile(key, res, gen);
       } catch { /* offline: next time */ } finally { warming.delete(key); }
     }
   };
@@ -268,6 +324,7 @@ async function read(event, req, key, path) {
     throw err;
   }
   done();
+  noteBuild(event, res);
   // each joiner gets its own copy, taken before the page reads this one
   for (const j of mine?.joiners || []) j.resolve(res.clone());
   if (res.status === 401) {

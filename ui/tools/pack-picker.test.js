@@ -85,7 +85,9 @@ for (const pack of BUILTIN_PACKS) {
       assert.equal(about.ui_pack.id, pack);
       const [nav] = await Promise.all([page.waitForNavigation(), page.reload()]);
       await ready(page);
-      assert.equal(await nav.text(), indexOf(pack), 'the reloaded page is the same pack');
+      // (the server names its build in the page, right after <head>)
+      const served = (await nav.text()).replace(/\n {2}<meta name="sentry-mate-build" content="[^"]*">/, '');
+      assert.equal(served, indexOf(pack), 'the reloaded page is the same pack');
 
       // choosing the pack in use again: saved, nothing to switch to
       const saved = savedPack(page);

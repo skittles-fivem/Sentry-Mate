@@ -21,7 +21,7 @@
 
 import * as api from '../shared/api.js';
 import * as state from '../shared/state.js';
-import { loadPage, reloadPage, isPageFailed } from '../shared/build.js';
+import { loadPage, reloadPage, isPageFailed, firstPageDrawn } from '../shared/build.js';
 import { scrolling, afterScroll, SCROLL_REST_MS } from './stage.js';
 import { h, replace, holdScroll, builtWith, ready as markReady, failed as markFailed, unready, setTitle as docTitle, on } from '../shared/dom.js';
 import { resolvePeriod, periodParams, shownZone } from '../shared/time.js';
@@ -52,6 +52,8 @@ let warmedMain = false;
 let firstReadyDone;
 /** Resolves once the first page of this visit is ready (its data drawn). */
 export const firstReady = new Promise((resolve) => { firstReadyDone = resolve; });
+// a page drawn: a new build of the server now waits for the next page (shared/build.js), it never reloads this one
+firstReady.then(firstPageDrawn);
 
 const periodKey = (p) => (p ? JSON.stringify(p) : '');
 const routeKey = (s) => [s.page, s.car, s.drive, s.charge, periodKey(s.period)].join('|');
