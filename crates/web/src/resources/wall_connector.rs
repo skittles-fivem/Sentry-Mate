@@ -600,7 +600,7 @@ pub fn live_of_car(app: &AppState, e: &Engine, car: CarId, view: &engine::query:
     }
     // (each connector that could be the car's, the one at its place first: the first whose session is the car's)
     for live in s.lives_for(car, place) {
-        if let Some(v) = live_shown(e, &s, car, charging, live) {
+        if let Some(v) = live_shown(e, &s, car, charging, live, app.now()) {
             return v;
         }
     }
@@ -614,6 +614,7 @@ fn live_shown(
     car: CarId,
     charging: bool,
     live: wallconnector::Live,
+    now_ms: u64,
 ) -> Option<Value> {
     // current flowing while this car does not charge: another car's charge
     if live.contactor_closed && !charging {
@@ -623,7 +624,7 @@ fn live_shown(
     let shared = c.place.is_none() || c.cars.is_empty() || c.cars.iter().any(|o| *o != car);
     if shared {
         let start = live.session_start_ms?;
-        let rows = super::wall_connector_report::attributed(e, s, Some(&c.id), start, wallconnector::now_ms() + 1);
+        let rows = super::wall_connector_report::attributed(e, s, Some(&c.id), start, now_ms + 1, now_ms);
         if !rows.iter().any(|a| a.session.id == start && a.car == Some(car)) {
             return None;
         }
@@ -640,7 +641,7 @@ pub fn wall_of_charge(app: &AppState, e: &Engine, ch: &model::Charge) -> Value {
     if ch.kind == Some(model::ChargeKind::Dc) {
         return Value::Null;
     }
-    let rows = super::wall_connector_report::attributed(e, &s, None, ch.start_ms, ch.end_ms);
+    let rows = super::wall_connector_report::attributed(e, &s, None, ch.start_ms, ch.end_ms, app.now());
     let mut by: std::collections::BTreeMap<String, (Connector, Vec<&Session>)> = std::collections::BTreeMap::new();
     for a in rows.iter().filter(|a| a.car == Some(ch.car) && a.charges.iter().any(|x| x.id == ch.id)) {
         by.entry(a.connector.id.clone()).or_insert_with(|| (a.connector.clone(), Vec::new())).1.push(&a.session);

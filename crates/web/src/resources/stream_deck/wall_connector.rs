@@ -164,7 +164,7 @@ fn items(app: &AppState, link: &Link, mine: &[CarId]) -> ApiResult<Vec<Value>> {
     for (c, st) in &on {
         if let (Some(e), Some(open)) = (&engine, &st.session) {
             let rows =
-                crate::resources::wall_connector_report::attributed(e, &svc, Some(&c.id), open.start_ms, now + 1);
+                crate::resources::wall_connector_report::attributed(e, &svc, Some(&c.id), open.start_ms, now + 1, now);
             if rows.iter().any(|a| a.session.id == open.id && a.car.is_some_and(|x| !mine.contains(&x))) {
                 continue;
             }

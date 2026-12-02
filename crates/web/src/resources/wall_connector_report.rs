@@ -11,8 +11,12 @@
 //! sessions of two connectors at once. A car marked sold is never one of the cars looked for (its charges and live
 //! values tell no session's car; an admin's word and a car kept before still name it, with its charges). The car found for a session going on
 //! is written down as it is found ([`remember`]), so that a restart does not lose it: it is the car again only where
-//! the charges and live values tell none (or several alike including it), and better evidence changes it. Once a
-//! session ended the car found is kept on it ([`remember`]).
+//! the charges and live values tell none (or several alike including it) and no charge of that car that belongs to the
+//! session speaks against it, and better evidence changes it. It is so only for a session going on or one that ended
+//! less than [`SETTLE_MS`] ago (the cars' charges have not come in yet): after that the charges tell the car or none,
+//! and only a car they tell is kept ([`remember`]). The cars charging now are laid over the session going on only
+//! while the connector's last reading of it is no older than a gap (a connector out of reach tells nothing of who
+//! charges now).
 //!
 //! **Who sees what.** Every signed-in account reads it, over the cars it may see: those cars' sessions in detail,
 //! nothing of the rest: other cars' sessions (and an unknown car's, for an account that does not see every car,
@@ -340,14 +344,15 @@ fn live_cases(e: &Engine, place: Option<&model::Place>, power_kw: Option<f64>, c
 /// session at once has it): it is the car only where the evidence tells none (no strong case, or the strong cases
 /// include it and none is a clear best), and only once every session has been given its car by its evidence alone
 /// ([`settle`]), so that it never takes a car from a session that evidence tells it for. Evidence that tells one
-/// car, or a clear best, changes it.
+/// car, or a clear best, changes it. A charge of that car that belongs to the session yet is not enough for it (a weak
+/// case: it shares too little, or its energy is unlike the wall's) is evidence against it, not an absence of
+/// evidence: then the car found before is not the car either.
 fn pick(cases: Vec<Case>, prior: Option<CarId>) -> Result<Case, Why> {
     let (mut cases, weak): (Vec<Case>, Vec<Case>) = cases.into_iter().partition(|c| c.strong);
     if cases.is_empty() {
-        // (its own case, weak as it is, says where it is and what it shared)
         return match prior {
-            Some(car) => Ok(weak.into_iter().find(|c| c.car == car).unwrap_or_else(|| Case::prior(car))),
-            None => Err(Why::NoCharge),
+            Some(car) if !weak.iter().any(|c| c.car == car) => Ok(Case::prior(car)),
+            _ => Err(Why::NoCharge),
         };
     }
     if cases.iter().filter(|c| c.at == At::Here).count() == 1 && cases.len() > 1 {
@@ -369,6 +374,20 @@ fn at_once(a: &Session, b: &Session) -> bool {
     let shared = a.overlap_ms(b.start_ms, b.end_ms.unwrap_or(b.last_ms));
     let len = |s: &Session| s.end_ms.unwrap_or(s.last_ms).saturating_sub(s.start_ms);
     shared > 0 && shared.saturating_mul(2) >= len(a).min(len(b)).min(2 * SKEW_MS)
+}
+
+/// Whether the car found for `s` before may still be its car at `now_ms`: while it goes on, or until [`SETTLE_MS`] after
+/// it ended (the cars' charges may not have come in yet). After that the charges tell its car or none: a car found
+/// from a live value alone (a car whose Now still said it charged when another plugged in) is never the car then.
+fn prior_applies(s: &Session, now_ms: u64) -> bool {
+    s.end_ms.is_none_or(|end| end.saturating_add(SETTLE_MS) > now_ms)
+}
+
+/// Whether the connector's reading of `open` (its open session, as the poller has it) is current at `now_ms`: its last
+/// reading is no older than a gap. A connector that stays out of reach (a restart with the connector away, Wi-Fi
+/// down) keeps its last session as its status for as long as it is silent, but who charges now tells nothing of it.
+fn live_is_current(open: &Session, now_ms: u64) -> bool {
+    now_ms.saturating_sub(open.last_ms) <= wallconnector::session::GAP_MS
 }
 
 /// A session waiting for its car to be found: where it is in the list and the cars' cases for it.
@@ -412,13 +431,16 @@ fn settle(out: &mut [Attributed], o: &Open, with_prior: bool) -> bool {
 /// Every session of the connectors (one, or all) from `from` to `to`, with its car (see the module's notes). One car
 /// is never given to sessions of two connectors at once: the car an admin gave or one kept is the session's alone,
 /// and of the sessions a car would be found for, the one it matches best has it (the others are worked out without
-/// it), whichever connector or window is asked for.
+/// it), whichever connector or window is asked for. `now_ms` is the time now: the car found for a session before is
+/// used only while the session goes on or ended less than [`SETTLE_MS`] ago ([`prior_applies`]), and the cars charging
+/// now are laid over the session going on only while the connector's reading of it is current ([`live_is_current`]).
 pub(super) fn attributed(
     e: &Engine,
     svc: &WallConnectorService,
     only: Option<&str>,
     from: u64,
     to: u64,
+    now_ms: u64,
 ) -> Vec<Attributed> {
     let all_cars = engine::query::all_cars(e).unwrap_or_default();
     let places = e.places();
@@ -462,8 +484,10 @@ pub(super) fn attributed(
                 (Some(car), of(Some(car)), How::Auto)
             } else {
                 let mut found = cases(s, &sessions, &chs, &cands);
-                if s.is_open() && st.session.as_ref().is_some_and(|o| o.id == s.id) {
-                    // a session going on: the cars that charge now say it at once, beside their charges so far
+                if s.is_open() && st.session.as_ref().is_some_and(|o| o.id == s.id && live_is_current(o, now_ms)) {
+                    // a session going on: the cars that charge now say it at once, beside their charges so far (only
+                    // while the connector is read: out of reach for longer than a gap, it is not known to be going on
+                    // and a car charging now may be another plug-in's)
                     let power = st.vitals.as_ref().filter(|_| !c.paused).and_then(|v| v.power_kw(c.market()));
                     for l in live_cases(e, place, power, &cands) {
                         match found.iter_mut().find(|x| x.car == l.car) {
@@ -477,11 +501,12 @@ pub(super) fn attributed(
                         }
                     }
                 }
-                // (not when a charge of that car at another place belongs to the session: it was away then)
-                let prior = s
-                    .auto_car
-                    .filter(|car| cands.contains(car))
-                    .filter(|car| !away.iter().any(|(ch, _)| ch.car == *car && belongs(s, ch, &sessions).is_some()));
+                // (not once the session ended and its charges had time to come in, nor when a charge of that car at
+                // another place belongs to the session: it was away then)
+                let prior =
+                    s.auto_car.filter(|_| prior_applies(s, now_ms)).filter(|car| cands.contains(car)).filter(|car| {
+                        !away.iter().any(|(ch, _)| ch.car == *car && belongs(s, ch, &sessions).is_some())
+                    });
                 open.push(Open { at: out.len(), found, prior });
                 (None, (None, Vec::new(), false), How::Unknown)
             };
@@ -524,7 +549,7 @@ pub(super) fn attributed(
 /// The server's upkeep, every minute, off the async threads.
 pub fn remember(e: &Engine, svc: &WallConnectorService, now_ms: u64) {
     let from = now_ms.saturating_sub(REMEMBER_FOR_MS);
-    for a in attributed(e, svc, None, from, now_ms + 1) {
+    for a in attributed(e, svc, None, from, now_ms + 1, now_ms) {
         let s = &a.session;
         // a session going on: the car found is written down as it is (not kept: it may still change), so that a restart
         // does not lose it
@@ -541,11 +566,13 @@ pub fn remember(e: &Engine, svc: &WallConnectorService, now_ms: u64) {
         // (a car not known to be at the place, its charge's position missing or the connector's place unset, is kept
         // only later: a charge of another car at the place may still come in and tell it otherwise)
         let wait = if a.here { SETTLE_MS } else { SETTLE_ELSEWHERE_MS };
+        // (only a car a charge of it tells is kept: the car found before, with no charge to say for it, is not)
         let settled = s.end_ms.is_some_and(|end| end + wait <= now_ms && end >= from);
         if settled
             && !s.assigned
             && s.car.is_none()
             && a.how == How::Auto
+            && a.charge.is_some()
             && let Some(car) = a.car
             && let Err(err) = svc.remember(&a.connector.id, s.id, car)
         {
@@ -702,11 +729,11 @@ fn build(
     // (an unknown car's sessions may be any car's: for an account that sees every car only, admin or not)
     let sees_all = sees_every;
     let rows: Vec<Attributed> =
-        attributed(e, svc, only, from, to).into_iter().filter(|a| sees_connector(v, &a.connector)).collect();
+        attributed(e, svc, only, from, to, now).into_iter().filter(|a| sees_connector(v, &a.connector)).collect();
     // how long each charge is shared with the sessions it went with, at any connector and a day either side of the
     // period: a charge that spans two sessions gives each its share of the pack's energy, never the whole to both
     let mut shared: std::collections::HashMap<(CarId, u64), u64> = std::collections::HashMap::new();
-    for a in attributed(e, svc, None, from.saturating_sub(DAY_MS), to.saturating_add(DAY_MS)) {
+    for a in attributed(e, svc, None, from.saturating_sub(DAY_MS), to.saturating_add(DAY_MS), now) {
         for ch in &a.charges {
             *shared.entry((ch.car, ch.id)).or_default() += a.session.overlap_ms(ch.start_ms, ch.end_ms).max(1);
         }
@@ -913,7 +940,7 @@ async fn assign(
             // answers as one that does not exist)
             if !v.sees_every_car() {
                 let e = app.service::<Engine>()?;
-                let now = attributed(&e, &svc, Some(&id), n, n + 1).into_iter().find(|a| a.session.id == n);
+                let now = attributed(&e, &svc, Some(&id), n, n + 1, app.now()).into_iter().find(|a| a.session.id == n);
                 if !now.is_some_and(|a| a.car.is_some_and(|x| v.sees(x))) {
                     return Err(ApiError::not_found("no_such_session"));
                 }
@@ -991,14 +1018,18 @@ mod tests {
     #[test]
     fn the_car_found_before_is_the_car_only_where_the_evidence_tells_none() {
         let none = |r: Result<Case, Why>| r.map(|c| c.car);
-        // no strong case: none, or the car found before (its own weak case when it has one, else just it)
-        let weak = vec![case(1, false, 2.0, At::Here), case(2, false, 1.0, At::Here)];
-        assert_eq!(none(pick(weak, None)), Err(Why::NoCharge));
-        let weak = vec![case(1, false, 2.0, At::Here), case(2, false, 1.0, At::Here)];
-        let got = pick(weak, Some(2)).unwrap();
-        assert_eq!((got.car, got.at, got.strong), (2, At::Here, false), "its own case, as it is");
+        // no strong case: none, or the car found before when no charge of it speaks against it
+        let weak = || vec![case(1, false, 2.0, At::Here), case(2, false, 1.0, At::Here)];
+        assert_eq!(none(pick(weak(), None)), Err(Why::NoCharge));
+        // (its own charge belongs to the session and is not enough for it: that is evidence against it, whatever the
+        // car found before, at the place or where it is not known)
+        assert_eq!(none(pick(weak(), Some(2))), Err(Why::NoCharge));
+        assert_eq!(none(pick(vec![case(1, false, 2.0, At::Unknown)], Some(1))), Err(Why::NoCharge));
+        // (a weak case of another car says nothing of it)
+        assert_eq!(none(pick(weak(), Some(3))), Ok(3));
         assert_eq!(none(pick(Vec::new(), Some(3))), Ok(3));
         assert_eq!(pick(Vec::new(), Some(3)).map(|c| c.at), Ok(At::Unknown));
+        assert_eq!(none(pick(Vec::new(), None)), Err(Why::NoCharge));
         // one strong case that is another car: the evidence changes it
         let one = vec![case(2, true, 2.5, At::Here), case(1, false, 2.0, At::Here)];
         assert_eq!(none(pick(one, Some(1))), Ok(2));
@@ -1010,6 +1041,33 @@ mod tests {
         assert_eq!(none(pick(alike(), None)), Err(Why::Several));
         assert_eq!(none(pick(alike(), Some(1))), Ok(1));
         assert_eq!(none(pick(alike(), Some(3))), Err(Why::Several));
+    }
+
+    #[test]
+    fn the_car_found_before_is_used_only_while_the_session_goes_on_or_has_just_ended() {
+        let mut s = Session::start("wc", 1_000_000);
+        // going on: whatever the time
+        assert!(prior_applies(&s, 1_000_000));
+        assert!(prior_applies(&s, 1_000_000 + 10 * SETTLE_MS));
+        s.end(2_000_000);
+        // ended: until the charges had time to come in, not from then on
+        assert!(prior_applies(&s, 2_000_000));
+        assert!(prior_applies(&s, 2_000_000 + SETTLE_MS - 1));
+        assert!(!prior_applies(&s, 2_000_000 + SETTLE_MS));
+        assert!(!prior_applies(&s, 2_000_000 + 3 * DAY_MS));
+    }
+
+    #[test]
+    fn the_cars_charging_now_are_laid_over_a_session_only_while_the_connector_is_read() {
+        let gap = wallconnector::session::GAP_MS;
+        let mut s = Session::start("wc", 1_000_000);
+        s.last_ms = 5_000_000;
+        assert!(live_is_current(&s, 5_000_000));
+        assert!(live_is_current(&s, 5_000_000 + gap));
+        assert!(!live_is_current(&s, 5_000_000 + gap + 1));
+        assert!(!live_is_current(&s, 5_000_000 + 3_600_000));
+        // (a clock a little behind the reading's)
+        assert!(live_is_current(&s, 4_990_000));
     }
 
     #[test]
