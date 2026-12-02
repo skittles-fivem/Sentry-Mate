@@ -104,6 +104,11 @@ async fn deck() -> Deck {
 
 /// [`deck`] with Grey of this model (`Y`: a car of the Model 3/Y set, whose live values the stream carries).
 async fn deck_with(grey: char) -> Deck {
+    deck_built(grey, false).await
+}
+
+/// [`deck_with`]; `bare`: also a fourth car, Void (c4), that has sent nothing yet (no Now: its state is unknown).
+async fn deck_built(grey: char, bare: bool) -> Deck {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
@@ -114,13 +119,14 @@ async fn deck_with(grey: char) -> Deck {
     let a = db.create_car(made_up_car("Blue", 'Y', "GCEK0R")).unwrap();
     let b = db.create_car(made_up_car("Red", '3', "E1EA7N")).unwrap();
     let c = db.create_car(made_up_car("Grey", grey, "A1E26P")).unwrap();
+    let void = bare.then(|| db.create_car(made_up_car("Void", 'Y', "B0ID0B")).unwrap().id);
     // (driving: the set speed, the limit and the drive units' power show only then)
     db.set_now(Now { driving: true, ..now_of(a.id, now - 5_000, State::Online, 64.0, false) }).unwrap();
     db.set_now(now_of(b.id, now - 60_000, State::Online, 41.0, true)).unwrap();
     db.set_now(now_of(c.id, now - 2 * 86_400_000, State::Asleep, 7.0, false)).unwrap();
     let store = ingest::Store::new(data.join("can"), v);
     let engine = Engine::new(db, store, engine::Options::default());
-    let ids: std::collections::HashSet<CarId> = [a.id, b.id, c.id].into_iter().collect();
+    let ids: std::collections::HashSet<CarId> = [a.id, b.id, c.id].into_iter().chain(void).collect();
     let (e2, i2) = (engine.clone(), ids.clone());
     let s = TestServer::start_with(move |b| {
         b.cars(Arc::new(web::FixedCars(i2))).service(Arc::new(e2)).requests_per_minute(1_000_000)
@@ -302,6 +308,9 @@ async fn the_values_as_json_and_text_in_the_units_asked_for() {
             "Discharging"
         ]
     );
+    // Blue drives: not charging, so its charge power, what is still to add and its time to full are 0, not no value
+    assert_eq!(a["stats"]["state"]["text"], "Driving", "{a}");
+    assert_not_charging_zeros(&a["stats"]);
     // the made-up car's sensor slots are not known to be its wheels: no tyre is named by a slot's pressure
     let d1 = d.read("/api/v1/cars/c1/now", &token).await;
     assert_eq!(d1.status, 401, "(the token reads only its own routes)");
@@ -358,6 +367,10 @@ async fn the_values_as_json_and_text_in_the_units_asked_for() {
     // the charging car: its charge power, by its name
     let red = d.read(&format!("{READ}?car=red"), &token).await.json();
     assert_eq!(red["car"]["id"], "c2");
+    // (charging: the Now's own power, not 0)
+    assert_eq!(red["stats"]["state"]["text"], "Charging", "{red}");
+    assert_eq!(red["stats"]["chargePower"]["value"].as_f64(), Some(11.0), "{red}");
+    assert_eq!(red["stats"]["chargePower"]["text"], "11.0 kW", "{red}");
 
     // parked: the last drive's set speed, limit and drive units' power stay in the Now (no frame clears them) but
     // are not shown; the motors' temperatures are
@@ -369,6 +382,9 @@ async fn the_values_as_json_and_text_in_the_units_asked_for() {
         assert_eq!((&parked["stats"][id]["value"], &parked["stats"][id]["text"]), (&Value::Null, &json!("—")), "{id}");
     }
     assert_eq!(parked["stats"]["rearMotorTemp"]["text"], "61 °C");
+    // parked: 0 as well, with the Now's own time
+    assert_eq!(parked["stats"]["state"]["text"], "Parked", "{parked}");
+    assert_not_charging_zeros(&parked["stats"]);
 
     // the 12 V battery at 0.15 A rests (under 0.2 A): the Now keeps its current finer than a tenth, which would read 0.2
     let mut resting = now_of(c1, d.s.app.now(), State::Online, 64.0, false);
@@ -863,6 +879,46 @@ fn now_us() -> u64 {
     (accounts::system_clock())() * 1000
 }
 
+/// A car that is known not to charge shows 0 (kW, kWh, minutes) for its charge power, what is still to add and its
+/// time to full, each said as of the Now's newest sample (the state's own time), and no time it is done at.
+fn assert_not_charging_zeros(st: &Value) {
+    let at = st["state"]["at_ms"].as_u64().expect("the state's time");
+    for (k, unit, text) in
+        [("chargePower", "kW", "0.0 kW"), ("toAdd", "kWh", "0.0 kWh"), ("timeToFull", "min", "0 min")]
+    {
+        assert_eq!(st[k]["value"].as_f64(), Some(0.0), "{k}: {st}");
+        assert_eq!((&st[k]["unit"], &st[k]["text"]), (&json!(unit), &json!(text)), "{k}: {st}");
+        assert_eq!(st[k]["at_ms"].as_u64(), Some(at), "{k}: the Now's time: {st}");
+    }
+    assert_eq!((&st["doneAt"]["value"], &st["doneAt"]["text"]), (&Value::Null, &json!("—")), "{st}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_car_asleep_shows_no_charge_as_0_and_a_car_with_no_state_yet_shows_none() {
+    let d = deck_built('S', true).await;
+    let mut admin = d.s.admin().await;
+    let token = make(&mut admin, &["c3", "c4"]).await["token"].as_str().unwrap().to_string();
+    let read = |car: &'static str| {
+        let (d, token) = (&d, token.clone());
+        async move { d.read(&format!("{READ}?car={car}"), &token).await.json() }
+    };
+    // Grey is asleep (its Now is two days old): known, and not charging
+    let grey = read("c3").await;
+    assert_eq!(grey["stats"]["state"]["text"], "Asleep", "{grey}");
+    assert_not_charging_zeros(&grey["stats"]);
+    // Void has sent nothing: its state is unknown, so there is no value to say 0 of
+    let void = read("c4").await;
+    assert_eq!(
+        (&void["stats"]["state"]["value"], &void["stats"]["state"]["text"]),
+        (&Value::Null, &json!("—")),
+        "{void}"
+    );
+    for k in ["chargePower", "toAdd", "timeToFull", "doneAt"] {
+        let s = &void["stats"][k];
+        assert_eq!((&s["value"], &s["text"], &s["at_ms"]), (&Value::Null, &json!("—"), &Value::Null), "{k}: {void}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_charge_follows_the_live_stream_its_word_its_figures_and_its_end() {
     let d = deck_with('Y').await;
@@ -912,7 +968,9 @@ async fn a_charge_follows_the_live_stream_its_word_its_figures_and_its_end() {
     let st = read("c2").await["stats"].clone();
     assert_eq!(st["chargeStatus"]["text"], "Complete", "{st}");
     assert_eq!(st["state"]["text"], "Parked", "no longer charging: {st}");
-    for k in ["chargePower", "timeToFull", "toAdd", "doneAt", "energyAdded"] {
+    // (not charging any more: nothing flows, nothing is left to add or wait for: 0, not no value; no time to be done)
+    assert_not_charging_zeros(&st);
+    for k in ["doneAt", "energyAdded"] {
         assert_eq!(st[k]["value"], Value::Null, "{k}: {st}");
     }
 

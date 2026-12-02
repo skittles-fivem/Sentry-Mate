@@ -356,6 +356,35 @@ class StreamDeckStats(unittest.TestCase):
         self.assertEqual(s["doneAt"]["value"], 1_000_000 + 30 * 60_000)
         self.assertIsNone(stats_of(self.now(state="parked"), self.C, 5_000_000)["doneAt"]["value"])
 
+    def test_the_charge_power_still_to_add_and_time_to_full_are_0_when_the_car_is_known_not_to_charge(self):
+        from mockapi.resources.stream_deck import stats_of
+        charge = {"power_kw": {"value": 11.0, "at_ms": 4_000_000}, "to_full_kwh": {"value": 20.0, "at_ms": 4_000_000},
+                  "to_full_min": {"value": 30, "at_ms": 1_000_000}, "finish_ms": None}
+        # charging: the Now's values
+        s = stats_of(self.now(charge=charge), self.C, 5_000_000)
+        self.assertEqual((s["chargePower"]["text"], s["toAdd"]["text"], s["timeToFull"]["text"]),
+                         ("11.0 kW", "20.0 kWh", "30 min"))
+        self.assertEqual((s["chargePower"]["at_ms"], s["toAdd"]["at_ms"]), (4_000_000, 4_000_000))
+        # charging, a value missing: none
+        s = stats_of(self.now(charge={"finish_ms": None}), self.C, 5_000_000)
+        for k in ("chargePower", "toAdd", "timeToFull"):
+            self.assertEqual((s[k]["value"], s[k]["text"], s[k]["at_ms"]), (None, "—", None), k)
+        # known not to charge: 0, whatever the Now still holds, as of the Now's newest sample; no time it is done
+        for state in ("parked", "driving", "asleep"):
+            s = stats_of(self.now(state=state, charge=charge), self.C, 5_000_000)
+            self.assertEqual((s["chargePower"]["value"], s["chargePower"]["text"]), (0, "0.0 kW"), state)
+            self.assertEqual((s["toAdd"]["value"], s["toAdd"]["text"]), (0, "0.0 kWh"), state)
+            self.assertEqual((s["timeToFull"]["value"], s["timeToFull"]["text"], s["timeToFull"]["unit"]),
+                             (0, "0 min", "min"), state)
+            for k in ("chargePower", "toAdd", "timeToFull"):
+                self.assertEqual(s[k]["at_ms"], 5_000_000, f"{state} {k}")
+            self.assertEqual((s["doneAt"]["value"], s["doneAt"]["text"]), (None, "—"), state)
+        # no state yet: none
+        for state in ("unknown", None):
+            s = stats_of(self.now(state=state, charge=charge, at_ms=None), self.C, 5_000_000)
+            for k in ("chargePower", "toAdd", "timeToFull", "doneAt"):
+                self.assertEqual((s[k]["value"], s[k]["text"], s[k]["at_ms"]), (None, "—", None), f"{state} {k}")
+
     def test_the_battery_inlet_in_the_units_asked_for_and_a_dash_when_never_sent(self):
         from mockapi.resources.stream_deck import stats_of
         n = self.now(battery_inlet_c={"value": 19.4, "at_ms": 1})

@@ -334,6 +334,11 @@ def stats_of(n, c, now):
     ch = n.get("charge") or {}
     def while_charging(x):
         return x if charging else None
+    st = n.get("state")
+    # the charge's power, the energy still to add and the minutes to full: the Now's while charging, 0 while the car is
+    # known not to charge (parked, driving, asleep), none while its state is unknown (as the real server)
+    def charge_figure(x):
+        return x if charging else None if st in (None, "unknown") else 0
     rng = val(n.get("ideal_range_km")) if c["range"] == "ideal" else None
     rng = rng if rng is not None else val(n.get("range_km"))
     to_full = while_charging(val(ch.get("to_full_min")))
@@ -341,11 +346,11 @@ def stats_of(n, c, now):
     if done is None and to_full is not None:
         # counted from when the car said the minutes (that value's own time), as the real server
         done = ch["to_full_min"]["at_ms"] + int(max(0.0, to_full) * 60_000)
-    ckw = while_charging(val(ch.get("power_kw")))
+    ckw = charge_figure(val(ch.get("power_kw")))
+    to_full_shown = charge_figure(val(ch.get("to_full_min")))
     # a tyre's pressure only while the sensor slots are known to be the wheels
     tyres = (n.get("tyres_kpa") or [None] * 4) if n.get("tyres_slots_mapped") else [None] * 4
     soft = (n.get("software") or {}).get("version") or val((n.get("off_can") or {}).get("version"))
-    st = n.get("state")
     tu = "°C" if c["temperature"] == "c" else "°F"
     su = "km/h" if km else "mph"
     def kw_dp(x):
@@ -386,9 +391,9 @@ def stats_of(n, c, now):
             "chargeStatus": lambda: _word(label, _capital(val(ch.get("status"))) if val(ch.get("status")) else None),
             "chargePower": lambda: _number(label, ckw, 0 if ckw is not None and abs(ckw) >= 100 else 1, "kW"),
             "energyAdded": lambda: _number(label, val(ch.get("added_kwh")), 1, "kWh"),
-            "toAdd": lambda: _number(label, while_charging(val(ch.get("to_full_kwh"))), 1, "kWh"),
-            "timeToFull": lambda: _stat(label, max(0, int(_half_away(to_full))) if to_full is not None else None, "min",
-                                        _duration(to_full) if to_full is not None else None),
+            "toAdd": lambda: _number(label, charge_figure(val(ch.get("to_full_kwh"))), 1, "kWh"),
+            "timeToFull": lambda: _stat(label, max(0, int(_half_away(to_full_shown))) if to_full_shown is not None else None, "min",
+                                        _duration(to_full_shown) if to_full_shown is not None else None),
             "doneAt": lambda: _stat(label, done, "", _clock(done, now, n.get("time_zone") or "UTC") if done else None),
             "chargeLimit": lambda: _number(label, val(ch.get("limit_pct")), 0, "%"),
             "energyLeft": lambda: _number(label, val(n.get("energy_remaining_kwh")), 1, "kWh"),
@@ -426,6 +431,9 @@ def stat_times(n, c):
     """{ stat id: when the car said the value it shows } (stats.rs at_of): of two values, the older; none for the
     software's version (no reading)."""
     ch = n.get("charge") or {}
+    # a car known not to charge shows 0 for the charge's power and what is still to add: said as of the Now's newest
+    # sample, as the time to full is (stats.rs at_of)
+    idle = n.get("state") not in (None, "charging", "unknown")
     def first(*xs):
         return next((x for x in xs if x is not None), None)
     rng = first(_at(n.get("ideal_range_km")), _at(n.get("range_km"))) if c["range"] == "ideal" else _at(n.get("range_km"))
@@ -438,9 +446,9 @@ def stat_times(n, c):
         "speedLimit": _at(n.get("speed_limit_kph")), "batteryVoltage": _at(n.get("pack_v")),
         "batteryCurrent": _at(n.get("pack_a")), "rearMotorPower": _at(n.get("rear_motor_kw")),
         "frontMotorPower": _at(n.get("front_motor_kw")), "chargeStatus": _at(ch.get("status")),
-        "chargePower": _at(ch.get("power_kw")), "energyAdded": _at(ch.get("added_kwh")),
+        "chargePower": n.get("at_ms") if idle else _at(ch.get("power_kw")), "energyAdded": _at(ch.get("added_kwh")),
         # (counted down to now and checked for freshness by the Now: as current as the car's newest values)
-        "toAdd": _at(ch.get("to_full_kwh")), "timeToFull": n.get("at_ms"),
+        "toAdd": n.get("at_ms") if idle else _at(ch.get("to_full_kwh")), "timeToFull": n.get("at_ms"),
         "doneAt": n.get("at_ms"), "chargeLimit": _at(ch.get("limit_pct")),
         "energyLeft": _at(n.get("energy_remaining_kwh")), "batteryTemp": _at(n.get("battery_c")),
         "batteryInletTemp": _at(n.get("battery_inlet_c")), "powertrainInletTemp": _at(n.get("powertrain_inlet_c")),

@@ -154,6 +154,17 @@ fn clock(ms: u64, now_ms: u64, zone: &str) -> String {
     if today == Some(t.date_naive()) { t.format("%H:%M").to_string() } else { t.format("%a %H:%M").to_string() }
 }
 
+/// What the charge's power, the energy still to add and the minutes to full show for a car in `state`: the Now's
+/// value while it charges (none when the car sent none), 0 while it is known not to charge (parked, driving, asleep:
+/// nothing flows, nothing is left to wait for), none while its state is unknown (no value to say 0 of).
+fn charge_figure(state: &str, x: Option<f64>) -> Option<f64> {
+    match state {
+        "charging" => x,
+        "unknown" => None,
+        _ => Some(0.0),
+    }
+}
+
 /// When the charge is done: the Now's own finish time, else the car's minutes to full counted from when the car
 /// said them (that value's own time, not the newest sample's). Only while charging.
 fn done_at(charging: bool, finish_ms: Option<u64>, to_full: Option<(f64, u64)>) -> Option<u64> {
@@ -236,15 +247,15 @@ pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {
     let charging = n.state == "charging";
     let ch = &n.charge;
     let val = |x: &Option<engine::query::now::V<f64>>| x.as_ref().map(|v| v.value);
-    let while_charging = |x: Option<f64>| x.filter(|_| charging);
+    let charge_fig = |x: Option<f64>| charge_figure(n.state, x);
     let range = match c.range {
         Range::Ideal => val(&n.ideal_range_km).or(val(&n.range_km)),
         Range::Car => val(&n.range_km),
     };
-    let to_full_min = while_charging(val(&ch.to_full_min));
+    let to_full_min = charge_fig(val(&ch.to_full_min));
     let done = done_at(charging, ch.finish_ms, ch.to_full_min.as_ref().map(|v| (v.value, v.at_ms)));
     let kw_dp = |x: Option<f64>| if x.is_some_and(|x| x.abs() >= 100.0) { 0 } else { 1 };
-    let charge_kw = while_charging(val(&ch.power_kw));
+    let charge_kw = charge_fig(val(&ch.power_kw));
     let driving = n.driving || n.state == "driving";
     let smo_ms = smo_newest_of(&n.inputs);
     let live = |x: &Option<engine::query::now::V<f64>>| while_driving(driving, smo_ms, x.as_ref());
@@ -273,7 +284,7 @@ pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {
             "chargeStatus" => word(label, ch.status.as_ref().map(|s| capital(s.value))),
             "chargePower" => number(label, charge_kw, kw_dp(charge_kw), "kW"),
             "energyAdded" => number(label, val(&ch.added_kwh), 1, "kWh"),
-            "toAdd" => number(label, while_charging(val(&ch.to_full_kwh)), 1, "kWh"),
+            "toAdd" => number(label, charge_fig(val(&ch.to_full_kwh)), 1, "kWh"),
             "timeToFull" => match to_full_min {
                 Some(m) => stat(label, json!(m.round().max(0.0)), "min", Some(duration(m))),
                 None => stat(label, Value::Null, "min", None),
@@ -327,6 +338,7 @@ fn at_of(id: &str, n: &NowView, range: Range) -> Option<u64> {
         x.as_ref().map(|v| v.at_ms)
     }
     let ch = &n.charge;
+    let idle = !matches!(n.state, "charging" | "unknown");
     match id {
         "state" => n.at_ms,
         "battery" => at(&n.soc_pct),
@@ -344,8 +356,11 @@ fn at_of(id: &str, n: &NowView, range: Range) -> Option<u64> {
         "rearMotorPower" => at(&n.rear_motor_kw),
         "frontMotorPower" => at(&n.front_motor_kw),
         "chargeStatus" => at(&ch.status),
+        // (a car known not to charge shows 0 for these: said as of the Now's newest sample, as the time to full is)
+        "chargePower" if idle => n.at_ms,
         "chargePower" => at(&ch.power_kw),
         "energyAdded" => at(&ch.added_kwh),
+        "toAdd" if idle => n.at_ms,
         "toAdd" => at(&ch.to_full_kwh),
         // (the Now has counted the time to full down to now and dropped a car's estimate once it is old: the
         // value shown is as current as the car's newest values, not as old as the estimate it comes from)
@@ -429,6 +444,25 @@ mod tests {
         assert_eq!(done_at(true, None, Some((-5.0, 1_000))), Some(1_000));
         assert_eq!(tyre(true, Some(290.0)), Some(290.0));
         assert_eq!(tyre(false, Some(290.0)), None, "a slot is not a wheel");
+    }
+
+    #[test]
+    fn the_charge_figures_are_the_nows_while_charging_0_when_known_not_to_and_none_when_unknown() {
+        // charging: the Now's value (none when it sent none)
+        assert_eq!(charge_figure("charging", Some(11.0)), Some(11.0));
+        assert_eq!(charge_figure("charging", None), None, "a value genuinely missing while charging");
+        // known not to charge: 0, whatever the Now still holds
+        for state in ["parked", "driving", "asleep"] {
+            assert_eq!(charge_figure(state, None), Some(0.0), "{state}");
+            assert_eq!(charge_figure(state, Some(11.0)), Some(0.0), "{state}: not the charge's old figure");
+        }
+        // no state yet: no value to say 0 of
+        assert_eq!(charge_figure("unknown", None), None);
+        assert_eq!(charge_figure("unknown", Some(11.0)), None);
+        // (the minutes read as 0 min, the energy as 0.0 kWh, the power as 0.0 kW)
+        assert_eq!(duration(0.0), "0 min");
+        assert_eq!(number("Still to add", Some(0.0), 1, "kWh")["text"], "0.0 kWh");
+        assert_eq!(number("Charge power", Some(0.0), 1, "kW")["value"], 0.0);
     }
 
     #[test]
