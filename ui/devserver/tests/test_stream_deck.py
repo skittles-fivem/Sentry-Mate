@@ -348,6 +348,11 @@ class StreamDeckStats(unittest.TestCase):
         mi = stats_of(n, dict(self.C, distance="mi", temperature="f"), 5_000_000)
         self.assertEqual((mi["speedLimit"]["text"], mi["rearMotorTemp"]["text"]), ("65 mph", "142 °F"))
         self.assertEqual(stats_of(self.now(lv_battery_a=w(0.1)), self.C, 5_000_000)["lv12State"]["text"], "Resting")
+        # 12 V power: whole watts under 1000 W, from 1 kW up kilowatts to one place (value and unit with the text)
+        for volts, amps, want in ((14.0, 71.0, ("994 W", 994.0, "W")), (14.0, 71.5, ("1.0 kW", 1.0, "kW")),
+                                  (14.0, 104.6, ("1.5 kW", 1.5, "kW")), (14.0, -104.6, ("-1.5 kW", -1.5, "kW"))):
+            p = stats_of(self.now(lv_dcdc_v=w(volts), lv_dcdc_a=w(amps)), self.C, 5_000_000)["lv12Power"]
+            self.assertEqual((p["text"], p["value"], p["unit"]), want)
         for k in ("setSpeed", "frontMotorTemp", "powertrainInletTemp"):
             self.assertEqual(s[k]["text"], "—", k)
         # the set speed, the limit and the motors' power only while driving and current (the Now keeps the last

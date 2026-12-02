@@ -275,6 +275,14 @@ def _number(label, x, dp, unit):
     return _stat(label, r, unit, text)
 
 
+def _watts(label, w):
+    """A power in watts: whole watts below 1000 W, from 1 kW up (by the rounded watts) kilowatts to one place, the
+    sign kept; `value` and `unit` switch with the text (as the server)."""
+    if w is not None and abs(_half_away(float(w), 0)) >= 1000:
+        return _number(label, float(w) / 1000, 1, "kW")
+    return _number(label, w, 0, "W")
+
+
 def _word(label, w):
     return _stat(label, w or None, "", w or None)
 
@@ -384,7 +392,7 @@ def stats_of(n, c, now):
             "tyreRR": lambda: _number(label, None if val(tyres[3]) is None else pres(val(tyres[3])), pres_dp, pres_unit),
             "lv12": lambda: _number(label, val(n.get("lv_v")), 1, "V"),
             "lv12Current": lambda: _number(label, lv_a, kw_dp(lv_a), "A"),
-            "lv12Power": lambda: _number(label, lv_w, 0, "W"),
+            "lv12Power": lambda: _watts(label, lv_w),
             "lv12State": lambda: _word(label, lv_state),
             "odometer": lambda: _number(label, dist(val(n.get("odometer_km"))), 0, "km" if km else "mi"),
             "software": lambda: _word(label, soft),

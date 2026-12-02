@@ -189,6 +189,16 @@ fn lv12_power(volts: Option<f64>, amps: Option<f64>) -> Option<f64> {
     Some(volts? * amps?)
 }
 
+/// A power in watts as a stat: whole watts (`"W"`) below 1000 W, from 1 kW up (by the rounded watts, so 999.6 W is
+/// `1.0 kW`) kilowatts to one place (`"kW"`), the sign kept. `value` and `unit` switch with the text, so the plugin,
+/// which splits the text by `unit`, draws `1.5` big and `kW` small.
+fn watts(label: &str, w: Option<f64>) -> Value {
+    match w.filter(|w| w.is_finite()) {
+        Some(w) if w.abs().round() >= 1000.0 => number(label, Some(w / 1000.0), 1, "kW"),
+        w => number(label, w, 0, "W"),
+    }
+}
+
 /// The 12 V battery's state by its current (positive charging it), as Sentry Six Manager words it.
 fn lv12_state(amps: f64) -> &'static str {
     if amps.abs() < 0.2 {
@@ -286,7 +296,7 @@ pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {
             }
             "lv12" => number(label, val(&n.lv_v), 1, "V"),
             "lv12Current" => number(label, val(&n.lv_dcdc_a), kw_dp(val(&n.lv_dcdc_a)), "A"),
-            "lv12Power" => number(label, lv12_power(val(&n.lv_dcdc_v).or(val(&n.lv_v)), val(&n.lv_dcdc_a)), 0, "W"),
+            "lv12Power" => watts(label, lv12_power(val(&n.lv_dcdc_v).or(val(&n.lv_v)), val(&n.lv_dcdc_a))),
             "lv12State" => word(label, val(&n.lv_battery_a).map(|a| lv12_state(a).to_string())),
             "odometer" => number(label, dist(val(&n.odometer_km)), 0, dist_unit),
             "software" => {
@@ -405,6 +415,21 @@ mod tests {
         assert_eq!(lv12_state(-0.15), "Resting");
         assert_eq!(lv12_state(1.2), "Charging");
         assert_eq!(lv12_state(-3.0), "Discharging");
+    }
+
+    #[test]
+    fn a_power_is_watts_below_1_kw_and_kilowatts_from_it() {
+        let at = |w: f64| {
+            let s = watts("12 V power", Some(w));
+            (s["text"].as_str().unwrap().to_string(), s["value"].clone(), s["unit"].as_str().unwrap().to_string())
+        };
+        assert_eq!(at(999.0), ("999 W".into(), json!(999.0), "W".into()));
+        assert_eq!(at(1000.0), ("1.0 kW".into(), json!(1.0), "kW".into()));
+        assert_eq!(at(1465.0), ("1.5 kW".into(), json!(1.5), "kW".into()));
+        assert_eq!(at(-1465.0), ("-1.5 kW".into(), json!(-1.5), "kW".into()));
+        assert_eq!(at(-999.0), ("-999 W".into(), json!(-999.0), "W".into()));
+        assert_eq!(at(999.6), ("1.0 kW".into(), json!(1.0), "kW".into()));
+        assert_eq!(watts("12 V power", None)["text"], "—");
     }
 
     #[test]
