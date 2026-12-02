@@ -321,8 +321,9 @@ impl Service {
     }
 
     /// `c`'s status as a view shows it: its open session read for its part number ([`Service::open_as_read`]). The
-    /// task's own status ([`Service::status`]) keeps it as it goes on from what was saved.
-    fn status_for(&self, c: &Connector) -> Status {
+    /// task's own status ([`Service::status`]) keeps it as it goes on from what was saved. For `c` as it is now (a
+    /// route that has just changed or added it answers with this, as [`Service::get`] does).
+    pub fn status_for(&self, c: &Connector) -> Status {
         let mut st = self.status(&c.id);
         st.session = st.session.take().map(|open| self.open_as_read(c, open));
         st
@@ -753,6 +754,21 @@ mod tests {
         // the saved copy and the task's own status stay as they were: only what is read is put right
         assert_eq!(shows(&svc.store().sessions_saved(&c.id).unwrap()[0]), as_saved);
         assert_eq!(shows(&svc.status(&c.id).session.unwrap()), as_saved);
+
+        // the poller counted on after it saved (it saves an open session every few minutes, its totals are newer than the
+        // curve): the 772 Wh past the curve's last point are the car's power already, so every view adds them as they are
+        let mut ahead = x.summary();
+        ahead.energy_wh = Some(3750.0 + 772.0);
+        lock(&svc.shared(&c.id).status).session = Some(ahead);
+        let ahead_wh = (right_wh + 772.0).round();
+        let (listed, shown, all, one, full) = views(&svc);
+        for energy in [listed.2, shown.2, all.2, one.2] {
+            assert_eq!(energy, Some(ahead_wh), "{energy:?}");
+        }
+        assert!((full.energy_wh.unwrap() - (right_wh + 772.0)).abs() < 1e-6, "{:?}", full.energy_wh);
+        assert!((live_kwh(&svc).unwrap() - (right_wh + 772.0) / 1000.0).abs() < 1e-6, "{:?}", live_kwh(&svc));
+        // (and the task's own status is still as the poller has it)
+        assert_eq!(svc.status(&c.id).session.unwrap().energy_wh, Some(4522.0));
 
         // a session that reads the same already (one the poller began) is not changed by reading it again
         let right = svc.get(&c.id).unwrap().1.session.unwrap();

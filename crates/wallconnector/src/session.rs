@@ -285,7 +285,9 @@ impl Session {
     ///   is put right with it: each step of the curve (the energy added from one point to the next) is scaled by the
     ///   same factor as the power the step was summed from (the corrected over the saved), and `energy_wh` follows
     ///   the curve's last point. A session with no curve (an old one) has `energy_wh` scaled by the factor of its
-    ///   highest power, which is an estimate.
+    ///   highest power, which is an estimate. An open session's totals can be ahead of its saved curve (the poller saves
+    ///   it every few minutes): what was added past the curve's last point is kept as it is (times that point's factor),
+    ///   not scaled again by the ratio of the curve before it.
     ///
     /// Reading it again changes nothing more (a corrected power agrees with its current).
     pub fn for_market(mut self, market: Market) -> Session {
@@ -309,8 +311,8 @@ impl Session {
         // (the energy at the point before and the factor of its power: what it added up to the next point)
         let mut before: Option<(f64, f64)> = None;
         let mut summed_wh = 0.0;
-        // the saved and the corrected energy at the last point with one
-        let mut last: Option<(f64, f64)> = None;
+        // the saved and the corrected energy at the last point with one, and the factor of its power
+        let mut last: Option<(f64, f64, f64)> = None;
         for p in &mut self.points {
             let right = put_right(p.power_kw, p.current_a, p.voltage_v);
             let f = factor(p.power_kw, right);
@@ -321,13 +323,18 @@ impl Session {
                     None => wh * f,
                 };
                 before = Some((wh, f));
-                last = Some((wh, summed_wh));
+                last = Some((wh, summed_wh, f));
                 p.energy_wh = Some(summed_wh);
             }
         }
         if summed {
             self.energy_wh = match (self.energy_wh, last) {
-                (Some(wh), Some((was, now))) if was > 0.0 => Some(if wh == was { now } else { wh * now / was }),
+                // the totals are ahead of the curve (the poller saves an open session every few minutes, its totals
+                // are newer): what was added past the curve's last point is kept, not scaled by the ratio of the
+                // curve before it. The poller sums it at the power it reads now, so only the step from the last
+                // point's own power (the first one) can carry that point's factor.
+                (Some(wh), Some((was, now, f_last))) if wh > was => Some(now + (wh - was) * f_last),
+                (Some(wh), Some((was, now, _))) if was > 0.0 => Some(if wh == was { now } else { wh * now / was }),
                 (Some(wh), None) => Some(wh * peak_factor),
                 (wh, _) => wh,
             };
@@ -716,6 +723,28 @@ mod tests {
         assert!(listed.points.is_empty());
         assert_eq!(listed.energy_wh, read.energy_wh);
         assert_eq!(stored.summary_for_market(Market::Unknown), stored.summary());
+        // an open session whose totals are ahead of its saved curve (the poller counted 772 Wh at the car's power
+        // since it last saved): the energy past the curve's last point is kept, not scaled by the curve's ratio
+        let mut ahead = stored.clone();
+        ahead.energy_wh = Some(3750.0 + 772.0);
+        let read_ahead = ahead.clone().for_market(Market::NorthAmerica);
+        assert!((read_ahead.energy_wh.unwrap() - (step_wh * 3.0 + 772.0)).abs() < 1e-6, "{:?}", read_ahead.energy_wh);
+        // (the curve itself is read as before, and reading it again changes nothing more)
+        assert_eq!(read_ahead.points, read.points);
+        let again = read_ahead.clone().for_market(Market::NorthAmerica);
+        assert!((again.energy_wh.unwrap() - read_ahead.energy_wh.unwrap()).abs() < 1e-9, "{:?}", again.energy_wh);
+        // the list reads it the same without the curve
+        assert_eq!(ahead.summary_for_market(Market::NorthAmerica).energy_wh, read_ahead.energy_wh);
+        // another part number: as it was
+        assert_eq!(ahead.clone().for_market(Market::Unknown), ahead);
+        // a curve that ends while it still draws 15.0 kW: the first step past it was summed from that power, so it
+        // carries that point's factor
+        let mut running = stored.clone();
+        running.points.truncate(3);
+        running.energy_wh = Some(2500.0 + 100.0);
+        let read_running = running.for_market(Market::NorthAmerica);
+        let expected = step_wh * 2.0 + 100.0 * right / 15.0;
+        assert!((read_running.energy_wh.unwrap() - expected).abs() < 1e-6, "{:?} {expected}", read_running.energy_wh);
         // a session whose curve was dropped (an old one) is scaled by its highest power's factor, an estimate
         let mut old = stored.clone();
         old.points.clear();

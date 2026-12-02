@@ -38,6 +38,8 @@ struct Fake {
     alert: Arc<Mutex<Option<String>>>,
     /// A car plugged in and charging (32 A, a session ten seconds old).
     charging: Arc<std::sync::atomic::AtomicBool>,
+    /// Says a North American part number (the Gen 3's 1457768-*) in place of a made-up one.
+    north_american: Arc<std::sync::atomic::AtomicBool>,
 }
 
 async fn fake() -> Fake {
@@ -46,11 +48,13 @@ async fn fake() -> Fake {
     let port = l.local_addr().unwrap().port();
     let alert: Arc<Mutex<Option<String>>> = Arc::default();
     let charging: Arc<std::sync::atomic::AtomicBool> = Arc::default();
-    let (a2, ch2) = (alert.clone(), charging.clone());
+    let north_american: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+    let (a2, ch2, na2) = (alert.clone(), charging.clone(), north_american.clone());
     tokio::spawn(async move {
         while let Ok((mut c, _)) = l.accept().await {
             let alert = a2.lock().unwrap().clone();
             let on = ch2.load(std::sync::atomic::Ordering::SeqCst);
+            let part = if na2.load(std::sync::atomic::Ordering::SeqCst) { "1457768-02-H" } else { "TEST-PART-01" };
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 2048];
                 let mut n = 0;
@@ -64,10 +68,9 @@ async fn fake() -> Fake {
                 let path = head.split(' ').nth(1).unwrap_or("").to_string();
                 let alerts = serde_json::to_string(&alert.iter().collect::<Vec<_>>()).unwrap();
                 let body = match path.as_str() {
-                    "/api/1/version" => {
-                        r#"{"firmware_version":"99.1.0-test","part_number":"TEST-PART-01","serial_number":"WC-TEST-0001"}"#
-                            .to_string()
-                    }
+                    "/api/1/version" => format!(
+                        r#"{{"firmware_version":"99.1.0-test","part_number":"{part}","serial_number":"WC-TEST-0001"}}"#
+                    ),
                     "/api/1/vitals" => format!(
                         r#"{{"contactor_closed":{on},"vehicle_connected":{on},"grid_v":240.0,"handle_temp_c":22.0,
                             "vehicle_current_a":{amps},"currentA_a":{amps},"currentB_a":{amps},"session_s":10,
@@ -88,7 +91,7 @@ async fn fake() -> Fake {
             });
         }
     });
-    Fake { port, alert, charging }
+    Fake { port, alert, charging, north_american }
 }
 
 async fn world() -> World {
@@ -869,6 +872,49 @@ async fn the_live_block_is_only_the_charging_cars_and_fails_closed() {
     w.svc.change(&c.id, now_c.version, wallconnector::Change { place: Some(None), ..Default::default() }).unwrap();
     assert_eq!(live(&admin.get(&now_of(w.car)).await.json())["current_a"], 32.0);
     assert_eq!(live(&watch.get(&now_of(other)).await.json()), Value::Null);
+    w.svc.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_connector_answers_with_its_open_session_read_for_the_part_number_like_a_read_does() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let w = world().await;
+    w.fake.north_american.store(true, SeqCst);
+    let mut admin = w.s.admin().await;
+    let c = w
+        .svc
+        .add(wallconnector::Draft { name: "Garage".into(), host: "127.0.0.1".into(), cars: vec![], place: None })
+        .unwrap();
+    // its part number is read: a North American one (one phase)
+    assert!(until(|| w.svc.get(&c.id).unwrap().0.identity.part_number.as_deref() == Some("1457768-02-H")).await);
+    // the version before saved a session of it still open, with the 3 phases and 15.0 kW it read then, and the
+    // poller goes on from it as saved
+    w.svc.stop();
+    let now = (accounts::system_clock())();
+    let mut saved = open_session(&c.id, now - 610_000, 0.5);
+    (saved.phases, saved.power_peak_kw) = (Some(3), Some(15.0));
+    w.svc.store().put_session(&saved).unwrap();
+    w.fake.charging.store(true, SeqCst);
+    w.svc.start();
+    assert!(
+        until(|| w.svc.status(&c.id).session.is_some_and(|s| s.id == saved.id && s.last_ms > saved.last_ms)).await,
+        "the poller goes on with the saved session"
+    );
+    assert_eq!(w.svc.status(&c.id).session.unwrap().phases, Some(3), "the task's own copy is as saved");
+
+    // a read says one phase
+    let one = format!("{T}/wc1");
+    let got = admin.get(&one).await.json();
+    assert_eq!(got["session"]["phases"], 1, "{got}");
+    // and so does the answer to a change (it was the poller's own copy, 3 phases)
+    let r = admin
+        .patch(&one, json!({ "version": got["version"], "name": "Carport", "confirm_password": ADMIN_PASSWORD }))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let changed = r.json();
+    assert_eq!(changed["name"], "Carport");
+    assert_eq!(changed["session"]["phases"], 1, "{changed}");
+    assert_eq!(changed["session"]["id"], got["session"]["id"]);
     w.svc.stop();
 }
 

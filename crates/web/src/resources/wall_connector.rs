@@ -365,7 +365,10 @@ async fn add(State(app): State<AppState>, Admin(v): Admin, headers: HeaderMap, b
             .await?
     };
     v.audit(&app, "wall-connector-added", Some(&target(&c.id)), &summary).await?;
-    let st = s.status(&c.id);
+    let st = {
+        let (s, c) = (s.clone(), c.clone());
+        app.blocking(move |_| Ok(s.status_for(&c))).await?
+    };
     Ok((StatusCode::CREATED, Json(view(&c, &st))).into_response())
 }
 
@@ -430,7 +433,11 @@ async fn patch(
     if before.paused == after.paused && was == after {
         v.mark_audited();
     }
-    let st = s.status(&id);
+    // (its open session as every other view reads it for the part number, not the poller's own copy)
+    let st = {
+        let (s, after) = (s.clone(), after.clone());
+        app.blocking(move |_| Ok(s.status_for(&after))).await?
+    };
     Ok(Json(view(&after, &st)))
 }
 
