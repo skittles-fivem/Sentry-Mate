@@ -310,6 +310,13 @@ export function formatMoneyList(list, opts = {}) {
 export const rangeLabel = () => (units.range === 'ideal' ? t('Ideal range') : t('Range as the car shows'));
 
 /**
+ * What 'as the car shows' means, for the places that let a person choose it. It is the rated range (`range_km`): what a
+ * Model 3 or Y screen shows, and a Model S or X screen too unless its range display is set to Typical, a setting that
+ * Sentry Mate does not get (it is not on the CAN bus), so that car's person is told to choose Ideal.
+ */
+export const rangeHint = () => t('As the car shows is the rated range: what a Model 3 or Y screen shows, and a Model S or X screen too unless it is set to Typical. Sentry Mate cannot read that setting, so if your car shows Typical, choose Ideal.');
+
+/**
  * The field to read for a range in the person's choice: 'range_km' -> 'ideal_range_km' when ideal is
  * chosen; 'start_range_km' -> 'start_ideal_range_km'.
  */

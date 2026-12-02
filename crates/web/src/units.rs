@@ -30,7 +30,10 @@ pub enum Pressure {
 
 /// Which range is shown: the one the car's own screen shows (`car`, the default), or the ideal range. The car's
 /// screen figure is the rated range (a Model 3 or Y shows only that), so `car` reads `range_km`; `rated`, what it was
-/// called before, is still accepted everywhere and means `car` ([`Range::parse`]).
+/// called before, is still accepted everywhere and means `car` ([`Range::parse`]). A Model S or X can set its screen to
+/// Typical (the ideal range) instead, and nothing Sentry Mate reads says so (it is not on the CAN bus, and no stored
+/// value of the Tesla API's `gui_settings` is kept), so for such a car `car` is not what its screen shows and the
+/// person chooses `ideal`; the settings pages and help say so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Range {

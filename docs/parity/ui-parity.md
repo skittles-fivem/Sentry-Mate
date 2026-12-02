@@ -26,7 +26,7 @@ Data status words: **have** (already stored), **derive** (computed from stored d
 ## Rules every page follows
 
 - **One period picker.** The same date-range control on every report page, in the car's own time zone, with presets (24 h, 7 days, 30 days, this year, all). The chosen period and car carry over when you change page.
-- **Units set once.** Each person picks distance, temperature and pressure units and the range once (as the car shows it, the default, or ideal). The API always sends metric values; the UI converts. Every number shows its unit.
+- **Units set once.** Each person picks distance, temperature and pressure units and the range once (as the car shows it, the default, or ideal; "as the car shows" is the rated range, which a Model S or X set to Typical does not show, and Sentry Mate cannot read that setting, so that car's person chooses ideal). The API always sends metric values; the UI converts. Every number shows its unit.
 - **Explanations next to numbers.** A short line under a figure says how it was worked out. A blank figure says why it is blank. No method hidden in a hover-only help text.
 - **Asleep is not unknown.** Asleep means the car went quiet. Unknown means no log, a paused recording or a log that failed its check. Charts draw them differently and never carry a value across unknown time.
 - **Measured, then estimated.** Energy comes from the pack (volts x amps, lifetime counters). Where a figure is estimated (imported history), it is marked.
@@ -198,7 +198,7 @@ Not on the CAN bus, and what Sentry Mate does instead:
   Covers: `summary.flag.preconditioning`, `summary.flag.dog_mode`, `summary.flag.reduced_range`, `summary.flag.driver_present`, `summary.flag.plugged_in`, `summary.flag.service_mode`, `summary.flag.windows_open`, `summary.flag.doors_open`, `summary.flag.sentry_mode`, `summary.flag.sentry_recording`, `summary.flag.lock`, `summary.flag.software_update`
 - **Tyres.** All four pressures at all times, with the car's recommended pressure and a warning per tyre.
   Covers: `summary.flag.tire_pressure_warning`
-- **Battery and range.** Battery %, usable % when it differs, the range as the car's screen shows it, or the ideal range (the person's choice), energy remaining in kWh, range at a full charge (shown in the open, not only on hover), and Sentry Mate's own estimated range with its basis.
+- **Battery and range.** Battery %, usable % when it differs, the rated range, which is what the car's screen shows unless a Model S or X is set to Typical (Sentry Mate cannot read that setting; that car's person chooses the ideal range), or the ideal range (the person's choice), energy remaining in kWh, range at a full charge (shown in the open, not only on hover), and Sentry Mate's own estimated range with its basis.
   Covers: `summary.stat.range_preferred`, `summary.stat.range_estimated`, `summary.stat.soc`
 - **Charging now.** Charging status as a word, AC or DC, power, volts, amps, phases, energy added, charge limit, energy still to add, time to full and finish time with date in the car's time zone.
   Covers: `summary.stat.remaining_time`, `summary.stat.expected_finish`, `summary.stat.energy_added`, `summary.stat.charger_power`, `summary.stat.scheduled_charging`, `summary.stat.charge_limit`

@@ -194,6 +194,19 @@ test('rated, the old name of the range the car shows, is taken as car; other wor
   assert.equal(U.getUnits().range, 'car', 'a word that is not a range keeps the current one');
 });
 
+test('the range hint says "as the car shows" is the rated range and sends a car set to Typical to ideal', () => {
+  const hint = U.rangeHint();
+  assert.match(hint, /rated range/);
+  assert.match(hint, /Model 3 or Y/);
+  assert.match(hint, /Model S or X/);
+  assert.match(hint, /Typical/);
+  assert.match(hint, /cannot read that setting/);
+  assert.match(hint, /choose Ideal/);
+  // the same words whichever range is chosen
+  U.setUnits({ range: 'ideal' });
+  assert.equal(U.rangeHint(), hint);
+});
+
 test('a byte size that rounds up to 1,000 steps to the next unit, and 10 and more has no decimal', () => {
   assert.equal(f(999_999, 'bytes'), '1.0 MB');
   assert.equal(f(999.6, 'bytes'), '1.0 kB');

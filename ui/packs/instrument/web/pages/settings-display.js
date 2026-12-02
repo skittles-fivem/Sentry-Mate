@@ -5,7 +5,7 @@
 // and access; the time zone for new cars in Settings: Cars. Old links to those sections lead there (MOVED).
 
 import { h, replace } from '../shared/dom.js';
-import { getUnits, format } from '../shared/units.js';
+import { getUnits, format, rangeHint } from '../shared/units.js';
 import { isSupportedLocale, onLocaleChange } from '../shared/i18n.js';
 import { formatDate } from '../shared/time.js';
 import { buildUrl, movedUrl, navigate } from '../shared/state.js';
@@ -106,7 +106,7 @@ export async function mount(ctx) {
     setting('Distance and speed', 'Kilometres or miles, everywhere: drives, range, speed, efficiency, place radius.', [segDist, defs.distance], 'web.settings.general.unit-length'),
     setting('Temperature', 'Outside, cabin and battery temperatures.', [segTemp, defs.temperature], 'web.settings.general.unit-temperature'),
     setting('Tyre pressure', 'All four tyres and the recommended pressure.', [segPres, defs.pressure], 'web.settings.general.unit-pressure'),
-    setting('Range', 'As the car shows is the range on the car’s own screen (the default); ideal range is the higher figure the car calls typical range. Consumption is measured from the pack either way, so this only changes which range figure you see.',
+    setting('Range', `${rangeHint()} Ideal range is the higher figure. Consumption is measured from the pack either way, so this only changes which range figure you see.`,
       [segRange, defs.range], 'web.settings.general.preferred-range'),
     example);
 
@@ -238,7 +238,7 @@ export async function mount(ctx) {
             sChoice('Default distance', [['km', 'km'], ['mi', 'mi']], server.units?.distance, (v) => patch({ units: { distance: v } }, 'Default distance unit')),
             sChoice('Default temperature', [['c', '°C'], ['f', '°F']], server.units?.temperature, (v) => patch({ units: { temperature: v } }, 'Default temperature unit')),
             sChoice('Default pressure', [['bar', 'bar'], ['psi', 'psi']], server.units?.pressure, (v) => patch({ units: { pressure: v } }, 'Default pressure unit')))),
-        setting('Range', 'As the car shows, or ideal, for accounts that have not chosen.', sChoice('Default range', [['car', 'As the car shows'], ['ideal', 'Ideal']], server.range, (v) => patch({ range: v }, 'Default range'))),
+        setting('Range', `As the car shows, or ideal, for accounts that have not chosen. ${rangeHint()}`, sChoice('Default range', [['car', 'As the car shows'], ['ideal', 'Ideal']], server.range, (v) => patch({ range: v }, 'Default range'))),
         h('p', { class: 'setting-note' }, 'A fresh server starts from the distance unit set on the car’s own screen, once its CAN Bridge has sent it.')));
   }
   paintServer();
