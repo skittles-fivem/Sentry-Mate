@@ -12,7 +12,8 @@
 //!   values as JSON, or one as plain text with its unit.
 //! - `GET /api/v1/deck/wall-connector[/<connector>[/<stat>]]` with the same token: the live readings of the Wall
 //!   Connectors on the link ([`wall_connector`]: one that names cars, all of them the link's, or one that names none when
-//!   the link's cars are every car that exists).
+//!   the link's cars are every car that exists: a sold car left out when the link's maker is, now, an admin who sees
+//!   every car).
 //!
 //! - `GET /api/v1/deck/live` with the same token (and `car=`, the units, as `deck/now`): a stream of `deck/now`'s
 //!   answers (`text/event-stream`, event `now`), one each time a stat's text changes, at most every
