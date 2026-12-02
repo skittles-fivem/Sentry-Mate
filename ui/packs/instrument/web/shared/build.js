@@ -20,6 +20,11 @@
 // old round again); once the first page is drawn or the person did something, the next page (loadPage, below) is
 // loaded in full once per click, with or without storage, and never imported into the old page.
 //
+// When a new service worker takes over from one that kept its page under other cache names, it navigates no tab
+// itself: it posts WORKER_UPDATED to each window, and the page decides here (workerUpdated): one still starting loads
+// its address in full once, past the cache (its page and files were the old worker's); a page that is drawn, or
+// that the person touched, keeps what it shows (a form may be half filled), and its next page (loadPage) loads in full.
+//
 // A tab open across an update still has the old modules in memory, and a page module it imports now comes from
 // the new build: the two may not fit (an export that moved). So the routers load a page with loadPage():
 //   - once the build changed (the last answer older than 30 s: asked first), the next page is not imported: the tab loads the target address in full (the same
@@ -54,6 +59,8 @@ const CHECK_WAIT_MS = 1500;
 const AWAY_AFTER_MS = 4000;
 /** The <meta> of index.html that names the build the page is. */
 export const BUILD_META = 'sentry-mate-build';
+/** The message a new service worker posts to every window when it replaces one with other cache names (crates/web/src/sw.js). */
+export const WORKER_UPDATED = 'sentry-mate:updated';
 // a tab is starting for at most this long after it loaded (see the notes at the top)
 const START_MS = 20000;
 // a load for another build is made once per pair of builds within this
@@ -81,6 +88,30 @@ export function firstPageDrawn() { started = true; }
   if (!doc || typeof doc.addEventListener !== 'function') return;
   // the person did something: a load now could lose it
   for (const type of ['pointerdown', 'keydown']) doc.addEventListener(type, firstPageDrawn, { capture: true, once: true });
+})();
+
+// whether the service worker said (after this page was drawn or touched) that it replaced the one that kept this
+// page: the next page loads in full
+let workerReplaced = false;
+
+/**
+ * The service worker that took over from one that kept a page under other cache names said so. A tab still
+ * starting (nothing drawn, nothing clicked or typed) loads its address in full once, past the cache; any other tab
+ * stays as it is and loads its next page in full (loadPage).
+ */
+export function workerUpdated() {
+  if (starting()) {
+    started = true;
+    reloadPage();
+  } else {
+    workerReplaced = true;
+  }
+}
+
+(function watchWorker() {
+  const sw = globalThis.navigator?.serviceWorker;
+  if (!sw || typeof sw.addEventListener !== 'function') return;
+  sw.addEventListener('message', (event) => { if (event?.data?.type === WORKER_UPDATED) workerUpdated(); });
 })();
 
 function starting() {
@@ -211,7 +242,7 @@ export async function loadPage(load, { href = globalThis.location?.href, fetch =
   watchBuild();
   // a tab that heard nothing from the server for a while asks first (the update may have come in the meantime)
   if (latest !== null && Date.now() - seenAt > STALE_MS) await Promise.race([checkBuild(), new Promise((r) => setTimeout(r, CHECK_WAIT_MS))]);
-  if (buildChanged() && href && (!starting() || mayLoadForBuild())) { reloadPage(href); return never(); }
+  if ((buildChanged() || workerReplaced) && href && (!starting() || mayLoadForBuild())) { reloadPage(href); return never(); }
   return Promise.resolve().then(load).then((mod) => {
     const st = storage();
     try { if (st?.getItem(RETRY_KEY)) st.removeItem(RETRY_KEY); } catch { /* no storage: nothing to forget */ }

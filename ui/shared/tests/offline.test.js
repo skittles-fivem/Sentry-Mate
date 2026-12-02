@@ -129,10 +129,11 @@ function worker() {
   const listeners = {};
   const caches = fakeCaches();
   const asked = [];
-  // the windows open while the worker takes over (matchAll: { url, visibilityState }), and the addresses it loaded
-  // them with (navigate)
+  // the windows open while the worker takes over (matchAll: { url, visibilityState }), the addresses it loaded
+  // them with (navigate: never expected) and the messages it posted to them (postMessage: [url, message])
   const tabs = [];
   const navigated = [];
+  const posted = [];
   let answer = () => { throw new TypeError('offline'); };
   const fetch = async (req) => {
     const url = typeof req === 'string' ? new URL(req, ORIGIN).href : req.url;
@@ -145,7 +146,7 @@ function worker() {
     skipWaiting: () => {},
     clients: {
       claim: async () => {},
-      matchAll: async (o) => (o && o.type === 'window' ? tabs.map(({ url, visibilityState }) => ({ url, visibilityState, navigate: async (to) => { navigated.push([url, to]); } })) : []),
+      matchAll: async (o) => (o && o.type === 'window' ? tabs.map(({ url, visibilityState }) => ({ url, visibilityState, navigate: async (to) => { navigated.push([url, to]); }, postMessage: (m) => { posted.push([url, m]); } })) : []),
     },
   };
   vm.runInNewContext(SCRIPT, { self, caches, fetch, Response, Headers, URL, Date, Promise, Map, Set, String, Math, console });
@@ -161,7 +162,7 @@ function worker() {
   const request = (path, { method = 'GET', mode = 'cors', headers = {} } = {}) =>
     ({ url: `${ORIGIN}${path}`, method, mode, headers: new Headers(headers) });
   return {
-    caches, asked, tabs, navigated,
+    caches, asked, tabs, navigated, posted,
     set answer(f) { answer = f; },
     activate: () => dispatch('activate', {}),
     go: (path, o) => dispatch('fetch', { request: request(path, o) }),
@@ -342,38 +343,40 @@ test('an update with the network unable to give the page keeps the old page (the
   assert.match(await (await w.go('/cars/c1', nav)).text(), /_v\/bbb/);
 });
 
-test('a worker that replaces one with other cache names loads the tab in front again once, past the cache, and no other tab', async () => {
+test('a worker that replaces one with other cache names loads no tab itself: it tells every window, and each page decides', async () => {
   const w = worker();
   for (const name of ['sm-shell-v1', 'sm-assets-v1', 'other']) await w.caches.open(name);
   await (await w.caches.open('sm-shell-v1')).put('/', html('old'));
   w.tabs.push(
     { url: `${ORIGIN}/cars/c1`, visibilityState: 'hidden' }, // a tab behind, maybe with a half-filled form
-    { url: `${ORIGIN}/settings/integrations?tab=x#keys`, visibilityState: 'visible' },
-    { url: `${ORIGIN}/setup`, visibilityState: 'hidden' },
+    { url: `${ORIGIN}/settings/integrations?tab=x#keys`, visibilityState: 'visible' }, // in front, maybe typed in
+    { url: `${ORIGIN}/setup`, visibilityState: 'visible' }, // a second window side by side
   );
   await w.activate();
   assert.ok(!w.caches.store.has('sm-shell-v1') && !w.caches.store.has('sm-assets-v1') && !w.caches.store.has('other'), 'the old caches went');
-  assert.equal(w.navigated.length, 1, 'only the tab in front is loaded again');
-  const [from, to] = w.navigated[0];
-  assert.equal(from, `${ORIGIN}/settings/integrations?tab=x#keys`);
-  const u = new URL(to);
-  assert.equal(u.pathname, '/settings/integrations');
-  assert.equal(u.searchParams.get('tab'), 'x', 'the same address');
-  assert.ok(u.searchParams.get('_fresh'), 'past the cache (the network first)');
-  assert.equal(u.hash, '#keys');
-  // the load goes to the network: this worker keeps no page yet
+  assert.deepEqual(w.navigated, [], 'no window is loaded from the worker, in front or not');
+  assert.deepEqual(
+    w.posted,
+    [
+      [`${ORIGIN}/cars/c1`, { type: 'sentry-mate:updated' }],
+      [`${ORIGIN}/settings/integrations?tab=x#keys`, { type: 'sentry-mate:updated' }],
+      [`${ORIGIN}/setup`, { type: 'sentry-mate:updated' }],
+    ],
+    'every window is told, and the page decides (build.js workerUpdated)',
+  );
+  // the load a page makes by itself goes to the network: this worker keeps no page yet
   w.answer = () => built('bbb', 'b2');
   assert.match(await (await w.go('/settings/integrations?_fresh=k1', nav)).text(), /_v\/bbb/);
 });
 
-test('a first install, or a worker with the same cache names, loads no open tab again', async () => {
+test('a first install, or a worker with the same cache names, tells no open tab', async () => {
   const w = worker();
   w.tabs.push({ url: `${ORIGIN}/cars/c1`, visibilityState: 'visible' });
   await w.activate();
-  assert.deepEqual(w.navigated, [], 'nothing was kept by an older worker');
+  assert.deepEqual([w.navigated, w.posted], [[], []], 'nothing was kept by an older worker');
   for (const name of ['sm-shell-v2', 'sm-assets-v2', 'other']) await w.caches.open(name);
   await w.activate();
-  assert.deepEqual(w.navigated, [], 'the kept page is of this worker\'s own rules');
+  assert.deepEqual([w.navigated, w.posted], [[], []], 'the kept page is of this worker\'s own rules');
   assert.ok(w.caches.store.has('sm-shell-v2') && w.caches.store.has('sm-assets-v2'));
 });
 

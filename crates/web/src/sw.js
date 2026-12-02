@@ -12,7 +12,9 @@
 //   page kept nor leaves the app without one offline; when the network gives none the old one stays, and the load
 //   that finds it asks the network first). The page itself names its build too, and loads itself again once when it
 //   was drawn from an older copy (ui/shared/build.js). When this worker replaces one that kept a page under other
-//   cache names, the tab in front (drawn from that page) is loaded again in full once; other tabs are not.
+//   cache names, it navigates no tab (one may hold a half-filled form): it tells every window with the message
+//   { type: 'sentry-mate:updated' }, and each page decides for itself (ui/shared/build.js: one still starting loads
+//   itself in full, a drawn or touched one loads its next page in full).
 // - Files under /_v/<version>/: the kept copy first; they never change. Only an answer the server says is that
 //   version's own file (`immutable`) is kept: an older version's address gives the current file, `no-cache`, which
 //   is never kept under the old address. Once a new page names another version,
@@ -49,6 +51,9 @@ const VERSIONED = /^\/_v\/([^/]+)\//;
 const BUILD = 'X-Sentry-Mate-Build';
 // a full load past the cache (ui/shared/build.js FRESH_PARAM)
 const FRESH = '_fresh';
+// what the worker tells the windows when it replaces one that kept a page under other cache names
+// (ui/shared/build.js WORKER_UPDATED)
+const UPDATED = 'sentry-mate:updated';
 // the build the server was last seen to run (null: no answer from the network yet since this worker started)
 let serverBuild = null;
 
@@ -72,25 +77,22 @@ self.addEventListener('activate', (event) => {
     const handedOver = names.some((name) => name.startsWith('sm-shell-') && !CURRENT.includes(name));
     for (const name of names) if (!CURRENT.includes(name)) await caches.delete(name);
     await self.clients.claim();
-    if (handedOver) await loadAgain();
+    if (handedOver) await tellWindows();
   })());
 });
 
-// The tab the person is looking at is loaded again in full, past the cache (it was drawn from the old worker's kept
-// page, and the files kept for it went with its caches): once, when the update that renames the caches arrives. That
-// update is found by a load of the page, so the tab it was found by is the one in front. A tab that is not in front
-// is never loaded from here (it may hold a half-filled form): it loads itself in full on its next page, as the
-// page that took its build from its first answer does (ui/shared/build.js).
-async function loadAgain() {
+// Tells the open windows that this worker replaced one that kept a page under the old cache names (the page each was
+// drawn from, and the files kept for it, went with those caches). The worker never loads a tab itself: whether the
+// tab was the one the update was found by, whether its page is drawn, and whether the person typed in it are things
+// only the page knows (a background tab's load, or the browser's own update check, finds an update as well). Each
+// page decides (ui/shared/build.js workerUpdated): one still starting loads itself in full, past the cache; a
+// drawn or touched one keeps what it shows and loads its next page in full. A page of the older rules does not
+// listen and stays as it is (its own build check loads its next page in full).
+async function tellWindows() {
   let tabs = [];
   try { tabs = await self.clients.matchAll({ type: 'window' }); } catch { /* none */ }
   for (const tab of tabs) {
-    if (tab.visibilityState !== 'visible') continue;
-    try {
-      const u = new URL(tab.url);
-      u.searchParams.set(FRESH, Date.now().toString(36));
-      await tab.navigate(u.href);
-    } catch { /* a tab that can't be loaded again: it stays */ }
+    try { tab.postMessage({ type: UPDATED }); } catch { /* a tab that is gone */ }
   }
 }
 

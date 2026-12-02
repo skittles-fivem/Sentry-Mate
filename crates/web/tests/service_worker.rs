@@ -109,19 +109,26 @@ fn the_script_keeps_to_its_rules() {
     let warm = &js[js.find("async function warm").unwrap()..];
     let warm = &warm[..warm.find("\n/* ---").unwrap()];
     assert!(!warm.contains("noteBuild"), "{warm}");
-    // the tab in front, drawn from a page kept under the older cache names, is loaded again once, when this worker
-    // takes over; a tab that is not in front (it may hold a half-filled form) never is
+    // a worker that replaces one with the older cache names loads no tab itself (the tab may be drawn and typed in, and
+    // it may not be the one the update was found by): it tells each window, and the page decides (build.js)
     let activate = &js[js.find("'activate'").unwrap()..];
     let activate = &activate[..activate.find("\nself.addEventListener('message'").unwrap()];
     assert!(
         activate.contains("name.startsWith('sm-shell-') && !CURRENT.includes(name)")
             && activate.contains("await self.clients.claim();")
-            && activate.contains("if (handedOver) await loadAgain();")
+            && activate.contains("if (handedOver) await tellWindows();")
             && activate.contains("self.clients.matchAll({ type: 'window' })")
-            && activate.contains("if (tab.visibilityState !== 'visible') continue;")
-            && activate.find("if (tab.visibilityState !== 'visible') continue;")
-                < activate.find("tab.navigate(u.href)"),
+            && activate.contains("tab.postMessage({ type: UPDATED })")
+            && !activate.contains(".navigate(")
+            && !js.contains(".navigate("),
         "{activate}"
+    );
+    assert!(js.contains("const UPDATED = 'sentry-mate:updated';"), "the message the pages listen for");
+    assert!(
+        page.contains("export const WORKER_UPDATED = 'sentry-mate:updated';")
+            && page.contains("export function workerUpdated()")
+            && page.contains("sw.addEventListener('message'"),
+        "build.js hears it"
     );
     // the page the worker keeps in place of a dropped one is the server's now, asked with the session's cookie
     let note = &js[js.find("function noteBuild").unwrap()..];

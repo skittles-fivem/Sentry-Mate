@@ -208,6 +208,58 @@ test('without storage a page that names its build loads nothing by itself (it co
   assert.equal(new URL(loc.replaced[0]).pathname, '/cars/c1/health');
 });
 
+// a navigator.serviceWorker that records its 'message' listener, for the modules imported while it is set
+function fakeServiceWorker(t) {
+  const before = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const listeners = [];
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { serviceWorker: { addEventListener: (type, fn) => { if (type === 'message') listeners.push(fn); } } } });
+  t.after(() => { if (before) Object.defineProperty(globalThis, 'navigator', before); else delete globalThis.navigator; });
+  return { send: (data) => listeners.forEach((fn) => fn({ data })), listeners };
+}
+
+test('a new service worker\'s message loads a tab that is still starting in full once, past the cache', async (t) => {
+  const sw = fakeServiceWorker(t);
+  const b = await fresh('worker-starting');
+  assert.equal(sw.listeners.length, 1, 'the page listens to its worker');
+  const loc = fakeLocation('https://sm.example/settings/integrations?tab=x', t);
+  sw.send({ type: 'something-else' });
+  sw.send(null);
+  assert.equal(loc.replaced.length, 0, 'other messages are none of its business');
+  sw.send({ type: b.WORKER_UPDATED });
+  assert.equal(loc.replaced.length, 1, 'nothing drawn, nothing touched: nothing to lose');
+  const u = new URL(loc.replaced[0]);
+  assert.equal(u.pathname, '/settings/integrations');
+  assert.equal(u.searchParams.get('tab'), 'x');
+  assert.ok(u.searchParams.get(b.FRESH_PARAM), 'past the cache');
+});
+
+test('a new service worker\'s message leaves a drawn tab as it is and loads its next page in full', async (t) => {
+  const sw = fakeServiceWorker(t);
+  const b = await fresh('worker-drawn');
+  const loc = fakeLocation('https://sm.example/cars/c1/health', t);
+  b.firstPageDrawn(); // drawn (or clicked or typed in: the same flag)
+  sw.send({ type: b.WORKER_UPDATED });
+  assert.equal(loc.replaced.length, 0, 'the page shown stays (a form may be half filled)');
+  assert.equal(b.buildChanged(), false, 'no new build was named: only the worker was replaced');
+  let imported = false;
+  b.loadPage(async () => { imported = true; return {}; });
+  await flush();
+  assert.equal(imported, false, 'the next page is not imported into the page the old worker kept');
+  assert.equal(loc.replaced.length, 1);
+  assert.equal(new URL(loc.replaced[0]).pathname, '/cars/c1/health');
+  assert.ok(new URL(loc.replaced[0]).searchParams.get(b.FRESH_PARAM));
+});
+
+test('without a message from the worker a tab loads its pages as modules', async (t) => {
+  fakeServiceWorker(t);
+  const b = await fresh('worker-quiet');
+  const loc = fakeLocation('https://sm.example/cars/c1', t);
+  b.firstPageDrawn();
+  const mod = {};
+  assert.equal(await b.loadPage(async () => mod), mod);
+  assert.equal(loc.replaced.length, 0);
+});
+
 test('the words of a page that could not load', () => {
   assert.equal(shared.PAGE_FAILED.code, 'page_failed');
   assert.equal(shared.PAGE_FAILED.title, 'Sentry Mate was updated or a file could not load');
