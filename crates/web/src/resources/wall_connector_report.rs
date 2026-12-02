@@ -14,8 +14,9 @@
 //! is written down as it is found ([`remember`]), so that a restart does not lose it: it is the car again only where
 //! the charges and live values tell none (or several alike including it) and no charge of that car that belongs to the
 //! session speaks against it, and better evidence changes it. It is so only for a session going on or one that ended
-//! less than [`SETTLE_MS`] ago (the cars' charges have not come in yet): after that the charges tell the car or none,
-//! and only a car they tell is kept ([`remember`]). The cars charging now are laid over the session going on only
+//! less than [`SETTLE_MS`] ago (the cars' charges have not come in yet; [`SETTLE_ELSEWHERE_MS`] when its place is not
+//! known and a charge of it tells it, as long as the upkeep waits to keep it): after that the charges tell the car or
+//! none, and only a car they tell is kept ([`remember`]). The cars charging now are laid over the session going on only
 //! while the connector's last reading of it is no older than a gap (a connector out of reach tells nothing of who
 //! charges now).
 //!
@@ -405,11 +406,24 @@ fn at_once(a: &Session, b: &Session) -> bool {
     shared > 0 && shared.saturating_mul(2) >= len(a).min(len(b)).min(2 * SKEW_MS)
 }
 
-/// Whether the car found for `s` before may still be its car at `now_ms`: while it goes on, or until [`SETTLE_MS`] after
-/// it ended (the cars' charges may not have come in yet). After that the charges tell its car or none: a car found
-/// from a live value alone (a car whose Now still said it charged when another plugged in) is never the car then.
-fn prior_applies(s: &Session, now_ms: u64) -> bool {
-    s.end_ms.is_none_or(|end| end.saturating_add(SETTLE_MS) > now_ms)
+/// Whether the car found for `s` before may still be its car at `now_ms`: while it goes on, or until `wait` after it
+/// ended ([`prior_wait`]: the cars' charges may not have come in yet). After that the charges tell its car or none: a
+/// car found from a live value alone (a car whose Now still said it charged when another plugged in) is never the car
+/// then.
+fn prior_applies(s: &Session, now_ms: u64, wait: u64) -> bool {
+    s.end_ms.is_none_or(|end| end.saturating_add(wait) > now_ms)
+}
+
+/// How long after the session ended the car found for it before may still be its car, given `case`, its own case among
+/// the session's: the time the upkeep waits to keep a car with that case ([`remember`]), so that a read never stops using
+/// the car found before while the upkeep has not kept it yet (the session would show no car, then the car again). A
+/// car that a charge of its own tells and that is not known to be at the place waits [`SETTLE_ELSEWHERE_MS`], else
+/// [`SETTLE_MS`] (a car with no charge is never kept, so it is never worth waiting for).
+fn prior_wait(case: Option<&Case>) -> u64 {
+    match case {
+        Some(c) if c.charge.is_some() && c.at != At::Here => SETTLE_ELSEWHERE_MS,
+        _ => SETTLE_MS,
+    }
 }
 
 /// From when a car marked sold is no candidate for a session: sessions that begin at or after the returned moment (the
@@ -474,7 +488,8 @@ fn settle(out: &mut [Attributed], o: &Open, with_prior: bool) -> bool {
 /// is never given to sessions of two connectors at once: the car an admin gave or one kept is the session's alone,
 /// and of the sessions a car would be found for, the one it matches best has it (the others are worked out without
 /// it), whichever connector or window is asked for. `now_ms` is the time now: the car found for a session before is
-/// used only while the session goes on or ended less than [`SETTLE_MS`] ago ([`prior_applies`]), and the cars charging
+/// used only while the session goes on or ended less than [`SETTLE_MS`] ago, [`SETTLE_ELSEWHERE_MS`] for a car whose
+/// place is not known and that a charge tells ([`prior_applies`], [`prior_wait`]), and the cars charging
 /// now are laid over the session going on only while the connector's reading of it is current ([`live_is_current`]).
 pub(super) fn attributed(
     e: &Engine,
@@ -488,7 +503,7 @@ pub(super) fn attributed(
 }
 
 /// [`attributed`], and with `settling` (the upkeep deciding which car to keep: [`remember`]) the car found for a
-/// session before counts whatever its age: a car is kept only once the session is older than [`SETTLE_MS`], when
+/// session before counts whatever its age: a car is kept only once the session is older than [`prior_wait`] gives, when
 /// [`prior_applies`] no longer holds, so a car that only the car found before tells (a charge with a part missing, a tie
 /// it settles) would never be kept otherwise.
 fn attributed_as(
@@ -572,10 +587,13 @@ fn attributed_as(
                 // (not once the session ended and its charges had time to come in, nor when a charge of that car at
                 // another place belongs to the session: it was away then)
                 // (the upkeep settling which car to keep takes it whatever the session's age: see `attributed_as`)
+                // (a car whose place is not known is kept only after [`SETTLE_ELSEWHERE_MS`]: it is the car until then)
                 let prior = s
                     .auto_car
-                    .filter(|_| settling || prior_applies(s, now_ms))
                     .filter(|car| cands.contains(car))
+                    .filter(|&car| {
+                        settling || prior_applies(s, now_ms, prior_wait(found.iter().find(|x| x.car == car)))
+                    })
                     .filter(|car| !away.iter().any(|(ch, _)| ch.car == *car && belongs(s, ch, &sessions).is_some()));
                 open.push(Open { at: out.len(), found, prior });
                 (None, (None, Vec::new(), false), How::Unknown)
@@ -1186,14 +1204,27 @@ mod tests {
     fn the_car_found_before_is_used_only_while_the_session_goes_on_or_has_just_ended() {
         let mut s = Session::start("wc", 1_000_000);
         // going on: whatever the time
-        assert!(prior_applies(&s, 1_000_000));
-        assert!(prior_applies(&s, 1_000_000 + 10 * SETTLE_MS));
+        assert!(prior_applies(&s, 1_000_000, SETTLE_MS));
+        assert!(prior_applies(&s, 1_000_000 + 10 * SETTLE_MS, SETTLE_MS));
         s.end(2_000_000);
         // ended: until the charges had time to come in, not from then on
-        assert!(prior_applies(&s, 2_000_000));
-        assert!(prior_applies(&s, 2_000_000 + SETTLE_MS - 1));
-        assert!(!prior_applies(&s, 2_000_000 + SETTLE_MS));
-        assert!(!prior_applies(&s, 2_000_000 + 3 * DAY_MS));
+        assert!(prior_applies(&s, 2_000_000, SETTLE_MS));
+        assert!(prior_applies(&s, 2_000_000 + SETTLE_MS - 1, SETTLE_MS));
+        assert!(!prior_applies(&s, 2_000_000 + SETTLE_MS, SETTLE_MS));
+        assert!(!prior_applies(&s, 2_000_000 + 3 * DAY_MS, SETTLE_MS));
+        // a car whose place is not known and that a charge tells is kept only later: it is the car until then
+        assert!(prior_applies(&s, 2_000_000 + SETTLE_ELSEWHERE_MS - 1, SETTLE_ELSEWHERE_MS));
+        assert!(!prior_applies(&s, 2_000_000 + SETTLE_ELSEWHERE_MS, SETTLE_ELSEWHERE_MS));
+    }
+
+    #[test]
+    fn the_car_found_before_is_the_car_as_long_as_the_upkeep_waits_to_keep_it() {
+        // (`prior_wait` is the upkeep's wait in `remember`: no gap where reads drop a car not yet kept)
+        assert_eq!(prior_wait(Some(&charged(1, true, 2.0, At::Here))), SETTLE_MS);
+        assert_eq!(prior_wait(Some(&charged(1, true, 2.0, At::Unknown))), SETTLE_ELSEWHERE_MS);
+        // no charge of it (a live value alone, or no case at all): never kept, so never waited for
+        assert_eq!(prior_wait(Some(&case(1, true, 2.0, At::Unknown))), SETTLE_MS);
+        assert_eq!(prior_wait(None), SETTLE_MS);
     }
 
     #[test]
