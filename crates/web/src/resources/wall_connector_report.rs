@@ -370,14 +370,18 @@ fn live_cases(e: &Engine, place: Option<&model::Place>, power_kw: Option<f64>, c
 /// not enough for it (a weak case: it shares too little, or its energy is unlike the wall's) is evidence against it,
 /// not an absence of evidence: then the car found before is not the car either, unless the weakness may come from a
 /// part of that car's charging that is missing ([`lacks_a_part`], a charge split by a restart whose first part is not
-/// in the db): then it is the car, with its charge.
+/// in the db) and the car found before was found with a charge of its own: then it is the car, with its charge. A car
+/// found from live values alone fills only an absence of evidence, so a weak charge of it is always against it.
 fn pick(cases: Vec<Case>, prior: Option<Prior>) -> Result<Case, Why> {
     let (mut cases, weak): (Vec<Case>, Vec<Case>) = cases.into_iter().partition(|c| c.strong);
     if cases.is_empty() {
-        return match prior.map(|p| p.car) {
-            Some(car) => match weak.into_iter().find(|c| c.car == car) {
-                None => Ok(Case::prior(car)),
-                Some(c) if c.partial => Ok(c),
+        // (a weak case that may lack a part is the car's only with a car found before with a charge of its own: one found
+        // from live values alone may fill no evidence, and a weak charge of it is evidence, so it never makes that charge
+        // the car's, to be noted as found with a charge and kept for good)
+        return match prior {
+            Some(p) => match weak.into_iter().find(|c| c.car == p.car) {
+                None => Ok(Case::prior(p.car)),
+                Some(c) if c.partial && p.charged => Ok(c),
                 Some(_) => Err(Why::NoCharge),
             },
             None => Err(Why::NoCharge),
@@ -1227,12 +1231,15 @@ mod tests {
         assert_eq!(none(pick(alike(), live_told(1))), Err(Why::Several));
         assert_eq!(none(pick(vec![with_charge(1, 3.0), with_charge(2, 3.0)], live_told(1))), Err(Why::Several));
         assert_eq!(none(pick(vec![with_charge(1, 3.0), with_charge(2, 3.0)], told(1))), Ok(1));
-        // (it is still the car where the evidence tells none, with the case a part missing allows, and a clear best or
-        // a single case still wins)
+        // (it is still the car where the evidence tells none, and a clear best or a single case still wins; but a weak
+        // charge of it is evidence, even one that may lack a part: it never makes that charge its car's, as the car
+        // found with a charge of its own does)
         assert_eq!(none(pick(Vec::new(), live_told(3))), Ok(3));
+        assert_eq!(pick(Vec::new(), live_told(3)).map(|c| c.charge.is_none()), Ok(true));
         assert_eq!(none(pick(weak(), live_told(3))), Ok(3));
-        assert_eq!(none(pick(partial(), live_told(2))), Ok(2));
+        assert_eq!(none(pick(partial(), live_told(2))), Err(Why::NoCharge));
         assert_eq!(none(pick(partial(), live_told(1))), Err(Why::NoCharge));
+        assert_eq!(none(pick(weak(), live_told(2))), Err(Why::NoCharge));
         let best = vec![charged(1, true, 1.0, At::Unknown), charged(2, true, 2.0, At::Unknown)];
         assert_eq!(none(pick(best, live_told(1))), Ok(2));
     }

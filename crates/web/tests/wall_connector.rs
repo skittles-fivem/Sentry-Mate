@@ -1896,9 +1896,10 @@ async fn the_car_found_before_is_the_car_when_the_first_part_of_its_split_charge
             place: Some(home.id),
         })
         .unwrap();
-    // 2 hours, 15 kWh from the wall; an earlier upkeep wrote the car down for it
+    // 2 hours, 15 kWh from the wall; an earlier upkeep wrote the car down for it, told by a charge of its own (the
+    // first part, lost since with the restart)
     w.svc.store().put_session(&wall_session_at(&c.id, day, 2, 15.0, 32.0)).unwrap();
-    assert!(w.svc.note_auto(&c.id, day, w.car, false).unwrap());
+    assert!(w.svc.note_auto(&c.id, day, w.car, true).unwrap());
     // its charge is the second hour only (the first part was lost with the restart): 2 kWh into the pack
     w.db.upsert(w.car, &[home_charge(w.car, home.id, day + H, 1, 2.0)]).unwrap();
     let mut admin = w.s.admin().await;
@@ -1921,6 +1922,59 @@ async fn the_car_found_before_is_the_car_when_the_first_part_of_its_split_charge
         vec![(day, Value::Null, json!("unknown"), json!("no_charge"))],
         "a charge that begins with the session and is not enough for it is not a missing part"
     );
+    w.svc.stop();
+}
+
+/// A car found for a session from the cars' live values alone (another car's Now was late, and it charged at home on
+/// another charger) is not made the car by a weak charge of its own that may lack a part: that charge is evidence
+/// against it, so the session is no one's, the upkeep neither marks it found with a charge nor keeps it once the
+/// session settled, and the other car's charge that comes in later still tells and keeps the right car.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_car_found_from_live_values_alone_is_not_made_the_car_by_a_weak_charge_that_may_lack_a_part() {
+    const H: u64 = 3_600_000;
+    const M: u64 = 60_000;
+    let w = world().await;
+    let other = second_car(&w);
+    let home = add_home(&w);
+    let b = format!("c{other}");
+    let day = (accounts::system_clock())() - 3 * H;
+    let c = w
+        .svc
+        .add(wallconnector::Draft {
+            name: "Garage".into(),
+            host: "127.0.0.1".into(),
+            cars: vec![],
+            place: Some(home.id),
+        })
+        .unwrap();
+    let state = |w: &World| {
+        let s = w.svc.sessions(&c.id).unwrap().into_iter().find(|s| s.id == day).unwrap();
+        (s.car, s.auto_car, s.auto_charged)
+    };
+    let mut admin = w.s.admin().await;
+    let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - H, day + 6 * H);
+    // 2 hours, 15 kWh from the wall; the first car was written down from its live values alone; its charge at home is
+    // the second hour only, 2 kWh into the pack (it charged on another charger: its pack took far less than the wall)
+    w.svc.store().put_session(&wall_session_at(&c.id, day, 2, 15.0, 32.0)).unwrap();
+    assert!(w.svc.note_auto(&c.id, day, w.car, false).unwrap());
+    w.db.upsert(w.car, &[home_charge(w.car, home.id, day + H, 1, 2.0)]).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            picks(&mut admin, &q).await,
+            vec![(day, Value::Null, json!("unknown"), json!("no_charge"))],
+            "a car found from live values alone is not the car over a weak charge of its own"
+        );
+    }
+    // the upkeep, before and once the session settled, keeps nothing and does not mark it found with a charge
+    web::resources::wall_connector::remember_cars_at(&w.s.app, day + 4 * H - M);
+    assert_eq!(state(&w), (None, Some(w.car), false));
+    web::resources::wall_connector::remember_cars_at(&w.s.app, day + 4 * H);
+    assert_eq!(state(&w), (None, Some(w.car), false));
+    // the second car's charge of the session comes in late: it tells the car, and the upkeep keeps it
+    w.db.upsert(other, &[home_charge(other, home.id, day, 2, 13.8)]).unwrap();
+    assert_eq!(picks(&mut admin, &q).await, vec![(day, json!(b), json!("auto"), Value::Null)]);
+    web::resources::wall_connector::remember_cars_at(&w.s.app, day + 5 * H);
+    assert_eq!(state(&w).0, Some(other));
     w.svc.stop();
 }
 
@@ -1953,10 +2007,10 @@ async fn a_car_only_the_car_found_before_tells_is_kept_with_its_charge_when_the_
     let mut admin = w.s.admin().await;
     let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - H, day + 6 * H);
 
-    // 2 hours, 15 kWh from the wall; the first car was found for it while it went on; its charge is the second hour
-    // only (the first part was lost with a restart)
+    // 2 hours, 15 kWh from the wall; the first car was found for it while it went on, told by a charge of its own; its
+    // charge is the second hour only (the first part was lost with a restart)
     w.svc.store().put_session(&wall_session_at(&c.id, day, 2, 15.0, 32.0)).unwrap();
-    assert!(w.svc.note_auto(&c.id, day, w.car, false).unwrap());
+    assert!(w.svc.note_auto(&c.id, day, w.car, true).unwrap());
     w.db.upsert(w.car, &[home_charge(w.car, home.id, day + H, 1, 2.0)]).unwrap();
     assert_eq!(picks(&mut admin, &q).await, vec![(day, json!(a), json!("auto"), Value::Null)]);
     // not settled yet (the session ended at day + 2 h): nothing is kept
