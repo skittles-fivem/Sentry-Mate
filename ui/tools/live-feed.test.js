@@ -2,7 +2,8 @@
 // CAN Bridge settings (Settings: Cars, the car's "Uploads, tokens and keys", #live-stream): Disabled by default; Enabled
 // asks for the password again, Cancel leaves it off; Disabled at once; with its state. There is no Live feed tab or
 // section on Settings: Integrations any more, and the old address of it (?tab=live, #live-links) goes to the car's page.
-// A sold car's switch is disabled with a note (and the server refuses to turn it on). An admin of some cars gets their own
+// A sold car's switch is disabled with a note (and the server refuses to turn it on) unless its stream is on, when it stays
+// enabled to be turned off. An admin of some cars gets their own
 // cars alone. The older live links are gone: nothing to make, no links in the answer.
 // Run: node --test ui/tools/live-feed.test.js. `PACKS=a,b` runs only those. Skipped when Playwright is not installed.
 'use strict';
@@ -22,10 +23,10 @@ const PACKS = (process.env.PACKS || BUILTIN_PACKS.join(',')).split(',').filter(B
 const H = { 'X-Sentry-Mate': '1' };
 const PASSWORD = 'sentry-mate-dev';
 
-function devServer(pack) {
+function devServer(pack, extra = []) {
   return new Promise((resolve, reject) => {
     const child = spawn('python3', [path.join(UI_DIR, 'devserver', 'serve.py'), '--pack', path.join(UI_DIR, 'packs', pack),
-      '--port', '0', '--freeze-clock'], { cwd: REPO_DIR, stdio: ['ignore', 'pipe', 'pipe'] });
+      '--port', '0', '--freeze-clock', ...extra], { cwd: REPO_DIR, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '', err = '';
     const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`no dev server in 60 s: ${err}`)); }, 60000);
     child.stderr.on('data', (d) => { err = (err + d).slice(-5000); });
@@ -72,7 +73,11 @@ for (const pack of PACKS) {
       // Cancel: the switch of c2 stays Disabled and nothing is sent
       const { page: p2, errors: e2 } = await open(every, `${server.origin}/settings/cars/c2`);
       await p2.waitForSelector('#live-stream #ll-stream-c2');
-      assert.ok(await p2.$eval('#live-stream', (n) => !!n.closest('.settings-stack')), `${pack}: in the car's uploads, tokens and keys`);
+      // the page's whole body is a .settings-stack too, so: the panel's own stack is the nested one of Uploads, tokens and keys
+      assert.ok(await p2.$eval('#live-stream', (n) => {
+        const slot = n.closest('.settings-stack');
+        return !!slot && !!slot.parentElement?.closest('.settings-stack') && (slot.textContent || '').includes('Uploads, tokens and keys');
+      }), `${pack}: in the car's uploads, tokens and keys`);
       assert.deepEqual(await sw(p2, 'c2'), { checked: false, disabled: false, label: 'Disabled', state: 'Off' }, `${pack}: off by default`);
       await p2.click('label[for="ll-stream-c2"]');
       await p2.waitForSelector('dialog[open] input[name="password"]');
@@ -165,6 +170,28 @@ for (const pack of PACKS) {
     }
   });
 
+  test(`${pack}: a watch account at the old live address stays on Integrations (the switch is the admin's)`, { skip: !playwright && 'Playwright is not installed', timeout: 240000 }, async () => {
+    const browser = await playwright.chromium.launch();
+    const server = await devServer(pack, ['--role', 'watch']);
+    try {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      for (const old of ['?tab=live', '#live-links']) {
+        const p = await context.newPage();
+        const errs = [];
+        p.on('pageerror', (e) => errs.push(e.message));
+        await p.goto(`${server.origin}/settings/integrations${old}`);
+        await p.waitForFunction(() => document.documentElement.dataset.ready === 'settings-integrations', null, { timeout: 30000 });
+        assert.equal(await p.evaluate(() => location.pathname), '/settings/integrations', `${pack}: ${old}: not sent to a car's page that has no switch for them`);
+        assert.deepEqual(errs, []);
+        await p.close();
+      }
+      await context.close();
+    } finally {
+      await server.stop();
+      await browser.close();
+    }
+  });
+
   test(`${pack}: a sold car's switch is disabled with a note, and the server will not turn it on`, { skip: !playwright && 'Playwright is not installed', timeout: 240000 }, async () => {
     const browser = await playwright.chromium.launch();
     const server = await devServer(pack);
@@ -189,6 +216,45 @@ for (const pack of PACKS) {
       // and the Connections table has no row for it
       const ov = await (await every.request.get(`${base}/integrations/overview`, { headers: H })).json();
       assert.ok(!ov.connections.some((c) => c.id === 'smo:c1'), `${pack}: no CAN Bridge row of a sold car`);
+      assert.deepEqual(errors, []);
+      await page.close();
+      await every.close();
+    } finally {
+      await server.stop();
+      await browser.close();
+    }
+  });
+
+  test(`${pack}: a sold car's live stream that is on can still be turned off from its page`, { skip: !playwright && 'Playwright is not installed', timeout: 240000 }, async () => {
+    const browser = await playwright.chromium.launch();
+    const server = await devServer(pack);
+    try {
+      const every = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const base = `${server.origin}/api/v1`;
+      // c2's stream is on, then c2 is marked sold (the server keeps the stream entry)
+      const on = await every.request.patch(`${base}/integrations/live-links/c2`, { headers: H, data: { stream: true, confirm_password: PASSWORD } });
+      assert.equal(on.status(), 200, await on.text());
+      const car = await (await every.request.get(`${base}/cars/c2`, { headers: H })).json();
+      const sold = await every.request.patch(`${base}/cars/c2`, { headers: H, data: { version: car.version, sold: true, sold_date: '2026-03-14' } });
+      assert.equal(sold.status(), 200, await sold.text());
+      assert.deepEqual((await streams(every, base)).streams.map((x) => x.car.id), ['c2'], `${pack}: still on`);
+
+      const { page, errors } = await open(every, `${server.origin}/settings/cars/c2#live-stream`);
+      await page.waitForSelector('#live-stream #ll-stream-c2');
+      const s = await sw(page, 'c2');
+      assert.deepEqual([s.checked, s.disabled, s.label], [true, false, 'Enabled'], `${pack}: on, so it can be turned off: ${JSON.stringify(s)}`);
+      const note = await page.$eval('#live-stream', (n) => n.textContent || '');
+      assert.match(note, /turn its live stream off/i, `${pack}: the note says to turn it off`);
+      assert.ok(!/stays off/.test(note), `${pack}: not the note of a stream that is off`);
+      // Disabled: at once, no password
+      await page.click('label[for="ll-stream-c2"]');
+      await page.waitForFunction(() => document.querySelector('label[for="ll-stream-c2"]')?.textContent === 'Disabled');
+      assert.equal(await page.$('dialog[open]'), null, `${pack}: no password dialog`);
+      assert.deepEqual((await streams(every, base)).streams, [], `${pack}: off`);
+      // and a sold car's switch that is off is disabled again, with the note that it stays off
+      const off = await sw(page, 'c2');
+      assert.deepEqual([off.checked, off.disabled, off.label], [false, true, 'Disabled'], `${pack}: ${JSON.stringify(off)}`);
+      assert.match(await page.$eval('#live-stream', (n) => n.textContent || ''), /stays off/, `${pack}: the note of a stream that is off`);
       assert.deepEqual(errors, []);
       await page.close();
       await every.close();

@@ -21,8 +21,10 @@
 //! whole in the hour it arrived (`ingest::Contacts::arrivals`, kept 7 days and saved with the contacts), and each look
 //! sets the hours of the row's counters to those (a look again, or after a restart, changes nothing). So a day of logs
 //! that the engine works through later (after a stop, or a car that uploads a backlog) is no lump in the hour it was
-//! worked on, and the 24 hour chart shows when the logs came. The logs left out are the errors, in the hour they were
-//! found. (Without upload tokens, the logs worked on are the tries, as the other connections' counters grow.) The
+//! worked on, and the 24 hour chart shows when the logs came. The logs left out are the errors; the server does not
+//! know when each arrived, so each look puts the ones it found on the newest hours (up to now) with logs that are not
+//! errors yet, and the tries stay the logs that arrived (tries, ok and errors add up over any span; only errors with no
+//! log of the week to blame add tries of their own, in the hour they were found). (Without upload tokens, the logs worked on are the tries, as the other connections' counters grow.) The
 //! looks are not left to the pages: the server's upkeep makes one every minute ([`upkeep`]) whether a page is open or
 //! not. A car marked sold has no row (nothing to say about a car that is not in use); its counters age out as any do.
 //!
@@ -918,10 +920,18 @@ pub fn build_for(app: &AppState, day: &Today) -> Value {
             })
         })
         .collect();
+    // a car marked sold has no CAN Bridge row, and no problem of it is listed either (its open one was ended when the
+    // row went away; it is not history anyone needs on a table that has no row of it)
+    let listed: std::collections::HashSet<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+    let problems: Vec<Value> = t
+        .problems_json(now)
+        .into_iter()
+        .filter(|p| p["kind"] != Kind::Smo.word() || p["connection"].as_str().is_some_and(|c| listed.contains(c)))
+        .collect();
     json!({
         "read_ms": now,
         "connections": connections,
-        "problems": t.problems_json(now),
+        "problems": problems,
         "totals": totals,
     })
 }
@@ -1121,6 +1131,8 @@ impl Tracker {
                 Some(k) => st.seen_kinds.insert(r.id.clone(), k.clone()),
                 None => st.seen_kinds.remove(&r.id),
             };
+            // the errors found by this look of a row whose tries are the logs that arrived (placed below)
+            let mut found = 0;
             if let Some(old) = before {
                 let (count, errors) = r.reading.since(&old);
                 let expected = r.reading.expected_since(&old);
@@ -1134,9 +1146,14 @@ impl Tracker {
                 };
                 if count > 0 || expected > 0 || !kinds.is_empty() {
                     let b = st.counters.entry(r.id.clone()).or_default().entry(hour).or_default();
-                    b.count += count;
-                    b.errors += errors;
-                    b.ok += count - errors;
+                    if r.arrivals.is_some() {
+                        // the tries are the arrivals', never added here: the errors go to the hours the logs arrived in
+                        found = errors;
+                    } else {
+                        b.count += count;
+                        b.errors += errors;
+                        b.ok += count - errors;
+                    }
                     b.expected += expected;
                     for (k, n) in kinds {
                         *b.kinds.entry(k).or_default() += n;
@@ -1145,7 +1162,10 @@ impl Tracker {
                 }
             }
             // the logs that arrived are the tries of the hour each arrived in (counted again whole each time, so a
-            // look twice or after a restart adds nothing); an hour with more errors found than logs arrived has them
+            // look twice or after a restart adds nothing). The logs left out were among them, so the errors found by
+            // this look are put on the newest hours up to now with logs that are not errors yet (a log is left out
+            // after it arrived, in a later hour): the tries stay the logs that arrived, and the hours, the day and the
+            // week add up. Only errors with no such log left (none of that week's) add tries of their own.
             if let Some(arrived) = &r.arrivals {
                 let hours = st.counters.entry(r.id.clone()).or_default();
                 let mut changed = false;
@@ -1157,6 +1177,30 @@ impl Tracker {
                         b.ok = count - b.errors;
                         changed = true;
                     }
+                }
+                let mut left = found;
+                for (h, b) in hours.range_mut(..=hour).rev() {
+                    if left == 0 {
+                        break;
+                    }
+                    if !arrived.contains_key(h) {
+                        continue;
+                    }
+                    let take = b.count.saturating_sub(b.errors).min(left);
+                    if take > 0 {
+                        b.errors += take;
+                        b.ok = b.ok.saturating_sub(take);
+                        left -= take;
+                        changed = true;
+                    }
+                }
+                if left > 0 {
+                    // no log of the week to blame: the hour the errors were found in has as many tries as errors
+                    let b = hours.entry(hour).or_default();
+                    b.errors += left;
+                    b.count = b.count.max(b.errors);
+                    b.ok = b.count - b.errors;
+                    changed = true;
                 }
                 st.dirty |= changed;
             }

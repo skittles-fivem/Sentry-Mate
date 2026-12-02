@@ -394,17 +394,67 @@ async fn a_can_bridge_s_uploads_are_counted_in_the_hours_they_arrived_with_no_pa
     assert_eq!((smo["day"]["ok"].clone(), smo["day"]["errors"].clone()), (json!(total + 1), json!(2)), "{smo}");
     assert_eq!(smo["day"]["by_kind"], json!([{ "kind": "failed_check", "count": 2, "link": "/cars/c1/health" }]));
 
-    // more errors than logs arrived in an hour: the tries are not fewer than the errors
+    // more errors than logs arrived in this hour (4 more found, 5 logs arrived, 2 of them errors already): the hour
+    // has no fewer tries than errors, and the one error over goes back to the hour before, whose logs arrived earlier
     m.holes += 4;
     m.holes_by.insert("failed_check".into(), 6);
     engine::records::put_car_meta(t._engine.db(), 1, &m).unwrap();
     web::resources::overview::upkeep(app);
     let n = app.overview.sum("smo:c1", h0, h0 + HOUR_MS - 1);
-    assert_eq!(n, (6, 0, 6), "6 errors, 5 logs arrived: 6 tries, none ok");
+    assert_eq!(n, (5, 0, 5), "5 logs arrived, all 5 left out: 5 tries, none ok");
+    let before = app.overview.sum("smo:c1", h0 - HOUR_MS, h0 - 1);
+    assert_eq!(before, (5, 4, 1), "the sixth error is on the hour before");
+    // the tries are still the logs that arrived (no extra try), the errors all 6, over any span
+    let all = app.overview.sum("smo:c1", h0 - 23 * HOUR_MS, h0 + HOUR_MS - 1);
+    assert_eq!(all, (total + 3, total - 3, 6));
     // and it all survives a save and a start
     app.overview.save(app.now()).unwrap();
     let again = Tracker::open(&app.dir, app.vault.clone());
-    assert_eq!(again.sum("smo:c1", h0 - 23 * HOUR_MS, h0 + HOUR_MS - 1), (total + 4, total - 2, 6));
+    assert_eq!(again.sum("smo:c1", h0 - 23 * HOUR_MS, h0 + HOUR_MS - 1), (total + 3, total - 3, 6));
+}
+
+/// Logs that arrive over several hours and are left out when the engine works through them later (a stop, a backlog)
+/// are errors of the hours they arrived in as far as the server can tell: the hour they were found in, with no logs of
+/// its own, gets no tries, so the day's tries are the logs that arrived and its success rate is the logs that worked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_can_bridge_s_errors_found_in_a_later_hour_are_put_on_the_hours_the_logs_arrived() {
+    let t = setup_with(true).await;
+    let mut admin = t.s.admin().await;
+    let key = "k0000000000000001";
+    let c = t.tokens.as_ref().unwrap().contacts();
+    let app = &t.s.app;
+    let now = app.now();
+    let h0 = now - now % HOUR_MS;
+    // 12 logs arrived 5, 3 and 1 hours ago: 4, 6 and 2; none this hour
+    for (ago, n) in [(5u64, 4u64), (3, 6), (1, 2)] {
+        for i in 0..n {
+            c.log_arrived_at(key, h0 - ago * HOUR_MS + 1_000 + i);
+        }
+    }
+    web::resources::overview::upkeep(app);
+    assert_eq!(app.overview.sum("smo:c1", h0 - 23 * HOUR_MS, h0 + HOUR_MS - 1), (12, 12, 0));
+
+    // the engine works through them and leaves 3 out
+    let mut m = engine::records::CarMeta { decoded: 9, holes: 3, ..Default::default() };
+    m.holes_by.insert("failed_check".into(), 3);
+    engine::records::put_car_meta(t._engine.db(), 1, &m).unwrap();
+    web::resources::overview::upkeep(app);
+    assert_eq!(
+        app.overview.sum("smo:c1", h0, h0 + HOUR_MS - 1),
+        (0, 0, 0),
+        "no log arrived this hour: no try, no error"
+    );
+    // the newest hours with logs take them: 2 logs of the hour before are the 2 first, the third the hour before that
+    assert_eq!(app.overview.sum("smo:c1", h0 - HOUR_MS, h0 - 1), (2, 0, 2));
+    assert_eq!(app.overview.sum("smo:c1", h0 - 3 * HOUR_MS, h0 - 3 * HOUR_MS + HOUR_MS - 1), (6, 5, 1));
+    assert_eq!(app.overview.sum("smo:c1", h0 - 5 * HOUR_MS, h0 - 5 * HOUR_MS + HOUR_MS - 1), (4, 4, 0));
+    let smo = conn(&overview(&mut admin).await, "smo:c1");
+    assert_eq!(
+        (smo["day"]["count"].clone(), smo["day"]["ok"].clone(), smo["day"]["errors"].clone()),
+        (json!(12), json!(9), json!(3)),
+        "{smo}"
+    );
+    assert_eq!(smo["day"]["success_pct"], json!(75.0), "{smo}");
 }
 
 /// A car marked sold has no CAN Bridge row (no state, count or problem on the Connections table), so a quiet bridge
@@ -433,7 +483,7 @@ async fn a_sold_car_has_no_can_bridge_row() {
     let ids: Vec<&str> = o["connections"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["teslamate_mqtt", "teslamate_db", "mqtt", "release_check"]);
     assert_eq!(o["totals"], json!({ "live": 0, "idle": 0, "paused": 0, "off": 4, "problem": 0 }), "{o}");
-    assert_eq!(o["problems"][0]["resolved"], json!(true), "{o}");
+    assert_eq!(o["problems"], json!([]), "no problem of a car with no row is listed: {o}");
 
     // not sold any more: the row is back, and quiet for too long again
     let v = admin.get("/api/v1/cars/c1").await.json()["version"].clone();

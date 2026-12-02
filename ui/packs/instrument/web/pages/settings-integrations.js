@@ -267,10 +267,11 @@ export async function mount(ctx) {
   let carId = extraCar?.id || null;
   if (carMissing) ctx.setQuery({ car: carId });
   // the Live feed tab (?tab=live) and a link to #live-links are gone: a car's Live stream switch is in its CAN Bridge
-  // settings (Settings: Cars), so they go to the page of the car of the address, else the preferred car
+  // settings (Settings: Cars), so an admin goes to the page of the car of the address, else the preferred car (the switch
+  // is the admin's: another account has no such panel there, and stays on this page)
   let wantsLive = ctx.query.tab === 'live';
   try { wantsLive = wantsLive || decodeURIComponent(location.hash.slice(1)) === 'live-links'; } catch { /* no such hash */ }
-  if (wantsLive && carId) {
+  if (wantsLive && carId && ctx.admin) {
     ctx.navigate(`${buildUrl('settings-cars', { car: carId })}#live-stream`, { replace: true });
     return;
   }

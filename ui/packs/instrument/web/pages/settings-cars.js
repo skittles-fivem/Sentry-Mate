@@ -639,7 +639,8 @@ async function mountCar(ctx) {
       const id = `ll-stream-${cid}`;
       const input = h('input', { type: 'checkbox', id, role: 'switch', checked: on, 'aria-label': `Live stream of ${car().name}`,
         onchange: () => setLive(input.checked, input) });
-      if (sold) input.setAttribute('disabled', '');
+      // a sold car's switch can only be turned off: the server refuses turning one on (409 car_sold), not turning one off
+      if (sold && !on) input.setAttribute('disabled', '');
       control = h('div', { class: 'sc-live-row' },
         h('div', { class: 'switch-row si-switch' }, h('span', { class: 'switch' }, input, h('i', { 'aria-hidden': 'true' })),
           h('label', { for: id }, on ? 'Enabled' : 'Disabled')),
@@ -649,7 +650,9 @@ async function mountCar(ctx) {
       side: S.live ? (on ? pill('On', { tone: 'live' }) : pill('Off')) : null },
     h('p', { class: 'note' }, 'While this car\'s live stream is enabled, its CAN Bridge streams its values here as each CAN frame is seen (battery volts and amps, power in and out, the coolant inlets, the motors, the 12 V system, speed and more) with this car\'s upload token, which it already has: nothing to paste. The Stream Deck keys then follow the car within a fraction of a second. Kept in memory only: never stored, never in the history (the logs still upload as before), and never a position. Disabled, the server refuses it; a stream running when it is disabled ends at once.'),
     control,
-    sold ? h('p', { class: 'setting-note' }, icon('lock', 'ico--sm'), ' This car is marked sold, and a sold car is not read: its live stream stays off.') : null));
+    sold ? h('p', { class: 'setting-note' }, icon('lock', 'ico--sm'), on
+      ? ' This car is marked sold, and a sold car is not read: turn its live stream off here. It cannot be turned on again while the car is sold.'
+      : ' This car is marked sold, and a sold car is not read: its live stream stays off.') : null));
   }
 
   async function setLive(on, input) {

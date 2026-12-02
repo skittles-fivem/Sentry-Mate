@@ -1,4 +1,4 @@
-"""A car's live stream (docs/ui-api.md, "Integrations: Live feed"): where its CAN Bridge streams the car's values as
+"""A car's live stream (docs/ui-api.md, "Live stream of a car's CAN Bridge"): where its CAN Bridge streams the car's values as
 each CAN frame is seen. The car's upload token opens it while an admin has the car's live stream on (off by default).
 
 As the real server: a sold car's live stream cannot be turned on (409 `car_sold`; one that is on can be turned off);

@@ -107,4 +107,32 @@ for (const pack of PACKS) {
       await browser.close();
     }
   });
+
+  test(`${pack}: a lump of 31 000 logs beside only a few busy hours does not hide them either`, { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async () => {
+    const browser = await playwright.chromium.launch();
+    const server = await devServer(pack);
+    try {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      // a car that drove 3 hours (60 logs each) and then sent its stored backlog in one hour: 4 hours with any, so the
+      // 90th percentile alone would be the lump itself
+      const counts = Array.from({ length: 24 }, () => 0);
+      counts[18] = counts[19] = counts[20] = 60;
+      counts[21] = 31000;
+      const { got, errors } = await bars(context, server.origin, counts);
+      assert.equal(got.length, 24, JSON.stringify(got));
+      assert.equal(got[21].cls, 'co-sp-bar');
+      assert.equal(got[21].h, SP_H, `${pack}: the lump is full height`);
+      for (const i of [18, 19, 20]) {
+        assert.equal(got[i].cls, 'co-sp-bar', `${pack}: hour ${i}`);
+        assert.ok(got[i].h >= 6 && got[i].h < SP_H, `${pack}: hour ${i} (60 logs) is clearly visible, not a sliver: ${got[i].h}`);
+      }
+      assert.equal(got[18].h, got[20].h, `${pack}: equal hours, equal bars`);
+      for (const i of [0, 10, 22, 23]) assert.deepEqual(got[i], { cls: 'co-sp-zero', h: 1 }, `${pack}: hour ${i}, the flat line`);
+      assert.deepEqual(errors, []);
+      await context.close();
+    } finally {
+      await server.stop();
+      await browser.close();
+    }
+  });
 }

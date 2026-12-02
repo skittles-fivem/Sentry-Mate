@@ -117,11 +117,16 @@ const setAttr = (el, k, v) => { const s = String(v); if (el.getAttribute(k) !== 
 
 // the 24 hours as bars: height by count, an hour with errors in red. The bars are scaled against the 90th percentile of the
 // hours that had any, not against the very busiest hour: a day of logs that all came in one hour (31 000) must not leave
-// every other hour (a few hundred) a sliver. The busiest hours are drawn full height.
+// every other hour (a few hundred) a sliver. With fewer than 10 such hours the 90th percentile is the busiest hour itself, so
+// the scale is also never more than 3 times the median of those hours (a car that drove 3 hours and then sent its stored
+// backlog in one hour). The busiest hours are drawn full height.
 const SP_W = 4, SP_H = 24;
 export function sparkMax(counts) {
   const some = counts.filter((n) => n > 0).sort((a, b) => a - b);
-  return some.length ? Math.max(1, some[Math.ceil(some.length * 0.9) - 1]) : 1;
+  if (!some.length) return 1;
+  const p90 = some[Math.ceil(some.length * 0.9) - 1];
+  const median = some[Math.floor((some.length - 1) / 2)];
+  return Math.max(1, Math.min(p90, 3 * median));
 }
 function spark() {
   const bars = Array.from({ length: 24 }, (_, i) => svg('rect', { x: i * SP_W + 0.5, y: SP_H - 1, width: SP_W - 1, height: 1, class: 'co-sp-zero' }));

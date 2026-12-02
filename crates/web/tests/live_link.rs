@@ -221,7 +221,7 @@ async fn an_admin_of_some_cars_sees_and_switches_only_their_cars_live_streams() 
 async fn an_older_live_links_token_and_the_file_of_the_links_open_nothing() {
     let p = port().await;
     let mut admin = p.s.admin().await;
-    // a server that an older version made links on: its file stays in the data folder, and is never read
+    // a server that an older version made links on: its file is in the data folder, and is never read
     let file = p.s.dir.path().join("data/web/live-links.sealed");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, b"not a sealed file").unwrap();
@@ -242,8 +242,14 @@ async fn an_older_live_links_token_and_the_file_of_the_links_open_nothing() {
     assert!(matches!(r.status, 404 | 405), "{} {}", r.status, r.text());
     let r = admin.delete(&format!("{BASE}/c1"), Value::Null).await;
     assert!(matches!(r.status, 404 | 405), "{} {}", r.status, r.text());
-    assert!(file.exists(), "the old file is left alone");
+    // none of the routes read, rewrote or took it away
+    assert!(file.exists(), "the routes leave the old file alone");
     assert_eq!(std::fs::read(&file).unwrap(), b"not a sealed file");
+    // the server takes it away when it starts (src/main.rs calls this, not on a server whose data moved away)
+    web::resources::live_link::forget_old_links(&p.s.app);
+    assert!(!file.exists(), "the old file is taken away at start");
+    // and the streams are as they were
+    assert_eq!(streams(&admin.get(BASE).await.json()), vec!["c1"]);
 }
 
 /// A sold car is not read, so its live stream cannot be turned on (409 `car_sold`, nothing saved); one that was on when
