@@ -100,6 +100,25 @@ fn the_script_keeps_to_its_rules() {
         page.contains(&format!("export const BUILD_META = '{}';", web::packs::index::BUILD_META)),
         "build.js BUILD_META"
     );
+    // an immutable file may come from the browser's own cache with the build it was first fetched from: the worker
+    // takes the server's build from no file under /_v/
+    let asset = &js[js.find("async function asset").unwrap()..];
+    let asset = &asset[..asset.find("\nasync function file").unwrap()];
+    assert!(!asset.contains("noteBuild"), "{asset}");
+    let warm = &js[js.find("async function warm").unwrap()..];
+    let warm = &warm[..warm.find("\n/* ---").unwrap()];
+    assert!(!warm.contains("noteBuild"), "{warm}");
+    // tabs drawn from a page kept under the older cache names are loaded again once, when this worker takes over
+    let activate = &js[js.find("'activate'").unwrap()..];
+    let activate = &activate[..activate.find("\nself.addEventListener('message'").unwrap()];
+    assert!(
+        activate.contains("name.startsWith('sm-shell-') && !CURRENT.includes(name)")
+            && activate.contains("await self.clients.claim();")
+            && activate.contains("if (handedOver) await loadAgain();")
+            && activate.contains("self.clients.matchAll({ type: 'window' })")
+            && activate.contains("tab.navigate(u.href)"),
+        "{activate}"
+    );
     // API answers stay in memory: the function that keeps them never opens Cache Storage
     let remember = &js[js.find("async function remember").unwrap()..];
     let remember = &remember[..remember.find("\nfunction ").unwrap()];

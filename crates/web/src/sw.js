@@ -6,10 +6,12 @@
 //   The network first (the kept copy only when it fails) for a full load past the cache (the page's `?_fresh=`,
 //   ui/shared/build.js reloadPage) and when the kept copy is of another build than the server was last seen to
 //   run (X-Sentry-Mate-Build of any answer): after an update the page that runs is the new one.
-// - The build: every answer from the network says which build the server runs. Once one names another build than
+// - The build: every answer from the network says which build the server runs, except a file under /_v/ (the
+//   browser's own cache may answer it, with the build it was fetched from). Once one names another build than
 //   the kept page's, the kept page goes (the next load asks the network), so a server update never leaves an old
 //   page kept. The page itself names its build too, and loads itself again once when it was drawn from an older
-//   copy (ui/shared/build.js).
+//   copy (ui/shared/build.js). When this worker replaces one that kept a page under other cache names, the tabs
+//   open then (drawn from that page) are loaded again in full once.
 // - Files under /_v/<version>/: the kept copy first; they never change. Only an answer the server says is that
 //   version's own file (`immutable`) is kept: an older version's address gives the current file, `no-cache`, which
 //   is never kept under the old address. Once a new page names another version,
@@ -64,10 +66,28 @@ self.addEventListener('install', () => { self.skipWaiting(); });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {
-    for (const name of await caches.keys()) if (!CURRENT.includes(name)) await caches.delete(name);
+    const names = await caches.keys();
+    // a page kept by an older worker (renamed caches): the tabs open now were drawn from it
+    const handedOver = names.some((name) => name.startsWith('sm-shell-') && !CURRENT.includes(name));
+    for (const name of names) if (!CURRENT.includes(name)) await caches.delete(name);
     await self.clients.claim();
+    if (handedOver) await loadAgain();
   })());
 });
+
+// The tabs open while an older worker's kept page goes are loaded again in full, past the cache (they run that
+// old page, and the files kept for it went with its caches): once, when the update that renames the caches arrives.
+async function loadAgain() {
+  let tabs = [];
+  try { tabs = await self.clients.matchAll({ type: 'window' }); } catch { /* none */ }
+  for (const tab of tabs) {
+    try {
+      const u = new URL(tab.url);
+      u.searchParams.set(FRESH, Date.now().toString(36));
+      await tab.navigate(u.href);
+    } catch { /* a tab that can't be loaded again: it stays */ }
+  }
+}
 
 self.addEventListener('message', (event) => {
   const type = event.data && event.data.type;
@@ -179,8 +199,9 @@ async function asset(event, req, url) {
     if (hit) return hit;
   } catch { /* no cache: the network */ }
   const gen = generation;
+  // (no noteBuild here: the browser's own cache may answer an immutable file, and that answer names the build it
+  // was first fetched from, not the one the server runs now)
   const res = await fetch(req);
-  noteBuild(event, res);
   if (lasting(res)) event.waitUntil(keepFile(key, res.clone(), gen));
   return res;
 }

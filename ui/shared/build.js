@@ -15,7 +15,10 @@
 // build loads the address in full once, past the cache (FRESH_PARAM: the service worker then asks the network
 // first), so the new interface runs. A load for the same two builds is not made again within RELOAD_WINDOW_MS
 // (sessionStorage): a copy that stays old (a proxy's cache, say) never makes the tab load again and again; without
-// storage the tab can't tell, and loads nothing by itself.
+// storage the tab can't tell, and loads nothing by itself. The same guard holds for the first page the router loads
+// while the tab is still starting (that load comes after the first API answers, so it would send a copy that stays
+// old round again); once the first page is drawn or the person did something, the next page (loadPage, below) is
+// loaded in full once per click, with or without storage, and never imported into the old page.
 //
 // A tab open across an update still has the old modules in memory, and a page module it imports now comes from
 // the new build: the two may not fit (an export that moved). So the routers load a page with loadPage():
@@ -102,7 +105,7 @@ export function observeBuild(value) {
 }
 
 /**
- * Whether the tab may load its address in full for the build the server runs now. A page that took its build from
+ * Whether the tab may load its address in full by itself, while starting (on the first answer, or for the first page the router loads), for the build the server runs now. A page that took its build from
  * an answer always may (its next document learns the build again). A page that names its own build may once per
  * pair of builds within RELOAD_WINDOW_MS, and not at all without storage: a document that comes back the same old
  * build never loads again and again.
@@ -208,7 +211,7 @@ export async function loadPage(load, { href = globalThis.location?.href, fetch =
   watchBuild();
   // a tab that heard nothing from the server for a while asks first (the update may have come in the meantime)
   if (latest !== null && Date.now() - seenAt > STALE_MS) await Promise.race([checkBuild(), new Promise((r) => setTimeout(r, CHECK_WAIT_MS))]);
-  if (buildChanged() && href && mayLoadForBuild()) { reloadPage(href); return never(); }
+  if (buildChanged() && href && (!starting() || mayLoadForBuild())) { reloadPage(href); return never(); }
   return Promise.resolve().then(load).then((mod) => {
     const st = storage();
     try { if (st?.getItem(RETRY_KEY)) st.removeItem(RETRY_KEY); } catch { /* no storage: nothing to forget */ }

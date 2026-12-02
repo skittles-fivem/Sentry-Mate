@@ -129,6 +129,9 @@ function worker() {
   const listeners = {};
   const caches = fakeCaches();
   const asked = [];
+  // the windows open while the worker takes over (matchAll), and the addresses it loaded them with (navigate)
+  const tabs = [];
+  const navigated = [];
   let answer = () => { throw new TypeError('offline'); };
   const fetch = async (req) => {
     const url = typeof req === 'string' ? new URL(req, ORIGIN).href : req.url;
@@ -139,7 +142,10 @@ function worker() {
     location: new URL(`${ORIGIN}/sw.js`),
     addEventListener: (t, f) => { listeners[t] = f; },
     skipWaiting: () => {},
-    clients: { claim: async () => {} },
+    clients: {
+      claim: async () => {},
+      matchAll: async (o) => (o && o.type === 'window' ? tabs.map((url) => ({ url, navigate: async (to) => { navigated.push([url, to]); } })) : []),
+    },
   };
   vm.runInNewContext(SCRIPT, { self, caches, fetch, Response, Headers, URL, Date, Promise, Map, Set, String, Math, console });
   const dispatch = async (type, init) => {
@@ -154,8 +160,9 @@ function worker() {
   const request = (path, { method = 'GET', mode = 'cors', headers = {} } = {}) =>
     ({ url: `${ORIGIN}${path}`, method, mode, headers: new Headers(headers) });
   return {
-    caches, asked,
+    caches, asked, tabs, navigated,
     set answer(f) { answer = f; },
+    activate: () => dispatch('activate', {}),
     go: (path, o) => dispatch('fetch', { request: request(path, o) }),
     message: (data) => dispatch('message', { data, ports: [] }),
   };
@@ -283,6 +290,60 @@ test('an answer naming another build drops a kept page of the old build; a kept 
   await (await w.caches.open('sm-shell-v2')).put('/', basic(built('aaa', 'b1')));
   w.answer = () => { throw new TypeError('offline'); };
   assert.match(await (await w.go('/cars/c1', nav)).text(), /_v\/aaa/, 'offline: the kept page, whatever its build');
+});
+
+test('an immutable file the browser\'s own cache answers does not tell the worker which build the server runs', async () => {
+  const w = worker();
+  w.answer = () => built('bbb', 'b2');
+  await w.go('/', nav);
+  await w.message({ type: 'sentry-mate:warm' });
+  await settle();
+  assert.ok(w.caches.store.get('sm-shell-v2').size, 'the page of b2 is kept');
+  // a tab still on b1 imports a file the worker has not kept: the browser's cache answers with the build it was fetched from
+  w.answer = (url) => (url.includes('/_v/')
+    ? new Response('old file', { headers: { 'Content-Type': 'text/javascript', 'Cache-Control': 'public, max-age=31536000, immutable', 'X-Sentry-Mate-Build': 'b1' } })
+    : built('bbb', 'b2'));
+  assert.equal(await (await w.go('/_v/aaa/pages/old.js')).text(), 'old file');
+  await settle();
+  assert.ok(w.caches.store.get('sm-shell-v2').size, 'the kept page of b2 stays');
+  // and the server's build is still b2: the kept page of b2 is drawn at once
+  assert.match(await (await w.go('/cars/c1', nav)).text(), /_v\/bbb/);
+  // an answer that is the network's own (the API) still tells it
+  w.answer = (url) => (url.includes('/api/') ? json({ ok: 1 }, { 'X-Sentry-Mate-Build': 'b3' }) : built('ccc', 'b3'));
+  await w.go('/api/v1/cars');
+  await settle();
+  assert.equal(w.caches.store.get('sm-shell-v2').size, 0, 'the page of b2 went when the API named b3');
+});
+
+test('a worker that replaces one with other cache names loads the open tabs again once, past the cache', async () => {
+  const w = worker();
+  for (const name of ['sm-shell-v1', 'sm-assets-v1', 'other']) await w.caches.open(name);
+  await (await w.caches.open('sm-shell-v1')).put('/', html('old'));
+  w.tabs.push(`${ORIGIN}/settings/integrations?tab=x#keys`, `${ORIGIN}/cars/c1`);
+  await w.activate();
+  assert.ok(!w.caches.store.has('sm-shell-v1') && !w.caches.store.has('sm-assets-v1') && !w.caches.store.has('other'), 'the old caches went');
+  assert.equal(w.navigated.length, 2, 'each open tab is loaded again');
+  const [from, to] = w.navigated[0];
+  assert.equal(from, `${ORIGIN}/settings/integrations?tab=x#keys`);
+  const u = new URL(to);
+  assert.equal(u.pathname, '/settings/integrations');
+  assert.equal(u.searchParams.get('tab'), 'x', 'the same address');
+  assert.ok(u.searchParams.get('_fresh'), 'past the cache (the network first)');
+  assert.equal(u.hash, '#keys');
+  // the load goes to the network: this worker keeps no page yet
+  w.answer = () => built('bbb', 'b2');
+  assert.match(await (await w.go('/settings/integrations?_fresh=k1', nav)).text(), /_v\/bbb/);
+});
+
+test('a first install, or a worker with the same cache names, loads no open tab again', async () => {
+  const w = worker();
+  w.tabs.push(`${ORIGIN}/cars/c1`);
+  await w.activate();
+  assert.deepEqual(w.navigated, [], 'nothing was kept by an older worker');
+  for (const name of ['sm-shell-v2', 'sm-assets-v2', 'other']) await w.caches.open(name);
+  await w.activate();
+  assert.deepEqual(w.navigated, [], 'the kept page is of this worker\'s own rules');
+  assert.ok(w.caches.store.has('sm-shell-v2') && w.caches.store.has('sm-assets-v2'));
 });
 
 test('API reads: the network first, the last answer in memory for a stale-ok read and offline', async () => {

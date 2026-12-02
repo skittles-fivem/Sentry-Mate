@@ -151,9 +151,22 @@ test('a page drawn from a copy of an older build loads itself in full once while
   const loc2 = fakeLocation('https://sm.example/settings/integrations', t);
   again.observeBuild('new1new1new1new1');
   assert.equal(loc2.replaced.length, 0);
+  // the first page the router loads while starting: as a module (a load again would only bring the old copy back, in a loop)
   const mod = { mount() {} };
-  assert.equal(await again.loadPage(async () => mod), mod, 'and its pages load as modules, as before');
+  assert.equal(await again.loadPage(async () => mod), mod, 'the first page loads as a module, as before');
   assert.equal(loc2.replaced.length, 0);
+  // once it is drawn, the next page the person asks for is loaded in full (once per click: the guard is for the
+  // load by itself only), never imported into the old page, so the two builds don't mix
+  again.firstPageDrawn();
+  let imported = false;
+  again.loadPage(async () => { imported = true; return {}; });
+  await flush();
+  assert.equal(imported, false, 'not imported into the old page');
+  assert.equal(loc2.replaced.length, 1, 'the page asked for loads in full');
+  assert.ok(new URL(loc2.replaced[0]).searchParams.get(again.FRESH_PARAM));
+  again.loadPage(async () => ({}));
+  await flush();
+  assert.equal(loc2.replaced.length, 2, 'and again for the next click, within the minute too');
 });
 
 test('a page that names its build waits for the next page once it is drawn or the person did something', async (t) => {
@@ -180,8 +193,19 @@ test('without storage a page that names its build loads nothing by itself (it co
   t.after(() => Object.defineProperty(globalThis, 'sessionStorage', desc));
   b.observeBuild('new5new5new5new5');
   assert.equal(loc.replaced.length, 0);
+  // the first page the router loads while starting: a module (it could not tell it already loaded for these builds)
   const mod = {};
   assert.equal(await b.loadPage(async () => mod), mod);
+  assert.equal(loc.replaced.length, 0);
+  // but once the first page is drawn, the next page the person asks for loads in full, as it does with storage:
+  // a tab open across an update never imports a page module of the new build into the old page
+  b.firstPageDrawn();
+  let imported = false;
+  b.loadPage(async () => { imported = true; return {}; });
+  await flush();
+  assert.equal(imported, false);
+  assert.equal(loc.replaced.length, 1);
+  assert.equal(new URL(loc.replaced[0]).pathname, '/cars/c1/health');
 });
 
 test('the words of a page that could not load', () => {
