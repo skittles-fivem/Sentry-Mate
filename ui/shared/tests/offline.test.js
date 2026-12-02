@@ -1,4 +1,4 @@
-// Tests for offline.js (registering and clearing the service worker) and for the worker itself
+﻿// Tests for offline.js (registering and clearing the service worker) and for the worker itself
 // (crates/web/src/sw.js, the script the server serves at /sw.js), run against stand-ins for the browser.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -356,7 +356,7 @@ test('a worker that replaces one with other cache names loads no tab itself: it 
   assert.ok(!w.caches.store.has('sm-shell-v1') && !w.caches.store.has('sm-assets-v1') && !w.caches.store.has('other'), 'the old caches went');
   assert.deepEqual(w.navigated, [], 'no window is loaded from the worker, in front or not');
   assert.deepEqual(
-    w.posted,
+    JSON.parse(JSON.stringify(w.posted)), // plain objects: the messages come from the worker's own realm
     [
       [`${ORIGIN}/cars/c1`, { type: 'sentry-mate:updated' }],
       [`${ORIGIN}/settings/integrations?tab=x#keys`, { type: 'sentry-mate:updated' }],
@@ -373,10 +373,10 @@ test('a first install, or a worker with the same cache names, tells no open tab'
   const w = worker();
   w.tabs.push({ url: `${ORIGIN}/cars/c1`, visibilityState: 'visible' });
   await w.activate();
-  assert.deepEqual([w.navigated, w.posted], [[], []], 'nothing was kept by an older worker');
+  assert.deepEqual(JSON.parse(JSON.stringify([w.navigated, w.posted])), [[], []], 'nothing was kept by an older worker');
   for (const name of ['sm-shell-v2', 'sm-assets-v2', 'other']) await w.caches.open(name);
   await w.activate();
-  assert.deepEqual([w.navigated, w.posted], [[], []], 'the kept page is of this worker\'s own rules');
+  assert.deepEqual(JSON.parse(JSON.stringify([w.navigated, w.posted])), [[], []], 'the kept page is of this worker\'s own rules');
   assert.ok(w.caches.store.has('sm-shell-v2') && w.caches.store.has('sm-assets-v2'));
 });
 

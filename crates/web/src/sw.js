@@ -1,4 +1,4 @@
-// Sentry Mate · the service worker. The server serves it at /sw.js (crates/web/src/sw.rs), scope /. Every UI pack
+﻿// Sentry Mate Â· the service worker. The server serves it at /sw.js (crates/web/src/sw.rs), scope /. Every UI pack
 // registers it (ui/shared/offline.js) once its first page is drawn.
 //
 // - The page (index.html: a GET navigation of this site that is no file, not /api/, /_v/ or /original): the kept
@@ -212,7 +212,7 @@ async function asset(event, req, url) {
     if (hit) return hit;
   } catch { /* no cache: the network */ }
   const gen = generation;
-  // (no noteBuild here: the browser's own cache may answer an immutable file, and that answer names the build it
+  // (the browser's own cache may answer an immutable file, and that answer names the build it
   // was first fetched from, not the one the server runs now)
   const res = await fetch(req);
   if (lasting(res)) event.waitUntil(keepFile(key, res.clone(), gen));
