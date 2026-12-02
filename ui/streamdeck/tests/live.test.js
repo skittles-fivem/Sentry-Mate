@@ -55,7 +55,7 @@ function harness() {
   return { p, sent, asked, streams, waits };
 }
 
-test('a live key\'s dot flips each time its value changes, stays when it does not, and LIVE goes when the stream is not live', async () => {
+test('a live key\'s LIVE dot stays steady as its value changes, and LIVE goes when the stream is not live', async () => {
   const k = harness();
   k.p.onMessage({ event: 'didReceiveGlobalSettings', payload: { settings: LINK } });
   k.p.onMessage({ event: 'willAppear', context: 'a', payload: { settings: { stat: 'batteryInletTemp' } } });
@@ -63,14 +63,16 @@ test('a live key\'s dot flips each time its value changes, stays when it does no
   const dot = () => (/<circle[^>]*fill="none"/.test(images(k.sent).at(-1)) ? 'o' : '●');
   k.streams[0].on.onNow(answer(24));
   const first = dot();
+  assert.equal(first, '●', 'a solid dot');
   assert.match(images(k.sent).at(-1), />LIVE</);
   k.streams[0].on.onNow(answer(25));
-  assert.notEqual(dot(), first, 'flipped on a new value');
-  const second = dot(); const n = k.sent.length;
+  assert.equal(dot(), first, 'same dot on a new value');
+  const n = k.sent.length;
   k.streams[0].on.onNow(answer(25));
   assert.equal(k.sent.length, n, 'the same value: not redrawn');
   k.streams[0].on.onNow(answer(26));
-  assert.notEqual(dot(), second, 'flipped again');
+  assert.equal(dot(), first, 'same dot on the next value');
+  for (let v = 30; v < 40; v++) { k.streams[0].on.onNow(answer(v)); assert.equal(dot(), first, 'steady across many updates'); }
   // the server says the values are the Now's again (the car's stream stopped): no LIVE
   k.streams[0].on.onNow(answer(26, { live: false }));
   assert.doesNotMatch(images(k.sent).at(-1), /LIVE|<circle/);

@@ -394,10 +394,10 @@ function parts(s) {
 
 /**
  * The key's picture: the stat's name, its value big, its unit and age small. A `live` key (its values stream from the
- * car) says LIVE at its foot with a dot, filled or hollow by `pulse`, which flips each time its value changes, and a
- * full border: so a live key is told from one showing the logs' values, and its activity can be seen.
+ * car) says LIVE at its foot with a steady filled dot (it does not change with the values, so a key updated up to ten times
+ * a second does not blink) and a full border: so a live key is told from one showing the logs' values.
  */
-function picture({ title, value, unit, foot, dim, warn, error, ink, live = false, pulse = false }) {
+function picture({ title, value, unit, foot, dim, warn, error, ink, live = false }) {
   const v = String(value);
   const size = v.length <= 3 ? 54 : v.length <= 5 ? 42 : v.length <= 7 ? 32 : v.length <= 9 ? 26 : 21;
   const color = error ? INK.danger : warn ? INK.warm : dim ? INK.text3 : ink || INK.text;
@@ -411,7 +411,7 @@ function picture({ title, value, unit, foot, dim, warn, error, ink, live = false
     <text x="72" y="${unit ? 86 : 91}" text-anchor="middle" font-family="${font}" font-weight="600" font-size="${size}" fill="${color}">${esc(v)}</text>
     ${unit ? `<text x="72" y="111" text-anchor="middle" font-family="${font}" font-size="17" fill="${INK.text2}">${esc(unit)}</text>` : ''}
     ${live
-    ? `<circle cx="53" cy="128.5" r="4.5" fill="${pulse ? INK.live : 'none'}" stroke="${INK.live}" stroke-width="1.6"/>
+    ? `<circle cx="53" cy="128.5" r="4.5" fill="${INK.live}" stroke="${INK.live}" stroke-width="1.6"/>
     <text x="62" y="133" font-family="${font}" font-weight="700" font-size="13" letter-spacing="1" fill="${INK.live}">LIVE</text>`
     : `<text x="72" y="133" text-anchor="middle" font-family="${font}" font-size="13" fill="${error ? INK.danger : INK.text3}">${esc(foot)}</text>`}
   </svg>`;
@@ -482,7 +482,6 @@ function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, s
   let pause = 1000; // before the next try after a failed one
   let retry = null;
   const drawn = new Map(); // context -> the picture last sent: a key is redrawn only when it changes
-  const beat = new Map(); // context -> { value, pulse }: a live key's dot flips each time its value changes
 
   const keyOf = (action, settings) => (action === WC_ACTION
     ? { wc: true, connector: String(settings?.connector || ''), value: settings?.value || 'power' }
@@ -493,12 +492,6 @@ function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, s
     const k = keys.get(context);
     if (!k) return;
     const face = k.wc ? wallConnectorFace(cfg, k, lastWc) : keyFace(cfg, k.stat || 'battery', last);
-    if (face.live) {
-      const b = beat.get(context) || { value: null, pulse: false };
-      const shown = `${face.value} ${face.unit}`;
-      if (shown !== b.value) beat.set(context, { value: shown, pulse: !b.pulse });
-      face.pulse = beat.get(context).pulse;
-    } else beat.delete(context);
     const image = picture(face);
     if (drawn.get(context) === image) return;
     drawn.set(context, image);

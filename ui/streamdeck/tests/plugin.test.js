@@ -126,14 +126,15 @@ test('a key shows the stat\'s name, its value big, its unit and age small', () =
   assert.equal(plugin.keyFace(cfg, 'speed', { data: { stats: {}, at_ms: null } }).foot, 'no data yet');
 });
 
-test('a live key says LIVE with a dot that flips as its value changes; a key from the logs does not', () => {
+test('a live key says LIVE with a steady dot; a key from the logs does not', () => {
   const cfg = { server: 'https://sentry.example', token: 't' };
   const live = plugin.keyFace(cfg, 'range', { data: { ...NOW, live: true } });
   assert.equal(live.live, true);
   assert.equal(live.foot, 'LIVE');
   const svg = (face) => decodeURIComponent(plugin.picture(face));
-  assert.match(svg({ ...live, pulse: true }), /<circle[^>]*fill="#3FE0D0"/);
-  assert.match(svg({ ...live, pulse: false }), /<circle[^>]*fill="none"/);
+  assert.match(svg(live), /<circle[^>]*fill="#3FE0D0"/);
+  assert.doesNotMatch(svg(live), /<circle[^>]*fill="none"/);
+  assert.equal(svg({ ...live, pulse: true }), svg(live), 'no pulse: the dot does not depend on the values');
   assert.match(svg(live), />LIVE</);
   assert.doesNotMatch(svg(plugin.keyFace(cfg, 'range', { data: NOW })), /LIVE|<circle/);
   // a stale answer is never shown as live

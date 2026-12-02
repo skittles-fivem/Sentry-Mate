@@ -23,7 +23,8 @@ cars) is not offered and its key says `connector?`
   time a stat's text changes, at most ten a second, so while the car's live link streams a key follows each CAN frame;
   opened again when the server ends it, after a growing pause when it fails), one request for every car key against a
   server without it, one for every Wall Connector key, the pinned TLS check before the token is sent, and the keys'
-  pictures (a key is redrawn only when its picture changes). It also lists the connectors on the link for
+  pictures (a key is redrawn only when its picture changes; a live key says LIVE with a steady dot and
+  full border, which do not change with the values, so a key updated ten times a second does not blink). It also lists the connectors on the link for
   the key settings (the settings page cannot trust the server's own certificate; the plugin can, by the pin).
 - `pi.html`, `pi.js`: a key's settings (a car key's stat; a Wall Connector key's connector and value; the link,
   units, car and how often for every key).
