@@ -7,7 +7,7 @@
 import * as state from '../shared/state.js';
 import { tyreView, tyresTitle } from '../shared/tyres.js';
 import { h, svg, replace, redraw, cover, cssVar, quantity, steady } from '../shared/dom.js';
-import { format, getUnits, onUnitsChange, unitLabel, convert } from '../shared/units.js';
+import { format, getUnits, onUnitsChange, unitLabel, convert, rangeLabel } from '../shared/units.js';
 import { formatTime, formatDate, formatDateTime, zoneName, buckets } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
@@ -821,7 +821,6 @@ export async function mount(ctx) {
     const from = p.from_ms ?? (ctx.api.now() - 86400000), to = p.to_ms;
     const rk = getUnits().range === 'ideal' ? 'ideal_range_km' : 'range_km';
     const qs = { from_ms: from, to_ms: to };
-    const ideal = rk === 'ideal_range_km';
     const reads = windowReads(ctx);
     // a read that failed is said as that, never shown as "there is none"
     let chargesErr = null;
@@ -858,7 +857,7 @@ export async function mount(ctx) {
         h('span', { class: 'faint' }, 'Updates by itself when a drive, charge or parked spell starts or ends.')),
       panel({ title: 'Summary', icon: 'stats' }, summary),
       panel({ title: 'Battery', icon: 'battery', cover: ['overview.chart.charge_level', 'overview.control.shared_crosshair', 'overview.chart.legend_toggle'],
-        side: h('span', { class: 'row' }, srcMark(series, { short: true }), csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'battery', p.preset), series.t_ms.map((t, i) => ({ t, soc: series.values.soc_pct?.[i], usable: series.values.usable_soc_pct?.[i], range: series.values[rk]?.[i], state: series.state?.[i] })), [timeColumn('Time', 't', tz), column('Battery', 'soc', 'percent'), column('Usable', 'usable', 'percent'), column(ideal ? 'Ideal range' : 'Rated range', 'range', 'range'), column('State', 'state')]) }),
+        side: h('span', { class: 'row' }, srcMark(series, { short: true }), csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'battery', p.preset), series.t_ms.map((t, i) => ({ t, soc: series.values.soc_pct?.[i], usable: series.values.usable_soc_pct?.[i], range: series.values[rk]?.[i], state: series.state?.[i] })), [timeColumn('Time', 't', tz), column('Battery', 'soc', 'percent'), column('Usable', 'usable', 'percent'), column(rangeLabel(), 'range', 'range'), column('State', 'state')]) }),
           h('a', { class: 'panel-link', href: ctx.link('battery'), cover: 'overview.link.charge_level' }, 'Battery', icon('chev-r', 'ico--sm'))) },
       battLegend, battEl, h('p', { class: 'note' }, 'Shaded blue: asleep (the battery holds). Grey: unknown, no log; the lines break there.', series.sources?.length > 1 ? ` Points: ${series.source_label}. Where SMO has data its seconds are used; the Tesla API only fills what SMO lacks.` : '')),
       panel({ title: 'Charging', icon: 'bolt', cover: ['overview.chart.charging_details.power', 'overview.chart.charging_details.energy', 'overview.chart.charging_details.ac_current', 'overview.chart.charging_details.ac_voltage', 'overview.chart.charging_details.battery_heater'],
