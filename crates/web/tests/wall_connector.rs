@@ -1824,6 +1824,54 @@ async fn the_car_found_before_is_not_the_car_when_its_own_charge_at_the_place_is
     w.svc.stop();
 }
 
+/// A charge split by a restart whose first part is not in the db (the car's charge covers the second part alone, its
+/// pack energy far below the wall's for the whole session) says nothing against the car found for the session before:
+/// the pack's energy is short because a part is missing, so the car found is still the car, with that charge. A charge
+/// that begins with the session and still has too little of its energy is evidence against it, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_car_found_before_is_the_car_when_the_first_part_of_its_split_charge_is_missing() {
+    const H: u64 = 3_600_000;
+    let w = world().await;
+    let home = add_home(&w);
+    let a = format!("c{}", w.car);
+    let day = (accounts::system_clock())() - 3 * H;
+    let c = w
+        .svc
+        .add(wallconnector::Draft {
+            name: "Garage".into(),
+            host: "127.0.0.1".into(),
+            cars: vec![],
+            place: Some(home.id),
+        })
+        .unwrap();
+    // 2 hours, 15 kWh from the wall; an earlier upkeep wrote the car down for it
+    w.svc.store().put_session(&wall_session_at(&c.id, day, 2, 15.0, 32.0)).unwrap();
+    assert!(w.svc.note_auto(&c.id, day, w.car).unwrap());
+    // its charge is the second hour only (the first part was lost with the restart): 2 kWh into the pack
+    w.db.upsert(w.car, &[home_charge(w.car, home.id, day + H, 1, 2.0)]).unwrap();
+    let mut admin = w.s.admin().await;
+    let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - H, day + 6 * H);
+    for _ in 0..2 {
+        assert_eq!(
+            picks(&mut admin, &q).await,
+            vec![(day, json!(a), json!("auto"), Value::Null)],
+            "the car found before is kept over a charge that lacks the first part of the session"
+        );
+    }
+    let item = admin.get(&q).await.json()["items"][0].clone();
+    assert_eq!(item["pack_kwh"], 2.0, "{item}");
+    assert_eq!(item["charge"], json!((day + H).to_string()), "{item}");
+    // the same figures with the charge beginning with the session: it is evidence against the car, as before
+    w.db.delete::<model::Charge>(w.car, &[day + H]).unwrap();
+    w.db.upsert(w.car, &[home_charge(w.car, home.id, day, 1, 2.0)]).unwrap();
+    assert_eq!(
+        picks(&mut admin, &q).await,
+        vec![(day, Value::Null, json!("unknown"), json!("no_charge"))],
+        "a charge that begins with the session and is not enough for it is not a missing part"
+    );
+    w.svc.stop();
+}
+
 /// A connector that stays out of reach after a restart keeps the session the store held open as its status (it was
 /// read a minute before the restart), but the cars charging now are laid over it only while the connector's reading
 /// of it is current: later, no car's Now says who is on it, and none is written down for it (a car charging while the

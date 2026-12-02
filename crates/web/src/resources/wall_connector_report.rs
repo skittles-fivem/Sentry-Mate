@@ -193,13 +193,16 @@ struct Case {
     /// Enough to be the one on it ([`STRONG_COVER_HERE`], [`STRONG_COVER_UNKNOWN`]): a weak case is never picked,
     /// even alone (a car that unplugged just before, or charged where it is not known, is not the one).
     strong: bool,
+    /// A weak case whose weakness may come from a part of the car's charging that is missing (see [`lacks_a_part`]):
+    /// it says nothing against the car found for the session before.
+    partial: bool,
 }
 
 impl Case {
     /// The car found for the session before, with nothing but that to say for it (no charge, nor live values, tells
     /// it now): its place is not known and it ranks last.
     fn prior(car: CarId) -> Case {
-        Case { car, charge: None, charges: Vec::new(), at: At::Unknown, score: 0.0, strong: true }
+        Case { car, charge: None, charges: Vec::new(), at: At::Unknown, score: 0.0, strong: true, partial: false }
     }
 }
 
@@ -290,10 +293,24 @@ fn cases(s: &Session, all: &[Session], chs: &[(Charge, At)], cars: &[CarId]) -> 
             }
         };
         let score = cover + power.unwrap_or(0.5) + energy.unwrap_or(0.5);
+        let partial = !strong
+            && cover >= if at == At::Here { STRONG_COVER_HERE } else { STRONG_COVER_UNKNOWN }
+            && wall.is_some_and(|w| {
+                let first = mine.iter().map(|x| x.0.start_ms).min().unwrap_or(s.start_ms);
+                lacks_a_part(w * 0.9 * part, pack, s.start_ms, first)
+            });
         let charges = mine.iter().map(|x| x.0.clone()).collect();
-        out.push(Case { car, charge: Some((*best).clone()), charges, at, score, strong });
+        out.push(Case { car, charge: Some((*best).clone()), charges, at, score, strong, partial });
     }
     out
+}
+
+/// Whether a car's charging may lack a part: the pack took less than the wall gave (`expected`, the wall's energy less
+/// its losses, for the time the pack has an energy for) and its charges begin later than the session by more than the
+/// clocks' skew (a charge split by a restart whose first part is not in the db: the car's charge covers the second
+/// part alone). Then the pack's energy being unlike the wall's tells nothing against the car.
+fn lacks_a_part(expected: f64, pack: f64, session_start: u64, first_charge_start: u64) -> bool {
+    pack > 0.0 && pack < expected && first_charge_start > session_start.saturating_add(SKEW_MS)
 }
 
 /// The cars charging now, from their live values: AC, not at another place than the connector's, with how alike
@@ -330,6 +347,7 @@ fn live_cases(e: &Engine, place: Option<&model::Place>, power_kw: Option<f64>, c
             at: here,
             score: 1.0 + power.unwrap_or(0.5) * 2.0,
             strong,
+            partial: false,
         });
     }
     out
@@ -346,13 +364,19 @@ fn live_cases(e: &Engine, place: Option<&model::Place>, power_kw: Option<f64>, c
 /// ([`settle`]), so that it never takes a car from a session that evidence tells it for. Evidence that tells one
 /// car, or a clear best, changes it. A charge of that car that belongs to the session yet is not enough for it (a weak
 /// case: it shares too little, or its energy is unlike the wall's) is evidence against it, not an absence of
-/// evidence: then the car found before is not the car either.
+/// evidence: then the car found before is not the car either, unless the weakness may come from a part of that car's
+/// charging that is missing ([`lacks_a_part`], a charge split by a restart whose first part is not in the db): then it
+/// is the car, with its charge.
 fn pick(cases: Vec<Case>, prior: Option<CarId>) -> Result<Case, Why> {
     let (mut cases, weak): (Vec<Case>, Vec<Case>) = cases.into_iter().partition(|c| c.strong);
     if cases.is_empty() {
         return match prior {
-            Some(car) if !weak.iter().any(|c| c.car == car) => Ok(Case::prior(car)),
-            _ => Err(Why::NoCharge),
+            Some(car) => match weak.into_iter().find(|c| c.car == car) {
+                None => Ok(Case::prior(car)),
+                Some(c) if c.partial => Ok(c),
+                Some(_) => Err(Why::NoCharge),
+            },
+            None => Err(Why::NoCharge),
         };
     }
     if cases.iter().filter(|c| c.at == At::Here).count() == 1 && cases.len() > 1 {
@@ -1012,7 +1036,21 @@ mod tests {
     }
 
     fn case(car: CarId, strong: bool, score: f64, at: At) -> Case {
-        Case { car, charge: None, charges: Vec::new(), at, score, strong }
+        Case { car, charge: None, charges: Vec::new(), at, score, strong, partial: false }
+    }
+
+    #[test]
+    fn a_pack_short_of_the_wall_with_charges_that_begin_late_may_lack_a_part() {
+        const H: u64 = 3_600_000;
+        // 16.2 kWh expected into the pack, 3 kWh counted, the charges begin an hour in: a part is missing
+        assert!(lacks_a_part(16.2, 3.0, 10 * H, 11 * H));
+        // beginning with the session (or within the clocks' skew of it): the charge is whole, its energy is evidence
+        assert!(!lacks_a_part(16.2, 3.0, 10 * H, 10 * H));
+        assert!(!lacks_a_part(16.2, 3.0, 10 * H, 10 * H + SKEW_MS));
+        assert!(lacks_a_part(16.2, 3.0, 10 * H, 10 * H + SKEW_MS + 1));
+        // a pack that took more than the wall's, or none counted, is not a missing part
+        assert!(!lacks_a_part(16.2, 17.0, 10 * H, 11 * H));
+        assert!(!lacks_a_part(16.2, 0.0, 10 * H, 11 * H));
     }
 
     #[test]
@@ -1025,6 +1063,15 @@ mod tests {
         // car found before, at the place or where it is not known)
         assert_eq!(none(pick(weak(), Some(2))), Err(Why::NoCharge));
         assert_eq!(none(pick(vec![case(1, false, 2.0, At::Unknown)], Some(1))), Err(Why::NoCharge));
+        // (unless its weakness may come from a part of its charging that is missing: then it is the car, with that case)
+        let partial = || {
+            let mut c = case(2, false, 1.0, At::Here);
+            c.partial = true;
+            vec![case(1, false, 2.0, At::Here), c]
+        };
+        assert_eq!(pick(partial(), Some(2)).map(|c| (c.car, c.at)), Ok((2, At::Here)));
+        assert_eq!(none(pick(partial(), Some(1))), Err(Why::NoCharge));
+        assert_eq!(none(pick(partial(), None)), Err(Why::NoCharge));
         // (a weak case of another car says nothing of it)
         assert_eq!(none(pick(weak(), Some(3))), Ok(3));
         assert_eq!(none(pick(Vec::new(), Some(3))), Ok(3));
