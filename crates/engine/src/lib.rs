@@ -386,6 +386,14 @@ pub(crate) struct Inner {
     /// The logs told of and not yet taken, per CAN key, in the order the judge told them (each car's lane takes them
     /// in that order: [`lane`]).
     pub(crate) told: Arc<Mutex<HashMap<String, std::collections::VecDeque<String>>>>,
+    /// The logs (and whether each is bulk) of a key whose car a shared worker is finding or making, behind the one
+    /// it works on, in the order told: that worker hands them all to the car's lane in that order ([`Engine::run`],
+    /// [`Engine::work_log`]).
+    pub(crate) key_wait: Mutex<HashMap<String, Vec<(String, bool)>>>,
+    /// Tests: the names of the logs handed to the cars' lanes, in order, while kept (`Some`).
+    pub(crate) lane_order: Mutex<Option<Vec<String>>>,
+    /// Tests: the lane panics on the log of this name.
+    pub(crate) lane_panic_on: Mutex<Option<String>>,
     /// Making a car for a new key, one at a time.
     pub(crate) claim: Mutex<()>,
     /// A change to a car's record (read, changed, written back), one at a time: held only around that, never while
@@ -518,6 +526,12 @@ pub(crate) struct Inner {
     pub(crate) full_exit_hook: Mutex<Option<full::ExitHook>>,
     /// Tests: called by the full rebuild's worker once a car is copied beside its history ([`Engine::full_seed`]).
     pub(crate) full_seed_hook: Mutex<Option<full::ExitHook>>,
+    /// Tests: called by the full rebuild's switch from inside its copy of the series made while the car is in use.
+    pub(crate) full_prepare_hook: Mutex<Option<full::ExitHook>>,
+    /// Tests: called by a full rebuild's catch-up before each log it decodes the car not held ([`full::CatchUpHook`]).
+    pub(crate) full_catch_up_hook: Mutex<Option<full::CatchUpHook>>,
+    /// The logs the full rebuilds' switches decoded under their hold of the car (tests).
+    pub(crate) full_locked_logs: AtomicU64,
     /// Tests: called by the full rebuild's switch just before it deletes the car's note of the API data stored since
     /// its seed.
     pub(crate) full_since_seed_end_hook: Mutex<Option<full::ExitHook>>,
@@ -740,6 +754,9 @@ impl Engine {
                 live: live::Live::default(),
                 live_can: live_can::LiveCan::default(),
                 told: Arc::default(),
+                key_wait: Mutex::new(HashMap::new()),
+                lane_order: Mutex::new(None),
+                lane_panic_on: Mutex::new(None),
                 claim: Mutex::new(()),
                 car_record: Mutex::new(()),
                 places: RwLock::new(None),
@@ -807,6 +824,9 @@ impl Engine {
                 job_crash_logs: Mutex::new(None),
                 full_exit_hook: Mutex::new(None),
                 full_seed_hook: Mutex::new(None),
+                full_prepare_hook: Mutex::new(None),
+                full_catch_up_hook: Mutex::new(None),
+                full_locked_logs: AtomicU64::new(0),
                 full_since_seed_end_hook: Mutex::new(None),
                 job_clear_hook: Mutex::new(None),
                 job_start_hook: Mutex::new(None),
@@ -1133,20 +1153,33 @@ impl Engine {
 
     /// Takes the work sent, in order. A log of a car the fleet knows goes straight to its car's lane ([`lane`]),
     /// holding no worker's place; the rest waits for one of the shared workers ([`Options::workers`]) on a queue of
-    /// its own, so a log never waits behind work that waits for a worker.
+    /// its own, so a log never waits behind work that waits for a worker. The logs of a key no car claims yet go to
+    /// one worker, the first of them: the rest wait behind it ([`Inner::key_wait`]), and it hands them all to the
+    /// car's lane in the order told once it found or made the car, so they are never worked on out of order.
     async fn run(self, mut rx: mpsc::UnboundedReceiver<Work>) {
         let (wtx, wrx) = mpsc::unbounded_channel::<Work>();
         tokio::spawn(self.clone().run_workers(wrx));
         while let Some(w) = rx.recv().await {
             let w = match w {
-                Work::Log { key, name, bulk } => match self.inner.db.car_for_key(&key) {
-                    Ok(Some(car)) => {
-                        self.lane_push(car, key, name, bulk);
+                Work::Log { key, name, bulk } => {
+                    // (a key whose car a worker is finding: behind the logs told before it; only this loop adds a
+                    // key here, and the worker takes it off once it handed them all on)
+                    if let Some(q) = lock(&self.inner.key_wait).get_mut(&key) {
+                        q.push((name, bulk));
                         continue;
                     }
-                    // (a key no car claims yet: a worker finds or makes its car, then hands it to the car's lane)
-                    _ => Work::Log { key, name, bulk },
-                },
+                    match self.inner.db.car_for_key(&key) {
+                        Ok(Some(car)) => {
+                            self.lane_push(car, key, name, bulk);
+                            continue;
+                        }
+                        // (a key no car claims yet: a worker finds or makes its car, then hands it to the car's lane)
+                        _ => {
+                            lock(&self.inner.key_wait).insert(key.clone(), Vec::new());
+                            Work::Log { key, name, bulk }
+                        }
+                    }
+                }
                 w => w,
             };
             if wtx.send(w).is_err() {

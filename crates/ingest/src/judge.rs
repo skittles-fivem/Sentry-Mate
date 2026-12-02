@@ -1859,6 +1859,23 @@ impl Judge {
         .unwrap_or_else(|_| Book { v: trust::RULES_VERSION, ..Book::default() })
     }
 
+    /// A key's records judged (or judged again) at or after `since_ms`, by name: what [`Judge::book`] gives with only
+    /// those kept, without a copy of the rest. Empty for a key with nothing here.
+    pub async fn judged_since(&self, key: &str, since_ms: u64) -> Vec<(String, Record)> {
+        self.read(key, move |l, _| {
+            let mut logs = Vec::new();
+            l.for_each(|name, r| {
+                if r.judged_ms >= since_ms {
+                    logs.push((name.to_string(), r.clone()));
+                }
+                ControlFlow::Continue(())
+            })?;
+            Ok(logs)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     /// Where a key's records are: its generation and the changes written since (every record written, every
     /// pairing changed, moves it on), without reading them. What is worked out of a key's records can be kept while
     /// this stays the same. `None` for a key with nothing here.

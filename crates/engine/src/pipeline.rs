@@ -569,15 +569,28 @@ impl Engine {
 
     /// One log told of by the judge whose key no car had when it came (a worker of its own: the key's car is made
     /// or found here, [`Engine::car_of_key`]): handed to that car's lane ([`crate::lane`]), which works on it.
-    /// Whether it was handed on (else it was let go: its key waits for an admin, or it failed).
+    /// Whether it was handed on (else it was let go: its key waits for an admin, or it failed). The key's logs told
+    /// after it, which waited behind it ([`crate::Inner::key_wait`]), go the same way, after it and in the order told:
+    /// handed on under the wait's lock, so a log of the key told meanwhile, which finds the car, goes after them.
     pub(crate) fn work_log(&self, key: &str, name: &str, bulk: bool) -> Result<bool> {
-        match self.car_of_key(key) {
+        let found = self.car_of_key(key);
+        let mut wait = lock(&self.inner.key_wait);
+        let rest = wait.remove(key).unwrap_or_default();
+        match found {
             Ok(Some(car)) => {
                 self.lane_push(car, key.to_string(), name.to_string(), bulk);
+                for (n, b) in rest {
+                    self.lane_push(car, key.to_string(), n, b);
+                }
                 Ok(true)
             }
             other => {
                 self.take_told(key, name);
+                for (n, _) in &rest {
+                    self.take_told(key, n);
+                }
+                // (each was counted as work sent when told; the worker counts this one done)
+                self.inner.outstanding.fetch_sub(rest.len() as u64, Ordering::SeqCst);
                 other.map(|_| false)
             }
         }
