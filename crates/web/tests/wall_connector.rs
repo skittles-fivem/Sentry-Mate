@@ -785,6 +785,13 @@ async fn a_charge_gets_only_its_own_sessions_from_the_wall() {
     w.svc.stop();
 }
 
+/// Brings the server's clock (it stands still from the server's start) to the real time, never back: the poller reads
+/// the connector on the real clock, so a session it began after the server started is after the server's now, and the
+/// reads (the report's period, the live block's window) end at the server's now.
+fn to_real_time(w: &World) {
+    w.s.clock_ms.fetch_max((accounts::system_clock())(), std::sync::atomic::Ordering::SeqCst);
+}
+
 /// A Now of `car` at the made-up home, charging AC or parked unplugged.
 fn now_at_home(car: CarId, charging: bool) -> model::Now {
     let at = (accounts::system_clock())();
@@ -840,6 +847,7 @@ async fn the_live_block_is_only_the_charging_cars_and_fails_closed() {
     // (a session of more than one reading: it overlaps a charge)
     assert!(until(|| w.svc.status(&c.id).session.is_some_and(|x| x.last_ms > x.start_ms)).await);
     let open = w.svc.status(&c.id).session.unwrap();
+    to_real_time(&w);
 
     // the first car says it charges AC at home, the only car that does: the session is its own at once, before
     // its charge is built
@@ -1458,6 +1466,7 @@ async fn the_car_found_for_an_open_session_survives_a_restart_and_better_evidenc
     w.db.set_now(now_at_home(other, false)).unwrap();
     assert!(until(|| w.svc.status(&c.id).session.is_some_and(|x| x.last_ms > x.start_ms)).await);
     let open = w.svc.status(&c.id).session.unwrap();
+    to_real_time(&w);
     let now = (accounts::system_clock())();
     let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", now - 3_600_000, now + 60_000);
     let said = |w: &World| {
@@ -1534,6 +1543,7 @@ async fn the_car_found_from_live_values_does_not_settle_a_tie_of_cars_told_by_th
     w.db.set_now(now_at_home(other, false)).unwrap();
     assert!(until(|| w.svc.status(&c.id).session.is_some_and(|x| x.last_ms > x.start_ms)).await);
     let open = w.svc.status(&c.id).session.unwrap();
+    to_real_time(&w);
     let now = (accounts::system_clock())();
     let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", now - 3_600_000, now + 60_000);
     let said = |w: &World| w.svc.sessions(&c.id).unwrap().into_iter().find(|s| s.id == open.id).unwrap().auto_car;
@@ -1590,9 +1600,8 @@ async fn a_car_its_live_values_alone_make_strong_over_a_weak_charge_is_noted_as_
     let open = w.svc.status(&c.id).session.unwrap();
     // its charge at home over the session: 20 kWh into the pack, far from the wall's few Wh, so a weak case
     w.db.upsert(w.car, &[home_charge(w.car, home.id, open.start_ms - H, 2, 20.0)]).unwrap();
-    // (the server's clock stood still from its start, before the session began: it is brought to the real time)
+    to_real_time(&w);
     let now = (accounts::system_clock())();
-    w.s.clock_ms.store(now, SeqCst);
     let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", now - 3_600_000, now + 60_000);
     let state = |w: &World| {
         let s = w.svc.sessions(&c.id).unwrap().into_iter().find(|s| s.id == open.id).unwrap();
@@ -1637,6 +1646,7 @@ async fn a_sold_car_is_never_a_candidate_for_a_session_and_makes_none_ambiguous(
     w.db.set_now(now_at_home(w.car, true)).unwrap();
     w.db.set_now(now_at_home(sold, true)).unwrap();
     assert!(until(|| w.svc.status(&c.id).session.is_some_and(|x| x.last_ms > x.start_ms)).await);
+    to_real_time(&w);
     let now = (accounts::system_clock())();
     let open = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", now - 3_600_000, now + 60_000);
     let p = picks(&mut admin, &open).await;
@@ -2076,11 +2086,13 @@ async fn a_car_only_the_car_found_before_tells_is_kept_with_its_charge_when_the_
     w.svc.store().put_session(&wall_session_at(&c.id, day, 2, 15.0, 32.0)).unwrap();
     w.db.upsert(w.car, &[home_charge(w.car, home.id, day, 2, 13.8)]).unwrap();
     w.db.upsert(other, &[home_charge(other, home.id, day, 2, 13.8)]).unwrap();
+    // (the reads' clock is the server's: it is moved to an hour after this session ended, as it was for the first)
+    w.s.clock_ms.store(day + 3 * H, std::sync::atomic::Ordering::SeqCst);
     let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - H, day + 6 * H);
     assert_eq!(picks(&mut admin, &q).await, vec![(day, Value::Null, json!("unknown"), json!("several"))]);
     // (written down with a charge of its own: a car found from live values alone settles no tie, see the test below)
     assert!(w.svc.note_auto(&c.id, day, w.car, true).unwrap());
-    // (the reads' clock is the real one, so the session has just ended for them: the car found before settles the tie)
+    // (the session has just ended for the reads: the car found before settles the tie)
     assert_eq!(picks(&mut admin, &q).await, vec![(day, json!(a), json!("auto"), Value::Null)]);
     web::resources::wall_connector::remember_cars_at(&w.s.app, day + 4 * H - M);
     assert_eq!(kept(&w, day), (None, Some(w.car)));
