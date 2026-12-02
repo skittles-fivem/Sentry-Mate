@@ -7,6 +7,8 @@
 //   - Settings: Cars, "Picture and colour": an admin chooses a picture (re-saved in the browser, PUT with its crop), adjusts
 //     its fit by keyboard and buttons (PATCH), removes it (DELETE) and sets the body colour (PATCH config); a watch account
 //     sees the thumbnail and no controls;
+//   - the fit dialog on a 390 by 844 phone keeps its tools and status line in view, and a failed Save says why there; two
+//     presses of R on a server picture turn it twice;
 //   - no horizontal overflow at 390 and 1440 px, light and dark.
 // SHOTS=<folder> also saves screenshots.
 // Run: node --test ui/tools/vehicle_picture.test.js. Skipped when Playwright is not installed.
@@ -194,7 +196,8 @@ test('the Vehicle view lays the picture under the parts, and the drawn car takes
 
 test('a picture that cannot be loaded leaves the drawn car and says so', { skip, timeout: 180000 }, async () => {
   const browser = await playwright.chromium.launch();
-  const server = await devServer(['--car-pictures', 'broken']);
+  // live values are pushed only every ten minutes, so the page is not drawn again by anything but the failure itself
+  const server = await devServer(['--car-pictures', 'broken', '--sse-interval-ms', '600000']);
   try {
     const c2 = await open(browser, server.origin, '/cars/c2');
     await ready(c2.page, 'car');
@@ -376,6 +379,85 @@ test('a watch account sees the picture and the colour but none of the controls',
     assert.match(await panel.textContent(), /A picture of 390 by 844 pixels/);
     assert.deepEqual(o.seen.errors, []);
     await o.context.close();
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});
+
+test('the fit dialog on a 390 by 844 phone shows its tools and status line, and a failed Save says why where it can be seen', { skip, timeout: 240000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer();
+  try {
+    const s = await open(browser, server.origin, '/settings/cars/c1', { viewport: { width: 390, height: 844 } });
+    await ready(s.page, 'settings-cars');
+    // the Save fails as the server's 500 would
+    await s.page.route((u) => u.pathname === '/api/v1/cars/c1/picture', (route) => (route.request().method() === 'PUT'
+      ? route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: { code: 'internal', message: 'Made-up failure.' } }) })
+      : route.continue()));
+    await s.page.setInputFiles('.pic-file', { name: 'car.png', mimeType: 'image/png', buffer: pngOf(300, 650) });
+    const dlg = s.page.locator('dialog[open]');
+    await dlg.waitFor();
+    await s.page.waitForFunction(() => /Zoom 1\.00×/.test(document.querySelector('.pic-status')?.textContent || ''), null, { timeout: 10000 });
+    // what the dialog's body shows: inside the window and inside the body's own box (it scrolls, and clips)
+    const inView = (selector) => s.page.evaluate((sel) => {
+      const body = document.querySelector('dialog[open] .dialog-body').getBoundingClientRect();
+      const r = document.querySelector(`dialog[open] ${sel}`).getBoundingClientRect();
+      const top = Math.max(0, body.top), bottom = Math.min(window.innerHeight, body.bottom);
+      return { ok: r.height > 0 && r.top >= top - 1 && r.bottom <= bottom + 1 && r.left >= -1 && r.right <= window.innerWidth + 1, r: [r.top, r.bottom], shown: [top, bottom] };
+    }, selector);
+    for (const sel of ['.pic-frame', '.pic-tools .pic-zoom', '.pic-tools button[aria-label="Zoom in"]', '.pic-status']) {
+      const v = await inView(sel);
+      assert.ok(v.ok, `${sel} is not in view: ${JSON.stringify(v)}`);
+    }
+    const save = await dlg.getByRole('button', { name: 'Save' }).boundingBox();
+    assert.ok(save && save.y >= 0 && save.y + save.height <= 844, `Save is in the window: ${JSON.stringify(save)}`);
+    const over = await s.page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+    assert.equal(over, false, 'horizontal overflow');
+    await shot(s.page, 'settings-fit-phone');
+    // a Save that fails leaves the dialog open with its words in view
+    await dlg.getByRole('button', { name: 'Save' }).click();
+    await s.page.waitForFunction(() => { const t = document.querySelector('dialog[open] .pic-status')?.textContent || ''; return t && !/^Zoom /.test(t); }, null, { timeout: 10000 });
+    assert.equal(await dlg.count(), 1, 'the dialog stays open');
+    const v = await inView('.pic-status');
+    assert.ok(v.ok, `the words are not in view: ${JSON.stringify(v)}`);
+    assert.deepEqual(s.seen.errors, []);
+    await s.context.close();
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});
+
+test('the fit dialog turns a server picture twice when R is pressed twice in a row', { skip, timeout: 240000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer();
+  try {
+    // c2 has a picture: adjust it, and press R twice at once, before the picture is read
+    const s = await open(browser, server.origin, '/settings/cars/c2');
+    await ready(s.page, 'settings-cars');
+    const panel = s.page.locator('.panel', { has: s.page.getByRole('heading', { name: 'Picture and colour' }) });
+    await panel.waitFor();
+    await panel.getByRole('button', { name: 'Adjust fit…' }).click();
+    const dlg = s.page.locator('dialog[open]');
+    await dlg.waitFor();
+    await s.page.waitForFunction(() => document.querySelector('dialog[open] .pic-fit-img')?.naturalWidth > 0, null, { timeout: 10000 });
+    const [w0, h0] = await dlg.locator('.pic-fit-img').evaluate((i) => [i.naturalWidth, i.naturalHeight]);
+    assert.notEqual(w0, h0, 'a picture that is not square, so a turn shows');
+    await dlg.locator('.pic-frame').focus();
+    await s.page.keyboard.press('r');
+    await s.page.keyboard.press('r');
+    // let both turns finish; two quarter turns are a half turn, so the picture has its own sides again (when the second
+    // turn started from the original and not from the first one's result, one quarter turn would be left: the sides swapped)
+    await s.page.waitForTimeout(1500);
+    const after = await dlg.locator('.pic-fit-img').evaluate((i) => ({ src: i.src.slice(0, 5), size: [i.naturalWidth, i.naturalHeight] }));
+    assert.equal(after.src, 'blob:', 'the picture was turned');
+    assert.deepEqual(after.size, [w0, h0], 'two turns are a half turn');
+    // a third turn is a quarter turn: the sides are swapped
+    await s.page.keyboard.press('r');
+    await s.page.waitForFunction(([w, h]) => { const i = document.querySelector('dialog[open] .pic-fit-img'); return i && i.naturalWidth === h && i.naturalHeight === w; }, [w0, h0], { timeout: 10000 });
+    assert.deepEqual(s.seen.errors, []);
+    await s.context.close();
   } finally {
     await browser.close();
     await server.stop();

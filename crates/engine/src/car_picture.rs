@@ -5,9 +5,10 @@
 //! chunks or segments, refuses what is cut short, animated or the wrong size, and writes the file again with only
 //! what draws the picture. What is dropped: every PNG chunk but `IHDR`, `PLTE`, `tRNS`, `gAMA`, `cHRM`, `sRGB`,
 //! `IDAT` and `IEND` (so `eXIf`, `tEXt`, `iTXt`, `zTXt`, `tIME`, `iCCP`, `pHYs` go); every JPEG segment but the
-//! frame, the tables, the restart interval, the scans, a JFIF `APP0` and an Adobe `APP14` (so the EXIF, XMP and ICC
-//! segments, comments and anything after the end of the image go); and every WebP chunk but `VP8X`, `ALPH`, `VP8 `
-//! and `VP8L` (so `EXIF`, `XMP ` and `ICCP` go, and the flags that said they were there). No crate is used: the
+//! frame, the tables, the restart interval, the scans, a JFIF `APP0` and an Adobe `APP14` (each written again as its
+//! fixed bytes only, the JFIF one with no thumbnail; so the EXIF, XMP and ICC segments, comments and anything after
+//! the end of the image go); and every WebP chunk but `VP8X` (its ten fixed bytes only), `ALPH`, `VP8 ` and `VP8L`
+//! (so `EXIF`, `XMP ` and `ICCP` go, and the flags that said they were there). No crate is used: the
 //! three walkers are a few lines each, and the PNG chunks' checksums are checked with a small CRC-32.
 //!
 //! The crop box ([`Crop`]) says which part of the picture the Vehicle view's drawing (viewBox 0 0 260 560, so 13 wide
@@ -263,6 +264,9 @@ fn jpeg(b: &[u8]) -> Result<(u32, u32, Vec<u8>), Why> {
             return Err(CUT);
         }
         let seg = &b[at + 2..end];
+        // a kept APP0 or APP14 is written again as its fixed part only (the rest of the segment is where a JFIF
+        // thumbnail, or anything else put there, would ride along)
+        let mut fixed: Option<Vec<u8>> = None;
         let keep = match m {
             0xC0..=0xC2 => {
                 // one frame header only: a decoder sets the image up from the first one, so a second (after or
@@ -277,11 +281,25 @@ fn jpeg(b: &[u8]) -> Result<(u32, u32, Vec<u8>), Why> {
                 return Err(Why::Invalid("This kind of JPEG is not accepted: send a baseline or progressive one."));
             }
             0xC4 | 0xDB | 0xDD | 0xDA => true,
-            0xE0 => seg.starts_with(b"JFIF\0"),
-            0xEE => seg.starts_with(b"Adobe"),
+            0xE0 if seg.len() >= 14 && seg.starts_with(b"JFIF\0") => {
+                // "JFIF\0", version, units, densities, then no thumbnail (a segment too short for these is dropped)
+                let mut d = seg[..12].to_vec();
+                d.extend_from_slice(&[0, 0]);
+                fixed = Some(d);
+                true
+            }
+            0xEE if seg.len() >= 12 && seg.starts_with(b"Adobe") => {
+                // "Adobe", version, two flags words, the colour transform
+                fixed = Some(seg[..12].to_vec());
+                true
+            }
             _ => false,
         };
-        if keep {
+        if let Some(d) = fixed {
+            out.extend_from_slice(&[0xFF, m]);
+            out.extend_from_slice(&((d.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(&d);
+        } else if keep {
             out.extend_from_slice(&[0xFF, m]);
             out.extend_from_slice(&b[at..end]);
         }
@@ -358,7 +376,8 @@ fn webp(b: &[u8]) -> Result<(u32, u32, Vec<u8>), Why> {
                     return Err(ANIMATED);
                 }
                 canvas = Some((le24(&data[4..]) + 1, le24(&data[7..]) + 1));
-                let mut d = data.to_vec();
+                // the ten fixed bytes only: whatever follows them is not part of the format
+                let mut d = data[..10].to_vec();
                 // no ICC profile, EXIF or XMP any more
                 d[0] &= !(0x20 | 0x08 | 0x04);
                 kept.push((name, d));
@@ -631,6 +650,31 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_keeps_the_fixed_part_of_app0_and_app14_only() {
+        // a JFIF segment with a made-up 4x4 RGB thumbnail, and an Adobe segment with bytes after its twelve
+        let mut jfif = b"JFIF\0\x01\x02\x01\0\x48\0\x48\x04\x04".to_vec();
+        jfif.extend_from_slice(b"made-up thumbnail pixels, 48 bytes in all.......!");
+        let mut adobe = b"Adobe\0\x64\0\0\0\0\x01".to_vec();
+        adobe.extend_from_slice(b"made-up trailing bytes");
+        let f = jpeg_with(200, 400, &[(0xE0, &jfif), (0xEE, &adobe)], b"");
+        let c = clean(&f).unwrap();
+        assert!(!has(&c.bytes, b"made-up"), "a tail is still there");
+        // the JFIF segment is its 14 bytes with the thumbnail's size set to 0 x 0 (length 16 with its own two bytes)
+        let at = c.bytes.windows(5).position(|w| w == b"JFIF\0").unwrap();
+        assert_eq!(&c.bytes[at - 4..at + 14], b"\xFF\xE0\0\x10JFIF\0\x01\x02\x01\0\x48\0\x48\0\0");
+        // the Adobe one is its twelve, length 14
+        let at = c.bytes.windows(5).position(|w| w == b"Adobe").unwrap();
+        assert_eq!(&c.bytes[at - 4..at + 12], b"\xFF\xEE\0\x0EAdobe\0\x64\0\0\0\0\x01");
+        // still one picture of the same size, and cleaning it again changes nothing
+        assert_eq!((c.width, c.height), (200, 400));
+        assert_eq!(clean(&c.bytes).unwrap().bytes, c.bytes);
+        // a JFIF segment too short to hold its fixed part, and an Adobe one too short for its twelve, are dropped
+        let short = jpeg_with(200, 400, &[(0xE0, b"JFIF\0\x01\x02\x01\0\x48\0\x48"), (0xEE, b"Adobe\0\x64\0")], b"");
+        let c = clean(&short).unwrap();
+        assert!(!has(&c.bytes, b"JFIF") && !has(&c.bytes, b"Adobe"));
+    }
+
+    #[test]
     fn jpeg_with_a_second_frame_header_refused() {
         // a huge first frame header, a scan, then a second one that passes the size limits: a decoder sets up the
         // first, so the file is refused whichever of the two a check would read
@@ -715,6 +759,20 @@ mod tests {
         assert_eq!((c.width, c.height), (90, 70));
         assert!(!has(&c.bytes, b"EXIF"));
         assert_eq!(le32(&c.bytes[4..]) as usize + 8, c.bytes.len());
+    }
+
+    #[test]
+    fn webp_keeps_ten_bytes_of_vp8x() {
+        let mut big = vp8x(0x10, 150, 300);
+        big.extend_from_slice(b"made-up bytes after the ten");
+        let f = riff(&[(b"VP8X", big), (b"VP8 ", vp8(150, 300))]);
+        let c = clean(&f).unwrap();
+        assert_eq!((c.width, c.height), (150, 300));
+        assert!(!has(&c.bytes, b"made-up"), "a tail is still there");
+        let x = c.bytes.windows(4).position(|w| w == b"VP8X").unwrap();
+        assert_eq!(le32(&c.bytes[x + 4..]), 10);
+        assert_eq!(le32(&c.bytes[4..]) as usize + 8, c.bytes.len());
+        assert_eq!(clean(&c.bytes).unwrap().bytes, c.bytes);
     }
 
     #[test]

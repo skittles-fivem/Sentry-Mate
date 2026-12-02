@@ -221,6 +221,34 @@ class Pictures(ServerCase):
         v = a.get("/api/v1/cars/c1")["version"]
         a.json("DELETE", f"/api/v1/cars/c1/picture?version={v}")
 
+    def test_the_kept_jfif_adobe_and_vp8x_parts_keep_their_fixed_bytes_only(self):
+        def seg(m, d):
+            return bytes((0xFF, m)) + struct.pack(">H", len(d) + 2) + d
+        jfif = b"JFIF\0\x01\x02\x01\0\x48\0\x48\x04\x04" + b"made-up thumbnail pixels"
+        adobe = b"Adobe\0\x64\0\0\0\0\x01" + b"made-up trailing bytes"
+        body = (seg(0xDB, b"\0" * 65) + seg(0xC0, bytes([8]) + struct.pack(">HH", 844, 390) + bytes([1, 1, 0x11, 0]))
+                + seg(0xDA, bytes([1, 1, 0, 0, 63, 0])) + b"\x12\x34\xff\xd9")
+        kind, w, h, out = P.clean(b"\xff\xd8" + seg(0xE0, jfif) + seg(0xEE, adobe) + body)
+        self.assertEqual((kind, w, h), ("jpeg", 390, 844))
+        self.assertNotIn(b"made-up", out)
+        self.assertEqual(out[2:22], b"\xff\xe0\x00\x10JFIF\0\x01\x02\x01\0\x48\0\x48\0\0")
+        self.assertEqual(out[22:38], b"\xff\xee\x00\x0eAdobe\0\x64\0\0\0\0\x01")
+        self.assertEqual(P.clean(out)[3], out, "cleaning a clean file changes nothing")
+        # a JFIF segment too short for its fixed part, and an Adobe one too short for its twelve, are dropped
+        kind, w, h, out = P.clean(b"\xff\xd8" + seg(0xE0, jfif[:12]) + seg(0xEE, adobe[:8]) + body)
+        self.assertNotIn(b"JFIF", out)
+        self.assertNotIn(b"Adobe", out)
+        # a VP8X chunk with bytes after its ten
+        vp8x = bytes([0x10, 0, 0, 0]) + (389).to_bytes(3, "little") + (843).to_bytes(3, "little") + b"made-up tail"
+        vp8 = bytes([0x10, 2, 0, 0x9D, 1, 0x2A]) + struct.pack("<HH", 390, 844) + b"\0" * 8
+        riff_body = b"WEBP" + P._riff_chunk(b"VP8X", vp8x) + P._riff_chunk(b"VP8 ", vp8)
+        kind, w, h, out = P.clean(b"RIFF" + struct.pack("<I", len(riff_body)) + riff_body)
+        self.assertEqual((kind, w, h), ("webp", 390, 844))
+        self.assertNotIn(b"made-up", out)
+        at = out.index(b"VP8X")
+        self.assertEqual(struct.unpack("<I", out[at + 4:at + 8])[0], 10)
+        self.assertEqual(P.clean(out)[3], out)
+
     def test_put_get_patch_delete_with_versions_and_audit(self):
         v = self.version("c3")
         data = png(text=b"Comment\0made up")

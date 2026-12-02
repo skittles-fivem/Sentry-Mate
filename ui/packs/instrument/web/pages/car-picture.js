@@ -24,7 +24,7 @@ const kept = new Map();
 /**
  * The picture of a car `{ id, picture }` as the drawing needs it, `{ url, W, H, crop, etag }`: null when the car has
  * none, and while it is loading or when it failed (the drawn car stands in). The first call for an etag starts the
- * load; `onReady` is called once when it has loaded (a page passes the same function on every draw: it is kept once).
+ * load; `onReady` is called once when it has loaded or failed (a page passes the same function on every draw: it is kept once).
  */
 export function pictureFor(car, onReady = null) {
   const p = car?.picture;
@@ -39,7 +39,8 @@ export function pictureFor(car, onReady = null) {
       mine.state = ok ? 'ready' : 'failed';
       const waiting = [...mine.waiting];
       mine.waiting.clear();
-      if (ok) for (const f of waiting) { try { f(); } catch { /* a page that is gone */ } }
+      // on a failure too: the view is drawn again to say so (its note), and nothing else may come to redraw it
+      for (const f of waiting) { try { f(); } catch { /* a page that is gone */ } }
     };
     try {
       const img = new Image();

@@ -97,6 +97,7 @@ function turned(c) {
 /** A loaded image as a canvas (a picture the server holds, to turn it). */
 async function canvasFromImage(img) {
   await img.decode?.().catch(() => {});
+  if (!img.naturalWidth || !img.naturalHeight) throw new Error('the picture did not load');
   const c = canvasOf(img.naturalWidth, img.naturalHeight);
   c.getContext('2d').drawImage(img, 0, 0);
   return c;
@@ -127,12 +128,14 @@ export function openFit({ canvas = null, url = null, width = null, height = null
     return s;
   })();
   const status = h('p', { class: 'pic-status', role: 'status', 'aria-live': 'polite' });
+  // a message in the status line, brought into view (on a phone the dialog's body scrolls and the line may be below the fold)
+  const warn = (words) => { status.textContent = words; status.scrollIntoView?.({ block: 'nearest' }); };
   const frame = h('div', { class: 'pic-frame', tabindex: '0', role: 'group',
     'aria-label': 'The picture in the car’s frame. Arrow keys move it, plus and minus zoom, R turns it, 0 starts again.' }, img, overSvg);
   const zoom = h('input', { class: 'pic-zoom', type: 'range', min: '0', max: '1', step: '0.01', 'aria-label': 'Zoom', value: '0' });
   const overlays = h('input', { type: 'checkbox', checked: true, 'aria-label': 'Show the car’s parts over the picture' });
 
-  const setImage = (src) => { img.src = src; img.decode?.().then(() => apply(), () => {}); };
+  const setImage = (src) => { img.src = src; img.decode?.().then(() => apply(), () => { warn('The picture could not be shown.'); }); };
   if (canvas) showCanvas(canvas); else setImage(url);
   function showCanvas(c) {
     c.toBlob((b) => {
@@ -202,10 +205,13 @@ export function openFit({ canvas = null, url = null, width = null, height = null
   }, { passive: false });
 
   /* ---- the keyboard */
-  async function turn() {
+  // one turn at a time: a second press while the first is still reading the picture waits for it, so two presses turn it twice
+  let turning = Promise.resolve();
+  const turn = () => (turning = turning.then(turnNow));
+  async function turnNow() {
     try {
       work ||= await canvasFromImage(img);
-    } catch { status.textContent = 'This picture cannot be turned here.'; return; }
+    } catch { warn('This picture cannot be turned here.'); return; }
     work = turned(work);
     [W, H] = [work.width, work.height];
     changed = true;
@@ -243,7 +249,7 @@ export function openFit({ canvas = null, url = null, width = null, height = null
         { label: 'Cancel', value: false },
         { label: 'Save', value: true, kind: 'primary', onClick: async () => {
           const why = validCrop(view, W, H);
-          if (why) { status.textContent = why; return false; }
+          if (why) { warn(why); return false; }
           let res;
           try {
             if (changed) {
@@ -255,7 +261,7 @@ export function openFit({ canvas = null, url = null, width = null, height = null
           } catch (err) {
             res = { ok: false, words: err instanceof PictureError ? err.words : 'The picture could not be saved.' };
           }
-          if (!res?.ok) { status.textContent = res?.words || 'The picture could not be saved.'; return false; }
+          if (!res?.ok) { warn(res?.words || 'The picture could not be saved.'); return false; }
           return true;
         } },
       ],

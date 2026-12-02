@@ -122,6 +122,7 @@ def _jpeg(b):
             raise refused(CUT)
         end = at + n
         seg = b[at + 2:end]
+        fixed = None
         if m in (0xC0, 0xC1, 0xC2):
             # one frame header only (a decoder sets the image up from the first one, so a second would let the size
             # that was checked differ from the size that is drawn)
@@ -133,13 +134,19 @@ def _jpeg(b):
             raise refused("This kind of JPEG is not accepted: send a baseline or progressive one.")
         elif m in (0xC4, 0xDB, 0xDD, 0xDA):
             keep = True
-        elif m == 0xE0:
-            keep = seg.startswith(b"JFIF\0")
-        elif m == 0xEE:
-            keep = seg.startswith(b"Adobe")
+        elif m == 0xE0 and len(seg) >= 14 and seg.startswith(b"JFIF\0"):
+            # the fixed 14 bytes with no thumbnail: "JFIF\0", version, units, densities, then 0 x 0
+            fixed = bytes(seg[:12]) + b"\0\0"
+            keep = True
+        elif m == 0xEE and len(seg) >= 12 and seg.startswith(b"Adobe"):
+            # "Adobe", version, two flags words, the colour transform
+            fixed = bytes(seg[:12])
+            keep = True
         else:
             keep = False
-        if keep:
+        if fixed is not None:
+            out += bytes((0xFF, m)) + struct.pack(">H", len(fixed) + 2) + fixed
+        elif keep:
             out += bytes((0xFF, m)) + b[at:end]
         at = end
         if m == 0xDA:
@@ -194,7 +201,8 @@ def _webp(b):
             if data[0] & 0x02:
                 raise refused(ANIMATED)
             canvas = (int.from_bytes(data[4:7], "little") + 1, int.from_bytes(data[7:10], "little") + 1)
-            kept.append((name, bytes([data[0] & ~(0x20 | 0x08 | 0x04) & 0xFF]) + data[1:]))
+            # the ten fixed bytes only, with no ICC profile, EXIF or XMP flag
+            kept.append((name, bytes([data[0] & ~(0x20 | 0x08 | 0x04) & 0xFF]) + data[1:10]))
         elif name == b"ALPH" and canvas is not None:
             kept.append((name, data))
         elif name == b"VP8 ":
