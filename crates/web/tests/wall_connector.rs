@@ -1508,6 +1508,54 @@ async fn the_car_found_for_an_open_session_survives_a_restart_and_better_evidenc
     w.svc.stop();
 }
 
+/// The car found for an open session from its live values, while another car's Now had not yet said it charges, does
+/// not settle a tie once both say it with the same figures (no charge of either is built yet): the session is unknown
+/// (several), and what was written down is left as it was; when the second stops charging, the first is the car again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_car_found_from_live_values_does_not_settle_a_tie_of_cars_told_by_their_live_values_alone() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let w = world().await;
+    let other = second_car(&w);
+    let home = add_home(&w);
+    let a = format!("c{}", w.car);
+    w.fake.charging.store(true, SeqCst);
+    let c = w
+        .svc
+        .add(wallconnector::Draft {
+            name: "Garage".into(),
+            host: "127.0.0.1".into(),
+            cars: vec![],
+            place: Some(home.id),
+        })
+        .unwrap();
+    let mut admin = w.s.admin().await;
+    // the first car says it charges at home, the second's Now is late
+    w.db.set_now(now_at_home(w.car, true)).unwrap();
+    w.db.set_now(now_at_home(other, false)).unwrap();
+    assert!(until(|| w.svc.status(&c.id).session.is_some_and(|x| x.last_ms > x.start_ms)).await);
+    let open = w.svc.status(&c.id).session.unwrap();
+    let now = (accounts::system_clock())();
+    let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", now - 3_600_000, now + 60_000);
+    let said = |w: &World| w.svc.sessions(&c.id).unwrap().into_iter().find(|s| s.id == open.id).unwrap().auto_car;
+    assert_eq!(picks(&mut admin, &q).await[0].1, json!(a));
+    web::resources::wall_connector::remember_cars(&w.s.app);
+    assert_eq!(said(&w), Some(w.car));
+
+    // the second car's Now catches up with the same figures: nothing tells them apart, the first is not the car
+    w.db.set_now(now_at_home(other, true)).unwrap();
+    for _ in 0..2 {
+        let p = picks(&mut admin, &q).await;
+        assert_eq!((p[0].1.clone(), p[0].2.clone(), p[0].3.clone()), (Value::Null, json!("unknown"), json!("several")));
+        web::resources::wall_connector::remember_cars(&w.s.app);
+        assert_eq!(said(&w), Some(w.car), "what was written down is left as it was");
+    }
+
+    // the second car stops charging: the first is the one that charges, as before
+    w.db.set_now(now_at_home(other, false)).unwrap();
+    assert_eq!(picks(&mut admin, &q).await[0].1, json!(a));
+    w.svc.stop();
+}
+
 /// A car marked sold is never one of the cars a session is told from: its stale "charging" Now neither is picked nor
 /// makes the car in use ambiguous, nor do its charges (a session kept for it before it was sold still names it).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
