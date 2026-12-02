@@ -701,7 +701,13 @@ function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, s
     if (st.retry) cancel(st.retry);
     st.hold = true;
     const mine = gen;
-    st.retry = later(() => { st.retry = null; st.hold = false; if (mine === gen) ask(); }, ms);
+    // (only its own kind is asked again: the other kind keeps to its own timer and backoff)
+    st.retry = later(() => {
+      st.retry = null;
+      st.hold = false;
+      if (mine !== gen || !cfg.server || !cfg.token || st.asking) return;
+      if (kind === 'car') { if (any(false) && !streaming) askCar(); } else if (any(true)) askWc();
+    }, ms);
     return true;
   }
   function askCar(waiting) {

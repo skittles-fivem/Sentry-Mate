@@ -618,6 +618,38 @@ test('after an error that may pass the keys are asked again soon: 0.5 s doubling
   for (const e of ['link token?', 'link off?', 'car?', 'cert changed', 'cert?', 'https only', 'bad link', 'HTTP 404']) assert.equal(plugin.passing(e), false, e);
 });
 
+test('a retry asks only its own kind: a car error does not ask the Wall Connectors again, nor the other way round', async () => {
+  const down = { error: 'not ready' };
+  for (const failing of ['car', 'wc']) {
+    const waits = [];
+    const count = { car: 0, wc: 0 };
+    const p = plugin.createPlugin({
+      send: () => {},
+      fetch: async () => { count.car++; return failing === 'car' ? down : { data: NOW }; },
+      fetchWc: async () => { count.wc++; return failing === 'wc' ? down : { data: WC_NOW }; },
+      setTimer: () => 1,
+      clearTimer: () => {},
+      later: (fn, ms) => { waits.push({ fn, ms }); return waits.length; },
+      cancel: () => {},
+    });
+    p.onMessage(LINK);
+    p.onMessage({ event: 'willAppear', action: STAT, context: 'car', payload: { settings: { stat: 'battery' } } });
+    p.onMessage({ event: 'willAppear', action: WC, context: 'wc', payload: { settings: { connector: 'wc1' } } });
+    await settle();
+    assert.deepEqual(count, { car: 1, wc: 1 }, `${failing}: each kind asked once at first`);
+    assert.equal(waits.length, 1, `${failing}: only the failing kind waits to be asked again`);
+    // the failing kind's retries (0.5 s, 1 s, 2 s) ask that kind only: the other keeps to its own timer
+    for (let i = 1; i <= 3; i++) {
+      waits.at(-1).fn();
+      await settle();
+      assert.equal(count[failing], 1 + i, `${failing}: its own retry ${i} asked it`);
+      const other = failing === 'car' ? 'wc' : 'car';
+      assert.equal(count[other], 1, `${failing}: retry ${i} did not ask the ${other} kind`);
+    }
+    assert.deepEqual(waits.map((w) => w.ms), [500, 1000, 2000, 4000]);
+  }
+});
+
 test('the Wall Connector keys are drawn as soon as their own answer comes, while the car\'s request still waits', async () => {
   const sent = [];
   let release = null;

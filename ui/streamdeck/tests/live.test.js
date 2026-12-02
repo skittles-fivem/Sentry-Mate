@@ -85,7 +85,11 @@ test('while it streams a key follows the age the server sends: dimmed with its a
   k.p.onMessage({ event: 'willAppear', context: 'b', payload: { settings: { stat: 'battery' } } });
   await settle();
   const asked = k.asked.length;
-  const last = (n) => images(k.sent).filter((i) => i.includes(n)).at(-1);
+  const last = (n) => {
+    const i = images(k.sent).filter((x) => x.includes(n)).at(-1);
+    assert.ok(i, `a picture with ${n}`);
+    return i;
+  };
   const dimmed = (i) => i.includes('stroke="#1B2740"');
   const at = 1_700_000_000_000;
   k.streams[0].on.onNow(answer(24));
@@ -99,7 +103,7 @@ test('while it streams a key follows the age the server sends: dimmed with its a
   assert.equal(dimmed(last('>24<')), false, 'not dimmed up to 2 minutes');
   k.streams[0].on.onNow(frame(121));
   assert.equal(dimmed(last('>24<')), true, 'dimmed past 2 minutes');
-  assert.equal(dimmed(last('>78<')), true, 'the battery key too');
+  assert.equal(dimmed(last('>78%<')), true, 'the battery key too');
   k.streams[0].on.onNow(frame(310));
   assert.match(last('>24<'), />5 min ago</);
   // fresh values with the same texts: bright and LIVE again
@@ -113,8 +117,8 @@ test('while it streams a key follows the age the server sends: dimmed with its a
   k.streams[0].on.onNow(a);
   assert.equal(dimmed(last('>24<')), true);
   assert.match(last('>24<'), />3 min ago</);
-  assert.equal(dimmed(last('>78<')), false);
-  assert.match(last('>78<'), />LIVE</);
+  assert.equal(dimmed(last('>78%<')), false);
+  assert.match(last('>78%<'), />LIVE</);
   assert.equal(k.asked.length, asked, 'no request for the car while it streams');
 });
 
