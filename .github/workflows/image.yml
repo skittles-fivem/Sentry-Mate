@@ -9,10 +9,14 @@ name: Image
 #     in the label org.opencontainers.image.version=build-N.
 #   - A push to main that changes code publishes `latest`, `build-N` and
 #     `sha-<commit>` (pin a `build-` or `sha-` tag in the compose file to
-#     stay on, or go back to, a version). `latest` only ever goes forward: a
+#     stay on, or go back to, a version). `latest` only goes forward: a
 #     run whose build number is below the one `latest` is on (an older run
 #     started again after a newer one published) pushes its `build-` and
-#     `sha-` tags and leaves `latest` alone.
+#     `sha-` tags and leaves `latest` alone. Only runs created from the
+#     commit that added this check on are guarded: GitHub starts a run again
+#     with the workflow file of the run's own commit, so a run created before
+#     it still has the old tag step. Do not re-run those (run 196 and any
+#     other run from before it).
 #   - Running it by hand for another branch (Actions > Image > Run workflow)
 #     publishes an image tagged with that branch's name, and `sha-<commit>`
 #     when no image has that tag yet (no `build-N` tag: those are only for
@@ -82,7 +86,9 @@ permissions:
 # build, so `latest` stayed behind. A branch run by hand: a newer one replaces it.
 # That order is only for runs that are running together: a run started again
 # (Re-run jobs) after a newer one published is not held back by it, so the
-# publish job never moves `latest` to an older build than the one it is on.
+# publish job never moves `latest` to an older build than the one it is on
+# (for a run created from this version of the file on; a run created before
+# it runs its own, older file when started again, so do not re-run those).
 concurrency:
   group: image-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}

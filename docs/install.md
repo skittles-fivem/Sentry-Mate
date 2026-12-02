@@ -532,7 +532,9 @@ It shows the build, for example `sentry-mate 0.1.0 (build-1001, sha-6f83191,
 2026-11-17T19:06:35Z)`, and the log shows the same line at every start. The
 data, the tokens and the certificate stay.
 
-`latest` only ever moves to a newer build, never back to an older one. Every image also has a `build-N` and a `sha-` tag. To stay on one with
+`latest` moves to a newer build, not back to an older one (the check is only in the workflow runs created after the
+change that added it; an Image run from before it, started again, still has the old tag step and could move
+`latest` back, so do not re-run those). Every image also has a `build-N` and a `sha-` tag. To stay on one with
 Docker Compose, put it in a `.env` file next to `docker-compose.yml`, then
 run `docker compose up -d`:
 

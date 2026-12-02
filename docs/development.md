@@ -155,7 +155,11 @@ certificate after a restart. Only when all of that passed does it publish both a
 is on right before it tags, and a run whose number is lower (an older run started again after a newer one published,
 which GitHub's concurrency does not hold back) gets its `build-N` and `sha-` tags but leaves `latest` where it is, with
 a warning and a line in the run's summary. If it cannot read what `latest` is on, the job fails and `latest` stays as
-it is: run the job again. The binary in it is built by `.github/build-binary.sh` with the build folder of `main`'s last
+it is: run the job again. Only runs created from the commit that added this check on are guarded: GitHub starts a run
+again with the workflow file of that run's own commit, so a run created before it (run 196 and any other run from
+before it) still has the old tag step and would move `latest` back. Do not re-run those; a rule that also held for
+them would have to live outside the workflow file (a tag protection or ruleset, or a separate promote workflow that
+alone may push `latest`). The binary in it is built by `.github/build-binary.sh` with the build folder of `main`'s last
 run (above); a plain `docker build .` builds the dependencies in a layer of their own (the `manifests` stage of the
 Dockerfile builds them from the Cargo files alone), then the workspace's own crates.
 A run by hand for another branch gets the branch's name as its tag, never `latest` or a
