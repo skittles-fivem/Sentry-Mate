@@ -9,7 +9,10 @@ name: Image
 #     in the label org.opencontainers.image.version=build-N.
 #   - A push to main that changes code publishes `latest`, `build-N` and
 #     `sha-<commit>` (pin a `build-` or `sha-` tag in the compose file to
-#     stay on, or go back to, a version).
+#     stay on, or go back to, a version). `latest` only ever goes forward: a
+#     run whose build number is below the one `latest` is on (an older run
+#     started again after a newer one published) pushes its `build-` and
+#     `sha-` tags and leaves `latest` alone.
 #   - Running it by hand for another branch (Actions > Image > Run workflow)
 #     publishes an image tagged with that branch's name, and `sha-<commit>`
 #     when no image has that tag yet (no `build-N` tag: those are only for
@@ -77,6 +80,9 @@ permissions:
 # finishes and moves `latest`, and keeps its build folder for the next. A
 # cancelled build kept nothing, and a push every few minutes cancelled every
 # build, so `latest` stayed behind. A branch run by hand: a newer one replaces it.
+# That order is only for runs that are running together: a run started again
+# (Re-run jobs) after a newer one published is not held back by it, so the
+# publish job never moves `latest` to an older build than the one it is on.
 concurrency:
   group: image-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -366,6 +372,15 @@ jobs:
     needs: [names, tests, clippy, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # One publish at a time per ref, none cancelled once it runs: the tag step
+    # reads which build `latest` is on and then moves it, so two of them at
+    # once (a re-run beside a new run) could both read the old one. GitHub does
+    # not promise the order they run in: the tag step's build number check is
+    # what stops an older one from taking `latest` back. (Not the workflow's
+    # own group: that one is held by the run itself.)
+    concurrency:
+      group: image-publish-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
@@ -388,20 +403,81 @@ jobs:
         run: |
           image="${{ needs.names.outputs.image }}"
           tag="${{ needs.names.outputs.tag }}"
+          build="${{ needs.names.outputs.build }}"
           sha="$image:sha-${{ needs.names.outputs.short }}"
           test "$(ls | wc -l)" -eq 2
-          tags=()
+          digests="$(printf "$image@sha256:%s " *)"
+
+          # The build number of the image `latest` is on now, read from the
+          # image's own label (the run number, which only goes up): `none` when
+          # there is no `latest` yet, `unknown` when the image has no build
+          # number. Empty (and a failed call) when the registry could not say.
+          published_build() {
+            local out="$RUNNER_TEMP/latest.json" err="$RUNNER_TEMP/latest.err" try
+            for try in 1 2 3; do
+              if docker buildx imagetools inspect "$image:latest" --format '{{json .}}' > "$out" 2> "$err"; then
+                python3 - "$out" <<'PY'
+          import json, re, sys
+          found = []
+          def walk(x):
+              if isinstance(x, dict):
+                  for k, v in x.items():
+                      m = k == "org.opencontainers.image.version" and isinstance(v, str) and re.fullmatch(r"build-([0-9]+)", v)
+                      if m:
+                          found.append(int(m.group(1)))
+                      else:
+                          walk(v)
+              elif isinstance(x, list):
+                  for v in x:
+                      walk(v)
+          walk(json.load(open(sys.argv[1])))
+          print(max(found) if found else "unknown")
+          PY
+                return
+              fi
+              if grep -qiE 'not found|manifest unknown|name unknown' "$err"; then echo none; return; fi
+              cat "$err" >&2
+              sleep $((try * 5))
+            done
+            return 1
+          }
+
           if [ "$tag" = latest ]; then
-            # a release (main): build-N only for one
-            tags+=(-t "$sha" -t "$image:build-${{ needs.names.outputs.build }}")
-          elif ! docker buildx imagetools inspect "$sha" >/dev/null 2>&1; then
+            # a release (main): build-N only for one. Its sha- and build-N tags
+            # are this run's own and always pushed, and first: the tag that
+            # moves (latest, or the branch's) is pushed last, so a run
+            # cancelled in between never leaves latest on a build whose
+            # build-N tag is missing.
+            docker buildx imagetools create -t "$sha" -t "$image:build-$build" $digests
+            # Then `latest`, which an older run must never take back: a run
+            # re-run after a newer one published (or one that was slow, or the
+            # runs not in the order of their numbers) would put users who pull
+            # `latest` (Watchtower, docker compose pull) back on an old build.
+            # It is read here, right before the tag is pushed, not at the start
+            # of the run, and the publish jobs wait for each other (the
+            # concurrency of this job), so no newer run can publish between.
+            # (Not compared with main's head: a push that changes only docs/
+            # runs nothing, and the head is then a commit with no image.)
+            cur="$(published_build)" || cur=""
+            case "$cur" in
+              none) echo "no latest yet: build-$build takes it" ;;
+              unknown) echo "::warning::latest has no build number to compare: build-$build takes it" ;;
+              '' | *[!0-9]*) echo "::error::could not read which build latest is on: it is left as it is (build-$build and $sha are pushed); run this job again"; exit 1 ;;
+              *)
+                if [ "$build" -lt "$cur" ]; then
+                  echo "::warning::latest stays on build-$cur, a newer build than this run's build-$build ($sha and build-$build are pushed)"
+                  echo "latest stays on build-$cur: this run's build-$build is older, so it only got its sha- and build- tags." >> "$GITHUB_STEP_SUMMARY"
+                  exit 0
+                fi
+                ;;
+            esac
+            docker buildx imagetools create -t "$image:latest" $digests
+          else
             # a branch run by hand: sha- only for a commit no image has yet (a
             # branch just reset to main would move the release's)
-            tags+=(-t "$sha")
+            tags=()
+            if ! docker buildx imagetools inspect "$sha" >/dev/null 2>&1; then tags+=(-t "$sha"); fi
+            tags+=(-t "$image:$tag")
+            docker buildx imagetools create "${tags[@]}" $digests
           fi
-          # The tags are pushed one after another, in this order: the one that
-          # moves (latest, or the branch's) last, so a run cancelled in between
-          # never leaves latest on a build whose build-N tag is missing.
-          tags+=(-t "$image:$tag")
-          docker buildx imagetools create "${tags[@]}" $(printf "$image@sha256:%s " *)
           docker buildx imagetools inspect "$image:$tag"
