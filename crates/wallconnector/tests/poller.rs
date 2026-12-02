@@ -50,7 +50,7 @@ async fn a_session_from_plug_in_to_unplug_and_only_the_four_gets() {
     let live = s.live_for(1, Some(7)).expect("live");
     assert!(live.contactor_closed);
     assert_eq!(live.current_a, Some(32.0));
-    assert_eq!(live.phases, Some(2));
+    assert_eq!(live.phases, Some(1));
     assert!((live.power_kw.unwrap() - 32.0 * 240.4 / 1000.0).abs() < 1e-9);
     assert_eq!(live.session_energy_kwh, Some(4.2));
     assert_eq!(live.source, "Data from the Wall Connector");
@@ -85,7 +85,7 @@ async fn a_session_from_plug_in_to_unplug_and_only_the_four_gets() {
     assert!(x.end_ms.is_some() && x.charged);
     assert_eq!(x.energy_wh, Some(4200.0));
     assert_eq!(x.current_peak_a, Some(32.0));
-    assert_eq!(x.phases, Some(2));
+    assert_eq!(x.phases, Some(1));
     assert_eq!(x.handle_temp_max_c, Some(24.5));
     assert!(x.points.is_empty(), "a list carries no curves");
     assert!(!s.session(&c.id, x.id).unwrap().points.is_empty());
@@ -529,4 +529,119 @@ async fn the_part_number_decides_where_the_vitals_look_three_phase() {
         assert!((open.power_peak_kw.unwrap() - kw / 1000.0).abs() < 1e-9, "{mode:?}: {:?}", open.power_peak_kw);
         s.stop();
     }
+}
+
+/// What a version that added the three channels up saved for the owner's 48 A charge with no count from the connector:
+/// every step of the curve (5 min) summed from 15.0 kW (1250 Wh), the last point at rest.
+fn summed_before(connector: &str) -> wallconnector::Session {
+    let mut x = wallconnector::Session::start(connector, 1_000);
+    x.end(901_000);
+    x.charged = true;
+    x.energy_source = wallconnector::EnergySource::Summed;
+    x.current_peak_a = Some(48.5);
+    x.voltage_avg_v = Some(238.7);
+    x.phases = Some(3);
+    x.power_peak_kw = Some(15.0);
+    for (i, (kw, amps, wh)) in
+        [(15.0, 48.5, 0.0), (15.0, 48.5, 1250.0), (15.0, 48.5, 2500.0), (0.0, 0.0, 3750.0)].into_iter().enumerate()
+    {
+        x.points.push(wallconnector::session::Point {
+            t_ms: 1_000 + i as u64 * 300_000,
+            current_a: Some(amps),
+            voltage_v: Some(238.7),
+            power_kw: Some(kw),
+            energy_wh: Some(wh),
+            handle_temp_c: None,
+        });
+    }
+    x.energy_wh = Some(3750.0);
+    x
+}
+
+#[test]
+fn a_summed_energy_saved_for_a_north_american_connector_is_read_with_the_corrected_power() {
+    let (_t, data, v) = vault();
+    let s = Service::new(&data, v, options(9));
+    let c = s.add(draft("Garage")).unwrap();
+    let x = summed_before(&c.id);
+    let right_wh = 3750.0 * (48.5 * 238.7 / 1000.0) / 15.0;
+    // (the list the table and the report read, without curves)
+    let listed = |s: &Service| s.sessions(&c.id).unwrap()[0].energy_wh.unwrap();
+    let full = |s: &Service| s.session(&c.id, x.id).unwrap();
+    s.store().put_session(&x).unwrap();
+    // the part number is not known yet: as saved
+    assert_eq!(listed(&s), 3750.0);
+    // read: the energy of the car's power over the same time (11.58 kW, not the 15.0 kW of the channels)
+    s.store().note(&c.id, |c| c.identity.part_number = Some("1457768-02-H".into())).unwrap();
+    assert!((listed(&s) - right_wh).abs() < 1e-6, "{}", listed(&s));
+    let one = full(&s);
+    assert!((one.energy_wh.unwrap() - right_wh).abs() < 1e-6);
+    assert_eq!(one.energy_wh, one.points.last().unwrap().energy_wh);
+    let step = right_wh / 3.0;
+    for (i, p) in one.points.iter().enumerate() {
+        assert!((p.energy_wh.unwrap() - step * i as f64).abs() < 1e-6, "{i}: {:?}", p.energy_wh);
+    }
+    // a session written again (the poller's save) is read the same way in the list too
+    s.store().put_session(&x).unwrap();
+    assert!((listed(&s) - right_wh).abs() < 1e-6, "{}", listed(&s));
+    // the efficiency of the charge (2.6 kWh into the pack) is the real one, not the 69 % the summed 3.75 kWh gave
+    let (conn, _) = s.get(&c.id).unwrap();
+    let log = s.sessions(&c.id).unwrap();
+    let w = wallconnector::WallEnergy::of(&conn, &[&log[0]], 1_000, 901_000).expect("matched");
+    assert_eq!(w.efficiency(Some(2.6)).map(|e| (e * 100.0).round()), Some(90.0));
+    // the saved session itself was never changed: with another part number it reads as it was saved
+    s.store().note(&c.id, |c| c.identity.part_number = Some("TEST-PART-01".into())).unwrap();
+    assert_eq!(listed(&s), 3750.0);
+    assert_eq!(full(&s).points.last().unwrap().energy_wh, Some(3750.0));
+}
+
+#[test]
+fn a_connectors_own_energy_count_is_never_put_right_for_a_north_american_connector() {
+    let (_t, data, v) = vault();
+    let s = Service::new(&data, v, options(9));
+    let c = s.add(draft("Garage")).unwrap();
+    let mut x = summed_before(&c.id);
+    x.energy_source = wallconnector::EnergySource::Connector;
+    s.store().put_session(&x).unwrap();
+    s.store().note(&c.id, |c| c.identity.part_number = Some("1457768-02-H".into())).unwrap();
+    assert_eq!(s.sessions(&c.id).unwrap()[0].energy_wh, Some(3750.0));
+    assert_eq!(s.session(&c.id, x.id).unwrap().points.last().unwrap().energy_wh, Some(3750.0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_session_the_poller_goes_on_with_is_written_as_it_was_saved_not_as_it_is_read() {
+    // the owner's real vitals (a North American unit at 48 A) while a session saved by the version that added the
+    // channels up is open (3 phases, 15.0 kW, the energy summed from it): the poller goes on from the saved one and
+    // saves it again on its first reading and again on its stop, and neither reads it for the part number first
+    let fake = start(Scene { mode: Mode::NorthAmerica, ..Scene::default() }).await;
+    let (_t, data, v) = vault();
+    let s = Service::new(&data, v, options(fake.port));
+    let c = s.add(draft("Garage")).unwrap();
+    let now = wallconnector::now_ms();
+    let mut x = summed_before(&c.id);
+    // (open, begun a few seconds ago, its last reading a second ago: the same plug-in)
+    x.end_ms = None;
+    x.start_ms = now - 10_000;
+    x.id = x.start_ms;
+    x.last_ms = now - 1_000;
+    for (i, p) in x.points.iter_mut().enumerate() {
+        p.t_ms = x.start_ms + i as u64 * 2_000;
+    }
+    s.store().put_session(&x).unwrap();
+    s.store().note(&c.id, |c| c.identity.part_number = Some("1457768-02-H".into())).unwrap();
+    s.start();
+    assert!(until(|| s.status(&c.id).session.is_some_and(|o| o.id == x.id)).await, "{:?}", s.status(&c.id));
+    s.stop();
+    // as saved (another part number reads what the poller wrote as it was): not the corrected phases, power and energy
+    s.store().note(&c.id, |c| c.identity.part_number = Some("TEST-PART-01".into())).unwrap();
+    let one = s.session(&c.id, x.id).unwrap();
+    assert_eq!((one.phases, one.power_peak_kw), (Some(3), Some(15.0)));
+    assert_eq!(one.points[0].power_kw, Some(15.0));
+    assert_eq!(one.points[0].energy_wh, Some(0.0));
+    assert_eq!(one.points[3].energy_wh, Some(3750.0), "the curve's summed energy as it was saved");
+    assert_eq!(one.points[1].power_kw, Some(15.0));
+    // and for the part number it reads as before
+    s.store().note(&c.id, |c| c.identity.part_number = Some("1457768-02-H".into())).unwrap();
+    let one = s.session(&c.id, x.id).unwrap();
+    assert_eq!((one.phases, one.points[1].power_kw), (Some(1), Some(48.5 * 238.7 / 1000.0)));
 }

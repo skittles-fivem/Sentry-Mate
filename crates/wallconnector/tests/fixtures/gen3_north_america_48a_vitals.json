@@ -1,4 +1,7 @@
 {
+  "contactor_closed": true,
+  "vehicle_connected": true,
+  "session_s": 2685,
   "grid_v": 238.7,
   "grid_hz": 59.813,
   "vehicle_current_a": 48.5,
@@ -9,6 +12,19 @@
   "voltageA_v": 244.1,
   "voltageB_v": 244.5,
   "voltageC_v": 120.5,
-  "contactor_closed": true,
-  "vehicle_connected": true
+  "relay_k1_v": 6.0,
+  "relay_k2_v": 0.0,
+  "pcba_temp_c": 42.0,
+  "handle_temp_c": 22.9,
+  "mcu_temp_c": 27.7,
+  "uptime_s": 1251665,
+  "input_thermopile_uv": -2013,
+  "prox_v": 1.5,
+  "pilot_high_v": 0.1,
+  "pilot_low_v": 0.0,
+  "session_energy_wh": 8757.000,
+  "config_status": 5,
+  "evse_state": 11,
+  "current_alerts": [],
+  "evse_not_ready_reasons": [1]
 }

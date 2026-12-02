@@ -279,9 +279,15 @@ impl Session {
     /// as 3 phases and 15 kW, where the car drew 11.6 kW on one):
     /// - `phases` is 1 at most;
     /// - the highest power (and each curve point's) is the current at the voltage when the saved one is more than
-    ///   [`POWER_SLACK`] above it (a saved power that agrees is kept as it is).
+    ///   [`POWER_SLACK`] above it (a saved power that agrees is kept as it is);
+    /// - the energy is kept as it is when it is the connector's own count ([`EnergySource::Connector`]). A summed
+    ///   one ([`EnergySource::Summed`]: the connector sent no count) was added up from the power that was saved, so it
+    ///   is put right with it: each step of the curve (the energy added from one point to the next) is scaled by the
+    ///   same factor as the power the step was summed from (the corrected over the saved), and `energy_wh` follows
+    ///   the curve's last point. A session with no curve (an old one) has `energy_wh` scaled by the factor of its
+    ///   highest power, which is an estimate.
     ///
-    /// The energy is never touched: `energy_wh` is the connector's own count.
+    /// Reading it again changes nothing more (a corrected power agrees with its current).
     pub fn for_market(mut self, market: Market) -> Session {
         if market != Market::NorthAmerica {
             return self;
@@ -291,11 +297,48 @@ impl Session {
             (Some(p), Some(a), Some(v)) if a > PHASE_MIN_A && p > a * v / 1000.0 * POWER_SLACK => Some(a * v / 1000.0),
             (saved, _, _) => saved,
         };
-        self.power_peak_kw = put_right(self.power_peak_kw, self.current_peak_a, self.voltage_avg_v);
+        // how much of the saved power is left once it is put right
+        let factor = |saved: Option<f64>, right: Option<f64>| match (saved, right) {
+            (Some(s), Some(r)) if s > 0.0 && r < s => r / s,
+            _ => 1.0,
+        };
+        let peak = put_right(self.power_peak_kw, self.current_peak_a, self.voltage_avg_v);
+        let peak_factor = factor(self.power_peak_kw, peak);
+        self.power_peak_kw = peak;
+        let summed = self.energy_source == EnergySource::Summed;
+        // (the energy at the point before and the factor of its power: what it added up to the next point)
+        let mut before: Option<(f64, f64)> = None;
+        let mut summed_wh = 0.0;
+        // the saved and the corrected energy at the last point with one
+        let mut last: Option<(f64, f64)> = None;
         for p in &mut self.points {
-            p.power_kw = put_right(p.power_kw, p.current_a, p.voltage_v);
+            let right = put_right(p.power_kw, p.current_a, p.voltage_v);
+            let f = factor(p.power_kw, right);
+            p.power_kw = right;
+            if summed && let Some(wh) = p.energy_wh {
+                summed_wh = match before {
+                    Some((was, f_was)) => summed_wh + (wh - was).max(0.0) * f_was,
+                    None => wh * f,
+                };
+                before = Some((wh, f));
+                last = Some((wh, summed_wh));
+                p.energy_wh = Some(summed_wh);
+            }
+        }
+        if summed {
+            self.energy_wh = match (self.energy_wh, last) {
+                (Some(wh), Some((was, now))) if was > 0.0 => Some(if wh == was { now } else { wh * now / was }),
+                (Some(wh), None) => Some(wh * peak_factor),
+                (wh, _) => wh,
+            };
         }
         self
+    }
+
+    /// [`Session::summary`] of the session as [`Session::for_market`] reads it (its curve is needed to put a summed
+    /// energy right, so it is read with the curve and the curve is left out after).
+    pub fn summary_for_market(&self, market: Market) -> Session {
+        if market == Market::NorthAmerica { self.clone().for_market(market).summary() } else { self.summary() }
     }
 
     /// The session without its curve (for lists).
@@ -585,13 +628,111 @@ mod tests {
             assert!((s.power_peak_kw.unwrap() - 48.5 * 238.7 / 1000.0).abs() < 1e-9, "{market:?}");
             assert!(s.points.iter().all(|p| (p.power_kw.unwrap() - 11.57695).abs() < 1e-4));
             // and the energy summed over the time with no count from the connector is the car's too
+            let mut no_count = on.clone();
+            no_count.session_energy_wh = None;
             let mut b = Builder::new("wc1", None);
             b.set_market(market);
-            b.feed(0, &on);
-            b.feed(60_000, &on);
-            let wh = b.open().unwrap().energy_wh.unwrap();
+            b.feed(0, &no_count);
+            b.feed(60_000, &no_count);
+            let x = b.open().unwrap();
+            assert_eq!(x.energy_source, EnergySource::Summed, "{market:?}");
+            let wh = x.energy_wh.unwrap();
             assert!((wh - 48.5 * 238.7 / 60.0).abs() < 1e-6, "{wh}");
         }
+    }
+
+    #[test]
+    fn the_real_vitals_carry_the_connectors_count_of_a_session_that_began_before_the_first_reading() {
+        // the connector's session is 2685 s old at the first reading and counts 8757 Wh: not this session's, which
+        // starts at 0 and counts what the connector adds after
+        let on = v(std::str::from_utf8(NA_48A).unwrap());
+        assert_eq!((on.session_s, on.session_energy_wh), (Some(2685), Some(8757.0)));
+        let mut b = Builder::new("wc1", None);
+        b.set_market(Market::NorthAmerica);
+        b.feed(0, &on);
+        assert_eq!(b.open().unwrap().energy_source, EnergySource::Connector);
+        assert_eq!(b.open().unwrap().energy_wh, Some(0.0));
+        let mut later = on.clone();
+        (later.session_s, later.session_energy_wh) = (Some(2690), Some(8757.0 + 64.0));
+        b.feed(5_000, &later);
+        assert_eq!(b.open().unwrap().energy_wh, Some(64.0));
+    }
+
+    /// A session of the owner's connector saved by the version that added its channels up, with no count from the
+    /// connector: every step summed from 15.0 kW (a quarter of an hour in 5 min steps, the last one at rest).
+    fn summed_before(market_fixture: &Vitals) -> Session {
+        let mut s = Session::start("wc1", 1_000);
+        s.charged = true;
+        s.energy_source = EnergySource::Summed;
+        s.current_peak_a = market_fixture.vehicle_current_a;
+        s.voltage_avg_v = market_fixture.grid_v;
+        s.phases = Some(3);
+        s.power_peak_kw = Some(15.0);
+        let step = 300_000u64;
+        // 15.0 kW over 5 min is 1250 Wh
+        for (i, (kw, amps, wh)) in
+            [(15.0, 48.5, 0.0), (15.0, 48.5, 1250.0), (15.0, 48.5, 2500.0), (0.0, 0.0, 3750.0)].into_iter().enumerate()
+        {
+            s.points.push(Point {
+                t_ms: 1_000 + i as u64 * step,
+                current_a: Some(amps),
+                voltage_v: market_fixture.grid_v,
+                power_kw: Some(kw),
+                energy_wh: Some(wh),
+                handle_temp_c: None,
+            });
+        }
+        s.energy_wh = Some(3750.0);
+        s
+    }
+
+    #[test]
+    fn a_summed_energy_is_put_right_with_the_power_for_a_north_american_connector_only() {
+        let on = v(std::str::from_utf8(NA_48A).unwrap());
+        let stored = summed_before(&on);
+        let right = 48.5 * 238.7 / 1000.0; // 11.57695 kW
+        let read = stored.clone().for_market(Market::NorthAmerica);
+        // each 5 min step at the car's power: 11.57695 kW over 5 min
+        let step_wh = right * 1000.0 / 12.0;
+        let whs: Vec<f64> = read.points.iter().map(|p| p.energy_wh.unwrap()).collect();
+        for (i, wh) in whs.iter().enumerate() {
+            assert!((wh - step_wh * i as f64).abs() < 1e-6, "{i}: {whs:?}");
+        }
+        assert_eq!(read.energy_source, EnergySource::Summed);
+        assert!((read.energy_wh.unwrap() - step_wh * 3.0).abs() < 1e-6, "{:?}", read.energy_wh);
+        assert!(read.energy_wh.unwrap() < stored.energy_wh.unwrap() * 0.8);
+        // the session's energy is its curve's last (the efficiency and the cost are worked out from it)
+        assert_eq!(read.energy_wh, read.points.last().unwrap().energy_wh);
+        // reading it again changes nothing more
+        let again = read.clone().for_market(Market::NorthAmerica);
+        assert!((again.energy_wh.unwrap() - read.energy_wh.unwrap()).abs() < 1e-9, "{:?}", again.energy_wh);
+        assert_eq!((again.phases, again.power_peak_kw), (read.phases, read.power_peak_kw));
+        // a connector that is not one, or not known to be: as it was saved
+        for market in [Market::Other, Market::Unknown] {
+            assert_eq!(stored.clone().for_market(market), stored);
+        }
+        // the list reads it the same without carrying the curve
+        let listed = stored.summary_for_market(Market::NorthAmerica);
+        assert!(listed.points.is_empty());
+        assert_eq!(listed.energy_wh, read.energy_wh);
+        assert_eq!(stored.summary_for_market(Market::Unknown), stored.summary());
+        // a session whose curve was dropped (an old one) is scaled by its highest power's factor, an estimate
+        let mut old = stored.clone();
+        old.points.clear();
+        let est = old.for_market(Market::NorthAmerica);
+        assert!((est.energy_wh.unwrap() - 3750.0 * right / 15.0).abs() < 1e-6, "{:?}", est.energy_wh);
+        // the connector's own count is never touched
+        let mut counted = stored.clone();
+        counted.energy_source = EnergySource::Connector;
+        let read = counted.clone().for_market(Market::NorthAmerica);
+        assert_eq!(read.energy_wh, counted.energy_wh);
+        assert!(read.points.iter().zip(&counted.points).all(|(a, b)| a.energy_wh == b.energy_wh));
+        // a summed energy with a power that agrees (40 A at 240 V) is kept
+        let mut agrees = Session::start("wc1", 5);
+        agrees.energy_source = EnergySource::Summed;
+        (agrees.energy_wh, agrees.power_peak_kw) = (Some(800.0), Some(9.6));
+        (agrees.current_peak_a, agrees.voltage_avg_v) = (Some(40.0), Some(240.0));
+        assert_eq!(agrees.clone().for_market(Market::NorthAmerica), agrees);
     }
 
     #[test]
@@ -626,7 +767,7 @@ mod tests {
         let powers: Vec<f64> = read.points.iter().map(|p| p.power_kw.unwrap()).collect();
         assert_eq!(powers[0], 0.0, "no current: no power");
         assert!(powers[1..].iter().all(|p| (p - 11.57695).abs() < 1e-9), "{powers:?}");
-        // never the energy, the times, the currents or the car
+        // never the connector's own energy count, the times, the currents or the car
         assert_eq!(
             (read.energy_wh, read.current_peak_a, read.voltage_avg_v),
             (stored.energy_wh, Some(48.5), Some(238.7))

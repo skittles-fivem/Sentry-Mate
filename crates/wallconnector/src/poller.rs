@@ -433,9 +433,10 @@ impl Poller {
         }
     }
 
-    /// The builder of this connector, with its open session from the store (after a restart).
+    /// The builder of this connector, with its open session from the store (after a restart). As saved: what the poller
+    /// writes again is what it read, not the session as a part number reads it ([`Store::sessions`]).
     fn builder(&self) -> Builder {
-        let open = self.store.sessions(&self.id).ok().and_then(|s| s.into_iter().last());
+        let open = self.store.sessions_saved(&self.id).ok().and_then(|s| s.into_iter().last());
         Builder::new(&self.id, open)
     }
 
@@ -449,10 +450,10 @@ impl Poller {
     pub fn flush(shared: &Shared, store: &Store) {
         let open = lock(&shared.status).session.clone();
         if let Some(s) = open
-            && let Ok(all) = store.sessions(&s.connector)
+            && let Ok(all) = store.sessions_saved(&s.connector)
             && let Some(full) = all.into_iter().find(|x| x.id == s.id)
         {
-            // the saved one has the curve; take the newer totals into it
+            // the saved one (not as a part number reads it) has the curve; take the newer totals into it
             let mut merged = s;
             merged.points = full.points;
             let _ = store.put_session(&merged);

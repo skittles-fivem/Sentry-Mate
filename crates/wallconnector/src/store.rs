@@ -296,14 +296,22 @@ impl Store {
         Ok(c)
     }
 
-    /// Connector `id`'s sessions, oldest first.
+    /// Connector `id`'s sessions, oldest first, as they are read for its part number ([`Session::for_market`]): for
+    /// views and reports, never to be written back (the poller reads [`Store::sessions_saved`]).
     pub fn sessions(&self, id: &str) -> Result<Vec<Session>, StoreError> {
+        let market = self.market_of(id);
+        Ok(self.sessions_saved(id)?.into_iter().map(|s| s.for_market(market)).collect())
+    }
+
+    /// Connector `id`'s sessions, oldest first, exactly as saved. What the poller goes on from and writes again
+    /// (an open session after a restart, the curve on a stop), so that reading them for a part number never
+    /// rewrites what was saved.
+    pub(crate) fn sessions_saved(&self, id: &str) -> Result<Vec<Session>, StoreError> {
         if !id_ok(id) {
             return Err(StoreError::NotFound);
         }
         let (p, l) = self.sessions_path(id);
-        let market = self.market_of(id);
-        Ok(self.read::<SessionsFile>(&p, &l)?.sessions.into_iter().map(|s| s.for_market(market)).collect())
+        Ok(self.read::<SessionsFile>(&p, &l)?.sessions)
     }
 
     /// What connector `id`'s part number says about its supply (not known for one that is not there).
@@ -318,7 +326,7 @@ impl Store {
     /// `sessions` of connector `id` without their curves, read as [`Store::sessions`] reads them.
     fn summaries_of(&self, id: &str, sessions: &[Session]) -> Arc<Vec<Session>> {
         let market = self.market_of(id);
-        Arc::new(sessions.iter().map(|s| s.summary().for_market(market)).collect())
+        Arc::new(sessions.iter().map(|s| s.summary_for_market(market)).collect())
     }
 
     /// Says which car session `session` of connector `id` charged (`None`: not said; worked out again). The car
@@ -379,6 +387,12 @@ impl Store {
 
     /// Connector `id`'s sessions without their curves, oldest first (kept in memory once read).
     pub fn summaries(&self, id: &str) -> Result<Arc<Vec<Session>>, StoreError> {
+        if let Some(s) = lock(&self.inner.summaries).get(id) {
+            return Ok(s.clone());
+        }
+        // read and kept under the store's lock, as `note` and `change` put the cache right under it: a list read for
+        // a part number that was not said yet is never kept after the part number was
+        let _g = lock(&self.inner.lock);
         if let Some(s) = lock(&self.inner.summaries).get(id) {
             return Ok(s.clone());
         }
