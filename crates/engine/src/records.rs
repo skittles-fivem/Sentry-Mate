@@ -937,6 +937,22 @@ pub(crate) fn put_now_at(db: &Db, car: CarId, m: &BTreeMap<String, u64>) -> Resu
     put(db, NS, &key, m)
 }
 
+/// [`put_now_at`] for the live fast path, which never takes the car's lock and so is no part of a hold: written to
+/// the db at once (a hold dropped unwritten, a rebuild stopped, never loses it), and the held copy, when the car's
+/// records are held, replaced too (so the hold's own write later writes this, never an older one).
+pub(crate) fn put_now_at_through(db: &Db, car: CarId, m: &BTreeMap<String, u64>) -> Result<()> {
+    let key = format!("car/{car}/now_at");
+    held_put(db, &key, Some(std::sync::Arc::new(NowAt(m.clone()))));
+    put(db, NS, &key, m)
+}
+
+/// [`put_now_from`] for the live fast path, as [`put_now_at_through`].
+pub(crate) fn put_now_from_through(db: &Db, car: CarId, m: &BTreeMap<String, model::Input>) -> Result<()> {
+    let key = format!("car/{car}/now_from");
+    held_put(db, &key, (!m.is_empty()).then(|| std::sync::Arc::new(NowFrom(m.clone()))));
+    write_now_from(db, &key, m)
+}
+
 /// When each of a car's newest values was recorded, as held ([`Hold`]).
 #[derive(Clone, Serialize)]
 #[serde(transparent)]

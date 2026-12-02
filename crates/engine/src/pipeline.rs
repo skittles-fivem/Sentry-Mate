@@ -1025,8 +1025,15 @@ impl Engine {
             sample: merged,
             place,
         };
-        records::put_now_at(db, car, &at)?;
-        records::put_now_from(db, car, &from)?;
+        if live {
+            // (the fast path holds no lock of the car's: never into a hold of its records, which a rebuild that stops
+            // drops unwritten)
+            records::put_now_at_through(db, car, &at)?;
+            records::put_now_from_through(db, car, &from)?;
+        } else {
+            records::put_now_at(db, car, &at)?;
+            records::put_now_from(db, car, &from)?;
+        }
         // a full rebuild's day of logs: held, written with the day's records (as `set_now`, the newer one kept)
         let mine = !live && self.holds_for(car);
         if let Some(h) = lock(&self.inner.now_held).as_mut().filter(|_| mine) {
