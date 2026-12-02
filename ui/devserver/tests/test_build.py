@@ -4,6 +4,7 @@ server update (POST /__dev/new-build). Files under a build's address give the fi
 from __future__ import annotations
 
 from .helpers import ServerCase
+from mockapi.server import name_build  # noqa: E402  (helpers puts the devserver on the path)
 
 
 class Build(ServerCase):
@@ -42,6 +43,26 @@ class Build(ServerCase):
         # a file is never changed
         st, _, js = c.request("GET", "/core/app.js")
         self.assertNotIn(b"sentry-mate-build", js)
+
+    def test_a_page_with_no_head_is_named_before_its_first_tag(self):
+        """HTML allows leaving out <head>: the meta goes before the first tag that is no doctype, comment or <html>,
+        as the real server puts it (crates/web/src/packs/index.rs)."""
+        meta = b'<meta name="sentry-mate-build" content="b1">'
+        page = b'<!doctype html><!-- note --><HTML lang="en"><meta charset=utf-8><title>x</title>'
+        out = name_build(page, "b1")
+        self.assertEqual(out.count(meta), 1, out)
+        self.assertLess(out.index(b"<HTML"), out.index(meta))
+        self.assertLess(out.index(meta), out.index(b"<meta charset"))
+        self.assertLess(name_build(b"<p>x</p>", "b1").index(meta), name_build(b"<p>x</p>", "b1").index(b"<p>"))
+        self.assertLess(name_build(b"<html5 x>", "b1").index(meta), name_build(b"<html5 x>", "b1").index(b"<html5"))
+        # with a <head>, after it and once
+        with_head = name_build(b"<html><head><title>x</title></head>", "b1")
+        self.assertEqual(with_head.count(meta), 1)
+        self.assertLess(with_head.index(b"<head>"), with_head.index(meta))
+        # no tag at all, or no build: as it was
+        self.assertEqual(name_build(b"text", "b1"), b"text")
+        self.assertEqual(name_build(page, ""), page)
+        self.assertEqual(name_build(page, 'a"><script>'), page)
 
     def test_a_file_under_an_old_build_is_the_file_now(self):
         c = self.c

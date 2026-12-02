@@ -129,7 +129,8 @@ function worker() {
   const listeners = {};
   const caches = fakeCaches();
   const asked = [];
-  // the windows open while the worker takes over (matchAll), and the addresses it loaded them with (navigate)
+  // the windows open while the worker takes over (matchAll: { url, visibilityState }), and the addresses it loaded
+  // them with (navigate)
   const tabs = [];
   const navigated = [];
   let answer = () => { throw new TypeError('offline'); };
@@ -144,7 +145,7 @@ function worker() {
     skipWaiting: () => {},
     clients: {
       claim: async () => {},
-      matchAll: async (o) => (o && o.type === 'window' ? tabs.map((url) => ({ url, navigate: async (to) => { navigated.push([url, to]); } })) : []),
+      matchAll: async (o) => (o && o.type === 'window' ? tabs.map(({ url, visibilityState }) => ({ url, visibilityState, navigate: async (to) => { navigated.push([url, to]); } })) : []),
     },
   };
   vm.runInNewContext(SCRIPT, { self, caches, fetch, Response, Headers, URL, Date, Promise, Map, Set, String, Math, console });
@@ -271,12 +272,15 @@ test('an answer naming another build drops a kept page of the old build; a kept 
   await w.go('/api/v1/cars');
   await settle();
   assert.ok(w.caches.store.get('sm-shell-v2').size, 'the page of b1 is kept');
-  // the update: any answer that names b2 drops the kept page of b1
+  // the update: any answer that names b2 replaces the kept page of b1 with the page the server sends now
   w.answer = (url) => (url.includes('/api/') ? json({ ok: 2 }, { 'X-Sentry-Mate-Build': 'b2' }) : built('bbb', 'b2'));
   await w.go('/api/v1/cars');
   await settle();
-  assert.equal(w.caches.store.get('sm-shell-v2').size, 0, 'the page of b1 went');
-  // so the next load is the network's
+  assert.equal(w.caches.store.get('sm-shell-v2').size, 1, 'a page is kept in its place');
+  // so the next load draws the page of b2, and offline too
+  w.answer = () => { throw new TypeError('offline'); };
+  assert.match(await (await w.go('/cars/c1', nav)).text(), /_v\/bbb/, 'offline: the page of b2');
+  w.answer = (url) => (url.includes('/api/') ? json({ ok: 2 }, { 'X-Sentry-Mate-Build': 'b2' }) : built('bbb', 'b2'));
   assert.match(await (await w.go('/cars/c1', nav)).text(), /_v\/bbb/);
 
   // a page of b1 kept again (a refresh that came in late): with b2 seen, the network first
@@ -312,17 +316,44 @@ test('an immutable file the browser\'s own cache answers does not tell the worke
   w.answer = (url) => (url.includes('/api/') ? json({ ok: 1 }, { 'X-Sentry-Mate-Build': 'b3' }) : built('ccc', 'b3'));
   await w.go('/api/v1/cars');
   await settle();
-  assert.equal(w.caches.store.get('sm-shell-v2').size, 0, 'the page of b2 went when the API named b3');
+  assert.equal(w.caches.store.get('sm-shell-v2').size, 1, 'the page of b2 was replaced when the API named b3');
+  w.answer = () => { throw new TypeError('offline'); };
+  assert.match(await (await w.go('/cars/c1', nav)).text(), /_v\/ccc/, 'offline: the page of b3');
 });
 
-test('a worker that replaces one with other cache names loads the open tabs again once, past the cache', async () => {
+test('an update with the network unable to give the page keeps the old page (the load that finds it asks the network first)', async () => {
+  const w = worker();
+  w.answer = () => built('aaa', 'b1');
+  await w.go('/', nav);
+  await w.message({ type: 'sentry-mate:warm' });
+  await settle();
+  // the API names b2, but the page cannot be fetched now
+  w.answer = (url) => {
+    if (url.includes('/api/')) return json({ ok: 2 }, { 'X-Sentry-Mate-Build': 'b2' });
+    throw new TypeError('offline');
+  };
+  await w.go('/api/v1/cars');
+  await settle();
+  assert.equal(w.caches.store.get('sm-shell-v2').size, 1, 'the old page stays, so the app opens offline');
+  w.answer = () => { throw new TypeError('offline'); };
+  assert.match(await (await w.go('/cars/c1', nav)).text(), /_v\/aaa/, 'offline: the kept page');
+  // back online: the load asks the network first (the server's build is b2, the kept page is b1)
+  w.answer = (url) => (url.includes('/api/') ? json({ ok: 2 }, { 'X-Sentry-Mate-Build': 'b2' }) : built('bbb', 'b2'));
+  assert.match(await (await w.go('/cars/c1', nav)).text(), /_v\/bbb/);
+});
+
+test('a worker that replaces one with other cache names loads the tab in front again once, past the cache, and no other tab', async () => {
   const w = worker();
   for (const name of ['sm-shell-v1', 'sm-assets-v1', 'other']) await w.caches.open(name);
   await (await w.caches.open('sm-shell-v1')).put('/', html('old'));
-  w.tabs.push(`${ORIGIN}/settings/integrations?tab=x#keys`, `${ORIGIN}/cars/c1`);
+  w.tabs.push(
+    { url: `${ORIGIN}/cars/c1`, visibilityState: 'hidden' }, // a tab behind, maybe with a half-filled form
+    { url: `${ORIGIN}/settings/integrations?tab=x#keys`, visibilityState: 'visible' },
+    { url: `${ORIGIN}/setup`, visibilityState: 'hidden' },
+  );
   await w.activate();
   assert.ok(!w.caches.store.has('sm-shell-v1') && !w.caches.store.has('sm-assets-v1') && !w.caches.store.has('other'), 'the old caches went');
-  assert.equal(w.navigated.length, 2, 'each open tab is loaded again');
+  assert.equal(w.navigated.length, 1, 'only the tab in front is loaded again');
   const [from, to] = w.navigated[0];
   assert.equal(from, `${ORIGIN}/settings/integrations?tab=x#keys`);
   const u = new URL(to);
@@ -337,7 +368,7 @@ test('a worker that replaces one with other cache names loads the open tabs agai
 
 test('a first install, or a worker with the same cache names, loads no open tab again', async () => {
   const w = worker();
-  w.tabs.push(`${ORIGIN}/cars/c1`);
+  w.tabs.push({ url: `${ORIGIN}/cars/c1`, visibilityState: 'visible' });
   await w.activate();
   assert.deepEqual(w.navigated, [], 'nothing was kept by an older worker');
   for (const name of ['sm-shell-v2', 'sm-assets-v2', 'other']) await w.caches.open(name);

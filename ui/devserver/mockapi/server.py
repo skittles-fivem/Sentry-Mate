@@ -446,15 +446,23 @@ NEVER_SERVED = ("mock-api.js", "mock-api.mjs")  # the packs' made-up stand-in fo
 # (crates/web/src/packs/index.rs, BUILD_META; ui/shared/build.js reads it).
 BUILD_META = "sentry-mate-build"
 _HEAD = re.compile(rb"<head(?=[\s>])[^>]*>", re.IGNORECASE)
+# the first tag that is no doctype, comment, processing instruction or <html>: where the meta goes with no <head>
+_FIRST_TAG = re.compile(rb"<(?![!?]|html(?=[\s/>]))", re.IGNORECASE)
 
 
 def name_build(html, build):
-    """index.html with the build it is named once right after <head> (as it is when there is no <head>)."""
-    m = _HEAD.search(html)
-    if not m or not re.fullmatch(r"[A-Za-z0-9_-]+", build or ""):
+    """index.html with the build it is named once right after <head>, or before its first tag that is no doctype,
+    comment or <html> when there is no <head> (HTML allows that), as the real server does."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", build or ""):
         return html
     meta = f'\n  <meta name="{BUILD_META}" content="{build}">'.encode()
-    return html[:m.end()] + meta + html[m.end():]
+    m = _HEAD.search(html)
+    if m:
+        return html[:m.end()] + meta + html[m.end():]
+    m = _FIRST_TAG.search(html)
+    if not m:
+        return html
+    return html[:m.start()] + meta + html[m.start():]
 
 
 def parse_query(text):

@@ -65,7 +65,8 @@ fn the_script_keeps_to_its_rules() {
         "const FRESH = '_fresh';",
         "const other = serverBuild !== null && keptBuild !== null && keptBuild !== serverBuild;",
         "if (fresh || other) {",
-        "if (was && was !== serverBuild) await cache.delete(SHELL_KEY);",
+        "if (!was || was === serverBuild) return;",
+        "await keepShell(page, gen, kept);",
         "if (lasting(res)) event.waitUntil(keepFile(key, res.clone(), gen));",
         "if (lasting(res)) await keepFile(key, res, gen);",
         "return keepable(res) && /\\bimmutable\\b/i.test(res.headers.get('cache-control') || '');",
@@ -108,7 +109,8 @@ fn the_script_keeps_to_its_rules() {
     let warm = &js[js.find("async function warm").unwrap()..];
     let warm = &warm[..warm.find("\n/* ---").unwrap()];
     assert!(!warm.contains("noteBuild"), "{warm}");
-    // tabs drawn from a page kept under the older cache names are loaded again once, when this worker takes over
+    // the tab in front, drawn from a page kept under the older cache names, is loaded again once, when this worker
+    // takes over; a tab that is not in front (it may hold a half-filled form) never is
     let activate = &js[js.find("'activate'").unwrap()..];
     let activate = &activate[..activate.find("\nself.addEventListener('message'").unwrap()];
     assert!(
@@ -116,8 +118,18 @@ fn the_script_keeps_to_its_rules() {
             && activate.contains("await self.clients.claim();")
             && activate.contains("if (handedOver) await loadAgain();")
             && activate.contains("self.clients.matchAll({ type: 'window' })")
-            && activate.contains("tab.navigate(u.href)"),
+            && activate.contains("if (tab.visibilityState !== 'visible') continue;")
+            && activate.find("if (tab.visibilityState !== 'visible') continue;")
+                < activate.find("tab.navigate(u.href)"),
         "{activate}"
+    );
+    // the page the worker keeps in place of a dropped one is the server's now, asked with the session's cookie
+    let note = &js[js.find("function noteBuild").unwrap()..];
+    let note = &note[..note.find("\n}\n").unwrap()];
+    assert!(
+        note.contains("fetch('/', { credentials: 'same-origin', cache: 'no-cache', redirect: 'manual' })")
+            && !note.contains("cache.delete"),
+        "{note}"
     );
     // API answers stay in memory: the function that keeps them never opens Cache Storage
     let remember = &js[js.find("async function remember").unwrap()..];

@@ -8,10 +8,11 @@
 //   run (X-Sentry-Mate-Build of any answer): after an update the page that runs is the new one.
 // - The build: every answer from the network says which build the server runs, except a file under /_v/ (the
 //   browser's own cache may answer it, with the build it was fetched from). Once one names another build than
-//   the kept page's, the kept page goes (the next load asks the network), so a server update never leaves an old
-//   page kept. The page itself names its build too, and loads itself again once when it was drawn from an older
-//   copy (ui/shared/build.js). When this worker replaces one that kept a page under other cache names, the tabs
-//   open then (drawn from that page) are loaded again in full once.
+//   the kept page's, the page the server sends now is kept in its place (so a server update neither leaves an old
+//   page kept nor leaves the app without one offline; when the network gives none the old one stays, and the load
+//   that finds it asks the network first). The page itself names its build too, and loads itself again once when it
+//   was drawn from an older copy (ui/shared/build.js). When this worker replaces one that kept a page under other
+//   cache names, the tab in front (drawn from that page) is loaded again in full once; other tabs are not.
 // - Files under /_v/<version>/: the kept copy first; they never change. Only an answer the server says is that
 //   version's own file (`immutable`) is kept: an older version's address gives the current file, `no-cache`, which
 //   is never kept under the old address. Once a new page names another version,
@@ -75,12 +76,16 @@ self.addEventListener('activate', (event) => {
   })());
 });
 
-// The tabs open while an older worker's kept page goes are loaded again in full, past the cache (they run that
-// old page, and the files kept for it went with its caches): once, when the update that renames the caches arrives.
+// The tab the person is looking at is loaded again in full, past the cache (it was drawn from the old worker's kept
+// page, and the files kept for it went with its caches): once, when the update that renames the caches arrives. That
+// update is found by a load of the page, so the tab it was found by is the one in front. A tab that is not in front
+// is never loaded from here (it may hold a half-filled form): it loads itself in full on its next page, as the
+// page that took its build from its first answer does (ui/shared/build.js).
 async function loadAgain() {
   let tabs = [];
   try { tabs = await self.clients.matchAll({ type: 'window' }); } catch { /* none */ }
   for (const tab of tabs) {
+    if (tab.visibilityState !== 'visible') continue;
     try {
       const u = new URL(tab.url);
       u.searchParams.set(FRESH, Date.now().toString(36));
@@ -145,20 +150,26 @@ async function shell(event, req) {
   return kept;
 }
 
-// An answer from the network: the build the server runs. Another one than seen before drops the kept page when it is
-// of another build (the next load asks the network for the page; the refresh under way may already have kept the
-// new one, which stays).
+// An answer from the network: the build the server runs. Another one than seen before replaces the kept page when it
+// is of another build, with the page the server sends now (the refresh under way may already have kept the new one,
+// which stays). The old page is never dropped without one in its place, or the app would not open offline until the
+// next load; when the network gives none, the old one stays (the load that finds it asks the network first).
 function noteBuild(event, res) {
   const b = res && res.headers && res.headers.get(BUILD);
   if (!b || b === serverBuild) return;
   serverBuild = b;
-  const drop = (async () => {
+  const gen = generation;
+  const swap = (async () => {
     const cache = await caches.open(SHELL);
     const kept = await cache.match(SHELL_KEY);
     const was = kept && kept.headers.get(BUILD);
-    if (was && was !== serverBuild) await cache.delete(SHELL_KEY);
+    if (!was || was === serverBuild) return;
+    let page = null;
+    try { page = await fetch('/', { credentials: 'same-origin', cache: 'no-cache', redirect: 'manual' }); } catch { return; }
+    // (the old page's files stay: the tab it drew still loads them)
+    await keepShell(page, gen, kept);
   })().catch(() => {});
-  try { event.waitUntil(drop); } catch { /* the event is over: the work still runs while the worker does */ }
+  try { event.waitUntil(swap); } catch { /* the event is over: the work still runs while the worker does */ }
 }
 
 // Keeps a page answer for the next load, then drops the files of versions the pages no longer name (the one the

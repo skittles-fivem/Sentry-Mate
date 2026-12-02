@@ -8,7 +8,8 @@
 //!   named with `<link rel="modulepreload">` after it, so the browser asks for them all at once instead of one
 //!   level after another.
 //! - The build of the interface the server runs ([`super::Packs::build`], the value of [`super::BUILD_HEADER`]) is
-//!   named in `<meta name="sentry-mate-build">` ([`BUILD_META`]) right after `<head>`: the page knows which build it
+//!   named in `<meta name="sentry-mate-build">` ([`BUILD_META`]) right after `<head>` (a page with no `<head>`, which
+//!   HTML allows: before its first tag that is no doctype, comment or `<html>`): the page knows which build it
 //!   was loaded from, so a page a cache kept from before an update (the service worker's kept page) can tell that
 //!   the server runs another one and load itself again (ui/shared/build.js).
 //!
@@ -46,6 +47,11 @@ pub fn rewrite(
             None => break,
         };
         let tag = &rest[start..tag_end];
+        // a page with no <head> (HTML allows it): the meta goes before the first tag that is no doctype, comment or <html>
+        if !named && !is_head(tag) && !tag.starts_with("<!") && !tag.starts_with("<?") && !opens(tag, b"html") {
+            out.push_str(&format!("\n  <meta name=\"{BUILD_META}\" content=\"{build}\">"));
+            named = true;
+        }
         out.push_str(&rewrite_tag(tag, &prefix, has));
         if !named && is_head(tag) {
             out.push_str(&format!("\n  <meta name=\"{BUILD_META}\" content=\"{build}\">"));
@@ -64,8 +70,17 @@ pub fn rewrite(
 
 /// Whether a tag opens `<head>` (`<head>` or `<head ...>`, any case).
 fn is_head(tag: &str) -> bool {
+    opens(tag, b"head")
+}
+
+/// Whether a tag opens the element `name` (lowercase letters: `<name>` or `<name ...>`, any case).
+fn opens(tag: &str, name: &[u8]) -> bool {
     let t = tag.as_bytes();
-    t.len() >= 6 && t[1..5].eq_ignore_ascii_case(b"head") && matches!(t[5], b'>' | b' ' | b'\t' | b'\n' | b'\r')
+    let n = name.len();
+    t.len() > n + 1
+        && t[0] == b'<'
+        && t[1..=n].eq_ignore_ascii_case(name)
+        && matches!(t[n + 1], b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')
 }
 
 /// A tag with its `src` and `href` values that name a pack file put under `prefix`. Comments and the text between
@@ -225,7 +240,34 @@ mod tests {
         assert!(!out.contains("<header>\n  <meta"), "<header> is not <head>: {out}");
         assert!(!rewrite(html, "abc", "", &has, &read).contains(BUILD_META), "no build: no meta");
         assert!(!rewrite(html, "abc", "a\"><script>", &has, &read).contains(BUILD_META), "only a plain word");
-        assert!(!rewrite("<p>no head</p>", "abc", "abc", &has, &read).contains(BUILD_META));
+        // an empty page has no tag to put it before
+        assert!(!rewrite("no tag at all", "abc", "abc", &has, &read).contains(BUILD_META));
+    }
+
+    #[test]
+    fn a_page_with_no_head_is_named_before_its_first_tag_that_is_no_doctype_comment_or_html() {
+        let p = pack();
+        let has = |x: &str| p.contains_key(x);
+        let read = |x: &str| p.get(x).map(|s| Bytes::from_static(s.as_bytes()));
+        let meta = r#"<meta name="sentry-mate-build" content="0a1b2c3d4e5f6071">"#;
+        let named = |html: &str| rewrite(html, "abc", "0a1b2c3d4e5f6071", &has, &read);
+        let html = r#"<!doctype html><!-- a note --><HTML lang="en"><meta charset=utf-8><title>x</title><script type="module" src="/core/app.js"></script>"#;
+        let out = named(html);
+        assert_eq!(out.matches(meta).count(), 1, "{out}");
+        assert!(out.find("<HTML").unwrap() < out.find(meta).unwrap(), "after <html>: {out}");
+        assert!(out.find(meta).unwrap() < out.find("<meta charset").unwrap(), "before the first tag: {out}");
+        assert!(out.find(meta).unwrap() < out.find("/_v/abc/core/app.js").unwrap(), "before the first script: {out}");
+        // no <html> either, and a page of only a body
+        assert_eq!(named("<p>no head</p>").matches(meta).count(), 1);
+        assert!(named("<p>no head</p>").find(meta).unwrap() < named("<p>no head</p>").find("<p>").unwrap());
+        // <header> and <html5> are no <html>
+        assert!(named("<html5 x>").find(meta).unwrap() < named("<html5 x>").find("<html5").unwrap());
+        // with a <head>, only once and after it
+        let with = named("<html><head><title>x</title></head><body>");
+        assert_eq!(with.matches(meta).count(), 1, "{with}");
+        assert!(with.find("<head>").unwrap() < with.find(meta).unwrap(), "{with}");
+        // no build: no meta
+        assert!(!rewrite(html, "abc", "", &has, &read).contains(BUILD_META));
     }
 
     #[test]
