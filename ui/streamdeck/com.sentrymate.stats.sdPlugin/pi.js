@@ -70,7 +70,7 @@ function saveGlobal() {
   const got = text ? DECK_LINK.fromLink(text) : null;
   const link = got && !got.error ? { server: got.server, token: got.token, pin: got.pin } : {};
   // a new link replaces the whole old one (its pin with it); a wrong one keeps what was saved
-  global = { ...global, ...link, units: $('units').value, every: Math.max(2, Math.min(300, Number($('every').value) || 5)), car: $('car').value.trim() };
+  global = { ...global, ...link, units: $('units').value, every: Math.max(1, Math.min(300, Number($('every').value) || 5)), car: $('car').value.trim() };
   if (!text) { delete global.server; delete global.token; delete global.pin; }
   send({ event: 'setGlobalSettings', context: uuid, payload: global });
   show(got?.error ? REASON[got.error] : '');

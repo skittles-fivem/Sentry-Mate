@@ -20,14 +20,14 @@ cars) is not offered and its key says `connector?`
 - `link.js`: reads the link (`https://<server>/api/v1/deck/now?token=…&pin=cert:<SHA-256>`); HTTPS only, plain
   `http://` only to `127.0.0.1` or `::1`.
 - `bin/plugin.js`: Stream Deck's socket, one live stream for every car key (`GET /api/v1/deck/live`: an answer each
-  time a stat's text or its age's words change (the server looks again every 5 s while it is not live, so a value that stops coming dims), at most ten a second, so while the car's live feed streams a key follows each CAN frame;
+  time a stat's text or its age's words change (the server looks again every 5 s while it is not live, so a value that stops coming dims), at most twenty a second, so while the car's live feed streams a key follows each CAN frame;
   opened again when the server ends it, after a growing pause when it fails), one request for every car key against a
   server without it, one for every Wall Connector key, the pinned TLS check before the token is sent, and the keys'
   pictures (a key is redrawn only when its picture changes; a live key says LIVE with a steady dot and
   full border, which do not change with the values, so a key updated ten times a second does not blink). It also lists the connectors on the link for
   the key settings (the settings page cannot trust the server's own certificate; the plugin can, by the pin).
 - `pi.html`, `pi.js`: a key's settings (a car key's stat; a Wall Connector key's connector and value; the link,
-  units, car and how often for every key).
+  units, car and how often for every key: every 1 to 300 s, 5 by default).
 - `images/`: drawn by `tools/icons.js` (Playwright) from the Instrument pack's mark (the Wall Connector action has
   its own `wallconnector-action` and `wallconnector-key`).
 

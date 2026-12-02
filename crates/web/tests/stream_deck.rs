@@ -843,6 +843,38 @@ async fn a_live_feeds_frames_stand_in_for_the_now_and_the_live_stream_sends_each
     assert!(gone.contains("no_link"), "{gone}");
 }
 
+/// A car whose frames each change a key's text, far faster than the live stream's gap, gets a frame at most every
+/// LIVE_GAP_MS (50 ms: twenty a second), and not fewer than the gap allows by much: the stream keeps up, and the work
+/// of one stream stays bounded however fast the frames come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_live_stream_sends_at_most_one_frame_every_gap_however_fast_the_cars_frames_come() {
+    use web::resources::stream_deck::LIVE_GAP_MS;
+    let d = deck().await;
+    let mut admin = d.s.admin().await;
+    let token = make(&mut admin, &["c2"]).await["token"].as_str().unwrap().to_string();
+    let (sink, red) = live_link_of(&d, &mut admin, "c2").await;
+    assert!(sink.frames(&red, &[inlet_frame(now_us(), 20.0)]));
+    let auth = format!("Bearer {token}");
+    let client = d.s.client();
+    let mut st = client.open_stream("/api/v1/deck/live?car=c2", &[("Authorization", &auth)]).await;
+    let first = web::testkit::read_until(&mut st, "20.0 \u{b0}C", 5_000).await;
+    assert!(first.contains("event: now"), "{first}");
+    // a frame every 5 ms, each a whole degree more than the one before: every one changes a text
+    let began = std::time::Instant::now();
+    for i in 1..=60 {
+        assert!(sink.frames(&red, &[inlet_frame(now_us(), 20.0 + f64::from(i))]));
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    // (what came while the frames did, and a moment after)
+    let got = web::testkit::read_until(&mut st, "never in the stream", 400).await;
+    let took = began.elapsed().as_millis() as u64;
+    let frames = got.matches("event: now").count() as u64;
+    assert!(frames <= took / LIVE_GAP_MS + 2, "{frames} frames in {took} ms: {got}");
+    assert!(frames >= 2, "{frames} frames in {took} ms: the stream kept up with none of them: {got}");
+    // and it ends on the car's last value
+    assert!(got.contains("80.0 \u{b0}C") || got.contains("80 \u{b0}C"), "{got}");
+}
+
 /// A frame of `id` (vehicle bus) carrying these signals, encoded from the car's DBC.
 fn can_frame(id: u32, values: &[(&str, f64)], time_us: u64) -> logfmt::Frame {
     let msg = &dbc::Profile::Tesla3Y.dbc().messages[&id];

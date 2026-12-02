@@ -274,6 +274,28 @@ test('every key shares one request; a press asks again; no link, no request', as
   assert.equal(k.asked.length, 3, 'no keys: nothing asked');
 });
 
+test('how often a key asks: every 1 to 300 s, 5 s by default, never faster than once a second', async () => {
+  const gaps = async (every) => {
+    const delays = [];
+    const p = plugin.createPlugin({
+      send: () => {},
+      fetch: async () => ({ data: NOW }),
+      setTimer: (fn, ms) => { delays.push(ms); return 1; },
+      clearTimer: () => {},
+    });
+    p.onMessage({ event: 'willAppear', context: 'a', payload: { settings: { stat: 'battery' } } });
+    p.onMessage({ event: 'didReceiveGlobalSettings', payload: { settings: { server: 'https://sentry.example', token: 't', pin: `cert:${FP}`, ...(every === undefined ? {} : { every }) } } });
+    await settle();
+    return delays.at(-1);
+  };
+  assert.equal(await gaps(1), 1000, 'one second is allowed');
+  assert.equal(await gaps(2), 2000);
+  assert.equal(await gaps(0.2), 1000, 'faster than a second is a second');
+  assert.equal(await gaps(0), 5000, 'none: the default 5 s');
+  assert.equal(await gaps(undefined), 5000);
+  assert.equal(await gaps(1000), 300_000, 'at most 300 s');
+});
+
 test('a new link replaces the whole old one, its pin with it', async () => {
   const k = harness();
   k.p.onMessage({ event: 'willAppear', context: 'a', payload: { settings: { stat: 'battery' } } });
@@ -443,6 +465,10 @@ test('nothing answers: can\'t reach', async () => {
 test('the manifest is this plugin\'s own, beside Sentry Six Manager\'s', () => {
   const m = JSON.parse(fs.readFileSync(path.join(DIR, 'manifest.json'), 'utf8'));
   assert.equal(m.SDKVersion, 2);
+  assert.equal(m.Version, '1.3.1.0', 'a new plugin version updates installed ones');
+  // how often to ask: the key settings' field and clamp are the plugin's (every 1 s at the fastest)
+  assert.match(fs.readFileSync(path.join(DIR, 'pi.html'), 'utf8'), /id="every" type="number" min="1" max="300"/);
+  assert.match(fs.readFileSync(path.join(DIR, 'pi.js'), 'utf8'), /every: Math\.max\(1, Math\.min\(300,/);
   assert.equal(m.Category, 'Sentry Mate');
   assert.equal(m.Nodejs.Version, '20');
   assert.deepEqual(m.Actions.map((a) => a.UUID), [STAT, WC]);

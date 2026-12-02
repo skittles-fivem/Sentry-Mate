@@ -39,7 +39,8 @@ WC_READ_PATH = "/api/v1/deck/wall-connector"
 STALE_S = 300
 WRONG_FREE = 20
 WRONG_WINDOW_MS = 10 * 60_000
-PER_MINUTE = 120
+# (twice what the plugin asks at its fastest: every 1 s, a car request and a Wall Connector request, 120 a minute)
+PER_MINUTE = 240
 # a waiting request that newer values end is answered no sooner than this after it came (ms), and waiting requests
 # have their own budget a minute (two decks at the fastest the gap allows), as the real server's
 WATCH_GAP_MS = 250

@@ -643,7 +643,7 @@ function createPlugin({ send, fetch = fetchNow, fetchWc = fetchWallConnectors, s
     ? { wc: true, connector: String(settings?.connector || ''), value: settings?.value || 'power' }
     : { wc: false, stat: settings?.stat || 'battery' });
   const any = (wc) => [...keys.values()].some((k) => k.wc === wc);
-  const every = () => Math.max(2, Math.min(300, Number(cfg.every) || 5)) * 1000;
+  const every = () => Math.max(1, Math.min(300, Number(cfg.every) || 5)) * 1000;
 
   function draw(context) {
     const k = keys.get(context);

@@ -56,7 +56,7 @@
   address or place. Making it asks for the admin's password again (and the two-step code) and is audited, as are a new link
   (the old one stops at once), turning it off and downloading the plugin. The token is 32 random bytes, shown once;
   the server keeps only its SHA-256 (sealed in `web/stream-deck.sealed`) and compares in constant time. The right
-  token may ask 120 times a minute; wrong tokens are counted per address (20 in 10 minutes, then `429`) and never
+  token may ask 240 times a minute; wrong tokens are counted per address (20 in 10 minutes, then `429`) and never
   slow the right one down. Like every route it answers only over TLS. The link carries `pin=cert:<SHA-256>` of the
   server's certificate: the plugin checks each connection's certificate against it before it sends the token (in
   the `Authorization` header), and refuses a plain `http://` link unless it is `127.0.0.1` or `::1`. A plain export

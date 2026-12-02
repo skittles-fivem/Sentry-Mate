@@ -167,6 +167,25 @@ class StreamDeck(ServerCase):
         self.assertEqual(hashlib.sha256(z).hexdigest(), self.c.get(BASE)["plugin"]["sha256"])
         self.assertEqual(z, self.c.request("GET", BASE + "/plugin")[2])
 
+    def test_4b_the_budget_fits_the_plugin_at_its_fastest_and_the_plugin_is_the_new_version(self):
+        import re
+        from mockapi.resources import stream_deck as sd
+        plugin_dir = sd.PLUGIN_DIR
+        # the plugin's own least gap between its asks (s): its clamp, the key settings' field and the clamp there agree
+        js = (plugin_dir / "bin" / "plugin.js").read_text(encoding="utf-8")
+        least = int(re.search(r"const every = \(\) => Math\.max\((\d+),", js).group(1))
+        self.assertEqual(least, 1)
+        self.assertIn('id="every" type="number" min="1"', (plugin_dir / "pi.html").read_text(encoding="utf-8"))
+        self.assertIn("every: Math.max(1, Math.min(300,", (plugin_dir / "pi.js").read_text(encoding="utf-8"))
+        # at that pace a car's request and a Wall Connector's each ask once every `least` s: the plain budget is at
+        # least twice that, for key presses, retries and the key settings' own asks
+        fastest = 2 * 60 // least
+        self.assertEqual(fastest, 120)
+        self.assertGreaterEqual(sd.PER_MINUTE, 2 * fastest)
+        self.assertEqual(sd.PER_MINUTE, 240)
+        self.assertEqual(sd.plugin_version(), "1.3.1.0")
+        self.assertEqual(self.c.get(BASE)["plugin"]["version"], "1.3.1.0")
+
 
 class StreamDeckWallConnector(ServerCase):
     """The Wall Connector readings of the link: a connector that names cars, all of them the link's, or one that names

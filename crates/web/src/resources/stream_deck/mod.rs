@@ -80,8 +80,10 @@ use vault::Vault;
 pub const READ_PATH: &str = "/deck/now";
 /// The live stream of the answers, read with the same token.
 pub const LIVE_PATH: &str = "/deck/live";
-/// A live stream sends an answer at most this often (ms): a key is redrawn about ten times a second at most.
-pub const LIVE_GAP_MS: u64 = 100;
+/// A live stream looks at the car, and sends an answer, at most this often (ms): a key is redrawn twenty times a second
+/// at most, and the work of one stream (its answer worked out again) is at most twenty a second however fast the car's
+/// frames come.
+pub const LIVE_GAP_MS: u64 = 50;
 /// A live stream is ended after this (s): the plugin opens the next at once.
 pub const LIVE_STREAM_S: u64 = 600;
 /// A comment line on a quiet live stream this often (s), so nothing in between closes it.
@@ -104,8 +106,10 @@ pub use wall_connector::READ_PATH as WALL_CONNECTOR_PATH;
 pub const CACHE_MS: u64 = 3_000;
 /// Values older than this are `stale` (the car is off, or out of reach).
 pub const STALE_S: u64 = 300;
-/// The right token may ask this many times a minute.
-pub const PER_MINUTE: u32 = 120;
+/// The right token may ask this many times a minute (the `deck/now` and `deck/wall-connector` routes together): twice
+/// what the plugin asks at its fastest, a car's request and a Wall Connector's once a second each (120 a minute), so a
+/// key press, a retry and the key settings' own asks never meet the limit.
+pub const PER_MINUTE: u32 = 240;
 /// Wrong tokens from one address in [`WRONG_WINDOW_MS`] before it gets `429` for the rest of the window.
 pub const WRONG_FREE: u32 = 20;
 pub const WRONG_WINDOW_MS: u64 = 10 * 60_000;
@@ -814,7 +818,9 @@ async fn live_stream(
         }
         let mut last = faces(&first);
         let mut last_live = first["live"] == true;
-        let mut sent = Instant::now();
+        // (when the car was last looked at: a wake with no change in what the keys show also waits for the gap, so a
+        // car whose frames come faster than it never makes the stream work out its answer more than 20 times a second)
+        let mut looked = Instant::now();
         let mut keep = Instant::now() + Duration::from_secs(LIVE_KEEP_S);
         let mut recheck = Instant::now() + Duration::from_millis(recheck_ms(last_live));
         loop {
@@ -850,7 +856,7 @@ async fn live_stream(
                 continue;
             }
             recheck = Instant::now() + Duration::from_millis(recheck_ms(last_live));
-            tokio::time::sleep_until(sent + Duration::from_millis(LIVE_GAP_MS)).await;
+            tokio::time::sleep_until(looked + Duration::from_millis(LIVE_GAP_MS)).await;
             let (t, q) = (token.clone(), p.clone());
             let a = app
                 .blocking(move |app| {
@@ -860,11 +866,11 @@ async fn live_stream(
                     car_again(app, conn.ip, t.as_deref(), &q, car)
                 })
                 .await;
+            looked = Instant::now();
             match a {
                 Ok(v) if faces(&v) != last => {
                     last = faces(&v);
                     last_live = v["live"] == true;
-                    sent = Instant::now();
                     if tx.send(event("now", &v)).await.is_err() {
                         return;
                     }
@@ -1005,6 +1011,14 @@ mod tests {
     // the gap is short, but bursts still go together
     const _: () = assert!(WATCH_PER_MINUTE as u64 >= 2 * 60_000 / WATCH_GAP_MS);
     const _: () = assert!(WATCH_GAP_MS <= 250 && WATCH_GAP_MS >= 100);
+    // the plugin at its fastest (every 1 s) asks for the car and for the Wall Connectors once a second each, 120 a
+    // minute, and the plain budget is at least twice that, for key presses, retries and the key settings' asks
+    const PLUGIN_FASTEST_PER_MINUTE: u32 = 2 * 60;
+    const _: () = assert!(PER_MINUTE >= 2 * PLUGIN_FASTEST_PER_MINUTE);
+    // a live stream looks at the car at most 20 times a second (its work per stream is bounded by the gap), and no
+    // later than its own recheck
+    const _: () = assert!(LIVE_GAP_MS >= 50 && LIVE_GAP_MS <= LIVE_RECHECK_MS);
+    const _: () = assert!(1_000 / LIVE_GAP_MS <= 20);
 
     #[test]
     fn the_wrong_token_counter_stays_within_its_cap() {
