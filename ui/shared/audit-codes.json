@@ -22,6 +22,7 @@
   {"code":"charge-cost-entered","group":"cars","item":"charge"},
   {"code":"charge-cost-removed","group":"cars","item":"charge"},
   {"code":"confirm-failed","group":"sign-ins","item":"account"},
+  {"code":"connection-counters-cleared","group":"integrations","item":"connection"},
   {"code":"drive-purpose-removed","group":"cars","item":"drive"},
   {"code":"drive-purpose-set","group":"cars","item":"drive"},
   {"code":"export-downloaded","group":"imports","item":"export"},

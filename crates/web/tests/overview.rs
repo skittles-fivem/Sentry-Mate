@@ -650,3 +650,141 @@ async fn a_sold_car_has_no_can_bridge_row() {
     assert_eq!(conn(&o, "smo:c1")["status"], "problem", "{o}");
     assert_eq!(o["totals"]["problem"], 1);
 }
+
+/// `POST /integrations/overview/{connection}/clear`: a connection's counters start again from now. The hours, the
+/// errors and their kinds are gone and stay gone through the server's upkeep (the logs that had arrived are not counted
+/// again), the logs that arrive after it are counted, the problem log is as it was, the other rows are as they were, it
+/// is written to the audit log with the car, and it is saved at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn clearing_a_connection_starts_its_counters_again_from_now() {
+    let t = setup_with(true).await;
+    let mut admin = t.s.admin().await;
+    let key = "k0000000000000001";
+    let c = t.tokens.as_ref().unwrap().contacts();
+    let app = &t.s.app;
+    let now = app.now();
+    let h0 = now - now % HOUR_MS;
+    // 6 logs arrived 3 hours ago, 2 this hour; the first look takes the car's numbers in, then 2 are left out
+    for (ago, n) in [(3u64, 6u64), (0, 2)] {
+        for i in 0..n {
+            c.log_arrived_at(key, h0 - ago * HOUR_MS + 1_000 + i);
+        }
+    }
+    web::resources::overview::upkeep(app);
+    let mut m = engine::records::CarMeta { decoded: 6, holes: 2, ..Default::default() };
+    m.holes_by.insert("failed_check".into(), 2);
+    engine::records::put_car_meta(t._engine.db(), 1, &m).unwrap();
+    web::resources::overview::upkeep(app);
+    let before = overview(&mut admin).await;
+    let smo = conn(&before, "smo:c1");
+    assert_eq!((smo["day"]["count"].clone(), smo["day"]["errors"].clone()), (json!(8), json!(2)), "{smo}");
+    assert_eq!(smo["day"]["by_kind"][0]["count"], json!(2), "{smo}");
+
+    // the body takes no field, a row that does not exist is 404, a watch account is refused
+    let r = admin.post("/api/v1/integrations/overview/smo:c1/clear", json!({ "all": true })).await;
+    assert_eq!((r.status, r.code().as_deref()), (400, Some("bad_input")), "{}", r.text());
+    let r = admin.post("/api/v1/integrations/overview/smo:c9/clear", json!({})).await;
+    assert_eq!((r.status, r.code().as_deref()), (404, Some("no_such_connection")), "{}", r.text());
+    let mut watch = t.s.watch(&mut admin, &[1]).await;
+    let r = watch.post("/api/v1/integrations/overview/smo:c1/clear", json!({})).await;
+    assert_eq!(r.status, 403, "{}", r.text());
+    assert_eq!(conn(&overview(&mut admin).await, "smo:c1")["day"]["count"], json!(8), "nothing was cleared yet");
+
+    // cleared: the answer is the overview, with the row at nothing
+    let r = admin.post("/api/v1/integrations/overview/smo:c1/clear", json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let o = r.json();
+    let smo = conn(&o, "smo:c1");
+    for p in ["day", "week"] {
+        assert_eq!(
+            (smo[p]["count"].clone(), smo[p]["ok"].clone(), smo[p]["errors"].clone(), smo[p]["by_kind"].clone()),
+            (json!(0), json!(0), json!(0), json!([])),
+            "{p}: {smo}"
+        );
+    }
+    assert_eq!(smo["today"]["count"], json!(0), "{smo}");
+    assert!(smo["hourly"].as_array().unwrap().iter().all(|h| h["count"] == 0 && h["errors"] == 0), "{smo}");
+    assert_eq!(o["problems"], before["problems"], "the problem log stays");
+    for other in ["mqtt", "release_check"] {
+        assert_eq!(conn(&o, other)["week"], conn(&before, other)["week"], "{other} is as it was");
+    }
+
+    // the upkeep brings none of it back; a log that arrives now is counted
+    web::resources::overview::upkeep(app);
+    web::resources::overview::upkeep(app);
+    assert_eq!(app.overview.sum("smo:c1", 0, now + HOUR_MS), (0, 0, 0));
+    c.log_arrived_at(key, now + 500);
+    web::resources::overview::upkeep(app);
+    assert_eq!(app.overview.sum("smo:c1", h0, now + HOUR_MS).0, 1, "the log that arrived after the clear");
+    assert_eq!(app.overview.sum("smo:c1", 0, h0 - 1), (0, 0, 0), "the logs before it stay out");
+
+    // saved at once: a new tracker over the same file has it (the clear came before the last upkeep's look)
+    let again = Tracker::open(&app.dir, app.vault.clone());
+    assert_eq!(again.sum("smo:c1", 0, h0 - 1), (0, 0, 0));
+    assert_eq!(again.sum("smo:c1", h0 - 23 * HOUR_MS, h0 + HOUR_MS - 1).2, 0);
+
+    // in the audit log, against the connection and the car, with no more than the label
+    let log = admin.get("/api/v1/audit?limit=20&group=integrations").await.json();
+    let row = log["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["action"] == "connection-counters-cleared")
+        .unwrap_or_else(|| panic!("{log}"))
+        .clone();
+    assert_eq!((row["target"].clone(), row["car"].clone()), (json!("connection:smo:c1"), json!("c1")), "{row}");
+    assert!(row["summary"].as_str().unwrap().starts_with("Cleared the counters of CAN Bridge: Test car"), "{row}");
+
+    // a connection of no car can be cleared too
+    let r = admin.post("/api/v1/integrations/overview/mqtt/clear", json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+}
+
+/// An admin of some cars may clear their own CAN Bridge rows only: another car's, and the rows they are not told of,
+/// answer as rows that do not exist (their ids are not told apart from a missing one's), the release check they do see
+/// is 403.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_of_some_cars_clears_only_their_own_can_bridges() {
+    let t = setup_with(true).await;
+    let mut admin = t.s.admin().await;
+    // a second car, not theirs
+    t._engine
+        .db()
+        .create_car(model::Car {
+            id: 0,
+            name: "Other car".into(),
+            vehicle_keys: Vec::new(),
+            preferred_key: None,
+            vin: None,
+            profile_setting: None,
+            time_zone: "UTC".into(),
+            time_zone_typed: Some(false),
+            efficiency_wh_km: None,
+            created_ms: 1,
+            inputs: model::Inputs::SMO,
+        })
+        .unwrap();
+    let mut some = t.s.admin_of(&mut admin, &[1]).await;
+    let ids = |o: &Value| -> Vec<String> {
+        o["connections"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect()
+    };
+    let r = some.get("/api/v1/integrations/overview").await;
+    assert_eq!(ids(&r.json()), ["smo:c1", "release_check"]);
+
+    let r = some.post("/api/v1/integrations/overview/smo:c1/clear", json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(ids(&r.json()), ["smo:c1", "release_check"], "the answer is what they may see");
+    let missing = some.post("/api/v1/integrations/overview/nope/clear", json!({})).await;
+    assert_eq!((missing.status, missing.code().as_deref()), (404, Some("no_such_connection")));
+    for id in ["smo:c2", "mqtt", "teslamate_mqtt", "tesla:ta1"] {
+        let r = some.post(&format!("/api/v1/integrations/overview/{id}/clear"), json!({})).await;
+        assert_eq!((r.status, r.json()), (404, missing.json()), "{id}");
+    }
+    let r = some.post("/api/v1/integrations/overview/release_check/clear", json!({})).await;
+    assert_eq!((r.status, r.code().as_deref()), (403, Some("not_allowed")), "{}", r.text());
+    // their audit view has the entry of their car; the other car's rows were never touched
+    let log = some.get("/api/v1/audit?limit=20&group=integrations").await.json();
+    let targets: Vec<&str> =
+        log["items"].as_array().unwrap().iter().map(|e| e["target"].as_str().unwrap_or("")).collect();
+    assert_eq!(targets, ["connection:smo:c1"], "{log}");
+}

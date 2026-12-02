@@ -146,6 +146,8 @@ def seed(ds, now):
         (40 * DAY, "alex", "live-stream-enabled", "live-link:c1", None,
          "Turned the live stream of Comet on: its upload tokens stream its values."),
         (39 * DAY, "alex", "live-stream-disabled", "live-link:c1", None, "Turned the live stream of Comet off."),
+        (38 * DAY, "alex", "connection-counters-cleared", "connection:smo:c1", "c1",
+         "Cleared the counters of CAN Bridge: Comet: its tries, errors and hourly counts start again from now."),
         (120 * DAY, "admin", "wall-connector-added", "wall-connector:wc2", None, "Added the Wall Connector Driveway at 192.0.2.51."),
         (120 * DAY - 3 * MIN, "admin", "wall-connector-tested", None, None, "Tested a Wall Connector at 192.0.2.51: it answered as a Wall Connector."),
         (100 * DAY, "admin", "wall-connector-changed", "wall-connector:wc2", None, "Changed the Wall Connector Driveway: set its cars to c1."),

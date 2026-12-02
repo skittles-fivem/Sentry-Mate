@@ -441,6 +441,8 @@ class Contract(ServerCase):
             ("DELETE", "/api/v1/integrations/stream-deck", lambda: (None, None, None)),
             ("PATCH", "/api/v1/integrations/live-links/{car}",
              lambda: (None, {"stream": True, "confirm_password": "sentry-mate-dev"}, None)),
+            ("POST", "/api/v1/integrations/overview/{connection}/clear",
+             lambda: (self.fill("/api/v1/integrations/overview/{connection}/clear", connection="smo:c1"), None, None)),
             ("DELETE", "/api/v1/integrations/teslamate",
              lambda: (None, {"confirm_password": "sentry-mate-dev"}, None)),
             ("POST", "/api/v1/system/recovery-key/new", lambda: (None, {"password": "sentry-mate-dev"}, None)),
@@ -553,7 +555,8 @@ class Contract(ServerCase):
                      "export-made", "export-removed", "move-code-made", "move-undone", "recovery-key-new",
                      "recovery-key-shown", "recovery-key-saved",
                      "tesla-poll-changed", "tesla-account-added", "tesla-account-changed", "tesla-car-matched",
-                     "tesla-account-removed", "stream-deck-link-made", "stream-deck-link-off", "live-stream-enabled"):
+                     "tesla-account-removed", "stream-deck-link-made", "stream-deck-link-off", "live-stream-enabled",
+                     "connection-counters-cleared"):
             self.assertIn(want, actions)
 
     # ------------------------------------------------------------ deliberately absent

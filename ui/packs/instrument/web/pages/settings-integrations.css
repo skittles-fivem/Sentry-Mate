@@ -415,6 +415,7 @@
 .cd-st .co-light { align-self: center; }
 .cd-word { font-weight: 600; color: var(--text); }
 .cd-contact { min-height: round(1.25rem, var(--e)); color: var(--text-3); font-size: max(0.78125rem, var(--fs-floor)); }
+.cd-acts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: round(0.5rem, var(--e)); flex: none; }
 .cd-settings { flex: none; }
 .cd-body { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
 .cd-body > .panel { margin: 0; }
@@ -460,6 +461,7 @@
   .cd-figs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 :root[data-phone] .cd-headrow { flex-direction: column; align-items: stretch; }
+:root[data-phone] .cd-acts { align-self: flex-start; justify-content: flex-start; }
 :root[data-phone] .cd-settings { align-self: flex-start; }
 :root[data-phone] .cd-figs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 :root[data-phone] .cd-side { width: 100%; }

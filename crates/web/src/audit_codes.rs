@@ -73,6 +73,7 @@ pub const CODES: &[Code] = &[
     c("charge-cost-entered", CARS, Some("charge"), "Entered the cost of a charge"),
     c("charge-cost-removed", CARS, Some("charge"), "Removed the cost of a charge"),
     c("confirm-failed", S, Some("account"), "Typed a wrong password or code to confirm a change"),
+    c("connection-counters-cleared", INT, Some("connection"), "Cleared a connection's counters"),
     c("drive-purpose-removed", CARS, Some("drive"), "Removed the purpose of a drive"),
     c("drive-purpose-set", CARS, Some("drive"), "Set the purpose of a drive"),
     c("export-downloaded", IMP, Some("export"), "Downloaded an export file"),

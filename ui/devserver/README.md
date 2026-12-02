@@ -76,6 +76,9 @@ arriving `age_ms` ago (default now): the car's entry in `GET /integrations/live-
 `age_ms` (by the server's clock; both null again 10 minutes later or once the stream is turned off). `409 live_off` while
 the car's stream is off (`ui/tools/live-feed.test.js`).
 
+`POST /integrations/overview/{connection}/clear` starts a connection's counters again from the virtual "now" (its hours
+before count nothing; the problems stay) and is audited, as on the real server (`ui/tools/connections-clear.test.js`).
+
 ### Signing in
 
 Unless `--signed-out` is given, the first request without a session cookie signs in the default account

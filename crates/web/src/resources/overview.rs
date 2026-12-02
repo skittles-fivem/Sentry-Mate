@@ -47,10 +47,10 @@ use super::release::CheckState;
 use super::tesla::TeslaService;
 use super::teslafi::TeslafiService;
 use super::teslamate_local::TeslamateLocalService;
-use crate::ctx::Admin;
-use crate::{ApiResult, AppState, ids};
-use axum::extract::State;
-use axum::routing::get;
+use crate::ctx::{Admin, JsonBody};
+use crate::{ApiError, ApiResult, AppState, ids};
+use axum::extract::{Path as UrlPath, State};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use engine::Engine;
 use model::{CarId, Input};
@@ -84,11 +84,69 @@ const SMO_LIVE_MS: u64 = 6 * HOUR_MS;
 const SMO_QUIET_MS: u64 = DAY_MS;
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/api/v1/integrations/overview", get(overview))
+    Router::new()
+        .route("/api/v1/integrations/overview", get(overview))
+        .route("/api/v1/integrations/overview/{connection}/clear", post(clear))
 }
 
 async fn overview(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<Json<Value>> {
     let day = Today::of(&app, &v);
+    app.blocking(move |app| Ok(Json(shown_to(&v, build_for(app, &day))))).await
+}
+
+/// `POST /integrations/overview/{connection}/clear` (no body): the counters of one connection start again from now (the
+/// answer is the overview as `GET` gives it). An admin who sees every car may clear any row; an admin of some cars only
+/// the CAN Bridge rows of their cars, and any other row they may not see is `404 no_such_connection` (as one that does
+/// not exist), the release check, which they see, `403 not_allowed`. Audited (`connection-counters-cleared`).
+async fn clear(
+    State(app): State<AppState>,
+    Admin(v): Admin,
+    UrlPath(id): UrlPath<String>,
+    body: JsonBody,
+) -> ApiResult<Json<Value>> {
+    body.only(&[])?;
+    let day = Today::of(&app, &v);
+    let v2 = v.clone();
+    let id2 = id.clone();
+    let done = app
+        .blocking(move |app| {
+            let now = app.now();
+            // (this look takes in what the sources counted until now, so none of it lands after the clear)
+            let rows = collect(app, now);
+            let Some(r) = rows.iter().find(|r| r.id == id2) else {
+                return Err(ApiError::not_found("no_such_connection"));
+            };
+            if !v2.sees_every_car() {
+                let own = r.kind == Kind::Smo && r.car.is_some_and(|c| v2.sees(c));
+                match (own, r.kind) {
+                    (true, _) => {}
+                    (false, Kind::ReleaseCheck) => {
+                        return Err(ApiError::new(
+                            403,
+                            "not_allowed",
+                            "Only an admin who sees every car may clear this connection's counters.",
+                        ));
+                    }
+                    _ => return Err(ApiError::not_found("no_such_connection")),
+                }
+            }
+            app.overview.clear(r, now);
+            // saved at once: a clear must survive a restart that comes before the next scheduled save
+            if let Err(e) = app.overview.save(now) {
+                tracing::warn!("connections overview: not saved: {e}");
+            }
+            Ok((r.label.clone(), r.car))
+        })
+        .await?;
+    let (label, car) = done;
+    let target = crate::ctx::target_of_car(&format!("connection:{id}"), car);
+    v.audit(
+        &app,
+        "connection-counters-cleared",
+        Some(&target),
+        &format!("Cleared the counters of {label}: its tries, errors and hourly counts start again from now."),
+    )
+    .await?;
     app.blocking(move |app| Ok(Json(shown_to(&v, build_for(app, &day))))).await
 }
 
@@ -980,6 +1038,28 @@ struct Problem {
     message: Option<String>,
 }
 
+/// When a CAN Bridge row's counters were cleared, and the logs of that hour that had arrived by then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cleared {
+    at_ms: u64,
+    arrived: u64,
+}
+
+impl Cleared {
+    /// The arrivals as the counters take them after the clear: none from the hours before it, and the clear hour's
+    /// without those that had arrived already.
+    fn arrivals(&self, all: &BTreeMap<u64, u64>) -> BTreeMap<u64, u64> {
+        let hour = self.at_ms / HOUR_MS;
+        all.iter()
+            .filter_map(|(h, n)| match h.cmp(&hour) {
+                std::cmp::Ordering::Less => None,
+                std::cmp::Ordering::Equal => Some((*h, n.saturating_sub(self.arrived))).filter(|(_, n)| *n > 0),
+                std::cmp::Ordering::Greater => Some((*h, *n)),
+            })
+            .collect()
+    }
+}
+
 #[derive(Default)]
 struct St {
     /// Per connection: hour (since 1970) -> its bucket.
@@ -990,6 +1070,10 @@ struct St {
     seen: HashMap<String, Reading>,
     /// The errors by kind at the last look, the same way.
     seen_kinds: HashMap<String, BTreeMap<String, u64>>,
+    /// Per CAN Bridge row cleared by an admin ([`Tracker::clear`]): when, and how many logs had arrived in that hour
+    /// already. The upload server keeps each arrival for 7 days and every look counts them again whole, so what it
+    /// counted before the clear is left out of the counters for good (kept until it is older than the hours kept).
+    cleared: HashMap<String, Cleared>,
     saved_ms: u64,
     dirty: bool,
 }
@@ -1013,6 +1097,10 @@ struct Saved {
     /// Per connection: `[hour, extra]` per hour with any (older files have none).
     #[serde(default)]
     extra: BTreeMap<String, Vec<[u64; 2]>>,
+    /// Per CAN Bridge connection cleared by an admin: `[when (ms), logs of that hour that had arrived]` (older files
+    /// have none).
+    #[serde(default)]
+    cleared: BTreeMap<String, [u64; 2]>,
 }
 
 /// The hourly counters and the problem log (one per server, on [`AppState::overview`]).
@@ -1069,6 +1157,8 @@ impl Tracker {
                             }
                         }
                     }
+                    st.cleared =
+                        s.cleared.into_iter().map(|(id, [at_ms, arrived])| (id, Cleared { at_ms, arrived })).collect();
                 }
                 Err(e) => tracing::warn!("connections overview: {FILE} can't be read ({e}); the counters start empty"),
             },
@@ -1094,6 +1184,27 @@ impl Tracker {
         b.count += count;
         b.errors += errors;
         b.ok += count - errors;
+        st.dirty = true;
+    }
+
+    /// Starts connection `row`'s counters again from `now`: its hours (tries, ok, errors, expected, the errors by kind)
+    /// are dropped, and what the sources counted until now is never counted again (the look just made keeps what each
+    /// source had, so only what grows from here is added; a CAN Bridge's logs that had arrived are left out by the hour
+    /// they arrived in, see [`Cleared`]). The problem log stays: it is a record of what happened, not a counter, so a
+    /// connection's problems (and the uptime worked out from them) are as before. Logs, and the logs left out, are not
+    /// touched. Saved with the next [`Tracker::save`].
+    fn clear(&self, row: &Row, now: u64) {
+        let mut st = self.lock();
+        st.counters.remove(&row.id);
+        match &row.arrivals {
+            Some(a) => {
+                let arrived = a.get(&(now / HOUR_MS)).copied().unwrap_or(0);
+                st.cleared.insert(row.id.clone(), Cleared { at_ms: now, arrived });
+            }
+            None => {
+                st.cleared.remove(&row.id);
+            }
+        }
         st.dirty = true;
     }
 
@@ -1156,6 +1267,11 @@ impl Tracker {
                 Some(k) => st.seen_kinds.insert(r.id.clone(), k.clone()),
                 None => st.seen_kinds.remove(&r.id),
             };
+            // the logs that arrived as the counters take them (those before an admin cleared the counters are left out)
+            let arrivals: Option<BTreeMap<u64, u64>> = r.arrivals.as_ref().map(|a| match st.cleared.get(&r.id) {
+                Some(c) => c.arrivals(a),
+                None => a.clone(),
+            });
             // the errors found by this look of a row whose tries are the logs that arrived (placed below)
             let mut found = 0;
             // of them, the logs worked on again (not logs that arrived since): tries of their own, in this hour
@@ -1175,7 +1291,7 @@ impl Tracker {
                 };
                 if count > 0 || expected > 0 || !kinds.is_empty() {
                     let b = st.counters.entry(r.id.clone()).or_default().entry(hour).or_default();
-                    if r.arrivals.is_some() {
+                    if arrivals.is_some() {
                         // the tries are the arrivals', never added here: the errors go to the hours the logs arrived in
                         // errors beyond the growth of the logs worked on are old logs worked on again (a key changed,
                         // a repair, a rehome: a log decoded before is left out now), not logs that arrived: they would
@@ -1201,7 +1317,7 @@ impl Tracker {
             // after it arrived, in a later hour): the tries stay the logs that arrived, and the hours, the day and the
             // week add up. Errors with no such log left (none of that week's), and old logs worked on again, add tries
             // of their own, kept as `extra` so the arrivals of the same hour stack on top of them.
-            if let Some(arrived) = &r.arrivals {
+            if let Some(arrived) = &arrivals {
                 let hours = st.counters.entry(r.id.clone()).or_default();
                 let mut changed = false;
                 for (h, n) in arrived {
@@ -1383,7 +1499,9 @@ impl Tracker {
                     }
                 }
             }
-            let saved = Saved { v: 1, seq: st.seq, counters, problems: st.problems.clone(), expected, kinds, extra };
+            let cleared = st.cleared.iter().map(|(id, c)| (id.clone(), [c.at_ms, c.arrived])).collect();
+            let saved =
+                Saved { v: 1, seq: st.seq, counters, problems: st.problems.clone(), expected, kinds, extra, cleared };
             st.saved_ms = now;
             st.dirty = false;
             serde_json::to_vec(&saved).map_err(std::io::Error::other)?
@@ -1403,6 +1521,8 @@ fn trim(st: &mut St, hour: u64, now: u64) {
         *m = m.split_off(&first);
     }
     st.counters.retain(|_, m| !m.is_empty());
+    // (a clear older than the hours kept has no arrival left to leave out)
+    st.cleared.retain(|_, c| c.at_ms / HOUR_MS >= first);
     if st.counters.len() > MAX_CONNECTIONS {
         let mut by_age: Vec<(u64, String)> =
             st.counters.iter().map(|(id, m)| (m.keys().next_back().copied().unwrap_or(0), id.clone())).collect();
@@ -1484,6 +1604,7 @@ mod tests {
             expected: BTreeMap::from([("geocoding".to_string(), vec![[hour, 2]])]),
             kinds: BTreeMap::new(),
             extra: BTreeMap::new(),
+            cleared: BTreeMap::new(),
         };
         v.write_file(&data.join(FILE), LABEL, &serde_json::to_vec(&saved).unwrap()).unwrap();
         let t = Tracker::open(&data, v);
@@ -1496,6 +1617,93 @@ mod tests {
         // a look at the rows afterwards brings none of them back
         t.observe(&[], now);
         assert!(t.problems_json(now).iter().all(|p| p["connection"] == "mqtt"));
+    }
+
+    /// A CAN Bridge row as one look sees it: the logs that arrived (hour, how many), and the logs worked on, left out and
+    /// left out for failing their check so far.
+    fn bridge(arrivals: &[(u64, u64)], worked: u64, errors: u64, failed: u64) -> Row {
+        let mut r = Row::new("smo:c1", Kind::Smo, "CAN Bridge: Test car", "uploads", "/settings/cars/c1#live-stream");
+        r.car = Some(1);
+        r.status = Status::Problem;
+        r.reason = Some("quiet".into());
+        let kinds = if failed > 0 { BTreeMap::from([("failed_check".to_string(), failed)]) } else { BTreeMap::new() };
+        r.error_kinds = Some(kinds);
+        r.arrivals = Some(arrivals.iter().copied().collect());
+        r.reading = Reading { worked: Some(worked), errors: Some(errors), totals: true, ..Reading::default() };
+        r
+    }
+
+    /// Clearing a CAN Bridge starts its counters again from now: the hours, the errors and their kinds are gone, the logs
+    /// that had arrived (the upload server keeps them 7 days and every look counts them again) stay out of them, the
+    /// logs that arrive after it are counted, the problem log is as it was, and all of it survives a save and a start.
+    #[test]
+    fn clearing_a_can_bridge_starts_its_counters_from_now_and_survives_a_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let t = Tracker::open(&data, v.clone());
+        let now = 1_000 * WEEK_MS + 30 * 60_000;
+        let hour = now / HOUR_MS;
+        let all = |t: &Tracker, at: u64| t.sum("smo:c1", 0, at);
+        // 4, 6 and 2 logs arrived 3 hours ago, 1 hour ago and this hour; two of them were left out (found by a look later)
+        let before = [(hour - 3, 4), (hour - 1, 6), (hour, 2)];
+        t.observe(&[bridge(&before, 10, 0, 0)], now - 60_000);
+        t.observe(&[bridge(&before, 12, 2, 2)], now);
+        assert_eq!(all(&t, now), (12, 10, 2));
+        assert_eq!(t.detail("smo:c1", 0, now).1, vec![("failed_check".to_string(), 2)]);
+        assert_eq!(t.problems_json(now).len(), 1, "the row is in a problem");
+
+        t.clear(&bridge(&before, 12, 2, 2), now);
+        assert_eq!(all(&t, now), (0, 0, 0), "the hours are gone");
+        assert_eq!(t.detail("smo:c1", 0, now), (0, Vec::new()), "and the kinds with them");
+        // looked at again: the logs that arrived before are not counted again, nothing else changed
+        t.observe(&[bridge(&before, 12, 2, 2)], now + 60_000);
+        assert_eq!(all(&t, now + 60_000), (0, 0, 0));
+        assert_eq!(t.problems_json(now).len(), 1, "the problem log stays");
+        assert_eq!(t.problems_json(now)[0]["resolved"], json!(false));
+
+        // 3 more arrive this hour and 4 in the next; then one of the new logs is left out
+        let next = now + HOUR_MS;
+        let arrived = [(hour - 3, 4), (hour - 1, 6), (hour, 5), (hour + 1, 4)];
+        t.observe(&[bridge(&arrived, 12, 2, 2)], next);
+        assert_eq!(all(&t, next), (7, 7, 0), "3 of this hour and the 4 of the next, none of the old ones");
+        t.observe(&[bridge(&arrived, 16, 3, 3)], next + 60_000);
+        assert_eq!(all(&t, next + 60_000), (7, 6, 1), "the new error is on the newest hour with logs");
+        assert_eq!(t.detail("smo:c1", 0, next).1, vec![("failed_check".to_string(), 1)]);
+
+        // saved and started again: the same counters, and the old logs stay out
+        t.save(next + 60_000).unwrap();
+        let again = Tracker::open(&data, v);
+        assert_eq!(all(&again, next + 60_000), (7, 6, 1));
+        again.observe(&[bridge(&arrived, 16, 3, 3)], next + 120_000);
+        again.observe(&[bridge(&arrived, 16, 3, 3)], next + 180_000);
+        assert_eq!(all(&again, next + 180_000), (7, 6, 1), "what arrived before the clear is not counted again");
+    }
+
+    /// Clearing a connection that counts what its source reports (not a CAN Bridge): the hours go, and only what the
+    /// source counts from now on is added.
+    #[test]
+    fn clearing_another_connection_counts_only_what_grows_after_it() {
+        let t = Tracker::in_memory();
+        let now = 1_000 * WEEK_MS + 30 * 60_000;
+        let row = |count: u64, errors: u64| {
+            let mut r = Row::new("mqtt", Kind::Mqtt, "MQTT broker", "messages", "/settings/integrations");
+            r.status = Status::Live;
+            r.reading = Reading { count: Some(count), errors: Some(errors), ..Reading::default() };
+            r
+        };
+        t.observe(&[row(10, 0)], now - 120_000);
+        t.observe(&[row(30, 4)], now - 60_000);
+        assert_eq!(t.sum("mqtt", 0, now), (20, 16, 4));
+        t.clear(&row(30, 4), now);
+        assert_eq!(t.sum("mqtt", 0, now), (0, 0, 0));
+        t.observe(&[row(30, 4)], now + 1_000);
+        assert_eq!(t.sum("mqtt", 0, now + 1_000), (0, 0, 0), "a look with nothing new adds nothing");
+        t.observe(&[row(35, 5)], now + 60_000);
+        assert_eq!(t.sum("mqtt", 0, now + 60_000), (5, 4, 1));
+        assert_eq!(t.sum("tesla:ta1", 0, now), (0, 0, 0));
     }
 
     #[test]

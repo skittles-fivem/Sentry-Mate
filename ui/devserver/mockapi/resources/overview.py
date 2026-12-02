@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import math
 
+from ..errors import ApiError, not_allowed
 from ..util import DAY, HOUR, MIN, h01
 from . import system, tesla, teslafi, teslamate, wall_connector
+from .tesla import _only
 
 MAX_CAR_ROWS = 50
 WEEK_H = 168
@@ -477,6 +479,11 @@ def _overlap(spans, a, b):
 # ------------------------------------------------------------------ counting
 
 
+def _cleared(req, cid):
+    """When an admin cleared this connection's counters (None: never): its hours before then count nothing."""
+    return getattr(req.store, "overview_cleared", {}).get(cid)
+
+
 def _hours(req, c, spans, now):
     """[(hour_ms, count, errors)] for the 168 hours up to the current one, oldest first."""
     seed = req.app.cfg.seed
@@ -484,26 +491,34 @@ def _hours(req, c, spans, now):
     if len(cache) > 50_000:
         cache.clear()
     cur = now - now % HOUR
+    cleared = _cleared(req, c.id)
     out = []
     for k in range(WEEK_H - 1, -1, -1):
         a = cur - k * HOUR
         b = a + HOUR
-        key = (c.id, c.status, a, len(spans))
+        key = (c.id, c.status, a, len(spans), cleared)
         done = b <= now
         if done and key in cache:
             out.append(cache[key])
             continue
-        n = c.rate(a, b)
+        if cleared is not None and b <= cleared:  # before the clear: nothing counted
+            row = (a, 0, 0)
+            if done:
+                cache[key] = row
+            out.append(row)
+            continue
+        # (the hour of the clear counts what came after it)
+        n = c.rate(max(a, cleared) if cleared is not None else a, b)
         bad = 0
         if n:
             elapsed = min(b, now) - a
             ov = _overlap(spans, a, min(b, now))
             if ov:
                 bad = min(n, round(n * ov / elapsed))
-            elif h01("overview-err", seed, c.id, a) < 0.025:
-                bad = 1  # the odd failed try
+            elif (cleared is None or a >= cleared) and h01("overview-err", seed, c.id, a) < 0.025:
+                bad = 1  # the odd failed try (none in the hour of a clear: it starts from the clear)
         for t, n1, e1 in c.extra:
-            if a <= t < b and t <= now:
+            if a <= t < b and t <= now and (cleared is None or t >= cleared):
                 n += n1
                 bad += e1
         row = (a, n, bad)
@@ -543,11 +558,12 @@ def _view(req, c, problems, now):
         if smo:
             # a CAN Bridge row names its errors; a log asked of the car again is no error and no try
             tally = {}
+            cleared = _cleared(req, c.id)
             for a, _, bad in rows:
                 if bad:
                     k = kind_of(a, bad)
                     tally[k] = tally.get(k, 0) + bad
-                if h01("overview-again", seed, c.id, a) < 0.03:
+                if (cleared is None or a >= cleared) and h01("overview-again", seed, c.id, a) < 0.03:
                     out["expected"] += 1
             link = {"could_not_sign": "#unsigned-logs", "not_signed": "#unsigned-logs"}
             out["by_kind"] = [{"kind": k, "count": v, "link": f"/cars/{c.car}/health" + link.get(k, "")}
@@ -596,8 +612,9 @@ def _cars(req):
     return feat, req.ds.synthetic.count
 
 
-def overview(req):
-    now = req.now
+def _conns(req, now):
+    """(the connections this account sees, the synthetic cars' rows listed, the number of synthetic cars, whether the
+    account sees some cars only)."""
     feat, n_syn = _cars(req)
     conns = [_smo_featured(req, car, now) for car in feat]
     shown_syn = max(0, min(n_syn, MAX_CAR_ROWS - len(conns)))
@@ -611,6 +628,12 @@ def overview(req):
         # check); nothing of the Tesla, TeslaFi, TeslaMate, Wall Connector or MQTT connections
         conns = [c for c in conns if c.kind == "release_check"
                  or (c.kind == "smo" and req.store.sees(req.account, c.car))]
+    return conns, shown_syn, n_syn, shown
+
+
+def overview(req):
+    now = req.now
+    conns, shown_syn, n_syn, shown = _conns(req, now)
     problems = _problems(req, conns, now)
     totals = {s: 0 for s in STATUSES}
     for c in conns:
@@ -626,5 +649,32 @@ def overview(req):
             "totals": totals}
 
 
+def clear(req):
+    """POST /integrations/overview/{connection}/clear (no body): the connection's counters start again from now (the
+    answer is the overview). An admin who sees every car: any row; an admin of some cars: the CAN Bridge rows of their
+    cars (another row they may not see is 404 no_such_connection, the release check 403 not_allowed). The problem log
+    stays. Audited (connection-counters-cleared)."""
+    _only(req.json(required=False), ())
+    now = req.now
+    conns, _, _, limited = _conns(req, now)
+    c = next((x for x in conns if x.id == req.params["connection"]), None)
+    if c is None:
+        raise ApiError(404, "no_such_connection",
+                       "Not found. It may have been removed, or your account may not see it.")
+    if limited and c.kind != "smo":
+        raise not_allowed("Only an admin who sees every car may clear this connection's counters.")
+    st = req.store
+    with st.lock:
+        if not hasattr(st, "overview_cleared"):
+            st.overview_cleared = {}
+        st.overview_cleared[c.id] = now
+        st.rev += 1
+    target = f"connection:{c.id}"
+    st.record(req.account, "connection-counters-cleared", target,
+              f"Cleared the counters of {c.label}: its tries, errors and hourly counts start again from now.", car=c.car)
+    return overview(req)
+
+
 def register(router):
     router.add("/api/v1/integrations/overview", GET=overview, admin=("GET",))
+    router.add("/api/v1/integrations/overview/{connection}/clear", POST=clear, admin=("POST",))

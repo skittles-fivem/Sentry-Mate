@@ -185,12 +185,100 @@ class Overview(ServerCase):
             self.server.app.clock.advance(-5 * 60_000)
 
 
+class Clear(ServerCase):
+    """POST /api/v1/integrations/overview/{connection}/clear: a connection's counters start again from now."""
+
+    def clear(self, cid, client=None, **kw):
+        return (client or self.c).json("POST", f"{PATH}/{cid}/clear", **kw)
+
+    def conn(self, d, cid):
+        return next(c for c in d["connections"] if c["id"] == cid)
+
+    def test_1_clearing_a_can_bridge_starts_its_counters_again_and_touches_no_other_row(self):
+        before = self.c.get(PATH)
+        c1 = self.conn(before, "smo:c1")
+        self.assertGreater(c1["week"]["count"], 0)
+        self.assertGreater(c1["day"]["count"], 0)
+        d = self.clear("smo:c1")
+        # the answer is the overview as GET gives it
+        self.assertEqual(set(d), {"read_ms", "connections", "problems", "totals"})
+        self.assertEqual(d, self.c.get(PATH))
+        c1 = self.conn(d, "smo:c1")
+        for p in ("day", "week"):
+            self.assertEqual((c1[p]["count"], c1[p]["ok"], c1[p]["errors"], c1[p]["success_pct"], c1[p]["by_kind"],
+                              c1[p]["expected"]), (0, 0, 0, None, [], 0), p)
+        self.assertEqual(c1["today"]["count"], 0)
+        self.assertEqual([h["count"] + h["errors"] for h in c1["hourly"]], [0] * 24)
+        # nothing else changed: the other rows and the problem log (and so the uptime) are as they were
+        for c in before["connections"]:
+            if c["id"] != "smo:c1":
+                self.assertEqual(self.conn(d, c["id"]), c, c["id"])
+        self.assertEqual(d["problems"], before["problems"])
+        self.assertEqual((c1["uptime"], c1["status"], c1["last_ok_ms"]),
+                         (self.conn(before, "smo:c1")["uptime"], self.conn(before, "smo:c1")["status"],
+                          self.conn(before, "smo:c1")["last_ok_ms"]))
+        # what comes after the clear is counted: the clock moves on and the bridge sends again
+        self.server.app.clock.advance(30 * 60_000)
+        try:
+            later = self.conn(self.c.get(PATH), "smo:c1")
+            self.assertGreater(later["week"]["count"], 0)
+            self.assertLess(later["week"]["count"], self.conn(before, "smo:c1")["week"]["count"])
+        finally:
+            self.server.app.clock.advance(-30 * 60_000)
+
+    def test_2_it_is_audited_against_the_connection_and_its_car(self):
+        self.clear("smo:c2")
+        items = self.c.get("/api/v1/audit?limit=20&group=integrations")["items"]
+        row = next(i for i in items if i["action"] == "connection-counters-cleared" and i["target"] == "connection:smo:c2")
+        self.assertEqual(row["car"], "c2")
+        self.assertEqual(row["group"], "integrations")
+        self.assertIn("Cleared the counters of CAN Bridge: Maple", row["summary"])
+        self.clear("tesla:ta1")
+        items = self.c.get("/api/v1/audit?limit=20&group=integrations")["items"]
+        row = next(i for i in items if i["action"] == "connection-counters-cleared" and i["target"] == "connection:tesla:ta1")
+        self.assertIsNone(row["car"])
+        self.assertNotIn("token", json.dumps(row).lower())
+
+    def test_3_any_other_row_can_be_cleared_by_an_admin_of_every_car(self):
+        self.assertGreater(self.conn(self.c.get(PATH), "mqtt")["week"]["count"], 0)
+        d = self.clear("mqtt")
+        m = self.conn(d, "mqtt")
+        self.assertEqual((m["day"]["count"], m["week"]["count"], m["today"]["count"]), (0, 0, 0))
+        self.assertEqual(self.conn(d, "release_check")["week"]["count"],
+                         self.conn(self.c.get(PATH), "release_check")["week"]["count"])
+
+    def test_4_unknown_rows_and_bodies_are_refused(self):
+        self.c.error("POST", f"{PATH}/nope/clear", 404, "no_such_connection")
+        self.c.error("POST", f"{PATH}/smo:c99/clear", 404, "no_such_connection")
+        self.c.error("POST", f"{PATH}/smo:c1/clear", 400, "bad_input", {"all": True})
+        self.c.error("POST", f"{PATH}/smo:c1/clear", 403, "csrf", csrf=False)
+        self.assertEqual(self.c.request("GET", f"{PATH}/smo:c1/clear")[0], 405)
+
+    def test_5_an_admin_of_some_cars_clears_only_their_own_can_bridges(self):
+        a = self.limited_admin("fleet", ("c1",))
+        d = self.clear("smo:c1", client=a)
+        self.assertEqual({c["id"] for c in d["connections"]}, {"smo:c1", "release_check"})
+        self.assertEqual(self.conn(d, "smo:c1")["week"]["count"], 0)
+        # another car's bridge, and rows they are not told of, answer as rows that do not exist
+        missing = a.error("POST", f"{PATH}/nope/clear", 404, "no_such_connection")[0]
+        for cid in ("smo:c2", "tesla:ta1", "mqtt", "wall_connector:wc1"):
+            self.assertEqual(a.error("POST", f"{PATH}/{cid}/clear", 404, "no_such_connection")[0], missing, cid)
+        # the release check they see, but it is about no car of theirs
+        a.error("POST", f"{PATH}/release_check/clear", 403, "not_allowed")
+        # and nothing of the other rows changed
+        self.assertGreater(self.conn(self.c.get(PATH), "smo:c2")["week"]["count"], 0)
+        # their own audit view has the entry (it names their car); the other cars' entries are not in it
+        mine = [i for i in a.get("/api/v1/audit?limit=100")["items"] if i["action"] == "connection-counters-cleared"]
+        self.assertEqual({i["target"] for i in mine}, {"connection:smo:c1"})
+
+
 class WatchRefused(ServerCase):
     server_args = {"role": "watch"}
 
     def test_watch_gets_403(self):
         self.c.error("GET", PATH, 403, "not_allowed")
         self.c.error("GET", "/api/v1/integrations/tesla", 403, "not_allowed")
+        self.c.error("POST", f"{PATH}/smo:c1/clear", 403, "not_allowed")
 
 
 class LargeFleet(ServerCase):

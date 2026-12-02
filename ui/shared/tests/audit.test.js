@@ -104,6 +104,10 @@ test('items name the thing and link to it', () => {
   // a car's live stream switch is in the car's CAN Bridge settings, not on Settings: Integrations
   assert.deepEqual(A.auditItem({ target: 'live-link:c1' }, CTX), { text: 'The live stream of BingBong', route: ['settings-cars', { car: 'c1' }], hash: '#live-stream', faint: false });
   assert.deepEqual(A.auditItem({ target: 'live-link:c1' }, {}), { text: 'A car’s live stream', route: ['settings-cars', {}], hash: null, faint: false });
+  // cleared counters: the connection's own view (a CAN Bridge by its car)
+  assert.deepEqual(A.auditItem({ target: 'connection:smo:c1', car: 'c1' }, CTX), { text: 'The CAN Bridge of BingBong', route: ['settings-integrations', { query: { conn: 'smo:c1' } }], hash: null, faint: false });
+  assert.deepEqual(A.auditItem({ target: 'connection:tesla:ta1' }, CTX), { text: 'A connection', route: ['settings-integrations', { query: { conn: 'tesla:ta1' } }], hash: null, faint: false });
+  assert.equal(A.auditItem({ target: 'connection:smo:c1', car: 'c1' }, {}).text, 'A CAN Bridge');
   assert.equal(A.auditItem({ target: 'account:a1' }, CTX).text, 'Account ada');
   assert.equal(A.auditItem({ target: 'trip:t1' }, CTX).text, 'Trip Alps');
   // a car match: target the integration's item, car the matched car

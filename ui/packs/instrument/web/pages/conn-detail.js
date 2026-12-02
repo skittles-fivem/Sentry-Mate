@@ -23,6 +23,9 @@ import { icon } from '../core/icons.js';
 import { panel, note, tag, csvButton } from '../core/page.js';
 import { windowTable } from '../core/table.js';
 import { emptyState, errorWords } from '../core/states.js';
+import { flash } from '../core/flash.js';
+import { confirmDialog } from '../core/dialog.js';
+import { once } from '../core/form.js';
 import { dateTime, tzName, DASH } from '../core/fmt.js';
 import { STATUS, rel } from './conn-overview.js';
 
@@ -101,12 +104,33 @@ function head(ctx, id, onBack) {
   const title = h('h2', { class: 'cd-title' }, id);
   const contact = h('span', { class: 'cd-contact' });
   const settings = h('a', { class: 'btn btn--sm cd-settings', href: '#', hidden: true }, icon('settings', 'ico--sm'), 'Its settings');
+  // Clear counters: this connection's tries, errors and hourly counts start again from now (an admin who sees every car:
+  // any connection; an admin of some cars: their CAN Bridges, the only ones they can open). Logs and problems stay.
+  const clear = h('button', { class: 'btn btn--sm cd-clear', type: 'button', id: 'cd-clear', hidden: true, onclick: once(clearCounters) },
+    icon('reset', 'ico--sm'), 'Clear counters');
   const back = h('a', { class: 'back cd-back', href: '#', onclick: (e) => { e.preventDefault(); onBack(); } }, icon('chev-l', 'ico--sm'), 'All connections');
   const el = h('div', { class: 'cd-head' }, back,
-    h('div', { class: 'cd-headrow' }, h('div', { class: 'cd-name' }, title, h('span', { class: 'cd-st' }, lt, word, reason), contact), settings));
+    h('div', { class: 'cd-headrow' }, h('div', { class: 'cd-name' }, title, h('span', { class: 'cd-st' }, lt, word, reason), contact),
+      h('div', { class: 'cd-acts' }, clear, settings)));
   let c = null;
+  async function clearCounters() {
+    const name = c?.label || id;
+    const sure = await confirmDialog(`Clear the counters of ${name}? Its tries, errors and hourly counts (today, the last 24 hours, the last 7 days) and the kinds of its errors start again from now. Logs, the logs left out and the problems listed stay as they are. The clearing is written to the audit log.`,
+      { title: 'Clear the counters?', ok: 'Clear counters', danger: true });
+    if (!sure) return;
+    try {
+      const got = await ctx.api.post(`integrations/overview/${enc(id)}/clear`);
+      if (!ctx.alive()) return;
+      paint((got?.connections || []).find((x) => x.id === id) || c);
+      flash(`The counters of ${name} start again from now.`);
+    } catch (e) {
+      if (e?.name === 'AbortError') return;
+      flash(errorWords(e).text, { kind: 'error' });
+    }
+  }
   function paint(conn) {
     c = conn;
+    clear.hidden = !c;
     if (!c) return;
     title.textContent = c.label || id;
     lt.dataset.status = c.status;

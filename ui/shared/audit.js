@@ -148,6 +148,7 @@ const BY_GROUP = {
     // (retired: an older version made and turned off a car's live links; its entries still read)
     'live-link-made': 'Made a car’s live link',
     'live-link-off': 'Turned a car’s live link off',
+    'connection-counters-cleared': 'Cleared a connection’s counters',
     'live-stream-enabled': 'Turned a car’s live stream on',
     'live-stream-disabled': 'Turned a car’s live stream off',
     'stream-deck-link-made': 'Made a Stream Deck link',
@@ -293,6 +294,17 @@ export function auditItem(row, ctx = {}) {
       const c = parts[0] || row?.car;
       const n = carName(c);
       return n ? item(`The live stream of ${n}`, ['settings-cars', { car: c }], '#live-stream') : item('A car’s live stream', ['settings-cars', {}]);
+    }
+    case 'connection': {
+      // connection:<overview id>: a CAN Bridge is smo:<car> (the entry's car is the car), the others tesla:<account>,
+      // teslafi:<account>, wall_connector:<id>, teslamate_mqtt, mqtt ...; the link opens that connection's own view
+      const id = rest;
+      if (parts[0] === 'smo') {
+        const c = parts[1] || row?.car;
+        const n = carName(c);
+        return n ? item(`The CAN Bridge of ${n}`, ['settings-integrations', { query: { conn: id } }]) : item('A CAN Bridge', ['settings-integrations', {}]);
+      }
+      return item('A connection', ['settings-integrations', { query: { conn: id } }]);
     }
     case 'stream-deck': return item(parts[0] === 'plugin' ? 'The Stream Deck plugin' : 'The Stream Deck link', ['settings-integrations', {}], '#stream-deck');
     case 'wall-connector': return item('A Wall Connector', ['settings-integrations', {}], parts[0] ? `#wall-connector-${encodeURIComponent(parts[0])}` : '#wall-connector');
