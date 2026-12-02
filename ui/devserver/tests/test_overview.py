@@ -52,7 +52,8 @@ class Overview(ServerCase):
                 self.assertTrue(0 <= c["uptime"]["day_pct"] <= 100 and 0 <= c["uptime"]["week_pct"] <= 100)
             if c["kind"] == "smo":
                 self.assertEqual(c["id"], "smo:" + c["car"])
-                self.assertEqual(c["link"], f"/cars/{c['car']}/health")
+                # the row opens the car's CAN Bridge settings (its Live stream switch, tokens and keys)
+                self.assertEqual(c["link"], f"/settings/cars/{c['car']}#live-stream")
             if c["kind"] in ("tesla", "teslafi"):
                 self.assertEqual(c["id"], f"{c['kind']}:{c['account']}")
             # where each is changed, as the real server names it (crates/web/src/resources/overview.rs)
@@ -90,10 +91,11 @@ class Overview(ServerCase):
                 self.assertEqual(counts, sorted(counts, reverse=True), "the most first")
                 for k in x["by_kind"]:
                     self.assertIn(k["kind"], known)
-                    self.assertTrue(k["link"].startswith(c["link"]), k)
+                    # (what was left out is shown on the car's Data health)
+                    self.assertTrue(k["link"].startswith(f"/cars/{c['car']}/health"), k)
                     named += 1
                     if k["kind"] in ("could_not_sign", "not_signed"):
-                        self.assertEqual(k["link"], c["link"] + "#unsigned-logs")
+                        self.assertEqual(k["link"], f"/cars/{c['car']}/health#unsigned-logs")
         self.assertGreater(named, 0, "some CAN Bridge row has errors by kind")
         by = {c["id"]: c for c in d["connections"]}
         self.assertGreaterEqual(by["smo:c1"]["week"]["expected"], by["smo:c1"]["day"]["expected"])
@@ -114,6 +116,23 @@ class Overview(ServerCase):
         self.assertIn(0, [h["count"] for h in by["smo:c1"]["hourly"]])
         # the MQTT broker follows the day
         self.assertGreater(max(h["count"] for h in by["mqtt"]["hourly"]), 100)
+
+    def test_a_sold_car_has_no_can_bridge_row(self):
+        """A car marked sold is not in the Connections table (and not in its counts or problems); not sold, it is."""
+        ids = lambda d: [c["id"] for c in d["connections"]]
+        before = self.c.get(PATH)
+        self.assertIn("smo:c3", ids(before))
+        self.assertTrue([p for p in before["problems"] if p["connection"] == "smo:c3"], "quiet for 55 hours")
+        v = self.c.get("/api/v1/cars/c3")["version"]
+        r = self.c.json("PATCH", "/api/v1/cars/c3", {"version": v, "sold": True, "sold_date": "2026-10-01"})
+        d = self.c.get(PATH)
+        self.assertNotIn("smo:c3", ids(d))
+        self.assertIn("smo:c1", ids(d))
+        self.assertFalse([p for p in d["problems"] if p["connection"] == "smo:c3"])
+        self.assertEqual(sum(d["totals"].values()), len(d["connections"]))
+        self.assertEqual(d["totals"]["problem"], before["totals"]["problem"] - 1)
+        self.c.json("PATCH", "/api/v1/cars/c3", {"version": r["version"], "sold": False})
+        self.assertIn("smo:c3", ids(self.c.get(PATH)))
 
     def test_problems(self):
         d = self.c.get(PATH)

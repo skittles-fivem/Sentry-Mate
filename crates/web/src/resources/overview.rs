@@ -14,8 +14,17 @@
 //! since the last look is added to the current hour ([`Reading`]): the Tesla and TeslaFi polls of the day (and a new
 //! `last_error` as an error), the local TeslaMate's MQTT messages of the day and its catch-ups (a new
 //! `last_sync_ms`, a new error), the MQTT publisher's deliveries, the release check's checks, and each car's logs
-//! worked on (logs left out as errors). The first look after a start only takes the numbers in, so nothing is counted
+//! (logs left out as errors). The first look after a start only takes the numbers in, so nothing is counted
 //! twice. Something the server counts itself can also add straight to them ([`Tracker::record`]).
+//!
+//! **A CAN Bridge's tries are counted in the hour they happened.** The upload server counts each log that arrives
+//! whole in the hour it arrived (`ingest::Contacts::arrivals`, kept 7 days and saved with the contacts), and each look
+//! sets the hours of the row's counters to those (a look again, or after a restart, changes nothing). So a day of logs
+//! that the engine works through later (after a stop, or a car that uploads a backlog) is no lump in the hour it was
+//! worked on, and the 24 hour chart shows when the logs came. The logs left out are the errors, in the hour they were
+//! found. (Without upload tokens, the logs worked on are the tries, as the other connections' counters grow.) The
+//! looks are not left to the pages: the server's upkeep makes one every minute ([`upkeep`]) whether a page is open or
+//! not. A car marked sold has no row (nothing to say about a car that is not in use); its counters age out as any do.
 //!
 //! **Kept** in memory, at most [`HOURS`] hours for at most [`MAX_CONNECTIONS`] connections and at most
 //! [`MAX_PROBLEMS`] problems (older ones dropped), and saved sealed with the vault in the web folder ([`FILE`]) every
@@ -249,6 +258,9 @@ struct Row {
     newest_log_ms: Option<u64>,
     /// A CAN Bridge row: the logs left out as errors, by why, so far (`None` on the other rows, which name no kinds).
     error_kinds: Option<BTreeMap<String, u64>>,
+    /// A CAN Bridge row: the logs that arrived whole in each hour (hours since 1970, the hours kept), as the upload
+    /// server counted them when each arrived (`None`: not counted, the row's [`Reading`] counts the logs worked on).
+    arrivals: Option<BTreeMap<u64, u64>>,
 }
 
 impl Row {
@@ -273,6 +285,7 @@ impl Row {
             missing_logs: None,
             newest_log_ms: None,
             error_kinds: None,
+            arrivals: None,
         }
     }
 
@@ -364,11 +377,15 @@ fn collect(app: &AppState, now: u64) -> Vec<Row> {
     rows
 }
 
-/// One row per car: its CAN Bridge uploads.
+/// One row per car that is not sold: its CAN Bridge uploads. (A car marked sold has no row, so no problem is open for
+/// it: [`Tracker::observe`] ends the one a car had when it was sold, and a car marked not sold has its row again.)
 fn smo_rows(e: &Engine, now: u64) -> Vec<Row> {
     let Ok(cars) = engine::query::all_cars(e) else { return Vec::new() };
     let mut out = Vec::new();
     for id in cars {
+        if engine::query::fleet::is_sold(e, id) {
+            continue;
+        }
         let Ok(Some(car)) = e.db().car(id) else { continue };
         let meta = engine::records::car_meta(e.db(), id).unwrap_or_default();
         let uploads = if e.tokens().is_some() {
@@ -381,7 +398,7 @@ fn smo_rows(e: &Engine, now: u64) -> Vec<Row> {
             Kind::Smo,
             format!("CAN Bridge: {}", car.name),
             "uploads",
-            &format!("/cars/{}/health", ids::car(id)),
+            &format!("/settings/cars/{}#live-stream", ids::car(id)),
         );
         r.car = Some(id);
         r.missing_logs = Some(engine::query::system::missing_logs(e, id).map_or(0, |m| m.count));
@@ -405,6 +422,14 @@ fn smo_rows(e: &Engine, now: u64) -> Vec<Row> {
             totals: true,
             ..Reading::default()
         };
+        // the tries are the logs that arrived, counted in the hour each arrived (the logs worked on are counted when the
+        // engine gets to them, which after a stop or a backlog is a day's of them at once); the errors are still the
+        // logs left out, in the hour they were found
+        if let Some(c) = contacts {
+            let first_hour = (now / HOUR_MS + 1).saturating_sub(HOURS);
+            r.arrivals = Some(c.arrivals(keys(), first_hour * HOUR_MS));
+            r.reading.count = None;
+        }
         r.error_kinds = Some(
             meta.holes_by
                 .iter()
@@ -760,8 +785,12 @@ fn period(r: &Row, t: &Tracker, from: u64, to: u64) -> Value {
         if errors > named {
             rows.push(("unknown".into(), errors - named));
         }
-        by_kind =
-            rows.into_iter().map(|(k, n)| json!({ "kind": k, "count": n, "link": kind_link(&k, &r.link) })).collect();
+        // (the row itself opens the car's CAN Bridge settings; what was left out is shown on the car's Data health)
+        let health = r.car.map(|c| format!("/cars/{}/health", ids::car(c)));
+        by_kind = rows
+            .into_iter()
+            .map(|(k, n)| json!({ "kind": k, "count": n, "link": health.as_deref().and_then(|h| kind_link(&k, h)) }))
+            .collect();
     }
     json!({
         "count": count, "ok": ok, "errors": errors, "success_pct": pct(ok, count),
@@ -771,11 +800,11 @@ fn period(r: &Row, t: &Tracker, from: u64, to: u64) -> Value {
 
 /// The page with the details of one kind of error of a CAN Bridge row (the car's Data health: its logs' checks, and
 /// for logs without a signature the list where the owner can choose to use them); none for a kind with no page.
-fn kind_link(kind: &str, row_link: &str) -> Option<String> {
+fn kind_link(kind: &str, health: &str) -> Option<String> {
     use engine::records::hole;
     match kind {
-        hole::COULD_NOT_SIGN | hole::NOT_SIGNED => Some(format!("{row_link}#unsigned-logs")),
-        hole::FAILED_CHECK | hole::OTHER_VIN | hole::UNREADABLE => Some(row_link.to_string()),
+        hole::COULD_NOT_SIGN | hole::NOT_SIGNED => Some(format!("{health}#unsigned-logs")),
+        hole::FAILED_CHECK | hole::OTHER_VIN | hole::UNREADABLE => Some(health.to_string()),
         _ => None,
     }
 }
@@ -1114,6 +1143,22 @@ impl Tracker {
                     }
                     st.dirty = true;
                 }
+            }
+            // the logs that arrived are the tries of the hour each arrived in (counted again whole each time, so a
+            // look twice or after a restart adds nothing); an hour with more errors found than logs arrived has them
+            if let Some(arrived) = &r.arrivals {
+                let hours = st.counters.entry(r.id.clone()).or_default();
+                let mut changed = false;
+                for (h, n) in arrived {
+                    let b = hours.entry(*h).or_default();
+                    let count = (*n).max(b.errors);
+                    if b.count != count {
+                        b.count = count;
+                        b.ok = count - b.errors;
+                        changed = true;
+                    }
+                }
+                st.dirty |= changed;
             }
             if r.status != Status::Off {
                 let b = st.counters.entry(r.id.clone()).or_default().entry(hour).or_default();

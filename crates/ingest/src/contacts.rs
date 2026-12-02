@@ -4,8 +4,9 @@
 //! seconds while it is online, whatever the server is still working through.
 //!
 //! ```text
-//! <data>/tokens/contacts.sealed   every token's and car key's last contact, and each key's newest log arrival
-//!                                 (sealed, one small JSON object), written by the server only
+//! <data>/tokens/contacts.sealed   every token's and car key's last contact, each key's newest log arrival and the
+//!                                 logs that arrived per hour in the last 7 days (sealed, one small JSON object),
+//!                                 written by the server only
 //! ```
 //!
 //! **Recorded** in memory where a request's token is accepted ([`crate::api`]): a mutex held for a map update, no
@@ -21,7 +22,7 @@
 //! changed.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -32,6 +33,9 @@ use vault::Vault;
 pub const FILE: &str = "contacts.sealed";
 /// The file is written at most this often.
 pub const SAVE_EVERY_MS: u64 = 60_000;
+/// Hours of logs arrived per car key kept (7 days, as the connections overview keeps its counters).
+pub const ARRIVAL_HOURS: u64 = 168;
+const HOUR_MS: u64 = 3_600_000;
 
 /// Which request it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +75,9 @@ struct Book {
     /// Car key → when its newest log arrived whole.
     #[serde(default)]
     logs: HashMap<String, u64>,
+    /// Car key → the logs that arrived whole per hour (hours since 1970), the last [`ARRIVAL_HOURS`] hours.
+    #[serde(default)]
+    arrivals: HashMap<String, BTreeMap<u64, u64>>,
 }
 
 fn newer(slot: &mut Option<Contact>, c: Contact) -> bool {
@@ -214,8 +221,31 @@ impl Contacts {
         let mut g = self.lock();
         let t = g.book.logs.entry(key.to_string()).or_insert(at_ms);
         *t = (*t).max(at_ms);
+        // counted in the hour it arrived, so a day of logs that the server works through later is still a day of
+        // hours (older hours than [`ARRIVAL_HOURS`] before the newest are forgotten)
+        let hours = g.book.arrivals.entry(key.to_string()).or_default();
+        *hours.entry(at_ms / HOUR_MS).or_default() += 1;
+        if let Some(&newest) = hours.keys().next_back() {
+            let first = (newest + 1).saturating_sub(ARRIVAL_HOURS);
+            if hours.keys().next().is_some_and(|&h| h < first) {
+                *hours = hours.split_off(&first);
+            }
+        }
         g.dirty = true;
         g.recorded = true;
+    }
+
+    /// The logs that arrived whole per hour (hours since 1970; only hours with some) of any of `keys` (a car's), from
+    /// the hour of `from_ms` on, as far as recorded here.
+    pub fn arrivals<'a>(&self, keys: impl IntoIterator<Item = &'a str>, from_ms: u64) -> BTreeMap<u64, u64> {
+        let g = self.read_lock();
+        let mut out = BTreeMap::new();
+        for k in keys {
+            for (h, n) in g.book.arrivals.get(k).into_iter().flat_map(|m| m.range(from_ms / HOUR_MS..)) {
+                *out.entry(*h).or_default() += n;
+            }
+        }
+        out
     }
 
     /// The last contact with this token.
@@ -346,6 +376,32 @@ mod tests {
         c.log_arrived_at("k1", 280);
         assert_eq!(c.newest_log("k1"), Some(290));
         assert!(!c.save().unwrap(), "memory only");
+    }
+
+    #[test]
+    fn logs_are_counted_in_the_hour_they_arrived_for_a_week() {
+        let c = Contacts::memory();
+        let h = |n: u64| (1_000 + n) * HOUR_MS;
+        // a day of logs that came over several hours, two keys of one car, and another car's
+        for (key, hour, n) in [("k1", 0, 3), ("k1", 5, 1), ("k2", 5, 2), ("k1", 23, 4), ("k9", 5, 7)] {
+            for i in 0..n {
+                c.log_arrived_at(key, h(hour) + i * 1_000);
+            }
+        }
+        let got = c.arrivals(["k1", "k2"], 0);
+        assert_eq!(got, BTreeMap::from([(1_000, 3), (1_005, 3), (1_023, 4)]));
+        assert_eq!(
+            c.arrivals(["k1", "k2"], h(5)),
+            BTreeMap::from([(1_005, 3), (1_023, 4)]),
+            "from the hour of the time"
+        );
+        assert_eq!(c.arrivals(["k1", "k2"], h(5) + 59 * 60_000), BTreeMap::from([(1_005, 3), (1_023, 4)]));
+        assert_eq!(c.arrivals(["nobody"], 0), BTreeMap::new());
+        // a log that arrives a week and more after the first drops the hours that are too old
+        c.log_arrived_at("k1", h(ARRIVAL_HOURS + 10));
+        let got = c.arrivals(["k1"], 0);
+        assert_eq!(got, BTreeMap::from([(1_023, 4), (1_000 + ARRIVAL_HOURS + 10, 1)]), "the hours 0 and 5 are gone");
+        assert!(got.len() as u64 <= ARRIVAL_HOURS);
     }
 
     #[test]

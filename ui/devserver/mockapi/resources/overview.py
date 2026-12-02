@@ -107,7 +107,7 @@ class Conn:
 def _smo_featured(req, car, now):
     h = req.ds.history(car)
     name = req.store.car_meta(car)["name"]
-    c = Conn(f"smo:{car}", "smo", f"CAN Bridge: {name}", f"/cars/{car}/health", "uploads", car=car)
+    c = Conn(f"smo:{car}", "smo", f"CAN Bridge: {name}", f"/settings/cars/{car}#live-stream", "uploads", car=car)
     c.rate = lambda a, b: _awake_ms(h, a, b, now) // MIN  # a log a minute while awake
     seg = h.seg_at(now)
     last = _last_awake(h, now)
@@ -143,7 +143,7 @@ def _smo_synthetic(req, i, now):
     car = f"c{i}"
     st = syn.state(i)
     zone = req.ds.car_tz(car)
-    c = Conn(f"smo:{car}", "smo", f"CAN Bridge: {syn.name(i)}", f"/cars/{car}/health", "uploads", car=car)
+    c = Conn(f"smo:{car}", "smo", f"CAN Bridge: {syn.name(i)}", f"/settings/cars/{car}#live-stream", "uploads", car=car)
     last = req.app.cfg.now_ms - syn.age_ms(i)
     live = st in ("driving", "charging", "parked")
     weight = 0.15 + 0.35 * h01("overview-car", seed, i)
@@ -550,7 +550,7 @@ def _view(req, c, problems, now):
                 if h01("overview-again", seed, c.id, a) < 0.03:
                     out["expected"] += 1
             link = {"could_not_sign": "#unsigned-logs", "not_signed": "#unsigned-logs"}
-            out["by_kind"] = [{"kind": k, "count": v, "link": c.link + link.get(k, "")}
+            out["by_kind"] = [{"kind": k, "count": v, "link": f"/cars/{c.car}/health" + link.get(k, "")}
                               for k, v in sorted(tally.items(), key=lambda kv: (-kv[1], kv[0]))]
         return out
 
@@ -601,7 +601,9 @@ def overview(req):
     feat, n_syn = _cars(req)
     conns = [_smo_featured(req, car, now) for car in feat]
     shown_syn = max(0, min(n_syn, MAX_CAR_ROWS - len(conns)))
-    conns += [_smo_synthetic(req, i, now) for i in range(4, 4 + shown_syn)]
+    # (a car marked sold has no row: nothing to say about a car that is not in use)
+    conns += [_smo_synthetic(req, i, now) for i in range(4, 4 + shown_syn)
+              if not req.store.car_meta(f"c{i}").get("sold")]
     conns += _tesla_rows(req, now) + _teslafi_rows(req, now) + _wall_rows(req, now) + _teslamate_rows(req, now) + _server_rows(req, now)
     shown = req.account["cars"] != "all"
     if shown:

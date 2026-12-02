@@ -61,11 +61,13 @@ for (const pack of PACKS) {
     const server = await devServer(pack);
     try {
       const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      // (the row opens the car's CAN Bridge settings; what was left out is shown on its Data health)
+      const health = (r) => `/cars/${r.car}/health`;
       const named = (r) => {
         r.day = { count: 998, ok: 970, errors: 28, success_pct: 97.2, expected: 2,
-          by_kind: [{ kind: 'could_not_sign', count: 20, link: `${r.link}#unsigned-logs` }, { kind: 'failed_check', count: 8, link: r.link }] };
+          by_kind: [{ kind: 'could_not_sign', count: 20, link: `${health(r)}#unsigned-logs` }, { kind: 'failed_check', count: 8, link: health(r) }] };
         r.week = { count: 6000, ok: 5971, errors: 29, success_pct: 99.5, expected: 5,
-          by_kind: [{ kind: 'could_not_sign', count: 21, link: `${r.link}#unsigned-logs` }, { kind: 'failed_check', count: 8, link: r.link }] };
+          by_kind: [{ kind: 'could_not_sign', count: 21, link: `${health(r)}#unsigned-logs` }, { kind: 'failed_check', count: 8, link: health(r) }] };
       };
       const { page, errors } = await bridgeRow(context, server.origin, named);
       const cell = page.locator('.co-row').first().locator('.co-ok');
@@ -87,8 +89,8 @@ for (const pack of PACKS) {
 
       // errors the server named no kind for (before it kept the reason), and a row with none
       const unnamed = await bridgeRow(context, server.origin, (r) => {
-        r.day = { count: 100, ok: 90, errors: 10, success_pct: 90, expected: 0, by_kind: [{ kind: 'unknown', count: 10, link: r.link }] };
-        r.week = { count: 100, ok: 90, errors: 10, success_pct: 90, expected: 0, by_kind: [{ kind: 'unknown', count: 10, link: r.link }] };
+        r.day = { count: 100, ok: 90, errors: 10, success_pct: 90, expected: 0, by_kind: [{ kind: 'unknown', count: 10, link: null }] };
+        r.week = { count: 100, ok: 90, errors: 10, success_pct: 90, expected: 0, by_kind: [{ kind: 'unknown', count: 10, link: null }] };
       });
       const t2 = await unnamed.page.locator('.co-row').first().locator('.co-ok').innerText();
       assert.match(t2, /10 \/ 10 not named/, `${pack}: ${t2}`);
