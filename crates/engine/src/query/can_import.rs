@@ -707,7 +707,8 @@ impl<R: Read> Walk<'_, '_, R> {
         if let Some(r) = &rec
             && r.status != Status::Waiting
         {
-            (e.listener())(&Judged { key: key.to_string(), name: name.to_string(), record: r.clone() });
+            // (behind the car's live logs: an import of months never keeps a new log waiting)
+            (e.bulk_listener())(&Judged { key: key.to_string(), name: name.to_string(), record: r.clone() });
         }
         Ok(rec)
     }

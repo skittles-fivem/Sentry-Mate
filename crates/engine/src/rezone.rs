@@ -34,19 +34,27 @@ use timeline::ApiSpan;
 
 const DAY_MS: u64 = records::DAY_MS;
 
-/// The car's lock held by a re-dating, let go between its days ([`CarHeld::let_in`]).
+/// What holds the car while a re-dating does ([`Engine::held_by`]): a full rebuild waiting for the car names it.
+const REZONE_HOLDS: &str = "the re-dating of its stored API data (a day at a time)";
+
+/// The car's lock held by a re-dating, let go between its days ([`CarHeld::let_in`]), saying what holds the car while
+/// it is held.
 pub(crate) struct CarHeld<'a> {
     l: &'a std::sync::Mutex<()>,
+    // (dropped before the lock: what holds the car is said only while it is held)
+    _by: Option<crate::HeldBy>,
     _held: Option<std::sync::MutexGuard<'a, ()>>,
 }
 
 impl<'a> CarHeld<'a> {
-    fn new(l: &'a std::sync::Mutex<()>) -> CarHeld<'a> {
-        CarHeld { l, _held: Some(lock(l)) }
+    fn new(e: &Engine, car: CarId, l: &'a std::sync::Mutex<()>) -> CarHeld<'a> {
+        let held = lock(l);
+        CarHeld { l, _by: Some(e.held_by(car, REZONE_HOLDS)), _held: Some(held) }
     }
 
     /// Lets the car's lock go, what waited for it goes first ([`Engine::let_live_in`]), and takes it again.
     fn let_in(&mut self, e: &Engine, car: CarId) {
+        self._by = None;
         self._held = None;
         let hook = lock(&e.inner.rezone_gap_hook).clone();
         if let Some(h) = hook {
@@ -54,6 +62,7 @@ impl<'a> CarHeld<'a> {
         }
         e.let_live_in(car);
         self._held = Some(lock(self.l));
+        self._by = Some(e.held_by(car, REZONE_HOLDS));
     }
 }
 
@@ -396,7 +405,8 @@ impl Engine {
     }
 
     /// Dates the data `input` stored for `car` before `before_ms` again, as read in `to` where it was read in `from`
-    /// (zone names; see the module docs). Holds the car's lock while it works; the build of what changed follows in
+    /// (zone names; see the module docs). Holds the car's lock a day of data at a time, letting the car's live work
+    /// in between ([`Engine::let_live_in`]); the build of what changed follows in
     /// the background. Nothing when the zones read alike or the same was done before. Refused while a full rebuild of
     /// the car runs, and while another re-dating of it is under way (it carries on first).
     pub fn api_rezone(&self, input: Input, car: CarId, from: &str, to: &str, before_ms: u64) -> Result<Rezoned> {
@@ -424,9 +434,11 @@ impl Engine {
             self.inner.rezone_waiting.fetch_sub(1, Ordering::SeqCst);
             g
         };
+        // (the days one at a time, the car let go between them: new data of the car never waits for the whole
+        // re-dating, a day's at most)
         let r = {
             let l = self.car_lock(car);
-            let mut held = CarHeld::new(&l);
+            let mut held = CarHeld::new(self, car, &l);
             self.rezone_locked(input, car, from, to, before_ms, &mut held)?
         };
         Ok(r)
@@ -659,7 +671,7 @@ impl Engine {
             first = false;
             let d = job.days[job.next];
             self.rezone_day(input, car, fz, tz, &key, &mut job, d)?;
-        }
+        };
         if !job.small_done {
             self.rezone_small(input, car, fz, tz, &mut job)?;
             job.small_done = true;

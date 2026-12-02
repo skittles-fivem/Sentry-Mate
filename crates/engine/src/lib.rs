@@ -56,6 +56,7 @@ pub mod importer;
 pub mod invoice_prices;
 pub mod invoices;
 pub mod jobs;
+mod lane;
 pub mod live;
 pub mod live_can;
 mod live_gps;
@@ -287,9 +288,12 @@ struct Counters {
 }
 
 pub(crate) enum Work {
+    /// A log told by the judge (`bulk`: a CAN import's, behind the car's live logs): to its car's lane
+    /// ([`crate::lane`]), or first to a worker that finds or makes its key's car.
     Log {
         key: String,
         name: String,
+        bulk: bool,
     },
     Reconcile {
         car: Option<CarId>,
@@ -371,15 +375,16 @@ pub(crate) struct Inner {
     /// Live work (a log, an input's data) waiting for a car's lock: a long job of the car lets it in between its steps
     /// ([`Engine::let_live_in`]).
     car_waiting: Mutex<HashMap<CarId, Arc<LiveWait>>>,
+    /// Each car's lane of new logs ([`lane`]).
+    lanes: lane::Lanes,
     /// Per car, the lock around a change to its Now ([`Engine::now_lock`]).
     now_locks: Mutex<HashMap<CarId, Arc<Mutex<()>>>>,
     /// The live fast path ([`live`]).
     pub(crate) live: live::Live,
     /// The live CAN view, memory only ([`live_can`]).
     pub(crate) live_can: live_can::LiveCan,
-    /// The logs told of and not yet taken, per CAN key, in the order the judge told them: each [`Work::Log`] works
-    /// on the first of its key's once it holds the car's lock, so a logger's logs are worked on in the order they
-    /// came whichever worker gets the lock first ([`Engine::work_log`]).
+    /// The logs told of and not yet taken, per CAN key, in the order the judge told them (each car's lane takes them
+    /// in that order: [`lane`]).
     pub(crate) told: Arc<Mutex<HashMap<String, std::collections::VecDeque<String>>>>,
     /// Making a car for a new key, one at a time.
     pub(crate) claim: Mutex<()>,
@@ -727,6 +732,7 @@ impl Engine {
                 rx: Mutex::new(Some(rx)),
                 car_locks: Mutex::new(HashMap::new()),
                 car_waiting: Mutex::new(HashMap::new()),
+                lanes: lane::Lanes::default(),
                 now_locks: Mutex::new(HashMap::new()),
                 live: live::Live::default(),
                 live_can: live_can::LiveCan::default(),
@@ -942,6 +948,15 @@ impl Engine {
 
     /// What to give [`ingest::Judge::on_judged`]: it notes the log and returns at once.
     pub fn listener(&self) -> ingest::OnJudged {
+        self.listener_of(false)
+    }
+
+    /// [`Engine::listener`] for logs stored in bulk (a CAN import): worked on behind the car's live logs.
+    pub fn bulk_listener(&self) -> ingest::OnJudged {
+        self.listener_of(true)
+    }
+
+    fn listener_of(&self, bulk: bool) -> ingest::OnJudged {
         let (tx, outstanding, told) = (self.inner.tx.clone(), self.inner.outstanding.clone(), self.inner.told.clone());
         let weak = Arc::downgrade(&self.inner);
         Arc::new(move |j: &ingest::Judged| {
@@ -954,7 +969,7 @@ impl Engine {
             // noted in the order told, before the work goes out (see `told`)
             let mut t = lock(&told);
             t.entry(j.key.clone()).or_default().push_back(j.name.clone());
-            if tx.send(Work::Log { key: j.key.clone(), name: j.name.clone() }).is_err() {
+            if tx.send(Work::Log { key: j.key.clone(), name: j.name.clone(), bulk }).is_err() {
                 outstanding.fetch_sub(1, Ordering::SeqCst);
                 if let Some(q) = t.get_mut(&j.key) {
                     q.pop_back();
@@ -1112,7 +1127,32 @@ impl Engine {
         self.send(Work::Reconcile { car });
     }
 
+    /// Takes the work sent, in order. A log of a car the fleet knows goes straight to its car's lane ([`lane`]),
+    /// holding no worker's place; the rest waits for one of the shared workers ([`Options::workers`]) on a queue of
+    /// its own, so a log never waits behind work that waits for a worker.
     async fn run(self, mut rx: mpsc::UnboundedReceiver<Work>) {
+        let (wtx, wrx) = mpsc::unbounded_channel::<Work>();
+        tokio::spawn(self.clone().run_workers(wrx));
+        while let Some(w) = rx.recv().await {
+            let w = match w {
+                Work::Log { key, name, bulk } => match self.inner.db.car_for_key(&key) {
+                    Ok(Some(car)) => {
+                        self.lane_push(car, key, name, bulk);
+                        continue;
+                    }
+                    // (a key no car claims yet: a worker finds or makes its car, then hands it to the car's lane)
+                    _ => Work::Log { key, name, bulk },
+                },
+                w => w,
+            };
+            if wtx.send(w).is_err() {
+                break;
+            }
+        }
+    }
+
+    /// The work that takes a shared worker, in the order it came.
+    async fn run_workers(self, mut rx: mpsc::UnboundedReceiver<Work>) {
         let permits = Arc::new(tokio::sync::Semaphore::new(self.inner.opts.workers.max(1)));
         while let Some(w) = rx.recv().await {
             let Ok(permit) = permits.clone().acquire_owned().await else { break };
@@ -1121,8 +1161,10 @@ impl Engine {
             let rt = tokio::runtime::Handle::current();
             Engine::background(&rt, "engine-work", move || {
                 let _working = WorkingGuard::new(&e, &w);
+                // (a log handed to its car's lane is counted done by the lane)
+                let mut handed = false;
                 let r = match w {
-                    Work::Log { key, name } => e.work_log(&key, &name),
+                    Work::Log { key, name, bulk } => e.work_log(&key, &name, bulk).map(|h| handed = h),
                     Work::Reconcile { car } => e.work_reconcile(car),
                     Work::ApiData { input, car, samples, facts } => e.work_api_data(input, car, samples, facts),
                     Work::ApiMeta { input, car, meta } => e.work_api_meta(input, car, *meta),
@@ -1134,7 +1176,9 @@ impl Engine {
                     e.failed(&err);
                 }
                 e.inner.counters.queued.fetch_sub(1, Ordering::Relaxed);
-                e.inner.outstanding.fetch_sub(1, Ordering::SeqCst);
+                if !handed {
+                    e.inner.outstanding.fetch_sub(1, Ordering::SeqCst);
+                }
                 drop(permit);
             });
         }
@@ -1173,10 +1217,24 @@ impl Engine {
 
     /// Between two steps of a long job of the car (its lock let go): waits until the live work that waited for the
     /// lock then has had it, so it goes first (not for work that comes meanwhile: a backlog of logs would keep the
-    /// job waiting; and a few seconds at most).
+    /// job waiting). [`LET_IN_SAFETY`] is a safety limit only: live work that has not had the lock by then is logged
+    /// and the job goes on.
     pub(crate) fn let_live_in(&self, car: CarId) {
         let Some(w) = lock(&self.inner.car_waiting).get(&car).cloned() else { return };
-        w.let_in(std::time::Duration::from_secs(5));
+        if !w.let_in(LET_IN_SAFETY) {
+            tracing::warn!(
+                "car {car}: the live work waiting for the car did not have it within {} s; the long work goes on",
+                LET_IN_SAFETY.as_secs()
+            );
+        }
+    }
+
+    /// The car's lock taken by long work that steps aside for live work ([`CarHold::should_yield`]), naming what
+    /// holds it ([`Engine::held_by`]).
+    pub(crate) fn car_hold<'a>(&self, car: CarId, l: &'a Mutex<()>, what: &str) -> CarHold<'a> {
+        let wait = lock(&self.inner.car_waiting).entry(car).or_default().clone();
+        let held = lock(l);
+        CarHold { by: self.held_by(car, what), _held: held, wait, since: std::time::Instant::now() }
     }
 
     /// Work sent and not finished (logs and comparisons).
@@ -1282,13 +1340,50 @@ impl LiveWait {
         held
     }
 
-    /// Waits until those waiting now have had the lock (at most `cap`).
-    fn let_in(&self, cap: std::time::Duration) {
+    /// Waits until those waiting now have had the lock (at most `cap`); whether they all had it.
+    fn let_in(&self, cap: std::time::Duration) -> bool {
         let target = self.taken.load(Ordering::SeqCst) + self.waiting.load(Ordering::SeqCst) as u64;
         let until = std::time::Instant::now() + cap;
-        while self.taken.load(Ordering::SeqCst) < target && std::time::Instant::now() < until {
+        while self.taken.load(Ordering::SeqCst) < target {
+            if std::time::Instant::now() >= until {
+                return false;
+            }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        true
+    }
+}
+
+/// How long long work holds a car's lock at most while live work could want it ([`CarHold::should_yield`]): new
+/// data never waits much longer than this for a car, whatever rebuild runs.
+pub(crate) const LOCK_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The most a step of long work waits for the live work that was waiting when it let the car go
+/// ([`Engine::let_live_in`]): a safety limit, never reached in normal work (reaching it is logged).
+pub(crate) const LET_IN_SAFETY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A car's lock held by long work ([`Engine::car_hold`]): it says when to step aside so the live work waiting for the
+/// car goes first, and names what holds the car while it lives.
+pub(crate) struct CarHold<'a> {
+    _held: std::sync::MutexGuard<'a, ()>,
+    by: HeldBy,
+    wait: Arc<LiveWait>,
+    since: std::time::Instant,
+}
+
+impl CarHold<'_> {
+    /// Says what holds the car now (the holder's next piece of work), in place of what it said.
+    pub(crate) fn name(&self, what: &str) {
+        let mut h = lock(&self.by.e.inner.car_holder);
+        if let Some(x) = h.get_mut(&self.by.car).filter(|x| x.2 == self.by.token) {
+            x.0 = what.to_string();
+        }
+    }
+
+    /// Whether the holder lets go now (then [`Engine::let_live_in`], then takes the lock again): live work waits for
+    /// the car, or the hold has lasted [`LOCK_BUDGET`].
+    pub(crate) fn should_yield(&self) -> bool {
+        self.wait.waiting.load(Ordering::SeqCst) > 0 || self.since.elapsed() >= LOCK_BUDGET
     }
 }
 
@@ -1303,12 +1398,20 @@ pub(crate) struct Working {
 }
 
 /// A work item noted as running for as long as this lives (its thread's end, a panic too, takes it out).
-struct WorkingGuard {
+pub(crate) struct WorkingGuard {
     e: Engine,
     id: u64,
 }
 
 impl WorkingGuard {
+    /// Work of its own (not a [`Work`] item, such as a car's lane of new logs), noted as `what`.
+    pub(crate) fn named(e: &Engine, what: String, car: Option<CarId>) -> Self {
+        let id = e.inner.next_working.fetch_add(1, Ordering::SeqCst);
+        let now = now_ms();
+        lock(&e.inner.working).insert(id, Working { what, car, since_ms: now, logged_ms: now });
+        WorkingGuard { e: e.clone(), id }
+    }
+
     fn new(e: &Engine, w: &Work) -> Self {
         let (what, car) = match w {
             Work::Log { name, .. } => (format!("the log {name}"), None),
@@ -1467,10 +1570,15 @@ impl Engine {
         self.reconcile_car(car, None)
     }
 
-    /// One log told of, worked on here and now as a worker does (tests).
+    /// One log told of, worked on here and now as its car's lane does, not handed to the lane (tests).
     #[doc(hidden)]
     pub fn work_log_for_tests(&self, key: &str, name: &str) -> Result<()> {
-        self.work_log(key, name)
+        let Some(car) = self.car_of_key(key)? else { return Ok(()) };
+        let l = self.car_lock(car);
+        let _held = self.lock_live(car, &l);
+        self.take_told(key, name);
+        let read = self.inner.live.take_reading(name);
+        self.log_read(car, key, name, false, true, read)
     }
 
     /// The gate of `car`'s clearing ([`Inner::clear_gates`]).
@@ -1600,7 +1708,7 @@ mod live_wait_tests {
             std::thread::yield_now();
         }
         drop(job);
-        w.let_in(std::time::Duration::from_secs(5));
+        assert!(w.let_in(std::time::Duration::from_secs(5)));
         // (it has the lock: the job would wait for it now)
         assert_eq!(w.taken.load(Ordering::SeqCst), 1);
         let _job = lock(&l);

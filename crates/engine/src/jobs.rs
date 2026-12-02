@@ -603,8 +603,10 @@ impl Engine {
             let gate = self.clear_gate(car);
             let clearing = self.hold_clear_gate(car, &gate);
             {
+                // (one quick hold: the mark put; the clearing goes a part at a time below)
                 let l = self.car_lock(car);
                 let _held = lock(&l);
+                let _by = self.held_by(car, "a rebuild job marking the time it makes again");
                 // (before the clearing: it takes the row away that tells; worked out again as the part that ends at
                 // the period's end is cleared, should a log worked on meanwhile have made a drive or charge across it)
                 let cut_from_ms = if to_ms == u64::MAX { None } else { self.cut_from(car, to_ms)? };
@@ -742,6 +744,7 @@ impl Engine {
             if !learned.is_empty() {
                 let l = self.car_lock(car);
                 let _held = lock(&l);
+                let _by = self.held_by(car, "the rebuild of its positions (noting which logs use the GPS frame)");
                 let mut rec = records::day(db, car, d)?;
                 for (name, u) in learned {
                     if let Some(e) = rec.logs.get_mut(&name) {
@@ -793,13 +796,17 @@ impl Engine {
             if job.is_some_and(JobState::cancelled) {
                 return Ok(());
             }
-            // a log or an input's data of the car that came meanwhile goes first: it waits a day of logs at most
-            self.let_live_in(car);
-            {
+            // a log or an input's data of the car that came meanwhile goes first: it waits a short hold at most
+            // ([`crate::LOCK_BUDGET`]), what is held of the day so far written before the car is let go (the day's
+            // windows are rebuilt once after its last log, as before)
+            let mut i = 0;
+            while i < logs.len() {
+                self.let_live_in(car);
                 let l = self.car_lock(car);
-                let _held = lock(&l);
+                let hold = self.car_hold(car, &l, "the rebuild of its positions (a GPS layout change)");
                 let holds = if by_day { DayHolds::new(self, car) } else { None };
-                for (key, name) in &logs {
+                while let Some((key, name)) = logs.get(i) {
+                    i += 1;
                     let r = self.log_locked(car, key, name, true, !by_day);
                     if let Err(e) = r {
                         if let Some(j) = job {
@@ -810,10 +817,15 @@ impl Engine {
                     if let Some(j) = job {
                         j.step(self, Some(car), 0);
                     }
+                    if hold.should_yield() {
+                        break;
+                    }
                 }
                 if let Some(h) = &holds {
                     h.write()?;
                 }
+                drop(holds);
+                drop(hold);
             }
             if by_day {
                 self.let_live_in(car);

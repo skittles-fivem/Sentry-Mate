@@ -567,37 +567,32 @@ impl Engine {
         self.inner.drop_key_crash.store(true, Ordering::SeqCst);
     }
 
-    /// One log told of by the judge: the first of its key's told and not yet taken (`name` where none is noted), so
-    /// a logger's logs are worked on in the order they came. One worker per log, and the one that gets the car's
-    /// lock first is not always the one told first: a log worked on before the one ahead of it builds its window
-    /// without that one's samples, and a drive made then from the later log alone keeps that start's id once the
-    /// earlier log moves its start back (a whole rebuild names it from its real start).
-    pub(crate) fn work_log(&self, key: &str, name: &str) -> Result<()> {
-        let car = match self.car_of_key(key) {
-            Ok(Some(car)) => car,
-            other => {
-                self.take_told(key);
-                return other.map(|_| ());
+    /// One log told of by the judge whose key no car had when it came (a worker of its own: the key's car is made
+    /// or found here, [`Engine::car_of_key`]): handed to that car's lane ([`crate::lane`]), which works on it.
+    /// Whether it was handed on (else it was let go: its key waits for an admin, or it failed).
+    pub(crate) fn work_log(&self, key: &str, name: &str, bulk: bool) -> Result<bool> {
+        match self.car_of_key(key) {
+            Ok(Some(car)) => {
+                self.lane_push(car, key.to_string(), name.to_string(), bulk);
+                Ok(true)
             }
-        };
-        let l = self.car_lock(car);
-        let _held = self.lock_live(car, &l);
-        let name = self.take_told(key).unwrap_or_else(|| name.to_string());
-        let _hot = crate::hot::Keep::new(self);
-        // (the live fast path's reading of the log, when it made one: not decoded again)
-        let read = self.inner.live.take_reading(&name);
-        self.log_read(car, key, &name, false, true, read)
+            other => {
+                self.take_told(key, name);
+                other.map(|_| false)
+            }
+        }
     }
 
-    /// The first log of `key` told and not yet taken (see `Inner::told`).
-    fn take_told(&self, key: &str) -> Option<String> {
+    /// Takes `name` off the logs of `key` told and not yet taken (see `Inner::told`).
+    pub(crate) fn take_told(&self, key: &str, name: &str) {
         let mut told = lock(&self.inner.told);
-        let q = told.get_mut(key)?;
-        let name = q.pop_front();
+        let Some(q) = told.get_mut(key) else { return };
+        if let Some(i) = q.iter().position(|n| n == name) {
+            q.remove(i);
+        }
         if q.is_empty() {
             told.remove(key);
         }
-        name
     }
 
     /// Works on one log of `car` (its lock held): decoded (or left out) and recorded, then the window it changes is
@@ -619,16 +614,30 @@ impl Engine {
         name: &str,
         force: bool,
         rebuild: bool,
-        mut ahead: Option<crate::ahead::Read>,
+        ahead: Option<crate::ahead::Read>,
     ) -> Result<()> {
+        self.log_read_noted(car, key, name, force, rebuild, ahead).map(drop)
+    }
+
+    /// [`Self::log_read`], answering the span the log noted dirty when it was worked on and its window left
+    /// (`rebuild` false) for the caller to rebuild (`None`: nothing noted, or rebuilt here).
+    pub(crate) fn log_read_noted(
+        &self,
+        car: CarId,
+        key: &str,
+        name: &str,
+        force: bool,
+        rebuild: bool,
+        mut ahead: Option<crate::ahead::Read>,
+    ) -> Result<Option<(u64, u64)>> {
         let rt = self.handle()?;
         let db = &self.inner.db;
-        let Some(record) = rt.block_on(self.inner.judge.record(key, name)) else { return Ok(()) };
+        let Some(record) = rt.block_on(self.inner.judge.record(key, name)) else { return Ok(None) };
         if record.status == ingest::judge::Status::Waiting {
-            return Ok(());
+            return Ok(None);
         }
-        let Some(start) = records::name_start_ms(name) else { return Ok(()) };
-        let Some(mut c) = db.car(car)? else { return Ok(()) };
+        let Some(start) = records::name_start_ms(name) else { return Ok(None) };
+        let Some(mut c) = db.car(car)? else { return Ok(None) };
         let old = records::entry(db, car, name)?;
         let usable = record.usable();
         let status = status_word(&record.status);
@@ -642,7 +651,7 @@ impl Engine {
                 meta.last_arrived_ms = Some(record.arrived_ms);
                 records::put_meta(db, car, &meta)?;
             }
-            return Ok(());
+            return Ok(None);
         }
         let began = Instant::now();
         let read = |n: &str| rt.block_on(self.inner.store.read(n)).map_err(|e| Error::Store(e.to_string()));
@@ -684,7 +693,7 @@ impl Engine {
                         // the record read again as it is now: only its VIN and its own name change, so an admin's
                         // change made while this log was read stays
                         let _record = lock(&self.inner.car_record);
-                        let Some(mut now) = db.car(car)? else { return Ok(()) };
+                        let Some(mut now) = db.car(car)? else { return Ok(None) };
                         let before = now.profile();
                         if now.name == NEW_CAR_NAME || now.vin.as_ref().is_some_and(|o| now.name == name_from_vin(o)) {
                             now.name = name_from_vin(&v);
@@ -823,7 +832,7 @@ impl Engine {
             // logs decoded before the VIN was seen used another DBC set
             self.send(Work::Reconcile { car: Some(car) });
         }
-        Ok(())
+        Ok((!rebuild).then_some(span))
     }
 
     /// Writes the CAN samples of `[a, b)` after the log `me` was decoded (`mine`, its samples) or is no longer used
@@ -1609,8 +1618,8 @@ impl Engine {
     }
 
     /// Rebuilds the windows noted for `car` ([`Noted`]) a piece at a time, the car's lock taken for each piece and let go
-    /// between them (what waits for the car goes first: [`Engine::let_live_in`]), each piece crossed off the note as
-    /// it is done. Stops, the rest noted, once a full rebuild of the car is about to switch it
+    /// between them (what waits for the car goes first: [`Engine::let_live_in`]; a full rebuild waiting for the car
+    /// names the piece that holds it), each piece crossed off the note as it is done. Stops, the rest noted, once a full rebuild of the car is about to switch it
     /// ([`Engine::full_wants_car`]): its switch replaces all this.
     ///
     /// A noted span's window ([`Engine::window_of`]) of about a day or less is one piece, as it always was. A longer
@@ -1651,14 +1660,14 @@ impl Engine {
         let mut planned: Option<(WindowPlan, bool)> = None;
         // (the start of the window last planned, and how many plans were worked out for it since this began)
         let mut plans: (u64, u32) = (u64::MAX, 0);
+        let l = self.car_lock(car);
         loop {
             if self.full_wants_car(car) {
                 return Ok(());
             }
             self.let_live_in(car);
-            let l = self.car_lock(car);
-            let held = lock(&l);
-            let by = self.held_by(car, what);
+            // (taken as long work: a full rebuild waiting for the car names what holds it, piece by piece)
+            let hold = self.car_hold(car, &l, what);
             let spans = join_spans(get(db, car)?);
             let Some(&(a, b)) = spans.first() else {
                 // (nothing noted: no window is going on either)
@@ -1703,13 +1712,13 @@ impl Engine {
             // has it worked out again over all of the window. At most [`KEEP_AFTER`] times per window: after that the
             // last plan is kept for the rest of it, its new seconds fused with it as it is, so the car's live data
             // never keeps its window from being built, nor makes each slice read all the rest of the window again.
+            hold.name(&format!("{what}, {} to {}", day_words(from), day_words(to)));
             if plans.0 != start {
                 plans = (start, 0);
             }
             if long && replan(planned.as_ref().map(|(w, _)| w.from), start, carried, plans.1) {
                 going = Some((from, start, to, (a, b), db.version(car)));
-                drop(by);
-                drop(held);
+                drop(hold);
                 // (its fixes left out counted once per window, however often it is planned)
                 let Some(plan) = self.plan_window(car, start, to, plans.1 == 0)? else { return Ok(()) };
                 planned = Some((WindowPlan { from: start, to, plan }, false));
@@ -1766,8 +1775,7 @@ impl Engine {
             if let Some(rest) = carry {
                 going = Some((end, start, to, rest, db.version(car)));
             }
-            drop(by);
-            drop(held);
+            drop(hold);
             let hook = lock(&self.inner.noted_piece_hook).clone();
             if let Some(h) = hook {
                 h(car);
@@ -2092,14 +2100,15 @@ impl Engine {
                 let read = ahead.and_then(|a| a.take(&name));
                 // (a look at the car in place lets in what waits for the car between its logs: a full rebuild's
                 // copy or switch, live work; the lock is not fair and it takes it again at once)
-                if job.is_none() {
-                    // (the logs decoded so far keep their windows noted: the switch replaces them all)
-                    if left_to_full() {
-                        written(false)?;
-                        return Ok(true);
-                    }
-                    self.let_live_in(car);
+                // (the logs decoded so far keep their windows noted: the switch replaces them all)
+                if job.is_none() && left_to_full() {
+                    written(false)?;
+                    return Ok(true);
                 }
+                // A rebuild job lets them in too: a live log of the car falls after the job's window (its clearing
+                // is behind it), or is one the job finds recorded when it gets to it (read per day, `day_cache`), and
+                // is passed over then. (On a full rebuild's own engine nothing else waits: this returns at once.)
+                self.let_live_in(car);
                 let l = self.car_lock(car);
                 let held = lock(&l);
                 let by = self.held_by(car, "the look at its stored logs (a log decoded again)");
@@ -2628,6 +2637,14 @@ pub(crate) fn join_spans(mut spans: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 
 /// A span of time, `[from, to)` (ms).
 type Span = (u64, u64);
+/// A moment in words for what holds a car ([`Engine::held_by`]): its UTC day and time, or "the end" for none.
+fn day_words(ms: u64) -> String {
+    i64::try_from(ms)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map_or_else(|| "the end".to_string(), |d| d.format("%Y-%m-%d %H:%M UTC").to_string())
+}
+
 type SpansGet = fn(&db::Db, CarId) -> Result<Vec<(u64, u64)>>;
 type SpansPut = fn(&db::Db, CarId, &[(u64, u64)]) -> Result<()>;
 
