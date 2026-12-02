@@ -20,7 +20,7 @@ cars) is not offered and its key says `connector?`
 - `link.js`: reads the link (`https://<server>/api/v1/deck/now?token=…&pin=cert:<SHA-256>`); HTTPS only, plain
   `http://` only to `127.0.0.1` or `::1`.
 - `bin/plugin.js`: Stream Deck's socket, one live stream for every car key (`GET /api/v1/deck/live`: an answer each
-  time a stat's text changes, at most ten a second, so while the car's live feed streams a key follows each CAN frame;
+  time a stat's text or its age's words change (the server looks again every 5 s while it is not live, so a value that stops coming dims), at most ten a second, so while the car's live feed streams a key follows each CAN frame;
   opened again when the server ends it, after a growing pause when it fails), one request for every car key against a
   server without it, one for every Wall Connector key, the pinned TLS check before the token is sent, and the keys'
   pictures (a key is redrawn only when its picture changes; a live key says LIVE with a steady dot and

@@ -78,6 +78,46 @@ test('a live key\'s LIVE dot stays steady as its value changes, and LIVE goes wh
   assert.doesNotMatch(images(k.sent).at(-1), /LIVE|<circle/);
 });
 
+test('while it streams a key follows the age the server sends: dimmed with its age past 2 minutes and not LIVE, bright again on a fresh one, a stat older than the rest on its own', async () => {
+  const k = harness();
+  k.p.onMessage({ event: 'didReceiveGlobalSettings', payload: { settings: LINK } });
+  k.p.onMessage({ event: 'willAppear', context: 'a', payload: { settings: { stat: 'batteryInletTemp' } } });
+  k.p.onMessage({ event: 'willAppear', context: 'b', payload: { settings: { stat: 'battery' } } });
+  await settle();
+  const asked = k.asked.length;
+  const last = (n) => images(k.sent).filter((i) => i.includes(n)).at(-1);
+  const dimmed = (i) => i.includes('stroke="#1B2740"');
+  const at = 1_700_000_000_000;
+  k.streams[0].on.onNow(answer(24));
+  assert.match(last('>24<'), />LIVE</);
+  assert.equal(dimmed(last('>24<')), false);
+  // the values stop coming and the server sends the same texts with an older age: nothing but the age changes
+  const frame = (age_s, extra = {}) => answer(24, { age_s, live: age_s < 5, stale: age_s > 300, at_ms: at, ...extra });
+  k.streams[0].on.onNow(frame(95));
+  assert.doesNotMatch(last('>24<'), /LIVE/);
+  assert.match(last('>24<'), />2 min ago</);
+  assert.equal(dimmed(last('>24<')), false, 'not dimmed up to 2 minutes');
+  k.streams[0].on.onNow(frame(121));
+  assert.equal(dimmed(last('>24<')), true, 'dimmed past 2 minutes');
+  assert.equal(dimmed(last('>78<')), true, 'the battery key too');
+  k.streams[0].on.onNow(frame(310));
+  assert.match(last('>24<'), />5 min ago</);
+  // fresh values with the same texts: bright and LIVE again
+  k.streams[0].on.onNow(answer(24));
+  assert.equal(dimmed(last('>24<')), false);
+  assert.match(last('>24<'), />LIVE</);
+  // one stat that stopped while the car's others go on: dimmed on its own and not LIVE, though the answer is live
+  const a = answer(24);
+  a.stats.batteryInletTemp.at_ms = at - 200_000;
+  a.stats.battery.at_ms = at;
+  k.streams[0].on.onNow(a);
+  assert.equal(dimmed(last('>24<')), true);
+  assert.match(last('>24<'), />3 min ago</);
+  assert.equal(dimmed(last('>78<')), false);
+  assert.match(last('>78<'), />LIVE</);
+  assert.equal(k.asked.length, asked, 'no request for the car while it streams');
+});
+
 test('one live stream for every car key; its answers draw them, no request asked meanwhile, a key redrawn only when it changes', async () => {
   const k = harness();
   k.p.onMessage({ event: 'didReceiveGlobalSettings', payload: { settings: LINK } });

@@ -26,10 +26,14 @@ them in **RAM only**. They are never stored, never in the Now or the history, an
   - The engine's RAM-only live view (`crates/engine/src/live_can.rs`).
   - `engine::query::now::with_live` puts the live values over the Now by the Now's own rules: the charge word and
     figures, a state that follows the stream both ways, and a value the stream stops giving shown as none.
-  - `GET /api/v1/deck/live` pushes the deck's answer each time a stat's text changes, at most every 100 ms, and goes
-    back to the Now within about 6 s of the stream stopping.
-- **Stream Deck plugin 1.2.0.0**: one `deck/live` stream for all car keys, a key redrawn only when its picture
-  changes, and polling against an older server.
+  - `GET /api/v1/deck/live` pushes the deck's answer each time a stat's text changes or what a key shows of its age
+    does (its foot, a stat older than 2 minutes, `stale`), at most every 100 ms, and goes back to the Now within about
+    6 s of the stream stopping. While the answer is not live it looks again every 5 s, so a value that stops coming
+    dims on its key.
+- **Stream Deck plugin 1.3.0.0**: one `deck/live` stream for all car keys, a key redrawn only when its picture
+  changes, and polling against an older server. It keeps its connections, asks again after 0.5 to 5 s (or the
+  server's Retry-After) when the server is busy or out of reach, and draws a stat older than 2 minutes dimmed with its
+  age and not LIVE, even in a live answer.
 
 Streamed messages on a Model Y: 0x118, 0x132, 0x13D, 0x204, 0x20C, 0x212, 0x23D, 0x243, 0x257, 0x261, 0x266, 0x292,
 0x293, 0x2B4, 0x2B9, 0x2E5, 0x321, 0x332, 0x333, 0x33A, 0x352, 0x399, 0x3D9, 0x757, 0x7D5.
@@ -123,7 +127,7 @@ A separate server with its own data, so the owner's real Sentry Mate is not touc
    - Wait for one log (about a minute).
 6. Settings → Cars → the car → Uploads, tokens and keys → **Live stream** → turn the car's live stream on (nothing to paste
    into the SMO: it streams with the upload server's own address, pin and token, from SMO `aeada22`).
-7. Settings → Integrations → **Stream Deck** → make a link for the car, and download the plugin (1.2.0.0).
+7. Settings → Integrations → **Stream Deck** → make a link for the car, and download the plugin (1.3.0.0).
 
 Allow ports 600 and 700 in the Windows firewall for the private network. Forward 700 on the router only for
 streaming while the car is away from home. That exposes the upload port: TLS 1.3 and tokens only, but open to the

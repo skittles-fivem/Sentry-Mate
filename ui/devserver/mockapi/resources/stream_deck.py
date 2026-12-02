@@ -378,7 +378,7 @@ def stats_of(n, c, now):
             "power": lambda: _number(label, val(n.get("power_kw")), 0, "kW"),
             "setSpeed": lambda: _number(label, dist(live(n.get("set_speed_kph"))), 0, su),
             "speedLimit": lambda: _number(label, dist(live(n.get("speed_limit_kph"))), 0, su),
-            "batteryVoltage": lambda: _number(label, val(n.get("pack_v")), 0, "V"),
+            "batteryVoltage": lambda: _number(label, val(n.get("pack_v")), 1, "V"),
             # positive out of the pack, as Sentry Six Manager shows it (the Now's pack_a is positive into it)
             "batteryCurrent": lambda: _number(label, None if pack_a is None else -pack_a + 0.0, kw_dp(None if pack_a is None else -pack_a), "A"),
             "rearMotorPower": lambda: _number(label, rear_kw, kw_dp(rear_kw), "kW"),

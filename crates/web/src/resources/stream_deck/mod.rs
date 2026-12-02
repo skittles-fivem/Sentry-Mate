@@ -16,7 +16,8 @@
 //!   every car).
 //!
 //! - `GET /api/v1/deck/live` with the same token (and `car=`, the units, as `deck/now`): a stream of `deck/now`'s
-//!   answers (`text/event-stream`, event `now`), one each time a stat's text changes, at most every
+//!   answers (`text/event-stream`, event `now`), one each time a stat's text changes, or the way it is shown does (its
+//!   age's words, a value older than 2 minutes, `stale`), at most every
 //!   [`LIVE_GAP_MS`]: while the car's live feed streams (its frames, in memory only), as soon as a frame changes a
 //!   value; else as its Now changes. Counts once against [`PER_MINUTE`]; ends after [`LIVE_STREAM_S`] (event
 //!   `again`: the plugin opens the next at once), or when the deck link stops working (event `gone`).
@@ -24,7 +25,8 @@
 //! While a car's live feed streams ([`super::live_link`]), its values are put over the Now by the Now's own rules
 //! ([`engine::query::now::with_live`], for [`stats::LIVE_FRESH_MS`] after its newest frame), and the answer says
 //! `live: true`. A live stream of answers looks again every [`LIVE_RECHECK_MS`] while its last answer was live, so the
-//! keys go back to the Now's values once the car's stream stops.
+//! keys go back to the Now's values once the car's stream stops, and every [`LIVE_AGE_MS`] while it was not, so a
+//! value that stops coming ages on the keys (dimmed after 2 minutes, not LIVE, its foot) with no frame to carry its age.
 //!
 //! The token opens these routes and nothing else (the guard reads no session here, and no other route reads this
 //! token).
@@ -87,6 +89,15 @@ const LIVE_KEEP_S: u64 = 15;
 /// While a live stream's last answer was live, it looks again this often (ms) with no frame or Now to wake it: the
 /// car's stream may have stopped.
 pub const LIVE_RECHECK_MS: u64 = 1_000;
+/// While a live stream's last answer was not live, it looks again this often (ms) with no frame or Now to wake it: a
+/// value that stopped coming grows older, and a key is dimmed (and its foot changes) as it passes its ages.
+pub const LIVE_AGE_MS: u64 = 5_000;
+
+/// How long a live stream waits (ms) for a frame or Now before it looks again.
+fn recheck_ms(live: bool) -> u64 {
+    if live { LIVE_RECHECK_MS } else { LIVE_AGE_MS }
+}
+
 /// The Wall Connector readings' route, read with the same token.
 pub use wall_connector::READ_PATH as WALL_CONNECTOR_PATH;
 /// An answer is worked out at most this often (every key of a deck asks every few seconds).
@@ -737,19 +748,48 @@ impl futures_core::Stream for Frames {
     }
 }
 
-/// What a key shows of an answer: each stat's text (a value that changes within the same text redraws nothing).
-fn texts(v: &Value) -> Value {
-    match v["stats"].as_object() {
-        Some(m) => Value::Object(m.iter().map(|(k, s)| (k.clone(), s["text"].clone())).collect()),
-        None => Value::Null,
+/// How old a key's value may be before the plugin draws the key dimmed with its age (s): the plugin's `OLD_S`.
+const OLD_S: u64 = 120;
+
+/// What a key's foot says of a value `sec` seconds old: the plugin's `age()`.
+fn age_foot(sec: Option<u64>) -> String {
+    let round = |s: u64, per: f64| (s as f64 / per).round() as u64;
+    match sec {
+        None => String::new(),
+        Some(s) if s < 90 => "now".into(),
+        Some(s) if s < 5_400 => format!("{} min ago", round(s, 60.0)),
+        Some(s) if s < 172_800 => format!("{} h ago", round(s, 3_600.0)),
+        Some(s) => format!("{} d ago", round(s, 86_400.0)),
     }
+}
+
+/// What the keys show of an answer, as a value that is the same while they would be drawn the same: the answer's
+/// `stale` and `live`, and for each stat its text, whether it is older than [`OLD_S`] (dimmed, and not LIVE), and its
+/// foot (`LIVE`, `now`, `3 min ago`, ...). A value that changes within the same text and age redraws nothing, and a
+/// value that stops coming (the same text, an age that grows) changes its foot, its dimming and its LIVE as it ages.
+fn faces(v: &Value) -> Value {
+    let (age, at) = (v["age_s"].as_u64(), v["at_ms"].as_u64());
+    let (live, stale) = (v["live"] == true, v["stale"] == true);
+    let Some(m) = v["stats"].as_object() else { return Value::Null };
+    let stats = m.iter().map(|(k, s)| {
+        // (a stat's own age by the server's clock: the answer's, and how much older the stat's own time is than the
+        // answer's newest value, as the plugin counts it)
+        let own = age.map(|a| match (s["at_ms"].as_u64(), at) {
+            (Some(sa), Some(da)) => a + (da.saturating_sub(sa) as f64 / 1000.0).round() as u64,
+            _ => a,
+        });
+        let old = own.is_some_and(|o| o > OLD_S);
+        let foot = if live && !stale && !old { "LIVE".to_string() } else { age_foot(if old { own } else { age }) };
+        (k.clone(), json!([s["text"], old, foot]))
+    });
+    json!({ "live": live, "stale": stale, "stats": Value::Object(stats.collect()) })
 }
 
 fn event(name: &str, data: &Value) -> axum::body::Bytes {
     axum::body::Bytes::from(format!("event: {name}\ndata: {data}\n\n"))
 }
 
-/// `GET /deck/live`: `deck/now`'s answer each time a stat's text changes.
+/// `GET /deck/live`: `deck/now`'s answer each time what the keys show of it changes ([`faces`]: a stat's text, its age).
 async fn live_stream(
     State(app): State<AppState>,
     Extension(conn): Extension<Conn>,
@@ -772,11 +812,11 @@ async fn live_stream(
         if tx.send(event("now", &first)).await.is_err() {
             return;
         }
-        let mut last = texts(&first);
+        let mut last = faces(&first);
         let mut last_live = first["live"] == true;
         let mut sent = Instant::now();
         let mut keep = Instant::now() + Duration::from_secs(LIVE_KEEP_S);
-        let mut recheck = Instant::now() + Duration::from_millis(LIVE_RECHECK_MS);
+        let mut recheck = Instant::now() + Duration::from_millis(recheck_ms(last_live));
         loop {
             // (woke, and whether by a new Now of the car: then its kept answers are older than it)
             let (woke, newer) = tokio::select! {
@@ -792,8 +832,8 @@ async fn live_stream(
                     Err(RecvError::Closed) => return,
                 },
                 () = tokio::time::sleep_until(keep.min(end)) => (false, false),
-                // (while live: the car's stream may stop, and nothing else would wake this)
-                () = tokio::time::sleep_until(recheck), if last_live => (true, false),
+                // (the car's stream may stop while live, and a value ages while it is not: nothing else would wake this)
+                () = tokio::time::sleep_until(recheck) => (true, false),
             };
             let now = Instant::now();
             if now >= end {
@@ -809,7 +849,7 @@ async fn live_stream(
             if !woke {
                 continue;
             }
-            recheck = Instant::now() + Duration::from_millis(LIVE_RECHECK_MS);
+            recheck = Instant::now() + Duration::from_millis(recheck_ms(last_live));
             tokio::time::sleep_until(sent + Duration::from_millis(LIVE_GAP_MS)).await;
             let (t, q) = (token.clone(), p.clone());
             let a = app
@@ -821,8 +861,8 @@ async fn live_stream(
                 })
                 .await;
             match a {
-                Ok(v) if texts(&v) != last || (v["live"] == true) != last_live => {
-                    last = texts(&v);
+                Ok(v) if faces(&v) != last => {
+                    last = faces(&v);
                     last_live = v["live"] == true;
                     sent = Instant::now();
                     if tx.send(event("now", &v)).await.is_err() {
@@ -880,6 +920,66 @@ async fn now_one(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// An answer of a car whose newest value is `age` seconds old, with a battery stat of the text `78%` that says
+    /// its own time `own_at` (null: none).
+    fn answer_aged(age: u64, live: bool, own_at: Option<u64>) -> Value {
+        let at = 1_700_000_000_000_u64;
+        json!({
+            "at_ms": at, "age_s": age, "stale": age > STALE_S, "live": live,
+            "stats": {
+                "battery": { "text": "78%", "at_ms": at },
+                "batteryTemp": { "text": "21.0 °C", "at_ms": own_at },
+            },
+        })
+    }
+
+    #[test]
+    fn the_foot_words_are_the_plugins() {
+        let words = age_foot;
+        assert_eq!(words(None), "");
+        assert_eq!((words(Some(0)), words(Some(89))), ("now".to_string(), "now".to_string()));
+        assert_eq!(
+            (words(Some(90)), words(Some(149)), words(Some(150))),
+            ("2 min ago".to_string(), "2 min ago".to_string(), "3 min ago".to_string())
+        );
+        assert_eq!((words(Some(5_399)), words(Some(5_400))), ("90 min ago".to_string(), "2 h ago".to_string()));
+        assert_eq!((words(Some(172_799)), words(Some(172_800))), ("48 h ago".to_string(), "2 d ago".to_string()));
+    }
+
+    /// A value that stops coming keeps its text, and its key still changes as it ages: the stream sends a frame when
+    /// the foot, the dimming (older than 2 minutes) or `stale` change, not only when a text does.
+    #[test]
+    fn a_value_that_stops_coming_changes_what_the_keys_show_though_its_text_stays() {
+        let at = |age| faces(&answer_aged(age, false, Some(1_700_000_000_000)));
+        assert_eq!(at(10), at(60), "the same foot and no dimming: no new frame");
+        assert_ne!(at(60), at(95), "the foot goes from `now` to `2 min ago`");
+        assert_ne!(at(119), at(121), "dimmed after 2 minutes");
+        assert_eq!(at(121), at(140), "the same foot (2 min ago) and still dimmed");
+        assert_ne!(at(290), at(310), "stale after 5 minutes");
+        // fresh values with the same text bring the foot back (a frame that undims the keys)
+        assert_ne!(at(130), at(5));
+    }
+
+    /// One stat that stops coming while the car's others go on is dimmed on its own, and the answer being live does not
+    /// keep it LIVE.
+    #[test]
+    fn a_single_stat_that_stops_coming_is_dimmed_and_not_live_on_its_own() {
+        let fresh = faces(&answer_aged(1, true, Some(1_700_000_000_000)));
+        // the battery temp's own time 200 s before the newest value's
+        let behind = faces(&answer_aged(1, true, Some(1_700_000_000_000 - 200_000)));
+        assert_ne!(fresh, behind);
+        assert_eq!(behind["stats"]["battery"], fresh["stats"]["battery"], "the others are as they were");
+        assert_eq!(fresh["stats"]["batteryTemp"][1], false);
+        assert_eq!(fresh["stats"]["batteryTemp"][2], "LIVE");
+        assert_eq!(behind["stats"]["batteryTemp"][1], true);
+        assert_eq!(behind["stats"]["batteryTemp"][2], "3 min ago", "its own age, 201 s");
+        // a frame of the answer that is not live
+        assert_ne!(faces(&answer_aged(1, true, None)), faces(&answer_aged(1, false, None)));
+        // the stat that does not say when has the answer's age
+        assert_eq!(faces(&answer_aged(130, false, None))["stats"]["batteryTemp"][1], true);
+        assert_eq!(faces(&Value::Null), Value::Null);
+    }
 
     #[test]
     fn tokens_are_long_random_and_marked() {
