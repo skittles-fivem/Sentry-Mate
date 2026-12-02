@@ -116,7 +116,7 @@ for (const pack of PACKS) {
       // and the other way: the newest frame is older than 10 s by the server's clock
       assert.equal((await frame({ car: 'c1', age_ms: 120000 })).status(), 200);
       await page.waitForFunction(() => /^Last frame /.test(document.querySelector('#live-stream .ll-state')?.textContent || ''), null, { timeout: 15000 });
-      assert.match((await sw(page, 'c1')).state, /^Last frame 2 min/, `${pack}: the age is the server's`);
+      assert.match((await sw(page, 'c1')).state, /^Last frame 2 min ago$/, `${pack}: the age is the server's`);
       assert.equal((await frame({ car: 'c1', age_ms: 0 })).status(), 200);
       await page.waitForFunction(() => /Streaming now/.test(document.querySelector('#live-stream .ll-state')?.textContent || ''), null, { timeout: 15000 });
 

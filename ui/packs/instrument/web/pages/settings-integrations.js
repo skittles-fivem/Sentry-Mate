@@ -852,9 +852,10 @@ export async function mount(ctx) {
   // one connection's own view, opened from a row of the Overview (?conn=<id>)
   let conn = null;
   // what came in on a connection is only for an admin who sees every car (it may be about any car); an admin of some
-  // cars has a CAN Bridge's own view (its car's logs) only
+  // cars has the CAN Bridge's own view (its car's logs) of their own cars only (another car's bridge opens no view: the
+  // car answers 404 to them, which would fail the whole page)
   const everyCar = admin && ctx.me?.cars === 'all';
-  const viewable = (id) => everyCar || String(id).startsWith('smo:');
+  const viewable = (id) => everyCar || (String(id).startsWith('smo:') && Array.isArray(ctx.me?.cars) && ctx.me.cars.includes(String(id).slice(4)));
   const connPanel = admin ? h('div', { class: 'si-tabpanel si-conn', id: 'si-conn', hidden: true }) : null;
   function showConn(id, key = null) {
     if (conn?.id === id) return conn.view.load();

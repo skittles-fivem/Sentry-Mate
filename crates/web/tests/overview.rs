@@ -15,6 +15,13 @@ const THIS_BUILD: &str = "1111111111111111111111111111111111111111";
 const NEWEST_BUILD: &str = "abc1234def5678901234567890abcdef12345678";
 const HOUR_MS: u64 = 3_600_000;
 
+/// The server's upkeep as the running server makes it: off the async threads (it reads the upload tokens with a
+/// blocking call, which a test's async thread may not make).
+async fn upkeep(app: &web::AppState) {
+    let a = app.clone();
+    tokio::task::spawn_blocking(move || web::resources::overview::upkeep(&a)).await.unwrap();
+}
+
 struct EngineCars(db::Db);
 
 impl web::CarDirectory for EngineCars {
@@ -351,7 +358,7 @@ async fn a_can_bridge_s_uploads_are_counted_in_the_hours_they_arrived_with_no_pa
     assert_eq!(total, 21);
 
     // the upkeep (no request) takes them into the hours they came in
-    web::resources::overview::upkeep(app);
+    upkeep(app).await;
     for (ago, n) in day {
         let h = h0 - ago * HOUR_MS;
         assert_eq!(app.overview.sum("smo:c1", h, h + HOUR_MS - 1), (n, n, 0), "{ago} hours ago");
@@ -377,7 +384,7 @@ async fn a_can_bridge_s_uploads_are_counted_in_the_hours_they_arrived_with_no_pa
     assert_eq!(smo["today"]["count"], json!(today), "the hours since midnight add up to today: {smo}");
 
     // looked at again (a page, the upkeep), nothing is counted twice
-    web::resources::overview::upkeep(app);
+    upkeep(app).await;
     let smo = conn(&overview(&mut admin).await, "smo:c1");
     assert_eq!(smo["day"]["count"], json!(total), "{smo}");
 
@@ -399,7 +406,7 @@ async fn a_can_bridge_s_uploads_are_counted_in_the_hours_they_arrived_with_no_pa
     m.holes += 4;
     m.holes_by.insert("failed_check".into(), 6);
     engine::records::put_car_meta(t._engine.db(), 1, &m).unwrap();
-    web::resources::overview::upkeep(app);
+    upkeep(app).await;
     let n = app.overview.sum("smo:c1", h0, h0 + HOUR_MS - 1);
     assert_eq!(n, (5, 0, 5), "5 logs arrived, all 5 left out: 5 tries, none ok");
     let before = app.overview.sum("smo:c1", h0 - HOUR_MS, h0 - 1);
@@ -431,14 +438,14 @@ async fn a_can_bridge_s_errors_found_in_a_later_hour_are_put_on_the_hours_the_lo
             c.log_arrived_at(key, h0 - ago * HOUR_MS + 1_000 + i);
         }
     }
-    web::resources::overview::upkeep(app);
+    upkeep(app).await;
     assert_eq!(app.overview.sum("smo:c1", h0 - 23 * HOUR_MS, h0 + HOUR_MS - 1), (12, 12, 0));
 
     // the engine works through them and leaves 3 out
     let mut m = engine::records::CarMeta { decoded: 9, holes: 3, ..Default::default() };
     m.holes_by.insert("failed_check".into(), 3);
     engine::records::put_car_meta(t._engine.db(), 1, &m).unwrap();
-    web::resources::overview::upkeep(app);
+    upkeep(app).await;
     assert_eq!(
         app.overview.sum("smo:c1", h0, h0 + HOUR_MS - 1),
         (0, 0, 0),
@@ -476,14 +483,14 @@ async fn a_can_bridge_s_kinds_of_errors_found_in_a_later_hour_go_with_the_errors
             c.log_arrived_at(key, h0 - ago * HOUR_MS + 1_000 + i);
         }
     }
-    web::resources::overview::upkeep(app);
+    upkeep(app).await;
 
     // the engine works through them and leaves 3 out: 2 failed their check, 1 could not be signed
     let mut m = engine::records::CarMeta { decoded: 4, holes: 3, ..Default::default() };
     m.holes_by.insert("failed_check".into(), 2);
     m.holes_by.insert("could_not_sign".into(), 1);
     engine::records::put_car_meta(t._engine.db(), 1, &m).unwrap();
-    web::resources::overview::upkeep(app);
+    upkeep(app).await;
 
     // the kinds are dealt out with the errors, newest hour first, in their order (could_not_sign, failed_check): the 2
     // errors of the hour before are could_not_sign and one failed_check, the one of 30 hours ago the other failed_check
@@ -527,23 +534,23 @@ async fn a_can_bridge_s_errors_with_no_log_to_blame_keep_their_tries_when_logs_a
     let now = app.now();
     let h0 = now - now % HOUR_MS;
     // the first look takes the car's numbers in (none yet)
-    web::resources::overview::upkeep(app);
+    upkeep(app).await;
 
     // 3 logs are left out and none arrived in the week: 3 tries of their own, 3 errors, in this hour
     let mut m = engine::records::CarMeta { decoded: 0, holes: 3, ..Default::default() };
     m.holes_by.insert("failed_check".into(), 3);
     engine::records::put_car_meta(t._engine.db(), 1, &m).unwrap();
-    web::resources::overview::upkeep(app);
+    upkeep(app).await;
     assert_eq!(app.overview.sum("smo:c1", h0, h0 + HOUR_MS - 1), (3, 0, 3));
 
     // 3 good logs arrive later in the same hour: they are 3 more tries, ok, not the 3 tries of the errors
     for i in 0..3 {
         c.log_arrived_at(key, h0 + 5_000 + i);
     }
-    web::resources::overview::upkeep(app);
+    upkeep(app).await;
     assert_eq!(app.overview.sum("smo:c1", h0, h0 + HOUR_MS - 1), (6, 3, 3));
     // a look again counts nothing twice
-    web::resources::overview::upkeep(app);
+    upkeep(app).await;
     assert_eq!(app.overview.sum("smo:c1", h0, h0 + HOUR_MS - 1), (6, 3, 3));
 
     let smo = conn(&overview(&mut admin).await, "smo:c1");
@@ -575,11 +582,11 @@ async fn a_can_bridge_s_logs_worked_on_again_do_not_turn_the_good_uploads_of_ear
             c.log_arrived_at(key, h0 - ago * HOUR_MS + 1_000 + i);
         }
     }
-    web::resources::overview::upkeep(app);
+    upkeep(app).await;
     // the engine works through them all, none left out
     let mut m = engine::records::CarMeta { decoded: 6, ..Default::default() };
     engine::records::put_car_meta(t._engine.db(), 1, &m).unwrap();
-    web::resources::overview::upkeep(app);
+    upkeep(app).await;
     assert_eq!(app.overview.sum("smo:c1", h0 - 23 * HOUR_MS, h0 + HOUR_MS - 1), (6, 6, 0));
 
     // a key is changed and 4 of the logs decoded before are left out now: the logs worked on are the same 6, so no
@@ -588,7 +595,7 @@ async fn a_can_bridge_s_logs_worked_on_again_do_not_turn_the_good_uploads_of_ear
     m.holes = 4;
     m.holes_by.insert("failed_check".into(), 4);
     engine::records::put_car_meta(t._engine.db(), 1, &m).unwrap();
-    web::resources::overview::upkeep(app);
+    upkeep(app).await;
     assert_eq!(app.overview.sum("smo:c1", h0 - 2 * HOUR_MS, h0 - HOUR_MS - 1), (4, 4, 0));
     assert_eq!(app.overview.sum("smo:c1", h0 - HOUR_MS, h0 - 1), (2, 2, 0));
     assert_eq!(app.overview.sum("smo:c1", h0, h0 + HOUR_MS - 1), (4, 0, 4));
@@ -609,7 +616,7 @@ async fn a_can_bridge_s_logs_worked_on_again_do_not_turn_the_good_uploads_of_ear
     m.holes = 5;
     m.holes_by.insert("failed_check".into(), 5);
     engine::records::put_car_meta(t._engine.db(), 1, &m).unwrap();
-    web::resources::overview::upkeep(app);
+    upkeep(app).await;
     assert_eq!(app.overview.sum("smo:c1", h0, h0 + HOUR_MS - 1), (6, 1, 5));
     assert_eq!(app.overview.sum("smo:c1", h0 - 23 * HOUR_MS, h0 + HOUR_MS - 1), (12, 7, 5));
 }
@@ -670,11 +677,11 @@ async fn clearing_a_connection_starts_its_counters_again_from_now() {
             c.log_arrived_at(key, h0 - ago * HOUR_MS + 1_000 + i);
         }
     }
-    web::resources::overview::upkeep(app);
+    upkeep(app).await;
     let mut m = engine::records::CarMeta { decoded: 6, holes: 2, ..Default::default() };
     m.holes_by.insert("failed_check".into(), 2);
     engine::records::put_car_meta(t._engine.db(), 1, &m).unwrap();
-    web::resources::overview::upkeep(app);
+    upkeep(app).await;
     let before = overview(&mut admin).await;
     let smo = conn(&before, "smo:c1");
     assert_eq!((smo["day"]["count"].clone(), smo["day"]["errors"].clone()), (json!(8), json!(2)), "{smo}");
@@ -710,11 +717,11 @@ async fn clearing_a_connection_starts_its_counters_again_from_now() {
     }
 
     // the upkeep brings none of it back; a log that arrives now is counted
-    web::resources::overview::upkeep(app);
-    web::resources::overview::upkeep(app);
+    upkeep(app).await;
+    upkeep(app).await;
     assert_eq!(app.overview.sum("smo:c1", 0, now + HOUR_MS), (0, 0, 0));
     c.log_arrived_at(key, now + 500);
-    web::resources::overview::upkeep(app);
+    upkeep(app).await;
     assert_eq!(app.overview.sum("smo:c1", h0, now + HOUR_MS).0, 1, "the log that arrived after the clear");
     assert_eq!(app.overview.sum("smo:c1", 0, h0 - 1), (0, 0, 0), "the logs before it stay out");
 
