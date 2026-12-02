@@ -731,9 +731,32 @@ fn long_api_span_rebuilt_at_cut_points_same_history() {
             let span = vec![(T0_MS.saturating_sub(86_400_000), u64::MAX)];
             k.db.kv().put("engine", &format!("car/{car}/api_dirty"), &serde_json::to_vec(&span).unwrap()).unwrap();
             let before = e.noted_spans_for_tests();
+            e.noted_windows_keep_for_tests(true);
             e.api_build_for_tests(car);
             e.idle().await;
             let pieces = e.noted_spans_for_tests() - before;
+            // each piece that ends at a cut point rebuilds no further than it (the car is held for that piece's
+            // window, never for one on to the newest data), and the piece after it starts its window there
+            let windows = e.noted_windows_for_tests();
+            e.noted_windows_keep_for_tests(false);
+            assert_eq!(windows.len() as u64, pieces, "{windows:?}");
+            if !whole {
+                assert!(
+                    windows.iter().any(|((_, _, at_cut), _)| *at_cut),
+                    "no piece ended at a cut point: {windows:?}"
+                );
+                for (i, &((a, done_to, at_cut), (from, to))) in windows.iter().enumerate() {
+                    if at_cut {
+                        assert_eq!(to, done_to, "piece {i}'s window ran on past its cut point: {windows:?}");
+                    }
+                    if let Some(&((_, prev_end, prev_cut), _)) = i.checked_sub(1).map(|p| &windows[p])
+                        && prev_cut
+                        && prev_end == a
+                    {
+                        assert_eq!(from, a, "piece {i}'s window reached back past its cut point: {windows:?}");
+                    }
+                }
+            }
             let drives = tokio::task::block_in_place(|| {
                 serde_json::to_value(
                     query::drives::drives(&e, car, &Default::default(), &Paging::first(500)).unwrap().body,
@@ -860,6 +883,111 @@ fn lane_panic_loses_no_other_log() {
             assert!(got.contains(n), "{n} not decoded after the lane's panic");
         }
         assert_eq!(got.len(), N as usize + 5);
+    });
+}
+
+/// The lane panics on a log while a full rebuild of the car works out its days: the look at the car's logs that
+/// follows hands it to the lane again (the switch, held, would be the first to take it otherwise), and it shows.
+#[test]
+fn lane_panic_during_full_rebuild_still_shows() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.full_rebuild_hold_at(Some(Phase::Days));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        at_phase(&e, Phase::Days, None);
+        let log = minute(N, Minute::Parked);
+        let name = log.0.clone();
+        e.lane_panic_on_for_tests(Some(name.clone()));
+        let began = Instant::now();
+        send(&k, log).await;
+        while !shows(&e, car, &name, N) {
+            let took = began.elapsed();
+            assert!(took <= HISTORY_WITHIN, "the log the lane panicked on not in the history after {took:?}");
+            assert!(at(&e, Phase::Days), "the full rebuild went on");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        e.lane_panic_on_for_tests(None);
+        e.full_rebuild_hold_at(None);
+        assert_eq!(full_done(&e).await.status, FullStatus::Done);
+        assert_eq!(decoded(&e, car), N as usize + 1);
+    });
+}
+
+/// A stop of the server while a full rebuild of the car works out its days, with logs told and not worked on yet (the
+/// lanes are in memory: a stop loses them): the start's look at every car's logs hands them to the car's lane, and
+/// they show while the run is still held at its days, not after its switch.
+#[test]
+fn logs_a_restart_left_show_during_full_rebuild() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.full_rebuild_crash_at(Some(Phase::Days));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        e.idle().await;
+        let cut = e.full_rebuild_status().unwrap().unwrap();
+        assert!(cut.running() && cut.phase == Phase::Days, "{cut:#?}");
+        // (the stopped server's car held: its lane takes none of the logs that come now, as a stop leaves them)
+        let _held = {
+            let e = e.clone();
+            std::thread::spawn(move || e.hold_car_lock_for_tests(car, Duration::from_secs(60)))
+        };
+        while !e.car_lock_held_for_tests(car) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut names = Vec::new();
+        for i in N..N + 3 {
+            names.push(send(&k, minute(i, Minute::Parked)).await);
+        }
+        assert!(e.car_lock_held_for_tests(car), "the car was let go too soon for the test");
+        let again = Engine::new(k.db.clone(), k.store.clone(), Options { workers: 2, ..Options::default() });
+        again.full_rebuild_hold_at(Some(Phase::Days));
+        again.start().unwrap();
+        let began = Instant::now();
+        for (n, i) in names.iter().zip(N..) {
+            while !shows(&again, car, n, i) {
+                assert!(began.elapsed() <= HISTORY_WITHIN, "minute {i} not in the history after {:?}", began.elapsed());
+                let r = again.full_rebuild_status().unwrap().unwrap();
+                assert!(r.running() && r.phase != Phase::Switching, "the full rebuild went on: {r:#?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        assert!(e.car_lock_held_for_tests(car), "the stopped server's car let go: its lane may have taken them");
+    });
+}
+
+/// A key an admin gives another car while a full rebuild of its car runs: its logs that come after go to the other
+/// car, and the full rebuild's catch-up never decodes them into the first car's new history.
+#[test]
+fn key_moved_during_full_rebuild_keeps_its_logs_out_of_the_new_history() {
+    rt().block_on(async {
+        let k = kit_with(Options { workers: 2, new_keys: NewKeys::NewCar, ..Options::default() });
+        send_all(&k).await;
+        let car = the_car(&k);
+        for i in 0..3 {
+            send(&k, minute_of(KEY_B, VIN_B, i, Minute::Parked)).await;
+        }
+        k.engine.idle().await;
+        let car_b = k.db.car_for_key(KEY_B).unwrap().expect("a car for the second key");
+        assert_ne!(car, car_b);
+        let e = k.engine.clone();
+        e.full_rebuild_hold_at(Some(Phase::Days));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        at_phase(&e, Phase::Days, None);
+        tokio::task::block_in_place(|| e.assign_key(KEY, car_b)).unwrap();
+        e.idle().await;
+        assert_eq!(k.db.car_for_key(KEY).unwrap(), Some(car_b));
+        // (a parked minute: no VIN of its own to tell it from the first car's)
+        let name = send(&k, minute(N, Minute::Parked)).await;
+        e.idle().await;
+        e.full_rebuild_hold_at(None);
+        assert_eq!(full_done(&e).await.status, FullStatus::Done);
+        assert_eq!(e.full_rebuild_locked_logs(), 0, "the moved key's new log was decoded into the first car's history");
+        assert!(!decoded_names(&e, car).contains(&name), "the moved key's new log is in the first car's history");
     });
 }
 

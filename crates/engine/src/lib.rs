@@ -501,6 +501,10 @@ pub(crate) struct Inner {
     /// Tests: each noted window built whole, never in slices (the history the slices must give), as
     /// [`Options::noted_slice_ms`] `0` does.
     pub(crate) noted_whole: std::sync::atomic::AtomicBool,
+    /// Tests, while kept: each piece of a noted window built (its start, where what it wrote ends, whether that is a
+    /// slice's end, the rest of the window left to build) and what it built over (its start, and where it stopped
+    /// reading).
+    pub(crate) noted_windows: Mutex<Option<Vec<NotedWindow>>>,
     /// Tests: a wait after each log a full rebuild decodes.
     pub(crate) full_log_pause_ms: AtomicU64,
     next_working: AtomicU64,
@@ -813,6 +817,7 @@ impl Engine {
                 window_plans: Mutex::new(Vec::new()),
                 fuse_read_most: AtomicU64::new(0),
                 noted_whole: std::sync::atomic::AtomicBool::new(false),
+                noted_windows: Mutex::new(None),
                 full_log_pause_ms: AtomicU64::new(0),
                 next_working: AtomicU64::new(0),
                 full_windows: AtomicU64::new(0),
@@ -1590,6 +1595,19 @@ impl Engine {
         out
     }
 
+    /// Keeps each piece of a noted span rebuilt from now on, with the window it rebuilt (`true`), or stops (tests).
+    #[doc(hidden)]
+    pub fn noted_windows_keep_for_tests(&self, keep: bool) {
+        *lock(&self.inner.noted_windows) = keep.then(Vec::new);
+    }
+
+    /// The pieces of noted windows built since [`Engine::noted_windows_keep_for_tests`]: each piece's start, where what
+    /// it wrote ends and whether that is a slice's end, and what it built over (tests).
+    #[doc(hidden)]
+    pub fn noted_windows_for_tests(&self) -> Vec<NotedWindow> {
+        lock(&self.inner.noted_windows).clone().unwrap_or_default()
+    }
+
     /// The noted spans rebuilt so far (tests).
     #[doc(hidden)]
     pub fn noted_spans_for_tests(&self) -> u64 {
@@ -1661,6 +1679,10 @@ impl Engine {
         lock(&self.inner.car_holder).get(&car).map(|(w, at, _)| (w.clone(), *at))
     }
 }
+
+/// A piece of a noted window built (its start, where what it wrote ends, whether that is a slice's end) and what it
+/// built over (tests: [`Engine::noted_windows_for_tests`]).
+pub type NotedWindow = ((u64, u64, bool), (u64, u64));
 
 /// A work item or a rebuild job running this long is logged (and again every [`LONG_WORK_MS`]).
 pub(crate) const LONG_WORK_MS: u64 = 3 * 60_000;

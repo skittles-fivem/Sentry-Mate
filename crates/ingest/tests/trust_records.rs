@@ -678,3 +678,47 @@ async fn a_key_too_big_to_mirror_is_not_read_whole_at_every_look() {
     assert_eq!(judge.mirrored(), (0, 0));
     assert!(judge.mirror_tries() - before <= 1, "read whole {} times for 36 looks", judge.mirror_tries() - before);
 }
+
+/// The records judged since a time (what a full rebuild's switch looks for under its hold of the car) come from what
+/// the judge's own writes kept, not from a read of every record of the key again, even for a key too big to keep in
+/// memory; a key another process wrote to is read whole again. Each answer is what the files say.
+#[tokio::test]
+async fn records_judged_since_come_from_the_writes_not_a_whole_read() {
+    let key = SigningKey::from_slice(&Sha256::digest(b"made-up key judged since")).unwrap();
+    let logs = chain_of(&key, 12);
+    let t = setup();
+    let judge = Judge::new(t.store.clone()).mirror_size(5);
+    let disk = || Judge::alone(t.store.clone()).mirror_size(0);
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let names = |v: &[(String, Record)]| {
+        let mut n: Vec<String> = v.iter().map(|x| x.0.clone()).collect();
+        n.sort();
+        n
+    };
+    for (name, log, side) in &logs[..6] {
+        arrive(&t, &judge, name, log).await;
+        arrive(&t, &judge, &format!("{name}.json"), side).await;
+    }
+    assert_eq!(judge.judged_since(KEY, 0).await.len(), 6);
+    let reads = judge.judged_since_reads();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let since = now();
+    for (name, log, side) in &logs[6..9] {
+        arrive(&t, &judge, name, log).await;
+        arrive(&t, &judge, &format!("{name}.json"), side).await;
+    }
+    let got = judge.judged_since(KEY, since).await;
+    let mut want: Vec<String> = logs[6..9].iter().map(|l| l.0.clone()).collect();
+    want.sort();
+    assert_eq!(names(&got), want);
+    assert_eq!(names(&got), names(&disk().judged_since(KEY, since).await), "not what the files say");
+    assert!(got.iter().all(|(_, r)| r.status == Status::Verified), "{got:?}");
+    assert_eq!(judge.judged_since_reads(), reads, "the key was read whole again");
+    // another process writes the key's files: read whole again, and what it judged is there
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let since = now();
+    Judge::alone(t.store.clone()).rejudge_all(KEY).await.unwrap();
+    let got = judge.judged_since(KEY, since).await;
+    assert_eq!(judge.judged_since_reads(), reads + 1, "the other process's writes were not read");
+    assert_eq!(names(&got), names(&disk().judged_since(KEY, since).await), "not what the files say");
+}

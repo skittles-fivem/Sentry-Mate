@@ -11,17 +11,30 @@
 //!
 //! Logs a CAN import stores (`bulk`) wait behind the car's live ones: the lane takes its live logs first, and bulk
 //! ones a few at a time.
+//!
+//! What a lane could not finish (a log it panicked on, a log whose car could not be read, windows whose rebuild
+//! failed) and what a restart lost of it (the lanes are in memory) comes back to the lane, also while a full rebuild of
+//! the car runs, whose switch would otherwise be the first to take it, hours later: a look at the car's logs
+//! ([`Engine::lane_look`]) hands it the logs the history in use has no record of and has it rebuild the windows noted
+//! left to rebuild, and a rebuild that failed is tried again by the lane a little later.
 
 use crate::pipeline::join_spans;
 use crate::{Engine, Error, Result, lock, records};
 use model::CarId;
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
 /// Bulk logs a lane takes at once (live logs that come meanwhile go before the next few).
 const BULK_RUN: usize = 16;
+
+/// How long a lane waits before it tries again a rebuild of its windows that failed.
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Times a log may make its lane panic before a look at the car's logs hands it to the lane no more (it waits for a
+/// restart or the next full rebuild).
+const PANICS_MAX: u32 = 2;
 
 /// A log waiting in its car's lane.
 struct Told {
@@ -33,12 +46,16 @@ struct Told {
 struct Lane {
     live: VecDeque<Told>,
     bulk: VecDeque<Told>,
+    /// The windows noted left to rebuild ([`records::dirty`]) are rebuilt once the lane has no log waiting.
+    dirty: bool,
 }
 
 /// The cars' lanes ([`crate::Inner::lanes`]): a car is here while its lane's thread runs.
 #[derive(Default)]
 pub(crate) struct Lanes {
     map: Mutex<HashMap<CarId, Lane>>,
+    /// The logs a lane panicked on, and how many times.
+    panicked: Mutex<HashMap<String, u32>>,
 }
 
 impl Engine {
@@ -49,19 +66,25 @@ impl Engine {
         if let Some(order) = lock(&self.inner.lane_order).as_mut() {
             order.push(name.clone());
         }
-        let start = {
-            let mut m = lock(&self.inner.lanes.map);
-            let start = !m.contains_key(&car);
-            let lane = m.entry(car).or_default();
+        self.inner.counters.queued.fetch_add(1, Ordering::Relaxed);
+        self.lane_with(car, |lane| {
             let told = Told { key, name };
             if bulk {
                 lane.bulk.push_back(told);
             } else {
                 lane.live.push_back(told);
             }
+        });
+    }
+
+    /// Changes the car's lane with `f`, and starts its thread unless one runs.
+    fn lane_with(&self, car: CarId, f: impl FnOnce(&mut Lane)) {
+        let start = {
+            let mut m = lock(&self.inner.lanes.map);
+            let start = !m.contains_key(&car);
+            f(m.entry(car).or_default());
             start
         };
-        self.inner.counters.queued.fetch_add(1, Ordering::Relaxed);
         if !start {
             return;
         }
@@ -73,7 +96,86 @@ impl Engine {
         }
     }
 
-    /// The lane's thread: takes the car's waiting logs (live first) until none is left, then goes.
+    /// Has the car's lane rebuild the windows noted left to rebuild, once it has no log waiting; counted as work sent
+    /// until it is done (once however many times it is asked for before).
+    fn lane_dirty_soon(&self, car: CarId) {
+        self.lane_with(car, |lane| {
+            if !lane.dirty {
+                lane.dirty = true;
+                self.inner.outstanding.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    }
+
+    /// [`Engine::lane_dirty_soon`] after [`RETRY_AFTER`]: a rebuild of the car's windows that failed, tried again.
+    fn lane_retry_later(&self, car: CarId) {
+        let Ok(rt) = self.handle() else { return };
+        let e = self.clone();
+        // (counted meanwhile, as the work it is)
+        self.inner.outstanding.fetch_add(1, Ordering::SeqCst);
+        Engine::background(&rt, "engine-lane-retry", move || {
+            std::thread::sleep(RETRY_AFTER);
+            e.lane_dirty_soon(car);
+            e.inner.outstanding.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+
+    /// A look at the car's logs while a full rebuild of it runs ([`Engine::reconcile_car`] leaves the rest of its look
+    /// to the switch): the logs of the car's keys the judge holds (not waiting for their sidecar) that the history in
+    /// use has no record of go to the car's lane, behind its live logs, and the lane rebuilds the windows noted left
+    /// to rebuild. What a restart lost of the lanes, a log the lane panicked on, one whose car could not be read and
+    /// windows whose rebuild failed are in the history in use then, not only after the switch. Logs whose record is
+    /// stale are left to the full rebuild, which makes them again.
+    pub(crate) fn lane_look(&self, car: CarId) -> Result<()> {
+        let db = &self.inner.db;
+        let rt = self.handle()?;
+        let Some(c) = db.car(car)? else { return Ok(()) };
+        // (those waiting in the lane now are not handed to it twice)
+        let waiting: HashSet<String> = lock(&self.inner.lanes.map)
+            .get(&car)
+            .map(|l| l.live.iter().chain(l.bulk.iter()).map(|t| t.name.clone()).collect())
+            .unwrap_or_default();
+        let mut todo: Vec<(u64, String, String)> = Vec::new();
+        for key in &c.vehicle_keys {
+            let book = rt.block_on(self.inner.judge.book(key));
+            for (name, r) in book.logs {
+                if r.status == ingest::judge::Status::Waiting || waiting.contains(&name) {
+                    continue;
+                }
+                let Some(start) = records::name_start_ms(&name) else { continue };
+                todo.push((start, key.clone(), name));
+            }
+        }
+        todo.sort();
+        let mut day: Option<(u32, std::sync::Arc<records::DayRec>)> = None;
+        let mut handed = 0;
+        for (start, key, name) in todo {
+            let d = records::day_of(start);
+            if day.as_ref().is_none_or(|(x, _)| *x != d) {
+                day = Some((d, records::day_shared(db, car, d)?));
+            }
+            if day.as_ref().is_some_and(|(_, rec)| rec.logs.contains_key(&name)) {
+                continue;
+            }
+            if lock(&self.inner.lanes.panicked).get(&name).is_some_and(|&n| n >= PANICS_MAX) {
+                continue;
+            }
+            // (counted as work sent, as a log told is)
+            self.inner.outstanding.fetch_add(1, Ordering::SeqCst);
+            self.lane_push(car, key, name, true);
+            handed += 1;
+        }
+        if handed > 0 {
+            tracing::info!("car {car}: {handed} logs not in its history yet, to its lane while its full rebuild runs");
+        }
+        if !records::dirty(db, car)?.is_empty() {
+            self.lane_dirty_soon(car);
+        }
+        Ok(())
+    }
+
+    /// The lane's thread: takes the car's waiting logs (live first) until none is left, then the windows noted left
+    /// to rebuild when asked to, then goes.
     fn lane_run(&self, car: CarId) {
         let _working = crate::WorkingGuard::named(self, "the car's new logs".into(), Some(car));
         loop {
@@ -85,12 +187,30 @@ impl Engine {
                 } else if !lane.bulk.is_empty() {
                     let n = lane.bulk.len().min(BULK_RUN);
                     (lane.bulk.drain(..n).collect(), true)
+                } else if lane.dirty {
+                    lane.dirty = false;
+                    (Vec::new(), false)
                 } else {
                     // (gone while the map is held: a log pushed after this starts a new thread)
                     m.remove(&car);
                     return;
                 }
             };
+            if batch.is_empty() {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.lane_dirty(car)));
+                match r {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        self.failed(&err);
+                        self.lane_retry_later(car);
+                    }
+                    Err(_) => {
+                        self.failed(&Error::Other(format!("car {car}: its lane's rebuild of its windows panicked")))
+                    }
+                }
+                self.inner.outstanding.fetch_sub(1, Ordering::SeqCst);
+                continue;
+            }
             let started = Cell::new(0);
             let r =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.lane_batch(car, &batch, bulk, &started)));
@@ -100,10 +220,14 @@ impl Engine {
                 Ok(Err(err)) => self.failed(&err),
                 Err(_) => {
                     self.failed(&Error::Other(format!("car {car}: its lane of new logs panicked")));
-                    // the logs of the run not begun yet, back at the head of the lane, still counted (only the one it
-                    // panicked on is lost here, as one worker per log lost it); that one, and the windows of those
-                    // done before it, left for a look at the car's logs
-                    let rest = batch.split_off(started.get().min(batch.len()));
+                    // the logs of the run not begun yet, back at the head of the lane, still counted; the one it
+                    // panicked on, and the windows of those done before it, left for a look at the car's logs, which
+                    // hands that one to the lane again (a log it panicked on [`PANICS_MAX`] times no more)
+                    let at = started.get().min(batch.len());
+                    if let Some(t) = at.checked_sub(1).and_then(|i| batch.get(i)) {
+                        *lock(&self.inner.lanes.panicked).entry(t.name.clone()).or_default() += 1;
+                    }
+                    let rest = batch.split_off(at);
                     self.lane_unshift(car, rest, bulk);
                     self.send(crate::Work::Reconcile { car: Some(car) });
                 }
@@ -111,6 +235,37 @@ impl Engine {
             let n = batch.len() as u64;
             self.inner.counters.queued.fetch_sub(n, Ordering::Relaxed);
             self.inner.outstanding.fetch_sub(n, Ordering::SeqCst);
+        }
+    }
+
+    /// Rebuilds the windows noted for the car left to rebuild ([`records::dirty`]), joined where they meet, the car's
+    /// lock taken as live work and let go every [`crate::LOCK_BUDGET`] (also while a full rebuild of the car runs: its
+    /// logs are in the history in use as they come, and their windows too).
+    fn lane_dirty(&self, car: CarId) -> Result<()> {
+        let db = &self.inner.db;
+        let l = self.car_lock(car);
+        loop {
+            let held = self.lock_live(car, &l);
+            let _by = self.held_by(car, "the windows its logs left to rebuild");
+            let _hot = crate::hot::Keep::new(self);
+            let since = std::time::Instant::now();
+            loop {
+                let spans = join_spans(records::dirty(db, car)?);
+                let Some(&(a, b)) = spans.first() else { return Ok(()) };
+                if db.car(car)?.is_none() {
+                    return records::put_dirty(db, car, &[]);
+                }
+                let mut meta = records::meta(db, car)?;
+                self.rebuild_span(car, &mut meta, a, b)?;
+                // (crossed off: the notes the joined span is made of; one noted meanwhile stays)
+                let left: Vec<(u64, u64)> =
+                    records::dirty(db, car)?.into_iter().filter(|&(x, y)| !(x >= a && y <= b)).collect();
+                records::put_dirty(db, car, &left)?;
+                if since.elapsed() >= crate::LOCK_BUDGET {
+                    break;
+                }
+            }
+            drop(held);
         }
     }
 
@@ -133,6 +288,8 @@ impl Engine {
         let mut i = 0;
         // (a log whose car could not be read: left for a look at the car's logs, once the run is done)
         let mut look = false;
+        // (windows noted and not rebuilt, a log's work or their rebuild failing: the lane tries them again later)
+        let mut retry = false;
         while i < batch.len() {
             // (counted as live work waiting: a long job of the car lets it in between its steps)
             let held = self.lock_live(car, &l);
@@ -163,8 +320,12 @@ impl Engine {
                     }
                 }
                 self.take_told(&t.key, &t.name);
-                // (tests: a log whose decoding panics)
-                if lock(&self.inner.lane_panic_on).as_deref() == Some(t.name.as_str()) {
+                // (tests: a log whose decoding panics, once)
+                let panic_here = {
+                    let mut p = lock(&self.inner.lane_panic_on);
+                    p.as_deref() == Some(t.name.as_str()) && p.take().is_some()
+                };
+                if panic_here {
                     #[allow(clippy::panic)]
                     {
                         panic!("a test's panic on the log {}", t.name);
@@ -175,7 +336,10 @@ impl Engine {
                 match self.log_read_noted(car, &t.key, &t.name, false, false, read) {
                     Ok(Some(s)) => spans.push(s),
                     Ok(None) => {}
-                    Err(err) => self.failed(&err),
+                    Err(err) => {
+                        self.failed(&err);
+                        retry = true;
+                    }
                 }
                 if since.elapsed() >= crate::LOCK_BUDGET {
                     break;
@@ -184,13 +348,17 @@ impl Engine {
             if !spans.is_empty()
                 && let Err(err) = self.lane_rebuild(car, &spans)
             {
-                // (their windows stay noted dirty: the next look at the car rebuilds them)
+                // (their windows stay noted dirty: the lane rebuilds them a little later)
                 self.failed(&err);
+                retry = true;
             }
             drop(held);
         }
         if look {
             self.send(crate::Work::Reconcile { car: Some(car) });
+        }
+        if retry {
+            self.lane_retry_later(car);
         }
         Ok(())
     }
@@ -224,7 +392,7 @@ impl Engine {
         lock(&self.inner.lane_order).clone().unwrap_or_default()
     }
 
-    /// Makes the lane panic on the log named `name` (tests).
+    /// Makes the lane panic on the log named `name`, the first time it works on it (tests).
     #[doc(hidden)]
     pub fn lane_panic_on_for_tests(&self, name: Option<String>) {
         *lock(&self.inner.lane_panic_on) = name;

@@ -615,7 +615,22 @@ pub(crate) struct Shared {
     heads: Mutex<Lru<Head>>,
     locks: KeyLocks<tokio::sync::Mutex<()>>,
     mirrors: Mutex<Mirrors>,
+    /// Per key, what [`Judge::judged_since`] answers from without reading the key's records whole.
+    recent: Mutex<HashMap<String, Recent>>,
+    /// Times [`Judge::judged_since`] read a key's records whole (tests).
+    recent_reads: std::sync::atomic::AtomicU64,
 }
+
+/// A key's records judged since a whole read of them ([`Judge::judged_since`]), kept up as its writes come
+/// ([`Ctx::commit`]): every record of the key's files as of `stamp` judged at or after `from_ms`, by name.
+struct Recent {
+    stamp: ledger::Stamp,
+    from_ms: u64,
+    logs: BTreeMap<String, Record>,
+}
+
+/// Records a key's [`Recent`] keeps at most: past that the oldest go, and it answers only from later on.
+const RECENT_RECORDS: usize = 20_000;
 
 impl Shared {
     fn new() -> Shared {
@@ -623,6 +638,47 @@ impl Shared {
             heads: Mutex::new(Lru::new(CACHED_HEADS)),
             locks: KeyLocks::new(),
             mirrors: Mutex::new(Mirrors { keys: Vec::new(), budget: MIRRORED_RECORDS, over: HashMap::new(), tries: 0 }),
+            recent: Mutex::new(HashMap::new()),
+            recent_reads: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn recent(&self) -> MutexGuard<'_, HashMap<String, Recent>> {
+        self.recent.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Changes written to a key's files (the key held): into its [`Recent`] when that was of the files before them
+    /// (`before`), else it is dropped (the next [`Judge::judged_since`] reads the key whole again).
+    fn recent_commit<'a>(
+        &self,
+        key: &str,
+        before: Option<&ledger::Stamp>,
+        head: &Head,
+        changes: impl Iterator<Item = &'a Change>,
+    ) {
+        let mut all = self.recent();
+        let Some(r) = all.get_mut(key) else { return };
+        let (Some(before), Some(now)) = (before, head.stamp.as_ref()) else {
+            all.remove(key);
+            return;
+        };
+        if *before != r.stamp {
+            all.remove(key);
+            return;
+        }
+        for c in changes {
+            if let Change::Log { name, record } = c {
+                r.logs.insert(name.clone(), record.clone());
+            }
+        }
+        r.stamp = now.clone();
+        if r.logs.len() > RECENT_RECORDS {
+            // (the oldest quarter goes: it answers for what was judged from the first kept on)
+            let mut times: Vec<u64> = r.logs.values().map(|x| x.judged_ms).collect();
+            times.sort_unstable();
+            let keep_from = times[times.len() - RECENT_RECORDS * 3 / 4];
+            r.logs.retain(|_, x| x.judged_ms >= keep_from);
+            r.from_ms = r.from_ms.max(keep_from);
         }
     }
 
@@ -934,6 +990,7 @@ impl Ctx {
         }
         head.stamp = Some(ledger.stamp(head.generation)?);
         self.shared.mirror_commit(key, before.as_ref(), &head, groups.iter().flatten());
+        self.shared.recent_commit(key, before.as_ref(), &head, groups.iter().flatten());
         if let Some(f) = &self.on_judged {
             told.iter().for_each(|j| f(j));
         }
@@ -1861,19 +1918,54 @@ impl Judge {
 
     /// A key's records judged (or judged again) at or after `since_ms`, by name: what [`Judge::book`] gives with only
     /// those kept, without a copy of the rest. Empty for a key with nothing here.
+    ///
+    /// Read whole once; then, while only this process's judges write the key's files, answered from what their
+    /// writes kept since ([`Recent`]): what it reads grows with what was judged since that read, never with the key's
+    /// whole history, even for a key too big to keep in memory. A key another process wrote to meanwhile, or a
+    /// `since_ms` before what is kept, is read whole again.
     pub async fn judged_since(&self, key: &str, since_ms: u64) -> Vec<(String, Record)> {
-        self.read(key, move |l, _| {
-            let mut logs = Vec::new();
+        let shared = self.shared.clone();
+        let k = key.to_string();
+        self.read(key, move |l, h| {
+            if let Some(stamp) = &h.stamp
+                && let Some(r) = shared.recent().get(&k)
+                && r.stamp == *stamp
+                && since_ms >= r.from_ms
+            {
+                return Ok(r
+                    .logs
+                    .iter()
+                    .filter(|(_, x)| x.judged_ms >= since_ms)
+                    .map(|(n, x)| (n.clone(), x.clone()))
+                    .collect());
+            }
+            shared.recent_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // (what was judged from the read's start on is kept: a record judged before it and written after is
+            // in these files or comes with its write)
+            let from_ms = now_ms();
+            let (mut logs, mut kept) = (Vec::new(), BTreeMap::new());
             l.for_each(|name, r| {
                 if r.judged_ms >= since_ms {
                     logs.push((name.to_string(), r.clone()));
                 }
+                if r.judged_ms >= from_ms {
+                    kept.insert(name.to_string(), r.clone());
+                }
                 ControlFlow::Continue(())
             })?;
+            if let Some(stamp) = &h.stamp {
+                shared.recent().insert(k.clone(), Recent { stamp: stamp.clone(), from_ms, logs: kept });
+            }
             Ok(logs)
         })
         .await
         .unwrap_or_default()
+    }
+
+    /// Times [`Judge::judged_since`] read a key's records whole (tests).
+    #[doc(hidden)]
+    pub fn judged_since_reads(&self) -> u64 {
+        self.shared.recent_reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Where a key's records are: its generation and the changes written since (every record written, every

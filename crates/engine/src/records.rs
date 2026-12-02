@@ -731,7 +731,20 @@ impl Hold {
         };
         todo.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
         for (key, _, v, write) in &todo {
-            write(&self.db, key, v.as_ref())?;
+            #[cfg(test)]
+            if let Some(hook) = *BEFORE_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                hook(&self.db, key);
+            }
+            if !written_through(key) {
+                write(&self.db, key, v.as_ref())?;
+                continue;
+            }
+            // (one the live fast path writes straight to the db too: written only while what was taken above is
+            // still the one held, so a newer one it wrote meanwhile is never put back to this older one)
+            let _through = through();
+            if self.still_held(key, v.as_ref()) {
+                write(&self.db, key, v.as_ref())?;
+            }
         }
         // (what was changed again meanwhile stays to be written; nothing else writes while this one holds)
         let mut h = held();
@@ -750,7 +763,40 @@ impl Hold {
         }
         Ok(())
     }
+
+    /// Whether `v` is still what this hold holds for `key`.
+    fn still_held(&self, key: &str, v: Option<&AnyArc>) -> bool {
+        let h = held();
+        let Some(vals) = h.iter().find(|x| x.kv == self.kv).map(|x| &x.vals) else { return false };
+        vals.get(key).is_some_and(|now| match (&now.v, v) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        })
+    }
 }
+
+/// Taken around the live fast path's write of a car's newest values' times and sources ([`put_now_at_through`],
+/// [`put_now_from_through`]) and around a hold's write of the same records ([`Hold::write`]): the two never cross,
+/// so the hold never writes the copy it took over the newer one the live path wrote meanwhile. Taken before
+/// [`HELD`], never while it is held.
+static THROUGH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn through() -> std::sync::MutexGuard<'static, ()> {
+    THROUGH.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether the live fast path writes `key` straight to the db, held or not.
+fn written_through(key: &str) -> bool {
+    key.ends_with("/now_at") || key.ends_with("/now_from")
+}
+
+/// Called by [`Hold::write`] before each record it writes (tests: a live write that comes in between).
+#[cfg(test)]
+static BEFORE_WRITE: std::sync::Mutex<Option<BeforeWrite>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+type BeforeWrite = fn(&Db, &str);
 
 impl Drop for Hold {
     fn drop(&mut self) {
@@ -942,6 +988,7 @@ pub(crate) fn put_now_at(db: &Db, car: CarId, m: &BTreeMap<String, u64>) -> Resu
 /// records are held, replaced too (so the hold's own write later writes this, never an older one).
 pub(crate) fn put_now_at_through(db: &Db, car: CarId, m: &BTreeMap<String, u64>) -> Result<()> {
     let key = format!("car/{car}/now_at");
+    let _through = through();
     held_put(db, &key, Some(std::sync::Arc::new(NowAt(m.clone()))));
     put(db, NS, &key, m)
 }
@@ -949,6 +996,7 @@ pub(crate) fn put_now_at_through(db: &Db, car: CarId, m: &BTreeMap<String, u64>)
 /// [`put_now_from`] for the live fast path, as [`put_now_at_through`].
 pub(crate) fn put_now_from_through(db: &Db, car: CarId, m: &BTreeMap<String, model::Input>) -> Result<()> {
     let key = format!("car/{car}/now_from");
+    let _through = through();
     held_put(db, &key, (!m.is_empty()).then(|| std::sync::Arc::new(NowFrom(m.clone()))));
     write_now_from(db, &key, m)
 }
@@ -1657,6 +1705,37 @@ mod tests {
         assert_eq!(*day_shared(&db, car, 2).unwrap(), rec(20));
         drop(hold);
         assert_eq!(stored(2), Some(rec(20)));
+    }
+
+    /// The live fast path writes when the car's newest values were recorded while a hold of the car writes its own
+    /// older copy (between the hold taking what to write and writing it), and the hold goes right after: the db keeps
+    /// the live one, never the hold's older one.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_holds_write_never_puts_an_older_now_over_the_live_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let db = Db::open(&data, std::sync::Arc::new(v), db::Options::default()).unwrap();
+        const CAR: CarId = 77;
+        static FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let at = |ms: u64| BTreeMap::from([("speed".to_string(), ms)]);
+        let hold = Hold::of(&db, Some(CAR));
+        // (a rebuild's log, its Now held)
+        put_now_at(&db, CAR, &at(1_000)).unwrap();
+        *BEFORE_WRITE.lock().unwrap() = Some(|db, key| {
+            if key == format!("car/{CAR}/now_at") && !FIRED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                put_now_at_through(db, CAR, &BTreeMap::from([("speed".to_string(), 2_000)])).unwrap();
+            }
+        });
+        hold.write().unwrap();
+        *BEFORE_WRITE.lock().unwrap() = None;
+        assert!(FIRED.load(std::sync::atomic::Ordering::SeqCst), "the live write never came in between");
+        drop(hold);
+        let stored = get::<BTreeMap<String, u64>>(&db, NS, &format!("car/{CAR}/now_at")).unwrap();
+        assert_eq!(stored, Some(at(2_000)), "the hold's older copy was written over the live one");
+        assert_eq!(now_at(&db, CAR).unwrap(), at(2_000));
     }
 
     #[test]

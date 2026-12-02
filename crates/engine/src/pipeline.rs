@@ -1758,9 +1758,10 @@ impl Engine {
                 }
                 _ => None,
             };
-            let end = if !long {
+            // (where what the piece wrote ends, and how far it read)
+            let (end, built_to) = if !long {
                 self.build_window(car, &mut meta, from, to, None, None)?;
-                to
+                (to, to)
             } else {
                 // (a slice with no settled point clear of its end: twice as long, at most the rest of the window; one
                 // reaching past the car's data is the rest of the window, never doubled on to a window's open end)
@@ -1769,16 +1770,19 @@ impl Engine {
                     let e = from.saturating_add(len);
                     if e >= to || e > data_end(&meta, from, to).saturating_add(guard) {
                         self.build_window(car, &mut meta, from, to, None, whole)?;
-                        break to;
+                        break (to, to);
                     }
                     if let Some(end) = self.build_window(car, &mut meta, from, e, Some(guard), whole)? {
-                        break end;
+                        break (end, e);
                     }
                     len = len.saturating_mul(2);
                 }
             };
-            // (tests: a piece that takes long, the car held)
+            // (tests: a piece that takes long, the car held; the pieces and what they built over)
             self.inner.noted_spans.fetch_add(1, Ordering::SeqCst);
+            if let Some(v) = lock(&self.inner.noted_windows).as_mut() {
+                v.push(((from, end, end < to), (from, built_to)));
+            }
             let pause = self.inner.noted_pause_ms.load(Ordering::SeqCst);
             if pause > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(pause));
@@ -1829,17 +1833,21 @@ impl Engine {
             return Ok(());
         }
         // a car a full rebuild is switching: left to it (the switch asks for this look once it is done, on the new
-        // history; done now on the old one it would only keep the switch waiting for the car)
+        // history; done now on the old one it would only keep the switch waiting for the car), all but the logs the
+        // history in use has no record of and the windows left to rebuild, which the car's lane takes now: a log
+        // shows whatever phase the full rebuild is in ([`Engine::lane_look`])
         // (asked again between its steps: a look begun before the full rebuild came to the car stops at the next)
         let left_to_full = || {
             let yes = job.is_none() && self.full_wants_car(car);
             if yes {
-                tracing::info!("car {car}: its look at the stored logs is left to its full rebuild's switch");
+                tracing::info!(
+                    "car {car}: its look at the stored logs is left to its full rebuild's switch, its new logs to its lane"
+                );
             }
             yes
         };
         if left_to_full() {
-            return Ok(());
+            return self.lane_look(car);
         }
         // a rebuild cut off by a restart: its clearing again (it is the same every time), then its logs below
         if records::rebuild_mark(db, car)?.is_some_and(|m| !m.cleared) {
@@ -1872,7 +1880,7 @@ impl Engine {
         }
         // windows a crash left between their writing and their rebuild
         if left_to_full() {
-            return Ok(());
+            return self.lane_look(car);
         }
         // (the car as it is now, after the clearing, which can take long, the car let go between its parts: a key
         // given to it or a change of its DBC set meanwhile asked for a look that left the car to this one)

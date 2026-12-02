@@ -2643,7 +2643,8 @@ impl Engine {
         self.full_switch(car, &se)
     }
 
-    /// The logs of the car's keys the judge holds (not waiting for their sidecar) that the shadow has no record of:
+    /// The logs of the car's keys (those the db in use still gives the car) the judge holds (not waiting for their
+    /// sidecar) that the shadow has no record of:
     /// those that arrived after the shadow's decoding read the judge's book, oldest first. Worked out from the judge
     /// and the shadow alone, so a restart or a pause finds the same. Only the logs judged since the shadow's
     /// [`CATCH_UP_SINCE_KEY`] are looked at (all of them in a shadow from before it was kept), so what this reads grows
@@ -2654,7 +2655,17 @@ impl Engine {
         let Some(c) = sdb.car(car)? else { return Ok(Vec::new()) };
         let since = records::get::<u64>(sdb, NS, CATCH_UP_SINCE_KEY)?.unwrap_or(0);
         let mut found = Vec::new();
+        // only the keys the car still has in the db in use: a key an admin gave another car (or took off) meanwhile
+        // is still the shadow's copy's, but its new logs are that car's, never this one's new history's (the switch
+        // finds the keys changed and makes the car again whole after it)
+        let live = &self.inner.db;
+        let mut keys = Vec::new();
         for key in &c.vehicle_keys {
+            if live.car_for_key(key)? == Some(car) {
+                keys.push(key);
+            }
+        }
+        for key in keys {
             for (name, r) in rt.block_on(self.inner.judge.judged_since(key, since)) {
                 if r.status == ingest::judge::Status::Waiting {
                     continue;
