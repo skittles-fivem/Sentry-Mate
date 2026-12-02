@@ -103,7 +103,7 @@ async fn an_upload_token_while_its_cars_stream_is_on_opens_the_stream() {
     for m in ["GET", "POST"] {
         let (s, b) = call(&t, m, "/api/can/live", &t.token, Body::from("")).await;
         assert_eq!((s, b["code"].as_str()), (StatusCode::NOT_FOUND, Some("live_off")), "{m}: {b}");
-        assert!(b["error"].as_str().is_some_and(|e| e.contains("Live feed")), "{b}");
+        assert!(b["error"].as_str().is_some_and(|e| e.contains("Settings: Cars") && e.contains("Live stream")), "{b}");
     }
     *fake.on.lock().unwrap() = true;
     let (s, b) = call(&t, "GET", "/api/can/live", &t.token, Body::empty()).await;

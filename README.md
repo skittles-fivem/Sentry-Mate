@@ -43,7 +43,7 @@ nothing to install on the computer. It installs beside Sentry Six Manager's plug
 
 **Live, as the car sends it:** the logs come about once a minute, so for keys that follow the car (battery volts and
 amps, power in and out, the coolant inlets, the motors, 12 V, speed) turn the car's **live stream** on in **Settings
-→ Integrations → Live feed**. The CAN Bridge app then streams those CAN frames as it sees them, with the car's upload
+→ Cars → the car → Uploads, tokens and keys → Live stream**. The CAN Bridge app then streams those CAN frames as it sees them, with the car's upload
 token, and the keys update within a fraction of a
 second. Kept in memory only, never stored: [`docs/cars-and-bridge.md`](docs/cars-and-bridge.md#the-live-stream).
 

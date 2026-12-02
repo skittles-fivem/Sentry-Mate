@@ -1,7 +1,8 @@
 """A car's live stream (docs/ui-api.md, "Integrations: Live feed"): where its CAN Bridge streams the car's values as
 each CAN frame is seen. The car's upload token opens it while an admin has the car's live stream on (off by default).
 
-As the real server: turning a car's live stream on asks for the admin's own password again (and the code with
+As the real server: a sold car's live stream cannot be turned on (409 `car_sold`; one that is on can be turned off);
+turning a car's live stream on asks for the admin's own password again (and the code with
 two-step sign-in on); an admin of some cars sees and changes only their cars' streams. The stream itself
 (`/api/can/live`) is on the real server's upload port only: the dev server has none, so no car has a newest frame here
 (`last_frame_ms` null).
@@ -59,6 +60,8 @@ def patch(req):
     if not isinstance(on, bool):
         raise bad_input({"stream": "Required: true or false."})
     if on:
+        if req.store.car_meta(cid).get("sold"):
+            raise ApiError(409, "car_sold", "A sold car is not read, so its live stream stays off.")
         reconfirm(req, body)
     st = req.store
     streams = _streams(st)

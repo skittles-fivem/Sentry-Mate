@@ -158,11 +158,11 @@ second table.
 ## The live stream
 
 The logs come about once a minute. For values as they happen (the Stream Deck's keys), the bridge also streams them
-to the upload port's `/api/can/live`. An admin turns a car's **live stream** on in **Settings → Integrations → Live
-feed** (the password again; off until then): the bridge then streams with the car's upload token, which it has
+to the upload port's `/api/can/live`. An admin turns a car's **live stream** on in **Settings → Cars**, the car's page, **Uploads,
+tokens and keys → Live stream** (the password again; off until then; never for a car marked sold): the bridge then streams with the car's upload token, which it has
 already. There is nothing to paste: the stream goes to the same server, port and certificate pin as the uploads
 (TLS 1.3 only), and the token is sent in the `Authorization` header, never in the address. (Older versions also
-had a **live link** per car, made on the same tab, for older apps. They are gone: an app that still streams with
+had a **live link** per car, made on a Live feed tab of Settings → Integrations, for older apps. They are gone, and so is that tab (its address goes to the car's page): an app that still streams with
 one gets `401 bad_token` and has to use the car's upload token.)
 
 - `GET /api/can/live` names the messages to send (`ids`, hex; `paged` those with a multiplexer). Then

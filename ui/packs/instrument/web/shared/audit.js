@@ -288,7 +288,12 @@ export function auditItem(row, ctx = {}) {
       return item(parts.length > 1 ? `A car of a ${name} account` : `A ${name} account`, ['settings-integrations', {}], hash);
     }
     case 'teslamate': return item('Local TeslaMate', ['settings-integrations', {}], '#teslamate');
-    case 'live-link': return item('A car’s live feed',['settings-integrations', {}], '#live-links');
+    case 'live-link': {
+      // (the car's live stream switch: in the car's CAN Bridge settings)
+      const c = parts[0] || row?.car;
+      const n = carName(c);
+      return n ? item(`The live stream of ${n}`, ['settings-cars', { car: c }], '#live-stream') : item('A car’s live stream', ['settings-cars', {}]);
+    }
     case 'stream-deck': return item(parts[0] === 'plugin' ? 'The Stream Deck plugin' : 'The Stream Deck link', ['settings-integrations', {}], '#stream-deck');
     case 'wall-connector': return item('A Wall Connector', ['settings-integrations', {}], parts[0] ? `#wall-connector-${encodeURIComponent(parts[0])}` : '#wall-connector');
     case 'ui-pack': {

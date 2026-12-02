@@ -1,7 +1,9 @@
 // Settings: Cars (/settings/cars and /settings/cars/{car}): per-car settings, and how each car's CAN
 // Bridge is tied to it. Without a car: every car the account sees (searched and paged by the server),
 // keys waiting for a car, and how a car appears. With a car: its name, what it reports about itself,
-// its upload tokens and CAN Bridge keys (with the outcome of its uploads; an admin names a key, can-key-name.js), its time zone, battery
+// its upload tokens and CAN Bridge keys (with the outcome of its uploads; an admin names a key, can-key-name.js), its
+// Live stream switch (#live-stream: while it is on, the car's CAN Bridge streams its values with the car's upload
+// token; off until an admin turns it on with their password; never for a sold car), its time zone, battery
 // chemistry, reference values, free Supercharging as dated ranges, and its data sources (#data-sources: the
 // live inputs' priority order, gap filling from an import, a link to the overlaps). Every change saves at once
 // (PATCH with the object's version) and a short note confirms it. The index also holds the time zone a new car
@@ -25,6 +27,7 @@ import { carChanged } from '../core/frame.js';
 import { dateTime, date, time, ago, agoEl, tzName, carMeta, statePill } from '../core/fmt.js';
 import { deviceText, deviceWords, renameKeyButton } from './can-key-name.js';
 import { deviceName } from '../shared/devices.js';
+import { askPassword } from './settings-server-move.js';
 
 export const id = 'settings-cars';
 export const css = true;
@@ -300,11 +303,11 @@ function waitingTable(ctx, rows, car, after, noCars = false) {
 async function mountCar(ctx) {
   const admin = ctx.admin;
   const cid = ctx.car.id;
-  const S = { car: null, settings: null, tokens: [], keys: [], waiting: [], health: null, battery: null, cars: null, currency: null };
+  const S = { car: null, settings: null, tokens: [], keys: [], waiting: [], health: null, battery: null, cars: null, currency: null, live: null };
 
   // first: the page's first load reuses the car the router read a moment ago; later loads ask again
   async function load(first = false) {
-    const [car, settings, tokens, keys, waiting, health, battery, cars] = await Promise.all([
+    const [car, settings, tokens, keys, waiting, health, battery, cars, live] = await Promise.all([
       ctx.api.get(`cars/${enc(cid)}`, null, first ? { maxAgeMs: 5000 } : undefined),
       ctx.api.get(`cars/${enc(cid)}/settings`),
       admin ? ctx.api.get(`cars/${enc(cid)}/upload-tokens`, { limit: 100 }) : null,
@@ -313,8 +316,10 @@ async function mountCar(ctx) {
       ctx.api.get(`cars/${enc(cid)}/health`).catch(() => null),
       ctx.api.get(`cars/${enc(cid)}/battery`).catch(() => null),
       ctx.api.page('cars', { sort: 'custom', limit: 8 }).catch(() => null),
+      // the live stream switches of the cars the admin sees (this car's is read from them)
+      admin ? ctx.api.get('integrations/live-links').catch(() => null) : null,
     ]);
-    Object.assign(S, { car, settings, tokens: tokens?.items || [], keys: keys?.items || [], waiting: waiting?.items || [], health, battery, cars });
+    Object.assign(S, { car, settings, tokens: tokens?.items || [], keys: keys?.items || [], waiting: waiting?.items || [], health, battery, cars, live });
     // the currency for an empty default price: the one the car's charges cost most in
     if (!S.currency) S.currency = settings.default_price_per_kwh?.currency || topCurrency(await ctx.api.get(`cars/${enc(cid)}/charges`, { limit: 1 }).catch(() => null));
   }
@@ -564,7 +569,7 @@ async function mountCar(ctx) {
     const z = tz();
     if (ro) {
       replace(slots.uploads, panel({ title: 'Uploads, tokens and keys', icon: 'upload' }, outcome(),
-        note('Upload tokens and CAN Bridge keys are shown to admins only, because a token lets a logger send data for this car.')));
+        note('Upload tokens and CAN Bridge keys are shown to admins only, because a token lets a logger send data for this car; so is the Live stream switch, which only an admin turns on.')));
       return;
     }
     const tokens = dataTable(ctx, {
@@ -605,7 +610,75 @@ async function mountCar(ctx) {
     });
     replace(slots.uploads,
       panel({ title: 'Uploads, tokens and keys', icon: 'upload', side: h('span', { class: 'faint' }, 'Admins only') }, outcome()),
-      tokens.el, keys.el, waitingTable(ctx, S.waiting, car(), refresh));
+      tokens.el, keys.el, liveSlot, waitingTable(ctx, S.waiting, car(), refresh));
+    paintLive();
+  }
+
+  /* ---- Live stream: the car's CAN Bridge streams its values here as each CAN frame is seen (for the Stream Deck
+     keys). Off until an admin turns it on (with their password); a sold car's is never on. Kept in memory only. */
+  const LIVE_NOW_MS = 10_000;   // a newest frame this recent: the car streams now
+  const liveSlot = h('div', { class: 'sc-live' });
+  const liveOf = () => S.live?.streams?.find((s) => s.car.id === cid) || null;
+  const liveError = (e) => (e?.code === 'no_such_car' ? 'There is no such car, or your account may not see it.'
+    : e?.code === 'car_sold' ? 'A sold car is not read, so its live stream stays off.' : errText(e));
+
+  function liveState(on, last) {
+    if (last && Date.now() - last <= LIVE_NOW_MS) return pill('Streaming now', { tone: 'live' });
+    if (last) return h('span', { class: 'faint', title: dateTime(last, tz()) }, `Last frame ${ago(last)}`);
+    return h('span', { class: 'faint' }, on ? 'Nothing received yet' : 'Off');
+  }
+
+  function paintLive() {
+    const sold = !!car().sold;
+    const s = liveOf();
+    const on = !!s;
+    let control;
+    if (!S.live) {
+      control = h('p', { class: 'warn' }, icon('warn', 'ico--sm'), ' The live stream could not be read. Reload the page to try again.');
+    } else {
+      const id = `ll-stream-${cid}`;
+      const input = h('input', { type: 'checkbox', id, role: 'switch', checked: on, 'aria-label': `Live stream of ${car().name}`,
+        onchange: () => setLive(input.checked, input) });
+      if (sold) input.setAttribute('disabled', '');
+      control = h('div', { class: 'sc-live-row' },
+        h('div', { class: 'switch-row si-switch' }, h('span', { class: 'switch' }, input, h('i', { 'aria-hidden': 'true' })),
+          h('label', { for: id }, on ? 'Enabled' : 'Disabled')),
+        h('span', { class: 'll-state' }, liveState(on, s?.last_frame_ms ?? null)));
+    }
+    replace(liveSlot, panel({ title: 'Live stream', icon: 'monitor', id: 'live-stream',
+      side: S.live ? (on ? pill('On', { tone: 'live' }) : pill('Off')) : null },
+    h('p', { class: 'note' }, 'While this car\'s live stream is enabled, its CAN Bridge streams its values here as each CAN frame is seen (battery volts and amps, power in and out, the coolant inlets, the motors, the 12 V system, speed and more) with this car\'s upload token, which it already has: nothing to paste. The Stream Deck keys then follow the car within a fraction of a second. Kept in memory only: never stored, never in the history (the logs still upload as before), and never a position. Disabled, the server refuses it; a stream running when it is disabled ends at once.'),
+    control,
+    sold ? h('p', { class: 'setting-note' }, icon('lock', 'ico--sm'), ' This car is marked sold, and a sold car is not read: its live stream stays off.') : null));
+  }
+
+  async function setLive(on, input) {
+    const send = (extra = {}) => ctx.api.patch(`integrations/live-links/${enc(cid)}`, { stream: on, ...extra });
+    let got = null;
+    if (on) {
+      got = await askPassword(ctx, {
+        title: `Enable the live stream of ${car().name}?`,
+        submit: 'Enable',
+        intro: h('p', { class: 'note' }, 'The car\'s CAN Bridge then streams its values here with the car\'s upload token.'),
+        run: async (cred) => {
+          try { return await send({ confirm_password: cred.password, ...(cred.two_step ? { code: cred.two_step } : {}) }); } catch (e) {
+            if (e.code === 'wrong_password' || e.code === 'wrong_two_step' || e.status === 429) throw e;
+            flash(liveError(e), { kind: 'error' });
+            return null;
+          }
+        },
+      });
+    } else {
+      try { got = await send(); } catch (e) {
+        if (e?.name === 'AbortError') return;
+        flash(liveError(e), { kind: 'error' });
+      }
+    }
+    if (!ctx.alive()) return;
+    if (!got) { input.checked = !on; return; }
+    S.live = got;
+    keepFocus(liveSlot, paintLive);
+    flash(on ? `The live stream of ${car().name} is enabled.` : `The live stream of ${car().name} is disabled.`);
   }
 
   /* ---- Time zone */

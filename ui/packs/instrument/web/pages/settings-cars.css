@@ -138,3 +138,8 @@
 
 /* a key's Rename (can-key-name.js): on a phone the words line up with the name when the button wraps */
 :root[data-phone] .sc-dev > .key-rename { padding-inline: 0; }
+
+/* the Live stream switch of this car's CAN Bridge */
+.sc-live-row { display: flex; align-items: center; flex-wrap: wrap; gap: round(0.5rem, var(--e)) round(1.25rem, var(--e)); margin-top: round(0.75rem, var(--e)); }
+.sc-live-row .switch-row { margin-top: 0; padding: 0; justify-content: flex-start; }
+.sc-live .setting-note { margin: round(0.75rem, var(--e)) 0 0; }

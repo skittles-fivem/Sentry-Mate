@@ -159,6 +159,13 @@ async fn switch(
     body.only(&["stream", "confirm_password", "code"])?;
     let on = body.bool("stream")?.ok_or_else(|| ApiError::bad_input("stream", "Required: true or false."))?;
     if on {
+        // a sold car is not read (its stream would open nothing): it is not turned on, and the page says so
+        let sold = app
+            .blocking(move |app| Ok(app.service::<Engine>().is_ok_and(|e| engine::query::fleet::is_sold(&e, id))))
+            .await?;
+        if sold {
+            return Err(ApiError::conflict("car_sold", "A sold car is not read, so its live stream stays off."));
+        }
         let password = crate::accounts_admin::confirm_password(Some(&body), &headers)?;
         let code = crate::accounts_admin::confirm_code(Some(&body), &headers)?;
         let v2 = v.clone();

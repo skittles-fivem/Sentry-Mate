@@ -245,3 +245,30 @@ async fn an_older_live_links_token_and_the_file_of_the_links_open_nothing() {
     assert!(file.exists(), "the old file is left alone");
     assert_eq!(std::fs::read(&file).unwrap(), b"not a sealed file");
 }
+
+/// A sold car is not read, so its live stream cannot be turned on (409 `car_sold`, nothing saved); one that was on when
+/// the car was sold can still be turned off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sold_cars_live_stream_cannot_be_turned_on_but_can_be_turned_off() {
+    let p = port().await;
+    let mut admin = p.s.admin().await;
+    let r = admin.patch(&format!("{BASE}/c2"), json!({ "stream": true, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    for car in ["c2", "c3"] {
+        let sold = json!({ "version": 1, "sold": true, "sold_date": "2026-03-14" });
+        let r = admin.patch(&format!("/api/v1/cars/{car}"), sold).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+    }
+    // c3, sold, never on: refused, and nothing was saved
+    let r = admin.patch(&format!("{BASE}/c3"), json!({ "stream": true, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!((r.status, r.code().as_deref()), (409, Some("car_sold")), "{}", r.text());
+    assert_eq!(streams(&admin.get(BASE).await.json()), vec!["c2"]);
+    // c2, sold while on: still listed as on, and turned off
+    let r = admin.patch(&format!("{BASE}/c2"), json!({ "stream": false })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(streams(&r.json()), Vec::<String>::new());
+    // another car is not affected
+    let r = admin.patch(&format!("{BASE}/c1"), json!({ "stream": true, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(streams(&r.json()), vec!["c1"]);
+}

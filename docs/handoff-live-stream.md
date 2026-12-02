@@ -10,7 +10,7 @@ SMO's minute-long logs. Now the SMO streams the CAN frames those keys read, as i
 them in **RAM only**. They are never stored, never in the Now or the history, and the logs upload as before.
 
 - **SMO** (`log/LiveFeed.kt`): its own **Live link** setting (Servers → Live stream (Stream Deck)), separate from the
-  upload servers. Sentry Mate makes no live links any more (the Live feed switch and the car's upload token replace
+  upload servers. Sentry Mate makes no live links any more (the car's Live stream switch and its upload token replace
   them), so the app has to stream with the server's upload token: an app that still streams to a live link gets
   `401 bad_token`.
   - `GET /api/can/live` names the message ids to send.
@@ -19,8 +19,8 @@ them in **RAM only**. They are never stored, never in the Now or the history, an
   - Pinned TLS 1.3, token in the header, nothing written to storage.
   - "Live stream only on Wi-Fi" is off by default.
 - **Sentry Mate**:
-  - **Live feed** (Settings → Integrations, its own tab): each car's live stream switch, off by default; while on,
-    the car's upload token opens the stream.
+  - **Live stream** (Settings → Cars, the car's page, Uploads, tokens and keys): the car's live stream switch, off by
+    default and never on for a sold car; while on, the car's upload token opens the stream.
   - The upload port takes the live stream (`crates/ingest/src/live.rs`).
   - The engine's RAM-only live view (`crates/engine/src/live_can.rs`).
   - `engine::query::now::with_live` puts the live values over the Now by the Now's own rules: the charge word and
@@ -117,7 +117,7 @@ A separate server with its own data, so the owner's real Sentry Mate is not touc
    - In the SMO add the test server as an extra upload server (More upload servers, type Sentry Mate, address
      `https://<PC IP>:700/api/can/logs`, the token, the certificate SHA-256).
    - Wait for one log (about a minute).
-6. Settings → Integrations → **Live feed** → turn the car's live stream on (an app that streams with its upload
+6. Settings → Cars → the car → Uploads, tokens and keys → **Live stream** → turn the car's live stream on (an app that streams with its upload
    token needs nothing more).
 7. Settings → Integrations → **Stream Deck** → make a link for the car, and download the plugin (1.2.0.0).
 
@@ -145,7 +145,7 @@ stream with the upload token instead: Sentry Mate makes no live links any more).
   - Back in P: Parked, and the driving-only keys blank.
   - Plug in: Charging, charge power, time to full, still to add.
   - Charge complete: Parked, the charge figures blank.
-- Turn the car's live stream off (Settings → Integrations → Live feed, or in the app, or stop the server): within about 6 s the keys show the Now's values again.
+- Turn the car's live stream off (Settings → Cars → the car → Live stream, or in the app, or stop the server): within about 6 s the keys show the Now's values again.
 - Data use: the `live :` line shows bytes sent. If too much on mobile data, raise "Fastest per value" or tick "Live
   stream only on Wi-Fi".
 

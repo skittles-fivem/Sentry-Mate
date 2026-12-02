@@ -104,7 +104,7 @@ fn live_off() -> ApiError {
     ApiError::new(
         404,
         "live_off",
-        "This car's live stream is off: an admin turns it on in Settings, Integrations, Live feed.",
+        "This car's live stream is off: an admin turns it on in Settings: Cars, the car's CAN Bridge, Live stream.",
     )
 }
 
