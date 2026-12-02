@@ -358,6 +358,8 @@ impl Store {
             crate::Said::NoneOfOurs => (None, true),
             crate::Said::NotSaid => (None, false),
         };
+        // (a word, or a car worked out again, leaves no car found before it)
+        x.auto_car = None;
         self.write(&p, &l, &f)?;
         lock(&self.inner.summaries).insert(id.to_string(), self.summaries_of(id, &f.sessions));
         Ok(before)
@@ -380,6 +382,30 @@ impl Store {
             return Ok(false);
         }
         x.car = Some(car);
+        x.auto_car = None;
+        self.write(&p, &l, &f)?;
+        lock(&self.inner.summaries).insert(id.to_string(), self.summaries_of(id, &f.sessions));
+        Ok(true)
+    }
+
+    /// Writes down the car found for session `session` of connector `id` while it goes on ([`Session::auto_car`]), so
+    /// that a restart does not lose it. Not for a session an admin said a car for or one a car was kept for. Whether
+    /// it was written (not when it is the car noted already).
+    pub fn note_auto(&self, id: &str, session: u64, car: CarId) -> Result<bool, StoreError> {
+        if !id_ok(id) {
+            return Err(StoreError::NotFound);
+        }
+        let _g = lock(&self.inner.lock);
+        if !self.file()?.items.iter().any(|c| c.id == id) {
+            return Err(StoreError::NotFound);
+        }
+        let (p, l) = self.sessions_path(id);
+        let mut f: SessionsFile = self.read(&p, &l)?;
+        let x = f.sessions.iter_mut().find(|x| x.id == session).ok_or(StoreError::NotFound)?;
+        if x.assigned || x.car.is_some() || x.auto_car == Some(car) {
+            return Ok(false);
+        }
+        x.auto_car = Some(car);
         self.write(&p, &l, &f)?;
         lock(&self.inner.summaries).insert(id.to_string(), self.summaries_of(id, &f.sessions));
         Ok(true)
@@ -415,11 +441,14 @@ impl Store {
         let mut f: SessionsFile = self.read(&p, &l)?;
         match f.sessions.iter_mut().find(|x| x.id == s.id) {
             Some(x) => {
-                // an admin's word on the car stays (the poller's copy of an open session does not carry it)
+                // an admin's word on the car stays (the poller's copy of an open session does not carry it), and so
+                // does the car found while it went on
                 let (car, assigned) = if s.assigned { (s.car, true) } else { (x.car, x.assigned) };
+                let auto_car = s.auto_car.or(x.auto_car);
                 *x = s.clone();
                 x.car = car;
                 x.assigned = assigned;
+                x.auto_car = auto_car;
             }
             None => {
                 f.sessions.push(s.clone());

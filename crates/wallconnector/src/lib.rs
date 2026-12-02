@@ -374,12 +374,11 @@ impl Service {
         if let Some(open) = self.status(id).session
             && let Some(s) = all.iter_mut().find(|s| s.id == open.id)
         {
-            let (car, assigned) = (s.car, s.assigned);
+            let said = (s.car, s.assigned, s.auto_car);
             // (the open one is read for the part number like the saved ones: it may be one saved by the version before)
             *s = self.open_as_read(&conn, open);
-            if assigned {
-                (s.car, s.assigned) = (car, true);
-            }
+            // (the poller's copy carries no car: the saved one has the word, the car kept and the car found)
+            (s.car, s.assigned, s.auto_car) = said;
         }
         all.reverse();
         Ok(all)
@@ -416,7 +415,14 @@ impl Service {
         Ok(self.inner.store.remember(id, session, car)?)
     }
 
-    /// One session with its curve (`id` its start time).
+    /// Notes the car found for the session going on ([`Store::note_auto`]): the server's upkeep does it, so that a
+    /// restart does not lose it. Whether it was written.
+    pub fn note_auto(&self, id: &str, session: u64, car: CarId) -> Result<bool, ServiceError> {
+        Ok(self.inner.store.note_auto(id, session, car)?)
+    }
+
+    /// One session with its curve (`id` its start time), with the car as the list gives it (the word, the car kept,
+    /// the car found).
     pub fn session(&self, connector: &str, id: u64) -> Result<Session, ServiceError> {
         let conn = self.inner.store.get(connector)?;
         // as saved: the open session's totals (as the poller goes on from the saved one) are read for the part number
@@ -429,9 +435,11 @@ impl Service {
             .find(|s| s.id == id)
             .ok_or(ServiceError::NotFound)?;
         if let Some(open) = self.status(connector).session.filter(|o| o.id == id) {
-            let points = std::mem::take(&mut s.points);
+            let (points, said) = (std::mem::take(&mut s.points), (s.car, s.assigned, s.auto_car));
             s = open;
             s.points = points;
+            // (the poller's copy of the open session carries no car: the saved one does)
+            (s.car, s.assigned, s.auto_car) = said;
         }
         Ok(s.for_market(conn.session_market()))
     }

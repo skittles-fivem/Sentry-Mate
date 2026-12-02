@@ -99,6 +99,11 @@ pub struct Session {
     pub car: Option<model::CarId>,
     #[serde(default)]
     pub assigned: bool,
+    /// The car found for the session while it goes on (never an admin's word, never the car kept once it ended):
+    /// written by the server's upkeep ([`crate::Store::note_auto`]) so that a restart does not lose it, and used as
+    /// the car again only when the cars' charges and live values tell none (better evidence changes it).
+    #[serde(default)]
+    pub auto_car: Option<model::CarId>,
     #[serde(default)]
     pub points: Vec<Point>,
     // sums for the averages (kept so an open session reloaded after a restart goes on with them)
@@ -377,12 +382,13 @@ pub struct Builder {
 
 impl Builder {
     /// The builder of `connector`, going on with `open` (its open session, reloaded after a restart). The car an
-    /// admin said is left out of the builder's copy: the poller writes only what it reads, so it never puts back an
-    /// old word over a later one (the store keeps the word, [`crate::Store::put_session`]).
+    /// admin said and the car found are left out of the builder's copy: the poller writes only what it reads, so it
+    /// never puts back an old word over a later one (the store keeps them, [`crate::Store::put_session`]).
     pub fn new(connector: &str, open: Option<Session>) -> Builder {
         let open = open.filter(Session::is_open).map(|mut s| {
             s.car = None;
             s.assigned = false;
+            s.auto_car = None;
             s
         });
         Builder { connector: connector.to_string(), open, market: Market::Unknown }
@@ -816,6 +822,21 @@ mod tests {
         (bare.phases, bare.power_peak_kw) = (Some(3), Some(15.0));
         let read = bare.for_market(Market::NorthAmerica);
         assert_eq!((read.phases, read.power_peak_kw), (Some(1), Some(15.0)));
+    }
+
+    #[test]
+    fn a_builder_goes_on_from_an_open_session_without_any_car() {
+        // the poller writes what it reads: the word, the car and the car found are the store's, never put back
+        let mut open = Session::start("wc1", 1000);
+        (open.car, open.assigned, open.auto_car) = (Some(3), true, Some(4));
+        let b = Builder::new("wc1", Some(open.clone()));
+        let kept = b.open().unwrap();
+        assert_eq!((kept.car, kept.assigned, kept.auto_car), (None, false, None));
+        assert_eq!((kept.id, kept.start_ms), (open.id, open.start_ms));
+        // a session saved before the field existed reads as one with no car found
+        let old: Session =
+            serde_json::from_str(r#"{"id": 5, "connector": "wc1", "start_ms": 5, "last_ms": 5}"#).unwrap();
+        assert_eq!(old.auto_car, None);
     }
 
     #[test]

@@ -368,7 +368,14 @@ impl Poller {
                 self.shared.wake.notified().await;
                 continue;
             }
+            let restored = builder.is_none();
             let b = builder.get_or_insert_with(|| self.builder());
+            if restored {
+                // the session the store held open is the connector's until a reading says otherwise: it is the
+                // session going on from the start (before the first good read), so what tells its car (the cars
+                // charging now) can already be laid over it
+                lock(&self.shared.status).session = b.open().map(Session::summary);
+            }
             // (the part number is read after the first vitals, so a new connector's first readings are counted by
             // the voltages alone)
             b.set_market(c.market());

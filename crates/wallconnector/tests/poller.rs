@@ -302,7 +302,8 @@ async fn a_restart_goes_on_with_the_open_session_unless_another_plug_in_came_in_
     });
     let s3 = Service::new(&data, v, options(fake.port));
     s3.start();
-    assert!(until(|| s3.status(&c.id).session.is_some_and(|x| x.start_ms != started)).await);
+    // (the session loaded from the store is the status's before the first read: the new one is told by its start)
+    assert!(until(|| s3.status(&c.id).session.is_some_and(|x| x.start_ms > hour_ago)).await);
     let log = s3.sessions(&c.id).unwrap();
     let old = log.iter().find(|x| x.id == open.id).unwrap();
     assert_eq!(old.end_ms, Some(hour_ago), "ended at its last reading, not when the server came back");
@@ -310,6 +311,59 @@ async fn a_restart_goes_on_with_the_open_session_unless_another_plug_in_came_in_
     assert!(new.start_ms > hour_ago);
     assert_eq!(new.energy_wh, Some(200.0), "a minute in: the count is the new session's");
     s3.stop();
+}
+
+/// The car found for the session going on is kept over the poller's own writes and a restart, and is the list's and
+/// the detail's both (the poller's copy of an open session carries no car); an admin's word wins and drops it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_keeps_the_car_found_for_the_open_session_and_the_detail_shows_it() {
+    let fake = start(Scene { plugged: true, charging: true, session_wh: 800.0, ..Scene::default() }).await;
+    let (_t, data, v) = vault();
+    let s = Service::new(&data, v.clone(), options(fake.port));
+    s.start();
+    let c = s.add(draft("Garage")).unwrap();
+    assert!(until(|| s.status(&c.id).session.is_some()).await);
+    let started = s.status(&c.id).session.unwrap().start_ms;
+    // the server's upkeep found car 4 for it
+    assert!(s.note_auto(&c.id, started, 4).unwrap());
+    assert!(!s.note_auto(&c.id, started, 4).unwrap(), "it was noted already");
+    // the poller goes on writing (its saves, then its stop) and never takes it back
+    let wrote = s.status(&c.id).session.unwrap().last_ms;
+    assert!(until(|| s.status(&c.id).session.is_some_and(|x| x.last_ms > wrote)).await);
+    s.stop();
+    let listed = s.sessions(&c.id).unwrap().into_iter().find(|x| x.id == started).unwrap();
+    assert_eq!((listed.car, listed.assigned, listed.auto_car), (None, false, Some(4)));
+
+    // the server comes back while the connector does not answer: its open session is the status's from the start (the
+    // cars charging now can be laid over it before a first read), and the poller's copy carries no car
+    fake.set(|x| x.mode = Mode::Silent);
+    let s2 = Service::new(&data, v.clone(), options(fake.port));
+    s2.start();
+    assert!(until(|| s2.status(&c.id).session.is_some()).await);
+    let st = s2.status(&c.id);
+    assert!(st.vitals.is_none(), "nothing was read yet");
+    let open = st.session.unwrap();
+    assert_eq!((open.id, open.car, open.assigned, open.auto_car), (started, None, false, None));
+    // the list and the detail both say the car found
+    let listed = s2.sessions(&c.id).unwrap().into_iter().find(|x| x.id == started).unwrap();
+    let one = s2.session(&c.id, started).unwrap();
+    for x in [&listed, &one] {
+        assert_eq!((x.car, x.assigned, x.auto_car), (None, false, Some(4)), "{x:?}");
+    }
+    assert!(!one.points.is_empty(), "the detail has its curve");
+
+    // an admin's word shows in both, drops the car found, and nothing is noted over it
+    s2.store().assign(&c.id, started, Some(5)).unwrap();
+    let listed = s2.sessions(&c.id).unwrap().into_iter().find(|x| x.id == started).unwrap();
+    let one = s2.session(&c.id, started).unwrap();
+    for x in [&listed, &one] {
+        assert_eq!((x.car, x.assigned, x.auto_car), (Some(5), true, None), "{x:?}");
+    }
+    assert!(!s2.note_auto(&c.id, started, 6).unwrap());
+    // taking the word back leaves no car found: it is worked out again
+    s2.store().assign(&c.id, started, None).unwrap();
+    assert!(s2.note_auto(&c.id, started, 6).unwrap());
+    s2.stop();
 }
 
 #[test]
