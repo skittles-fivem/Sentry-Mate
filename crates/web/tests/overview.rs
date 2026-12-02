@@ -457,6 +457,63 @@ async fn a_can_bridge_s_errors_found_in_a_later_hour_are_put_on_the_hours_the_lo
     assert_eq!(smo["day"]["success_pct"], json!(75.0), "{smo}");
 }
 
+/// The kinds of the errors a look puts on the hours the logs arrived in go to the same hours as the errors, so the day's
+/// errors and its kinds always match: logs that arrived 30 hours ago (outside the day) and were left out now are the
+/// week's errors and kinds, never the day's kinds with no day's errors; and over two hours, each hour's kinds are as
+/// many as its errors.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_can_bridge_s_kinds_of_errors_found_in_a_later_hour_go_with_the_errors() {
+    let t = setup_with(true).await;
+    let mut admin = t.s.admin().await;
+    let key = "k0000000000000001";
+    let c = t.tokens.as_ref().unwrap().contacts();
+    let app = &t.s.app;
+    let now = app.now();
+    let h0 = now - now % HOUR_MS;
+    // 5 logs arrived 30 hours ago and 2 an hour ago; nothing since
+    for (ago, n) in [(30u64, 5u64), (1, 2)] {
+        for i in 0..n {
+            c.log_arrived_at(key, h0 - ago * HOUR_MS + 1_000 + i);
+        }
+    }
+    web::resources::overview::upkeep(app);
+
+    // the engine works through them and leaves 3 out: 2 failed their check, 1 could not be signed
+    let mut m = engine::records::CarMeta { decoded: 4, holes: 3, ..Default::default() };
+    m.holes_by.insert("failed_check".into(), 2);
+    m.holes_by.insert("could_not_sign".into(), 1);
+    engine::records::put_car_meta(t._engine.db(), 1, &m).unwrap();
+    web::resources::overview::upkeep(app);
+
+    // the kinds are dealt out with the errors, newest hour first, in their order (could_not_sign, failed_check): the 2
+    // errors of the hour before are could_not_sign and one failed_check, the one of 30 hours ago the other failed_check
+    assert_eq!(app.overview.sum("smo:c1", h0 - HOUR_MS, h0 - 1), (2, 0, 2));
+    assert_eq!(app.overview.sum("smo:c1", h0 - 30 * HOUR_MS, h0 - 29 * HOUR_MS - 1), (5, 4, 1));
+    let smo = conn(&overview(&mut admin).await, "smo:c1");
+    assert_eq!(
+        (smo["day"]["count"].clone(), smo["day"]["errors"].clone()),
+        (json!(2), json!(2)),
+        "the day has the 2 of the hour before: {smo}"
+    );
+    assert_eq!(
+        smo["day"]["by_kind"],
+        json!([
+            { "kind": "could_not_sign", "count": 1, "link": "/cars/c1/health#unsigned-logs" },
+            { "kind": "failed_check", "count": 1, "link": "/cars/c1/health" },
+        ]),
+        "the day's kinds are the day's errors, no more and no less: {smo}"
+    );
+    assert_eq!(smo["week"]["errors"], json!(3), "{smo}");
+    assert_eq!(
+        smo["week"]["by_kind"],
+        json!([
+            { "kind": "failed_check", "count": 2, "link": "/cars/c1/health" },
+            { "kind": "could_not_sign", "count": 1, "link": "/cars/c1/health#unsigned-logs" },
+        ]),
+        "no unknown row: {smo}"
+    );
+}
+
 /// A car marked sold has no CAN Bridge row (no state, count or problem on the Connections table), so a quiet bridge
 /// of a sold car is no open problem; a car marked not sold has its row again.
 #[tokio::test(flavor = "multi_thread")]

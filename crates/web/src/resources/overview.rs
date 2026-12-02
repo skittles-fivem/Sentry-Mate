@@ -24,7 +24,8 @@
 //! worked on, and the 24 hour chart shows when the logs came. The logs left out are the errors; the server does not
 //! know when each arrived, so each look puts the ones it found on the newest hours (up to now) with logs that are not
 //! errors yet, and the tries stay the logs that arrived (tries, ok and errors add up over any span; only errors with no
-//! log of the week to blame add tries of their own, in the hour they were found). (Without upload tokens, the logs worked on are the tries, as the other connections' counters grow.) The
+//! log of the week to blame add tries of their own, in the hour they were found); the kinds of those errors go to the
+//! same hours as the errors, so an hour's errors and its kinds match over any span. (Without upload tokens, the logs worked on are the tries, as the other connections' counters grow.) The
 //! looks are not left to the pages: the server's upkeep makes one every minute ([`upkeep`]) whether a page is open or
 //! not. A car marked sold has no row (nothing to say about a car that is not in use); its counters age out as any do.
 //!
@@ -1133,6 +1134,8 @@ impl Tracker {
             };
             // the errors found by this look of a row whose tries are the logs that arrived (placed below)
             let mut found = 0;
+            // the kinds of those errors: they go to the hours the errors do (see below)
+            let mut found_kinds: Vec<(String, u64)> = Vec::new();
             if let Some(old) = before {
                 let (count, errors) = r.reading.since(&old);
                 let expected = r.reading.expected_since(&old);
@@ -1149,15 +1152,16 @@ impl Tracker {
                     if r.arrivals.is_some() {
                         // the tries are the arrivals', never added here: the errors go to the hours the logs arrived in
                         found = errors;
+                        found_kinds = kinds;
                     } else {
                         b.count += count;
                         b.errors += errors;
                         b.ok += count - errors;
+                        for (k, n) in kinds {
+                            *b.kinds.entry(k).or_default() += n;
+                        }
                     }
                     b.expected += expected;
-                    for (k, n) in kinds {
-                        *b.kinds.entry(k).or_default() += n;
-                    }
                     st.dirty = true;
                 }
             }
@@ -1179,6 +1183,8 @@ impl Tracker {
                     }
                 }
                 let mut left = found;
+                // (hour, errors put on it), newest first
+                let mut placed: Vec<(u64, u64)> = Vec::new();
                 for (h, b) in hours.range_mut(..=hour).rev() {
                     if left == 0 {
                         break;
@@ -1191,6 +1197,7 @@ impl Tracker {
                         b.errors += take;
                         b.ok = b.ok.saturating_sub(take);
                         left -= take;
+                        placed.push((*h, take));
                         changed = true;
                     }
                 }
@@ -1200,6 +1207,37 @@ impl Tracker {
                     b.errors += left;
                     b.count = b.count.max(b.errors);
                     b.ok = b.count - b.errors;
+                    match placed.iter_mut().find(|(h, _)| *h == hour) {
+                        Some((_, n)) => *n += left,
+                        None => placed.push((hour, left)),
+                    }
+                    changed = true;
+                }
+                // the kinds of the errors go with them: each hour gets as many kinds as the errors it took (dealt out
+                // in the kinds' order, newest hour first), so an hour's kinds and its errors match over any span; kinds
+                // beyond the errors found (or with none found) are the newest placed hour's, or the current hour's
+                if !found_kinds.is_empty() {
+                    let mut kinds = found_kinds.into_iter().peekable();
+                    let mut given = 0;
+                    for (h, took) in &placed {
+                        let mut need = *took;
+                        while need > 0 {
+                            let Some((k, n)) = kinds.peek() else { break };
+                            let m = (*n - given).min(need);
+                            *hours.entry(*h).or_default().kinds.entry(k.clone()).or_default() += m;
+                            need -= m;
+                            given += m;
+                            if given == *n {
+                                kinds.next();
+                                given = 0;
+                            }
+                        }
+                    }
+                    let rest_hour = placed.first().map_or(hour, |(h, _)| *h);
+                    for (k, n) in kinds {
+                        *hours.entry(rest_hour).or_default().kinds.entry(k).or_default() += n - given;
+                        given = 0;
+                    }
                     changed = true;
                 }
                 st.dirty |= changed;
