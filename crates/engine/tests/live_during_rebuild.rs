@@ -1197,7 +1197,10 @@ fn live_log_beats_bulk_import() {
         let car = the_car(&k);
         let e = k.engine.clone();
         let bulk = Judge::new(k.store.clone()).on_judged(e.bulk_listener());
-        // a backlog of 60 older logs from the day before, then a new log
+        // a backlog of 60 older logs from the day before, then a new log; each log's work takes a while (the car
+        // held), so the backlog still waits when the new log comes: the lane works on a log far faster than the test
+        // makes and uploads one, and would else have done them all by then
+        e.lane_log_pause_for_tests(200);
         let old: Vec<String> = {
             let mut v = Vec::new();
             for i in 0..60u64 {
@@ -1218,7 +1221,9 @@ fn live_log_beats_bulk_import() {
         let bulk_done = decoded_names(&e, car).iter().filter(|n| old.contains(n)).count();
         eprintln!("the live log went in with {bulk_done} of {} imported logs done", old.len());
         assert!(bulk_done < old.len(), "the live log waited for the whole import");
+        e.lane_log_pause_for_tests(0);
         e.idle().await;
+        assert_eq!(decoded_names(&e, car).iter().filter(|n| old.contains(n)).count(), old.len());
     });
 }
 
