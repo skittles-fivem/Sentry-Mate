@@ -23,6 +23,8 @@ pub const NS: &str = "vehicle";
 const DAYS: usize = 3;
 /// Logs of one day decoded at most (newest first).
 const LOGS_PER_DAY: usize = 2;
+/// Record days looked back at most for the day a wheel code began, once, as its record is written ([`looked_back`]).
+const LOOK_BACK_DAYS: u32 = 60;
 /// Bytes of lines read of one log at most (the configuration pages come every few seconds).
 const LOG_BYTES: u64 = 64 << 20;
 
@@ -110,6 +112,18 @@ pub(crate) fn can_build(e: &Engine, c: &Car) -> QResult<CanBuild> {
         }
     }
     if let Some(w) = next_wheel_code(wheel_code(e, c.id)?, &wheel_days) {
+        // the code's first day among the car's stored days before those read, once, as the record is written (the
+        // days read may all send it already, as on the first build: their oldest is not the day it changed)
+        let newest = wheel_days.first().map_or(0, |d| d.0);
+        let oldest = wheel_days.last().map_or(0, |d| d.0);
+        let older: Vec<u32> = meta
+            .days
+            .iter()
+            .rev()
+            .copied()
+            .filter(|&d| d < oldest && d.saturating_add(LOOK_BACK_DAYS) >= newest)
+            .collect();
+        let w = looked_back(w, &wheel_days, &older, |d| Ok(day_build(e, c, d)?.and_then(|b| b.wheel_type)))?;
         records::put(e.db(), NS, &wheel_code_key(c.id), &w)?;
     }
     can.vin_via = c.vin.as_ref().map(|v| v.via).filter(|v| matches!(v, 0x405 | 0x508));
@@ -145,6 +159,33 @@ fn next_wheel_code(kept: Option<WheelCode>, days: &[(u32, Option<u32>)]) -> Opti
         Some(k) => Some(WheelCode { code, first_seen_day: first, previous_code: before.or(Some(k.code)) }),
         None => Some(WheelCode { code, first_seen_day: first, previous_code: before }),
     }
+}
+
+/// The wheel setting's record `w` about to be written from the days read (`days`, newest first), with the day its
+/// code began found among the car's stored days before them (`older`, newest first, at most [`LOOK_BACK_DAYS`] before
+/// the newest day read; `code_of` a day's `GTW_wheelType`) when the days read show no other code: the oldest day that
+/// sends it with no other code between, and the code before it where an older day sends one. Days that send no code
+/// are passed over.
+fn looked_back(
+    mut w: WheelCode,
+    days: &[(u32, Option<u32>)],
+    older: &[u32],
+    mut code_of: impl FnMut(u32) -> QResult<Option<u32>>,
+) -> QResult<WheelCode> {
+    if days.iter().any(|&(_, c)| c.is_some_and(|c| c != w.code)) {
+        return Ok(w);
+    }
+    for &d in older {
+        match code_of(d)? {
+            Some(c) if c == w.code => w.first_seen_day = d,
+            Some(c) => {
+                w.previous_code = Some(c);
+                break;
+            }
+            None => {}
+        }
+    }
+    Ok(w)
 }
 
 fn import_key(car: CarId) -> String {
@@ -216,5 +257,52 @@ mod tests {
             next_wheel_code(None, &[(9, Some(37)), (8, Some(37)), (7, Some(16))]),
             Some(WheelCode { code: 37, first_seen_day: 8, previous_code: Some(16) })
         );
+    }
+
+    /// The record `can_build` writes on its first build on `newest`, of a car whose stored days `1..=newest` send
+    /// `code(day)` (`None`: no reading that day): the newest [`DAYS`] read, then the days before looked back at.
+    fn first_build(newest: u32, code: impl Fn(u32) -> Option<u32>) -> (WheelCode, Vec<u32>) {
+        let days: Vec<(u32, Option<u32>)> = (1..=newest).rev().take(DAYS).map(|d| (d, code(d))).collect();
+        let w = next_wheel_code(None, &days).unwrap();
+        let oldest = days.last().unwrap().0;
+        let older: Vec<u32> = (1..oldest).rev().filter(|&d| d + LOOK_BACK_DAYS >= newest).collect();
+        let mut asked = Vec::new();
+        let w = looked_back(w, &days, &older, |d| {
+            asked.push(d);
+            Ok(code(d))
+        })
+        .unwrap();
+        (w, asked)
+    }
+
+    #[test]
+    fn the_first_build_finds_the_day_the_wheel_code_changed_before_the_days_it_reads() {
+        // code 16 to day 10, 37 from day 11 (a day with no reading on day 14), first built on day 30: the days read
+        // (28-30) all send 37, and the change is found on day 11, the days before it no longer read
+        let (w, asked) = first_build(30, |d| {
+            if d == 14 {
+                None
+            } else if d <= 10 {
+                Some(16)
+            } else {
+                Some(37)
+            }
+        });
+        assert_eq!(w, WheelCode { code: 37, first_seen_day: 11, previous_code: Some(16) });
+        assert_eq!(asked.last(), Some(&10), "{asked:?}");
+        // changed yesterday (day 29, from 16): the days read show it, nothing older is read
+        let (w, asked) = first_build(30, |d| Some(if d >= 29 { 37 } else { 16 }));
+        assert_eq!(w, WheelCode { code: 37, first_seen_day: 29, previous_code: Some(16) });
+        assert!(asked.is_empty(), "{asked:?}");
+        // the same code as far back as it looks: its first day the oldest looked at, no code before it
+        let (w, asked) = first_build(100, |_| Some(37));
+        assert_eq!(w, WheelCode { code: 37, first_seen_day: 40, previous_code: None });
+        assert_eq!((asked.first(), asked.last(), asked.len()), (Some(&97), Some(&40), 58));
+        // a change found late, from a record kept: the day it began, not the oldest day read
+        let kept = Some(WheelCode { code: 16, first_seen_day: 1, previous_code: None });
+        let days = [(30, Some(37)), (29, Some(37)), (28, Some(37))];
+        let w = next_wheel_code(kept, &days).unwrap();
+        let w = looked_back(w, &days, &[27, 26, 25, 24], |d| Ok(Some(if d >= 26 { 37 } else { 16 }))).unwrap();
+        assert_eq!(w, WheelCode { code: 37, first_seen_day: 26, previous_code: Some(16) });
     }
 }
