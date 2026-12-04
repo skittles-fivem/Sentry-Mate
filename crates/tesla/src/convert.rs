@@ -104,6 +104,16 @@ fn mi(x: Option<f64>) -> Option<f64> {
 }
 
 /// A window's position number (0 closed, anything else open, partly or fully): whether it is open.
+/// The charger's volts or amps the API sent (`x`) while the car charges, 0 while it does not, none while that is not
+/// known.
+fn charger(charging: Option<bool>, x: Option<f64>) -> Option<f64> {
+    match charging {
+        Some(true) => x,
+        Some(false) => Some(0.0),
+        None => None,
+    }
+}
+
 fn window(v: &Value, key: &str) -> Option<bool> {
     let x = v.get("vehicle_state")?.get(key)?;
     x.as_f64().filter(|n| n.is_finite()).map(|n| n != 0.0).or_else(|| x.as_bool())
@@ -184,8 +194,10 @@ pub fn reading(v: &Value, now_ms: u64) -> Reading {
             _ => None,
         },
         charge_power_kw: if charging == Some(true) { f(v, "charge_state", "charger_power") } else { None },
-        charger_voltage_v: if charging == Some(true) { f(v, "charge_state", "charger_voltage") } else { None },
-        charger_current_a: if charging == Some(true) { f(v, "charge_state", "charger_actual_current") } else { None },
+        // not charging: the charger's volts and amps are 0 (not missing, which would keep a charge's last ones in the
+        // Now and MQTT); unknown while the charging state is
+        charger_voltage_v: charger(charging, f(v, "charge_state", "charger_voltage")),
+        charger_current_a: charger(charging, f(v, "charge_state", "charger_actual_current")),
         tpms_bar,
         // the API names each tyre's wheel
         extra: model::SampleExtra {
@@ -375,6 +387,22 @@ mod tests {
         // not charging: no phases in use
         let v = json!({"charge_state": {"charging_state": "Complete", "charger_phases": 2}});
         assert_eq!(reading(&v, 5).sample.extra.charger_phases, None);
+    }
+
+    #[test]
+    fn a_car_not_charging_sends_zero_charger_volts_and_amps() {
+        // the charge over (the API still names the volts and amps of its end): 0, so a charge's last ones are not
+        // kept in the Now and MQTT
+        for state in ["Complete", "Disconnected", "Stopped"] {
+            let v =
+                json!({"charge_state": {"charging_state": state, "charger_voltage": 2, "charger_actual_current": 1}});
+            let s = reading(&v, 5).sample;
+            assert_eq!((s.charger_voltage_v, s.charger_current_a), (Some(0.0), Some(0.0)), "{state}");
+        }
+        // the charging state not known: neither is known
+        let v = json!({"charge_state": {"charger_voltage": 230, "charger_actual_current": 16}});
+        let s = reading(&v, 5).sample;
+        assert_eq!((s.charger_voltage_v, s.charger_current_a), (None, None));
     }
 
     #[test]

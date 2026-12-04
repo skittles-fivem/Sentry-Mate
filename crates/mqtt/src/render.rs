@@ -1163,6 +1163,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_charge_ended_publishes_zero_charger_volts_and_amps() {
+        // made-up values: charging, then the charge over, as the Tesla API alone gives it (0 V and 0 A, not missing)
+        let l = layout(false, Units::default());
+        let mut n = parked(5);
+        n.sample.charger_voltage_v = Some(229.6);
+        n.sample.charger_current_a = Some(15.96);
+        let msgs = now_messages(&l, &n, None);
+        assert_eq!(
+            (payload(&msgs, "charger_voltage"), payload(&msgs, "charger_current")),
+            (Some("230".into()), Some("16".into()))
+        );
+        n.sample.charger_voltage_v = Some(0.0);
+        n.sample.charger_current_a = Some(0.0);
+        let msgs = now_messages(&l, &n, None);
+        assert_eq!(
+            (payload(&msgs, "charger_voltage"), payload(&msgs, "charger_current")),
+            (Some("0".into()), Some("0".into())),
+            "published, so the charge's last values do not stay"
+        );
+        // (missing, nothing is published: the broker would keep the charge's last values)
+        n.sample.charger_voltage_v = None;
+        n.sample.charger_current_a = None;
+        let msgs = now_messages(&l, &n, None);
+        assert_eq!((payload(&msgs, "charger_voltage"), payload(&msgs, "charger_current")), (None, None));
+    }
+
+    #[test]
     fn numbers() {
         assert_eq!(round(0.1 + 0.2, 1), Some(0.3));
         assert_eq!(round(-0.04, 1), Some(0.0));
