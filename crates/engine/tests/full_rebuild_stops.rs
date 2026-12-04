@@ -1638,6 +1638,41 @@ fn the_rest_of_a_long_noted_window_is_planned_over_all_of_it_and_a_few_times_at_
     });
 }
 
+/// A long window of the car's logs noted to rebuild, built by the car's lane (as during a full rebuild of the car), a
+/// slice a turn (here each slice taking longer than a turn's budget, the car held): the lane carries the window and its
+/// plan of the GPS fixes from turn to turn, so the window is planned once, not once a turn (each plan reading all of
+/// the window again).
+#[test]
+fn a_long_noted_window_the_lane_builds_a_slice_a_turn_is_planned_once() {
+    let rt = rt();
+    rt.block_on(async {
+        // (slices of eight hours: a dozen or so over the four days)
+        let k = kit_with(Options { workers: 2, noted_slice_ms: 8 * 3_600_000, ..Options::default() });
+        let car = four_days_noted(&k, |_| false).await;
+        let e = k.engine.clone();
+        // (the same four days noted as the car's logs' windows, not as its API data)
+        let api = k.db.kv().get("engine", &format!("car/{car}/api_dirty")).unwrap().unwrap();
+        set_api_noted(&k, car, &[]);
+        k.db.kv().put("engine", &format!("car/{car}/dirty"), &api).unwrap();
+        e.window_plans_for_tests(car);
+        let pieces = e.noted_spans_for_tests();
+        // (each slice longer than a turn's budget: the lane's turn ends after it)
+        e.noted_spans_pause_for_tests(300);
+        e.lane_dirty_for_tests(car);
+        e.idle().await;
+        e.noted_spans_pause_for_tests(0);
+        let built = e.noted_spans_for_tests() - pieces;
+        let plans = e.window_plans_for_tests(car);
+        assert!(built >= 5, "the window was built in {built} pieces");
+        assert!(!plans.is_empty(), "the window was never planned");
+        assert_eq!(plans.len(), 1, "planned {} times over {built} slices: {plans:?}", plans.len());
+        let dirty = k.db.kv().get("engine", &format!("car/{car}/dirty")).unwrap();
+        let dirty: Vec<(u64, u64)> = dirty.map_or_else(Vec::new, |v| serde_json::from_slice(&v).unwrap());
+        assert!(dirty.is_empty(), "the note was left: {dirty:?}");
+        assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+    });
+}
+
 /// A long noted window whose build stops after its first slice (a restart): the rest is built by the next start as
 /// the window's, its GPS fixes planned over all of it from its start, so the far fixes of its first day are the run
 /// left out as when the window is built whole (planned over the rest alone, they are not in it, and its word and
