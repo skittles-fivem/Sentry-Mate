@@ -713,3 +713,102 @@ async fn measure_owner_gps_fit() {
         std::fs::write(f, format!("{}\n{}", serde_json::to_string_pretty(&o).unwrap(), o.text())).unwrap();
     }
 }
+
+/// Several cars' new logs pushed to the engine together, as when the server has been away and every car's logger
+/// uploads its day at once (docs/plans/performance.md): the cars' lanes work side by side, and the rate is what they
+/// do together. Each car has the owner's shape of logs (3 s of frames every 69 s of a car in sentry mode: about 1,250
+/// a day), or longer logs of a car that sleeps with `PERF_LIGHT=1`.
+///
+/// `PERF_CARS=8 PERF_DAYS=1 cargo test --release -p sentry-mate measure_cars_together -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement by hand: cargo test --release -p sentry-mate measure_cars_together -- --ignored --nocapture"]
+async fn measure_cars_together() {
+    let cars: u32 = std::env::var("PERF_CARS").ok().and_then(|d| d.parse().ok()).unwrap_or(8);
+    let days: u32 = std::env::var("PERF_DAYS").ok().and_then(|d| d.parse().ok()).unwrap_or(1);
+    let tmp = tempfile::tempdir().unwrap();
+    let (data, keys) = (tmp.path().join("data"), tmp.path().join("keys"));
+    std::fs::create_dir_all(&data).unwrap();
+    let (v, _) = Vault::create(&data, &keys, Kdf::FAST_FOR_TESTS).unwrap();
+    let v = Arc::new(v);
+    // every car's logs made first, then put in in time order across the cars (each car's in its own order)
+    let t = Instant::now();
+    let mut logs: Vec<(u64, u32, synth::LogFile)> = Vec::new();
+    let owner = std::env::var_os("PERF_LIGHT").is_none();
+    let mut keys = Vec::new();
+    for s in synth::fleet(7, cars, days) {
+        keys.push(s.vehicle_key());
+        let s = s.rates(synth::Rates::Light).with_trouble(false);
+        let s = if owner { s.stays_awake(true).snippets(69_000, 3_000) } else { s };
+        for (i, log) in s.logs().enumerate() {
+            logs.push((i as u64, s.car, log));
+        }
+    }
+    logs.sort_by_key(|(i, car, _)| (*i, *car));
+    println!("cars together: {cars} cars, {days} days, {} logs made in {:.1} s", logs.len(), t.elapsed().as_secs_f64());
+    let store = Store::new(can_dir(&data), v.clone());
+    let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+    let o = engine::Options { new_keys: engine::NewKeys::NewCar, ..engine::Options::default() };
+    let e = engine::Engine::new(db, store.clone(), o);
+    e.start().unwrap();
+    let judge = Judge::new(store.clone()).on_judged(e.listener());
+    let gate = gate::Gate::memory();
+    let enter = || -> Result<gate::Pass, Box<dyn std::error::Error>> { Ok(gate.enter(GATE_WAIT)?) };
+    // each car's first log makes the car; then every car is held while the rest is put in, so the cars' days wait
+    // in their lanes whole and are worked on together once they are let go (not as fast as they are put in)
+    let n = logs.len();
+    let mut logs = logs.into_iter().peekable();
+    while let Some((_, _, log)) = logs.next_if(|(i, _, _)| *i == 0) {
+        seed::put(&store, &judge, &enter, &log.name, &log.bytes).await.unwrap();
+        seed::put(&store, &judge, &enter, &log.sidecar_name(), &log.sidecar_bytes()).await.unwrap();
+    }
+    e.idle().await;
+    let ids = e.db().car_ids().unwrap();
+    assert_eq!(ids.len(), cars as usize);
+    const HOLD: std::time::Duration = std::time::Duration::from_secs(90);
+    let held: Vec<_> = ids
+        .iter()
+        .map(|&car| {
+            let e = e.clone();
+            std::thread::spawn(move || e.hold_car_lock_for_tests(car, HOLD))
+        })
+        .collect();
+    while !ids.iter().all(|&c| e.car_lock_held_for_tests(c)) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let t = Instant::now();
+    for (_, _, log) in logs {
+        seed::put(&store, &judge, &enter, &log.name, &log.bytes).await.unwrap();
+        seed::put(&store, &judge, &enter, &log.sidecar_name(), &log.sidecar_bytes()).await.unwrap();
+    }
+    let put_s = t.elapsed().as_secs_f64();
+    assert!(ids.iter().all(|&c| e.car_lock_held_for_tests(c)), "the cars were let go before all was put in");
+    let waiting = e.queued();
+    for h in held {
+        tokio::task::block_in_place(|| h.join().unwrap());
+    }
+    let before = e.stats();
+    let (t, cpu) = (Instant::now(), cpu_s());
+    e.idle().await;
+    let secs = t.elapsed().as_secs_f64();
+    let s = e.stats();
+    let done = (s.logs_decoded + s.logs_left_out) - (before.logs_decoded + before.logs_left_out);
+    println!(
+        "cars together: the rest put in in {put_s:.1} s, {waiting} counted waiting; let go, {done} decoded ({} read \
+         by the live fast path)",
+        e.live_stats().logs_read
+    );
+    let done = waiting;
+    let mut usable = 0;
+    for key in &keys {
+        usable += judge.book(key).await.logs.values().filter(|r| r.usable()).count();
+    }
+    let (rss, peak) = memory_mb();
+    println!(
+        "cars together: {n} logs put in in {put_s:.1} s ({usable} usable); {done} worked on by {secs:.1} s: {:.1} \
+         logs/s, {:.2} s of CPU, {} failures, {rss:.0} MB now, {peak:.0} MB at most",
+        done as f64 / secs,
+        cpu_s() - cpu,
+        s.failures
+    );
+    assert_eq!(s.failures, 0);
+}
