@@ -754,8 +754,10 @@ fn long_api_span_rebuilt_at_cut_points_same_history() {
             e.api_build_for_tests(car);
             e.idle().await;
             let pieces = e.noted_spans_for_tests() - before;
-            // each piece that ends at a cut point rebuilds no further than it (the car is held for that piece's
-            // window, never for one on to the newest data), and the piece after it starts its window there
+            // each piece that ends at a cut point rebuilds past it to the bound after it, as a log's window goes (the
+            // cut point is the history's before the span was built: its data may take it away), never on to the
+            // newest data (the car is held for that piece's window, not for the rest of the span), and the piece
+            // after it starts its window there (the data here leaves it a cut point)
             let windows = e.noted_windows_for_tests();
             e.noted_windows_keep_for_tests(false);
             assert_eq!(windows.len() as u64, pieces, "{windows:?}");
@@ -766,7 +768,10 @@ fn long_api_span_rebuilt_at_cut_points_same_history() {
                 );
                 for (i, &((a, done_to, at_cut), (from, to))) in windows.iter().enumerate() {
                     if at_cut {
-                        assert_eq!(to, done_to, "piece {i}'s window ran on past its cut point: {windows:?}");
+                        assert!(to > done_to, "piece {i}'s window ended at its cut point: {windows:?}");
+                        if let Some(&((_, next_end, _), _)) = windows.get(i + 1) {
+                            assert!(to < next_end, "piece {i}'s window ran on past the next piece: {windows:?}");
+                        }
                     }
                     if let Some(&((_, prev_end, prev_cut), _)) = i.checked_sub(1).map(|p| &windows[p])
                         && prev_cut
