@@ -831,6 +831,10 @@ pub struct SampleExtra {
     /// The screen's "keep accessory power on" (0x273 `UI_accessoryPowerRequest`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accessory_power: Option<bool>,
+    /// The car's power state: `off`, `conditioning`, `accessory` or `drive` (0x225 `VCRIGHT_vehiclePowerStateDBG`,
+    /// else 0x242 `VCLEFT_vehiclePowerStateDBG`); whether the car is powered, not the keep accessory power setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub power_state: Option<String>,
     /// The electric parking brake engaged (the rear calipers' own state, 0x288 / 0x228).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parking_brake: Option<bool>,

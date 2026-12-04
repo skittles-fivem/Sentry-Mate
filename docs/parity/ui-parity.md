@@ -256,6 +256,7 @@ New CAN signals to decode:
 - Recommended tyre pressure: override.dbc 0x219 page 4 VCSEC_TPMSRecommendedPressure0/1 (0x123 TPMS soft warning is blanked by override.dbc). Bus: Vehicle bus (can0). Check: seen.
 - Centre display on, camera active (Sentry event guess): Model3CAN.dbc 0x00C and 0x353 UI_displayOn and UI_cameraActive. Bus: Vehicle bus (can0). Check: present, to check.
 - Accessory power kept on: Model3CAN.dbc 0x273 UI_accessoryPowerRequest. Bus: Vehicle bus (can0). Check: not seen yet.
+- The car's power state (off, conditioning, accessory, drive): Model3CAN.dbc 0x225 VCRIGHT_vehiclePowerStateDBG, else 0x242 VCLEFT_vehiclePowerStateDBG. Bus: Vehicle bus (can0). Check: not seen yet.
 - Parking brake engaged: Model3CAN.dbc 0x228 EPBRunitStatus228, 0x288 EPBLunitStatus288. Bus: Vehicle bus (can0). Check: not seen yet.
 - Most charge current the pack accepts, DC station limit: Model3CAN.dbc 0x2D2 MaxChargeCurrent2D2; 0x27D CP_evseMaxDcCurrentLimit. Bus: Vehicle bus (can0). Check: not seen yet.
 - Legacy Model S/X doors, frunk, boot, driver present, update in progress: opendbc-tesla_can.dbc 0x318 GTW_carState, 0x348 GTW_status. Bus: Legacy set (as the DBC crate maps it). Check: not seen yet.
@@ -322,6 +323,7 @@ New CAN signals to decode:
 - Someone in the car: Model3CAN.dbc 0x3B3 UI_userPresent; 0x3C2 page 0 VCLEFT_frontOccupancySwitch (0x3A1 is blanked by override.dbc). Bus: Vehicle bus (can0). Check: present, to check.
 - Update being installed: Model3CAN.dbc 0x2E1 page 1 VCFRONT_vehicleStatusDBG = VEHICLE_STATUS_OTA, VCFRONT_batterySMState = OTA_STANDBY; model3y-opendbc.dbc 0x343 VCRIGHT_OTAState. Bus: Vehicle bus (can0). Check: present, to check.
 - Accessory power kept on: Model3CAN.dbc 0x273 UI_accessoryPowerRequest. Bus: Vehicle bus (can0). Check: not seen yet.
+- The car's power state (off, conditioning, accessory, drive): Model3CAN.dbc 0x225 VCRIGHT_vehiclePowerStateDBG, else 0x242 VCLEFT_vehiclePowerStateDBG. Bus: Vehicle bus (can0). Check: not seen yet.
 
 Not on the CAN bus, and what Sentry Mate does instead:
 
@@ -1340,6 +1342,7 @@ Replaced by: Settings > Integrations: MQTT with Home Assistant discovery, a prev
 | Climate energy used per drive | Model3CAN.dbc 0x381 page 8 VCFRONT_cabinHeatEnergyDuringDri, VCFRONT_compEnergyDuringDrive (150 Wh steps) | Vehicle bus (can0) | present, to check | Present while parked; check how it resets per drive. | Drives, Drive detail |
 | Navigating, energy at destination, in a Supercharger geofence | Model3CAN.dbc 0x082 UI_tripPlanningActive, UI_energyAtDestination; 0x238 UI_navRouteActive, UI_inSuperchargerGeofence | Vehicle bus (0x082), chassis bus (0x238) | not seen yet | Check during a navigated drive. | Travel, Settings: Integrations |
 | Accessory power kept on | Model3CAN.dbc 0x273 UI_accessoryPowerRequest | Vehicle bus (can0) | not seen yet | Check with the accessory power setting on. | Car overview, Timeline |
+| The car's power state (off, conditioning, accessory, drive) | Model3CAN.dbc 0x225 VCRIGHT_vehiclePowerStateDBG, else 0x242 VCLEFT_vehiclePowerStateDBG (opendbc's 0x343 VCRIGHT_status copy left out: its layout not checked here) | Vehicle bus (can0) | not seen yet | Debug signals: check with Sentry on and the display off (expect Conditioning or Accessory). | Car overview |
 | Parking brake engaged | Model3CAN.dbc 0x228 EPBRunitStatus228, 0x288 EPBLunitStatus288 | Vehicle bus (can0) | not seen yet | Check once parked and once driving. | Car overview |
 | Brick voltage spread (balance, LFP hint) | override.dbc 0x332 page 1 BattBrickVoltageMax332 / Min332 | Vehicle bus (can0) | seen | Present with the override layout; LFP shows about 3.4-3.65 V at the top near full, NCA/NMC about 4.1-4.2 V. | Battery, Settings: Cars |
 | Most charge current the pack accepts, DC station limit | Model3CAN.dbc 0x2D2 MaxChargeCurrent2D2; 0x27D CP_evseMaxDcCurrentLimit | Vehicle bus (can0) | not seen yet | Not seen yet; the car's highest recorded charge power is a working fallback. | Car overview, Charges |

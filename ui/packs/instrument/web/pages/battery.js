@@ -97,7 +97,7 @@ const CHEM = { lfp: 'LFP (iron phosphate)', nca_nmc: 'NCA / NMC (nickel)' };
 const REASONS = {
   sentry: 'Sentry mode', keep_climate_on: 'Climate kept on', keep_climate_dog: 'Dog mode', keep_climate_camp: 'Camp mode',
   user_present: 'Someone in or near the car', preconditioning_cabin: 'Cabin preconditioning', preconditioning_battery: 'Battery preconditioning',
-  charging: 'Charging', keep_warm: 'Keeping the pack warm', door_open: 'A door open', accessory_power: 'Accessory power',
+  charging: 'Charging', keep_warm: 'Keeping the pack warm', door_open: 'A door open', accessory_power: 'Keep accessory power',
   service_mode: 'Service mode', software_update: 'Software update',
 };
 const ENERGY_METHOD = { counter: 'pack energy counters', bms_energy: 'pack energy reading', range: 'range change (estimated)' };

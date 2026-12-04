@@ -58,7 +58,7 @@ const AWAKE = {
   charging: ['Charging', 'The car is charging.'],
   keep_warm: ['Battery kept warm', 'The battery heater keeps the pack warm.'],
   door_open: ['A door is open', 'An open door, trunk or frunk keeps the car awake.'],
-  accessory_power: ['Accessory power', 'Power to the outlets is kept on.'],
+  accessory_power: ['Keep accessory power', 'The setting keeps power to the outlets on.'],
   service_mode: ['Service mode', 'The car is in service mode.'],
   software_update: ['Software update', 'The car is downloading or installing an update.'],
 };
@@ -70,6 +70,8 @@ const LIMIT_BY = { pilot: 'the station', station: 'the station', cable: 'the cab
 const ACTIVITY = { driving: 'Driving', charging: 'Charging', online: 'Parked, awake', online_vehicle_bus_only: 'Awake, vehicle bus only', asleep: 'Asleep', unknown: 'Unknown (no data)', updating: 'Updating' };
 const CLIMATE = { off: 'Off', on: 'On', precondition: 'Preconditioning', overheat_protect: 'Overheat protection' };
 const KEEP = { off: 'Off', on: 'Keep climate', dog: 'Dog mode', camp: 'Camp mode' };
+// the car's power state (the Now's flags.power_state)
+const POWER_STATE = { off: 'Off', conditioning: 'Conditioning', accessory: 'Accessory', drive: 'Drive' };
 
 /* ------------------------------------------------------------------ values no CAN message carries */
 
@@ -702,7 +704,8 @@ export async function mount(ctx) {
           ['Battery kept warm', onOff(f.keep_warm)],
           [h('span', { cover: 'summary.flag.driver_present' }, 'Someone in the car'), onOff(f.user_present, 'Yes', 'No')],
           [h('span', { cover: ['summary.flag.service_mode', 'summary.state.in_service'] }, 'Service mode'), flagOf(f.service_mode, (v) => (v ? h('span', { class: 'warn' }, now.location?.place ? `On, at ${now.location.place.name}` : 'On') : 'Off'))],
-          [h('span', { title: 'Keep accessory power on (the outlets stay powered while parked)' }, 'Accessory power'), onOff(f.accessory_power, 'On', 'Off', true)],
+          [h('span', { title: 'The screen\'s "Keep Accessory Power On" setting (Controls > Electrical): the outlets stay powered while parked. It is the setting, not whether the car is powered: see Power state.' }, 'Keep accessory power'), onOff(f.accessory_power, 'On', 'Off', true)],
+          [h('span', { title: 'Whether the car is powered: Off, Conditioning (powered for climate, charging or Sentry, nobody driving), Accessory or Drive. Read from the body controllers\' power state on the CAN bus.' }, 'Power state'), flagOf(f.power_state, (v) => POWER_STATE[v] || null)],
           ['Centre display', onOff(f.display_on)],
           ['Parking brake', onOff(f.parking_brake)],
         ].map(flagPair)),

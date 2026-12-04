@@ -1414,6 +1414,8 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
                 "keep_warm": can(x.keep_warm, "keep_warm"),
                 "battery_health_test": super::health_test::now_flag(e, car)?,
                 "accessory_power": can(x.accessory_power, "accessory_power"),
+                // (the car powered or not, whatever the keep accessory power setting above: CAN only)
+                "power_state": v(x.power_state.clone(), t("extra.power_state")),
                 "parking_brake": can(x.parking_brake, "parking_brake"),
                 "reduced_range": null,
                 "doors": {

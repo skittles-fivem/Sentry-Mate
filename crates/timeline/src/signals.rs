@@ -104,6 +104,7 @@ pub(crate) enum Field {
     HeatingActive,
     WasteHeat,
     AccessoryPower,
+    PowerState,
     ParkBrake,
     BattInletTemp,
     PtInletTemp,
@@ -185,10 +186,15 @@ pub(crate) enum Names {
     /// An electric parking brake caliper (`EPB*unitStatus`): `ParkEngaged` 1, `DriveReleased` 0; `Engaging`,
     /// `Disengaging` (on the move) and the rest not available.
     Epb,
+    /// The car's power state (`VEHICLE_POWER_STATE_*`): `OFF` 0, `CONDITIONING` 1, `ACCESSORY` 2, `DRIVE` 3, as
+    /// [`POWER_STATE`].
+    PowerState,
 }
 
 /// The words of [`Names::KeepClimate`] codes.
 pub(crate) const KEEP_CLIMATE: [&str; 4] = ["off", "on", "dog", "camp"];
+/// The words of [`Names::PowerState`] codes.
+pub(crate) const POWER_STATE: [&str; 4] = ["off", "conditioning", "accessory", "drive"];
 /// The words of [`Names::ChargeStatus`] codes.
 pub(crate) const CHARGE_STATUS: [&str; 6] =
     ["disconnected", "no_power", "about_to_charge", "charging", "complete", "stopped"];
@@ -315,6 +321,11 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     (F::Display, "UI_displayOn_353", Flag),
     // 0x273 UI_vehicleControl: the screen's "keep accessory power on" (the outlets stay powered while parked)
     (F::AccessoryPower, "UI_accessoryPowerRequest", Flag),
+    // the car's power state (off, conditioning, accessory, drive), whatever that setting: the right body
+    // controller's 0x225, else the left one's 0x242 (debug signals, both in model3dbc; opendbc's 0x343 copy is left
+    // out, its layout not checked here)
+    (F::PowerState, "VCRIGHT_vehiclePowerStateDBG", Named(Names::PowerState)),
+    (F::PowerState, "VCLEFT_vehiclePowerStateDBG", Named(Names::PowerState)),
     // the parking brake: the rear calipers' own state, left (0x288) else right (0x228). Not used: DI_epbRequest and
     // UI_parkBrakeRequest (requests, not the brake's state)
     (F::ParkBrake, "EPBLunitStatus288", Named(Names::Epb)),
@@ -670,6 +681,13 @@ fn named_code(rule: Names, name: &str) -> Option<f64> {
             "DRIVERELEASED" => 0,
             _ => return None,
         },
+        Names::PowerState => match n.strip_prefix("VEHICLE_POWER_STATE_").unwrap_or(&n) {
+            "OFF" => 0,
+            "CONDITIONING" => 1,
+            "ACCESSORY" => 2,
+            "DRIVE" => 3,
+            _ => return None,
+        },
     };
     Some(f64::from(code))
 }
@@ -889,6 +907,15 @@ mod tests {
         assert_eq!(t.cand("CP_chargeCableState").read(1.0), Some(0.0), "NOT_CONNECTED");
         assert_eq!(t.cand("CP_chargeCableState").read(0.0), None, "UNKNOWN_SNA");
         assert_eq!(t.cand("UI_hvacReqKeepClimateOn").read(3.0), Some(3.0), "PARTY");
+        // the power state, the right body controller's first
+        for name in ["VCRIGHT_vehiclePowerStateDBG", "VCLEFT_vehiclePowerStateDBG"] {
+            let p = t.cand(name);
+            assert_eq!(
+                (p.read(0.0), p.read(1.0), p.read(2.0), p.read(3.0)),
+                (Some(0.0), Some(1.0), Some(2.0), Some(3.0))
+            );
+        }
+        assert_eq!(t.fields[Field::PowerState as usize].len(), 2, "0x225, else 0x242");
         // the parking brake: engaged 1, released 0, on the move not available
         for name in ["EPBLunitStatus288", "EPBRunitStatus228"] {
             let epb = t.cand(name);

@@ -230,6 +230,24 @@ fn the_pack_pages_give_the_buffer_and_the_energy_still_to_charge_and_sna_gives_n
 }
 
 #[test]
+fn the_power_state_is_the_right_body_controllers_else_the_left_ones() {
+    let mut b = Bench::new();
+    for s in 0..20 {
+        let t = s as f64 + 0.5;
+        // the left body controller says ACCESSORY throughout; the right one, read first, CONDITIONING from second 10
+        b.send(t, 0, 0x242, &[("VCLEFT_vehiclePowerStateDBG", 2.0)]);
+        if s >= 10 {
+            b.send(t, 0, 0x225, &[("VCRIGHT_vehiclePowerStateDBG", 1.0)]);
+        }
+    }
+    let s = b.finish();
+    assert_eq!(s[&5].extra.power_state.as_deref(), Some("accessory"));
+    assert_eq!(s[&15].extra.power_state.as_deref(), Some("conditioning"));
+    // not the keep accessory power setting: that one is never sent here
+    assert_eq!(s[&15].extra.accessory_power, None);
+}
+
+#[test]
 fn display_accessory_power_and_parking_brake() {
     let mut b = Bench::new();
     for s in 0..30 {

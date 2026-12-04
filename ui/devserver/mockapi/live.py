@@ -342,6 +342,8 @@ def _now_object(app, car_id, t):
         "keep_warm": W("keep_warm" in st_reasons, flags_at),
         "battery_health_test": healthtests.now_flag(app, car_id, t, dl * 1000),
         "accessory_power": None if legacy else W("accessory_power" in st_reasons, flags_at),
+        # (the car powered or not, whatever that setting: 0x225 / 0x242, vehicle-bus messages too)
+        "power_state": None if legacy else W("drive" if driving else "conditioning" if awake else "off", flags_at),
         # (0x228/0x288, 0x273 and 0x00C/0x353 are vehicle-bus messages: current while that bus is awake)
         "parking_brake": None if legacy else W(not driving, flags_at),
         # as the real server: no CAN message or API value says the range is reduced by the cold, so the page
@@ -540,7 +542,8 @@ def now_scene(obj, scene):
         f["doors"][k] = W(False, ts)
     f.update(sentry=W(True, ts), sentry_event_guess=W(False, ts), user_present=W(False, ts), climate=W("off", ts),
              keep_climate=W("off", ts), trunk=W(False, ts), frunk=W(False, ts), charge_port_open=W(False, ts),
-             display_on=W(False, ts), accessory_power=W(False, ts), parking_brake=W(True, ts))
+             display_on=W(False, ts), accessory_power=W(False, ts), power_state=W("conditioning", ts),
+             parking_brake=W(True, ts))
     # the battery's coolant inlet (0x321) is a vehicle-bus message too: current while that bus is awake
     obj["battery_inlet_c"] = W(18.5, ts)
     # parked: the drive units still; the set speed and the limit the last drive's, three hours old (the chassis bus
@@ -587,7 +590,7 @@ def now_scene(obj, scene):
         if obj.get("tyres_c"):
             obj["tyres_c"] = [None] * 4
     if scene == "never-seen":
-        f.update(display_on=None, accessory_power=None, parking_brake=None)
+        f.update(display_on=None, accessory_power=None, power_state=None, parking_brake=None)
         obj["battery_inlet_c"] = None
         obj["bricks"] = None
         # no inverter temperature, tyre temperature, charge port pin or set point in its logs either

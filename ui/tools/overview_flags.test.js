@@ -209,7 +209,9 @@ test('parked with Sentry on, only the vehicle bus awake: the vehicle-bus values 
     // the parking brake, display and accessory power are vehicle-bus messages: current, so no age
     assert.equal(r.flags['Parking brake'], 'On');
     assert.equal(r.flags['Centre display'], 'Off');
-    assert.equal(r.flags['Accessory power'], 'Off');
+    assert.equal(r.flags['Keep accessory power'], 'Off');
+    // the setting is off, but the car is powered (Sentry): its power state says so
+    assert.equal(r.flags['Power state'], 'Conditioning');
     assert.equal(r.flags.Liftgate, 'Closed');
     assert.equal(r.flags.Cable, 'Plugged in');
     // parked: no set speed or limit (the Now still has the last drive's, as the server keeps them) and the 12 V battery resting
@@ -241,7 +243,8 @@ test('asleep: the flags and the parts are the last ones sent, each with its age,
   try {
     const r = await overview(browser, server.origin, 'c1');
     const age = /^(On|Off|Closed|No) · 2 h( \d+ min)? ago$/;
-    for (const k of ['Parking brake', 'Centre display', 'Accessory power', 'Sentry', 'Liftgate', 'Front left door']) assert.match(r.flags[k] || '', age, `${k}: ${JSON.stringify(r.flags)}`);
+    assert.match(r.flags['Power state'] || '', /^Conditioning · 2 h( \d+ min)? ago$/, JSON.stringify(r.flags));
+    for (const k of ['Parking brake', 'Centre display', 'Keep accessory power', 'Sentry', 'Liftgate', 'Front left door']) assert.match(r.flags[k] || '', age, `${k}: ${JSON.stringify(r.flags)}`);
     assert.match(r.flags['Parking brake'], /^On ·/);
     assert.match(r.flags.Sentry, /^Off ·/);
     // what the car's other inputs read stays as it was when it fell asleep: two hours old, and its part is dimmed
@@ -271,13 +274,13 @@ test('asleep: the flags and the parts are the last ones sent, each with its age,
   } finally { await server.stop(); await browser.close(); }
 });
 
-test('never seen: the display, accessory power, parking brake and the inverter and tyre temperatures are left out, never a dash', { skip, timeout: 180000 }, async () => {
+test('never seen: the display, keep accessory power, the power state, parking brake and the inverter and tyre temperatures are left out, never a dash', { skip, timeout: 180000 }, async () => {
   const browser = await playwright.chromium.launch();
   const server = await devServer(['--now-scene', 'never-seen']);
   try {
     for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
       const r = await overview(browser, server.origin, 'c1', viewport);
-      for (const k of ['Centre display', 'Accessory power', 'Parking brake']) assert.ok(!(k in r.flags), `${k}: ${JSON.stringify(r.flags)}`);
+      for (const k of ['Centre display', 'Keep accessory power', 'Power state', 'Parking brake']) assert.ok(!(k in r.flags), `${k}: ${JSON.stringify(r.flags)}`);
       // no inverter, no battery coolant inlet, no tyre temperature, no set point, no bricks: those rows are not there
       for (const k of ['Front inverter', 'Rear inverter', 'Battery inlet', 'Average brick', 'Spread', 'Cabin · set']) assert.ok(!(k in r.rows), `${k}: ${JSON.stringify(Object.keys(r.rows))}`);
       assert.ok('Cabin' in r.rows && 'Rear magnet' in r.rows && 'Rear stator' in r.rows, JSON.stringify(Object.keys(r.rows)));

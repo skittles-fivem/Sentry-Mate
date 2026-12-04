@@ -42,7 +42,7 @@ const GAP = {
 const AWAKE_WORD = {
   sentry: 'Sentry', keep_climate_on: 'keep climate', keep_climate_dog: 'dog mode', keep_climate_camp: 'camp mode', user_present: 'someone inside',
   preconditioning_cabin: 'cabin preconditioning', preconditioning_battery: 'battery preconditioning', charging: 'charging', keep_warm: 'battery kept warm',
-  door_open: 'a door open', accessory_power: 'accessory power', service_mode: 'service mode', software_update: 'a software update',
+  door_open: 'a door open', accessory_power: 'keep accessory power', service_mode: 'service mode', software_update: 'a software update',
 };
 
 const FP_MODULE = { vcfront: 'front body controller', bms: 'battery management', dir: 'rear drive unit', dif: 'front drive unit' };

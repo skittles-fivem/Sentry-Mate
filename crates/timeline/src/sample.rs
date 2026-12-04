@@ -10,8 +10,8 @@
 //! one), and the previous log already gave that second, with the whole context of its own minute.
 
 use crate::signals::{
-    BRICK_EXTREMES_MESSAGE, BRICK_VOLTAGES_MESSAGE, BrickSignals, CHARGE_STATUS, Field, KEEP_CLIMATE, Kind, Table,
-    charger_of, gear_of, table,
+    BRICK_EXTREMES_MESSAGE, BRICK_VOLTAGES_MESSAGE, BrickSignals, CHARGE_STATUS, Field, KEEP_CLIMATE, Kind,
+    POWER_STATE, Table, charger_of, gear_of, table,
 };
 use crate::vin::VinCollector;
 use model::{ChargeKind, Sample, SampleExtra, SocBasis, VinInfo};
@@ -557,6 +557,7 @@ impl SampleBuilder {
             service_mode: flag(Field::Service),
             display_on: flag(Field::Display),
             accessory_power: flag(Field::AccessoryPower),
+            power_state: word(Field::PowerState, &POWER_STATE),
             parking_brake: flag(Field::ParkBrake),
             battery_inlet_c: reading("battery_inlet_c"),
             powertrain_inlet_c: reading("powertrain_inlet_c"),
