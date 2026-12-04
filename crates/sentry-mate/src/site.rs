@@ -28,6 +28,9 @@ pub const ENGINE_STOP_RESTART: Duration = Duration::from_secs(60);
 pub struct EngineRun {
     pub engine: engine::Engine,
     rt: Option<tokio::runtime::Runtime>,
+    /// (tests: the stop's thread for the runtime's end fails to start)
+    #[cfg(test)]
+    fail_stop_thread: bool,
 }
 
 impl EngineRun {
@@ -52,7 +55,12 @@ impl EngineRun {
             engine.set_tokens(t);
         }
         if !run {
-            return Ok(EngineRun { engine, rt: None });
+            return Ok(EngineRun {
+                engine,
+                rt: None,
+                #[cfg(test)]
+                fail_stop_thread: false,
+            });
         }
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -73,7 +81,21 @@ impl EngineRun {
             // `sentry-mate gps-layout` beside the server asks for its fit through the data folder
             rt.spawn(engine::gps_fit::watch_requests(engine.clone(), data.to_path_buf(), v));
         }
-        Ok(EngineRun { engine, rt: Some(rt) })
+        Ok(EngineRun {
+            engine,
+            rt: Some(rt),
+            #[cfg(test)]
+            fail_stop_thread: false,
+        })
+    }
+
+    /// Starts the stop's thread for the runtime's end.
+    fn spawn_stop_thread(&self, f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.fail_stop_thread {
+            return Err(std::io::Error::other("no thread (test)"));
+        }
+        std::thread::Builder::new().name("engine-stop".into()).spawn(f).map(drop)
     }
 
     /// Stops the background work, waiting at most `wait` in all for a log being decoded (what is left is picked up on
@@ -96,13 +118,24 @@ impl EngineRun {
         // a restart always did, up to its whole wait, before the data folder may change
         let rt = self.rt.take().map(|rt| {
             let (tx, rx) = tokio::sync::watch::channel(false);
-            let spawned = std::thread::Builder::new().name("engine-stop".into()).spawn(move || {
-                rt.shutdown_timeout(ENGINE_STOP_RESTART);
+            // (the runtime is handed over through a slot, not moved into the thread's work: with no thread, that work
+            // is dropped here, and a runtime dropped in an async context panics)
+            let slot = Arc::new(std::sync::Mutex::new(Some(rt)));
+            let theirs = slot.clone();
+            let spawned = self.spawn_stop_thread(move || {
+                let rt = theirs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                if let Some(rt) = rt {
+                    rt.shutdown_timeout(ENGINE_STOP_RESTART);
+                }
                 tx.send_replace(true);
             });
             if let Err(e) = spawned {
                 // (no thread for it: the runtime stops without waiting, as when it is dropped)
                 tracing::warn!("the history's runtime stops without waiting for its work: {e}");
+                let rt = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                if let Some(rt) = rt {
+                    rt.shutdown_background();
+                }
                 return None;
             }
             Some(rx)
@@ -557,6 +590,24 @@ mod tests {
         let _ = tx.send(());
         tokio::time::timeout(Duration::from_secs(30), lingering.wait("test")).await.unwrap();
         assert_eq!(run.engine.writers_running(), 0);
+    }
+
+    /// With no thread for the runtime's end, a stop still stops the runtime (without waiting for its work) rather than
+    /// drop it inside the caller's async context, which panics.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_with_no_thread_for_the_runtimes_end_stops_it_without_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = engine_run(dir.path());
+        writers_idle(&run).await;
+        run.fail_stop_thread = true;
+        let stop = tokio::spawn(async move {
+            let lingering = run.stop(Duration::from_secs(2)).await;
+            (run, lingering.is_none())
+        });
+        let (run, ended) =
+            tokio::time::timeout(Duration::from_secs(30), stop).await.unwrap().expect("the stop panicked");
+        assert!(ended, "nothing still ran, yet the stop said something did");
+        assert!(run.rt.is_none());
     }
 
     #[test]
