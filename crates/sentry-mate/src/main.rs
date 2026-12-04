@@ -411,8 +411,27 @@ pub(crate) fn this_build() -> release::Build {
     )
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// How long the process waits, once a command or the server is done, for work still running off the async threads
+/// (an import or a repair that did not stop in time) before it exits without it, as a kill would end it: what such
+/// work leaves is picked up at the next start (an import cut off goes back to `ready`, the engine compares every car's
+/// logs with what it recorded).
+const EXIT_WAIT: Duration = Duration::from_secs(3);
+
+fn main() -> ExitCode {
+    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("sentry-mate: can't start the runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = rt.block_on(main_async());
+    // (a runtime dropped as it is waits for every blocking task with no limit: a stop could hang for minutes)
+    rt.shutdown_timeout(EXIT_WAIT);
+    code
+}
+
+async fn main_async() -> ExitCode {
     vault::harden_process();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
