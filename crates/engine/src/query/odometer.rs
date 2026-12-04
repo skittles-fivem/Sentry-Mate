@@ -3,11 +3,12 @@
 //!
 //! The readings are the shown drives' start and end odometers, oldest first. A reading is kept only where it can be
 //! true beside the car's other readings: at most [`MAX_KM`] (a 32-bit "not available" reads 4,294,967 km), never
-//! below an earlier kept one, and no further on than the car could have driven in between. Readings that agree with
-//! each other form runs; the chain of runs that agree with each other and hold the most readings is kept, the rest
-//! dropped. So a stretch of another car's rows, a distance read in the wrong unit or a single bad value is left out
-//! however early it comes (the first reading of a period no longer decides the period's distance). The series is
-//! kept per car while its data stays the same ([`crate::memo`]).
+//! below an earlier kept one, and no further on than the car could have driven in between. The chain of readings
+//! that each agree with the one before them and hold the most readings is kept, the rest dropped. So a stretch of
+//! another car's rows, a distance read in the wrong unit or a single bad value (too high or too low) is left out
+//! however early it comes, and on its own: the readings after it are not (the first reading of a period no longer
+//! decides the period's distance). Each reading looks back a bounded number of readings and runs, so the cost is
+//! linear in the readings. The series is kept per car while its data stays the same ([`crate::memo`]).
 
 use super::drives::each;
 use super::system::Shown;
@@ -22,7 +23,10 @@ pub(crate) const MAX_KM: f64 = 2_000_000.0;
 const MAX_KMH: f64 = 400.0;
 /// Rounding, and readings a few seconds apart.
 const SLACK_KM: f64 = 2.0;
-/// How many runs back a run looks for the one it follows (the chain of a sane history breaks rarely).
+/// How many readings back a reading looks for the one it follows.
+const WINDOW: usize = 256;
+/// How many runs back a reading also looks, at each run's last reading, for the one it follows: past a bad stretch
+/// longer than [`WINDOW`] (the chain of a sane history breaks rarely).
 const LOOK_BACK: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -58,27 +62,42 @@ impl Odometer {
                 dropped.push(x.t);
             }
         }
-        // runs of readings that agree with the one before
-        let mut runs: Vec<(usize, usize)> = Vec::new();
+        // runs of readings that agree with the one before: only to reach back past a long bad stretch
+        let mut run_end: Vec<usize> = Vec::new(); // the last reading of each run
+        let mut run_of: Vec<usize> = Vec::with_capacity(ok.len()); // the run each reading is in
         for i in 0..ok.len() {
-            match runs.last_mut() {
-                Some(r) if agree(&ok[r.1 - 1], &ok[i]) => r.1 = i + 1,
-                _ => runs.push((i, i + 1)),
+            match run_end.last_mut() {
+                Some(e) if agree(&ok[*e], &ok[i]) => *e = i,
+                _ => run_end.push(i),
             }
+            run_of.push(run_end.len() - 1);
         }
-        // the chain of runs holding the most readings, each run agreeing with the one it follows
-        let mut best: Vec<(usize, Option<usize>)> = Vec::with_capacity(runs.len());
-        for (i, r) in runs.iter().enumerate() {
-            let mut b = (r.1 - r.0, None);
-            for j in (i.saturating_sub(LOOK_BACK)..i).rev() {
-                let n = best[j].0 + (r.1 - r.0);
-                if n > b.0 && agree(&ok[runs[j].1 - 1], &ok[r.0]) {
-                    b = (n, Some(j));
+        // the chain of readings holding the most, each agreeing with the one it follows: a reading follows the best
+        // of the [`WINDOW`] readings before it, or of the last readings of the [`LOOK_BACK`] runs before its own, so
+        // one wrong reading, too high or too low, is passed over by itself and the readings after it still follow
+        // the ones before it
+        let mut best: Vec<(usize, Option<usize>)> = Vec::with_capacity(ok.len());
+        for i in 0..ok.len() {
+            let mut b = (1, None);
+            let consider = |j: usize, b: &mut (usize, Option<usize>)| {
+                let n = best[j].0 + 1;
+                if n > b.0 && agree(&ok[j], &ok[i]) {
+                    *b = (n, Some(j));
+                }
+            };
+            // (nearest first: of equal chains the one through the nearest reading)
+            for j in (i.saturating_sub(WINDOW)..i).rev() {
+                consider(j, &mut b);
+            }
+            let r = run_of[i];
+            for &j in run_end[r.saturating_sub(LOOK_BACK)..r].iter().rev() {
+                if j + WINDOW < i {
+                    consider(j, &mut b);
                 }
             }
             best.push(b);
         }
-        let mut chosen = vec![false; runs.len()];
+        let mut chosen = vec![false; ok.len()];
         // the first of the best (an earlier chain wins a tie: it came first)
         let mut at = best.iter().enumerate().fold(None, |m: Option<usize>, (i, b)| match m {
             Some(k) if best[k].0 >= b.0 => Some(k),
@@ -89,15 +108,13 @@ impl Odometer {
             at = best[i].1;
         }
         let mut kept: Vec<Reading> = Vec::with_capacity(ok.len());
-        for (r, on) in runs.iter().zip(chosen) {
-            for x in &ok[r.0..r.1] {
-                if on {
-                    // within the slack a reading may dip a little: the series never goes down
-                    let km = kept.last().map_or(x.km, |p| p.km.max(x.km));
-                    kept.push(Reading { km, ..*x });
-                } else {
-                    dropped.push(x.t);
-                }
+        for (x, on) in ok.iter().zip(chosen) {
+            if on {
+                // within the slack a reading may dip a little: the series never goes down
+                let km = kept.last().map_or(x.km, |p| p.km.max(x.km));
+                kept.push(Reading { km, ..*x });
+            } else {
+                dropped.push(x.t);
             }
         }
         dropped.sort_unstable();
@@ -234,5 +251,30 @@ mod tests {
         all.extend(days(35, 5, 13_100.0, 20.0, 5));
         let o = Odometer::clean(all);
         assert_eq!(o.dropped_in(0, u64::MAX), 0);
+    }
+
+    #[test]
+    fn one_high_reading_does_not_drop_every_reading_after_it() {
+        let mut all = days(0, 30, 89_000.0, 60.0, 0);
+        // a drive's end read 500 km too high after an overnight gap (a GPS tail, or another input's odometer)
+        all.push(Reading { t: 30 * DAY + 8 * H, km: 90_800.0 + 500.0, drive: 30 });
+        all.extend(days(31, 7, 90_800.0, 60.0, 31));
+        let o = Odometer::clean(all);
+        assert_eq!(o.dropped_in(0, u64::MAX), 1, "only the spike");
+        let (a, b) = (o.at(31 * DAY).unwrap(), o.at(38 * DAY).unwrap());
+        assert!((b - a - 420.0).abs() < 1e-6, "{a} {b}");
+    }
+
+    #[test]
+    fn one_low_end_reading_does_not_drop_every_reading_after_it() {
+        let mut all = days(0, 30, 89_000.0, 60.0, 0);
+        all.push(Reading { t: 30 * DAY + 8 * H, km: 90_800.0, drive: 30 });
+        // its end 10 km below its own start
+        all.push(Reading { t: 30 * DAY + 9 * H, km: 90_790.0, drive: 30 });
+        all.extend(days(31, 7, 90_800.0, 60.0, 31));
+        let o = Odometer::clean(all);
+        assert_eq!(o.dropped_in(0, u64::MAX), 1, "only the low end");
+        let (a, b) = (o.at(31 * DAY).unwrap(), o.at(38 * DAY).unwrap());
+        assert!((b - a - 420.0).abs() < 1e-6, "{a} {b}");
     }
 }
