@@ -52,7 +52,8 @@ struct Told {
 struct Lane {
     live: VecDeque<Told>,
     bulk: VecDeque<Told>,
-    /// The windows noted left to rebuild ([`records::dirty`]) are rebuilt once the lane has no log waiting.
+    /// The windows noted left to rebuild ([`records::dirty`]) are rebuilt once the lane has no live log waiting, in
+    /// turn with runs of bulk ones.
     dirty: bool,
 }
 
@@ -102,7 +103,8 @@ impl Engine {
         }
     }
 
-    /// Has the car's lane rebuild the windows noted left to rebuild, once it has no log waiting; counted as work sent
+    /// Has the car's lane rebuild the windows noted left to rebuild, once it has no live log waiting (in turn with a
+    /// CAN import's runs of bulk logs, never behind all of them); counted as work sent
     /// until it is done (once however many times it is asked for before).
     pub(crate) fn lane_dirty_soon(&self, car: CarId) {
         self.lane_with(car, |lane| {
@@ -180,22 +182,31 @@ impl Engine {
         Ok(())
     }
 
-    /// The lane's thread: takes the car's waiting logs (live first) until none is left, then the windows noted left
-    /// to rebuild when asked to, then goes.
+    /// The lane's thread: takes the car's waiting logs (live first) until none is left, the windows noted left to
+    /// rebuild when asked to (after the live logs, in turn with the bulk ones), then goes.
     fn lane_run(&self, car: CarId) {
         let _working = crate::WorkingGuard::named(self, "the car's new logs".into(), Some(car));
+        // (the last run rebuilt noted windows: a run of bulk logs, when some wait, goes before the next)
+        let mut after_dirty = false;
         loop {
             let (batch, bulk) = {
                 let mut m = lock(&self.inner.lanes.map);
                 let Some(lane) = m.get_mut(&car) else { return };
+                // Live logs first; then the noted windows and a CAN import's bulk logs in turn, so windows a taken
+                // key's logs were in (its drives and positions shown until they are rebuilt) never wait for a
+                // backlog's end, nor the backlog for theirs.
+                let dirty_now = lane.dirty && !(after_dirty && !lane.bulk.is_empty());
                 if !lane.live.is_empty() {
+                    after_dirty = false;
                     (lane.live.drain(..).collect::<Vec<_>>(), false)
+                } else if dirty_now {
+                    lane.dirty = false;
+                    after_dirty = true;
+                    (Vec::new(), false)
                 } else if !lane.bulk.is_empty() {
+                    after_dirty = false;
                     let n = lane.bulk.len().min(BULK_RUN);
                     (lane.bulk.drain(..n).collect(), true)
-                } else if lane.dirty {
-                    lane.dirty = false;
-                    (Vec::new(), false)
                 } else {
                     // (gone while the map is held: a log pushed after this starts a new thread)
                     m.remove(&car);

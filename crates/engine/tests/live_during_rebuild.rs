@@ -992,6 +992,70 @@ fn key_moved_during_full_rebuild_keeps_its_logs_out_of_the_new_history() {
     });
 }
 
+/// The car's drives and charges in the history in use.
+fn drives_and_charges(k: &Kit, car: u32) -> (usize, usize) {
+    let q = db::Query::between(0, u64::MAX).limit(500);
+    (k.db.list::<model::Drive>(car, &q).unwrap().items.len(), k.db.list::<model::Charge>(car, &q).unwrap().items.len())
+}
+
+/// A key taken from its car (`to`: none, the key waits for an admin; else moved to that car) while a full rebuild of
+/// the car is at `phase`: the drives and charges its logs gave the car are gone from the history in use within
+/// seconds, not left there until the switch, and stay gone once the full rebuild is done.
+fn key_taken_during_full_rebuild(phase: Phase, to_other: bool) {
+    rt().block_on(async {
+        let k = kit_with(Options { workers: 2, new_keys: NewKeys::NewCar, ..Options::default() });
+        send_all(&k).await;
+        let car = the_car(&k);
+        for i in 0..3 {
+            send(&k, minute_of(KEY_B, VIN_B, i, Minute::Parked)).await;
+        }
+        k.engine.idle().await;
+        let car_b = k.db.car_for_key(KEY_B).unwrap().expect("a car for the second key");
+        assert_ne!(car, car_b);
+        let (d, c) = drives_and_charges(&k, car);
+        assert!(d > 0 && c > 0, "the key's logs gave the car drives and charges: {d} {c}");
+        let e = k.engine.clone();
+        if phase == Phase::Decoding {
+            e.full_rebuild_log_pause_for_tests(1_500);
+        } else {
+            e.full_rebuild_hold_at(Some(phase));
+        }
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        at_phase(&e, phase, None);
+        let began = Instant::now();
+        tokio::task::block_in_place(|| if to_other { e.assign_key(KEY, car_b) } else { e.unassign_key(KEY) }).unwrap();
+        loop {
+            let (d, c) = drives_and_charges(&k, car);
+            if d == 0 && c == 0 {
+                break;
+            }
+            let took = began.elapsed();
+            assert!(took <= HISTORY_WITHIN, "the taken key's {d} drives and {c} charges still shown after {took:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(at(&e, phase), "the full rebuild's {phase:?} ended before the key's drives went");
+        e.full_rebuild_log_pause_for_tests(0);
+        e.full_rebuild_hold_at(None);
+        assert_eq!(full_done(&e).await.status, FullStatus::Done);
+        assert_eq!(drives_and_charges(&k, car), (0, 0), "the new history has the taken key's drives or charges");
+        if to_other {
+            // (the other car's own key logs the same minutes: what its history makes of both is not asked here)
+            let names = decoded_names(&e, car_b);
+            assert!(names.iter().any(|n| n.starts_with(KEY)), "the moved key's logs are the other car's: {names:?}");
+        }
+    });
+}
+
+#[test]
+fn key_taken_during_full_rebuild_days_gone_at_once() {
+    key_taken_during_full_rebuild(Phase::Days, false);
+}
+
+#[test]
+fn key_moved_during_full_rebuild_decoding_gone_at_once() {
+    key_taken_during_full_rebuild(Phase::Decoding, true);
+}
+
 /// A car whose lock a long job holds, with work of its own waiting for a worker: another car's new log goes on.
 #[test]
 fn one_stuck_car_does_not_stall_other_cars() {

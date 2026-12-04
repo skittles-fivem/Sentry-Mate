@@ -568,7 +568,16 @@ impl Engine {
             return Err(Error::Other("a made-up crash before a CAN key's samples were taken out".into()));
         }
         self.drop_key_samples(car)?;
-        self.rebuild_dirty(car)
+        self.rebuild_dirty(car)?;
+        // Windows left noted: a full rebuild of the car wants it ([`Engine::full_wants_car`]), and the noted rebuild
+        // leaves them to its switch, hours away maybe, the keys' drives, charges and positions shown all that while
+        // (another owner's car's, maybe). The car's lane rebuilds them in the history in use now, between its new logs
+        // and before a CAN import's backlog, as live work: the full rebuild's switch still sees the car's keys
+        // changed and makes the car again.
+        if !records::dirty(&self.inner.db, car)?.is_empty() {
+            self.lane_dirty_soon(car);
+        }
+        Ok(())
     }
 
     /// The samples of the CAN keys taken from `car` still noted ([`records::KeySamples`]) written again without
