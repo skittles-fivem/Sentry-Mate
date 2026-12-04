@@ -1070,9 +1070,16 @@ fn on_line(charging_now: bool, plugged: Option<bool>) -> bool {
     charging_now || plugged == Some(true)
 }
 
+/// Whether the Now gives reasons for keeping the car awake in state `word` ([`state_word`]): only while it is parked
+/// or charging (a driving car is awake for the drive, an asleep one is not awake).
+pub(crate) fn wakes_in(word: &str) -> bool {
+    matches!(word, "parked" | "charging")
+}
+
 /// The car's newest values as [`wake_reasons`] reads them: the Now's time, its values, and the Tesla API's newest
-/// reading while it is current. None before the car's first Now. (The stored samples keep none of these values, so
-/// only the awake span going on at the Now's time can be given them.)
+/// reading while it is current. None before the car's first Now, and while the car is not parked or charging
+/// ([`wakes_in`], as the Now's card). (The stored samples keep none of these values, so only the awake span going on
+/// at the Now's time can be given them.)
 pub(crate) fn wake_values_now(
     e: &Engine,
     car: CarId,
@@ -1081,6 +1088,9 @@ pub(crate) fn wake_values_now(
     let Some(n) = db.entry(car)?.and_then(|x| x.summary.now) else {
         return Ok(None);
     };
+    if !wakes_in(state_now(e, car, Some(&n))?.state) {
+        return Ok(None);
+    }
     let api = records::api_meta(db, car, model::Input::TeslaApi)?.meta;
     let fresh = api.at_ms > 0 && api.at_ms + STALE_MS >= n.at_ms;
     Ok(Some((n.at_ms, n.sample.extra, fresh.then_some(api))))
@@ -1258,7 +1268,7 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
     };
     // (only while the car is awake and not driving: the same values the flags show, never their spell's age, so the
     // card and the flags never disagree)
-    let reasons = if matches!(state, "parked" | "charging") { wake_reasons(&s.extra, m, charging) } else { Vec::new() };
+    let reasons = if wakes_in(state) { wake_reasons(&s.extra, m, charging) } else { Vec::new() };
     let est_range = estimated_range_km(e, car, &s, at)?;
     let tyres = tyres_judged(e, car, &s)?;
     let recommended = |kpa: f64, field: &str| {

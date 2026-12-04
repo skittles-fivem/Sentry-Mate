@@ -19,8 +19,8 @@ pub struct AwakeSpan {
     pub end_ms: u64,
     /// `vehicle`, `chassis`.
     pub buses: Vec<&'static str>,
-    /// `sentry`, `charging`, ... as the Now's `awake_reasons`, for the span going on at the car's newest values; an
-    /// older span's only `charging` (the stored samples keep no modes or doors).
+    /// `sentry`, `charging`, ... as the Now's `awake_reasons`, for the newest span going on at the car's newest values
+    /// while it is parked or charging; an older span's only `charging` (the stored samples keep no modes or doors).
     pub reasons: Vec<&'static str>,
     /// The pack's mean power over the span, kW (positive out of the pack); null without samples.
     pub avg_power_kw: Option<f64>,
@@ -66,6 +66,13 @@ pub(crate) fn awake_pieces(spans: &[StateSpan], busy: &[(u64, u64)]) -> Vec<(u64
         }
     }
     out
+}
+
+/// The start of the awake piece going on at the car's newest values `at` among `pieces` (start, end): the newest piece
+/// alone, when `at` is inside it or at most [`NOW_SLACK_MS`] past its end. Never an older piece, as one that ended at a
+/// drive's start a few minutes before `at`.
+fn going_piece(pieces: impl Iterator<Item = (u64, u64)>, at: u64) -> Option<u64> {
+    pieces.max_by_key(|p| p.0).filter(|&(x, y)| at >= x && at <= y.saturating_add(NOW_SLACK_MS)).map(|p| p.0)
 }
 
 pub(crate) fn bus_words(b: &[String]) -> Vec<&'static str> {
@@ -118,8 +125,12 @@ pub fn awake_reasons(e: &Engine, car: CarId, period: &Period, paging: &Paging) -
             .iter()
             .map(|d| (d.start_ms, d.end_ms))
             .collect();
-    let pieces: Vec<(u64, u64, Vec<String>, Source)> =
-        awake_pieces(&spans, &drives).into_iter().filter(|p| p.0 >= a && p.0 < b).collect();
+    let all = awake_pieces(&spans, &drives);
+    // the span going on at the car's newest values, while it is parked or charging (none while it drives): the
+    // newest piece alone, never an older one that ended before a drive
+    let now = super::now::wake_values_now(e, car)?;
+    let going = now.as_ref().and_then(|(at, ..)| going_piece(all.iter().map(|p| (p.0, p.1)), *at));
+    let pieces: Vec<(u64, u64, Vec<String>, Source)> = all.into_iter().filter(|p| p.0 >= a && p.0 < b).collect();
     let sig = format!("awake|{car}|{}", period.sig());
     let page = paginate(pieces, |p| (p.0 as f64, p.0.to_string()), true, &sig, paging, false)?;
     let charges: Vec<(u64, u64)> = super::charges::rows(
@@ -133,14 +144,11 @@ pub fn awake_reasons(e: &Engine, car: CarId, period: &Period, paging: &Paging) -
     .collect();
     // the span going on at the car's newest values is given the reasons those values show, as the Now's card is
     // (the stored samples keep no modes or doors: an older span has only its charges)
-    let now = super::now::wake_values_now(e, car)?;
     let mut items = Vec::with_capacity(page.items.len());
     for (x, y, buses, src) in page.items {
         let charging = charges.iter().any(|&(p, q)| p < y && q > x);
         let reasons = match &now {
-            Some((at, extra, m)) if *at >= x && *at <= y.saturating_add(NOW_SLACK_MS) => {
-                super::now::wake_reasons(extra, m.as_ref(), charging)
-            }
+            Some((_, extra, m)) if going == Some(x) => super::now::wake_reasons(extra, m.as_ref(), charging),
             _ if charging => vec!["charging"],
             _ => Vec::new(),
         };
@@ -186,5 +194,21 @@ mod tests {
         assert_eq!(bus_words(&p[0].2), vec!["vehicle", "chassis"]);
         assert_eq!((p[1].0, p[1].1), (170, 200));
         assert_eq!((p[2].0, p[2].1), (300, 350));
+    }
+
+    #[test]
+    fn only_the_newest_piece_is_going_on_at_the_newest_values() {
+        const MIN: u64 = 60_000;
+        // parked at home to minute 10, a 3 minute drive, parked at a shop from minute 13
+        let pieces = [(0, 10 * MIN), (13 * MIN, 14 * MIN)];
+        // at the shop, 4 minutes after the home piece ended: the shop's piece alone, never the home one
+        assert_eq!(going_piece(pieces.into_iter(), 14 * MIN), Some(13 * MIN));
+        // the shop's piece written a little behind the values: still it
+        assert_eq!(going_piece(pieces.into_iter(), 18 * MIN), Some(13 * MIN));
+        // long after the newest piece ended: none
+        assert_eq!(going_piece(pieces.into_iter(), 20 * MIN), None);
+        // values from before the newest piece began (the home piece is older): none
+        assert_eq!(going_piece(pieces.into_iter(), 12 * MIN), None);
+        assert_eq!(going_piece(std::iter::empty(), 12 * MIN), None);
     }
 }
