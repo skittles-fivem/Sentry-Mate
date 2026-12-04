@@ -1817,6 +1817,10 @@ impl Engine {
     /// Rebuilds the windows noted dirty for `car` (logs worked on whose windows wait, or a crash between a log's
     /// writing and its rebuild), joined where they meet ([`join_spans`]), and clears the note.
     pub(crate) fn rebuild_dirty(&self, car: CarId) -> Result<()> {
+        // (tests: a failure that lasts, as a damaged record would give)
+        if self.inner.rebuild_fail.load(Ordering::SeqCst) {
+            return Err(Error::Other(format!("a test's lasting failure rebuilding the windows noted for car {car}")));
+        }
         self.rebuild_noted(car, Noted::Logs)
     }
 

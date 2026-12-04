@@ -522,6 +522,7 @@ pub(crate) struct Inner {
     pub(crate) drop_samples_fail: std::sync::atomic::AtomicBool,
     /// Tests: every carrying on of the CAN keys taken from a car fails while set ([`Engine::finish_dropped_keys`]).
     pub(crate) look_fail: std::sync::atomic::AtomicBool,
+    pub(crate) rebuild_fail: std::sync::atomic::AtomicBool,
     /// Tests: a wait (ms) after each span of samples written again for a CAN key taken from its car, the car let go.
     pub(crate) drop_samples_pause_ms: AtomicU64,
     /// Tests: the next finding of a new key's car waits this long (ms), then fails.
@@ -851,6 +852,7 @@ impl Engine {
                 full_waits_for: AtomicU64::new(0),
                 drop_samples_fail: std::sync::atomic::AtomicBool::new(false),
                 look_fail: std::sync::atomic::AtomicBool::new(false),
+                rebuild_fail: std::sync::atomic::AtomicBool::new(false),
                 drop_samples_pause_ms: AtomicU64::new(0),
                 key_car_fail: Mutex::new(None),
                 noted_windows: Mutex::new(None),
@@ -1643,6 +1645,13 @@ impl Engine {
     #[doc(hidden)]
     pub fn look_fail_for_tests(&self, on: bool) {
         self.inner.look_fail.store(on, Ordering::SeqCst);
+    }
+
+    /// Makes every rebuilding of the windows noted as logs' ([`Engine::rebuild_dirty`]) fail while `on`, as a damaged
+    /// record would (tests).
+    #[doc(hidden)]
+    pub fn rebuild_fail_for_tests(&self, on: bool) {
+        self.inner.rebuild_fail.store(on, Ordering::SeqCst);
     }
 
     /// The look at the car tried again after a failure ([`Engine::reconcile_later`]): whether one waits now, and how
