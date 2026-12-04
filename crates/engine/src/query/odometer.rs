@@ -182,6 +182,13 @@ impl Odometer {
         (self.dropped.partition_point(|&t| t < b) - self.dropped.partition_point(|&t| t < a)) as u64
     }
 
+    /// When the newest reading before `t` was, if it was left out (no kept reading as new or newer before `t`).
+    pub(crate) fn left_out_newest_before(&self, t: u64) -> Option<u64> {
+        let d = *self.dropped[..self.dropped.partition_point(|&x| x < t)].last()?;
+        let k = self.kept.partition_point(|x| x.t < t);
+        k.checked_sub(1).is_none_or(|k| self.kept[k].t < d).then_some(d)
+    }
+
     /// Whether `[a, b)` had readings and every one was left out: the odometer says nothing of its distance (its two
     /// ends are the same kept reading from before, which would read as 0 km).
     pub(crate) fn none_kept_in(&self, a: u64, b: u64) -> bool {

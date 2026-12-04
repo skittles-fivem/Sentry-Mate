@@ -123,8 +123,8 @@ fn odometer_kept_over(odo: &Odometer, a: u64, b: u64, still: Option<u64>) -> (Op
 /// own first kept reading, or earlier at the kept reading from before the stretch plus the km the stretch's periods
 /// logged, whichever is less: the stretch's km (its periods show what the drives logged) are not counted again in
 /// it, and the km driven in it before its first kept reading are not lost. A stretch that began before the first
-/// slot (the period just before it had readings and none was kept) is not known here: the first period after it
-/// starts at its own first kept reading.
+/// slot (the newest reading before it was left out, with none kept in its period, however many periods without
+/// readings lie between) is not known here: the first period after it starts at its own first kept reading.
 fn odometer_kept_slots(
     odo: &Odometer,
     slots: &[Slot],
@@ -137,7 +137,8 @@ fn odometer_kept_slots(
     let mut gap: Option<Option<f64>> = slots
         .first()
         .filter(|f| p != P::All && f.start > 0)
-        .is_some_and(|f| odo.none_kept_in(tz::period_of(f.start - 1, p, zone).0, f.start))
+        .and_then(|f| Some((odo.left_out_newest_before(f.start)?, f.start)))
+        .is_some_and(|(d, t)| odo.none_kept_in(tz::period_of(d, p, zone).0, t))
         .then_some(None);
     slots
         .iter()

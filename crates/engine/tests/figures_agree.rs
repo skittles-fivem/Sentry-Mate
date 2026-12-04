@@ -544,6 +544,34 @@ fn the_day_after_a_left_out_stretch_keeps_the_km_of_its_first_drive_without_an_o
     assert_eq!((total(&days), total(&stats("week")), by_odometer), (truth, truth, truth), "{:?}", m.items);
 }
 
+// A page of days that starts on a Monday, after a Friday whose readings were all left out and a weekend parked: the
+// Monday is measured from its own first kept reading, not from Thursday's, so Friday's km are not counted in it.
+
+#[test]
+fn a_page_after_a_left_out_friday_and_a_parked_weekend_does_not_count_fridays_km() {
+    let k = kit();
+    // D is a Friday: Thursday 30 km from 10,000 km, Friday 80 km read at 60,000 km (a wrong value), the weekend
+    // parked, Monday and Tuesday 30 km a day
+    let at = |day: i64| (D as i64 + day * 24 * H as i64) as u64 + 8 * H;
+    put_drives(
+        &k,
+        &[
+            with_odo(live_drive(&k, at(-1), 60, 30.0, None), Some(10_000.0), Some(10_030.0)),
+            with_odo(live_drive(&k, at(0), 60, 80.0, None), Some(60_000.0), Some(60_080.0)),
+            with_odo(live_drive(&k, at(3), 60, 30.0, None), Some(10_110.0), Some(10_140.0)),
+            with_odo(live_drive(&k, at(4), 60, 30.0, None), Some(10_140.0), Some(10_170.0)),
+        ],
+    );
+    let monday = D + 3 * 24 * H;
+    let span = Period::new(Some(monday), Some(monday + 2 * 24 * H));
+    let s = query::reports::statistics(&k.engine, &[k.car], "day", &span, &Paging::first(10)).unwrap();
+    let row = s.items.iter().find(|r| r.period_start_ms == monday).unwrap_or_else(|| panic!("{:?}", s.items));
+    assert_eq!(row.distance_odometer_km, Some(30.0), "{row:?}");
+    let m = query::reports::mileage(&k.engine, k.car, &span, Some("day"), &Paging::first(10)).unwrap().body;
+    let row = m.items.iter().find(|r| r.period_start_ms == monday).unwrap_or_else(|| panic!("{:?}", m.items));
+    assert_eq!((row.distance_km, row.odometer_start_km), (Some(30.0), Some(10_110.0)), "{row:?}");
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // A car with no stored rated consumption (none typed, none imported) weighs its drives against the one measured from
 // its own energy and range readings, as the Efficiency page shows it, and says so; with none at all, no efficiency.
