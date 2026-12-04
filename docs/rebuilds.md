@@ -282,6 +282,17 @@ Proof: `the_local_teslamates_battery_level_sent_again_is_no_new_reading` (and, f
 `an_old_battery_level_is_never_given_a_new_time`, `the_brokers_kept_battery_level_at_a_subscription_is_not_a_new_reading`
 in `crates/tmlocal/src/map.rs`).
 
+<a id="rules-9"></a>
+### rules-9: a drive's end odometer below its own start is not stored
+
+A drive the Tesla API sees ends at the API's parked reading and its odometer. When that reading (or any last
+reading) was more than a km below the drive's own start, the drive still stored it as its end odometer: a value that
+cannot be right, which the car's odometer series (Statistics, Mileage, Compare) then had to pass over, and before the
+series looked past single readings it left out every reading after it (a week of drives read as 0 km by odometer).
+Now such an end is not stored: the drive keeps its start odometer and its distance (from GPS where the odometer says
+nothing). An end below the start by up to a km (an odometer read in steps) is kept as before. Proof:
+`an_end_odometer_below_the_drives_own_start_is_not_stored`.
+
 <a id="trust-2"></a>
 ### trust-2: a chain break fails only the log that breaks it
 

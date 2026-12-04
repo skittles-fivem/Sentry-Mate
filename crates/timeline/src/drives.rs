@@ -53,7 +53,8 @@ const ODOMETER_SLACK_KM: f64 = 1.0;
 /// the time between them (one bad value) is passed over for the one before it. Where the odometer was first read
 /// later than the hold time after the start, or last read earlier than that before the end (lost frames, an input
 /// that sends it late), the GPS distance of the stretch it missed is added and the odometer at that end is worked out
-/// from it; with no fixes there, the distance is what the odometer has.
+/// from it; with no fixes there, the distance is what the odometer has. An end odometer more than
+/// [`ODOMETER_SLACK_KM`] below the drive's own start is not stored.
 pub(crate) fn make(
     car: CarId,
     s: &[&Sample],
@@ -98,6 +99,13 @@ pub(crate) fn make(
             *km += tail;
             end_odometer_km = end_odometer_km.map(|o| o + tail);
         }
+    }
+    // an end more than the slack below the drive's own start cannot be right (an API's parked reading of a moment
+    // before, a value of something else): it is not stored, so the car's odometer series never has to pass over it
+    if let (Some(a), Some(b)) = (start_odometer_km, end_odometer_km)
+        && b < a - ODOMETER_SLACK_KM
+    {
+        end_odometer_km = None;
     }
     let distance_km = by_odometer.or_else(|| gps_km(&track, params.max_gps_kmh));
     if end_ms - start_ms < params.min_drive_ms {
@@ -148,4 +156,41 @@ pub(crate) fn make(
         inputs: model::Inputs::SMO,
         rules_version: RULES_VERSION,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use model::Gear;
+
+    /// Ten minutes of driving north at 36 km/h, a sample every 10 s, the odometer read at each.
+    fn drive(odometer: impl Fn(usize) -> f64) -> Vec<Sample> {
+        (0..=60)
+            .map(|i| Sample {
+                t_ms: 1_000_000 + i as u64 * 10_000,
+                lat: Some(10.0 + i as f64 * 0.1 / 111.32),
+                lon: Some(-30.0),
+                speed_kmh: Some(36.0),
+                gear: Some(Gear::D),
+                odometer_km: Some(odometer(i)),
+                ..Sample::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_end_odometer_below_the_drives_own_start_is_not_stored() {
+        let params = Params::default();
+        // the last reading 10 km below the start (a parked reading of before, read as the end)
+        let s = drive(|i| if i == 60 { 990.0 } else { 1000.0 + i as f64 * 0.1 });
+        let refs: Vec<&Sample> = s.iter().collect();
+        let d = make(1, &refs, None, None, &params, &[]).unwrap();
+        assert_eq!((d.start_odometer_km, d.end_odometer_km), (Some(1000.0), None));
+        // within the slack it is kept (an odometer read in steps)
+        let s = drive(|i| if i == 60 { 999.5 } else { 1000.0 + i as f64 * 0.001 });
+        let refs: Vec<&Sample> = s.iter().collect();
+        let d = make(1, &refs, None, None, &params, &[]).unwrap();
+        assert_eq!(d.end_odometer_km, Some(999.5));
+    }
 }
