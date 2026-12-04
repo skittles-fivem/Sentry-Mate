@@ -246,8 +246,9 @@ test('awake reasons: a wake flag the card shows On is named even when the server
       await page.waitForTimeout(500);
       const text = await page.evaluate(() => document.body.innerText);
       assert.doesNotMatch(text, /should fall asleep soon/);
-      assert.match(text, /Sentry mode is on \(recording\)/);
-      assert.match(text, /Battery kept warm/);
+      // the "Why the car is awake" list itself, item by item (the Doors and modes card has rows of the same words)
+      const listed = await page.evaluate(() => [...document.querySelectorAll('.why-list li b')].map((b) => b.textContent));
+      assert.deepEqual(listed, ['Sentry mode is on', 'Battery kept warm']);
     } finally { await context.close(); }
   } finally { await server.stop(); }
 });

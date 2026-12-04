@@ -48,7 +48,7 @@ const pct = (v) => format(v, 'percent');
 
 // why the car is awake, in words, with a line of help
 const AWAKE = {
-  sentry: ['Sentry mode is on (recording)', 'The cameras watch the car. It stays awake while Sentry is on.'],
+  sentry: ['Sentry mode is on', 'The cameras watch the car. It stays awake while Sentry is on.'],
   keep_climate_on: ['Keep climate on', 'Climate runs while the car is parked.'],
   keep_climate_dog: ['Dog mode', 'Climate keeps the cabin comfortable for a pet.'],
   keep_climate_camp: ['Camp mode', 'Climate, lights and power stay on for camping.'],
