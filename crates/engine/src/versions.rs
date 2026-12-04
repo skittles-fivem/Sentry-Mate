@@ -134,8 +134,8 @@ pub const BUMPS: &[Bump] = &[
     Bump {
         part: Part::Rules,
         version: 9,
-        what: "a drive whose end odometer reads more than a km below its own start no longer stores the one of the two its readings in between show wrong, so one wrong reading cannot leave the odometer readings after it out of Statistics",
-        proof: "an_end_odometer_below_the_drives_own_start_is_not_stored",
+        what: "a drive whose end odometer reads more than a km below its own start no longer stores the one of the two its readings in between show wrong but the nearest of those readings that agrees with the other, so one wrong reading cannot leave the odometer readings after it out of Statistics",
+        proof: "an_end_odometer_below_the_drives_own_start_gives_way_to_its_last_true_reading",
         proof_file: "crates/timeline/src/drives.rs",
     },
     Bump {

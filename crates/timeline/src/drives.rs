@@ -104,18 +104,28 @@ pub(crate) fn make(
     // an end more than the slack below the drive's own start: one of the two cannot be right (an API's parked reading
     // of a moment before read as the end, a start read high from a stale sample or another input). The drive's
     // readings in between tell which: below the start, the start is wrong; above the end, the end is. The wrong one
-    // is not stored, so the car's odometer series never has to pass over it; with nothing to tell, both are (the
-    // series weighs them against the car's other readings)
+    // is not stored but gives way to the drive's nearest reading that agrees with the other (a wrong start to the
+    // first reading after it below it and not above the end, a wrong end to the last reading before it above it and
+    // not below the start), so the car's odometer series never has to pass over it and the drive keeps both ends;
+    // with nothing to tell, both are stored (the series weighs them against the car's other readings)
     if let (Some(a), Some(b), Some(i), Some(j)) = (start_odometer_km, end_odometer_km, first_read, last_read)
         && b < a - ODOMETER_SLACK_KM
     {
         let between = || track[i + 1..j].iter().filter_map(|x| x.odometer_km);
         let start_wrong = between().filter(|&o| o < a - ODOMETER_SLACK_KM).count();
         let end_wrong = between().filter(|&o| o > b + ODOMETER_SLACK_KM).count();
+        let read = |k: &&Sample| k.odometer_km;
         if start_wrong > end_wrong {
-            start_odometer_km = None;
+            start_odometer_km = track[i + 1..=j]
+                .iter()
+                .filter_map(read)
+                .find(|&o| o < a - ODOMETER_SLACK_KM && o <= b + ODOMETER_SLACK_KM);
         } else if end_wrong > start_wrong {
-            end_odometer_km = None;
+            end_odometer_km = track[i..j]
+                .iter()
+                .rev()
+                .filter_map(read)
+                .find(|&o| o > b + ODOMETER_SLACK_KM && o >= a - ODOMETER_SLACK_KM);
         }
     }
     let distance_km = by_odometer.or_else(|| gps_km(&track, params.max_gps_kmh));
@@ -191,13 +201,15 @@ mod tests {
     }
 
     #[test]
-    fn an_end_odometer_below_the_drives_own_start_is_not_stored() {
+    fn an_end_odometer_below_the_drives_own_start_gives_way_to_its_last_true_reading() {
         let params = Params::default();
         // the last reading 10 km below the start (a parked reading of before, read as the end)
         let s = drive(|i| if i == 60 { 990.0 } else { 1000.0 + i as f64 * 0.1 });
         let refs: Vec<&Sample> = s.iter().collect();
         let d = make(1, &refs, None, None, &params, &[]).unwrap();
-        assert_eq!((d.start_odometer_km, d.end_odometer_km), (Some(1000.0), None));
+        assert_eq!(d.start_odometer_km, Some(1000.0));
+        // the last reading before it, the drive's true end
+        assert!(d.end_odometer_km.is_some_and(|o| (o - 1005.9).abs() < 1e-9), "{:?}", d.end_odometer_km);
         // within the slack it is kept (an odometer read in steps)
         let s = drive(|i| if i == 60 { 999.5 } else { 1000.0 + i as f64 * 0.001 });
         let refs: Vec<&Sample> = s.iter().collect();
@@ -206,14 +218,15 @@ mod tests {
     }
 
     #[test]
-    fn a_start_odometer_above_the_drives_own_readings_is_not_stored() {
+    fn a_start_odometer_above_the_drives_own_readings_gives_way_to_its_first_true_reading() {
         let params = Params::default();
         let s = drive(|i| 1000.0 + i as f64 * 0.1);
-        // the sample just before it read 20 km high (a stale value, another input's): the true end is kept
+        // the sample just before it read 20 km high (a stale value, another input's): the true end is kept, and the
+        // start is the first reading after it (the drive's true start)
         let prev = Sample { t_ms: s[0].t_ms - 5_000, odometer_km: Some(1020.0), gear: Some(Gear::P), ..s[0].clone() };
         let refs: Vec<&Sample> = s.iter().collect();
         let d = make(1, &refs, Some(&prev), None, &params, &[]).unwrap();
-        assert_eq!(d.start_odometer_km, None);
+        assert_eq!(d.start_odometer_km, Some(1000.0));
         assert!(d.end_odometer_km.is_some_and(|o| (o - 1006.0).abs() < 1e-9), "{:?}", d.end_odometer_km);
         // with nothing in between to tell, both are kept
         let mut two = [s[0].clone(), s[60].clone()];

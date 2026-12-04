@@ -291,10 +291,12 @@ cannot be right, which the car's odometer series (Statistics, Mileage, Compare) 
 series looked past single readings it left out every reading after it (a week of drives read as 0 km by odometer).
 Now the drive's readings in between tell which of the two is wrong, and that one is not stored: readings above the
 end make the end wrong, readings below the start (a start read high from a stale sample or another input) make the
-start wrong. The drive keeps the other and its distance (from GPS where the odometer says nothing). With nothing in
-between to tell, both are stored and the series weighs them against the car's other readings. An end below the start
+start wrong. The wrong one gives way to the drive's nearest reading that agrees with the other: a wrong start to the
+first reading after it that is below it and not above the end, a wrong end to the last reading before it that is
+above it and not below the start. The drive keeps its distance (from GPS where the odometer says nothing). With
+nothing in between to tell, both are stored and the series weighs them against the car's other readings. An end below the start
 by up to a km (an odometer read in steps) is kept as before. Proof:
-`an_end_odometer_below_the_drives_own_start_is_not_stored`, `a_start_odometer_above_the_drives_own_readings_is_not_stored`.
+`an_end_odometer_below_the_drives_own_start_gives_way_to_its_last_true_reading`, `a_start_odometer_above_the_drives_own_readings_gives_way_to_its_first_true_reading`.
 
 <a id="trust-2"></a>
 ### trust-2: a chain break fails only the log that breaks it
