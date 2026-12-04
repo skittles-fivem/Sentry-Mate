@@ -103,7 +103,6 @@ fn mi(x: Option<f64>) -> Option<f64> {
     x.map(|m| m * KM_PER_MILE)
 }
 
-/// A window's position number (0 closed, anything else open, partly or fully): whether it is open.
 /// The charger's volts or amps the API sent (`x`) while the car charges, 0 while it does not, none while that is not
 /// known.
 fn charger(charging: Option<bool>, x: Option<f64>) -> Option<f64> {
@@ -114,6 +113,7 @@ fn charger(charging: Option<bool>, x: Option<f64>) -> Option<f64> {
     }
 }
 
+/// A window's position number (0 closed, anything else open, partly or fully): whether it is open.
 fn window(v: &Value, key: &str) -> Option<bool> {
     let x = v.get("vehicle_state")?.get(key)?;
     x.as_f64().filter(|n| n.is_finite()).map(|n| n != 0.0).or_else(|| x.as_bool())
