@@ -938,7 +938,11 @@ async fn serve(
             }
             Next::Restart => {
                 stop(&mut housekeeping);
-                let left = side.stop(site::ENGINE_STOP_RESTART, IMPORTS_STOP_RESTART).await;
+                // (the next start opens the same data folder: none of this engine's writes may come after)
+                let (left, lingering) = side.stop(site::ENGINE_STOP_RESTART, IMPORTS_STOP_RESTART).await;
+                if let Some(l) = lingering {
+                    l.wait("restart").await;
+                }
                 drop(server);
                 if left > 0 {
                     return Err(restart_refused(left));
@@ -951,10 +955,21 @@ async fn serve(
         tracing::info!("import: the imported data is checked; this server stops its uploads and switches to it");
         let g = gate.clone();
         // the history and the web side first: they write to the data folder without the gate
-        let left = side.stop(site::ENGINE_STOP_RESTART, IMPORTS_STOP_RESTART).await;
+        let (left, lingering) = side.stop(site::ENGINE_STOP_RESTART, IMPORTS_STOP_RESTART).await;
         if left > 0 {
+            if let Some(l) = lingering {
+                l.wait("import").await;
+            }
             stop(&mut housekeeping);
             return Err(restart_refused(left));
+        }
+        if let Some(l) = lingering {
+            // the engine's own background work still writes the data folder: no switch under it; tried again once it
+            // ended, as when the writes don't pause in time
+            tracing::warn!("import: the history's background work didn't stop in time; trying again once it has");
+            l.wait("import").await;
+            stop(&mut housekeeping);
+            continue;
         }
         let pause = match tokio::task::spawn_blocking(move || g.pause(GATE_WAIT)).await? {
             Ok(p) => p,
@@ -1082,8 +1097,11 @@ impl Side {
                 stopped.push("MQTT publishing (its retained topics cleared)".into());
             }
         }
-        if let Some(e) = self.engine.as_mut() {
-            e.stop(wait).await;
+        if let Some(e) = self.engine.as_mut()
+            && let Some(l) = e.stop(wait).await
+        {
+            // (the data is about to be the new server's: nothing writes it here once the move is told it stopped)
+            l.wait("move").await;
         }
         stopped.push("the history's own work (decoding, rebuilds, the GPS fit, compaction, the upkeep)".into());
         stopped.join(", ")
@@ -1097,8 +1115,9 @@ impl Side {
     /// Stops the checks and imports under way (at their next read or batch of rows), the web port (its connections
     /// end) and then the engine (waiting at most `wait` for a log under way); then waits at most `imports_wait` for
     /// the imports to end. How many imports and checks still run after that (each writes nothing more once it sees
-    /// its stop; its job stays as saved, and the next start makes a cut import `ready`, interrupted).
-    async fn stop(&mut self, wait: Duration, imports_wait: Duration) -> usize {
+    /// its stop; its job stays as saved, and the next start makes a cut import `ready`, interrupted), and `Some` when
+    /// the engine's own threads that write the data folder still ran after `wait` ([`site::EngineRun::stop`]).
+    async fn stop(&mut self, wait: Duration, imports_wait: Duration) -> (usize, Option<site::Lingering>) {
         // first: the imports' own threads are not the runtime's tasks, and nothing else tells them
         let imports = self.imports();
         if let Some(im) = &imports {
@@ -1123,10 +1142,11 @@ impl Side {
         if let Some(app) = self.app.take() {
             site::flush(&app).await;
         }
-        if let Some(mut e) = self.engine.take() {
-            e.stop(wait).await;
-        }
-        match imports {
+        let lingering = match self.engine.take() {
+            Some(mut e) => e.stop(wait).await,
+            None => None,
+        };
+        let left = match imports {
             Some(im) => {
                 let left = imports_ended(&im, imports_wait).await;
                 if left > 0 {
@@ -1138,7 +1158,8 @@ impl Side {
                 left
             }
             None => 0,
-        }
+        };
+        (left, lingering)
     }
 }
 

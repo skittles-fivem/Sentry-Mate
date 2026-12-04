@@ -764,6 +764,12 @@ impl Drop for Writer {
     }
 }
 
+/// A [`Writer`] held by a test ([`Engine::hold_writer`]).
+#[doc(hidden)]
+pub struct HeldWriter {
+    _writer: Writer,
+}
+
 /// A task that waits longer than this for one of the engine runtime's blocking threads is told of ([`pool_watch`]).
 const POOL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How often [`pool_watch`] looks.
@@ -1335,6 +1341,19 @@ impl Engine {
             return false;
         }
         true
+    }
+
+    /// A place of a thread that writes the data folder by itself, held until dropped (tests: a stop waits for it);
+    /// `None` once the engine is stopping.
+    #[doc(hidden)]
+    pub fn hold_writer(&self) -> Option<HeldWriter> {
+        self.writer().map(|w| HeldWriter { _writer: w })
+    }
+
+    /// How many of the engine's own threads that write the data folder by themselves run now (tests).
+    #[doc(hidden)]
+    pub fn writers_running(&self) -> usize {
+        *lock(&self.inner.writers.running)
     }
 
     /// Whether the runtime's blocking threads answer a task within [`POOL_WAIT`] now (tests: that work held them

@@ -77,20 +77,46 @@ impl EngineRun {
     }
 
     /// Stops the background work, waiting at most `wait` for a log being decoded (what is left is picked up on the
-    /// next start: the engine compares every car's logs with what it recorded).
-    pub async fn stop(&mut self, wait: Duration) {
+    /// next start: the engine compares every car's logs with what it recorded). `Some` when the engine's own threads
+    /// that write the data folder still ran after `wait`: the data folder must not change (an import switched to, a
+    /// move, a restart) before [`Lingering::wait`] says they ended.
+    pub async fn stop(&mut self, wait: Duration) -> Option<Lingering> {
         // a compaction pass ends at its next unit (a few seconds at most), before the data folder may change
         let e = self.engine.clone();
         let _ = tokio::task::spawn_blocking(move || e.compact_stop()).await;
         // a full rebuild's worker outlives the runtime: told first, so it leaves its run for the next start rather
         // than go on with a runtime that no longer answers it; the threads that write the data folder by themselves
         // (the pack's day readings, the long periods worked out ahead) outlive it too: they end at their next step,
-        // waited for a little, before the data folder may change
+        // waited for the caller's whole wait, before the data folder may change
         self.engine.stopping();
         let e = self.engine.clone();
-        let _ = tokio::task::spawn_blocking(move || e.stop_writers(wait.min(ENGINE_STOP))).await;
+        let ended = tokio::task::spawn_blocking(move || e.stop_writers(wait)).await.unwrap_or(false);
         if let Some(rt) = self.rt.take() {
             let _ = tokio::task::spawn_blocking(move || rt.shutdown_timeout(wait)).await;
+        }
+        (!ended).then(|| Lingering(self.engine.clone()))
+    }
+}
+
+/// A stopped engine whose own threads that write the data folder still ran when its stop gave up waiting for them.
+pub struct Lingering(engine::Engine);
+
+impl Lingering {
+    /// Waits until those threads ended (each ends at its next step), saying now and then that `what` waits for them:
+    /// nothing may change the data folder while one of them may still write it.
+    pub async fn wait(self, what: &str) {
+        loop {
+            let e = self.0.clone();
+            match tokio::task::spawn_blocking(move || e.stop_writers(ENGINE_STOP_RESTART)).await {
+                Ok(true) => return,
+                Ok(false) => {
+                    tracing::warn!(
+                        "{what}: waiting for the history's background work to end before the data folder changes"
+                    )
+                }
+                // (the wait itself failed: waited for again)
+                Err(_) => tokio::time::sleep(ENGINE_STOP).await,
+            }
         }
     }
 }
@@ -401,7 +427,7 @@ fn delta(before: &serde_json::Value, after: &serde_json::Value) -> Option<serde_
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use serde_json::json;
 
@@ -414,6 +440,47 @@ mod tests {
             json!({ "speed_kph": { "value": 12.0, "at_ms": 2 }, "flags": { "sentry": true }, "gone": null })
         );
         assert_eq!(delta(&b, &b), None);
+    }
+
+    /// An engine run over a new data folder, its background work started.
+    fn engine_run(dir: &Path) -> EngineRun {
+        let (data, keys) = (dir.join("data"), dir.join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let store = ingest::Store::new(data.join("can"), v.clone());
+        EngineRun::open(&data, v, store, None, true).unwrap()
+    }
+
+    /// A stop waits the caller's whole wait for the engine's own threads that write the data folder (a restart's,
+    /// an import's and a move's 60 s, not a few seconds), and says so when one still runs after it, until it ended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_waits_its_whole_wait_for_the_engines_writers_and_says_when_one_still_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        // one writing for 7 s, past the 5 s of a plain stop: a stop of 20 s waits for it
+        let mut run = engine_run(&dir.path().join("a"));
+        let held = run.engine.hold_writer().unwrap();
+        let t = std::time::Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(7));
+            drop(held);
+        });
+        assert!(run.stop(Duration::from_secs(20)).await.is_none(), "the stop gave up on a writer within its wait");
+        assert!(t.elapsed() >= Duration::from_secs(6));
+        assert_eq!(run.engine.writers_running(), 0);
+        // one writing past the stop's wait: told of, and waited for until it ended
+        let mut run = engine_run(&dir.path().join("b"));
+        let held = run.engine.hold_writer().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let _ = rx.recv_timeout(Duration::from_secs(60));
+            drop(held);
+        });
+        let lingering = run.stop(Duration::from_millis(200)).await.expect("a writer still ran: not told of");
+        assert_eq!(run.engine.writers_running(), 1);
+        let _ = tx.send(());
+        tokio::time::timeout(Duration::from_secs(30), lingering.wait("test")).await.unwrap();
+        assert_eq!(run.engine.writers_running(), 0);
     }
 
     #[test]
