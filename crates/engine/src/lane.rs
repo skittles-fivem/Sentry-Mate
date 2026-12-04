@@ -55,6 +55,8 @@ struct Lane {
     /// The windows noted left to rebuild ([`records::dirty`]) are rebuilt once the lane has no live log waiting, in
     /// turn with runs of bulk ones.
     dirty: bool,
+    /// The times running a piece of those windows was given up for live work ([`Engine::lane_dirty`]).
+    dirty_gave_up: u32,
 }
 
 /// The cars' lanes ([`crate::Inner::lanes`]): a car is here while its lane's thread runs.
@@ -264,6 +266,14 @@ impl Engine {
     /// meanwhile first, so a backlog of windows never keeps a new log waiting longer than that. Also once other work
     /// waits for the car as live work does: the car is let go after the piece under way, and that work has it before
     /// the next hold ([`Engine::let_live_in`]).
+    ///
+    /// A piece is given up unwritten, its windows still noted and asked for again, as soon as a full rebuild's copy or
+    /// switch waits for the car ([`Engine::full_waits_for_car`]: not merely while the full rebuild makes the car, hours
+    /// of decoding, or a taken key's drives and positions would stay until its switch), or live work does (an input's
+    /// new data, a log come to the lane): what waits goes in, then the piece is begun again. A piece given up so for
+    /// live work [`crate::pipeline::NOTED_LIVE_TRIES`] times running (counted in the lane, across its turns) is built
+    /// to its end the next time (else a car whose logs come faster than the piece would never have it done); for a
+    /// full rebuild's wait always (its switch makes the car again).
     fn lane_dirty(&self, car: CarId) -> Result<()> {
         let _hot = crate::hot::Keep::new(self);
         self.rebuild_noted_by(car, crate::pipeline::Noted::Logs, NotedBy::Lane)?;
@@ -384,8 +394,20 @@ impl Engine {
     }
 
     /// Whether live logs wait in the car's lane.
-    fn lane_has_live(&self, car: CarId) -> bool {
+    pub(crate) fn lane_has_live(&self, car: CarId) -> bool {
         lock(&self.inner.lanes.map).get(&car).is_some_and(|l| !l.live.is_empty())
+    }
+
+    /// The times running a piece of the windows the car's lane rebuilds was given up for live work.
+    pub(crate) fn lane_gave_up(&self, car: CarId) -> u32 {
+        lock(&self.inner.lanes.map).get(&car).map_or(0, |l| l.dirty_gave_up)
+    }
+
+    /// Sets [`Engine::lane_gave_up`] (the lane's thread runs: the car is in the map).
+    pub(crate) fn set_lane_gave_up(&self, car: CarId, n: u32) {
+        if let Some(lane) = lock(&self.inner.lanes.map).get_mut(&car) {
+            lane.dirty_gave_up = n;
+        }
     }
 
     /// The windows the lane's logs (`spans`, as each noted it dirty) change, rebuilt once, joined where they meet;

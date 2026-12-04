@@ -1966,6 +1966,13 @@ impl Engine {
                 || (r.phase == Phase::Switching && self.full_switch_state() != SwitchState::Untouched))
     }
 
+    /// Whether a full rebuild's copy or switch waits for the car's lock now ([`Engine::full_car_lock`]): not only that
+    /// it is making the car ([`Engine::full_wants_car`]), which it is for hours while it decodes, the car in use all
+    /// that while.
+    pub(crate) fn full_waits_for_car(&self, car: CarId) -> bool {
+        self.inner.full_waits_for.load(Ordering::SeqCst) == u64::from(car) + 1
+    }
+
     /// Notes a rebuild of the car's positions as a GPS layout change does (tests).
     #[doc(hidden)]
     pub fn note_positions_redo_for_tests(&self, car: CarId) -> Result<()> {
@@ -3096,6 +3103,16 @@ impl Engine {
         let mut noted = false;
         let mut logged = 0u64;
         let mut stop = None;
+        // (noted while it waits, whatever way it ends: a piece of the car's noted windows its lane rebuilds is given up
+        // for it at once, [`Engine::full_waits_for_car`])
+        struct Waits<'a>(&'a std::sync::atomic::AtomicU64);
+        impl Drop for Waits<'_> {
+            fn drop(&mut self) {
+                self.0.store(0, Ordering::SeqCst);
+            }
+        }
+        self.inner.full_waits_for.store(u64::from(car) + 1, Ordering::SeqCst);
+        let waits = Waits(&self.inner.full_waits_for);
         let held = self.lock_live_with(car, l, || {
             let now = now_ms();
             if now.saturating_sub(last) < NOTE_EVERY_MS {
@@ -3130,6 +3147,7 @@ impl Engine {
             }
             true
         });
+        drop(waits);
         let g = match (held, stop) {
             (Some(g), _) => g,
             (None, Some(err)) => return Err(err),

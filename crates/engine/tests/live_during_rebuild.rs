@@ -1065,6 +1065,82 @@ fn key_moved_during_full_rebuild_decoding_gone_at_once() {
     key_taken_during_full_rebuild(Phase::Decoding, true);
 }
 
+/// A key taken from its car while a full rebuild of the car works out its days: its logs are one span that nothing
+/// cuts (twenty minutes on end, no cut point or settled span an hour in), so the car's lane rebuilds their windows as
+/// one piece, here one that would take ten minutes (the car held). The full rebuild, let go meanwhile, never waits for
+/// that piece at its switch: the piece is given up unwritten, its windows still noted, and the key's drives and charges
+/// are gone within seconds all the same.
+#[test]
+fn key_taken_during_full_rebuild_its_long_piece_gives_way_to_the_switch() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let (d, c) = drives_and_charges(&k, car);
+        assert!(d > 0 && c > 0, "the key's logs gave the car drives and charges: {d} {c}");
+        let e = k.engine.clone();
+        e.full_rebuild_hold_at(Some(Phase::Days));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        at_phase(&e, Phase::Days, None);
+        e.noted_piece_pause_for_tests(600_000);
+        let taken = Instant::now();
+        tokio::task::block_in_place(|| e.unassign_key(KEY)).unwrap();
+        // (the lane's piece of the key's windows under way, the car held)
+        let lane = |e: &Engine| e.car_holder_for_tests(car).is_some_and(|h| h.contains("windows its logs left"));
+        while !lane(&e) {
+            assert!(taken.elapsed() < Duration::from_secs(10), "the lane never took the key's windows");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (dirty, _, _) = noted_left(&k, car);
+        assert_eq!(dirty.len(), 1, "the key's windows are one span: {dirty:?}");
+        let given_up = e.noted_given_up_for_tests();
+        e.full_rebuild_hold_at(None);
+        let let_go = Instant::now();
+        loop {
+            let r = e.full_rebuild_status().unwrap().unwrap();
+            let past_wait = matches!(
+                r.switch_step,
+                Some(
+                    SwitchStep::CarryingImports
+                        | SwitchStep::KeepingIds
+                        | SwitchStep::CopyingSeries
+                        | SwitchStep::Swapping
+                        | SwitchStep::Records
+                        | SwitchStep::AfterSwitch
+                )
+            );
+            if !r.running() || (r.phase == Phase::Switching && past_wait) {
+                break;
+            }
+            assert!(
+                let_go.elapsed() < Duration::from_secs(10),
+                "the switch waits for the lane's piece: {:?}",
+                r.switch_waiting_for
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(e.noted_given_up_for_tests() > given_up, "the lane's piece was never given up for the switch");
+        // (what follows the switch not held for the test)
+        e.noted_piece_pause_for_tests(0);
+        loop {
+            let (d, c) = drives_and_charges(&k, car);
+            if d == 0 && c == 0 {
+                break;
+            }
+            let took = taken.elapsed();
+            assert!(
+                took <= Duration::from_secs(30),
+                "the taken key's {d} drives and {c} charges still shown after {took:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(full_done(&e).await.status, FullStatus::Done);
+        assert_eq!(drives_and_charges(&k, car), (0, 0), "the new history has the taken key's drives or charges");
+        let (dirty, dropped, keys) = noted_left(&k, car);
+        assert!(dirty.is_empty() && !dropped && !keys, "left to do: {dirty:?}, samples {dropped}, keys {keys}");
+    });
+}
+
 /// A car whose lock a long job holds, with work of its own waiting for a worker: another car's new log goes on.
 #[test]
 fn one_stuck_car_does_not_stall_other_cars() {

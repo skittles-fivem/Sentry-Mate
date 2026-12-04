@@ -509,6 +509,9 @@ pub(crate) struct Inner {
     pub(crate) noted_given_up: AtomicU64,
     /// Pieces of noted spans given up, unwritten, for live work waiting for their car ([`Engine::rebuild_noted`]).
     pub(crate) noted_live_given_up: AtomicU64,
+    /// The car (its id + 1; 0: none) whose lock a full rebuild's copy or switch waits for now
+    /// ([`Engine::full_waits_for_car`]): a piece of the windows the car's lane rebuilds is given up for it at once.
+    pub(crate) full_waits_for: AtomicU64,
     /// Tests: the next span of samples written again for a CAN key taken from its car is the last before a failure
     /// ([`Engine::drop_key_samples`]: the rest left to the next start).
     pub(crate) drop_samples_fail: std::sync::atomic::AtomicBool,
@@ -836,6 +839,7 @@ impl Engine {
                 noted_piece_pause_ms: AtomicU64::new(0),
                 noted_given_up: AtomicU64::new(0),
                 noted_live_given_up: AtomicU64::new(0),
+                full_waits_for: AtomicU64::new(0),
                 drop_samples_fail: std::sync::atomic::AtomicBool::new(false),
                 drop_samples_pause_ms: AtomicU64::new(0),
                 key_car_fail: Mutex::new(None),

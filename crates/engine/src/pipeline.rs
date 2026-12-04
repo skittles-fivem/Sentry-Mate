@@ -1848,11 +1848,18 @@ impl Engine {
         let mut plans: (u64, u32) = (u64::MAX, 0);
         // (what the work leaves to a full rebuild of the car: a job all of it once the full rebuild is about to switch
         // the car; the lane none, its logs' windows built in the history in use while the full rebuild runs)
-        let full_wants = || by == NotedBy::Job && self.full_wants_car(car);
+        let full_wants = || match by {
+            NotedBy::Job => self.full_wants_car(car),
+            NotedBy::Lane => self.full_waits_for_car(car),
+        };
         let l = self.car_lock(car);
         let began = Instant::now();
-        // (the times running the piece under way was given up for live work)
-        let mut live_gave_up = 0u32;
+        // (the times running the piece under way was given up for live work: the lane's kept in the lane, each
+        // give-up ending its turn)
+        let mut live_gave_up = match by {
+            NotedBy::Job => 0u32,
+            NotedBy::Lane => self.lane_gave_up(car),
+        };
         loop {
             if full_wants() {
                 return Ok(());
@@ -1939,7 +1946,8 @@ impl Engine {
             // to its end the next time (a car whose new logs come faster than one of its pieces is built would else
             // never have it done): a log waits for one piece at most once in a while, never for a backlog.
             let live_ok = live_gave_up < NOTED_LIVE_TRIES;
-            let wants = || full_wants() || (live_ok && self.live_waiting(car));
+            let live = || self.live_waiting(car) || (by == NotedBy::Lane && self.lane_has_live(car));
+            let wants = || full_wants() || (live_ok && live());
             let stop = self.piece_stop(&wants);
             // (where what the piece wrote ends, and how far it read; `None`: given up)
             let built = if !long {
@@ -1972,13 +1980,23 @@ impl Engine {
                     tracing::info!("car {car}: {what} given up for its full rebuild, which makes it again");
                     return Ok(());
                 }
-                // (live work waits: let in, the piece begun again after it, the window carried on as it was)
+                // (live work waits: let in, the piece begun again after it, the window carried on as it was; the
+                // lane's turn ends, its live logs first)
                 live_gave_up += 1;
                 self.inner.noted_live_given_up.fetch_add(1, Ordering::SeqCst);
+                if by == NotedBy::Lane {
+                    self.set_lane_gave_up(car, live_gave_up);
+                    return Ok(());
+                }
                 going = Some((from, start, to, (a, b), db.version(car)));
                 continue;
             };
-            live_gave_up = 0;
+            if live_gave_up != 0 {
+                live_gave_up = 0;
+                if by == NotedBy::Lane {
+                    self.set_lane_gave_up(car, 0);
+                }
+            }
             // (tests: a piece that takes long, the car held; the pieces and what they built over)
             self.inner.noted_spans.fetch_add(1, Ordering::SeqCst);
             if let Some(v) = lock(&self.inner.noted_windows).as_mut() {
