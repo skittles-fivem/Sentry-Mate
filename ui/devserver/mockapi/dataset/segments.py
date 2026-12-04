@@ -713,9 +713,9 @@ class Charge(Seg):
         bv = battery_values(car, t, soc, batt)
         ac = self.ckind == "ac"
         tm = self.source == "teslamate"
-        # the pack's own volts and amps come from the battery's controller in the car's logs; an import has only
-        # the charger's figures (as the server: null columns, never the charger's shown as the pack's)
-        own = self.source == "can"
+        # the pack's own volts and amps come from the battery's controller in the car's logs (SMO); an import and the
+        # Tesla API alone have only the charger's figures (as the server: null columns, never the charger's as the pack's)
+        own = self.source == "can" and "smo" in self.inputs
         heater = self.heater_kw(t)
         return {
             "power_kw": round(p, 2), "volts_v": round(v, 1) if own else None, "amps_a": round(amps, 1) if own else None,
@@ -732,6 +732,8 @@ class Charge(Seg):
             "dc_volts_v": None if ac else round(v + 2, 1),
             "dc_amps_a": None if ac else round(amps, 1),
             "_bv": bv, "_batt": batt,
+            # the live charge's volts and amps, which the server takes from the charger's readings, any input's
+            "_volts": round(v, 1), "_amps": round(amps, 1),
         }
 
     def values(self, t):

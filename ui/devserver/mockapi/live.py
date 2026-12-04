@@ -691,8 +691,8 @@ def charge_now(app, h, cur, seg, ts, tv, t, flags):
     out["target_pct"] = limit if status == "charging" else None
     if c:
         out["power_kw"] = W(c["power_kw"], ts)
-        out["volts_v"] = W(c["volts_v"], ts)
-        out["amps_a"] = W(c["amps_a"], ts)
+        out["volts_v"] = W(c["_volts"], ts)
+        out["amps_a"] = W(c["_amps"], ts)
         out["phases"] = W(c["phases"], ts)
         out["pilot_a"] = W(c["pilot_a"], ts)
         out["limit_source"] = W("pilot" if ch.ckind == "ac" else "station", ts)

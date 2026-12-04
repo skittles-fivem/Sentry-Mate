@@ -47,7 +47,7 @@ after(async () => {
 
 const ready = (page, id) => page.waitForFunction((x) => document.documentElement.dataset.ready === x, id, { timeout: 30000 });
 
-// a finished charge of each source: a logged DC one and an imported one
+// a finished charge of each source: a logged DC one (SMO saw it), one the Tesla API alone saw, and an imported one
 async function charges(page) {
   const out = {};
   for (const car of ['c1', 'c2', 'c3', 'c0']) {
@@ -55,11 +55,13 @@ async function charges(page) {
     if (!res.ok()) continue;
     for (const c of (await res.json()).items) {
       if (c.end_ms == null) continue;
-      if (!out.logged && c.source === 'can' && c.kind === 'dc') out.logged = c;
+      const kinds = (c.sources || []).map((x) => x.kind);
+      if (!out.logged && kinds.includes('smo') && c.kind === 'dc') out.logged = c;
+      if (!out.api && kinds.length === 1 && kinds[0] === 'tesla_api') out.api = c;
       if (!out.imported && c.source === 'teslamate') out.imported = c;
     }
   }
-  assert.ok(out.logged && out.imported, 'the made-up data has a logged DC charge and an imported one');
+  assert.ok(out.logged && out.api && out.imported, 'the made-up data has a logged DC charge, a Tesla API one and an imported one');
   return out;
 }
 
@@ -122,3 +124,19 @@ for (const [name, viewport] of SIZES) {
     } finally { await context.close(); }
   });
 }
+
+test('Charge page: a charge the Tesla API alone saw says its battery voltage and current do not come from the Tesla API', { skip: SKIP, timeout: 90000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'en-US', timezoneId: 'America/Los_Angeles' });
+  const page = await context.newPage();
+  try {
+    const { api } = await charges(page);
+    await page.goto(`${server.origin}/cars/${api.car}/charges/${api.id}`);
+    await ready(page, 'charge');
+    const panel = page.locator('section[aria-label="Through the charge"]');
+    for (const [key, what] of [['pack_volts', 'Battery voltage'], ['pack_amps', 'Battery current']]) {
+      const b = panel.locator(`.chart-block[data-series="${key}"]`);
+      assert.equal(await b.locator('.chart').count(), 0, `${key} draws nothing`);
+      assert.equal(await b.locator('.chart-note').innerText(), `${what} does not come from the Tesla API.`);
+    }
+  } finally { await context.close(); }
+});

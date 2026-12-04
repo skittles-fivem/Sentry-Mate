@@ -60,7 +60,7 @@ class Charges(ServerCase):
         # a logged charge: the pack's volts and amps at every point with power, current positive into the pack
         for kind, lo_v, hi_a in (("dc", 330, 900), ("ac", 330, 60)):
             x = self.c.get(f"/api/v1/cars/c1/charges?kind={kind}&limit=20")
-            x = next(i for i in x["items"] if i["source"] == "can")
+            x = next(i for i in x["items"] if any(s["kind"] == "smo" for s in i["sources"]))
             cv = self.c.get(f"/api/v1/cars/c1/charges/{x['id']}/curve?fields=power_kw,volts_v,amps_a&max_points=500")
             rows = [(p, v, a) for p, v, a in zip(*(cv["values"][f] for f in ("power_kw", "volts_v", "amps_a"))) if p]
             self.assertTrue(rows, kind)
@@ -77,6 +77,12 @@ class Charges(ServerCase):
                 break
         self.assertIsNotNone(imported, "no imported charge in the made-up data")
         cv = self.c.get(f"/api/v1/cars/{imported['car']}/charges/{imported['id']}/curve?fields=power_kw,volts_v,amps_a")
+        self.assertTrue(any(cv["values"]["power_kw"]))
+        self.assertEqual({*cv["values"]["volts_v"], *cv["values"]["amps_a"]}, {None})
+        # a charge the Tesla API alone saw: no battery controller readings either, so null columns too
+        items = self.c.get("/api/v1/cars/c1/charges?limit=500")["items"]
+        api = next(i for i in items if i["end_ms"] and [s["kind"] for s in i["sources"]] == ["tesla_api"])
+        cv = self.c.get(f"/api/v1/cars/c1/charges/{api['id']}/curve?fields=power_kw,volts_v,amps_a")
         self.assertTrue(any(cv["values"]["power_kw"]))
         self.assertEqual({*cv["values"]["volts_v"], *cv["values"]["amps_a"]}, {None})
 
