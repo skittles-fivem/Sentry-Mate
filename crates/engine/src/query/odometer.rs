@@ -157,6 +157,12 @@ impl Odometer {
     pub(crate) fn dropped_in(&self, a: u64, b: u64) -> u64 {
         (self.dropped.partition_point(|&t| t < b) - self.dropped.partition_point(|&t| t < a)) as u64
     }
+
+    /// Whether `[a, b)` had readings and every one was left out: the odometer says nothing of its distance (its two
+    /// ends are the same kept reading from before, which would read as 0 km).
+    pub(crate) fn none_kept_in(&self, a: u64, b: u64) -> bool {
+        self.dropped_in(a, b) > 0 && self.last_in(a, b).is_none()
+    }
 }
 
 /// The car's odometer series as `source` shows its drives (null: as the lists show them by default).

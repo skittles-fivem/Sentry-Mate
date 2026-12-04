@@ -108,6 +108,15 @@ pub(crate) fn odometer_over(odo: &Odometer, a: u64, b: u64, still: Option<u64>) 
     (odo.at(a), odo.at(b - 1))
 }
 
+/// [`odometer_over`], both null too when the period had readings and every one was left out
+/// ([`Odometer::none_kept_in`]): its distance by odometer is unknown, never 0.
+fn odometer_kept_over(odo: &Odometer, a: u64, b: u64, still: Option<u64>) -> (Option<f64>, Option<f64>) {
+    if odo.none_kept_in(a, b) {
+        return (None, None);
+    }
+    odometer_over(odo, a, b, still)
+}
+
 /// One period of a report: its start and end (clipped to the asked span) and its label.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Slot {
@@ -207,6 +216,8 @@ pub struct StatRow {
     pub label: String,
     pub time_driven_ms: u64,
     pub drives: u64,
+    /// Null when no data came in the period, or when it had odometer readings and every one was left out
+    /// (`completeness.odometer_dropped`): the distance by odometer is not known there, and is never shown as 0.
     pub distance_odometer_km: Option<f64>,
     pub distance_logged_km: f64,
     pub outside_avg_c: Option<f64>,
@@ -411,7 +422,7 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
     let odo = odometer::of(e, car, None)?;
     let mut rows = Vec::with_capacity(slots.len());
     for (s, g) in slots.iter().zip(acc) {
-        let (o0, o1) = odometer_over(&odo, s.start, s.end, still);
+        let (o0, o1) = odometer_kept_over(&odo, s.start, s.end, still);
         let span = s.end.saturating_sub(s.start).max(1);
         let net = (g.km_e > 0.1).then(|| g.kwh / g.km_e * 1000.0);
         let gross = g.stand.filter(|_| g.km_e > 0.1).map(|st| (g.kwh + st) / g.km_e * 1000.0);
@@ -605,7 +616,8 @@ pub struct Mileage {
 }
 
 /// `/cars/{car}/mileage` (`group=day|week|month|year`, default month): oldest first, by odometer and by what the
-/// drives logged; the odometer figures are null for a period that starts once the car's data stopped. The
+/// drives logged; the odometer figures are null for a period that starts once the car's data stopped, or whose
+/// odometer readings were all left out (never a distance of 0 read off the kept reading before it). The
 /// projection is over the recorded part of the asked span (up to where the data stopped; at least a week of it).
 pub fn mileage(
     e: &Engine,
@@ -653,7 +665,7 @@ pub fn mileage(
     let odo = odometer::of(e, car, None)?;
     let mut items = Vec::with_capacity(page.len());
     for (s, km) in page.iter().zip(logged) {
-        let (o0, o1) = odometer_over(&odo, s.start, s.end, still);
+        let (o0, o1) = odometer_kept_over(&odo, s.start, s.end, still);
         let dist = r(o0.zip(o1).map(|(a, b)| (b - a).max(0.0)), 3);
         items.push(MileageRow {
             period_start_ms: s.start,
@@ -673,7 +685,7 @@ pub fn mileage(
     // over the recorded span only: from the start up to where the data stopped, if it has
     let basis_end = still.map_or(end, |t| end.min(t)).max(lo);
     let days = (basis_end - lo) as f64 / DAY as f64;
-    let (o0, o1) = odometer_over(&odo, lo, basis_end, None);
+    let (o0, o1) = odometer_kept_over(&odo, lo, basis_end, None);
     let km_per_year = o0.zip(o1).filter(|_| days >= 7.0).map(|(a, b)| (b - a).max(0.0) / days * 365.25);
     Ok(super::scoped_days(
         e,

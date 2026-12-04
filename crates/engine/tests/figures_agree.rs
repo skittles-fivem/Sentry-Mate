@@ -411,6 +411,40 @@ fn trip_speed_counts_only_the_km_driven_inside_the_period() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// A day whose odometer readings were all left out of the car's series has no distance by odometer: null, never the
+// 0 km its two ends (the same kept reading from before) would give, in Statistics and in Mileage.
+
+#[test]
+fn a_day_whose_odometer_readings_were_all_left_out_has_no_odometer_distance() {
+    let k = kit();
+    // three days of a 30 km drive from 10,000 km, then a day of two drives read at 60,000 km (a wrong value)
+    let mut drives: Vec<Drive> = (0..3u64)
+        .map(|i| {
+            let o = 10_000.0 + 30.0 * i as f64;
+            with_odo(live_drive(&k, D - (3 - i) * 24 * H + 8 * H, 60, 30.0, None), Some(o), Some(o + 30.0))
+        })
+        .collect();
+    drives.push(with_odo(live_drive(&k, D + 8 * H, 60, 40.0, None), Some(60_000.0), Some(60_040.0)));
+    drives.push(with_odo(live_drive(&k, D + 14 * H, 60, 40.0, None), Some(60_040.0), Some(60_080.0)));
+    put_drives(&k, &drives);
+    let span = Period::new(Some(D - 24 * H), Some(D + 24 * H));
+    let s = query::reports::statistics(&k.engine, &[k.car], "day", &span, &Paging::first(10)).unwrap();
+    let row = |t: u64| {
+        s.items.iter().find(|r| r.period_start_ms == t).unwrap_or_else(|| panic!("the row of {t} in {:?}", s.items))
+    };
+    let (before, bad) = (row(D - 24 * H), row(D));
+    assert_eq!(before.distance_odometer_km, Some(30.0), "a day with kept readings: {before:?}");
+    assert_eq!(bad.distance_odometer_km, None, "every reading of the day left out: {bad:?}");
+    assert_eq!((bad.distance_logged_km, bad.completeness.odometer_dropped), (80.0, 4));
+    let m = query::reports::mileage(&k.engine, k.car, &span, Some("day"), &Paging::first(10)).unwrap().body;
+    let day = m.items.iter().find(|r| r.period_start_ms == D).unwrap_or_else(|| panic!("{:?}", m.items));
+    assert_eq!((day.distance_km, day.odometer_start_km, day.odometer_end_km), (None, None, None), "{day:?}");
+    assert_eq!((day.logged_km, day.not_logged_km), (80.0, None));
+    let before = m.items.iter().find(|r| r.period_start_ms == D - 24 * H).unwrap();
+    assert_eq!((before.distance_km, before.odometer_end_km), (Some(30.0), Some(10_090.0)));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Track thinning measures against the segment between a stretch's ends, not the endless line through them.
 
 #[test]
