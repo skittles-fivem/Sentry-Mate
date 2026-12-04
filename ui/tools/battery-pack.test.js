@@ -102,9 +102,12 @@ for (const [width, height, name] of [[1440, 900, 'desktop'], [390, 844, 'phone']
           assert.equal(c.stale, false);
           assert.match(c.side, /^Live$/);
           assert.equal(c.summary.length, 6, JSON.stringify(c.summary));
-          assert.match(c.summary[0], /^Average\s*3\.\d{4}\s*V/, c.summary[0]);
+          assert.match(c.summary[0], /^Average\s*\d\.\d{4}\s*V/, c.summary[0]);
+          // the mock's pack level follows its state of charge, so any plausible Li-ion brick voltage is right
+          const avgV = Number(/(\d\.\d{4})/.exec(c.summary[0])[1]);
+          assert.ok(avgV >= 2.5 && avgV <= 4.25, `a brick average of ${avgV} V`);
           assert.match(c.summary[1], /^Spread\s*\d+\s*mV/, c.summary[1]);
-          assert.match(c.summary[2], /^Lowest\s*3\.\d{4}\s*V\s*Brick \d+$/, c.summary[2]);
+          assert.match(c.summary[2], /^Lowest\s*\d\.\d{4}\s*V\s*Brick \d+$/, c.summary[2]);
           assert.match(c.summary[4], /^Coolest\s*[\d.]+\s*°C\s*Sensor \d+$/, c.summary[4]);
           assert.ok(c.overflow <= 1, `a horizontal scroll of ${c.overflow} px`);
           if (name === 'phone') assert.ok(Math.min(...c.heights) >= 24, `a tile ${Math.min(...c.heights)} px tall`);

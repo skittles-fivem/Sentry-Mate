@@ -374,13 +374,15 @@ OWNER_COLOUR = "#2e6b4f"
 def seed(store, scene, now):
     """--car-pictures: `some` (the default): c2 has the placeholder with its whole-picture crop, and c3's body colour is
     chosen (it wins over the paint c3 reports); c1 has neither, so its drawn car is painted in the paint the car reports.
-    `none`: no car has either. `broken`: as `some`, but c2's picture cannot be read (the answer is a 500)."""
+    `none`: no car has either. `broken`: as `some`, but c2's picture cannot be read (the answer is a 500).
+    `every`: as `some`, and c1 has the same picture too (a watch account sees c1 only, so its picture can be seen)."""
     store.car_pictures = {}
     if scene == "none":
         return
-    if store.ds.exists("c2"):
-        store.car_pictures["c2"] = {"kind": "png", "etag": PLACEHOLDER_ETAG, "width": PW, "height": PH,
-                                    "crop": fit_crop(PW, PH), "updated_ms": now - 3 * DAY, "bytes": None,
-                                    "broken": scene == "broken"}
+    for car in ("c1", "c2") if scene == "every" else ("c2",):
+        if store.ds.exists(car):
+            store.car_pictures[car] = {"kind": "png", "etag": PLACEHOLDER_ETAG, "width": PW, "height": PH,
+                                       "crop": fit_crop(PW, PH), "updated_ms": now - 3 * DAY, "bytes": None,
+                                       "broken": scene == "broken"}
     if store.ds.exists("c3"):
         store.car_over.setdefault("c3", {}).setdefault("config", {})["paint_color"] = OWNER_COLOUR

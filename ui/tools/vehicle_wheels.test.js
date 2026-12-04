@@ -102,7 +102,8 @@ for (const [sizeName, size] of SIZES) {
       writes.length = 0;
       await dlg.locator('button[type="submit"]').click();
       await page.waitForFunction(() => !document.querySelector('dialog[open]'), null, { timeout: 10000 });
-      assert.deepEqual(writes.filter((w) => w.method === 'PATCH').map((w) => w.body.config), [{ wheel: 'Aftermarket 18', wheel_in: 18 }]);
+      // the car's own PATCH only: the page also remembers the last car in the preferences, when it likes
+      assert.deepEqual(writes.filter((w) => w.method === 'PATCH' && w.path === '/api/v1/cars/c2').map((w) => w.body.config), [{ wheel: 'Aftermarket 18', wheel_in: 18 }]);
       assert.equal((await row(page, 'Wheel size').locator('.vi-value').textContent()).trim(), '18 in');
       assert.deepEqual(errors, []);
       await context.close();

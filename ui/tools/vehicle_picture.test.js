@@ -366,9 +366,10 @@ test('Settings: an admin chooses, adjusts and removes a picture and sets the col
 
 test('a watch account sees the picture and the colour but none of the controls', { skip, timeout: 180000 }, async () => {
   const browser = await playwright.chromium.launch();
-  const server = await devServer(['--role', 'watch']);
+  const server = await devServer(['--role', 'watch', '--car-pictures', 'every']);
   try {
-    const o = await open(browser, server.origin, '/settings/cars/c2');
+    // the watch account sees Comet (c1) only: a car it cannot see is a 404 for it
+    const o = await open(browser, server.origin, '/settings/cars/c1');
     await ready(o.page, 'settings-cars');
     const panel = o.page.locator('.panel', { has: o.page.getByRole('heading', { name: 'Picture and colour' }) });
     await panel.waitFor();
