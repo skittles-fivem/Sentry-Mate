@@ -139,6 +139,8 @@ pub(crate) struct Fills {
     done: Condvar,
     /// Rounds of [`passes`] that asked for every car's fill.
     passes: std::sync::atomic::AtomicU64,
+    /// Days whose working out a fill began (tests).
+    days_begun: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
@@ -152,6 +154,10 @@ struct FillState {
     /// The fill thread waits before its next car (tests: a stop while cars wait), and whether it waits now.
     held: bool,
     parked: bool,
+    /// The working out of this car's record day panics (tests).
+    panic_at: Option<(CarId, u32)>,
+    /// Each day's working out waits once begun, until let go or the engine is stopping (tests: a stop meanwhile).
+    hold_day: bool,
 }
 
 /// Starts working out `car`'s days in the background; one already running for it runs once more after. The work is
@@ -274,6 +280,41 @@ pub fn filling(e: &Engine) -> (bool, bool) {
     (st.worker, st.parked)
 }
 
+/// A fill began working out `car`'s record day `d` (tests: counted, made to panic or held there).
+#[allow(clippy::panic)]
+fn day_begun(e: &Engine, car: CarId, d: u32) {
+    e.inner.packs.days_begun.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let (panics, mut held) = {
+        let st = lock(&e.inner.packs.state);
+        (st.panic_at == Some((car, d)), st.hold_day)
+    };
+    if panics {
+        panic!("a made-up failure working out car {car}'s record day {d}");
+    }
+    while held && !e.is_stopping() {
+        std::thread::sleep(HELD_LOOK);
+        held = lock(&e.inner.packs.state).hold_day;
+    }
+}
+
+/// Makes the working out of `car`'s record day panic (`None`: none), as a malformed log might (tests).
+#[doc(hidden)]
+pub fn panic_at(e: &Engine, at: Option<(CarId, u32)>) {
+    lock(&e.inner.packs.state).panic_at = at;
+}
+
+/// Holds each day's working out once begun, or lets it go on (tests: a stop while a day is worked out).
+#[doc(hidden)]
+pub fn hold_day(e: &Engine, held: bool) {
+    lock(&e.inner.packs.state).hold_day = held;
+}
+
+/// Days whose working out a fill began since the start (tests).
+#[doc(hidden)]
+pub fn days_begun(e: &Engine) -> u64 {
+    e.inner.packs.days_begun.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Waits up to `wait` for `car`'s fill to end (at once when none runs): whether it ended.
 pub fn wait(e: &Engine, car: CarId, wait: Duration) -> bool {
     let until = Instant::now() + wait;
@@ -327,7 +368,10 @@ fn fill(e: &Engine, car: CarId) -> Result<()> {
             // (a day that fails, a log of it not read or its working out panicking, is that day's failure alone:
             // nothing is kept for it, the next fill tries it again, and the other days are worked out still)
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                super::decoding::with_cancel(e.inner.stopping.clone(), || super::battery::day_pack_all_read(e, &c, d))
+                super::decoding::with_cancel(e.inner.stopping.clone(), || {
+                    day_begun(e, car, d);
+                    super::battery::day_pack_all_read(e, &c, d)
+                })
             }));
             match r {
                 Ok(Ok(_)) => {}
