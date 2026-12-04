@@ -39,7 +39,8 @@ impl Engine {
             }
             w.running = true;
         }
-        let Ok(rt) = self.handle() else {
+        // (none starts once the engine is stopping: the data folder may change once it stopped)
+        let (Ok(rt), Some(writer)) = (self.handle(), self.writer()) else {
             lock(&self.inner.warm).running = false;
             return;
         };
@@ -47,42 +48,9 @@ impl Engine {
         // on a thread of its own, never one of the runtime's blocking threads: it waits while logs wait to be decoded,
         // and their decoding (and what it reads) must never wait for the threads it holds
         Engine::background(&rt, "warm", move || {
-            // the engine stopping ends the pass (its queue never drains then, and its stop waits on this task)
-            let stopping = || {
-                let s = e.is_stopping();
-                if s {
-                    lock(&e.inner.warm).running = false;
-                }
-                s
-            };
-            loop {
-                // the logs waiting (a start's, an upload's) first: their decoding needs the cores more
-                while e.queued() > 0 {
-                    if stopping() {
-                        return;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                }
-                let (every, cars) = {
-                    let mut w = lock(&e.inner.warm);
-                    if !w.every_car && w.cars.is_empty() {
-                        w.running = false;
-                        return;
-                    }
-                    (std::mem::take(&mut w.every_car), std::mem::take(&mut w.cars))
-                };
-                let cars = if every { every_car(&e) } else { cars.into_iter().collect() };
-                for car in cars {
-                    if stopping() {
-                        return;
-                    }
-                    let t = std::time::Instant::now();
-                    match warm_car(&e, car) {
-                        Ok(()) => tracing::debug!("car {car}: long periods worked out in {:?}", t.elapsed()),
-                        Err(err) => tracing::debug!("car {car}: long periods not worked out ahead: {err}"),
-                    }
-                }
-            }
+            let _writer = writer;
+            // the engine stopping ends the pass at its next step, and stops a decoding under way
+            crate::query::decoding::with_cancel(e.inner.stopping.clone(), || passes(&e));
         });
     }
 }
@@ -93,6 +61,41 @@ impl Engine {
     pub(crate) fn warm_asked(&self) -> bool {
         let w = lock(&self.inner.warm);
         w.running || w.every_car || !w.cars.is_empty()
+    }
+}
+
+/// The passes, until none is asked for or the engine is stopping (then none runs: marked so as it ends).
+fn passes(e: &Engine) {
+    let stopped = || {
+        lock(&e.inner.warm).running = false;
+    };
+    loop {
+        // the logs waiting (a start's, an upload's) first: their decoding needs the cores more
+        while e.queued() > 0 {
+            if e.is_stopping() {
+                return stopped();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let (every, cars) = {
+            let mut w = lock(&e.inner.warm);
+            if e.is_stopping() || !w.every_car && w.cars.is_empty() {
+                w.running = false;
+                return;
+            }
+            (std::mem::take(&mut w.every_car), std::mem::take(&mut w.cars))
+        };
+        let cars = if every { every_car(e) } else { cars.into_iter().collect() };
+        for car in cars {
+            if e.is_stopping() {
+                return stopped();
+            }
+            let t = std::time::Instant::now();
+            match warm_car(e, car) {
+                Ok(()) => tracing::debug!("car {car}: long periods worked out in {:?}", t.elapsed()),
+                Err(err) => tracing::debug!("car {car}: long periods not worked out ahead: {err}"),
+            }
+        }
     }
 }
 
@@ -120,14 +123,26 @@ fn warm_car(e: &Engine, car: CarId) -> crate::query::QResult<()> {
         max_points: Some(1000),
         ..series::SeriesQuery::default()
     };
-    series::series(e, car, &q, now)?;
-    let level = battery::LevelQuery { period: year, bucket: Some("day".into()), ..Default::default() };
-    battery::battery_level(e, car, &level, now)?;
-    let range = battery::RangeQuery { period: year, ..Default::default() };
-    battery::projected_range(e, car, &range, now)?;
-    battery::temperatures(e, car, &year, now)?;
-    // the charges' import-filled values (kept per charge) and the parked spells' reads the statistics page needs
-    reports::car_statistics(e, car, "month", &Period::default(), &crate::query::Paging::first(12))?;
+    // (each answer only once the engine is not stopping)
+    let go = || !e.is_stopping();
+    if go() {
+        series::series(e, car, &q, now)?;
+    }
+    if go() {
+        let level = battery::LevelQuery { period: year, bucket: Some("day".into()), ..Default::default() };
+        battery::battery_level(e, car, &level, now)?;
+    }
+    if go() {
+        let range = battery::RangeQuery { period: year, ..Default::default() };
+        battery::projected_range(e, car, &range, now)?;
+    }
+    if go() {
+        battery::temperatures(e, car, &year, now)?;
+    }
+    if go() {
+        // the charges' import-filled values (kept per charge) and the parked spells' reads the statistics page needs
+        reports::car_statistics(e, car, "month", &Period::default(), &crate::query::Paging::first(12))?;
+    }
     Ok(())
 }
 

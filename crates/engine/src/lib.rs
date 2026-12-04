@@ -515,8 +515,11 @@ pub(crate) struct Inner {
     /// The counters as last read for [`Engine::rebuild_speed`].
     pub(crate) speeds: Mutex<speed::Speeds>,
     pub(crate) full_start: Mutex<()>,
-    /// The server is stopping ([`Engine::stopping`]): the full rebuild leaves its run as it stands.
-    pub(crate) stopping: std::sync::atomic::AtomicBool,
+    /// The server is stopping ([`Engine::stopping`]): the full rebuild leaves its run as it stands. (Shared: the
+    /// decoding of a thread that ends at a stop looks at it too, through [`query::decoding::with_cancel`].)
+    pub(crate) stopping: Arc<std::sync::atomic::AtomicBool>,
+    /// The threads that write the data folder by themselves and end at a stop ([`Engine::writer`]).
+    pub(crate) writers: Writers,
     pub(crate) full_fail_at: Mutex<Option<full::Phase>>,
     pub(crate) full_crash_at: Mutex<Option<full::Phase>>,
     pub(crate) full_hold_at: Mutex<Option<full::Phase>>,
@@ -742,6 +745,25 @@ const ZONE_MOVE_DEG: f64 = 0.01;
 /// uploads' judging, the web pages. Compaction runs lower still (19).
 pub const BACKGROUND_NICE: i32 = 10;
 
+/// The engine's threads that write the data folder by themselves ([`Engine::writer`]): how many run.
+#[derive(Default)]
+pub(crate) struct Writers {
+    running: Mutex<usize>,
+    gone: std::sync::Condvar,
+}
+
+/// One such thread's place, given back when it ends (however it ends: a panic too).
+pub(crate) struct Writer(Arc<Inner>);
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        let w = &self.0.writers;
+        let mut n = lock(&w.running);
+        *n = n.saturating_sub(1);
+        w.gone.notify_all();
+    }
+}
+
 /// A task that waits longer than this for one of the engine runtime's blocking threads is told of ([`pool_watch`]).
 const POOL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How often [`pool_watch`] looks.
@@ -917,7 +939,8 @@ impl Engine {
                 full: Mutex::default(),
                 speeds: Mutex::default(),
                 full_start: Mutex::new(()),
-                stopping: std::sync::atomic::AtomicBool::new(false),
+                stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                writers: Writers::default(),
                 full_fail_at: Mutex::new(None),
                 full_crash_at: Mutex::new(None),
                 full_hold_at: Mutex::new(None),
@@ -1278,6 +1301,40 @@ impl Engine {
         {
             drop(rt.spawn_blocking(f));
         }
+    }
+
+    /// A place for a thread of the engine's own that writes the data folder by itself (the pack's day readings worked
+    /// out ahead, the long periods'): `None` once the engine is stopping, so none starts then. The thread holds it
+    /// while it runs and ends at its next step once the engine is stopping; [`Engine::stop_writers`] waits for it.
+    pub(crate) fn writer(&self) -> Option<Writer> {
+        let mut n = lock(&self.inner.writers.running);
+        // (looked at under the lock a stop waits on: a thread counted before the stop looked is waited for, one after
+        // it sees the engine stopping)
+        if self.is_stopping() {
+            return None;
+        }
+        *n += 1;
+        Some(Writer(self.inner.clone()))
+    }
+
+    /// Tells the engine it is stopping ([`Engine::stopping`]) and waits up to `wait` for the threads of its own that
+    /// write the data folder by themselves to end (each at its next step: a day's reading, a car's long periods):
+    /// whether they all ended. The runtime's shutdown neither waits for them nor stops them, and the data folder may
+    /// change once the engine has stopped (an import switched to, a move, a restart in the same process).
+    pub fn stop_writers(&self, wait: std::time::Duration) -> bool {
+        self.stopping();
+        let n = lock(&self.inner.writers.running);
+        let (n, _) = self
+            .inner
+            .writers
+            .gone
+            .wait_timeout_while(n, wait, |n| *n > 0)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *n > 0 {
+            tracing::warn!("{} of the engine's background threads still ran {wait:?} after it stopped", *n);
+            return false;
+        }
+        true
     }
 
     /// Whether the runtime's blocking threads answer a task within [`POOL_WAIT`] now (tests: that work held them

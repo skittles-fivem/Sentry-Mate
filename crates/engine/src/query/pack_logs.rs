@@ -147,15 +147,23 @@ struct FillState {
     queue: VecDeque<CarId>,
     /// Whether the fill thread runs.
     worker: bool,
+    /// The fill thread waits before its next car (tests: a stop while cars wait), and whether it waits now.
+    held: bool,
+    parked: bool,
 }
 
 /// Starts working out `car`'s days in the background; one already running for it runs once more after. The work is
 /// done on a thread of its own ([`Engine::background`]), never on the engine runtime's blocking threads: it reads
-/// stored logs, which a lane holding a car reads too, and must never wait for threads it would hold itself.
+/// stored logs, which a lane holding a car reads too, and must never wait for threads it would hold itself. Nothing
+/// starts once the engine is stopping, and the fill thread ends at its next day then, the cars waiting let go
+/// ([`Engine::stop_writers`] waits for it): the data folder may change once the engine stopped.
 pub fn start(e: &Engine, car: CarId) {
     let Ok(handle) = e.handle() else { return };
-    {
+    let writer = {
         let mut st = lock(&e.inner.packs.state);
+        if e.is_stopping() {
+            return;
+        }
         if st.running.contains_key(&car) {
             if let Some(i) = st.queue.iter().position(|&c| c == car) {
                 // waiting still: asked again (an answer waits for it), it goes first
@@ -172,17 +180,41 @@ pub fn start(e: &Engine, car: CarId) {
         if st.worker {
             return;
         }
+        let Some(writer) = e.writer() else {
+            // (stopping meanwhile)
+            let_go(&mut st, &e.inner.packs.done);
+            return;
+        };
         st.worker = true;
-    }
+        writer
+    };
     let e = e.clone();
-    Engine::background(&handle, "pack-fill", move || fills(&e));
+    Engine::background(&handle, "pack-fill", move || fills(&e, writer));
 }
 
-/// The fill thread: works out the cars asked for, one at a time, until none waits.
-fn fills(e: &Engine) {
+/// No car waits or is worked out any longer (the engine is stopping): whoever waits for one is let go.
+fn let_go(st: &mut FillState, done: &Condvar) {
+    st.queue.clear();
+    st.running.clear();
+    st.worker = false;
+    done.notify_all();
+}
+
+/// The fill thread: works out the cars asked for, one at a time, until none waits, or the engine is stopping.
+fn fills(e: &Engine, _writer: crate::Writer) {
     loop {
         let car = {
             let mut st = lock(&e.inner.packs.state);
+            while st.held && !e.is_stopping() {
+                st.parked = true;
+                st =
+                    e.inner.packs.done.wait_timeout(st, HELD_LOOK).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+            }
+            st.parked = false;
+            if e.is_stopping() {
+                let_go(&mut st, &e.inner.packs.done);
+                return;
+            }
             match st.queue.pop_front() {
                 Some(car) => car,
                 None => {
@@ -192,11 +224,13 @@ fn fills(e: &Engine) {
             }
         };
         loop {
-            if let Err(err) = fill(e, car) {
-                tracing::warn!("car {car}: the pack's readings: {err}");
+            match fill(e, car) {
+                Err(_) if e.is_stopping() => {}
+                Err(err) => tracing::warn!("car {car}: the pack's readings: {err}"),
+                Ok(()) => {}
             }
             let mut st = lock(&e.inner.packs.state);
-            if st.running.get(&car) == Some(&true) {
+            if st.running.get(&car) == Some(&true) && !e.is_stopping() {
                 st.running.insert(car, false);
                 continue;
             }
@@ -205,6 +239,23 @@ fn fills(e: &Engine) {
             break;
         }
     }
+}
+
+/// How often a held fill thread looks whether it is let go.
+const HELD_LOOK: Duration = Duration::from_millis(20);
+
+/// Holds the fill thread before its next car, or lets it go on (tests: a stop while cars wait).
+#[doc(hidden)]
+pub fn hold(e: &Engine, held: bool) {
+    lock(&e.inner.packs.state).held = held;
+    e.inner.packs.done.notify_all();
+}
+
+/// Whether the fill thread runs, and whether it is held now (tests).
+#[doc(hidden)]
+pub fn filling(e: &Engine) -> (bool, bool) {
+    let st = lock(&e.inner.packs.state);
+    (st.worker, st.parked)
 }
 
 /// Waits up to `wait` for `car`'s fill to end (at once when none runs): whether it ended.
@@ -252,9 +303,15 @@ fn fill(e: &Engine, car: CarId) -> Result<()> {
         for _ in 0..threads {
             sc.spawn(|| {
                 loop {
+                    // (the engine stopping: no further day; the one being decoded stops too, keeping nothing)
+                    if e.is_stopping() {
+                        return;
+                    }
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(&d) = days.get(i) else { return };
-                    if let Err(err) = super::battery::day_pack(e, &c, d) {
+                    let r =
+                        super::decoding::with_cancel(e.inner.stopping.clone(), || super::battery::day_pack(e, &c, d));
+                    if let Err(err) = r {
                         *lock(&failed) = Some(err.to_string());
                         return;
                     }

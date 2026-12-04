@@ -189,6 +189,80 @@ fn every_cars_pack_fill_on_a_small_blocking_pool_leaves_health_and_new_logs_answ
     });
 }
 
+/// The pack's readings, of both namespaces, every car's, as kept (keys and values).
+fn all_kept(e: &Engine) -> Vec<(String, String, Vec<u8>)> {
+    let kv = e.db().kv();
+    let mut out = Vec::new();
+    for ns in [battery::PACK_NS, pack_logs::NS] {
+        for key in kv.keys(ns).unwrap() {
+            let v = kv.get(ns, &key).unwrap().unwrap_or_default();
+            out.push((ns.to_string(), key, v));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The threads of this process named `name` (Linux; elsewhere none is known of).
+fn threads_named(name: &str) -> usize {
+    let Ok(dir) = std::fs::read_dir("/proc/self/task") else { return 0 };
+    dir.filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok()).filter(|c| c.trim() == name).count()
+}
+
+/// Every car's fill asked for, the engine stopped while they wait: the fill thread ends within the stop, lets every
+/// car go, and nothing writes a pack reading after the stop returned (the data folder may change then: an import
+/// switched to, a move, a restart), nor does a fill asked for after it start.
+#[test]
+fn a_stop_ends_the_pack_fill_and_nothing_is_kept_after_it() {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    bounded(rt, Duration::from_secs(240), |h| {
+        let k = kit(&h);
+        let e = k.engine.clone();
+        let n = 6;
+        h.block_on(async {
+            for c in 0..n {
+                send(&k, &logs_of(c, 3)).await;
+            }
+            e.idle().await;
+        });
+        let cars = query::all_cars(&e).unwrap();
+        assert_eq!(cars.len(), n as usize, "{cars:?}");
+        // the fill thread held before its next car, every car waiting; then nothing kept
+        pack_logs::hold(&e, true);
+        for &car in &cars {
+            pack_logs::start(&e, car);
+        }
+        let until = Instant::now() + Duration::from_secs(60);
+        while pack_logs::filling(&e) != (true, true) {
+            assert!(Instant::now() < until, "the fill thread was never held");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        forget_packs(&e);
+        assert!(all_kept(&e).is_empty());
+
+        assert!(e.stop_writers(Duration::from_secs(10)), "the fill thread did not end within the stop");
+        assert!(!pack_logs::filling(&e).0);
+        // (its OS thread ends just after its work)
+        let until = Instant::now() + Duration::from_secs(2);
+        while threads_named("pack-fill") > 0 {
+            assert!(Instant::now() < until, "the fill thread still runs");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for &car in &cars {
+            assert!(pack_logs::wait(&e, car, Duration::ZERO), "car {car}: still waiting after the stop");
+        }
+        // let go, and asked for again: nothing starts, nothing is kept
+        pack_logs::hold(&e, false);
+        for &car in &cars {
+            pack_logs::start(&e, car);
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(pack_logs::filling(&e), (false, false));
+        assert_eq!(threads_named("pack-fill"), 0);
+        assert!(all_kept(&e).is_empty(), "a pack reading was kept after the stop");
+    });
+}
+
 /// A stored log that cannot be read (an I/O error, not a log gone or damaged) while a day's pack reading is worked
 /// out: nothing is kept for the day, neither the day's reading nor the log's; once it reads again, the next fill
 /// keeps them.

@@ -83,8 +83,12 @@ impl EngineRun {
         let e = self.engine.clone();
         let _ = tokio::task::spawn_blocking(move || e.compact_stop()).await;
         // a full rebuild's worker outlives the runtime: told first, so it leaves its run for the next start rather
-        // than go on with a runtime that no longer answers it
+        // than go on with a runtime that no longer answers it; the threads that write the data folder by themselves
+        // (the pack's day readings, the long periods worked out ahead) outlive it too: they end at their next step,
+        // waited for a little, before the data folder may change
         self.engine.stopping();
+        let e = self.engine.clone();
+        let _ = tokio::task::spawn_blocking(move || e.stop_writers(wait.min(ENGINE_STOP))).await;
         if let Some(rt) = self.rt.take() {
             let _ = tokio::task::spawn_blocking(move || rt.shutdown_timeout(wait)).await;
         }
