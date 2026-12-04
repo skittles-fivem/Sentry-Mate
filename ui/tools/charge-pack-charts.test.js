@@ -140,3 +140,33 @@ test('Charge page: a charge the Tesla API alone saw says its battery voltage and
     }
   } finally { await context.close(); }
 });
+
+test('Charge page: a charge of unknown kind draws the battery voltage and current once, never again in the supply panel', { skip: SKIP, timeout: 90000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'en-US', timezoneId: 'America/Los_Angeles' });
+  const page = await context.newPage();
+  const faults = [];
+  page.on('pageerror', (e) => faults.push(e.message));
+  try {
+    const { logged } = await charges(page);
+    // the same logged charge, its kind not known (no place or charger told it)
+    const detail = `/api/v1/cars/${logged.car}/charges/${logged.id}`;
+    await page.route((u) => u.pathname === detail, async (route) => {
+      const res = await route.fetch();
+      const body = await res.json();
+      await route.fulfill({ response: res, json: { ...body, kind: null } });
+    });
+    await page.goto(`${server.origin}/cars/${logged.car}/charges/${logged.id}`);
+    await ready(page, 'charge');
+    const charge = page.locator('section[aria-label="Through the charge"]');
+    for (const key of ['pack_volts', 'pack_amps']) await charge.locator(`.chart-block[data-series="${key}"] canvas`).first().waitFor({ timeout: 15000 });
+    const supply = page.locator('section[aria-label="The supply"]');
+    for (const [key, what] of [['volts', 'voltage'], ['amps', 'current']]) {
+      const b = supply.locator(`.chart-block[data-series="${key}"]`);
+      assert.equal(await b.count(), 1, `${key} is on the page`);
+      assert.equal(await b.locator('.chart').count(), 0, `the supply's ${key} draws nothing`);
+      assert.equal(await b.locator('.key').count(), 0, `the supply's ${key} has no series`);
+      assert.equal(await b.locator('.chart-note').innerText(), `The supply’s own ${what} is not known for this charge; the battery’s is under Through the charge.`);
+    }
+    assert.deepEqual(faults, []);
+  } finally { await context.close(); }
+});

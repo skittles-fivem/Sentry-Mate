@@ -404,13 +404,22 @@ export async function mount(ctx) {
       note: known('pilot_a') ? 'The pilot is the most the station lets the car draw; the car draws less near the end.' : 'The station’s pilot current is not in this record.' },
     { key: 'phases', name: 'Phases in use', unit: 'count', cover: 'cd.chart.phases', digits: 0, range: [0, 3.5], series: [{ label: 'Phases', data: V('phases'), color: '--c-soc', step: true }], showX: true,
       note: known('phases') ? 'Counted from the charger’s phase switches each second: 1 for a home socket, 3 for most European wall boxes.' : 'Phases were not recorded for this charge.' },
-  ] : [
-    { key: 'volts', name: dc ? 'Charger voltage (DC)' : 'Voltage', unit: 'V', cover: 'cd.chart.ac_voltage', digits: 0, series: [{ label: dc ? 'Charger' : 'Pack', data: V(dc ? 'dc_volts_v' : 'volts_v'), color: '--c-power' }],
-      note: dc ? 'The charger’s output at the inlet; there is no AC line on a fast charge.' : null },
-    { key: 'amps', name: dc ? 'Charger current (DC)' : 'Current', unit: 'A', cover: ['cd.chart.ac_current', 'cd.chart.pilot_current'], digits: 0, zero: true, series: [{ label: dc ? 'Charger' : 'Pack', data: V(dc ? 'dc_amps_a' : 'amps_a'), color: '--c-charge', area: true }],
-      note: dc ? 'A fast charger has no pilot current: the car asks for the current it wants and the charger delivers it.' : null },
+  ] : dc ? [
+    { key: 'volts', name: 'Charger voltage (DC)', unit: 'V', cover: 'cd.chart.ac_voltage', digits: 0, series: [{ label: 'Charger', data: V('dc_volts_v'), color: '--c-power' }],
+      note: 'The charger’s output at the inlet; there is no AC line on a fast charge.' },
+    { key: 'amps', name: 'Charger current (DC)', unit: 'A', cover: ['cd.chart.ac_current', 'cd.chart.pilot_current'], digits: 0, zero: true, series: [{ label: 'Charger', data: V('dc_amps_a'), color: '--c-charge', area: true }],
+      note: 'A fast charger has no pilot current: the car asks for the current it wants and the charger delivers it.' },
     { key: 'phases', name: 'Phases in use', unit: 'count', cover: 'cd.chart.phases', digits: 0, empty: true, showX: true, series: [],
-      note: dc ? 'None: a fast charge is DC, so there are no AC phases.' : 'Not known for this charge.' },
+      note: 'None: a fast charge is DC, so there are no AC phases.' },
+  ] : [
+    // neither AC nor DC is known: the supply's own figures are not either, and the battery's are already drawn above
+    // (never again here, as if they were the supply's)
+    { key: 'volts', name: 'Voltage', unit: 'V', cover: 'cd.chart.ac_voltage', digits: 0, empty: true, series: [],
+      note: `The supply’s own voltage is not known for this charge${known('volts_v') ? '; the battery’s is under Through the charge' : ''}.` },
+    { key: 'amps', name: 'Current', unit: 'A', cover: ['cd.chart.ac_current', 'cd.chart.pilot_current'], digits: 0, empty: true, series: [],
+      note: `The supply’s own current is not known for this charge${known('amps_a') ? '; the battery’s is under Through the charge' : ''}.` },
+    { key: 'phases', name: 'Phases in use', unit: 'count', cover: 'cd.chart.phases', digits: 0, empty: true, showX: true, series: [],
+      note: 'Not known for this charge.' },
   ];
 
   const xMin = x[0], xMax = x[x.length - 1];
