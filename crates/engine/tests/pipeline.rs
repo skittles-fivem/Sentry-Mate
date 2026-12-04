@@ -281,8 +281,13 @@ fn logs_become_a_drive_and_a_charge_and_late_logs_rebuild_the_same_history() {
         // the car sleeps after the quiet log
         let states = query::timeline::states(&a.engine, car, &Period::all(), &Paging::first(500)).unwrap().body;
         assert!(states.items.iter().any(|s| s.state == "online"));
-        let tl =
-            query::timeline::timeline(&a.engine, car, &Default::default(), &Paging::first(500)).unwrap().body.items;
+        // (on a blocking thread, as the server asks it: its arriving look waits on the judge's async reads)
+        let tl = tokio::task::block_in_place(|| {
+            query::timeline::timeline(&a.engine, car, &Default::default(), &Paging::first(500))
+        })
+        .unwrap()
+        .body
+        .items;
         let kinds: Vec<&str> = tl.iter().map(|r| r.kind).collect();
         assert!(kinds.contains(&"drive") && kinds.contains(&"charge") && kinds.contains(&"parked"), "{kinds:?}");
         let now = tokio::task::block_in_place(|| query::now::now_view(&a.engine, car)).unwrap();
