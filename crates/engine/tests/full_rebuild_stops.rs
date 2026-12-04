@@ -1638,12 +1638,13 @@ fn the_rest_of_a_long_noted_window_is_planned_over_all_of_it_and_a_few_times_at_
     });
 }
 
-/// A long window of the car's logs noted to rebuild, built by the car's lane (as during a full rebuild of the car), a
-/// slice a turn (here each slice taking longer than a turn's budget, the car held): the lane carries the window and its
-/// plan of the GPS fixes from turn to turn, so the window is planned once, not once a turn (each plan reading all of
-/// the window again).
+/// A long window of the car's logs noted to rebuild, built by the car's lane (as during a full rebuild of the car),
+/// nothing else writing the car, its planning taking longer than a turn's budget (here a wait before each stretch, the
+/// car let go): each turn plans the window again, but the turn's budget is counted from once it is planned, so a turn
+/// builds several slices with its plan, the window planned far fewer times than it has slices (each plan reading all of
+/// the window again), never once a slice.
 #[test]
-fn a_long_noted_window_the_lane_builds_a_slice_a_turn_is_planned_once() {
+fn a_long_noted_window_the_lane_builds_is_planned_far_fewer_times_than_it_has_slices() {
     let rt = rt();
     rt.block_on(async {
         // (slices of eight hours: a dozen or so over the four days)
@@ -1656,16 +1657,18 @@ fn a_long_noted_window_the_lane_builds_a_slice_a_turn_is_planned_once() {
         k.db.kv().put("engine", &format!("car/{car}/dirty"), &api).unwrap();
         e.window_plans_for_tests(car);
         let pieces = e.noted_spans_for_tests();
-        // (each slice longer than a turn's budget: the lane's turn ends after it)
-        e.noted_spans_pause_for_tests(300);
+        // (a dozen stretches of 40 ms: each plan longer than a turn's budget; each slice a fraction of it)
+        e.plan_stretch_hook_for_tests(Some(Arc::new(|_| std::thread::sleep(std::time::Duration::from_millis(40)))));
+        e.noted_spans_pause_for_tests(20);
         e.lane_dirty_for_tests(car);
         e.idle().await;
         e.noted_spans_pause_for_tests(0);
+        e.plan_stretch_hook_for_tests(None);
         let built = e.noted_spans_for_tests() - pieces;
         let plans = e.window_plans_for_tests(car);
         assert!(built >= 5, "the window was built in {built} pieces");
         assert!(!plans.is_empty(), "the window was never planned");
-        assert_eq!(plans.len(), 1, "planned {} times over {built} slices: {plans:?}", plans.len());
+        assert!(plans.len() as u64 * 2 <= built, "planned {} times over {built} slices: {plans:?}", plans.len());
         let dirty = k.db.kv().get("engine", &format!("car/{car}/dirty")).unwrap();
         let dirty: Vec<(u64, u64)> = dirty.map_or_else(Vec::new, |v| serde_json::from_slice(&v).unwrap());
         assert!(dirty.is_empty(), "the note was left: {dirty:?}");
@@ -1701,10 +1704,9 @@ async fn lane_builds(k: &Kit, car: u32) -> (u64, u64, Vec<(u64, u64)>) {
 }
 
 /// Something written to the car by something else between two turns of its lane building a long window (here a
-/// setting, as a place or setting changed, or another's work on the car, would): the lane's plan of the window is let
-/// go and the window planned again over all of it from its start at the next turn, also once it was planned a few
-/// times (KEEP_AFTER) already, never fused with a plan made over the car's data as it was. The history is the
-/// window's built whole: the same fixes left out.
+/// setting, as a place or setting changed, or another's work on the car, would): each turn of the lane plans the
+/// window again over all of it from its start, also once it was planned a few times (KEEP_AFTER) already, never fused
+/// with a plan made over the car's data as it was. The history is the window's built whole: the same fixes left out.
 #[test]
 fn the_lane_plans_its_window_again_after_each_write_by_something_else() {
     let rt = rt();
@@ -1734,6 +1736,94 @@ fn the_lane_plans_its_window_again_after_each_write_by_something_else() {
         // (each turn after the first follows a write by something else: planned again each time, not three at most)
         assert_eq!(plans.len() as u64, built, "planned {} times over {built} slices: {plans:?}", plans.len());
         assert_eq!(fixes, whole, "the slices left out other fixes than the window built whole");
+    });
+}
+
+/// The day records of `car` (`car/{car}/day/{d}`), each with its key, without when each log was judged (`done_ms`).
+fn day_records(k: &Kit, car: u32) -> Vec<(String, Vec<u8>)> {
+    fn strip(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(m) => {
+                m.remove("done_ms");
+                m.values_mut().for_each(strip);
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let prefix = format!("car/{car}/day/");
+    let mut keys: Vec<String> =
+        k.db.kv().keys("engine").unwrap().into_iter().filter(|key| key.starts_with(&prefix)).collect();
+    keys.sort();
+    keys.into_iter()
+        .filter_map(|key| {
+            let mut v: serde_json::Value = serde_json::from_slice(&k.db.kv().get("engine", &key).unwrap()?).unwrap();
+            strip(&mut v);
+            Some((key, serde_json::to_vec_pretty(&v).unwrap()))
+        })
+        .collect()
+}
+
+/// The lane's long window planned again a few times (KEEP_AFTER) as things were written to the car between its turns,
+/// then something written to the car while the window is planned again (here a setting, between two stretches of the
+/// plan, the car let go): the plan made over the car's data as it was before that write is never used for the rest of
+/// the window; it is planned again. The history built is the window's built whole: the same day records and the same
+/// fixes left out.
+#[test]
+fn a_write_while_the_lane_plans_its_window_after_a_few_plans_gives_the_history_built_whole() {
+    use std::sync::atomic::AtomicBool;
+    let rt = rt();
+    rt.block_on(async {
+        let far = |j: u64| j < 6;
+        let (whole, whole_days) = {
+            let k = kit_with(Options { workers: 2, noted_slice_ms: 0, ..Options::default() });
+            let car = four_days_lane_noted(&k, far).await;
+            (lane_builds(&k, car).await.0, day_records(&k, car))
+        };
+        assert!(whole > 0, "the window built whole left the far fixes out");
+        assert!(!whole_days.is_empty(), "the window built whole wrote no day");
+        let k = kit_with(Options { workers: 2, noted_slice_ms: 8 * 3_600_000, ..Options::default() });
+        let car = four_days_lane_noted(&k, far).await;
+        let e = k.engine.clone();
+        let (pieces, stretches, wrote) =
+            (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+        let (e2, p2) = (e.clone(), pieces.clone());
+        e.noted_piece_hook_for_tests(Some(Arc::new(move |_| {
+            let n = p2.fetch_add(1, Ordering::SeqCst);
+            if n < 3 {
+                // (the lane's first three turns each followed by a write: planned three times)
+                e2.db().set_setting("tests.bump", serde_json::json!(n)).unwrap();
+            }
+        })));
+        let (e3, p3, s3, w3) = (e.clone(), pieces.clone(), stretches.clone(), wrote.clone());
+        e.plan_stretch_hook_for_tests(Some(Arc::new(move |_| {
+            // (the plan after the third slice: a write between its first and second stretches)
+            if p3.load(Ordering::SeqCst) >= 3 && s3.fetch_add(1, Ordering::SeqCst) == 1 {
+                e3.db().set_setting("tests.bump", serde_json::json!("while planned")).unwrap();
+                w3.store(true, Ordering::SeqCst);
+            }
+        })));
+        let (fixes, built, plans) = lane_builds(&k, car).await;
+        e.noted_piece_hook_for_tests(None);
+        e.plan_stretch_hook_for_tests(None);
+        assert!(wrote.load(Ordering::SeqCst), "the window was built in {built} pieces, no write while planned");
+        assert!(built >= 5, "the window was built in {built} pieces");
+        let start = plans.first().expect("the window was planned").0;
+        assert!(plans.iter().all(|p| p.0 == start), "the rest of the window was planned on its own: {plans:?}");
+        // (a plan a turn, a slice a turn; and the plan the write landed in made again)
+        assert!(plans.len() as u64 > built, "planned {} times over {built} slices: {plans:?}", plans.len());
+        assert_eq!(fixes, whole, "the slices left out other fixes than the window built whole");
+        let days = day_records(&k, car);
+        let keys = |v: &[(String, Vec<u8>)]| v.iter().map(|d| d.0.clone()).collect::<Vec<_>>();
+        assert_eq!(keys(&days), keys(&whole_days), "the slices built other days than the window built whole");
+        for ((key, got), (_, want)) in days.iter().zip(&whole_days) {
+            assert!(
+                got == want,
+                "{key}: the slices built\n{}\nthe window built whole\n{}",
+                String::from_utf8_lossy(got),
+                String::from_utf8_lossy(want)
+            );
+        }
     });
 }
 

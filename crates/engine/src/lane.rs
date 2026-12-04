@@ -23,7 +23,7 @@
 //! ([`Engine::lane_look`]) hands it the logs the history in use has no record of and has it rebuild the windows noted
 //! left to rebuild, and a rebuild that failed is tried again by the lane a little later.
 
-use crate::pipeline::{NotedBy, NotedKept, join_spans};
+use crate::pipeline::{NotedBy, join_spans};
 use crate::{Engine, Error, Result, lock, records};
 use model::CarId;
 use std::cell::Cell;
@@ -61,9 +61,6 @@ struct Lane {
     dirty: bool,
     /// The times running a piece of those windows was given up for live work ([`Engine::lane_dirty`]).
     dirty_gave_up: u32,
-    /// The long window of those it builds in slices, a few a turn, and its plan, carried from turn to turn
-    /// ([`NotedKept`]): planned once, not once a turn.
-    noted: Option<NotedKept>,
 }
 
 /// The cars' lanes ([`crate::Inner::lanes`]): a car is here while its lane's thread runs.
@@ -369,8 +366,9 @@ impl Engine {
 
     /// Rebuilds the windows noted for the car left to rebuild ([`records::dirty`]) as [`Engine::rebuild_noted`] does,
     /// a piece at a time (a long window in slices that end at settled points), as the car's lane
-    /// ([`crate::pipeline::NotedBy::Lane`]): the car's lock taken as live work, for about [`crate::LOCK_BUDGET`] (also
-    /// while a full rebuild of the car runs: its logs are in the history in use as they come, and their windows too).
+    /// ([`crate::pipeline::NotedBy::Lane`]): the car's lock taken as live work, for about [`crate::LOCK_BUDGET`] (from
+    /// once a long window is planned, a stretch at a time, the car let go between them), also while a full rebuild of
+    /// the car runs: its logs are in the history in use as they come, and their windows too.
     /// What is left then is asked for again ([`Engine::lane_dirty_soon`]): the lane takes the car's logs that came
     /// meanwhile first, so a backlog of windows never keeps a new log waiting longer than that. Also once other work
     /// waits for the car as live work does: the car is let go after the piece under way, and that work has it before
@@ -516,19 +514,6 @@ impl Engine {
     pub(crate) fn set_lane_gave_up(&self, car: CarId, n: u32) {
         if let Some(lane) = lock(&self.inner.lanes.map).get_mut(&car) {
             lane.dirty_gave_up = n;
-        }
-    }
-
-    /// What the lane's last turn of its noted windows carried on ([`NotedKept`]), taken for this one.
-    pub(crate) fn lane_take_noted(&self, car: CarId) -> NotedKept {
-        lock(&self.inner.lanes.map).get_mut(&car).and_then(|l| l.noted.take()).unwrap_or_default()
-    }
-
-    /// Keeps what this turn of the lane's noted windows carries on for its next turn (the lane's thread runs: the car
-    /// is in the map).
-    pub(crate) fn lane_keep_noted(&self, car: CarId, kept: NotedKept) {
-        if let Some(lane) = lock(&self.inner.lanes.map).get_mut(&car) {
-            lane.noted = Some(kept);
         }
     }
 

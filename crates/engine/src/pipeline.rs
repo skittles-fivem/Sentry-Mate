@@ -1580,6 +1580,10 @@ impl Engine {
                 left = true;
                 return Ok(Vec::new());
             }
+            let hook = lock(&self.inner.plan_stretch_hook).clone();
+            if let Some(h) = hook {
+                h(car);
+            }
             self.let_live_in(car);
             let l = self.car_lock(car);
             let _held = lock(&l);
@@ -1855,32 +1859,11 @@ impl Engine {
     /// log) has it the same way, the piece begun again after it (built to its end once it was given up so
     /// [`NOTED_LIVE_TRIES`] times running).
     ///
-    /// The car's lane builds a long window a few slices a turn: the window carried on and its plan are kept in the lane
-    /// from turn to turn ([`NotedKept`]), so a window of many slices is planned once, never once a turn. Only while
-    /// nothing but the lane's own slices wrote the car since (the window carried on, the car's data as the lane's last
-    /// slice left it): anything else written to the car between two of its turns or slices (a live log, an input's
-    /// data, a place or setting changed, a job or a full rebuild's switch that built the window or made the car again,
-    /// a key's samples taken out) has the lane's plan let go and the window planned again from its start, however
-    /// often it was planned before; a plan is never kept for another window that starts where it did. A turn that
-    /// ends without carrying its window on (nothing noted, the car gone, a full rebuild that wants the car) keeps
-    /// nothing for the next.
+    /// The car's lane keeps nothing of its long window from turn to turn but the window's start and end noted beside
+    /// its rest: each turn plans the window again over all of it from its start, over the car's data as it is then.
+    /// The turn's budget is counted from once the window is planned (the planning lets go of the car between its
+    /// stretches, never holding it), so one plan builds several slices a turn, not one.
     pub(crate) fn rebuild_noted_by(&self, car: CarId, which: Noted, by: NotedBy) -> Result<()> {
-        let mut kept = match by {
-            NotedBy::Job => NotedKept::default(),
-            NotedBy::Lane => self.lane_take_noted(car),
-        };
-        // (a failure: planned again from scratch next time)
-        let carry = self.rebuild_noted_turn(car, which, by, &mut kept)?;
-        if by == NotedBy::Lane && carry {
-            self.lane_keep_noted(car, kept);
-        }
-        Ok(())
-    }
-
-    /// [`Engine::rebuild_noted_by`] with what it carries from piece to piece in `kept`. Whether the lane keeps `kept`
-    /// for its next turn: only when the turn ends with its window carried on (a piece left for live work, or the
-    /// turn's budget spent).
-    fn rebuild_noted_turn(&self, car: CarId, which: Noted, by: NotedBy, kept: &mut NotedKept) -> Result<bool> {
         let db = &self.inner.db;
         let (get, put): (SpansGet, SpansPut) = match which {
             Noted::Logs => (records::dirty, records::put_dirty),
@@ -1894,7 +1877,13 @@ impl Engine {
         // (tests: each window whole, the history its slices must give)
         let slice = if self.inner.noted_whole.load(Ordering::SeqCst) { 0 } else { self.inner.opts.noted_slice_ms };
         let guard = slice_guard_ms(&self.inner.opts.params);
-        let NotedKept { going, planned, plans } = kept;
+        // (a window built in slices: where the next one starts, the window's start and end, the note and the car's
+        // data as the last slice left them)
+        let mut going: Option<(u64, u64, u64, Span, db::Version)> = None;
+        // (its plan of the GPS fixes, worked out over all of it, its word noted yet or not)
+        let mut planned: Option<(WindowPlan, bool)> = None;
+        // (the start of the window last planned, and how many plans were worked out for it since this began)
+        let mut plans: (u64, u32) = (u64::MAX, 0);
         // (what the work leaves to a full rebuild of the car: a job all of it once the full rebuild is about to switch
         // the car; the lane none, its logs' windows built in the history in use while the full rebuild runs)
         let full_wants = || match by {
@@ -1902,18 +1891,17 @@ impl Engine {
             NotedBy::Lane => self.full_waits_for_car(car),
         };
         let l = self.car_lock(car);
-        let began = Instant::now();
+        // (the lane's turn's budget: from its start, or from its window's last plan)
+        let mut began = Instant::now();
         // (the times running the piece under way was given up for live work: the lane's kept in the lane, each
         // give-up ending its turn)
         let mut live_gave_up = match by {
             NotedBy::Job => 0u32,
             NotedBy::Lane => self.lane_gave_up(car),
         };
-        // (the window was planned just before this pass, the car let go meanwhile)
-        let mut just_planned = false;
         loop {
             if full_wants() {
-                return Ok(false);
+                return Ok(());
             }
             self.let_live_in(car);
             // (a full rebuild waiting for the car names what holds it, piece by piece; the lane takes it as live work)
@@ -1927,14 +1915,12 @@ impl Engine {
                 if !records::noted_going(db, car, api)?.is_empty() {
                     records::put_noted_going(db, car, api, &[])?;
                 }
-                return Ok(false);
+                return Ok(());
             };
             if db.car(car)?.is_none() {
                 records::put_noted_going(db, car, api, &[])?;
-                put(db, car, &[])?;
-                return Ok(false);
+                return put(db, car, &[]);
             }
-            let after_plan = std::mem::take(&mut just_planned);
             let mut meta = records::meta(db, car)?;
             // (the windows built in slices whose rest is still noted: one no longer noted is done, or gone)
             let kept = records::noted_going(db, car, api)?;
@@ -1944,14 +1930,6 @@ impl Engine {
             let (carried, start, from, to) = match going.take() {
                 Some((at, start, to, note, seen)) if note == (a, b) && seen == db.version(car) => (true, start, at, to),
                 _ => {
-                    // (the lane: something else wrote the car since its last slice, or since its last turn, or no
-                    // window is carried on; its plan let go, never kept for what may be another window from the same
-                    // start or the car's data as it was. Not when written while the window was planned just now, the
-                    // car let go between its stretches: planned again then a few times at most, as below, so live
-                    // data that comes as fast as the window is planned never keeps it from being built)
-                    if by == NotedBy::Lane && !after_plan {
-                        *planned = None;
-                    }
                     let (from, to) = self.window_of(car, &meta, a, b)?;
                     // (the rest of a window built in slices, anything having written the car since its last slice or
                     // a restart between them: the window's start and end are that window's, as built whole)
@@ -1977,18 +1955,19 @@ impl Engine {
             // never keeps its window from being built, nor makes each slice read all the rest of the window again.
             hold.name(&format!("{what}, {} to {}", day_words(from), day_words(to)));
             if plans.0 != start {
-                *plans = (start, 0);
+                plans = (start, 0);
             }
             if long && replan(planned.as_ref().map(|(w, _)| w.from), start, carried, plans.1) {
-                *going = Some((from, start, to, (a, b), db.version(car)));
+                going = Some((from, start, to, (a, b), db.version(car)));
                 drop(hold);
-                // (its fixes left out counted once per window, however often it is planned)
-                let Some(plan) = self.plan_window(car, start, to, plans.1 == 0, &full_wants)? else {
-                    return Ok(false);
-                };
-                *planned = Some((WindowPlan { from: start, to, plan }, false));
+                // (its fixes left out counted once per window, however often it is planned: the lane, which plans it
+                // again each turn, only before its first slice is built)
+                let count = plans.1 == 0 && (by == NotedBy::Job || !slices.iter().any(|s| s.0 == start));
+                let Some(plan) = self.plan_window(car, start, to, count, &full_wants)? else { return Ok(()) };
+                planned = Some((WindowPlan { from: start, to, plan }, false));
                 plans.1 = plans.1.saturating_add(1);
-                just_planned = true;
+                // (the planning held the car only a stretch at a time: the turn's budget is for its slices)
+                began = Instant::now();
                 continue;
             }
             let whole = match planned.as_mut() {
@@ -2042,17 +2021,17 @@ impl Engine {
                 if full_wants() {
                     self.inner.noted_given_up.fetch_add(1, Ordering::SeqCst);
                     tracing::info!("car {car}: {what} given up for its full rebuild, which makes it again");
-                    return Ok(false);
+                    return Ok(());
                 }
                 // (live work waits: let in, the piece begun again after it, the window carried on as it was; the
                 // lane's turn ends, its live logs first)
                 live_gave_up += 1;
                 self.inner.noted_live_given_up.fetch_add(1, Ordering::SeqCst);
-                *going = Some((from, start, to, (a, b), db.version(car)));
                 if by == NotedBy::Lane {
                     self.set_lane_gave_up(car, live_gave_up);
-                    return Ok(true);
+                    return Ok(());
                 }
+                going = Some((from, start, to, (a, b), db.version(car)));
                 continue;
             };
             if live_gave_up != 0 {
@@ -2081,11 +2060,11 @@ impl Engine {
                 records::put_noted_going(db, car, api, &slices)?;
             }
             match carry {
-                Some(rest) => *going = Some((end, start, to, rest, db.version(car))),
+                Some(rest) => going = Some((end, start, to, rest, db.version(car))),
                 // (the window done: its plan is for it alone, never for another that starts where it did)
                 None if end >= to => {
-                    *planned = None;
-                    *plans = (u64::MAX, 0);
+                    planned = None;
+                    plans = (u64::MAX, 0);
                 }
                 None => {}
             }
@@ -2096,7 +2075,7 @@ impl Engine {
             }
             // (tests: stopped here, as by a crash, the rest of the window noted)
             if self.inner.noted_stop_once.swap(false, Ordering::SeqCst) {
-                return Ok(false);
+                return Ok(());
             }
             // (the lane's turn is about a hold's budget, or ends once other work waits for the car as live work
             // does, or the lane's own live logs, which only its thread takes: the rest waits for its next turn, its
@@ -2107,7 +2086,7 @@ impl Engine {
                     || self.live_waiting(car)
                     || self.lane_has_live(car))
             {
-                return Ok(true);
+                return Ok(());
             }
         }
     }
@@ -2832,25 +2811,6 @@ pub(crate) struct WindowPlan {
     from: u64,
     to: u64,
     plan: timeline::FixPlan,
-}
-
-/// What a rebuild of a car's noted windows carries from piece to piece ([`Engine::rebuild_noted_by`]), the car's lane
-/// from turn to turn as well (kept in the lane: [`Engine::lane_take_noted`]), only while its window is carried on with
-/// nothing but the lane's own slices written to the car since (the lane's plan let go otherwise).
-pub(crate) struct NotedKept {
-    /// A window built in slices: where the next one starts, the window's start and end, the note and the car's data
-    /// as the last slice left them (the window carried on only while nothing else wrote the car since).
-    going: Option<(u64, u64, u64, Span, db::Version)>,
-    /// Its plan of the GPS fixes, worked out over all of it, its word noted yet or not.
-    planned: Option<(WindowPlan, bool)>,
-    /// The start of the window last planned, and how many plans were worked out for it.
-    plans: (u64, u32),
-}
-
-impl Default for NotedKept {
-    fn default() -> Self {
-        NotedKept { going: None, planned: None, plans: (u64::MAX, 0) }
-    }
 }
 
 /// How many plans of a long window's GPS fixes ([`Engine::plan_window`]) are worked out at most, over all of it, as

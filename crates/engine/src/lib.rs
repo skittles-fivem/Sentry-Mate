@@ -495,6 +495,9 @@ pub(crate) struct Inner {
     pub(crate) noted_pause_ms: AtomicU64,
     /// Tests: called after each noted piece is built ([`Engine::rebuild_noted`]), the car's lock let go.
     pub(crate) noted_piece_hook: Mutex<Option<CarHook>>,
+    /// Tests: called before each stretch of a long window's planning is read ([`Engine::plan_window`]), the car's lock
+    /// let go.
+    pub(crate) plan_stretch_hook: Mutex<Option<CarHook>>,
     /// Tests: the next noted piece built stops the build after it, as a crash would, the rest noted.
     pub(crate) noted_stop_once: std::sync::atomic::AtomicBool,
     /// Tests: the last few long windows whose GPS fixes were planned ([`Engine::plan_window`]): car, from, to.
@@ -837,6 +840,7 @@ impl Engine {
                 noted_spans: AtomicU64::new(0),
                 noted_pause_ms: AtomicU64::new(0),
                 noted_piece_hook: Mutex::new(None),
+                plan_stretch_hook: Mutex::new(None),
                 noted_stop_once: std::sync::atomic::AtomicBool::new(false),
                 window_plans: Mutex::new(Vec::new()),
                 fuse_read_most: AtomicU64::new(0),
@@ -1705,6 +1709,13 @@ impl Engine {
     #[doc(hidden)]
     pub fn noted_piece_hook_for_tests(&self, hook: Option<CarHook>) {
         *lock(&self.inner.noted_piece_hook) = hook;
+    }
+
+    /// Sets what is called before each stretch of a long window's planning is read, the car's lock let go (tests: a
+    /// write that lands while the window is planned, or a planning that takes long).
+    #[doc(hidden)]
+    pub fn plan_stretch_hook_for_tests(&self, hook: Option<CarHook>) {
+        *lock(&self.inner.plan_stretch_hook) = hook;
     }
 
     /// Makes the next noted piece built stop its build after it, as a crash would, the rest noted (tests).
