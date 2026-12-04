@@ -130,15 +130,40 @@ impl Engine {
         });
     }
 
+    /// A look at the car after a failure that left work on it ([`Engine::reconcile`]), [`RETRY_AFTER`] from now:
+    /// a CAN key's taking out from the car stopped part way by an error ([`Engine::finish_dropped_keys`] carries it
+    /// on). Not once the server is stopping (the next start's look does it).
+    pub(crate) fn reconcile_later(&self, car: CarId) {
+        let Ok(rt) = self.handle() else { return };
+        let e = self.clone();
+        // (counted meanwhile, as the work it is)
+        self.inner.outstanding.fetch_add(1, Ordering::SeqCst);
+        Engine::background(&rt, "engine-look-retry", move || {
+            std::thread::sleep(RETRY_AFTER);
+            if !e.is_stopping() {
+                e.reconcile(Some(car));
+            }
+            e.inner.outstanding.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+
     /// A look at the car's logs while a full rebuild of it runs ([`Engine::reconcile_car`] leaves the rest of its look
     /// to the switch): the logs of the car's keys the judge holds (not waiting for their sidecar) that the history in
     /// use has no record of go to the car's lane, behind its live logs, and the lane rebuilds the windows noted left
     /// to rebuild. What a restart lost of the lanes, a log the lane panicked on, one whose car could not be read and
     /// windows whose rebuild failed are in the history in use then, not only after the switch. Logs whose record is
-    /// stale are left to the full rebuild, which makes them again.
+    /// stale are left to the full rebuild, which makes them again. CAN keys taken from the car that a restart or an
+    /// error stopped part way are carried on first ([`Engine::finish_dropped_keys`], the car's lock taken as live work
+    /// takes it): their entries and samples taken out now, and the windows that notes left to the lane, so the keys'
+    /// drives, charges and positions are not shown until the switch (another owner's car's, maybe). A failure there is
+    /// tried again a little later ([`Engine::reconcile_later`]); the rest of the look goes on.
     pub(crate) fn lane_look(&self, car: CarId) -> Result<()> {
         let db = &self.inner.db;
         let rt = self.handle()?;
+        if let Err(err) = self.finish_dropped_keys(car, true) {
+            self.failed(&err);
+            self.reconcile_later(car);
+        }
         let Some(c) = db.car(car)? else { return Ok(()) };
         // (those waiting in the lane now are not handed to it twice)
         let waiting: HashSet<String> = lock(&self.inner.lanes.map)

@@ -367,9 +367,11 @@ impl Engine {
         // charges before them that its stretches start from
         self.reconcile(Some(car));
         // what the key's logs gave the car it leaves goes with it: its trips and positions are the other car's
+        // (a failure part way: a look at that car a little later carries it on, also while a full rebuild makes it)
         if let Some(other) = left {
-            self.drop_key(other, key)?;
-            self.drop_key_rest(other)?;
+            self.drop_key(other, key).and_then(|()| self.drop_key_rest(other)).inspect_err(|_| {
+                self.reconcile_later(other);
+            })?;
         }
         Ok(())
     }
@@ -409,8 +411,8 @@ impl Engine {
             records::put_waiting_keys(db, &w)?;
             car
         };
-        self.drop_key(car, key)?;
-        self.drop_key_rest(car)
+        // (a failure part way: a look at the car a little later carries it on, also while a full rebuild makes it)
+        self.drop_key(car, key).and_then(|()| self.drop_key_rest(car)).inspect_err(|_| self.reconcile_later(car))
     }
 
     /// Notes `key` taken from `car` before its entries there are taken out ([`records::dropped_keys`]); the caller
@@ -439,8 +441,11 @@ impl Engine {
     /// What CAN keys taken from `car` left to do there, carried on (a restart part way through, or the key's own
     /// taking out stopped by a failure): their entries taken out ([`Engine::drop_key`]), their samples written again
     /// and their windows noted to rebuild ([`Engine::drop_key_samples`]). Quick when nothing is left. From a look at
-    /// the car ([`Engine::reconcile_car`]), which rebuilds the windows noted next.
-    pub(crate) fn finish_dropped_keys(&self, car: CarId) -> Result<()> {
+    /// the car ([`Engine::reconcile_car`]), which rebuilds the windows noted next; also while a full rebuild makes the
+    /// car ([`Engine::lane_look`], `live`: the car's lock taken as live work takes it, the windows noted then left to
+    /// its lane), or the key's drives, charges and positions would stay in the history in use until its switch, hours
+    /// away maybe. Never under the claim: the car's lock is waited for here.
+    pub(crate) fn finish_dropped_keys(&self, car: CarId, live: bool) -> Result<()> {
         let db = &self.inner.db;
         let keys = records::dropped_keys(db, car)?;
         if keys.is_empty() && records::key_samples(db, car)?.is_empty() {
@@ -449,7 +454,7 @@ impl Engine {
         for key in keys {
             self.drop_key(car, &key)?;
         }
-        self.drop_key_samples(car)
+        self.drop_key_samples(car, live)
     }
 
     /// The names admins gave CAN Bridge keys (key → name).
@@ -571,7 +576,7 @@ impl Engine {
         if self.inner.drop_key_crash.swap(false, Ordering::SeqCst) {
             return Err(Error::Other("a made-up crash before a CAN key's samples were taken out".into()));
         }
-        self.drop_key_samples(car)?;
+        self.drop_key_samples(car, false)?;
         self.rebuild_dirty(car)?;
         // Windows left noted: a full rebuild of the car wants it ([`Engine::full_wants_car`]), and the noted rebuild
         // leaves them to its switch, hours away maybe, the keys' drives, charges and positions shown all that while
@@ -592,13 +597,15 @@ impl Engine {
     /// between (another key's taking out, a look at the car's logs, its lane) would build them again from the samples
     /// the keys gave and cross them off, and the keys' drives and positions would stay. Two keys taken out at once
     /// share the work: whichever writes the last span notes the windows of both. Also from a look at the car
-    /// ([`Engine::finish_dropped_keys`]): what a crash or an error left of it is done there.
-    fn drop_key_samples(&self, car: CarId) -> Result<()> {
+    /// ([`Engine::finish_dropped_keys`]): what a crash or an error left of it is done there. `live`: each hold taken as
+    /// live work takes the car's lock ([`Engine::car_hold_live`]: a long job of the car lets it in between its steps).
+    fn drop_key_samples(&self, car: CarId, live: bool) -> Result<()> {
         let db = &self.inner.db;
         let l = self.car_lock(car);
+        let what = "the samples of a CAN key taken from it";
         loop {
             self.let_live_in(car);
-            let hold = self.car_hold(car, &l, "the samples of a CAN key taken from it");
+            let hold = if live { self.car_hold_live(car, &l, what) } else { self.car_hold(car, &l, what) };
             let mut left = records::key_samples(db, car)?;
             let Some(c) = db.car(car)? else {
                 return records::put_key_samples(db, car, &records::KeySamples::default());
@@ -2144,7 +2151,7 @@ impl Engine {
             self.fw_regroup(car)?;
         }
         // keys taken from the car that a crash, a restart or an error stopped part way: carried on
-        self.finish_dropped_keys(car)?;
+        self.finish_dropped_keys(car, false)?;
         self.rebuild_dirty(car)?;
         let mut todo: Vec<(u64, String, String, ingest::judge::Record)> = Vec::new();
         for key in &c.vehicle_keys {

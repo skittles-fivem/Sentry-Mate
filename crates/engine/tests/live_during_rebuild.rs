@@ -2131,6 +2131,8 @@ fn key_taken_from_its_car_carries_on_after_a_restart() {
         e.drop_samples_fail_for_tests();
         let r = tokio::task::block_in_place(|| e.unassign_key(KEY_B));
         assert!(r.is_err(), "the test's failure did not come");
+        // (the server stops, as a crash would: the look a failure asks for a little later is the next start's)
+        e.stopping();
         e.idle().await;
         let (_, dropped, _) = noted_left(&k, car);
         assert!(dropped, "nothing was left to do after the failure");
@@ -2142,6 +2144,74 @@ fn key_taken_from_its_car_carries_on_after_a_restart() {
         let (dirty, dropped, keys) = noted_left(&k, car);
         assert!(dirty.is_empty() && !dropped && !keys, "left to do: {dirty:?}, samples {dropped}, keys {keys}");
     });
+}
+
+/// The car's samples of the minutes [`send_all`] sent.
+fn first_samples(k: &Kit, car: u32) -> usize {
+    k.db.read_points::<model::Sample>(car, model::Stream::Smo, T0_MS, T0_MS + (N + 1) * 60_000).unwrap().len()
+}
+
+/// A key taken from its car while a full rebuild of the car works out its days, the taking out stopped part way (as by
+/// a crash or an error) after its entries went, its samples and windows left: `look` (a restart's look at the car,
+/// which leaves all else to the full rebuild's switch) or else the look the failure asks for a little later carries it
+/// on now. The key's samples, drives and charges are gone within seconds, not at the switch, and nothing is left to do.
+fn key_taken_during_full_rebuild_stopped_part_way(look: bool) {
+    rt().block_on(async {
+        let k = kit_with(Options { workers: 2, ..Options::default() });
+        send_all(&k).await;
+        let car = the_car(&k);
+        let (d, c) = drives_and_charges(&k, car);
+        assert!(d > 0 && c > 0, "the key's logs gave the car drives and charges: {d} {c}");
+        assert!(first_samples(&k, car) > 0);
+        let e = k.engine.clone();
+        e.full_rebuild_hold_at(Some(Phase::Days));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        at_phase(&e, Phase::Days, None);
+        e.drop_key_crash_for_tests();
+        let taken = Instant::now();
+        assert!(tokio::task::block_in_place(|| e.unassign_key(KEY)).is_err(), "the made-up crash");
+        assert!(first_samples(&k, car) > 0, "the crash came before the key's samples were taken out");
+        let within = if look {
+            tokio::task::block_in_place(|| e.reconcile_car_for_tests(car)).unwrap();
+            // (the look itself took the samples out, the full rebuild still at its days)
+            assert_eq!(first_samples(&k, car), 0, "the look left the taken key's samples in the car");
+            HISTORY_WITHIN
+        } else {
+            // (the failure's look comes a few seconds later)
+            HISTORY_WITHIN + Duration::from_secs(5)
+        };
+        loop {
+            let (d, c) = drives_and_charges(&k, car);
+            let s = first_samples(&k, car);
+            let (dirty, dropped, keys) = noted_left(&k, car);
+            if d == 0 && c == 0 && s == 0 && dirty.is_empty() && !dropped && !keys {
+                break;
+            }
+            let took = taken.elapsed();
+            assert!(
+                took <= within,
+                "after {took:?} the taken key's {d} drives, {c} charges and {s} samples are still shown; left to do: \
+                 {dirty:?}, samples {dropped}, keys {keys}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(at(&e, Phase::Days), "the full rebuild's days ended before the key's history went");
+        e.full_rebuild_hold_at(None);
+        assert_eq!(full_done(&e).await.status, FullStatus::Done);
+        e.idle().await;
+        assert_eq!(drives_and_charges(&k, car), (0, 0), "the new history has the taken key's drives or charges");
+        assert_eq!(first_samples(&k, car), 0, "the new history has the taken key's samples");
+    });
+}
+
+#[test]
+fn key_taken_during_full_rebuild_and_a_restart_part_way_its_look_carries_it_on() {
+    key_taken_during_full_rebuild_stopped_part_way(true);
+}
+
+#[test]
+fn key_taken_during_full_rebuild_and_an_error_part_way_is_tried_again() {
+    key_taken_during_full_rebuild_stopped_part_way(false);
 }
 
 /// A build of the car's stored API data whose piece takes long (here one that would take ten minutes, the car held)
