@@ -3085,3 +3085,39 @@ fn a_drive_across_the_periods_end_made_between_two_parts_of_its_clearing_is_on_t
         assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
     });
 }
+
+/// A stop of the engine waits for the full rebuild's worker as for its other threads that write the data folder (the
+/// run's shadow, its record, the switch): it says they ended only once the worker ended, its run left for the next
+/// start, so nothing it writes comes after a restart, an import switch or a move went on.
+#[test]
+fn a_stop_waits_for_the_full_rebuilds_worker_to_end() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        // the worker held in its decoding, and slow to end once stopped (as a step under way runs on after the stop)
+        e.full_rebuild_hold_at(Some(Phase::Decoding));
+        e.full_rebuild_exit_hook(Some(Arc::new(|| std::thread::sleep(std::time::Duration::from_millis(1500)))));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while e.full_rebuild_status().unwrap().unwrap().phase != Phase::Decoding {
+            assert!(std::time::Instant::now() < until, "never at Decoding");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert!(e.full_rebuild_worker());
+        assert!(e.writers_running() >= 1, "the full rebuild's worker is not counted as writing the data folder");
+        let t = std::time::Instant::now();
+        let e2 = e.clone();
+        let ended =
+            tokio::task::spawn_blocking(move || e2.stop_writers(std::time::Duration::from_secs(20))).await.unwrap();
+        assert!(ended, "the stop gave up on the engine's writers within its wait");
+        assert!(!e.full_rebuild_worker(), "the stop said its writers ended while the full rebuild's worker still ran");
+        assert!(t.elapsed() >= std::time::Duration::from_secs(1), "{:?}", t.elapsed());
+        assert_eq!(e.writers_running(), 0);
+        let r = e.full_rebuild_status().unwrap().unwrap();
+        assert!(r.running() && r.phase == Phase::Decoding, "the run is not left for the next start: {r:#?}");
+    });
+}

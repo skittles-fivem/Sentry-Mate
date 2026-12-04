@@ -2235,7 +2235,9 @@ impl Engine {
             f.alive = Some(a.clone());
             a
         };
-        let Ok(rt) = self.handle() else {
+        // it writes the data folder by itself (its shadow, the run's record, the switch): a stop waits for it as for
+        // the engine's other such threads ([`Engine::stop_writers`]), and none starts once the engine is stopping
+        let (Ok(rt), Some(writer)) = (self.handle(), self.writer()) else {
             let mut f = lock(&self.inner.full);
             f.worker = false;
             f.alive = None;
@@ -2245,6 +2247,8 @@ impl Engine {
         let e = self.clone();
         self.inner.outstanding_add();
         Engine::background(&rt, "full-rebuild", move || {
+            // (given back last, once the run is left as it stands)
+            let _writer = writer;
             // (however the thread ends, the run is left with no worker noted: see [`WorkerGuard`])
             let _guard = WorkerGuard { e: e.clone(), alive };
             IN_WORKER.with(|w| w.set(true));
@@ -2787,6 +2791,8 @@ impl Engine {
                 self.full_catch_up_log(car, se, &key, &name);
                 tried.insert(name);
             }
+            // (a stop leaves the decoded logs' windows noted: rebuilt when the catch-up goes on)
+            self.full_not_stopping()?;
             se.rebuild_dirty(car)?;
             // every log judged before the read went through: the next look (this loop's, the switch's under its
             // hold, a restart's) starts after it (a log that failed was the run's error to show, and is looked at
@@ -3024,7 +3030,14 @@ impl Engine {
         let base = base.base_days;
         let mut last = now_ms();
         for (i, d) in days.iter().enumerate() {
-            if let Err(err) = crate::query::battery::day_pack_all_read(se, &c, *d) {
+            // (looked at before each day, and the day's decoding stops at the engine's stop: a stop waits for this
+            // thread, so it ends within one log; a day stopped keeps nothing and is worked out again on the next run)
+            self.full_not_stopping()?;
+            let day = crate::query::decoding::with_cancel(self.inner.stopping.clone(), || {
+                crate::query::battery::day_pack_all_read(se, &c, *d)
+            });
+            if let Err(err) = day {
+                self.full_not_stopping()?;
                 let day = chrono::DateTime::from_timestamp_millis(i64::from(*d) * 86_400_000)
                     .map_or_else(|| d.to_string(), |t| t.format("%Y-%m-%d").to_string());
                 self.full_edit(|r| r.error(Some(car), None, format!("The pack's readings of {day} (UTC): {err}")))?;
