@@ -2460,3 +2460,105 @@ fn log_shows_beside_a_long_window_of_a_rebuild_job() {
         assert!(dirty.is_empty(), "windows left to rebuild: {dirty:?}");
     });
 }
+
+/// A small parked log of minute `i` (from [`T0_MS`]) of the car's logger: a frame set every 5 s (quick to make and to
+/// decode, for a backlog of hundreds).
+fn small_minute(i: u64) -> (String, Vec<u8>, Vec<u8>) {
+    let start = T0_MS + i * 60_000;
+    let mut log = String::from("# canbridge v1 app=test\n");
+    log += &frame(start + 8, &[("GTW_drivetrainType", 1.0), ("GTW_rightHandDrive", 0.0)]);
+    for k in 0..12u64 {
+        let t = start + 10 + k * 5_000;
+        log += &frame(t, &[("DI_gear", 1.0)]);
+        log += &frame(t + 1, &[("DI_vehicleSpeed", 0.0)]);
+        log += &frame(t + 2, &[("BattVoltage132", 400.0), ("SmoothBattCurrent132", 0.5)]);
+        log += &frame(t + 3, &[("SOCUI292", 70.0)]);
+        log += &frame(t + 4, &[("GPSLatitude04F", LAT), ("GPSLongitude04F", LON), ("GPSAccuracy04F", 5.0)]);
+    }
+    let at = chrono::DateTime::from_timestamp_millis(start as i64).unwrap();
+    let name = format!("{KEY}_{}Z_{}.log.xz", at.format("%Y%m%dT%H%M%S"), i + 1);
+    let mut xz = Vec::new();
+    lzma_rs::xz_compress(&mut log.as_bytes(), &mut xz).unwrap();
+    let side = serde_json::json!({
+        "format": "canbridge-candump-xz/1",
+        "start_wall_ms": start,
+        "end_wall_ms": start + 60_000,
+        "closed_because": "rotate",
+    });
+    (name, xz, serde_json::to_vec(&side).unwrap())
+}
+
+/// Whether the car's history in use has decoded the log `name` of minute `i` (looked for around its minute).
+fn has_decoded(e: &Engine, car: u32, name: &str, i: u64) -> bool {
+    let start = T0_MS + i * 60_000;
+    let around = Period::new(Some(start - 60_000), Some(start + 120_000));
+    tokio::task::block_in_place(|| {
+        query::system::logs(e, car, &around, &Paging::first(50))
+            .unwrap()
+            .body
+            .items
+            .iter()
+            .any(|l| l.name == name && l.decoded == "decoded")
+    })
+}
+
+/// A backlog of 500 live logs (a logger's history uploaded at once): the lane takes it a run at a time, so the work
+/// counted waiting drops while the backlog drains (not only at its end), and a new live log that comes meanwhile goes
+/// in before the next run of the backlog, not behind all of it.
+#[test]
+fn live_backlog_is_counted_down_and_lets_a_new_log_in_between_runs() {
+    const BACKLOG: u64 = 500;
+    const LIVE_RUN: u64 = 64;
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let logs: Vec<_> = (0..BACKLOG).map(|i| small_minute(N + 10 + i)).collect();
+        let new_at = N + 10 + BACKLOG + 30;
+        let new_log = small_minute(new_at);
+        // each log's work takes a while (the car held), so the backlog still drains when the new log comes
+        e.lane_log_pause_for_tests(10);
+        // the car held while the backlog is uploaded: it waits in the lane whole
+        let held = {
+            let e = e.clone();
+            std::thread::spawn(move || e.hold_car_lock_for_tests(car, Duration::from_secs(20)))
+        };
+        while !e.car_lock_held_for_tests(car) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for log in logs {
+            send(&k, log).await;
+        }
+        assert!(e.car_lock_held_for_tests(car), "the backlog took longer to upload than the car was held");
+        let before = e.queued();
+        assert!(before >= BACKLOG - 1, "{before} counted waiting of a backlog of {BACKLOG}");
+        held.join().unwrap();
+        // the count drops run by run while the lane still has most of the backlog (not only at its end)
+        let base = e.stats().logs_decoded;
+        let began = Instant::now();
+        while e.queued() + LIVE_RUN > before {
+            assert!(began.elapsed() < Duration::from_secs(60), "the count never dropped");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let done = e.stats().logs_decoded - base;
+        assert!(done < BACKLOG / 2, "the count dropped by a run only after {done} of the backlog's logs");
+        assert!(e.lane_busy_for_tests(car), "the lane drained the backlog before the count dropped");
+        // a new live log mid-backlog: decoded within a run of the backlog
+        let decoded_before = e.stats().logs_decoded;
+        let name = send(&k, new_log).await;
+        let began = Instant::now();
+        while !has_decoded(&e, car, &name, new_at) {
+            assert!(began.elapsed() < Duration::from_secs(60), "the new log was never decoded");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let meanwhile = e.stats().logs_decoded - decoded_before;
+        eprintln!("the new log went in after {meanwhile} logs, {} still counted waiting", e.queued());
+        assert!(meanwhile <= LIVE_RUN + 1, "the new log waited for {meanwhile} logs of the backlog");
+        assert!(e.lane_busy_for_tests(car), "the new log waited for the whole backlog");
+        e.lane_log_pause_for_tests(0);
+        e.idle().await;
+        assert_eq!(e.stats().failures, 0);
+        assert_eq!(e.queued(), 0);
+    });
+}

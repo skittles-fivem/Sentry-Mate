@@ -12,6 +12,10 @@
 //! Logs a CAN import stores (`bulk`) wait behind the car's live ones: the lane takes its live logs first, and bulk
 //! ones a few at a time, giving the rest of a few back once a live log waits.
 //!
+//! Live logs are taken [`LIVE_RUN`] at a time too: a backlog of them (a logger's history uploaded at once) waits
+//! behind the live logs that come after it was found, so each new log goes in between two runs of the backlog
+//! (or two holds of one), never behind all of it, and the backlog's logs are counted done run by run.
+//!
 //! The lane is live work, but it takes the car's lock again right after it lets it go, run after run, for as long as
 //! it has logs: so between its holds, and as soon as other work waits for the car as live work does (an input's new
 //! data, a full rebuild's copy or switch: [`Engine::lock_live`]), it lets the car go and lets that work in first
@@ -34,6 +38,9 @@ use std::sync::atomic::Ordering;
 /// Bulk logs a lane takes at once (live logs that come meanwhile go before the next few).
 const BULK_RUN: usize = 16;
 
+/// Live logs a lane takes at once: those left wait behind the live logs that come meanwhile ([`Lane::later`]).
+const LIVE_RUN: usize = 64;
+
 /// How long a lane waits before it tries again a rebuild of its windows that failed.
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -55,12 +62,29 @@ struct Told {
 #[derive(Default)]
 struct Lane {
     live: VecDeque<Told>,
+    /// Live logs left over when a run of [`LIVE_RUN`] was taken (a backlog): taken after the live logs that come
+    /// meanwhile, before the noted windows and bulk logs.
+    later: VecDeque<Told>,
     bulk: VecDeque<Told>,
     /// The windows noted left to rebuild ([`records::dirty`]) are rebuilt once the lane has no live log waiting, in
     /// turn with runs of bulk ones.
     dirty: bool,
     /// The times running a piece of those windows was given up for live work ([`Engine::lane_dirty`]).
     dirty_gave_up: u32,
+}
+
+/// Which of the lane's queues a run of logs came from (and goes back to, given back).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Run {
+    Live,
+    Later,
+    Bulk,
+}
+
+impl Run {
+    fn bulk(self) -> bool {
+        self == Run::Bulk
+    }
 }
 
 /// The cars' lanes ([`crate::Inner::lanes`]): a car is here while its lane's thread runs.
@@ -249,7 +273,7 @@ impl Engine {
         // (those waiting in the lane now are not handed to it twice)
         let waiting: HashSet<String> = lock(&self.inner.lanes.map)
             .get(&car)
-            .map(|l| l.live.iter().chain(l.bulk.iter()).map(|t| t.name.clone()).collect())
+            .map(|l| l.live.iter().chain(l.later.iter()).chain(l.bulk.iter()).map(|t| t.name.clone()).collect())
             .unwrap_or_default();
         let mut todo: Vec<(u64, String, String)> = Vec::new();
         for key in &c.vehicle_keys {
@@ -297,24 +321,33 @@ impl Engine {
         // (the last run rebuilt noted windows: a run of bulk logs, when some wait, goes before the next)
         let mut after_dirty = false;
         loop {
-            let (batch, bulk) = {
+            let (batch, run) = {
                 let mut m = lock(&self.inner.lanes.map);
                 let Some(lane) = m.get_mut(&car) else { return };
-                // Live logs first; then the noted windows and a CAN import's bulk logs in turn, so windows a taken
-                // key's logs were in (its drives and positions shown until they are rebuilt) never wait for a
-                // backlog's end, nor the backlog for theirs.
+                // Live logs first, a run at a time, the newest come before the rest of a backlog; then the noted
+                // windows and a CAN import's bulk logs in turn, so windows a taken key's logs were in (its drives and
+                // positions shown until they are rebuilt) never wait for a backlog's end, nor the backlog for theirs.
                 let dirty_now = lane.dirty && !(after_dirty && !lane.bulk.is_empty());
                 if !lane.live.is_empty() {
                     after_dirty = false;
-                    (lane.live.drain(..).collect::<Vec<_>>(), false)
+                    let n = lane.live.len().min(LIVE_RUN);
+                    let run: Vec<Told> = lane.live.drain(..n).collect();
+                    // (the rest, older than any live log that comes next, waits behind those)
+                    let rest: Vec<Told> = lane.live.drain(..).collect();
+                    lane.later.extend(rest);
+                    (run, Run::Live)
+                } else if !lane.later.is_empty() {
+                    after_dirty = false;
+                    let n = lane.later.len().min(LIVE_RUN);
+                    (lane.later.drain(..n).collect(), Run::Later)
                 } else if dirty_now {
                     lane.dirty = false;
                     after_dirty = true;
-                    (Vec::new(), false)
+                    (Vec::new(), Run::Live)
                 } else if !lane.bulk.is_empty() {
                     after_dirty = false;
                     let n = lane.bulk.len().min(BULK_RUN);
-                    (lane.bulk.drain(..n).collect(), true)
+                    (lane.bulk.drain(..n).collect(), Run::Bulk)
                 } else {
                     // (gone while the map is held: a log pushed after this starts a new thread)
                     m.remove(&car);
@@ -338,7 +371,7 @@ impl Engine {
             }
             let started = Cell::new(0);
             let r =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.lane_batch(car, &batch, bulk, &started)));
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.lane_batch(car, &batch, run, &started)));
             let mut batch = batch;
             match r {
                 // (the logs it gave back to the lane still counted: worked on in a later run)
@@ -354,7 +387,7 @@ impl Engine {
                         *lock(&self.inner.lanes.panicked).entry(t.name.clone()).or_default() += 1;
                     }
                     let rest = batch.split_off(at);
-                    self.lane_unshift(car, rest, bulk);
+                    self.lane_unshift(car, rest, run);
                     self.send(crate::Work::Reconcile { car: Some(car) });
                 }
             }
@@ -390,11 +423,16 @@ impl Engine {
         Ok(())
     }
 
-    /// Puts `logs` back at the head of the car's lane, in their order (its thread runs: the car is in the map).
-    fn lane_unshift(&self, car: CarId, logs: Vec<Told>, bulk: bool) {
+    /// Puts `logs` back at the head of the car's lane queue they came from (`run`), in their order (its thread runs:
+    /// the car is in the map).
+    fn lane_unshift(&self, car: CarId, logs: Vec<Told>, run: Run) {
         let mut m = lock(&self.inner.lanes.map);
         let lane = m.entry(car).or_default();
-        let q = if bulk { &mut lane.bulk } else { &mut lane.live };
+        let q = match run {
+            Run::Live => &mut lane.live,
+            Run::Later => &mut lane.later,
+            Run::Bulk => &mut lane.bulk,
+        };
         for t in logs.into_iter().rev() {
             q.push_front(t);
         }
@@ -404,11 +442,13 @@ impl Engine {
     /// windows they change, once. The hold ends sooner once other work waits for the car as live work does, and before
     /// each hold that work has the car first ([`Engine::let_live_in`]): the lane never keeps a full rebuild's switch or
     /// an input's new data waiting for its backlog. A run of bulk logs gives the rest back to the head of the lane
-    /// between two holds once a live log waits in it, so that goes first. A log whose key moved to another car
+    /// between two holds once a live log waits in it, so that goes first, as a run of a live backlog ([`Lane::later`])
+    /// does once a live log came after it. A log whose key moved to another car
     /// meanwhile goes to that car's lane. `started`: how many of the run's logs it began on (the rest go back to the
     /// lane should it panic). How many of the run's logs it took: the rest are back in the lane, still counted.
-    fn lane_batch(&self, car: CarId, batch: &[Told], bulk: bool, started: &Cell<usize>) -> Result<usize> {
+    fn lane_batch(&self, car: CarId, batch: &[Told], run: Run, started: &Cell<usize>) -> Result<usize> {
         let db = &self.inner.db;
+        let bulk = run.bulk();
         let l = self.car_lock(car);
         let mut i = 0;
         // (a log whose car could not be read: left for a look at the car's logs, once the run is done)
@@ -420,9 +460,14 @@ impl Engine {
             while bulk && self.inner.lane_bulk_permits.load(Ordering::SeqCst) == 0 {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            // (a live log came meanwhile: before the rest of these bulk ones)
-            if i > 0 && bulk && self.lane_has_live(car) {
-                self.lane_unshift(car, batch[i..].to_vec(), true);
+            // (a live log came meanwhile: before the rest of these bulk ones, or of a live backlog)
+            let yields = match run {
+                Run::Bulk => self.lane_has_live(car),
+                Run::Later => self.lane_has_new_live(car),
+                Run::Live => false,
+            };
+            if i > 0 && yields {
+                self.lane_unshift(car, batch[i..].to_vec(), run);
                 break;
             }
             // (what waits for the car as live work does, in first: the lane takes the lock again at once otherwise)
@@ -524,8 +569,13 @@ impl Engine {
         }
     }
 
-    /// Whether live logs wait in the car's lane.
+    /// Whether live logs wait in the car's lane (a backlog's too).
     pub(crate) fn lane_has_live(&self, car: CarId) -> bool {
+        lock(&self.inner.lanes.map).get(&car).is_some_and(|l| !l.live.is_empty() || !l.later.is_empty())
+    }
+
+    /// Whether live logs that came after the backlog ([`Lane::later`]) wait in the car's lane.
+    fn lane_has_new_live(&self, car: CarId) -> bool {
         lock(&self.inner.lanes.map).get(&car).is_some_and(|l| !l.live.is_empty())
     }
 
