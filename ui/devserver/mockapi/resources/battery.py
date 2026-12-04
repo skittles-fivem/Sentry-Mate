@@ -513,7 +513,7 @@ def get_efficiency(req):
              "drives": 0,
              "without_energy": 0, "estimated_drives": 0, "all_drives": {"drives": 0, "distance_km": 0.0, "energy_kwh": 0.0},
              "by_temperature": [], "no_temperature": {"drives": 0, "distance_km": 0.0},
-             "factor": {"rated_wh_per_km": None, "ideal_wh_per_km": None, "source": None, "readings": 0,
+             "factor": {"rated_wh_per_km": None, "ideal_wh_per_km": None, "ideal_same_as_rated": False, "source": None, "readings": 0,
                         "as_of_ms": None}}
     if h is None:
         out.update(empty)
@@ -564,6 +564,8 @@ def get_efficiency(req):
         "by_temperature": by_t, "no_temperature": no_t,
         "factor": {"rated_wh_per_km": over or car.rated_wh_per_km,
                    "ideal_wh_per_km": r(car.rated_wh_per_km / car.ideal_factor, 1),
+                   # a Model 3 or Y sends one figure for both ranges: the page shows one row
+                   "ideal_same_as_rated": abs(car.ideal_factor - 1.0) < 0.002,
                    "source": "owner" if over else "energy_and_range", "readings": readings * 60,
                    "as_of_ms": rows[-1]["end_ms"] if rows and rows[-1]["end_ms"] else None},
     })

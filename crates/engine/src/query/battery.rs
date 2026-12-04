@@ -793,6 +793,8 @@ fn factor_day(e: &Engine, car: CarId, start_ms: u64, stamp: String) -> QResult<F
 struct OwnFactor {
     rated: Option<f64>,
     ideal_ratio: Option<f64>,
+    /// The car gives the same figure for rated and ideal range (see [`IDEAL_SAME_TOLERANCE`]).
+    ideal_same: bool,
     readings: u64,
     as_of_ms: Option<u64>,
 }
@@ -814,6 +816,17 @@ pub const FACTOR_WH_PER_KM: std::ops::RangeInclusive<f64> = 93.2..=279.6;
 /// the ideal range is the rated one or up to about half again. A day outside is left out of the ideal factor.
 pub const RATED_OVER_IDEAL: std::ops::RangeInclusive<f64> = 0.65..=1.25;
 
+/// How far the rated over ideal range may be from 1 for the car to count as giving one figure for both (a Model 3 or Y
+/// sends the same value for `UI_Range` and `UI_idealRange`): every sample day's mean, so the median and so, in effect,
+/// practically every paired reading, is within this of 1.
+pub const IDEAL_SAME_TOLERANCE: f64 = 0.002;
+
+/// Whether the daily mean ratios of rated to ideal range say the two ranges are one figure: there are some, and each is
+/// within [`IDEAL_SAME_TOLERANCE`] of 1.
+fn ratios_are_one(ratios: &[f64]) -> bool {
+    !ratios.is_empty() && ratios.iter().all(|k| (k - 1.0).abs() < IDEAL_SAME_TOLERANCE)
+}
+
 /// [`FACTOR_WH_PER_KM`]: the factor, if a car can have it.
 fn sane_factor(w: Option<f64>) -> Option<f64> {
     w.filter(|w| FACTOR_WH_PER_KM.contains(w))
@@ -824,15 +837,19 @@ fn rated_factor(e: &Engine, c: &Car, s: &super::fleet::CarSettings, buffer: Opti
     // the owner's typed factor is theirs; one worked out or imported only when a car can have it, and the ideal one
     // (worked out from the car's own ratio) the same
     let rated = if f.source == Some("owner") { f.rated } else { sane_factor(f.rated) };
-    Ok(Factor { rated, ideal: sane_factor(f.ideal), ..f })
+    let ideal = sane_factor(f.ideal);
+    Ok(Factor { rated, ideal, ideal_same: f.ideal_same && ideal.is_some(), ..f })
 }
 
 fn rated_factor_unchecked(e: &Engine, c: &Car, s: &super::fleet::CarSettings, buffer: Option<f64>) -> QResult<Factor> {
-    let OwnFactor { rated, ideal_ratio, readings, as_of_ms: as_of } = own_factor(e, c, buffer)?;
+    let OwnFactor { rated, ideal_ratio, ideal_same, readings, as_of_ms: as_of } = own_factor(e, c, buffer)?;
+    // a car with one figure for both has the same energy factor for both, not one a rounding off
+    let ideal_of = |v: f64| ideal_ratio.map(|k| if ideal_same { v } else { v * k });
     if let Some(v) = s.efficiency_wh_per_km_override {
         return Ok(Factor {
             rated: Some(v),
-            ideal: ideal_ratio.map(|k| v * k),
+            ideal: ideal_of(v),
+            ideal_same,
             source: Some("owner"),
             readings: 0,
             as_of_ms: None,
@@ -841,7 +858,8 @@ fn rated_factor_unchecked(e: &Engine, c: &Car, s: &super::fleet::CarSettings, bu
     if let Some(v) = c.efficiency_wh_km {
         return Ok(Factor {
             rated: Some(v),
-            ideal: ideal_ratio.map(|k| v * k),
+            ideal: ideal_of(v),
+            ideal_same,
             source: Some("energy_and_range"),
             readings: 0,
             as_of_ms: None,
@@ -850,12 +868,13 @@ fn rated_factor_unchecked(e: &Engine, c: &Car, s: &super::fleet::CarSettings, bu
     Ok(match rated {
         Some(v) => Factor {
             rated: Some(v),
-            ideal: ideal_ratio.map(|k| v * k),
+            ideal: ideal_of(v),
+            ideal_same,
             source: Some("energy_and_range"),
             readings,
             as_of_ms: as_of,
         },
-        None => Factor { rated: None, ideal: None, source: None, readings: 0, as_of_ms: None },
+        None => Factor { rated: None, ideal: None, ideal_same: false, source: None, readings: 0, as_of_ms: None },
     })
 }
 
@@ -886,12 +905,15 @@ fn own_factor(e: &Engine, c: &Car, buffer: Option<f64>) -> QResult<OwnFactor> {
             ratio.push(fd.s_ratio / fd.n_ratio as f64);
         }
     }
-    Ok(OwnFactor { rated: median(rated), ideal_ratio: median(ratio), readings, as_of_ms: as_of })
+    let ideal_same = ratios_are_one(&ratio);
+    Ok(OwnFactor { rated: median(rated), ideal_ratio: median(ratio), ideal_same, readings, as_of_ms: as_of })
 }
 
 struct Factor {
     rated: Option<f64>,
     ideal: Option<f64>,
+    /// Rated and ideal are one figure on this car: the page shows one row, not two.
+    ideal_same: bool,
     source: Option<&'static str>,
     readings: u64,
     as_of_ms: Option<u64>,
@@ -2345,7 +2367,7 @@ pub fn efficiency(
             by_temperature,
             no_temperature: json!({ "drives": no_t, "distance_km": r(Some(no_t_km), 3) }),
             factor: json!({
-                "rated_wh_per_km": r(f.rated, 1), "ideal_wh_per_km": r(f.ideal, 1), "source": f.source,
+                "rated_wh_per_km": r(f.rated, 1), "ideal_wh_per_km": r(f.ideal, 1), "ideal_same_as_rated": f.ideal_same, "source": f.source,
                 "readings": f.readings,
                 // a typed value has no time
                 "as_of_ms": if f.source == Some("owner") { None } else { f.as_of_ms.or(last_end) },
@@ -2675,6 +2697,15 @@ mod tests {
         assert_eq!(sane_factor(Some(per_km(103.5))), None);
         assert_eq!(sane_factor(Some(per_km(600.0))), None);
         assert!(!RATED_OVER_IDEAL.contains(&0.407) && RATED_OVER_IDEAL.contains(&0.95));
+    }
+
+    #[test]
+    fn a_car_giving_one_figure_for_rated_and_ideal_range_is_told() {
+        assert!(ratios_are_one(&[1.0, 1.0005, 0.9992]));
+        assert!(!ratios_are_one(&[]));
+        // a car whose ideal range is a tenth over the rated one, or a mix of days, has two figures
+        assert!(!ratios_are_one(&[1.0, 0.91]));
+        assert!(!ratios_are_one(&[1.0, 1.003]));
     }
 
     #[test]

@@ -314,7 +314,7 @@ export const rangeLabel = () => (units.range === 'ideal' ? t('Ideal range') : t(
  * Model 3 or Y screen shows, and a Model S or X screen too unless its range display is set to Typical, a setting that
  * Sentry Mate does not get (it is not on the CAN bus), so that car's person is told to choose Ideal.
  */
-export const rangeHint = () => t('As the car shows is the rated range: what a Model 3 or Y screen shows, and a Model S or X screen too unless it is set to Typical. Sentry Mate cannot read that setting, so if your car shows Typical, choose Ideal.');
+export const rangeHint = () => t('As the car shows is the rated range: what a Model 3 or Y screen shows, and a Model S or X screen too unless it is set to Typical. Sentry Mate cannot read that setting, so if your car shows Typical, choose Ideal. A Model 3 or Y gives the same figure for both, so the choice changes nothing there.');
 
 /**
  * The field to read for a range in the person's choice: 'range_km' -> 'ideal_range_km' when ideal is

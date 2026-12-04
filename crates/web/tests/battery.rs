@@ -265,6 +265,7 @@ async fn battery_capacity_level_range_efficiency_and_temperatures_of_decoded_day
     let ef2 = ok(&mut admin, &format!("/api/v1/cars/{car}/efficiency?from_ms={from}&to_ms={to}")).await;
     assert_eq!(ef2["factor"], ef["factor"]);
     assert!(ef["factor"]["ideal_wh_per_km"].is_number(), "{ef}");
+    assert!(ef["factor"]["ideal_same_as_rated"].is_boolean(), "{ef}");
     // drives without energy are counted, their distance is left out of the energy per km
     assert!(ef["without_energy"].is_u64(), "{ef}");
     let (dkm, dkwh) = (ef["distance_km"].as_f64().unwrap(), ef["energy_kwh"].as_f64().unwrap());

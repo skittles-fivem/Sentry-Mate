@@ -205,10 +205,13 @@ export async function mount(ctx) {
     const f = d.factor || {};
     const mine = rangeWord === 'ideal' ? f.ideal_wh_per_km : f.rated_wh_per_km;
     const owner = f.source === 'owner';
-    const rows = [
-      { kind: 'Rated', value: f.rated_wh_per_km, readings: owner ? null : f.readings, source: owner ? 'typed by the owner' : 'energy and rated range read in the same second', cover: ['ef.table.derived_rated'], vc: 'ef.rated.col.efficiency', cc: 'ef.rated.col.count' },
-      { kind: 'Ideal', value: f.ideal_wh_per_km, readings: f.readings, source: 'energy and ideal range read in the same second', cover: ['ef.table.derived_ideal'], vc: 'ef.ideal.col.efficiency', cc: 'ef.ideal.col.count' },
-    ];
+    // a Model 3 or Y sends one figure for rated and ideal range: one row (the CSV too), not two equal ones
+    const same = f.ideal_same_as_rated === true;
+    const rated = { kind: 'Rated', value: f.rated_wh_per_km, readings: owner ? null : f.readings, source: owner ? 'typed by the owner' : 'energy and rated range read in the same second', cover: ['ef.table.derived_rated'], vc: 'ef.rated.col.efficiency', cc: 'ef.rated.col.count' };
+    const ideal = { kind: 'Ideal', value: f.ideal_wh_per_km, readings: f.readings, source: 'energy and ideal range read in the same second', cover: ['ef.table.derived_ideal'], vc: 'ef.ideal.col.efficiency', cc: 'ef.ideal.col.count' };
+    const rows = same
+      ? [{ ...rated, kind: 'Rated (this car gives the same figure for ideal)', mine: true, same: true }]
+      : [{ ...rated, mine: rangeWord === 'rated' }, { ...ideal, mine: rangeWord === 'ideal' }];
     replace(factorSide, csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'energy-factor'), rows.map((r) => ({ range: r.kind, wh_per_km: r.value, readings: r.readings, source: r.source })),
       [column('Range kind', 'range'), column('Energy per distance of range', 'wh_per_km', 'efficiency', { digits: 1 }), column('Readings', 'readings'), column('Source', 'source')]) }));
     replace(factorSlot,
@@ -216,8 +219,8 @@ export async function mount(ctx) {
         explain: owner ? 'Typed by the owner in Car settings; it replaces the worked-out value.' : `What one ${unitLabel('range')} of ${rangeWord} range on the car’s display stands for. Your preference is ${rangeWord} range.` }),
       h('div', { class: 'tbl-scroll' }, h('table', { class: 'tbl ef-factor-tbl', 'aria-label': 'Energy factor by range kind' },
         h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Range kind'), h('th', { scope: 'col', class: 'is-num' }, `Energy per ${unitLabel('range')}`), h('th', { scope: 'col', class: 'is-num' }, 'Readings behind it'), h('th', { scope: 'col' }, 'Worked out from'))),
-        h('tbody', null, rows.map((r) => h('tr', { cover: r.cover, class: r.kind.toLowerCase() === rangeWord ? 'is-mine' : null },
-          h('td', { class: 'ef-rowhead' }, r.kind, r.kind.toLowerCase() === rangeWord ? h('span', { class: 'faint' }, ' (yours)') : null),
+        h('tbody', null, rows.map((r) => h('tr', { cover: r.cover, class: r.mine ? 'is-mine' : null },
+          h('td', { class: 'ef-rowhead' }, r.kind, r.mine && !r.same ? h('span', { class: 'faint' }, ' (yours)') : null),
           h('td', { class: 'is-num', cover: r.vc, title: r.value == null ? 'Not shown: no reading gives a factor a car can have (150 to 450 Wh/mi). A range read in the wrong unit, or a signal that is not the range it is named for, is left out.' : null }, format(r.value, 'efficiency', { digits: 1 })),
           h('td', { class: 'is-num', cover: r.cc }, r.readings == null ? '—' : n0(r.readings)),
           h('td', null, r.source)))))),
