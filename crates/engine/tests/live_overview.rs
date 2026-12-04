@@ -109,3 +109,73 @@ fn a_now_of_the_live_values_alone_is_no_stored_now_for_mqtt() {
         assert_eq!(Event::Fleet { car, change: "renamed", name: None }.stored_now_of(), None);
     });
 }
+
+/// The car's Nows of the live values alone received so far: when, and the live state each says.
+fn pushes_of(
+    rx: &mut broadcast::Receiver<Event>,
+    car: CarId,
+    began: std::time::Instant,
+    out: &mut Vec<(u128, &'static str)>,
+) {
+    while let Ok(ev) = rx.try_recv() {
+        if let Event::Now { car: c, now, shown_only: true } = ev {
+            assert_eq!(c, car, "a car not opted in gets no Now of live values");
+            out.push((began.elapsed().as_millis(), now.live.map_or("none", |l| l.state)));
+        }
+    }
+}
+
+#[test]
+fn an_opted_in_cars_now_goes_at_once_then_every_few_seconds_then_once_when_its_stream_stops() {
+    rt().block_on(async {
+        let (every, fresh) = (2_000u64, 3_000u64);
+        let k =
+            kit_with(Options { workers: 2, live_now_every_ms: every, live_now_fresh_ms: fresh, ..Options::default() });
+        let car = api_car(&k, "XP7YGCEK0RD");
+        let other = api_car(&k, "XP7YGCEK0RE");
+        k.engine.idle().await;
+        k.engine.set_live_now_cars([car]);
+        assert!(k.engine.live_can_open(car).is_some() && k.engine.live_can_open(other).is_some());
+        let mut rx = k.engine.subscribe();
+        let began = std::time::Instant::now();
+        let mut got = Vec::new();
+        // 10 frames a second for 7 s, of both cars (only one opted in)
+        for i in 0..70u64 {
+            let t = now_ms();
+            assert!(k.engine.live_can_frames(car, &[inlet(t, 20.0 + (i % 10) as f64 / 8.0)]));
+            assert!(k.engine.live_can_frames(other, &[inlet(t, 20.0)]));
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            pushes_of(&mut rx, car, began, &mut got);
+        }
+        assert!(got.iter().all(|(_, s)| *s == "live"), "{got:?}");
+        assert!(got[0].0 <= 1_000, "the first at once: {got:?}");
+        // at most one a slot: none closer than half the time between them, and about every 2 s
+        assert!(got.windows(2).all(|w| w[1].0 - w[0].0 >= u128::from(every / 2)), "{got:?}");
+        assert!((3..=5).contains(&got.len()), "{got:?}");
+        // the stream stops: once, as stopped, within the fresh window and a tick
+        let last_frame = began.elapsed().as_millis();
+        let before = got.len();
+        while began.elapsed().as_millis() < last_frame + u128::from(fresh) + 2_500 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            pushes_of(&mut rx, car, began, &mut got);
+        }
+        let stopped: Vec<_> = got[before..].iter().filter(|(_, s)| *s == "stopped").collect();
+        assert_eq!(stopped.len(), 1, "{got:?}");
+        assert!(stopped[0].0 - last_frame <= u128::from(fresh) + 1_100, "{got:?}");
+        // (a Now of the last frames may still go as live before it; nothing after it)
+        assert_eq!(got.last().map(|(_, s)| *s), Some("stopped"), "{got:?}");
+        // and comes again: at once
+        let back = began.elapsed().as_millis();
+        let before = got.len();
+        assert!(k.engine.live_can_frames(car, &[inlet(now_ms(), 22.0)]));
+        while got.len() == before && began.elapsed().as_millis() < back + 2_000 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            pushes_of(&mut rx, car, began, &mut got);
+        }
+        assert_eq!(got.get(before).map(|(_, s)| *s), Some("live"), "{got:?}");
+        assert!(got[before].0 - back <= 1_000, "{got:?}");
+        let st = k.engine.live_now_stats();
+        assert_eq!((st.cars, st.stopped, st.failed), (1, 1, 0), "{st:?}");
+        assert!(st.tick_last_ms.is_some());
+    });
+}

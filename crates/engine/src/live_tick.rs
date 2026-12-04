@@ -1,24 +1,115 @@
 //! The Overview's live feed: the cars whose Overview shows their live CAN stream ([`Engine::set_live_now_cars`]:
 //! each car's own switch, kept by the web server), their Now with the stream's values over it
-//! ([`crate::query::now::shown_view`]). Memory only: the values are shown, never stored.
+//! ([`crate::query::now::shown_view`]) sent to the live stream by a thread of its own. Memory only: the values are
+//! shown, never stored.
+//!
+//! The thread (`engine-live-tick`) is a plain one, off the engine's runtime, holding the engine only while it works: it
+//! wakes every [`TICK_MS`] (and at once when a car's stream starts or comes again), does nothing while nobody listens,
+//! and for each car opted in sends its Now ([`crate::Event::Now`] with `shown_only`):
+//!
+//! - at once on the first frame after a gap (the car not shown live);
+//! - then about every [`crate::Options::live_now_every_ms`] while new frames come, each car in its own slot of that
+//!   time (its id spread over it), so the cars' Nows do not all go in the same tick;
+//! - once more when no frame came for [`crate::Options::live_now_fresh_ms`] (`live.state` `stopped`: the stored values
+//!   again), with no timer: the thread remembers which cars it sent as live.
+//!
+//! A tick that panics is let go (the next one starts afresh); the thread ends with the engine.
 
-use crate::{Engine, lock};
+use crate::{Engine, Inner, lock};
 use model::CarId;
-use std::collections::HashSet;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, Weak};
+
+/// The thread wakes this often (ms).
+pub const TICK_MS: u64 = 1_000;
+
+/// How the Overview's live feed is doing (for `/system/health`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct LiveNowStats {
+    /// The cars opted in.
+    pub cars: usize,
+    /// Nows sent with the live values over them, and those sent when a stream stopped.
+    pub pushed: u64,
+    pub stopped: u64,
+    /// When the thread last ticked (ms since the epoch): far behind, it is stuck.
+    pub tick_last_ms: Option<u64>,
+    /// How long the last tick and the longest took (µs).
+    pub tick_last_us: u64,
+    pub tick_max_us: u64,
+    /// Ticks that panicked, and Nows that could not be worked out.
+    pub failed: u64,
+}
+
+/// What the thread last sent of a car.
+#[derive(Debug, Clone, Copy)]
+struct Pushed {
+    /// When (the server's clock, ms), and the arrival of the newest frame then.
+    at_ms: u64,
+    arrived_ms: u64,
+    /// Sent as live (else as stopped).
+    live: bool,
+}
 
 /// The engine's part of the Overview's live feed ([`crate::Inner::live_tick`]).
 #[derive(Default)]
 pub(crate) struct LiveTick {
     /// The cars opted in.
     cars: Mutex<HashSet<CarId>>,
+    pushed: Mutex<HashMap<CarId, Pushed>>,
+    stats: Mutex<LiveNowStats>,
+    /// The thread, once started (it wakes early when unparked).
+    thread: Mutex<Option<std::thread::Thread>>,
+    started: AtomicBool,
+}
+
+/// A car's slot in the time between its Nows (ms): its id spread over `every_ms`.
+fn offset(car: CarId, every_ms: u64) -> u64 {
+    // (a multiplicative hash: neighbouring ids land far apart)
+    (u64::from(car).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) % every_ms.max(1)
+}
+
+/// Whether a car whose stream stands as given (`view`: the newest frame's arrival and age, none when its live view
+/// was let go) gets a Now at `now`, and whether it is sent as live: at once on the first frame after a gap, then at
+/// the first tick in each new slot of `every_ms` (the car's own, at least half that after the one before) while new
+/// frames came, and once when the stream stopped.
+fn due(
+    car: CarId,
+    view: Option<(u64, u64)>,
+    last: Option<Pushed>,
+    now: u64,
+    every_ms: u64,
+    fresh_ms: u64,
+) -> Option<bool> {
+    let fresh = view.filter(|(_, age)| *age <= fresh_ms);
+    match (fresh, last) {
+        (Some(_), None | Some(Pushed { live: false, .. })) => Some(true),
+        (Some((arrived, _)), Some(p)) => {
+            let every = every_ms.max(1);
+            let off = offset(car, every);
+            let slot = |t: u64| t.saturating_add(off) / every;
+            let new_slot = slot(now) > slot(p.at_ms) && now.saturating_sub(p.at_ms) >= every / 2;
+            (arrived > p.arrived_ms && new_slot).then_some(true)
+        }
+        (None, Some(Pushed { live: true, .. })) => Some(false),
+        (None, _) => None,
+    }
 }
 
 impl Engine {
     /// The cars whose Overview shows their live stream, all of them (replacing the set before): set at the start
-    /// and each time a car's switch changes. A car not in it has its Now shown as stored, as before.
+    /// and each time a car's switch changes. A car not in it has its Now shown as stored, as before. Starts the
+    /// thread that sends their Nows the first time a car is in it.
     pub fn set_live_now_cars(&self, cars: impl IntoIterator<Item = CarId>) {
-        *lock(&self.inner.live_tick.cars) = cars.into_iter().collect();
+        let set: HashSet<CarId> = cars.into_iter().collect();
+        let any = !set.is_empty();
+        let n = set.len();
+        *lock(&self.inner.live_tick.cars) = set;
+        lock(&self.inner.live_tick.stats).cars = n;
+        if any {
+            self.live_tick_start();
+        }
+        self.live_tick_wake();
     }
 
     /// Whether the car's Overview shows its live stream ([`Engine::set_live_now_cars`]).
@@ -31,6 +122,94 @@ impl Engine {
         let mut v: Vec<CarId> = lock(&self.inner.live_tick.cars).iter().copied().collect();
         v.sort_unstable();
         v
+    }
+
+    /// How the Overview's live feed is doing.
+    pub fn live_now_stats(&self) -> LiveNowStats {
+        lock(&self.inner.live_tick.stats).clone()
+    }
+
+    /// Wakes the thread now (a car's stream started or came again: its first Now goes at once, not at the next tick).
+    pub(crate) fn live_tick_wake(&self) {
+        if let Some(t) = lock(&self.inner.live_tick.thread).as_ref() {
+            t.unpark();
+        }
+    }
+
+    fn live_tick_start(&self) {
+        let t = &self.inner.live_tick;
+        if t.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let weak = std::sync::Arc::downgrade(&self.inner);
+        match std::thread::Builder::new().name("engine-live-tick".into()).spawn(move || run(&weak)) {
+            Ok(h) => *lock(&t.thread) = Some(h.thread().clone()),
+            Err(err) => {
+                // (no thread: the Overview gets the live values with each stored Now, and a later set tries again)
+                tracing::warn!("the Overview's live feed: no thread: {err}");
+                t.started.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// One tick at `now` (the server's clock, ms): each car opted in whose Now is due sent.
+    pub(crate) fn live_tick_once(&self, now: u64) {
+        let t = &self.inner.live_tick;
+        let cars = self.live_now_cars();
+        {
+            let mut p = lock(&t.pushed);
+            p.retain(|car, _| cars.contains(car));
+        }
+        if cars.is_empty() || self.listeners() == 0 {
+            return;
+        }
+        let (every, fresh) = (self.inner.opts.live_now_every_ms, self.inner.opts.live_now_fresh_ms);
+        for car in cars {
+            let view = self.live_can_now(car).map(|v| (v.arrived_ms, v.age_ms));
+            let last = lock(&t.pushed).get(&car).copied();
+            let Some(live) = due(car, view, last, now, every, fresh) else { continue };
+            let arrived_ms = view.map_or(0, |(a, _)| a);
+            lock(&t.pushed).insert(car, Pushed { at_ms: now, arrived_ms, live });
+            match crate::query::now::shown_view(self, car) {
+                Ok(n) => {
+                    self.emit(crate::Event::Now { car, now: Box::new(n), shown_only: true });
+                    let mut st = lock(&t.stats);
+                    if live {
+                        st.pushed += 1;
+                    } else {
+                        st.stopped += 1;
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!("the Overview's live feed: car {car}'s Now: {err}");
+                    lock(&t.stats).failed += 1;
+                }
+            }
+        }
+    }
+}
+
+/// The thread's loop: holds the engine only while a tick works, so it never keeps it alive.
+fn run(weak: &Weak<Inner>) {
+    loop {
+        {
+            let Some(inner) = weak.upgrade() else { return };
+            let e = Engine { inner, view_zone: None };
+            let began = std::time::Instant::now();
+            let now = crate::now_ms();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.live_tick_once(now)));
+            let took = began.elapsed().as_micros() as u64;
+            let mut st = lock(&e.inner.live_tick.stats);
+            st.tick_last_ms = Some(now);
+            st.tick_last_us = took;
+            st.tick_max_us = st.tick_max_us.max(took);
+            if r.is_err() {
+                st.failed += 1;
+                drop(st);
+                tracing::warn!("the Overview's live feed: a tick panicked");
+            }
+        }
+        std::thread::park_timeout(std::time::Duration::from_millis(TICK_MS));
     }
 }
 
@@ -149,5 +328,94 @@ mod overview_tests {
         assert!(!n.stale);
         assert_eq!((n.delay_s, n.received_ms), (Some(75.0), received));
         assert_eq!(n.at_ms, Some(T));
+    }
+}
+
+#[cfg(test)]
+mod due_tests {
+    use super::*;
+
+    const EVERY: u64 = 5_000;
+    const FRESH: u64 = 10_000;
+
+    fn pushed(at_ms: u64, arrived_ms: u64, live: bool) -> Option<Pushed> {
+        Some(Pushed { at_ms, arrived_ms, live })
+    }
+
+    #[test]
+    fn the_first_frame_after_a_gap_goes_at_once_then_each_slot_once_then_stopped_once() {
+        let car = 7;
+        let t0 = 1_000_000_000;
+        assert_eq!(due(car, Some((t0, 0)), None, t0, EVERY, FRESH), Some(true));
+        assert_eq!(due(car, Some((t0, 0)), pushed(t0 - 60_000, t0 - 60_000, false), t0, EVERY, FRESH), Some(true));
+        // ticks every second with new frames: one Now per slot, none twice in a slot
+        let mut last = pushed(t0, t0, true);
+        let mut at = Vec::new();
+        for s in 1..=30 {
+            let now = t0 + s * 1_000;
+            if let Some(live) = due(car, Some((now, 0)), last, now, EVERY, FRESH) {
+                assert!(live);
+                last = pushed(now, now, true);
+                at.push(now);
+            }
+        }
+        assert!((5..=6).contains(&at.len()), "{at:?}");
+        assert!(at.windows(2).all(|w| w[1] - w[0] == EVERY), "{at:?}");
+        assert!(at[0] - t0 >= EVERY / 2);
+        // no new frame: nothing
+        let p = last.unwrap();
+        assert_eq!(due(car, Some((p.arrived_ms, 2_000)), last, p.at_ms + 2 * EVERY, EVERY, FRESH), None);
+        // the stream stopped: once, then nothing
+        assert_eq!(due(car, Some((p.arrived_ms, FRESH + 1)), last, p.at_ms + FRESH + 1, EVERY, FRESH), Some(false));
+        assert_eq!(due(car, None, last, p.at_ms + FRESH + 1, EVERY, FRESH), Some(false));
+        let gone = pushed(p.at_ms + FRESH + 1, p.arrived_ms, false);
+        assert_eq!(due(car, Some((p.arrived_ms, FRESH + 2_000)), gone, p.at_ms + FRESH + 2_000, EVERY, FRESH), None);
+        assert_eq!(due(car, None, None, t0, EVERY, FRESH), None);
+    }
+
+    #[test]
+    fn the_cars_slots_are_spread_over_the_time_between_nows() {
+        let offsets: Vec<u64> = (1..=256).map(|car| offset(car, EVERY)).collect();
+        // (each second of the five gets some, none most)
+        for s in 0..5 {
+            let n = offsets.iter().filter(|o| **o / 1_000 == s).count();
+            assert!((25..=80).contains(&n), "second {s}: {n} of 256");
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod thread_tests {
+    #[test]
+    fn the_thread_never_keeps_the_engine_alive() {
+        let (dir, e, car) = crate::live_can::tests::kit();
+        e.set_live_now_cars([car]);
+        let mut rx = e.subscribe();
+        assert!(e.live_can_open(car).is_some());
+        let t = crate::now_ms() * 1000;
+        let raw = ((20.0f64 + 40.0) / 0.125) as u16;
+        let mut data = [0u8; 64];
+        data[..2].copy_from_slice(&[raw as u8, (raw >> 8) as u8 & 0x03]);
+        let f = logfmt::Frame { time_us: t, bus: 0, id: 0x321, extended: false, len: 8, data };
+        assert!(e.live_can_frames(car, &[f]));
+        // (the thread works: the first Now goes at once)
+        let began = std::time::Instant::now();
+        loop {
+            if let Ok(crate::Event::Now { shown_only: true, .. }) = rx.try_recv() {
+                break;
+            }
+            assert!(began.elapsed().as_millis() < 2_000, "no Now from the thread");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let weak = std::sync::Arc::downgrade(&e.inner);
+        drop(e);
+        // gone as soon as the engine is (at most the tick under way holds it)
+        let began = std::time::Instant::now();
+        while weak.strong_count() > 0 {
+            assert!(began.elapsed().as_millis() < 500, "the thread holds the engine");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(dir);
     }
 }

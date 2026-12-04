@@ -111,6 +111,7 @@ impl Engine {
     /// ran out: open it again).
     pub fn live_can_frames(&self, car: CarId, frames: &[logfmt::Frame]) -> bool {
         let now = crate::now_ms();
+        let wake;
         {
             let mut st = lock(&self.inner.live_can.state);
             let Some(&(profile, at)) = st.open.get(&car) else { return false };
@@ -154,9 +155,12 @@ impl Engine {
             c.frames += read;
             c.arrived_ms = now;
             let sample = c.builder.sample_now(c.newest_us);
-            if before_us > 0 && c.newest_us.saturating_sub(before_us) > RESUME_GAP_MS.saturating_mul(1000) {
+            let resumed = before_us > 0 && c.newest_us.saturating_sub(before_us) > RESUME_GAP_MS.saturating_mul(1000);
+            if resumed {
                 c.seen = 0;
             }
+            // (the Overview's first Now of a stream that starts or comes again goes at once: crate::live_tick)
+            wake = before_us == 0 || resumed;
             c.seen |= crate::query::now::live_seen(&sample);
             c.gear_held = sample.gear.or(c.gear_held);
             c.charging_held = sample.charging.or(c.charging_held);
@@ -168,6 +172,9 @@ impl Engine {
             c.now = Some(sample);
         }
         let _ = self.inner.live_can.tx.send(car);
+        if wake && self.live_now_on(car) {
+            self.live_tick_wake();
+        }
         true
     }
 
