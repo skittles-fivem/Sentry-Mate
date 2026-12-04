@@ -286,6 +286,15 @@ async fn full_done(e: &Engine) -> engine::full::FullRecord {
     panic!("the full rebuild did not end");
 }
 
+/// Waits until no work is queued or under way but the full rebuild's worker, which the test holds at a phase or in a
+/// hook: [`Engine::idle`] counts that worker as work under way too, so it would wait for the hold, which the test lets
+/// go only after it, and never end.
+async fn idle_but_held_worker(e: &Engine) {
+    while e.queued() > u64::from(e.full_rebuild_worker()) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// Waits until the run is at `phase` (and `step`, when given).
 fn at_phase(e: &Engine, phase: Phase, step: Option<SwitchStep>) {
     for _ in 0..60_000 {
@@ -482,7 +491,7 @@ fn log_shows_during_switch_copy() {
         for i in N + 1..N + 1 + more {
             send(&k, minute(i, Minute::Parked)).await;
         }
-        e.idle().await;
+        idle_but_held_worker(&e).await;
         go.store(true, Ordering::SeqCst);
         assert_eq!(full_done(&e).await.status, FullStatus::Done);
         assert_eq!(decoded(&e, car), (N + 1 + more) as usize, "the logs that came during the copy, in the new history");
@@ -628,7 +637,7 @@ fn cancel_during_catch_up_ends_at_once() {
         for i in N..N + more {
             send(&k, minute(i, Minute::Parked)).await;
         }
-        e.idle().await;
+        idle_but_held_worker(&e).await;
         let (in_hook, go) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let most = Arc::new(AtomicU64::new(0));
         let (h, g, m) = (in_hook.clone(), go.clone(), most.clone());
@@ -676,7 +685,7 @@ fn restart_mid_catch_up_is_idempotent() {
         for i in N..N + more {
             send(&k, minute(i, Minute::Parked)).await;
         }
-        e.idle().await;
+        idle_but_held_worker(&e).await;
         let crashed = Arc::new(AtomicBool::new(false));
         let c = crashed.clone();
         e.full_rebuild_catch_up_hook(Some(Arc::new(move |done| {
@@ -980,11 +989,11 @@ fn key_moved_during_full_rebuild_keeps_its_logs_out_of_the_new_history() {
         e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
         at_phase(&e, Phase::Days, None);
         tokio::task::block_in_place(|| e.assign_key(KEY, car_b)).unwrap();
-        e.idle().await;
+        idle_but_held_worker(&e).await;
         assert_eq!(k.db.car_for_key(KEY).unwrap(), Some(car_b));
         // (a parked minute: no VIN of its own to tell it from the first car's)
         let name = send(&k, minute(N, Minute::Parked)).await;
-        e.idle().await;
+        idle_but_held_worker(&e).await;
         e.full_rebuild_hold_at(None);
         assert_eq!(full_done(&e).await.status, FullStatus::Done);
         assert_eq!(e.full_rebuild_locked_logs(), 0, "the moved key's new log was decoded into the first car's history");
@@ -1409,7 +1418,7 @@ fn catch_up_paused_mid_pass_switches_no_window_unbuilt() {
         for i in N..N + more {
             send(&k, minute(i, Minute::Parked)).await;
         }
-        e.idle().await;
+        idle_but_held_worker(&e).await;
         let paused = Arc::new(AtomicBool::new(false));
         let (p, pe) = (paused.clone(), e.clone());
         e.full_rebuild_catch_up_hook(Some(Arc::new(move |done| {
@@ -1427,13 +1436,15 @@ fn catch_up_paused_mid_pass_switches_no_window_unbuilt() {
             *n.lock().unwrap() = Some(v.map(|b| serde_json::from_slice(&b).unwrap()).unwrap_or_default());
         })));
         e.full_rebuild_hold_at(None);
+        // (a paused run has no worker owed: `full_worker_alive` says none, never a worker gone)
         for _ in 0..60_000 {
-            if paused.load(Ordering::SeqCst) && e.full_worker_alive().unwrap() == Some(false) {
+            if paused.load(Ordering::SeqCst) && !e.full_rebuild_worker() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         assert!(paused.load(Ordering::SeqCst), "the catch-up never got that far");
+        assert!(!e.full_rebuild_worker(), "the paused catch-up's worker went on");
         e.full_rebuild_catch_up_hook(None);
         e.full_rebuild_when(When::Now).unwrap();
         assert_eq!(full_done(&e).await.status, FullStatus::Done);
@@ -1461,7 +1472,7 @@ fn catch_up_passes_and_the_switch_look_read_the_keys_whole_once() {
         for i in N..N + more {
             send(&k, minute(i, Minute::Parked)).await;
         }
-        e.idle().await;
+        idle_but_held_worker(&e).await;
         // (held at the first pass's first log, after its look: the whole reads counted then; more logs come
         // meanwhile, for a second pass)
         let (in_hook, go) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
@@ -1529,7 +1540,7 @@ fn logs_judged_again_during_a_full_rebuild_go_in_as_judged_now() {
         k.judge.rejudge_all(KEY).await.unwrap();
         let book = k.judge.book(KEY).await;
         assert!(first.iter().all(|n| book.logs.get(n).is_some_and(|r| !r.usable())), "the unsigned logs still pass");
-        e.idle().await;
+        idle_but_held_worker(&e).await;
         // (the new history's decoded logs as it goes in, the car held: before the look at the car's logs after it)
         let at_switch: Arc<std::sync::Mutex<Option<Vec<String>>>> = Arc::default();
         let (s, se) = (at_switch.clone(), e.clone());
