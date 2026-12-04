@@ -1,0 +1,241 @@
+#![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+//! The battery pack's day readings worked out ahead (`pack_logs`) for every car at once, on an engine runtime with
+//! only a couple of blocking threads, as a server with few cores has: the fills never hold those threads, so a car's
+//! Data health answers, its new logs are decoded and every fill ends. And a read of a stored log that fails while a
+//! day's reading is worked out keeps nothing for the day (a reading of "none" would stay until the day's logs change).
+//! Made-up cars only (`synth`).
+
+use engine::query::{self, Period, battery, pack_logs};
+use engine::{Engine, Options};
+use ingest::{Judge, Store};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+const CARS: u32 = 3;
+
+struct Kit {
+    _dir: tempfile::TempDir,
+    can: std::path::PathBuf,
+    store: Store,
+    judge: Judge,
+    engine: Engine,
+}
+
+/// An engine started on `rt` (entered), with one more blocking thread than none.
+fn kit(rt: &tokio::runtime::Handle) -> Kit {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+    std::fs::create_dir_all(&data).unwrap();
+    let (v, _) = vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+    let v = Arc::new(v);
+    let can = data.join("can");
+    let store = Store::with_limits(can.clone(), v.clone(), 0, 200_000, |_| u64::MAX);
+    let db = db::Db::open(&data, v, db::Options::default()).unwrap();
+    let engine =
+        Engine::new(db, store.clone(), Options { workers: 2, new_keys: engine::NewKeys::NewCar, ..Options::default() });
+    let judge = Judge::new(store.clone()).on_judged(engine.listener());
+    {
+        let _in = rt.enter();
+        engine.start().unwrap();
+    }
+    Kit { _dir: dir, can, store, judge, engine }
+}
+
+async fn upload(k: &Kit, name: &str, bytes: &[u8]) {
+    let sha = hex::encode(Sha256::digest(bytes));
+    let r = k.store.receive(name, bytes.to_vec().into(), 0, bytes.len() as u64, &sha).await.unwrap();
+    assert!(r.complete, "{name}");
+    k.judge.arrived(name).await.unwrap();
+}
+
+/// Car `n`'s first few minutes of logs (a car of its own: its key, its VIN).
+fn logs_of(n: u32, count: usize) -> Vec<synth::LogFile> {
+    synth::Scenario::new(41).car(n).days(1).battery(66.0).rates(synth::Rates::Light).logs().take(count).collect()
+}
+
+async fn send(k: &Kit, logs: &[synth::LogFile]) {
+    for l in logs {
+        upload(k, &l.name, &l.bytes).await;
+        upload(k, &l.sidecar_name(), &l.sidecar_bytes()).await;
+    }
+}
+
+fn decoded(e: &Engine, car: u32) -> usize {
+    query::system::logs(e, car, &Period::all(), &query::Paging::first(200))
+        .unwrap()
+        .body
+        .items
+        .iter()
+        .filter(|l| l.decoded == "decoded")
+        .count()
+}
+
+/// The pack's kept day readings of `car` (their keys), of both namespaces.
+fn kept(e: &Engine, car: u32) -> (Vec<String>, Vec<String>) {
+    let of = |ns: &str| {
+        let mut v: Vec<String> =
+            e.db().kv().keys(ns).unwrap().into_iter().filter(|k| k.starts_with(&format!("car/{car}/day/"))).collect();
+        v.sort();
+        v
+    };
+    (of(battery::PACK_NS), of(pack_logs::NS))
+}
+
+/// Forgets every pack reading kept, so the next fill decodes every day again.
+fn forget_packs(e: &Engine) {
+    let kv = e.db().kv();
+    for ns in [battery::PACK_NS, pack_logs::NS] {
+        for key in kv.keys(ns).unwrap() {
+            kv.delete(ns, &key).unwrap();
+        }
+    }
+}
+
+/// `f` on a thread of its own, its answer within `wait` (`None` past it: the thread is left to itself).
+fn within<T: Send + 'static>(wait: Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(wait).ok()
+}
+
+/// Runs `body` with the handle of `rt`; a body that has not ended in `wait` fails the test rather than hang it (the
+/// runtime is shut down without waiting for its blocking threads).
+fn bounded(rt: tokio::runtime::Runtime, wait: Duration, body: impl FnOnce(tokio::runtime::Handle) + Send + 'static) {
+    let (tx, rx) = mpsc::channel::<()>();
+    let h = rt.handle().clone();
+    let t = std::thread::spawn(move || {
+        body(h);
+        let _ = tx.send(());
+    });
+    let r = rx.recv_timeout(wait);
+    rt.shutdown_background();
+    match r {
+        Ok(()) => t.join().unwrap(),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            if let Err(p) = t.join() {
+                std::panic::resume_unwind(p);
+            }
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("stuck: not done in {wait:?}"),
+    }
+}
+
+/// Every car's fill started at once on a runtime of two blocking threads: the fills hold none of them (a task there
+/// still starts at once), each car's Data health answers within 2 s while they run, a new log of a car is decoded,
+/// and every fill ends having worked its days out.
+#[test]
+fn every_cars_pack_fill_on_a_small_blocking_pool_leaves_health_and_new_logs_answering() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    bounded(rt, Duration::from_secs(240), |h| {
+        let k = kit(&h);
+        let e = k.engine.clone();
+        let logs: Vec<Vec<synth::LogFile>> = (0..CARS).map(|n| logs_of(n, 4)).collect();
+        h.block_on(async {
+            for l in &logs {
+                send(&k, &l[..3]).await;
+            }
+            e.idle().await;
+        });
+        let cars = query::all_cars(&e).unwrap();
+        assert_eq!(cars.len(), CARS as usize, "{cars:?}");
+        // (fills the start asked for, done: then none of their readings is kept, so every day is decoded again)
+        for &car in &cars {
+            assert!(pack_logs::wait(&e, car, Duration::from_secs(60)));
+        }
+        forget_packs(&e);
+        for &car in &cars {
+            assert_eq!(kept(&e, car), (Vec::new(), Vec::new()));
+        }
+        // (the first car's: its new log comes later)
+        let first = e.db().car_for_key(&synth::Scenario::new(41).car(0).vehicle_key()).unwrap().unwrap();
+        let before = decoded(&e, first);
+        assert!(before > 0, "the first car's logs are decoded");
+
+        for &car in &cars {
+            pack_logs::start(&e, car);
+        }
+        // the engine runtime's blocking threads are free while the fills run
+        assert!(e.pool_answers(), "a task waited for the engine's blocking threads");
+        for &car in &cars {
+            let e2 = e.clone();
+            let t = Instant::now();
+            let health = within(Duration::from_secs(2), move || query::system::health(&e2, car, &Period::all()));
+            assert!(health.is_some_and(|r| r.is_ok()), "car {car}: no Data health within 2 s");
+            assert!(t.elapsed() < Duration::from_secs(2));
+        }
+        // a new log of the first car is decoded meanwhile
+        h.block_on(send(&k, &logs[0][3..]));
+        let until = Instant::now() + Duration::from_secs(60);
+        while decoded(&e, first) <= before {
+            assert!(Instant::now() < until, "the new log was never decoded");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // and every fill ends, its days worked out and kept
+        for &car in &cars {
+            assert!(pack_logs::wait(&e, car, Duration::from_secs(60)), "car {car}: its fill never ended");
+            let (days, _) = kept(&e, car);
+            assert!(!days.is_empty(), "car {car}: no day worked out");
+        }
+        assert!(e.pool_answers());
+    });
+}
+
+/// A stored log that cannot be read (an I/O error, not a log gone or damaged) while a day's pack reading is worked
+/// out: nothing is kept for the day, neither the day's reading nor the log's; once it reads again, the next fill
+/// keeps them.
+#[test]
+fn a_failed_read_while_a_days_pack_reading_is_worked_out_keeps_nothing_for_the_day() {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    bounded(rt, Duration::from_secs(120), |h| {
+        let k = kit(&h);
+        let e = k.engine.clone();
+        let logs = logs_of(7, 3);
+        h.block_on(async {
+            send(&k, &logs).await;
+            e.idle().await;
+        });
+        let key = synth::Scenario::new(41).car(7).vehicle_key();
+        let car = e.db().car_for_key(&key).unwrap().unwrap();
+        assert!(decoded(&e, car) > 0);
+        pack_logs::start(&e, car);
+        assert!(pack_logs::wait(&e, car, Duration::from_secs(60)));
+        let (days, _) = kept(&e, car);
+        assert!(!days.is_empty(), "the day's reading is kept");
+
+        // every log of the day unreadable: a folder where its file was (reading it fails, it is not gone)
+        forget_packs(&e);
+        let file = |n: &str| k.can.join(&key).join(n);
+        for l in &logs {
+            std::fs::rename(file(&l.name), file(&format!("{}.aside", l.name))).unwrap();
+            std::fs::create_dir(file(&l.name)).unwrap();
+        }
+        pack_logs::start(&e, car);
+        assert!(pack_logs::wait(&e, car, Duration::from_secs(60)));
+        assert_eq!(kept(&e, car), (Vec::new(), Vec::new()), "nothing kept for a day whose log did not read");
+        // an answer that needs the day fails rather than say the day has no reading
+        let b = within(Duration::from_secs(30), {
+            let e = e.clone();
+            move || query::battery::battery(&e, car).map(|_| ())
+        });
+        assert!(b.is_some_and(|r| r.is_err()), "the battery answer did not fail");
+        assert_eq!(kept(&e, car), (Vec::new(), Vec::new()));
+
+        // the logs read again: the next fill keeps the day as before
+        for l in &logs {
+            std::fs::remove_dir(file(&l.name)).unwrap();
+            std::fs::rename(file(&format!("{}.aside", l.name)), file(&l.name)).unwrap();
+        }
+        pack_logs::start(&e, car);
+        assert!(pack_logs::wait(&e, car, Duration::from_secs(60)));
+        assert_eq!(kept(&e, car).0, days);
+    });
+}
