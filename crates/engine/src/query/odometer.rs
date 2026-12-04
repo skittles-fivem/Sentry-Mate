@@ -153,6 +153,12 @@ impl Odometer {
         self.kept[..i].last().filter(|x| x.t >= a).map(|x| x.km)
     }
 
+    /// The oldest kept reading in `[a, b)`.
+    pub(crate) fn first_in(&self, a: u64, b: u64) -> Option<f64> {
+        let i = self.kept.partition_point(|x| x.t < a);
+        self.kept.get(i).filter(|x| x.t < b).map(|x| x.km)
+    }
+
     /// How many readings in `[a, b)` were left out.
     pub(crate) fn dropped_in(&self, a: u64, b: u64) -> u64 {
         (self.dropped.partition_point(|&t| t < b) - self.dropped.partition_point(|&t| t < a)) as u64

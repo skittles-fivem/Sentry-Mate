@@ -169,22 +169,29 @@ async fn another_cars_odometer_is_left_out_and_the_total_cost_shows_its_estimate
     assert!((f(&row["distance_logged_km"]) - (31.0 * 40.0 + 59.0 * 50.0)).abs() < 0.01, "{row}");
     assert_eq!(row["completeness"]["odometer_dropped"], 62, "both readings of each of January's drives");
 
-    // by month: January moved nothing on this car's odometer, February and March their own drives
+    // by month: January had only the other car's readings, all left out, so no distance by odometer (never 0);
+    // February and March their own drives
     let st = ok(&mut admin, &format!("/api/v1/cars/{car}/statistics?period=month&{period}")).await;
-    let by: Vec<(String, f64)> = st["items"]
+    let by: Vec<(String, Option<f64>)> = st["items"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|x| (x["label"].as_str().unwrap().to_string(), f(&x["distance_odometer_km"])))
+        .map(|x| (x["label"].as_str().unwrap().to_string(), x["distance_odometer_km"].as_f64()))
         .collect();
-    assert_eq!(by.iter().find(|x| x.0.ends_with("-01")).map(|x| x.1), Some(0.0), "{by:?}");
-    assert!(by.iter().all(|x| x.1 >= 0.0 && x.1 <= 31.0 * 50.0 + 0.01), "{by:?}");
+    let jan = by.iter().find(|x| x.0.ends_with("-01")).unwrap_or_else(|| panic!("{by:?}"));
+    assert_eq!(jan.1, None, "{by:?}");
+    assert!(by.iter().filter(|x| !x.0.ends_with("-01")).all(|x| x.1.is_some()), "{by:?}");
+    assert!(by.iter().filter_map(|x| x.1).all(|d| (0.0..=31.0 * 50.0 + 0.01).contains(&d)), "{by:?}");
 
-    // the odometer chart never goes down and starts at the car's own reading
+    // the odometer chart never goes down and starts at the car's own reading (January has none)
     let m = ok(&mut admin, &format!("/api/v1/cars/{car}/mileage?group=month&{period}")).await;
-    let ends: Vec<f64> = m["items"].as_array().unwrap().iter().filter_map(|x| x["odometer_end_km"].as_f64()).collect();
+    let items = m["items"].as_array().unwrap();
+    let jan = items.iter().find(|x| x["label"].as_str().is_some_and(|l| l.ends_with("-01"))).unwrap();
+    assert!(jan["odometer_start_km"].is_null() && jan["odometer_end_km"].is_null(), "{jan}");
+    let ends: Vec<f64> = items.iter().filter_map(|x| x["odometer_end_km"].as_f64()).collect();
     assert!(ends.windows(2).all(|w| w[1] >= w[0]), "{ends:?}");
-    assert!((ends[0] - 53_100.0).abs() < 0.1, "{ends:?}");
+    let feb = items.iter().find(|x| !x["odometer_start_km"].is_null()).unwrap_or_else(|| panic!("{m}"));
+    assert!((f(&feb["odometer_start_km"]) - 53_100.0).abs() < 0.1, "{feb}");
     let t = ok(&mut admin, &format!("/api/v1/cars/{car}/totals")).await;
     assert!((f(&t["odometer_first_km"]) - 53_100.0).abs() < 0.01, "{t}");
     assert!((f(&t["odometer_last_km"]) - (53_100.0 + 59.0 * 50.0)).abs() < 0.01, "{t}");
