@@ -108,7 +108,7 @@ async fn started_then_stopped(mut inst: Instance, web: tokio::task::JoinHandle<(
     inst.housekeeping.abort();
     inst.ticker.abort();
     web.abort();
-    let left = inst.side.stop(site::ENGINE_STOP, IMPORTS_STOP).await;
+    let (left, _) = inst.side.stop(site::ENGINE_STOP, IMPORTS_STOP).await;
     let took = t.elapsed();
     assert_eq!(left, 0, "the import ended");
     assert_eq!(im.running(), 0);
