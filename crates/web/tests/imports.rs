@@ -494,6 +494,78 @@ async fn a_check_under_way_when_the_data_moves_stops_and_writes_nothing() {
     assert_eq!(admin.get(&format!("/api/v1/imports/{id}")).await.json()["status"], "checking");
 }
 
+/// The made-up backup uploaded and checked, its car with no match here matched `new`: ready to start.
+async fn ready_to_start(c: &mut Client) -> String {
+    let id = upload(c, BACKUP, 200_000).await;
+    wait_for(c, &id, "ready").await;
+    let cars = c.get(&format!("/api/v1/imports/{id}/cars")).await.json();
+    let open: Vec<Value> = cars["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["match"].is_null())
+        .map(|x| json!({ "tm_car": x["tm_car"], "match": "new" }))
+        .collect();
+    let r = c.put(&format!("/api/v1/imports/{id}/cars"), json!({ "items": open })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    id
+}
+
+/// Holds the runs that end (`Imports::hold_runs_for_tests`) until dropped: a test that fails lets them go on, so
+/// its runtime can end.
+struct Hold(Arc<web::resources::imports::Imports>);
+
+impl Hold {
+    fn on(im: &Arc<web::resources::imports::Imports>) -> Hold {
+        im.hold_runs_for_tests(true);
+        Hold(im.clone())
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.hold_runs_for_tests(false);
+    }
+}
+
+/// Waits (up to 30 s) until `n` runs have ended their last batch and wait at `Imports::hold_runs_for_tests`.
+async fn held(im: &web::resources::imports::Imports, n: u64) {
+    for _ in 0..600 {
+        if im.held_runs() >= n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the run never ended its last batch");
+}
+
+/// An import discarded while its thread still runs (here its last batch written, its end not yet) is counted as
+/// running until that thread ends: a restart, a switch or a move waiting for the imports to end never starts beside
+/// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_discarded_import_whose_thread_still_runs_counts_as_running_until_it_ends() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let id = ready_to_start(&mut admin).await;
+    let hold = Hold::on(&k.imports);
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    held(&k.imports, 1).await;
+    assert_eq!(k.imports.running(), 1);
+    let r = admin.delete(&format!("/api/v1/imports/{id}"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(k.imports.running(), 1, "a discarded import whose thread still runs is running");
+    assert_eq!(k.imports.stop_all(), 0, "nothing under way to tell");
+    drop(hold);
+    for _ in 0..200 {
+        if k.imports.running() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(k.imports.running(), 0, "its thread ended");
+}
+
 /// A backup named in capitals (`BACKUP.SQL.GZ`, as some systems name files) is said to be gzip from its name, as a
 /// lower-case one is.
 #[tokio::test(flavor = "multi_thread")]

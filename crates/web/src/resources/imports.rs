@@ -92,6 +92,10 @@ pub struct Imports {
     as_uploaded: Mutex<std::collections::HashSet<String>>,
     /// For tests of what a crash leaves: where the next pack stops.
     kept_stop: Mutex<Option<kept::Stop>>,
+    /// For tests: while set, an import's run that ended waits before its outcome is looked at (counted in
+    /// `held_runs`), so a stop or a discard can land right after its last batch.
+    hold_runs: AtomicBool,
+    held_runs: AtomicU64,
 }
 
 #[derive(Default)]
@@ -105,6 +109,18 @@ struct Jobs {
     loaded: bool,
     jobs: BTreeMap<String, Job>,
     live: HashMap<String, Live>,
+    /// Discarded jobs whose pass is still on its thread (told to stop, it may be writing its batch or its end): still
+    /// counted as running until that thread ends, so nothing waiting for the imports to end (a restart, a move) goes
+    /// on beside it.
+    discarded: std::collections::HashSet<String>,
+}
+
+impl Jobs {
+    /// A pass's thread ends: no longer counted as running (as live, or as discarded and still writing).
+    fn ended(&mut self, id: &str) -> Option<Live> {
+        self.discarded.remove(id);
+        self.live.remove(id)
+    }
 }
 
 /// A pass running now: the bytes it has read (a TeslaMate pass reads the file twice, a CAN export's once) and its
@@ -164,6 +180,29 @@ impl Imports {
         *self.kept_stop.lock().unwrap_or_else(|e| e.into_inner()) = at;
     }
 
+    /// For tests: while `on`, an import's run (TeslaMate, TeslaFi or CAN) that ended, its last batch written, waits
+    /// there before its outcome is looked at; off lets those waiting go on.
+    #[doc(hidden)]
+    pub fn hold_runs_for_tests(&self, on: bool) {
+        self.hold_runs.store(on, Ordering::SeqCst);
+    }
+
+    /// For tests: how many runs have waited at [`Imports::hold_runs_for_tests`].
+    #[doc(hidden)]
+    pub fn held_runs(&self) -> u64 {
+        self.held_runs.load(Ordering::SeqCst)
+    }
+
+    fn held(&self) {
+        if !self.hold_runs.load(Ordering::SeqCst) {
+            return;
+        }
+        self.held_runs.fetch_add(1, Ordering::SeqCst);
+        while self.hold_runs.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// For tests: forgets the jobs in memory, as a restart does (the next request reads them from the disk).
     #[doc(hidden)]
     pub fn forget_jobs(&self) {
@@ -190,9 +229,10 @@ impl Imports {
         st.live.len()
     }
 
-    /// The checks and imports running now.
+    /// The checks and imports running now, those discarded whose thread has not ended yet too.
     pub fn running(&self) -> usize {
-        self.lock().live.len()
+        let st = self.lock();
+        st.live.len() + st.discarded.len()
     }
 }
 
@@ -973,7 +1013,7 @@ impl engine::compact::Step for KeptStep {
 /// Puts a finished pass's outcome into the job (unless it was discarded meanwhile).
 fn finish(app: &AppState, all: &Imports, id: &str, f: impl FnOnce(&mut Job)) {
     let mut st = all.lock();
-    let read = st.live.remove(id).map(|l| l.read.load(Ordering::Relaxed) / l.reads.max(1));
+    let read = st.ended(id).map(|l| l.read.load(Ordering::Relaxed) / l.reads.max(1));
     if let Some(j) = st.jobs.get_mut(id) {
         j.bytes_read = read.unwrap_or(j.bytes_read).min(j.bytes_total);
         f(j);
@@ -1117,7 +1157,7 @@ fn spawn_check(app: &AppState, id: &str) -> ApiResult<()> {
         };
         // (a check cut by the server stopping is checked again at the next start)
         if live.stop.load(Ordering::Relaxed) || e.is_stopping() {
-            all.lock().live.remove(&id);
+            all.lock().ended(&id);
             return;
         }
         let now = app.now();
@@ -1201,7 +1241,9 @@ async fn discard(State(app): State<AppState>, Admin(v): Admin, Path(id): Path<St
         let mut st = all.lock();
         let j = st.jobs.remove(&id2).ok_or_else(|| ApiError::not_found("no_such_import"))?;
         if let Some(l) = st.live.remove(&id2) {
+            // its thread goes on until its next batch or read (or to its end): counted as running until then
             l.stop.store(true, Ordering::Relaxed);
+            st.discarded.insert(id2.clone());
         }
         drop(st);
         *held = None;
@@ -1517,11 +1559,12 @@ async fn start(
                     im::report_json(&done.report, &done.cars, &pairs, true)
                 })
             };
+            all2.held();
             // cut by its stop or the server stopping, between two batches with rows left: the job stays `importing`,
             // which the next start makes `ready` (interrupted), never `failed`. A run that ended (its last batch
             // written before the stop came) is saved `done` as any: thrown away, it would be run again for nothing
             if r.is_err() && (live.stop.load(Ordering::Relaxed) || e.is_stopping()) {
-                all2.lock().live.remove(&id2);
+                all2.lock().ended(&id2);
                 return;
             }
             let now = app2.now();
@@ -1574,6 +1617,7 @@ fn start_can(app: &AppState, all: &Imports, e: Arc<Engine>, mut j: Job) -> ApiRe
             can::Pass { store: true, spool: spool_of(&app2, &id2), gate: gate.as_ref(), stop: live.stop.clone() };
         let mut open = im::counted(opener(&app2, &id2), live.read.clone(), live.stop.clone());
         let r = can::guarded(|| open().map_err(can::CanImportError::from).and_then(|r| can::run(&e, r, &pass)));
+        all2.held();
         let _ = std::fs::remove_dir_all(spool_of(&app2, &id2));
         // stopped, or cut by the server stopping (its engine no longer stores nor decodes): the job stays `importing`,
         // which the next start makes `ready` (interrupted), never `failed`. A run that ended before the stop came is
@@ -1584,7 +1628,7 @@ fn start_can(app: &AppState, all: &Imports, e: Arc<Engine>, mut j: Job) -> ApiRe
             if !all2.lock().jobs.contains_key(&id2) {
                 let _ = std::fs::remove_dir(folder(&app2, &id2));
             }
-            all2.lock().live.remove(&id2);
+            all2.lock().ended(&id2);
             return;
         }
         let now = app2.now();
