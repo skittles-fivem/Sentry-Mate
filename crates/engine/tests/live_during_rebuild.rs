@@ -1186,3 +1186,194 @@ fn overview_fresh_after_restart() {
         assert!(!v.stale, "the Now reads as old data after a restart");
     });
 }
+
+/// The owner's evening: a build of the car's stored API data whose piece takes long (its window reaches back over a
+/// long history; here a piece that would take ten minutes, the car held), and a full rebuild of the car asked for
+/// meanwhile. The piece is given up, unwritten, at once: the full rebuild never waits for it ("Waiting for the car,
+/// held by the stored API data built into the timeline"), a new log shows meanwhile, and the API data is built in
+/// after the switch.
+#[test]
+fn full_rebuild_never_waits_for_a_piece_of_stored_api_data() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let span = vec![(T0_MS.saturating_sub(86_400_000), u64::MAX)];
+        k.db.kv().put("engine", &format!("car/{car}/api_dirty"), &serde_json::to_vec(&span).unwrap()).unwrap();
+        e.noted_piece_pause_for_tests(600_000);
+        e.api_build_for_tests(car);
+        let api = |e: &Engine| e.car_holder_for_tests(car).is_some_and(|h| h.contains("stored API data"));
+        let began = Instant::now();
+        while !api(&e) {
+            assert!(began.elapsed() < Duration::from_secs(10), "the API build never took the car");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(e.car_lock_held_for_tests(car));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        let asked = Instant::now();
+        while api(&e) || e.noted_given_up_for_tests() == 0 {
+            assert!(
+                asked.elapsed() < Duration::from_secs(5),
+                "the full rebuild waits for the API build: {:?}",
+                e.full_rebuild_status().unwrap().and_then(|r| r.switch_waiting_for)
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // (the build after the switch not held for the test)
+        e.noted_piece_pause_for_tests(0);
+        sends_and_shows(&k, car, N, &|| true).await;
+        let r = full_done(&e).await;
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+        assert!(asked.elapsed() < Duration::from_secs(120), "the full rebuild took {:?}", asked.elapsed());
+        assert_eq!(decoded(&e, car), N as usize + 1);
+        let left = k.db.kv().get("engine", &format!("car/{car}/api_dirty")).unwrap();
+        let left: Vec<(u64, u64)> = left.map(|b| serde_json::from_slice(&b).unwrap()).unwrap_or_default();
+        assert!(left.is_empty(), "the API data was not built in after the switch: {left:?}");
+    });
+}
+
+/// A backlog of windows left to rebuild, which the car's lane rebuilds (as a look at its logs during a full rebuild
+/// asks), each piece taking a second: a new log is decoded and shows between two pieces, not after the backlog.
+#[test]
+fn lane_backlog_of_windows_lets_a_new_log_first() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        const SPANS: u64 = 12;
+        let spans: Vec<(u64, u64)> =
+            (0..SPANS).map(|i| (T0_MS + (i + 1) * 3 * 3_600_000, T0_MS + (i + 1) * 3 * 3_600_000 + 60_000)).collect();
+        let key = format!("car/{car}/dirty");
+        k.db.kv().put("engine", &key, &serde_json::to_vec(&spans).unwrap()).unwrap();
+        e.noted_spans_pause_for_tests(1_000);
+        e.lane_dirty_for_tests(car);
+        let left = |k: &Kit| -> usize {
+            k.db.kv()
+                .get("engine", &key)
+                .unwrap()
+                .map(|b| serde_json::from_slice::<Vec<(u64, u64)>>(&b).unwrap().len())
+                .unwrap_or(0)
+        };
+        while left(&k) == SPANS as usize {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let took = sends_and_shows(&k, car, N, &|| left(&k) > 0).await;
+        eprintln!("the log showed {took:?} after it came, the backlog going on");
+        e.noted_spans_pause_for_tests(0);
+        e.idle().await;
+        assert_eq!(left(&k), 0, "the backlog was not finished");
+        assert_eq!(decoded(&e, car), N as usize + 1);
+    });
+}
+
+/// Finding a new key's car fails once (a db read failing for a moment) while its later logs wait behind the first:
+/// only that first log is let go, as it always was; the others are sent again and decoded.
+#[test]
+fn new_key_logs_kept_when_finding_its_car_fails_once() {
+    rt().block_on(async {
+        let k = kit_with(Options { workers: 4, new_keys: NewKeys::NewCar, ..Options::default() });
+        let e = k.engine.clone();
+        // (the first log's look for its car takes long enough for the others to wait behind it)
+        e.key_car_fail_for_tests(Some(500));
+        let mut names = Vec::new();
+        for i in 0..8 {
+            names.push(send(&k, minute_of(KEY_B, VIN_B, i, Minute::Parked)).await);
+        }
+        e.idle().await;
+        let car = k.db.car_for_key(KEY_B).unwrap().expect("a car for the key");
+        let got = decoded_names(&e, car);
+        for n in &names[1..] {
+            assert!(got.contains(n), "the log {n} that waited behind the failure was lost: {got:?}");
+        }
+    });
+}
+
+/// More logs than the switch decodes under its hold come while it waits for the car (a job holds it): they are decoded
+/// into the new history the car let go again, not under the switch's hold, and each is there once.
+#[test]
+fn logs_that_came_while_switch_waited_are_not_decoded_under_its_hold() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.full_rebuild_hold_at(Some(Phase::Days));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        at_phase(&e, Phase::Days, None);
+        let held = {
+            let e = e.clone();
+            std::thread::spawn(move || e.hold_car_lock_for_tests(car, Duration::from_secs(10)))
+        };
+        while !e.car_lock_held_for_tests(car) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        e.full_rebuild_hold_at(None);
+        tokio::task::block_in_place(|| at_phase(&e, Phase::Switching, Some(SwitchStep::WaitingForLock)));
+        let more = engine::full::CATCH_UP_HELD_MAX as u64 + 5;
+        for i in N..N + more {
+            send(&k, minute(i, Minute::Parked)).await;
+        }
+        assert!(e.car_lock_held_for_tests(car), "the car was let go too soon for the test");
+        tokio::task::block_in_place(|| held.join().unwrap());
+        assert_eq!(full_done(&e).await.status, FullStatus::Done);
+        assert_eq!(decoded(&e, car), (N + more) as usize);
+        assert!(!samples_twice(&k, car, N + more), "a second twice in the new history");
+        let locked = e.full_rebuild_locked_logs();
+        assert!(
+            locked <= engine::full::CATCH_UP_LAST as u64,
+            "{locked} logs decoded under the switch's hold, the car held for them"
+        );
+    });
+}
+
+/// A catch-up paused in the middle of its pass (some of its logs decoded into the new history, their windows not
+/// rebuilt yet), then started again: the new history goes in with no window left to rebuild.
+#[test]
+fn catch_up_paused_mid_pass_switches_no_window_unbuilt() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.full_rebuild_hold_at(Some(Phase::Days));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        at_phase(&e, Phase::Days, None);
+        let more = engine::full::CATCH_UP_LAST as u64 + 4;
+        for i in N..N + more {
+            send(&k, minute(i, Minute::Parked)).await;
+        }
+        e.idle().await;
+        let paused = Arc::new(AtomicBool::new(false));
+        let (p, pe) = (paused.clone(), e.clone());
+        e.full_rebuild_catch_up_hook(Some(Arc::new(move |done| {
+            if done == more - 2 && !p.swap(true, Ordering::SeqCst) {
+                pe.full_rebuild_when(When::Pause).unwrap();
+            }
+            false
+        })));
+        // (what the new history has noted left to rebuild as it goes in, the car held)
+        type Spans = Option<Vec<(u64, u64)>>;
+        let noted: Arc<std::sync::Mutex<Spans>> = Arc::default();
+        let (n, db) = (noted.clone(), k.db.clone());
+        e.full_rebuild_since_seed_end_hook(Some(Arc::new(move || {
+            let v = db.kv().get("engine", &format!("car/{car}/dirty")).unwrap();
+            *n.lock().unwrap() = Some(v.map(|b| serde_json::from_slice(&b).unwrap()).unwrap_or_default());
+        })));
+        e.full_rebuild_hold_at(None);
+        for _ in 0..60_000 {
+            if paused.load(Ordering::SeqCst) && e.full_worker_alive().unwrap() == Some(false) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(paused.load(Ordering::SeqCst), "the catch-up never got that far");
+        e.full_rebuild_catch_up_hook(None);
+        e.full_rebuild_when(When::Now).unwrap();
+        assert_eq!(full_done(&e).await.status, FullStatus::Done);
+        let at_switch = noted.lock().unwrap().clone().expect("the switch's hook was not called");
+        assert!(at_switch.is_empty(), "windows left to rebuild in the new history as it went in: {at_switch:?}");
+        assert_eq!(decoded(&e, car), (N + more) as usize);
+    });
+}

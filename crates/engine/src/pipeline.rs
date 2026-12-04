@@ -572,8 +572,18 @@ impl Engine {
     /// Whether it was handed on (else it was let go: its key waits for an admin, or it failed). The key's logs told
     /// after it, which waited behind it ([`crate::Inner::key_wait`]), go the same way, after it and in the order told:
     /// handed on under the wait's lock, so a log of the key told meanwhile, which finds the car, goes after them.
+    /// Should finding the car fail (a db read failing for a moment), only this log is let go, as it always was: those
+    /// that waited behind it are sent again in their order, and the first of them tries again.
     pub(crate) fn work_log(&self, key: &str, name: &str, bulk: bool) -> Result<bool> {
-        let found = self.car_of_key(key);
+        // (tests: a failure for a moment, once)
+        let fail = lock(&self.inner.key_car_fail).take();
+        let found = match fail {
+            Some(ms) => {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                Err(crate::Error::Other(format!("a test's failure finding the car of the key {key}")))
+            }
+            None => self.car_of_key(key),
+        };
         let mut wait = lock(&self.inner.key_wait);
         let rest = wait.remove(key).unwrap_or_default();
         match found {
@@ -584,14 +594,27 @@ impl Engine {
                 }
                 Ok(true)
             }
-            other => {
+            Ok(None) => {
+                // (the key waits for an admin: its logs too)
                 self.take_told(key, name);
                 for (n, _) in &rest {
                     self.take_told(key, n);
                 }
                 // (each was counted as work sent when told; the worker counts this one done)
                 self.inner.outstanding.fetch_sub(rest.len() as u64, Ordering::SeqCst);
-                other.map(|_| false)
+                Ok(false)
+            }
+            Err(err) => {
+                self.take_told(key, name);
+                // (still told and counted as work sent: sent again as they were told, under the wait's lock so
+                // none of the key's goes out between them)
+                for (n, b) in rest {
+                    if self.inner.tx.send(Work::Log { key: key.to_string(), name: n.clone(), bulk: b }).is_err() {
+                        self.take_told(key, &n);
+                        self.inner.outstanding.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                Err(err)
             }
         }
     }
@@ -1094,7 +1117,8 @@ impl Engine {
     /// Rebuilds the window of `car`'s timeline that data in `[a, b]` changes; returns it.
     pub(crate) fn rebuild_span(&self, car: CarId, meta: &mut CarMeta, a: u64, b: u64) -> Result<(u64, u64)> {
         let (from, to) = self.window_of(car, meta, a, b)?;
-        self.build_window(car, meta, from, to, None, None)?;
+        // (never given up: always built)
+        self.build_window(car, meta, from, to, None, None, &|| false)?;
         Ok((from, to))
     }
 
@@ -1175,6 +1199,12 @@ impl Engine {
     /// with it ([`Engine::fuse_planned`]), and are the window's. Whether an input's fixes are trusted, and which run
     /// of fixes is kept, is decided over the samples fused together, so a slice fused on its own could decide
     /// otherwise than the window built whole. `None`: the window's own, fused here.
+    ///
+    /// `stop`: asked between its reads and before it writes anything; once it says so the build is given up, nothing
+    /// written ([`Built::GivenUp`]). A piece of noted windows ([`Engine::rebuild_noted`]) is given up so for a full
+    /// rebuild that wants the car: whatever the piece (a window with no bound before it reaches back to the car's first
+    /// data), the full rebuild never waits for more than one of its reads.
+    #[allow(clippy::too_many_arguments)]
     fn build_window(
         &self,
         car: CarId,
@@ -1183,7 +1213,8 @@ impl Engine {
         to: u64,
         slice: Option<u64>,
         whole: Option<&WindowPlan>,
-    ) -> Result<Option<u64>> {
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Built> {
         let began = Instant::now();
         let mut mark = began;
         let part = |i: usize, mark: &mut Instant| {
@@ -1217,12 +1248,16 @@ impl Engine {
         logs.sort_by_key(|f| f.span());
         logs.dedup();
         part(0, &mut mark);
+        if stop() {
+            return Ok(Built::GivenUp);
+        }
         let order = self.source_order(car);
-        let mut fused = match whole {
+        let fused = match whole {
             // (a slice: its seconds as the window fused whole has them)
-            Some(w) => self.fuse_planned(car, from, to, w)?,
-            None => self.fuse_window(car, from, to)?,
+            Some(w) => self.fuse_planned(car, from, to, w, stop)?,
+            None => self.fuse_window(car, from, to, stop)?,
         };
+        let Some(mut fused) = fused else { return Ok(Built::GivenUp) };
         // (the reading and the fusing counted by `fuse_window`)
         mark = Instant::now();
         let seen = records::api_between(db, car, meta, from, to)?;
@@ -1251,10 +1286,14 @@ impl Engine {
                 None => {
                     let took = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
                     self.inner.counters.rebuild_ms.fetch_add(took, Ordering::Relaxed);
-                    return Ok(None);
+                    return Ok(Built::NoEnd);
                 }
             },
         };
+        // (the last moment it can be given up: nothing written yet)
+        if stop() {
+            return Ok(Built::GivenUp);
+        }
         // (a slice of a window fused whole: the window's word was noted with its fusing)
         if whole.is_none() {
             self.note_gps(car, &fused, from, end)?;
@@ -1269,14 +1308,14 @@ impl Engine {
         self.inner.counters.windows.fetch_add(1, Ordering::Relaxed);
         let took = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.inner.counters.rebuild_ms.fetch_add(took, Ordering::Relaxed);
-        Ok(Some(end))
+        Ok(Built::Wrote(end))
     }
 
     /// The live inputs' samples of `car` over `[from, to)` made one in the car's order (each read a margin around the
     /// window as its place asks, so a second inside it fuses as in a longer one), by time; the GPS word on the
     /// inputs' fixes ([`timeline::fuse::gps_cross_check`]) and the runs of fixes kept ([`timeline::drop_bad_fixes`])
-    /// are the window's.
-    fn fuse_window(&self, car: CarId, from: u64, to: u64) -> Result<timeline::Fused> {
+    /// are the window's. `None`: given up between its reads as `stop` said ([`Engine::build_window`]).
+    fn fuse_window(&self, car: CarId, from: u64, to: u64, stop: &dyn Fn() -> bool) -> Result<Option<timeline::Fused>> {
         let db = &self.inner.db;
         let began = Instant::now();
         let fp = &self.inner.opts.fuse;
@@ -1294,6 +1333,9 @@ impl Engine {
                 Input::WallConnector => Vec::new(),
             };
             by.push((points, input));
+            if stop() {
+                return Ok(None);
+            }
         }
         let by: Vec<(&[Sample], Input)> = by.iter().map(|(v, i)| (v.as_slice(), *i)).collect();
         self.inner.fuse_read_most.fetch_max(by.iter().map(|(v, _)| v.len() as u64).sum(), Ordering::Relaxed);
@@ -1301,21 +1343,35 @@ impl Engine {
         self.inner.counters.window_parts[1]
             .fetch_add(u64::try_from((read - began).as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
         let mut fused = timeline::fuse_ordered(&by, &order, fp);
+        if stop() {
+            return Ok(None);
+        }
         self.inner.counters.gps_fixes_dropped.fetch_add(fused.fixes_dropped, Ordering::Relaxed);
         fused.samples.retain(|s| s.t_ms >= from && s.t_ms < to);
         fused.marks.retain(|m| m.0 >= from && m.0 < to);
         self.inner.counters.window_parts[2]
             .fetch_add(u64::try_from(read.elapsed().as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
-        Ok(fused)
+        Ok(Some(fused))
     }
 
     /// The seconds of `[from, to)`, a stretch of the window `w` built in slices, as the window fused whole has them:
     /// the stretch's samples (and a margin around it, [`timeline::stretch_margin_ms`]) read and fused on their own
-    /// with the window's [`timeline::FixPlan`]. (The fixes the plan leaves out were counted with it.)
-    fn fuse_planned(&self, car: CarId, from: u64, to: u64, w: &WindowPlan) -> Result<timeline::Fused> {
+    /// with the window's [`timeline::FixPlan`]. (The fixes the plan leaves out were counted with it.) `None`: given up
+    /// after its reading as `stop` said ([`Engine::build_window`]).
+    fn fuse_planned(
+        &self,
+        car: CarId,
+        from: u64,
+        to: u64,
+        w: &WindowPlan,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<timeline::Fused>> {
         let began = Instant::now();
         let order = self.source_order(car);
         let data = self.read_stretch(car, (w.from, w.to), Some(from), Some(to))?;
+        if stop() {
+            return Ok(None);
+        }
         let by: Vec<(&[Sample], Input)> = data.iter().map(|(v, i)| (v.as_slice(), *i)).collect();
         let read = Instant::now();
         self.inner.counters.window_parts[1]
@@ -1325,7 +1381,7 @@ impl Engine {
         fused.marks.retain(|m| m.0 >= from && m.0 < to);
         self.inner.counters.window_parts[2]
             .fetch_add(u64::try_from(read.elapsed().as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
-        Ok(fused)
+        Ok(Some(fused))
     }
 
     /// The live inputs' samples of the stretch `[from, to)` (`None`: the window's own end) of the window `window`, and
@@ -1365,10 +1421,17 @@ impl Engine {
     /// The [`timeline::FixPlan`] of `car`'s window `[from, to)`, to be built in slices: worked out a stretch (a slice's
     /// length) at a time, each stretch read under the car's lock and the lock let go between them (what waits for the
     /// car goes first), so neither the car is held nor all of the window's samples are kept for as long as the whole
-    /// window takes ([`timeline::plan_fixes`]). The plan the window's samples fused whole give. `None`: a full
-    /// rebuild is about to switch the car ([`Engine::full_wants_car`]), the plan left. `count`: its fixes left out are
-    /// counted (the window's first plan).
-    fn plan_window(&self, car: CarId, from: u64, to: u64, count: bool) -> Result<Option<timeline::FixPlan>> {
+    /// window takes ([`timeline::plan_fixes`]). The plan the window's samples fused whole give. `None`: `left` says the
+    /// work is left to a full rebuild of the car ([`Engine::rebuild_noted_by`]), the plan left. `count`: its fixes left
+    /// out are counted (the window's first plan).
+    fn plan_window(
+        &self,
+        car: CarId,
+        from: u64,
+        to: u64,
+        count: bool,
+        left_to_full: &dyn Fn() -> bool,
+    ) -> Result<Option<timeline::FixPlan>> {
         {
             // (tests: the windows planned, the last few)
             let mut v = lock(&self.inner.window_plans);
@@ -1398,7 +1461,7 @@ impl Engine {
         let order = self.source_order(car);
         let mut left = false;
         let plan = timeline::plan_fixes(&order, &self.inner.opts.fuse, &stretches, |a, b| {
-            if left || self.full_wants_car(car) {
+            if left || left_to_full() {
                 left = true;
                 return Ok(Vec::new());
             }
@@ -1637,10 +1700,18 @@ impl Engine {
         self.rebuild_noted(car, Noted::Logs)
     }
 
+    /// Rebuilds the windows noted for `car` ([`Noted`]) as a job of the car does ([`NotedBy::Job`]): all of them, or
+    /// until a full rebuild of the car is about to switch it.
+    pub(crate) fn rebuild_noted(&self, car: CarId, which: Noted) -> Result<()> {
+        self.rebuild_noted_by(car, which, NotedBy::Job)
+    }
+
     /// Rebuilds the windows noted for `car` ([`Noted`]) a piece at a time, the car's lock taken for each piece and let go
     /// between them (what waits for the car goes first: [`Engine::let_live_in`]; a full rebuild waiting for the car
-    /// names the piece that holds it), each piece crossed off the note as it is done. Stops, the rest noted, once a full rebuild of the car is about to switch it
-    /// ([`Engine::full_wants_car`]): its switch replaces all this.
+    /// names the piece that holds it), each piece crossed off the note as it is done. `by` says who builds them and
+    /// how far ([`NotedBy`]): a job of the car stops, the rest noted, once a full rebuild of the car is about to switch
+    /// it ([`Engine::full_wants_car`]): its switch replaces all this; the car's lane goes on while the full rebuild
+    /// runs, and stops after a piece once its hold has lasted [`crate::LOCK_BUDGET`], the rest left to its next turn.
     ///
     /// A noted span's window ([`Engine::window_of`]) of about a day or less is one piece, as it always was. A longer
     /// one (an input's data that came during a full rebuild, noted from then to the end of time; the whole history
@@ -1660,7 +1731,12 @@ impl Engine {
     /// whole, never over the rest alone. A few times at most per window ([`KEEP_AFTER`]): after that the last plan is
     /// kept for the rest of the window, the car's live data never keeping its window from being built, nor making each
     /// slice read all the rest of it again.
-    pub(crate) fn rebuild_noted(&self, car: CarId, which: Noted) -> Result<()> {
+    ///
+    /// A piece is given up in its middle, unwritten and still noted ([`Engine::build_window`]'s stop), once a full
+    /// rebuild of the car wants it, as a job of the car stops before a piece: a full rebuild that asks for the car while
+    /// a piece is built (a window with no bound before it reaches back to the car's first data, hours of work) has it
+    /// within one of the piece's reads, never once the piece is done.
+    pub(crate) fn rebuild_noted_by(&self, car: CarId, which: Noted, by: NotedBy) -> Result<()> {
         let db = &self.inner.db;
         let (get, put): (SpansGet, SpansPut) = match which {
             Noted::Logs => (records::dirty, records::put_dirty),
@@ -1681,14 +1757,21 @@ impl Engine {
         let mut planned: Option<(WindowPlan, bool)> = None;
         // (the start of the window last planned, and how many plans were worked out for it since this began)
         let mut plans: (u64, u32) = (u64::MAX, 0);
+        // (what the work leaves to a full rebuild of the car: a job all of it once the full rebuild is about to switch
+        // the car; the lane none, its logs' windows built in the history in use while the full rebuild runs)
+        let full_wants = || by == NotedBy::Job && self.full_wants_car(car);
         let l = self.car_lock(car);
+        let began = Instant::now();
         loop {
-            if self.full_wants_car(car) {
+            if full_wants() {
                 return Ok(());
             }
             self.let_live_in(car);
-            // (taken as long work: a full rebuild waiting for the car names what holds it, piece by piece)
-            let hold = self.car_hold(car, &l, what);
+            // (a full rebuild waiting for the car names what holds it, piece by piece; the lane takes it as live work)
+            let hold = match by {
+                NotedBy::Job => self.car_hold(car, &l, what),
+                NotedBy::Lane => self.car_hold_live(car, &l, what),
+            };
             let spans = join_spans(get(db, car)?);
             let Some(&(a, b)) = spans.first() else {
                 // (nothing noted: no window is going on either)
@@ -1741,7 +1824,7 @@ impl Engine {
                 going = Some((from, start, to, (a, b), db.version(car)));
                 drop(hold);
                 // (its fixes left out counted once per window, however often it is planned)
-                let Some(plan) = self.plan_window(car, start, to, plans.1 == 0)? else { return Ok(()) };
+                let Some(plan) = self.plan_window(car, start, to, plans.1 == 0, &full_wants)? else { return Ok(()) };
                 planned = Some((WindowPlan { from: start, to, plan }, false));
                 plans.1 = plans.1.saturating_add(1);
                 continue;
@@ -1758,10 +1841,15 @@ impl Engine {
                 }
                 _ => None,
             };
-            // (where what the piece wrote ends, and how far it read)
-            let (end, built_to) = if !long {
-                self.build_window(car, &mut meta, from, to, None, None)?;
-                (to, to)
+            // given up, unwritten and the note left as it is, as soon as a full rebuild of the car wants it (its
+            // switch replaces all this): a full rebuild never waits for a piece, however long its window
+            let stop = self.piece_stop(&full_wants);
+            // (where what the piece wrote ends, and how far it read; `None`: given up)
+            let built = if !long {
+                match self.build_window(car, &mut meta, from, to, None, None, &stop)? {
+                    Built::GivenUp => None,
+                    _ => Some((to, to)),
+                }
             } else {
                 // (a slice with no settled point clear of its end: twice as long, at most the rest of the window; one
                 // reaching past the car's data is the rest of the window, never doubled on to a window's open end)
@@ -1769,14 +1857,22 @@ impl Engine {
                 loop {
                     let e = from.saturating_add(len);
                     if e >= to || e > data_end(&meta, from, to).saturating_add(guard) {
-                        self.build_window(car, &mut meta, from, to, None, whole)?;
-                        break (to, to);
+                        break match self.build_window(car, &mut meta, from, to, None, whole, &stop)? {
+                            Built::GivenUp => None,
+                            _ => Some((to, to)),
+                        };
                     }
-                    if let Some(end) = self.build_window(car, &mut meta, from, e, Some(guard), whole)? {
-                        break (end, e);
+                    match self.build_window(car, &mut meta, from, e, Some(guard), whole, &stop)? {
+                        Built::Wrote(end) => break Some((end, e)),
+                        Built::GivenUp => break None,
+                        Built::NoEnd => len = len.saturating_mul(2),
                     }
-                    len = len.saturating_mul(2);
                 }
+            };
+            let Some((end, built_to)) = built else {
+                self.inner.noted_given_up.fetch_add(1, Ordering::SeqCst);
+                tracing::info!("car {car}: {what} given up for its full rebuild, which makes it again");
+                return Ok(());
             };
             // (tests: a piece that takes long, the car held; the pieces and what they built over)
             self.inner.noted_spans.fetch_add(1, Ordering::SeqCst);
@@ -1809,6 +1905,27 @@ impl Engine {
             if self.inner.noted_stop_once.swap(false, Ordering::SeqCst) {
                 return Ok(());
             }
+            // (the lane's turn is about a hold's budget: the rest waits for its next turn, its new logs first)
+            if by == NotedBy::Lane && began.elapsed() >= crate::LOCK_BUDGET {
+                return Ok(());
+            }
+        }
+    }
+
+    /// `wants` as the stop of a piece of noted windows ([`Engine::build_window`]), with the tests' wait inside the
+    /// piece at its first ask ([`crate::Inner::noted_piece_pause_ms`]: a piece that takes that long, the car held,
+    /// given up as a real one is once `wants` says so).
+    pub(crate) fn piece_stop<'a>(&'a self, wants: &'a dyn Fn() -> bool) -> impl Fn() -> bool + 'a {
+        let paused = std::cell::Cell::new(false);
+        move || {
+            let pause = self.inner.noted_piece_pause_ms.load(Ordering::SeqCst);
+            if pause > 0 && !paused.replace(true) {
+                let until = Instant::now() + std::time::Duration::from_millis(pause);
+                while Instant::now() < until && self.inner.noted_piece_pause_ms.load(Ordering::SeqCst) > 0 && !wants() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            wants()
         }
     }
 
@@ -2475,6 +2592,30 @@ impl Engine {
         self.emit(Event::Rows { car, kinds: vec!["drives", "charges", "states", "visits"], from_ms, to_ms });
         Ok(())
     }
+}
+
+/// Who builds a car's noted windows ([`Engine::rebuild_noted_by`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotedBy {
+    /// A job of the car (a look at its logs, its stored API data built in, a key taken from it): long work, the car's
+    /// lock taken as long work takes it, all of the note built, the rest left once a full rebuild is about to switch
+    /// the car ([`Engine::full_wants_car`]).
+    Job,
+    /// The car's lane ([`crate::lane`]): live work, the car's lock taken as live work takes it, for about
+    /// [`crate::LOCK_BUDGET`] a turn, also while a full rebuild of the car runs (its logs and their windows are in the
+    /// history in use as they come).
+    Lane,
+}
+
+/// What [`Engine::build_window`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Built {
+    /// Built and written up to here.
+    Wrote(u64),
+    /// A slice with no settled point clear of its end: nothing written.
+    NoEnd,
+    /// Given up as its `stop` said: nothing written.
+    GivenUp,
 }
 
 /// A window built in slices ([`Engine::rebuild_noted`]), `[from, to)`, and its plan of the GPS fixes worked out over
@@ -3191,7 +3332,7 @@ mod plan_tests {
             let (tx, rx) = std::sync::mpsc::channel();
             let e2 = e.clone();
             std::thread::spawn(move || {
-                tx.send(e2.plan_window(car, x, u64::MAX, false).map(|p| p.is_some())).ok();
+                tx.send(e2.plan_window(car, x, u64::MAX, false, &|| false).map(|p| p.is_some())).ok();
             });
             let got = rx.recv_timeout(Duration::from_secs(20));
             assert!(matches!(got, Ok(Ok(true))), "newest {newest:?}: {got:?}");

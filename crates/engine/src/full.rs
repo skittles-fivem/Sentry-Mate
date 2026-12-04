@@ -62,6 +62,12 @@ pub const SHADOW: &str = ".full-rebuild";
 /// The logs that came during a car's run left for its switch to decode under its hold, at most: the catch-up before
 /// the switch goes on until no more are left ([`Engine::full_catch_up`]).
 pub const CATCH_UP_LAST: usize = 5;
+/// Times the switch, once it has the car, lets it go again to decode the logs that came while it waited for it (more
+/// than [`CATCH_UP_LAST`]) with the car not held ([`Engine::full_switch`]).
+const CATCH_UP_ROUNDS: u32 = 3;
+/// The logs the switch decodes under its hold at most, however many came while it waited for the car (once it let the
+/// car go [`CATCH_UP_ROUNDS`] times): the rest are decoded into the new history right after the switch, in place.
+pub const CATCH_UP_HELD_MAX: usize = 4 * CATCH_UP_LAST;
 /// Kept in the shadow once its days are worked out whole: a pause or a stop in the catch-up after them does not work
 /// them out again.
 const DAYS_DONE_KEY: &str = "full-days-done";
@@ -2707,6 +2713,9 @@ impl Engine {
             let todo: Vec<(u64, String, String)> =
                 self.full_pending(car, se)?.into_iter().filter(|(_, _, n)| !tried.contains(n)).collect();
             if todo.len() <= CATCH_UP_LAST {
+                // (the windows of logs a pass stopped by a pause or a cancel decoded, rebuilt now: the switch may find
+                // nothing left to decode under its hold; nothing is done when none is noted)
+                se.rebuild_dirty(car)?;
                 return Ok(true);
             }
             tracing::info!("full rebuild: car {car}: {} logs that came meanwhile, into its new history", todo.len());
@@ -2743,14 +2752,12 @@ impl Engine {
         records::put(sdb, NS, CATCH_UP_SINCE_KEY, &since)
     }
 
-    /// The logs that came since the last catch-up, all of them, into the shadow (the car's lock in use held by the
-    /// switch, so the history in use takes none meanwhile): every log the judge held when the switch began is in the
-    /// new history before it goes in.
-    fn full_catch_up_locked(&self, car: CarId, se: &Engine) -> Result<()> {
-        let todo = self.full_pending(car, se)?;
-        if todo.is_empty() {
-            return Ok(());
-        }
+    /// The logs that came since the last catch-up (`todo`, [`Engine::full_pending`] read under the hold, at most
+    /// [`CATCH_UP_HELD_MAX`]) into the shadow (the car's lock in use held by the switch, so the history in use takes
+    /// none meanwhile): the logs the judge held when the switch began are in the new history before it goes in, but
+    /// for those past that many, which the look at the car's logs after the switch decodes. The shadow's windows still
+    /// noted are rebuilt also when none came.
+    fn full_catch_up_locked(&self, car: CarId, se: &Engine, todo: Vec<(u64, String, String)>) -> Result<()> {
         self.inner.full_locked_logs.fetch_add(todo.len() as u64, Ordering::SeqCst);
         for (_, key, name) in todo {
             self.full_catch_up_log(car, se, &key, &name);
@@ -3148,8 +3155,40 @@ impl Engine {
         let (redo, positions) = {
             self.full_switch_step(SwitchStep::WaitingForLock)?;
             let l = self.car_lock(car);
-            let Some(_held) = self.full_car_lock(car, &l, Some(SwitchStep::WaitingForLock), untouched)? else {
-                return Ok(false);
+            // the logs that came during the wait for the car, read once it is held: more than the last few (an import
+            // stored many, or the wait was long), and the car is let go again and they are decoded into the new
+            // history the car not held, as before the wait (a few times at most: of logs that keep coming faster than
+            // that, at most CATCH_UP_HELD_MAX are taken under the hold, so the car is never held for a backlog)
+            let mut rounds = 0;
+            let (_held, pending) = loop {
+                let Some(g) = self.full_car_lock(car, &l, Some(SwitchStep::WaitingForLock), untouched)? else {
+                    return Ok(false);
+                };
+                let mut pending = if sdb.car_folder_exists(car) { self.full_pending(car, se)? } else { Vec::new() };
+                if pending.len() <= CATCH_UP_LAST || rounds >= CATCH_UP_ROUNDS {
+                    // (never more than CATCH_UP_HELD_MAX under the hold, the oldest: the newer ones, not in the new
+                    // history yet, show as arriving and are decoded into it by the look at the car's logs its switch
+                    // asks for, or by the whole-car rebuild that follows it)
+                    if pending.len() > CATCH_UP_HELD_MAX {
+                        tracing::info!(
+                            "full rebuild: car {car}: {} logs came while its switch waited for it; {} under its hold, \
+                             the rest right after it",
+                            pending.len(),
+                            CATCH_UP_HELD_MAX
+                        );
+                        pending.truncate(CATCH_UP_HELD_MAX);
+                    }
+                    break (g, pending);
+                }
+                drop(g);
+                rounds += 1;
+                tracing::info!(
+                    "full rebuild: car {car}: {} logs came while its switch waited for it, into its new history first",
+                    pending.len()
+                );
+                if !self.full_catch_up(car, se)? {
+                    return Ok(false);
+                }
             };
             let _by = self.held_by(car, "its full rebuild's switch");
             // the positions' rebuild noted on the history in use, before the switch takes the note away with the rest
@@ -3160,7 +3199,7 @@ impl Engine {
                 // wait, looked for among the logs judged since that catch-up's read alone), into the new history:
                 // the car held, the history in use takes none meanwhile, so every log the judge holds now is in the
                 // new history before it goes in
-                self.full_catch_up_locked(car, se)?;
+                self.full_catch_up_locked(car, se, pending)?;
                 // what came meanwhile and is not made again: imported rows (an import ran) and the updates the
                 // Tesla API named
                 self.full_switch_step(SwitchStep::CarryingImports)?;

@@ -18,7 +18,7 @@
 //! ([`Engine::lane_look`]) hands it the logs the history in use has no record of and has it rebuild the windows noted
 //! left to rebuild, and a rebuild that failed is tried again by the lane a little later.
 
-use crate::pipeline::join_spans;
+use crate::pipeline::{NotedBy, join_spans};
 use crate::{Engine, Error, Result, lock, records};
 use model::CarId;
 use std::cell::Cell;
@@ -98,7 +98,7 @@ impl Engine {
 
     /// Has the car's lane rebuild the windows noted left to rebuild, once it has no log waiting; counted as work sent
     /// until it is done (once however many times it is asked for before).
-    fn lane_dirty_soon(&self, car: CarId) {
+    pub(crate) fn lane_dirty_soon(&self, car: CarId) {
         self.lane_with(car, |lane| {
             if !lane.dirty {
                 lane.dirty = true;
@@ -238,35 +238,19 @@ impl Engine {
         }
     }
 
-    /// Rebuilds the windows noted for the car left to rebuild ([`records::dirty`]), joined where they meet, the car's
-    /// lock taken as live work and let go every [`crate::LOCK_BUDGET`] (also while a full rebuild of the car runs: its
-    /// logs are in the history in use as they come, and their windows too).
+    /// Rebuilds the windows noted for the car left to rebuild ([`records::dirty`]) as [`Engine::rebuild_noted`] does,
+    /// a piece at a time (a long window in slices that end at settled points), as the car's lane
+    /// ([`crate::pipeline::NotedBy::Lane`]): the car's lock taken as live work, for about [`crate::LOCK_BUDGET`] (also
+    /// while a full rebuild of the car runs: its logs are in the history in use as they come, and their windows too).
+    /// What is left then is asked for again ([`Engine::lane_dirty_soon`]): the lane takes the car's logs that came
+    /// meanwhile first, so a backlog of windows never keeps a new log waiting longer than that.
     fn lane_dirty(&self, car: CarId) -> Result<()> {
-        let db = &self.inner.db;
-        let l = self.car_lock(car);
-        loop {
-            let held = self.lock_live(car, &l);
-            let _by = self.held_by(car, "the windows its logs left to rebuild");
-            let _hot = crate::hot::Keep::new(self);
-            let since = std::time::Instant::now();
-            loop {
-                let spans = join_spans(records::dirty(db, car)?);
-                let Some(&(a, b)) = spans.first() else { return Ok(()) };
-                if db.car(car)?.is_none() {
-                    return records::put_dirty(db, car, &[]);
-                }
-                let mut meta = records::meta(db, car)?;
-                self.rebuild_span(car, &mut meta, a, b)?;
-                // (crossed off: the notes the joined span is made of; one noted meanwhile stays)
-                let left: Vec<(u64, u64)> =
-                    records::dirty(db, car)?.into_iter().filter(|&(x, y)| !(x >= a && y <= b)).collect();
-                records::put_dirty(db, car, &left)?;
-                if since.elapsed() >= crate::LOCK_BUDGET {
-                    break;
-                }
-            }
-            drop(held);
+        let _hot = crate::hot::Keep::new(self);
+        self.rebuild_noted_by(car, crate::pipeline::Noted::Logs, NotedBy::Lane)?;
+        if !records::dirty(&self.inner.db, car)?.is_empty() {
+            self.lane_dirty_soon(car);
         }
+        Ok(())
     }
 
     /// Puts `logs` back at the head of the car's lane, in their order (its thread runs: the car is in the map).

@@ -501,6 +501,12 @@ pub(crate) struct Inner {
     /// Tests: each noted window built whole, never in slices (the history the slices must give), as
     /// [`Options::noted_slice_ms`] `0` does.
     pub(crate) noted_whole: std::sync::atomic::AtomicBool,
+    /// Tests: each piece of a noted window takes this long (ms) inside its build, the car held, unless given up.
+    pub(crate) noted_piece_pause_ms: AtomicU64,
+    /// Pieces of noted windows given up for a full rebuild of their car ([`Engine::rebuild_noted`]).
+    pub(crate) noted_given_up: AtomicU64,
+    /// Tests: the next finding of a new key's car waits this long (ms), then fails.
+    pub(crate) key_car_fail: Mutex<Option<u64>>,
     /// Tests, while kept: each piece of a noted window built (its start, where what it wrote ends, whether that is a
     /// slice's end, the rest of the window left to build) and what it built over (its start, and where it stopped
     /// reading).
@@ -817,6 +823,9 @@ impl Engine {
                 window_plans: Mutex::new(Vec::new()),
                 fuse_read_most: AtomicU64::new(0),
                 noted_whole: std::sync::atomic::AtomicBool::new(false),
+                noted_piece_pause_ms: AtomicU64::new(0),
+                noted_given_up: AtomicU64::new(0),
+                key_car_fail: Mutex::new(None),
                 noted_windows: Mutex::new(None),
                 full_log_pause_ms: AtomicU64::new(0),
                 next_working: AtomicU64::new(0),
@@ -1279,6 +1288,14 @@ impl Engine {
         CarHold { by: self.held_by(car, what), _held: held, wait, since: std::time::Instant::now() }
     }
 
+    /// [`Engine::car_hold`] taken as live work takes the lock ([`Engine::lock_live`]): a long job of the car lets it in
+    /// between its steps.
+    pub(crate) fn car_hold_live<'a>(&self, car: CarId, l: &'a Mutex<()>, what: &str) -> CarHold<'a> {
+        let wait = lock(&self.inner.car_waiting).entry(car).or_default().clone();
+        let held = wait.lock(l);
+        CarHold { by: self.held_by(car, what), _held: held, wait, since: std::time::Instant::now() }
+    }
+
     /// Work sent and not finished (logs and comparisons).
     pub fn queued(&self) -> u64 {
         self.inner.outstanding.load(Ordering::SeqCst)
@@ -1560,6 +1577,33 @@ impl Engine {
     #[doc(hidden)]
     pub fn noted_spans_whole_for_tests(&self, whole: bool) {
         self.inner.noted_whole.store(whole, Ordering::SeqCst);
+    }
+
+    /// Makes each piece of a noted span take `ms` inside its rebuild, the car held, given up as a real one is once a
+    /// full rebuild of the car wants it (tests: a piece whose window reaches back over a long history).
+    #[doc(hidden)]
+    pub fn noted_piece_pause_for_tests(&self, ms: u64) {
+        self.inner.noted_piece_pause_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// The pieces of noted spans given up so far for a full rebuild of their car (tests).
+    #[doc(hidden)]
+    pub fn noted_given_up_for_tests(&self) -> u64 {
+        self.inner.noted_given_up.load(Ordering::SeqCst)
+    }
+
+    /// Has the car's lane rebuild the windows noted left to rebuild, as a look at its logs during a full rebuild
+    /// does (tests).
+    #[doc(hidden)]
+    pub fn lane_dirty_for_tests(&self, car: CarId) {
+        self.lane_dirty_soon(car);
+    }
+
+    /// Makes the next finding of a new key's car wait `ms`, then fail, as a db read that fails for a moment would
+    /// (tests).
+    #[doc(hidden)]
+    pub fn key_car_fail_for_tests(&self, ms: Option<u64>) {
+        *lock(&self.inner.key_car_fail) = ms;
     }
 
     /// Makes a full rebuild's decoding wait `ms` after each log (tests: a decoding that takes a while).
