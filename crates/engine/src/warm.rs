@@ -45,9 +45,20 @@ impl Engine {
         };
         let e = self.clone();
         rt.spawn_blocking(move || {
+            // the engine stopping ends the pass (its queue never drains then, and its stop waits on this task)
+            let stopping = || {
+                let s = e.is_stopping();
+                if s {
+                    lock(&e.inner.warm).running = false;
+                }
+                s
+            };
             loop {
                 // the logs waiting (a start's, an upload's) first: their decoding needs the cores more
                 while e.queued() > 0 {
+                    if stopping() {
+                        return;
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(500));
                 }
                 let (every, cars) = {
@@ -60,6 +71,9 @@ impl Engine {
                 };
                 let cars = if every { every_car(&e) } else { cars.into_iter().collect() };
                 for car in cars {
+                    if stopping() {
+                        return;
+                    }
                     let t = std::time::Instant::now();
                     match warm_car(&e, car) {
                         Ok(()) => tracing::debug!("car {car}: long periods worked out in {:?}", t.elapsed()),

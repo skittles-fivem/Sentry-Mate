@@ -175,9 +175,15 @@ impl<'a> DbSink<'a> {
 
     /// Tells the pages what changed (call once the import is done).
     pub fn finish(&self) {
+        // a run stopped (most often by the server stopping) starts no pass working out days ahead: it would wait on a
+        // stopping engine's queue, which never drains, and hold the engine past its stop (the next start works out
+        // every car's; a page makes what it needs meanwhile)
+        let warm = !self.is_stopped() && !self.engine.is_stopping();
         for &car in &self.touched {
             // the days the import brought, worked out ahead for the pages' long periods
-            self.engine.warm(Some(car));
+            if warm {
+                self.engine.warm(Some(car));
+            }
             let (a, b) = self.spans.get(&car).copied().unwrap_or((0, u64::MAX));
             self.engine.emit(Event::Rows {
                 car,
