@@ -325,7 +325,7 @@ export async function mount(ctx) {
     const w = bannerWords(now.flags?.battery_health_test, tz);
     redraw(htBanner, h('div', { class: 'stale-banner ht-banner', role: 'status', hidden: !w },
       icon('battery'),
-      w ? h('p', null, h('b', null, `${w.lead} `), `${w.text} `, h('a', { class: 'link', href: `${ctx.link('battery')}#health-test` }, 'See the test on Battery')) : null));
+      w ? h('p', null, h('b', null, `${w.lead} `), `${w.text} `) : null));
   }
 
   /* ---------- the gauge panel */

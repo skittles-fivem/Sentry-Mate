@@ -70,7 +70,6 @@ export function timelineRow(r, { car, tz, compact = false }) {
   const end = r.end_ms;
   const tripHref = state.buildUrl('trip', { car, period: { from: r.start_ms, to: end ?? null } });
   const detailHref = r.ref?.drive ? state.buildUrl('drive', { car, drive: r.ref.drive }) : r.ref?.charge ? state.buildUrl('charge', { car, charge: r.ref.charge })
-    : r.ref?.health_test ? `${state.buildUrl('battery', { car, query: { test: r.ref.health_test } })}#health-test`
     : r.kind === 'update' ? (r.detected_by === 'fingerprint' && r.ref?.update ? `${state.buildUrl('software', { car, period: { from: r.start_ms - 3600000, to: (r.end_ms ?? r.start_ms) + 3600000 } })}#fp-${r.ref.update}` : state.buildUrl('software', { car })) : null;
   const est = r.energy_basis === 'estimated';
   let title, detail;
