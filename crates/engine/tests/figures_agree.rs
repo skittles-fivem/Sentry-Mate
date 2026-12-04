@@ -487,6 +487,63 @@ fn the_day_after_one_whose_readings_were_all_left_out_does_not_count_its_km_agai
     assert_eq!(by_odometer, truth, "{:?}", m.items);
 }
 
+// The day after one whose readings were all left out, whose first drive has no odometer: it is measured from the kept
+// reading before the bad day plus the km the bad day logged, not from its own first kept reading, so its first
+// drive's km are not lost; a day in between with a drive but no readings is null, not 0 km. The days, the week and
+// Mileage add up to what the car drove.
+
+#[test]
+fn the_day_after_a_left_out_stretch_keeps_the_km_of_its_first_drive_without_an_odometer() {
+    let k = kit();
+    // 30 km a day from 10,000 km; the third day's 80 km read at 60,000 km (a wrong value), the fourth day's drive has
+    // no odometer, and the fifth day's first drive (20 km) has none either
+    let mut drives = Vec::new();
+    let mut o = 10_000.0;
+    for i in 0..6u64 {
+        let t = D - 2 * 24 * H + i * 24 * H + 8 * H;
+        match i {
+            2 => {
+                drives.push(with_odo(live_drive(&k, t, 60, 40.0, None), Some(60_000.0), Some(60_040.0)));
+                drives.push(with_odo(live_drive(&k, t + 6 * H, 60, 40.0, None), Some(60_040.0), Some(60_080.0)));
+                o += 80.0;
+            }
+            3 => {
+                drives.push(live_drive(&k, t, 60, 25.0, None));
+                o += 25.0;
+            }
+            4 => {
+                drives.push(live_drive(&k, t, 30, 20.0, None));
+                drives.push(with_odo(live_drive(&k, t + 6 * H, 60, 30.0, None), Some(o + 20.0), Some(o + 50.0)));
+                o += 50.0;
+            }
+            _ => {
+                drives.push(with_odo(live_drive(&k, t, 60, 30.0, None), Some(o), Some(o + 30.0)));
+                o += 30.0;
+            }
+        }
+    }
+    put_drives(&k, &drives);
+    let truth = o - 10_000.0;
+    let span = Period::new(Some(D - 2 * 24 * H), Some(D + 4 * 24 * H));
+    let stats =
+        |kind: &str| query::reports::statistics(&k.engine, &[k.car], kind, &span, &Paging::first(10)).unwrap().items;
+    let total = |rows: &[query::reports::StatRow]| {
+        rows.iter().map(|r| r.distance_odometer_km.unwrap_or(r.distance_logged_km)).sum::<f64>()
+    };
+    let days = stats("day");
+    let row = |t: u64| days.iter().find(|r| r.period_start_ms == t).unwrap_or_else(|| panic!("{t} in {days:?}"));
+    assert_eq!(row(D + 24 * H).distance_odometer_km, None, "a drive and no readings in the stretch");
+    assert_eq!(row(D + 2 * 24 * H).distance_odometer_km, Some(50.0), "both of the day's drives");
+    let m = query::reports::mileage(&k.engine, k.car, &span, Some("day"), &Paging::first(10)).unwrap().body;
+    let by_odometer: f64 = m.items.iter().map(|r| r.distance_km.unwrap_or(r.logged_km)).sum();
+    let after = m.items.iter().find(|r| r.period_start_ms == D + 2 * 24 * H).unwrap();
+    assert_eq!(
+        (after.distance_km, after.odometer_start_km, after.not_logged_km),
+        (Some(50.0), Some(10_165.0), Some(0.0))
+    );
+    assert_eq!((total(&days), total(&stats("week")), by_odometer), (truth, truth, truth), "{:?}", m.items);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // A car with no stored rated consumption (none typed, none imported) weighs its drives against the one measured from
 // its own energy and range readings, as the Efficiency page shows it, and says so; with none at all, no efficiency.

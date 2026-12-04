@@ -117,35 +117,47 @@ fn odometer_kept_over(odo: &Odometer, a: u64, b: u64, still: Option<u64>) -> (Op
     odometer_over(odo, a, b, still)
 }
 
-/// [`odometer_kept_over`] of back-to-back `slots` of `p` (oldest first): a period after a stretch whose readings were
-/// all left out (with only periods without readings between) starts at its own first kept reading, not at the kept
-/// reading from before that stretch, so the stretch's km (its periods show what the drives logged) are not counted
-/// again in it. The period just before the first slot counts as such a stretch too.
+/// [`odometer_kept_over`] of back-to-back `slots` of `p` (oldest first), `logged` the km their drives logged: the
+/// periods of a stretch whose readings were all left out are null, and so is a period in it with drives but no
+/// readings at all (its km are not known by odometer either, never 0). The period after the stretch starts at its
+/// own first kept reading, or earlier at the kept reading from before the stretch plus the km the stretch's periods
+/// logged, whichever is less: the stretch's km (its periods show what the drives logged) are not counted again in
+/// it, and the km driven in it before its first kept reading are not lost. A stretch that began before the first
+/// slot (the period just before it had readings and none was kept) is not known here: the first period after it
+/// starts at its own first kept reading.
 fn odometer_kept_slots(
     odo: &Odometer,
     slots: &[Slot],
+    logged: &[f64],
     p: P,
     zone: Tz,
     still: Option<u64>,
 ) -> Vec<(Option<f64>, Option<f64>)> {
-    let mut gap = slots
+    // in a stretch: the km its periods logged (null: it began before the first slot)
+    let mut gap: Option<Option<f64>> = slots
         .first()
         .filter(|f| p != P::All && f.start > 0)
-        .is_some_and(|f| odo.none_kept_in(tz::period_of(f.start - 1, p, zone).0, f.start));
+        .is_some_and(|f| odo.none_kept_in(tz::period_of(f.start - 1, p, zone).0, f.start))
+        .then_some(None);
     slots
         .iter()
-        .map(|s| {
-            if odo.none_kept_in(s.start, s.end) {
-                gap = true;
+        .zip(logged)
+        .map(|(s, &km)| {
+            let first = odo.first_in(s.start, s.end);
+            if odo.none_kept_in(s.start, s.end) || (gap.is_some() && first.is_none() && km > 0.0) {
+                gap = Some(match gap {
+                    Some(acc) => acc.map(|x| x + km),
+                    None => Some(km),
+                });
                 return (None, None);
             }
             let (o0, o1) = odometer_over(odo, s.start, s.end, still);
-            match odo.first_in(s.start, s.end).filter(|_| gap) {
-                Some(f) => {
-                    gap = false;
-                    (o0.map(|_| f), o1)
+            match (gap, first) {
+                (Some(acc), Some(f)) => {
+                    gap = None;
+                    (o0.map(|a| acc.map_or(f, |x| f.min(a + x))), o1)
                 }
-                None => (o0, o1),
+                _ => (o0, o1),
             }
         })
         .collect()
@@ -251,8 +263,10 @@ pub struct StatRow {
     pub time_driven_ms: u64,
     pub drives: u64,
     /// Null when no data came in the period, or when it had odometer readings and every one was left out
-    /// (`completeness.odometer_dropped`): the distance by odometer is not known there, and is never shown as 0. The
-    /// period after such a stretch is measured from its own first kept reading, so the stretch is not counted in it.
+    /// (`completeness.odometer_dropped`), or when it had drives but no readings in such a stretch: the distance by
+    /// odometer is not known there, and is never shown as 0. The period after such a stretch is measured from its own
+    /// first kept reading, or from the kept reading before the stretch plus the km the stretch logged if that is less,
+    /// so the stretch is not counted in it and the km before its first kept reading are not lost.
     pub distance_odometer_km: Option<f64>,
     pub distance_logged_km: f64,
     pub outside_avg_c: Option<f64>,
@@ -463,7 +477,8 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot], p: P) -> QResult<Vec<StatRow>>
     }
     let odo = odometer::of(e, car, None)?;
     let (rated, rated_source) = super::battery::rated_for_drives(e, c)?;
-    let odos = odometer_kept_slots(&odo, slots, p, e.day_zone(c), still);
+    let logged: Vec<f64> = acc.iter().map(|g| g.km).collect();
+    let odos = odometer_kept_slots(&odo, slots, &logged, p, e.day_zone(c), still);
     let mut rows = Vec::with_capacity(slots.len());
     for ((s, g), (o0, o1)) in slots.iter().zip(acc).zip(odos) {
         let span = s.end.saturating_sub(s.start).max(1);
@@ -662,8 +677,10 @@ pub struct Mileage {
 
 /// `/cars/{car}/mileage` (`group=day|week|month|year`, default month): oldest first, by odometer and by what the
 /// drives logged; the odometer figures are null for a period that starts once the car's data stopped, or whose
-/// odometer readings were all left out (never a distance of 0 read off the kept reading before it), and the period
-/// after such a stretch starts at its own first kept reading (the stretch's km are not counted in it again). The
+/// odometer readings were all left out, or that had drives but no readings in such a stretch (never a distance of 0
+/// read off the kept reading before it), and the period after such a stretch starts at its own first kept reading or
+/// at the kept reading before the stretch plus the km the stretch logged, whichever is less (the stretch's km are not
+/// counted in it again, and its km before its first kept reading are not lost). The
 /// projection is over the recorded part of the asked span (up to where the data stopped; at least a week of it).
 pub fn mileage(
     e: &Engine,
@@ -709,7 +726,7 @@ pub fn mileage(
     }
     let still = still_unknown(e, car)?;
     let odo = odometer::of(e, car, None)?;
-    let odos = odometer_kept_slots(&odo, &page, p, e.day_zone(&c), still);
+    let odos = odometer_kept_slots(&odo, &page, &logged, p, e.day_zone(&c), still);
     let mut items = Vec::with_capacity(page.len());
     for ((s, km), (o0, o1)) in page.iter().zip(logged).zip(odos) {
         let dist = r(o0.zip(o1).map(|(a, b)| (b - a).max(0.0)), 3);
