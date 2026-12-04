@@ -248,7 +248,8 @@ class ChargeBlock(unittest.TestCase):
     """The charge block as the server works it out, on a made-up charge."""
 
     def charge(self, data_end):
-        curve = {"power_kw": 11.0, "volts_v": 238, "amps_a": 16.0, "phases": 3, "pilot_a": 16}
+        # the Tesla API alone saw it: no pack volts and amps in the curve, only the charger's figures
+        curve = {"power_kw": 11.0, "volts_v": None, "amps_a": None, "_volts": 238, "_amps": 16.0, "phases": 3, "pilot_a": 16}
         return SimpleNamespace(kind="charge", ckind="ac", id="ch1", target=90, soc0=25.0, usable=75.0,
                                data_end=data_end, curve=lambda t: curve, soc_at=lambda t: 25.0)
 
@@ -272,6 +273,11 @@ class ChargeBlock(unittest.TestCase):
         self.assertIsNone(b["to_full_min"])
         self.assertIsNone(b["finish_ms"])
         self.assertEqual(b["to_full_kwh"]["value"], 48.75)
+
+    def test_a_charge_without_the_packs_figures_still_has_the_chargers_volts_and_amps(self):
+        t0 = 1_000 * MIN
+        b = self.block(self.charge(data_end=t0 + 10 * MIN), t0, t0)
+        self.assertEqual((b["volts_v"]["value"], b["amps_a"]["value"]), (238, 16.0))
 
     def test_a_car_waiting_or_done_has_no_charge_figures(self):
         for plugged, status in (("before", "about_to_charge"), ("after", "complete")):
