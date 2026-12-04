@@ -713,9 +713,12 @@ class Charge(Seg):
         bv = battery_values(car, t, soc, batt)
         ac = self.ckind == "ac"
         tm = self.source == "teslamate"
+        # the pack's own volts and amps come from the battery's controller in the car's logs; an import has only
+        # the charger's figures (as the server: null columns, never the charger's shown as the pack's)
+        own = self.source == "can"
         heater = self.heater_kw(t)
         return {
-            "power_kw": round(p, 2), "volts_v": round(v, 1), "amps_a": round(amps, 1),
+            "power_kw": round(p, 2), "volts_v": round(v, 1) if own else None, "amps_a": round(amps, 1) if own else None,
             "soc_pct": bv["soc_pct"], "usable_soc_pct": bv["usable_soc_pct"],
             "battery_c": None if tm else round(batt, 1), "range_km": bv["range_km"],
             "outside_c": round(self.outside, 1),
