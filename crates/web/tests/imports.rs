@@ -623,6 +623,33 @@ async fn the_car_a_cut_run_made_takes_no_other_car_of_the_backup() {
     }
 }
 
+/// A stop that lands once a run's last batch is written (its end not yet): the run is saved `done` with its report,
+/// not left as cut for the next start to make ready and run again for nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_whose_last_batch_was_written_before_a_stop_is_saved_done() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let id = ready_to_start(&mut admin).await;
+    let hold = Hold::on(&k.imports);
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    held(&k.imports, 1).await;
+    assert_eq!(k.imports.stop_all(), 1, "the stop lands after the last batch");
+    drop(hold);
+    let done = wait_for(&mut admin, &id, "done").await;
+    assert_eq!(done["report"]["imported"], json!(true), "{done}");
+    for _ in 0..200 {
+        if k.imports.running() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(k.imports.running(), 0);
+    // saved so: read again from the disk, as after a restart
+    k.imports.forget_jobs();
+    assert_eq!(admin.get(&format!("/api/v1/imports/{id}")).await.json()["status"], "done");
+}
+
 /// A backup named in capitals (`BACKUP.SQL.GZ`, as some systems name files) is said to be gzip from its name, as a
 /// lower-case one is.
 #[tokio::test(flavor = "multi_thread")]

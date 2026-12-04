@@ -18,6 +18,7 @@ const T0_MS: u64 = 1_767_225_600_000;
 
 struct Kit {
     s: TestServer,
+    imports: Arc<web::resources::imports::Imports>,
     engine: Engine,
     store: ingest::Store,
     _dir: tempfile::TempDir,
@@ -36,8 +37,9 @@ async fn kit() -> Kit {
     let e2 = engine.clone();
     let imports = Arc::new(web::resources::imports::Imports::new());
     imports.set_gate(gate::Gate::memory());
-    let s = TestServer::start_with(move |b| b.service(Arc::new(e2)).service(imports)).await;
-    Kit { s, engine, store, _dir: dir }
+    let i2 = imports.clone();
+    let s = TestServer::start_with(move |b| b.service(Arc::new(e2)).service(i2)).await;
+    Kit { s, imports, engine, store, _dir: dir }
 }
 
 /// `n` one-minute logs (a few made-up frames each), signed in order; the one at `tamper` changed after signing.
@@ -160,6 +162,52 @@ async fn a_manager_can_export_is_checked_imported_and_never_doubled() {
     assert_eq!(again["report"]["logs"]["imported"], 0, "{:#}", again["report"]);
     assert_eq!(again["report"]["logs"]["already_here"], 4);
     assert_eq!(k.store.log_count(KEY).await.unwrap(), 4);
+}
+
+/// Holds the runs that end until dropped (a test that fails lets them go on, so its runtime can end).
+struct Hold(Arc<web::resources::imports::Imports>);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.hold_runs_for_tests(false);
+    }
+}
+
+/// A stop that lands once a CAN import stored its last log (its end not yet): the run is saved `done` with its
+/// report, not left as cut for the next start to make ready and run again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_can_import_that_stored_its_last_log_before_a_stop_is_saved_done() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let (zip, names) = export(2, None);
+    let id = upload(&mut admin, "can-made-up.zip", &zip, 1 << 20).await;
+    wait_for(&mut admin, &id, "ready").await;
+    k.imports.hold_runs_for_tests(true);
+    let hold = Hold(k.imports.clone());
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    for _ in 0..600 {
+        if k.imports.held_runs() > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(k.imports.held_runs(), 1, "the run never ended");
+    assert_eq!(k.imports.stop_all(), 1, "the stop lands after the last log");
+    drop(hold);
+    let done = wait_for(&mut admin, &id, "done").await;
+    assert_eq!(done["report"]["logs"]["imported"], 2, "{done}");
+    assert!(names.iter().all(|n| k.store.exists(n)));
+    for _ in 0..200 {
+        if k.imports.running() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(k.imports.running(), 0);
+    // saved so: read again from the disk, as after a restart
+    k.imports.forget_jobs();
+    assert_eq!(admin.get(&format!("/api/v1/imports/{id}")).await.json()["status"], "done");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
