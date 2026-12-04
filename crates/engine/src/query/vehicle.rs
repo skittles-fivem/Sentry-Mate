@@ -36,8 +36,7 @@ struct BuildDay {
 
 /// A stored log decoded frame by frame, keeping the build's signals; `None` when it cannot be read.
 fn decode_build(e: &Engine, profile: dbc::Profile, name: &str) -> QResult<Option<CanBuild>> {
-    let rt = e.handle()?;
-    let read = |n: &str| rt.block_on(e.store().read(n)).map_err(|x| crate::Error::Store(x.to_string()));
+    let read = |n: &str| e.store().read_here(n).map_err(|x| crate::Error::Store(x.to_string()));
     let Some(bytes) = read(name)? else { return Ok(None) };
     let side: Value = read(&format!("{name}.json"))?.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let mut decoder = dbc::Decoder::new(profile, &side);

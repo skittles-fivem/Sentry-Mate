@@ -2690,7 +2690,6 @@ impl Engine {
     /// so the car is never held for a key's long judging. Whether every key was read.
     fn full_pending(&self, car: CarId, se: &Engine, wait: Option<std::time::Duration>) -> Result<(Pending, bool)> {
         let sdb = &se.inner.db;
-        let rt = self.handle()?;
         let Some(c) = sdb.car(car)? else { return Ok((Vec::new(), true)) };
         let since = records::get::<u64>(sdb, NS, CATCH_UP_SINCE_KEY)?.unwrap_or(0);
         let mut found = Vec::new();
@@ -2707,8 +2706,8 @@ impl Engine {
         let mut all_read = true;
         for key in keys {
             let judged = match wait {
-                None => rt.block_on(self.inner.judge.judged_since(key, since)),
-                Some(w) => match rt.block_on(self.inner.judge.judged_since_within(key, since, w)) {
+                None => self.inner.judge.judged_since_here(key, since),
+                Some(w) => match self.inner.judge.judged_since_within_here(key, since, w) {
                     Some(v) => v,
                     None => {
                         tracing::info!(

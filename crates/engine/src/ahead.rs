@@ -161,8 +161,7 @@ impl Ahead {
 impl Engine {
     /// A stored log and its sidecar, as the store has them now (`None`: not stored).
     pub(crate) fn read_stored(&self, name: &str) -> Result<Stored> {
-        let rt = self.handle()?;
-        let read = |n: &str| rt.block_on(self.inner.store.read(n)).map_err(|e| Error::Store(e.to_string()));
+        let read = |n: &str| self.inner.store.read_here(n).map_err(|e| Error::Store(e.to_string()));
         let Some(bytes) = read(name)? else { return Ok(None) };
         let side: serde_json::Value =
             read(&format!("{name}.json"))?.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();

@@ -1278,14 +1278,12 @@ pub struct Step {
 }
 
 /// Reads what a fit of the last `days` days (to `now`) needs: the positions of the car's other inputs through
-/// `pos`, and the Screenmate's GPS frames of its keys' usable logs. Runs the store's reads on `rt` (call it from a
-/// thread that is not one of the runtime's).
-#[allow(clippy::too_many_arguments)]
+/// `pos`, and the Screenmate's GPS frames of its keys' usable logs. Reads the store on the calling thread and those it
+/// starts (call it from a thread that is not one of a runtime's async threads).
 pub fn collect(
     pos: &dyn Positions,
     store: &ingest::Store,
     judge: &ingest::Judge,
-    rt: &tokio::runtime::Handle,
     keys: &[String],
     days: u32,
     now: u64,
@@ -1298,7 +1296,7 @@ pub fn collect(
     let most = usize::try_from(days).unwrap_or(usize::MAX).saturating_mul(1_500).saturating_add(100);
     let mut names = Vec::new();
     for key in keys {
-        let usable = rt.block_on(judge.latest_usable(key, most)).map_err(|e| format!("listing the logs: {e}"))?;
+        let usable = judge.latest_usable_here(key, most).map_err(|e| format!("listing the logs: {e}"))?;
         names.extend(usable.into_iter().filter(|n| {
             trust::LogName::parse(n)
                 .and_then(|l| u64::try_from(l.started_ms).ok())
@@ -1354,7 +1352,7 @@ pub fn collect(
     // one by one, so what is found is the same; while a rebuild goes first (`progress` waits) the readers stop at
     // the logs ahead ([`read_frames`])
     let threads = crate::ahead::Ahead::threads().max(1);
-    let r = read_frames(store, rt, &names, threads, |i, read| {
+    let r = read_frames(store, &names, threads, |i, read| {
         if let Some(why) = pos.stopped() {
             return Err(why);
         }
@@ -1393,18 +1391,16 @@ const FRAMES_AHEAD: usize = 4;
 /// [`FRAMES_AHEAD`] logs a thread ahead of the one `each` has, so they wait while it does.
 fn read_frames(
     store: &ingest::Store,
-    rt: &tokio::runtime::Handle,
     names: &[String],
     threads: usize,
     mut each: impl FnMut(usize, Frames) -> Result<(), String>,
 ) -> Result<(), String> {
+    // (read on this thread, never through the engine runtime's blocking threads)
     let read = |name: &str| -> Frames {
-        rt.block_on(async {
-            let Some(log) = store.read(name).await? else { return Ok(None) };
-            let side = store.read(&format!("{name}.json")).await?;
-            let side: serde_json::Value = side.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-            Ok(Some(internal_frames(&log, &side)))
-        })
+        let Some(log) = store.read_here(name)? else { return Ok(None) };
+        let side = store.read_here(&format!("{name}.json"))?;
+        let side: serde_json::Value = side.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Ok(Some(internal_frames(&log, &side)))
     };
     if threads <= 1 || names.len() < 2 {
         for (i, name) in names.iter().enumerate() {
@@ -1622,10 +1618,9 @@ impl Engine {
     pub fn gps_fit_start(&self, car: CarId, days: u32) -> Result<FitStatus, FitError> {
         let days = days.clamp(1, MAX_DAYS);
         let rec = self.db().car(car).map_err(|e| FitError::Other(e.to_string()))?.ok_or(FitError::NoSuchCar)?;
-        let rt = tokio::runtime::Handle::try_current()
-            .ok()
-            .or_else(|| self.handle().ok())
-            .ok_or_else(|| FitError::Other("the server is not running".into()))?;
+        if tokio::runtime::Handle::try_current().is_err() && self.handle().is_err() {
+            return Err(FitError::Other("the server is not running".into()));
+        }
         let status = {
             let mut fits = lock(&self.inner.gps_fits);
             if let Some(s) = fits.jobs.get(&car)
@@ -1682,7 +1677,7 @@ impl Engine {
                     };
                     let live = Live { e: &e, car };
                     let keys = rec.vehicle_keys.clone();
-                    collect(&live, e.store(), e.judge(), &rt, &keys, days, now_ms(), &set).and_then(|c| {
+                    collect(&live, e.store(), e.judge(), &keys, days, now_ms(), &set).and_then(|c| {
                         set(Step { phase: Phase::Fitting, done: 0, total: 0, positions_total: 0, logs_total: 0 });
                         // stopped while it waited for a rebuild before the layouts: none is tried
                         if let Some(why) = live.stopped() {
@@ -1996,10 +1991,9 @@ mod tests {
         });
         // (a name not stored: told as such, in its place)
         names.insert(7, logs[40].name.clone());
-        let h = rt.handle().clone();
         let read = |threads: usize, stop_at: Option<usize>| {
             let mut got = Vec::new();
-            let r = read_frames(&store, &h, &names, threads, |i, f| {
+            let r = read_frames(&store, &names, threads, |i, f| {
                 got.push((i, f.unwrap()));
                 if stop_at == Some(i) { Err("stopped".into()) } else { Ok(()) }
             });

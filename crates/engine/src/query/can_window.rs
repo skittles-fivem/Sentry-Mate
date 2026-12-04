@@ -43,9 +43,8 @@ pub fn logs_of(e: &Engine, car: CarId, key: &str, a: u64, b: u64) -> QResult<Vec
     if !c.vehicle_keys.iter().any(|k| k == key) {
         return Err(QueryError::bad("key", "Not a CAN key of this car."));
     }
-    let rt = e.handle()?;
     let from = a.saturating_sub(LOOKBACK_MS);
-    let book = rt.block_on(e.judge().book(key));
+    let book = e.judge().book_here(key);
     Ok(book
         .logs
         .iter()
@@ -103,8 +102,7 @@ pub fn write(
     let c = car_of(e, car)?;
     let profile = dbc::Profile::from_name(c.profile().dbc_name());
     let names = logs_of(e, car, key, a, b)?;
-    let rt = e.handle()?;
-    let read = |n: &str| rt.block_on(e.store().read(n)).map_err(|x| crate::Error::Store(x.to_string()));
+    let read = |n: &str| e.store().read_here(n).map_err(|x| crate::Error::Store(x.to_string()));
     let mut w = Written::default();
     let mut line = String::new();
     let emit = |s: &str, sink: &mut dyn FnMut(&[u8]) -> bool| sink(s.as_bytes());

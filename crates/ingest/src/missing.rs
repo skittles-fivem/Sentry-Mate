@@ -221,6 +221,17 @@ impl Judge {
         blocking(move || f.read()).await
     }
 
+    /// [`Judge::missing`] on this thread (a blocking one).
+    pub fn missing_here(&self, key: &str) -> io::Result<Missing> {
+        if !valid_key(key) {
+            return Err(bad_key());
+        }
+        if !self.may_miss(key) {
+            return Ok(Missing::default());
+        }
+        self.missing_file(key).read()
+    }
+
     /// Changes a key's missing logs with the key held: `change` says whether it changed anything (only then is the
     /// file written).
     async fn change_missing(

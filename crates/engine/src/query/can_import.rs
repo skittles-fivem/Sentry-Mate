@@ -447,7 +447,7 @@ impl<R: Read> Walk<'_, '_, R> {
         if let Some(p) = self.t.pins.get(key) {
             return Ok(p.clone());
         }
-        let s = rt(self.e)?.block_on(self.e.judge().summary(key));
+        let s = self.e.judge().summary_here(key);
         let p = s.and_then(|s| s.pin).map(|p| p.fingerprint);
         self.t.pins.insert(key.to_string(), p.clone());
         Ok(p)
@@ -465,20 +465,19 @@ impl<R: Read> Walk<'_, '_, R> {
         let (e, name) = (self.e, log.name.clone());
         let key = key_of(&name);
         let side_name = format!("{name}.json");
-        let rt = rt(e)?;
         if log.too_large {
             self.t.refuse(&key, &name, "too_large", format!("a log can be at most {MAX_FILE} bytes"));
             return Ok(());
         }
         // already here (or, in the check, stored by this pass already): the same file is counted, a different one
         // refused
-        let had = rt.block_on(e.store().state_of(&name)).map_err(|x| CanImportError::Store(x.message))?;
+        let had = e.store().state_of_here(&name).map_err(|x| CanImportError::Store(x.message))?;
         let would = if self.pass.store { None } else { self.would_store.get(&name).cloned() };
         let here = match &would {
             Some(sha) => Some(*sha == log.sha),
             None if had.state == State::Complete => Some(
                 had.length == Some(log.len)
-                    && rt.block_on(e.store().hash(&name)).map_err(|x| CanImportError::Store(x.message))?.0 == log.sha,
+                    && e.store().hash_here(&name).map_err(|x| CanImportError::Store(x.message))?.0 == log.sha,
             ),
             None => None,
         };
@@ -634,7 +633,7 @@ impl<R: Read> Walk<'_, '_, R> {
     /// why))`: the store refused it.
     #[allow(clippy::type_complexity)]
     fn receive(&mut self, log: &mut Log, from: u64) -> Result<Result<(), (&'static str, String)>, CanImportError> {
-        let (e, rt) = (self.e, rt(self.e)?);
+        let e = self.e;
         let refused = |x: ingest::ApiError| -> Result<Result<(), (&'static str, String)>, CanImportError> {
             // no room stops the import (nothing after it would fit either); the rest is this log's own
             match x.code {
@@ -647,7 +646,7 @@ impl<R: Read> Walk<'_, '_, R> {
         let Some(file) = log.body.file.as_mut() else {
             let at = (from as usize).min(log.body.mem.len());
             let body = log.body.mem[at..].to_vec();
-            return match rt.block_on(e.store().receive(&name, body.into(), at as u64, len, &sha)) {
+            return match e.store().receive_here(&name, &body, at as u64, len, &sha) {
                 Ok(_) => Ok(Ok(())),
                 Err(x) => refused(x),
             };
@@ -668,7 +667,7 @@ impl<R: Read> Walk<'_, '_, R> {
             if chunk.len() as u64 >= MAX_CHUNK - 64 * 1024 {
                 let body = std::mem::replace(&mut chunk, Vec::with_capacity(MAX_CHUNK as usize));
                 let n = body.len() as u64;
-                if let Err(x) = rt.block_on(e.store().receive(&name, body.into(), offset, len, &sha)) {
+                if let Err(x) = e.store().receive_here(&name, &body, offset, len, &sha) {
                     failed = Some(x);
                     return Err(io::Error::other("refused"));
                 }
@@ -681,7 +680,7 @@ impl<R: Read> Walk<'_, '_, R> {
         }
         r?;
         if (!chunk.is_empty() || offset < len)
-            && let Err(x) = rt.block_on(e.store().receive(&name, chunk.into(), offset, len, &sha))
+            && let Err(x) = e.store().receive_here(&name, &chunk, offset, len, &sha)
         {
             return refused(x);
         }
@@ -700,8 +699,7 @@ impl<R: Read> Walk<'_, '_, R> {
         if !e.store().exists(&side_name) {
             let sha = hex::encode(Sha256::digest(&side));
             let n = side.len() as u64;
-            rt.block_on(e.store().receive(&side_name, side.into(), 0, n, &sha))
-                .map_err(|x| CanImportError::Store(x.message))?;
+            e.store().receive_here(&side_name, &side, 0, n, &sha).map_err(|x| CanImportError::Store(x.message))?;
         }
         let rec = rt.block_on(e.judge().arrived(&side_name))?;
         if let Some(r) = &rec
@@ -834,7 +832,7 @@ fn car_rows(e: &Engine, t: &Tally, imported: bool) -> Vec<Value> {
             // the key's whole chain as it is here, with (for the check) the zip's logs it would add
             let extra = if imported { Vec::new() } else { k.links.clone() };
             let pin = t.pins.get(key).cloned().flatten();
-            let chain = rt.as_ref().map(|h| h.block_on(e.judge().chain_with(key, pin.as_deref(), extra))).map(|c| {
+            let chain = rt.as_ref().map(|_| e.judge().chain_with_here(key, pin.as_deref(), extra)).map(|c| {
                 json!({ "signing_key": c.signing_key, "count": c.report.count, "first": c.report.first,
                         "last": c.report.last, "issues": c.report.issues.iter().take(50).collect::<Vec<_>>(),
                         "restarts": c.report.restarts.len() })

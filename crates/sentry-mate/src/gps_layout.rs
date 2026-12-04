@@ -234,7 +234,7 @@ async fn direct(
         }
     }
     let step: Arc<Mutex<Option<Step>>> = Arc::default();
-    let (d, s2, rt) = (data.to_path_buf(), step.clone(), tokio::runtime::Handle::current());
+    let (d, s2) = (data.to_path_buf(), step.clone());
     let keys = c.vehicle_keys.clone();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -244,7 +244,7 @@ async fn direct(
         let store = ingest::Store::new(d.join("can"), vault.clone());
         let judge = ingest::Judge::new(store.clone());
         let pos = Beside { reader: Reader::new(&d, vault), car };
-        let c = gps_fit::collect(&pos, &store, &judge, &rt, &keys, days, now, &set)?;
+        let c = gps_fit::collect(&pos, &store, &judge, &keys, days, now, &set)?;
         set(Step { phase: Phase::Fitting, done: 0, total: 0, positions_total: 0, logs_total: 0 });
         Ok::<_, String>(gps_fit::fit(&c, days, car))
     });

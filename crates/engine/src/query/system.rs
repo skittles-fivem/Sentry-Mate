@@ -886,12 +886,8 @@ fn result_word(s: &ingest::judge::Status) -> &'static str {
 
 /// What a log's sidecar says of it: its format, why it was closed, the app's version (each `None` when the sidecar
 /// is not here or does not say).
-fn sidecar_facts(
-    e: &Engine,
-    rt: &tokio::runtime::Handle,
-    name: &str,
-) -> (Option<String>, Option<String>, Option<String>) {
-    let Ok(Some(b)) = rt.block_on(e.store().read(&format!("{name}.json"))) else { return (None, None, None) };
+fn sidecar_facts(e: &Engine, name: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let Ok(Some(b)) = e.store().read_here(&format!("{name}.json")) else { return (None, None, None) };
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b) else { return (None, None, None) };
     let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(|s| s.chars().take(80).collect::<String>());
     let format = text("format").map(|f| {
@@ -992,7 +988,6 @@ pub struct KeyFirstSigned {
 
 pub fn unsigned_logs(e: &Engine, car: CarId) -> QResult<Scoped<UnsignedLogs>> {
     let c = car_of(e, car)?;
-    let rt = e.handle()?;
     let mut out = UnsignedLogs {
         can_use: 0,
         can_use_before_first_signed: 0,
@@ -1005,8 +1000,9 @@ pub fn unsigned_logs(e: &Engine, car: CarId) -> QResult<Scoped<UnsignedLogs>> {
     };
     let mut found = Vec::new();
     for key in &c.vehicle_keys {
-        let s = rt
-            .block_on(e.judge().unsigned_summary(key, HEALTH_LIST_MAX))
+        let s = e
+            .judge()
+            .unsigned_summary_here(key, HEALTH_LIST_MAX)
             .map_err(|x| QueryError::Engine(crate::Error::Io(x)))?;
         out.can_use += s.can_use;
         out.can_use_before_first_signed += s.can_use_before_first_signed;
@@ -1048,7 +1044,6 @@ pub fn logs_where(
     paging: &Paging,
 ) -> QResult<Scoped<List<LogRow>>> {
     let c = car_of(e, car)?;
-    let rt = e.handle()?;
     let (a, b) = period.bounds()?;
     let limit = paging.limit()?;
     let sig = format!("logs|{car}|{}|{}", period.sig(), filter.sig());
@@ -1069,9 +1064,8 @@ pub fn logs_where(
         let stop = move |name: &str| {
             records::name_start_ms(name).is_some_and(|s| s >= b || cur_start.is_some_and(|at| s as f64 > at))
         };
-        let got = rt
-            .block_on(e.judge().newest(key, limit + 1, keep, stop))
-            .map_err(|x| QueryError::Engine(crate::Error::Io(x)))?;
+        let got =
+            e.judge().newest_here(key, limit + 1, keep, stop).map_err(|x| QueryError::Engine(crate::Error::Io(x)))?;
         for (name, rec) in got {
             if let Some(s) = records::name_start_ms(&name) {
                 found.push((s, name, key.clone(), rec));
@@ -1087,7 +1081,7 @@ pub fn logs_where(
     };
     let mut firsts = std::collections::HashMap::new();
     for key in &c.vehicle_keys {
-        let f = rt.block_on(e.judge().first_signed_ms(key)).map_err(|x| QueryError::Engine(crate::Error::Io(x)))?;
+        let f = e.judge().first_signed_ms_here(key).map_err(|x| QueryError::Engine(crate::Error::Io(x)))?;
         firsts.insert(key.clone(), f);
     }
     let mut rows = RowMaker { e, car, day: None };
@@ -1095,7 +1089,7 @@ pub fn logs_where(
     for (start, name, key, rec) in found {
         let first = firsts.get(&key).copied().flatten();
         let mut row = rows.row(start, name, key, &rec, first)?;
-        (row.format, row.closed_because, row.app_version) = sidecar_facts(e, &rt, &row.name);
+        (row.format, row.closed_because, row.app_version) = sidecar_facts(e, &row.name);
         items.push(row);
     }
     Ok(scoped(&c, List { items, next, total: None }))
@@ -1122,11 +1116,10 @@ pub struct LogTotals {
 
 pub fn log_totals(e: &Engine, car: CarId, period: &Period, filter: &LogFilter) -> QResult<Scoped<LogTotals>> {
     let c = car_of(e, car)?;
-    let rt = e.handle()?;
     let (a, b) = period.bounds()?;
     let mut t = LogTotals { keys: c.vehicle_keys.clone(), ..LogTotals::default() };
     for key in filter.keys(&c.vehicle_keys) {
-        let book = rt.block_on(e.judge().book(key));
+        let book = e.judge().book_here(key);
         for (name, rec) in &book.logs {
             let Some(s) = records::name_start_ms(name) else { continue };
             if s < a || s >= b || !filter.keeps(name, key, rec) {
@@ -1304,10 +1297,9 @@ impl MissingLogs {
 /// The missing-logs figures of a car, over its keys.
 pub fn missing_logs(e: &Engine, car: CarId) -> QResult<MissingLogs> {
     let c = car_of(e, car)?;
-    let rt = e.handle()?;
     let mut m = MissingLogs::default();
     for key in &c.vehicle_keys {
-        if let Ok(book) = rt.block_on(e.judge().missing(key)) {
+        if let Ok(book) = e.judge().missing_here(key) {
             m.add(&book.counts());
         }
     }
@@ -1316,15 +1308,13 @@ pub fn missing_logs(e: &Engine, car: CarId) -> QResult<MissingLogs> {
 
 /// Every log of `keys` as the CAN Bridge app is told it now, counted over the keys (one pass over each key's records).
 pub fn log_checks(e: &Engine, keys: &[String]) -> QResult<ingest::judge::LogChecks> {
-    let rt = e.handle()?;
     let mut all = ingest::judge::LogChecks::default();
     for key in keys {
         if !e.judge().known(key) {
             continue;
         }
-        let uploading = rt.block_on(e.store().uploading(key));
-        let c =
-            rt.block_on(e.judge().log_checks(key, uploading)).map_err(|x| QueryError::Engine(crate::Error::Io(x)))?;
+        let uploading = e.store().uploading_here(key);
+        let c = e.judge().log_checks_here(key, uploading).map_err(|x| QueryError::Engine(crate::Error::Io(x)))?;
         all.merge(c);
     }
     Ok(all)
@@ -1358,7 +1348,6 @@ struct Verdict {
 
 fn verdict(e: &Engine, c: &model::Car, meta: &records::CarMeta, now: u64) -> QResult<Verdict> {
     let car = c.id;
-    let rt = e.handle()?;
     let mut keys = Vec::new();
     let mut waiting = 0u64;
     let mut last_upload: Option<u64> = None;
@@ -1368,11 +1357,11 @@ fn verdict(e: &Engine, c: &model::Car, meta: &records::CarMeta, now: u64) -> QRe
     let mut names = e.key_names()?;
     let contacts = e.contacts();
     for key in &c.vehicle_keys {
-        if let Ok(book) = rt.block_on(e.judge().missing(key)) {
+        if let Ok(book) = e.judge().missing_here(key) {
             missing.add(&book.counts());
         }
         let name = names.remove(key);
-        let s = rt.block_on(e.judge().summary(key));
+        let s = e.judge().summary_here(key);
         let w = s.as_ref().map_or(0, |s| s.waiting as u64);
         waiting += w;
         // the bridge's last request, and when its newest log arrived (not the time in the log's name nor when the
@@ -1381,9 +1370,7 @@ fn verdict(e: &Engine, c: &model::Car, meta: &records::CarMeta, now: u64) -> QRe
         let log = match (contact, contacts.and_then(|x| x.newest_log(key))) {
             (_, Some(t)) => Some(t),
             (Some(_), None) => None,
-            (None, None) => {
-                rt.block_on(e.judge().last_arrived(key)).map_err(|x| QueryError::Engine(crate::Error::Io(x)))?
-            }
+            (None, None) => e.judge().last_arrived_here(key).map_err(|x| QueryError::Engine(crate::Error::Io(x)))?,
         };
         let lu = contact.max(log);
         last_upload = last_upload.max(lu);

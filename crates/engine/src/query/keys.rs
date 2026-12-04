@@ -74,7 +74,7 @@ fn car_ids(e: &Engine) -> QResult<Vec<CarId>> {
 
 /// A car's key, from its logs' records.
 fn car_key(e: &Engine, car: CarId, preferred: Option<&str>, key: &str, name: Option<String>) -> QResult<KeyRow> {
-    let a = e.handle()?.block_on(e.judge().arrivals(key));
+    let a = e.judge().arrivals_here(key);
     Ok(KeyRow {
         device_label: device_label(key, name.as_deref()),
         device: name,
@@ -202,7 +202,7 @@ pub fn key_row(e: &Engine, key: &str) -> QResult<KeyRow> {
         return car_key(e, car, c.preferred_key.as_deref(), key, name_of(e, key)?);
     }
     let w = e.waiting_keys()?.get(key).cloned();
-    let a = e.handle()?.block_on(e.judge().arrivals(key));
+    let a = e.judge().arrivals_here(key);
     let name = name_of(e, key)?;
     Ok(KeyRow {
         device_label: device_label(key, name.as_deref()),
@@ -273,7 +273,7 @@ pub fn car_of_token(e: &Engine, t: &Token) -> QResult<Option<CarId>> {
 
 fn row(e: &Engine, t: &Token, car: Option<CarId>) -> QResult<TokenRow> {
     let last = match &t.vehicle_key {
-        Some(k) => e.handle()?.block_on(e.judge().arrivals(k)).last_ms,
+        Some(k) => e.judge().arrivals_here(k).last_ms,
         None => None,
     };
     let device = match &t.vehicle_key {

@@ -1166,6 +1166,61 @@ pub(crate) async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(f).await.map_err(std::io::Error::other)?
 }
 
+/// A key's head (the caller holds the key): `cached` while the files are as it last saw them, else read from them.
+fn fresh_head(ledger: &Ledger, cached: Option<Head>) -> std::io::Result<Head> {
+    if let Some(h) = cached
+        && h.stamp.is_some()
+        && h.stamp == Some(ledger.stamp(h.generation)?)
+    {
+        return Ok(h);
+    }
+    let mut h = ledger.load_head()?;
+    h.stamp = Some(ledger.stamp(h.generation)?);
+    Ok(h)
+}
+
+/// `f` over the key's mirror `m` when its files are still the ones it was made from (see [`Judge::read_quick`]).
+fn quick<T>(
+    m: &RwLock<Mirror>,
+    ledger: &Ledger,
+    f: &impl Fn(&View, &Head) -> std::io::Result<T>,
+) -> std::io::Result<Option<T>> {
+    let g = read_lock(m);
+    if g.head.stamp.is_none() || g.head.stamp != Some(ledger.stamp(g.head.generation)?) {
+        return Ok(None);
+    }
+    let v = View::Mem(&g);
+    Ok(Some(f(&v, &g.head)?))
+}
+
+/// Polls `f` on this thread until it is ready, or until `until` has passed (then `None`, and `f` is dropped, which
+/// leaves its place in any queue it waited in): for a future that needs no runtime (a key's lock in memory), so a
+/// blocking thread waits for it without taking any runtime's threads.
+fn wait_here<F: std::future::Future>(f: F, until: std::time::Instant) -> Option<F::Output> {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut f = std::pin::pin!(f);
+    loop {
+        if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return Some(v);
+        }
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        std::thread::park_timeout(left);
+    }
+}
+
 /// How a write is kept.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fold {
@@ -1288,18 +1343,13 @@ impl Judge {
     pub(crate) async fn take_head(&self, key: &str) -> std::io::Result<Head> {
         let cached = self.shared.heads.lock().unwrap_or_else(PoisonError::into_inner).take(key);
         let ledger = self.ledger(key);
-        blocking(move || {
-            if let Some(h) = cached
-                && h.stamp.is_some()
-                && h.stamp == Some(ledger.stamp(h.generation)?)
-            {
-                return Ok(h);
-            }
-            let mut h = ledger.load_head()?;
-            h.stamp = Some(ledger.stamp(h.generation)?);
-            Ok(h)
-        })
-        .await
+        blocking(move || fresh_head(&ledger, cached)).await
+    }
+
+    /// [`Judge::take_head`] on this thread (a blocking one).
+    pub(crate) fn take_head_here(&self, key: &str) -> std::io::Result<Head> {
+        let cached = self.shared.heads.lock().unwrap_or_else(PoisonError::into_inner).take(key);
+        fresh_head(&self.ledger(key), cached)
     }
 
     pub(crate) fn put_head(&self, key: &str, head: Head) {
@@ -1674,20 +1724,12 @@ impl Judge {
 
     /// The names of a car key's `n` newest logs whose data may be used, newest first.
     pub async fn latest_usable(&self, key: &str, n: usize) -> std::io::Result<Vec<String>> {
-        self.read(key, move |l, _| {
-            let mut last = std::collections::VecDeque::with_capacity(n + 1);
-            l.for_each(|name, r| {
-                if r.usable() && n > 0 {
-                    if last.len() == n {
-                        last.pop_front();
-                    }
-                    last.push_back(name.to_string());
-                }
-                ControlFlow::Continue(())
-            })?;
-            Ok(last.into_iter().rev().collect())
-        })
-        .await
+        self.read(key, latest_usable_fn(n)).await
+    }
+
+    /// [`Judge::latest_usable`] on this thread (a blocking one).
+    pub fn latest_usable_here(&self, key: &str, n: usize) -> std::io::Result<Vec<String>> {
+        self.read_here(key, latest_usable_fn(n))
     }
 
     /// A car key's newest `n` records among those `keep` takes, oldest first. They are read in name order (a key's
@@ -1700,55 +1742,39 @@ impl Judge {
         keep: impl Fn(&str, &Record) -> bool + Send + Sync + 'static,
         stop: impl Fn(&str) -> bool + Send + Sync + 'static,
     ) -> std::io::Result<Vec<(String, Record)>> {
-        self.read(key, move |l, _| {
-            let mut last = std::collections::VecDeque::with_capacity(n + 1);
-            l.for_each(|name, r| {
-                if stop(name) {
-                    return ControlFlow::Break(());
-                }
-                if n > 0 && keep(name, r) {
-                    if last.len() == n {
-                        last.pop_front();
-                    }
-                    last.push_back((name.to_string(), r.clone()));
-                }
-                ControlFlow::Continue(())
-            })?;
-            Ok(last.into_iter().collect())
-        })
-        .await
+        self.read(key, newest_fn(n, keep, stop)).await
+    }
+
+    /// [`Judge::newest`] on this thread (a blocking one).
+    pub fn newest_here(
+        &self,
+        key: &str,
+        n: usize,
+        keep: impl Fn(&str, &Record) -> bool,
+        stop: impl Fn(&str) -> bool,
+    ) -> std::io::Result<Vec<(String, Record)>> {
+        self.read_here(key, newest_fn(n, keep, stop))
     }
 
     /// When a car key's first and newest logs arrived and how many wait for their sidecar, from its records (what a
     /// whole [`Judge::book`] gives, without a copy of every record). All `None` and 0 for a key with nothing here.
     pub async fn arrivals(&self, key: &str) -> Arrivals {
-        self.read(key, |l, _| {
-            let mut a = Arrivals::default();
-            l.for_each(|_, r| {
-                a.first_ms = Some(a.first_ms.map_or(r.arrived_ms, |t| t.min(r.arrived_ms)));
-                a.last_ms = Some(a.last_ms.map_or(r.arrived_ms, |t| t.max(r.arrived_ms)));
-                if r.status == Status::Waiting {
-                    a.waiting += 1;
-                }
-                ControlFlow::Continue(())
-            })?;
-            Ok(a)
-        })
-        .await
-        .unwrap_or_default()
+        self.read(key, arrivals_of).await.unwrap_or_default()
+    }
+
+    /// [`Judge::arrivals`] on this thread (a blocking one).
+    pub fn arrivals_here(&self, key: &str) -> Arrivals {
+        self.read_here(key, arrivals_of).unwrap_or_default()
     }
 
     /// When a car key's newest log arrived (its upload), `None` before its first (each record read, none kept).
     pub async fn last_arrived(&self, key: &str) -> std::io::Result<Option<u64>> {
-        self.read(key, |l, h| {
-            let mut last: Option<u64> = h.waiting.values().copied().max();
-            l.for_each(|_, r| {
-                last = last.max(Some(r.arrived_ms));
-                ControlFlow::Continue(())
-            })?;
-            Ok(last)
-        })
-        .await
+        self.read(key, last_arrived_of).await
+    }
+
+    /// [`Judge::last_arrived`] on this thread (a blocking one).
+    pub fn last_arrived_here(&self, key: &str) -> std::io::Result<Option<u64>> {
+        self.read_here(key, last_arrived_of)
     }
 
     /// Reads a key's records with `f`: from the key's mirror without holding the key while its files are still the
@@ -1816,15 +1842,7 @@ impl Judge {
     ) -> std::io::Result<Option<T>> {
         let Some(m) = self.shared.mirror(key) else { return Ok(None) };
         let ledger = self.ledger(key);
-        blocking(move || {
-            let g = read_lock(&m);
-            if g.head.stamp.is_none() || g.head.stamp != Some(ledger.stamp(g.head.generation)?) {
-                return Ok(None);
-            }
-            let v = View::Mem(&g);
-            Ok(Some(f(&v, &g.head)?))
-        })
-        .await
+        blocking(move || quick(&m, &ledger, &*f)).await
     }
 
     /// [`Judge::read`] with the key held: from its mirror (made now when there is none and its records fit), else
@@ -1846,6 +1864,91 @@ impl Judge {
             })
             .await
             .map_err(std::io::Error::other)?;
+            tries += 1;
+            match r {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && tries < 3 => {
+                    self.shared.forget_mirror(key);
+                    continue;
+                }
+                r => {
+                    self.put_head(key, head);
+                    return r;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ the same reads on this thread
+    //
+    // For callers on a blocking thread of their own (the engine's lanes, jobs and answers): they read the key's
+    // records on that thread and wait for its lock there, never through a runtime's blocking threads, which a reader
+    // holding a car could otherwise wait for behind others waiting for that car. Never call these on an async thread:
+    // waiting for a key held elsewhere panics there.
+
+    /// [`Judge::hold`] on this thread: `wait` bounds the wait for the key's lock in memory (`None` once it passed).
+    pub(crate) fn hold_here(&self, key: &str, wait: Option<std::time::Duration>) -> Option<std::io::Result<Held>> {
+        let m = self.shared.locks.get(key);
+        let one = match wait {
+            None => m.blocking_lock_owned(),
+            Some(w) => wait_here(m.lock_owned(), std::time::Instant::now() + w)?,
+        };
+        Some(self.ledger(key).lock().map(|file| Held { _file: file, _one: one }))
+    }
+
+    /// [`Judge::read`] on this thread.
+    pub(crate) fn read_here<T>(&self, key: &str, f: impl Fn(&View, &Head) -> std::io::Result<T>) -> std::io::Result<T> {
+        if !ledger::valid_key(key) {
+            return Err(bad_key());
+        }
+        if let Some(r) = self.read_quick_here(key, &f)? {
+            return Ok(r);
+        }
+        let held = self.hold_here(key, None).unwrap_or_else(|| Err(std::io::Error::other("the key is held")))?;
+        self.read_held_here(held, key, &f)
+    }
+
+    /// [`Judge::read_within`] on this thread.
+    pub(crate) fn read_within_here<T>(
+        &self,
+        key: &str,
+        wait: std::time::Duration,
+        f: impl Fn(&View, &Head) -> std::io::Result<T>,
+    ) -> Option<std::io::Result<T>> {
+        if !ledger::valid_key(key) {
+            return Some(Err(bad_key()));
+        }
+        match self.read_quick_here(key, &f) {
+            Ok(Some(r)) => return Some(Ok(r)),
+            Ok(None) => {}
+            Err(e) => return Some(Err(e)),
+        }
+        Some(match self.hold_here(key, Some(wait))? {
+            Ok(held) => self.read_held_here(held, key, &f),
+            Err(e) => Err(e),
+        })
+    }
+
+    /// [`Judge::read_quick`] on this thread.
+    fn read_quick_here<T>(
+        &self,
+        key: &str,
+        f: &impl Fn(&View, &Head) -> std::io::Result<T>,
+    ) -> std::io::Result<Option<T>> {
+        let Some(m) = self.shared.mirror(key) else { return Ok(None) };
+        quick(&m, &self.ledger(key), f)
+    }
+
+    /// [`Judge::read_held`] on this thread.
+    fn read_held_here<T>(
+        &self,
+        _held: Held,
+        key: &str,
+        f: &impl Fn(&View, &Head) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let mut tries = 0;
+        loop {
+            let head = self.take_head_here(key)?;
+            let r = self.ctx().view_read(key, &head, |v| f(v, v.head()));
             tries += 1;
             match r {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && tries < 3 => {
@@ -1913,8 +2016,25 @@ impl Judge {
         key: &str,
         uploading: std::collections::HashSet<String>,
     ) -> std::io::Result<LogChecks> {
+        self.read(key, self.log_checks_fn(uploading)).await
+    }
+
+    /// [`Judge::log_checks`] on this thread (a blocking one).
+    pub fn log_checks_here(
+        &self,
+        key: &str,
+        uploading: std::collections::HashSet<String>,
+    ) -> std::io::Result<LogChecks> {
+        self.read_here(key, self.log_checks_fn(uploading))
+    }
+
+    /// What [`Judge::log_checks`] reads the key's records with.
+    fn log_checks_fn(
+        &self,
+        uploading: std::collections::HashSet<String>,
+    ) -> impl Fn(&View, &Head) -> std::io::Result<LogChecks> + Send + Sync + 'static {
         let (wait_ms, now) = (self.wait_ms, now_ms());
-        self.read(key, move |l, _| {
+        move |l, _| {
             let mut c = LogChecks::default();
             let mut run: Option<FailedRun> = None;
             checks_pass(l, &|_| true, &uploading, now, wait_ms, |name, _, check| {
@@ -1943,8 +2063,7 @@ impl Judge {
                 c.push_run(r);
             }
             Ok(c)
-        })
-        .await
+        }
     }
 
     /// Whether a stored log failed its check, so that a new upload of its name (or its sidecar's) replaces it.
@@ -1962,16 +2081,13 @@ impl Judge {
     /// A key's whole state with every record (its whole history: one key at a time).
     pub async fn book(&self, key: &str) -> Book {
         self.shared.book_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.read(key, |l, h| {
-            let mut logs = BTreeMap::new();
-            l.for_each(|name, r| {
-                logs.insert(name.to_string(), r.clone());
-                ControlFlow::Continue(())
-            })?;
-            Ok(Book { v: h.v, pin: h.pin.clone(), new_key: h.new_key.clone(), former: h.former.clone(), logs })
-        })
-        .await
-        .unwrap_or_else(|_| Book { v: trust::RULES_VERSION, ..Book::default() })
+        self.read(key, book_of).await.unwrap_or_else(|_| Book { v: trust::RULES_VERSION, ..Book::default() })
+    }
+
+    /// [`Judge::book`] on this thread (a blocking one).
+    pub fn book_here(&self, key: &str) -> Book {
+        self.shared.book_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.read_here(key, book_of).unwrap_or_else(|_| Book { v: trust::RULES_VERSION, ..Book::default() })
     }
 
     /// A key's records judged (or judged again) at or after `since_ms`, by name: what [`Judge::book`] gives with only
@@ -1997,6 +2113,22 @@ impl Judge {
         wait: std::time::Duration,
     ) -> Option<Vec<(String, Record)>> {
         let r = self.read_within(key, wait, self.judged_since_fn(key, since_ms)).await?;
+        Some(r.unwrap_or_default())
+    }
+
+    /// [`Judge::judged_since`] on this thread (a blocking one).
+    pub fn judged_since_here(&self, key: &str, since_ms: u64) -> Vec<(String, Record)> {
+        self.read_here(key, self.judged_since_fn(key, since_ms)).unwrap_or_default()
+    }
+
+    /// [`Judge::judged_since_within`] on this thread (a blocking one).
+    pub fn judged_since_within_here(
+        &self,
+        key: &str,
+        since_ms: u64,
+        wait: std::time::Duration,
+    ) -> Option<Vec<(String, Record)>> {
+        let r = self.read_within_here(key, wait, self.judged_since_fn(key, since_ms))?;
         Some(r.unwrap_or_default())
     }
 
@@ -2062,22 +2194,22 @@ impl Judge {
     /// pairing changed, moves it on), without reading them. What is worked out of a key's records can be kept while
     /// this stays the same. `None` for a key with nothing here.
     pub async fn changes(&self, key: &str) -> Option<(u64, usize)> {
-        self.read(key, |_, h| Ok((h.generation, h.journal_len))).await.ok()
+        self.read(key, changes_of).await.ok()
+    }
+
+    /// [`Judge::changes`] on this thread (a blocking one).
+    pub fn changes_here(&self, key: &str) -> Option<(u64, usize)> {
+        self.read_here(key, changes_of).ok()
     }
 
     /// A key's pairing and how many logs wait, without reading its records.
     pub async fn summary(&self, key: &str) -> Option<Summary> {
-        self.read(key, |_, h| {
-            Ok(Summary {
-                v: h.v,
-                pin: h.pin.clone(),
-                new_key: h.new_key.clone(),
-                former: h.former.clone(),
-                waiting: h.waiting.len(),
-            })
-        })
-        .await
-        .ok()
+        self.read(key, summary_of).await.ok()
+    }
+
+    /// [`Judge::summary`] on this thread (a blocking one).
+    pub fn summary_here(&self, key: &str) -> Option<Summary> {
+        self.read_here(key, summary_of).ok()
     }
 
     pub async fn record(&self, key: &str, log_name: &str) -> Option<Record> {
@@ -2085,9 +2217,19 @@ impl Judge {
         self.read(key, move |l, _| l.lookup(&name)).await.ok().flatten()
     }
 
+    /// [`Judge::record`] on this thread (a blocking one).
+    pub fn record_here(&self, key: &str, log_name: &str) -> Option<Record> {
+        self.read_here(key, |l, _| l.lookup(log_name)).ok().flatten()
+    }
+
     /// The chain report of a key's signed logs by its paired key, and which key that is.
     pub async fn chain(&self, key: &str) -> KeyChain {
         self.chain_with(key, None, Vec::new()).await
+    }
+
+    /// [`Judge::chain`] on this thread (a blocking one).
+    pub fn chain_here(&self, key: &str) -> KeyChain {
+        self.chain_with_here(key, None, Vec::new())
     }
 
     /// The chain report [`Judge::chain`] would give once the logs of `extra` are here too: for a check of logs not
@@ -2096,44 +2238,156 @@ impl Judge {
     pub async fn chain_with(&self, key: &str, pin: Option<&str>, extra: Vec<Entry>) -> KeyChain {
         let extra = Arc::new(extra);
         let given = pin.map(str::to_string);
-        let (x, g) = (extra.clone(), given.clone());
-        let of_pin = |pin: &str, x: &[Entry], skip: &std::collections::HashSet<String>| -> Vec<Entry> {
-            x.iter()
-                .filter(|e| same_fingerprint(&e.link.key_fingerprint, pin) && !skip.contains(&e.link.name))
-                .cloned()
-                .collect()
-        };
-        let r = self
-            .read(key, move |l, h| {
-                let Some(pin) = h.pin.as_ref().map(|p| p.fingerprint.clone()).or_else(|| g.clone()) else {
-                    return Ok(KeyChain::default());
-                };
-                let mut entries: Vec<Entry> = Vec::new();
-                let mut linked = std::collections::HashSet::new();
-                l.for_each(|name, r| {
-                    let Some(link) = r.link.as_ref() else { return ControlFlow::Continue(()) };
-                    linked.insert(name.to_string());
-                    if trust::same_fingerprint(&link.key_fingerprint, &pin) {
-                        match r.status {
-                            Status::Verified => entries.push(Entry { link: link.clone(), failed: None }),
-                            Status::Failed => entries.push(Entry { link: link.clone(), failed: r.reason.clone() }),
-                            _ => {}
-                        }
-                    }
-                    ControlFlow::Continue(())
-                })?;
-                entries.extend(of_pin(&pin, &x, &linked));
-                Ok(KeyChain { signing_key: Some(pin), report: trust::chain(&entries) })
-            })
-            .await;
-        match (r, given) {
-            (Ok(c), _) => c,
-            // a key with nothing here yet: the extra logs alone
-            (Err(_), Some(pin)) if !extra.is_empty() => {
-                let entries = of_pin(&pin, &extra, &Default::default());
-                KeyChain { signing_key: Some(pin), report: trust::chain(&entries) }
-            }
-            (Err(_), _) => KeyChain::default(),
-        }
+        let r = self.read(key, chain_fn(extra.clone(), given.clone())).await;
+        chain_end(r, given, &extra)
     }
+
+    /// [`Judge::chain_with`] on this thread (a blocking one).
+    pub fn chain_with_here(&self, key: &str, pin: Option<&str>, extra: Vec<Entry>) -> KeyChain {
+        let extra = Arc::new(extra);
+        let given = pin.map(str::to_string);
+        let r = self.read_here(key, chain_fn(extra.clone(), given.clone()));
+        chain_end(r, given, &extra)
+    }
+}
+
+/// The logs of `x` signed by `pin`, but those named in `skip`.
+fn of_pin(pin: &str, x: &[Entry], skip: &std::collections::HashSet<String>) -> Vec<Entry> {
+    x.iter()
+        .filter(|e| same_fingerprint(&e.link.key_fingerprint, pin) && !skip.contains(&e.link.name))
+        .cloned()
+        .collect()
+}
+
+/// What [`Judge::chain_with`] reads the key's records with.
+fn chain_fn(
+    x: Arc<Vec<Entry>>,
+    g: Option<String>,
+) -> impl Fn(&View, &Head) -> std::io::Result<KeyChain> + Send + Sync + 'static {
+    move |l, h| {
+        let Some(pin) = h.pin.as_ref().map(|p| p.fingerprint.clone()).or_else(|| g.clone()) else {
+            return Ok(KeyChain::default());
+        };
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut linked = std::collections::HashSet::new();
+        l.for_each(|name, r| {
+            let Some(link) = r.link.as_ref() else { return ControlFlow::Continue(()) };
+            linked.insert(name.to_string());
+            if trust::same_fingerprint(&link.key_fingerprint, &pin) {
+                match r.status {
+                    Status::Verified => entries.push(Entry { link: link.clone(), failed: None }),
+                    Status::Failed => entries.push(Entry { link: link.clone(), failed: r.reason.clone() }),
+                    _ => {}
+                }
+            }
+            ControlFlow::Continue(())
+        })?;
+        entries.extend(of_pin(&pin, &x, &linked));
+        Ok(KeyChain { signing_key: Some(pin), report: trust::chain(&entries) })
+    }
+}
+
+/// [`Judge::chain_with`]'s answer from its read.
+fn chain_end(r: std::io::Result<KeyChain>, given: Option<String>, extra: &[Entry]) -> KeyChain {
+    match (r, given) {
+        (Ok(c), _) => c,
+        // a key with nothing here yet: the extra logs alone
+        (Err(_), Some(pin)) if !extra.is_empty() => {
+            let entries = of_pin(&pin, extra, &Default::default());
+            KeyChain { signing_key: Some(pin), report: trust::chain(&entries) }
+        }
+        (Err(_), _) => KeyChain::default(),
+    }
+}
+
+/// What [`Judge::latest_usable`] reads the key's records with.
+fn latest_usable_fn(n: usize) -> impl Fn(&View, &Head) -> std::io::Result<Vec<String>> + Send + Sync + 'static {
+    move |l, _| {
+        let mut last = std::collections::VecDeque::with_capacity(n + 1);
+        l.for_each(|name, r| {
+            if r.usable() && n > 0 {
+                if last.len() == n {
+                    last.pop_front();
+                }
+                last.push_back(name.to_string());
+            }
+            ControlFlow::Continue(())
+        })?;
+        Ok(last.into_iter().rev().collect())
+    }
+}
+
+/// What [`Judge::newest`] reads the key's records with.
+#[allow(clippy::type_complexity)]
+fn newest_fn<K: Fn(&str, &Record) -> bool, S: Fn(&str) -> bool>(
+    n: usize,
+    keep: K,
+    stop: S,
+) -> impl Fn(&View, &Head) -> std::io::Result<Vec<(String, Record)>> {
+    move |l, _| {
+        let mut last = std::collections::VecDeque::with_capacity(n + 1);
+        l.for_each(|name, r| {
+            if stop(name) {
+                return ControlFlow::Break(());
+            }
+            if n > 0 && keep(name, r) {
+                if last.len() == n {
+                    last.pop_front();
+                }
+                last.push_back((name.to_string(), r.clone()));
+            }
+            ControlFlow::Continue(())
+        })?;
+        Ok(last.into_iter().collect())
+    }
+}
+
+/// What [`Judge::arrivals`] reads from a key's records.
+fn arrivals_of(l: &View, _: &Head) -> std::io::Result<Arrivals> {
+    let mut a = Arrivals::default();
+    l.for_each(|_, r| {
+        a.first_ms = Some(a.first_ms.map_or(r.arrived_ms, |t| t.min(r.arrived_ms)));
+        a.last_ms = Some(a.last_ms.map_or(r.arrived_ms, |t| t.max(r.arrived_ms)));
+        if r.status == Status::Waiting {
+            a.waiting += 1;
+        }
+        ControlFlow::Continue(())
+    })?;
+    Ok(a)
+}
+
+/// What [`Judge::last_arrived`] reads from a key's records.
+fn last_arrived_of(l: &View, h: &Head) -> std::io::Result<Option<u64>> {
+    let mut last: Option<u64> = h.waiting.values().copied().max();
+    l.for_each(|_, r| {
+        last = last.max(Some(r.arrived_ms));
+        ControlFlow::Continue(())
+    })?;
+    Ok(last)
+}
+
+/// What [`Judge::book`] reads from a key's records.
+fn book_of(l: &View, h: &Head) -> std::io::Result<Book> {
+    let mut logs = BTreeMap::new();
+    l.for_each(|name, r| {
+        logs.insert(name.to_string(), r.clone());
+        ControlFlow::Continue(())
+    })?;
+    Ok(Book { v: h.v, pin: h.pin.clone(), new_key: h.new_key.clone(), former: h.former.clone(), logs })
+}
+
+/// What [`Judge::changes`] reads from a key's head.
+fn changes_of(_: &View, h: &Head) -> std::io::Result<(u64, usize)> {
+    Ok((h.generation, h.journal_len))
+}
+
+/// What [`Judge::summary`] reads from a key's head.
+fn summary_of(_: &View, h: &Head) -> std::io::Result<Summary> {
+    Ok(Summary {
+        v: h.v,
+        pin: h.pin.clone(),
+        new_key: h.new_key.clone(),
+        former: h.former.clone(),
+        waiting: h.waiting.len(),
+    })
 }

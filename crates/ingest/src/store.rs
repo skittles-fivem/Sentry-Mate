@@ -335,7 +335,36 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, ApiError> + S
     tokio::task::spawn_blocking(f).await.map_err(ApiError::server)?
 }
 
+/// The names of the parts in a car key's `uploading/` folder `dir`.
+fn uploading_in(dir: &Path) -> HashSet<String> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().and_then(|f| f.strip_suffix(".part")).map(str::to_string))
+        .collect()
+}
+
 impl Inner {
+    /// Many names' states at once ([`Store::status`]).
+    fn status(&self, names: Vec<String>, key: Option<&str>) -> Vec<(String, FileState)> {
+        names
+            .into_iter()
+            .map(|name| {
+                let st = match LogName::parse(&name) {
+                    Some(n) if key.is_some_and(|k| k != n.vehicle_key) => {
+                        FileState { state: State::Forbidden, received: 0, length: None }
+                    }
+                    Some(_) => {
+                        self.state_of(&name).unwrap_or(FileState { state: State::Invalid, received: 0, length: None })
+                    }
+                    None => FileState { state: State::Invalid, received: 0, length: None },
+                };
+                (name, st)
+            })
+            .collect()
+    }
+
     fn file_of(&self, name: &str) -> Result<(PathBuf, String), ApiError> {
         let n = LogName::parse(name).ok_or_else(bad_name)?;
         Ok((self.dir.join(n.vehicle_key).join(name), format!("can/{}/{name}", n.vehicle_key)))
@@ -1245,27 +1274,17 @@ impl Store {
     /// Many names at once; with `key`, another car's names answer `forbidden`.
     pub async fn status(&self, names: &[String], key: Option<&str>) -> Vec<(String, FileState)> {
         let (inner, names, key) = (self.0.clone(), names.to_vec(), key.map(str::to_string));
-        blocking(move || {
-            Ok(names
-                .into_iter()
-                .map(|name| {
-                    let st = match LogName::parse(&name) {
-                        Some(n) if key.as_deref().is_some_and(|k| k != n.vehicle_key) => {
-                            FileState { state: State::Forbidden, received: 0, length: None }
-                        }
-                        Some(_) => inner.state_of(&name).unwrap_or(FileState {
-                            state: State::Invalid,
-                            received: 0,
-                            length: None,
-                        }),
-                        None => FileState { state: State::Invalid, received: 0, length: None },
-                    };
-                    (name, st)
-                })
-                .collect())
-        })
-        .await
-        .unwrap_or_default()
+        blocking(move || Ok(inner.status(names, key.as_deref()))).await.unwrap_or_default()
+    }
+
+    /// [`Store::state_of`] on this thread (a blocking one).
+    pub fn state_of_here(&self, name: &str) -> Result<FileState, ApiError> {
+        self.0.state_of(name)
+    }
+
+    /// [`Store::status`] on this thread (a blocking one).
+    pub fn status_here(&self, names: &[String], key: Option<&str>) -> Vec<(String, FileState)> {
+        self.0.status(names.to_vec(), key)
     }
 
     /// One chunk of a file. `offset` must be what is already here; `length` and `sha256` describe the whole file
@@ -1297,22 +1316,33 @@ impl Store {
         blocking(move || inner.receive(&name, &body, offset, length, &sha, replace)).await
     }
 
+    /// [`Store::receive`] on this thread (a blocking one).
+    pub fn receive_here(
+        &self,
+        name: &str,
+        body: &[u8],
+        offset: u64,
+        length: u64,
+        sha256: &str,
+    ) -> Result<Received, ApiError> {
+        self.0.receive(name, body, offset, length, sha256, false)
+    }
+
     /// The logs (and sidecars) of a car key still arriving: the names of its `uploading/` parts.
     pub async fn uploading(&self, key: &str) -> HashSet<String> {
         if !crate::ledger::valid_key(key) {
             return HashSet::new();
         }
         let dir = self.0.dir.join(key).join(UPLOADING);
-        blocking(move || {
-            Ok(std::fs::read_dir(dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|e| e.file_name().to_str().and_then(|f| f.strip_suffix(".part")).map(str::to_string))
-                .collect())
-        })
-        .await
-        .unwrap_or_default()
+        blocking(move || Ok(uploading_in(&dir))).await.unwrap_or_default()
+    }
+
+    /// [`Store::uploading`] on this thread (a blocking one).
+    pub fn uploading_here(&self, key: &str) -> HashSet<String> {
+        if !crate::ledger::valid_key(key) {
+            return HashSet::new();
+        }
+        uploading_in(&self.0.dir.join(key).join(UPLOADING))
     }
 
     /// The bad copies of a car key kept in `quarantine/` (log and sidecar names), in name order.

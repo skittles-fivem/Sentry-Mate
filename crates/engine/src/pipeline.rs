@@ -207,7 +207,7 @@ impl Engine {
             }
             None => {
                 // counted from the key's records, so telling it again (or a restart) counts no log twice
-                let book = self.handle()?.block_on(self.inner.judge.book(key));
+                let book = self.inner.judge.book_here(key);
                 let waiting = book.logs.values().filter(|r| r.status != ingest::judge::Status::Waiting).count();
                 let newest = book.logs.values().map(|r| r.arrived_ms).max();
                 let mut w = records::waiting_keys(db)?;
@@ -235,8 +235,7 @@ impl Engine {
 
     /// The VIN in the frames of a key's first usable logs (the first [`VIN_LOGS`] looked at), when one names it.
     pub(crate) fn key_vin(&self, key: &str) -> Result<Option<VinInfo>> {
-        let rt = self.handle()?;
-        let book = rt.block_on(self.inner.judge.book(key));
+        let book = self.inner.judge.book_here(key);
         let mut names: Vec<(u64, String)> = book
             .logs
             .iter()
@@ -245,7 +244,7 @@ impl Engine {
             .collect();
         names.sort();
         for (_, name) in names.into_iter().take(VIN_LOGS) {
-            let bytes = rt.block_on(self.inner.store.read(&name)).map_err(|e| Error::Store(e.to_string()))?;
+            let bytes = self.inner.store.read_here(&name).map_err(|e| Error::Store(e.to_string()))?;
             if let Some(v) = bytes.as_deref().and_then(|b| log_vin(b)) {
                 return Ok(Some(v));
             }
@@ -394,7 +393,7 @@ impl Engine {
                     db.update_car(c)?;
                 }
             }
-            let book = self.handle()?.block_on(self.inner.judge.book(key));
+            let book = self.inner.judge.book_here(key);
             let now = now_ms();
             let mut w = records::waiting_keys(db)?;
             w.insert(
@@ -780,9 +779,8 @@ impl Engine {
         rebuild: bool,
         mut ahead: Option<crate::ahead::Read>,
     ) -> Result<Option<(u64, u64)>> {
-        let rt = self.handle()?;
         let db = &self.inner.db;
-        let Some(record) = rt.block_on(self.inner.judge.record(key, name)) else { return Ok(None) };
+        let Some(record) = self.inner.judge.record_here(key, name) else { return Ok(None) };
         if record.status == ingest::judge::Status::Waiting {
             return Ok(None);
         }
@@ -804,7 +802,7 @@ impl Engine {
             return Ok(None);
         }
         let began = Instant::now();
-        let read = |n: &str| rt.block_on(self.inner.store.read(n)).map_err(|e| Error::Store(e.to_string()));
+        let read = |n: &str| self.inner.store.read_here(n).map_err(|e| Error::Store(e.to_string()));
         let us = |t: Instant| u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX);
         let mut profile_changed = false;
         let old_samples = match &old {
@@ -1063,8 +1061,7 @@ impl Engine {
 
     /// A stored log's samples, decoded again with the car's DBC set (`None` when it is gone or can't be read).
     fn decode_samples(&self, c: &Car, name: &str) -> Result<Option<Vec<Sample>>> {
-        let rt = self.handle()?;
-        let read = |n: &str| rt.block_on(self.inner.store.read(n)).map_err(|e| Error::Store(e.to_string()));
+        let read = |n: &str| self.inner.store.read_here(n).map_err(|e| Error::Store(e.to_string()));
         let Some(bytes) = read(name)? else { return Ok(None) };
         let side: serde_json::Value =
             read(&format!("{name}.json"))?.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -1855,8 +1852,7 @@ impl Engine {
                 // keys with logs that no car claims yet (a car is made for them, or they wait)
                 for key in self.stored_keys()? {
                     if db.car_for_key(&key)?.is_none() {
-                        let rt = self.handle()?;
-                        let book = rt.block_on(self.inner.judge.book(&key));
+                        let book = self.inner.judge.book_here(&key);
                         if book.logs.values().any(|r| r.status != ingest::judge::Status::Waiting) {
                             self.car_of_key(&key)?;
                         }
@@ -2297,7 +2293,6 @@ impl Engine {
     fn look_at_car(&self, car: CarId, job: Option<&crate::jobs::JobState>, owed: &mut bool) -> Result<()> {
         let _hot = crate::hot::Keep::new(self, car);
         let db = &self.inner.db;
-        let rt = self.handle()?;
         if db.car(car)?.is_none() {
             return Ok(());
         }
@@ -2372,7 +2367,7 @@ impl Engine {
         self.look_retry_ok(car);
         let mut todo: Vec<(u64, String, String, ingest::judge::Record)> = Vec::new();
         for key in &c.vehicle_keys {
-            let book = rt.block_on(self.inner.judge.book(key));
+            let book = self.inner.judge.book_here(key);
             for (name, r) in book.logs {
                 if r.status == ingest::judge::Status::Waiting {
                     continue;
@@ -2420,8 +2415,10 @@ impl Engine {
         if job.is_some() {
             let unknown: Vec<String> = wanted.iter().filter(|w| w.2 == 0).map(|w| w.1.clone()).collect();
             if !unknown.is_empty() {
-                let sizes: std::collections::HashMap<String, u64> = rt
-                    .block_on(self.inner.store.status(&unknown, None))
+                let sizes: std::collections::HashMap<String, u64> = self
+                    .inner
+                    .store
+                    .status_here(&unknown, None)
                     .into_iter()
                     .filter_map(|(n, st)| st.length.map(|l| (n, l)))
                     .collect();

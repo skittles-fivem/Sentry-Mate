@@ -62,8 +62,7 @@ fn decode_log(
     if decoding::cancelled() {
         return Err(decoding::stopped());
     }
-    let rt = e.handle()?;
-    let read = |n: &str| rt.block_on(e.store().read(n)).map_err(|x| crate::Error::Store(x.to_string()));
+    let read = |n: &str| e.store().read_here(n).map_err(|x| crate::Error::Store(x.to_string()));
     let Some(bytes) = read(name)? else { return Ok(0) };
     let side: serde_json::Value =
         read(&format!("{name}.json"))?.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();

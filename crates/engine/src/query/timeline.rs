@@ -1205,9 +1205,8 @@ pub(crate) fn pending_spans(e: &Engine, car: CarId) -> QResult<Vec<(u64, u64)>> 
     let c = car_of(e, car)?;
     let db = e.db();
     let meta = records::meta(db, car)?;
-    let rt = e.handle()?;
     let at: Vec<(&String, Option<(u64, usize)>)> =
-        c.vehicle_keys.iter().map(|k| (k, rt.block_on(e.judge().changes(k)))).collect();
+        c.vehicle_keys.iter().map(|k| (k, e.judge().changes_here(k))).collect();
     let since = meta.newest_ms.unwrap_or(0).saturating_sub(PENDING_LOOK_MS);
     // (kept while the keys' records and the car's records of its logs stay the same)
     let extra = crate::memo::key(&(&at, since, meta.last_done_ms, meta.decoded, meta.holes));
@@ -1218,7 +1217,7 @@ pub(crate) fn pending_spans(e: &Engine, car: CarId) -> QResult<Vec<(u64, u64)>> 
             // (only the records judged from a little before the look on: a log is judged after its minute, so every
             // log whose name starts in the look is among them; answered from what the judge's own writes kept, never
             // a copy of the key's whole history, nor a hold of a key too big to mirror at every look)
-            let judged = rt.block_on(e.judge().judged_since(key, since.saturating_sub(PENDING_JUDGED_BEFORE_MS)));
+            let judged = e.judge().judged_since_here(key, since.saturating_sub(PENDING_JUDGED_BEFORE_MS));
             for (name, r) in judged {
                 if r.status == ingest::judge::Status::Waiting {
                     continue;
@@ -1332,18 +1331,16 @@ pub(crate) fn why_unknown(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
 /// Kept while the car's keys' records stay the same ([`ingest::Judge::changes`]).
 pub(crate) fn chain_gaps(e: &Engine, car: CarId) -> QResult<Vec<(u64, u64)>> {
     let c = car_of(e, car)?;
-    let rt = e.handle()?;
     let at: Vec<(&String, Option<(u64, usize)>)> =
-        c.vehicle_keys.iter().map(|k| (k, rt.block_on(e.judge().changes(k)))).collect();
+        c.vehicle_keys.iter().map(|k| (k, e.judge().changes_here(k))).collect();
     let kept = e.memo(car, "chain-gaps", crate::memo::On::Imported, crate::memo::key(&at), || chain_gaps_of(e, &c))?;
     Ok(kept.as_ref().clone())
 }
 
 fn chain_gaps_of(e: &Engine, c: &model::Car) -> QResult<Vec<(u64, u64)>> {
-    let rt = e.handle()?;
     let mut out = Vec::new();
     for key in &c.vehicle_keys {
-        let chain = rt.block_on(e.judge().chain(key));
+        let chain = e.judge().chain_here(key);
         let gaps: Vec<(u64, u64)> = chain
             .report
             .issues
@@ -1356,7 +1353,7 @@ fn chain_gaps_of(e: &Engine, c: &model::Car) -> QResult<Vec<(u64, u64)>> {
         if gaps.is_empty() {
             continue;
         }
-        let book = rt.block_on(e.judge().book(key));
+        let book = e.judge().book_here(key);
         let at: std::collections::BTreeMap<u64, u64> = book
             .logs
             .iter()

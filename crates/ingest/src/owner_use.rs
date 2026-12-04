@@ -172,41 +172,57 @@ impl Judge {
         self.read(key, |v, _| first_signed(v)).await
     }
 
+    /// [`Judge::first_signed_ms`] on this thread (a blocking one).
+    pub fn first_signed_ms_here(&self, key: &str) -> std::io::Result<Option<i64>> {
+        self.read_here(key, |v, _| first_signed(v))
+    }
+
     /// A car key's logs as the owner's choice sees them: those that failed only for being unsigned, by kind, those
     /// used on the owner's word, and the newest `max` of either (one pass over the key's records, after the one that
     /// finds its first signed log).
     pub async fn unsigned_summary(&self, key: &str, max: usize) -> std::io::Result<UnsignedSummary> {
-        self.read(key, move |v, _| {
-            let first = first_signed(v)?;
-            let mut s = UnsignedSummary { first_signed_ms: first, ..UnsignedSummary::default() };
-            let mut newest = std::collections::VecDeque::new();
-            v.for_each(|name, r| {
-                if r.override_use {
-                    s.in_use += 1;
-                } else if r.unsigned_only() {
-                    s.can_use += 1;
-                    if first.is_some_and(|f| start_of(name).is_some_and(|t| t < f)) {
-                        s.can_use_before_first_signed += 1;
-                    }
-                    *s.kinds.entry(r.unsigned_kind().unwrap_or("unknown")).or_default() += 1;
-                } else {
-                    if r.status == crate::judge::Status::Failed {
-                        s.never += 1;
-                    }
-                    return ControlFlow::Continue(());
+        self.read(key, unsigned_summary_fn(max)).await
+    }
+
+    /// [`Judge::unsigned_summary`] on this thread (a blocking one).
+    pub fn unsigned_summary_here(&self, key: &str, max: usize) -> std::io::Result<UnsignedSummary> {
+        self.read_here(key, unsigned_summary_fn(max))
+    }
+}
+
+/// What [`Judge::unsigned_summary`] reads the key's records with.
+fn unsigned_summary_fn(
+    max: usize,
+) -> impl Fn(&crate::judge::View, &ledger::Head) -> std::io::Result<UnsignedSummary> + Send + Sync + 'static {
+    move |v, _| {
+        let first = first_signed(v)?;
+        let mut s = UnsignedSummary { first_signed_ms: first, ..UnsignedSummary::default() };
+        let mut newest = std::collections::VecDeque::new();
+        v.for_each(|name, r| {
+            if r.override_use {
+                s.in_use += 1;
+            } else if r.unsigned_only() {
+                s.can_use += 1;
+                if first.is_some_and(|f| start_of(name).is_some_and(|t| t < f)) {
+                    s.can_use_before_first_signed += 1;
                 }
-                s.logs_total += 1;
-                if max > 0 {
-                    if newest.len() == max {
-                        newest.pop_front();
-                    }
-                    newest.push_back((name.to_string(), r.clone()));
+                *s.kinds.entry(r.unsigned_kind().unwrap_or("unknown")).or_default() += 1;
+            } else {
+                if r.status == crate::judge::Status::Failed {
+                    s.never += 1;
                 }
-                ControlFlow::Continue(())
-            })?;
-            s.logs = newest.into_iter().rev().collect();
-            Ok(s)
-        })
-        .await
+                return ControlFlow::Continue(());
+            }
+            s.logs_total += 1;
+            if max > 0 {
+                if newest.len() == max {
+                    newest.pop_front();
+                }
+                newest.push_back((name.to_string(), r.clone()));
+            }
+            ControlFlow::Continue(())
+        })?;
+        s.logs = newest.into_iter().rev().collect();
+        Ok(s)
     }
 }

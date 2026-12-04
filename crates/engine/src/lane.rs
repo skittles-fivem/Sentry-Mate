@@ -322,7 +322,6 @@ impl Engine {
     /// tried again a little later ([`Engine::reconcile_later`]); the rest of the look goes on.
     pub(crate) fn lane_look(&self, car: CarId) -> Result<()> {
         let db = &self.inner.db;
-        let rt = self.handle()?;
         match self.finish_dropped_keys(car, true) {
             Ok(()) => self.look_retry_ok(car),
             Err(err) => {
@@ -338,7 +337,7 @@ impl Engine {
             .unwrap_or_default();
         let mut todo: Vec<(u64, String, String)> = Vec::new();
         for key in &c.vehicle_keys {
-            let book = rt.block_on(self.inner.judge.book(key));
+            let book = self.inner.judge.book_here(key);
             for (name, r) in book.logs {
                 if r.status == ingest::judge::Status::Waiting || waiting.contains(&name) {
                     continue;

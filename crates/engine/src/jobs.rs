@@ -765,9 +765,8 @@ impl Engine {
             );
         }
         if let Some(j) = job {
-            let rt = self.handle()?;
             for (key, name) in &wanted {
-                bytes += rt.block_on(self.inner.judge.record(key, name)).and_then(|r| r.length).unwrap_or(0);
+                bytes += self.inner.judge.record_here(key, name).and_then(|r| r.length).unwrap_or(0);
             }
             // the logs passed over are counted too, and said: not failures (the change could not touch them)
             j.add_total((wanted.len() + unreadable.len()) as u64, bytes);
@@ -842,8 +841,7 @@ impl Engine {
     /// cannot be told (the log is not stored, or does not read): never noted as `false`, which would leave its
     /// positions as they were decoded through every later layout change.
     fn log_uses_internal_gps(&self, c: &model::Car, name: &str) -> Result<LogGps> {
-        let rt = self.handle()?;
-        let read = |n: &str| rt.block_on(self.inner.store.read(n));
+        let read = |n: &str| self.inner.store.read_here(n);
         let Ok(Some(bytes)) = read(name) else {
             return Ok(match read(name) {
                 Ok(None) => LogGps::NotStored,
