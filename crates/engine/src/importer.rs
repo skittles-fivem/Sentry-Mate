@@ -761,4 +761,27 @@ mod tests {
         let t = sink.resolve(1, &new_car()).unwrap().unwrap();
         assert_eq!(crate::query::all_cars(&e).unwrap(), vec![t.car]);
     }
+
+    /// A run that was stopped, or whose engine is stopping, asks for no pass working out its cars' days ahead (it
+    /// would wait on a stopping engine's queue); one that ended asks for it.
+    #[test]
+    fn a_stopped_import_asks_for_no_warm_pass() {
+        let (e, _dir) = engine();
+        let mut sink = DbSink::new(&e);
+        sink.touched.insert(7);
+        sink.stop = Some(Arc::new(AtomicBool::new(true)));
+        sink.finish();
+        assert!(!e.warm_asked(), "a stopped run asked for a pass");
+        let (e, _dir) = engine();
+        let mut sink = DbSink::new(&e);
+        sink.touched.insert(7);
+        e.stopping();
+        sink.finish();
+        assert!(!e.warm_asked(), "a run of a stopping engine asked for a pass");
+        let (e, _dir) = engine();
+        let mut sink = DbSink::new(&e);
+        sink.touched.insert(7);
+        sink.finish();
+        assert!(e.warm_asked());
+    }
 }

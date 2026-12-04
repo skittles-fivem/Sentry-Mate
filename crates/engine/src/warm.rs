@@ -85,6 +85,15 @@ impl Engine {
     }
 }
 
+#[cfg(test)]
+impl Engine {
+    /// Whether a pass runs or waits to (tests).
+    pub(crate) fn warm_asked(&self) -> bool {
+        let w = lock(&self.inner.warm);
+        w.running || w.every_car || !w.cars.is_empty()
+    }
+}
+
 /// Every car, most recently active first.
 fn every_car(e: &Engine) -> Vec<CarId> {
     let mut out = Vec::new();
@@ -125,6 +134,44 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
     use model::{Sample, Source};
+    use std::time::{Duration, Instant};
+
+    /// A runtime of the test's own, shut down without waiting on a pass that never ends (the test fails, not hangs).
+    struct Rt(Option<tokio::runtime::Runtime>);
+
+    impl Drop for Rt {
+        fn drop(&mut self) {
+            if let Some(rt) = self.0.take() {
+                rt.shutdown_timeout(Duration::from_millis(100));
+            }
+        }
+    }
+
+    /// A stopping engine's queue never drains: a pass waiting for it ends once the engine is stopping, rather than
+    /// wait on and hold the engine's stop.
+    #[test]
+    fn a_pass_waiting_for_the_queue_ends_once_the_engine_is_stopping() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = std::sync::Arc::new(v);
+        let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+        let e = Engine::new(db, ingest::Store::new(data.join("can"), v), crate::Options::default());
+        // never started (its queue drains only when told), a log waiting
+        let rt = Rt(Some(tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap()));
+        *lock(&e.inner.handle) = Some(rt.0.as_ref().unwrap().handle().clone());
+        e.inner.outstanding_add();
+        e.warm(None);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(lock(&e.inner.warm).running, "the pass waits for the queue");
+        let t = Instant::now();
+        e.stopping();
+        while lock(&e.inner.warm).running {
+            assert!(t.elapsed() < Duration::from_secs(2), "the pass did not end once the engine was stopping");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_warm_pass_keeps_the_day_parts_a_long_period_reads() {
