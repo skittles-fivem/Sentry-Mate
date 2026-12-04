@@ -289,9 +289,12 @@ A drive the Tesla API sees ends at the API's parked reading and its odometer. Wh
 reading) was more than a km below the drive's own start, the drive still stored it as its end odometer: a value that
 cannot be right, which the car's odometer series (Statistics, Mileage, Compare) then had to pass over, and before the
 series looked past single readings it left out every reading after it (a week of drives read as 0 km by odometer).
-Now such an end is not stored: the drive keeps its start odometer and its distance (from GPS where the odometer says
-nothing). An end below the start by up to a km (an odometer read in steps) is kept as before. Proof:
-`an_end_odometer_below_the_drives_own_start_is_not_stored`.
+Now the drive's readings in between tell which of the two is wrong, and that one is not stored: readings above the
+end make the end wrong, readings below the start (a start read high from a stale sample or another input) make the
+start wrong. The drive keeps the other and its distance (from GPS where the odometer says nothing). With nothing in
+between to tell, both are stored and the series weighs them against the car's other readings. An end below the start
+by up to a km (an odometer read in steps) is kept as before. Proof:
+`an_end_odometer_below_the_drives_own_start_is_not_stored`, `a_start_odometer_above_the_drives_own_readings_is_not_stored`.
 
 <a id="trust-2"></a>
 ### trust-2: a chain break fails only the log that breaks it

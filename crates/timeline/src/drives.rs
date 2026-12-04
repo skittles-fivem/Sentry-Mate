@@ -53,8 +53,9 @@ const ODOMETER_SLACK_KM: f64 = 1.0;
 /// the time between them (one bad value) is passed over for the one before it. Where the odometer was first read
 /// later than the hold time after the start, or last read earlier than that before the end (lost frames, an input
 /// that sends it late), the GPS distance of the stretch it missed is added and the odometer at that end is worked out
-/// from it; with no fixes there, the distance is what the odometer has. An end odometer more than
-/// [`ODOMETER_SLACK_KM`] below the drive's own start is not stored.
+/// from it; with no fixes there, the distance is what the odometer has. Of an end odometer more than
+/// [`ODOMETER_SLACK_KM`] below the drive's own start and that start, the one the readings in between show wrong is
+/// not stored.
 pub(crate) fn make(
     car: CarId,
     s: &[&Sample],
@@ -100,12 +101,22 @@ pub(crate) fn make(
             end_odometer_km = end_odometer_km.map(|o| o + tail);
         }
     }
-    // an end more than the slack below the drive's own start cannot be right (an API's parked reading of a moment
-    // before, a value of something else): it is not stored, so the car's odometer series never has to pass over it
-    if let (Some(a), Some(b)) = (start_odometer_km, end_odometer_km)
+    // an end more than the slack below the drive's own start: one of the two cannot be right (an API's parked reading
+    // of a moment before read as the end, a start read high from a stale sample or another input). The drive's
+    // readings in between tell which: below the start, the start is wrong; above the end, the end is. The wrong one
+    // is not stored, so the car's odometer series never has to pass over it; with nothing to tell, both are (the
+    // series weighs them against the car's other readings)
+    if let (Some(a), Some(b), Some(i), Some(j)) = (start_odometer_km, end_odometer_km, first_read, last_read)
         && b < a - ODOMETER_SLACK_KM
     {
-        end_odometer_km = None;
+        let between = || track[i + 1..j].iter().filter_map(|x| x.odometer_km);
+        let start_wrong = between().filter(|&o| o < a - ODOMETER_SLACK_KM).count();
+        let end_wrong = between().filter(|&o| o > b + ODOMETER_SLACK_KM).count();
+        if start_wrong > end_wrong {
+            start_odometer_km = None;
+        } else if end_wrong > start_wrong {
+            end_odometer_km = None;
+        }
     }
     let distance_km = by_odometer.or_else(|| gps_km(&track, params.max_gps_kmh));
     if end_ms - start_ms < params.min_drive_ms {
@@ -192,5 +203,24 @@ mod tests {
         let refs: Vec<&Sample> = s.iter().collect();
         let d = make(1, &refs, None, None, &params, &[]).unwrap();
         assert_eq!(d.end_odometer_km, Some(999.5));
+    }
+
+    #[test]
+    fn a_start_odometer_above_the_drives_own_readings_is_not_stored() {
+        let params = Params::default();
+        let s = drive(|i| 1000.0 + i as f64 * 0.1);
+        // the sample just before it read 20 km high (a stale value, another input's): the true end is kept
+        let prev = Sample { t_ms: s[0].t_ms - 5_000, odometer_km: Some(1020.0), gear: Some(Gear::P), ..s[0].clone() };
+        let refs: Vec<&Sample> = s.iter().collect();
+        let d = make(1, &refs, Some(&prev), None, &params, &[]).unwrap();
+        assert_eq!(d.start_odometer_km, None);
+        assert!(d.end_odometer_km.is_some_and(|o| (o - 1006.0).abs() < 1e-9), "{:?}", d.end_odometer_km);
+        // with nothing in between to tell, both are kept
+        let mut two = [s[0].clone(), s[60].clone()];
+        two[0].odometer_km = None;
+        let refs: Vec<&Sample> = two.iter().collect();
+        let d = make(1, &refs, Some(&prev), None, &params, &[]).unwrap();
+        assert_eq!(d.start_odometer_km, Some(1020.0));
+        assert!(d.end_odometer_km.is_some_and(|o| (o - 1006.0).abs() < 1e-9), "{:?}", d.end_odometer_km);
     }
 }
