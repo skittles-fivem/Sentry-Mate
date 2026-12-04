@@ -525,6 +525,23 @@ fn driving_efficiency_falls_back_to_the_measured_rated_consumption() {
     assert_eq!(r.driving_efficiency_pct, Some(80.0), "{r:?}");
 }
 
+#[test]
+fn driving_efficiency_leaves_out_an_imported_factor_a_car_cannot_have_as_efficiency_does() {
+    let k = kit();
+    put_drives(&k, &[live_drive(&k, D + 8 * H, 60, 100.0, Some(20.0))]);
+    let row = |k: &Kit, wh_km: f64| {
+        let mut c = k.db.car(k.car).unwrap().unwrap();
+        c.efficiency_wh_km = Some(wh_km);
+        k.db.update_car(c).unwrap();
+        let s = query::reports::statistics(&k.engine, &[k.car], "day", &day(), &Paging::first(10)).unwrap();
+        let r = s.items.into_iter().find(|r| r.drives == 1).unwrap_or_else(|| panic!("the day's row"));
+        (r.driving_efficiency_pct, r.driving_efficiency_rated_wh_per_km, r.driving_efficiency_rated_source)
+    };
+    assert_eq!(row(&k, 160.0), (Some(80.0), Some(160.0), Some("imported")));
+    // in Wh per mile by mistake, past what a car can have: none, as the Efficiency page shows none
+    assert_eq!(row(&k, 600.0), (None, None, None));
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Track thinning measures against the segment between a stretch's ends, not the endless line through them.
 

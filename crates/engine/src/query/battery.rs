@@ -926,14 +926,19 @@ fn rated_factor_unchecked(e: &Engine, c: &Car, s: &super::fleet::CarSettings, bu
 /// driving efficiency), and where it comes from: the owner's typed factor (`owner`), else an imported one stored with
 /// the car (`imported`), else the car's own measured from its energy and range readings as the Efficiency page shows
 /// it (`measured`), else its build's usable capacity over its EPA range (`vehicle_info`). Both null when none is
-/// known: never a made-up value.
+/// known: never a made-up value. Only the owner's may be outside [`FACTOR_WH_PER_KM`]; an imported one outside it
+/// gives none (the Efficiency page shows none either).
 pub(crate) fn rated_for_drives(e: &Engine, c: &Car) -> QResult<(Option<f64>, Option<&'static str>)> {
     let s = super::fleet::settings_of(e, c.id)?;
     if let Some(v) = s.efficiency_wh_per_km_override {
         return Ok((Some(v), Some("owner")));
     }
+    // an imported factor a car cannot have is no factor at all, as on the Efficiency page ([`rated_factor`])
     if let Some(v) = c.efficiency_wh_km {
-        return Ok((Some(v), Some("imported")));
+        return Ok(match sane_factor(Some(v)) {
+            Some(v) => (Some(v), Some("imported")),
+            None => (None, None),
+        });
     }
     let buffer = recent_packs_newest_buffer(e, c)?;
     if let Some(v) = sane_factor(own_factor(e, c, buffer)?.rated) {
