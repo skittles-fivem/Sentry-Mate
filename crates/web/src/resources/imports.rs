@@ -1501,9 +1501,10 @@ async fn start(
                     im::report_json(&done.report, &done.cars, &pairs, true)
                 })
             };
-            // stopped, or cut by the server stopping: the job stays `importing`, which the next start makes `ready`
-            // (interrupted), never `failed`
-            if live.stop.load(Ordering::Relaxed) || e.is_stopping() {
+            // cut by its stop or the server stopping, between two batches with rows left: the job stays `importing`,
+            // which the next start makes `ready` (interrupted), never `failed`. A run that ended (its last batch
+            // written before the stop came) is saved `done` as any: thrown away, it would be run again for nothing
+            if r.is_err() && (live.stop.load(Ordering::Relaxed) || e.is_stopping()) {
                 all2.lock().live.remove(&id2);
                 return;
             }
@@ -1559,8 +1560,10 @@ fn start_can(app: &AppState, all: &Imports, e: Arc<Engine>, mut j: Job) -> ApiRe
         let r = can::guarded(|| open().map_err(can::CanImportError::from).and_then(|r| can::run(&e, r, &pass)));
         let _ = std::fs::remove_dir_all(spool_of(&app2, &id2));
         // stopped, or cut by the server stopping (its engine no longer stores nor decodes): the job stays `importing`,
-        // which the next start makes `ready` (interrupted), never `failed`
-        if live.stop.load(Ordering::Relaxed) || e.is_stopping() {
+        // which the next start makes `ready` (interrupted), never `failed`. A run that ended before the stop came is
+        // saved `done` as any, unless it was discarded
+        let stopped = live.stop.load(Ordering::Relaxed) || e.is_stopping();
+        if stopped && (r.is_err() || !all2.lock().jobs.contains_key(&id2)) {
             // discarded: its folder went with it (unless the spool came back meanwhile: then it goes now)
             if !all2.lock().jobs.contains_key(&id2) {
                 let _ = std::fs::remove_dir(folder(&app2, &id2));
