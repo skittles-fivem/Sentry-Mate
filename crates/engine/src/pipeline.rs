@@ -3204,16 +3204,11 @@ fn clear(s: &mut Sample, field: &str) {
     }
 }
 
-/// Values whose SMO reading beats a newer API one for a minute: the API's times lag behind the car. (For `soc` this
-/// orders the API inputs among themselves; the screen's figure over theirs is [`soc_takes`].)
-const FAST_FIELDS: &[&str] =
-    &["lat", "lon", "gps_accuracy_m", "elevation_m", "speed_kmh", "gear", "battery_power_kw", "soc"];
-
-/// How long an SMO value of a fast field beats a newer API value (ms).
-const SMO_FAST_WINS_MS: u64 = 60_000;
+/// (shared with the Overview's live values: [`crate::rank`])
+pub(crate) use crate::rank::SOC_FALLBACK_AFTER_MS;
 
 /// Whether `input`'s value of `field` recorded at `t` replaces the kept one (the inputs winning in `order`, the
-/// car's).
+/// car's): [`crate::rank::takes`].
 fn newer(
     field: &str,
     t: u64,
@@ -3222,41 +3217,11 @@ fn newer(
     from: &std::collections::BTreeMap<String, Input>,
     order: &model::SourceOrder,
 ) -> bool {
-    let Some(&kept) = at.get(field) else { return true };
-    let kept_from = from.get(field).copied().unwrap_or(Input::Smo);
-    if kept_from != input && FAST_FIELDS.contains(&field) {
-        // the input that wins (in the car's order: by default SMO over the APIs, the Tesla API over TeslaFi) keeps its
-        // value a minute
-        return if order.rank(input) < order.rank(kept_from) {
-            t.saturating_add(SMO_FAST_WINS_MS) >= kept
-        } else {
-            t > kept.saturating_add(SMO_FAST_WINS_MS)
-        };
-    }
-    t >= kept
+    let kept = at.get(field).map(|&k| (k, from.get(field).copied().unwrap_or(Input::Smo)));
+    crate::rank::takes(field, t, input, kept, order)
 }
 
-/// A battery % from a source lower in [`soc_rank`] is shown only once the higher one has sent none for this long
-/// (ms): the car's screen figure stays while it comes, and an API's `battery_level` (which can be minutes old, or
-/// another input's figure sent again with a new time) does not flip it.
-pub(crate) const SOC_FALLBACK_AFTER_MS: u64 = 600_000;
-
-/// The rank of a battery % from `input` with this basis: 0 the car's screen figure on CAN (SMO), 1 an API input's
-/// `battery_level` (the Tesla API, TeslaFi, local TeslaMate: the car's own figure as it reports it), 2 Sentry Mate's
-/// estimate (the pack's energy, the rated range), which is never shown.
-fn soc_rank(input: Input, basis: Option<model::SocBasis>) -> u8 {
-    match (input, basis) {
-        (_, Some(b)) if b.is_estimate() => 2,
-        (Input::Smo, _) => 0,
-        _ => 1,
-    }
-}
-
-/// Whether the car's battery % from `input` recorded at `t` replaces the Now's (`to`): from the same rank the newer
-/// one (among the API inputs, the car's `source_order` as for any value); from a higher rank once it is no more than
-/// [`SOC_FALLBACK_AFTER_MS`] older than the kept one; from a lower rank only once it is more than that newer (the
-/// higher source has sent nothing for that long). Never by what came last alone, so inputs that come in turn do not
-/// flip it.
+/// Whether the car's battery % from `input` recorded at `t` replaces the Now's (`to`): [`crate::rank::soc_takes`].
 fn soc_takes(
     to: &Sample,
     t: u64,
@@ -3265,19 +3230,8 @@ fn soc_takes(
     from: &std::collections::BTreeMap<String, Input>,
     order: &model::SourceOrder,
 ) -> bool {
-    let (Some(_), Some(&kept_t)) = (to.soc, at.get("soc")) else { return true };
-    let kept_from = from.get("soc").copied().unwrap_or(Input::Smo);
-    let (new, kept) = (soc_rank(input, None), soc_rank(kept_from, to.soc_basis));
-    if kept == 2 {
-        // (an estimate a Now kept from before: any figure of the car's replaces it)
-        return true;
-    }
-    match new.cmp(&kept) {
-        std::cmp::Ordering::Equal if new == 0 => t >= kept_t,
-        std::cmp::Ordering::Equal => newer("soc", t, input, at, from, order),
-        std::cmp::Ordering::Less => t.saturating_add(SOC_FALLBACK_AFTER_MS) >= kept_t,
-        std::cmp::Ordering::Greater => t > kept_t.saturating_add(SOC_FALLBACK_AFTER_MS),
-    }
+    let kept = to.soc.and(at.get("soc")).map(|&k| (k, from.get("soc").copied().unwrap_or(Input::Smo), to.soc_basis));
+    crate::rank::soc_takes(t, input, kept, order)
 }
 
 /// Each value of `s` that is there and newer over `to`, noting when it was recorded in `at` (field name → ms) and

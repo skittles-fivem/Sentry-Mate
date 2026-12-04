@@ -62,6 +62,7 @@ pub mod live;
 pub mod live_can;
 mod live_gps;
 mod pipeline;
+mod rank;
 pub use pipeline::NEW_CAR_NAME;
 mod hot;
 mod memo;
