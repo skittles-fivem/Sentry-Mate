@@ -671,7 +671,7 @@ impl Engine {
             first = false;
             let d = job.days[job.next];
             self.rezone_day(input, car, fz, tz, &key, &mut job, d)?;
-        };
+        }
         if !job.small_done {
             self.rezone_small(input, car, fz, tz, &mut job)?;
             job.small_done = true;

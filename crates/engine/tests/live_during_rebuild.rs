@@ -723,9 +723,9 @@ fn restart_mid_catch_up_is_idempotent() {
     });
 }
 
-/// A span of stored API data to the end of time (as a full rebuild's switch notes one) rebuilt in pieces cut at the
-/// car's cut points gives the history the whole span gives (the drive across midnight that cutting at midnight split
-/// stays one drive).
+/// A span of stored API data to the end of time (as a full rebuild's switch notes one) built in slices of about a day,
+/// each ending at a settled point of what it built, gives the history the whole span gives (the drive across midnight
+/// that cutting at midnight split stays one drive).
 #[test]
 fn long_api_span_rebuilt_at_cut_points_same_history() {
     let history = |whole: bool| -> (u64, serde_json::Value, serde_json::Value) {
@@ -754,30 +754,23 @@ fn long_api_span_rebuilt_at_cut_points_same_history() {
             e.api_build_for_tests(car);
             e.idle().await;
             let pieces = e.noted_spans_for_tests() - before;
-            // each piece that ends at a cut point rebuilds past it to the bound after it, as a log's window goes (the
-            // cut point is the history's before the span was built: its data may take it away), never on to the
-            // newest data (the car is held for that piece's window, not for the rest of the span), and the piece
-            // after it starts its window there (the data here leaves it a cut point)
+            // each slice that ends before the window's end built past that end (its settled point is one of what it
+            // built, never the history's before), never on to the newest data (the car is held for that slice, not for
+            // the rest of the span), and the next piece starts there
             let windows = e.noted_windows_for_tests();
             e.noted_windows_keep_for_tests(false);
             assert_eq!(windows.len() as u64, pieces, "{windows:?}");
             if !whole {
-                assert!(
-                    windows.iter().any(|((_, _, at_cut), _)| *at_cut),
-                    "no piece ended at a cut point: {windows:?}"
-                );
-                for (i, &((a, done_to, at_cut), (from, to))) in windows.iter().enumerate() {
-                    if at_cut {
-                        assert!(to > done_to, "piece {i}'s window ended at its cut point: {windows:?}");
-                        if let Some(&((_, next_end, _), _)) = windows.get(i + 1) {
-                            assert!(to < next_end, "piece {i}'s window ran on past the next piece: {windows:?}");
-                        }
+                assert!(windows.iter().any(|((_, _, sliced), _)| *sliced), "the span was never sliced: {windows:?}");
+                for (i, &((a, end, sliced), (_, to))) in windows.iter().enumerate() {
+                    if sliced {
+                        assert!(to > end, "slice {i} built no further than its end: {windows:?}");
+                        assert!(to < u64::MAX, "slice {i} built on to the newest data: {windows:?}");
                     }
-                    if let Some(&((_, prev_end, prev_cut), _)) = i.checked_sub(1).map(|p| &windows[p])
-                        && prev_cut
-                        && prev_end == a
+                    if let Some(&((_, prev_end, prev_sliced), _)) = i.checked_sub(1).map(|p| &windows[p])
+                        && prev_sliced
                     {
-                        assert_eq!(from, a, "piece {i}'s window reached back past its cut point: {windows:?}");
+                        assert_eq!(a, prev_end, "piece {i} did not start where the slice before it ended: {windows:?}");
                     }
                 }
             }
