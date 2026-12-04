@@ -227,3 +227,37 @@ fn a_backup_restores_everything_with_the_same_vault_only() {
 fn damaged<T: std::fmt::Debug>(r: db::Result<T>) {
     assert!(matches!(r, Err(Error::Damaged { .. })), "expected damage, got {r:?}");
 }
+
+/// A car's last activity from its points' writes, held: the fleet keeps what it had until the hold writes it (once,
+/// the newest of them), and a hold dropped unwritten writes it then; a car looked up once is still found gone once
+/// removed, and an id never given is no car.
+#[test]
+fn held_activity_is_written_once_and_removed_cars_stay_gone() {
+    let t = test_db(Options::default());
+    let a = t.db.create_car(new_car("Model Y", &["key-a"])).unwrap().id;
+    let activity = |db: &db::Db| db.entry(a).unwrap().unwrap().summary.last_activity_ms;
+    t.db.write_points(a, Source::Live, DAY0, DAY0 + H, &samples(DAY0, 10)).unwrap();
+    assert_eq!(activity(&t.db), Some(DAY0 + 9_000));
+    let hold = t.db.hold_bumps(a);
+    for m in 1..5u64 {
+        let at = DAY0 + m * 60_000;
+        t.db.write_points(a, Source::Live, at, at + 60_000, &samples(at, 10)).unwrap();
+    }
+    assert_eq!(activity(&t.db), Some(DAY0 + 9_000), "written before the hold's write");
+    hold.write().unwrap();
+    assert_eq!(activity(&t.db), Some(DAY0 + 4 * 60_000 + 9_000));
+    let at = DAY0 + 10 * 60_000;
+    t.db.write_points(a, Source::Live, at, at + 60_000, &samples(at, 10)).unwrap();
+    drop(hold);
+    assert_eq!(activity(&t.db), Some(at + 9_000), "dropped unwritten");
+    // not held any more: written at once
+    let at = DAY0 + 20 * 60_000;
+    t.db.write_points(a, Source::Live, at, at + 60_000, &samples(at, 10)).unwrap();
+    assert_eq!(activity(&t.db), Some(at + 9_000));
+    // a car the db has used, removed: no such car from then on
+    assert_eq!(t.db.read_points::<Sample>(a, Source::Live, DAY0, DAY0 + DAY_MS).unwrap().len(), 70);
+    assert!(t.db.remove_car(a).unwrap());
+    assert!(matches!(t.db.read_points::<Sample>(a, Source::Live, DAY0, DAY0 + DAY_MS), Err(Error::NoSuchCar(_))));
+    assert!(matches!(t.db.write_points(a, Source::Live, DAY0, DAY0 + H, &samples(DAY0, 1)), Err(Error::NoSuchCar(_))));
+    assert!(matches!(t.db.get::<Drive>(a + 100, 1), Err(Error::NoSuchCar(_))));
+}

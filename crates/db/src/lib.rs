@@ -319,6 +319,52 @@ struct Inner {
     tables_read: AtomicU64,
     /// The cars' files found damaged since the db was opened ([`Db::damaged`]).
     damaged: Mutex<BTreeMap<String, DamagedFile>>,
+    /// The cars whose summary's last activity from their points' writes is held ([`Db::hold_bumps`]): how many
+    /// hold it, and the newest activity held.
+    bumps_held: Mutex<HashMap<CarId, (u32, Option<u64>)>>,
+}
+
+/// A car's last activity from its points' writes held in memory ([`Db::hold_bumps`]), written by
+/// [`BumpHold::write`] or as it is dropped.
+pub struct BumpHold {
+    db: Db,
+    car: CarId,
+}
+
+impl BumpHold {
+    /// Writes the activity held to the car's summary (one commit of the fleet for all the writes since the last), and
+    /// holds on.
+    pub fn write(&self) -> Result<()> {
+        let at = match lock(&self.db.inner.bumps_held)?.get_mut(&self.car) {
+            Some(h) => h.1.take(),
+            None => None,
+        };
+        match at {
+            Some(at) => self.db.bump(self.car, &Tally::default(), Some(at)),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for BumpHold {
+    fn drop(&mut self) {
+        let at = {
+            let mut m = self.db.inner.bumps_held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match m.get_mut(&self.car) {
+                Some(h) if h.0 > 1 => {
+                    h.0 -= 1;
+                    None
+                }
+                Some(_) => m.remove(&self.car).and_then(|h| h.1),
+                None => None,
+            }
+        };
+        // (what was not written yet: written now, an error left for the next write of the car to make good, as a
+        // crash between a write and its summary would)
+        if let Some(at) = at {
+            let _ = self.db.bump(self.car, &Tally::default(), Some(at));
+        }
+    }
 }
 
 /// A file of a car that was found damaged when something read it ([`Db::damaged`]).
@@ -428,6 +474,7 @@ impl Db {
                 cars,
                 tables_read: AtomicU64::new(0),
                 damaged: Mutex::new(BTreeMap::new()),
+                bumps_held: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -604,12 +651,38 @@ impl Db {
         f.commit(&self.inner.ctx, FleetOp::Put(Box::new(e)))
     }
 
+    /// Holds the car's last activity from its points' writes ([`Db::write_points`]) in memory until the hold's
+    /// [`BumpHold::write`] or its end, so a run of writes commits the fleet once rather than once each (the fleet's
+    /// lock is shared by every car). Anything else of the summary is written as before.
+    pub fn hold_bumps(&self, car: CarId) -> BumpHold {
+        let mut m = self.inner.bumps_held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        m.entry(car).or_insert((0, None)).0 += 1;
+        BumpHold { db: self.clone(), car }
+    }
+
+    /// The car's last activity moved forward to a point written at `at_ms`, or held ([`Db::hold_bumps`]).
+    fn bump_points(&self, car: CarId, at_ms: u64) -> Result<()> {
+        if let Some(h) = lock(&self.inner.bumps_held)?.get_mut(&car) {
+            h.1 = h.1.max(Some(at_ms));
+            return Ok(());
+        }
+        self.bump(car, &Tally::default(), Some(at_ms))
+    }
+
     /// Runs `f` on a car under its lock. A failed write forgets the car's memory, so the next use reads the disk.
+    /// Whether the car is there is looked up in the fleet once per opening of the car (not under the fleet's lock on
+    /// every use, which every car shares): a car removed is marked so in its slot ([`CarData::removed`]).
     fn with_car<R>(&self, car: CarId, f: impl FnOnce(&Db, &mut CarData, &Path) -> Result<R>) -> Result<R> {
         let slot = self.inner.cars.get(car);
         let mut data = slot.lock();
-        if data.removed || !lock(&self.inner.fleet)?.state.contains(car) {
+        if data.removed {
             return Err(Error::NoSuchCar(car));
+        }
+        if !data.known {
+            if !lock(&self.inner.fleet)?.state.contains(car) {
+                return Err(Error::NoSuchCar(car));
+            }
+            data.known = true;
         }
         let dir = self.car_dir(car);
         let r = f(self, &mut data, &dir);
@@ -946,7 +1019,7 @@ impl Db {
                 }
             }
             match points.last() {
-                Some(p) => db.bump(car, &Tally::default(), Some(p.t_ms())),
+                Some(p) => db.bump_points(car, p.t_ms()),
                 None => Ok(()),
             }
         });

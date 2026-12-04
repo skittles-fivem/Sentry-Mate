@@ -37,6 +37,9 @@ pub(crate) struct CarData {
     meta: Option<Meta>,
     /// The car was removed while someone waited for it.
     pub removed: bool,
+    /// The fleet was found to have the car (looked at once per opening of the car: a car leaves the fleet only as
+    /// it is removed, which marks it `removed`).
+    pub known: bool,
 }
 
 impl CarData {

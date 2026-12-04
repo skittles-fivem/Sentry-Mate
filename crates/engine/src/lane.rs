@@ -476,6 +476,8 @@ impl Engine {
             let held = self.lock_live(car, &l);
             let _by = self.held_by(car, if bulk { "a CAN import's logs" } else { "its new logs" });
             let _hot = crate::hot::Keep::new(self, car);
+            // (the car's last activity from its samples' writes: one commit of the fleet per hold)
+            let bumps = db.hold_bumps(car);
             let since = std::time::Instant::now();
             let mut spans = Vec::new();
             while let Some(t) = batch.get(i) {
@@ -542,6 +544,10 @@ impl Engine {
                 self.failed(&err);
                 retry = true;
             }
+            if let Err(err) = bumps.write() {
+                self.failed(&err.into());
+            }
+            drop(bumps);
             drop(held);
         }
         if look {
