@@ -17,7 +17,8 @@ use web::testkit::{ADMIN_PASSWORD, Client, TestServer};
 struct Kit {
     s: TestServer,
     car: CarId,
-    _engine: Engine,
+    engine: Engine,
+    imports: Arc<web::resources::imports::Imports>,
     _dir: tempfile::TempDir,
 }
 
@@ -62,9 +63,10 @@ async fn kit() -> Kit {
     engine.start().unwrap();
     let (e2, d2) = (engine.clone(), db.clone());
     let imports = Arc::new(web::resources::imports::Imports::new());
+    let i2 = imports.clone();
     let s =
         TestServer::start_with(move |b| b.cars(Arc::new(EngineCars(d2))).service(Arc::new(e2)).service(imports)).await;
-    Kit { s, car: car.id, _engine: engine, _dir: dir }
+    Kit { s, car: car.id, engine, imports: i2, _dir: dir }
 }
 
 async fn upload(c: &mut Client, name: &str, bytes: &[u8]) -> String {
@@ -581,7 +583,7 @@ async fn a_lot_is_suggested_the_one_car_its_odometer_fits_and_never_assigned() {
     let all = admin.get("/api/v1/import-holds").await.json();
     assert!(all["items"].as_array().unwrap().iter().all(|h| h["suggest"].is_null()), "no car fits yet: {all}");
     // a car of its own whose last drive, a few days before January, ended a little below the older car's odometer
-    let db = k._engine.db();
+    let db = k.engine.db();
     let mut d = db.list::<model::Drive>(k.car, &db::Query::default().limit(1)).unwrap().items.remove(0);
     let old = all["items"].as_array().unwrap().iter().find(|h| h["name"] == "Old Car").unwrap().clone();
     let (lo, first) = (old["odometer_km"][0].as_f64().unwrap(), old["first_ms"].as_u64().unwrap());
@@ -684,4 +686,86 @@ async fn a_lot_is_suggested_the_one_car_its_odometer_fits_and_never_assigned() {
     );
     assert_eq!(lot(&old_hold)["status"], "waiting", "{after}");
     let _ = holds;
+}
+
+/// Rows without a VIN matched `new` whose run was cut by a stop once it made their car: they go on that car again
+/// (or are left out), never set to wait for a car nor matched to another car here (they would then be on both).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows_without_a_vin_whose_cut_run_made_their_car_go_on_no_other_car() {
+    let k = kit().await;
+    let here = format!("c{}", k.car);
+    let mut admin = k.s.admin().await;
+    // January: an older car (made-up) without its VIN, a new id each day; February: the car here
+    let mut old = tf::Gen::new(tf::VIN2);
+    old.odo_mi = 90_000.0;
+    for d in 1..=3 {
+        old.day(chrono::NaiveDate::from_ymd_opt(2023, 1, d).unwrap());
+    }
+    let jan = retag(&old.take_csv(), |l| format!("77{}", &l.split(',').nth(1).unwrap()[8..10]), "Old Car");
+    let mut g = tf::Gen::new(tf::VIN1);
+    g.day(chrono::NaiveDate::from_ymd_opt(2023, 2, 19).unwrap());
+    let feb = g.take_csv();
+    let mut z = import::zip::ManagerZip::new(Vec::new());
+    z.entry("TeslaFi12023.csv", jan.as_bytes()).unwrap();
+    z.entry("TeslaFi22023.csv", feb.as_bytes()).unwrap();
+    let zip = z.finish().unwrap();
+    let id = upload(&mut admin, "teslafi.zip", &zip).await;
+    wait_for(&mut admin, &id, "ready").await;
+    let cars = admin.get(&format!("/api/v1/imports/{id}/cars")).await.json();
+    let items = cars["items"].as_array().unwrap();
+    let pick = |w: bool| items.iter().find(|c| c["needs_car"] == json!(w)).unwrap()["tm_car"].clone();
+    let (waits, mine) = (pick(true), pick(false));
+    let put = |items: Value| (format!("/api/v1/imports/{id}/cars"), json!({ "items": items }));
+    let (p, b) = put(json!([{ "tm_car": waits, "match": "new" }]));
+    let r = admin.put(&p, b).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+
+    // each batch waits a second: the stop lands once the new car is made
+    k.engine.import_batch_pause_for_tests(1000);
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let mut made = None;
+    for _ in 0..600 {
+        made = engine::query::all_cars(&k.engine).unwrap().into_iter().find(|c| *c != k.car);
+        if made.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let made = made.expect("the run made no car");
+    assert_eq!(k.imports.stop_all(), 1);
+    for _ in 0..200 {
+        if k.imports.running() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(k.imports.running(), 0, "the run stopped");
+    k.engine.import_batch_pause_for_tests(0);
+    // as after a restart: the cut job is ready again
+    k.imports.forget_jobs();
+    assert_eq!(admin.get(&format!("/api/v1/imports/{id}")).await.json()["status"], "ready");
+
+    // set to wait for a car
+    let (p, b) = put(json!([{ "tm_car": waits, "match": "needs_car" }]));
+    let r = admin.put(&p, b).await;
+    assert_eq!((r.status, r.code()), (422, Some("invalid".into())), "{}", r.text());
+    // matched to the car here, the car's own rows left out
+    let (p, b) = put(json!([{ "tm_car": mine, "match": "leave_out" }, { "tm_car": waits, "match": here }]));
+    let r = admin.put(&p, b).await;
+    assert_eq!((r.status, r.code()), (422, Some("invalid".into())), "{}", r.text());
+    // matched to the car it made, as `new` would
+    let (p, b) = put(json!([{ "tm_car": waits, "match": format!("c{made}") }]));
+    let r = admin.put(&p, b).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    wait_for(&mut admin, &id, "done").await;
+    let mut all = engine::query::all_cars(&k.engine).unwrap();
+    all.sort_unstable();
+    let mut want = vec![k.car, made];
+    want.sort_unstable();
+    assert_eq!(all, want);
+    let d = admin.get(&format!("/api/v1/cars/c{made}/drives?limit=50")).await.json();
+    assert_eq!(d["items"].as_array().unwrap().len(), 6, "{d}");
 }

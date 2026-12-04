@@ -1287,12 +1287,13 @@ fn twice_matched(app: &AppState, j: &Job) -> Option<(String, i64, i64)> {
     None
 }
 
-/// An imported car an earlier run of this import made a car for (cut part way) but now matched to another car here,
-/// `(imported car, made car, matched car)`, if any: its rows would be on both cars.
+/// An imported car an earlier run of this import made a car for (cut part way) but now matched to another car here
+/// or set to wait for a car (rows without a VIN), `(imported car, made car, its match)`, if any: its rows would be on
+/// both cars. Only `new`, left out or the made car itself go on (a car joined to another can't be matched again).
 fn made_elsewhere(app: &AppState, j: &Job) -> Option<(i64, String, String)> {
-    j.cars.iter().filter(|c| !c.car.needs_car).find_map(|c| {
+    j.cars.iter().find_map(|c| {
         let made = crate::ids::car(made_car(app, j, c.car.tm_car)?);
-        let to = matched_car(c.matched.as_deref()).filter(|m| *m != made)?;
+        let to = c.matched.as_deref().filter(|m| !matches!(*m, "new" | "leave_out" | WITH) && *m != made)?;
         Some((c.car.tm_car, made, to.to_string()))
     })
 }
@@ -1510,11 +1511,12 @@ async fn start(
             ));
         }
         if let Some((tm, made, to)) = made_elsewhere(app, &j) {
+            let to = if to == NEEDS_CAR { "set to wait for a car".to_string() } else { format!("matched to car {to}") };
             return Err(ApiError::conflict(
                 "cars_unmatched",
                 format!(
-                    "Imported car {tm} is matched to car {to} but already has rows on car {made}, made by a stopped \
-                     run: match it new or leave it out."
+                    "Imported car {tm} is {to} but already has rows on car {made}, made by a stopped run: match it \
+                     new or leave it out."
                 ),
             ));
         }
