@@ -291,12 +291,15 @@ cannot be right, which the car's odometer series (Statistics, Mileage, Compare) 
 series looked past single readings it left out every reading after it (a week of drives read as 0 km by odometer).
 Now the drive's readings in between tell which of the two is wrong, and that one is not stored: readings above the
 end make the end wrong, readings below the start (a start read high from a stale sample or another input) make the
-start wrong. The wrong one gives way to the drive's nearest reading that agrees with the other: a wrong start to the
-first reading after it that is below it and not above the end, a wrong end to the last reading before it that is
-above it and not below the start. The drive keeps its distance (from GPS where the odometer says nothing). With
-nothing in between to tell, both are stored and the series weighs them against the car's other readings. An end below the start
-by up to a km (an odometer read in steps) is kept as before. Proof:
-`an_end_odometer_below_the_drives_own_start_gives_way_to_its_last_true_reading`, `a_start_odometer_above_the_drives_own_readings_gives_way_to_its_first_true_reading`.
+start wrong. The wrong one gives way to the drive's reading in between nearest to it that the other end reaches,
+taking the readings one by one from that end, each never going back by more than a km and no further on than the
+car could have driven since the one before it: a wrong end to the last reading the start reaches, a wrong start to
+the first reading the end reaches back. A stray reading in between (a stale high value before the end, a 0 after
+the start) is passed over and never stored as an end. The drive keeps its distance (from GPS where the odometer says
+nothing). With nothing in between to tell, or no reading in between that the trusted end reaches, both are stored
+and the series weighs them against the car's other readings. An end below the start by up to a km (an odometer read
+in steps) is kept as before. Proof:
+`an_end_odometer_below_the_drives_own_start_gives_way_to_its_last_true_reading`, `a_start_odometer_above_the_drives_own_readings_gives_way_to_its_first_true_reading`, `a_stray_reading_in_between_is_never_taken_for_a_drives_wrong_end`.
 
 <a id="trust-2"></a>
 ### trust-2: a chain break fails only the log that breaks it

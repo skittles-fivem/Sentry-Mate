@@ -39,7 +39,8 @@ use serde::{Deserialize, Serialize};
 /// 8: the local TeslaMate's battery % the same as the one it sent before is no new reading
 /// ([`crate::sample::drop_carried_soc`]: older samples carried it with a new time).
 /// 9: of a drive's end odometer more than a km below its own start and the start, the one its readings in between
-/// show wrong is not stored but gives way to the nearest of them that agrees with the other (`drives::make`).
+/// show wrong is not stored but gives way to the nearest of them the other reaches one reading at a time, a stray
+/// reading in between passed over (`drives::make`).
 pub const RULES_VERSION: u32 = 9;
 
 /// A drive's id: the car in the high 32 bits, its start (s since 1970) in the low ones. The same drive rebuilt keeps
