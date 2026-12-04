@@ -19,12 +19,16 @@ pub(crate) enum On {
     Imported,
     /// Everything of the car, and the places and settings.
     All,
+    /// The car's charges and charge points (and its record), and the places and settings: not its samples, drives
+    /// or states, so a car streaming live keeps what rests on its charges alone.
+    Charges,
 }
 
 fn key_of(v: Version, on: On) -> (u64, u64, u64) {
     match on {
         On::Imported => (0, v.imported, 0),
         On::All => (v.live, v.imported, v.shared),
+        On::Charges => (v.charges, 0, v.shared),
     }
 }
 
@@ -40,14 +44,21 @@ pub(crate) struct Memo {
     /// from [`Self::stamped`] so a car with years of them never pushes out the day parts.
     grouped: Mutex<Grouped>,
     /// Answers kept by the car's version and, once that moved on, by a stamp of what they were made from.
-    answers: Mutex<HashMap<(CarId, &'static str, u64), Answer>>,
+    answers: Mutex<Answers>,
+}
+
+/// The answers kept, and how many bytes they take in all (as each was told when kept).
+#[derive(Default)]
+struct Answers {
+    map: HashMap<(CarId, &'static str, u64), Answer>,
+    bytes: usize,
 }
 
 /// Stamped parts kept at most; past it the oldest half goes.
 const MAX_STAMPED: usize = 8192;
 
 /// Cars' groups of parts kept at most (one per car and name: enough for 256 cars).
-const MAX_GROUPS: usize = 256;
+pub(crate) const MAX_GROUPS: usize = 256;
 
 /// Bytes the groups of parts may hold in all (about 1 MiB a car for 256 cars: some 400 DC sessions each, or 100,000
 /// sessions over a few cars); past it the groups used longest ago go first, the one just used last.
@@ -67,16 +78,21 @@ struct Grouped {
 }
 
 /// An answer kept: the car's version (and `extra`) it was made at, the stamp of what it was made from, when it was
-/// last used, and the answer.
+/// last used, about how many bytes it takes, and the answer.
 struct Answer {
     at: (u64, u64, u64),
     stamp: u64,
     tick: u64,
+    bytes: usize,
     value: Arc<dyn Any + Send + Sync>,
 }
 
-/// Answers kept at most; past it the oldest half goes.
+/// Answers kept at most; past it the one used longest ago goes.
 const MAX_ANSWERS: usize = 1024;
+
+/// Bytes the answers kept may take in all (each as its maker counts it, parts it shares with other entries counted
+/// in full); past it the answers used longest ago go first. An answer bigger than this alone is not kept.
+pub(crate) const MAX_ANSWER_BYTES: usize = 48 << 20;
 
 impl Memo {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(CarId, &'static str, u64), Slot>> {
@@ -147,7 +163,14 @@ impl Engine {
         let m = &self.inner.memo;
         m.stamped.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         *m.grouped.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Grouped::default();
-        m.answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        *m.answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Answers::default();
+    }
+
+    /// How many answers are kept and the bytes they take ([`MAX_ANSWER_BYTES`]).
+    #[cfg(test)]
+    pub(crate) fn answers_kept(&self) -> (usize, usize) {
+        let a = self.inner.memo.answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (a.map.len(), a.bytes)
     }
 
     /// Keeps `v` under `(car, name, key)` with `stamp` ([`Self::stamped`]).
@@ -236,7 +259,8 @@ impl Engine {
 
     /// An answer kept while the car's data that `on` names (and `extra`) stays the same, as [`Self::memo`]; once that
     /// moved on, `stamp()` works out a key of what the answer is made from (and what `make` needs), and the kept
-    /// answer still serves while that key is the same. Else `make` makes it again from what `stamp` gave.
+    /// answer still serves while that key is the same. Else `make` makes it again from what `stamp` gave, with about
+    /// how many bytes it takes: past [`MAX_ANSWERS`] answers or [`MAX_ANSWER_BYTES`] the ones used longest ago go.
     pub(crate) fn kept_answer<T, S, E>(
         &self,
         car: CarId,
@@ -244,7 +268,7 @@ impl Engine {
         on: On,
         extra: u64,
         stamp: impl FnOnce() -> Result<(u64, S), E>,
-        make: impl FnOnce(S) -> Result<T, E>,
+        make: impl FnOnce(S) -> Result<(T, usize), E>,
     ) -> Result<Arc<T>, E>
     where
         T: Send + Sync + 'static,
@@ -254,7 +278,7 @@ impl Engine {
         let k = (car, name, extra);
         let lock = || m.answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let tick = || m.tick.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Some(a) = lock().get_mut(&k)
+        if let Some(a) = lock().map.get_mut(&k)
             && a.at == at
             && let Ok(t) = a.value.clone().downcast::<T>()
         {
@@ -262,23 +286,32 @@ impl Engine {
             return Ok(t);
         }
         let (st, s) = stamp()?;
-        if let Some(a) = lock().get_mut(&k)
+        if let Some(a) = lock().map.get_mut(&k)
             && a.stamp == st
             && let Ok(t) = a.value.clone().downcast::<T>()
         {
             (a.at, a.tick) = (at, tick());
             return Ok(t);
         }
-        let t = Arc::new(make(s)?);
+        let (t, bytes) = make(s)?;
+        let t = Arc::new(t);
         let tick = tick();
-        let mut map = lock();
-        if map.len() >= MAX_ANSWERS {
-            let mut ticks: Vec<u64> = map.values().map(|a| a.tick).collect();
-            ticks.sort_unstable();
-            let cut = ticks[ticks.len() / 2];
-            map.retain(|_, a| a.tick > cut);
+        let mut guard = lock();
+        let answers = &mut *guard;
+        if let Some(old) = answers.map.remove(&k) {
+            answers.bytes -= old.bytes;
         }
-        map.insert(k, Answer { at, stamp: st, tick, value: t.clone() });
+        if bytes > MAX_ANSWER_BYTES {
+            return Ok(t);
+        }
+        while answers.map.len() >= MAX_ANSWERS || answers.bytes + bytes > MAX_ANSWER_BYTES {
+            let Some(oldest) = answers.map.iter().min_by_key(|(_, a)| a.tick).map(|(k, _)| *k) else { break };
+            if let Some(gone) = answers.map.remove(&oldest) {
+                answers.bytes -= gone.bytes;
+            }
+        }
+        answers.bytes += bytes;
+        answers.map.insert(k, Answer { at, stamp: st, tick, bytes, value: t.clone() });
         Ok(t)
     }
 }

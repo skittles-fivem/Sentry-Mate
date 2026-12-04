@@ -259,18 +259,28 @@ pub struct Version {
     pub imported: u64,
     /// The places and the server's settings (every car's answers name places).
     pub shared: u64,
+    /// The car's charges and charge points, of any source, and its record: unlike [`Version::live`] it stays the
+    /// same while the car only streams samples or writes its drives and states.
+    pub charges: u64,
 }
 
 /// The counters behind [`Version`].
 #[derive(Default)]
 struct Versions {
     next: AtomicU64,
-    cars: Mutex<HashMap<CarId, (u64, u64)>>,
+    /// Each car's live, imported and charges numbers.
+    cars: Mutex<HashMap<CarId, (u64, u64, u64)>>,
     shared: AtomicU64,
 }
 
 impl Versions {
+    /// A write that may touch any of the car's data (its charges too).
     fn bump(&self, car: CarId, live: bool, imported: bool) {
+        self.bump_of(car, live, imported, true);
+    }
+
+    /// A write of the car's live or imported data that touches its charges or charge points only when `charges`.
+    fn bump_of(&self, car: CarId, live: bool, imported: bool, charges: bool) {
         let n = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let mut m = self.cars.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let e = m.entry(car).or_default();
@@ -279,6 +289,9 @@ impl Versions {
         }
         if imported {
             e.1 = n;
+        }
+        if charges {
+            e.2 = n;
         }
     }
 
@@ -289,8 +302,8 @@ impl Versions {
 
     fn of(&self, car: CarId) -> Version {
         let m = self.cars.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (live, imported) = m.get(&car).copied().unwrap_or_default();
-        Version { live, imported, shared: self.shared.load(Ordering::Relaxed) }
+        let (live, imported, charges) = m.get(&car).copied().unwrap_or_default();
+        Version { live, imported, shared: self.shared.load(Ordering::Relaxed), charges }
     }
 }
 
@@ -683,7 +696,7 @@ impl Db {
             data.set_weight(T::TABLE, w);
             db.bump(car, &delta, last)
         });
-        self.inner.versions.bump(car, live, imported);
+        self.inner.versions.bump_of(car, live, imported, T::TABLE == Table::Charges);
         r
     }
 
@@ -744,7 +757,7 @@ impl Db {
             db.bump(car, &delta, last)?;
             Ok(gone)
         });
-        self.inner.versions.bump(car, live, imported);
+        self.inner.versions.bump_of(car, live, imported, T::TABLE == Table::Charges);
         r
     }
 
@@ -773,7 +786,7 @@ impl Db {
             db.bump(car, &delta, None)?;
             Ok(n)
         });
-        self.inner.versions.bump(car, true, true);
+        self.inner.versions.bump_of(car, true, true, T::TABLE == Table::Charges);
         r
     }
 
@@ -937,7 +950,12 @@ impl Db {
                 None => Ok(()),
             }
         });
-        self.inner.versions.bump(car, !stream.is_imported(), stream.is_imported());
+        self.inner.versions.bump_of(
+            car,
+            !stream.is_imported(),
+            stream.is_imported(),
+            P::SERIES == <ChargePoint as Point>::SERIES,
+        );
         r
     }
 

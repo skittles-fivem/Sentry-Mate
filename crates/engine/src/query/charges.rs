@@ -2130,7 +2130,8 @@ pub struct DcSession {
     pub charge: String,
     pub label: String,
     pub start_ms: u64,
-    pub points: Vec<DcPoint>,
+    /// Shared with the session's points kept in memory ([`dc_points`]), so a kept answer holds no copy of them.
+    pub points: Arc<Vec<DcPoint>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -2163,7 +2164,14 @@ const DC_CURVE: &str = "dc-curve-answer";
 
 /// A period that ends this close to now (a page's "this year" sends its own now, a new one each load) is kept as one
 /// that goes on, so one kept answer serves every load; a session started since still changes the answer's stamp.
+/// Within one version of the car's charges, an answer made for an end a little before now is sent for any end up to
+/// now: harmless, as a session written since moves that version on. The mark's end is the same.
 const DC_NOW_SLACK_MS: u64 = 5 * 60_000;
+
+/// The edges of a period and a mark are keyed to the minute, so a rolling period ("the last 7 days", a new start each
+/// load) reloaded within the minute is sent the kept answer. While the car's charges stay the same, one made for an
+/// edge up to a minute off can be sent: a session starting in that minute can be in or out of it.
+const DC_KEY_MS: u64 = 60_000;
 
 /// What a DC session's points are worked out by: a change of it makes every kept session's points again.
 const DC_POINTS_RULES: u32 = 1;
@@ -2184,6 +2192,8 @@ thread_local! {
     static DC_POINTS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// [`DcCurve`] answers this thread worked out (not kept ones).
     static DC_CURVES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Times this thread listed a car's DC sessions and stamped their curves ([`dc_sessions`]).
+    static DC_LISTS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The day stamps of each source's charge curves ([`db::Db::day_stamps`]), read once per answer and only for the
@@ -2290,8 +2300,10 @@ fn dc_points_of(curve: &[ChargePoint]) -> Vec<DcPoint> {
 /// (the page's period while the curve shows all time) also sends up to as many more of its own newest sessions, so
 /// they never go missing behind newer ones, and counts how many of the sessions start in it. A session's points are
 /// kept ([`dc_points`]), so all of a car's history reads only the sessions that changed, and the whole answer is kept
-/// too: while the car's data stays the same it is sent again as it is, and once that moved on it still is while the
-/// matching sessions, their points' stamps and the places they are at are the same ([`dc_sessions`]).
+/// too: while the car's charges and charge points (and the places and settings) stay the same it is sent again as it
+/// is, without listing the car's charges, also while the car streams samples or writes drives; once they moved on,
+/// the car's DC sessions are listed and their curves' stamps worked out ([`dc_sessions`]), and the kept answer is
+/// still sent while those and the places they are at are the same.
 pub fn dc_curve(
     e: &Engine,
     car: CarId,
@@ -2306,17 +2318,33 @@ pub fn dc_curve(
     let want = super::drives::place_list(places, &x.places)?;
     let shown = Shown::new(e, car, None)?;
     let soon = crate::now_ms().saturating_sub(DC_NOW_SLACK_MS);
-    let open = |end: u64| if end >= soon { u64::MAX } else { end };
-    let extra = crate::memo::key(&(a, open(b), &want, mark.map(|(ma, mb)| (ma, open(mb))), shown.key()));
+    let open = |end: u64| if end >= soon { u64::MAX } else { end / DC_KEY_MS };
+    let at = |start: u64| start / DC_KEY_MS;
+    let extra = crate::memo::key(&(at(a), open(b), &want, mark.map(|(ma, mb)| (at(ma), open(mb))), shown.key()));
     let body = e.kept_answer(
         car,
         DC_CURVE,
-        crate::memo::On::All,
+        crate::memo::On::Charges,
         extra,
         || dc_sessions(e, car, (a, b), &x.places, want.as_deref(), &shown),
-        |list| dc_curve_of(e, car, list, mark),
+        |list| {
+            let c = dc_curve_of(e, car, list, mark)?;
+            let bytes = dc_curve_bytes(&c);
+            Ok((c, bytes))
+        },
     )?;
     Ok(scoped(&c, body.as_ref().clone()))
+}
+
+/// About how much memory a kept [`DcCurve`] takes: its sessions' points counted in full, though they are shared with
+/// the points kept per session, which may have let them go.
+fn dc_curve_bytes(c: &DcCurve) -> usize {
+    let sessions: usize = c
+        .sessions
+        .iter()
+        .map(|s| std::mem::size_of::<DcSession>() + s.charge.len() + s.label.len() + dc_points_bytes(&s.points))
+        .sum();
+    std::mem::size_of::<DcCurve>() + std::mem::size_of_val(c.median.as_slice()) + sessions
 }
 
 /// A DC session that matches, with what its label says and its points' stamp ([`CurveStamps::of`]).
@@ -2338,6 +2366,8 @@ fn dc_sessions(
     shown: &Shown,
 ) -> QResult<(u64, Vec<DcListed>)> {
     use std::hash::{Hash, Hasher};
+    #[cfg(test)]
+    DC_LISTS_MADE.with(|n| n.set(n.get() + 1));
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut list = Vec::new();
     let mut stamps = CurveStamps::default();
@@ -2389,7 +2419,6 @@ fn dc_curve_of(e: &Engine, car: CarId, list: Vec<DcListed>, mark: Option<(u64, u
             false
         };
         if send {
-            let points = points.as_ref().clone();
             sessions.push(DcSession { charge: ch.id.to_string(), label, start_ms: ch.start_ms, points });
         }
     }
@@ -2662,7 +2691,7 @@ mod tests {
         assert!(e.grouped::<Vec<DcPoint>>(car, DC_POINTS, 100, n).is_none(), "kept with another stamp");
 
         // past 256 cars' groups the one used longest ago goes (the other car's: the car's was just used)
-        for c in 0..(MAX_DC_TEST_GROUPS - 1) {
+        for c in 0..(crate::memo::MAX_GROUPS as CarId - 1) {
             e.keep_grouped(10_000 + c, DC_POINTS, 1, 1, Arc::new(points.clone()), bytes);
         }
         assert!(e.grouped::<Vec<DcPoint>>(other, DC_POINTS, 1, 21).is_none(), "the oldest group went");
@@ -2671,8 +2700,99 @@ mod tests {
         assert_eq!(e.stamped::<u32>(car, "day-parts-test", 1, 11).as_deref(), Some(&7), "the day part still stays");
     }
 
-    /// The groups of parts kept at most (`memo::MAX_GROUPS`).
-    const MAX_DC_TEST_GROUPS: CarId = 256;
+    #[test]
+    fn the_answers_kept_never_take_more_than_their_bytes_and_the_one_used_last_stays() {
+        use crate::memo::{MAX_ANSWER_BYTES, On};
+        let (e, car, _other, _dir) = two_cars();
+        let mib = 1usize << 20;
+        let made = std::cell::Cell::new(0usize);
+        let keep = |extra: u64, bytes: usize| {
+            e.kept_answer(
+                car,
+                "bytes-test",
+                On::Charges,
+                extra,
+                || Ok::<_, ()>((extra, ())),
+                |()| {
+                    made.set(made.get() + 1);
+                    Ok((extra, bytes))
+                },
+            )
+            .unwrap()
+        };
+        let cap = MAX_ANSWER_BYTES / mib;
+        keep(0, mib);
+        // many answers of 1 MiB each, every one a new key: never past the bytes, the one used each time kept
+        for i in 1..(4 * cap as u64) {
+            assert_eq!(*keep(i, mib), i);
+            assert_eq!(*keep(0, mib), 0);
+            let (n, bytes) = e.answers_kept();
+            assert!(bytes <= MAX_ANSWER_BYTES && n <= cap, "{n} answers of {bytes} bytes");
+        }
+        assert_eq!(e.answers_kept(), (cap, cap * mib));
+        assert_eq!(made.get(), 4 * cap, "the answer used each time was never made again");
+        // the newest of the others are kept, the oldest went
+        let before = made.get();
+        keep(4 * cap as u64 - 1, mib);
+        assert_eq!(made.get(), before);
+        keep(1, mib);
+        assert_eq!(made.get(), before + 1);
+        // one answer bigger than all the bytes is sent, not kept
+        let (n, bytes) = e.answers_kept();
+        assert_eq!(*keep(u64::MAX, MAX_ANSWER_BYTES + 1), u64::MAX);
+        assert_eq!(e.answers_kept(), (n, bytes));
+    }
+
+    #[test]
+    fn a_rolling_period_loaded_again_within_the_minute_is_sent_the_kept_answer() {
+        let (e, car, _other, _dir) = two_cars();
+        dc_charge(&e, car, T0 + DAY_MS, 120.0);
+        dc_charge(&e, car, T0 + 8 * DAY_MS, 150.0);
+        let curves = || DC_CURVES_MADE.with(std::cell::Cell::get);
+        // "the last 7 days" loaded 5 s into a minute: its start and end are new each load
+        let now = T0 + 10 * DAY_MS + 5_000;
+        let week = |t: u64| Period::new(Some(t - 7 * DAY_MS), Some(t));
+        let marked = |t: u64| dc_curve(&e, car, &Period::all(), None, Some(&week(t))).unwrap().body;
+        let alone = |t: u64| dc_curve(&e, car, &week(t), None, None).unwrap().body;
+        let start = curves();
+        let (m, a) = (marked(now), alone(now));
+        assert_eq!((m.total, m.in_period_total, a.total), (2, Some(1), 1));
+        assert_eq!(curves(), start + 2);
+        // reloaded 20 s and 50 s later, in the same minute: the kept answers
+        for later in [now + 20_000, now + 50_000] {
+            assert_eq!(marked(later), m);
+            assert_eq!(alone(later), a);
+        }
+        assert_eq!(curves(), start + 2);
+        // in the next minute: worked out again
+        marked(now + 60_000);
+        assert_eq!(curves(), start + 3);
+    }
+
+    #[test]
+    fn a_live_sample_keeps_the_dc_curve_answer_and_a_new_dc_charge_does_not() {
+        let (e, car, _other, _dir) = two_cars();
+        dc_charge(&e, car, T0 + DAY_MS, 120.0);
+        let lists = || DC_LISTS_MADE.with(std::cell::Cell::get);
+        let curves = || DC_CURVES_MADE.with(std::cell::Cell::get);
+        let all = || dc_curve(&e, car, &Period::all(), None, None).unwrap().body;
+        let first = all();
+        let (l, c) = (lists(), curves());
+        // the car streams: a sample at a time, each moving its live version on
+        for i in 0..5u64 {
+            let t = T0 + 2 * DAY_MS + i * 1_000;
+            let live = e.db().version(car).live;
+            e.db().write_points(car, Source::Live, t, t + 1, &[Sample { t_ms: t, ..Sample::default() }]).unwrap();
+            assert!(e.db().version(car).live > live);
+            assert_eq!(all(), first);
+        }
+        assert_eq!((lists(), curves()), (l, c), "the car's charges are not listed again");
+        // a new DC charge: listed and worked out again, with it
+        dc_charge(&e, car, T0 + 3 * DAY_MS, 150.0);
+        let more = all();
+        assert_eq!((lists(), curves()), (l + 1, c + 1));
+        assert_eq!(more.total, 2);
+    }
 
     #[test]
     fn the_best_rows_after_a_cursor_come_in_order_whatever_order_they_arrive_in() {
