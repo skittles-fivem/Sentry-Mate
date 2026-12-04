@@ -361,13 +361,29 @@ pub enum Origin {
     /// A Wall Connector's own readings ([`Input::WallConnector`]).
     WallConnector,
     Import(ImportSite),
+    /// The car's live CAN stream, shown over its Now on the Overview while it streams (memory only: never stored, so
+    /// no [`Input`] is one: [`Origin::input`]).
+    SmoLive,
 }
 
 impl Origin {
-    /// `smo`, `tesla_api`, `teslafi_api` or `import`.
+    /// The input whose stored data this origin names: none for an import or the live stream (which is never stored).
+    pub fn input(self) -> Option<Input> {
+        match self {
+            Origin::Smo => Some(Input::Smo),
+            Origin::TeslaApi => Some(Input::TeslaApi),
+            Origin::TeslafiApi => Some(Input::TeslafiApi),
+            Origin::TeslamateLocal => Some(Input::TeslamateLocal),
+            Origin::WallConnector => Some(Input::WallConnector),
+            Origin::Import(_) | Origin::SmoLive => None,
+        }
+    }
+
+    /// `smo`, `tesla_api`, `teslafi_api`, `smo_live` or `import`.
     pub fn kind(self) -> &'static str {
         match self {
             Origin::Smo => "smo",
+            Origin::SmoLive => "smo_live",
             Origin::TeslaApi => "tesla_api",
             Origin::TeslafiApi => "teslafi_api",
             Origin::TeslamateLocal => "teslamate_local",
@@ -396,6 +412,7 @@ impl Origin {
     pub fn label(self) -> String {
         match self {
             Origin::Smo => "Data from SMO".into(),
+            Origin::SmoLive => "Live stream from the car".into(),
             Origin::TeslaApi => "Data from the Tesla API".into(),
             Origin::TeslafiApi => "Data from TeslaFi".into(),
             Origin::TeslamateLocal => "Data from local TeslaMate".into(),
@@ -407,6 +424,7 @@ impl Origin {
     fn short(self) -> String {
         match self {
             Origin::Smo => "SMO".into(),
+            Origin::SmoLive => "the car's live stream".into(),
             Origin::TeslaApi => "the Tesla API".into(),
             Origin::TeslafiApi => "TeslaFi".into(),
             Origin::TeslamateLocal => "local TeslaMate".into(),
@@ -1672,6 +1690,26 @@ mod tests {
         assert_eq!(
             Origin::label_of(&[Origin::TeslafiApi, Origin::Import(ImportSite::Teslafi)]),
             "Data from TeslaFi; imported from TeslaFi"
+        );
+    }
+
+    #[test]
+    fn the_live_stream_is_an_origin_of_its_own_and_no_input() {
+        assert_eq!(Origin::SmoLive.kind(), "smo_live");
+        assert_eq!(Origin::SmoLive.word(), "smo_live");
+        assert_eq!(Origin::SmoLive.label(), "Live stream from the car");
+        assert_eq!(Origin::SmoLive.site(), None);
+        assert_ne!(Origin::SmoLive.kind(), Origin::Smo.kind(), "never read as a log's");
+        // never stored: no input is it, and every input's origin is one
+        assert_eq!(Origin::SmoLive.input(), None);
+        assert_eq!(Origin::Import(ImportSite::Teslafi).input(), None);
+        for i in Input::ALL.into_iter().chain([Input::WallConnector]) {
+            assert_eq!(Origin::from(i).input(), Some(i));
+            assert_ne!(Origin::from(i), Origin::SmoLive);
+        }
+        assert_eq!(
+            Origin::label_of(&[Origin::SmoLive, Origin::TeslaApi]),
+            "Data from the car's live stream and the Tesla API"
         );
     }
 
