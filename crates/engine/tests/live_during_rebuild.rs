@@ -269,7 +269,16 @@ async fn sends_and_shows(k: &Kit, car: u32, i: u64, still: &dyn Fn() -> bool) ->
             assert!(still(), "the phase held ended before the log showed");
             return took;
         }
-        assert!(took <= HISTORY_WITHIN, "minute {i} not in the history after {took:?} (Now shown: {now_ok})");
+        if took > HISTORY_WITHIN {
+            // (which half is missing: the log's work, or a timeline row over its minute)
+            let logged = decoded_names(&k.engine, car).contains(&name);
+            let row = row_over(&k.engine, car, i);
+            panic!(
+                "minute {i} not in the history after {took:?} (Now shown: {now_ok}, decoded: {logged}, row: {row:?}, \
+                 car held by: {:?})",
+                k.engine.car_holder_for_tests(car)
+            );
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -2084,7 +2093,10 @@ fn noted_piece_gives_way_to_a_new_log() {
 
 /// A whole rebuild of the car that gives each log its own window (as one beside an API's data does, the first window
 /// running on to the newest of it), that window taking long (here ten minutes, the car held): a new log has the car
-/// meanwhile, the window given up unwritten and rebuilt after it.
+/// meanwhile, the window given up unwritten and rebuilt after it. The job rebuilds the car from its third minute on:
+/// the timeline's stretches start at a drive or charge, so a job over the whole history, which clears them all and
+/// is held here at its first log's window, would leave the car no timeline at all to show the new log in, whatever
+/// the log's own work; the drive of the first two minutes is kept, and the new log's minute must show after it.
 #[test]
 fn log_shows_beside_a_long_window_of_a_rebuild_job() {
     rt().block_on(async {
@@ -2093,7 +2105,8 @@ fn log_shows_beside_a_long_window_of_a_rebuild_job() {
         let car = the_car(&k);
         let e = k.engine.clone();
         e.noted_piece_pause_for_tests(600_000);
-        tokio::task::block_in_place(|| e.rebuild(engine::Scope::car(car))).unwrap();
+        let scope = engine::Scope { from_ms: Some(T0_MS + 2 * 60_000), ..engine::Scope::car(car) };
+        tokio::task::block_in_place(|| e.rebuild(scope)).unwrap();
         let window = |e: &Engine| e.car_holder_for_tests(car).is_some_and(|h| h.contains("windows its logs left"));
         let began = Instant::now();
         while !window(&e) {
