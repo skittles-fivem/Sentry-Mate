@@ -116,10 +116,10 @@ export function startRouter() {
     popped = true;
     setTimeout(() => { popped = false; }, 0);
     // Back / Forward between two places of the page on screen (its #section, or none): the page stays, and the browser
-    // does not restore the place any more; a #section is scrolled to by shared/state.js
+    // does not restore the place any more; a #section is scrolled to by shared/state.js. An address with no kept place
+    // was left at its top (a page opened at the top fires no scroll), so Back puts it at the top.
     if (mounted?.drawn && state.sameRoute(globalThis.location) && globalThis.location.hash.length <= 1) {
-      const y = left.get(addressNow());
-      if (y != null) restoreScroll(y, mounted);
+      restoreScroll(left.get(addressNow()) ?? 0, mounted);
     }
   });
   globalThis.addEventListener('scroll', () => { if (mounted?.drawn && mounted.key === routeKey(state.current())) left.set(addressNow(), globalThis.scrollY); }, { passive: true });

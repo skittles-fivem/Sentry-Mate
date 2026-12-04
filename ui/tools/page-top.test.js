@@ -165,11 +165,11 @@ for (const pack of BUILT_ON_INSTRUMENT) {
       });
     });
 
-    test(`${pack}: ${name}: Back from a page's own #section returns to where the page was`, { skip: SKIP, timeout: 240000 }, async () => {
+    for (const from of [60, 0]) test(`${pack}: ${name}: Back from a page's own #section returns to where the page was (left at ${from})`, { skip: SKIP, timeout: 240000 }, async () => {
       await session(viewport, [], async (page, origin) => {
         await page.goto(`${origin}/help`);
         await ready(page, 'help');
-        await page.evaluate(() => window.scrollTo(0, 60));
+        await page.evaluate((y) => window.scrollTo(0, y), from);
         await page.waitForTimeout(300);
         const y0 = await scrollY(page);
         // the page's own link to its Questions and answers (clicked without scrolling to it first)
