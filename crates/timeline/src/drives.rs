@@ -2,7 +2,7 @@
 //! [`Params::park_ms`]. D, R or N held at a stop (a red light, a queue) is the same drive; so is a short gap in the
 //! data with the gear out of P on both sides.
 
-use crate::calc::{climb, counters_net_out, gps_km, integrate_kwh, max, mean, min, position, speed_km};
+use crate::calc::{climb, counters_net_out, gps_km, gps_km_upto, integrate_kwh, max, mean, min, position, speed_km};
 use crate::timeline::{Params, RULES_VERSION, drive_id};
 use model::{CarId, Drive, Gear, Sample, Source};
 
@@ -106,50 +106,66 @@ pub(crate) fn make(
     // readings in between tell which: below the start, the start is wrong; above the end, the end is. The wrong one
     // is not stored but gives way to the drive's reading in between nearest to it that the other end reaches: each
     // reading from the trusted end on, one by one, never going back by more than the slack and no further on than the
-    // car could have driven since the one before it (a stray reading among them, too high or too low, is passed over
-    // and not reached through). So a wrong end gives way to the last reading the start reaches (never below the start
-    // by more than the slack, never above where the car could be), a wrong start to the first reading the end reaches
-    // back (never above the end by more than the slack), and the car's odometer series never has to pass over the
-    // wrong one while the drive keeps both ends. With nothing in between to tell, or no reading in between the
-    // trusted end reaches, both are stored (the series weighs them against the car's other readings)
+    // GPS says the car went since the one before it (plus the slack; only with no fixes between them, as far as the
+    // car could have driven in that time), a stray reading among them, too high or too low, passed over and not
+    // reached through. The reading it gives way to must also read within the slack of the one before it in that chain
+    // (the trusted end, or the reading reached just before it), past the GPS distance between them: readings far
+    // apart with no fixes between them (an API's minutes apart) are never enough on their own. So a wrong end gives way
+    // to the last reading the start reaches, a wrong start to the first reading the end reaches back, and the car's
+    // odometer series never has to pass over the wrong one while the drive keeps both ends. With nothing in between to
+    // tell, or no reading in between the trusted end reaches and agrees with, both are stored as read (the series
+    // weighs them against the car's other readings)
     if let (Some(a), Some(b), Some(i), Some(j)) = (start_odometer_km, end_odometer_km, first_read, last_read)
         && b < a - ODOMETER_SLACK_KM
     {
         let between = || track[i + 1..j].iter().filter_map(|x| x.odometer_km);
         let start_wrong = between().filter(|&o| o < a - ODOMETER_SLACK_KM).count();
         let end_wrong = between().filter(|&o| o > b + ODOMETER_SLACK_KM).count();
-        // whether `later` (km, at ms) can follow `earlier` on one odometer
-        let follows = |(e_km, e_ms): (f64, u64), (l_km, l_ms): (f64, u64)| {
-            let hours = l_ms.saturating_sub(e_ms) as f64 / 3_600_000.0;
-            l_km >= e_km - ODOMETER_SLACK_KM && l_km - e_km <= params.max_gps_kmh * hours + ODOMETER_SLACK_KM
+        // the GPS distance between the samples `k` and `l` (k < l), when there are fixes between them (the track
+        // measured once, as the drive's own GPS distance is)
+        let upto = gps_km_upto(&track, params.max_gps_kmh);
+        let gps = |k: usize, l: usize| (upto[l].1 > upto[k].1).then(|| upto[l].0 - upto[k].0);
+        // whether the reading `later` (its sample, km) can follow `earlier` on one odometer
+        let follows = |(k, e_km): (usize, f64), (l, l_km): (usize, f64)| {
+            let hours = track[l].t_ms.saturating_sub(track[k].t_ms) as f64 / 3_600_000.0;
+            let on = gps(k, l).unwrap_or(params.max_gps_kmh * hours);
+            l_km >= e_km - ODOMETER_SLACK_KM && l_km - e_km <= on + ODOMETER_SLACK_KM
         };
-        let read = |x: &&Sample| x.odometer_km.map(|o| (o, x.t_ms));
+        // whether a reading and the one before it in the chain read within the slack of each other, past the GPS
+        let agrees = |(k, x): (usize, f64), (l, y): (usize, f64)| {
+            (x - y).abs() <= ODOMETER_SLACK_KM + gps(k.min(l), k.max(l)).unwrap_or(0.0)
+        };
+        let read = |k: usize| track[k].odometer_km.map(|o| (k, o));
         if start_wrong > end_wrong {
             // back from the end: the oldest reading it reaches, below the start
-            let mut tip = (b, track[j].t_ms);
+            let mut tip = (j, b);
             let mut found = None;
-            for r in track[i + 1..j].iter().rev().filter_map(read) {
+            for r in (i + 1..j).rev().filter_map(read) {
                 if follows(r, tip) {
-                    tip = (r.0.min(tip.0), r.1);
-                    if r.0 < a - ODOMETER_SLACK_KM {
-                        found = Some(r.0);
+                    if r.1 < a - ODOMETER_SLACK_KM {
+                        found = Some((r, tip));
                     }
+                    tip = (r.0, r.1.min(tip.1));
                 }
             }
-            start_odometer_km = found.or(start_odometer_km);
+            if let Some((r, _)) = found.filter(|&(r, before)| agrees(r, before)) {
+                start_odometer_km = Some(r.1);
+            }
         } else if end_wrong > start_wrong {
             // on from the start: the newest reading it reaches, above the end
-            let mut tip = (a, track[i].t_ms);
+            let mut tip = (i, a);
             let mut found = None;
-            for r in track[i + 1..j].iter().filter_map(read) {
+            for r in (i + 1..j).filter_map(read) {
                 if follows(tip, r) {
-                    tip = (r.0.max(tip.0), r.1);
-                    if r.0 > b + ODOMETER_SLACK_KM {
-                        found = Some(r.0);
+                    if r.1 > b + ODOMETER_SLACK_KM {
+                        found = Some((r, tip));
                     }
+                    tip = (r.0, r.1.max(tip.1));
                 }
             }
-            end_odometer_km = found.or(end_odometer_km);
+            if let Some((r, _)) = found.filter(|&(r, before)| agrees(r, before)) {
+                end_odometer_km = Some(r.1);
+            }
         }
     }
     let distance_km = by_odometer.or_else(|| gps_km(&track, params.max_gps_kmh));
@@ -298,6 +314,47 @@ mod tests {
             60 => 990.0,
             _ => 1500.0,
         });
+        let refs: Vec<&Sample> = s.iter().collect();
+        let d = make(1, &refs, None, None, &params, &[]).unwrap();
+        assert_eq!((d.start_odometer_km, d.end_odometer_km), (Some(1000.0), Some(990.0)));
+        // readings five minutes apart (an API's), the GPS 0.1 km on at each: a stray reading in between is not
+        // reached by a step the GPS cannot cover, so both ends are stored as read
+        let sparse = |km: [f64; 4], gps_step_km: f64| -> Drive {
+            let s: Vec<Sample> = (0..4)
+                .map(|i| Sample {
+                    t_ms: 1_000_000 + i as u64 * 300_000,
+                    lat: Some(10.0 + i as f64 * gps_step_km / 111.32),
+                    lon: Some(-30.0),
+                    speed_kmh: Some(36.0),
+                    gear: Some(Gear::D),
+                    odometer_km: Some(km[i]),
+                    ..Sample::default()
+                })
+                .collect();
+            let refs: Vec<&Sample> = s.iter().collect();
+            make(1, &refs, None, None, &params, &[]).unwrap()
+        };
+        // a start read high and a stray 985 after it: never stored as the start (25 km for a drive of about 10)
+        let d = sparse([1020.0, 985.0, 1005.0, 1010.0], 0.1);
+        assert_eq!((d.start_odometer_km, d.end_odometer_km), (Some(1020.0), Some(1010.0)));
+        // an end read low and a stray 1,030 before it: never stored as the end (30 km for a drive of about 5)
+        let d = sparse([1000.0, 1004.0, 1030.0, 990.0], 0.1);
+        assert_eq!((d.start_odometer_km, d.end_odometer_km), (Some(1000.0), Some(990.0)));
+        // where the GPS covers the steps (3 km each), the wrong end still gives way to the last true reading
+        let d = sparse([1000.0, 1003.0, 1006.0, 990.0], 3.0);
+        assert_eq!((d.start_odometer_km, d.end_odometer_km), (Some(1000.0), Some(1006.0)));
+        // with no fixes at all, the car's top speed lets a step of minutes reach anything, so a reading far from the
+        // one before it in the chain is never taken: both ends are stored as read
+        let s: Vec<Sample> = [1000.0, 1004.0, 990.0]
+            .iter()
+            .enumerate()
+            .map(|(i, &km)| Sample {
+                t_ms: 1_000_000 + i as u64 * 300_000,
+                gear: Some(Gear::D),
+                odometer_km: Some(km),
+                ..Sample::default()
+            })
+            .collect();
         let refs: Vec<&Sample> = s.iter().collect();
         let d = make(1, &refs, None, None, &params, &[]).unwrap();
         assert_eq!((d.start_odometer_km, d.end_odometer_km), (Some(1000.0), Some(990.0)));

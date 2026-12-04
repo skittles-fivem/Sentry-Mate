@@ -395,6 +395,21 @@ fn standing(s: &Sample) -> bool {
 /// steps while the car says it is standing (the fix wanders at a stop; [`STANDING_STEP_MS`]). `None` with fewer than
 /// two fixes.
 pub(crate) fn gps_km(s: &[&Sample], max_kmh: f64) -> Option<f64> {
+    let (mut total, mut steps) = (0.0, 0);
+    gps_walk(s, max_kmh, |km, n| (total, steps) = (km, n));
+    (steps > 0).then_some(total)
+}
+
+/// [`gps_km`] up to each sample of `s`: the km so far and how many steps they are of (0: fewer than two fixes yet).
+/// The km between two samples is the difference, with fixes between them where the steps differ.
+pub(crate) fn gps_km_upto(s: &[&Sample], max_kmh: f64) -> Vec<(f64, usize)> {
+    let mut out = Vec::with_capacity(s.len());
+    gps_walk(s, max_kmh, |km, n| out.push((km, n)));
+    out
+}
+
+/// Walks the GPS track of `s` as [`gps_km`] measures it, telling `each` the km and steps so far after every sample.
+fn gps_walk(s: &[&Sample], max_kmh: f64, mut each: impl FnMut(f64, usize)) {
     let plausible = |a: (f64, f64, u64), b: (f64, f64, u64)| {
         let hours = b.2.saturating_sub(a.2).max(1) as f64 / 3_600_000.0;
         haversine_km((a.0, a.1), (b.0, b.1)) / hours <= max_kmh
@@ -406,7 +421,10 @@ pub(crate) fn gps_km(s: &[&Sample], max_kmh: f64) -> Option<f64> {
     let mut total = 0.0;
     let mut steps = 0;
     for x in s {
-        let (Some(lat), Some(lon)) = (x.lat, x.lon) else { continue };
+        let (Some(lat), Some(lon)) = (x.lat, x.lon) else {
+            each(total, steps);
+            continue;
+        };
         let here = (lat, lon, x.t_ms);
         if let Some((la, lo, t)) = last {
             let d = haversine_km((la, lo), (lat, lon));
@@ -422,6 +440,7 @@ pub(crate) fn gps_km(s: &[&Sample], max_kmh: f64) -> Option<f64> {
                     last_standing = standing(x);
                     left_out = None;
                 }
+                each(total, steps);
                 continue;
             }
             left_out = None;
@@ -433,8 +452,8 @@ pub(crate) fn gps_km(s: &[&Sample], max_kmh: f64) -> Option<f64> {
         }
         last = Some((lat, lon, x.t_ms));
         last_standing = standing(x);
+        each(total, steps);
     }
-    (steps > 0).then_some(total)
 }
 
 /// Distance from the speed alone, km (only to judge whether a drive moved at all).
