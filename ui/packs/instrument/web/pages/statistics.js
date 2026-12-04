@@ -42,6 +42,8 @@ const CAR_COLORS = ['--live', '--c-charge', '--c-power', '--c-soc', '--c-regen',
 const iso = (ms) => (ms == null ? '' : new Date(ms).toISOString());
 const sum = (xs) => xs.reduce((a, b) => a + (b ?? 0), 0);
 const known = (xs) => xs.filter((x) => x != null);
+// a row whose distance is the logged one: drives were logged but no odometer reading of the period was usable
+const byLogged = (r) => r.distance_odometer_km == null && (r.distance_logged_km ?? 0) > 0;
 
 // several currencies, one per line (never added together)
 const stack = (items) => (items.length ? h('span', { class: 'st-money' }, items.map(([t, cur]) => h('span', null, t, items.length > 1 && cur ? h('small', { class: 'st-cur' }, ` ${cur}`) : null))) : null);
@@ -272,7 +274,9 @@ export async function mount(ctx) {
     { key: 'drives', label: 'Drives', num: true, sort: true, value: (r) => r.drives, cover: ['statistics.col.drives_count', 'statistics.link.drives'], title: 'Drives that started in the period; opens them on Drives',
       render: (r) => countLink(r.drives, 'drives', r, 'drives', 'statistics.link.drives'), csv: (r) => r.drives },
     { key: 'distance', label: 'Distance', num: true, sort: true, value: (r) => r.distance_odometer_km ?? r.distance_logged_km, cover: 'statistics.col.distance', title: 'By odometer, then the distance of the logged drives',
-      render: (r) => twoLine(format(r.distance_odometer_km, 'distance'), r.distance_logged_km != null ? `logged ${format(r.distance_logged_km, 'distance')}` : null),
+      render: (r) => (byLogged(r)
+        ? twoLine(format(r.distance_logged_km, 'distance'), 'logged; no odometer', 'The distance of the logged drives: no odometer reading of this period was usable')
+        : twoLine(format(r.distance_odometer_km, 'distance'), r.distance_logged_km != null ? `logged ${format(r.distance_logged_km, 'distance')}` : null)),
       csv: column('Distance by odometer', 'distance_odometer_km', 'distance') },
     { key: 'logged', label: 'Logged', csv: column('Distance logged', 'distance_logged_km', 'distance'), cls: 'st-hide', render: null },
     { key: 'temp', label: 'Outside', num: true, sort: true, value: (r) => r.outside_avg_c, cover: 'statistics.col.avg_temp', title: 'Average outside temperature while driving, weighted by driving time',
@@ -384,6 +388,12 @@ export async function mount(ctx) {
   function paintTotals(rows) {
     const odo = known(rows.map((r) => r.distance_odometer_km));
     const logged = sum(rows.map((r) => r.distance_logged_km));
+    // by odometer, else (a row with drives but no usable odometer reading) the logged distance
+    const nLogged = rows.filter(byLogged).length;
+    const dist = odo.length || nLogged ? sum(rows.map((r) => r.distance_odometer_km ?? r.distance_logged_km)) : null;
+    const distBy = !nLogged ? 'by odometer'
+      : !odo.length ? 'logged distance: no odometer reading was usable'
+        : `by odometer, logged where no odometer reading was usable (${formatNumber(nLogged)} ${nLogged === 1 ? 'row' : 'rows'})`;
     const used = sum(rows.map((r) => r.energy_used_kwh));
     const standing = sum(rows.map((r) => r.energy_standing_kwh));
     const added = sum(rows.map((r) => r.energy_added_kwh));
@@ -427,8 +437,8 @@ export async function mount(ctx) {
     const across = multi && nCars ? ` across ${formatNumber(nCars)} ${nCars === 1 ? 'car' : 'cars'}` : ''; // (no rows: no car to count)
     replace(totalsSlot, panel({ title: 'Totals for the period', icon: 'stats', side: h('span', { class: 'faint st-side' }, `${period.label}${across}`) },
       h('div', { class: 'st-totals' },
-        metric('Distance', odo.length ? sum(odo) : null, 'distance', { size: 'lg', why: none ? 'No data in this period' : 'No odometer reading',
-          explain: `by odometer; ${format(logged, 'distance')} in logged drives${odo.length && sum(odo) - logged > 1 ? `, ${format(sum(odo) - logged, 'distance')} not logged` : ''}${odoDropped > 0 ? `; ${formatNumber(odoDropped)} odometer ${odoDropped === 1 ? 'reading' : 'readings'} left out` : ''}` }),
+        metric('Distance', dist, 'distance', { size: 'lg', why: none ? 'No data in this period' : 'No odometer reading',
+          explain: `${distBy}; ${format(logged, 'distance')} in logged drives${dist != null && dist - logged > 1 ? `, ${format(dist - logged, 'distance')} not logged` : ''}${odoDropped > 0 ? `; ${formatNumber(odoDropped)} odometer ${odoDropped === 1 ? 'reading' : 'readings'} left out` : ''}` }),
         metric('Time driving', none ? null : ms, 'duration', { why: 'No data in this period', explain: `over ${formatNumber(drives)} ${drives === 1 ? 'drive' : 'drives'}` }),
         metric('Energy used', none ? null : used + standing, 'energy', { why: 'No data in this period', explain: `${format(used, 'energy')} driving, ${format(standing, 'energy')} parked` }),
         metric('Energy added', none ? null : added, 'energy', { why: 'No data in this period', explain: `into the pack over ${formatNumber(charges)} ${charges === 1 ? 'charge' : 'charges'}${grid ? `; ${format(grid, 'energy')} from the grid (AC)` : ''}` }),
