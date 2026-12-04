@@ -480,7 +480,7 @@ async fn a_check_under_way_when_the_data_moves_stops_and_writes_nothing() {
     let id = upload(&mut admin, &big, web::resources::imports::CHUNK_MAX).await;
     let job = k.s.app.dir.join("imports").join(&id).join("job");
     assert_eq!(admin.get(&format!("/api/v1/imports/{id}")).await.json()["status"], "checking");
-    assert_eq!(k.imports.stop_for_move(), 1, "one check under way");
+    assert_eq!(k.imports.stop_all(), 1, "one check under way");
     let saved = std::fs::metadata(&job).unwrap().modified().unwrap();
     for _ in 0..200 {
         if k.imports.running() == 0 {

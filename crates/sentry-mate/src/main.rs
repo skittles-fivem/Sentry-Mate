@@ -59,6 +59,8 @@ mod perf_engine;
 mod seed;
 mod site;
 #[cfg(test)]
+mod stop_e2e;
+#[cfg(test)]
 mod testkit;
 #[cfg(test)]
 mod window_batch;
@@ -850,14 +852,14 @@ async fn serve(
                 r = &mut server => {
                     stop(&mut housekeeping);
                     incoming.stop().await;
-                    side.stop(site::ENGINE_STOP).await;
+                    side.stop(site::ENGINE_STOP, IMPORTS_STOP).await;
                     r?;
                     return Ok(());
                 }
                 r = &mut side.web => {
                     stop(&mut housekeeping);
                     incoming.stop().await;
-                    side.stop(site::ENGINE_STOP).await;
+                    side.stop(site::ENGINE_STOP, IMPORTS_STOP).await;
                     r?;
                     return Ok(());
                 }
@@ -911,14 +913,17 @@ async fn serve(
         match next {
             Next::Stop => {
                 stop(&mut housekeeping);
-                side.stop(site::ENGINE_STOP).await;
+                side.stop(site::ENGINE_STOP, IMPORTS_STOP).await;
                 tracing::info!("stopping");
                 return Ok(());
             }
             Next::Restart => {
                 stop(&mut housekeeping);
-                side.stop(site::ENGINE_STOP_RESTART).await;
+                let left = side.stop(site::ENGINE_STOP_RESTART, IMPORTS_STOP_RESTART).await;
                 drop(server);
+                if left > 0 {
+                    return Err(restart_refused(left));
+                }
                 continue;
             }
             Next::Import => {}
@@ -927,7 +932,11 @@ async fn serve(
         tracing::info!("import: the imported data is checked; this server stops its uploads and switches to it");
         let g = gate.clone();
         // the history and the web side first: they write to the data folder without the gate
-        side.stop(site::ENGINE_STOP_RESTART).await;
+        let left = side.stop(site::ENGINE_STOP_RESTART, IMPORTS_STOP_RESTART).await;
+        if left > 0 {
+            stop(&mut housekeeping);
+            return Err(restart_refused(left));
+        }
         let pause = match tokio::task::spawn_blocking(move || g.pause(GATE_WAIT)).await? {
             Ok(p) => p,
             Err(e) => {
@@ -1032,14 +1041,9 @@ impl Side {
                 stopped.push(format!("the Wall Connector{}", if n == 1 { "" } else { "s" }));
             }
         }
-        if let Some(app) = &self.app
-            && let Ok(im) = app.service::<web::resources::imports::Imports>()
-        {
-            let n = im.stop_for_move();
-            let t0 = tokio::time::Instant::now();
-            while im.running() > 0 && t0.elapsed() < MOVE_STOP_WAIT {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+        if let Some(im) = self.imports() {
+            let n = im.stop_all();
+            imports_ended(&im, MOVE_STOP_WAIT).await;
             if n > 0 {
                 stopped.push(format!("{n} import{} under way", if n == 1 { "" } else { "s" }));
             }
@@ -1066,8 +1070,21 @@ impl Side {
         stopped.join(", ")
     }
 
-    /// Stops the web port (its connections end) and then the engine (waiting at most `wait` for a log under way).
-    async fn stop(&mut self, wait: Duration) {
+    /// The imports' service of the web side, if it runs.
+    fn imports(&self) -> Option<Arc<web::resources::imports::Imports>> {
+        self.app.as_ref().and_then(|a| a.service::<web::resources::imports::Imports>().ok())
+    }
+
+    /// Stops the checks and imports under way (at their next read or batch of rows), the web port (its connections
+    /// end) and then the engine (waiting at most `wait` for a log under way); then waits at most `imports_wait` for
+    /// the imports to end. How many imports and checks still run after that (each writes nothing more once it sees
+    /// its stop; its job stays as saved, and the next start makes a cut import `ready`, interrupted).
+    async fn stop(&mut self, wait: Duration, imports_wait: Duration) -> usize {
+        // first: the imports' own threads are not the runtime's tasks, and nothing else tells them
+        let imports = self.imports();
+        if let Some(im) = &imports {
+            im.stop_all();
+        }
         self.web = Box::pin(std::future::pending());
         if let Some(t) = self.tesla.take() {
             t.stop();
@@ -1090,7 +1107,55 @@ impl Side {
         if let Some(mut e) = self.engine.take() {
             e.stop(wait).await;
         }
+        match imports {
+            Some(im) => {
+                let left = imports_ended(&im, imports_wait).await;
+                if left > 0 {
+                    tracing::warn!(
+                        "imports and checks still under way after {} s: {left} (told to stop, they write nothing more)",
+                        imports_wait.as_secs()
+                    );
+                }
+                left
+            }
+            None => 0,
+        }
     }
+}
+
+/// How long a stop waits for the imports under way to end (each ends at its next read or batch of rows).
+const IMPORTS_STOP: Duration = Duration::from_secs(3);
+/// The same before a restart or an import's switch in this process: an import still running then would write beside
+/// the next start's, so the process exits instead ([`restart_refused`]).
+const IMPORTS_STOP_RESTART: Duration = Duration::from_secs(30);
+
+/// Waits at most `wait` for the checks and imports under way to end, telling any started meanwhile (a request under
+/// way as the web port closed) to stop too. How many still run.
+async fn imports_ended(im: &web::resources::imports::Imports, wait: Duration) -> usize {
+    let t0 = tokio::time::Instant::now();
+    loop {
+        im.stop_all();
+        let n = im.running();
+        if n == 0 || t0.elapsed() >= wait {
+            return n;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The error that ends the process rather than start again in it while `left` imports still run: the old run's
+/// thread would go on writing beside the new start, whose load makes the same job `ready` again (two runs of one
+/// import). Exiting ends it, as a kill would; the container starts the server again, and that start makes the job
+/// `ready`, interrupted (and carries on an import's switch or a move as at any start).
+fn restart_refused(left: usize) -> Box<dyn std::error::Error> {
+    format!(
+        "{left} import{} still under way did not stop in {} s; exiting rather than starting again beside {}: the next \
+         start carries on",
+        if left == 1 { "" } else { "s" },
+        IMPORTS_STOP_RESTART.as_secs(),
+        if left == 1 { "it" } else { "them" }
+    )
+    .into()
 }
 
 /// The move side of the running server, with its uploads (for the line about bridges still sending here).
@@ -2754,7 +2819,7 @@ mod tests {
         moving::import::unused_but(&nd, &nk, &import_options().first_start_also).unwrap();
         inst.housekeeping.abort();
         inst.ticker.abort();
-        inst.side.stop(Duration::from_secs(10)).await;
+        inst.side.stop(Duration::from_secs(10), IMPORTS_STOP).await;
         drop(inst);
         let mut opts = import_options();
         opts.min_free = 0;
@@ -2774,7 +2839,7 @@ mod tests {
         let mut inst = start(&nd, &nk, &gate, &net, &[], &MoveEnv::default(), hashing, &claim).await.unwrap();
         inst.housekeeping.abort();
         inst.ticker.abort();
-        inst.side.stop(Duration::from_secs(10)).await;
+        inst.side.stop(Duration::from_secs(10), IMPORTS_STOP).await;
 
         // a server someone set up is in use all the same: an account is the owner's
         std::fs::create_dir_all(nd.join("accounts")).unwrap();

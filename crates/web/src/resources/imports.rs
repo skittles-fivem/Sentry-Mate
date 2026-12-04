@@ -178,10 +178,11 @@ impl Imports {
         let _ = self.gate.set(g);
     }
 
-    /// The data moved to another server: every check and import under way stops at its next read and writes
-    /// nothing more (its job stays as it was saved; after `move undo` a cut import goes back to `ready`, and on the
-    /// new server too). How many were under way.
-    pub fn stop_for_move(&self) -> usize {
+    /// The server stops, restarts or its data moved to another server: every check and import under way stops at its
+    /// next read or batch of rows and writes nothing more. Its job stays as it was saved: the next start puts a cut
+    /// import back to `ready` (interrupted; after `move undo`, and on the new server too) and checks a cut check
+    /// again. How many were under way.
+    pub fn stop_all(&self) -> usize {
         let st = self.lock();
         for l in st.live.values() {
             l.stop.store(true, Ordering::Relaxed);
@@ -1109,7 +1110,8 @@ fn spawn_check(app: &AppState, id: &str) -> ApiResult<()> {
                 Outcome::Tm(im::check(&e, open))
             }
         };
-        if live.stop.load(Ordering::Relaxed) {
+        // (a check cut by the server stopping is checked again at the next start)
+        if live.stop.load(Ordering::Relaxed) || e.is_stopping() {
             all.lock().live.remove(&id);
             return;
         }
@@ -1469,6 +1471,8 @@ async fn start(
             j.cars.iter().filter(|c| c.matched.as_deref() != Some(WITH)).cloned().collect();
         let teslafi = j.is_teslafi();
         let parts = j.parts();
+        // (ended between two batches of rows too, not only at its next read: a TeslaFi run reads its whole file first)
+        m.stop = Some(live.stop.clone());
         tokio::task::spawn_blocking(move || {
             let mut open = im::counted(opener(&app2, &id2), live.read.clone(), live.stop.clone());
             let pairs: Vec<(BackupCar, Value)> =
@@ -1497,7 +1501,9 @@ async fn start(
                     im::report_json(&done.report, &done.cars, &pairs, true)
                 })
             };
-            if live.stop.load(Ordering::Relaxed) {
+            // stopped, or cut by the server stopping: the job stays `importing`, which the next start makes `ready`
+            // (interrupted), never `failed`
+            if live.stop.load(Ordering::Relaxed) || e.is_stopping() {
                 all2.lock().live.remove(&id2);
                 return;
             }
@@ -1552,7 +1558,9 @@ fn start_can(app: &AppState, all: &Imports, e: Arc<Engine>, mut j: Job) -> ApiRe
         let mut open = im::counted(opener(&app2, &id2), live.read.clone(), live.stop.clone());
         let r = can::guarded(|| open().map_err(can::CanImportError::from).and_then(|r| can::run(&e, r, &pass)));
         let _ = std::fs::remove_dir_all(spool_of(&app2, &id2));
-        if live.stop.load(Ordering::Relaxed) {
+        // stopped, or cut by the server stopping (its engine no longer stores nor decodes): the job stays `importing`,
+        // which the next start makes `ready` (interrupted), never `failed`
+        if live.stop.load(Ordering::Relaxed) || e.is_stopping() {
             // discarded: its folder went with it (unless the spool came back meanwhile: then it goes now)
             if !all2.lock().jobs.contains_key(&id2) {
                 let _ = std::fs::remove_dir(folder(&app2, &id2));
