@@ -110,6 +110,8 @@ const curveSpanOf = (q) => (q.curve_span === 'period' ? 'period' : 'all');
 const curveRead = (ctx, cid, f, span) => ctx.api.get(`cars/${enc(cid)}/charging-stats/dc-curve`, span === 'period'
   ? { from_ms: ctx.params.from_ms, to_ms: ctx.params.to_ms, places: f.places || null }
   : { places: f.places || null, mark_from_ms: ctx.params.from_ms, mark_to_ms: ctx.params.to_ms });
+// the car picker's all-time DC counts: asked at most this many cars at once
+const DC_COUNTS_AT_ONCE = 4;
 // one car's charges (without a car, the cars the fleet has decide the queries)
 export function prefetch(ctx) {
   const reads = [placesRead(ctx), fleetRead(ctx)];
@@ -868,9 +870,15 @@ export async function mount(ctx) {
   let allTimeDc = null;
   const allTimeDcCounts = () => (allTimeDc ||= (async () => {
     const m = new Map(viewCars.map((cid) => [cid, null])); // in the picker's order (the first of a tie wins)
-    await Promise.all(viewCars.map(async (cid) => {
-      try { m.set(cid, (await ctx.api.page(`cars/${enc(cid)}/charges`, { kind: 'dc', places: f.places || null }, { limit: 1 }))?.totals?.count ?? null); } catch { m.set(cid, null); }
-    }));
+    // a few at a time: up to 256 cars, each asking the server for all of its history
+    const todo = [...viewCars];
+    const next = async () => {
+      for (let cid = todo.shift(); cid != null; cid = todo.shift()) {
+        if (!ctx.alive()) return;
+        try { m.set(cid, (await ctx.api.page(`cars/${enc(cid)}/charges`, { kind: 'dc', places: f.places || null }, { limit: 1 }))?.totals?.count ?? null); } catch { m.set(cid, null); }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(DC_COUNTS_AT_ONCE, todo.length) }, next));
     return m;
   })());
   async function paintCurve(rows, my) {
@@ -913,7 +921,7 @@ export async function mount(ctx) {
         ...data.sessions.flatMap((s) => s.points.map((p) => ({ kind: 'session', charge: s.charge, label: s.label, start: iso(s.start_ms), in_period: inPeriod(s.start_ms) ? 'yes' : 'no', ...p }))),
       ], csvCols, 'cs.chart.dc_curve_sessions')),
       h('div', { class: 'chart-head' }, title, h('span', { class: 'chart-side' }, read)),
-      legend, h('div', { class: 'curve-wrap', cover: ['cs.chart.dc_curve_median', 'cs.link.dc_curve_details'] }, plotEl),
+      legend, h('div', { class: 'curve-wrap', cover: 'cs.chart.dc_curve_median' }, plotEl),
       h('p', { class: 'note' }, `One dot per battery percent of each session, coloured by battery temperature (a cold pack charges slower). The line is this car’s median power at each percent over every one of these sessions${allTime ? ', all time' : ''}${at}.${marked ? ' The sessions of the period are solid, the others faint.' : ''} Point at a dot (or tap it) to see its session’s date and power.`));
     try { data = await curveRead(ctx, curveCar, f, curveSpan); } catch (e) { replace(plotEl, h('p', { class: 'note warn' }, `The curve could not be loaded: ${e.message}`)); return; }
     if (my !== statsGen || !ctx.alive()) return;

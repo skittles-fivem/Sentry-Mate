@@ -547,7 +547,7 @@ Not on the CAN bus, and what Sentry Mate does instead:
 - **Charging places.** Map and tables of places by energy and by cost, grouped by saved place or position, paged.
   Covers: `cs.map.energy_by_location`, `cs.table.top_energy`, `cs.table.top_energy.location`, `cs.table.top_energy.charged`, `cs.table.top_cost`, `cs.table.top_cost.location`, `cs.table.top_cost.cost`
 - **Fast-charging curve.** Power against battery % for every DC session, coloured by battery temperature, with this car's median curve; pointing at a dot shows its session's date and power.
-  Covers: `cs.chart.dc_curve_sessions`, `cs.chart.dc_curve_median`, `cs.link.dc_curve_details`
+  Covers: `cs.chart.dc_curve_sessions`, `cs.chart.dc_curve_median`
 - **Whole page (docs screenshot).** The documentation gallery picture of this TeslaMate page.
   Covers: `shots.charges`, `shots.charging-stats`
 

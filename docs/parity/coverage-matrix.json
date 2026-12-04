@@ -2767,15 +2767,6 @@
    "page_name": "Charges"
   },
   {
-   "id": "cs.link.dc_curve_details",
-   "tab": "dash.charging-stats",
-   "page": "charges",
-   "section": "Fast-charging curve",
-   "data_status": "have",
-   "inventory": "charges",
-   "page_name": "Charges"
-  },
-  {
    "id": "cs.table.charge_stats",
    "tab": "dash.charging-stats",
    "page": "charges",
