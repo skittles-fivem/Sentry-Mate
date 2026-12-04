@@ -273,6 +273,18 @@ mod tests {
         false
     }
 
+    /// Waits until none of the engine's threads that write the data folder runs (the warm thread gives its place back
+    /// just after its pass is marked ended): whether that came within 10 s.
+    async fn writers_gone(e: &Engine) -> bool {
+        for _ in 0..200 {
+            if e.writers_running() == 0 {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    }
+
     /// A panic while a car's long periods are worked out: the pass goes on with the other cars, ends, and a later
     /// ask for that car starts a pass again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -292,7 +304,7 @@ mod tests {
         assert!(pass_ended(&e).await, "the pass never ended");
         assert_eq!(series_kept(&e, a), 0);
         assert!(series_kept(&e, b) > 0, "the other car's long periods were not worked out");
-        assert_eq!(e.writers_running(), 0);
+        assert!(writers_gone(&e).await, "the warm thread never gave its place back");
         // the failure gone: asked again, the car is worked out
         lock(&e.inner.warm).panic_car = None;
         e.warm(Some(a));
