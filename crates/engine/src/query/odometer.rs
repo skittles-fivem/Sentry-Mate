@@ -7,8 +7,10 @@
 //! that each agree with the one before them and hold the most readings is kept, the rest dropped. So a stretch of
 //! another car's rows, a distance read in the wrong unit or a single bad value (too high or too low) is left out
 //! however early it comes, and on its own: the readings after it are not (the first reading of a period no longer
-//! decides the period's distance). Each reading looks back a bounded number of readings and runs, so the cost is
-//! linear in the readings. The series is kept per car while its data stays the same ([`crate::memo`]).
+//! decides the period's distance). The chain never ends on a reading further on from the one before it than the
+//! drives logged in between: a single high reading as the newest, or followed by one reading only, is not kept until
+//! a reading after it agrees. Each reading looks back a bounded number of readings and runs, so the cost is linear
+//! in the readings. The series is kept per car while its data stays the same ([`crate::memo`]).
 
 use super::drives::each;
 use super::system::Shown;
@@ -25,6 +27,9 @@ const MAX_KMH: f64 = 400.0;
 const SLACK_KM: f64 = 2.0;
 /// How many readings back a reading looks for the one it follows.
 const WINDOW: usize = 256;
+/// How far a reading may be on from the one before it in the chain, over the km the drives logged in between (an
+/// odometer reads a little more than the GPS), for the chain to end on it.
+const LOGGED_OVER: f64 = 1.25;
 /// How many runs back a reading also looks, at each run's last reading, for the one it follows: past a bad stretch
 /// longer than [`WINDOW`] (the chain of a sane history breaks rarely).
 const LOOK_BACK: usize = 200;
@@ -35,6 +40,10 @@ struct Reading {
     km: f64,
     /// The drive it is of (its index in reading order): readings of one drive are interpolated between.
     drive: usize,
+    /// The km the drives logged up to it (its own drive's too for its end reading), and how many of those drives
+    /// logged no distance.
+    logged: f64,
+    unlogged: usize,
 }
 
 /// The kept readings, oldest first and never going down, and when each dropped one was.
@@ -47,6 +56,12 @@ pub(crate) struct Odometer {
 fn agree(a: &Reading, b: &Reading) -> bool {
     let hours = b.t.saturating_sub(a.t) as f64 / 3_600_000.0;
     b.km >= a.km - SLACK_KM && b.km - a.km <= SLACK_KM + MAX_KMH * hours
+}
+
+/// Whether `b`, following `a` in the chain, is no further on than the drives logged in between (always so where a
+/// drive in between logged no distance: nothing to weigh it against).
+fn confirmed(a: &Reading, b: &Reading) -> bool {
+    b.unlogged != a.unlogged || b.km - a.km <= SLACK_KM + LOGGED_OVER * (b.logged - a.logged)
 }
 
 impl Odometer {
@@ -98,9 +113,12 @@ impl Odometer {
             best.push(b);
         }
         let mut chosen = vec![false; ok.len()];
-        // the first of the best (an earlier chain wins a tie: it came first)
-        let mut at = best.iter().enumerate().fold(None, |m: Option<usize>, (i, b)| match m {
-            Some(k) if best[k].0 >= b.0 => Some(k),
+        // the first of the best (an earlier chain wins a tie: it came first), never ending on a reading further on
+        // from the one before it than the drives logged: a high reading with no reading after it to agree with it
+        // (the newest, or one whose only reading after it is passed over) is not kept on its own
+        let ends = (0..ok.len()).filter(|&i| best[i].1.is_none_or(|j| confirmed(&ok[j], &ok[i])));
+        let mut at = ends.fold(None, |m: Option<usize>, i| match m {
+            Some(k) if best[k].0 >= best[i].0 => Some(k),
             _ => Some(i),
         });
         while let Some(i) = at {
@@ -177,11 +195,16 @@ pub(crate) fn of(e: &Engine, car: CarId, source: Option<SourceFilter>) -> QResul
     e.memo(car, "odometer", crate::memo::On::All, key, || {
         let shown = Shown::new(e, car, source)?;
         let mut all = Vec::new();
-        let mut n = 0usize;
+        let (mut n, mut logged, mut unlogged) = (0usize, 0.0f64, 0usize);
         each::<Drive>(e, car, 0, u64::MAX, source, &shown, false, |d| {
-            for (t, km) in [(d.start_ms, d.start_odometer_km), (d.end_ms.max(d.start_ms), d.end_odometer_km)] {
+            let start = (d.start_ms, d.start_odometer_km, logged, unlogged);
+            match d.distance_km {
+                Some(km) => logged += km.max(0.0),
+                None => unlogged += 1,
+            }
+            for (t, km, logged, unlogged) in [start, (d.end_ms.max(d.start_ms), d.end_odometer_km, logged, unlogged)] {
                 if let Some(km) = km {
-                    all.push(Reading { t, km, drive: n });
+                    all.push(Reading { t, km, drive: n, logged, unlogged });
                 }
             }
             n += 1;
@@ -200,6 +223,11 @@ mod tests {
     const DAY: u64 = 24 * H;
     const MI: f64 = 1.609_344;
 
+    /// A reading of `km` at `t` of `drive`, its drives having logged as far as the odometer read.
+    fn rd(t: u64, km: f64, drive: usize) -> Reading {
+        Reading { t, km, drive, logged: km, unlogged: 0 }
+    }
+
     /// One drive a day of `km` from `from` km, starting at day `d0`, as (start, end) readings.
     fn days(d0: u64, n: u64, from: f64, km: f64, drive0: usize) -> Vec<Reading> {
         (0..n)
@@ -207,7 +235,7 @@ mod tests {
                 let t = (d0 + i) * DAY + 8 * H;
                 let o = from + i as f64 * km;
                 let drive = drive0 + i as usize;
-                [Reading { t, km: o, drive }, Reading { t: t + H, km: o + km, drive }]
+                [rd(t, o, drive), rd(t + H, o + km, drive)]
             })
             .collect()
     }
@@ -229,9 +257,9 @@ mod tests {
     #[test]
     fn a_not_available_value_and_a_value_in_the_wrong_unit_are_dropped() {
         let mut all = days(0, 10, 41_000.0, 30.0, 0);
-        all.push(Reading { t: 3 * DAY + 12 * H, km: 4_294_967.295, drive: 100 });
+        all.push(rd(3 * DAY + 12 * H, 4_294_967.295, 100));
         // a reading in miles stored as km, in the middle
-        all.push(Reading { t: 5 * DAY + 12 * H, km: 41_150.0 / MI, drive: 101 });
+        all.push(rd(5 * DAY + 12 * H, 41_150.0 / MI, 101));
         let o = Odometer::clean(all);
         assert_eq!(o.dropped_in(0, 10 * DAY), 2);
         assert_eq!(o.first(), Some(41_000.0));
@@ -242,12 +270,7 @@ mod tests {
 
     #[test]
     fn small_dips_are_kept_flat_and_a_drive_is_interpolated() {
-        let all = vec![
-            Reading { t: 0, km: 100.0, drive: 0 },
-            Reading { t: H, km: 150.0, drive: 0 },
-            Reading { t: 2 * H, km: 149.9, drive: 1 },
-            Reading { t: 3 * H, km: 160.0, drive: 1 },
-        ];
+        let all = vec![rd(0, 100.0, 0), rd(H, 150.0, 0), rd(2 * H, 149.9, 1), rd(3 * H, 160.0, 1)];
         let o = Odometer::clean(all);
         assert_eq!(o.dropped_in(0, u64::MAX), 0);
         assert_eq!(o.at(H / 2), Some(125.0));
@@ -269,7 +292,7 @@ mod tests {
     fn one_high_reading_does_not_drop_every_reading_after_it() {
         let mut all = days(0, 30, 89_000.0, 60.0, 0);
         // a drive's end read 500 km too high after an overnight gap (a GPS tail, or another input's odometer)
-        all.push(Reading { t: 30 * DAY + 8 * H, km: 90_800.0 + 500.0, drive: 30 });
+        all.push(rd(30 * DAY + 8 * H, 90_800.0 + 500.0, 30));
         all.extend(days(31, 7, 90_800.0, 60.0, 31));
         let o = Odometer::clean(all);
         assert_eq!(o.dropped_in(0, u64::MAX), 1, "only the spike");
@@ -280,13 +303,38 @@ mod tests {
     #[test]
     fn one_low_end_reading_does_not_drop_every_reading_after_it() {
         let mut all = days(0, 30, 89_000.0, 60.0, 0);
-        all.push(Reading { t: 30 * DAY + 8 * H, km: 90_800.0, drive: 30 });
+        all.push(rd(30 * DAY + 8 * H, 90_800.0, 30));
         // its end 10 km below its own start
-        all.push(Reading { t: 30 * DAY + 9 * H, km: 90_790.0, drive: 30 });
+        all.push(rd(30 * DAY + 9 * H, 90_790.0, 30));
         all.extend(days(31, 7, 90_800.0, 60.0, 31));
         let o = Odometer::clean(all);
         assert_eq!(o.dropped_in(0, u64::MAX), 1, "only the low end");
         let (a, b) = (o.at(31 * DAY).unwrap(), o.at(38 * DAY).unwrap());
         assert!((b - a - 420.0).abs() < 1e-6, "{a} {b}");
+    }
+
+    /// A drive's start read 500 km too high after an overnight gap (its drives logged 90,800 km by then).
+    fn high_start() -> Reading {
+        Reading { t: 30 * DAY + 8 * H, km: 91_300.0, drive: 30, logged: 90_800.0, unlogged: 0 }
+    }
+
+    #[test]
+    fn a_high_newest_reading_is_not_kept_on_its_own() {
+        let mut all = days(0, 30, 89_000.0, 60.0, 0);
+        all.push(high_start());
+        let o = Odometer::clean(all);
+        assert_eq!(o.dropped_in(0, u64::MAX), 1, "only the spike");
+        assert_eq!(o.last().map(|l| l.0), Some(90_800.0));
+    }
+
+    #[test]
+    fn a_high_reading_followed_by_one_true_reading_gives_way_to_it() {
+        let mut all = days(0, 30, 89_000.0, 60.0, 0);
+        all.push(high_start());
+        // the drive's true end, 60 km on
+        all.push(rd(30 * DAY + 9 * H, 90_860.0, 30));
+        let o = Odometer::clean(all);
+        assert_eq!(o.dropped_in(0, u64::MAX), 1, "only the spike");
+        assert_eq!(o.last().map(|l| l.0), Some(90_860.0));
     }
 }
