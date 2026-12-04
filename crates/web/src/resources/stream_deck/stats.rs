@@ -344,7 +344,7 @@ fn at_of(id: &str, n: &NowView, range: Range) -> Option<u64> {
         "battery" => at(&n.soc_pct),
         "range" => match range {
             Range::Ideal => at(&n.ideal_range_km).or(at(&n.range_km)),
-            Range::Rated => at(&n.range_km),
+            Range::Car => at(&n.range_km),
         },
         "speed" => at(&n.speed_kph),
         "gear" => at(&n.gear),

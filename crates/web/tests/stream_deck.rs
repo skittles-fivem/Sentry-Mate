@@ -852,8 +852,8 @@ async fn the_live_stream_sends_at_most_one_frame_every_gap_however_fast_the_cars
     let d = deck().await;
     let mut admin = d.s.admin().await;
     let token = make(&mut admin, &["c2"]).await["token"].as_str().unwrap().to_string();
-    let (sink, red) = live_link_of(&d, &mut admin, "c2").await;
-    assert!(sink.frames(&red, &[inlet_frame(now_us(), 20.0)]));
+    let feed = live_feed_of(&d, "c2");
+    assert!(feed.frames(&[inlet_frame(now_us(), 20.0)]));
     let auth = format!("Bearer {token}");
     let client = d.s.client();
     let mut st = client.open_stream("/api/v1/deck/live?car=c2", &[("Authorization", &auth)]).await;
@@ -862,7 +862,7 @@ async fn the_live_stream_sends_at_most_one_frame_every_gap_however_fast_the_cars
     // a frame every 5 ms, each a whole degree more than the one before: every one changes a text
     let began = std::time::Instant::now();
     for i in 1..=60 {
-        assert!(sink.frames(&red, &[inlet_frame(now_us(), 20.0 + f64::from(i))]));
+        assert!(feed.frames(&[inlet_frame(now_us(), 20.0 + f64::from(i))]));
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     // (what came while the frames did, and a moment after)

@@ -523,7 +523,7 @@ function parts(s) {
 
 /**
  * The key's picture: the stat's name, its value big, its unit and age small. A `live` key (its values stream from the
- * car) says LIVE at its foot with a steady filled dot (it does not change with the values, so a key updated up to ten times
+ * car) says LIVE at its foot with a steady filled dot (it does not change with the values, so a key updated up to twenty times
  * a second does not blink) and a full border: so a live key is told from one showing the logs' values.
  */
 function picture({ title, value, unit, foot, dim, warn, error, ink, live = false }) {
