@@ -2579,9 +2579,11 @@ fn keep_before(t: &mut timeline::Timeline, end: u64) {
 /// The note of windows to build (`note`, as it is now) once a piece of the window `[.., to)` worked out for its first
 /// span `(a, b)` is built up to `end` ([`Engine::rebuild_noted`]): the span crossed off and, where the window is not
 /// built to its end, the rest of it noted in its place: `(end, b)` while the piece ended before the span's end,
-/// `(end, to)` once it reached past it (the rows after `end` up to the window's end are still to build, as built
-/// whole). So nothing of the window is left out should the next pass work out a window of its own (a live log came
-/// between, or a restart). Returns the note, and the rest when it is the note's first span as it stands: only then
+/// `(end, to - 1)` once it reached past it (the rows after `end` up to the window's end are still to build, as built
+/// whole). A noted span is of data in `[a, b]` ([`Engine::window_of`]), and the window's data ends before `to`: noted
+/// as `(end, to)`, a window at the car's newest data (`to` just past it) was worked out again to one more ms, its last
+/// state a ms longer than built whole. So nothing of the window is left out should the next pass work out a window of
+/// its own (a live log came between, or a restart). Returns the note, and the rest when it is the note's first span as it stands: only then
 /// is the window `[end, to)` carried to the next pass. Another span (a later one first, or the rest joined with
 /// one) gets a window of its own: the rest of this one was worked out for `(a, b)` alone and may not reach it.
 fn noted_after(note: Vec<Span>, (a, b): Span, end: u64, to: u64) -> (Vec<Span>, Option<Span>) {
@@ -2602,7 +2604,8 @@ fn noted_after(note: Vec<Span>, (a, b): Span, end: u64, to: u64) -> (Vec<Span>, 
             left.push((b, y));
         }
     }
-    let rest = (end < to).then_some((end, if end < b { b } else { to }));
+    // (a slice ends well before the window's end, so the rest is never empty: at least `(end, end + 1)` all the same)
+    let rest = (end < to).then_some((end, if end < b { b } else { to.saturating_sub(1).max(end.saturating_add(1)) }));
     left.extend(rest);
     let left = join_spans(left);
     let carry = rest.filter(|r| left.first() == Some(r));
@@ -3156,6 +3159,33 @@ mod plan_tests {
         assert_eq!(super::data_end(&meta, x + 2 * DAY_MS, u64::MAX), x + 2 * DAY_MS);
         meta.newest_ms = None;
         assert_eq!(super::data_end(&meta, x, u64::MAX), x);
+    }
+
+    /// The rest of a window at the car's newest data, noted once a slice of it reached past its span, is worked out
+    /// again (nothing carried: something was written to the car between, or the rest joined another span) to the
+    /// window's own end, just past the newest data: noted to that end, it was worked out to a ms further, and the car's
+    /// last state, asleep to the window's end, ended a ms later than when built whole or after every log.
+    #[test]
+    fn the_rest_of_a_window_at_the_newest_data_ends_where_the_window_does() {
+        let (e, car, _dir) = engine();
+        let h = 3_600_000;
+        // 2026-01-02T00:00:00Z, the car's data to ten hours into the next day
+        let x = 1_767_312_000_000;
+        let newest = x + DAY_MS + 10 * h;
+        let mut meta = records::meta(&e.inner.db, car).unwrap();
+        (meta.first_ms, meta.newest_ms) = (Some(x), Some(newest));
+        records::put_meta(&e.inner.db, car, &meta).unwrap();
+        let span = (x, x + DAY_MS);
+        let (_, to) = e.window_of(car, &meta, span.0, span.1).unwrap();
+        assert_eq!(to, newest + 1, "the window to just past the newest data");
+        // a slice of it ended two hours past its span; alone in the note, or with a later log's span after it
+        let end = x + DAY_MS + 2 * h;
+        for note in [vec![span], vec![span, (x + DAY_MS + 5 * h, newest)]] {
+            let (left, _) = super::noted_after(note.clone(), span, end, to);
+            let &(a, b) = left.first().unwrap();
+            assert_eq!(a, end, "{note:?}: {left:?}");
+            assert_eq!(e.window_of(car, &meta, a, b).unwrap().1, to, "{note:?}: the rest {left:?} past the window");
+        }
     }
 }
 
