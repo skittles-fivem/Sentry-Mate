@@ -76,46 +76,108 @@ impl EngineRun {
         Ok(EngineRun { engine, rt: Some(rt) })
     }
 
-    /// Stops the background work, waiting at most `wait` for a log being decoded (what is left is picked up on the
-    /// next start: the engine compares every car's logs with what it recorded). `Some` when the engine's own threads
-    /// that write the data folder still ran after `wait`: the data folder must not change (an import switched to, a
-    /// move, a restart) before [`Lingering::wait`] says they ended.
+    /// Stops the background work, waiting at most `wait` in all for a log being decoded (what is left is picked up on
+    /// the next start: the engine compares every car's logs with what it recorded). `Some` when the engine's own
+    /// threads that write the data folder, or its runtime's work under way, still ran after `wait`: the data folder
+    /// must not change (an import switched to, a move, a restart) before [`Lingering::wait`] says they ended. The
+    /// wait is in short steps, so a stop left part way (a stop signal meanwhile) holds nothing for longer than one.
     pub async fn stop(&mut self, wait: Duration) -> Option<Lingering> {
+        let until = tokio::time::Instant::now() + wait;
         // a compaction pass ends at its next unit (a few seconds at most), before the data folder may change
         let e = self.engine.clone();
         let _ = tokio::task::spawn_blocking(move || e.compact_stop()).await;
         // a full rebuild's worker outlives the runtime: told first, so it leaves its run for the next start rather
         // than go on with a runtime that no longer answers it; the threads that write the data folder by themselves
-        // (the pack's day readings, the long periods worked out ahead) outlive it too: they end at their next step,
-        // waited for the caller's whole wait, before the data folder may change
+        // (the full rebuild's worker, the pack's day readings, the long periods worked out ahead) outlive it too:
+        // they end at their next step, waited for before the data folder may change
         self.engine.stopping();
-        let e = self.engine.clone();
-        let ended = tokio::task::spawn_blocking(move || e.stop_writers(wait)).await.unwrap_or(false);
-        if let Some(rt) = self.rt.take() {
-            let _ = tokio::task::spawn_blocking(move || rt.shutdown_timeout(wait)).await;
+        let mut ended = writers_end(&self.engine, until).await;
+        // the runtime's own work under way ends on a thread of its own (a wait given up holds nothing): waited for as
+        // a restart always did, up to its whole wait, before the data folder may change
+        let rt = self.rt.take().map(|rt| {
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            let spawned = std::thread::Builder::new().name("engine-stop".into()).spawn(move || {
+                rt.shutdown_timeout(ENGINE_STOP_RESTART);
+                tx.send_replace(true);
+            });
+            if let Err(e) = spawned {
+                // (no thread for it: the runtime stops without waiting, as when it is dropped)
+                tracing::warn!("the history's runtime stops without waiting for its work: {e}");
+                return None;
+            }
+            Some(rx)
+        });
+        let mut rt = rt.flatten();
+        if let Some(rx) = rt.as_mut() {
+            let left = until.saturating_duration_since(tokio::time::Instant::now()).max(RT_LOOK);
+            // (a runtime thread that ended without saying so ended all the same)
+            if tokio::time::timeout(left, rx.wait_for(|d| *d)).await.is_err() {
+                ended = false;
+            }
         }
-        (!ended).then(|| Lingering(self.engine.clone()))
+        if ended {
+            return None;
+        }
+        let n = self.engine.writers_running();
+        if n > 0 {
+            tracing::warn!("{n} of the engine's background threads still ran {wait:?} after it stopped");
+        }
+        Some(Lingering { engine: self.engine.clone(), rt })
     }
 }
 
-/// A stopped engine whose own threads that write the data folder still ran when its stop gave up waiting for them.
-pub struct Lingering(engine::Engine);
+/// How long one step of a wait for the engine's writers blocks a thread (a wait given up holds that thread, and so the
+/// end of the process's runtime, no longer than this).
+const WAIT_STEP: Duration = Duration::from_secs(1);
+/// The least time a stop looks for its runtime's end (ending at once when it has nothing under way).
+const RT_LOOK: Duration = Duration::from_millis(100);
+
+/// Waits until the engine's own threads that write the data folder ended, or `until`, in steps of [`WAIT_STEP`]:
+/// whether they ended.
+async fn writers_end(e: &engine::Engine, until: tokio::time::Instant) -> bool {
+    loop {
+        let step = until.saturating_duration_since(tokio::time::Instant::now()).min(WAIT_STEP);
+        let e = e.clone();
+        match tokio::task::spawn_blocking(move || e.stop_writers_quietly(step)).await {
+            Ok(0) => return true,
+            Ok(_) => {}
+            // (the wait itself failed: looked at again after a while)
+            Err(_) => tokio::time::sleep(step).await,
+        }
+        if tokio::time::Instant::now() >= until {
+            return false;
+        }
+    }
+}
+
+/// A stopped engine whose own threads that write the data folder (or whose runtime's work under way) still ran when
+/// its stop gave up waiting for them.
+pub struct Lingering {
+    engine: engine::Engine,
+    /// The runtime's end (`true` once it ended); `None`: no runtime to wait for.
+    rt: Option<tokio::sync::watch::Receiver<bool>>,
+}
 
 impl Lingering {
     /// Waits until those threads ended (each ends at its next step), saying now and then that `what` waits for them:
-    /// nothing may change the data folder while one of them may still write it.
-    pub async fn wait(self, what: &str) {
+    /// nothing may change the data folder while one of them may still write it. It waits in steps of [`WAIT_STEP`]:
+    /// given up (a stop signal meanwhile), it holds no thread for longer than one.
+    pub async fn wait(mut self, what: &str) {
+        let mut said = tokio::time::Instant::now();
         loop {
-            let e = self.0.clone();
-            match tokio::task::spawn_blocking(move || e.stop_writers(ENGINE_STOP_RESTART)).await {
-                Ok(true) => return,
-                Ok(false) => {
-                    tracing::warn!(
-                        "{what}: waiting for the history's background work to end before the data folder changes"
-                    )
-                }
-                // (the wait itself failed: waited for again)
-                Err(_) => tokio::time::sleep(ENGINE_STOP).await,
+            let writers = writers_end(&self.engine, tokio::time::Instant::now() + WAIT_STEP).await;
+            let rt = match self.rt.as_mut() {
+                Some(rx) => tokio::time::timeout(WAIT_STEP, rx.wait_for(|d| *d)).await.is_ok(),
+                None => true,
+            };
+            if writers && rt {
+                return;
+            }
+            if said.elapsed() >= ENGINE_STOP_RESTART {
+                said = tokio::time::Instant::now();
+                tracing::warn!(
+                    "{what}: waiting for the history's background work to end before the data folder changes"
+                );
             }
         }
     }

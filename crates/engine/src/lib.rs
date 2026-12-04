@@ -1333,6 +1333,17 @@ impl Engine {
     /// whether they all ended. The runtime's shutdown neither waits for them nor stops them, and the data folder may
     /// change once the engine has stopped (an import switched to, a move, a restart in the same process).
     pub fn stop_writers(&self, wait: std::time::Duration) -> bool {
+        let n = self.stop_writers_quietly(wait);
+        if n > 0 {
+            tracing::warn!("{n} of the engine's background threads still ran {wait:?} after it stopped");
+            return false;
+        }
+        true
+    }
+
+    /// [`Engine::stop_writers`] saying nothing in the log (a caller waiting in short steps says it once): how many of
+    /// those threads still ran after `wait`.
+    pub fn stop_writers_quietly(&self, wait: std::time::Duration) -> usize {
         self.stopping();
         let n = lock(&self.inner.writers.running);
         let (n, _) = self
@@ -1341,11 +1352,7 @@ impl Engine {
             .gone
             .wait_timeout_while(n, wait, |n| *n > 0)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *n > 0 {
-            tracing::warn!("{} of the engine's background threads still ran {wait:?} after it stopped", *n);
-            return false;
-        }
-        true
+        *n
     }
 
     /// A place of a thread that writes the data folder by itself, held until dropped (tests: a stop waits for it);
