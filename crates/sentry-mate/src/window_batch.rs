@@ -1499,7 +1499,10 @@ async fn layout_change(days: u32, how: Logs, back: u32, api_days: u32) -> (u64, 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_gps_layout_change_by_day_gives_the_history_a_window_per_log_gives() {
     let (before, now) = layout_change(2, Logs::SentrySparse, 3, 1).await;
-    assert!(now * 10 < before, "{now} windows against {before}");
+    // (by day on the history in use: a day's windows are rebuilt in pieces an hour or more long, cut at its stored
+    // cut points and settled spans, the car let go between them for its live logs, so some 25 a day at most, where
+    // this car's sparse logs come six an hour)
+    assert!(now * 5 < before && now <= 2 * 2 * 26, "{now} windows against {before}");
     layout_change(2, Logs::Alone, 0, 0).await;
 }
 
