@@ -361,6 +361,10 @@ impl Engine {
             }
             self.add_key(car, key)?;
         }
+        // the key's logs worked on in the car it goes to at once, not after the car it leaves is done with: taking
+        // out what they gave that car waits for its lock piece by piece (a long job of it lets it in only between
+        // its steps), and meanwhile the new car's timeline would have only the key's new logs, not the drives and
+        // charges before them that its stretches start from
         self.reconcile(Some(car));
         // what the key's logs gave the car it leaves goes with it: its trips and positions are the other car's
         if let Some(other) = left {

@@ -1933,7 +1933,9 @@ fn nothing_left_at(e: &Engine, k: &Kit, car: u32, mins: &[u64]) {
 
 /// An admin moves a key to another car while its car is in a long job that lets the car go and takes it again at
 /// once between its steps (the lock is not fair): the key is the other car's at once, its new log shows there within
-/// seconds, and a new logger's first log gets a car meanwhile; none of it waits for the job's end.
+/// seconds, and a new logger's first log gets a car meanwhile; none of it waits for the job's end, nor for the
+/// taking out of what the key gave its old car (its logs worked on in the new car from the first, so the new log's
+/// minute shows after their drives there).
 #[test]
 fn key_moved_off_a_busy_car_never_waits_for_its_job() {
     rt().block_on(async {
@@ -1956,6 +1958,8 @@ fn key_moved_off_a_busy_car_never_waits_for_its_job() {
         while !e.car_lock_held_for_tests(car) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        // (taking the key's samples out of the car it leaves takes long: the car it goes to never waits for that)
+        e.drop_samples_pause_for_tests(9_000);
         let began = Instant::now();
         let moved = {
             let e = e.clone();
@@ -1974,6 +1978,7 @@ fn key_moved_off_a_busy_car_never_waits_for_its_job() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(!job.is_finished(), "the job ended too soon for the test");
+        e.drop_samples_pause_for_tests(0);
         tokio::task::block_in_place(|| job.join().unwrap());
         tokio::task::block_in_place(|| moved.join().unwrap()).unwrap();
         e.idle().await;
