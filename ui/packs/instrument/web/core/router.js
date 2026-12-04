@@ -23,7 +23,7 @@ import * as api from '../shared/api.js';
 import * as state from '../shared/state.js';
 import { loadPage, reloadPage, isPageFailed, firstPageDrawn } from '../shared/build.js';
 import { scrolling, afterScroll, SCROLL_REST_MS } from './stage.js';
-import { h, replace, holdScroll, builtWith, ready as markReady, failed as markFailed, unready, setTitle as docTitle, on } from '../shared/dom.js';
+import { h, replace, holdScroll, dropHold, builtWith, ready as markReady, failed as markFailed, unready, setTitle as docTitle, on } from '../shared/dom.js';
 import { resolvePeriod, periodParams, shownZone } from '../shared/time.js';
 import { pageInfo } from './pages.js';
 import * as frame from './frame.js';
@@ -45,6 +45,25 @@ const MAIN = ['car', 'drives', 'drive', 'charges', 'battery', 'statistics', 'tim
 // is swapped in at once, and the jump check, ui/tools/jumps.js, passes with them)
 const takesStale = (id) => !BARE.has(id) && !/^(settings-|import$)/.test(id);
 const pageModule = (id) => import(`../pages/${id}.js`);
+const left = new Map();  // address -> where the window was scrolled on that page, for Back / Forward
+let popped = false;      // the address change under way is Back / Forward
+const addressNow = () => globalThis.location.pathname + globalThis.location.search;
+
+/** Scroll to y once the page is tall enough to show it (at most 3 s; a reader who scrolls first is left alone). */
+function restoreScroll(y, rec) {
+  const t0 = performance.now();
+  const evs = ['wheel', 'touchstart', 'keydown', 'mousedown'];
+  let off = false;
+  const quit = () => { off = true; for (const e of evs) globalThis.removeEventListener(e, quit); };
+  for (const e of evs) globalThis.addEventListener(e, quit, { passive: true });
+  const step = () => {
+    if (off || mounted !== rec) { quit(); return; }
+    const max = document.documentElement.scrollHeight - globalThis.innerHeight;
+    if (max >= y - 1 || performance.now() - t0 > 3000) { globalThis.scrollTo(0, Math.max(0, Math.min(y, max))); quit(); return; }
+    requestAnimationFrame(step);
+  };
+  step();
+}
 let mounted = null;      // { key, queryKey, ctx, instance, cleanups, scope, cssHref }
 let seq = 0;
 let firstMount = true;
@@ -82,6 +101,12 @@ function periodOf(s, info, tz, { warming = false } = {}) {
 
 /** Start following the address. Call once, after the frame exists. */
 export function startRouter() {
+  // Back / Forward: the browser's own scroll restore is off (it would act on the page before the new one has any height);
+  // the router puts the page where it was left once the page is tall enough (see restoreScroll). The listener comes
+  // before startRouting's, so the flag is set when the address change reaches onState.
+  try { globalThis.history.scrollRestoration = 'manual'; } catch { /* a browser without it */ }
+  globalThis.addEventListener('popstate', () => { popped = true; setTimeout(() => { popped = false; }, 0); });
+  globalThis.addEventListener('scroll', () => { if (mounted?.drawn && mounted.key === routeKey(state.current())) left.set(addressNow(), globalThis.scrollY); }, { passive: true });
   state.subscribe((s) => queueMicrotask(() => onState(s)));
   state.startRouting();
   watchLinks(warm);
@@ -336,6 +361,8 @@ const dropCss = pageSheetsOff;
 // wall: the account may only set two-step sign-in up (core/session.js gate): its page is shown at every address
 async function mount(s, { keepScroll = false, live = false, wall = false } = {}) {
   const my = ++seq;
+  const restoreY = popped && !keepScroll && !live ? left.get(addressNow()) ?? null : null;
+  popped = false;
   // the wall page is no car's and no period's: it loads nothing of the address it stands at
   if (wall) s = { ...s, car: null, period: null };
   // (the clean-up of what was there is handed to the stage alone: this page's own functions must not hold it)
@@ -426,7 +453,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
   // a new page opens at its top: once, when its skeleton (or, without one, the page) goes in, never after its mount
   // returns (a page that goes on loading after it is shown would throw the reader back up the page)
   let topped = false;
-  const toTop = () => { if (keepScroll || live || topped) return; topped = true; window.scrollTo(0, 0); };
+  const toTop = () => { if (keepScroll || live || topped) return; topped = true; dropHold(); window.scrollTo(0, 0); };
   if (noticesIn) noticesIn.then(() => { if (alive() && !frame.view().hasChildNodes()) { replace(frame.view(), loadingPage(info.loading ?? 3)); toTop(); } });
   else if (!keepScroll || firstMount) { replace(view, loadingPage(info.loading ?? 3)); toTop(); }
 
@@ -590,7 +617,9 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
   if (!keepScroll) {
     toTop();
     if (!firstMount) frame.view().focus({ preventScroll: true });
+    if (restoreY > 0) restoreScroll(restoreY, rec);
   }
+  rec.drawn = true;
   // a link to a section of a page (/cars/c1/charges?…#habits): open the page there
   let target = null;
   try { target = location.hash.length > 1 ? document.getElementById(decodeURIComponent(location.hash.slice(1))) : null; } catch { /* not valid percent-encoding: no section to open */ }

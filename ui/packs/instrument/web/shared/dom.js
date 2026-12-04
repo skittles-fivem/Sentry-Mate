@@ -195,6 +195,16 @@ export function holdScroll(el) {
   }));
 }
 
+/**
+ * A new page opens at its top: forget what holdScroll noted in this task (it would put the reader back where the old
+ * page was scrolled once the new page, shorter, is in) and give back the room kept under the page before. Call it
+ * before scrolling to the top.
+ */
+export function dropHold() {
+  if (held) held.length = 0;
+  for (const p of pads.values()) { p.px = 0; p.el.style.height = '0px'; p.el.remove(); }
+}
+
 // room under a page, kept so it does not get shorter under the reader (see holdScroll)
 const pads = new Map(); // box -> { el, px }
 function growPad(doc, b, px) {
