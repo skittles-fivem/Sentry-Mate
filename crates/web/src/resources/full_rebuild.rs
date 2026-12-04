@@ -1290,12 +1290,13 @@ mod tests {
     }
 
     /// An admin cancels a run while their car waits behind another car's turn: theirs reads as their run cancelled
-    /// (stopping first, then cancelled when the run ends).
+    /// at once, as a run of theirs alone, queued, ends at the cancel (no worker of theirs to stop), whatever the other
+    /// car does until the run ends ([`a_run_cancelled_before_their_cars_turn_reads_as_theirs_cancelled_at_once`]).
     #[test]
     fn a_run_cancelled_while_their_car_waits_reads_as_theirs_cancelled() {
         let mut mixed = vec![(0, Ev::Ask(&[2, 1], false)), (5, Ev::Cancel), (7, Ev::End(FullStatus::Cancelled))];
         mixed.extend(car_at(1).into_iter().take(4));
-        let solo = vec![(0, Ev::Ask(&[1], false)), (5, Ev::Cancel), (7, Ev::End(FullStatus::Cancelled))];
+        let solo = vec![(0, Ev::Ask(&[1], false)), (5, Ev::Cancel), (5, Ev::End(FullStatus::Cancelled))];
         same_as_alone(&mixed, &solo);
     }
 
