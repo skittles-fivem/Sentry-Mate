@@ -9,8 +9,8 @@
 //! only when its logs change. A newer day's value of a signal wins; an older day fills what it did not send.
 
 use super::{QResult, decoding};
-use crate::Engine;
 use crate::records::{self, Outcome};
+use crate::{Engine, lock};
 use model::vehicle::{CanBuild, TextBuild, WheelCode};
 use model::{Car, CarId};
 use serde::{Deserialize, Serialize};
@@ -111,23 +111,93 @@ pub(crate) fn can_build(e: &Engine, c: &Car) -> QResult<CanBuild> {
             can.fill_from(&b);
         }
     }
-    if let Some(w) = next_wheel_code(wheel_code(e, c.id)?, &wheel_days) {
-        // the code's first day among the car's stored days before those read, once, as the record is written (the
-        // days read may all send it already, as on the first build: their oldest is not the day it changed)
-        let newest = wheel_days.first().map_or(0, |d| d.0);
-        let oldest = wheel_days.last().map_or(0, |d| d.0);
-        let older: Vec<u32> = meta
-            .days
-            .iter()
-            .rev()
-            .copied()
-            .filter(|&d| d < oldest && d.saturating_add(LOOK_BACK_DAYS) >= newest)
-            .collect();
-        let w = looked_back(w, &wheel_days, &older, |d| Ok(day_build(e, c, d)?.and_then(|b| b.wheel_type)))?;
-        records::put(e.db(), NS, &wheel_code_key(c.id), &w)?;
+    {
+        // (read, changed and written one at a time with the look-back's own write: neither undoes the other)
+        let mut looking = lock(&e.inner.wheel_look_back);
+        if let Some(w) = next_wheel_code(wheel_code(e, c.id)?, &wheel_days) {
+            records::put(e.db(), NS, &wheel_code_key(c.id), &w)?;
+            // the code's first day among the car's stored days before those read, once, as the record is written
+            // (the days read may all send it already, as on the first build: their oldest is not the day it
+            // changed): on the engine's background threads, as those days may each need decoding, and never here,
+            // in a page's request
+            let newest = wheel_days.first().map_or(0, |d| d.0);
+            let oldest = wheel_days.last().map_or(0, |d| d.0);
+            let older: Vec<u32> = meta
+                .days
+                .iter()
+                .rev()
+                .copied()
+                .filter(|&d| d < oldest && d.saturating_add(LOOK_BACK_DAYS) >= newest)
+                .collect();
+            let other = wheel_days.iter().any(|&(_, x)| x.is_some_and(|x| x != w.code));
+            if !older.is_empty() && !other && e.handle().is_ok() && looking.insert(c.id) {
+                look_back_soon(e, c.clone(), w, wheel_days, older);
+            }
+        }
     }
     can.vin_via = c.vin.as_ref().map(|v| v.via).filter(|v| matches!(v, 0x405 | 0x508));
     Ok(can)
+}
+
+/// Looks back over the car's `older` days for the day the code of the wheel setting's record `w` began
+/// ([`looked_back`]) on a background thread of the engine ([`Engine::background`]), then writes the record found
+/// while `w` is still the one kept. Counted as the engine's work meanwhile ([`Engine::idle`]). The car is in
+/// [`crate::Inner::wheel_look_back`] (one look-back per car at a time) until it is done.
+fn look_back_soon(e: &Engine, c: Car, w: WheelCode, days: Vec<(u32, Option<u32>)>, older: Vec<u32>) {
+    let eng = e.clone();
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let found = if eng.is_stopping() {
+            Ok(w)
+        } else {
+            looked_back(w, &days, &older, |d| Ok(day_build(&eng, &c, d)?.and_then(|b| b.wheel_type)))
+        };
+        let mut looking = lock(&eng.inner.wheel_look_back);
+        looking.remove(&c.id);
+        let wrote = match found {
+            Ok(found) if found != w => match wheel_code(&eng, c.id) {
+                Ok(kept) if kept == Some(w) => {
+                    records::put(eng.db(), NS, &wheel_code_key(c.id), &found).map_err(Into::into)
+                }
+                Ok(_) => Ok(()),
+                Err(err) => Err(err),
+            },
+            Ok(_) => Ok(()),
+            Err(err) => Err(err),
+        };
+        drop(looking);
+        if let Err(err) = wrote {
+            tracing::warn!(car = c.id, "the wheel setting's look-back: {err}");
+        }
+    });
+    let mut held = lock(&e.inner.wheel_look_back_held);
+    match &mut *held {
+        Some(jobs) => jobs.push(job),
+        None => {
+            drop(held);
+            start_look_back(e, job);
+        }
+    }
+}
+
+/// Starts a look-back of [`look_back_soon`], counted as the engine's work until it ends.
+pub(crate) fn start_look_back(e: &Engine, job: Box<dyn FnOnce() + Send>) {
+    let Ok(rt) = e.handle() else {
+        // (no runtime: only where no car's lock on the look-backs is held, as `can_build` starts none then)
+        job();
+        return;
+    };
+    e.inner.outstanding_add();
+    let eng = e.clone();
+    Engine::background(&rt, "engine-wheel-look-back", move || {
+        struct Done(Engine);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                self.0.inner.outstanding_sub();
+            }
+        }
+        let _done = Done(eng);
+        job();
+    });
 }
 
 fn wheel_code_key(car: CarId) -> String {

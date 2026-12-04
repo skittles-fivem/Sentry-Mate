@@ -434,6 +434,12 @@ pub(crate) struct Inner {
     /// so far, then the whole second) is stored in that order whichever worker gets the lock first (the lock is not
     /// fair), and the newer never goes under the older.
     pub(crate) api_told: Mutex<HashMap<CarId, std::collections::VecDeque<tesla_in::ApiData>>>,
+    /// The cars whose wheel setting's record is being looked back for (`query::vehicle`): one look-back per car at
+    /// a time. Held around reading, changing and writing that record.
+    pub(crate) wheel_look_back: Mutex<std::collections::HashSet<CarId>>,
+    /// Tests: the wheel look-backs asked for are kept here, not started, while `Some`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) wheel_look_back_held: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
     /// Making a car for a new key, one at a time.
     pub(crate) claim: Mutex<()>,
     /// A change to a car's record (read, changed, written back), one at a time: held only around that, never while
@@ -833,6 +839,8 @@ impl Engine {
                 lane_log_pause_ms: AtomicU64::new(0),
                 lane_bulk_permits: AtomicU64::new(u64::MAX),
                 api_told: Mutex::new(HashMap::new()),
+                wheel_look_back: Mutex::new(std::collections::HashSet::new()),
+                wheel_look_back_held: Mutex::new(None),
                 claim: Mutex::new(()),
                 car_record: Mutex::new(()),
                 places: RwLock::new(None),
@@ -1757,6 +1765,23 @@ impl Engine {
     #[doc(hidden)]
     pub fn lane_bulk_permits_for_tests(&self, permits: Option<u64>) {
         self.inner.lane_bulk_permits.store(permits.unwrap_or(u64::MAX), Ordering::SeqCst);
+    }
+
+    /// Keeps the wheel setting's look-backs asked for from starting (`hold`), or starts those kept and lets the next
+    /// start (tests: a look-back still under way when a page asks).
+    #[doc(hidden)]
+    pub fn wheel_look_back_hold_for_tests(&self, hold: bool) {
+        let kept = {
+            let mut held = lock(&self.inner.wheel_look_back_held);
+            if hold {
+                held.get_or_insert_with(Vec::new);
+                return;
+            }
+            held.take().unwrap_or_default()
+        };
+        for job in kept {
+            query::vehicle::start_look_back(self, job);
+        }
     }
 
     /// Has the car's lane rebuild the windows noted left to rebuild, as a look at its logs during a full rebuild
