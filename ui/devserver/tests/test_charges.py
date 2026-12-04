@@ -134,6 +134,12 @@ class Charges(ServerCase):
         week = self.c.get(f"/api/v1/cars/c1/charging-stats/dc-curve?from_ms={NOW - 7 * 86_400_000}&to_ms={NOW}")
         self.assertLess(week["total"], dc["total"])
         self.assertTrue(all(s["start_ms"] >= NOW - 7 * 86_400_000 for s in week["sessions"]))
+        # all time with the page's period as a mark: the same sessions and median, and how many start in the mark
+        self.assertIsNone(dc["in_period_total"])
+        mark = self.c.get(f"/api/v1/cars/c1/charging-stats/dc-curve?mark_from_ms={NOW - 7 * 86_400_000}&mark_to_ms={NOW}")
+        self.assertEqual(mark["in_period_total"], week["total"])
+        self.assertEqual((mark["median"], mark["total"]), (dc["median"], dc["total"]))
+        self.c.get("/api/v1/cars/c1/charging-stats/dc-curve?mark_from_ms=9&mark_to_ms=9", expect=400)
 
     def test_in_progress(self):
         live = self.c.get("/api/v1/charges?flags=in_progress")["items"]

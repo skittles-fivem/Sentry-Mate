@@ -1,5 +1,6 @@
 // Charges: the fast-charging curve shows every DC session of the car (all time) by default, whatever the period,
-// and its toggle switches to the period's sessions alone and back.
+// and its toggle switches to the period's sessions alone and back; its dots open nothing; with a places filter and no
+// DC session there it says so; for several cars the car picker's counts and first car follow the curve's span.
 // Browser test in Chromium on the dev server with made-up data.
 // Run: node --test ui/tools/dc_curve_all_time.test.js. Skipped when Playwright is not installed.
 'use strict';
@@ -93,5 +94,86 @@ test('Charges: the fast-charging curve is all time by default and its toggle sho
     await page.goto(`${server.origin}/cars/c2/charges?preset=7d&curve_span=period`);
     await ready(page, 'charges');
     await page.locator('section.curve-panel .map-fallback', { hasText: 'did not fast-charge in this period' }).waitFor({ timeout: 15000 });
+
+    // the curves are only to look at: pointing at the chart opens nothing, and clicking it stays on the page
+    await page.goto(`${server.origin}/cars/c2/charges?preset=7d`);
+    await ready(page, 'charges');
+    const over = page.locator('section.curve-panel .curve-chart .u-over');
+    await over.waitFor({ timeout: 15000 });
+    await over.scrollIntoViewIfNeeded();
+    const box = await over.boundingBox();
+    for (const fx of [0.3, 0.5, 0.7]) await page.mouse.click(box.x + box.width * fx, box.y + box.height * 0.5);
+    await page.waitForTimeout(300);
+    assert.match(new URL(page.url()).pathname, /^\/cars\/c2\/charges$/);
+    assert.doesNotMatch(await page.locator('section.curve-panel .note').last().innerText(), /open the charge/);
+  } finally { await context.close(); }
+});
+
+test('Charges: with a places filter and no DC session there, the curve says so instead of "never fast-charged"', { skip: SKIP, timeout: 120000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'en-US', timezoneId: 'UTC' });
+  const page = await context.newPage();
+  try {
+    const get = async (p) => (await page.request.get(`${server.origin}${p}`)).json();
+    // a place of c2's charges with no DC session there (home), while c2 has DC sessions elsewhere
+    const places = (await get('/api/v1/charging-stats/places?cars=c2&limit=50')).items.filter((x) => x.place);
+    let home = null;
+    for (const p of places) {
+      if (!(await get(`/api/v1/cars/c2/charging-stats/dc-curve?places=${encodeURIComponent(p.place)}`)).total) { home = p.place; break; }
+    }
+    assert.ok(home, 'every place of c2 has a DC session; pick another car');
+    assert.ok((await get('/api/v1/cars/c2/charging-stats/dc-curve')).total > 0);
+
+    await page.goto(`${server.origin}/cars/c2/charges?preset=30d&places=${encodeURIComponent(home)}`);
+    await ready(page, 'charges');
+    const panel = page.locator('section.curve-panel');
+    await panel.scrollIntoViewIfNeeded();
+    await panel.locator('.map-fallback', { hasText: 'at the chosen places' }).waitFor({ timeout: 15000 });
+    const fallback = await panel.locator('.map-fallback').innerText();
+    assert.match(fallback, /^No DC session of .+ at the chosen places\.$/, fallback);
+    assert.doesNotMatch(fallback, /no fast charge|recorded yet|did not fast-charge/);
+    assert.match(await panel.locator('.chart-read').innerText(), /no DC session at the chosen places/);
+    assert.match(await panel.locator('.chart-title').innerText(), /every DC session at the chosen places, all time/);
+
+    // the period's span says the period too
+    await panel.locator('.curve-span button', { hasText: 'This period' }).click();
+    await panel.locator('.map-fallback', { hasText: 'at the chosen places in this period' }).waitFor({ timeout: 15000 });
+  } finally { await context.close(); }
+});
+
+test('Charges for several cars: the curve\'s car picker counts and first car follow the curve\'s span', { skip: SKIP, timeout: 120000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'en-US', timezoneId: 'UTC' });
+  const page = await context.newPage();
+  try {
+    const get = async (p) => (await page.request.get(`${server.origin}${p}`)).json();
+    // each car's DC sessions in a span; the first car is the one with the most (the picker's first of a tie)
+    const counts = async (ids, q) => new Map(await Promise.all(ids.map(async (c) => [c, (await get(`/api/v1/cars/${c}/charges?kind=dc&limit=1${q}`)).totals.count])));
+    const best = (ids, m) => ids.filter((c) => m.get(c) > 0).sort((a, b) => m.get(b) - m.get(a))[0] || ids[0];
+
+    await page.goto(`${server.origin}/charges?cars=all&preset=7d`);
+    await ready(page, 'charges');
+    const panel = page.locator('section.curve-panel');
+    await panel.scrollIntoViewIfNeeded();
+    const sel = panel.locator('select[aria-label^="Car for the curve"]');
+    await sel.waitFor({ timeout: 15000 });
+    const options = async () => sel.locator('option').evaluateAll((os) => os.map((o) => [o.value, o.textContent, o.selected]));
+    // all time: each car's DC sessions over its whole history, and the car with the most of them first
+    let opts = await options();
+    const ids = opts.map((o) => o[0]);
+    assert.ok(ids.length > 1, 'the made-up fleet has one car');
+    const allTime = await counts(ids, '');
+    assert.ok([...allTime.values()].some((n) => n > 0), 'no made-up car ever fast-charged');
+    for (const [id, text] of opts) assert.match(text, new RegExp(`\\(${allTime.get(id)} DC\\)$`), `${id}: ${text}`);
+    assert.equal(opts.find((o) => o[2])[0], best(ids, allTime));
+    await panel.locator('.curve-chart canvas').first().waitFor({ timeout: 15000 });
+
+    // this period: the period's DC sessions (its edges as the curve asks for them)
+    const asked = page.waitForRequest((r) => r.url().includes('/charging-stats/dc-curve') && new URL(r.url()).searchParams.has('from_ms'),{ timeout: 15000 });
+    await panel.locator('.curve-span button', { hasText: 'This period' }).click();
+    const u = new URL((await asked).url());
+    await page.waitForFunction(() => /in the period/.test(document.querySelector('section.curve-panel select')?.getAttribute('aria-label') || ''), null, { timeout: 15000 });
+    const week = await counts(ids, `&from_ms=${u.searchParams.get('from_ms')}${u.searchParams.get('to_ms') ? `&to_ms=${u.searchParams.get('to_ms')}` : ''}`);
+    opts = await options();
+    for (const [id, text] of opts) assert.match(text, new RegExp(`\\(${week.get(id)} DC\\)$`), `${id}: ${text}`);
+    assert.equal(opts.find((o) => o[2])[0], best(ids, week));
   } finally { await context.close(); }
 });

@@ -475,6 +475,15 @@ async fn charges_lists_detail_curve_cost_and_stats_of_decoded_days() {
     // no edges: all of the car's history, with how many sessions and since when
     assert_eq!(dcc["total"].as_u64(), Some(sessions.len() as u64), "{dcc}");
     assert_eq!(dcc["since_ms"], sessions[0]["start_ms"]);
+    assert!(dcc["in_period_total"].is_null(), "no mark, no count of it");
+    // a marked period: how many of the sessions start in it (all of them here)
+    let marked = ok(&mut admin, &format!("/api/v1/cars/{a}/charging-stats/dc-curve?mark_from_ms=0")).await;
+    assert_eq!(marked["in_period_total"], dcc["total"], "{marked}");
+    assert_eq!(marked["median"], dcc["median"]);
+    assert_eq!(
+        code(&mut admin, &format!("/api/v1/cars/{a}/charging-stats/dc-curve?mark_from_ms=9&mark_to_ms=9")).await.0,
+        400
+    );
     let none_dc = ok(&mut admin, &format!("/api/v1/cars/{a}/charging-stats/dc-curve?places={}", k.home)).await;
     assert!(none_dc["sessions"].as_array().unwrap().is_empty(), "no DC at home");
 

@@ -297,7 +297,7 @@ fn a_charge_of_no_stored_kind_inferred_dc_gets_dc_curves_and_free_supercharging(
     assert_eq!(cols(&dc), (Some("dc"), true, false));
     assert_eq!(cols(&ac), (Some("ac"), false, true));
     // the DC curve has the inferred DC charge, not the inferred AC one
-    let dcc = query::charges::dc_curve(&k.engine, k.car, &query::Period::all(), None).unwrap().body;
+    let dcc = query::charges::dc_curve(&k.engine, k.car, &query::Period::all(), None, None).unwrap().body;
     let ids: Vec<&str> = dcc.sessions.iter().map(|s| s.charge.as_str()).collect();
     assert_eq!(ids, [dc.id.to_string()]);
     // free Supercharging on the day: the inferred DC charge costs nothing, the inferred AC one its place's price

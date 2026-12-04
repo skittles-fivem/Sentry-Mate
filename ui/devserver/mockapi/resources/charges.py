@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from .. import gapfill
 from .. import sources as S
-from ..conventions import nk, page
+from ..conventions import MAX_MS, nk, page
 from ..dataset.segments import CURVE_FIELDS
 from ..errors import bad_input, invalid, not_found
 from .. import placing
@@ -399,18 +399,29 @@ def dc_curve(req):
     h = req.history()
     a, b = req.period()
     places = _place_ids(req)
+    # the page's period while the curve shows all time: its sessions are sent too, and counted
+    ma = req.int_param("mark_from_ms", None, 0, MAX_MS)
+    mb = req.int_param("mark_to_ms", None, 0, MAX_MS)
+    if ma is not None and mb is not None and ma >= mb:
+        raise bad_input({"mark_to_ms": "Must be after mark_from_ms."})
+    marking = ma is not None or mb is not None
     # without from_ms and to_ms: all of the car's history (the Charges page's curve shows all time)
-    out = {"car": req.car, "time_zone": req.tz(), "median": [], "sessions": [], "total": 0, "since_ms": None}
+    out = {"car": req.car, "time_zone": req.tz(), "median": [], "sessions": [], "total": 0, "since_ms": None,
+           "in_period_total": 0 if marking else None}
     if h is None:
         return out
     by_soc = {}
     matching = [c for c in _charges_of(req, h, a, b)
                 if c.ckind == "dc" and not (places and piece_pid(req.app, c) not in places)]
-    matching.sort(key=lambda c: c.start)
+    matching.sort(key=lambda c: c.start, reverse=True)
     out["total"] = len(matching)
-    out["since_ms"] = matching[0].start if matching else None
-    # the newest 200, oldest first
-    for c in matching[-DC_SESSIONS_MAX:]:
+    out["since_ms"] = matching[-1].start if matching else None
+    # newest first: every session goes into the median; the newest 200 are sent, and as many more of the mark's
+    extra = 0
+    for i, c in enumerate(matching):
+        in_mark = marking and (ma is None or c.start >= ma) and (mb is None or c.start < mb)
+        if in_mark:
+            out["in_period_total"] += 1
         pts = []
         last = None
         end = min(req.now, c.data_end)
@@ -424,9 +435,14 @@ def dc_curve(req):
                     by_soc.setdefault(s, []).append(v["power_kw"])
                     last = s
             t += 5000
+        if i >= DC_SESSIONS_MAX:
+            if not in_mark or extra >= DC_SESSIONS_MAX:
+                continue
+            extra += 1
         pl = place_obj(req.app, piece_pid(req.app, c))
         out["sessions"].append({"charge": c.id, "label": pl["name"] if pl else "Fast charger", "start_ms": c.start,
                                 "points": pts})
+    out["sessions"].reverse()
     out["median"] = [{"soc_pct": s, "power_kw": r(median(v), 1)} for s, v in sorted(by_soc.items())]
     return out
 

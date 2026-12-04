@@ -264,7 +264,15 @@ async fn places(State(app): State<AppState>, v: Viewer, named: CarsParam, p: Par
 
 async fn dc_curve(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
     let (per, places) = (period(&p)?, text(&p, "places")?);
-    answer(&app, &p, "dc-curve", move |e| q::charges::dc_curve(e, car, &per, places.as_deref())).await
+    // the page's period while the curve shows all time: its sessions are sent too, and counted
+    let (ma, mb) = (p.uint("mark_from_ms", 0, crate::query::MAX_MS)?, p.uint("mark_to_ms", 0, crate::query::MAX_MS)?);
+    if let (Some(a), Some(b)) = (ma, mb)
+        && a >= b
+    {
+        return Err(ApiError::bad_input("mark_to_ms", "Must be after mark_from_ms."));
+    }
+    let mark = (ma.is_some() || mb.is_some()).then(|| q::Period::new(ma, mb));
+    answer(&app, &p, "dc-curve", move |e| q::charges::dc_curve(e, car, &per, places.as_deref(), mark.as_ref())).await
 }
 
 #[cfg(test)]

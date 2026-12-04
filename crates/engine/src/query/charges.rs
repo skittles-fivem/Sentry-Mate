@@ -2147,9 +2147,11 @@ pub struct DcCurve {
     pub total: u64,
     /// The start of the oldest of them (null with none).
     pub since_ms: Option<u64>,
+    /// With a marked period: how many of them start in it, also those not sent (null without one).
+    pub in_period_total: Option<u64>,
 }
 
-/// DC sessions kept at most (the newest in the period).
+/// DC sessions sent at most (the newest that match); with a marked period, as many more of its newest.
 pub const MAX_DC_SESSIONS: usize = 200;
 
 /// The name a DC session's points are kept under, in memory ([`Engine::stamped`]) and in the key/value store
@@ -2267,18 +2269,28 @@ fn dc_points_of(curve: &[ChargePoint]) -> Vec<DcPoint> {
 }
 
 /// `/cars/{car}/charging-stats/dc-curve`: each DC charge's power by battery percent (one point per whole percent:
-/// the mean power over it, the battery temperature at its end), and the median of those per percent. The newest
-/// [`MAX_DC_SESSIONS`] sessions of the period (all of the car's history when it has no edges), so at most about 100
-/// points each, with how many sessions match in all and since when. A session's points are kept ([`dc_points`]), so
-/// all of a car's history reads only the sessions that changed.
-pub fn dc_curve(e: &Engine, car: CarId, period: &Period, places: Option<&str>) -> QResult<Scoped<DcCurve>> {
+/// the mean power over it, the battery temperature at its end), and the median of those per percent over every
+/// session that matches. The newest [`MAX_DC_SESSIONS`] sessions of the period (all of the car's history when it has
+/// no edges) are sent, at most about 100 points each, with how many sessions match in all and since when. A `mark`
+/// (the page's period while the curve shows all time) also sends up to as many more of its own newest sessions, so
+/// they never go missing behind newer ones, and counts how many of the sessions start in it. A session's points are
+/// kept ([`dc_points`]), so all of a car's history reads only the sessions that changed.
+pub fn dc_curve(
+    e: &Engine,
+    car: CarId,
+    period: &Period,
+    places: Option<&str>,
+    mark: Option<&Period>,
+) -> QResult<Scoped<DcCurve>> {
     let c = car_of(e, car)?;
     let (a, b) = period.bounds()?;
+    let mark = mark.map(Period::bounds).transpose()?;
     let x = ctx(e, &c)?;
     let want = super::drives::place_list(places, &x.places)?;
     let shown = Shown::new(e, car, None)?;
     let mut sessions = Vec::new();
-    let (mut total, mut since_ms) = (0u64, None);
+    let (mut total, mut since_ms, mut marked, mut extra) = (0u64, None, 0u64, 0usize);
+    let mut by_pct: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
     let mut stamps = CurveStamps::default();
     each::<Charge>(e, car, a, b, None, &shown, true, |ch| {
         if kind_of(&ch, &x.places).kind != Some(ChargeKind::Dc) {
@@ -2290,25 +2302,35 @@ pub fn dc_curve(e: &Engine, car: CarId, period: &Period, places: Option<&str>) -
         {
             return Ok(true);
         }
-        // newest first: past the sessions kept, only counted
+        // newest first: every session counts and goes into the median; the newest are sent, and past them as many
+        // more of the marked period's newest
         total += 1;
         since_ms = Some(ch.start_ms);
-        if sessions.len() >= MAX_DC_SESSIONS {
-            return Ok(true);
+        let in_mark = mark.is_some_and(|(ma, mb)| ch.start_ms >= ma && ch.start_ms < mb);
+        marked += u64::from(in_mark);
+        let points = dc_points(e, car, &ch, &mut stamps)?;
+        for p in points.iter() {
+            by_pct.entry(p.soc_pct).or_default().push(p.power_kw);
         }
-        let points = dc_points(e, car, &ch, &mut stamps)?.as_ref().clone();
-        let label =
-            here.map(|p| p.name.clone()).or_else(|| ch.address.clone()).unwrap_or_else(|| "Fast charger".to_string());
-        sessions.push(DcSession { charge: ch.id.to_string(), label, start_ms: ch.start_ms, points });
+        let send = if total as usize <= MAX_DC_SESSIONS {
+            true
+        } else if in_mark && extra < MAX_DC_SESSIONS {
+            extra += 1;
+            true
+        } else {
+            false
+        };
+        if send {
+            let label = here
+                .map(|p| p.name.clone())
+                .or_else(|| ch.address.clone())
+                .unwrap_or_else(|| "Fast charger".to_string());
+            let points = points.as_ref().clone();
+            sessions.push(DcSession { charge: ch.id.to_string(), label, start_ms: ch.start_ms, points });
+        }
         Ok(true)
     })?;
     sessions.reverse();
-    let mut by_pct: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
-    for s in &sessions {
-        for p in &s.points {
-            by_pct.entry(p.soc_pct).or_default().push(p.power_kw);
-        }
-    }
     let median = by_pct
         .into_iter()
         .map(|(pct, mut v)| {
@@ -2321,7 +2343,8 @@ pub fn dc_curve(e: &Engine, car: CarId, period: &Period, places: Option<&str>) -
             MedianPoint { soc_pct: pct, power_kw: r(m, 1) }
         })
         .collect();
-    Ok(scoped(&c, DcCurve { median, sessions, total, since_ms }))
+    let in_period_total = mark.map(|_| marked);
+    Ok(scoped(&c, DcCurve { median, sessions, total, since_ms, in_period_total }))
 }
 
 #[cfg(test)]
@@ -2424,7 +2447,7 @@ mod tests {
         let ids = |d: &DcCurve| d.sessions.iter().map(|s| s.charge.clone()).collect::<Vec<_>>();
 
         // all time (no edges): both of the car's sessions, oldest first, none of the other car's
-        let all = dc_curve(&e, car, &Period::all(), None).unwrap().body;
+        let all = dc_curve(&e, car, &Period::all(), None, None).unwrap().body;
         assert_eq!(ids(&all), [old.id.to_string(), new.id.to_string()]);
         assert!(!ids(&all).contains(&theirs.id.to_string()));
         assert_eq!((all.total, all.since_ms), (2, Some(old.start_ms)));
@@ -2434,27 +2457,63 @@ mod tests {
 
         // a period of the newest month: only the new session, read from what was kept
         let month = Period::new(Some(T0 + 45 * DAY_MS), Some(T0 + 75 * DAY_MS));
-        let some = dc_curve(&e, car, &month, None).unwrap().body;
+        let some = dc_curve(&e, car, &month, None, None).unwrap().body;
         assert_eq!(ids(&some), [new.id.to_string()]);
         assert_eq!((some.total, some.since_ms), (1, Some(new.start_ms)));
         assert_eq!(made(), 2, "a kept session is not read again");
 
         // asked again, and after a restart (kept in the key/value store): the same answer, nothing read again
-        assert_eq!(dc_curve(&e, car, &Period::all(), None).unwrap().body, all);
+        assert_eq!(dc_curve(&e, car, &Period::all(), None, None).unwrap().body, all);
         e.forget_stamped();
-        assert_eq!(dc_curve(&e, car, &Period::all(), None).unwrap().body, all);
+        assert_eq!(dc_curve(&e, car, &Period::all(), None, None).unwrap().body, all);
         assert_eq!(made(), 2, "the kept sessions are read from the store");
 
         // the old session's curve is written again: only it is read again, with its new figures
         dc_points_written(&e, &old, 60.0);
-        let again = dc_curve(&e, car, &Period::all(), None).unwrap().body;
+        let again = dc_curve(&e, car, &Period::all(), None, None).unwrap().body;
         assert_eq!(made(), 3);
         assert_eq!(again.sessions[0].points[0].power_kw, 60.0);
         assert_eq!(again.sessions[1], all.sessions[1]);
 
         // the other car's curve has only its own session
-        let theirs_all = dc_curve(&e, other, &Period::all(), None).unwrap().body;
+        let theirs_all = dc_curve(&e, other, &Period::all(), None, None).unwrap().body;
         assert_eq!(ids(&theirs_all), [theirs.id.to_string()]);
+    }
+
+    #[test]
+    fn past_the_newest_sessions_the_median_has_every_one_and_an_old_marked_period_keeps_its_own() {
+        let (e, car, _other, _dir) = two_cars();
+        // a session a day, each at its own power: the n-th at n kW
+        let n = MAX_DC_SESSIONS + 60;
+        let all: Vec<Charge> = (0..n).map(|i| dc_charge(&e, car, T0 + i as u64 * DAY_MS, (i + 1) as f64)).collect();
+        let ids = |d: &DcCurve| d.sessions.iter().map(|s| s.charge.clone()).collect::<Vec<_>>();
+        let id = |i: usize| all[i].id.to_string();
+        let median_at = |d: &DcCurve, pct: i64| d.median.iter().find(|m| m.soc_pct == pct).and_then(|m| m.power_kw);
+
+        // no mark: the newest 200 are sent, oldest first; the median is of all 260 (1..=260 kW), not the newest 200
+        let plain = dc_curve(&e, car, &Period::all(), None, None).unwrap().body;
+        assert_eq!(ids(&plain), (n - MAX_DC_SESSIONS..n).map(id).collect::<Vec<_>>());
+        assert_eq!((plain.total, plain.since_ms, plain.in_period_total), (n as u64, Some(T0), None));
+        assert_eq!(median_at(&plain, 30), Some(130.5));
+
+        // an old marked period (days 10 to 19, all past the newest 200): its sessions are sent too, and counted
+        let old = Period::new(Some(T0 + 10 * DAY_MS), Some(T0 + 20 * DAY_MS));
+        let marked = dc_curve(&e, car, &Period::all(), None, Some(&old)).unwrap().body;
+        let want: Vec<String> = (10..20).chain(n - MAX_DC_SESSIONS..n).map(id).collect();
+        assert_eq!(ids(&marked), want);
+        assert_eq!((marked.total, marked.in_period_total), (n as u64, Some(10)));
+        assert_eq!(marked.median, plain.median, "the mark changes what is sent, not the median");
+
+        // a marked period among the newest: nothing more to send
+        let new = Period::new(Some(T0 + (n as u64 - 5) * DAY_MS), None);
+        let recent = dc_curve(&e, car, &Period::all(), None, Some(&new)).unwrap().body;
+        assert_eq!(ids(&recent), ids(&plain));
+        assert_eq!(recent.in_period_total, Some(5));
+
+        // a mark of all time: as many more as the 60 left, at most 200 more
+        let every = dc_curve(&e, car, &Period::all(), None, Some(&Period::all())).unwrap().body;
+        assert_eq!(every.sessions.len(), n);
+        assert_eq!(every.in_period_total, Some(n as u64));
     }
 
     #[test]
