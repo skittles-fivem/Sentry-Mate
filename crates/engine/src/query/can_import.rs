@@ -715,11 +715,7 @@ impl<R: Read> Walk<'_, '_, R> {
 
     /// Waits while the engine has much to do (the import never runs far ahead of the decoding).
     fn wait_for_engine(&self) -> Result<(), CanImportError> {
-        while self.e.queued() > MAX_QUEUED {
-            self.stopped()?;
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        Ok(())
+        wait_for_engine(self.e, &self.pass.stop)
     }
 
     fn enter(&self) -> Result<Option<gate::Pass>, CanImportError> {
@@ -734,6 +730,37 @@ impl<R: Read> Walk<'_, '_, R> {
             }
         }
     }
+}
+
+/// The error of an import stopped, by its own stop or by the server stopping.
+fn stopped_by(stop: &AtomicBool, e: &Engine) -> Result<(), CanImportError> {
+    if stop.load(Ordering::Relaxed) {
+        return Err(CanImportError::Stopped("the import was stopped".into()));
+    }
+    if e.is_stopping() {
+        return Err(CanImportError::Stopped("the server is stopping".into()));
+    }
+    Ok(())
+}
+
+/// Waits while the engine has more than [`MAX_QUEUED`] to do. Ends with [`CanImportError::Stopped`] once the import is
+/// stopped or the engine is stopping: a stopped engine's queue never drains, so the wait would never end.
+fn wait_for_engine(e: &Engine, stop: &AtomicBool) -> Result<(), CanImportError> {
+    while e.queued() > MAX_QUEUED {
+        stopped_by(stop, e)?;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+/// Waits until the engine has worked through what the import stored, at most until `until`. Ends with
+/// [`CanImportError::Stopped`] once the import is stopped or the engine is stopping (its queue never drains then).
+fn settle(e: &Engine, stop: &AtomicBool, until: Instant) -> Result<(), CanImportError> {
+    while e.queued() > 0 && Instant::now() < until {
+        stopped_by(stop, e)?;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
 }
 
 /// Why a log an upload is bringing now is left to it.
@@ -886,10 +913,7 @@ pub fn run<R: Read>(e: &Engine, r: R, pass: &Pass<'_>) -> Result<Value, CanImpor
     let p = Pass { store: true, spool: pass.spool.clone(), gate: pass.gate, stop: pass.stop.clone() };
     let mut t = walk(e, r, &p)?;
     let _ = std::fs::remove_dir_all(&p.spool);
-    let until = Instant::now() + SETTLE;
-    while e.queued() > 0 && Instant::now() < until && !p.stop.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    settle(e, &p.stop, Instant::now() + SETTLE)?;
     token_hints(e, &mut t);
     Ok(report(e, &t, true))
 }
@@ -898,6 +922,70 @@ pub fn run<R: Read>(e: &Engine, r: R, pass: &Pass<'_>) -> Result<Value, CanImpor
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// An engine never started (its queue drains only when told), with `n` waiting in its queue.
+    fn engine_with_queued(n: u64) -> (Engine, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+        let e = Engine::new(db, ingest::Store::new(data.join("can"), v), crate::Options::default());
+        for _ in 0..n {
+            e.inner.outstanding_add();
+        }
+        (e, dir)
+    }
+
+    /// A stopped engine's queue never drains: the wait before the next log ends once the engine is stopping, not
+    /// only on the import's own stop.
+    #[test]
+    fn the_wait_for_the_engine_ends_when_the_engine_stops() {
+        let (e, _dir) = engine_with_queued(MAX_QUEUED + 10);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| wait_for_engine(&e, &stop));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!waiting.is_finished(), "it waits while the queue is long");
+            let t = Instant::now();
+            e.stopping();
+            let r = waiting.join().unwrap();
+            assert!(matches!(r, Err(CanImportError::Stopped(_))), "{r:?}");
+            assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        });
+        // and on the import's own stop, the engine running
+        let (e, _dir) = engine_with_queued(MAX_QUEUED + 10);
+        let stop = AtomicBool::new(true);
+        assert!(matches!(wait_for_engine(&e, &stop), Err(CanImportError::Stopped(_))));
+        // a short queue is no wait
+        let (e, _dir) = engine_with_queued(1);
+        assert!(wait_for_engine(&e, &AtomicBool::new(false)).is_ok());
+    }
+
+    /// The wait at the end of a run (up to half an hour) ends once the engine is stopping.
+    #[test]
+    fn the_settle_at_the_end_ends_when_the_engine_stops() {
+        let (e, _dir) = engine_with_queued(3);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| settle(&e, &stop, Instant::now() + SETTLE));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!waiting.is_finished(), "it waits while the engine works");
+            let t = Instant::now();
+            e.stopping();
+            let r = waiting.join().unwrap();
+            assert!(matches!(r, Err(CanImportError::Stopped(_))), "{r:?}");
+            assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        });
+        let (e, _dir) = engine_with_queued(3);
+        assert!(matches!(settle(&e, &AtomicBool::new(true), Instant::now() + SETTLE), Err(CanImportError::Stopped(_))));
+        // a queue worked through, or the time up, is no error
+        let (e, _dir) = engine_with_queued(0);
+        assert!(settle(&e, &AtomicBool::new(false), Instant::now() + SETTLE).is_ok());
+        let (e, _dir) = engine_with_queued(3);
+        assert!(settle(&e, &AtomicBool::new(false), Instant::now()).is_ok());
+    }
 
     #[test]
     fn a_panic_in_a_pass_is_its_error() {
