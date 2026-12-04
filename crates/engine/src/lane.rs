@@ -37,6 +37,10 @@ const BULK_RUN: usize = 16;
 /// How long a lane waits before it tries again a rebuild of its windows that failed.
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The longest wait before a look at a car is tried again while its failure lasts ([`Engine::reconcile_later`]: the
+/// first after [`RETRY_AFTER`], each next one twice as long).
+const LOOK_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 /// Times a log may make its lane panic before a look at the car's logs hands it to the lane no more (it waits for a
 /// restart or the next full rebuild).
 const PANICS_MAX: u32 = 2;
@@ -68,6 +72,62 @@ pub(crate) struct Lanes {
     map: Mutex<HashMap<CarId, Lane>>,
     /// The logs a lane panicked on, and how many times.
     panicked: Mutex<HashMap<String, u32>>,
+    /// The cars whose look is tried again after a failure ([`Engine::reconcile_later`]): one waiting at most, and the
+    /// wait of the next one asked for.
+    look_retries: Mutex<HashMap<CarId, LookRetry>>,
+}
+
+/// A car's look tried again after a failure ([`Lanes::look_retries`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LookRetry {
+    /// One waits now.
+    waiting: bool,
+    /// How long the next one asked for waits.
+    after: std::time::Duration,
+}
+
+impl Lanes {
+    /// A look at `car` tried again is asked for: how long it waits, or `None` when one waits already (it does the
+    /// same). Each one asked for while the failure lasts waits twice as long as the last, at most [`LOOK_RETRY_MAX`].
+    fn look_retry_ask(&self, car: CarId) -> Option<std::time::Duration> {
+        let mut m = lock(&self.look_retries);
+        let r = m.entry(car).or_insert(LookRetry { waiting: false, after: RETRY_AFTER });
+        if r.waiting {
+            return None;
+        }
+        r.waiting = true;
+        let wait = r.after;
+        r.after = r.after.saturating_mul(2).min(LOOK_RETRY_MAX);
+        Some(wait)
+    }
+
+    /// The look at `car` that waited is under way: the next failure may ask for another.
+    fn look_retry_went(&self, car: CarId) {
+        if let Some(r) = lock(&self.look_retries).get_mut(&car) {
+            r.waiting = false;
+        }
+    }
+
+    /// A look at `car` went through: the next failure waits [`RETRY_AFTER`] again (one waiting still does its look).
+    fn look_retry_done(&self, car: CarId) {
+        let mut m = lock(&self.look_retries);
+        match m.get(&car).map(|r| r.waiting) {
+            Some(true) => {
+                if let Some(r) = m.get_mut(&car) {
+                    r.after = RETRY_AFTER;
+                }
+            }
+            Some(false) => {
+                m.remove(&car);
+            }
+            None => {}
+        }
+    }
+
+    /// Whether a look at `car` tried again waits, and how long the next one asked for would wait (tests).
+    pub(crate) fn look_retry_of(&self, car: CarId) -> Option<(bool, std::time::Duration)> {
+        lock(&self.look_retries).get(&car).map(|r| (r.waiting, r.after))
+    }
 }
 
 impl Engine {
@@ -133,21 +193,39 @@ impl Engine {
         });
     }
 
-    /// A look at the car after a failure that left work on it ([`Engine::reconcile`]), [`RETRY_AFTER`] from now:
-    /// a CAN key's taking out from the car stopped part way by an error ([`Engine::finish_dropped_keys`] carries it
-    /// on). Not once the server is stopping (the next start's look does it).
+    /// A look at the car after a failure that left work on it ([`Engine::reconcile`]), a little later: a CAN key's
+    /// taking out from the car stopped part way by an error ([`Engine::finish_dropped_keys`] carries it on). One per
+    /// car waits at most, however many failures ask for it (each look that fails asks again: one chain of looks per
+    /// car, never one more per failure); the first [`RETRY_AFTER`] from now, each next one, while the failure lasts,
+    /// twice as long as the last, at most [`LOOK_RETRY_MAX`]; a look that goes through starts again from
+    /// [`RETRY_AFTER`]. Not once the server is stopping (the next start's look does it): the wait ends then.
     pub(crate) fn reconcile_later(&self, car: CarId) {
         let Ok(rt) = self.handle() else { return };
+        let Some(wait) = self.inner.lanes.look_retry_ask(car) else { return };
         let e = self.clone();
         // (counted meanwhile, as the work it is)
         self.inner.outstanding.fetch_add(1, Ordering::SeqCst);
         Engine::background(&rt, "engine-look-retry", move || {
-            std::thread::sleep(RETRY_AFTER);
+            let end = std::time::Instant::now() + wait;
+            while !e.is_stopping() {
+                let left = end.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                std::thread::sleep(left.min(std::time::Duration::from_millis(100)));
+            }
+            e.inner.lanes.look_retry_went(car);
             if !e.is_stopping() {
                 e.reconcile(Some(car));
             }
             e.inner.outstanding.fetch_sub(1, Ordering::SeqCst);
         });
+    }
+
+    /// A look at the car carried on the CAN keys taken from it ([`Engine::finish_dropped_keys`]): a failure after it
+    /// asks for a look [`RETRY_AFTER`] later again ([`Engine::reconcile_later`]).
+    pub(crate) fn look_retry_ok(&self, car: CarId) {
+        self.inner.lanes.look_retry_done(car);
     }
 
     /// A look at the car's logs while a full rebuild of it runs ([`Engine::reconcile_car`] leaves the rest of its look
@@ -163,9 +241,12 @@ impl Engine {
     pub(crate) fn lane_look(&self, car: CarId) -> Result<()> {
         let db = &self.inner.db;
         let rt = self.handle()?;
-        if let Err(err) = self.finish_dropped_keys(car, true) {
-            self.failed(&err);
-            self.reconcile_later(car);
+        match self.finish_dropped_keys(car, true) {
+            Ok(()) => self.look_retry_ok(car),
+            Err(err) => {
+                self.failed(&err);
+                self.reconcile_later(car);
+            }
         }
         let Some(c) = db.car(car)? else { return Ok(()) };
         // (those waiting in the lane now are not handed to it twice)
@@ -490,5 +571,42 @@ impl Engine {
     #[doc(hidden)]
     pub fn lane_busy_for_tests(&self, car: CarId) -> bool {
         lock(&self.inner.lanes.map).contains_key(&car)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LOOK_RETRY_MAX, Lanes, RETRY_AFTER};
+    use std::time::Duration;
+
+    /// One look per car waits at most however many failures ask for it; each next one, while the failure lasts, waits
+    /// twice as long, at most [`LOOK_RETRY_MAX`]; one that goes through starts again from [`RETRY_AFTER`].
+    #[test]
+    fn a_car_has_one_look_tried_again_waiting_and_each_waits_twice_as_long() {
+        let l = Lanes::default();
+        assert_eq!(l.look_retry_ask(7), Some(RETRY_AFTER));
+        for _ in 0..5 {
+            assert_eq!(l.look_retry_ask(7), None, "a second look waits beside the first");
+        }
+        // (another car's own)
+        assert_eq!(l.look_retry_ask(8), Some(RETRY_AFTER));
+        let mut want = RETRY_AFTER;
+        for _ in 0..12 {
+            l.look_retry_went(7);
+            want = (want * 2).min(LOOK_RETRY_MAX);
+            assert_eq!(l.look_retry_ask(7), Some(want));
+            assert_eq!(l.look_retry_ask(7), None);
+        }
+        assert_eq!(want, LOOK_RETRY_MAX);
+        assert_eq!(LOOK_RETRY_MAX, Duration::from_secs(300));
+        // a look that goes through while one waits: that one still goes, the next failure waits RETRY_AFTER again
+        l.look_retry_done(7);
+        assert_eq!(l.look_retry_of(7), Some((true, RETRY_AFTER)));
+        assert_eq!(l.look_retry_ask(7), None);
+        l.look_retry_went(7);
+        l.look_retry_done(7);
+        assert_eq!(l.look_retry_of(7), None);
+        assert_eq!(l.look_retry_ask(7), Some(RETRY_AFTER));
+        assert_eq!(l.look_retry_of(8), Some((true, RETRY_AFTER * 2)));
     }
 }

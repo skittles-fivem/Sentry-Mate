@@ -2214,6 +2214,46 @@ fn key_taken_during_full_rebuild_and_an_error_part_way_is_tried_again() {
     key_taken_during_full_rebuild_stopped_part_way(false);
 }
 
+/// Looks at a car while a full rebuild makes it, each failing to carry on the keys taken from it (a failure that
+/// lasts, as a damaged record gives): each asks for a look a little later, but the car has one such look waiting at
+/// most, however many fail (never a chain of looks every five seconds per failure, for hours); each next one waits
+/// twice as long while the failure lasts, and a look that goes through starts the wait again from five seconds.
+#[test]
+fn looks_tried_again_after_a_lasting_failure_are_one_per_car_each_waiting_longer() {
+    rt().block_on(async {
+        let k = kit_with(Options { workers: 2, ..Options::default() });
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.full_rebuild_hold_at(Some(Phase::Days));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        at_phase(&e, Phase::Days, None);
+        e.look_fail_for_tests(true);
+        let failures = e.stats().failures;
+        let asked = Instant::now();
+        for _ in 0..4 {
+            tokio::task::block_in_place(|| e.reconcile_car_for_tests(car)).unwrap();
+        }
+        assert_eq!(e.stats().failures - failures, 4, "{:?}", e.stats().last_error);
+        assert_eq!(e.look_retry_for_tests(car), Some((true, Duration::from_secs(10))), "more than one look waits");
+        // one look five seconds later, failing again: one more waits, ten seconds
+        tokio::time::sleep(Duration::from_millis(7_500).saturating_sub(asked.elapsed())).await;
+        assert_eq!(e.stats().failures - failures, 5, "not one look tried again: {:?}", e.stats().last_error);
+        assert_eq!(e.look_retry_for_tests(car), Some((true, Duration::from_secs(20))));
+        // the failure over: a look that goes through, the one waiting still to come
+        e.look_fail_for_tests(false);
+        tokio::task::block_in_place(|| e.reconcile_car_for_tests(car)).unwrap();
+        assert_eq!(e.stats().failures - failures, 5, "{:?}", e.stats().last_error);
+        assert_eq!(e.look_retry_for_tests(car), Some((true, Duration::from_secs(5))));
+        e.full_rebuild_hold_at(None);
+        assert_eq!(full_done(&e).await.status, FullStatus::Done);
+        // (the look waiting comes, goes through, and nothing is left)
+        e.idle().await;
+        assert_eq!(e.look_retry_for_tests(car), None);
+        assert_eq!(e.stats().failures - failures, 5, "{:?}", e.stats().last_error);
+    });
+}
+
 /// A build of the car's stored API data whose piece takes long (here one that would take ten minutes, the car held)
 /// and no full rebuild: a new log that comes meanwhile has the car, the piece given up unwritten and begun again
 /// after it; the API data is built in all the same.

@@ -1673,6 +1673,113 @@ fn a_long_noted_window_the_lane_builds_a_slice_a_turn_is_planned_once() {
     });
 }
 
+/// [`four_days_noted`], the four days noted as the car's logs' windows (the car's lane builds them), not as its API
+/// data. Returns the car.
+async fn four_days_lane_noted(k: &Kit, far: impl Fn(u64) -> bool) -> u32 {
+    let car = four_days_noted(k, far).await;
+    let api = k.db.kv().get("engine", &format!("car/{car}/api_dirty")).unwrap().unwrap();
+    set_api_noted(k, car, &[]);
+    k.db.kv().put("engine", &format!("car/{car}/dirty"), &api).unwrap();
+    car
+}
+
+/// The car's logs' windows noted, built by its lane, each slice taking longer than a turn's budget (a slice a turn).
+/// Returns the fixes left out, the pieces built, and the windows planned.
+async fn lane_builds(k: &Kit, car: u32) -> (u64, u64, Vec<(u64, u64)>) {
+    let e = k.engine.clone();
+    e.window_plans_for_tests(car);
+    let (fixes, pieces) = (e.stats().gps_fixes_dropped, e.noted_spans_for_tests());
+    e.noted_spans_pause_for_tests(300);
+    e.lane_dirty_for_tests(car);
+    e.idle().await;
+    e.noted_spans_pause_for_tests(0);
+    let dirty = k.db.kv().get("engine", &format!("car/{car}/dirty")).unwrap();
+    let dirty: Vec<(u64, u64)> = dirty.map_or_else(Vec::new, |v| serde_json::from_slice(&v).unwrap());
+    assert!(dirty.is_empty(), "the note was left: {dirty:?}");
+    assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+    (e.stats().gps_fixes_dropped - fixes, e.noted_spans_for_tests() - pieces, e.window_plans_for_tests(car))
+}
+
+/// Something written to the car by something else between two turns of its lane building a long window (here a
+/// setting, as a place or setting changed, or another's work on the car, would): the lane's plan of the window is let
+/// go and the window planned again over all of it from its start at the next turn, also once it was planned a few
+/// times (KEEP_AFTER) already, never fused with a plan made over the car's data as it was. The history is the
+/// window's built whole: the same fixes left out.
+#[test]
+fn the_lane_plans_its_window_again_after_each_write_by_something_else() {
+    let rt = rt();
+    rt.block_on(async {
+        let far = |j: u64| j < 6;
+        let whole = {
+            let k = kit_with(Options { workers: 2, noted_slice_ms: 0, ..Options::default() });
+            let car = four_days_lane_noted(&k, far).await;
+            lane_builds(&k, car).await.0
+        };
+        assert!(whole > 0, "the window built whole left the far fixes out");
+        let k = kit_with(Options { workers: 2, noted_slice_ms: 8 * 3_600_000, ..Options::default() });
+        let car = four_days_lane_noted(&k, far).await;
+        let e = k.engine.clone();
+        let bumps = Arc::new(AtomicU64::new(0));
+        let (e2, b2) = (e.clone(), bumps.clone());
+        e.noted_piece_hook_for_tests(Some(Arc::new(move |_| {
+            let n = b2.fetch_add(1, Ordering::SeqCst);
+            e2.db().set_setting("tests.bump", serde_json::json!(n)).unwrap();
+        })));
+        let (fixes, built, plans) = lane_builds(&k, car).await;
+        e.noted_piece_hook_for_tests(None);
+        assert!(built >= 5, "the window was built in {built} pieces");
+        let start = plans.first().expect("the window was planned").0;
+        assert!(start < T0_MS + 3_600_000, "the window starts at {start}");
+        assert!(plans.iter().all(|p| p.0 == start), "the rest of the window was planned on its own: {plans:?}");
+        // (each turn after the first follows a write by something else: planned again each time, not three at most)
+        assert_eq!(plans.len() as u64, built, "planned {} times over {built} slices: {plans:?}", plans.len());
+        assert_eq!(fixes, whole, "the slices left out other fixes than the window built whole");
+    });
+}
+
+/// The lane's window, planned a few times (KEEP_AFTER) as things were written to the car between its turns, built to
+/// its end by something else between two turns (here a look at the car, which builds the windows noted as a job does)
+/// and noted again from the same start (as a key taken out, a rezone or a full rebuild's switch notes it): the lane
+/// plans the window again over the car's data as it is now, never fusing it with its plan of the window it built
+/// before, which only starts where it does.
+#[test]
+fn a_window_noted_again_from_the_same_start_after_a_job_built_it_is_planned_again_by_the_lane() {
+    use std::sync::atomic::AtomicBool;
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit_with(Options { workers: 2, noted_slice_ms: 8 * 3_600_000, ..Options::default() });
+        let car = four_days_lane_noted(&k, |j| j < 6).await;
+        let e = k.engine.clone();
+        let dirty = format!("car/{car}/dirty");
+        let note = k.db.kv().get("engine", &dirty).unwrap().unwrap();
+        let (pieces, done) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+        let (e2, p2, d2, db) = (e.clone(), pieces.clone(), done.clone(), k.db.clone());
+        e.noted_piece_hook_for_tests(Some(Arc::new(move |c| {
+            let n = p2.fetch_add(1, Ordering::SeqCst);
+            if n < 3 {
+                // (the lane's first three turns each followed by a write: planned three times)
+                e2.db().set_setting("tests.bump", serde_json::json!(n)).unwrap();
+            } else if n == 3 {
+                // the rest built by a look at the car (its pieces call here too: nothing done for them)
+                e2.reconcile_car_for_tests(c).unwrap();
+                assert!(db.kv().get("engine", &dirty).unwrap().is_none_or(|v| v == b"[]"), "the look left the note");
+                // the four days noted again, from the same start; the plans so far set aside
+                db.kv().put("engine", &dirty, &note).unwrap();
+                e2.window_plans_for_tests(c);
+                d2.store(true, Ordering::SeqCst);
+            }
+        })));
+        let (_, built, plans) = lane_builds(&k, car).await;
+        e.noted_piece_hook_for_tests(None);
+        assert!(done.load(Ordering::SeqCst), "the window was built in {built} pieces, the look never came");
+        assert!(!plans.is_empty(), "the window noted again was fused with the lane's plan of the window before");
+        assert!(
+            plans.iter().all(|p| p.0 < T0_MS + 3_600_000),
+            "the window noted again was planned on its own: {plans:?}"
+        );
+    });
+}
+
 /// A long noted window whose build stops after its first slice (a restart): the rest is built by the next start as
 /// the window's, its GPS fixes planned over all of it from its start, so the far fixes of its first day are the run
 /// left out as when the window is built whole (planned over the rest alone, they are not in it, and its word and

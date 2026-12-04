@@ -517,6 +517,8 @@ pub(crate) struct Inner {
     /// Tests: the next span of samples written again for a CAN key taken from its car is the last before a failure
     /// ([`Engine::drop_key_samples`]: the rest left to the next start).
     pub(crate) drop_samples_fail: std::sync::atomic::AtomicBool,
+    /// Tests: every carrying on of the CAN keys taken from a car fails while set ([`Engine::finish_dropped_keys`]).
+    pub(crate) look_fail: std::sync::atomic::AtomicBool,
     /// Tests: a wait (ms) after each span of samples written again for a CAN key taken from its car, the car let go.
     pub(crate) drop_samples_pause_ms: AtomicU64,
     /// Tests: the next finding of a new key's car waits this long (ms), then fails.
@@ -844,6 +846,7 @@ impl Engine {
                 noted_live_given_up: AtomicU64::new(0),
                 full_waits_for: AtomicU64::new(0),
                 drop_samples_fail: std::sync::atomic::AtomicBool::new(false),
+                look_fail: std::sync::atomic::AtomicBool::new(false),
                 drop_samples_pause_ms: AtomicU64::new(0),
                 key_car_fail: Mutex::new(None),
                 noted_windows: Mutex::new(None),
@@ -1630,6 +1633,19 @@ impl Engine {
     #[doc(hidden)]
     pub fn drop_samples_fail_for_tests(&self) {
         self.inner.drop_samples_fail.store(true, Ordering::SeqCst);
+    }
+
+    /// Makes every carrying on of the CAN keys taken from a car fail while `on`, as a damaged record would (tests).
+    #[doc(hidden)]
+    pub fn look_fail_for_tests(&self, on: bool) {
+        self.inner.look_fail.store(on, Ordering::SeqCst);
+    }
+
+    /// The look at the car tried again after a failure ([`Engine::reconcile_later`]): whether one waits now, and how
+    /// long the next one asked for would wait; `None`: none asked for since the last that went through (tests).
+    #[doc(hidden)]
+    pub fn look_retry_for_tests(&self, car: CarId) -> Option<(bool, std::time::Duration)> {
+        self.inner.lanes.look_retry_of(car)
     }
 
     /// Makes the writing again of the samples of a CAN key taken from its car wait `ms` after each span, the car let
