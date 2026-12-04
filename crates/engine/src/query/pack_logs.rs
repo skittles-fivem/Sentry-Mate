@@ -315,17 +315,15 @@ fn fill(e: &Engine, car: CarId) -> Result<()> {
             }
             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let Some(&d) = days.get(i) else { return };
-            // (a day whose working out panics is that day's failure alone: the others are worked out still)
+            // (a day that fails, a log of it not read or its working out panicking, is that day's failure alone:
+            // nothing is kept for it, the next fill tries it again, and the other days are worked out still)
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                super::decoding::with_cancel(e.inner.stopping.clone(), || super::battery::day_pack(e, &c, d))
+                super::decoding::with_cancel(e.inner.stopping.clone(), || super::battery::day_pack_all_read(e, &c, d))
             }));
             match r {
                 Ok(Ok(_)) => {}
-                Ok(Err(err)) => {
-                    *lock(&failed) = Some(err.to_string());
-                    return;
-                }
-                Err(p) => *lock(&failed) = Some(format!("day {d}: {}", panic_words(p.as_ref()))),
+                Ok(Err(err)) => *lock(&failed) = Some(format!("record day {d}: {err}")),
+                Err(p) => *lock(&failed) = Some(format!("record day {d}: {}", panic_words(p.as_ref()))),
             }
         }
     };

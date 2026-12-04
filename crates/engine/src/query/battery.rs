@@ -107,18 +107,26 @@ struct PackDay {
     reading: Option<PackReading>,
 }
 
+/// A day's pack reading as worked out, or why one of its logs did not read (an I/O error: it may read later), so
+/// nothing is kept for the day.
+type Worked = std::result::Result<Option<PackReading>, String>;
+
 /// A stored log decoded frame by frame, keeping the pack's signals; `None` when it is gone or its file damaged. A read
-/// that failed (an I/O error: it may read later) is an error, so nothing is kept for its day.
-fn decode_pack(e: &Engine, profile: dbc::Profile, name: &str) -> QResult<Option<PackReading>> {
+/// that failed (an I/O error: it may read later) is the inner `Err`, so nothing is kept for its day.
+fn decode_pack(e: &Engine, profile: dbc::Profile, name: &str) -> QResult<Worked> {
     // a log that cannot be read (gone, or its file damaged) gives no reading, never a failed request; read on this
     // thread, never through the engine runtime's blocking threads (a fill runs on its own)
-    let read = |n: &str| {
-        e.store()
-            .read_found_here(n)
-            .map_err(|x| crate::Error::Store(format!("reading the stored log {n}: {}", x.message)))
+    let read = |n: &str| e.store().read_found_here(n).map_err(|x| format!("reading the stored log {n}: {}", x.message));
+    let bytes = match read(name) {
+        Ok(Some(b)) => b,
+        Ok(None) => return Ok(Ok(None)),
+        Err(why) => return Ok(Err(why)),
     };
-    let Some(bytes) = read(name)? else { return Ok(None) };
-    let side: Value = read(&format!("{name}.json"))?.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let side = match read(&format!("{name}.json")) {
+        Ok(b) => b,
+        Err(why) => return Ok(Err(why)),
+    };
+    let side: Value = side.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let mut decoder = dbc::Decoder::new(profile, &side);
     let mut p = PackReading::default();
     // a log that cannot be read to its end gives what it gave before the trouble; a request that is gone stops it
@@ -133,22 +141,39 @@ fn decode_pack(e: &Engine, profile: dbc::Profile, name: &str) -> QResult<Option<
             }
         }
     })?;
-    Ok(Some(p))
+    Ok(Ok(Some(p)))
 }
 
 fn profile_of(c: &Car) -> dbc::Profile {
     dbc::Profile::from_name(c.profile().dbc_name())
 }
 
+/// The pack reading of one UTC record day (days since 1970), for an answer: [`work_out_day`]'s, a day one of whose
+/// logs did not read having none in this answer alone (nothing is kept for it: it is worked out again later), so a
+/// log that stays unreadable leaves a gap rather than fail every answer of the car.
+pub(crate) fn day_pack(e: &Engine, c: &Car, d: u32) -> QResult<Option<PackReading>> {
+    Ok(work_out_day(e, c, d)?.unwrap_or_else(|why| {
+        tracing::debug!("car {}: the pack's reading of record day {d} is left out: {why}", c.id);
+        None
+    }))
+}
+
+/// [`work_out_day`]'s reading of the day, a log of it that did not read failing it (the background's working out:
+/// the fill, the full rebuild).
+pub(crate) fn day_pack_all_read(e: &Engine, c: &Car, d: u32) -> QResult<Option<PackReading>> {
+    work_out_day(e, c, d)?.map_err(|why| super::QueryError::Engine(crate::Error::Store(why)))
+}
+
 /// The pack reading of one UTC record day (days since 1970): from the kept one while the day's logs are the same,
 /// else from the logs' own readings (newest log first, until one has a full-pack value): kept from an earlier read of
-/// the log ([`super::pack_logs`]), else decoded now (unless the query may not decode); and kept.
-pub(crate) fn day_pack(e: &Engine, c: &Car, d: u32) -> QResult<Option<PackReading>> {
+/// the log ([`super::pack_logs`]), else decoded now (unless the query may not decode); and kept. A log that did not
+/// read ends it with nothing kept for the day (the inner `Err`).
+fn work_out_day(e: &Engine, c: &Car, d: u32) -> QResult<Worked> {
     let rec = records::day_shared(e.db(), c.id, d)?;
     let mut logs: Vec<(&String, &records::LogEntry)> =
         rec.logs.iter().filter(|(_, en)| en.usable && matches!(en.outcome, Outcome::Decoded { .. })).collect();
     if logs.is_empty() {
-        return Ok(None);
+        return Ok(Ok(None));
     }
     logs.sort_by(|a, b| (b.1.span().1, b.0).cmp(&(a.1.span().1, a.0)));
     logs.truncate(LOGS_PER_DAY);
@@ -163,7 +188,7 @@ pub(crate) fn day_pack(e: &Engine, c: &Car, d: u32) -> QResult<Option<PackReadin
     if let Some(kept) = records::kept::<PackDay>(e.db(), PACK_NS, &key)?
         && kept.stamp == stamp
     {
-        return Ok(kept.reading);
+        return Ok(Ok(kept.reading));
     }
     let profile = profile_of(c);
     let profile_name = c.profile().dbc_name();
@@ -176,7 +201,10 @@ pub(crate) fn day_pack(e: &Engine, c: &Car, d: u32) -> QResult<Option<PackReadin
                 if !super::pack_logs::may_decode() {
                     return Err(super::pack_logs::not_done());
                 }
-                let p = decode_pack(e, profile, n)?;
+                let p = match decode_pack(e, profile, n)? {
+                    Ok(p) => p,
+                    Err(why) => return Ok(Err(why)),
+                };
                 if let Some(p) = &p {
                     super::pack_logs::keep(e, c.id, d, n, en.done_ms, profile_name, en.span().1, p.clone())?;
                 }
@@ -192,7 +220,7 @@ pub(crate) fn day_pack(e: &Engine, c: &Car, d: u32) -> QResult<Option<PackReadin
     }
     // (only here when every log looked at was read, or is gone or damaged: a read that failed returned above)
     records::put(e.db(), PACK_NS, &key, &PackDay { stamp, reading: reading.clone() })?;
-    Ok(reading)
+    Ok(Ok(reading))
 }
 
 /// At most `n` of `days`, evenly spread (the first and the last kept).

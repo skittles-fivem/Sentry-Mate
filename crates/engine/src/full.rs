@@ -3024,7 +3024,7 @@ impl Engine {
         let base = base.base_days;
         let mut last = now_ms();
         for (i, d) in days.iter().enumerate() {
-            if let Err(err) = crate::query::battery::day_pack(se, &c, *d) {
+            if let Err(err) = crate::query::battery::day_pack_all_read(se, &c, *d) {
                 let day = chrono::DateTime::from_timestamp_millis(i64::from(*d) * 86_400_000)
                     .map_or_else(|| d.to_string(), |t| t.format("%Y-%m-%d").to_string());
                 self.full_edit(|r| r.error(Some(car), None, format!("The pack's readings of {day} (UTC): {err}")))?;

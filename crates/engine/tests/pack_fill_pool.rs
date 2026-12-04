@@ -264,8 +264,8 @@ fn a_stop_ends_the_pack_fill_and_nothing_is_kept_after_it() {
 }
 
 /// A stored log that cannot be read (an I/O error, not a log gone or damaged) while a day's pack reading is worked
-/// out: nothing is kept for the day, neither the day's reading nor the log's; once it reads again, the next fill
-/// keeps them.
+/// out: nothing is kept for the day, neither the day's reading nor the log's, and a battery answer leaves the day out
+/// rather than fail; once it reads again, the next fill keeps them.
 #[test]
 fn a_failed_read_while_a_days_pack_reading_is_worked_out_keeps_nothing_for_the_day() {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
@@ -284,6 +284,9 @@ fn a_failed_read_while_a_days_pack_reading_is_worked_out_keeps_nothing_for_the_d
         assert!(pack_logs::wait(&e, car, Duration::from_secs(60)));
         let (days, _) = kept(&e, car);
         assert!(!days.is_empty(), "the day's reading is kept");
+        // (the car's build readings, which the answer reads from the same logs, kept meanwhile: only the pack's
+        // readings are worked out again below)
+        query::battery::battery(&e, car).unwrap();
 
         // every log of the day unreadable: a folder where its file was (reading it fails, it is not gone)
         forget_packs(&e);
@@ -295,12 +298,13 @@ fn a_failed_read_while_a_days_pack_reading_is_worked_out_keeps_nothing_for_the_d
         pack_logs::start(&e, car);
         assert!(pack_logs::wait(&e, car, Duration::from_secs(60)));
         assert_eq!(kept(&e, car), (Vec::new(), Vec::new()), "nothing kept for a day whose log did not read");
-        // an answer that needs the day fails rather than say the day has no reading
+        // an answer that needs the day answers without it (no reading of the day in this answer), never failing every
+        // answer of the car while the log does not read, and keeps nothing for the day either
         let b = within(Duration::from_secs(30), {
             let e = e.clone();
             move || query::battery::battery(&e, car).map(|_| ())
         });
-        assert!(b.is_some_and(|r| r.is_err()), "the battery answer did not fail");
+        assert!(b.as_ref().is_some_and(Result::is_ok), "the battery answer failed: {b:?}");
         assert_eq!(kept(&e, car), (Vec::new(), Vec::new()));
 
         // the logs read again: the next fill keeps the day as before
