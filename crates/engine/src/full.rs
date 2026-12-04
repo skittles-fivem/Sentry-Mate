@@ -3483,6 +3483,9 @@ impl Engine {
                 copy_key(sdb, db, NS, &key)?;
             }
         }
+        // (the logs' windows built in slices in the new history: each its own write here, never one a build of the
+        // history in use wrote, so none of those keeps its plan of the window for the new history)
+        records::restamp_noted_going(db, car, false)?;
         for ns in [crate::query::battery::PACK_NS, crate::query::pack_logs::NS] {
             for key in sdb.kv().keys(ns)? {
                 if key.starts_with(&car_prefix(car)) {

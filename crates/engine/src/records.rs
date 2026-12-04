@@ -23,7 +23,8 @@
 //! engine  car/<id>/api/<day>    what the Tesla API saw of the car's state that UTC day (spans, clipped to the day)
 //! engine  car/<id>/api_dirty    Tesla API data stored but not yet built into the timeline
 //! engine  car/<id>/dirty_going, car/<id>/api_dirty_going  the long windows of those notes built in slices and not
-//!                               yet to their end: start, end, where the rest noted starts ([`noted_going`])
+//!                               yet to their end: start, end, where the rest noted starts, the write's stamp
+//!                               ([`noted_going`])
 //! engine  car/<id>/api_since_seed  API data stored since a full rebuild of the car began its copy (built in at its
 //!                               switch)
 //! engine  car/<id>/api_meta     the Tesla API's newest values beside the samples (version, settings, charger)
@@ -1405,12 +1406,33 @@ fn noted_going_key(car: CarId, api: bool) -> String {
 /// The long windows of a car's note ([`api_dirty`] when `api`, else [`dirty`]) built in slices and not yet to their
 /// end ([`crate::pipeline::Engine::rebuild_noted`]): each one's start and end, and where the rest of it noted starts.
 /// Kept beside the note so the rest is built as the window's (its GPS fixes planned over all of it, as built whole)
-/// whatever comes between two slices, a restart included.
-pub(crate) fn noted_going(db: &Db, car: CarId, api: bool) -> Result<Vec<(u64, u64, u64)>> {
-    Ok(get(db, NS, &noted_going_key(car, api))?.unwrap_or_default())
+/// whatever comes between two slices, a restart included. Each one also carries the stamp of the write that put it
+/// there, new for every write ([`crate::pipeline::going_stamp`]): a build keeps its plan of the window from slice to
+/// slice only while the entry is the one it wrote itself. One kept by an older version, with no stamp, reads with
+/// stamp 0, which no write gives: its window is planned again.
+pub(crate) fn noted_going(db: &Db, car: CarId, api: bool) -> Result<Vec<(u64, u64, u64, u64)>> {
+    let key = noted_going_key(car, api);
+    let v: Vec<Vec<u64>> = get(db, NS, &key)?.unwrap_or_default();
+    v.into_iter()
+        .map(|e| match e[..] {
+            [s, t, at] => Ok((s, t, at, 0)),
+            [s, t, at, stamp] => Ok((s, t, at, stamp)),
+            _ => Err(crate::Error::Damaged(format!("{key}: an entry of {} values", e.len()))),
+        })
+        .collect()
 }
 
-pub(crate) fn put_noted_going(db: &Db, car: CarId, api: bool, v: &[(u64, u64, u64)]) -> Result<()> {
+/// [`noted_going`] written again, each entry with a new stamp (a full rebuild's switch putting in the new history's).
+pub(crate) fn restamp_noted_going(db: &Db, car: CarId, api: bool) -> Result<()> {
+    let v = noted_going(db, car, api)?;
+    if v.is_empty() {
+        return Ok(());
+    }
+    let v: Vec<_> = v.into_iter().map(|(s, t, at, _)| (s, t, at, crate::pipeline::going_stamp())).collect();
+    put_noted_going(db, car, api, &v)
+}
+
+pub(crate) fn put_noted_going(db: &Db, car: CarId, api: bool, v: &[(u64, u64, u64, u64)]) -> Result<()> {
     let key = noted_going_key(car, api);
     if v.is_empty() {
         db.kv().delete(NS, &key)?;
