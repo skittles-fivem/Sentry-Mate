@@ -44,6 +44,23 @@ const sum = (xs) => xs.reduce((a, b) => a + (b ?? 0), 0);
 const known = (xs) => xs.filter((x) => x != null);
 // a row whose distance is the logged one: drives were logged but no odometer reading of the period was usable
 const byLogged = (r) => r.distance_odometer_km == null && (r.distance_logged_km ?? 0) > 0;
+// where the rated consumption the driving efficiency is over comes from (driving_efficiency_rated_source)
+const RATED_SOURCE = {
+  owner: 'typed by the owner',
+  imported: 'imported with the car',
+  measured: 'measured from the car’s own energy and range readings (the energy factor on Efficiency)',
+  vehicle_info: 'the car’s build: its usable capacity over its EPA range, not a measurement',
+};
+const ratedText = (r) => (r.driving_efficiency_rated_wh_per_km != null
+  ? `Rated ${format(r.driving_efficiency_rated_wh_per_km, 'efficiency')}, ${RATED_SOURCE[r.driving_efficiency_rated_source] || 'the car’s rated consumption'}; measured ${format(r.net_wh_per_km, 'efficiency')}`
+  : null);
+// why a row has no driving efficiency
+const noEffWhy = (r) => {
+  if (!r.drives) return 'No drive in this period';
+  if (r.net_wh_per_km == null) return 'No drive of this period recorded its energy';
+  if (r.driving_efficiency_rated_source === null) return 'No rated consumption is known for this car: none typed (Settings: Cars), none imported, none measured yet from its energy and range readings, and its build gives none';
+  return 'No rated consumption to compare with';
+};
 
 // several currencies, one per line (never added together)
 const stack = (items) => (items.length ? h('span', { class: 'st-money' }, items.map(([t, cur]) => h('span', null, t, items.length > 1 && cur ? h('small', { class: 'st-cur' }, ` ${cur}`) : null))) : null);
@@ -282,7 +299,9 @@ export async function mount(ctx) {
     { key: 'temp', label: 'Outside', num: true, sort: true, value: (r) => r.outside_avg_c, cover: 'statistics.col.avg_temp', title: 'Average outside temperature while driving, weighted by driving time',
       render: (r) => twoLine(format(r.outside_avg_c, 'temperature'), r.outside_avg_c != null ? 'while driving' : 'no drive'), csv: column('Outside while driving', 'outside_avg_c', 'temperature') },
     { key: 'eff', label: 'Efficiency', num: true, sort: true, value: (r) => r.driving_efficiency_pct, cover: 'statistics.col.driving_efficiency', title: 'The car’s rated consumption over the consumption measured while driving: above 100 % is better than rated',
-      render: (r) => (r.driving_efficiency_pct != null ? h('span', { class: ['st-eff', r.driving_efficiency_pct >= 100 && 'is-good'] }, pctText(r.driving_efficiency_pct, 0)) : h('span', { class: 'faint' }, '—')), csv: { label: 'Efficiency (%)', value: (r) => r.driving_efficiency_pct } },
+      render: (r) => (r.driving_efficiency_pct != null
+        ? h('span', { class: ['st-eff', r.driving_efficiency_pct >= 100 && 'is-good'], title: ratedText(r) }, pctText(r.driving_efficiency_pct, 0))
+        : h('span', { class: 'faint', title: noEffWhy(r) }, '—')), csv: { label: 'Efficiency (%)', value: (r) => r.driving_efficiency_pct } },
     { key: 'used', label: 'Energy used', num: true, sort: true, value: (r) => r.energy_used_kwh, cover: 'statistics.col.energy_used', title: 'Drawn from the pack while driving, then while parked (climate, Sentry, the car awake)',
       render: (r) => twoLine(format(r.energy_used_kwh, 'energy'), r.energy_standing_kwh != null ? `parked ${format(r.energy_standing_kwh, 'energy')}` : null),
       csv: column('Energy used driving', 'energy_used_kwh', 'energy') },

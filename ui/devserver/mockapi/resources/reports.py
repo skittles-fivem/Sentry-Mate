@@ -210,6 +210,7 @@ def _stat_rows(req, h, kind, a, b):
             "distance_logged_km": r(g["km"], 3),
             "outside_avg_c": r(g["temp_w"] / g["temp_ms"], 1) if g["temp_ms"] else None,
             "driving_efficiency_pct": r(car.rated_wh_per_km / net * 100, 1) if net else None,
+            "driving_efficiency_rated_wh_per_km": r(car.rated_wh_per_km, 1), "driving_efficiency_rated_source": "measured",
             "energy_used_kwh": r(g["kwh"], 3), "energy_standing_kwh": r(g["stand"], 3),
             "energy_added_kwh": r(g["added"], 3), "energy_grid_kwh": r(g["grid"], 3), "charges": g["charges"],
             "energy_per_charge_kwh": r(g["added"] / g["charges"], 3) if g["charges"] else None,

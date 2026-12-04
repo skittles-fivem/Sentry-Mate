@@ -445,6 +445,44 @@ fn a_day_whose_odometer_readings_were_all_left_out_has_no_odometer_distance() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// A car with no stored rated consumption (none typed, none imported) weighs its drives against the one measured from
+// its own energy and range readings, as the Efficiency page shows it, and says so; with none at all, no efficiency.
+
+#[test]
+fn driving_efficiency_falls_back_to_the_measured_rated_consumption() {
+    let k = kit();
+    // 100 km at 200 Wh/km
+    put_drives(&k, &[live_drive(&k, D + 8 * H, 60, 100.0, Some(20.0))]);
+    let row = |k: &Kit| {
+        let s = query::reports::statistics(&k.engine, &[k.car], "day", &day(), &Paging::first(10)).unwrap();
+        s.items.into_iter().find(|r| r.drives == 1).unwrap_or_else(|| panic!("the day's row"))
+    };
+    let none = row(&k);
+    assert_eq!(none.net_wh_per_km, Some(200.0));
+    assert_eq!(
+        (none.driving_efficiency_pct, none.driving_efficiency_rated_wh_per_km, none.driving_efficiency_rated_source),
+        (None, None, None),
+        "no rated consumption known: none made up"
+    );
+    // the day before: 50 kWh in the pack for 312.5 km of rated range, 160 Wh/km
+    let samples: Vec<Sample> = (0..60u64)
+        .map(|i| Sample {
+            t_ms: D - 12 * H + i * MIN,
+            soc: Some(70.0),
+            energy_remaining_kwh: Some(50.0),
+            range_km: Some(312.5),
+            gear: Some(Gear::P),
+            ..Sample::default()
+        })
+        .collect();
+    k.db.write_points::<Sample>(k.car, model::Stream::Smo, samples[0].t_ms, D - 11 * H, &samples).unwrap();
+    let r = row(&k);
+    assert_eq!(r.driving_efficiency_rated_source, Some("measured"), "{r:?}");
+    assert_eq!(r.driving_efficiency_rated_wh_per_km, Some(160.0), "{r:?}");
+    assert_eq!(r.driving_efficiency_pct, Some(80.0), "{r:?}");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Track thinning measures against the segment between a stretch's ends, not the endless line through them.
 
 #[test]

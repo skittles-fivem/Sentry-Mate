@@ -922,6 +922,29 @@ fn rated_factor_unchecked(e: &Engine, c: &Car, s: &super::fleet::CarSettings, bu
     })
 }
 
+/// The rated consumption (Wh per km of rated range) a drive's measured consumption is weighed against (Statistics'
+/// driving efficiency), and where it comes from: the owner's typed factor (`owner`), else an imported one stored with
+/// the car (`imported`), else the car's own measured from its energy and range readings as the Efficiency page shows
+/// it (`measured`), else its build's usable capacity over its EPA range (`vehicle_info`). Both null when none is
+/// known: never a made-up value.
+pub(crate) fn rated_for_drives(e: &Engine, c: &Car) -> QResult<(Option<f64>, Option<&'static str>)> {
+    let s = super::fleet::settings_of(e, c.id)?;
+    if let Some(v) = s.efficiency_wh_per_km_override {
+        return Ok((Some(v), Some("owner")));
+    }
+    if let Some(v) = c.efficiency_wh_km {
+        return Ok((Some(v), Some("imported")));
+    }
+    let buffer = recent_packs_newest_buffer(e, c)?;
+    if let Some(v) = sane_factor(own_factor(e, c, buffer)?.rated) {
+        return Ok((Some(v), Some("measured")));
+    }
+    Ok(match sane_factor(super::fleet::vehicle_defaults(e, c.id)?.efficiency_wh_per_km) {
+        Some(v) => (Some(v), Some(super::fleet::VehicleDefaults::SOURCE)),
+        None => (None, None),
+    })
+}
+
 fn own_factor(e: &Engine, c: &Car, buffer: Option<f64>) -> QResult<OwnFactor> {
     // the days the car has samples of, newest first, each with what its samples take on disk
     const N: usize = model::Stream::ALL.len();

@@ -221,7 +221,14 @@ pub struct StatRow {
     pub distance_odometer_km: Option<f64>,
     pub distance_logged_km: f64,
     pub outside_avg_c: Option<f64>,
+    /// The rated consumption over the net one, in %: null without drives with energy, or without a rated figure.
     pub driving_efficiency_pct: Option<f64>,
+    /// The rated consumption it is over (Wh per km of rated range), and where that comes from: `owner` (typed),
+    /// `imported` (stored with the car by an import), `measured` (the car's own energy and range readings, as on the
+    /// Efficiency page) or `vehicle_info` (the build's usable capacity over its EPA range). Both null when the car has
+    /// none of them.
+    pub driving_efficiency_rated_wh_per_km: Option<f64>,
+    pub driving_efficiency_rated_source: Option<&'static str>,
     pub energy_used_kwh: f64,
     /// Lost while parked (the parked spells that began in the period); null when no spell knows its energy.
     pub energy_standing_kwh: Option<f64>,
@@ -420,6 +427,7 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
         }
     }
     let odo = odometer::of(e, car, None)?;
+    let (rated, rated_source) = super::battery::rated_for_drives(e, c)?;
     let mut rows = Vec::with_capacity(slots.len());
     for (s, g) in slots.iter().zip(acc) {
         let (o0, o1) = odometer_kept_over(&odo, s.start, s.end, still);
@@ -463,7 +471,9 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
             distance_odometer_km: r(o0.zip(o1).map(|(a, b)| (b - a).max(0.0)), 3),
             distance_logged_km: r(Some(g.km), 3).unwrap_or(0.0),
             outside_avg_c: r((g.temp_ms > 0).then(|| g.temp_w / g.temp_ms as f64), 1),
-            driving_efficiency_pct: r(c.efficiency_wh_km.zip(net).map(|(rated, n)| rated / n * 100.0), 1),
+            driving_efficiency_pct: r(rated.zip(net).map(|(rated, n)| rated / n * 100.0), 1),
+            driving_efficiency_rated_wh_per_km: r(rated, 1),
+            driving_efficiency_rated_source: rated_source,
             energy_used_kwh: r(Some(g.kwh), 3).unwrap_or(0.0),
             energy_standing_kwh: r(g.stand, 3),
             energy_added_kwh: r(Some(g.added), 3).unwrap_or(0.0),
