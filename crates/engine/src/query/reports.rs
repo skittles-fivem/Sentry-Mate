@@ -117,14 +117,27 @@ fn odometer_kept_over(odo: &Odometer, a: u64, b: u64, still: Option<u64>) -> (Op
     odometer_over(odo, a, b, still)
 }
 
+/// When the stretch whose readings were all left out that `t` comes in (or right after) began: the start of the
+/// period of its oldest left-out reading, of the readings after the newest kept one before `t` and outside that kept
+/// one's period (a left-out reading in the same period as a kept one makes no stretch). Null when `t` is in no such
+/// stretch.
+fn stretch_before(odo: &Odometer, t: u64, p: P, zone: Tz) -> Option<u64> {
+    if p == P::All || t == 0 {
+        return None;
+    }
+    let from = odo.kept_newest_before(t).map_or(0, |k| tz::period_of(k, p, zone).1);
+    let d = odo.left_out_oldest_in(from, t)?;
+    Some(tz::period_of(d, p, zone).0)
+}
+
 /// [`odometer_kept_over`] of back-to-back `slots` of `p` (oldest first), `logged` the km their drives logged: the
 /// periods of a stretch whose readings were all left out are null, and so is a period in it with drives but no
 /// readings at all (its km are not known by odometer either, never 0). The period after the stretch starts at its
-/// own first kept reading, or earlier at the kept reading from before the stretch plus the km the stretch's periods
-/// logged, whichever is less: the stretch's km (its periods show what the drives logged) are not counted again in
-/// it, and the km driven in it before its first kept reading are not lost. A stretch that began before the first
-/// slot (the newest reading before it was left out, with none kept in its period, however many periods without
-/// readings lie between) is not known here: the first period after it starts at its own first kept reading.
+/// own first kept reading, or earlier at the kept reading from before the stretch plus the km the drives logged from
+/// the stretch's first period up to it (`logged_in`, the same drives the periods count), whichever is less: the
+/// stretch's km (its periods show what the drives logged) are not counted again in it, and the km driven in it
+/// before its first kept reading are not lost. Each period's figure is worked out from the car's data and its own
+/// bounds only, never from the other slots asked with it, so it is the same on any page and in any span.
 fn odometer_kept_slots(
     odo: &Odometer,
     slots: &[Slot],
@@ -132,36 +145,33 @@ fn odometer_kept_slots(
     p: P,
     zone: Tz,
     still: Option<u64>,
-) -> Vec<(Option<f64>, Option<f64>)> {
-    // in a stretch: the km its periods logged (null: it began before the first slot)
-    let mut gap: Option<Option<f64>> = slots
-        .first()
-        .filter(|f| p != P::All && f.start > 0)
-        .and_then(|f| Some((odo.left_out_newest_before(f.start)?, f.start)))
-        .is_some_and(|(d, t)| odo.none_kept_in(tz::period_of(d, p, zone).0, t))
-        .then_some(None);
-    slots
-        .iter()
-        .zip(logged)
-        .map(|(s, &km)| {
-            let first = odo.first_in(s.start, s.end);
-            if odo.none_kept_in(s.start, s.end) || (gap.is_some() && first.is_none() && km > 0.0) {
-                gap = Some(match gap {
-                    Some(acc) => acc.map(|x| x + km),
-                    None => Some(km),
-                });
-                return (None, None);
-            }
-            let (o0, o1) = odometer_over(odo, s.start, s.end, still);
-            match (gap, first) {
-                (Some(acc), Some(f)) => {
-                    gap = None;
-                    (o0.map(|a| acc.map_or(f, |x| f.min(a + x))), o1)
-                }
-                _ => (o0, o1),
-            }
-        })
-        .collect()
+    mut logged_in: impl FnMut(u64, u64) -> QResult<f64>,
+) -> QResult<Vec<(Option<f64>, Option<f64>)>> {
+    let mut out = Vec::with_capacity(slots.len());
+    for (s, &km) in slots.iter().zip(logged) {
+        let first = odo.first_in(s.start, s.end);
+        let stretch = stretch_before(odo, s.start, p, zone);
+        if odo.none_kept_in(s.start, s.end) || (stretch.is_some() && first.is_none() && km > 0.0) {
+            out.push((None, None));
+            continue;
+        }
+        let (o0, o1) = odometer_over(odo, s.start, s.end, still);
+        out.push(match (stretch, first, o0) {
+            (Some(from), Some(f), Some(a)) => (Some(f.min(a + logged_in(from, s.start)?)), o1),
+            _ => (o0, o1),
+        });
+    }
+    Ok(out)
+}
+
+/// The km the shown drives that started in `[a, b)` logged.
+fn logged_between(e: &Engine, car: CarId, shown: &Shown, a: u64, b: u64) -> QResult<f64> {
+    let mut km = 0.0;
+    each::<Drive>(e, car, a, b, None, shown, false, |d| {
+        km += d.distance_km.unwrap_or(0.0);
+        Ok(true)
+    })?;
+    Ok(km)
 }
 
 /// One period of a report: its start and end (clipped to the asked span) and its label.
@@ -479,7 +489,9 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot], p: P) -> QResult<Vec<StatRow>>
     let odo = odometer::of(e, car, None)?;
     let (rated, rated_source) = super::battery::rated_for_drives(e, c)?;
     let logged: Vec<f64> = acc.iter().map(|g| g.km).collect();
-    let odos = odometer_kept_slots(&odo, slots, &logged, p, e.day_zone(c), still);
+    let odos = odometer_kept_slots(&odo, slots, &logged, p, e.day_zone(c), still, |a, b| {
+        logged_between(e, car, &shown, a, b)
+    })?;
     let mut rows = Vec::with_capacity(slots.len());
     for ((s, g), (o0, o1)) in slots.iter().zip(acc).zip(odos) {
         let span = s.end.saturating_sub(s.start).max(1);
@@ -727,7 +739,9 @@ pub fn mileage(
     }
     let still = still_unknown(e, car)?;
     let odo = odometer::of(e, car, None)?;
-    let odos = odometer_kept_slots(&odo, &page, &logged, p, e.day_zone(&c), still);
+    let odos = odometer_kept_slots(&odo, &page, &logged, p, e.day_zone(&c), still, |a, b| {
+        logged_between(e, car, &shown, a, b)
+    })?;
     let mut items = Vec::with_capacity(page.len());
     for ((s, km), (o0, o1)) in page.iter().zip(logged).zip(odos) {
         let dist = r(o0.zip(o1).map(|(a, b)| (b - a).max(0.0)), 3);

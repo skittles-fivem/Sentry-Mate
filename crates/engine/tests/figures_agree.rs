@@ -492,38 +492,43 @@ fn the_day_after_one_whose_readings_were_all_left_out_does_not_count_its_km_agai
 // drive's km are not lost; a day in between with a drive but no readings is null, not 0 km. The days, the week and
 // Mileage add up to what the car drove.
 
-#[test]
-fn the_day_after_a_left_out_stretch_keeps_the_km_of_its_first_drive_without_an_odometer() {
-    let k = kit();
-    // 30 km a day from 10,000 km; the third day's 80 km read at 60,000 km (a wrong value), the fourth day's drive has
-    // no odometer, and the fifth day's first drive (20 km) has none either
+/// 30 km a day for six days from D - 2 days and 10,000 km; the third day's (D) 80 km read at 60,000 km (a wrong
+/// value), the fourth day's drive has no odometer, and the fifth day's first drive (20 km) has none either. What the
+/// car drove.
+fn seed_left_out_stretch(k: &Kit) -> f64 {
     let mut drives = Vec::new();
     let mut o = 10_000.0;
     for i in 0..6u64 {
         let t = D - 2 * 24 * H + i * 24 * H + 8 * H;
         match i {
             2 => {
-                drives.push(with_odo(live_drive(&k, t, 60, 40.0, None), Some(60_000.0), Some(60_040.0)));
-                drives.push(with_odo(live_drive(&k, t + 6 * H, 60, 40.0, None), Some(60_040.0), Some(60_080.0)));
+                drives.push(with_odo(live_drive(k, t, 60, 40.0, None), Some(60_000.0), Some(60_040.0)));
+                drives.push(with_odo(live_drive(k, t + 6 * H, 60, 40.0, None), Some(60_040.0), Some(60_080.0)));
                 o += 80.0;
             }
             3 => {
-                drives.push(live_drive(&k, t, 60, 25.0, None));
+                drives.push(live_drive(k, t, 60, 25.0, None));
                 o += 25.0;
             }
             4 => {
-                drives.push(live_drive(&k, t, 30, 20.0, None));
-                drives.push(with_odo(live_drive(&k, t + 6 * H, 60, 30.0, None), Some(o + 20.0), Some(o + 50.0)));
+                drives.push(live_drive(k, t, 30, 20.0, None));
+                drives.push(with_odo(live_drive(k, t + 6 * H, 60, 30.0, None), Some(o + 20.0), Some(o + 50.0)));
                 o += 50.0;
             }
             _ => {
-                drives.push(with_odo(live_drive(&k, t, 60, 30.0, None), Some(o), Some(o + 30.0)));
+                drives.push(with_odo(live_drive(k, t, 60, 30.0, None), Some(o), Some(o + 30.0)));
                 o += 30.0;
             }
         }
     }
-    put_drives(&k, &drives);
-    let truth = o - 10_000.0;
+    put_drives(k, &drives);
+    o - 10_000.0
+}
+
+#[test]
+fn the_day_after_a_left_out_stretch_keeps_the_km_of_its_first_drive_without_an_odometer() {
+    let k = kit();
+    let truth = seed_left_out_stretch(&k);
     let span = Period::new(Some(D - 2 * 24 * H), Some(D + 4 * 24 * H));
     let stats =
         |kind: &str| query::reports::statistics(&k.engine, &[k.car], kind, &span, &Paging::first(10)).unwrap().items;
@@ -542,6 +547,60 @@ fn the_day_after_a_left_out_stretch_keeps_the_km_of_its_first_drive_without_an_o
         (Some(50.0), Some(10_165.0), Some(0.0))
     );
     assert_eq!((total(&days), total(&stats("week")), by_odometer), (truth, truth, truth), "{:?}", m.items);
+}
+
+// The same days asked a page at a time (Statistics newest first, Mileage oldest first, the stretch on another page
+// than the day after it) or from the day after the stretch on: every day reads what it reads on the whole page.
+
+#[test]
+fn the_day_after_a_left_out_stretch_reads_the_same_on_any_page_and_in_any_span() {
+    let k = kit();
+    seed_left_out_stretch(&k);
+    let whole = Period::new(Some(D - 2 * 24 * H), Some(D + 4 * 24 * H));
+    let stats = |span: &Period, limit: usize| {
+        let mut out = Vec::new();
+        let mut paging = Paging::first(limit);
+        loop {
+            let s = query::reports::statistics(&k.engine, &[k.car], "day", span, &paging).unwrap();
+            out.extend(s.items.iter().map(|r| (r.period_start_ms, r.distance_odometer_km)));
+            match s.next {
+                Some(c) => paging = Paging { limit: Some(limit), after: Some(c) },
+                None => break,
+            }
+        }
+        out.sort_by_key(|x| x.0);
+        out
+    };
+    let mileage = |span: &Period, limit: usize| {
+        let mut out = Vec::new();
+        let mut paging = Paging::first(limit);
+        loop {
+            let m = query::reports::mileage(&k.engine, k.car, span, Some("day"), &paging).unwrap().body;
+            out.extend(m.items.iter().map(|r| (r.period_start_ms, r.distance_km, r.odometer_start_km)));
+            match m.next {
+                Some(c) => paging = Paging { limit: Some(limit), after: Some(c) },
+                None => break,
+            }
+        }
+        out
+    };
+    let (all_stats, all_miles) = (stats(&whole, 10), mileage(&whole, 10));
+    assert_eq!(all_stats.len(), 6, "{all_stats:?}");
+    let after = D + 2 * 24 * H;
+    assert!(all_stats.contains(&(after, Some(50.0))), "{all_stats:?}");
+    assert!(all_miles.contains(&(after, Some(50.0), Some(10_165.0))), "{all_miles:?}");
+    // a page at a time: Statistics' first page of 2 ends on the day after the stretch, Mileage's first of 4 on the
+    // stretch's last day
+    for limit in 1..=5 {
+        assert_eq!(stats(&whole, limit), all_stats, "Statistics, {limit} a page");
+        assert_eq!(mileage(&whole, limit), all_miles, "Mileage, {limit} a page");
+    }
+    // asked from the day after the stretch on
+    let later = Period::new(Some(after), Some(D + 4 * 24 * H));
+    let tail: Vec<_> = all_stats.iter().filter(|x| x.0 >= after).cloned().collect();
+    assert_eq!(stats(&later, 10), tail);
+    let tail: Vec<_> = all_miles.iter().filter(|x| x.0 >= after).cloned().collect();
+    assert_eq!(mileage(&later, 10), tail);
 }
 
 // A page of days that starts on a Monday, after a Friday whose readings were all left out and a weekend parked: the
