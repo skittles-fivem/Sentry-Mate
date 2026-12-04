@@ -73,7 +73,21 @@ fn kit() -> Kit {
         price_at: None,
     }
     .with_price(Some(price));
+    // the engine's own work reads the places all the while: one read that began before the place was saved must not
+    // be kept after it was (every charge here would then be at no place, and cost nothing)
+    let (reader, stop) = (engine.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let reading = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                reader.places_changed();
+                let _ = reader.places();
+            }
+        })
+    };
     query::places::create(&engine, &query::places::Asker::admin(vec![car]), home).unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    reading.join().unwrap();
     Kit { engine, db, car, _dir: dir, _rt: rt }
 }
 

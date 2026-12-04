@@ -189,19 +189,25 @@ pub fn set_extra(db: &db::Db, id: PlaceId, e: Option<&PlaceExtra>) -> Result<()>
 }
 
 impl Engine {
-    /// The places as they are now (built on first use after a change).
+    /// The places as they are now (built on first use after a change). Built with the write lock held, which
+    /// [`Engine::places_changed`] also takes: a reading of the db that began before a place was saved cannot be kept
+    /// after the change was told (it would match every later read against the places as they were).
     pub fn places(&self) -> Arc<Places> {
         if let Ok(g) = self.inner.places.read()
             && let Some(p) = g.as_ref()
         {
             return p.clone();
         }
+        let mut guard = self.inner.places.write().ok();
+        if let Some(p) = guard.as_ref().and_then(|g| g.as_ref()) {
+            return p.clone();
+        }
         let list = self.inner.db.places().unwrap_or_default();
         let extras =
             list.iter().filter_map(|p| extra(&self.inner.db, p.id).ok().flatten().map(|e| (p.id, e))).collect();
         let built = Arc::new(Places::new(list, extras));
-        if let Ok(mut g) = self.inner.places.write() {
-            *g = Some(built.clone());
+        if let Some(g) = guard.as_mut() {
+            **g = Some(built.clone());
         }
         built
     }
