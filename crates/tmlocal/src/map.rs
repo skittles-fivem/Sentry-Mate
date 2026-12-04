@@ -544,9 +544,18 @@ impl Car {
         }
 
         if s.charging == Some(false) {
+            // (the charger's volts and amps 0, not none, where TeslaMate reaches the car and it does not charge: none
+            // would leave the charge's last figures standing in the Now and on MQTT; none while it is not known, the
+            // car offline or its state a word not known)
+            let reached = self
+                .state
+                .as_deref()
+                .and_then(api_state)
+                .is_some_and(|a| matches!(a, ApiState::Online | ApiState::Asleep));
+            let zero = reached.then_some(0.0);
             s.charge_power_kw = None;
-            s.charger_voltage_v = None;
-            s.charger_current_a = None;
+            s.charger_voltage_v = zero;
+            s.charger_current_a = zero;
         }
         // (TeslaMate publishes no topic for the charger's kind: it stays unknown, and is told from the charge's phases,
         // charger voltage, power and place when read, said to be inferred)
@@ -837,6 +846,29 @@ mod tests {
         c.apply("charger_power", "140", 2_000);
         let s = c.take(2_100, 1_000).unwrap();
         assert_eq!((s.charge_kind, s.charge_power_kw), (None, Some(140.0)));
+    }
+
+    #[test]
+    fn a_car_not_charging_sends_zero_charger_volts_and_amps_and_none_while_not_known() {
+        // a charge at 231 V and 16 A, then the car parked (TeslaMate sends no new charger figures as it ends)
+        let mut c = Car::default();
+        c.apply("state", "charging", 1_000);
+        c.apply("battery_level", "60", 1_000);
+        c.apply("charger_voltage", "231", 1_000);
+        c.apply("charger_actual_current", "16", 1_000);
+        let s = c.take(1_000, 1_000).unwrap();
+        assert_eq!((s.charger_voltage_v, s.charger_current_a), (Some(231.0), Some(16.0)));
+        for (t, state) in [(2_000, "online"), (3_000, "asleep"), (4_000, "suspended")] {
+            c.apply("state", state, t);
+            let s = c.take(t, 1_000).unwrap();
+            assert_eq!((s.charging, s.charger_voltage_v, s.charger_current_a), (Some(false), Some(0.0), Some(0.0)));
+        }
+        // offline, or a state word not known: whether it charges is not known, nor its charger's figures
+        for (t, state) in [(5_000, "offline"), (6_000, "start")] {
+            c.apply("state", state, t);
+            let s = c.take(t, 1_000).unwrap();
+            assert_eq!((s.charger_voltage_v, s.charger_current_a), (None, None), "{state}");
+        }
     }
 
     #[test]

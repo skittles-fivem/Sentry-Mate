@@ -161,6 +161,13 @@ pub fn read(fields: &BTreeMap<String, String>, tz: chrono_tz::Tz, prev_ms: Optio
     let vin = row.text(Col::Vin).filter(|v| vin_info(v).is_some()).map(|v| v.trim().to_ascii_uppercase());
     let mut sample = p.sample();
     sample.t_ms = t_ms - t_ms % 1000;
+    if sample.charging == Some(false) {
+        // (a live poll: the charger's volts and amps 0 while the car does not charge, so the charge's last figures do
+        // not stand in the Now and on MQTT; none while that is not known. The import of a download keeps none, as
+        // it always has: what it stored before stays as it was)
+        sample.charger_voltage_v = Some(0.0);
+        sample.charger_current_a = Some(0.0);
+    }
     Ok(FeedPoll {
         t_ms,
         data_id: p.data_id,
@@ -259,6 +266,37 @@ mod tests {
         assert_eq!(p.sample.charge_kind, Some(ChargeKind::Dc));
         assert_eq!(p.sample.charge_power_kw, Some(120.0));
         assert!(read(&map(&[("carState", "Idling")]), tz, None).is_err(), "no Date: no poll");
+    }
+
+    #[test]
+    fn a_poll_of_a_car_not_charging_gives_zero_charger_volts_and_amps_and_the_import_none_as_before() {
+        let tz = chrono_tz::Tz::UTC;
+        let answer = |state: Option<&str>| {
+            let mut m = map(&[
+                ("Date", "2026-07-04 03:00:00"),
+                ("battery_level", "60"),
+                ("charger_voltage", "231"),
+                ("charger_actual_current", "16"),
+            ]);
+            if let Some(s) = state {
+                m.insert("charging_state".into(), s.into());
+            }
+            m
+        };
+        let volts_amps = |p: &FeedPoll| (p.sample.charger_voltage_v, p.sample.charger_current_a);
+        assert_eq!(volts_amps(&read(&answer(Some("Charging")), tz, None).unwrap()), (Some(231.0), Some(16.0)));
+        // the charge ended: TeslaFi's answer may still carry the charge's last figures
+        for s in ["Complete", "Stopped", "Disconnected"] {
+            assert_eq!(volts_amps(&read(&answer(Some(s)), tz, None).unwrap()), (Some(0.0), Some(0.0)), "{s}");
+        }
+        // whether it charges not known: none
+        assert_eq!(volts_amps(&read(&answer(None), tz, None).unwrap()), (None, None));
+        // a download's row (the import) keeps none while not charging, as it always has
+        let fields = answer(Some("Disconnected"));
+        let row = Row::Map(&fields);
+        let p = poll::read(&row, super::super::Distance::Mi, super::super::Temperature::C, &mut BTreeMap::new());
+        let s = p.sample();
+        assert_eq!((s.charging, s.charger_voltage_v, s.charger_current_a), (Some(false), None, None));
     }
 
     #[test]
