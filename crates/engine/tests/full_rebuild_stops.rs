@@ -216,6 +216,11 @@ fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
 }
 
+/// Whether this is a car's lane's thread (a hook called for one of the lane's own pieces).
+fn on_the_lane() -> bool {
+    std::thread::current().name() == Some("engine-lane")
+}
+
 fn the_car(k: &Kit) -> u32 {
     k.db.car_for_key(KEY).unwrap().expect("a car for the key")
 }
@@ -2418,7 +2423,9 @@ fn pieces_of_the_other_note_built_steadily_inside_a_long_window_have_it_planned_
             (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
         let (e2, s2, l2, b2, db) = (e.clone(), slices.clone(), lane.clone(), busy.clone(), k.db.clone());
         e.noted_piece_hook_for_tests(Some(Arc::new(move |c| {
-            if b2.swap(true, Ordering::SeqCst) {
+            // (the lane's own pieces left alone, also those whose hook comes after the job's let the lane go: the
+            // lane's thread waiting here for its own window would never build it)
+            if on_the_lane() || b2.swap(true, Ordering::SeqCst) {
                 return;
             }
             s2.fetch_add(1, Ordering::SeqCst);
@@ -2452,8 +2459,12 @@ fn pieces_of_the_other_note_built_steadily_inside_a_long_window_have_it_planned_
         let plans = e.window_plans_for_tests(car);
         assert!(slices >= 6, "the window was built in {slices} pieces");
         assert_eq!(lane, slices, "the lane did not build a piece after each slice");
-        let start = plans.first().expect("the window was planned").0;
+        // (the window's plans, and its rest's were it planned on its own, end where it does; the lane's of its own
+        // logs' window, long too, lie inside it)
+        let (start, end) = *plans.first().expect("the window was planned");
         assert!(start < T0_MS + H, "the window starts at {start}");
+        let (plans, lanes): (Vec<_>, Vec<_>) = plans.into_iter().partition(|p| p.1 == end);
+        assert!(lanes.iter().all(|p| p.0 > start && p.1 < end), "a window planned outside the window: {lanes:?}");
         assert!(plans.iter().all(|p| p.0 == start), "the rest of the window was planned on its own: {plans:?}");
         // (KEEP_AFTER, and a couple more for builds inside the window)
         assert!(
@@ -2516,8 +2527,9 @@ fn a_window_planned_as_often_as_pieces_inside_it_give_is_planned_again_when_buil
             (e.clone(), plans.clone(), before.clone(), lane.clone(), busy.clone(), done.clone(), k.db.clone());
         let (again, dirty2) = (noted_again.clone(), dirty.clone());
         e.noted_piece_hook_for_tests(Some(Arc::new(move |c| {
-            if y2.swap(true, Ordering::SeqCst) {
-                // (the lane's own pieces and the look's, left alone)
+            if on_the_lane() || y2.swap(true, Ordering::SeqCst) {
+                // (the lane's own pieces, also those whose hook comes after the job's let the lane go, and the
+                // look's, left alone)
                 return;
             }
             let mut p = pl2.lock().unwrap();
