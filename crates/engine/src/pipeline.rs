@@ -572,49 +572,71 @@ impl Engine {
     /// Whether it was handed on (else it was let go: its key waits for an admin, or it failed). The key's logs told
     /// after it, which waited behind it ([`crate::Inner::key_wait`]), go the same way, after it and in the order told:
     /// handed on under the wait's lock, so a log of the key told meanwhile, which finds the car, goes after them.
-    /// Should finding the car fail (a db read failing for a moment), only this log is let go, as it always was: those
-    /// that waited behind it are sent again in their order, and the first of them tries again.
+    /// Should finding the car fail (a db read failing for a moment), only this log is let go, as it always was: the
+    /// first of those that waited behind it tries again here, the rest still waiting behind it (never sent again:
+    /// a log of the key told meanwhile, already taken off the queue, would go ahead of them).
     pub(crate) fn work_log(&self, key: &str, name: &str, bulk: bool) -> Result<bool> {
-        // (tests: a failure for a moment, once)
-        let fail = lock(&self.inner.key_car_fail).take();
-        let found = match fail {
-            Some(ms) => {
-                std::thread::sleep(std::time::Duration::from_millis(ms));
-                Err(crate::Error::Other(format!("a test's failure finding the car of the key {key}")))
-            }
-            None => self.car_of_key(key),
-        };
-        let mut wait = lock(&self.inner.key_wait);
-        let rest = wait.remove(key).unwrap_or_default();
-        match found {
-            Ok(Some(car)) => {
-                self.lane_push(car, key.to_string(), name.to_string(), bulk);
-                for (n, b) in rest {
-                    self.lane_push(car, key.to_string(), n, b);
+        // (the log that looks for the car: this worker's own first, then one that waited behind a failed look)
+        let (mut finder, mut finder_bulk) = (name.to_string(), bulk);
+        // (the failure that let this worker's own log go: what it answers once the key's logs are handed on)
+        let mut own_err: Option<crate::Error> = None;
+        loop {
+            // (tests: a failure for a moment, once)
+            let fail = lock(&self.inner.key_car_fail).take();
+            let found = match fail {
+                Some(ms) => {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    Err(crate::Error::Other(format!("a test's failure finding the car of the key {key}")))
                 }
-                Ok(true)
-            }
-            Ok(None) => {
-                // (the key waits for an admin: its logs too)
-                self.take_told(key, name);
-                for (n, _) in &rest {
-                    self.take_told(key, n);
+                None => self.car_of_key(key),
+            };
+            let own = own_err.is_none();
+            let answer = |handed: bool, err: Option<crate::Error>| match err {
+                Some(err) => Err(err),
+                None => Ok(handed),
+            };
+            let mut wait = lock(&self.inner.key_wait);
+            match found {
+                Ok(Some(car)) => {
+                    let rest = wait.remove(key).unwrap_or_default();
+                    self.lane_push(car, key.to_string(), finder, finder_bulk);
+                    for (n, b) in rest {
+                        self.lane_push(car, key.to_string(), n, b);
+                    }
+                    // (this worker's own log handed on only when it was the finder)
+                    return answer(own, own_err);
                 }
-                // (each was counted as work sent when told; the worker counts this one done)
-                self.inner.outstanding.fetch_sub(rest.len() as u64, Ordering::SeqCst);
-                Ok(false)
-            }
-            Err(err) => {
-                self.take_told(key, name);
-                // (still told and counted as work sent: sent again as they were told, under the wait's lock so
-                // none of the key's goes out between them)
-                for (n, b) in rest {
-                    if self.inner.tx.send(Work::Log { key: key.to_string(), name: n.clone(), bulk: b }).is_err() {
-                        self.take_told(key, &n);
+                Ok(None) => {
+                    let rest = wait.remove(key).unwrap_or_default();
+                    // (the key waits for an admin: its logs too)
+                    self.take_told(key, &finder);
+                    for (n, _) in &rest {
+                        self.take_told(key, n);
+                    }
+                    // (each was counted as work sent when told; the worker counts its own done)
+                    let others = rest.len() as u64 + u64::from(!own);
+                    self.inner.outstanding.fetch_sub(others, Ordering::SeqCst);
+                    return answer(false, own_err);
+                }
+                Err(err) => {
+                    self.take_told(key, &finder);
+                    if own {
+                        own_err = Some(err);
+                    } else {
+                        // (a log that waited, let go: counted done here, its failure shown)
                         self.inner.outstanding.fetch_sub(1, Ordering::SeqCst);
+                        self.failed(&err);
+                    }
+                    // (the first that waited tries again, the rest left waiting behind it, under the wait's lock: the
+                    // key's logs told meanwhile still queue behind them)
+                    match wait.get_mut(key).filter(|q| !q.is_empty()).map(|q| q.remove(0)) {
+                        Some((n, b)) => (finder, finder_bulk) = (n, b),
+                        None => {
+                            wait.remove(key);
+                            return answer(false, own_err);
+                        }
                     }
                 }
-                Err(err)
             }
         }
     }

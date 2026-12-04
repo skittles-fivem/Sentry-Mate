@@ -2650,8 +2650,9 @@ impl Engine {
     }
 
     /// The logs of the car's keys (those the db in use still gives the car) the judge holds (not waiting for their
-    /// sidecar) that the shadow has no record of:
-    /// those that arrived after the shadow's decoding read the judge's book, oldest first. Worked out from the judge
+    /// sidecar) that the shadow has no record of, or a record of that is not what working on it now gives
+    /// ([`crate::pipeline::fresh`]: judged again since it was decoded): those that arrived or were judged again after
+    /// the shadow's decoding read the judge's book, oldest first. Worked out from the judge
     /// and the shadow alone, so a restart or a pause finds the same. Only the logs judged since the shadow's
     /// [`CATCH_UP_SINCE_KEY`] are looked at (all of them in a shadow from before it was kept), so what this reads grows
     /// with what came since the last catch-up, never with the car's whole history: the switch runs it under its hold.
@@ -2677,19 +2678,26 @@ impl Engine {
                     continue;
                 }
                 let Some(start) = records::name_start_ms(&name) else { continue };
-                found.push((start, key.clone(), name));
+                found.push((start, key.clone(), name, r));
             }
         }
         // (oldest first over every key before the days are read: each day's record read once)
-        found.sort();
+        found.sort_by(|a, b| (a.0, &a.1, &a.2).cmp(&(b.0, &b.1, &b.2)));
+        let profile = c.profile().dbc_name();
         let mut out = Vec::new();
         let mut day: Option<(u32, Arc<records::DayRec>)> = None;
-        for (start, key, name) in found {
+        for (start, key, name, r) in found {
             let d = records::day_of(start);
             if day.as_ref().is_none_or(|(x, _)| *x != d) {
                 day = Some((d, records::day_shared(sdb, car, d)?));
             }
-            if day.as_ref().is_some_and(|(_, rec)| !rec.logs.contains_key(&name)) {
+            // (a log the shadow has a record of that the judge judged again since, a key re-pinned or its sidecar
+            // come late, is pending too: its record is not what working on it now gives, and the catch-up's work on
+            // it, which finds that, makes it again)
+            if day
+                .as_ref()
+                .is_some_and(|(_, rec)| rec.logs.get(&name).is_none_or(|e| !crate::pipeline::fresh(e, &r, profile)))
+            {
                 out.push((start, key, name));
             }
         }

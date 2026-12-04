@@ -1377,3 +1377,168 @@ fn catch_up_paused_mid_pass_switches_no_window_unbuilt() {
         assert_eq!(decoded(&e, car), (N + more) as usize);
     });
 }
+
+/// A full rebuild's catch-up in two passes (logs keep coming during the first), then its switch's look under its hold:
+/// the looks after the first are answered from what the judge's writes kept since it, never by a read of each key's
+/// records whole (which, for a key too big to keep in memory, holds the key from its new uploads, and at the switch
+/// the car too).
+#[test]
+fn catch_up_passes_and_the_switch_look_read_the_keys_whole_once() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.full_rebuild_hold_at(Some(Phase::Days));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        at_phase(&e, Phase::Days, None);
+        let more = engine::full::CATCH_UP_LAST as u64 + 4;
+        for i in N..N + more {
+            send(&k, minute(i, Minute::Parked)).await;
+        }
+        e.idle().await;
+        // (held at the first pass's first log, after its look: the whole reads counted then; more logs come
+        // meanwhile, for a second pass)
+        let (in_hook, go) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let after_first = Arc::new(AtomicU64::new(u64::MAX));
+        let (h, g, a, je) = (in_hook.clone(), go.clone(), after_first.clone(), e.clone());
+        e.full_rebuild_catch_up_hook(Some(Arc::new(move |_| {
+            if !h.swap(true, Ordering::SeqCst) {
+                a.store(je.judge().judged_since_reads(), Ordering::SeqCst);
+                while !g.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            false
+        })));
+        // (the whole reads as the new history goes in: after the switch's look under its hold)
+        let at_switch = Arc::new(AtomicU64::new(u64::MAX));
+        let (s, se) = (at_switch.clone(), e.clone());
+        e.full_rebuild_since_seed_end_hook(Some(Arc::new(move || {
+            s.store(se.judge().judged_since_reads(), Ordering::SeqCst);
+        })));
+        e.full_rebuild_hold_at(None);
+        while !in_hook.load(Ordering::SeqCst) {
+            assert!(e.full_rebuild_status().unwrap().unwrap().running(), "the run ended before its catch-up");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for i in N + more..N + 2 * more {
+            send(&k, minute(i, Minute::Parked)).await;
+        }
+        go.store(true, Ordering::SeqCst);
+        assert_eq!(full_done(&e).await.status, FullStatus::Done);
+        e.full_rebuild_catch_up_hook(None);
+        e.full_rebuild_since_seed_end_hook(None);
+        let (first, switch) = (after_first.load(Ordering::SeqCst), at_switch.load(Ordering::SeqCst));
+        assert_ne!(switch, u64::MAX, "the switch's hook was not called");
+        // (one at most beside the catch-up's: a look at the timeline's arriving logs, from further back, may come)
+        assert!(
+            switch.saturating_sub(first) <= 1,
+            "{} whole reads of the keys after the first pass's look (second pass, the last look, the switch's)",
+            switch.saturating_sub(first)
+        );
+        assert_eq!(decoded(&e, car), (N + 2 * more) as usize);
+        assert!(!samples_twice(&k, car, N + 2 * more), "a second twice in the new history");
+    });
+}
+
+/// The car's key is paired while a full rebuild of it works out its days (a signed log comes, and its unsigned logs
+/// are judged again: they fail now): the new history goes in with them as the judge holds them now, left out, not as
+/// they were decoded before it, although it has a record of each.
+#[test]
+fn logs_judged_again_during_a_full_rebuild_go_in_as_judged_now() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let first: Vec<String> = (0..N).map(|i| minute(i, what_of(i)).0).collect();
+        e.full_rebuild_hold_at(Some(Phase::Days));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        at_phase(&e, Phase::Days, None);
+        let (name, log, side) = minute(N, Minute::Parked);
+        let mut side: serde_json::Value = serde_json::from_slice(&side).unwrap();
+        side["integrity"] = synth::Signer::from_seed(b"made-up rebuild signer").sign(KEY, &name, &log);
+        upload_with(&k, &k.judge, &name, &log).await;
+        upload_with(&k, &k.judge, &format!("{name}.json"), &serde_json::to_vec(&side).unwrap()).await;
+        k.judge.rejudge_all(KEY).await.unwrap();
+        let book = k.judge.book(KEY).await;
+        assert!(first.iter().all(|n| book.logs.get(n).is_some_and(|r| !r.usable())), "the unsigned logs still pass");
+        e.idle().await;
+        // (the new history's decoded logs as it goes in, the car held: before the look at the car's logs after it)
+        let at_switch: Arc<std::sync::Mutex<Option<Vec<String>>>> = Arc::default();
+        let (s, se) = (at_switch.clone(), e.clone());
+        e.full_rebuild_since_seed_end_hook(Some(Arc::new(move || {
+            let logs = query::system::logs(&se, car, &Period::all(), &Paging::first(500)).unwrap().body.items;
+            *s.lock().unwrap() = Some(logs.into_iter().filter(|l| l.decoded == "decoded").map(|l| l.name).collect());
+        })));
+        e.full_rebuild_hold_at(None);
+        assert_eq!(full_done(&e).await.status, FullStatus::Done);
+        e.full_rebuild_since_seed_end_hook(None);
+        let got = at_switch.lock().unwrap().clone().expect("the switch's hook was not called");
+        let stale: Vec<&String> = first.iter().filter(|n| got.contains(n)).collect();
+        assert!(stale.is_empty(), "logs that fail now went in decoded as before: {stale:?}");
+        assert!(!decoded_names(&e, car).iter().any(|n| first.contains(n)), "and stay so after it");
+    });
+}
+
+/// A new key's car is not found for a moment while its logs keep coming (some told just as the failure ends): every
+/// log after the one let go reaches the car's lane in the order told, never a later one before an earlier one.
+#[test]
+fn new_key_logs_keep_their_order_when_finding_its_car_fails_once() {
+    rt().block_on(async {
+        let k = kit_with(Options { workers: 4, new_keys: NewKeys::NewCar, ..Options::default() });
+        let e = k.engine.clone();
+        e.lane_order_keep_for_tests(true);
+        e.key_car_fail_for_tests(Some(300));
+        let began = Instant::now();
+        let mut names = Vec::new();
+        for i in 0..16 {
+            names.push(send(&k, minute_of(KEY_B, VIN_B, i, Minute::Parked)).await);
+            // (spread out around the failure's end)
+            if began.elapsed() > Duration::from_millis(200) {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
+        e.idle().await;
+        assert!(k.db.car_for_key(KEY_B).unwrap().is_some(), "no car for the key");
+        assert_eq!(e.lane_order_for_tests(), names[1..].to_vec(), "the logs reached the lane out of the order told");
+    });
+}
+
+/// The timeline's look for logs that arrived and are not worked on yet, while more keep arriving (each judged log a
+/// new look): it never copies the car's keys' whole books, and it still says they are arriving.
+#[test]
+fn arriving_looks_never_copy_the_keys_whole_books() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let held = {
+            let e = e.clone();
+            std::thread::spawn(move || e.hold_car_lock_for_tests(car, Duration::from_secs(15)))
+        };
+        while !e.car_lock_held_for_tests(car) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // twelve minutes: more than a gap row's least
+        for i in N..N + 12 {
+            send(&k, minute(i, Minute::Parked)).await;
+        }
+        // (the first look may read the keys' records judged since once)
+        assert_eq!(row_over(&e, car, N + 6), Some(("gap", Some("arriving"))));
+        let (books, reads) = (e.judge().book_reads(), e.judge().judged_since_reads());
+        for i in N + 12..N + 17 {
+            send(&k, minute(i, Minute::Parked)).await;
+            let row = row_over(&e, car, i - 6);
+            assert_eq!(row, Some(("gap", Some("arriving"))), "minute {}: {row:?}", i - 6);
+        }
+        assert!(e.car_lock_held_for_tests(car), "the car was let go too soon for the test");
+        assert_eq!(e.judge().book_reads(), books, "a look copied a key's whole book");
+        assert_eq!(e.judge().judged_since_reads(), reads, "a look read a key's records whole again");
+        tokio::task::block_in_place(|| held.join().unwrap());
+        e.idle().await;
+        assert_eq!(decoded(&e, car), N as usize + 17);
+    });
+}

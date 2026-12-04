@@ -1181,14 +1181,20 @@ pub(crate) fn hole_why(reason: &str) -> (&'static str, &'static str) {
     }
 }
 
-/// How far before the car's newest data the judge's book is looked through for logs that arrived and are not worked
-/// on yet ([`pending_spans`]): a backlog told while the server runs is in the engine's own list of logs told.
+/// How far before the car's newest data the judge's records are looked through for logs that arrived and are not
+/// worked on yet ([`pending_spans`]): a backlog told while the server runs is in the engine's own list of logs told.
 const PENDING_LOOK_MS: u64 = 2 * 86_400_000;
+
+/// How long before the look's start ([`PENDING_LOOK_MS`]) the records it reads were judged from: a log whose name
+/// starts in the look was judged after it, but for a car clock that runs ahead of the server's by up to this.
+const PENDING_JUDGED_BEFORE_MS: u64 = 86_400_000;
 
 /// The time the car's logs that arrived and are not worked on yet cover, each log as the minute its name starts,
 /// joined where they meet, oldest first: the logs of the car's keys told and not yet taken by the car's lane, and those
-/// of the judge's book (not waiting for a sidecar) from two days before the car's newest data on with no record yet
-/// (a restart: the lane's list starts empty). Of the car's own keys only: what the timeline says "arriving" for.
+/// the judge holds (not waiting for a sidecar) from two days before the car's newest data on with no record yet
+/// (a restart: the lane's list starts empty), read from the records judged since then
+/// ([`ingest::judge::Judge::judged_since`]), never the keys' whole books. Of the car's own keys only: what the
+/// timeline says "arriving" for.
 pub(crate) fn pending_spans(e: &Engine, car: CarId) -> QResult<Vec<(u64, u64)>> {
     use crate::records;
     let c = car_of(e, car)?;
@@ -1204,8 +1210,11 @@ pub(crate) fn pending_spans(e: &Engine, car: CarId) -> QResult<Vec<(u64, u64)>> 
         let mut out = Vec::new();
         let mut day: Option<(u32, std::sync::Arc<records::DayRec>)> = None;
         for key in &c.vehicle_keys {
-            let book = rt.block_on(e.judge().book(key));
-            for (name, r) in book.logs {
+            // (only the records judged from a little before the look on: a log is judged after its minute, so every
+            // log whose name starts in the look is among them; answered from what the judge's own writes kept, never
+            // a copy of the key's whole history, nor a hold of a key too big to mirror at every look)
+            let judged = rt.block_on(e.judge().judged_since(key, since.saturating_sub(PENDING_JUDGED_BEFORE_MS)));
+            for (name, r) in judged {
                 if r.status == ingest::judge::Status::Waiting {
                     continue;
                 }

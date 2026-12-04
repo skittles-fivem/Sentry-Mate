@@ -722,3 +722,54 @@ async fn records_judged_since_come_from_the_writes_not_a_whole_read() {
     assert_eq!(judge.judged_since_reads(), reads + 1, "the other process's writes were not read");
     assert_eq!(names(&got), names(&disk().judged_since(KEY, since).await), "not what the files say");
 }
+
+/// A look that asks from a little before its last one (a full rebuild's catch-up asks from a minute before its last
+/// read, never from after it) is answered from what the judge's writes kept, not by a whole read again, pass after
+/// pass; one from long before what is kept is read whole.
+#[tokio::test]
+async fn records_judged_since_a_little_before_the_last_look_are_not_read_whole() {
+    let key = SigningKey::from_slice(&Sha256::digest(b"made-up key judged since trailing")).unwrap();
+    let logs = chain_of(&key, 12);
+    let t = setup();
+    let judge = Judge::new(t.store.clone()).mirror_size(5);
+    let disk = || Judge::alone(t.store.clone()).mirror_size(0);
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let names = |v: &[(String, Record)]| {
+        let mut n: Vec<String> = v.iter().map(|x| x.0.clone()).collect();
+        n.sort();
+        n
+    };
+    for (name, log, side) in &logs[..4] {
+        arrive(&t, &judge, name, log).await;
+        arrive(&t, &judge, &format!("{name}.json"), side).await;
+    }
+    // (the first look: the key read whole once)
+    let first = now();
+    let before = judge.judged_since_reads();
+    judge.judged_since(KEY, first.saturating_sub(60_000)).await;
+    let reads = judge.judged_since_reads();
+    assert_eq!(reads, before + 1, "the first look did not read the key");
+    for (pass, part) in [&logs[4..7], &logs[7..10]].into_iter().enumerate() {
+        let read_at = now();
+        for (name, log, side) in part {
+            arrive(&t, &judge, name, log).await;
+            arrive(&t, &judge, &format!("{name}.json"), side).await;
+        }
+        // (as the catch-up asks: from a minute before its last read)
+        let since = read_at.saturating_sub(60_000);
+        let got = judge.judged_since(KEY, since).await;
+        assert_eq!(names(&got), names(&disk().judged_since(KEY, since).await), "pass {pass}: not what the files say");
+        assert_eq!(judge.judged_since_reads(), reads, "pass {pass}: the key was read whole again");
+    }
+    // (every log of the test was judged within a minute of the first look)
+    let since = first.saturating_sub(60_000);
+    let got = judge.judged_since(KEY, since).await;
+    assert_eq!(got.len(), 10, "{:?}", names(&got));
+    assert_eq!(names(&got), names(&disk().judged_since(KEY, since).await), "not what the files say");
+    assert_eq!(judge.judged_since_reads(), reads, "the key was read whole again");
+    // from long before what was kept: read whole, and the answer is still the files'
+    let since = first.saturating_sub(3_600_000);
+    let got = judge.judged_since(KEY, since).await;
+    assert_eq!(judge.judged_since_reads(), reads + 1, "a look from long before was not read whole");
+    assert_eq!(names(&got), names(&disk().judged_since(KEY, since).await), "not what the files say");
+}
