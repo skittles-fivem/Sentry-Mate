@@ -452,6 +452,18 @@ mod tests {
         EngineRun::open(&data, v, store, None, true).unwrap()
     }
 
+    /// Waits until the engine's own threads that write the data folder ended (the start's warm pass among them, which
+    /// may wait a moment for the start's work before it ends), so a test counts only what it holds itself.
+    async fn writers_idle(run: &EngineRun) {
+        for _ in 0..600 {
+            if run.engine.writers_running() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(run.engine.writers_running(), 0, "the engine's own writers still ran 30 s after its start");
+    }
+
     /// A stop waits the caller's whole wait for the engine's own threads that write the data folder (a restart's,
     /// an import's and a move's 60 s, not a few seconds), and says so when one still runs after it, until it ended.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -459,6 +471,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // one writing for 7 s, past the 5 s of a plain stop: a stop of 20 s waits for it
         let mut run = engine_run(&dir.path().join("a"));
+        writers_idle(&run).await;
         let held = run.engine.hold_writer().unwrap();
         let t = std::time::Instant::now();
         std::thread::spawn(move || {
@@ -470,6 +483,7 @@ mod tests {
         assert_eq!(run.engine.writers_running(), 0);
         // one writing past the stop's wait: told of, and waited for until it ended
         let mut run = engine_run(&dir.path().join("b"));
+        writers_idle(&run).await;
         let held = run.engine.hold_writer().unwrap();
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         std::thread::spawn(move || {
