@@ -1422,13 +1422,14 @@ pub(crate) fn noted_going(db: &Db, car: CarId, api: bool) -> Result<Vec<(u64, u6
         .collect()
 }
 
-/// [`noted_going`] written again, each entry with a new stamp (a full rebuild's switch putting in the new history's).
-pub(crate) fn restamp_noted_going(db: &Db, car: CarId, api: bool) -> Result<()> {
-    let v = noted_going(db, car, api)?;
-    if v.is_empty() {
+/// [`noted_going`] written again, each entry whose window meets `[from, end)` with a new stamp: something built
+/// rows there ([`crate::pipeline::going_built`]), or a full rebuild's switch put in the new history's (all of them).
+pub(crate) fn restamp_noted_going(db: &Db, car: CarId, api: bool, from: u64, end: u64) -> Result<()> {
+    let mut v = noted_going(db, car, api)?;
+    if !v.iter().any(|g| g.0 < end && from < g.1) {
         return Ok(());
     }
-    let v: Vec<_> = v.into_iter().map(|(s, t, at, _)| (s, t, at, crate::pipeline::going_stamp())).collect();
+    crate::pipeline::going_built(&mut v, from, end, crate::pipeline::going_stamp());
     put_noted_going(db, car, api, &v)
 }
 

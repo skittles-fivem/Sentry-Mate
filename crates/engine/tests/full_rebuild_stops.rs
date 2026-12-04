@@ -75,6 +75,8 @@ enum Minute {
     Drive,
     Parked,
     Charging,
+    /// Parked, no GPS fix in it.
+    Blind,
 }
 
 fn minute(i: u64, what: Minute) -> (String, Vec<u8>, Vec<u8>) {
@@ -144,7 +146,9 @@ fn minute_of(
             log += &frame(t + 4, &[("UI_odometer", odo)]);
             log += &frame(t + 5, &[("SOCUI292", 70.0)]);
             log += &frame(t + 5, &[("UI_Range", 200.0)]);
-            log += &frame(t + 6, &[("GPSLatitude04F", at.0), ("GPSLongitude04F", lon), ("GPSAccuracy04F", 5.0)]);
+            if !matches!(what, Minute::Blind) {
+                log += &frame(t + 6, &[("GPSLatitude04F", at.0), ("GPSLongitude04F", lon), ("GPSAccuracy04F", 5.0)]);
+            }
         }
     }
     let stamp = chrono::DateTime::from_timestamp_millis(start as i64).unwrap().format("%Y%m%dT%H%M%SZ");
@@ -1581,13 +1585,17 @@ async fn four_days_noted(k: &Kit, far: impl Fn(u64) -> bool) -> u32 {
 
 /// [`four_days_noted`], the minutes `drive` drives (half a kilometre) rather than parked.
 async fn four_days_noted_as(k: &Kit, far: impl Fn(u64) -> bool, drive: impl Fn(u64) -> bool) -> u32 {
+    four_days_noted_of(k, far, |j| if drive(j) { Minute::Drive } else { Minute::Parked }).await
+}
+
+/// [`four_days_noted`], each minute `what` it is.
+async fn four_days_noted_of(k: &Kit, far: impl Fn(u64) -> bool, what: impl Fn(u64) -> Minute) -> u32 {
     const EVERY: u64 = 4 * 3_600_000;
     const LOGS: u64 = 25;
     const FAR: (f64, f64) = (-40.0, 150.0);
     for j in 0..LOGS {
         let at = if far(j) { FAR } else { (LAT, LON) };
-        let what = if drive(j) { Minute::Drive } else { Minute::Parked };
-        let (name, log, side) = minute_where(T0_MS + j * EVERY, j, what, at);
+        let (name, log, side) = minute_where(T0_MS + j * EVERY, j, what(j), at);
         upload(k, &name, &log).await;
         upload(k, &format!("{name}.json"), &side).await;
     }
@@ -2160,6 +2168,141 @@ fn a_window_built_again_from_its_start_to_the_same_point_between_two_slices_of_a
             plans.len() > before && plans[before..].iter().all(|p| p.0 < T0_MS + 3_600_000),
             "the job did not plan the window again from its start: {plans:?} ({before} before it went on)"
         );
+    });
+}
+
+/// A job building a long window of the car's API data, planned a few times (KEEP_AFTER) in the one call as the Tesla
+/// API's fixes are stored while it plans, and between two of its slices: the Tesla API's fixes stored over two of the
+/// car's minutes in what its first slice built (far off: SMO's fixes there disagree with them, so SMO's GPS is not
+/// used over the window), noted as a span of their own, and a look at the car that builds that span's window (from a
+/// settled point after the job's window's start to one before where its slice ended) and stops. The job's rest noted
+/// is where the job left it, but something built in its window meanwhile: the job plans the window again, never
+/// fusing its rest with its plan from before those fixes. The car's other minutes there have no fix, so what the
+/// job's first slice built of them is the same whatever the plan. The history is the window built whole.
+#[test]
+fn a_window_built_inside_what_a_job_built_between_two_slices_has_the_job_plan_again_and_gives_the_history_built_whole()
+{
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+    const H: u64 = 3_600_000;
+    let while_planned = |n: u64| T0_MS + (42 + 12 * n) * H;
+    // (the minutes of the last days drive: where they went, from the fixes kept, is in the history; of the others
+    // only the two the fixes are stored over have a fix)
+    let what = |j: u64| match j {
+        12.. => Minute::Drive,
+        2 | 3 => Minute::Parked,
+        _ => Minute::Blind,
+    };
+    let rt = rt();
+    rt.block_on(async {
+        let (whole_days, whole_word, whole_rows) = {
+            let k = kit_with(Options { workers: 2, noted_slice_ms: 0, ..Options::default() });
+            let car = four_days_noted_of(&k, |_| false, what).await;
+            let note = k.db.kv().get("engine", &format!("car/{car}/api_dirty")).unwrap().unwrap();
+            for n in 0..3 {
+                store_api_fixes(&k.engine, car, while_planned(n), 5, FAR_API);
+            }
+            store_api_over_minutes(&k.engine, car, 2..4);
+            k.db.kv().put("engine", &format!("car/{car}/api_dirty"), &note).unwrap();
+            k.engine.api_build_for_tests(car);
+            k.engine.idle().await;
+            assert!(api_noted(&k, car).is_empty(), "the note was left");
+            (day_records(&k, car), smo_gps_trusted(&k, car), drives_and_rows(&k.engine, car))
+        };
+        assert!(!whole_days.is_empty(), "the window built whole wrote no day");
+        assert_eq!(whole_word, Some(false), "the window built whole still used SMO's GPS");
+        let k = kit_with(Options { workers: 2, noted_slice_ms: 24 * H, ..Options::default() });
+        let car = four_days_noted_of(&k, |_| false, what).await;
+        let e = k.engine.clone();
+        // (the windows planned; the stores while planned; the look done; the plans before the job went on; the rest
+        // noted as going as the job's first slice left it, and as the look left it; the note the look built)
+        let plans = Arc::new(Mutex::new(Vec::new()));
+        let (stored, done, before) =
+            (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+        let rests = Arc::new(Mutex::new(Vec::new()));
+        let looked = Arc::new(Mutex::new(Vec::new()));
+        e.window_plans_for_tests(car);
+        let (e2, pl2, st2, d2) = (e.clone(), plans.clone(), stored.clone(), done.clone());
+        e.plan_stretch_hook_for_tests(Some(Arc::new(move |c| {
+            let new = e2.window_plans_for_tests(c);
+            let began = !new.is_empty();
+            pl2.lock().unwrap().extend(new);
+            // (the job's first three plans each with a run of fixes stored while planned: the last plan kept)
+            if began && !d2.load(Ordering::SeqCst) && st2.load(Ordering::SeqCst) < 3 {
+                let n = st2.fetch_add(1, Ordering::SeqCst);
+                store_api_fixes(&e2, c, while_planned(n), 5, FAR_API);
+            }
+        })));
+        let (e3, pl3, d3, b3, r3, l3, k3) =
+            (e.clone(), plans.clone(), done.clone(), before.clone(), rests.clone(), looked.clone(), k.db.clone());
+        let going = move |db: &db::Db, c: u32| -> Vec<Vec<u64>> {
+            db.kv()
+                .get("engine", &format!("car/{c}/api_dirty_going"))
+                .unwrap()
+                .map_or_else(Vec::new, |v| serde_json::from_slice(&v).unwrap())
+        };
+        e.noted_piece_hook_for_tests(Some(Arc::new(move |c| {
+            if d3.swap(true, Ordering::SeqCst) {
+                // (the look's own piece, and the job's after it)
+                return;
+            }
+            r3.lock().unwrap().push(going(&k3, c));
+            // the Tesla API's fixes that disagree with SMO's over two minutes the job's slice built (noted as they are
+            // stored), and a look at the car that builds their window and stops
+            store_api_over_minutes(&e3, c, 2..4);
+            let noted: Vec<(u64, u64)> = k3
+                .kv()
+                .get("engine", &format!("car/{c}/api_dirty"))
+                .unwrap()
+                .map(|v| serde_json::from_slice(&v).unwrap())
+                .unwrap_or_default();
+            l3.lock().unwrap().push(noted);
+            e3.noted_stop_once_for_tests();
+            e3.reconcile_car_for_tests(c).unwrap();
+            r3.lock().unwrap().push(going(&k3, c));
+            let mut p = pl3.lock().unwrap();
+            p.extend(e3.window_plans_for_tests(c));
+            b3.store(p.len() as u64, Ordering::SeqCst);
+        })));
+        e.api_build_for_tests(car);
+        e.idle().await;
+        e.noted_piece_hook_for_tests(None);
+        e.plan_stretch_hook_for_tests(None);
+        let mut plans = plans.lock().unwrap().clone();
+        plans.extend(e.window_plans_for_tests(car));
+        assert!(done.load(Ordering::SeqCst), "the job's first slice never came");
+        assert_eq!(stored.load(Ordering::SeqCst), 3, "planned {plans:?}: not three times before its first slice");
+        // (the fixes noted as a span of their own before the job's rest; the look built them, inside what the job's
+        // first slice built, and left the job's rest noted where it was)
+        let rests = rests.lock().unwrap().clone();
+        let mut looked = looked.lock().unwrap().clone();
+        looked.iter_mut().for_each(|n| n.sort_unstable());
+        assert_eq!(rests.len(), 2);
+        assert_eq!(rests[0].len(), 1, "the job's first slice left no rest noted: {rests:?}");
+        let (start, rest) = (rests[0][0][0], rests[0][0][2]);
+        assert!(start < T0_MS + H, "the job's window starts at {start}");
+        assert!(rest > T0_MS + 13 * H, "the job's first slice ended at {rest}, before the fixes' minutes");
+        assert!(
+            looked.len() == 1 && looked[0].len() == 2 && looked[0][0].1 < rest && looked[0][1].0 == rest,
+            "the fixes were not noted as a span of their own in what the job built: {looked:?}"
+        );
+        let at = |v: &Vec<Vec<u64>>| v.iter().map(|g| (g[0], g[2])).collect::<Vec<_>>();
+        assert_eq!(at(&rests[1]), at(&rests[0]), "the look built past the job's rest");
+        assert!(api_noted(&k, car).is_empty(), "the note was left");
+        assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+        assert_eq!(smo_gps_trusted(&k, car), whole_word, "the job noted another word on SMO's GPS than built whole");
+        same_days(&day_records(&k, car), &whole_days, "the job");
+        assert_eq!(
+            drives_and_rows(&e, car),
+            whole_rows,
+            "the job built other drives or rows than the window built whole"
+        );
+        let before = before.load(Ordering::SeqCst) as usize;
+        assert!(
+            plans.len() > before && plans[before..].iter().all(|p| p.0 == start),
+            "the job did not plan the window again from its start: {plans:?} ({before} before it went on)"
+        );
+        assert_ne!(rests[1][0][3], rests[0][0][3], "the look built in the job's window and left its rest's stamp");
     });
 }
 

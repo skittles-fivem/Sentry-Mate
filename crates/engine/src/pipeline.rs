@@ -2083,6 +2083,9 @@ impl Engine {
             if slices != kept {
                 records::put_noted_going(db, car, api, &slices)?;
             }
+            // (the other note's windows built in slices are over the same rows: one this piece built some of is
+            // planned again by its build too)
+            records::restamp_noted_going(db, car, !api, from, end)?;
             match carry {
                 Some(rest) => going = Some((end, start, to, rest, db.version(car))),
                 // (the window done: its plan is for it alone, never for another that starts where it did)
@@ -2878,11 +2881,24 @@ fn rest_from(slices: &[Going], a: u64, from: u64, to: u64) -> u64 {
 /// `[from, end)` of the window from `start` to `to` is built ([`Engine::rebuild_noted`]): this window's rest noted
 /// before is done, and so is another's whose rest starts in what this piece built; one whose rest starts at `end` or
 /// after is kept (a piece ending exactly where it starts built none of it). This window's rest, when the piece ended
-/// before `to`, is kept in its place, with `stamp` ([`going_stamp`]); the others keep theirs.
+/// before `to`, is kept in its place, with `stamp` ([`going_stamp`]); so is every other window kept whose span (its
+/// start to its end, [`going_built`]) the piece built some of: its build plans it again.
 fn going_after(slices: &mut Vec<Going>, start: u64, from: u64, end: u64, to: u64, stamp: u64) {
     slices.retain(|&(s, _, at, _)| s != start && (at < from || at >= end));
+    going_built(slices, from, end, stamp);
     if end < to {
         slices.push((start, to, end, stamp));
+    }
+}
+
+/// The windows built in slices (`slices`) once something built `[from, end)`: each one whose span `[start, end)`
+/// meets it takes `stamp`, a write other than the one its build left, so that build plans it again. Its whole span,
+/// not only what was built of it: what is built is built because the car's data there changed (a late log, a key's
+/// samples taken out, an API's fixes), and the window's plan covers all of it, so a plan made before is stale
+/// wherever the build was, in what the build of the window already built or in its rest.
+pub(crate) fn going_built(slices: &mut [Going], from: u64, end: u64, stamp: u64) {
+    for g in slices.iter_mut().filter(|g| g.0 < end && from < g.1) {
+        g.3 = stamp;
     }
 }
 
@@ -3482,27 +3498,35 @@ mod noted_tests {
 
     /// Another window's record of its rest is crossed off only where a piece built past the rest's start: a short
     /// window of an older span ending exactly where the rest starts (an idle cut point a slice ended at) leaves it,
-    /// so the rest is still built as its window's, from its start.
+    /// so the rest is still built as its window's, from its start. A record kept whose window the piece built some of
+    /// takes the piece's stamp, so its build plans the window again (whatever the piece built is new data in it).
     #[test]
     fn a_window_ending_where_anothers_rest_starts_keeps_its_record() {
         use super::{going_after, window_going};
         let going = (5 * H, 200 * H, 50 * H, 7);
-        // an older span's window [20, 50) built whole, ending at the rest's start: the record kept
+        let stamped = (5 * H, 200 * H, 50 * H, 9);
+        // an older span's window [20, 50) built whole, ending at the rest's start: the record kept, stamped anew
         let mut slices = vec![going];
         going_after(&mut slices, 20 * H, 20 * H, 50 * H, 50 * H, 9);
-        assert_eq!(slices, vec![going]);
+        assert_eq!(slices, vec![stamped]);
         // so the rest's window, worked out again next pass, is the window's from its start
         assert_eq!(window_going(&slices, 49 * H, 120 * H), (5 * H, 200 * H));
         // a piece that built past the rest's start: done
         let mut slices = vec![going];
         going_after(&mut slices, 20 * H, 20 * H, 51 * H, 51 * H, 9);
         assert!(slices.is_empty());
-        // a piece before the rest, or after it: kept
+        // a piece before the rest, or after it: kept, stamped anew (in the window); one outside the window as it was
         let mut slices = vec![going];
         going_after(&mut slices, 10 * H, 10 * H, 30 * H, 30 * H, 9);
-        assert_eq!(slices, vec![going]);
+        assert_eq!(slices, vec![stamped]);
         let mut slices = vec![going];
         going_after(&mut slices, 60 * H, 60 * H, 90 * H, 90 * H, 9);
+        assert_eq!(slices, vec![stamped]);
+        let mut slices = vec![going];
+        going_after(&mut slices, 200 * H, 200 * H, 210 * H, 210 * H, 9);
+        assert_eq!(slices, vec![going]);
+        let mut slices = vec![going];
+        going_after(&mut slices, H, H, 5 * H, 5 * H, 9);
         assert_eq!(slices, vec![going]);
         // the window's own rest built in a further slice: replaced by the new rest, or done at its end
         let mut slices = vec![going];
