@@ -15,6 +15,8 @@ use db::{StateRow, UpdateRow};
 use import::{AddressRow, Batch, CarReport, ImportState, PlaceRow, SinkError, Target, TmCar};
 use model::{Car, CarId, ChargePoint, Sample, Source};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const TM_BIT: u64 = 1 << 63;
 
@@ -91,6 +93,9 @@ pub struct DbSink<'a> {
     pub held: Vec<(i64, String)>,
     /// Rows of earlier imports taken away (a TeslaFi drive over a month's end joined into one).
     pub removed: usize,
+    /// Once set, the import ends before its next batch of rows (what it stored stays: a run again replaces it, as
+    /// every row keeps its id).
+    pub stop: Option<Arc<AtomicBool>>,
 }
 
 impl<'a> DbSink<'a> {
@@ -113,6 +118,7 @@ impl<'a> DbSink<'a> {
             targets: HashMap::new(),
             lots: HashMap::new(),
             held: Vec::new(),
+            stop: None,
         }
     }
 
@@ -123,6 +129,26 @@ impl<'a> DbSink<'a> {
 
     fn id(&self, car: CarId, id: i64) -> u64 {
         imported_id_of(self.source, car, id)
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed))
+    }
+
+    /// Before each write: an error once the import was stopped (a server stopping, a discard, a move), so a run that
+    /// has read its whole file still ends between two batches rather than write on for minutes.
+    fn go_on(&self) -> std::result::Result<(), SinkError> {
+        let pause = self.engine.inner.import_batch_pause_ms.load(Ordering::SeqCst);
+        if pause > 0 {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(pause);
+            while !self.is_stopped() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        if self.is_stopped() {
+            return Err(err("the import was stopped"));
+        }
+        Ok(())
     }
 
     fn widen(&mut self, car: CarId, a: u64, b: u64) {
@@ -375,6 +401,7 @@ impl import::Sink for DbSink<'_> {
     }
 
     fn batch(&mut self, car: CarId, batch: Batch) -> Result<(), SinkError> {
+        self.go_on()?;
         if let Some(lot) = self.lots.get(&car).cloned() {
             return self.hold_batch(&lot, batch);
         }
@@ -492,6 +519,7 @@ impl import::Sink for DbSink<'_> {
     }
 
     fn places(&mut self, rows: Vec<PlaceRow>) -> Result<(), SinkError> {
+        self.go_on()?;
         let db = &self.engine.inner.db;
         let have = db.places().map_err(err)?;
         for r in rows {

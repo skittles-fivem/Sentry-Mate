@@ -4,7 +4,8 @@
 //!
 //! A TeslaMate backup is read through `open` (called twice per run, as [`import::import`] needs); TeslaFi's export
 //! once per pass ([`import::teslafi::import`], [`teslafi_check`], [`teslafi_run`]). `stop` ends a run at the next read
-//! (the reader answers an error), so a discarded job stops reading at once.
+//! (the reader answers an error), so a discarded job stops reading at once; given in [`Matches::stop`] too, it ends a
+//! run before its next batch of rows.
 
 use super::{QResult, QueryError};
 use crate::Engine;
@@ -69,6 +70,9 @@ pub struct Matches {
     pub hold: Vec<i64>,
     /// The `/imports` id held rows are kept under.
     pub hold_import: Option<String>,
+    /// The run's stop: once set, a run ends before its next batch of rows, not only at its next read (a TeslaFi run
+    /// reads its whole file before it writes).
+    pub stop: Option<Arc<AtomicBool>>,
 }
 
 impl Matches {
@@ -84,6 +88,7 @@ impl Matches {
         }
         sink.joins = self.joins.clone();
         sink.hold_import = self.hold_import.clone();
+        sink.stop = self.stop.clone();
     }
 }
 

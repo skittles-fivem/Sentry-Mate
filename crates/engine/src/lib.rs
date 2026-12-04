@@ -578,6 +578,8 @@ pub(crate) struct Inner {
     pub(crate) noted_windows: Mutex<Option<Vec<NotedWindow>>>,
     /// Tests: a wait after each log a full rebuild decodes.
     pub(crate) full_log_pause_ms: AtomicU64,
+    /// Tests: a wait before each batch of rows a TeslaMate or TeslaFi import writes.
+    pub(crate) import_batch_pause_ms: AtomicU64,
     next_working: AtomicU64,
     /// The windows the full rebuilds' decoding rebuilt beside the history (their own engine's count, added up).
     pub(crate) full_windows: AtomicU64,
@@ -908,6 +910,7 @@ impl Engine {
                 key_car_fail: Mutex::new(None),
                 noted_windows: Mutex::new(None),
                 full_log_pause_ms: AtomicU64::new(0),
+                import_batch_pause_ms: AtomicU64::new(0),
                 next_working: AtomicU64::new(0),
                 full_windows: AtomicU64::new(0),
                 fw_held: Mutex::new(None),
@@ -1805,6 +1808,13 @@ impl Engine {
     #[doc(hidden)]
     pub fn full_rebuild_log_pause_for_tests(&self, ms: u64) {
         self.inner.full_log_pause_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// Makes a TeslaMate or TeslaFi import wait `ms` before each batch of rows it writes (tests: an import that takes
+    /// a while). A stopped import ends during the wait.
+    #[doc(hidden)]
+    pub fn import_batch_pause_for_tests(&self, ms: u64) {
+        self.inner.import_batch_pause_ms.store(ms, Ordering::SeqCst);
     }
 
     /// The most samples read for one fusing of a window, or of a stretch of one, since the last call (tests).
