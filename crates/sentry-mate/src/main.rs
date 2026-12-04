@@ -906,7 +906,25 @@ async fn serve(
                         if let Some(h) = housekeeping.take() {
                             h.abort();
                         }
-                        let stopped = side.stop_for_move(site::ENGINE_STOP_RESTART).await;
+                        let (stopped, lingering) = side.stop_for_move(site::ENGINE_STOP_RESTART).await;
+                        if let Some(l) = lingering {
+                            // (the data is about to be the new server's: nothing writes it here once the move is told
+                            // it stopped; meanwhile the web side still answers, and a stop signal stops the server
+                            // without telling the move, as the end of a server that stops then would)
+                            let ended = tokio::select! {
+                                ended = lingered(l, "move") => ended,
+                                r = &mut side.web => {
+                                    stop(&mut housekeeping);
+                                    incoming.stop().await;
+                                    side.stop(site::ENGINE_STOP, IMPORTS_STOP).await;
+                                    r?;
+                                    return Ok(());
+                                }
+                            };
+                            if !ended {
+                                break Next::Stop;
+                            }
+                        }
                         // the finish waits for this before it answers: the new server starts its inputs after
                         offer.quiet(&stopped);
                         tracing::info!("move: the data moved; stopped here: {stopped}. The web UI here shows it, read only");
@@ -940,8 +958,11 @@ async fn serve(
                 stop(&mut housekeeping);
                 // (the next start opens the same data folder: none of this engine's writes may come after)
                 let (left, lingering) = side.stop(site::ENGINE_STOP_RESTART, IMPORTS_STOP_RESTART).await;
-                if let Some(l) = lingering {
-                    l.wait("restart").await;
+                if let Some(l) = lingering
+                    && !lingered(l, "restart").await
+                {
+                    tracing::info!("stopping");
+                    return Ok(());
                 }
                 drop(server);
                 if left > 0 {
@@ -958,7 +979,8 @@ async fn serve(
         let (left, lingering) = side.stop(site::ENGINE_STOP_RESTART, IMPORTS_STOP_RESTART).await;
         if left > 0 {
             if let Some(l) = lingering {
-                l.wait("import").await;
+                // (a stop signal meanwhile ends the wait: the process exits either way)
+                lingered(l, "import").await;
             }
             stop(&mut housekeeping);
             return Err(restart_refused(left));
@@ -967,8 +989,12 @@ async fn serve(
             // the engine's own background work still writes the data folder: no switch under it; tried again once it
             // ended, as when the writes don't pause in time
             tracing::warn!("import: the history's background work didn't stop in time; trying again once it has");
-            l.wait("import").await;
+            let ended = lingered(l, "import").await;
             stop(&mut housekeeping);
+            if !ended {
+                tracing::info!("stopping");
+                return Ok(());
+            }
             continue;
         }
         let pause = match tokio::task::spawn_blocking(move || g.pause(GATE_WAIT)).await? {
@@ -1044,8 +1070,10 @@ impl Side {
     /// The data moved to another server: every input and everything that writes on its own stops here, the engine's
     /// background work too (its data stays readable for the web side): the Tesla API, TeslaFi and local TeslaMate
     /// inputs, the imports under way (at their next read, writing nothing more), the MQTT publisher (its retained
-    /// topics cleared), the upkeep, the scans and watches, the full rebuild and the GPS fit. What stopped, in words.
-    async fn stop_for_move(&mut self, wait: Duration) -> String {
+    /// topics cleared), the upkeep, the scans and watches, the full rebuild and the GPS fit. What stopped, in words, and
+    /// the engine's own threads that write the data folder when they still ran after `wait` (the move is told it
+    /// stopped only once they ended: [`site::Lingering::wait`]).
+    async fn stop_for_move(&mut self, wait: Duration) -> (String, Option<site::Lingering>) {
         let mut stopped: Vec<String> = Vec::new();
         if let Some(t) = &self.tesla {
             let n = t.accounts().len();
@@ -1097,14 +1125,14 @@ impl Side {
                 stopped.push("MQTT publishing (its retained topics cleared)".into());
             }
         }
-        if let Some(e) = self.engine.as_mut()
-            && let Some(l) = e.stop(wait).await
-        {
-            // (the data is about to be the new server's: nothing writes it here once the move is told it stopped)
-            l.wait("move").await;
-        }
+        // (the data is about to be the new server's: nothing writes it here once the move is told it stopped; the
+        // caller waits for what still runs, the web side answering meanwhile)
+        let lingering = match self.engine.as_mut() {
+            Some(e) => e.stop(wait).await,
+            None => None,
+        };
         stopped.push("the history's own work (decoding, rebuilds, the GPS fit, compaction, the upkeep)".into());
-        stopped.join(", ")
+        (stopped.join(", "), lingering)
     }
 
     /// The imports' service of the web side, if it runs.
@@ -2593,6 +2621,16 @@ async fn move_from_cmd(
         }
     }
     finish_here_or_wait(data, keys, port).await
+}
+
+/// Waits until the engine's own threads that still write the data folder ended (`what` waits for them), or for a stop
+/// signal: whether they ended. After a stop signal the server stops with the data folder unchanged (no switch, move or
+/// start again under them), as it does when stopped at any other time.
+async fn lingered(l: site::Lingering, what: &str) -> bool {
+    tokio::select! {
+        _ = l.wait(what) => true,
+        _ = shutdown() => false,
+    }
 }
 
 /// Ctrl-C or SIGTERM (`docker stop`).
