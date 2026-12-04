@@ -234,6 +234,24 @@ test('stale car: the overview does not say a car that sent nothing for 2 days "s
   } finally { await context.close(); }
 });
 
+test('awake reasons: a wake flag the card shows On is named even when the server lists no reason', { skip: SKIP, timeout: 90000 }, async () => {
+  const server = await devServer(['--freeze-clock', '--now-scene', 'flags-only']);
+  try {
+    const { context, page } = await open(server, '/cars/c1', 'car');
+    try {
+      const now = await json(page, server, '/cars/c1/now');
+      assert.equal(now.state, 'parked');
+      assert.equal(now.flags.sentry.value, true);
+      assert.deepEqual(now.awake_reasons, [], 'the scene lists no reason');
+      await page.waitForTimeout(500);
+      const text = await page.evaluate(() => document.body.innerText);
+      assert.doesNotMatch(text, /should fall asleep soon/);
+      assert.match(text, /Sentry mode is on \(recording\)/);
+      assert.match(text, /Battery kept warm/);
+    } finally { await context.close(); }
+  } finally { await server.stop(); }
+});
+
 test('sold car: the overview of a sold car says it was sold', { skip: SKIP, timeout: 60000 }, async () => {
   const { context, page } = await open(still, '/cars/c0', 'car');
   try {

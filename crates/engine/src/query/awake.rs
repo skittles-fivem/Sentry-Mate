@@ -9,6 +9,9 @@ use model::{CarId, Sample, Source, State, StateSpan};
 use serde::Serialize;
 
 const DAY: u64 = 86_400_000;
+/// How far past a span's end the car's newest values may be and still be that span's (its state is written a little
+/// behind the values).
+const NOW_SLACK_MS: u64 = 5 * 60_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AwakeSpan {
@@ -16,7 +19,8 @@ pub struct AwakeSpan {
     pub end_ms: u64,
     /// `vehicle`, `chassis`.
     pub buses: Vec<&'static str>,
-    /// `charging`, ... (only those the decoded signals show).
+    /// `sentry`, `charging`, ... as the Now's `awake_reasons`, for the span going on at the car's newest values; an
+    /// older span's only `charging` (the stored samples keep no modes or doors).
     pub reasons: Vec<&'static str>,
     /// The pack's mean power over the span, kW (positive out of the pack); null without samples.
     pub avg_power_kw: Option<f64>,
@@ -127,12 +131,19 @@ pub fn awake_reasons(e: &Engine, car: CarId, period: &Period, paging: &Paging) -
     .iter()
     .map(|ch| (ch.start_ms, ch.end_ms))
     .collect();
+    // the span going on at the car's newest values is given the reasons those values show, as the Now's card is
+    // (the stored samples keep no modes or doors: an older span has only its charges)
+    let now = super::now::wake_values_now(e, car)?;
     let mut items = Vec::with_capacity(page.items.len());
     for (x, y, buses, src) in page.items {
-        let mut reasons = Vec::new();
-        if charges.iter().any(|&(p, q)| p < y && q > x) {
-            reasons.push("charging");
-        }
+        let charging = charges.iter().any(|&(p, q)| p < y && q > x);
+        let reasons = match &now {
+            Some((at, extra, m)) if *at >= x && *at <= y.saturating_add(NOW_SLACK_MS) => {
+                super::now::wake_reasons(extra, m.as_ref(), charging)
+            }
+            _ if charging => vec!["charging"],
+            _ => Vec::new(),
+        };
         items.push(AwakeSpan {
             start_ms: x,
             end_ms: y,

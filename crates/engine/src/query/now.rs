@@ -1016,6 +1016,80 @@ fn value_time(times: &std::collections::BTreeMap<String, u64>, field: &str, at: 
     }
 }
 
+/// What keeps the car awake as far as its values tell, in the order the page lists them: the car's own word (CAN)
+/// first, the Tesla API's (`m`, while its reading is current) where the car sent none, as the Now's flags read them.
+/// Keep accessory power, the cabin's preconditioning, the battery's keep-warm, doors and service mode are the car's
+/// alone; a software update the Tesla API's alone (downloading or installing).
+pub(crate) fn wake_reasons(x: &model::SampleExtra, m: Option<&tesla::ApiMeta>, charging: bool) -> Vec<&'static str> {
+    let on =
+        |can: Option<bool>, api: fn(&tesla::ApiMeta) -> Option<bool>| can.or_else(|| m.and_then(api)) == Some(true);
+    let mut out = Vec::new();
+    if on(x.sentry_mode, |m| m.sentry_mode) {
+        out.push("sentry");
+    }
+    if charging {
+        out.push("charging");
+    }
+    match x.keep_climate.as_deref().or_else(|| m.and_then(|m| m.climate_keeper_mode.as_deref())) {
+        Some("on") => out.push("keep_climate_on"),
+        Some("dog") => out.push("keep_climate_dog"),
+        Some("camp") => out.push("keep_climate_camp"),
+        _ => {}
+    }
+    if on(x.user_present, |m| m.user_present) {
+        out.push("user_present");
+    }
+    if x.accessory_power == Some(true) {
+        out.push("accessory_power");
+    }
+    if x.climate_on == Some(true) && x.preconditioning_cabin == Some(true) {
+        out.push("preconditioning_cabin");
+    }
+    if on(x.preconditioning_battery, |m| m.preconditioning) {
+        out.push("preconditioning_battery");
+    }
+    if x.keep_warm == Some(true) {
+        out.push("keep_warm");
+    }
+    if [x.door_fl, x.door_fr, x.door_rl, x.door_rr, x.trunk_open, x.frunk_open].contains(&Some(true)) {
+        out.push("door_open");
+    }
+    if x.service_mode == Some(true) {
+        out.push("service_mode");
+    }
+    if m.and_then(|m| m.software_update_status.as_deref()).is_some_and(|u| matches!(u, "downloading" | "installing")) {
+        out.push("software_update");
+    }
+    out
+}
+
+/// The car's newest values as [`wake_reasons`] reads them: the Now's time, its values, and the Tesla API's newest
+/// reading while it is current. None before the car's first Now. (The stored samples keep none of these values, so
+/// only the awake span going on at the Now's time can be given them.)
+pub(crate) fn wake_values_now(
+    e: &Engine,
+    car: CarId,
+) -> QResult<Option<(u64, model::SampleExtra, Option<tesla::ApiMeta>)>> {
+    let db = e.db();
+    let Some(n) = db.entry(car)?.and_then(|x| x.summary.now) else {
+        return Ok(None);
+    };
+    let api = records::api_meta(db, car, model::Input::TeslaApi)?.meta;
+    let fresh = api.at_ms > 0 && api.at_ms + STALE_MS >= n.at_ms;
+    Ok(Some((n.at_ms, n.sample.extra, fresh.then_some(api))))
+}
+
+/// The reasons a parked spell still going is kept awake by ([`wake_reasons`], no charge: a spell holds none), while the
+/// car's newest values are a few minutes old at most (a car that sends nothing is asleep, and its last values are no
+/// reason now).
+pub(crate) fn parked_reasons_now(e: &Engine, car: CarId) -> QResult<Vec<&'static str>> {
+    const FRESH_MS: u64 = 10 * 60_000;
+    Ok(match wake_values_now(e, car)? {
+        Some((at, x, m)) if now_ms().saturating_sub(at) <= FRESH_MS => wake_reasons(&x, m.as_ref(), false),
+        _ => Vec::new(),
+    })
+}
+
 /// The car's Now.
 pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
     let c = car_of(e, car)?;
@@ -1174,10 +1248,9 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
         finish_ms,
         charge_id,
     };
-    let mut reasons = Vec::new();
-    if charging {
-        reasons.push("charging");
-    }
+    // (only while the car is awake and not driving: the same values the flags show, never their spell's age, so the
+    // card and the flags never disagree)
+    let reasons = if matches!(state, "parked" | "charging") { wake_reasons(&s.extra, m, charging) } else { Vec::new() };
     let est_range = estimated_range_km(e, car, &s, at)?;
     let tyres = tyres_judged(e, car, &s)?;
     let recommended = |kpa: f64, field: &str| {
@@ -1708,6 +1781,45 @@ pub(crate) fn shown_over(
 mod tests {
     use super::*;
     use model::StateSpan;
+
+    #[test]
+    fn a_parked_car_with_sentry_and_keep_warm_on_is_kept_awake_by_both() {
+        let x = model::SampleExtra {
+            sentry_mode: Some(true),
+            keep_warm: Some(true),
+            accessory_power: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(wake_reasons(&x, None, false), vec!["sentry", "keep_warm"]);
+        // the car's own word wins over the Tesla API's; the API's counts where the car sent none
+        let api = tesla::ApiMeta {
+            sentry_mode: Some(false),
+            user_present: Some(true),
+            software_update_status: Some("installing".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            wake_reasons(&x, Some(&api), true),
+            vec!["sentry", "charging", "user_present", "keep_warm", "software_update"]
+        );
+        let only_api = model::SampleExtra { service_mode: Some(true), ..Default::default() };
+        assert_eq!(wake_reasons(&only_api, Some(&api), false), vec!["user_present", "service_mode", "software_update"]);
+    }
+
+    #[test]
+    fn a_parked_car_with_nothing_on_has_no_wake_reason() {
+        let x = model::SampleExtra {
+            sentry_mode: Some(false),
+            keep_warm: Some(false),
+            accessory_power: Some(false),
+            keep_climate: Some("off".into()),
+            door_fl: Some(false),
+            ..Default::default()
+        };
+        assert!(wake_reasons(&x, None, false).is_empty());
+        let idle = tesla::ApiMeta { software_update_status: Some("available".into()), ..Default::default() };
+        assert!(wake_reasons(&model::SampleExtra::default(), Some(&idle), false).is_empty());
+    }
 
     #[test]
     fn a_sentry_event_is_guessed_only_while_sentry_is_on() {

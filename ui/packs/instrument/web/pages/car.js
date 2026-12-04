@@ -48,7 +48,7 @@ const pct = (v) => format(v, 'percent');
 
 // why the car is awake, in words, with a line of help
 const AWAKE = {
-  sentry: ['Sentry mode', 'The cameras watch the car. It stays awake while Sentry is on.'],
+  sentry: ['Sentry mode is on (recording)', 'The cameras watch the car. It stays awake while Sentry is on.'],
   keep_climate_on: ['Keep climate on', 'Climate runs while the car is parked.'],
   keep_climate_dog: ['Dog mode', 'Climate keeps the cabin comfortable for a pet.'],
   keep_climate_camp: ['Camp mode', 'Climate, lights and power stay on for camping.'],
@@ -59,6 +59,8 @@ const AWAKE = {
   keep_warm: ['Battery kept warm', 'The battery heater keeps the pack warm.'],
   door_open: ['A door is open', 'An open door, trunk or frunk keeps the car awake.'],
   accessory_power: ['Accessory power', 'Power to the outlets is kept on.'],
+  service_mode: ['Service mode', 'The car is in service mode.'],
+  software_update: ['Software update', 'The car is downloading or installing an update.'],
 };
 const CHARGE_STATUS = { disconnected: 'Unplugged', no_power: 'Plugged in, no power', about_to_charge: 'Plugged in, waiting', charging: 'Charging', complete: 'Charge complete', stopped: 'Stopped' };
 // where the energy still to add and the time to full come from (the Now's charge.to_full_kwh_basis, to_full_basis)
@@ -632,7 +634,18 @@ export async function mount(ctx) {
 
     // why the car is awake
     const buses = Object.fromEntries((n.buses || []).map((b) => [b.bus, b.awake]));
-    const reasons = (n.awake_reasons || []).filter((r) => AWAKE[r]);
+    // (a wake flag the Doors and modes card shows On is a reason too, whatever the server listed: the card never says
+    // nothing keeps the car awake beside a flag that does)
+    const keep = val(f.keep_climate);
+    const flagged = n.state === 'parked' || n.state === 'charging' ? [
+      val(f.sentry) === true && 'sentry',
+      typeof keep === 'string' && keep !== 'off' && `keep_climate_${keep}`,
+      val(f.user_present) === true && 'user_present',
+      val(f.accessory_power) === true && 'accessory_power',
+      val(f.keep_warm) === true && 'keep_warm',
+      val(f.service_mode) === true && 'service_mode',
+    ] : [];
+    const reasons = [...new Set([...(n.awake_reasons || []), ...flagged])].filter((r) => r && AWAKE[r]);
     // a sold car, or one that sent nothing for a while, is described as it was when it last sent (never "now")
     const old = state.isSold(car) || n.stale;
     const awakeText = n.state === 'asleep' ? 'Asleep: both buses are quiet.' : n.state === 'driving' ? 'Driving.' : n.state === 'unknown' ? 'Not known: no log for now.'

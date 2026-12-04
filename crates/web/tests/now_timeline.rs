@@ -122,6 +122,19 @@ async fn live_values_series_and_signals_of_a_decoded_day() {
     for f in ["buses", "tyres_kpa", "awake_reasons"] {
         assert!(n[f].is_array(), "{f}: {n}");
     }
+    // the reasons are read from the same values the flags show: a wake flag on while the car is parked or charging is
+    // a reason, and none is given while it drives or sleeps
+    let reasons: Vec<&str> = n["awake_reasons"].as_array().unwrap().iter().map(|r| r.as_str().unwrap()).collect();
+    let on = |f: &Value| f["value"] == json!(true);
+    if matches!(n["state"].as_str(), Some("parked" | "charging")) {
+        for flag in ["sentry", "user_present", "keep_warm", "accessory_power", "service_mode"] {
+            if on(&n["flags"][flag]) {
+                assert!(reasons.contains(&flag), "{flag} on, {reasons:?}: {n}");
+            }
+        }
+    } else {
+        assert!(reasons.is_empty(), "{reasons:?}: {n}");
+    }
     for f in ["flags", "charge", "software", "location"] {
         assert!(n[f].is_object(), "{f}: {n}");
     }

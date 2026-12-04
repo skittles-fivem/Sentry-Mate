@@ -149,7 +149,7 @@ type Piece = (u64, u64, Row);
 
 /// Rows of the stretch `[x, y)` between `before` and `after` (`after` none: the stretch still going, `y` now): parked,
 /// cut at unknown spans of [`GAP_MS`] or more into gap rows. `unknowns` are the stretch's unknown spans (with their
-/// reason when it is known already).
+/// reason when it is known already). `now_reasons` are what keeps the car awake now, for the parked row still going.
 #[allow(clippy::too_many_arguments)]
 fn stretch_rows(
     x: u64,
@@ -160,6 +160,7 @@ fn stretch_rows(
     states: &[StateSpan],
     why: &mut dyn FnMut(u64, u64) -> &'static str,
     now_soc: (Option<f64>, Option<f64>),
+    now_reasons: &[&'static str],
     out: &mut Vec<Row>,
 ) {
     let open = after.is_none();
@@ -197,8 +198,9 @@ fn stretch_rows(
             cost: None,
             reference: None,
             parked_ms: Some(split(states, from, to)),
-            // the only reason the decoded signals give yet is charging, and a stretch holds no charge
-            awake_reasons: Vec::new(),
+            // a stretch holds no charge, and the stored samples keep no modes or doors: the car's newest values give
+            // the reasons of the row still going alone
+            awake_reasons: if open && to == y { now_reasons.to_vec() } else { Vec::new() },
             gap_reason: None,
             from: super::Sources::family(model::Source::Live),
             value_sources: Default::default(),
@@ -506,6 +508,8 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
             unknowns.extend(tail_unknowns(t, now, &pending));
         }
         let now_soc = db.entry(car)?.and_then(|x| x.summary.now).map(|n| (n.sample.car_soc(), n.sample.range_km));
+        let now_reasons =
+            if between.iter().any(|b| b.3.is_none()) { super::now::parked_reasons_now(e, car)? } else { Vec::new() };
         // why the unknown spans are unknown, read once the first one is met
         let mut why_cache: Option<QResult<Vec<Why>>> = None;
         let mut why = |ga: u64, gb: u64| {
@@ -527,6 +531,7 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
                 &states,
                 &mut why,
                 now_soc.unwrap_or_default(),
+                &now_reasons,
                 &mut out,
             );
         }

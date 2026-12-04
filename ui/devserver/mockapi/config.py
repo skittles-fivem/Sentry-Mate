@@ -136,11 +136,13 @@ def parse_args(argv=None) -> Config:
                     help="Tesla's Service-mode battery health test: ongoing (car c2 has one that ran through, car c1 "
                          "one in its discharge with the CAN Bridge unpowered), done (the finished one only) or none "
                          "(the default; ui/tools/check.js asks for ongoing)")
-    ap.add_argument("--now-scene", choices=("data", "parked-sentry", "asleep", "never-seen"), default="data",
+    ap.add_argument("--now-scene", choices=("data", "parked-sentry", "asleep", "never-seen", "flags-only"),
+                    default="data",
                     help="car c1's Now: as the made-up data has it (data); parked at home with Sentry on and only the "
                          "vehicle bus awake, every flag current (parked-sentry); asleep for 2 h, the flags the last ones "
-                         "sent (asleep); or parked-sentry with the display, accessory power and parking brake never "
-                         "sent (never-seen)")
+                         "sent (asleep); parked-sentry with the display, accessory power and parking brake never "
+                         "sent (never-seen); or parked-sentry with Sentry on in the flags but no awake reason listed, "
+                         "as an older server sent it (flags-only)")
     ap.add_argument("--pack-bricks", type=int, default=0,
                     help="car c1's pack reports this many bricks instead of 96, to see the other pack layouts (106: a Model 3 "
                          "LFP, 108, 110: a Model S/X with five modules across the car, 92, or a number with no published "

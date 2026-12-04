@@ -525,7 +525,8 @@ def now_scene(obj, scene):
     parking brake (all vehicle-bus messages) current. `asleep`: both buses asleep for 2 hours, Sentry off: the flags
     are the last ones sent when the car fell asleep, older than the newest values (the battery's, from its last log).
     `never-seen`: as parked-sentry, from a car that never sent its display, accessory power, parking brake or battery
-    coolant inlet (no such message in its logs: the server's values are null)."""
+    coolant inlet (no such message in its logs: the server's values are null). `flags-only`: as parked-sentry, the
+    battery kept warm too, but no awake reason listed (the flags and the reasons disagree, as an older server's)."""
     ts = obj["at_ms"]
     gone = ts - 2 * HOUR
     obj.update(state="parked", since_ms=ts - 3 * HOUR, driving=False, drive=None,
@@ -592,6 +593,11 @@ def now_scene(obj, scene):
         # no inverter temperature, tyre temperature, charge port pin or set point in its logs either
         obj.update(rear_inverter_c=None, front_inverter_c=None, setpoint_left_c=None, setpoint_right_c=None)
         obj["tyres_c"] = [None] * 4 if obj.get("tyres_kpa") else None
+    if scene == "flags-only":
+        # the flags and the reasons disagree (the flags are not built from the reasons here): Sentry on, keep_warm on,
+        # no reason listed
+        obj["awake_reasons"] = []
+        f.update(keep_warm=W(True, ts))
     c = obj["charge"]
     for k in list(c):
         if isinstance(c[k], dict) and set(c[k]) == {"value", "at_ms"}:

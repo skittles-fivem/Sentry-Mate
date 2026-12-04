@@ -399,6 +399,7 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
         Vec::new()
     };
     let now_soc = e.db().entry(car)?.and_then(|x| x.summary.now).map(|n| n.sample);
+    let now_reasons = super::now::parked_reasons_now(e, car)?;
     let places = e.places();
     let rated = c.efficiency_wh_km;
     // the spells' bounds first: (the drive or charge before it, its start and end, clipped)
@@ -488,8 +489,9 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
             cold: None,
             place: place.map(|pl| PlaceBrief { id: place_ref(pl.id), name: pl.name.clone() }),
             address: p.address.clone(),
-            // the only reason the decoded signals give yet is charging, and a spell holds no charge
-            awake_reasons: Vec::new(),
+            // a spell holds no charge, and the stored samples keep no modes or doors: the car's newest values give the
+            // reasons of the spell still going alone
+            awake_reasons: if going { now_reasons.clone() } else { Vec::new() },
             from: super::Sources::family(source),
         });
     }
