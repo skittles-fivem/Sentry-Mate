@@ -356,8 +356,6 @@ impl Engine {
                     db.update_car(o)?;
                 }
                 // what the key's logs gave the car it leaves goes with it: its trips and positions are the other car's
-                let l = self.car_lock(other);
-                let _held = lock(&l);
                 dropped = self.drop_key(other, key)?.then_some(other);
             }
             self.add_key(car, key)?;
@@ -385,11 +383,7 @@ impl Engine {
                     db.update_car(c)?;
                 }
             }
-            let dropped = {
-                let l = self.car_lock(car);
-                let _held = lock(&l);
-                self.drop_key(car, key)?
-            };
+            let dropped = self.drop_key(car, key)?;
             let book = self.handle()?.block_on(self.inner.judge.book(key));
             let now = now_ms();
             let mut w = records::waiting_keys(db)?;
@@ -463,13 +457,15 @@ impl Engine {
         Ok(Some(car))
     }
 
-    /// Takes out of `car` the entries of one key's logs (the car's lock held), and notes the windows they were in
-    /// dirty; notes what is left to do once the car's lock (and the claim of keys) is let go
+    /// Takes out of `car` the entries of one key's logs, under one short hold of the car's lock (records only, named
+    /// for a full rebuild waiting for the car), and notes the windows they were in dirty; notes what is left to do once the car's lock (and the claim of keys) is let go
     /// ([`Engine::drop_key_rest`]: their samples, the windows rebuilt without them), before the entries go, so a
     /// crash or an error from here on leaves it for the next look at the car ([`records::KeySamples`]). `false`: the
     /// key gave it nothing.
     fn drop_key(&self, car: CarId, key: &str) -> Result<bool> {
         let db = &self.inner.db;
+        let l = self.car_lock(car);
+        let _hold = self.car_hold(car, &l, "a CAN key taken from it");
         if db.car(car)?.is_none() {
             return Ok(false);
         }
@@ -516,7 +512,7 @@ impl Engine {
         self.fw_forget(car, &names)?;
         // noted dirty first: a crash part way rebuilds them on the next start
         let mut dirty = records::dirty(db, car)?;
-        dirty.extend(spans.iter().copied());
+        dirty.extend(join_spans(spans));
         records::put_dirty(db, car, &dirty)?;
         Ok(true)
     }
@@ -542,8 +538,7 @@ impl Engine {
         loop {
             self.let_live_in(car);
             let l = self.car_lock(car);
-            let _held = lock(&l);
-            let _by = self.held_by(car, "the samples of a CAN key taken from it");
+            let _hold = self.car_hold(car, &l, "the samples of a CAN key taken from it");
             let mut left = records::key_samples(db, car)?;
             let Some(c) = db.car(car)? else { return Ok(()) };
             let Some(&(a, b)) = left.samples.first() else {
@@ -1733,7 +1728,8 @@ impl Engine {
     /// names the piece that holds it), each piece crossed off the note as it is done. `by` says who builds them and
     /// how far ([`NotedBy`]): a job of the car stops, the rest noted, once a full rebuild of the car is about to switch
     /// it ([`Engine::full_wants_car`]): its switch replaces all this; the car's lane goes on while the full rebuild
-    /// runs, and stops after a piece once its hold has lasted [`crate::LOCK_BUDGET`], the rest left to its next turn.
+    /// runs, and stops after a piece once its hold has lasted [`crate::LOCK_BUDGET`] or other work waits for the car as
+    /// live work does, the rest left to its next turn.
     ///
     /// A noted span's window ([`Engine::window_of`]) of about a day or less is one piece, as it always was. A longer
     /// one (an input's data that came during a full rebuild, noted from then to the end of time; the whole history
@@ -1927,8 +1923,9 @@ impl Engine {
             if self.inner.noted_stop_once.swap(false, Ordering::SeqCst) {
                 return Ok(());
             }
-            // (the lane's turn is about a hold's budget: the rest waits for its next turn, its new logs first)
-            if by == NotedBy::Lane && began.elapsed() >= crate::LOCK_BUDGET {
+            // (the lane's turn is about a hold's budget, or ends once other work waits for the car as live work
+            // does: the rest waits for its next turn, its new logs first)
+            if by == NotedBy::Lane && (began.elapsed() >= crate::LOCK_BUDGET || self.live_waiting(car)) {
                 return Ok(());
             }
         }

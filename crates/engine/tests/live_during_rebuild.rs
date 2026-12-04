@@ -2,8 +2,9 @@
 //! A new log shows within seconds whatever runs on its car (made-up data only): its Now at once, and its history (the
 //! log recorded, the timeline over its minute never "no log") while a full rebuild is queued, copies, decodes, works
 //! out its days or switches, while a build of stored API data, a re-dating, a positions rebuild or a rebuild job holds
-//! the car between its pieces, and while another car's lock is held. Across a full rebuild's switch each log is in
-//! the new history once.
+//! the car between its pieces, while a key with a long history is taken from the car, while a CAN import's backlog
+//! drains, and while another car's lock is held. Across a full rebuild's switch each log is in the new history once,
+//! and the switch has the car between the lane's holds of a backlog and never waits for a key the judge holds.
 
 use dbc::{Mux, Profile, Signal};
 use engine::full::{FullStatus, Phase, SwitchStep, SwitchTest, When};
@@ -1540,5 +1541,198 @@ fn arriving_looks_never_copy_the_keys_whole_books() {
         tokio::task::block_in_place(|| held.join().unwrap());
         e.idle().await;
         assert_eq!(decoded(&e, car), N as usize + 17);
+    });
+}
+
+/// A second key's logs (minutes `mins` from [`T0_MS`], parked) in the car, as an admin gives the key to it.
+async fn second_key(k: &Kit, car: u32, mins: &[u64]) {
+    for &i in mins {
+        send(k, minute_of(KEY_B, VIN, i, Minute::Parked)).await;
+    }
+    k.engine.idle().await;
+    if k.db.car_for_key(KEY_B).unwrap() != Some(car) {
+        tokio::task::block_in_place(|| k.engine.assign_key(KEY_B, car)).unwrap();
+        k.engine.idle().await;
+    }
+    assert_eq!(k.db.car_for_key(KEY_B).unwrap(), Some(car), "the second key is not the car's");
+}
+
+/// A CAN import's logs from the day before, stored through a judge that tells them as bulk; their names.
+async fn import_old(k: &Kit, n: u64) -> Vec<String> {
+    let bulk = Judge::new(k.store.clone()).on_judged(k.engine.bulk_listener());
+    // (made before the first is stored: they are stored one right after the other)
+    let made: Vec<_> = (0..n).map(|i| minute(i, Minute::Parked)).collect();
+    let mut v = Vec::new();
+    for (name, bytes, side) in made {
+        let name = name.replace("20260101T", "20251231T");
+        upload_with(k, &bulk, &name, &bytes).await;
+        upload_with(k, &bulk, &format!("{name}.json"), &side).await;
+        v.push(name);
+    }
+    v
+}
+
+/// A CAN import's backlog of the car's logs, which its lane drains one hold after the other (each log taking a while,
+/// the car held), while a full rebuild of the car comes to its switch: the switch has the car between two of the
+/// lane's holds, not once the whole backlog is done.
+#[test]
+fn switch_has_the_car_between_holds_of_a_lane_backlog() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.full_rebuild_hold_at(Some(Phase::Days));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        at_phase(&e, Phase::Days, None);
+        // (whether the car's lane still had logs when the switch had the car)
+        let busy_at_switch: Arc<std::sync::Mutex<Option<bool>>> = Arc::default();
+        let (b, be) = (busy_at_switch.clone(), e.clone());
+        e.full_rebuild_since_seed_end_hook(Some(Arc::new(move || {
+            *b.lock().unwrap() = Some(be.lane_busy_for_tests(car));
+        })));
+        // a backlog of 40 logs, each taking 600 ms in the lane: 24 s of it
+        e.lane_log_pause_for_tests(600);
+        import_old(&k, 40).await;
+        assert!(e.lane_busy_for_tests(car), "the lane's backlog was done too soon for the test");
+        e.full_rebuild_hold_at(None);
+        let began = Instant::now();
+        while busy_at_switch.lock().unwrap().is_none() {
+            assert!(e.full_rebuild_status().unwrap().unwrap().running(), "the run ended before its switch");
+            assert!(began.elapsed() < Duration::from_secs(90), "the switch never had the car");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let busy = busy_at_switch.lock().unwrap().unwrap();
+        eprintln!("the switch had the car {:?} after the run went on", began.elapsed());
+        e.lane_log_pause_for_tests(0);
+        e.full_rebuild_since_seed_end_hook(None);
+        assert!(busy, "the switch had the car only once the lane's whole backlog was done");
+        assert_eq!(full_done(&e).await.status, FullStatus::Done);
+    });
+}
+
+/// A CAN import's logs of the car, each taking a while in its lane (the car held): a live log that comes while the
+/// lane works on a run of them goes in after the one under way, not after the whole run.
+#[test]
+fn live_log_goes_before_the_rest_of_a_bulk_run() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.lane_log_pause_for_tests(500);
+        // (the car held while they are stored: the lane's runs are full ones once it has the car)
+        let held = {
+            let e = e.clone();
+            std::thread::spawn(move || e.hold_car_lock_for_tests(car, Duration::from_secs(4)))
+        };
+        while !e.car_lock_held_for_tests(car) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let old = import_old(&k, 40).await;
+        tokio::task::block_in_place(|| held.join().unwrap());
+        // (the lane at work on a run of them: its first run's logs done, the next under way)
+        let began = Instant::now();
+        while decoded_names(&e, car).iter().filter(|n| old.contains(n)).count() < 2 {
+            assert!(began.elapsed() < Duration::from_secs(30), "the lane never worked on the imported logs");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let log = minute(N, Minute::Parked);
+        let began = Instant::now();
+        let name = send(&k, log).await;
+        while !decoded_names(&e, car).contains(&name) {
+            // (a run of 16 at 500 ms each is 8 s: the live log waits for the one under way and its own)
+            assert!(
+                began.elapsed() < Duration::from_secs(4),
+                "the live log waited {:?} behind a run of imported logs",
+                began.elapsed()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let done = decoded_names(&e, car).iter().filter(|n| old.contains(n)).count();
+        eprintln!("the live log went in after {:?}, {done} of {} imported logs done", began.elapsed(), old.len());
+        e.lane_log_pause_for_tests(0);
+        e.idle().await;
+        assert!(decoded_names(&e, car).contains(&name));
+    });
+}
+
+/// An admin takes from the car a key with a long history (here twelve logs three hours apart, each window's rebuild
+/// taking a second, the car held): what the key gave the car is rebuilt a piece at a time, and a new log of the car's
+/// other key shows meanwhile, not after the whole of it.
+#[test]
+fn log_shows_while_a_key_is_taken_from_its_car() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        const LOGS: u64 = 12;
+        let mins: Vec<u64> = (1..=LOGS).map(|j| j * 180).collect();
+        second_key(&k, car, &mins).await;
+        assert_eq!(decoded(&e, car), (N + LOGS) as usize);
+        e.noted_spans_pause_for_tests(1_000);
+        let done = Arc::new(AtomicBool::new(false));
+        let taken = {
+            let (e, done) = (e.clone(), done.clone());
+            std::thread::spawn(move || {
+                let r = e.unassign_key(KEY_B);
+                done.store(true, Ordering::SeqCst);
+                r
+            })
+        };
+        let took = sends_and_shows(&k, car, N, &|| !done.load(Ordering::SeqCst)).await;
+        eprintln!("the log showed {took:?} after it came, the key's windows still being rebuilt");
+        e.noted_spans_pause_for_tests(0);
+        tokio::task::block_in_place(|| taken.join().unwrap()).unwrap();
+        e.idle().await;
+        assert_eq!(k.db.car_for_key(KEY_B).unwrap(), None);
+        assert_eq!(decoded(&e, car), N as usize + 1, "the key's logs are still the car's");
+        let left = k.db.kv().get("engine", &format!("car/{car}/dirty")).unwrap();
+        let left: Vec<(u64, u64)> = left.map(|b| serde_json::from_slice(&b).unwrap()).unwrap_or_default();
+        assert!(left.is_empty(), "windows left to rebuild: {left:?}");
+        for &i in &mins {
+            let (a, b) = (T0_MS + i * 60_000, T0_MS + (i + 1) * 60_000);
+            let pts = k.db.read_points::<model::Sample>(car, model::Stream::Smo, a, b).unwrap();
+            assert!(pts.is_empty(), "the key's samples of minute {i} are still the car's");
+        }
+    });
+}
+
+/// The judge holds one of the car's keys for long (as a judging of every log of it again does; the key read from its
+/// files, held, as one too big to keep in memory is) just as a full rebuild's switch takes the car: the switch lets the
+/// car go rather than wait for the key under its hold, and a new log of the car's other key goes in meanwhile.
+#[test]
+fn switch_lets_the_car_go_while_the_judge_holds_one_of_its_keys() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        second_key(&k, car, &[100, 101]).await;
+        e.full_rebuild_switch_test(Some((SwitchStep::WaitingForLock, SwitchTest::Hold)));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        tokio::task::block_in_place(|| at_phase(&e, Phase::Switching, Some(SwitchStep::WaitingForLock)));
+        // (the first key read from its files from now on, held)
+        Judge::new(k.store.clone()).mirror_size(0).forget_mirrors_for_tests();
+        let held = k.judge.hold_for_tests(KEY).await.unwrap();
+        e.full_rebuild_switch_test(None);
+        let began = Instant::now();
+        // (minute 102's samples: the log decoded; the car's logs are not listed meanwhile, which reads every key)
+        send(&k, minute_of(KEY_B, VIN, 102, Minute::Parked)).await;
+        let (a, b) = (T0_MS + 102 * 60_000, T0_MS + 103 * 60_000);
+        while k.db.read_points::<model::Sample>(car, model::Stream::Smo, a, b).unwrap().is_empty() {
+            assert!(
+                began.elapsed() < HISTORY_WITHIN,
+                "the log waited {:?}: the switch held the car for the judge's key",
+                began.elapsed()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(at(&e, Phase::Switching), "the switch went on without reading the key");
+        drop(held);
+        let r = full_done(&e).await;
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+        assert_eq!(decoded(&e, car), N as usize + 3);
     });
 }

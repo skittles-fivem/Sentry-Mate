@@ -1154,6 +1154,12 @@ pub(crate) struct Held {
     _one: tokio::sync::OwnedMutexGuard<()>,
 }
 
+/// A key held by a test ([`Judge::hold_for_tests`]) until dropped, as a long judging of every log of it holds it.
+#[doc(hidden)]
+pub struct KeyHeldForTests {
+    _held: Held,
+}
+
 pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> std::io::Result<T> + Send + 'static,
 ) -> std::io::Result<T> {
@@ -1764,6 +1770,43 @@ impl Judge {
         self.read_held(held, key, f).await
     }
 
+    /// [`Judge::read`] that waits at most `wait` for the key when it must hold it (no mirror of its files as they are
+    /// now): `None` when the key was held longer than that (a long judging of every log of it, a re-pin's or an
+    /// owner's choice to use unsigned logs, holds it for minutes).
+    pub(crate) async fn read_within<T: Send + 'static>(
+        &self,
+        key: &str,
+        wait: std::time::Duration,
+        f: impl Fn(&View, &Head) -> std::io::Result<T> + Send + Sync + 'static,
+    ) -> Option<std::io::Result<T>> {
+        if !ledger::valid_key(key) {
+            return Some(Err(bad_key()));
+        }
+        let f = Arc::new(f);
+        match self.read_quick(key, f.clone()).await {
+            Ok(Some(r)) => return Some(Ok(r)),
+            Ok(None) => {}
+            Err(e) => return Some(Err(e)),
+        }
+        let held = tokio::time::timeout(wait, self.hold(key)).await.ok()?;
+        Some(match held {
+            Ok(held) => self.read_held(held, key, f).await,
+            Err(e) => Err(e),
+        })
+    }
+
+    /// Holds a key until the returned guard is dropped, as a long judging of it does (tests).
+    #[doc(hidden)]
+    pub async fn hold_for_tests(&self, key: &str) -> std::io::Result<KeyHeldForTests> {
+        Ok(KeyHeldForTests { _held: self.hold(key).await? })
+    }
+
+    /// Drops every key's mirror (tests: with [`Judge::mirror_size`] 0, a key read from its files, held, every time).
+    #[doc(hidden)]
+    pub fn forget_mirrors_for_tests(&self) {
+        self.shared.mirrors().keys.clear();
+    }
+
     /// `f` over the key's mirror when the key's files are still the ones it was made from (checked now: a few
     /// bytes of its head file and its journal's size), without holding the key. `None`: no such mirror.
     async fn read_quick<T: Send + 'static>(
@@ -1941,9 +1984,32 @@ impl Judge {
     /// one is answered from memory. A key another process wrote to meanwhile, or a `since_ms` before what is kept, is
     /// read whole again.
     pub async fn judged_since(&self, key: &str, since_ms: u64) -> Vec<(String, Record)> {
+        self.read(key, self.judged_since_fn(key, since_ms)).await.unwrap_or_default()
+    }
+
+    /// [`Judge::judged_since`] that waits at most `wait` for the key when it must hold it to read it: `None` when the
+    /// key was held longer than that (a long judging of every log of it, a re-pin's or an owner's choice to use
+    /// unsigned logs). For a caller that must not wait long: a full rebuild's switch, which holds the car meanwhile.
+    pub async fn judged_since_within(
+        &self,
+        key: &str,
+        since_ms: u64,
+        wait: std::time::Duration,
+    ) -> Option<Vec<(String, Record)>> {
+        let r = self.read_within(key, wait, self.judged_since_fn(key, since_ms)).await?;
+        Some(r.unwrap_or_default())
+    }
+
+    /// What [`Judge::judged_since`] reads the key's records with.
+    #[allow(clippy::type_complexity)]
+    fn judged_since_fn(
+        &self,
+        key: &str,
+        since_ms: u64,
+    ) -> impl Fn(&View, &Head) -> std::io::Result<Vec<(String, Record)>> + Send + Sync + 'static {
         let shared = self.shared.clone();
         let k = key.to_string();
-        self.read(key, move |l, h| {
+        move |l, h| {
             if let Some(stamp) = &h.stamp
                 && let Some(r) = shared.recent().get(&k)
                 && r.stamp == *stamp
@@ -1977,9 +2043,7 @@ impl Judge {
                 shared.recent().insert(k.clone(), r);
             }
             Ok(logs)
-        })
-        .await
-        .unwrap_or_default()
+        }
     }
 
     /// Times [`Judge::judged_since`] read a key's records whole (tests).

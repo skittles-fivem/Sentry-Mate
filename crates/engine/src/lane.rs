@@ -10,7 +10,12 @@
 //! (`Event::Rows`). A log the live fast path read is not decoded again ([`crate::live::Live::take_reading`]).
 //!
 //! Logs a CAN import stores (`bulk`) wait behind the car's live ones: the lane takes its live logs first, and bulk
-//! ones a few at a time.
+//! ones a few at a time, giving the rest of a few back once a live log waits.
+//!
+//! The lane is live work, but it takes the car's lock again right after it lets it go, run after run, for as long as
+//! it has logs: so between its holds, and as soon as other work waits for the car as live work does (an input's new
+//! data, a full rebuild's copy or switch: [`Engine::lock_live`]), it lets the car go and lets that work in first
+//! ([`Engine::let_live_in`]). A backlog (a CAN import's months of logs) never keeps them waiting to its end.
 //!
 //! What a lane could not finish (a log it panicked on, a log whose car could not be read, windows whose rebuild
 //! failed) and what a restart lost of it (the lanes are in memory) comes back to the lane, also while a full rebuild of
@@ -37,6 +42,7 @@ const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 const PANICS_MAX: u32 = 2;
 
 /// A log waiting in its car's lane.
+#[derive(Clone)]
 struct Told {
     key: String,
     name: String,
@@ -216,7 +222,8 @@ impl Engine {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.lane_batch(car, &batch, bulk, &started)));
             let mut batch = batch;
             match r {
-                Ok(Ok(())) => {}
+                // (the logs it gave back to the lane still counted: worked on in a later run)
+                Ok(Ok(took)) => batch.truncate(took),
                 Ok(Err(err)) => self.failed(&err),
                 Err(_) => {
                     self.failed(&Error::Other(format!("car {car}: its lane of new logs panicked")));
@@ -243,7 +250,9 @@ impl Engine {
     /// ([`crate::pipeline::NotedBy::Lane`]): the car's lock taken as live work, for about [`crate::LOCK_BUDGET`] (also
     /// while a full rebuild of the car runs: its logs are in the history in use as they come, and their windows too).
     /// What is left then is asked for again ([`Engine::lane_dirty_soon`]): the lane takes the car's logs that came
-    /// meanwhile first, so a backlog of windows never keeps a new log waiting longer than that.
+    /// meanwhile first, so a backlog of windows never keeps a new log waiting longer than that. Also once other work
+    /// waits for the car as live work does: the car is let go after the piece under way, and that work has it before
+    /// the next hold ([`Engine::let_live_in`]).
     fn lane_dirty(&self, car: CarId) -> Result<()> {
         let _hot = crate::hot::Keep::new(self);
         self.rebuild_noted_by(car, crate::pipeline::Noted::Logs, NotedBy::Lane)?;
@@ -264,9 +273,13 @@ impl Engine {
     }
 
     /// Works on a run of the car's logs: as many as fit in [`crate::LOCK_BUDGET`] per hold of the car's lock, then the
-    /// windows they change, once. A log whose key moved to another car meanwhile goes to that car's lane. `started`:
-    /// how many of the run's logs it began on (the rest go back to the lane should it panic).
-    fn lane_batch(&self, car: CarId, batch: &[Told], bulk: bool, started: &Cell<usize>) -> Result<()> {
+    /// windows they change, once. The hold ends sooner once other work waits for the car as live work does, and before
+    /// each hold that work has the car first ([`Engine::let_live_in`]): the lane never keeps a full rebuild's switch or
+    /// an input's new data waiting for its backlog. A run of bulk logs gives the rest back to the head of the lane
+    /// between two holds once a live log waits in it, so that goes first. A log whose key moved to another car
+    /// meanwhile goes to that car's lane. `started`: how many of the run's logs it began on (the rest go back to the
+    /// lane should it panic). How many of the run's logs it took: the rest are back in the lane, still counted.
+    fn lane_batch(&self, car: CarId, batch: &[Told], bulk: bool, started: &Cell<usize>) -> Result<usize> {
         let db = &self.inner.db;
         let l = self.car_lock(car);
         let mut i = 0;
@@ -275,6 +288,13 @@ impl Engine {
         // (windows noted and not rebuilt, a log's work or their rebuild failing: the lane tries them again later)
         let mut retry = false;
         while i < batch.len() {
+            // (a live log came meanwhile: before the rest of these bulk ones)
+            if i > 0 && bulk && self.lane_has_live(car) {
+                self.lane_unshift(car, batch[i..].to_vec(), true);
+                break;
+            }
+            // (what waits for the car as live work does, in first: the lane takes the lock again at once otherwise)
+            self.let_live_in(car);
             // (counted as live work waiting: a long job of the car lets it in between its steps)
             let held = self.lock_live(car, &l);
             let _by = self.held_by(car, if bulk { "a CAN import's logs" } else { "its new logs" });
@@ -325,7 +345,12 @@ impl Engine {
                         retry = true;
                     }
                 }
-                if since.elapsed() >= crate::LOCK_BUDGET {
+                // (tests: a decoding that takes a while, the car held)
+                let pause = self.inner.lane_log_pause_ms.load(Ordering::SeqCst);
+                if pause > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(pause));
+                }
+                if since.elapsed() >= crate::LOCK_BUDGET || self.live_waiting(car) {
                     break;
                 }
             }
@@ -344,7 +369,12 @@ impl Engine {
         if retry {
             self.lane_retry_later(car);
         }
-        Ok(())
+        Ok(i)
+    }
+
+    /// Whether live logs wait in the car's lane.
+    fn lane_has_live(&self, car: CarId) -> bool {
+        lock(&self.inner.lanes.map).get(&car).is_some_and(|l| !l.live.is_empty())
     }
 
     /// The windows the lane's logs (`spans`, as each noted it dirty) change, rebuilt once, joined where they meet;

@@ -394,6 +394,8 @@ pub(crate) struct Inner {
     pub(crate) lane_order: Mutex<Option<Vec<String>>>,
     /// Tests: the lane panics on the log of this name.
     pub(crate) lane_panic_on: Mutex<Option<String>>,
+    /// Tests: a wait after each log a lane works on, the car held (a decoding that takes a while).
+    pub(crate) lane_log_pause_ms: AtomicU64,
     /// Making a car for a new key, one at a time.
     pub(crate) claim: Mutex<()>,
     /// A change to a car's record (read, changed, written back), one at a time: held only around that, never while
@@ -767,6 +769,7 @@ impl Engine {
                 key_wait: Mutex::new(HashMap::new()),
                 lane_order: Mutex::new(None),
                 lane_panic_on: Mutex::new(None),
+                lane_log_pause_ms: AtomicU64::new(0),
                 claim: Mutex::new(()),
                 car_record: Mutex::new(()),
                 places: RwLock::new(None),
@@ -1280,6 +1283,13 @@ impl Engine {
         }
     }
 
+    /// Whether other work waits for the car's lock as live work does ([`Engine::lock_live`]: an input's new data, a
+    /// full rebuild's copy or switch): the car's lane, which takes the lock again and again while it has logs, lets it
+    /// go then and lets them in first ([`Engine::let_live_in`]).
+    pub(crate) fn live_waiting(&self, car: CarId) -> bool {
+        lock(&self.inner.car_waiting).get(&car).is_some_and(|w| w.waiting.load(Ordering::SeqCst) > 0)
+    }
+
     /// The car's lock taken by long work that steps aside for live work ([`CarHold::should_yield`]), naming what
     /// holds it ([`Engine::held_by`]).
     pub(crate) fn car_hold<'a>(&self, car: CarId, l: &'a Mutex<()>, what: &str) -> CarHold<'a> {
@@ -1590,6 +1600,12 @@ impl Engine {
     #[doc(hidden)]
     pub fn noted_given_up_for_tests(&self) -> u64 {
         self.inner.noted_given_up.load(Ordering::SeqCst)
+    }
+
+    /// Makes the car's lane wait `ms` after each log it works on, the car held (tests: a decoding that takes a while).
+    #[doc(hidden)]
+    pub fn lane_log_pause_for_tests(&self, ms: u64) {
+        self.inner.lane_log_pause_ms.store(ms, Ordering::SeqCst);
     }
 
     /// Has the car's lane rebuild the windows noted left to rebuild, as a look at its logs during a full rebuild

@@ -68,6 +68,14 @@ const CATCH_UP_ROUNDS: u32 = 3;
 /// The logs the switch decodes under its hold at most, however many came while it waited for the car (once it let the
 /// car go [`CATCH_UP_ROUNDS`] times): the rest are decoded into the new history right after the switch, in place.
 pub const CATCH_UP_HELD_MAX: usize = 4 * CATCH_UP_LAST;
+
+/// How long the switch's look under its hold of the car waits for a key the judge holds (a long judging of every log
+/// of it, a re-pin's or an owner's choice to use unsigned logs, holds it for minutes): past that the car is let go
+/// and the key read without it ([`Engine::full_switch`]).
+const HELD_JUDGE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Logs a catch-up decodes into the new history: each one's start, key and name, oldest first.
+type Pending = Vec<(u64, String, String)>;
 /// Kept in the shadow once its days are worked out whole: a pause or a stop in the catch-up after them does not work
 /// them out again.
 const DAYS_DONE_KEY: &str = "full-days-done";
@@ -2655,11 +2663,13 @@ impl Engine {
     /// the shadow's decoding read the judge's book, oldest first. Worked out from the judge
     /// and the shadow alone, so a restart or a pause finds the same. Only the logs judged since the shadow's
     /// [`CATCH_UP_SINCE_KEY`] are looked at (all of them in a shadow from before it was kept), so what this reads grows
-    /// with what came since the last catch-up, never with the car's whole history: the switch runs it under its hold.
-    fn full_pending(&self, car: CarId, se: &Engine) -> Result<Vec<(u64, String, String)>> {
+    /// with what came since the last catch-up, never with the car's whole history: the switch runs it under its hold,
+    /// with `wait` (each key waited for that long at most when the judge holds it: a key it holds longer is left out),
+    /// so the car is never held for a key's long judging. Whether every key was read.
+    fn full_pending(&self, car: CarId, se: &Engine, wait: Option<std::time::Duration>) -> Result<(Pending, bool)> {
         let sdb = &se.inner.db;
         let rt = self.handle()?;
-        let Some(c) = sdb.car(car)? else { return Ok(Vec::new()) };
+        let Some(c) = sdb.car(car)? else { return Ok((Vec::new(), true)) };
         let since = records::get::<u64>(sdb, NS, CATCH_UP_SINCE_KEY)?.unwrap_or(0);
         let mut found = Vec::new();
         // only the keys the car still has in the db in use: a key an admin gave another car (or took off) meanwhile
@@ -2672,8 +2682,22 @@ impl Engine {
                 keys.push(key);
             }
         }
+        let mut all_read = true;
         for key in keys {
-            for (name, r) in rt.block_on(self.inner.judge.judged_since(key, since)) {
+            let judged = match wait {
+                None => rt.block_on(self.inner.judge.judged_since(key, since)),
+                Some(w) => match rt.block_on(self.inner.judge.judged_since_within(key, since, w)) {
+                    Some(v) => v,
+                    None => {
+                        tracing::info!(
+                            "full rebuild: car {car}: a key of it is held by the judge; its switch lets the car go                              for it"
+                        );
+                        all_read = false;
+                        continue;
+                    }
+                },
+            };
+            for (name, r) in judged {
                 if r.status == ingest::judge::Status::Waiting {
                     continue;
                 }
@@ -2701,7 +2725,7 @@ impl Engine {
                 out.push((start, key, name));
             }
         }
-        Ok(out)
+        Ok((out, all_read))
     }
 
     /// Decodes the logs that arrived during the run into the shadow ([`Engine::full_pending`]), with the shadow's own
@@ -2719,7 +2743,7 @@ impl Engine {
             // (the book read from here: what is judged after it is the next pass's)
             let read_at = now_ms();
             let todo: Vec<(u64, String, String)> =
-                self.full_pending(car, se)?.into_iter().filter(|(_, _, n)| !tried.contains(n)).collect();
+                self.full_pending(car, se, None)?.0.into_iter().filter(|(_, _, n)| !tried.contains(n)).collect();
             if todo.len() <= CATCH_UP_LAST {
                 // (the windows of logs a pass stopped by a pause or a cancel decoded, rebuilt now: the switch may find
                 // nothing left to decode under its hold; nothing is done when none is noted)
@@ -3166,14 +3190,21 @@ impl Engine {
             // the logs that came during the wait for the car, read once it is held: more than the last few (an import
             // stored many, or the wait was long), and the car is let go again and they are decoded into the new
             // history the car not held, as before the wait (a few times at most: of logs that keep coming faster than
-            // that, at most CATCH_UP_HELD_MAX are taken under the hold, so the car is never held for a backlog)
+            // that, at most CATCH_UP_HELD_MAX are taken under the hold, so the car is never held for a backlog). A
+            // key the judge holds (a long judging of all its logs) is waited for HELD_JUDGE_WAIT at most under the
+            // hold: past that the car is let go too, and the catch-up waits for the key the car not held; should it
+            // still be held at the last round, its logs are left to the look after the switch
             let mut rounds = 0;
             let (_held, pending) = loop {
                 let Some(g) = self.full_car_lock(car, &l, Some(SwitchStep::WaitingForLock), untouched)? else {
                     return Ok(false);
                 };
-                let mut pending = if sdb.car_folder_exists(car) { self.full_pending(car, se)? } else { Vec::new() };
-                if pending.len() <= CATCH_UP_LAST || rounds >= CATCH_UP_ROUNDS {
+                let (mut pending, all_read) = if sdb.car_folder_exists(car) {
+                    self.full_pending(car, se, Some(HELD_JUDGE_WAIT))?
+                } else {
+                    (Vec::new(), true)
+                };
+                if (all_read && pending.len() <= CATCH_UP_LAST) || rounds >= CATCH_UP_ROUNDS {
                     // (never more than CATCH_UP_HELD_MAX under the hold, the oldest: the newer ones, not in the new
                     // history yet, show as arriving and are decoded into it by the look at the car's logs its switch
                     // asks for, or by the whole-car rebuild that follows it)

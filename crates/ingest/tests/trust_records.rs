@@ -773,3 +773,36 @@ async fn records_judged_since_a_little_before_the_last_look_are_not_read_whole()
     assert_eq!(judge.judged_since_reads(), reads + 1, "a look from long before was not read whole");
     assert_eq!(names(&got), names(&disk().judged_since(KEY, since).await), "not what the files say");
 }
+
+/// The records judged since a time, read waiting a while at most for the key (what a full rebuild's switch reads under
+/// its hold of the car): the same answer while the key is free, none once the judge holds the key longer than that
+/// (a judging of every log of it again), for a key read from its files.
+#[tokio::test]
+async fn records_judged_since_within_a_wait_give_none_while_the_key_is_held() {
+    let key = SigningKey::from_slice(&Sha256::digest(b"made-up key judged since held")).unwrap();
+    let logs = chain_of(&key, 4);
+    let t = setup();
+    let judge = Judge::new(t.store.clone()).mirror_size(0);
+    let names = |v: &[(String, Record)]| {
+        let mut n: Vec<String> = v.iter().map(|x| x.0.clone()).collect();
+        n.sort();
+        n
+    };
+    for (name, log, side) in &logs {
+        arrive(&t, &judge, name, log).await;
+        arrive(&t, &judge, &format!("{name}.json"), side).await;
+    }
+    let wait = std::time::Duration::from_millis(200);
+    let all = judge.judged_since(KEY, 0).await;
+    assert_eq!(all.len(), 4);
+    let got = judge.judged_since_within(KEY, 0, wait).await.expect("no answer while the key is free");
+    assert_eq!(names(&got), names(&all));
+    let held = judge.hold_for_tests(KEY).await.unwrap();
+    let began = std::time::Instant::now();
+    assert!(judge.judged_since_within(KEY, 0, wait).await.is_none(), "an answer while the key is held");
+    let took = began.elapsed();
+    assert!(took >= wait && took < wait + std::time::Duration::from_secs(2), "it waited {took:?}");
+    drop(held);
+    let got = judge.judged_since_within(KEY, 0, wait).await.expect("no answer once the key is let go");
+    assert_eq!(names(&got), names(&all));
+}
