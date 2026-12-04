@@ -361,7 +361,7 @@ fn unknown_codes_give_no_value() {
     // CAN codes beyond the public DBC's tables
     let can = CanBuild { wheel_type: Some(99), pack_energy: Some(9), exterior_color: Some(7), ..CanBuild::default() };
     let v = vehicle_info(&VehicleInputs { vin: Some("7SAYGDEE1PF".into()), can, ..VehicleInputs::default() });
-    assert_eq!(v.wheel.value, None);
+    assert_eq!(v.wheel.value.as_deref(), Some("Unknown wheel (CAN code 99)"), "named as its code, no size");
     assert_eq!(v.paint.value, None);
     assert_eq!(v.pack_code.value.as_deref(), Some("9"), "the raw code is kept, never turned into kWh");
     assert_eq!(v.pack.value.as_deref(), Some("Long Range / Performance (2170), 2170 cells"), "the VIN's pack stays");
@@ -376,6 +376,75 @@ fn unknown_codes_give_no_value() {
     let none = vehicle_info(&VehicleInputs::default());
     assert_eq!(none.model.value, None);
     assert!(none.unknown_codes.is_empty() && none.disagreements.is_empty());
+}
+
+#[test]
+fn an_unknown_can_wheel_code_beats_a_stale_api_name_and_the_factory_tyre() {
+    // the gateway sends a wheel code the tables do not know; the Tesla API's name and the factory tyre (a 21 in
+    // Pirelli) are from before the setting changed
+    let can = CanBuild { wheel_type: Some(37), tire_type: Some(18), ..CanBuild::default() };
+    let api = TextBuild { wheel_type: Some("UberTurbine21Black".into()), ..TextBuild::default() };
+    let import = TextBuild { wheel_type: Some("UberTurbine21Black".into()), ..TextBuild::default() };
+    let inputs = VehicleInputs {
+        vin: Some("7SAYGDEE1PF".into()),
+        can,
+        tesla_api: api,
+        import: Some((FactSource::Teslamate, import)),
+        ..VehicleInputs::default()
+    };
+    let v = vehicle_info(&inputs);
+    assert_eq!(
+        (v.wheel.value.as_deref(), v.wheel.source),
+        (Some("Unknown wheel (CAN code 37)"), Some(FactSource::Can))
+    );
+    assert_ne!(v.wheel_in.value, Some(21), "{:?}", v.wheel_in);
+    assert_ne!(v.wheel_in.source, Some(FactSource::TeslaApi));
+    assert!(
+        v.unknown_codes.iter().any(|u| u.field == "wheel" && u.code == "37" && u.source == FactSource::Can),
+        "{:?}",
+        v.unknown_codes
+    );
+    assert!(!v.wheel_choices.iter().any(|c| c.detected), "the API's name is not the car's wheel now");
+    assert!(v.disagreements.iter().all(|d| d.field != "wheel"), "{:?}", v.disagreements);
+    // the owner's pick still wins, with its size, and is no disagreement with the code
+    let mut owner = BTreeMap::new();
+    owner.insert("wheel".to_string(), OwnerValue::Text("Gemini 19".into()));
+    let v = vehicle_info(&VehicleInputs { owner, ..inputs.clone() });
+    assert_eq!((v.wheel.value.as_deref(), v.wheel.source), (Some("Gemini 19"), Some(FactSource::Owner)));
+    assert_eq!((v.wheel_in.value, v.wheel_in_from_wheel), (Some(19), true));
+    assert!(v.disagreements.iter().all(|d| d.field != "wheel"), "{:?}", v.disagreements);
+    assert!(v.unknown_codes.iter().any(|u| u.field == "wheel" && u.code == "37"));
+    // a known code is read as before: the API's name is still no rival
+    let known = vehicle_info(&VehicleInputs {
+        can: CanBuild { wheel_type: Some(16), ..CanBuild::default() },
+        ..inputs.clone()
+    });
+    assert_eq!((known.wheel.value.as_deref(), known.wheel_in.value), (Some("Uberturbine 21 Black"), Some(21)));
+    assert_eq!(known.wheel_changed, None);
+
+    // the setting changed: from code 16 (named) to 37, on the day 37 was first seen
+    let day = 20_400;
+    let changed = vehicle_info(&VehicleInputs {
+        wheel_code: Some(WheelCode { code: 37, first_seen_day: day, previous_code: Some(16) }),
+        ..inputs.clone()
+    });
+    assert_eq!(
+        changed.wheel_changed,
+        Some(WheelChanged {
+            day,
+            at_ms: u64::from(day) * 86_400_000,
+            from_code: 16,
+            from: Some("Uberturbine 21 Black".into()),
+            to_code: 37
+        })
+    );
+    // a record of another code than the car sends now, or with no code before it: no change shown
+    for w in [
+        WheelCode { code: 16, first_seen_day: day, previous_code: Some(37) },
+        WheelCode { code: 37, first_seen_day: day, previous_code: None },
+    ] {
+        assert_eq!(vehicle_info(&VehicleInputs { wheel_code: Some(w), ..inputs.clone() }).wheel_changed, None);
+    }
 }
 
 #[test]

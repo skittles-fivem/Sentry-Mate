@@ -11,7 +11,7 @@
 use super::{QResult, decoding};
 use crate::Engine;
 use crate::records::{self, Outcome};
-use model::vehicle::{CanBuild, TextBuild};
+use model::vehicle::{CanBuild, TextBuild, WheelCode};
 use model::{Car, CarId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -98,16 +98,53 @@ fn day_build(e: &Engine, c: &Car, d: u32) -> QResult<Option<CanBuild>> {
 }
 
 /// What the car's own frames report of its build: the newest record days' readings, and the message its VIN came in.
+/// The wheel setting's record ([`wheel_code`]) is brought up to date with the days read.
 pub(crate) fn can_build(e: &Engine, c: &Car) -> QResult<CanBuild> {
     let meta = records::meta(e.db(), c.id)?;
     let mut can = CanBuild::default();
+    let mut wheel_days: Vec<(u32, Option<u32>)> = Vec::new();
     for &d in meta.days.iter().rev().take(DAYS) {
         if let Some(b) = day_build(e, c, d)? {
+            wheel_days.push((d, b.wheel_type));
             can.fill_from(&b);
         }
     }
+    if let Some(w) = next_wheel_code(wheel_code(e, c.id)?, &wheel_days) {
+        records::put(e.db(), NS, &wheel_code_key(c.id), &w)?;
+    }
     can.vin_via = c.vin.as_ref().map(|v| v.via).filter(|v| matches!(v, 0x405 | 0x508));
     Ok(can)
+}
+
+fn wheel_code_key(car: CarId) -> String {
+    format!("car/{car}/wheel-code")
+}
+
+/// The car's wheel setting as its logs have shown it over time (kept apart from the days' readings: those cover only
+/// the newest [`DAYS`], and a change would be lost a few days after it).
+pub(crate) fn wheel_code(e: &Engine, car: CarId) -> QResult<Option<WheelCode>> {
+    Ok(records::kept(e.db(), NS, &wheel_code_key(car))?)
+}
+
+/// The wheel setting's record once the newest record days were read (`days`: each one's `GTW_wheelType`, newest
+/// first), or `None` while it stays as `kept`. A new code is first seen on the oldest of the days read that sends it
+/// with no other code between; the code before it is the one an older day read sends, else the one kept.
+fn next_wheel_code(kept: Option<WheelCode>, days: &[(u32, Option<u32>)]) -> Option<WheelCode> {
+    let mut seen = days.iter().filter_map(|&(d, c)| c.map(|c| (d, c)));
+    let (mut first, code) = seen.next()?;
+    let mut before = None;
+    for (d, c) in seen {
+        if c != code {
+            before = Some(c);
+            break;
+        }
+        first = d;
+    }
+    match kept {
+        Some(k) if k.code == code => None,
+        Some(k) => Some(WheelCode { code, first_seen_day: first, previous_code: before.or(Some(k.code)) }),
+        None => Some(WheelCode { code, first_seen_day: first, previous_code: before }),
+    }
 }
 
 fn import_key(car: CarId) -> String {
@@ -134,5 +171,50 @@ pub(crate) fn from_api(api: &tesla::ApiMeta) -> TextBuild {
         spoiler_type: api.spoiler_type.clone(),
         right_hand_drive: api.right_hand_drive,
         lfp_battery: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The record after reading on each of `days` (day, code), as `can_build` does: the newest [`DAYS`] days up to it.
+    fn walk(days: &[(u32, u32)]) -> Option<WheelCode> {
+        let mut kept = None;
+        for i in 0..days.len() {
+            let read: Vec<(u32, Option<u32>)> =
+                days[..=i].iter().rev().take(DAYS).map(|&(d, c)| (d, Some(c))).collect();
+            if let Some(w) = next_wheel_code(kept, &read) {
+                kept = Some(w);
+            }
+        }
+        kept
+    }
+
+    #[test]
+    fn a_wheel_setting_change_is_kept_long_after_the_days_read_have_moved_past_it() {
+        // code 16 on days 1-3, 37 from day 5 on: read every day, the change stays known on day 12, long after the
+        // newest three days have all been 37
+        let days = [(1, 16), (2, 16), (3, 16), (5, 37), (6, 37), (7, 37), (8, 37), (12, 37)];
+        assert_eq!(walk(&days), Some(WheelCode { code: 37, first_seen_day: 5, previous_code: Some(16) }));
+        // read only now and then: the change is seen whenever the next read comes, from the code kept before it
+        let mut kept = next_wheel_code(None, &[(3, Some(16)), (2, Some(16)), (1, Some(16))]);
+        assert_eq!(kept, Some(WheelCode { code: 16, first_seen_day: 1, previous_code: None }));
+        let w = next_wheel_code(kept, &[(14, Some(37)), (13, Some(37)), (10, Some(37))]);
+        assert_eq!(w, Some(WheelCode { code: 37, first_seen_day: 10, previous_code: Some(16) }));
+        kept = w;
+        // nothing new: the record stays as it is (no write); a day with no reading of the code changes nothing
+        assert_eq!(next_wheel_code(kept, &[(15, Some(37)), (14, None), (13, Some(37))]), None);
+        assert_eq!(next_wheel_code(kept, &[]), None);
+        // changed back: the code before is the one kept
+        assert_eq!(
+            next_wheel_code(kept, &[(20, Some(16))]),
+            Some(WheelCode { code: 16, first_seen_day: 20, previous_code: Some(37) })
+        );
+        // a first record that already sees two codes in its days
+        assert_eq!(
+            next_wheel_code(None, &[(9, Some(37)), (8, Some(37)), (7, Some(16))]),
+            Some(WheelCode { code: 37, first_seen_day: 8, previous_code: Some(16) })
+        );
     }
 }

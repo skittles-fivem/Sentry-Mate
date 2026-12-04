@@ -618,6 +618,7 @@ fn vehicle_from(e: &Engine, c: &model::Car, o: &Owner, can: model::vehicle::CanB
         can,
         tesla_api: super::vehicle::from_api(&api),
         import: super::vehicle::imported(e, c.id)?.map(|b| (FactSource::Teslamate, b)),
+        wheel_code: super::vehicle::wheel_code(e, c.id)?,
         owner,
     };
     Ok(model::vehicle::vehicle_info(&inputs))

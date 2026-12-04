@@ -219,6 +219,8 @@ pub struct VehicleInfo {
     pub wheel_choices: Vec<WheelChoice>,
     /// The factory wheel sizes for the build when its own size is not known.
     pub wheel_options_in: Vec<u8>,
+    /// When the car's wheel setting (`GTW_wheelType`) last changed, and from what; null while no change was seen.
+    pub wheel_changed: Option<WheelChanged>,
     pub paint: Fact<String>,
     pub roof: Fact<String>,
     pub spoiler: Fact<String>,
@@ -452,6 +454,30 @@ pub struct VehicleInputs {
     pub import: Option<(FactSource, TextBuild)>,
     /// What an admin typed, by `config` key (the older keys and [`OWNER_EXTRA_KEYS`]).
     pub owner: BTreeMap<String, OwnerValue>,
+    /// The car's wheel setting as it was last seen to change ([`WheelCode`]).
+    pub wheel_code: Option<WheelCode>,
+}
+
+/// The gateway's wheel setting (`GTW_wheelType`) as the car's logs have shown it over time: its code now, the record
+/// day (since 1970, UTC) it was first seen, and the code before it (none: no other code seen yet). Kept per car,
+/// since the build's readings cover only its newest few days.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WheelCode {
+    pub code: u32,
+    pub first_seen_day: u32,
+    #[serde(default)]
+    pub previous_code: Option<u32>,
+}
+
+/// The wheel setting changed ([`VehicleInfo::wheel_changed`]): on the record `day` (since 1970, UTC; `at_ms` its
+/// start) from `from_code` (`from`, its name where the tables know it) to the code the car sends now.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WheelChanged {
+    pub day: u32,
+    pub at_ms: u64,
+    pub from_code: u32,
+    pub from: Option<String>,
+    pub to_code: u32,
 }
 
 /// One input's value for a fact, before the inputs are weighed.
@@ -1185,8 +1211,16 @@ pub fn vehicle_info(inp: &VehicleInputs) -> VehicleInfo {
         None => Vec::new(),
     };
     let can_wheel = can_row(t, "GTW_wheelType", can.wheel_type);
-    let detected_name =
-        can_wheel.map(|r| r.label.to_string()).or_else(|| api.wheel_type.clone()).or_else(|| import.wheel_type.clone());
+    // a wheel code the tables do not know is still the car's own setting now: a name the Tesla API or an import kept,
+    // or the factory tyre's size (GTW_tireType, set with the old wheels), may be from before it and is not read
+    let unknown_wheel = can.wheel_type.filter(|_| can_wheel.is_none());
+    let detected_name = match unknown_wheel {
+        Some(_) => None,
+        None => can_wheel
+            .map(|r| r.label.to_string())
+            .or_else(|| api.wheel_type.clone())
+            .or_else(|| import.wheel_type.clone()),
+    };
     let detected_in = can_wheel
         .and_then(|r| r.value.and_then(|v| v.parse::<u8>().ok()))
         .or_else(|| detected_name.as_deref().and_then(inches_in));
@@ -1236,6 +1270,9 @@ pub fn vehicle_info(inp: &VehicleInputs) -> VehicleInfo {
         }
         None => {
             if let Some(c) = can.wheel_type {
+                // (named as a code, no size, never compared: the owner's pick above still wins, and is no
+                // disagreement with it)
+                wheel.add_words(Some(format!("Unknown wheel (CAN code {c})")), Can, Low);
                 unknown.push(UnknownCode {
                     field: "wheel",
                     source: Can,
@@ -1245,23 +1282,37 @@ pub fn vehicle_info(inp: &VehicleInputs) -> VehicleInfo {
             }
         }
     }
-    if let Some(r) = can_row(t, "GTW_tireType", can.tire_type) {
+    if unknown_wheel.is_none() {
+        if let Some(r) = can_row(t, "GTW_tireType", can.tire_type) {
+            wheel_in.add(
+                r.value.and_then(|v| v.parse().ok()),
+                Can,
+                Medium,
+                Some(format!("factory tyre {} (GTW_tireType)", r.label)),
+            );
+        }
+        wheel.add_words(api.wheel_type.clone(), TeslaApi, High);
         wheel_in.add(
-            r.value.and_then(|v| v.parse().ok()),
-            Can,
+            api.wheel_type.as_deref().and_then(inches_in),
+            TeslaApi,
             Medium,
-            Some(format!("factory tyre {} (GTW_tireType)", r.label)),
+            note("the size in the Tesla API's wheel name"),
         );
+        wheel.add_words(import.wheel_type.clone(), import_site, Medium);
+        wheel_in.add(import.wheel_type.as_deref().and_then(inches_in), import_site, Low, None);
     }
-    wheel.add_words(api.wheel_type.clone(), TeslaApi, High);
-    wheel_in.add(
-        api.wheel_type.as_deref().and_then(inches_in),
-        TeslaApi,
-        Medium,
-        note("the size in the Tesla API's wheel name"),
-    );
-    wheel.add_words(import.wheel_type.clone(), import_site, Medium);
-    wheel_in.add(import.wheel_type.as_deref().and_then(inches_in), import_site, Low, None);
+    // the wheel setting changing, as the car's logs have shown it: only to the code the car sends now
+    let wheel_changed = inp
+        .wheel_code
+        .filter(|w| Some(w.code) == can.wheel_type)
+        .and_then(|w| w.previous_code.filter(|p| *p != w.code).map(|p| (w, p)))
+        .map(|(w, p)| WheelChanged {
+            day: w.first_seen_day,
+            at_ms: u64::from(w.first_seen_day) * 86_400_000,
+            from_code: p,
+            from: can_row(t, "GTW_wheelType", Some(p)).map(|r| r.label.to_string()),
+            to_code: w.code,
+        });
     let wheel = wheel.resolve(&mut dis);
     let mut wheel_in_fact = wheel_in.resolve(&mut dis);
 
@@ -1544,6 +1595,7 @@ pub fn vehicle_info(inp: &VehicleInputs) -> VehicleInfo {
         wheel_in_from_wheel: picked_in.is_some(),
         wheel_choices,
         wheel_options_in,
+        wheel_changed,
         paint,
         roof,
         spoiler,

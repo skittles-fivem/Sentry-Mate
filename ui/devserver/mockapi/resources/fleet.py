@@ -495,7 +495,7 @@ def vehicle_info(meta, battery_setting="auto"):
     return dict(v, vin_prefix=vp or None, year_kind=yk,
                 trim_candidates=[], epa_name=None, epa_id=None, wheel_options_in=[], wheel_choices=choices,
                 wheel_in_from_wheel=from_wheel, disagreements=[],
-                unknown_codes=[], notes=[])
+                unknown_codes=[], notes=[], wheel_changed=None)
 
 
 def car_detail(req, cid=None):
@@ -520,6 +520,11 @@ def car_detail(req, cid=None):
     h = req.app.ds.history(cid)
     # when the server first knew the car: a day before its first data here
     it["created_ms"] = (h.first_ms if h is not None and h.first_ms else req.now - 400 * 86_400_000) - 86_400_000
+    # made-up: c1's wheel setting changed a few weeks ago (the server keeps the change per car, past the days it reads)
+    if cid == "c1" and v["wheel"]["source"] != "owner":
+        day = int(req.now) // 86_400_000 - 23
+        v["wheel_changed"] = {"day": day, "at_ms": day * 86_400_000, "from_code": 15, "from": "Induction 20 Black",
+                              "to_code": 17}
     return it
 
 

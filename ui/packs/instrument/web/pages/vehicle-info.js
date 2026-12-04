@@ -16,6 +16,7 @@ import { field, form } from '../core/form.js';
 import { openDialog } from '../core/dialog.js';
 import { flash } from '../core/flash.js';
 import { buildUrl } from '../shared/state.js';
+import { formatDate } from '../shared/time.js';
 
 const enc = encodeURIComponent;
 
@@ -148,6 +149,9 @@ export function vehicleInfoPanel(ctx) {
         v.trim_candidates?.length ? h('p', { class: 'vi-meta' }, h('span', { class: 'faint' }, 'The trim can be one of: '), v.trim_candidates.join(', ')) : null,
         v.epa_name ? h('p', { class: 'vi-meta' }, h('span', { class: 'faint' }, 'EPA listing: '), v.epa_name) : null,
         v.wheel_options_in?.length ? h('p', { class: 'vi-meta' }, h('span', { class: 'faint' }, 'Factory wheel sizes: '), v.wheel_options_in.map((x) => `${x} in`).join(', ')) : null,
+        // (the car's own wheel setting, set on its screen: bolting on other wheels alone does not change it)
+        v.wheel_changed ? h('p', { class: 'vi-meta vi-wheel-changed', title: 'The car\'s Wheels setting (GTW_wheelType), as its logs show it. It changes when the setting is changed on the car\'s screen, not when other wheels are fitted.' },
+          `Wheels setting changed on ${formatDate(v.wheel_changed.at_ms, 'UTC', { weekday: false })} (was ${v.wheel_changed.from || `CAN code ${v.wheel_changed.from_code}`})`) : null,
         unknownCodes.length ? h('p', { class: 'vi-meta' }, h('span', { class: 'faint' }, 'Codes the tables do not know (no value given for them): '),
           unknownCodes.map((u, i) => [i ? '; ' : '', `${LABEL[u.field] || u.field}: ${u.code} at ${u.at} (${FACT_SOURCE[u.source]?.[0] || u.source})`])) : null,
         (v.notes || []).map((n) => h('p', { class: 'vi-meta' }, n))));
