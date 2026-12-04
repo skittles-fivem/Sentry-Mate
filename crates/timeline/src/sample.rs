@@ -413,17 +413,19 @@ impl SampleBuilder {
             (Some(v), Some(a), stale) if v > 0.0 && a > 0.0 && stale != Some(1.0) => Some((v, a)),
             _ => None,
         };
-        // the AC line's figures only while something can be on it: not while the cable is out (the onboard charger,
-        // kept awake, sends a couple of volts of offset with no supply, as with keep accessory power on), and never a
-        // line under 10 V (a real one is about 100-277 V). A car plugged in with its charge complete still runs from
-        // the line: not charging alone does not clear it.
+        // the AC line's figures only while something can be on it: 0 while the cable is out (the onboard charger,
+        // kept awake, sends a couple of volts of offset with no supply, as with keep accessory power on), and 0 for a
+        // line under 10 V (a real one is about 100-277 V). 0, not nothing, so the Now and MQTT drop to 0 rather than
+        // keep the last plugged-in figure. A car plugged in with its charge complete still runs from the line: not
+        // charging alone does not clear it.
         let cable_out = num(Field::Cable).is_some_and(|v| v < 0.5);
         let (ac_v, ac_a) = if cable_out {
-            (None, None)
+            (Some(0.0), Some(0.0))
         } else {
-            let v = num(Field::AcVolts);
-            let live = v.is_none_or(|v| v >= AC_MIN_V);
-            (v.filter(|_| live), num(Field::AcAmps).filter(|_| live))
+            match num(Field::AcVolts) {
+                Some(v) if v < AC_MIN_V => (Some(0.0), Some(0.0)),
+                v => (v, num(Field::AcAmps)),
+            }
         };
         let (charger_voltage_v, charger_current_a) = match dc {
             Some((v, a)) => (Some(v), Some(a)),
@@ -933,7 +935,7 @@ mod tests {
     }
 
     #[test]
-    fn the_ac_lines_offset_with_the_cable_out_is_no_voltage() {
+    fn the_ac_lines_offset_with_the_cable_out_reads_0_volts() {
         // (cable: 2 connected, 1 not connected; volts, amps): the AC volts and amps the sample keeps
         let line = |cable: Option<f64>, v: f64, a: f64| {
             let mut b = SampleBuilder::new(dbc::Profile::Tesla3Y, SampleParams::default());
@@ -949,12 +951,13 @@ mod tests {
             assert_eq!(s[0].charging, Some(false));
             (s[0].charger_voltage_v, s[0].charger_current_a)
         };
-        // unplugged, the charger kept awake (keep accessory power on): its 2 V offset is no line
-        assert_eq!(line(Some(1.0), 2.0, 0.0), (None, None));
+        // unplugged, the charger kept awake (keep accessory power on): its 2 V offset is no line, read as 0 so the
+        // Now drops to 0 rather than keeping the last plugged-in figure
+        assert_eq!(line(Some(1.0), 2.0, 0.0), (Some(0.0), Some(0.0)));
         // the cable not known: still no line under 10 V
-        assert_eq!(line(None, 2.0, 0.0), (None, None));
+        assert_eq!(line(None, 2.0, 0.3), (Some(0.0), Some(0.0)));
         // unplugged, whatever the figure
-        assert_eq!(line(Some(1.0), 230.0, 0.4), (None, None));
+        assert_eq!(line(Some(1.0), 230.0, 0.4), (Some(0.0), Some(0.0)));
         // plugged in with the charge complete, or the cable not known: the car runs from the line
         assert_eq!(line(Some(2.0), 230.0, 0.4), (Some(230.0), Some(0.4)));
         assert_eq!(line(None, 240.0, 3.0), (Some(240.0), Some(3.0)));

@@ -3251,8 +3251,9 @@ const STILL_HOLDS_MS: u64 = 120_000;
 /// still (km/h): above a whole mph or two an input carries.
 pub(crate) const MOVING_KMH: f64 = 5.0;
 
-/// The values of a charge, cleared from the Now once the car is not charging (the charger's volts and amps stay:
-/// they read 0 then, at their own time).
+/// The values of a charge, cleared from the Now once the car is not charging. The charger's volts and amps stay: a
+/// car plugged in with its charge complete still runs from the line, and the CAN bus's sample reads both as 0 while
+/// the cable is out or the line is under 10 V, so the Now drops to 0 at their own time once the cable is pulled.
 const CHARGE_FIELDS: &[&str] = &[
     "charge_kind",
     "charge_power_kw",

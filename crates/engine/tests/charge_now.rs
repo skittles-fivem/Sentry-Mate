@@ -71,11 +71,25 @@ struct Charge {
     t0: u64,
     quiet: bool,
     upto: u64,
+    /// The minute from which the cable is out (CP_chargeCableState sent, NOT_CONNECTED from then, CONNECTED before):
+    /// the car stops charging and its charger, kept awake, sends a 2 V offset on the line.
+    unplug_from: Option<u64>,
 }
 
 impl Charge {
     fn new(to_go: f64, minutes_left: f64, t0: u64) -> Charge {
-        Charge { to_go, minutes_left, status: 3.0, amps: -27.5, soc: 25.0, limit: 90.0, t0, quiet: false, upto: 60 }
+        Charge {
+            to_go,
+            minutes_left,
+            status: 3.0,
+            amps: -27.5,
+            soc: 25.0,
+            limit: 90.0,
+            t0,
+            quiet: false,
+            upto: 60,
+            unplug_from: None,
+        }
     }
 }
 
@@ -91,13 +105,19 @@ fn minute(i: u64, c: &Charge) -> (String, Vec<u8>, Vec<u8>) {
             }
             continue;
         }
-        log += &frame(t, &[("BMS_uiChargeStatus", c.status)]);
+        let out = c.unplug_from.is_some_and(|m| i >= m);
+        if c.unplug_from.is_some() {
+            log += &frame(t, &[("CP_chargeCableState", if out { 1.0 } else { 2.0 })]);
+        }
+        // (unplugged: disconnected, nothing into the pack, the kept-awake charger's 2 V offset on the line)
+        let (status, amps, line_v, line_a) = if out { (0.0, 0.0, 2.0, 0.0) } else { (c.status, c.amps, 238.0, 16.0) };
+        log += &frame(t, &[("BMS_uiChargeStatus", status)]);
         // 11 kW into the pack
         // (0x132 is one frame: the pack's volts and amps and the car's own time to full)
         let pack =
-            [("BattVoltage132", 400.0), ("SmoothBattCurrent132", c.amps), ("ChargeHoursRemaining132", c.minutes_left)];
+            [("BattVoltage132", 400.0), ("SmoothBattCurrent132", amps), ("ChargeHoursRemaining132", c.minutes_left)];
         log += &frame(t + 1, &pack);
-        log += &frame(t + 2, &[("ChargeLineVoltage264", 238.0), ("ChargeLineCurrent264", 16.0)]);
+        log += &frame(t + 2, &[("ChargeLineVoltage264", line_v), ("ChargeLineCurrent264", line_a)]);
         log += &frame(t + 3, &[("SOCUI292", c.soc)]);
         log += &frame(t + 4, &[("UI_chargeTerminationPct", c.limit)]);
         log += &frame(t + 6, &[("BMS_nominalFullPackEnergy", 78.0)]);
@@ -305,6 +325,22 @@ fn a_car_that_does_not_charge_has_no_charge_figures_though_it_still_sends_a_time
         for k in ["added_kwh", "to_full_kwh", "to_full_min", "finish_ms", "target_pct", "to_full_basis"] {
             assert!(c[k].is_null(), "{k}: {c}");
         }
+    });
+}
+
+#[test]
+fn mqtts_charger_voltage_and_current_drop_to_0_once_the_cable_is_pulled() {
+    rt().block_on(async {
+        // three minutes charging at 238 V and 16 A, then three with the cable out and the charger's 2 V offset
+        let (k, now) = can_charge(Charge { unplug_from: Some(3), ..Charge::new(10.0, 30.0, lately()) }).await;
+        assert_eq!(json(&now.charge)["plugged"]["value"], false, "{}", json(&now.charge));
+        let car = k.db.car_for_key(KEY).unwrap().expect("a car for the key");
+        let n = tokio::task::block_in_place(|| query::now::published_now(&k.engine, car)).unwrap().expect("a Now");
+        let layout = mqtt::Layout::new(&mqtt::Settings::default()).unwrap();
+        let payload = |f| mqtt::render::field_payload(&layout, f, &n, None);
+        // not the last plugged-in 238 V and 16 A kept as current
+        assert_eq!(payload(mqtt::Field::ChargerVoltage).as_deref(), Some("0"));
+        assert_eq!(payload(mqtt::Field::ChargerCurrent).as_deref(), Some("0"));
     });
 }
 
