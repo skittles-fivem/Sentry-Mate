@@ -38,6 +38,14 @@ async fn put(store: &ingest::Store, judge: &ingest::Judge, name: &str, bytes: &[
 
 /// One made-up car, one day of light logs with trouble (a lost log, dropped frames, a pause), decoded.
 async fn seeded() -> Seeded {
+    let sc = synth::Scenario::new(7).days(1).rates(synth::Rates::Light).with_trouble(true);
+    let (from, to) = (sc.start_ms, sc.end_ms());
+    let logs = sc.logs().map(|l| (l.name.clone(), l.bytes.clone(), l.sidecar_bytes())).collect();
+    seeded_with(logs, from, to).await
+}
+
+/// One made-up car of the logs `(name, bytes, sidecar)` of `[from, to)`, decoded.
+async fn seeded_with(logs: Vec<(String, Vec<u8>, Vec<u8>)>, from: u64, to: u64) -> Seeded {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
@@ -48,11 +56,9 @@ async fn seeded() -> Seeded {
     let engine = Engine::new(db.clone(), store.clone(), engine::Options { workers: 2, ..engine::Options::default() });
     let judge = ingest::Judge::new(store.clone()).on_judged(engine.listener());
     engine.start().unwrap();
-    let sc = synth::Scenario::new(7).days(1).rates(synth::Rates::Light).with_trouble(true);
-    let (from, to) = (sc.start_ms, sc.end_ms());
-    for log in sc.logs() {
-        put(&store, &judge, &log.name, &log.bytes).await;
-        put(&store, &judge, &log.sidecar_name(), &log.sidecar_bytes()).await;
+    for (name, bytes, side) in logs {
+        put(&store, &judge, &name, &bytes).await;
+        put(&store, &judge, &format!("{name}.json"), &side).await;
     }
     engine.idle().await;
     let cars = engine::query::all_cars(&engine).unwrap();
@@ -121,28 +127,6 @@ async fn live_values_series_and_signals_of_a_decoded_day() {
     }
     for f in ["buses", "tyres_kpa", "awake_reasons"] {
         assert!(n[f].is_array(), "{f}: {n}");
-    }
-    // the reasons are read from the same values the flags show: a wake flag on while the car is parked or charging is
-    // a reason, and none is given while it drives or sleeps
-    let reasons: Vec<&str> = n["awake_reasons"].as_array().unwrap().iter().map(|r| r.as_str().unwrap()).collect();
-    let on = |f: &Value| f["value"] == json!(true);
-    if matches!(n["state"].as_str(), Some("parked" | "charging")) {
-        for flag in ["sentry", "user_present", "keep_warm", "accessory_power", "service_mode"] {
-            if on(&n["flags"][flag]) {
-                assert!(reasons.contains(&flag), "{flag} on, {reasons:?}: {n}");
-            }
-        }
-    } else {
-        assert!(reasons.is_empty(), "{reasons:?}: {n}");
-    }
-    // a car not plugged in, and not charging, has no charge line to show
-    if n["charge"]["plugged"]["value"] == json!(false)
-        && n["state"] != json!("charging")
-        && n["charge"]["status"]["value"] != json!("charging")
-    {
-        for f in ["power_kw", "volts_v", "amps_a"] {
-            assert!(n["charge"][f].is_null(), "{f}: {n}");
-        }
     }
     for f in ["flags", "charge", "software", "location"] {
         assert!(n[f].is_object(), "{f}: {n}");
@@ -605,4 +589,98 @@ async fn now_carries_the_bricks_of_the_stored_now() {
     assert!(v[4].is_null(), "no reading is null, never 0.0: {}", v[4]);
     assert_eq!(b["coolest_c"], json!({ "value": 24.0, "at_ms": t, "sensor": 3 }));
     assert!(b["warmest_c"].is_null(), "{b}");
+}
+
+/// A frame of the made-up car's bus (candump text) at `t_ms`, its signals `values` (all in one message) put in by the
+/// DBC.
+fn can_frame(t_ms: u64, values: &[(&str, f64)]) -> String {
+    let dbc = dbc::Profile::Tesla3Y.dbc();
+    let signal = |series: &str| dbc.messages.values().flat_map(|m| m.signals.iter()).find(|s| s.series == series);
+    let msg = &dbc.messages[&signal(values[0].0).unwrap().message_id];
+    let mut bytes = vec![0u8; msg.size as usize];
+    let mut put = |sig: &dbc::Signal, value: f64| {
+        let mut raw = ((value - sig.offset) / sig.factor).round() as i64;
+        if raw < 0 {
+            raw += 1i64 << sig.length;
+        }
+        let mut set = |bit: u32, i: u32| {
+            if (raw >> i) & 1 == 1 {
+                bytes[(bit >> 3) as usize] |= 1 << (bit & 7);
+            }
+        };
+        if sig.little {
+            for i in 0..sig.length {
+                set(sig.start + i, i);
+            }
+        } else {
+            let mut bit = sig.start;
+            for i in (0..sig.length).rev() {
+                set(bit, i);
+                bit = if bit & 7 == 0 { bit + 15 } else { bit - 1 };
+            }
+        }
+    };
+    for &(series, v) in values {
+        let sig = signal(series).unwrap();
+        if let (dbc::Mux::Value(m), Some(i)) = (sig.mux, msg.mux) {
+            put(&msg.signals[i], m as f64);
+        }
+        put(sig, v);
+    }
+    let iface = if msg.bus == "VehicleBus" { "can0" } else { "can1" };
+    let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+    format!("({}.{:06}) {iface} {:03X}#{hex}\n", t_ms / 1000, (t_ms % 1000) * 1000, msg.id)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parked_car_with_sentry_and_keep_warm_on_and_its_cable_out_is_kept_awake_by_both_with_no_charge_line() {
+    // three minutes parked, ending about now: Sentry and the battery's keep-warm on, the cable out and the onboard
+    // charger, kept awake, sending its 2 V offset on the AC line
+    let key = "c0ffeeparked";
+    let wall = u64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    let t0 = wall.unwrap() - 3 * 60_000 - 5_000;
+    let mut logs = Vec::new();
+    for i in 0..3u64 {
+        let start = t0 + i * 60_000;
+        let mut log = String::from("# canbridge v1 app=test\n");
+        for k in 0..60u64 {
+            let t = start + 10 + k * 1000;
+            log += &can_frame(t, &[("DI_gear", 1.0)]);
+            log += &can_frame(t + 1, &[("DI_vehicleSpeed", 0.0)]);
+            log += &can_frame(t + 2, &[("BattVoltage132", 400.0), ("SmoothBattCurrent132", 0.5)]);
+            log += &can_frame(t + 3, &[("BMS_uiChargeStatus", 0.0), ("BMS_keepWarmRequest", 1.0)]);
+            log += &can_frame(t + 4, &[("UIsentryMode284", 1.0)]);
+            // (CP_chargeCableState 1: CHARGE_CABLE_NOT_CONNECTED)
+            log += &can_frame(t + 5, &[("CP_chargeCableState", 1.0)]);
+            log += &can_frame(t + 6, &[("ChargeLineVoltage264", 2.0), ("ChargeLineCurrent264", 0.0)]);
+            log += &can_frame(t + 7, &[("SOCUI292", 70.0)]);
+        }
+        let name = format!("{key}_{}_{}.log.xz", synth::utc_stamp(start), i + 1);
+        let side = json!({
+            "format": "canbridge-candump-xz/1",
+            "start_wall_ms": start,
+            "end_wall_ms": start + 60_000,
+            "closed_because": "rotate",
+        });
+        logs.push((name, synth::xz::pack(log.as_bytes(), 1).unwrap(), serde_json::to_vec(&side).unwrap()));
+    }
+    let k = seeded_with(logs, t0, t0 + 3 * 60_000).await;
+    let (car, from, to) = (k.car.clone(), k.from, k.to);
+    let mut admin = k.s.admin().await;
+
+    let n = ok(&mut admin, &format!("/api/v1/cars/{car}/now")).await;
+    assert_eq!(n["state"], json!("parked"), "{n}");
+    // the reasons are read from the same values the flags show
+    assert_eq!(n["flags"]["sentry"]["value"], json!(true), "{n}");
+    assert_eq!(n["flags"]["keep_warm"]["value"], json!(true), "{n}");
+    assert_eq!(n["awake_reasons"], json!(["sentry", "keep_warm"]), "{n}");
+    // not plugged in, not charging: no charge line to show, whatever the charger sends
+    assert_eq!(n["charge"]["plugged"]["value"], json!(false), "{n}");
+    for f in ["power_kw", "volts_v", "amps_a"] {
+        assert!(n["charge"][f].is_null(), "{f}: {n}");
+    }
+    // the awake span going on now has the same reasons
+    let spans =
+        ok(&mut admin, &format!("/api/v1/cars/{car}/awake-reasons?from_ms={}&to_ms={}", from, to + 60_000)).await;
+    assert_eq!(spans["items"][0]["reasons"], json!(["sentry", "keep_warm"]), "{spans}");
 }
