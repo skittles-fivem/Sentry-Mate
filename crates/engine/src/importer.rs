@@ -59,6 +59,18 @@ pub enum Match {
 /// Stand-in car ids of the lots an import holds (far above any real car's).
 const HOLD_BASE: CarId = 0xFE00_0000;
 
+/// Told of each car an import makes (the car of the file it is for, by its id in the file; the car made) before any row
+/// goes on it, so the import's job can keep it: a run cut part way and started again goes on with that car rather than
+/// make another beside it. An error ends the import before any row goes on the car.
+#[derive(Clone)]
+pub struct MadeHook(pub Arc<dyn Fn(i64, CarId) -> std::result::Result<(), String> + Send + Sync>);
+
+impl std::fmt::Debug for MadeHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MadeHook")
+    }
+}
+
 /// Stores an import's rows in the engine's db.
 pub struct DbSink<'a> {
     engine: &'a Engine,
@@ -96,6 +108,8 @@ pub struct DbSink<'a> {
     /// Once set, the import ends before its next batch of rows (what it stored stays: a run again replaces it, as
     /// every row keeps its id).
     pub stop: Option<Arc<AtomicBool>>,
+    /// Told of each car made, before any row goes on it.
+    pub on_made: Option<MadeHook>,
 }
 
 impl<'a> DbSink<'a> {
@@ -119,6 +133,7 @@ impl<'a> DbSink<'a> {
             lots: HashMap::new(),
             held: Vec::new(),
             stop: None,
+            on_made: None,
         }
     }
 
@@ -287,6 +302,10 @@ impl DbSink<'_> {
                     self.by_prefix.entry(format!("{p}/{}", tag.as_deref().unwrap_or(""))).or_insert(root);
                 }
                 self.engine.emit(Event::Fleet { car: c.id, change: "added", name: Some(name) });
+                // kept by the job before any row goes on the car: a run cut part way goes on with it when started again
+                if let Some(h) = &self.on_made {
+                    (h.0)(root, c.id).map_err(err)?;
+                }
                 c.id
             }
         };

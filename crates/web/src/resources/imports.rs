@@ -287,6 +287,10 @@ struct Job {
     /// ([`replay`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     went: BTreeMap<i64, model::CarId>,
+    /// The cars a run made for cars of the file matched as `new` (by their id in the file), kept as each is made: a
+    /// run cut part way and started again puts their rows on the same car rather than make another. Not in the view.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    made: BTreeMap<i64, model::CarId>,
 }
 
 /// The version of TeslaFi's matching (whole VINs; rows without a VIN only where they plainly carry on): a done import
@@ -582,6 +586,7 @@ async fn create(
             holds: Vec::new(),
             rehomed: REHOME_VERSION,
             went: BTreeMap::new(),
+            made: BTreeMap::new(),
         };
         save(app, &j)?;
         st.jobs.insert(j.id.clone(), j.clone());
@@ -1438,7 +1443,10 @@ async fn start(
                 Some("leave_out") => m.leave_out.push(c.car.tm_car),
                 Some(NEEDS_CAR) => m.hold.push(c.car.tm_car),
                 Some("new") => {
-                    m.to.insert(c.car.tm_car, None);
+                    // the car an earlier run of this import made (cut part way): its rows go on it again, not on
+                    // another new car
+                    let made = j.made.get(&c.car.tm_car).copied().filter(|id| app.car_exists(*id));
+                    m.to.insert(c.car.tm_car, made);
                 }
                 Some(car) => {
                     let id = crate::ids::parse_car(car).filter(|c| app.car_exists(*c)).ok_or_else(|| {
@@ -1473,6 +1481,14 @@ async fn start(
         let parts = j.parts();
         // (ended between two batches of rows too, not only at its next read: a TeslaFi run reads its whole file first)
         m.stop = Some(live.stop.clone());
+        // each car made kept in the job at once, before any row goes on it (a discarded job keeps nothing)
+        let (app3, id3, all3) = (app.clone(), j.id.clone(), all2.clone());
+        m.on_made = Some(im::MadeHook(Arc::new(move |tm_car, car| {
+            let mut st = all3.lock();
+            let Some(j) = st.jobs.get_mut(&id3) else { return Ok(()) };
+            j.made.insert(tm_car, car);
+            save(&app3, j).map_err(|e| e.message)
+        })));
         tokio::task::spawn_blocking(move || {
             let mut open = im::counted(opener(&app2, &id2), live.read.clone(), live.stop.clone());
             let pairs: Vec<(BackupCar, Value)> =

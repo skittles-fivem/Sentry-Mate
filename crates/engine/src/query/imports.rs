@@ -9,6 +9,7 @@
 
 use super::{QResult, QueryError};
 use crate::Engine;
+pub use crate::importer::MadeHook;
 use crate::importer::{DbSink, Match, import_state};
 use import::{Batch, CarReport, Report, SinkError, Table, Target, TmCar};
 use model::CarId;
@@ -73,6 +74,8 @@ pub struct Matches {
     /// The run's stop: once set, a run ends before its next batch of rows, not only at its next read (a TeslaFi run
     /// reads its whole file before it writes).
     pub stop: Option<Arc<AtomicBool>>,
+    /// Told of each car the run makes (a car matched `None`), before any row goes on it.
+    pub on_made: Option<MadeHook>,
 }
 
 impl Matches {
@@ -89,6 +92,7 @@ impl Matches {
         sink.joins = self.joins.clone();
         sink.hold_import = self.hold_import.clone();
         sink.stop = self.stop.clone();
+        sink.on_made = self.on_made.clone();
     }
 }
 
