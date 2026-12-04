@@ -1258,24 +1258,43 @@ async fn discard(State(app): State<AppState>, Admin(v): Admin, Path(id): Path<St
     Ok(Json(json!({ "deleted": true, "id": id, "status": status })))
 }
 
+/// The car an earlier run of this import made for the imported car `tm` (cut part way), while that car is here: the
+/// cut run's rows are on it whatever the imported car is matched to now.
+fn made_car(app: &AppState, j: &Job, tm: i64) -> Option<model::CarId> {
+    j.made.get(&tm).copied().filter(|id| app.car_exists(*id))
+}
+
+/// The car here an imported car is matched to, as an id (not `new`, left out or held).
+fn matched_car(m: Option<&str>) -> Option<&str> {
+    m.filter(|m| !matches!(*m, "new" | "leave_out" | WITH | NEEDS_CAR))
+}
+
 /// The car here two imported cars go on, `(car, first, second)`, if any (one car here takes at most one imported
-/// car; rows that need a car may go to one that has another's). A car matched `new` goes on the car an earlier run of
-/// this import made for it (cut part way), while that car is here: it claims that car as a match to it would.
+/// car; rows that need a car may go to one that has another's). The car an earlier run of this import made for an
+/// imported car (cut part way) holds some of its rows, so that imported car claims it as a match to it would, whatever
+/// it is matched to now (`new`, that car, or left out).
 fn twice_matched(app: &AppState, j: &Job) -> Option<(String, i64, i64)> {
     let mut seen: HashMap<String, i64> = HashMap::new();
     for c in j.cars.iter().filter(|c| !c.car.needs_car) {
-        let to = match c.matched.as_deref() {
-            Some("new") => j.made.get(&c.car.tm_car).copied().filter(|id| app.car_exists(*id)).map(crate::ids::car),
-            Some(m) if !matches!(m, "leave_out" | WITH | NEEDS_CAR) => Some(m.to_string()),
-            _ => None,
-        };
-        if let Some(m) = to
-            && let Some(other) = seen.insert(m.clone(), c.car.tm_car)
-        {
-            return Some((m, other, c.car.tm_car));
+        let made = made_car(app, j, c.car.tm_car).map(crate::ids::car);
+        let to = matched_car(c.matched.as_deref()).filter(|m| made.as_deref() != Some(*m)).map(str::to_string);
+        for m in made.into_iter().chain(to) {
+            if let Some(other) = seen.insert(m.clone(), c.car.tm_car) {
+                return Some((m, other, c.car.tm_car));
+            }
         }
     }
     None
+}
+
+/// An imported car an earlier run of this import made a car for (cut part way) but now matched to another car here,
+/// `(imported car, made car, matched car)`, if any: its rows would be on both cars.
+fn made_elsewhere(app: &AppState, j: &Job) -> Option<(i64, String, String)> {
+    j.cars.iter().filter(|c| !c.car.needs_car).find_map(|c| {
+        let made = crate::ids::car(made_car(app, j, c.car.tm_car)?);
+        let to = matched_car(c.matched.as_deref()).filter(|m| *m != made)?;
+        Some((c.car.tm_car, made, to.to_string()))
+    })
 }
 
 fn car_rows(j: &Job) -> Vec<Value> {
@@ -1405,6 +1424,14 @@ async fn match_cars(
                 &format!("Car {m} is already matched to imported car {other}."),
             ));
         }
+        // an imported car whose cut run made its car goes on that car again (or is left out), never on a second one
+        if let Some((tm, made, _)) = made_elsewhere(app, &j) {
+            let i = wanted.iter().position(|(t, _)| *t == tm).unwrap_or(0);
+            return Err(ApiError::invalid(
+                &format!("items.{i}.match"),
+                &format!("Imported car {tm} already has rows on car {made}, made by a stopped run: match it new or leave it out."),
+            ));
+        }
         save(app, &j)?;
         all.lock().jobs.insert(j.id.clone(), j.clone());
         Ok(json!({ "import": j.id, "items": car_rows(&j), "next": null }))
@@ -1482,6 +1509,15 @@ async fn start(
                 format!("Car {m} is matched to imported cars {other} and {tm}: match each to a car of its own."),
             ));
         }
+        if let Some((tm, made, to)) = made_elsewhere(app, &j) {
+            return Err(ApiError::conflict(
+                "cars_unmatched",
+                format!(
+                    "Imported car {tm} is matched to car {to} but already has rows on car {made}, made by a stopped \
+                     run: match it new or leave it out."
+                ),
+            ));
+        }
         let mut m = im::Matches { hold_import: Some(j.id.clone()), ..im::Matches::default() };
         for c in &j.cars {
             if let Some(to) = c.car.joins.filter(|_| c.matched.as_deref() == Some(WITH)) {
@@ -1494,8 +1530,7 @@ async fn start(
                 Some("new") => {
                     // the car an earlier run of this import made (cut part way): its rows go on it again, not on
                     // another new car (no other car of the file is matched to it: `twice_matched`)
-                    let made = j.made.get(&c.car.tm_car).copied().filter(|id| app.car_exists(*id));
-                    m.to.insert(c.car.tm_car, made);
+                    m.to.insert(c.car.tm_car, made_car(app, &j, c.car.tm_car));
                 }
                 Some(car) => {
                     let id = crate::ids::parse_car(car).filter(|c| app.car_exists(*c)).ok_or_else(|| {

@@ -566,16 +566,9 @@ async fn a_discarded_import_whose_thread_still_runs_counts_as_running_until_it_e
     assert_eq!(k.imports.running(), 0, "its thread ended");
 }
 
-/// A run cut by a stop after it made the car of the backup's car matched `new`: that car is the one its next run
-/// goes on, so no other car of the backup may be matched to it (two backup cars never land on one car).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_car_a_cut_run_made_takes_no_other_car_of_the_backup() {
-    let k = kit().await;
-    let mut admin = k.s.admin().await;
-    let id = ready_to_start(&mut admin).await;
-    let cars = admin.get(&format!("/api/v1/imports/{id}/cars")).await.json();
-    let here = format!("c{}", k.car);
-    let three = cars["items"].as_array().unwrap().iter().find(|c| c["match"] == here).unwrap()["tm_car"].clone();
+/// Starts the ready import `id` and stops it once its run made the car of the backup's car matched `new`, then
+/// forgets the jobs (as after a restart, the cut job is ready again): the car the run made.
+async fn cut_once_made(k: &Kit, admin: &mut Client, id: &str) -> CarId {
     // each batch waits a second: the stop lands once the new car is made
     k.engine.import_batch_pause_for_tests(1000);
     let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
@@ -601,6 +594,28 @@ async fn the_car_a_cut_run_made_takes_no_other_car_of_the_backup() {
     // as after a restart: the cut job is ready again
     k.imports.forget_jobs();
     assert_eq!(admin.get(&format!("/api/v1/imports/{id}")).await.json()["status"], "ready");
+    made
+}
+
+/// The backup's car matched to the car here and its car matched `new`, `(here, new)`, as TeslaMate car numbers.
+async fn here_and_new(k: &Kit, admin: &mut Client, id: &str) -> (Value, Value) {
+    let cars = admin.get(&format!("/api/v1/imports/{id}/cars")).await.json();
+    let items = cars["items"].as_array().unwrap();
+    let here = format!("c{}", k.car);
+    let pick = |m: &str| items.iter().find(|c| c["match"] == m).unwrap()["tm_car"].clone();
+    (pick(&here), pick("new"))
+}
+
+/// A run cut by a stop after it made the car of the backup's car matched `new`: that car is the one its next run
+/// goes on, so no other car of the backup may be matched to it (two backup cars never land on one car).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_car_a_cut_run_made_takes_no_other_car_of_the_backup() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let id = ready_to_start(&mut admin).await;
+    let here = format!("c{}", k.car);
+    let (three, _) = here_and_new(&k, &mut admin, &id).await;
+    let made = cut_once_made(&k, &mut admin, &id).await;
     let r = admin
         .put(
             &format!("/api/v1/imports/{id}/cars"),
@@ -621,6 +636,48 @@ async fn the_car_a_cut_run_made_takes_no_other_car_of_the_backup() {
         let drives = admin.get(&format!("/api/v1/cars/{car}/drives?source=teslamate")).await;
         assert!(!drives.json()["items"].as_array().unwrap().is_empty(), "{car}: {}", drives.text());
     }
+}
+
+/// The car a cut run made holds some rows of the backup's car it was made for, whatever that car is matched to
+/// later: left out, it still takes no other car of the backup, and it can't be matched to a second car here (its rows
+/// would then be on both).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_car_a_cut_run_made_stays_claimed_when_its_backup_car_is_matched_again() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let id = ready_to_start(&mut admin).await;
+    let here = format!("c{}", k.car);
+    let (three, new) = here_and_new(&k, &mut admin, &id).await;
+    let made = cut_once_made(&k, &mut admin, &id).await;
+    let put = |items: Value| (format!("/api/v1/imports/{id}/cars"), json!({ "items": items }));
+    // left out and the other car moved onto the made car at once
+    let (p, b) =
+        put(json!([{ "tm_car": new, "match": "leave_out" }, { "tm_car": three, "match": format!("c{made}") }]));
+    let r = admin.put(&p, b).await;
+    assert_eq!((r.status, r.code()), (422, Some("invalid".into())), "{}", r.text());
+    // the new car moved onto a second car here
+    let (p, b) = put(json!([{ "tm_car": three, "match": "leave_out" }, { "tm_car": new, "match": here }]));
+    let r = admin.put(&p, b).await;
+    assert_eq!((r.status, r.code()), (422, Some("invalid".into())), "{}", r.text());
+    // left out first, then the other car onto the made car
+    let (p, b) = put(json!([{ "tm_car": new, "match": "leave_out" }]));
+    let r = admin.put(&p, b).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let (p, b) = put(json!([{ "tm_car": three, "match": format!("c{made}") }]));
+    let r = admin.put(&p, b).await;
+    assert_eq!((r.status, r.code()), (422, Some("invalid".into())), "{}", r.text());
+    // matched to the car it made, as `new` would
+    let (p, b) = put(json!([{ "tm_car": new, "match": format!("c{made}") }]));
+    let r = admin.put(&p, b).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    wait_for(&mut admin, &id, "done").await;
+    let mut all = engine::query::all_cars(&k.engine).unwrap();
+    all.sort_unstable();
+    let mut want = vec![k.car, made];
+    want.sort_unstable();
+    assert_eq!(all, want);
 }
 
 /// A stop that lands once a run's last batch is written (its end not yet): the run is saved `done` with its report,
