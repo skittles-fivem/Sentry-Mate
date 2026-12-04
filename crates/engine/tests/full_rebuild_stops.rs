@@ -2398,6 +2398,75 @@ fn a_source_order_saved_between_two_slices_of_a_job_has_its_window_planned_again
     });
 }
 
+/// A job building a long window of the car's API data, and after each of its slices a piece of the car's logs'
+/// windows built inside the window by its lane (a span noted there, as live data steadily comes: the Tesla API's
+/// builds, every half minute, do the same to a long window of the logs): each piece gives the window's rest another
+/// stamp, but the window is planned again only a few times in all (KEEP_AFTER and a couple more), never once a slice
+/// (each plan reading all of the window again).
+#[test]
+fn pieces_of_the_other_note_built_steadily_inside_a_long_window_have_it_planned_a_few_times_at_most() {
+    use std::sync::atomic::AtomicBool;
+    const H: u64 = 3_600_000;
+    let rt = rt();
+    rt.block_on(async {
+        // (slices of eight hours: a dozen or so over the four days)
+        let k = kit_with(Options { workers: 2, noted_slice_ms: 8 * H, ..Options::default() });
+        let car = four_days_noted(&k, |j| j < 6).await;
+        let e = k.engine.clone();
+        // (the job's pieces; the lane's built after each; a hook under way, the lane's own pieces left alone)
+        let (slices, lane, busy) =
+            (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+        let (e2, s2, l2, b2, db) = (e.clone(), slices.clone(), lane.clone(), busy.clone(), k.db.clone());
+        e.noted_piece_hook_for_tests(Some(Arc::new(move |c| {
+            if b2.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            s2.fetch_add(1, Ordering::SeqCst);
+            // a minute of the car's third day noted as its logs' window to rebuild, which its lane builds now
+            let dirty = format!("car/{c}/dirty");
+            let span = [(T0_MS + 60 * H, T0_MS + 60 * H + 60_000)];
+            db.kv().put("engine", &dirty, &serde_json::to_vec(&span).unwrap()).unwrap();
+            let pieces = e2.noted_spans_for_tests();
+            e2.lane_dirty_for_tests(c);
+            let began = std::time::Instant::now();
+            loop {
+                let left: Vec<(u64, u64)> = db
+                    .kv()
+                    .get("engine", &dirty)
+                    .unwrap()
+                    .map_or_else(Vec::new, |v| serde_json::from_slice(&v).unwrap());
+                if left.is_empty() && e2.noted_spans_for_tests() > pieces {
+                    break;
+                }
+                assert!(began.elapsed() < std::time::Duration::from_secs(60), "the lane never built its window");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            l2.fetch_add(1, Ordering::SeqCst);
+            b2.store(false, Ordering::SeqCst);
+        })));
+        e.window_plans_for_tests(car);
+        e.api_build_for_tests(car);
+        e.idle().await;
+        e.noted_piece_hook_for_tests(None);
+        let (slices, lane) = (slices.load(Ordering::SeqCst), lane.load(Ordering::SeqCst));
+        let plans = e.window_plans_for_tests(car);
+        assert!(slices >= 6, "the window was built in {slices} pieces");
+        assert_eq!(lane, slices, "the lane did not build a piece after each slice");
+        let start = plans.first().expect("the window was planned").0;
+        assert!(start < T0_MS + H, "the window starts at {start}");
+        assert!(plans.iter().all(|p| p.0 == start), "the rest of the window was planned on its own: {plans:?}");
+        // (KEEP_AFTER, and a couple more for builds inside the window)
+        assert!(
+            plans.len() <= 5 && (plans.len() as u64) < slices,
+            "planned {} times over {slices} slices: {plans:?}",
+            plans.len()
+        );
+        assert!(api_noted(&k, car).is_empty(), "the note was left");
+        assert!(api_going(&k, car).is_empty(), "the window was left noted as going");
+        assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+    });
+}
+
 /// The rest of a long noted window kept by an older version (its entry with no stamp, [`api_going`]) reads, and is
 /// built as the window's, planned again over all of it from its start, as the window built whole.
 #[test]
@@ -2425,7 +2494,7 @@ fn the_rest_of_a_long_noted_window_kept_with_no_stamp_is_planned_again_and_built
         e.idle().await;
         let start = e.window_plans_for_tests(car).first().expect("the window was planned").0;
         let going = api_going(&k, car);
-        assert!(going.len() == 1 && going[0].len() == 4, "the window's rest is not noted with its stamp: {going:?}");
+        assert!(going.len() == 1 && going[0].len() == 5, "the window's rest is not noted with its stamps: {going:?}");
         // (as an older version kept it: start, end, where the rest starts)
         let old: Vec<Vec<u64>> = going.iter().map(|g| g[..3].to_vec()).collect();
         let key = format!("car/{car}/api_dirty_going");
