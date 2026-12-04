@@ -566,6 +566,63 @@ async fn a_discarded_import_whose_thread_still_runs_counts_as_running_until_it_e
     assert_eq!(k.imports.running(), 0, "its thread ended");
 }
 
+/// A run cut by a stop after it made the car of the backup's car matched `new`: that car is the one its next run
+/// goes on, so no other car of the backup may be matched to it (two backup cars never land on one car).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_car_a_cut_run_made_takes_no_other_car_of_the_backup() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let id = ready_to_start(&mut admin).await;
+    let cars = admin.get(&format!("/api/v1/imports/{id}/cars")).await.json();
+    let here = format!("c{}", k.car);
+    let three = cars["items"].as_array().unwrap().iter().find(|c| c["match"] == here).unwrap()["tm_car"].clone();
+    // each batch waits a second: the stop lands once the new car is made
+    k.engine.import_batch_pause_for_tests(1000);
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let mut made = None;
+    for _ in 0..600 {
+        made = engine::query::all_cars(&k.engine).unwrap().into_iter().find(|c| *c != k.car);
+        if made.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let made = made.expect("the run made no car");
+    assert_eq!(k.imports.stop_all(), 1);
+    for _ in 0..200 {
+        if k.imports.running() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(k.imports.running(), 0, "the run stopped");
+    k.engine.import_batch_pause_for_tests(0);
+    // as after a restart: the cut job is ready again
+    k.imports.forget_jobs();
+    assert_eq!(admin.get(&format!("/api/v1/imports/{id}")).await.json()["status"], "ready");
+    let r = admin
+        .put(
+            &format!("/api/v1/imports/{id}/cars"),
+            json!({ "items": [{ "tm_car": three, "match": format!("c{made}") }] }),
+        )
+        .await;
+    assert_eq!((r.status, r.code()), (422, Some("invalid".into())), "{}", r.text());
+    // the run again goes on as matched: the car here and the car it made, no third car
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    wait_for(&mut admin, &id, "done").await;
+    let mut all = engine::query::all_cars(&k.engine).unwrap();
+    all.sort_unstable();
+    let mut want = vec![k.car, made];
+    want.sort_unstable();
+    assert_eq!(all, want);
+    for car in [here, format!("c{made}")] {
+        let drives = admin.get(&format!("/api/v1/cars/{car}/drives?source=teslamate")).await;
+        assert!(!drives.json()["items"].as_array().unwrap().is_empty(), "{car}: {}", drives.text());
+    }
+}
+
 /// A backup named in capitals (`BACKUP.SQL.GZ`, as some systems name files) is said to be gzip from its name, as a
 /// lower-case one is.
 #[tokio::test(flavor = "multi_thread")]

@@ -1258,6 +1258,26 @@ async fn discard(State(app): State<AppState>, Admin(v): Admin, Path(id): Path<St
     Ok(Json(json!({ "deleted": true, "id": id, "status": status })))
 }
 
+/// The car here two imported cars go on, `(car, first, second)`, if any (one car here takes at most one imported
+/// car; rows that need a car may go to one that has another's). A car matched `new` goes on the car an earlier run of
+/// this import made for it (cut part way), while that car is here: it claims that car as a match to it would.
+fn twice_matched(app: &AppState, j: &Job) -> Option<(String, i64, i64)> {
+    let mut seen: HashMap<String, i64> = HashMap::new();
+    for c in j.cars.iter().filter(|c| !c.car.needs_car) {
+        let to = match c.matched.as_deref() {
+            Some("new") => j.made.get(&c.car.tm_car).copied().filter(|id| app.car_exists(*id)).map(crate::ids::car),
+            Some(m) if !matches!(m, "leave_out" | WITH | NEEDS_CAR) => Some(m.to_string()),
+            _ => None,
+        };
+        if let Some(m) = to
+            && let Some(other) = seen.insert(m.clone(), c.car.tm_car)
+        {
+            return Some((m, other, c.car.tm_car));
+        }
+    }
+    None
+}
+
 fn car_rows(j: &Job) -> Vec<Value> {
     j.cars
         .iter()
@@ -1378,17 +1398,12 @@ async fn match_cars(
             }
         }
         // one car here takes at most one imported car (rows that need a car may go to one that has another's)
-        let mut seen: HashMap<&str, i64> = HashMap::new();
-        for c in j.cars.iter().filter(|c| !c.car.needs_car) {
-            if let Some(m) = c.matched.as_deref().filter(|m| !matches!(*m, "new" | "leave_out" | WITH | NEEDS_CAR))
-                && let Some(other) = seen.insert(m, c.car.tm_car)
-            {
-                let i = wanted.iter().position(|(t, _)| *t == c.car.tm_car || *t == other).unwrap_or(0);
-                return Err(ApiError::invalid(
-                    &format!("items.{i}.match"),
-                    &format!("Car {m} is already matched to imported car {other}."),
-                ));
-            }
+        if let Some((m, other, tm)) = twice_matched(app, &j) {
+            let i = wanted.iter().position(|(t, _)| *t == tm || *t == other).unwrap_or(0);
+            return Err(ApiError::invalid(
+                &format!("items.{i}.match"),
+                &format!("Car {m} is already matched to imported car {other}."),
+            ));
         }
         save(app, &j)?;
         all.lock().jobs.insert(j.id.clone(), j.clone());
@@ -1461,19 +1476,11 @@ async fn start(
         }
         // one car here takes at most one imported car (as PUT /cars checks: a job matched before, or by an older
         // server's suggestion, is checked again here)
-        let mut seen: HashMap<&str, i64> = HashMap::new();
-        for c in j.cars.iter().filter(|c| !c.car.needs_car) {
-            if let Some(m) = c.matched.as_deref().filter(|m| !matches!(*m, "new" | "leave_out" | WITH | NEEDS_CAR))
-                && let Some(other) = seen.insert(m, c.car.tm_car)
-            {
-                return Err(ApiError::conflict(
-                    "cars_unmatched",
-                    format!(
-                        "Car {m} is matched to imported cars {other} and {}: match each to a car of its own.",
-                        c.car.tm_car
-                    ),
-                ));
-            }
+        if let Some((m, other, tm)) = twice_matched(app, &j) {
+            return Err(ApiError::conflict(
+                "cars_unmatched",
+                format!("Car {m} is matched to imported cars {other} and {tm}: match each to a car of its own."),
+            ));
         }
         let mut m = im::Matches { hold_import: Some(j.id.clone()), ..im::Matches::default() };
         for c in &j.cars {
@@ -1486,7 +1493,7 @@ async fn start(
                 Some(NEEDS_CAR) => m.hold.push(c.car.tm_car),
                 Some("new") => {
                     // the car an earlier run of this import made (cut part way): its rows go on it again, not on
-                    // another new car
+                    // another new car (no other car of the file is matched to it: `twice_matched`)
                     let made = j.made.get(&c.car.tm_car).copied().filter(|id| app.car_exists(*id));
                     m.to.insert(c.car.tm_car, made);
                 }
