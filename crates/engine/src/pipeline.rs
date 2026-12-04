@@ -2229,10 +2229,15 @@ impl Engine {
             // updates stored before an install's fingerprint changes were one update are found again
             self.fw_regroup(car)?;
         }
-        // keys taken from the car that a crash, a restart or an error stopped part way: carried on
-        self.finish_dropped_keys(car, false)?;
+        // keys taken from the car that a crash, a restart or an error stopped part way: carried on, and the windows
+        // that notes rebuilt; a failure there asks for another look a little later, as the lane's look does, so a look
+        // tried again that fails again asks for the next (the chain of [`Engine::reconcile_later`] goes on while the
+        // failure lasts, each wait twice the last, with no full rebuild running too): the keys' drives, charges and
+        // positions are never left shown until a restart
+        self.finish_dropped_keys(car, false)
+            .and_then(|()| self.rebuild_dirty(car))
+            .inspect_err(|_| self.reconcile_later(car))?;
         self.look_retry_ok(car);
-        self.rebuild_dirty(car)?;
         let mut todo: Vec<(u64, String, String, ingest::judge::Record)> = Vec::new();
         for key in &c.vehicle_keys {
             let book = rt.block_on(self.inner.judge.book(key));

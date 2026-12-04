@@ -2254,6 +2254,42 @@ fn looks_tried_again_after_a_lasting_failure_are_one_per_car_each_waiting_longer
     });
 }
 
+/// A look at a car with no full rebuild running fails to carry on the keys taken from it (a failure that lasts, as a
+/// damaged record gives): it asks for a look a little later, and that look, failing again, asks for the next, each
+/// waiting twice as long, never ending the chain after one try (the key's drives and positions would stay shown until
+/// a restart); once the failure is over, the look waiting goes through and nothing is left waiting.
+#[test]
+fn a_look_tried_again_that_fails_with_no_full_rebuild_asks_for_the_next() {
+    rt().block_on(async {
+        let k = kit_with(Options { workers: 2, ..Options::default() });
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.look_fail_for_tests(true);
+        let failures = e.stats().failures;
+        let asked = Instant::now();
+        assert!(tokio::task::block_in_place(|| e.reconcile_car_for_tests(car)).is_err(), "the test's failure");
+        assert_eq!(e.look_retry_for_tests(car), Some((true, Duration::from_secs(10))), "no look asked for again");
+        // the look five seconds later fails again: it asks for the next, ten seconds later
+        tokio::time::sleep(Duration::from_millis(7_500).saturating_sub(asked.elapsed())).await;
+        assert_eq!(e.stats().failures - failures, 1, "not one look tried again: {:?}", e.stats().last_error);
+        assert_eq!(
+            e.look_retry_for_tests(car),
+            Some((true, Duration::from_secs(20))),
+            "the look tried again failed and asked for none after it"
+        );
+        // and that one, failing again, the next, twenty seconds later
+        tokio::time::sleep(Duration::from_millis(17_500).saturating_sub(asked.elapsed())).await;
+        assert_eq!(e.stats().failures - failures, 2, "{:?}", e.stats().last_error);
+        assert_eq!(e.look_retry_for_tests(car), Some((true, Duration::from_secs(40))));
+        // the failure over: the look waiting goes through, and nothing is left waiting
+        e.look_fail_for_tests(false);
+        e.idle().await;
+        assert_eq!(e.look_retry_for_tests(car), None);
+        assert_eq!(e.stats().failures - failures, 2, "{:?}", e.stats().last_error);
+    });
+}
+
 /// A build of the car's stored API data whose piece takes long (here one that would take ten minutes, the car held)
 /// and no full rebuild: a new log that comes meanwhile has the car, the piece given up unwritten and begun again
 /// after it; the API data is built in all the same.
