@@ -185,6 +185,15 @@ Proof: `failed_logs_are_unknown_for_their_own_minutes_whatever_their_sidecar_cla
 Each log's firmware fingerprints are kept, and software updates are found from them. Older logs are read again for
 them. Proof: `a_flapping_install_is_one_update_and_stored_ones_regroup_with_their_name`.
 
+<a id="decode-4"></a>
+### decode-4: a left-out log's hole is its own minute
+
+A log that was left out (it failed its check, or its frames name another car) leaves a hole of its own span alone:
+its sidecar's span held to its name's minute and the few seconds before it. Before, the hole could run up to three
+minutes past its start when the log was worked on after newer data of the car (a logger's backlog behind its new
+logs), so the same logs stored a longer hole than a full rebuild, which works on them oldest first, stores. Holes
+stored before are made again. Proof: `a_backlog_worked_on_behind_new_logs_stores_what_a_full_rebuild_does`.
+
 <a id="rules-2"></a>
 ### rules-2: positions are worked out differently
 

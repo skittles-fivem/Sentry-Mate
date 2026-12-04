@@ -76,6 +76,13 @@ pub const BUMPS: &[Bump] = &[
         proof_file: "crates/engine/tests/firmware_installs.rs",
     },
     Bump {
+        part: Part::Decode,
+        version: 4,
+        what: "a log that was left out leaves a hole of its own minute alone, whenever it was worked on",
+        proof: "a_backlog_worked_on_behind_new_logs_stores_what_a_full_rebuild_does",
+        proof_file: "crates/engine/tests/live_during_rebuild.rs",
+    },
+    Bump {
         part: Part::Rules,
         version: 2,
         what: "positions are worked out differently: fixes that cannot be real are left out",
