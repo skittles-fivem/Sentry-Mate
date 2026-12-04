@@ -1736,3 +1736,221 @@ fn switch_lets_the_car_go_while_the_judge_holds_one_of_its_keys() {
         assert_eq!(decoded(&e, car), N as usize + 3);
     });
 }
+
+/// A third logger's key (made up).
+const KEY_C: &str = "cafef00d0099";
+const VIN_C: &[u8; 17] = b"XP7YGCEK0RB000099";
+
+/// Whether the car's lock is held by the stored API data's build (tests below).
+fn api_holds(e: &Engine, car: u32) -> bool {
+    e.car_holder_for_tests(car).is_some_and(|h| h.contains("stored API data"))
+}
+
+/// The car's windows noted to rebuild, and whether keys taken from it leave samples or entries to take out.
+fn noted_left(k: &Kit, car: u32) -> (Vec<(u64, u64)>, bool, bool) {
+    let kv = k.db.kv();
+    let dirty = kv.get("engine", &format!("car/{car}/dirty")).unwrap();
+    let dirty: Vec<(u64, u64)> = dirty.map(|b| serde_json::from_slice(&b).unwrap()).unwrap_or_default();
+    let dropped = kv.get("engine", &format!("car/{car}/dropped")).unwrap().is_some();
+    let keys = kv.get("engine", &format!("car/{car}/dropped_keys")).unwrap().is_some();
+    (dirty, dropped, keys)
+}
+
+/// Drives of `key` (in the car `vin`) at minutes `mins`, given to `car`.
+async fn key_drives(k: &Kit, car: u32, key: &str, vin: &[u8; 17], mins: &[u64]) {
+    for &i in mins {
+        send(k, minute_of(key, vin, i, Minute::Drive)).await;
+    }
+    k.engine.idle().await;
+    if k.db.car_for_key(key).unwrap() != Some(car) {
+        tokio::task::block_in_place(|| k.engine.assign_key(key, car)).unwrap();
+        k.engine.idle().await;
+    }
+    assert_eq!(k.db.car_for_key(key).unwrap(), Some(car), "the key {key} is not the car's");
+}
+
+/// Asserts nothing of a key taken from the car is left at minutes `mins`: no samples, no drive.
+fn nothing_left_at(e: &Engine, k: &Kit, car: u32, mins: &[u64]) {
+    for &i in mins {
+        let (a, b) = (T0_MS + i * 60_000, T0_MS + (i + 1) * 60_000);
+        let pts = k.db.read_points::<model::Sample>(car, model::Stream::Smo, a, b).unwrap();
+        assert!(pts.is_empty(), "the taken key's samples of minute {i} are still the car's");
+        let row = row_over(e, car, i);
+        assert_ne!(row.map(|r| r.0), Some("drive"), "minute {i}: the taken key's drive is still the car's: {row:?}");
+    }
+}
+
+/// An admin moves a key to another car while its car is in a long job that lets the car go and takes it again at
+/// once between its steps (the lock is not fair): the key is the other car's at once, its new log shows there within
+/// seconds, and a new logger's first log gets a car meanwhile; none of it waits for the job's end.
+#[test]
+fn key_moved_off_a_busy_car_never_waits_for_its_job() {
+    rt().block_on(async {
+        let k = kit_with(Options { workers: 2, new_keys: NewKeys::NewCar, ..Options::default() });
+        send_all(&k).await;
+        let car = the_car(&k);
+        for i in 0..3 {
+            send(&k, minute_of(KEY_B, VIN_B, i, Minute::Parked)).await;
+        }
+        k.engine.idle().await;
+        let car_b = k.db.car_for_key(KEY_B).unwrap().expect("a car for the second key");
+        assert_ne!(car, car_b);
+        let e = k.engine.clone();
+        let job = {
+            let e = e.clone();
+            std::thread::spawn(move || {
+                e.hold_car_steps_for_tests(car, Duration::from_secs(20), Duration::from_millis(200))
+            })
+        };
+        while !e.car_lock_held_for_tests(car) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let began = Instant::now();
+        let moved = {
+            let e = e.clone();
+            std::thread::spawn(move || e.assign_key(KEY, car_b))
+        };
+        while k.db.car_for_key(KEY).unwrap() != Some(car_b) {
+            assert!(began.elapsed() < Duration::from_secs(2), "the key waited {:?} for its car's job", began.elapsed());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let took = sends_and_shows(&k, car_b, N, &|| !job.is_finished()).await;
+        eprintln!("the moved key's log showed {took:?} after it came, its old car's job going on");
+        let began = Instant::now();
+        send(&k, minute_of(KEY_C, VIN_C, 0, Minute::Drive)).await;
+        while k.db.car_for_key(KEY_C).unwrap().is_none() {
+            assert!(began.elapsed() < HISTORY_WITHIN, "a new logger's log waited {:?}", began.elapsed());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!job.is_finished(), "the job ended too soon for the test");
+        tokio::task::block_in_place(|| job.join().unwrap());
+        tokio::task::block_in_place(|| moved.join().unwrap()).unwrap();
+        e.idle().await;
+        assert_eq!(decoded(&e, car), 0, "the moved key's logs are still its old car's");
+        let (dirty, dropped, keys) = noted_left(&k, car);
+        assert!(dirty.is_empty() && !dropped && !keys, "left to do: {dirty:?}, samples {dropped}, keys {keys}");
+    });
+}
+
+/// Two keys taken from one car at once, each with drives in two stretches (the car let go between the spans of
+/// samples written again): nothing of either is left, not a sample nor a drive. A rebuild of the car's noted windows
+/// run by one of them never builds the other's windows from the samples it gave before they are written again.
+#[test]
+fn two_keys_taken_from_a_car_at_once_leave_nothing_of_theirs() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let (b_mins, c_mins) = ([200, 201, 300, 301], [400, 401, 500, 501]);
+        key_drives(&k, car, KEY_B, VIN, &b_mins).await;
+        key_drives(&k, car, KEY_C, VIN, &c_mins).await;
+        for i in [200, 300, 400, 500] {
+            assert_eq!(row_over(&e, car, i).map(|r| r.0), Some("drive"), "minute {i} is no drive to take out");
+        }
+        e.drop_samples_pause_for_tests(500);
+        let take = |key: &'static str| {
+            let e = e.clone();
+            std::thread::spawn(move || e.unassign_key(key))
+        };
+        let (b, c) = (take(KEY_B), take(KEY_C));
+        tokio::task::block_in_place(|| b.join().unwrap()).unwrap();
+        tokio::task::block_in_place(|| c.join().unwrap()).unwrap();
+        e.drop_samples_pause_for_tests(0);
+        e.idle().await;
+        assert_eq!(k.db.car_for_key(KEY_B).unwrap(), None);
+        assert_eq!(k.db.car_for_key(KEY_C).unwrap(), None);
+        assert_eq!(decoded(&e, car), N as usize, "the taken keys' logs are still the car's");
+        nothing_left_at(&e, &k, car, &b_mins);
+        nothing_left_at(&e, &k, car, &c_mins);
+        let (dirty, dropped, keys) = noted_left(&k, car);
+        assert!(dirty.is_empty() && !dropped && !keys, "left to do: {dirty:?}, samples {dropped}, keys {keys}");
+    });
+}
+
+/// A key taken from its car, its samples' writing again stopped part way (as a crash would): the next start carries
+/// it on, and nothing of the key is left.
+#[test]
+fn key_taken_from_its_car_carries_on_after_a_restart() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let mins = [200, 201, 300, 301];
+        key_drives(&k, car, KEY_B, VIN, &mins).await;
+        e.drop_samples_fail_for_tests();
+        let r = tokio::task::block_in_place(|| e.unassign_key(KEY_B));
+        assert!(r.is_err(), "the test's failure did not come");
+        e.idle().await;
+        let (_, dropped, _) = noted_left(&k, car);
+        assert!(dropped, "nothing was left to do after the failure");
+        let again = Engine::new(k.db.clone(), k.store.clone(), Options { workers: 2, ..Options::default() });
+        again.start().unwrap();
+        again.idle().await;
+        assert_eq!(decoded(&again, car), N as usize, "the taken key's logs are still the car's");
+        nothing_left_at(&again, &k, car, &mins);
+        let (dirty, dropped, keys) = noted_left(&k, car);
+        assert!(dirty.is_empty() && !dropped && !keys, "left to do: {dirty:?}, samples {dropped}, keys {keys}");
+    });
+}
+
+/// A build of the car's stored API data whose piece takes long (here one that would take ten minutes, the car held)
+/// and no full rebuild: a new log that comes meanwhile has the car, the piece given up unwritten and begun again
+/// after it; the API data is built in all the same.
+#[test]
+fn noted_piece_gives_way_to_a_new_log() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let span = vec![(T0_MS.saturating_sub(86_400_000), u64::MAX)];
+        k.db.kv().put("engine", &format!("car/{car}/api_dirty"), &serde_json::to_vec(&span).unwrap()).unwrap();
+        e.noted_piece_pause_for_tests(600_000);
+        e.api_build_for_tests(car);
+        let began = Instant::now();
+        while !api_holds(&e, car) {
+            assert!(began.elapsed() < Duration::from_secs(10), "the API build never took the car");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let took = sends_and_shows(&k, car, N, &|| true).await;
+        eprintln!("the log showed {took:?} after it came, the API build's piece under way");
+        assert!(e.noted_live_given_up_for_tests() > 0, "the piece was never given up for the new log");
+        e.noted_piece_pause_for_tests(0);
+        e.idle().await;
+        assert_eq!(decoded(&e, car), N as usize + 1);
+        let left = k.db.kv().get("engine", &format!("car/{car}/api_dirty")).unwrap();
+        let left: Vec<(u64, u64)> = left.map(|b| serde_json::from_slice(&b).unwrap()).unwrap_or_default();
+        assert!(left.is_empty(), "the API data was not built in: {left:?}");
+    });
+}
+
+/// A whole rebuild of the car that gives each log its own window (as one beside an API's data does, the first window
+/// running on to the newest of it), that window taking long (here ten minutes, the car held): a new log has the car
+/// meanwhile, the window given up unwritten and rebuilt after it.
+#[test]
+fn log_shows_beside_a_long_window_of_a_rebuild_job() {
+    rt().block_on(async {
+        let k = kit_with(Options { workers: 2, window_batch: 1, ..Options::default() });
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        e.noted_piece_pause_for_tests(600_000);
+        tokio::task::block_in_place(|| e.rebuild(engine::Scope::car(car))).unwrap();
+        let window = |e: &Engine| e.car_holder_for_tests(car).is_some_and(|h| h.contains("windows its logs left"));
+        let began = Instant::now();
+        while !window(&e) {
+            assert!(began.elapsed() < Duration::from_secs(10), "the job's window never took the car");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let took = sends_and_shows(&k, car, N, &|| true).await;
+        eprintln!("the log showed {took:?} after it came, the job's window under way");
+        assert!(e.noted_live_given_up_for_tests() > 0, "the window was never given up for the new log");
+        e.noted_piece_pause_for_tests(0);
+        e.idle().await;
+        assert_eq!(decoded(&e, car), N as usize + 1);
+        let (dirty, _, _) = noted_left(&k, car);
+        assert!(dirty.is_empty(), "windows left to rebuild: {dirty:?}");
+    });
+}

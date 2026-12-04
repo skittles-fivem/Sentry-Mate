@@ -507,6 +507,13 @@ pub(crate) struct Inner {
     pub(crate) noted_piece_pause_ms: AtomicU64,
     /// Pieces of noted windows given up for a full rebuild of their car ([`Engine::rebuild_noted`]).
     pub(crate) noted_given_up: AtomicU64,
+    /// Pieces of noted spans given up, unwritten, for live work waiting for their car ([`Engine::rebuild_noted`]).
+    pub(crate) noted_live_given_up: AtomicU64,
+    /// Tests: the next span of samples written again for a CAN key taken from its car is the last before a failure
+    /// ([`Engine::drop_key_samples`]: the rest left to the next start).
+    pub(crate) drop_samples_fail: std::sync::atomic::AtomicBool,
+    /// Tests: a wait (ms) after each span of samples written again for a CAN key taken from its car, the car let go.
+    pub(crate) drop_samples_pause_ms: AtomicU64,
     /// Tests: the next finding of a new key's car waits this long (ms), then fails.
     pub(crate) key_car_fail: Mutex<Option<u64>>,
     /// Tests, while kept: each piece of a noted window built (its start, where what it wrote ends, whether that is a
@@ -828,6 +835,9 @@ impl Engine {
                 noted_whole: std::sync::atomic::AtomicBool::new(false),
                 noted_piece_pause_ms: AtomicU64::new(0),
                 noted_given_up: AtomicU64::new(0),
+                noted_live_given_up: AtomicU64::new(0),
+                drop_samples_fail: std::sync::atomic::AtomicBool::new(false),
+                drop_samples_pause_ms: AtomicU64::new(0),
                 key_car_fail: Mutex::new(None),
                 noted_windows: Mutex::new(None),
                 full_log_pause_ms: AtomicU64::new(0),
@@ -1600,6 +1610,40 @@ impl Engine {
     #[doc(hidden)]
     pub fn noted_given_up_for_tests(&self) -> u64 {
         self.inner.noted_given_up.load(Ordering::SeqCst)
+    }
+
+    /// The pieces of noted spans given up so far for live work waiting for their car (tests).
+    #[doc(hidden)]
+    pub fn noted_live_given_up_for_tests(&self) -> u64 {
+        self.inner.noted_live_given_up.load(Ordering::SeqCst)
+    }
+
+    /// Makes the next writing again of the samples of a CAN key taken from its car fail after its first span, the
+    /// rest left to the next start (tests: a crash part way).
+    #[doc(hidden)]
+    pub fn drop_samples_fail_for_tests(&self) {
+        self.inner.drop_samples_fail.store(true, Ordering::SeqCst);
+    }
+
+    /// Makes the writing again of the samples of a CAN key taken from its car wait `ms` after each span, the car let
+    /// go (tests: a key with a long history).
+    #[doc(hidden)]
+    pub fn drop_samples_pause_for_tests(&self, ms: u64) {
+        self.inner.drop_samples_pause_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// Holds the car's lock for `d` as a long job does, a step of `step` at a time: the lock let go between steps and
+    /// taken again at once, after letting in the live work waiting for it (tests: a job that keeps the car busy, as a
+    /// lock that is not fair lets it).
+    #[doc(hidden)]
+    pub fn hold_car_steps_for_tests(&self, car: CarId, d: std::time::Duration, step: std::time::Duration) {
+        let l = self.car_lock(car);
+        let end = std::time::Instant::now() + d;
+        while std::time::Instant::now() < end {
+            self.let_live_in(car);
+            let _hold = self.car_hold(car, &l, "a test's long job");
+            std::thread::sleep(step);
+        }
     }
 
     /// Makes the car's lane wait `ms` after each log it works on, the car held (tests: a decoding that takes a while).

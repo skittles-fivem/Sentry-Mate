@@ -10,6 +10,8 @@
 //! engine  car/<id>/day/<day>    DayRec: the logs that start that day (facts, or why their data is not used), cut points
 //! engine  car/<id>/dirty        windows written to but not yet rebuilt (a crash between the two)
 //! engine  car/<id>/rebuild      a rebuild of the car under way
+//! engine  car/<id>/dropped_keys CAN keys taken from the car whose entries are not taken out yet
+//! engine  car/<id>/key_samples  what CAN keys taken from the car leave to do: samples to write again, windows to rebuild
 //! engine  car/<id>/redo/<what>  a narrow rebuild of the car asked for and not done yet ([`Redo`]: its positions read
 //!                               again, its inputs joined again)
 //! engine  car/<id>/costs/<mon>  the costs of the charges that start that month (UTC), kept across rebuilds
@@ -943,6 +945,22 @@ pub(crate) fn put_rebuild_mark(db: &Db, car: CarId, m: Option<&RebuildMark>) -> 
     }
 }
 
+/// The CAN keys taken from a car whose entries there are not taken out yet ([`crate::Engine::drop_key`]): noted with
+/// the car's record, before the car's lock is waited for, so a restart in between still takes them out (its writer
+/// holds the lock of the cars' records).
+pub(crate) fn dropped_keys(db: &Db, car: CarId) -> Result<Vec<String>> {
+    Ok(get(db, NS, &format!("car/{car}/dropped_keys"))?.unwrap_or_default())
+}
+
+pub(crate) fn put_dropped_keys(db: &Db, car: CarId, keys: &[String]) -> Result<()> {
+    let key = format!("car/{car}/dropped_keys");
+    if keys.is_empty() {
+        db.kv().delete(NS, &key)?;
+        return Ok(());
+    }
+    put(db, NS, &key, &keys)
+}
+
 pub(crate) fn waiting_keys(db: &Db) -> Result<BTreeMap<String, WaitingKey>> {
     Ok(get(db, NS, "keys/waiting")?.unwrap_or_default())
 }
@@ -1312,12 +1330,20 @@ pub(crate) fn api_between(
 }
 
 /// What is left to do of the CAN keys taken from a car ([`crate::Engine::drop_key_rest`]): where their logs' samples
-/// are still to take out, and the windows to build again once they are out. Kept, so a crash or an error part way
-/// leaves it for the next look at the car, never the key's samples in the car for good.
+/// are still to take out, and the windows to build again once they are out, noted to rebuild only once no such
+/// seconds are left (rebuilt before, they would be built again from the samples the keys gave, and crossed off).
+/// Kept, so a crash or an error part way leaves it for the next look at the car, never the key's samples in the car
+/// for good (its writer holds the car's lock).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct KeySamples {
     pub samples: Vec<(u64, u64)>,
     pub windows: Vec<(u64, u64)>,
+}
+
+impl KeySamples {
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty() && self.windows.is_empty()
+    }
 }
 
 pub(crate) fn key_samples(db: &Db, car: CarId) -> Result<KeySamples> {
@@ -1326,7 +1352,7 @@ pub(crate) fn key_samples(db: &Db, car: CarId) -> Result<KeySamples> {
 
 pub(crate) fn put_key_samples(db: &Db, car: CarId, k: &KeySamples) -> Result<()> {
     let key = format!("car/{car}/key_samples");
-    if k.samples.is_empty() && k.windows.is_empty() {
+    if k.is_empty() {
         db.kv().delete(NS, &key)?;
         return Ok(());
     }
