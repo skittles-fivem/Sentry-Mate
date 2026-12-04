@@ -559,8 +559,7 @@ def now_scene(obj, scene):
     ts = obj["at_ms"]
     gone = ts - 2 * HOUR
     obj.update(state="parked", since_ms=ts - 3 * HOUR, driving=False, drive=None,
-               buses=[{"bus": "vehicle", "awake": True, "at_ms": ts}, {"bus": "chassis", "awake": False, "at_ms": gone}],
-               awake_reasons=["sentry"])
+               buses=[{"bus": "vehicle", "awake": True, "at_ms": ts}, {"bus": "chassis", "awake": False, "at_ms": gone}])
     obj["gear"] = W("P", gone)
     obj["speed_kph"] = W(0.0, gone)
     obj["power_kw"] = W(0.3, ts)
@@ -571,6 +570,10 @@ def now_scene(obj, scene):
              keep_climate=W("off", ts), trunk=W(False, ts), frunk=W(False, ts), charge_port_open=W(False, ts),
              display_on=W(False, ts), accessory_power=W(False, ts), power_state=W("conditioning", ts),
              parking_brake=W(True, ts))
+    # parked: the reasons as the server builds them from these flags (Sentry, and any other the car's flags show);
+    # asleep has none, and flags-only lists none on purpose (below)
+    if scene not in ("asleep", "flags-only"):
+        obj["awake_reasons"] = _wake_reasons(["sentry"], f)
     # the battery's coolant inlet (0x321) is a vehicle-bus message too: current while that bus is awake
     obj["battery_inlet_c"] = W(18.5, ts)
     # parked: the drive units still; the set speed and the limit the last drive's, three hours old (the chassis bus

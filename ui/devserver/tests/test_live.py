@@ -691,3 +691,20 @@ class WakeReasons(unittest.TestCase):
         self.assertEqual(live._wake_reasons(["user_present"], f),
                          ["sentry", "keep_climate_dog", "user_present", "door_open", "service_mode"])
         self.assertEqual(live._wake_reasons(["charging"], flags(frunk=True)), ["charging", "door_open"])
+
+    def test_now_scenes_build_the_reasons_from_their_flags(self):
+        # the made-up c1's flags before a scene: service mode on and the battery kept warm (made-up values)
+        w = live.W
+        t = 9_000_000
+
+        def scene(name):
+            obj = {"at_ms": t, "charge": {},
+                   "flags": {"doors": {k: w(False, t) for k in ("fl", "fr", "rl", "rr")}, "service_mode": w(True, t),
+                             "keep_warm": w(True, t)}}
+            live.now_scene(obj, name)
+            return obj["awake_reasons"]
+        reasons = ["sentry", "keep_warm", "service_mode"]
+        self.assertEqual(scene("parked-sentry"), reasons, "every reason the flags show, in the server's order")
+        self.assertEqual(scene("never-seen"), reasons)
+        self.assertEqual(scene("asleep"), [])
+        self.assertEqual(scene("flags-only"), [], "the flags and the reasons disagree on purpose")
