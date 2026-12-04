@@ -80,7 +80,7 @@ def featured_specs():
         odo_start_km=2140.0, soc_start=72.0, tyre_rec_kpa=290, tyre_base=(292, 291, 290, 293),
         history_days=441, cooldown=0.012, asleep_kw=0.012, sentry_at_work=0.45, scheduled_charging=True,
         config={"trim": ("Long Range AWD", "can"), "drivetrain": ("AWD", "can"), "performance_package": (False, "can"),
-                "pack_kwh_code": ("78", "can"), "wheel": ("Crossflow 19", "can"), "paint": ("Stealth Grey", "can"),
+                "pack_kwh_code": ("78", "can"), "wheel": ("Apollo 19 Silver", "can"), "paint": ("Stealth Grey", "can"),
                 "roof": ("Glass", "can"), "spoiler": ("None", "can"), "right_hand_drive": (False, "can"),
                 "map_region": ("North America", "can"), "supercharging_access": ("Paid", "can")},
         # one typed by the owner; one nobody has named, which changed every module (on the car its fingerprints

@@ -669,3 +669,25 @@ class VehicleScenes(unittest.TestCase):
         self.assertEqual(n["tyres_c"], [None] * 4)
         self.assertEqual(n["rear_magnet_c"]["value"], 21.0, "the magnets and the stators it did send")
         self.assertEqual(len(n["tyres_kpa"]), 4)
+
+
+
+class WakeReasons(unittest.TestCase):
+    def test_built_from_the_flags_in_the_servers_order(self):
+        # as the server's wake_reasons: an open door and service mode are reasons, read from the flags, in its order
+        w = live.W
+
+        def flags(**on):
+            f = {k: w(False, 0) for k in ("sentry", "user_present", "accessory_power", "keep_warm", "service_mode",
+                                          "battery_preconditioning", "trunk", "frunk")}
+            f["keep_climate"] = w("off", 0)
+            f["doors"] = {k: w(False, 0) for k in ("fl", "fr", "rl", "rr")}
+            for k, v in on.items():
+                f[k] = w(v, 0)
+            return f
+        self.assertEqual(live._wake_reasons([], flags()), [])
+        f = flags(service_mode=True, sentry=True, keep_climate="dog")
+        f["doors"]["fl"] = w(True, 0)
+        self.assertEqual(live._wake_reasons(["user_present"], f),
+                         ["sentry", "keep_climate_dog", "user_present", "door_open", "service_mode"])
+        self.assertEqual(live._wake_reasons(["charging"], flags(frunk=True)), ["charging", "door_open"])

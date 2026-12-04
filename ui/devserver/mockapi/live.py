@@ -356,6 +356,7 @@ def _now_object(app, car_id, t):
         # the screen: on while someone drives or sits in the car (dark while Sentry only watches)
         "display_on": None if legacy else W(driving or "user_present" in st_reasons, flags_at),
     }
+    wake = _wake_reasons(reasons, flags) if state in ("parked", "charging") else []
     charge = charge_now(app, h, cur, seg, ts, tv, t, flags)
     drive = None
     if driving:
@@ -409,7 +410,7 @@ def _now_object(app, car_id, t):
         "flags": flags,
         "charge": charge,
         "drive": drive,
-        "awake_reasons": reasons if awake else [],
+        "awake_reasons": wake,
         "software": software_at(app, h, ts),
     }
     return obj
@@ -432,6 +433,32 @@ def drop_stale_can(obj, newest):
         if v is not None and v["at_ms"] + CAN_READING_STALE_MS < newest:
             obj[k] = None
     return obj
+
+
+# the server's order of the Now's awake reasons (engine query::now::wake_reasons)
+WAKE_ORDER = ("sentry", "charging", "keep_climate_on", "keep_climate_dog", "keep_climate_camp", "user_present",
+              "accessory_power", "preconditioning_cabin", "preconditioning_battery", "keep_warm", "door_open",
+              "service_mode", "software_update")
+
+
+def _wake_reasons(reasons, flags):
+    """The Now's awake reasons as the server builds them: from the same values the flags show (an open door, trunk or
+    frunk is `door_open`, service mode `service_mode`), with the made-up parked spell's own reasons, in the server's
+    order. Only while the car is parked or charging (the caller's check, as the server's)."""
+    def on(w):
+        return isinstance(w, dict) and w.get("value") is True
+    out = set(reasons)
+    keep = (flags.get("keep_climate") or {}).get("value")
+    for k in ("sentry", "user_present", "accessory_power", "keep_warm", "service_mode"):
+        if on(flags.get(k)):
+            out.add(k)
+    if keep in ("on", "dog", "camp"):
+        out.add("keep_climate_" + keep)
+    if on(flags.get("battery_preconditioning")):
+        out.add("preconditioning_battery")
+    if any(on(d) for d in flags["doors"].values()) or on(flags.get("trunk")) or on(flags.get("frunk")):
+        out.add("door_open")
+    return [r for r in WAKE_ORDER if r in out] + [r for r in reasons if r not in WAKE_ORDER]
 
 
 def _can_extras(can, driving, vals, ts, since, legacy=False, port_open=False, charging=False, t=0):
