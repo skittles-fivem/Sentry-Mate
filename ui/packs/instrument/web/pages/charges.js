@@ -1,7 +1,8 @@
 // Charges (/cars/{car}/charges, or /charges?cars=all|ids for several cars): find charging sessions and
 // understand charging habits and costs. One filter bar drives the list (GET .../charges, sorted and
 // paged by the server, CSV) and its totals; the stats sections (GET .../charging-stats, /places and the
-// per-car /dc-curve) follow the period, the cars, the places and the shortest charge.
+// per-car /dc-curve) follow the period, the cars, the places and the shortest charge; the fast-charging
+// curve shows all of the car's DC sessions by default (the period's stand out), or the period's alone.
 // AC or DC comes from the charge port's own signal; a session without one is Unknown, never DC. DC
 // efficiency is unknown (the grid side of a fast charger is not measured), never a fake 100 %. Money
 // is per currency and never added across currencies.
@@ -102,7 +103,11 @@ const placesRead = (ctx) => ctx.api.page('places', { sort: 'visits' }, { limit: 
 const fleetRead = (ctx) => ctx.api.page('cars', { sort: 'name' }, { limit: 200 });
 // the charging places' query, and the fast-charging curve of one car
 const placesQuery = (sp, cars) => ({ cars, from_ms: sp.from_ms, to_ms: sp.to_ms, places: sp.places, min_duration_min: sp.min_duration_min });
-const curveRead = (ctx, cid, f) => ctx.api.get(`cars/${enc(cid)}/charging-stats/dc-curve`, { from_ms: ctx.params.from_ms, to_ms: ctx.params.to_ms, places: f.places || null });
+// the curve shows all of the car's DC sessions (as TeslaMate does) unless the address says the period's alone
+// (?curve_span=period): no edges is all of the car's history
+const curveSpanOf = (q) => (q.curve_span === 'period' ? 'period' : 'all');
+const curveRead = (ctx, cid, f, span) => ctx.api.get(`cars/${enc(cid)}/charging-stats/dc-curve`, span === 'period'
+  ? { from_ms: ctx.params.from_ms, to_ms: ctx.params.to_ms, places: f.places || null } : { places: f.places || null });
 // one car's charges (without a car, the cars the fleet has decide the queries)
 export function prefetch(ctx) {
   const reads = [placesRead(ctx), fleetRead(ctx)];
@@ -120,7 +125,7 @@ export function prefetch(ctx) {
       ctx.api.pager('charging-stats/places', { ...pp, sort: 'energy' }, { limit: 10 }).more(),
       ctx.api.pager('charging-stats/places', { ...pp, sort: 'cost' }, { limit: 10 }).more(),
       ctx.api.page('charging-stats/places', { ...pp, sort: 'energy' }, { limit: 200 }),
-      curveRead(ctx, cid, f));
+      curveRead(ctx, cid, f, curveSpanOf(ctx.query)));
   }
   return Promise.all(reads);
 }
@@ -847,8 +852,13 @@ export async function mount(ctx) {
     await Promise.all([byEnergy.ready, byCost.ready, nearNow(mapEl) ? mapping : null]);
   }
 
-  /* fast-charging curve (one car at a time) */
+  /* fast-charging curve (one car at a time; all of its DC sessions, or the period's) */
   let curveCar = q.curve_car && viewCars.includes(q.curve_car) ? q.curve_car : null;
+  let curveSpan = curveSpanOf(q);
+  // the period's edges (none with "All time"): the sessions in it stand out on the all-time curve
+  const pFrom = ctx.params.from_ms != null ? +ctx.params.from_ms : null, pTo = ctx.params.to_ms != null ? +ctx.params.to_ms : null;
+  const periodBound = pFrom != null || pTo != null;
+  const inPeriod = (ms) => (pFrom == null || ms >= pFrom) && (pTo == null || ms < pTo);
   async function paintCurve(rows, my) {
     const dcCount = new Map();
     for (const c of rows) if (c.kind === 'dc') dcCount.set(c.car, (dcCount.get(c.car) || 0) + 1);
@@ -858,30 +868,52 @@ export async function mount(ctx) {
     const carSel = multi && viewCars.length > 1 ? h('select', { class: 'select select--sm', 'aria-label': 'Car for the curve' },
       viewCars.map((cid) => h('option', { value: cid, selected: cid === curveCar }, `${carName(cid)} (${formatNumber(dcCount.get(cid) || 0)} DC)`))) : null;
     carSel?.addEventListener('change', () => { curveCar = carSel.value; ctx.setQuery({ curve_car: curveCar }); paintCurve(rows, statsGen); });
+    const allTime = curveSpan === 'all';
+    const spanSeg = h('span', { class: 'seg curve-span', role: 'group', 'aria-label': 'Sessions on the curve' },
+      [['all', 'All time', 'Every DC session of the car, whatever the period'], ['period', 'This period', `Only the DC sessions of the period (${period.label.toLowerCase()})`]].map(([v, l, t]) => h('button', {
+        class: 'seg-btn', type: 'button', 'aria-pressed': String(curveSpan === v), title: t,
+        onclick: () => { if (curveSpan === v) return; curveSpan = v; ctx.setQuery({ curve_span: v === 'period' ? 'period' : null }); paintCurve(rows, statsGen); } }, l)));
+    // on the all-time curve the sessions of a bounded period stand out (the others fainter)
+    const marked = allTime && periodBound;
     const plotEl = h('div', { class: 'curve-chart' });
     const read = h('span', { class: 'chart-read' });
+    const title = h('span', { class: 'chart-title' }, `Power against battery level, every DC session${allTime ? ', all time' : `, ${period.label.toLowerCase()}`}${multi ? ` of ${carName(curveCar)}` : ''}`);
     let data = { median: [], sessions: [] };
     const pal = () => ({ cold: cssVar('--c-power'), mild: cssVar('--live'), warm: cssVar('--warm'), unknown: cssVar('--st-unknown') });
     const legend = h('div', { class: 'curve-legend' },
-      h('span', { class: 'legend-chip legend-chip--static' }, h('i', { class: 'legend-swatch legend-median' }), 'median of every session'),
+      h('span', { class: 'legend-chip legend-chip--static' }, h('i', { class: 'legend-swatch legend-median' }), allTime ? 'median of every session, all time' : 'median of every session'),
+      marked ? h('span', { class: 'legend-chip legend-chip--static curve-mark' }, h('i', { class: 'curve-dot' }), `${period.label}: solid`, h('i', { class: 'curve-dot curve-dot--faint' }), 'before or after: faint') : null,
       h('span', { class: 'temp-scale' }, h('span', null, `battery ${format(TEMP_STOPS[0], 'temperature', { digits: 0 })}`), h('i', { class: 'temp-ramp' }), h('span', null, format(TEMP_STOPS[2], 'temperature', { digits: 0 }))));
+    const csvCols = [column('Row', 'kind'), column('Charge', 'charge'), column('Place', 'label'), column('Start', 'start'),
+      ...(marked ? [column('In the period', 'in_period')] : []),
+      column('Battery level', 'soc_pct', 'percent'), column('Power', 'power_kw', 'power'), column('Battery temperature', 'battery_c', 'temperature')];
     replace(curvePanel,
-      head('bolt', 'Fast-charging curve', carSel, csvOf('dc-curve', () => [
-        ...data.median.map((p) => ({ kind: 'median', charge: '', label: '', start: '', ...p, battery_c: null })),
-        ...data.sessions.flatMap((s) => s.points.map((p) => ({ kind: 'session', charge: s.charge, label: s.label, start: iso(s.start_ms), ...p }))),
-      ], [column('Row', 'kind'), column('Charge', 'charge'), column('Place', 'label'), column('Start', 'start'), column('Battery level', 'soc_pct', 'percent'), column('Power', 'power_kw', 'power'), column('Battery temperature', 'battery_c', 'temperature')], 'cs.chart.dc_curve_sessions')),
-      h('div', { class: 'chart-head' }, h('span', { class: 'chart-title' }, `Power against battery level, every DC session${multi ? ` of ${carName(curveCar)}` : ''}`), h('span', { class: 'chart-side' }, read)),
+      head('bolt', 'Fast-charging curve', spanSeg, carSel, csvOf(allTime ? 'dc-curve-all-time' : 'dc-curve', () => [
+        ...data.median.map((p) => ({ kind: 'median', charge: '', label: '', start: '', in_period: '', ...p, battery_c: null })),
+        ...data.sessions.flatMap((s) => s.points.map((p) => ({ kind: 'session', charge: s.charge, label: s.label, start: iso(s.start_ms), in_period: inPeriod(s.start_ms) ? 'yes' : 'no', ...p }))),
+      ], csvCols, 'cs.chart.dc_curve_sessions')),
+      h('div', { class: 'chart-head' }, title, h('span', { class: 'chart-side' }, read)),
       legend, h('div', { class: 'curve-wrap', cover: ['cs.chart.dc_curve_median', 'cs.link.dc_curve_details'] }, plotEl),
-      h('p', { class: 'note' }, 'One dot per battery percent of each session, coloured by battery temperature (a cold pack charges slower). The line is this car’s median power at each percent. Point at a dot (or tap it) to see its session; click it, or tap it again, to open the charge.'));
-    try { data = await curveRead(ctx, curveCar, f); } catch (e) { replace(plotEl, h('p', { class: 'note warn' }, `The curve could not be loaded: ${e.message}`)); return; }
+      h('p', { class: 'note' }, `One dot per battery percent of each session, coloured by battery temperature (a cold pack charges slower). The line is this car’s median power at each percent${allTime ? ' over all its DC sessions' : ''}.${marked ? ' The sessions of the period are solid, the others faint.' : ''} Point at a dot (or tap it) to see its session; click it, or tap it again, to open the charge.`));
+    try { data = await curveRead(ctx, curveCar, f, curveSpan); } catch (e) { replace(plotEl, h('p', { class: 'note warn' }, `The curve could not be loaded: ${e.message}`)); return; }
     if (my !== statsGen || !ctx.alive()) return;
     const sessions = data.sessions || [];
-    const idle = () => replace(read, sessions.length ? `${formatNumber(sessions.length)} DC ${sessions.length === 1 ? 'session' : 'sessions'}${data.median?.length ? `; median peak ${format(Math.max(...data.median.map((p) => p.power_kw)), 'power')}` : ''}` : 'no DC session');
+    const total = data.total ?? sessions.length;
+    const tzc = shownZone(data.time_zone || tz);
+    const word = (n) => `${formatNumber(n)} DC ${n === 1 ? 'session' : 'sessions'}`;
+    const since = allTime && data.since_ms != null ? ` since ${formatDate(data.since_ms, tzc)}` : '';
+    const inside = marked ? sessions.filter((s) => inPeriod(s.start_ms)).length : null;
+    if (allTime && total) title.append(` · ${word(total)}${since}`);
+    const idle = () => replace(read, sessions.length
+      ? `${total > sessions.length ? `newest ${formatNumber(sessions.length)} of ` : ''}${word(total)}${inside != null ? ` (${formatNumber(inside)} in the period)` : ''}${data.median?.length ? `; median peak ${format(Math.max(...data.median.map((p) => p.power_kw)), 'power')}` : ''}`
+      : 'no DC session');
     idle();
-    if (!sessions.length) { replace(plotEl, h('div', { class: 'map-fallback' }, `${carName(curveCar)} did not fast-charge in this period.`)); return; }
+    if (!sessions.length) {
+      replace(plotEl, h('div', { class: 'map-fallback' }, allTime ? `${carName(curveCar)} has no fast charge (DC) recorded yet.` : `${carName(curveCar)} did not fast-charge in this period.`));
+      return;
+    }
     await loadUPlot();
     if (!ctx.alive()) return;
-    const tzc = shownZone(data.time_zone || tz);
     const maxP = Math.max(10, ...sessions.flatMap((s) => s.points.map((p) => p.power_kw || 0)));
     let dots = [], hover = null;
     const make = (width, height) => {
@@ -899,8 +931,11 @@ export async function mount(ctx) {
             const g = u.ctx; const pr = pxr(u); const r = rpx(2.6) * pr;
             dots = [];
             g.save();
-            for (const s of sessions) {
+            // the faint sessions first, so the period's are drawn over them
+            const order = marked ? [...sessions.filter((s) => !inPeriod(s.start_ms)), ...sessions.filter((s) => inPeriod(s.start_ms))] : sessions;
+            for (const s of order) {
               const on = hover && hover.s === s;
+              const faint = marked && !inPeriod(s.start_ms);
               if (on) {
                 g.strokeStyle = hexA(c.text, 0.8); g.lineWidth = rpx(1.5) * pr; g.beginPath();
                 s.points.forEach((pt, k) => { const x = u.valToPos(pt.soc_pct, 'x', true), y = u.valToPos(pt.power_kw, 'y', true); if (k) g.lineTo(x, y); else g.moveTo(x, y); });
@@ -908,8 +943,8 @@ export async function mount(ctx) {
               }
               for (const pt of s.points) {
                 const x = u.valToPos(pt.soc_pct, 'x', true), y = u.valToPos(pt.power_kw, 'y', true);
-                g.globalAlpha = on ? 1 : 0.7; g.fillStyle = tempColor(pt.battery_c, p);
-                g.beginPath(); g.arc(x, y, on ? r * 1.4 : r, 0, Math.PI * 2); g.fill(); g.globalAlpha = 1;
+                g.globalAlpha = on ? 1 : faint ? 0.32 : 0.7; g.fillStyle = tempColor(pt.battery_c, p);
+                g.beginPath(); g.arc(x, y, on ? r * 1.4 : faint ? r * 0.8 : r, 0, Math.PI * 2); g.fill(); g.globalAlpha = 1;
                 dots.push({ x: x / pr, y: y / pr, s, pt });
               }
             }

@@ -126,6 +126,14 @@ class Charges(ServerCase):
         self.assertTrue(dc["sessions"])
         socs = [p["soc_pct"] for p in dc["median"]]
         self.assertEqual(socs, sorted(socs))
+        # no edges: all of the car's history, oldest first, with how many and since when
+        self.assertEqual(dc["total"], len(dc["sessions"]))
+        self.assertEqual(dc["since_ms"], dc["sessions"][0]["start_ms"])
+        starts = [s["start_ms"] for s in dc["sessions"]]
+        self.assertEqual(starts, sorted(starts))
+        week = self.c.get(f"/api/v1/cars/c1/charging-stats/dc-curve?from_ms={NOW - 7 * 86_400_000}&to_ms={NOW}")
+        self.assertLess(week["total"], dc["total"])
+        self.assertTrue(all(s["start_ms"] >= NOW - 7 * 86_400_000 for s in week["sessions"]))
 
     def test_in_progress(self):
         live = self.c.get("/api/v1/charges?flags=in_progress")["items"]

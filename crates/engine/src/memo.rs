@@ -104,6 +104,12 @@ impl Engine {
         slot.2.clone().downcast::<T>().ok()
     }
 
+    /// Forgets every stamped part kept in memory (as a restart would).
+    #[cfg(test)]
+    pub(crate) fn forget_stamped(&self) {
+        self.inner.memo.stamped.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+
     /// Keeps `v` under `(car, name, key)` with `stamp` ([`Self::stamped`]).
     pub(crate) fn keep_stamped<T: Send + Sync + 'static>(
         &self,

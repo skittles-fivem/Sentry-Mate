@@ -101,14 +101,14 @@ struct Stored<T> {
     part: T,
 }
 
-fn read_kept<T: DeserializeOwned>(e: &Engine, key: &str, stamp: u64) -> Option<T> {
+pub(crate) fn read_kept<T: DeserializeOwned>(e: &Engine, key: &str, stamp: u64) -> Option<T> {
     let b = e.db().kv().get(NS, key).ok()??;
     let plain = db::decompress(&b).ok()?;
     let s: Stored<T> = serde_json::from_slice(&plain).ok()?;
     (s.stamp == stamp).then_some(s.part)
 }
 
-fn write_kept<T: Serialize>(e: &Engine, key: &str, stamp: u64, part: &T) {
+pub(crate) fn write_kept<T: Serialize>(e: &Engine, key: &str, stamp: u64, part: &T) {
     // (a part not kept is only made again next time)
     if let Ok(json) = serde_json::to_vec(&Stored { stamp, part })
         && let Ok(b) = db::compress(&json, db::Level::HOT)

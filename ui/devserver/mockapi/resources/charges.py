@@ -392,17 +392,25 @@ def charging_places(req):
     return {"cars": car_ids, "items": items, "next": nxt}
 
 
+DC_SESSIONS_MAX = 200
+
+
 def dc_curve(req):
     h = req.history()
     a, b = req.period()
     places = _place_ids(req)
-    out = {"car": req.car, "time_zone": req.tz(), "median": [], "sessions": []}
+    # without from_ms and to_ms: all of the car's history (the Charges page's curve shows all time)
+    out = {"car": req.car, "time_zone": req.tz(), "median": [], "sessions": [], "total": 0, "since_ms": None}
     if h is None:
         return out
     by_soc = {}
-    for c in _charges_of(req, h, a, b):
-        if c.ckind != "dc" or (places and piece_pid(req.app, c) not in places):
-            continue
+    matching = [c for c in _charges_of(req, h, a, b)
+                if c.ckind == "dc" and not (places and piece_pid(req.app, c) not in places)]
+    matching.sort(key=lambda c: c.start)
+    out["total"] = len(matching)
+    out["since_ms"] = matching[0].start if matching else None
+    # the newest 200, oldest first
+    for c in matching[-DC_SESSIONS_MAX:]:
         pts = []
         last = None
         end = min(req.now, c.data_end)
