@@ -1359,6 +1359,10 @@ impl Engine {
     /// started (its work is run by the caller, one car).
     pub(crate) fn shadow_of(&self, db: Db) -> Result<Engine> {
         let e = Engine::new(db, self.inner.store.clone(), self.inner.opts.clone());
+        // (its noted spans, the stored API data built into the new history, built as the history in use builds
+        // them: a window of about a day or less whole, a longer one in slices of about a day
+        // ([`crate::Options::noted_slice_ms`]), never in pieces of an hour, which only rebuilt more windows where
+        // nothing waits for a car of the shadow but this run, nor whole, which held all of a long span's data at once)
         *lock(&e.inner.handle) = Some(self.handle()?);
         e.set_default_time_zone(&self.inner.default_zone());
         e.set_import_gap_fill(self.import_gap_fill());
