@@ -537,7 +537,7 @@ async fn run(cli: Cli, mounts: bool) -> Result<ExitCode, Box<dyn std::error::Err
                 offer: offer_move.filter(|s| !s.trim().is_empty()),
             };
             let net = Net { bind, upload: cli.upload_port, web: cli.web_port };
-            serve(&data, &keys, &net, &names, &env, accounts::Hashing::STRONG).await?
+            serve(&data, &keys, &net, &names, &env, accounts::Hashing::STRONG, &Control::signals()).await?
         }
         Cmd::Init => {
             std::fs::create_dir_all(&data)?;
@@ -814,6 +814,7 @@ struct Net {
 
 /// Runs the server until stopped: the upload port, the engine and the web port, started again after an import is
 /// switched to, a move undone or a move coming in. `hashing`: the accounts' password hashing (tests make it fast).
+/// `ctl`: the stop signal.
 async fn serve(
     data: &Path,
     keys: &Path,
@@ -821,6 +822,7 @@ async fn serve(
     names: &[String],
     env: &MoveEnv,
     hashing: accounts::Hashing,
+    ctl: &Control,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let port = net.upload;
     tracing::info!("Sentry Mate {VERSION}");
@@ -836,17 +838,20 @@ async fn serve(
     // the web pages' set-up claim, kept across the starts below (a restore's switch starts the web side again)
     let claim = web::moving::ClaimKeep::default();
     loop {
-        if !carry_on_import(data, keys, &mut refused).await {
+        if !carry_on_import(data, keys, &mut refused, ctl).await {
             tracing::info!("stopping");
             return Ok(());
         }
-        if !carry_on_move(data, keys, env, port, &mut tried).await {
+        if !carry_on_move(data, keys, env, port, &mut tried, ctl).await {
             tracing::info!("stopping");
             return Ok(());
         }
         let Instance { mut server, housekeeping, offer, ticker, confirm, mut side } =
             start(data, keys, &gate, net, names, env, hashing, &claim).await?;
+        ctl.started(&side, &offer);
         let mut housekeeping = Some(housekeeping);
+        // how long the last stop waits for the engine's work (none left to wait for after a move's wait)
+        let mut last_wait = site::ENGINE_STOP;
         let mut moved = offer.watch();
         let was_moved = offer.is_moved();
         let ready = import_ready(data.to_path_buf(), keys.to_path_buf(), refused.clone());
@@ -882,7 +887,8 @@ async fn serve(
                     r?;
                     return Ok(());
                 }
-                _ = shutdown() => break Next::Stop,
+                _ = ctl.stopped() => break Next::Stop,
+                _ = ctl.restart_asked() => break Next::Restart,
                 _ = &mut ready => break Next::Import,
                 _ = look.tick(), if !incoming.running() => {
                     if incoming.look(data, keys).await {
@@ -906,13 +912,14 @@ async fn serve(
                         if let Some(h) = housekeeping.take() {
                             h.abort();
                         }
-                        let (stopped, lingering) = side.stop_for_move(site::ENGINE_STOP_RESTART).await;
+                        // (a short wait here: the web side isn't served meanwhile; the rest is waited for below)
+                        let (stopped, lingering) = side.stop_for_move(site::ENGINE_STOP).await;
                         if let Some(l) = lingering {
                             // (the data is about to be the new server's: nothing writes it here once the move is told
                             // it stopped; meanwhile the web side still answers, and a stop signal stops the server
                             // without telling the move, as the end of a server that stops then would)
                             let ended = tokio::select! {
-                                ended = lingered(l, "move") => ended,
+                                ended = lingered(l, "move", ctl) => ended,
                                 r = &mut side.web => {
                                     stop(&mut housekeeping);
                                     incoming.stop().await;
@@ -922,6 +929,8 @@ async fn serve(
                                 }
                             };
                             if !ended {
+                                // (the engine stopped already and its wait was given up: the stop doesn't wait again)
+                                last_wait = Duration::ZERO;
                                 break Next::Stop;
                             }
                         }
@@ -950,17 +959,21 @@ async fn serve(
         match next {
             Next::Stop => {
                 stop(&mut housekeeping);
-                side.stop(site::ENGINE_STOP, IMPORTS_STOP).await;
+                side.stop(last_wait, IMPORTS_STOP).await;
                 tracing::info!("stopping");
                 return Ok(());
             }
             Next::Restart => {
                 stop(&mut housekeeping);
-                // (the next start opens the same data folder: none of this engine's writes may come after)
-                let (left, lingering) = side.stop(site::ENGINE_STOP_RESTART, IMPORTS_STOP_RESTART).await;
-                if let Some(l) = lingering
-                    && !lingered(l, "restart").await
-                {
+                // (the next start opens the same data folder: none of this engine's writes may come after. A short
+                // wait first, then the rest listening for a stop signal; one seen meanwhile stops the server rather
+                // than start it again)
+                let (left, lingering) = side.stop(site::ENGINE_STOP, IMPORTS_STOP_RESTART).await;
+                let ended = match lingering {
+                    Some(l) => lingered(l, "restart", ctl).await,
+                    None => true,
+                };
+                if !ended || ctl.is_stopped() {
                     tracing::info!("stopping");
                     return Ok(());
                 }
@@ -975,12 +988,13 @@ async fn serve(
         // an import was read and checked by `import` while this server ran: stop the writes, switch, start again
         tracing::info!("import: the imported data is checked; this server stops its uploads and switches to it");
         let g = gate.clone();
-        // the history and the web side first: they write to the data folder without the gate
-        let (left, lingering) = side.stop(site::ENGINE_STOP_RESTART, IMPORTS_STOP_RESTART).await;
+        // the history and the web side first: they write to the data folder without the gate (a short wait first,
+        // then the rest listening for a stop signal)
+        let (left, lingering) = side.stop(site::ENGINE_STOP, IMPORTS_STOP_RESTART).await;
         if left > 0 {
             if let Some(l) = lingering {
                 // (a stop signal meanwhile ends the wait: the process exits either way)
-                lingered(l, "import").await;
+                lingered(l, "import", ctl).await;
             }
             stop(&mut housekeeping);
             return Err(restart_refused(left));
@@ -989,13 +1003,19 @@ async fn serve(
             // the engine's own background work still writes the data folder: no switch under it; tried again once it
             // ended, as when the writes don't pause in time
             tracing::warn!("import: the history's background work didn't stop in time; trying again once it has");
-            let ended = lingered(l, "import").await;
+            let ended = lingered(l, "import", ctl).await;
             stop(&mut housekeeping);
             if !ended {
                 tracing::info!("stopping");
                 return Ok(());
             }
             continue;
+        }
+        if ctl.is_stopped() {
+            // (a stop signal while the engine stopped: no switch now; the next start switches to it)
+            stop(&mut housekeeping);
+            tracing::info!("stopping");
+            return Ok(());
         }
         let pause = match tokio::task::spawn_blocking(move || g.pause(GATE_WAIT)).await? {
             Ok(p) => p,
@@ -1400,7 +1420,14 @@ fn code_id(code: &str) -> Option<String> {
 /// its copy is done. The copy itself runs once the server is up ([`MoveRun`], the web side showing it); a problem
 /// only the owner can solve is said in the log, and the server starts as usual (it has no tokens, so nothing reaches
 /// it). `false`: told to stop meanwhile.
-async fn carry_on_move(data: &Path, keys: &Path, env: &MoveEnv, port: u16, tried: &mut Option<String>) -> bool {
+async fn carry_on_move(
+    data: &Path,
+    keys: &Path,
+    env: &MoveEnv,
+    port: u16,
+    tried: &mut Option<String>,
+    ctl: &Control,
+) -> bool {
     let opts = Arc::new(move_options());
     let mut just_begun = false;
     loop {
@@ -1488,7 +1515,7 @@ async fn carry_on_move(data: &Path, keys: &Path, env: &MoveEnv, port: u16, tried
                 tokio::pin!(run);
                 let r = tokio::select! {
                     r = &mut run => r,
-                    _ = shutdown() => {
+                    _ = ctl.stopped() => {
                         opts.stop.store(true, std::sync::atomic::Ordering::Relaxed);
                         let _ = run.await;
                         return false;
@@ -1526,7 +1553,7 @@ async fn carry_on_move(data: &Path, keys: &Path, env: &MoveEnv, port: u16, tried
                         tracing::warn!("move: trying again in {} s", SWITCH_AGAIN.as_secs());
                         tokio::select! {
                             _ = tokio::time::sleep(SWITCH_AGAIN) => continue,
-                            _ = shutdown() => return false,
+                            _ = ctl.stopped() => return false,
                         }
                     }
                 }
@@ -1724,7 +1751,7 @@ const SWITCH_AGAIN: Duration = Duration::from_secs(30);
 /// is finished before anything else: the server never starts on a data folder switched half way (files of the
 /// import beside the vault of the first start). If it can't be finished (a full disk, say), the server waits and
 /// tries again. `false`: the server was told to stop meanwhile.
-async fn carry_on_import(data: &Path, keys: &Path, refused: &mut Option<String>) -> bool {
+async fn carry_on_import(data: &Path, keys: &Path, refused: &mut Option<String>, ctl: &Control) -> bool {
     loop {
         match pending_import(data, keys).await {
             moving::Pending::None => return true,
@@ -1745,7 +1772,7 @@ async fn carry_on_import(data: &Path, keys: &Path, refused: &mut Option<String>)
                 );
                 tokio::select! {
                     _ = tokio::time::sleep(SWITCH_AGAIN) => {}
-                    _ = shutdown() => return false,
+                    _ = ctl.stopped() => return false,
                 }
             }
             moving::Pending::Reading { percent } => {
@@ -2525,12 +2552,13 @@ async fn finish_here_or_wait(data: &Path, keys: &Path, port: u16) -> Result<Exit
     match gate::ServerLock::try_take(data)? {
         Some(lock) => {
             let opts = Arc::new(move_options());
+            let ctl = Control::signals();
             let (d, k, o) = (data.to_path_buf(), keys.to_path_buf(), opts.clone());
             let run = tokio::task::spawn_blocking(move || moving::pull::run(&d, &k, &o));
             tokio::pin!(run);
             let r = tokio::select! {
                 r = &mut run => r?,
-                _ = shutdown() => {
+                _ = ctl.stopped() => {
                     opts.stop.store(true, std::sync::atomic::Ordering::Relaxed);
                     let _ = run.await;
                     eprintln!("move: stopped; it carries on from here when the server (or this command) runs again");
@@ -2626,29 +2654,104 @@ async fn move_from_cmd(
 /// Waits until the engine's own threads that still write the data folder ended (`what` waits for them), or for a stop
 /// signal: whether they ended. After a stop signal the server stops with the data folder unchanged (no switch, move or
 /// start again under them), as it does when stopped at any other time.
-async fn lingered(l: site::Lingering, what: &str) -> bool {
+async fn lingered(l: site::Lingering, what: &str, ctl: &Control) -> bool {
     tokio::select! {
         _ = l.wait(what) => true,
-        _ = shutdown() => false,
+        _ = ctl.stopped() => false,
     }
 }
 
-/// Ctrl-C or SIGTERM (`docker stop`).
-async fn shutdown() {
-    #[cfg(unix)]
-    {
-        let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) else {
-            return std::future::pending().await;
-        };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
+/// What ends the server from outside: Ctrl-C or SIGTERM (`docker stop`), listened for once for the whole run, so a
+/// signal while the server is busy with something else (a stop, a switch, a move's wait) is not lost but seen at
+/// its next look. Tests stop it (and start it again) themselves.
+#[derive(Clone)]
+struct Control {
+    stop: Arc<tokio::sync::watch::Sender<bool>>,
+    #[cfg(test)]
+    test: Arc<TestHooks>,
+}
+
+impl Control {
+    /// Listens for Ctrl-C and SIGTERM from now on (in a runtime).
+    fn signals() -> Control {
+        let ctl = Control::new();
+        let tx = ctl.stop.clone();
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            // (subscribed here and now, not when first waited for: a signal from now on is never missed)
+            let (int, term) = (signal(SignalKind::interrupt()), signal(SignalKind::terminate()));
+            tokio::spawn(async move {
+                let (mut int, mut term) = match (int, term) {
+                    (Ok(i), Ok(t)) => (i, t),
+                    (i, t) => {
+                        tracing::warn!("stop signals can't be listened for: {:?} {:?}", i.err(), t.err());
+                        return;
+                    }
+                };
+                tokio::select! {
+                    _ = int.recv() => {}
+                    _ = term.recv() => {}
+                }
+                tx.send_replace(true);
+            });
+        }
+        #[cfg(not(unix))]
+        {
+            let c = tokio::signal::windows::ctrl_c();
+            tokio::spawn(async move {
+                let Ok(mut c) = c else { return };
+                c.recv().await;
+                tx.send_replace(true);
+            });
+        }
+        ctl
+    }
+
+    fn new() -> Control {
+        Control {
+            stop: Arc::new(tokio::sync::watch::channel(false).0),
+            #[cfg(test)]
+            test: Arc::new(TestHooks::default()),
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+
+    /// Ends when a stop was asked for (at once when it was before).
+    async fn stopped(&self) {
+        let mut rx = self.stop.subscribe();
+        // (the sender lives as long as this: never closed)
+        let _ = rx.wait_for(|s| *s).await;
     }
+
+    /// Whether a stop was asked for.
+    fn is_stopped(&self) -> bool {
+        *self.stop.borrow()
+    }
+
+    /// Tests: what started (its engine and its move side).
+    fn started(&self, _side: &Side, _offer: &OfferAndUploads) {
+        #[cfg(test)]
+        if let Some(e) = &_side.engine {
+            self.test.starts.send_modify(|s| s.push((e.engine.clone(), _offer.offer.clone())));
+        }
+    }
+
+    /// Tests: a restart asked for (never otherwise).
+    async fn restart_asked(&self) {
+        #[cfg(test)]
+        self.test.restart.notified().await;
+        #[cfg(not(test))]
+        std::future::pending::<()>().await;
+    }
+}
+
+/// What tests see of and ask of a running server.
+#[cfg(test)]
+#[derive(Default)]
+struct TestHooks {
+    /// Each start's engine and move side, in turn.
+    starts: tokio::sync::watch::Sender<Vec<(engine::Engine, Arc<moving::old::Offer>)>>,
+    restart: tokio::sync::Notify,
 }
 
 #[cfg(test)]
@@ -2801,7 +2904,9 @@ mod tests {
         std::fs::create_dir_all(&k).unwrap();
         std::fs::write(k.join("sentry-mate.key"), b"old-key").unwrap();
         let net = Net { bind: "127.0.0.1".into(), upload: 0, web: 0 };
-        let e = serve(&d, &k, &net, &[], &MoveEnv::default(), accounts::Hashing::FAST_FOR_TESTS).await.unwrap_err();
+        let ctl = Control::new();
+        let e =
+            serve(&d, &k, &net, &[], &MoveEnv::default(), accounts::Hashing::FAST_FOR_TESTS, &ctl).await.unwrap_err();
         assert!(e.to_string().contains("has a key file"), "{e}");
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "something was written to the data folder");
     }
@@ -2923,6 +3028,115 @@ mod tests {
         std::fs::create_dir_all(nd.join("accounts")).unwrap();
         std::fs::write(nd.join("accounts").join("account-1.sealed"), b"x").unwrap();
         assert!(moving::import::unused_but(&nd, &nk, &import_options().first_start_also).is_err());
+    }
+
+    /// New data and keys folders under `dir`, and a control of the server for the test.
+    fn new_server(dir: &Path) -> (Control, PathBuf, PathBuf) {
+        let (d, k) = (dir.join("data"), dir.join("keys"));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::create_dir_all(&k).unwrap();
+        (Control::new(), d, k)
+    }
+
+    /// The first start's engine and move side, once it started.
+    async fn first_start(ctl: &Control) -> (engine::Engine, Arc<moving::old::Offer>) {
+        let mut starts = ctl.test.starts.subscribe();
+        let Ok(s) = tokio::time::timeout(Duration::from_secs(120), starts.wait_for(|s| !s.is_empty())).await else {
+            panic!("the server didn't start within 120 s")
+        };
+        s.unwrap()[0].clone()
+    }
+
+    /// Waits until the engine's own threads that write the data folder ended (the start's warm pass among them), so a
+    /// test holds the only one.
+    async fn writers_idle(e: &engine::Engine) {
+        for _ in 0..600 {
+            if e.writers_running() == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the engine's own writers still ran 30 s after its start");
+    }
+
+    /// The engine's own work that writes the data folder (a full rebuild's worker, held here as one under way) still
+    /// runs when a restart stops the engine: a stop signal meanwhile ends the server within seconds, rather than once
+    /// the restart's whole wait is over, and the server never starts again under that work.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_signal_while_a_restart_waits_for_the_engines_work_ends_the_server_within_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctl, d, k) = new_server(dir.path());
+        let net = Net { bind: "127.0.0.1".into(), upload: 0, web: 0 };
+        let env = MoveEnv::default();
+        let serving = serve(&d, &k, &net, &[], &env, accounts::Hashing::FAST_FOR_TESTS, &ctl);
+        tokio::pin!(serving);
+        let held = tokio::select! {
+            r = &mut serving => panic!("the server ended: {r:?}"),
+            held = async {
+                let (engine, _) = first_start(&ctl).await;
+                writers_idle(&engine).await;
+                let held = engine.hold_writer().unwrap();
+                ctl.test.restart.notify_one();
+                // the restart's stop is under way, waiting for the held work
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                held
+            } => held,
+        };
+        let t = std::time::Instant::now();
+        ctl.stop.send_replace(true);
+        let r = tokio::time::timeout(Duration::from_secs(10), &mut serving).await;
+        let Ok(r) = r else { panic!("the server still ran 10 s after the stop signal") };
+        r.unwrap();
+        assert!(t.elapsed() < Duration::from_secs(10));
+        assert_eq!(ctl.test.starts.borrow().len(), 1, "started again while the engine's work still ran");
+        drop(held);
+    }
+
+    /// The data moves away while the engine's own work that writes the data folder (a full rebuild's worker, held here)
+    /// still runs: the web port goes on answering while the move waits for it, the move is told this server stopped
+    /// only once it ended, and a stop signal then ends the server within seconds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn while_a_move_waits_for_the_engines_work_the_web_port_answers_and_the_move_is_told_once_it_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctl, d, k) = new_server(dir.path());
+        let web = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let net = Net { bind: "127.0.0.1".into(), upload: 0, web };
+        let env = MoveEnv::default();
+        let serving = serve(&d, &k, &net, &[], &env, accounts::Hashing::FAST_FOR_TESTS, &ctl);
+        tokio::pin!(serving);
+        tokio::select! {
+            r = &mut serving => panic!("the server ended: {r:?}"),
+            _ = async {
+                let (engine, offer) = first_start(&ctl).await;
+                assert!(health::web_answers(web, Duration::from_secs(10)).await, "the web port didn't answer");
+                writers_idle(&engine).await;
+                let held = engine.hold_writer().unwrap();
+                let o = offer.clone();
+                tokio::task::spawn_blocking(move || o.hold_moved_for_tests()).await.unwrap().unwrap();
+                // the move's stop, then its wait for the held work: the web port answers within it
+                let t = std::time::Instant::now();
+                while !health::web_answers(web, Duration::from_secs(2)).await {
+                    assert!(t.elapsed() < Duration::from_secs(40), "the web port didn't answer during the move's wait");
+                }
+                for _ in 0..4 {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    assert!(health::web_answers(web, Duration::from_secs(5)).await, "the web port stopped answering");
+                }
+                assert!(engine.writers_running() == 1 && !offer.is_quiet(), "told the move while the work still ran");
+                drop(held);
+                for _ in 0..200 {
+                    if offer.is_quiet() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert!(offer.is_quiet(), "the move wasn't told this server stopped once the work ended");
+            } => {}
+        }
+        ctl.stop.send_replace(true);
+        let r = tokio::time::timeout(Duration::from_secs(10), &mut serving).await;
+        let Ok(r) = r else { panic!("the server still ran 10 s after the stop signal") };
+        r.unwrap();
     }
 
     #[test]

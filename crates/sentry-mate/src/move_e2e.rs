@@ -252,9 +252,17 @@ fn serving(data: &Path, keys: &Path) -> (u16, u16, tokio::task::JoinHandle<Resul
     let (d, k) = (data.to_path_buf(), keys.to_path_buf());
     let server = tokio::spawn(async move {
         let net = Net { bind: "127.0.0.1".into(), upload, web: web_port };
-        serve(&d, &k, &net, &["localhost".to_string()], &MoveEnv::default(), accounts::Hashing::FAST_FOR_TESTS)
-            .await
-            .map_err(|e| e.to_string())
+        serve(
+            &d,
+            &k,
+            &net,
+            &["localhost".to_string()],
+            &MoveEnv::default(),
+            accounts::Hashing::FAST_FOR_TESTS,
+            &Control::new(),
+        )
+        .await
+        .map_err(|e| e.to_string())
     });
     (upload, web_port, server)
 }

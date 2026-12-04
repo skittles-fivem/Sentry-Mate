@@ -758,6 +758,13 @@ impl Offer {
         Ok(())
     }
 
+    /// Holds this server as moved now, as a finished move does (tests of what the running server then does: a real
+    /// move needs two servers). Nothing of the move is written.
+    #[doc(hidden)]
+    pub fn hold_moved_for_tests(&self) -> Result<(), Error> {
+        self.hold_moved()
+    }
+
     /// Whether this server's data moved (it takes no uploads).
     pub fn is_moved(&self) -> bool {
         lock(&self.hold).is_some()

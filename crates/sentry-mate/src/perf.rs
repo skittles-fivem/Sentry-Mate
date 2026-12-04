@@ -72,7 +72,7 @@ async fn start(data: &Path, keys: &Path, first: bool) -> Server {
     let (d, k) = (data.to_path_buf(), keys.to_path_buf());
     let task = tokio::spawn(async move {
         let net = Net { bind: "127.0.0.1".into(), upload, web: web_port };
-        serve(&d, &k, &net, &[], &MoveEnv::default(), accounts::Hashing::FAST_FOR_TESTS)
+        serve(&d, &k, &net, &[], &MoveEnv::default(), accounts::Hashing::FAST_FOR_TESTS, &Control::new())
             .await
             .map_err(|e| e.to_string())
     });

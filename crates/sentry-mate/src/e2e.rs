@@ -156,7 +156,7 @@ async fn a_seeded_server_shows_its_made_up_car_on_the_web_port() {
     let (d, k) = (data.clone(), keys.clone());
     let server = tokio::spawn(async move {
         let net = Net { bind: "127.0.0.1".into(), upload, web: web_port };
-        serve(&d, &k, &net, &[], &MoveEnv::default(), accounts::Hashing::FAST_FOR_TESTS)
+        serve(&d, &k, &net, &[], &MoveEnv::default(), accounts::Hashing::FAST_FOR_TESTS, &Control::new())
             .await
             .map_err(|e| e.to_string())
     });
@@ -282,7 +282,7 @@ async fn two_seeded_cars_stay_two_cars_and_their_keys_and_tokens_are_served() {
     let (d, k) = (data.clone(), keys.clone());
     let server = tokio::spawn(async move {
         let net = Net { bind: "127.0.0.1".into(), upload, web: web_port };
-        serve(&d, &k, &net, &[], &MoveEnv::default(), accounts::Hashing::FAST_FOR_TESTS)
+        serve(&d, &k, &net, &[], &MoveEnv::default(), accounts::Hashing::FAST_FOR_TESTS, &Control::new())
             .await
             .map_err(|e| e.to_string())
     });
@@ -613,7 +613,7 @@ fn start_serving_as(
     let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
     let server = tokio::spawn(async move {
         let net = Net { bind: "127.0.0.1".into(), upload, web: web_port };
-        serve(&d, &k, &net, &names, &MoveEnv::default(), accounts::Hashing::FAST_FOR_TESTS)
+        serve(&d, &k, &net, &names, &MoveEnv::default(), accounts::Hashing::FAST_FOR_TESTS, &Control::new())
             .await
             .map_err(|e| e.to_string())
     });
