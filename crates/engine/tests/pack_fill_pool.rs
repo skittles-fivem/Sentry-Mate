@@ -3,7 +3,9 @@
 //! only a couple of blocking threads, as a server with few cores has: the fills never hold those threads, so a car's
 //! Data health answers, its new logs are decoded and every fill ends. And a read of a stored log that fails while a
 //! day's reading is worked out keeps nothing for the day (a reading of "none" would stay until the day's logs change).
-//! Made-up cars only (`synth`).
+//! A stop of the engine ends the fill thread, and nothing is kept after it. The judge's records read on a thread of
+//! their own, as a lane reads them, answer while every blocking thread of the runtime is held. Made-up cars only
+//! (`synth`).
 
 use engine::query::{self, Period, battery, pack_logs};
 use engine::{Engine, Options};
@@ -198,6 +200,68 @@ fn every_cars_pack_fill_on_a_small_blocking_pool_leaves_health_and_new_logs_answ
             assert!(!days.is_empty(), "car {car}: no day worked out");
         }
         assert!(e.pool_answers());
+    });
+}
+
+/// The judge's records of a key read on a thread of its own, as a lane reads them, while every blocking thread of the
+/// runtime is held: they answer at once, the same as read through the runtime before (a lane holding its car never
+/// waits for those threads).
+#[test]
+fn the_judges_records_read_on_a_lane_like_thread_answer_while_the_runtimes_blocking_threads_are_held() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    bounded(rt, Duration::from_secs(120), |h| {
+        let k = kit(&h);
+        let e = k.engine.clone();
+        let logs = logs_of(5, 3);
+        h.block_on(async {
+            send(&k, &logs).await;
+            e.idle().await;
+        });
+        settled(&e);
+        let key = synth::Scenario::new(41).car(5).vehicle_key();
+        let name = logs[0].name.clone();
+        let (record, since) =
+            h.block_on(async { (k.judge.record(&key, &name).await, k.judge.judged_since(&key, 0).await) });
+        let (record, since) = (format!("{record:?}"), format!("{since:?}"));
+        assert!(record.starts_with("Some("), "{record}");
+        assert!(since.contains(&name), "{since}");
+
+        // every blocking thread of the runtime held
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let go_rx = Arc::new(std::sync::Mutex::new(go_rx));
+        let (held_tx, held_rx) = mpsc::channel::<()>();
+        for _ in 0..2 {
+            let (go_rx, held_tx) = (go_rx.clone(), held_tx.clone());
+            drop(h.spawn_blocking(move || {
+                let _ = held_tx.send(());
+                let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(60));
+            }));
+        }
+        for _ in 0..2 {
+            held_rx.recv_timeout(Duration::from_secs(10)).expect("a blocking thread never started");
+        }
+
+        // (another judge of the same CAN folder: they share what they keep of its keys)
+        let judge = Judge::new(k.store.clone());
+        let (key2, name2) = (key.clone(), name.clone());
+        let here = within(Duration::from_secs(5), move || {
+            (
+                format!("{:?}", judge.record_here(&key2, &name2)),
+                format!("{:?}", judge.judged_since_here(&key2, 0)),
+                format!("{:?}", judge.judged_since_within_here(&key2, 0, Duration::from_secs(1))),
+            )
+        });
+        let _ = go_tx.send(());
+        let _ = go_tx.send(());
+        let (r, s, sw) = here.expect("the judge's records did not answer on a thread of their own");
+        assert_eq!(r, record);
+        assert_eq!(s, since);
+        assert_eq!(sw, format!("Some({since})"));
     });
 }
 
