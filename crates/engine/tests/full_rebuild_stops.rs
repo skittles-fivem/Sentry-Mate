@@ -2306,6 +2306,98 @@ fn a_window_built_inside_what_a_job_built_between_two_slices_has_the_job_plan_ag
     });
 }
 
+/// Saves the car's source order (as its settings page does): its inputs job is asked for.
+fn set_order(e: &Engine, car: u32, order: &[&str]) {
+    let now = serde_json::to_value(query::fleet::car_settings(e, car).unwrap()).unwrap();
+    let mut body = serde_json::Map::new();
+    body.insert("version".into(), now["version"].clone());
+    body.insert("source_order".into(), serde_json::json!(order));
+    query::fleet::patch_settings(e, car, &body).unwrap();
+}
+
+/// A job building a long window of the car's API data, planned a few times (KEEP_AFTER) in the one call as the Tesla
+/// API's fixes are stored while it plans, and between two of its slices the car's source order saved: the job plans
+/// the window again from its start under the new order, though it was planned KEEP_AFTER times already, never fusing
+/// its rest with the plan made under the old order (whose rows would be written over what the order's inputs job
+/// builds, for good). (The inputs job waits for the saves to settle, here until the job is done, so that no other
+/// build of the car plans the window meanwhile.)
+#[test]
+fn a_source_order_saved_between_two_slices_of_a_job_has_its_window_planned_again_under_the_new_order() {
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+    const H: u64 = 3_600_000;
+    const ORDER: [&str; 4] = ["teslafi_api", "tesla_api", "smo", "teslamate_local"];
+    let while_planned = |n: u64| T0_MS + (42 + 12 * n) * H;
+    let rt = rt();
+    rt.block_on(async {
+        let k =
+            kit_with(Options { workers: 2, noted_slice_ms: 8 * H, rebuild_settle_ms: 10_000, ..Options::default() });
+        let car = four_days_noted(&k, |j| j < 6).await;
+        let e = k.engine.clone();
+        let old = e.source_order(car);
+        // (the windows planned; the stores while planned; the order saved; the plans before the job went on)
+        let plans = Arc::new(Mutex::new(Vec::new()));
+        let (stored, saved, before) =
+            (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+        e.window_plans_for_tests(car);
+        let (e2, pl2, st2, s2) = (e.clone(), plans.clone(), stored.clone(), saved.clone());
+        e.plan_stretch_hook_for_tests(Some(Arc::new(move |c| {
+            let new = e2.window_plans_for_tests(c);
+            let began = !new.is_empty();
+            pl2.lock().unwrap().extend(new);
+            // (the job's first three plans each with a run of fixes stored while planned: the last plan kept)
+            if began && !s2.load(Ordering::SeqCst) && st2.load(Ordering::SeqCst) < 3 {
+                let n = st2.fetch_add(1, Ordering::SeqCst);
+                store_api_fixes(&e2, c, while_planned(n), 5, FAR_API);
+            }
+        })));
+        let job = Arc::new(AtomicU64::new(u64::MAX));
+        let (e3, pl3, s3, b3, j3) = (e.clone(), plans.clone(), saved.clone(), before.clone(), job.clone());
+        e.noted_piece_hook_for_tests(Some(Arc::new(move |c| {
+            if s3.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            // the source order saved after the job's first slice
+            set_order(&e3, c, &ORDER);
+            j3.store(e3.jobs()[0].id, Ordering::SeqCst);
+            let mut p = pl3.lock().unwrap();
+            p.extend(e3.window_plans_for_tests(c));
+            b3.store(p.len() as u64, Ordering::SeqCst);
+        })));
+        let pieces = e.noted_spans_for_tests();
+        e.api_build_for_tests(car);
+        e.idle().await;
+        e.noted_piece_hook_for_tests(None);
+        e.plan_stretch_hook_for_tests(None);
+        let built = e.noted_spans_for_tests() - pieces;
+        let mut plans = plans.lock().unwrap().clone();
+        plans.extend(e.window_plans_for_tests(car));
+        // (the inputs job, which built the car's windows again under the new order once the job was done)
+        let id = job.load(Ordering::SeqCst);
+        let began = std::time::Instant::now();
+        while e.job(id).is_some_and(|j| j.status == engine::JobStatus::Running) {
+            assert!(began.elapsed() < std::time::Duration::from_secs(120), "the inputs job never ended");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        e.idle().await;
+        assert_eq!(e.job(id).map(|j| j.status), Some(engine::JobStatus::Done));
+        assert!(saved.load(Ordering::SeqCst), "the job's first slice never came");
+        assert_ne!(e.source_order(car), old, "the order was not saved");
+        assert_eq!(stored.load(Ordering::SeqCst), 3, "planned {plans:?}: not three times before its first slice");
+        assert!(built >= 3, "the window was built in {built} pieces");
+        assert!(api_noted(&k, car).is_empty(), "the note was left");
+        assert!(api_going(&k, car).is_empty(), "the window was left noted as going");
+        assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+        let start = plans.first().expect("the window was planned").0;
+        assert!(start < T0_MS + H, "the window starts at {start}");
+        let before = before.load(Ordering::SeqCst) as usize;
+        assert!(
+            plans.len() > before && plans[before..].iter().all(|p| p.0 == start),
+            "the job kept its plan made under the old order: {plans:?} ({before} before the order was saved)"
+        );
+    });
+}
+
 /// The rest of a long noted window kept by an older version (its entry with no stamp, [`api_going`]) reads, and is
 /// built as the window's, planned again over all of it from its start, as the window built whole.
 #[test]

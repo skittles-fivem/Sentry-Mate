@@ -1538,7 +1538,8 @@ impl Engine {
     /// car goes first), so neither the car is held nor all of the window's samples are kept for as long as the whole
     /// window takes ([`timeline::plan_fixes`]). The plan the window's samples fused whole give. `None`: `left` says the
     /// work is left to a full rebuild of the car ([`Engine::rebuild_noted_by`]), the plan left. `count`: its fixes left
-    /// out are counted (the window's first plan).
+    /// out are counted (the window's first plan). Returned with the car's source order it was worked out under: which
+    /// input's fixes are trusted and which runs are left out follow it, so a plan is for that order alone.
     fn plan_window(
         &self,
         car: CarId,
@@ -1546,7 +1547,7 @@ impl Engine {
         to: u64,
         count: bool,
         left_to_full: &dyn Fn() -> bool,
-    ) -> Result<Option<timeline::FixPlan>> {
+    ) -> Result<Option<(timeline::FixPlan, model::SourceOrder)>> {
         {
             // (tests: the windows planned, the last few)
             let mut v = lock(&self.inner.window_plans);
@@ -1596,7 +1597,7 @@ impl Engine {
         if count {
             self.inner.counters.gps_fixes_dropped.fetch_add(plan.fixes_dropped, Ordering::Relaxed);
         }
-        Ok(Some(plan))
+        Ok(Some((plan, order)))
     }
 
     /// Notes the GPS word of the samples of `[from, to)` fused ([`Engine::fuse_window`]): the car's live position by
@@ -1961,6 +1962,15 @@ impl Engine {
             // last plan is kept for the rest of it, its new seconds fused with it as it is, so the car's live data
             // never keeps its window from being built, nor makes each slice read all the rest of the window again.
             hold.name(&format!("{what}, {} to {}", day_words(from), day_words(to)));
+            // (the car's source order changed since the window was planned, an owner's save: which input's fixes the
+            // plan trusts and which runs it leaves out follow the order, so the plan is the old order's, never fused
+            // with again, however often the window was planned already (its inputs job, building the car's windows
+            // again day by day meanwhile, would have its rows written over with it for good); planned again, counted
+            // as one more of the window's plans)
+            if planned.as_ref().is_some_and(|(w, _)| w.from == start && w.order != self.source_order(car)) {
+                planned = None;
+                mine = None;
+            }
             // (the window planned, a slice of it built here, its rest noted as going no longer the one this wrote
             // (something else built it to its end, cleared it, or built from its start again, between two slices),
             // or something noted again before its rest (what was built of it, as a key's samples taken out or a
@@ -1984,10 +1994,12 @@ impl Engine {
                 // (its fixes left out counted once per window, however often it is planned: the lane, which plans it
                 // again each turn, only before its first slice is built)
                 let count = plans.1 == 0 && (by == NotedBy::Job || !slices.iter().any(|s| s.0 == start));
-                let Some(plan) = self.plan_window(car, start, to, count, &full_wants)? else { return Ok(()) };
+                let Some((plan, order)) = self.plan_window(car, start, to, count, &full_wants)? else {
+                    return Ok(());
+                };
                 // (no slice built with this plan yet)
                 mine = None;
-                planned = Some((WindowPlan { from: start, to, plan }, false));
+                planned = Some((WindowPlan { from: start, to, plan, order }, false));
                 plans.1 = plans.1.saturating_add(1);
                 // (the planning held the car only a stretch at a time: the turn's budget is for its slices)
                 began = Instant::now();
@@ -2835,11 +2847,12 @@ pub(crate) enum Built {
 }
 
 /// A window built in slices ([`Engine::rebuild_noted`]), `[from, to)`, and its plan of the GPS fixes worked out over
-/// all of it ([`Engine::plan_window`]).
+/// all of it ([`Engine::plan_window`]), under the car's source order `order`.
 pub(crate) struct WindowPlan {
     from: u64,
     to: u64,
     plan: timeline::FixPlan,
+    order: model::SourceOrder,
 }
 
 /// How many plans of a long window's GPS fixes ([`Engine::plan_window`]) are worked out at most, over all of it, as
