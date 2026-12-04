@@ -3419,9 +3419,7 @@ impl Engine {
             from_ms: 0,
             to_ms: u64::MAX,
         });
-        if let Ok(now) = crate::query::now::now_view(self, car) {
-            self.emit(Event::Now { car, now: Box::new(now) });
-        }
+        self.emit_now(car);
         self.full_after_switch(car, redo, positions)?;
         Ok(true)
     }

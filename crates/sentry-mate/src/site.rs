@@ -329,7 +329,7 @@ fn translate(
     last: &mut std::collections::HashMap<model::CarId, serde_json::Value>,
 ) -> Option<web::Event> {
     match e {
-        engine::Event::Now { car, now } => {
+        engine::Event::Now { car, now, .. } => {
             let whole = serde_json::to_value(&*now).ok()?;
             let delta = match last.get(&car) {
                 Some(before) => delta(before, &whole).unwrap_or_else(|| serde_json::json!({})),

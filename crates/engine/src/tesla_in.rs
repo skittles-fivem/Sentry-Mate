@@ -405,8 +405,8 @@ impl Engine {
             self.put_off_can(input, car, at_ms, values)?
         };
         // (the fast path sent it already when it kept it first)
-        if newer && let Ok(now) = crate::query::now::now_view(self, car) {
-            self.emit(Event::Now { car, now: Box::new(now) });
+        if newer {
+            self.emit_now(car);
         }
         Ok(())
     }
@@ -724,9 +724,7 @@ impl Engine {
         }
         rec.meta = meta;
         records::put_api_meta(db, car, input, &rec)?;
-        if let Ok(now) = crate::query::now::now_view(self, car) {
-            self.emit(Event::Now { car, now: Box::new(now) });
-        }
+        self.emit_now(car);
         Ok(())
     }
 

@@ -1026,7 +1026,13 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
                             continue;
                         };
                         match ev {
-                            Ok(engine::Event::Now { car, .. }) => publish_car(&e, m, car, &no_place).await,
+                            // (MQTT publishes the stored Now: a Now of the Overview's live values alone changes
+                            // nothing it publishes)
+                            Ok(ev @ engine::Event::Now { .. }) => {
+                                if let Some(car) = ev.stored_now_of() {
+                                    publish_car(&e, m, car, &no_place).await;
+                                }
+                            }
                             Ok(engine::Event::Rows { car, kinds, .. }) if kinds.iter().any(|k| *k == "drives" || *k == "charges") => {
                                 if dirty.is_empty() {
                                     dirty_since = std::time::Instant::now();

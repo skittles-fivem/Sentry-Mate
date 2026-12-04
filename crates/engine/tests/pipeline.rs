@@ -2380,7 +2380,7 @@ fn a_new_log_reaches_the_now_at_once_while_long_work_holds_the_car() {
         let at = loop {
             let left = std::time::Duration::from_secs(5).saturating_sub(began.elapsed());
             match tokio::time::timeout(left, events.recv()).await {
-                Ok(Ok(engine::Event::Now { car: c, now })) if c == car && now.at_ms > Some(before) => {
+                Ok(Ok(engine::Event::Now { car: c, now, .. })) if c == car && now.at_ms > Some(before) => {
                     break now.at_ms.unwrap();
                 }
                 Ok(_) => {}

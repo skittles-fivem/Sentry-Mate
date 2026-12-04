@@ -238,14 +238,32 @@ impl Default for Options {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
-    /// A car's newest values changed: its whole Now (the web server sends only what changed).
-    Now { car: CarId, now: Box<query::now::NowView> },
+    /// A car's newest values changed: its whole Now as the Overview shows it ([`query::now::shown_view`]; the web
+    /// server sends only what changed). `shown_only`: only the live stream's values over it moved
+    /// ([`live_tick`]), the stored Now is as it was (MQTT, which publishes the stored Now, skips it).
+    Now {
+        car: CarId,
+        now: Box<query::now::NowView>,
+        #[serde(skip)]
+        shown_only: bool,
+    },
     /// Rows of these kinds changed in `[from_ms, to_ms)` (a window rebuilt, an import, a rebuild).
     Rows { car: CarId, kinds: Vec<&'static str>, from_ms: u64, to_ms: u64 },
     /// A car was added, removed or renamed.
     Fleet { car: CarId, change: &'static str, name: Option<String> },
     /// A rebuild job moved on.
     Job { job: u64, car: Option<CarId>, status: JobStatus, done: u64, total: u64 },
+}
+
+impl Event {
+    /// The car whose stored Now this event says changed: a Now that is not of the Overview's live values alone
+    /// (what MQTT publishes again, and what may change the time the car's state word changes).
+    pub fn stored_now_of(&self) -> Option<CarId> {
+        match self {
+            Event::Now { car, shown_only: false, .. } => Some(*car),
+            _ => None,
+        }
+    }
 }
 
 /// How the engine is doing (for `/system/health`).
@@ -1115,9 +1133,11 @@ impl Engine {
         self.emit_now(car);
     }
 
-    fn emit_now(&self, car: CarId) {
-        if let Ok(now) = query::now::now_view(self, car) {
-            self.emit(Event::Now { car, now: Box::new(now) });
+    /// The car's Now as the Overview shows it ([`query::now::shown_view`]) to the live stream: the one way a Now is
+    /// sent, so a Now sent for new stored data never takes the live values back off the page.
+    pub(crate) fn emit_now(&self, car: CarId) {
+        if let Ok(now) = query::now::shown_view(self, car) {
+            self.emit(Event::Now { car, now: Box::new(now), shown_only: false });
         }
     }
 
@@ -1128,7 +1148,8 @@ impl Engine {
         {
             self.invoice_rows_changed(*car, *from_ms, *to_ms);
         }
-        let now_of = if let Event::Now { car, .. } = &e { Some(*car) } else { None };
+        // (a Now of the live values alone changes nothing stored: no new time its state word changes at)
+        let now_of = e.stored_now_of();
         let _ = self.inner.events.send(e);
         if let Some(car) = now_of {
             self.now_again_when_it_changes(car);

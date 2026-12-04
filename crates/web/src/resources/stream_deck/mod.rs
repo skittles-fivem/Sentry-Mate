@@ -701,7 +701,12 @@ async fn answer_when_newer(app: &AppState, ip: IpAddr, token: Option<String>, p:
     if at_of(&v) <= after {
         loop {
             match tokio::time::timeout_at(until, rx.recv()).await {
-                Ok(Ok(engine::Event::Now { car: c, now })) if c == car && now.at_ms.unwrap_or(0) > after => break,
+                // (a Now of the Overview's live values alone: the deck reads the stream itself)
+                Ok(Ok(engine::Event::Now { car: c, now, shown_only: false }))
+                    if c == car && now.at_ms.unwrap_or(0) > after =>
+                {
+                    break;
+                }
                 // (some missed: newer values may be among them)
                 Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
                     if at_of(&fresh(app, ip, token.clone(), p.clone(), car).await?) > after {
@@ -832,6 +837,8 @@ async fn live_stream(
                     Err(RecvError::Closed) => return,
                 },
                 r = now_rx.recv() => match r {
+                    // (the Overview's live values alone: nothing stored changed, the deck reads the stream itself)
+                    Ok(engine::Event::Now { shown_only: true, .. }) => (false, false),
                     Ok(engine::Event::Now { car: c, .. }) => (c == car, c == car),
                     Ok(_) => (false, false),
                     Err(RecvError::Lagged(_)) => (true, true),
