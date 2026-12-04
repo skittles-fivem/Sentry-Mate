@@ -554,6 +554,9 @@ def get_efficiency(req):
     no_t["distance_km"] = r(no_t["distance_km"], 3)
     readings = sum(1 for x in rows if x["source"] != "teslamate")
     over = (req.store.car_settings.get(car.id) or {}).get("efficiency_wh_per_km_override")
+    rated = over or car.rated_wh_per_km
+    # a Model 3 or Y sends one figure for both ranges: the page shows one row, and the ideal one is the rated one
+    same = abs(car.ideal_factor - 1.0) < 0.002
     out.update({
         "net_wh_per_km": r(energy / dist * 1000, 1) if dist > 0.1 else None,
         "gross_wh_per_km": r((all_energy + parked) / all_dist * 1000, 1) if all_dist > 0.1 else None,
@@ -562,10 +565,9 @@ def get_efficiency(req):
         "without_energy": sum(1 for x in rows if x["energy_kwh"] is None),
         "estimated_drives": sum(1 for x in rows if x["energy_basis"] == "estimated"),
         "by_temperature": by_t, "no_temperature": no_t,
-        "factor": {"rated_wh_per_km": over or car.rated_wh_per_km,
-                   "ideal_wh_per_km": r(car.rated_wh_per_km / car.ideal_factor, 1),
-                   # a Model 3 or Y sends one figure for both ranges: the page shows one row
-                   "ideal_same_as_rated": abs(car.ideal_factor - 1.0) < 0.002,
+        "factor": {"rated_wh_per_km": rated,
+                   "ideal_wh_per_km": rated if same else r(rated / car.ideal_factor, 1),
+                   "ideal_same_as_rated": same,
                    "source": "owner" if over else "energy_and_range", "readings": readings * 60,
                    "as_of_ms": rows[-1]["end_ms"] if rows and rows[-1]["end_ms"] else None},
     })

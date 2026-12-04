@@ -817,14 +817,24 @@ pub const FACTOR_WH_PER_KM: std::ops::RangeInclusive<f64> = 93.2..=279.6;
 pub const RATED_OVER_IDEAL: std::ops::RangeInclusive<f64> = 0.65..=1.25;
 
 /// How far the rated over ideal range may be from 1 for the car to count as giving one figure for both (a Model 3 or Y
-/// sends the same value for `UI_Range` and `UI_idealRange`): every sample day's mean, so the median and so, in effect,
-/// practically every paired reading, is within this of 1.
+/// sends the same value for `UI_Range` and `UI_idealRange`): the median of the sample days' means, and the days that
+/// hold [`IDEAL_SAME_SHARE`] of the paired readings, are within this of 1.
 pub const IDEAL_SAME_TOLERANCE: f64 = 0.002;
 
-/// Whether the daily mean ratios of rated to ideal range say the two ranges are one figure: there are some, and each is
-/// within [`IDEAL_SAME_TOLERANCE`] of 1.
-fn ratios_are_one(ratios: &[f64]) -> bool {
-    !ratios.is_empty() && ratios.iter().all(|k| (k - 1.0).abs() < IDEAL_SAME_TOLERANCE)
+/// The share of the paired readings (by day, each day weighing as many as it has) that must be within
+/// [`IDEAL_SAME_TOLERANCE`] of 1 for the car to be one with a single figure for both ranges.
+const IDEAL_SAME_SHARE: f64 = 0.99;
+
+/// Whether the daily mean ratios of rated to ideal range, each with the number of readings behind it, say the two
+/// ranges are one figure: there are some, their median is within [`IDEAL_SAME_TOLERANCE`] of 1, and days holding at
+/// least [`IDEAL_SAME_SHARE`] of the readings are too (so one odd day does not turn a Model 3 into two rows).
+fn ratios_are_one(days: &[(f64, u64)]) -> bool {
+    let near = |k: f64| (k - 1.0).abs() < IDEAL_SAME_TOLERANCE;
+    let Some(mid) = median(days.iter().map(|d| d.0).collect()) else {
+        return false;
+    };
+    let (all, within) = days.iter().fold((0u64, 0u64), |(a, w), &(k, n)| (a + n, w + if near(k) { n } else { 0 }));
+    near(mid) && all > 0 && within as f64 >= IDEAL_SAME_SHARE * all as f64
 }
 
 /// [`FACTOR_WH_PER_KM`]: the factor, if a car can have it.
@@ -887,7 +897,7 @@ fn own_factor(e: &Engine, c: &Car, buffer: Option<f64>) -> QResult<OwnFactor> {
             days.entry(d.start_ms).or_default()[k] = d.bytes;
         }
     }
-    let (mut rated, mut ratio, mut readings, mut as_of) = (Vec::new(), Vec::new(), 0u64, None);
+    let (mut rated, mut ratio, mut readings, mut as_of) = (Vec::new(), Vec::<(f64, u64)>::new(), 0u64, None);
     for (&start, sizes) in days.iter().rev().take(FACTOR_DAYS) {
         // one part per stream, so a day is read again when any stream's data for it changes
         let stamp = sizes.iter().map(u64::to_string).collect::<Vec<_>>().join(":");
@@ -902,11 +912,17 @@ fn own_factor(e: &Engine, c: &Car, buffer: Option<f64>) -> QResult<OwnFactor> {
         }
         // (a day whose ideal range cannot be one, against the rated range, is not the ideal range's)
         if fd.n_ratio > 0 && RATED_OVER_IDEAL.contains(&(fd.s_ratio / fd.n_ratio as f64)) {
-            ratio.push(fd.s_ratio / fd.n_ratio as f64);
+            ratio.push((fd.s_ratio / fd.n_ratio as f64, fd.n_ratio));
         }
     }
     let ideal_same = ratios_are_one(&ratio);
-    Ok(OwnFactor { rated: median(rated), ideal_ratio: median(ratio), ideal_same, readings, as_of_ms: as_of })
+    Ok(OwnFactor {
+        rated: median(rated),
+        ideal_ratio: median(ratio.iter().map(|d| d.0).collect()),
+        ideal_same,
+        readings,
+        as_of_ms: as_of,
+    })
 }
 
 struct Factor {
@@ -2701,11 +2717,20 @@ mod tests {
 
     #[test]
     fn a_car_giving_one_figure_for_rated_and_ideal_range_is_told() {
-        assert!(ratios_are_one(&[1.0, 1.0005, 0.9992]));
+        let days = |v: &[f64]| v.iter().map(|&k| (k, 100)).collect::<Vec<_>>();
+        assert!(ratios_are_one(&days(&[1.0, 1.0005, 0.9992])));
         assert!(!ratios_are_one(&[]));
         // a car whose ideal range is a tenth over the rated one, or a mix of days, has two figures
-        assert!(!ratios_are_one(&[1.0, 0.91]));
-        assert!(!ratios_are_one(&[1.0, 1.003]));
+        assert!(!ratios_are_one(&days(&[1.0, 0.91])));
+        assert!(!ratios_are_one(&days(&[1.0, 1.003])));
+        assert!(!ratios_are_one(&days(&[0.91; 14])));
+        // one odd day among a hundred does not make two figures of one; a tenth of the readings off does
+        let odd: Vec<f64> = [1.0; 99].into_iter().chain([0.95]).collect();
+        assert!(ratios_are_one(&days(&odd)));
+        assert!(!ratios_are_one(&days(&[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.95])));
+        // a day with few readings weighs little, one with most of them a lot
+        assert!(ratios_are_one(&[(1.0, 1000), (1.0, 1000), (0.95, 5)]));
+        assert!(!ratios_are_one(&[(1.0, 100), (1.0, 100), (0.95, 5000)]));
     }
 
     #[test]

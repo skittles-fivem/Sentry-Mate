@@ -365,3 +365,40 @@ fn a_pack_is_never_healthier_than_new() {
         assert!(!b.notes.contains(&"reading_above_new"), "{:?}", b.notes);
     });
 }
+
+#[test]
+fn a_car_giving_one_figure_for_rated_and_ideal_range_has_one_energy_factor() {
+    rt().block_on(async {
+        let k = kit();
+        let e = &k.engine;
+        // three days of readings with the same range for rated and ideal (a Model 3 or Y): 50 kWh over 300 km
+        for d in 0..3u64 {
+            let day = DAY0 + d * DAY;
+            let samples: Vec<model::Sample> = (0..30u64)
+                .map(|i| model::Sample {
+                    t_ms: day + 10 * H + i * 10_000,
+                    energy_remaining_kwh: Some(50.0),
+                    range_km: Some(300.0),
+                    ideal_range_km: Some(300.0),
+                    ..model::Sample::default()
+                })
+                .collect();
+            k.db.write_points(k.car, Source::Teslamate, day, day + DAY, &samples).unwrap();
+        }
+        let period = Period::new(Some(DAY0), Some(DAY0 + DAYS * DAY));
+        let factor = || query::battery::efficiency(e, k.car, &period, None, None, DAY0 + 20 * DAY).unwrap().body.factor;
+        let f = factor();
+        assert_eq!(f["source"], "energy_and_range", "{f}");
+        assert_eq!(f["ideal_same_as_rated"], true, "{f}");
+        assert!(f["rated_wh_per_km"].as_f64().is_some_and(|w| (w - 166.7).abs() < 0.1), "{f}");
+        assert_eq!(f["ideal_wh_per_km"], f["rated_wh_per_km"], "computed: {f}");
+        // the owner's typed factor is the ideal one too
+        let version = query::fleet::car_settings(e, k.car).unwrap().body.version;
+        let body = serde_json::json!({ "version": version, "efficiency_wh_per_km_override": 150.0 });
+        query::fleet::patch_settings(e, k.car, body.as_object().unwrap()).unwrap();
+        let f = factor();
+        assert_eq!(f["source"], "owner", "{f}");
+        assert_eq!(f["ideal_same_as_rated"], true, "{f}");
+        assert_eq!((f["rated_wh_per_km"].as_f64(), f["ideal_wh_per_km"].as_f64()), (Some(150.0), Some(150.0)), "{f}");
+    });
+}

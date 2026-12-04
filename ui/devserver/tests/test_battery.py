@@ -154,6 +154,15 @@ class Battery(ServerCase):
             self.assertNotEqual(f["ideal_wh_per_km"], f["rated_wh_per_km"], other)
         tm = self.c.get("/api/v1/cars/c3/efficiency")
         self.assertGreater(tm["estimated_drives"], 0)
+        # an owner's factor is the rated one, and the ideal one of a Model 3 stays the same figure
+        for typed in (140.0, None):
+            v = self.c.get("/api/v1/cars/c2/settings")["version"]
+            self.c.json("PATCH", "/api/v1/cars/c2/settings", {"version": v, "efficiency_wh_per_km_override": typed})
+            f = self.c.get("/api/v1/cars/c2/efficiency")["factor"]
+            self.assertEqual(f["rated_wh_per_km"], typed or 132.0)
+            self.assertIs(f["ideal_same_as_rated"], True)
+            self.assertEqual(f["ideal_wh_per_km"], f["rated_wh_per_km"])
+            self.assertEqual(f["source"], "owner" if typed else "energy_and_range")
 
     def test_temperatures(self):
         d = self.c.get(f"/api/v1/cars/c1/temperatures?from_ms={NOW - 14 * DAY}")

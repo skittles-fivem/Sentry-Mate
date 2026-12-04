@@ -722,7 +722,7 @@ Not on the CAN bus, and what Sentry Mate does instead:
   Covers: `ef.stat.consumption_net`, `ef.stat.consumption_gross`, `ef.stat.logged_distance`, `ef.help.headline_stats`, `faq.no-consumption`
 - **By temperature.** Consumption, range efficiency, distance and average speed per outside-temperature group, plus drives with no temperature.
   Covers: `ef.table.temperature`, `ef.temp.col.temperature`, `ef.temp.col.efficiency`, `ef.temp.col.consumption`, `ef.temp.col.distance`, `ef.temp.col.speed`
-- **Energy factor.** The car's rated and ideal Wh per km, each from energy and range read in the same second, with how many readings back it.
+- **Energy factor.** The car's rated and ideal Wh per km (one row, Rated, when the car gives the same figure for both), each from energy and range read in the same second, with how many readings back it.
   Covers: `ef.stat.current_factor`, `ef.table.derived_ideal`, `ef.ideal.col.efficiency`, `ef.ideal.col.count`, `ef.table.derived_rated`, `ef.rated.col.efficiency`, `ef.rated.col.count`
 - **Temperatures.** Outside, cabin and battery temperature: lowest, average, highest and how much of the period has data; charts over time; set points while climate runs; outside temperature during charges; daily range and typical band.
   Covers: `tp.sections`, `tp.outside.min`, `tp.outside.avg`, `tp.outside.max`, `tp.outside.coverage`, `tp.inside.min`, `tp.inside.avg`, `tp.inside.max`, `tp.inside.coverage`, `tp.summary.help`, `tp.chart.inside`, `tp.chart.outside`, `tp.chart.setpoint`, `tp.chart.charging_outside`, `tp.chart.daily_envelope`, `tp.chart.daily_coverage`, `tp.chart.daily_envelope_help`
