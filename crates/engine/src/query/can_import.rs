@@ -938,22 +938,34 @@ mod tests {
         (e, dir)
     }
 
+    /// `wait` run on a thread of its own: still waiting 200 ms on, then ended within 2 s of the engine stopping, with
+    /// [`CanImportError::Stopped`]. A wait that does not end fails the test rather than hang it (the thread is left
+    /// behind).
+    fn ends_once_the_engine_stops(
+        e: &Engine,
+        wait: impl FnOnce(&Engine, &AtomicBool) -> Result<(), CanImportError> + Send + 'static,
+    ) {
+        let (e2, stop) = (e.clone(), Arc::new(AtomicBool::new(false)));
+        let stop2 = stop.clone();
+        let waiting = std::thread::spawn(move || wait(&e2, &stop2));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!waiting.is_finished(), "it waits while the engine works");
+        let t = Instant::now();
+        e.stopping();
+        while !waiting.is_finished() {
+            assert!(t.elapsed() < Duration::from_secs(2), "the wait did not end once the engine was stopping");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let r = waiting.join().unwrap();
+        assert!(matches!(r, Err(CanImportError::Stopped(_))), "{r:?}");
+    }
+
     /// A stopped engine's queue never drains: the wait before the next log ends once the engine is stopping, not
     /// only on the import's own stop.
     #[test]
     fn the_wait_for_the_engine_ends_when_the_engine_stops() {
         let (e, _dir) = engine_with_queued(MAX_QUEUED + 10);
-        let stop = AtomicBool::new(false);
-        std::thread::scope(|s| {
-            let waiting = s.spawn(|| wait_for_engine(&e, &stop));
-            std::thread::sleep(Duration::from_millis(200));
-            assert!(!waiting.is_finished(), "it waits while the queue is long");
-            let t = Instant::now();
-            e.stopping();
-            let r = waiting.join().unwrap();
-            assert!(matches!(r, Err(CanImportError::Stopped(_))), "{r:?}");
-            assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
-        });
+        ends_once_the_engine_stops(&e, wait_for_engine);
         // and on the import's own stop, the engine running
         let (e, _dir) = engine_with_queued(MAX_QUEUED + 10);
         let stop = AtomicBool::new(true);
@@ -967,17 +979,7 @@ mod tests {
     #[test]
     fn the_settle_at_the_end_ends_when_the_engine_stops() {
         let (e, _dir) = engine_with_queued(3);
-        let stop = AtomicBool::new(false);
-        std::thread::scope(|s| {
-            let waiting = s.spawn(|| settle(&e, &stop, Instant::now() + SETTLE));
-            std::thread::sleep(Duration::from_millis(200));
-            assert!(!waiting.is_finished(), "it waits while the engine works");
-            let t = Instant::now();
-            e.stopping();
-            let r = waiting.join().unwrap();
-            assert!(matches!(r, Err(CanImportError::Stopped(_))), "{r:?}");
-            assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
-        });
+        ends_once_the_engine_stops(&e, |e, stop| settle(e, stop, Instant::now() + SETTLE));
         let (e, _dir) = engine_with_queued(3);
         assert!(matches!(settle(&e, &AtomicBool::new(true), Instant::now() + SETTLE), Err(CanImportError::Stopped(_))));
         // a queue worked through, or the time up, is no error
