@@ -47,18 +47,25 @@ const takesStale = (id) => !BARE.has(id) && !/^(settings-|import$)/.test(id);
 const pageModule = (id) => import(`../pages/${id}.js`);
 const left = new Map();  // address -> where the window was scrolled on that page, for Back / Forward
 let popped = false;      // the address change under way is Back / Forward
-const addressNow = () => globalThis.location.pathname + globalThis.location.search;
+// (the #section too: /help and /help#qa are two places of one page, and Back from the one to the other must find its own)
+const addressNow = () => globalThis.location.pathname + globalThis.location.search + globalThis.location.hash;
 
-/** Scroll to y once the page is tall enough to show it (at most 3 s; a reader who scrolls first is left alone). */
+/**
+ * Scroll to y once the page is tall enough to show it (at most 3 s; a reader who scrolls first is left alone).
+ * It waits while the page is still being built hidden (data-building: a window scrolled down then shows nothing),
+ * and stops when another page is mounted; a live refresh of the same page (same key) goes on.
+ */
 function restoreScroll(y, rec) {
-  const t0 = performance.now();
+  let t0 = 0;
   const evs = ['wheel', 'touchstart', 'keydown', 'mousedown'];
   let off = false;
   const quit = () => { off = true; for (const e of evs) globalThis.removeEventListener(e, quit); };
   for (const e of evs) globalThis.addEventListener(e, quit, { passive: true });
   const step = () => {
-    if (off || mounted !== rec) { quit(); return; }
+    if (off || mounted?.key !== rec.key) { quit(); return; }
+    if (document.documentElement.hasAttribute('data-building')) { requestAnimationFrame(step); return; } // (the wait starts once it is shown)
     const max = document.documentElement.scrollHeight - globalThis.innerHeight;
+    if (!t0) t0 = performance.now();
     if (max >= y - 1 || performance.now() - t0 > 3000) { globalThis.scrollTo(0, Math.max(0, Math.min(y, max))); quit(); return; }
     requestAnimationFrame(step);
   };
@@ -105,7 +112,16 @@ export function startRouter() {
   // the router puts the page where it was left once the page is tall enough (see restoreScroll). The listener comes
   // before startRouting's, so the flag is set when the address change reaches onState.
   try { globalThis.history.scrollRestoration = 'manual'; } catch { /* a browser without it */ }
-  globalThis.addEventListener('popstate', () => { popped = true; setTimeout(() => { popped = false; }, 0); });
+  globalThis.addEventListener('popstate', () => {
+    popped = true;
+    setTimeout(() => { popped = false; }, 0);
+    // Back / Forward between two places of the page on screen (its #section, or none): the page stays, and the browser
+    // does not restore the place any more; a #section is scrolled to by shared/state.js
+    if (mounted?.drawn && state.sameRoute(globalThis.location) && globalThis.location.hash.length <= 1) {
+      const y = left.get(addressNow());
+      if (y != null) restoreScroll(y, mounted);
+    }
+  });
   globalThis.addEventListener('scroll', () => { if (mounted?.drawn && mounted.key === routeKey(state.current())) left.set(addressNow(), globalThis.scrollY); }, { passive: true });
   state.subscribe((s) => queueMicrotask(() => onState(s)));
   state.startRouting();
@@ -164,7 +180,9 @@ function onState(s) {
       return;
     }
   }
-  const samePage = mounted && mounted.ctx?.id === s.page && mounted.ctx?.carId === s.car;
+  // (another drive or charge of the car is another page: Prev / Next open it at its top)
+  const samePage = mounted && mounted.ctx?.id === s.page && mounted.ctx?.carId === s.car
+    && mounted.ctx.state?.drive === s.drive && mounted.ctx.state?.charge === s.charge;
   mount(s, { keepScroll: samePage });
 }
 
@@ -413,6 +431,10 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
   document.documentElement.dataset.screen = BARE.has(id) ? 'bare' : 'app';
   view.setAttribute('aria-busy', 'true');
 
+  // a new page opens at its top: once, when its skeleton (or, without one, the page) goes in, never after its mount
+  // returns (a page that goes on loading after it is shown would throw the reader back up the page)
+  let topped = false;
+  const toTop = () => { if (keepScroll || live || topped) return; topped = true; dropHold(); window.scrollTo(0, 0); };
   let shownCar = null; // the car once loaded: the trail of a page that fails before it is built names it
   const showError = (err, retry = () => mount(state.current(), { keepScroll: true })) => {
     if (!alive()) return;
@@ -422,6 +444,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
       // (what is not there says so: the tab is not named after a page that is not shown)
       if (info && id !== 'not-found') docTitle(err?.status === 404 ? 'Not found' : info.title, shownCar?.name);
     }
+    toTop(); // (an error panel is a short page: the window must not stay down where the page before was scrolled)
     replace(view, statePanel(errorState(err, { retry, page: true, home: id !== 'fleet' && !BARE.has(id) })));
     rec.release();
     shown();
@@ -450,10 +473,6 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
     return;
   }
 
-  // a new page opens at its top: once, when its skeleton (or, without one, the page) goes in, never after its mount
-  // returns (a page that goes on loading after it is shown would throw the reader back up the page)
-  let topped = false;
-  const toTop = () => { if (keepScroll || live || topped) return; topped = true; dropHold(); window.scrollTo(0, 0); };
   if (noticesIn) noticesIn.then(() => { if (alive() && !frame.view().hasChildNodes()) { replace(frame.view(), loadingPage(info.loading ?? 3)); toTop(); } });
   else if (!keepScroll || firstMount) { replace(view, loadingPage(info.loading ?? 3)); toTop(); }
 
@@ -613,16 +632,17 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
   // once, at ready: its mount often returns before its data is in, and every part it draws after would otherwise
   // start a whole-page snap of its own)
   setTimeout(() => afterScroll(rec.release), 2000);
+  rec.drawn = true; // (a live refresh too: its page is the one whose place Back must find)
   if (live) { showPending(); return; }
+  // a link to a section of a page (/cars/c1/charges?…#habits): open the page there (it wins over a place kept for Back)
+  let target = null;
+  try { target = location.hash.length > 1 ? document.getElementById(decodeURIComponent(location.hash.slice(1))) : null; } catch { /* not valid percent-encoding: no section to open */ }
+  const hashed = !!target;
   if (!keepScroll) {
     toTop();
     if (!firstMount) frame.view().focus({ preventScroll: true });
-    if (restoreY > 0) restoreScroll(restoreY, rec);
+    if (restoreY > 0 && !hashed && location.hash.length <= 1) restoreScroll(restoreY, rec);
   }
-  rec.drawn = true;
-  // a link to a section of a page (/cars/c1/charges?…#habits): open the page there
-  let target = null;
-  try { target = location.hash.length > 1 ? document.getElementById(decodeURIComponent(location.hash.slice(1))) : null; } catch { /* not valid percent-encoding: no section to open */ }
   if (target && frame.view().contains(target)) {
     const bar = document.querySelector('.topbar')?.getBoundingClientRect().height || 0; // the sticky top bar
     const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
