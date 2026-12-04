@@ -1764,24 +1764,91 @@ fn day_records(k: &Kit, car: u32) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
+/// Made-up fixes far off, at sea, other than [`four_days_noted`]'s.
+const FAR_API: (f64, f64) = (-35.0, 140.0);
+
+/// `n` Tesla API fixes of `car` at `at`, a minute apart from `t`, stored as an API poll stores them (the API data
+/// noted to build).
+fn store_api_fixes(e: &Engine, car: u32, t: u64, n: u64, at: (f64, f64)) {
+    let samples = (0..n)
+        .map(|i| model::Sample {
+            t_ms: t + i * 60_000,
+            lat: Some(at.0),
+            lon: Some(at.1),
+            gps_accuracy_m: Some(5.0),
+            ..model::Sample::default()
+        })
+        .collect();
+    e.api_store_for_tests(model::Input::TeslaApi, car, samples, Vec::new()).unwrap();
+}
+
+/// The Tesla API's fixes far off ([`FAR_API`]) during the car's own minutes `logs` of [`four_days_noted`], every ten
+/// seconds, stored as an API poll stores them: SMO's fixes of those minutes, at home, disagree with them.
+fn store_api_over_minutes(e: &Engine, car: u32, logs: std::ops::Range<u64>) {
+    const EVERY: u64 = 4 * 3_600_000;
+    let samples = logs
+        .flat_map(|j| (0..6).map(move |i| T0_MS + j * EVERY + 10 + i * 10_000))
+        .map(|t| model::Sample {
+            t_ms: t,
+            lat: Some(FAR_API.0),
+            lon: Some(FAR_API.1),
+            gps_accuracy_m: Some(5.0),
+            ..model::Sample::default()
+        })
+        .collect();
+    e.api_store_for_tests(model::Input::TeslaApi, car, samples, Vec::new()).unwrap();
+}
+
+/// Whether the car's history last noted SMO's GPS as trusted, from its windows' word on the inputs' fixes (`None`:
+/// never noted).
+fn smo_gps_trusted(k: &Kit, car: u32) -> Option<bool> {
+    let v = k.db.kv().get("engine", &format!("car/{car}/smo_gps")).unwrap()?;
+    serde_json::from_slice::<serde_json::Value>(&v).unwrap()["trusted"].as_bool()
+}
+
+/// [`day_records`] of two histories compared, record by record.
+fn same_days(got: &[(String, Vec<u8>)], want: &[(String, Vec<u8>)], what: &str) {
+    let keys = |v: &[(String, Vec<u8>)]| v.iter().map(|d| d.0.clone()).collect::<Vec<_>>();
+    assert_eq!(keys(got), keys(want), "{what} built other days than the window built whole");
+    for ((key, g), (_, w)) in got.iter().zip(want) {
+        assert!(
+            g == w,
+            "{key}: {what} built\n{}\nthe window built whole\n{}",
+            String::from_utf8_lossy(g),
+            String::from_utf8_lossy(w)
+        );
+    }
+}
+
 /// The lane's long window planned again a few times (KEEP_AFTER) as things were written to the car between its turns,
-/// then something written to the car while the window is planned again (here a setting, between two stretches of the
-/// plan, the car let go): the plan made over the car's data as it was before that write is never used for the rest of
-/// the window; it is planned again. The history built is the window's built whole: the same day records and the same
-/// fixes left out.
+/// then something written to the car while the window is planned again, between two stretches of the plan, the car let
+/// go: here the Tesla API's fixes far off during the car's own minutes of its last days (not built yet), where SMO's
+/// are at home, so the two inputs' fixes disagree and SMO's are not used. The plan made over the car's data as it was
+/// before that write is never used for the rest of the window; it is planned again. The history built is the window's
+/// built whole over the same data: the same word on SMO's GPS noted and the same day records. (The lane counts the
+/// window's fixes left out once, with its first plan, made before the write: the count is the window's built whole
+/// over the data as it was then.)
 #[test]
 fn a_write_while_the_lane_plans_its_window_after_a_few_plans_gives_the_history_built_whole() {
     use std::sync::atomic::AtomicBool;
     let rt = rt();
     rt.block_on(async {
         let far = |j: u64| j < 6;
-        let (whole, whole_days) = {
+        let whole_before = {
             let k = kit_with(Options { workers: 2, noted_slice_ms: 0, ..Options::default() });
             let car = four_days_lane_noted(&k, far).await;
-            (lane_builds(&k, car).await.0, day_records(&k, car))
+            lane_builds(&k, car).await.0
         };
-        assert!(whole > 0, "the window built whole left the far fixes out");
+        assert!(whole_before > 0, "the window built whole left the far fixes out");
+        let (whole_days, whole_word) = {
+            let k = kit_with(Options { workers: 2, noted_slice_ms: 0, ..Options::default() });
+            let car = four_days_lane_noted(&k, far).await;
+            store_api_over_minutes(&k.engine, car, 12..25);
+            lane_builds(&k, car).await;
+            (day_records(&k, car), smo_gps_trusted(&k, car))
+        };
         assert!(!whole_days.is_empty(), "the window built whole wrote no day");
+        assert_eq!(whole_word, Some(false), "the window built whole still used SMO's GPS");
         let k = kit_with(Options { workers: 2, noted_slice_ms: 8 * 3_600_000, ..Options::default() });
         let car = four_days_lane_noted(&k, far).await;
         let e = k.engine.clone();
@@ -1796,10 +1863,10 @@ fn a_write_while_the_lane_plans_its_window_after_a_few_plans_gives_the_history_b
             }
         })));
         let (e3, p3, s3, w3) = (e.clone(), pieces.clone(), stretches.clone(), wrote.clone());
-        e.plan_stretch_hook_for_tests(Some(Arc::new(move |_| {
+        e.plan_stretch_hook_for_tests(Some(Arc::new(move |c| {
             // (the plan after the third slice: a write between its first and second stretches)
             if p3.load(Ordering::SeqCst) >= 3 && s3.fetch_add(1, Ordering::SeqCst) == 1 {
-                e3.db().set_setting("tests.bump", serde_json::json!("while planned")).unwrap();
+                store_api_over_minutes(&e3, c, 12..25);
                 w3.store(true, Ordering::SeqCst);
             }
         })));
@@ -1812,18 +1879,9 @@ fn a_write_while_the_lane_plans_its_window_after_a_few_plans_gives_the_history_b
         assert!(plans.iter().all(|p| p.0 == start), "the rest of the window was planned on its own: {plans:?}");
         // (a plan a turn, a slice a turn; and the plan the write landed in made again)
         assert!(plans.len() as u64 > built, "planned {} times over {built} slices: {plans:?}", plans.len());
-        assert_eq!(fixes, whole, "the slices left out other fixes than the window built whole");
-        let days = day_records(&k, car);
-        let keys = |v: &[(String, Vec<u8>)]| v.iter().map(|d| d.0.clone()).collect::<Vec<_>>();
-        assert_eq!(keys(&days), keys(&whole_days), "the slices built other days than the window built whole");
-        for ((key, got), (_, want)) in days.iter().zip(&whole_days) {
-            assert!(
-                got == want,
-                "{key}: the slices built\n{}\nthe window built whole\n{}",
-                String::from_utf8_lossy(got),
-                String::from_utf8_lossy(want)
-            );
-        }
+        assert_eq!(fixes, whole_before, "the lane counted other fixes left out than its window's first plan");
+        assert_eq!(smo_gps_trusted(&k, car), whole_word, "the slices noted another word on SMO's GPS than built whole");
+        same_days(&day_records(&k, car), &whole_days, "the slices");
     });
 }
 
@@ -1866,6 +1924,104 @@ fn a_window_noted_again_from_the_same_start_after_a_job_built_it_is_planned_agai
         assert!(
             plans.iter().all(|p| p.0 < T0_MS + 3_600_000),
             "the window noted again was planned on its own: {plans:?}"
+        );
+    });
+}
+
+/// A job building a long window of the car's API data, planned a few times (KEEP_AFTER) in the one call as the Tesla
+/// API's fixes are stored while it plans (each a short run far off), and between two of its slices the window built to
+/// its end by something else (here a look at the car, which builds the API data noted as a job does), then more of the
+/// Tesla API's fixes stored (far off, during the car's own minutes of its last days, where SMO's are at home: the two
+/// inputs' fixes now disagree, so SMO's are not used) and the four days noted again from the same start: the job builds
+/// the window noted again over the car's data as it is now, its GPS fixes planned again, never fused with the last plan
+/// of the window before, which only starts where it does (its word on SMO's GPS from before those fixes). The history
+/// is the window built whole over the same data: the same word on SMO's GPS noted, and the same day records.
+#[test]
+fn a_window_built_to_its_end_and_noted_again_from_its_start_between_two_slices_of_a_job_gives_the_history_built_whole()
+{
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+    const H: u64 = 3_600_000;
+    // (each two hours from the car's own minutes: no fix of theirs compared with these)
+    let while_planned = |n: u64| T0_MS + (42 + 12 * n) * H;
+    // (the car's minutes of its last two days and a half)
+    let noted_again = 12..25;
+    let rt = rt();
+    rt.block_on(async {
+        let far = |j: u64| j < 6;
+        let (whole_days, whole_word) = {
+            let k = kit_with(Options { workers: 2, noted_slice_ms: 0, ..Options::default() });
+            let car = four_days_noted(&k, far).await;
+            let note = k.db.kv().get("engine", &format!("car/{car}/api_dirty")).unwrap().unwrap();
+            for n in 0..3 {
+                store_api_fixes(&k.engine, car, while_planned(n), 5, FAR_API);
+            }
+            store_api_over_minutes(&k.engine, car, noted_again.clone());
+            k.db.kv().put("engine", &format!("car/{car}/api_dirty"), &note).unwrap();
+            k.engine.api_build_for_tests(car);
+            k.engine.idle().await;
+            assert!(api_noted(&k, car).is_empty(), "the note was left");
+            (day_records(&k, car), smo_gps_trusted(&k, car))
+        };
+        assert!(!whole_days.is_empty(), "the window built whole wrote no day");
+        assert_eq!(whole_word, Some(false), "the window built whole still used SMO's GPS");
+        let k = kit_with(Options { workers: 2, noted_slice_ms: 8 * 3_600_000, ..Options::default() });
+        let car = four_days_noted(&k, far).await;
+        let e = k.engine.clone();
+        let dirty = format!("car/{car}/api_dirty");
+        let note = k.db.kv().get("engine", &dirty).unwrap().unwrap();
+        // (the windows planned, as they began; the stores while planned; the look done, and the plans before it)
+        let plans = Arc::new(Mutex::new(Vec::new()));
+        let (stored, done, before) =
+            (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+        e.window_plans_for_tests(car);
+        let (e2, pl2, st2, d2) = (e.clone(), plans.clone(), stored.clone(), done.clone());
+        e.plan_stretch_hook_for_tests(Some(Arc::new(move |c| {
+            let new = e2.window_plans_for_tests(c);
+            let began = !new.is_empty();
+            pl2.lock().unwrap().extend(new);
+            // the job's first three plans each with a run of fixes stored while planned (its first stretch): it
+            // plans three times before its first slice, the last plan kept for the window (KEEP_AFTER)
+            if began && !d2.load(Ordering::SeqCst) && st2.load(Ordering::SeqCst) < 3 {
+                let n = st2.fetch_add(1, Ordering::SeqCst);
+                store_api_fixes(&e2, c, while_planned(n), 5, FAR_API);
+            }
+        })));
+        let (e3, pl3, d3, b3, db) = (e.clone(), plans.clone(), done.clone(), before.clone(), k.db.clone());
+        let (dirty3, again) = (dirty.clone(), noted_again.clone());
+        e.noted_piece_hook_for_tests(Some(Arc::new(move |c| {
+            if d3.swap(true, Ordering::SeqCst) {
+                // (the look's own pieces, and the job's after it)
+                return;
+            }
+            // the rest built by a look at the car
+            e3.reconcile_car_for_tests(c).unwrap();
+            assert!(db.kv().get("engine", &dirty3).unwrap().is_none_or(|v| v == b"[]"), "the look left the note");
+            // the Tesla API's fixes stored that disagree with SMO's, and the four days noted again from the same start
+            store_api_over_minutes(&e3, c, again.clone());
+            db.kv().put("engine", &dirty3, &note).unwrap();
+            let mut p = pl3.lock().unwrap();
+            p.extend(e3.window_plans_for_tests(c));
+            b3.store(p.len() as u64, Ordering::SeqCst);
+        })));
+        let pieces = e.noted_spans_for_tests();
+        e.api_build_for_tests(car);
+        e.idle().await;
+        e.noted_piece_hook_for_tests(None);
+        e.plan_stretch_hook_for_tests(None);
+        let built = e.noted_spans_for_tests() - pieces;
+        let mut plans = plans.lock().unwrap().clone();
+        plans.extend(e.window_plans_for_tests(car));
+        assert!(done.load(Ordering::SeqCst), "the window was built in {built} pieces, the look never came");
+        assert_eq!(stored.load(Ordering::SeqCst), 3, "planned {plans:?}: not three times before its first slice");
+        assert!(api_noted(&k, car).is_empty(), "the note was left");
+        assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+        assert_eq!(smo_gps_trusted(&k, car), whole_word, "the job noted another word on SMO's GPS than built whole");
+        same_days(&day_records(&k, car), &whole_days, "the job");
+        let before = before.load(Ordering::SeqCst) as usize;
+        assert!(
+            plans.len() > before && plans[before..].iter().all(|p| p.0 < T0_MS + 3_600_000),
+            "the window noted again was not planned from its start: {plans:?} ({before} before it was noted again)"
         );
     });
 }

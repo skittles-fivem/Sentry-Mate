@@ -1850,7 +1850,9 @@ impl Engine {
     /// change of a place or setting, a restart): its plan worked out again over all of it from its start, as built
     /// whole, never over the rest alone. A few times at most per window ([`KEEP_AFTER`]): after that the last plan is
     /// kept for the rest of the window, the car's live data never keeping its window from being built, nor making each
-    /// slice read all the rest of it again.
+    /// slice read all the rest of it again. A window that something else built to its end (or cleared, or noted again
+    /// before its rest) between two slices is done: noted again from the same start, it is another window, planned
+    /// afresh over the car's data as it is then, its plans counted anew.
     ///
     /// A piece is given up in its middle, unwritten and still noted ([`Engine::build_window`]'s stop), once a full
     /// rebuild of the car wants it, as a job of the car stops before a piece: a full rebuild that asks for the car while
@@ -1884,6 +1886,8 @@ impl Engine {
         let mut planned: Option<(WindowPlan, bool)> = None;
         // (the start of the window last planned, and how many plans were worked out for it since this began)
         let mut plans: (u64, u32) = (u64::MAX, 0);
+        // (whether a slice of the window planned was built with its plan, its rest left noted as going)
+        let mut had_slice = false;
         // (what the work leaves to a full rebuild of the car: a job all of it once the full rebuild is about to switch
         // the car; the lane none, its logs' windows built in the history in use while the full rebuild runs)
         let full_wants = || match by {
@@ -1954,6 +1958,19 @@ impl Engine {
             // last plan is kept for the rest of it, its new seconds fused with it as it is, so the car's live data
             // never keeps its window from being built, nor makes each slice read all the rest of the window again.
             hold.name(&format!("{what}, {} to {}", day_words(from), day_words(to)));
+            // (the window planned, a slice of it built here, its rest no longer noted as going (something else built
+            // it to its end or cleared it between two slices), or something noted again before its rest (what was
+            // built of it, as a key's samples taken out or a rezone note it): another window that starts where it
+            // did, built again over the car's data as it is now, never fused with the plan of the one before nor
+            // counted in its plans; a write meanwhile alone, the rest as it was, is [`KEEP_AFTER`]'s)
+            if had_slice
+                && planned.as_ref().is_some_and(|(w, _)| w.from == start)
+                && slices.iter().find(|s| s.0 == start).is_none_or(|&(_, _, at)| a < at)
+            {
+                planned = None;
+                plans = (u64::MAX, 0);
+                had_slice = false;
+            }
             if plans.0 != start {
                 plans = (start, 0);
             }
@@ -1964,6 +1981,8 @@ impl Engine {
                 // again each turn, only before its first slice is built)
                 let count = plans.1 == 0 && (by == NotedBy::Job || !slices.iter().any(|s| s.0 == start));
                 let Some(plan) = self.plan_window(car, start, to, count, &full_wants)? else { return Ok(()) };
+                // (no slice built with this plan yet)
+                had_slice = false;
                 planned = Some((WindowPlan { from: start, to, plan }, false));
                 plans.1 = plans.1.saturating_add(1);
                 // (the planning held the car only a stretch at a time: the turn's budget is for its slices)
@@ -2068,6 +2087,8 @@ impl Engine {
                 }
                 None => {}
             }
+            // (a slice of the window planned built, its rest left noted as going)
+            had_slice = planned.as_ref().is_some_and(|(w, _)| long && w.from == start && end < to);
             drop(hold);
             let hook = lock(&self.inner.noted_piece_hook).clone();
             if let Some(h) = hook {
