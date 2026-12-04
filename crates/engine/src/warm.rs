@@ -190,6 +190,83 @@ mod tests {
         }
     }
 
+    /// An engine (not started) with a made-up car of `days` whole days of an import a month ago, a point every
+    /// `every_min` minutes.
+    fn engine_with_days(days: u64, every_min: u64) -> (tempfile::TempDir, Engine, CarId) {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = std::sync::Arc::new(v);
+        let store = ingest::Store::new(data.join("can"), v.clone());
+        let db = db::Db::open(&data, v, db::Options::default()).unwrap();
+        let e = Engine::new(db, store, crate::Options::default());
+        let car = e
+            .db()
+            .create_car(model::Car {
+                id: 0,
+                name: "Made-up Car".into(),
+                vehicle_keys: Vec::new(),
+                preferred_key: None,
+                vin: None,
+                profile_setting: None,
+                time_zone: "UTC".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: 0,
+                inputs: Default::default(),
+            })
+            .unwrap()
+            .id;
+        let day0 = (now_ms() / DAY - 30) * DAY;
+        let n = days * 1440 / every_min;
+        let pts: Vec<Sample> = (0..n)
+            .map(|i| Sample {
+                t_ms: day0 + i * every_min * 60_000,
+                soc: Some(50.0 + (i % 40) as f64),
+                ..Sample::default()
+            })
+            .collect();
+        e.db().write_points(car, Source::Teslamate, day0, day0 + days * DAY, &pts).unwrap();
+        (dir, e, car)
+    }
+
+    /// A stop while a pass works out a long period's days: the warm thread ends within the stop (its day parts look
+    /// at the engine stopping, on every thread they run on), keeping no day part after the stop began, and none
+    /// starts after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_ends_a_warm_pass_inside_a_long_period_and_nothing_is_kept_after_it() {
+        let (_dir, e, car) = engine_with_days(20, 10);
+        e.start().unwrap();
+        assert!(e.db().kv().keys(crate::query::dayparts::NS).unwrap().is_empty());
+        // every day's part held before it is made, the pass inside its first answer
+        crate::query::dayparts::hold(&e, true);
+        e.warm(Some(car));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while crate::query::dayparts::held_now(&e) == 0 {
+            assert!(std::time::Instant::now() < until, "the pass never reached a day part");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(e.writers_running(), 1);
+        let t = std::time::Instant::now();
+        let e2 = e.clone();
+        let ended =
+            tokio::task::spawn_blocking(move || e2.stop_writers(std::time::Duration::from_secs(20))).await.unwrap();
+        assert!(ended, "the warm thread did not end within the stop");
+        assert!(t.elapsed() < std::time::Duration::from_secs(10), "{:?}", t.elapsed());
+        assert!(!lock(&e.inner.warm).running);
+        assert_eq!(e.writers_running(), 0);
+        let kept = e.db().kv().keys(crate::query::dayparts::NS).unwrap();
+        assert!(kept.is_empty(), "day parts kept after the stop began: {kept:?}");
+        // let go and asked again: none starts
+        crate::query::dayparts::hold(&e, false);
+        e.warm(Some(car));
+        assert!(!lock(&e.inner.warm).running);
+        assert_eq!(e.writers_running(), 0);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(e.db().kv().keys(crate::query::dayparts::NS).unwrap().is_empty());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_warm_pass_keeps_the_day_parts_a_long_period_reads() {
         let dir = tempfile::tempdir().unwrap();

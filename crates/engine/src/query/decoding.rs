@@ -44,6 +44,25 @@ pub(crate) fn stopped() -> QueryError {
     QueryError::Engine(crate::Error::Store("the request was dropped".into()))
 }
 
+/// [`stopped`] once the query running on this thread was cancelled: a step of its work (a day, a charge) that writes
+/// what it made looks at it before it starts and before it writes, so a cancelled one ends within one step.
+pub(crate) fn go_on() -> Result<(), QueryError> {
+    if cancelled() { Err(stopped()) } else { Ok(()) }
+}
+
+/// The cancel flag of the query running on this thread, to hand to the threads it starts ([`carried`]).
+pub(crate) fn flag() -> Option<Arc<AtomicBool>> {
+    CANCEL.with(|c| c.borrow().clone())
+}
+
+/// Runs `f` (part of a query, on a thread it started) under the query's cancel flag `flag` ([`flag`]).
+pub(crate) fn carried<R>(flag: Option<Arc<AtomicBool>>, f: impl FnOnce() -> R) -> R {
+    match flag {
+        Some(flag) => with_cancel(flag, f),
+        None => f(),
+    }
+}
+
 /// Reads `xz` line by line into `on_line`, within `budget` bytes of lines, and `Err` once the query is cancelled.
 /// The bytes of lines read (a log that cannot be read to its end gives what came before the trouble).
 pub(crate) fn read(xz: &[u8], budget: u64, mut on_line: impl FnMut(&[u8])) -> Result<u64, QueryError> {

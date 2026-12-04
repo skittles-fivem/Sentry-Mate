@@ -117,6 +117,31 @@ pub(crate) fn write_kept<T: Serialize>(e: &Engine, key: &str, stamp: u64, part: 
     }
 }
 
+/// Holds a day's part before it is made, while [`hold`] says so and the engine is not stopping (tests).
+fn held(e: &Engine) {
+    use std::sync::atomic::Ordering;
+    if !e.inner.parts_hold.load(Ordering::Relaxed) {
+        return;
+    }
+    e.inner.parts_held.fetch_add(1, Ordering::SeqCst);
+    while e.inner.parts_hold.load(Ordering::Relaxed) && !e.is_stopping() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    e.inner.parts_held.fetch_sub(1, Ordering::SeqCst);
+}
+
+/// Holds every day's part before it is made, or lets them go on (tests: a stop while long periods are worked out).
+#[cfg(test)]
+pub(crate) fn hold(e: &Engine, held: bool) {
+    e.inner.parts_hold.store(held, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// How many days' parts are held now ([`hold`]).
+#[cfg(test)]
+pub(crate) fn held_now(e: &Engine) -> usize {
+    e.inner.parts_held.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// The part of each of `want` (`(key, stamp)`, a key being a day's start, or that and more): kept in memory, else in
 /// the key/value store, else made by `make(state, key)` (on every core at once, each with its own `state` from
 /// `init`) and kept. In the order of `want`.
@@ -137,7 +162,12 @@ where
         // every core: the days are apart, and reading them no longer holds the car's lock
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         let threads = threads.min(missing.len());
+        // (a query cancelled, or the engine stopping under its background work, ends at its next day, keeping nothing
+        // for the day being made: its threads look at the query's flag too)
+        let flag = super::decoding::flag();
         let one = |state: &mut Option<S>, i: usize| -> QResult<Arc<T>> {
+            held(e);
+            super::decoding::go_on()?;
             let (k, st) = want[i];
             let kv_key = format!("car/{car}/{name}/{k}");
             let part = match read_kept::<T>(e, &kv_key, st) {
@@ -148,6 +178,7 @@ where
                         None => state.insert(init()?),
                     };
                     let p = make(s, k)?;
+                    super::decoding::go_on()?;
                     write_kept(e, &kv_key, st, &p);
                     p
                 }
@@ -165,15 +196,18 @@ where
                 let missing = &missing;
                 let handles: Vec<_> = (0..threads)
                     .map(|t| {
+                        let flag = flag.clone();
                         sc.spawn(move || {
-                            // every `threads`-th day: the heavy days (recent ones, at 1 Hz) are shared out
-                            let mut state = None;
-                            missing
-                                .iter()
-                                .skip(t)
-                                .step_by(threads)
-                                .map(|&i| one(&mut state, i).map(|p| (i, p)))
-                                .collect::<Vec<_>>()
+                            super::decoding::carried(flag, || {
+                                // every `threads`-th day: the heavy days (recent ones, at 1 Hz) are shared out
+                                let mut state = None;
+                                missing
+                                    .iter()
+                                    .skip(t)
+                                    .step_by(threads)
+                                    .map(|&i| one(&mut state, i).map(|p| (i, p)))
+                                    .collect::<Vec<_>>()
+                            })
                         })
                     })
                     .collect();

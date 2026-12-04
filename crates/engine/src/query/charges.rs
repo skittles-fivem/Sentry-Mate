@@ -355,6 +355,8 @@ pub(crate) fn prefill(e: &Engine, car: CarId, a: u64, b: u64, fill: &super::gapf
     super::parked::spread(&todo, |part| {
         let fill = super::gapfill::Gaps::new(e, car, None)?;
         for (key, ch, stamp) in part {
+            // (one charge at a time: a cancelled query, or the engine stopping, ends here)
+            super::decoding::go_on()?;
             keep_fill(&kept, *key, make_fill(e, car, ch, &fill, stamp.clone())?);
         }
         Ok(Vec::<()>::new())

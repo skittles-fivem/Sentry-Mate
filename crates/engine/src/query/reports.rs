@@ -299,6 +299,8 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
     // a live drive's mean temperature where only the chosen import has one ([`super::gapfill`])
     let gaps = super::gapfill::Gaps::new(e, car, None)?;
     each::<Drive>(e, car, wa, wb, None, &shown, false, |mut d| {
+        // (a row at a time: a cancelled query, or the engine stopping under its background work, ends here)
+        super::decoding::go_on()?;
         if let Some(i) = slot_of(slots, d.start_ms) {
             if d.outside_temp_avg_c.is_none() {
                 gaps.drive(&mut d)?;
@@ -326,6 +328,7 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
     let default_price = super::fleet::settings_of(e, car)?.default_price_per_kwh;
     super::charges::prefill(e, car, wa, wb, &gaps)?;
     each::<Charge>(e, car, wa, wb, None, &shown, false, |ch| {
+        super::decoding::go_on()?;
         if let Some(i) = slot_of(slots, ch.start_ms) {
             let v = super::charges::view_filled(e, c, &ch, &cx, &gaps)?;
             let g = &mut acc[i];

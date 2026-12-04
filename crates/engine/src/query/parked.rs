@@ -558,9 +558,18 @@ pub(crate) fn spread<J: Sync, V: Send>(jobs: &[J], f: impl Fn(&[J]) -> QResult<V
         return f(jobs);
     }
     let per = jobs.len().div_ceil(n);
+    // (each thread under the query's cancel flag: a cancelled query, or the engine stopping under its background
+    // work, ends there too)
+    let flag = super::decoding::flag();
     std::thread::scope(|s| {
         let f = &f;
-        let hs: Vec<_> = jobs.chunks(per).map(|part| s.spawn(move || f(part))).collect();
+        let hs: Vec<_> = jobs
+            .chunks(per)
+            .map(|part| {
+                let flag = flag.clone();
+                s.spawn(move || super::decoding::carried(flag, || f(part)))
+            })
+            .collect();
         let mut out = Vec::with_capacity(jobs.len());
         for h in hs {
             out.extend(

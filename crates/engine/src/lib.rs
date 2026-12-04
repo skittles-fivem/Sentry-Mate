@@ -500,6 +500,9 @@ pub(crate) struct Inner {
     pub(crate) memo: memo::Memo,
     /// The cars whose long periods wait to be worked out in the background ([`warm`]).
     pub(crate) warm: Mutex<warm::Warm>,
+    /// Every day's part of a long period held before it is made, and how many are held (tests: a stop meanwhile).
+    pub(crate) parts_hold: std::sync::atomic::AtomicBool,
+    pub(crate) parts_held: std::sync::atomic::AtomicUsize,
     /// The cars whose days' pack readings are being worked out ([`query::pack_logs`]).
     pub(crate) packs: query::pack_logs::Fills,
     /// The SMO samples of the days being worked on, by car ([`hot`]).
@@ -936,6 +939,8 @@ impl Engine {
                 now_due: Mutex::new(HashMap::new()),
                 memo: memo::Memo::default(),
                 warm: Mutex::default(),
+                parts_hold: std::sync::atomic::AtomicBool::new(false),
+                parts_held: std::sync::atomic::AtomicUsize::new(0),
                 packs: Default::default(),
                 hot: Mutex::new(hot::Hot::default()),
                 compaction: Mutex::default(),
