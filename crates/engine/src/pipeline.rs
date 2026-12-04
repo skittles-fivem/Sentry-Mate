@@ -2296,7 +2296,7 @@ impl Engine {
 
     /// [`Engine::reconcile_car`]; `owed` set where a look left to this one was owed.
     fn look_at_car(&self, car: CarId, job: Option<&crate::jobs::JobState>, owed: &mut bool) -> Result<()> {
-        let _hot = crate::hot::Keep::new(self);
+        let _hot = crate::hot::Keep::new(self, car);
         let db = &self.inner.db;
         let rt = self.handle()?;
         if db.car(car)?.is_none() {

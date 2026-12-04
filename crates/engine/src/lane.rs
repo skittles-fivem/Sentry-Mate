@@ -415,7 +415,7 @@ impl Engine {
     /// to its end the next time (else a car whose logs come faster than the piece would never have it done); for a
     /// full rebuild's wait always (its switch makes the car again).
     fn lane_dirty(&self, car: CarId) -> Result<()> {
-        let _hot = crate::hot::Keep::new(self);
+        let _hot = crate::hot::Keep::new(self, car);
         self.rebuild_noted_by(car, crate::pipeline::Noted::Logs, NotedBy::Lane)?;
         if !records::dirty(&self.inner.db, car)?.is_empty() {
             self.lane_dirty_soon(car);
@@ -475,7 +475,7 @@ impl Engine {
             // (counted as live work waiting: a long job of the car lets it in between its steps)
             let held = self.lock_live(car, &l);
             let _by = self.held_by(car, if bulk { "a CAN import's logs" } else { "its new logs" });
-            let _hot = crate::hot::Keep::new(self);
+            let _hot = crate::hot::Keep::new(self, car);
             let since = std::time::Instant::now();
             let mut spans = Vec::new();
             while let Some(t) = batch.get(i) {
