@@ -137,6 +137,8 @@ pub(crate) fn not_done() -> super::QueryError {
 pub(crate) struct Fills {
     state: Mutex<FillState>,
     done: Condvar,
+    /// Rounds of [`passes`] that asked for every car's fill.
+    passes: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
@@ -259,6 +261,12 @@ pub fn hold(e: &Engine, held: bool) {
     e.inner.packs.done.notify_all();
 }
 
+/// Rounds of [`passes`] that asked for every car's fill since the start (tests: none asks again for a while after one).
+#[doc(hidden)]
+pub fn passes_done(e: &Engine) -> u64 {
+    e.inner.packs.passes.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Whether the fill thread runs, and whether it is held now (tests).
 #[doc(hidden)]
 pub fn filling(e: &Engine) -> (bool, bool) {
@@ -289,6 +297,7 @@ pub(crate) async fn passes(e: Engine) {
                 start(&e, car);
             }
         }
+        e.inner.packs.passes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         tokio::time::sleep(PASS_EVERY).await;
     }
 }

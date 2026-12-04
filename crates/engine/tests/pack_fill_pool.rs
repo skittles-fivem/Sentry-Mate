@@ -93,6 +93,19 @@ fn forget_packs(e: &Engine) {
     }
 }
 
+/// Waits until the engine's own round of fills after its start has asked for every car's (its next is many minutes
+/// away) and each of them has ended: no fill the test did not ask for runs after.
+fn settled(e: &Engine) {
+    let until = Instant::now() + Duration::from_secs(60);
+    while pack_logs::passes_done(e) == 0 {
+        assert!(Instant::now() < until, "the start's round of fills never came");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for car in query::all_cars(e).unwrap() {
+        assert!(pack_logs::wait(e, car, Duration::from_secs(60)), "car {car}: its fill never ended");
+    }
+}
+
 /// `f` on a thread of its own, its answer within `wait` (`None` past it: the thread is left to itself).
 fn within<T: Send + 'static>(wait: Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     let (tx, rx) = mpsc::channel();
@@ -147,10 +160,9 @@ fn every_cars_pack_fill_on_a_small_blocking_pool_leaves_health_and_new_logs_answ
         });
         let cars = query::all_cars(&e).unwrap();
         assert_eq!(cars.len(), CARS as usize, "{cars:?}");
-        // (fills the start asked for, done: then none of their readings is kept, so every day is decoded again)
-        for &car in &cars {
-            assert!(pack_logs::wait(&e, car, Duration::from_secs(60)));
-        }
+        // (fills the start asked for, done: then none of their readings is kept, so every day is decoded again; the
+        // start's round of them asked for first, so none of them starts after the readings are forgotten)
+        settled(&e);
         forget_packs(&e);
         for &car in &cars {
             assert_eq!(kept(&e, car), (Vec::new(), Vec::new()));
@@ -280,6 +292,7 @@ fn a_failed_read_while_a_days_pack_reading_is_worked_out_keeps_nothing_for_the_d
         let key = synth::Scenario::new(41).car(7).vehicle_key();
         let car = e.db().car_for_key(&key).unwrap().unwrap();
         assert!(decoded(&e, car) > 0);
+        settled(&e);
         pack_logs::start(&e, car);
         assert!(pack_logs::wait(&e, car, Duration::from_secs(60)));
         let (days, _) = kept(&e, car);
