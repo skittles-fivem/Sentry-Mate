@@ -1959,6 +1959,48 @@ fn a_key_taken_from_its_car_and_a_crash_before_its_samples_went_the_next_look_ta
     });
 }
 
+/// A CAN key taken from its car, and the server stopped (a crash) once the key's day records were written: the next
+/// look at the car finds no entry of the key left, and the key's logs' firmware fingerprints are gone all the same.
+/// The car never keeps another car's software updates for good.
+#[test]
+fn a_key_taken_from_its_car_and_a_crash_once_its_days_were_written_leaves_no_firmware_of_it() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        // made-up fingerprints on three of the key's logs: an install between the first and the second
+        let (a, b) = (0x06ac_6a37, 0x01b6_621d);
+        for (i, v) in [(5, a), (20, b), (30, b)] {
+            let name = minute(i, Minute::Parked).0;
+            let t = T0_MS + i * 60_000;
+            let vals = [("VCFRONT_infoAppCrc", v, t, t + 60_000), ("BMS_appCrc", 0x11, t, t + 60_000)];
+            tokio::task::block_in_place(|| e.fw_note_values_for_tests(car, &name, &vals)).unwrap();
+        }
+        let updates = |e: &Engine| {
+            tokio::task::block_in_place(|| query::software::updates(e, car, &Period::all(), &Paging::first(100)))
+                .unwrap()
+                .body
+                .items
+                .len()
+        };
+        assert!(updates(&e) > 0, "the key's fingerprints made no update");
+        e.drop_key_crash_days_for_tests();
+        assert!(tokio::task::block_in_place(|| e.unassign_key(KEY)).is_err(), "the made-up crash");
+        // (the server stops, as a crash would: the look a failure asks for a little later is the next start's)
+        e.stopping();
+        let again = Engine::new(k.db.clone(), k.store.clone(), Options { workers: 2, ..Options::default() });
+        again.start().unwrap();
+        again.idle().await;
+        tokio::task::block_in_place(|| again.reconcile_car_for_tests(car)).unwrap();
+        again.idle().await;
+        assert_eq!(decoded(&again, car), 0, "the taken key's logs are still the car's");
+        assert_eq!(updates(&again), 0, "the taken key's firmware fingerprints are still the car's");
+        e.idle().await;
+    });
+}
+
 /// A rebuild of a period that no drive or charge crosses the end of, when it began: a drive that does is worked on
 /// between two parts of its clearing (its log uploaded late). The part that ends at the period's end takes out the
 /// drive and keeps its seconds after the end, so the rebuild's mark says so as that part is cleared (the drive's head

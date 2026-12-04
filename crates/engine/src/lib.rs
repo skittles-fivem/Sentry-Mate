@@ -433,6 +433,8 @@ pub(crate) struct Inner {
     pub(crate) clear_part_hook: Mutex<Option<CarHook>>,
     /// Tests: the next CAN key taken from a car stops as by a crash before its samples are taken out.
     pub(crate) drop_key_crash: std::sync::atomic::AtomicBool,
+    /// Tests: the next CAN key's entries taken out of a car stop as by a crash once its day records are written.
+    pub(crate) drop_key_crash_days: std::sync::atomic::AtomicBool,
     pub(crate) api_built: Mutex<HashMap<CarId, u64>>,
     /// The offline town list stops get their city, region and country from (set by the server; none until loaded).
     pub(crate) towns: RwLock<Option<Arc<places::geocode::OfflineGeocoder>>>,
@@ -799,6 +801,7 @@ impl Engine {
                 clear_owed: Mutex::new(std::collections::HashSet::new()),
                 clear_part_hook: Mutex::new(None),
                 drop_key_crash: std::sync::atomic::AtomicBool::new(false),
+                drop_key_crash_days: std::sync::atomic::AtomicBool::new(false),
                 api_built: Mutex::new(HashMap::new()),
                 towns: RwLock::new(None),
                 default_zone: RwLock::new(opts.default_time_zone.clone()),

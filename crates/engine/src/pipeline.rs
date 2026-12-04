@@ -557,14 +557,21 @@ impl Engine {
             left.windows.extend(spans);
             left.windows = join_spans(std::mem::take(&mut left.windows));
             records::put_key_samples(db, car, &left)?;
+            // the logs' firmware fingerprints taken out before their entries: their names are known only from the
+            // entries, so once those are written out a restart would find none to take out (taking them out again is
+            // harmless)
+            self.fw_forget(car, &names)?;
             for (d, rec) in changed {
                 records::put_day(db, car, d, &rec)?;
                 if rec.logs.is_empty() && rec.cuts.is_empty() {
                     meta.days.remove(&d);
                 }
             }
+            // (tests: stopped here, as by a crash, the day records written and the meta not)
+            if self.inner.drop_key_crash_days.swap(false, Ordering::SeqCst) {
+                return Err(Error::Other("a made-up crash once a CAN key's day records were written".into()));
+            }
             records::put_meta(db, car, &meta)?;
-            self.fw_forget(car, &names)?;
         }
         self.forget_dropped_key(car, key)
     }
@@ -640,6 +647,13 @@ impl Engine {
     #[doc(hidden)]
     pub fn drop_key_crash_for_tests(&self) {
         self.inner.drop_key_crash.store(true, Ordering::SeqCst);
+    }
+
+    /// Makes the next CAN key taken from a car stop as by a crash once its day records are written, before the car's
+    /// meta is (tests).
+    #[doc(hidden)]
+    pub fn drop_key_crash_days_for_tests(&self) {
+        self.inner.drop_key_crash_days.store(true, Ordering::SeqCst);
     }
 
     /// One log told of by the judge whose key no car had when it came (a worker of its own: the key's car is made
