@@ -238,6 +238,11 @@ impl DbSink<'_> {
     /// the car here with its whole VIN, else the one car with its VIN prefix whose whole VIN is not known to be
     /// another, else a new car. Rows without a VIN the file ties to no car are held when not matched.
     fn resolve(&mut self, root: i64, tm: &TmCar) -> Result<Option<Target>, SinkError> {
+        // a stopped run makes no car and writes nothing more for one: rows read before the stop (a reader's buffer)
+        // are still parsed, and the first of a car not met yet would otherwise make it after the stop
+        if self.is_stopped() {
+            return Err(err("the import was stopped"));
+        }
         let db = &self.engine.inner.db;
         let tag = tm.full_vin.as_ref().map(|v| crate::rehome::vin_tag(db, v));
         let m = match self.matches.get(&root) {
@@ -718,4 +723,42 @@ pub(crate) fn write_merged<P: db::Point>(db: &db::Db, car: CarId, source: Source
     let had = db.read_points::<P>(car, source, a, b)?;
     let merged = merge_points(had, pts);
     db.write_points(car, source, a, b, &merged)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// An engine never started, on a data folder of its own.
+    fn engine() -> (Engine, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+        (Engine::new(db, ingest::Store::new(data.join("can"), v), crate::Options::default()), dir)
+    }
+
+    fn new_car() -> TmCar {
+        TmCar { tm_id: 1, name: Some("Made-up Car".into()), ..TmCar::default() }
+    }
+
+    /// A stopped run makes no car, even for a car of the file matched `new` it meets only now (its first row read
+    /// before the stop); running, it makes it.
+    #[test]
+    fn a_stopped_import_makes_no_new_car() {
+        let (e, _dir) = engine();
+        let stop = Arc::new(AtomicBool::new(true));
+        let mut sink = DbSink::teslafi(&e);
+        sink.matches.insert(1, Match::New);
+        sink.stop = Some(stop.clone());
+        assert!(sink.resolve(1, &new_car()).is_err());
+        assert!(sink.made.is_empty());
+        assert!(crate::query::all_cars(&e).unwrap().is_empty(), "a car was made after the stop");
+        stop.store(false, Ordering::Relaxed);
+        let t = sink.resolve(1, &new_car()).unwrap().unwrap();
+        assert_eq!(crate::query::all_cars(&e).unwrap(), vec![t.car]);
+    }
 }
