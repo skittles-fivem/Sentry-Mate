@@ -857,6 +857,84 @@ fn long_api_span_of_car_without_cut_points_rebuilt_at_settled_spans() {
     assert_eq!(rows_cut, rows_whole, "the timeline rebuilt in pieces differs from the whole span's");
 }
 
+/// A full rebuild's own engine, as any, builds a long span of stored API data (eight days of a few minutes of logs and
+/// API samples each, nothing between, noted from a day before them to the end of time as the rebuild notes it) in
+/// slices of about a day, never whole as one window holding the whole span's data: more than one window, some one a
+/// day, each about a day long; and the history the whole span gives.
+#[test]
+fn long_api_span_of_a_full_rebuilds_engine_is_built_in_windows_of_about_a_day() {
+    const DAYS: u64 = 8;
+    const DAY: u64 = 86_400_000;
+    let history = |whole: bool| -> (Vec<engine::NotedWindow>, serde_json::Value, serde_json::Value) {
+        rt().block_on(async {
+            let k = kit();
+            for day in 0..DAYS {
+                for m in 0..6u64 {
+                    send(&k, minute(day * 1_440 + m, if m < 2 { Minute::Drive } else { Minute::Parked })).await;
+                }
+            }
+            k.engine.idle().await;
+            let car = the_car(&k);
+            let e = k.engine.clone();
+            for day in 0..DAYS {
+                let t = T0_MS + day * DAY + 10 * 60_000;
+                let samples = (0..4u64)
+                    .map(|i| model::Sample { t_ms: t + i * 60_000, soc: Some(70.0), ..model::Sample::default() })
+                    .collect();
+                tokio::task::block_in_place(|| {
+                    e.api_store_for_tests(model::Input::TeslaApi, car, samples, Vec::new()).unwrap();
+                });
+            }
+            e.idle().await;
+            // (built in slices of about a day as any engine builds it, a full rebuild's own too)
+            if whole {
+                e.noted_spans_whole_for_tests(true);
+            }
+            let span = vec![(T0_MS.saturating_sub(DAY), u64::MAX)];
+            k.db.kv().put("engine", &format!("car/{car}/api_dirty"), &serde_json::to_vec(&span).unwrap()).unwrap();
+            e.noted_windows_keep_for_tests(true);
+            e.api_build_for_tests(car);
+            e.idle().await;
+            let windows = e.noted_windows_for_tests();
+            e.noted_windows_keep_for_tests(false);
+            let drives = tokio::task::block_in_place(|| {
+                serde_json::to_value(
+                    query::drives::drives(&e, car, &Default::default(), &Paging::first(500)).unwrap().body,
+                )
+                .unwrap()
+            });
+            let rows = tokio::task::block_in_place(|| {
+                let mut v = serde_json::to_value(
+                    query::timeline::timeline(&e, car, &Default::default(), &Paging::first(500)).unwrap().body.items,
+                )
+                .unwrap();
+                // (the row still going ends at now, which moves)
+                if let Some(a) = v.as_array_mut() {
+                    a.retain(|r| r["end_ms"].is_u64());
+                }
+                v
+            });
+            (windows, drives, rows)
+        })
+    };
+    let (windows, drives_cut, rows_cut) = history(false);
+    let (whole, drives_whole, rows_whole) = history(true);
+    assert_eq!(whole.len(), 1, "the whole span is one piece: {whole:?}");
+    let ((_, _, _), (from, to)) = whole[0];
+    assert!(to - from > (DAYS - 1) * DAY, "the whole span's window is not the whole span: {whole:?}");
+    assert!(windows.len() > 1, "the full rebuild's engine built the span whole: {windows:?}");
+    assert!(windows.len() as u64 <= DAYS + 1, "more than about a window a day: {windows:?}");
+    // (a window starts at the settled span before its piece, and goes on to the bound after it; the last one's end is
+    // the end of time, its data the last day's)
+    for (i, &(_, (from, to))) in windows.iter().enumerate() {
+        let to = to.min(T0_MS + DAYS * DAY);
+        assert!(to - from <= 3 * DAY, "window {i} holds more than about a day: {windows:?}");
+    }
+    assert!(rows_cut.as_array().is_some_and(|a| a.len() > 1), "no history: {rows_cut}");
+    assert_eq!(drives_cut, drives_whole, "the drives rebuilt in pieces differ from the whole span's");
+    assert_eq!(rows_cut, rows_whole, "the timeline rebuilt in pieces differs from the whole span's");
+}
+
 /// A new key's logs, a backlog told at once while its car is made, with several workers: they reach the car's lane
 /// in the order told (a later log never decoded before an earlier one).
 #[test]
