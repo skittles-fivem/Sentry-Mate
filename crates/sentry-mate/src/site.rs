@@ -56,7 +56,10 @@ impl EngineRun {
         }
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
-            .max_blocking_threads(workers + 4)
+            // (the engine's long work runs on threads of its own; these are for short reads and writes. Room to
+            // spare, so a burst of them waits a little rather than for a thread held by one waiting on it: idle
+            // threads end after a while)
+            .max_blocking_threads(workers + 4 + 32)
             .thread_name("engine")
             .enable_all()
             .build()?;

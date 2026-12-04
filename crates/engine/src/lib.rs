@@ -742,6 +742,43 @@ const ZONE_MOVE_DEG: f64 = 0.01;
 /// uploads' judging, the web pages. Compaction runs lower still (19).
 pub const BACKGROUND_NICE: i32 = 10;
 
+/// A task that waits longer than this for one of the engine runtime's blocking threads is told of ([`pool_watch`]).
+const POOL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How often [`pool_watch`] looks.
+const POOL_WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Watches the engine runtime's blocking threads: now and then a task that does nothing is started on them, and when
+/// it waited longer than [`POOL_WAIT`] for a thread (every one busy: reads of stored logs and the judge's records wait
+/// with it), a warning says so, and again how long once it ran. Nothing long-lived may hold those threads.
+async fn pool_watch() {
+    loop {
+        tokio::time::sleep(POOL_WATCH_EVERY).await;
+        let asked = std::time::Instant::now();
+        let mut probe = tokio::task::spawn_blocking(move || asked.elapsed());
+        let waited = match tokio::time::timeout(POOL_WAIT, &mut probe).await {
+            Ok(r) => r,
+            Err(_) => {
+                tracing::warn!(
+                    "the engine's blocking threads are all busy: a task has waited over {} s for one",
+                    POOL_WAIT.as_secs()
+                );
+                probe.await
+            }
+        };
+        match waited {
+            Ok(w) if w > POOL_WAIT => {
+                tracing::warn!(
+                    "the engine's blocking threads were all busy: a task waited {} ms for one",
+                    w.as_millis()
+                )
+            }
+            Ok(_) => {}
+            // (the runtime is stopping)
+            Err(_) => return,
+        }
+    }
+}
+
 impl Inner {
     pub(crate) fn default_zone(&self) -> String {
         self.default_zone.read().unwrap_or_else(|e| e.into_inner()).clone()
@@ -1211,6 +1248,8 @@ impl Engine {
         self.rezone_tell_owed();
         // the days' pack readings, worked out once idle (and again now and then)
         handle.spawn(query::pack_logs::passes(self.clone()));
+        // the runtime's blocking threads, watched: a task that waits long for one is told of
+        handle.spawn(pool_watch());
         Ok(())
     }
 
@@ -1239,6 +1278,18 @@ impl Engine {
         {
             drop(rt.spawn_blocking(f));
         }
+    }
+
+    /// Whether the runtime's blocking threads answer a task within [`POOL_WAIT`] now (tests: that work held them
+    /// meanwhile).
+    #[doc(hidden)]
+    pub fn pool_answers(&self) -> bool {
+        let Ok(rt) = self.handle() else { return false };
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(rt.spawn_blocking(move || {
+            let _ = tx.send(());
+        }));
+        rx.recv_timeout(POOL_WAIT).is_ok()
     }
 
     pub(crate) fn handle(&self) -> Result<tokio::runtime::Handle> {
