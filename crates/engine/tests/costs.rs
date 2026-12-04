@@ -5,7 +5,7 @@
 
 use engine::costs::{self, Mode};
 use engine::{Engine, Options, query};
-use model::{CarId, Charge, ChargeKind, ChargePoint, Position, Source};
+use model::{CarId, Charge, ChargeKind, ChargePoint, Position, Sample, Source};
 use std::sync::Arc;
 
 /// 2026-01-01T00:00:00Z.
@@ -312,4 +312,71 @@ fn a_charge_of_no_stored_kind_inferred_dc_gets_dc_curves_and_free_supercharging(
     let priced = costs::price_now(&k.engine, &ac, &curve(&ac, MIN, 7.0), "UTC").unwrap();
     assert_ne!(priced.source, "free_supercharging");
     assert!(priced.amount > 0.0, "{priced:?}");
+}
+
+#[test]
+fn a_charge_curve_has_the_packs_volts_and_amps_from_the_logs_and_none_for_an_import() {
+    let k = kit();
+    // a logged DC charge: the battery's controller says 380 V and -150 A (negative while charging, as logged)
+    let own = charge(&k, 20, ChargeKind::Dc, Some(19.0), None, false);
+    put(&k, &own);
+    let pts: Vec<ChargePoint> = curve(&own, 1000, 57.0)
+        .into_iter()
+        .map(|p| ChargePoint { voltage_v: Some(382.0), current_a: Some(149.0), ..p })
+        .collect();
+    k.db.write_points(k.car, Source::Live, own.start_ms, own.end_ms + 1, &pts).unwrap();
+    let samples: Vec<Sample> = (own.start_ms..=own.end_ms)
+        .step_by(1000)
+        .map(|t_ms| Sample {
+            t_ms,
+            battery_voltage_v: Some(380.04),
+            battery_current_a: Some(-150.04),
+            ..Sample::default()
+        })
+        .collect();
+    k.db.write_points::<Sample>(k.car, Source::Live, own.start_ms, own.end_ms + 1, &samples).unwrap();
+    // an imported DC charge an hour later: TeslaMate keeps only the charger's volts and amps, no pack figures; the
+    // car's logs have samples then too, which an import's curve must not borrow
+    let mut imported = charge(&k, 20, ChargeKind::Dc, Some(19.0), None, false);
+    (imported.start_ms, imported.end_ms) = (own.end_ms + H, own.end_ms + H + 20 * MIN);
+    imported.id = timeline::charge_id(k.car, imported.start_ms);
+    imported.source = Source::Teslamate;
+    put(&k, &imported);
+    let pts: Vec<ChargePoint> = curve(&imported, 5000, 57.0)
+        .into_iter()
+        .map(|p| ChargePoint { voltage_v: Some(395.0), current_a: Some(144.0), ..p })
+        .collect();
+    k.db.write_points(k.car, Source::Teslamate, imported.start_ms, imported.end_ms + 1, &pts).unwrap();
+    let theirs: Vec<Sample> = (imported.start_ms..=imported.end_ms)
+        .step_by(1000)
+        .map(|t_ms| Sample {
+            t_ms,
+            battery_voltage_v: Some(377.0),
+            battery_current_a: Some(-90.0),
+            ..Sample::default()
+        })
+        .collect();
+    k.db.write_points::<Sample>(k.car, Source::Live, imported.start_ms, imported.end_ms + 1, &theirs).unwrap();
+
+    let cols = |ch: &Charge| {
+        let cv = query::charges::curve(&k.engine, k.car, ch.id, &["power_kw", "volts_v", "amps_a", "dc_volts_v"], None)
+            .unwrap()
+            .body;
+        let col = |f: &str| match &cv.values[f] {
+            query::charges::Column::Numbers(v) => v.clone(),
+            query::charges::Column::Words(_) => panic!("{f} is a column of words"),
+        };
+        (cv.t_ms.len(), col("volts_v"), col("amps_a"), col("dc_volts_v"))
+    };
+    let (n, volts, amps, dc) = cols(&own);
+    assert!(n > 1000, "{n} points");
+    // every point carries the pack's own figures, the current positive into the pack, never the charger's
+    assert!(volts.iter().all(|v| *v == Some(380.0)), "{volts:?}");
+    assert!(amps.iter().all(|a| *a == Some(150.0)), "{amps:?}");
+    assert!(dc.iter().all(|v| *v == Some(382.0)));
+    let (n, volts, amps, dc) = cols(&imported);
+    assert!(n > 100, "{n} points");
+    assert!(volts.iter().chain(&amps).all(Option::is_none), "{volts:?} {amps:?}");
+    // the charger's volts stay where they belong
+    assert!(dc.iter().all(|v| *v == Some(395.0)));
 }
