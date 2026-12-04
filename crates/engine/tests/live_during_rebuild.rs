@@ -2562,3 +2562,65 @@ fn live_backlog_is_counted_down_and_lets_a_new_log_in_between_runs() {
         assert_eq!(e.queued(), 0);
     });
 }
+
+/// A backlog streaming in while the lane works (a logger's history uploaded log by log, faster than the lane takes
+/// it), the car's new log sent in the middle of the stream: it is decoded within one run of the lane, not behind the
+/// backlog that came before it (split into runs or not yet) nor the backlog that comes after it.
+#[test]
+fn a_new_log_amid_a_streaming_backlog_is_decoded_within_a_run() {
+    const BEFORE: u64 = 300;
+    const AFTER: u64 = 300;
+    const LIVE_RUN: u64 = 64;
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let mut logs = (0..BEFORE + AFTER).map(|i| small_minute(N + 10 + i));
+        let new_at = N + 10 + BEFORE + AFTER + 30;
+        // each log's work takes a while (the car held), so the stream outruns the lane
+        e.lane_log_pause_for_tests(30);
+        for log in logs.by_ref().take(BEFORE as usize) {
+            send(&k, log).await;
+        }
+        let piled = e.queued();
+        assert!(piled > 2 * LIVE_RUN, "only {piled} waiting: the stream did not outrun the lane");
+        assert!(e.lane_busy_for_tests(car), "the lane drained the stream as it came");
+        let decoded_before = e.stats().logs_decoded;
+        let name = send(&k, small_minute(new_at)).await;
+        let began = Instant::now();
+        // the stream goes on meanwhile
+        let mut meanwhile = None;
+        for log in logs {
+            send(&k, log).await;
+            if meanwhile.is_none() && has_decoded(&e, car, &name, new_at) {
+                meanwhile = Some((e.stats().logs_decoded - decoded_before, e.lane_busy_for_tests(car)));
+            }
+        }
+        let (meanwhile, busy) = match meanwhile {
+            Some(m) => m,
+            None => loop {
+                if has_decoded(&e, car, &name, new_at) {
+                    break (e.stats().logs_decoded - decoded_before, e.lane_busy_for_tests(car));
+                }
+                assert!(began.elapsed() < Duration::from_secs(60), "the new log was never decoded");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            },
+        };
+        eprintln!(
+            "the new log went in after {meanwhile} logs ({piled} waiting when it came), {} still counted waiting",
+            e.queued()
+        );
+        assert!(meanwhile <= LIVE_RUN + 1, "the new log waited for {meanwhile} logs of the backlog");
+        assert!(busy, "the new log waited for the whole backlog");
+        e.lane_log_pause_for_tests(0);
+        e.idle().await;
+        assert_eq!(e.stats().failures, 0);
+        assert_eq!(e.queued(), 0);
+        // the whole backlog and the new log are in the history, whatever the order they went in
+        for i in (0..BEFORE + AFTER).step_by(37) {
+            let (n, _, _) = small_minute(N + 10 + i);
+            assert!(has_decoded(&e, car, &n, N + 10 + i), "the backlog's log {n} is not in the history");
+        }
+    });
+}

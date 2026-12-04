@@ -12,9 +12,12 @@
 //! Logs a CAN import stores (`bulk`) wait behind the car's live ones: the lane takes its live logs first, and bulk
 //! ones a few at a time, giving the rest of a few back once a live log waits.
 //!
-//! Live logs are taken [`LIVE_RUN`] at a time too: a backlog of them (a logger's history uploaded at once) waits
-//! behind the live logs that come after it was found, so each new log goes in between two runs of the backlog
-//! (or two holds of one), never behind all of it, and the backlog's logs are counted done run by run.
+//! Live logs are taken [`LIVE_RUN`] at a time too, fresh ones first ([`is_fresh`]: newer than every log the lane
+//! has taken, or from the last few minutes): a backlog (a logger's history uploaded at once, or streaming in while
+//! the lane works) waits behind every fresh log, whether it came before or after the backlog was found, and a run
+//! steps aside between two holds once a fresh log waits. A car's new log so waits at most for the hold under way
+//! (about [`crate::LOCK_BUDGET`]) and goes first in the next run, never behind the backlog; and the backlog's logs
+//! are counted done run by run.
 //!
 //! The lane is live work, but it takes the car's lock again right after it lets it go, run after run, for as long as
 //! it has logs: so between its holds, and as soon as other work waits for the car as live work does (an input's new
@@ -38,8 +41,11 @@ use std::sync::atomic::Ordering;
 /// Bulk logs a lane takes at once (live logs that come meanwhile go before the next few).
 const BULK_RUN: usize = 16;
 
-/// Live logs a lane takes at once: those left wait behind the live logs that come meanwhile ([`Lane::later`]).
+/// Live logs a lane takes at once (fresh ones first, [`is_fresh`]).
 const LIVE_RUN: usize = 64;
+
+/// A live log whose start is this close to the clock is fresh whatever the lane took before ([`is_fresh`]).
+const FRESH_WITHIN_MS: u64 = 5 * 60_000;
 
 /// How long a lane waits before it tries again a rebuild of its windows that failed.
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
@@ -57,14 +63,22 @@ const PANICS_MAX: u32 = 2;
 struct Told {
     key: String,
     name: String,
+    /// When the log began (from its name).
+    start: Option<u64>,
+}
+
+/// Whether a live log that began at `start` is fresh: the car's new log rather than its history uploaded late. It is
+/// when it began after (or with) the newest log the lane took of the car (`newest`; none taken yet: every log is), or
+/// within [`FRESH_WITHIN_MS`] of `now` (a logger whose clock ran ahead never hides the car's new logs).
+fn is_fresh(start: Option<u64>, newest: Option<u64>, now: u64) -> bool {
+    let Some(newest) = newest else { return true };
+    start.is_some_and(|s| s >= newest || s.saturating_add(FRESH_WITHIN_MS) >= now)
 }
 
 #[derive(Default)]
 struct Lane {
+    /// The live logs waiting, in the order they came: the fresh ones ([`is_fresh`]) are taken first.
     live: VecDeque<Told>,
-    /// Live logs left over when a run of [`LIVE_RUN`] was taken (a backlog): taken after the live logs that come
-    /// meanwhile, before the noted windows and bulk logs.
-    later: VecDeque<Told>,
     bulk: VecDeque<Told>,
     /// The windows noted left to rebuild ([`records::dirty`]) are rebuilt once the lane has no live log waiting, in
     /// turn with runs of bulk ones.
@@ -76,9 +90,52 @@ struct Lane {
 /// Which of the lane's queues a run of logs came from (and goes back to, given back).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Run {
+    /// Fresh live logs ([`is_fresh`]), the newest first.
     Live,
+    /// Live logs of a backlog, in the order they came.
     Later,
     Bulk,
+}
+
+impl Lane {
+    /// Takes the next run of live logs, if any wait: up to [`LIVE_RUN`] of the fresh ones, the newest of them, worked
+    /// on newest first (the car's new log goes before its history); or, none fresh, the first [`LIVE_RUN`] of the
+    /// backlog in the order they came. `newest` (the newest log taken of the car) moves on to the run's.
+    fn take_live(&mut self, newest: &mut Option<u64>, now: u64) -> Option<(Vec<Told>, Run)> {
+        if self.live.is_empty() {
+            return None;
+        }
+        let was = *newest;
+        let mut fresh: Vec<usize> = (0..self.live.len()).filter(|&i| is_fresh(self.live[i].start, was, now)).collect();
+        let (run, kind) = if fresh.is_empty() {
+            let n = self.live.len().min(LIVE_RUN);
+            (self.live.drain(..n).collect::<Vec<_>>(), Run::Later)
+        } else {
+            // (the newest fresh ones; of those begun at the same time, the first come)
+            fresh.sort_by_key(|&i| std::cmp::Reverse(self.live[i].start));
+            fresh.truncate(LIVE_RUN);
+            let mut picked: Vec<Option<Told>> = vec![None; fresh.len()];
+            let mut at: HashMap<usize, usize> = fresh.iter().enumerate().map(|(k, &i)| (i, k)).collect();
+            let mut rest = VecDeque::with_capacity(self.live.len() - fresh.len());
+            for (i, t) in self.live.drain(..).enumerate() {
+                match at.remove(&i) {
+                    Some(k) => picked[k] = Some(t),
+                    None => rest.push_back(t),
+                }
+            }
+            self.live = rest;
+            (picked.into_iter().flatten().collect(), Run::Live)
+        };
+        if let Some(m) = run.iter().filter_map(|t| t.start).max() {
+            *newest = Some(newest.map_or(m, |n| n.max(m)));
+        }
+        Some((run, kind))
+    }
+
+    /// Whether a fresh live log waits ([`is_fresh`]).
+    fn has_fresh(&self, newest: Option<u64>, now: u64) -> bool {
+        self.live.iter().any(|t| is_fresh(t.start, newest, now))
+    }
 }
 
 impl Run {
@@ -91,6 +148,9 @@ impl Run {
 #[derive(Default)]
 pub(crate) struct Lanes {
     map: Mutex<HashMap<CarId, Lane>>,
+    /// The newest log each car's lane took of its live ones ([`is_fresh`]), kept when the lane's thread goes. Locked
+    /// after [`Lanes::map`] when both are.
+    newest: Mutex<HashMap<CarId, u64>>,
     /// The logs a lane panicked on, and how many times.
     panicked: Mutex<HashMap<String, u32>>,
     /// The cars whose look is tried again after a failure ([`Engine::reconcile_later`]): one waiting at most, and the
@@ -161,7 +221,8 @@ impl Engine {
         }
         self.inner.counters.queued.fetch_add(1, Ordering::Relaxed);
         self.lane_with(car, |lane| {
-            let told = Told { key, name };
+            let start = records::name_start_ms(&name);
+            let told = Told { key, name, start };
             if bulk {
                 lane.bulk.push_back(told);
             } else {
@@ -273,7 +334,7 @@ impl Engine {
         // (those waiting in the lane now are not handed to it twice)
         let waiting: HashSet<String> = lock(&self.inner.lanes.map)
             .get(&car)
-            .map(|l| l.live.iter().chain(l.later.iter()).chain(l.bulk.iter()).map(|t| t.name.clone()).collect())
+            .map(|l| l.live.iter().chain(l.bulk.iter()).map(|t| t.name.clone()).collect())
             .unwrap_or_default();
         let mut todo: Vec<(u64, String, String)> = Vec::new();
         for key in &c.vehicle_keys {
@@ -324,22 +385,22 @@ impl Engine {
             let (batch, run) = {
                 let mut m = lock(&self.inner.lanes.map);
                 let Some(lane) = m.get_mut(&car) else { return };
-                // Live logs first, a run at a time, the newest come before the rest of a backlog; then the noted
+                // Live logs first, a run at a time, the fresh ones before the rest of a backlog; then the noted
                 // windows and a CAN import's bulk logs in turn, so windows a taken key's logs were in (its drives and
                 // positions shown until they are rebuilt) never wait for a backlog's end, nor the backlog for theirs.
                 let dirty_now = lane.dirty && !(after_dirty && !lane.bulk.is_empty());
-                if !lane.live.is_empty() {
+                let live = {
+                    let mut newest = lock(&self.inner.lanes.newest);
+                    let mut n = newest.get(&car).copied();
+                    let live = lane.take_live(&mut n, crate::now_ms());
+                    if let Some(n) = n {
+                        newest.insert(car, n);
+                    }
+                    live
+                };
+                if let Some(live) = live {
                     after_dirty = false;
-                    let n = lane.live.len().min(LIVE_RUN);
-                    let run: Vec<Told> = lane.live.drain(..n).collect();
-                    // (the rest, older than any live log that comes next, waits behind those)
-                    let rest: Vec<Told> = lane.live.drain(..).collect();
-                    lane.later.extend(rest);
-                    (run, Run::Live)
-                } else if !lane.later.is_empty() {
-                    after_dirty = false;
-                    let n = lane.later.len().min(LIVE_RUN);
-                    (lane.later.drain(..n).collect(), Run::Later)
+                    live
                 } else if dirty_now {
                     lane.dirty = false;
                     after_dirty = true;
@@ -429,8 +490,7 @@ impl Engine {
         let mut m = lock(&self.inner.lanes.map);
         let lane = m.entry(car).or_default();
         let q = match run {
-            Run::Live => &mut lane.live,
-            Run::Later => &mut lane.later,
+            Run::Live | Run::Later => &mut lane.live,
             Run::Bulk => &mut lane.bulk,
         };
         for t in logs.into_iter().rev() {
@@ -442,8 +502,8 @@ impl Engine {
     /// windows they change, once. The hold ends sooner once other work waits for the car as live work does, and before
     /// each hold that work has the car first ([`Engine::let_live_in`]): the lane never keeps a full rebuild's switch or
     /// an input's new data waiting for its backlog. A run of bulk logs gives the rest back to the head of the lane
-    /// between two holds once a live log waits in it, so that goes first, as a run of a live backlog ([`Lane::later`])
-    /// does once a live log came after it. A log whose key moved to another car
+    /// between two holds once a live log waits in it, so that goes first, as a run of live logs does once a fresh one
+    /// waits ([`is_fresh`]): a new log waits for one hold at most. A log whose key moved to another car
     /// meanwhile goes to that car's lane. `started`: how many of the run's logs it began on (the rest go back to the
     /// lane should it panic). How many of the run's logs it took: the rest are back in the lane, still counted.
     fn lane_batch(&self, car: CarId, batch: &[Told], run: Run, started: &Cell<usize>) -> Result<usize> {
@@ -460,11 +520,10 @@ impl Engine {
             while bulk && self.inner.lane_bulk_permits.load(Ordering::SeqCst) == 0 {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            // (a live log came meanwhile: before the rest of these bulk ones, or of a live backlog)
+            // (a live log came meanwhile: before the rest of these bulk ones; a fresh one: before the rest of these)
             let yields = match run {
                 Run::Bulk => self.lane_has_live(car),
-                Run::Later => self.lane_has_new_live(car),
-                Run::Live => false,
+                Run::Live | Run::Later => self.lane_has_fresh(car),
             };
             if i > 0 && yields {
                 self.lane_unshift(car, batch[i..].to_vec(), run);
@@ -577,12 +636,15 @@ impl Engine {
 
     /// Whether live logs wait in the car's lane (a backlog's too).
     pub(crate) fn lane_has_live(&self, car: CarId) -> bool {
-        lock(&self.inner.lanes.map).get(&car).is_some_and(|l| !l.live.is_empty() || !l.later.is_empty())
+        lock(&self.inner.lanes.map).get(&car).is_some_and(|l| !l.live.is_empty())
     }
 
-    /// Whether live logs that came after the backlog ([`Lane::later`]) wait in the car's lane.
-    fn lane_has_new_live(&self, car: CarId) -> bool {
-        lock(&self.inner.lanes.map).get(&car).is_some_and(|l| !l.live.is_empty())
+    /// Whether a fresh live log ([`is_fresh`]) waits in the car's lane.
+    fn lane_has_fresh(&self, car: CarId) -> bool {
+        let m = lock(&self.inner.lanes.map);
+        let Some(lane) = m.get(&car).filter(|l| !l.live.is_empty()) else { return false };
+        let newest = lock(&self.inner.lanes.newest).get(&car).copied();
+        lane.has_fresh(newest, crate::now_ms())
     }
 
     /// The times running a piece of the windows the car's lane rebuilds was given up for live work.
@@ -641,8 +703,53 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::{LOOK_RETRY_MAX, Lanes, RETRY_AFTER};
+    use super::{FRESH_WITHIN_MS, LIVE_RUN, LOOK_RETRY_MAX, Lane, Lanes, RETRY_AFTER, Run, Told};
     use std::time::Duration;
+
+    fn told(start: u64) -> Told {
+        Told { key: "k".into(), name: format!("log{start}"), start: Some(start) }
+    }
+
+    fn starts(run: &[Told]) -> Vec<u64> {
+        run.iter().filter_map(|t| t.start).collect()
+    }
+
+    /// A backlog streaming in, the car's new log in the middle of it: whatever waits, the new log is in the next run,
+    /// alone before the backlog, and the backlog left goes in the order it came once nothing fresh waits.
+    #[test]
+    fn a_new_log_goes_first_in_the_next_run_whatever_backlog_streams_in() {
+        let now = 1_000_000_000_000;
+        let old = now - 86_400_000;
+        let mut lane = Lane::default();
+        let mut newest = None;
+        // the lane's first take: the history so far (200 minutes), the newest of it first
+        lane.live.extend((0..200).map(|i| told(old + i * 60_000)));
+        let (run, kind) = lane.take_live(&mut newest, now).unwrap();
+        assert_eq!(kind, Run::Live);
+        assert_eq!(run.len(), LIVE_RUN);
+        assert_eq!(starts(&run)[0], old + 199 * 60_000);
+        assert_eq!(newest, Some(old + 199 * 60_000));
+        // more history streams in (older than what was taken), the car's new log among it, then more history
+        lane.live.extend((0..100).map(|i| told(old - 1_000_000 + i)));
+        let new_at = old + 300 * 60_000;
+        lane.live.push_back(told(new_at));
+        lane.live.extend((0..100).map(|i| told(old - 500_000 + i)));
+        assert!(lane.has_fresh(newest, now), "the new log is fresh");
+        let (run, kind) = lane.take_live(&mut newest, now).unwrap();
+        assert_eq!(kind, Run::Live);
+        assert_eq!(starts(&run), vec![new_at], "the new log alone, before all the backlog");
+        assert!(!lane.has_fresh(newest, now), "the backlog is not fresh");
+        // then the backlog in the order it came
+        let (run, kind) = lane.take_live(&mut newest, now).unwrap();
+        assert_eq!(kind, Run::Later);
+        assert_eq!(starts(&run), (0..LIVE_RUN as u64).map(|i| old + i * 60_000).collect::<Vec<_>>());
+        // a log from the last few minutes is fresh even when the lane took a newer one (a clock ahead)
+        newest = Some(now + 3_600_000);
+        lane.live.push_back(told(now - FRESH_WITHIN_MS / 2));
+        let (run, kind) = lane.take_live(&mut newest, now).unwrap();
+        assert_eq!(kind, Run::Live);
+        assert_eq!(starts(&run), vec![now - FRESH_WITHIN_MS / 2]);
+    }
 
     /// One look per car waits at most however many failures ask for it; each next one, while the failure lasts, waits
     /// twice as long, at most [`LOOK_RETRY_MAX`]; one that goes through starts again from [`RETRY_AFTER`].
