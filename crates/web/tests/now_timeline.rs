@@ -135,6 +135,15 @@ async fn live_values_series_and_signals_of_a_decoded_day() {
     } else {
         assert!(reasons.is_empty(), "{reasons:?}: {n}");
     }
+    // a car not plugged in, and not charging, has no charge line to show
+    if n["charge"]["plugged"]["value"] == json!(false)
+        && n["state"] != json!("charging")
+        && n["charge"]["status"]["value"] != json!("charging")
+    {
+        for f in ["power_kw", "volts_v", "amps_a"] {
+            assert!(n["charge"][f].is_null(), "{f}: {n}");
+        }
+    }
     for f in ["flags", "charge", "software", "location"] {
         assert!(n[f].is_object(), "{f}: {n}");
     }

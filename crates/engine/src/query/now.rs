@@ -1063,6 +1063,13 @@ pub(crate) fn wake_reasons(x: &model::SampleExtra, m: Option<&tesla::ApiMeta>, c
     out
 }
 
+/// Whether the Now shows the charge's power, volts and amps: only while the car charges or is plugged in (a car not
+/// known to be plugged in has no line, whatever its charger still sends, as the couple of volts of offset it sends
+/// while kept awake).
+fn on_line(charging_now: bool, plugged: Option<bool>) -> bool {
+    charging_now || plugged == Some(true)
+}
+
 /// The car's newest values as [`wake_reasons`] reads them: the Now's time, its values, and the Tesla API's newest
 /// reading while it is current. None before the car's first Now. (The stored samples keep none of these values, so
 /// only the awake span going on at the Now's time can be given them.)
@@ -1222,16 +1229,17 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
     } else {
         (None, None, None, None, charge_eta::Eta::default())
     };
+    let plugged = v(s.extra.plugged_in, t("extra.plugged_in"))
+        .or_else(|| plugged_now(&s, driving, &tm, at).map(|p| V { value: p, at_ms: at, origin: origin("charging") }));
+    let line = on_line(charging_now, plugged.as_ref().map(|p| p.value));
     let charge = ChargeNow {
         status: v(s.extra.charge_status.as_deref().and_then(charge_status_word), t("extra.charge_status"))
             .or_else(|| v(s.charging.map(|c| if c { "charging" } else { "disconnected" }), t("charging"))),
-        plugged: v(s.extra.plugged_in, t("extra.plugged_in")).or_else(|| {
-            plugged_now(&s, driving, &tm, at).map(|p| V { value: p, at_ms: at, origin: origin("charging") })
-        }),
+        plugged,
         kind: v(s.charge_kind.map(kind_word), t("charge_kind")),
-        power_kw: vf(s.charge_power_kw, 1, t("charge_power_kw")),
-        volts_v: vf(s.charger_voltage_v, 0, t("charger_voltage_v")),
-        amps_a: vf(s.charger_current_a, 1, t("charger_current_a")),
+        power_kw: vf(s.charge_power_kw.filter(|_| line), 1, t("charge_power_kw")),
+        volts_v: vf(s.charger_voltage_v.filter(|_| line), 0, t("charger_voltage_v")),
+        amps_a: vf(s.charger_current_a.filter(|_| line), 1, t("charger_current_a")),
         phases: vf(s.extra.charger_phases, 0, t("extra.charger_phases")),
         pilot_a: vf(s.extra.charge_current_limit_a, 1, t("extra.charge_current_limit_a")),
         limit_source: v(
@@ -1804,6 +1812,15 @@ mod tests {
         );
         let only_api = model::SampleExtra { service_mode: Some(true), ..Default::default() };
         assert_eq!(wake_reasons(&only_api, Some(&api), false), vec!["user_present", "service_mode", "software_update"]);
+    }
+
+    #[test]
+    fn the_charge_line_figures_show_only_while_charging_or_plugged_in() {
+        assert!(on_line(true, None));
+        assert!(on_line(true, Some(false)), "the car's word that it charges wins over a stale cable state");
+        assert!(on_line(false, Some(true)), "plugged in with the charge complete: the car runs from the line");
+        assert!(!on_line(false, Some(false)), "unplugged: the charger's offset is no line");
+        assert!(!on_line(false, None));
     }
 
     #[test]

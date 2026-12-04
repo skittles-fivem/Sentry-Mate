@@ -38,6 +38,8 @@ impl Default for SampleParams {
 const LEGACY_CHARGING_KW: f64 = 0.1;
 /// An AC line current above this, while charging, says AC when no signal names the charger (A).
 const AC_CURRENT_A: f64 = 0.5;
+/// An AC line under this is no supply, only the onboard charger's offset (V).
+const AC_MIN_V: f64 = 10.0;
 
 /// The pack's full energy and its buffer are held this long (ms): they change over weeks, and 0x352 sends them on
 /// pages of their own, so one may be a while behind the other.
@@ -411,7 +413,18 @@ impl SampleBuilder {
             (Some(v), Some(a), stale) if v > 0.0 && a > 0.0 && stale != Some(1.0) => Some((v, a)),
             _ => None,
         };
-        let (ac_v, ac_a) = (num(Field::AcVolts), num(Field::AcAmps));
+        // the AC line's figures only while something can be on it: not while the cable is out (the onboard charger,
+        // kept awake, sends a couple of volts of offset with no supply, as with keep accessory power on), and never a
+        // line under 10 V (a real one is about 100-277 V). A car plugged in with its charge complete still runs from
+        // the line: not charging alone does not clear it.
+        let cable_out = num(Field::Cable).is_some_and(|v| v < 0.5);
+        let (ac_v, ac_a) = if cable_out {
+            (None, None)
+        } else {
+            let v = num(Field::AcVolts);
+            let live = v.is_none_or(|v| v >= AC_MIN_V);
+            (v.filter(|_| live), num(Field::AcAmps).filter(|_| live))
+        };
         let (charger_voltage_v, charger_current_a) = match dc {
             Some((v, a)) => (Some(v), Some(a)),
             None => (ac_v, ac_a),
@@ -916,6 +929,34 @@ mod tests {
         assert_eq!(s[1].speed_kmh, Some(40.0));
         assert_eq!(s[2].speed_kmh, Some(50.0));
         assert_eq!(s[2].gear, Some(Gear::D), "held");
+    }
+
+    #[test]
+    fn the_ac_lines_offset_with_the_cable_out_is_no_voltage() {
+        // (cable: 2 connected, 1 not connected; volts, amps): the AC volts and amps the sample keeps
+        let line = |cable: Option<f64>, v: f64, a: f64| {
+            let mut b = SampleBuilder::new(dbc::Profile::Tesla3Y, SampleParams::default());
+            for t in [0.5, 1.5] {
+                b.value(at(t), "BMS_uiChargeStatus", 0.0);
+                b.value(at(t), "ChargeLineVoltage264", v);
+                b.value(at(t), "ChargeLineCurrent264", a);
+                if let Some(c) = cable {
+                    b.value(at(t), "CP_chargeCableState", c);
+                }
+            }
+            let (s, _) = b.finish();
+            assert_eq!(s[0].charging, Some(false));
+            (s[0].charger_voltage_v, s[0].charger_current_a)
+        };
+        // unplugged, the charger kept awake (keep accessory power on): its 2 V offset is no line
+        assert_eq!(line(Some(1.0), 2.0, 0.0), (None, None));
+        // the cable not known: still no line under 10 V
+        assert_eq!(line(None, 2.0, 0.0), (None, None));
+        // unplugged, whatever the figure
+        assert_eq!(line(Some(1.0), 230.0, 0.4), (None, None));
+        // plugged in with the charge complete, or the cable not known: the car runs from the line
+        assert_eq!(line(Some(2.0), 230.0, 0.4), (Some(230.0), Some(0.4)));
+        assert_eq!(line(None, 240.0, 3.0), (Some(240.0), Some(3.0)));
     }
 
     #[test]
