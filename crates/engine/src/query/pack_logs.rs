@@ -246,7 +246,7 @@ fn fills(e: &Engine, _writer: crate::Writer) {
 }
 
 /// What a panic said.
-fn panic_words(p: &(dyn std::any::Any + Send)) -> String {
+pub(crate) fn panic_words(p: &(dyn std::any::Any + Send)) -> String {
     let msg = p.downcast_ref::<&str>().map(|s| (*s).to_string()).or_else(|| p.downcast_ref::<String>().cloned());
     format!("panicked: {}", msg.as_deref().unwrap_or("no message"))
 }

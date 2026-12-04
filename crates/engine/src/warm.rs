@@ -21,6 +21,9 @@ pub(crate) struct Warm {
     running: bool,
     every_car: bool,
     cars: BTreeSet<CarId>,
+    /// This car's working out panics (tests).
+    #[cfg(test)]
+    panic_car: Option<CarId>,
 }
 
 impl Engine {
@@ -50,7 +53,14 @@ impl Engine {
         Engine::background(&rt, "warm", move || {
             let _writer = writer;
             // the engine stopping ends the pass at its next step, and stops a decoding under way
-            crate::query::decoding::with_cancel(e.inner.stopping.clone(), || passes(&e));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::query::decoding::with_cancel(e.inner.stopping.clone(), || passes(&e));
+            }));
+            if let Err(p) = r {
+                // (outside a car's working out: none runs now, so the next ask starts a pass again)
+                lock(&e.inner.warm).running = false;
+                tracing::error!("long periods: {}", crate::query::pack_logs::panic_words(p.as_ref()));
+            }
         });
     }
 }
@@ -91,9 +101,15 @@ fn passes(e: &Engine) {
                 return stopped();
             }
             let t = std::time::Instant::now();
-            match warm_car(e, car) {
-                Ok(()) => tracing::debug!("car {car}: long periods worked out in {:?}", t.elapsed()),
-                Err(err) => tracing::debug!("car {car}: long periods not worked out ahead: {err}"),
+            // (a car whose working out panics is that car's failure alone: the pass goes on with the other cars, and
+            // later passes still run)
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| warm_car(e, car))) {
+                Ok(Ok(())) => tracing::debug!("car {car}: long periods worked out in {:?}", t.elapsed()),
+                Ok(Err(err)) => tracing::debug!("car {car}: long periods not worked out ahead: {err}"),
+                Err(p) => tracing::error!(
+                    "car {car}: long periods not worked out ahead: {}",
+                    crate::query::pack_logs::panic_words(p.as_ref())
+                ),
             }
         }
     }
@@ -115,6 +131,10 @@ fn every_car(e: &Engine) -> Vec<CarId> {
 
 /// The answers whose day parts the pages read most: over the last year (and the series over the whole history).
 fn warm_car(e: &Engine, car: CarId) -> crate::query::QResult<()> {
+    #[cfg(test)]
+    if lock(&e.inner.warm).panic_car == Some(car) {
+        panic!("a made-up failure working out car {car}'s long periods");
+    }
     let now = now_ms();
     let year = Period::new(Some(now.saturating_sub(365 * DAY)), Some(now));
     let q = series::SeriesQuery {
@@ -190,9 +210,9 @@ mod tests {
         }
     }
 
-    /// An engine (not started) with a made-up car of `days` whole days of an import a month ago, a point every
-    /// `every_min` minutes.
-    fn engine_with_days(days: u64, every_min: u64) -> (tempfile::TempDir, Engine, CarId) {
+    /// An engine (not started) with `cars` made-up cars, each of `days` whole days of an import a month ago, a point
+    /// every `every_min` minutes.
+    fn engine_with_days(cars: usize, days: u64, every_min: u64) -> (tempfile::TempDir, Engine, Vec<CarId>) {
         let dir = tempfile::tempdir().unwrap();
         let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
         std::fs::create_dir_all(&data).unwrap();
@@ -201,23 +221,6 @@ mod tests {
         let store = ingest::Store::new(data.join("can"), v.clone());
         let db = db::Db::open(&data, v, db::Options::default()).unwrap();
         let e = Engine::new(db, store, crate::Options::default());
-        let car = e
-            .db()
-            .create_car(model::Car {
-                id: 0,
-                name: "Made-up Car".into(),
-                vehicle_keys: Vec::new(),
-                preferred_key: None,
-                vin: None,
-                profile_setting: None,
-                time_zone: "UTC".into(),
-                time_zone_typed: Some(true),
-                efficiency_wh_km: None,
-                created_ms: 0,
-                inputs: Default::default(),
-            })
-            .unwrap()
-            .id;
         let day0 = (now_ms() / DAY - 30) * DAY;
         let n = days * 1440 / every_min;
         let pts: Vec<Sample> = (0..n)
@@ -227,8 +230,74 @@ mod tests {
                 ..Sample::default()
             })
             .collect();
-        e.db().write_points(car, Source::Teslamate, day0, day0 + days * DAY, &pts).unwrap();
-        (dir, e, car)
+        let ids = (0..cars)
+            .map(|i| {
+                let car = e
+                    .db()
+                    .create_car(model::Car {
+                        id: 0,
+                        name: format!("Made-up Car {i}"),
+                        vehicle_keys: Vec::new(),
+                        preferred_key: None,
+                        vin: None,
+                        profile_setting: None,
+                        time_zone: "UTC".into(),
+                        time_zone_typed: Some(true),
+                        efficiency_wh_km: None,
+                        created_ms: 0,
+                        inputs: Default::default(),
+                    })
+                    .unwrap()
+                    .id;
+                e.db().write_points(car, Source::Teslamate, day0, day0 + days * DAY, &pts).unwrap();
+                car
+            })
+            .collect();
+        (dir, e, ids)
+    }
+
+    /// The day parts kept of `car`'s series.
+    fn series_kept(e: &Engine, car: CarId) -> usize {
+        let keys = e.db().kv().keys(crate::query::dayparts::NS).unwrap();
+        keys.iter().filter(|k| k.starts_with(&format!("car/{car}/series-day/"))).count()
+    }
+
+    /// Waits until no warm pass runs: whether that came within 60 s.
+    async fn pass_ended(e: &Engine) -> bool {
+        for _ in 0..1200 {
+            if !lock(&e.inner.warm).running {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    /// A panic while a car's long periods are worked out: the pass goes on with the other cars, ends, and a later
+    /// ask for that car starts a pass again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_panic_working_out_a_cars_long_periods_fails_that_car_alone() {
+        let (_dir, e, cars) = engine_with_days(2, 3, 30);
+        let (a, b) = (cars[0], cars[1]);
+        assert!(a < b);
+        e.start().unwrap();
+        {
+            let mut w = lock(&e.inner.warm);
+            w.panic_car = Some(a);
+            // (both in one pass, the one that panics first)
+            w.cars.insert(a);
+            w.cars.insert(b);
+        }
+        e.warm(Some(a));
+        assert!(pass_ended(&e).await, "the pass never ended");
+        assert_eq!(series_kept(&e, a), 0);
+        assert!(series_kept(&e, b) > 0, "the other car's long periods were not worked out");
+        assert_eq!(e.writers_running(), 0);
+        // the failure gone: asked again, the car is worked out
+        lock(&e.inner.warm).panic_car = None;
+        e.warm(Some(a));
+        assert!(pass_ended(&e).await, "no later pass ran");
+        assert!(series_kept(&e, a) > 0, "the car was never worked out again");
     }
 
     /// A stop while a pass works out a long period's days: the warm thread ends within the stop (its day parts look
@@ -236,7 +305,8 @@ mod tests {
     /// starts after it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stop_ends_a_warm_pass_inside_a_long_period_and_nothing_is_kept_after_it() {
-        let (_dir, e, car) = engine_with_days(20, 10);
+        let (_dir, e, cars) = engine_with_days(1, 20, 10);
+        let car = cars[0];
         e.start().unwrap();
         assert!(e.db().kv().keys(crate::query::dayparts::NS).unwrap().is_empty());
         // every day's part held before it is made, the pass inside its first answer
