@@ -218,7 +218,7 @@ export async function mount(ctx) {
     column('Battery temperature', 'battery_c', 'temperature'), column('Outside', 'outside_c', 'temperature'), column('Battery heating', 'heater_kw', 'power'),
     column('AC line voltage', 'ac_volts_v', 'voltage'), column('AC line current', 'ac_amps_a', 'current'), column('Pilot current', 'pilot_a', 'current'),
     column('Phases', 'phases'), column('Current set by', 'limit_source'), column('Charger voltage (DC)', 'dc_volts_v', 'voltage'),
-    column('Charger current (DC)', 'dc_amps_a', 'current'), column('Pack voltage', 'volts_v', 'voltage'), column('Pack current', 'amps_a', 'current')];
+    column('Charger current (DC)', 'dc_amps_a', 'current'), column('Battery voltage', 'volts_v', 'voltage'), column('Battery current (into the pack)', 'amps_a', 'current')];
   const csvCurve = (part) => csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'charge', day, part), rowsCsv(), curveCols) });
   const stepNote = curve?.step_ms > 1000 ? `One point every ${formatDuration(curve.step_ms)}${imported ? ' (imported history)' : apiAlone ? ' (Tesla API readings)' : ' (a long charge)'}.` : 'One point per second.';
   const gapNote = (c.gaps || []).length ? h('p', { class: 'note warn' }, icon('warn', 'ico--sm'), `${c.gaps.length === 1 ? 'One stretch' : `${c.gaps.length} stretches`} without data, shaded grey: nothing is drawn across ${c.gaps.length === 1 ? 'it' : 'them'}.`) : null;
@@ -366,7 +366,7 @@ export async function mount(ctx) {
   /* ---------- charts */
   if (!t.length) {
     for (const host of [chargeHost, supplyHost, curveHost]) host.append(h('p', { class: curveErr ? 'note warn' : 'note' }, curveErr ? `The curve could not be loaded: ${curveErr.message}` : 'No curve was recorded for this charge.'));
-    for (const id2 of ['cd.chart.soc', 'cd.chart.power', 'cd.chart.range', 'cd.chart.outdoor_temp', 'cd.chart.battery_heater']) cover(chargeHost, id2);
+    for (const id2 of ['cd.chart.soc', 'cd.chart.power', 'cd.chart.pack_voltage', 'cd.chart.pack_current', 'cd.chart.range', 'cd.chart.outdoor_temp', 'cd.chart.battery_heater']) cover(chargeHost, id2);
     for (const id2 of ['cd.chart.ac_voltage', 'cd.chart.ac_current', 'cd.chart.pilot_current', 'cd.chart.phases']) cover(supplyHost, id2);
     selBox.append(h('span', { class: 'selection-title' }, 'Nothing to zoom: no curve'));
     shown();
@@ -378,11 +378,18 @@ export async function mount(ctx) {
   const heat = col('heater_kw').filter((v) => v != null);
   const heatKwh = heat.length ? t.reduce((s, ms, i) => { const v = col('heater_kw')[i]; const dt = i ? (ms - t[i - 1]) / 3.6e6 : 0; return v == null || dt > 0.05 ? s : s + v * dt; }, 0) : null;
   const tUnit = unitLabel('temperature');
+  // why the pack's volts or amps are missing: an import and the Tesla API carry only the charger's figures
+  const packMissing = (what) => (imported ? `${what} is not in imported history.` : apiAlone ? `${what} does not come from the Tesla API.` : `${what} was not recorded for this charge.`);
   const chargeDefs = [
     { key: 'soc', name: 'Battery', unit: '%', cover: 'cd.chart.soc', digits: 0, series: [{ label: 'Battery', data: V('soc_pct'), color: '--c-soc', area: true }, { label: 'Usable', data: V('usable_soc_pct'), color: '--c-power', dash: true }],
       note: known('usable_soc_pct') ? 'Usable is the part you can drive on; a cold battery locks some of it.' : null },
     { key: 'power', name: 'Charging power', unit: 'kW', cover: 'cd.chart.power', digits: 1, series: [{ label: 'Into the pack', data: V('power_kw'), color: '--c-charge', area: true }, ...(known('ac_line_kw') ? [{ label: 'From the line', data: V('ac_line_kw'), color: '--warm', dash: true }] : [])],
       note: known('ac_line_kw') ? 'The gap between the two lines is what the on-board charger and cables lose.' : dc ? 'Measured at the pack; the charger does not send its own power.' : null },
+    // the pack's own volts and amps, from the battery's controller: a charger's or line's figures are never shown as these
+    { key: 'pack_volts', name: 'Battery voltage', unit: 'V', cover: 'cd.chart.pack_voltage', digits: 0, empty: !known('volts_v'), series: known('volts_v') ? [{ label: 'Pack', data: V('volts_v'), color: '--c-power' }] : [],
+      note: known('volts_v') ? 'Across the high-voltage battery, as its controller measures it; it rises as the battery fills.' : packMissing('Battery voltage') },
+    { key: 'pack_amps', name: 'Battery current', unit: 'A', cover: 'cd.chart.pack_current', digits: 0, zero: true, empty: !known('amps_a'), series: known('amps_a') ? [{ label: 'Into the pack', data: V('amps_a'), color: '--c-charge', area: true }] : [],
+      note: known('amps_a') ? 'Into the high-voltage battery, shown positive while charging.' : packMissing('Battery current') },
     { key: 'range', name: rangeName, unit: unitLabel('range'), cover: 'cd.chart.range', digits: 0, series: [{ label: 'Range', data: V('range_km', 'range'), color: '--live' }] },
     { key: 'temps', name: 'Temperatures', unit: tUnit, cover: 'cd.chart.outdoor_temp', digits: 1, series: [{ label: 'Battery', data: V('battery_c', 'temperature'), color: '--warm' }, { label: 'Outside', data: V('outside_c', 'temperature'), color: '--c-power' }],
       note: known('battery_c') ? null : 'Battery temperature is not in imported history.' },

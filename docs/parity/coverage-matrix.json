@@ -2317,6 +2317,24 @@
    "page_name": "Charge detail"
   },
   {
+   "id": "cd.chart.pack_voltage",
+   "tab": "dash.charge-details",
+   "page": "charge",
+   "section": "Charge chart",
+   "data_status": "have",
+   "inventory": "charges",
+   "page_name": "Charge detail"
+  },
+  {
+   "id": "cd.chart.pack_current",
+   "tab": "dash.charge-details",
+   "page": "charge",
+   "section": "Charge chart",
+   "data_status": "have",
+   "inventory": "charges",
+   "page_name": "Charge detail"
+  },
+  {
    "id": "cd.chart.battery_heater",
    "tab": "dash.charge-details",
    "page": "charge",

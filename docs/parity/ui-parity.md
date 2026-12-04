@@ -598,8 +598,8 @@ Not on the CAN bus, and what Sentry Mate does instead:
 
 - **Header.** Car and session in a breadcrumb (the car comes with the session; no car picker that could mix two cars), previous and next session, zoom inside the session.
   Covers: `cd.context.session`, `cd.filter.car`, `cd.filter.time_range`
-- **Charge chart.** Battery % and usable %, power, range, battery temperature, battery heating and outside temperature on one time axis at 1 Hz.
-  Covers: `cd.chart.timeline`, `cd.chart.soc`, `cd.chart.power`, `cd.chart.battery_heater`, `cd.chart.range`, `cd.chart.outdoor_temp`
+- **Charge chart.** Battery % and usable %, power, the battery's own voltage and current, range, battery temperature, battery heating and outside temperature on one time axis at 1 Hz.
+  Covers: `cd.chart.timeline`, `cd.chart.soc`, `cd.chart.power`, `cd.chart.pack_voltage`, `cd.chart.pack_current`, `cd.chart.battery_heater`, `cd.chart.range`, `cd.chart.outdoor_temp`
 - **Supply chart.** AC line volts and amps, phases in use, the station's pilot current and which limit applies (station, cable or car); for DC, the charger's own volts and amps.
   Covers: `cd.chart.ac_voltage`, `cd.chart.phases`, `cd.chart.ac_current`, `cd.chart.pilot_current`
 - **Power curve.** Power against battery % for this session, over this car's typical DC curve.
