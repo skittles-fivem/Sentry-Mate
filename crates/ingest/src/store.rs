@@ -380,6 +380,22 @@ impl Inner {
 
     /// A finished file's plaintext, checked as it is unsealed: the file in the car's folder, else its day pack's
     /// entry. `Ok(None)`: not here.
+    /// [`Store::read_found_here`].
+    fn read_found(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, ApiError> {
+        let Ok((file, label)) = self.file_of(name) else { return Ok(None) };
+        match self.vault.read_file(&file, &label) {
+            Ok(Some(b)) => return Ok(Some(b)),
+            Ok(None) => {}
+            Err(vault::Error::Damaged | vault::Error::NotSealed) => return Ok(None),
+            Err(e) => return Err(vault_err(e)),
+        }
+        match self.read_packed(name) {
+            Ok(b) => Ok(b),
+            Err(PackError::Damaged(_)) => Ok(None),
+            Err(e) => Err(pack_err(e)),
+        }
+    }
+
     fn read_finished(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, ApiError> {
         let (file, label) = self.file_of(name)?;
         if let Some(b) = self.vault.read_file(&file, &label).map_err(vault_err)? {
@@ -1347,6 +1363,13 @@ impl Store {
     /// [`Store::read`] on this thread (a blocking one).
     pub fn read_here(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, ApiError> {
         self.0.read_finished(name)
+    }
+
+    /// [`Store::read_here`] that tells a file that is gone or damaged (its seal fails, or its day pack doesn't open:
+    /// reading it again gives the same) from a read that failed (an I/O error: it may read later). `Ok(None)`: gone
+    /// or damaged.
+    pub fn read_found_here(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, ApiError> {
+        self.0.read_found(name)
     }
 
     /// [`Store::hash`] on this thread (a blocking one).

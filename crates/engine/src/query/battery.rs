@@ -107,13 +107,18 @@ struct PackDay {
     reading: Option<PackReading>,
 }
 
-/// A stored log decoded frame by frame, keeping the pack's signals; `None` when it cannot be read.
+/// A stored log decoded frame by frame, keeping the pack's signals; `None` when it is gone or its file damaged. A read
+/// that failed (an I/O error: it may read later) is an error, so nothing is kept for its day.
 fn decode_pack(e: &Engine, profile: dbc::Profile, name: &str) -> QResult<Option<PackReading>> {
-    let rt = e.handle()?;
-    // a log that cannot be read (gone, or its file damaged) gives no reading, never a failed request
-    let read = |n: &str| rt.block_on(e.store().read(n)).ok().flatten();
-    let Some(bytes) = read(name) else { return Ok(None) };
-    let side: Value = read(&format!("{name}.json")).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    // a log that cannot be read (gone, or its file damaged) gives no reading, never a failed request; read on this
+    // thread, never through the engine runtime's blocking threads (a fill runs on its own)
+    let read = |n: &str| {
+        e.store()
+            .read_found_here(n)
+            .map_err(|x| crate::Error::Store(format!("reading the stored log {n}: {}", x.message)))
+    };
+    let Some(bytes) = read(name)? else { return Ok(None) };
+    let side: Value = read(&format!("{name}.json"))?.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let mut decoder = dbc::Decoder::new(profile, &side);
     let mut p = PackReading::default();
     // a log that cannot be read to its end gives what it gave before the trouble; a request that is gone stops it
@@ -185,6 +190,7 @@ pub(crate) fn day_pack(e: &Engine, c: &Car, d: u32) -> QResult<Option<PackReadin
             break;
         }
     }
+    // (only here when every log looked at was read, or is gone or damaged: a read that failed returned above)
     records::put(e.db(), PACK_NS, &key, &PackDay { stamp, reading: reading.clone() })?;
     Ok(reading)
 }
