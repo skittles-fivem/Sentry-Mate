@@ -36,10 +36,47 @@ pub(crate) struct Memo {
     tick: std::sync::atomic::AtomicU64,
     /// Parts kept by a stamp of what they rest on (a day's files) rather than by the car's version.
     stamped: Mutex<HashMap<(CarId, &'static str, u64), Slot>>,
+    /// Many small parts of a car kept together under one name, each by its own stamp (a DC session's points), apart
+    /// from [`Self::stamped`] so a car with years of them never pushes out the day parts.
+    grouped: Mutex<Grouped>,
+    /// Answers kept by the car's version and, once that moved on, by a stamp of what they were made from.
+    answers: Mutex<HashMap<(CarId, &'static str, u64), Answer>>,
 }
 
 /// Stamped parts kept at most; past it the oldest half goes.
 const MAX_STAMPED: usize = 8192;
+
+/// Cars' groups of parts kept at most (one per car and name: enough for 256 cars).
+const MAX_GROUPS: usize = 256;
+
+/// Bytes the groups of parts may hold in all (about 1 MiB a car for 256 cars: some 400 DC sessions each, or 100,000
+/// sessions over a few cars); past it the groups used longest ago go first, the one just used last.
+const MAX_GROUPED_BYTES: usize = 256 << 20;
+
+/// One car's parts under one name: each part's key, its stamp, the part and its size.
+struct Group {
+    tick: u64,
+    bytes: usize,
+    parts: HashMap<u64, (u64, Arc<dyn Any + Send + Sync>, usize)>,
+}
+
+#[derive(Default)]
+struct Grouped {
+    groups: HashMap<(CarId, &'static str), Group>,
+    bytes: usize,
+}
+
+/// An answer kept: the car's version (and `extra`) it was made at, the stamp of what it was made from, when it was
+/// last used, and the answer.
+struct Answer {
+    at: (u64, u64, u64),
+    stamp: u64,
+    tick: u64,
+    value: Arc<dyn Any + Send + Sync>,
+}
+
+/// Answers kept at most; past it the oldest half goes.
+const MAX_ANSWERS: usize = 1024;
 
 impl Memo {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(CarId, &'static str, u64), Slot>> {
@@ -104,10 +141,13 @@ impl Engine {
         slot.2.clone().downcast::<T>().ok()
     }
 
-    /// Forgets every stamped part kept in memory (as a restart would).
+    /// Forgets every stamped part, group of parts and answer kept in memory (as a restart would).
     #[cfg(test)]
     pub(crate) fn forget_stamped(&self) {
-        self.inner.memo.stamped.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        let m = &self.inner.memo;
+        m.stamped.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        *m.grouped.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Grouped::default();
+        m.answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
 
     /// Keeps `v` under `(car, name, key)` with `stamp` ([`Self::stamped`]).
@@ -129,6 +169,117 @@ impl Engine {
             map.retain(|_, s| s.1 > cut);
         }
         map.insert((car, name, key), ((stamp, 0, 0), tick, v));
+    }
+}
+
+impl Engine {
+    /// The part kept in the car's group `name` under `key` if it was kept with `stamp` ([`Self::keep_grouped`]).
+    pub(crate) fn grouped<T: Send + Sync + 'static>(
+        &self,
+        car: CarId,
+        name: &'static str,
+        key: u64,
+        stamp: u64,
+    ) -> Option<Arc<T>> {
+        let m = &self.inner.memo;
+        let tick = m.tick.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut g = m.grouped.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let group = g.groups.get_mut(&(car, name))?;
+        group.tick = tick;
+        match group.parts.get(&key) {
+            Some((st, v, _)) if *st == stamp => v.clone().downcast::<T>().ok(),
+            _ => None,
+        }
+    }
+
+    /// Keeps `v` (about `bytes` big) in the car's group `name` under `key` with `stamp`. All of a car's parts under
+    /// one name are one entry, so however many it has they never push out other cars' groups or the stamped parts
+    /// ([`Self::keep_stamped`]); past [`MAX_GROUPS`] groups or [`MAX_GROUPED_BYTES`] the groups used longest ago go.
+    pub(crate) fn keep_grouped<T: Send + Sync + 'static>(
+        &self,
+        car: CarId,
+        name: &'static str,
+        key: u64,
+        stamp: u64,
+        v: Arc<T>,
+        bytes: usize,
+    ) {
+        let m = &self.inner.memo;
+        let tick = m.tick.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut guard = m.grouped.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let g = &mut *guard;
+        let group = g.groups.entry((car, name)).or_insert_with(|| Group { tick, bytes: 0, parts: HashMap::new() });
+        group.tick = tick;
+        if let Some((_, _, old)) = group.parts.insert(key, (stamp, v, bytes)) {
+            group.bytes -= old;
+            g.bytes -= old;
+        }
+        group.bytes += bytes;
+        g.bytes += bytes;
+        while g.groups.len() > MAX_GROUPS || g.bytes > MAX_GROUPED_BYTES {
+            let oldest =
+                g.groups.iter().filter(|(k, _)| **k != (car, name)).min_by_key(|(_, gr)| gr.tick).map(|(k, _)| *k);
+            match oldest.and_then(|k| g.groups.remove(&k)) {
+                Some(gone) => g.bytes -= gone.bytes,
+                None => {
+                    // this group alone is past the bytes: it keeps only the new part
+                    if let Some(group) = g.groups.get_mut(&(car, name)) {
+                        group.parts.retain(|k, _| *k == key);
+                        g.bytes -= group.bytes - bytes;
+                        group.bytes = bytes;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    /// An answer kept while the car's data that `on` names (and `extra`) stays the same, as [`Self::memo`]; once that
+    /// moved on, `stamp()` works out a key of what the answer is made from (and what `make` needs), and the kept
+    /// answer still serves while that key is the same. Else `make` makes it again from what `stamp` gave.
+    pub(crate) fn kept_answer<T, S, E>(
+        &self,
+        car: CarId,
+        name: &'static str,
+        on: On,
+        extra: u64,
+        stamp: impl FnOnce() -> Result<(u64, S), E>,
+        make: impl FnOnce(S) -> Result<T, E>,
+    ) -> Result<Arc<T>, E>
+    where
+        T: Send + Sync + 'static,
+    {
+        let at = key_of(self.inner.db.version(car), on);
+        let m = &self.inner.memo;
+        let k = (car, name, extra);
+        let lock = || m.answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tick = || m.tick.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(a) = lock().get_mut(&k)
+            && a.at == at
+            && let Ok(t) = a.value.clone().downcast::<T>()
+        {
+            a.tick = tick();
+            return Ok(t);
+        }
+        let (st, s) = stamp()?;
+        if let Some(a) = lock().get_mut(&k)
+            && a.stamp == st
+            && let Ok(t) = a.value.clone().downcast::<T>()
+        {
+            (a.at, a.tick) = (at, tick());
+            return Ok(t);
+        }
+        let t = Arc::new(make(s)?);
+        let tick = tick();
+        let mut map = lock();
+        if map.len() >= MAX_ANSWERS {
+            let mut ticks: Vec<u64> = map.values().map(|a| a.tick).collect();
+            ticks.sort_unstable();
+            let cut = ticks[ticks.len() / 2];
+            map.retain(|_, a| a.tick > cut);
+        }
+        map.insert(k, Answer { at, stamp: st, tick, value: t.clone() });
+        Ok(t)
     }
 }
 
