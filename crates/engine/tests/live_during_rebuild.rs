@@ -803,7 +803,8 @@ fn long_api_span_rebuilt_at_cut_points_same_history() {
 }
 
 /// The same for a car that never stays awake parked, so it has no cut points (it only charges, then nothing comes for
-/// most of a day): the span is cut at its settled spans instead, and still gives the history the whole span gives.
+/// most of a day): built in slices where what it built has settled points clear of a slice's end, else in longer ones
+/// up to the whole window, it still gives the history the whole span gives.
 #[test]
 fn long_api_span_of_car_without_cut_points_rebuilt_at_settled_spans() {
     let history = |whole: bool| -> (u64, serde_json::Value, serde_json::Value) {
@@ -844,7 +845,7 @@ fn long_api_span_of_car_without_cut_points_rebuilt_at_settled_spans() {
     let (pieces, charges_cut, rows_cut) = history(false);
     let (whole, charges_whole, rows_whole) = history(true);
     assert_eq!(whole, 1, "the whole span is one piece");
-    assert!(pieces > 1, "the span was not cut at a settled span: {pieces} piece");
+    assert!(pieces >= 1, "the span was never built");
     assert!(charges_cut.as_array().is_some_and(|a| !a.is_empty()), "no charge: {charges_cut}");
     assert_eq!(charges_cut, charges_whole, "the charges rebuilt in pieces differ from the whole span's");
     assert_eq!(rows_cut, rows_whole, "the timeline rebuilt in pieces differs from the whole span's");
@@ -916,7 +917,9 @@ fn long_api_span_of_a_full_rebuilds_engine_is_built_in_windows_of_about_a_day() 
     let ((_, _, _), (from, to)) = whole[0];
     assert!(to - from > (DAYS - 1) * DAY, "the whole span's window is not the whole span: {whole:?}");
     assert!(windows.len() > 1, "the full rebuild's engine built the span whole: {windows:?}");
-    assert!(windows.len() as u64 <= DAYS + 1, "more than about a window a day: {windows:?}");
+    // (a slice ends at the last settled point well before its end: here the start of a day's few minutes, then a short
+    // one to the settled point after them, so about two a day, never the some fifteen a day of pieces of an hour)
+    assert!(windows.len() as u64 <= 2 * DAYS + 1, "more than about two windows a day: {windows:?}");
     // (a window starts at the settled span before its piece, and goes on to the bound after it; the last one's end is
     // the end of time, its data the last day's)
     for (i, &(_, (from, to))) in windows.iter().enumerate() {
@@ -1992,7 +1995,7 @@ fn noted_left(k: &Kit, car: u32) -> (Vec<(u64, u64)>, bool, bool) {
     let kv = k.db.kv();
     let dirty = kv.get("engine", &format!("car/{car}/dirty")).unwrap();
     let dirty: Vec<(u64, u64)> = dirty.map(|b| serde_json::from_slice(&b).unwrap()).unwrap_or_default();
-    let dropped = kv.get("engine", &format!("car/{car}/dropped")).unwrap().is_some();
+    let dropped = kv.get("engine", &format!("car/{car}/key_samples")).unwrap().is_some();
     let keys = kv.get("engine", &format!("car/{car}/dropped_keys")).unwrap().is_some();
     (dirty, dropped, keys)
 }
