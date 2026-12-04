@@ -286,10 +286,28 @@ pub struct NowView {
     pub software: Software,
     /// The values no CAN message carries, from the API inputs ([`off_can_now`]).
     pub off_can: OffCanView,
+    /// The car's live stream as the Overview shows it ([`shown_view`]): null unless the car's Now is shown over it
+    /// (opted in) and it has sent frames since the server started.
+    pub live: Option<LiveState>,
     /// What the charge figures were worked out from, so the live stream's values can be put over this Now by the same
     /// rules ([`with_live`]). Not part of the answer.
     #[serde(skip)]
     pub live_basis: LiveBasis,
+}
+
+/// The car's live stream on the Overview ([`shown_view`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LiveState {
+    /// `live` while its values are over the Now (a frame arrived in the last [`crate::Options::live_now_fresh_ms`]),
+    /// `stopped` once none has (the Now's own values shown, each with its own source and age).
+    pub state: &'static str,
+    /// The newest frame's own time, and when it arrived here (ms).
+    pub last_frame_ms: u64,
+    pub arrived_ms: u64,
+    /// How long ago it arrived (s).
+    pub age_s: u64,
+    /// The Overview gets the live values about this often (s).
+    pub every_s: u64,
 }
 
 /// What [`now_view`] worked the charge figures out from (all but the values the live stream brings anew).
@@ -1349,6 +1367,7 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
             },
         },
         off_can: OffCanView::from(&off_can),
+        live: None,
         live_basis: LiveBasis {
             s: s.clone(),
             limit: limit_pct,
@@ -1363,39 +1382,40 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
     })
 }
 
-/// One value the live stream carries: how a live sample gives it, and where it goes in a Now.
+/// One value the live stream carries: how a live sample gives it, where it goes in a Now, and its name in the stored
+/// Now's notes ([`records::now_at`]: what the Overview ranks it by, [`crate::rank`]).
 type LiveGet = fn(&Sample) -> Option<f64>;
 type LiveSlot = fn(&mut NowView) -> &mut Option<V<f64>>;
 
 /// The values the live stream carries ([`timeline::live_message_ids`]), each as [`now_view`] reads it from a sample.
 /// Their place in this list is their bit in [`live_seen`].
-const LIVE_VALUES: &[(LiveGet, LiveSlot)] = &[
-    (|s| s.speed_kmh, |n| &mut n.speed_kph),
-    (|s| s.battery_power_kw, |n| &mut n.power_kw),
-    (|s| s.car_soc(), |n| &mut n.soc_pct),
-    (|s| s.range_km, |n| &mut n.range_km),
-    (|s| s.ideal_range_km, |n| &mut n.ideal_range_km),
-    (|s| s.energy_remaining_kwh, |n| &mut n.energy_remaining_kwh),
-    (|s| s.battery_temp_c, |n| &mut n.battery_c),
-    (|s| s.outside_temp_c, |n| &mut n.outside_c),
-    (|s| s.inside_temp_c, |n| &mut n.cabin_c),
-    (|s| s.extra.battery_inlet_c, |n| &mut n.battery_inlet_c),
-    (|s| s.extra.powertrain_inlet_c, |n| &mut n.powertrain_inlet_c),
-    (|s| s.extra.rear_motor_kw, |n| &mut n.rear_motor_kw),
-    (|s| s.extra.front_motor_kw, |n| &mut n.front_motor_kw),
-    (|s| s.extra.rear_motor_c, |n| &mut n.rear_motor_c),
-    (|s| s.extra.front_motor_c, |n| &mut n.front_motor_c),
-    (|s| s.extra.lv_dcdc_a, |n| &mut n.lv_dcdc_a),
-    (|s| s.extra.lv_dcdc_v, |n| &mut n.lv_dcdc_v),
-    (|s| s.extra.lv_battery_a, |n| &mut n.lv_battery_a),
-    (|s| s.extra.set_speed_kph, |n| &mut n.set_speed_kph),
-    (|s| s.extra.speed_limit_kph, |n| &mut n.speed_limit_kph),
-    (|s| s.lv_voltage_v, |n| &mut n.lv_v),
-    (|s| s.battery_voltage_v, |n| &mut n.pack_v),
+const LIVE_VALUES: &[(LiveGet, LiveSlot, &str)] = &[
+    (|s| s.speed_kmh, |n| &mut n.speed_kph, "speed_kmh"),
+    (|s| s.battery_power_kw, |n| &mut n.power_kw, "battery_power_kw"),
+    (|s| s.car_soc(), |n| &mut n.soc_pct, "soc"),
+    (|s| s.range_km, |n| &mut n.range_km, "range_km"),
+    (|s| s.ideal_range_km, |n| &mut n.ideal_range_km, "ideal_range_km"),
+    (|s| s.energy_remaining_kwh, |n| &mut n.energy_remaining_kwh, "energy_remaining_kwh"),
+    (|s| s.battery_temp_c, |n| &mut n.battery_c, "battery_temp_c"),
+    (|s| s.outside_temp_c, |n| &mut n.outside_c, "outside_temp_c"),
+    (|s| s.inside_temp_c, |n| &mut n.cabin_c, "inside_temp_c"),
+    (|s| s.extra.battery_inlet_c, |n| &mut n.battery_inlet_c, "extra.battery_inlet_c"),
+    (|s| s.extra.powertrain_inlet_c, |n| &mut n.powertrain_inlet_c, "extra.powertrain_inlet_c"),
+    (|s| s.extra.rear_motor_kw, |n| &mut n.rear_motor_kw, "extra.rear_motor_kw"),
+    (|s| s.extra.front_motor_kw, |n| &mut n.front_motor_kw, "extra.front_motor_kw"),
+    (|s| s.extra.rear_motor_c, |n| &mut n.rear_motor_c, "extra.rear_motor_c"),
+    (|s| s.extra.front_motor_c, |n| &mut n.front_motor_c, "extra.front_motor_c"),
+    (|s| s.extra.lv_dcdc_a, |n| &mut n.lv_dcdc_a, "extra.lv_dcdc_a"),
+    (|s| s.extra.lv_dcdc_v, |n| &mut n.lv_dcdc_v, "extra.lv_dcdc_v"),
+    (|s| s.extra.lv_battery_a, |n| &mut n.lv_battery_a, "extra.lv_battery_a"),
+    (|s| s.extra.set_speed_kph, |n| &mut n.set_speed_kph, "extra.set_speed_kph"),
+    (|s| s.extra.speed_limit_kph, |n| &mut n.speed_limit_kph, "extra.speed_limit_kph"),
+    (|s| s.lv_voltage_v, |n| &mut n.lv_v, "lv_voltage_v"),
+    (|s| s.battery_voltage_v, |n| &mut n.pack_v, "battery_voltage_v"),
     // (the Now's pack current is positive into the pack, the samples' out of it; `+ 0.0`: no -0 A)
-    (|s| s.battery_current_a.map(|a| -a + 0.0), |n| &mut n.pack_a),
-    (|s| s.charge_power_kw, |n| &mut n.charge.power_kw),
-    (|s| s.extra.charge_limit_pct, |n| &mut n.charge.limit_pct),
+    (|s| s.battery_current_a.map(|a| -a + 0.0), |n| &mut n.pack_a, "battery_current_a"),
+    (|s| s.charge_power_kw, |n| &mut n.charge.power_kw, "charge_power_kw"),
+    (|s| s.extra.charge_limit_pct, |n| &mut n.charge.limit_pct, "extra.charge_limit_pct"),
 ];
 const GEAR_BIT: usize = LIVE_VALUES.len();
 const STATUS_BIT: usize = LIVE_VALUES.len() + 1;
@@ -1415,7 +1435,7 @@ fn live_status(s: &Sample) -> Option<&'static str> {
 /// frames stopped) is shown as none rather than as an older one ([`with_live`]).
 pub fn live_seen(s: &Sample) -> u64 {
     let mut bits = 0u64;
-    for (i, (get, _)) in LIVE_VALUES.iter().enumerate() {
+    for (i, (get, _, _)) in LIVE_VALUES.iter().enumerate() {
         if get(s).is_some_and(f64::is_finite) {
             bits |= 1 << i;
         }
@@ -1445,34 +1465,72 @@ pub fn live_seen(s: &Sample) -> u64 {
 ///   when they last changed (the car gives whole minutes), and an API input's figures of a session are used only
 ///   when the Now itself was charging (else they are the last session's).
 pub fn with_live(n: &mut NowView, view: &crate::live_can::LiveCanNow, history: Option<&ChargeHistory>, now: u64) {
+    with_live_as(n, view, history, now, LiveMode::Deck);
+}
+
+/// How the live values go over a Now ([`with_live_as`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveMode {
+    /// The Stream Deck's ([`with_live`]): a value the stream carries stands in unless the Now's is newer, and one it
+    /// stopped giving is none; the values are SMO's.
+    Deck,
+    /// The Overview's ([`shown_view`]): a value the stream carries stands in where the stored Now would take it from
+    /// a log of that time ([`crate::rank`], in the car's order: by default the stream's fast values hold a minute
+    /// against a newer API value, its battery % ten minutes), one it stopped giving falls back to the Now's own (with
+    /// its own source and age), and the values are the live stream's ([`model::Origin::SmoLive`]). The Now's
+    /// `stale` goes by the stream's arrival too; `received_ms` and `delay_s` stay the stored data's.
+    Overview(model::SourceOrder),
+}
+
+/// [`with_live`], in either [`LiveMode`].
+pub fn with_live_as(
+    n: &mut NowView,
+    view: &crate::live_can::LiveCanNow,
+    history: Option<&ChargeHistory>,
+    now: u64,
+    mode: LiveMode,
+) {
     let live = &view.sample;
     let seen = view.seen;
     let t = live.t_ms;
-    let smo = model::Origin::Smo;
-    let newer = |at: Option<u64>| at.is_some_and(|a| a > t);
-    for (i, (get, slot)) in LIVE_VALUES.iter().enumerate() {
+    let (smo, order) = match mode {
+        LiveMode::Deck => (model::Origin::Smo, None),
+        LiveMode::Overview(o) => (model::Origin::SmoLive, Some(o)),
+    };
+    let input_of = |o: model::Origin| o.input().unwrap_or(model::Input::Smo);
+    // whether the Now's value (recorded at `at`, from `from`) stays over the stream's of `field`
+    let kept = |field: &str, held: Option<(u64, model::Origin)>| match order {
+        None => held.is_some_and(|(a, _)| a > t),
+        Some(o) if field == "soc" => {
+            !crate::rank::soc_takes(t, model::Input::Smo, held.map(|(a, from)| (a, input_of(from), None)), &o)
+        }
+        Some(o) => !crate::rank::takes(field, t, model::Input::Smo, held.map(|(a, from)| (a, input_of(from))), &o),
+    };
+    // a value the stream stopped giving: none on the deck, the Now's own on the Overview
+    let blank = order.is_none();
+    for (i, (get, slot, field)) in LIVE_VALUES.iter().enumerate() {
         let x = get(live).filter(|x| x.is_finite());
         let held = slot(n);
-        if newer(held.as_ref().map(|o| o.at_ms)) {
+        if kept(field, held.as_ref().map(|o| (o.at_ms, o.origin))) {
             continue;
         }
         match x {
             Some(value) => *held = Some(V { value, at_ms: t, origin: smo }),
-            None if seen & (1 << i) != 0 => *held = None,
+            None if blank && seen & (1 << i) != 0 => *held = None,
             None => {}
         }
     }
-    if !newer(n.gear.as_ref().map(|g| g.at_ms)) {
+    if !kept("gear", n.gear.as_ref().map(|g| (g.at_ms, g.origin))) {
         match live.gear {
             Some(g) => n.gear = Some(V { value: gear_word(g), at_ms: t, origin: smo }),
-            None if seen & (1 << GEAR_BIT) != 0 => n.gear = None,
+            None if blank && seen & (1 << GEAR_BIT) != 0 => n.gear = None,
             None => {}
         }
     }
-    if !newer(n.charge.status.as_ref().map(|c| c.at_ms)) {
+    if !kept("extra.charge_status", n.charge.status.as_ref().map(|c| (c.at_ms, c.origin))) {
         match live_status(live) {
             Some(w) => n.charge.status = Some(V { value: w, at_ms: t, origin: smo }),
-            None if seen & (1 << STATUS_BIT) != 0 => n.charge.status = None,
+            None if blank && seen & (1 << STATUS_BIT) != 0 => n.charge.status = None,
             None => {}
         }
     }
@@ -1563,13 +1621,63 @@ pub fn with_live(n: &mut NowView, view: &crate::live_can::LiveCanNow, history: O
         ch.finish_ms = finish_ms;
         ch.target_pct = eta.target_pct;
     }
-    // SMO's newest value is the stream's (what the values shown only while driving are measured against)
-    let smo_kind = model::Origin::Smo.kind();
-    match n.inputs.iter_mut().find(|i| i.input.kind == smo_kind) {
-        Some(i) => i.last_ms = Some(i.last_ms.unwrap_or(0).max(t)),
-        None => n.inputs.push(InputNow { input: model::Origin::Smo.into(), last_ms: Some(t), received_ms: None }),
+    if blank {
+        // SMO's newest value is the stream's (what the values shown only while driving are measured against)
+        let smo_kind = model::Origin::Smo.kind();
+        match n.inputs.iter_mut().find(|i| i.input.kind == smo_kind) {
+            Some(i) => i.last_ms = Some(i.last_ms.unwrap_or(0).max(t)),
+            None => n.inputs.push(InputNow { input: model::Origin::Smo.into(), last_ms: Some(t), received_ms: None }),
+        }
+    } else {
+        // the stream is an input of its own, first (its values are the newest), and the Now is not stale while it
+        // comes
+        n.inputs.retain(|i| i.input.kind != smo.kind());
+        n.inputs.insert(0, InputNow { input: smo.into(), last_ms: Some(t), received_ms: Some(view.arrived_ms) });
+        n.stale = n.stale && now.saturating_sub(view.arrived_ms) > STALE_MS;
     }
     n.at_ms = Some(n.at_ms.unwrap_or(0).max(t));
+}
+
+/// The car's Now as the Overview shows it (`/now`, the live stream's `now`): [`now_view`], with the car's live
+/// stream over it ([`LiveMode::Overview`]) while the car is opted in ([`Engine::set_live_now_cars`]) and a frame
+/// arrived in the last [`crate::Options::live_now_fresh_ms`]; `live` says how the stream stands. Never stored.
+pub fn shown_view(e: &Engine, car: CarId) -> QResult<NowView> {
+    let mut n = now_view(e, car)?;
+    if !e.live_now_on(car) {
+        return Ok(n);
+    }
+    let Some(view) = e.live_can_now(car) else { return Ok(n) };
+    let o = &e.inner.opts;
+    let now = now_ms();
+    // (the charge's history only while the car charges: its figures are worked out again from the live values)
+    let fresh = view.age_ms <= o.live_now_fresh_ms;
+    let charging = view.sample.charging == Some(true) || n.state == "charging";
+    let history = if fresh && charging { Some(charge_history(e, car, &n, now)?) } else { None };
+    shown_over(&mut n, &view, history.as_ref(), now, e.source_order(car), o.live_now_fresh_ms, o.live_now_every_ms);
+    Ok(n)
+}
+
+/// [`shown_view`]'s overlay of a car's live view on its Now (`fresh_ms`, `every_ms`: the engine's options).
+pub(crate) fn shown_over(
+    n: &mut NowView,
+    view: &crate::live_can::LiveCanNow,
+    history: Option<&ChargeHistory>,
+    now: u64,
+    order: model::SourceOrder,
+    fresh_ms: u64,
+    every_ms: u64,
+) {
+    let fresh = view.age_ms <= fresh_ms;
+    if fresh {
+        with_live_as(n, view, history, now, LiveMode::Overview(order));
+    }
+    n.live = Some(LiveState {
+        state: if fresh { "live" } else { "stopped" },
+        last_frame_ms: view.sample.t_ms,
+        arrived_ms: view.arrived_ms,
+        age_s: view.age_ms / 1000,
+        every_s: every_ms.div_ceil(1000),
+    });
 }
 
 #[cfg(test)]

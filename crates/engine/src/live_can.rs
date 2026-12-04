@@ -197,11 +197,11 @@ impl Engine {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Arc;
 
-    fn kit() -> (tempfile::TempDir, Engine, CarId) {
+    pub(crate) fn kit() -> (tempfile::TempDir, Engine, CarId) {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         std::fs::create_dir_all(&data).unwrap();

@@ -61,6 +61,7 @@ mod lane;
 pub mod live;
 pub mod live_can;
 mod live_gps;
+pub mod live_tick;
 mod pipeline;
 mod rank;
 pub use pipeline::NEW_CAR_NAME;
@@ -194,6 +195,13 @@ pub struct Options {
     /// The live fast path ([`live`]): new data brings the car's Now up to date and onto the live stream as it
     /// arrives, without waiting for the car's history work. On by default.
     pub live_now: bool,
+    /// A car whose Overview shows its live stream ([`Engine::set_live_now_cars`]) has its Now, the stream's values
+    /// over it ([`query::now::shown_view`]), sent to the live stream about this often while frames come (ms,
+    /// [`live_tick`]).
+    pub live_now_every_ms: u64,
+    /// Its live values are over its Now while a frame arrived in the last this long (ms); after that the Now's own
+    /// values are shown again (the stream has stopped: the bridge sends every message at least once a second).
+    pub live_now_fresh_ms: u64,
 }
 
 impl Default for Options {
@@ -220,6 +228,8 @@ impl Default for Options {
             rebuild_now_gap_ms: 1_000,
             clock: now_ms,
             live_now: true,
+            live_now_every_ms: 5_000,
+            live_now_fresh_ms: 10_000,
         }
     }
 }
@@ -384,6 +394,8 @@ pub(crate) struct Inner {
     pub(crate) live: live::Live,
     /// The live CAN view, memory only ([`live_can`]).
     pub(crate) live_can: live_can::LiveCan,
+    /// The cars whose Overview shows their live stream, and the thread that sends it ([`live_tick`]).
+    pub(crate) live_tick: live_tick::LiveTick,
     /// The logs told of and not yet taken, per CAN key, in the order the judge told them (each car's lane takes them
     /// in that order: [`lane`]).
     pub(crate) told: Arc<Mutex<HashMap<String, std::collections::VecDeque<String>>>>,
@@ -795,6 +807,7 @@ impl Engine {
                 now_locks: Mutex::new(HashMap::new()),
                 live: live::Live::default(),
                 live_can: live_can::LiveCan::default(),
+                live_tick: live_tick::LiveTick::default(),
                 told: Arc::default(),
                 key_wait: Mutex::new(HashMap::new()),
                 lane_order: Mutex::new(None),
