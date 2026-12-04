@@ -440,6 +440,8 @@ pub(crate) struct Inner {
     /// Tests: the wheel look-backs asked for are kept here, not started, while `Some`.
     #[allow(clippy::type_complexity)]
     pub(crate) wheel_look_back_held: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
+    /// Tests: the next wheel look-back panics, once.
+    pub(crate) wheel_look_back_panic: std::sync::atomic::AtomicBool,
     /// Making a car for a new key, one at a time.
     pub(crate) claim: Mutex<()>,
     /// A change to a car's record (read, changed, written back), one at a time: held only around that, never while
@@ -841,6 +843,7 @@ impl Engine {
                 api_told: Mutex::new(HashMap::new()),
                 wheel_look_back: Mutex::new(std::collections::HashSet::new()),
                 wheel_look_back_held: Mutex::new(None),
+                wheel_look_back_panic: std::sync::atomic::AtomicBool::new(false),
                 claim: Mutex::new(()),
                 car_record: Mutex::new(()),
                 places: RwLock::new(None),
@@ -1782,6 +1785,12 @@ impl Engine {
         for job in kept {
             query::vehicle::start_look_back(self, job);
         }
+    }
+
+    /// Makes the next wheel setting's look-back panic as it begins, once (tests).
+    #[doc(hidden)]
+    pub fn wheel_look_back_panic_for_tests(&self) {
+        self.inner.wheel_look_back_panic.store(true, Ordering::SeqCst);
     }
 
     /// Has the car's lane rebuild the windows noted left to rebuild, as a look at its logs during a full rebuild

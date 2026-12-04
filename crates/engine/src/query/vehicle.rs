@@ -111,15 +111,15 @@ pub(crate) fn can_build(e: &Engine, c: &Car) -> QResult<CanBuild> {
             can.fill_from(&b);
         }
     }
-    {
+    let start = {
         // (read, changed and written one at a time with the look-back's own write: neither undoes the other)
         let mut looking = lock(&e.inner.wheel_look_back);
-        if let Some(w) = next_wheel_code(wheel_code(e, c.id)?, &wheel_days) {
-            records::put(e.db(), NS, &wheel_code_key(c.id), &w)?;
+        let mut kept = kept_wheel(e, c.id)?;
+        if let Some(w) = next_wheel_code(kept.as_ref().map(|k| k.w), &wheel_days) {
             // the code's first day among the car's stored days before those read, once, as the record is written
             // (the days read may all send it already, as on the first build: their oldest is not the day it
             // changed): on the engine's background threads, as those days may each need decoding, and never here,
-            // in a page's request
+            // in a page's request. Kept with the record, in the same write, until it is done.
             let newest = wheel_days.first().map_or(0, |d| d.0);
             let oldest = wheel_days.last().map_or(0, |d| d.0);
             let older: Vec<u32> = meta
@@ -130,43 +130,124 @@ pub(crate) fn can_build(e: &Engine, c: &Car) -> QResult<CanBuild> {
                 .filter(|&d| d < oldest && d.saturating_add(LOOK_BACK_DAYS) >= newest)
                 .collect();
             let other = wheel_days.iter().any(|&(_, x)| x.is_some_and(|x| x != w.code));
-            if !older.is_empty() && !other && e.handle().is_ok() && looking.insert(c.id) {
-                look_back_soon(e, c.clone(), w, wheel_days, older);
-            }
+            let look_back = (!older.is_empty() && !other).then(|| LookBack { days: wheel_days.clone(), older });
+            let k = KeptWheel { w, look_back };
+            records::put(e.db(), NS, &wheel_code_key(c.id), &k)?;
+            kept = Some(k);
         }
+        // a look-back still to do (its record new, or one cut short by a stop, an error or a crash) starts now
+        kept.filter(|k| due(e, &mut looking, c.id, k))
+    };
+    if let Some(k) = start {
+        look_back_soon(e, c.clone(), k);
     }
     can.vin_via = c.vin.as_ref().map(|v| v.via).filter(|v| matches!(v, 0x405 | 0x508));
     Ok(can)
 }
 
-/// Looks back over the car's `older` days for the day the code of the wheel setting's record `w` began
-/// ([`looked_back`]) on a background thread of the engine ([`Engine::background`]), then writes the record found
-/// while `w` is still the one kept. Counted as the engine's work meanwhile ([`Engine::idle`]). The car is in
-/// [`crate::Inner::wheel_look_back`] (one look-back per car at a time) until it is done.
-fn look_back_soon(e: &Engine, c: Car, w: WheelCode, days: Vec<(u32, Option<u32>)>, older: Vec<u32>) {
-    let eng = e.clone();
+/// The wheel setting's record as kept: the record, and the look-back still to do for it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct KeptWheel {
+    #[serde(flatten)]
+    w: WheelCode,
+    /// The look-back for the day its code began ([`looked_back`]) while it is not done: written with the record and
+    /// taken off only once the look-back ends with no error. A record kept by an older version has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    look_back: Option<LookBack>,
+}
+
+/// What [`looked_back`] looks at: the days read as the record was written (newest first, each one's code) and the
+/// car's stored days before them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct LookBack {
+    days: Vec<(u32, Option<u32>)>,
+    older: Vec<u32>,
+}
+
+fn kept_wheel(e: &Engine, car: CarId) -> QResult<Option<KeptWheel>> {
+    Ok(records::kept(e.db(), NS, &wheel_code_key(car))?)
+}
+
+/// Whether the look-back of the record `k` is to start now: it has one still to do, the engine can run it (a runtime,
+/// not stopping) and none is under way for the car, which is then marked as having one (`looking`, held).
+fn due(e: &Engine, looking: &mut std::collections::HashSet<CarId>, car: CarId, k: &KeptWheel) -> bool {
+    k.look_back.is_some() && e.handle().is_ok() && !e.is_stopping() && looking.insert(car)
+}
+
+/// The car's mark in [`crate::Inner::wheel_look_back`], taken off when dropped unless done already: a look-back
+/// that panics, or never starts (its thread not made, its job dropped), leaves no mark behind.
+struct Looking {
+    e: Engine,
+    car: CarId,
+    done: bool,
+}
+
+impl Looking {
+    /// Takes the mark off (`looking`: the marks, held).
+    fn off(&mut self, looking: &mut std::collections::HashSet<CarId>) {
+        looking.remove(&self.car);
+        self.done = true;
+    }
+}
+
+impl Drop for Looking {
+    fn drop(&mut self) {
+        if !self.done {
+            lock(&self.e.inner.wheel_look_back).remove(&self.car);
+        }
+    }
+}
+
+/// Looks back over the car's older days for the day the code of the wheel setting's record `k` began
+/// ([`looked_back`]) on a thread of its own, then writes the record found (no look-back left to do) while `k` is
+/// still the one kept. Counted as the engine's work meanwhile ([`Engine::idle`]). The car is in
+/// [`crate::Inner::wheel_look_back`] (one look-back per car at a time, put there by [`due`]) until it ends. A stop,
+/// an error or a panic writes nothing: the record keeps its look-back to do, and the next build starts it again.
+/// A newer record kept meanwhile with a look-back to do has it started as this one ends.
+fn look_back_soon(e: &Engine, c: Car, k: KeptWheel) {
+    let mut mark = Looking { e: e.clone(), car: c.id, done: false };
     let job: Box<dyn FnOnce() + Send> = Box::new(move || {
-        let found = if eng.is_stopping() {
-            Ok(w)
-        } else {
-            looked_back(w, &days, &older, |d| Ok(day_build(&eng, &c, d)?.and_then(|b| b.wheel_type)))
+        let eng = mark.e.clone();
+        let found: Option<Result<WheelCode, String>> = match (&k.look_back, eng.is_stopping()) {
+            (Some(lb), false) => {
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if eng.inner.wheel_look_back_panic.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        #[allow(clippy::panic)]
+                        {
+                            panic!("a test's panic in the wheel setting's look-back");
+                        }
+                    }
+                    looked_back(k.w, &lb.days, &lb.older, |d| Ok(day_build(&eng, &c, d)?.and_then(|b| b.wheel_type)))
+                }));
+                Some(match run {
+                    Ok(r) => r.map_err(|err| err.to_string()),
+                    Err(_) => Err("it panicked".into()),
+                })
+            }
+            _ => None,
         };
-        let mut looking = lock(&eng.inner.wheel_look_back);
-        looking.remove(&c.id);
-        let wrote = match found {
-            Ok(found) if found != w => match wheel_code(&eng, c.id) {
-                Ok(kept) if kept == Some(w) => {
-                    records::put(eng.db(), NS, &wheel_code_key(c.id), &found).map_err(Into::into)
-                }
-                Ok(_) => Ok(()),
-                Err(err) => Err(err),
-            },
-            Ok(_) => Ok(()),
-            Err(err) => Err(err),
+        let (wrote, next) = {
+            let mut looking = lock(&eng.inner.wheel_look_back);
+            mark.off(&mut looking);
+            match kept_wheel(&eng, c.id) {
+                Ok(Some(now)) if now == k => match &found {
+                    Some(Ok(w)) => {
+                        let done = KeptWheel { w: *w, look_back: None };
+                        (records::put(eng.db(), NS, &wheel_code_key(c.id), &done).map_err(|e| e.to_string()), None)
+                    }
+                    _ => (Ok(()), None),
+                },
+                // a newer record was kept meanwhile (no look-back could start for it while this one ran)
+                Ok(Some(now)) => (Ok(()), Some(now).filter(|n| due(&eng, &mut looking, c.id, n))),
+                Ok(None) => (Ok(()), None),
+                Err(err) => (Err(err.to_string()), None),
+            }
         };
-        drop(looking);
-        if let Err(err) = wrote {
-            tracing::warn!(car = c.id, "the wheel setting's look-back: {err}");
+        for err in [found.and_then(Result::err), wrote.err()].into_iter().flatten() {
+            tracing::warn!(car = c.id, "the wheel setting's look-back (tried again at the next build): {err}");
+        }
+        if let Some(next) = next {
+            look_back_soon(&eng, c, next);
         }
     });
     let mut held = lock(&e.inner.wheel_look_back_held);
@@ -179,25 +260,28 @@ fn look_back_soon(e: &Engine, c: Car, w: WheelCode, days: Vec<(u32, Option<u32>)
     }
 }
 
-/// Starts a look-back of [`look_back_soon`], counted as the engine's work until it ends.
+/// Starts a look-back of [`look_back_soon`] on a thread of its own below the server's other threads (as
+/// [`Engine::background`], never on the runtime's blocking threads: the look-back's decoding waits on the runtime),
+/// counted as the engine's work until it ends. A thread that cannot be made drops the job (its record keeps the
+/// look-back to do).
 pub(crate) fn start_look_back(e: &Engine, job: Box<dyn FnOnce() + Send>) {
-    let Ok(rt) = e.handle() else {
-        // (no runtime: only where no car's lock on the look-backs is held, as `can_build` starts none then)
-        job();
-        return;
-    };
-    e.inner.outstanding_add();
-    let eng = e.clone();
-    Engine::background(&rt, "engine-wheel-look-back", move || {
-        struct Done(Engine);
-        impl Drop for Done {
-            fn drop(&mut self) {
-                self.0.inner.outstanding_sub();
-            }
+    struct Done(Engine);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            self.0.inner.outstanding_sub();
         }
-        let _done = Done(eng);
+    }
+    e.inner.outstanding_add();
+    let done = Done(e.clone());
+    let spawned = std::thread::Builder::new().name("engine-wheel-look-back".into()).spawn(move || {
+        let _done = done;
+        #[cfg(unix)]
+        let _ = rustix::process::nice(crate::BACKGROUND_NICE);
         job();
     });
+    if let Err(err) = spawned {
+        tracing::warn!("the wheel setting's look-back: no thread for it: {err}");
+    }
 }
 
 fn wheel_code_key(car: CarId) -> String {
@@ -207,7 +291,7 @@ fn wheel_code_key(car: CarId) -> String {
 /// The car's wheel setting as its logs have shown it over time (kept apart from the days' readings: those cover only
 /// the newest [`DAYS`], and a change would be lost a few days after it).
 pub(crate) fn wheel_code(e: &Engine, car: CarId) -> QResult<Option<WheelCode>> {
-    Ok(records::kept(e.db(), NS, &wheel_code_key(car))?)
+    Ok(kept_wheel(e, car)?.map(|k| k.w))
 }
 
 /// The wheel setting's record once the newest record days were read (`days`: each one's `GTW_wheelType`, newest

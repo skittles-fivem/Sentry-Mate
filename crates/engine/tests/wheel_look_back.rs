@@ -149,3 +149,173 @@ fn a_build_page_never_waits_on_the_wheel_look_back_and_the_change_date_follows_i
         assert_eq!(build(&engine).wheel_changed, Some(changed));
     });
 }
+
+/// A made-up car's engine and stores, in a folder of its own.
+struct Kit {
+    dir: tempfile::TempDir,
+    store: Store,
+    db: db::Db,
+    judge: Judge,
+    engine: Engine,
+}
+
+fn kit() -> Kit {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+    std::fs::create_dir_all(&data).unwrap();
+    let (v, _) = vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+    let v = Arc::new(v);
+    let store = Store::with_limits(data.join("can"), v.clone(), 0, 200_000, |_| u64::MAX);
+    let db = db::Db::open(&data, v, db::Options::default()).unwrap();
+    let engine = Engine::new(db.clone(), store.clone(), Options { workers: 2, ..Options::default() });
+    let judge = Judge::new(store.clone()).on_judged(engine.listener());
+    engine.start().unwrap();
+    Kit { dir, store, db, judge, engine }
+}
+
+impl Kit {
+    /// Uploads the logs of record days `days` (from T0), each sending wheel code `wheel(day)`, and waits for them.
+    async fn days(&self, days: std::ops::Range<u64>, wheel: impl Fn(u64) -> f64) {
+        for d in days {
+            let (name, log, side) = log_of(d, wheel(d));
+            upload(&self.store, &self.judge, &name, &log).await;
+            upload(&self.store, &self.judge, &format!("{name}.json"), &side).await;
+        }
+        self.engine.idle().await;
+        assert_eq!(self.engine.stats().failures, 0, "{:?}", self.engine.stats().last_error);
+    }
+
+    /// The build page's wheel change, as `e` answers it (its wheel setting's record brought up to date first).
+    fn changed(&self, e: &Engine) -> Option<(u32, u32, u32)> {
+        let car = self.db.car_for_key(KEY).unwrap().expect("a car for the key");
+        let v = tokio::task::block_in_place(|| query::fleet::car(e, car)).unwrap().vehicle;
+        assert!(v.wheel.value.is_some(), "{:?}", v.wheel);
+        v.wheel_changed.map(|c| (c.day, c.from_code, c.to_code))
+    }
+
+    /// Whether the car's wheel setting's record, as stored, still has its look-back to do.
+    fn look_back_to_do(&self) -> bool {
+        let car = self.db.car_for_key(KEY).unwrap().expect("a car for the key");
+        let b = self.db.kv().get("vehicle", &format!("car/{car}/wheel-code")).unwrap().expect("the record");
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert!(v.get("code").is_some(), "{v}");
+        v.get("look_back").is_some()
+    }
+
+    /// The stored file of a log, wherever the store keeps it.
+    fn file_of(&self, name: &str) -> std::path::PathBuf {
+        fn find(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+            for en in std::fs::read_dir(dir).ok()?.flatten() {
+                let p = en.path();
+                if p.file_name().is_some_and(|n| n == name) {
+                    return Some(p);
+                }
+                if p.is_dir()
+                    && let Some(f) = find(&p, name)
+                {
+                    return Some(f);
+                }
+            }
+            None
+        }
+        find(self.dir.path(), name).expect("the log's file")
+    }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+}
+
+/// Code 1 on day 0, code 16 on the days after it (the change: record day 20455, from 1 to 16).
+fn one_then_16(d: u64) -> f64 {
+    if d == 0 { 1.0 } else { 16.0 }
+}
+
+#[test]
+fn a_look_back_cut_short_by_a_stop_is_done_by_the_next_engine_with_the_right_day() {
+    runtime().block_on(async {
+        let k = kit();
+        k.engine.wheel_look_back_hold_for_tests(true);
+        k.days(0..6, one_then_16).await;
+        assert_eq!(k.changed(&k.engine), None, "the look-back is held");
+        // the server stops with the look-back not yet run: it runs as the stop begins and does nothing
+        k.engine.stopping();
+        k.engine.wheel_look_back_hold_for_tests(false);
+        k.engine.idle().await;
+        assert_eq!(k.changed(&k.engine), None);
+        assert!(k.look_back_to_do());
+        // the next start: its first build page starts the look-back left to do
+        let again = Engine::new(k.db.clone(), k.store.clone(), Options { workers: 2, ..Options::default() });
+        again.start().unwrap();
+        again.idle().await;
+        k.changed(&again);
+        again.idle().await;
+        assert!(!k.look_back_to_do());
+        assert_eq!(k.changed(&again), Some((20_455, 1, 16)));
+    });
+}
+
+#[test]
+fn a_look_back_that_cannot_read_an_older_log_is_tried_again_at_the_next_build() {
+    runtime().block_on(async {
+        let k = kit();
+        k.days(0..6, one_then_16).await;
+        // day 0's log, read only by the look-back, is damaged on disk
+        let (name, _, _) = log_of(0, 1.0);
+        let file = k.file_of(&name);
+        let good = std::fs::read(&file).unwrap();
+        let mut bad = good.clone();
+        let mid = bad.len() / 2;
+        for b in &mut bad[mid..mid + 16] {
+            *b ^= 0xA5;
+        }
+        std::fs::write(&file, &bad).unwrap();
+        assert_eq!(k.changed(&k.engine), None);
+        k.engine.idle().await;
+        assert!(k.look_back_to_do());
+        assert_eq!(k.changed(&k.engine), None, "nothing found while the log cannot be read");
+        k.engine.idle().await;
+        assert!(k.look_back_to_do());
+        // the log is whole again: the next build's look-back finds the change
+        std::fs::write(&file, &good).unwrap();
+        k.changed(&k.engine);
+        k.engine.idle().await;
+        assert!(!k.look_back_to_do());
+        assert_eq!(k.changed(&k.engine), Some((20_455, 1, 16)));
+    });
+}
+
+#[test]
+fn a_look_back_that_panics_is_tried_again_at_the_next_build() {
+    runtime().block_on(async {
+        let k = kit();
+        k.days(0..6, one_then_16).await;
+        // the look-back panics: the car is not left marked as having one under way, and the next build (the page
+        // builds twice: it may be the same page's) starts it again
+        k.engine.wheel_look_back_panic_for_tests();
+        assert_eq!(k.changed(&k.engine), None);
+        k.engine.idle().await;
+        k.changed(&k.engine);
+        k.engine.idle().await;
+        assert!(!k.look_back_to_do());
+        assert_eq!(k.changed(&k.engine), Some((20_455, 1, 16)));
+    });
+}
+
+#[test]
+fn a_newer_record_kept_while_a_look_back_runs_gets_its_own_look_back() {
+    runtime().block_on(async {
+        let k = kit();
+        k.engine.wheel_look_back_hold_for_tests(true);
+        k.days(0..6, one_then_16).await;
+        assert_eq!(k.changed(&k.engine), None, "the look-back for code 16 is held");
+        // code 37 from day 6 (record day 20460), on the four days to day 9: the days read (7-9) all send it
+        k.days(6..10, |_| 37.0).await;
+        assert_eq!(k.changed(&k.engine), Some((20_461, 16, 37)), "from the days read, its look-back to come");
+        // the look-back for code 16 ends with code 37 kept: code 37's own look-back follows it
+        k.engine.wheel_look_back_hold_for_tests(false);
+        k.engine.idle().await;
+        assert!(!k.look_back_to_do());
+        assert_eq!(k.changed(&k.engine), Some((20_460, 16, 37)));
+    });
+}
