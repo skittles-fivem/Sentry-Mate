@@ -44,7 +44,9 @@ impl Engine {
             return;
         };
         let e = self.clone();
-        rt.spawn_blocking(move || {
+        // on a thread of its own, never one of the runtime's blocking threads: it waits while logs wait to be decoded,
+        // and their decoding (and what it reads) must never wait for the threads it holds
+        Engine::background(&rt, "warm", move || {
             // the engine stopping ends the pass (its queue never drains then, and its stop waits on this task)
             let stopping = || {
                 let s = e.is_stopping();

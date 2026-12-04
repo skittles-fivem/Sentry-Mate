@@ -15,7 +15,7 @@ use crate::{Engine, Result, lock, records};
 use model::CarId;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -131,53 +131,92 @@ pub(crate) fn not_done() -> super::QueryError {
 
 // ---------------------------------------------------------------- the fill
 
-/// The cars whose fill runs (and whether another was asked for while it ran).
+/// The cars whose fill is asked for: one fill thread works them out one car at a time, in the order asked (a car asked
+/// for again while it waits goes first: an answer waits for it).
 #[derive(Default)]
 pub(crate) struct Fills {
-    running: Mutex<HashMap<CarId, bool>>,
+    state: Mutex<FillState>,
     done: Condvar,
 }
 
-/// Starts working out `car`'s days in the background; one already running for it runs once more after.
+#[derive(Default)]
+struct FillState {
+    /// The cars waiting or being worked out, and whether another fill was asked for while one ran.
+    running: HashMap<CarId, bool>,
+    /// The cars waiting, in order.
+    queue: VecDeque<CarId>,
+    /// Whether the fill thread runs.
+    worker: bool,
+}
+
+/// Starts working out `car`'s days in the background; one already running for it runs once more after. The work is
+/// done on a thread of its own ([`Engine::background`]), never on the engine runtime's blocking threads: it reads
+/// stored logs, which a lane holding a car reads too, and must never wait for threads it would hold itself.
 pub fn start(e: &Engine, car: CarId) {
     let Ok(handle) = e.handle() else { return };
     {
-        let mut r = lock(&e.inner.packs.running);
-        if let Some(again) = r.get_mut(&car) {
-            *again = true;
+        let mut st = lock(&e.inner.packs.state);
+        if st.running.contains_key(&car) {
+            if let Some(i) = st.queue.iter().position(|&c| c == car) {
+                // waiting still: asked again (an answer waits for it), it goes first
+                st.queue.remove(i);
+                st.queue.push_front(car);
+            } else {
+                // being worked out: once more after
+                st.running.insert(car, true);
+            }
             return;
         }
-        r.insert(car, false);
+        st.running.insert(car, false);
+        st.queue.push_back(car);
+        if st.worker {
+            return;
+        }
+        st.worker = true;
     }
     let e = e.clone();
-    // (runs on its own: nothing waits for its handle)
-    drop(handle.spawn_blocking(move || {
+    Engine::background(&handle, "pack-fill", move || fills(&e));
+}
+
+/// The fill thread: works out the cars asked for, one at a time, until none waits.
+fn fills(e: &Engine) {
+    loop {
+        let car = {
+            let mut st = lock(&e.inner.packs.state);
+            match st.queue.pop_front() {
+                Some(car) => car,
+                None => {
+                    st.worker = false;
+                    return;
+                }
+            }
+        };
         loop {
-            if let Err(err) = fill(&e, car) {
+            if let Err(err) = fill(e, car) {
                 tracing::warn!("car {car}: the pack's readings: {err}");
             }
-            let mut r = lock(&e.inner.packs.running);
-            if r.get(&car) == Some(&true) {
-                r.insert(car, false);
+            let mut st = lock(&e.inner.packs.state);
+            if st.running.get(&car) == Some(&true) {
+                st.running.insert(car, false);
                 continue;
             }
-            r.remove(&car);
+            st.running.remove(&car);
             e.inner.packs.done.notify_all();
-            return;
+            break;
         }
-    }));
+    }
 }
 
 /// Waits up to `wait` for `car`'s fill to end (at once when none runs): whether it ended.
 pub fn wait(e: &Engine, car: CarId, wait: Duration) -> bool {
     let until = Instant::now() + wait;
-    let mut r = lock(&e.inner.packs.running);
-    while r.contains_key(&car) {
+    let mut st = lock(&e.inner.packs.state);
+    while st.running.contains_key(&car) {
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return false;
         }
-        r = e.inner.packs.done.wait_timeout(r, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        st = e.inner.packs.done.wait_timeout(st, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
     }
     true
 }
@@ -195,12 +234,18 @@ pub(crate) async fn passes(e: Engine) {
     }
 }
 
-/// Every record day's pack reading of `car`, newest day first, on all cores: each worked out (and kept) as an answer
-/// would; a day done already costs reading its record.
+/// At most this many threads work out one car's days at once (besides the engine's workers: a fill is background
+/// work, and every one of its threads reads stored logs).
+const FILL_THREADS: usize = 4;
+
+/// Every record day's pack reading of `car`, newest day first, on a few threads: each worked out (and kept) as an
+/// answer would; a day done already costs reading its record.
 fn fill(e: &Engine, car: CarId) -> Result<()> {
     let Some(c) = e.db().car(car)? else { return Ok(()) };
     let days: Vec<u32> = records::meta(e.db(), car)?.days.into_iter().rev().collect();
-    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).min(days.len().max(1));
+    let cap = e.inner.opts.workers.clamp(1, FILL_THREADS);
+    let threads =
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).min(cap).min(days.len().max(1));
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failed: Mutex<Option<String>> = Mutex::new(None);
     std::thread::scope(|sc| {
