@@ -224,10 +224,12 @@ fn fills(e: &Engine, _writer: crate::Writer) {
             }
         };
         loop {
-            match fill(e, car) {
-                Err(_) if e.is_stopping() => {}
-                Err(err) => tracing::warn!("car {car}: the pack's readings: {err}"),
-                Ok(()) => {}
+            // (a car whose fill panics is that car's failure alone: the thread goes on with the cars waiting)
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fill(e, car))) {
+                Ok(Err(_)) if e.is_stopping() => {}
+                Ok(Err(err)) => tracing::warn!("car {car}: the pack's readings: {err}"),
+                Ok(Ok(())) => {}
+                Err(p) => tracing::error!("car {car}: the pack's readings: {}", panic_words(p.as_ref())),
             }
             let mut st = lock(&e.inner.packs.state);
             if st.running.get(&car) == Some(&true) && !e.is_stopping() {
@@ -239,6 +241,12 @@ fn fills(e: &Engine, _writer: crate::Writer) {
             break;
         }
     }
+}
+
+/// What a panic said.
+fn panic_words(p: &(dyn std::any::Any + Send)) -> String {
+    let msg = p.downcast_ref::<&str>().map(|s| (*s).to_string()).or_else(|| p.downcast_ref::<String>().cloned());
+    format!("panicked: {}", msg.as_deref().unwrap_or("no message"))
 }
 
 /// How often a held fill thread looks whether it is let go.
@@ -299,24 +307,35 @@ fn fill(e: &Engine, car: CarId) -> Result<()> {
         std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).min(cap).min(days.len().max(1));
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failed: Mutex<Option<String>> = Mutex::new(None);
-    std::thread::scope(|sc| {
-        for _ in 0..threads {
-            sc.spawn(|| {
-                loop {
-                    // (the engine stopping: no further day; the one being decoded stops too, keeping nothing)
-                    if e.is_stopping() {
-                        return;
-                    }
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(&d) = days.get(i) else { return };
-                    let r =
-                        super::decoding::with_cancel(e.inner.stopping.clone(), || super::battery::day_pack(e, &c, d));
-                    if let Err(err) = r {
-                        *lock(&failed) = Some(err.to_string());
-                        return;
-                    }
+    let work = || {
+        loop {
+            // (the engine stopping: no further day; the one being decoded stops too, keeping nothing)
+            if e.is_stopping() {
+                return;
+            }
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(&d) = days.get(i) else { return };
+            // (a day whose working out panics is that day's failure alone: the others are worked out still)
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::decoding::with_cancel(e.inner.stopping.clone(), || super::battery::day_pack(e, &c, d))
+            }));
+            match r {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    *lock(&failed) = Some(err.to_string());
+                    return;
                 }
-            });
+                Err(p) => *lock(&failed) = Some(format!("day {d}: {}", panic_words(p.as_ref()))),
+            }
+        }
+    };
+    std::thread::scope(|sc| {
+        // (a thread the system will not start is one fewer: with none, this thread works the days out)
+        let started = (0..threads)
+            .filter(|_| std::thread::Builder::new().name("pack-fill-day".into()).spawn_scoped(sc, work).is_ok())
+            .count();
+        if started == 0 {
+            work();
         }
     });
     match lock(&failed).take() {
