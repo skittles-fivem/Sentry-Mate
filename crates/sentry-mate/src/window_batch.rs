@@ -407,9 +407,14 @@ async fn against_whole(what: &str, days: u32, cut: engine::Options) -> (u64, u64
     same_as(&format!("{what}, the history in"), &whole.engine, &cut.engine, sides);
     records_same(&format!("{what}, the history in"), whole.engine.db(), cut.engine.db());
     let car = whole.cars()[0];
+    // the drive nearest the middle that a log starts inside (the API inputs' drives have no log of their own)
     let (drives, _) = kinds_of(&whole.engine, car);
-    let d = drives[drives.len() / 2];
-    let to = at(&logs[log_inside(&logs, d.0, d.1).unwrap()]);
+    let mid = drives.len() / 2;
+    let (_, d, i) = (0..drives.len())
+        .filter_map(|k| log_inside(&logs, drives[k].0, drives[k].1).map(|i| (k, drives[k], i)))
+        .min_by_key(|&(k, _, _)| k.abs_diff(mid))
+        .expect("a drive a log starts inside");
+    let to = at(&logs[i]);
     let p = format!("{what}, a period ending in a drive");
     period(&p, &whole, &cut, Some(0), period_from(&logs, d.0), to).await;
     let (w0, c0) = (whole.engine.noted_spans_for_tests(), cut.engine.noted_spans_for_tests());

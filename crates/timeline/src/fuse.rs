@@ -753,8 +753,9 @@ mod tests {
 
     /// A long window fused a stretch at a time with its [`FixPlan`] ([`plan_fixes`], [`fuse_ordered_planned`]) gives
     /// the very seconds the window fused whole gives, though a stretch fused on its own decides otherwise: made-up
-    /// four hours, SMO driving the first quarter of each half hour, its longitude shifted in the first (a decode
-    /// mistake: one stretch alone distrusts SMO, the window keeps it and leaves that run of fixes out), a few
+    /// four hours, SMO driving the first quarter of each half hour, its longitude shifted in the first hour (a decode
+    /// mistake: the first stretch alone, read with all of its [`stretch_margin_ms`] of more than half an hour, sees
+    /// only shifted fixes of SMO's and distrusts SMO; the window keeps it and leaves those runs of fixes out), a few
     /// placeholders and half fixes, the Tesla API every 10 s and TeslaFi every minute where the car is.
     #[test]
     fn a_window_fused_a_stretch_at_a_time_with_its_plan_is_the_window_fused_whole() {
@@ -765,7 +766,7 @@ mod tests {
                 continue;
             }
             let (lat, lon) = at(t);
-            let lon = if t < 1800 { lon - 16.777216 } else { lon };
+            let lon = if t < 3600 { lon - 16.777216 } else { lon };
             let mut x = Sample { lat: Some(lat), lon: Some(lon), ..smo(t) };
             if t % 997 == 0 {
                 x.lat = Some(crate::FIX_PLACEHOLDER_DEG);
@@ -792,7 +793,7 @@ mod tests {
         let p = FuseParams::default();
         let by: Vec<(&[Sample], Input)> = all.iter().map(|(v, i)| (v.as_slice(), *i)).collect();
         let whole = fuse_ordered(&by, &order, &p);
-        assert!(whole.fixes_dropped > 800, "the first half hour's SMO fixes left out: {}", whole.fixes_dropped);
+        assert!(whole.fixes_dropped > 1700, "the first hour's SMO fixes left out: {}", whole.fixes_dropped);
         assert!(whole.gps_distrusted.is_empty());
         // stretches of twenty minutes, each read a margin around
         let m = stretch_margin_ms(&p, &order);
@@ -821,7 +822,15 @@ mod tests {
             let f = fuse_ordered_planned(&by, &order, &p, &plan);
             planned.samples.extend(f.samples.into_iter().filter(|x| owns(x.t_ms)));
             planned.marks.extend(f.marks.into_iter().filter(|x| owns(x.0)));
-            alone.extend(fuse_ordered(&by, &order, &p).samples.into_iter().filter(|x| owns(x.t_ms)));
+            let a = fuse_ordered(&by, &order, &p);
+            if from.is_none() {
+                assert_eq!(
+                    a.gps_distrusted,
+                    Inputs::SMO,
+                    "the first stretch alone, read with its margin, distrusts SMO"
+                );
+            }
+            alone.extend(a.samples.into_iter().filter(|x| owns(x.t_ms)));
         }
         assert!(alone != whole.samples, "a stretch fused on its own gives the window's seconds: nothing is shown");
         assert_eq!(planned.samples.len(), whole.samples.len());
