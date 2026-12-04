@@ -51,6 +51,9 @@ struct Reading {
 pub(crate) struct Odometer {
     kept: Vec<Reading>,
     dropped: Vec<u64>,
+    /// Every shown drive's start, oldest first, with the km the drives logged up to and with it (each its
+    /// `distance_km`, none as 0, as the reports count them): what [`Odometer::odo_at`] adds across left-out readings.
+    logged: Vec<(u64, f64)>,
 }
 
 fn agree(a: &Reading, b: &Reading) -> bool {
@@ -136,7 +139,21 @@ impl Odometer {
             }
         }
         dropped.sort_unstable();
-        Odometer { kept, dropped }
+        Odometer { kept, dropped, logged: Vec::new() }
+    }
+
+    /// The series with the shown drives' starts and logged km (`(start_ms, distance_km)`, any order).
+    fn with_drives(mut self, mut drives: Vec<(u64, f64)>) -> Odometer {
+        drives.sort_by_key(|d| d.0);
+        let mut sum = 0.0;
+        self.logged = drives
+            .into_iter()
+            .map(|(t, km)| {
+                sum += km;
+                (t, sum)
+            })
+            .collect();
+        self
     }
 
     /// The odometer at `t`: the newest kept reading by then (in step with the drive's distance across a drive going
@@ -182,16 +199,35 @@ impl Odometer {
         (self.dropped.partition_point(|&t| t < b) - self.dropped.partition_point(|&t| t < a)) as u64
     }
 
-    /// When the newest kept reading before `t` was.
-    pub(crate) fn kept_newest_before(&self, t: u64) -> Option<u64> {
-        let k = self.kept.partition_point(|x| x.t < t);
-        k.checked_sub(1).map(|k| self.kept[k].t)
+    /// Whether the newest reading at or before `t` was left out (a kept one at the same moment wins).
+    pub(crate) fn left_out_at(&self, t: u64) -> bool {
+        let Some(&d) = self.dropped[..self.dropped.partition_point(|&x| x <= t)].last() else { return false };
+        let k = self.kept.partition_point(|x| x.t <= t);
+        k == 0 || self.kept[k - 1].t < d
     }
 
-    /// When the oldest left-out reading in `[a, b)` was.
-    pub(crate) fn left_out_oldest_in(&self, a: u64, b: u64) -> Option<u64> {
-        let i = self.dropped.partition_point(|&x| x < a);
-        self.dropped.get(i).copied().filter(|&x| x < b)
+    /// The km the shown drives that started in `[a, b)` logged (exactly 0 when none logged any).
+    pub(crate) fn logged_between(&self, a: u64, b: u64) -> f64 {
+        let upto = |t: u64| self.logged[..self.logged.partition_point(|x| x.0 < t)].last().map_or(0.0, |x| x.1);
+        if b <= a { 0.0 } else { upto(b) - upto(a) }
+    }
+
+    /// The odometer at the bound `t` of a period: every period's distance is `odo_at(end) - odo_at(start)`, so periods
+    /// of any length that meet at `t` share its value, they add up exactly, and none depends on the span or page asked.
+    /// Where the newest reading by `t` was kept, the series' own value ([`Odometer::at`]); where it was left out, the
+    /// newest kept reading before `t` plus the km the shown drives logged from it up to `t`, but never past the next
+    /// kept reading (without a kept reading before `t`, that next one; without one after, the sum).
+    pub(crate) fn odo_at(&self, t: u64) -> Option<f64> {
+        if !self.left_out_at(t) {
+            return self.at(t);
+        }
+        let k = self.kept.partition_point(|x| x.t <= t);
+        let next = self.kept.get(k).map(|x| x.km);
+        let from = k.checked_sub(1).map(|i| self.kept[i].km + self.logged_between(self.kept[i].t, t));
+        match (next, from) {
+            (Some(n), Some(f)) => Some(n.min(f)),
+            (n, f) => n.or(f),
+        }
     }
 
     /// Whether `[a, b)` had readings and every one was left out: the odometer says nothing of its distance (its two
@@ -206,9 +242,10 @@ pub(crate) fn of(e: &Engine, car: CarId, source: Option<SourceFilter>) -> QResul
     let key = crate::memo::key(&format!("{source:?}"));
     e.memo(car, "odometer", crate::memo::On::All, key, || {
         let shown = Shown::new(e, car, source)?;
-        let mut all = Vec::new();
+        let (mut all, mut drives) = (Vec::new(), Vec::new());
         let (mut n, mut logged, mut unlogged) = (0usize, 0.0f64, 0usize);
         each::<Drive>(e, car, 0, u64::MAX, source, &shown, false, |d| {
+            drives.push((d.start_ms, d.distance_km.unwrap_or(0.0)));
             let start = (d.start_ms, d.start_odometer_km, logged, unlogged);
             match d.distance_km {
                 Some(km) => logged += km.max(0.0),
@@ -222,7 +259,7 @@ pub(crate) fn of(e: &Engine, car: CarId, source: Option<SourceFilter>) -> QResul
             n += 1;
             Ok(true)
         })?;
-        Ok(Odometer::clean(all))
+        Ok(Odometer::clean(all).with_drives(drives))
     })
 }
 

@@ -631,6 +631,71 @@ fn a_page_after_a_left_out_friday_and_a_parked_weekend_does_not_count_fridays_km
     assert_eq!((row.distance_km, row.odometer_start_km), (Some(30.0), Some(10_110.0)), "{row:?}");
 }
 
+// Two weeks with a stretch of left-out readings at the end of the first: every period is measured between the
+// odometer at its two bounds, so each week is the sum of its days (a null day counting what its drives logged) and
+// what the car drove that week, in Statistics and in Mileage, whatever the page.
+
+#[test]
+fn a_week_is_the_sum_of_its_days_when_a_left_out_stretch_ends_it() {
+    let k = kit();
+    // 30 km a day from Thursday 1 January to Thursday 8 January from 10,000 km; Saturday's and Sunday's drives read
+    // a wrong 60,000 km
+    let mut drives = Vec::new();
+    let mut o = 10_000.0;
+    for i in 0..8u64 {
+        let t = T0 + i * 24 * H + 8 * H;
+        let read = if i == 2 || i == 3 { 60_000.0 + 30.0 * (i - 2) as f64 } else { o };
+        drives.push(with_odo(live_drive(&k, t, 60, 30.0, None), Some(read), Some(read + 30.0)));
+        o += 30.0;
+    }
+    put_drives(&k, &drives);
+    let monday = T0 + 4 * 24 * H;
+    let span = Period::new(Some(T0), Some(T0 + 8 * 24 * H));
+    let walk = |kind: &str, limit: usize| {
+        let (mut out, mut paging) = (Vec::new(), Paging::first(limit));
+        loop {
+            let s = query::reports::statistics(&k.engine, &[k.car], kind, &span, &paging).unwrap();
+            out.extend(s.items.iter().map(|r| (r.period_start_ms, r.distance_odometer_km, r.distance_logged_km)));
+            match s.next {
+                Some(c) => paging = Paging { limit: Some(limit), after: Some(c) },
+                None => break,
+            }
+        }
+        out.sort_by_key(|x| x.0);
+        out
+    };
+    let miles = |kind: &str, limit: usize| {
+        let (mut out, mut paging) = (Vec::new(), Paging::first(limit));
+        loop {
+            let m = query::reports::mileage(&k.engine, k.car, &span, Some(kind), &paging).unwrap().body;
+            out.extend(m.items.iter().map(|r| (r.period_start_ms, r.distance_km, r.logged_km)));
+            match m.next {
+                Some(c) => paging = Paging { limit: Some(limit), after: Some(c) },
+                None => break,
+            }
+        }
+        out
+    };
+    let in_week = |rows: &[(u64, Option<f64>, f64)], a: u64, b: u64| {
+        rows.iter().filter(|r| (a..b).contains(&r.0)).map(|r| r.1.unwrap_or(r.2)).sum::<f64>()
+    };
+    for (name, days, weeks) in
+        [("Statistics", walk("day", 10), walk("week", 10)), ("Mileage", miles("day", 10), miles("week", 10))]
+    {
+        assert_eq!(days.len(), 8, "{name}: {days:?}");
+        let null: Vec<u64> = days.iter().filter(|r| r.1.is_none()).map(|r| r.0).collect();
+        assert_eq!(null, vec![T0 + 2 * 24 * H, T0 + 3 * 24 * H], "{name}: the weekend's readings were left out");
+        // (the first week from the car's first drive, Thursday morning)
+        let by_week: Vec<_> = weeks.iter().map(|r| (r.0 >= monday, r.1)).collect();
+        assert_eq!(by_week, vec![(false, Some(120.0)), (true, Some(120.0))], "{name}: {weeks:?}");
+        assert_eq!(in_week(&days, T0, monday), 120.0, "{name}: the first week's days {days:?}");
+        assert_eq!(in_week(&days, monday, T0 + 8 * 24 * H), 120.0, "{name}: the second week's days {days:?}");
+        // a page at a time reads the same
+        let paged = if name == "Statistics" { walk("day", 1) } else { miles("day", 1) };
+        assert_eq!(paged, days, "{name}, a day a page");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // A car with no stored rated consumption (none typed, none imported) weighs its drives against the one measured from
 // its own energy and range readings, as the Efficiency page shows it, and says so; with none at all, no efficiency.
