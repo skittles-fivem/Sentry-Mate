@@ -2624,3 +2624,109 @@ fn a_new_log_amid_a_streaming_backlog_is_decoded_within_a_run() {
         }
     });
 }
+
+/// Minute `i` of the logger [`KEY`] in another car (its frames name a VIN another than [`VIN`]'s, so it is left out
+/// as `other_vin`), its sidecar claiming two and a half minutes.
+fn other_car_minute(i: u64) -> (String, Vec<u8>, Vec<u8>) {
+    let (name, log, side) = minute_of(KEY, b"XP7YGCEK0RC000043", i, Minute::Drive);
+    let mut side: serde_json::Value = serde_json::from_slice(&side).unwrap();
+    side["end_wall_ms"] = serde_json::json!(T0_MS + i * 60_000 + 150_000);
+    (name, log, serde_json::to_vec(&side).unwrap())
+}
+
+/// Every stored record of the car's history that its logs make: its days' records (each log's entry but when it was
+/// worked on, and the timeline's cut points), its counts and bounds, its logs as listed, its SMO samples, its
+/// timeline, states, drives and charges.
+fn stored(k: &Kit, car: u32) -> Vec<(String, serde_json::Value)> {
+    let mut out = Vec::new();
+    let mut keys: Vec<String> =
+        k.db.kv().keys("engine").unwrap().into_iter().filter(|x| x.starts_with(&format!("car/{car}/day/"))).collect();
+    keys.sort();
+    for key in keys {
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&k.db.kv().get("engine", &key).unwrap().unwrap()).unwrap();
+        if let Some(logs) = v["logs"].as_object_mut() {
+            for e in logs.values_mut() {
+                e.as_object_mut().unwrap().remove("done_ms");
+            }
+        }
+        out.push((key, v));
+    }
+    let meta: serde_json::Value =
+        serde_json::from_slice(&k.db.kv().get("engine", &format!("car/{car}")).unwrap().unwrap()).unwrap();
+    for f in ["days", "first_ms", "newest_ms", "decoded", "holes", "holes_by"] {
+        out.push((format!("meta.{f}"), meta[f].clone()));
+    }
+    let e = &k.engine;
+    tokio::task::block_in_place(|| {
+        let logs = query::system::logs(e, car, &Period::all(), &Paging::first(500)).unwrap().body.items;
+        let logs = logs
+            .iter()
+            .map(|l| serde_json::json!([l.name, l.decoded, l.samples, l.data_from_ms, l.data_to_ms]))
+            .collect::<Vec<_>>();
+        out.push(("logs".into(), serde_json::Value::Array(logs)));
+        let pts = k.db.read_points::<model::Sample>(car, model::Stream::Smo, 0, u64::MAX / 2).unwrap();
+        out.push(("smo".into(), serde_json::to_value(&pts).unwrap()));
+        let mut rows = serde_json::to_value(
+            query::timeline::timeline(e, car, &Default::default(), &Paging::first(500)).unwrap().body.items,
+        )
+        .unwrap();
+        // (the row still going ends at now, which moves)
+        if let Some(a) = rows.as_array_mut() {
+            a.retain(|r| r["end_ms"].is_u64());
+        }
+        out.push(("timeline".into(), rows));
+        let states = query::timeline::states(e, car, &Period::all(), &Paging::first(500)).unwrap().body.items;
+        let states = states.iter().map(|s| serde_json::json!([s.state, s.start_ms, s.end_ms])).collect::<Vec<_>>();
+        out.push(("states".into(), serde_json::Value::Array(states)));
+        let drives = query::drives::drives(e, car, &Default::default(), &Paging::first(500)).unwrap().body;
+        out.push(("drives".into(), serde_json::to_value(drives).unwrap()));
+        let charges = query::charges::charges(e, &[car], &Default::default(), &Paging::first(500)).unwrap();
+        out.push(("charges".into(), serde_json::to_value(charges).unwrap()));
+    });
+    out
+}
+
+/// A logger's backlog uploaded behind its new logs, new logs coming between the backlog's (the lane works on the new
+/// ones first), some of both left out with a sidecar that claims more than their minute: the car's history is the one
+/// a full rebuild of the same logs, which works on them oldest first, makes, record for record.
+#[test]
+fn a_backlog_worked_on_behind_new_logs_stores_what_a_full_rebuild_does() {
+    rt().block_on(async {
+        let k = kit();
+        for i in 0..6 {
+            send(&k, minute(i, what_of(i))).await;
+        }
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        // (each log's work takes a while, so logs pile up and the lane picks the new ones out of them)
+        e.lane_log_pause_for_tests(10);
+        send(&k, minute(40, Minute::Parked)).await;
+        let fresh = [41u64, 42, 43, 44];
+        for (n, i) in (10u64..=25).enumerate() {
+            let log = if i == 12 || i == 19 { other_car_minute(i) } else { minute(i, Minute::Parked) };
+            send(&k, log).await;
+            if n % 4 == 3 {
+                let f = fresh[n / 4];
+                send(&k, if f == 43 { other_car_minute(f) } else { minute(f, Minute::Parked) }).await;
+            }
+        }
+        e.lane_log_pause_for_tests(0);
+        e.idle().await;
+        assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+        let live = stored(&k, car);
+        let left_out = live.iter().find(|(x, _)| x == "meta.holes").map(|(_, v)| v.clone());
+        assert_eq!(left_out, Some(serde_json::json!(3)), "the other car's logs are left out");
+
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        assert_eq!(full_done(&e).await.status, FullStatus::Done);
+        assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+        let rebuilt = stored(&k, car);
+        let keys = |s: &[(String, serde_json::Value)]| s.iter().map(|(x, _)| x.clone()).collect::<Vec<_>>();
+        assert_eq!(keys(&live), keys(&rebuilt));
+        for ((key, a), (_, b)) in live.iter().zip(&rebuilt) {
+            assert_eq!(a, b, "{key} differs from a full rebuild's");
+        }
+    });
+}

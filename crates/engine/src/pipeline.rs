@@ -74,22 +74,21 @@ pub(crate) fn fresh_but_rules(e: &LogEntry, r: &ingest::judge::Record, profile: 
 /// How far before its name's start a left-out log's hole may begin, and how long after it it may end. A log holds a
 /// minute of frames (frames queued before it opened come a few seconds early); its sidecar's span is not signed.
 pub(crate) const HOLE_BEFORE_MS: u64 = 60_000;
-pub(crate) const HOLE_AFTER_MS: u64 = 3 * 60_000;
+pub(crate) const HOLE_AFTER_MS: u64 = 60_000;
 
-/// Where a log's data goes when it was left out: the span its sidecar names (not signed, so held to a few minutes
-/// around its name's start), else a minute from its name's start; never past `newest` (the car's newest data) beyond
-/// its own minute. A forged sidecar can't turn days of the car's history unknown.
-pub(crate) fn side_span(side: &serde_json::Value, start: u64, newest: Option<u64>) -> (u64, u64) {
+/// Where a log's data goes when it was left out: the span its sidecar names (not signed, so held to its name's minute
+/// and the few seconds before it), else its name's minute. A forged sidecar can't turn days of the car's history
+/// unknown. The span is the log's own alone, never bounded by the car's other data (its newest when the log is worked
+/// on), so a log worked on after newer ones (a logger's backlog behind its new logs) gets the span a full rebuild,
+/// which works on a car's logs oldest first, gives it.
+pub(crate) fn side_span(side: &serde_json::Value, start: u64) -> (u64, u64) {
     let f = timeline::LogFacts::from_sidecar(side);
-    let minute = start.saturating_add(60_000);
-    let (a, b) = if f.start_ms > 0 && f.end_ms > f.start_ms {
+    if f.start_ms > 0 && f.end_ms > f.start_ms {
         let a = f.start_ms.clamp(start.saturating_sub(HOLE_BEFORE_MS), start);
         (a, f.end_ms.clamp(a.saturating_add(1), start.saturating_add(HOLE_AFTER_MS)))
     } else {
-        (start, minute)
-    };
-    let cap = newest.map_or(b, |n| n.max(minute));
-    (a, b.min(cap).max(a.saturating_add(1)))
+        (start, start.saturating_add(60_000))
+    }
 }
 
 /// How a log ranks as the one source of a span its key shares with another key's (lower first): the car's preferred
@@ -872,7 +871,7 @@ impl Engine {
                             tracing::warn!(
                                 "car {car}: log {name} names another car's VIN than the car's; it is left out"
                             );
-                            let (a, b) = side_span(&side, start, records::meta(db, car)?.newest_ms);
+                            let (a, b) = side_span(&side, start);
                             Outcome::Hole { from_ms: a, to_ms: b, reason: "other_vin".into() }
                         }
                         Ok(r) => {
@@ -913,7 +912,7 @@ impl Engine {
         } else {
             let side: serde_json::Value =
                 read(&format!("{name}.json"))?.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-            let (a, b) = side_span(&side, start, records::meta(db, car)?.newest_ms);
+            let (a, b) = side_span(&side, start);
             Outcome::Hole { from_ms: a, to_ms: b, reason: "failed_check".into() }
         };
         // a log whose data was used before and is not now: its samples go, and the other logs' that share its
