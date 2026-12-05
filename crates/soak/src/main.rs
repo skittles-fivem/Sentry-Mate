@@ -29,6 +29,9 @@
 //!   time (when the bridge sends it), whether the server is slow to take it or to show it, is a STALL: `/system/health`
 //!   (what holds each car, the live stats), the car's REST Now and health, the full rebuild, the chaos running and
 //!   the server's log are written to a report of its own at once;
+//! - with `--return-after-mins N`, one more car comes back from days away N minutes into the run: its bridge sends
+//!   its `--history-days` of logs all at once while every other car is measured, and the report says how long the
+//!   server took to digest them (`returning_car`; see `returning`);
 //! - with `--browser`, headless Chromium has the Overview of a few cars open and the page's drawing is measured too.
 //!
 //! A summary is printed every minute; `report.json` is written at the end. The exit code is 1 when a stall counts
@@ -47,6 +50,7 @@ mod feed;
 mod http;
 mod live;
 mod mqtt;
+mod returning;
 mod server;
 mod setup;
 mod state;
@@ -102,6 +106,12 @@ struct Opts {
     /// `settle.decoded_per_s`) and the run starts once it has, so this sizes the setup.
     #[arg(long)]
     history_cars: Option<u32>,
+    /// One more car comes back from days away this many minutes into the measured run: its bridge holds back
+    /// `--history-days` of logs and sends them all at once while every other car is measured. The report says how
+    /// long the server took to digest them (`returning_car`); its own logs are measured once they are sent. Without
+    /// this no car comes back in the run.
+    #[arg(long)]
+    return_after_mins: Option<u64>,
     /// Hours of CAN logs the cars past `--history-cars` send before the run.
     #[arg(long, default_value_t = 2.0)]
     other_history_hours: f64,
@@ -222,6 +232,11 @@ async fn run(o: Opts) -> Res<u8> {
     if !bin.exists() {
         return Err(format!("no server binary at {} (build it: cargo build -p sentry-mate; or --bin)", bin.display()));
     }
+    if let Some(m) = o.return_after_mins
+        && (m == 0 || m >= o.minutes)
+    {
+        return Err(format!("--return-after-mins {m} must be at least 1 and under --minutes {}", o.minutes));
+    }
     let out = o.out.clone().unwrap_or_else(|| PathBuf::from(format!("soak-{}-{}", o.seed, now_ms() / 1000)));
     if out.exists() && std::fs::read_dir(&out).map(|mut d| d.next().is_some()).unwrap_or(true) {
         return Err(format!("{} is not empty: give a fresh --out", out.display()));
@@ -273,12 +288,16 @@ async fn run(o: Opts) -> Res<u8> {
             restart_max_ms: o.restart_max_secs * 1000,
         }
     });
-    let pool = feed::Pool::new(&tls, up_port, o.cars as usize + 1);
+    // (an address for each car, the spare bridges' and the car that comes back in the run)
+    let pool = feed::Pool::new(&tls, up_port, o.cars as usize + 2);
 
-    // the cars, from a made-up TeslaMate backup (each a new car), then each car's own upload token
+    // the cars, from a made-up TeslaMate backup (each a new car), then each car's own upload token (and the car that
+    // comes back from days away in the run, one more)
     let t0 = now_ms();
-    let cars = setup::make_cars(&web, &made, o.seed, o.cars, o.setup_import_days, &mut stop_setup).await?;
-    let cars: Vec<String> = cars.into_iter().take(o.cars as usize).collect();
+    let extra = u32::from(o.return_after_mins.is_some());
+    let mut cars = setup::make_cars(&web, &made, o.seed, o.cars + extra, o.setup_import_days, &mut stop_setup).await?;
+    let returning_car = if extra == 1 { cars.get(o.cars as usize).cloned() } else { None };
+    cars.truncate(o.cars as usize);
     say(&format!(
         "{} cars made by importing a made-up TeslaMate backup in {:.1} s: {}",
         cars.len(),
@@ -356,6 +375,39 @@ async fn run(o: Opts) -> Res<u8> {
             stops_after_ms,
         });
     }
+    // the car that comes back from days away in the run: its bridge's scenario starts `--history-days` back, nothing
+    // of it sent until then
+    let returning = match (returning_car, o.return_after_mins) {
+        (Some(car), Some(after)) => {
+            let token = setup::car_token(&web, &car).await?;
+            let start = minute_floor(history_until.saturating_sub((o.history_days * 86_400_000.0) as u64));
+            let days = o.history_days.ceil() as u32 + run_days + 1;
+            let sc = feed::scenario(o.seed, n as u32 + 1, start, days, false);
+            let key = sc.vehicle_key();
+            let logs = tokio::task::spawn_blocking(move || sc.logs()).await.map_err(|e| e.to_string())?;
+            say(&format!(
+                "{car} comes back from days away {after} min into the run: {} days of logs held back",
+                o.history_days
+            ));
+            let bridge = feed::Bridge {
+                car,
+                token,
+                logs: Some(logs),
+                first: None,
+                up: pool.for_car(n + 1),
+                stops_after_ms: None,
+            };
+            Some(returning::Returning {
+                bridge,
+                key,
+                after: Duration::from_secs(after * 60),
+                cars: o.cars,
+                digest_limit: Duration::from_secs(o.settle_mins * 60),
+            })
+        }
+        (None, Some(_)) => return Err("the backup made no car for the one that comes back from days away".into()),
+        _ => None,
+    };
     let tokens: Vec<String> = bridges.iter().map(|b| b.token.clone()).collect();
     say(&format!(
         "upload tokens made on each car's page; {n_live} cars also stream live, {n_full} at the car's own rates"
@@ -414,10 +466,14 @@ async fn run(o: Opts) -> Res<u8> {
             took as f64 / 1000.0
         ));
     }
-    let settle = settle(&capture_web, Duration::from_secs(o.settle_mins * 60), o.cars).await;
+    let settle = settle(&capture_web, Duration::from_secs(o.settle_mins * 60), o.cars, "the history", true).await;
 
     let live_from_ms = now_ms();
     live_from.store(live_from_ms, std::sync::atomic::Ordering::Relaxed);
+    if let Some(r) = returning {
+        // (its own clock: it counts from when the car's backlog is sent)
+        tasks.spawn(returning::run(r, capture_web.clone(), s.clone(), stop.clone()));
+    }
     tasks.spawn(watch::events(web.clone(), s.clone(), stop.clone()));
     tasks.spawn(watch::overview(web.clone(), s.clone(), stop.clone()));
     tasks.spawn(watch::full_rebuild(web.clone(), s.clone(), stop.clone()));
@@ -593,7 +649,8 @@ fn queued_total(v: &Value) -> u64 {
 
 /// Waits (at most `limit`) for the server to have nothing queued twice in a row: the history digested. The cars
 /// send their logs as they come meanwhile, so a queue of a log per 16 cars is taken as nothing (their newest logs).
-async fn settle(web: &http::Web, limit: Duration, cars: u32) -> Settle {
+/// `what` is what was sent (it says so in the log), `before_run` whether the measured run waits for it.
+async fn settle(web: &http::Web, limit: Duration, cars: u32, what: &str, before_run: bool) -> Settle {
     let t0 = tokio::time::Instant::now();
     let idle_at = u64::from(cars / 16);
     let mut quiet = 0;
@@ -651,19 +708,19 @@ async fn settle(web: &http::Web, limit: Duration, cars: u32) -> Settle {
     out.took_ms = t0.elapsed().as_millis() as u64;
     if out.settled {
         say(&format!(
-            "the server digested the history in {:.0} s more ({} logs, {:.1} a second)",
+            "the server digested {what} in {:.0} s more ({} logs, {:.1} a second)",
             out.took_ms as f64 / 1000.0,
             out.decoded,
             out.decoded_per_s
         ));
     } else {
         say(&format!(
-            "the server still had {} queued after {} s ({} logs decoded meanwhile, {:.1} a second): starting all the \
-             same, and the run fails its checks",
+            "the server still had {} queued after {} s ({} logs decoded meanwhile, {:.1} a second){}",
             queued_total(&out.queued),
             limit.as_secs(),
             out.decoded,
-            out.decoded_per_s
+            out.decoded_per_s,
+            if before_run { ": starting all the same, and the run fails its checks" } else { "" }
         ));
     }
     out
@@ -774,6 +831,9 @@ fn final_report(
                 run.settle.decoded_per_s
             ));
         }
+        if let Some(f) = returning::failure(&sh.returning, o.return_after_mins.is_some()) {
+            failures.push(f);
+        }
         if run.final_stop_needed_kill {
             failures.push(format!(
                 "the run's last stop: SIGTERM did not stop the server in 120 s (killed after {:.0} s)",
@@ -786,14 +846,15 @@ fn final_report(
             .map(|t| {
                 let (mut l, mut u, mut p) = (t.lat.clone(), t.upload_lat.clone(), t.page_lat.clone());
                 let until = t.logger_stopped_ms.unwrap_or(run.end_ms);
-                let expected = until.saturating_sub(run.live_from_ms) / 60_000;
+                let from = t.measured_from_ms.max(run.live_from_ms);
+                let expected = until.saturating_sub(from) / 60_000;
                 let share = if expected == 0 { 100.0 } else { t.posted as f64 * 100.0 / expected as f64 };
                 // the longest time without a log taken, the run's start and end (or the logger's stop) included
                 let mut gaps = vec![(t.max_gap_end_ms.saturating_sub(t.max_gap_ms), t.max_gap_end_ms)];
                 if t.last_ack_ms > 0 {
                     gaps.push((t.last_ack_ms, until));
                 } else {
-                    gaps.push((run.live_from_ms, until));
+                    gaps.push((from, until));
                 }
                 let (gap_from, gap_to) = gaps.into_iter().max_by_key(|(a, b)| b.saturating_sub(*a)).unwrap_or((0, 0));
                 let gap = gap_to.saturating_sub(gap_from);
@@ -879,7 +940,7 @@ fn final_report(
             0
         };
         let summary = json!({
-            "cars": cars.len(), "minutes": o.minutes, "seed": o.seed, "threshold_ms": threshold,
+            "cars": cars.len(), "returned_car_digest": sh.returning["digest"], "minutes": o.minutes, "seed": o.seed, "threshold_ms": threshold,
             "exit_code": code,
             "settle": { "settled": run.settle.settled, "took_ms": run.settle.took_ms, "queued": run.settle.queued,
                         "logs_decoded": run.settle.decoded, "decoded_per_s": (run.settle.decoded_per_s * 10.0).round() / 10.0 },
@@ -911,6 +972,7 @@ fn final_report(
             "actions": actions,
             "restarts": sh.restarts.iter().map(|r| r.json(rules.restart_max_ms)).collect::<Vec<_>>(),
             "final_stop": { "ms": run.final_stop_ms, "needed_kill": run.final_stop_needed_kill },
+            "returning_car": sh.returning,
             "stream": { "connects": sh.sse.connects, "drops": sh.sse.drops, "silent_drops": sh.sse.silent_drops,
                         "refused": sh.sse.refused.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<String, Value>>(),
                         "events": sh.sse.events, "now_events": sh.sse.now_events, "last_error": sh.sse.last_error },

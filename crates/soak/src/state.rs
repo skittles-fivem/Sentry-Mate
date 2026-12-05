@@ -54,6 +54,9 @@ pub struct CarTrack {
     pub live: bool,
     /// What else this car is for: `full rate`, `years of API data before its CAN`, `CAN logger stops` (none: a car).
     pub role: Vec<&'static str>,
+    /// Its logs are measured from this time on (0: from the start of the measured run): a car that came back in the
+    /// run is measured once its backlog is sent.
+    pub measured_from_ms: u64,
     pub marks: VecDeque<Mark>,
     pub marks_dropped: u64,
     /// The car's Now as the live stream built it (its first `now` whole, then each delta merged in).
@@ -287,6 +290,8 @@ pub struct Shared {
     pub down_since: Option<u64>,
     /// The restart under way, if any.
     pub open_restart: Option<OpenRestart>,
+    /// The car that came back from days away in the run (`--return-after-mins`): how it went (`null`: none yet).
+    pub returning: Value,
     pub last_up_ms: u64,
     pub sse: SseStats,
     pub stalls: Vec<Stall>,
