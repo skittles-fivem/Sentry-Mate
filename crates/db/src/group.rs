@@ -130,6 +130,7 @@ fn share(e: &Error) -> Error {
         Error::Vault(e) => Error::Io(std::io::Error::other(e.to_string())),
         Error::Corrupt(why) => Error::Corrupt(why.clone()),
         Error::Crashed(at) => Error::Crashed(*at),
+        Error::Busy(car) => Error::Busy(*car),
     }
 }
 
