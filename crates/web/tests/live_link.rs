@@ -415,6 +415,20 @@ async fn an_opted_in_cars_now_carries_its_live_stream_to_those_who_see_the_car_o
     let _ = req.await;
 }
 
+/// A sale is saved and answered as such even when the file of the live streams can't be read, and the car's Overview
+/// shows no live stream from then on all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sale_is_answered_as_saved_and_ends_the_cars_overview_stream_when_the_streams_file_cannot_be_read() {
+    let p = port().await;
+    let mut admin = p.s.admin().await;
+    p.engine.set_live_now_cars([p.cars[0]]);
+    std::fs::write(p.s.dir.path().join("data/web/live-streams.sealed"), b"not a sealed file").unwrap();
+    let sold = json!({ "version": 1, "sold": true, "sold_date": "2026-03-14" });
+    let r = admin.patch("/api/v1/cars/c1", sold).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(p.engine.live_now_cars().is_empty());
+}
+
 /// A sold car's Overview shows no live stream: turning it on is `409 car_sold`, and selling a car whose Overview
 /// showed it turns that off (audited), so its `/now` has no live values even while frames still come.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

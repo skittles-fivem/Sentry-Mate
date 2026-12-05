@@ -213,11 +213,18 @@ async fn patch_car(
     let d = done(r)?;
     let target = crate::ctx::target("car", Some(car), "");
     v.audit(&app, "car-changed", Some(&target), &format!("Changed {what}.")).await?;
-    // a sold car is not read: its Overview no longer shows its live stream
-    if sale && let Some(name) = app.blocking(move |app| super::live_link::car_sold(app, car)).await? {
-        let summary = format!("Turned the live stream off on the Overview of {name}: the car was marked sold.");
-        let t = format!("live-link:{}", crate::ids::car(car));
-        v.audit(&app, "live-overview-disabled", Some(&t), &summary).await?;
+    // a sold car is not read: its Overview no longer shows its live stream (the sale is saved: a failure here is
+    // logged, not answered)
+    if sale {
+        match app.blocking(move |app| super::live_link::car_sold(app, car)).await {
+            Ok(Some(name)) => {
+                let summary = format!("Turned the live stream off on the Overview of {name}: the car was marked sold.");
+                let t = format!("live-link:{}", crate::ids::car(car));
+                v.audit(&app, "live-overview-disabled", Some(&t), &summary).await?;
+            }
+            Ok(None) => {}
+            Err(err) => tracing::warn!("car {car} sold or not: its Overview's live stream switch: {}", err.message),
+        }
     }
     Ok(axum::Json(serde_json::to_value(d).map_err(ApiError::server)?))
 }

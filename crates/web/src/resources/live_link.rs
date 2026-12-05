@@ -167,7 +167,12 @@ pub fn start(app: &AppState) {
 /// A car was marked sold (or not): a sold car's Overview switch is turned off (it is not read), and the engine told.
 /// Answers the car's name when its switch was on and is now off. Blocking.
 pub fn car_sold(app: &AppState, car: CarId) -> ApiResult<Option<String>> {
-    let sold = app.service::<Engine>().is_ok_and(|e| engine::query::fleet::is_sold(&e, car));
+    let engine = app.service::<Engine>().ok();
+    let sold = engine.as_ref().is_some_and(|e| engine::query::fleet::is_sold(e, car));
+    // (the engine first, in memory: the car shows no live stream even when the file below can't be read)
+    if let Some(e) = engine.as_ref().filter(|e| sold && e.live_now_on(car)) {
+        e.set_live_now_cars(e.live_now_cars().into_iter().filter(|c| *c != car));
+    }
     let id = ids::car(car);
     let mut streams = app.live_streams.streams()?;
     let mut cleared = false;
