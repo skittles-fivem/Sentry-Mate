@@ -468,7 +468,7 @@ impl AppState {
     }
 
     /// [`AppState::blocking`] for work that writes nothing at all, neither the db nor the data folder (the live Now;
-    /// the event stream; the Stream Deck's reads; the overview's and the live streams' views): it holds no writer and
+    /// the event stream; the Stream Deck's reads; the overview's view): it holds no writer and
     /// is counted nowhere, a stop waits for none of it, and it runs while the history stops.
     pub async fn blocking_reads<R: Send + 'static>(
         &self,

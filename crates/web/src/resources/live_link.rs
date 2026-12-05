@@ -432,8 +432,10 @@ fn answer(app: &AppState, v: &Viewer) -> ApiResult<Value> {
 
 /// `GET /integrations/live-links`.
 async fn view(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<Json<Value>> {
-    // (it only reads: answered while the history stops, [`AppState::blocking_reads`])
-    app.blocking_reads(move |app| Ok(Json(answer(app, &v)?))).await
+    // (answered while the history stops: it holds no writer of the history. It is counted among the web side's own
+    // writes, [`AppState::blocking_writes`]: reading the switches turns a sold car's Overview switch found on off in
+    // their file, audited, so it never writes after the web side stopped)
+    app.blocking_writes(move |app| Ok(Json(answer(app, &v)?))).await
 }
 
 /// `PATCH /integrations/live-links/{car}` `{ stream, confirm_password?, code? }`: the car's live stream on (the
@@ -561,7 +563,8 @@ async fn overview(app: AppState, v: Viewer, id: CarId, body: &JsonBody) -> ApiRe
         };
         v.audit(&app, code, Some(&format!("{TARGET}:{}", ids::car(id))), &summary).await?;
     }
-    let out = app.blocking_reads(move |app| answer(app, &v)).await?;
+    // (the answer reads the switches, which may turn a sold car's off in their file: a web side's write)
+    let out = app.blocking_writes(move |app| answer(app, &v)).await?;
     Ok(Json(out))
 }
 
