@@ -144,15 +144,17 @@ struct Leading<'a, S: Logged> {
 impl<S: Logged> Drop for Leading<'_, S> {
     fn drop(&mut self) {
         let Some(tail) = self.tail.take() else { return };
-        // (the changes may be on disk all the same; a restart replays whatever the journal holds)
-        let e = Arc::new(poisoned());
-        for o in &self.outcomes {
-            let _ = o.set(Err(e.clone()));
-        }
         let mut w = self.log.writer.lock().unwrap_or_else(PoisonError::into_inner);
         w.lf.put_tail(tail);
         w.writing = false;
         w.break_off();
+        // (failed with the lock held, in the step that breaks the log, as a failed write's are: a caller never finds
+        // one failed and decides from a pending state still holding it; the changes may be on disk all the same, and
+        // a restart replays whatever the journal holds)
+        let e = Arc::new(poisoned());
+        for o in &self.outcomes {
+            let _ = o.set(Err(e.clone()));
+        }
         w.tidy();
         self.log.turn.notify_all();
     }

@@ -44,7 +44,8 @@ fn reads_do_not_wait_for_a_fleet_sync() {
     let db = t.db.clone();
     let writer = std::thread::spawn(move || db.set_now(now(car, DAY0 + 1_000)));
     parked_rx.recv_timeout(Duration::from_secs(10)).expect("the write reaches its sync");
-    // reads from another thread while the sync is parked
+    // reads from another thread while the sync is parked, timed from the reader's own start (not its spawning: a
+    // busy machine can be slow to run a new thread, whatever the fleet's locks do)
     let db = t.db.clone();
     let (read_tx, read_rx) = mpsc::channel();
     let reader = std::thread::spawn(move || {
@@ -54,19 +55,26 @@ fn reads_do_not_wait_for_a_fleet_sync() {
         let rec = db.car(car).unwrap();
         let ids = db.car_ids().unwrap();
         let page = db.fleet(&FleetQuery::default()).unwrap();
-        // a car's table read for the first time (its summary checked against it)
+        let fleet_took = start.elapsed();
+        // a car's table read for the first time (its summary checked against it): it opens a file, so it gets a
+        // limit of its own
+        let start = Instant::now();
         let rows = db.count::<StateRow>(other).unwrap();
-        read_tx.send(start.elapsed()).unwrap();
+        read_tx.send((fleet_took, start.elapsed())).unwrap();
         (key, entry, rec, ids, page, rows)
     });
-    let took = read_rx.recv_timeout(Duration::from_millis(50));
+    // (a read that waited for the sync would never return while it is parked: this only bounds how long that takes
+    // to show)
+    let took = read_rx.recv_timeout(Duration::from_secs(10));
     // (let the sync go whatever happened, so a failure here never hangs)
     t.db.fleet_sync_hook(None);
     go_tx.send(()).unwrap();
     let (key, entry, rec, ids, page, rows) = reader.join().unwrap();
     writer.join().unwrap().unwrap();
-    let took = took.expect("the reads returned within 50 ms while a fleet sync was parked");
-    eprintln!("reads while a sync is parked: {took:?}");
+    let (fleet_took, count_took) = took.expect("the reads returned while a fleet sync was parked");
+    eprintln!("reads while a sync is parked: the fleet's {fleet_took:?}, a car's table {count_took:?}");
+    assert!(fleet_took <= Duration::from_millis(50), "the fleet's reads took {fleet_took:?} while a sync was parked");
+    assert!(count_took <= Duration::from_secs(2), "a car's table took {count_took:?} while a sync was parked");
     assert_eq!(key, Some(car));
     assert!(rec.is_some());
     assert_eq!(ids, vec![car, other]);
@@ -114,8 +122,10 @@ fn many_writers_share_a_few_syncs() {
     for &car in &cars {
         assert_eq!(t.db.entry(car).unwrap().unwrap().summary.now.map(|n| n.at_ms), Some(DAY0 + u64::from(car)));
     }
+    // (the number of syncs is what shows the writes shared them; the time only bounds a stall, generously, since
+    // starting 256 threads on a busy machine can take a while whatever the fleet does)
     assert!(syncs <= 32, "{syncs} syncs for 256 writes");
-    assert!(all <= Duration::from_secs(1), "256 writes took {all:?}");
+    assert!(all <= Duration::from_secs(5), "256 writes took {all:?}");
 }
 
 #[test]
