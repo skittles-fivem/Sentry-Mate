@@ -219,6 +219,29 @@ fn a_car_taken_off_the_overviews_live_stream_has_its_now_sent_at_once_without_li
     });
 }
 
+/// While the stored Now has not caught up (no log yet), the Overview's "since" is when the stream's values began to
+/// say what the car does, not the newest frame: the same at each Now.
+#[test]
+fn the_overviews_since_stays_when_the_stream_changed_what_the_car_does() {
+    rt().block_on(async {
+        let k = kit();
+        let car = api_car(&k, "XP7YGCEK0RG");
+        k.engine.idle().await;
+        k.engine.set_live_now_cars([car]);
+        assert!(k.engine.live_can_open(car).is_some());
+        let t0 = now_ms() - 6_000;
+        let since = |t: u64| {
+            let frames = [live_frame(t, &[("DI_gear", 4.0)]), live_frame(t, &[("DI_vehicleSpeed", 30.0)])];
+            assert!(k.engine.live_can_frames(car, &frames));
+            let n = engine::query::now::shown_view(&k.engine, car).unwrap();
+            assert_eq!((n.state, n.live.map(|l| l.state)), ("driving", Some("live")));
+            n.since_ms
+        };
+        assert_eq!(since(t0), Some(t0));
+        assert_eq!(since(t0 + 5_000), Some(t0), "not the newest frame's time");
+    });
+}
+
 // ---- the live values are never stored: the same data with frames on and off, and a full rebuild, store the same ----
 
 use dbc::{Mux, Profile, Signal};

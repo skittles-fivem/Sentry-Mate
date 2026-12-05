@@ -53,6 +53,9 @@ pub struct LiveCanNow {
     /// When (frame time, ms) the car's own time to full last changed to its value now: the car gives whole minutes,
     /// so the minutes count down from there, not from each newer frame.
     pub time_to_full_since_ms: Option<u64>,
+    /// When (frame time, ms) what the stream says the car does (driving, charging or neither:
+    /// [`crate::query::now::live_doing`]) last changed: the Overview's "since" while the stored Now has not caught up.
+    pub doing_since_ms: Option<u64>,
 }
 
 struct CarLive {
@@ -65,6 +68,8 @@ struct CarLive {
     charging_held: Option<bool>,
     /// The car's own time to full and when it changed to it (frame time, ms).
     time_to_full: Option<(f64, u64)>,
+    /// What the stream says the car does and when it changed to it (frame time, ms).
+    doing: Option<(u8, u64)>,
     newest_us: u64,
     arrived_ms: u64,
     frames: u64,
@@ -141,6 +146,7 @@ impl Engine {
                         gear_held: None,
                         charging_held: None,
                         time_to_full: None,
+                        doing: None,
                         newest_us: 0,
                         arrived_ms: now,
                         frames: 0,
@@ -187,6 +193,11 @@ impl Engine {
                 (Some(m), Some((held, since))) if held == m => Some((held, since)),
                 (Some(m), _) => Some((m, sample.t_ms)),
             };
+            let doing = crate::query::now::live_doing(&sample, c.gear_held, c.charging_held);
+            c.doing = match c.doing {
+                Some((held, since)) if held == doing => Some((held, since)),
+                _ => Some((doing, sample.t_ms)),
+            };
             c.now = Some(sample);
         }
         let _ = self.inner.live_can.tx.send(car);
@@ -211,6 +222,7 @@ impl Engine {
             gear_held: c.gear_held,
             charging_held: c.charging_held,
             time_to_full_since_ms: c.time_to_full.map(|(_, since)| since),
+            doing_since_ms: c.doing.map(|(_, since)| since),
         })
     }
 

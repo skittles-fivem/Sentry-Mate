@@ -1468,6 +1468,20 @@ pub fn with_live(n: &mut NowView, view: &crate::live_can::LiveCanNow, history: O
     with_live_as(n, view, history, now, LiveMode::Deck);
 }
 
+/// What a live view's values say the car does: 1 driving (in D, R or N, or moving), 2 charging, 0 neither (`gear`,
+/// `charging`: the last the stream gave, when the newest values have none).
+pub(crate) fn live_doing(live: &Sample, gear: Option<Gear>, charging: Option<bool>) -> u8 {
+    let gear = live.gear.or(gear);
+    let moving = live.speed_kmh.is_some_and(|v| v.abs() > 1.0);
+    if moving || gear.is_some_and(|g| matches!(g, Gear::D | Gear::R | Gear::N)) {
+        1
+    } else if live.charging.or(charging) == Some(true) {
+        2
+    } else {
+        0
+    }
+}
+
 /// How the live values go over a Now ([`with_live_as`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveMode {
@@ -1537,12 +1551,11 @@ pub fn with_live_as(
     // what the car does
     let gear = live.gear.or(view.gear_held);
     let charging = live.charging.or(view.charging_held);
-    let moving = live.speed_kmh.is_some_and(|v| v.abs() > 1.0);
-    let geared = gear.is_some_and(|g| matches!(g, Gear::D | Gear::R | Gear::N));
+    let doing = live_doing(live, view.gear_held, view.charging_held);
     let was = n.state;
-    let state = if geared || moving {
+    let state = if doing == 1 {
         "driving"
-    } else if charging == Some(true) {
+    } else if doing == 2 {
         "charging"
     } else if (was == "driving" && gear == Some(Gear::P))
         || (was == "charging" && charging == Some(false))
@@ -1554,7 +1567,11 @@ pub fn with_live_as(
     };
     if state != was {
         n.state = state;
-        n.since_ms = Some(t);
+        // (on the Overview, from when the stream's values changed to it: the stored Now catches up only with a log)
+        n.since_ms = match order {
+            Some(_) => Some(view.doing_since_ms.filter(|s| *s <= t).unwrap_or(t)),
+            None => Some(t),
+        };
     }
     n.driving = state == "driving";
     // the charge's figures

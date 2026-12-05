@@ -290,6 +290,7 @@ mod overview_tests {
             gear_held: None,
             charging_held: None,
             time_to_full_since_ms: None,
+            doing_since_ms: None,
         }
     }
 
