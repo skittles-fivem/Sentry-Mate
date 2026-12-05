@@ -3747,6 +3747,58 @@ mod tests {
         r.unwrap();
     }
 
+    /// A live sink that holds nothing (in place of the web side's, so only the side itself holds its state).
+    struct NoLiveSink;
+
+    impl ingest::live::LiveSink for NoLiveSink {
+        fn open_upload(&self, _: &ingest::tokens::Token) -> Result<ingest::live::Opened, ingest::live::Refused> {
+            Err(ingest::live::Refused::Off)
+        }
+        fn frames(&self, _: &str, _: &[logfmt::Frame]) -> bool {
+            false
+        }
+    }
+
+    /// A plain stop (the server's end) with the engine's own work that writes the data folder held past the engine's
+    /// stopping: a drives repair under way then still reads the imports' kept uploads through the web side's state
+    /// (the import replay gives `Some`), as the state is let go only once the engine's stop has run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_plain_stop_keeps_the_web_state_for_a_drives_repair_until_the_engine_is_stopping() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_ctl, d, k) = new_server(dir.path());
+        let net = Net { bind: "127.0.0.1".into(), upload: 0, web: 0 };
+        let gate = gate::Gate::open(&d).unwrap();
+        let claim = web::moving::ClaimKeep::default();
+        let hashing = accounts::Hashing::FAST_FOR_TESTS;
+        let mut inst = start(&d, &k, &gate, &net, &[], &MoveEnv::default(), hashing, &claim).await.unwrap();
+        inst.offer.uploads.set_live_sink(Arc::new(NoLiveSink));
+        let engine = inst.side.engine.as_ref().unwrap().engine.clone();
+        let replay = web::resources::imports::replay(inst.side.app.as_ref().unwrap());
+        writers_idle(&engine).await;
+        let held = engine.hold_writer().unwrap();
+        let (e2, r2) = (engine.clone(), replay.clone());
+        let probe = async move {
+            for _ in 0..600 {
+                if e2.is_stopping() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(e2.is_stopping(), "the engine wasn't told to stop within 12 s");
+            // (the stop waits for the held work meanwhile; what it let go before is gone by now)
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            assert_eq!(e2.writers_running(), 1, "the held work ended");
+            let e3 = e2.clone();
+            tokio::task::spawn_blocking(move || r2.drives(&e3, 1).is_some()).await.unwrap()
+        };
+        let ((_, lingering), seen) = tokio::join!(inst.side.stop(Duration::from_secs(4), IMPORTS_STOP), probe);
+        assert!(seen, "a drives repair once the engine was stopping found the web side's state gone");
+        assert!(lingering.is_some(), "the stop didn't wait for the held work");
+        drop(held);
+        inst.housekeeping.abort();
+        inst.ticker.abort();
+    }
+
     /// A write of the web side under way when a restart stops it (held here) notes a session's use from another
     /// address after the stop closed the writes: the web side's final flush comes after it (the second start reads the
     /// session's journal with it), and the first start's accounts, outliving the second start's opening (a clone of
