@@ -1155,6 +1155,20 @@ impl Engine {
         let gear = merged.gear.filter(|g| *g != model::Gear::P || !older("gear"));
         let charging = merged.charging.filter(|_| !older("charging"));
         let driving = crate::live::drives(gear, merged.speed_kmh, charging);
+        // a P or a charge the speed overruled goes from the stored sample too, so every reader of the Now
+        // ([`model::Now::drives`]) sees the car driving, not one in P or charging with no power
+        if driving {
+            if gear.is_none() && merged.gear.is_some() {
+                merged.gear = None;
+                at.remove("gear");
+                from.remove("gear");
+            }
+            if charging.is_none() && merged.charging == Some(true) {
+                merged.charging = None;
+                at.remove("charging");
+                from.remove("charging");
+            }
+        }
         // the newest word on charging: a value that old charge left must not look current
         let not_charging = driving || merged.charging == Some(false);
         if not_charging {

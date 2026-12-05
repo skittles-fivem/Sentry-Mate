@@ -1704,3 +1704,55 @@ fn a_car_job_and_an_every_car_job_never_run_at_once() {
         assert_eq!((a.done, b.done), (5, 5));
     });
 }
+
+/// What every reader of the car's stored Now says it is doing: the Now page's state, the fleet's, and MQTT's state
+/// and driving topics.
+fn doing_everywhere(k: &Kit, car: u32) -> (String, String, String, String) {
+    let view = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+    let fleet =
+        tokio::task::block_in_place(|| query::fleet::cars(&k.engine, &[car], &Default::default(), &Paging::default()))
+            .unwrap();
+    let stored = k.db.entry(car).unwrap().unwrap().summary.now.expect("a stored Now");
+    let topics = mqtt_topics(&stored);
+    (view.state.to_string(), fleet.items[0].now.state.to_string(), topics["state"].clone(), topics["driving"].clone())
+}
+
+fn driving_everywhere() -> (String, String, String, String) {
+    ("driving".into(), "driving".into(), "driving".into(), "true".into())
+}
+
+/// An input with no gear says the car is charging, then (three minutes on, with nothing said of the charge) that it
+/// moves at 30 km/h: the old charge does not hold a moving car still, and every reader says driving, none charging
+/// with no power. The same for an old P.
+#[test]
+fn a_car_moving_long_after_an_input_said_charging_or_park_is_driving_everywhere() {
+    rt().block_on(async {
+        let k = kit();
+        let car = api_car(&k);
+        let t0 = wall_ms() / 1000 * 1000 - 5 * 60_000;
+        let feed = |t_ms, s: Sample| {
+            k.engine.feed_points(Input::TeslaApi, car, vec![Sample { t_ms, ..s }], Vec::new());
+        };
+        feed(t0, Sample { charging: Some(true), charge_power_kw: Some(7.0), soc: Some(60.0), ..Sample::default() });
+        k.engine.idle().await;
+        feed(t0 + 180_000, Sample { speed_kmh: Some(30.0), ..Sample::default() });
+        k.engine.idle().await;
+        assert_eq!(doing_everywhere(&k, car), driving_everywhere());
+        let stored = k.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+        assert!(stored.driving && stored.sample.charging.is_none(), "{:?}", stored.sample);
+
+        // an old P: the same
+        let k = kit();
+        let car = api_car(&k);
+        let feed = |t_ms, s: Sample| {
+            k.engine.feed_points(Input::TeslaApi, car, vec![Sample { t_ms, ..s }], Vec::new());
+        };
+        feed(t0, Sample { gear: Some(Gear::P), speed_kmh: Some(0.0), ..Sample::default() });
+        k.engine.idle().await;
+        feed(t0 + 180_000, Sample { speed_kmh: Some(30.0), ..Sample::default() });
+        k.engine.idle().await;
+        assert_eq!(doing_everywhere(&k, car), driving_everywhere());
+        let stored = k.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+        assert!(stored.driving && stored.sample.gear.is_none(), "{:?}", stored.sample);
+    });
+}

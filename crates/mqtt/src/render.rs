@@ -439,7 +439,7 @@ fn bool_text(b: bool) -> String {
 
 /// The state Home Assistant shows: what the car is doing, else whether it is awake.
 pub fn car_state(now: &Now) -> &'static str {
-    if now.driving {
+    if now.drives() {
         "driving"
     } else if now.sample.charging == Some(true) {
         "charging"
@@ -474,7 +474,7 @@ pub fn field_payload(layout: &Layout, field: Field, now: &Now, place: Option<&st
     let tire = |i: usize| text(s.tpms_bar[i].map(|v| u.pressure(v)), u.pressure_decimals());
     match field {
         Field::State => Some(car_state(now).to_string()),
-        Field::Driving => Some(bool_text(now.driving)),
+        Field::Driving => Some(bool_text(now.drives())),
         Field::Charging => s.charging.map(bool_text),
         Field::Place => Some(clip(place.unwrap_or_default(), MAX_NAME).to_string()),
         Field::Soc => text(s.car_soc(), 1),
@@ -998,8 +998,15 @@ pub(crate) mod tests {
         assert_eq!(car_state(&n), "online");
         n.sample.charging = Some(true);
         assert_eq!(car_state(&n), "charging");
+        // a Now flagged driving that is in P, or charging with no gear, stands still (the Now page's rule)
         n.driving = true;
+        assert_eq!(car_state(&n), "charging");
+        n.sample.gear = None;
+        assert_eq!(car_state(&n), "charging");
+        assert_eq!(field_payload(&layout(false, Units::default()), Field::Driving, &n, None).as_deref(), Some("false"));
+        n.sample.gear = Some(model::Gear::D);
         assert_eq!(car_state(&n), "driving");
+        assert_eq!(field_payload(&layout(false, Units::default()), Field::Driving, &n, None).as_deref(), Some("true"));
         n = Now { state: Some(State::Asleep), ..Now::default() };
         assert_eq!(car_state(&n), "asleep");
         n.state = None;

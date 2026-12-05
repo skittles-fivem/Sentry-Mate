@@ -1512,6 +1512,21 @@ pub struct Now {
     pub off_can: Box<OffCanNow>,
 }
 
+impl Now {
+    /// Whether the car drives, as every reader of a stored Now takes it (the Now page, the fleet, MQTT, the drive
+    /// going on): the flag the pipeline set, unless the sample says the car stands still: in P, or charging with no
+    /// gear out of P. (The pipeline clears a P or a charge that a moving speed overruled, so the two agree; a Now
+    /// stored before that may still carry one.)
+    pub fn drives(&self) -> bool {
+        self.driving
+            && match self.sample.gear {
+                Some(Gear::D | Gear::R | Gear::N) => true,
+                Some(Gear::P) => false,
+                None => self.sample.charging != Some(true),
+            }
+    }
+}
+
 #[allow(clippy::borrowed_box)]
 fn off_can_empty(o: &Box<OffCanNow>) -> bool {
     o.is_empty()
@@ -1520,6 +1535,23 @@ fn off_can_empty(o: &Box<OffCanNow>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stored Now drives by its flag only where its sample does not say the car stands still.
+    #[test]
+    fn a_now_drives_by_its_flag_unless_in_park_or_charging_with_no_gear() {
+        let n = |driving, gear, charging| Now {
+            driving,
+            sample: Sample { gear, charging, speed_kmh: Some(30.0), ..Sample::default() },
+            ..Now::default()
+        };
+        assert!(n(true, Some(Gear::D), Some(true)).drives());
+        assert!(n(true, Some(Gear::R), None).drives());
+        assert!(n(true, None, None).drives());
+        assert!(n(true, None, Some(false)).drives());
+        assert!(!n(true, Some(Gear::P), None).drives(), "in P");
+        assert!(!n(true, None, Some(true)).drives(), "charging with no gear");
+        assert!(!n(false, Some(Gear::D), None).drives(), "the flag says not");
+    }
 
     /// The per-source, per-input and per-stream lists stay whole as variants are added: every variant once, at its
     /// own index, each input with its own bit (an [`Inputs`] holds 8), and every stream live or imported.

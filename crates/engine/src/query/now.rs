@@ -479,10 +479,10 @@ fn quiet_charging_word(n: &Now, now_ms: u64) -> &'static str {
     if now_ms.saturating_sub(n.at_ms) < timeline::charge_carry_ms(&n.sample) { "charging" } else { "asleep" }
 }
 
-/// Whether a Now shows the car driving ([`crate::live::drives`]): a Now stored before that rule, of a charging car
-/// with no gear out of P that its speed alone made driving, is not driving.
+/// Whether a Now shows the car driving ([`model::Now::drives`]): a Now stored before that rule, in P or charging with
+/// no gear out of P, that its speed alone made driving, is not driving.
 fn drives_now(n: &Now) -> bool {
-    n.driving && (matches!(n.sample.gear, Some(Gear::D | Gear::R | Gear::N)) || n.sample.charging != Some(true))
+    n.drives()
 }
 
 /// The state word of a Now: driving, charging, parked, asleep or unknown.
@@ -1810,6 +1810,18 @@ mod tests {
             source: Source::Live,
             inputs: Default::default(),
         }
+    }
+
+    /// A Now stored before the pipeline cleared a P that a moving speed overruled (flagged driving, in P) is parked,
+    /// not driving; one in D is driving.
+    #[test]
+    fn a_now_stored_as_driving_in_park_is_parked() {
+        let mut n = now(State::Online, Some(Gear::P), Some(30.0));
+        n.driving = true;
+        assert_eq!(state_word(Some(&n)), "parked");
+        assert_eq!(state_word_with(Some(&n), &[]), "parked");
+        n.sample.gear = Some(Gear::D);
+        assert_eq!(state_word(Some(&n)), "driving");
     }
 
     #[test]

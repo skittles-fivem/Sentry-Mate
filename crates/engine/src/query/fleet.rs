@@ -123,7 +123,7 @@ pub fn attention_of(e: &Engine, x: &FleetEntry, meta: &records::CarMeta, now: u6
     if let Some(n) = &x.summary.now {
         let silent = now.saturating_sub(n.at_ms) > STALE_MS;
         let detail = serde_json::json!({ "last_data_ms": n.at_ms });
-        if silent && n.driving {
+        if silent && n.drives() {
             out.push(Noted { code: "stopped_mid_drive", since_ms: Some(n.at_ms), detail });
         } else if silent && n.sample.charging == Some(true) {
             out.push(Noted { code: "stopped_mid_charge", since_ms: Some(n.at_ms), detail });
@@ -210,7 +210,7 @@ pub(crate) fn item(e: &Engine, x: &FleetEntry, now: u64) -> CarItem {
             ideal_range_km: r(s.and_then(|s| s.ideal_range_km), 1),
             place: place.map(|p| PlaceBrief { id: place_ref(p.id), name: p.name.clone() }),
             // (the Now keeps no charge kind or power once the car is not charging, so these are of the newest second)
-            plugged: n.and_then(|n| super::now::plugged_now(&n.sample, n.driving, &|_| n.at_ms, n.at_ms)),
+            plugged: n.and_then(|n| super::now::plugged_now(&n.sample, n.drives(), &|_| n.at_ms, n.at_ms)),
             charge_power_kw: r(s.and_then(|s| s.charge_power_kw), 1),
         },
         attention: Vec::new(),

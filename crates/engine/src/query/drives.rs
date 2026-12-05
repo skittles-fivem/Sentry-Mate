@@ -115,7 +115,7 @@ pub(crate) struct Ctx {
 
 pub(crate) fn ctx(e: &Engine, c: &Car) -> QResult<Ctx> {
     let now_ms = crate::now_ms();
-    let snap = e.db().entry(c.id)?.and_then(|x| x.summary.now).filter(|n| n.driving);
+    let snap = e.db().entry(c.id)?.and_then(|x| x.summary.now).filter(model::Now::drives);
     let newest = snap.as_ref().and_then(|n| {
         e.db()
             .list::<Drive>(c.id, &db::Query { source: Some(Source::Live), ..db::Query::default().limit(1) })
