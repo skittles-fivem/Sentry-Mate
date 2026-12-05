@@ -33,9 +33,16 @@ fn expected(json: &str) -> BTreeMap<String, [f64; 6]> {
     v.into_iter().map(|(k, a)| (k, [a[0], a[1], a[2], a[3], a[4], a[5]])).collect()
 }
 
+/// Signals this decoder's override has and Sentry Six Manager's does not: 0x219's tyre temperatures on pages 0-3
+/// (Sentry's override.dbc gives 0x219 its pressures only, so its expected files never have them). Only allowed as
+/// extra: one of them missing is still a difference.
+const OURS_ONLY: [&str; 4] =
+    ["VCSEC_TPMSTemperature0", "VCSEC_TPMSTemperature1", "VCSEC_TPMSTemperature2", "VCSEC_TPMSTemperature3"];
+
 fn compare(got: &BTreeMap<String, [f64; 6]>, want: &BTreeMap<String, [f64; 6]>) {
     let missing: Vec<_> = want.keys().filter(|k| !got.contains_key(*k)).take(10).collect();
-    let extra: Vec<_> = got.keys().filter(|k| !want.contains_key(*k)).take(10).collect();
+    let extra: Vec<_> =
+        got.keys().filter(|k| !want.contains_key(*k) && !OURS_ONLY.contains(&k.as_str())).take(10).collect();
     assert!(missing.is_empty() && extra.is_empty(), "missing {missing:?}, extra {extra:?}");
     for (k, w) in want {
         assert_eq!(&got[k], w, "{k}: [count, first, last, min, max, sum]");
