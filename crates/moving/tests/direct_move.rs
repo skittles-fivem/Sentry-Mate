@@ -422,11 +422,12 @@ async fn a_run_of_the_move_waits_for_the_claim_begin_is_making() {
     let (_d, data, keys) = empty();
     let c = moving::code::MoveCode::random().unwrap().text().to_string();
     let (d, k, a2) = (data.clone(), keys.clone(), a.clone());
+    // begin's claim gives up after 3 s: a run that waited for it ends no sooner
+    let started = Instant::now();
     let begun = tokio::task::spawn_blocking(move || {
         let mut o = opts();
         o.timeout = Duration::from_secs(3);
-        let r = pull::begin(&d, &k, &a2, &c, &o);
-        (r, Instant::now())
+        pull::begin(&d, &k, &a2, &c, &o)
     });
     let until = Instant::now() + Duration::from_secs(10);
     while !pull::claim_under_way(&data) {
@@ -441,11 +442,11 @@ async fn a_run_of_the_move_waits_for_the_claim_begin_is_making() {
         let r = pull::run(&d, &k, &o);
         (r, Instant::now())
     });
-    let (b, begin_ended) = begun.await.unwrap();
-    assert!(b.unwrap_err().retry);
+    assert!(begun.await.unwrap().unwrap_err().retry);
     let (r, run_ended) = ran.await.unwrap();
     assert_eq!(r.unwrap_err().code, "stopped");
-    assert!(run_ended >= begin_ended, "the run read the state while the claim was under way");
+    let waited = run_ended - started;
+    assert!(waited >= Duration::from_millis(2500), "the run read the state while the claim was under way ({waited:?})");
     assert!(!pull::claim_under_way(&data));
     let log: Vec<String> = pull::log(&data, &keys).into_iter().map(|l| l.text).collect();
     assert_eq!(log.iter().filter(|l| l.starts_with("Moving here from")).count(), 1, "{log:#?}");
