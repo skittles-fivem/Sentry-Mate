@@ -856,17 +856,18 @@ mod tests {
         c.apply("battery_level", "60", 1_000);
         c.apply("charger_voltage", "231", 1_000);
         c.apply("charger_actual_current", "16", 1_000);
-        let s = c.take(1_000, 1_000).unwrap();
+        // (each sample asked for once its burst of topics settled)
+        let s = c.take(1_100, 1_000).unwrap();
         assert_eq!((s.charger_voltage_v, s.charger_current_a), (Some(231.0), Some(16.0)));
         for (t, state) in [(2_000, "online"), (3_000, "asleep"), (4_000, "suspended")] {
             c.apply("state", state, t);
-            let s = c.take(t, 1_000).unwrap();
+            let s = c.take(t + 100, 1_000).unwrap();
             assert_eq!((s.charging, s.charger_voltage_v, s.charger_current_a), (Some(false), Some(0.0), Some(0.0)));
         }
         // offline, or a state word not known: whether it charges is not known, nor its charger's figures
         for (t, state) in [(5_000, "offline"), (6_000, "start")] {
             c.apply("state", state, t);
-            let s = c.take(t, 1_000).unwrap();
+            let s = c.take(t + 100, 1_000).unwrap();
             assert_eq!((s.charger_voltage_v, s.charger_current_a), (None, None), "{state}");
         }
     }
