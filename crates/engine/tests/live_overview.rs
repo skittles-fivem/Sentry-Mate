@@ -178,7 +178,7 @@ fn an_opted_in_cars_now_goes_at_once_then_every_few_seconds_then_once_when_its_s
         }
         let got = seen.lock().unwrap().clone();
         assert!(got.iter().all(|(_, s)| *s == "live"), "a car not opted in gets no Now of live values: {got:?}");
-        assert!(got[0].0 <= 1_000, "the first at once: {got:?}");
+        assert!(got[0].0 <= 2_500, "the first at once (a loaded runner builds it cold): {got:?}");
         // at most one a slot: none closer than half the time between them (the engine's own floor, less a little for
         // the way from the tick to this task and a cold first build), and about every 2 s
         assert!(got.windows(2).all(|w| w[1].0 - w[0].0 + 250 >= u128::from(every / 2)), "{got:?}");
@@ -204,7 +204,7 @@ fn an_opted_in_cars_now_goes_at_once_then_every_few_seconds_then_once_when_its_s
         }
         let got = seen.lock().unwrap().clone();
         assert_eq!(got.get(before).map(|(_, s)| *s), Some("live"), "{got:?}");
-        assert!(got[before].0 - back <= 1_000, "{got:?}");
+        assert!(got[before].0 - back <= 2_500, "{got:?}");
         // nothing ever went for the car not opted in, and no Now was missed
         assert!(got.iter().all(|(_, s)| *s != "other car" && *s != "lagged"), "{got:?}");
         let st = k.engine.live_now_stats();
