@@ -28,6 +28,9 @@ pub const ENGINE_STOP_RESTART: Duration = Duration::from_secs(60);
 pub struct EngineRun {
     pub engine: engine::Engine,
     rt: Option<tokio::runtime::Runtime>,
+    /// [`EngineRun::stop`] ran: its drop then waits for nothing more (a compaction pass still running was waited for
+    /// within the stop's wait, and is the [`Lingering`] it answered).
+    stopped: bool,
     /// (tests: the stop's thread for the runtime's end fails to start)
     #[cfg(test)]
     fail_stop_thread: bool,
@@ -62,6 +65,7 @@ impl EngineRun {
             return Ok(EngineRun {
                 engine,
                 rt: None,
+                stopped: false,
                 #[cfg(test)]
                 fail_stop_thread: false,
             });
@@ -88,6 +92,7 @@ impl EngineRun {
         Ok(EngineRun {
             engine,
             rt: Some(rt),
+            stopped: false,
             #[cfg(test)]
             fail_stop_thread: false,
         })
@@ -109,6 +114,7 @@ impl EngineRun {
     /// wait is in short steps, so a stop left part way (a stop signal meanwhile) holds nothing for longer than one.
     pub async fn stop(&mut self, wait: Duration) -> Option<Lingering> {
         let until = tokio::time::Instant::now() + wait;
+        self.stopped = true;
         // a compaction pass is told to end at its next unit, and not waited for here: it may be waiting for the write
         // gate, which the server's own stop paused. Its thread holds one of the engine's writers, so it is waited for
         // below with the others, within `wait`, and one still running then is said to linger like them (it still
@@ -228,7 +234,14 @@ impl Lingering {
 
 impl Drop for EngineRun {
     fn drop(&mut self) {
-        self.engine.compact_stop();
+        if self.stopped {
+            // (not joined here: a pass in a long unit would hold the drop, and with it the stop's caller, past the
+            // stop's wait; its thread holds a writer, so the stop waited for it and answered `Lingering` if it still
+            // ran, and whatever changes the data folder next waits for that)
+            self.engine.compact_stop_soon();
+        } else {
+            self.engine.compact_stop();
+        }
         self.engine.stopping();
         if let Some(rt) = self.rt.take() {
             rt.shutdown_background();
@@ -644,6 +657,72 @@ mod tests {
         let _ = tx.send(());
         tokio::time::timeout(Duration::from_secs(30), lingering.wait("test")).await.unwrap();
         assert_eq!(run.engine.writers_running(), 0);
+    }
+
+    /// A compaction step whose one unit runs until `release` says so (or 30 s), saying when it began.
+    struct LongUnit {
+        dir: std::path::PathBuf,
+        began: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl engine::compact::Step for LongUnit {
+        fn name(&self) -> &'static str {
+            "long"
+        }
+
+        fn dir(&self) -> std::path::PathBuf {
+            self.dir.clone()
+        }
+
+        fn pending(&self) -> u64 {
+            1
+        }
+
+        fn run(&self, next: &dyn Fn() -> bool, done: &dyn Fn()) -> engine::compact::StepDone {
+            let _ = self.began.lock().unwrap().send(());
+            let _ = self.release.lock().unwrap().recv_timeout(Duration::from_secs(30));
+            done();
+            let stopped = next();
+            engine::compact::StepDone { units: 1, stopped, problems: Vec::new() }
+        }
+    }
+
+    /// A compaction pass in a unit that outlasts the stop's wait: the stop, and the drop of the run that follows it,
+    /// end within that wait (the drop never joins the pass), saying it lingers; [`Lingering::wait`] then waits for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_during_a_long_compaction_unit_ends_within_its_wait_and_says_it_lingers() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = engine_run(dir.path());
+        writers_idle(&run).await;
+        let theirs = dir.path().join("data").join("long");
+        std::fs::create_dir_all(&theirs).unwrap();
+        let (began_tx, began) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        run.engine.compact_step(Arc::new(LongUnit {
+            dir: theirs,
+            began: std::sync::Mutex::new(began_tx),
+            release: std::sync::Mutex::new(release_rx),
+        }));
+        run.engine.compact_start(false).unwrap();
+        let began = tokio::task::spawn_blocking(move || began.recv_timeout(Duration::from_secs(60))).await.unwrap();
+        assert!(began.is_ok(), "the compaction step never began");
+        let engine = run.engine.clone();
+        let wait = Duration::from_secs(1);
+        let stop = tokio::spawn(async move {
+            let mut run = run;
+            let t = std::time::Instant::now();
+            let lingering = run.stop(wait).await;
+            drop(run);
+            (lingering, t.elapsed())
+        });
+        let (lingering, took) = tokio::time::timeout(Duration::from_secs(60), stop).await.unwrap().unwrap();
+        assert!(took < wait + Duration::from_secs(1), "the stop and its drop took {took:?}");
+        let lingering = lingering.expect("the pass still ran: not told of");
+        assert_eq!(engine.writers_running(), 1, "the pass ended before its unit did");
+        let _ = release.send(());
+        tokio::time::timeout(Duration::from_secs(30), lingering.wait("test")).await.unwrap();
+        assert_eq!(engine.writers_running(), 0);
     }
 
     /// With no thread for the runtime's end, a stop still stops the runtime (without waiting for its work) rather than

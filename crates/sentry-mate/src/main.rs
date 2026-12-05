@@ -3502,6 +3502,117 @@ mod tests {
         assert_eq!(engine.writers_running(), 0, "the engine's background threads still ran after the stop");
     }
 
+    /// A compaction step whose one unit runs until `release` says so (or 90 s), saying when it began. The unit holds
+    /// the data folder's gate, as a real one does.
+    struct LongUnit {
+        dir: std::path::PathBuf,
+        began: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl engine::compact::Step for LongUnit {
+        fn name(&self) -> &'static str {
+            "long"
+        }
+
+        fn dir(&self) -> std::path::PathBuf {
+            self.dir.clone()
+        }
+
+        fn pending(&self) -> u64 {
+            1
+        }
+
+        fn run(&self, next: &dyn Fn() -> bool, done: &dyn Fn()) -> engine::compact::StepDone {
+            let _ = self.began.lock().unwrap().send(());
+            let _ = self.release.lock().unwrap().recv_timeout(Duration::from_secs(90));
+            done();
+            let stopped = next();
+            engine::compact::StepDone { units: 1, stopped, problems: Vec::new() }
+        }
+    }
+
+    /// The first start's engine, once a compaction pass of a [`LongUnit`] (released by the sender answered) began.
+    async fn long_unit_under_way(ctl: &Control, d: &Path) -> (engine::Engine, std::sync::mpsc::Sender<()>) {
+        let theirs = d.join("web").join("long");
+        std::fs::create_dir_all(&theirs).unwrap();
+        let (engine, _) = first_start(ctl).await;
+        writers_idle(&engine).await;
+        let (began_tx, began) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        engine.compact_step(Arc::new(LongUnit {
+            dir: theirs,
+            began: std::sync::Mutex::new(began_tx),
+            release: std::sync::Mutex::new(release_rx),
+        }));
+        engine.compact_start(false).unwrap();
+        let began = tokio::task::spawn_blocking(move || began.recv_timeout(Duration::from_secs(60))).await.unwrap();
+        assert!(began.is_ok(), "the compaction step never began");
+        (engine, release)
+    }
+
+    /// A stop signal while a compaction pass is in a unit that outlasts the engine's stop wait: the server stops within
+    /// its quiet wait for the gate (the unit holds it) and the engine's stop wait (the drop of the stopped engine never
+    /// joins the pass), the pass still running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_signal_during_a_long_compaction_unit_stops_within_the_engines_stop_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctl, d, k) = new_server(dir.path());
+        let net = Net { bind: "127.0.0.1".into(), upload: 0, web: 0 };
+        let env = MoveEnv::default();
+        let serving = serve(&d, &k, &net, &[], &env, accounts::Hashing::FAST_FOR_TESTS, &ctl);
+        tokio::pin!(serving);
+        let (engine, release) = tokio::select! {
+            r = &mut serving => panic!("the server ended: {r:?}"),
+            u = long_unit_under_way(&ctl, &d) => u,
+        };
+        let t = std::time::Instant::now();
+        ctl.stop.send_replace(true);
+        let r = tokio::time::timeout(Duration::from_secs(60), &mut serving).await;
+        let Ok(r) = r else { panic!("the server still ran 60 s after the stop signal") };
+        r.unwrap();
+        let took = t.elapsed();
+        let most = QUIET_STOP + site::ENGINE_STOP + Duration::from_secs(1);
+        assert!(took < most, "the server stopped {took:?} after the signal");
+        assert_eq!(engine.writers_running(), 1, "the pass ended before its unit did");
+        let _ = release.send(());
+    }
+
+    /// A restart while a compaction pass is in a unit that outlasts the engine's stop wait: the restart's stop says the
+    /// pass lingers and waits for it through [`lingered`] (no start again under it), and a stop signal during that
+    /// wait ends the server within seconds, the pass still running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_restart_during_a_long_compaction_unit_waits_for_it_and_gives_way_to_a_stop_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctl, d, k) = new_server(dir.path());
+        let net = Net { bind: "127.0.0.1".into(), upload: 0, web: 0 };
+        let env = MoveEnv::default();
+        let serving = serve(&d, &k, &net, &[], &env, accounts::Hashing::FAST_FOR_TESTS, &ctl);
+        tokio::pin!(serving);
+        let (engine, release) = tokio::select! {
+            r = &mut serving => panic!("the server ended: {r:?}"),
+            u = async {
+                let u = long_unit_under_way(&ctl, &d).await;
+                ctl.test.restart.notify_one();
+                // past the restart's quiet wait for the gate (the unit holds it) and its stop wait: the pass lingers,
+                // waited for
+                tokio::time::sleep(QUIET_RESTART + site::ENGINE_STOP + Duration::from_secs(3)).await;
+                u
+            } => u,
+        };
+        assert_eq!(ctl.test.starts.borrow().len(), 1, "started again while the compaction pass still ran");
+        assert_eq!(engine.writers_running(), 1, "the pass ended before its unit did");
+        let t = std::time::Instant::now();
+        ctl.stop.send_replace(true);
+        let r = tokio::time::timeout(Duration::from_secs(60), &mut serving).await;
+        let Ok(r) = r else { panic!("the server still ran 60 s after the stop signal") };
+        r.unwrap();
+        let took = t.elapsed();
+        assert!(took < Duration::from_secs(3), "the server stopped {took:?} after the signal");
+        assert_eq!(ctl.test.starts.borrow().len(), 1, "started again while the compaction pass still ran");
+        let _ = release.send(());
+    }
+
     /// The data moves away while the engine's own work that writes the data folder (a full rebuild's worker, held here)
     /// still runs: the web port goes on answering while the move waits for it, the move is told this server stopped
     /// only once it ended, and a stop signal then ends the server within seconds.
