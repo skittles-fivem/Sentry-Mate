@@ -1186,10 +1186,11 @@ fn full_worker_gone(e: &Engine) {
     std::thread::sleep(std::time::Duration::from_millis(200));
 }
 
-/// A normal stop of the server (SIGTERM, `docker stop`) shuts the engine's runtime down while the full rebuild's
-/// worker, a thread of its own, goes on: from then on its questions about the stored logs get no answer. It must not
-/// take "no answer" for "no logs" and switch the car to an empty history: the run is left as it stands, the history
-/// in use is untouched, and the next start carries the run on.
+/// A normal stop of the server (SIGTERM, `docker stop`) tells the engine first, then shuts its runtime down. A full
+/// rebuild asked for after that starts no worker (it writes the data folder by itself, so none starts once the engine
+/// is stopping: the stop's wait for such threads, `Engine::stop_writers`, could no longer wait for it), and so never reads the stored logs with no
+/// runtime to answer: the run is left as it stands, the history in use is untouched, and the next start carries the
+/// run on. (A runtime gone with the engine never told: the next test.)
 #[test]
 fn a_full_rebuild_whose_server_is_stopped_leaves_the_history_and_carries_on_at_the_next_start() {
     let first = rt();
@@ -1207,8 +1208,16 @@ fn a_full_rebuild_whose_server_is_stopped_leaves_the_history_and_carries_on_at_t
     // the stop, as `serve` does it: the engine is told, then its runtime goes
     k.engine.stopping();
     first.shutdown_timeout(std::time::Duration::from_secs(5));
+    let (tx, rx) = std::sync::mpsc::channel();
+    k.engine.full_rebuild_exit_hook(Some(Arc::new(move || {
+        let _ = tx.send(());
+    })));
     k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
-    full_worker_gone(&k.engine);
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_secs(2)).is_err(),
+        "no full rebuild's worker starts once the engine is stopping"
+    );
+    k.engine.full_rebuild_exit_hook(None);
     let cut = k.engine.full_rebuild_status().unwrap().unwrap();
     assert!(cut.running(), "left for the next start: {cut:#?}");
     assert_eq!(rows_of(&k.engine, car), before, "the history in use is as it was");
