@@ -202,25 +202,39 @@ async fn patch_car(
     CarParam(car): CarParam,
     JsonBody(body): JsonBody,
 ) -> ApiResult<axum::Json<Value>> {
-    let sale = body.get("sold").is_some();
-    let (r, what, was_sold) = app
+    let sale = body.get("sold") == Some(&Value::Bool(true));
+    let unsell = body.get("sold") == Some(&Value::Bool(false));
+    let (d, what, unsold_off) = app
         .blocking(move |app| {
             let what = changed(&app.car_name(car), &body);
             let e = app.service::<Engine>()?;
-            let was_sold = q::fleet::is_sold(&e, car);
-            Ok((q::fleet::patch_car(&e, car, &body).map_err(failed)?, what, was_sold))
+            let patch = || {
+                let r = q::fleet::patch_car(&e, car, &body).map_err(failed)?;
+                #[cfg(test)]
+                app.live_streams.car_patched();
+                done(r)
+            };
+            if unsell && q::fleet::is_sold(&e, car) {
+                // (its Overview's live stream switch off first, while the car is still sold, and nothing turns it on
+                // before it is not sold: 503 while that can't be done)
+                let (d, off) = super::live_link::car_unsold(app, car, patch)?;
+                return Ok((d, what, off));
+            }
+            Ok((patch()?, what, None))
         })
         .await?;
-    let d = done(r)?;
     let target = crate::ctx::target("car", Some(car), "");
     v.audit(&app, "car-changed", Some(&target), &format!("Changed {what}.")).await?;
+    let live_target = format!("live-link:{}", crate::ids::car(car));
+    if let Some(summary) = unsold_off {
+        v.audit(&app, "live-overview-disabled", Some(&live_target), &summary).await?;
+    }
     // a sold car is not read: its Overview no longer shows its live stream (the sale is saved: a failure here is
     // logged, not answered)
     if sale {
-        match app.blocking(move |app| super::live_link::car_sold(app, car, was_sold)).await {
+        match app.blocking(move |app| super::live_link::car_sold(app, car)).await {
             Ok(Some(summary)) => {
-                let t = format!("live-link:{}", crate::ids::car(car));
-                v.audit(&app, "live-overview-disabled", Some(&t), &summary).await?;
+                v.audit(&app, "live-overview-disabled", Some(&live_target), &summary).await?;
             }
             Ok(None) => {}
             Err(err) => tracing::warn!("car {car} sold or not: its Overview's live stream switch: {}", err.message),

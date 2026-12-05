@@ -12,7 +12,11 @@ The car's Overview shows its stream (`overview`, `PATCH {overview}`: admin only,
 off, 409 `car_sold` for a sold car, off with the stream and for good when the car is sold, audited `live-overview-enabled` / `-disabled`): its /now and
 `now` events then carry `live` (`{ state: live | stopped, last_frame_ms, arrived_ms, age_s, every_s }`) and, while a
 frame came in the last 10 s, the values the stream carries stamped `smo_live` ("Live stream from the car"), the
-input `smo_live` first. `--live-now live` starts with car c1's stream and Overview switch on and frames coming
+input `smo_live` first. Marking a sold car not sold turns a switch still on from before the sale off first
+(audited); `POST /__dev/live-streams-file` `{ readable }` (the dev server only) stands for the real server's file of the
+switches not being readable: a sale then leaves the switch in it as it was, and marking a sold car not sold is
+`503 streams_unreadable` (with `Retry-After`; the car stays sold); readable again, a sold car's switch still on goes
+off, audited by the server. `--live-now live` starts with car c1's stream and Overview switch on and frames coming
 (the newest 1 to 4 s old); `--live-now stopped` with its newest frame 70 s before the start.
 """
 
@@ -130,13 +134,41 @@ def view(req):
             last, age = _last(req.app, cid, req.now)
             streams.append({"car": {"id": cid, "name": _name(st, cid)}, "since_ms": on["since_ms"],
                             "last_frame_ms": last, "age_ms": age,
-                            "overview": bool(on.get("overview"))})
+                            "overview": bool(on.get("overview")) and not _sold(st, cid)})
     return {"streams": streams}
 
 
 def car_sold(st, account, cid):
     """A car was marked sold: its Overview switch goes off for good (it stays off if the car is not sold again), audited
     `live-overview-disabled`, as the real server's `live_link::car_sold`."""
+    on = _streams(st).get(cid)
+    if not on or not on.get("overview") or _unreadable(st):  # (the file can't be read: it stays as it is)
+        return
+    with st.lock:
+        on["overview"] = False
+        st.rev += 1
+    name = _name(st, cid) or f"car {cid}"
+    st.record(account, "live-overview-disabled", f"live-link:{cid}",
+              f"Turned the live stream off on the Overview of {name}: the car was marked sold.")
+
+
+def _unreadable(st):
+    return bool(getattr(st, "live_streams_unreadable", False))
+
+
+def unsell_check(st):
+    """A sold car about to be marked not sold: `503 streams_unreadable` while the switches' file can't be read, as the
+    real server (its Overview switch must be known to be off before the car is not sold)."""
+    if _unreadable(st):
+        raise ApiError(503, "streams_unreadable",
+                       "The cars' live stream switches can't be read just now, so the car stays marked sold until its "
+                       "Overview's live stream is known to be off. Try again in a moment.",
+                       headers={"Retry-After": "5"})
+
+
+def car_unsold(st, account, cid):
+    """A sold car was marked not sold: a switch still on from before the sale went off first, audited
+    `live-overview-disabled`, as the real server's `live_link::car_unsold`."""
     on = _streams(st).get(cid)
     if not on or not on.get("overview"):
         return
@@ -145,7 +177,33 @@ def car_sold(st, account, cid):
         st.rev += 1
     name = _name(st, cid) or f"car {cid}"
     st.record(account, "live-overview-disabled", f"live-link:{cid}",
-              f"Turned the live stream off on the Overview of {name}: the car was marked sold.")
+              f"Turned the live stream off on the Overview of {name}: it was on from before the car was marked sold.")
+
+
+def dev_streams_file(app, raw):
+    """`POST /__dev/live-streams-file` `{ readable }` (the dev server only, no sign-in): the real server's file of the
+    cars' live stream switches can be read or not. Readable again, a sold car's switch still on goes off (the real
+    server's next read of it), audited by the server."""
+    import json
+    try:
+        body = json.loads(raw or b"{}")
+    except ValueError:
+        raise bad_input({"body": "Not JSON."}) from None
+    readable = body.get("readable") if isinstance(body, dict) else None
+    if not isinstance(readable, bool):
+        raise bad_input({"readable": "Required: true or false."})
+    st = app.store
+    st.live_streams_unreadable = not readable
+    if readable:
+        for cid, on in _order(list(_streams(st).items())):
+            if on.get("overview") and _sold(st, cid):
+                with st.lock:
+                    on["overview"] = False
+                    st.rev += 1
+                name = _name(st, cid) or f"car {cid}"
+                st.record(None, "live-overview-disabled", f"live-link:{cid}",
+                          f"Turned the live stream off on the Overview of {name}: the car was marked sold.")
+    return {"readable": readable}
 
 
 def dev_frame(app, raw):

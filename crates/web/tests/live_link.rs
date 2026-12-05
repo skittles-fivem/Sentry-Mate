@@ -556,3 +556,33 @@ async fn a_sale_the_streams_file_missed_is_audited_when_the_file_turns_the_overv
     let (off, rows) = off_rows(&admin.get("/api/v1/audit?limit=50").await.json());
     assert_eq!(off, 1, "{rows:?}");
 }
+
+/// A sold car is not marked not sold while the file of the live streams can't be read (`503 streams_unreadable`, with
+/// `Retry-After`; the car stays sold): its Overview switch could still be on from before the sale. Once the file reads
+/// again, the same change marks it not sold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn marking_a_sold_car_not_sold_is_refused_while_the_streams_file_cannot_be_read() {
+    let mut p = port().await;
+    let mut admin = p.s.admin().await;
+    let r = admin.patch(&format!("{BASE}/c1"), json!({ "stream": true, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = admin.patch("/api/v1/cars/c1", json!({ "version": 1, "sold": true, "sold_date": "2026-03-14" })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    // a restart (the file not read since), and the file can't be read
+    let (ids, e2) = (p.cars.iter().copied().collect::<std::collections::HashSet<CarId>>(), p.engine.clone());
+    p.s.restart(move |bl| bl.cars(Arc::new(web::FixedCars(ids))).service(Arc::new(e2))).await;
+    let file = p.s.dir.path().join("data/web/live-streams.sealed");
+    let good = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"not a sealed file").unwrap();
+    let mut admin = p.s.sign_in_admin().await;
+    let r = admin.patch("/api/v1/cars/c1", json!({ "version": 2, "sold": false })).await;
+    assert_eq!((r.status, r.code().as_deref()), (503, Some("streams_unreadable")), "{}", r.text());
+    assert!(r.header("retry-after").is_some(), "Retry-After");
+    let car = admin.get("/api/v1/cars/c1").await.json();
+    assert_eq!((car["sold"].clone(), car["version"].clone()), (json!(true), json!(2)), "{car}");
+    // it reads again: the same change goes through
+    std::fs::write(&file, good).unwrap();
+    let r = admin.patch("/api/v1/cars/c1", json!({ "version": 2, "sold": false })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(admin.get("/api/v1/cars/c1").await.json()["sold"], json!(false));
+}

@@ -12,7 +12,9 @@
 //!   turns the Overview's switch off with it. Audited (`live-stream-enabled`, `live-stream-disabled`).
 //! - `PATCH /api/v1/integrations/live-links/{car}` `{ overview }` (admin): the car's Overview shows the stream's values
 //!   over its Now (about every 5 s) or not. Only while the stream is on (`409 live_off`), never for a sold car
-//!   (`409 car_sold`; selling a car turns it off). Audited (`live-overview-enabled`, `live-overview-disabled`).
+//!   (`409 car_sold`; selling a car turns it off, and marking it not sold turns one still on from before the sale off
+//!   first: `503 streams_unreadable` while the file can't be read). Audited (`live-overview-enabled`,
+//!   `live-overview-disabled`).
 //!
 //! What a car streams is kept in memory only ([`engine::live_can`]): never stored. The Stream Deck reads it, and the
 //! car's Overview shows it over the stored Now while its switch is on ([`engine::query::now::shown_view`]).
@@ -109,8 +111,8 @@ pub struct LiveStreams {
     /// writing, and an older one never leaves the set (or the file) holding its list over a newer one. Taken before
     /// the file's list and the set, each only briefly under it. A stream's frames never take it.
     saving: Mutex<()>,
-    /// Cars sold, or just marked not sold, whose Overview switch is still to be turned off in the file (it could not
-    /// be read then): done at the file's next change, before anything reads the switches.
+    /// Cars sold whose Overview switch is still to be turned off in the file (it could not be read then): done at the
+    /// file's next change, before anything reads the switches.
     sold_clear: Mutex<std::collections::HashSet<String>>,
     /// (tests: run inside a save, before the file is written)
     #[cfg(test)]
@@ -118,6 +120,9 @@ pub struct LiveStreams {
     /// (tests: run just before a change of the file waits for the changes before it)
     #[cfg(test)]
     before_saving: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// (tests: run once a change of a car is saved, before anything else of its request)
+    #[cfg(test)]
+    after_car_patch: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl LiveStreams {
@@ -132,6 +137,16 @@ impl LiveStreams {
             before_write: Mutex::new(None),
             #[cfg(test)]
             before_saving: Mutex::new(None),
+            #[cfg(test)]
+            after_car_patch: Mutex::new(None),
+        }
+    }
+
+    /// (tests: the hook of a change of a car saved, when one is set)
+    #[cfg(test)]
+    pub(crate) fn car_patched(&self) {
+        if let Some(f) = { self.after_car_patch.lock().unwrap_or_else(|e| e.into_inner()).take() } {
+            f();
         }
     }
 
@@ -145,8 +160,9 @@ impl LiveStreams {
     /// Overview switch was on and went off with it (they are no longer to be cleared once saved, or found off);
     /// nothing is saved when `f` fails. Blocking.
     fn update<R>(&self, f: impl FnOnce(&mut Vec<On>) -> ApiResult<R>) -> ApiResult<(R, Vec<String>)> {
+        // (the hook taken first: a change meanwhile does not wait for it)
         #[cfg(test)]
-        if let Some(f) = self.before_saving.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(f) = { self.before_saving.lock().unwrap_or_else(|e| e.into_inner()).take() } {
             f();
         }
         let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
@@ -169,12 +185,41 @@ impl LiveStreams {
         Ok((r, cleared))
     }
 
-    /// A car was sold (or marked not sold): its Overview switch off in the file, now, or at the file's next change
+    /// A car was sold: its Overview switch off in the file, now, or at the file's next change
     /// when it can't be read now (`Err`). Answers the cars whose switch was on and went off (this one, and others
     /// still to be cleared).
     fn clear_overview(&self, car: &str) -> ApiResult<Vec<String>> {
         self.sold_clear().insert(car.to_string());
         Ok(self.update(|_| Ok(()))?.1)
+    }
+
+    /// A sold car about to be marked not sold: its Overview switch turned off in the file while the car is still sold,
+    /// then `then` (the change that marks it not sold) run, with no other change of the file in between, so nothing
+    /// turns the switch on before the car is not sold any more, and nothing turns one turned on after that off.
+    /// Answers what `then` did, and whether the switch was on and went off (it stays off when `then` fails: the car is
+    /// still sold). `503 streams_unreadable` when the file can't be read or written, `then` not run: the car stays
+    /// sold until its switch is known to be off in the file. Blocking.
+    fn clear_then<R>(&self, car: &str, then: impl FnOnce() -> ApiResult<R>) -> ApiResult<(ApiResult<R>, bool)> {
+        // (the hook taken first: a change meanwhile does not wait for it)
+        #[cfg(test)]
+        if let Some(f) = { self.before_saving.lock().unwrap_or_else(|e| e.into_inner()).take() } {
+            f();
+        }
+        let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        let unreadable = |err: ApiError| {
+            tracing::warn!("car {car} marked not sold: the live streams' file: {}", err.message);
+            streams_unreadable()
+        };
+        let mut l = self.stream_file.all(&self.vault).map_err(unreadable)?;
+        let cleared = match l.iter_mut().find(|o| o.car == car && o.overview) {
+            Some(o) => {
+                o.overview = false;
+                self.save_locked(l).map_err(unreadable)?;
+                true
+            }
+            None => false,
+        };
+        Ok((then(), cleared))
     }
 
     /// Saves the list, a whole list at a time (a test's).
@@ -318,13 +363,57 @@ pub fn start(app: &AppState) {
     }
 }
 
-/// A car was marked sold (or not; `was_sold`: it was sold before): a sold car's Overview switch is turned off (it is
-/// not read), and the engine told. Answers the words of the audit entry when its switch was on and is now off: in the
-/// engine, or in the file. When the file can't be read, the engine's is off all the same and the file's goes off at
-/// its next read, before anything reads it: logged, not answered. A car marked not sold whose switch is still on in
-/// the file (from before the sale: none is turned on while the car is sold, so one the sale missed, a restart since
-/// having forgotten it) has it turned off too, answered unless the sale already audited it off. Blocking.
-pub fn car_sold(app: &AppState, car: CarId, was_sold: bool) -> ApiResult<Option<String>> {
+/// `503 streams_unreadable`: a sold car is not marked not sold while the live streams' file can't be read.
+fn streams_unreadable() -> ApiError {
+    ApiError::new(
+        503,
+        "streams_unreadable",
+        "The cars' live stream switches can't be read just now, so the car stays marked sold until its Overview's live \
+         stream is known to be off. Try again in a moment.",
+    )
+    .header(http::header::RETRY_AFTER, "5")
+}
+
+/// A sold car marked not sold by `unsell` (the change of the car): its Overview switch turned off in the file first,
+/// while the car is still sold ([`LiveStreams::clear_then`]), so a switch on from before the sale (one the sale missed)
+/// never shows again, and an admin turning it on meanwhile is answered `409 car_sold` (before) or keeps it on (after).
+/// Answers what `unsell` did, and the words of the audit entry when the switch went off with it (when `unsell` fails,
+/// a switch that went off is audited by the server: the car is still sold). `503 streams_unreadable`, nothing
+/// changed, when the file can't be read. Blocking.
+pub fn car_unsold<R>(
+    app: &AppState,
+    car: CarId,
+    unsell: impl FnOnce() -> ApiResult<R>,
+) -> ApiResult<(R, Option<String>)> {
+    let (r, cleared) = app.live_streams.clear_then(&ids::car(car), unsell)?;
+    if cleared {
+        tell_engine(app);
+    }
+    let r = match r {
+        Ok(r) => r,
+        Err(err) => {
+            if cleared {
+                audit_sold_off(app, car);
+            }
+            return Err(err);
+        }
+    };
+    let name = app.car_name(car);
+    Ok((
+        r,
+        (cleared && !off_audited(app, car)).then(|| {
+            format!(
+                "Turned the live stream off on the Overview of {name}: it was on from before the car was marked sold."
+            )
+        }),
+    ))
+}
+
+/// A car was marked sold: its Overview switch is turned off (it is not read), and the engine told. Answers the words
+/// of the audit entry when its switch was on and is now off: in the engine, or in the file. When the file can't be
+/// read, the engine's is off all the same and the file's goes off at its next read, before anything reads it: logged,
+/// not answered. Blocking.
+pub fn car_sold(app: &AppState, car: CarId) -> ApiResult<Option<String>> {
     let engine = app.service::<Engine>().ok();
     let sold = engine.as_ref().is_some_and(|e| engine::query::fleet::is_sold(e, car));
     // (the engine first, in memory: the car shows no live stream even when the file below can't be read)
@@ -335,40 +424,27 @@ pub fn car_sold(app: &AppState, car: CarId, was_sold: bool) -> ApiResult<Option<
         }
         None => false,
     };
+    if !sold {
+        return Ok(None);
+    }
     let id = ids::car(car);
-    let cleared = if sold || was_sold {
-        match app.live_streams.clear_overview(&id) {
-            Ok(cleared) => {
-                // (other cars' still to be cleared: audited as a later read audits them)
-                for other in cleared.iter().filter(|c| **c != id).filter_map(|c| ids::parse_car(c)) {
-                    audit_sold_off(app, other);
-                }
-                cleared.contains(&id)
+    let cleared = match app.live_streams.clear_overview(&id) {
+        Ok(cleared) => {
+            // (other cars' still to be cleared: audited as a later read audits them)
+            for other in cleared.iter().filter(|c| **c != id).filter_map(|c| ids::parse_car(c)) {
+                audit_sold_off(app, other);
             }
-            Err(err) => {
-                tracing::warn!(
-                    "car {car} sold or not: its Overview's live stream switch, off at the next read: {}",
-                    err.message
-                );
-                return Ok(dropped.then(|| sold_off_words(&app.car_name(car))));
-            }
+            cleared.contains(&id)
         }
-    } else {
-        false
+        Err(err) => {
+            tracing::warn!("car {car} sold: its Overview's live stream switch, off at the next read: {}", err.message);
+            return Ok(dropped.then(|| sold_off_words(&app.car_name(car))));
+        }
     };
     if let Err(err) = set_overview_cars(app) {
-        tracing::warn!("car {car} sold or not: the cars' live streams on their Overview: {}", err.message);
+        tracing::warn!("car {car} sold: the cars' live streams on their Overview: {}", err.message);
     }
-    let name = app.car_name(car);
-    Ok(if sold {
-        (dropped || cleared).then(|| sold_off_words(&name))
-    } else {
-        (cleared && !off_audited(app, car)).then(|| {
-            format!(
-                "Turned the live stream off on the Overview of {name}: it was on from before the car was marked sold."
-            )
-        })
-    })
+    Ok((dropped || cleared).then(|| sold_off_words(&app.car_name(car))))
 }
 
 pub fn routes() -> Router<AppState> {
@@ -668,5 +744,84 @@ mod race_tests {
         let of = |car: &str| v["streams"].as_array().unwrap().iter().find(|x| x["car"]["id"] == car).cloned();
         assert_eq!(of("c1").map(|x| x["overview"].clone()), Some(json!(true)), "c1's Overview switch: {v}");
         assert!(of("c2").is_some(), "c2's stream: {v}");
+    }
+
+    /// A server with an engine of one made-up car (c1), its live stream on, and the car marked sold.
+    async fn a_sold_car() -> (TestServer, crate::testkit::Client, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+        let car = model::Car {
+            id: 0,
+            name: "Blue".into(),
+            vehicle_keys: vec!["key-blue".into()],
+            preferred_key: None,
+            vin: None,
+            profile_setting: None,
+            time_zone: "Europe/Amsterdam".into(),
+            time_zone_typed: Some(true),
+            efficiency_wh_km: None,
+            created_ms: 1_790_000_000_000,
+            inputs: Default::default(),
+        };
+        let id = db.create_car(car).unwrap().id;
+        let e = Engine::new(db, ingest::Store::new(data.join("can"), v), engine::Options::default());
+        let ids: std::collections::HashSet<CarId> = [id].into_iter().collect();
+        let s = TestServer::start_with(move |bl| bl.cars(Arc::new(crate::FixedCars(ids))).service(Arc::new(e))).await;
+        let mut admin = s.admin().await;
+        let r = admin.patch(&format!("{BASE}/c1"), json!({ "stream": true, "confirm_password": ADMIN_PASSWORD })).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        let r = admin.patch("/api/v1/cars/c1", json!({ "version": 1, "sold": true, "sold_date": "2026-03-14" })).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        (s, admin, dir)
+    }
+
+    /// An admin turns a sold car's Overview on just as another marks the car not sold, asked once the car's change is
+    /// saved and before the un-sell is answered: it is turned on (the car is not sold), answered so, and left on; or
+    /// answered `409 car_sold` and left off. Never answered as turned on and then turned off by the un-sell.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_overview_turned_on_as_the_car_is_marked_not_sold_is_not_turned_off_by_the_unsell() {
+        let (s, mut admin, _dir) = a_sold_car().await;
+        let ls = &s.app.live_streams;
+        // the un-sell held once its change of the car is saved
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        *ls.after_car_patch.lock().unwrap() = Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            let _ = go_rx.recv_timeout(Duration::from_secs(10));
+        }));
+        let mut a = admin.clone();
+        let unsell =
+            tokio::spawn(async move { a.patch("/api/v1/cars/c1", json!({ "version": 2, "sold": false })).await });
+        told(entered_rx).await;
+        // the switch asked for then, up to where it changes the file (or waits to)
+        let (waits_tx, waits_rx) = mpsc::channel();
+        *ls.before_saving.lock().unwrap() = Some(Box::new(move || waits_tx.send(()).unwrap()));
+        let mut b = admin.clone();
+        let on = tokio::spawn(async move { b.patch(&format!("{BASE}/c1"), json!({ "overview": true })).await });
+        told(waits_rx).await;
+        go_tx.send(()).unwrap();
+        let (u, on) = (unsell.await.unwrap(), on.await.unwrap());
+        assert_eq!(u.status, 200, "{}", u.text());
+        let v = admin.get(BASE).await.json();
+        let shown =
+            v["streams"].as_array().unwrap().iter().find(|x| x["car"]["id"] == "c1").map(|x| x["overview"].clone());
+        if on.status == 200 {
+            assert_eq!(shown, Some(json!(true)), "answered as turned on, and then turned off: {v}");
+        } else {
+            assert_eq!((on.status, on.code().as_deref()), (409, Some("car_sold")), "{}", on.text());
+            assert_eq!(shown, Some(json!(false)), "{v}");
+        }
+        let audit = admin.get("/api/v1/audit?limit=50").await.json();
+        let off = audit["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["action"] == "live-overview-disabled" && e["target"] == "live-link:c1")
+            .count();
+        assert_eq!(off, 0, "nothing on from before the sale went off: {audit}");
     }
 }

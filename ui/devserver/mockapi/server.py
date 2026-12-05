@@ -253,6 +253,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 except ApiError as e:
                     return self.send_error_obj(e)
                 return self.send(200, json_bytes(out), "application/json; charset=utf-8", api=True)
+            if path == "/__dev/live-streams-file":  # the dev server only: the live stream switches' file readable or not
+                if method != "POST":
+                    return self.send(405, b"", None, {"Allow": "POST"}, api=True)
+                try:
+                    out = resources.live_links.dev_streams_file(self.app, self.read_body())
+                except ApiError as e:
+                    return self.send_error_obj(e)
+                return self.send(200, json_bytes(out), "application/json; charset=utf-8", api=True)
             if path.startswith("/api/"):
                 return self.api(method, path, parts.query)
             # a file under a build's address (/_v/<build>/core/app.js): the file of that path now, as the real

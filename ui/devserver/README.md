@@ -79,6 +79,11 @@ arriving `age_ms` ago (default now): the car's entry in `GET /integrations/live-
 `age_ms` (by the server's clock; both null again 10 minutes later or once the stream is turned off). `409 live_off` while
 the car's stream is off (`ui/tools/live-feed.test.js`).
 
+`POST /__dev/live-streams-file` `{ readable }` (the dev server only, no sign-in) stands for the real server's file of the
+cars' live stream switches being unreadable (`false`) or readable again (`true`): while it is not, a sale leaves the
+car's Overview switch as it was and marking a sold car not sold is `503 streams_unreadable` (with `Retry-After`; the car
+stays sold); readable again, a sold car's switch still on goes off, audited by the server.
+
 `POST /integrations/overview/{connection}/clear` starts a connection's counters again from the virtual "now" (its hours
 before count nothing; the problems stay) and is audited, as on the real server (`ui/tools/connections-clear.test.js`).
 

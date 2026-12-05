@@ -111,3 +111,25 @@ class LiveLinks(ServerCase):
         self.assertIs(s["overview"], False)
         self.frame({"car": "c3"})
         self.assertIsNone(self.live_of("c3"))
+
+    def test_10_a_sold_car_is_not_marked_not_sold_while_the_switches_cannot_be_read(self):
+        self.c.json("PATCH", f"{BASE}/c3", {"stream": True, **PASSWORD})
+        self.c.json("PATCH", f"{BASE}/c3", {"overview": True})
+        self.c.json("POST", "/__dev/live-streams-file", {"readable": False})
+        car = self.c.get("/api/v1/cars/c3")
+        self.c.json("PATCH", "/api/v1/cars/c3", {"version": car["version"], "sold": True, "sold_date": "2026-03-14"})
+        car = self.c.get("/api/v1/cars/c3")
+        st, hd, raw = self.c.request("PATCH", "/api/v1/cars/c3", {"version": car["version"], "sold": False})
+        self.assertEqual(st, 503, raw)
+        self.assertIn("streams_unreadable", raw.decode())
+        self.assertIn("retry-after", hd)
+        self.assertIs(self.c.get("/api/v1/cars/c3")["sold"], True)
+        # readable again: the sold car's switch goes off (audited once), and the same change marks it not sold
+        self.c.json("POST", "/__dev/live-streams-file", {"readable": True})
+        self.c.json("PATCH", "/api/v1/cars/c3", {"version": car["version"], "sold": False})
+        self.assertIs(self.c.get("/api/v1/cars/c3")["sold"], False)
+        s = next(x for x in self.c.get(BASE)["streams"] if x["car"]["id"] == "c3")
+        self.assertIs(s["overview"], False)
+        items = self.c.get("/api/v1/audit?limit=100")["items"]
+        off = [a for a in items if (a["action"], a.get("target")) == ("live-overview-disabled", "live-link:c3")]
+        self.assertEqual(len(off), 1, off)

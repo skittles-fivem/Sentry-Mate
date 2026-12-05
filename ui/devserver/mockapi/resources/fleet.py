@@ -573,6 +573,12 @@ def patch_car(req):
         raise bad_input(bad)
     if rule:
         raise invalid(rule)
+    unsell = body.get("sold") is False and bool(meta.get("sold"))
+    if unsell:
+        # (as the real server: its Overview's live stream switch goes off first, while it is still sold; 503 while that
+        # can't be done)
+        from .live_links import unsell_check
+        unsell_check(st)
     with st.lock:
         over = st.car_over.setdefault(cid, {})
         if "name" in body:
@@ -596,6 +602,9 @@ def patch_car(req):
         # (a sold car is not read: its Overview's live stream switch goes off, as on the real server)
         from .live_links import car_sold
         car_sold(st, req.account, cid)
+    if unsell:
+        from .live_links import car_unsold
+        car_unsold(st, req.account, cid)
     if "name" in body:
         req.app.events.publish("fleet", {"car": cid, "change": "renamed", "name": over["name"]}, car=cid)
     if "sold" in body:
