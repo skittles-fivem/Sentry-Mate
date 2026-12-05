@@ -416,6 +416,10 @@ impl Engine {
         // (windows noted and not rebuilt, a log's work or their rebuild failing: the lane tries them again later)
         let mut retry = false;
         while i < batch.len() {
+            // (tests: no more bulk logs let through for now; waited for with the car let go)
+            while bulk && self.inner.lane_bulk_permits.load(Ordering::SeqCst) == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
             // (a live log came meanwhile: before the rest of these bulk ones)
             if i > 0 && bulk && self.lane_has_live(car) {
                 self.lane_unshift(car, batch[i..].to_vec(), true);
@@ -430,6 +434,10 @@ impl Engine {
             let since = std::time::Instant::now();
             let mut spans = Vec::new();
             while let Some(t) = batch.get(i) {
+                // (tests: a bulk log not let through yet: the car let go while the lane waits for it)
+                if bulk && !self.lane_bulk_permit() {
+                    break;
+                }
                 i += 1;
                 started.set(i);
                 match db.car_for_key(&t.key) {
@@ -498,6 +506,22 @@ impl Engine {
             self.lane_retry_later(car);
         }
         Ok(i)
+    }
+
+    /// Takes the leave for one more bulk log ([`Engine::lane_bulk_permits_for_tests`]): false when none is left.
+    fn lane_bulk_permit(&self) -> bool {
+        let permits = &self.inner.lane_bulk_permits;
+        let mut n = permits.load(Ordering::SeqCst);
+        loop {
+            match n {
+                u64::MAX => return true,
+                0 => return false,
+                _ => match permits.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(_) => return true,
+                    Err(now) => n = now,
+                },
+            }
+        }
     }
 
     /// Whether live logs wait in the car's lane.

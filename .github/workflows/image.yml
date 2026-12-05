@@ -140,8 +140,7 @@ jobs:
   # slowest binary 46 s). web's binaries are dealt out to two machines by
   # the times they took (--slow): both build them all, each runs half.
   # The binaries whose tests hold the engine to a wall-clock bar (a car's
-  # Now within 2 s while a full rebuild works, a test-held car lock that must
-  # outlast the logs sent) run alone, after the others (run-tests.py's ALONE),
+  # Now within 2 s while a full rebuild works) run alone, after the others (run-tests.py's ALONE),
   # and engine's two rebuild binaries each on a machine of its own (--only;
   # --skip on the engine part): beside three other binaries on 4 cores
   # live_during_rebuild took 548 s and its bars failed one by one (run
@@ -165,19 +164,23 @@ jobs:
             packages: -p web
             cache: web
             split: --part 2/2 --slow audit_log=60,charges=45,now_timeline=25,missing_logs=23,system=16,log_queries=15,long_series=11,drives_checks=9,auth_attacks=8,imports_teslafi=8
-          # (engine's two rebuild binaries each on a machine of its own, every core theirs: their wall-clock bars)
+          # (engine's two rebuild binaries each on a machine of its own, every core theirs: their wall-clock bars;
+          # 25 minutes, as the binaries run alone take two tests at a time on CI: run-tests.py's ALONE_THREADS)
           - part: engine
             packages: -p synth -p engine -p moving
             cache: engine
             split: --skip live_during_rebuild,full_rebuild_stops
+            minutes: 25
           - part: engine live
             packages: -p synth -p engine -p moving
             cache: engine
             split: --only live_during_rebuild
+            minutes: 25
           - part: engine stops
             packages: -p synth -p engine -p moving
             cache: engine
             split: --only full_rebuild_stops
+            minutes: 25
           - part: import
             packages: -p import -p places -p timeline
           # (sentry-mate's own tests: the rebuild proofs need a machine of their own; accounts beside it, as a

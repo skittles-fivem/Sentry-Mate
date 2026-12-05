@@ -396,6 +396,8 @@ pub(crate) struct Inner {
     pub(crate) lane_panic_on: Mutex<Option<String>>,
     /// Tests: a wait after each log a lane works on, the car held (a decoding that takes a while).
     pub(crate) lane_log_pause_ms: AtomicU64,
+    /// Tests: how many more of a CAN import's bulk logs the lanes may take (`u64::MAX`: no limit).
+    pub(crate) lane_bulk_permits: AtomicU64,
     /// Making a car for a new key, one at a time.
     pub(crate) claim: Mutex<()>,
     /// A change to a car's record (read, changed, written back), one at a time: held only around that, never while
@@ -792,6 +794,7 @@ impl Engine {
                 lane_order: Mutex::new(None),
                 lane_panic_on: Mutex::new(None),
                 lane_log_pause_ms: AtomicU64::new(0),
+                lane_bulk_permits: AtomicU64::new(u64::MAX),
                 claim: Mutex::new(()),
                 car_record: Mutex::new(()),
                 places: RwLock::new(None),
@@ -1687,14 +1690,14 @@ impl Engine {
         self.inner.drop_samples_pause_ms.store(ms, Ordering::SeqCst);
     }
 
-    /// Holds the car's lock for `d` as a long job does, a step of `step` at a time: the lock let go between steps and
-    /// taken again at once, after letting in the live work waiting for it (tests: a job that keeps the car busy, as a
-    /// lock that is not fair lets it).
+    /// Holds the car's lock as a long job does while `go_on()` says so, a step of `step` at a time: the lock let go
+    /// between steps and taken again at once, after letting in the live work waiting for it (tests: a job that keeps
+    /// the car busy, as a lock that is not fair lets it, until the test ends it, never running out before the test is
+    /// done with it however slow the machine).
     #[doc(hidden)]
-    pub fn hold_car_steps_for_tests(&self, car: CarId, d: std::time::Duration, step: std::time::Duration) {
+    pub fn hold_car_steps_while_for_tests(&self, car: CarId, step: std::time::Duration, go_on: impl Fn() -> bool) {
         let l = self.car_lock(car);
-        let end = std::time::Instant::now() + d;
-        while std::time::Instant::now() < end {
+        while go_on() {
             self.let_live_in(car);
             let _hold = self.car_hold(car, &l, "a test's long job");
             std::thread::sleep(step);
@@ -1705,6 +1708,14 @@ impl Engine {
     #[doc(hidden)]
     pub fn lane_log_pause_for_tests(&self, ms: u64) {
         self.inner.lane_log_pause_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// Lets the cars' lanes take only `permits` more of a CAN import's bulk logs (`None`: every one that waits), a
+    /// lane with none left waiting for more with the car let go (tests: an import whose length the test sets, so
+    /// what goes before its end is told by the order of the work, not by how fast the machine is).
+    #[doc(hidden)]
+    pub fn lane_bulk_permits_for_tests(&self, permits: Option<u64>) {
+        self.inner.lane_bulk_permits.store(permits.unwrap_or(u64::MAX), Ordering::SeqCst);
     }
 
     /// Has the car's lane rebuild the windows noted left to rebuild, as a look at its logs during a full rebuild
@@ -1721,7 +1732,8 @@ impl Engine {
         *lock(&self.inner.key_car_fail) = ms;
     }
 
-    /// Makes a full rebuild's decoding wait `ms` after each log (tests: a decoding that takes a while).
+    /// Makes a full rebuild's decoding wait `ms` after each log, a wait under way cut short when set to `0` (tests: a
+    /// decoding that takes a while, or one held until the test lets it go).
     #[doc(hidden)]
     pub fn full_rebuild_log_pause_for_tests(&self, ms: u64) {
         self.inner.full_log_pause_ms.store(ms, Ordering::SeqCst);

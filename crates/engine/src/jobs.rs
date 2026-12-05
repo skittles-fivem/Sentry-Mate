@@ -175,10 +175,12 @@ impl JobState {
         if self.full {
             if let Some(o) = &self.owner {
                 o.full_noted();
-                // (tests: a decoding that takes a while)
-                let pause = o.inner.full_log_pause_ms.load(Ordering::SeqCst);
-                if pause > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(pause));
+                // (tests: a decoding that takes a while; cut short once the test sets the pause to 0, so a long one
+                // lasts until the test lets it go)
+                let pause = std::time::Duration::from_millis(o.inner.full_log_pause_ms.load(Ordering::SeqCst));
+                let began = std::time::Instant::now();
+                while began.elapsed() < pause && o.inner.full_log_pause_ms.load(Ordering::SeqCst) > 0 {
+                    std::thread::sleep((pause - began.elapsed()).min(std::time::Duration::from_millis(5)));
                 }
             }
         } else if done.is_multiple_of(50) || done == total {

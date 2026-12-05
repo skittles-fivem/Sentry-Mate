@@ -725,7 +725,10 @@ fn a_job_holding_the_cars_lock_lets_the_switch_in() {
                 e2.hold_car_lock_for_tests(car, std::time::Duration::from_millis(1500));
             }
         });
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // (the job at work before the run is asked for, however slow the machine)
+        while !e.car_lock_held_for_tests(car) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
         let mut waited_for = None;
         for _ in 0..600_000 {

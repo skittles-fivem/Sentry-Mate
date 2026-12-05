@@ -20,11 +20,14 @@ its seconds; any other counts 3 s), so the parts take about as long on N machine
 package's binaries can be dealt out to machines by name.
 
 The binaries whose tests hold the engine to a wall-clock bar (a car's Now within 2 s while a full rebuild works, a
-test-held car lock that must outlast the logs a test sends, a stop seen within seconds: ALONE, or the names --alone
-gives) never run beside other binaries: they run after the others, one at a time, with every core to themselves. Beside
-three other binaries, each with as many test threads as there are cores, a 4-core runner gave them a quarter of what
-they get alone (live_during_rebuild took 548 s there, 80 to 140 s alone on 4 cores), so their bars failed one by one;
-the bars themselves stay as they are.
+stop seen within seconds: ALONE, or the names --alone gives) never run beside other binaries: they run after the
+others, one at a time, with every core to themselves. Beside three other binaries, each with as many test threads as
+there are cores, a 4-core runner gave them a quarter of what they get alone (live_during_rebuild took 548 s there, 80
+to 140 s alone on 4 cores), so their bars failed one by one; the bars themselves stay as they are. On CI (CI set, as
+GitHub sets it) each runs ALONE_THREADS of its tests at a time rather than one a core: a runner's 4 vCPUs are about
+half as fast as a desktop's cores, and four of these tests at once, each with a full rebuild and an engine's workers
+of its own, still starved one another there (live_during_rebuild alone: 316 s on a runner, 166 s on 4 desktop
+cores). RUST_TEST_THREADS, when set, wins; outside CI libtest's default stays.
 """
 
 import json
@@ -37,6 +40,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 # The test targets with wall-clock bars, run alone (see above).
 ALONE = {"live_during_rebuild", "full_rebuild_stops", "pipeline"}
+# Their tests at a time on CI (see above).
+ALONE_THREADS = 2
 
 
 def main() -> int:
@@ -122,9 +127,14 @@ def main() -> int:
         return name, code, time.monotonic() - t, text
 
     tasks, lone_tasks = [], []
+    lone_threads = os.environ.get("CI") and not os.environ.get("RUST_TEST_THREADS")
     for name, exe, folder, target in sorted(tests):
         env = dict(os.environ, CARGO_MANIFEST_DIR=folder)
-        (lone_tasks if target in alone else tasks).append((name, [exe], folder, env))
+        if target in alone:
+            cmd = [exe, f"--test-threads={ALONE_THREADS}"] if lone_threads else [exe]
+            lone_tasks.append((name, cmd, folder, env))
+        else:
+            tasks.append((name, [exe], folder, env))
     if doc:
         tasks.insert(0, ("doc tests", doc, os.getcwd(), dict(os.environ)))
 
@@ -133,7 +143,7 @@ def main() -> int:
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             yield from _as_done(pool, run, tasks)
         for t in lone_tasks:
-            print(f"{t[0]}: alone", flush=True)
+            print(f"{t[0]}: alone" + (f", {ALONE_THREADS} tests at a time" if lone_threads else ""), flush=True)
             yield run(t)
 
     failed, times = [], []

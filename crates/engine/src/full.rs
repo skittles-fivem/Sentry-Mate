@@ -2005,6 +2005,17 @@ impl Engine {
         std::thread::sleep(d);
     }
 
+    /// Holds the car's lock as [`Self::hold_car_lock_for_tests`] does while `f` runs (tests: a hold the test ends
+    /// itself, `f` returning when it lets the car go, so it never runs out before the test is done with it however
+    /// slow the machine).
+    #[doc(hidden)]
+    pub fn hold_car_lock_while_for_tests(&self, car: CarId, f: impl FnOnce()) {
+        self.let_live_in(car);
+        let l = self.car_lock(car);
+        let _held = lock(&l);
+        f();
+    }
+
     /// Whether the car's lock is held now (by any thread; tests).
     #[doc(hidden)]
     pub fn car_lock_held_for_tests(&self, car: CarId) -> bool {

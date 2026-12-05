@@ -327,6 +327,50 @@ fn at(e: &Engine, phase: Phase) -> bool {
     e.full_rebuild_status().unwrap().is_some_and(|r| r.running() && r.phase == phase)
 }
 
+/// The car's lock held by a thread of its own, as a job's step holds it, until [`CarHeld::release`] (or its drop): a
+/// hold the test ends itself, never one of a set time that runs out while the test still sends its logs, however slow
+/// the machine.
+struct CarHeld {
+    go: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CarHeld {
+    /// Lets the car go, and waits until it is.
+    fn release(mut self) {
+        self.go.take();
+        if let Some(t) = self.thread.take() {
+            tokio::task::block_in_place(|| t.join().unwrap());
+        }
+    }
+}
+
+impl Drop for CarHeld {
+    fn drop(&mut self) {
+        // (the car let go; the thread ends by itself)
+        self.go.take();
+    }
+}
+
+/// Holds the car's lock until the hold returned is let go; returns once the lock is held.
+fn hold_car(e: &Engine, car: u32) -> CarHeld {
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (held, is_held) = std::sync::mpsc::channel::<()>();
+    let thread = {
+        let e = e.clone();
+        std::thread::spawn(move || {
+            e.hold_car_lock_while_for_tests(car, move || {
+                held.send(()).unwrap();
+                // (until the test sends or drops `go`)
+                let _ = wait.recv();
+            });
+        })
+    };
+    tokio::task::block_in_place(|| is_held.recv()).expect("the car's lock was never held");
+    assert!(e.car_lock_held_for_tests(car));
+    CarHeld { go: Some(go), thread: Some(thread) }
+}
+
 /// The SMO samples of the car's first `minutes` minutes: their count, and whether any second is there twice.
 fn samples(k: &Kit, car: u32, minutes: u64) -> (usize, bool) {
     let pts = k.db.read_points::<model::Sample>(car, model::Stream::Smo, T0_MS, T0_MS + minutes * 60_000).unwrap();
@@ -417,7 +461,9 @@ fn log_shows_during_decoding() {
         send_all(&k).await;
         let car = the_car(&k);
         let e = k.engine.clone();
-        e.full_rebuild_log_pause_for_tests(300);
+        // (its first log's decoding lasting until the test lets it go: the phase never ends before the log shows,
+        // however slow the machine)
+        e.full_rebuild_log_pause_for_tests(600_000);
         e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
         at_phase(&e, Phase::Decoding, None);
         sends_and_shows(&k, car, N, &|| at(&e, Phase::Decoding)).await;
@@ -531,13 +577,7 @@ fn switch_carried_on_after_pause_catches_up_before_its_hold() {
         e.full_rebuild_hold_at(Some(Phase::Days));
         e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
         at_phase(&e, Phase::Days, None);
-        let held = {
-            let e = e.clone();
-            std::thread::spawn(move || e.hold_car_lock_for_tests(car, Duration::from_secs(12)))
-        };
-        while !e.car_lock_held_for_tests(car) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let held = hold_car(&e, car);
         e.full_rebuild_hold_at(None);
         tokio::task::block_in_place(|| at_phase(&e, Phase::Switching, Some(SwitchStep::WaitingForLock)));
         e.full_rebuild_when(When::Pause).unwrap();
@@ -551,7 +591,7 @@ fn switch_carried_on_after_pause_catches_up_before_its_hold() {
         assert!(!e.full_rebuild_worker(), "the paused switch still waits for the car");
         let r = e.full_rebuild_status().unwrap().unwrap();
         assert!(r.running() && r.phase == Phase::Switching, "{r:#?}");
-        tokio::task::block_in_place(|| held.join().unwrap());
+        held.release();
         let more = engine::full::CATCH_UP_LAST as u64 + 4;
         for i in N..N + more {
             send(&k, minute(i, Minute::Parked)).await;
@@ -966,20 +1006,13 @@ fn lane_panic_loses_no_other_log() {
         let car = the_car(&k);
         let e = k.engine.clone();
         // (the car held while they come: they wait in its lane, one run)
-        let held = {
-            let e = e.clone();
-            std::thread::spawn(move || e.hold_car_lock_for_tests(car, Duration::from_secs(3)))
-        };
-        while !e.car_lock_held_for_tests(car) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let held = hold_car(&e, car);
         let mut names = Vec::new();
         for i in N..N + 5 {
             names.push(send(&k, minute(i, Minute::Parked)).await);
         }
         e.lane_panic_on_for_tests(Some(names[1].clone()));
-        assert!(e.car_lock_held_for_tests(car), "the car was let go too soon for the test");
-        tokio::task::block_in_place(|| held.join().unwrap());
+        held.release();
         e.idle().await;
         e.lane_panic_on_for_tests(None);
         let got = decoded_names(&e, car);
@@ -1036,18 +1069,11 @@ fn logs_a_restart_left_show_during_full_rebuild() {
         let cut = e.full_rebuild_status().unwrap().unwrap();
         assert!(cut.running() && cut.phase == Phase::Days, "{cut:#?}");
         // (the stopped server's car held: its lane takes none of the logs that come now, as a stop leaves them)
-        let _held = {
-            let e = e.clone();
-            std::thread::spawn(move || e.hold_car_lock_for_tests(car, Duration::from_secs(60)))
-        };
-        while !e.car_lock_held_for_tests(car) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let held = hold_car(&e, car);
         let mut names = Vec::new();
         for i in N..N + 3 {
             names.push(send(&k, minute(i, Minute::Parked)).await);
         }
-        assert!(e.car_lock_held_for_tests(car), "the car was let go too soon for the test");
         let again = Engine::new(k.db.clone(), k.store.clone(), Options { workers: 2, ..Options::default() });
         again.full_rebuild_hold_at(Some(Phase::Days));
         again.start().unwrap();
@@ -1061,6 +1087,7 @@ fn logs_a_restart_left_show_during_full_rebuild() {
             }
         }
         assert!(e.car_lock_held_for_tests(car), "the stopped server's car let go: its lane may have taken them");
+        drop(held);
     });
 }
 
@@ -1119,7 +1146,8 @@ fn key_taken_during_full_rebuild(phase: Phase, to_other: bool) {
         assert!(d > 0 && c > 0, "the key's logs gave the car drives and charges: {d} {c}");
         let e = k.engine.clone();
         if phase == Phase::Decoding {
-            e.full_rebuild_log_pause_for_tests(1_500);
+            // (a decoding held until the test lets it go)
+            e.full_rebuild_log_pause_for_tests(600_000);
         } else {
             e.full_rebuild_hold_at(Some(phase));
         }
@@ -1249,14 +1277,9 @@ fn one_stuck_car_does_not_stall_other_cars() {
         let car_b = k.db.car_for_key(KEY_B).unwrap().expect("a car for the second key");
         assert_ne!(car, car_b);
         let e = k.engine.clone();
-        // the first car held for 20 s, its logs and a build of its API data (the only worker's place) waiting
-        let held = {
-            let e = e.clone();
-            std::thread::spawn(move || e.hold_car_lock_for_tests(car, Duration::from_secs(20)))
-        };
-        while !e.car_lock_held_for_tests(car) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        // the first car held until the other car's log is in, its logs and a build of its API data (the only
+        // worker's place) waiting
+        let held = hold_car(&e, car);
         e.api_build_for_tests(car);
         send(&k, minute(N, Minute::Parked)).await;
         let began = Instant::now();
@@ -1266,7 +1289,7 @@ fn one_stuck_car_does_not_stall_other_cars() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(e.car_lock_held_for_tests(car), "the first car was let go before the other car's log went in");
-        held.join().unwrap();
+        held.release();
         e.idle().await;
         assert_eq!(decoded(&e, car), N as usize + 1);
     });
@@ -1282,10 +1305,16 @@ fn live_log_beats_bulk_import() {
         let car = the_car(&k);
         let e = k.engine.clone();
         let bulk = Judge::new(k.store.clone()).on_judged(e.bulk_listener());
-        // a backlog of 60 older logs from the day before, then a new log; each log's work takes a while (the car
-        // held), so the backlog still waits when the new log comes: the lane works on a log far faster than the test
-        // makes and uploads one, and would else have done them all by then
-        e.lane_log_pause_for_tests(200);
+        // a backlog of 60 older logs from the day before, then a new log. The lane is let take none of the backlog
+        // until the new log waits in it too, then all of it but its last log, which waits for the test: the new log
+        // goes in before that last one or never, so whether it waited for the whole import is told by the order of
+        // the work, never by how fast the machine makes, uploads and works on the logs
+        e.lane_order_keep_for_tests(true);
+        e.lane_bulk_permits_for_tests(Some(0));
+        let in_lane = |e: &Engine, names: &[String]| {
+            let told = e.lane_order_for_tests();
+            names.iter().all(|n| told.contains(n))
+        };
         let old: Vec<String> = {
             let mut v = Vec::new();
             for i in 0..60u64 {
@@ -1297,16 +1326,35 @@ fn live_log_beats_bulk_import() {
             }
             v
         };
-        let began = Instant::now();
+        // (each of them told to the car's lane, none taken)
+        let told = Instant::now();
+        while !in_lane(&e, &old) {
+            assert!(told.elapsed() < Duration::from_secs(60), "the import's logs never reached the car's lane");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let name = send(&k, minute(N, Minute::Parked)).await;
+        while !in_lane(&e, std::slice::from_ref(&name)) {
+            assert!(told.elapsed() < Duration::from_secs(60), "the live log never reached the car's lane");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(decoded_names(&e, car).iter().filter(|n| old.contains(n)).count(), 0, "a log of the import let in");
+        e.lane_bulk_permits_for_tests(Some(old.len() as u64 - 1));
+        let began = Instant::now();
         while !decoded_names(&e, car).contains(&name) {
-            assert!(began.elapsed() < HISTORY_WITHIN, "the live log waited {:?} behind the import", began.elapsed());
+            assert!(
+                began.elapsed() < HISTORY_WITHIN,
+                "the live log waited for the whole import ({:?}, {} of {} imported logs done, the last held back)",
+                began.elapsed(),
+                decoded_names(&e, car).iter().filter(|n| old.contains(n)).count(),
+                old.len()
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let bulk_done = decoded_names(&e, car).iter().filter(|n| old.contains(n)).count();
         eprintln!("the live log went in with {bulk_done} of {} imported logs done", old.len());
         assert!(bulk_done < old.len(), "the live log waited for the whole import");
-        e.lane_log_pause_for_tests(0);
+        e.lane_bulk_permits_for_tests(None);
+        e.lane_order_keep_for_tests(false);
         e.idle().await;
         assert_eq!(decoded_names(&e, car).iter().filter(|n| old.contains(n)).count(), old.len());
     });
@@ -1393,23 +1441,16 @@ fn arrived_not_built_reads_arriving_not_no_log() {
         send_all(&k).await;
         let car = the_car(&k);
         let e = k.engine.clone();
-        let held = {
-            let e = e.clone();
-            std::thread::spawn(move || e.hold_car_lock_for_tests(car, Duration::from_secs(15)))
-        };
-        while !e.car_lock_held_for_tests(car) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let held = hold_car(&e, car);
         // twelve minutes: more than a gap row's least
         for i in N..N + 12 {
             send(&k, minute(i, Minute::Parked)).await;
         }
-        assert!(e.car_lock_held_for_tests(car), "the car was let go too soon for the test");
         for i in [N, N + 6, N + 11] {
             let row = row_over(&e, car, i);
             assert_eq!(row, Some(("gap", Some("arriving"))), "minute {i}: {row:?}");
         }
-        held.join().unwrap();
+        held.release();
         e.idle().await;
         for i in [N, N + 6, N + 11] {
             assert_ne!(row_over(&e, car, i).map(|r| r.0), Some("gap"), "minute {i} once worked on");
@@ -1554,21 +1595,14 @@ fn logs_that_came_while_switch_waited_are_not_decoded_under_its_hold() {
         e.full_rebuild_hold_at(Some(Phase::Days));
         e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
         at_phase(&e, Phase::Days, None);
-        let held = {
-            let e = e.clone();
-            std::thread::spawn(move || e.hold_car_lock_for_tests(car, Duration::from_secs(10)))
-        };
-        while !e.car_lock_held_for_tests(car) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let held = hold_car(&e, car);
         e.full_rebuild_hold_at(None);
         tokio::task::block_in_place(|| at_phase(&e, Phase::Switching, Some(SwitchStep::WaitingForLock)));
         let more = engine::full::CATCH_UP_HELD_MAX as u64 + 5;
         for i in N..N + more {
             send(&k, minute(i, Minute::Parked)).await;
         }
-        assert!(e.car_lock_held_for_tests(car), "the car was let go too soon for the test");
-        tokio::task::block_in_place(|| held.join().unwrap());
+        held.release();
         assert_eq!(full_done(&e).await.status, FullStatus::Done);
         assert_eq!(decoded(&e, car), (N + more) as usize);
         assert!(!samples_twice(&k, car, N + more), "a second twice in the new history");
@@ -1769,13 +1803,7 @@ fn arriving_looks_never_copy_the_keys_whole_books() {
         send_all(&k).await;
         let car = the_car(&k);
         let e = k.engine.clone();
-        let held = {
-            let e = e.clone();
-            std::thread::spawn(move || e.hold_car_lock_for_tests(car, Duration::from_secs(15)))
-        };
-        while !e.car_lock_held_for_tests(car) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let held = hold_car(&e, car);
         // twelve minutes: more than a gap row's least
         for i in N..N + 12 {
             send(&k, minute(i, Minute::Parked)).await;
@@ -1788,10 +1816,9 @@ fn arriving_looks_never_copy_the_keys_whole_books() {
             let row = row_over(&e, car, i - 6);
             assert_eq!(row, Some(("gap", Some("arriving"))), "minute {}: {row:?}", i - 6);
         }
-        assert!(e.car_lock_held_for_tests(car), "the car was let go too soon for the test");
         assert_eq!(e.judge().book_reads(), books, "a look copied a key's whole book");
         assert_eq!(e.judge().judged_since_reads(), reads, "a look read a key's records whole again");
-        tokio::task::block_in_place(|| held.join().unwrap());
+        held.release();
         e.idle().await;
         assert_eq!(decoded(&e, car), N as usize + 17);
     });
@@ -1844,10 +1871,13 @@ fn switch_has_the_car_between_holds_of_a_lane_backlog() {
         e.full_rebuild_since_seed_end_hook(Some(Arc::new(move || {
             *b.lock().unwrap() = Some(be.lane_busy_for_tests(car));
         })));
-        // a backlog of 40 logs, each taking 600 ms in the lane: 24 s of it
+        // a backlog of 40 logs, each taking 600 ms in the lane: 24 s of it, from when the car is let go (held while
+        // they are stored, so the lane begins on them only once all of them wait, however slow the machine)
         e.lane_log_pause_for_tests(600);
+        let held = hold_car(&e, car);
         import_old(&k, 40).await;
-        assert!(e.lane_busy_for_tests(car), "the lane's backlog was done too soon for the test");
+        assert!(e.lane_busy_for_tests(car), "the lane's backlog is not waiting");
+        held.release();
         e.full_rebuild_hold_at(None);
         let began = Instant::now();
         while busy_at_switch.lock().unwrap().is_none() {
@@ -1875,15 +1905,9 @@ fn live_log_goes_before_the_rest_of_a_bulk_run() {
         let e = k.engine.clone();
         e.lane_log_pause_for_tests(500);
         // (the car held while they are stored: the lane's runs are full ones once it has the car)
-        let held = {
-            let e = e.clone();
-            std::thread::spawn(move || e.hold_car_lock_for_tests(car, Duration::from_secs(4)))
-        };
-        while !e.car_lock_held_for_tests(car) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let held = hold_car(&e, car);
         let old = import_old(&k, 40).await;
-        tokio::task::block_in_place(|| held.join().unwrap());
+        held.release();
         // (the lane at work on a run of them: its first run's logs done, the next under way)
         let began = Instant::now();
         while decoded_names(&e, car).iter().filter(|n| old.contains(n)).count() < 2 {
@@ -2051,10 +2075,12 @@ fn key_moved_off_a_busy_car_never_waits_for_its_job() {
         let car_b = k.db.car_for_key(KEY_B).unwrap().expect("a car for the second key");
         assert_ne!(car, car_b);
         let e = k.engine.clone();
+        // (a job on the car until the test ends it)
+        let stop_job = Arc::new(AtomicBool::new(false));
         let job = {
-            let e = e.clone();
+            let (e, stop) = (e.clone(), stop_job.clone());
             std::thread::spawn(move || {
-                e.hold_car_steps_for_tests(car, Duration::from_secs(20), Duration::from_millis(200))
+                e.hold_car_steps_while_for_tests(car, Duration::from_millis(200), || !stop.load(Ordering::SeqCst))
             })
         };
         while !e.car_lock_held_for_tests(car) {
@@ -2079,8 +2105,9 @@ fn key_moved_off_a_busy_car_never_waits_for_its_job() {
             assert!(began.elapsed() < HISTORY_WITHIN, "a new logger's log waited {:?}", began.elapsed());
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(!job.is_finished(), "the job ended too soon for the test");
+        assert!(!job.is_finished(), "the job ended before the test let it go");
         e.drop_samples_pause_for_tests(0);
+        stop_job.store(true, Ordering::SeqCst);
         tokio::task::block_in_place(|| job.join().unwrap());
         tokio::task::block_in_place(|| moved.join().unwrap()).unwrap();
         e.idle().await;
