@@ -383,36 +383,32 @@ test('live events: one shared connection, filtered delivery, backoff, sign-out a
   assert.equal(got[0].id, '17');
   assert.deepEqual(rowsOnly, ['rows']);
 
-  // the connection drops: closed, then tried again after 1 s, 2 s, 4 s ... (random() = 1: the full step)
+  // the connection drops: closed, then tried again within 1-2 s while the outage is young (random() = 1: 2 s)
   es.fire('error');
   assert.ok(es.closed);
-  assert.deepEqual(timers.pending(), [1000]);
-  assert.equal(await timers.runNext(), 1000);
+  assert.deepEqual(timers.pending(), [2000]);
+  assert.equal(await timers.runNext(), 2000);
   assert.equal(FakeEventSource.all.length, 2);
   FakeEventSource.all[1].fire('error');
-  assert.deepEqual(timers.pending(), [2000]);
-  await timers.runNext();
-  FakeEventSource.all[2].fire('open');
-  FakeEventSource.all[2].fire('error');
-  assert.deepEqual(timers.pending(), [1000], 'an open connection resets the backoff');
+  assert.deepEqual(timers.pending(), [2000], 'still a young outage: the same short wait');
 
   // signed out meanwhile: the check before reconnecting sees the 401 and stops trying
   signedIn = false;
   const unauthorized = [];
   api.on('unauthorized', () => unauthorized.push(1));
   await timers.runNext();
-  assert.equal(FakeEventSource.all.length, 3);
+  assert.equal(FakeEventSource.all.length, 2);
   assert.equal(api.eventsState().state, 'signed_out');
   assert.deepEqual(unauthorized, [1]);
   assert.deepEqual(timers.pending(), []);
   signedIn = true;
   api.reconnectEvents();
-  assert.equal(FakeEventSource.all.length, 4);
+  assert.equal(FakeEventSource.all.length, 3);
 
   stopB();
-  assert.equal(FakeEventSource.all[3].closed, false, 'still used by the first caller');
+  assert.equal(FakeEventSource.all[2].closed, false, 'still used by the first caller');
   stopA();
-  assert.equal(FakeEventSource.all[3].closed, true, 'closed when the last caller stops');
+  assert.equal(FakeEventSource.all[2].closed, true, 'closed when the last caller stops');
   assert.equal(api.eventsState().state, 'closed');
   assert.ok(states.includes('open') && states.includes('reconnecting') && states.includes('signed_out'));
 });
@@ -425,6 +421,155 @@ test('live events stop with the page scope', () => {
   assert.equal(FakeEventSource.all.length, 1);
   page.abort();
   assert.equal(FakeEventSource.all[0].closed, true);
+});
+
+// Timers on a made-up clock: advance(ms) runs every timer due by then, in order, and lets each one's promise end.
+function virtualTimers() {
+  let now = 1_800_000_000_000, seq = 0;
+  const q = [];
+  const flush = async () => { for (let i = 0; i < 8; i++) await tick(); };
+  return {
+    now: () => now,
+    setTimeout: (fn, ms) => { const t = { fn, ms, at: now + ms, seq: seq++, done: false }; q.push(t); return t; },
+    clearTimeout: (t) => { if (t) t.done = true; },
+    pending: () => q.filter((t) => !t.done).map((t) => t.ms),
+    async advance(ms) {
+      const end = now + ms;
+      for (;;) {
+        const due = q.filter((t) => !t.done && t.at <= end).sort((a, b) => a.at - b.at || a.seq - b.seq)[0];
+        if (!due) break;
+        now = due.at;
+        due.done = true;
+        await due.fn();
+        await flush();
+      }
+      now = end;
+      await flush();
+    },
+  };
+}
+// A client whose /me fails (no answer) until the server is back, with a window and a document to fire at.
+function outageClient({ random = () => 1, meStatus = () => 200 } = {}) {
+  FakeEventSource.all = [];
+  const t = virtualTimers();
+  const server = { upAt: 0, firstOkAt: null, asked: [] };
+  const f = fakeFetch((url) => {
+    server.asked.push(t.now());
+    if (t.now() < server.upAt) throw new TypeError('Failed to fetch');
+    const status = meStatus(t.now());
+    if (status === 200 && server.firstOkAt == null) server.firstOkAt = t.now();
+    return json(status, status === 200 ? { id: 'a1' } : { error: { code: 'busy' } });
+  });
+  const win = new EventTarget();
+  const doc = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+  const api = createClient({
+    fetch: f, EventSource: FakeEventSource, random, localNow: t.now, timeoutMs: 0, retry429Ms: 0,
+    setTimeout: t.setTimeout, clearTimeout: t.clearTimeout, window: win, document: doc,
+  });
+  return { api, t, server, win, doc };
+}
+const lastEs = () => FakeEventSource.all[FakeEventSource.all.length - 1];
+
+test('live events after a 31 s server restart: connected within 2 s of the server answering again', async () => {
+  const { api, t, server } = outageClient();
+  api.events(() => {});
+  lastEs().fire('open');
+  await t.advance(5000);
+  // the server restarts: the stream drops, and /me gets no answer for 31.5 s
+  server.upAt = t.now() + 31_500;
+  lastEs().fire('error');
+  let reconnectedAt = null;
+  for (let i = 0; i < 1200 && reconnectedAt == null; i++) {
+    await t.advance(100);
+    if (FakeEventSource.all.length > 1) reconnectedAt = t.now();
+  }
+  assert.ok(server.firstOkAt != null, '/me answered');
+  assert.ok(reconnectedAt != null, 'a new connection was made');
+  assert.ok(server.firstOkAt - server.upAt <= 2000, `/me asked again within 2 s of the server being back (${server.firstOkAt - server.upAt} ms)`);
+  assert.ok(reconnectedAt - server.firstOkAt <= 2000, `connected within 2 s of /me answering (${reconnectedAt - server.firstOkAt} ms)`);
+  assert.equal(api.eventsState().failures, 0, 'failures reset as soon as /me answers');
+  // while the server was away it was asked about every 1-2 s, not after 16 or 32 s
+  const gaps = server.asked.slice(1).map((x, i) => x - server.asked[i]);
+  assert.ok(gaps.every((g) => g >= 1000 && g <= 2000), `gaps ${gaps}`);
+  lastEs().fire('open');
+  assert.equal(api.eventsState().state, 'open');
+});
+
+test('live events: a long outage backs off, and so does a /me that answers 503', async () => {
+  const { api, t, server } = outageClient();
+  api.events(() => {});
+  lastEs().fire('open');
+  server.upAt = t.now() + 10 * 60_000;
+  lastEs().fire('error');
+  await t.advance(60_000);
+  // past the first minute the waits double (2 s, 4 s ... up to 30 s)
+  const waits = [];
+  for (let i = 0; i < 6; i++) { waits.push(api.eventsState().retryInMs); await t.advance(api.eventsState().retryInMs); }
+  assert.deepEqual(waits, [2000, 4000, 8000, 16000, 30000, 30000]);
+
+  // a server that is up but answers 503 is not asked every second, even early on
+  const busy = outageClient({ meStatus: () => 503 });
+  busy.api.events(() => {});
+  busy.server.upAt = 0;
+  FakeEventSource.all[0].fire('error');
+  const seen = [];
+  for (let i = 0; i < 4; i++) { seen.push(busy.api.eventsState().retryInMs); await busy.t.advance(busy.api.eventsState().retryInMs); }
+  assert.deepEqual(seen, [2000, 2000, 4000, 8000]);
+  assert.equal(FakeEventSource.all.length, 1, 'no connection while /me answers 503');
+});
+
+test('live events: online, the tab shown again and pageshow connect at once instead of waiting', async () => {
+  const { api, t, server, win, doc } = outageClient();
+  api.events(() => {});
+  lastEs().fire('open');
+  server.upAt = t.now() + 10 * 60_000;
+  lastEs().fire('error');
+  await t.advance(120_000);
+  assert.equal(api.eventsState().state, 'reconnecting');
+  const longWait = api.eventsState().retryInMs;
+  assert.ok(longWait >= 16000, `a long wait is pending (${longWait} ms)`);
+  const n = FakeEventSource.all.length;
+  win.dispatchEvent(new Event('online'));
+  assert.equal(FakeEventSource.all.length, n + 1, 'online: a new connection at once');
+  assert.equal(api.eventsState().state, 'connecting');
+  assert.ok(!t.pending().includes(longWait), 'the long timer was cleared');
+
+  // it fails again (the server is still away): a timer, then the tab comes back into view
+  lastEs().fire('error');
+  assert.equal(api.eventsState().state, 'reconnecting');
+  doc.visibilityState = 'hidden';
+  doc.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(FakeEventSource.all.length, n + 1, 'hidden: nothing');
+  doc.visibilityState = 'visible';
+  doc.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(FakeEventSource.all.length, n + 2, 'visible: a new connection at once');
+
+  lastEs().fire('error');
+  win.dispatchEvent(new Event('pageshow'));
+  assert.equal(FakeEventSource.all.length, n + 3, 'pageshow: a new connection at once');
+  lastEs().fire('open');
+  win.dispatchEvent(new Event('online'));
+  assert.equal(FakeEventSource.all.length, n + 3, 'an open, talking stream is left alone');
+});
+
+test('live events: a stream silent for more than twice the keep-alive is opened again', async () => {
+  const { api, t } = outageClient();
+  const got = [];
+  api.events((m) => got.push(m.type));
+  const first = lastEs();
+  first.fire('open');
+  // pings every 15 s keep it: no reconnect in two minutes
+  for (let i = 0; i < 8; i++) { await t.advance(15_000); first.fire('ping'); }
+  first.fire('now', { car: 'c1', now: {} });
+  assert.equal(FakeEventSource.all.length, 1);
+  assert.deepEqual(got, ['now'], 'a ping is not handed to the page');
+  // then nothing at all (a half-dead socket after a host freeze)
+  await t.advance(30_000);
+  assert.equal(FakeEventSource.all.length, 1, 'not before twice the keep-alive');
+  await t.advance(6_000);
+  assert.equal(FakeEventSource.all.length, 2, 'opened again');
+  assert.ok(first.closed, 'the silent one is closed');
+  assert.equal(api.eventsState().state, 'connecting');
 });
 
 test('reads that decode stored logs go at most two at a time; others are not held up; a cancelled wait leaves', async () => {

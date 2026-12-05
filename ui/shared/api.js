@@ -165,11 +165,23 @@ function anySignal(signals) {
 
 /** The reads that decode stored logs (they take turns on the server). The battery and efficiency reads use the
  * days' pack values the server works out ahead: they do not take turns (docs/ui-api.md). */
-const HEAVY_PATH = /^\/cars\/[^/]+\/signals(\/latest)?$/;
+/** The live stream: the server's keep-alive (a `ping` event every 15 s, crates/web/src/events.rs KEEP_ALIVE) and
+ * how long a stream may stay silent before it is taken for dead (more than twice that). */
+export const EVENTS_KEEP_ALIVE_MS = 15000;
+const WATCHDOG_MS = 2 * EVENTS_KEEP_ALIVE_MS + 5000;
+/** For this long after the stream dropped, /me is asked every FAST_RETRY_MS to 2x that, each ask given
+ * FAST_PROBE_TIMEOUT_MS; then the wait doubles from 2 s up to BACKOFF_MAX_MS. */
+const OUTAGE_FAST_MS = 60000;
+const FAST_RETRY_MS = 1000;
+const FAST_PROBE_TIMEOUT_MS = 5000;
+const BACKOFF_MAX_MS = 30000;
+
+const HEAVY_PATH =/^\/cars\/[^/]+\/signals(\/latest)?$/;
 
 /**
  * A client. The module's own exports use one made with the defaults; tests and special pages can make
  * their own. Options: base ('/api/v1'), fetch, EventSource, timers (setTimeout, clearTimeout), random,
+ * window and document (the targets of 'online', 'pageshow' and 'visibilitychange'),
  * localNow, timeoutMs (30000 for reads; writes get twice that), retry429Ms (the longest Retry-After a
  * read waits for once by itself, 10000), heavyMax (reads that decode stored logs sent at once, 2).
  */
@@ -180,6 +192,9 @@ export function createClient(options = {}) {
   const setT = options.setTimeout || ((f, ms) => globalThis.setTimeout(f, ms));
   const clearT = options.clearTimeout || ((h) => globalThis.clearTimeout(h));
   const random = options.random || Math.random;
+  // where 'online' and 'pageshow' (window) and 'visibilitychange' (document) come from; none in Node
+  const winTarget = options.window ?? globalThis;
+  const docTarget = options.document ?? globalThis.document;
   const localNow = options.localNow || (() => Date.now());
   const readTimeoutMs = options.timeoutMs ?? 30000;
   const retry429Ms = options.retry429Ms ?? 10000;
@@ -789,7 +804,17 @@ export function createClient(options = {}) {
 
   /* ---------------------------------------------------------------- server-sent events */
 
-  const hub = { subs: new Set(), es: null, timer: null, failures: 0, state: 'closed', retryInMs: null };
+  // How the stream comes back after it drops. While an outage is young (the first OUTAGE_FAST_MS, a server
+  // restart) the page asks /me every 1-2 s and connects the moment it answers, so it is live again within about
+  // 2 s of the server. Only an outage longer than that, or a server that answers /me with 5xx or 429, backs off
+  // (2 s, 4 s ... up to BACKOFF_MAX_MS). The browser coming online, the tab coming back into view and a page
+  // shown again from the back-forward cache connect at once. The server sends a `ping` event with every
+  // keep-alive (every 15 s, crates/web/src/events.rs KEEP_ALIVE): a stream silent for WATCHDOG_MS is taken for
+  // a half-dead socket (a frozen host, a dropped NAT entry) and opened again.
+  const hub = {
+    subs: new Set(), es: null, timer: null, failures: 0, state: 'closed', retryInMs: null,
+    outageAt: null, backoff: 0, slow: false, lastByteAt: 0, watchdog: null,
+  };
   function setEventState(state, retryInMs = null) {
     hub.state = state;
     hub.retryInMs = retryInMs;
@@ -809,44 +834,123 @@ export function createClient(options = {}) {
       try { s.onEvent(msg); } catch (e) { console.error(e); }
     }
   }
+  function heard() { hub.lastByteAt = localNow(); }
+  function stopWatchdog() { if (hub.watchdog) { clearT(hub.watchdog); hub.watchdog = null; } }
+  function armWatchdog(ms = WATCHDOG_MS) {
+    stopWatchdog();
+    hub.watchdog = setT(() => {
+      hub.watchdog = null;
+      if (!hub.es) return;
+      const silent = localNow() - hub.lastByteAt;
+      if (silent >= WATCHDOG_MS) streamLost(true);
+      else armWatchdog(WATCHDOG_MS - silent);
+    }, ms);
+  }
+  /** The stream is gone (an error, or the watchdog heard nothing): close it and come back (at once when `now`). */
+  function streamLost(now = false) {
+    stopWatchdog();
+    if (hub.es) { hub.es.close(); hub.es = null; }
+    if (hub.outageAt == null) hub.outageAt = localNow();
+    if (now) connect();
+    else scheduleReconnect();
+  }
   function connect() {
-    hub.timer = null;
+    if (hub.timer) { clearT(hub.timer); hub.timer = null; }
     if (!hub.subs.size) return;
     if (typeof EventSourceImpl !== 'function') { setEventState('unsupported'); return; }
     setEventState('connecting');
     let es;
-    try { es = new EventSourceImpl(url('events')); } catch { scheduleReconnect(); return; }
+    try { es = new EventSourceImpl(url('events')); } catch { if (hub.outageAt == null) hub.outageAt = localNow(); scheduleReconnect(); return; }
     hub.es = es;
-    for (const type of [...EVENT_TYPES, 'message']) es.addEventListener(type, (ev) => deliver(type, ev));
-    es.addEventListener('open', () => { hub.failures = 0; setEventState('open'); });
+    heard();
+    armWatchdog(); // also a connection that never opens
+    for (const type of [...EVENT_TYPES, 'message']) es.addEventListener(type, (ev) => { heard(); deliver(type, ev); });
+    es.addEventListener('ping', heard);
+    es.addEventListener('open', () => {
+      if (hub.es !== es) return;
+      hub.failures = 0; hub.backoff = 0; hub.slow = false; hub.outageAt = null;
+      heard();
+      setEventState('open');
+      armWatchdog();
+    });
     es.addEventListener('error', () => {
       if (hub.es !== es) return;
-      es.close();
-      hub.es = null;
-      scheduleReconnect();
+      // closed by hand: the browser's own retry (the server's `retry: 3000`) would not ask whether the
+      // session is still there
+      streamLost();
     });
   }
   function scheduleReconnect() {
     if (!hub.subs.size || hub.timer) return;
-    // 1 s, 2 s, 4 s ... up to 60 s, each between half and all of that so many tabs do not come back at once
-    const ceiling = Math.min(60000, 1000 * 2 ** hub.failures);
-    const delay = Math.round(ceiling / 2 + random() * (ceiling / 2));
+    let delay;
+    const young = hub.outageAt != null && localNow() - hub.outageAt < OUTAGE_FAST_MS;
+    if (young && !hub.slow) {
+      // a restart: ask again every 1-2 s, at a random point so many tabs do not come back at once
+      delay = Math.round(FAST_RETRY_MS + random() * FAST_RETRY_MS);
+    } else {
+      // 2 s, 4 s ... up to BACKOFF_MAX_MS, each between half and all of that
+      const ceiling = Math.min(BACKOFF_MAX_MS, 2000 * 2 ** hub.backoff);
+      delay = Math.round(ceiling / 2 + random() * (ceiling / 2));
+      hub.backoff++;
+    }
     hub.failures++;
     setEventState('reconnecting', delay);
-    hub.timer = setT(async () => {
-      hub.timer = null;
-      if (!hub.subs.size) return;
-      // An EventSource cannot see a 401; ask once whether the session is still there.
-      try { await get('me', null, { timeoutMs: 15000 }); } catch (e) {
-        if (e instanceof ApiError && e.status === 401) { setEventState('signed_out'); return; }
+    hub.timer = setT(() => { hub.timer = null; return attempt(); }, delay);
+  }
+  /** Ask /me whether the server is back (an EventSource cannot see a 401 or a 503), then connect. */
+  async function attempt() {
+    if (!hub.subs.size || hub.es) return;
+    const young = hub.outageAt != null && localNow() - hub.outageAt < OUTAGE_FAST_MS;
+    try {
+      await get('me', null, { timeoutMs: young ? FAST_PROBE_TIMEOUT_MS : 15000 });
+    } catch (e) {
+      if (!hub.subs.size || hub.es || hub.timer) return; // stopped, or connected meanwhile
+      if (e instanceof ApiError && e.status === 401) { setEventState('signed_out'); return; }
+      if (e instanceof ApiError && (e.status === 429 || e.status >= 500)) {
+        // the server is up but busy or failing: back off, at least as long as it asks
+        hub.slow = true;
+        scheduleReconnect();
+        if (e.status === 429 && e.retryAfterMs > (hub.retryInMs ?? 0) && hub.timer) {
+          clearT(hub.timer);
+          const wait = Math.min(e.retryAfterMs, BACKOFF_MAX_MS);
+          setEventState('reconnecting', wait);
+          hub.timer = setT(() => { hub.timer = null; return attempt(); }, wait);
+        }
+        return;
       }
-      if (hub.subs.size && !hub.es && !hub.timer) connect();
-    }, delay);
+      if (e instanceof ApiError && e.status === 0) { scheduleReconnect(); return; } // no answer: still away
+      // any other answer means the server is there: connect
+    }
+    if (!hub.subs.size || hub.es || hub.state === 'signed_out') return;
+    hub.failures = 0;
+    hub.slow = false;
+    connect();
+  }
+  /** The browser came online, the tab came into view, or the page was shown again: do not wait for a timer. */
+  function wake() {
+    if (!hub.subs.size || hub.state === 'signed_out' || hub.state === 'unsupported') return;
+    if (hub.es) {
+      // an open stream that went quiet while the tab slept, or one the back-forward cache closed
+      if (hub.es.readyState === 2 || localNow() - hub.lastByteAt >= WATCHDOG_MS) streamLost(true);
+      return;
+    }
+    if (hub.timer) { clearT(hub.timer); hub.timer = null; }
+    hub.failures = 0;
+    hub.slow = false;
+    connect();
+  }
+  if (typeof winTarget?.addEventListener === 'function') {
+    winTarget.addEventListener('online', wake);
+    winTarget.addEventListener('pageshow', wake);
+  }
+  if (typeof docTarget?.addEventListener === 'function') {
+    docTarget.addEventListener('visibilitychange', () => { if (docTarget.visibilityState !== 'hidden') wake(); });
   }
   function closeHub() {
     if (hub.timer) { clearT(hub.timer); hub.timer = null; }
+    stopWatchdog();
     if (hub.es) { hub.es.close(); hub.es = null; }
-    hub.failures = 0;
+    hub.failures = 0; hub.backoff = 0; hub.slow = false; hub.outageAt = null;
     setEventState('closed');
   }
 
@@ -876,8 +980,9 @@ export function createClient(options = {}) {
   /** Connect again now (after signing in, or a "Reconnect" button). */
   function reconnectEvents() {
     if (hub.timer) { clearT(hub.timer); hub.timer = null; }
+    stopWatchdog();
     if (hub.es) { hub.es.close(); hub.es = null; }
-    hub.failures = 0;
+    hub.failures = 0; hub.backoff = 0; hub.slow = false;
     hub.state = 'closed';
     if (hub.subs.size) connect();
   }
