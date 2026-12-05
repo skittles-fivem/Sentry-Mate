@@ -81,26 +81,38 @@ export function drawnMirrors() {
   return [svg('ellipse', { class: 'veh-mirror', cx: 30, cy: 196, rx: 12, ry: 7 }), svg('ellipse', { class: 'veh-mirror', cx: 230, cy: 196, rx: 12, ry: 7 })];
 }
 
-/** The drawn car's body, its glass and its end labels (over its wheels): what a picture takes the place of. */
-export function drawnBody() {
+/**
+ * The drawn car's body, its glass and (when `labels`) its end labels (over its wheels): what a picture takes the place
+ * of.
+ */
+export function drawnBody({ labels = true } = {}) {
   return [
     svg('path', { class: 'veh-body', d: 'M130 16 C178 16 206 28 213 62 L219 118 C222 160 217 205 215 245 L215 400 C219 440 222 474 216 506 C208 536 182 546 130 546 C78 546 52 536 44 506 C38 474 41 440 45 400 L45 245 C43 205 38 160 41 118 L47 62 C54 28 82 16 130 16Z' }),
     svg('path', { class: 'veh-glass', d: 'M62 168 Q130 140 198 168 L192 206 Q130 192 68 206Z' }),
     svg('path', { class: 'veh-glass veh-glass--roof', d: 'M68 206 Q130 192 192 206 L194 392 Q130 404 66 392Z' }),
     svg('path', { class: 'veh-glass', d: 'M70 432 Q130 446 190 432 L196 470 Q130 490 64 470Z' }),
-    svg('text', { class: 'veh-end', x: 130, y: 40, 'text-anchor': 'middle' }, 'FRONT · FRUNK'),
-    svg('text', { class: 'veh-end', x: 130, y: 528, 'text-anchor': 'middle' }, 'TRUNK · REAR'),
+    labels ? svg('text', { class: 'veh-end', x: 130, y: 40, 'text-anchor': 'middle' }, 'FRONT · FRUNK') : null,
+    labels ? svg('text', { class: 'veh-end', x: 130, y: 528, 'text-anchor': 'middle' }, 'TRUNK · REAR') : null,
   ];
 }
 
+// The end labels' size in the drawing's units (11 viewBox units, as .veh-end sets it), and the least a thumbnail shows
+// them at, in px: below that they cannot be read, and the thumbnail leaves them out.
+const END_LABEL_UNITS = 11;
+const END_LABEL_MIN_PX = 10;
+
 /**
  * A small drawing of the car for Settings: the picture (or the drawn car, painted `paint`) in its frame, the drawing's
- * outline over it when `outline` (the wheels, axles and the pack's box, as the Vehicle view puts them), at `width` px.
+ * outline over it when `outline` (the wheels, axles and the pack's box, as the Vehicle view puts them), at `width` px
+ * (the drawing's own width: the frame's border is outside it). The end labels only where they come out at least
+ * END_LABEL_MIN_PX (a thumbnail 237 px wide or more); a width that is a multiple of 13 (260:560 is 13:28) has a whole
+ * height.
  */
 export function carThumb({ picture = null, paint, outline = false, width = 104, label = null } = {}) {
+  const labels = (width * END_LABEL_UNITS) / VIEW.w >= END_LABEL_MIN_PX;
   return svg('svg', { class: ['pic-thumb', picture ? 'has-picture' : 'is-painted'], viewBox: `0 0 ${VIEW.w} ${VIEW.h}`, width, height: Math.round((width * VIEW.h) / VIEW.w),
     role: label ? 'img' : null, 'aria-label': label, 'aria-hidden': label ? null : 'true', focusable: 'false', vars: paint ? { '--veh-paint': paint.hex, '--veh-ink': paint.ink } : null },
-  picture ? pictureLayer(picture) : [drawnMirrors(), drawnBody()], outline ? outlineLayer() : null);
+  picture ? pictureLayer(picture) : [drawnMirrors(), drawnBody({ labels })], outline ? outlineLayer() : null);
 }
 
 /**

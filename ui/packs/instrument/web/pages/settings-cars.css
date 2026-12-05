@@ -153,7 +153,8 @@
 .pic-colour .row { align-items: center; gap: round(0.625rem, var(--e)); }
 .pic-color { width: round(2.75rem, var(--e)); height: round(2.25rem, var(--e)); padding: 0; border: 1px solid var(--line-3); border-radius: round(0.375rem, var(--e)); background: none; cursor: pointer; }
 .pic-color:disabled { cursor: default; opacity: 0.6; }
-.pic-thumb { display: block; flex: none; height: auto; border: 1px solid var(--line-2); border-radius: round(0.5rem, var(--e)); background: var(--surface-sunken); overflow: hidden; }
+/* (content-box: the drawing is its width attribute's px, 104 by 224, whole pixels; the border is outside it) */
+.pic-thumb { display: block; flex: none; box-sizing: content-box; height: auto; border: 1px solid var(--line-2); border-radius: round(0.5rem, var(--e)); background: var(--surface-sunken); overflow: hidden; }
 .pic-thumb.is-painted .veh-body { fill: var(--veh-paint, #b8bcc0); stroke: var(--line-3); stroke-width: 1.6; }
 .pic-thumb .veh-mirror { fill: color-mix(in srgb, var(--veh-paint, #b8bcc0) 78%, var(--veh-ink, #16181b)); }
 .pic-thumb .veh-glass { fill: color-mix(in srgb, var(--veh-ink, #16181b) 22%, var(--veh-paint, #b8bcc0)); }
