@@ -42,6 +42,11 @@ pub(crate) fn find(seg: &[&Sample], api: &[bool], params: &Params) -> Vec<(usize
 /// between them are not both right (km): the slack covers an odometer read in steps.
 const ODOMETER_SLACK_KM: f64 = 1.0;
 
+/// How much further an odometer may read than the GPS track over the same stretch (an odometer reads a few % more
+/// than the GPS, which cuts corners between fixes): a drive's replacement for a wrong end odometer, and the engine's
+/// odometer series (each reading's step past the km the drives logged in between), allow this much.
+pub const ODOMETER_OVER_GPS: f64 = 1.25;
+
 /// A drive from its samples (`s[0]` the first second out of P, the last the last one), or `None` when it is too
 /// short or didn't move. `prev` is the sample just before it, when there is one: where the drive started from (its
 /// odometer and position before the first second moved them). `next` is the sample just after it, given only where
@@ -109,8 +114,9 @@ pub(crate) fn make(
     // GPS says the car went since the one before it (plus the slack; only with no fixes between them, as far as the
     // car could have driven in that time), a stray reading among them, too high or too low, passed over and not
     // reached through. The reading it gives way to must then read within the slack of the trusted end's own reading,
-    // past the GPS distance from the last fix at or before the earlier of the two samples to the first fix at or after
-    // the later one: with no such fixes it is never taken, however the chain reached it (readings minutes apart, an
+    // past `ODOMETER_OVER_GPS` times the GPS distance from the last fix at or before the earlier of the two samples
+    // (with none, the first fix from it on) to the first fix at or after the later one (with none, the last fix up to
+    // it): with fewer than two such fixes it is never taken, however the chain reached it (readings minutes apart, an
     // API's, carry each other no further than the GPS shows the car went). So a wrong end gives way to the last
     // reading the start reaches, a wrong start to the first reading the end reaches back, and the car's odometer
     // series never has to pass over the wrong one while the drive keeps both ends. With nothing in between to tell, no
@@ -133,17 +139,18 @@ pub(crate) fn make(
             l_km >= e_km - ODOMETER_SLACK_KM && l_km - e_km <= on + ODOMETER_SLACK_KM
         };
         // whether the reading `found` (its sample, km) reads within the slack of the trusted end's own reading, past
-        // the GPS distance from the last fix at or before the earlier of the two to the first fix at or after the
-        // later one; never with no such fixes
+        // [`ODOMETER_OVER_GPS`] times the GPS distance from the last fix at or before the earlier of the two (none:
+        // the first fix from it on) to the first fix at or after the later one (none: the last fix up to it); never
+        // with fewer than two fixes there
         let fix = |k: usize| track[k].lat.is_some() && track[k].lon.is_some();
         let agrees = |trusted: usize, (f, km): (usize, f64)| {
             let (Some(t_km), lo, hi) = (track[trusted].odometer_km, trusted.min(f), trusted.max(f)) else {
                 return false;
             };
-            let (Some(k), Some(l)) = ((0..=lo).rev().find(|&k| fix(k)), (hi..track.len()).find(|&l| fix(l))) else {
-                return false;
-            };
-            (km - t_km).abs() <= ODOMETER_SLACK_KM + (upto[l].0 - upto[k].0)
+            let k = (0..=lo).rev().find(|&k| fix(k)).or_else(|| (lo..=hi).find(|&k| fix(k)));
+            let l = (hi..track.len()).find(|&l| fix(l)).or_else(|| (lo..=hi).rev().find(|&l| fix(l)));
+            let (Some(k), Some(l)) = (k, l) else { return false };
+            k < l && (km - t_km).abs() <= ODOMETER_SLACK_KM + ODOMETER_OVER_GPS * (upto[l].0 - upto[k].0)
         };
         let read = |k: usize| track[k].odometer_km.map(|o| (k, o));
         if start_wrong > end_wrong {
@@ -405,5 +412,43 @@ mod tests {
             10_000,
         );
         assert_eq!(d, (Some(1000.0), Some(990.0)));
+        // `n + 1` samples `step_ms` apart, sample `i` reading `odo(i)` and, where `fix(i)`, a fix `gps_km` per sample
+        // north
+        let track = |n: usize, step_ms: u64, gps_km: f64, odo: &dyn Fn(usize) -> f64, fix: &dyn Fn(usize) -> bool| {
+            let s: Vec<Sample> = (0..=n)
+                .map(|i| Sample {
+                    t_ms: 1_000_000 + i as u64 * step_ms,
+                    lat: fix(i).then(|| 10.0 + i as f64 * gps_km / 111.32),
+                    lon: fix(i).then_some(-30.0),
+                    speed_kmh: Some(60.0),
+                    gear: Some(Gear::D),
+                    odometer_km: Some(odo(i)),
+                    ..Sample::default()
+                })
+                .collect();
+            let refs: Vec<&Sample> = s.iter().collect();
+            let d = make(1, &refs, None, None, &params, &[]).unwrap();
+            (d.start_odometer_km, d.end_odometer_km)
+        };
+        let near = |o: Option<f64>, want: f64| o.is_some_and(|o| (o - want).abs() < 1e-6);
+        // a 100-minute drive of 10 s samples, the odometer 0.3 km on at each and the GPS 0.29 (3 % under), the end
+        // read 10 km below the start: the true end is taken, 179.7 km on for 173.7 km of GPS
+        let (a, b) = track(600, 10_000, 0.29, &|i| if i == 600 { 990.0 } else { 1000.0 + i as f64 * 0.3 }, &|_| true);
+        assert_eq!(a, Some(1000.0));
+        assert!(near(b, 1179.7), "{b:?}");
+        // a 40 km drive of 10 s samples, the GPS 0.97 km per km of odometer: the true end is taken
+        let (a, b) =
+            track(240, 10_000, 0.97 / 6.0, &|i| if i == 240 { 990.0 } else { 1000.0 + i as f64 / 6.0 }, &|_| true);
+        assert_eq!(a, Some(1000.0));
+        assert!(near(b, 1000.0 + 239.0 / 6.0), "{b:?}");
+        // the GPS without a fix for the first three samples (a cold start): measured from the first fix, the true end
+        // is still taken
+        let (a, b) = track(60, 10_000, 0.1, &|i| if i == 60 { 990.0 } else { 1000.0 + i as f64 * 0.1 }, &|i| i >= 3);
+        assert_eq!(a, Some(1000.0));
+        assert!(near(b, 1005.9), "{b:?}");
+        // readings five minutes apart, three strays in a row without fixes: the chain reaches 1,021, 21 km from the
+        // start for 0.5 km of GPS, never taken
+        let odo = [1000.0, 1000.1, 1020.0, 1020.5, 1021.0, 990.0];
+        assert_eq!(track(5, 300_000, 0.1, &|i| odo[i], &|i| i < 2 || i == 5), (Some(1000.0), Some(990.0)));
     }
 }

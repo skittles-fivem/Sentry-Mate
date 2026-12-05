@@ -28,8 +28,9 @@ const SLACK_KM: f64 = 2.0;
 /// How many readings back a reading looks for the one it follows.
 const WINDOW: usize = 256;
 /// How far a reading may be on from the one before it in the chain, over the km the drives logged in between (an
-/// odometer reads a little more than the GPS), for the chain to end on it.
-const LOGGED_OVER: f64 = 1.25;
+/// odometer reads a little more than the GPS), for the chain to end on it: the allowance a drive's replacement for a
+/// wrong end odometer has too.
+const LOGGED_OVER: f64 = timeline::ODOMETER_OVER_GPS;
 /// How many runs back a reading also looks, at each run's last reading, for the one it follows: past a bad stretch
 /// longer than [`WINDOW`] (the chain of a sane history breaks rarely).
 const LOOK_BACK: usize = 200;

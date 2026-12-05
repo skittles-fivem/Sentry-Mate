@@ -296,14 +296,18 @@ taking the readings one by one from that end, each never going back by more than
 GPS says the car went since the one before it, plus a km (only where the GPS measured nothing between them, as far
 as the car could have driven in that time): a wrong end to the last reading the start reaches, a wrong start to the
 first reading the end reaches back. That reading is then taken only if it reads within a km of the trusted end's
-own reading, past the GPS distance from the last fix at or before the earlier of the two to the first fix at or
-after the later one; with no such fixes it is never taken. So readings minutes apart (an API's) never carry each
-other further from the trusted end than the GPS shows the car went, and a stray reading in between (a stale high
-value before the end, a 0 after the start) further off than that, however far apart the readings, is never stored
-as an end. The drive keeps its distance (from GPS where the odometer says nothing). With nothing in between to tell,
-no reading in between that the trusted end reaches, or the one reached too far from it, both are stored as read and the series weighs them
-against the car's other readings. An end below the start by up to a km (an odometer read
-in steps) is kept as before. Proof:
+own reading, past 1.25 times the GPS distance (an odometer reads a few % more than the GPS; the same allowance the
+car's odometer series gives a reading over the km the drives logged) from the last fix at or before the earlier of
+the two to the first fix at or after the later one. With no fix at or before the earlier one (a GPS cold start),
+the distance runs from the first fix after it; with none at or after the later one, up to the last fix before it;
+with fewer than two fixes from the one to the other, the reading is never taken. So readings minutes apart (an
+API's) never carry each other further from the trusted end than the GPS shows the car went, and a stray reading in
+between (a stale high value before the end, a 0 after the start) further off than that, however far apart the
+readings, is never stored as an end, while on a long drive the true end is still taken. The drive keeps its
+distance (from GPS where the odometer says nothing). With nothing in between to tell, no reading in between that
+the trusted end reaches, or the one reached too far from it, both are stored as read and the series weighs them
+against the car's other readings. An end below the start by up to a km (an odometer read in steps) is kept as
+before. Proof:
 `an_end_odometer_below_the_drives_own_start_gives_way_to_its_last_true_reading`, `a_start_odometer_above_the_drives_own_readings_gives_way_to_its_first_true_reading`, `a_stray_reading_in_between_is_never_taken_for_a_drives_wrong_end`.
 
 <a id="trust-2"></a>
