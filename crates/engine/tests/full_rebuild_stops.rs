@@ -707,7 +707,7 @@ fn the_status_names_each_step_of_the_switch() {
 }
 
 /// A job's steps holding the car's lock one after the other (as a rebuild's days do): the switch waiting for the
-/// lock is let in between them, and its wait says what holds the car.
+/// lock is let in between them, and its wait says what holds the car (the name the test's hold gives itself).
 #[test]
 fn a_job_holding_the_cars_lock_lets_the_switch_in() {
     let rt = rt();
@@ -759,7 +759,7 @@ fn a_job_holding_the_cars_lock_lets_the_switch_in() {
         assert_eq!(r.status, FullStatus::Done, "{r:#?}");
         assert!(switched(&k, &e, car));
         assert!(
-            waited_for.as_deref().is_some_and(|w| w.contains("live work")),
+            waited_for.as_deref().is_some_and(|w| w.contains("a test's hold")),
             "the wait did not say what held the car: {waited_for:?}"
         );
     });
