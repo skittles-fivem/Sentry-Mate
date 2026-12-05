@@ -269,7 +269,7 @@ long after it is ready (`data-ready`) and measures in the page (`stable.js`, ins
 | **late** | Blocks that appeared after ready and pushed others down (the `cause` of a move). | (Shown with the moves they caused.) |
 | scrolled | After the watch, the layout top of every block of the whole page before and after the page is scrolled through (see "The checks"): a part drawn on the way when it came near the screen that had no room kept for it moves what is under it (`scrollMoved`, `scrollMovedCount`). | A block moved (a `stable: moved ... while the page was scrolled through` line). |
 | before ready | The shift between the first paint and ready, and both times. | Never: shown on the summary line. |
-| updates | The events the page's `EventSource` got during the watch, by type, and its `/api` requests. | Never; a `note:` when nothing arrived at all. |
+| updates | The events the page's `EventSource` got during the watch, by type (not the server's keep-alive `ping`), and its `/api` requests. | Never; a `note:` when nothing arrived at all. |
 
 Left out on purpose: whatever is inside `svg`, `canvas` and a MapLibre map (`.maplibregl-map`), which redraw by design,
 and an element marked `data-stable-ignore`. Text that only changes its value (a speed, "3 min ago") is not a flicker.

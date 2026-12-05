@@ -59,7 +59,8 @@ function stableInit(arg) {
       const es = new ES(url, init);
       const add = es.addEventListener.bind(es);
       const seen = new Set();
-      const hook = (type) => { if (seen.has(type)) return; seen.add(type); add(type, () => count(type)); };
+      // the server's keep-alive `ping` (every 15 s) is not an update: counting it would hide "nothing arrived"
+      const hook = (type) => { if (type === 'ping' || seen.has(type)) return; seen.add(type); add(type, () => count(type)); };
       es.addEventListener = function (type, ...rest) { hook(String(type)); return add(type, ...rest); };
       for (const t of ['message', 'now', 'rows', 'fleet', 'prefs', 'notice']) hook(t);
       return es;

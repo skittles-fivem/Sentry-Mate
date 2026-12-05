@@ -64,7 +64,10 @@ params)`, `url(path, params)`, `apiPath` (tagged template that encodes ids), `ev
 onStatus, signal })` and `reconnectEvents()`, `scope()` (a client for one page; `abort()` cancels all it
 started), `on('unauthorized' | 'network' | 'events', fn)`, `now()` (the server's clock), `invalidate(prefix)`,
 `network()`, `eventsState()`, `prefetch(path, params, opts)`, `staleTracker({ worker, onStale, onFresh })`,
-`clearApiCache()`, `cacheSize()`, `ApiError`, `isAbort`, `createClient(options)` (for tests).
+`clearApiCache()`, `cacheSize()`, `ApiError`, `isAbort`, `createClient(options)` (for tests and special
+pages; options: `base`, `fetch`, `EventSource`, `setTimeout` / `clearTimeout`, `random`, `window` and
+`document` (where `online`, `pageshow` and `visibilitychange` come from; none in Node), `localNow`,
+`timeoutMs`, `retry429Ms`, `heavyMax`).
 
 - Every call takes `{ signal }`. The same GET asked for twice while the first is under way is sent once; a
   caller that leaves only stops waiting, and the request is cancelled when every caller has left.
@@ -89,8 +92,16 @@ started), `on('unauthorized' | 'network' | 'events', fn)`, `now()` (the server's
 - Errors are `ApiError { status, code, message, fields, retryAfterMs }`; `status` 0 is no answer (`code`
   `network` or `timeout`). A 401 also tells `on('unauthorized')` listeners. A read answered 429 with a short
   `Retry-After` (10 s or less) waits and tries once more by itself; changes are never repeated.
-- `events()` shares one EventSource between callers, closes it when the last one stops, and after a drop
-  tries again after 1, 2, 4 ... up to 60 s (with jitter), checking first that the session is still there.
+- `events()` shares one EventSource between callers and closes it when the last one stops. After a drop it
+  asks `/me` before connecting again (an EventSource cannot see a 401 or a 503): for the first 60 s of an
+  outage (a server restart) every 1-2 s, connecting the moment `/me` answers; after that, or while `/me`
+  answers 429 or 5xx, the wait doubles from 2 s up to 60 s (each between half and all of that). A 429 or 503
+  with `Retry-After` is waited out in full. A `/me` answered from the service worker's kept copy
+  (`X-Sentry-Mate-Stale`) counts as no answer. A 401 stops trying (`signed_out`) until `reconnectEvents()`.
+  The browser coming `online`, the tab becoming visible (`visibilitychange`) and a page shown again from the
+  back-forward cache (`pageshow`) connect at once, except during a wait the server asked for (429, 5xx). The
+  server sends a `ping` event every 15 s (not handed to callers): a stream that hears nothing for 35 s is
+  taken for dead and opened again.
 - `now()` estimates the server's clock from each response's `X-Sentry-Mate-Now-Ms` header, or its standard
   `Date` header (to the second). Until the first answer it is the browser's clock.
 

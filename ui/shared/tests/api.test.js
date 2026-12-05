@@ -449,7 +449,7 @@ function virtualTimers() {
   };
 }
 // A client whose /me fails (no answer) until the server is back, with a window and a document to fire at.
-function outageClient({ random = () => 1, meStatus = () => 200 } = {}) {
+function outageClient({ random = () => 1, meStatus = () => 200, meHeaders = () => ({}) } = {}) {
   FakeEventSource.all = [];
   const t = virtualTimers();
   const server = { upAt: 0, firstOkAt: null, asked: [] };
@@ -458,7 +458,7 @@ function outageClient({ random = () => 1, meStatus = () => 200 } = {}) {
     if (t.now() < server.upAt) throw new TypeError('Failed to fetch');
     const status = meStatus(t.now());
     if (status === 200 && server.firstOkAt == null) server.firstOkAt = t.now();
-    return json(status, status === 200 ? { id: 'a1' } : { error: { code: 'busy' } });
+    return json(status, status === 200 ? { id: 'a1' } : { error: { code: 'busy' } }, meHeaders(t.now()));
   });
   const win = new EventTarget();
   const doc = Object.assign(new EventTarget(), { visibilityState: 'visible' });
@@ -502,10 +502,10 @@ test('live events: a long outage backs off, and so does a /me that answers 503',
   server.upAt = t.now() + 10 * 60_000;
   lastEs().fire('error');
   await t.advance(60_000);
-  // past the first minute the waits double (2 s, 4 s ... up to 30 s)
+  // past the first minute the waits double (2 s, 4 s ... up to 60 s)
   const waits = [];
-  for (let i = 0; i < 6; i++) { waits.push(api.eventsState().retryInMs); await t.advance(api.eventsState().retryInMs); }
-  assert.deepEqual(waits, [2000, 4000, 8000, 16000, 30000, 30000]);
+  for (let i = 0; i < 7; i++) { waits.push(api.eventsState().retryInMs); await t.advance(api.eventsState().retryInMs); }
+  assert.deepEqual(waits, [2000, 4000, 8000, 16000, 32000, 60000, 60000]);
 
   // a server that is up but answers 503 is not asked every second, even early on
   const busy = outageClient({ meStatus: () => 503 });
@@ -516,6 +516,73 @@ test('live events: a long outage backs off, and so does a /me that answers 503',
   for (let i = 0; i < 4; i++) { seen.push(busy.api.eventsState().retryInMs); await busy.t.advance(busy.api.eventsState().retryInMs); }
   assert.deepEqual(seen, [2000, 2000, 4000, 8000]);
   assert.equal(FakeEventSource.all.length, 1, 'no connection while /me answers 503');
+});
+
+test('live events: an open connection resets the backoff, so the next drop is tried again within 1-2 s', async () => {
+  const { api, t, server } = outageClient();
+  api.events(() => {});
+  lastEs().fire('open');
+  // a long outage: past the first minute the wait has grown to 8 s or more
+  server.upAt = t.now() + 10 * 60_000;
+  lastEs().fire('error');
+  await t.advance(60_000);
+  for (let i = 0; i < 3; i++) await t.advance(api.eventsState().retryInMs);
+  const grown = api.eventsState().retryInMs;
+  assert.ok(grown >= 8000, `the wait grew (${grown} ms)`);
+  // the server comes back: the next ask connects, and the new stream opens
+  server.upAt = t.now();
+  const n = FakeEventSource.all.length;
+  await t.advance(grown);
+  assert.equal(FakeEventSource.all.length, n + 1, 'connected once /me answered');
+  lastEs().fire('open');
+  assert.equal(api.eventsState().state, 'open');
+  assert.equal(api.eventsState().failures, 0);
+  // it drops again: a young outage again, the 1-2 s wait (random() = 1: 2 s), not the grown one
+  lastEs().fire('error');
+  assert.equal(api.eventsState().retryInMs, 2000);
+  assert.deepEqual(t.pending().filter((ms) => ms !== 35_000), [2000]);
+});
+
+test('live events: a Retry-After longer than the backoff cap is waited out in full, and a wake-up does not cut it', async () => {
+  const { api, t, server, win, doc } = outageClient({ meStatus: () => 429, meHeaders: () => ({ 'Retry-After': '120' }) });
+  api.events(() => {});
+  lastEs().fire('open');
+  lastEs().fire('error');
+  await t.advance(2000); // the first fast ask: 429, Retry-After 120 s
+  assert.equal(server.asked.length, 1);
+  assert.equal(api.eventsState().retryInMs, 120_000, 'not cut to the backoff cap');
+  doc.dispatchEvent(new Event('visibilitychange'));
+  win.dispatchEvent(new Event('pageshow'));
+  win.dispatchEvent(new Event('online'));
+  await t.advance(119_000);
+  assert.equal(server.asked.length, 1, 'nothing asked again before the server said');
+  assert.equal(FakeEventSource.all.length, 1, 'no connection meanwhile');
+  await t.advance(1000);
+  assert.equal(server.asked.length, 2, 'asked again once the wait is over');
+
+  // a 503 backoff stands too: the tab coming into view does not ask the failing server at once
+  const busy = outageClient({ meStatus: () => 503 });
+  busy.api.events(() => {});
+  FakeEventSource.all[0].fire('error');
+  await busy.t.advance(2000); // fast ask: 503
+  await busy.t.advance(busy.api.eventsState().retryInMs); // 503 again: the wait grows to 4 s
+  const asked = busy.server.asked.length;
+  assert.equal(busy.api.eventsState().retryInMs, 4000);
+  busy.doc.dispatchEvent(new Event('visibilitychange'));
+  await busy.t.advance(100);
+  assert.equal(busy.server.asked.length, asked, 'the wake-up waited');
+  assert.equal(FakeEventSource.all.length, 1);
+});
+
+test('live events: a /me answered from the service worker’s kept copy is no answer', async () => {
+  const { api, t, server } = outageClient({ meHeaders: () => ({ 'X-Sentry-Mate-Stale': '5000' }) });
+  api.events(() => {});
+  lastEs().fire('open');
+  lastEs().fire('error');
+  await t.advance(10_000);
+  assert.ok(server.asked.length >= 5, `still asked every 1-2 s (${server.asked.length})`);
+  assert.equal(FakeEventSource.all.length, 1, 'no connection on a kept answer');
+  assert.equal(api.eventsState().state, 'reconnecting');
 });
 
 test('live events: online, the tab shown again and pageshow connect at once instead of waiting', async () => {

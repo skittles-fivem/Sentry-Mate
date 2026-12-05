@@ -163,8 +163,6 @@ function anySignal(signals) {
   return c.signal;
 }
 
-/** The reads that decode stored logs (they take turns on the server). The battery and efficiency reads use the
- * days' pack values the server works out ahead: they do not take turns (docs/ui-api.md). */
 /** The live stream: the server's keep-alive (a `ping` event every 15 s, crates/web/src/events.rs KEEP_ALIVE) and
  * how long a stream may stay silent before it is taken for dead (more than twice that). */
 export const EVENTS_KEEP_ALIVE_MS = 15000;
@@ -174,9 +172,13 @@ const WATCHDOG_MS = 2 * EVENTS_KEEP_ALIVE_MS + 5000;
 const OUTAGE_FAST_MS = 60000;
 const FAST_RETRY_MS = 1000;
 const FAST_PROBE_TIMEOUT_MS = 5000;
-const BACKOFF_MAX_MS = 30000;
+const BACKOFF_MAX_MS = 60000;
+/** A Retry-After on /me is waited out in full; this only keeps a wild value from overflowing the timer. */
+const RETRY_AFTER_MAX_MS = 60 * 60 * 1000;
 
-const HEAVY_PATH =/^\/cars\/[^/]+\/signals(\/latest)?$/;
+/** The reads that decode stored logs (they take turns on the server). The battery and efficiency reads use the
+ * days' pack values the server works out ahead: they do not take turns (docs/ui-api.md). */
+const HEAVY_PATH = /^\/cars\/[^/]+\/signals(\/latest)?$/;
 
 /**
  * A client. The module's own exports use one made with the defaults; tests and special pages can make
@@ -807,13 +809,14 @@ export function createClient(options = {}) {
   // How the stream comes back after it drops. While an outage is young (the first OUTAGE_FAST_MS, a server
   // restart) the page asks /me every 1-2 s and connects the moment it answers, so it is live again within about
   // 2 s of the server. Only an outage longer than that, or a server that answers /me with 5xx or 429, backs off
-  // (2 s, 4 s ... up to BACKOFF_MAX_MS). The browser coming online, the tab coming back into view and a page
-  // shown again from the back-forward cache connect at once. The server sends a `ping` event with every
+  // (2 s, 4 s ... up to BACKOFF_MAX_MS), and never sooner than a Retry-After it sent (notBefore). The browser
+  // coming online, the tab coming back into view and a page shown again from the back-forward cache connect at
+  // once, unless the server asked for that wait. The server sends a `ping` event with every
   // keep-alive (every 15 s, crates/web/src/events.rs KEEP_ALIVE): a stream silent for WATCHDOG_MS is taken for
   // a half-dead socket (a frozen host, a dropped NAT entry) and opened again.
   const hub = {
     subs: new Set(), es: null, timer: null, failures: 0, state: 'closed', retryInMs: null,
-    outageAt: null, backoff: 0, slow: false, lastByteAt: 0, watchdog: null,
+    outageAt: null, backoff: 0, slow: false, notBefore: 0, lastByteAt: 0, watchdog: null,
   };
   function setEventState(state, retryInMs = null) {
     hub.state = state;
@@ -868,7 +871,7 @@ export function createClient(options = {}) {
     es.addEventListener('ping', heard);
     es.addEventListener('open', () => {
       if (hub.es !== es) return;
-      hub.failures = 0; hub.backoff = 0; hub.slow = false; hub.outageAt = null;
+      hub.failures = 0; hub.backoff = 0; hub.slow = false; hub.notBefore = 0; hub.outageAt = null;
       heard();
       setEventState('open');
       armWatchdog();
@@ -901,21 +904,26 @@ export function createClient(options = {}) {
   async function attempt() {
     if (!hub.subs.size || hub.es) return;
     const young = hub.outageAt != null && localNow() - hub.outageAt < OUTAGE_FAST_MS;
+    const meta = {};
     try {
-      await get('me', null, { timeoutMs: young ? FAST_PROBE_TIMEOUT_MS : 15000 });
+      await exchange('GET', 'me', { timeoutMs: young ? FAST_PROBE_TIMEOUT_MS : 15000, meta });
+      // the service worker's kept copy (the network failed under it) is no answer: the server is still away
+      if (meta.staleMs != null) throw new ApiError({ status: 0, code: 'network', method: 'GET', path: 'me' });
     } catch (e) {
       if (!hub.subs.size || hub.es || hub.timer) return; // stopped, or connected meanwhile
       if (e instanceof ApiError && e.status === 401) { setEventState('signed_out'); return; }
       if (e instanceof ApiError && (e.status === 429 || e.status >= 500)) {
-        // the server is up but busy or failing: back off, at least as long as it asks
+        // the server is up but busy or failing: back off, at least as long as it asks. Nothing (a wake-up
+        // included) asks again before that.
         hub.slow = true;
         scheduleReconnect();
-        if (e.status === 429 && e.retryAfterMs > (hub.retryInMs ?? 0) && hub.timer) {
+        const asked = Math.min(e.retryAfterMs > 0 ? e.retryAfterMs : 0, RETRY_AFTER_MAX_MS);
+        if (asked > (hub.retryInMs ?? 0) && hub.timer) {
           clearT(hub.timer);
-          const wait = Math.min(e.retryAfterMs, BACKOFF_MAX_MS);
-          setEventState('reconnecting', wait);
-          hub.timer = setT(() => { hub.timer = null; return attempt(); }, wait);
+          setEventState('reconnecting', asked);
+          hub.timer = setT(() => { hub.timer = null; return attempt(); }, asked);
         }
+        if (hub.timer) hub.notBefore = localNow() + (hub.retryInMs ?? 0);
         return;
       }
       if (e instanceof ApiError && e.status === 0) { scheduleReconnect(); return; } // no answer: still away
@@ -924,6 +932,7 @@ export function createClient(options = {}) {
     if (!hub.subs.size || hub.es || hub.state === 'signed_out') return;
     hub.failures = 0;
     hub.slow = false;
+    hub.notBefore = 0;
     connect();
   }
   /** The browser came online, the tab came into view, or the page was shown again: do not wait for a timer. */
@@ -934,6 +943,9 @@ export function createClient(options = {}) {
       if (hub.es.readyState === 2 || localNow() - hub.lastByteAt >= WATCHDOG_MS) streamLost(true);
       return;
     }
+    // the server answered 429 or 5xx: the wait it asked for (or the backoff after a failure) stands, so many tabs
+    // coming back into view do not all ask a busy server at once
+    if (hub.notBefore > localNow()) return;
     if (hub.timer) { clearT(hub.timer); hub.timer = null; }
     hub.failures = 0;
     hub.slow = false;
@@ -950,7 +962,7 @@ export function createClient(options = {}) {
     if (hub.timer) { clearT(hub.timer); hub.timer = null; }
     stopWatchdog();
     if (hub.es) { hub.es.close(); hub.es = null; }
-    hub.failures = 0; hub.backoff = 0; hub.slow = false; hub.outageAt = null;
+    hub.failures = 0; hub.backoff = 0; hub.slow = false; hub.notBefore = 0; hub.outageAt = null;
     setEventState('closed');
   }
 
@@ -982,7 +994,7 @@ export function createClient(options = {}) {
     if (hub.timer) { clearT(hub.timer); hub.timer = null; }
     stopWatchdog();
     if (hub.es) { hub.es.close(); hub.es = null; }
-    hub.failures = 0; hub.backoff = 0; hub.slow = false;
+    hub.failures = 0; hub.backoff = 0; hub.slow = false; hub.notBefore = 0;
     hub.state = 'closed';
     if (hub.subs.size) connect();
   }
