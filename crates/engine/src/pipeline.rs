@@ -1158,17 +1158,17 @@ impl Engine {
         let charging = merged.charging.filter(|_| !older("charging"));
         let driving = crate::live::drives(gear, merged.speed_kmh, charging);
         // a P or a charge the speed overruled goes from the stored sample too, so every reader of the Now
-        // ([`model::Now::drives`]) sees the car driving, not one in P or charging with no power
+        // ([`model::Now::drives`]) sees the car driving, not one in P or charging with no power; it keeps the time
+        // (and input) of the speed that overruled it, so an older value (a log come out of order) can't take its place
+        // and stick ([`newer`] takes any value of a field with no time)
         if driving {
             if gear.is_none() && merged.gear.is_some() {
                 merged.gear = None;
-                at.remove("gear");
-                from.remove("gear");
+                overruled("gear", "speed_kmh", &mut at, &mut from);
             }
             if charging.is_none() && merged.charging == Some(true) {
                 merged.charging = None;
-                at.remove("charging");
-                from.remove("charging");
+                overruled("charging", "speed_kmh", &mut at, &mut from);
             }
         }
         // the newest word on charging: a value that old charge left must not look current
@@ -3237,6 +3237,24 @@ fn clear(s: &mut Sample, field: &str) {
 
 /// (shared with the Overview's live values: [`crate::rank`])
 pub(crate) use crate::rank::SOC_FALLBACK_AFTER_MS;
+
+/// A value overruled by `by` (cleared from the Now): its time and input become `by`'s, so only a value newer than
+/// `by`'s takes its place ([`newer`]).
+fn overruled(
+    field: &str,
+    by: &str,
+    at: &mut std::collections::BTreeMap<String, u64>,
+    from: &mut std::collections::BTreeMap<String, Input>,
+) {
+    match at.get(by).copied() {
+        Some(t) => at.insert(field.to_string(), t),
+        None => at.remove(field),
+    };
+    match from.get(by).copied() {
+        Some(i) => from.insert(field.to_string(), i),
+        None => from.remove(field),
+    };
+}
 
 /// Whether `input`'s value of `field` recorded at `t` replaces the kept one (the inputs winning in `order`, the
 /// car's): [`crate::rank::takes`].

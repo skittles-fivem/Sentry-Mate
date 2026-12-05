@@ -2073,6 +2073,49 @@ mod now_again_tests {
         assert!(lock(&e.inner.now_due).is_empty());
     }
 
+    /// SMO says P (the car quiet), then TeslaFi 30 km/h three minutes on (the P overruled), then an SMO log from a
+    /// minute before the P comes late with D, then TeslaFi says 0 km/h: the car is parked, not driving by that old D.
+    #[test]
+    fn an_old_log_with_drive_does_not_take_the_place_of_a_park_a_speed_overruled() {
+        let (e, car, _rt, _dir) = engine();
+        let t0 = now_ms() / 1000 * 1000 - 10 * 60_000;
+        let s = |t_ms: u64, gear: Option<model::Gear>, speed: f64| model::Sample {
+            t_ms,
+            gear,
+            speed_kmh: Some(speed),
+            ..model::Sample::default()
+        };
+        e.note_now_from(car, &[s(t0, Some(model::Gear::P), 0.0)], model::Input::Smo).unwrap();
+        e.note_now_from(car, &[s(t0 + 180_000, None, 30.0)], model::Input::TeslafiApi).unwrap();
+        let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+        assert!(n.driving && n.sample.gear.is_none(), "{n:?}");
+        e.note_now_from(car, &[s(t0 - 60_000, Some(model::Gear::D), 20.0)], model::Input::Smo).unwrap();
+        e.note_now_from(car, &[s(t0 + 240_000, None, 0.0)], model::Input::TeslafiApi).unwrap();
+        let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+        assert!(!n.driving, "{n:?}");
+        assert_ne!(n.sample.gear, Some(model::Gear::D), "{n:?}");
+        assert_eq!(query::now::now_view(&e, car).unwrap().state, "parked");
+    }
+
+    /// The same for a charge: the Tesla API says charging, TeslaFi 30 km/h three minutes on (the charge overruled),
+    /// then TeslaFi says 0 km/h, then the Tesla API's reading from a minute before the charge comes late: not charging.
+    #[test]
+    fn an_old_charge_does_not_take_the_place_of_one_a_speed_overruled() {
+        let (e, car, _rt, _dir) = engine();
+        let t0 = now_ms() / 1000 * 1000 - 10 * 60_000;
+        let charging = |t_ms: u64| model::Sample { t_ms, charging: Some(true), ..model::Sample::default() };
+        let speed = |t_ms: u64, v: f64| model::Sample { t_ms, speed_kmh: Some(v), ..model::Sample::default() };
+        e.note_now_from(car, &[charging(t0)], model::Input::TeslaApi).unwrap();
+        e.note_now_from(car, &[speed(t0 + 180_000, 30.0)], model::Input::TeslafiApi).unwrap();
+        let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+        assert!(n.driving && n.sample.charging.is_none(), "{n:?}");
+        e.note_now_from(car, &[speed(t0 + 240_000, 0.0)], model::Input::TeslafiApi).unwrap();
+        e.note_now_from(car, &[charging(t0 - 60_000)], model::Input::TeslaApi).unwrap();
+        let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+        assert!(!n.driving && n.sample.charging.is_none(), "{n:?}");
+        assert_eq!(query::now::now_view(&e, car).unwrap().state, "parked");
+    }
+
     /// The same for a car that showed charging as its buses went quiet: it is sent again when that sign runs out.
     #[test]
     fn a_car_that_charged_into_a_quiet_is_sent_again_when_the_charge_sign_runs_out() {
