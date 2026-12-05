@@ -24,8 +24,8 @@ pub const ARENAS: u32 = 4;
 pub const TRIM_EVERY: Duration = Duration::from_secs(30);
 /// Freed memory below this is never worth a trim.
 pub const TRIM_FLOOR: u64 = 256 << 20;
-/// A trim that takes longer than this is logged as a warning: it held the arenas' locks (and the threads waiting
-/// on them) that long.
+/// A trim, or a look at the allocator's figures, that takes longer than this is logged as a warning: it held the
+/// arenas' locks (and the threads waiting on them) that long.
 pub const TRIM_SLOW: Duration = Duration::from_millis(50);
 
 /// What the allocator holds, as `/system/health` gives it.
@@ -51,6 +51,10 @@ pub struct Figures {
     pub last_trim_released_bytes: Option<u64>,
     /// How long that trim took (ms), the arenas locked one after the other meanwhile.
     pub last_trim_took_ms: Option<u64>,
+    /// How long the trimmer's last read of the allocator's figures took (ms), the arenas locked one after the other
+    /// meanwhile; `None` before the first. A look that finds too little memory in RAM for any trim to pass
+    /// ([`trim_pass`]) does not read them and leaves this as it was.
+    pub last_look_took_ms: Option<u64>,
     /// How many trims since the start.
     pub trims: Option<u64>,
 }
@@ -78,14 +82,16 @@ static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_RELEASED: AtomicU64 = AtomicU64::new(0);
 static LAST_TOOK_MS: AtomicU64 = AtomicU64::new(0);
 static TRIMS: AtomicU64 = AtomicU64::new(0);
+/// How long the trimmer's last read of the figures took (ms); `u64::MAX` before the first.
+static LOOK_TOOK_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 /// [`retained`] right after the last trim, lowered when it is seen lower since (0 before the first trim).
 static BASELINE: AtomicU64 = AtomicU64::new(0);
 
 /// The arenas the owner set, as glibc takes them: `glibc.malloc.arena_max` in `GLIBC_TUNABLES`
-/// (`name=value:name=value`, the last one counting) or else `MALLOC_ARENA_MAX`, each a positive number. A value glibc
-/// ignores (empty, `0`, not a number) is no setting.
+/// (`name=value:name=value`, the last one counting) or else `MALLOC_ARENA_MAX`, each a positive number as glibc reads
+/// it ([`glibc_number`]). A value glibc ignores (empty, `0`, not a number) is no setting.
 fn arenas_from(malloc_arena_max: Option<&str>, tunables: Option<&str>) -> Option<u32> {
-    let positive = |v: &str| v.trim().parse::<u32>().ok().filter(|&n| n > 0);
+    let positive = |v: &str| glibc_number(v).filter(|&n| n > 0);
     let tunable = tunables.and_then(|t| {
         t.split(':')
             .filter_map(|kv| kv.split_once('='))
@@ -93,6 +99,23 @@ fn arenas_from(malloc_arena_max: Option<&str>, tunables: Option<&str>) -> Option
             .and_then(|(_, v)| positive(v))
     });
     tunable.or_else(|| malloc_arena_max.and_then(positive))
+}
+
+/// A number as glibc reads its tunables (`strtoul` with base 0): decimal, `0x`/`0X` hex or `0` octal, the whole
+/// value (around it, spaces). One too large for a `u32` is `u32::MAX`: glibc takes it, and that many arenas is no cap.
+fn glibc_number(v: &str) -> Option<u32> {
+    let v = v.trim();
+    let (digits, radix) = if let Some(h) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+        (h, 16)
+    } else if v.len() > 1 && v.starts_with('0') {
+        (&v[1..], 8)
+    } else {
+        (v, 10)
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    Some(u64::from_str_radix(digits, radix).map_or(u32::MAX, |n| u32::try_from(n).unwrap_or(u32::MAX)))
 }
 
 /// [`arenas_from`] the process's environment.
@@ -135,6 +158,7 @@ pub fn figures() -> Figures {
             last_trim_ms: None,
             last_trim_released_bytes: None,
             last_trim_took_ms: None,
+            last_look_took_ms: None,
             trims: None,
         },
         Some(i) => {
@@ -152,6 +176,10 @@ pub fn figures() -> Figures {
                 last_trim_ms: (last > 0).then_some(last),
                 last_trim_released_bytes: (last > 0).then(|| LAST_RELEASED.load(Ordering::Relaxed)),
                 last_trim_took_ms: (last > 0).then(|| LAST_TOOK_MS.load(Ordering::Relaxed)),
+                last_look_took_ms: match LOOK_TOOK_MS.load(Ordering::Relaxed) {
+                    u64::MAX => None,
+                    n => Some(n),
+                },
                 trims: Some(TRIMS.load(Ordering::Relaxed)),
             }
         }
@@ -160,9 +188,33 @@ pub fn figures() -> Figures {
 
 /// One look of the trimmer: trims when [`should_trim`] says so (or always with `force`) and answers the anonymous
 /// memory given back (`None`: no trim, or not glibc).
+///
+/// Reading the allocator's figures locks each arena in turn while glibc walks its free chunks, so it first reads
+/// `RssAnon` (no lock): [`retained`] is never above it, so when it is not over [`TRIM_FLOOR`] past the baseline no trim
+/// could pass [`should_trim`] and the figures are not read. The read is timed (`last_look_took_ms`) and logged as a
+/// warning over [`TRIM_SLOW`], as the trim is.
 pub fn trim_pass(force: bool) -> Option<u64> {
-    let i = sys::info()?;
     let before = resident_anon();
+    if let (false, Some(r)) = (force, before) {
+        // (the baseline follows what is resident down too: what is retained is at most that)
+        let baseline = BASELINE.fetch_min(r, Ordering::Relaxed).min(r);
+        if r <= baseline.saturating_add(TRIM_FLOOR) {
+            return None;
+        }
+    }
+    let t0 = std::time::Instant::now();
+    let i = sys::info()?;
+    let look = t0.elapsed();
+    let look_ms = u64::try_from(look.as_millis()).unwrap_or(u64::MAX - 1).min(u64::MAX - 1);
+    LOOK_TOOK_MS.store(look_ms, Ordering::Relaxed);
+    if look > TRIM_SLOW {
+        tracing::warn!(
+            in_use = i.in_use,
+            free = i.free,
+            look_ms,
+            "reading the allocator's figures held its locks for {look_ms} ms"
+        );
+    }
     let kept = retained(i.in_use, i.free, before);
     // (what malloc does not manage may have shrunk since the last trim: the baseline follows it down)
     let baseline = BASELINE.fetch_min(kept, Ordering::Relaxed).min(kept);
@@ -177,7 +229,9 @@ pub fn trim_pass(force: bool) -> Option<u64> {
         (Some(b), Some(a)) => b.saturating_sub(a),
         _ => 0,
     };
-    let left = sys::info().map_or(0, |a| retained(a.in_use, a.free, after));
+    // (from the figures read before the trim, not a second read and its locks: a trim frees nothing in use, and glibc
+    // still counts the pages it gave back as free, so what is resident now is what bounds it)
+    let left = retained(i.in_use, i.free, after);
     BASELINE.store(left, Ordering::Relaxed);
     let took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64);
@@ -228,6 +282,7 @@ pub fn start_trimmer() {
 
 /// glibc's own figures, summed over its arenas.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
 struct Info {
     in_use: u64,
     held: u64,
@@ -342,9 +397,15 @@ mod tests {
         assert_eq!(arenas_from(Some("2"), None), Some(2));
         assert_eq!(arenas_from(Some(" 8 "), None), Some(8));
         // values glibc ignores are no setting: the cap applies
-        for bad in ["", "0", "-1", "four", "4x"] {
+        for bad in ["", "0", "-1", "four", "4x", "0x", "0x0", "00", "08", "0xg"] {
             assert_eq!(arenas_from(Some(bad), None), None, "{bad:?}");
         }
+        // glibc reads hex and octal too: the owner's 16 stands
+        assert_eq!(arenas_from(Some("0x10"), None), Some(16));
+        assert_eq!(arenas_from(Some("0XfF"), None), Some(255));
+        assert_eq!(arenas_from(Some("010"), None), Some(8));
+        assert_eq!(arenas_from(None, Some("glibc.malloc.arena_max=0x10")), Some(16));
+        assert_eq!(arenas_from(Some("99999999999999999999999"), None), Some(u32::MAX), "glibc takes it: no cap");
         assert_eq!(arenas_from(None, Some("glibc.malloc.arena_max=3")), Some(3));
         assert_eq!(
             arenas_from(None, Some("glibc.malloc.check=0:glibc.malloc.arena_max=6:glibc.malloc.trim_threshold=1")),

@@ -1503,7 +1503,7 @@ def _system_health(req):
         "malloc": {"allocator": "glibc", "in_use_bytes": 182 * 1024 ** 2, "held_bytes": 1_210 * 1024 ** 2,
                    "free_bytes": 1_028 * 1024 ** 2, "resident_bytes": 236 * 1024 ** 2, "arenas_max": 4,
                    "last_trim_ms": req.now - 41_000, "last_trim_released_bytes": 712 * 1024 ** 2, "last_trim_took_ms": 38,
-                   "trims": 18},
+                   "last_look_took_ms": 3, "trims": 18},
         "ingest": {"memory": {"used_bytes": 212 * 1024 ** 2, "limit_bytes": 1024 ** 3}, "cached_cars": len(ds.featured)},
         "engine": {"logs_decoded": 1840, "logs_left_out": 3, "windows_rebuilt": 412, "queued": 0, "failures": 0, "last_error": None},
         "geocoder": {"mode": req.store.server_settings["geocode"]["mode"], "cache_size": 1_842, "hits_pct": 97.4},

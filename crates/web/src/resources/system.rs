@@ -1336,6 +1336,7 @@ async fn system_health(State(app): State<AppState>, v: crate::Viewer, p: Params)
             "last_trim_ms": mem.last_trim_ms,
             "last_trim_released_bytes": mem.last_trim_released_bytes,
             "last_trim_took_ms": mem.last_trim_took_ms,
+            "last_look_took_ms": mem.last_look_took_ms,
             "trims": mem.trims,
         },
         "ingest": { "memory": { "used_bytes": null, "limit_bytes": null }, "cached_cars": cached },
