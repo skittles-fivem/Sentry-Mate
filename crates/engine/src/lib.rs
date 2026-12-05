@@ -2340,4 +2340,121 @@ mod now_again_tests {
         let a = e.inner.live.activity(car, n.at_ms);
         assert!(a.as_ref().is_some_and(|a| a.doing == live::Doing::Charging), "{a:?}");
     }
+
+    /// SMO's last log: D at 40 km/h, at `t0`.
+    fn smo_drive(e: &Engine, car: CarId, t0: u64) {
+        let d =
+            model::Sample { t_ms: t0, gear: Some(model::Gear::D), speed_kmh: Some(40.0), ..model::Sample::default() };
+        e.note_now_from(car, &[d], model::Input::Smo).unwrap();
+    }
+
+    /// An API input's samples into the Now as the live path takes them (normalized first).
+    fn api_now(e: &Engine, car: CarId, input: model::Input, samples: Vec<model::Sample>) {
+        let samples = tesla_in::normalized(samples);
+        e.note_now_from(car, &samples, input).unwrap();
+    }
+
+    /// The car charges, not drives, on every reader: the stored Now, MQTT, the Now page and what the Stream Deck's
+    /// stats read (the Now page's state, charge power and energy still to add).
+    fn charges_on_every_reader(e: &Engine, car: CarId) {
+        let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+        assert!(!n.driving && !n.drives(), "{n:?}");
+        assert_eq!(n.sample.charging, Some(true), "{n:?}");
+        let topics = mqtt_topics(&n);
+        assert_eq!(topics.get("charging").map(String::as_str), Some("true"), "{topics:?}");
+        assert_ne!(topics.get("state").map(String::as_str), Some("driving"), "{topics:?}");
+        let v = query::now::now_view(e, car).unwrap();
+        assert_eq!(v.state, "charging");
+        assert!(v.charge.power_kw.is_some(), "{:?}", v.charge);
+        let a = e.inner.live.activity(car, n.at_ms);
+        assert!(a.as_ref().is_some_and(|a| a.doing == live::Doing::Charging), "{a:?}");
+    }
+
+    /// SMO's last log said D at 40 km/h; the car parks and charges. TeslaFi half a minute on says P and charging (its
+    /// P loses to SMO's gear for that minute), then a minute on a blank shift with 1 mph and charging: a Tesla can't
+    /// leave P while charging, so the car is charging on every reader, not driving by SMO's old D.
+    #[test]
+    fn a_charging_api_sample_with_no_gear_parks_a_car_smo_last_saw_in_drive() {
+        let (e, car, _rt, _dir) = engine();
+        let t0 = now_ms() / 1000 * 1000 - 10 * 60_000;
+        smo_drive(&e, car, t0);
+        let p = model::Sample {
+            t_ms: t0 + 30_000,
+            gear: Some(model::Gear::P),
+            charging: Some(true),
+            charge_power_kw: Some(7.0),
+            ..model::Sample::default()
+        };
+        api_now(&e, car, model::Input::TeslafiApi, vec![p]);
+        let blank = model::Sample {
+            t_ms: t0 + 90_000,
+            speed_kmh: Some(1.6),
+            charging: Some(true),
+            charge_power_kw: Some(7.0),
+            extra: model::SampleExtra { energy_to_charge_kwh: Some(12.0), ..model::SampleExtra::default() },
+            ..model::Sample::default()
+        };
+        api_now(&e, car, model::Input::TeslafiApi, vec![blank.clone()]);
+        charges_on_every_reader(&e, car);
+        assert_eq!(tesla_in::normalized(vec![blank])[0].gear, Some(model::Gear::P));
+        let v = query::now::now_view(&e, car).unwrap();
+        assert!(v.charge.to_full_kwh.is_some(), "{:?}", v.charge);
+    }
+
+    /// The same through local TeslaMate's mapping: its shift_state empty, its last speed carried, its state charging.
+    #[test]
+    fn a_charging_teslamate_sample_with_an_empty_shift_parks_a_car_smo_last_saw_in_drive() {
+        let (e, car, _rt, _dir) = engine();
+        let t0 = now_ms() / 1000 * 1000 - 10 * 60_000;
+        smo_drive(&e, car, t0);
+        let t = t0 + 90_000;
+        let mut c = tmlocal::map::Car::default();
+        c.apply("state", "charging", t);
+        c.apply("shift_state", "", t);
+        c.apply("speed", "2", t);
+        c.apply("charger_power", "7", t);
+        let s = c.take(t + 500, 1_000).unwrap();
+        assert_eq!((s.gear, s.speed_kmh, s.charging), (None, Some(2.0), Some(true)));
+        api_now(&e, car, model::Input::TeslamateLocal, vec![s]);
+        charges_on_every_reader(&e, car);
+    }
+
+    /// A car really driving still drives: SMO says D, then an API sample with no gear, 50 km/h and no charge said,
+    /// and again past the two minutes a gear holds against a speed (it is moving).
+    #[test]
+    fn a_car_driving_with_an_api_sample_of_no_gear_and_no_charge_still_drives() {
+        let (e, car, _rt, _dir) = engine();
+        let t0 = now_ms() / 1000 * 1000 - 10 * 60_000;
+        smo_drive(&e, car, t0);
+        let v = |t_ms: u64| model::Sample { t_ms, speed_kmh: Some(50.0), lat: Some(10.5), ..model::Sample::default() };
+        for t in [t0 + 90_000, t0 + 300_000] {
+            api_now(&e, car, model::Input::TeslaApi, vec![v(t)]);
+            let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+            assert!(n.driving && n.drives(), "{n:?}");
+            assert_eq!(n.sample.gear, Some(model::Gear::D), "{n:?}");
+            assert_eq!(query::now::now_view(&e, car).unwrap().state, "driving");
+        }
+    }
+
+    /// SMO's last log said D and SMO went quiet; the API inputs send no gear and no charge, only 0 km/h: the D holds
+    /// the car driving the two minutes a gear holds against a speed (a stop at a light), then no longer, and a late
+    /// SMO log from before then with D does not bring it back.
+    #[test]
+    fn a_drive_smo_said_last_runs_out_when_the_apis_say_0_km_h_past_the_hold() {
+        let (e, car, _rt, _dir) = engine();
+        let t0 = now_ms() / 1000 * 1000 - 10 * 60_000;
+        smo_drive(&e, car, t0);
+        let still = |t_ms: u64| model::Sample { t_ms, speed_kmh: Some(0.0), ..model::Sample::default() };
+        api_now(&e, car, model::Input::TeslafiApi, vec![still(t0 + 90_000)]);
+        let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+        assert!(n.driving && n.drives(), "within the hold: {n:?}");
+        api_now(&e, car, model::Input::TeslafiApi, vec![still(t0 + 200_000)]);
+        let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+        assert!(!n.driving && !n.drives(), "{n:?}");
+        assert_eq!(n.sample.gear, None, "{n:?}");
+        assert_ne!(query::now::now_view(&e, car).unwrap().state, "driving");
+        smo_drive(&e, car, t0 + 10_000);
+        let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+        assert!(!n.driving && !n.drives(), "a late D: {n:?}");
+    }
 }

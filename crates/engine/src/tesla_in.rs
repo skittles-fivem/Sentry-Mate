@@ -58,7 +58,7 @@ pub fn span_of(f: &tesla::ApiFact) -> ApiSpan {
 }
 
 /// The API's samples as the timeline takes them: on whole seconds, one per second, and parked when the car answered
-/// with no gear and no speed (the API sends no gear while parked).
+/// with no gear and no speed (the API sends no gear while parked), or with no gear while charging.
 /// [`normalize`] for the live fast path.
 pub(crate) fn normalized(samples: Vec<Sample>) -> Vec<Sample> {
     normalize(samples)
@@ -67,7 +67,10 @@ pub(crate) fn normalized(samples: Vec<Sample>) -> Vec<Sample> {
 fn normalize(mut samples: Vec<Sample>) -> Vec<Sample> {
     for s in &mut samples {
         s.t_ms -= s.t_ms % 1000;
-        if s.gear.is_none() && s.speed_kmh.is_none() && (s.lat.is_some() || s.odometer_km.is_some()) {
+        // (a Tesla can't leave P while it charges: a charging sample with no gear is in P whatever speed it shows,
+        // a TeslaFi blank shift with a whole mph, or TeslaMate's empty shift beside its last speed carried)
+        let still = s.speed_kmh.is_none() && (s.lat.is_some() || s.odometer_km.is_some());
+        if s.gear.is_none() && (still || s.charging == Some(true)) {
             s.gear = Some(Gear::P);
         }
     }

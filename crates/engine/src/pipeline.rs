@@ -1154,9 +1154,22 @@ impl Engine {
             (Some(&t), Some(&v)) => moving && t.saturating_add(STILL_HOLDS_MS) < v,
             _ => false,
         };
-        let gear = merged.gear.filter(|g| *g != model::Gear::P || !older("gear"));
+        // and the other way: a D, R or N older than the speed by more than [`STILL_HOLDS_MS`] doesn't keep a car whose
+        // speed says it is not clearly moving driving (SMO's last log said D and SMO went quiet, the API inputs send
+        // no gear, only their 0 km/h, and nothing ever says P)
+        let stale = |f: &str| match (at.get(f), at.get("speed_kmh")) {
+            (Some(&t), Some(&v)) => !moving && t.saturating_add(STILL_HOLDS_MS) < v,
+            _ => false,
+        };
+        let gear = merged.gear.filter(|g| if *g == model::Gear::P { !older("gear") } else { !stale("gear") });
         let charging = merged.charging.filter(|_| !older("charging"));
         let driving = crate::live::drives(gear, merged.speed_kmh, charging);
+        if gear.is_none() && merged.gear.is_some_and(|g| g != model::Gear::P) {
+            // (as a P a speed overruled: from the stored sample too, with the speed's input and the time
+            // [`STILL_HOLDS_MS`] before it, so a late D from before then can't take its place)
+            merged.gear = None;
+            overruled("gear", "speed_kmh", STILL_HOLDS_MS, &mut at, &mut from);
+        }
         // a P or a charge the speed overruled goes from the stored sample too, so every reader of the Now
         // ([`model::Now::drives`]) sees the car driving, not one in P or charging with no power; it keeps the input of
         // the speed that overruled it and the time [`STILL_HOLDS_MS`] before it, so an older value (a log come out of
