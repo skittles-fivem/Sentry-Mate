@@ -794,7 +794,8 @@ An admin of a car may give it a top-down picture (a screenshot of the phone app'
 
 - **Upload:** POST `{ name, bytes_total, compression? }` (or an `Upload-Length` header) answers 201 with the import, `upload_url` and `chunk_max_bytes` (just under 1 MB). Each PATCH body is the next chunk (`Content-Type: application/offset+octet-stream`) with `Upload-Offset`, `Upload-Length` and `Upload-SHA256` (hex or base64). A wrong offset gives `409 wrong_offset` with the offset to send from; a chunk that does not match its SHA-256 gives `422 checksum_mismatch`. One import at a time: another POST while one is unfinished gives `409 import_running`. A chunk that is stored (here and in a restore) gives back the request it took from the address's request rate, so a big file sent quickly is not slowed to the rate's pace; a refused chunk counts.
 - **Several files:** POST `{ files: [{ name, bytes_total }, ...] }` (1 to 500 files, each 1 byte to 64 GB) makes one import of them all. Every import has `files: [{ index, name, bytes_total, uploaded_bytes, upload_url }]` (`upload_url`: `/api/v1/imports/{import}/files/{index}`), and the create's `upload_url` is file 0's; the import's own PATCH is file 0. Each file's chunks go to its own address with that file's `Upload-Offset` and `Upload-Length`; different files may be sent at the same time. The import's `name` is the first file's plus " and N more files", `bytes_total` and `uploaded_bytes` the sums. Once every file is complete it goes to `checking`. Several files are taken for TeslaFi's data only (one check, one car matching, one report, with `report.uploads: [{ name, compression, packed_bytes, unpacked_bytes, files, files_skipped, rows_read, rows_used, rows_skipped }]` one per file in order); several files that are a TeslaMate backup or a CAN export fail the check with `one_file_only`, a file among TeslaFi ones that is not TeslaFi's with `not_a_teslafi_export` naming it. A page resuming after a reload matches its files to `files` by name and `bytes_total` and continues each from its `uploaded_bytes`.
-- **Status** moves `uploading` -> `checking` (pass 1) -> `ready` -> `importing` (pass 2) -> `done`, or `failed` with `error`. `ready` means checked and waiting for the cars to be matched and the import started. While checking or importing, `bytes_read` grows. Answers also carry `id`, `name`, `compression`, `uploaded_bytes`, `started_ms`, `checked_ms`, `finished_ms` and `cars_to_match`.
+- **Status** moves `uploading` -> `checking` (pass 1) -> `ready` -> `importing` (pass 2) -> `done`, or `failed` with `error`. `ready` means checked and waiting for the cars to be matched and the import started. While checking or importing, `bytes_read` grows. Answers also carry `id`, `name`, `compression`, `uploaded_bytes`, `started_ms`, `checked_ms`, `finished_ms`, `cars_to_match` and `resumes` (times a restart cut a CAN import off and it started again by itself, since it was last started by hand). While a CAN import runs, `phase` (`storing`, `waiting_for_engine`, `waiting_for_gate`, `settling`, `ended`), `progress_ms` (when it last moved on, as the server's watchdog saw it: looked at every 30 s), `logs_stored` and, while `settling`, `logs_pending` say how far it is; otherwise they are null.
+- **Nothing holds the one import slot for good:** a CAN import cut off by a restart starts again by itself at the next start (it skips the logs it stored), up to 3 times (`resumes`); cut off once more it is `failed` with `error.code: "too_many_interruptions"`. A TeslaMate or TeslaFi import cut off by a restart goes back to `ready` with `error.code: "interrupted"`, to be started again by hand. A running CAN import that does not move on for 20 minutes (no entry read, no log stored, none of its logs taken by the engine) is stopped and `failed` with `error.code: "stalled"`. An import left `uploading` (no chunk) or `ready` (not started, no cars matched) for 2 hours is abandoned: the next `POST /imports` makes it `failed` with `error.code: "abandoned"` (its upload stays until it is discarded; it takes no more chunks) and starts the new one instead of answering `409 import_running`. Each of these frees the slot; what an import stored before stays.
 - **Cars:** GET `/imports/{import}/cars` answers `{ import, items: [{ tm_car, name, vin_prefix, drives, charges, first_ms, last_ms, match, suggested }], next }` once the whole file is uploaded (`409 not_checked` before). A car here with the same VIN prefix is suggested and matched at first, unless that car is suggested for another car of the backup too (cars of the same model, year and plant share the prefix): then none of them is. PUT `{ items: [{ tm_car, match }] }` changes only the cars it names; one car here takes at most one imported car.
 - **Which car (whole VINs):** a car keeps a keyed hash of each whole VIN an import brought it (never the VIN or its
   serial), so cars of the same model, year and plant (the same VIN prefix) are told apart: an imported car goes to the
@@ -934,14 +935,20 @@ data (`kind: "teslafi"`), any other file that starts like a zip is read as a CAN
   handled as a new key's first upload is (a new car, the only car, or waiting on Settings: Cars, by the server's
   setting for new keys). Stored logs go through the data folder's write gate, as uploads do.
 - **Never doubled:** a log already here (the same name and SHA-256) is counted in `already_here`, not stored again
-  (its sidecar is added when only the sidecar was missing). Stopping part way (DELETE, a restart: the job goes back
-  to `ready` with `error.code: "interrupted"`) loses nothing; starting it again (or importing the same zip again)
-  skips what is here.
+  (its sidecar is added when only the sidecar was missing). Stopping part way (DELETE, a restart: the import starts
+  again by itself at the next start, see "Nothing holds the one import slot for good" above) loses nothing; starting
+  it again (or importing the same zip again) skips what is here.
+- **The end of the import:** once every log is stored, the import waits for the engine to take the logs it stored
+  (each car's lane works on them behind the car's live logs), so the report can name each key's car. It waits for
+  its own logs only, never for the rest of the server's work (other cars' uploads, rebuilds), ends once none of
+  them has been taken for a minute (or after 30 minutes at most), and a run started again that stored nothing new
+  does not wait at all. Logs still waiting then are counted (`logs.pending`, each car's `pending_logs`, and a
+  warning): they are worked on later, as any upload's.
 - **No cars to match:** `cars_to_match` is 0 once checked, `/cars` answers `items: []`, and Start takes no body
   fields that matter (`currency` is ignored).
 - **Report** (`report.kind: "sentry_manager_can"`, `report.imported` false after the check, true after the import):
-  - `logs: { read, imported, to_import, already_here, refused, sidecars_added, bytes }` (`to_import` from the check,
-    `imported` from the import);
+  - `logs: { read, imported, to_import, already_here, refused, sidecars_added, bytes, pending }` (`to_import` from the
+    check, `imported` and `pending` from the import);
   - `refused: { reason: n }` and `refused_logs: [{ name, reason, message }]` (the first 100). Reasons: `unsigned`
     (no CAN Bridge signature), `failed_check` (changed since it was signed, or signed for another log name or car
     key), `signed_by_another_key` (not the key this car key is paired with: trust the new key on Settings: Cars
@@ -951,7 +958,8 @@ data (`kind: "teslafi"`), any other file that starts like a zip is read as a CAN
     sidecar only if it passes the same check (`sidecars_added`); else it is counted refused, with its reason, and
     stays as it is. The check counts as the import would: a log twice in the zip once (then `already_here`);
   - `cars: [{ key, logs, imported, already_here, refused, first_ms, last_ms, car, car_name, status, other_signing_keys,
-    chain: { signing_key, count, first, last, issues, restarts }, chain_gaps, chain_forks }]` per car key. `status`:
+    chain: { signing_key, count, first, last, issues, restarts }, chain_gaps, chain_forks, pending_logs }]` per car key.
+    `status`:
     `car` (goes to `car`), `new_car` (the check: no car has it, a new car is made for it), `only_car` (the check: it
     goes to the one car here, `car`, unless its VIN turns out to be another car's), `waiting` (an admin chooses on
     Settings: Cars), `working` (still being decoded when the report was made). `chain` is the key's hash chain after
@@ -964,7 +972,10 @@ data (`kind: "teslafi"`), any other file that starts like a zip is read as a CAN
   Bridge log), `unreadable` (not a zip, a damaged entry (each entry's CRC-32 is checked), encrypted, or packed with
   a method other than stored or deflate, or a deflated entry that unpacks to over 100 times its size past 16 MiB: a
   zip bomb), `read_failed`, `store_failed` (for example no free space: logs stored before stay), `stopped`,
-  `internal_error` (a fault in the import itself; logs stored before stay).
+  `engine_busy` (the server had more than 256 pieces of work waiting for 15 minutes on end), `writes_paused` (the
+  data folder's writes stayed paused for 15 minutes on end), `stalled`, `too_many_interruptions`, `abandoned` (see
+  "Nothing holds the one import slot for good"), `internal_error` (a fault in the import itself). Logs stored before
+  any failure stay; a new import of the same zip skips them.
 - **Memory:** the zip is read once per pass as a stream, never whole: at most one log (in memory up to 16 MB,
   beyond that sealed to a spool file under the import's folder, removed after) and a few sidecars at a time.
 
