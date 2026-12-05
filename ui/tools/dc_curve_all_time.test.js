@@ -177,3 +177,50 @@ test('Charges for several cars: the curve\'s car picker counts and first car fol
     assert.equal(opts.find((o) => o[2])[0], best(ids, week));
   } finally { await context.close(); }
 });
+
+test('Charges for several cars: the curve\'s all-time car picker counts follow places picked in the Places picker', { skip: SKIP, timeout: 120000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'en-US', timezoneId: 'UTC' });
+  const page = await context.newPage();
+  try {
+    const get = async (p) => (await page.request.get(`${server.origin}${p}`)).json();
+    const counts = async (ids, q) => new Map(await Promise.all(ids.map(async (c) => [c, (await get(`/api/v1/cars/${c}/charges?kind=dc&limit=1${q}`)).totals.count])));
+    const best = (ids, m) => ids.filter((c) => m.get(c) > 0).sort((a, b) => m.get(b) - m.get(a))[0] || ids[0];
+
+    await page.goto(`${server.origin}/charges?cars=all&preset=7d`);
+    await ready(page, 'charges');
+    const panel = page.locator('section.curve-panel');
+    await panel.scrollIntoViewIfNeeded();
+    const sel = panel.locator('select[aria-label^="Car for the curve"]');
+    await sel.waitFor({ timeout: 15000 });
+    const options = async () => sel.locator('option').evaluateAll((os) => os.map((o) => [o.value, o.textContent, o.selected]));
+    const ids = (await options()).map((o) => o[0]);
+    assert.ok(ids.length > 1, 'the made-up fleet has one car');
+    const allTime = await counts(ids, '');
+    for (const [id, text] of await options()) assert.match(text, new RegExp(`\\(${allTime.get(id)} DC\\)$`), `${id}: ${text}`);
+
+    // a saved place (its name its own) at which some car's all-time DC sessions are not all of its DC sessions
+    const places = (await get('/api/v1/places?sort=visits&limit=200')).items;
+    let place = null, there = null;
+    for (const p of places.filter((x, _, a) => a.filter((y) => y.name === x.name).length === 1)) {
+      const m = await counts(ids, `&places=${encodeURIComponent(p.id)}`);
+      if (ids.some((c) => m.get(c) !== allTime.get(c))) { place = p; there = m; break; }
+    }
+    assert.ok(place, 'every saved place holds every DC session of the made-up cars; pick another way');
+
+    // picked in the Places picker (the page is not loaded again): the counts and the first car are the place's
+    await page.locator('button.pick-btn[title="Charges at saved places only"]').click();
+    const pop = page.locator('.pick-pop[aria-label="Places"]');
+    await pop.locator('label.check').filter({ has: page.locator(`span:text-is(${JSON.stringify(place.name)})`) }).locator('input').check();
+    await pop.locator('button', { hasText: 'Done' }).click();
+    const want = ids.map((id) => [id, `(${there.get(id)} DC)`]);
+    try {
+      await page.waitForFunction((w) => {
+        const os = [...document.querySelectorAll('section.curve-panel select[aria-label^="Car for the curve"] option')];
+        return w.every(([id, end]) => os.find((o) => o.value === id)?.textContent.endsWith(end));
+      }, want, { timeout: 15000 });
+    } catch { /* said below */ }
+    const opts = await options();
+    for (const [id, text] of opts) assert.match(text, new RegExp(`\\(${there.get(id)} DC\\)$`), `${id} at ${place.name}: ${text}`);
+    assert.equal(opts.find((o) => o[2])[0], best(ids, there));
+  } finally { await context.close(); }
+});

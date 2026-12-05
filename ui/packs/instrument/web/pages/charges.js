@@ -865,10 +865,15 @@ export async function mount(ctx) {
   const pFrom = ctx.params.from_ms != null ? +ctx.params.from_ms : null, pTo = ctx.params.to_ms != null ? +ctx.params.to_ms : null;
   const periodBound = pFrom != null || pTo != null;
   const inPeriod = (ms) => (pFrom == null || ms >= pFrom) && (pTo == null || ms < pTo);
-  // each car's DC sessions over all time at the chosen places (the list's count, read once): the car picker's
-  // counts and its first car follow the curve's span (null: not known)
-  let allTimeDc = null;
-  const allTimeDcCounts = () => (allTimeDc ||= (async () => {
+  // each car's DC sessions over all time at the chosen places (the list's count, read once per choice of places):
+  // the car picker's counts and its first car follow the curve's span (null: not known)
+  let allTimeDc = null, allTimeDcPlaces = null;
+  const allTimeDcCounts = () => {
+    // (the places changed since they were read: read again for the places chosen now)
+    if (allTimeDcPlaces !== (f.places || '')) { allTimeDc = null; allTimeDcPlaces = f.places || ''; }
+    return allTimeDcRead();
+  };
+  const allTimeDcRead = () => (allTimeDc ||= (async () => {
     const m = new Map(viewCars.map((cid) => [cid, null])); // in the picker's order (the first of a tie wins)
     // a few at a time: up to 256 cars, each asking the server for all of its history
     const todo = [...viewCars];
