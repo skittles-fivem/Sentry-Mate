@@ -119,7 +119,8 @@ static TRIMS: AtomicU64 = AtomicU64::new(0);
 static LOOK_TOOK_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 /// [`retained`] right after the last trim, lowered when it is seen lower since (0 before the first trim).
 static BASELINE: AtomicU64 = AtomicU64::new(0);
-/// `RssAnon` at the last look that read the figures (after its trim, if it trimmed); `u64::MAX` before the first.
+/// `RssAnon` at the last look that read the figures (after its trim, if it trimmed), lowered when a look that skips the
+/// read sees it lower since; `u64::MAX` before the first.
 static LAST_FULL_RSS: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Looks in a row that skipped the read ([`skip_look`]).
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
@@ -128,12 +129,15 @@ static SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// one, and no `glibc.malloc.arena_max` in `GLIBC_TUNABLES`), else `Some` of the number when it is a plain decimal one
 /// ([`plain_number`]; the tunable's when both are set, its last one) and `Some(None)` when it is anything else.
 /// glibc's reading of other values (hex, octal, signs, spaces, huge numbers) has changed between its versions, so
-/// those are left to glibc and not guessed at.
+/// those are left to glibc and not guessed at. So is a `GLIBC_TUNABLES` with any entry that is empty or has other
+/// than one `=`: glibc 2.38 and later ignore all of it then (and `MALLOC_ARENA_MAX` may stand), older ones read
+/// part of it.
 fn owners_arenas(malloc_arena_max: Option<&str>, tunables: Option<&str>) -> Option<Option<u32>> {
     const NAME: &str = "glibc.malloc.arena_max";
     if let Some(t) = tunables.filter(|t| t.contains(NAME)) {
+        let well_formed = t.split(':').all(|kv| kv.bytes().filter(|&b| b == b'=').count() == 1);
         let v = t.split(':').filter_map(|kv| kv.split_once('=')).rfind(|(k, _)| *k == NAME);
-        return Some(v.and_then(|(_, v)| plain_number(v)));
+        return Some(v.filter(|_| well_formed).and_then(|(_, v)| plain_number(v)));
     }
     malloc_arena_max.filter(|m| !m.is_empty()).map(plain_number)
 }
@@ -147,10 +151,10 @@ fn plain_number(v: &str) -> Option<u32> {
     v.parse().ok()
 }
 
-/// [`owners_arenas`] from the process's environment.
+/// [`owners_arenas`] from the process's environment. A value that is not UTF-8 is still set (and not a plain number).
 fn owners_arenas_env() -> Option<Option<u32>> {
-    let m = std::env::var("MALLOC_ARENA_MAX").ok();
-    let t = std::env::var("GLIBC_TUNABLES").ok();
+    let m = std::env::var_os("MALLOC_ARENA_MAX").map(|v| v.to_string_lossy().into_owned());
+    let t = std::env::var_os("GLIBC_TUNABLES").map(|v| v.to_string_lossy().into_owned());
     owners_arenas(m.as_deref(), t.as_deref())
 }
 
@@ -251,6 +255,8 @@ fn pass(force: bool) -> (Option<u64>, Option<Duration>) {
             l => Some(l),
         };
         if skip_look(r, last_full, SKIPPED.load(Ordering::Relaxed)) {
+            // (growth is measured from the lowest point since the read: memory given back and taken again counts)
+            LAST_FULL_RSS.fetch_min(r, Ordering::Relaxed);
             SKIPPED.fetch_add(1, Ordering::Relaxed);
             return (None, None);
         }
@@ -541,12 +547,17 @@ mod tests {
             "glibc.malloc.arena_max=0x10",
             "glibc.malloc.arena_max",
             "glibc.malloc.arena_max=",
+            // (one malformed entry: glibc ignores the whole string)
+            "glibc.malloc.arena_max=3:junk",
+            "glibc.malloc.arena_max=3::",
+            "glibc.malloc.arena_max=3=4",
         ] {
             assert_eq!(owners_arenas(None, Some(other)), Some(None), "{other:?}");
         }
-        // both: the tunable's
+        // both: the tunable's when it is a plain number, else not known (glibc may fall back to MALLOC_ARENA_MAX)
         assert_eq!(owners_arenas(Some("2"), Some("glibc.malloc.arena_max=7")), Some(Some(7)));
         assert_eq!(owners_arenas(Some("2"), Some("glibc.malloc.arena_max=0")), Some(None));
+        assert_eq!(owners_arenas(Some("2"), Some("glibc.malloc.arena_max=3:junk")), Some(None));
     }
 
     #[test]
