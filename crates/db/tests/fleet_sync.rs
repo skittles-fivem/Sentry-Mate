@@ -160,6 +160,106 @@ fn a_reopened_fleet_has_every_change_in_order() {
     assert_eq!(entries(&t.db), before);
 }
 
+#[test]
+fn an_error_waits_for_the_changes_it_was_worked_out_from() {
+    let t = test_db(Options::default());
+    let a = t.db.create_car(new_car("A", &["key-a"])).unwrap().id;
+    let b = t.db.create_car(new_car("B", &["key-b"])).unwrap().id;
+    // the next sync parks until it is let go, then fails
+    let (parked_tx, parked_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (parked_tx, go_rx) = (Mutex::new(parked_tx), Mutex::new(go_rx));
+    let calls = Arc::new(AtomicU64::new(0));
+    let counted = calls.clone();
+    t.db.fleet_sync_hook(Some(Arc::new(move || {
+        if counted.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Ok(());
+        }
+        parked_tx.lock().unwrap().send(()).unwrap();
+        go_rx.lock().unwrap().recv().unwrap();
+        Err(Error::Io(std::io::Error::other("the disk is gone")))
+    })));
+    // A takes key-x; its write parks
+    let mut a_car = t.db.car(a).unwrap().unwrap();
+    a_car.vehicle_keys = vec!["key-x".into()];
+    let db = t.db.clone();
+    let first = std::thread::spawn(move || db.update_car(a_car));
+    parked_rx.recv_timeout(Duration::from_secs(10)).expect("the write reaches its sync");
+    // B wants key-x too: taken by A's change, which isn't on disk yet
+    let mut b_car = t.db.car(b).unwrap().unwrap();
+    b_car.vehicle_keys = vec!["key-x".into()];
+    let (db, retry) = (t.db.clone(), b_car.clone());
+    let (b_tx, b_rx) = mpsc::channel();
+    std::thread::spawn(move || b_tx.send(db.update_car(b_car)).unwrap());
+    std::thread::sleep(Duration::from_millis(100));
+    go_tx.send(()).unwrap();
+    let e = first.join().unwrap().expect_err("A's write failed");
+    assert!(e.to_string().contains("the disk is gone"), "{e}");
+    match b_rx.recv_timeout(Duration::from_secs(10)).expect("B's call returned") {
+        // the error B's decision stood on was never on disk: B fails with the write's error, not KeyTaken
+        Err(e) => assert!(e.to_string().contains("the disk is gone"), "{e}"),
+        // (B came after the failed write on a slow machine: key-x was free)
+        Ok(()) => eprintln!("B decided after A's write failed"),
+    }
+    // key-x is free again: B gets it
+    t.db.update_car(retry).unwrap();
+    assert_eq!(t.db.car_for_key("key-x").unwrap(), Some(b));
+}
+
+#[test]
+fn a_panic_during_a_fleet_sync_fails_every_waiting_writer() {
+    let t = test_db(Options::default());
+    let cars: Vec<model::CarId> =
+        (0..5).map(|i| t.db.create_car(new_car(&format!("Car {i}"), &[&format!("key-{i}")])).unwrap().id).collect();
+    for &car in &cars {
+        t.db.set_now(now(car, DAY0)).unwrap();
+    }
+    // the first sync parks until the others are waiting behind it, then panics
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let go_rx = Mutex::new(go_rx);
+    t.db.fleet_sync_hook(Some(Arc::new(move || {
+        go_rx.lock().unwrap().recv().unwrap();
+        panic!("the sync crashed");
+    })));
+    let base = t.db.stats();
+    let (done_tx, done_rx) = mpsc::channel();
+    let spawn = |car: model::CarId| {
+        let (db, done_tx) = (t.db.clone(), done_tx.clone());
+        std::thread::spawn(move || {
+            let r = db.set_now(now(car, DAY0 + 1));
+            done_tx.send(r.map_err(|e| e.to_string())).unwrap();
+        })
+    };
+    let first = spawn(cars[0]);
+    let wait_for = |commits: u64| {
+        let start = Instant::now();
+        while t.db.stats().fleet_commits < base.fleet_commits + commits {
+            assert!(start.elapsed() < Duration::from_secs(10), "the changes were never taken in");
+            std::thread::yield_now();
+        }
+    };
+    wait_for(1);
+    let rest: Vec<_> = cars[1..].iter().map(|&car| spawn(car)).collect();
+    wait_for(5);
+    go_tx.send(()).unwrap();
+    assert!(first.join().is_err(), "the leader's thread panicked");
+    for _ in &cars[1..] {
+        let r = done_rx.recv_timeout(Duration::from_secs(10)).expect("a writer behind the panic returned");
+        let e = r.expect_err("a change behind a panicked sync");
+        assert!(e.contains("restart Sentry Mate"), "{e}");
+    }
+    for h in rest {
+        h.join().unwrap();
+    }
+    // nothing more is written, and it says so; the fleet still reads as the disk had it
+    t.db.fleet_sync_hook(None);
+    let e = t.db.set_now(now(cars[1], DAY0 + 2)).expect_err("a write after the panic");
+    assert!(e.to_string().contains("restart Sentry Mate"), "{e}");
+    for &car in &cars {
+        assert_eq!(t.db.entry(car).unwrap().unwrap().summary.now.map(|n| n.at_ms), Some(DAY0));
+    }
+}
+
 // -- what the db's stats tell of it --
 
 #[test]

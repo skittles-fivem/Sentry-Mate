@@ -192,73 +192,32 @@ impl<S: Logged> LoggedFile<S> {
         Ok(())
     }
 
-    /// Takes the journal out, to add to it without this held ([`crate::group`]): it (`None`: none is open yet), and
-    /// where and for which generation to start one. Put back with [`LoggedFile::put_journal`] before anything else
-    /// is done with this.
-    pub(crate) fn take_journal(&mut self) -> (Option<Journal>, std::path::PathBuf, u64) {
-        (self.journal.take(), self.files.log.clone(), self.generation)
-    }
-
-    pub(crate) fn put_journal(&mut self, journal: Option<Journal>) {
-        self.journal = journal;
-    }
-
-    /// Folds the journal into a new snapshot if it is due (what [`LoggedFile::commit`] does after each change), for
-    /// changes added to the journal by [`crate::group`]. The state must be what the journal and snapshot hold.
-    pub(crate) fn fold_if_due(&mut self, ctx: &Ctx) -> Result<()> {
-        let due = self
-            .journal
-            .as_ref()
-            .is_some_and(|j| S::fold_due(ctx, j.bytes, j.entries, self.snap_bytes, self.snap_plain));
-        if due {
-            self.fold(ctx, S::FOLD)?;
+    /// Takes the journal and what is known of the snapshot out, to add to the journal and fold it without this held
+    /// ([`crate::group`]). Put back with [`LoggedFile::put_tail`] before anything else is done with this.
+    pub(crate) fn take_tail(&mut self) -> Tail {
+        Tail {
+            journal: self.journal.take(),
+            generation: self.generation,
+            snap_bytes: self.snap_bytes,
+            snap_plain: self.snap_plain,
+            snap_level: self.snap_level,
         }
-        Ok(())
     }
 
-    /// Writes the state as a new snapshot and drops the journal. A cold snapshot (a finished state's, which may be
-    /// written another way than it was read: see [`Logged::encode_cold`]) is read back from the disk and compared
-    /// with the state, value for value, before it takes the old one's place.
+    pub(crate) fn put_tail(&mut self, t: Tail) {
+        self.journal = t.journal;
+        self.generation = t.generation;
+        self.snap_bytes = t.snap_bytes;
+        self.snap_plain = t.snap_plain;
+        self.snap_level = t.snap_level;
+    }
+
+    /// Writes the state as a new snapshot and drops the journal (see [`Tail::fold_from`]).
     pub(crate) fn fold(&mut self, ctx: &Ctx, which: Which) -> Result<()> {
-        let (plain, level, how) = match which {
-            Which::Cold => self.state.encode_cold(ctx)?,
-            Which::Hot | Which::Warm => (self.state.encode_state()?, LEVEL_WARM, ctx.level(which)),
-        };
-        let packed = codec::compress(&plain, how)?;
-        let mut b = header(S::KIND);
-        b.extend_from_slice(&(self.generation + 1).to_be_bytes());
-        b.push(level);
-        b.extend_from_slice(&packed);
-        if which == Which::Cold {
-            let label = ctx.label(&self.files.snap);
-            let state = &self.state;
-            ctx.write_checked(&self.files.snap, &b, &|back: &[u8]| {
-                let body = check_header(back, S::KIND, &label)?;
-                parse_gen_level(body, &label)?;
-                let plain = codec::decompress(&body[9..]).map_err(|e| e.in_file(&label))?;
-                let read = S::decode_state(&plain).map_err(|e| e.in_file(&label))?;
-                match state.same_as(&read)? {
-                    true => Ok(()),
-                    false => Err(Error::Damaged {
-                        file: label.clone(),
-                        why: "its new snapshot does not read back as it was written; the old one was kept".into(),
-                    }),
-                }
-            })?;
-        } else {
-            ctx.write_atomic(&self.files.snap, &b)?;
-        }
-        self.generation += 1;
-        self.snap_bytes = b.len() as u64;
-        self.snap_plain = plain.len() as u64;
-        self.snap_level = level;
-        self.journal = None;
-        ctx.crash_point(crate::Crash::BeforeJournalRemoved)?;
-        remove_if_exists(&self.files.log)?;
-        if let Some(d) = self.files.log.parent() {
-            sync_dir(d);
-        }
-        Ok(())
+        let mut t = self.take_tail();
+        let r = t.fold_from(ctx, &self.files, &self.state, which);
+        self.put_tail(t);
+        r
     }
 
     /// Whether the state is all in a snapshot at the level finished states are kept at (nothing in the journal).
@@ -282,6 +241,76 @@ impl<S: Logged> LoggedFile<S> {
         self.state = S::empty();
         self.fold(ctx, Which::Hot)?;
         remove_if_exists(&self.files.snap)?;
+        Ok(())
+    }
+}
+
+/// A [`LoggedFile`] without its state: the journal and the snapshot it follows.
+pub(crate) struct Tail {
+    journal: Option<Journal>,
+    generation: u64,
+    snap_bytes: u64,
+    snap_plain: u64,
+    snap_level: u8,
+}
+
+impl Tail {
+    /// Adds entries to the journal (started if none is open yet) with one write and one sync.
+    pub(crate) fn append_all(&mut self, ctx: &Ctx, files: &Files, entries: &[Vec<u8>]) -> Result<()> {
+        let j = match &mut self.journal {
+            Some(j) => j,
+            None => self.journal.insert(Journal::create(ctx, &files.log, self.generation)?),
+        };
+        j.append_all(entries)
+    }
+
+    /// Whether the journal is due to be folded (what [`LoggedFile::commit`] checks after each change).
+    pub(crate) fn fold_due<S: Logged>(&self, ctx: &Ctx) -> bool {
+        self.journal.as_ref().is_some_and(|j| S::fold_due(ctx, j.bytes, j.entries, self.snap_bytes, self.snap_plain))
+    }
+
+    /// Writes `state`, which must be what the snapshot and journal hold, as a new snapshot and drops the journal. A
+    /// cold snapshot (a finished state's, which may be written another way than it was read: see
+    /// [`Logged::encode_cold`]) is read back from the disk and compared with the state, value for value, before it
+    /// takes the old one's place.
+    pub(crate) fn fold_from<S: Logged>(&mut self, ctx: &Ctx, files: &Files, state: &S, which: Which) -> Result<()> {
+        let (plain, level, how) = match which {
+            Which::Cold => state.encode_cold(ctx)?,
+            Which::Hot | Which::Warm => (state.encode_state()?, LEVEL_WARM, ctx.level(which)),
+        };
+        let packed = codec::compress(&plain, how)?;
+        let mut b = header(S::KIND);
+        b.extend_from_slice(&(self.generation + 1).to_be_bytes());
+        b.push(level);
+        b.extend_from_slice(&packed);
+        if which == Which::Cold {
+            let label = ctx.label(&files.snap);
+            ctx.write_checked(&files.snap, &b, &|back: &[u8]| {
+                let body = check_header(back, S::KIND, &label)?;
+                parse_gen_level(body, &label)?;
+                let plain = codec::decompress(&body[9..]).map_err(|e| e.in_file(&label))?;
+                let read = S::decode_state(&plain).map_err(|e| e.in_file(&label))?;
+                match state.same_as(&read)? {
+                    true => Ok(()),
+                    false => Err(Error::Damaged {
+                        file: label.clone(),
+                        why: "its new snapshot does not read back as it was written; the old one was kept".into(),
+                    }),
+                }
+            })?;
+        } else {
+            ctx.write_atomic(&files.snap, &b)?;
+        }
+        self.generation += 1;
+        self.snap_bytes = b.len() as u64;
+        self.snap_plain = plain.len() as u64;
+        self.snap_level = level;
+        self.journal = None;
+        ctx.crash_point(crate::Crash::BeforeJournalRemoved)?;
+        remove_if_exists(&files.log)?;
+        if let Some(d) = files.log.parent() {
+            sync_dir(d);
+        }
         Ok(())
     }
 }
