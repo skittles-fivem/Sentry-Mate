@@ -184,6 +184,24 @@ impl std::ops::Deref for AppState {
     }
 }
 
+/// An [`AppState`] held without keeping it alive: for what the state's own parts hold (the engine's import replay),
+/// so that a server started again in the same process lets the last start's state and engine go.
+#[derive(Clone)]
+pub struct WeakAppState(std::sync::Weak<Inner>);
+
+impl AppState {
+    pub fn downgrade(&self) -> WeakAppState {
+        WeakAppState(Arc::downgrade(&self.0))
+    }
+}
+
+impl WeakAppState {
+    /// The state, while something else still holds it.
+    pub fn upgrade(&self) -> Option<AppState> {
+        self.0.upgrade().map(AppState)
+    }
+}
+
 /// Builds an [`AppState`].
 pub struct Builder {
     accounts: Arc<Accounts>,

@@ -2234,18 +2234,24 @@ pub(crate) fn views_now(app: &AppState) -> Vec<(String, Value)> {
 
 /// How a damaged drives table gets its imported rows back: the kept uploads of the imports are read again, for one
 /// car, nothing stored (see [`engine::repair`]). Register it with [`Engine::set_import_replay`] at the server's start.
+/// It holds the state weakly: the state holds the engine (its cars), and the engine holds this, so a strong hold would
+/// keep both (and their open files) for good once the server started again; with the state gone it gives nothing.
 pub fn replay(app: &AppState) -> Arc<dyn engine::repair::ImportReplay> {
-    Arc::new(Replay { app: app.clone() })
+    Arc::new(Replay { app: app.downgrade() })
 }
 
 struct Replay {
-    app: AppState,
+    app: crate::WeakAppState,
 }
 
 impl Replay {
     /// One import's drives of a car, read again from its kept files.
-    fn read(&self, e: &Engine, j: &Job, plan: engine::importer::ReplayPlan) -> Result<Vec<model::Drive>, String> {
-        let app = &self.app;
+    fn read(
+        app: &AppState,
+        e: &Engine,
+        j: &Job,
+        plan: engine::importer::ReplayPlan,
+    ) -> Result<Vec<model::Drive>, String> {
         let parts = j.parts();
         let live = Live::new(1);
         let r = if j.is_teslafi() {
@@ -2273,8 +2279,9 @@ impl Replay {
 impl engine::repair::ImportReplay for Replay {
     fn drives(&self, e: &Engine, car: model::CarId) -> engine::repair::Replayed {
         use engine::repair::{Gone, HeldOut};
-        let app = &self.app;
         let mut out = engine::repair::Replayed::default();
+        let Some(app) = self.app.upgrade() else { return out };
+        let app = &app;
         let Ok(all) = imports(app) else { return out };
         if load(app, &all).is_err() {
             return out;
@@ -2311,7 +2318,7 @@ impl engine::repair::ImportReplay for Replay {
                 .filter_map(|c| c.car.joins.map(|to| (c.car.tm_car, to)))
                 .collect();
             let plan = engine::importer::ReplayPlan { car, mine: mine.iter().map(|c| c.car.tm_car).collect(), joins };
-            let drives = match self.read(e, &j, plan) {
+            let drives = match Replay::read(app, e, &j, plan) {
                 Ok(d) => d,
                 Err(why) => {
                     out.gone.push(gone(format!("its upload can't be read: {why}")));

@@ -3009,6 +3009,7 @@ impl Control {
             self.test.webs.send_modify(|w| w.push(_side.web_writes.clone()));
             if let Some(a) = &_side.app {
                 self.test.accounts.send_modify(|s| s.push(Arc::downgrade(&a.accounts)));
+                self.test.apps.send_modify(|s| s.push(a.downgrade()));
             }
             self.test.starts.send_modify(|s| s.push((e.engine.clone(), _offer.offer.clone())));
         }
@@ -3033,6 +3034,8 @@ struct TestHooks {
     webs: tokio::sync::watch::Sender<Vec<web::WebWrites>>,
     /// Each start's accounts, in turn (held weakly: they end with that start's last clone of its state).
     accounts: tokio::sync::watch::Sender<Vec<std::sync::Weak<accounts::Accounts>>>,
+    /// Each start's web side's state, in turn (held weakly, as the accounts).
+    apps: tokio::sync::watch::Sender<Vec<web::WeakAppState>>,
     restart: tokio::sync::Notify,
 }
 
@@ -3702,6 +3705,43 @@ mod tests {
         r.unwrap();
     }
 
+    /// After a restart in the same process, the first start's web side's state (its accounts with it, their files open)
+    /// is let go: its engine's import replay doesn't keep it, nor it that engine, for good.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn after_a_restart_the_first_starts_web_state_is_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctl, d, k) = new_server(dir.path());
+        let net = Net { bind: "127.0.0.1".into(), upload: 0, web: 0 };
+        let env = MoveEnv::default();
+        let serving = serve(&d, &k, &net, &[], &env, accounts::Hashing::FAST_FOR_TESTS, &ctl);
+        tokio::pin!(serving);
+        let mut starts = ctl.test.starts.subscribe();
+        tokio::select! {
+            r = &mut serving => panic!("the server ended: {r:?}"),
+            _ = async {
+                first_start(&ctl).await;
+                assert!(ctl.test.apps.borrow()[0].upgrade().is_some());
+                ctl.test.restart.notify_one();
+                let again = tokio::time::timeout(Duration::from_secs(120), starts.wait_for(|s| s.len() == 2)).await;
+                assert!(again.is_ok(), "the server didn't start again");
+                let (app, accounts) = (ctl.test.apps.borrow()[0].clone(), ctl.test.accounts.borrow()[0].clone());
+                for _ in 0..600 {
+                    if app.upgrade().is_none() && accounts.strong_count() == 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert!(app.upgrade().is_none(), "the first start's web state is still held 30 s after the restart");
+                assert_eq!(accounts.strong_count(), 0, "the first start's accounts are still held");
+                assert!(ctl.test.apps.borrow()[1].upgrade().is_some(), "the second start's web state is gone");
+            } => {}
+        }
+        ctl.stop.send_replace(true);
+        let r = tokio::time::timeout(Duration::from_secs(20), &mut serving).await;
+        let Ok(r) = r else { panic!("the server still ran 20 s after the stop signal") };
+        r.unwrap();
+    }
+
     /// A write of the web side under way when a restart stops it (held here) notes a session's use from another
     /// address after the stop closed the writes: the web side's final flush comes after it (the second start reads the
     /// session's journal with it), and the first start's accounts, outliving the second start's opening (a clone of
@@ -3754,9 +3794,8 @@ mod tests {
             } => first,
         };
         let opened = std::fs::read(&journal).unwrap();
-        // the first start's accounts outlive the second start's opening (its engine keeps its web side's state for an
-        // import's replay, and that state its engine): their flush, as their drop runs it, and then this test's clone
-        // let go
+        // the first start's accounts outlive the second start's opening (here this test's clone, as a clone of its
+        // state still held somewhere would): their flush, as their drop runs it, and then this test's clone let go
         tokio::task::spawn_blocking(move || {
             first.maintain().unwrap();
             drop(first);
