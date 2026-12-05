@@ -464,11 +464,13 @@ impl Sessions {
         let mut st = self.lock();
         // (set under `state`, as every write looks at it there: none comes after this one)
         self.retired.store(true, Ordering::SeqCst);
+        // always taken, even with nothing to write: a write that saw `retired` unset may have let `state` go and still
+        // be appending (it holds the journal), and the journal must be done with before it is opened again
+        let mut j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
         if !flush || st.dirty.is_empty() {
             return Ok(());
         }
         let events = st.take_dirty();
-        let mut j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
         drop(st);
         j.append(&self.vault, &events)
     }
@@ -531,6 +533,29 @@ mod tests {
 
     fn lock_journal(s: &Sessions) -> MutexGuard<'_, Journal> {
         s.journal.lock().unwrap()
+    }
+
+    #[test]
+    fn retiring_waits_for_a_write_still_holding_the_journal() {
+        let (_t, data, v) = crate::journal::tests::vault();
+        let s = Arc::new(Sessions::open(Arc::new(v), &data.join("s.journal"), T0).unwrap());
+        // a write past its `retired` check: it took the journal under `state`, let `state` go, and is appending
+        let held = lock_journal(&s);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s2 = s.clone();
+        let t = std::thread::spawn(move || {
+            let r = s2.retire(false);
+            let _ = tx.send(());
+            r
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+            "retire returned while a write still held the journal"
+        );
+        drop(held);
+        rx.recv_timeout(std::time::Duration::from_secs(10)).expect("retire returns once the write is done");
+        t.join().unwrap().unwrap();
+        assert!(s.is_retired());
     }
 
     #[test]
