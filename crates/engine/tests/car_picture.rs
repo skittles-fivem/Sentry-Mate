@@ -210,7 +210,9 @@ fn a_crop_that_is_not_the_drawings_shape_changes_nothing() {
     let k = kit();
     let (e, car) = (&k.engine, k.car);
     let pic = picture(390, 844);
-    let wrong = Crop { x: 0.0, y: 0.0, w: 0.5, h: 0.5 };
+    // the whole width and half the height: 390 by 422 px, nearly square, far from 13:28 (a half by a half would be
+    // 195 by 422, within the 2% the shape is allowed)
+    let wrong = Crop { x: 0.0, y: 0.0, w: 1.0, h: 0.5 };
     let r = fleet::put_picture(e, car, 1, &pic, Some(wrong)).map(|_| ());
     assert!(matches!(r, Err(QueryError::Invalid { .. })), "{r:?}");
     assert!(fleet::picture(e, car).unwrap().is_none());
