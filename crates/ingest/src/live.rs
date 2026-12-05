@@ -56,8 +56,18 @@ pub trait LiveSink: Send + Sync {
 
 /// The path of the live stream.
 pub const PATH: &str = "/api/can/live";
-/// A stream is ended after this (the bridge opens the next at once).
+/// A stream is ended after this at most (the bridge opens the next at once): each one after a time of its own up to
+/// [`SPREAD`] shorter ([`stream_for`]), so the streams of many cars opened together (a server restart, a network
+/// back) do not all end and open again together each time.
 pub const MAX_STREAM: Duration = Duration::from_secs(300);
+/// How much shorter than [`MAX_STREAM`] a stream may be made.
+pub const SPREAD: Duration = Duration::from_secs(60);
+
+/// How long a stream runs: [`MAX_STREAM`] less a share of [`SPREAD`] picked by `r` (a random number).
+pub fn stream_for(r: u64) -> Duration {
+    let spread = SPREAD.as_millis() as u64;
+    MAX_STREAM.saturating_sub(Duration::from_millis(r % (spread + 1)))
+}
 /// A stream with nothing for this long is ended.
 pub const IDLE: Duration = Duration::from_secs(30);
 /// A running stream looks at its upload token again this often (while data comes), so a revoked token ends it.
@@ -197,7 +207,8 @@ pub(crate) async fn stream(State(up): State<Arc<Uploads>>, req: Request) -> Resu
     let (sink, token, opened) = admit_with(&up, conn, token, shown).await?;
     let key = opened.id;
     let generation = up.live_begin(&key);
-    let until = tokio::time::Instant::now() + MAX_STREAM;
+    // (no random number: the most, as before)
+    let until = tokio::time::Instant::now() + stream_for(getrandom::u64().unwrap_or(0));
     let mut body = req.into_body();
     let mut lines = Lines::default();
     let mut frames = Vec::new();
@@ -267,6 +278,17 @@ mod tests {
         l.frames(b" (1700000000.000001) can1 321#00\n(1700000000.000002) can1 321#01\n", &mut out);
         assert_eq!(out.len(), 2, "the long line dropped whole, the next read");
         assert_eq!(out[1].payload(), &[1]);
+    }
+
+    #[test]
+    fn streams_end_after_times_of_their_own_never_past_the_most() {
+        assert_eq!(stream_for(0), MAX_STREAM);
+        assert_eq!(stream_for(60_000), MAX_STREAM - SPREAD);
+        assert_eq!(stream_for(60_001), MAX_STREAM);
+        let picked: std::collections::HashSet<u64> =
+            (0..64).map(|_| stream_for(getrandom::u64().unwrap()).as_secs()).collect();
+        assert!(picked.iter().all(|s| (240..=300).contains(s)), "{picked:?}");
+        assert!(picked.len() >= 20, "spread over the minute: {picked:?}");
     }
 
     #[test]
