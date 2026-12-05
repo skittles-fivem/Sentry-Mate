@@ -6,8 +6,10 @@
 //! given an upload token from its own page, a local TeslaMate added with its cars matched), and gives it real data
 //! before the run:
 //!
-//! - each car's bridge sends days of CAN logs at once (`--history-days`; a few hours for the full-rate cars), as one
-//!   back from days away does: the same car and key as its live logs, its chain unbroken;
+//! - each car's bridge sends days of CAN logs at once (`--history-days`; `--history-cars` of them, the others and
+//!   the full-rate cars a few hours), as one back from days away does: the same car and key as its live logs, its
+//!   chain unbroken, each bridge from its own address and several logs at once; then it goes on with its logs as they
+//!   come while the server digests the history (the run starts once it has: `settle` in the report);
 //! - the second car gets years of TeslaMate history before its first CAN log (`--api-history-days`): API data only;
 //! - a made-up MQTT broker on 127.0.0.1 publishes TeslaMate values for the cars all along (see `mqtt`), so their
 //!   stored API data grows while full rebuilds run, as the owner's did.
@@ -30,10 +32,11 @@
 //! - with `--browser`, headless Chromium has the Overview of a few cars open and the page's drawing is measured too.
 //!
 //! A summary is printed every minute; `report.json` is written at the end. The exit code is 1 when a stall counts
-//! (one a restart does not excuse: see `state::Stall::excused`), 3 when the run measured too little (a car with
-//! fewer than `--coverage-pct` of its logs taken or a gap of more than 2 minutes and the threshold, a heavy action
-//! that never ended well, the connections page behind, no full rebuild working for `--min-full-rebuild-mins`), 2
-//! when the run itself failed, 0 otherwise. The same `--seed` makes the same cars, logs and chaos choices (the timing
+//! (one a restart does not excuse: see `state::Stall::excused`), 3 when a check failed (a car with fewer than
+//! `--coverage-pct` of its logs taken or a gap of more than 2 minutes and the threshold, a heavy action that never
+//! ended well, the connections page behind, no full rebuild working for `--min-full-rebuild-mins`, a restart longer
+//! than `--restart-max-secs` or a SIGTERM that needed the kill, an exception in a watched page, a run that began
+//! before the server digested the history), 2 when the run itself failed, 0 otherwise. The same `--seed` makes the same cars, logs and chaos choices (the timing
 //! is the machine's), so a stall can be played again.
 //!
 //! Everything is made up: the cars, VINs, keys, positions (open sea) and accounts.
@@ -94,6 +97,14 @@ struct Opts {
     /// Days of CAN logs each car's bridge sends before the run (a log a minute, ending at the run's start).
     #[arg(long, default_value_t = 7.0)]
     history_days: f64,
+    /// Of the cars, how many send `--history-days` (the first ones; default: all): one back from days away. The
+    /// others send `--other-history-hours`. The server decodes a history at its own pace (the report's
+    /// `settle.decoded_per_s`) and the run starts once it has, so this sizes the setup.
+    #[arg(long)]
+    history_cars: Option<u32>,
+    /// Hours of CAN logs the cars past `--history-cars` send before the run.
+    #[arg(long, default_value_t = 2.0)]
+    other_history_hours: f64,
     /// Hours of CAN logs the full-rate cars send before the run (their logs are large).
     #[arg(long, default_value_t = 2.0)]
     full_rate_history_hours: f64,
@@ -300,7 +311,14 @@ async fn run(o: Opts) -> Res<u8> {
     for (i, car) in cars.iter().enumerate() {
         let token = setup::car_token(&web, car).await?;
         let full = i >= n - n_full;
-        let back_ms = if full { o.full_rate_history_hours * 3_600_000.0 } else { o.history_days * 86_400_000.0 } as u64;
+        let long = !full && (i as u32) < o.history_cars.unwrap_or(o.cars);
+        let back_ms = if full {
+            o.full_rate_history_hours * 3_600_000.0
+        } else if long {
+            o.history_days * 86_400_000.0
+        } else {
+            o.other_history_hours * 3_600_000.0
+        } as u64;
         let start = minute_floor(history_until.saturating_sub(back_ms.max(60_000)));
         let days = (back_ms.div_ceil(86_400_000) as u32) + run_days + 1;
         let sc = feed::scenario(o.seed, i as u32 + 1, start, days, full);
@@ -309,6 +327,9 @@ async fn run(o: Opts) -> Res<u8> {
         let mut role = Vec::new();
         if full {
             role.push("full rate");
+        }
+        if long && o.history_cars.is_some() {
+            role.push("back from days away");
         }
         if i == 1 && o.api_history_days > 0 {
             role.push("years of API data before its CAN");
@@ -591,11 +612,29 @@ async fn settle(web: &http::Web, limit: Duration, cars: u32) -> Settle {
             quiet = if queued_total(&out.queued) <= idle_at { quiet + 1 } else { 0 };
             if said.elapsed() >= Duration::from_secs(60) {
                 said = tokio::time::Instant::now();
+                // (what the engine works on: its holds of the cars)
+                let now = now_ms();
+                let holds: Vec<String> = j["engine"]["holds"]["cars"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(4)
+                    .map(|h| {
+                        format!(
+                            "{} {} {} s",
+                            h["car"].as_str().unwrap_or("?"),
+                            h["what"].as_str().unwrap_or("?"),
+                            now.saturating_sub(h["since_ms"].as_u64().unwrap_or(now)) / 1000
+                        )
+                    })
+                    .collect();
                 say(&format!(
-                    "settling: {} queued, {} logs decoded ({:.1} a second)",
+                    "settling: {} queued, {} logs decoded ({:.1} a second), {} windows rebuilt; holding: {}",
                     queued_total(&out.queued),
                     out.decoded,
-                    out.decoded_per_s
+                    out.decoded_per_s,
+                    j["engine"]["windows_rebuilt"],
+                    if holds.is_empty() { "nothing".to_string() } else { holds.join(", ") }
                 ));
             }
             if quiet >= 2 {

@@ -7,7 +7,7 @@
 //! log is a mark from the moment it is due, made on the clock whatever the sender is doing (see [`run`]): its Overview
 //! must show the log's newest sample. The bridges come from several loopback
 //! addresses (the server counts its limits per client address, and a fleet's bridges are each on their own
-//! network), at most 8 cars to an address.
+//! network), each bridge from its own.
 
 use crate::http::{Resp, Tls, request_from};
 use crate::state::{S, Uploading, with};
@@ -21,10 +21,9 @@ use tokio::sync::Semaphore;
 
 /// The bridge sends a log when it is closed: a second and a half after its last frame.
 pub const SEND_AFTER_MS: u64 = 1_500;
-/// Cars to a loopback address.
-pub const CARS_PER_ADDRESS: usize = 8;
-/// Uploads at once from one address (the upload port takes at most 32 connections per address).
-const SLOTS_PER_ADDRESS: usize = 24;
+/// Uploads at once from one address (the upload port takes at most 32 connections per address, and tells a bridge
+/// to send at most 16 at once: `maxParallel`).
+const SLOTS_PER_ADDRESS: usize = 16;
 
 pub struct Uploader {
     pub tls: Tls,
@@ -33,20 +32,19 @@ pub struct Uploader {
     pub slots: Semaphore,
 }
 
-/// The uploaders, one per loopback address.
+/// The uploaders, one per loopback address: each bridge on its own, as a fleet's cars are each on their own network.
 pub struct Pool(pub Vec<Arc<Uploader>>);
 
 impl Pool {
-    /// Enough addresses for `cars` bridges (and the spares on the first): 127.0.0.10, .11, ...
+    /// An address for each of `cars` bridges: 127.1.0.10, .11, ... (250 to a /24).
     pub fn new(tls: &Tls, port: u16, cars: usize) -> Pool {
-        let n = cars.div_ceil(CARS_PER_ADDRESS).clamp(1, 200);
         Pool(
-            (0..n)
+            (0..cars.max(1))
                 .map(|i| {
                     Arc::new(Uploader {
                         tls: tls.clone(),
                         port,
-                        src: Some(Ipv4Addr::new(127, 0, 0, 10 + i as u8)),
+                        src: Some(Ipv4Addr::new(127, 1, (i / 250) as u8, 10 + (i % 250) as u8)),
                         slots: Semaphore::new(SLOTS_PER_ADDRESS),
                     })
                 })
@@ -55,8 +53,7 @@ impl Pool {
     }
 
     pub fn for_car(&self, i: usize) -> Arc<Uploader> {
-        let n = self.0.len().max(1);
-        self.0[(i / CARS_PER_ADDRESS) % n].clone()
+        self.0[i % self.0.len()].clone()
     }
 }
 
@@ -227,8 +224,9 @@ async fn next_log(logs: synth::Logs, target: bool) -> Option<(synth::Logs, Optio
     .ok()
 }
 
-/// Logs of the history sent at once by one bridge (as its `maxParallel` lets it).
-const HISTORY_AT_ONCE: usize = 3;
+/// Logs of the history sent at once by one bridge: half the `maxParallel` the server tells a bridge (16), each log
+/// then its sidecar, so its live log and the connections kept alive have room.
+const HISTORY_AT_ONCE: usize = 8;
 
 /// Sends the car's history: its logs due before `until_ms`, at once (a few at a time, as the bridge does; made on a
 /// thread of their own meanwhile). How many; the iterator goes on to the live logs.
