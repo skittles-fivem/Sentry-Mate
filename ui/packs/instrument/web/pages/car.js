@@ -907,9 +907,11 @@ export async function mount(ctx) {
         h('span', { class: 'faint' }, 'Updates by itself when a drive, charge or parked spell starts or ends.')),
       panel({ title: 'Summary', icon: 'stats' }, summary),
       panel({ title: 'Battery', icon: 'battery', cover: ['overview.chart.charge_level', 'overview.control.shared_crosshair', 'overview.chart.legend_toggle'],
-        side: h('span', { class: 'row' }, srcMark(series, { short: true }), csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'battery', p.preset), series.t_ms.map((t, i) => ({ t, soc: series.values.soc_pct?.[i], range: series.values[rk]?.[i], volts: series.values.pack_v?.[i], amps: series.values.pack_a?.[i], state: series.state?.[i] })), [timeColumn('Time', 't', tz), column('Battery', 'soc', 'percent'), column(rangeLabel(), 'range', 'range'), column('Battery voltage', 'volts', 'voltage'), column('Battery current (into the pack)', 'amps', 'current'), column('State', 'state')]) }),
+        side: h('span', { class: 'row' }, srcMark(series, { short: true }), csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'battery', p.preset), series.t_ms.map((t, i) => ({ t, soc: series.values.soc_pct?.[i], range: series.values[rk]?.[i], volts: series.values.pack_v?.[i], voltsLo: series.values['pack_v.min']?.[i], voltsHi: series.values['pack_v.max']?.[i], amps: series.values.pack_a?.[i], ampsLo: series.values['pack_a.min']?.[i], ampsHi: series.values['pack_a.max']?.[i], state: series.state?.[i] })), [timeColumn('Time', 't', tz), column('Battery', 'soc', 'percent'), column(rangeLabel(), 'range', 'range'), column('Battery voltage (mean)', 'volts', 'voltage'), column('Battery voltage lowest', 'voltsLo', 'voltage'), column('Battery voltage highest', 'voltsHi', 'voltage'), column('Battery current into the pack (mean)', 'amps', 'current'), column('Battery current lowest', 'ampsLo', 'current'), column('Battery current highest', 'ampsHi', 'current'), column('State', 'state')]) }),
           h('a', { class: 'panel-link', href: ctx.link('battery'), cover: 'overview.link.charge_level' }, 'Battery', icon('chev-r', 'ico--sm'))) },
-      battLegend, battEl, packEl, h('p', { class: 'note' }, 'Shaded blue: asleep (the battery holds). Grey: unknown, no log; the lines break there. Battery voltage and current are the pack’s own, from the car’s logs (its battery management system): the current is positive into the pack (charging, regenerating) and negative out of it (driving), and none is sent while the car sleeps.', series.sources?.length > 1 ? ` Points: ${series.source_label}. Where SMO has data its seconds are used; the Tesla API only fills what SMO lacks.` : '')),
+      battLegend, battEl, packEl, h('p', { class: 'note' }, 'Shaded blue: asleep (the battery holds). Grey: unknown, no log; the lines break there. ', hasPack(series)
+        ? 'Battery voltage and current are the pack’s own, from the car’s logs (its battery management system): the current is positive into the pack (charging, regenerating) and negative out of it (driving), and none is sent while the car sleeps. Each line is the mean of its stretch of time; the band behind it reaches from that stretch’s lowest to its highest, and the chips give the period’s lowest and highest.'
+        : 'Battery voltage and current: none in this period. They come only from the car’s own logs (its battery management system), which the Tesla API and imported history do not have.', series.sources?.length > 1 ? ` Points: ${series.source_label}. Where SMO has data its seconds are used; the Tesla API only fills what SMO lacks.` : '')),
       panel({ title: 'Charging', icon: 'bolt', cover: ['overview.chart.charging_details.power', 'overview.chart.charging_details.energy', 'overview.chart.charging_details.ac_current', 'overview.chart.charging_details.ac_voltage', 'overview.chart.charging_details.battery_heater'],
         side: h('span', { class: 'row' }, csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'charging', p.preset), chgRows.filter((r) => r.power != null), [timeColumn('Time', 't', tz), column('Charge', 'charge'), column('Kind', 'kind'), column('Power', 'power', 'power'), column('Battery heating', 'heater', 'power'), column('Energy added', 'energy', 'energy'), column('Volts', 'volts', 'voltage'), column('Amps', 'amps', 'current')]) }),
           h('a', { class: 'panel-link', href: ctx.link('charges'), cover: 'overview.link.charging_stats' }, 'Charges', icon('chev-r', 'ico--sm'))) },
@@ -974,6 +976,8 @@ export async function mount(ctx) {
 
   const plots = {};
   let chgRows = [];
+  // the pack's voltage or current anywhere in the series (only the car's own logs have them)
+  const hasPack = (series) => ['pack_v', 'pack_a'].some((f) => (series.values?.[f] || []).some((v) => v != null));
   // the battery's level and range above, the pack's own voltage and current under them on the same time axis
   function batteryChart(el, packEl, legendHost, series, rk, from, to) {
     const xs = series.t_ms.map((t) => t / 1000);
@@ -987,15 +991,29 @@ export async function mount(ctx) {
     // when the car sends none
     const plain = (a) => xs.map((_, i) => a?.[i] ?? null);
     const volts = plain(series.values.pack_v), amps = plain(series.values.pack_a);
+    // the line is each bucket's mean; a bucket's lowest and highest (`.min`, `.max`, sent for any bucket over 1 s) are
+    // what the chips, the scales and the shaded band behind each line use: the current swings by hundreds of amps
+    // within a bucket (a pull away, regen, a short charge), which the mean hides
+    const lo = (f) => xs.map((_, i) => series.values[`${f}.min`]?.[i] ?? series.values[f]?.[i] ?? null);
+    const hi = (f) => xs.map((_, i) => series.values[`${f}.max`]?.[i] ?? series.values[f]?.[i] ?? null);
+    const vLo = lo('pack_v'), vHi = hi('pack_v'), aLo = lo('pack_a'), aHi = hi('pack_a');
     const mm = (a) => { const f = a.filter((v) => v != null); return f.length ? [Math.min(...f), Math.max(...f)] : [null, null]; };
     const [s0, s1] = mm(soc), [r0, r1] = mm(range);
+    const [v0] = mm(vLo), [, v1] = mm(vHi), [a0] = mm(aLo), [, a1] = mm(aHi);
+    const spanLH = (x0, x1, kind) => (x0 == null ? 'no data' : `${format(x0, kind)} – ${format(x1, kind)}`);
+    // a car with no logs of its own (the Tesla API only) or a period of imported history alone has neither: no plot
+    const pack = hasPack(series);
+    packEl.hidden = !pack;
+    if (!pack) delete plots.pack;
     const entries = [
       { key: 'soc', label: 'Battery', color: '--c-soc', plot: 'batt', index: 1, idle: s0 != null ? `${pct(s0)} – ${pct(s1)}` : 'no data' },
       { key: 'range', label: rk === 'ideal_range_km' ? 'Ideal range' : 'Range as the car shows', color: '--live', plot: 'batt', index: 2, idle: r0 != null ? `${formatNumber(r0, { maximumFractionDigits: 0 })} – ${formatNumber(r1, { maximumFractionDigits: 0 })} ${unitLabel('range')}` : 'no data' },
-      { key: 'pack_v', label: 'Battery voltage', color: '--c-power', plot: 'pack', index: 1, idle: span(volts, 'voltage') },
-      { key: 'pack_a', label: 'Battery current', color: '--c-charge', plot: 'pack', index: 2, idle: span(amps, 'current') },
+      ...(pack ? [
+        { key: 'pack_v', label: 'Battery voltage', color: '--c-power', plot: 'pack', index: 1, idle: spanLH(v0, v1, 'voltage') },
+        { key: 'pack_a', label: 'Battery current', color: '--c-charge', plot: 'pack', index: 2, idle: spanLH(a0, a1, 'current') },
+      ] : []),
     ];
-    const leg = legendChips(legendHost, entries, plots, xs.length, (i) => [pct(soc[i]), format(rangeKm[i], 'range'), format(volts[i], 'voltage'), format(amps[i], 'current')]);
+    const leg = legendChips(legendHost, entries, plots, xs.length, (i) => [pct(soc[i]), format(rangeKm[i], 'range'), ...(pack ? [format(volts[i], 'voltage'), format(amps[i], 'current')] : [])]);
     const base = (width, height, showX) => {
       const c = colors();
       return {
@@ -1008,18 +1026,37 @@ export async function mount(ctx) {
       };
     };
     plots.batt = mountPlot(el, (width, height) => ({
-      ...base(width, height, false),
+      ...base(width, height, !pack),
       scales: { x: { time: true, min: from / 1000, max: to / 1000 }, pct: { range: [0, 100] }, dist: { auto: true, range: (u, a, b) => [0, Math.max(10, (b || 0) * 1.1)] } },
-      axes: [timeAxis(tz, { show: false, spanMs: to - from }), unitAxis('pct', '%', { size: 52 }), unitAxis('dist', unitLabel('range'), { size: 66, side: 1 })],
+      axes: [timeAxis(tz, { show: !pack, spanMs: to - from }), unitAxis('pct', '%', { size: 52 }), unitAxis('dist', unitLabel('range'), { size: 66, side: 1 })],
       series: [{},
         { label: 'Battery', scale: 'pct', stroke: cssVar('--c-soc'), width: rpx(2), fill: areaFill(cssVar('--c-soc'), 0.2, 0.01), points: { show: false } },
         { label: 'Range', scale: 'dist', stroke: colors().live, width: rpx(1.5), points: { show: false } }],
     }), [xs, soc, range], ctx, null, 'Battery level and range over the period');
-    // volts: the data's own span with some room, on whole 5 V; amps: always from out of the pack to into it, 0 inside
-    const roomy = (u, a, b) => { if (a == null) return [300, 400]; const pad = Math.max(2, (b - a) * 0.12); return [Math.floor((a - pad) / 5) * 5, Math.ceil((b + pad) / 5) * 5]; };
+    if (!pack) return;
+    // each bucket's lowest to highest, shaded behind its line (hidden with it), centred on the line's point
+    const bucketBand = (bLo, bHi, scale, color, idx) => (u) => {
+      if (!u.series[idx]?.show) return;
+      const c = u.ctx, { left, top, width, height } = u.bbox;
+      c.save();
+      c.beginPath(); c.rect(left, top, width, height); c.clip();
+      c.fillStyle = hexA(cssVar(color), 0.2);
+      for (let i = 0; i < xs.length; i++) {
+        if (bLo[i] == null || bHi[i] == null) continue;
+        const half = ((xs[i + 1] ?? xs[i] + (xs[i] - (xs[i - 1] ?? xs[i] - 60))) - xs[i]) / 2;
+        const x0 = u.valToPos(xs[i] - half, 'x', true), x1 = u.valToPos(xs[i] + half, 'x', true);
+        const y0 = u.valToPos(bHi[i], scale, true), y1 = u.valToPos(bLo[i], scale, true);
+        c.fillRect(x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0));
+      }
+      c.restore();
+    };
+    // volts: the period's lowest to highest with some room, on whole 5 V; amps: the same, always from out of the pack
+    // to into it with 0 inside (both from the buckets' lowest and highest, so the band is never cut off)
+    const roomy = (a, b) => { if (a == null) return [300, 400]; const pad = Math.max(2, (b - a) * 0.12); return [Math.floor((a - pad) / 5) * 5, Math.ceil((b + pad) / 5) * 5]; };
     plots.pack = mountPlot(packEl, (width, height) => ({
       ...base(width, height, true),
-      scales: { x: { time: true, min: from / 1000, max: to / 1000 }, v: { range: roomy }, a: { range: (u, a, b) => [Math.min(-5, (a ?? 0) * 1.12), Math.max(5, (b ?? 0) * 1.12)] } },
+      hooks: { ...base(width, height, true).hooks, drawAxes: [bucketBand(vLo, vHi, 'v', '--c-power', 1), bucketBand(aLo, aHi, 'a', '--c-charge', 2)] },
+      scales: { x: { time: true, min: from / 1000, max: to / 1000 }, v: { range: () => roomy(v0, v1) }, a: { range: () => [Math.min(-5, (a0 ?? 0) * 1.12), Math.max(5, (a1 ?? 0) * 1.12)] } },
       axes: [timeAxis(tz, { spanMs: to - from }), unitAxis('v', unitLabel('voltage'), { size: 52 }), unitAxis('a', unitLabel('current'), { size: 66, side: 1 })],
       series: [{},
         { label: 'Battery voltage', scale: 'v', stroke: cssVar('--c-power'), width: rpx(1.5), points: { show: false } },

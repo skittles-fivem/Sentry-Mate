@@ -1,7 +1,9 @@
 // Car overview, The period: the Battery chart draws the battery % and the range, and under them, on the same time axis,
 // the pack's own voltage and current (the current positive into the pack); no Usable line. The legend's chips say each
-// one's lowest and highest, the hover says the values there, the Download CSV has the new columns and no Usable, and
-// the panel fits a 390 px phone. Browser test in Chromium on the dev server with made-up data.
+// one's lowest and highest (from the buckets' `.min` and `.max`, not their means), the hover says the values there, the
+// Download CSV has the new columns (mean, lowest, highest) and no Usable, and the panel fits a 390 px phone; with no
+// pack readings in the period (a Tesla API only car) the pack's plot and chips are left out and the note says why.
+// Browser test in Chromium on the dev server with made-up data.
 // Run: node --test ui/tools/overview-battery-chart.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -51,13 +53,37 @@ const SIZES = [['desktop', { width: 1440, height: 900 }], ['phone', { width: 390
 const num = (s) => Number(s.replace(/[^\d.-]/g, '').replace(/^-?$/, 'NaN'));
 const txt = async (loc) => (await loc.innerText()).replace(/\s+/g, ' ').trim(); // the units sit after a no-break space
 const signed = (s) => (/[-−]/.test(s) ? -1 : 1) * Number(s.replace(/[^\d.]/g, ''));
+const nn = (a) => (a || []).filter((v) => v != null);
+
+// the Overview's series read (the one with the pack's fields) answered by the dev server, changed by `edit`
+async function editSeries(page, edit) {
+  const got = {};
+  await page.route((url) => /\/api\/v1\/cars\/c1\/series$/.test(url.pathname) && /pack_a/.test(url.search), async (route) => {
+    const res = await route.fetch();
+    const body = await res.json();
+    got.before = JSON.parse(JSON.stringify(body));
+    edit(body);
+    got.after = body;
+    await route.fulfill({ response: res, json: body });
+  });
+  return got;
+}
+
+// a bucket's lowest and highest current, well outside any bucket's mean: the chip must show these
+const LOW_A = -876.4, HIGH_A = 543.2;
+const spikes = (body) => {
+  const v = body.values, at = v.pack_a.map((x, i) => (x == null ? -1 : i)).filter((i) => i >= 0);
+  v['pack_a.min'][at[0]] = LOW_A;
+  v['pack_a.max'][at[at.length - 1]] = HIGH_A;
+};
 
 for (const [name, viewport] of SIZES) {
   test(`Overview battery chart (${name}): no Usable; battery voltage and current with values under the battery and range`, { skip: SKIP, timeout: 120000 }, async () => {
-    const context = await browser.newContext({ viewport, locale: 'en-US', timezoneId: 'America/Los_Angeles', isMobile: name === 'phone', hasTouch: name === 'phone', acceptDownloads: true });
+    const context = await browser.newContext({ viewport, locale: 'en-US', timezoneId: 'America/Los_Angeles', isMobile: name === 'phone', hasTouch: name === 'phone', acceptDownloads: true, serviceWorkers: 'block' });
     const page = await context.newPage();
     const faults = [];
     page.on('pageerror', (e) => faults.push(e.message));
+    const got = await editSeries(page, spikes);
     try {
       await page.goto(`${server.origin}/cars/c1`);
       await page.waitForFunction(() => document.documentElement.dataset.ready === 'car', null, { timeout: 30000 });
@@ -77,6 +103,13 @@ for (const [name, viewport] of SIZES) {
       const mA = /^([-−]?[\d,.]+) A – ([-−]?[\d,.]+) A$/.exec(idleA);
       assert.ok(mA, `current chip: ${idleA}`);
       assert.ok(signed(mA[1]) < 0, `the car drove in the period, so the current went out of the pack (below 0): ${idleA}`);
+      // the chips' lowest and highest are the buckets' own (.min, .max), not the lowest and highest of their means
+      const raw = got.before.values;
+      assert.ok(nn(raw['pack_v.min']).length && nn(raw['pack_a.max']).length, `the series has .min and .max: ${Object.keys(raw).join(', ')}`);
+      assert.ok(Math.min(...nn(raw.pack_a)) > LOW_A && Math.max(...nn(raw.pack_a)) < HIGH_A, 'no mean reaches the spikes');
+      assert.ok(Math.abs(signed(mA[1]) - LOW_A) <= 1 && Math.abs(signed(mA[2]) - HIGH_A) <= 1, `current chip from pack_a.min and .max (${LOW_A}, ${HIGH_A}): ${idleA}`);
+      const vMin = Math.min(...nn(raw['pack_v.min'])), vMax = Math.max(...nn(raw['pack_v.max']));
+      assert.ok(Math.abs(num(mV[1]) - vMin) <= 0.5 && Math.abs(num(mV[2]) - vMax) <= 0.5, `voltage chip from pack_v.min and .max (${vMin}, ${vMax}): ${idleV}`);
 
       // the pack's plot sits under the battery's, as wide, inside the screen, with the time axis
       const panel = page.locator('section:has(.chart--pack)');
@@ -111,13 +144,42 @@ for (const [name, viewport] of SIZES) {
       const text = fs.readFileSync(await dl.path(), 'utf8').replace(/^﻿/, '');
       const head = text.split(/\r?\n/)[0];
       assert.ok(!/usable/i.test(head), `no Usable column: ${head}`);
-      assert.match(head, /Battery voltage/);
-      assert.match(head, /Battery current \(into the pack\)/);
-      const cols = head.split(',');
-      const vi = cols.findIndex((c) => /Battery voltage/.test(c));
+      const cols = head.split(',').map((c) => c.replace(/^"|"$/g, ''));
+      const col = (re) => { const k = cols.findIndex((c) => re.test(c)); assert.ok(k >= 0, `a column ${re}: ${head}`); return k; };
+      const vi = col(/^Battery voltage \(mean\)/), ai = col(/^Battery current into the pack \(mean\)/);
+      col(/^Battery voltage lowest/); col(/^Battery voltage highest/);
+      const alo = col(/^Battery current lowest/), ahi = col(/^Battery current highest/);
       const rows = text.split(/\r?\n/).slice(1).filter(Boolean).map((r) => r.split(','));
       assert.ok(rows.some((r) => num(r[vi] || '') > 250), 'the CSV has voltages');
+      assert.ok(rows.some((r) => r[ai] && Number.isFinite(num(r[ai]))), 'the CSV has currents');
+      assert.ok(rows.some((r) => Math.abs(num(r[alo] || '') - LOW_A) <= 1), 'the CSV has the bucket\'s lowest current');
+      assert.ok(rows.some((r) => Math.abs(num(r[ahi] || '') - HIGH_A) <= 1), 'the CSV has the bucket\'s highest current');
       assert.deepEqual(faults, []);
     } finally { await context.close(); }
   });
 }
+
+test('Overview battery chart: no pack readings in the period (Tesla API only) leaves the plot and chips out and says why', { skip: SKIP, timeout: 120000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'en-US', timezoneId: 'America/Los_Angeles', serviceWorkers: 'block' });
+  const page = await context.newPage();
+  const faults = [];
+  page.on('pageerror', (e) => faults.push(e.message));
+  await editSeries(page, (body) => { for (const k of Object.keys(body.values)) if (/^pack_[va]/.test(k)) body.values[k] = body.values[k].map(() => null); });
+  try {
+    await page.goto(`${server.origin}/cars/c1`);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'car', null, { timeout: 30000 });
+    const legend = page.locator('[aria-label="Battery chart series"]');
+    await legend.locator('.legend-chip').first().waitFor({ timeout: 20000 });
+    const keys = await legend.locator('.legend-chip').evaluateAll((els) => els.map((e) => e.dataset.series));
+    assert.deepEqual(keys, ['soc', 'range'], keys.join(', '));
+    const panel = page.locator('section:has(.chart--pack)');
+    assert.equal(await panel.locator('.chart--pack').isVisible(), false, 'no empty plot with a made-up scale');
+    const batt = panel.locator('.chart--batt');
+    await batt.scrollIntoViewIfNeeded();
+    await batt.locator('canvas').first().waitFor({ timeout: 15000 });
+    const note = await txt(panel.locator('p.note'));
+    assert.match(note, /Battery voltage and current: none in this period/);
+    assert.match(note, /car’s own logs/);
+    assert.deepEqual(faults, []);
+  } finally { await context.close(); }
+});
