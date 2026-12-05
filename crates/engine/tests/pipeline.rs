@@ -2618,3 +2618,121 @@ fn a_stop_during_a_lanes_backlog_waits_for_the_lane_and_the_next_start_finishes_
         assert_eq!(picture(&again, car), worked_off);
     });
 }
+
+/// The car's logs of `logs` minutes (and the first), uploaded and worked on: the car.
+async fn car_of_minutes(k: &Kit, logs: u64) -> u32 {
+    let what = |i: u64| match i {
+        0 | 12 => Minute::Drive,
+        5 | 6 => Minute::Charging,
+        _ => Minute::Parked,
+    };
+    for i in 0..=logs {
+        let (name, log, side) = minute(i, what(i));
+        upload(k, &name, &log).await;
+        upload(k, &format!("{name}.json"), &side).await;
+    }
+    k.engine.idle().await;
+    the_car(k)
+}
+
+/// Stops `e`'s threads that write the data folder (at most 20 s): how long the stop took.
+async fn stop_writers(e: &Engine) -> std::time::Duration {
+    let e = e.clone();
+    let t = std::time::Instant::now();
+    let ended = tokio::task::spawn_blocking(move || e.stop_writers(std::time::Duration::from_secs(20))).await.unwrap();
+    assert!(ended, "the stop gave up on the engine's writers");
+    t.elapsed()
+}
+
+/// The next engine on the same folder as `k`, started and idle: its history of the car has no rebuild left, no
+/// failure, and is what a full rebuild makes of the same logs.
+async fn next_start_finishes(k: &Kit, car: u32) {
+    let again = Engine::new(k.db.clone(), k.store.clone(), Options { workers: 2, ..Options::default() });
+    again.start().unwrap();
+    again.idle().await;
+    assert_eq!(again.stats().failures, 0, "{:?}", again.stats().last_error);
+    assert!(!again.rebuild_pending(car), "the next start left the rebuild undone");
+    let finished = picture(&again, car);
+    assert!(finished.2.iter().all(|l| l.1 != "not_yet"), "{:#?}", finished.2);
+    again.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+    let r = full_done(&again).await;
+    assert_eq!(r.status, engine::full::FullStatus::Done, "{r:#?}");
+    assert_eq!(picture(&again, car), finished, "the rebuild finished at the next start is not a full rebuild's");
+}
+
+/// A stop while a rebuild job makes a car's history again waits for the job as for the engine's other threads that
+/// write the data folder: the job ends before its next log, its mark left as it stands, and nothing is written once
+/// the stop said those threads ended (a restart, an import switch or a move may go on then). The next engine on the
+/// same folder finishes the rebuild, and the history is the one a full rebuild makes of the same logs.
+#[test]
+fn a_stop_during_a_cars_rebuild_job_waits_for_the_job_and_the_next_start_finishes_it_as_a_full_rebuild_would() {
+    const LOGS: u64 = 20;
+    rt().block_on(async {
+        let k = kit();
+        let car = car_of_minutes(&k, LOGS).await;
+        let before = picture(&k.engine, car);
+        k.engine.rebuild_log_pause_for_tests(150);
+        let job = k.engine.rebuild(Scope::car(car)).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while k.engine.job(job.id).unwrap().done < 3 {
+            assert!(std::time::Instant::now() < until, "the job never got going");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(k.engine.writers_running() >= 1, "the rebuild job under way is not counted as writing the data folder");
+        let took = stop_writers(&k.engine).await;
+        assert!(took < std::time::Duration::from_secs(5), "the job did not end at its next log: {took:?}");
+        assert_eq!(k.engine.writers_running(), 0);
+        let j = k.engine.job(job.id).unwrap();
+        assert_eq!(j.status, engine::jobs::JobStatus::Cancelled, "{j:?}");
+        assert!(j.done < LOGS + 1, "the job was done before the stop: the test proves nothing ({j:?})");
+        assert!(k.engine.rebuild_pending(car), "the job's mark is not left for the next start");
+        let stopped = picture(&k.engine, car);
+        assert_ne!(stopped, before, "the job had made nothing again before the stop: the test proves nothing");
+        // (the logs left would take the job over a second more)
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert_eq!(picture(&k.engine, car), stopped, "written after the stop said the engine's writers ended");
+        assert_eq!(k.engine.job(job.id).unwrap().done, j.done);
+        next_start_finishes(&k, car).await;
+    });
+}
+
+/// A stop while a rebuild job waits out its settle time (a settings change asks for one, and saves in a row are one
+/// rebuild) waits for the job too: it never starts, leaves its mark for the next start, and nothing more is written
+/// once the stop said the engine's writers ended. The next engine on the same folder does the rebuild, as a full
+/// rebuild would.
+#[test]
+fn a_stop_while_a_rebuild_job_waits_to_start_leaves_it_marked_and_the_next_start_does_it_as_a_full_rebuild_would() {
+    const LOGS: u64 = 8;
+    rt().block_on(async {
+        let k = kit_with(Options { workers: 2, rebuild_settle_ms: 600_000, ..Options::default() });
+        let car = car_of_minutes(&k, LOGS).await;
+        let before = picture(&k.engine, car);
+        let cause = engine::versions::Cause::owner(None);
+        let job = k.engine.rebuild_because(Scope::car(car), engine::jobs::What::WHOLE, cause, true).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(k.engine.job(job.id).unwrap().waiting, "the job did not wait out its settle time");
+        assert!(k.engine.writers_running() >= 1, "the job waiting to start is not counted as writing the data folder");
+        let took = stop_writers(&k.engine).await;
+        assert!(took < std::time::Duration::from_secs(5), "the waiting job did not end at once: {took:?}");
+        assert_eq!(k.engine.writers_running(), 0);
+        let j = k.engine.job(job.id).unwrap();
+        assert_eq!(j.status, engine::jobs::JobStatus::Cancelled, "{j:?}");
+        assert!(k.engine.rebuild_pending(car), "the job that never started is not left marked for the next start");
+        let stopped = picture(&k.engine, car);
+        assert_eq!(stopped, before, "the job that never started changed the car's history");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(picture(&k.engine, car), stopped, "written after the stop said the engine's writers ended");
+        assert!(
+            k.engine
+                .rebuild_because(
+                    Scope::car(car),
+                    engine::jobs::What::WHOLE,
+                    engine::versions::Cause::owner(None),
+                    false
+                )
+                .is_err(),
+            "a rebuild was started once the engine was stopping"
+        );
+        next_start_finishes(&k, car).await;
+    });
+}

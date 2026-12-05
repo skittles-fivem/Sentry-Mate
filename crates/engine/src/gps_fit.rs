@@ -1654,8 +1654,20 @@ impl Engine {
         };
         let e = self.clone();
         let id = status.id;
+        // (it writes its run's record in the data folder: none starts once the engine is stopping, and a stop waits for
+        // one under way, which ends at its next day or log, [`Engine::stop_writers`])
+        let Some(writer) = self.writer() else {
+            self.gps_fit_update(car, id, |s| {
+                (s.state, s.phase, s.finished_ms) = (FitState::Failed, None, Some(now_ms()));
+                s.error = Some(STOPPED.to_string());
+            });
+            return Ok(self.gps_fit_status(car).unwrap_or(status));
+        };
         let spawned = std::thread::Builder::new().name("gps-fit".into()).spawn(move || {
-            let r = {
+            // (given back last, once the run's record is written)
+            let _writer = writer;
+            // (the engine stopping stops a decoding of a stored log under way too)
+            let r = crate::query::decoding::with_cancel(e.inner.stopping.clone(), || {
                 let _one = lock(&e.inner.gps_fit_one);
                 // waited for another fit while the server stopped: none starts
                 if e.inner.stopping.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1686,7 +1698,7 @@ impl Engine {
                         Ok(fit(&c, days, car))
                     })
                 }
-            };
+            });
             e.gps_fit_update(car, id, |s| {
                 s.finished_ms = Some(now_ms());
                 s.phase = None;

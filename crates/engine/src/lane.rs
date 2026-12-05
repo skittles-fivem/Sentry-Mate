@@ -251,13 +251,15 @@ impl Engine {
         let e = self.clone();
         // the engine stopping ends the lane before its next log, and stops a decoding of a stored log under way
         let run = move || {
-            let _writer = writer;
             crate::query::decoding::with_cancel(e.inner.stopping.clone(), || e.lane_run(car));
         };
         match self.handle() {
-            Ok(rt) => Engine::background(&rt, "engine-lane", run),
-            // (no runtime: the engine is not started; worked on here)
-            Err(_) => run(),
+            Ok(rt) => Engine::background(&rt, "engine-lane", writer, run),
+            // (no runtime: the engine is not started; worked on here, the writer held meanwhile)
+            Err(_) => {
+                let _writer = writer;
+                run();
+            }
         }
     }
 
@@ -290,7 +292,8 @@ impl Engine {
         let e = self.clone();
         // (counted meanwhile, as the work it is)
         self.inner.outstanding.fetch_add(1, Ordering::SeqCst);
-        Engine::background(&rt, "engine-lane-retry", move || {
+        // (it waits, then asks the lane for the rebuild, which takes its own writer: it writes nothing itself)
+        Engine::background_no_writes(&rt, "engine-lane-retry", move || {
             std::thread::sleep(RETRY_AFTER);
             e.lane_dirty_soon(car);
             e.inner.outstanding.fetch_sub(1, Ordering::SeqCst);
@@ -309,7 +312,8 @@ impl Engine {
         let e = self.clone();
         // (counted meanwhile, as the work it is)
         self.inner.outstanding.fetch_add(1, Ordering::SeqCst);
-        Engine::background(&rt, "engine-look-retry", move || {
+        // (it waits, then sends a look at the car, which takes its own writer: it writes nothing itself)
+        Engine::background_no_writes(&rt, "engine-look-retry", move || {
             let end = std::time::Instant::now() + wait;
             while !e.is_stopping() {
                 let left = end.saturating_duration_since(std::time::Instant::now());

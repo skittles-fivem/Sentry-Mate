@@ -2246,9 +2246,8 @@ impl Engine {
         panic_hook();
         let e = self.clone();
         self.inner.outstanding_add();
-        Engine::background(&rt, "full-rebuild", move || {
-            // (given back last, once the run is left as it stands)
-            let _writer = writer;
+        // (the writer given back last, once the run is left as it stands)
+        Engine::background(&rt, "full-rebuild", writer, move || {
             // (however the thread ends, the run is left with no worker noted: see [`WorkerGuard`])
             let _guard = WorkerGuard { e: e.clone(), alive };
             IN_WORKER.with(|w| w.set(true));

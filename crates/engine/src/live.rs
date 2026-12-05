@@ -339,17 +339,32 @@ impl Engine {
             }
             q.draining = true;
         }
+        // (it writes the car's Now and the inputs' values: none starts once the engine is stopping, and a stop waits for
+        // one under way, which lets the rest go at its next piece, [`Engine::stop_writers`])
+        let Some(writer) = self.writer() else {
+            self.live_let_go();
+            return;
+        };
         let weak = Arc::downgrade(&self.inner);
-        let spawned = std::thread::Builder::new().name("engine-live".into()).spawn(move || drain(&weak));
+        let spawned = std::thread::Builder::new().name("engine-live".into()).spawn(move || {
+            let _writer = writer;
+            drain(&weak);
+        });
         if spawned.is_err() {
             // (no thread: the pipeline's pass brings the Now up to date as before)
-            let mut q = lock(&self.inner.live.queue);
-            q.draining = false;
-            let n = q.logs.len() + q.items.len();
-            q.logs.clear();
-            q.items.clear();
-            self.inner.outstanding.fetch_sub(n as u64, Ordering::SeqCst);
+            self.live_let_go();
         }
+    }
+
+    /// The fast path's queue let go (counted done), no thread draining it: the pipeline's pass brings the Now up to
+    /// date as before (at the next start, once the engine stopped).
+    fn live_let_go(&self) {
+        let mut q = lock(&self.inner.live.queue);
+        q.draining = false;
+        let n = q.logs.len() + q.items.len();
+        q.logs.clear();
+        q.items.clear();
+        self.inner.outstanding.fetch_sub(n as u64, Ordering::SeqCst);
     }
 
     /// A log's newest values into the car's Now and the Now on the live stream.
@@ -465,6 +480,11 @@ fn drain(weak: &Weak<Inner>) {
     loop {
         let Some(inner) = weak.upgrade() else { return };
         let e = Engine { inner, view_zone: None };
+        // (the engine stopping: what waits is let go, the thread ends)
+        if e.is_stopping() {
+            e.live_let_go();
+            return;
+        }
         let next = {
             let mut q = lock(&e.inner.live.queue);
             if let Some(key) = q.logs.keys().next().cloned() {

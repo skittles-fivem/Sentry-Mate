@@ -2586,9 +2586,11 @@ impl Engine {
                 if job.is_some_and(|j| j.stopping()) {
                     return Err(Error::Other(crate::full::STOPPING.into()));
                 }
-                // any other run of logs too (the server stopping, or its data moved away): it writes nothing more,
-                // and the next start compares the car's logs with what it recorded and goes on from there
-                if job.is_none() && self.is_stopping() {
+                // any other run of logs too, a rebuild job's as well (the server stopping, or its data moved away): it
+                // writes nothing more, and the next start compares the car's logs with what it recorded and goes on
+                // from there (a rebuild job's mark left as it is: its clearing again unless it says cleared, then the
+                // logs it did not reach)
+                if job.is_none_or(|j| !j.full) && self.is_stopping() {
                     return Err(Error::Other(STOPPING_LOGS.into()));
                 }
                 // (a full rebuild's run ends where a log of another day starts)
@@ -2665,6 +2667,11 @@ impl Engine {
         }
         self.rebuild_noted(car, Noted::Api)?;
         if job.is_none_or(|j| !j.cancelled()) {
+            // (never once the engine is stopping: a mark a rebuild job stopped before its start put meanwhile is the
+            // next start's to do, [`Engine::rebuild_left_for_next_start`])
+            if job.is_none_or(|j| !j.full) {
+                self.stop_point()?;
+            }
             // (not a mark a rebuild job has put since and clears now, its gate held: it is that job's)
             let gate = self.clear_gate(car);
             let free = self.try_clear_gate(car, &gate);
@@ -2749,6 +2756,9 @@ impl Engine {
             if end <= at {
                 continue;
             }
+            // (the engine stopping ends it between two parts, the mark still saying not cleared: the next start's look
+            // at the car clears it all again, the same every time)
+            self.stop_point()?;
             self.let_live_in(car);
             {
                 let l = self.car_lock(car);
@@ -2777,6 +2787,7 @@ impl Engine {
                 h(car);
             }
         }
+        self.stop_point()?;
         let l = self.car_lock(car);
         let _held = lock(&l);
         if !ours()? {

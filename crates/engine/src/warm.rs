@@ -50,8 +50,7 @@ impl Engine {
         let e = self.clone();
         // on a thread of its own, never one of the runtime's blocking threads: it waits while logs wait to be decoded,
         // and their decoding (and what it reads) must never wait for the threads it holds
-        Engine::background(&rt, "warm", move || {
-            let _writer = writer;
+        Engine::background(&rt, "warm", writer, move || {
             // the engine stopping ends the pass at its next step, and stops a decoding under way
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::query::decoding::with_cancel(e.inner.stopping.clone(), || passes(&e));

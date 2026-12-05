@@ -434,6 +434,8 @@ pub(crate) struct Inner {
     /// so far, then the whole second) is stored in that order whichever worker gets the lock first (the lock is not
     /// fair), and the newer never goes under the older.
     pub(crate) api_told: Mutex<HashMap<CarId, std::collections::VecDeque<tesla_in::ApiData>>>,
+    /// Tests: a wait after each log a rebuild job (not a full rebuild's) works on (a decoding that takes a while).
+    pub(crate) job_log_pause_ms: AtomicU64,
     /// The cars whose wheel setting's record is being looked back for (`query::vehicle`): one look-back per car at
     /// a time. Held around reading, changing and writing that record.
     pub(crate) wheel_look_back: Mutex<std::collections::HashSet<CarId>>,
@@ -750,6 +752,10 @@ const ZONE_MOVE_DEG: f64 = 0.01;
 /// uploads' judging, the web pages. Compaction runs lower still (19).
 pub const BACKGROUND_NICE: i32 = 10;
 
+/// What work that writes the data folder by itself answers when it ended at a safe step because the engine is
+/// stopping ([`Engine::stop_point`]).
+pub(crate) const STOPPED_HERE: &str = "the server is stopping: what is left is done at its next start";
+
 /// The engine's threads that write the data folder by themselves ([`Engine::writer`]): how many run.
 #[derive(Default)]
 pub(crate) struct Writers {
@@ -908,6 +914,7 @@ impl Engine {
                 lane_log_pause_ms: AtomicU64::new(0),
                 lane_bulk_permits: AtomicU64::new(u64::MAX),
                 api_told: Mutex::new(HashMap::new()),
+                job_log_pause_ms: AtomicU64::new(0),
                 wheel_look_back: Mutex::new(std::collections::HashSet::new()),
                 wheel_look_back_held: Mutex::new(None),
                 wheel_look_back_panic: std::sync::atomic::AtomicBool::new(false),
@@ -1300,7 +1307,31 @@ impl Engine {
     /// Runs `f` on a thread of its own below the server's other threads (nice [`BACKGROUND_NICE`]): the decoding,
     /// rebuilds and full rebuilds still take every core nothing else wants, but checking an upload or answering a
     /// page goes first. On the blocking threads of `rt` should a thread not start.
-    pub(crate) fn background(rt: &tokio::runtime::Handle, name: &str, f: impl FnOnce() + Send + 'static) {
+    ///
+    /// The thread may write the db or the data folder: it holds `writer` ([`Engine::writer`], taken before, `None`
+    /// once the engine is stopping, so none starts then) for its whole life, given back once `f` returned (or
+    /// panicked), and a stop waits for it ([`Engine::stop_writers`]). `f` ends at its next safe step once the engine
+    /// is stopping ([`Engine::is_stopping`]), leaving what it did not do marked for the next start.
+    pub(crate) fn background(
+        rt: &tokio::runtime::Handle,
+        name: &str,
+        writer: Writer,
+        f: impl FnOnce() + Send + 'static,
+    ) {
+        Engine::background_thread(rt, name, move || {
+            // (given back last, once all of `f` is dropped)
+            let _writer = writer;
+            f();
+        });
+    }
+
+    /// [`Engine::background`] for a thread that never writes the db or the data folder by itself (a wait, after which
+    /// it sends work that takes its own [`Writer`]): not counted, and a stop does not wait for it.
+    pub(crate) fn background_no_writes(rt: &tokio::runtime::Handle, name: &str, f: impl FnOnce() + Send + 'static) {
+        Engine::background_thread(rt, name, f);
+    }
+
+    fn background_thread(rt: &tokio::runtime::Handle, name: &str, f: impl FnOnce() + Send + 'static) {
         let job = Arc::new(Mutex::new(Some(f)));
         let mine = job.clone();
         let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
@@ -1329,6 +1360,21 @@ impl Engine {
         }
         *n += 1;
         Some(Writer(self.inner.clone()))
+    }
+
+    /// A safe step of work that writes the data folder by itself: an error ([`STOPPED_HERE`]) once the engine is
+    /// stopping, so the work ends there, what it did not do left marked for the next start.
+    pub(crate) fn stop_point(&self) -> Result<()> {
+        if self.is_stopping() {
+            return Err(Error::Other(STOPPED_HERE.into()));
+        }
+        Ok(())
+    }
+
+    /// Whether `err` is work ended at a safe step because the engine is stopping ([`Engine::stop_point`]): not a
+    /// failure, the rest is done at the next start.
+    pub(crate) fn stopped_here(err: &Error) -> bool {
+        matches!(err, Error::Other(s) if s == STOPPED_HERE || s == pipeline::STOPPING_LOGS)
     }
 
     /// Tells the engine it is stopping ([`Engine::stopping`]) and waits up to `wait` for the threads of its own that
@@ -1445,8 +1491,7 @@ impl Engine {
             let e = self.clone();
             self.inner.counters.queued.fetch_add(1, Ordering::Relaxed);
             let rt = tokio::runtime::Handle::current();
-            Engine::background(&rt, "engine-work", move || {
-                let _writer = writer;
+            Engine::background(&rt, "engine-work", writer, move || {
                 let _working = WorkingGuard::new(&e, &w);
                 // (a log handed to its car's lane is counted done by the lane)
                 let mut handed = false;
@@ -1486,6 +1531,11 @@ impl Engine {
     }
 
     pub(crate) fn failed(&self, err: &Error) {
+        // (work ended at a safe step by the stop is no failure: the next start does the rest)
+        if Engine::stopped_here(err) {
+            tracing::debug!("background work: {err}");
+            return;
+        }
         self.inner.counters.failures.fetch_add(1, Ordering::Relaxed);
         tracing::warn!("background decoding: {err}");
         *lock(&self.inner.last_error) = Some(err.to_string());
@@ -1928,6 +1978,13 @@ impl Engine {
     #[doc(hidden)]
     pub fn lane_bulk_permits_for_tests(&self, permits: Option<u64>) {
         self.inner.lane_bulk_permits.store(permits.unwrap_or(u64::MAX), Ordering::SeqCst);
+    }
+
+    /// Makes each rebuild job (not a full rebuild's) wait `ms` after each log it works on (tests: a decoding that takes
+    /// a while).
+    #[doc(hidden)]
+    pub fn rebuild_log_pause_for_tests(&self, ms: u64) {
+        self.inner.job_log_pause_ms.store(ms, Ordering::SeqCst);
     }
 
     /// Keeps the wheel setting's look-backs asked for from starting (`hold`), or starts those kept and lets the next

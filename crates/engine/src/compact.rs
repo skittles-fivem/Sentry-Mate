@@ -222,7 +222,7 @@ impl Turns<'_> {
     /// Whether to stop. Otherwise the gate is held again when this returns.
     fn next(&self) -> bool {
         *self.pass.borrow_mut() = None;
-        if (self.stop)() || self.e.inner.compact_stop.load(Ordering::SeqCst) {
+        if (self.stop)() || self.e.inner.compact_stop.load(Ordering::SeqCst) || self.e.is_stopping() {
             return true;
         }
         if self.polite {
@@ -524,6 +524,11 @@ impl Engine {
                 if let Some(t) = r.thread.take() {
                     let _ = t.join();
                 }
+                // (it rewrites the data folder's files: none starts once the engine is stopping, and a stop waits for
+                // one under way, which ends at its next unit, [`Engine::stop_writers`])
+                let Some(writer) = self.writer() else {
+                    return Err(crate::Error::Other(crate::STOPPED_HERE.into()));
+                };
                 r.running = true;
                 r.automatic = polite;
                 r.started_ms = now_ms();
@@ -534,6 +539,7 @@ impl Engine {
                 self.inner.compact_stop.store(false, Ordering::SeqCst);
                 let e = self.clone();
                 let spawned = std::thread::Builder::new().name("compaction".into()).spawn(move || {
+                    let _writer = writer;
                     // the lowest priority (this thread's only): the system gives its disk work the lowest too
                     #[cfg(unix)]
                     let _ = rustix::process::nice(19);

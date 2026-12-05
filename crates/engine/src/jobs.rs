@@ -152,6 +152,18 @@ pub(crate) struct JobState {
     owner: Option<Engine>,
     /// Tests: stop as by a crash once this many logs are done (0: never).
     crash_after: AtomicU64,
+    /// The cars a whole rebuild put its mark on (done since, or the mark left for the next start): a stop leaves a
+    /// mark on the others ([`Engine::rebuild_left_for_next_start`]).
+    marked: Mutex<std::collections::BTreeSet<CarId>>,
+}
+
+/// How a job's wait to start ended ([`Engine::job_wait`]).
+enum Wait {
+    Start,
+    /// Cancelled before it started.
+    Cancelled,
+    /// The engine is stopping: it never starts ([`Engine::rebuild_left_for_next_start`]).
+    Stopped,
 }
 
 /// A job's log errors kept at most (as many as a full rebuild's record keeps).
@@ -183,8 +195,15 @@ impl JobState {
                     std::thread::sleep(pause.saturating_sub(began.elapsed()).min(std::time::Duration::from_millis(5)));
                 }
             }
-        } else if done.is_multiple_of(50) || done == total {
-            e.emit(Event::Job { job: self.id, car, status: JobStatus::Running, done, total });
+        } else {
+            if done.is_multiple_of(50) || done == total {
+                e.emit(Event::Job { job: self.id, car, status: JobStatus::Running, done, total });
+            }
+            // (tests: a decoding that takes a while)
+            let pause = e.inner.job_log_pause_ms.load(Ordering::SeqCst);
+            if pause > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(pause));
+            }
         }
     }
 
@@ -287,6 +306,7 @@ impl JobState {
             full: false,
             owner: None,
             crash_after: AtomicU64::new(0),
+            marked: Mutex::new(std::collections::BTreeSet::new()),
         }
     }
 
@@ -376,8 +396,14 @@ impl Engine {
     /// Asks for a rebuild of `what` over `scope`, for `cause`: a job of the car (or of every car) that has not
     /// started yet takes it in; else a new one starts once the car's job under way ended (and, with `settle`, once
     /// [`crate::Options::rebuild_settle_ms`] passed with no later ask). Returns the job that will do it.
+    ///
+    /// Once the engine is stopping none is started (an error): the job writes the data folder by itself, and a stop
+    /// waits for the job under way ([`Engine::stop_writers`]), which ends at its next safe step, what it did not do left
+    /// marked for the next start ([`Engine::rebuild_left_for_next_start`]).
     pub fn rebuild_because(&self, scope: Scope, what: What, cause: Cause, settle: bool) -> Result<Job> {
         let handle = self.handle()?;
+        // (taken before the job is listed: one that never starts is never listed as waiting)
+        let Some(writer) = self.writer() else { return Err(crate::Error::Other(crate::STOPPED_HERE.into())) };
         let (from_ms, to_ms) =
             (scope.from_ms.unwrap_or(0), scope.to_ms.unwrap_or(u64::MAX).max(scope.from_ms.unwrap_or(0)));
         let settle_until = if settle { now_ms().saturating_add(self.inner.opts.rebuild_settle_ms) } else { 0 };
@@ -401,9 +427,21 @@ impl Engine {
         let e = self.clone();
         self.inner.outstanding_add();
         let job = st.clone();
-        Engine::background(&handle, "engine-rebuild", move || {
-            let r = if e.job_wait(&st) { e.run_rebuild(&st) } else { Ok(()) };
+        Engine::background(&handle, "engine-rebuild", writer, move || {
+            // (the engine stopping ends it at its next safe step, and stops a decoding of a stored log under way)
+            let r = crate::query::decoding::with_cancel(e.inner.stopping.clone(), || match e.job_wait(&st) {
+                Wait::Start => e.run_rebuild(&st),
+                Wait::Cancelled => Ok(()),
+                Wait::Stopped => Err(crate::Error::Other(crate::STOPPED_HERE.into())),
+            });
+            // ended by the stop: what it did not do is left marked for the next start (no failure)
+            let stopped = r.as_ref().is_err_and(Engine::stopped_here);
+            let r = if stopped { e.rebuild_left_for_next_start(&st) } else { r };
             let status = match &r {
+                Ok(()) if stopped => {
+                    *lock(&st.error) = Some(crate::STOPPED_HERE.into());
+                    JobStatus::Cancelled
+                }
                 Err(err) => {
                     *lock(&st.error) = Some(err.to_string());
                     e.failed(err);
@@ -440,16 +478,22 @@ impl Engine {
     }
 
     /// Waits until the job may start (its settle time passed, no job of its cars under way), then takes it out of
-    /// the jobs that take in later asks. `false`: cancelled before it started.
-    fn job_wait(&self, st: &Arc<JobState>) -> bool {
+    /// the jobs that take in later asks. Not when it was cancelled before it started, nor once the engine is stopping
+    /// (then once no other job of its cars runs: that one ends at its next safe step, and leaves its own marks).
+    fn job_wait(&self, st: &Arc<JobState>) -> Wait {
         let mut hooked = false;
         loop {
-            if st.cancelled() {
+            let stopping = self.is_stopping();
+            if st.cancelled() || stopping && !self.job_busy(st) {
                 let mut pending = lock(&self.inner.pending_jobs);
                 if pending.get(&st.car).is_some_and(|p| Arc::ptr_eq(p, st)) {
                     pending.remove(&st.car);
                 }
-                return false;
+                return if st.cancelled() { Wait::Cancelled } else { Wait::Stopped };
+            }
+            if stopping {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
             }
             let now = now_ms();
             let until = st.settle_until.load(Ordering::SeqCst);
@@ -481,8 +525,43 @@ impl Engine {
             }
             st.started_ms.store(now_ms(), Ordering::SeqCst);
             st.started.store(true, Ordering::SeqCst);
-            return true;
+            return Wait::Start;
         }
+    }
+
+    /// A job the engine stopping ended (at a safe step, or before it started): what it did not do is left marked for
+    /// the next start, never half done. A narrow rebuild's note stays on its car until it is done (put before it was
+    /// asked for: [`Engine::note_redo`]), so the next start's look at the car does it; a whole rebuild leaves its mark
+    /// on each car of it it did not put one on yet (merged with a mark there: the next start clears the whole of both,
+    /// the same every time, then works on the logs), and the mark it put stays as it stands.
+    pub(crate) fn rebuild_left_for_next_start(&self, st: &JobState) -> Result<()> {
+        if !lock(&st.what).whole {
+            return Ok(());
+        }
+        let db = &self.inner.db;
+        let cars: Vec<CarId> = match st.car {
+            Some(c) => vec![c],
+            None => crate::query::all_cars(self).map_err(|e| crate::Error::Other(e.to_string()))?,
+        };
+        let (from_ms, to_ms) = st.period();
+        for car in cars {
+            if lock(&st.marked).contains(&car) || db.car(car)?.is_none() {
+                continue;
+            }
+            let l = self.car_lock(car);
+            let _held = lock(&l);
+            let _by = self.held_by(car, "a rebuild job the stop ended marking the time the next start makes again");
+            let (from_ms, to_ms) = match records::rebuild_mark(db, car)? {
+                Some(m) => (m.from_ms.min(from_ms), m.to_ms.max(to_ms)),
+                None => (from_ms, to_ms),
+            };
+            let cut_from_ms = if to_ms == u64::MAX { None } else { self.cut_from(car, to_ms)? };
+            let end_clear = to_ms == u64::MAX || cut_from_ms.is_none();
+            let mark = RebuildMark { from_ms, to_ms, started_ms: now_ms(), cleared: false, end_clear, cut_from_ms };
+            records::put_rebuild_mark(db, car, Some(&mark))?;
+            lock(&st.marked).insert(car);
+        }
+        Ok(())
     }
 
     /// Tests: the generation of the car's positions' rebuild noted (`None`: none).
@@ -587,6 +666,9 @@ impl Engine {
             if st.cancelled() {
                 break;
             }
+            // (the engine stopping ends it before each car, and at the safe steps below: what it did not do is left
+            // marked for the next start, [`Engine::rebuild_left_for_next_start`])
+            self.stop_point()?;
             // (the live stream gets the car's newest values at most once a second until this car is done)
             let _rebuilding = self.rebuilding(car);
             if !what.whole {
@@ -615,6 +697,7 @@ impl Engine {
                 let end_clear = to_ms == u64::MAX || cut_from_ms.is_none();
                 let mark = RebuildMark { from_ms, to_ms, started_ms, cleared: false, end_clear, cut_from_ms };
                 records::put_rebuild_mark(db, car, Some(&mark))?;
+                lock(&st.marked).insert(car);
             }
             // (a part at a time, the car let go between them: the whole history's clearing held it for long)
             if !self.clear_in_parts(car, from_ms, to_ms, started_ms)? {
@@ -800,8 +883,11 @@ impl Engine {
             // a log or an input's data of the car that came meanwhile goes first: it waits a short hold at most
             // ([`crate::LOCK_BUDGET`]), what is held of the day so far written before the car is let go (the day's
             // windows are rebuilt once after its last log, as before)
+            // (the engine stopping ends it after the log under way, as a yield does, the change still noted: the next
+            // start's look at the car does it again from the start, the windows of the logs done kept noted)
             let mut i = 0;
             while i < logs.len() {
+                self.stop_point()?;
                 self.let_live_in(car);
                 let l = self.car_lock(car);
                 let hold = self.car_hold(car, &l, "the rebuild of its positions (a GPS layout change)");
@@ -818,7 +904,7 @@ impl Engine {
                     if let Some(j) = job {
                         j.step(self, Some(car), 0);
                     }
-                    if hold.should_yield() {
+                    if hold.should_yield() || self.is_stopping() {
                         break;
                     }
                 }
@@ -828,6 +914,7 @@ impl Engine {
                 drop(holds);
                 drop(hold);
             }
+            self.stop_point()?;
             if by_day {
                 self.let_live_in(car);
                 self.rebuild_dirty(car)?;
@@ -877,6 +964,9 @@ impl Engine {
                 if job.is_some_and(JobState::cancelled) {
                     return Ok(());
                 }
+                // (the engine stopping ends it between two windows, the change still noted: the next start's look at
+                // the car builds every window again, the same from what is stored however often it is done)
+                self.stop_point()?;
                 // (the car's lock per window: logs that arrive meanwhile wait one window at most)
                 self.let_live_in(car);
                 let l = self.car_lock(car);

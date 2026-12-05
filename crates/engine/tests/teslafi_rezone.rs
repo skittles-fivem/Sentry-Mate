@@ -795,3 +795,95 @@ fn a_second_ask_while_the_first_lets_the_car_go_waits_and_nothing_moves_twice() 
         assert_eq!(k.engine.stats().failures, 0, "{:?}", k.engine.stats().last_error);
     });
 }
+
+/// A stop while a re-dating is carried on at the start (on the engine's own thread: a restart cut it off) waits for
+/// it as for the engine's other threads that write the data folder: it ends at its next safe step, between two days,
+/// its job stored as it stands, and nothing is written once the stop said those threads ended. The next start carries
+/// it on to the same end as one done in one go: each sample moved once, by its own offset, the drives keep their ids.
+#[test]
+fn a_stop_during_a_re_dating_waits_for_it_and_the_next_start_carries_it_on_to_the_same_end() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    type Stopping = (usize, std::thread::JoinHandle<(bool, Duration)>);
+    rt().block_on(async {
+        let k = kit();
+        let car = new_car(&k);
+        let o = owners_data(&k, car);
+        k.engine.idle().await;
+        let ids: Vec<String> = drives(&k, car).into_iter().map(|d| d.0).collect();
+        let stored = times(&k, car);
+        // cut off right after its job was stored: nothing moved yet
+        k.engine.rezone_fail_after(Some(0));
+        assert!(rezone(&k, car).is_err());
+        assert_eq!(times(&k, car), stored);
+        let Kit { dir, engine, db } = k;
+        drop((engine, db));
+
+        // the next start carries it on; a stop comes in its first gap between two days
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        let v = Arc::new(vault::Vault::open(&data, &keys).unwrap());
+        let store = Store::with_limits(data.join("can"), v.clone(), 0, 200_000, |_| u64::MAX);
+        let db = db::Db::open(&data, v, db::Options::default()).unwrap();
+        let opts = Options { workers: 2, api_rebuild_ms: 0, rebuild_settle_ms: 50, ..Options::default() };
+        let engine = Engine::new(db.clone(), store, opts);
+        let stopping: Arc<Mutex<Option<Stopping>>> = Arc::default();
+        let fired = Arc::new(AtomicBool::new(false));
+        let (e, s) = (engine.clone(), stopping.clone());
+        engine.rezone_gap_hook_for_tests(Some(Arc::new(move || {
+            if fired.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let seen = e.writers_running();
+            let e2 = e.clone();
+            let h = std::thread::spawn(move || {
+                let t = std::time::Instant::now();
+                (e2.stop_writers(Duration::from_secs(20)), t.elapsed())
+            });
+            // (the gap takes a while: the stop waits for it)
+            std::thread::sleep(Duration::from_millis(300));
+            *s.lock().unwrap() = Some((seen, h));
+        })));
+        engine.start().unwrap();
+        let mut tries = 0;
+        let (seen, h) = loop {
+            if let Some(x) = stopping.lock().unwrap().take() {
+                break x;
+            }
+            tries += 1;
+            assert!(tries < 500, "the re-dating was not carried on at the start");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let (ended, took) = tokio::task::spawn_blocking(move || h.join().unwrap()).await.unwrap();
+        engine.rezone_gap_hook_for_tests(None);
+        assert!(seen >= 1, "the re-dating under way is not counted as writing the data folder");
+        assert!(ended, "the stop gave up on the re-dating");
+        assert!(took >= Duration::from_millis(250), "the stop did not wait for the re-dating under way: {took:?}");
+        assert_eq!(engine.writers_running(), 0);
+        assert!(engine.rezone_pending(car), "the re-dating's job is not left for the next start");
+        let k = Kit { dir, engine, db };
+        let stopped = times(&k, car);
+        assert_ne!(stopped, stored, "nothing was moved before the stop: the test proves nothing");
+        assert_ne!(stopped, want(&o), "all was moved before the stop: the test proves nothing");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(times(&k, car), stopped, "written after the stop said the engine's writers ended");
+        let Kit { dir, engine, db } = k;
+        drop((engine, db));
+
+        // the start after carries it on to its end
+        let k = open(dir, false);
+        let mut tries = 0;
+        while times(&k, car) != want(&o) || k.engine.rezone_pending(car) {
+            tries += 1;
+            assert!(tries < 500, "carried on: {:?}", times(&k, car).first());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        k.engine.idle().await;
+        let after = drives(&k, car);
+        assert_eq!(after.iter().map(|d| d.0.clone()).collect::<Vec<_>>(), ids, "the drives keep their ids");
+        let mut belong: Vec<u64> = o.wrong.iter().map(|w| w.1 + MIN).chain([o.right + MIN]).collect();
+        belong.sort_unstable();
+        assert_eq!(after.iter().map(|d| d.1).collect::<Vec<_>>(), belong);
+        assert!(rezone(&k, car).unwrap().already);
+    });
+}

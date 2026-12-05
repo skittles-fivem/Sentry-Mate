@@ -197,7 +197,7 @@ pub fn start(e: &Engine, car: CarId) {
         writer
     };
     let e = e.clone();
-    Engine::background(&handle, "pack-fill", move || fills(&e, writer));
+    Engine::background(&handle, "pack-fill", writer, move || fills(&e));
 }
 
 /// No car waits or is worked out any longer (the engine is stopping): whoever waits for one is let go.
@@ -209,7 +209,7 @@ fn let_go(st: &mut FillState, done: &Condvar) {
 }
 
 /// The fill thread: works out the cars asked for, one at a time, until none waits, or the engine is stopping.
-fn fills(e: &Engine, _writer: crate::Writer) {
+fn fills(e: &Engine) {
     loop {
         let car = {
             let mut st = lock(&e.inner.packs.state);

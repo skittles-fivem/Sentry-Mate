@@ -424,6 +424,9 @@ impl Engine {
         {
             return Err(Error::Other("a full rebuild of the car is under way: date its data again after it".into()));
         }
+        // (it writes the data folder: none starts once the engine is stopping, and a stop waits for one under way,
+        // which ends at its next safe step, its job stored and carried on at the next start)
+        let Some(_writer) = self.writer() else { return Err(Error::Other(crate::STOPPED_HERE.into())) };
         // (the car's re-datings one at a time, all of each: one lets the car's lock go between its days, and a second
         // that took it then would run the same job beside the first, from its own copy, and move days twice)
         let gate = lock(&self.inner.rezone_gates).entry(car).or_default().clone();
@@ -512,12 +515,17 @@ impl Engine {
     /// and when the hook is set: a restart may have cut one off after its job was done).
     pub(crate) fn rezone_tell_owed(&self) {
         let Some(hook) = lock(&self.inner.rezone_hook).clone() else { return };
-        let Ok(h) = self.handle() else { return };
+        // (the hook writes what follows a re-dating: none starts once the engine is stopping, and the next start
+        // tells it again of every car still owed one)
+        let (Ok(h), Some(writer)) = (self.handle(), self.writer()) else { return };
         let e = self.clone();
-        Engine::background(&h, "engine-rezone-owed", move || {
+        Engine::background(&h, "engine-rezone-owed", writer, move || {
             let Ok(cars) = crate::rehome::car_ids(&e) else { return };
             for car in cars {
                 for input in Input::apis() {
+                    if e.is_stopping() {
+                        return;
+                    }
                     if e.rezone_owed(input, car).is_ok_and(|o| !o.is_empty()) {
                         hook(car, input);
                     }
@@ -529,14 +537,19 @@ impl Engine {
     /// Carries on the re-datings a restart (or a full rebuild) cut off, in the background, and tells the hook of
     /// each done ([`Engine::on_rezone_done`]).
     pub(crate) fn rezone_resume(&self) {
-        let Ok(h) = self.handle() else { return };
+        // (none starts once the engine is stopping: the jobs stay stored, carried on at the next start)
+        let (Ok(h), Some(writer)) = (self.handle(), self.writer()) else { return };
         let e = self.clone();
-        Engine::background(&h, "engine-rezone", move || {
+        Engine::background(&h, "engine-rezone", writer, move || {
             // a full rebuild that just ended has written that it did (its record is written under this lock)
             drop(lock(&e.inner.full_start));
             let Ok(cars) = crate::rehome::car_ids(&e) else { return };
             for car in cars {
                 for input in Input::apis() {
+                    // (the jobs not reached stay stored: the next start carries them on)
+                    if e.is_stopping() {
+                        return;
+                    }
                     let job: Option<Job> = records::get(&e.inner.db, records::NS, &job_key(car, input)).ok().flatten();
                     let Some(j) = job else { continue };
                     match e.api_rezone(input, car, &j.from, &j.to, j.before_ms) {
@@ -546,6 +559,8 @@ impl Engine {
                                 hook(car, input);
                             }
                         }
+                        // (cut off by the stop at a safe step: its job stays stored, carried on at the next start)
+                        Err(_) if e.is_stopping() => return,
                         Err(err) => {
                             tracing::warn!(car, error = %err, "a re-dating of stored data could not be carried on")
                         }
@@ -634,6 +649,7 @@ impl Engine {
         if j.moves_nothing() {
             return Ok(Rezoned::default());
         }
+        self.stop_point()?;
         records::put(db, records::NS, &key, &j)?;
         self.rezone_wrote()?;
         self.rezone_run(input, car, &key, j, held)
@@ -661,7 +677,10 @@ impl Engine {
         let key = key.to_string();
         let cut = job.cut;
         let mut first = true;
+        // (the engine stopping ends it before its next day or write step: each is the same however often it is done,
+        // and the job as stored carries on from there at the next start)
         while job.next < job.days.len() {
+            self.stop_point()?;
             if !first {
                 held.let_in(self, car);
                 if db.car(car)?.is_none() {
@@ -674,10 +693,12 @@ impl Engine {
         }
         if !job.small_done {
             self.rezone_small(input, car, fz, tz, &mut job)?;
+            self.stop_point()?;
             job.small_done = true;
             records::put(db, records::NS, &key, &job)?;
             self.rezone_wrote()?;
         }
+        self.stop_point()?;
         // what is noted of the input and of the car, then what is built from it, again over the old times and the new
         let mut meta = records::meta(db, car)?;
         if let Some(track) = meta.api_track(input) {
