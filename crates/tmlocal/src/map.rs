@@ -742,12 +742,12 @@ mod tests {
         assert!(c.take(3_100, 1_000).is_none(), "half a position waits");
         c.apply("longitude", "-93.01", 3_400);
         assert_eq!(c.take(3_500, 1_000).map(|s| (s.lat, s.lon)), Some((Some(45.01), Some(-93.01))));
-        // only the latitude changes (driving due north): a sample without a position after the wait, and the
-        // longitude as it stood once the lone half has waited out the give-up time
+        // only the latitude changes (driving due north): after the wait no position, and with nothing else to send no
+        // sample at all; the longitude as it stood once the lone half has waited out the give-up time
         c.apply("latitude", "45.02", 6_000);
         assert!(c.take(6_100, 1_000).is_none(), "half a position waits");
         let held = c.take(6_300, 1_000).map(|s| (s.lat, s.lon));
-        assert_eq!(held, Some((None, None)), "no new latitude with the old longitude");
+        assert_eq!(held, None, "no new latitude with the old longitude, and nothing else to send");
         assert_eq!(c.take(8_000, 1_000).map(|s| (s.lat, s.lon)), Some((Some(45.02), Some(-93.01))));
         // the location topic is a whole position
         c.apply("location", r#"{"latitude": 45.03, "longitude": -93.02}"#, 10_000);
