@@ -453,6 +453,13 @@ impl Engine {
         *lock(&self.inner.rezone_gap_hook) = hook;
     }
 
+    /// Tests: what is called in the middle of a re-dating's small records, before its drives and charges (the car's
+    /// lock held).
+    #[doc(hidden)]
+    pub fn rezone_small_hook_for_tests(&self, hook: Option<crate::full::ExitHook>) {
+        *lock(&self.inner.rezone_small_hook) = hook;
+    }
+
     /// Tests: how many re-datings wait for another of their car to end.
     #[doc(hidden)]
     pub fn rezone_waiting_for_tests(&self) -> u64 {
@@ -692,8 +699,9 @@ impl Engine {
             self.rezone_day(input, car, fz, tz, &key, &mut job, d)?;
         }
         if !job.small_done {
+            // (never ended in the middle by a stop: what it moved, and the spans and counts it found, are kept only
+            // in `job` until stored here, and a second run finds nothing still as it was)
             self.rezone_small(input, car, fz, tz, &mut job)?;
-            self.stop_point()?;
             job.small_done = true;
             records::put(db, records::NS, &key, &job)?;
             self.rezone_wrote()?;
@@ -996,6 +1004,10 @@ impl Engine {
                 records::put_now_at(db, car, &at)?;
             }
             self.rezone_wrote()?;
+        }
+        let hook = lock(&self.inner.rezone_small_hook).clone();
+        if let Some(h) = hook {
+            h();
         }
         for (id, s, e) in &small.drives {
             let ns = map(*s);

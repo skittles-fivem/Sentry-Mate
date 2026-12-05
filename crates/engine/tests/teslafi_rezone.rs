@@ -887,3 +887,61 @@ fn a_stop_during_a_re_dating_waits_for_it_and_the_next_start_carries_it_on_to_th
         assert!(rezone(&k, car).unwrap().already);
     });
 }
+
+/// A stop that lands while a re-dating moves its small records (the drives and charges made from the input alone)
+/// lets that step end and stores what it found: the next start carries the job on and notes the same counts and span
+/// as a re-dating never stopped, and builds that span again.
+#[test]
+fn a_stop_during_a_re_datings_small_records_keeps_their_counts_and_span_for_the_next_start() {
+    use std::time::Duration;
+    rt().block_on(async {
+        // the same done in one go, for what it notes
+        let k = kit();
+        let car = new_car(&k);
+        owners_data(&k, car);
+        k.engine.idle().await;
+        let whole = rezone(&k, car).unwrap();
+        assert!(whole.drives > 0, "no drive moved: the test proves nothing");
+        drop(k);
+
+        let k = kit();
+        let car = new_car(&k);
+        let o = owners_data(&k, car);
+        k.engine.idle().await;
+        let stopper: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<bool>>>> = Arc::default();
+        let (e, s) = (k.engine.clone(), stopper.clone());
+        k.engine.rezone_small_hook_for_tests(Some(Arc::new(move || {
+            let e2 = e.clone();
+            *s.lock().unwrap() = Some(std::thread::spawn(move || e2.stop_writers(Duration::from_secs(20))));
+            while !e.is_stopping() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })));
+        let r = rezone(&k, car);
+        k.engine.rezone_small_hook_for_tests(None);
+        assert!(r.is_err(), "the stop did not end the re-dating: {r:?}");
+        let h = stopper.lock().unwrap().take().expect("the small records were never reached");
+        assert!(tokio::task::spawn_blocking(move || h.join().unwrap()).await.unwrap());
+        assert!(k.engine.rezone_pending(car), "the re-dating's job is not left for the next start");
+        let Kit { dir, engine, db } = k;
+        drop((engine, db));
+
+        // the next start carries it on: the same noted as done in one go, its span built again
+        let k = open(dir, false);
+        let mut tries = 0;
+        while times(&k, car) != want(&o) || k.engine.rezone_pending(car) {
+            tries += 1;
+            assert!(tries < 500, "carried on: {:?}", times(&k, car).first());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        k.engine.idle().await;
+        let owed = k.engine.rezone_owed(Input::TeslafiApi, car).unwrap();
+        assert_eq!(owed.len(), 1);
+        let m = &owed[0].moved;
+        assert_eq!((m.drives, m.charges), (whole.drives, whole.charges), "the small records' counts are lost");
+        assert_eq!((m.from_ms, m.to_ms), (whole.from_ms, whole.to_ms), "the span built again is not the whole one");
+        let mut belong: Vec<u64> = o.wrong.iter().map(|w| w.1 + MIN).chain([o.right + MIN]).collect();
+        belong.sort_unstable();
+        assert_eq!(drives(&k, car).iter().map(|d| d.1).collect::<Vec<_>>(), belong, "the drives are not rebuilt there");
+    });
+}

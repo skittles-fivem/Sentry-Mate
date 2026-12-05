@@ -471,6 +471,8 @@ pub(crate) struct Inner {
     /// Tests: the re-datings waiting for their car's gate, and what is called while one lets its car go.
     pub(crate) rezone_waiting: AtomicU64,
     pub(crate) rezone_gap_hook: Mutex<Option<full::ExitHook>>,
+    /// Tests: what is called in the middle of a re-dating's small records (the car's lock held).
+    pub(crate) rezone_small_hook: Mutex<Option<full::ExitHook>>,
     /// Per car, held by whoever clears what a rebuild of the car makes again (its job, or a look at the car carrying
     /// on one a restart cut off) from before its mark says "not cleared" until it says cleared
     /// ([`Engine::clear_in_parts`] lets the car's lock go between its parts): no one else clears it meanwhile.
@@ -934,6 +936,7 @@ impl Engine {
                 rezone_gates: Mutex::new(HashMap::new()),
                 rezone_waiting: AtomicU64::new(0),
                 rezone_gap_hook: Mutex::new(None),
+                rezone_small_hook: Mutex::new(None),
                 clear_gates: Mutex::new(HashMap::new()),
                 clear_owed: Mutex::new(std::collections::HashSet::new()),
                 clear_part_hook: Mutex::new(None),
