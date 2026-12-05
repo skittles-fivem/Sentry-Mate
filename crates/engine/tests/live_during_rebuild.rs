@@ -454,6 +454,16 @@ fn log_shows_during_copy() {
     });
 }
 
+/// Runs its closure when dropped, also when the test panics: a hook the test froze is let go then, so a failing test
+/// ends rather than hangs.
+struct OnDrop<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 #[test]
 fn log_shows_during_decoding() {
     rt().block_on(async {
@@ -463,6 +473,10 @@ fn log_shows_during_decoding() {
         let e = k.engine.clone();
         // (its first log's decoding lasting until the test lets it go: the phase never ends before the log shows,
         // however slow the machine)
+        let _let_go = OnDrop({
+            let e = e.clone();
+            move || e.full_rebuild_log_pause_for_tests(0)
+        });
         e.full_rebuild_log_pause_for_tests(600_000);
         e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
         at_phase(&e, Phase::Decoding, None);
@@ -1145,6 +1159,13 @@ fn key_taken_during_full_rebuild(phase: Phase, to_other: bool) {
         let (d, c) = drives_and_charges(&k, car);
         assert!(d > 0 && c > 0, "the key's logs gave the car drives and charges: {d} {c}");
         let e = k.engine.clone();
+        let _let_go = OnDrop({
+            let e = e.clone();
+            move || {
+                e.full_rebuild_log_pause_for_tests(0);
+                e.full_rebuild_hold_at(None);
+            }
+        });
         if phase == Phase::Decoding {
             // (a decoding held until the test lets it go)
             e.full_rebuild_log_pause_for_tests(600_000);
@@ -1309,6 +1330,13 @@ fn live_log_beats_bulk_import() {
         // until the new log waits in it too, then all of it but its last log, which waits for the test: the new log
         // goes in before that last one or never, so whether it waited for the whole import is told by the order of
         // the work, never by how fast the machine makes, uploads and works on the logs
+        let _let_go = OnDrop({
+            let e = e.clone();
+            move || {
+                e.lane_bulk_permits_for_tests(None);
+                e.lane_order_keep_for_tests(false);
+            }
+        });
         e.lane_order_keep_for_tests(true);
         e.lane_bulk_permits_for_tests(Some(0));
         let in_lane = |e: &Engine, names: &[String]| {
