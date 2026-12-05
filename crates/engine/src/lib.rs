@@ -2116,6 +2116,70 @@ mod now_again_tests {
         assert_eq!(query::now::now_view(&e, car).unwrap().state, "parked");
     }
 
+    /// SMO says D at 40 km/h; a Tesla API poll twenty seconds on with no gear or speed (taken as P) loses to SMO's
+    /// gear for a minute: the car is driving on every reader, so the drive under way stays, and from when it began.
+    #[test]
+    fn a_drive_under_way_and_its_start_survive_a_lagging_api_poll() {
+        let (e, car, _rt, _dir) = engine();
+        let t0 = now_ms() / 1000 * 1000 - 120_000;
+        let d = |t_ms: u64| model::Sample {
+            t_ms,
+            gear: Some(model::Gear::D),
+            speed_kmh: Some(40.0),
+            odometer_km: Some(1000.0 + (t_ms - t0) as f64 / 90_000.0),
+            ..model::Sample::default()
+        };
+        e.note_now_from(car, &[d(t0), d(t0 + 10_000), d(t0 + 30_000)], model::Input::Smo).unwrap();
+        let poll = model::Sample {
+            t_ms: t0 + 50_000,
+            gear: Some(model::Gear::P),
+            lat: Some(10.5),
+            lon: Some(20.5),
+            odometer_km: Some(1000.3),
+            ..model::Sample::default()
+        };
+        e.note_now_from(car, &[poll], model::Input::TeslaApi).unwrap();
+        let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+        assert!(n.driving && n.drives(), "{n:?}");
+        let a = e.inner.live.activity(car, n.at_ms);
+        assert!(a.as_ref().is_some_and(|a| a.doing == live::Doing::Driving && a.start_ms == t0), "{a:?}");
+        e.note_now_from(car, &[d(t0 + 60_000), d(t0 + 70_000)], model::Input::Smo).unwrap();
+        let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+        let a = e.inner.live.activity(car, n.at_ms);
+        assert!(a.as_ref().is_some_and(|a| a.doing == live::Doing::Driving && a.start_ms == t0), "{a:?}");
+    }
+
+    /// The same for a charge: SMO says P and charging; a Tesla API poll twenty seconds on still says D (its gear
+    /// lags, and loses to SMO's for a minute) and charging: the car is charging, and the charge under way stays.
+    #[test]
+    fn a_charge_under_way_and_its_start_survive_a_lagging_api_poll() {
+        let (e, car, _rt, _dir) = engine();
+        let t0 = now_ms() / 1000 * 1000 - 120_000;
+        let c = |t_ms: u64| model::Sample {
+            t_ms,
+            gear: Some(model::Gear::P),
+            speed_kmh: Some(0.0),
+            charging: Some(true),
+            ..model::Sample::default()
+        };
+        e.note_now_from(car, &[c(t0), c(t0 + 10_000), c(t0 + 30_000)], model::Input::Smo).unwrap();
+        let poll = model::Sample {
+            t_ms: t0 + 50_000,
+            gear: Some(model::Gear::D),
+            charging: Some(true),
+            ..model::Sample::default()
+        };
+        e.note_now_from(car, &[poll], model::Input::TeslaApi).unwrap();
+        let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+        assert!(!n.driving && n.sample.charging == Some(true), "{n:?}");
+        let a = e.inner.live.activity(car, n.at_ms);
+        assert!(a.as_ref().is_some_and(|a| a.doing == live::Doing::Charging && a.start_ms == t0), "{a:?}");
+        e.note_now_from(car, &[c(t0 + 60_000), c(t0 + 70_000)], model::Input::Smo).unwrap();
+        let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+        let a = e.inner.live.activity(car, n.at_ms);
+        assert!(a.as_ref().is_some_and(|a| a.doing == live::Doing::Charging && a.start_ms == t0), "{a:?}");
+    }
+
     /// The same for a car that showed charging as its buses went quiet: it is sent again when that sign runs out.
     #[test]
     fn a_car_that_charged_into_a_quiet_is_sent_again_when_the_charge_sign_runs_out() {

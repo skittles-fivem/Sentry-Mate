@@ -1184,6 +1184,16 @@ impl Engine {
                 from.remove(*f);
             }
         }
+        // what the Now does, as every reader sees it: driving, else charging by the stored charge (after all clears);
+        // its stored gear and charge are what a second that says none has
+        let (now_gear, now_charging) = (merged.gear, merged.charging);
+        let now_doing = if driving {
+            Some(crate::live::Doing::Driving)
+        } else if merged.charging == Some(true) {
+            Some(crate::live::Doing::Charging)
+        } else {
+            None
+        };
         let place = match (merged.lat, merged.lon) {
             (Some(lat), Some(lon)) => self.places().place_at(lat, lon).map(|p| p.id),
             _ => None,
@@ -1224,7 +1234,7 @@ impl Engine {
         let at_ms = now.at_ms;
         db.set_now(now)?;
         // the drive or charge going on, for the Now until the history has it
-        self.inner.live.note_activity(car, input, samples, at_ms, gear, charging);
+        self.inner.live.note_activity(car, input, samples, at_ms, now_gear, now_charging, now_doing);
         Ok(())
     }
 

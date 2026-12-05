@@ -179,7 +179,11 @@ impl Live {
 
     /// Follows what the car does from its newest seconds (`samples` of `input`, oldest first; those before what was
     /// seen, or more than [`OLD_LOG_MS`] before the car's Now `at_ms`, say nothing new), with the gear and charge of
-    /// the car's Now (`gear`, `charging`, as [`drives`] judges it) where a second says none.
+    /// the car's Now (`gear`, `charging`, as [`drives`] judges it) where a second says none. The second that is the
+    /// car's Now (at `at_ms`) shows what the Now itself does (`now_doing`: its driving, else its stored charge), not
+    /// its own gear, speed or charge: those the merge did not take (another input's gear winning for a minute, a P or
+    /// a charge a speed or gear overruled) must not end a drive or a charge every reader still shows.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn note_activity(
         &self,
         car: CarId,
@@ -188,6 +192,7 @@ impl Live {
         at_ms: u64,
         gear: Option<model::Gear>,
         charging: Option<bool>,
+        now_doing: Option<Doing>,
     ) {
         let mut m = lock(&self.activity);
         let mut a = m.remove(&car);
@@ -199,6 +204,7 @@ impl Live {
                 }
                 continue;
             };
+            let doing = if s.t_ms >= at_ms { now_doing } else { doing };
             a = match (a, doing) {
                 (Some(mut a), Some(d)) if a.doing == d && s.t_ms <= a.last_ms.saturating_add(120_000) => {
                     a.last_ms = s.t_ms;
