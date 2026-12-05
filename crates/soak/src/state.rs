@@ -86,7 +86,11 @@ pub struct CarTrack {
     pub page_lat: Vec<u32>,
     pub page_at_ms: u64,
     pub page_draws: u64,
+    /// Exceptions in the page (`pageerror`; the first 50 kept, all counted): each fails the run.
     pub page_errors: Vec<String>,
+    pub page_exceptions: u64,
+    /// The watcher's own trouble (a page sent away, reloading): noted only.
+    pub watch_errors: Vec<String>,
 }
 
 #[derive(Debug, Clone)]

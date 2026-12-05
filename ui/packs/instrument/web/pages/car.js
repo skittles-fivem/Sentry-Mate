@@ -1047,6 +1047,21 @@ export async function mount(ctx) {
   // live values: merge `now` deltas and draw them at once, then at most once a second (new data shows as it comes;
   // a burst of values, as in a rebuild, is drawn once a second)
   const LIVE_DRAW_MS = 1000;
+  // the newest `at_ms` of a value read from the car ({ value, at_ms, sources } with an SMO source) in a Now
+  const newestSmoAt = (v) => {
+    let best = 0;
+    const walk = (x) => {
+      if (!x || typeof x !== 'object') return;
+      if (Array.isArray(x)) { x.forEach(walk); return; }
+      if ('at_ms' in x && 'value' in x && Array.isArray(x.sources)) {
+        if (x.sources.some((s) => s?.kind === 'smo')) best = Math.max(best, x.at_ms || 0);
+        return;
+      }
+      for (const [k, y] of Object.entries(x)) if (k !== 'inputs' && k !== 'buses') walk(y);
+    };
+    walk(v);
+    return best;
+  };
   let pend = 0;
   let drawn = 0;
   ctx.events('now', (ev) => {
@@ -1058,7 +1073,9 @@ export async function mount(ctx) {
     if (plugKey() !== before && !(scheduleHint && scheduleFor === now.location?.place?.id)) learnSchedule();
     if (pend) return;
     // (while the page scrolls the panels wait for it to rest: drawn all at once they took tens of ms of a frame)
-    pend = setTimeout(() => afterScroll(() => { pend = 0; if (!ctx.alive()) return; drawn = performance.now(); document.documentElement.dataset.liveDrawn = String(Math.round(drawn)); paintHead(); paintInputs(); paintBanner(); paintHealthTest(); paintGauge(); paintPlace(); paintLive(); placeMarker(); learnCold(); }), Math.max(0, drawn + LIVE_DRAW_MS - performance.now()));
+    // (once drawn, <html> notes it: data-live-drawn, and data-live-smo-at the newest time of a value read from the
+    // car in the Now it drew; a drawing that threw notes nothing)
+    pend = setTimeout(() => afterScroll(() => { pend = 0; if (!ctx.alive()) return; drawn = performance.now(); paintHead(); paintInputs(); paintBanner(); paintHealthTest(); paintGauge(); paintPlace(); paintLive(); placeMarker(); learnCold(); const d = document.documentElement.dataset; d.liveSmoAt = String(newestSmoAt(now)); d.liveDrawn = String(Math.round(drawn)); }), Math.max(0, drawn + LIVE_DRAW_MS - performance.now()));
   });
   let rowsT = 0;
   ctx.events('rows', (ev) => {

@@ -1,10 +1,11 @@
 //! The browser watcher (`--browser`): headless Chromium (Playwright, as `ui/tools/overview-live.test.js` drives it)
 //! with the Overview page of a few measured cars open against the real server, signed in with the run's session.
-//! Before the page's own scripts the live stream is watched as the page gets it (each car's Now merged from its
-//! deltas, its newest SMO time), and each time the page draws its live values (`<html data-live-drawn>`) the
-//! wall-clock time and that SMO time are printed. A log is drawn once the page drew an SMO time at or past its newest
-//! sample: from its due time to then is the page's latency, and a log the live stream showed but the page did not
-//! draw within the threshold (and a second more for the page's own pace) is a page stall.
+//! The page notes each drawing of its live values once all its paint calls are done (`<html data-live-drawn>`), with
+//! the newest time of a value read from the car (SMO) in its own merged Now (`data-live-smo-at`): a delta the page
+//! failed to merge, or a paint that threw, is not drawn. Each time it changes the wall-clock time and that SMO time
+//! are printed. A log is drawn once the page drew an SMO time at or past its newest sample: from its due time to then
+//! is the page's latency, and a log the live stream showed but the page did not draw within its pace (and the
+//! threshold from its due time) is a page stall. An exception in a page (`pageerror`) fails the run (exit 3).
 //!
 //! It needs `node` and Playwright's Chromium (`NODE_PATH=/usr/lib/node_modules`, browsers in
 //! `~/.cache/ms-playwright`). A page sent to the sign-in page (a restart that lost the session) is signed in again
@@ -29,53 +30,15 @@ const cars = carsArg.split(',');
 let cookies = JSON.parse(cookiesArg);
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 
+// (the page notes each drawing of its live values once it is done: <html data-live-drawn>, with data-live-smo-at the
+// newest time of a value read from the car in its own merged Now; read each frame)
 function instrument() {
-  const merge = (d, p) => {
-    if (p && typeof p === 'object' && !Array.isArray(p) && !('at_ms' in p && 'value' in p) && d && typeof d === 'object' && !Array.isArray(d)) {
-      for (const [k, v] of Object.entries(p)) {
-        if (v === null) delete d[k];
-        else if (d[k] && typeof d[k] === 'object' && typeof v === 'object' && !Array.isArray(v)) d[k] = merge(d[k], v);
-        else d[k] = v;
-      }
-      return d;
-    }
-    return p;
-  };
-  const smoAt = (v) => {
-    let best = 0;
-    const walk = (x) => {
-      if (!x || typeof x !== 'object') return;
-      if (Array.isArray(x)) { x.forEach(walk); return; }
-      if ('at_ms' in x && 'value' in x && Array.isArray(x.sources)) {
-        if (x.sources.some((s) => s && s.kind === 'smo')) best = Math.max(best, x.at_ms || 0);
-        return;
-      }
-      for (const [k, y] of Object.entries(x)) if (k !== 'inputs' && k !== 'buses') walk(y);
-    };
-    walk(v);
-    return best;
-  };
-  const car = (location.pathname.match(/^\/cars\/([^/]+)/) || [])[1];
-  window.__soak = { now: null, smo: 0, draws: [] };
-  const Real = window.EventSource;
-  window.EventSource = class extends Real {
-    constructor(...a) {
-      super(...a);
-      window.__soak.now = null;
-      this.addEventListener('now', (e) => {
-        try {
-          const j = JSON.parse(e.data);
-          if (j.car !== car) return;
-          window.__soak.now = window.__soak.now == null ? j.now : merge(window.__soak.now, j.now);
-          window.__soak.smo = smoAt(window.__soak.now);
-        } catch { /* not JSON */ }
-      });
-    }
-  };
+  window.__soak = { draws: [] };
   let seen = null;
   const read = () => {
-    const d = document.documentElement && document.documentElement.dataset.liveDrawn;
-    if (d && d !== seen) { seen = d; window.__soak.draws.push([Date.now(), window.__soak.smo]); }
+    const ds = document.documentElement && document.documentElement.dataset;
+    const d = ds && ds.liveDrawn;
+    if (d && d !== seen) { seen = d; window.__soak.draws.push([Date.now(), Number(ds.liveSmoAt) || 0]); }
     requestAnimationFrame(read);
   };
   requestAnimationFrame(read);
@@ -90,7 +53,7 @@ function instrument() {
   const pages = {};
   for (const car of cars) {
     const page = await context.newPage();
-    page.on('pageerror', (e) => out({ car, error: String(e.message).slice(0, 300) }));
+    page.on('pageerror', (e) => out({ car, pageerror: String(e.message).slice(0, 300) }));
     pages[car] = page;
     await page.goto(`${origin}/cars/${car}`).catch((e) => out({ car, error: 'goto: ' + e.message }));
   }
@@ -176,12 +139,23 @@ async fn once(web: &Web, port: u16, cars: &[String], script: &Path, s: &S, stop:
         let car = j["car"].as_str().unwrap_or("").to_string();
         if let (Some(ms), Some(smo)) = (j["drawn_ms"].as_u64(), j["smo_at_ms"].as_u64()) {
             with(s, |sh| sh.page_drawn(&car, smo, ms));
+        } else if let Some(e) = j["pageerror"].as_str() {
+            // (an exception in the page: a failure of the run)
+            with(s, |sh| {
+                if let Some(t) = sh.cars.get_mut(&car) {
+                    t.page_exceptions += 1;
+                    if t.page_errors.len() < 50 {
+                        t.page_errors.push(format!("{} {e}", crate::util::utc(now_ms())));
+                    }
+                }
+            });
         } else if let Some(e) = j["error"].as_str() {
+            // (the watcher's own trouble: a page sent away or reloading as the server restarts)
             with(s, |sh| {
                 if let Some(t) = sh.cars.get_mut(&car)
-                    && t.page_errors.len() < 50
+                    && t.watch_errors.len() < 50
                 {
-                    t.page_errors.push(format!("{} {e}", crate::util::utc(now_ms())));
+                    t.watch_errors.push(format!("{} {e}", crate::util::utc(now_ms())));
                 }
             });
         } else if j["need"] == "session" && now_ms() > asked + 10_000 {

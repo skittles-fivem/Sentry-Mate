@@ -700,6 +700,14 @@ fn final_report(
                         t.id, t.posted, o.coverage_pct
                     ));
                 }
+                if t.page_exceptions > 0 {
+                    failures.push(format!(
+                        "{}: {} exceptions in its Overview page (the first: {})",
+                        t.id,
+                        t.page_exceptions,
+                        t.page_errors.first().map_or("", String::as_str)
+                    ));
+                }
                 if gap > 120_000 + threshold && !gap_excused {
                     failures.push(format!(
                         "{}: no log taken for {:.0} s ({} to {})",
@@ -720,7 +728,8 @@ fn final_report(
                     "sse_at_ms": t.sse_at_ms, "smo_at_ms": t.smo_at_ms, "overview_last_ok_ms": t.overview_last_ok_ms,
                     "page": t.page.then(|| json!({ "draws": t.page_draws, "drawn_smo_at_ms": t.page_at_ms,
                         "p50_ms": quantile(&mut p, 0.5), "p99_ms": quantile(&mut p, 0.99), "max_ms": p.iter().max(),
-                        "waiting": t.page_marks.len(), "errors": t.page_errors })),
+                        "waiting": t.page_marks.len(), "exceptions": t.page_exceptions, "errors": t.page_errors,
+                        "watch_errors": t.watch_errors })),
                 })
             })
             .collect();
