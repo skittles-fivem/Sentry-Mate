@@ -127,6 +127,10 @@ impl EngineRun {
                 if let Some(rt) = rt {
                     rt.shutdown_timeout(ENGINE_STOP_RESTART);
                 }
+                // (said ended once the shutdown returned, all of its work ended or not: tokio does not say whether a
+                // blocking task still ran after the wait, and one that did runs on, detached. The engine's work on it
+                // that writes the data folder holds a writer (the GPS fit's requests answered, compaction, the
+                // decoding), waited for above and by [`Lingering::wait`]: what is said here is only the runtime's end)
                 tx.send_replace(true);
             });
             if let Err(e) = spawned {

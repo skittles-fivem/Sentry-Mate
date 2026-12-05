@@ -1905,9 +1905,13 @@ pub fn serve_requests(e: &Engine, data: &Path, vault: &vault::Vault, asked: &mut
 pub async fn watch_requests(e: Engine, data: PathBuf, vault: Arc<vault::Vault>) {
     let mut asked = HashMap::new();
     loop {
+        // (a look writes its answers in the data folder: it holds a writer, so a stop waits for it, the runtime's end
+        // too; none once the engine is stopping, the requests left for the next start)
+        let Some(writer) = e.writer() else { return };
         let (e2, d2, v2) = (e.clone(), data.clone(), vault.clone());
         let mut a = std::mem::take(&mut asked);
         match tokio::task::spawn_blocking(move || {
+            let _writer = writer;
             serve_requests(&e2, &d2, &v2, &mut a);
             a
         })
