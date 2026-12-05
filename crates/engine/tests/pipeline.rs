@@ -1187,10 +1187,11 @@ fn full_worker_gone(e: &Engine) {
 }
 
 /// A normal stop of the server (SIGTERM, `docker stop`) tells the engine first, then shuts its runtime down. A full
-/// rebuild asked for after that starts no worker (it writes the data folder by itself, so none starts once the engine
-/// is stopping: the stop's wait for such threads, `Engine::stop_writers`, could no longer wait for it), and so never reads the stored logs with no
-/// runtime to answer: the run is left as it stands, the history in use is untouched, and the next start carries the
-/// run on. (A runtime gone with the engine never told: the next test.)
+/// rebuild asked for after that (by a request under way, which holds its writer: the stop waits for it) starts no
+/// worker (it writes the data folder by itself, so none starts once the engine is stopping: the stop's wait for such
+/// threads, `Engine::stop_writers`, could no longer wait for it), and so never reads the stored logs with no runtime
+/// to answer: the run is left as it stands, the history in use is untouched, and the next start carries the run on.
+/// (A runtime gone with the engine never told: the next test.)
 #[test]
 fn a_full_rebuild_whose_server_is_stopped_leaves_the_history_and_carries_on_at_the_next_start() {
     let first = rt();
@@ -1205,7 +1206,8 @@ fn a_full_rebuild_whose_server_is_stopped_leaves_the_history_and_carries_on_at_t
         (k, car, before)
     });
     assert!(!before.0.is_empty() && !before.1.is_empty(), "{before:?}");
-    // the stop, as `serve` does it: the engine is told, then its runtime goes
+    // the stop, as `serve` does it: the engine is told, then its runtime goes; a request under way holds its writer
+    let request = k.engine.hold_writer().expect("a writer before the stop");
     k.engine.stopping();
     first.shutdown_timeout(std::time::Duration::from_secs(5));
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1218,6 +1220,8 @@ fn a_full_rebuild_whose_server_is_stopped_leaves_the_history_and_carries_on_at_t
         "no full rebuild's worker starts once the engine is stopping"
     );
     k.engine.full_rebuild_exit_hook(None);
+    assert_eq!(k.engine.writers_running(), 1, "the ask left a writer running");
+    drop(request);
     let cut = k.engine.full_rebuild_status().unwrap().unwrap();
     assert!(cut.running(), "left for the next start: {cut:#?}");
     assert_eq!(rows_of(&k.engine, car), before, "the history in use is as it was");
@@ -1231,6 +1235,43 @@ fn a_full_rebuild_whose_server_is_stopped_leaves_the_history_and_carries_on_at_t
         assert_eq!((r.id, r.started_ms), (cut.id, cut.started_ms), "the same run, carried on");
         assert_eq!((r.logs_done, r.logs_total), (DAY.len() as u64, DAY.len() as u64), "{r:#?}");
         assert_eq!(rows_of(&again, car), before);
+    });
+}
+
+/// Once the stop's wait for the writers ended, a full rebuild asked for or cancelled by work that holds no writer (a
+/// detached task that was not waited for) is refused and writes nothing: the run's record is as the stop left it (a
+/// run asked for while the stop waited for a request is the one the next start carries on), and no writer is left
+/// running.
+#[test]
+fn a_full_rebuild_asked_for_or_cancelled_with_no_writer_after_the_stop_ended_writes_nothing() {
+    rt().block_on(async {
+        let k = kit();
+        let car = car_of_minutes(&k, 4).await;
+        // nothing asked yet: an ask after the stop ended writes no record
+        stop_writers(&k.engine).await;
+        let asked = k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None);
+        assert!(asked.is_err(), "a full rebuild was asked for once the engine had stopped: {asked:?}");
+        assert!(k.engine.full_rebuild_status().unwrap().is_none(), "a run's record was written after the stop ended");
+        assert_eq!(k.engine.writers_running(), 0, "a writer was left running");
+    });
+    rt().block_on(async {
+        let k = kit();
+        let car = car_of_minutes(&k, 4).await;
+        // a run asked for by a request under way while the engine stops: left for the next start
+        let request = k.engine.hold_writer().expect("a writer before the stop");
+        k.engine.stopping();
+        k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        drop(request);
+        stop_writers(&k.engine).await;
+        let left = k.engine.full_rebuild_status().unwrap().expect("the run left for the next start");
+        assert!(left.running(), "{left:#?}");
+        // then, with no writer: neither an ask nor a cancel writes the record
+        let asked = k.engine.full_rebuild(None, engine::full::Reason::Owner, Some("made-up admin".into()));
+        assert!(asked.is_err(), "a full rebuild was asked for once the engine had stopped: {asked:?}");
+        let cancelled = k.engine.cancel_full_rebuild();
+        assert!(cancelled.is_err(), "a full rebuild was cancelled once the engine had stopped: {cancelled:?}");
+        assert_eq!(k.engine.full_rebuild_status().unwrap().as_ref(), Some(&left), "the record was written");
+        assert_eq!(k.engine.writers_running(), 0, "a writer was left running");
     });
 }
 

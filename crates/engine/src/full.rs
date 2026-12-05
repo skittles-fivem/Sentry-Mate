@@ -1615,6 +1615,10 @@ impl Engine {
         if let Some((c, _)) = asks.iter().find(|(c, _)| self.rezone_pending(*c)) {
             return Err(StartError::Rezoning(*c));
         }
+        // the ask writes the run's record: held as a write the stop waits for (before the start lock, as the worker)
+        let Some(_writer) = self.full_record_writer("an ask for a full rebuild") else {
+            return Err(StartError::Engine(crate::Error::Other(crate::STOPPED_HERE.into())));
+        };
         let _one = lock(&self.inner.full_start);
         // (asks kept while the last run was being cancelled, never started: they are the run this ask joins)
         self.full_take_up_queue(now);
@@ -1844,12 +1848,18 @@ impl Engine {
 
     /// Asks the full rebuild under way to stop: the cars not switched yet keep their history as it is (the shadow
     /// goes). Whether one was running.
+    ///
+    /// It writes the run's record: once the engine's stop ended its wait for the writers, a caller that holds none is
+    /// refused ([`Engine::full_record_writer`]) and the run is left as it stands for the next start.
     pub fn cancel_full_rebuild(&self) -> Result<bool> {
         let _one = lock(&self.inner.full_start);
         let Some(mut r) = self.full_get()? else { return Ok(false) };
         if !r.running() {
             return Ok(false);
         }
+        let Some(_writer) = self.full_record_writer("a cancel of the full rebuild") else {
+            return Err(crate::Error::Other(crate::STOPPED_HERE.into()));
+        };
         r.cancel_at(now_ms());
         let (job, worker) = {
             let f = lock(&self.inner.full);
@@ -1890,6 +1900,19 @@ impl Engine {
             self.full_spawn();
         }
         Ok(true)
+    }
+
+    /// A writer for a write of the run's record that an ask or a cancel makes (not its worker's, which holds its
+    /// own): one as any write of the history takes, or, once the engine is stopping, one only while the caller (a
+    /// request, a repair) or another the stop still waits for holds a writer ([`Engine::writer_while_held`]): the
+    /// record written then is the run left for the next start, and the stop waits for the write. `None` once the
+    /// stop's wait for the writers ended: nothing writes the data folder then (`what`: said in the log).
+    fn full_record_writer(&self, what: &str) -> Option<crate::Writer> {
+        let w = self.writer().or_else(|| self.writer_while_held());
+        if w.is_none() {
+            tracing::warn!("{what} after the engine's stop ended is refused: nothing writes the data folder then");
+        }
+        w
     }
 
     /// The audit log has a finished full rebuild's end.
