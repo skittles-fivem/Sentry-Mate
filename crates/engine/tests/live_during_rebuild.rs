@@ -255,6 +255,12 @@ fn shows(e: &Engine, car: u32, name: &str, i: u64) -> bool {
 /// Sends minute `i` and asserts its Now within [`NOW_WITHIN`] and its history within [`HISTORY_WITHIN`], `still()`
 /// true all along (the phase the test holds the car in has not ended); how long the history took.
 async fn sends_and_shows(k: &Kit, car: u32, i: u64, still: &dyn Fn() -> bool) -> Duration {
+    sends_and_shows_within(k, car, i, still, NOW_WITHIN).await
+}
+
+/// [`sends_and_shows`], its Now asserted within `now_within` rather than [`NOW_WITHIN`] (a test whose pieces hold the
+/// car a while each: the Now may wait for the one under way, never for all of them).
+async fn sends_and_shows_within(k: &Kit, car: u32, i: u64, still: &dyn Fn() -> bool, now_within: Duration) -> Duration {
     let began = Instant::now();
     let name = send(k, minute(i, Minute::Parked)).await;
     let start = T0_MS + i * 60_000;
@@ -263,7 +269,7 @@ async fn sends_and_shows(k: &Kit, car: u32, i: u64, still: &dyn Fn() -> bool) ->
         let took = began.elapsed();
         if !now_ok && now_at(k, car).is_some_and(|t| t >= start) {
             now_ok = true;
-            assert!(took <= NOW_WITHIN, "the Now took {took:?}");
+            assert!(took <= now_within, "the Now took {took:?} (within {now_within:?})");
         }
         if now_ok && shows(&k.engine, car, &name, i) {
             assert!(still(), "the phase held ended before the log showed");
@@ -1490,7 +1496,8 @@ fn lane_backlog_of_windows_lets_a_new_log_first() {
             (0..SPANS).map(|i| (T0_MS + (i + 1) * 3 * 3_600_000, T0_MS + (i + 1) * 3 * 3_600_000 + 60_000)).collect();
         let key = format!("car/{car}/dirty");
         k.db.kv().put("engine", &key, &serde_json::to_vec(&spans).unwrap()).unwrap();
-        e.noted_spans_pause_for_tests(1_000);
+        const PIECE: Duration = Duration::from_secs(1);
+        e.noted_spans_pause_for_tests(PIECE.as_millis() as u64);
         e.lane_dirty_for_tests(car);
         let left = |k: &Kit| -> usize {
             k.db.kv()
@@ -1502,7 +1509,9 @@ fn lane_backlog_of_windows_lets_a_new_log_first() {
         while left(&k) == SPANS as usize {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let took = sends_and_shows(&k, car, N, &|| left(&k) > 0).await;
+        // (the Now may wait for the piece under way, a second, never for the backlog's dozen: the backlog still
+        // going once the log shows says so)
+        let took = sends_and_shows_within(&k, car, N, &|| left(&k) > 0, PIECE + NOW_WITHIN).await;
         eprintln!("the log showed {took:?} after it came, the backlog going on");
         e.noted_spans_pause_for_tests(0);
         e.idle().await;
