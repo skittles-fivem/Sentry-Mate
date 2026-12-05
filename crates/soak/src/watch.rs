@@ -464,7 +464,7 @@ async fn capture(c: &Capture, i: usize) -> Res<()> {
 }
 
 /// Reads the Overview's connections every 15 s: a car's CAN Bridge row whose `last_ok_ms` is far behind its last
-/// accepted upload is counted (the connections page is behind, not the car's Overview), unless a restart since that
+/// accepted upload is counted (the connections page is behind, not the car's Overview), unless a kill since that
 /// upload explains it ([`crate::state::overview_behind`]).
 pub async fn overview(web: Arc<Web>, s: S, mut stop: Stop) {
     while !nap(&mut stop, Duration::from_secs(15)).await {

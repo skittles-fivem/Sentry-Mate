@@ -37,10 +37,11 @@
 //! A summary is printed every minute; `report.json` is written at the end. The exit code is 1 when a stall counts
 //! (one a restart does not excuse: see `state::Stall::excused`), 3 when a check failed (a car with fewer than
 //! `--coverage-pct` of its logs taken or a gap of more than 2 minutes and the threshold, a heavy action that never
-//! ended well, the connections page behind a car's uploads (outside a restart's grace when that restart began after
-//! the upload: see `state::overview_behind`), no full rebuild working for `--min-full-rebuild-mins`, a restart longer
-//! than `--restart-max-secs` or a SIGTERM that needed the kill, an exception in a watched page, a run that began
-//! before the server digested the history), 2 when the run itself failed, 0 otherwise. The same `--seed` makes the same cars, logs and chaos choices (the timing
+//! ended well, the connections page behind a car's uploads (outside a kill's grace when that kill began after the
+//! upload; a graceful restart saves the contacts as it stops and excuses nothing: see `state::overview_behind`), no
+//! full rebuild working for `--min-full-rebuild-mins`, a restart longer than `--restart-max-secs` or a SIGTERM that
+//! needed the kill, an exception in a watched page, a run that began before the server digested the history), 2 when
+//! the run itself failed, 0 otherwise. The same `--seed` makes the same cars, logs and chaos choices (the timing
 //! is the machine's), so a stall can be played again.
 //!
 //! Everything is made up: the cars, VINs, keys, positions (open sea) and accounts.
