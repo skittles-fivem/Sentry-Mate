@@ -18,13 +18,14 @@ const REPO_DIR = path.dirname(UI_DIR);
 const H = { 'X-Sentry-Mate': '1' };
 const ROWS = ['Cars open', 'Open stores take', 'Cars kept in memory'];
 // what the server sends of every car (the dev server's made-up figures): the day cache, the car list's saves, the
-// allocator's memory and what holds each car now (Maple held while its windows are rebuilt, its live values waiting)
+// allocator's memory and what holds each car now (Maple held while its windows are rebuilt, its live values waiting,
+// and a log decoded, which the server names no car for)
 const EVERY_CAR = ['Day cache', '1.4 GB of 2.8 GB', '2,310 days', 'the machine’s free memory', 'at most 4.3 GB',
   'Car list saves', '18,420 in 2,960 writes', 'Saves per write', '6.2 on average, 31 at most',
   'Server memory', 'In use', 'Held from the system', 'Freed, kept for reuse', 'In RAM', 'Given back',
   'Work now', 'Cars held', 'Work running', 'Live values', 'Busy with Comet: merging',
   'Maple: held by the rebuild of its windows in a new order of its inputs', 'its live values wait',
-  'Every car: the daily storage figure'];
+  'The log 2026-11-30_08-14-02.log.xz · running'];
 let playwright = null;
 try { playwright = require('playwright'); } catch { /* not installed: skip */ }
 
@@ -82,6 +83,8 @@ for (const pack of BUILTIN_PACKS) {
 
       const all = await serverHealth(every, server.origin);
       for (const r of [...ROWS, ...EVERY_CAR]) assert.ok(all.text.includes(r), `${pack}: every car: ${r}: ${all.text.slice(0, 1600)}`);
+      // a log decoded is work the server names no car for (`car` null): it belongs to one car, so it is not "Every car"
+      assert.ok(!all.text.includes('Every car:'), `${pack}: work of no named car is not put on every car`);
       assert.deepEqual(all.errors, []);
       const mine = await serverHealth(some, server.origin);
       for (const r of [...ROWS, ...EVERY_CAR]) assert.ok(!mine.text.includes(r), `${pack}: some cars: no ${r}`);

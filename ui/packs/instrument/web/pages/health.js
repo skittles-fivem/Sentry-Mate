@@ -1022,6 +1022,7 @@ async function mountSystem(ctx) {
     const now = ctx.api.now();
     const name = (id) => names.get(id) || id;
     const lasted = (since) => formatDuration(Math.max(0, now - since));
+    const upFirst = (s) => (s ? `${s[0].toUpperCase()}${s.slice(1)}` : s);
     const cars = e.holds.cars || [];
     const working = e.holds.working || [];
     const live = e.live;
@@ -1031,7 +1032,8 @@ async function mountSystem(ctx) {
     const items = [
       ...cars.slice(0, 5).map((c) => h('li', null, h('b', null, name(c.car)), `: held by ${c.what}`, h('span', { class: 'faint' }, ` · ${lasted(c.since_ms)}`),
         c.live_waiting ? h('span', { class: 'warn' }, ' · its live values wait') : null)),
-      ...working.slice(0, 5).map((w) => h('li', null, h('b', null, w.car ? name(w.car) : 'Every car'), `: ${w.what}`, h('span', { class: 'faint' }, ` · running ${lasted(w.since_ms)}`))),
+      // work the server names no car for (`car` null: a log being decoded, the places' prices) says only what it is
+      ...working.slice(0, 5).map((w) => h('li', null, w.car ? [h('b', null, name(w.car)), `: ${w.what}`] : upFirst(w.what), h('span', { class: 'faint' }, ` · running ${lasted(w.since_ms)}`))),
     ];
     return [h('h3', { class: 'hl-sub hl-sub-next' }, 'Work now'),
       kv([

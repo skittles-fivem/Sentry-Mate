@@ -1534,14 +1534,14 @@ def _malloc(req):
 
 def _holds(req):
     """What holds each car's store now and the work running (made up): Maple's windows rebuilt in a new order with its
-    live values waiting, and two work items, one of Maple and one of no one car."""
+    live values waiting, and two work items: Maple's new logs, and a log decoded (the server names no car for it)."""
     if not req.app.ds.exists("c2"):
         return {"cars": [], "working": []}
     now = req.now
     return {"cars": [{"car": "c2", "what": "the rebuild of its windows in a new order of its inputs",
                       "since_ms": now - 4_200, "live_waiting": True}],
             "working": [{"car": "c2", "what": "the car's new logs", "since_ms": now - 9_000},
-                        {"car": None, "what": "the daily storage figure", "since_ms": now - 2_000}]}
+                        {"car": None, "what": "the log 2026-11-30_08-14-02.log.xz", "since_ms": now - 2_000}]}
 
 
 def _tesla_health(req):
