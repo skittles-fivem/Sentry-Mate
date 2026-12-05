@@ -319,7 +319,14 @@ container reaches its limit, so it doesn't need room of its own. Sentry Mate als
 a cache of its own of up to a quarter of the memory left under the limit (at most 4 GB): with a limit, it keeps
 less.
 
-A server built for Linux with glibc (not the image, whose binary uses musl) caps glibc's malloc at 4 arenas (unless `MALLOC_ARENA_MAX`, or `glibc.malloc.arena_max` in `GLIBC_TUNABLES`, is set) and gives freed memory back to the system every 30 s when much is kept; `/system/health` shows its figures (`malloc`).
+The published image does not do the following: its binary is static, built with musl, and `/system/health` says
+`"allocator": "other"` with no figures (`malloc`). A server built for Linux with glibc (a development build, or one you
+build yourself) caps glibc's malloc at 4 arenas and gives freed memory back to the system every 30 s when much is
+kept; `/system/health` shows its figures. If `MALLOC_ARENA_MAX`, or `glibc.malloc.arena_max` in `GLIBC_TUNABLES`, is
+set (and not empty), the server leaves the arenas to glibc whatever the value. The figures and the giving back need
+glibc 2.33 or newer (`mallinfo2`, looked up when the server starts): on an older glibc (2.28, 2.31) the server still
+builds, runs and caps the arenas, but health says `"other"` and nothing is given back. When reading the figures is
+slow (over 50 ms, with gigabytes in use), the server looks less often, up to every 10 minutes.
 
 **Recommended TrueNAS limit: 4 GiB** for one car. Why:
 
