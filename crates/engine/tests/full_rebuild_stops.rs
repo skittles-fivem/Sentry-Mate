@@ -1661,7 +1661,9 @@ fn the_rest_of_a_long_noted_window_is_planned_over_all_of_it_and_a_few_times_at_
 /// nothing else writing the car, its planning taking longer than a turn's budget (here a wait before each stretch, the
 /// car let go): each turn plans the window again, but the turn's budget is counted from once it is planned, so a turn
 /// builds several slices with its plan, the window planned far fewer times than it has slices (each plan reading all of
-/// the window again), never once a slice.
+/// the window again), never once a slice. The turn's budget is set long here (a loaded machine would else end turns
+/// after a slice or two whatever the planning), so the test counts plans against turns: one plan a turn, each turn
+/// building at least two slices with it.
 #[test]
 fn a_long_noted_window_the_lane_builds_is_planned_far_fewer_times_than_it_has_slices() {
     let rt = rt();
@@ -1679,15 +1681,21 @@ fn a_long_noted_window_the_lane_builds_is_planned_far_fewer_times_than_it_has_sl
         // (a dozen stretches of 40 ms: each plan longer than a turn's budget; each slice a fraction of it)
         e.plan_stretch_hook_for_tests(Some(Arc::new(|_| std::thread::sleep(std::time::Duration::from_millis(40)))));
         e.noted_spans_pause_for_tests(20);
+        // (a turn's budget of seconds: the turns, and so the plans, are the lane's alone, never the machine's load)
+        e.lane_budget_for_tests(5_000);
+        e.lane_turns_for_tests(car);
         e.lane_dirty_for_tests(car);
         e.idle().await;
+        e.lane_budget_for_tests(0);
         e.noted_spans_pause_for_tests(0);
         e.plan_stretch_hook_for_tests(None);
         let built = e.noted_spans_for_tests() - pieces;
         let plans = e.window_plans_for_tests(car);
+        let turns = e.lane_turns_for_tests(car);
         assert!(built >= 5, "the window was built in {built} pieces");
         assert!(!plans.is_empty(), "the window was never planned");
-        assert!(plans.len() as u64 * 2 <= built, "planned {} times over {built} slices: {plans:?}", plans.len());
+        assert_eq!(plans.len() as u64, turns, "planned {} times in {turns} turns: {plans:?}", plans.len());
+        assert!(built >= 2 * turns, "{built} slices built in {turns} turns");
         let dirty = k.db.kv().get("engine", &format!("car/{car}/dirty")).unwrap();
         let dirty: Vec<(u64, u64)> = dirty.map_or_else(Vec::new, |v| serde_json::from_slice(&v).unwrap());
         assert!(dirty.is_empty(), "the note was left: {dirty:?}");

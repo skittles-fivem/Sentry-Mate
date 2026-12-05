@@ -1906,8 +1906,16 @@ impl Engine {
             NotedBy::Lane => self.full_waits_for_car(car),
         };
         let l = self.car_lock(car);
-        // (the lane's turn's budget: from its start, or from its window's last plan)
+        // (the lane's turn's budget: from its start, or from its window's last plan; tests may set another, and count
+        // the turns)
         let mut began = Instant::now();
+        let budget = match self.inner.lane_budget_ms.load(Ordering::SeqCst) {
+            0 => crate::LOCK_BUDGET,
+            ms => std::time::Duration::from_millis(ms),
+        };
+        if by == NotedBy::Lane {
+            *lock(&self.inner.lane_turns).entry(car).or_insert(0) += 1;
+        }
         // (the times running the piece under way was given up for live work: the lane's kept in the lane, each
         // give-up ending its turn)
         let mut live_gave_up = match by {
@@ -2153,10 +2161,7 @@ impl Engine {
             // does, or the lane's own live logs, which only its thread takes: the rest waits for its next turn, its
             // new logs first; so does a piece built whole past live work, the next never also run past it)
             if by == NotedBy::Lane
-                && (!live_ok
-                    || began.elapsed() >= crate::LOCK_BUDGET
-                    || self.live_waiting(car)
-                    || self.lane_has_live(car))
+                && (!live_ok || began.elapsed() >= budget || self.live_waiting(car) || self.lane_has_live(car))
             {
                 return Ok(());
             }

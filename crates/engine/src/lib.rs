@@ -493,6 +493,10 @@ pub(crate) struct Inner {
     /// Tests: the noted spans rebuilt ([`Engine::rebuild_noted`]), and a wait after each, the car held.
     pub(crate) noted_spans: AtomicU64,
     pub(crate) noted_pause_ms: AtomicU64,
+    /// Tests: the budget of a turn of a car's lane over its noted windows in ms, in place of [`LOCK_BUDGET`] (`0`:
+    /// [`LOCK_BUDGET`]), and the turns each car's lane took over them ([`Engine::rebuild_noted_by`]).
+    pub(crate) lane_budget_ms: AtomicU64,
+    pub(crate) lane_turns: Mutex<HashMap<CarId, u64>>,
     /// Tests: called after each noted piece is built ([`Engine::rebuild_noted`]), the car's lock let go.
     pub(crate) noted_piece_hook: Mutex<Option<CarHook>>,
     /// Tests: called before each stretch of a long window's planning is read ([`Engine::plan_window`]), the car's lock
@@ -840,6 +844,8 @@ impl Engine {
                 car_holder: Mutex::new(HashMap::new()),
                 noted_spans: AtomicU64::new(0),
                 noted_pause_ms: AtomicU64::new(0),
+                lane_budget_ms: AtomicU64::new(0),
+                lane_turns: Mutex::new(HashMap::new()),
                 noted_piece_hook: Mutex::new(None),
                 plan_stretch_hook: Mutex::new(None),
                 noted_stop_once: std::sync::atomic::AtomicBool::new(false),
@@ -1606,6 +1612,19 @@ impl Engine {
     #[doc(hidden)]
     pub fn noted_spans_pause_for_tests(&self, ms: u64) {
         self.inner.noted_pause_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// Makes a turn of a car's lane over its noted windows last up to `ms` rather than [`LOCK_BUDGET`] (`0`: back to
+    /// [`LOCK_BUDGET`]) (tests: a turn's work counted whatever the load of the machine).
+    #[doc(hidden)]
+    pub fn lane_budget_for_tests(&self, ms: u64) {
+        self.inner.lane_budget_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// The turns `car`'s lane took over its noted windows since the last call (tests).
+    #[doc(hidden)]
+    pub fn lane_turns_for_tests(&self, car: CarId) -> u64 {
+        lock(&self.inner.lane_turns).remove(&car).unwrap_or(0)
     }
 
     /// Builds each noted window whole instead of in slices, as [`Options::noted_slice_ms`] `0` does, on an engine
