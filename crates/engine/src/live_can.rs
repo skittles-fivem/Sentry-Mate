@@ -13,11 +13,13 @@
 use crate::{Engine, lock};
 use model::{CarId, Sample};
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
 /// A car's live values are let go this long after its last frame (ms).
 pub const IDLE_MS: u64 = 10 * 60_000;
+/// Cars idle for [`IDLE_MS`] are let go at most this often (ms), not at each batch of frames.
+const SWEEP_MS: u64 = 60_000;
 /// A car's profile is looked up again after this (ms): a changed setting follows.
 const OPEN_TTL_MS: u64 = 60_000;
 /// The buses whose frames are read: the vehicle bus and the chassis bus (not the Screenmate's own).
@@ -72,7 +74,10 @@ struct CarLive {
 struct State {
     /// The cars opened for a live stream: (their DBC set, when looked up).
     open: HashMap<CarId, (dbc::Profile, u64)>,
-    cars: HashMap<CarId, CarLive>,
+    /// Each car's live view, behind a lock of its own: a car's frames are read without holding up the others'.
+    cars: HashMap<CarId, Arc<Mutex<CarLive>>>,
+    /// When idle cars were last let go.
+    swept_ms: u64,
 }
 
 /// The engine's live CAN view ([`crate::Inner::live_can`]).
@@ -112,28 +117,41 @@ impl Engine {
     pub fn live_can_frames(&self, car: CarId, frames: &[logfmt::Frame]) -> bool {
         let now = crate::now_ms();
         let wake;
-        {
+        let car_live = {
             let mut st = lock(&self.inner.live_can.state);
             let Some(&(profile, at)) = st.open.get(&car) else { return false };
             if now.saturating_sub(at) > OPEN_TTL_MS {
                 st.open.remove(&car);
                 return false;
             }
-            // (cars idle for long let go, so the map holds only cars that stream)
-            st.cars.retain(|_, c| now.saturating_sub(c.arrived_ms) <= IDLE_MS);
-            let c = st.cars.entry(car).or_insert_with(|| CarLive {
-                builder: timeline::SampleBuilder::new(profile, timeline::SampleParams::default()),
-                decoder: dbc::Decoder::new(profile, &serde_json::Value::Null),
-                ids: timeline::live_message_ids(profile).into_iter().map(|(id, _)| id).collect(),
-                now: None,
-                seen: 0,
-                gear_held: None,
-                charging_held: None,
-                time_to_full: None,
-                newest_us: 0,
-                arrived_ms: now,
-                frames: 0,
-            });
+            // (cars idle for long let go now and then, so the map holds only cars that stream; one being read is not)
+            if now.saturating_sub(st.swept_ms) >= SWEEP_MS {
+                st.swept_ms = now;
+                st.cars.retain(|_, c| c.try_lock().map_or(true, |c| now.saturating_sub(c.arrived_ms) <= IDLE_MS));
+            }
+            st.cars
+                .entry(car)
+                .or_insert_with(|| {
+                    Arc::new(Mutex::new(CarLive {
+                        builder: timeline::SampleBuilder::new(profile, timeline::SampleParams::default()),
+                        decoder: dbc::Decoder::new(profile, &serde_json::Value::Null),
+                        ids: timeline::live_message_ids(profile).into_iter().map(|(id, _)| id).collect(),
+                        now: None,
+                        seen: 0,
+                        gear_held: None,
+                        charging_held: None,
+                        time_to_full: None,
+                        newest_us: 0,
+                        arrived_ms: now,
+                        frames: 0,
+                    }))
+                })
+                .clone()
+        };
+        {
+            // (the car's own lock alone, never with the view's: the frames of other cars go on meanwhile)
+            let mut c = lock(&car_live);
+            let c = &mut *c;
             let limit_us = now.saturating_add(AHEAD_MS).saturating_mul(1000);
             let before_us = c.newest_us;
             let mut read = 0u64;
@@ -180,8 +198,8 @@ impl Engine {
 
     /// A car's live values as they stand, while frames came in the last [`IDLE_MS`].
     pub fn live_can_now(&self, car: CarId) -> Option<LiveCanNow> {
-        let st = lock(&self.inner.live_can.state);
-        let c = st.cars.get(&car)?;
+        let car_live = lock(&self.inner.live_can.state).cars.get(&car)?.clone();
+        let c = lock(&car_live);
         let sample = c.now.clone()?;
         let age_ms = crate::now_ms().saturating_sub(c.arrived_ms);
         (age_ms <= IDLE_MS).then_some(LiveCanNow {
@@ -245,6 +263,30 @@ pub(crate) mod tests {
     fn inlet(time_us: u64, bus: u8, c: f64) -> logfmt::Frame {
         let raw = ((c + 40.0) / 0.125) as u16;
         frame(time_us, bus, 0x321, &[raw as u8, (raw >> 8) as u8 & 0x03, 0, 0, 0, 0, 0, 0])
+    }
+
+    #[test]
+    fn a_cars_frames_are_read_while_another_cars_are() {
+        let (_dir, e, red) = kit();
+        let mut blue = e.db().car(red).unwrap().unwrap();
+        blue.name = "Blue".into();
+        let blue = e.db().create_car(blue).unwrap().id;
+        let t = crate::now_ms() * 1000;
+        assert!(e.live_can_open(red).is_some() && e.live_can_open(blue).is_some());
+        assert!(e.live_can_frames(red, &[inlet(t, 0, 20.0)]));
+        // Red's frames being read (its view held): Blue's are read and its values given all the same
+        let red_live = lock(&e.inner.live_can.state).cars.get(&red).unwrap().clone();
+        let held = lock(&red_live);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let e2 = e.clone();
+        std::thread::spawn(move || {
+            let read = e2.live_can_frames(blue, &[inlet(t + 1_000, 0, 25.0)]);
+            tx.send((read, e2.live_can_now(blue).map(|n| n.sample.extra.battery_inlet_c))).unwrap();
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held);
+        assert_eq!(got.unwrap(), (true, Some(Some(25.0))));
+        assert_eq!(e.live_can_now(red).unwrap().sample.extra.battery_inlet_c, Some(20.0));
     }
 
     #[test]
