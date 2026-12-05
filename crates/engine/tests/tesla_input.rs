@@ -1756,3 +1756,36 @@ fn a_car_moving_long_after_an_input_said_charging_or_park_is_driving_everywhere(
         assert!(stored.driving && stored.sample.gear.is_none(), "{:?}", stored.sample);
     });
 }
+
+/// An input's P (or charge) more than two minutes older than another input's speed of 1 mph (TeslaFi's whole mph, a
+/// speed carried with a new time) still holds the car still: parked (or charging), not driving, on every reader.
+#[test]
+fn an_old_park_or_charge_holds_against_a_newer_speed_of_one_mph() {
+    rt().block_on(async {
+        let t0 = wall_ms() / 1000 * 1000 - 5 * 60_000;
+        for (said, word, mqtt_state) in [
+            (Sample { gear: Some(Gear::P), speed_kmh: Some(0.0), ..Sample::default() }, "parked", None),
+            (
+                Sample { charging: Some(true), charge_power_kw: Some(7.0), ..Sample::default() },
+                "charging",
+                Some("charging"),
+            ),
+        ] {
+            let k = kit();
+            let car = api_car(&k);
+            k.engine.feed_points(Input::TeslaApi, car, vec![Sample { t_ms: t0, ..said.clone() }], Vec::new());
+            k.engine.idle().await;
+            let one_mph = Sample { t_ms: t0 + 180_000, speed_kmh: Some(1.609_344), ..Sample::default() };
+            k.engine.feed_points(Input::TeslafiApi, car, vec![one_mph], Vec::new());
+            k.engine.idle().await;
+            let (view, fleet, state, driving) = doing_everywhere(&k, car);
+            let why = format!("gear {:?}, charging {:?}", said.gear, said.charging);
+            assert_eq!((view.as_str(), fleet.as_str(), driving.as_str()), (word, word, "false"), "{why}");
+            // (MQTT's state of a car standing still is its online or asleep word, unless it charges)
+            assert_ne!(state, "driving", "{why}");
+            if let Some(m) = mqtt_state {
+                assert_eq!(state, m, "{why}");
+            }
+        }
+    });
+}

@@ -1147,9 +1147,11 @@ impl Engine {
         merged.t_ms = at_ms;
         // driving by the gear; by the speed only with no gear known and no charge going on (a car in P, or plugged in
         // and charging, that shows a km/h or two stands still). A P or a charge older than the speed by more than
-        // [`STILL_HOLDS_MS`] doesn't hold a moving car still.
+        // [`STILL_HOLDS_MS`] doesn't hold a car clearly moving (over [`MOVING_KMH`]) still; a km/h or two (another
+        // input's whole mph, or its last speed carried with a new time) never overrules it.
+        let moving = merged.speed_kmh.is_some_and(|v| v.abs() > MOVING_KMH);
         let older = |f: &str| match (at.get(f), at.get("speed_kmh")) {
-            (Some(&t), Some(&v)) => t.saturating_add(STILL_HOLDS_MS) < v,
+            (Some(&t), Some(&v)) => moving && t.saturating_add(STILL_HOLDS_MS) < v,
             _ => false,
         };
         let gear = merged.gear.filter(|g| *g != model::Gear::P || !older("gear"));
@@ -3203,6 +3205,10 @@ pub(crate) enum Noted {
 
 /// How much older than the speed a gear of P, or a charge, may be and still say the car stands still (ms).
 const STILL_HOLDS_MS: u64 = 120_000;
+
+/// The speed over which a car is clearly moving, so a P or a charge older than [`STILL_HOLDS_MS`] no longer holds it
+/// still (km/h): above a whole mph or two an input carries.
+const MOVING_KMH: f64 = 5.0;
 
 /// The values of a charge, cleared from the Now once the car is not charging (the charger's volts and amps stay:
 /// they read 0 then, at their own time).
