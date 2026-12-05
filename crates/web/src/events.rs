@@ -1,8 +1,9 @@
 //! The live stream, `GET /api/v1/events` (docs/ui-api.md, "Events"): server-sent events fed from one broadcast,
 //! [`Events`], that the engine publishes into.
 //!
-//! - The stream starts with `retry: 3000`; a comment line every 15 s keeps it open; each event is `event:` its
-//!   name, `id:` a counter of the stream, `data:` JSON. No replay for `Last-Event-ID`.
+//! - The stream starts with `retry: 3000`; every 15 s a comment line and a `ping` event (no `id:`) keep it open and
+//!   tell the page it is alive; each event is `event:` its name, `id:` a counter of the stream, `data:` JSON. No
+//!   replay for `Last-Event-ID`.
 //! - **Filtered per account**: only cars the account sees (checked again whenever its car list changes);
 //!   admin-only notices only to admins; preferences only to their own person.
 //! - `now`: the engine sends each change as the whole object and the delta ([`Event::Now`]); a stream sends the
@@ -38,6 +39,9 @@ use tokio::sync::{broadcast, mpsc};
 /// A stream this many events behind ends (the browser reconnects).
 pub const LAG_LIMIT: usize = 1000;
 pub const KEEP_ALIVE: Duration = Duration::from_secs(15);
+/// What a stream sends every [`KEEP_ALIVE`]: a comment, and a `ping` event a browser can see (an `EventSource`
+/// never shows comments), so the page can tell a silent stream from a dead one (ui/shared/api.js, its watchdog).
+pub const KEEP_ALIVE_FRAME: &[u8] = b": keep-alive\nevent: ping\ndata: {}\n\n";
 
 /// What a `fleet` event says changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -427,7 +431,7 @@ async fn run(app: AppState, v: Viewer, mut rx: broadcast::Receiver<Arc<Event>>, 
                     }
                     None => break,
                 }
-                if tx.send(Bytes::from_static(b": keep-alive\n\n")).await.is_err() {
+                if tx.send(Bytes::from_static(KEEP_ALIVE_FRAME)).await.is_err() {
                     return;
                 }
             }
@@ -439,6 +443,14 @@ async fn run(app: AppState, v: Viewer, mut rx: broadcast::Receiver<Arc<Event>>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_keep_alive_is_a_ping_event_a_browser_sees() {
+        let text = std::str::from_utf8(KEEP_ALIVE_FRAME).unwrap();
+        assert!(text.ends_with("\n\n") && text.matches("\n\n").count() == 1, "one block: {text:?}");
+        let fields: Vec<&str> = text.trim_end().lines().filter(|l| !l.starts_with(':')).collect();
+        assert_eq!(fields, ["event: ping", "data: {}"], "no id: the page's last event id stays");
+    }
 
     #[test]
     fn car_list_changes() {

@@ -405,7 +405,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 try:
                     event, data = stream.q.get(timeout=15)
                 except Exception:
-                    self.wfile.write(b": keep-alive\n\n")
+                    self.wfile.write(b": keep-alive\nevent: ping\ndata: {}\n\n")
                     self.wfile.flush()
                     continue
                 if event == "_close":
