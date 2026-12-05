@@ -194,14 +194,18 @@ pub const OVERVIEW_LAG_MS: u64 = 30_000;
 
 /// Whether a car's CAN Bridge row on the connections page is behind its uploads at a read (`read`, the answer's
 /// `read_ms`): its last accepted upload (`last_ack`) is over [`OVERVIEW_LAG_MS`] old and the row's `last_ok` (None:
-/// no contact) over [`OVERVIEW_LAG_MS`] older than it. Excused when a restart began at or after that upload and the
-/// read is within the grace after the server was back: a restart (a kill above all) can lose the contacts the
-/// server had not saved yet, and the row is right again at the car's next upload. A bad restart excuses nothing.
+/// no contact) over [`OVERVIEW_LAG_MS`] older than it. Excused when a kill (a restart of `kind` `kill`) began at or
+/// after that upload and the read is within the grace after the server was back: a kill loses the contacts the
+/// server had not saved yet, and the row is right again at the car's next upload. A graceful restart excuses
+/// nothing (its stop saves the contacts, so a row behind after it is behind), nor does a bad restart.
 pub fn overview_behind(last_ack: u64, ok: Option<u64>, read: u64, restarts: &[Restart], rules: &Rules) -> bool {
     let behind = last_ack > 0 && last_ack + OVERVIEW_LAG_MS < read && ok.is_none_or(|o| o + OVERVIEW_LAG_MS < last_ack);
     behind
         && !restarts.iter().any(|r| {
-            !r.bad(rules.restart_max_ms) && r.at_ms >= last_ack && read <= r.at_ms + r.down_ms + rules.grace_ms
+            r.kind == "kill"
+                && !r.bad(rules.restart_max_ms)
+                && r.at_ms >= last_ack
+                && read <= r.at_ms + r.down_ms + rules.grace_ms
         })
 }
 
@@ -762,6 +766,10 @@ mod tests {
         let mut hung = restart(102_000, 10_000);
         hung.needed_kill = true;
         assert!(overview_behind(ack, ok, 140_000, &[hung], &rules));
+        // a graceful restart saves the contacts as it stops, so it loses none: a row behind after it is behind
+        let mut clean = restart(102_000, 10_000);
+        clean.kind = "graceful";
+        assert!(overview_behind(ack, ok, 140_000, &[clean], &rules));
     }
 
     #[test]
