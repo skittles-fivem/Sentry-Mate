@@ -7,7 +7,7 @@ use crate::http::{Resp, Web};
 use crate::util::{Res, Stop, nap};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -50,53 +50,112 @@ pub async fn upload_import(web: &Web, files: &[(String, PathBuf)], stop: &Stop) 
     let id = made["id"].as_str().ok_or("the import has no id")?.to_string();
     let chunk = made["chunk_max_bytes"].as_u64().unwrap_or(900_000).clamp(64 * 1024, 4 << 20) as usize;
     for (i, (_, path)) in files.iter().enumerate() {
-        let url =
-            if files.len() == 1 { format!("/api/v1/imports/{id}") } else { format!("/api/v1/imports/{id}/files/{i}") };
-        let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
-        let total = f.metadata().map_err(|e| e.to_string())?.len();
-        let mut off = 0u64;
-        let mut buf = vec![0u8; chunk];
-        while off < total {
-            if crate::util::stopped(stop) {
-                return Err("stopped".into());
-            }
-            let n = read_full(&mut f, &mut buf)?;
-            if n == 0 {
-                break;
-            }
-            let part = &buf[..n];
-            let sha = hex::encode(Sha256::digest(part));
-            let mut tries = 0;
-            loop {
-                let h = [
-                    ("Content-Type", "application/offset+octet-stream".to_string()),
-                    ("Upload-Offset", off.to_string()),
-                    ("Upload-Length", total.to_string()),
-                    ("Upload-SHA256", sha.clone()),
-                ];
-                // (a stored chunk gives its request back to the address's rate: not paced)
-                match web.raw("PATCH", &url, part, &h, false, Duration::from_secs(120)).await {
-                    Ok(r) if r.ok() => break,
-                    Ok(r) if r.status == 429 || r.status == 503 => {
-                        tokio::time::sleep(r.retry_after().unwrap_or(Duration::from_secs(2))).await;
-                    }
-                    Ok(r) if r.status == 401 => web.sign_in().await?,
-                    Ok(r) => return Err(format!("import chunk at {off}: {} {} {}", r.status, r.code(), r.short())),
-                    Err(e) if tries < 30 => {
-                        let _ = e;
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    }
-                    Err(e) => return Err(e),
-                }
-                tries += 1;
-                if tries > 60 {
-                    return Err(format!("import chunk at {off}: gave up"));
-                }
-            }
-            off += n as u64;
-        }
+        let index = (files.len() > 1).then_some(i);
+        upload_file(web, &id, index, path, chunk, stop).await?;
     }
     Ok(id)
+}
+
+/// How many times one file's upload goes back to where the server has it (`409 wrong_offset`: a restart dropped a
+/// stored chunk's answer, or lost the end of what it had) before it is given up.
+const RESYNCS_MAX: u32 = 30;
+
+/// One file of an import sent in chunks (`index`: which of several, None: the only one), from where the server has
+/// it, as the Import page sends it: a chunk is read at its offset, the next one is at the offset the server answers,
+/// and on `409 wrong_offset` the upload goes on from the offset the server is at (its answer's `error.offset`, its
+/// `Upload-Offset` header, else the import's `uploaded_bytes`).
+async fn upload_file(web: &Web, id: &str, index: Option<usize>, path: &Path, chunk: usize, stop: &Stop) -> Res<()> {
+    let url = match index {
+        None => format!("/api/v1/imports/{id}"),
+        Some(i) => format!("/api/v1/imports/{id}/files/{i}"),
+    };
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let total = f.metadata().map_err(|e| e.to_string())?.len();
+    let mut off = 0u64;
+    let mut buf = vec![0u8; chunk];
+    let (mut tries, mut resyncs) = (0u32, 0u32);
+    while off < total {
+        if crate::util::stopped(stop) {
+            return Err("stopped".into());
+        }
+        f.seek(SeekFrom::Start(off)).map_err(|e| e.to_string())?;
+        let want = usize::try_from(total - off).map_or(chunk, |left| left.min(chunk));
+        let n = read_full(&mut f, &mut buf[..want])?;
+        if n == 0 {
+            return Err(format!("{}: ended at byte {off} of {total}", path.display()));
+        }
+        let part = &buf[..n];
+        let sha = hex::encode(Sha256::digest(part));
+        let h = [
+            ("Content-Type", "application/offset+octet-stream".to_string()),
+            ("Upload-Offset", off.to_string()),
+            ("Upload-Length", total.to_string()),
+            ("Upload-SHA256", sha),
+        ];
+        // (a stored chunk gives its request back to the address's rate: not paced)
+        match web.raw("PATCH", &url, part, &h, false, Duration::from_secs(120)).await {
+            Ok(r) if r.ok() => {
+                // where the server has it now (else the bytes just sent on from here)
+                let sent = off + n as u64;
+                off = r.json()["offset"].as_u64().filter(|&at| at > off && at <= total).unwrap_or(sent);
+                tries = 0;
+                continue;
+            }
+            Ok(r) if r.status == 429 || r.status == 503 => {
+                tokio::time::sleep(r.retry_after().unwrap_or(Duration::from_secs(2))).await;
+            }
+            Ok(r) if r.status == 401 => web.sign_in().await?,
+            Ok(r) if r.status == 409 && r.code() == "wrong_offset" => {
+                resyncs += 1;
+                if resyncs > RESYNCS_MAX {
+                    return Err(format!("import chunk at {off}: the server moved the offset {RESYNCS_MAX} times"));
+                }
+                let at = match told_offset(&r) {
+                    Some(at) => at,
+                    None => uploaded_bytes(web, id, index).await?,
+                };
+                if at > total {
+                    return Err(format!("import chunk at {off}: the server is at byte {at} of {total}"));
+                }
+                off = at;
+                tries = 0;
+                continue;
+            }
+            Ok(r) => return Err(format!("import chunk at {off}: {} {} {}", r.status, r.code(), r.short())),
+            // (the server restarting: the chunk is sent again, and a 409 says where the server is if it was stored)
+            Err(_) if tries < 30 => tokio::time::sleep(Duration::from_secs(2)).await,
+            Err(e) => return Err(e),
+        }
+        tries += 1;
+        if tries > 60 {
+            return Err(format!("import chunk at {off}: gave up"));
+        }
+    }
+    Ok(())
+}
+
+/// The offset a `409 wrong_offset` names: its `error.offset`, else its `Upload-Offset` header.
+fn told_offset(r: &Resp) -> Option<u64> {
+    r.json()["error"]["offset"].as_u64().or_else(|| r.header("upload-offset").and_then(|v| v.trim().parse().ok()))
+}
+
+/// The bytes of a file (`index`, None: the only one) the server has, from the import (an error once it no longer
+/// takes chunks).
+async fn uploaded_bytes(web: &Web, id: &str, index: Option<usize>) -> Res<u64> {
+    let j = expect(&web.get(&format!("/api/v1/imports/{id}")).await?, "the import")?;
+    if j["status"] != "uploading" {
+        return Err(format!("import {id} is {}: it takes no chunks", j["status"]));
+    }
+    let at = match index {
+        None => j["uploaded_bytes"].as_u64(),
+        Some(i) => j["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|x| x["index"].as_u64() == Some(i as u64))
+            .and_then(|x| x["uploaded_bytes"].as_u64()),
+    };
+    at.ok_or_else(|| format!("import {id}: no uploaded_bytes"))
 }
 
 fn read_full(f: &mut std::fs::File, buf: &mut [u8]) -> Res<usize> {
@@ -445,5 +504,226 @@ mod tests {
         let moved = shift_times(line, 86_400 + 1);
         assert_eq!(moved, "17\t2024-01-02 07:12:34.5\t2024-01-04 00:00:00\t2024.2.7 abc\t12");
         assert_eq!(shift_times("no times here", 5), "no times here");
+    }
+
+    use crate::util::lk;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+
+    /// The smallest chunk the upload sends: the stub's.
+    const CHUNK: usize = 64 * 1024;
+
+    /// Where the stub tells a client the upload's offset on `409 wrong_offset`.
+    #[derive(Clone, Copy)]
+    enum Told {
+        Body,
+        Header,
+        /// Neither: only `GET` of the import has it.
+        Nowhere,
+    }
+
+    /// A stub of the server's resumable upload of one file: what it has, and the PATCHes it was sent.
+    struct Stub {
+        stored: Vec<u8>,
+        /// Each PATCH's `Upload-Offset` and its answer's status (0: none, the connection dropped).
+        patches: Vec<(u64, u16)>,
+        /// PATCHes (by number) whose chunk is stored but whose answer is lost (a restart dropped the connection).
+        drop_answer: Vec<usize>,
+        /// After this PATCH's answer the server has only this many bytes (a restart lost the rest).
+        lose_after: Option<(usize, usize)>,
+        told: Told,
+        gets: u32,
+    }
+
+    impl Stub {
+        fn new(told: Told) -> Stub {
+            Stub { stored: Vec::new(), patches: Vec::new(), drop_answer: Vec::new(), lose_after: None, told, gets: 0 }
+        }
+    }
+
+    fn reply(status: u16, extra: &str, body: &Value) -> Option<String> {
+        let b = body.to_string();
+        Some(format!(
+            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{b}",
+            b.len()
+        ))
+    }
+
+    /// The stub's answer (None: the connection dropped without one).
+    fn answer(
+        stub: &Mutex<Stub>,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Option<String> {
+        let mut st = lk(stub);
+        let h = |k: &str| headers.iter().find(|(n, _)| n == k).map_or("", |(_, v)| v.as_str()).to_string();
+        match (method, path) {
+            ("POST", "/api/v1/imports") => {
+                reply(201, "", &json!({ "id": "i1", "status": "uploading", "chunk_max_bytes": CHUNK }))
+            }
+            ("GET", "/api/v1/imports/i1") => {
+                st.gets += 1;
+                reply(200, "", &json!({ "id": "i1", "status": "uploading", "uploaded_bytes": st.stored.len() }))
+            }
+            ("PATCH", "/api/v1/imports/i1") => {
+                let n = st.patches.len();
+                let off: u64 = h("upload-offset").parse().unwrap_or(u64::MAX);
+                let have = st.stored.len() as u64;
+                if off != have {
+                    st.patches.push((off, 409));
+                    let e = json!({ "error": { "code": "wrong_offset", "message": "Send from where the upload is." } });
+                    return match st.told {
+                        Told::Body => reply(
+                            409,
+                            "",
+                            &json!({ "error": { "code": "wrong_offset", "message": "Send from there.", "offset": have } }),
+                        ),
+                        Told::Header => reply(409, &format!("Upload-Offset: {have}\r\n"), &e),
+                        Told::Nowhere => reply(409, "", &e),
+                    };
+                }
+                if hex::encode(Sha256::digest(body)) != h("upload-sha256") {
+                    st.patches.push((off, 422));
+                    return reply(422, "", &json!({ "error": { "code": "checksum_mismatch" } }));
+                }
+                st.stored.extend_from_slice(body);
+                if st.drop_answer.contains(&n) {
+                    st.patches.push((off, 0));
+                    return None;
+                }
+                st.patches.push((off, 200));
+                let at = st.stored.len();
+                if let Some((k, keep)) = st.lose_after
+                    && k == n
+                {
+                    st.stored.truncate(keep);
+                }
+                reply(200, "", &json!({ "id": "i1", "status": "uploading", "offset": at }))
+            }
+            _ => reply(404, "", &json!({ "error": { "code": "not_found" } })),
+        }
+    }
+
+    type Request = (String, String, Vec<(String, String)>, Vec<u8>);
+
+    async fn read_request<R: AsyncRead + Unpin>(s: &mut R) -> Option<Request> {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 16384];
+        let at = loop {
+            if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break p + 4;
+            }
+            let n = s.read(&mut buf).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            raw.extend_from_slice(&buf[..n]);
+        };
+        let head = String::from_utf8_lossy(&raw[..at]).into_owned();
+        let mut lines = head.split("\r\n");
+        let mut first = lines.next()?.split(' ');
+        let (method, path) = (first.next()?.to_string(), first.next()?.to_string());
+        let headers: Vec<(String, String)> = lines
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+            .collect();
+        let len =
+            headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.parse::<usize>().ok()).unwrap_or(0);
+        let mut body = raw[at..].to_vec();
+        while body.len() < len {
+            let n = s.read(&mut buf).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            body.extend_from_slice(&buf[..n]);
+        }
+        Some((method, path, headers, body))
+    }
+
+    /// The stub over TLS on a free localhost port: the port.
+    async fn serve(stub: Arc<Mutex<Stub>>) -> u16 {
+        let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert = made.cert.der().clone();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(made.key_pair.serialize_der().into());
+        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (acceptor, stub) = (acceptor.clone(), stub.clone());
+                tokio::spawn(async move {
+                    let Ok(mut s) = acceptor.accept(tcp).await else { return };
+                    let Some((method, path, headers, body)) = read_request(&mut s).await else { return };
+                    // (no answer: the connection is dropped, as a restart drops it)
+                    if let Some(a) = answer(&stub, &method, &path, &headers, &body) {
+                        let _ = s.write_all(a.as_bytes()).await;
+                        let _ = s.shutdown().await;
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// A made-up file of `len` bytes uploaded to the stub: the upload's result, the stub after it, the file's bytes.
+    async fn upload_to(stub: Stub, name: &str, len: usize) -> (Res<String>, Stub, Vec<u8>) {
+        let stub = Arc::new(Mutex::new(stub));
+        let port = serve(stub.clone()).await;
+        let (tls, _pin) = crate::http::client().unwrap();
+        let web = Web::new(tls, port, "made-up-admin", "made-up-password", 1000.0);
+        let bytes: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) ^ (i >> 9)) as u8).collect();
+        let path = std::env::temp_dir().join(format!("soak-upload-{}-{name}.bin", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let (_tx, stop) = tokio::sync::watch::channel(false);
+        let got = upload_import(&web, &[("made-up.sql".into(), path.clone())], &stop).await;
+        let _ = std::fs::remove_file(&path);
+        let st = std::mem::replace(&mut *lk(&stub), Stub::new(Told::Body));
+        (got, st, bytes)
+    }
+
+    #[tokio::test]
+    async fn a_chunk_stored_but_its_answer_lost_goes_on_from_where_the_server_has_it() {
+        // the first chunk stored, its answer lost to a restart: sent again at 0, the server answers 409 with where it
+        // is (one chunk on), and the upload goes on from there
+        let mut stub = Stub::new(Told::Body);
+        stub.drop_answer = vec![0];
+        let (got, st, bytes) = upload_to(stub, "dropped", 3 * CHUNK + 1234).await;
+        assert_eq!(got.as_deref(), Ok("i1"));
+        assert!(st.stored == bytes, "the server has the file's bytes, in order");
+        let c = CHUNK as u64;
+        assert_eq!(st.patches, vec![(0, 0), (0, 409), (c, 200), (2 * c, 200), (3 * c, 200)]);
+    }
+
+    #[tokio::test]
+    async fn an_offset_off_the_chunk_grid_is_sought_and_the_bytes_from_there_sent() {
+        // after the second chunk's answer the server has less than it said (a restart lost the end), told in the
+        // Upload-Offset header only: the upload goes back to there, off the chunk grid, and sends the bytes from it
+        let mut stub = Stub::new(Told::Header);
+        stub.lose_after = Some((1, CHUNK + 4321));
+        let (got, st, bytes) = upload_to(stub, "lost", 3 * CHUNK + 1234).await;
+        assert_eq!(got.as_deref(), Ok("i1"));
+        assert!(st.stored == bytes, "the server has the file's bytes, in order");
+        let c = CHUNK as u64;
+        assert_eq!(st.patches, vec![(0, 200), (c, 200), (2 * c, 409), (c + 4321, 200), (2 * c + 4321, 200)]);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_offset_told_nowhere_is_read_from_the_import() {
+        let mut stub = Stub::new(Told::Nowhere);
+        stub.drop_answer = vec![1];
+        let (got, st, bytes) = upload_to(stub, "asked", 3 * CHUNK).await;
+        assert_eq!(got.as_deref(), Ok("i1"));
+        assert!(st.stored == bytes, "the server has the file's bytes, in order");
+        let c = CHUNK as u64;
+        assert_eq!(st.patches, vec![(0, 200), (c, 0), (c, 409), (2 * c, 200)]);
+        assert_eq!(st.gets, 1);
     }
 }
