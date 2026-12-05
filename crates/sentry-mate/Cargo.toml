@@ -24,6 +24,7 @@ db = { path = "../db" }
 dbc = { path = "../dbc" }
 engine = { path = "../engine" }
 gate = { path = "../gate" }
+heap = { path = "../heap" }
 import = { path = "../import", optional = true }
 moving = { path = "../moving" }
 ingest = { path = "../ingest" }

@@ -905,6 +905,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 
 [[package]]
+name = "heap"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tracing",
+]
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1965,6 +1973,7 @@ dependencies = [
  "dbc",
  "engine",
  "gate",
+ "heap",
  "hex",
  "import",
  "ingest",
@@ -2911,6 +2920,7 @@ dependencies = [
  "futures-core",
  "gate",
  "getrandom 0.3.4",
+ "heap",
  "hex",
  "hmac 0.12.1",
  "http",

@@ -1,0 +1,23 @@
+[package]
+name = "heap"
+description = "The C allocator's arenas capped and its freed memory given back to the system (glibc on Linux only)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# The workspace's lints, except that unsafe code is denied instead of forbidden: the three calls into glibc's malloc
+# (mallopt, malloc_trim, mallinfo2) are the only unsafe code in the workspace, each allowed where it is.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "warn"
+panic = "warn"
+
+[dependencies]
+tracing = "0.1"
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"

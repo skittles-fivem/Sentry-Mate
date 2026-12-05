@@ -418,6 +418,8 @@ pub(crate) fn this_build() -> release::Build {
 const EXIT_WAIT: Duration = Duration::from_secs(3);
 
 fn main() -> ExitCode {
+    // (before any thread: glibc's arenas capped, so the threads of the jobs do not each keep freed memory of their own)
+    heap::cap_arenas();
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -537,6 +539,8 @@ async fn run(cli: Cli, mounts: bool) -> Result<ExitCode, Box<dyn std::error::Err
                 offer: offer_move.filter(|s| !s.trim().is_empty()),
             };
             let net = Net { bind, upload: cli.upload_port, web: cli.web_port };
+            // (the freed memory given back to the system now and then: heap's doc)
+            heap::start_trimmer();
             serve(&data, &keys, &net, &names, &env, accounts::Hashing::STRONG, &Control::signals()).await?
         }
         Cmd::Init => {
