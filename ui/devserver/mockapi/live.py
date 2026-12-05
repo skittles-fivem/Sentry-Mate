@@ -22,6 +22,14 @@ def delay_s(t):
     return 60 + (t // 1000) % 30
 
 
+def newest_ms(t):
+    """The newest moment of the car's data at t: `delay_s` behind, the end of the last upload. A log comes every 30 s,
+    so it stays in the same second for 30 s; its milliseconds move on through that second over the 30 s and never
+    go back. (They were t's own, which go round once a second, so the Now's sample time went back every second:
+    a Stream Deck waiting for values newer than its last answer's could be answered with older ones.)"""
+    return t - delay_s(t) * 1000 - t % 1000 + (t % 30_000) // 30
+
+
 def last_sample(h, tv):
     """(piece, sample time, values) for the newest moment at or before tv that has data."""
     t = tv
@@ -239,7 +247,7 @@ def _now_object(app, car_id, t):
     car = h.car
     legacy = car.profile == "tesla-sx-legacy"
     dl = delay_s(t)
-    tv = t - dl * 1000
+    tv = newest_ms(t)
     cur = h.seg_at(tv)
     seg, ts, vals = last_sample(h, tv)
     silent = cur is not None and cur.kind == "gap" and cur.open_end
@@ -777,7 +785,7 @@ def _v(w):
 
 def last_activity(h, t):
     """The last time the car drove, charged or woke up (by t)."""
-    tv = t - delay_s(t) * 1000
+    tv = newest_ms(t)
     i = h.seg_index_at(tv)
     if i is None:
         return h.first_ms
@@ -805,7 +813,7 @@ def attention(app, car_id, t, n=None):
     n = n or now_object(app, car_id, t)
     out = []
     car = h.car
-    cur = h.seg_at(t - delay_s(t) * 1000)
+    cur = h.seg_at(newest_ms(t))
     if n.get("stale") and n.get("received_ms"):
         out.append({"car": car_id, "code": "upload_silence", "since_ms": n["received_ms"],
                     "detail": {"last_upload_ms": n["received_ms"]}})

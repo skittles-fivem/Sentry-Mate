@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from ..conventions import page
 from ..errors import bad_input
-from ..live import delay_s
+from ..live import newest_ms
 from ..placing import drive_pids, eff_pid, piece_pid, place_obj
 from ..rows import in_progress, timeline_row
 from ..util import DAY, r
@@ -154,7 +154,7 @@ def get_states(req):
     share = {"parked": r(100 * max(0, known - driving) / known, 1) if known > 0 else None, "asleep": r(100 * tot["asleep"] / span, 1),
              "awake": r(100 * tot["online"] / span, 1), "unknown": r(100 * tot["unknown"] / span, 1)}
     # the current state, at the newest data
-    tv = now - delay_s(now) * 1000
+    tv = newest_ms(now)
     cur_spans = _states(h, tv - 3 * DAY, tv, now)
     cur = cur_spans[-1] if cur_spans else None
     # rows belong to the period by their start and keep their own start, end and id: work them out on a
