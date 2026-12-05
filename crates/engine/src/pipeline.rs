@@ -1424,6 +1424,32 @@ impl Engine {
         Ok(((from, to), true))
     }
 
+    /// Rebuilds the windows of `car`'s timeline that data in each of `spans` changes ([`Engine::rebuild_span`]), all
+    /// worked out first from the rows as they are, and those that overlap built as one. Built one after the other, a
+    /// window could end at a row that another span's data stretches (a log of the day before's window, bounded by a
+    /// charge's start, holding the log of that start, worked on in the same hold): the row would be cut there in two
+    /// and the next window would join the pieces under the new piece's id, so the ids would depend on which logs were
+    /// worked on together.
+    pub(crate) fn rebuild_spans(&self, car: CarId, meta: &mut CarMeta, spans: &[(u64, u64)]) -> Result<()> {
+        let mut windows = Vec::with_capacity(spans.len());
+        for &(a, b) in spans {
+            windows.push(self.window_of(car, meta, a, b)?);
+        }
+        windows.sort_unstable();
+        let mut joined: Vec<(u64, u64)> = Vec::with_capacity(windows.len());
+        for (from, to) in windows {
+            match joined.last_mut() {
+                Some(l) if from < l.1 => l.1 = l.1.max(to),
+                _ => joined.push((from, to)),
+            }
+        }
+        for (from, to) in joined {
+            // (never given up: always built)
+            self.build_window(car, meta, from, to, None, None, &|| false)?;
+        }
+        Ok(())
+    }
+
     /// The window of `car`'s timeline that data in `[a, b]` changes: from the settled point (or idle cut point)
     /// before it to the one after it ([`timeline::rebuild_window`]), or the car's first and newest data.
     fn window_of(&self, car: CarId, meta: &CarMeta, a: u64, b: u64) -> Result<(u64, u64)> {

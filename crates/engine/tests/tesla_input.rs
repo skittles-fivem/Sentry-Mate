@@ -1655,6 +1655,11 @@ fn logs_that_come_while_the_lane_works_give_a_drive_the_id_of_its_start_across_a
 /// SMO's log of the minute `m` minutes after T0 of a parked car that says it charges, `to_full_min` minutes to full,
 /// closed quiet (the car asleep after it while it charges).
 fn smo_says_charging(m: u64, to_full_min: f64) -> (String, Vec<u8>, Vec<u8>) {
+    smo_says_charging_closed(m, to_full_min, "quiet")
+}
+
+/// [`smo_says_charging`] closed as `closed` says ("rotate": the next minute's log goes on from it).
+fn smo_says_charging_closed(m: u64, to_full_min: f64, closed: &str) -> (String, Vec<u8>, Vec<u8>) {
     let start = T0 + m * 60_000;
     let mut log = String::from("# canbridge v1 app=test\n");
     for k in 0..600u64 {
@@ -1679,7 +1684,7 @@ fn smo_says_charging(m: u64, to_full_min: f64) -> (String, Vec<u8>, Vec<u8>) {
         "format": "canbridge-candump-xz/1",
         "start_wall_ms": start,
         "end_wall_ms": start + 60_000,
-        "closed_because": "quiet",
+        "closed_because": closed,
     });
     (name, xz, serde_json::to_vec(&side).unwrap())
 }
@@ -1835,6 +1840,33 @@ fn a_late_log_worked_beside_an_older_waiting_one_leaves_a_drive_the_id_it_had() 
         assert_eq!(beside, alone, "the id the drive has with no older log waiting");
         let piece = Trip { a: 181, b: 250 };
         assert_eq!(beside, start_id(car, piece), "minute 3's piece's id, made first");
+    });
+}
+
+/// The charge of 01:04 and 01:05 when the log of 01:05 makes it and the one of 01:04 comes late
+/// ([`a_late_log_after_a_piece`]): the car and the charge's id.
+async fn a_charge_and_a_late_log(older: bool) -> (u32, String) {
+    let k = kit();
+    let (piece, late) = (smo_says_charging(65, 300.0), smo_says_charging_closed(64, 300.0, "rotate"));
+    let car = a_late_log_after_a_piece(&k, &piece, &late, older).await;
+    let cs = query::charges::car_charges(&k.engine, car, &Default::default(), &Paging::default()).unwrap().items;
+    assert_eq!(cs.len(), 1, "one charge: {cs:#?}");
+    assert!(cs[0].start_ms < T0 + 65 * 60_000, "the log of 01:04 is in it: {cs:#?}");
+    (car, cs[0].id.to_string())
+}
+
+/// A charge made from the log of 01:05 while a log of the day before waits, then the one of 01:04 (its start) late:
+/// worked on in one hold with the day before's log, which does not move the charge (though a charge may be carried
+/// back hours, [`a_charge_an_older_waiting_log_moves_back_hours_gets_the_id_of_its_start`]), it leaves the charge the
+/// id it had, as with no older log waiting.
+#[test]
+fn a_late_log_worked_beside_an_older_waiting_one_leaves_a_charge_the_id_it_had() {
+    rt().block_on(async {
+        let (car, beside) = a_charge_and_a_late_log(true).await;
+        let (_, alone) = a_charge_and_a_late_log(false).await;
+        assert_eq!(beside, alone, "the id the charge has with no older log waiting");
+        let piece = (u64::from(car) << 32) | ((T0 + 65 * 60_000) / 1000 + 1);
+        assert_eq!(beside, piece.to_string(), "the 01:05 piece's id, made first");
     });
 }
 
