@@ -673,7 +673,6 @@ pub fn begin(data: &Path, keys: &Path, address: &str, code: &str, opts: &Options
     let k = code.keys();
     let mut claim = [0u8; 16];
     getrandom::fill(&mut claim).map_err(|e| Problem::new("disk", e.to_string(), false))?;
-    let fresh_words = format!("Moving here from {address}: proving the move code to the old server.");
     match load(data, keys).map_err(|e| Problem::new("unreadable", e.to_string(), false))? {
         Some((key, mut st)) => {
             if st.code_id == k.id {
@@ -729,9 +728,6 @@ pub fn begin(data: &Path, keys: &Path, address: &str, code: &str, opts: &Options
         }
     }
     let pull = Pull::open(data, keys, opts).map_err(|e| Problem::new("unreadable", e.to_string(), false))?;
-    if lock(&pull.st).log.is_empty() {
-        pull.note(&fresh_words);
-    }
     match pull.claim_once() {
         Ok(()) => Ok(()),
         Err(p) if p.retry => Err(p),
@@ -800,6 +796,14 @@ fn stage(
     let mut key = Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut *key).map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
     vault::write_private(&made_keys.join(STATE_KEY), &*key)?;
+    // the log's first line is in the state from the start: the running server carries a staged move on by itself
+    // (from its own read of the state) and may read it before this claim is saved
+    let mut log = Vec::new();
+    crate::log::push(
+        &mut log,
+        now_ms(),
+        format!("Moving here from {address}: proving the move code to the old server."),
+    );
     let st = State {
         v: 1,
         phase: Phase::Claiming,
@@ -825,7 +829,7 @@ fn stage(
         job_id: new_job_id(),
         finishing: false,
         first_start_also: also.to_vec(),
-        log: Vec::new(),
+        log,
     };
     write_in(&made, STATE, &seal_state(&key, &st)?)?;
     std::fs::File::create(made.join(LOCK))?;

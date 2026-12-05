@@ -392,6 +392,23 @@ async fn wrong_expired_reused_and_too_old_codes_are_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_moves_first_line_is_saved_before_the_claim_is_tried() {
+    // nothing answers at this address: the claim fails, to be tried again by the running server's own run, which
+    // reads the state from disk (as it may while a claim is under way)
+    let dead = bind(0).await;
+    let a = format!("127.0.0.1:{}", dead.local_addr().unwrap().port());
+    drop(dead);
+    let (_d, data, keys) = empty();
+    let c = moving::code::MoveCode::random().unwrap().text().to_string();
+    let (d, k, a2) = (data.clone(), keys.clone(), a.clone());
+    let p = blocking(move || pull::begin(&d, &k, &a2, &c, &opts())).await.unwrap_err();
+    assert!(p.retry, "{p}");
+    assert!(data.join(pull::STAGING).exists(), "staged, to be tried again");
+    let log: Vec<String> = pull::log(&data, &keys).into_iter().map(|l| l.text).collect();
+    assert!(log.first().is_some_and(|l| l.starts_with(&format!("Moving here from {a}"))), "{log:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ten_wrong_codes_from_one_address_must_wait() {
     let old = server();
     let o = run_server(&old.data, old.vault.clone(), 0).await;
