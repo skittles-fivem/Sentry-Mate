@@ -166,18 +166,26 @@ def unsell_check(st):
                        headers={"Retry-After": "5"})
 
 
-def car_unsold(st, account, cid):
-    """A sold car was marked not sold: a switch still on from before the sale went off first, audited
-    `live-overview-disabled`, as the real server's `live_link::car_unsold`."""
+def unsell_clear(st, cid):
+    """A sold car about to be marked not sold, its file readable (`unsell_check`): a switch still on from before the
+    sale goes off first, while the car is still sold, whatever the change then does. Whether it was on."""
     on = _streams(st).get(cid)
     if not on or not on.get("overview"):
-        return
+        return False
     with st.lock:
         on["overview"] = False
         st.rev += 1
+    return True
+
+
+def car_unsold(st, account, cid, failed=False):
+    """The audit entry, `live-overview-disabled`, of a switch `unsell_clear` turned off, as the real server's
+    `live_link::car_unsold`: after the car's own entry when the car was marked not sold, alone (the car is still sold)
+    when the change failed."""
     name = _name(st, cid) or f"car {cid}"
+    words = "the car was marked sold." if failed else "it was on from before the car was marked sold."
     st.record(account, "live-overview-disabled", f"live-link:{cid}",
-              f"Turned the live stream off on the Overview of {name}: it was on from before the car was marked sold.")
+              f"Turned the live stream off on the Overview of {name}: {words}")
 
 
 def dev_streams_file(app, raw):

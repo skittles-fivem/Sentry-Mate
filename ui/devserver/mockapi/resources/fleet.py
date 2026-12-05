@@ -528,6 +528,24 @@ def patch_car(req):
     cid = req.car
     meta = st.car_meta(cid)
     body = req.json()
+    unsell = isinstance(body, dict) and body.get("sold") is False and bool(meta.get("sold"))
+    cleared = False
+    if unsell:
+        # (as the real server: its Overview's live stream switch goes off first, while the car is still sold, before
+        # the change is checked; 503 while that can't be done. It stays off when the change then fails, audited)
+        from .live_links import unsell_check, unsell_clear
+        unsell_check(st)
+        cleared = unsell_clear(st, cid)
+    try:
+        return _patch_car(req, st, cid, meta, body, cleared)
+    except Exception:
+        if cleared:
+            from .live_links import car_unsold
+            car_unsold(st, req.account, cid, failed=True)
+        raise
+
+
+def _patch_car(req, st, cid, meta, body, cleared):
     req.version_check(meta["version"])
     bad, rule = {}, {}
     for k in body:
@@ -573,12 +591,6 @@ def patch_car(req):
         raise bad_input(bad)
     if rule:
         raise invalid(rule)
-    unsell = body.get("sold") is False and bool(meta.get("sold"))
-    if unsell:
-        # (as the real server: its Overview's live stream switch goes off first, while it is still sold; 503 while that
-        # can't be done)
-        from .live_links import unsell_check
-        unsell_check(st)
     with st.lock:
         over = st.car_over.setdefault(cid, {})
         if "name" in body:
@@ -602,7 +614,7 @@ def patch_car(req):
         # (a sold car is not read: its Overview's live stream switch goes off, as on the real server)
         from .live_links import car_sold
         car_sold(st, req.account, cid)
-    if unsell:
+    if cleared:
         from .live_links import car_unsold
         car_unsold(st, req.account, cid)
     if "name" in body:

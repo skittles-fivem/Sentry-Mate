@@ -133,3 +133,22 @@ class LiveLinks(ServerCase):
         items = self.c.get("/api/v1/audit?limit=100")["items"]
         off = [a for a in items if (a["action"], a.get("target")) == ("live-overview-disabled", "live-link:c3")]
         self.assertEqual(len(off), 1, off)
+
+    def test_11_the_unreadable_file_is_answered_before_the_change_is_checked(self):
+        self.c.json("PATCH", f"{BASE}/c3", {"stream": True, **PASSWORD})
+        self.c.json("PATCH", f"{BASE}/c3", {"overview": True})
+        self.c.json("POST", "/__dev/live-streams-file", {"readable": False})
+        car = self.c.get("/api/v1/cars/c3")
+        self.c.json("PATCH", "/api/v1/cars/c3", {"version": car["version"], "sold": True, "sold_date": "2026-03-14"})
+        # a stale version and an invalid name: the real server answers 503 first (the switch must be known off)
+        st, _, raw = self.c.request("PATCH", "/api/v1/cars/c3", {"version": 1, "sold": False, "name": ""})
+        self.assertEqual(st, 503, raw)
+        self.assertIn("streams_unreadable", raw.decode())
+        # readable: the change is checked after, and a failing one leaves the car sold
+        self.c.json("POST", "/__dev/live-streams-file", {"readable": True})
+        e = self.c.json("PATCH", "/api/v1/cars/c3", {"version": 1, "sold": False}, expect=409)["error"]
+        self.assertEqual(e["code"], "stale_version")
+        self.assertIs(self.c.get("/api/v1/cars/c3")["sold"], True)
+        # (the car is left not sold, as the others find it)
+        car = self.c.get("/api/v1/cars/c3")
+        self.c.json("PATCH", "/api/v1/cars/c3", {"version": car["version"], "sold": False})
