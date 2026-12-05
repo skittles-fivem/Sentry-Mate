@@ -103,8 +103,14 @@ fn feeding_frames_gives_what_every_decoded_signal_gives() {
             }
         })
         .unwrap();
-        let (by_name, vin) = builder.finish();
-        assert_eq!(read.samples, by_name, "{}", log.name);
+        let (mut by_name, vin) = builder.finish();
+        // the pack's bricks are read from 0x401's and 0x332's bytes as the frame is fed, never by a series name: the
+        // by-name builder has none, so they are left out of the comparison (the Pack card's tests cover them)
+        let mut fed = read.samples.clone();
+        for s in fed.iter_mut().chain(by_name.iter_mut()) {
+            s.extra.bricks = None;
+        }
+        assert_eq!(fed, by_name, "{}", log.name);
         assert_eq!(read.vin, vin);
         n += 1;
         samples += by_name.len();
