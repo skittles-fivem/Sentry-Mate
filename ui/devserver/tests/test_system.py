@@ -364,6 +364,23 @@ class Storage(ServerCase):
         self.assertEqual(h["db"]["cars"], 4)
         self.assertEqual(h["versions"]["api"], 1)
         self.assertGreater(h["uptime_ms"], 0)
+        self.assertEqual(h["malloc"]["allocator"], "glibc")
+        self.assertLessEqual(h["db"]["cache_bytes"], h["db"]["cache_limit_bytes"])
+        self.assertIn(h["db"]["cache_limit_from"], ("host", "container", "cap", "unknown"))
+        holds = h["engine"]["holds"]
+        self.assertEqual([(x["car"], x["live_waiting"]) for x in holds["cars"]], [("c2", True)])
+        self.assertEqual([x["car"] for x in holds["working"]], ["c2", None])
+        self.assertEqual(h["engine"]["live"]["busy"]["stage"], "merge")
+
+
+class AllocatorOther(ServerCase):
+    """--allocator other: a build without the allocator's figures, every one null."""
+    server_args = {"allocator": "other"}
+
+    def test_every_figure_null(self):
+        m = self.c.get("/api/v1/system/health")["malloc"]
+        self.assertEqual(m.pop("allocator"), "other")
+        self.assertEqual(set(m.values()), {None})
 
 
 class StorageDetail(ServerCase):

@@ -1500,15 +1500,13 @@ def _system_health(req):
                "cache_limit_bytes": int(2.6 * GB), "cache_limit_from": "host",
                "cache_cap_bytes": 4 * GB, "fleet_commits": 18_420, "fleet_syncs": 2_960,
                "fleet_max_batch": 31},
-        "malloc": {"allocator": "glibc", "in_use_bytes": 182 * 1024 ** 2, "held_bytes": 1_210 * 1024 ** 2,
-                   "free_bytes": 1_028 * 1024 ** 2, "resident_bytes": 236 * 1024 ** 2, "arenas_max": 4,
-                   "last_trim_ms": req.now - 41_000, "last_trim_released_bytes": 712 * 1024 ** 2, "last_trim_took_ms": 38,
-                   "last_look_took_ms": 3, "trims": 18},
+        "malloc": _malloc(req),
         "ingest": {"memory": {"used_bytes": 212 * 1024 ** 2, "limit_bytes": 1024 ** 3}, "cached_cars": len(ds.featured)},
         "engine": {"logs_decoded": 1840, "logs_left_out": 3, "windows_rebuilt": 412, "queued": 0, "failures": 0, "last_error": None,
-                   "holds": {"cars": [], "working": []},
+                   "holds": _holds(req),
                    "live": {"sent": 0, "logs_read": 0, "logs_skipped": 0, "items_dropped": 0, "failed": 0, "last_log_ms": None, "max_log_ms": 0, "last_api_ms": None,
-                            "busy": None, "max_merge_ms": 0, "max_send_ms": 0, "waiting": 0, "kept_reads": 0, "blank_reads": 0, "fix_skipped": 0,
+                            "busy": ({"car": "c1", "stage": "merge", "since_ms": req.now - 1_300} if ds.exists("c1") else None),
+                            "max_merge_ms": 0, "max_send_ms": 0, "waiting": 2, "kept_reads": 0, "blank_reads": 0, "fix_skipped": 0,
                             "threads": 0, "threads_started": 0, "max_decoding": 0, "decode_waits": 0, "decodes_waiting": 0, "tick_unwaited": 0},
                    "event_streams": 0},
         "geocoder": {"mode": req.store.server_settings["geocode"]["mode"], "cache_size": 1_842, "hits_pct": 97.4},
@@ -1520,6 +1518,30 @@ def _system_health(req):
         "timings_ms": {"decode_per_log": 38.0, "rebuild_per_window": 410.0, "api_p50": 4.0, "api_p95": 31.0},
         "dev_server": {"dataset_build_ms": int(app.build_s * 1000), "now_ms": req.now, "clock_frozen": app.cfg.freeze_clock},
     }
+
+
+def _malloc(req):
+    """The C allocator's figures: glibc's (made up), or none at all on a build without them (`--allocator other`)."""
+    if req.app.cfg.allocator == "other":
+        return {"allocator": "other", "in_use_bytes": None, "held_bytes": None, "free_bytes": None,
+                "resident_bytes": None, "arenas_max": None, "last_trim_ms": None, "last_trim_released_bytes": None,
+                "last_trim_took_ms": None, "last_look_took_ms": None, "trims": None}
+    return {"allocator": "glibc", "in_use_bytes": 182 * 1024 ** 2, "held_bytes": 1_210 * 1024 ** 2,
+            "free_bytes": 1_028 * 1024 ** 2, "resident_bytes": 236 * 1024 ** 2, "arenas_max": 4,
+            "last_trim_ms": req.now - 41_000, "last_trim_released_bytes": 712 * 1024 ** 2, "last_trim_took_ms": 38,
+            "last_look_took_ms": 3, "trims": 18}
+
+
+def _holds(req):
+    """What holds each car's store now and the work running (made up): Maple's windows rebuilt in a new order with its
+    live values waiting, and two work items, one of Maple and one of no one car."""
+    if not req.app.ds.exists("c2"):
+        return {"cars": [], "working": []}
+    now = req.now
+    return {"cars": [{"car": "c2", "what": "the rebuild of its windows in a new order of its inputs",
+                      "since_ms": now - 4_200, "live_waiting": True}],
+            "working": [{"car": "c2", "what": "the car's new logs", "since_ms": now - 9_000},
+                        {"car": None, "what": "the daily storage figure", "since_ms": now - 2_000}]}
 
 
 def _tesla_health(req):

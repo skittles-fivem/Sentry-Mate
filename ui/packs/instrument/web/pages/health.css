@@ -82,6 +82,11 @@
 .hl-mem { margin-bottom: round(1rem, var(--e)); }
 .hl-mem-row { display: flex; justify-content: space-between; gap: round(0.75rem, var(--e)); margin-bottom: round(0.375rem, var(--e)); font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); }
 .hl-mem .explain { display: block; margin-top: round(0.375rem, var(--e)); }
+/* the server's memory and the work holding cars, under the figures of their column */
+.hl-sub-next { margin-top: round(1.25rem, var(--e)); }
+.hl-srv .kv dd { white-space: normal; overflow-wrap: anywhere; min-width: 0; }
+.hl-holds { display: flex; flex-direction: column; gap: round(0.375rem, var(--e)); margin: round(0.75rem, var(--e)) 0 0; padding: 0; list-style: none; font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); overflow-wrap: anywhere; }
+.hl-holds b { font-weight: 600; color: var(--text); }
 .hl-clock { display: flex; align-items: baseline; gap: round(0.375rem, var(--e)); margin: round(1.25rem, var(--e)) 0 0; padding-top: round(1rem, var(--e)); border-top: 1px solid var(--line); --LH: round(calc(1.5 * 1em), 2px); }
 .hl-clock .ico { flex: none; align-self: center; }
 .hl-addr { margin-top: round(1rem, var(--e)); }

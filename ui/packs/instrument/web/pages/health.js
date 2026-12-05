@@ -13,8 +13,8 @@
 // and DELETE cars/{car}/logs/use-unsigned (admin: the logs without a signature, pages/unsigned-logs.js); GET, POST
 // cars/{car}/gps-layout/fit and PUT cars/{car}/gps-layout (admin, "Find GPS layout"), GET cars/{car}/gps-layout
 // (the GPS layout line, everyone): shared/gpsfit.js;
-// GET system/storage, system/health (admin), cars, geocode/status, integrations/overview (admin: the counts on
-// the card that leads to the connections overview).
+// GET system/storage, system/health (admin), cars, cars/{car} (the names of the cars the server's work holds now),
+// geocode/status, integrations/overview (admin: the counts on the card that leads to the connections overview).
 // Live: `health` events of the car change every figure of "Is data arriving?" in place (live events, polling
 // only while the live stream is down); `rows` events of the car load the gaps and totals again, in place; on
 // /system, `storage` events change the storage figures in place.
@@ -151,6 +151,14 @@ const KIND_TEXT = {
   tiles: 'Map tiles kept on this server, so maps work offline.',
   places: 'Places, prices and settings.',
   geocode: 'Addresses already looked up.',
+};
+
+// what sets the day cache's limit now (`db.cache_limit_from`), in words
+const CACHE_FROM = {
+  host: 'about a quarter of the machine’s free memory',
+  container: 'about a quarter of what the container’s memory limit leaves free',
+  cap: 'its own cap',
+  unknown: 'a fixed size: the server can’t read how much memory is free',
 };
 
 const COORD = new Set(['gps_latitude', 'gps_longitude']);
@@ -907,9 +915,18 @@ async function mountSystem(ctx) {
       throw e;
     }
     if (!ctx.alive()) return;
+    // the names of the cars the engine's work names (none for an account that does not see every car: its `engine`
+    // is null, so no other car is ever named here)
+    const names = new Map();
+    const eng = sh.engine?.holds ? sh.engine : null;
+    const named = new Set([...(eng?.holds.cars || []).map((x) => x.car), ...(eng?.holds.working || []).map((x) => x.car), eng?.live?.busy?.car].filter(Boolean));
+    await Promise.all([...named].slice(0, 12).map((id) => ctx.api.get(`cars/${enc(id)}`).then((c) => { if (c?.name) names.set(id, c.name); }, () => {})));
+    if (!ctx.alive()) return;
     const v = sh.versions || {};
     const mem = sh.ingest?.memory || {};
     const memPct = mem.limit_bytes ? (mem.used_bytes / mem.limit_bytes) * 100 : null;
+    const db = sh.db;
+    const cachePct = db?.cache_limit_bytes ? (db.cache_bytes / db.cache_limit_bytes) * 100 : null;
     const ms = (x) => (x == null ? DASH : `${formatNumber(x, { maximumFractionDigits: x < 10 ? 1 : 0 })} ms`);
     const t = sh.timings_ms || {};
     replace(srvSlot,
@@ -939,17 +956,28 @@ async function mountSystem(ctx) {
             h('div', { class: 'hl-mem-row' }, h('span', null, 'Upload memory'), h('span', null, `${bytes(mem.used_bytes)} of ${bytes(mem.limit_bytes)}`)),
             h('span', { class: ['bar', memPct > 85 ? 'bar--warm' : null], vars: { '--w': `${Math.min(100, memPct || 0)}%` } }, h('i')),
             h('p', { class: 'explain' }, 'Logs waiting in memory before they are written; full means new uploads wait a moment.')),
+          // the days of the cars' values kept in memory, and what sets their limit (of every car: not for an
+          // account that does not see every car)
+          cachePct == null ? null : h('div', { class: 'hl-mem hl-cache' },
+            h('div', { class: 'hl-mem-row' }, h('span', null, 'Day cache'), h('span', null, `${bytes(db.cache_bytes)} of ${bytes(db.cache_limit_bytes)}`)),
+            h('span', { class: ['bar', cachePct > 95 ? 'bar--warm' : null], vars: { '--w': `${Math.min(100, cachePct)}%` } }, h('i')),
+            h('p', { class: 'explain' }, cacheText(db))),
           kv([
             // (the open stores and the cars kept in memory count every car: null for an account that does not see
             // every car, and then not shown, never as 0)
             sh.db == null ? null : kvRow('Cars open', `${formatNumber(sh.db.open_cars ?? 0)} of ${formatNumber(sh.db.cars ?? 0)}`, 'car', { title: 'Car stores kept open for quick answers.' }),
             sh.db == null ? null : kvRow('Open stores take', bytes(sh.db.open_bytes), 'server'),
             sh.ingest?.cached_cars == null ? null : kvRow('Cars kept in memory', formatNumber(sh.ingest.cached_cars), 'car'),
+            db?.fleet_commits == null ? null : kvRow('Car list saves', `${formatNumber(db.fleet_commits)} in ${formatNumber(db.fleet_syncs ?? 0)} ${db.fleet_syncs === 1 ? 'write' : 'writes'}`, 'server',
+              { title: 'Changes to the cars’ records and summaries since the server started, and the writes to disk that carried them.' }),
+            db?.fleet_commits == null || !db.fleet_syncs ? null : kvRow('Saves per write', `${formatNumber(db.fleet_commits / db.fleet_syncs, { maximumFractionDigits: 1 })} on average, ${formatNumber(db.fleet_max_batch ?? 0)} at most`, 'stats',
+              { title: 'Saves made while one write runs go together in the next, so many saves per write means they were grouped under load.' }),
             kvRow('Address look-ups', [geo ? `${geo.mode === 'online' ? 'Online' : 'Offline'}, ${formatNumber(geo.cache_size ?? 0)} cached` : (sh.geocoder ? `${sh.geocoder.mode}, ${formatNumber(sh.geocoder.cache_size ?? 0)} cached` : DASH),
               // the hit rate is the row's title on a desktop; a phone has no hover, so it is written out there
               sh.geocoder?.hits_pct != null ? h('span', { class: 'hl-phone-only' }, ` · ${formatNumber(sh.geocoder.hits_pct, { maximumFractionDigits: 1 })} % from the cache`) : null], 'globe',
               { title: sh.geocoder?.hits_pct != null ? `${formatNumber(sh.geocoder.hits_pct, { maximumFractionDigits: 1 })} % answered from the cache` : null }),
-          ])),
+          ]),
+          mallocBlock(sh.malloc)),
         h('div', null,
           h('h3', { class: 'hl-sub' }, 'How fast'),
           kv([
@@ -958,8 +986,60 @@ async function mountSystem(ctx) {
             kvRow('Typical answer', ms(t.api_p50), 'gauge', { title: 'Half of the API answers are faster than this.' }),
             kvRow('Slow answer', ms(t.api_p95), 'gauge', { title: '95 of 100 API answers are faster than this.' }),
             kvRow('This reading took', ms(sh.read_ms), 'clock'),
-          ]))),
+          ]),
+          workBlock(eng, names))),
       clockNote(), healthAddr());
+  }
+  // the day cache's line: how many days it keeps, and what sets its limit
+  function cacheText(db) {
+    const from = CACHE_FROM[db.cache_limit_from] || 'the memory free now';
+    const cap = db.cache_cap_bytes != null ? bytes(db.cache_cap_bytes) : null;
+    const limit = db.cache_limit_from === 'cap' ? `${from} of ${cap}` : `${from}${cap ? `, at most ${cap}` : ''}`;
+    return `${formatNumber(db.cache_entries ?? 0)} ${db.cache_entries === 1 ? 'day' : 'days'} of the cars’ values kept in memory, so charts open fast. Its limit is ${limit}.`;
+  }
+  // the memory the server holds and uses (the C allocator's figures): null for an account that does not see every
+  // car (left out), and every figure null on a build whose allocator does not give them
+  function mallocBlock(m) {
+    if (m == null) return null;
+    const head = h('h3', { class: 'hl-sub hl-sub-next' }, 'Server memory');
+    if (m.allocator !== 'glibc' || m.held_bytes == null) {
+      return [head, kv([kvRow('Memory figures', h('span', { class: 'faint' }, 'Not available on this build'), 'chip',
+        { title: 'This build of the server has no way to read them (the published image’s, for one).' })])];
+    }
+    return [head, kv([
+      m.in_use_bytes == null ? null : kvRow('In use', bytes(m.in_use_bytes), 'chip', { title: 'The memory the server uses now.' }),
+      kvRow('Held from the system', bytes(m.held_bytes), 'server', { title: 'The memory the server took from the system. What it freed stays held, for reuse, until it is given back.' }),
+      m.free_bytes == null ? null : kvRow('Freed, kept for reuse', bytes(m.free_bytes), 'server'),
+      m.resident_bytes == null ? null : kvRow('In RAM', bytes(m.resident_bytes), 'chip', { title: 'The server’s own memory in RAM now.' }),
+      kvRow('Given back', m.last_trim_ms != null ? h('span', null, bytes(m.last_trim_released_bytes), ' · ', agoEl(m.last_trim_ms, tz)) : h('span', { class: 'faint' }, 'not yet'), 'reset',
+        { title: `Freed memory still in RAM is given back to the system once there is over 256 MB of it and more than twice what is in use: ${formatNumber(m.trims ?? 0)} ${m.trims === 1 ? 'time' : 'times'} since the server started.` }),
+    ])];
+  }
+  // what holds each car's store now and the work running (of every car: null for an account that does not see every
+  // car, and then left out)
+  function workBlock(e, names) {
+    if (!e) return null;
+    const now = ctx.api.now();
+    const name = (id) => names.get(id) || id;
+    const lasted = (since) => formatDuration(Math.max(0, now - since));
+    const cars = e.holds.cars || [];
+    const working = e.holds.working || [];
+    const live = e.live;
+    const none = h('span', { class: 'faint' }, 'none');
+    const liveText = !live ? null : [live.busy ? `Busy with ${name(live.busy.car)}: ${live.busy.stage === 'send' ? 'sending' : 'merging'} for ${lasted(live.busy.since_ms)}` : 'Keeping up',
+      live.waiting ? ` · ${formatNumber(live.waiting)} waiting` : ''].join('');
+    const items = [
+      ...cars.slice(0, 5).map((c) => h('li', null, h('b', null, name(c.car)), `: held by ${c.what}`, h('span', { class: 'faint' }, ` · ${lasted(c.since_ms)}`),
+        c.live_waiting ? h('span', { class: 'warn' }, ' · its live values wait') : null)),
+      ...working.slice(0, 5).map((w) => h('li', null, h('b', null, w.car ? name(w.car) : 'Every car'), `: ${w.what}`, h('span', { class: 'faint' }, ` · running ${lasted(w.since_ms)}`))),
+    ];
+    return [h('h3', { class: 'hl-sub hl-sub-next' }, 'Work now'),
+      kv([
+        kvRow('Cars held', cars.length ? formatNumber(cars.length) : none, 'lock', { title: 'Cars whose stored data a piece of work holds now. While it does, the car’s live values can wait.' }),
+        kvRow('Work running', working.length ? formatNumber(working.length) : none, 'pulse'),
+        liveText ? kvRow('Live values', liveText, 'gauge', { title: 'The quick path that sends each car’s newest values to the pages.' }) : null,
+      ]),
+      items.length ? h('ul', { class: 'hl-holds' }, items) : null];
   }
   function clockNote() {
     return h('p', { class: 'note hl-clock', cover: 'faq.docker-timestamps' }, icon('clock', 'ico--sm'), ' ',

@@ -29,6 +29,7 @@ FULL_REBUILD = ("none", "running", "failed", "offered", "planned", "paused", "sw
                 "switch-failed")
 HEALTH_TEST = ("none", "done", "ongoing")
 GPS_FIT = ("none", "disagree", "running", "done", "history")
+ALLOCATOR = ("glibc", "other")
 TESLAMATE_TROUBLE = ("none", "connection_refused", "auth_failed", "pin_mismatch", "quiet", "catchup_failed")
 
 
@@ -67,6 +68,7 @@ class Config:
     provisional: bool = False
     car_pictures: str = "some"
     live_now: str = "none"
+    allocator: str = "glibc"
 
 
 def parse_args(argv=None) -> Config:
@@ -107,6 +109,9 @@ def parse_args(argv=None) -> Config:
                     help="every featured car's positions from one input are out of step (Data health's "
                          "gps_inputs_disagree, with Find GPS layout for admins), and its GPS layout fit: not run "
                          "(disagree), under way and never ending (running), or done with a layout found (done), or four finished runs with one applied (history)")
+    ap.add_argument("--allocator", choices=ALLOCATOR, default="glibc",
+                    help="the allocator /system/health reports: glibc (its memory figures) or other (a build "
+                         "without them: every figure null)")
     ap.add_argument("--verbose", action="store_true", help="log every request to stderr")
     ap.add_argument("--own-certificate", action="store_true",
                     help="run with the owner's own certificate (expiring in 12 days): no new one can be made here")
@@ -191,7 +196,8 @@ def parse_args(argv=None) -> Config:
                   release_check=a.release_check, teslamate_trouble=a.teslamate_trouble,
                   full_rebuild=a.full_rebuild, drives=a.drives, health_test=a.health_test,
                   now_scene=a.now_scene, pack_bricks=a.pack_bricks, provisional=a.provisional,
-                  car_pictures=a.car_pictures, live_now=a.live_now)
+                  car_pictures=a.car_pictures, live_now=a.live_now,
+                  allocator=a.allocator)
 
 
 class Clock:
