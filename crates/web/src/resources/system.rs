@@ -1306,12 +1306,31 @@ async fn system_health(State(app): State<AppState>, v: crate::Viewer, p: Params)
     let geocode = geocode.await?;
     // the allocator's figures lock each arena in turn while glibc walks its free chunks: read only for an account
     // that is shown them
-    let (sh, cached, mem) = app
+    let (sh, cached, mem, holds, live) = app
         .blocking({
             let e = e.clone();
-            move |_| Ok((q::system::system_health(&e), e.store().cached_cars(), every.then(heap::figures)))
+            move |_| {
+                Ok((
+                    q::system::system_health(&e),
+                    e.store().cached_cars(),
+                    every.then(heap::figures),
+                    e.holds(),
+                    e.live_stats(),
+                ))
+            }
         })
         .await?;
+    // what holds each car now and what runs: what keeps a car's live values from moving (every car's: nulled below
+    // for an account that does not see every car, with the rest of the engine's work)
+    let holds = json!({
+        "cars": holds.cars.iter().map(|h| json!({
+            "car": ids::car(h.car), "what": h.what, "since_ms": h.since_ms, "live_waiting": h.live_waiting,
+        })).collect::<Vec<_>>(),
+        "working": holds.working.iter().map(|w| json!({
+            "car": w.car.map(ids::car), "what": w.what, "since_ms": w.since_ms,
+        })).collect::<Vec<_>>(),
+    });
+    let streams = app.events.streams();
     let mut versions = sh.versions.clone();
     if let Value::Object(m) = &mut versions {
         m.insert("server".into(), json!(SERVER_VERSION));
@@ -1349,8 +1368,10 @@ async fn system_health(State(app): State<AppState>, v: crate::Viewer, p: Params)
             "queued": sh.engine.queued,
             "failures": sh.engine.failures,
             "last_error": sh.engine.last_error,
+            "holds": holds,
             // (the live fast path: what it works on longest now, the longest a merge and a send took, what waits)
-            "live": e.live_stats(),
+            "live": live,
+            "event_streams": streams,
         },
         "geocoder": geocode.map(|m| json!({ "mode": m, "cache_size": null, "hits_pct": null })),
         "tesla": every.then(|| super::tesla::health(&app)),

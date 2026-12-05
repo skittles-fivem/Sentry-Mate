@@ -2375,7 +2375,50 @@ pub type NotedWindow = ((u64, u64, bool), (u64, u64));
 /// A work item or a rebuild job running this long is logged (and again every [`LONG_WORK_MS`]).
 pub(crate) const LONG_WORK_MS: u64 = 3 * 60_000;
 
+/// Who holds the cars' locks and what runs now ([`Engine::holds`]): for `/system/health`, so a page or a soak run
+/// sees what keeps a car's live values from moving.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Holds {
+    /// Each car whose lock a holder named holds now: what, since when, and whether live work waits for it.
+    pub cars: Vec<CarHeld>,
+    /// The work items running now (of one car or of none), longest first.
+    pub working: Vec<WorkingNow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CarHeld {
+    pub car: CarId,
+    pub what: String,
+    pub since_ms: u64,
+    pub live_waiting: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct WorkingNow {
+    pub what: String,
+    pub car: Option<CarId>,
+    pub since_ms: u64,
+}
+
 impl Engine {
+    /// What holds each car's lock now (where its holder named itself) and the work items running.
+    pub fn holds(&self) -> Holds {
+        let mut cars: Vec<CarHeld> = lock(&self.inner.car_holder)
+            .iter()
+            .map(|(c, (what, since, _))| CarHeld { car: *c, what: what.clone(), since_ms: *since, live_waiting: false })
+            .collect();
+        for h in &mut cars {
+            h.live_waiting = self.live_waiting(h.car);
+        }
+        cars.sort_by_key(|h| (h.since_ms, h.car));
+        let mut working: Vec<WorkingNow> = lock(&self.inner.working)
+            .values()
+            .map(|w| WorkingNow { what: w.what.clone(), car: w.car, since_ms: w.since_ms })
+            .collect();
+        working.sort_by_key(|w| w.since_ms);
+        Holds { cars, working }
+    }
+
     /// The work items of `car` (or of no one car) running now, longest first: what each is and since when.
     pub(crate) fn work_of(&self, car: CarId) -> Vec<Working> {
         let mut v: Vec<Working> =

@@ -1505,7 +1505,12 @@ def _system_health(req):
                    "last_trim_ms": req.now - 41_000, "last_trim_released_bytes": 712 * 1024 ** 2, "last_trim_took_ms": 38,
                    "last_look_took_ms": 3, "trims": 18},
         "ingest": {"memory": {"used_bytes": 212 * 1024 ** 2, "limit_bytes": 1024 ** 3}, "cached_cars": len(ds.featured)},
-        "engine": {"logs_decoded": 1840, "logs_left_out": 3, "windows_rebuilt": 412, "queued": 0, "failures": 0, "last_error": None},
+        "engine": {"logs_decoded": 1840, "logs_left_out": 3, "windows_rebuilt": 412, "queued": 0, "failures": 0, "last_error": None,
+                   "holds": {"cars": [], "working": []},
+                   "live": {"sent": 0, "logs_read": 0, "logs_skipped": 0, "items_dropped": 0, "failed": 0, "last_log_ms": None, "max_log_ms": 0, "last_api_ms": None,
+                            "busy": None, "max_merge_ms": 0, "max_send_ms": 0, "waiting": 0, "kept_reads": 0, "blank_reads": 0, "fix_skipped": 0,
+                            "threads": 0, "threads_started": 0, "max_decoding": 0, "decode_waits": 0, "decodes_waiting": 0, "tick_unwaited": 0},
+                   "event_streams": 0},
         "geocoder": {"mode": req.store.server_settings["geocode"]["mode"], "cache_size": 1_842, "hits_pct": 97.4},
         # the blocks read every car: only for an admin who sees every car
         "tesla": _tesla_health(req) if every else None,
