@@ -3269,3 +3269,112 @@ fn a_burst_of_many_cars_logs_is_decoded_a_few_at_a_time() {
         k.engine.idle().await;
     });
 }
+
+/// A line of this process's `/proc/self/status` (`VmHWM`: its peak memory, kB; `Threads`), `0` where there is none.
+fn proc_status(key: &str) -> u64 {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    s.lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))
+        .and_then(|v| v.split_whitespace().next()?.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Measured (run by hand, `--ignored`): a burst of 256 cars' logs at once, the fast path deciding its own decode limit
+/// (the machine's cores). Prints the fast path's threads at most, the most logs decoded at once, the decodes that
+/// waited, and the process's threads and peak memory; every car's Now has its log, the decodes never more at once than
+/// the cores and the threads never more than two a car (a merge's and a send's).
+#[test]
+#[ignore]
+fn a_burst_of_256_cars_logs_stays_within_its_threads_and_decodes() {
+    const CARS: u64 = 256;
+    rt().block_on(async {
+        let k = kit_with(Options { workers: 2, new_keys: NewKeys::NewCar, ..Options::default() });
+        // (made-up loggers and VINs, a car each)
+        let loggers: Vec<(String, [u8; 17])> = (0..CARS)
+            .map(|c| (format!("cafe0000{c:04}"), format!("XP7YGCEK0RB10{c:04}").as_bytes().try_into().unwrap()))
+            .collect();
+        for (key, vin) in &loggers {
+            for i in 0..3 {
+                send(&k, minute_of(key, vin, i, Minute::Parked)).await;
+            }
+        }
+        k.engine.idle().await;
+        let cars: Vec<u32> = loggers.iter().map(|(key, _)| k.db.car_for_key(key).unwrap().expect("a car")).collect();
+        // every car's next log at once, each decode held 50 ms (a long log's), every place among the decodes taken (by
+        // the test) until all the cars' decodes wait: the worst burst, every car's threads up at once, then let go
+        k.engine.live_decodes_for_tests(0, 50);
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
+        let before = k.engine.live_stats();
+        let (rss_before, os_threads_before) = (proc_status("VmHWM"), proc_status("Threads"));
+        let start = T0_MS + 3 * 60_000;
+        let began = Instant::now();
+        // (sampled from the first send on, on a thread of its own)
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sampler = {
+            let (e, done) = (k.engine.clone(), done.clone());
+            std::thread::spawn(move || {
+                let (mut threads, mut waiting, mut os_threads) = (0, 0, 0);
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    let s = e.live_stats();
+                    threads = threads.max(s.threads);
+                    waiting = waiting.max(s.decodes_waiting);
+                    os_threads = os_threads.max(proc_status("Threads"));
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                (threads, waiting, os_threads)
+            })
+        };
+        let k = std::sync::Arc::new(k);
+        let held: Vec<_> = (0..cores).map(|_| k.engine.live_decode_held_for_tests()).collect();
+        let sends: Vec<_> = loggers
+            .iter()
+            .map(|(key, vin)| {
+                let (k, log) = (k.clone(), minute_of(key, vin, 3, Minute::Parked));
+                tokio::spawn(async move { send(&k, log).await })
+            })
+            .collect();
+        for s in sends {
+            s.await.unwrap();
+        }
+        let sent_ms = began.elapsed().as_millis();
+        while k.engine.live_stats().decodes_waiting < CARS {
+            assert!(began.elapsed() < Duration::from_secs(120), "the decodes did not wait: {:?}", k.engine.live_stats());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(held);
+        let released = Instant::now();
+        while !cars.iter().all(|&car| now_at(&k, car).is_some_and(|t| t >= start)) {
+            assert!(released.elapsed() < Duration::from_secs(60), "the cars' Nows never came: {:?}", k.engine.live_stats());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let all_ms = released.elapsed().as_millis();
+        // (every car's decode done: a Now may come before its log's decode)
+        while k.engine.live_stats().decode_waits < before.decode_waits + CARS || k.engine.live_stats().decodes_waiting > 0 {
+            assert!(released.elapsed() < Duration::from_secs(60), "the decodes never ended: {:?}", k.engine.live_stats());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let decoded_ms = released.elapsed().as_millis();
+        k.engine.idle().await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (threads, waiting, os_threads) = sampler.join().unwrap();
+        let s = k.engine.live_stats();
+        eprintln!(
+            "burst of {CARS} cars: sent in {sent_ms} ms, every Now {all_ms} ms and every decode {decoded_ms} ms after \
+             the decodes were let go; \
+             fast-path threads at most {threads} (started {} in the burst), most decoded at once {} (cores {cores}), \
+             decode waits {}, decodes waiting at most \
+             {waiting}; process threads {os_threads_before} before, at most {os_threads} during; peak memory {} MB before, \
+             {} MB after",
+            s.threads_started - before.threads_started,
+            s.max_decoding,
+            s.decode_waits - before.decode_waits,
+            rss_before / 1024,
+            proc_status("VmHWM") / 1024,
+        );
+        assert!(s.max_decoding <= cores, "{s:?}");
+        assert!(threads <= 2 * CARS, "{s:?}");
+        assert_eq!(s.failed, 0, "{s:?}");
+        k.engine.live_decodes_for_tests(0, 0);
+        k.engine.idle().await;
+    });
+}
