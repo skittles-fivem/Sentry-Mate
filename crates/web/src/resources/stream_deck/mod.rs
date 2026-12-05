@@ -998,7 +998,8 @@ mod tests {
 
     #[test]
     fn a_budget_holds_its_limit_a_minute_and_waiting_requests_have_their_own() {
-        let mut used = (0, 0);
+        // a minute that began at 1 s
+        let mut used = (0, 1_000);
         for _ in 0..3 {
             assert!(spend(&mut used, 3, 1_000).is_ok());
         }
