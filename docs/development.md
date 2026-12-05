@@ -231,10 +231,12 @@ its own page), then:
   it) or was behind too.
 
 It prints a summary a minute and writes `report.json`; it exits 1 when a car stalled outside a restart's grace
-(`--restart-grace-secs`), 3 when none did but the run measured too little (too few logs taken, too little
-full-rebuild work, the history not digested when it began) or a restart was too slow or needed the kill (or a
-page threw, a heavy chaos kind never ended well, the connections page fell behind: each in `report.json`'s
-`checks.failures`), 0 when none of that, 2 when the run failed. The same `--seed` makes the same cars, logs and
+(`--restart-grace-secs`) and outside a host freeze (a watcher tick over 5 s, with 30 s of lead; see `report.json`'s
+`host_freezes`), 3 when none did but another check failed, for example: the run measured too little (too few logs
+taken, too little full-rebuild work, the history not digested when it began), a car went too long with no log taken,
+the car back from days away (`--return-after-mins`) was not digested, a restart was too slow or needed the kill, a
+page threw, a heavy chaos kind never ended well, or the connections page fell behind. `report.json`'s
+`checks.failures` names each one. It exits 0 when none of that, 2 when the run failed. The same `--seed` makes the same cars, logs and
 chaos choices. Build both in release (the server's speed is what is measured) and run it in WSL with a memory cap:
 
 ```bash
