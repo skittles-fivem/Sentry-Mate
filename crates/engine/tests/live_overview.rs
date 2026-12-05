@@ -93,10 +93,12 @@ fn an_api_reading_during_live_does_not_take_the_live_values_off_the_overview() {
         );
         k.engine.idle().await;
         assert_eq!(k.engine.stats().failures, 0, "{:?}", k.engine.stats().last_error);
+        // (the feed's own Nows of the live values alone, `shown_only`, may come among them: its first at once after
+        // the frame, then one a slot; they too carry the live values)
         let nows = nows_of(&mut rx, car);
-        assert!(!nows.is_empty(), "the reading's Now");
+        assert!(nows.iter().any(|n| !n.0), "the reading's Now: {nows:?}");
         for n in &nows {
-            assert_eq!(*n, (false, Some("live"), Some((21.5, Origin::SmoLive))), "{nows:?}");
+            assert_eq!((n.1, n.2), (Some("live"), Some((21.5, Origin::SmoLive))), "{nows:?}");
         }
     });
 }
