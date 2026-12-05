@@ -65,7 +65,9 @@ const RESYNCS_MAX: u32 = 30;
 /// and on `409 wrong_offset` the upload goes on from the offset the server is at (its answer's `error.offset`, its
 /// `Upload-Offset` header, else the import's `uploaded_bytes`). On `409 not_uploading` (and a `wrong_offset` that
 /// names no offset, once the import has moved on) the file is done when the server has it whole and the import has
-/// gone on to be checked (the stored last chunk moved it on, its answer lost to a restart), else it is an error.
+/// gone on to be checked (the stored last chunk moved it on, its answer lost to a restart), else it is an error. A
+/// read of the import with no answer (a restart) or busy (`503`, `429`) is waited out and the chunk sent again,
+/// whose 409 has the import read again, within the same caps.
 async fn upload_file(web: &Web, id: &str, index: Option<usize>, path: &Path, chunk: usize, stop: &Stop) -> Res<()> {
     let url = match index {
         None => format!("/api/v1/imports/{id}"),
@@ -116,9 +118,17 @@ async fn upload_file(web: &Web, id: &str, index: Option<usize>, path: &Path, chu
                 let at = match told {
                     Some(at) => at,
                     None => match uploaded_bytes(web, id, index, total).await {
-                        Ok(Some(at)) => at,
+                        Ok(Have::At(at)) => at,
                         // whole, and the import gone on (a restart dropped the last chunk's answer): done
-                        Ok(None) => return Ok(()),
+                        Ok(Have::Whole) => return Ok(()),
+                        Ok(Have::Later(wait)) => {
+                            tokio::time::sleep(wait).await;
+                            tries += 1;
+                            if tries > 60 {
+                                return Err(format!("import chunk at {off}: gave up reading the import"));
+                            }
+                            continue;
+                        }
                         Err(e) => {
                             return Err(format!("import chunk at {off}: {} {} ({e})", r.status, r.code()));
                         }
@@ -152,11 +162,29 @@ fn told_offset(r: &Resp) -> Option<u64> {
 /// The steps an import goes on to once its upload is whole (`failed` is not one: it is an error).
 const PAST_UPLOADING: [&str; 4] = ["checking", "ready", "importing", "done"];
 
-/// The bytes of a file (`index`, None: the only one; `total` bytes) the server has, from the import: None once the
-/// upload is whole and the import has gone on past `uploading` (the stored last chunk moved it on, its answer lost
-/// to a restart); an error when it takes no chunks otherwise (abandoned, failed).
-async fn uploaded_bytes(web: &Web, id: &str, index: Option<usize>, total: u64) -> Res<Option<u64>> {
-    let j = expect(&web.get(&format!("/api/v1/imports/{id}")).await?, "the import")?;
+/// What the import says of a file's upload ([`uploaded_bytes`]).
+enum Have {
+    /// The server has this many bytes of it and takes chunks from there.
+    At(u64),
+    /// Whole, and the import gone on past `uploading`.
+    Whole,
+    /// No answer (the server restarting) or busy (`503`, `429`): read it again after this.
+    Later(Duration),
+}
+
+/// The bytes of a file (`index`, None: the only one; `total` bytes) the server has, from the import: `Whole` once
+/// the upload is whole and the import has gone on past `uploading` (the stored last chunk moved it on, its answer
+/// lost to a restart); `Later` when the import could not be read just now; an error when it takes no chunks
+/// otherwise (abandoned, failed), or another answer.
+async fn uploaded_bytes(web: &Web, id: &str, index: Option<usize>, total: u64) -> Res<Have> {
+    let r = match web.get(&format!("/api/v1/imports/{id}")).await {
+        Ok(r) if r.status == 429 || r.status == 503 => {
+            return Ok(Have::Later(r.retry_after().unwrap_or(Duration::from_secs(2))));
+        }
+        Ok(r) => r,
+        Err(_) => return Ok(Have::Later(Duration::from_secs(2))),
+    };
+    let j = expect(&r, "the import")?;
     let at = match index {
         None => j["uploaded_bytes"].as_u64(),
         Some(i) => j["files"]
@@ -168,11 +196,11 @@ async fn uploaded_bytes(web: &Web, id: &str, index: Option<usize>, total: u64) -
     };
     let st = j["status"].as_str().unwrap_or("");
     if st == "uploading" {
-        return at.map(Some).ok_or_else(|| format!("import {id}: no uploaded_bytes"));
+        return at.map(Have::At).ok_or_else(|| format!("import {id}: no uploaded_bytes"));
     }
     let whole = at == Some(total) || j["uploaded_bytes"].as_u64().is_some_and(|b| Some(b) == j["bytes_total"].as_u64());
     if whole && PAST_UPLOADING.contains(&st) {
-        return Ok(None);
+        return Ok(Have::Whole);
     }
     Err(format!("import {id} is {}: it takes no chunks", j["status"]))
 }
@@ -552,6 +580,8 @@ mod tests {
         lose_after: Option<(usize, usize)>,
         told: Told,
         gets: u32,
+        /// The answers to the first GETs (by number): 0 drops the connection (a restart), else that status.
+        get_fails: Vec<u16>,
         /// The import's status: `uploading` until the file is whole, then `whole` (as the server's last chunk
         /// moves it on to `checking`); a chunk sent once it is not `uploading` is `409 not_uploading`.
         status: &'static str,
@@ -569,6 +599,7 @@ mod tests {
                 lose_after: None,
                 told,
                 gets: 0,
+                get_fails: Vec::new(),
                 status: "uploading",
                 whole: "checking",
                 total: 0,
@@ -599,7 +630,16 @@ mod tests {
                 reply(201, "", &json!({ "id": "i1", "status": "uploading", "chunk_max_bytes": CHUNK }))
             }
             ("GET", "/api/v1/imports/i1") => {
+                let n = st.gets as usize;
                 st.gets += 1;
+                match st.get_fails.get(n) {
+                    Some(0) => return None,
+                    Some(&s) => {
+                        let e = json!({ "error": { "code": "restarting", "message": "Try again soon." } });
+                        return reply(s, "Retry-After: 0\r\n", &e);
+                    }
+                    None => {}
+                }
                 let j = json!({
                     "id": "i1", "status": st.status, "uploaded_bytes": st.stored.len(), "bytes_total": st.total,
                 });
@@ -773,6 +813,23 @@ mod tests {
         let c = CHUNK as u64;
         assert_eq!(st.patches, vec![(0, 200), (c, 0), (c, 409), (2 * c, 200)]);
         assert_eq!(st.gets, 1);
+    }
+
+    #[tokio::test]
+    async fn the_import_read_after_a_409_with_no_answer_or_busy_is_read_again() {
+        // a chunk stored, its answer lost, the 409 naming no offset: the GET of the import then gets no answer (a
+        // second restart) and next a 503 and a 429; each is waited out and the chunk sent again, and the upload
+        // goes on from where the server has it
+        let mut stub = Stub::new(Told::Nowhere);
+        stub.drop_answer = vec![1];
+        stub.get_fails = vec![0, 503, 429];
+        let (got, st, bytes) = upload_to(stub, "busy", 3 * CHUNK).await;
+        assert_eq!(got.as_deref(), Ok("i1"));
+        assert!(st.stored == bytes, "the server has the file's bytes, in order");
+        let c = CHUNK as u64;
+        assert_eq!(st.patches, vec![(0, 200), (c, 0), (c, 409), (c, 409), (c, 409), (2 * c, 200)]);
+        // (the 429 is asked again inside the client's own call, which then has the answer)
+        assert_eq!(st.gets, 4);
     }
 
     #[tokio::test]
