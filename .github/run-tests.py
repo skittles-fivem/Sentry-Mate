@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Runs the tests of some packages the way `cargo test` does, but several test binaries at once.
 
-    .github/run-tests.py [-j N] [--part K/N --slow NAME=SECS,...] -- CARGO-TEST-ARGS...   (e.g. -- --locked -p web)
+    .github/run-tests.py [-j N] [--part K/N --slow NAME=SECS,...] [--only NAME,...] [--skip NAME,...]
+                         [--alone NAME,...] -- CARGO-TEST-ARGS...   (e.g. -- --locked -p web)
 
 `cargo test` runs one test binary at a time, and most of them wait more than they work (a server started, files
 written and read back), so a part of the fast set took as long as its slowest binaries added up (web: about 190 s
@@ -14,6 +15,16 @@ log, slowest first (docs/development.md keeps what they were).
 With --part K/N only part K of N of the binaries runs (every part builds them all): the binaries are dealt out
 slowest first, each to the part with the least time so far, by the times --slow gives (a test target's name and
 its seconds; any other counts 3 s), so the parts take about as long on N machines. The doc tests are in part 1.
+
+--only runs just the test targets named (and no doc tests: they are the other machine's), --skip all but them, so a
+package's binaries can be dealt out to machines by name.
+
+The binaries whose tests hold the engine to a wall-clock bar (a car's Now within 2 s while a full rebuild works, a
+test-held car lock that must outlast the logs a test sends, a stop seen within seconds: ALONE, or the names --alone
+gives) never run beside other binaries: they run after the others, one at a time, with every core to themselves. Beside
+three other binaries, each with as many test threads as there are cores, a 4-core runner gave them a quarter of what
+they get alone (live_during_rebuild took 548 s there, 80 to 140 s alone on 4 cores), so their bars failed one by one;
+the bars themselves stay as they are.
 """
 
 import json
@@ -24,16 +35,27 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+# The test targets with wall-clock bars, run alone (see above).
+ALONE = {"live_during_rebuild", "full_rebuild_stops", "pipeline"}
+
 
 def main() -> int:
     argv = sys.argv[1:]
-    jobs = os.cpu_count() or 2
+    jobs = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 2
     part, parts, slow = 1, 1, {}
-    while len(argv) >= 2 and argv[0] in ("-j", "--part", "--slow"):
+    only, skip, alone = None, set(), set(ALONE)
+    names = lambda s: {x for x in s.split(",") if x}  # noqa: E731
+    while len(argv) >= 2 and argv[0] in ("-j", "--part", "--slow", "--only", "--skip", "--alone"):
         if argv[0] == "-j":
             jobs = int(argv[1])
         elif argv[0] == "--part":
             part, parts = (int(x) for x in argv[1].split("/"))
+        elif argv[0] == "--only":
+            only = names(argv[1])
+        elif argv[0] == "--skip":
+            skip = names(argv[1])
+        elif argv[0] == "--alone":
+            alone = names(argv[1])
         else:
             slow = {k: float(v) for k, v in (x.split("=") for x in argv[1].split(",") if x)}
         argv = argv[2:]
@@ -64,6 +86,12 @@ def main() -> int:
         if m.get("executable") and m["profile"]["test"]:
             kind = "unittests" if set(target["kind"]) & {"lib", "bin"} else "tests"
             tests.append((f"{name} {kind} {target['name']}", m["executable"], folder, target["name"]))
+    found = {t[3] for t in tests}
+    for opt, asked in (("--only", only or set()), ("--skip", skip)):
+        if asked - found:  # (a name mistyped, or a target renamed: its tests would quietly run nowhere)
+            print(f"::error::{opt} names no test target here: {', '.join(sorted(asked - found))}", flush=True)
+            return 2
+    tests = [t for t in tests if (only is None or t[3] in only) and t[3] not in skip]
     if parts > 1:
         load, mine = [0.0] * parts, []
         for t in sorted(tests, key=lambda t: (-slow.get(t[3], 3.0), t[0])):
@@ -73,11 +101,16 @@ def main() -> int:
                 mine.append(t)
         print(f"part {part} of {parts}: {len(mine)} of {len(tests)} test binaries (about {load[part - 1]:.0f} s)")
         tests = mine
-    print(f"built in {time.monotonic() - started:.0f} s: {len(tests)} test binaries, {jobs} at a time", flush=True)
+    lone = sorted(t[0] for t in tests if t[3] in alone)
+    print(
+        f"built in {time.monotonic() - started:.0f} s: {len(tests)} test binaries, {jobs} at a time"
+        + (f", then alone: {', '.join(lone)}" if lone else ""),
+        flush=True,
+    )
 
     # The doc tests, with the same arguments as the build: other packages or features would build the libraries
     # again for them (cargo leaves out a package with no library). None when no package asked has a library.
-    doc = ["cargo", "test", "--doc", *argv] if lib_packages and part == 1 else None
+    doc = ["cargo", "test", "--doc", *argv] if lib_packages and part == 1 and only is None else None
 
     def run(task):
         name, cmd, folder, env = task
@@ -88,24 +121,32 @@ def main() -> int:
             text = out.read()
         return name, code, time.monotonic() - t, text
 
-    tasks = []
-    for name, exe, folder, _ in sorted(tests):
+    tasks, lone_tasks = [], []
+    for name, exe, folder, target in sorted(tests):
         env = dict(os.environ, CARGO_MANIFEST_DIR=folder)
-        tasks.append((name, [exe], folder, env))
+        (lone_tasks if target in alone else tasks).append((name, [exe], folder, env))
     if doc:
         tasks.insert(0, ("doc tests", doc, os.getcwd(), dict(os.environ)))
+
+    def done():
+        # the others several at a time, then each of the alone ones by itself
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            yield from _as_done(pool, run, tasks)
+        for t in lone_tasks:
+            print(f"{t[0]}: alone", flush=True)
+            yield run(t)
+
     failed, times = [], []
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        for name, code, secs, text in _as_done(pool, run, tasks):
-            times.append((secs, name))
-            print(f"::group::{name}: {'ok' if code == 0 else 'FAILED'} in {secs:.1f} s", flush=True)
-            print(text, end="" if text.endswith("\n") else "\n")
-            print("::endgroup::", flush=True)
-            if code != 0:
-                failed.append(name)
-                print(f"::error::{name} failed (exit {code})", flush=True)
-                # the output again, outside the folded group, so the failure is in sight
-                print(text[-20000:], flush=True)
+    for name, code, secs, text in done():
+        times.append((secs, name))
+        print(f"::group::{name}: {'ok' if code == 0 else 'FAILED'} in {secs:.1f} s", flush=True)
+        print(text, end="" if text.endswith("\n") else "\n")
+        print("::endgroup::", flush=True)
+        if code != 0:
+            failed.append(name)
+            print(f"::error::{name} failed (exit {code})", flush=True)
+            # the output again, outside the folded group, so the failure is in sight
+            print(text[-20000:], flush=True)
     print(f"all in {time.monotonic() - started:.0f} s; slowest:")
     for secs, name in sorted(times, reverse=True)[:12]:
         print(f"  {secs:6.1f} s  {name}")
