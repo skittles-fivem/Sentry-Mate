@@ -2520,20 +2520,14 @@ fn live_backlog_is_counted_down_and_lets_a_new_log_in_between_runs() {
         // each log's work takes a while (the car held), so the backlog still drains when the new log comes
         e.lane_log_pause_for_tests(10);
         // the car held while the backlog is uploaded: it waits in the lane whole
-        let held = {
-            let e = e.clone();
-            std::thread::spawn(move || e.hold_car_lock_for_tests(car, Duration::from_secs(20)))
-        };
-        while !e.car_lock_held_for_tests(car) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let _unpause = OnDrop(|| e.lane_log_pause_for_tests(0));
+        let held = hold_car(&e, car);
         for log in logs {
             send(&k, log).await;
         }
-        assert!(e.car_lock_held_for_tests(car), "the backlog took longer to upload than the car was held");
         let before = e.queued();
         assert!(before >= BACKLOG - 1, "{before} counted waiting of a backlog of {BACKLOG}");
-        held.join().unwrap();
+        held.release();
         // the count drops run by run while the lane still has most of the backlog (not only at its end)
         let base = e.stats().logs_decoded;
         let began = Instant::now();
