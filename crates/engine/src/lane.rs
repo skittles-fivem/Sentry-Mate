@@ -33,10 +33,11 @@
 use crate::pipeline::{NotedBy, join_spans};
 use crate::{Engine, Error, Result, lock, records};
 use model::CarId;
+use serde::{Deserialize, Serialize};
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 /// Bulk logs a lane takes at once (live logs that come meanwhile go before the next few).
 const BULK_RUN: usize = 16;
@@ -65,8 +66,6 @@ struct Told {
     name: String,
     /// When the log began (from its name).
     start: Option<u64>,
-    /// Its place in the order the logs came to the lanes ([`Lanes::pushed`]).
-    seq: u64,
 }
 
 /// Whether a live log that began at `start` is fresh: the car's new log rather than its history uploaded late. It is
@@ -82,6 +81,9 @@ struct Lane {
     /// The live logs waiting, in the order they came: the fresh ones ([`is_fresh`]) are taken first.
     live: VecDeque<Told>,
     bulk: VecDeque<Told>,
+    /// The logs of the run of live logs under way not worked on yet (their names and starts): they wait as those in
+    /// [`Lane::live`] do ([`Engine::lane_waiting_live`]).
+    rest: Vec<(String, Option<u64>)>,
     /// The windows noted left to rebuild ([`records::dirty`]) are rebuilt once the lane has no live log waiting, in
     /// turn with runs of bulk ones.
     dirty: bool,
@@ -153,11 +155,8 @@ pub(crate) struct Lanes {
     /// The newest log each car's lane took of its live ones ([`is_fresh`]), kept when the lane's thread goes. Locked
     /// after [`Lanes::map`] when both are.
     newest: Mutex<HashMap<CarId, u64>>,
-    /// How many logs were pushed to the lanes: the next one's [`Told::seq`].
-    pushed: AtomicU64,
-    /// The drives and charges each car's lane made while it worked on a log ahead of one that came before it
-    /// ([`Unsettled`]).
-    unsettled: Mutex<HashMap<CarId, Unsettled>>,
+    /// Held around each change of a car's [`Unsettled`] record (read, changed, written back).
+    unsettled: Mutex<()>,
     /// The logs a lane panicked on, and how many times.
     panicked: Mutex<HashMap<String, u32>>,
     /// The cars whose look is tried again after a failure ([`Engine::reconcile_later`]): one waiting at most, and the
@@ -165,59 +164,77 @@ pub(crate) struct Lanes {
     look_retries: Mutex<HashMap<CarId, LookRetry>>,
 }
 
-/// The drives and charges a car's lane made out of the order its logs came in, while a log that came before them
-/// still waits.
+/// The drives and charges of a car made while live logs that may move their start still waited, stored beside the
+/// car's windows noted dirty (`car/{car}/unsettled` in the engine's records), so a stop or a restart keeps them.
 ///
-/// A drive or charge keeps the id of the piece of it that was there first ([`crate::pipeline::carry_ids`]), so the
-/// ids follow the order the logs are worked on in. The lane works on its fresh logs newest first ([`Lane::take_live`])
-/// and rebuilds the windows of each hold of the car before the next: where the hold ends (its time is up) before the
-/// older logs of the run, a drive across them would get the id of its newest piece, and which piece that is would
-/// depend on how fast the logs were worked on. So a row a hold makes while a log that came before one it worked on
-/// still waits is noted with the last come of the hold's logs, and the windows a later hold of the lane rebuilds keep
-/// no id of a row made by a log that came after its own first log where they move the row's start: the ids come out as
-/// the logs worked on in the order they came give them (crates/engine/tests/tesla_input.rs,
-/// `logs_worked_newest_first_*`). A row is no longer noted once no log that came before its own waits.
-#[derive(Debug, Default)]
+/// A drive or charge keeps the id of the piece of it that was there first ([`crate::pipeline::carry_ids`]), and a
+/// row made whole gets the id of its start. The lane works on its fresh logs newest first ([`Lane::take_live`]) and
+/// rebuilds the windows of each hold of the car before the next; where the hold ends (its time is up) before the
+/// older logs of the run, a drive across them would keep the id of its newest piece, and which piece that is would
+/// depend on how fast the logs were worked on and how they were cut into holds. So a row made (not carried) while live
+/// logs that began before its end (from [`Engine::ids_reach_ms`] before its start) wait, whatever their order of
+/// coming, is noted with their names; once one of them is worked on ([`Engine::ids_log_worked`]), wherever (the lane,
+/// the look of a later start, a hold after a failed rebuild), its window is noted against the row, and while that
+/// window is noted dirty a window rebuilt keeps no id of the row: a run of holds of one log each gives the ids one hold
+/// of them all gives (crates/engine/tests/tesla_input.rs, `logs_worked_newest_first_*`, `logs_that_come_*`). A log
+/// that comes once the row is made (late) leaves the row its id, as does a row noted for no log.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 struct Unsettled {
-    /// The lane's hold whose windows are rebuilt now.
-    hold: Option<HoldLogs>,
-    /// The drives and charges made ahead, by id: the last come of the logs of the hold that made them.
-    drives: HashMap<u64, u64>,
-    charges: HashMap<u64, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    drives: BTreeMap<u64, IdNote>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    charges: BTreeMap<u64, IdNote>,
 }
 
-/// The logs of a lane's hold ([`Unsettled::hold`]), by the order they came in ([`Told::seq`]).
-#[derive(Debug, Clone, Copy)]
-struct HoldLogs {
-    first: u64,
-    last: u64,
-    /// A live log that came before the last waits still.
-    ahead: bool,
+/// What an unsettled row ([`Unsettled`]) waits for.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+struct IdNote {
+    /// The names of the logs that waited when it was made and may move its start, not worked on yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    waits: Vec<String>,
+    /// The spans of those worked on since (as each noted it dirty): while one is still noted dirty, a window rebuilt
+    /// keeps no id of the row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    due: Vec<(u64, u64)>,
 }
 
-/// Takes a hold's logs off the car's [`Unsettled`] once its windows are rebuilt (or their rebuild panicked).
-struct HoldIdsDone<'a> {
-    e: &'a Engine,
-    car: CarId,
-    /// The first come of the live logs waiting ([`Engine::lane_first_waiting`]).
-    waiting: Option<u64>,
-}
+impl Unsettled {
+    fn is_empty(&self) -> bool {
+        self.drives.is_empty() && self.charges.is_empty()
+    }
 
-impl Drop for HoldIdsDone<'_> {
-    fn drop(&mut self) {
-        self.e.lane_hold_ids(self.car, None, self.waiting);
+    fn notes_mut(&mut self) -> impl Iterator<Item = &mut IdNote> {
+        self.drives.values_mut().chain(self.charges.values_mut())
+    }
+
+    /// Notes that wait for nothing any more go.
+    fn tidy(&mut self) {
+        let waits = |n: &IdNote| !n.waits.is_empty() || !n.due.is_empty();
+        self.drives.retain(|_, n| waits(n));
+        self.charges.retain(|_, n| waits(n));
     }
 }
 
-/// What a window rebuilt now by the car's lane does with its unsettled ids ([`Unsettled`]).
+/// Whether two spans overlap (an empty one as its first millisecond).
+fn overlaps((a, b): (u64, u64), (x, y): (u64, u64)) -> bool {
+    a < y.max(x + 1) && x < b.max(a + 1)
+}
+
+/// The drive and charge ids a window rebuilt now keeps for no row ([`Unsettled`]).
 #[derive(Debug, Default)]
-pub(crate) struct IdsAhead {
-    /// The drive and charge ids no row keeps where it moves their start: made by a log that came after the hold's
-    /// first.
+pub(crate) struct IdsGivingWay {
     pub(crate) drives: HashSet<u64>,
     pub(crate) charges: HashSet<u64>,
-    /// The rows made now are noted under this (a log that came before it waits).
-    pub(crate) made_by: Option<u64>,
+}
+
+/// The rows of one kind (drives or charges) of a window just built ([`Engine::ids_written`]): `(id, start, end)`.
+pub(crate) struct WindowRows<'a> {
+    /// Those stored in the window before it.
+    pub(crate) stored: &'a [(u64, u64, u64)],
+    /// Those of them whose id the new rows could keep (the stored ones less those giving way).
+    pub(crate) kept_from: &'a [(u64, u64, u64)],
+    /// The new rows, their ids as written.
+    pub(crate) now: Vec<(u64, u64, u64)>,
 }
 
 /// A car's look tried again after a failure ([`Lanes::look_retries`]).
@@ -284,8 +301,7 @@ impl Engine {
         self.inner.counters.queued.fetch_add(1, Ordering::Relaxed);
         self.lane_with(car, |lane| {
             let start = records::name_start_ms(&name);
-            let seq = self.inner.lanes.pushed.fetch_add(1, Ordering::SeqCst);
-            let told = Told { key, name, start, seq };
+            let told = Told { key, name, start };
             if bulk {
                 lane.bulk.push_back(told);
             } else {
@@ -457,6 +473,8 @@ impl Engine {
         if handed > 0 {
             tracing::info!("car {car}: {handed} logs not in its history yet, to its lane while its full rebuild runs");
         }
+        // (the unsettled rows wait only for logs that still come: a log handed again after a restart is one)
+        self.ids_prune(car, &self.lane_waiting_names(car))?;
         if !records::dirty(db, car)?.is_empty() {
             self.lane_dirty_soon(car);
         }
@@ -493,6 +511,7 @@ impl Engine {
                 };
                 if let Some(live) = live {
                     after_dirty = false;
+                    lane.rest = live.0.iter().map(|t| (t.name.clone(), t.start)).collect();
                     live
                 } else if dirty_now {
                     lane.dirty = false;
@@ -526,6 +545,7 @@ impl Engine {
             let started = Cell::new(0);
             let r =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.lane_batch(car, &batch, run, &started)));
+            self.lane_rest(car, &[]);
             let mut batch = batch;
             match r {
                 // (the logs it gave back to the lane still counted: worked on in a later run)
@@ -571,6 +591,7 @@ impl Engine {
     fn lane_dirty(&self, car: CarId) -> Result<()> {
         let _hot = crate::hot::Keep::new(self, car);
         self.rebuild_noted_by(car, crate::pipeline::Noted::Logs, NotedBy::Lane)?;
+        self.ids_settle(car)?;
         if !records::dirty(&self.inner.db, car)?.is_empty() {
             self.lane_dirty_soon(car);
         }
@@ -582,6 +603,7 @@ impl Engine {
     fn lane_unshift(&self, car: CarId, logs: Vec<Told>, run: Run) {
         let mut m = lock(&self.inner.lanes.map);
         let lane = m.entry(car).or_default();
+        lane.rest.clear();
         let q = match run {
             Run::Live | Run::Later => &mut lane.live,
             Run::Bulk => &mut lane.bulk,
@@ -633,8 +655,6 @@ impl Engine {
             let bumps = db.hold_bumps(car);
             let since = std::time::Instant::now();
             let mut spans = Vec::new();
-            // (the first and the last come of the logs this hold worked on)
-            let mut hold_seq: Option<(u64, u64)> = None;
             while let Some(t) = batch.get(i) {
                 // (the engine stopping: no further log begun, the one under way worked on to its end; one not begun has
                 // no record in the car's history, and the next start's look hands it to the lane again)
@@ -653,10 +673,12 @@ impl Engine {
                     Ok(Some(c)) => {
                         self.inner.outstanding.fetch_add(1, Ordering::SeqCst);
                         self.lane_push(c, t.key.clone(), t.name.clone(), bulk);
+                        self.lane_log_gone(car, &t.name);
                         continue;
                     }
                     Ok(None) => {
                         self.take_told(&t.key, &t.name);
+                        self.lane_log_gone(car, &t.name);
                         continue;
                     }
                     Err(err) => {
@@ -680,7 +702,6 @@ impl Engine {
                 }
                 // (the live fast path's reading of the log, when it made one: not decoded again)
                 let read = self.inner.live.take_reading(&t.name);
-                hold_seq = Some(hold_seq.map_or((t.seq, t.seq), |(a, b)| (a.min(t.seq), b.max(t.seq))));
                 match self.log_read_noted(car, &t.key, &t.name, false, false, read) {
                     Ok(Some(s)) => spans.push(s),
                     Ok(None) => {}
@@ -700,22 +721,22 @@ impl Engine {
             }
             // (the engine stopping: their windows stay noted left to rebuild, the next start's look rebuilds them)
             if !spans.is_empty() && !self.is_stopping() {
-                // (the ids of rows made out of the order the logs came in, [`Unsettled`]: the hold's logs told for the
-                // rebuild, and taken off after it, a panic in it too)
-                let _ids = match (bulk, hold_seq) {
-                    (false, Some((first, last))) => {
-                        let waiting = self.lane_first_waiting(car, &batch[i..]);
-                        let ahead = waiting.is_some_and(|w| w < last);
-                        self.lane_hold_ids(car, Some(HoldLogs { first, last, ahead }), waiting);
-                        Some(HoldIdsDone { e: self, car, waiting })
-                    }
-                    _ => None,
-                };
+                // (the run's logs not worked on yet wait still: a row their logs may move the start of is noted
+                // against them, [`Unsettled`])
+                if !bulk {
+                    self.lane_rest(car, &batch[i..]);
+                }
                 if let Err(err) = self.lane_rebuild(car, &spans) {
-                    // (their windows stay noted dirty: the lane rebuilds them a little later)
+                    // (their windows stay noted dirty: the lane rebuilds them a little later, the unsettled rows'
+                    // ids giving way there as here)
                     self.failed(&err);
                     retry = true;
                 }
+            }
+            // (tests: the hold's windows rebuilt, before the next)
+            let hook = lock(&self.inner.lane_hold_hook).clone();
+            if let Some(h) = hook {
+                h(car);
             }
             if let Err(err) = bumps.write() {
                 self.failed(&err.into());
@@ -761,60 +782,170 @@ impl Engine {
         lane.has_fresh(newest, crate::now_ms())
     }
 
-    /// The first come ([`Told::seq`]) of the live logs waiting for the car's lane: the rest of its run (`rest`) and
-    /// those in the lane.
-    fn lane_first_waiting(&self, car: CarId, rest: &[Told]) -> Option<u64> {
+    /// Notes `rest` as the logs of the car's run of live logs not worked on yet ([`Lane::rest`]; none: the run ended).
+    fn lane_rest(&self, car: CarId, rest: &[Told]) {
+        if let Some(lane) = lock(&self.inner.lanes.map).get_mut(&car) {
+            lane.rest = rest.iter().map(|t| (t.name.clone(), t.start)).collect();
+        }
+    }
+
+    /// The live logs waiting for the car's lane, the rest of its run under way included: their names and starts.
+    fn lane_waiting_live(&self, car: CarId) -> Vec<(String, u64)> {
         let m = lock(&self.inner.lanes.map);
-        let lane = m.get(&car).map(|l| l.live.iter()).into_iter().flatten();
-        rest.iter().chain(lane).map(|t| t.seq).min()
+        let Some(lane) = m.get(&car) else { return Vec::new() };
+        let live = lane.live.iter().map(|t| (&t.name, t.start));
+        let rest = lane.rest.iter().map(|(n, s)| (n, *s));
+        live.chain(rest).filter_map(|(n, s)| Some((n.clone(), s?))).collect()
     }
 
-    /// The car's lane is about to rebuild the windows of a hold that worked on `hold`, or (`None`) rebuilt them
-    /// ([`Unsettled`]); `waiting`: the first come of the live logs that wait ([`Engine::lane_first_waiting`]). A row
-    /// no log that came before its own waits for is no longer noted.
-    fn lane_hold_ids(&self, car: CarId, hold: Option<HoldLogs>, waiting: Option<u64>) {
-        let mut m = lock(&self.inner.lanes.unsettled);
-        match hold {
-            Some(h) if h.ahead => m.entry(car).or_default().hold = Some(h),
-            Some(h) => {
-                if let Some(u) = m.get_mut(&car) {
-                    u.hold = Some(h);
-                }
-            }
-            None => {
-                let Some(u) = m.get_mut(&car) else { return };
-                u.hold = None;
-                let keep = |made: &u64| waiting.is_some_and(|w| w < *made);
-                u.drives.retain(|_, made| keep(made));
-                u.charges.retain(|_, made| keep(made));
-                if u.drives.is_empty() && u.charges.is_empty() {
-                    m.remove(&car);
-                }
-            }
+    /// The names of every log waiting for the car's lane (live, the rest of the run under way, and bulk).
+    pub(crate) fn lane_waiting_names(&self, car: CarId) -> HashSet<String> {
+        let m = lock(&self.inner.lanes.map);
+        let Some(lane) = m.get(&car) else { return HashSet::new() };
+        let queued = lane.live.iter().chain(lane.bulk.iter()).map(|t| t.name.clone());
+        queued.chain(lane.rest.iter().map(|(n, _)| n.clone())).collect()
+    }
+
+    /// How long before a row's start a waiting log may begin and still move it ([`Unsettled`]): a log is about a
+    /// minute long, and a drive or charge takes in what comes within the parking or charging gap before it
+    /// ([`crate::pipeline::TAIL_MARGIN_MS`]).
+    pub(crate) fn ids_reach_ms(&self) -> u64 {
+        let p = &self.inner.opts.params;
+        crate::pipeline::TAIL_MARGIN_MS.max(p.park_ms).max(p.charge_gap_ms)
+    }
+
+    fn unsettled_key(car: CarId) -> String {
+        format!("car/{car}/unsettled")
+    }
+
+    /// Changes the car's [`Unsettled`] record with `f` (stored again only when it changed, taken away once empty).
+    fn ids_edit(&self, car: CarId, f: impl FnOnce(&mut Unsettled) -> Result<()>) -> Result<()> {
+        let db = &self.inner.db;
+        let key = Self::unsettled_key(car);
+        let _edit = lock(&self.inner.lanes.unsettled);
+        // (a record that no longer reads is as if none was kept: the rows keep their ids, as late logs leave them)
+        let was: Unsettled = records::kept(db, records::NS, &key)?.unwrap_or_default();
+        let mut now = was.clone();
+        f(&mut now)?;
+        now.tidy();
+        if now == was {
+            return Ok(());
+        }
+        if now.is_empty() {
+            db.kv().delete(records::NS, &key)?;
+            Ok(())
+        } else {
+            records::put(db, records::NS, &key, &now)
         }
     }
 
-    /// What the windows the car's lane rebuilds now do with the ids it made out of the order its logs came in
-    /// ([`Unsettled`]): `None` where it rebuilds none (or none of those is noted and its hold worked on none ahead).
-    pub(crate) fn ids_ahead(&self, car: CarId) -> Option<IdsAhead> {
-        let m = lock(&self.inner.lanes.unsettled);
-        let u = m.get(&car)?;
-        let h = u.hold?;
-        let after =
-            |ids: &HashMap<u64, u64>| ids.iter().filter(|(_, made)| **made > h.first).map(|(id, _)| *id).collect();
-        Some(IdsAhead { drives: after(&u.drives), charges: after(&u.charges), made_by: h.ahead.then_some(h.last) })
+    /// The car's log `name` was worked on and noted `span` dirty: the rows that waited for it give way in the windows
+    /// rebuilt while that span is noted ([`Unsettled`]). `None`: it changed nothing (already worked on the same way,
+    /// or not the car's): they wait for it no more.
+    pub(crate) fn ids_log_worked(&self, car: CarId, name: &str, span: Option<(u64, u64)>) -> Result<()> {
+        self.ids_edit(car, |u| {
+            for n in u.notes_mut() {
+                if let Some(i) = n.waits.iter().position(|w| w == name) {
+                    n.waits.remove(i);
+                    if let Some(s) = span
+                        && !n.due.contains(&s)
+                    {
+                        n.due.push(s);
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
-    /// Notes the drives and charges a window of the car's lane made while a log that came before `made_by` (the last
-    /// come of its hold's logs) waits ([`Unsettled`]).
-    pub(crate) fn ids_made_ahead(&self, car: CarId, made_by: u64, drives: &[u64], charges: &[u64]) {
-        if drives.is_empty() && charges.is_empty() {
-            return;
+    /// [`Engine::ids_log_worked`] of a log the car's lane leaves to no window of the car (its key another car's, or
+    /// no car's), a failure only told.
+    fn lane_log_gone(&self, car: CarId, name: &str) {
+        if let Err(err) = self.ids_log_worked(car, name, None) {
+            self.failed(&err);
         }
-        let mut m = lock(&self.inner.lanes.unsettled);
-        let u = m.entry(car).or_default();
-        u.drives.extend(drives.iter().map(|id| (*id, made_by)));
-        u.charges.extend(charges.iter().map(|id| (*id, made_by)));
+    }
+
+    /// The car's windows noted dirty were rebuilt (some or all): what the unsettled rows waited for in those is done
+    /// ([`Unsettled`]).
+    pub(crate) fn ids_settle(&self, car: CarId) -> Result<()> {
+        let db = &self.inner.db;
+        self.ids_edit(car, |u| {
+            if u.notes_mut().all(|n| n.due.is_empty()) {
+                return Ok(());
+            }
+            let dirty = records::dirty(db, car)?;
+            for n in u.notes_mut() {
+                n.due.retain(|&s| dirty.iter().any(|&d| overlaps(s, d)));
+            }
+            Ok(())
+        })
+    }
+
+    /// The unsettled rows wait no more for logs that will not come (`coming`: those that will, [`Unsettled`]).
+    pub(crate) fn ids_prune(&self, car: CarId, coming: &HashSet<String>) -> Result<()> {
+        self.ids_edit(car, |u| {
+            for n in u.notes_mut() {
+                n.waits.retain(|w| coming.contains(w));
+            }
+            Ok(())
+        })
+    }
+
+    /// The drive and charge ids a window of the car rebuilt now keeps for no row: those of rows a log they waited
+    /// for was worked on for, its span still noted dirty ([`Unsettled`]).
+    pub(crate) fn ids_giving_way(&self, car: CarId) -> Result<IdsGivingWay> {
+        let db = &self.inner.db;
+        let Some(u) = records::kept::<Unsettled>(db, records::NS, &Self::unsettled_key(car))? else {
+            return Ok(IdsGivingWay::default());
+        };
+        if u.drives.values().chain(u.charges.values()).all(|n| n.due.is_empty()) {
+            return Ok(IdsGivingWay::default());
+        }
+        let dirty = records::dirty(db, car)?;
+        let due = |m: &BTreeMap<u64, IdNote>| -> HashSet<u64> {
+            m.iter()
+                .filter(|(_, n)| n.due.iter().any(|&s| dirty.iter().any(|&d| overlaps(s, d))))
+                .map(|(id, _)| *id)
+                .collect()
+        };
+        Ok(IdsGivingWay { drives: due(&u.drives), charges: due(&u.charges) })
+    }
+
+    /// A window of the car was built and its rows are about to be written ([`Unsettled`]): the notes of the rows it
+    /// takes out go, and a row it makes (its id kept from no stored row) is noted against the live logs waiting that
+    /// may move its start, or noted for none.
+    pub(crate) fn ids_written(&self, car: CarId, drives: WindowRows<'_>, charges: WindowRows<'_>) -> Result<()> {
+        let waiting = self.lane_waiting_live(car);
+        let reach = self.ids_reach_ms();
+        let note = |m: &mut BTreeMap<u64, IdNote>, rows: &WindowRows<'_>| {
+            let now: HashSet<u64> = rows.now.iter().map(|r| r.0).collect();
+            for (id, _, _) in rows.stored {
+                if !now.contains(id) {
+                    m.remove(id);
+                }
+            }
+            for &(id, start, end) in &rows.now {
+                if rows.kept_from.iter().any(|o| o.0 == id) {
+                    continue;
+                }
+                let waits: Vec<String> = waiting
+                    .iter()
+                    .filter(|(_, s)| *s < end.max(start + 1) && s.saturating_add(reach) >= start)
+                    .map(|(n, _)| n.clone())
+                    .collect();
+                if waits.is_empty() {
+                    m.remove(&id);
+                } else {
+                    m.insert(id, IdNote { waits, due: Vec::new() });
+                }
+            }
+        };
+        self.ids_edit(car, |u| {
+            note(&mut u.drives, &drives);
+            note(&mut u.charges, &charges);
+            Ok(())
+        })
     }
 
     /// The times running a piece of the windows the car's lane rebuilds was given up for live work.
@@ -835,6 +966,10 @@ impl Engine {
     /// them, never held up for all of it under this hold.
     fn lane_rebuild(&self, car: CarId, spans: &[(u64, u64)]) -> Result<()> {
         let db = &self.inner.db;
+        // (tests: a rebuild that fails once, as a damaged record would)
+        if self.inner.lane_rebuild_fail.swap(false, Ordering::SeqCst) {
+            return Err(Error::Other(format!("a test's failure rebuilding the windows of car {car}'s lane")));
+        }
         let mut meta = records::meta(db, car)?;
         let mut long = Vec::new();
         for (a, b) in join_spans(spans.to_vec()) {
@@ -856,7 +991,7 @@ impl Engine {
             tracing::info!("car {car}: {} long window(s) of its new logs left to its lane's slices", long.len());
             self.lane_dirty_soon(car);
         }
-        Ok(())
+        self.ids_settle(car)
     }
 
     /// Keeps the names of the logs handed to the cars' lanes, in order, from now on (`true`), or stops (tests).
@@ -882,6 +1017,26 @@ impl Engine {
     pub fn lane_busy_for_tests(&self, car: CarId) -> bool {
         lock(&self.inner.lanes.map).contains_key(&car)
     }
+
+    /// Sets what is called after each hold of a car's lane, its windows rebuilt, the car still held (tests).
+    #[doc(hidden)]
+    pub fn lane_hold_hook_for_tests(&self, hook: Option<crate::CarHook>) {
+        *lock(&self.inner.lane_hold_hook) = hook;
+    }
+
+    /// Makes the next rebuild of a lane's hold's windows fail, as a damaged record would (tests).
+    #[doc(hidden)]
+    pub fn lane_rebuild_fail_once_for_tests(&self) {
+        self.inner.lane_rebuild_fail.store(true, Ordering::SeqCst);
+    }
+
+    /// The drives and charges of the car noted unsettled ([`Unsettled`]): their ids and the names of the logs each
+    /// waits for (tests).
+    #[doc(hidden)]
+    pub fn unsettled_for_tests(&self, car: CarId) -> Result<Vec<(u64, Vec<String>)>> {
+        let u: Unsettled = records::kept(&self.inner.db, records::NS, &Self::unsettled_key(car))?.unwrap_or_default();
+        Ok(u.drives.iter().chain(u.charges.iter()).map(|(id, n)| (*id, n.waits.clone())).collect())
+    }
 }
 
 #[cfg(test)]
@@ -890,7 +1045,7 @@ mod tests {
     use std::time::Duration;
 
     fn told(start: u64) -> Told {
-        Told { key: "k".into(), name: format!("log{start}"), start: Some(start), seq: start }
+        Told { key: "k".into(), name: format!("log{start}"), start: Some(start) }
     }
 
     fn starts(run: &[Told]) -> Vec<u64> {

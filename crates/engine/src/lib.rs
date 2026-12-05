@@ -434,6 +434,10 @@ pub(crate) struct Inner {
     pub(crate) lane_log_pause_ms: AtomicU64,
     /// Tests: how many more of a CAN import's bulk logs the lanes may take (`u64::MAX`: no limit).
     pub(crate) lane_bulk_permits: AtomicU64,
+    /// Tests: what is called after each hold of a car's lane, its windows rebuilt.
+    pub(crate) lane_hold_hook: Mutex<Option<CarHook>>,
+    /// Tests: the next rebuild of a lane's hold's windows fails.
+    pub(crate) lane_rebuild_fail: std::sync::atomic::AtomicBool,
     /// What the API inputs told of each car and the background has not taken yet ([`tesla_in::Told`]): their data,
     /// in the order it came, taken all at once by the car's one queued [`Work::ApiData`] once it holds the car's lock,
     /// so data sent twice for the same second (a stream's second so far, then the whole second) is stored in that
@@ -942,6 +946,8 @@ impl Engine {
                 lane_panic_on: Mutex::new(None),
                 lane_log_pause_ms: AtomicU64::new(0),
                 lane_bulk_permits: AtomicU64::new(u64::MAX),
+                lane_hold_hook: Mutex::new(None),
+                lane_rebuild_fail: std::sync::atomic::AtomicBool::new(false),
                 api_told: Mutex::new(HashMap::new()),
                 job_log_pause_ms: AtomicU64::new(0),
                 wheel_look_back: Mutex::new(std::collections::HashSet::new()),

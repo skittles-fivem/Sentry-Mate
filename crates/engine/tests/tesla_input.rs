@@ -161,6 +161,7 @@ struct Kit {
     judge: Judge,
     engine: Engine,
     db: db::Db,
+    vault: Arc<vault::Vault>,
 }
 
 fn kit() -> Kit {
@@ -175,12 +176,12 @@ fn kit_settling(settle_ms: u64) -> Kit {
     let (v, _) = vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
     let v = Arc::new(v);
     let store = Store::with_limits(data.join("can"), v.clone(), 0, 200_000, |_| u64::MAX);
-    let db = db::Db::open(&data, v, db::Options::default()).unwrap();
+    let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
     let opts = Options { workers: 2, api_rebuild_ms: 0, rebuild_settle_ms: settle_ms, ..Options::default() };
     let engine = Engine::new(db.clone(), store.clone(), opts);
     let judge = Judge::new(store.clone()).on_judged(engine.listener());
     engine.start().unwrap();
-    Kit { _dir: dir, store, judge, engine, db }
+    Kit { _dir: dir, store, judge, engine, db, vault: v }
 }
 
 async fn upload(k: &Kit, name: &str, bytes: &[u8]) {
@@ -1489,7 +1490,144 @@ fn logs_that_come_late_leave_a_drive_the_id_it_had() {
         assert_eq!(after.len(), 1, "{after:?}");
         assert_eq!(after[0].id, before[0].id, "the drive keeps its id");
         assert!(after[0].distance_km > before[0].distance_km, "the late logs are in it: {after:?}");
+        assert_ne!(after[0].id, start_id(car, trip), "the id of its first piece, not of its start");
+        assert_eq!(k.engine.unsettled_for_tests(car).unwrap(), vec![], "no row waits for a log");
+
+        // a whole rebuild of the car keeps no stored id (as before): it gives the drive the id of its start
+        let whole = k.engine.rebuild(engine::Scope::car(car)).unwrap();
+        assert_eq!(job_done(&k, whole.id).await.done, 5);
+        let rebuilt = drives(&k, car);
+        assert_eq!(rebuilt.len(), 1, "{rebuilt:?}");
+        assert_eq!(rebuilt[0].id, start_id(car, trip), "a whole rebuild numbers the drive by its start");
     });
+}
+
+/// The id a whole rebuild gives the drive of `trip`: the one of its start.
+fn start_id(car: u32, trip: Trip) -> String {
+    let start_s = (T0 + trip.a * 1000) / 1000;
+    ((u64::from(car) << 32) | start_s).to_string()
+}
+
+/// Sends minute 0, then, while the car's lane works on it (each log's work holding the car past the lane's budget:
+/// one log per hold), the minutes `then` in that order: they wait together, and the lane works on them newest first,
+/// a hold each, whatever their order of coming. The car.
+async fn send_while_the_lane_works(k: &Kit, trip: Trip, then: &[u64]) -> u32 {
+    k.engine.lane_log_pause_for_tests(1500);
+    send_smo(k, 0, trip).await;
+    // (the lane's hold of minute 0 under way: decoded, the car held)
+    for _ in 0..6000 {
+        if k.engine.stats().logs_decoded >= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    for &i in then {
+        send_smo(k, i, trip).await;
+    }
+    assert_eq!(k.engine.stats().logs_decoded, 1, "the minutes came while the lane worked on minute 0");
+    k.db.car_for_key(KEY).unwrap().unwrap()
+}
+
+/// A hook that counts the lane's holds and calls `at_second` after the second (the hold of the newest of the minutes
+/// that waited together, [`send_while_the_lane_works`]).
+fn on_second_hold(at_second: impl Fn() + Send + Sync + 'static) -> engine::CarHook {
+    let holds = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    Arc::new(move |_| {
+        if holds.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == 2 {
+            at_second();
+        }
+    })
+}
+
+/// The drive of minutes 1 and 2 (minute 0 has none), its history as a whole rebuild of the car makes it, ids
+/// included, and no row noted unsettled.
+async fn the_drive_as_a_whole_rebuild_makes_it(k: &Kit, car: u32, trip: Trip) {
+    let ds = drives(k, car);
+    assert_eq!(ds.len(), 1, "one drive: {ds:?}");
+    assert_eq!(ds[0].id, start_id(car, trip), "the id of the drive's start, as one hold of both minutes gives it");
+    assert_eq!(k.engine.unsettled_for_tests(car).unwrap(), vec![], "no row waits for a log");
+    let live = history(k, car);
+    let whole = k.engine.rebuild(engine::Scope::car(car)).unwrap();
+    assert_eq!(job_done(k, whole.id).await.done, 3);
+    assert_eq!(history(k, car), live, "a whole rebuild gives the same history, ids included");
+}
+
+/// Minute 2 of a drive comes, then minute 1, while the lane is busy: worked on newest first, a hold each, minute 2's
+/// window builds a piece of the drive before minute 1 is worked on. That piece waited for minute 1 (it came before
+/// the piece was made and began before it): the drive gets the id one hold of both gives it, its start's, whatever
+/// their order of coming.
+#[test]
+fn logs_that_come_out_of_order_while_the_lane_works_give_a_drive_the_id_of_its_start() {
+    rt().block_on(async {
+        let k = kit();
+        let trip = Trip { a: 70, b: 250 };
+        let car = send_while_the_lane_works(&k, trip, &[2, 1]).await;
+        k.engine.idle().await;
+        k.engine.lane_log_pause_for_tests(0);
+        assert_eq!(k.engine.stats().logs_decoded, 3);
+        the_drive_as_a_whole_rebuild_makes_it(&k, car, trip).await;
+    });
+}
+
+/// The engine stops after minute 2's hold built a piece of the drive, before minute 1 (which waited for the lane) is
+/// begun: the piece's wait for minute 1 is kept with the car's records, and the next start's look, which works on
+/// minute 1, gives the drive the id it would have had with no stop.
+#[test]
+fn logs_that_come_while_the_lane_works_give_a_drive_the_id_of_its_start_across_a_restart() {
+    rt().block_on(async {
+        let k = kit();
+        let trip = Trip { a: 70, b: 250 };
+        let e = k.engine.clone();
+        k.engine.lane_hold_hook_for_tests(Some(on_second_hold(move || e.stopping())));
+        let car = send_while_the_lane_works(&k, trip, &[1, 2]).await;
+        for _ in 0..6000 {
+            if k.engine.is_stopping() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(k.engine.stop_writers(std::time::Duration::from_secs(60)), "the lane ended");
+        k.engine.lane_hold_hook_for_tests(None);
+        assert_eq!(k.engine.stats().logs_decoded, 2, "minute 1 was not begun");
+        let (one, _, _) = smo_minute(1, trip);
+        let noted = k.engine.unsettled_for_tests(car).unwrap();
+        assert_eq!(noted.len(), 1, "minute 2's piece waits for minute 1: {noted:?}");
+        assert_eq!(noted[0].1, vec![one], "{noted:?}");
+        assert_eq!(drives(&k, car).len(), 1);
+
+        let k = restarted(k);
+        k.engine.idle().await;
+        the_drive_as_a_whole_rebuild_makes_it(&k, car, trip).await;
+    });
+}
+
+/// Minute 1's hold fails to rebuild its windows after minute 2's hold built a piece of the drive: the windows stay
+/// noted, and the lane's rebuild of them a little later still keeps no id of the piece.
+#[test]
+fn logs_that_come_while_the_lane_works_give_a_drive_the_id_of_its_start_after_a_failed_rebuild() {
+    rt().block_on(async {
+        let k = kit();
+        let trip = Trip { a: 70, b: 250 };
+        let e = k.engine.clone();
+        k.engine.lane_hold_hook_for_tests(Some(on_second_hold(move || e.lane_rebuild_fail_once_for_tests())));
+        let car = send_while_the_lane_works(&k, trip, &[1, 2]).await;
+        k.engine.idle().await;
+        k.engine.lane_hold_hook_for_tests(None);
+        k.engine.lane_log_pause_for_tests(0);
+        assert_eq!(k.engine.stats().logs_decoded, 3);
+        the_drive_as_a_whole_rebuild_makes_it(&k, car, trip).await;
+    });
+}
+
+/// The server started again on the kit's folders (nothing kept in memory from before).
+fn restarted(k: Kit) -> Kit {
+    let Kit { _dir, store, judge, engine, db, vault } = k;
+    drop((engine, db));
+    let db = db::Db::open(&_dir.path().join("data"), vault.clone(), db::Options::default()).unwrap();
+    let opts = Options { workers: 2, api_rebuild_ms: 0, rebuild_settle_ms: 200, ..Options::default() };
+    let engine = Engine::new(db.clone(), store.clone(), opts);
+    engine.start().unwrap();
+    Kit { _dir, store, judge, engine, db, vault }
 }
 
 /// A GPS layout change that holds a day's Now writes it under the car's Now lock, as every other change of the Now:

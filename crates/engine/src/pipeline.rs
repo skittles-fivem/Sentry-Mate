@@ -799,6 +799,8 @@ impl Engine {
                 meta.last_arrived_ms = Some(record.arrived_ms);
                 records::put_meta(db, car, &meta)?;
             }
+            // (its data were in when the rows that waited for it were made)
+            self.ids_log_worked(car, name, None)?;
             return Ok(None);
         }
         let began = Instant::now();
@@ -942,6 +944,9 @@ impl Engine {
         let mut dirty = records::dirty(db, car)?;
         dirty.push(span);
         records::put_dirty(db, car, &dirty)?;
+        // (a row made while this log waited, whose start it may move, keeps no id in the window rebuilt for it,
+        // [`crate::lane::IdsGivingWay`])
+        self.ids_log_worked(car, name, Some(span))?;
         let d = records::day_of(start);
         records::edit_day(db, car, d, |rec| {
             rec.logs.insert(name.to_string(), entry);
@@ -981,6 +986,7 @@ impl Engine {
                 tracing::info!("car {car}: a long window of a log worked on again left to its lane's slices");
                 self.lane_dirty_soon(car);
             }
+            self.ids_settle(car)?;
         }
         if profile_changed && meta.decoded > 1 {
             // logs decoded before the VIN was seen used another DBC set
@@ -1837,26 +1843,29 @@ impl Engine {
         // a drive or charge that was already there (seen first by one input, then by the other, or by a late log)
         // keeps its id, so what points at it (purpose, notes, costs) stays with it
         let in_window = |s: u64| s >= from && s < to;
-        // (except one the car's lane made working on a log ahead of one that came before it, in a window the lane
-        // rebuilds for a log that came before: the ids come out as the logs worked on in the order they came give them,
-        // [`crate::lane::IdsAhead`])
-        let ahead = self.ids_ahead(car).unwrap_or_default();
-        let (no_drives, no_charges) = (&ahead.drives, &ahead.charges);
-        let old_drives: Vec<(u64, u64, u64)> = all_rows::<Drive>(db, car, from, to, Some(Source::Live))?
+        // (except one made while live logs that may move its start waited, one of which was worked on since, its window
+        // not rebuilt before this: the ids come out as one hold over all those logs gives them,
+        // [`crate::lane::IdsGivingWay`])
+        let giving_way = self.ids_giving_way(car)?;
+        let stored_drives: Vec<(u64, u64, u64)> = all_rows::<Drive>(db, car, from, to, Some(Source::Live))?
             .into_iter()
-            .filter(|d| in_window(d.start_ms) && !no_drives.contains(&d.id))
+            .filter(|d| in_window(d.start_ms))
             .map(|d| (d.id, d.start_ms, d.end_ms))
             .collect();
+        let old_drives: Vec<(u64, u64, u64)> =
+            stored_drives.iter().copied().filter(|d| !giving_way.drives.contains(&d.0)).collect();
         let spans: Vec<(u64, u64)> = t.drives.iter().map(|d| (d.start_ms, d.end_ms)).collect();
         let ids: Vec<u64> = t.drives.iter().map(|d| d.id).collect();
         for (d, id) in t.drives.iter_mut().zip(carry_ids(&old_drives, &ids, &spans)) {
             d.id = id;
         }
-        let old_charges: Vec<(u64, u64, u64)> = all_rows::<Charge>(db, car, from, to, Some(Source::Live))?
+        let stored_charges: Vec<(u64, u64, u64)> = all_rows::<Charge>(db, car, from, to, Some(Source::Live))?
             .into_iter()
-            .filter(|c| in_window(c.start_ms) && !no_charges.contains(&c.id))
+            .filter(|c| in_window(c.start_ms))
             .map(|c| (c.id, c.start_ms, c.end_ms))
             .collect();
+        let old_charges: Vec<(u64, u64, u64)> =
+            stored_charges.iter().copied().filter(|c| !giving_way.charges.contains(&c.0)).collect();
         let spans: Vec<(u64, u64)> = t.charges.iter().map(|c| (c.start_ms, c.end_ms)).collect();
         let new_ids: Vec<u64> = t.charges.iter().map(|c| c.id).collect();
         let carried = carry_ids(&old_charges, &new_ids, &spans);
@@ -1868,13 +1877,18 @@ impl Engine {
                 *cid = carried[i];
             }
         }
-        if let Some(made_by) = ahead.made_by {
-            // (the rows made now: an id no row kept here had)
-            let new = |old: &[(u64, u64, u64)], id: &u64| !old.iter().any(|o| o.0 == *id);
-            let drives: Vec<u64> = t.drives.iter().map(|d| d.id).filter(|id| new(&old_drives, id)).collect();
-            let charges: Vec<u64> = t.charges.iter().map(|c| c.id).filter(|id| new(&old_charges, id)).collect();
-            self.ids_made_ahead(car, made_by, &drives, &charges);
-        }
+        // (the rows made now noted, once written, against the live logs still waiting that may move their start, those
+        // taken out no longer: [`crate::lane::WindowRows`])
+        let drive_rows = crate::lane::WindowRows {
+            stored: &stored_drives,
+            kept_from: &old_drives,
+            now: t.drives.iter().map(|d| (d.id, d.start_ms, d.end_ms)).collect(),
+        };
+        let charge_rows = crate::lane::WindowRows {
+            stored: &stored_charges,
+            kept_from: &old_charges,
+            now: t.charges.iter().map(|c| (c.id, c.start_ms, c.end_ms)).collect(),
+        };
         let mut drives: Vec<Drive> = t.drives;
         for d in &mut drives {
             d.start_place = d.start.as_ref().and_then(|p| places.place_at(p.lat, p.lon)).map(|p| p.id);
@@ -1909,6 +1923,7 @@ impl Engine {
         db.replace_window::<Charge>(car, from, to, &charges)?;
         db.replace_window::<StateRow>(car, from, to, &states)?;
         db.write_points::<ChargePoint>(car, Source::Live, from, to, &points)?;
+        self.ids_written(car, drive_rows, charge_rows)?;
         self.inner.counters.window_parts[9].fetch_add(us(t_replace), Ordering::Relaxed);
         let t_cuts = Instant::now();
         records::replace_cuts(db, car, meta, from, cuts_to, &t.cuts)?;
@@ -2022,7 +2037,8 @@ impl Engine {
         if self.inner.rebuild_fail.load(Ordering::SeqCst) {
             return Err(Error::Other(format!("a test's lasting failure rebuilding the windows noted for car {car}")));
         }
-        self.rebuild_noted(car, Noted::Logs)
+        self.rebuild_noted(car, Noted::Logs)?;
+        self.ids_settle(car)
     }
 
     /// Rebuilds the windows noted for `car` ([`Noted`]) as a job of the car does ([`NotedBy::Job`]): all of them, or
@@ -2524,6 +2540,11 @@ impl Engine {
                 skipped_bytes += r.length.unwrap_or(0);
             }
         }
+        // (the unsettled rows wait only for logs that still come: those worked on below, a log the last stop left
+        // among them, and those waiting for the car's lane, [`crate::lane::IdsGivingWay`])
+        let mut coming = self.lane_waiting_names(car);
+        coming.extend(wanted.iter().map(|(_, n, _)| n.clone()));
+        self.ids_prune(car, &coming)?;
         // logs judged before their length was kept: their size as stored (a job's bytes then add up to its logs')
         if job.is_some() {
             let unknown: Vec<String> = wanted.iter().filter(|w| w.2 == 0).map(|w| w.1.clone()).collect();
