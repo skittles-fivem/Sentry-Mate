@@ -31,7 +31,10 @@ pub struct Chaos {
     pub teslafi_months: u32,
     pub can_hours: u64,
     pub mean: Duration,
-    /// Only one import runs at a time on the server; the chaos keeps to that.
+    /// Each measured car's upload token and its bridge's uploader (a CAN export's key is tied to the car with them).
+    pub tokens: Vec<String>,
+    pub uploaders: Vec<Arc<crate::feed::Uploader>>,
+    /// Only one import runs at a time on the server; the chaos keeps to that (an import waits its turn).
     pub import_busy: AsyncMutex<()>,
     pub can_exports: std::sync::atomic::AtomicU32,
     /// Each import's own seed (a new one every time: an import of data already here would only be skipped).
@@ -64,6 +67,20 @@ const ACTIONS: &[(&str, u32)] = &[
     ("reads", 6),
 ];
 
+/// The import kinds: one runs at a time, so the one picked is the kind that ended well the fewest times (then the
+/// one started the fewest), so each gets its turn however long another takes.
+const IMPORTS: &[&str] = &["import_teslamate", "import_teslafi", "import_can"];
+
+fn fewest_ok_import(s: &S) -> &'static str {
+    with(s, |sh| {
+        IMPORTS
+            .iter()
+            .copied()
+            .min_by_key(|k| sh.actions.get(*k).map_or((0, 0), |a| (a.ok, a.started)))
+            .unwrap_or("import_teslamate")
+    })
+}
+
 fn pick(rng: &mut Rng) -> &'static str {
     let total: u32 = ACTIONS.iter().map(|(_, w)| w).sum();
     let mut x = rng.below(u64::from(total)) as u32;
@@ -85,7 +102,10 @@ pub async fn run(c: Arc<Chaos>, mut rng: Rng, mut stop: Stop) {
         first.swap(i, rng.below(i as u64 + 1) as usize);
     }
     while !nap(&mut stop, rng.wait(c.mean)).await {
-        let name = first.pop().unwrap_or_else(|| pick(&mut rng));
+        let mut name = first.pop().unwrap_or_else(|| pick(&mut rng));
+        if IMPORTS.contains(&name) {
+            name = fewest_ok_import(&c.s);
+        }
         let arg = rng.next_u64();
         let (c2, stop2) = (c.clone(), stop.clone());
         tasks.spawn(async move { act(c2, name, arg, stop2).await });
@@ -208,7 +228,14 @@ async fn one(c: &Chaos, name: &str, car: &str, rng: &mut Rng, mut stop: Stop) ->
             patch_versioned(w, "/api/v1/settings", json!({ "default_time_zone": z })).await.map_err(net)?
         }
         "import_teslamate" | "import_teslafi" | "import_can" => {
-            let Ok(_one) = c.import_busy.try_lock() else { return Ok("refused:import_running(here)".into()) };
+            // (waits its turn: one import at a time; refused only after half an hour of waiting)
+            let _one = tokio::select! {
+                g = tokio::time::timeout(Duration::from_secs(1800), c.import_busy.lock()) => match g {
+                    Ok(g) => g,
+                    Err(_) => return Ok("refused:import_running(here, 30 min)".into()),
+                },
+                _ = stop.changed() => return Ok("stopped:waiting for its turn".into()),
+            };
             import(c, name, car, rng, &mut stop).await?
         }
         "storage_compact" => outcome(&w.send("POST", "/api/v1/system/storage/compact", json!({})).await.map_err(net)?),
@@ -368,10 +395,30 @@ async fn import(c: &Chaos, name: &str, car: &str, _rng: &mut Rng, stop: &mut Sto
             (f, json!({ "time_zone": "UTC" }))
         }
         _ => {
-            // a new key every time (an export of logs already here would only be skipped), ending now
+            // a new key every time (an export of logs already here would only be skipped), ending now, tied to the
+            // picked car first, so its logs land in that car's live day beside its own key's: its first log sent by
+            // the car's bridge (a car's token ties a key to the car), then the key assigned to the car as an admin
+            // does on Settings → Cars
             let n = c.can_exports.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let start = now.saturating_sub(c.can_hours * 3_600_000);
-            let (p, _key) = setup::can_export(&c.dir, seed, 20_000 + n, start - start % 60_000, c.can_hours).await?;
+            let (p, key, first) =
+                setup::can_export(&c.dir, seed, 20_000 + n, start - start % 60_000, c.can_hours).await?;
+            let i = c.cars.iter().position(|x| x == car).unwrap_or(0);
+            if let (Some(log), Some(token), Some(up)) = (first, c.tokens.get(i), c.uploaders.get(i)) {
+                let tied = async {
+                    up.deliver(token, &log.name, &log.bytes, &c.s, stop, |_| {}).await?;
+                    up.deliver(token, &log.sidecar_name(), &log.sidecar_bytes(), &c.s, stop, |_| {}).await
+                };
+                if let Err(e) = tied.await {
+                    let _ = std::fs::remove_file(&p);
+                    return Err(format!("failed:tying the key to {car}: {e}"));
+                }
+            }
+            let r = w.send("PATCH", &format!("/api/v1/can-keys/{key}"), json!({ "car": car })).await?;
+            if !r.ok() {
+                let _ = std::fs::remove_file(&p);
+                return Err(format!("failed:assigning the key to {car}: {} {}", r.status, r.code()));
+            }
             (vec![("made-up-can-export.zip".into(), p)], json!({}))
         }
     };

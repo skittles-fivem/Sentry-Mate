@@ -170,8 +170,15 @@ pub async fn teslamate_dump(dir: &Path, seed: u64, cars: u32, days: u32) -> Res<
     Ok(path)
 }
 
-/// A Sentry Six Manager CAN export (`.zip`) of a made-up bridge key's past logs: its path and the key.
-pub async fn can_export(dir: &Path, seed: u64, car: u32, start_ms: u64, hours: u64) -> Res<(PathBuf, String)> {
+/// A Sentry Six Manager CAN export (`.zip`) of a made-up bridge key's past logs: its path, the key and its first log
+/// (to tie the key to a car before the import: see `chaos`).
+pub async fn can_export(
+    dir: &Path,
+    seed: u64,
+    car: u32,
+    start_ms: u64,
+    hours: u64,
+) -> Res<(PathBuf, String, Option<synth::LogFile>)> {
     let path = dir.join(format!("can-export-s{seed}-car{car}.zip"));
     let sc = synth::Scenario::new(seed)
         .car(car)
@@ -181,15 +188,13 @@ pub async fn can_export(dir: &Path, seed: u64, car: u32, start_ms: u64, hours: u
         .xz_preset(1)
         .stays_awake(true);
     let key = sc.vehicle_key();
-    if path.exists() {
-        return Ok((path, key));
-    }
     let (p2, k2) = (path.clone(), key.clone());
-    tokio::task::spawn_blocking(move || -> Res<()> {
+    let first = tokio::task::spawn_blocking(move || -> Res<Option<synth::LogFile>> {
         let f = std::fs::File::create(&p2).map_err(|e| e.to_string())?;
         let mut z = import::zip::ManagerZip::new(std::io::BufWriter::new(f));
         let until = start_ms + hours * 3_600_000;
         let mut listed = Vec::new();
+        let mut first = None;
         for log in sc.logs() {
             if log.end_ms > until {
                 break;
@@ -199,6 +204,9 @@ pub async fn can_export(dir: &Path, seed: u64, car: u32, start_ms: u64, hours: u
             listed
                 .push(json!({ "name": log.name, "startedAt": crate::util::utc(log.start_ms), "bytes": log.bytes.len(),
                                 "sidecar": true, "format": log.sidecar["format"], "check": "verified" }));
+            if first.is_none() {
+                first = Some(log);
+            }
         }
         z.entry("ids.csv", b"bus,id_hex,message,unknown,frames,hz,first_seen_utc,last_seen_utc,minutes_seen\r\n")
             .map_err(|e| e.to_string())?;
@@ -208,11 +216,12 @@ pub async fn can_export(dir: &Path, seed: u64, car: u32, start_ms: u64, hours: u
         z.entry("manifest.json", serde_json::to_string_pretty(&manifest).unwrap_or_default().as_bytes())
             .map_err(|e| e.to_string())?;
         let mut w = z.finish().map_err(|e| e.to_string())?;
-        w.flush().map_err(|e| e.to_string())
+        w.flush().map_err(|e| e.to_string())?;
+        Ok(first)
     })
     .await
     .map_err(|e| e.to_string())??;
-    Ok((path, key))
+    Ok((path, key, first))
 }
 
 /// The ids of the cars here (`c1`, ...), in number order.
