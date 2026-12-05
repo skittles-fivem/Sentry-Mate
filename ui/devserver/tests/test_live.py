@@ -499,6 +499,9 @@ class Bricks(ServerCase):
     """The Now's `bricks`: made-up voltages of every brick of the pack in series order (0x401), with the coolest and
     warmest temperature sensor (0x332). CAN only, and the pack gives no temperature per brick."""
 
+    # the default three cars all have CAN history: more cars bring the light API-only ones the null test needs
+    server_args = {"cars": 8}
+
     def test_c1_sends_96_bricks_in_series_order(self):
         n = self.c.get("/api/v1/cars/c1/now")
         b = n["bricks"]
