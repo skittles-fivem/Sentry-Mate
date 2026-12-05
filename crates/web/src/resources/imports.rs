@@ -28,9 +28,12 @@
 //! it). `DELETE` discards a job at any step (a running pass stops at its next read); history already imported stays.
 //!
 //! One import at a time, and nothing holds that slot for good: a running CAN import is watched (its progress) and
-//! fails `stalled` when it does not move on for [`STALL_MS`] (by the server's clock and by the watchdog's own looks,
-//! so a jump of the clock alone never fails it); an import left `uploading` or
-//! `ready` for [`ABANDONED_MS`] gives its place to the next `POST /imports` (it fails, `abandoned`).
+//! fails `stalled` when it does not move on for [`STALL_MS`] (counted by the watchdog's own looks, so a jump of the
+//! clock neither fails it nor delays that); a TeslaMate or TeslaFi pass has no such watchdog (a TeslaFi pass reads its
+//! whole file before it writes, so no count tells a slow write from a stuck one): a restart cuts it off and it goes
+//! back to `ready`. A check or CAN import that can't start again after a restart fails (`resume_failed`). An import
+//! left `uploading` or `ready` for [`ABANDONED_MS`] gives its place to the next `POST /imports` (it fails,
+//! `abandoned`; a chunk sent to it after is `409 not_uploading`).
 //!
 //! The uploaded file is kept until the import is discarded. Once the import is over (`done` or `failed`),
 //! compaction packs it ([`Imports::kept_step`], the `kept` crate): `backup` becomes `backup.pack`, a few percent of
@@ -76,8 +79,7 @@ pub const STALL_MS: u64 = 20 * 60_000;
 pub const ABANDONED_MS: u64 = 2 * 3_600_000;
 /// How often the watchdog looks at a running CAN import.
 const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
-/// The watchdog's looks without a move that a stall takes besides [`STALL_MS`] by the server's clock: [`STALL_MS`]
-/// of them at [`WATCH_EVERY`].
+/// The watchdog's looks without a move that a stall takes ([`stalled`]): [`STALL_MS`] of them at [`WATCH_EVERY`].
 const STALL_LOOKS: u64 = STALL_MS / WATCH_EVERY.as_millis() as u64;
 
 pub fn routes() -> Router<AppState> {
@@ -118,6 +120,8 @@ pub struct Imports {
     held_runs: AtomicU64,
     /// For tests: how often the watchdog looks (ms; 0: [`WATCH_EVERY`]).
     watch_every_ms: AtomicU64,
+    /// For tests: while set, a CAN import's run can't start (as when its job can't be saved: a full disk).
+    fail_starts: AtomicBool,
 }
 
 #[derive(Default)]
@@ -254,11 +258,16 @@ impl Imports {
     }
 
     /// For tests: the watchdog of the CAN imports started from now on looks every `every` (a stall takes [`STALL_LOOKS`]
-    /// looks and [`STALL_MS`] by the server's clock,
-    /// which a test moves on, deciding what is stalled).
+    /// looks; looks this fast leave [`STALL_MS`] by the server's clock, which a test moves on, to decide: [`stalled`]).
     #[doc(hidden)]
     pub fn watch_every_for_tests(&self, every: std::time::Duration) {
         self.watch_every_ms.store(every.as_millis().max(1) as u64, Ordering::SeqCst);
+    }
+
+    /// For tests: while `on`, a CAN import's run fails to start, as when its job can't be saved (a full disk).
+    #[doc(hidden)]
+    pub fn fail_starts_for_tests(&self, on: bool) {
+        self.fail_starts.store(on, Ordering::SeqCst);
     }
 
     fn watch_every(&self) -> std::time::Duration {
@@ -537,11 +546,12 @@ fn imports(app: &AppState) -> ApiResult<Arc<Imports>> {
 fn load(app: &AppState, all: &Imports) -> ApiResult<()> {
     let mut again = Vec::new();
     let mut resume = Vec::new();
-    // (a cut CAN import starts again here, on a runtime; not on a server whose data moved away, which writes nothing)
-    let engine = app
-        .service::<Engine>()
-        .ok()
-        .filter(|_| tokio::runtime::Handle::try_current().is_ok() && !crate::moving::data_moved(app));
+    // (a cut CAN import starts again here; not on a server whose data moved away, which writes nothing)
+    let engine = app.service::<Engine>().ok().filter(|_| !crate::moving::data_moved(app));
+    // a check or a CAN import is started again only on a runtime: read on a thread with none (an engine's repair
+    // that asks before the server's start reached here), the jobs are read as they are on disk and not marked
+    // loaded, so the next read, on a runtime, starts them (a cut CAN import stays `importing` meanwhile)
+    let runtime = tokio::runtime::Handle::try_current().is_ok();
     let now = app.now();
     {
         let mut st = all.lock();
@@ -586,7 +596,8 @@ fn load(app: &AppState, all: &Imports) -> ApiResult<()> {
                 }
             };
             match j.status.as_str() {
-                "checking" => again.push(j.id.clone()),
+                "checking" if runtime => again.push(j.id.clone()),
+                "importing" if j.is_can() && engine.is_some() && !runtime => {}
                 // a CAN import starts again by itself (it skips the logs it stored), a few times at most
                 "importing" if j.is_can() && engine.is_some() => {
                     j.resumes += 1;
@@ -627,18 +638,45 @@ fn load(app: &AppState, all: &Imports) -> ApiResult<()> {
             st.jobs.insert(j.id.clone(), j);
         }
         st.unreadable = unreadable;
-        st.loaded = true;
+        st.loaded = runtime;
     }
+    // (each started on its own: one that can't start fails, which gives the slot back, and the rest still start)
     for id in again {
-        spawn_check(app, &id)?;
+        if let Err(x) = spawn_check(app, &id) {
+            restart_failed(app, all, &id, "check", &x.message);
+        }
     }
     if let Some(e) = engine {
         for id in resume {
             let Some(j) = all.lock().jobs.get(&id).cloned() else { continue };
-            start_can(app, all, e.clone(), j)?;
+            if let Err(x) = start_can(app, all, e.clone(), j) {
+                restart_failed(app, all, &id, "import", &x.message);
+            }
         }
     }
     Ok(())
+}
+
+/// A check or a CAN import cut off by a restart could not start again (`what` it was, the error): `failed`
+/// (`resume_failed`) in memory at once, so it holds the import slot no longer, and saved if it can be (if not, the next
+/// start reads it cut off again and tries again).
+fn restart_failed(app: &AppState, all: &Imports, id: &str, what: &str, error: &str) {
+    tracing::warn!("import {id}: its {what} could not start again after the restart: {error}");
+    let now = app.now();
+    let mut st = all.lock();
+    st.live.remove(id);
+    let Some(j) = st.jobs.get_mut(id) else { return };
+    j.fail(
+        now,
+        "resume_failed",
+        format!(
+            "The server stopped during this {what} and could not start it again ({error}). What it stored is kept: \
+             start a new import of the same file."
+        ),
+    );
+    if let Err(e) = save(app, j) {
+        tracing::warn!("import {id}: {}", e.message);
+    }
 }
 
 /// A job by id (`404 no_such_import`).
@@ -1873,6 +1911,10 @@ async fn start(
 /// Pass 2 of a CAN export: each log checked, stored and judged as an upload is (a run started again skips what an
 /// earlier one stored).
 fn start_can(app: &AppState, all: &Imports, e: Arc<Engine>, mut j: Job) -> ApiResult<(Value, String)> {
+    let all2 = imports(app)?;
+    if all.fail_starts.load(Ordering::SeqCst) {
+        return Err(ApiError::server("saving the import: refused for the test"));
+    }
     j.status = "importing".into();
     j.pass = 2;
     j.error = None;
@@ -1885,7 +1927,7 @@ fn start_can(app: &AppState, all: &Imports, e: Arc<Engine>, mut j: Job) -> ApiRe
         st.live.insert(j.id.clone(), live.clone());
     }
     tracing::info!("import {}: CAN import started (resumed {} times)", j.id, j.resumes);
-    let (app2, id2, all2) = (app.clone(), j.id.clone(), imports(app)?);
+    let (app2, id2) = (app.clone(), j.id.clone());
     spawn_watchdog(app, &all2, &j.id);
     tokio::task::spawn_blocking(move || {
         let gate = all2.gate.get().cloned();
@@ -1954,10 +1996,7 @@ fn spawn_watchdog(app: &AppState, all: &Arc<Imports>, id: &str) {
 /// One look of the watchdog at the running CAN import `id`: moved on since the last look (an entry read, a log
 /// stored, one of its logs taken by the engine), noted (`progress_ms`, the server's clock, shown); not for
 /// [`STALL_MS`], it is told to stop and fails (`stalled`), which gives the import slot back at once (its thread ends
-/// at its next step). Not for [`STALL_MS`] means both by the server's clock and by the looks since it last moved
-/// ([`STALL_LOOKS`], each a [`WATCH_EVERY`] apart on the monotonic clock): the wall clock jumps (WSL2 sets it right
-/// in steps after the host slept), and a jump alone must never fail a run in a quiet wait. `false` once it no longer
-/// runs.
+/// at its next step). Not for [`STALL_MS`] is told by [`stalled`]. `false` once it no longer runs.
 fn watch_once(app: &AppState, all: &Imports, id: &str) -> bool {
     let now = app.now();
     let mut st = all.lock();
@@ -1975,12 +2014,14 @@ fn watch_once(app: &AppState, all: &Imports, id: &str) -> bool {
     }
     let looks = l.quiet_looks.fetch_add(1, Ordering::Relaxed) + 1;
     let since = l.progress_ms.load(Ordering::Relaxed);
-    if now.saturating_sub(since) < STALL_MS || looks < STALL_LOOKS {
+    let every_ms = all.watch_every().as_millis() as u64;
+    if !stalled(looks, every_ms, now, since) {
         return true;
     }
     let Some(j) = st.jobs.get_mut(id).filter(|j| j.status == "importing") else { return false };
     let phase = p.phase().as_str();
-    tracing::warn!("import {id}: no progress for {} s ({phase}), stopped as stalled", (now - since) / 1000);
+    let quiet_s = now.saturating_sub(since).max(looks.saturating_mul(every_ms)) / 1000;
+    tracing::warn!("import {id}: no progress for {quiet_s} s ({phase}), stopped as stalled");
     l.stop.store(true, Ordering::Relaxed);
     j.fail(
         now,
@@ -1996,6 +2037,16 @@ fn watch_once(app: &AppState, all: &Imports, id: &str) -> bool {
         tracing::warn!("import {id}: {}", e.message);
     }
     false
+}
+
+/// Whether a run the watchdog saw not move on for `looks` looks in a row (each `every_ms` apart on the monotonic
+/// clock), last moved at `since` by the server's clock, which reads `now`, is stalled: at least [`STALL_LOOKS`] looks,
+/// and [`STALL_MS`] gone by the looks themselves or by the server's clock. The looks decide at the watchdog's own pace
+/// ([`WATCH_EVERY`], [`STALL_LOOKS`] of which make [`STALL_MS`]): the wall clock jumps (WSL2 sets it right in steps
+/// after the host slept), and a jump forward alone never fails a run in a quiet wait, nor does one back delay it. Only
+/// a test's faster looks leave the server's clock to decide.
+fn stalled(looks: u64, every_ms: u64, now: u64, since: u64) -> bool {
+    looks >= STALL_LOOKS && (looks.saturating_mul(every_ms) >= STALL_MS || now.saturating_sub(since) >= STALL_MS)
 }
 
 /// Whether an admin may know of a lot: it came off and went to no car the admin does not see (an admin limited to some
@@ -2670,7 +2721,7 @@ fn newest_wins(sets: Vec<Vec<model::Drive>>) -> Vec<model::Drive> {
 
 #[cfg(test)]
 mod replay_tests {
-    use super::newest_wins;
+    use super::{STALL_LOOKS, STALL_MS, WATCH_EVERY, newest_wins, stalled};
     use model::Source;
 
     fn d(id: u64, start: u64, end: u64, source: Source) -> model::Drive {
@@ -2715,5 +2766,20 @@ mod replay_tests {
             vec![d(1, 1100, 1900, tm), d(2, 1000, 1500, tm), d(3, 8000, 9000, tm), d(4, 1500, 1800, Source::Teslafi)];
         let got: Vec<u64> = newest_wins(vec![newer, older]).iter().map(|x| x.id).collect();
         assert_eq!(got, [2, 9, 3, 4], "the older drive 1 is the newer drive 2's; ids once; another site's stays");
+    }
+
+    #[test]
+    fn a_stall_is_counted_by_the_watchdogs_looks_whatever_the_clock_does() {
+        let every = WATCH_EVERY.as_millis() as u64;
+        let t = 1_000_000_000;
+        // the looks short of a stall: not stalled, even with the clock jumped far forward
+        assert!(!stalled(STALL_LOOKS - 1, every, t + 10 * STALL_MS, t));
+        // the looks enough: stalled, with the clock where it should be, jumped back past `since`, or not moved at all
+        assert!(stalled(STALL_LOOKS, every, t + STALL_MS, t));
+        assert!(stalled(STALL_LOOKS, every, t - 3_600_000, t));
+        assert!(stalled(STALL_LOOKS, every, t, t));
+        // a test's fast looks: the server's clock decides
+        assert!(!stalled(STALL_LOOKS * 10, 10, t + STALL_MS - 60_000, t));
+        assert!(stalled(STALL_LOOKS * 10, 10, t + STALL_MS, t));
     }
 }

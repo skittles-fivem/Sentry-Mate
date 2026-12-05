@@ -351,6 +351,35 @@ async fn a_can_import_cut_again_and_again_fails_and_gives_its_place_back() {
     drop(pause);
 }
 
+/// A CAN import cut by a restart whose run can't start again (its job can't be saved, as with a full disk) is not left
+/// `importing` with no run, holding the slot until the next restart: it fails (`resume_failed`) and the next import may
+/// start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_can_import_that_cant_start_again_after_a_restart_fails_and_gives_its_place_back() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let (zip, _) = export(2, None);
+    let id = upload(&mut admin, "can-made-up.zip", &zip, 1 << 20).await;
+    wait_for(&mut admin, &id, "ready").await;
+    let pause = k.gate.pause(Duration::from_secs(5)).unwrap();
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    at_the_gate(&mut admin, &id).await;
+    k.imports.fail_starts_for_tests(true);
+    restart(&k).await;
+    let j = admin.get(&format!("/api/v1/imports/{id}")).await.json();
+    k.imports.fail_starts_for_tests(false);
+    assert_eq!(j["status"], "failed", "{j}");
+    assert_eq!(j["error"]["code"], "resume_failed", "{j}");
+    assert_eq!(k.imports.running(), 0, "no run");
+    let r = admin.post("/api/v1/imports", json!({ "name": "next.zip", "bytes_total": 10 })).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    // saved failed: a later start reads it failed, not cut off
+    restart(&k).await;
+    assert_eq!(admin.get(&format!("/api/v1/imports/{id}")).await.json()["status"], "failed");
+    drop(pause);
+}
+
 /// A run that moves on no further (here: the writes paused for good) is stopped by the watchdog once nothing moved for
 /// STALL_MS by the server's clock, fails (`stalled`) and gives the import slot back. The clock is the test's, moved on
 /// by hand: no real wait.
