@@ -29,6 +29,7 @@ FULL_REBUILD = ("none", "running", "failed", "offered", "planned", "paused", "sw
                 "switch-failed")
 HEALTH_TEST = ("none", "done", "ongoing")
 GPS_FIT = ("none", "disagree", "running", "done", "history")
+CAN_IMPORT = ("none", "running")
 ALLOCATOR = ("glibc", "other")
 TESLAMATE_TROUBLE = ("none", "connection_refused", "auth_failed", "pin_mismatch", "quiet", "catchup_failed")
 
@@ -68,6 +69,7 @@ class Config:
     provisional: bool = False
     car_pictures: str = "some"
     live_now: str = "none"
+    can_import: str = "none"
     allocator: str = "glibc"
 
 
@@ -109,6 +111,9 @@ def parse_args(argv=None) -> Config:
                     help="every featured car's positions from one input are out of step (Data health's "
                          "gps_inputs_disagree, with Find GPS layout for admins), and its GPS layout fit: not run "
                          "(disagree), under way and never ending (running), or done with a layout found (done), or four finished runs with one applied (history)")
+    ap.add_argument("--can-import", choices=CAN_IMPORT, default="none",
+                    help="a CAN export's import under way from the start (running): resumed once after a restart, "
+                         "waiting for the engine, and never ending; it holds the one import slot")
     ap.add_argument("--allocator", choices=ALLOCATOR, default="glibc",
                     help="the allocator /system/health reports: glibc (its memory figures) or other (a build "
                          "without them: every figure null)")
@@ -196,7 +201,7 @@ def parse_args(argv=None) -> Config:
                   release_check=a.release_check, teslamate_trouble=a.teslamate_trouble,
                   full_rebuild=a.full_rebuild, drives=a.drives, health_test=a.health_test,
                   now_scene=a.now_scene, pack_bricks=a.pack_bricks, provisional=a.provisional,
-                  car_pictures=a.car_pictures, live_now=a.live_now,
+                  car_pictures=a.car_pictures, live_now=a.live_now, can_import=a.can_import,
                   allocator=a.allocator)
 
 

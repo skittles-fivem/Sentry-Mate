@@ -144,6 +144,10 @@ def _advance(req, j):
     """Move a job along the virtual clock."""
     with req.store.lock:
         now = req.now
+        if j.get("_seeded") and j.get("kind") == KIND_CAN and j.get("report") is None:
+            j["report"] = can_report(req, imported=j["status"] == "done")
+        if j.get("_held"):
+            return  # the import under way from the start (--can-import running): it stays where it is
         if j["status"] == "checking" and now >= j["_check_done_ms"] and j.get("_fail"):
             kind, code, message = j["_fail"]
             j.update(kind=kind, status="failed", finished_ms=j["_check_done_ms"],
@@ -185,6 +189,36 @@ def _advance(req, j):
         if j["status"] == "importing":
             f = (now - j["_import_start_ms"]) / IMPORT_MS
             j["bytes_read"] = int(j["bytes_total"] * max(0.0, min(1.0, f)))
+            if j.get("kind") == KIND_CAN:
+                _can_run(j, now, f)
+        if j["status"] != "importing":
+            j.update({k: None for k in RUN_FIELDS})
+
+
+# a CAN import's run (null unless one runs)
+RUN_FIELDS = ("phase", "progress_ms", "logs_stored", "logs_pending")
+
+
+def _can_run(j, now, f):
+    """A CAN import's run as the server says it (`phase`, `progress_ms`, `logs_stored`, `logs_pending`), `f` of the
+    way through: the upload opened, its logs stored, a wait part way for the engine to work through what it has, the
+    rest stored, then a wait at the end for the engine to take the last logs it stored."""
+    total = ((j.get("report") or {}).get("logs") or {}).get("to_import") or 0
+    wait_from = j["_import_start_ms"] + IMPORT_MS // 2
+    if f < 0.05:
+        phase, part = "starting", 0.0
+    elif f < 0.5:
+        phase, part = "storing", (f - 0.05) / 0.45 * 0.6
+    elif f < 0.6:
+        phase, part = "waiting_for_engine", 0.6
+    elif f < 0.85:
+        phase, part = "storing", 0.6 + (f - 0.6) / 0.25 * 0.4
+    else:
+        phase, part = "settling", 1.0
+    stored = int(total * part)
+    j.update(phase=phase, logs_stored=stored,
+             progress_ms=wait_from if phase == "waiting_for_engine" else now,
+             logs_pending=max(0, int(stored * (1.0 - f) / 0.15)) if phase == "settling" else None)
 
 
 def _report(req, j, imported):
@@ -244,7 +278,9 @@ def _advance_can(req, j):
                        "no CAN Bridge logs. In Sentry Six Manager use the CAN export bundle; for a TeslaMate backup, "
                        "upload the .sql (or .sql.gz, .sql.xz) itself"})
         return
-    again = any(x.get("kind") == KIND_CAN and x["status"] == "done" for x in req.store.imports.values())
+    # (the seeded CAN imports brought no logs of this made-up zip)
+    again = any(x.get("kind") == KIND_CAN and x["status"] == "done" and not x.get("_seeded")
+                for x in req.store.imports.values())
     j["_again"] = again
     j.update(status="ready", bytes_read=j["bytes_total"], checked_ms=done,
              report=can_report(req, imported=False, again=again))
@@ -281,7 +317,7 @@ def can_report(req, imported, again=False):
     return {"kind": KIND_CAN, "imported": imported,
             "logs": dict(tot, sidecars_added=0, bytes=rows_bytes),
             "refused": {"failed_check": tot["refused"]} if tot["refused"] else {},
-            "refused_logs": refused_list, "cars": rows,
+            "refused_logs": refused_list, "cars": rows, "tables": {},
             "span": {"from_ms": min(r["first_ms"] for r in rows), "to_ms": max(r["last_ms"] for r in rows)},
             "manifest": {"vehicle_key": CAN_KEYS[0][0], "from": None, "to": None, "made_at": None,
                          "logs": CAN_KEYS[0][1]},
@@ -301,6 +337,9 @@ def _file_views(j):
 def view(j):
     out = {k: copy.deepcopy(v) for k, v in j.items() if not k.startswith("_") and k != "cars"}
     out.setdefault("kind", None)
+    out.setdefault("resumes", 0)
+    for k in RUN_FIELDS:
+        out.setdefault(k, None)
     out["files"] = _file_views(j)
     out["moves"] = copy.deepcopy(j.get("moves") or [])
     out["needs_car"] = [copy.deepcopy(h) for h in (j.get("_holds") or {}).values() if h.get("import") == j["id"]]

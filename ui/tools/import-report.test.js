@@ -2,6 +2,10 @@
 // car" says for each car what its own figures say (report.cars[].tables.positions). The same file a second time
 // stores nothing (every poll already imported), and the car's row says so: 0 to import and every poll skipped,
 // never "all imported, none skipped".
+// A CAN export's import says how it runs and ends: one under way (`--can-import running`) what it does now, the logs it
+// stored and that it went on after a restart; one done after a restart that it resumed; one the watchdog stopped
+// that it made no progress for 20 minutes; the list of imports says each in short; on a 390 px phone nothing runs off
+// the side.
 // Run: node --test ui/tools/import-report.test.js. Skipped when Playwright is not installed. Takes about 40 s: the
 // dev server's check and import take their seconds.
 'use strict';
@@ -19,10 +23,10 @@ const REPO_DIR = path.dirname(UI_DIR);
 let playwright = null;
 try { playwright = require('playwright'); } catch { /* not installed: skip */ }
 
-function devServer(pack) {
+function devServer(pack, args = []) {
   return new Promise((resolve, reject) => {
     const child = spawn('python3', [path.join(UI_DIR, 'devserver', 'serve.py'), '--pack', path.join(UI_DIR, 'packs', pack),
-      '--port', '0'], { cwd: REPO_DIR, stdio: ['ignore', 'pipe', 'pipe'] });
+      '--port', '0', ...args], { cwd: REPO_DIR, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '', err = '';
     const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`no dev server in 60 s: ${err}`)); }, 60000);
     child.stderr.on('data', (d) => { err = (err + d).slice(-5000); });
@@ -106,6 +110,68 @@ for (const pack of BUILTIN_PACKS) {
       assert.equal(digits(row.Imported), '0', JSON.stringify(row));
       assert.equal(digits(row.Skipped), String(polls), JSON.stringify(row));
       assert.deepEqual(errors, []);
+    } finally {
+      await browser.close();
+      await server.stop();
+    }
+  });
+
+  test(`${pack}: a CAN import says what it does now, that it resumed after a restart, and that it stopped for no progress`, { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async () => {
+    const server = await devServer(pack, ['--can-import', 'running', '--freeze-clock']);
+    const browser = await playwright.chromium.launch();
+    try {
+      // the text of the Upload and Progress panels and of the list of imports, spaces made plain, and what runs
+      // past the right edge of the page
+      const look = async (context, query = '') => {
+        const page = await context.newPage();
+        const errors = [];
+        page.on('pageerror', (e) => errors.push(e.message));
+        await page.goto(`${server.origin}/settings/import${query}`);
+        await page.waitForFunction(() => document.documentElement.dataset.ready === 'import', null, { timeout: 30000 });
+        const got = await page.evaluate(() => {
+          const w = document.documentElement.clientWidth;
+          const top = document.querySelector('.im-top');
+          const wide = [...top.querySelectorAll('*')].filter((x) => x.getBoundingClientRect().right > w + 0.5)
+            .map((x) => `${x.tagName.toLowerCase()}.${x.className}: ${(x.textContent || '').slice(0, 40)}`);
+          if (document.documentElement.scrollWidth > w) wide.push(`the page is ${document.documentElement.scrollWidth} px wide`);
+          const rows = [...top.querySelectorAll('tbody tr')].map((tr) => tr.textContent.replace(/\s+/g, ' '));
+          const progress = (top.querySelectorAll(':scope > .im-col')[1]?.textContent || '').replace(/\s+/g, ' ');
+          return { text: top.textContent.replace(/\s+/g, ' '), progress, rows, wide };
+        });
+        await page.close();
+        return { ...got, errors };
+      };
+      const desk = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      // the one under way, shown first: waiting for the engine, 812 logs stored, resumed once
+      const now = await look(desk);
+      for (const t of ['can-export-atlas-2026-11.zip', 'Waiting for the server', 'Logs stored', '812', 'Last moved on',
+        'Resumed after a restart.', 'skips the logs it stored before']) assert.ok(now.text.includes(t), `${pack}: under way: ${t}: ${now.text.slice(0, 2000)}`);
+      assert.ok(!now.text.includes('No progress for'), `${pack}: 40 s without a move is not called out`);
+      const rowOf = (rows, name) => rows.find((r) => r.includes(name)) || '';
+      assert.match(rowOf(now.rows, 'can-export-atlas-2026-09.zip'), /Failed\s*Stopped: no progress/, `${pack}: the list: ${now.rows.join(' | ')}`);
+      assert.match(rowOf(now.rows, 'can-export-atlas-2026-08.zip'), /Done\s*Resumed once/, `${pack}: the list`);
+      assert.match(rowOf(now.rows, 'can-export-atlas-2026-11.zip'), /Importing\s*Resumed once/, `${pack}: the list`);
+      assert.deepEqual(now.errors, []);
+      // the one the watchdog stopped
+      const stuck = await look(desk, '?import=im6');
+      assert.ok(stuck.text.includes('Stopped: no progress for 20 minutes'), `${pack}: stopped: ${stuck.text.slice(0, 2000)}`);
+      assert.ok(stuck.text.includes('never holds the one import slot for good'), `${pack}: stopped: why`);
+      assert.ok(stuck.progress && !stuck.progress.includes('Waiting for the server') && !stuck.progress.includes('Resumed after'), `${pack}: stopped: not running, not resumed`);
+      assert.deepEqual(stuck.errors, []);
+      // the one done after a restart
+      const resumed = await look(desk, '?import=im5');
+      assert.ok(resumed.text.includes('Resumed after a restart. It went on by itself and finished.'), `${pack}: resumed: ${resumed.text.slice(0, 2000)}`);
+      assert.ok(resumed.progress && !resumed.progress.includes('Logs stored'), `${pack}: resumed: no run figures once done`);
+      assert.deepEqual(resumed.errors, []);
+      await desk.close();
+      // on a phone (390 px)
+      const phone = await browser.newContext({ ...playwright.devices['iPhone 13'] });
+      for (const q of ['', '?import=im6']) {
+        const ph = await look(phone, q);
+        assert.deepEqual(ph.wide, [], `${pack}: phone ${q}: nothing runs off the side`);
+        assert.deepEqual(ph.errors, []);
+      }
+      await phone.close();
     } finally {
       await browser.close();
       await server.stop();

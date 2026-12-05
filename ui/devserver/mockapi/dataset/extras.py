@@ -225,6 +225,44 @@ def imports(now, h=None):
     }
 
 
+# the server's own words for a CAN import stopped by its watchdog (`crates/web/src/resources/imports.rs`)
+STALLED_MESSAGE = ("The import did not move on for over 20 minutes (it was waiting for engine), so it was stopped. The "
+                   "logs it stored are kept: start a new import of the same file to import the rest.")
+
+
+def _can_job(jid, name, status, t0, took_ms, **more):
+    size = 590_000_000
+    job = {"id": jid, "name": name, "compression": "zip", "kind": "sentry_manager_can", "status": status, "pass": 2,
+           "bytes_read": size, "bytes_total": size, "uploaded_bytes": size, "started_ms": t0,
+           "checked_ms": t0 + 2 * MIN, "finished_ms": t0 + took_ms if took_ms else None, "error": None,
+           "cars": [], "report": None, "resumes": 0, "_seeded": True}
+    job.update(more)
+    return job
+
+
+def can_imports(before_ms):
+    """Two CAN exports imported before `before_ms` (their reports are made on the first read): one that a restart cut
+    off and that went on by itself to the end (`resumes` 1), and one that the watchdog stopped as stuck while it waited
+    for the engine (`stalled`). Made-up names and figures."""
+    t1, t2 = before_ms - 6 * DAY, before_ms - 3 * DAY
+    return {
+        "im5": _can_job("im5", "can-export-atlas-2026-08.zip", "done", t1, 95 * MIN, resumes=1),
+        "im6": _can_job("im6", "can-export-atlas-2026-09.zip", "failed", t2, 64 * MIN,
+                        error={"code": "stalled", "message": STALLED_MESSAGE}),
+    }
+
+
+def can_import_running(now):
+    """A CAN export's import under way (`--can-import running`): a restart cut it off once and it went on by itself;
+    it waits now for the engine to work through what it has, 812 logs stored, last moved on 40 s ago. It never ends."""
+    t0 = now - 25 * MIN
+    job = _can_job("im7", "can-export-atlas-2026-11.zip", "importing", t0, None, resumes=1,
+                   phase="waiting_for_engine", progress_ms=now - 40_000, logs_stored=812, logs_pending=None,
+                   _held=True)
+    job["bytes_read"] = int(job["bytes_total"] * 0.55)
+    return {"im7": job}
+
+
 def teslafi_rehomed(now):
     """A TeslaFi import an older server matched by the old rule (rows without a VIN went to the one car with a VIN):
     older than the TeslaMate import (so the page shows that one first). The check of its kept files moved a sold car's rows off Comet (c1) to Maple (c2), the car of their name whose

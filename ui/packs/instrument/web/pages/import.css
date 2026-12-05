@@ -73,6 +73,12 @@
 .im-st--danger { color: var(--danger-ink); }
 .im-restart { display: flex; gap: round(0.5rem, var(--e)); align-items: flex-start; margin-top: round(1rem, var(--e)); }
 .im-restart .ico { flex: none; margin-top: round(0.1875rem, var(--e)); }
+/* a CAN import's run: what it does now, its logs stored, the restarts it went on after */
+.im-can-run { display: flex; flex-direction: column; gap: round(0.5rem, var(--e)); margin-top: round(1rem, var(--e)); padding-top: round(0.875rem, var(--e)); border-top: 1px solid var(--line); }
+.im-can-run p { margin: 0; }
+.im-can-run .kv dd { white-space: normal; overflow-wrap: anywhere; min-width: 0; }
+.im-resumed { display: flex; gap: round(0.375rem, var(--e)); align-items: flex-start; }
+.im-resumed .ico { flex: none; margin-top: round(0.1875rem, var(--e)); }
 
 /* matching */
 .im-car { gap: round(0.375rem, var(--e)); flex-wrap: nowrap; }

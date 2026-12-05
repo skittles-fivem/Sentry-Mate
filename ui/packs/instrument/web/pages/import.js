@@ -15,7 +15,10 @@
 // Progress: the job shown follows `job` events of kind import with its id (live events, polling only while the
 // live stream is down: then, while it is being checked or imported, or uploaded from another tab, the page reads
 // that one job again every few seconds, and stops as soon as it is ready, done or failed). Its figures change in
-// place; the rest of the page is drawn again only when the job's state changes.
+// place; the rest of the page is drawn again only when the job's state changes. A CAN import under way says what it
+// does now (`phase`), the logs it stored and when it last moved on; one that went on by itself after a restart says
+// so (`resumes`), and one that ended early says how in one line (stopped for no progress, too many restarts, gave
+// way to the server's own work).
 
 import { h, replace, setVars } from '../shared/dom.js';
 import { buildUrl, preferredCar } from '../shared/state.js';
@@ -156,7 +159,46 @@ const FAILURES = {
   not_a_teslafi_export: 'No TeslaFi data is in this upload. In TeslaFi, Settings, Account, Advanced, "Download TeslaFi Data" gives one CSV per month: upload one, or several in a .zip.',
   teslafi_summary: 'This is TeslaFi\'s list of drives or charges (one row per drive, no positions), which cannot rebuild the history. Upload the monthly data download instead (Settings, Account, Advanced, "Download TeslaFi Data").',
   stopped: 'The import was stopped. Logs stored before it stopped stay; start it again to import the rest.',
+  stalled: 'The server stops a CAN import that makes no progress for that long (no log read, stored or taken in), so it never holds the one import slot for good.',
+  too_many_interruptions: 'The server restarted during this import again and again. It goes on by itself after a restart up to 3 times; after that it stops, so a file that keeps the server from running is not tried for ever.',
+  engine_busy: 'It gave way to the server\'s own work: the server had too much waiting to be decoded for too long, so the import stopped to let it catch up.',
+  writes_paused: 'It gave way: the data folder\'s writes stayed paused (compaction, a backup or a move) for too long.',
+  resume_failed: 'The server could not start it again after a restart (for example its record could not be saved: the disk may be full).',
+  abandoned: 'It was left unfinished for 2 hours, so a new import took its place. Its upload is kept until you discard it.',
 };
+// a CAN import's end in one line, where it is more than "failed" (the header of the box that says why)
+function endHead(j) {
+  const code = j.error?.code;
+  const mins = Number(/over (\d+) minutes/.exec(j.error?.message || '')?.[1]) || 20;
+  switch (code) {
+    case 'stalled': return `Stopped: no progress for ${mins} minutes`;
+    case 'too_many_interruptions': return j.resumes > 1 ? `Stopped: the server restarted ${num(j.resumes)} times during it` : 'Stopped: the server restarted during it too often';
+    case 'engine_busy': return 'Gave way: the server was too busy';
+    case 'writes_paused': return 'Gave way: writes were paused too long';
+    case 'resume_failed': return 'Could not go on after a restart';
+    case 'abandoned': return 'Left unfinished';
+    default: return null;
+  }
+}
+// the same, short, for the list of imports
+const END_SHORT = { stalled: 'Stopped: no progress', too_many_interruptions: 'Stopped: restarts', engine_busy: 'Gave way', writes_paused: 'Gave way', resume_failed: 'Could not go on', abandoned: 'Left unfinished' };
+// what a CAN import under way does now (`phase`), in words
+const PHASES = {
+  starting: ['Starting', 'Opening the uploaded zip.'],
+  storing: ['Storing logs', 'Each log is stored and checked as if the CAN Bridge had uploaded it.'],
+  waiting_for_engine: ['Waiting for the server', 'The server has many logs to decode, so the import waits for it to catch up before it stores more. It goes on by itself.'],
+  waiting_for_gate: ['Waiting: writes paused', 'The data folder\'s writes are paused for a moment (compaction, a backup or a move). It goes on by itself once they are back.'],
+  settling: ['Finishing', 'Every log is stored; the server is taking in the last of them.'],
+  ended: ['Finishing', 'Every log is stored.'],
+};
+// "Resumed after a restart", "Resumed after 2 restarts"
+const resumedText = (n) => (n === 1 ? 'Resumed after a restart' : `Resumed after ${num(n)} restarts`);
+// the line under an import's state in the list: how a CAN import ended, or the restarts it went on after
+function stateSub(j) {
+  if (j.status === 'failed' && END_SHORT[j.error?.code]) return END_SHORT[j.error.code];
+  if (isCan(j) && j.resumes > 0 && j.status !== 'failed') return j.resumes === 1 ? 'Resumed once' : `Resumed ${num(j.resumes)} times`;
+  return null;
+}
 
 // a refused Start, in words
 function startWords(e) {
@@ -472,10 +514,16 @@ export async function mount(ctx) {
     // what failed, in words
     if (j && j.status === 'failed') {
       const code = j.error?.code;
-      replace(failBox, h('p', { class: 'im-fail-head' }, icon('warn', 'ico--sm'), j.checked_ms ? 'The import failed' : 'The check found a problem'),
+      replace(failBox, h('p', { class: 'im-fail-head' }, icon('warn', 'ico--sm'), endHead(j) || (j.checked_ms ? 'The import failed' : 'The check found a problem')),
         h('p', null, FAILURES[code] || j.error?.message || 'The server gave no reason.'),
         FAILURES[code] && j.error?.message ? h('p', { class: 'setting-note' }, 'The server says: ', j.error.message) : null,
         h('p', { class: 'setting-note' }, isCan(j) && j.checked_ms ? 'Logs stored before it stopped stay, checked and signed. Start a new import of the same zip to bring the rest: what is here is skipped.' : 'Nothing from this file was stored. Discard it, then upload a good file.'));
+      failBox.hidden = false;
+    } else if (j && j.status === 'ready' && j.error?.code === 'interrupted') {
+      // a TeslaMate or TeslaFi import a restart cut off: back to ready, to be started again by hand
+      replace(failBox, h('p', { class: 'im-fail-head' }, icon('warn', 'ico--sm'), 'Cut off by a restart'),
+        h('p', null, isCan(j) ? 'The server stopped during the import. Start it again: the logs it stored are skipped, the rest are imported.'
+          : 'The server stopped during the import. Start it again: what it stored is replaced, not doubled.'));
       failBox.hidden = false;
     } else { failBox.hidden = true; replace(failBox); }
     parts.push(failBox);
@@ -539,7 +587,29 @@ export async function mount(ctx) {
         stageRow('Upload', jobFiles(j).length > 1 ? `The ${num(jobFiles(j).length)} files go to the server in chunks.` : 'The file goes to the server in chunks.', up1, up1 === 'done' ? `${bytes(j.bytes_total)} uploaded` : null, up1 === 'now' ? pct(uploadedOf(j), j.bytes_total) : null),
         stageRow('Check (pass 1)', isCan(j) ? 'Every log is read and its signature checked; nothing is stored.' : 'Every row is read and checked; nothing is stored.', ck, read(ck) || (ck === 'done' ? `Checked ${j.checked_ms ? dateTime(j.checked_ms, tz) : ''}` : null), ck === 'now' ? pct(j.bytes_read, j.bytes_total) : null),
         stageRow('Import (pass 2)', isCan(j) ? 'The logs are stored and checked as uploads are, then decoded into drives and charges.' : 'The rows are stored and the timeline is built again for the matched cars.', im, read(im) || (im === 'done' ? `Done ${dateTime(j.finished_ms, tz)}` : im === 'skipped' ? 'Not run: the check failed.' : null), im === 'now' ? pct(j.bytes_read, j.bytes_total) : null)),
+      canRun(j),
       restartNote()]);
+  }
+  // a CAN import's run: what it does now, the logs it stored, when it last moved on, and the restarts it went on after
+  function canRun(j) {
+    if (!isCan(j)) return null;
+    const running = j.status === 'importing' && j.phase != null;
+    const resumed = j.resumes > 0 && j.error?.code !== 'too_many_interruptions';
+    if (!running && !resumed) return null;
+    const ph = PHASES[j.phase] || [String(j.phase).replace(/_/g, ' '), ''];
+    const quiet = running && j.progress_ms != null ? ctx.api.now() - j.progress_ms : null;
+    return h('div', { class: 'im-can-run' },
+      running ? kv([
+        ['Now', h('span', { class: j.phase.startsWith('waiting') ? 'warn' : null }, ph[0]), { icon: 'pulse' }],
+        ['Logs stored', j.logs_stored == null ? DASH : `${num(j.logs_stored)}${j.logs_pending ? `, ${num(j.logs_pending)} still to be taken in` : ''}`, { icon: 'logs' }],
+        ['Last moved on', j.progress_ms != null ? agoEl(j.progress_ms, tz) : DASH, { icon: 'clock' }],
+      ]) : null,
+      running && ph[1] ? h('p', { class: 'setting-note' }, ph[1]) : null,
+      // the watchdog stops one that makes no progress for 20 minutes: said once it has been quiet for 5
+      quiet != null && quiet >= 5 * 60_000 ? h('p', { class: 'setting-note warn' }, `No progress for ${dur(quiet)}. The server stops an import after 20 minutes without any.`) : null,
+      resumed ? h('p', { class: 'note im-resumed' }, icon('reset', 'ico--sm'),
+        h('span', null, h('b', null, `${resumedText(j.resumes)}.`), running ? ' It went on by itself and skips the logs it stored before. After 3 restarts it stops.'
+          : j.status === 'done' ? ' It went on by itself and finished.' : ' It went on by itself.')) : null);
   }
   const progressPanel = panel({ title: 'Progress', icon: 'pulse', side: h('span', { class: 'im-age' }) }, progBox);
 
@@ -1030,7 +1100,7 @@ export async function mount(ctx) {
     rowHref: (j) => buildUrl('import', { query: { import: j.id } }),
     columns: [
       { key: 'name', label: 'File', sort: true, render: (j) => h('span', { class: 'row im-car' }, h('span', { class: 'mono im-name' }, j.name), j.id === S.job?.id ? tag('shown above', 'live') : null), csv: (j) => j.name },
-      { key: 'status', label: 'State', sort: true, render: (j) => h('span', { class: ['im-st', `im-st--${STATUS[j.status]?.tone || 'plain'}`] }, STATUS[j.status]?.label || j.status), csv: { label: 'State', value: (j) => STATUS[j.status]?.label || j.status } },
+      { key: 'status', label: 'State', sort: true, render: (j) => { const st = h('span', { class: ['im-st', `im-st--${STATUS[j.status]?.tone || 'plain'}`] }, STATUS[j.status]?.label || j.status); return stateSub(j) ? h('span', { class: 'cell-text' }, st, h('span', { class: 'sub' }, stateSub(j))) : st; }, csv: { label: 'State', value: (j) => [STATUS[j.status]?.label || j.status, stateSub(j)].filter(Boolean).join(': ') } },
       { key: 'bytes_total', label: 'Size', num: true, sort: true, render: (j) => bytes(j.bytes_total), csv: { label: 'Size (bytes)', value: (j) => j.bytes_total } },
       { key: 'started_ms', label: 'Started', sort: true, render: (j) => dateTime(j.started_ms, tz), csv: { label: `Started (ISO 8601, ${tz})`, value: (j) => toIsoZoned(j.started_ms, tz) } },
       { key: 'finished_ms', label: 'Finished', sort: true, render: (j) => (j.finished_ms ? agoEl(j.finished_ms, tz) : h('span', { class: 'faint' }, UNFINISHED.includes(j.status) ? 'not yet' : DASH)), csv: { label: `Finished (ISO 8601, ${tz}; empty if not yet)`, value: (j) => toIsoZoned(j.finished_ms, tz) } },

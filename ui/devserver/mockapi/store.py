@@ -167,6 +167,11 @@ class Store:
             for j in jobs.values():
                 j["_holds"] = self.holds
             self.imports.update(jobs)
+        if self.imports:
+            # two CAN exports imported before c3's TeslaMate backup: one resumed after a restart, one stopped as stuck
+            self.imports.update(extras.can_imports(self.imports["im1"]["started_ms"]))
+        if getattr(cfg, "can_import", "none") == "running":
+            self.imports.update(extras.can_import_running(now))
         self.storage = extras.storage(now)
         self.compaction = None  # the compaction's state, made on the first read (resources/system.py)
         from .resources import moving

@@ -9,7 +9,7 @@ import io
 import os
 import zipfile
 
-from .helpers import ServerCase
+from .helpers import NOW, ServerCase
 
 
 def chunk(data, offset, total, sha=None):
@@ -21,7 +21,7 @@ def chunk(data, offset, total, sha=None):
 class Imports(ServerCase):
     def test_1_seeded_import_matches_history(self):
         items = self.c.get("/api/v1/imports")["items"]
-        self.assertEqual([x["id"] for x in items], ["im1", "im4", "im3", "im2"])
+        self.assertEqual([x["id"] for x in items], ["im1", "im6", "im5", "im4", "im3", "im2"])
         im = self.c.get("/api/v1/imports/im1")
         self.assertEqual(im["status"], "done")
         tm = self.c.get("/api/v1/cars/c3/totals?source=teslamate")
@@ -102,7 +102,8 @@ class Imports(ServerCase):
         self.assertEqual(rep["tables"]["cars"]["imported"], 1)
         self.assertEqual([x["tm_car"] for x in rep["cars"]], [1])  # the left-out car is not in the report
         self.assertEqual([x["match"] for x in c.get(f"{url}/cars")["items"]], ["c3", "leave_out"])  # still matchable
-        self.assertEqual([x["id"] for x in c.get("/api/v1/imports")["items"]], [jid, "im1", "im4", "im3", "im2"])
+        self.assertEqual([x["id"] for x in c.get("/api/v1/imports")["items"]],
+                         [jid, "im1", "im6", "im5", "im4", "im3", "im2"])
         actions = [x["action"] for x in c.get("/api/v1/audit?limit=20")["items"]]
         for want in ("import-created", "import-uploaded", "import-cars", "import-started"):
             self.assertIn(want, actions)
@@ -144,10 +145,26 @@ class Imports(ServerCase):
         self.assertEqual(len(rep["refused_logs"]), lg["refused"])
         self.assertEqual([x["status"] for x in rep["cars"]], ["car", "new_key"])
         self.assertEqual(c.get(f"{url}/cars")["items"], [])
+        self.assertEqual((ready["resumes"], ready["phase"], ready["logs_stored"]), (0, None, None))
         c.json("POST", f"{url}/start")
-        self.server.app.clock.advance(12_500)
+        # its run as the server says it: storing, a wait for the engine part way (no move), the wait at the end
+        seen = []
+        for _ in range(12):
+            self.server.app.clock.advance(1_000)
+            d = c.get(url)
+            if d["status"] != "importing":
+                break
+            seen.append(d["phase"])
+            self.assertIsInstance(d["logs_stored"], int)
+            self.assertIsInstance(d["progress_ms"], int)
+            self.assertEqual(d["logs_pending"] is not None, d["phase"] == "settling", d)
+        self.assertLess(seen.index("storing"), seen.index("waiting_for_engine"))
+        self.assertLess(seen.index("waiting_for_engine"), seen.index("settling"))
+        self.server.app.clock.advance(1_500)
         done = c.get(url)
         self.assertEqual(done["status"], "done")
+        self.assertEqual((done["phase"], done["progress_ms"], done["logs_stored"], done["logs_pending"]),
+                         (None, None, None, None))
         lg = done["report"]["logs"]
         self.assertTrue(done["report"]["imported"])
         self.assertEqual(lg["read"], lg["imported"] + lg["already_here"] + lg["refused"])
@@ -464,3 +481,36 @@ class ImportHolds(ServerCase):
         rest = [h["hold"] for h in holds if h["import"] == "im4"]
         out = c.json("POST", "/api/v1/import-holds", {"holds": rest, "match": "ignore"})
         self.assertEqual(({h["status"] for h in out["holds"]}, out["move"]), ({"ignored"}, None))
+
+
+class CanImportEnds(ServerCase):
+    """The seeded CAN imports: one a restart cut off that went on by itself to the end, one the watchdog stopped as
+    stuck; neither holds the import slot, and a new CAN export is not taken as one imported before."""
+
+    def test_resumed_and_stalled(self):
+        c = self.c
+        done = c.get("/api/v1/imports/im5")
+        self.assertEqual((done["kind"], done["status"], done["resumes"], done["phase"]),
+                         ("sentry_manager_can", "done", 1, None))
+        self.assertTrue(done["report"]["imported"])
+        stuck = c.get("/api/v1/imports/im6")
+        self.assertEqual((stuck["status"], stuck["error"]["code"], stuck["resumes"]), ("failed", "stalled", 0))
+        self.assertIn("20 minutes", stuck["error"]["message"])
+        self.assertFalse(c.get("/api/v1/setup/status")["import_running"])
+
+
+class CanImportRunning(ServerCase):
+    """--can-import running: a CAN import under way from the start, resumed once, waiting for the engine."""
+    server_args = {"can_import": "running"}
+
+    def test_running(self):
+        c = self.c
+        items = c.get("/api/v1/imports")["items"]
+        self.assertEqual(items[0]["id"], "im7")
+        j = c.get("/api/v1/imports/im7")
+        self.assertEqual((j["status"], j["resumes"], j["phase"], j["logs_stored"], j["logs_pending"]),
+                         ("importing", 1, "waiting_for_engine", 812, None))
+        self.assertEqual(j["progress_ms"], NOW - 40_000)
+        self.server.app.clock.advance(60_000)
+        self.assertEqual(c.get("/api/v1/imports/im7")["status"], "importing")  # it never ends
+        c.error("POST", "/api/v1/imports", 409, "import_running", body={"name": "x.sql", "bytes_total": 10})
