@@ -1431,7 +1431,17 @@ fn a_planned_full_rebuild_can_be_started_now_put_off_or_paused() {
         assert_eq!(runs.len(), 1);
         let codes: Vec<&str> = runs[0].causes.iter().map(|c| c.code.as_str()).collect();
         assert_eq!(codes.last(), Some(&"owner"), "{:?}", runs[0].causes);
-        assert_eq!(runs[0].causes[0].link.as_deref(), Some("docs/rebuilds.md#rules-3"));
+        // the plan's reason comes first: the first change after the car's "decode-3.rules-2" (the decoder's before
+        // the rules', each oldest first), whichever bumps this server has had since
+        let first = engine::versions::BUMPS
+            .iter()
+            .find(|b| match b.part {
+                engine::versions::Part::Decode => b.version > 3,
+                engine::versions::Part::Rules => b.version > 2,
+                engine::versions::Part::Trust => false,
+            })
+            .expect("a bump since decode-3.rules-2");
+        assert_eq!(runs[0].causes[0].link, Some(format!("{}#{}", engine::versions::CHANGES_DOC, first.anchor())));
     });
 }
 
