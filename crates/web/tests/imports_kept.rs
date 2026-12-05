@@ -509,3 +509,46 @@ async fn a_repair_once_the_web_state_is_gone_writes_nothing_and_says_stopped_not
     assert!(report.lost.is_empty(), "rows said lost: {:?}", report.lost);
     drop(kept_dir);
 }
+
+/// The imports' jobs not all read (a job's file there and damaged, the imports' folder that can't be listed): the
+/// replay says it can't look (`None`), never that the imports hold nothing, which would have a repair write the table
+/// without their rows and say them lost. Once the folder reads again, the jobs are read again (a failed read is not
+/// taken for the list) and the drives come back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replay_whose_imports_jobs_cant_all_be_read_says_it_cant_look_rather_than_nothing() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let id = upload(&mut admin, "made-up-backup.sql", &made_up_dump()).await;
+    wait_for(&mut admin, &id, "ready").await;
+    import(&mut admin, &id).await;
+    let car = engine::query::all_cars(&k.engine).unwrap()[0];
+    let replay = web::resources::imports::replay(&k.s.app);
+    let read = |car: CarId| {
+        let (r, e) = (replay.clone(), k.engine.clone());
+        async move { tokio::task::spawn_blocking(move || r.drives(&e, car)).await.unwrap() }
+    };
+    let stored = read(car).await.expect("the replay looked").drives.len();
+    assert!(stored > 0);
+
+    // a job's file damaged (the upload kept), read again as at a restart
+    let job = k.folder(&id).join("job");
+    let whole = std::fs::read(&job).unwrap();
+    std::fs::write(&job, &whole[..whole.len() / 2]).unwrap();
+    k.imports.forget_jobs();
+    assert!(read(car).await.is_none(), "a job that can't be read was taken for no import");
+    std::fs::write(&job, &whole).unwrap();
+    k.imports.forget_jobs();
+    assert_eq!(read(car).await.expect("the replay looked").drives.len(), stored);
+
+    // the imports' folder can't be listed (a file in its place), then can again
+    let imports = k.s.app.dir.join("imports");
+    let aside = k.s.app.dir.join("imports-aside");
+    std::fs::rename(&imports, &aside).unwrap();
+    std::fs::write(&imports, b"made-up").unwrap();
+    k.imports.forget_jobs();
+    assert!(read(car).await.is_none(), "an imports' folder that can't be listed was taken for no import");
+    std::fs::remove_file(&imports).unwrap();
+    std::fs::rename(&aside, &imports).unwrap();
+    let got = read(car).await.expect("the replay looked once the folder read again");
+    assert_eq!(got.drives.len(), stored, "the failed read was kept as the list");
+}

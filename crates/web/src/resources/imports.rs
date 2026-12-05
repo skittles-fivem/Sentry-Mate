@@ -107,6 +107,9 @@ struct Packing {
 #[derive(Default)]
 struct Jobs {
     loaded: bool,
+    /// The imports whose job file is there and could not be read at the load (left out of `jobs`): what their kept
+    /// uploads hold is not known, so a repair can't look at the imports' uploads ([`replay`]).
+    unreadable: Vec<String>,
     jobs: BTreeMap<String, Job>,
     live: HashMap<String, Live>,
     /// Discarded jobs whose pass is still on its thread (told to stop, it may be writing its batch or its end): still
@@ -220,6 +223,7 @@ impl Imports {
     pub fn forget_jobs(&self) {
         let mut st = self.lock();
         st.loaded = false;
+        st.unreadable.clear();
         st.jobs.clear();
         st.live.clear();
     }
@@ -440,7 +444,9 @@ fn imports(app: &AppState) -> ApiResult<Arc<Imports>> {
 }
 
 /// Reads the jobs from disk once (blocking): a check a restart cut off starts again, an import cut off goes back to
-/// `ready` with why.
+/// `ready` with why. Read once only when the whole folder read: an error part way (the folder can't be listed, a job
+/// cut off can't be saved) is said and the next call reads it again. A job file that is there and can't be read is
+/// left out of the list and noted ([`Jobs::unreadable`]): its import's kept upload can't be looked at.
 fn load(app: &AppState, all: &Imports) -> ApiResult<()> {
     let mut again = Vec::new();
     {
@@ -448,12 +454,38 @@ fn load(app: &AppState, all: &Imports) -> ApiResult<()> {
         if st.loaded {
             return Ok(());
         }
-        st.loaded = true;
-        let Ok(rd) = std::fs::read_dir(app.dir.join("imports")) else { return Ok(()) };
-        for d in rd.flatten() {
+        let rd = match std::fs::read_dir(app.dir.join("imports")) {
+            Ok(rd) => rd,
+            // (no import yet)
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                st.unreadable.clear();
+                st.loaded = true;
+                return Ok(());
+            }
+            Err(e) => return Err(ApiError::server(format!("the imports' folder: {e}"))),
+        };
+        let mut unreadable = Vec::new();
+        for d in rd {
+            let d = d.map_err(|e| ApiError::server(format!("the imports' folder: {e}")))?;
             let id = d.file_name().to_string_lossy().into_owned();
-            let Ok(Some(raw)) = app.vault.read_file(&d.path().join("job"), &label(&id, "job")) else { continue };
-            let Ok(mut j) = serde_json::from_slice::<Job>(&raw) else { continue };
+            let raw = match app.vault.read_file(&d.path().join("job"), &label(&id, "job")) {
+                Ok(Some(raw)) => raw,
+                // (a folder with no job is no import: a discard cut off part way)
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!("the import {id}'s job can't be read: {e}");
+                    unreadable.push(id);
+                    continue;
+                }
+            };
+            let mut j = match serde_json::from_slice::<Job>(&raw) {
+                Ok(j) => j,
+                Err(e) => {
+                    tracing::warn!("the import {id}'s job can't be read: {e}");
+                    unreadable.push(id);
+                    continue;
+                }
+            };
             match j.status.as_str() {
                 "checking" => again.push(j.id.clone()),
                 "importing" => {
@@ -472,6 +504,8 @@ fn load(app: &AppState, all: &Imports) -> ApiResult<()> {
             }
             st.jobs.insert(j.id.clone(), j);
         }
+        st.unreadable = unreadable;
+        st.loaded = true;
     }
     for id in again {
         spawn_check(app, &id)?;
@@ -2236,7 +2270,8 @@ pub(crate) fn views_now(app: &AppState) -> Vec<(String, Value)> {
 /// car, nothing stored (see [`engine::repair`]). Register it with [`Engine::set_import_replay`] at the server's start.
 /// It holds the state weakly: the state holds the engine (its cars), and the engine holds this, so a strong hold would
 /// keep both (and their open files) for good once the server started again; with the state gone it can't look
-/// (`None`: a repair then writes nothing, as at a stop).
+/// (`None`: a repair then writes nothing, as at a stop). The same when the imports' jobs can't all be read (the
+/// imports' folder, a job's file): what the kept uploads hold is not known then either.
 pub fn replay(app: &AppState) -> Arc<dyn engine::repair::ImportReplay> {
     Arc::new(Replay { app: app.downgrade() })
 }
@@ -2282,12 +2317,25 @@ impl engine::repair::ImportReplay for Replay {
         use engine::repair::{Gone, HeldOut};
         let mut out = engine::repair::Replayed::default();
         let app = &self.app.upgrade()?;
-        let Ok(all) = imports(app) else { return Some(out) };
-        if load(app, &all).is_err() {
-            return Some(out);
+        // (the imports not known, or a job of one that can't be read: what their kept uploads hold is not known, so
+        // `None`, as with the state gone. An empty answer would have a repair write the table without their rows and
+        // say them lost, "no kept upload holds them")
+        let all = imports(app).ok()?;
+        if let Err(e) = load(app, &all) {
+            tracing::warn!("a repair can't look at the imports' kept uploads: {}", e.message);
+            return None;
         }
-        let mut jobs: Vec<Job> =
-            all.lock().jobs.values().filter(|j| j.status == "done" && !j.is_can()).cloned().collect();
+        let mut jobs: Vec<Job> = {
+            let st = all.lock();
+            if !st.unreadable.is_empty() {
+                tracing::warn!(
+                    "a repair can't look at the imports' kept uploads: the job of {} can't be read",
+                    st.unreadable.join(", ")
+                );
+                return None;
+            }
+            st.jobs.values().filter(|j| j.status == "done" && !j.is_can()).cloned().collect()
+        };
         // newest first: where two imports hold the same time, the newer one is what the car has
         jobs.sort_by_key(|j| std::cmp::Reverse((j.started_ms, j.id.clone())));
         let mut sets: Vec<Vec<model::Drive>> = Vec::new();
