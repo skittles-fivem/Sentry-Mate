@@ -874,13 +874,15 @@ export async function mount(ctx) {
     return allTimeDcRead();
   };
   const allTimeDcRead = () => (allTimeDc ||= (async () => {
+    // (the places this read is kept for: a change of places while it runs never mixes in the next choice's counts)
+    const places = allTimeDcPlaces || null;
     const m = new Map(viewCars.map((cid) => [cid, null])); // in the picker's order (the first of a tie wins)
     // a few at a time: up to 256 cars, each asking the server for all of its history
     const todo = [...viewCars];
     const next = async () => {
       for (let cid = todo.shift(); cid != null; cid = todo.shift()) {
         if (!ctx.alive()) return;
-        try { m.set(cid, (await ctx.api.page(`cars/${enc(cid)}/charges`, { kind: 'dc', places: f.places || null }, { limit: 1 }))?.totals?.count ?? null); } catch { m.set(cid, null); }
+        try { m.set(cid, (await ctx.api.page(`cars/${enc(cid)}/charges`, { kind: 'dc', places }, { limit: 1 }))?.totals?.count ?? null); } catch { m.set(cid, null); }
       }
     };
     await Promise.all(Array.from({ length: Math.min(DC_COUNTS_AT_ONCE, todo.length) }, next));
