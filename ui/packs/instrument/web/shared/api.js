@@ -261,10 +261,13 @@ export function createClient(options = {}) {
     let body = null;
     try { body = await res.json(); } catch { /* not JSON */ }
     const e = body && typeof body === 'object' && body.error && typeof body.error === 'object' ? body.error : {};
-    return new ApiError({
+    const err = new ApiError({
       status: res.status, code: e.code || null, message: e.message || null, fields: e.fields || null,
       retryAfterMs: parseRetryAfter(res.headers?.get?.('Retry-After'), clock.now()), method, path,
     });
+    // the code the answer itself carried (null for a proxy's bare 502 page): err.code falls back to a default
+    err.sentCode = e.code || null;
+    return err;
   }
 
   const timeoutError = (method, path) => new ApiError({ status: 0, code: 'timeout', message: 'The server took too long to answer. Try again.', method, path });
@@ -286,8 +289,9 @@ export function createClient(options = {}) {
     try { return await exchangeNow(method, path, opts); } finally { heavyDone(); }
   }
   // meta (reads only) gets what the kept answers need: etag, noStore, staleMs (the worker's age of a stale
-  // answer), sum. etag sends If-None-Match: a 304 resolves to NOT_MODIFIED.
-  async function exchangeNow(method, path, { params, body, headers = {}, signal, accept = 'json', timeoutMs, etag = null, staleOk = false, priority = null, meta = null }) {
+  // answer), sum. etag sends If-None-Match: a 304 resolves to NOT_MODIFIED. retry429 false hands a read's 429
+  // straight to the caller instead of waiting out a short Retry-After here.
+  async function exchangeNow(method, path, { params, body, headers = {}, signal, accept = 'json', timeoutMs, etag = null, staleOk = false, priority = null, meta = null, retry429 = true }) {
     const href = url(path, params);
     const h = { ...headers };
     if (etag) h['If-None-Match'] = etag;
@@ -330,7 +334,7 @@ export function createClient(options = {}) {
       clock.observeHeaders(res.headers, sent, localNow());
       observeBuild(res.headers?.get?.(BUILD_HEADER));
       markNet(true);
-      if (res.status === 429 && method === 'GET' && attempt === 0) {
+      if (res.status === 429 && method === 'GET' && attempt === 0 && retry429) {
         const wait = parseRetryAfter(res.headers?.get?.('Retry-After'), clock.now());
         if (wait != null && wait <= retry429Ms) {
           try { await sleep(wait, ctl.signal); } catch { /* aborted or timed out: handled below */ }
@@ -906,12 +910,20 @@ export function createClient(options = {}) {
     const young = hub.outageAt != null && localNow() - hub.outageAt < OUTAGE_FAST_MS;
     const meta = {};
     try {
-      await exchange('GET', 'me', { timeoutMs: young ? FAST_PROBE_TIMEOUT_MS : 15000, meta });
+      // a 429 comes straight back (not waited out under the short timeout and turned into "no answer"): its
+      // Retry-After is honoured below
+      await exchange('GET', 'me', { timeoutMs: young ? FAST_PROBE_TIMEOUT_MS : 15000, meta, retry429: false });
       // the service worker's kept copy (the network failed under it) is no answer: the server is still away
       if (meta.staleMs != null) throw new ApiError({ status: 0, code: 'network', method: 'GET', path: 'me' });
     } catch (e) {
       if (!hub.subs.size || hub.es || hub.timer) return; // stopped, or connected meanwhile
       if (e instanceof ApiError && e.status === 401) { setEventState('signed_out'); return; }
+      // early in an outage a reverse proxy answers 502 or 504 (or another bare 5xx) for the restarting
+      // server at once: that is no answer from the server, so the 1-2 s asks go on. Only a 5xx the server
+      // sent itself, a 429 or a Retry-After backs off.
+      const proxied = young && e instanceof ApiError && e.status >= 500 && !(e.retryAfterMs > 0)
+        && (e.status === 502 || e.status === 504 || e.sentCode == null);
+      if (proxied) { scheduleReconnect(); return; }
       if (e instanceof ApiError && (e.status === 429 || e.status >= 500)) {
         // the server is up but busy or failing: back off, at least as long as it asks. Nothing (a wake-up
         // included) asks again before that.

@@ -95,8 +95,9 @@ pages; options: `base`, `fetch`, `EventSource`, `setTimeout` / `clearTimeout`, `
 - `events()` shares one EventSource between callers and closes it when the last one stops. After a drop it
   asks `/me` before connecting again (an EventSource cannot see a 401 or a 503): for the first 60 s of an
   outage (a server restart) every 1-2 s, connecting the moment `/me` answers; after that, or while `/me`
-  answers 429 or 5xx, the wait doubles from 2 s up to 60 s (each between half and all of that). A 429 or 503
-  with `Retry-After` is waited out in full. A `/me` answered from the service worker's kept copy
+  answers 429 or 5xx, the wait doubles from 2 s up to 60 s (each between half and all of that). A 429 or 5xx
+  with `Retry-After` is waited out in full; a 502, a 504 or a 5xx without the server's own error code
+  (a reverse proxy's page) counts as no answer for those first 60 s. A `/me` answered from the service worker's kept copy
   (`X-Sentry-Mate-Stale`) counts as no answer. A 401 stops trying (`signed_out`) until `reconnectEvents()`.
   The browser coming `online`, the tab becoming visible (`visibilitychange`) and a page shown again from the
   back-forward cache (`pageshow`) connect at once, except during a wait the server asked for (429, 5xx). The

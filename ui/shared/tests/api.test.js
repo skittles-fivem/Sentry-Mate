@@ -449,7 +449,7 @@ function virtualTimers() {
   };
 }
 // A client whose /me fails (no answer) until the server is back, with a window and a document to fire at.
-function outageClient({ random = () => 1, meStatus = () => 200, meHeaders = () => ({}) } = {}) {
+function outageClient({ random = () => 1, meStatus = () => 200, meHeaders = () => ({}), meBody = null, retry429Ms = 0 } = {}) {
   FakeEventSource.all = [];
   const t = virtualTimers();
   const server = { upAt: 0, firstOkAt: null, asked: [] };
@@ -458,12 +458,13 @@ function outageClient({ random = () => 1, meStatus = () => 200, meHeaders = () =
     if (t.now() < server.upAt) throw new TypeError('Failed to fetch');
     const status = meStatus(t.now());
     if (status === 200 && server.firstOkAt == null) server.firstOkAt = t.now();
+    if (meBody) return new Response(meBody(t.now()), { status, headers: meHeaders(t.now()) });
     return json(status, status === 200 ? { id: 'a1' } : { error: { code: 'busy' } }, meHeaders(t.now()));
   });
   const win = new EventTarget();
   const doc = Object.assign(new EventTarget(), { visibilityState: 'visible' });
   const api = createClient({
-    fetch: f, EventSource: FakeEventSource, random, localNow: t.now, timeoutMs: 0, retry429Ms: 0,
+    fetch: f, EventSource: FakeEventSource, random, localNow: t.now, timeoutMs: 0, retry429Ms,
     setTimeout: t.setTimeout, clearTimeout: t.clearTimeout, window: win, document: doc,
   });
   return { api, t, server, win, doc };
@@ -572,6 +573,47 @@ test('live events: a Retry-After longer than the backoff cap is waited out in fu
   await busy.t.advance(100);
   assert.equal(busy.server.asked.length, asked, 'the wake-up waited');
   assert.equal(FakeEventSource.all.length, 1);
+});
+
+test('live events: a reverse proxy’s bare 502 or 504 early in an outage keeps the 1-2 s asks', async () => {
+  for (const status of [502, 504]) {
+    const { api, t, server, doc } = outageClient({ meStatus: () => status, meBody: () => '' });
+    api.events(() => {});
+    lastEs().fire('open');
+    lastEs().fire('error');
+    await t.advance(20_000);
+    const gaps = server.asked.slice(1).map((x, i) => x - server.asked[i]);
+    assert.ok(server.asked.length >= 10, `${status}: asked every 1-2 s (${server.asked.length})`);
+    assert.ok(gaps.every((g) => g >= 1000 && g <= 2000), `${status}: gaps ${gaps}`);
+    assert.equal(api.eventsState().retryInMs, 2000, `${status}: still the fast wait`);
+    assert.equal(FakeEventSource.all.length, 1, `${status}: no connection while the proxy answers`);
+    // nor is a wake-up held back by it: the tab coming into view connects at once
+    doc.dispatchEvent(new Event('visibilitychange'));
+    assert.equal(FakeEventSource.all.length, 2, `${status}: the wake-up connected`);
+  }
+  // the server's own 503 (its JSON error code) still backs off
+  const own = outageClient({ meStatus: () => 503 });
+  own.api.events(() => {});
+  FakeEventSource.all[0].fire('error');
+  await own.t.advance(2000);
+  await own.t.advance(own.api.eventsState().retryInMs);
+  assert.equal(own.api.eventsState().retryInMs, 4000, 'the server’s own 503 backs off');
+});
+
+test('live events: a 429 with Retry-After 8 early in an outage is honoured, not timed out', async () => {
+  // the client's default retry429Ms (10 s) and the /me check's 5 s timeout
+  const { api, t, server, doc } = outageClient({ meStatus: () => 429, meHeaders: () => ({ 'Retry-After': '8' }), retry429Ms: 10000 });
+  api.events(() => {});
+  lastEs().fire('open');
+  lastEs().fire('error');
+  await t.advance(2000); // the first fast ask: 429, Retry-After 8 s
+  assert.equal(server.asked.length, 1);
+  assert.equal(api.eventsState().retryInMs, 8000, 'the asked wait, not a timeout and a 1-2 s ask');
+  doc.dispatchEvent(new Event('visibilitychange'));
+  await t.advance(7900);
+  assert.equal(server.asked.length, 1, 'nothing asked again before the server said, a wake-up included');
+  await t.advance(100);
+  assert.equal(server.asked.length, 2, 'asked again once the wait is over');
 });
 
 test('live events: a /me answered from the service worker’s kept copy is no answer', async () => {
