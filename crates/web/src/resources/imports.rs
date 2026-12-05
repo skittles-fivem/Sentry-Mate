@@ -2066,6 +2066,9 @@ pub fn spawn_rehome(app: &AppState) -> tokio::task::JoinHandle<()> {
         if crate::moving::data_moved(&app) {
             return;
         }
+        // it moves rows between cars and asks for their rebuilds: it holds a writer of the history throughout (a stop
+        // waits for it, and it ends before its next import), none once the history is stopping (the next start does it)
+        let Ok(Some(_writer)) = app.history_writer() else { return };
         if let Err(e) = rehome(&app) {
             tracing::warn!("checking imported rows' cars: {}", e.message);
         }
@@ -2099,7 +2102,14 @@ fn rehome(app: &AppState) -> ApiResult<()> {
         .filter(|j| j.is_teslafi() && j.status == "done" && j.rehomed < REHOME_VERSION)
         .cloned()
         .collect();
+    // (the history stopping ends it before its next import: each import's pass is saved once done, so the next start
+    // does the rest; the cars moved so far are still asked for their rebuild below, marked for the next start)
+    let mut stopped = false;
     for j in todo {
+        if e.is_stopping() {
+            stopped = true;
+            break;
+        }
         let cars: Vec<model::CarId> =
             j.cars.iter().filter_map(|c| c.matched.as_deref().and_then(crate::ids::parse_car)).collect();
         let parts = j.parts();
@@ -2166,8 +2176,13 @@ fn rehome(app: &AppState) -> ApiResult<()> {
     // into it still finds it new (the pass is noted done once its first admin is made, `/setup/fresh`)
     let cars = engine::rehome::car_ids(&e).unwrap_or_default();
     let unused = cars.is_empty() && app.accounts.needs_setup();
-    if !unused && !engine::rehome::done_once(e.db(), "strays-v1").unwrap_or(true) {
+    if !stopped && !unused && !engine::rehome::done_once(e.db(), "strays-v1").unwrap_or(true) {
         for car in cars {
+            // (noted done only once every car was looked at)
+            if e.is_stopping() {
+                stopped = true;
+                break;
+            }
             match engine::rehome::rehome_strays(&e, car) {
                 Ok(moves) => {
                     for m in &moves {
@@ -2178,7 +2193,9 @@ fn rehome(app: &AppState) -> ApiResult<()> {
                 Err(x) => tracing::warn!("car {car}: checking its imported drives: {x}"),
             }
         }
-        let _ = engine::rehome::mark_done(e.db(), "strays-v1");
+        if !stopped {
+            let _ = engine::rehome::mark_done(e.db(), "strays-v1");
+        }
     }
     for car in touched {
         if let Err(x) = e.rebuild_because(

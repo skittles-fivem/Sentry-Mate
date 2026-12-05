@@ -1365,6 +1365,20 @@ impl Engine {
         Some(Writer(self.inner.clone()))
     }
 
+    /// A writer for a short write that work holding one asks for once the engine is stopping (the mark of a whole
+    /// rebuild that can no longer start): `Some` only while a writer is still held (the caller's own, or another the
+    /// stop still waits for), and the stop then waits for this one too. Once the stop's wait for the writers ended
+    /// (none held), `None`: a caller that holds none writes nothing after the stop ([`Engine::stop_writers`]).
+    pub(crate) fn writer_while_held(&self) -> Option<Writer> {
+        let mut n = lock(&self.inner.writers.running);
+        // (looked at under the lock the stop waits on: while one is counted the stop has not ended its wait)
+        if *n == 0 {
+            return None;
+        }
+        *n += 1;
+        Some(Writer(self.inner.clone()))
+    }
+
     /// A safe step of work that writes the data folder by itself: an error ([`STOPPED_HERE`]) once the engine is
     /// stopping, so the work ends there, what it did not do left marked for the next start.
     pub(crate) fn stop_point(&self) -> Result<()> {

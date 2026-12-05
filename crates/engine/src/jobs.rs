@@ -408,10 +408,19 @@ impl Engine {
         let Some(writer) = self.writer() else {
             // the change that asks for a whole rebuild is already stored (a preferred key, logs moved to the car): its
             // mark is put here and now, so the next start makes the period again; a narrow rebuild's note was put
-            // before it was asked for ([`Engine::note_redo`])
+            // before it was asked for ([`Engine::note_redo`]). Only by a caller that holds a writer (a request's, a
+            // repair's, a job's): a stop that ended its wait for the writers sees nothing written after; one asked for
+            // with none is refused unmarked
             if what.whole {
+                let Some(held) = self.writer_while_held() else {
+                    tracing::warn!(
+                        "a whole rebuild asked for after the engine's stop ended is not marked: nothing writes the data \
+                         folder then"
+                    );
+                    return Err(crate::Error::Other(crate::STOPPED_HERE.into()));
+                };
                 for car in self.rebuild_cars(scope.car)? {
-                    self.mark_rebuild_left(car, from_ms, to_ms)?;
+                    self.mark_rebuild_left(&held, car, from_ms, to_ms)?;
                 }
             }
             return Err(crate::Error::Other(crate::STOPPED_HERE.into()));
@@ -549,11 +558,15 @@ impl Engine {
             return Ok(());
         }
         let (from_ms, to_ms) = st.period();
+        // (the job's own writer is held while it runs: one is always held here)
+        let Some(held) = self.writer_while_held() else {
+            return Err(crate::Error::Other("a rebuild's mark is put only while a writer is held".into()));
+        };
         for car in self.rebuild_cars(st.car)? {
             if lock(&st.marked).contains(&car) {
                 continue;
             }
-            if self.mark_rebuild_left(car, from_ms, to_ms)? {
+            if self.mark_rebuild_left(&held, car, from_ms, to_ms)? {
                 lock(&st.marked).insert(car);
             }
         }
@@ -573,7 +586,10 @@ impl Engine {
     ///
     /// Under the car's clearing gate, then its lock, as a rebuild job puts its mark: a look at the car that clears an
     /// old mark meanwhile never deletes this one. Whoever holds the gate ends at its next step, the engine stopping.
-    fn mark_rebuild_left(&self, car: CarId, from_ms: u64, to_ms: u64) -> Result<bool> {
+    ///
+    /// `_held`: a writer ([`Engine::writer_while_held`]), so a stop waits for the mark ([`Engine::stop_writers`]) and
+    /// no caller without one writes it once the stop ended.
+    fn mark_rebuild_left(&self, _held: &crate::Writer, car: CarId, from_ms: u64, to_ms: u64) -> Result<bool> {
         let db = &self.inner.db;
         if db.car(car)?.is_none() {
             return Ok(false);

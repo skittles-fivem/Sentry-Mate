@@ -2737,21 +2737,45 @@ fn a_stop_while_a_rebuild_job_waits_to_start_leaves_it_marked_and_the_next_start
     });
 }
 
-/// A preferred key set once the engine is stopping (the web side still answers while the engine stops): the car row
-/// is stored and no rebuild job starts, but the whole rebuild it asks for is left marked, so the next engine on the
-/// same folder does it, as a full rebuild would. Never lost for good.
+/// A preferred key set by a request under way as the engine starts stopping (it took its writer before: the stop waits
+/// for it): the car row is stored and no rebuild job starts, but the whole rebuild it asks for is left marked, so the
+/// next engine on the same folder does it, as a full rebuild would. Never lost for good.
 #[test]
 fn a_preferred_key_set_while_the_engine_stops_leaves_its_rebuild_marked_for_the_next_start() {
     rt().block_on(async {
         let k = kit();
         let car = car_of_minutes(&k, 4).await;
         assert!(!k.engine.rebuild_pending(car));
-        stop_writers(&k.engine).await;
+        let request = k.engine.hold_writer().expect("a writer before the stop");
+        k.engine.stopping();
         let r = k.engine.set_preferred(KEY, true);
         assert!(r.is_err(), "a rebuild job was started once the engine was stopping: {r:?}");
         assert_eq!(k.db.car(car).unwrap().unwrap().preferred_key.as_deref(), Some(KEY), "the key was not stored");
         assert!(k.engine.rebuild_pending(car), "the rebuild the preferred key asks for is lost");
-        assert_eq!(k.engine.writers_running(), 0, "the mark left a writer running");
+        assert_eq!(k.engine.writers_running(), 1, "the mark left a writer running");
+        drop(request);
+        stop_writers(&k.engine).await;
         next_start_finishes(&k, car).await;
+    });
+}
+
+/// Once the stop's wait for the writers ended, a whole rebuild asked for by work that holds no writer (a detached task
+/// that was not waited for) writes nothing to the data folder: no mark is put, and none is left running.
+#[test]
+fn a_whole_rebuild_asked_for_with_no_writer_after_the_stop_ended_puts_no_mark() {
+    rt().block_on(async {
+        let k = kit();
+        let car = car_of_minutes(&k, 4).await;
+        assert!(!k.engine.rebuild_pending(car));
+        stop_writers(&k.engine).await;
+        let r = k.engine.rebuild_because(
+            engine::Scope::car(car),
+            engine::jobs::What::WHOLE,
+            engine::versions::Cause::import_moved(),
+            false,
+        );
+        assert!(r.is_err(), "a rebuild job was started once the engine had stopped: {r:?}");
+        assert!(!k.engine.rebuild_pending(car), "a mark was written after the stop ended");
+        assert_eq!(k.engine.writers_running(), 0, "a writer was left running");
     });
 }
