@@ -72,8 +72,8 @@ const LIVE_STORE_TRY: Duration = Duration::from_millis(20);
 const TICK_STORE_WAIT: Duration = Duration::from_millis(20);
 /// A Now sent with what reads of the car's store last gave (the store was held) is sent again this long after.
 const KEPT_SENT_AGAIN: Duration = Duration::from_secs(1);
-/// Once a read of the Overview's tick waited all of [`TICK_STORE_WAIT`] for a car's store, or missed it without
-/// waiting, the tick reads that store without waiting at all for this long ([`Live::tick_held`]): with many cars'
+/// Once a read of the Overview's tick waited all of [`TICK_STORE_WAIT`] for a car's store (a miss without waiting
+/// never renews it), the tick reads that store without waiting at all for this long ([`Live::tick_held`]): with many cars'
 /// stores held at once (the logs compared at a start, a rebuild of every car) the tick pays each its wait once, not on
 /// every tick.
 const TICK_HELD: Duration = Duration::from_secs(5);
@@ -349,6 +349,10 @@ pub(crate) struct Live {
     stats: Mutex<LiveStats>,
     /// Per car, the drive or charge its newest values show going on ([`Live::activity`]).
     activity: Mutex<HashMap<CarId, Activity>>,
+    /// Per car, the newest drive or charge its newest values showed that ended (a second after it showed neither,
+    /// the other, or the same after a gap): kept past its end, so a parked car's since when, its store held, is
+    /// never from before it ([`Live::doing_last`]). Taken with [`Live::activity`]'s lock held.
+    ended: Mutex<HashMap<CarId, Activity>>,
     /// Tests: the work of this many next pieces of data panics.
     pub(crate) panic_next: std::sync::atomic::AtomicU64,
     /// Tests: told just before the pipeline or a re-dating writes a car's Now or when its values were recorded
@@ -491,6 +495,17 @@ impl Live {
         lock(&self.activity).get(&car).filter(|a| a.last_ms.saturating_add(120_000) >= at_ms).cloned()
     }
 
+    /// The newest drive or charge the car's newest values showed up to `at_ms` (the car's Now), going on or ended
+    /// since ([`Live::ended`]): a state that is neither, at `at_ms`, began no earlier than its start (its since when
+    /// is never from before it, whatever kept reads or the small records say; [`crate::query::now::state_now`]).
+    pub(crate) fn doing_last(&self, car: CarId, at_ms: u64) -> Option<Activity> {
+        let m = lock(&self.activity);
+        let going = m.get(&car).cloned();
+        let ended = lock(&self.ended).get(&car).cloned();
+        drop(m);
+        [going, ended].into_iter().flatten().filter(|a| a.last_ms <= at_ms).max_by_key(|a| a.last_ms)
+    }
+
     /// Follows what the car does from its newest seconds (`samples` of `input`, oldest first; those before what was
     /// seen, or more than [`OLD_LOG_MS`] before the car's Now `at_ms`, say nothing new), with the gear and charge of
     /// the car's Now (`gear`, `charging`, as [`drives`] judges it) where a second says none. The second that is the
@@ -511,6 +526,8 @@ impl Live {
         let mut m = lock(&self.activity);
         let mut a = m.remove(&car);
         let seen = a.as_ref().map_or(0, |a| a.last_ms);
+        // (the newest drive or charge a second here ended: one showing neither, another, or the same after a gap)
+        let mut ended: Option<Activity> = None;
         for s in samples.iter().filter(|s| s.t_ms > seen && s.t_ms.saturating_add(OLD_LOG_MS) >= at_ms) {
             let Some(doing) = doing_of(s, gear, charging) else {
                 if let Some(a) = a.as_mut() {
@@ -526,7 +543,8 @@ impl Live {
                     a.inputs.insert(input);
                     Some(a)
                 }
-                (_, Some(d)) => {
+                (prev, Some(d)) => {
+                    ended = prev.or(ended);
                     let mut inputs = model::Inputs::NONE;
                     inputs.insert(input);
                     Some(Activity {
@@ -537,8 +555,14 @@ impl Live {
                         inputs,
                     })
                 }
-                (_, None) => None,
+                (prev, None) => {
+                    ended = prev.or(ended);
+                    None
+                }
             };
+        }
+        if let Some(done) = ended {
+            lock(&self.ended).insert(car, done);
         }
         if let Some(a) = a {
             m.insert(car, a);
@@ -649,7 +673,10 @@ impl Live {
         lock(&self.store_held).remove(&car);
         lock(&self.tick_held).remove(&car);
         self.forget_api_fix(car);
-        lock(&self.activity).remove(&car);
+        let mut m = lock(&self.activity);
+        m.remove(&car);
+        lock(&self.ended).remove(&car);
+        drop(m);
         lock(&self.arrived).retain(|(c, _), _| *c != car);
     }
 
@@ -809,12 +836,14 @@ impl Engine {
             Maker::Now if !held => {
                 lock(&live.store_held).insert(car, std::time::Instant::now() + KEPT_SENT_AGAIN);
             }
-            // (the tick's every miss: while long work holds the store, the tick never waits for it again, whatever
-            // number of cars' stores are held at once; the car's other Now reads are not changed by it)
-            Maker::Tick => {
+            // (the tick's miss that waited all of its wait: while long work holds the store, the tick never waits for
+            // it again, whatever number of cars' stores are held at once; the car's other Now reads are not changed by
+            // it. A miss without waiting renews nothing: it may be a moment's write, so once the mark runs out the
+            // tick waits again)
+            Maker::Tick if !held => {
                 lock(&live.tick_held).insert(car, std::time::Instant::now() + TICK_HELD);
             }
-            Maker::Now => {}
+            Maker::Now | Maker::Tick => {}
         }
         KEPT_USED.set(true);
         let kept = lock(&live.kept)
@@ -1893,6 +1922,76 @@ mod tests {
         assert_eq!(published, (None, true, true));
     }
 
+    /// A parked car, its store held, drives and parks again: since when it is parked is never from before the drive,
+    /// though the spans kept from before it say it parked an hour ago.
+    #[test]
+    fn since_when_parked_after_a_drive_is_never_from_before_it_with_spans_kept() {
+        since_after_a_drive_while_held(true);
+    }
+
+    /// The same after a start, nothing kept, the car's small records saying it parked an hour ago.
+    #[test]
+    fn since_when_parked_after_a_drive_is_never_from_before_it_after_a_start() {
+        since_after_a_drive_while_held(false);
+    }
+
+    /// Parked, the store held, a drive and parked again: since when the shown Now and the published Now say the car
+    /// is parked is at or after the drive's end (`kept`: spans kept from before the drive; else the small records).
+    fn since_after_a_drive_while_held(kept: bool) {
+        let (_dir, e, car) = kit();
+        let now = crate::now_ms() / 1_000 * 1_000;
+        let parked_since = now - 3_600_000;
+        let park = |t_ms| Sample { t_ms, gear: Some(model::Gear::P), speed_kmh: Some(0.0), ..Sample::default() };
+        let drive = |t_ms| Sample { t_ms, gear: Some(model::Gear::D), speed_kmh: Some(40.0), ..Sample::default() };
+        e.note_now_live(car, &[park(now - 900_000)], Input::TeslaApi).unwrap();
+        if kept {
+            // (made up: the history's span read before the drive, kept)
+            let span = model::StateSpan {
+                car,
+                state: model::State::Online,
+                start_ms: parked_since,
+                end_ms: now - 900_000,
+                buses: Vec::new(),
+                source: model::Source::Live,
+                inputs: model::Inputs::NONE,
+            };
+            lock(&e.inner.live.kept).insert((car, "newest spans"), (ReadFor::default(), Arc::new(vec![span])));
+        } else {
+            let mut meta = records::meta(e.db(), car).unwrap();
+            meta.state_since_ms = Some(parked_since);
+            meta.state_since_word = Some("parked".to_string());
+            records::put_meta(e.db(), car, &meta).unwrap();
+        }
+        let (go, store) = hold_store(&e, car);
+        let drive_end = now - 240_000;
+        let mut t = now - 480_000;
+        while t <= drive_end {
+            e.note_now_live(car, &[drive(t)], Input::TeslaApi).unwrap();
+            t += 30_000;
+        }
+        for t in [now - 180_000, now - 120_000, now - 60_000] {
+            e.note_now_live(car, &[park(t)], Input::TeslaApi).unwrap();
+        }
+        let got = {
+            let e = e.clone();
+            on_thread(Duration::from_secs(5), move || {
+                let view = crate::query::now::shown_view_live(&e, car).unwrap();
+                let (n, _) = crate::query::now::published_now_live(&e, car).unwrap();
+                (view.since_ms, n.and_then(|n| n.since_ms))
+            })
+            .expect("a Now waited for the car's store")
+        };
+        assert_eq!(state_word_now(&e, car), "parked");
+        drop(go);
+        store.join().unwrap();
+        let (view, published) = got;
+        assert!(view.is_some_and(|s| s >= drive_end), "the shown Now's since when is before the drive: {view:?}");
+        assert!(
+            published.is_some_and(|s| s >= drive_end),
+            "the published since when is before the drive: {published:?}"
+        );
+    }
+
     /// The car's state word as its Now says it with no history read (the store held, nothing kept).
     fn state_word_now(e: &Engine, car: CarId) -> &'static str {
         let now = e.db().entry(car).unwrap().and_then(|x| x.summary.now);
@@ -1968,11 +2067,21 @@ mod tests {
         assert_eq!(tick(&e), Some(t));
         assert!(lock(&e.inner.live.tick_held).contains_key(&car), "a tick's miss did not count for the next ticks");
         assert!(!lock(&e.inner.live.store_held).contains_key(&car), "a tick's miss changed the Now's reads");
+        let marked = lock(&e.inner.live.tick_held).get(&car).copied();
         // the next ticks: not waiting at all, from their first read
         let before = e.live_stats().tick_unwaited;
         assert_eq!(tick(&e), Some(t));
         assert_eq!(tick(&e), Some(t));
         assert!(e.live_stats().tick_unwaited >= before + 2, "{:?}", e.live_stats());
+        // those misses without waiting renewed nothing: once the mark runs out, the tick waits again (and marks anew)
+        let until = lock(&e.inner.live.tick_held).get(&car).copied().unwrap();
+        assert_eq!(Some(until), marked, "a miss without waiting renewed the tick's mark");
+        lock(&e.inner.live.tick_held).insert(car, std::time::Instant::now());
+        assert_eq!(tick(&e), Some(t));
+        assert!(
+            lock(&e.inner.live.tick_held).get(&car).is_some_and(|u| *u > until),
+            "a full wait's miss marked nothing"
+        );
         drop(go);
         store.join().unwrap();
     }

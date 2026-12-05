@@ -797,6 +797,16 @@ pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<Stat
         let m = records::meta(db, car).ok()?;
         m.state_since_ms.filter(|_| m.state_since_word.as_deref() == Some(state))
     });
+    // a state that is neither driving nor charging began no earlier than the drive or charge the newest values showed
+    // last: spans kept from before it, or the small records after a restart, say the car parked since before a drive
+    // that ended while the store was held (parked, drove, parked again). Since its end then, a lower bound
+    let since_ms = match (state, since_ms) {
+        ("driving" | "charging", s) | (_, s @ None) => s,
+        (_, Some(s)) => match e.inner.live.doing_last(car, at) {
+            Some(a) if s < a.start_ms => Some(a.last_ms),
+            _ => Some(s),
+        },
+    };
     Ok(StateNow { state, spans, drive, charge, provisional, since_ms })
 }
 
