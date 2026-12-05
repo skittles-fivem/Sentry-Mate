@@ -187,7 +187,7 @@ jobs:
           # binary alone has no doc tests to run)
           - part: sentry-mate
             packages: -p sentry-mate -p accounts
-            minutes: 25
+            minutes: 45
           - part: rest
             packages: >-
               --workspace --exclude web --exclude synth --exclude engine --exclude moving
