@@ -34,6 +34,8 @@ pub const FIELDS: &[&str] = &[
     "lon",
     "accuracy_m",
     "lv_v",
+    "pack_v",
+    "pack_a",
     "charge_power_kw",
     "battery_heat_kw",
     "fan_level",
@@ -86,6 +88,10 @@ fn get_raw(s: &Sample, f: &str) -> Option<f64> {
         "lon" => s.lon,
         "accuracy_m" => s.gps_accuracy_m,
         "lv_v" => s.lv_voltage_v,
+        // the high-voltage pack's own voltage and current (the BMS on the CAN bus), the current as the Now's
+        // `pack_a`: positive into the pack (charging, regenerating), negative out of it
+        "pack_v" => s.battery_voltage_v,
+        "pack_a" => s.battery_current_a.map(|a| -a + 0.0),
         "charge_power_kw" => s.charge_power_kw,
         "full_pack_kwh" => s.extra.full_pack_kwh,
         "bms_state" => s.extra.bms_state.map(f64::from),
@@ -111,6 +117,8 @@ fn sample_field(f: &str) -> &str {
         "tyre_rr_kpa" => "tpms_bar",
         "accuracy_m" => "gps_accuracy_m",
         "lv_v" => "lv_voltage_v",
+        "pack_v" => "battery_voltage_v",
+        "pack_a" => "battery_current_a",
         other => other,
     }
 }
@@ -843,6 +851,23 @@ mod tests {
         let mut day = vec![p(100, 80.0, None), p(101, 93.0, Some(SocBasis::RatedRange))];
         screen_first(&mut day, ScreenFirst::default());
         assert_eq!([get(&day[0].0, "soc_pct"), get(&day[1].0, "soc_pct")], [Some(80.0), None]);
+    }
+
+    #[test]
+    fn the_pack_current_is_positive_into_the_pack_as_the_nows_and_both_pack_fields_are_filled_slots() {
+        let s = Sample { battery_voltage_v: Some(371.5), battery_current_a: Some(120.0), ..Sample::default() };
+        assert_eq!(get(&s, "pack_v"), Some(371.5));
+        // the sample's current is positive out of the pack (driving); the series', as the Now's, into it
+        assert_eq!(get(&s, "pack_a"), Some(-120.0));
+        let regen = Sample { battery_current_a: Some(-35.0), ..Sample::default() };
+        assert_eq!(get(&regen, "pack_a"), Some(35.0));
+        let none = Sample { battery_current_a: Some(0.0), ..Sample::default() };
+        assert!(get(&none, "pack_a").is_some_and(|a| a.is_sign_positive()), "no -0");
+        assert_eq!(get(&Sample::default(), "pack_v"), None);
+        for f in ["pack_v", "pack_a"] {
+            assert!(FIELDS.contains(&f), "{f}");
+            assert_ne!(timeline::gapfill::slot_bit(sample_field(f)), 0, "{f} names a sample slot");
+        }
     }
 
     #[test]

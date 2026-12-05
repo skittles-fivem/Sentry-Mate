@@ -325,10 +325,9 @@ def _now_object(app, car_id, t):
         doors["fl"] = W(True, flags_at)
     sentry = "sentry" in st_reasons
     pack_v = pack_a = None
-    if seg.source == "can" and soc is not None:
-        pack_v = r(340 + 0.72 * soc, 1)
-        if vals.get("power_kw") is not None:
-            pack_a = r(-vals["power_kw"] * 1000 / pack_v + 0.0, 1)
+    if seg.source == "can":
+        from .dataset.segments import pack_reading
+        pack_v, pack_a = pack_reading(soc, vals.get("power_kw"))
     flags = {
         "sentry": None if legacy else W(sentry, flags_at),
         # null unless Sentry is on (as the server); then a guess, made up every 37th minute, and never while a

@@ -29,6 +29,31 @@ class Series(ServerCase):
         asleep_nulls = [i for i, s in enumerate(d["state"]) if s == "asleep" and d["values"]["soc_pct"][i] is None]
         self.assertTrue(asleep_nulls)
 
+    def test_pack_voltage_and_current_are_the_bms_readings_signed_into_the_pack(self):
+        d = self.c.get(f"/api/v1/cars/c2/series?fields=pack_v,pack_a,power_kw&from_ms={NOW - 3 * 86_400_000}"
+                       f"&max_points=400")
+        vals = d["values"]
+        self.assertIn("pack_v.min", vals)
+        self.assertIn("pack_a.max", vals)
+        volts = [x for x in vals["pack_v"] if x is not None]
+        self.assertTrue(volts)
+        self.assertTrue(all(300 <= x <= 420 for x in volts), volts)
+        out = 0
+        for a, p in zip(vals["pack_a"], vals["power_kw"]):
+            if a is None or p is None:
+                continue
+            if p > 2:  # power out of the pack (driving): the current is out of it, below 0
+                self.assertLess(a, 0)
+                out += 1
+            elif p < -2:  # power into it (charging): above 0
+                self.assertGreater(a, 0)
+        self.assertGreater(out, 0)
+        self.assertEqual({x["kind"] for x in d["value_sources"]["pack_v"]}, {"smo"})
+        # the BMS's readings are on CAN only: imported history has none
+        e = self.c.get(f"/api/v1/cars/c3/series?fields=pack_v,pack_a&from_ms={NOW - 700 * 86_400_000}"
+                       f"&to_ms={NOW - 600 * 86_400_000}&source=teslamate&max_points=100")
+        self.assertTrue(all(v is None for v in e["values"]["pack_v"] + e["values"]["pack_a"]))
+
     def test_extremes_survive_any_bucket(self):
         drives = self.c.get(f"/api/v1/cars/c1/drives?from_ms={NOW - 10 * 86_400_000}&limit=500")["items"]
         top = max((x for x in drives if x["end_ms"]), key=lambda x: x["speed_max_kph"])

@@ -13,7 +13,7 @@ import math
 
 from . import gapfill as G
 from . import sources as S
-from .dataset.segments import SERIES_FIELDS
+from .dataset.segments import SERIES_FIELDS, pack_reading
 from .util import percentile
 
 NICE = [1000, 2000, 5000, 10_000, 15_000, 30_000, 60_000, 120_000, 300_000, 600_000, 900_000, 1_800_000,
@@ -24,6 +24,7 @@ STATE_OF = {"driving": "driving", "charging": "charging", "online": "parked", "o
             "updating": "parked", "asleep": "asleep", "unknown": "unknown"}
 STATE_RANK = ("driving", "charging", "parked", "asleep", "unknown")
 PEAK_FIELDS = {"power_kw", "speed_kph"}  # the fields a piece's peak moments are peaks of
+PACK_FIELDS = {"pack_v", "pack_a"}  # the BMS's own readings on CAN: only a piece SMO logged has them
 
 
 def nice_bucket(span_ms, max_points):
@@ -103,6 +104,7 @@ def build(h, fields, a, b, max_points, aggs, now, source="all", value_fn=None, e
     if sample_ms:
         quarter = min(quarter, sample_ms)
     peaks = bool(PEAK_FIELDS & set(fields))
+    want_pack = bool(PACK_FIELDS & set(fields))
     samples = [[] for _ in range(n)]  # (t, values)
     gave = []  # the origins that gave a point, in the order first seen
     by_field = {f: [] for f in fields}  # per field, the origins that gave it a value
@@ -111,6 +113,7 @@ def build(h, fields, a, b, max_points, aggs, now, source="all", value_fn=None, e
         lo, hi = max(s.start, a0), min(s.end, b, getattr(s, "data_end", s.end) if s.kind != "parked" else s.end)
         if hi <= lo:
             continue
+        pack = want_pack and s.source == "can" and "smo" in (getattr(s, "inputs", None) or [])
         # state time per bucket
         for kind, x, y in s.activity():
             x, y = max(x, lo), min(y, hi)
@@ -152,6 +155,10 @@ def build(h, fields, a, b, max_points, aggs, now, source="all", value_fn=None, e
             v = value_fn(s, t) if value_fn else s.values(t)
             if v is None:
                 continue
+            if pack and v.get("pack_v") is None:
+                pv, pa = pack_reading(v.get("soc_pct"), v.get("power_kw"))
+                if pv is not None:
+                    v = {**v, "pack_v": pv, "pack_a": pa}
             filled = []
             if tw is not None and any(v.get(f) is None for f in fields):
                 o = tw.values(t) or {}
@@ -165,7 +172,8 @@ def build(h, fields, a, b, max_points, aggs, now, source="all", value_fn=None, e
                 samples[i].append((t, v))
                 for f in fields:
                     if v.get(f) is not None:
-                        for x in (imp if f in filled else own):
+                        # the pack's readings are the BMS's on CAN: SMO's alone, whatever else saw the piece
+                        for x in (imp if f in filled else [y for y in own if y["kind"] == "smo"] if f in PACK_FIELDS else own):
                             if x not in by_field[f]:
                                 by_field[f].append(x)
                 for x in own + (imp if filled else []):

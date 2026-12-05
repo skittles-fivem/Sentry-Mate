@@ -372,6 +372,51 @@ async fn timeline_states_activity_and_parked_of_a_decoded_day() {
     }
 }
 
+/// The pack's voltage and current are series fields, from the BMS's own signals on the CAN bus (0x132), the current
+/// signed as the Now's `pack_a`: positive into the pack, so it has the other sign of the pack's power (positive out).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_series_has_the_packs_voltage_and_current_signed_into_the_pack() {
+    let k = seeded().await;
+    let (car, from, to) = (k.car.clone(), k.from, k.to);
+    let mut admin = k.s.admin().await;
+    let s = ok(
+        &mut admin,
+        &format!("/api/v1/cars/{car}/series?from_ms={from}&to_ms={to}&max_points=200&fields=pack_v,pack_a,power_kw"),
+    )
+    .await;
+    let n = s["t_ms"].as_array().unwrap().len();
+    let col = |f: &str| -> Vec<Option<f64>> {
+        s["values"][f].as_array().unwrap_or_else(|| panic!("{f}: {s}")).iter().map(Value::as_f64).collect()
+    };
+    let (v, a, p) = (col("pack_v"), col("pack_a"), col("power_kw"));
+    assert!(v.len() == n && a.len() == n && p.len() == n, "{s}");
+    for f in ["pack_v.min", "pack_v.max", "pack_a.min", "pack_a.max"] {
+        assert!(s["values"].get(f).is_some(), "{f}: the extremes are kept: {s}");
+    }
+    // the pack's power is its voltage times its current: every bucket with a power has both
+    assert!(p.iter().any(Option::is_some), "{s}");
+    for i in (0..n).filter(|&i| p[i].is_some()) {
+        assert!(v[i].is_some() && a[i].is_some(), "bucket {i}: {:?} kW, {:?} V, {:?} A", p[i], v[i], a[i]);
+    }
+    let volts: Vec<f64> = v.iter().flatten().copied().collect();
+    assert!(volts.iter().all(|x| (250.0..=500.0).contains(x)), "a pack's voltage: {volts:?}");
+    // where the pack clearly gave power (driving) the current is out of it, and where it took power, into it
+    let mut out = 0;
+    for i in 0..n {
+        if let (Some(a), Some(p)) = (a[i], p[i]) {
+            if p > 2.0 {
+                assert!(a < 0.0, "bucket {i}: {p} kW out of the pack is a current out of it, not {a} A");
+                out += 1;
+            } else if p < -2.0 {
+                assert!(a > 0.0, "bucket {i}: {p} kW into the pack is a current into it, not {a} A");
+            }
+        }
+    }
+    assert!(out > 0, "the made-up day has driving: {s}");
+    let by = s["value_sources"]["pack_a"].as_array().unwrap();
+    assert!(by.iter().all(|x| x["kind"] == json!("smo")), "the pack's current is CAN only: {by:?}");
+}
+
 /// The fixes of the live, series, signals, timeline, states and parked answers, each checked on the made-up day (its
 /// data ends in the past: the car has been silent since, as a parked car with no bridge is).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

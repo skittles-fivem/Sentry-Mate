@@ -26,7 +26,7 @@ SERIES_FIELDS = (
     "speed_kph", "power_kw", "odometer_km", "outside_c", "cabin_c", "battery_c", "setpoint_left_c",
     "setpoint_right_c", "elevation_m", "tyre_fl_kpa", "tyre_fr_kpa", "tyre_rl_kpa", "tyre_rr_kpa",
     "lat", "lon", "accuracy_m", "heading_deg", "lv_v", "battery_heat_kw", "climate", "fan_level", "charge_power_kw",
-    "full_pack_kwh", "bms_state", "bms_hv_state", "ptc_kw",
+    "full_pack_kwh", "bms_state", "bms_hv_state", "ptc_kw", "pack_v", "pack_a",
 )
 CURVE_FIELDS = (
     "power_kw", "volts_v", "amps_a", "soc_pct", "usable_soc_pct", "battery_c", "range_km", "outside_c",
@@ -91,6 +91,16 @@ def lv_volts(car, awake):
     if car.profile == "tesla-sx-legacy":
         return 13.9 if awake else 12.6
     return 15.6 if awake else 15.1
+
+
+def pack_reading(soc, power_kw):
+    """The high-voltage pack's voltage and current as the battery's controller sends them on CAN: (volts, amps), the
+    current positive into the pack (charging, regenerating) and negative out of it, as the Now's `pack_a`. Only the
+    car's own logs (SMO) have them; the caller says when there is one."""
+    if soc is None:
+        return None, None
+    v = round(340 + 0.72 * soc, 1)
+    return v, (None if power_kw is None else round(-power_kw * 1000 / v + 0.0, 1))
 
 
 def nearest_place(lat, lon):
