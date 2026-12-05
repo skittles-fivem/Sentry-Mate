@@ -366,7 +366,23 @@ async fn health_storage_and_the_servers_figures() {
     let sh = ok(&mut admin, "/api/v1/system/health").await;
     has(&sh, &["read_ms", "uptime_ms", "versions", "db", "ingest", "geocoder", "housekeeping_last_ms", "timings_ms"]);
     has(&sh["versions"], &["server", "api", "db_format", "timeline_rules", "import_mapping"]);
-    has(&sh["db"], &["cars", "fleet_bytes", "open_cars", "open_bytes", "cars_opened", "tables_read"]);
+    has(
+        &sh["db"],
+        &[
+            "cars",
+            "fleet_bytes",
+            "open_cars",
+            "open_bytes",
+            "cars_opened",
+            "tables_read",
+            "cache_bytes",
+            "cache_entries",
+            "cache_limit_bytes",
+            "cache_cap_bytes",
+        ],
+    );
+    let cache = |k: &str| sh["db"][k].as_u64().unwrap_or_else(|| panic!("{k} is not a count: {sh}"));
+    assert!(cache("cache_limit_bytes") <= cache("cache_cap_bytes"), "{sh}");
     assert_eq!(sh["db"]["cars"], json!(1));
     assert!(sh["timings_ms"]["decode_per_log"].as_f64().is_some(), "logs were decoded: {sh}");
     assert_eq!(code(&mut watch, "/api/v1/system/health").await, (403, Some("not_allowed".into())));

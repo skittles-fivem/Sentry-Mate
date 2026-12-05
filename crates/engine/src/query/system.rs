@@ -1832,7 +1832,9 @@ pub fn system_health(e: &Engine) -> SystemHealth {
         }),
         db: serde_json::json!({
             "cars": d.cars, "fleet_bytes": d.fleet_bytes, "open_cars": d.open_cars, "open_bytes": d.open_bytes,
-            "cars_opened": d.cars_opened, "tables_read": d.tables_read,
+            "cars_opened": d.cars_opened, "tables_read": d.tables_read, "cache_bytes": d.cache_bytes,
+            "cache_entries": d.cache_entries, "cache_limit_bytes": d.cache_limit_bytes,
+            "cache_cap_bytes": d.cache_cap_bytes,
         }),
         engine: s,
     }

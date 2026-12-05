@@ -217,6 +217,13 @@ pub struct Stats {
     pub cars_opened: u64,
     /// Tables read from disk since the db was opened.
     pub tables_read: u64,
+    /// The days of the time series kept in memory as read last (the cache of unpacked day snapshots): their bytes,
+    /// how many, what the cache may hold now (a share of the memory free, at most the cap) and its cap
+    /// ([`Options::max_cached_bytes`]).
+    pub cache_bytes: u64,
+    pub cache_entries: usize,
+    pub cache_limit_bytes: u64,
+    pub cache_cap_bytes: u64,
 }
 
 /// Rows removed by [`Db::delete_window`].
@@ -500,6 +507,7 @@ impl Db {
     pub fn stats(&self) -> Stats {
         let (open_cars, open_bytes, cars_opened) = self.inner.cars.stats();
         let (cars, fleet_bytes) = self.inner.fleet.lock().map_or((0, 0), |f| (f.state.len(), f.weight()));
+        let cache = self.inner.ctx.plain.stats();
         Stats {
             cars,
             fleet_bytes,
@@ -507,6 +515,10 @@ impl Db {
             open_bytes,
             cars_opened,
             tables_read: self.inner.tables_read.load(Ordering::Relaxed),
+            cache_bytes: cache.bytes,
+            cache_entries: cache.entries,
+            cache_limit_bytes: cache.limit,
+            cache_cap_bytes: cache.cap,
         }
     }
 

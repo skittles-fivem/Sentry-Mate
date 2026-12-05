@@ -92,6 +92,19 @@ pub(crate) struct PlainCache {
     map: Mutex<Map>,
 }
 
+/// What the cache holds now (for health pages): read as it stands, nothing let go for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CacheStats {
+    /// Bytes of the days kept (their unpacked bodies).
+    pub bytes: u64,
+    /// Days kept.
+    pub entries: usize,
+    /// What it may hold now (from the memory free when last looked at; the cap until it was first used).
+    pub limit: u64,
+    /// The most it may hold, whatever memory there is ([`crate::Options::max_cached_bytes`]).
+    pub cap: u64,
+}
+
 /// Bytes the cache may hold without a way to tell the memory free.
 const UNKNOWN_FREE: u64 = 256 << 20;
 /// How often the memory free is looked at again.
@@ -123,6 +136,13 @@ impl PlainCache {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Map> {
         self.map.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// What it holds now, and may hold.
+    pub(crate) fn stats(&self) -> CacheStats {
+        let m = self.lock();
+        let limit = if m.looked.is_some() { m.max } else { self.cap };
+        CacheStats { bytes: m.bytes, entries: m.files.len(), limit, cap: self.cap }
     }
 
     pub(crate) fn get(&self, file: &Path, stamp: Stamp) -> Option<Plain> {
@@ -164,5 +184,34 @@ impl PlainCache {
         }
         m.bytes += size;
         m.fit(self.cap);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn plain(generation: u64, len: usize) -> Plain {
+        Arc::new((generation, Zeroizing::new(vec![7u8; len])))
+    }
+
+    #[test]
+    fn stats_tell_the_bytes_days_and_limit_kept() {
+        let c = PlainCache::new(64 << 20);
+        assert_eq!(c.stats(), CacheStats { bytes: 0, entries: 0, limit: 64 << 20, cap: 64 << 20 });
+        let dir = Path::new("/made/up/cars/7");
+        c.put(&dir.join("2026-01-02.snap"), Stamp::packed(1, 1000, 11), plain(1, 1000));
+        c.put(&dir.join("2026-01-03.snap"), Stamp::packed(1, 3000, 12), plain(1, 3000));
+        c.put(&Path::new("/made/up/cars/8").join("2026-01-02.snap"), Stamp::packed(2, 500, 13), plain(2, 500));
+        let s = c.stats();
+        assert_eq!((s.bytes, s.entries, s.cap), (4500, 3, 64 << 20), "{s:?}");
+        // the limit is worked out from the memory free, never above the cap, and holds what was kept
+        assert!(s.limit <= s.cap && s.limit >= s.bytes, "{s:?}");
+        // a day written again replaces what was kept of it
+        c.put(&dir.join("2026-01-03.snap"), Stamp::packed(2, 2000, 14), plain(2, 2000));
+        assert_eq!((c.stats().bytes, c.stats().entries), (3500, 3));
+        c.forget_under(dir);
+        assert_eq!((c.stats().bytes, c.stats().entries), (500, 1));
     }
 }
