@@ -323,6 +323,11 @@ impl tmlocal::Sink for TeslamateLocalSink {
         self.engine.teslamate_local_catch_up(dump, cars).map_err(|e| tesla::SinkError(e.to_string()))
     }
 
+    /// A writer of the engine ([`Engine::hold_writer`]): a stop waits for the catch-up's writes around its import.
+    fn hold(&self) -> Option<tmlocal::Hold> {
+        self.engine.hold_writer().map(|h| Box::new(h) as tmlocal::Hold)
+    }
+
     /// TeslaMate's values no CAN message carries (lock, version, update, schedule, windows, route), and the energy
     /// added by the charge under way and the estimated range, all tagged as local TeslaMate's. The rest of what it
     /// maps into the `ApiMeta` (its version text, its name) is left out there: the version is in the values no CAN

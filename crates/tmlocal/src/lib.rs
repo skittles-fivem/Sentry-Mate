@@ -46,7 +46,16 @@ pub trait Sink: Send + Sync + 'static {
     fn stored_soc(&self, _car: CarId) -> (Option<f64>, Option<f64>) {
         (None, None)
     }
+    /// A hold on the data folder for a catch-up's writes there (its dump stored, the dump file deleted, its cursor
+    /// saved), held until dropped: the side that stops the writers waits for it. `None` once that side is stopping:
+    /// the catch-up writes nothing more (the next one does it again from its cursor).
+    fn hold(&self) -> Option<Hold> {
+        Some(Box::new(()))
+    }
 }
+
+/// What [`Sink::hold`] gives: held until dropped.
+pub type Hold = Box<dyn Send>;
 
 /// TeslaMate cars kept at most (a wrong broker can't fill the settings with made-up ids).
 pub const MAX_CARS: usize = 32;
@@ -1266,6 +1275,7 @@ async fn sync_once<S: Sink>(
     let base = store.dump_path();
     // dumps a stopped catch-up left (its task was stopped while it wrote one): no import reads them while none runs
     if let Ok(_free) = IMPORTING.try_lock()
+        && let Some(_held) = sink.hold()
         && let (Some(dir), Some(stem)) = (base.parent(), base.file_name().map(|f| f.to_string_lossy().into_owned()))
         && let Ok(rd) = std::fs::read_dir(dir)
     {
@@ -1282,47 +1292,70 @@ async fn sync_once<S: Sink>(
     ));
     let r = async {
         let d = catchup::dump(&cfg, &cursor, &ids, &tmp).await.map_err(|e| db_failure(&e))?;
-        let (sink2, tmp2, pairs2) = (sink.clone(), tmp.clone(), pairs.clone());
-        let counts = tokio::task::spawn_blocking(move || {
-            // one import at a time (stopping the task does not stop the import it waits for); the file goes with
-            // the import, as the task that waited for it may be gone
-            let _one = lock(&IMPORTING);
-            let r = sink2.catch_up(&tmp2, &pairs2);
-            let _ = std::fs::remove_file(&tmp2);
-            r
-        })
-        .await
-        .map_err(|e| Failure { code: "query_failed", message: e.to_string() })?
-        .map_err(|e| Failure { code: "query_failed", message: format!("storing the catch-up: {e}") })?;
-        // the marks of the cars still matched as they were when the dump began: a car matched again meanwhile had
-        // its mark cleared (it is caught up from its start), and this dump's mark would put that back
-        let now: Vec<(i64, CarId)> = store
-            .get()
-            .map(|c| {
-                c.cars
-                    .iter()
-                    .filter_map(|k| Some((k.teslamate_car.parse::<i64>().ok()?, match_car(k.matched)?)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let kept = |t: &i64| pairs.iter().any(|p| p.0 == *t && now.contains(p));
-        let mut next = store.cursor().unwrap_or_default();
-        for (t, ms) in &d.cursor.cars {
-            if kept(t) {
-                next.cars.insert(*t, *ms);
-            }
-        }
-        for (t, ids) in &d.cursor.ids {
-            if kept(t) {
-                next.ids.insert(*t, ids.clone());
-            }
-        }
-        store.set_cursor(&next).map_err(|e| Failure { code: "query_failed", message: e.to_string() })?;
-        Ok(counts)
+        store_dump(store, sink, &tmp, &pairs, &d.cursor).await
     }
     .await;
-    let _ = std::fs::remove_file(&tmp);
+    // (a dump not stored: deleted under a hold, else left for the next catch-up, which deletes what a stopped one left)
+    if let Some(_held) = sink.hold() {
+        let _ = std::fs::remove_file(&tmp);
+    }
     r
+}
+
+/// Stores the dump at `tmp` for `pairs` and moves the cursor on to `dumped` (its cars still matched as they were),
+/// all under one hold of the data folder ([`Sink::hold`]), taken before the dump is stored and given back once the
+/// cursor is saved: the task may be stopped meanwhile (the settings saved, the inputs stopped), and the store, the
+/// dump file's delete and the cursor's save go on, so the side that stops the writers waits for them. None once that
+/// side is stopping: nothing is stored, and the next catch-up does it from the cursor as it stands.
+async fn store_dump<S: Sink>(
+    store: &Store,
+    sink: &Arc<S>,
+    tmp: &std::path::Path,
+    pairs: &[(i64, CarId)],
+    dumped: &catchup::Cursor,
+) -> Result<catchup::Counts, Failure> {
+    let Some(held) = sink.hold() else {
+        return Err(Failure {
+            code: "query_failed",
+            message: "the server is stopping: the catch-up is stored at the next one".into(),
+        });
+    };
+    let (sink2, tmp2, pairs2) = (sink.clone(), tmp.to_path_buf(), pairs.to_vec());
+    let (held, counts) = tokio::task::spawn_blocking(move || {
+        // one import at a time (stopping the task does not stop the import it waits for); the file goes with
+        // the import, as the task that waited for it may be gone
+        let _one = lock(&IMPORTING);
+        let r = sink2.catch_up(&tmp2, &pairs2);
+        let _ = std::fs::remove_file(&tmp2);
+        (held, r)
+    })
+    .await
+    .map_err(|e| Failure { code: "query_failed", message: e.to_string() })?;
+    let counts = counts.map_err(|e| Failure { code: "query_failed", message: format!("storing the catch-up: {e}") })?;
+    // the marks of the cars still matched as they were when the dump began: a car matched again meanwhile had
+    // its mark cleared (it is caught up from its start), and this dump's mark would put that back
+    let now: Vec<(i64, CarId)> = store
+        .get()
+        .map(|c| {
+            c.cars.iter().filter_map(|k| Some((k.teslamate_car.parse::<i64>().ok()?, match_car(k.matched)?))).collect()
+        })
+        .unwrap_or_default();
+    let kept = |t: &i64| pairs.iter().any(|p| p.0 == *t && now.contains(p));
+    let mut next = store.cursor().unwrap_or_default();
+    for (t, ms) in &dumped.cars {
+        if kept(t) {
+            next.cars.insert(*t, *ms);
+        }
+    }
+    for (t, ids) in &dumped.ids {
+        if kept(t) {
+            next.ids.insert(*t, ids.clone());
+        }
+    }
+    store.set_cursor(&next).map_err(|e| Failure { code: "query_failed", message: e.to_string() })?;
+    // (given back once the cursor is saved)
+    drop(held);
+    Ok(counts)
 }
 
 async fn db_loop<S: Sink>(store: Store, sink: Arc<S>, status: Arc<Mutex<Status>>) {
@@ -1508,5 +1541,86 @@ mod tests {
         c.display_name = Some("Other".into());
         c.vin_prefix = Some("5YJ3E1EA0P".into());
         assert_eq!(suggest(&c, &cars), Some(3), "the VIN prefix first");
+    }
+
+    /// A sink that counts the holds given out and refuses one once it is stopping.
+    #[derive(Default)]
+    struct Holding {
+        held: Arc<std::sync::atomic::AtomicUsize>,
+        stopping: std::sync::atomic::AtomicBool,
+        stored: Mutex<Vec<usize>>,
+    }
+
+    struct Held(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl Sink for Holding {
+        fn new_car(&self, _: &NewCar) -> Result<CarId, SinkError> {
+            Ok(1)
+        }
+        fn points(&self, _: CarId, _: &[Sample], _: &[ApiFact]) -> Result<(), SinkError> {
+            Ok(())
+        }
+        fn catch_up(&self, _: &Path, _: &[(i64, CarId)]) -> Result<catchup::Counts, SinkError> {
+            lock(&self.stored).push(self.held.load(std::sync::atomic::Ordering::SeqCst));
+            Ok(catchup::Counts::default())
+        }
+        fn hold(&self) -> Option<Hold> {
+            if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                return None;
+            }
+            self.held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(Box::new(Held(self.held.clone())))
+        }
+    }
+
+    /// A catch-up's dump is stored, its file deleted and its cursor saved under the sink's hold on the data folder,
+    /// given back once the cursor is saved; once the side that stops the writers is stopping, none of it happens.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_catch_up_stores_deletes_and_moves_its_cursor_only_under_a_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let sink = Arc::new(Holding::default());
+        let svc = Service::new(&data, Arc::new(v), sink.clone(), Options::default());
+        let cfg = Config {
+            version: 0,
+            added_ms: 0,
+            paused: false,
+            mqtt: MqttConfig { host: "192.0.2.10".into(), ..MqttConfig::default() },
+            database: DbConfig::default(),
+            cars: vec![LocalCar {
+                teslamate_car: "1".into(),
+                display_name: None,
+                vin_prefix: None,
+                matched: Some(Match::Car { car: 5 }),
+            }],
+        };
+        svc.store().put(0, cfg, &Password::Keep, &Password::Keep, 1_800_000_000_000).unwrap();
+        let tmp = svc.store().dump_path().with_extension("dump.0");
+        let mut dumped = catchup::Cursor::default();
+        dumped.cars.insert(1, 1_800_000_060_000);
+
+        // stopping: nothing stored, the file kept for the next catch-up, the cursor as it was
+        sink.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::fs::write(&tmp, b"-- made-up dump\n").unwrap();
+        assert!(store_dump(svc.store(), &sink, &tmp, &[(1, 5)], &dumped).await.is_err());
+        assert!(lock(&sink.stored).is_empty(), "the dump was stored once stopping");
+        assert!(tmp.exists(), "the dump file was deleted once stopping");
+        assert_eq!(svc.store().cursor().unwrap().cars.get(&1), None, "the cursor moved once stopping");
+
+        // running: stored and deleted under the hold, the cursor moved, the hold given back
+        sink.stopping.store(false, std::sync::atomic::Ordering::SeqCst);
+        store_dump(svc.store(), &sink, &tmp, &[(1, 5)], &dumped).await.unwrap();
+        assert_eq!(*lock(&sink.stored), vec![1], "the dump was stored without a hold");
+        assert!(!tmp.exists(), "the dump file is left");
+        assert_eq!(svc.store().cursor().unwrap().cars.get(&1), Some(&1_800_000_060_000));
+        assert_eq!(sink.held.load(std::sync::atomic::Ordering::SeqCst), 0, "the hold was not given back");
     }
 }
