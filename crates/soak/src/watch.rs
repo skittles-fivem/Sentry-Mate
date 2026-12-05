@@ -44,8 +44,9 @@ pub fn merge(dst: &mut Value, delta: &Value) {
     }
 }
 
-/// The newest time of a value read from the car in a Now: each `{ value, at_ms, sources }` whose source is SMO, and
-/// the buses' times (only CAN has those). 0 when none.
+/// The newest time of a value read from the car in a Now: each `{ value, at_ms, sources }` whose source is SMO. 0
+/// when none. (Not the buses' times: a bus's `at_ms` is the end of its newest timeline span, and spans are built
+/// from stored API data too, so API data alone moves it.)
 pub fn smo_at(now: &Value) -> u64 {
     fn walk(v: &Value, best: &mut u64) {
         match v {
@@ -59,11 +60,7 @@ pub fn smo_at(now: &Value) -> u64 {
                     return;
                 }
                 for (k, x) in m {
-                    if k == "buses" {
-                        for b in x.as_array().into_iter().flatten() {
-                            *best = (*best).max(b["at_ms"].as_u64().unwrap_or(0));
-                        }
-                    } else if k != "inputs" {
+                    if k != "inputs" && k != "buses" {
                         walk(x, best);
                     }
                 }
@@ -506,7 +503,10 @@ mod tests {
         merge(&mut now, &json!({ "location": { "lat": v(30, "smo") } }));
         assert_eq!(smo_at(&now), 30);
         assert_eq!(now["location"]["lon"]["at_ms"], 7);
+        // a bus's time (the newest timeline span, which stored API data builds too) never shows a log
+        merge(&mut now, &json!({ "buses": [{ "bus": "vehicle", "at_ms": 40 }] }));
+        assert_eq!(smo_at(&now), 30);
         merge(&mut now, &json!({ "location": null, "pack_v": null }));
-        assert_eq!(smo_at(&now), 6);
+        assert_eq!(smo_at(&now), 0);
     }
 }

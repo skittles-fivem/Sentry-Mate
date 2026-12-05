@@ -50,10 +50,7 @@ function instrument() {
         if (x.sources.some((s) => s && s.kind === 'smo')) best = Math.max(best, x.at_ms || 0);
         return;
       }
-      for (const [k, y] of Object.entries(x)) {
-        if (k === 'buses' && Array.isArray(y)) y.forEach((b) => { best = Math.max(best, (b && b.at_ms) || 0); });
-        else if (k !== 'inputs') walk(y);
-      }
+      for (const [k, y] of Object.entries(x)) if (k !== 'inputs' && k !== 'buses') walk(y);
     };
     walk(v);
     return best;
