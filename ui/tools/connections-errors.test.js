@@ -43,6 +43,10 @@ async function bridgeRow(context, origin, change) {
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
+  // the live stream's `connections` events carry the server's own overview (the dev server sends one about 0.5 s
+  // after the page opens), which would put the unchanged row back over the changed one: the stream is shut for this
+  // page, so the overview is read only through the route below (the page then reads it on its fallback timer)
+  await page.route((u) => u.pathname === '/api/v1/events', (route) => route.abort());
   await page.route((u) => u.pathname === '/api/v1/integrations/overview', async (route) => {
     const res = await route.fetch();
     const body = await res.json();
