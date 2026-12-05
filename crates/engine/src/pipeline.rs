@@ -1145,8 +1145,16 @@ impl Engine {
         }
         let at_ms = kept.as_ref().map_or(last.t_ms, |n| n.at_ms.max(last.t_ms));
         merged.t_ms = at_ms;
-        let driving = matches!(merged.gear, Some(model::Gear::D | model::Gear::R | model::Gear::N))
-            || merged.speed_kmh.is_some_and(|v| v.abs() > 1.0);
+        // driving by the gear; by the speed only with no gear known and no charge going on (a car in P, or plugged in
+        // and charging, that shows a km/h or two stands still). A P or a charge older than the speed by more than
+        // [`STILL_HOLDS_MS`] doesn't hold a moving car still.
+        let older = |f: &str| match (at.get(f), at.get("speed_kmh")) {
+            (Some(&t), Some(&v)) => t.saturating_add(STILL_HOLDS_MS) < v,
+            _ => false,
+        };
+        let gear = merged.gear.filter(|g| *g != model::Gear::P || !older("gear"));
+        let charging = merged.charging.filter(|_| !older("charging"));
+        let driving = crate::live::drives(gear, merged.speed_kmh, charging);
         // the newest word on charging: a value that old charge left must not look current
         let not_charging = driving || merged.charging == Some(false);
         if not_charging {
@@ -3178,6 +3186,9 @@ pub(crate) enum Noted {
     /// Those an input's data left (its data stored, not yet built into the timeline).
     Api,
 }
+
+/// How much older than the speed a gear of P, or a charge, may be and still say the car stands still (ms).
+const STILL_HOLDS_MS: u64 = 120_000;
 
 /// The values of a charge, cleared from the Now once the car is not charging (the charger's volts and amps stay:
 /// they read 0 then, at their own time).

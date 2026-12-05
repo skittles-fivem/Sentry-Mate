@@ -531,3 +531,60 @@ fn a_newer_charge_limit_from_the_tesla_api_beats_an_older_one_on_can_when_judgin
         assert_eq!(json(&now.charge)["target_pct"], 100.0, "{}", json(&now.charge));
     });
 }
+
+/// A charge on the CAN bus (no speed, no gear there), and then the local TeslaMate's newest values: `api`.
+async fn charging_then(api: Sample) -> serde_json::Value {
+    let (k, _) = can_charge(Charge::new(10.0, 30.0, lately())).await;
+    let car = k.db.car_for_key(KEY).unwrap().expect("a car for the key");
+    k.engine.feed_points(Input::TeslamateLocal, car, vec![Sample { t_ms: wall_ms() / 1000 * 1000, ..api }], Vec::new());
+    k.engine.idle().await;
+    json(&tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap())
+}
+
+/// TeslaMate's values of a car plugged in and charging at 48 A, with the last speed it sent (a km/h or two, from
+/// creeping into the spot) carried with a new time.
+fn plugged_in(gear: Option<model::Gear>, speed_kmh: f64) -> Sample {
+    Sample {
+        gear,
+        speed_kmh: Some(speed_kmh),
+        charging: Some(true),
+        charger_voltage_v: Some(240.0),
+        charger_current_a: Some(48.0),
+        charge_power_kw: Some(11.5),
+        battery_power_kw: Some(-11.0),
+        ..Sample::default()
+    }
+}
+
+#[test]
+fn a_car_in_park_plugged_in_and_charging_is_charging_not_driving_whatever_small_speed_an_input_carries() {
+    rt().block_on(async {
+        let now = charging_then(plugged_in(Some(model::Gear::P), 2.0)).await;
+        assert_eq!(now["state"], "charging", "{now}");
+        assert_eq!(now["driving"], false, "{now}");
+        assert!(now["drive"].is_null(), "{now}");
+        // the charge's power stays (it went with a car taken to be driving)
+        assert_eq!(now["charge"]["power_kw"]["value"], 11.5, "{now}");
+        // and the state's start is no later than the Now (a negative time in it shown as "this drive -18 s")
+        assert!(now["since_ms"].as_u64().unwrap() <= now["at_ms"].as_u64().unwrap(), "{now}");
+    });
+}
+
+#[test]
+fn a_charging_car_with_no_gear_known_is_charging_though_an_input_says_one_mph() {
+    rt().block_on(async {
+        // (TeslaFi's whole mph: 1 mph is 1.6 km/h)
+        let now = charging_then(plugged_in(None, 1.609_344)).await;
+        assert_eq!(now["state"], "charging", "{now}");
+        assert_eq!(now["driving"], false, "{now}");
+    });
+}
+
+#[test]
+fn a_car_in_drive_is_driving_though_an_old_charge_says_charging() {
+    rt().block_on(async {
+        let now =
+            charging_then(Sample { gear: Some(model::Gear::D), speed_kmh: Some(40.0), ..Sample::default() }).await;
+        assert_eq!(now["state"], "driving", "{now}");
+    });
+}

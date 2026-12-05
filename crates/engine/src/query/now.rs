@@ -479,6 +479,12 @@ fn quiet_charging_word(n: &Now, now_ms: u64) -> &'static str {
     if now_ms.saturating_sub(n.at_ms) < timeline::charge_carry_ms(&n.sample) { "charging" } else { "asleep" }
 }
 
+/// Whether a Now shows the car driving ([`crate::live::drives`]): a Now stored before that rule, of a charging car
+/// with no gear out of P that its speed alone made driving, is not driving.
+fn drives_now(n: &Now) -> bool {
+    n.driving && (matches!(n.sample.gear, Some(Gear::D | Gear::R | Gear::N)) || n.sample.charging != Some(true))
+}
+
 /// The state word of a Now: driving, charging, parked, asleep or unknown.
 pub fn state_word(n: Option<&Now>) -> &'static str {
     state_word_at(n, now_ms())
@@ -489,7 +495,7 @@ pub fn state_word(n: Option<&Now>) -> &'static str {
 /// whatever its buses do, until that sign runs out.
 pub(crate) fn state_word_at(n: Option<&Now>, now_ms: u64) -> &'static str {
     let Some(n) = n else { return "unknown" };
-    if n.driving {
+    if drives_now(n) {
         return "driving";
     }
     // no state span says so (the newest span is a sliver of unknown), but the newest sample shows the car standing
@@ -516,7 +522,7 @@ pub(crate) fn state_word_with(n: Option<&Now>, spans: &[model::StateSpan]) -> &'
 
 fn state_word_with_at(n: Option<&Now>, spans: &[model::StateSpan], now_ms: u64) -> &'static str {
     let word = state_word_at(n, now_ms);
-    let Some(n) = n.filter(|n| !n.driving) else { return word };
+    let Some(n) = n.filter(|n| !drives_now(n)) else { return word };
     // the newest span that is not unknown, when it goes on past the newest sample
     let newest = spans.iter().find(|s| s.state != State::Unknown).filter(|s| s.end_ms >= n.at_ms);
     // the buses went quiet after the newest sample: asleep, or the online stretch of a quiet gap (no bus awake, from
@@ -694,7 +700,7 @@ pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<Stat
     // (the timeline's: [`row_under_way`]) before it began is the same one, its start the row's (after a restart the
     // newest values may show it from a later second than the row's end, while the car's work is behind)
     let activity = e.inner.live.activity(car, at);
-    let drive = if n.is_some_and(|n| n.driving) {
+    let drive = if n.is_some_and(drives_now) {
         db.list::<Drive>(car, &db::Query { source: Some(Source::Live), ..db::Query::default().limit(1) })?
             .items
             .into_iter()
@@ -1076,7 +1082,7 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
         }),
         _ => None,
     };
-    let driving = n.as_ref().is_some_and(|n| n.driving);
+    let driving = n.as_ref().is_some_and(drives_now);
     let drive = drive
         .map(|d| DriveNow {
             drive_id: d.id.to_string(),

@@ -115,9 +115,21 @@ pub(crate) struct Activity {
     pub(crate) inputs: model::Inputs,
 }
 
-/// What a second shows the car doing: driving (in D, R or N, or moving), charging, neither, or nothing said.
+/// Whether the car drives by its gear, speed and charging: in D, R or N; with no gear known, moving (over 1 km/h)
+/// while not charging. A car in P, or charging (plugged in) with no gear out of P, stands still whatever speed it
+/// shows: a speed of a km/h or two then is an input's last reading carried with a new time, or noise.
+pub(crate) fn drives(gear: Option<model::Gear>, speed_kmh: Option<f64>, charging: Option<bool>) -> bool {
+    match gear {
+        Some(model::Gear::D | model::Gear::R | model::Gear::N) => true,
+        Some(model::Gear::P) => false,
+        None => charging != Some(true) && speed_kmh.is_some_and(|v| v.abs() > 1.0),
+    }
+}
+
+/// What a second shows the car doing: driving ([`drives`]), charging, neither, or nothing said.
 fn doing_of(s: &Sample) -> Option<Option<Doing>> {
-    let moving = s.speed_kmh.map(|v| v.abs() > 1.0);
+    // (a speed tells only with no gear and no charge said: in P, or charging, the car stands still)
+    let moving = if s.charging == Some(true) { None } else { s.speed_kmh.map(|v| v.abs() > 1.0) };
     let geared = s.gear.map(|g| matches!(g, model::Gear::D | model::Gear::R | model::Gear::N));
     match (geared.or(moving), s.charging) {
         (Some(true), _) => Some(Some(Doing::Driving)),
@@ -478,6 +490,30 @@ fn drain(weak: &Weak<Inner>) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_car_in_park_or_charging_is_not_driving_by_a_small_speed_and_one_with_no_gear_and_no_charge_is() {
+        use model::Gear::{D, N, P, R};
+        // the gear out of P drives, whatever else
+        for g in [D, R, N] {
+            assert!(drives(Some(g), Some(0.0), Some(true)), "{g:?}");
+        }
+        // in P, or charging with no gear known: standing still, though an input says 1 mph
+        assert!(!drives(Some(P), Some(1.6), None));
+        assert!(!drives(Some(P), Some(1.6), Some(true)));
+        assert!(!drives(None, Some(1.6), Some(true)));
+        // no gear, no charge: the speed tells
+        assert!(drives(None, Some(1.6), None));
+        assert!(drives(None, Some(30.0), Some(false)));
+        assert!(!drives(None, Some(0.5), None));
+        assert!(!drives(None, None, None));
+        // a second's doing the same way: charging, not driving
+        let s = |gear, speed_kmh, charging| Sample { gear, speed_kmh, charging, ..Sample::default() };
+        assert_eq!(doing_of(&s(Some(P), Some(1.6), Some(true))), Some(Some(Doing::Charging)));
+        assert_eq!(doing_of(&s(None, Some(1.6), Some(true))), Some(Some(Doing::Charging)));
+        assert_eq!(doing_of(&s(None, Some(1.6), None)), Some(Some(Doing::Driving)));
+        assert_eq!(doing_of(&s(Some(D), None, Some(true))), Some(Some(Doing::Driving)));
+    }
 
     fn kit() -> (tempfile::TempDir, Engine, CarId) {
         let dir = tempfile::tempdir().unwrap();
