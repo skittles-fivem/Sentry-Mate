@@ -729,6 +729,8 @@ fn a_job_holding_the_cars_lock_lets_the_switch_in() {
         while !e.car_lock_held_for_tests(car) {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        let asked = std::time::Instant::now();
+        let turns_before = e.lane_turns_for_tests(car);
         e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
         let mut waited_for = None;
         for _ in 0..600_000 {
@@ -746,6 +748,14 @@ fn a_job_holding_the_cars_lock_lets_the_switch_in() {
         let r = full_done(&e).await;
         stop.store(true, Ordering::SeqCst);
         job.join().unwrap();
+        // (what the run cost: its time, the car's lane's turns, the waits for the car's lock as live work)
+        eprintln!(
+            "the full rebuild done {:?} after it was asked for (before it, {turns_before} lane turns): {} lane turns, \
+             {:?}",
+            asked.elapsed(),
+            e.lane_turns_for_tests(car),
+            e.car_lock_waits_for_tests(car)
+        );
         assert_eq!(r.status, FullStatus::Done, "{r:#?}");
         assert!(switched(&k, &e, car));
         assert!(

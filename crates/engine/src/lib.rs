@@ -543,6 +543,9 @@ pub(crate) struct Inner {
     pub(crate) working: Mutex<HashMap<u64, Working>>,
     /// What holds each car's lock now, where the holder says so ([`Engine::held_by`]): what, since when, its token.
     car_holder: Mutex<HashMap<CarId, (String, u64, u64)>>,
+    /// Per car, the longest a holder that says so held its lock, and what it was (tests:
+    /// [`Engine::longest_hold_for_tests`]).
+    longest_holds: Mutex<HashMap<CarId, (u64, String)>>,
     /// Tests: the noted spans rebuilt ([`Engine::rebuild_noted`]), and a wait after each, the car held.
     pub(crate) noted_spans: AtomicU64,
     pub(crate) noted_pause_ms: AtomicU64,
@@ -985,6 +988,7 @@ impl Engine {
                 full_end_put_fail: std::sync::atomic::AtomicBool::new(false),
                 working: Mutex::new(HashMap::new()),
                 car_holder: Mutex::new(HashMap::new()),
+                longest_holds: Mutex::new(HashMap::new()),
                 noted_spans: AtomicU64::new(0),
                 noted_pause_ms: AtomicU64::new(0),
                 lane_budget_ms: AtomicU64::new(0),
@@ -1713,12 +1717,34 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub(crate) struct LiveWait {
     waiting: AtomicUsize,
     taken: AtomicU64,
+    /// Of those taken, the ones that found the lock held, and how long they waited in all (µs); the steps of long
+    /// work that waited for live work to have it ([`LiveWait::let_in`]), and how long in all (µs)
+    /// ([`Engine::car_lock_waits_for_tests`]).
+    waited: AtomicU64,
+    wait_us: AtomicU64,
+    let_ins: AtomicU64,
+    let_in_us: AtomicU64,
+}
+
+/// µs since `t`.
+fn us_since(t: std::time::Instant) -> u64 {
+    u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 impl LiveWait {
     fn lock<'a>(&self, l: &'a Mutex<()>) -> std::sync::MutexGuard<'a, ()> {
         self.waiting.fetch_add(1, Ordering::SeqCst);
-        let held = lock(l);
+        let held = match l.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let began = std::time::Instant::now();
+                let g = lock(l);
+                self.waited.fetch_add(1, Ordering::Relaxed);
+                self.wait_us.fetch_add(us_since(began), Ordering::Relaxed);
+                g
+            }
+        };
         self.taken.fetch_add(1, Ordering::SeqCst);
         self.waiting.fetch_sub(1, Ordering::SeqCst);
         held
@@ -1731,11 +1757,14 @@ impl LiveWait {
         mut waiting: impl FnMut() -> bool,
     ) -> Option<std::sync::MutexGuard<'a, ()>> {
         self.waiting.fetch_add(1, Ordering::SeqCst);
+        let began = std::time::Instant::now();
+        let mut tries = 0u32;
         let held = loop {
             match l.try_lock() {
                 Ok(g) => break Some(g),
                 Err(std::sync::TryLockError::Poisoned(p)) => break Some(p.into_inner()),
                 Err(std::sync::TryLockError::WouldBlock) => {
+                    tries += 1;
                     if !waiting() {
                         break None;
                     }
@@ -1743,6 +1772,10 @@ impl LiveWait {
                 }
             }
         };
+        if tries > 0 {
+            self.waited.fetch_add(1, Ordering::Relaxed);
+            self.wait_us.fetch_add(us_since(began), Ordering::Relaxed);
+        }
         // (one that gave up counts as had it: a job waiting for it to have the lock goes on)
         self.taken.fetch_add(1, Ordering::SeqCst);
         self.waiting.fetch_sub(1, Ordering::SeqCst);
@@ -1752,15 +1785,34 @@ impl LiveWait {
     /// Waits until those waiting now have had the lock (at most `cap`); whether they all had it.
     fn let_in(&self, cap: std::time::Duration) -> bool {
         let target = self.taken.load(Ordering::SeqCst) + self.waiting.load(Ordering::SeqCst) as u64;
-        let until = std::time::Instant::now() + cap;
+        let began = std::time::Instant::now();
+        let until = began + cap;
+        if self.taken.load(Ordering::SeqCst) < target {
+            self.let_ins.fetch_add(1, Ordering::Relaxed);
+        }
         while self.taken.load(Ordering::SeqCst) < target {
             if std::time::Instant::now() >= until {
+                self.let_in_us.fetch_add(us_since(began), Ordering::Relaxed);
                 return false;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        self.let_in_us.fetch_add(us_since(began), Ordering::Relaxed);
         true
     }
+}
+
+/// How a car's lock was waited for ([`Engine::car_lock_waits_for_tests`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CarLockWaits {
+    /// Takings of the lock as live work (an input's data, a lane's turn, a full rebuild's copy or switch).
+    pub taken: u64,
+    /// Of those, the ones that found it held, and how long they waited in all (ms).
+    pub waited: u64,
+    pub wait_ms: u64,
+    /// Steps of long work that waited for the live work waiting then to have the lock, and how long in all (ms).
+    pub let_ins: u64,
+    pub let_in_ms: u64,
 }
 
 /// How long long work holds a car's lock at most while live work could want it ([`CarHold::should_yield`]): new
@@ -1900,9 +1952,17 @@ pub(crate) struct HeldBy {
 
 impl Drop for HeldBy {
     fn drop(&mut self) {
-        let mut h = lock(&self.e.inner.car_holder);
-        if h.get(&self.car).is_some_and(|x| x.2 == self.token) {
-            h.remove(&self.car);
+        let gone = {
+            let mut h = lock(&self.e.inner.car_holder);
+            if h.get(&self.car).is_some_and(|x| x.2 == self.token) { h.remove(&self.car) } else { None }
+        };
+        // (the longest hold kept for tests: [`Engine::longest_hold_for_tests`])
+        if let Some((what, since_ms, _)) = gone {
+            let held = now_ms().saturating_sub(since_ms);
+            let mut l = lock(&self.e.inner.longest_holds);
+            if l.get(&self.car).is_none_or(|(ms, _)| *ms < held) {
+                l.insert(self.car, (held, what));
+            }
         }
     }
 }
@@ -1933,6 +1993,26 @@ impl Engine {
     #[doc(hidden)]
     pub fn lane_turns_for_tests(&self, car: CarId) -> u64 {
         lock(&self.inner.lane_turns).remove(&car).unwrap_or(0)
+    }
+
+    /// How `car`'s lock was waited for as live work, since the engine started (tests: what long work's holds cost).
+    #[doc(hidden)]
+    pub fn car_lock_waits_for_tests(&self, car: CarId) -> CarLockWaits {
+        let Some(w) = lock(&self.inner.car_waiting).get(&car).cloned() else { return CarLockWaits::default() };
+        CarLockWaits {
+            taken: w.taken.load(Ordering::SeqCst),
+            waited: w.waited.load(Ordering::Relaxed),
+            wait_ms: w.wait_us.load(Ordering::Relaxed) / 1000,
+            let_ins: w.let_ins.load(Ordering::Relaxed),
+            let_in_ms: w.let_in_us.load(Ordering::Relaxed) / 1000,
+        }
+    }
+
+    /// The longest `car`'s lock was held by a holder that names itself ([`Engine::held_by`]) since the last call, and
+    /// by what (tests: a hold that keeps live work waiting).
+    #[doc(hidden)]
+    pub fn longest_hold_for_tests(&self, car: CarId) -> Option<(u64, String)> {
+        lock(&self.inner.longest_holds).remove(&car)
     }
 
     /// Builds each noted window whole instead of in slices, as [`Options::noted_slice_ms`] `0` does, on an engine
