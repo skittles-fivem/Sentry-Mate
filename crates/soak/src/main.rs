@@ -484,7 +484,6 @@ async fn run(o: Opts) -> Res<u8> {
             teslafi_months: o.teslafi_months,
             can_hours: o.can_export_hours,
             mean: Duration::from_secs_f64(o.chaos_every_secs.max(0.2)),
-            tokens: tokens.clone(),
             uploaders: (0..n).map(|i| pool.for_car(i)).collect(),
             import_busy: AsyncMutex::new(()),
             can_exports: std::sync::atomic::AtomicU32::new(0),

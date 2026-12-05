@@ -31,8 +31,7 @@ pub struct Chaos {
     pub teslafi_months: u32,
     pub can_hours: u64,
     pub mean: Duration,
-    /// Each measured car's upload token and its bridge's uploader (a CAN export's key is tied to the car with them).
-    pub tokens: Vec<String>,
+    /// Each measured car's bridge's uploader (a CAN export's key is sent from the car's address before its import).
     pub uploaders: Vec<Arc<crate::feed::Uploader>>,
     /// Only one import runs at a time on the server; the chaos keeps to that (an import waits its turn).
     pub import_busy: AsyncMutex<()>,
@@ -67,8 +66,9 @@ const ACTIONS: &[(&str, u32)] = &[
     ("reads", 6),
 ];
 
-/// The import kinds: one runs at a time, so the one picked is the kind that ended well the fewest times (then the
-/// one started the fewest), so each gets its turn however long another takes.
+/// The import kinds: one runs at a time, so the one picked is the kind that ended (well or failed) the fewest times
+/// (then the one started the fewest), so each gets its turn however long another takes, and one that keeps failing
+/// does not take every turn.
 const IMPORTS: &[&str] = &["import_teslamate", "import_teslafi", "import_can"];
 
 fn fewest_ok_import(s: &S) -> &'static str {
@@ -76,7 +76,7 @@ fn fewest_ok_import(s: &S) -> &'static str {
         IMPORTS
             .iter()
             .copied()
-            .min_by_key(|k| sh.actions.get(*k).map_or((0, 0), |a| (a.ok, a.started)))
+            .min_by_key(|k| sh.actions.get(*k).map_or((0, 0), |a| (a.ok + a.failed, a.started)))
             .unwrap_or("import_teslamate")
     })
 }
@@ -397,24 +397,33 @@ async fn import(c: &Chaos, name: &str, car: &str, _rng: &mut Rng, stop: &mut Sto
         _ => {
             // a new key every time (an export of logs already here would only be skipped), ending now, tied to the
             // picked car first, so its logs land in that car's live day beside its own key's: its first log sent by
-            // the car's bridge (a car's token ties a key to the car), then the key assigned to the car as an admin
-            // does on Settings → Cars
+            // a bridge with a token for a new car (the key then waits for a car, as a new bridge's does; a car's own
+            // token takes only that car's key), then the key assigned to the car as an admin does on Settings → Cars
             let n = c.can_exports.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let start = now.saturating_sub(c.can_hours * 3_600_000);
             let (p, key, first) =
                 setup::can_export(&c.dir, seed, 20_000 + n, start - start % 60_000, c.can_hours).await?;
             let i = c.cars.iter().position(|x| x == car).unwrap_or(0);
-            if let (Some(log), Some(token), Some(up)) = (first, c.tokens.get(i), c.uploaders.get(i)) {
+            if let (Some(log), Some(up)) = (first, c.uploaders.get(i)) {
                 let tied = async {
-                    up.deliver(token, &log.name, &log.bytes, &c.s, stop, |_| {}).await?;
-                    up.deliver(token, &log.sidecar_name(), &log.sidecar_bytes(), &c.s, stop, |_| {}).await
+                    let token = setup::new_car_token(w).await?;
+                    up.deliver(&token, &log.name, &log.bytes, &c.s, stop, |_| {}).await?;
+                    up.deliver(&token, &log.sidecar_name(), &log.sidecar_bytes(), &c.s, stop, |_| {}).await
                 };
                 if let Err(e) = tied.await {
                     let _ = std::fs::remove_file(&p);
                     return Err(format!("failed:tying the key to {car}: {e}"));
                 }
             }
-            let r = w.send("PATCH", &format!("/api/v1/can-keys/{key}"), json!({ "car": car })).await?;
+            // (the key is known once the server judged the log: a moment after it was stored)
+            let mut r = w.send("PATCH", &format!("/api/v1/can-keys/{key}"), json!({ "car": car })).await?;
+            for _ in 0..10 {
+                if r.ok() || r.code() != "no_such_key" {
+                    break;
+                }
+                nap(stop, Duration::from_secs(1)).await;
+                r = w.send("PATCH", &format!("/api/v1/can-keys/{key}"), json!({ "car": car })).await?;
+            }
             if !r.ok() {
                 let _ = std::fs::remove_file(&p);
                 return Err(format!("failed:assigning the key to {car}: {} {}", r.status, r.code()));
