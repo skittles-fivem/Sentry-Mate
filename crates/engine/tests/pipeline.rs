@@ -2736,3 +2736,22 @@ fn a_stop_while_a_rebuild_job_waits_to_start_leaves_it_marked_and_the_next_start
         next_start_finishes(&k, car).await;
     });
 }
+
+/// A preferred key set once the engine is stopping (the web side still answers while the engine stops): the car row
+/// is stored and no rebuild job starts, but the whole rebuild it asks for is left marked, so the next engine on the
+/// same folder does it, as a full rebuild would. Never lost for good.
+#[test]
+fn a_preferred_key_set_while_the_engine_stops_leaves_its_rebuild_marked_for_the_next_start() {
+    rt().block_on(async {
+        let k = kit();
+        let car = car_of_minutes(&k, 4).await;
+        assert!(!k.engine.rebuild_pending(car));
+        stop_writers(&k.engine).await;
+        let r = k.engine.set_preferred(KEY, true);
+        assert!(r.is_err(), "a rebuild job was started once the engine was stopping: {r:?}");
+        assert_eq!(k.db.car(car).unwrap().unwrap().preferred_key.as_deref(), Some(KEY), "the key was not stored");
+        assert!(k.engine.rebuild_pending(car), "the rebuild the preferred key asks for is lost");
+        assert_eq!(k.engine.writers_running(), 0, "the mark left a writer running");
+        next_start_finishes(&k, car).await;
+    });
+}

@@ -402,10 +402,20 @@ impl Engine {
     /// marked for the next start ([`Engine::rebuild_left_for_next_start`]).
     pub fn rebuild_because(&self, scope: Scope, what: What, cause: Cause, settle: bool) -> Result<Job> {
         let handle = self.handle()?;
-        // (taken before the job is listed: one that never starts is never listed as waiting)
-        let Some(writer) = self.writer() else { return Err(crate::Error::Other(crate::STOPPED_HERE.into())) };
         let (from_ms, to_ms) =
             (scope.from_ms.unwrap_or(0), scope.to_ms.unwrap_or(u64::MAX).max(scope.from_ms.unwrap_or(0)));
+        // (taken before the job is listed: one that never starts is never listed as waiting)
+        let Some(writer) = self.writer() else {
+            // the change that asks for a whole rebuild is already stored (a preferred key, logs moved to the car): its
+            // mark is put here and now, so the next start makes the period again; a narrow rebuild's note was put
+            // before it was asked for ([`Engine::note_redo`])
+            if what.whole {
+                for car in self.rebuild_cars(scope.car)? {
+                    self.mark_rebuild_left(car, from_ms, to_ms)?;
+                }
+            }
+            return Err(crate::Error::Other(crate::STOPPED_HERE.into()));
+        };
         let settle_until = if settle { now_ms().saturating_add(self.inner.opts.rebuild_settle_ms) } else { 0 };
         let st = {
             let mut pending = lock(&self.inner.pending_jobs);
@@ -538,30 +548,50 @@ impl Engine {
         if !lock(&st.what).whole {
             return Ok(());
         }
-        let db = &self.inner.db;
-        let cars: Vec<CarId> = match st.car {
-            Some(c) => vec![c],
-            None => crate::query::all_cars(self).map_err(|e| crate::Error::Other(e.to_string()))?,
-        };
         let (from_ms, to_ms) = st.period();
-        for car in cars {
-            if lock(&st.marked).contains(&car) || db.car(car)?.is_none() {
+        for car in self.rebuild_cars(st.car)? {
+            if lock(&st.marked).contains(&car) {
                 continue;
             }
-            let l = self.car_lock(car);
-            let _held = lock(&l);
-            let _by = self.held_by(car, "a rebuild job the stop ended marking the time the next start makes again");
-            let (from_ms, to_ms) = match records::rebuild_mark(db, car)? {
-                Some(m) => (m.from_ms.min(from_ms), m.to_ms.max(to_ms)),
-                None => (from_ms, to_ms),
-            };
-            let cut_from_ms = if to_ms == u64::MAX { None } else { self.cut_from(car, to_ms)? };
-            let end_clear = to_ms == u64::MAX || cut_from_ms.is_none();
-            let mark = RebuildMark { from_ms, to_ms, started_ms: now_ms(), cleared: false, end_clear, cut_from_ms };
-            records::put_rebuild_mark(db, car, Some(&mark))?;
-            lock(&st.marked).insert(car);
+            if self.mark_rebuild_left(car, from_ms, to_ms)? {
+                lock(&st.marked).insert(car);
+            }
         }
         Ok(())
+    }
+
+    /// The cars a rebuild of `car` (`None`: of every car) is of.
+    fn rebuild_cars(&self, car: Option<CarId>) -> Result<Vec<CarId>> {
+        Ok(match car {
+            Some(c) => vec![c],
+            None => crate::query::all_cars(self).map_err(|e| crate::Error::Other(e.to_string()))?,
+        })
+    }
+
+    /// A whole rebuild of `car` over `from_ms..to_ms` left for the next start: its mark put (merged with a mark there:
+    /// the next start clears the whole of both, the same every time, then works on the logs). False: no such car.
+    ///
+    /// Under the car's clearing gate, then its lock, as a rebuild job puts its mark: a look at the car that clears an
+    /// old mark meanwhile never deletes this one. Whoever holds the gate ends at its next step, the engine stopping.
+    fn mark_rebuild_left(&self, car: CarId, from_ms: u64, to_ms: u64) -> Result<bool> {
+        let db = &self.inner.db;
+        if db.car(car)?.is_none() {
+            return Ok(false);
+        }
+        let gate = self.clear_gate(car);
+        let _clearing = self.hold_clear_gate(car, &gate);
+        let l = self.car_lock(car);
+        let _held = lock(&l);
+        let _by = self.held_by(car, "a rebuild the stop left marking the time the next start makes again");
+        let (from_ms, to_ms) = match records::rebuild_mark(db, car)? {
+            Some(m) => (m.from_ms.min(from_ms), m.to_ms.max(to_ms)),
+            None => (from_ms, to_ms),
+        };
+        let cut_from_ms = if to_ms == u64::MAX { None } else { self.cut_from(car, to_ms)? };
+        let end_clear = to_ms == u64::MAX || cut_from_ms.is_none();
+        let mark = RebuildMark { from_ms, to_ms, started_ms: now_ms(), cleared: false, end_clear, cut_from_ms };
+        records::put_rebuild_mark(db, car, Some(&mark))?;
+        Ok(true)
     }
 
     /// Tests: the generation of the car's positions' rebuild noted (`None`: none).
