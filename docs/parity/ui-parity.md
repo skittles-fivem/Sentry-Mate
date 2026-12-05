@@ -212,7 +212,7 @@ Not on the CAN bus, and what Sentry Mate does instead:
   Covers: `overview.filter.car`, `overview.control.time_range`, `overview.control.refresh`, `overview.control.shared_crosshair`, `overview.chart.legend_toggle`
 - **Window summary.** Distance driven, net and gross consumption for the period, each with a one-line explanation.
   Covers: `overview.stat.consumption_net`, `overview.stat.consumption_gross`, `overview.stat.distance_logged`
-- **Battery chart.** Battery % and range over the period, with asleep and unknown spans drawn differently.
+- **Battery chart.** Battery % and range over the period, with asleep and unknown spans drawn differently; under them, on the same time axis, the pack's own voltage and current (the battery controller on CAN, so the car's logs only; the current positive into the pack, negative out of it). Each legend chip gives the period's lowest and highest and the value under the cursor; the CSV has the same columns.
   Covers: `overview.chart.charge_level`, `overview.link.charge_level`
 - **Charging chart.** Charging power, energy added, AC volts and amps (DC charger volts and amps for DC) and battery heating over the period; lines break between sessions.
   Covers: `overview.chart.charging_details.power`, `overview.chart.charging_details.energy`, `overview.chart.charging_details.ac_current`, `overview.chart.charging_details.ac_voltage`, `overview.chart.charging_details.battery_heater`, `overview.link.charging_stats`

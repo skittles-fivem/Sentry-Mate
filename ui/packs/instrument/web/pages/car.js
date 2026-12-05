@@ -189,7 +189,7 @@ function windowReads(ctx) {
   const qs = { from_ms: from, to_ms: to };
   return Object.assign([
     ctx.api.get(`cars/${encodeURIComponent(cid)}/statistics`, { period: 'all', ...qs }),
-    ctx.api.get(`cars/${encodeURIComponent(cid)}/series`, { fields: `soc_pct,usable_soc_pct,${rk}`, ...qs, max_points: 720 }),
+    ctx.api.get(`cars/${encodeURIComponent(cid)}/series`, { fields: `soc_pct,${rk},pack_v,pack_a`, ...qs, max_points: 720 }),
     ctx.api.get(`cars/${encodeURIComponent(cid)}/activity`, qs),
     ctx.api.page(`cars/${encodeURIComponent(cid)}/charges`, { from_ms: from - 12 * 3600000, to_ms: to }, { limit: 12 }),
   ], { from, to });
@@ -892,6 +892,7 @@ export async function mount(ctx) {
       metric('Energy added', fig(row.energy_added_kwh), 'energy', { why: blank, explain: blank ? null : `${row.charges ?? 0} ${row.charges === 1 ? 'charge' : 'charges'}, from the pack’s counters${partNote}` }));
 
     const battEl = h('div', { class: 'chart chart--batt' });
+    const packEl = h('div', { class: 'chart chart--pack' });
     const battLegend = h('div', { class: 'legend', role: 'group', 'aria-label': 'Battery chart series' });
     const chgEl = h('div', { class: 'chart chart--chg' });
     const supEl = h('div', { class: 'chart chart--sup' });
@@ -906,9 +907,9 @@ export async function mount(ctx) {
         h('span', { class: 'faint' }, 'Updates by itself when a drive, charge or parked spell starts or ends.')),
       panel({ title: 'Summary', icon: 'stats' }, summary),
       panel({ title: 'Battery', icon: 'battery', cover: ['overview.chart.charge_level', 'overview.control.shared_crosshair', 'overview.chart.legend_toggle'],
-        side: h('span', { class: 'row' }, srcMark(series, { short: true }), csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'battery', p.preset), series.t_ms.map((t, i) => ({ t, soc: series.values.soc_pct?.[i], usable: series.values.usable_soc_pct?.[i], range: series.values[rk]?.[i], state: series.state?.[i] })), [timeColumn('Time', 't', tz), column('Battery', 'soc', 'percent'), column('Usable', 'usable', 'percent'), column(rangeLabel(), 'range', 'range'), column('State', 'state')]) }),
+        side: h('span', { class: 'row' }, srcMark(series, { short: true }), csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'battery', p.preset), series.t_ms.map((t, i) => ({ t, soc: series.values.soc_pct?.[i], range: series.values[rk]?.[i], volts: series.values.pack_v?.[i], amps: series.values.pack_a?.[i], state: series.state?.[i] })), [timeColumn('Time', 't', tz), column('Battery', 'soc', 'percent'), column(rangeLabel(), 'range', 'range'), column('Battery voltage', 'volts', 'voltage'), column('Battery current (into the pack)', 'amps', 'current'), column('State', 'state')]) }),
           h('a', { class: 'panel-link', href: ctx.link('battery'), cover: 'overview.link.charge_level' }, 'Battery', icon('chev-r', 'ico--sm'))) },
-      battLegend, battEl, h('p', { class: 'note' }, 'Shaded blue: asleep (the battery holds). Grey: unknown, no log; the lines break there.', series.sources?.length > 1 ? ` Points: ${series.source_label}. Where SMO has data its seconds are used; the Tesla API only fills what SMO lacks.` : '')),
+      battLegend, battEl, packEl, h('p', { class: 'note' }, 'Shaded blue: asleep (the battery holds). Grey: unknown, no log; the lines break there. Battery voltage and current are the pack’s own, from the car’s logs (its battery management system): the current is positive into the pack (charging, regenerating) and negative out of it (driving), and none is sent while the car sleeps.', series.sources?.length > 1 ? ` Points: ${series.source_label}. Where SMO has data its seconds are used; the Tesla API only fills what SMO lacks.` : '')),
       panel({ title: 'Charging', icon: 'bolt', cover: ['overview.chart.charging_details.power', 'overview.chart.charging_details.energy', 'overview.chart.charging_details.ac_current', 'overview.chart.charging_details.ac_voltage', 'overview.chart.charging_details.battery_heater'],
         side: h('span', { class: 'row' }, csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'charging', p.preset), chgRows.filter((r) => r.power != null), [timeColumn('Time', 't', tz), column('Charge', 'charge'), column('Kind', 'kind'), column('Power', 'power', 'power'), column('Battery heating', 'heater', 'power'), column('Energy added', 'energy', 'energy'), column('Volts', 'volts', 'voltage'), column('Amps', 'amps', 'current')]) }),
           h('a', { class: 'panel-link', href: ctx.link('charges'), cover: 'overview.link.charging_stats' }, 'Charges', icon('chev-r', 'ico--sm'))) },
@@ -920,7 +921,7 @@ export async function mount(ctx) {
 
     await loadUPlot();
     if (!ctx.alive()) return;
-    batteryChart(battEl, battLegend, series, rk, from, to);
+    batteryChart(battEl, packEl, battLegend, series, rk, from, to);
     await chargingChart(chgEl, supEl, chgLegend, curveNote, chargesIn(charges.items, from, to), from, to, chargesErr);
     });
   }
@@ -973,39 +974,57 @@ export async function mount(ctx) {
 
   const plots = {};
   let chgRows = [];
-  function batteryChart(el, legendHost, series, rk, from, to) {
+  // the battery's level and range above, the pack's own voltage and current under them on the same time axis
+  function batteryChart(el, packEl, legendHost, series, rk, from, to) {
     const xs = series.t_ms.map((t) => t / 1000);
     // asleep is not unknown: the battery holds while the car sleeps, so its line goes on through asleep
     // buckets; it breaks only where nothing is known
     const carry = (a) => { let last = null; return (a || []).map((v, i) => { if (v != null) { last = v; return v; } return series.state?.[i] === 'asleep' ? last : (last = null); }); };
-    const soc = carry(series.values.soc_pct), usable = carry(series.values.usable_soc_pct), rangeKm = carry(series.values[rk]);
+    const soc = carry(series.values.soc_pct), rangeKm = carry(series.values[rk]);
     const range = rangeKm.map((v) => (v == null ? null : convert(v, 'range')));
+    // the pack's voltage and current (the BMS on the CAN bus: only the car's logs have them), the current positive into
+    // the pack (charging, regenerating) and negative out of it (driving), as the Now's; never carried through sleep,
+    // when the car sends none
+    const plain = (a) => xs.map((_, i) => a?.[i] ?? null);
+    const volts = plain(series.values.pack_v), amps = plain(series.values.pack_a);
     const mm = (a) => { const f = a.filter((v) => v != null); return f.length ? [Math.min(...f), Math.max(...f)] : [null, null]; };
     const [s0, s1] = mm(soc), [r0, r1] = mm(range);
     const entries = [
       { key: 'soc', label: 'Battery', color: '--c-soc', plot: 'batt', index: 1, idle: s0 != null ? `${pct(s0)} – ${pct(s1)}` : 'no data' },
-      { key: 'usable', label: 'Usable', color: '--c-power', plot: 'batt', index: 2, idle: span(usable, 'percent') },
-      { key: 'range', label: rk === 'ideal_range_km' ? 'Ideal range' : 'Range as the car shows', color: '--live', plot: 'batt', index: 3, idle: r0 != null ? `${formatNumber(r0, { maximumFractionDigits: 0 })} – ${formatNumber(r1, { maximumFractionDigits: 0 })} ${unitLabel('range')}` : 'no data' },
+      { key: 'range', label: rk === 'ideal_range_km' ? 'Ideal range' : 'Range as the car shows', color: '--live', plot: 'batt', index: 2, idle: r0 != null ? `${formatNumber(r0, { maximumFractionDigits: 0 })} – ${formatNumber(r1, { maximumFractionDigits: 0 })} ${unitLabel('range')}` : 'no data' },
+      { key: 'pack_v', label: 'Battery voltage', color: '--c-power', plot: 'pack', index: 1, idle: span(volts, 'voltage') },
+      { key: 'pack_a', label: 'Battery current', color: '--c-charge', plot: 'pack', index: 2, idle: span(amps, 'current') },
     ];
-    const leg = legendChips(legendHost, entries, plots, xs.length, (i) => [pct(soc[i]), pct(usable[i]), format(rangeKm[i], 'range')]);
-    const make = (width, height) => {
+    const leg = legendChips(legendHost, entries, plots, xs.length, (i) => [pct(soc[i]), format(rangeKm[i], 'range'), format(volts[i], 'voltage'), format(amps[i], 'current')]);
+    const base = (width, height, showX) => {
       const c = colors();
       return {
-        width, height, padding: [rpx(10), rpx(4), 0, 0], legend: { show: false },
+        width, height, padding: [rpx(10), rpx(4), showX ? 0 : rpx(4), 0], legend: { show: false },
         cursor: { sync: { key: sync, setSeries: false }, drag: { x: false, y: false }, points: { size: rpx(8), width: rpx(2), stroke: c.cursor } },
-        scales: { x: { time: true, min: from / 1000, max: to / 1000 }, pct: { range: [0, 100] }, dist: { auto: true, range: (u, a, b) => [0, Math.max(10, (b || 0) * 1.1)] } },
-        axes: [timeAxis(tz, { spanMs: to - from }), unitAxis('pct', '%', { size: 52 }), unitAxis('dist', unitLabel('range'), { size: 66, side: 1 })],
-        series: [{},
-          { label: 'Battery', scale: 'pct', stroke: cssVar('--c-soc'), width: rpx(2), fill: areaFill(cssVar('--c-soc'), 0.2, 0.01), points: { show: false } },
-          { label: 'Usable', scale: 'pct', stroke: cssVar('--c-power'), width: rpx(1.5), dash: [rpx(4), rpx(3)], points: { show: false } },
-          { label: 'Range', scale: 'dist', stroke: c.live, width: rpx(1.5), points: { show: false } }],
         hooks: {
           drawClear: [stateBands(series.state, xs)],
           setCursor: [(u) => { const i = u.cursor.idx; leg.show(i == null || u.cursor.left < 0 ? null : i); }],
         },
       };
     };
-    plots.batt = mountPlot(el, make, [xs, soc, usable, range], ctx, null, 'Battery level, usable level and range over the period');
+    plots.batt = mountPlot(el, (width, height) => ({
+      ...base(width, height, false),
+      scales: { x: { time: true, min: from / 1000, max: to / 1000 }, pct: { range: [0, 100] }, dist: { auto: true, range: (u, a, b) => [0, Math.max(10, (b || 0) * 1.1)] } },
+      axes: [timeAxis(tz, { show: false, spanMs: to - from }), unitAxis('pct', '%', { size: 52 }), unitAxis('dist', unitLabel('range'), { size: 66, side: 1 })],
+      series: [{},
+        { label: 'Battery', scale: 'pct', stroke: cssVar('--c-soc'), width: rpx(2), fill: areaFill(cssVar('--c-soc'), 0.2, 0.01), points: { show: false } },
+        { label: 'Range', scale: 'dist', stroke: colors().live, width: rpx(1.5), points: { show: false } }],
+    }), [xs, soc, range], ctx, null, 'Battery level and range over the period');
+    // volts: the data's own span with some room, on whole 5 V; amps: always from out of the pack to into it, 0 inside
+    const roomy = (u, a, b) => { if (a == null) return [300, 400]; const pad = Math.max(2, (b - a) * 0.12); return [Math.floor((a - pad) / 5) * 5, Math.ceil((b + pad) / 5) * 5]; };
+    plots.pack = mountPlot(packEl, (width, height) => ({
+      ...base(width, height, true),
+      scales: { x: { time: true, min: from / 1000, max: to / 1000 }, v: { range: roomy }, a: { range: (u, a, b) => [Math.min(-5, (a ?? 0) * 1.12), Math.max(5, (b ?? 0) * 1.12)] } },
+      axes: [timeAxis(tz, { spanMs: to - from }), unitAxis('v', unitLabel('voltage'), { size: 52 }), unitAxis('a', unitLabel('current'), { size: 66, side: 1 })],
+      series: [{},
+        { label: 'Battery voltage', scale: 'v', stroke: cssVar('--c-power'), width: rpx(1.5), points: { show: false } },
+        { label: 'Battery current', scale: 'a', stroke: cssVar('--c-charge'), width: rpx(1.5), points: { show: false } }],
+    }), [xs, volts, amps], ctx, null, 'Battery voltage and current over the period, the current positive into the pack');
   }
 
   async function chargingChart(el, supEl, legendHost, noteEl, charges, from, to, failed = null) {

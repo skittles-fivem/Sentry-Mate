@@ -154,6 +154,7 @@
 .chart--batt { height: round(15rem, var(--e)); }
 .chart--chg { height: round(11rem, var(--e)); }
 .chart--sup { height: round(9.5rem, var(--e)); margin-top: round(0.25rem, var(--e)); }
+.chart--pack { height: round(9.5rem, var(--e)); margin-top: round(0.25rem, var(--e)); }
 .today-empty { padding: round(0.5rem, var(--e)) round(1.375rem, var(--e)); }
 
 /* tiers */
