@@ -3,28 +3,47 @@
 //!
 //! It starts the real `sentry-mate serve` on a fresh data folder and localhost ports, sets it up as an owner does
 //! (the first admin from the setup code, the cars brought in from a made-up TeslaMate backup, each car's CAN Bridge
-//! given an upload token from its own page), then for the whole run:
+//! given an upload token from its own page, a local TeslaMate added with its cars matched), and gives it real data
+//! before the run:
+//!
+//! - each car's bridge sends days of CAN logs at once (`--history-days`; a few hours for the full-rate cars), as one
+//!   back from days away does: the same car and key as its live logs, its chain unbroken;
+//! - the second car gets years of TeslaMate history before its first CAN log (`--api-history-days`): API data only;
+//! - a made-up MQTT broker on 127.0.0.1 publishes TeslaMate values for the cars all along (see `mqtt`), so their
+//!   stored API data grows while full rebuilds run, as the owner's did.
+//!
+//! Then for the whole run:
 //!
 //! - each car's made-up CAN Bridge uploads a log every minute over the upload port as its minute ends (drives,
-//!   charges, parking: the `synth` car's day, kept awake so it always has a log), and some cars also stream live
-//!   frames (`/api/can/live`: load only, it feeds the Stream Deck, not the Overview);
-//! - the chaos fires every heavy action through the HTTP API at random, overlapping (see `chaos`), and restarts the
-//!   server now and then (SIGTERM or SIGKILL);
-//! - the watcher reads the live stream (`/api/v1/events`) as the Overview page does: a log posted is shown once a
-//!   `now` of its car carries an `at_ms` at its newest values. A car whose oldest unshown data is older than the
-//!   threshold is a STALL: `/system/health` (what holds each car, the live stats), the car's REST Now and health,
-//!   the full rebuild, the chaos running and the server's log are written to a report of its own at once.
+//!   charges, parking: the `synth` car's day, kept awake so it always has a log; some cars at the car's own rates,
+//!   frames 10 ms to 1 s apart), from several loopback addresses as a fleet comes from many; some cars also stream
+//!   live frames (`/api/can/live`: load only, it feeds the Stream Deck, not the Overview); the third car's CAN
+//!   logger stops part way while its API data goes on;
+//! - the chaos fires every heavy action through the HTTP API at random, overlapping (see `chaos`): imports of data
+//!   ending now, and inside a full rebuild under way a pause, a resume, "tonight", a cancel or a restart; and the
+//!   server is restarted now and then (SIGTERM or SIGKILL);
+//! - the watcher reads the live stream (`/api/v1/events`) as the Overview page does: a log is shown once its car's
+//!   Now has a value read from the car (SMO) at its newest sample. A log not shown within the threshold of its due
+//!   time (when the bridge sends it), whether the server is slow to take it or to show it, is a STALL: `/system/health`
+//!   (what holds each car, the live stats), the car's REST Now and health, the full rebuild, the chaos running and
+//!   the server's log are written to a report of its own at once;
+//! - with `--browser`, headless Chromium has the Overview of a few cars open and the page's drawing is measured too.
 //!
-//! A summary is printed every minute; `report.json` is written at the end. The exit code is 1 when a car stalled
-//! outside a restart's grace, 0 when none did, 2 when the run itself failed. The same `--seed` makes the same cars,
-//! logs and chaos choices (the timing is the machine's), so a stall can be played again.
+//! A summary is printed every minute; `report.json` is written at the end. The exit code is 1 when a stall counts
+//! (one a restart does not excuse: see `state::Stall::excused`), 3 when the run measured too little (a car with
+//! fewer than `--coverage-pct` of its logs taken or a gap of more than 2 minutes and the threshold, a heavy action
+//! that never ended well, the connections page behind, no full rebuild working for `--min-full-rebuild-mins`), 2
+//! when the run itself failed, 0 otherwise. The same `--seed` makes the same cars, logs and chaos choices (the timing
+//! is the machine's), so a stall can be played again.
 //!
 //! Everything is made up: the cars, VINs, keys, positions (open sea) and accounts.
 
+mod browser;
 mod chaos;
 mod feed;
 mod http;
 mod live;
+mod mqtt;
 mod server;
 mod setup;
 mod state;
@@ -39,7 +58,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, watch as tw};
+use tokio::sync::{Mutex as AsyncMutex, watch as tw};
 use util::{Res, Rng, now_ms, quantile, utc};
 
 #[derive(Parser, Debug, Clone)]
@@ -58,9 +77,13 @@ struct Opts {
     /// feeds the Stream Deck, not the Overview, so it is not measured).
     #[arg(long)]
     live_cars: Option<u32>,
+    /// Of them, how many send frames at the car's own rates (10 ms to 1 s apart) rather than at most once a second
+    /// (default: one in 8, at least one; the last cars).
+    #[arg(long)]
+    full_rate_cars: Option<u32>,
     #[arg(long, default_value_t = 120)]
     minutes: u64,
-    /// A car's newest posted data not on its Overview after this long is a stall.
+    /// A car's log not on its Overview this long after it was due is a stall.
     #[arg(long, default_value_t = 5.0)]
     threshold_secs: f64,
     #[arg(long, default_value_t = 1)]
@@ -68,9 +91,28 @@ struct Opts {
     /// Where the data, logs and reports go (made fresh; default `soak-<seed>-<time>` here).
     #[arg(long)]
     out: Option<PathBuf>,
-    /// The cars' day starts this long before the run: its logs are the backlog sent at the start (not measured).
-    #[arg(long, default_value_t = 20)]
-    backlog_minutes: u64,
+    /// Days of CAN logs each car's bridge sends before the run (a log a minute, ending at the run's start).
+    #[arg(long, default_value_t = 7.0)]
+    history_days: f64,
+    /// Hours of CAN logs the full-rate cars send before the run (their logs are large).
+    #[arg(long, default_value_t = 2.0)]
+    full_rate_history_hours: f64,
+    /// Days of TeslaMate history the second car gets before its first CAN log (API data only; 0: none).
+    #[arg(long, default_value_t = 730)]
+    api_history_days: u32,
+    /// The third car's CAN logger stops this long into the run while its API data goes on (default: a third of the
+    /// run; 0: never).
+    #[arg(long)]
+    logger_stops_after_mins: Option<u64>,
+    /// After the history, wait at most this long for the server to have nothing queued before the run starts.
+    #[arg(long, default_value_t = 30)]
+    settle_mins: u64,
+    /// TeslaMate cars on the made-up broker, matched to the first cars (default: every car, at most 32, the most
+    /// the local TeslaMate input takes).
+    #[arg(long)]
+    teslamate_cars: Option<u32>,
+    #[arg(long)]
+    no_teslamate: bool,
     /// The mean time between two chaos actions.
     #[arg(long, default_value_t = 8.0)]
     chaos_every_secs: f64,
@@ -81,16 +123,22 @@ struct Opts {
     restart_every_mins: f64,
     #[arg(long)]
     no_restarts: bool,
-    /// After a restart (from its stop until this long after it listens again), a stall is counted apart.
+    /// A stall that ended within this long after the server listened again from a restart it overlapped is excused.
     #[arg(long, default_value_t = 90)]
     restart_grace_secs: u64,
-    /// Days of made-up TeslaMate history an import brings into a car (from 2024-01-01).
+    /// The run fails (exit 3) unless a full rebuild was working (running, not paused or put off) at least this long.
+    #[arg(long, default_value_t = 10.0)]
+    min_full_rebuild_mins: f64,
+    /// The run fails (exit 3) when a car's logs taken are fewer than this share of its minutes.
+    #[arg(long, default_value_t = 90.0)]
+    coverage_pct: f64,
+    /// Days of made-up TeslaMate history an import brings into a car (ending now).
     #[arg(long, default_value_t = 730)]
     import_days: u32,
-    /// Months of made-up TeslaFi data an import brings into a car.
+    /// Months of made-up TeslaFi data an import brings into a car (ending now).
     #[arg(long, default_value_t = 24)]
     teslafi_months: u32,
-    /// Hours of logs in a made-up CAN export.
+    /// Hours of logs in a made-up CAN export (ending now).
     #[arg(long, default_value_t = 6)]
     can_export_hours: u64,
     /// Days of history in the TeslaMate backup that makes the cars.
@@ -102,6 +150,12 @@ struct Opts {
     /// The web requests a second at most (the server allows 1200 a minute per address).
     #[arg(long, default_value_t = 8.0)]
     web_rate: f64,
+    /// Watch the Overview of some cars in headless Chromium too (node and Playwright needed).
+    #[arg(long)]
+    browser: bool,
+    /// Cars whose Overview the browser has open.
+    #[arg(long, default_value_t = 4)]
+    browser_cars: u32,
     /// The server's RUST_LOG.
     #[arg(long, default_value = "info")]
     server_log: String,
@@ -113,7 +167,10 @@ struct Opts {
 
 fn main() -> ExitCode {
     let o = Opts::parse();
-    let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build() {
+    // (the bridges, the watcher and the chaos are many tasks: the threads grow with the cars)
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = (o.cars as usize / 4).clamp(4, cpus.max(4));
+    let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("soak: {e}");
@@ -121,7 +178,7 @@ fn main() -> ExitCode {
         }
     };
     match rt.block_on(run(o)) {
-        Ok(stalled) => ExitCode::from(u8::from(stalled)),
+        Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("soak: {e}");
             ExitCode::from(2)
@@ -138,7 +195,11 @@ fn say(s: &str) {
     println!("[{}] {s}", utc(now_ms()));
 }
 
-async fn run(o: Opts) -> Res<bool> {
+fn minute_floor(ms: u64) -> u64 {
+    ms - ms % 60_000
+}
+
+async fn run(o: Opts) -> Res<u8> {
     let bin = match &o.bin {
         Some(b) => b.clone(),
         None => std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("sentry-mate"),
@@ -172,25 +233,25 @@ async fn run(o: Opts) -> Res<bool> {
     srv.start()?;
     let took = srv.wait_ready(Duration::from_secs(300)).await?;
     say(&format!("server listening after {:.1} s", took.as_secs_f64()));
+    let server_log = srv.log.clone();
     let server = Arc::new(AsyncMutex::new(srv));
     let keys_dir = server.lock().await.keys.clone();
 
     let (tls, pin) = http::client()?;
     // a made-up admin of this throwaway server
-    let web = Arc::new(http::Web::new(
-        tls.clone(),
-        web_port,
-        "soak-admin",
-        "made-up soak password harbour lantern 4471",
-        o.web_rate,
-    ));
+    let (name, password) = ("soak-admin", "made-up soak password harbour lantern 4471");
+    let web = Arc::new(http::Web::new(tls.clone(), web_port, name, password, o.web_rate));
     let (stop_tx, stop) = tw::channel(false);
     let mut stop_setup = stop.clone();
     setup::first_admin(&web, &keys_dir).await?;
     say("first admin set up with the setup code");
+    // the stall captures' own client: unpaced, from its own address (its own request budget), its own session
+    let capture_web =
+        Arc::new(http::Web::new(tls.clone(), web_port, name, password, 1000.0).with_source([127, 0, 0, 2].into()));
+    capture_web.sign_in().await?;
 
     let s: S = state::shared();
-    let up = Arc::new(feed::Uploader { tls: tls.clone(), port: up_port, slots: Semaphore::new(16) });
+    let pool = feed::Pool::new(&tls, up_port, o.cars as usize + 1);
 
     // the cars, from a made-up TeslaMate backup (each a new car), then each car's own upload token
     let t0 = now_ms();
@@ -202,62 +263,155 @@ async fn run(o: Opts) -> Res<bool> {
         (now_ms() - t0) as f64 / 1000.0,
         cars.join(" ")
     ));
+    let mut tasks = tokio::task::JoinSet::new();
 
-    let start_ms = {
-        let s0 = now_ms().saturating_sub(o.backlog_minutes * 60_000);
-        s0 - s0 % 60_000
-    };
-    let live_from_ms = now_ms();
-    let days = ((o.backlog_minutes + o.minutes + 30) * 60_000).div_ceil(86_400_000) as u32 + 1;
-    let n_live = o.live_cars.unwrap_or((o.cars / 4).min(8)).min(cars.len() as u32) as usize;
+    // the made-up local TeslaMate: its broker, its values, its cars matched to ours
+    let n_tm = if o.no_teslamate { 0 } else { o.teslamate_cars.unwrap_or(32).min(32).min(cars.len() as u32) };
+    if n_tm > 0 {
+        let broker = mqtt::Broker::start(s.clone()).await?;
+        tasks.spawn(mqtt::feed(broker.clone(), n_tm, s.clone(), rng.fork(3), stop.clone()));
+        mqtt::add(&web, broker.port, &cars[..n_tm as usize], &mut stop_setup).await?;
+        say(&format!(
+            "local TeslaMate added (a made-up broker on 127.0.0.1:{}), {n_tm} of its cars matched to ours",
+            broker.port
+        ));
+    }
+
+    // the bridges: each car's scenario from its history's start, its history sent now
+    let n = cars.len();
+    let n_full = o.full_rate_cars.unwrap_or((o.cars / 8).max(1)).min(n as u32) as usize;
+    let n_live = o.live_cars.unwrap_or((o.cars / 4).min(8)).min(n as u32) as usize;
+    let history_until = now_ms();
+    let run_days = (o.minutes * 60_000 + 4 * 3_600_000).div_ceil(86_400_000) as u32;
     let mut bridges = Vec::new();
     let mut own_keys = Vec::new();
+    let mut api_car_history_start = None;
     for (i, car) in cars.iter().enumerate() {
         let token = setup::car_token(&web, car).await?;
-        let sc = feed::scenario(o.seed, i as u32 + 1, start_ms, days);
+        let full = i >= n - n_full;
+        let back_ms = if full { o.full_rate_history_hours * 3_600_000.0 } else { o.history_days * 86_400_000.0 } as u64;
+        let start = minute_floor(history_until.saturating_sub(back_ms.max(60_000)));
+        let days = (back_ms.div_ceil(86_400_000) as u32) + run_days + 1;
+        let sc = feed::scenario(o.seed, i as u32 + 1, start, days, full);
         let key = sc.vehicle_key();
         own_keys.push(key.clone());
+        let mut role = Vec::new();
+        if full {
+            role.push("full rate");
+        }
+        if i == 1 && o.api_history_days > 0 {
+            role.push("years of API data before its CAN");
+            api_car_history_start = Some(start);
+        }
+        let stops_after = o.logger_stops_after_mins.unwrap_or(o.minutes / 3);
+        if i == 2 && stops_after > 0 {
+            role.push("CAN logger stops");
+        }
         with(&s, |sh| {
-            sh.cars
-                .insert(car.clone(), state::CarTrack { id: car.clone(), key, live: i < n_live, ..Default::default() })
+            sh.cars.insert(
+                car.clone(),
+                state::CarTrack { id: car.clone(), key, live: i < n_live, role, ..Default::default() },
+            )
         });
-        bridges.push((car.clone(), token, sc));
+        let logs = tokio::task::spawn_blocking(move || sc.logs()).await.map_err(|e| e.to_string())?;
+        bridges.push(feed::Bridge {
+            car: car.clone(),
+            token,
+            logs: Some(logs),
+            first: None,
+            up: pool.for_car(i),
+            stops_at_ms: None,
+        });
     }
-    say(&format!("upload tokens made on each car's page; {n_live} cars also stream live"));
+    say(&format!(
+        "upload tokens made on each car's page; {n_live} cars also stream live, {n_full} at the car's own rates"
+    ));
 
-    let mut tasks = tokio::task::JoinSet::new();
+    // the second car's years of API data before its first CAN log (beside the histories)
+    let api_import = api_car_history_start.map(|end| {
+        let (web, made, car, seed, days, stop) =
+            (web.clone(), made.clone(), cars[1].clone(), o.seed, o.api_history_days, stop.clone());
+        tokio::spawn(async move {
+            let mut stop = stop;
+            let t0 = now_ms();
+            let p = setup::teslamate_dump_ending(&made, seed.wrapping_add(7_000), 1, days, end).await?;
+            setup::import_into(&web, &[("made-up-teslamate-years.sql".into(), p.clone())], &car, json!({}), &mut stop)
+                .await?;
+            let _ = std::fs::remove_file(p);
+            Ok::<_, String>(now_ms() - t0)
+        })
+    });
+    let t0 = now_ms();
+    let mut sending = tokio::task::JoinSet::new();
+    for mut b in bridges {
+        let (s2, mut stop2) = (s.clone(), stop.clone());
+        sending.spawn(async move {
+            let r = feed::history(&mut b, history_until, &s2, &mut stop2).await;
+            (b, r)
+        });
+    }
+    let mut bridges = Vec::new();
+    let mut tick = tokio::time::interval(Duration::from_secs(30));
+    tick.tick().await;
+    while !sending.is_empty() {
+        tokio::select! {
+            r = sending.join_next() => {
+                let Some(r) = r else { break };
+                let (b, sent) = r.map_err(|e| e.to_string())?;
+                sent.map_err(|e| format!("{}: its history: {e}", b.car))?;
+                bridges.push(b);
+            }
+            _ = tick.tick() => {
+                let n = with(&s, |sh| sh.history_posted);
+                say(&format!("history: {n} logs sent ({:.0} a second)", n as f64 * 1000.0 / (now_ms() - t0).max(1) as f64));
+            }
+        }
+    }
+    let sent = with(&s, |sh| sh.history_posted);
+    say(&format!("history: {sent} logs sent in {:.0} s", (now_ms() - t0) as f64 / 1000.0));
+    if let Some(h) = api_import {
+        let took = h.await.map_err(|e| e.to_string())??;
+        say(&format!(
+            "{}: {} days of TeslaMate history before its first CAN log imported in {:.0} s",
+            cars[1],
+            o.api_history_days,
+            took as f64 / 1000.0
+        ));
+    }
+    settle(&capture_web, Duration::from_secs(o.settle_mins * 60)).await;
+    bridges.sort_by_key(|b| cars.iter().position(|c| *c == b.car));
+
+    let live_from_ms = now_ms();
+    let stops_after = o.logger_stops_after_mins.unwrap_or(o.minutes / 3);
     tasks.spawn(watch::events(web.clone(), s.clone(), stop.clone()));
     tasks.spawn(watch::overview(web.clone(), s.clone(), stop.clone()));
-    let cap = Arc::new(watch::Capture {
-        web: web.clone(),
-        s: s.clone(),
-        server: server.clone(),
-        dir: stall_dir.clone(),
-        grace_ms: o.restart_grace_secs * 1000,
-    });
+    tasks.spawn(watch::full_rebuild(web.clone(), s.clone(), stop.clone()));
+    let cap =
+        Arc::new(watch::Capture { web: capture_web.clone(), s: s.clone(), log: server_log, dir: stall_dir.clone() });
     tasks.spawn(watch::stalls(cap, stop.clone()));
-    for (i, (car, token, sc)) in bridges.into_iter().enumerate() {
+    if o.browser {
+        let watched: Vec<String> = cars.iter().take(o.browser_cars as usize).cloned().collect();
+        tasks.spawn(browser::run(web.clone(), web_port, watched, out.clone(), s.clone(), stop.clone()));
+    }
+    for (i, mut b) in bridges.into_iter().enumerate() {
         if i < n_live {
             let r = web
                 .send(
                     "PATCH",
-                    &format!("/api/v1/integrations/live-links/{car}"),
+                    &format!("/api/v1/integrations/live-links/{}", b.car),
                     json!({ "stream": true, "confirm_password": web.password() }),
                 )
                 .await?;
             if !r.ok() {
-                say(&format!("{car}: live stream not turned on: {} {}", r.status, r.short()));
+                say(&format!("{}: live stream not turned on: {} {}", b.car, r.status, r.short()));
             } else {
-                tasks.spawn(live::run(token.clone(), tls.clone(), up_port, s.clone(), stop.clone()));
+                tasks.spawn(live::run(b.token.clone(), tls.clone(), up_port, s.clone(), stop.clone()));
             }
         }
-        tasks.spawn(feed::run(
-            feed::Bridge { car, token, scenario: sc },
-            up.clone(),
-            s.clone(),
-            stop.clone(),
-            live_from_ms,
-        ));
+        if i == 2 && stops_after > 0 {
+            b.stops_at_ms = Some(live_from_ms + stops_after * 60_000);
+        }
+        tasks.spawn(feed::run(b, s.clone(), stop.clone(), live_from_ms));
     }
 
     // spare bridges: tokens for a new car, a few hours of yesterday's logs; their keys wait for a car
@@ -268,10 +422,10 @@ async fn run(o: Opts) -> Res<bool> {
         spares.spawn(feed::spare_key(
             o.seed,
             10_000 + k,
-            st - st % 60_000,
+            minute_floor(st),
             2,
             token,
-            up.clone(),
+            pool.for_car(n),
             s.clone(),
             stop.clone(),
         ));
@@ -287,6 +441,7 @@ async fn run(o: Opts) -> Res<bool> {
         say(&format!("{} spare bridge keys uploaded ({waiting} waiting for a car)", spare_keys.len()));
     }
 
+    let restart_now = Arc::new(tokio::sync::Notify::new());
     if !o.no_chaos {
         let c = Arc::new(chaos::Chaos {
             web: web.clone(),
@@ -302,6 +457,9 @@ async fn run(o: Opts) -> Res<bool> {
             mean: Duration::from_secs_f64(o.chaos_every_secs.max(0.2)),
             import_busy: AsyncMutex::new(()),
             can_exports: std::sync::atomic::AtomicU32::new(0),
+            import_seq: std::sync::atomic::AtomicU64::new(0),
+            restart_now: (!o.no_restarts).then(|| restart_now.clone()),
+            follow_limit: Duration::from_secs(o.minutes * 60 + 600),
         });
         tasks.spawn(chaos::run(c, rng.fork(1), stop.clone()));
     }
@@ -309,7 +467,8 @@ async fn run(o: Opts) -> Res<bool> {
         tasks.spawn(chaos::restarts(
             server.clone(),
             s.clone(),
-            Duration::from_secs_f64(o.restart_every_mins.max(0.5) * 60.0),
+            Some(Duration::from_secs_f64(o.restart_every_mins.max(0.5) * 60.0)),
+            restart_now.clone(),
             rng.fork(2),
             stop.clone(),
         ));
@@ -332,7 +491,7 @@ async fn run(o: Opts) -> Res<bool> {
             _ = tokio::signal::ctrl_c() => break true,
         }
         minute += 1;
-        let line = minute_line(&s, &web, minute);
+        let line = minute_line(&s, &web, minute, o.restart_grace_secs * 1000);
         say(&line);
         let _ = std::io::Write::write_all(&mut summary, format!("{} {line}\n", utc(now_ms())).as_bytes());
         // the server gone for good (a restart that did not come back) ends the run
@@ -351,44 +510,95 @@ async fn run(o: Opts) -> Res<bool> {
     if interrupted {
         say("interrupted: stopping");
     }
+    let end_ms = now_ms();
     let _ = stop_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(120), async { while tasks.join_next().await.is_some() {} }).await;
     tasks.abort_all();
     let stop_took = server.lock().await.stop(false).await;
     say(&format!("server stopped in {:.1} s", stop_took.as_secs_f64()));
 
-    let (report, stalled) = final_report(&s, &web, &o, &out, pin.fingerprint(), &cars);
+    let run = Run { live_from_ms, end_ms, chaos: !o.no_chaos };
+    let (report, code) = final_report(&s, &web, &o, &out, pin.fingerprint(), &cars, &run);
     let file = out.join("report.json");
     std::fs::write(&file, serde_json::to_vec_pretty(&report).unwrap_or_default()).map_err(|e| e.to_string())?;
     say(&format!("report: {}", file.display()));
     println!("{}", serde_json::to_string_pretty(&report["summary"]).unwrap_or_default());
-    Ok(stalled)
+    println!("{}", serde_json::to_string_pretty(&report["checks"]).unwrap_or_default());
+    Ok(code)
 }
 
-fn minute_line(s: &S, web: &http::Web, minute: u64) -> String {
+/// Waits (at most `limit`) for the server to have nothing queued twice in a row: the history digested.
+async fn settle(web: &http::Web, limit: Duration) {
+    let t0 = tokio::time::Instant::now();
+    let mut quiet = 0;
+    let mut last = Value::Null;
+    while t0.elapsed() < limit {
+        if let Ok(r) = web.get("/api/v1/system/health").await
+            && r.ok()
+        {
+            let j = r.json();
+            last = j["engine"]["queued"].clone();
+            let idle = match &last {
+                Value::Number(n) => n.as_u64() == Some(0),
+                Value::Object(m) => m.values().all(|v| v.as_u64().is_none_or(|n| n == 0)),
+                _ => true,
+            };
+            quiet = if idle { quiet + 1 } else { 0 };
+            if quiet >= 2 {
+                say(&format!("the server digested the history in {:.0} s more", t0.elapsed().as_secs_f64()));
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    say(&format!("the server still had work queued after {} s ({last}): starting all the same", limit.as_secs()));
+}
+
+fn minute_line(s: &S, web: &http::Web, minute: u64, grace_ms: u64) -> String {
     with(s, |sh| {
         let mut m = std::mem::take(&mut sh.lat_minute);
         let posted = std::mem::take(&mut sh.posted_minute);
         let open = sh.stalls.iter().filter(|x| x.ended_ms.is_none()).count();
+        let counted = sh.stalls.iter().filter(|x| x.excused(&sh.restarts, grace_ms).is_none()).count();
         let waiting: usize = sh.cars.values().map(|t| t.marks.len()).sum();
         let ok: u64 = sh.actions.values().map(|a| a.ok).sum();
         let failed: u64 = sh.actions.values().map(|a| a.failed).sum();
+        let mut up = sh.upload_lat_all.clone();
         format!(
-            "min {minute}: posted {posted} (total {}), shown {} p50 {} ms p99 {} ms max {} ms, waiting {waiting}, stalls {} ({} open), chaos running {} ok {ok} failed {failed}, restarts {}, stream drops {}, throttled {}",
+            "min {minute}: taken {posted} (total {}), shown {} p50 {} ms p99 {} ms max {} ms, upload p99 {} ms, waiting {waiting}, stalls {} ({counted} counted, {open} open), full rebuild {} (working {:.1} min), chaos running {} ok {ok} failed {failed}, restarts {}, stream drops {}, mqtt {}, throttled {}",
             sh.posted,
             m.len(),
             quantile(&mut m, 0.5),
             quantile(&mut m, 0.99),
             m.iter().max().copied().unwrap_or(0),
+            quantile(&mut up, 0.99),
             sh.stalls.len(),
-            open,
+            sh.full_words(),
+            sh.full.working_ms as f64 / 60_000.0,
             sh.running.len(),
             sh.restarts.len(),
             sh.sse.drops,
+            sh.mqtt.get("published").copied().unwrap_or(0),
             web.throttled.load(Ordering::Relaxed),
         )
     })
 }
+
+/// The measured run's bounds.
+struct Run {
+    live_from_ms: u64,
+    end_ms: u64,
+    chaos: bool,
+}
+
+/// The heavy action kinds that must each end well at least once (a full rebuild still running at the end counts).
+const HEAVY: &[(&str, &[&str])] = &[
+    ("full_rebuild", &["full_rebuild_all", "full_rebuild_car"]),
+    ("period_rebuild", &["period_rebuild"]),
+    ("import_teslamate", &["import_teslamate"]),
+    ("import_teslafi", &["import_teslafi"]),
+    ("import_can", &["import_can"]),
+];
 
 fn final_report(
     s: &S,
@@ -397,21 +607,69 @@ fn final_report(
     out: &std::path::Path,
     fp: Option<String>,
     cars: &[String],
-) -> (Value, bool) {
+    run: &Run,
+) -> (Value, u8) {
+    let grace = o.restart_grace_secs * 1000;
+    let threshold = (o.threshold_secs * 1000.0) as u64;
     with(s, |sh| {
         let mut all = sh.lat_all.clone();
-        let stalls: Vec<Value> = sh.stalls.iter().map(|x| x.json()).collect();
-        let real = sh.stalls.iter().filter(|x| !x.around_restart).count();
+        let mut up_all = sh.upload_lat_all.clone();
+        let mut page_all = sh.page_lat_all.clone();
+        let stalls: Vec<Value> = sh.stalls.iter().map(|x| x.json(&sh.restarts, grace)).collect();
+        let counted = sh.stalls.iter().filter(|x| x.excused(&sh.restarts, grace).is_none()).count();
+        let mut failures: Vec<String> = Vec::new();
+        // a gap is excused as a stall is: ended within the grace after a restart it overlapped
+        let excused_gap = |from: u64, to: u64| {
+            sh.restarts.iter().any(|r| {
+                let back = r.at_ms + r.down_ms;
+                r.at_ms <= to && from <= back + grace && to <= back + grace
+            })
+        };
         let per_car: Vec<Value> = sh
             .cars
             .values()
             .map(|t| {
-                let mut l = t.lat.clone();
+                let (mut l, mut u, mut p) = (t.lat.clone(), t.upload_lat.clone(), t.page_lat.clone());
+                let until = t.logger_stopped_ms.unwrap_or(run.end_ms);
+                let expected = until.saturating_sub(run.live_from_ms) / 60_000;
+                let share = if expected == 0 { 100.0 } else { t.posted as f64 * 100.0 / expected as f64 };
+                // the longest time without a log taken, the run's start and end (or the logger's stop) included
+                let mut gaps = vec![(t.max_gap_end_ms.saturating_sub(t.max_gap_ms), t.max_gap_end_ms)];
+                if t.last_ack_ms > 0 {
+                    gaps.push((t.last_ack_ms, until));
+                } else {
+                    gaps.push((run.live_from_ms, until));
+                }
+                let (gap_from, gap_to) = gaps.into_iter().max_by_key(|(a, b)| b.saturating_sub(*a)).unwrap_or((0, 0));
+                let gap = gap_to.saturating_sub(gap_from);
+                let gap_excused = excused_gap(gap_from, gap_to);
+                if share < o.coverage_pct {
+                    failures.push(format!(
+                        "{}: {} of {expected} logs taken ({share:.0} %, under {} %)",
+                        t.id, t.posted, o.coverage_pct
+                    ));
+                }
+                if gap > 120_000 + threshold && !gap_excused {
+                    failures.push(format!(
+                        "{}: no log taken for {:.0} s ({} to {})",
+                        t.id,
+                        gap as f64 / 1000.0,
+                        utc(gap_from),
+                        utc(gap_to)
+                    ));
+                }
                 json!({
-                    "car": t.id, "key": t.key, "live": t.live, "posted": t.posted, "shown": t.shown, "waiting": t.marks.len(),
+                    "car": t.id, "key": t.key, "role": t.role, "live": t.live, "due": t.due, "expected": expected,
+                    "taken": t.posted, "taken_pct": (share * 10.0).round() / 10.0, "shown": t.shown, "waiting": t.marks.len(),
                     "marks_dropped": t.marks_dropped, "p50_ms": quantile(&mut l, 0.5), "p99_ms": quantile(&mut l, 0.99),
-                    "max_ms": l.iter().max(), "stalls": sh.stalls.iter().filter(|x| x.car == t.id).count(),
-                    "sse_at_ms": t.sse_at_ms, "overview_last_ok_ms": t.overview_last_ok_ms,
+                    "max_ms": l.iter().max(), "upload_p50_ms": quantile(&mut u, 0.5), "upload_p99_ms": quantile(&mut u, 0.99),
+                    "upload_max_ms": u.iter().max(), "longest_gap_ms": gap, "longest_gap_excused": gap_excused,
+                    "logger_stopped_ms": t.logger_stopped_ms,
+                    "stalls": sh.stalls.iter().filter(|x| x.car == t.id).count(),
+                    "sse_at_ms": t.sse_at_ms, "smo_at_ms": t.smo_at_ms, "overview_last_ok_ms": t.overview_last_ok_ms,
+                    "page": t.page.then(|| json!({ "draws": t.page_draws, "drawn_smo_at_ms": t.page_at_ms,
+                        "p50_ms": quantile(&mut p, 0.5), "p99_ms": quantile(&mut p, 0.99), "max_ms": p.iter().max(),
+                        "waiting": t.page_marks.len(), "errors": t.page_errors })),
                 })
             })
             .collect();
@@ -427,27 +685,65 @@ fn final_report(
             })
             .collect::<serde_json::Map<String, Value>>()
             .into();
+        if run.chaos {
+            for (kind, names) in HEAVY {
+                let ok: u64 = names.iter().filter_map(|n| sh.actions.get(*n)).map(|a| a.ok).sum();
+                let at_end = names
+                    .iter()
+                    .filter_map(|n| sh.actions.get(*n))
+                    .any(|a| a.outcomes.keys().any(|k| k.starts_with("stopped:still running")));
+                if ok == 0 && !at_end {
+                    failures.push(format!("{kind}: never ended well"));
+                }
+            }
+        }
+        if sh.overview_behind > 0 {
+            failures.push(format!("the connections page was behind a car's uploads {} times", sh.overview_behind));
+        }
+        let working_min = sh.full.working_ms as f64 / 60_000.0;
+        if working_min < o.min_full_rebuild_mins {
+            failures.push(format!(
+                "a full rebuild was working {working_min:.1} min in all, under {} min",
+                o.min_full_rebuild_mins
+            ));
+        }
+        let code = if counted > 0 {
+            1
+        } else if !failures.is_empty() {
+            3
+        } else {
+            0
+        };
         let summary = json!({
-            "cars": cars.len(), "minutes": o.minutes, "seed": o.seed, "threshold_ms": (o.threshold_secs * 1000.0) as u64,
-            "logs_posted": sh.posted, "backlog_logs": sh.backlog_posted, "live_frames": sh.live_frames,
-            "shown": all.len(),
-            "latency_ms": { "p50": quantile(&mut all, 0.5), "p90": quantile(&mut all, 0.9), "p99": quantile(&mut all, 0.99), "max": all.iter().max() },
-            "stalls": sh.stalls.len(), "stalls_outside_restarts": real,
+            "cars": cars.len(), "minutes": o.minutes, "seed": o.seed, "threshold_ms": threshold,
+            "exit_code": code,
+            "logs_taken": sh.posted, "history_logs": sh.history_posted, "backlog_logs": sh.backlog_posted,
+            "live_frames": sh.live_frames, "shown": all.len(),
+            "latency_ms (due to shown)": { "p50": quantile(&mut all, 0.5), "p90": quantile(&mut all, 0.9), "p99": quantile(&mut all, 0.99), "max": all.iter().max() },
+            "upload_ms (due to taken)": { "p50": quantile(&mut up_all, 0.5), "p99": quantile(&mut up_all, 0.99), "max": up_all.iter().max() },
+            "page_ms (due to drawn)": { "n": page_all.len(), "p50": quantile(&mut page_all, 0.5), "p99": quantile(&mut page_all, 0.99), "max": page_all.iter().max() },
+            "stalls": sh.stalls.len(), "stalls_counted": counted,
             "stalls_still_open": sh.stalls.iter().filter(|x| x.ended_ms.is_none()).count(),
             "restarts": sh.restarts.len(), "stream_drops": sh.sse.drops, "stream_silent_drops": sh.sse.silent_drops,
             "overview_rows_behind": sh.overview_behind,
+            "full_rebuild": { "running_min": sh.full.running_ms as f64 / 60_000.0, "working_min": working_min,
+                              "longest_working_min": sh.full.longest_working_ms as f64 / 60_000.0,
+                              "phases_min": sh.full.phases_ms.iter().map(|(k, v)| (k.clone(), json!(*v as f64 / 60_000.0))).collect::<serde_json::Map<String, Value>>(),
+                              "runs_seen": sh.full.runs_seen.len() },
+            "mqtt": sh.mqtt,
             "web_requests": web.requests.load(Ordering::Relaxed), "web_throttled": web.throttled.load(Ordering::Relaxed),
             "signed_in_again": web.signed_in_again.load(Ordering::Relaxed),
         });
         let report = json!({
             "summary": summary,
+            "checks": { "passed": failures.is_empty(), "failures": failures },
             "out": out.display().to_string(),
             "certificate_sha256": fp,
             "options": format!("{o:?}"),
             "stalls": stalls,
             "cars": per_car,
             "actions": actions,
-            "restarts": sh.restarts.iter().map(|r| json!({ "kind": r.kind, "at_ms": r.at_ms, "stop_ms": r.stop_ms, "down_ms": r.down_ms })).collect::<Vec<_>>(),
+            "restarts": sh.restarts.iter().map(|r| json!({ "kind": r.kind, "why": r.why, "at_ms": r.at_ms, "stop_ms": r.stop_ms, "down_ms": r.down_ms })).collect::<Vec<_>>(),
             "stream": { "connects": sh.sse.connects, "drops": sh.sse.drops, "silent_drops": sh.sse.silent_drops,
                         "refused": sh.sse.refused.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<String, Value>>(),
                         "events": sh.sse.events, "now_events": sh.sse.now_events, "last_error": sh.sse.last_error },
@@ -456,6 +752,6 @@ fn final_report(
             "notes": sh.notes,
             "chaos_recent": sh.done,
         });
-        (report, real > 0)
+        (report, code)
     })
 }

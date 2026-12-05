@@ -170,28 +170,6 @@ pub async fn teslamate_dump(dir: &Path, seed: u64, cars: u32, days: u32) -> Res<
     Ok(path)
 }
 
-/// Made-up TeslaFi monthly CSVs (`months` from January 2024), written once into `dir`.
-pub async fn teslafi_months(dir: &Path, seed: u64, months: u32) -> Res<Vec<(String, PathBuf)>> {
-    let dir = dir.to_path_buf();
-    tokio::task::spawn_blocking(move || -> Res<Vec<(String, PathBuf)>> {
-        let mut tf = synth::backup::Teslafi::new(seed);
-        let mut out = Vec::new();
-        for i in 0..months {
-            let (y, m) = (2024 + (i / 12) as i32, i % 12 + 1);
-            let name = format!("TeslaFi{m}{y}.csv");
-            let path = dir.join(format!("teslafi-s{seed}-{name}"));
-            let text = tf.month(y, m);
-            if !path.exists() {
-                std::fs::write(&path, text.as_bytes()).map_err(|e| e.to_string())?;
-            }
-            out.push((name, path));
-        }
-        Ok(out)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
 /// A Sentry Six Manager CAN export (`.zip`) of a made-up bridge key's past logs: its path and the key.
 pub async fn can_export(dir: &Path, seed: u64, car: u32, start_ms: u64, hours: u64) -> Res<(PathBuf, String)> {
     let path = dir.join(format!("can-export-s{seed}-car{car}.zip"));
@@ -305,4 +283,144 @@ pub async fn can_keys(web: &Web) -> Res<Vec<(String, Option<String>)>> {
         .iter()
         .filter_map(|k| Some((k["key"].as_str()?.to_string(), k["car"].as_str().map(str::to_string))))
         .collect())
+}
+
+/// 2024-01-01 00:00:00 UTC, s: where `synth::backup`'s dumps begin.
+const BACKUP_BASE_S: i64 = 1_704_067_200;
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// `YYYY-MM-DD HH:MM:SS` at the start of `b` as seconds since 1970.
+fn stamp_at(b: &[u8]) -> Option<i64> {
+    let b = b.get(..19)?;
+    let digits = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18];
+    if !digits.iter().all(|&i| b[i].is_ascii_digit())
+        || (b[4], b[7], b[10], b[13], b[16]) != (b'-', b'-', b' ', b':', b':')
+    {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| std::str::from_utf8(&b[r]).ok()?.parse::<i64>().ok();
+    let days = days_from_civil(n(0..4)?, n(5..7)?, n(8..10)?);
+    Some(days * 86_400 + n(11..13)? * 3600 + n(14..16)? * 60 + n(17..19)?)
+}
+
+/// Every `YYYY-MM-DD HH:MM:SS` in a line moved by `by_s` seconds (a fraction after it stays).
+pub fn shift_times(line: &str, by_s: i64) -> String {
+    let b = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    let mut copied = 0;
+    while i + 19 <= b.len() {
+        if (i == 0 || !b[i - 1].is_ascii_digit())
+            && let Some(t) = stamp_at(&b[i..])
+        {
+            out.push_str(&line[copied..i]);
+            let ms = u64::try_from((t + by_s).max(0) * 1000).unwrap_or(0);
+            out.push_str(&crate::util::utc(ms).replace('T', " ").replace('Z', ""));
+            i += 19;
+            copied = i;
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&line[copied..]);
+    out
+}
+
+/// A made-up TeslaMate backup of `cars` cars and `days` days (seeded), its times moved so that it ends at `end_ms`
+/// (its last day the day before it), written once into `dir`.
+pub async fn teslamate_dump_ending(dir: &Path, seed: u64, cars: u32, days: u32, end_ms: u64) -> Res<PathBuf> {
+    let base = teslamate_dump(dir, seed, cars, days).await?;
+    let path = dir.join(format!("teslamate-s{seed}-c{cars}-d{days}-to{}.sql", end_ms / 1000));
+    let by_s = (end_ms / 1000) as i64 - (BACKUP_BASE_S + i64::from(days) * 86_400);
+    let (p2, b2) = (path.clone(), base.clone());
+    tokio::task::spawn_blocking(move || -> Res<()> {
+        use std::io::BufRead;
+        let r = std::io::BufReader::new(std::fs::File::open(&b2).map_err(|e| e.to_string())?);
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&p2).map_err(|e| e.to_string())?);
+        for line in r.lines() {
+            let line = line.map_err(|e| e.to_string())?;
+            w.write_all(shift_times(&line, by_s).as_bytes()).map_err(|e| e.to_string())?;
+            w.write_all(b"\n").map_err(|e| e.to_string())?;
+        }
+        w.flush().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let _ = std::fs::remove_file(&base);
+    Ok(path)
+}
+
+/// Made-up TeslaFi monthly CSVs: the `months` up to the month of `now_ms`, its rows after `now_ms` left out.
+pub async fn teslafi_months_ending(dir: &Path, seed: u64, months: u32, now_ms: u64) -> Res<Vec<(String, PathBuf)>> {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Res<Vec<(String, PathBuf)>> {
+        let now_text = crate::util::utc(now_ms).replace('T', " ").replace('Z', "");
+        let (y0, m0) = {
+            let t = &now_text;
+            (t[0..4].parse::<i32>().unwrap_or(2026), t[5..7].parse::<i32>().unwrap_or(1))
+        };
+        let mut tf = synth::backup::Teslafi::new(seed);
+        let mut out = Vec::new();
+        let months = months.max(1) as i32;
+        for i in 0..months {
+            let k = y0 * 12 + (m0 - 1) - (months - 1 - i);
+            let (y, m) = (k.div_euclid(12), (k.rem_euclid(12) + 1) as u32);
+            let name = format!("TeslaFi{m}{y}.csv");
+            let path = dir.join(format!("teslafi-s{seed}-{name}"));
+            let text = tf.month(y, m);
+            let kept: String = text
+                .split_inclusive("\r\n")
+                .enumerate()
+                .filter(|(n, l)| {
+                    *n == 0 || l.split(',').nth(1).is_none_or(|d| d.get(..19).is_none_or(|d| d <= &now_text[..19]))
+                })
+                .map(|(_, l)| l)
+                .collect();
+            std::fs::write(&path, kept.as_bytes()).map_err(|e| e.to_string())?;
+            out.push((name, path));
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Imports `files` into `car` (every imported car merged into it), as the Import page does, and waits for it.
+pub async fn import_into(web: &Web, files: &[(String, PathBuf)], car: &str, start: Value, stop: &mut Stop) -> Res<()> {
+    let id = upload_import(web, files, stop).await?;
+    wait_import(web, &id, &["ready"], Duration::from_secs(3600), stop, None).await?;
+    let cars = expect(&web.get(&format!("/api/v1/imports/{id}/cars")).await?, "the import's cars")?;
+    let items: Vec<Value> = cars["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(1)
+        .map(|x| json!({ "tm_car": x["tm_car"], "match": car }))
+        .collect();
+    expect(&web.send("PUT", &format!("/api/v1/imports/{id}/cars"), json!({ "items": items })).await?, "matching")?;
+    expect(&web.send("POST", &format!("/api/v1/imports/{id}/start"), start.clone()).await?, "starting the import")?;
+    wait_import(web, &id, &["done"], Duration::from_secs(4 * 3600), stop, Some(&start)).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dumps_times_move_and_nothing_else() {
+        assert_eq!(stamp_at(b"2024-01-01 00:00:00"), Some(BACKUP_BASE_S));
+        let line = "17\t2024-01-01 07:12:33.5\t2024-01-02 23:59:59\t2024.2.7 abc\t12";
+        let moved = shift_times(line, 86_400 + 1);
+        assert_eq!(moved, "17\t2024-01-02 07:12:34.5\t2024-01-04 00:00:00\t2024.2.7 abc\t12");
+        assert_eq!(shift_times("no times here", 5), "no times here");
+    }
 }

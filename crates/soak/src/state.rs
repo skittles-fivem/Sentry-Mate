@@ -1,5 +1,10 @@
-//! What the run knows, shared by its parts: each car's posted data waiting to show on its Overview (marks), the
-//! latencies, the stalls, the chaos actions running and done, the restarts, the live stream's health.
+//! What the run knows, shared by its parts: each car's logs due and waiting to show on its Overview (marks), the
+//! latencies, the stalls, the chaos actions running and done, the restarts, the full rebuild's time, the live
+//! stream's health.
+//!
+//! A mark is made when a car's log is due (its minute is over and the bridge sends it), before it is delivered, and
+//! its clock starts then: a server that is slow to take the log, or refuses it, shows as a stall the same as one
+//! that took it and did not show it.
 
 use crate::util::{lk, now_ms};
 use serde_json::{Value, json};
@@ -12,16 +17,30 @@ const LAT_KEEP: usize = 2_000_000;
 const MARKS_KEEP: usize = 2_000;
 /// The chaos actions kept in the "recently done" ring.
 const DONE_KEEP: usize = 300;
+/// The page draws its live values at most once a second; a page mark gets this much more than the threshold.
+pub const PAGE_SLACK_MS: u64 = 2_000;
 
-/// Data posted for a car that its Overview must show: shown once a `now` of the car on the live stream has an
-/// `at_ms` at or past `target_ms`.
+/// A log a car's Overview must show: shown once a `now` of the car carries a value read from the car (`sources`
+/// SMO) at or past `target_ms`, the log's newest sample.
 #[derive(Debug, Clone)]
 pub struct Mark {
     pub target_ms: u64,
-    pub posted_ms: u64,
+    /// When the bridge sends the log (a second and a half after its last frame): the stall clock starts here.
+    pub due_ms: u64,
+    /// When the server accepted it (`None`: not yet).
+    pub accepted_ms: Option<u64>,
     /// The log's name.
     pub what: String,
     pub stall: Option<usize>,
+}
+
+/// A car's upload under way: the log, since when, the tries and the last answer.
+#[derive(Debug, Clone, Default)]
+pub struct Uploading {
+    pub what: String,
+    pub due_ms: u64,
+    pub tries: u32,
+    pub last: String,
 }
 
 #[derive(Debug, Default)]
@@ -29,46 +48,92 @@ pub struct CarTrack {
     pub id: String,
     pub key: String,
     pub live: bool,
+    /// What else this car is for: `full rate`, `years of API data before its CAN`, `CAN logger stops` (none: a car).
+    pub role: Vec<&'static str>,
     pub marks: VecDeque<Mark>,
     pub marks_dropped: u64,
-    /// The newest `now.at_ms` the live stream carried for the car, and when it came.
+    /// The car's Now as the live stream built it (its first `now` whole, then each delta merged in).
+    pub now_doc: Value,
+    /// The newest `now.at_ms` the live stream carried for the car (any input), and when it came.
     pub sse_at_ms: u64,
     pub sse_seen_ms: u64,
+    /// The newest time of a value read from the car (SMO) in that Now: what a mark is shown by.
+    pub smo_at_ms: u64,
+    /// Logs due in the measured run, and accepted by the server.
+    pub due: u64,
     pub posted: u64,
     pub shown: u64,
     pub lat: Vec<u32>,
+    /// Due to accepted, ms.
+    pub upload_lat: Vec<u32>,
     pub open_stall: Option<usize>,
     pub last_ack_ms: u64,
+    /// The longest time without an accepted log (from the measured run's start, to its end), and when it ended.
+    pub max_gap_ms: u64,
+    pub max_gap_end_ms: u64,
+    pub uploading: Option<Uploading>,
+    /// The car's CAN logger stopped for good at this time (its API data goes on).
+    pub logger_stopped_ms: Option<u64>,
     /// The Overview's connections row (`smo:<car>`): its `last_ok_ms` at the last look.
     pub overview_last_ok_ms: Option<u64>,
+    /// The browser's Overview page of the car (with `--browser`): marks waiting for the page to draw them, its
+    /// latencies (due to drawn) and the newest SMO time it drew.
+    pub page: bool,
+    pub page_marks: VecDeque<Mark>,
+    pub page_lat: Vec<u32>,
+    pub page_at_ms: u64,
+    pub page_draws: u64,
+    pub page_errors: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Stall {
     pub n: usize,
     pub car: String,
+    /// `data` (the live stream did not show it) or `page` (the stream did, the browser's page did not draw it).
+    pub kind: &'static str,
     pub what: String,
     pub target_ms: u64,
-    pub posted_ms: u64,
+    pub due_ms: u64,
+    /// When the server accepted the log, as known when the stall was found (`None`: not accepted then).
+    pub accepted_ms: Option<u64>,
     pub detected_ms: u64,
     pub ended_ms: Option<u64>,
-    /// A server restart (or its grace after) overlapped it.
-    pub around_restart: bool,
     pub chaos_running: Vec<String>,
+    /// The full rebuild's state when found (`running copying`, `idle` ...).
+    pub full_rebuild: String,
     pub report: String,
     pub verdict: String,
+    /// What held the car's lock at the first capture (`/system/health` `engine.holds`).
+    pub held_by: String,
+    /// From found to the first capture's first answer, ms.
+    pub capture_delay_ms: Option<u64>,
     pub captures: u32,
     pub last_capture_ms: u64,
 }
 
 impl Stall {
-    pub fn json(&self) -> Value {
+    /// Excused by a restart: it ended within the grace after the server was listening again from a restart it
+    /// overlapped. A stall still open, or one that lasted past that grace, counts.
+    pub fn excused(&self, restarts: &[Restart], grace_ms: u64) -> Option<usize> {
+        let end = self.ended_ms?;
+        restarts.iter().position(|r| {
+            let back = r.at_ms + r.down_ms;
+            r.at_ms <= end && self.due_ms <= back + grace_ms && end <= back + grace_ms
+        })
+    }
+
+    pub fn json(&self, restarts: &[Restart], grace_ms: u64) -> Value {
+        let excused = self.excused(restarts, grace_ms);
         json!({
-            "n": self.n, "car": self.car, "what": self.what, "target_ms": self.target_ms,
-            "posted_ms": self.posted_ms, "detected_ms": self.detected_ms, "ended_ms": self.ended_ms,
-            "lasted_ms": self.ended_ms.unwrap_or_else(now_ms).saturating_sub(self.posted_ms),
-            "around_restart": self.around_restart, "chaos_running": self.chaos_running,
-            "verdict": self.verdict, "report": self.report, "captures": self.captures,
+            "n": self.n, "car": self.car, "kind": self.kind, "what": self.what, "target_ms": self.target_ms,
+            "due_ms": self.due_ms, "accepted_ms": self.accepted_ms, "detected_ms": self.detected_ms,
+            "ended_ms": self.ended_ms,
+            "lasted_ms": self.ended_ms.unwrap_or_else(now_ms).saturating_sub(self.due_ms),
+            "excused_by_restart": excused.map(|i| i + 1), "counted": excused.is_none(),
+            "chaos_running": self.chaos_running, "full_rebuild": self.full_rebuild,
+            "verdict": self.verdict, "held_by": self.held_by, "capture_delay_ms": self.capture_delay_ms,
+            "report": self.report, "captures": self.captures,
         })
     }
 }
@@ -106,9 +171,29 @@ pub struct SseStats {
 #[derive(Debug, Clone)]
 pub struct Restart {
     pub kind: &'static str,
+    /// Why: `chaos` (at random) or `inside a full rebuild`.
+    pub why: &'static str,
     pub at_ms: u64,
     pub stop_ms: u64,
     pub down_ms: u64,
+}
+
+/// The full rebuild as the run saw it (`GET /system/full-rebuild` every few seconds).
+#[derive(Debug, Default, Clone)]
+pub struct FullSeen {
+    /// `idle`, `running`, `done` ...; with its phase and hold.
+    pub state: String,
+    pub phase: String,
+    pub hold: String,
+    /// Running and not held (paused, put off): working.
+    pub working: bool,
+    pub running_ms: u64,
+    pub working_ms: u64,
+    pub longest_working_ms: u64,
+    pub this_working_ms: u64,
+    pub last_look_ms: u64,
+    pub phases_ms: BTreeMap<String, u64>,
+    pub runs_seen: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default)]
@@ -126,56 +211,99 @@ pub struct Shared {
     pub stalls: Vec<Stall>,
     pub lat_all: Vec<u32>,
     pub lat_minute: Vec<u32>,
+    pub upload_lat_all: Vec<u32>,
+    pub page_lat_all: Vec<u32>,
     pub posted_minute: u64,
     pub posted: u64,
     pub backlog_posted: u64,
+    pub history_posted: u64,
     pub upload_errors: BTreeMap<String, u64>,
     pub live_frames: u64,
     pub live_ended: BTreeMap<String, u64>,
     pub overview_behind: u64,
     pub overview_reads: u64,
+    pub full: FullSeen,
+    pub mqtt: BTreeMap<String, u64>,
     pub notes: VecDeque<String>,
 }
 
 pub type S = Arc<Mutex<Shared>>;
 
+fn keep(v: &mut Vec<u32>, x: u32) {
+    v.push(x);
+    if v.len() > 100_000 {
+        v.drain(..50_000);
+    }
+}
+
+fn ms32(x: u64) -> u32 {
+    x.min(u64::from(u32::MAX)) as u32
+}
+
 impl Shared {
-    pub fn mark(&mut self, car: &str, target_ms: u64, what: String) {
+    /// A measured log is due: its mark, made before it is delivered.
+    pub fn mark(&mut self, car: &str, target_ms: u64, due_ms: u64, what: String) {
         let Some(t) = self.cars.get_mut(car) else { return };
-        let now = now_ms();
-        t.posted += 1;
-        t.last_ack_ms = now;
-        // (already shown: a live stream ahead of the log)
-        if t.sse_at_ms >= target_ms {
-            t.shown += 1;
-            t.lat.push(0);
-            return;
+        t.due += 1;
+        let m = Mark { target_ms, due_ms, accepted_ms: None, what, stall: None };
+        if t.page {
+            if t.page_marks.len() >= MARKS_KEEP {
+                t.page_marks.pop_front();
+            }
+            t.page_marks.push_back(m.clone());
         }
         if t.marks.len() >= MARKS_KEEP {
             t.marks.pop_front();
             t.marks_dropped += 1;
         }
-        t.marks.push_back(Mark { target_ms, posted_ms: now, what, stall: None });
+        t.marks.push_back(m);
     }
 
-    /// A `now` of `car` with `at_ms` came on the live stream: the marks it shows are done.
-    pub fn shown(&mut self, car: &str, at_ms: u64) {
+    /// The server took a measured log (`what`), due at `due_ms`.
+    pub fn accepted(&mut self, car: &str, what: &str, due_ms: u64) {
+        let now = now_ms();
+        let Some(t) = self.cars.get_mut(car) else { return };
+        t.posted += 1;
+        self.posted += 1;
+        self.posted_minute += 1;
+        let gap = now.saturating_sub(t.last_ack_ms.max(due_ms.saturating_sub(60_000)));
+        if t.last_ack_ms > 0 && gap > t.max_gap_ms {
+            t.max_gap_ms = gap;
+            t.max_gap_end_ms = now;
+        }
+        t.last_ack_ms = now;
+        t.uploading = None;
+        let up = ms32(now.saturating_sub(due_ms));
+        keep(&mut t.upload_lat, up);
+        if self.upload_lat_all.len() < LAT_KEEP {
+            self.upload_lat_all.push(up);
+        }
+        for m in t.marks.iter_mut().chain(t.page_marks.iter_mut()) {
+            if m.what == what {
+                m.accepted_ms = Some(now);
+            }
+        }
+    }
+
+    /// A `now` of `car` on the live stream; `smo_at` the newest time of a value read from the car in its Now as it
+    /// stands, `at_ms` its own top-level time.
+    pub fn shown(&mut self, car: &str, smo_at: u64, at_ms: Option<u64>) {
         let now = now_ms();
         let Some(t) = self.cars.get_mut(car) else { return };
         t.sse_seen_ms = now;
-        if at_ms <= t.sse_at_ms {
+        if let Some(a) = at_ms {
+            t.sse_at_ms = t.sse_at_ms.max(a);
+        }
+        if smo_at <= t.smo_at_ms {
             return;
         }
-        t.sse_at_ms = at_ms;
+        t.smo_at_ms = smo_at;
         let mut ended_stall = None;
-        while t.marks.front().is_some_and(|m| m.target_ms <= at_ms) {
+        while t.marks.front().is_some_and(|m| m.target_ms <= smo_at) {
             let Some(m) = t.marks.pop_front() else { break };
-            let lat = now.saturating_sub(m.posted_ms).min(u64::from(u32::MAX)) as u32;
+            let lat = ms32(now.saturating_sub(m.due_ms));
             t.shown += 1;
-            t.lat.push(lat);
-            if t.lat.len() > 100_000 {
-                t.lat.drain(..50_000);
-            }
+            keep(&mut t.lat, lat);
             if self.lat_all.len() < LAT_KEEP {
                 self.lat_all.push(lat);
             }
@@ -188,11 +316,44 @@ impl Shared {
             // still behind: the newest waiting mark is as old as a stall's, so the stall goes on with it
             let threshold = STALL_MS.load(std::sync::atomic::Ordering::Relaxed);
             match t.marks.front_mut() {
-                Some(m) if now.saturating_sub(m.posted_ms) > threshold => m.stall = Some(i),
+                Some(m) if now.saturating_sub(m.due_ms) > threshold => m.stall = Some(i),
                 _ => {
                     t.open_stall = None;
                     if let Some(s) = self.stalls.get_mut(i) {
                         s.ended_ms = Some(now);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The browser's page of `car` drew its live values at `drawn_ms`, its newest SMO time then `smo_at`.
+    pub fn page_drawn(&mut self, car: &str, smo_at: u64, drawn_ms: u64) {
+        let Some(t) = self.cars.get_mut(car) else { return };
+        t.page_draws += 1;
+        if smo_at <= t.page_at_ms {
+            return;
+        }
+        t.page_at_ms = smo_at;
+        let mut ended = None;
+        while t.page_marks.front().is_some_and(|m| m.target_ms <= smo_at) {
+            let Some(m) = t.page_marks.pop_front() else { break };
+            let lat = ms32(drawn_ms.saturating_sub(m.due_ms));
+            keep(&mut t.page_lat, lat);
+            if self.page_lat_all.len() < LAT_KEEP {
+                self.page_lat_all.push(lat);
+            }
+            if m.stall.is_some() {
+                ended = m.stall;
+            }
+        }
+        if let Some(i) = ended {
+            let threshold = STALL_MS.load(std::sync::atomic::Ordering::Relaxed) + PAGE_SLACK_MS;
+            match t.page_marks.front_mut() {
+                Some(m) if drawn_ms.saturating_sub(m.due_ms) > threshold => m.stall = Some(i),
+                _ => {
+                    if let Some(s) = self.stalls.get_mut(i) {
+                        s.ended_ms = Some(drawn_ms);
                     }
                 }
             }
@@ -215,7 +376,7 @@ impl Shared {
         let s = self.actions.entry(r.name.clone()).or_default();
         if outcome == "ok" {
             s.ok += 1;
-        } else if outcome.starts_with("refused") || outcome == "stopped" {
+        } else if outcome.starts_with("refused") || outcome.starts_with("stopped") {
             s.refused += 1;
         } else {
             s.failed += 1;
@@ -244,6 +405,20 @@ impl Shared {
         }
         self.notes.push_back(format!("{} {s}", crate::util::utc(now_ms())));
     }
+
+    /// The full rebuild in words, for a stall.
+    pub fn full_words(&self) -> String {
+        let f = &self.full;
+        let mut w = f.state.clone();
+        if !f.phase.is_empty() {
+            w.push(' ');
+            w.push_str(&f.phase);
+        }
+        if !f.hold.is_empty() {
+            w.push_str(&format!(" (held: {})", f.hold));
+        }
+        w
+    }
 }
 
 /// The stall threshold (ms), set once at the start.
@@ -255,4 +430,67 @@ pub fn shared() -> S {
 
 pub fn with<T>(s: &S, f: impl FnOnce(&mut Shared) -> T) -> T {
     f(&mut lk(s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stall(due: u64, ended: Option<u64>) -> Stall {
+        Stall {
+            n: 0,
+            car: "c1".into(),
+            kind: "data",
+            what: String::new(),
+            target_ms: due,
+            due_ms: due,
+            accepted_ms: None,
+            detected_ms: due + 5_000,
+            ended_ms: ended,
+            chaos_running: Vec::new(),
+            full_rebuild: String::new(),
+            report: String::new(),
+            verdict: String::new(),
+            held_by: String::new(),
+            capture_delay_ms: None,
+            captures: 0,
+            last_capture_ms: 0,
+        }
+    }
+
+    #[test]
+    fn a_restart_excuses_only_a_stall_that_ended_within_its_grace() {
+        // down from 100 s to 130 s, a grace of 90 s: back at 130 s, excused until 220 s
+        let r = [Restart { kind: "kill", why: "chaos", at_ms: 100_000, stop_ms: 10, down_ms: 30_000 }];
+        assert_eq!(stall(110_000, Some(150_000)).excused(&r, 90_000), Some(0));
+        // began before the restart, ended in the grace
+        assert_eq!(stall(95_000, Some(200_000)).excused(&r, 90_000), Some(0));
+        // lasted past the grace (the owner's case: a full rebuild resumed on boot holds the car)
+        assert_eq!(stall(110_000, Some(3_600_000)).excused(&r, 90_000), None);
+        // still open at the end
+        assert_eq!(stall(110_000, None).excused(&r, 90_000), None);
+        // ended before the restart began
+        assert_eq!(stall(50_000, Some(90_000)).excused(&r, 90_000), None);
+        // began after the grace
+        assert_eq!(stall(230_000, Some(240_000)).excused(&r, 90_000), None);
+    }
+
+    #[test]
+    fn a_mark_counts_from_its_due_time_and_is_shown_by_smo_values_only() {
+        let s = shared();
+        with(&s, |sh| {
+            sh.cars.insert("c1".into(), CarTrack { id: "c1".into(), ..Default::default() });
+            let due = now_ms() - 10_000;
+            sh.mark("c1", due - 2_000, due, "log-a".into());
+            sh.accepted("c1", "log-a", due);
+            // the upload took ten seconds: that is upload latency, and the stall clock ran all the while
+            assert!(sh.upload_lat_all[0] >= 9_000);
+            // an API input's newer time does not show it
+            sh.shown("c1", due - 30_000, Some(due + 1_000));
+            assert_eq!(sh.cars["c1"].marks.len(), 1);
+            sh.shown("c1", due - 2_000, None);
+            assert!(sh.cars["c1"].marks.is_empty());
+            assert!(sh.lat_all[0] >= 9_000, "{:?}", sh.lat_all);
+        });
+    }
 }

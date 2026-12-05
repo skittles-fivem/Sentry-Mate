@@ -1,21 +1,81 @@
 //! Watching the Overview as the pages do: the live stream (`/api/v1/events`, its `now` events: a car's first is its
-//! whole Now, later ones what changed) opened again 3 s after it drops (`retry: 3000`), and the Overview's REST
-//! answers read beside it. A car whose oldest waiting mark is older than the threshold is a stall: what the server
-//! was doing is captured at once into a report of its own, and again every minute while it lasts.
+//! whole Now, later ones what changed, merged in as the page merges them) opened again 3 s after it drops
+//! (`retry: 3000`), and the Overview's REST answers read beside it.
+//!
+//! A log is shown once the car's Now has a value read from the car (`sources` SMO: once API inputs feed the Now its
+//! top-level `at_ms` moves with any of them) at the log's newest sample. A car whose oldest waiting log was due longer
+//! ago than the threshold is a stall: what the server was doing is captured at once into a report of its own (by a
+//! client of its own, unpaced and from its own address, never waiting for the run's hold on the server), and again
+//! every minute while it lasts.
 
 use crate::http::{Item, Web, sse};
-use crate::server::Server;
-use crate::state::{S, STALL_MS, with};
+use crate::state::{PAGE_SLACK_MS, S, STALL_MS, with};
 use crate::util::{Res, Stop, nap, now_ms, stopped, utc};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 /// A stream that sent nothing (not even its 15 s keep-alive) for this long is taken as dead and opened again.
 const SILENT: Duration = Duration::from_secs(40);
+/// Captures at once at most.
+const CAPTURES_AT_ONCE: usize = 4;
+
+/// Merges a `now` delta into the car's Now as the page does: a key set to null is gone, an object merged key by key,
+/// but a value read from the car (`{ value, at_ms, sources }`) and anything else replaced whole.
+pub fn merge(dst: &mut Value, delta: &Value) {
+    match (dst, delta) {
+        (Value::Object(d), Value::Object(p)) if !(p.contains_key("at_ms") && p.contains_key("value")) => {
+            for (k, v) in p {
+                if v.is_null() {
+                    d.remove(k);
+                    continue;
+                }
+                match d.get_mut(k) {
+                    Some(x) if x.is_object() && v.is_object() => merge(x, v),
+                    _ => {
+                        d.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (d, p) => *d = p.clone(),
+    }
+}
+
+/// The newest time of a value read from the car in a Now: each `{ value, at_ms, sources }` whose source is SMO, and
+/// the buses' times (only CAN has those). 0 when none.
+pub fn smo_at(now: &Value) -> u64 {
+    fn walk(v: &Value, best: &mut u64) {
+        match v {
+            Value::Object(m) => {
+                if let (Some(at), Some(src)) = (m.get("at_ms").and_then(Value::as_u64), m.get("sources"))
+                    && m.contains_key("value")
+                {
+                    if src.as_array().is_some_and(|a| a.iter().any(|s| s["kind"] == "smo")) {
+                        *best = (*best).max(at);
+                    }
+                    return;
+                }
+                for (k, x) in m {
+                    if k == "buses" {
+                        for b in x.as_array().into_iter().flatten() {
+                            *best = (*best).max(b["at_ms"].as_u64().unwrap_or(0));
+                        }
+                    } else if k != "inputs" {
+                        walk(x, best);
+                    }
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(x, best)),
+            _ => {}
+        }
+    }
+    let mut best = 0;
+    walk(now, &mut best);
+    best
+}
 
 pub async fn events(web: Arc<Web>, s: S, mut stop: Stop) {
     while !stopped(&stop) {
@@ -40,6 +100,10 @@ pub async fn events(web: Arc<Web>, s: S, mut stop: Stop) {
             sh.sse.connected = true;
             sh.sse.connects += 1;
             sh.sse.last_byte_ms = now_ms();
+            // (a new stream sends each car's whole Now first)
+            for t in sh.cars.values_mut() {
+                t.now_doc = Value::Null;
+            }
         });
         let why = loop {
             let next = tokio::select! {
@@ -60,16 +124,19 @@ pub async fn events(web: Arc<Web>, s: S, mut stop: Stop) {
                     with(&s, |sh| {
                         sh.sse.last_byte_ms = now;
                         sh.sse.events += 1;
-                        if name == "now" {
-                            sh.sse.now_events += 1;
-                            if let (Some(car), Some(at)) = (j["car"].as_str(), j["now"]["at_ms"].as_u64()) {
-                                sh.shown(car, at);
-                            } else if let Some(car) = j["car"].as_str()
-                                && let Some(t) = sh.cars.get_mut(car)
-                            {
-                                t.sse_seen_ms = now;
-                            }
+                        if name != "now" {
+                            return;
                         }
+                        sh.sse.now_events += 1;
+                        let Some(car) = j["car"].as_str() else { return };
+                        let Some(t) = sh.cars.get_mut(car) else { return };
+                        if t.now_doc.is_null() {
+                            t.now_doc = j["now"].clone();
+                        } else {
+                            merge(&mut t.now_doc, &j["now"]);
+                        }
+                        let (smo, at) = (smo_at(&t.now_doc), t.now_doc["at_ms"].as_u64());
+                        sh.shown(car, smo, at);
                     });
                 }
             }
@@ -88,67 +155,76 @@ pub async fn events(web: Arc<Web>, s: S, mut stop: Stop) {
 
 /// What a stall capture needs.
 pub struct Capture {
+    /// Its own client: unpaced, from its own address, signed in on its own.
     pub web: Arc<Web>,
     pub s: S,
-    pub server: Arc<AsyncMutex<Server>>,
+    /// The server's log (read directly: a restart holding the server does not hold a capture).
+    pub log: PathBuf,
     pub dir: PathBuf,
-    pub grace_ms: u64,
 }
 
 /// Looks for stalls 5 times a second; captures each (and again every minute while it lasts, up to 5 times).
 pub async fn stalls(c: Arc<Capture>, mut stop: Stop) {
-    let (tx, mut rx) = mpsc::channel::<usize>(1024);
-    let c2 = c.clone();
-    // one capture at a time: the server is already in trouble, and its reads are paced
-    let worker = tokio::spawn(async move {
-        while let Some(i) = rx.recv().await {
-            if let Err(e) = capture(&c2, i).await {
-                with(&c2.s, |sh| sh.note(format!("stall {i}: capture failed: {e}")));
-            }
-        }
-    });
+    let slots = Arc::new(tokio::sync::Semaphore::new(CAPTURES_AT_ONCE));
+    let mut work = tokio::task::JoinSet::new();
     let threshold = STALL_MS.load(Ordering::Relaxed);
     while !nap(&mut stop, Duration::from_millis(200)).await {
         let now = now_ms();
         let mut todo = Vec::new();
         with(&c.s, |sh| {
             let running = sh.running_names();
-            let restart_near = sh.down_since.is_some() || now.saturating_sub(sh.last_up_ms) < c.grace_ms;
+            let full = sh.full_words();
             let mut new = Vec::new();
             for (id, t) in sh.cars.iter_mut() {
-                let Some(m) = t.marks.front_mut() else { continue };
-                if now.saturating_sub(m.posted_ms) <= threshold {
-                    continue;
+                if let Some(m) = t.marks.front_mut()
+                    && now.saturating_sub(m.due_ms) > threshold
+                {
+                    if let Some(i) = m.stall.or(t.open_stall) {
+                        m.stall = Some(i);
+                        t.open_stall = Some(i);
+                    } else {
+                        new.push((id.clone(), "data", m.what.clone(), m.target_ms, m.due_ms, m.accepted_ms));
+                    }
                 }
-                if let Some(i) = m.stall.or(t.open_stall) {
-                    m.stall = Some(i);
-                    t.open_stall = Some(i);
-                    continue;
+                // the page: only a log the live stream showed and the page did not draw
+                if let Some(m) = t.page_marks.front_mut()
+                    && m.stall.is_none()
+                    && now.saturating_sub(m.due_ms) > threshold + PAGE_SLACK_MS
+                    && t.smo_at_ms >= m.target_ms
+                {
+                    new.push((id.clone(), "page", m.what.clone(), m.target_ms, m.due_ms, m.accepted_ms));
+                    m.stall = Some(usize::MAX);
                 }
-                new.push((id.clone(), m.what.clone(), m.target_ms, m.posted_ms));
             }
-            for (car, what, target_ms, posted_ms) in new {
+            for (car, kind, what, target_ms, due_ms, accepted_ms) in new {
                 let n = sh.stalls.len();
-                let around_restart = restart_near
-                    || sh.restarts.iter().any(|r| r.at_ms + r.down_ms + c.grace_ms >= posted_ms && r.at_ms <= now);
                 sh.stalls.push(crate::state::Stall {
                     n,
                     car: car.clone(),
+                    kind,
                     what,
                     target_ms,
-                    posted_ms,
+                    due_ms,
+                    accepted_ms,
                     detected_ms: now,
                     ended_ms: None,
-                    around_restart,
                     chaos_running: running.clone(),
+                    full_rebuild: full.clone(),
                     report: String::new(),
                     verdict: String::new(),
+                    held_by: String::new(),
+                    capture_delay_ms: None,
                     captures: 0,
-                    last_capture_ms: 0,
+                    last_capture_ms: now,
                 });
                 if let Some(t) = sh.cars.get_mut(&car) {
-                    t.open_stall = Some(n);
-                    if let Some(m) = t.marks.front_mut() {
+                    let m = if kind == "page" {
+                        t.page_marks.front_mut()
+                    } else {
+                        t.open_stall = Some(n);
+                        t.marks.front_mut()
+                    };
+                    if let Some(m) = m {
                         m.stall = Some(n);
                     }
                 }
@@ -163,32 +239,92 @@ pub async fn stalls(c: Arc<Capture>, mut stop: Stop) {
             }
         });
         for i in todo {
-            if tx.try_send(i).is_err() {
-                with(&c.s, |sh| sh.note(format!("stall {i}: capture queue full")));
-            }
+            let (c2, slots) = (c.clone(), slots.clone());
+            work.spawn(async move {
+                let Ok(_slot) = slots.acquire().await else { return };
+                if let Err(e) = capture(&c2, i).await {
+                    with(&c2.s, |sh| sh.note(format!("stall {i}: capture failed: {e}")));
+                }
+            });
         }
+        while work.try_join_next().is_some() {}
     }
-    drop(tx);
-    let _ = tokio::time::timeout(Duration::from_secs(60), worker).await;
+    let _ = tokio::time::timeout(Duration::from_secs(60), async { while work.join_next().await.is_some() {} }).await;
+    work.abort_all();
 }
 
 async fn read(web: &Web, path: &str) -> Value {
-    match web.get(path).await {
+    match web.call("GET", path, None, Duration::from_secs(30)).await {
         Ok(r) if r.ok() => r.json(),
         Ok(r) => json!({ "status": r.status, "code": r.code(), "body": r.short() }),
         Err(e) => json!({ "error": e }),
     }
 }
 
+/// The last `lines` lines of a log file.
+pub fn log_tail(path: &std::path::Path, lines: usize) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else { return String::new() };
+    let len = f.metadata().map_or(0, |m| m.len());
+    if f.seek(SeekFrom::Start(len.saturating_sub(512 * 1024))).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    let _ = f.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+/// What held the car in `/system/health`'s `engine.holds` (its lock's holder, and the work items of the car).
+fn held_by(health: &Value, car: &str) -> String {
+    let holds = &health["engine"]["holds"];
+    let now = now_ms();
+    let mut out: Vec<String> = holds["cars"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|h| h["car"] == car)
+        .map(|h| {
+            format!(
+                "lock: {} for {} s{}",
+                h["what"].as_str().unwrap_or("?"),
+                now.saturating_sub(h["since_ms"].as_u64().unwrap_or(now)) / 1000,
+                if h["live_waiting"] == true { " (live work waiting)" } else { "" }
+            )
+        })
+        .collect();
+    out.extend(holds["working"].as_array().into_iter().flatten().filter(|w| w["car"] == car).map(|w| {
+        format!(
+            "working: {} for {} s",
+            w["what"].as_str().unwrap_or("?"),
+            now.saturating_sub(w["since_ms"].as_u64().unwrap_or(now)) / 1000
+        )
+    }));
+    if out.is_empty() {
+        if health.get("engine").is_none() {
+            return "unknown (no /system/health answer)".into();
+        }
+        return "nothing holds the car".into();
+    }
+    out.join("; ")
+}
+
 async fn capture(c: &Capture, i: usize) -> Res<()> {
     let Some(st) = with(&c.s, |sh| sh.stalls.get(i).cloned()) else { return Ok(()) };
     let car = st.car.clone();
     let t0 = now_ms();
-    let health = read(&c.web, "/api/v1/system/health").await;
-    let rest_now = read(&c.web, &format!("/api/v1/cars/{car}/now")).await;
-    let car_health = read(&c.web, &format!("/api/v1/cars/{car}/health")).await;
-    let full = read(&c.web, "/api/v1/system/full-rebuild").await;
-    let overview = read(&c.web, "/api/v1/integrations/overview").await;
+    // (the log's tail first: it is the server's state now, whatever answers)
+    let log = log_tail(&c.log, 400);
+    let (now_path, health_path) = (format!("/api/v1/cars/{car}/now"), format!("/api/v1/cars/{car}/health"));
+    let (health, rest_now, car_health, full, overview) = tokio::join!(
+        read(&c.web, "/api/v1/system/health"),
+        read(&c.web, &now_path),
+        read(&c.web, &health_path),
+        read(&c.web, "/api/v1/system/full-rebuild"),
+        read(&c.web, "/api/v1/integrations/overview"),
+    );
+    let answered = now_ms();
     let row = overview["connections"]
         .as_array()
         .into_iter()
@@ -196,17 +332,23 @@ async fn capture(c: &Capture, i: usize) -> Res<()> {
         .find(|r| r["id"] == format!("smo:{car}"))
         .cloned()
         .unwrap_or(Value::Null);
-    let rest_at = rest_now["at_ms"].as_u64();
-    let log = c.server.lock().await.log_tail(400);
-    let (track, sse, running, done, restarts) = with(&c.s, |sh| {
-        let t = sh.cars.get(&car).map(|t| {
+    let rest_smo = Some(smo_at(&rest_now)).filter(|t| *t > 0);
+    let held = held_by(&health, &car);
+    let (track, sse, running, done, restarts, upload, accepted) = with(&c.s, |sh| {
+        let t = sh.cars.get(&car);
+        let track = t.map(|t| {
             json!({
-                "sse_at_ms": t.sse_at_ms, "sse_seen_ms": t.sse_seen_ms, "last_ack_ms": t.last_ack_ms,
-                "waiting_marks": t.marks.len(),
-                "oldest_waiting": t.marks.front().map(|m| json!({ "what": m.what, "target_ms": m.target_ms, "posted_ms": m.posted_ms })),
-                "newest_waiting": t.marks.back().map(|m| json!({ "what": m.what, "target_ms": m.target_ms, "posted_ms": m.posted_ms })),
+                "sse_at_ms": t.sse_at_ms, "smo_at_ms": t.smo_at_ms, "sse_seen_ms": t.sse_seen_ms,
+                "last_ack_ms": t.last_ack_ms, "waiting_marks": t.marks.len(), "page_at_ms": t.page_at_ms,
+                "oldest_waiting": t.marks.front().map(|m| json!({ "what": m.what, "target_ms": m.target_ms, "due_ms": m.due_ms, "accepted_ms": m.accepted_ms })),
+                "newest_waiting": t.marks.back().map(|m| json!({ "what": m.what, "target_ms": m.target_ms, "due_ms": m.due_ms, "accepted_ms": m.accepted_ms })),
             })
         });
+        let upload = t.and_then(|t| t.uploading.clone());
+        // (the stalled log accepted by now?)
+        let accepted = t
+            .and_then(|t| t.marks.iter().chain(t.page_marks.iter()).find(|m| m.what == st.what))
+            .map_or(Some(t0), |m| m.accepted_ms);
         let sse = json!({ "connected": sh.sse.connected, "connects": sh.sse.connects, "drops": sh.sse.drops,
                           "last_byte_ms": sh.sse.last_byte_ms, "events": sh.sse.events, "last_error": sh.sse.last_error });
         let done: Vec<Value> = sh.done.iter().rev().take(40).cloned().collect();
@@ -215,38 +357,57 @@ async fn capture(c: &Capture, i: usize) -> Res<()> {
             .iter()
             .rev()
             .take(5)
-            .map(|r| json!({ "kind": r.kind, "at_ms": r.at_ms, "down_ms": r.down_ms }))
+            .map(|r| json!({ "kind": r.kind, "why": r.why, "at_ms": r.at_ms, "down_ms": r.down_ms }))
             .collect();
-        (t, sse, sh.running_names(), done, restarts)
+        (track, sse, sh.running_names(), done, restarts, upload, accepted)
     });
-    // the data is there but the stream did not carry it, or the data itself is behind
-    let verdict = match rest_at {
-        Some(a) if a >= st.target_ms => "stream: GET /cars/{car}/now has the data, the live stream did not carry it",
-        Some(_) => "data: GET /cars/{car}/now is behind too (the engine has not made the Now yet)",
-        None => "unknown: GET /cars/{car}/now did not answer",
+    let verdict = if st.kind == "page" {
+        "page: the live stream carried the log's values, the browser's Overview did not draw them".to_string()
+    } else if accepted.is_none() {
+        let u = upload.as_ref().filter(|u| u.what == st.what);
+        format!(
+            "upload: the server has not accepted the log ({} tries, last answer: {})",
+            u.map_or(0, |u| u.tries),
+            u.map_or("none yet", |u| u.last.as_str())
+        )
+    } else {
+        match rest_smo {
+            Some(a) if a >= st.target_ms => {
+                "stream: GET /cars/{car}/now has the data, the live stream did not carry it".to_string()
+            }
+            Some(_) => {
+                format!("data: GET /cars/{{car}}/now is behind too (the engine has not made the Now yet); {held}")
+            }
+            None => "unknown: GET /cars/{car}/now did not answer".to_string(),
+        }
     };
     let shot = json!({
-        "at_ms": t0, "at": utc(t0), "took_ms": now_ms().saturating_sub(t0),
-        "verdict": verdict, "rest_now_at_ms": rest_at, "rest_now_received_ms": rest_now["received_ms"],
-        "rest_now_state": rest_now["state"], "car": track, "sse": sse, "chaos_running": running,
-        "chaos_recent": done, "restarts": restarts,
+        "at_ms": t0, "at": utc(t0), "took_ms": answered.saturating_sub(t0),
+        "found_to_capture_ms": t0.saturating_sub(st.detected_ms),
+        "verdict": verdict, "held_by": held, "rest_now_smo_at_ms": rest_smo, "rest_now_at_ms": rest_now["at_ms"],
+        "rest_now_received_ms": rest_now["received_ms"], "rest_now_state": rest_now["state"],
+        "rest_now_inputs": rest_now["inputs"], "car": track, "upload": upload.map(|u| json!({ "what": u.what, "due_ms": u.due_ms, "tries": u.tries, "last": u.last })),
+        "sse": sse, "chaos_running": running, "chaos_recent": done, "restarts": restarts,
         "system_health": health, "car_health": car_health, "full_rebuild": full, "overview_row": row,
         "server_log_tail": log.lines().collect::<Vec<_>>(),
     });
     let file = c.dir.join(format!("stall-{:04}-{car}.json", i + 1));
+    let doc_stall = with(&c.s, |sh| sh.stalls.get(i).map(|s| s.json(&sh.restarts, 0))).unwrap_or(Value::Null);
     let mut doc: Value = std::fs::read(&file)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_else(|| json!({ "stall": st.json(), "captures": [] }));
+        .unwrap_or_else(|| json!({ "stall": doc_stall.clone(), "captures": [] }));
     if let Some(a) = doc["captures"].as_array_mut() {
         a.push(shot);
     }
-    doc["stall"] = with(&c.s, |sh| sh.stalls.get(i).map(|s| s.json())).unwrap_or(Value::Null);
+    doc["stall"] = doc_stall;
     std::fs::write(&file, serde_json::to_vec_pretty(&doc).unwrap_or_default()).map_err(|e| e.to_string())?;
     with(&c.s, |sh| {
         if let Some(s) = sh.stalls.get_mut(i) {
             if s.verdict.is_empty() {
-                s.verdict = verdict.to_string();
+                s.verdict = verdict.clone();
+                s.held_by = held.clone();
+                s.capture_delay_ms = Some(t0.saturating_sub(s.detected_ms));
             }
             s.report = file.display().to_string();
             s.captures += 1;
@@ -280,5 +441,72 @@ pub async fn overview(web: Arc<Web>, s: S, mut stop: Stop) {
             }
             sh.overview_behind += behind;
         });
+    }
+}
+
+/// Looks at the full rebuild every 5 s: how long one was running, and working (running and not paused or put off),
+/// in all and at most at a stretch, and in which phases.
+pub async fn full_rebuild(web: Arc<Web>, s: S, mut stop: Stop) {
+    while !nap(&mut stop, Duration::from_secs(5)).await {
+        let Ok(r) = web.get("/api/v1/system/full-rebuild").await else { continue };
+        if !r.ok() {
+            continue;
+        }
+        let j = r.json();
+        let now = now_ms();
+        with(&s, |sh| {
+            let f = &mut sh.full;
+            let step = if f.last_look_ms == 0 { 0 } else { now.saturating_sub(f.last_look_ms).min(30_000) };
+            // (the time since the last look counts as what was seen then)
+            if f.state == "running" {
+                f.running_ms += step;
+                *f.phases_ms.entry(f.phase.clone()).or_default() += step;
+            }
+            if f.working {
+                f.working_ms += step;
+                f.this_working_ms += step;
+                f.longest_working_ms = f.longest_working_ms.max(f.this_working_ms);
+            }
+            f.last_look_ms = now;
+            f.state = j["state"].as_str().unwrap_or("").to_string();
+            f.phase = j["phase"].as_str().unwrap_or("").to_string();
+            f.hold = j["hold"]["kind"].as_str().unwrap_or("").to_string();
+            if j["cancelling"] == true {
+                f.hold = "cancelling".into();
+            }
+            let working = f.state == "running" && f.hold.is_empty();
+            if !working {
+                f.this_working_ms = 0;
+            }
+            f.working = working;
+            if let Some(id) = j["id"].as_str() {
+                f.runs_seen.insert(id.to_string(), f.state.clone());
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(at: u64, kind: &str) -> Value {
+        json!({ "value": 1.0, "at_ms": at, "sources": [{ "kind": kind, "label": "x" }] })
+    }
+
+    #[test]
+    fn deltas_merge_as_the_page_merges_them_and_only_smo_values_count() {
+        let mut now = json!({ "at_ms": 10, "soc_pct": v(9, "teslamate_local"), "pack_v": v(8, "smo"),
+                              "location": { "lat": v(7, "smo"), "lon": v(7, "smo") }, "buses": [{ "bus": "vehicle", "at_ms": 6 }],
+                              "inputs": [{ "kind": "smo", "last_ms": 99 }] });
+        assert_eq!(smo_at(&now), 8);
+        // an API value moves the Now's time, not its SMO time
+        merge(&mut now, &json!({ "at_ms": 20, "soc_pct": v(20, "teslamate_local") }));
+        assert_eq!(smo_at(&now), 8);
+        merge(&mut now, &json!({ "location": { "lat": v(30, "smo") } }));
+        assert_eq!(smo_at(&now), 30);
+        assert_eq!(now["location"]["lon"]["at_ms"], 7);
+        merge(&mut now, &json!({ "location": null, "pack_v": null }));
+        assert_eq!(smo_at(&now), 6);
     }
 }

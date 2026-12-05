@@ -1,9 +1,10 @@
 //! The chaos: every heavy thing an admin (or the server itself) can start, fired at random times through the real
-//! HTTP API, overlapping, while the cars upload: full rebuilds (started, paused, put off, resumed, cancelled),
-//! rebuilds of a period, the drives table repaired, GPS layouts changed and fitted, CAN keys assigned, moved and
-//! taken away, a key made preferred, the source order changed, the server's time zone changed, years of made-up
-//! TeslaMate and TeslaFi history imported into a car, a Sentry Six Manager CAN export imported, the storage
-//! compacted, the heavy reads; and the server restarted every so often, gracefully or killed.
+//! HTTP API, overlapping, while the cars upload: full rebuilds (and inside one under way: paused and resumed, put
+//! off and started again, cancelled, or the server restarted under it), rebuilds of a period, the drives table
+//! repaired, GPS layouts changed and fitted, CAN keys assigned, moved and taken away, a key made preferred, the source
+//! order changed, the server's time zone changed, years of made-up TeslaMate and TeslaFi history ending now imported
+//! into a car (a new seed each), a Sentry Six Manager CAN export imported, the storage compacted, the heavy reads;
+//! and the server restarted every so often, gracefully or killed.
 
 use crate::http::Web;
 use crate::server::Server;
@@ -33,16 +34,19 @@ pub struct Chaos {
     /// Only one import runs at a time on the server; the chaos keeps to that.
     pub import_busy: AsyncMutex<()>,
     pub can_exports: std::sync::atomic::AtomicU32,
+    /// Each import's own seed (a new one every time: an import of data already here would only be skipped).
+    pub import_seq: std::sync::atomic::AtomicU64,
+    /// Asks the restarts for one now (a restart inside a full rebuild); `None` without restarts.
+    pub restart_now: Option<Arc<tokio::sync::Notify>>,
+    /// A full rebuild is followed this long at most (the run's length).
+    pub follow_limit: Duration,
 }
 
 /// The actions and how often each is picked (weights).
 const ACTIONS: &[(&str, u32)] = &[
-    ("full_rebuild_all", 3),
+    // (paused, resumed, put off and cancelled inside one under way: see `follow_full`)
+    ("full_rebuild_all", 4),
     ("full_rebuild_car", 4),
-    ("full_rebuild_pause", 2),
-    ("full_rebuild_resume", 2),
-    ("full_rebuild_tonight", 1),
-    ("full_rebuild_cancel", 2),
     ("period_rebuild", 8),
     ("repair_drives", 3),
     ("gps_layout", 4),
@@ -96,7 +100,12 @@ async fn act(c: Arc<Chaos>, name: &'static str, arg: u64, stop: Stop) {
     let mut rng = Rng::new(arg);
     let car = rng.pick(&c.cars).cloned().unwrap_or_default();
     let id = with(&c.s, |sh| sh.begin(name, car.clone()));
-    let outcome = match tokio::time::timeout(Duration::from_secs(3600), one(&c, name, &car, &mut rng, stop)).await {
+    let outcome = match tokio::time::timeout(
+        c.follow_limit.max(Duration::from_secs(3600)) + Duration::from_secs(600),
+        one(&c, name, &car, &mut rng, stop),
+    )
+    .await
+    {
         Ok(Ok(o)) => o,
         Ok(Err(e)) => e,
         Err(_) => "timed out after an hour".into(),
@@ -126,22 +135,13 @@ async fn one(c: &Chaos, name: &str, car: &str, rng: &mut Rng, mut stop: Stop) ->
             };
             let r = w.send("POST", &path, json!({ "confirm_password": pw })).await.map_err(net)?;
             let o = outcome(&r);
-            if o == "ok" {
-                // the action stays "running" while the run does (a stall report lists it)
-                follow_full(w, &mut stop).await;
+            if o != "ok" {
+                return Ok(o);
             }
-            o
-        }
-        "full_rebuild_pause" | "full_rebuild_resume" | "full_rebuild_tonight" => {
-            let when = match name {
-                "full_rebuild_pause" => "pause",
-                "full_rebuild_tonight" => "tonight",
-                _ => "now",
-            };
-            outcome(&w.send("PATCH", "/api/v1/system/full-rebuild", json!({ "when": when })).await.map_err(net)?)
-        }
-        "full_rebuild_cancel" => {
-            outcome(&w.send("DELETE", "/api/v1/system/full-rebuild", json!({})).await.map_err(net)?)
+            // the action stays "running" while the run does (a stall report lists it); how the run ended
+            match follow_full(c, rng, &mut stop).await {
+                Ok(o) | Err(o) => o,
+            }
         }
         "period_rebuild" => {
             let now = now_ms();
@@ -259,36 +259,119 @@ async fn patch_versioned(w: &Web, path: &str, mut change: Value) -> crate::util:
     Ok(last)
 }
 
-/// Keeps the action open while a full rebuild runs (at most 30 minutes).
-async fn follow_full(w: &Web, stop: &mut Stop) {
-    for _ in 0..360 {
+/// Follows a full rebuild until it ends (or the run does), and acts inside it as an admin may while it runs: after a
+/// while, at random, pauses it and resumes it, puts it off until tonight and starts it now again, cancels it, or has
+/// the server restarted under it (then pauses and resumes it once it is back), or lets it be. Each such step is an
+/// action of its own in the tally. How the run ended: `ok` (done), `refused:cancelled` (cancelled here), `stopped`
+/// (still running when the run ended), else a failure.
+async fn follow_full(c: &Chaos, rng: &mut Rng, stop: &mut Stop) -> Result<String, String> {
+    let w = &*c.web;
+    let t0 = tokio::time::Instant::now();
+    let act_after = Duration::from_secs(20 + rng.below(160));
+    let plan = rng.below(6);
+    let mut acted = false;
+    let mut cancelled = false;
+    loop {
         if nap(stop, Duration::from_secs(5)).await {
-            return;
+            return Ok("stopped:still running at the end".into());
         }
-        match w.get("/api/v1/system/full-rebuild").await {
-            Ok(r) if r.ok() && r.json()["state"] != "running" => return,
+        if t0.elapsed() > c.follow_limit {
+            return Ok("stopped:followed for the run's length".into());
+        }
+        let st = match w.get("/api/v1/system/full-rebuild").await {
+            Ok(r) if r.ok() => r.json(),
+            _ => continue,
+        };
+        match st["state"].as_str().unwrap_or("") {
+            "running" => {}
+            "done" => return Ok("ok".into()),
+            "cancelled" if cancelled => return Ok("refused:cancelled".into()),
+            other => return Err(format!("failed:{other} {}", st["error"].as_str().unwrap_or("")).trim().to_string()),
+        }
+        if acted || t0.elapsed() < act_after {
+            continue;
+        }
+        acted = true;
+        let wait = Duration::from_secs(10 + rng.below(80));
+        match plan {
+            0 => {
+                when(c, "full_rebuild_pause", "pause").await;
+                nap(stop, wait).await;
+                when(c, "full_rebuild_resume", "now").await;
+            }
+            1 => {
+                when(c, "full_rebuild_tonight", "tonight").await;
+                nap(stop, wait).await;
+                when(c, "full_rebuild_resume", "now").await;
+            }
+            2 => {
+                let id = with(&c.s, |sh| sh.begin("full_rebuild_cancel", String::new()));
+                let o = match w.send("DELETE", "/api/v1/system/full-rebuild", json!({})).await {
+                    Ok(r) => outcome(&r),
+                    Err(e) => format!("unreachable: {}", e.chars().take(80).collect::<String>()),
+                };
+                cancelled = o == "ok";
+                with(&c.s, |sh| sh.end(id, &o));
+            }
+            3 | 4 if c.restart_now.is_some() => {
+                // a restart under it (it resumes on boot), then a pause and a resume once the server is back
+                let id = with(&c.s, |sh| sh.begin("full_rebuild_restart", String::new()));
+                let before = with(&c.s, |sh| sh.restarts.len());
+                if let Some(n) = &c.restart_now {
+                    n.notify_one();
+                }
+                let back = async {
+                    while with(&c.s, |sh| sh.restarts.len()) == before {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                };
+                let o = match tokio::time::timeout(Duration::from_secs(900), back).await {
+                    Ok(()) => "ok",
+                    Err(_) => "failed:the restart did not happen in 15 min",
+                };
+                with(&c.s, |sh| sh.end(id, o));
+                if plan == 4 {
+                    nap(stop, Duration::from_secs(5)).await;
+                    when(c, "full_rebuild_pause", "pause").await;
+                    nap(stop, wait).await;
+                    when(c, "full_rebuild_resume", "now").await;
+                }
+            }
             _ => {}
         }
     }
 }
 
-async fn import(c: &Chaos, name: &str, car: &str, rng: &mut Rng, stop: &mut Stop) -> Result<String, String> {
+/// `PATCH /system/full-rebuild { when }`, as an action of its own.
+async fn when(c: &Chaos, name: &str, when: &str) {
+    let id = with(&c.s, |sh| sh.begin(name, String::new()));
+    let o = match c.web.send("PATCH", "/api/v1/system/full-rebuild", json!({ "when": when })).await {
+        Ok(r) => outcome(&r),
+        Err(e) => format!("unreachable: {}", e.chars().take(80).collect::<String>()),
+    };
+    with(&c.s, |sh| sh.end(id, &o));
+}
+
+async fn import(c: &Chaos, name: &str, car: &str, _rng: &mut Rng, stop: &mut Stop) -> Result<String, String> {
     let w = &*c.web;
-    let seed = c.seed.wrapping_add(rng.below(4));
+    // a new seed every time, the data ending now (over the live day and the history the cars have)
+    let n = c.import_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let seed = c.seed.wrapping_mul(1000).wrapping_add(100 + n);
+    let now = now_ms();
     let (files, start): (Vec<(String, PathBuf)>, Value) = match name {
         "import_teslamate" => {
-            let p = setup::teslamate_dump(&c.dir, seed, 1, c.import_days).await?;
+            let p = setup::teslamate_dump_ending(&c.dir, seed, 1, c.import_days, now).await?;
             (vec![("made-up-teslamate.sql".into(), p)], json!({ "currency": "EUR" }))
         }
         "import_teslafi" => {
-            let f = setup::teslafi_months(&c.dir, seed, c.teslafi_months).await?;
+            let f = setup::teslafi_months_ending(&c.dir, seed, c.teslafi_months, now).await?;
             (f, json!({ "time_zone": "UTC" }))
         }
         _ => {
-            // a new key every time (an export of logs already here would only be skipped)
+            // a new key every time (an export of logs already here would only be skipped), ending now
             let n = c.can_exports.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let start = now_ms().saturating_sub(3 * 86_400_000);
-            let (p, _key) = setup::can_export(&c.dir, c.seed, 20_000 + n, start - start % 60_000, c.can_hours).await?;
+            let start = now.saturating_sub(c.can_hours * 3_600_000);
+            let (p, _key) = setup::can_export(&c.dir, seed, 20_000 + n, start - start % 60_000, c.can_hours).await?;
             (vec![("made-up-can-export.zip".into(), p)], json!({}))
         }
     };
@@ -322,22 +405,40 @@ async fn import(c: &Chaos, name: &str, car: &str, rng: &mut Rng, stop: &mut Stop
     if !r.ok() {
         return Ok(outcome(&r));
     }
-    match setup::wait_import(w, &id, &["done"], Duration::from_secs(3000), stop, Some(&start)).await {
+    let done = match setup::wait_import(w, &id, &["done"], Duration::from_secs(3000), stop, Some(&start)).await {
         Ok(_) => Ok("ok".into()),
         Err(e) if e == "stopped" => Ok("stopped".into()),
         Err(e) => Err(format!("failed:{}", e.chars().take(160).collect::<String>())),
+    };
+    // (each import's files are its own: not kept)
+    for (_, p) in &files {
+        let _ = std::fs::remove_file(p);
     }
+    done
 }
 
-/// Restarts the server every so often (a mean of `mean`): a graceful stop (SIGTERM, as `docker stop`) or a kill
-/// (SIGKILL), at random, then waits for it to listen again.
-pub async fn restarts(server: Arc<AsyncMutex<Server>>, s: S, mean: Duration, mut rng: Rng, mut stop: Stop) {
-    while !nap(&mut stop, rng.wait(mean)).await {
+/// Restarts the server every so often (a mean of `mean`, or never with `None`), and when a full rebuild asks for
+/// one (`now`): a graceful stop (SIGTERM, as `docker stop`) or a kill (SIGKILL), at random, then waits for it to
+/// listen again.
+pub async fn restarts(
+    server: Arc<AsyncMutex<Server>>,
+    s: S,
+    mean: Option<Duration>,
+    now: Arc<tokio::sync::Notify>,
+    mut rng: Rng,
+    mut stop: Stop,
+) {
+    loop {
+        let wait = mean.map_or(Duration::from_secs(365 * 86_400), |m| rng.wait(m));
+        let why = tokio::select! {
+            stopped = nap(&mut stop, wait) => { if stopped { return; } "chaos" }
+            () = now.notified() => "inside a full rebuild",
+        };
         let kill = rng.chance(0.5);
         let kind = if kill { "kill" } else { "graceful" };
         let at = now_ms();
         with(&s, |sh| sh.down_since = Some(at));
-        let id = with(&s, |sh| sh.begin(if kill { "restart_kill" } else { "restart_graceful" }, String::new()));
+        let id = with(&s, |sh| sh.begin(if kill { "restart_kill" } else { "restart_graceful" }, why.to_string()));
         let mut srv = server.lock().await;
         let took = srv.stop(kill).await;
         let started = srv.start();
@@ -350,7 +451,7 @@ pub async fn restarts(server: Arc<AsyncMutex<Server>>, s: S, mean: Duration, mut
         with(&s, |sh| {
             sh.down_since = None;
             sh.last_up_ms = up;
-            sh.restarts.push(Restart { kind, at_ms: at, stop_ms: took.as_millis() as u64, down_ms: up - at });
+            sh.restarts.push(Restart { kind, why, at_ms: at, stop_ms: took.as_millis() as u64, down_ms: up - at });
             sh.end(id, if ready.is_ok() { "ok" } else { "failed:did not start again" });
             if let Err(e) = &ready {
                 sh.note(format!("restart: {e}"));
