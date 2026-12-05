@@ -975,19 +975,17 @@ async fn serve(
                 // (the next start opens the same data folder: none of this engine's writes may come after. A short
                 // wait first, then the rest listening for a stop signal; one seen meanwhile stops the server rather
                 // than start it again)
-                let (left, lingering) = side.stop(site::ENGINE_STOP, IMPORTS_STOP_RESTART).await;
+                let (left, lingering) = side.stop_keeping(site::ENGINE_STOP, IMPORTS_STOP_RESTART).await;
+                // (the web side's own writes a request under way had started: the next start opens the same accounts,
+                // audit log and web files; the web side's final flush comes after them, and nothing of this start's
+                // writes the accounts' sessions from then on)
+                let busy = web_writes_ended(side.web_writes.clone(), ctl).await;
+                side.retire().await;
                 let ended = match lingering {
                     Some(l) => lingered(l, "restart", ctl).await,
                     None => true,
                 };
                 if !ended || ctl.is_stopped() {
-                    tracing::info!("stopping");
-                    return Ok(());
-                }
-                // (the web side's own writes a request under way had started: the next start opens the same accounts,
-                // audit log and web files)
-                let busy = web_writes_ended(side.web_writes.clone(), ctl).await;
-                if ctl.is_stopped() {
                     tracing::info!("stopping");
                     return Ok(());
                 }
@@ -1009,10 +1007,12 @@ async fn serve(
         let g = gate.clone();
         // the history and the web side first: they write to the data folder without the gate (a short wait first,
         // then the rest listening for a stop signal)
-        let (left, lingering) = side.stop(site::ENGINE_STOP, IMPORTS_STOP_RESTART).await;
+        let (left, lingering) = side.stop_keeping(site::ENGINE_STOP, IMPORTS_STOP_RESTART).await;
         // the web side's own writes a request under way had started (the accounts, the audit log, the web files): no
-        // switch under them, here or at the next start's (after the engine's background work below)
+        // switch under them, here or at the next start's (after the engine's background work below); the web side's
+        // final flush comes after them, and nothing of this start's writes the accounts' sessions from then on
         let busy = web_writes_ended(side.web_writes.clone(), ctl).await;
+        side.retire().await;
         if left > 0 {
             if let Some(l) = lingering {
                 // (a stop signal meanwhile ends the wait: the process exits either way)
@@ -1167,6 +1167,9 @@ struct Side {
     teslamate_local: Option<Arc<web::resources::teslamate_local::TeslamateLocalService>>,
     /// The Wall Connectors (running only when an admin added one).
     wall_connector: Option<Arc<web::resources::wall_connector::WallConnectorService>>,
+    /// The web side's state once [`Side::stop_keeping`] stopped it, until its writes under way ended: its final flush
+    /// comes after them ([`Side::retire`]), never before one of them changes what it would write.
+    closing: Option<web::AppState>,
 }
 
 /// How long a move's stop waits for the imports under way to end, and for the MQTT publisher to clear its topics.
@@ -1261,6 +1264,31 @@ impl Side {
     /// its stop; its job stays as saved, and the next start makes a cut import `ready`, interrupted), and `Some` when
     /// the engine's own threads that write the data folder still ran after `wait` ([`site::EngineRun::stop`]).
     async fn stop(&mut self, wait: Duration, imports_wait: Duration) -> (usize, Option<site::Lingering>) {
+        self.stop_then(wait, imports_wait, false).await
+    }
+
+    /// [`Side::stop`] before the data folder is opened again in this process (a restart) or replaced (an import's
+    /// switch): the web side's final flush waits for [`Side::retire`], which the caller runs once the web side's writes
+    /// under way ended ([`web_writes_ended`]): one of them (a sign-in's "last seen") may still change what it writes.
+    async fn stop_keeping(&mut self, wait: Duration, imports_wait: Duration) -> (usize, Option<site::Lingering>) {
+        self.stop_then(wait, imports_wait, true).await
+    }
+
+    /// After [`Side::stop_keeping`] and the wait for the web side's writes under way: its final flush, then its
+    /// accounts' sessions retired (a clone of its state that outlives the next start's opening never writes their
+    /// journal again: [`site::retire`]).
+    async fn retire(&mut self) {
+        if let Some(app) = self.closing.take() {
+            site::retire(&app).await;
+        }
+    }
+
+    async fn stop_then(
+        &mut self,
+        wait: Duration,
+        imports_wait: Duration,
+        keep: bool,
+    ) -> (usize, Option<site::Lingering>) {
         // first: the imports' own threads are not the runtime's tasks, and nothing else tells them
         let imports = self.imports();
         if let Some(im) = &imports {
@@ -1287,7 +1315,11 @@ impl Side {
             t.abort();
         }
         if let Some(app) = self.app.take() {
-            site::flush(&app).await;
+            if keep {
+                self.closing = Some(app);
+            } else {
+                site::flush(&app).await;
+            }
         }
         let lingering = match self.engine.take() {
             Some(mut e) => e.stop(wait).await,
@@ -2231,6 +2263,7 @@ async fn start_web(
         teslafi,
         teslamate_local,
         wall_connector,
+        closing: None,
     })
 }
 
@@ -2907,6 +2940,9 @@ impl Control {
         #[cfg(test)]
         if let Some(e) = &_side.engine {
             self.test.webs.send_modify(|w| w.push(_side.web_writes.clone()));
+            if let Some(a) = &_side.app {
+                self.test.accounts.send_modify(|s| s.push(Arc::downgrade(&a.accounts)));
+            }
             self.test.starts.send_modify(|s| s.push((e.engine.clone(), _offer.offer.clone())));
         }
     }
@@ -2928,6 +2964,8 @@ struct TestHooks {
     starts: tokio::sync::watch::Sender<Vec<(engine::Engine, Arc<moving::old::Offer>)>>,
     /// Each start's web side's own writes ([`web::writes`]), in turn.
     webs: tokio::sync::watch::Sender<Vec<web::WebWrites>>,
+    /// Each start's accounts, in turn (held weakly: they end with that start's last clone of its state).
+    accounts: tokio::sync::watch::Sender<Vec<std::sync::Weak<accounts::Accounts>>>,
     restart: tokio::sync::Notify,
 }
 
@@ -3534,6 +3572,81 @@ mod tests {
                 assert_eq!(Vault::open(&d, &k).unwrap().key_id(), import_key, "not switched to the import");
             } => {}
         }
+        ctl.stop.send_replace(true);
+        let r = tokio::time::timeout(Duration::from_secs(20), &mut serving).await;
+        let Ok(r) = r else { panic!("the server still ran 20 s after the stop signal") };
+        r.unwrap();
+    }
+
+    /// A write of the web side under way when a restart stops it (held here) notes a session's use from another
+    /// address after the stop closed the writes: the web side's final flush comes after it (the second start reads the
+    /// session's journal with it), and the first start's accounts, outliving the second start's opening (a clone of
+    /// its state still held somewhere, dropped here), never write the journal the second start opened.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn after_a_restart_the_first_starts_sessions_never_write_the_journal_the_second_start_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctl, d, k) = new_server(dir.path());
+        let net = Net { bind: "127.0.0.1".into(), upload: 0, web: 0 };
+        let env = MoveEnv::default();
+        let serving = serve(&d, &k, &net, &[], &env, accounts::Hashing::FAST_FOR_TESTS, &ctl);
+        tokio::pin!(serving);
+        let mut starts = ctl.test.starts.subscribe();
+        let journal = d.join("accounts").join("sessions.journal");
+        let code_file = dir.path().join("setup-code.txt");
+        let (first, at_touch) = tokio::select! {
+            r = &mut serving => panic!("the server ended: {r:?}"),
+            first = async {
+                let w = first_web(&ctl).await;
+                let first = ctl.test.accounts.borrow()[0].upgrade().unwrap();
+                // a made-up owner, signed in at home
+                let a = first.clone();
+                let token = tokio::task::spawn_blocking(move || {
+                    let code = a.start_setup(&code_file).unwrap();
+                    let at = accounts::Client::new("192.168.1.10".parse().unwrap(), "Test browser");
+                    a.setup(&code.code, "owner", "a long enough made-up password", &at).unwrap().token
+                })
+                .await
+                .unwrap();
+                // a request's write under way (counted), which uses the session from another address once let go
+                let held = w.begin().unwrap();
+                let (go, rx) = std::sync::mpsc::channel::<()>();
+                let a = first.clone();
+                let work = tokio::task::spawn_blocking(move || {
+                    let _held = held;
+                    let _ = rx.recv();
+                    let at = accounts::Client::new("192.168.1.20".parse().unwrap(), "Test browser");
+                    a.authenticate(&token, &at).unwrap();
+                });
+                ctl.test.restart.notify_one();
+                refused_once_closed(&w).await;
+                // (a flush at the stop has run by now)
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                go.send(()).unwrap();
+                work.await.unwrap();
+                let at_touch = std::fs::read(&journal).unwrap();
+                let again = tokio::time::timeout(Duration::from_secs(120), starts.wait_for(|s| s.len() == 2)).await;
+                assert!(again.is_ok(), "the server didn't start again once the write ended");
+                (first, at_touch)
+            } => first,
+        };
+        let opened = std::fs::read(&journal).unwrap();
+        // the first start's accounts outlive the second start's opening (its engine keeps its web side's state for an
+        // import's replay, and that state its engine): their flush, as their drop runs it, and then this test's clone
+        // let go
+        tokio::task::spawn_blocking(move || {
+            first.maintain().unwrap();
+            drop(first);
+        })
+        .await
+        .unwrap();
+        assert!(
+            std::fs::read(&journal).unwrap() == opened,
+            "the first start's sessions wrote the journal the second start opened"
+        );
+        assert!(
+            opened.len() > at_touch.len(),
+            "the session's use after the stop was not flushed before the next start"
+        );
         ctl.stop.send_replace(true);
         let r = tokio::time::timeout(Duration::from_secs(20), &mut serving).await;
         let Ok(r) = r else { panic!("the server still ran 20 s after the stop signal") };

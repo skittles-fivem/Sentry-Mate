@@ -849,6 +849,9 @@ async fn live_stream(
                 () = tokio::time::sleep_until(keep.min(end)) => (false, false),
                 // (the car's stream may stop while live, and a value ages while it is not: nothing else would wake this)
                 () = tokio::time::sleep_until(recheck) => (true, false),
+                // (the stream ended: its connection closed, the web port stopped. Seen now, not at the next send up
+                // to LIVE_KEEP_S later: the task holds the server's state, its accounts' sessions among it)
+                () = tx.closed() => return,
             };
             let now = Instant::now();
             if now >= end {

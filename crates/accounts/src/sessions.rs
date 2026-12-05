@@ -33,6 +33,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use subtle::ConstantTimeEq;
 use vault::Vault;
@@ -236,6 +237,9 @@ pub(crate) struct Sessions {
     /// in the order the changes were made, and requests aren't held up by the disk.
     journal: Mutex<Journal>,
     vault: Arc<Vault>,
+    /// Set by [`Sessions::retire`] (under `state`): the journal is another instance's from then on, and nothing here
+    /// writes it again, neither a change, a flush nor the drop.
+    retired: AtomicBool,
 }
 
 fn parse_hash(s: &str) -> Option<Hash> {
@@ -272,7 +276,8 @@ impl Sessions {
             }
             Err(_) => {}
         })?;
-        let s = Sessions { state: Mutex::new(st), journal: Mutex::new(journal), vault };
+        let s =
+            Sessions { state: Mutex::new(st), journal: Mutex::new(journal), vault, retired: AtomicBool::new(false) };
         s.sweep(now);
         Ok(s)
     }
@@ -283,6 +288,9 @@ impl Sessions {
 
     /// Writes lines for changes just made to `st` (compacting instead when the journal has grown enough).
     fn write(&self, mut st: MutexGuard<'_, State>, events: Vec<Event>) -> Result<()> {
+        if self.is_retired() {
+            return Err(retired());
+        }
         let mut j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
         if j.wants_compaction(st.by_hash.len()) {
             let all = st.snapshot();
@@ -358,7 +366,7 @@ impl Sessions {
             st.dirty.insert(h);
             st.oldest_dirty_ms.get_or_insert(now);
         }
-        if st.oldest_dirty_ms.is_some_and(|t| t + SEEN_FLUSH_MS <= now) {
+        if st.oldest_dirty_ms.is_some_and(|t| t + SEEN_FLUSH_MS <= now) && !self.is_retired() {
             // write what has gathered, unless the journal is busy (then the next request does)
             let j = match self.journal.try_lock() {
                 Ok(j) => Some(j),
@@ -378,7 +386,7 @@ impl Sessions {
     /// Writes the "last seen" times gathered so far.
     pub(crate) fn flush(&self) -> Result<()> {
         let mut st = self.lock();
-        if st.dirty.is_empty() {
+        if st.dirty.is_empty() || self.is_retired() {
             return Ok(());
         }
         let events = st.take_dirty();
@@ -447,6 +455,34 @@ impl Sessions {
     pub(crate) fn live(&self) -> usize {
         self.lock().by_hash.len()
     }
+
+    /// The last write of this instance (the "last seen" times gathered, when `flush`): the journal is about to be
+    /// another instance's (a restart in the same process opens it again, an import's switch replaces it). From now on
+    /// nothing here writes it, neither a change (refused), a request's batch, a flush nor the drop: an instance that
+    /// outlives the new one's opening (a clone of the old server's state still held somewhere) never writes beside it.
+    pub(crate) fn retire(&self, flush: bool) -> Result<()> {
+        let mut st = self.lock();
+        // (set under `state`, as every write looks at it there: none comes after this one)
+        self.retired.store(true, Ordering::SeqCst);
+        if !flush || st.dirty.is_empty() {
+            return Ok(());
+        }
+        let events = st.take_dirty();
+        let mut j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+        drop(st);
+        j.append(&self.vault, &events)
+    }
+
+    fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
+    }
+}
+
+/// A change refused once the sessions were retired ([`Sessions::retire`]).
+fn retired() -> Error {
+    Error::Io(std::io::Error::other(
+        "the sessions are being opened again (a restart or a switch): try again in a moment",
+    ))
 }
 
 impl Drop for Sessions {

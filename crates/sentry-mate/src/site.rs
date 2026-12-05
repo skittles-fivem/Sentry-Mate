@@ -452,14 +452,26 @@ pub fn spawn_missing_scan(app: web::AppState, gate: gate::Gate) -> tokio::task::
 /// Writes what the accounts and the connections overview gathered (on a stop; nothing on a server whose data moved
 /// away).
 pub async fn flush(app: &web::AppState) {
+    flush_then(app, false).await;
+}
+
+/// [`flush`] before the data folder is opened again in this process (a restart) or replaced (an import's switch),
+/// once the web side's writes under way ended: then the accounts' sessions are retired, so that a clone of this
+/// start's state that outlives the next start's opening (a stream's task that hasn't noticed yet) never writes their
+/// journal again, neither a change nor its drop ([`accounts::Accounts::retire`]).
+pub async fn retire(app: &web::AppState) {
+    flush_then(app, true).await;
+}
+
+async fn flush_then(app: &web::AppState, retire: bool) {
     let a = app.clone();
     let _ = tokio::task::spawn_blocking(move || {
         if web::moving::data_moved(&a) {
-            return Ok(());
+            return if retire { a.accounts.retire(false) } else { Ok(()) };
         }
         let r = a.accounts.maintain();
         web::resources::overview::flush(&a);
-        r
+        if retire { r.and(a.accounts.retire(true)) } else { r }
     })
     .await;
 }

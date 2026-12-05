@@ -1698,6 +1698,13 @@ impl Accounts {
         Ok(())
     }
 
+    /// The last write of the sessions before their journal is another instance's (a restart in the same process opens
+    /// it again, an import's switch replaces it): the gathered "last seen" times (when `flush`), then nothing more
+    /// from this instance, its drop included.
+    pub fn retire(&self, flush: bool) -> Result<()> {
+        self.sessions.retire(flush)
+    }
+
     /// Accounts loaded right now (bounded by [`Options::cached_accounts`], except for those in use).
     pub fn cached_accounts(&self) -> usize {
         lock(&self.cache).len()
