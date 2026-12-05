@@ -232,7 +232,9 @@ impl LiveStreams {
 }
 
 /// The cars whose live stream is on, as the file says; a sold car's Overview switch found on in it (one a sale missed,
-/// the file not read then) is turned off first, saved and audited ([`set_overview_cars`]). Blocking.
+/// the file not read then) is turned off first, saved and audited ([`set_overview_cars`]). When that can't be saved
+/// (the file is read, but not written), the list is answered as read with each sold car's Overview off (a sold car's
+/// never shows), a warning logged: a poll of the view never fails over it. Blocking.
 fn streams(app: &AppState) -> ApiResult<Vec<On>> {
     let ls = &app.live_streams;
     let l = ls.stream_file.all(&ls.vault)?;
@@ -240,7 +242,10 @@ fn streams(app: &AppState) -> ApiResult<Vec<On>> {
     if !l.iter().any(sold_on) {
         return Ok(l);
     }
-    set_overview_cars(app)?;
+    if let Err(err) = set_overview_cars(app) {
+        tracing::warn!("a sold car's Overview switch, off at the next save of the live streams' file: {}", err.message);
+        return Ok(l.into_iter().map(|o| On { overview: o.overview && !sold_on(&o), ..o }).collect());
+    }
     ls.stream_file.all(&ls.vault)
 }
 
@@ -731,6 +736,29 @@ mod race_tests {
         let r = admin.patch("/api/v1/cars/c1", json!({ "version": 1, "sold": true, "sold_date": "2026-03-14" })).await;
         assert_eq!(r.status, 200, "{}", r.text());
         (s, admin, dir)
+    }
+
+    /// A sold car's Overview switch found on in the file, the file read but not written (a directory where the file
+    /// was: the write's rename fails): the view is still answered, the switch shown off.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_view_is_answered_when_a_sold_cars_switch_cannot_be_turned_off_in_the_file() {
+        let (s, mut admin, _dir) = a_sold_car().await;
+        let ls = &s.app.live_streams;
+        // (one a sale missed: on in the file, the car sold)
+        ls.update(|l| {
+            l.iter_mut().for_each(|o| o.overview = true);
+            Ok(())
+        })
+        .unwrap();
+        let file = s.app.dir.join(STREAMS_FILE);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir_all(file.join("not-empty")).unwrap();
+        let r = admin.get(BASE).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        let v = r.json();
+        let shown =
+            v["streams"].as_array().unwrap().iter().find(|x| x["car"]["id"] == "c1").map(|x| x["overview"].clone());
+        assert_eq!(shown, Some(json!(false)), "{v}");
     }
 
     /// An admin turns a sold car's Overview on just as another marks the car not sold, asked once the car's change is
