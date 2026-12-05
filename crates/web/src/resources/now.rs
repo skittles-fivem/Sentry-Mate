@@ -299,7 +299,7 @@ async fn now(State(app): State<AppState>, CarParam(car): CarParam, p: Params) ->
     let value = app
         .blocking_reads(move |app| {
             // (the stored Now, with the car's live stream over it while its Overview shows it)
-            let view = q::now::shown_view(&e, car).map_err(failed)?;
+            let view = q::now::shown_view_live(&e, car).map_err(failed)?;
             // what the Wall Connector charging the car shows now (`null` when none does): its live amps, volts and
             // phases, and the session's energy from the wall, labelled as its own
             let wall_connector = super::wall_connector::live_of_car(app, &e, car, &view);

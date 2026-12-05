@@ -121,6 +121,26 @@ impl CarSlot {
         }
     }
 
+    /// [`CarSlot::lock`] tried until `until` at most: `None` while another use still holds the car then.
+    pub(crate) fn lock_until(&self, until: std::time::Instant) -> Option<MutexGuard<'_, CarData>> {
+        loop {
+            match self.data.try_lock() {
+                Ok(g) => return Some(g),
+                Err(std::sync::TryLockError::Poisoned(p)) => {
+                    let mut g = p.into_inner();
+                    g.unload();
+                    return Some(g);
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= until {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        }
+    }
+
     pub(crate) fn set_weight(&self, w: u64) {
         self.weight.store(w, Ordering::Relaxed);
     }

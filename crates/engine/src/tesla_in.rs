@@ -412,7 +412,7 @@ impl Engine {
     pub(crate) fn work_off_can(&self, input: Input, car: CarId, at_ms: u64, values: model::OffCan) -> Result<()> {
         let newer = {
             let l = self.car_lock(car);
-            let _held = self.lock_live(car, &l);
+            let _held = self.lock_live_named(car, &l, &format!("{input:?}'s readings"));
             self.put_off_can(input, car, at_ms, values)?
         };
         // (the fast path sent it already when it kept it first)
@@ -553,6 +553,7 @@ impl Engine {
                 next
             };
             let Some(ApiData { input, samples, facts }) = next else { return Ok(()) };
+            let _by = self.held_by(car, &format!("{input:?}'s new data stored ({} samples)", samples.len()));
             self.api_store(input, car, samples, facts)?;
         }
         self.schedule_api(car);
@@ -570,7 +571,7 @@ impl Engine {
         facts: Vec<ApiSpan>,
     ) -> Result<()> {
         let l = self.car_lock(car);
-        let _held = self.lock_live(car, &l);
+        let _held = self.lock_live_named(car, &l, &format!("{input:?}'s data stored by a test"));
         self.api_store(input, car, samples, facts)
     }
 
@@ -693,7 +694,7 @@ impl Engine {
     /// and Now.
     pub(crate) fn work_api_meta(&self, input: Input, car: CarId, meta: tesla::ApiMeta) -> Result<()> {
         let l = self.car_lock(car);
-        let _held = self.lock_live(car, &l);
+        let _held = self.lock_live_named(car, &l, &format!("{input:?}'s values"));
         // (the fast path may keep the values meanwhile: the record is read, changed and written under the Now lock)
         let nl = self.now_lock(car);
         let _now = lock(&nl);

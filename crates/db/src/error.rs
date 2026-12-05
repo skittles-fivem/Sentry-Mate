@@ -24,6 +24,9 @@ pub enum Error {
     /// A test stopped the work here, as a crash would (see `Db::crash_at`).
     #[error("stopped at {0:?} (a simulated crash)")]
     Crashed(crate::Crash),
+    /// Another use held the car past the wait a reader allowed itself ([`crate::waiting_at_most`]).
+    #[error("car {0} is busy")]
+    Busy(CarId),
 }
 
 impl Error {

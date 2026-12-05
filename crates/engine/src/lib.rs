@@ -1586,6 +1586,17 @@ impl Engine {
         w.lock(l)
     }
 
+    /// [`Engine::lock_live`] naming what holds the car once it has it ([`Engine::held_by`]), until the pair goes.
+    pub(crate) fn lock_live_named<'a>(
+        &self,
+        car: CarId,
+        l: &'a Mutex<()>,
+        what: &str,
+    ) -> (std::sync::MutexGuard<'a, ()>, HeldBy) {
+        let held = self.lock_live(car, l);
+        (held, self.held_by(car, what))
+    }
+
     /// [`Engine::lock_live`] taken by trying it, `waiting` called every few milliseconds while it waits (`false`
     /// from it gives up: `None`).
     pub(crate) fn lock_live_with<'a>(
@@ -2153,7 +2164,7 @@ impl Engine {
     pub fn work_log_for_tests(&self, key: &str, name: &str) -> Result<()> {
         let Some(car) = self.car_of_key(key)? else { return Ok(()) };
         let l = self.car_lock(car);
-        let _held = self.lock_live(car, &l);
+        let _held = self.lock_live_named(car, &l, "a log worked on by a test");
         self.take_told(key, name);
         let read = self.inner.live.take_reading(name);
         self.log_read(car, key, name, false, true, read)

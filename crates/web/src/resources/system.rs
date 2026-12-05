@@ -1349,6 +1349,8 @@ async fn system_health(State(app): State<AppState>, v: crate::Viewer, p: Params)
             "queued": sh.engine.queued,
             "failures": sh.engine.failures,
             "last_error": sh.engine.last_error,
+            // (the live fast path: what it works on longest now, the longest a merge and a send took, what waits)
+            "live": e.live_stats(),
         },
         "geocoder": geocode.map(|m| json!({ "mode": m, "cache_size": null, "hits_pct": null })),
         "tesla": every.then(|| super::tesla::health(&app)),

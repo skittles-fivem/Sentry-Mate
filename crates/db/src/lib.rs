@@ -139,6 +139,34 @@ use vault::Vault;
 #[doc(hidden)]
 pub type FleetSyncHook = group::SyncHook;
 
+thread_local! {
+    /// [`waiting_at_most`]: until when a use of a car on this thread waits for another use of the car to end.
+    static WAIT_UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    /// Whether a use of a car on this thread was refused ([`Error::Busy`]) since [`waiting_at_most`] began.
+    static GAVE_UP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A use of a car that holds it this long is logged, with what it was (a long hold keeps every other use waiting).
+const LONG_HOLD: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Runs `f`, every use of a car's store it makes on this thread waiting until `wait` has passed at most for another
+/// use of that car to end: past it the use is refused ([`Error::Busy`]), not waited for. Returns what `f` returned and
+/// whether any use was refused (then `f`'s result says less than a read with no limit would have, whatever it is).
+/// For readers that must answer at once whatever long work holds the car (the car's Now on the live stream), and
+/// have something else to answer with.
+pub fn waiting_at_most<R>(wait: std::time::Duration, f: impl FnOnce() -> R) -> (R, bool) {
+    struct Back(Option<std::time::Instant>, bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            WAIT_UNTIL.set(self.0);
+            GAVE_UP.set(self.1);
+        }
+    }
+    let _back = Back(WAIT_UNTIL.replace(Some(std::time::Instant::now() + wait)), GAVE_UP.replace(false));
+    let r = f();
+    (r, GAVE_UP.get())
+}
+
 /// Compresses bytes as the db does (for measurements).
 #[doc(hidden)]
 pub fn compress(data: &[u8], level: Level) -> Result<Vec<u8>> {
@@ -718,8 +746,29 @@ impl Db {
     /// Whether the car is there is looked up in the fleet once per opening of the car (not on every use): a car
     /// removed is marked so in its slot ([`CarData::removed`]).
     fn with_car<R>(&self, car: CarId, f: impl FnOnce(&Db, &mut CarData, &Path) -> Result<R>) -> Result<R> {
+        self.with_car_as(car, || "a use".to_string(), f)
+    }
+
+    /// [`Db::with_car`] saying what the use is (`what`), should it hold the car longer than [`LONG_HOLD`]. Within
+    /// [`waiting_at_most`], a car another use holds past its limit is refused ([`Error::Busy`]), before `f` runs.
+    fn with_car_as<R>(
+        &self,
+        car: CarId,
+        what: impl FnOnce() -> String,
+        f: impl FnOnce(&Db, &mut CarData, &Path) -> Result<R>,
+    ) -> Result<R> {
         let slot = self.inner.cars.get(car);
-        let mut data = slot.lock();
+        let mut data = match WAIT_UNTIL.get() {
+            None => slot.lock(),
+            Some(until) => match slot.lock_until(until) {
+                Some(d) => d,
+                None => {
+                    GAVE_UP.set(true);
+                    return Err(Error::Busy(car));
+                }
+            },
+        };
+        let began = std::time::Instant::now();
         if data.removed {
             return Err(Error::NoSuchCar(car));
         }
@@ -738,8 +787,20 @@ impl Db {
         slot.set_weight(data.weight());
         drop(data);
         drop(slot);
+        let held = began.elapsed();
+        if held >= LONG_HOLD {
+            tracing::warn!("car {car}: {} held its store for {} ms", what(), held.as_millis());
+        }
         self.inner.cars.trim();
         r
+    }
+
+    /// Holds the car's store (as a use of it does) while `f` runs (tests: a long write or read of the car).
+    #[doc(hidden)]
+    pub fn with_car_store_held_for_tests<R>(&self, car: CarId, f: impl FnOnce() -> R) -> R {
+        let slot = self.inner.cars.get(car);
+        let _data = slot.lock();
+        f()
     }
 
     /// A table of a car, read the first time; its summary is checked against it then (and mended if a crash came
@@ -846,7 +907,8 @@ impl Db {
         let new_ids: HashSet<u64> = rows.iter().map(Item::id).collect();
         let imported = source.is_imported() || rows.iter().any(|r| r.source().is_imported());
         let live = !source.is_imported() || rows.iter().any(|r| !r.source().is_imported());
-        let r = self.with_car(car, |db, data, dir| {
+        let what = || format!("a replacement of its {} of {from_ms}..{to_ms}", T::TABLE.name());
+        let r = self.with_car_as(car, what, |db, data, dir| {
             let t = db.table::<T>(data, car, dir)?;
             let del = t.state.starting_in(from_ms, to_ms, source);
             let del_ids: HashSet<u64> = del.iter().copied().collect();
@@ -916,7 +978,8 @@ impl Db {
 
     /// Rows overlapping a time range, a page at a time.
     pub fn list<T: Item>(&self, car: CarId, q: &Query) -> Result<Page<T>> {
-        self.with_car(car, |db, data, dir| Ok(db.table::<T>(data, car, dir)?.state.query(q)))
+        let what = || format!("a list of its {}", T::TABLE.name());
+        self.with_car_as(car, what, |db, data, dir| Ok(db.table::<T>(data, car, dir)?.state.query(q)))
     }
 
     /// How many rows a table of a car has.
@@ -1055,7 +1118,8 @@ impl Db {
         points: &[P],
     ) -> Result<()> {
         let stream = stream.into();
-        let r = self.with_car(car, |db, data, dir| {
+        let what = || format!("a write of {} points of {from_ms}..{to_ms}", points.len());
+        let r = self.with_car_as(car, what, |db, data, dir| {
             let first = segment::write(&db.inner.ctx, dir, stream, from_ms, to_ms, points)?;
             if let Some(day) = first {
                 let m = data.meta(&db.inner.ctx, dir)?;
@@ -1092,11 +1156,13 @@ impl Db {
         // decoded after it, so several answers read one car at once. Which days there are is looked up under it: a
         // month being packed has its days as files or in the pack, and a listing in between could miss both
         let ctx = &self.inner.ctx;
-        let (dir, days) = self.with_car(car, |_, _, dir| {
+        let what = || format!("a look at the days of points of {from_ms}..{to_ms}");
+        let (dir, days) = self.with_car_as(car, what, |_, _, dir| {
             Ok((dir.to_path_buf(), segment::days_in::<P>(ctx, dir, stream, from_ms, to_ms)?))
         })?;
         let days = segment::plains::<P>(ctx, &dir, stream, &days, &mut |day| {
-            self.with_car(car, |_, _, dir| segment::journaled_plain::<P>(ctx, dir, stream, day))
+            let what = || format!("a read of the points of day {day}");
+            self.with_car_as(car, what, |_, _, dir| segment::journaled_plain::<P>(ctx, dir, stream, day))
         })
         .inspect_err(|e| self.note_damage(car, e))?;
         segment::points_of(days, from_ms, to_ms)

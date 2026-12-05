@@ -561,8 +561,14 @@ pub(crate) fn state_changes_at(n: Option<&Now>, spans: &[model::StateSpan], now_
 /// [`state_changes_at`] of the car now, from its stored Now and newest spans.
 pub(crate) fn state_changes(e: &Engine, car: CarId) -> Option<u64> {
     let n = e.db().entry(car).ok()??.summary.now;
-    let spans = super::timeline::newest_spans(e, car, 8).ok()?;
+    let spans = newest_spans(e, car).ok()?;
     state_changes_at(n.as_ref(), &spans, now_ms())
+}
+
+/// The car's newest 8 state spans, as the Now reads them ([`Engine::live_read`]: on its way to the live stream or a
+/// page, not waiting long for long work that holds the car's store).
+fn newest_spans(e: &Engine, car: CarId) -> QResult<Vec<model::StateSpan>> {
+    e.live_read(car, "newest spans", || super::timeline::newest_spans(e, car, 8))
 }
 
 pub fn gear_word(g: Gear) -> &'static str {
@@ -605,8 +611,12 @@ fn limit_source_word(w: &str) -> Option<&'static str> {
 }
 
 /// The car's consumption over the last 30 days of drives before `at`, Wh/km (`None` under 10 km of drives with
-/// energy, or an implausible figure).
+/// energy, or an implausible figure). As the Now reads the car's store ([`Engine::live_read`]).
 fn recent_wh_km(e: &Engine, car: CarId, at: u64) -> QResult<Option<f64>> {
+    e.live_read(car, "recent consumption", || recent_wh_km_read(e, car, at))
+}
+
+fn recent_wh_km_read(e: &Engine, car: CarId, at: u64) -> QResult<Option<f64>> {
     let from = at.saturating_sub(30 * 86_400_000);
     let mut kwh = 0.0;
     let mut km = 0.0;
@@ -694,27 +704,26 @@ pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<Stat
     let at = n.map_or(0, |n| n.at_ms);
     // the car's newest state spans, joined across the rows they are stored in (the newest row is often a stub at
     // the end of the newest log)
-    let spans = super::timeline::newest_spans(e, car, 8)?;
+    let spans = newest_spans(e, car)?;
     let state = state_word_with(n, &spans);
     // the drive or charge the newest values show going on: a history row that ends within the gap that joins one
     // (the timeline's: [`row_under_way`]) before it began is the same one, its start the row's (after a restart the
     // newest values may show it from a later second than the row's end, while the car's work is behind)
     let activity = e.inner.live.activity(car, at);
+    let newest = db::Query { source: Some(Source::Live), ..db::Query::default().limit(1) };
     let drive = if n.is_some_and(drives_now) {
-        db.list::<Drive>(car, &db::Query { source: Some(Source::Live), ..db::Query::default().limit(1) })?
-            .items
-            .into_iter()
-            .next()
-            .filter(|d| row_under_way(e, d.end_ms, d.inputs, at, activity.as_ref(), crate::live::Doing::Driving))
+        e.live_read(car, "newest drive", || {
+            Ok::<_, db::Error>(db.list::<Drive>(car, &newest)?.items.into_iter().next())
+        })?
+        .filter(|d| row_under_way(e, d.end_ms, d.inputs, at, activity.as_ref(), crate::live::Doing::Driving))
     } else {
         None
     };
     let charge = if n.is_some_and(|n| n.sample.charging == Some(true)) {
-        db.list::<model::Charge>(car, &db::Query { source: Some(Source::Live), ..db::Query::default().limit(1) })?
-            .items
-            .into_iter()
-            .next()
-            .filter(|ch| row_under_way(e, ch.end_ms, ch.inputs, at, activity.as_ref(), crate::live::Doing::Charging))
+        e.live_read(car, "newest charge", || {
+            Ok::<_, db::Error>(db.list::<model::Charge>(car, &newest)?.items.into_iter().next())
+        })?
+        .filter(|ch| row_under_way(e, ch.end_ms, ch.inputs, at, activity.as_ref(), crate::live::Doing::Charging))
     } else {
         None
     };
@@ -888,10 +897,13 @@ pub struct ChargeHistory {
 
 impl ChargeHistory {
     fn read(e: &Engine, car: CarId, current: Option<&model::Charge>, now: u64) -> QResult<ChargeHistory> {
-        let health_test_charges =
-            super::health_test::ongoing(e, car, now)?.is_some_and(|(t, _)| t.phase == model::HealthPhase::Charge);
-        let learned = charge_eta::learned(e, car, current.map(|c| c.id), now).ok();
-        Ok(ChargeHistory { health_test_charges, learned })
+        // (as the Now reads the car's store: [`Engine::live_read`])
+        e.live_read(car, "charge history", || {
+            let health_test_charges =
+                super::health_test::ongoing(e, car, now)?.is_some_and(|(t, _)| t.phase == model::HealthPhase::Charge);
+            let learned = charge_eta::learned(e, car, current.map(|c| c.id), now).ok();
+            Ok(ChargeHistory { health_test_charges, learned })
+        })
     }
 }
 
@@ -1282,8 +1294,11 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
         }
     };
     // the software the car runs: the newest update's version
-    let update =
-        db.list::<db::UpdateRow>(car, &db::Query::default().limit(1))?.items.into_iter().next().map(|u| u.update);
+    let update = e
+        .live_read(car, "newest update", || {
+            Ok::<_, db::Error>(db.list::<db::UpdateRow>(car, &db::Query::default().limit(1))?.items.into_iter().next())
+        })?
+        .map(|u| u.update);
     let off_can = off_can_now(e, car, now)?;
     // no update row names a version, or an API input read the version after the newest update started: the version
     // the input reads
@@ -1772,6 +1787,13 @@ pub fn shown_view(e: &Engine, car: CarId) -> QResult<NowView> {
     let history = if fresh && charging { Some(charge_history(e, car, &n, now)?) } else { None };
     shown_over(&mut n, &view, history.as_ref(), now, e.source_order(car), o.live_now_fresh_ms, o.live_now_every_ms);
     Ok(n)
+}
+
+/// [`shown_view`] for a page or a stream that must answer at once whatever long work holds the car (`/now`, the live
+/// CAN tick): its reads of the car's store wait no longer than [`crate::live::LIVE_STORE_WAIT`] and then give what
+/// they gave last ([`Engine::live_read`]: what the history says may be a moment behind; the values never are).
+pub fn shown_view_live(e: &Engine, car: CarId) -> QResult<NowView> {
+    crate::live::live_reads(|| shown_view(e, car)).0
 }
 
 /// [`shown_view`]'s overlay of a car's live view on its Now (`fresh_ms`, `every_ms`: the engine's options).

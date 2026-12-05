@@ -698,20 +698,33 @@ impl Engine {
     }
 
     /// The windows the lane's logs (`spans`, as each noted it dirty) change, rebuilt once, joined where they meet;
-    /// then the logs' notes crossed off.
+    /// then the logs' notes crossed off. A window longer than a slice ([`Engine::rebuild_span_if_short`]) keeps its
+    /// logs' notes: the lane's next turns build it in slices, its new logs and the car's live work let in between
+    /// them, never held up for all of it under this hold.
     fn lane_rebuild(&self, car: CarId, spans: &[(u64, u64)]) -> Result<()> {
         let db = &self.inner.db;
         let mut meta = records::meta(db, car)?;
+        let mut long = Vec::new();
         for (a, b) in join_spans(spans.to_vec()) {
-            self.rebuild_span(car, &mut meta, a, b)?;
+            if self.rebuild_span_if_short(car, &mut meta, a, b)?.is_none() {
+                long.push((a, b));
+            }
         }
         let mut dirty = records::dirty(db, car)?;
         for s in spans {
+            if long.iter().any(|&(a, b)| a <= s.0 && s.1 <= b) {
+                continue;
+            }
             if let Some(i) = dirty.iter().position(|d| d == s) {
                 dirty.remove(i);
             }
         }
-        records::put_dirty(db, car, &dirty)
+        records::put_dirty(db, car, &dirty)?;
+        if !long.is_empty() {
+            tracing::info!("car {car}: {} long window(s) of its new logs left to its lane's slices", long.len());
+            self.lane_dirty_soon(car);
+        }
+        Ok(())
     }
 
     /// Keeps the names of the logs handed to the cars' lanes, in order, from now on (`true`), or stops (tests).

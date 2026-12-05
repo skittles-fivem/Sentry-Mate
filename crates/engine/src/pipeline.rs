@@ -1123,12 +1123,12 @@ impl Engine {
             let api = match (smo_fix, api) {
                 (None, _) => None,
                 (Some(_), Some(a)) => Some(a),
-                (Some(_), None) => live_gps::newest_api_fix(self, car)?,
+                (Some(_), None) => self.live_read(car, "newest API fix", || live_gps::newest_api_fix(self, car))?,
             };
             live_gps::smo_out(None, smo_fix, api.as_ref().and_then(|a| live_gps::fix_of(&a.0)))
         };
         if smo_out && !from.contains_key("lat") && merged.lat.is_some() {
-            let api = live_gps::newest_api_fix(self, car)?;
+            let api = self.live_read(car, "newest API fix", || live_gps::newest_api_fix(self, car))?;
             live_gps::put_api_position(&mut merged, &mut at, &mut from, api.as_ref());
         }
         let order = self.source_order(car);
@@ -1328,6 +1328,28 @@ impl Engine {
         // (never given up: always built)
         self.build_window(car, meta, from, to, None, None, &|| false)?;
         Ok((from, to))
+    }
+
+    /// [`Engine::rebuild_span`] for a window no longer than a slice of the noted windows' builds (a log's minute
+    /// among the car's others): built, and returned. A longer one (no settled point before it but long ago, as a
+    /// first log after days of stored API data with no cut point) is not built here (`None`): the car's lane builds
+    /// it in slices from its note ([`Engine::rebuild_noted_by`]), letting live work in between them, never in one
+    /// hold that nothing stops.
+    pub(crate) fn rebuild_span_if_short(
+        &self,
+        car: CarId,
+        meta: &mut CarMeta,
+        a: u64,
+        b: u64,
+    ) -> Result<Option<(u64, u64)>> {
+        let (from, to) = self.window_of(car, meta, a, b)?;
+        let slice = if self.inner.noted_whole.load(Ordering::SeqCst) { 0 } else { self.inner.opts.noted_slice_ms };
+        let guard = slice_guard_ms(&self.inner.opts.params);
+        if slice != 0 && data_end(meta, from, to).saturating_sub(from) > slice.saturating_add(guard) {
+            return Ok(None);
+        }
+        self.build_window(car, meta, from, to, None, None, &|| false)?;
+        Ok(Some((from, to)))
     }
 
     /// The window of `car`'s timeline that data in `[a, b]` changes: from the settled point (or idle cut point)
@@ -2024,7 +2046,9 @@ impl Engine {
                 NotedBy::Job => self.car_hold(car, &l, what),
                 NotedBy::Lane => self.car_hold_live(car, &l, what),
             };
-            let spans = join_spans(get(db, car)?);
+            // (stored API data noted over many days, a span of each day's data: one window, planned once and built in
+            // slices, never a window a day each planned over all the rest of the data)
+            let spans = if api { join_spans_whole(get(db, car)?) } else { join_spans(get(db, car)?) };
             let Some(&(a, b)) = spans.first() else {
                 // (nothing noted: no window is going on either)
                 if !records::noted_going(db, car, api)?.is_empty() {
@@ -2212,7 +2236,8 @@ impl Engine {
             }
             // the span crossed off, the rest of its window (when a slice ended before its end) noted in its place; the
             // window carried to the next pass only for that rest, never for another span of the note
-            let (left, carry) = noted_after(get(db, car)?, (a, b), end, to);
+            let join: fn(Vec<Span>) -> Vec<Span> = if api { join_spans_whole } else { join_spans };
+            let (left, carry) = noted_after_by(get(db, car)?, (a, b), end, to, join);
             put(db, car, &left)?;
             // (the window's start and end kept beside its rest, so the rest is built as the window's whatever comes
             // before the next slice; what this piece built is done, and so is this window's rest noted before)
@@ -3183,8 +3208,16 @@ fn keep_before(t: &mut timeline::Timeline, end: u64) {
 /// state a ms longer than built whole. So nothing of the window is left out should the next pass work out a window of
 /// its own (a live log came between, or a restart). Returns the note, and the rest when it is the note's first span as it stands: only then
 /// is the window `[end, to)` carried to the next pass. Another span (a later one first, or the rest joined with
-/// one) gets a window of its own: the rest of this one was worked out for `(a, b)` alone and may not reach it.
-fn noted_after(note: Vec<Span>, (a, b): Span, end: u64, to: u64) -> (Vec<Span>, Option<Span>) {
+/// one) gets a window of its own: the rest of this one was worked out for `(a, b)` alone and may not reach it. The
+/// note's spans are joined by `join`, as the build reads that note ([`join_spans`], or [`join_spans_whole`] for the
+/// stored API data's).
+fn noted_after_by(
+    note: Vec<Span>,
+    (a, b): Span,
+    end: u64,
+    to: u64,
+    join: fn(Vec<Span>) -> Vec<Span>,
+) -> (Vec<Span>, Option<Span>) {
     let mut left = Vec::new();
     for (x, y) in note {
         // (an empty span is no window: dropped)
@@ -3205,9 +3238,15 @@ fn noted_after(note: Vec<Span>, (a, b): Span, end: u64, to: u64) -> (Vec<Span>, 
     // (a slice ends well before the window's end, so the rest is never empty: at least `(end, end + 1)` all the same)
     let rest = (end < to).then_some((end, if end < b { b } else { to.saturating_sub(1).max(end.saturating_add(1)) }));
     left.extend(rest);
-    let left = join_spans(left);
+    let left = join(left);
     let carry = rest.filter(|r| left.first() == Some(r));
     (left, carry)
+}
+
+/// [`noted_after_by`] for the logs' note ([`join_spans`]).
+#[cfg(test)]
+fn noted_after(note: Vec<Span>, span: Span, end: u64, to: u64) -> (Vec<Span>, Option<Span>) {
+    noted_after_by(note, span, end, to, join_spans)
 }
 
 /// Spans joined where they meet or lie close (an hour apart), each at most a day long, so a key's many logs give a
@@ -3218,6 +3257,20 @@ pub(crate) fn join_spans(mut spans: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     for (a, b) in spans {
         match out.last_mut() {
             Some(l) if a <= l.1.saturating_add(3_600_000) && b.max(l.1) - l.0 <= DAY_MS => l.1 = l.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// [`join_spans`] with no limit on how long a span gets: the noted stored API data's windows, built in slices of
+/// their own ([`Engine::rebuild_noted_by`]), so a long one is held a slice at a time all the same.
+fn join_spans_whole(mut spans: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    spans.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (a, b) in spans {
+        match out.last_mut() {
+            Some(l) if a <= l.1.saturating_add(3_600_000) => l.1 = l.1.max(b),
             _ => out.push((a, b)),
         }
     }
