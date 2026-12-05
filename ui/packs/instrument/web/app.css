@@ -1871,6 +1871,8 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
    brickTones in pages/battery-pack-math.js): below the average in the snow blue, above it in red. The Battery page's
    Pack card (a tile's background, .pk-b) and the Overview's Vehicle view (a rect's fill, .veh-b) both paint with --pk-fill. */
 :is(.pk-b, .veh-b) { --pk-fill: var(--glass-2); }
-:is(.pk-b, .veh-b).lo { --pk-fill: color-mix(in oklab, var(--snow) calc(12% + var(--k, 0) * 43%), var(--glass-2)); }
-:is(.pk-b, .veh-b).hi { --pk-fill: color-mix(in oklab, var(--danger) calc(12% + var(--k, 0) * 43%), var(--glass-2)); }
+/* (at most 35% of the colour: a tile's text, var(--text), stays above 4.5:1 on the furthest brick in both themes, the
+   round cells' rings included; at 55% the dark theme's pale text was 3.4:1 on the palest blue) */
+:is(.pk-b, .veh-b).lo { --pk-fill: color-mix(in oklab, var(--snow) calc(10% + var(--k, 0) * 25%), var(--glass-2)); }
+:is(.pk-b, .veh-b).hi { --pk-fill: color-mix(in oklab, var(--danger) calc(10% + var(--k, 0) * 25%), var(--glass-2)); }
 :is(.pk-b, .veh-b).is-empty { --pk-fill: transparent; }
