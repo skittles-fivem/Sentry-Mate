@@ -655,6 +655,8 @@ impl Engine {
     /// Stores all of what the APIs sent for the car and is not stored yet, in the order it came (taken once the car's
     /// lock is held here: what comes after is the next work's, [`crate::Inner::api_told`]), then has it built. A batch
     /// that fails to store leaves the others stored (each as its own work item would): the first error is returned.
+    /// Once the engine is stopping, the first batch is stored and the rest let go, as work items not started are
+    /// ([`STOPPED_HERE`](crate::STOPPED_HERE)): a stop never waits for a held car's whole backlog.
     pub(crate) fn work_api_data(&self, car: CarId) -> Result<()> {
         let mut first_err = None;
         let mut stored = false;
@@ -665,7 +667,15 @@ impl Engine {
                 t.data_queued = false;
                 std::mem::take(&mut t.data)
             });
-            for ApiData { input, samples, facts } in waiting {
+            let n = waiting.len();
+            for (i, ApiData { input, samples, facts }) in waiting.into_iter().enumerate() {
+                // (the batch this work item would have carried on its own is stored: the others are as work items
+                // not started, let go by a stop)
+                if i > 0 && self.is_stopping() {
+                    tracing::debug!("car {car}: {} batches of API data let go, the server stopping", n - i);
+                    first_err.get_or_insert(crate::Error::Other(crate::STOPPED_HERE.into()));
+                    break;
+                }
                 let _by = self.held_by(car, &format!("{input:?}'s new data stored ({} samples)", samples.len()));
                 match self.api_store(input, car, samples, facts) {
                     Ok(()) => stored = true,
@@ -860,10 +870,15 @@ impl Engine {
             let _now = lock(&nl);
             records::api_meta(db, car, input)?
         };
-        if meta.at_ms < rec.meta.at_ms {
+        // (the fast path keeps each set's values as it comes, the car held or not, so the values kept may well be newer
+        // than this set's by now: its version and name are judged by when a version was last seen, which only this
+        // work keeps, so a set waiting that names a new version is seen when it was read, not when the newest set was;
+        // its values are kept only when newer than those kept)
+        let fresh = rec.version_seen_ms.is_none_or(|s| meta.at_ms >= s);
+        if !fresh && meta.at_ms < rec.meta.at_ms {
             return Ok(());
         }
-        let version = meta.car_version.as_ref().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let version = meta.car_version.as_ref().map(|v| v.trim().to_string()).filter(|v| !v.is_empty() && fresh);
         if let Some(v) = &version {
             match rec.version.clone() {
                 Some(old) if old == *v => {}
@@ -881,7 +896,7 @@ impl Engine {
                 }
             }
         }
-        if let Some(name) = meta.display_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        if let Some(name) = meta.display_name.as_deref().map(str::trim).filter(|n| !n.is_empty() && fresh) {
             let _record = lock(&self.inner.car_record);
             if let Some(mut c) = db.car(car)?
                 && c.name == NEW_CAR_NAME
@@ -1083,6 +1098,11 @@ mod api_order_tests {
     use std::sync::{Arc, Mutex};
 
     fn kit() -> (tempfile::TempDir, Engine, CarId) {
+        kit_with(false)
+    }
+
+    /// [`kit`], the fast path on or off (`live_now`).
+    fn kit_with(live_now: bool) -> (tempfile::TempDir, Engine, CarId) {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
@@ -1105,7 +1125,7 @@ mod api_order_tests {
             })
             .unwrap()
             .id;
-        let opts = crate::Options { live_now: false, ..crate::Options::default() };
+        let opts = crate::Options { live_now, ..crate::Options::default() };
         let e = Engine::new(db, ingest::Store::new(data.join("can"), v), opts);
         (dir, e, car)
     }
@@ -1290,15 +1310,40 @@ mod api_order_tests {
             .collect()
     }
 
+    /// With the fast path on ([`crate::Options::live_now`]), waits (a few seconds at most) for it to have kept the
+    /// Tesla API's values read at `at_ms`, as it does at once, whatever the car's work waits for.
+    fn fast_path_kept(e: &Engine, car: CarId, at_ms: u64) {
+        if !e.inner.opts.live_now {
+            return;
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while records::api_meta(&e.inner.db, car, Input::TeslaApi).unwrap().meta.at_ms != at_ms {
+            assert!(std::time::Instant::now() < until, "the fast path kept the values read at {at_ms}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// Values that name a new software version, then newer values sent while their work waits: the version is seen
     /// first when it was read, not when the newer values were (its update row ends then), and a version between two
     /// others sent in the same wait keeps its update row.
     #[test]
     fn values_waiting_keep_when_each_version_was_first_seen() {
-        let (_dir, e, car) = kit();
+        values_waiting_keep_each_version(false);
+    }
+
+    /// [`values_waiting_keep_when_each_version_was_first_seen`] with live Now on (the default): the fast path has
+    /// kept the newest values before the work runs, which still sees each version when it was read.
+    #[test]
+    fn values_waiting_keep_when_each_version_was_first_seen_with_live_now() {
+        values_waiting_keep_each_version(true);
+    }
+
+    fn values_waiting_keep_each_version(live_now: bool) {
+        let (_dir, e, car) = kit_with(live_now);
         let t = 1_800_000_000_000;
         let s = 1000;
         e.api_meta(Input::TeslaApi, car, api_values(t, "2026.20.1", 80.0));
+        fast_path_kept(&e, car, t);
         queued(&e);
         e.work_api_meta(Input::TeslaApi, car).unwrap();
         // (a new version read at 60 s, then the charge limit changed at 600 s, while the work waits)
@@ -1307,11 +1352,13 @@ mod api_order_tests {
         }
         assert_eq!(queued(&e), vec![("meta", car, Input::TeslaApi)], "one work item for the car's values");
         assert_eq!(waiting_values(&e, car), 2, "the first and the last of the version's waiting, not the one between");
+        fast_path_kept(&e, car, t + 600 * s);
         e.work_api_meta(Input::TeslaApi, car).unwrap();
         // (two versions more in one wait)
         for (at, v) in [(1000, "2026.38.2"), (1100, "2026.38.2"), (1200, "2026.44.1"), (1300, "2026.44.1")] {
             e.api_meta(Input::TeslaApi, car, api_values(t + at * s, v, 90.0));
         }
+        fast_path_kept(&e, car, t + 1300 * s);
         e.work_api_meta(Input::TeslaApi, car).unwrap();
         let db = &e.inner.db;
         let mut rows: Vec<(String, u64, Option<u64>)> = db
@@ -1518,10 +1565,11 @@ mod api_order_tests {
         });
     }
 
-    /// A stop while a car's batches wait for its work: the work that runs stores all of them, and an engine started
-    /// again on the same db finds every one stored.
+    /// A stop while a car's batches wait for its work: the work under way stores the one batch it would have carried
+    /// on its own and lets the rest go, as work items not started are (a stop never waits for a held car's whole
+    /// backlog), and ends at that step, no failure.
     #[test]
-    fn a_stop_while_a_cars_batches_wait_loses_none_of_them() {
+    fn a_stop_while_a_cars_batches_wait_stores_one_and_lets_the_rest_go() {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         rt.block_on(async {
             let (_dir, e, car, store) = running_kit(1);
@@ -1531,6 +1579,15 @@ mod api_order_tests {
             let n = 10;
             e.feed_points(Input::TeslaApi, car, batch(t, 0), Vec::new());
             e.idle().await;
+            let puts = Arc::new(Mutex::new(0u64));
+            {
+                let puts = puts.clone();
+                *lock(&e.inner.live.api_stored_hook) = Some(Arc::new(move |_: &Engine, _: CarId, put: bool| {
+                    if put {
+                        *lock(&puts) += 1;
+                    }
+                }));
+            }
             let (go, held) = hold(&e, car);
             for i in 1..n {
                 e.feed_points(Input::TeslaApi, car, batch(t, i), Vec::new());
@@ -1541,12 +1598,14 @@ mod api_order_tests {
             drop(go);
             held.join().unwrap();
             assert!(e.stop_writers(std::time::Duration::from_secs(30)), "the work under way ended");
-            // started again on the same db (a restart in the same process)
+            assert_eq!(*lock(&puts), 1, "the work under way stored its own batch only");
+            assert_eq!(e.stats().failures, 0, "a stop is no failure: {:?}", e.stats().last_error);
+            // started again on the same db (a restart in the same process): the batches let go are not stored
             let again = Engine::new(e.inner.db.clone(), store, e.inner.opts.clone());
             drop(e);
             again.start().unwrap();
             again.idle().await;
-            assert_eq!(stored(&again, car, Input::TeslaApi, t, t + 2 * n * 1000), batches_stored(t, n));
+            assert_eq!(stored(&again, car, Input::TeslaApi, t, t + 2 * n * 1000), batches_stored(t, 2));
         });
     }
 }
