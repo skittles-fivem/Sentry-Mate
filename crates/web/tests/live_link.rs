@@ -472,3 +472,36 @@ async fn a_sold_cars_overview_shows_no_live_stream() {
     drop(tx);
     let _ = req.await;
 }
+
+/// A sale while the file of the live streams can't be read: answered as saved, the engine stops showing the car's
+/// live stream, and that is audited; the switch in the file goes off at its next read, so marking the car not sold
+/// later never turns its Overview's live stream on again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sale_the_streams_file_missed_turns_the_overview_off_for_good_once_the_file_reads_again() {
+    let mut p = port().await;
+    let mut admin = p.s.admin().await;
+    let on = format!("{BASE}/c1");
+    let r = admin.patch(&on, json!({ "stream": true, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(admin.patch(&on, json!({ "overview": true })).await.status, 200);
+    assert_eq!(p.engine.live_now_cars(), vec![p.cars[0]]);
+    // a restart (the file not read since), and the file can't be read at the sale
+    let (ids, e2) = (p.cars.iter().copied().collect::<std::collections::HashSet<CarId>>(), p.engine.clone());
+    p.s.restart(move |bl| bl.cars(Arc::new(web::FixedCars(ids))).service(Arc::new(e2))).await;
+    let file = p.s.dir.path().join("data/web/live-streams.sealed");
+    let good = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"not a sealed file").unwrap();
+    let mut admin = p.s.sign_in_admin().await;
+    let r = admin.patch("/api/v1/cars/c1", json!({ "version": 1, "sold": true, "sold_date": "2026-03-14" })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(p.engine.live_now_cars().is_empty());
+    let rows = audit_rows(&admin.get("/api/v1/audit?limit=50").await.json());
+    let off = rows.iter().filter(|r| *r == &("live-overview-disabled".to_string(), "live-link:c1".to_string())).count();
+    assert_eq!(off, 1, "the engine's switch went off with the sale: {rows:?}");
+    // the file reads again (still saying on), and the car is not sold any more: its Overview stays off
+    std::fs::write(&file, good).unwrap();
+    let r = admin.patch("/api/v1/cars/c1", json!({ "version": 2, "sold": false })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(p.engine.live_now_cars().is_empty(), "turned on again by the file's older switch");
+    assert_eq!(overview_of(&admin.get(BASE).await.json(), "c1"), Some(false));
+}

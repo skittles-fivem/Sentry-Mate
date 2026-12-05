@@ -107,6 +107,9 @@ pub struct LiveStreams {
     /// Saves one at a time: held across the file's write, and the set swapped under it after, so an older save never
     /// leaves the set (or the file) holding its list over a newer one. A stream's frames never take it.
     saving: Mutex<()>,
+    /// Sold cars whose Overview switch is still to be turned off in the file (it could not be read at the sale): done
+    /// at the file's next read, before anything reads the switches.
+    sold_clear: Mutex<std::collections::HashSet<String>>,
     /// (tests: run inside a save, before the file is written)
     #[cfg(test)]
     before_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -119,14 +122,52 @@ impl LiveStreams {
             stream_file: Sealed::new(dir.join(STREAMS_FILE), STREAMS_LABEL),
             on: std::sync::RwLock::new(None),
             saving: Mutex::new(()),
+            sold_clear: Mutex::new(Default::default()),
             #[cfg(test)]
             before_write: Mutex::new(None),
         }
     }
 
-    /// The cars whose live stream is on. Blocking.
+    /// The cars whose live stream is on (a sold car's Overview switch that is still to go off turned off first, and
+    /// saved). Blocking.
     fn streams(&self) -> ApiResult<Vec<On>> {
-        self.stream_file.all(&self.vault)
+        let mut l = self.stream_file.all(&self.vault)?;
+        self.clear_sold(&mut l)?;
+        Ok(l)
+    }
+
+    fn sold_clear(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.sold_clear.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Turns off, in `l` and its file, the Overview switch of the sold cars still to be cleared; answers the cars
+    /// whose switch was on. They are no longer to be cleared once saved (or found off).
+    fn clear_sold(&self, l: &mut [On]) -> ApiResult<Vec<String>> {
+        let pending: Vec<String> = self.sold_clear().iter().cloned().collect();
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut cleared = Vec::new();
+        for o in l.iter_mut().filter(|o| o.overview && pending.contains(&o.car)) {
+            o.overview = false;
+            cleared.push(o.car.clone());
+        }
+        if !cleared.is_empty() {
+            self.save(l.to_vec())?;
+        }
+        let mut p = self.sold_clear();
+        for car in &pending {
+            p.remove(car);
+        }
+        Ok(cleared)
+    }
+
+    /// A car was sold: its Overview switch off in the file, now, or at the file's next read when it can't be read now
+    /// (`Err`). Answers whether it was on.
+    fn clear_on_sale(&self, car: &str) -> ApiResult<bool> {
+        self.sold_clear().insert(car.to_string());
+        let mut l = self.stream_file.all(&self.vault)?;
+        Ok(self.clear_sold(&mut l)?.iter().any(|c| c == car))
     }
 
     fn save(&self, items: Vec<On>) -> ApiResult<()> {
@@ -149,7 +190,8 @@ impl LiveStreams {
         if let Some(set) = self.on.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return set.contains(car);
         }
-        let Ok(streams) = self.streams() else { return false };
+        // (the file's list as it is: whether a stream is on is no Overview switch, and a save is no frames' business)
+        let Ok(streams) = self.stream_file.all(&self.vault) else { return false };
         let set: std::collections::HashSet<String> = streams.into_iter().map(|o| o.car).collect();
         let mut on = self.on.write().unwrap_or_else(|e| e.into_inner());
         on.get_or_insert_with(|| Arc::new(set)).contains(car)
@@ -180,28 +222,38 @@ pub fn start(app: &AppState) {
 }
 
 /// A car was marked sold (or not): a sold car's Overview switch is turned off (it is not read), and the engine told.
-/// Answers the car's name when its switch was on and is now off. Blocking.
+/// Answers the car's name when its switch was on and is now off: in the engine, or in the file. When the file can't
+/// be read, the engine's is off all the same and the file's goes off at its next read, before anything reads it (so
+/// marking the car not sold later never turns it on again): logged, not answered. Blocking.
 pub fn car_sold(app: &AppState, car: CarId) -> ApiResult<Option<String>> {
     let engine = app.service::<Engine>().ok();
     let sold = engine.as_ref().is_some_and(|e| engine::query::fleet::is_sold(e, car));
     // (the engine first, in memory: the car shows no live stream even when the file below can't be read)
-    if let Some(e) = engine.as_ref().filter(|e| sold && e.live_now_on(car)) {
-        e.set_live_now_cars(e.live_now_cars().into_iter().filter(|c| *c != car));
-    }
-    let id = ids::car(car);
-    let mut streams = app.live_streams.streams()?;
-    let mut cleared = false;
-    if sold {
-        for o in streams.iter_mut().filter(|o| o.car == id && o.overview) {
-            o.overview = false;
-            cleared = true;
+    let dropped = match engine.as_ref().filter(|e| sold && e.live_now_on(car)) {
+        Some(e) => {
+            e.set_live_now_cars(e.live_now_cars().into_iter().filter(|c| *c != car));
+            true
         }
-        if cleared {
-            app.live_streams.save(streams)?;
+        None => false,
+    };
+    let cleared = if sold {
+        match app.live_streams.clear_on_sale(&ids::car(car)) {
+            Ok(cleared) => cleared,
+            Err(err) => {
+                tracing::warn!(
+                    "car {car} sold: its Overview's live stream switch, off at the next read: {}",
+                    err.message
+                );
+                return Ok(dropped.then(|| app.car_name(car)));
+            }
         }
+    } else {
+        false
+    };
+    if let Err(err) = set_overview_cars(app) {
+        tracing::warn!("car {car} sold or not: the cars' live streams on their Overview: {}", err.message);
     }
-    set_overview_cars(app)?;
-    Ok(cleared.then(|| app.car_name(car)))
+    Ok((dropped || cleared).then(|| app.car_name(car)))
 }
 
 pub fn routes() -> Router<AppState> {
