@@ -95,6 +95,8 @@ pub const CODES: &[Code] = &[
     // (the next two are retired: an older version made and turned off a car's live links; its entries still read)
     c("live-link-made", INT, Some("live-link"), "Made a car's live link"),
     c("live-link-off", INT, Some("live-link"), "Turned a car's live link off"),
+    c("live-overview-disabled", INT, Some("live-link"), "Turned a car's live stream off on its Overview"),
+    c("live-overview-enabled", INT, Some("live-link"), "Turned a car's live stream on on its Overview"),
     c("live-stream-disabled", INT, Some("live-link"), "Turned a car's live stream off"),
     c("live-stream-enabled", INT, Some("live-link"), "Turned a car's live stream on"),
     c("move-cancelled", IMP, Some("move"), "Cancelled the move"),

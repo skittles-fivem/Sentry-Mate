@@ -153,6 +153,8 @@ const BY_GROUP = {
     'connection-counters-cleared': 'Cleared a connection’s counters',
     'live-stream-enabled': 'Turned a car’s live stream on',
     'live-stream-disabled': 'Turned a car’s live stream off',
+    'live-overview-enabled': 'Turned a car’s live stream on on its Overview',
+    'live-overview-disabled': 'Turned a car’s live stream off on its Overview',
     'stream-deck-link-made': 'Made a Stream Deck link',
     'stream-deck-link-off': 'Turned the Stream Deck link off',
     'stream-deck-plugin-downloaded': 'Downloaded the Stream Deck plugin',

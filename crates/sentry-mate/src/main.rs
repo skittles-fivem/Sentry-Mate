@@ -1809,6 +1809,9 @@ async fn start_web(
     if !moved {
         web::resources::live_link::forget_old_links(&app);
         uploads.set_live_sink(web::resources::live_link::sink(&app));
+        // the cars whose Overview shows their live stream (each car's own switch, in the same sealed file)
+        let a = app.clone();
+        tokio::task::spawn_blocking(move || web::resources::live_link::start(&a)).await?;
     }
     let listener = tokio::net::TcpListener::bind((net.bind.as_str(), net.web)).await?;
     tracing::info!("web UI on https://{}:{}/ (TLS 1.3), the same certificate", net.bind, net.web);

@@ -2,7 +2,8 @@
 //! A car's live stream through the real router (web::testkit): switched on and off by an admin (the password again to
 //! turn it on, audited, an admin of some cars only for their cars), opened on the upload port by the car's upload
 //! token while it is on (the frames kept in memory only), and nothing else: an older live link's token, or the file an
-//! older version kept of the links, opens nothing. Made-up cars.
+//! older version kept of the links, opens nothing. The car's Overview shows the stream (its own switch, while the
+//! stream is on, never for a sold car) to those who see the car only. Made-up cars.
 
 use engine::Engine;
 use model::{Car, CarId, VinInfo};
@@ -284,4 +285,176 @@ async fn a_sold_cars_live_stream_cannot_be_turned_on_but_can_be_turned_off() {
     let r = admin.patch(&format!("{BASE}/c1"), json!({ "stream": true, "confirm_password": ADMIN_PASSWORD })).await;
     assert_eq!(r.status, 200, "{}", r.text());
     assert_eq!(streams(&r.json()), vec!["c1"]);
+}
+
+fn overview_of(v: &Value, car: &str) -> Option<bool> {
+    v["streams"].as_array().unwrap().iter().find(|s| s["car"]["id"] == car).and_then(|s| s["overview"].as_bool())
+}
+
+fn audit_rows(v: &Value) -> Vec<(String, String)> {
+    v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["action"].as_str().unwrap().to_string(), e["target"].as_str().unwrap_or("").to_string()))
+        .collect()
+}
+
+/// The Overview's switch: an admin's only, only while the car's stream is on (`409 live_off`), told to the engine,
+/// audited, and off again with the stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_overview_switch_is_an_admins_while_the_stream_is_on_and_goes_off_with_the_stream() {
+    let p = port().await;
+    let mut admin = p.s.admin().await;
+    let on = format!("{BASE}/c1");
+    // the stream off: refused, nothing saved, the engine shows no car live
+    let r = admin.patch(&on, json!({ "overview": true })).await;
+    assert_eq!((r.status, r.code().as_deref()), (409, Some("live_off")), "{}", r.text());
+    assert!(p.engine.live_now_cars().is_empty());
+    // one at a time, and a boolean
+    let r = admin.patch(&on, json!({ "overview": true, "stream": true })).await;
+    assert_eq!((r.status, r.code().as_deref()), (400, Some("bad_input")));
+    // the stream on: off on its Overview until turned on there
+    let r = admin.patch(&on, json!({ "stream": true, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(overview_of(&r.json(), "c1"), Some(false));
+    let r = admin.patch(&on, json!({ "overview": "yes" })).await;
+    assert_eq!((r.status, r.code().as_deref()), (400, Some("bad_input")));
+    // a watch account, even of the car: not at all
+    let mut watch = p.s.watch(&mut admin, &[p.cars[0]]).await;
+    let r = watch.patch(&on, json!({ "overview": true })).await;
+    assert_eq!(r.status, 403, "{}", r.text());
+    assert!(p.engine.live_now_cars().is_empty());
+    // the admin: on (no password again: the stream's was asked), told to the engine
+    let r = admin.patch(&on, json!({ "overview": true })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(overview_of(&r.json(), "c1"), Some(true));
+    assert_eq!(p.engine.live_now_cars(), vec![p.cars[0]]);
+    // the same again writes nothing
+    assert_eq!(admin.patch(&on, json!({ "overview": true })).await.status, 200);
+    // the stream off takes the Overview's switch with it, and on again it starts off
+    let r = admin.patch(&on, json!({ "stream": false })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(p.engine.live_now_cars().is_empty(), "off with the stream");
+    let r = admin.patch(&on, json!({ "stream": true, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(overview_of(&r.json(), "c1"), Some(false), "{}", r.text());
+    assert!(p.engine.live_now_cars().is_empty());
+    // turning it off while it is off: nothing to do
+    assert_eq!(admin.patch(&on, json!({ "overview": false })).await.status, 200);
+    let rows = audit_rows(&admin.get("/api/v1/audit?limit=50").await.json());
+    let of = |a: &str| rows.iter().filter(|(x, _)| x == a).map(|(_, t)| t.clone()).collect::<Vec<_>>();
+    assert_eq!(of("live-overview-enabled"), vec!["live-link:c1"], "{rows:?}");
+    assert_eq!(of("live-overview-disabled"), vec!["live-link:c1"], "off with the stream: {rows:?}");
+}
+
+/// Passes the engine's Nows on to the web server's live stream, as the server's own forwarding does (each as whole).
+fn forward(engine: &Engine, events: web::Events) -> tokio::task::JoinHandle<()> {
+    let mut rx = engine.subscribe();
+    tokio::spawn(async move {
+        while let Ok(e) = rx.recv().await {
+            if let engine::Event::Now { car, now, .. } = e {
+                let whole = Arc::new(serde_json::to_value(&*now).unwrap());
+                events.publish(web::Event::Now { car, whole: whole.clone(), delta: whole });
+            }
+        }
+    })
+}
+
+/// A car whose Overview shows its stream: `/now` carries `live` and the live values, its live stream's `now` events
+/// too, and an account that does not see the car gets `404` on its `/now` and none of its events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_opted_in_cars_now_carries_its_live_stream_to_those_who_see_the_car_only() {
+    let p = port().await;
+    let mut admin = p.s.admin().await;
+    let on = format!("{BASE}/c1");
+    let r = admin.patch(&on, json!({ "stream": true, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = admin.patch(&on, json!({ "overview": true })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let mut other = p.s.watch(&mut admin, &[p.cars[1]]).await;
+    let _fwd = forward(&p.engine, p.s.app.events.clone());
+    // nothing streamed yet: no live part
+    let v = admin.get("/api/v1/cars/c1/now").await;
+    assert_eq!(v.status, 200, "{}", v.text());
+    assert_eq!(v.json()["live"], Value::Null, "{}", v.text());
+
+    // the car streams while both accounts' pages are open
+    let (mut tx, rx) = http_body_util::channel::Channel::<axum::body::Bytes, axum::Error>::new(8);
+    let p = Arc::new(p);
+    let (p2, blue) = (p.clone(), p.tokens[0].clone());
+    let req = tokio::spawn(async move { call(&p2, "POST", &blue, axum::body::Body::new(rx)).await });
+    let send = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        for _ in 0..12 {
+            let t = (accounts::system_clock())() as f64 / 1000.0;
+            tx.send_data(format!("({t:.6}) can0 321#6C01000000000000\n").into()).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        tx
+    });
+    let (mine, theirs) = tokio::join!(admin.events_for(3_000), other.events_for(3_000));
+    let tx = send.await.unwrap();
+    assert!(mine.contains("event: now") && mine.contains(r#""car":"c1""#), "the admin's page got c1's Now: {mine}");
+    assert!(mine.contains(r#""kind":"smo_live""#) && mine.contains(r#""state":"live"}"#), "live values: {mine}");
+    assert!(theirs.contains("retry: 3000"), "their stream opened: {theirs}");
+    assert!(!theirs.contains("c1") && !theirs.contains("battery_inlet"), "nothing of c1: {theirs}");
+    assert!(p.engine.live_now_stats().pushed >= 1);
+
+    // `/now` with the stream fresh: live, the value the stream sent, labelled as the stream's
+    let v = admin.get("/api/v1/cars/c1/now").await.json();
+    assert_eq!(v["live"]["state"], "live", "{v}");
+    assert_eq!(v["live"]["every_s"], 5, "{v}");
+    assert!(v.to_string().contains("smo_live"), "a value of the stream's: {v}");
+    // the account that does not see the car: as a car that does not exist
+    let r = other.get("/api/v1/cars/c1/now").await;
+    let missing = other.get("/api/v1/cars/c99/now").await;
+    assert_eq!((r.status, r.json()), (404, missing.json()));
+    // the other car's Now has no live part
+    assert_eq!(admin.get("/api/v1/cars/c2/now").await.json()["live"], Value::Null);
+    drop(tx);
+    let _ = req.await;
+}
+
+/// A sold car's Overview shows no live stream: turning it on is `409 car_sold`, and selling a car whose Overview
+/// showed it turns that off (audited), so its `/now` has no live values even while frames still come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sold_cars_overview_shows_no_live_stream() {
+    let p = port().await;
+    let mut admin = p.s.admin().await;
+    let on = format!("{BASE}/c1");
+    let r = admin.patch(&on, json!({ "stream": true, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(admin.patch(&on, json!({ "overview": true })).await.status, 200);
+    assert_eq!(p.engine.live_now_cars(), vec![p.cars[0]]);
+    // a frame: the Overview shows it
+    let (mut tx, rx) = http_body_util::channel::Channel::<axum::body::Bytes, axum::Error>::new(8);
+    let p = Arc::new(p);
+    let (p2, blue) = (p.clone(), p.tokens[0].clone());
+    let req = tokio::spawn(async move { call(&p2, "POST", &blue, axum::body::Body::new(rx)).await });
+    let frame = || format!("({:.6}) can0 321#6C01000000000000\n", (accounts::system_clock())() as f64 / 1000.0);
+    tx.send_data(frame().into()).await.unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while p.engine.live_can_now(p.cars[0]).is_none() {
+        assert!(std::time::Instant::now() < until, "the frame did not reach the live view");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(admin.get("/api/v1/cars/c1/now").await.json()["live"]["state"], "live");
+
+    // sold: the switch is off, the engine shows no car live, and the Now has no live part
+    let sold = json!({ "version": 1, "sold": true, "sold_date": "2026-03-14" });
+    let r = admin.patch("/api/v1/cars/c1", sold).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(p.engine.live_now_cars().is_empty());
+    assert_eq!(overview_of(&admin.get(BASE).await.json(), "c1"), Some(false));
+    tx.send_data(frame().into()).await.unwrap();
+    let v = admin.get("/api/v1/cars/c1/now").await.json();
+    assert_eq!(v["live"], Value::Null, "{v}");
+    assert!(!v.to_string().contains("smo_live"), "{v}");
+    // and it cannot be turned on again while sold
+    let r = admin.patch(&on, json!({ "overview": true })).await;
+    assert_eq!((r.status, r.code().as_deref()), (409, Some("car_sold")), "{}", r.text());
+    let rows = audit_rows(&admin.get("/api/v1/audit?limit=50").await.json());
+    assert!(rows.contains(&("live-overview-disabled".into(), "live-link:c1".into())), "{rows:?}");
+    drop(tx);
+    let _ = req.await;
 }
