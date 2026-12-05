@@ -301,8 +301,9 @@ car's odometer series gives a reading over the km the drives logged) from the la
 the two to the first fix at or after the later one. With no fix at or before the earlier one (a GPS cold start),
 the distance runs from the first fix after it; with none at or after the later one, up to the last fix before it;
 with fewer than two fixes from the one to the other, the reading is never taken. So readings minutes apart (an
-API's) never carry each other further from the trusted end than the GPS shows the car went, and a stray reading in
-between (a stale high value before the end, a 0 after the start) further off than that, however far apart the
+API's) never carry each other further from the trusted end than a km past 1.25 times what the GPS shows the car
+went (each step of the chain may also be 1.25 times its GPS distance plus a km), and a stray reading in between (a
+stale high value before the end, a 0 after the start) further off than that, however far apart the
 readings, is never stored as an end, while on a long drive the true end is still taken. The drive keeps its
 distance (from GPS where the odometer says nothing). With nothing in between to tell, no reading in between that
 the trusted end reaches, or the one reached too far from it, both are stored as read and the series weighs them

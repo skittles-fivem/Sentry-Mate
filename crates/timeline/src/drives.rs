@@ -110,14 +110,15 @@ pub(crate) fn make(
     // of a moment before read as the end, a start read high from a stale sample or another input). The drive's
     // readings in between tell which: below the start, the start is wrong; above the end, the end is. The wrong one
     // is not stored but gives way to the drive's reading in between nearest to it that the other end reaches: each
-    // reading from the trusted end on, one by one, never going back by more than the slack and no further on than the
-    // GPS says the car went since the one before it (plus the slack; only with no fixes between them, as far as the
-    // car could have driven in that time), a stray reading among them, too high or too low, passed over and not
-    // reached through. The reading it gives way to must then read within the slack of the trusted end's own reading,
+    // reading from the trusted end on, one by one, never going back by more than the slack and no further on than
+    // `ODOMETER_OVER_GPS` times what the GPS says the car went since the one before it (plus the slack; only with no
+    // fixes between them, as far as the car could have driven in that time), a stray reading among them, too high or
+    // too low, passed over and not reached through. The reading it gives way to must then read within the slack of the trusted end's own reading,
     // past `ODOMETER_OVER_GPS` times the GPS distance from the last fix at or before the earlier of the two samples
     // (with none, the first fix from it on) to the first fix at or after the later one (with none, the last fix up to
     // it): with fewer than two such fixes it is never taken, however the chain reached it (readings minutes apart, an
-    // API's, carry each other no further than the GPS shows the car went). So a wrong end gives way to the last
+    // API's, carry each other no further from the trusted end than a km past 1.25 times what the GPS shows the car
+    // went, and each step of the chain may also be 1.25 times its GPS distance plus a km). So a wrong end gives way to the last
     // reading the start reaches, a wrong start to the first reading the end reaches back, and the car's odometer
     // series never has to pass over the wrong one while the drive keeps both ends. With nothing in between to tell, no
     // reading in between the trusted end reaches, or the one reached too far from it, both are stored as read (the
@@ -136,7 +137,7 @@ pub(crate) fn make(
         let follows = |(k, e_km): (usize, f64), (l, l_km): (usize, f64)| {
             let hours = track[l].t_ms.saturating_sub(track[k].t_ms) as f64 / 3_600_000.0;
             let on = gps(k, l).unwrap_or(params.max_gps_kmh * hours);
-            l_km >= e_km - ODOMETER_SLACK_KM && l_km - e_km <= on + ODOMETER_SLACK_KM
+            l_km >= e_km - ODOMETER_SLACK_KM && l_km - e_km <= ODOMETER_OVER_GPS * on + ODOMETER_SLACK_KM
         };
         // whether the reading `found` (its sample, km) reads within the slack of the trusted end's own reading, past
         // [`ODOMETER_OVER_GPS`] times the GPS distance from the last fix at or before the earlier of the two (none:
@@ -450,5 +451,29 @@ mod tests {
         // start for 0.5 km of GPS, never taken
         let odo = [1000.0, 1000.1, 1020.0, 1020.5, 1021.0, 990.0];
         assert_eq!(track(5, 300_000, 0.1, &|i| odo[i], &|i| i < 2 || i == 5), (Some(1000.0), Some(990.0)));
+        // API readings five minutes apart, an hour at 60 km/h, the GPS 3 % under except one winding step (the sixth)
+        // 30 % under: the chain's step over it is 1.25 times its GPS distance plus a km, so the true end is taken
+        let api = params.for_api();
+        let apiends = |n: usize, step_ms: u64, per: f64, winding: usize, under: f64| {
+            let gps =
+                |i: usize| (1..=i).map(|k| if k == winding { per * (1.0 - under) } else { per * 0.97 }).sum::<f64>();
+            let s: Vec<Sample> = (0..=n)
+                .map(|i| Sample {
+                    t_ms: 1_000_000 + i as u64 * step_ms,
+                    lat: Some(10.0 + gps(i) / 111.32),
+                    lon: Some(-30.0),
+                    speed_kmh: Some(60.0),
+                    gear: Some(Gear::D),
+                    odometer_km: Some(if i == n { 990.0 } else { 1000.0 + i as f64 * per }),
+                    ..Sample::default()
+                })
+                .collect();
+            let refs: Vec<&Sample> = s.iter().collect();
+            let d = make(1, &refs, None, None, &api, &[]).unwrap();
+            (d.start_odometer_km, d.end_odometer_km)
+        };
+        assert_eq!(apiends(12, 300_000, 5.0, 6, 0.30), (Some(1000.0), Some(1055.0)));
+        // the same at two-minute samples (90 km/h), one winding step (the fifteenth) 40 % under
+        assert_eq!(apiends(30, 120_000, 3.0, 15, 0.40), (Some(1000.0), Some(1087.0)));
     }
 }
