@@ -71,7 +71,10 @@ const CAN_STATUS = {
   done: 'The logs are in, as the car\'s own CAN data. Drives, charges and the timeline are built from them as from any upload.',
   failed: 'The import stopped. Logs stored before it stopped stay (they are checked and signed); running the zip again skips them.',
 };
-const statusText = (j) => (isCan(j) && CAN_STATUS[j.status]) || STATUS[j.status]?.text || '';
+// an import (not a check) that ended for a reason other than the file may have stored rows: not "nothing stored"
+const statusText = (j) => (isCan(j) && CAN_STATUS[j.status])
+  || (j.status === 'failed' && j.checked_ms && NOT_THE_FILE.has(j.error?.code) ? 'The import stopped. Anything it stored before stays.' : null)
+  || STATUS[j.status]?.text || '';
 
 // why a log of a CAN export was refused, in words
 const CAN_REASONS = {
@@ -179,6 +182,21 @@ function endHead(j) {
     case 'abandoned': return 'Left unfinished';
     default: return null;
   }
+}
+// ends where nothing is wrong with the file (the server stopped, gave way, was restarted or the import was left):
+// the same file is imported again, never "upload a good file"
+const NOT_THE_FILE = new Set(['stalled', 'too_many_interruptions', 'engine_busy', 'writes_paused', 'resume_failed', 'abandoned']);
+// the last line of the box that says why an import failed: what was stored and what to do now
+function failTail(j) {
+  const code = j.error?.code;
+  if (isCan(j) && j.checked_ms) return 'Logs stored before it stopped stay, checked and signed. Start a new import of the same zip to bring the rest: what is here is skipped.';
+  if (NOT_THE_FILE.has(code)) {
+    // a check stores nothing; an import (or one left `ready` after a restart cut it off) may have stored rows
+    const kept = !j.checked_ms ? 'Nothing from it was stored.'
+      : 'Anything it stored before stays (running the same file again recognises it, so nothing is stored twice).';
+    return `Nothing is wrong with the file. ${kept} Upload the same file again to start a new import.`;
+  }
+  return 'Nothing from this file was stored. Discard it, then upload a good file.';
 }
 // the same, short, for the list of imports
 const END_SHORT = { stalled: 'Stopped: no progress', too_many_interruptions: 'Stopped: restarts', engine_busy: 'Gave way', writes_paused: 'Gave way', resume_failed: 'Could not go on', abandoned: 'Left unfinished' };
@@ -517,7 +535,7 @@ export async function mount(ctx) {
       replace(failBox, h('p', { class: 'im-fail-head' }, icon('warn', 'ico--sm'), endHead(j) || (j.checked_ms ? 'The import failed' : 'The check found a problem')),
         h('p', null, FAILURES[code] || j.error?.message || 'The server gave no reason.'),
         FAILURES[code] && j.error?.message ? h('p', { class: 'setting-note' }, 'The server says: ', j.error.message) : null,
-        h('p', { class: 'setting-note' }, isCan(j) && j.checked_ms ? 'Logs stored before it stopped stay, checked and signed. Start a new import of the same zip to bring the rest: what is here is skipped.' : 'Nothing from this file was stored. Discard it, then upload a good file.'));
+        h('p', { class: 'setting-note' }, failTail(j)));
       failBox.hidden = false;
     } else if (j && j.status === 'ready' && j.error?.code === 'interrupted') {
       // a TeslaMate or TeslaFi import a restart cut off: back to ready, to be started again by hand
@@ -537,7 +555,8 @@ export async function mount(ctx) {
       : j.status === 'ready' ? (isTf(j) && !unmatched ? 'Checked and matched: confirm the time zone and units below, then start.' : isCan(j) ? 'Checked: ready to start. Each log goes to the car of its car key.' : unmatched ? `Match ${unmatched === 1 ? 'the last imported car' : `${unmatched} imported cars`} below first.` : 'Checked and matched: ready to start.')
         : j.status === 'uploading' || j.status === 'checking' ? 'Possible once the whole file is uploaded and checked.'
           : j.status === 'importing' ? 'Running now.' : j.status === 'done' ? 'This import is done. Upload a file to import again.'
-            : 'This import failed; discard it and upload a good file.');
+            : NOT_THE_FILE.has(j.error?.code) || (isCan(j) && j.checked_ms) ? 'This import ended early; upload the same file again to start a new one.'
+              : 'This import failed; discard it and upload a good file.');
     discardBtn.disabled = !j;
     replace(discardBtn, icon('x', 'ico--sm'), j && !UNFINISHED.includes(j.status) ? 'Remove from list' : 'Discard');
     discardBtn.title = j ? null : 'There is no import to discard';
@@ -602,7 +621,7 @@ export async function mount(ctx) {
     return h('div', { class: 'im-can-run' },
       running ? kv([
         ['Now', h('span', { class: j.phase.startsWith('waiting') ? 'warn' : null }, ph[0]), { icon: 'pulse' }],
-        ['Logs stored', j.logs_stored == null ? DASH : `${num(j.logs_stored)}${j.logs_pending ? `, ${num(j.logs_pending)} still to be taken in` : ''}`, { icon: 'logs' }],
+        ['Logs stored', j.logs_stored == null ? DASH : `${num(j.logs_stored)}${j.logs_pending ? ` (${num(j.logs_pending)} not yet taken in)` : ''}`, { icon: 'logs' }],
         ['Last moved on', j.progress_ms != null ? agoEl(j.progress_ms, tz) : DASH, { icon: 'clock' }],
       ]) : null,
       running && ph[1] ? h('p', { class: 'setting-note' }, ph[1]) : null,

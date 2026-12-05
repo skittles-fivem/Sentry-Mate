@@ -7,6 +7,9 @@
 // changes), that it made none once 5 minutes went by; one done after a restart that it resumed; one the watchdog
 // stopped that it made no progress for 20 minutes; one the server could not start again after a restart that it could
 // not, never that it resumed; the list of imports says each in short; on a 390 px phone nothing runs off the side.
+// None of these endings blames the file: the page says to import the same file again, never to "upload a good file",
+// and for a TeslaMate import left unfinished (its job rewritten in the browser) never that nothing was stored. One
+// finishing (also rewritten) keeps its two counts apart.
 // Run: node --test ui/tools/import-report.test.js. Skipped when Playwright is not installed. Takes about 40 s: the
 // dev server's check and import take their seconds.
 'use strict';
@@ -149,6 +152,12 @@ for (const pack of BUILTIN_PACKS) {
         'Resumed after a restart.', 'skips the logs it stored before', 'It goes on by itself after up to 3 restarts; at the next one it stops.'])
         assert.ok(now.text.includes(t), `${pack}: under way: ${t}: ${now.text.slice(0, 2000)}`);
       assert.ok(!now.text.includes('No progress for'), `${pack}: 40 s without a move is not called out`);
+      // an end that is not the file's fault: the same file again, never "upload a good file" or "nothing stored"
+      const sameFile = (got, what) => {
+        assert.ok(!got.text.includes('upload a good file'), `${pack}: ${what}: not the file's fault: ${got.text.slice(0, 2000)}`);
+        assert.ok(!got.text.includes('Nothing from this file was stored'), `${pack}: ${what}: what it stored stays`);
+        assert.ok(got.text.includes('upload the same file again to start a new one'), `${pack}: ${what}: the Start line: ${got.text.slice(0, 2000)}`);
+      };
       const rowOf = (rows, name) => rows.find((r) => r.includes(name)) || '';
       assert.match(rowOf(now.rows, 'can-export-atlas-2026-09.zip'), /Failed\s*Stopped: no progress/, `${pack}: the list: ${now.rows.join(' | ')}`);
       assert.match(rowOf(now.rows, 'can-export-atlas-2026-08.zip'), /Done\s*Resumed once/, `${pack}: the list`);
@@ -159,18 +168,48 @@ for (const pack of BUILTIN_PACKS) {
       const gone = await look(desk, '?import=im8');
       assert.ok(gone.text.includes('Could not go on after a restart'), `${pack}: could not go on: ${gone.text.slice(0, 2000)}`);
       assert.ok(gone.progress && !gone.progress.includes('Resumed after') && !gone.progress.includes('went on by itself'), `${pack}: could not go on: not resumed: ${gone.progress}`);
+      sameFile(gone, 'could not go on');
       assert.deepEqual(gone.errors, []);
       // the one the watchdog stopped
       const stuck = await look(desk, '?import=im6');
       assert.ok(stuck.text.includes('Stopped: no progress for 20 minutes'), `${pack}: stopped: ${stuck.text.slice(0, 2000)}`);
       assert.ok(stuck.text.includes('never holds the one import slot for good'), `${pack}: stopped: why`);
       assert.ok(stuck.progress && !stuck.progress.includes('Waiting for the server') && !stuck.progress.includes('Resumed after'), `${pack}: stopped: not running, not resumed`);
+      sameFile(stuck, 'stopped');
       assert.deepEqual(stuck.errors, []);
       // the one done after a restart
       const resumed = await look(desk, '?import=im5');
       assert.ok(resumed.text.includes('Resumed after a restart. It went on by itself and finished.'), `${pack}: resumed: ${resumed.text.slice(0, 2000)}`);
       assert.ok(resumed.progress && !resumed.progress.includes('Logs stored'), `${pack}: resumed: no run figures once done`);
       assert.deepEqual(resumed.errors, []);
+      // jobs rewritten in the browser: im6 a TeslaMate backup left `ready` after a restart cut it off, then abandoned 2
+      // hours later (it may have stored rows); im7 finishing, with logs still to be taken in
+      const odd = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const rewrite = (j) => {
+        if (j?.id === 'im6') {
+          Object.assign(j, { kind: 'teslamate', name: 'teslamate-backup-left.sql.xz', compression: 'xz', resumes: 0, report: null,
+            error: { code: 'abandoned', message: 'Left unfinished for 2 hours; a new import took its place.' } });
+        }
+        if (j?.id === 'im7') Object.assign(j, { phase: 'settling', logs_stored: 12812, logs_pending: 1204 });
+        return j;
+      };
+      await odd.route((u) => /^\/api\/v1\/imports(\/im\d+)?$/.test(u.pathname), async (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        const r = await route.fetch();
+        const body = await r.json();
+        if (Array.isArray(body.items)) body.items.forEach(rewrite); else rewrite(body);
+        await route.fulfill({ response: r, json: body });
+      });
+      const left = await look(odd, '?import=im6');
+      assert.ok(left.text.includes('Left unfinished') && left.text.includes('teslamate-backup-left.sql.xz'), `${pack}: left: ${left.text.slice(0, 2000)}`);
+      for (const t of ['Nothing is wrong with the file.', 'Anything it stored before stays', 'Upload the same file again to start a new import.'])
+        assert.ok(left.text.includes(t), `${pack}: left: ${t}: ${left.text.slice(0, 2000)}`);
+      sameFile(left, 'left');
+      assert.deepEqual(left.errors, []);
+      const ending = await look(odd);
+      assert.ok(ending.progress.includes('Finishing') && ending.progress.includes('12,812 (1,204 not yet taken in)'), `${pack}: finishing: ${ending.progress}`);
+      assert.deepEqual(ending.errors, []);
+      await odd.close();
       // the one under way, left open while it makes no progress: the server sends no event (nothing in it changes),
       // yet once 5 minutes went by, on the server and in the page alike, the page says so by itself
       const watch = await desk.newPage();
