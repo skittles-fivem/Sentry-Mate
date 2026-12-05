@@ -1330,6 +1330,12 @@ async fn system_health(State(app): State<AppState>, v: crate::Viewer, p: Params)
             "car": w.car.map(ids::car), "what": w.what, "since_ms": w.since_ms,
         })).collect::<Vec<_>>(),
     });
+    // (the live fast path's busy car named as everywhere else in the API, as `holds` names its cars)
+    let busy_car = live.busy.as_ref().map(|b| ids::car(b.car));
+    let mut live = serde_json::to_value(&live).unwrap_or(Value::Null);
+    if let Some(c) = busy_car {
+        live["busy"]["car"] = json!(c);
+    }
     let streams = app.events.streams();
     let mut versions = sh.versions.clone();
     if let Value::Object(m) = &mut versions {
