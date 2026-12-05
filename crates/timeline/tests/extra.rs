@@ -397,7 +397,8 @@ fn the_battery_coolant_inlet_values_of_0x321_and_its_sna_seen_apart_from_not_sen
     assert_eq!(got(9), (Some(-40.0), sent(6)));
     // past the hold: not sent, which is not an SNA
     assert_eq!(got(13), (None, None));
-    assert_eq!(s[&0].extra.signal_ms.get("battery_inlet_c"), None, "nothing sent yet");
+    // the first second of a log is never a sample, so there is no sample before the first 0x321 to look at
+    assert!(!s.contains_key(&0));
 }
 
 #[test]
@@ -413,8 +414,9 @@ fn an_sna_is_held_as_long_as_a_value_and_a_new_value_replaces_it() {
     let s = b.finish();
     let sna = Some(common::T0 + 2_500);
     assert_eq!((s[&2].extra.battery_inlet_c, inlet_sent(&s[&2])), (None, sna));
-    assert_eq!((s[&7].extra.battery_inlet_c, inlet_sent(&s[&7])), (None, sna), "the SNA within its hold");
-    assert_eq!(inlet_sent(&s[&8]), None, "past its hold");
+    // the SNA came at 2.5 s and is held 5 s: second 6 (ending at 7.0 s) still has it, second 7 (8.0 s) does not
+    assert_eq!((s[&6].extra.battery_inlet_c, inlet_sent(&s[&6])), (None, sna), "the SNA within its hold");
+    assert_eq!(inlet_sent(&s[&7]), None, "past its hold");
     assert_eq!((s[&10].extra.battery_inlet_c, inlet_sent(&s[&10])), (Some(10.75), Some(common::T0 + 10_500)));
 }
 
