@@ -1424,30 +1424,75 @@ impl Engine {
         Ok(((from, to), true))
     }
 
-    /// Rebuilds the windows of `car`'s timeline that data in each of `spans` changes ([`Engine::rebuild_span`]), all
-    /// worked out first from the rows as they are, and those that overlap built as one. Built one after the other, a
-    /// window could end at a row that another span's data stretches (a log of the day before's window, bounded by a
-    /// charge's start, holding the log of that start, worked on in the same hold): the row would be cut there in two
-    /// and the next window would join the pieces under the new piece's id, so the ids would depend on which logs were
-    /// worked on together.
-    pub(crate) fn rebuild_spans(&self, car: CarId, meta: &mut CarMeta, spans: &[(u64, u64)]) -> Result<()> {
-        let mut windows = Vec::with_capacity(spans.len());
-        for &(a, b) in spans {
-            windows.push(self.window_of(car, meta, a, b)?);
-        }
-        windows.sort_unstable();
-        let mut joined: Vec<(u64, u64)> = Vec::with_capacity(windows.len());
-        for (from, to) in windows {
-            match joined.last_mut() {
-                Some(l) if from < l.1 => l.1 = l.1.max(to),
-                _ => joined.push((from, to)),
-            }
-        }
-        for (from, to) in joined {
+    /// Rebuilds the windows of `car`'s timeline that data in each of `spans` changes, reaching over the windows of the
+    /// logs noted dirty whose data lies in them, and those that overlap built as one ([`Engine::windows_over`]).
+    pub(crate) fn rebuild_spans(&self, car: CarId, meta: &mut CarMeta, spans: &[Span]) -> Result<()> {
+        let noted = records::dirty(&self.inner.db, car)?;
+        for ((from, to), _) in self.windows_over(car, meta, spans, &noted)? {
             // (never given up: always built)
             self.build_window(car, meta, from, to, None, None, &|| false)?;
         }
         Ok(())
+    }
+
+    /// The windows of `car`'s timeline that data in each of `spans` changes ([`Engine::window_of`]), all worked out
+    /// from the rows as they are, each reaching over the window of every span of `noted` (data stored and not yet
+    /// built: a log worked on whose window waits) that has data in it, and those that overlap joined; in order, each
+    /// with the span from the first to the last data of `spans` and `noted` it holds.
+    ///
+    /// A window ends at a row's start (the settled point after the data it was worked out for), though data stored
+    /// inside it may reach on into that row (a log of the day before's window, bounded by a charge's start, holding
+    /// the late log of that start, both noted): built alone, the row would be cut there in two, and the late log's
+    /// window would join the pieces under the new piece's id, so the ids would depend on which logs were rebuilt
+    /// together (one hold's, or a failed hold's retry, or the next start's look after a stop). Built as one with the
+    /// window of that data, it is never cut. Only the noted spans with data in a window are looked at, so a backlog
+    /// of them costs no more than the windows it reaches.
+    pub(crate) fn windows_over(
+        &self,
+        car: CarId,
+        meta: &CarMeta,
+        spans: &[Span],
+        noted: &[Span],
+    ) -> Result<Vec<(Span, Span)>> {
+        let mut parts: Vec<(Span, Span)> = Vec::with_capacity(spans.len());
+        for &(a, b) in spans {
+            parts.push((self.window_of(car, meta, a, b)?, (a, b)));
+        }
+        // (a noted span inside one of `spans` is in its window already)
+        let mut left: Vec<Span> =
+            noted.iter().copied().filter(|&(x, y)| !spans.iter().any(|&(a, b)| a <= x && y <= b)).collect();
+        loop {
+            parts.sort_unstable();
+            let mut joined: Vec<(Span, Span)> = Vec::with_capacity(parts.len());
+            for (w, s) in parts {
+                match joined.last_mut() {
+                    Some((lw, ls)) if w.0 < lw.1 => {
+                        *lw = (lw.0, lw.1.max(w.1));
+                        *ls = (ls.0.min(s.0), ls.1.max(s.1));
+                    }
+                    _ => joined.push((w, s)),
+                }
+            }
+            parts = joined;
+            let (taken, rest): (Vec<Span>, Vec<Span>) =
+                left.into_iter().partition(|&(x, y)| parts.iter().any(|&((f, t), _)| x < t && y >= f));
+            left = rest;
+            if taken.is_empty() {
+                return Ok(parts);
+            }
+            for (x, y) in taken {
+                parts.push((self.window_of(car, meta, x, y)?, (x, y)));
+            }
+        }
+    }
+
+    /// [`Engine::windows_over`] for one span: the window, from the first of its windows to the end of the last (one
+    /// window: each noted span taken in has data in a window it joins), and the span of the data it holds.
+    fn window_over(&self, car: CarId, meta: &CarMeta, span: Span, noted: &[Span]) -> Result<(Span, Span)> {
+        let parts = self.windows_over(car, meta, &[span], noted)?;
+        Ok(parts.into_iter().fold(((u64::MAX, 0), span), |((f, t), (a, b)), ((wf, wt), (x, y))| {
+            ((f.min(wf), t.max(wt)), (a.min(x), b.max(y)))
+        }))
     }
 
     /// The window of `car`'s timeline that data in `[a, b]` changes: from the settled point (or idle cut point)
@@ -2080,6 +2125,11 @@ impl Engine {
     /// runs, and stops after a piece once its hold has lasted [`crate::LOCK_BUDGET`] or other work waits for the car as
     /// live work does, the rest left to its next turn.
     ///
+    /// A noted span's window reaches over the windows of the spans noted after it whose data lies in it, and all are
+    /// built as one and crossed off together ([`Engine::windows_over`]: a window built alone could end at a row's
+    /// start that their data reaches into, and cut it there in two, the ids then depending on which logs were rebuilt
+    /// together).
+    ///
     /// A noted span's window ([`Engine::window_of`]) of about a day or less is one piece, as it always was. A longer
     /// one (an input's data that came during a full rebuild, noted from then to the end of time; the whole history
     /// after a rebuild of the car cleared it) is built in slices of about a day ([`crate::Options::noted_slice_ms`]),
@@ -2131,9 +2181,9 @@ impl Engine {
         // (tests: each window whole, the history its slices must give)
         let slice = if self.inner.noted_whole.load(Ordering::SeqCst) { 0 } else { self.inner.opts.noted_slice_ms };
         let guard = slice_guard_ms(&self.inner.opts.params);
-        // (a window built in slices: where the next one starts, the window's start and end, the note and the car's
-        // data as the last slice left them)
-        let mut going: Option<(u64, u64, u64, Span, db::Version)> = None;
+        // (a window built in slices: where the next one starts, the window's start and end, the note, the noted spans
+        // whose data it holds and the car's data as the last slice left them)
+        let mut going: Option<(u64, u64, u64, Span, Span, db::Version)> = None;
         // (its plan of the GPS fixes, worked out over all of it, its word noted yet or not)
         let mut planned: Option<(WindowPlan, bool)> = None;
         // (the start of the window last planned, and how many plans were worked out for it since this began)
@@ -2194,17 +2244,23 @@ impl Engine {
             let mut slices = kept.clone();
             slices.retain(|&(_, _, at, _, _)| spans.iter().any(|&(x, y)| x <= at && at < y));
             // (the window carried on, nothing else having written the car since the last slice or its plan)
-            let (carried, start, from, to) = match going.take() {
-                Some((at, start, to, note, seen)) if note == (a, b) && seen == db.version(car) => (true, start, at, to),
+            // (`held`: the noted spans whose data the window holds, from the first to the last, crossed off once it is
+            // built)
+            let (carried, start, from, to, held) = match going.take() {
+                Some((at, start, to, note, held, seen)) if note == (a, b) && seen == db.version(car) => {
+                    (true, start, at, to, held)
+                }
                 _ => {
-                    let (from, to) = self.window_of(car, &meta, a, b)?;
+                    // (reaching over the windows of the noted spans after it with data in it, built as one: never cut
+                    // at a row's start that their data reaches into, [`Engine::windows_over`])
+                    let ((from, to), held) = self.window_over(car, &meta, (a, b), &spans[1..])?;
                     // (the rest of a window built in slices, anything having written the car since its last slice or
                     // a restart between them: the window's start and end are that window's, as built whole)
                     let (start, to) = window_going(&slices, from, to);
                     // (its next piece from where the rest starts, as when carried on: the window worked out again
                     // from the rows may start before it, at the window's start, and a piece from there ends where the
                     // last one did, the rest never built)
-                    (false, start, rest_from(&slices, a, from, to), to)
+                    (false, start, rest_from(&slices, a, from, to), to, held)
                 }
             };
             // (long by the window as a whole, from its start: the last piece of a window carried on, however short,
@@ -2267,7 +2323,7 @@ impl Engine {
                 plans = (start, 0);
             }
             if long && replan(planned.as_ref().map(|(w, _)| w.from), start, carried, plans.1) {
-                going = Some((from, start, to, (a, b), db.version(car)));
+                going = Some((from, start, to, (a, b), held, db.version(car)));
                 drop(hold);
                 // (its fixes left out counted once per window, however often it is planned: the lane, which plans it
                 // again each turn, only before its first slice is built)
@@ -2344,7 +2400,7 @@ impl Engine {
                     self.set_lane_gave_up(car, live_gave_up);
                     return Ok(());
                 }
-                going = Some((from, start, to, (a, b), db.version(car)));
+                going = Some((from, start, to, (a, b), held, db.version(car)));
                 continue;
             };
             if live_gave_up != 0 {
@@ -2362,10 +2418,11 @@ impl Engine {
             if pause > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(pause));
             }
-            // the span crossed off, the rest of its window (when a slice ended before its end) noted in its place; the
-            // window carried to the next pass only for that rest, never for another span of the note
             let join: fn(Vec<Span>) -> Vec<Span> = if api { join_spans_whole } else { join_spans };
-            let (left, carry) = noted_after_by(get(db, car)?, (a, b), end, to, join);
+            // the spans whose data the window holds crossed off, the rest of its window (when a slice ended before its
+            // end) noted in their place; the window carried to the next pass only for that rest, never for another
+            // span of the note
+            let (left, carry) = noted_after_by(get(db, car)?, held, end, to, join);
             put(db, car, &left)?;
             // (the window's start and end kept beside its rest, so the rest is built as the window's whatever comes
             // before the next slice; what this piece built is done, and so is this window's rest noted before)
@@ -2378,7 +2435,7 @@ impl Engine {
             // planned again by its build too)
             records::restamp_noted_going(db, car, !api, from, end)?;
             match carry {
-                Some(rest) => going = Some((end, start, to, rest, db.version(car))),
+                Some(rest) => going = Some((end, start, to, rest, rest, db.version(car))),
                 // (the window done: its plan is for it alone, never for another that starts where it did)
                 None if end >= to => {
                     planned = None;

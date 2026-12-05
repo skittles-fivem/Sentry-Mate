@@ -1771,9 +1771,11 @@ fn smo_parked_the_day_before() -> Log {
 /// or charge of it. With `older`, a log of the day before comes while `piece` is worked on and waits (older than
 /// `piece`, not fresh): the row is made while it waits. Once `piece`'s hold rebuilt its windows, before the lane takes
 /// its next run, `late` (the row's start, come once the row was made) comes, and the lane works on it (in one hold
-/// with the day before's). The car.
-async fn a_late_log_after_a_piece(k: &Kit, piece: &Log, late: &Log, older: bool) -> u32 {
+/// with the day before's); how that hold ends is `ends`'s. The kit (started again for [`HoldEnds::Stopped`]) and the
+/// car.
+async fn a_late_log_after_a_piece(kit: Kit, piece: &Log, late: &Log, older: bool, ends: HoldEnds) -> (Kit, u32) {
     use std::sync::atomic::{AtomicBool, Ordering};
+    let k = &kit;
     k.engine.lane_order_keep_for_tests(true);
     let (at_second, go) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
     let (at, gone) = (at_second.clone(), go.clone());
@@ -1805,24 +1807,53 @@ async fn a_late_log_after_a_piece(k: &Kit, piece: &Log, late: &Log, older: bool)
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     assert!(at_second.load(Ordering::SeqCst), "the piece's hold ended");
-    k.engine.lane_log_pause_for_tests(0);
+    // (stopped: a short wait after each log, so the hold's logs are all worked on and the stop comes after its last,
+    // before its windows are rebuilt)
+    k.engine.lane_log_pause_for_tests(if ends == HoldEnds::Stopped { 150 } else { 0 });
     send_log(k, late).await;
     handed_to_the_lane(k, &late.0).await;
+    if ends == HoldEnds::Failed {
+        k.engine.lane_rebuild_fail_once_for_tests();
+    }
     go.store(true, Ordering::SeqCst);
-    k.engine.idle().await;
-    k.engine.lane_hold_hook_for_tests(None);
-    assert_eq!(k.engine.stats().logs_decoded, if older { 4 } else { 3 });
+    let decoded = if older { 4 } else { 3 };
     let car = k.db.car_for_key(KEY).unwrap().unwrap();
-    assert_eq!(k.engine.unsettled_for_tests(car).unwrap(), vec![], "no row waits for a log");
-    car
+    let kit = if ends == HoldEnds::Stopped {
+        decoded_at_least(k, decoded).await;
+        k.engine.lane_hold_hook_for_tests(None);
+        k.engine.stopping();
+        assert!(k.engine.stop_writers(std::time::Duration::from_secs(60)));
+        let kit = restarted(kit);
+        kit.engine.idle().await;
+        assert!(kit.engine.noted_spans_for_tests() > 0, "the stop left the hold's windows to the next start's look");
+        kit
+    } else {
+        k.engine.idle().await;
+        k.engine.lane_hold_hook_for_tests(None);
+        assert_eq!(k.engine.stats().logs_decoded, decoded);
+        kit
+    };
+    assert_eq!(kit.engine.unsettled_for_tests(car).unwrap(), vec![], "no row waits for a log");
+    (kit, car)
+}
+
+/// How the hold that works on the late log ends ([`a_late_log_after_a_piece`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HoldEnds {
+    /// Its windows rebuilt.
+    Rebuilt,
+    /// Its rebuild failing (the lane's retry rebuilds its windows).
+    Failed,
+    /// The engine stopping after its logs, before its windows are rebuilt (the next start's look rebuilds them).
+    Stopped,
 }
 
 /// The drive of minutes 3 and 2 when minute 3 makes it and minute 2 comes late ([`a_late_log_after_a_piece`]): the
 /// car and the drive's id.
 async fn a_drive_and_a_late_log(older: bool) -> (u32, String) {
-    let k = kit();
     let trip = Trip { a: 70, b: 250 };
-    let car = a_late_log_after_a_piece(&k, &smo_minute(3, trip), &smo_minute(2, trip), older).await;
+    let (k, car) =
+        a_late_log_after_a_piece(kit(), &smo_minute(3, trip), &smo_minute(2, trip), older, HoldEnds::Rebuilt).await;
     let ds = drives(&k, car);
     assert_eq!(ds.len(), 1, "one drive: {ds:?}");
     assert!(ds[0].start_ms < T0 + 180_000, "minute 2 is in it: {ds:?}");
@@ -1844,11 +1875,10 @@ fn a_late_log_worked_beside_an_older_waiting_one_leaves_a_drive_the_id_it_had() 
 }
 
 /// The charge of 01:04 and 01:05 when the log of 01:05 makes it and the one of 01:04 comes late
-/// ([`a_late_log_after_a_piece`]): the car and the charge's id.
-async fn a_charge_and_a_late_log(older: bool) -> (u32, String) {
-    let k = kit();
+/// ([`a_late_log_after_a_piece`], its hold ending as `ends`): the car and the charge's id.
+async fn a_charge_and_a_late_log(older: bool, ends: HoldEnds) -> (u32, String) {
     let (piece, late) = (smo_says_charging(65, 300.0), smo_says_charging_closed(64, 300.0, "rotate"));
-    let car = a_late_log_after_a_piece(&k, &piece, &late, older).await;
+    let (k, car) = a_late_log_after_a_piece(kit(), &piece, &late, older, ends).await;
     let cs = query::charges::car_charges(&k.engine, car, &Default::default(), &Paging::default()).unwrap().items;
     assert_eq!(cs.len(), 1, "one charge: {cs:#?}");
     assert!(cs[0].start_ms < T0 + 65 * 60_000, "the log of 01:04 is in it: {cs:#?}");
@@ -1862,11 +1892,35 @@ async fn a_charge_and_a_late_log(older: bool) -> (u32, String) {
 #[test]
 fn a_late_log_worked_beside_an_older_waiting_one_leaves_a_charge_the_id_it_had() {
     rt().block_on(async {
-        let (car, beside) = a_charge_and_a_late_log(true).await;
-        let (_, alone) = a_charge_and_a_late_log(false).await;
+        let (car, beside) = a_charge_and_a_late_log(true, HoldEnds::Rebuilt).await;
+        let (_, alone) = a_charge_and_a_late_log(false, HoldEnds::Rebuilt).await;
         assert_eq!(beside, alone, "the id the charge has with no older log waiting");
         let piece = (u64::from(car) << 32) | ((T0 + 65 * 60_000) / 1000 + 1);
         assert_eq!(beside, piece.to_string(), "the 01:05 piece's id, made first");
+    });
+}
+
+/// [`a_late_log_worked_beside_an_older_waiting_one_leaves_a_charge_the_id_it_had`], the hold of the two logs failing
+/// to rebuild its windows: the lane's retry rebuilds them as one window, as the hold would have (the day before's
+/// window ends at the charge's start, yet holds the late log's data of it: built alone, it would cut the charge there
+/// and the late log's window would join the pieces under the new piece's id).
+#[test]
+fn a_late_log_worked_beside_an_older_waiting_one_leaves_a_charge_the_id_it_had_after_a_failed_rebuild() {
+    rt().block_on(async {
+        let (car, id) = a_charge_and_a_late_log(true, HoldEnds::Failed).await;
+        let piece = (u64::from(car) << 32) | ((T0 + 65 * 60_000) / 1000 + 1);
+        assert_eq!(id, piece.to_string(), "the 01:05 piece's id, made first");
+    });
+}
+
+/// [`a_late_log_worked_beside_an_older_waiting_one_leaves_a_charge_the_id_it_had`], the engine stopping after the hold's
+/// logs, before its windows are rebuilt: the next start's look rebuilds them as one window, as the hold would have.
+#[test]
+fn a_late_log_worked_beside_an_older_waiting_one_leaves_a_charge_the_id_it_had_across_a_stop() {
+    rt().block_on(async {
+        let (car, id) = a_charge_and_a_late_log(true, HoldEnds::Stopped).await;
+        let piece = (u64::from(car) << 32) | ((T0 + 65 * 60_000) / 1000 + 1);
+        assert_eq!(id, piece.to_string(), "the 01:05 piece's id, made first");
     });
 }
 
