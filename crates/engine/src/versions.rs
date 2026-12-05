@@ -134,7 +134,7 @@ pub const BUMPS: &[Bump] = &[
     Bump {
         part: Part::Rules,
         version: 9,
-        what: "a drive whose end odometer reads more than a km below its own start no longer stores the one of the two its readings in between show wrong but the nearest of those readings that the other reaches one reading at a time, each step no further than the GPS says the car went (a stray reading in between is passed over, readings minutes apart included; with none reached and agreeing, both are stored as read), so one wrong reading cannot leave the odometer readings after it out of Statistics",
+        what: "a drive whose end odometer reads more than a km below its own start no longer stores the one of the two its readings in between show wrong but the nearest of those readings that the other reaches one reading at a time, each step no further than the GPS says the car went, and takes it only within a km of the other end past the GPS distance between them (a stray reading in between is passed over, readings minutes apart included; with none reached, or the one reached too far from the other end or with no GPS fixes to measure it, both are stored as read), so one wrong reading cannot leave the odometer readings after it out of Statistics",
         proof: "an_end_odometer_below_the_drives_own_start_gives_way_to_its_last_true_reading",
         proof_file: "crates/timeline/src/drives.rs",
     },

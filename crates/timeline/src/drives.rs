@@ -108,13 +108,14 @@ pub(crate) fn make(
     // reading from the trusted end on, one by one, never going back by more than the slack and no further on than the
     // GPS says the car went since the one before it (plus the slack; only with no fixes between them, as far as the
     // car could have driven in that time), a stray reading among them, too high or too low, passed over and not
-    // reached through. The reading it gives way to must also read within the slack of the one before it in that chain
-    // (the trusted end, or the reading reached just before it), past the GPS distance between them: readings far
-    // apart with no fixes between them (an API's minutes apart) are never enough on their own. So a wrong end gives way
-    // to the last reading the start reaches, a wrong start to the first reading the end reaches back, and the car's
-    // odometer series never has to pass over the wrong one while the drive keeps both ends. With nothing in between to
-    // tell, or no reading in between the trusted end reaches and agrees with, both are stored as read (the series
-    // weighs them against the car's other readings)
+    // reached through. The reading it gives way to must then read within the slack of the trusted end's own reading,
+    // past the GPS distance from the last fix at or before the earlier of the two samples to the first fix at or after
+    // the later one: with no such fixes it is never taken, however the chain reached it (readings minutes apart, an
+    // API's, carry each other no further than the GPS shows the car went). So a wrong end gives way to the last
+    // reading the start reaches, a wrong start to the first reading the end reaches back, and the car's odometer
+    // series never has to pass over the wrong one while the drive keeps both ends. With nothing in between to tell, no
+    // reading in between the trusted end reaches, or the one reached too far from it, both are stored as read (the
+    // series weighs them against the car's other readings)
     if let (Some(a), Some(b), Some(i), Some(j)) = (start_odometer_km, end_odometer_km, first_read, last_read)
         && b < a - ODOMETER_SLACK_KM
     {
@@ -131,9 +132,18 @@ pub(crate) fn make(
             let on = gps(k, l).unwrap_or(params.max_gps_kmh * hours);
             l_km >= e_km - ODOMETER_SLACK_KM && l_km - e_km <= on + ODOMETER_SLACK_KM
         };
-        // whether a reading and the one before it in the chain read within the slack of each other, past the GPS
-        let agrees = |(k, x): (usize, f64), (l, y): (usize, f64)| {
-            (x - y).abs() <= ODOMETER_SLACK_KM + gps(k.min(l), k.max(l)).unwrap_or(0.0)
+        // whether the reading `found` (its sample, km) reads within the slack of the trusted end's own reading, past
+        // the GPS distance from the last fix at or before the earlier of the two to the first fix at or after the
+        // later one; never with no such fixes
+        let fix = |k: usize| track[k].lat.is_some() && track[k].lon.is_some();
+        let agrees = |trusted: usize, (f, km): (usize, f64)| {
+            let (Some(t_km), lo, hi) = (track[trusted].odometer_km, trusted.min(f), trusted.max(f)) else {
+                return false;
+            };
+            let (Some(k), Some(l)) = ((0..=lo).rev().find(|&k| fix(k)), (hi..track.len()).find(|&l| fix(l))) else {
+                return false;
+            };
+            (km - t_km).abs() <= ODOMETER_SLACK_KM + (upto[l].0 - upto[k].0)
         };
         let read = |k: usize| track[k].odometer_km.map(|o| (k, o));
         if start_wrong > end_wrong {
@@ -143,12 +153,12 @@ pub(crate) fn make(
             for r in (i + 1..j).rev().filter_map(read) {
                 if follows(r, tip) {
                     if r.1 < a - ODOMETER_SLACK_KM {
-                        found = Some((r, tip));
+                        found = Some(r);
                     }
                     tip = (r.0, r.1.min(tip.1));
                 }
             }
-            if let Some((r, _)) = found.filter(|&(r, before)| agrees(r, before)) {
+            if let Some(r) = found.filter(|&r| agrees(j, r)) {
                 start_odometer_km = Some(r.1);
             }
         } else if end_wrong > start_wrong {
@@ -158,12 +168,12 @@ pub(crate) fn make(
             for r in (i + 1..j).filter_map(read) {
                 if follows(tip, r) {
                     if r.1 > b + ODOMETER_SLACK_KM {
-                        found = Some((r, tip));
+                        found = Some(r);
                     }
                     tip = (r.0, r.1.max(tip.1));
                 }
             }
-            if let Some((r, _)) = found.filter(|&(r, before)| agrees(r, before)) {
+            if let Some(r) = found.filter(|&r| agrees(i, r)) {
                 end_odometer_km = Some(r.1);
             }
         }
@@ -358,5 +368,42 @@ mod tests {
         let refs: Vec<&Sample> = s.iter().collect();
         let d = make(1, &refs, None, None, &params, &[]).unwrap();
         assert_eq!((d.start_odometer_km, d.end_odometer_km), (Some(1000.0), Some(990.0)));
+        // (km, whether the sample has a GPS fix) per sample, `step_ms` apart, the GPS 0.1 km on at each sample
+        let ends = |km: &[(f64, bool)], step_ms: u64| -> (Option<f64>, Option<f64>) {
+            let s: Vec<Sample> = km
+                .iter()
+                .enumerate()
+                .map(|(i, &(o, fix))| Sample {
+                    t_ms: 1_000_000 + i as u64 * step_ms,
+                    lat: fix.then(|| 10.0 + i as f64 * 0.1 / 111.32),
+                    lon: fix.then_some(-30.0),
+                    speed_kmh: Some(36.0),
+                    gear: Some(Gear::D),
+                    odometer_km: Some(o),
+                    ..Sample::default()
+                })
+                .collect();
+            let refs: Vec<&Sample> = s.iter().collect();
+            let d = make(1, &refs, None, None, &params, &[]).unwrap();
+            (d.start_odometer_km, d.end_odometer_km)
+        };
+        let no_fix = |v: &[f64]| v.iter().map(|&o| (o, false)).collect::<Vec<_>>();
+        // two stray readings in a row five minutes apart with no fixes carry each other along the chain, but the one
+        // reached is 29.5 km from the trusted start with no GPS to cover it: never taken (an end read low)
+        assert_eq!(ends(&no_fix(&[1000.0, 1004.0, 1029.0, 1029.5, 990.0]), 300_000), (Some(1000.0), Some(990.0)));
+        // the same for a start read high: the 985 reached back from the end is never taken
+        assert_eq!(ends(&no_fix(&[1020.0, 985.0, 985.5, 1005.0, 1010.0]), 300_000), (Some(1020.0), Some(1010.0)));
+        // fixes on the true samples, none on the two strays: the GPS says 0.4 km from the start to the next fix after
+        // the stray, so a reading 25.5 km on is never taken
+        assert_eq!(
+            ends(&[(1000.0, true), (1000.1, true), (1025.0, false), (1025.5, false), (990.0, true)], 300_000),
+            (Some(1000.0), Some(990.0))
+        );
+        // readings 10 s apart, the strays without fixes: the chain reaches 1,005.5, 0.5 km of GPS from the start
+        let d = ends(
+            &[(1000.0, true), (1000.1, true), (1001.9, false), (1003.7, false), (1005.5, false), (990.0, true)],
+            10_000,
+        );
+        assert_eq!(d, (Some(1000.0), Some(990.0)));
     }
 }
