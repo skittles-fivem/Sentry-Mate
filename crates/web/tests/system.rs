@@ -380,6 +380,9 @@ async fn health_storage_and_the_servers_figures() {
             "cache_limit_bytes",
             "cache_limit_from",
             "cache_cap_bytes",
+            "fleet_commits",
+            "fleet_syncs",
+            "fleet_max_batch",
         ],
     );
     let cache = |k: &str| sh["db"][k].as_u64().unwrap_or_else(|| panic!("{k} is not a count: {sh}"));
@@ -387,6 +390,9 @@ async fn health_storage_and_the_servers_figures() {
     let from = sh["db"]["cache_limit_from"].as_str().unwrap_or_default();
     assert!(["host", "container", "cap", "unknown"].contains(&from), "{sh}");
     assert_eq!(sh["db"]["cars"], json!(1));
+    // the fleet was written (the car, its summary), each change carried by a write of its journal
+    assert!(cache("fleet_commits") >= 1 && cache("fleet_syncs") >= 1, "{sh}");
+    assert!(cache("fleet_syncs") <= cache("fleet_commits") && cache("fleet_max_batch") >= 1, "{sh}");
     assert!(sh["timings_ms"]["decode_per_log"].as_f64().is_some(), "logs were decoded: {sh}");
     assert_eq!(code(&mut watch, "/api/v1/system/health").await, (403, Some("not_allowed".into())));
 
