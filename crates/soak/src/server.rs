@@ -106,22 +106,25 @@ impl Server {
         }
     }
 
-    /// Stops it: SIGTERM and up to two minutes for it to end (then SIGKILL), or SIGKILL at once. How long it took.
-    pub async fn stop(&mut self, kill: bool) -> Duration {
+    /// Stops it: SIGTERM and up to two minutes for it to end (then SIGKILL), or SIGKILL at once. How long it took,
+    /// and whether a graceful stop needed the kill.
+    pub async fn stop(&mut self, kill: bool) -> (Duration, bool) {
         let t0 = Instant::now();
-        let Some(mut ch) = self.child.take() else { return t0.elapsed() };
+        let Some(mut ch) = self.child.take() else { return (t0.elapsed(), false) };
         self.note(if kill { "killing the server (SIGKILL)" } else { "stopping the server (SIGTERM)" });
+        let mut needed_kill = false;
         if kill {
             let _ = ch.start_kill();
         } else if let Some(pid) = ch.id() {
             let _ = Command::new("kill").arg("-TERM").arg(pid.to_string()).status().await;
             if tokio::time::timeout(Duration::from_secs(120), ch.wait()).await.is_err() {
                 self.note("the server did not stop in 120 s after SIGTERM: killed");
+                needed_kill = true;
                 let _ = ch.start_kill();
             }
         }
         let _ = ch.wait().await;
-        t0.elapsed()
+        (t0.elapsed(), needed_kill)
     }
 
     /// The last `lines` lines of the server's log.

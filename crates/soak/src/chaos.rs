@@ -440,7 +440,7 @@ pub async fn restarts(
         with(&s, |sh| sh.down_since = Some(at));
         let id = with(&s, |sh| sh.begin(if kill { "restart_kill" } else { "restart_graceful" }, why.to_string()));
         let mut srv = server.lock().await;
-        let took = srv.stop(kill).await;
+        let (took, needed_kill) = srv.stop(kill).await;
         let started = srv.start();
         let ready = match started {
             Ok(()) => srv.wait_ready(Duration::from_secs(600)).await,
@@ -451,7 +451,25 @@ pub async fn restarts(
         with(&s, |sh| {
             sh.down_since = None;
             sh.last_up_ms = up;
-            sh.restarts.push(Restart { kind, why, at_ms: at, stop_ms: took.as_millis() as u64, down_ms: up - at });
+            let r = Restart {
+                kind,
+                why,
+                at_ms: at,
+                stop_ms: took.as_millis() as u64,
+                down_ms: up - at,
+                needed_kill,
+                failed: ready.is_err(),
+            };
+            if r.bad(sh.rules.restart_max_ms) {
+                sh.note(format!(
+                    "restart {}: too long ({:.1} s to listen again, stop {:.1} s{})",
+                    sh.restarts.len() + 1,
+                    r.down_ms as f64 / 1000.0,
+                    r.stop_ms as f64 / 1000.0,
+                    if needed_kill { ", SIGTERM needed the kill" } else { "" }
+                ));
+            }
+            sh.restarts.push(r);
             sh.end(id, if ready.is_ok() { "ok" } else { "failed:did not start again" });
             if let Err(e) = &ready {
                 sh.note(format!("restart: {e}"));

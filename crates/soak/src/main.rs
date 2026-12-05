@@ -126,6 +126,10 @@ struct Opts {
     /// A stall that ended within this long after the server listened again from a restart it overlapped is excused.
     #[arg(long, default_value_t = 90)]
     restart_grace_secs: u64,
+    /// A restart longer than this from its start until the server listens again (or a graceful stop that needed the
+    /// kill, the run's last stop included) fails the run (exit 3) and excuses no stall it overlapped.
+    #[arg(long, default_value_t = 90)]
+    restart_max_secs: u64,
     /// The run fails (exit 3) unless a full rebuild was working (running, not paused or put off) at least this long.
     #[arg(long, default_value_t = 10.0)]
     min_full_rebuild_mins: f64,
@@ -251,6 +255,13 @@ async fn run(o: Opts) -> Res<u8> {
     capture_web.sign_in().await?;
 
     let s: S = state::shared();
+    with(&s, |sh| {
+        sh.rules = state::Rules {
+            grace_ms: o.restart_grace_secs * 1000,
+            threshold_ms: (o.threshold_secs * 1000.0) as u64,
+            restart_max_ms: o.restart_max_secs * 1000,
+        }
+    });
     let pool = feed::Pool::new(&tls, up_port, o.cars as usize + 1);
 
     // the cars, from a made-up TeslaMate backup (each a new car), then each car's own upload token
@@ -491,7 +502,7 @@ async fn run(o: Opts) -> Res<u8> {
             _ = tokio::signal::ctrl_c() => break true,
         }
         minute += 1;
-        let line = minute_line(&s, &web, minute, o.restart_grace_secs * 1000);
+        let line = minute_line(&s, &web, minute);
         say(&line);
         let _ = std::io::Write::write_all(&mut summary, format!("{} {line}\n", utc(now_ms())).as_bytes());
         // the server gone for good (a restart that did not come back) ends the run
@@ -514,10 +525,20 @@ async fn run(o: Opts) -> Res<u8> {
     let _ = stop_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(120), async { while tasks.join_next().await.is_some() {} }).await;
     tasks.abort_all();
-    let stop_took = server.lock().await.stop(false).await;
-    say(&format!("server stopped in {:.1} s", stop_took.as_secs_f64()));
+    let (stop_took, stop_needed_kill) = server.lock().await.stop(false).await;
+    say(&format!(
+        "server stopped in {:.1} s{}",
+        stop_took.as_secs_f64(),
+        if stop_needed_kill { " (SIGTERM did not stop it: killed)" } else { "" }
+    ));
 
-    let run = Run { live_from_ms, end_ms, chaos: !o.no_chaos };
+    let run = Run {
+        live_from_ms,
+        end_ms,
+        chaos: !o.no_chaos,
+        final_stop_ms: stop_took.as_millis() as u64,
+        final_stop_needed_kill: stop_needed_kill,
+    };
     let (report, code) = final_report(&s, &web, &o, &out, pin.fingerprint(), &cars, &run);
     let file = out.join("report.json");
     std::fs::write(&file, serde_json::to_vec_pretty(&report).unwrap_or_default()).map_err(|e| e.to_string())?;
@@ -554,12 +575,12 @@ async fn settle(web: &http::Web, limit: Duration) {
     say(&format!("the server still had work queued after {} s ({last}): starting all the same", limit.as_secs()));
 }
 
-fn minute_line(s: &S, web: &http::Web, minute: u64, grace_ms: u64) -> String {
+fn minute_line(s: &S, web: &http::Web, minute: u64) -> String {
     with(s, |sh| {
         let mut m = std::mem::take(&mut sh.lat_minute);
         let posted = std::mem::take(&mut sh.posted_minute);
         let open = sh.stalls.iter().filter(|x| x.ended_ms.is_none()).count();
-        let counted = sh.stalls.iter().filter(|x| x.excused(&sh.restarts, grace_ms).is_none()).count();
+        let counted = sh.stalls.iter().filter(|x| x.excused(&sh.restarts, &sh.rules).is_none()).count();
         let waiting: usize = sh.cars.values().map(|t| t.marks.len()).sum();
         let ok: u64 = sh.actions.values().map(|a| a.ok).sum();
         let failed: u64 = sh.actions.values().map(|a| a.failed).sum();
@@ -589,6 +610,9 @@ struct Run {
     live_from_ms: u64,
     end_ms: u64,
     chaos: bool,
+    /// The run's last stop of the server: how long, and whether SIGTERM needed the kill.
+    final_stop_ms: u64,
+    final_stop_needed_kill: bool,
 }
 
 /// The heavy action kinds that must each end well at least once (a full rebuild still running at the end counts).
@@ -609,22 +633,49 @@ fn final_report(
     cars: &[String],
     run: &Run,
 ) -> (Value, u8) {
-    let grace = o.restart_grace_secs * 1000;
     let threshold = (o.threshold_secs * 1000.0) as u64;
     with(s, |sh| {
+        let rules = sh.rules;
         let mut all = sh.lat_all.clone();
         let mut up_all = sh.upload_lat_all.clone();
         let mut page_all = sh.page_lat_all.clone();
-        let stalls: Vec<Value> = sh.stalls.iter().map(|x| x.json(&sh.restarts, grace)).collect();
-        let counted = sh.stalls.iter().filter(|x| x.excused(&sh.restarts, grace).is_none()).count();
+        let stalls: Vec<Value> = sh.stalls.iter().map(|x| x.json(&sh.restarts, &rules)).collect();
+        let counted = sh.stalls.iter().filter(|x| x.excused(&sh.restarts, &rules).is_none()).count();
         let mut failures: Vec<String> = Vec::new();
-        // a gap is excused as a stall is: ended within the grace after a restart it overlapped
-        let excused_gap = |from: u64, to: u64| {
-            sh.restarts.iter().any(|r| {
-                let back = r.at_ms + r.down_ms;
-                r.at_ms <= to && from <= back + grace && to <= back + grace
-            })
-        };
+        // a gap is excused as a stall is: it was not a gap yet when a restart began, and ended within the grace after
+        // the server listened again
+        let excused_gap =
+            |from: u64, to: u64| state::excused_span(&sh.restarts, &rules, from, 120_000 + threshold, to).is_some();
+        for (i, r) in sh.restarts.iter().enumerate() {
+            if r.bad(rules.restart_max_ms) {
+                failures.push(format!(
+                    "restart {} ({} at {}): {}",
+                    i + 1,
+                    r.kind,
+                    utc(r.at_ms),
+                    if r.failed {
+                        "the server did not come back".to_string()
+                    } else if r.needed_kill {
+                        format!(
+                            "SIGTERM did not stop the server in 120 s (killed); back after {:.0} s",
+                            r.down_ms as f64 / 1000.0
+                        )
+                    } else {
+                        format!(
+                            "{:.0} s until it listened again, over {} s",
+                            r.down_ms as f64 / 1000.0,
+                            o.restart_max_secs
+                        )
+                    }
+                ));
+            }
+        }
+        if run.final_stop_needed_kill {
+            failures.push(format!(
+                "the run's last stop: SIGTERM did not stop the server in 120 s (killed after {:.0} s)",
+                run.final_stop_ms as f64 / 1000.0
+            ));
+        }
         let per_car: Vec<Value> = sh
             .cars
             .values()
@@ -743,7 +794,8 @@ fn final_report(
             "stalls": stalls,
             "cars": per_car,
             "actions": actions,
-            "restarts": sh.restarts.iter().map(|r| json!({ "kind": r.kind, "why": r.why, "at_ms": r.at_ms, "stop_ms": r.stop_ms, "down_ms": r.down_ms })).collect::<Vec<_>>(),
+            "restarts": sh.restarts.iter().map(|r| r.json(rules.restart_max_ms)).collect::<Vec<_>>(),
+            "final_stop": { "ms": run.final_stop_ms, "needed_kill": run.final_stop_needed_kill },
             "stream": { "connects": sh.sse.connects, "drops": sh.sse.drops, "silent_drops": sh.sse.silent_drops,
                         "refused": sh.sse.refused.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<String, Value>>(),
                         "events": sh.sse.events, "now_events": sh.sse.now_events, "last_error": sh.sse.last_error },

@@ -115,19 +115,51 @@ pub struct Stall {
     pub last_capture_ms: u64,
 }
 
+/// When a restart excuses a stall (or a gap), set once at the start.
+#[derive(Debug, Clone, Copy)]
+pub struct Rules {
+    /// A stall that ended within this long after the server listened again is the restart's.
+    pub grace_ms: u64,
+    /// The stall threshold.
+    pub threshold_ms: u64,
+    /// A restart that took longer than this from its start to listening again (or a graceful stop that needed the
+    /// kill) excuses nothing: it is a failure of its own.
+    pub restart_max_ms: u64,
+}
+
+impl Default for Rules {
+    fn default() -> Rules {
+        Rules { grace_ms: 90_000, threshold_ms: 5_000, restart_max_ms: 90_000 }
+    }
+}
+
+/// Whether a span `[from, to]` (a stall from its due time, or a gap from its last log) is a restart's: it could not
+/// have been a stall (or a gap) before the restart began (`from + allowed >= at`, `allowed` the threshold or the gap
+/// allowed), it ended within the grace after the server listened again, and no restart it overlapped was too long.
+/// The restart's index.
+pub fn excused_span(restarts: &[Restart], rules: &Rules, from: u64, allowed: u64, to: u64) -> Option<usize> {
+    let overlaps = |r: &Restart| r.at_ms <= to && from <= r.at_ms + r.down_ms;
+    if restarts.iter().any(|r| overlaps(r) && r.bad(rules.restart_max_ms)) {
+        return None;
+    }
+    restarts.iter().position(|r| {
+        let back = r.at_ms + r.down_ms;
+        r.at_ms <= to && from + allowed >= r.at_ms && to <= back + rules.grace_ms
+    })
+}
+
 impl Stall {
     /// Excused by a restart: it ended within the grace after the server was listening again from a restart it
-    /// overlapped. A stall still open, or one that lasted past that grace, counts.
-    pub fn excused(&self, restarts: &[Restart], grace_ms: u64) -> Option<usize> {
+    /// overlapped, and it was not a stall yet when the restart began (one already late then was not the restart's).
+    /// A stall still open, one that lasted past that grace, or one overlapping a restart that was too long, counts.
+    pub fn excused(&self, restarts: &[Restart], rules: &Rules) -> Option<usize> {
         let end = self.ended_ms?;
-        restarts.iter().position(|r| {
-            let back = r.at_ms + r.down_ms;
-            r.at_ms <= end && self.due_ms <= back + grace_ms && end <= back + grace_ms
-        })
+        let allowed = rules.threshold_ms + if self.kind == "page" { PAGE_SLACK_MS } else { 0 };
+        excused_span(restarts, rules, self.due_ms, allowed, end)
     }
 
-    pub fn json(&self, restarts: &[Restart], grace_ms: u64) -> Value {
-        let excused = self.excused(restarts, grace_ms);
+    pub fn json(&self, restarts: &[Restart], rules: &Rules) -> Value {
+        let excused = self.excused(restarts, rules);
         json!({
             "n": self.n, "car": self.car, "kind": self.kind, "what": self.what, "target_ms": self.target_ms,
             "due_ms": self.due_ms, "accepted_ms": self.accepted_ms, "detected_ms": self.detected_ms,
@@ -178,7 +210,26 @@ pub struct Restart {
     pub why: &'static str,
     pub at_ms: u64,
     pub stop_ms: u64,
+    /// From the restart's start until both ports listened again.
     pub down_ms: u64,
+    /// A graceful stop (SIGTERM) that did not end in time and was killed.
+    pub needed_kill: bool,
+    /// The server did not come back.
+    pub failed: bool,
+}
+
+impl Restart {
+    /// Too long (start to listening over `max_ms`), a graceful stop that needed the kill, or no server after it: a
+    /// failure of its own, excusing nothing.
+    pub fn bad(&self, max_ms: u64) -> bool {
+        self.failed || self.needed_kill || self.down_ms > max_ms
+    }
+
+    pub fn json(&self, max_ms: u64) -> Value {
+        json!({ "kind": self.kind, "why": self.why, "at_ms": self.at_ms, "stop_ms": self.stop_ms,
+                "down_ms": self.down_ms, "needed_kill": self.needed_kill, "failed": self.failed,
+                "too_long": self.bad(max_ms) })
+    }
 }
 
 /// The full rebuild as the run saw it (`GET /system/full-rebuild` every few seconds).
@@ -207,6 +258,8 @@ pub struct Shared {
     pub done: VecDeque<Value>,
     pub actions: BTreeMap<String, ActionStats>,
     pub restarts: Vec<Restart>,
+    /// When a restart excuses a stall.
+    pub rules: Rules,
     /// The server is being restarted since then.
     pub down_since: Option<u64>,
     pub last_up_ms: u64,
@@ -464,21 +517,51 @@ mod tests {
         }
     }
 
+    fn restart(at_ms: u64, down_ms: u64) -> Restart {
+        Restart { kind: "kill", why: "chaos", at_ms, stop_ms: 10, down_ms, needed_kill: false, failed: false }
+    }
+
     #[test]
-    fn a_restart_excuses_only_a_stall_that_ended_within_its_grace() {
-        // down from 100 s to 130 s, a grace of 90 s: back at 130 s, excused until 220 s
-        let r = [Restart { kind: "kill", why: "chaos", at_ms: 100_000, stop_ms: 10, down_ms: 30_000 }];
-        assert_eq!(stall(110_000, Some(150_000)).excused(&r, 90_000), Some(0));
-        // began before the restart, ended in the grace
-        assert_eq!(stall(95_000, Some(200_000)).excused(&r, 90_000), Some(0));
-        // lasted past the grace (the owner's case: a full rebuild resumed on boot holds the car)
-        assert_eq!(stall(110_000, Some(3_600_000)).excused(&r, 90_000), None);
+    fn a_restart_excuses_only_a_stall_it_began_and_that_ended_within_its_grace() {
+        // down from 100 s to 130 s, a grace of 90 s: back at 130 s, excused until 220 s; a threshold of 5 s
+        let rules = Rules { grace_ms: 90_000, threshold_ms: 5_000, restart_max_ms: 90_000 };
+        let r = [restart(100_000, 30_000)];
+        assert_eq!(stall(110_000, Some(150_000)).excused(&r, &rules), Some(0));
+        // due just before the restart, so not yet late when it began: the restart's
+        assert_eq!(stall(96_000, Some(200_000)).excused(&r, &rules), Some(0));
+        // already late when the restart began: not the restart's, though it ended in the grace
+        assert_eq!(stall(94_000, Some(200_000)).excused(&r, &rules), None);
+        // due an hour before the restart and cleared by it (the owner's case: a long hold a restart ends)
+        let r2 = [restart(3_700_000, 30_000)];
+        assert_eq!(stall(100_000, Some(3_750_000)).excused(&r2, &rules), None);
+        // lasted past the grace (a full rebuild resumed on boot holds the car)
+        assert_eq!(stall(110_000, Some(3_600_000)).excused(&r, &rules), None);
         // still open at the end
-        assert_eq!(stall(110_000, None).excused(&r, 90_000), None);
+        assert_eq!(stall(110_000, None).excused(&r, &rules), None);
         // ended before the restart began
-        assert_eq!(stall(50_000, Some(90_000)).excused(&r, 90_000), None);
+        assert_eq!(stall(50_000, Some(90_000)).excused(&r, &rules), None);
         // began after the grace
-        assert_eq!(stall(230_000, Some(240_000)).excused(&r, 90_000), None);
+        assert_eq!(stall(230_000, Some(240_000)).excused(&r, &rules), None);
+    }
+
+    #[test]
+    fn a_restart_too_long_or_that_needed_the_kill_excuses_nothing() {
+        let rules = Rules { grace_ms: 90_000, threshold_ms: 5_000, restart_max_ms: 90_000 };
+        // down 10 minutes (a slow boot): a stall in it counts
+        let r = [restart(100_000, 600_000)];
+        assert!(r[0].bad(rules.restart_max_ms));
+        assert_eq!(stall(110_000, Some(650_000)).excused(&r, &rules), None);
+        // a graceful stop that hung until the kill
+        let mut k = restart(100_000, 30_000);
+        k.needed_kill = true;
+        assert_eq!(stall(110_000, Some(150_000)).excused(&[k.clone()], &rules), None);
+        // a good restart beside a bad one it also overlapped excuses nothing either
+        assert_eq!(stall(110_000, Some(150_000)).excused(&[restart(100_000, 30_000), k], &rules), None);
+        // a gap: excused only when it could not have been a gap before the restart began
+        let r = [restart(100_000, 30_000)];
+        assert_eq!(excused_span(&r, &rules, 90_000, 125_000, 200_000), Some(0));
+        let late = [restart(3_700_000, 30_000)];
+        assert_eq!(excused_span(&late, &rules, 100_000, 125_000, 3_750_000), None);
     }
 
     #[test]

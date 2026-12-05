@@ -392,7 +392,7 @@ async fn capture(c: &Capture, i: usize) -> Res<()> {
         "server_log_tail": log.lines().collect::<Vec<_>>(),
     });
     let file = c.dir.join(format!("stall-{:04}-{car}.json", i + 1));
-    let doc_stall = with(&c.s, |sh| sh.stalls.get(i).map(|s| s.json(&sh.restarts, 0))).unwrap_or(Value::Null);
+    let doc_stall = with(&c.s, |sh| sh.stalls.get(i).map(|s| s.json(&sh.restarts, &sh.rules))).unwrap_or(Value::Null);
     let mut doc: Value = std::fs::read(&file)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
