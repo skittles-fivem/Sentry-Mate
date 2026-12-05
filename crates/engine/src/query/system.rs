@@ -1328,8 +1328,10 @@ pub(crate) fn no_upload_expected(e: &Engine, c: &model::Car, meta: &records::Car
     if meta.newest_ms.is_some() || meta.last_arrived_ms.is_some() || !c.vehicle_keys.is_empty() {
         return Ok(false);
     }
+    // (the imported span read as a Now reads the car's store, [`Engine::live_read`]: MQTT's and the pages' Now never
+    // wait for long work that holds it)
     let fed = !(meta.api_days.is_empty() && meta.teslafi_days.is_empty() && meta.tmlocal_days.is_empty())
-        || imported_span(e, c.id)?.is_some();
+        || e.live_read(c.id, "imported span", crate::live::ReadFor::default(), || imported_span(e, c.id))?.is_some();
     Ok(fed && !super::keys::has_live_token(e, c.id)?)
 }
 

@@ -969,12 +969,18 @@ impl Engine {
         records::put_meta(db, car, &meta)?;
 
         if rebuild {
-            self.rebuild_span(car, &mut meta, span.0, span.1)?;
-            let mut dirty = records::dirty(db, car)?;
-            if let Some(i) = dirty.iter().position(|&s| s == span) {
-                dirty.remove(i);
+            // (a window longer than a slice keeps its note: the car's lane builds it in slices, live work let in
+            // between them, never in this one hold that nothing stops)
+            if self.rebuild_span_if_short(car, &mut meta, span.0, span.1)?.1 {
+                let mut dirty = records::dirty(db, car)?;
+                if let Some(i) = dirty.iter().position(|&s| s == span) {
+                    dirty.remove(i);
+                }
+                records::put_dirty(db, car, &dirty)?;
+            } else {
+                tracing::info!("car {car}: a long window of a log worked on again left to its lane's slices");
+                self.lane_dirty_soon(car);
             }
-            records::put_dirty(db, car, &dirty)?;
         }
         if profile_changed && meta.decoded > 1 {
             // logs decoded before the VIN was seen used another DBC set
@@ -1098,7 +1104,7 @@ impl Engine {
     fn note_now_with(&self, car: CarId, samples: &[Sample], input: Input, live: bool) -> Result<()> {
         // (an API's fix merged: the newest known, should a merge not be able to read the store's)
         if input != Input::Smo {
-            self.inner.live.note_api_fix(car, live_gps::newest_fix_in(samples, input));
+            self.inner.live.note_api_fix(car, live_gps::newest_fix_in(samples, input), false);
         }
         let mut fix = ApiFix::Unread;
         loop {
@@ -1117,7 +1123,8 @@ impl Engine {
             };
             fix = match read {
                 Some(f) => {
-                    self.inner.live.note_api_fix(car, f.clone());
+                    // (what the store gives now replaces what was known: stored fixes may have moved since)
+                    self.inner.live.api_fix_read(car, f.clone());
                     ApiFix::Read(Box::new(f))
                 }
                 None => ApiFix::Busy,
@@ -1388,16 +1395,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Rebuilds the window of `car`'s timeline that data in `[a, b]` changes; returns it.
-    pub(crate) fn rebuild_span(&self, car: CarId, meta: &mut CarMeta, a: u64, b: u64) -> Result<(u64, u64)> {
-        let (from, to) = self.window_of(car, meta, a, b)?;
-        // (never given up: always built)
-        self.build_window(car, meta, from, to, None, None, &|| false)?;
-        Ok((from, to))
-    }
-
-    /// [`Engine::rebuild_span`] for a window no longer than a slice of the noted windows' builds (a log's minute
-    /// among the car's others): built. A longer one (no settled point before it but long ago, as a first log after
+    /// Rebuilds the window of `car`'s timeline that data in `[a, b]` changes (never given up: always built) when it
+    /// is no longer than a slice of the noted windows' builds (a log's minute among the car's others). A longer one (no settled point before it but long ago, as a first log after
     /// days of stored API data with no cut point) is not built here: the car's lane builds it in slices from its note
     /// ([`Engine::rebuild_noted_by`]), letting live work in between them, never in one hold that nothing stops.
     /// Returns the window, and whether it was built.

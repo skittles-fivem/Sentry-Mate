@@ -6,7 +6,7 @@
 //! own logs waiting, and every other car's go on. One thread per car with logs waiting drains them: once it has the
 //! car's lock (taken as live work: a long job of the car steps aside for it, [`crate::CarHold::should_yield`]) it
 //! works on all the car's queued logs it can within [`crate::LOCK_BUDGET`], in the order they came, then rebuilds
-//! the windows they change once ([`Engine::rebuild_span`], joined where they meet) and the pages hear of it
+//! the windows they change once ([`Engine::rebuild_span_if_short`], joined where they meet) and the pages hear of it
 //! (`Event::Rows`). A log the live fast path read is not decoded again ([`crate::live::Live::take_reading`]).
 //!
 //! Logs a CAN import stores (`bulk`) wait behind the car's live ones: the lane takes its live logs first, and bulk

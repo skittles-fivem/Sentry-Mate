@@ -1621,15 +1621,10 @@ impl Engine {
         w.lock(l)
     }
 
-    /// [`Engine::lock_live`] naming what holds the car once it has it ([`Engine::held_by`]), until the pair goes.
-    pub(crate) fn lock_live_named<'a>(
-        &self,
-        car: CarId,
-        l: &'a Mutex<()>,
-        what: &str,
-    ) -> (std::sync::MutexGuard<'a, ()>, HeldBy) {
-        let held = self.lock_live(car, l);
-        (held, self.held_by(car, what))
+    /// [`Engine::lock_live`] naming what holds the car once it has it ([`Engine::held_by`]), until the hold goes.
+    pub(crate) fn lock_live_named<'a>(&self, car: CarId, l: &'a Mutex<()>, what: &str) -> NamedHold<'a> {
+        let guard = self.lock_live(car, l);
+        NamedHold { _by: self.held_by(car, what), _guard: guard }
     }
 
     /// [`Engine::lock_live`] taken by trying it, `waiting` called every few milliseconds while it waits (`false`
@@ -1996,6 +1991,14 @@ impl Drop for HeldBy {
             }
         }
     }
+}
+
+/// A car's lock held for live work and named ([`Engine::lock_live_named`]). The name goes before the lock does
+/// (fields drop in the order they are declared): `held_by` never names a holder that let the car go, and the hold's
+/// length is always counted as this holder's, never lost to the next holder's name.
+pub(crate) struct NamedHold<'a> {
+    _by: HeldBy,
+    _guard: std::sync::MutexGuard<'a, ()>,
 }
 
 impl Engine {
@@ -3116,5 +3119,39 @@ mod now_again_tests {
             assert_eq!((n.state, n.driving), ("parked", false), "{gear:?} {speed}");
             assert!(n.charge.to_full_kwh.is_none(), "{:?}", n.charge);
         }
+    }
+
+    /// A named hold of a car for live work lets the car go only once its name is gone: while its name is being taken
+    /// off (the holders' list busy), the car is still held.
+    #[test]
+    fn a_named_hold_lets_the_car_go_only_after_its_name() {
+        let (e, car, _rt, _dir) = engine();
+        let l = e.car_lock(car);
+        let (have, has) = std::sync::mpsc::channel::<()>();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let a = {
+            let (e, l) = (e.clone(), l.clone());
+            std::thread::spawn(move || {
+                let hold = e.lock_live_named(car, &l, "a test's hold");
+                have.send(()).unwrap();
+                let _ = wait.recv();
+                drop(hold);
+            })
+        };
+        has.recv().unwrap();
+        assert_eq!(lock(&e.inner.car_holder).get(&car).map(|h| h.0.clone()).as_deref(), Some("a test's hold"));
+        {
+            // the holders' list busy: the hold's name cannot go yet, nor (so) the car
+            let _list = lock(&e.inner.car_holder);
+            drop(go);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(
+                matches!(l.try_lock(), Err(std::sync::TryLockError::WouldBlock)),
+                "the car was let go while its holder's name stayed"
+            );
+        }
+        a.join().unwrap();
+        assert!(!lock(&e.inner.car_holder).contains_key(&car));
+        let _free = lock(&l);
     }
 }

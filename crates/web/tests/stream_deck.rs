@@ -461,6 +461,41 @@ async fn the_battery_stat_is_the_cars_own_figure_never_sentry_mates_estimate() {
     assert_eq!(d.read(&format!("{READ}/battery"), &token).await.text(), "—");
 }
 
+/// A car whose store long work holds (a build of its stored history) is answered at once all the same, its values as
+/// they are, and what was read while the store was held is never kept as the car's answer: once a newer value comes,
+/// the next request has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_car_whose_store_long_work_holds_is_answered_at_once_and_that_answer_is_not_kept() {
+    let d = deck().await;
+    let mut admin = d.s.admin().await;
+    let token = make(&mut admin, &["c3"]).await["token"].as_str().unwrap().to_string();
+    let c3 = *d.ids.iter().max().unwrap();
+    assert_eq!(d.read(&format!("{READ}/battery"), &token).await.text(), "7%");
+    d.s.advance(3_500);
+    // the car's store held by other work (for 15 s at most, or until the test lets it go)
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (held, is_held) = std::sync::mpsc::channel::<()>();
+    let db = d.engine.db().clone();
+    let holder = std::thread::spawn(move || {
+        db.with_car_store_held_for_tests(c3, move || {
+            held.send(()).unwrap();
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(15));
+        });
+    });
+    is_held.recv().unwrap();
+    let began = std::time::Instant::now();
+    let r = tokio::time::timeout(std::time::Duration::from_secs(5), d.read(READ, &token)).await;
+    let took = began.elapsed();
+    let a = r.expect("the deck's answer waited for the car's held store").json();
+    assert!(took < std::time::Duration::from_secs(3), "the answer took {took:?}");
+    assert_eq!((a["car"]["id"].as_str(), a["stats"]["battery"]["text"].as_str()), (Some("c3"), Some("7%")), "{a}");
+    // a newer value, the store still held, then let go: the answer made meanwhile was not kept
+    d.engine.db().set_now(now_of(c3, d.s.app.now(), State::Online, 55.0, false)).unwrap();
+    drop(go);
+    holder.join().unwrap();
+    assert_eq!(d.read(&format!("{READ}/battery"), &token).await.text(), "55%");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wrong_tokens_and_too_many_requests_are_slowed_down() {
     let d = deck().await;

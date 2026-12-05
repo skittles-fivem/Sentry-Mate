@@ -2857,7 +2857,8 @@ fn mqtt_publishing_never_waits_for_a_car_whose_store_long_work_holds() {
         // (MQTT's read of a car's stored Now: whether there is one, whether the store was held, how long it took)
         let publish = |c: u32| {
             let began = Instant::now();
-            let (now, kept) = tokio::task::block_in_place(|| query::now::published_now_live(&e, c).unwrap());
+            let (now, reads) = tokio::task::block_in_place(|| query::now::published_now_live(&e, c).unwrap());
+            let kept = reads.kept;
             (now.is_some(), kept, began.elapsed())
         };
         let car_held = hold_car(&e, car);
@@ -3209,5 +3210,62 @@ fn first_log_after_a_restart_while_stored_history_is_built() {
         assert_eq!(e.live_stats().failed, 0, "{:?}", e.live_stats());
         assert!(shows(&e, car, &name, N));
         assert_eq!(noted_api(&k, car), 0, "the stored history was not all built");
+    });
+}
+
+/// A burst of logs of many cars at once: the fast path decodes them taking turns, never more at once than its limit
+/// (the machine's cores; here one, each decode held a tenth of a second), and every car's Now has its log all the same.
+#[test]
+fn a_burst_of_many_cars_logs_is_decoded_a_few_at_a_time() {
+    const CARS: u64 = 4;
+    rt().block_on(async {
+        let k = kit_with(Options { workers: 2, new_keys: NewKeys::NewCar, ..Options::default() });
+        k.engine.live_decodes_for_tests(1, 0);
+        // (made-up loggers and VINs, a car each)
+        let loggers: Vec<(String, [u8; 17])> = (0..CARS)
+            .map(|c| (format!("cafe0000{c:04}"), format!("XP7YGCEK0RB1000{c:02}").as_bytes().try_into().unwrap()))
+            .collect();
+        for (key, vin) in &loggers {
+            for i in 0..3 {
+                send(&k, minute_of(key, vin, i, Minute::Parked)).await;
+            }
+        }
+        k.engine.idle().await;
+        let cars: Vec<u32> = loggers.iter().map(|(key, _)| k.db.car_for_key(key).unwrap().expect("a car")).collect();
+        // every car's next log at once: each car's decode waits while the one place is taken (here by the test)
+        k.engine.live_decodes_for_tests(1, 100);
+        let waits = k.engine.live_stats().decode_waits;
+        let start = T0_MS + 3 * 60_000;
+        let held = k.engine.live_decode_held_for_tests();
+        for (key, vin) in &loggers {
+            send(&k, minute_of(key, vin, 3, Minute::Parked)).await;
+        }
+        let began = Instant::now();
+        while k.engine.live_stats().decodes_waiting < CARS {
+            assert!(began.elapsed() < Duration::from_secs(30), "the decodes did not wait: {:?}", k.engine.live_stats());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // let go: one at a time
+        drop(held);
+        let began = Instant::now();
+        while !cars.iter().all(|&car| now_at(&k, car).is_some_and(|t| t >= start)) {
+            assert!(
+                began.elapsed() < Duration::from_secs(30),
+                "the cars' Nows never came: {:?}",
+                k.engine.live_stats()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // (every car's decode done)
+        let began = Instant::now();
+        while k.engine.live_stats().decode_waits < waits + CARS {
+            assert!(began.elapsed() < Duration::from_secs(30), "{:?}", k.engine.live_stats());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let s = k.engine.live_stats();
+        assert_eq!((s.max_decoding, s.decodes_waiting), (1, 0), "{s:?}");
+        assert_eq!(s.failed, 0, "{s:?}");
+        k.engine.live_decodes_for_tests(0, 0);
+        k.engine.idle().await;
     });
 }

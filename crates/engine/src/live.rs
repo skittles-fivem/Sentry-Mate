@@ -32,7 +32,9 @@
 //! [`LINGER`] for more (woken by it at once) before it goes, so a car whose data comes every second or so keeps the
 //! same two threads, never one started and ended per piece. So at most twice as many as the cars with live data in
 //! the last few seconds (512 with 256 cars sending, a few hundred KB each, nearly all of it never touched, all asleep
-//! between pieces), and none a few seconds after no car sends anything. A waiting thread holds neither the engine nor
+//! between pieces), and none a few seconds after no car sends anything. The logs those threads decode take turns, at
+//! most the machine's cores at once ([`Live::decode_slot`]), so a burst of every car's logs never has a minute's
+//! frames and samples of each in memory at once. A waiting thread holds neither the engine nor
 //! a place among its writers: a stop never waits for it, and it goes within [`LOOK_EVERY`] of one. One thread drains
 //! the logs told to their cars, and the Overview's tick ([`crate::live_tick`]) is one more.
 //!
@@ -70,6 +72,11 @@ const LIVE_STORE_TRY: Duration = Duration::from_millis(20);
 const TICK_STORE_WAIT: Duration = Duration::from_millis(20);
 /// A Now sent with what reads of the car's store last gave (the store was held) is sent again this long after.
 const KEPT_SENT_AGAIN: Duration = Duration::from_secs(1);
+/// Once a read of the Overview's tick waited all of [`TICK_STORE_WAIT`] for a car's store, or missed it without
+/// waiting, the tick reads that store without waiting at all for this long ([`Live::tick_held`]): with many cars'
+/// stores held at once (the logs compared at a start, a rebuild of every car) the tick pays each its wait once, not on
+/// every tick.
+const TICK_HELD: Duration = Duration::from_secs(5);
 /// A value kept from a read made for one moment stands in for a read made for another only this close to it (ms).
 const KEPT_AT_SLACK_MS: u64 = 5 * 60_000;
 
@@ -100,6 +107,8 @@ thread_local! {
     /// A read on this thread did not wait for the store and gave what it last gave, or nothing, since
     /// [`live_reads`] began.
     static KEPT_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The reads on this thread that gave nothing (nothing kept answered them) since [`live_reads`] began, by name.
+    static BLANKS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Runs `f` as the maker of a car's Now for the live stream or a page: its reads of a car's store go through
@@ -116,21 +125,34 @@ pub(crate) fn in_live_reads() -> bool {
 
 /// [`live_reads`] for `maker`.
 pub(crate) fn live_reads_as<R>(maker: Maker, f: impl FnOnce() -> R) -> (R, bool) {
-    struct Back(Option<Maker>, bool);
+    struct Back(Option<Maker>, bool, Vec<&'static str>);
     impl Drop for Back {
         fn drop(&mut self) {
             LIVE_READS.set(self.0);
             KEPT_USED.set(self.1);
+            BLANKS.set(std::mem::take(&mut self.2));
         }
     }
-    let back = Back(LIVE_READS.replace(Some(maker)), KEPT_USED.replace(false));
+    let back = Back(LIVE_READS.replace(Some(maker)), KEPT_USED.replace(false), BLANKS.take());
     let r = f();
     let kept = KEPT_USED.get();
     // (an outer maker learns of it too)
     let outer = back.1;
+    let blanks = BLANKS.take();
     drop(back);
     KEPT_USED.set(outer || kept);
+    BLANKS.with_borrow_mut(|b| b.extend(blanks));
     (r, kept)
+}
+
+/// [`live_reads`], also with the names of the reads that gave nothing (the store held, nothing kept that answers
+/// them: [`Engine::live_read_or_blank`]).
+pub(crate) fn live_reads_blanks<R>(f: impl FnOnce() -> R) -> (R, bool, Vec<&'static str>) {
+    let ((r, blanks), kept) = live_reads(|| {
+        let r = f();
+        (r, BLANKS.with_borrow(Clone::clone))
+    });
+    (r, kept, blanks)
 }
 
 /// What a read of a car's store for its Now is made for besides the car ([`Engine::live_read`]): a value kept from a
@@ -291,6 +313,15 @@ pub struct LiveStats {
     pub threads: u64,
     /// Those threads started since the server started (a car whose data keeps coming keeps its threads).
     pub threads_started: u64,
+    /// The most logs decoded at once since the server started (never past the machine's cores: [`Live::decode_slot`]),
+    /// and the decodes that waited for one of those to end first.
+    pub max_decoding: u64,
+    pub decode_waits: u64,
+    /// Decodes waiting for one of those under way to end, now.
+    pub decodes_waiting: u64,
+    /// Reads of a car's store by the Overview's tick that did not wait at all, a read of the tick having waited for
+    /// the store a moment before ([`TICK_HELD`]).
+    pub tick_unwaited: u64,
 }
 
 /// The fast path's state ([`Inner::live`]).
@@ -302,7 +333,7 @@ pub(crate) struct Live {
     linger_ms: AtomicU64,
     /// Per car, the newest fix an API input sent as known here (read from the store, stored, or merged): what a merge
     /// that cannot read the store's uses ([`Engine::note_now_from`]).
-    api_fix: Mutex<HashMap<CarId, (Sample, Input)>>,
+    api_fix: Mutex<HashMap<CarId, ApiFixKnown>>,
     /// Per car and input, when its newest data arrived as the fast path saw it (the pipeline's records note it
     /// later): the Now's `received_ms` and its inputs' times.
     arrived: Mutex<HashMap<(CarId, Input), u64>>,
@@ -324,6 +355,42 @@ pub(crate) struct Live {
     /// Per car, until when its store counts as held by long work (a read for its Now waited all of
     /// [`LIVE_STORE_WAIT`] for it): reads for its Now wait only [`LIVE_STORE_TRY`] until then ([`Engine::live_read`]).
     store_held: Mutex<HashMap<CarId, std::time::Instant>>,
+    /// Per car, until when the Overview's tick reads its store without waiting at all (a read of the tick waited all of
+    /// [`TICK_STORE_WAIT`] for it): [`TICK_HELD`]. The tick's own: the car's other Now reads still wait as before.
+    tick_held: Mutex<HashMap<CarId, std::time::Instant>>,
+    /// Logs being decoded now by the cars' threads, those waiting for a place among them, and their wake once one ends
+    /// ([`Live::decode_slot`]).
+    decoding: Mutex<(usize, usize)>,
+    decode_ended: Condvar,
+    /// Tests: logs decoded at once at most (`0`: the machine's cores), and how long each decode is held (ms).
+    pub(crate) decode_limit: AtomicU64,
+    pub(crate) decode_pause_ms: AtomicU64,
+}
+
+/// A place among the logs decoded at once ([`Live::decode_slot`]): let go when it drops (a panic's too).
+pub(crate) struct DecodeSlot<'a>(&'a Live);
+
+/// Tests: a place among the logs the fast path decodes at once, held by the test until it drops
+/// ([`Engine::live_decode_held_for_tests`]).
+#[doc(hidden)]
+pub struct DecodeHeldForTests<'a> {
+    _slot: DecodeSlot<'a>,
+}
+
+impl Drop for DecodeSlot<'_> {
+    fn drop(&mut self) {
+        let mut n = lock(&self.0.decoding);
+        n.0 = n.0.saturating_sub(1);
+        drop(n);
+        self.0.decode_ended.notify_one();
+    }
+}
+
+/// An API's fix of a car known here ([`Live::api_fix`]).
+struct ApiFixKnown {
+    fix: (Sample, Input),
+    /// Stored, or read from the store (`false`: merged into the Now, not stored yet).
+    stored: bool,
 }
 
 /// [`Live::now_write_hook`].
@@ -478,23 +545,76 @@ impl Live {
 
     /// The newest fix an API input sent for the car as known here ([`Live::api_fix`]).
     pub(crate) fn api_fix(&self, car: CarId) -> Option<(Sample, Input)> {
-        lock(&self.api_fix).get(&car).cloned()
+        lock(&self.api_fix).get(&car).map(|f| f.fix.clone())
     }
 
-    /// Notes an API input's fix of the car (read from the store as its newest, stored, or merged into its Now): kept
-    /// when it is newer than the one known.
-    pub(crate) fn note_api_fix(&self, car: CarId, fix: Option<(Sample, Input)>) {
+    /// Notes an API input's fix of the car, merged into its Now (`stored`: `false`, not in the store yet) or just
+    /// stored (`true`): kept when it is newer than the one known.
+    pub(crate) fn note_api_fix(&self, car: CarId, fix: Option<(Sample, Input)>, stored: bool) {
         let Some(fix) = fix else { return };
         let mut m = lock(&self.api_fix);
-        if m.get(&car).is_none_or(|(s, _)| s.t_ms <= fix.0.t_ms) {
-            m.insert(car, fix);
+        // (the same fix merged and stored: stored)
+        let t = fix.0.t_ms;
+        if m.get(&car).is_none_or(|k| k.fix.0.t_ms < t || (k.fix.0.t_ms == t && (stored || !k.stored))) {
+            m.insert(car, ApiFixKnown { fix, stored });
         }
+    }
+
+    /// The API's newest fix as the car's store gave it just now (`None`: none stored): what is known here from then
+    /// on, whatever was known before, even a newer one (the store's data re-dated to another time zone, or rewritten,
+    /// since it was noted). Only a fix merged into the Now and not stored yet stays when it is newer: the store has
+    /// not got it.
+    pub(crate) fn api_fix_read(&self, car: CarId, fix: Option<(Sample, Input)>) {
+        let mut m = lock(&self.api_fix);
+        let merged_newer =
+            m.get(&car).is_some_and(|k| !k.stored && fix.as_ref().is_none_or(|(s, _)| s.t_ms < k.fix.0.t_ms));
+        if merged_newer {
+            return;
+        }
+        match fix {
+            Some(fix) => m.insert(car, ApiFixKnown { fix, stored: true }),
+            None => m.remove(&car),
+        };
+    }
+
+    /// A place among the logs the cars' threads decode at once, waited for while the machine's cores (or a test's
+    /// limit) all decode one: with 256 cars sending at once, the decodes (each a few ms, a minute's frames and samples
+    /// in memory) take turns, never all at once. Held for the decode alone: a car that then waits for its Now lock or
+    /// its store keeps no other car's decode waiting.
+    pub(crate) fn decode_slot(&self) -> DecodeSlot<'_> {
+        let limit = match self.decode_limit.load(Ordering::SeqCst) {
+            0 => std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get),
+            n => usize::try_from(n).unwrap_or(usize::MAX),
+        };
+        let mut n = lock(&self.decoding);
+        let mut waited = false;
+        while n.0 >= limit {
+            if !waited {
+                n.1 += 1;
+            }
+            waited = true;
+            n = self.decode_ended.wait(n).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        n.0 += 1;
+        n.1 -= usize::from(waited);
+        let now = n.0 as u64;
+        drop(n);
+        let mut s = lock(&self.stats);
+        s.max_decoding = s.max_decoding.max(now);
+        s.decode_waits += u64::from(waited);
+        DecodeSlot(self)
+    }
+
+    /// Forgets the API fix known of the car (its API data re-dated or rewritten): the next merge reads the store's.
+    pub(crate) fn forget_api_fix(&self, car: CarId) {
+        lock(&self.api_fix).remove(&car);
     }
 
     /// Forgets what is kept of a car that is gone (its store's reads kept, its API fix, its activity).
     fn forget_car(&self, car: CarId) {
         lock(&self.kept).retain(|(c, _), _| *c != car);
         lock(&self.store_held).remove(&car);
+        lock(&self.tick_held).remove(&car);
         lock(&self.api_fix).remove(&car);
         lock(&self.activity).remove(&car);
         lock(&self.arrived).retain(|(c, _), _| *c != car);
@@ -565,6 +685,19 @@ impl Engine {
         *lock(&self.inner.live.send_hook) = hook;
     }
 
+    /// Tests: the fast path decodes at most `limit` logs at once (`0`: the machine's cores), each held `pause_ms`.
+    #[doc(hidden)]
+    pub fn live_decodes_for_tests(&self, limit: u64, pause_ms: u64) {
+        self.inner.live.decode_limit.store(limit, Ordering::SeqCst);
+        self.inner.live.decode_pause_ms.store(pause_ms, Ordering::SeqCst);
+    }
+
+    /// Tests: a place among the logs the fast path decodes at once, held until it drops (waiting for one first).
+    #[doc(hidden)]
+    pub fn live_decode_held_for_tests(&self) -> DecodeHeldForTests<'_> {
+        DecodeHeldForTests { _slot: self.inner.live.decode_slot() }
+    }
+
     /// How quickly new data reached the live stream.
     pub fn live_stats(&self) -> LiveStats {
         let (busy, waiting, threads) = {
@@ -582,7 +715,8 @@ impl Engine {
             let threads = q.cars.values().map(|c| usize::from(c.merging) + usize::from(c.sending)).sum::<usize>();
             (busy, waiting as u64, threads as u64)
         };
-        LiveStats { busy, waiting, threads, ..lock(&self.inner.live.stats).clone() }
+        let decodes_waiting = lock(&self.inner.live.decoding).1 as u64;
+        LiveStats { busy, waiting, threads, decodes_waiting, ..lock(&self.inner.live.stats).clone() }
     }
 
     /// A read of the car's store for its Now (`what` names it, `read_for` says what it is made for besides the car,
@@ -605,21 +739,49 @@ impl Engine {
     where
         T: Clone + Default + Send + Sync + 'static,
     {
-        let Some(maker) = LIVE_READS.get() else { return f() };
+        Ok(self.live_read_or_blank(car, what, read_for, f)?.unwrap_or_default())
+    }
+
+    /// [`Engine::live_read`], `None` where it gives nothing (nothing kept that answers it): the caller may know better
+    /// than nothing (since when the car is in its state, kept in its small records).
+    pub(crate) fn live_read_or_blank<T, E>(
+        &self,
+        car: CarId,
+        what: &'static str,
+        read_for: ReadFor,
+        f: impl Fn() -> Result<T, E>,
+    ) -> Result<Option<T>, E>
+    where
+        T: Clone + Default + Send + Sync + 'static,
+    {
+        let Some(maker) = LIVE_READS.get() else { return f().map(Some) };
         let live = &self.inner.live;
+        let now = std::time::Instant::now();
         // (a Now waits once: a read of it that did not wait for the store already, or of the car's Nows while its
-        // store counts as held, waits only a moment)
-        let held = KEPT_USED.get() || lock(&live.store_held).get(&car).is_some_and(|u| *u > std::time::Instant::now());
+        // store counts as held, waits only a moment; the tick's not at all while the store counts as held for it)
+        let tick_held = maker == Maker::Tick && lock(&live.tick_held).get(&car).is_some_and(|u| *u > now);
+        let held = KEPT_USED.get() || tick_held || lock(&live.store_held).get(&car).is_some_and(|u| *u > now);
+        if tick_held {
+            lock(&live.stats).tick_unwaited += 1;
+        }
         let (full, short) = maker.waits();
         let (r, busy) = db::waiting_at_most(if held { short } else { full }, &f);
         if !busy {
             if let Ok(v) = &r {
                 lock(&live.kept).insert((car, what), (read_for, Arc::new(v.clone())));
             }
-            return r;
+            return r.map(Some);
         }
-        if !held && maker == Maker::Now {
-            lock(&live.store_held).insert(car, std::time::Instant::now() + KEPT_SENT_AGAIN);
+        match maker {
+            Maker::Now if !held => {
+                lock(&live.store_held).insert(car, std::time::Instant::now() + KEPT_SENT_AGAIN);
+            }
+            // (the tick's every miss: while long work holds the store, the tick never waits for it again, whatever
+            // number of cars' stores are held at once; the car's other Now reads are not changed by it)
+            Maker::Tick => {
+                lock(&live.tick_held).insert(car, std::time::Instant::now() + TICK_HELD);
+            }
+            Maker::Now => {}
         }
         KEPT_USED.set(true);
         let kept = lock(&live.kept)
@@ -630,11 +792,13 @@ impl Engine {
         match kept {
             Some(v) => {
                 s.kept_reads += 1;
-                Ok(v)
+                Ok(Some(v))
             }
             None => {
                 s.blank_reads += 1;
-                Ok(T::default())
+                drop(s);
+                BLANKS.with_borrow_mut(|b| b.push(what));
+                Ok(None)
             }
         }
     }
@@ -821,12 +985,21 @@ impl Engine {
             skip();
             return Ok(());
         }
-        let stored = self.read_stored(name)?;
-        let Some((bytes, side)) = &stored else { return Ok(()) };
         let profile = c.profile().dbc_name().to_string();
         let gps = self.gps_layout(car)?;
-        let decoded =
-            timeline::read_log_with(bytes, side, dbc::Profile::from_name(&profile), self.inner.opts.sample, gps);
+        // (the log read and decoded taking turns with the other cars' at most the machine's cores at once)
+        let (stored, decoded) = {
+            let _slot = self.inner.live.decode_slot();
+            let pause = self.inner.live.decode_pause_ms.load(Ordering::SeqCst);
+            if pause > 0 {
+                std::thread::sleep(Duration::from_millis(pause));
+            }
+            let stored = self.read_stored(name)?;
+            let Some((bytes, side)) = &stored else { return Ok(()) };
+            let decoded =
+                timeline::read_log_with(bytes, side, dbc::Profile::from_name(&profile), self.inner.opts.sample, gps);
+            (stored, decoded)
+        };
         lock(&self.inner.live.stats).logs_read += 1;
         let usable = match &decoded {
             Ok(r) => !crate::pipeline::other_vin(&c, r.vin.as_ref()) && !r.samples.is_empty(),
@@ -1646,7 +1819,7 @@ mod tests {
         smo(&e, t + 1_000, 10.0001, -30.0001);
         assert_eq!(position(&e), (Some(10.0001), Some(-30.0001)), "SMO's position left out");
         // the Now's position SMO's now, the API's newest fix known here
-        e.inner.live.note_api_fix(car, Some((fix(t - 20_000, 10.0, -30.0), Input::TeslaApi)));
+        e.inner.live.note_api_fix(car, Some((fix(t - 20_000, 10.0, -30.0), Input::TeslaApi)), true);
         smo(&e, t + 2_000, 10.0002, -30.0002);
         assert_eq!(position(&e), (Some(10.0002), Some(-30.0002)), "SMO's position left out");
         // none known: left out, the Now keeps its position
@@ -1656,6 +1829,116 @@ mod tests {
         assert!(e.live_stats().fix_skipped >= 3, "{:?}", e.live_stats());
         drop(go);
         store.join().unwrap();
+    }
+
+    /// After a start, nothing kept of the car's store's reads yet, while long work holds it: since when the car is in
+    /// its state is what the car's small records last said, never a blank (the Overview's Now, MQTT's).
+    #[test]
+    fn since_when_the_car_is_in_its_state_is_never_blank_while_its_store_is_held_after_a_start() {
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() / 1_000 * 1_000 - 5_000;
+        e.note_now_live(car, &[reading(t, 1.0)], Input::TeslaApi).unwrap();
+        // (made up: what the history said when it was last built)
+        let since = t - 3_600_000;
+        let mut meta = records::meta(e.db(), car).unwrap();
+        meta.state_since_ms = Some(since);
+        records::put_meta(e.db(), car, &meta).unwrap();
+        let (go, store) = hold_store(&e, car);
+        let (view, published) = {
+            let e = e.clone();
+            on_thread(Duration::from_secs(5), move || {
+                let view = crate::query::now::shown_view_live(&e, car).unwrap();
+                let (n, reads) = crate::query::now::published_now_live(&e, car).unwrap();
+                (view.since_ms, (n.and_then(|n| n.since_ms), reads.kept, reads.since_unread))
+            })
+            .expect("a Now waited for the car's store")
+        };
+        assert_eq!(view, Some(since), "the Now's since when went blank");
+        assert_eq!(published, (Some(since), true, false));
+        assert!(e.live_stats().blank_reads > 0, "{:?}", e.live_stats());
+        drop(go);
+        store.join().unwrap();
+    }
+
+    /// MQTT is told which figures the held store's reads could not give: the range estimate only where its read was
+    /// made and gave nothing, never where it is none for a reason of its own (no energy figure: no read at all).
+    #[test]
+    fn a_now_published_while_the_store_is_held_says_which_figures_its_reads_could_not_give() {
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() / 1_000 * 1_000 - 5_000;
+        e.note_now_live(car, &[reading(t, 1.0)], Input::TeslaApi).unwrap();
+        let (go, store) = hold_store(&e, car);
+        let published = |e: &Engine| {
+            let e = e.clone();
+            on_thread(Duration::from_secs(5), move || {
+                let (n, reads) = crate::query::now::published_now_live(&e, car).unwrap();
+                (n.and_then(|n| n.range_estimated_km), reads.kept, reads.range_unread)
+            })
+            .expect("a Now waited for the car's store")
+        };
+        // no energy figure: no range estimate whatever the store, and none unread
+        assert_eq!(published(&e), (None, true, false));
+        // the energy left known: its estimate needs the drives' consumption, unread
+        let energy = Sample { t_ms: t + 1_000, energy_remaining_kwh: Some(50.0), ..Sample::default() };
+        e.note_now_live(car, &[energy], Input::TeslaApi).unwrap();
+        assert_eq!(published(&e), (None, true, true));
+        drop(go);
+        store.join().unwrap();
+        // the store answers: nothing unread (no drives: no estimate, for a reason of its own)
+        assert_eq!(published(&e), (None, false, false));
+    }
+
+    /// The Overview's tick, which sends every car's Now in turn on one thread, waits for a car's held store once: its
+    /// next reads of that store do not wait at all while it stays held, and the car's other Now reads are not changed
+    /// by it (they still wait as before, the store not counted as held for them).
+    #[test]
+    fn the_tick_waits_for_a_held_store_once_not_on_every_tick() {
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() / 1_000 * 1_000 - 5_000;
+        e.note_now_live(car, &[reading(t, 1.0)], Input::TeslaApi).unwrap();
+        let (go, store) = hold_store(&e, car);
+        let tick = |e: &Engine| {
+            let e = e.clone();
+            on_thread(Duration::from_secs(5), move || crate::query::now::shown_view_tick(&e, car).map(|n| n.at_ms))
+                .expect("the tick waited for the car's store")
+                .unwrap()
+        };
+        assert_eq!(tick(&e), Some(t));
+        assert!(lock(&e.inner.live.tick_held).contains_key(&car), "a tick's miss did not count for the next ticks");
+        assert!(!lock(&e.inner.live.store_held).contains_key(&car), "a tick's miss changed the Now's reads");
+        // the next ticks: not waiting at all, from their first read
+        let before = e.live_stats().tick_unwaited;
+        assert_eq!(tick(&e), Some(t));
+        assert_eq!(tick(&e), Some(t));
+        assert!(e.live_stats().tick_unwaited >= before + 2, "{:?}", e.live_stats());
+        drop(go);
+        store.join().unwrap();
+    }
+
+    /// The API fix known here follows the store: once the stored fixes move earlier (re-dated, rewritten), the next
+    /// read of the store's newest replaces the newer one known, and a re-dating forgets it at once; only a fix merged
+    /// into the Now and not stored yet stays over an older read.
+    #[test]
+    fn the_api_fix_known_follows_the_store_once_its_data_moves() {
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() / 1_000 * 1_000 - 3_600_000;
+        let known = |e: &Engine| e.inner.live.api_fix(car).map(|(s, _)| s.t_ms);
+        // (made-up places)
+        e.api_store_for_tests(Input::TeslaApi, car, vec![fix(t, 10.0, -30.0)], Vec::new()).unwrap();
+        assert_eq!(known(&e), Some(t));
+        // the stream rewritten under it: its newest fix is an earlier one now
+        e.db()
+            .write_points(car, model::Stream::TeslaApi, t - 600_000, t + 1_000, &[fix(t - 300_000, 10.5, -30.5)])
+            .unwrap();
+        e.note_now_from(car, &[fix(t + 1_000, 10.5001, -30.5001)], Input::Smo).unwrap();
+        assert_eq!(known(&e), Some(t - 300_000), "the fix known kept a time the store no longer has");
+        // an API's fix merged, not stored yet: an older read does not replace it
+        e.inner.live.note_api_fix(car, Some((fix(t + 2_000, 10.5, -30.5), Input::TeslaApi)), false);
+        e.note_now_from(car, &[fix(t + 3_000, 10.5001, -30.5001)], Input::Smo).unwrap();
+        assert_eq!(known(&e), Some(t + 2_000));
+        // a re-dating of the input's data: forgotten, the next merge reads the store's
+        e.api_rezone(Input::TeslaApi, car, "UTC", "America/New_York", crate::now_ms()).unwrap();
+        assert_eq!(known(&e), None, "the fix known outlived a re-dating of its data");
     }
 
     /// A car whose data keeps coming keeps its two threads: each waits a moment for more before it goes, woken at

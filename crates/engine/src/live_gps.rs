@@ -163,6 +163,7 @@ impl Engine {
             _ => return Ok(()),
         }
         let api = newest_api_fix(self, car)?;
+        self.inner.live.api_fix_read(car, api.clone());
         let l = self.now_lock(car);
         let _now = crate::lock(&l);
         let Some(mut n) = self.now_kept(car)? else { return Ok(()) };

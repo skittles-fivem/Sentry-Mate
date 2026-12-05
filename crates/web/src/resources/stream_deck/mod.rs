@@ -559,14 +559,20 @@ fn car_answer(app: &AppState, car: CarId, c: stats::Choice, cached: bool) -> Api
     } else {
         None
     };
+    // (the car's store read as a Now on the live stream reads it, never waiting long for work that holds it; what a
+    // read held so gave, what it gave before or nothing, is never kept as the car's view nor its answer)
+    let mut held = false;
     let mut kept = match kept {
         Some(k) => k,
         None => {
-            let view = engine::query::now::now_view(&e, car).map_err(super::now::failed)?;
+            let (view, behind) = engine::query::now::now_view_live(&e, car).map_err(super::now::failed)?;
+            held |= behind;
             let k = View { at: now, view, history: None };
             let mut m = app.deck.mem();
             m.views.retain(|_, k| now.saturating_sub(k.at) <= CACHE_MS);
-            m.views.insert(car, k.clone());
+            if !behind {
+                m.views.insert(car, k.clone());
+            }
             k
         }
     };
@@ -574,9 +580,11 @@ fn car_answer(app: &AppState, car: CarId, c: stats::Choice, cached: bool) -> Api
         // (the charge's history only while the car charges: the figures are worked out again from the live values)
         let charging = l.sample.charging.or(l.charging_held) == Some(true) || kept.view.state == "charging";
         if charging && kept.history.is_none() {
-            let h = engine::query::now::charge_history(&e, car, &kept.view, now).map_err(super::now::failed)?;
+            let (h, behind) =
+                engine::query::now::charge_history_live(&e, car, &kept.view, now).map_err(super::now::failed)?;
+            held |= behind;
             kept.history = Some(h);
-            if let Some(m) = app.deck.mem().views.get_mut(&car) {
+            if !behind && let Some(m) = app.deck.mem().views.get_mut(&car) {
                 m.history.clone_from(&kept.history);
             }
         }
@@ -593,7 +601,7 @@ fn car_answer(app: &AppState, car: CarId, c: stats::Choice, cached: bool) -> Api
         "live": live.is_some(),
         "stats": stats::of(&view, c, now),
     });
-    if live.is_some() {
+    if live.is_some() || held {
         return Ok(v);
     }
     let mut m = app.deck.mem();

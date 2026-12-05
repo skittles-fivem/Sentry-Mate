@@ -666,10 +666,31 @@ pub fn published_now(e: &Engine, car: CarId) -> QResult<Option<Now>> {
 /// [`published_now`] as MQTT publishes it, one car after the other: its reads of the car's store wait no longer than
 /// a Now's on the live stream do ([`crate::live::live_reads`]), so a car whose store long work holds (a build of its
 /// stored API data) never holds back the other cars' publishing. Also whether a read gave what it gave before, or
-/// nothing (the store was held): the car is then published again a moment later.
-pub fn published_now_live(e: &Engine, car: CarId) -> QResult<(Option<Now>, bool)> {
-    let (r, kept) = crate::live::live_reads(|| published_now(e, car));
-    Ok((r?, kept))
+/// nothing (the store was held): the car is then published again a moment later; and which of its figures the store's
+/// reads could not give ([`HeldReads`]).
+pub fn published_now_live(e: &Engine, car: CarId) -> QResult<(Option<Now>, HeldReads)> {
+    let (r, kept, blanks) = crate::live::live_reads_blanks(|| published_now(e, car));
+    let n = r?;
+    let blank = |what: &'static str| blanks.contains(&what);
+    let reads = HeldReads {
+        kept,
+        range_unread: blank("recent consumption"),
+        since_unread: n.as_ref().is_some_and(|n| n.since_ms.is_none())
+            && ["newest spans", "newest drive", "newest charge"].into_iter().any(blank),
+    };
+    Ok((n, reads))
+}
+
+/// How the reads of a car's store went for a Now published while long work may hold it ([`published_now_live`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeldReads {
+    /// A read gave what it gave before, or nothing: the car is to be published again a moment later.
+    pub kept: bool,
+    /// The read the range estimate needs gave nothing: the estimate is not known now, which is not "none" (a car
+    /// with too few drives, no energy figure).
+    pub range_unread: bool,
+    /// No since when the car is in its state, because a read it needs gave nothing.
+    pub since_unread: bool,
 }
 
 /// The car's values no CAN message carries at `now_ms`: the Tesla API's newest reading's, TeslaFi's newest poll's and
@@ -713,9 +734,15 @@ pub(crate) struct StateNow {
 pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<StateNow> {
     let db = e.db();
     let at = n.map_or(0, |n| n.at_ms);
+    let any = crate::live::ReadFor::default();
+    // (a read that gave nothing, long work holding the store and nothing kept of it yet, as after a restart: `blank`)
+    let mut blank = false;
     // the car's newest state spans, joined across the rows they are stored in (the newest row is often a stub at
     // the end of the newest log)
-    let spans = newest_spans(e, car)?;
+    let spans = or_blank(
+        e.live_read_or_blank(car, "newest spans", any, || super::timeline::newest_spans(e, car, 8))?,
+        &mut blank,
+    );
     let state = state_word_with(n, &spans);
     // the drive or charge the newest values show going on: a history row that ends within the gap that joins one
     // (the timeline's: [`row_under_way`]) before it began is the same one, its start the row's (after a restart the
@@ -723,18 +750,20 @@ pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<Stat
     let activity = e.inner.live.activity(car, at);
     let newest = db::Query { source: Some(Source::Live), ..db::Query::default().limit(1) };
     let drive = if n.is_some_and(drives_now) {
-        e.live_read(car, "newest drive", crate::live::ReadFor::default(), || {
+        let d = e.live_read_or_blank(car, "newest drive", any, || {
             Ok::<_, db::Error>(db.list::<Drive>(car, &newest)?.items.into_iter().next())
-        })?
-        .filter(|d| row_under_way(e, d.end_ms, d.inputs, at, activity.as_ref(), crate::live::Doing::Driving))
+        })?;
+        or_blank(d, &mut blank)
+            .filter(|d| row_under_way(e, d.end_ms, d.inputs, at, activity.as_ref(), crate::live::Doing::Driving))
     } else {
         None
     };
     let charge = if n.is_some_and(|n| n.sample.charging == Some(true)) {
-        e.live_read(car, "newest charge", crate::live::ReadFor::default(), || {
+        let ch = e.live_read_or_blank(car, "newest charge", any, || {
             Ok::<_, db::Error>(db.list::<model::Charge>(car, &newest)?.items.into_iter().next())
-        })?
-        .filter(|ch| row_under_way(e, ch.end_ms, ch.inputs, at, activity.as_ref(), crate::live::Doing::Charging))
+        })?;
+        or_blank(ch, &mut blank)
+            .filter(|ch| row_under_way(e, ch.end_ms, ch.inputs, at, activity.as_ref(), crate::live::Doing::Charging))
     } else {
         None
     };
@@ -757,8 +786,17 @@ pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<Stat
     }
     .or_else(|| provisional.as_ref().map(|a| a.start_ms))
     .or_else(|| want.and_then(|w| spans.iter().find(|s| s.state == w)).map(|s| s.start_ms))
-    .or_else(|| spans.first().map(|s| s.start_ms));
+    .or_else(|| spans.first().map(|s| s.start_ms))
+    // (the store held and nothing kept of its reads yet, as after a restart: since when the car's history last said
+    // it is in its state, kept in its small records for the readers that open no store, never a blank)
+    .or_else(|| if blank { records::meta(db, car).ok().and_then(|m| m.state_since_ms) } else { None });
     Ok(StateNow { state, spans, drive, charge, provisional, since_ms })
+}
+
+/// What a read ([`Engine::live_read_or_blank`]) gave, or nothing where it gave nothing (`blank` then set).
+fn or_blank<T: Default>(r: Option<T>, blank: &mut bool) -> T {
+    *blank |= r.is_none();
+    r.unwrap_or_default()
 }
 
 /// Whether the history's newest live drive (`doing`: driving) or charge row, ending at `end_ms` and made from
@@ -926,6 +964,13 @@ impl ChargeHistory {
 /// [`ChargeHistory`] for the charge of `n` (a Now of `car`), for [`with_live`].
 pub fn charge_history(e: &Engine, car: CarId, n: &NowView, now: u64) -> QResult<ChargeHistory> {
     ChargeHistory::read(e, car, n.live_basis.current.as_ref(), now)
+}
+
+/// [`charge_history`] for a page or a stream that must answer at once whatever long work holds the car's store (as
+/// [`now_view_live`]); also whether its read gave what it gave before, or nothing (not to be kept as the car's).
+pub fn charge_history_live(e: &Engine, car: CarId, n: &NowView, now: u64) -> QResult<(ChargeHistory, bool)> {
+    let (r, kept) = crate::live::live_reads(|| charge_history(e, car, n, now));
+    Ok((r?, kept))
 }
 
 /// The figures of a charge under way: the energy added, the energy still to add, the time to full, and what they rest
@@ -1810,6 +1855,14 @@ pub fn shown_view(e: &Engine, car: CarId) -> QResult<NowView> {
 /// they gave last ([`Engine::live_read`]: what the history says may be a moment behind; the values never are).
 pub fn shown_view_live(e: &Engine, car: CarId) -> QResult<NowView> {
     crate::live::live_reads(|| shown_view(e, car)).0
+}
+
+/// [`now_view`] for a page or a stream that must answer at once whatever long work holds the car's store (the Stream
+/// Deck): its reads wait as [`shown_view_live`]'s do. Also whether a read gave what it gave before, or nothing: the
+/// view is then a moment behind in what the history says (never in its values), not to be kept as the car's answer.
+pub fn now_view_live(e: &Engine, car: CarId) -> QResult<(NowView, bool)> {
+    let (r, kept) = crate::live::live_reads(|| now_view(e, car));
+    Ok((r?, kept))
 }
 
 /// [`shown_view_live`] for the Overview's live tick, which sends every car's Now in turn on one thread: a car whose

@@ -594,7 +594,7 @@ impl Engine {
             let old = db.read_points::<Sample>(car, stream, x, y)?;
             db.write_points(car, stream, x, y, &merge_points(old, &samples))?;
             // (the newest fix an API stored, known should a merge not be able to read the store's)
-            self.inner.live.note_api_fix(car, crate::live_gps::newest_fix_in(&samples, input));
+            self.inner.live.note_api_fix(car, crate::live_gps::newest_fix_in(&samples, input), true);
         }
         let mut meta = records::meta(db, car)?;
         // (SMO is not an API input: its data never comes this way)

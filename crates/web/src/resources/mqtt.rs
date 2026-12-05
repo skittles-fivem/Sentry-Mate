@@ -29,6 +29,7 @@ use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use engine::Engine;
+use engine::query::now::HeldReads;
 use model::CarId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -609,9 +610,9 @@ fn car_now(e: &Engine, car: CarId) -> ApiResult<Option<model::Now>> {
 /// [`car_now`] as the publisher reads it, one car after the other: its reads of the car's store never wait long for
 /// work that holds it ([`engine::query::now::published_now_live`]). Also whether a read gave what it gave before, or
 /// nothing: the car is published again a moment later ([`AGAIN`]).
-fn car_now_live(e: &Engine, car: CarId) -> ApiResult<(Option<model::Now>, bool)> {
+fn car_now_live(e: &Engine, car: CarId) -> ApiResult<(Option<model::Now>, HeldReads)> {
     match engine::query::now::published_now_live(e, car) {
-        Err(engine::query::QueryError::NoSuchCar) => Ok((None, false)),
+        Err(engine::query::QueryError::NoSuchCar) => Ok((None, HeldReads::default())),
         r => r.map_err(db_err("reading a car")),
     }
 }
@@ -838,14 +839,19 @@ struct FromStore {
     since_ms: Option<u64>,
 }
 
-/// The car's Now to publish, `kept` saying whether a read of its store gave what it gave before, or nothing (long
-/// work held it): what it then lacks of what its history gives is what was last published (`last`), never cleared on
-/// the broker for the hold (Home Assistant would show it unknown until the store answers again). Returns what this
-/// Now has from the store, to publish again so.
-fn from_store_kept(now: &mut model::Now, kept: bool, last: Option<FromStore>) -> FromStore {
-    if kept && let Some(last) = last {
-        now.range_estimated_km = now.range_estimated_km.or(last.range_estimated_km);
-        now.since_ms = now.since_ms.or(last.since_ms);
+/// The car's Now to publish, `reads` saying which of what its history gives a read of its store could not give (long
+/// work held it, nothing kept of the read): that is what was last published (`last`), never cleared on the broker for
+/// the hold (Home Assistant would show it unknown until the store answers again). A figure that is none for a reason
+/// of its own (no energy figure, too few drives for an estimate) goes out as none, store held or not. Returns what
+/// this Now has from the store, to publish again so.
+fn from_store_kept(now: &mut model::Now, reads: HeldReads, last: Option<FromStore>) -> FromStore {
+    if let Some(last) = last {
+        if reads.range_unread {
+            now.range_estimated_km = now.range_estimated_km.or(last.range_estimated_km);
+        }
+        if reads.since_unread {
+            now.since_ms = now.since_ms.or(last.since_ms);
+        }
     }
     FromStore { range_estimated_km: now.range_estimated_km, since_ms: now.since_ms }
 }
@@ -862,9 +868,10 @@ async fn publish_car(
 ) -> (bool, Option<FromStore>) {
     let (e, m, no_place) = (e.clone(), m.clone(), no_place.clone());
     let r = tokio::task::spawn_blocking(move || -> ApiResult<(bool, Option<FromStore>)> {
-        let (now, kept) = car_now_live(&e, car)?;
+        let (now, reads) = car_now_live(&e, car)?;
+        let kept = reads.kept;
         let (Some(mut now), Some(info)) = (now, car_info(&e, car)?) else { return Ok((false, None)) };
-        let from_store = from_store_kept(&mut now, kept, last);
+        let from_store = from_store_kept(&mut now, reads, last);
         let place = place_name(&e, &now, &no_place);
         m.publish_now(&info, &model::Now { car, ..now }, place.as_deref());
         Ok((kept, Some(from_store)))
@@ -1201,24 +1208,36 @@ mod tests {
     use super::*;
 
     /// While long work holds a car's store, what its history gives (the range estimate, since when its state holds)
-    /// is published as it last was, never cleared on the broker; once the store answers, what it gives goes out.
+    /// and its reads could not give is published as it last was, never cleared on the broker; a figure that is none
+    /// for a reason of its own goes out as none, held or not; once the store answers, what it gives goes out.
     #[test]
     fn what_the_store_gives_is_published_as_before_while_it_is_held() {
         let last = FromStore { range_estimated_km: Some(321.0), since_ms: Some(1_800_000_000_000) };
         let blank = || model::Now { car: 1, at_ms: 1_800_000_060_000, ..model::Now::default() };
+        let unread = HeldReads { kept: true, range_unread: true, since_unread: true };
         // held: the reads gave nothing, the values last published stand
         let mut n = blank();
-        assert_eq!(from_store_kept(&mut n, true, Some(last)), last);
+        assert_eq!(from_store_kept(&mut n, unread, Some(last)), last);
         assert_eq!((n.range_estimated_km, n.since_ms), (last.range_estimated_km, last.since_ms));
         // held, a value read all the same: it wins
         let mut n = model::Now { range_estimated_km: Some(300.0), ..blank() };
-        assert_eq!(from_store_kept(&mut n, true, Some(last)).range_estimated_km, Some(300.0));
+        assert_eq!(from_store_kept(&mut n, unread, Some(last)).range_estimated_km, Some(300.0));
+        // held, but the range estimate none for a reason of its own (no energy figure: its read was never made), and
+        // since when read: none goes out, the old estimate is not carried on
+        let mut n = blank();
+        let reads = HeldReads { kept: true, range_unread: false, since_unread: false };
+        assert_eq!(from_store_kept(&mut n, reads, Some(last)), FromStore::default());
+        assert_eq!((n.range_estimated_km, n.since_ms), (None, None));
+        // held, only since when unread: only it carried on
+        let mut n = blank();
+        let reads = HeldReads { kept: true, range_unread: false, since_unread: true };
+        assert_eq!(from_store_kept(&mut n, reads, Some(last)), FromStore { range_estimated_km: None, ..last });
         // not held: what the store gives, nothing (a car with too few drives for an estimate) included
         let mut n = blank();
-        assert_eq!(from_store_kept(&mut n, false, Some(last)), FromStore::default());
+        assert_eq!(from_store_kept(&mut n, HeldReads::default(), Some(last)), FromStore::default());
         assert_eq!(n.range_estimated_km, None);
         // held, nothing published before: nothing
         let mut n = blank();
-        assert_eq!(from_store_kept(&mut n, true, None), FromStore::default());
+        assert_eq!(from_store_kept(&mut n, unread, None), FromStore::default());
     }
 }

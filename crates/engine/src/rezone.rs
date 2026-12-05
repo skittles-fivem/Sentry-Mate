@@ -698,6 +698,8 @@ impl Engine {
             first = false;
             let d = job.days[job.next];
             self.rezone_day(input, car, fz, tz, &key, &mut job, d)?;
+            // (the input's stored fixes moved: the newest known of them is no longer theirs, the next merge reads it)
+            self.inner.live.forget_api_fix(car);
         }
         if !job.small_done {
             // (never ended in the middle by a stop: what it moved, and the spans and counts it found, are kept only
@@ -756,6 +758,8 @@ impl Engine {
             self.rezone_wrote()?;
         }
         db.kv().delete(records::NS, &key)?;
+        // (and what a merge read of them meanwhile, half moved)
+        self.inner.live.forget_api_fix(car);
         let mut r = Rezoned { follow_up: true, ..job.done };
         if lo < hi {
             (r.from_ms, r.to_ms) = (Some(lo), Some(hi));
