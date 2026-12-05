@@ -43,8 +43,16 @@ const MAX_EARLY_SIDECARS: usize = 64;
 const MAX_LISTED: usize = 100;
 /// Work the engine has waiting before the import waits for it.
 const MAX_QUEUED: u64 = 256;
-/// How long a run waits at the end for the engine to work through the logs it stored.
-const SETTLE: Duration = Duration::from_secs(30 * 60);
+/// How long the wait at the end of a run goes on while none of the logs it stored moves on (the default of
+/// [`Pass::settle`]): then the run ends and its report lists the logs still waiting in their cars' lanes.
+pub const SETTLE: Duration = Duration::from_secs(60);
+/// The longest the wait at the end of a run goes on, however its logs move.
+const SETTLE_MAX: Duration = Duration::from_secs(30 * 60);
+/// The longest a run waits for the engine (more than [`MAX_QUEUED`] waiting) or for the data folder's write gate
+/// before it gives up with an error saying so (the default of [`Pass::wait_limit`]).
+pub const WAIT_LIMIT: Duration = Duration::from_secs(15 * 60);
+/// How long one try at the write gate waits before the stop is looked at again.
+const GATE_STEP: Duration = Duration::from_millis(500);
 
 #[derive(Debug, thiserror::Error)]
 pub enum CanImportError {
@@ -60,6 +68,10 @@ pub enum CanImportError {
     Store(String),
     #[error("{0}")]
     Stopped(String),
+    /// A wait that went on past [`Pass::wait_limit`] (`engine_busy`, `writes_paused`): the run gave up there; what it
+    /// stored stays, and a run started again skips it.
+    #[error("{1}")]
+    GaveUp(&'static str, String),
     /// A fault in the import itself (it stopped: nothing stored by it is lost).
     #[error("the import stopped on an internal error: {0}")]
     Internal(String),
@@ -79,6 +91,7 @@ pub fn error_of(e: &CanImportError) -> (&'static str, String) {
         CanImportError::NotCanExport => "not_a_can_export",
         CanImportError::Store(_) => "store_failed",
         CanImportError::Stopped(_) => "stopped",
+        CanImportError::GaveUp(code, _) => code,
         CanImportError::Internal(_) => "internal_error",
     };
     (code, e.to_string())
@@ -108,6 +121,127 @@ pub struct Pass<'a> {
     /// The data folder's write gate, held while each log is stored (as an upload holds it).
     pub gate: Option<&'a gate::Gate>,
     pub stop: Arc<AtomicBool>,
+    /// How long the wait at the end of a run goes on while none of its logs moves on ([`SETTLE`]).
+    pub settle: Duration,
+    /// How long a run waits for the engine or the write gate before it gives up ([`WAIT_LIMIT`]).
+    pub wait_limit: Duration,
+    /// Where the pass says how far it is (a watchdog reads it).
+    pub progress: Arc<Progress>,
+}
+
+impl Default for Pass<'_> {
+    fn default() -> Self {
+        Pass {
+            store: false,
+            spool: PathBuf::new(),
+            gate: None,
+            stop: Arc::default(),
+            settle: SETTLE,
+            wait_limit: WAIT_LIMIT,
+            progress: Arc::default(),
+        }
+    }
+}
+
+impl Pass<'_> {
+    /// The same pass (its gate, stop, limits and progress).
+    fn again(&self) -> Pass<'_> {
+        Pass {
+            store: self.store,
+            spool: self.spool.clone(),
+            gate: self.gate,
+            stop: self.stop.clone(),
+            settle: self.settle,
+            wait_limit: self.wait_limit,
+            progress: self.progress.clone(),
+        }
+    }
+}
+
+/// What a pass is doing now ([`Progress::phase`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Phase {
+    /// Not begun yet.
+    #[default]
+    Starting,
+    /// Reading the zip: checking each log, and in a run storing and judging it.
+    Storing,
+    /// Waiting for the engine to work through some of what it has waiting before storing the next log.
+    WaitingForEngine,
+    /// Waiting for the data folder's write gate (a pause: compaction, a backup).
+    WaitingForGate,
+    /// A run's wait at the end for the engine to take the logs it stored.
+    Settling,
+    Ended,
+}
+
+impl Phase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Phase::Starting => "starting",
+            Phase::Storing => "storing",
+            Phase::WaitingForEngine => "waiting_for_engine",
+            Phase::WaitingForGate => "waiting_for_gate",
+            Phase::Settling => "settling",
+            Phase::Ended => "ended",
+        }
+    }
+}
+
+/// How far a pass is: its phase, a count that grows whenever it moves on (an entry read, a log stored, a log of
+/// its taken by the engine), the logs it stored and, while it settles, those of them the engine has not taken yet.
+#[derive(Debug, Default)]
+pub struct Progress {
+    moves: std::sync::atomic::AtomicU64,
+    stored: std::sync::atomic::AtomicU64,
+    pending: std::sync::atomic::AtomicU64,
+    phase: std::sync::Mutex<Phase>,
+}
+
+impl Progress {
+    /// Grows whenever the pass moves on: unchanged for long, the pass is stuck.
+    pub fn moves(&self) -> u64 {
+        self.moves.load(Ordering::Relaxed)
+    }
+
+    pub fn phase(&self) -> Phase {
+        *self.phase.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Logs this run stored and told the engine of.
+    pub fn stored(&self) -> u64 {
+        self.stored.load(Ordering::Relaxed)
+    }
+
+    /// While settling: the logs it stored that the engine has not taken yet.
+    pub fn pending(&self) -> u64 {
+        self.pending.load(Ordering::Relaxed)
+    }
+
+    fn moved(&self) {
+        self.moves.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn set(&self, p: Phase) {
+        *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = p;
+    }
+}
+
+/// Sets a phase for as long as it is held, then the one before.
+struct InPhase<'a>(&'a Progress, Phase);
+
+impl<'a> InPhase<'a> {
+    fn new(p: &'a Progress, now: Phase) -> InPhase<'a> {
+        let was = p.phase();
+        p.set(now);
+        InPhase(p, was)
+    }
+}
+
+impl Drop for InPhase<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.1);
+    }
 }
 
 #[derive(Default)]
@@ -143,6 +277,10 @@ struct Tally {
     /// The key each car key is paired with (as stored, or as this run pairs it).
     pins: HashMap<String, Option<String>>,
     warnings: Vec<String>,
+    /// The logs this run told the engine of, per car key (what its wait at the end waits for).
+    told: BTreeMap<String, Vec<String>>,
+    /// Of those, the ones the engine had not taken yet when the wait at the end ended, per car key.
+    pending: BTreeMap<String, u64>,
 }
 
 impl Tally {
@@ -309,6 +447,7 @@ impl<R: Read> Walk<'_, '_, R> {
     fn run(&mut self) -> Result<(), CanImportError> {
         while let Some(info) = self.zip.next_entry()? {
             self.stopped()?;
+            self.pass.progress.moved();
             self.t.entries += 1;
             let path = info.name.clone();
             match kind_of(&path) {
@@ -707,24 +846,50 @@ impl<R: Read> Walk<'_, '_, R> {
         {
             // (behind the car's live logs: an import of months never keeps a new log waiting)
             (e.bulk_listener())(&Judged { key: key.to_string(), name: name.to_string(), record: r.clone() });
+            self.t.told.entry(key.to_string()).or_default().push(name.to_string());
+            self.pass.progress.stored.fetch_add(1, Ordering::Relaxed);
         }
+        self.pass.progress.moved();
         Ok(rec)
     }
 
     /// Waits while the engine has much to do (the import never runs far ahead of the decoding).
     fn wait_for_engine(&self) -> Result<(), CanImportError> {
-        wait_for_engine(self.e, &self.pass.stop)
+        if self.e.queued() <= MAX_QUEUED {
+            return Ok(());
+        }
+        let _phase = InPhase::new(&self.pass.progress, Phase::WaitingForEngine);
+        wait_for_engine(self.e, &self.pass.stop, self.pass.wait_limit)
     }
 
+    /// Goes through the data folder's write gate (a pause waited out, the stop looked at every [`GATE_STEP`]), giving
+    /// up after [`Pass::wait_limit`].
     fn enter(&self) -> Result<Option<gate::Pass>, CanImportError> {
         let Some(g) = self.pass.gate else { return Ok(None) };
+        let since = Instant::now();
+        let mut phase = None;
         loop {
             self.stopped()?;
-            match g.enter(Duration::from_secs(20)) {
+            match g.enter(GATE_STEP) {
                 Ok(p) => return Ok(Some(p)),
                 Err(gate::Refused::Busy) => {}
                 Err(gate::Refused::Closed(c)) => return Err(CanImportError::Stopped(c.message)),
                 Err(gate::Refused::Io(x)) => return Err(x.into()),
+            }
+            phase.get_or_insert_with(|| InPhase::new(&self.pass.progress, Phase::WaitingForGate));
+            if since.elapsed() >= self.pass.wait_limit {
+                tracing::warn!(
+                    "CAN import: the data folder's writes stayed paused for {:?}: giving up",
+                    since.elapsed()
+                );
+                return Err(CanImportError::GaveUp(
+                    "writes_paused",
+                    format!(
+                        "the data folder's writes stayed paused (compaction, a backup or a move) for over {} minutes, \
+                         so the import gave up. What it stored stays: start it again to import the rest",
+                        self.pass.wait_limit.as_secs().div_ceil(60)
+                    ),
+                ));
             }
         }
     }
@@ -741,24 +906,75 @@ fn stopped_by(stop: &AtomicBool, e: &Engine) -> Result<(), CanImportError> {
     Ok(())
 }
 
-/// Waits while the engine has more than [`MAX_QUEUED`] to do. Ends with [`CanImportError::Stopped`] once the import is
-/// stopped or the engine is stopping: a stopped engine's queue never drains, so the wait would never end.
-fn wait_for_engine(e: &Engine, stop: &AtomicBool) -> Result<(), CanImportError> {
+/// Waits while the engine has more than [`MAX_QUEUED`] to do, at most `limit` ([`CanImportError::GaveUp`]
+/// `engine_busy` then). Ends with [`CanImportError::Stopped`] once the import is stopped or the engine is stopping: a
+/// stopped engine's queue never drains, so the wait would never end.
+fn wait_for_engine(e: &Engine, stop: &AtomicBool, limit: Duration) -> Result<(), CanImportError> {
+    let since = Instant::now();
     while e.queued() > MAX_QUEUED {
         stopped_by(stop, e)?;
+        if since.elapsed() >= limit {
+            tracing::warn!("CAN import: the engine kept {} waiting for {:?}: giving up", e.queued(), since.elapsed());
+            return Err(CanImportError::GaveUp(
+                "engine_busy",
+                format!(
+                    "the server had more than {MAX_QUEUED} pieces of work waiting for over {} minutes, so the import \
+                     gave up. What it stored stays: start it again to import the rest",
+                    limit.as_secs().div_ceil(60)
+                ),
+            ));
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
     Ok(())
 }
 
-/// Waits until the engine has worked through what the import stored, at most until `until`. Ends with
-/// [`CanImportError::Stopped`] once the import is stopped or the engine is stopping (its queue never drains then).
-fn settle(e: &Engine, stop: &AtomicBool, until: Instant) -> Result<(), CanImportError> {
-    while e.queued() > 0 && Instant::now() < until {
+/// Of `own` (logs told to the engine, per car key), those it has not taken yet, per car key (only keys with some).
+/// The engine takes a log off the logs told once its car's lane works on it (or its key turns out to wait for an
+/// admin): from then on the log's car is known.
+fn left_of(e: &Engine, own: &BTreeMap<String, HashSet<&str>>) -> BTreeMap<String, u64> {
+    let told = crate::lock(&e.inner.told);
+    own.iter()
+        .filter_map(|(key, names)| {
+            let n = told.get(key)?.iter().filter(|n| names.contains(n.as_str())).count() as u64;
+            (n > 0).then(|| (key.clone(), n))
+        })
+        .collect()
+}
+
+/// The wait at the end of a run: until the engine has taken every log the run told it of (`own`, per car key), not
+/// for the rest of the engine's work (other cars' live logs, rebuilds), so a busy server never keeps an import
+/// waiting. It ends once none of them has been taken for `idle` (the logs still waiting, per car key, are the
+/// answer: the report lists them) or after [`SETTLE_MAX`]. Nothing told (a run started again that stored nothing
+/// new): no wait. Ends with [`CanImportError::Stopped`] once the import is stopped or the engine is stopping.
+fn settle(
+    e: &Engine,
+    stop: &AtomicBool,
+    own: &BTreeMap<String, Vec<String>>,
+    idle: Duration,
+    progress: &Progress,
+) -> Result<BTreeMap<String, u64>, CanImportError> {
+    let own: BTreeMap<String, HashSet<&str>> =
+        own.iter().map(|(k, v)| (k.clone(), v.iter().map(String::as_str).collect())).collect();
+    let start = Instant::now();
+    let (mut last, mut moved) = (u64::MAX, start);
+    loop {
         stopped_by(stop, e)?;
+        let left = left_of(e, &own);
+        let n: u64 = left.values().sum();
+        progress.pending.store(n, Ordering::Relaxed);
+        if n == 0 {
+            return Ok(left);
+        }
+        if n < last {
+            (last, moved) = (n, Instant::now());
+            progress.moved();
+        }
+        if moved.elapsed() >= idle || start.elapsed() >= SETTLE_MAX {
+            return Ok(left);
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
-    Ok(())
 }
 
 /// Why a log an upload is bringing now is left to it.
@@ -860,6 +1076,7 @@ fn car_rows(e: &Engine, t: &Tally, imported: bool) -> Vec<Value> {
                 "chain": chain,
                 "chain_gaps": gaps,
                 "chain_forks": forks,
+                "pending_logs": t.pending.get(key).copied().unwrap_or(0),
             })
         })
         .collect()
@@ -880,6 +1097,7 @@ fn report(e: &Engine, t: &Tally, imported: bool) -> Value {
             "refused": refused_total,
             "sidecars_added": t.sidecars_added,
             "bytes": t.log_bytes,
+            "pending": t.pending.values().sum::<u64>(),
         },
         "refused": t.refused.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<Map<_, _>>(),
         "refused_logs": t.refused_list,
@@ -900,18 +1118,54 @@ fn report(e: &Engine, t: &Tally, imported: bool) -> Value {
 /// The check (pass 1): reads the whole zip as the import would, stores nothing. Its report counts what would be
 /// imported (`logs.to_import`), what is here already and what would be refused, per car key.
 pub fn check<R: Read>(e: &Engine, r: R, pass: &Pass<'_>) -> Result<Value, CanImportError> {
-    let p = Pass { store: false, spool: pass.spool.clone(), gate: None, stop: pass.stop.clone() };
+    let p = Pass { store: false, gate: None, ..pass.again() };
     let t = walk(e, r, &p)?;
     Ok(report(e, &t, false))
 }
 
-/// The import (pass 2): each log checked, stored and judged as an upload is; then waits (a while) for the engine to
-/// work through them, so the report names each key's car.
+/// The import (pass 2): each log checked, stored and judged as an upload is; then waits for the engine to take the
+/// logs it stored ([`settle`]: never for the rest of the engine's work, and only while they move on), so the report
+/// names each key's car; the logs still waiting then are counted (`logs.pending`, each car's `pending_logs`).
 pub fn run<R: Read>(e: &Engine, r: R, pass: &Pass<'_>) -> Result<Value, CanImportError> {
-    let p = Pass { store: true, spool: pass.spool.clone(), gate: pass.gate, stop: pass.stop.clone() };
-    let mut t = walk(e, r, &p)?;
+    let p = Pass { store: true, ..pass.again() };
+    let progress = &p.progress;
+    let since = Instant::now();
+    tracing::info!("CAN import: run started");
+    progress.set(Phase::Storing);
+    let walked = walk(e, r, &p);
     let _ = std::fs::remove_dir_all(&p.spool);
-    settle(e, &p.stop, Instant::now() + SETTLE)?;
+    let mut t = walked.inspect_err(|x| {
+        progress.set(Phase::Ended);
+        tracing::info!("CAN import: run ended while storing after {:?}: {x}", since.elapsed());
+    })?;
+    let told: usize = t.told.values().map(Vec::len).sum();
+    tracing::info!(
+        "CAN import: storing ended after {:?}: {} logs read, {} stored, {} already here, {told} told to the engine",
+        since.elapsed(),
+        t.logs,
+        t.imported,
+        t.already
+    );
+    let settled = Instant::now();
+    progress.set(Phase::Settling);
+    let settle_r = settle(e, &p.stop, &t.told, p.settle, progress);
+    progress.set(Phase::Ended);
+    t.pending = settle_r.inspect_err(|x| {
+        tracing::info!("CAN import: run ended while settling after {:?}: {x}", since.elapsed());
+    })?;
+    let pending: u64 = t.pending.values().sum();
+    tracing::info!(
+        "CAN import: settle ended after {:?} ({pending} of its {told} logs not taken by the engine yet)",
+        settled.elapsed()
+    );
+    if pending > 0 {
+        let keys: Vec<&str> = t.pending.keys().map(String::as_str).collect();
+        t.warn(format!(
+            "{pending} of the logs stored are still waiting to be worked on (car keys {}): the server works on them \
+             behind the cars' live logs, so their drives and charges appear later",
+            keys.join(", ")
+        ));
+    }
     token_hints(e, &mut t);
     Ok(report(e, &t, true))
 }
@@ -963,28 +1217,186 @@ mod tests {
     #[test]
     fn the_wait_for_the_engine_ends_when_the_engine_stops() {
         let (e, _dir) = engine_with_queued(MAX_QUEUED + 10);
-        ends_once_the_engine_stops(&e, wait_for_engine);
+        ends_once_the_engine_stops(&e, |e, stop| wait_for_engine(e, stop, WAIT_LIMIT));
         // and on the import's own stop, the engine running
         let (e, _dir) = engine_with_queued(MAX_QUEUED + 10);
         let stop = AtomicBool::new(true);
-        assert!(matches!(wait_for_engine(&e, &stop), Err(CanImportError::Stopped(_))));
+        assert!(matches!(wait_for_engine(&e, &stop, WAIT_LIMIT), Err(CanImportError::Stopped(_))));
         // a short queue is no wait
         let (e, _dir) = engine_with_queued(1);
-        assert!(wait_for_engine(&e, &AtomicBool::new(false)).is_ok());
+        assert!(wait_for_engine(&e, &AtomicBool::new(false), WAIT_LIMIT).is_ok());
     }
 
-    /// The wait at the end of a run (up to half an hour) ends once the engine is stopping.
+    /// An engine that stays busy past the limit: the wait gives up with an error that says so, never loops on.
+    #[test]
+    fn the_wait_for_the_engine_gives_up_after_its_limit() {
+        let (e, _dir) = engine_with_queued(MAX_QUEUED + 10);
+        let t = Instant::now();
+        let r = wait_for_engine(&e, &AtomicBool::new(false), Duration::from_millis(100));
+        assert!(t.elapsed() < Duration::from_secs(5));
+        let Err(err) = r else { panic!("no error") };
+        assert_eq!(error_of(&err).0, "engine_busy");
+        assert!(err.to_string().contains("start it again"), "{err}");
+    }
+
+    /// `names` of `key` told to the engine and not taken yet; answers them as a run's own.
+    fn told(e: &Engine, key: &str, names: &[&str]) -> BTreeMap<String, Vec<String>> {
+        let own: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        crate::lock(&e.inner.told).entry(key.to_string()).or_default().extend(own.iter().cloned());
+        BTreeMap::from([(key.to_string(), own)])
+    }
+
+    /// The wait at the end of a run ends once the engine is stopping.
     #[test]
     fn the_settle_at_the_end_ends_when_the_engine_stops() {
         let (e, _dir) = engine_with_queued(3);
-        ends_once_the_engine_stops(&e, |e, stop| settle(e, stop, Instant::now() + SETTLE));
+        let own = told(&e, "k1", &["a", "b"]);
+        let p = Arc::new(Progress::default());
+        ends_once_the_engine_stops(&e, move |e, stop| settle(e, stop, &own, SETTLE, &p).map(|_| ()));
         let (e, _dir) = engine_with_queued(3);
-        assert!(matches!(settle(&e, &AtomicBool::new(true), Instant::now() + SETTLE), Err(CanImportError::Stopped(_))));
-        // a queue worked through, or the time up, is no error
-        let (e, _dir) = engine_with_queued(0);
-        assert!(settle(&e, &AtomicBool::new(false), Instant::now() + SETTLE).is_ok());
+        let own = told(&e, "k1", &["a"]);
+        let r = settle(&e, &AtomicBool::new(true), &own, SETTLE, &Progress::default());
+        assert!(matches!(r, Err(CanImportError::Stopped(_))));
+    }
+
+    /// The wait at the end is for the run's own logs only: the rest of the engine's work (here never done) is not
+    /// waited for, nothing told is no wait, and logs of its that stand still end it after `idle`, counted.
+    #[test]
+    fn the_settle_at_the_end_waits_for_its_own_logs_only() {
+        let quick = Duration::from_secs(5);
+        // other work never done, nothing of its own: no wait
         let (e, _dir) = engine_with_queued(3);
-        assert!(settle(&e, &AtomicBool::new(false), Instant::now()).is_ok());
+        let t = Instant::now();
+        let left = settle(&e, &AtomicBool::new(false), &BTreeMap::new(), SETTLE, &Progress::default()).unwrap();
+        assert!(left.is_empty() && t.elapsed() < quick);
+        // its own logs taken (another key's, and work never done, left): no wait
+        let own = told(&e, "k1", &["a", "b"]);
+        told(&e, "k2", &["x"]);
+        crate::lock(&e.inner.told).remove("k1");
+        let t = Instant::now();
+        let left = settle(&e, &AtomicBool::new(false), &own, SETTLE, &Progress::default()).unwrap();
+        assert!(left.is_empty() && t.elapsed() < quick, "{left:?}");
+        // its own logs never taken: ended once they stood still for `idle`, and counted
+        let own = told(&e, "k1", &["a", "b"]);
+        let p = Progress::default();
+        let t = Instant::now();
+        let left = settle(&e, &AtomicBool::new(false), &own, Duration::from_millis(200), &p).unwrap();
+        assert!(t.elapsed() >= Duration::from_millis(200) && t.elapsed() < quick);
+        assert_eq!(left, BTreeMap::from([("k1".to_string(), 2)]));
+        assert_eq!(p.pending(), 2);
+        // one taken while it waits: a move, so it waits on (`idle` from then), and ends once the other is taken
+        let (e2, own2) = (e.clone(), own.clone());
+        let waiting = std::thread::spawn(move || {
+            settle(&e2, &AtomicBool::new(false), &own2, Duration::from_millis(600), &Progress::default())
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        e.take_told("k1", "a");
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!waiting.is_finished(), "a log taken is a move: the wait goes on");
+        e.take_told("k1", "b");
+        let left = waiting.join().unwrap().unwrap();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// `n` one-minute logs of car key `key` (a made-up frame each), signed in order by a made-up bridge key, zipped
+    /// as Sentry Six Manager's export is.
+    fn export(key: &str, n: u64) -> Vec<u8> {
+        const T0_MS: u64 = 1_767_225_600_000;
+        let mut signer = synth::Signer::from_seed(b"settle test");
+        let mut z = import::zip::ManagerZip::new(Vec::new());
+        for i in 0..n {
+            let start = T0_MS + i * 60_000;
+            let text = format!("# canbridge v1 app=test\n({}.010000) can0 118#0000000000000000\n", start / 1000);
+            let xz = synth::xz::pack(text.as_bytes(), 1).unwrap();
+            let name = format!("{key}_20260101T00{i:02}00Z_{}.log.xz", i + 1);
+            let side = json!({ "format": "canbridge-candump-xz/1", "start_wall_ms": start,
+                               "end_wall_ms": start + 60_000, "closed_because": "rotate",
+                               "integrity": signer.sign(key, &name, &xz) });
+            z.entry(&format!("{key}/{name}"), &xz).unwrap();
+            z.entry(&format!("{key}/{name}.json"), &serde_json::to_vec(&side).unwrap()).unwrap();
+        }
+        let manifest = json!({ "vehicleKey": key, "logs": [] });
+        z.entry("manifest.json", manifest.to_string().as_bytes()).unwrap();
+        z.finish().unwrap()
+    }
+
+    /// A started engine with work it never finishes (another car's, say: counted as waiting for good).
+    fn busy_engine() -> (Engine, tempfile::TempDir, tokio::runtime::Runtime) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+        let store = ingest::Store::with_limits(data.join("can"), v, 0, 200_000, |_| u64::MAX);
+        let e = Engine::new(db, store, crate::Options::default());
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async { e.start() }).unwrap();
+        e.inner.outstanding_add();
+        (e, dir, rt)
+    }
+
+    /// `run` on a thread of its own, failing the test (not hanging it) when it takes longer than `within`.
+    fn run_within(e: &Engine, zip: Vec<u8>, pass: Pass<'static>, within: Duration) -> Value {
+        let e2 = e.clone();
+        let running = std::thread::spawn(move || run(&e2, std::io::Cursor::new(zip), &pass));
+        let t = Instant::now();
+        while !running.is_finished() {
+            assert!(t.elapsed() < within, "the run still waits after {within:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        running.join().unwrap().unwrap()
+    }
+
+    /// The soak's stuck import: a server that always has other work (16 cars uploading, rebuilds) never reaches an
+    /// empty queue, and the run's wait at the end waited for one (half an hour, again after each restart). It waits
+    /// for its own logs only: done once the engine has taken them, its car named; a run again that stores nothing new
+    /// does not wait at all.
+    #[test]
+    fn a_run_waits_for_its_own_logs_not_for_the_whole_engine() {
+        let (e, dir, _rt) = busy_engine();
+        let key = "abcdef012345";
+        let zip = export(key, 3);
+        let pass = || Pass { store: true, spool: dir.path().join("spool"), ..Pass::default() };
+        let r = run_within(&e, zip.clone(), pass(), Duration::from_secs(20));
+        assert_eq!(r["logs"]["imported"], 3, "{r:#}");
+        assert_eq!(r["logs"]["pending"], 0, "{r:#}");
+        assert_eq!(r["cars"][0]["pending_logs"], 0);
+        let car = e.db().car_for_key(key).unwrap().expect("its car, found before the run ended");
+        assert_eq!(r["cars"][0]["car"], format!("c{car}"), "{r:#}");
+        assert!(e.queued() >= 1, "the other work is still there");
+        let p = pass();
+        let progress = p.progress.clone();
+        let again = run_within(&e, zip, p, Duration::from_secs(5));
+        assert_eq!(again["logs"]["already_here"], 3, "{again:#}");
+        assert_eq!(progress.phase(), Phase::Ended);
+        assert_eq!(progress.stored(), 0);
+        e.stopping();
+    }
+
+    /// Its own logs held in their car's lane (behind live logs that never end, say): the run ends once they stood
+    /// still for [`Pass::settle`], with the logs still waiting counted, not after half an hour.
+    #[test]
+    fn a_run_whose_logs_stand_still_ends_and_says_which_wait() {
+        let (e, dir, _rt) = busy_engine();
+        e.lane_bulk_permits_for_tests(Some(0));
+        let key = "0123456789ab";
+        let pass = Pass {
+            store: true,
+            spool: dir.path().join("spool"),
+            settle: Duration::from_millis(300),
+            ..Pass::default()
+        };
+        let progress = pass.progress.clone();
+        let r = run_within(&e, export(key, 4), pass, Duration::from_secs(20));
+        assert_eq!(r["logs"]["imported"], 4, "{r:#}");
+        assert_eq!(r["logs"]["pending"], 4, "{r:#}");
+        assert_eq!(r["cars"][0]["pending_logs"], 4, "{r:#}");
+        assert!(r["warnings"].to_string().contains("still waiting"), "{r:#}");
+        assert_eq!(progress.stored(), 4);
+        assert_eq!(progress.pending(), 4);
+        e.lane_bulk_permits_for_tests(None);
+        e.stopping();
     }
 
     #[test]

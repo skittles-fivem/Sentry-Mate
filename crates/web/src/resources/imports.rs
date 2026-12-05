@@ -1189,7 +1189,13 @@ fn spawn_check(app: &AppState, id: &str) -> ApiResult<()> {
                     l.reads = 1;
                 }
                 let mut open = im::counted(opener(&app, &id), live.read.clone(), live.stop.clone());
-                let pass = can::Pass { store: false, spool: spool_of(&app, &id), gate: None, stop: live.stop.clone() };
+                let pass = can::Pass {
+                    store: false,
+                    spool: spool_of(&app, &id),
+                    gate: None,
+                    stop: live.stop.clone(),
+                    ..can::Pass::default()
+                };
                 Outcome::Can(can::guarded(|| {
                     open().map_err(can::CanImportError::from).and_then(|r| can::check(&e, r, &pass))
                 }))
@@ -1729,8 +1735,13 @@ fn start_can(app: &AppState, all: &Imports, e: Arc<Engine>, mut j: Job) -> ApiRe
     let (app2, id2, all2) = (app.clone(), j.id.clone(), imports(app)?);
     tokio::task::spawn_blocking(move || {
         let gate = all2.gate.get().cloned();
-        let pass =
-            can::Pass { store: true, spool: spool_of(&app2, &id2), gate: gate.as_ref(), stop: live.stop.clone() };
+        let pass = can::Pass {
+            store: true,
+            spool: spool_of(&app2, &id2),
+            gate: gate.as_ref(),
+            stop: live.stop.clone(),
+            ..can::Pass::default()
+        };
         let mut open = im::counted(opener(&app2, &id2), live.read.clone(), live.stop.clone());
         let r = can::guarded(|| open().map_err(can::CanImportError::from).and_then(|r| can::run(&e, r, &pass)));
         all2.held();

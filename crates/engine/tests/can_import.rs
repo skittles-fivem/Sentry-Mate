@@ -215,7 +215,7 @@ fn kit() -> Kit {
 
 impl Kit {
     fn pass(&self, stop: Arc<AtomicBool>) -> Pass<'static> {
-        Pass { store: true, spool: self.dir.path().join("spool"), gate: None, stop }
+        Pass { store: true, spool: self.dir.path().join("spool"), gate: None, stop, ..Pass::default() }
     }
 }
 

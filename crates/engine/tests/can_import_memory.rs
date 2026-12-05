@@ -90,7 +90,8 @@ fn a_big_export_is_imported_in_bounded_memory() {
         let before = peak().unwrap();
         let (e2, zp, spool) = (e.clone(), zip_path.clone(), dir.path().join("spool"));
         let r = tokio::task::spawn_blocking(move || {
-            let pass = Pass { store: true, spool, gate: None, stop: Arc::new(AtomicBool::new(false)) };
+            let pass =
+                Pass { store: true, spool, gate: None, stop: Arc::new(AtomicBool::new(false)), ..Pass::default() };
             can_import::run(&e2, std::fs::File::open(&zp).unwrap(), &pass)
         })
         .await
