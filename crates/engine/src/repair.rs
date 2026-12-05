@@ -58,12 +58,23 @@ pub struct HeldOut {
     pub to_ms: Option<u64>,
 }
 
+/// Why the imports' kept uploads could not be looked at: not that they hold nothing, so a repair writes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unavailable {
+    /// The web side is going (its server stopping): the repair is left as a stop leaves it, asked for again.
+    Stopping,
+    /// The web side is not there yet (its server starting): left as a stop leaves it, not lost and no failure.
+    Starting,
+    /// The imports can't be read (the imports' folder, a job's file): what their kept uploads hold is not known. A
+    /// failure, said with `why`, until what can't be read is mended.
+    Unreadable { why: String },
+}
+
 /// Reads the imports' kept uploads again (the web side keeps them; the engine does not know where).
 pub trait ImportReplay: Send + Sync {
-    /// The imported drives of `car` the kept uploads give, and what they could not. `None`: the uploads can't be
-    /// looked at now (the web side is going, its server stopping): not that they hold nothing, so a repair writes
-    /// nothing and is asked for again.
-    fn drives(&self, engine: &Engine, car: CarId) -> Option<Replayed>;
+    /// The imported drives of `car` the kept uploads give, and what they could not; `Err`: they can't be looked at
+    /// now ([`Unavailable`]).
+    fn drives(&self, engine: &Engine, car: CarId) -> std::result::Result<Replayed, Unavailable>;
 }
 
 /// Something a repair could not give back.
@@ -365,10 +376,27 @@ impl Engine {
         let replay = lock(&self.inner.replay).clone();
         let replayed = match replay.map(|r| r.drives(self, car)) {
             None => Replayed::default(),
-            Some(Some(r)) => r,
+            Some(Ok(r)) => r,
             // (the web side going, as at the server's stop before the engine is told: as a stop, the table as it was;
             // writing it without the imported rows would say them lost though their uploads are kept)
-            Some(None) => return Err(Self::repair_stopped(db, car, &mut report)),
+            Some(Err(Unavailable::Stopping | Unavailable::Starting)) => {
+                return Err(Self::repair_stopped(db, car, &mut report));
+            }
+            // (the imports can't be read while the server runs: the table as it was, and a failure that says why, in
+            // the report, the job's status and the engine's last error; as a stop, it would be put off for good)
+            Some(Err(Unavailable::Unreadable { .. })) if self.is_stopping() => {
+                return Err(Self::repair_stopped(db, car, &mut report));
+            }
+            Some(Err(Unavailable::Unreadable { why })) => {
+                let said = format!(
+                    "the imports' kept uploads can't be read again ({why}): nothing was moved, the table is as it \
+                     was; mend or discard what can't be read, then ask again"
+                );
+                report.failed = Some(said.clone());
+                report.finished_ms = Some(now_ms());
+                records::put(db, NS, &report_key(car), &report)?;
+                return Err(crate::Error::Other(format!("car {car}: its drives table is damaged and {said}")));
+            }
         };
         let others: Vec<CarId> =
             crate::rehome::car_ids(self).unwrap_or_default().into_iter().filter(|c| *c != car).collect();

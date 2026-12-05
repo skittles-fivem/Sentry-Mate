@@ -467,6 +467,11 @@ fn load(app: &AppState, all: &Imports) -> ApiResult<()> {
         let mut unreadable = Vec::new();
         for d in rd {
             let d = d.map_err(|e| ApiError::server(format!("the imports' folder: {e}")))?;
+            // (only a folder is an import: a file beside them, a desktop's own `.DS_Store`, `Thumbs.db` or `._name`,
+            // is none, and no import whose job can't be read)
+            if !d.file_type().map_err(|e| ApiError::server(format!("the imports' folder: {e}")))?.is_dir() {
+                continue;
+            }
             let id = d.file_name().to_string_lossy().into_owned();
             let raw = match app.vault.read_file(&d.path().join("job"), &label(&id, "job")) {
                 Ok(Some(raw)) => raw,
@@ -2270,8 +2275,9 @@ pub(crate) fn views_now(app: &AppState) -> Vec<(String, Value)> {
 /// car, nothing stored (see [`engine::repair`]). Register it with [`Engine::set_import_replay`] at the server's start.
 /// It holds the state weakly: the state holds the engine (its cars), and the engine holds this, so a strong hold would
 /// keep both (and their open files) for good once the server started again; with the state gone it can't look
-/// (`None`: a repair then writes nothing, as at a stop). The same when the imports' jobs can't all be read (the
-/// imports' folder, a job's file): what the kept uploads hold is not known then either.
+/// ([`engine::repair::Unavailable::Stopping`]: a repair then writes nothing, as at a stop). When the imports' jobs
+/// can't all be read (the imports' folder, a job's file), what the kept uploads hold is not known either
+/// ([`engine::repair::Unavailable::Unreadable`]: the repair fails and says what can't be read).
 pub fn replay(app: &AppState) -> Arc<dyn engine::repair::ImportReplay> {
     Arc::new(Replay { app: app.downgrade() })
 }
@@ -2313,26 +2319,28 @@ impl Replay {
 }
 
 impl engine::repair::ImportReplay for Replay {
-    fn drives(&self, e: &Engine, car: model::CarId) -> Option<engine::repair::Replayed> {
-        use engine::repair::{Gone, HeldOut};
+    fn drives(&self, e: &Engine, car: model::CarId) -> Result<engine::repair::Replayed, engine::repair::Unavailable> {
+        use engine::repair::{Gone, HeldOut, Unavailable};
         let mut out = engine::repair::Replayed::default();
-        let app = &self.app.upgrade()?;
+        let app = &self.app.upgrade().ok_or(Unavailable::Stopping)?;
         // (the imports not known, or a job of one that can't be read: what their kept uploads hold is not known, so
-        // `None`, as with the state gone. An empty answer would have a repair write the table without their rows and
-        // say them lost, "no kept upload holds them")
-        let all = imports(app).ok()?;
+        // said so, with what can't be read. An empty answer would have a repair write the table without their rows
+        // and say them lost, "no kept upload holds them")
+        let unreadable = |why: String| {
+            tracing::warn!("a repair can't look at the imports' kept uploads: {why}");
+            Unavailable::Unreadable { why }
+        };
+        let all = imports(app).map_err(|e| unreadable(format!("the imports are not known: {}", e.message)))?;
         if let Err(e) = load(app, &all) {
-            tracing::warn!("a repair can't look at the imports' kept uploads: {}", e.message);
-            return None;
+            return Err(unreadable(e.message));
         }
         let mut jobs: Vec<Job> = {
             let st = all.lock();
             if !st.unreadable.is_empty() {
-                tracing::warn!(
-                    "a repair can't look at the imports' kept uploads: the job of {} can't be read",
+                return Err(unreadable(format!(
+                    "the job of the import {} can't be read (web/imports/<id>/job)",
                     st.unreadable.join(", ")
-                );
-                return None;
+                )));
             }
             st.jobs.values().filter(|j| j.status == "done" && !j.is_can()).cloned().collect()
         };
@@ -2394,7 +2402,7 @@ impl engine::repair::ImportReplay for Replay {
             sets.push(kept);
         }
         out.drives = newest_wins(sets);
-        Some(out)
+        Ok(out)
     }
 }
 

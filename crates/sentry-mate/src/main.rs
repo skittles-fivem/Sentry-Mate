@@ -3806,7 +3806,7 @@ mod tests {
 
     /// A plain stop (the server's end) with the engine's own work that writes the data folder held past the engine's
     /// stopping: a drives repair under way then still reads the imports' kept uploads through the web side's state
-    /// (the import replay gives `Some`), as the state is let go only once the engine's stop has run.
+    /// (the import replay gives `Ok`), as the state is let go only once the engine's stop has run.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_plain_stop_keeps_the_web_state_for_a_drives_repair_until_the_engine_is_stopping() {
         let dir = tempfile::tempdir().unwrap();
@@ -3834,7 +3834,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(800)).await;
             assert_eq!(e2.writers_running(), 1, "the held work ended");
             let e3 = e2.clone();
-            tokio::task::spawn_blocking(move || r2.drives(&e3, 1).is_some()).await.unwrap()
+            tokio::task::spawn_blocking(move || r2.drives(&e3, 1).is_ok()).await.unwrap()
         };
         let ((_, lingering), seen) = tokio::join!(inst.side.stop(Duration::from_secs(4), IMPORTS_STOP), probe);
         assert!(seen, "a drives repair once the engine was stopping found the web side's state gone");

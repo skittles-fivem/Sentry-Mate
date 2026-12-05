@@ -1991,8 +1991,17 @@ struct Kept {
 }
 
 impl engine::repair::ImportReplay for Kept {
-    fn drives(&self, _: &Engine, _: u32) -> Option<engine::repair::Replayed> {
-        Some(engine::repair::Replayed { drives: self.drives.clone(), gone: self.gone.clone(), held_out: Vec::new() })
+    fn drives(&self, _: &Engine, _: u32) -> Result<engine::repair::Replayed, engine::repair::Unavailable> {
+        Ok(engine::repair::Replayed { drives: self.drives.clone(), gone: self.gone.clone(), held_out: Vec::new() })
+    }
+}
+
+/// Imports whose jobs can't be read: why.
+struct CantRead(String);
+
+impl engine::repair::ImportReplay for CantRead {
+    fn drives(&self, _: &Engine, _: u32) -> Result<engine::repair::Replayed, engine::repair::Unavailable> {
+        Err(engine::repair::Unavailable::Unreadable { why: self.0.clone() })
     }
 }
 
@@ -2341,9 +2350,9 @@ struct Watching {
 }
 
 impl engine::repair::ImportReplay for Watching {
-    fn drives(&self, _: &Engine, _: u32) -> Option<engine::repair::Replayed> {
+    fn drives(&self, _: &Engine, _: u32) -> Result<engine::repair::Replayed, engine::repair::Unavailable> {
         self.saw_it_in_place.store(self.table.exists(), std::sync::atomic::Ordering::SeqCst);
-        Some(engine::repair::Replayed { drives: self.drives.clone(), ..Default::default() })
+        Ok(engine::repair::Replayed { drives: self.drives.clone(), ..Default::default() })
     }
 }
 
@@ -2417,6 +2426,44 @@ fn a_repair_no_rebuild_follows_is_ended_and_says_so() {
         assert!(r.finished_ms.is_some(), "{r:#?}");
         assert!(r.notes.iter().any(|n| n.contains("did not end")), "{:?}", r.notes);
         assert!(!r.lost.iter().any(|l| l.what == "drives made from logs" && !l.why.contains("did not end")), "{r:#?}");
+    });
+}
+
+/// A damaged drives table and imports whose jobs can't be read (one job's file damaged), the server running: a repair
+/// asked for, and a rebuild that meets the damage, each fail and say which imports can't be read (in the report, the
+/// job's status and the engine's last error), never that the server stopped, and the table stays as it was.
+#[test]
+fn a_repair_whose_imports_cant_be_read_fails_and_says_why_rather_than_stopped() {
+    let rt = rt();
+    rt.block_on(async {
+        let fx = fixture(0).await;
+        cut_in_half(&fx.file("drives.snap"));
+        let cut = std::fs::read(fx.file("drives.snap")).unwrap();
+        let why = "the job of the import made-up-import-7 can't be read";
+        let e = restart(&fx, None);
+        e.set_import_replay(Arc::new(CantRead(why.into())));
+        e.idle().await;
+        let car = fx.car;
+        let r = tokio::task::block_in_place(|| e.repair_drives_table(car));
+        let err = r.expect_err("the repair wrote the table").to_string();
+        assert!(err.contains("made-up-import-7") && !err.contains("stopping"), "{err}");
+        assert_eq!(std::fs::read(fx.file("drives.snap")).unwrap(), cut, "the table is not as it was");
+        let report = e.repair_report(car).unwrap().expect("a report");
+        let failed = report.failed.clone().unwrap_or_default();
+        assert!(failed.contains("made-up-import-7") && !failed.contains("stopped"), "{report:#?}");
+        assert!(report.finished_ms.is_some() && report.lost.is_empty(), "{report:#?}");
+
+        // a rebuild of the car meets the damage: it fails, and says why
+        let before = e.stats().failures;
+        let job = e.rebuild(Scope::car(car)).unwrap();
+        e.idle().await;
+        let done = e.job(job.id).unwrap();
+        assert_eq!(done.status, engine::JobStatus::Failed, "{done:?}");
+        assert!(done.error.as_deref().is_some_and(|x| x.contains("made-up-import-7")), "{done:?}");
+        let stats = e.stats();
+        assert!(stats.failures > before, "not counted as a failure: {:?}", stats.last_error);
+        assert!(stats.last_error.as_deref().is_some_and(|x| x.contains("made-up-import-7")), "{:?}", stats.last_error);
+        assert_eq!(std::fs::read(fx.file("drives.snap")).unwrap(), cut, "the table is not as it was");
     });
 }
 
