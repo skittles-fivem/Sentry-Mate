@@ -1757,6 +1757,29 @@ fn a_car_moving_long_after_an_input_said_charging_or_park_is_driving_everywhere(
     });
 }
 
+/// An input says charging, then a minute on (the charge not two minutes old) that the car is in D at 40 km/h: the car
+/// is driving, and no reader (MQTT's charging topic among them) still says it charges.
+#[test]
+fn a_car_put_in_drive_after_a_charge_is_driving_and_charging_no_more() {
+    rt().block_on(async {
+        let k = kit();
+        let car = api_car(&k);
+        let t0 = wall_ms() / 1000 * 1000 - 5 * 60_000;
+        let feed = |t_ms, s: Sample| {
+            k.engine.feed_points(Input::TeslaApi, car, vec![Sample { t_ms, ..s }], Vec::new());
+        };
+        feed(t0, Sample { charging: Some(true), charge_power_kw: Some(7.0), soc: Some(60.0), ..Sample::default() });
+        k.engine.idle().await;
+        feed(t0 + 60_000, Sample { gear: Some(Gear::D), speed_kmh: Some(40.0), ..Sample::default() });
+        k.engine.idle().await;
+        assert_eq!(doing_everywhere(&k, car), driving_everywhere());
+        let stored = k.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+        assert!(stored.driving && stored.sample.charging != Some(true), "{:?}", stored.sample);
+        let topics = mqtt_topics(&stored);
+        assert_ne!(topics.get("charging").map(String::as_str), Some("true"), "{topics:?}");
+    });
+}
+
 /// An input's P (or charge) more than two minutes older than another input's speed of 1 mph (TeslaFi's whole mph, a
 /// speed carried with a new time) still holds the car still: parked (or charging), not driving, on every reader.
 #[test]

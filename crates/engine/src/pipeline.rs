@@ -1169,6 +1169,10 @@ impl Engine {
             if charging.is_none() && merged.charging == Some(true) {
                 merged.charging = None;
                 overruled("charging", "speed_kmh", &mut at, &mut from);
+            } else if merged.charging == Some(true) && at.get("gear").is_some_and(|g| at.get("charging") <= Some(g)) {
+                // (driving with a charge said: in D, R or N) a charge no newer than that gear is over
+                merged.charging = None;
+                overruled("charging", "gear", &mut at, &mut from);
             }
         }
         // the newest word on charging: a value that old charge left must not look current
