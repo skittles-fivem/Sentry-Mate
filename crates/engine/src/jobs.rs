@@ -830,6 +830,9 @@ impl Engine {
         let mut unreadable = Vec::new();
         let mut bytes = 0;
         for d in records::meta(db, car)?.days {
+            // (the engine stopping ends it before each day: a day's logs read whole to learn which use the GPS frame
+            // took long, and what was learned is stored a day at a time; the change stays noted for the next start)
+            self.stop_point()?;
             let rec = records::day(db, car, d)?;
             let mut learned = Vec::new();
             for (name, e) in &rec.logs {
