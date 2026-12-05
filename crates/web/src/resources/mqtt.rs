@@ -837,6 +837,9 @@ async fn network(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value
 struct FromStore {
     range_estimated_km: Option<f64>,
     since_ms: Option<u64>,
+    /// The state published with it ([`mqtt::render::car_state`]): since when is carried on only while the car is in
+    /// that state still (a car that parked since was not parked since its drive began).
+    state: &'static str,
 }
 
 /// The car's Now to publish, `reads` saying which of what its history gives a read of its store could not give (long
@@ -849,11 +852,15 @@ fn from_store_kept(now: &mut model::Now, reads: HeldReads, last: Option<FromStor
         if reads.range_unread {
             now.range_estimated_km = now.range_estimated_km.or(last.range_estimated_km);
         }
-        if reads.since_unread {
+        if reads.since_unread && last.state == mqtt::render::car_state(now) {
             now.since_ms = now.since_ms.or(last.since_ms);
         }
     }
-    FromStore { range_estimated_km: now.range_estimated_km, since_ms: now.since_ms }
+    FromStore {
+        range_estimated_km: now.range_estimated_km,
+        since_ms: now.since_ms,
+        state: mqtt::render::car_state(now),
+    }
 }
 
 /// Publishes one car's newest values (read off the async threads, never waiting long for its store:
@@ -1212,7 +1219,9 @@ mod tests {
     /// for a reason of its own goes out as none, held or not; once the store answers, what it gives goes out.
     #[test]
     fn what_the_store_gives_is_published_as_before_while_it_is_held() {
-        let last = FromStore { range_estimated_km: Some(321.0), since_ms: Some(1_800_000_000_000) };
+        // (a blank Now: in no state known, as published)
+        let last = FromStore { range_estimated_km: Some(321.0), since_ms: Some(1_800_000_000_000), state: "unknown" };
+        let none = FromStore { state: "unknown", ..FromStore::default() };
         let blank = || model::Now { car: 1, at_ms: 1_800_000_060_000, ..model::Now::default() };
         let unread = HeldReads { kept: true, range_unread: true, since_unread: true };
         // held: the reads gave nothing, the values last published stand
@@ -1226,7 +1235,7 @@ mod tests {
         // since when read: none goes out, the old estimate is not carried on
         let mut n = blank();
         let reads = HeldReads { kept: true, range_unread: false, since_unread: false };
-        assert_eq!(from_store_kept(&mut n, reads, Some(last)), FromStore::default());
+        assert_eq!(from_store_kept(&mut n, reads, Some(last)), none);
         assert_eq!((n.range_estimated_km, n.since_ms), (None, None));
         // held, only since when unread: only it carried on
         let mut n = blank();
@@ -1234,10 +1243,27 @@ mod tests {
         assert_eq!(from_store_kept(&mut n, reads, Some(last)), FromStore { range_estimated_km: None, ..last });
         // not held: what the store gives, nothing (a car with too few drives for an estimate) included
         let mut n = blank();
-        assert_eq!(from_store_kept(&mut n, HeldReads::default(), Some(last)), FromStore::default());
+        assert_eq!(from_store_kept(&mut n, HeldReads::default(), Some(last)), none);
         assert_eq!(n.range_estimated_km, None);
         // held, nothing published before: nothing
         let mut n = blank();
-        assert_eq!(from_store_kept(&mut n, unread, None), FromStore::default());
+        assert_eq!(from_store_kept(&mut n, unread, None), none);
+        // held through a change of state: published driving since the drive began, then the car parks (since when
+        // unknown, the store's word of another state): since when is not carried on to the new state, the range
+        // estimate is
+        let drove = FromStore { state: "driving", ..last };
+        let parked = || model::Now { state: Some(model::State::Online), ..blank() };
+        let mut n = parked();
+        let kept = from_store_kept(&mut n, unread, Some(drove));
+        assert_eq!(kept, FromStore { since_ms: None, state: "online", ..last });
+        assert_eq!((n.range_estimated_km, n.since_ms), (last.range_estimated_km, None));
+        // the next publish, still held and parked: still unknown, never the drive's start
+        let mut n = parked();
+        assert_eq!(from_store_kept(&mut n, unread, Some(kept)).since_ms, None);
+        // and a since when the store gave of the parked state, still held after: carried on while parked
+        let mut n = model::Now { since_ms: Some(1_800_000_050_000), ..parked() };
+        let read = from_store_kept(&mut n, HeldReads::default(), Some(kept));
+        let mut n = parked();
+        assert_eq!(from_store_kept(&mut n, unread, Some(read)).since_ms, Some(1_800_000_050_000));
     }
 }

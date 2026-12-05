@@ -593,12 +593,18 @@ impl Engine {
             let stream = Stream::from(input);
             let old = db.read_points::<Sample>(car, stream, x, y)?;
             db.write_points(car, stream, x, y, &merge_points(old, &samples))?;
-            // (the newest fix an API stored, known should a merge not be able to read the store's)
-            self.inner.live.note_api_fix(car, crate::live_gps::newest_fix_in(&samples, input), true);
         }
+        // (the newest fix an API stored, known should a merge not be able to read the store's: noted once the store
+        // finds it, the input's newest time in its small records put down, never before: a merge reading the store's
+        // newest fix in between reads around the time before, and its read, made after the note, would step the fix
+        // known back to an older one, or to none for an input's first data)
+        let stored_fix = crate::live_gps::newest_fix_in(&samples, input);
         let mut meta = records::meta(db, car)?;
         // (SMO is not an API input: its data never comes this way)
-        let Some(track) = meta.api_track(input) else { return Ok(()) };
+        let Some(track) = meta.api_track(input) else {
+            self.inner.live.note_api_fix(car, stored_fix, true);
+            return Ok(());
+        };
         for sp in &spans {
             let mut d = records::day_of(sp.start_ms);
             while d <= records::day_of(sp.end_ms - 1) {
@@ -617,6 +623,7 @@ impl Engine {
         meta.first_ms = Some(meta.first_ms.map_or(a, |f| f.min(a)));
         meta.newest_ms = Some(meta.newest_ms.map_or(b, |n| n.max(b)));
         records::put_meta(db, car, &meta)?;
+        self.inner.live.note_api_fix(car, stored_fix, true);
         records::note_api_stored(db, car, (a, b))?;
         if !c.inputs.contains(input) {
             let _record = lock(&self.inner.car_record);
