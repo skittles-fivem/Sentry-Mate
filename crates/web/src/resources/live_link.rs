@@ -68,22 +68,21 @@ impl<T: Clone + Serialize + DeserializeOwned> Sealed<T> {
         self.mem.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Every item (read from the file the first time). Blocking.
+    /// Every item (read from the file the first time, with no lock held: a save meanwhile sets the list, and that list
+    /// is then taken, not the one read). Blocking.
     fn all(&self, vault: &Vault) -> ApiResult<Vec<T>> {
-        let mut m = self.mem();
-        if let Some(l) = &*m {
+        if let Some(l) = &*self.mem() {
             return Ok(l.clone());
         }
         let l: Vec<T> = match vault.read_file(&self.path, self.label)? {
             None => Vec::new(),
             Some(raw) => serde_json::from_slice(&raw).map_err(|e| ApiError::server(format!("{}: {e}", self.label)))?,
         };
-        *m = Some(l.clone());
-        Ok(l)
+        Ok(self.mem().get_or_insert(l).clone())
     }
 
+    /// Writes the list, then keeps it (the lock only for that). The caller saves one at a time.
     fn save(&self, vault: &Vault, items: Vec<T>) -> ApiResult<()> {
-        let mut m = self.mem();
         if items.is_empty() {
             match std::fs::remove_file(&self.path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
@@ -92,7 +91,7 @@ impl<T: Clone + Serialize + DeserializeOwned> Sealed<T> {
         } else {
             vault.write_file(&self.path, self.label, &serde_json::to_vec(&items)?)?;
         }
-        *m = Some(items);
+        *self.mem() = Some(items);
         Ok(())
     }
 }
@@ -103,8 +102,14 @@ pub struct LiveStreams {
     vault: Arc<Vault>,
     stream_file: Sealed<On>,
     /// The cars whose stream is on, as the file says (read with it, set with each save): what a stream's frames are
-    /// checked against, at every batch, without going through the file's list.
+    /// checked against, at every batch, without going through the file's list. Never held across the file's IO.
     on: std::sync::RwLock<Option<Arc<std::collections::HashSet<String>>>>,
+    /// Saves one at a time: held across the file's write, and the set swapped under it after, so an older save never
+    /// leaves the set (or the file) holding its list over a newer one. A stream's frames never take it.
+    saving: Mutex<()>,
+    /// (tests: run inside a save, before the file is written)
+    #[cfg(test)]
+    before_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl LiveStreams {
@@ -113,6 +118,9 @@ impl LiveStreams {
             vault,
             stream_file: Sealed::new(dir.join(STREAMS_FILE), STREAMS_LABEL),
             on: std::sync::RwLock::new(None),
+            saving: Mutex::new(()),
+            #[cfg(test)]
+            before_write: Mutex::new(None),
         }
     }
 
@@ -123,28 +131,28 @@ impl LiveStreams {
 
     fn save(&self, items: Vec<On>) -> ApiResult<()> {
         let set: std::collections::HashSet<String> = items.iter().map(|o| o.car.clone()).collect();
-        // (the set changes with the file under one lock, taken before the file's: two saves at once, or a first
-        // batch of frames beside a save, never leave it holding the older list)
-        let mut on = self.on.write().unwrap_or_else(|e| e.into_inner());
+        let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        if let Some(f) = self.before_write.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            f();
+        }
         self.stream_file.save(&self.vault, items)?;
-        *on = Some(Arc::new(set));
+        // (the set only once the file has it, briefly: a stream's frames read it meanwhile as it was)
+        *self.on.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(set));
         Ok(())
     }
 
-    /// Whether the car's live stream is on (not when its file can't be read). Blocking the first time only.
+    /// Whether the car's live stream is on (not when its file can't be read). Blocking the first time only, and then
+    /// with no lock held across the file's read: a save meanwhile sets the set after its file, and a set read before
+    /// it never replaces the saved one.
     fn stream_on(&self, car: &str) -> bool {
         if let Some(set) = self.on.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return set.contains(car);
         }
-        let mut on = self.on.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(set) = on.as_ref() {
-            return set.contains(car);
-        }
         let Ok(streams) = self.streams() else { return false };
         let set: std::collections::HashSet<String> = streams.into_iter().map(|o| o.car).collect();
-        let is_on = set.contains(car);
-        *on = Some(Arc::new(set));
-        is_on
+        let mut on = self.on.write().unwrap_or_else(|e| e.into_inner());
+        on.get_or_insert_with(|| Arc::new(set)).contains(car)
     }
 }
 
@@ -392,4 +400,50 @@ impl LiveSink for Sink {
 /// The sink the upload port's live stream hands its frames to.
 pub fn sink(app: &AppState) -> Arc<dyn LiveSink> {
     Arc::new(Sink { app: app.clone() })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod save_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn on(car: &str) -> On {
+        On { car: car.into(), since_ms: 1_790_000_000_000, by: "alex".into(), overview: false }
+    }
+
+    /// A stream's frames are checked against the cars whose stream is on at once while a save writes the file (by the
+    /// set before it), the set read first or not; once saved, the saved set, never one read meanwhile.
+    #[test]
+    fn a_streams_frames_are_checked_without_waiting_for_a_save_of_the_file() {
+        for cold in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            std::fs::create_dir_all(&data).unwrap();
+            let (v, _) = Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+            let v = Arc::new(v);
+            let ls = Arc::new(LiveStreams::open(&data, v.clone()));
+            ls.save(vec![on("c1")]).unwrap();
+            // (cold: the file not read yet)
+            let ls = if cold { Arc::new(LiveStreams::open(&data, v)) } else { ls };
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            *ls.before_write.lock().unwrap() = Some(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                let _ = go_rx.recv_timeout(Duration::from_secs(10));
+            }));
+            let ls2 = ls.clone();
+            let saver = std::thread::spawn(move || ls2.save(vec![on("c1"), on("c2")]));
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let ls3 = ls.clone();
+            std::thread::spawn(move || tx.send((ls3.stream_on("c1"), ls3.stream_on("c2"))).unwrap());
+            let got = rx.recv_timeout(Duration::from_secs(2));
+            go_tx.send(()).unwrap();
+            saver.join().unwrap().unwrap();
+            assert_eq!(got.ok(), Some((true, false)), "during the save (cold: {cold})");
+            assert!(ls.stream_on("c2"), "after the save (cold: {cold})");
+        }
+    }
 }
