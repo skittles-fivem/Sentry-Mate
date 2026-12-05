@@ -49,6 +49,9 @@ pub const RECENT_MS: u64 = 36 * 3_600_000;
 const EVENTS_WAIT: Duration = Duration::from_secs(60);
 /// Event keys remembered per car (twice the most one look gives), so none is sent twice.
 const SENT_PER_CAR: usize = 2 * engine::query::published::MAX_EVENTS;
+/// A car published with values its store could not give (long work held it: what reads of it gave before, or
+/// nothing) is published again this long after, until the store gives them.
+const AGAIN: Duration = Duration::from_secs(1);
 
 /// The MQTT setting as stored: the crate's settings, and what only the pages use.
 #[derive(Clone, Serialize, Deserialize)]
@@ -603,6 +606,16 @@ fn car_now(e: &Engine, car: CarId) -> ApiResult<Option<model::Now>> {
     }
 }
 
+/// [`car_now`] as the publisher reads it, one car after the other: its reads of the car's store never wait long for
+/// work that holds it ([`engine::query::now::published_now_live`]). Also whether a read gave what it gave before, or
+/// nothing: the car is published again a moment later ([`AGAIN`]).
+fn car_now_live(e: &Engine, car: CarId) -> ApiResult<(Option<model::Now>, bool)> {
+    match engine::query::now::published_now_live(e, car) {
+        Err(engine::query::QueryError::NoSuchCar) => Ok((None, false)),
+        r => r.map_err(db_err("reading a car")),
+    }
+}
+
 fn car_info(e: &Engine, car: CarId) -> ApiResult<Option<mqtt::CarInfo>> {
     Ok(e.db().car(car).map_err(db_err("reading a car"))?.map(|c| mqtt::CarInfo::of(&c)))
 }
@@ -817,27 +830,69 @@ async fn network(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value
 
 // ---- publishing
 
-/// Publishes one car's newest values (read off the async threads).
-async fn publish_car(e: &Engine, m: &Arc<mqtt::Mqtt>, car: CarId, no_place: &Arc<str>) {
+/// Publishes one car's newest values (read off the async threads, never waiting long for its store:
+/// [`car_now_live`]); whether they are to be published again a moment later (the store was held).
+async fn publish_car(e: &Engine, m: &Arc<mqtt::Mqtt>, car: CarId, no_place: &Arc<str>) -> bool {
     let (e, m, no_place) = (e.clone(), m.clone(), no_place.clone());
-    let r = tokio::task::spawn_blocking(move || -> ApiResult<()> {
-        let (Some(now), Some(info)) = (car_now(&e, car)?, car_info(&e, car)?) else { return Ok(()) };
+    let r = tokio::task::spawn_blocking(move || -> ApiResult<bool> {
+        let (now, kept) = car_now_live(&e, car)?;
+        let (Some(now), Some(info)) = (now, car_info(&e, car)?) else { return Ok(false) };
         let place = place_name(&e, &now, &no_place);
         m.publish_now(&info, &model::Now { car, ..now }, place.as_deref());
-        Ok(())
+        Ok(kept)
     })
     .await;
-    if let Ok(Err(err)) = r {
-        tracing::debug!("MQTT: car {car} not published: {}", err.message);
+    match r {
+        Ok(Ok(kept)) => kept,
+        Ok(Err(err)) => {
+            tracing::debug!("MQTT: car {car} not published: {}", err.message);
+            false
+        }
+        Err(_) => false,
     }
 }
 
-async fn publish_all(e: &Engine, m: &Arc<mqtt::Mqtt>, no_place: &Arc<str>) {
+/// The cars to publish and when (each car once however many of its Nows came meanwhile, so one whose publishing
+/// waits never has its Nows pile up behind it).
+#[derive(Default)]
+struct Due(std::collections::BTreeMap<CarId, tokio::time::Instant>);
+
+impl Due {
+    /// `car` published at `at`, or sooner as it was due already.
+    fn add(&mut self, car: CarId, at: tokio::time::Instant) {
+        let t = self.0.entry(car).or_insert(at);
+        *t = (*t).min(at);
+    }
+
+    /// When the next car is due (far off while none is).
+    fn next(&self) -> tokio::time::Instant {
+        self.0.values().min().copied().unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3_600))
+    }
+
+    /// The cars due by now, taken off.
+    fn take_due(&mut self) -> Vec<CarId> {
+        let now = tokio::time::Instant::now();
+        let due: Vec<CarId> = self.0.iter().filter(|(_, t)| **t <= now).map(|(c, _)| *c).collect();
+        for c in &due {
+            self.0.remove(c);
+        }
+        due
+    }
+}
+
+/// Publishes `car`, again a moment later should its store have been held.
+async fn publish_car_due(e: &Engine, m: &Arc<mqtt::Mqtt>, car: CarId, no_place: &Arc<str>, due: &mut Due) {
+    if publish_car(e, m, car, no_place).await {
+        due.add(car, tokio::time::Instant::now() + AGAIN);
+    }
+}
+
+async fn publish_all(e: &Engine, m: &Arc<mqtt::Mqtt>, no_place: &Arc<str>, due: &mut Due) {
     let e2 = e.clone();
     let cars =
         tokio::task::spawn_blocking(move || engine::query::all_cars(&e2).unwrap_or_default()).await.unwrap_or_default();
     for car in cars {
-        publish_car(e, m, car, no_place).await;
+        publish_car_due(e, m, car, no_place, due).await;
     }
 }
 
@@ -990,10 +1045,13 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
             // (a late upload goes log by log: only its final rows go out)
             let mut dirty: std::collections::BTreeSet<CarId> = std::collections::BTreeSet::new();
             let mut dirty_since = std::time::Instant::now();
+            // cars whose stored Now changed (or that changed in the fleet), published in turn: each once however many
+            // of its Nows came while others were published
+            let mut due = Due::default();
             if let Some(m) = &running {
                 prev = Some(stored.settings.clone());
                 tracing::info!("MQTT publishing to {}", m.stats().broker);
-                publish_all(&e, m, &no_place).await;
+                publish_all(&e, m, &no_place, &mut due).await;
                 let now = app.now();
                 for car in cars_of(&e).await {
                     publish_events(&e, m, car, &mut sent, now, true).await;
@@ -1020,17 +1078,24 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
                             }
                         }
                     }
+                    () = tokio::time::sleep_until(due.next()), if running.is_some() && !due.0.is_empty() => {
+                        if let Some(m) = &running {
+                            for car in due.take_due() {
+                                publish_car_due(&e, m, car, &no_place, &mut due).await;
+                            }
+                        }
+                    }
                     ev = rx.recv() => {
                         let Some(m) = &running else {
                             if matches!(ev, Err(tokio::sync::broadcast::error::RecvError::Closed)) { return }
                             continue;
                         };
                         match ev {
-                            // (MQTT publishes the stored Now: a Now of the Overview's live values alone changes
-                            // nothing it publishes)
+                            // (MQTT publishes the stored Now: a Now of the Overview's live values alone, or one sent
+                            // again while the car's store is held, changes nothing it publishes)
                             Ok(ev @ engine::Event::Now { .. }) => {
                                 if let Some(car) = ev.stored_now_of() {
-                                    publish_car(&e, m, car, &no_place).await;
+                                    due.add(car, tokio::time::Instant::now());
                                 }
                             }
                             Ok(engine::Event::Rows { car, kinds, .. }) if kinds.iter().any(|k| *k == "drives" || *k == "charges") => {
@@ -1046,11 +1111,14 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
                                 }
                             }
                             // (the engine sends no `removed` yet: no car can be deleted)
-                            Ok(engine::Event::Fleet { car, change: "removed", .. }) => m.forget_car(car),
-                            Ok(engine::Event::Fleet { car, .. }) => publish_car(&e, m, car, &no_place).await,
+                            Ok(engine::Event::Fleet { car, change: "removed", .. }) => {
+                                due.0.remove(&car);
+                                m.forget_car(car);
+                            }
+                            Ok(engine::Event::Fleet { car, .. }) => due.add(car, tokio::time::Instant::now()),
                             Ok(_) => {}
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                publish_all(&e, m, &no_place).await;
+                                publish_all(&e, m, &no_place, &mut due).await;
                                 if dirty.is_empty() {
                                     dirty_since = std::time::Instant::now();
                                 }

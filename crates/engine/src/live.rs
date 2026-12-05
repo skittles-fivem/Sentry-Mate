@@ -195,6 +195,9 @@ struct CarQueue {
     send: bool,
     sending: bool,
     send_since: Option<u64>,
+    /// The sends asked for so far ([`Engine::live_send`]): a send none was asked for since the last is the car's
+    /// thread's own, of the same Now again ([`car_sends`]).
+    asked: u64,
 }
 
 impl CarQueue {
@@ -820,6 +823,7 @@ impl Engine {
             let mut q = lock(&self.inner.live.queue);
             let c = q.cars.entry(car).or_default();
             c.send = true;
+            c.asked = c.asked.wrapping_add(1);
             if c.sending {
                 return;
             }
@@ -839,7 +843,13 @@ impl Engine {
 
     /// Sends the car's Now on the live stream (it counts as the throttle's last send), its reads of the car's store
     /// not waiting long ([`live_reads`]): whether a read gave what it gave before (the store held by other work).
-    fn live_emit(&self, car: CarId) -> bool {
+    ///
+    /// `again`: no send was asked for since the last, this one is only that Now again, made once the store may
+    /// answer. Made with what reads of the held store gave before all the same, nothing stored changed since the
+    /// last: it goes out as such ([`crate::Event::Now`]'s `again`), so MQTT does not publish it again (its own reads
+    /// of the store would wait for the hold too) nor is a new time the car's state word changes at worked out from
+    /// the old spans.
+    fn live_emit(&self, car: CarId, again: bool) -> bool {
         if self.inner.events.receiver_count() == 0 {
             return false;
         }
@@ -847,7 +857,7 @@ impl Engine {
             n.last_ms = Some((self.inner.opts.clock)());
             n.held = false;
         }
-        let ((), kept) = live_reads(|| self.emit_now(car));
+        let ((), kept) = live_reads(|| self.emit_now_with(car, || again && KEPT_USED.get()));
         kept
     }
 }
@@ -966,11 +976,13 @@ fn car_sends(weak: &Weak<Inner>, car: CarId) {
         }
     }
     let _sending = Sending(weak, car);
+    // (the sends asked for as of the last one made: none asked for since, the next is the same Now again)
+    let mut asked = None;
     loop {
         let Some(inner) = weak.upgrade() else { return };
         let e = Engine { inner, view_zone: None };
         let began = crate::now_ms();
-        {
+        let again = {
             let mut q = lock(&e.inner.live.queue);
             let Some(c) = q.cars.get_mut(&car) else { return };
             if !c.send || e.is_stopping() {
@@ -983,14 +995,15 @@ fn car_sends(weak: &Weak<Inner>, car: CarId) {
             }
             c.send = false;
             c.send_since = Some(began);
-        }
+            asked.replace(c.asked) == Some(c.asked)
+        };
         let mut kept = false;
         run_piece(&e, || {
             let hook = lock(&e.inner.live.send_hook).clone();
             if let Some(h) = hook {
                 h(&e, car);
             }
-            kept = e.live_emit(car);
+            kept = e.live_emit(car, again);
             Ok(())
         });
         let took = crate::now_ms().saturating_sub(began);

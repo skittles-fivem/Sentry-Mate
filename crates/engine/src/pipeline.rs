@@ -1495,6 +1495,12 @@ impl Engine {
         };
         let db = &self.inner.db;
         let p = &self.inner.opts.params;
+        // (tests: a build that takes as long as its days of data, the car held)
+        let pause = self.inner.window_day_pause_ms.load(Ordering::SeqCst);
+        if pause > 0 {
+            let days = data_end(meta, from, to).saturating_sub(from) / DAY_MS;
+            std::thread::sleep(std::time::Duration::from_millis(pause.saturating_mul(days)));
+        }
         let t_entries = Instant::now();
         let entries = records::entries_between(db, car, meta, from, to)?;
         let mut logs = Vec::new();

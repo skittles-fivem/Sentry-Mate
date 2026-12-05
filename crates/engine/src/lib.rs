@@ -240,12 +240,17 @@ impl Default for Options {
 pub enum Event {
     /// A car's newest values changed: its whole Now as the Overview shows it ([`query::now::shown_view`]; the web
     /// server sends only what changed). `shown_only`: only the live stream's values over it moved
-    /// ([`live_tick`]), the stored Now is as it was (MQTT, which publishes the stored Now, skips it).
+    /// ([`live_tick`]), the stored Now is as it was (MQTT, which publishes the stored Now, skips it). `again`: the
+    /// car's last Now sent again with nothing new, while long work holds the car's store (its reads of it gave what
+    /// they gave before, or nothing: [`live`]); the stored Now is as it was too, and MQTT skips it as well (the Now
+    /// sent once the store answers again is not `again`).
     Now {
         car: CarId,
         now: Box<query::now::NowView>,
         #[serde(skip)]
         shown_only: bool,
+        #[serde(skip)]
+        again: bool,
     },
     /// Rows of these kinds changed in `[from_ms, to_ms)` (a window rebuilt, an import, a rebuild).
     Rows { car: CarId, kinds: Vec<&'static str>, from_ms: u64, to_ms: u64 },
@@ -256,11 +261,12 @@ pub enum Event {
 }
 
 impl Event {
-    /// The car whose stored Now this event says changed: a Now that is not of the Overview's live values alone
-    /// (what MQTT publishes again, and what may change the time the car's state word changes).
+    /// The car whose stored Now this event says changed: a Now that is not of the Overview's live values alone, nor
+    /// the last one sent again while the car's store is held (what MQTT publishes again, and what may change the time
+    /// the car's state word changes).
     pub fn stored_now_of(&self) -> Option<CarId> {
         match self {
-            Event::Now { car, shown_only: false, .. } => Some(*car),
+            Event::Now { car, shown_only: false, again: false, .. } => Some(*car),
             _ => None,
         }
     }
@@ -570,6 +576,9 @@ pub(crate) struct Inner {
     pub(crate) noted_whole: std::sync::atomic::AtomicBool,
     /// Tests: each piece of a noted window takes this long (ms) inside its build, the car held, unless given up.
     pub(crate) noted_piece_pause_ms: AtomicU64,
+    /// Tests: every build of a window takes this long (ms) for each whole day of data it holds, the car held,
+    /// whoever builds it: a window built whole as long as its data is ([`Engine::window_day_pause_for_tests`]).
+    pub(crate) window_day_pause_ms: AtomicU64,
     /// Pieces of noted windows given up for a full rebuild of their car ([`Engine::rebuild_noted`]).
     pub(crate) noted_given_up: AtomicU64,
     /// Pieces of noted spans given up, unwritten, for live work waiting for their car ([`Engine::rebuild_noted`]).
@@ -1000,6 +1009,7 @@ impl Engine {
                 fuse_read_most: AtomicU64::new(0),
                 noted_whole: std::sync::atomic::AtomicBool::new(false),
                 noted_piece_pause_ms: AtomicU64::new(0),
+                window_day_pause_ms: AtomicU64::new(0),
                 noted_given_up: AtomicU64::new(0),
                 noted_live_given_up: AtomicU64::new(0),
                 full_waits_for: AtomicU64::new(0),
@@ -1244,8 +1254,15 @@ impl Engine {
     /// The car's Now as the Overview shows it ([`query::now::shown_view`]) to the live stream: the one way a Now is
     /// sent, so a Now sent for new stored data never takes the live values back off the page.
     pub(crate) fn emit_now(&self, car: CarId) {
+        self.emit_now_with(car, || false);
+    }
+
+    /// [`Engine::emit_now`], `again()` saying once the Now is made whether it is the last one sent again with nothing
+    /// new ([`Event::Now`]'s `again`).
+    pub(crate) fn emit_now_with(&self, car: CarId, again: impl FnOnce() -> bool) {
         if let Ok(now) = query::now::shown_view(self, car) {
-            self.emit(Event::Now { car, now: Box::new(now), shown_only: false });
+            let again = again();
+            self.emit(Event::Now { car, now: Box::new(now), shown_only: false, again });
         }
     }
 
@@ -2020,6 +2037,14 @@ impl Engine {
     #[doc(hidden)]
     pub fn noted_spans_whole_for_tests(&self, whole: bool) {
         self.inner.noted_whole.store(whole, Ordering::SeqCst);
+    }
+
+    /// Makes every build of a window take `ms` for each whole day of data it holds, the car held, whoever builds it (a
+    /// log's lane building its window whole, a slice of a noted window, a job) (tests: a window built whole holds
+    /// the car as long as its days of data take, a slice of it about a day's).
+    #[doc(hidden)]
+    pub fn window_day_pause_for_tests(&self, ms: u64) {
+        self.inner.window_day_pause_ms.store(ms, Ordering::SeqCst);
     }
 
     /// Makes each piece of a noted span take `ms` inside its rebuild, the car held, given up as a real one is once a

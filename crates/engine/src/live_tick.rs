@@ -233,7 +233,7 @@ impl Engine {
         let t = &self.inner.live_tick;
         match crate::query::now::shown_view_tick(self, car) {
             Ok(n) => {
-                self.emit(crate::Event::Now { car, now: Box::new(n), shown_only: true });
+                self.emit(crate::Event::Now { car, now: Box::new(n), shown_only: true, again: false });
                 self.live_tick_remember(car, send, now, arrived_ms);
                 let mut st = lock(&t.stats);
                 match send {

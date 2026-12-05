@@ -67,7 +67,7 @@ type Seen = (bool, Option<&'static str>, Option<(f64, Origin)>);
 fn nows_of(rx: &mut broadcast::Receiver<Event>, car: CarId) -> Vec<Seen> {
     let mut v = Vec::new();
     while let Ok(ev) = rx.try_recv() {
-        if let Event::Now { car: c, now, shown_only } = ev
+        if let Event::Now { car: c, now, shown_only, .. } = ev
             && c == car
         {
             v.push((shown_only, now.live.as_ref().map(|l| l.state), now.battery_inlet_c.map(|x| (x.value, x.origin))));
@@ -110,8 +110,10 @@ fn a_now_of_the_live_values_alone_is_no_stored_now_for_mqtt() {
         let car = api_car(&k, "XP7YGCEK0RC");
         let now = Box::new(engine::query::now::now_view(&k.engine, car).unwrap());
         // (MQTT publishes the car's stored Now again for what `stored_now_of` names, and nothing else)
-        assert_eq!(Event::Now { car, now: now.clone(), shown_only: false }.stored_now_of(), Some(car));
-        assert_eq!(Event::Now { car, now, shown_only: true }.stored_now_of(), None);
+        assert_eq!(Event::Now { car, now: now.clone(), shown_only: false, again: false }.stored_now_of(), Some(car));
+        assert_eq!(Event::Now { car, now: now.clone(), shown_only: true, again: false }.stored_now_of(), None);
+        // (nor the last Now sent again while the car's store is held: nothing stored changed)
+        assert_eq!(Event::Now { car, now, shown_only: false, again: true }.stored_now_of(), None);
         assert_eq!(Event::Fleet { car, change: "renamed", name: None }.stored_now_of(), None);
     });
 }
@@ -124,7 +126,7 @@ fn pushes_of(
     out: &mut Vec<(u128, &'static str)>,
 ) {
     while let Ok(ev) = rx.try_recv() {
-        if let Event::Now { car: c, now, shown_only: true } = ev {
+        if let Event::Now { car: c, now, shown_only: true, .. } = ev {
             assert_eq!(c, car, "a car not opted in gets no Now of live values");
             out.push((began.elapsed().as_millis(), now.live.map_or("none", |l| l.state)));
         }
@@ -144,7 +146,9 @@ fn stamped_pushes(
     tokio::spawn(async move {
         loop {
             let seen = match rx.recv().await {
-                Ok(Event::Now { car: c, now, shown_only: true }) if c == car => now.live.map_or("none", |l| l.state),
+                Ok(Event::Now { car: c, now, shown_only: true, .. }) if c == car => {
+                    now.live.map_or("none", |l| l.state)
+                }
                 Ok(Event::Now { shown_only: true, .. }) => "other car",
                 Ok(_) => continue,
                 Err(broadcast::error::RecvError::Lagged(_)) => "lagged",

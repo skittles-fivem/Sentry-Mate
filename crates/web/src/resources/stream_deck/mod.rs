@@ -704,7 +704,7 @@ async fn answer_when_newer(app: &AppState, ip: IpAddr, token: Option<String>, p:
         loop {
             match tokio::time::timeout_at(until, rx.recv()).await {
                 // (a Now of the Overview's live values alone: the deck reads the stream itself)
-                Ok(Ok(engine::Event::Now { car: c, now, shown_only: false }))
+                Ok(Ok(engine::Event::Now { car: c, now, shown_only: false, .. }))
                     if c == car && now.at_ms.unwrap_or(0) > after =>
                 {
                     break;

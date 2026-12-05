@@ -2832,20 +2832,137 @@ fn log_now_within_a_second_while_long_work_holds_the_car_and_its_store() {
     });
 }
 
-/// A car with no cut points (it only charges, a few minutes a day, nothing between): each new log's window reaches
-/// back to the car's first data, days long. The car's lane no longer builds such a window whole under its hold, which
-/// nothing stops (a soak's lane held its car a minute so, the car's live data waiting): it leaves the window noted, and
-/// its next turns build it in slices, live work let in between them. The history is the one built whole; each new
-/// log's Now is stored within a second of its upload, and no hold of the car by its lane lasts much past a turn's
-/// budget (a piece of work started before the budget ran out ends it).
+/// MQTT publishes the cars one after the other, each stored Now as it comes. While long work holds a car's store, the
+/// car's Now on the live stream is sent again every second with what reads of the store gave before: those are no
+/// stored Nows (MQTT would publish the car again each time, its reads of the store waiting for the hold, every other
+/// car's publishing behind it), and MQTT's read of the held car (then of another car, as it takes them in turn) never
+/// waits for the hold. Once the store is let go the car's Now goes out as a stored one, read in full.
+#[test]
+fn mqtt_publishing_never_waits_for_a_car_whose_store_long_work_holds() {
+    const WITHIN: Duration = Duration::from_secs(1);
+    const WATCH: Duration = Duration::from_millis(4_500);
+    rt().block_on(async {
+        let k = kit_with(Options { workers: 2, new_keys: NewKeys::NewCar, ..Options::default() });
+        send_all(&k).await;
+        let car = the_car(&k);
+        // another car, a logger of its own
+        for i in 0..3 {
+            send(&k, minute_of(KEY_B, VIN_B, i, Minute::Parked)).await;
+        }
+        k.engine.idle().await;
+        let other = k.db.car_for_key(KEY_B).unwrap().expect("a car for the other logger");
+        assert_ne!(other, car);
+        let e = k.engine.clone();
+        let mut rx = e.subscribe();
+        // (MQTT's read of a car's stored Now: whether there is one, whether the store was held, how long it took)
+        let publish = |c: u32| {
+            let began = Instant::now();
+            let (now, kept) = tokio::task::block_in_place(|| query::now::published_now_live(&e, c).unwrap());
+            (now.is_some(), kept, began.elapsed())
+        };
+        let car_held = hold_car(&e, car);
+        let store_held = hold_store(&k, car);
+        send(&k, minute(N, Minute::Parked)).await;
+        let start = T0_MS + N * 60_000;
+        let watching = Instant::now();
+        // (the held car's Nows with the new log's values: stored ones, and ones sent again)
+        let (mut stored_new, mut again) = (0u32, 0u32);
+        let mut slowest = Duration::ZERO;
+        let mut other_sent = false;
+        while watching.elapsed() < WATCH {
+            let ev = match rx.try_recv() {
+                Ok(ev) => ev,
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    continue;
+                }
+            };
+            let engine::Event::Now { car: c, ref now, again: sent_again, .. } = ev else { continue };
+            if c == car && now.at_ms.is_some_and(|t| t >= start) {
+                if sent_again {
+                    again += 1;
+                } else if ev.stored_now_of() == Some(car) {
+                    stored_new += 1;
+                }
+                // the other car's new log meanwhile: its Now as at any time
+                if !other_sent {
+                    other_sent = true;
+                    send(&k, minute_of(KEY_B, VIN_B, N, Minute::Parked)).await;
+                }
+            }
+            // as MQTT takes a stored Now: that car published, then the next (the other car)
+            if let Some(c) = ev.stored_now_of() {
+                for (c, held) in [(c, c == car), (other, false)] {
+                    let (some, kept, took) = publish(c);
+                    assert!(some, "car {c}: no stored Now");
+                    assert!(took <= WITHIN, "car {c}'s stored Now took {took:?} to read for MQTT (store held: {held})");
+                    slowest = slowest.max(took);
+                    if !held {
+                        assert!(!kept, "car {c}'s store was never held");
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "store held {WATCH:?}: the car's new Now went out {stored_new} times as a stored one, sent again {again} \
+             times; the slowest read for MQTT {slowest:?}"
+        );
+        assert!(stored_new >= 1, "the held car's new Now never went out");
+        // (sent again about once a second: none of them a stored Now)
+        assert!(again >= 2, "the held car's Now was sent again {again} times in {WATCH:?}");
+        assert!(stored_new <= 2, "the held car's Now went out as a stored one {stored_new} times, {again} sent again");
+        assert!(now_at(&k, other).is_some_and(|t| t >= start), "the other car's new Now not stored");
+        let (_, kept, took) = publish(car);
+        assert!(kept, "the held car's store never counted as held for MQTT's read");
+        assert!(took <= WITHIN, "the held car's stored Now took {took:?} to read for MQTT");
+        // let go: the car's Now goes out as a stored one, and MQTT's read of it is whole
+        store_held.release();
+        car_held.release();
+        let let_go = Instant::now();
+        loop {
+            match rx.try_recv() {
+                Ok(ev) if ev.stored_now_of() == Some(car) => break,
+                Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => {
+                    assert!(let_go.elapsed() <= Duration::from_secs(10), "no stored Now of the car once let go");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+        e.idle().await;
+        let (_, kept, _) = publish(car);
+        assert!(!kept, "the car's store, let go, still counted as held for MQTT's read");
+        assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+        assert_eq!(e.live_stats().failed, 0, "{:?}", e.live_stats());
+    });
+}
+
+/// A car's new log whose window reaches back days: the car's days of local TeslaMate history stored and not built into
+/// its timeline yet (its build waits its turn), nothing built after its last CAN log. The car's lane no longer builds
+/// such a window whole under its hold, which nothing stops (a soak's lane held its car a minute so, the car's live data
+/// waiting): it leaves the window noted, and its next turns build it in slices, live work let in between them. The
+/// history is the one built whole; each new log's Now is stored within a second of its upload, and no hold of the car by
+/// its lane lasts much past a turn's budget (a piece of work started before the budget ran out ends it). Each build of
+/// a window takes as long as its days of data ([`Engine::window_day_pause_for_tests`]), as a long history's does:
+/// built whole, the lane's hold of the car for that window lasts well past that bound, so the bound tells the two
+/// apart.
 #[test]
 fn a_new_log_s_long_window_is_built_in_slices_with_the_history_built_whole() {
     /// A hold of the car by its lane: a turn's budget (`LOCK_BUDGET`, 250 ms) and a piece begun before it ran out.
     const LANE_HOLD_MOST: Duration = Duration::from_millis(1_000);
+    /// What a build of a window takes per whole day of data in it, the car held: a slice of about a day well within
+    /// [`LANE_HOLD_MOST`], the new log's window built whole (the days of history and more) well past it.
+    const DAY_PAUSE_MS: u64 = 200;
+    /// The days of local TeslaMate history stored between the car's first CAN logs and the new ones.
+    const API_DAYS: u64 = 8;
     let history = |whole: bool| -> (u64, serde_json::Value, serde_json::Value, Duration, (u64, String)) {
         rt().block_on(async {
-            let k = kit();
+            // (the stored history's own build waits past the test: only the new logs' windows build it)
+            let k = kit_with(Options { workers: 2, api_rebuild_ms: 3_600_000, ..Options::default() });
             k.engine.noted_spans_whole_for_tests(whole);
+            k.engine.window_day_pause_for_tests(DAY_PAUSE_MS);
+            k.engine.noted_windows_keep_for_tests(true);
             let before = k.engine.noted_spans_for_tests();
             // (the first log makes the car)
             send(&k, minute(0, Minute::Charging)).await;
@@ -2853,7 +2970,19 @@ fn a_new_log_s_long_window_is_built_in_slices_with_the_history_built_whole() {
             let car = the_car(&k);
             let _ = k.engine.longest_hold_for_tests(car);
             let mut slowest_now = Duration::ZERO;
-            for day in 0..3u64 {
+            let ran = Instant::now();
+            for day in [0, API_DAYS + 1] {
+                if day > 0 {
+                    k.engine.idle().await;
+                    for d in 1..=API_DAYS {
+                        let (samples, facts) = tml_day(T0_MS + d * DAY_MS);
+                        tokio::task::block_in_place(|| {
+                            k.engine.api_store_for_tests(model::Input::TeslamateLocal, car, samples, facts).unwrap();
+                        });
+                    }
+                    k.engine.idle().await;
+                    assert!(noted_api(&k, car) > 0, "no stored history left to build");
+                }
                 for m in u64::from(day == 0)..12u64 {
                     let i = day * 1_440 + m;
                     let began = Instant::now();
@@ -2870,7 +2999,12 @@ fn a_new_log_s_long_window_is_built_in_slices_with_the_history_built_whole() {
             let e = k.engine.clone();
             let pieces = e.noted_spans_for_tests() - before;
             let longest = e.longest_hold_for_tests(car).unwrap_or_default();
-            eprintln!("built whole: {whole}: slowest Now {slowest_now:?}, longest hold of the car {longest:?}");
+            eprintln!(
+                "built whole: {whole}: slowest Now {slowest_now:?}, longest hold of the car {longest:?}, run {:?}, \
+                 pieces {:?}",
+                ran.elapsed(),
+                e.noted_windows_for_tests()
+            );
             assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
             let q = db::Query::between(0, u64::MAX).oldest_first().limit(500);
             let charges = serde_json::to_value(k.db.list::<model::Charge>(car, &q).unwrap().items).unwrap();
@@ -2896,6 +3030,11 @@ fn a_new_log_s_long_window_is_built_in_slices_with_the_history_built_whole() {
     assert!(
         Duration::from_millis(longest.0) <= LANE_HOLD_MOST,
         "the car held {longest:?} (built whole: {longest_whole:?})"
+    );
+    // (the bound tells: built whole, the lane holds the car past it)
+    assert!(
+        Duration::from_millis(longest_whole.0) > LANE_HOLD_MOST,
+        "built whole, the car held only {longest_whole:?}: the windows are too short to tell slices from whole"
     );
     assert!(charges_cut.as_array().is_some_and(|a| !a.is_empty()), "no charge: {charges_cut}");
     assert_eq!(charges_cut, charges_whole, "the charges built in slices differ from those built whole");

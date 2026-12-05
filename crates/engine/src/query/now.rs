@@ -661,6 +661,15 @@ pub fn published_now(e: &Engine, car: CarId) -> QResult<Option<Now>> {
     Ok(Some(n))
 }
 
+/// [`published_now`] as MQTT publishes it, one car after the other: its reads of the car's store wait no longer than
+/// a Now's on the live stream do ([`crate::live::live_reads`]), so a car whose store long work holds (a build of its
+/// stored API data) never holds back the other cars' publishing. Also whether a read gave what it gave before, or
+/// nothing (the store was held): the car is then published again a moment later.
+pub fn published_now_live(e: &Engine, car: CarId) -> QResult<(Option<Now>, bool)> {
+    let (r, kept) = crate::live::live_reads(|| published_now(e, car));
+    Ok((r?, kept))
+}
+
 /// The car's values no CAN message carries at `now_ms`: the Tesla API's newest reading's, TeslaFi's newest poll's and
 /// the local TeslaMate's, fused ([`model::off_can::fuse`]: in the car's `source_order`, by default the Tesla API's
 /// first, each value stale after its age limit).
