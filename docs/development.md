@@ -235,7 +235,9 @@ It prints a summary a minute and writes `report.json`; it exits 1 when a car sta
 `host_freezes`), 3 when none did but another check failed, for example: the run measured too little (too few logs
 taken, too little full-rebuild work, the history not digested when it began), a car went too long with no log taken,
 the car back from days away (`--return-after-mins`) was not digested, a restart was too slow or needed the kill, a
-page threw, a heavy chaos kind never ended well, or the connections page fell behind. `report.json`'s
+page threw, a heavy chaos kind never ended well, or the connections page fell behind a car's uploads (a row behind
+after a restart that began after the car's last upload is excused until the restart's grace ends: a kill loses the
+bridge contacts the server had not saved yet, and the car's next upload puts the row right). `report.json`'s
 `checks.failures` names each one. It exits 0 when none of that, 2 when the run failed. The same `--seed` makes the same cars, logs and
 chaos choices. Build both in release (the server's speed is what is measured) and run it in WSL with a memory cap:
 

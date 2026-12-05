@@ -188,6 +188,23 @@ pub fn excused_span(restarts: &[Restart], rules: &Rules, from: u64, allowed: u64
     })
 }
 
+/// How far a car's CAN Bridge row on the connections page may lag its last accepted upload, and how old that upload
+/// must be at the read, before the row is behind.
+pub const OVERVIEW_LAG_MS: u64 = 30_000;
+
+/// Whether a car's CAN Bridge row on the connections page is behind its uploads at a read (`read`, the answer's
+/// `read_ms`): its last accepted upload (`last_ack`) is over [`OVERVIEW_LAG_MS`] old and the row's `last_ok` (None:
+/// no contact) over [`OVERVIEW_LAG_MS`] older than it. Excused when a restart began at or after that upload and the
+/// read is within the grace after the server was back: a restart (a kill above all) can lose the contacts the
+/// server had not saved yet, and the row is right again at the car's next upload. A bad restart excuses nothing.
+pub fn overview_behind(last_ack: u64, ok: Option<u64>, read: u64, restarts: &[Restart], rules: &Rules) -> bool {
+    let behind = last_ack > 0 && last_ack + OVERVIEW_LAG_MS < read && ok.is_none_or(|o| o + OVERVIEW_LAG_MS < last_ack);
+    behind
+        && !restarts.iter().any(|r| {
+            !r.bad(rules.restart_max_ms) && r.at_ms >= last_ack && read <= r.at_ms + r.down_ms + rules.grace_ms
+        })
+}
+
 impl Stall {
     /// Excused by a restart: it ended within the grace after the server was listening again from a restart it
     /// overlapped, and it was not a stall yet when the restart began (one already late then was not the restart's).
@@ -720,6 +737,31 @@ mod tests {
         assert_eq!(excused_span(&r, &rules, 90_000, 125_000, 200_000), Some(0));
         let late = [restart(3_700_000, 30_000)];
         assert_eq!(excused_span(&late, &rules, 100_000, 125_000, 3_750_000), None);
+    }
+
+    #[test]
+    fn a_connections_row_behind_after_a_restart_that_lost_its_last_contact_is_excused_within_the_grace() {
+        let rules = Rules { grace_ms: 90_000, threshold_ms: 5_000, restart_max_ms: 90_000 };
+        // the car's upload accepted at 100 s, the row's last contact a minute before it, read at 140 s
+        let (ack, ok) = (100_000, Some(40_000));
+        // no restart: behind
+        assert!(overview_behind(ack, ok, 140_000, &[], &rules));
+        // a row up to date, or an upload too new to judge: not behind
+        assert!(!overview_behind(ack, Some(99_000), 140_000, &[], &rules));
+        assert!(!overview_behind(ack, ok, 120_000, &[], &rules));
+        // killed 2 s after the upload (before the contacts were saved), down 10 s: excused until 102 + 10 + 90 s
+        let kill = [restart(102_000, 10_000)];
+        assert!(!overview_behind(ack, ok, 140_000, &kill, &rules));
+        assert!(!overview_behind(ack, ok, 202_000, &kill, &rules));
+        // read after the grace (the next upload did not catch it up): behind
+        assert!(overview_behind(ack, ok, 202_001, &kill, &rules));
+        // a restart before the upload lost nothing of it: behind
+        assert!(overview_behind(ack, ok, 140_000, &[restart(90_000, 5_000)], &rules));
+        // a bad restart (too long, or a stop that needed the kill) excuses nothing
+        assert!(overview_behind(ack, ok, 140_000, &[restart(102_000, 600_000)], &rules));
+        let mut hung = restart(102_000, 10_000);
+        hung.needed_kill = true;
+        assert!(overview_behind(ack, ok, 140_000, &[hung], &rules));
     }
 
     #[test]
