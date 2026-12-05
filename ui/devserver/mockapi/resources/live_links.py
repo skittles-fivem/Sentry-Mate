@@ -184,7 +184,7 @@ def car_unsold(st, account, cid, failed=False):
     when the change failed."""
     name = _name(st, cid) or f"car {cid}"
     words = "the car was marked sold." if failed else "it was on from before the car was marked sold."
-    st.record(account, "live-overview-disabled", f"live-link:{cid}",
+    st.record(None if failed else account, "live-overview-disabled", f"live-link:{cid}",
               f"Turned the live stream off on the Overview of {name}: {words}")
 
 
