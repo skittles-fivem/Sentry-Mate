@@ -1047,17 +1047,18 @@ export async function mount(ctx) {
   // live values: merge `now` deltas and draw them at once, then at most once a second (new data shows as it comes;
   // a burst of values, as in a rebuild, is drawn once a second)
   const LIVE_DRAW_MS = 1000;
-  // the newest `at_ms` of a value read from the car ({ value, at_ms, sources } with an SMO source) in a Now
+  // the newest `at_ms` of a value read from the car ({ value, at_ms, sources } with an SMO source) in a Now (not
+  // `charge.plugged`: its fallback is stamped with the Now's own time, which API data moves)
   const newestSmoAt = (v) => {
     let best = 0;
-    const walk = (x) => {
+    const walk = (x, parent) => {
       if (!x || typeof x !== 'object') return;
-      if (Array.isArray(x)) { x.forEach(walk); return; }
+      if (Array.isArray(x)) { x.forEach((y) => walk(y, parent)); return; }
       if ('at_ms' in x && 'value' in x && Array.isArray(x.sources)) {
         if (x.sources.some((s) => s?.kind === 'smo')) best = Math.max(best, x.at_ms || 0);
         return;
       }
-      for (const [k, y] of Object.entries(x)) if (k !== 'inputs' && k !== 'buses') walk(y);
+      for (const [k, y] of Object.entries(x)) if (k !== 'inputs' && k !== 'buses' && !(parent === 'charge' && k === 'plugged')) walk(y, k);
     };
     walk(v);
     return best;

@@ -46,9 +46,11 @@ pub fn merge(dst: &mut Value, delta: &Value) {
 
 /// The newest time of a value read from the car in a Now: each `{ value, at_ms, sources }` whose source is SMO. 0
 /// when none. (Not the buses' times: a bus's `at_ms` is the end of its newest timeline span, and spans are built
-/// from stored API data too, so API data alone moves it.)
+/// from stored API data too, so API data alone moves it. Not `charge.plugged` either: when the car's own plug
+/// value is missing the engine falls back to the TeslaMate one, stamped with the Now's top-level time, which API
+/// data moves forward, and labelled with the origin of `charging`, SMO by default.)
 pub fn smo_at(now: &Value) -> u64 {
-    fn walk(v: &Value, best: &mut u64) {
+    fn walk(v: &Value, parent: &str, best: &mut u64) {
         match v {
             Value::Object(m) => {
                 if let (Some(at), Some(src)) = (m.get("at_ms").and_then(Value::as_u64), m.get("sources"))
@@ -60,17 +62,17 @@ pub fn smo_at(now: &Value) -> u64 {
                     return;
                 }
                 for (k, x) in m {
-                    if k != "inputs" && k != "buses" {
-                        walk(x, best);
+                    if k != "inputs" && k != "buses" && !(parent == "charge" && k == "plugged") {
+                        walk(x, k, best);
                     }
                 }
             }
-            Value::Array(a) => a.iter().for_each(|x| walk(x, best)),
+            Value::Array(a) => a.iter().for_each(|x| walk(x, parent, best)),
             _ => {}
         }
     }
     let mut best = 0;
-    walk(now, &mut best);
+    walk(now, "", &mut best);
     best
 }
 
@@ -522,5 +524,14 @@ mod tests {
         assert_eq!(smo_at(&now), 30);
         merge(&mut now, &json!({ "location": null, "pack_v": null }));
         assert_eq!(smo_at(&now), 0);
+    }
+
+    #[test]
+    fn the_plug_fallback_never_counts_as_an_smo_time() {
+        // the engine can stamp `charge.plugged` (the TeslaMate fallback) with the Now's time and an SMO origin
+        let now = json!({ "at_ms": 50, "charge": { "plugged": v(50, "smo"), "power_kw": v(12, "smo") } });
+        assert_eq!(smo_at(&now), 12);
+        let only = json!({ "at_ms": 50, "charge": { "plugged": v(50, "smo") } });
+        assert_eq!(smo_at(&only), 0);
     }
 }
