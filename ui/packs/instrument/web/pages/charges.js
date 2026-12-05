@@ -905,7 +905,7 @@ export async function mount(ctx) {
     // the places filter leaves out the car's DC sessions elsewhere: the card says so
     const at = f.places ? ' at the chosen places' : '';
     const spanSeg = h('span', { class: 'seg curve-span', role: 'group', 'aria-label': 'Sessions on the curve' },
-      [['all', 'All time', 'Every DC session of the car, whatever the period'], ['period', 'This period', `Only the DC sessions of the period (${period.label.toLowerCase()})`]].map(([v, l, t]) => h('button', {
+      [['all', 'All sessions', 'Every DC session of the car, whatever the period'], ['period', 'This period', `Only the DC sessions of the period (${period.label.toLowerCase()})`]].map(([v, l, t]) => h('button', {
         class: 'seg-btn', type: 'button', 'aria-pressed': String(curveSpan === v), title: t,
         onclick: () => { if (curveSpan === v) return; curveSpan = v; ctx.setQuery({ curve_span: v === 'period' ? 'period' : null }); paintCurve(rows, statsGen); } }, l)));
     // on the all-time curve the sessions of a bounded period stand out (the others fainter)

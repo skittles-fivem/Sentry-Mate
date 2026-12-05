@@ -66,7 +66,7 @@ test('Charges: the fast-charging curve is all time by default and its toggle sho
     await ready(page, 'charges');
     const panel = page.locator('section.curve-panel');
     await panel.scrollIntoViewIfNeeded();
-    const allBtn = panel.locator('.curve-span button', { hasText: 'All time' });
+    const allBtn = panel.locator('.curve-span button', { hasText: 'All sessions' });
     const periodBtn = panel.locator('.curve-span button', { hasText: 'This period' });
     // all time: every session, with how many and since when, and a chart
     assert.equal(await allBtn.getAttribute('aria-pressed'), 'true');
@@ -85,7 +85,7 @@ test('Charges: the fast-charging curve is all time by default and its toggle sho
     assert.match(await panel.locator('.chart-title').innerText(), /last 7 days/i);
 
     // and back: the address no longer names it, and the chart is there again
-    await panel.locator('.curve-span button', { hasText: 'All time' }).click();
+    await panel.locator('.curve-span button', { hasText: 'All sessions' }).click();
     await panel.locator('.curve-chart canvas').first().waitFor({ timeout: 15000 });
     assert.doesNotMatch(page.url(), /curve_span=/);
     assert.equal(await panel.locator('.map-fallback').count(), 0);
