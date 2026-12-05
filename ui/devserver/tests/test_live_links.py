@@ -102,3 +102,12 @@ class LiveLinks(ServerCase):
         self.assertIsNone(self.live_of("c3"))
         e = self.c.json("PATCH", f"{BASE}/c3", {"overview": True}, expect=409)["error"]
         self.assertEqual(e["code"], "car_sold")
+        # as the real server: the switch went off for good, and that was audited; not sold again, it stays off
+        actions = [(a["action"], a.get("target")) for a in self.c.get("/api/v1/audit?limit=100")["items"]]
+        self.assertIn(("live-overview-disabled", "live-link:c3"), actions)
+        car = self.c.get("/api/v1/cars/c3")
+        self.c.json("PATCH", "/api/v1/cars/c3", {"version": car["version"], "sold": False})
+        s = next(x for x in self.c.get(BASE)["streams"] if x["car"]["id"] == "c3")
+        self.assertIs(s["overview"], False)
+        self.frame({"car": "c3"})
+        self.assertIsNone(self.live_of("c3"))

@@ -592,6 +592,10 @@ def patch_car(req):
                 over.setdefault("config", {})[k] = v
         over["version"] = meta["version"] + 1
     st.record(req.account, "car-changed", f"car:{cid}", _car_change_words(meta["name"], body))
+    if body.get("sold") is True:
+        # (a sold car is not read: its Overview's live stream switch goes off, as on the real server)
+        from .live_links import car_sold
+        car_sold(st, req.account, cid)
     if "name" in body:
         req.app.events.publish("fleet", {"car": cid, "change": "renamed", "name": over["name"]}, car=cid)
     if "sold" in body:

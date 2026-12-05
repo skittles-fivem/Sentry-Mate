@@ -9,7 +9,7 @@ two-step sign-in on); an admin of some cars sees and changes only their cars' st
 server only; 409 `live_off` while the car's stream is off). The age is worked out here, by the server's clock.
 
 The car's Overview shows its stream (`overview`, `PATCH {overview}`: admin only, 409 `live_off` while the stream is
-off, 409 `car_sold` for a sold car, off with the stream, audited `live-overview-enabled` / `-disabled`): its /now and
+off, 409 `car_sold` for a sold car, off with the stream and for good when the car is sold, audited `live-overview-enabled` / `-disabled`): its /now and
 `now` events then carry `live` (`{ state: live | stopped, last_frame_ms, arrived_ms, age_s, every_s }`) and, while a
 frame came in the last 10 s, the values the stream carries stamped `smo_live` ("Live stream from the car"), the
 input `smo_live` first. `--live-now live` starts with car c1's stream and Overview switch on and frames coming
@@ -130,8 +130,22 @@ def view(req):
             last, age = _last(req.app, cid, req.now)
             streams.append({"car": {"id": cid, "name": _name(st, cid)}, "since_ms": on["since_ms"],
                             "last_frame_ms": last, "age_ms": age,
-                            "overview": bool(on.get("overview")) and not _sold(st, cid)})
+                            "overview": bool(on.get("overview"))})
     return {"streams": streams}
+
+
+def car_sold(st, account, cid):
+    """A car was marked sold: its Overview switch goes off for good (it stays off if the car is not sold again), audited
+    `live-overview-disabled`, as the real server's `live_link::car_sold`."""
+    on = _streams(st).get(cid)
+    if not on or not on.get("overview"):
+        return
+    with st.lock:
+        on["overview"] = False
+        st.rev += 1
+    name = _name(st, cid) or f"car {cid}"
+    st.record(account, "live-overview-disabled", f"live-link:{cid}",
+              f"Turned the live stream off on the Overview of {name}: the car was marked sold.")
 
 
 def dev_frame(app, raw):
