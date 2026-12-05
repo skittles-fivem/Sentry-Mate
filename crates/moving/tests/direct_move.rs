@@ -453,6 +453,42 @@ async fn a_run_of_the_move_waits_for_the_claim_begin_is_making() {
     held.abort();
 }
 
+/// A run's copy of the state would later be saved over a new code: begin takes one only once no run holds the move.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_code_waits_while_a_run_of_the_move_tries_the_old_one() {
+    let dead = bind(0).await;
+    let a = format!("127.0.0.1:{}", dead.local_addr().unwrap().port());
+    drop(dead);
+    let (_d, data, keys) = empty();
+    let first = moving::code::MoveCode::random().unwrap().text().to_string();
+    let (d, k, a2) = (data.clone(), keys.clone(), a.clone());
+    assert!(blocking(move || pull::begin(&d, &k, &a2, &first, &opts())).await.unwrap_err().retry);
+    let code_id = pull::status(&data, &keys).unwrap().unwrap().code_id;
+    // the running server's run of the move tries the claim again and again (nothing answers)
+    let o1 = opts();
+    let stop = o1.stop.clone();
+    let (d, k) = (data.clone(), keys.clone());
+    let run = tokio::task::spawn_blocking(move || pull::run(&d, &k, &o1));
+    let until = Instant::now() + Duration::from_secs(10);
+    while !pull::copy_runs(&data) {
+        assert!(Instant::now() < until, "the run never started");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let second = moving::code::MoveCode::random().unwrap().text().to_string();
+    let (d, k, a2, c) = (data.clone(), keys.clone(), a.clone(), second.clone());
+    let p = blocking(move || pull::begin(&d, &k, &a2, &c, &opts())).await.unwrap_err();
+    assert_eq!(p.code, "move_under_way", "{p}");
+    assert_eq!(pull::status(&data, &keys).unwrap().unwrap().code_id, code_id);
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(run.await.unwrap().unwrap_err().code, "stopped");
+    // the run stopped: the new code is taken, and stays
+    let (d, k, a2) = (data.clone(), keys.clone(), a.clone());
+    assert!(blocking(move || pull::begin(&d, &k, &a2, &second, &opts())).await.unwrap_err().retry);
+    assert_ne!(pull::status(&data, &keys).unwrap().unwrap().code_id, code_id);
+    let log: Vec<String> = pull::log(&data, &keys).into_iter().map(|l| l.text).collect();
+    assert_eq!(log.iter().filter(|l| l.starts_with("A new move code")).count(), 1, "{log:#?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ten_wrong_codes_from_one_address_must_wait() {
     let old = server();

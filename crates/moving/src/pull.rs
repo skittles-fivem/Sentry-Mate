@@ -45,11 +45,13 @@ const LOCK: &str = "lock";
 const FORCED: &str = "forced";
 /// Put there by `move cancel` before it waits for the lock: the copy stops at its next step.
 const CANCELLING: &str = "cancelling";
-/// Held (flock, shared) by [`run`] for as long as it runs: `move finish --recovery-key` sees a copy under way.
+/// Held (flock, shared) by [`run`] for as long as it runs, from before it reads the state: `move finish
+/// --recovery-key` sees a copy under way, and [`begin`] gives a move a new code only while no run holds it.
 const RUNNING: &str = "running";
-/// Held (flock, exclusive) by [`begin`] from staging the move until its claim is saved: [`run`] waits for it before
-/// it reads the state, so the two never hold copies of the state at once (the later saves of one would lose the
-/// other's lines, and both write the one `.tmp` file).
+/// Held (flock, exclusive) by [`begin`] from staging the move until its claim is saved. With [`RUNNING`] it keeps
+/// the two from holding copies of the state at once (the later saves of one would lose the other's lines, and both
+/// write the one `.tmp` file): a [`run`] takes `running` first and then waits for `claiming` before it reads the
+/// state, and `begin`, once it holds `claiming`, changes nothing while a run holds `running`.
 const CLAIMING: &str = "claiming";
 const PARTS: &str = "part";
 /// The note a move leaves on the new server (`.move/moved-in.sealed`).
@@ -698,6 +700,18 @@ pub fn begin(data: &Path, keys: &Path, address: &str, code: &str, opts: &Options
                     false,
                 ));
             }
+            // a run of the move holds its own copy of the state (its later saves would put the old code back)
+            if copy_runs(data) {
+                return Err(Problem::new(
+                    "move_under_way",
+                    format!(
+                        "the move from {} is under way here and tries its move code again by itself until the old \
+                         server answers; a new code is taken once it stops",
+                        st.address
+                    ),
+                    false,
+                ));
+            }
             // a new code for a move that stopped: the copy is kept until the claim says which server it is
             st.kept_cert = st.claimed.take().map(|c| c.cert_sha256).or(st.kept_cert.take());
             st.phase = Phase::Claiming;
@@ -958,7 +972,7 @@ pub fn force_finish(data: &Path, keys: &Path, recovery: &str) -> Result<(), Erro
 }
 
 /// Whether a [`run`] holds the move staged here now.
-fn copy_runs(data: &Path) -> bool {
+pub fn copy_runs(data: &Path) -> bool {
     let Ok(f) = File::open(data.join(STAGING).join(RUNNING)) else { return false };
     flock(&f, FlockOperation::NonBlockingLockExclusive).is_err()
 }
@@ -968,6 +982,10 @@ fn copy_runs(data: &Path) -> bool {
 /// a restart of either server and a full disk; a problem only the owner can solve (a wrong, used or expired code,
 /// a cancel on the old server) ends it with that problem, saved in the state.
 pub fn run(data: &Path, keys: &Path, opts: &Options) -> Result<Done, Problem> {
+    // held until this returns (the staging folder may be gone by then: the handle stays good); taken before the state
+    // is read: `begin` gives the move no new code meanwhile
+    let running = File::create(data.join(STAGING).join(RUNNING)).map_err(Problem::io)?;
+    flock(&running, FlockOperation::LockShared).map_err(|e| Problem::io(e.into()))?;
     // a claim `begin` is making is saved first: the state is read after it
     let claiming = File::open(data.join(STAGING).join(CLAIMING)).ok();
     if let Some(f) = &claiming {
@@ -975,11 +993,7 @@ pub fn run(data: &Path, keys: &Path, opts: &Options) -> Result<Done, Problem> {
     }
     let pull = Pull::open(data, keys, opts).map_err(|e| Problem::new("unreadable", e.to_string(), false))?;
     drop(claiming);
-    // held until this returns (the staging folder may be gone by then: the handle stays good)
-    let running = File::create(data.join(STAGING).join(RUNNING)).map_err(Problem::io)?;
-    flock(&running, FlockOperation::LockShared).map_err(|e| Problem::io(e.into()))?;
     let r = pull.run();
-    drop(running);
     match &r {
         Err(p) if p.code == "stopped" || p.code == SWITCH_NEXT => {
             // what it was waiting for stays in the state, for `move status`
@@ -988,6 +1002,8 @@ pub fn run(data: &Path, keys: &Path, opts: &Options) -> Result<Done, Problem> {
         Err(p) if p.code != "cancelled_here" => pull.remember(p),
         _ => {}
     }
+    // after the last save: a new code `begin` gives the move from here on isn't saved over
+    drop(running);
     r
 }
 
