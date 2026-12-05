@@ -594,6 +594,7 @@ impl Engine {
             let old = db.read_points::<Sample>(car, stream, x, y)?;
             db.write_points(car, stream, x, y, &merge_points(old, &samples))?;
         }
+        self.api_stored_told(car, false);
         // (the newest fix an API stored, known should a merge not be able to read the store's: noted once the store
         // finds it, the input's newest time in its small records put down, never before: a merge reading the store's
         // newest fix in between reads around the time before, and its read, made after the note, would step the fix
@@ -624,6 +625,7 @@ impl Engine {
         meta.newest_ms = Some(meta.newest_ms.map_or(b, |n| n.max(b)));
         records::put_meta(db, car, &meta)?;
         self.inner.live.note_api_fix(car, stored_fix, true);
+        self.api_stored_told(car, true);
         records::note_api_stored(db, car, (a, b))?;
         if !c.inputs.contains(input) {
             let _record = lock(&self.inner.car_record);
@@ -637,6 +639,14 @@ impl Engine {
             self.note_now_from(car, &samples, input)?;
         }
         Ok(())
+    }
+
+    /// Tests: [`crate::live::Live::api_stored_hook`] told where an API input's data stored has got to.
+    fn api_stored_told(&self, car: CarId, noted: bool) {
+        let hook = lock(&self.inner.live.api_stored_hook).clone();
+        if let Some(h) = hook {
+            h(self, car, noted);
+        }
     }
 
     /// Has the car's stored API data built: now, or once [`crate::Options::api_rebuild_ms`] has passed since the

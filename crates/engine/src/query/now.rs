@@ -798,12 +798,15 @@ pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<Stat
         m.state_since_ms.filter(|_| m.state_since_word.as_deref() == Some(state))
     });
     // a state that is neither driving nor charging began no earlier than the drive or charge the newest values showed
-    // last: spans kept from before it, or the small records after a restart, say the car parked since before a drive
-    // that ended while the store was held (parked, drove, parked again). Since its end then, a lower bound
+    // last ended: spans kept from before it or from a read made while it went on (their start a change mid-drive), or
+    // the small records after a restart, say the car parked since before its end (parked, drove, parked again while
+    // the store was held). Since its end then, a lower bound. A since when up to the gap that joins a drive or charge
+    // (2 minutes) before the last second the fast path saw of it stands: the history's own end of it, a few seconds
+    // before that second
     let since_ms = match (state, since_ms) {
         ("driving" | "charging", s) | (_, s @ None) => s,
         (_, Some(s)) => match e.inner.live.doing_last(car, at) {
-            Some(a) if s < a.start_ms => Some(a.last_ms),
+            Some(a) if s < a.last_ms.saturating_sub(crate::live::JOIN_GAP_MS) => Some(a.last_ms),
             _ => Some(s),
         },
     };

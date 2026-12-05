@@ -70,6 +70,9 @@ const LIVE_STORE_TRY: Duration = Duration::from_millis(20);
 /// store wait this long at most (and not at all while the store counts as held), so a car whose store long work holds
 /// costs the other cars' Nows of the tick no more than this.
 const TICK_STORE_WAIT: Duration = Duration::from_millis(20);
+/// The gap that joins two seconds of a drive or charge the newest values show into one going on ([`Live::activity`]);
+/// past it, the next is another.
+pub(crate) const JOIN_GAP_MS: u64 = 120_000;
 /// A Now sent with what reads of the car's store last gave (the store was held) is sent again this long after.
 const KEPT_SENT_AGAIN: Duration = Duration::from_secs(1);
 /// Once a read of the Overview's tick waited all of [`TICK_STORE_WAIT`] for a car's store (a miss without waiting
@@ -360,6 +363,10 @@ pub(crate) struct Live {
     pub(crate) now_write_hook: Mutex<Option<NowWriteHook>>,
     /// Tests: told just before the fast path sends a car's Now (it may hold the send).
     pub(crate) send_hook: Mutex<Option<NowWriteHook>>,
+    /// Tests: told twice as an API input's data is stored ([`Engine::api_store`]): once its points are written and
+    /// the input's newest time not yet put in the car's small records (`false`), and once both are, the fix stored
+    /// noted, before its merge into the car's Now (`true`).
+    pub(crate) api_stored_hook: Mutex<Option<ApiStoredHook>>,
     /// Per car and read, what a read of the car's store for its Now last gave, and what it was made for
     /// ([`Engine::live_read`]).
     kept: Mutex<KeptReads>,
@@ -406,6 +413,9 @@ struct ApiFixKnown {
 
 /// [`Live::now_write_hook`].
 pub type NowWriteHook = Arc<dyn Fn(&Engine, CarId) + Send + Sync>;
+
+/// What [`Live::api_stored_hook`] calls: the engine, the car, and whether the input's newest time is put down yet.
+pub(crate) type ApiStoredHook = Arc<dyn Fn(&Engine, CarId, bool) + Send + Sync>;
 
 /// What a read of a car's store for its Now gave ([`Live::kept`]).
 type Kept = Arc<dyn std::any::Any + Send + Sync>;
@@ -492,7 +502,7 @@ impl Live {
     /// The drive or charge the car's newest values show going on (`None`: neither, or no values for two minutes
     /// before `at_ms`, the car's Now).
     pub(crate) fn activity(&self, car: CarId, at_ms: u64) -> Option<Activity> {
-        lock(&self.activity).get(&car).filter(|a| a.last_ms.saturating_add(120_000) >= at_ms).cloned()
+        lock(&self.activity).get(&car).filter(|a| a.last_ms.saturating_add(JOIN_GAP_MS) >= at_ms).cloned()
     }
 
     /// The newest drive or charge the car's newest values showed up to `at_ms` (the car's Now), going on or ended
@@ -525,7 +535,11 @@ impl Live {
     ) {
         let mut m = lock(&self.activity);
         let mut a = m.remove(&car);
-        let seen = a.as_ref().map_or(0, |a| a.last_ms);
+        let mut kept_ended = lock(&self.ended);
+        let ended_ms = kept_ended.get(&car).map_or(0, |d| d.last_ms);
+        // (seconds up to the newest of what was seen going on and what was seen end say nothing new: once a drive
+        // ended, a late log of another input from before its end, replayed, never makes an older drive or charge again)
+        let seen = a.as_ref().map_or(0, |a| a.last_ms).max(ended_ms);
         // (the newest drive or charge a second here ended: one showing neither, another, or the same after a gap)
         let mut ended: Option<Activity> = None;
         for s in samples.iter().filter(|s| s.t_ms > seen && s.t_ms.saturating_add(OLD_LOG_MS) >= at_ms) {
@@ -537,7 +551,7 @@ impl Live {
             };
             let doing = if s.t_ms >= at_ms { now_doing } else { doing };
             a = match (a, doing) {
-                (Some(mut a), Some(d)) if a.doing == d && s.t_ms <= a.last_ms.saturating_add(120_000) => {
+                (Some(mut a), Some(d)) if a.doing == d && s.t_ms <= a.last_ms.saturating_add(JOIN_GAP_MS) => {
                     a.last_ms = s.t_ms;
                     a.start_odometer_km = a.start_odometer_km.or(s.odometer_km);
                     a.inputs.insert(input);
@@ -561,9 +575,11 @@ impl Live {
                 }
             };
         }
-        if let Some(done) = ended {
-            lock(&self.ended).insert(car, done);
+        // (only a newer one replaces the one kept: never one that ended before it)
+        if let Some(done) = ended.filter(|d| d.last_ms > ended_ms) {
+            kept_ended.insert(car, done);
         }
+        drop(kept_ended);
         if let Some(a) = a {
             m.insert(car, a);
         }
@@ -750,6 +766,14 @@ impl Engine {
     pub fn live_decodes_for_tests(&self, limit: u64, pause_ms: u64) {
         self.inner.live.decode_limit.store(limit, Ordering::SeqCst);
         self.inner.live.decode_pause_ms.store(pause_ms, Ordering::SeqCst);
+    }
+
+    /// Tests: the most logs decoded at once ([`LiveStats::max_decoding`]) counted again from those decoding now (the
+    /// test's own places let go: the cars' decodes alone).
+    #[doc(hidden)]
+    pub fn live_max_decoding_reset_for_tests(&self) {
+        let now = lock(&self.inner.live.decoding).0 as u64;
+        lock(&self.inner.live.stats).max_decoding = now;
     }
 
     /// Tests: a place among the logs the fast path decodes at once, held until it drops (waiting for one first).
@@ -1926,36 +1950,126 @@ mod tests {
     /// though the spans kept from before it say it parked an hour ago.
     #[test]
     fn since_when_parked_after_a_drive_is_never_from_before_it_with_spans_kept() {
-        since_after_a_drive_while_held(true);
+        let (drive_end, view, published) = since_parked_after_a_drive(true, 3_360_000);
+        assert!(view.is_some_and(|s| s >= drive_end), "the shown Now's since when is before the drive: {view:?}");
+        assert!(
+            published.is_some_and(|s| s >= drive_end),
+            "the published since when is before the drive: {published:?}"
+        );
     }
 
     /// The same after a start, nothing kept, the car's small records saying it parked an hour ago.
     #[test]
     fn since_when_parked_after_a_drive_is_never_from_before_it_after_a_start() {
-        since_after_a_drive_while_held(false);
+        let (drive_end, view, published) = since_parked_after_a_drive(false, 3_360_000);
+        assert!(view.is_some_and(|s| s >= drive_end), "the shown Now's since when is before the drive: {view:?}");
+        assert!(
+            published.is_some_and(|s| s >= drive_end),
+            "the published since when is before the drive: {published:?}"
+        );
     }
 
-    /// Parked, the store held, a drive and parked again: since when the shown Now and the published Now say the car
-    /// is parked is at or after the drive's end (`kept`: spans kept from before the drive; else the small records).
-    fn since_after_a_drive_while_held(kept: bool) {
+    /// The span kept is from a read made while the car drove (its start a change of the buses awake mid-drive, well
+    /// after the drive began and well before it ended): since when it is parked is not from during the drive either.
+    /// One that starts within the gap that joins a drive (a minute before the fast path's last second of it: the
+    /// history's own end of the drive) stands.
+    #[test]
+    fn since_when_parked_after_a_drive_is_never_from_during_it_with_a_span_kept_mid_drive() {
+        let (drive_end, view, published) = since_parked_after_a_drive(true, 160_000);
+        assert!(view.is_some_and(|s| s >= drive_end), "the shown Now's since when is from during the drive: {view:?}");
+        assert!(
+            published.is_some_and(|s| s >= drive_end),
+            "the published since when is from during the drive: {published:?}"
+        );
+        let (drive_end, view, published) = since_parked_after_a_drive(true, 60_000);
+        assert_eq!(view, Some(drive_end - 60_000), "a since when within the drive's join gap was replaced");
+        assert_eq!(published, Some(drive_end - 60_000));
+    }
+
+    /// Two drives while the store is held, then a late log of another input (TeslaFi behind the Tesla API) with the
+    /// first drive's seconds and the park after it: the fast path does not take the first drive up again as the last
+    /// one ended, and the parked car's since when stays at or after the second drive's end.
+    #[test]
+    fn since_when_parked_after_two_drives_is_never_from_the_first_sent_again_late() {
         let (_dir, e, car) = kit();
         let now = crate::now_ms() / 1_000 * 1_000;
-        let parked_since = now - 3_600_000;
+        let park = |t_ms| Sample { t_ms, gear: Some(model::Gear::P), speed_kmh: Some(0.0), ..Sample::default() };
+        let drive = |t_ms| Sample { t_ms, gear: Some(model::Gear::D), speed_kmh: Some(40.0), ..Sample::default() };
+        e.note_now_live(car, &[park(now - 590_000)], Input::TeslaApi).unwrap();
+        keep_parked_span(&e, car, now - 3_600_000, now - 590_000);
+        let (go, store) = hold_store(&e, car);
+        // the first drive, the park after it, the second drive and the car parked since
+        let first: Vec<Sample> = (0..4).map(|i| drive(now - 560_000 + i * 30_000)).collect();
+        for s in &first {
+            e.note_now_live(car, std::slice::from_ref(s), Input::TeslaApi).unwrap();
+        }
+        e.note_now_live(car, &[park(now - 440_000)], Input::TeslaApi).unwrap();
+        let second_end = now - 300_000;
+        let mut t = now - 400_000;
+        while t <= second_end {
+            e.note_now_live(car, &[drive(t)], Input::TeslaApi).unwrap();
+            t += 25_000;
+        }
+        for t in [now - 270_000, now - 200_000, now - 130_000, now - 60_000] {
+            e.note_now_live(car, &[park(t)], Input::TeslaApi).unwrap();
+        }
+        // the other input's late log of the first drive, then the car's next second
+        let mut late = first.clone();
+        late.push(park(now - 440_000));
+        e.note_now_live(car, &late, Input::TeslafiApi).unwrap();
+        e.note_now_live(car, &[park(now - 30_000)], Input::TeslaApi).unwrap();
+        assert_eq!(e.inner.live.doing_last(car, now).map(|a| a.last_ms), Some(second_end), "the last drive known");
+        let (view, published) = since_now_and_published(&e, car);
+        assert_eq!(state_word_now(&e, car), "parked");
+        drop(go);
+        store.join().unwrap();
+        assert!(view.is_some_and(|s| s >= second_end), "the shown Now's since when is before the last drive: {view:?}");
+        assert!(
+            published.is_some_and(|s| s >= second_end),
+            "the published since when is before the last drive: {published:?}"
+        );
+    }
+
+    /// A span of the car's history read before its store was held, kept as the newest spans' read: parked
+    /// (`Online`) over `[start, end)` (made up).
+    fn keep_parked_span(e: &Engine, car: CarId, start_ms: u64, end_ms: u64) {
+        let span = model::StateSpan {
+            car,
+            state: model::State::Online,
+            start_ms,
+            end_ms,
+            buses: Vec::new(),
+            source: model::Source::Live,
+            inputs: model::Inputs::NONE,
+        };
+        lock(&e.inner.live.kept).insert((car, "newest spans"), (ReadFor::default(), Arc::new(vec![span])));
+    }
+
+    /// Since when the shown Now and the published Now say the car is in its state, read on a thread of its own (the
+    /// store held: within a few seconds).
+    fn since_now_and_published(e: &Engine, car: CarId) -> (Option<u64>, Option<u64>) {
+        let e = e.clone();
+        on_thread(Duration::from_secs(5), move || {
+            let view = crate::query::now::shown_view_live(&e, car).unwrap();
+            let (n, _) = crate::query::now::published_now_live(&e, car).unwrap();
+            (view.since_ms, n.and_then(|n| n.since_ms))
+        })
+        .expect("a Now waited for the car's store")
+    }
+
+    /// Parked, the store held, a drive and parked again; returns the drive's end (its last second) and since when the
+    /// shown Now and the published Now say the car is parked. `kept`: a parked span kept as read before (its start
+    /// `before_end` before the drive's end); else the small records say the car was parked since then.
+    fn since_parked_after_a_drive(kept: bool, before_end: u64) -> (u64, Option<u64>, Option<u64>) {
+        let (_dir, e, car) = kit();
+        let now = crate::now_ms() / 1_000 * 1_000;
+        let drive_end = now - 240_000;
+        let parked_since = drive_end - before_end;
         let park = |t_ms| Sample { t_ms, gear: Some(model::Gear::P), speed_kmh: Some(0.0), ..Sample::default() };
         let drive = |t_ms| Sample { t_ms, gear: Some(model::Gear::D), speed_kmh: Some(40.0), ..Sample::default() };
         e.note_now_live(car, &[park(now - 900_000)], Input::TeslaApi).unwrap();
         if kept {
-            // (made up: the history's span read before the drive, kept)
-            let span = model::StateSpan {
-                car,
-                state: model::State::Online,
-                start_ms: parked_since,
-                end_ms: now - 900_000,
-                buses: Vec::new(),
-                source: model::Source::Live,
-                inputs: model::Inputs::NONE,
-            };
-            lock(&e.inner.live.kept).insert((car, "newest spans"), (ReadFor::default(), Arc::new(vec![span])));
+            keep_parked_span(&e, car, parked_since, now - 60_000);
         } else {
             let mut meta = records::meta(e.db(), car).unwrap();
             meta.state_since_ms = Some(parked_since);
@@ -1963,7 +2077,6 @@ mod tests {
             records::put_meta(e.db(), car, &meta).unwrap();
         }
         let (go, store) = hold_store(&e, car);
-        let drive_end = now - 240_000;
         let mut t = now - 480_000;
         while t <= drive_end {
             e.note_now_live(car, &[drive(t)], Input::TeslaApi).unwrap();
@@ -1972,24 +2085,11 @@ mod tests {
         for t in [now - 180_000, now - 120_000, now - 60_000] {
             e.note_now_live(car, &[park(t)], Input::TeslaApi).unwrap();
         }
-        let got = {
-            let e = e.clone();
-            on_thread(Duration::from_secs(5), move || {
-                let view = crate::query::now::shown_view_live(&e, car).unwrap();
-                let (n, _) = crate::query::now::published_now_live(&e, car).unwrap();
-                (view.since_ms, n.and_then(|n| n.since_ms))
-            })
-            .expect("a Now waited for the car's store")
-        };
+        let (view, published) = since_now_and_published(&e, car);
         assert_eq!(state_word_now(&e, car), "parked");
         drop(go);
         store.join().unwrap();
-        let (view, published) = got;
-        assert!(view.is_some_and(|s| s >= drive_end), "the shown Now's since when is before the drive: {view:?}");
-        assert!(
-            published.is_some_and(|s| s >= drive_end),
-            "the published since when is before the drive: {published:?}"
-        );
+        (drive_end, view, published)
     }
 
     /// The car's state word as its Now says it with no history read (the store held, nothing kept).
@@ -2195,6 +2295,43 @@ mod tests {
         assert_eq!(got, vec![(1, 0, false); 4]);
         drop(go);
         store.join().unwrap();
+    }
+
+    /// An SMO second merged while an API input's data is stored, its merge reading the store's newest API fix between
+    /// the input's points written and its newest time put in the car's small records (the read finds the time before:
+    /// the fix before the new one, or none for the input's first data): once the store has the new time, the fix known
+    /// here is the one stored, never the older one that read found, before and after the stored data's own merge.
+    #[test]
+    fn a_merge_reading_the_api_fix_while_an_input_s_data_is_stored_never_steps_the_fix_known_back() {
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() / 1_000 * 1_000 - 3_600_000;
+        let known = move |e: &Engine| e.inner.live.api_fix(car).map(|(s, _)| s.t_ms);
+        // (what the merge between found, and what was known once the store had the new time)
+        let between = Arc::new(Mutex::new(Vec::new()));
+        let noted = Arc::new(Mutex::new(Vec::new()));
+        {
+            let (between, noted) = (between.clone(), noted.clone());
+            let smo = AtomicU64::new(t + 30_000);
+            *lock(&e.inner.live.api_stored_hook) = Some(Arc::new(move |e: &Engine, car: CarId, put: bool| {
+                if put {
+                    lock(&noted).push(known(e));
+                    return;
+                }
+                // (made-up places) an SMO second with a fix: its merge reads the API's newest fix from the store
+                let at = smo.fetch_add(1_000, Ordering::SeqCst);
+                e.note_now_from(car, &[fix(at, 10.0001, -30.0001)], Input::Smo).unwrap();
+                lock(&between).push(known(e));
+            }));
+        }
+        // the input's first data, then newer data
+        e.api_store_for_tests(Input::TeslaApi, car, vec![fix(t, 10.0, -30.0)], Vec::new()).unwrap();
+        assert_eq!(known(&e), Some(t));
+        e.api_store_for_tests(Input::TeslaApi, car, vec![fix(t + 60_000, 10.1, -30.1)], Vec::new()).unwrap();
+        assert_eq!(known(&e), Some(t + 60_000));
+        *lock(&e.inner.live.api_stored_hook) = None;
+        // (the merges did read the store between: what they found there)
+        assert_eq!(*lock(&between), vec![None, Some(t)], "the merges between found what the store had before");
+        assert_eq!(*lock(&noted), vec![Some(t), Some(t + 60_000)], "the fix known once the store had the new time");
     }
 
     /// A read of the store's newest API fix made before the fix known here was changed by the store (a newer fix
