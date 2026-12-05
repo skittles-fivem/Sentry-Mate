@@ -1435,6 +1435,63 @@ fn a_gps_layout_change_rebuilds_positions_only() {
     });
 }
 
+/// Logs that pile up in the car's lane while it works go newest first, a hold of the car each when their work takes
+/// a while, each hold's window built before the next log: the drive they make together still gets the id the logs
+/// worked on in the order they came give it (the one of its start, as a whole rebuild makes it), not the one of the
+/// piece of it the newest log's window built first.
+#[test]
+fn logs_worked_newest_first_give_a_drive_the_id_of_the_order_they_came_in() {
+    rt().block_on(async {
+        let k = kit();
+        let trip = Trip { a: 70, b: 250 };
+        // each log's work holds the car past the lane's budget (250 ms): one log per hold
+        k.engine.lane_log_pause_for_tests(300);
+        for i in 0..5 {
+            send_smo(&k, i, trip).await;
+        }
+        k.engine.idle().await;
+        k.engine.lane_log_pause_for_tests(0);
+        let car = k.db.car_for_key(KEY).unwrap().unwrap();
+        assert_eq!(k.engine.stats().logs_decoded, 5);
+        let ds = drives(&k, car);
+        assert_eq!(ds.len(), 1, "one drive: {ds:?}");
+        let start_s = (T0 + trip.a * 1000) / 1000;
+        assert_eq!(ds[0].id, ((u64::from(car) << 32) | start_s).to_string(), "the id of the drive's start");
+        let live = history(&k, car);
+
+        let whole = k.engine.rebuild(engine::Scope::car(car)).unwrap();
+        assert_eq!(job_done(&k, whole.id).await.done, 5);
+        assert_eq!(history(&k, car), live, "a whole rebuild gives the same history, ids included");
+    });
+}
+
+/// Logs of a drive's start that come after the rest of it (late, not merely worked on later) still leave the drive
+/// the id it had, whatever the holds the lane works on them in.
+#[test]
+fn logs_that_come_late_leave_a_drive_the_id_it_had() {
+    rt().block_on(async {
+        let k = kit();
+        let trip = Trip { a: 70, b: 250 };
+        for i in 2..5 {
+            send_smo(&k, i, trip).await;
+        }
+        k.engine.idle().await;
+        let car = k.db.car_for_key(KEY).unwrap().unwrap();
+        let before = drives(&k, car);
+        assert_eq!(before.len(), 1, "{before:?}");
+        k.engine.lane_log_pause_for_tests(300);
+        for i in 0..2 {
+            send_smo(&k, i, trip).await;
+        }
+        k.engine.idle().await;
+        k.engine.lane_log_pause_for_tests(0);
+        let after = drives(&k, car);
+        assert_eq!(after.len(), 1, "{after:?}");
+        assert_eq!(after[0].id, before[0].id, "the drive keeps its id");
+        assert!(after[0].distance_km > before[0].distance_km, "the late logs are in it: {after:?}");
+    });
+}
+
 /// A GPS layout change that holds a day's Now writes it under the car's Now lock, as every other change of the Now:
 /// the live fast path, which takes that lock alone, cannot merge onto the older stored Now between the held Now being
 /// taken out and stored and have its newer write win over the day's.

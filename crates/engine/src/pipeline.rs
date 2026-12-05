@@ -1837,9 +1837,14 @@ impl Engine {
         // a drive or charge that was already there (seen first by one input, then by the other, or by a late log)
         // keeps its id, so what points at it (purpose, notes, costs) stays with it
         let in_window = |s: u64| s >= from && s < to;
+        // (except one the car's lane made working on a log ahead of one that came before it, in a window the lane
+        // rebuilds for a log that came before: the ids come out as the logs worked on in the order they came give them,
+        // [`crate::lane::IdsAhead`])
+        let ahead = self.ids_ahead(car).unwrap_or_default();
+        let (no_drives, no_charges) = (&ahead.drives, &ahead.charges);
         let old_drives: Vec<(u64, u64, u64)> = all_rows::<Drive>(db, car, from, to, Some(Source::Live))?
             .into_iter()
-            .filter(|d| in_window(d.start_ms))
+            .filter(|d| in_window(d.start_ms) && !no_drives.contains(&d.id))
             .map(|d| (d.id, d.start_ms, d.end_ms))
             .collect();
         let spans: Vec<(u64, u64)> = t.drives.iter().map(|d| (d.start_ms, d.end_ms)).collect();
@@ -1849,7 +1854,7 @@ impl Engine {
         }
         let old_charges: Vec<(u64, u64, u64)> = all_rows::<Charge>(db, car, from, to, Some(Source::Live))?
             .into_iter()
-            .filter(|c| in_window(c.start_ms))
+            .filter(|c| in_window(c.start_ms) && !no_charges.contains(&c.id))
             .map(|c| (c.id, c.start_ms, c.end_ms))
             .collect();
         let spans: Vec<(u64, u64)> = t.charges.iter().map(|c| (c.start_ms, c.end_ms)).collect();
@@ -1862,6 +1867,13 @@ impl Engine {
             if let Some(i) = new_ids.iter().position(|x| x == cid) {
                 *cid = carried[i];
             }
+        }
+        if let Some(made_by) = ahead.made_by {
+            // (the rows made now: an id no row kept here had)
+            let new = |old: &[(u64, u64, u64)], id: &u64| !old.iter().any(|o| o.0 == *id);
+            let drives: Vec<u64> = t.drives.iter().map(|d| d.id).filter(|id| new(&old_drives, id)).collect();
+            let charges: Vec<u64> = t.charges.iter().map(|c| c.id).filter(|id| new(&old_charges, id)).collect();
+            self.ids_made_ahead(car, made_by, &drives, &charges);
         }
         let mut drives: Vec<Drive> = t.drives;
         for d in &mut drives {
