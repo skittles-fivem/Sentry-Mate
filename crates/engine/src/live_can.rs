@@ -75,6 +75,33 @@ struct CarLive {
     frames: u64,
 }
 
+impl CarLive {
+    fn new(profile: dbc::Profile, now: u64) -> CarLive {
+        CarLive {
+            builder: timeline::SampleBuilder::new(profile, timeline::SampleParams::default()),
+            decoder: dbc::Decoder::new(profile, &serde_json::Value::Null),
+            ids: timeline::live_message_ids(profile).into_iter().map(|(id, _)| id).collect(),
+            now: None,
+            seen: 0,
+            gear_held: None,
+            charging_held: None,
+            time_to_full: None,
+            doing: None,
+            newest_us: 0,
+            arrived_ms: now,
+            frames: 0,
+        }
+    }
+}
+
+/// Lets go the cars idle for [`IDLE_MS`] at `now`, but not one being read or about to be (held elsewhere: a batch of
+/// its frames took it and will lock it next), whose frames would go into a view no longer in the map.
+fn sweep(cars: &mut HashMap<CarId, Arc<Mutex<CarLive>>>, now: u64) {
+    cars.retain(|_, c| {
+        Arc::strong_count(c) > 1 || c.try_lock().map_or(true, |c| now.saturating_sub(c.arrived_ms) <= IDLE_MS)
+    });
+}
+
 #[derive(Default)]
 struct State {
     /// The cars opened for a live stream: (their DBC set, when looked up).
@@ -132,27 +159,9 @@ impl Engine {
             // (cars idle for long let go now and then, so the map holds only cars that stream; one being read is not)
             if now.saturating_sub(st.swept_ms) >= SWEEP_MS {
                 st.swept_ms = now;
-                st.cars.retain(|_, c| c.try_lock().map_or(true, |c| now.saturating_sub(c.arrived_ms) <= IDLE_MS));
+                sweep(&mut st.cars, now);
             }
-            st.cars
-                .entry(car)
-                .or_insert_with(|| {
-                    Arc::new(Mutex::new(CarLive {
-                        builder: timeline::SampleBuilder::new(profile, timeline::SampleParams::default()),
-                        decoder: dbc::Decoder::new(profile, &serde_json::Value::Null),
-                        ids: timeline::live_message_ids(profile).into_iter().map(|(id, _)| id).collect(),
-                        now: None,
-                        seen: 0,
-                        gear_held: None,
-                        charging_held: None,
-                        time_to_full: None,
-                        doing: None,
-                        newest_us: 0,
-                        arrived_ms: now,
-                        frames: 0,
-                    }))
-                })
-                .clone()
+            st.cars.entry(car).or_insert_with(|| Arc::new(Mutex::new(CarLive::new(profile, now)))).clone()
         };
         {
             // (the car's own lock alone, never with the view's: the frames of other cars go on meanwhile)
@@ -323,5 +332,18 @@ pub(crate) mod tests {
         assert_eq!(e.live_can_now(car).unwrap().sample.extra.battery_inlet_c, Some(21.5));
         // nothing of it in the car's Now
         assert_eq!(e.db().entry(car).unwrap().and_then(|x| x.summary.now), before);
+    }
+
+    #[test]
+    fn the_sweep_lets_go_an_idle_car_but_not_one_a_batch_of_frames_holds() {
+        let p = dbc::Profile::Tesla3Y;
+        let held = Arc::new(Mutex::new(CarLive::new(p, 0)));
+        let mut cars = HashMap::from([(1, held.clone()), (2, Arc::new(Mutex::new(CarLive::new(p, 0))))]);
+        sweep(&mut cars, IDLE_MS + 1);
+        assert!(cars.contains_key(&1), "a batch of its frames took it and has not locked it yet");
+        assert!(!cars.contains_key(&2));
+        drop(held);
+        sweep(&mut cars, IDLE_MS + 1);
+        assert!(cars.is_empty());
     }
 }
