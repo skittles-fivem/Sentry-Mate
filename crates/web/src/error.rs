@@ -132,6 +132,13 @@ impl ApiError {
         .header(http::header::RETRY_AFTER, "30")
     }
 
+    /// `503 restarting` with `Retry-After`: the web side stopped (a restart, an import switched to) and a write of the
+    /// data folder that would start now is refused ([`crate::writes::WebWrites`]).
+    pub fn restarting() -> ApiError {
+        ApiError::new(503, "restarting", "The server is starting again (a restart, an import). Try again in a moment.")
+            .header(http::header::RETRY_AFTER, "30")
+    }
+
     /// `501 not_built`: an endpoint whose server side is still being written.
     pub fn not_built(what: &str) -> ApiError {
         ApiError::new(501, "not_built", format!("{what} is not built into this server yet."))

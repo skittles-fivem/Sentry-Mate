@@ -404,7 +404,7 @@ async fn patch_prefs(
     let changed: Vec<String> = body.0.keys().cloned().collect();
     let viewer = v.clone();
     let prefs = app
-        .blocking_reads(move |app| {
+        .blocking_writes(move |app| {
             let id = viewer.id();
             app.prefs.update(id, |own| {
                 for (k, val) in body.0 {

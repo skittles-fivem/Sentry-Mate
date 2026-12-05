@@ -299,12 +299,35 @@ pub fn web_state(
     // the Tesla API input: builds nothing that talks to the network (the start starts its pollers, none without an
     // account)
     let events = web::Events::new();
-    let tesla = Arc::new(web::resources::tesla::service(data, v.clone(), engine, audit.clone(), events.clone()));
+    // (the web side's own writes to the data folder, the inputs' audit entries among them: a stop of the web side
+    // waits for them before the data folder may change)
+    let writes = web::WebWrites::default();
+    let tesla = Arc::new(web::resources::tesla::service(
+        data,
+        v.clone(),
+        engine,
+        audit.clone(),
+        events.clone(),
+        writes.clone(),
+    ));
     // the TeslaFi input: the same, nothing connects before an admin adds a TeslaFi token
-    let teslafi = Arc::new(web::resources::teslafi::service(data, v.clone(), engine, audit.clone(), events.clone()));
+    let teslafi = Arc::new(web::resources::teslafi::service(
+        data,
+        v.clone(),
+        engine,
+        audit.clone(),
+        events.clone(),
+        writes.clone(),
+    ));
     // the local TeslaMate: the same, nothing connects before an admin adds its settings
-    let teslamate_local =
-        Arc::new(web::resources::teslamate_local::service(data, v.clone(), engine, audit, events.clone()));
+    let teslamate_local = Arc::new(web::resources::teslamate_local::service(
+        data,
+        v.clone(),
+        engine,
+        audit,
+        events.clone(),
+        writes.clone(),
+    ));
     // the Wall Connectors: the same, nothing is read before an admin adds one
     let wall_connector = Arc::new(web::resources::wall_connector::service(data, v.clone()));
     // the uploaded backups of finished imports are packed by compaction: the web side knows which, the engine when
@@ -312,6 +335,7 @@ pub fn web_state(
     engine.compact_step(imports.kept_step(&data.join("web"), v.clone()));
     let app = web::AppState::builder(acc, v, data.join("web"))
         .events(events)
+        .web_writes(writes.clone())
         .service(tesla)
         .service(teslafi)
         .service(teslamate_local)
@@ -331,7 +355,8 @@ pub fn web_state(
         .service(imports)
         .service(Arc::new(
             web::moving::MoveSite::new(data.to_path_buf(), keys.to_path_buf(), env!("CARGO_PKG_VERSION"))
-                .keeping_claim(claim),
+                .keeping_claim(claim)
+                .counting_writes(writes),
         ));
     let app = match network {
         Some(n) => app.service(Arc::new(n)),

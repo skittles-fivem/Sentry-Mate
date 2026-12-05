@@ -71,12 +71,14 @@ pub mod sw;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 pub mod units;
+pub mod writes;
 
 pub use ctx::{Admin, CarParam, CarsParam, JsonBody, Viewer};
 pub use error::{ApiError, ApiResult, Fields};
 pub use events::{Event, Events, FleetChange};
 pub use query::{Page, Params};
 pub use server::{Conn, serve};
+pub use writes::{WebWrite, WebWrites};
 
 use accounts::{Accounts, Clock};
 use axum::Router;
@@ -170,6 +172,8 @@ pub struct Inner {
     pub deck: resources::stream_deck::Deck,
     /// The cars' live stream switches ([`resources::live_link`]): their sealed file in `dir`.
     pub live_streams: resources::live_link::LiveStreams,
+    /// The web side's own writes to the data folder under way ([`writes`]): a stop of the web side waits for them.
+    pub web_writes: WebWrites,
     services: HashMap<std::any::TypeId, Arc<dyn Any + Send + Sync>>,
 }
 
@@ -196,6 +200,7 @@ pub struct Builder {
     heavy: (usize, std::time::Duration),
     release: Option<(Arc<dyn release::Fetch>, release::Build)>,
     this_build: release::Build,
+    web_writes: WebWrites,
     services: HashMap<std::any::TypeId, Arc<dyn Any + Send + Sync>>,
 }
 
@@ -267,6 +272,13 @@ impl Builder {
         self
     }
 
+    /// The count of the web side's own writes to the data folder (default: a new one), shared with what writes for
+    /// the web side outside it (the inputs' audit hooks).
+    pub fn web_writes(mut self, w: WebWrites) -> Builder {
+        self.web_writes = w;
+        self
+    }
+
     /// Hands the frame an engine part (one per type) that handlers read back with [`AppState::service`].
     pub fn service<T: Send + Sync + 'static>(mut self, s: Arc<T>) -> Builder {
         self.services.insert(std::any::TypeId::of::<T>(), s);
@@ -310,6 +322,7 @@ impl Builder {
             overview,
             deck,
             live_streams,
+            web_writes: self.web_writes,
             services: self.services,
         })))
     }
@@ -334,6 +347,7 @@ impl AppState {
             heavy: (heavy::RUNNING, heavy::WAIT),
             release: None,
             this_build: release::Build::local(),
+            web_writes: WebWrites::default(),
             services: HashMap::new(),
         }
     }
@@ -385,26 +399,58 @@ impl AppState {
     /// ends: nothing waits for it, and it is never held while waiting for a lock the stop holds (the stop holds none
     /// while it waits).
     ///
-    /// Work that writes nothing of the history's and must answer while the history stops ([`AppState::blocking_reads`]):
-    /// the live Now and the event stream, signing in and the accounts, the move's own pages.
+    /// It is counted among the web side's own writes as well ([`AppState::blocking_writes`]): it may write the web
+    /// side's files too, and with no history running here nothing else would wait for it.
+    ///
+    /// Work that writes nothing of the history's and must answer while the history stops: [`AppState::blocking_writes`]
+    /// (signing in and the accounts, the audit log, the preferences, the packs, the move's own pages), or
+    /// [`AppState::blocking_reads`] when it writes nothing at all (the live Now, the event stream, the Stream Deck).
     pub async fn blocking<R: Send + 'static>(
         &self,
         f: impl FnOnce(&AppState) -> ApiResult<R> + Send + 'static,
     ) -> ApiResult<R> {
         let writer = self.history_writer()?;
+        let write = self.web_write()?;
         let me = self.clone();
         tokio::task::spawn_blocking(move || {
             // (given back once the work ended, however it ended)
-            let _writer = writer;
+            let (_writer, _write) = (writer, write);
             f(&me)
         })
         .await
         .map_err(|e| ApiError::server(format!("a task failed: {e}")))?
     }
 
-    /// [`AppState::blocking`] for work that never writes the db or the data folder of the history (account work:
-    /// password hashing takes a few hundred ms on purpose; the live Now; the event stream; the move's pages): it holds
-    /// no writer, a stop of the history does not wait for it, and it runs while the history stops.
+    /// [`AppState::blocking`] for work that never writes the db of the history but may write the data folder for the
+    /// web side (account work: a sign-in writes its session, password hashing takes a few hundred ms on purpose; the
+    /// audit log; the preferences; the packs; the move's pages): it holds no writer of the history, a stop of the
+    /// history does not wait for it, and it runs while the history stops. It is counted among the web side's own
+    /// writes ([`writes`]): a stop of the web side waits for it before the data folder may change (a restart, an
+    /// import switched to), and once the web side stopped it is not run (`503 restarting`, never a wait).
+    pub async fn blocking_writes<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&AppState) -> ApiResult<R> + Send + 'static,
+    ) -> ApiResult<R> {
+        let write = self.web_write()?;
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || {
+            // (given back once the work ended, however it ended)
+            let _write = write;
+            f(&me)
+        })
+        .await
+        .map_err(|e| ApiError::server(format!("a task failed: {e}")))?
+    }
+
+    /// A place among the web side's own writes for a write about to start ([`writes::WebWrites::begin`]): `503
+    /// restarting` once the web side stopped. Never waits.
+    pub fn web_write(&self) -> ApiResult<WebWrite> {
+        self.web_writes.begin()
+    }
+
+    /// [`AppState::blocking`] for work that writes nothing at all, neither the db nor the data folder (the live Now;
+    /// the event stream; the Stream Deck's reads; the overview's and the live streams' views): it holds no writer and
+    /// is counted nowhere, a stop waits for none of it, and it runs while the history stops.
     pub async fn blocking_reads<R: Send + 'static>(
         &self,
         f: impl FnOnce(&AppState) -> ApiResult<R> + Send + 'static,

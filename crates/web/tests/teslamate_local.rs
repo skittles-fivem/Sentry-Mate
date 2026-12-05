@@ -58,8 +58,15 @@ async fn world_with(opts: tmlocal::Options) -> World {
         .unwrap();
     let audit = Arc::new(accounts::Audit::open(data.join("audit"), v.clone(), accounts::system_clock()).unwrap());
     let events = web::Events::new();
-    let svc =
-        Arc::new(web::resources::teslamate_local::service_with(&data, v, &engine, audit.clone(), events.clone(), opts));
+    let svc = Arc::new(web::resources::teslamate_local::service_with(
+        &data,
+        v,
+        &engine,
+        audit.clone(),
+        events.clone(),
+        opts,
+        web::WebWrites::default(),
+    ));
     let (e2, d2, s2, ev2) = (engine.clone(), db.clone(), svc.clone(), events.clone());
     let s =
         TestServer::start_with(move |b| b.events(ev2).cars(Arc::new(EngineCars(d2))).service(Arc::new(e2)).service(s2))

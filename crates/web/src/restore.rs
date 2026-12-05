@@ -357,7 +357,7 @@ pub(crate) async fn start(
     let s = site(&app)?;
     let s2 = s.clone();
     let h2 = headers.clone();
-    app.blocking_reads(move |app| claimed(app, &s2, &h2).map(|_| ())).await?;
+    app.blocking_writes(move |app| claimed(app, &s2, &h2).map(|_| ())).await?;
     let size = size
         .filter(|n| (1..=MAX_EXPORT).contains(n))
         .ok_or_else(|| ApiError::invalid("size", "Between 1 byte and 64 TB."))?;
@@ -397,7 +397,7 @@ pub(crate) async fn start(
         ));
     }
     let (out, fresh) = app
-        .blocking_reads(move |app| {
+        .blocking_writes(move |app| {
             claimed(app, &s, &headers)?;
             let ex = moving::ExportFile::from_head(&head, size, &s.app_version).map_err(header_error)?.named(&name);
             // the Argon2id settings come from the file, not yet proven: no more than this server's own
@@ -525,7 +525,7 @@ pub(crate) async fn chunk(State(app): State<AppState>, req: Request) -> ApiResul
     // the claim before anything of the request is read
     let s = site(&app)?;
     let (s2, h2) = (s.clone(), headers.clone());
-    app.blocking_reads(move |app| claimed(app, &s2, &h2).map(|_| ())).await?;
+    app.blocking_writes(move |app| claimed(app, &s2, &h2).map(|_| ())).await?;
     let ct = headers.get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     if !ct.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/offset+octet-stream") {
         return Err(ApiError::bad_input("Content-Type", "Send the chunk as application/offset+octet-stream."));
@@ -538,7 +538,7 @@ pub(crate) async fn chunk(State(app): State<AppState>, req: Request) -> ApiResul
     if bytes.is_empty() {
         return Err(ApiError::bad_input("body", "Send the chunk's bytes."));
     }
-    app.blocking_reads(move |app| {
+    app.blocking_writes(move |app| {
         claimed(app, &s, &headers)?;
         let slot = &s.restore;
         if slot.storing.swap(true, Ordering::SeqCst) {
@@ -657,7 +657,7 @@ async fn start_plain(
     let (admin_name, admin_password) = (admin_name.unwrap_or_default(), admin_password.unwrap_or_default());
     let s = site(&app)?;
     let (out, fresh) = app
-        .blocking_reads(move |app| {
+        .blocking_writes(move |app| {
             claimed(app, &s, &headers)?;
             let pf = moving::plain_import::PlainFile::from_head(&head, size, &s.app_version)
                 .map_err(header_error)?

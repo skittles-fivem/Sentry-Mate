@@ -114,7 +114,7 @@ impl Viewer {
         );
         let (who, ip) = (self.name().to_string(), self.client().address);
         let (action, details) = (action.to_string(), audit_details(target, summary));
-        app.blocking_reads(move |app| Ok(app.accounts.audit().record(Some(&who), Some(ip), &action, &details)?)).await
+        app.blocking_writes(move |app| Ok(app.accounts.audit().record(Some(&who), Some(ip), &action, &details)?)).await
     }
 
     pub(crate) fn audited(&self) -> bool {

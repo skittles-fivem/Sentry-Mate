@@ -92,6 +92,8 @@ pub struct MoveSite {
     pause: Option<Pause>,
     /// Tests: a step named here fails when this says so (see [`MoveSite::with_fault`]).
     fault: Option<Fault>,
+    /// The web side's own writes ([`crate::writes`]) the export's state file is written among ([`MoveSite::owned`]).
+    writes: crate::WebWrites,
 }
 
 /// A test's hook ([`MoveSite::with_pause`]).
@@ -339,7 +341,15 @@ impl MoveSite {
             setup_gate: Mutex::new(()),
             pause: None,
             fault: None,
+            writes: crate::WebWrites::default(),
         }
+    }
+
+    /// The export's state file is written counted among `writes` (the web side's own writes: the program's
+    /// [`crate::Builder::web_writes`]), none once the web side stopped.
+    pub fn counting_writes(mut self, writes: crate::WebWrites) -> MoveSite {
+        self.writes = writes;
+        self
     }
 
     /// Tests only: how long the start waits for a kept export file a stopped web side still holds.
@@ -503,7 +513,7 @@ pub(crate) async fn confirm(app: &AppState, v: &crate::Viewer, body: &JsonBody) 
     let password = body.req_str("password")?.to_string();
     let code = body.str("two_step")?.map(str::to_string);
     let v = v.clone();
-    app.blocking_reads(move |app| match app.accounts.confirm(v.signed_in(), &password, code.as_deref()) {
+    app.blocking_writes(move |app| match app.accounts.confirm(v.signed_in(), &password, code.as_deref()) {
         Ok(()) => Ok(()),
         Err(accounts::Error::WrongPassword | accounts::Error::WrongCredentials) => {
             Err(ApiError::new(403, "wrong_password", "That password is not right.")
@@ -565,7 +575,7 @@ fn paused(app: &AppState) -> bool {
 
 async fn system_move(State(app): State<AppState>, Admin(_): Admin) -> ApiResult<Json<Value>> {
     let s = site(&app)?;
-    app.blocking_reads(move |app| old_view(&s, app).map(Json)).await
+    app.blocking_writes(move |app| old_view(&s, app).map(Json)).await
 }
 
 /// `POST /system/move` `{ password, two_step?, anywhere?, replace? }`: a move code, shown this once.
@@ -575,7 +585,7 @@ async fn make_code(State(app): State<AppState>, Admin(v): Admin, body: JsonBody)
     confirm(&app, &v, &body).await?;
     let s = site(&app)?;
     let (mut out, id) = app
-        .blocking_reads(move |app| {
+        .blocking_writes(move |app| {
             let made = moving::old::make_code(&s.data, &app.vault, anywhere, replace).map_err(moving_error)?;
             let mut out = old_view(&s, app)?;
             if let Value::Object(m) = &mut out {
@@ -596,7 +606,7 @@ async fn make_code(State(app): State<AppState>, Admin(v): Admin, body: JsonBody)
 async fn cancel_move(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<Json<Value>> {
     let s = site(&app)?;
     let (out, what) = app
-        .blocking_reads(move |app| {
+        .blocking_writes(move |app| {
             let c = moving::old::cancel(&s.data, &app.vault).map_err(moving_error)?;
             let (what, id) = match c {
                 moving::old::Cancelled::Nothing => ("nothing", String::new()),
@@ -629,7 +639,7 @@ async fn undo_move(State(app): State<AppState>, Admin(v): Admin, body: JsonBody)
     confirm(&app, &v, &body).await?;
     let s = site(&app)?;
     let out = app
-        .blocking_reads(move |app| {
+        .blocking_writes(move |app| {
             let Some(moved) = moving::old::undo(&s.data, &app.vault).map_err(moving_error)? else {
                 return Err(ApiError::conflict("not_moved", "This server has not moved."));
             };
@@ -902,8 +912,10 @@ impl MoveSite {
     }
 
     /// Runs `f` only while this is the latest web side of its data folder (under the lock that makes a newer one
-    /// take over): a replaced web side writes nothing of the export's state.
+    /// take over): a replaced web side writes nothing of the export's state. Counted among the web side's own writes
+    /// while it writes: a web side that stopped (about to be replaced) writes nothing either.
     fn owned<T>(&self, f: impl FnOnce() -> T) -> Result<T, String> {
+        let Ok(_write) = self.writes.begin() else { return Err(REPLACED.to_string()) };
         let owners = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
         if owners.get(&self.data) != Some(&self.generation) {
             return Err(REPLACED.to_string());
@@ -1145,7 +1157,7 @@ enum Taken {
 async fn retry_pending(s: &Arc<MoveSite>, app: &AppState) -> ApiResult<()> {
     if s.has_pending() {
         let s = s.clone();
-        app.blocking_reads(move |app| {
+        app.blocking_writes(move |app| {
             s.retry_pending(app);
             Ok(())
         })
@@ -1176,6 +1188,9 @@ async fn make_export(State(app): State<AppState>, Admin(v): Admin, body: JsonBod
     confirm(&app, &v, &body).await?;
     let s = site(&app)?;
     retry_pending(&s, &app).await?;
+    // (the job writes the snapshot's folder and the state file: counted among the web side's own writes until it
+    // ends, so a stop of the web side waits for it; none starts once the web side stopped)
+    let write = app.web_write()?;
     let now = app.now();
     let mut b = [0u8; 8];
     getrandom::fill(&mut b).map_err(|e| ApiError::server(format!("an id: {e}")))?;
@@ -1223,6 +1238,7 @@ async fn make_export(State(app): State<AppState>, Admin(v): Admin, body: JsonBod
     let engine = app.service::<engine::Engine>().ok();
     let id2 = id.clone();
     tokio::task::spawn_blocking(move || {
+        let _write = write;
         if let Some(f) = &pause {
             f("export-start");
         }
@@ -1338,7 +1354,13 @@ async fn remove_export(State(app): State<AppState>, Admin(v): Admin, Path(id): P
         preparing
     };
     let d = s.data.clone();
-    tokio::task::spawn_blocking(move || moving::export::remove_unused_snapshots(&d));
+    // (counted among the web side's own writes; none once the web side stopped: the next start removes them)
+    if let Ok(write) = app.web_write() {
+        tokio::task::spawn_blocking(move || {
+            let _write = write;
+            moving::export::remove_unused_snapshots(&d)
+        });
+    }
     let words = if cancelled { "Cancelled the export file being made." } else { "Removed the export file." };
     v.audit(&app, "export-removed", Some(&target("export", None, &id)), words).await?;
     Ok(Json(json!({ "deleted": true, "id": id, "cancelled": cancelled })))
@@ -1587,7 +1609,7 @@ async fn claim(State(app): State<AppState>, Extension(conn): Extension<Conn>, bo
     let typed = normal_code(body.req_str("setup_code")?);
     let s = site(&app)?;
     let file = app.setup_code_file.clone().unwrap_or_else(|| app.dir.join("SETUP-CODE.txt"));
-    app.blocking_reads(move |app| {
+    app.blocking_writes(move |app| {
         if !app.accounts.needs_setup() {
             return Err(ApiError::conflict("setup_done", "This server is set up: sign in."));
         }
@@ -1633,7 +1655,7 @@ async fn fresh(
     let zone = body.str("time_zone")?.map(str::to_string);
     let s = site(&app)?;
     let recovery_file = s.recovery_file();
-    app.blocking_reads(move |app| {
+    app.blocking_writes(move |app| {
         let _gate = s.setup_gate();
         let code = claimed(app, &s, &headers)?;
         refuse_if_busy(&s)?;
@@ -1809,7 +1831,7 @@ async fn move_here(
         return Err(ApiError::bad_input("code", &e.to_string()));
     }
     let s = site(&app)?;
-    app.blocking_reads(move |app| {
+    app.blocking_writes(move |app| {
         // held until the move's files are on disk: no first admin is made in between
         let gate = s.setup_gate();
         claimed(app, &s, &headers)?;
@@ -1865,7 +1887,7 @@ async fn move_finish(
     }
     let key = Zeroizing::new(body.req_str("recovery_key")?.trim().to_string());
     let s = site(&app)?;
-    app.blocking_reads(move |app| {
+    app.blocking_writes(move |app| {
         claimed(app, &s, &headers)?;
         let Some(st) = moving::pull::status(&s.data, &s.keys).map_err(moving_error)? else {
             return Err(ApiError::new(404, "no_such_job", "No move into this server is under way."));
@@ -1925,7 +1947,7 @@ pub(crate) fn job_target(job: &Value) -> String {
 
 async fn setup_job(State(app): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let s = site(&app)?;
-    app.blocking_reads(move |app| {
+    app.blocking_writes(move |app| {
         // once set up, still for the browser that holds the claim: the page shows the restore's `done` and `result`
         if app.accounts.needs_setup() || holds_claim(app, &s, &headers).is_none() {
             claimed(app, &s, &headers)?;
@@ -1941,7 +1963,7 @@ async fn give_up_job(
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     let s = site(&app)?;
-    app.blocking_reads(move |app| {
+    app.blocking_writes(move |app| {
         claimed(app, &s, &headers)?;
         let job = job_view(app, &s)?.ok_or_else(|| ApiError::not_found("no_such_job"))?;
         if job["kind"] == "restore" {

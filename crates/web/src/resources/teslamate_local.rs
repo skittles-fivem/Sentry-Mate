@@ -47,15 +47,17 @@ pub type TeslamateLocalService = tmlocal::Service<engine::TeslamateLocalSink>;
 /// The local TeslaMate input of a server over `engine`, keeping its settings sealed with `vault` in
 /// `data/teslamate-local`. Builds nothing that talks to the network; [`TeslamateLocalService::start`] starts reading
 /// (nothing without the settings file). When it gets into trouble an audit entry is written in the server's name and
-/// the admins' pages get a notice ([`notice`]), once per trouble while it lasts.
+/// the admins' pages get a notice ([`notice`]), once per trouble while it lasts. The audit entries are counted among
+/// the web side's writes (`writes`: [`crate::writes`]).
 pub fn service(
     data: &std::path::Path,
     vault: Arc<vault::Vault>,
     engine: &Engine,
     audit: Arc<accounts::Audit>,
     events: Events,
+    writes: crate::WebWrites,
 ) -> TeslamateLocalService {
-    service_with(data, vault, engine, audit, events, tmlocal::Options::default())
+    service_with(data, vault, engine, audit, events, tmlocal::Options::default(), writes)
 }
 
 /// [`service`] with its own connection options (tests: a short quiet time, short waits).
@@ -66,6 +68,7 @@ pub fn service_with(
     audit: Arc<accounts::Audit>,
     events: Events,
     opts: tmlocal::Options,
+    writes: crate::WebWrites,
 ) -> TeslamateLocalService {
     // the troubles told already (a trouble that lasts is told once)
     let told: Mutex<HashSet<Trouble>> = Mutex::new(HashSet::new());
@@ -81,17 +84,11 @@ pub fn service_with(
             let n = notice(p, now_ms());
             let details = audit_details(Some(TARGET), &n.message);
             let (audit, what) = (audit.clone(), audit_action(p.trouble));
-            let write = move || {
+            crate::writes::hook_write(&writes, move || {
                 if let Err(e) = audit.record(None, None, what, &details) {
                     tracing::warn!("audit: {e}");
                 }
-            };
-            match tokio::runtime::Handle::try_current() {
-                Ok(h) => {
-                    h.spawn_blocking(write);
-                }
-                Err(_) => write(),
-            }
+            });
             if let Ok(v) = serde_json::to_value(&n) {
                 events.publish(Event::Notice { notice: Arc::new(v), admins_only: true, every_car: true });
             }

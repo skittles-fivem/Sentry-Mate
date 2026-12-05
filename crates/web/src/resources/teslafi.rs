@@ -95,8 +95,9 @@ pub fn service(
     engine: &Engine,
     audit: Arc<accounts::Audit>,
     events: Events,
+    writes: crate::WebWrites,
 ) -> TeslafiService {
-    let (audit2, events2, audit3) = (audit.clone(), events.clone(), audit.clone());
+    let (audit2, events2, audit3, writes2) = (audit.clone(), events.clone(), audit.clone(), writes.clone());
     let hook: engine::tesla_in::TeslafiHook = Arc::new(move |a: &Account| {
         let Some(n) = notice(a) else { return };
         let (what, summary) = match a.state {
@@ -112,22 +113,16 @@ pub fn service(
         };
         let details = audit_details(Some(&target("teslafi", None, &a.id)), &summary);
         let audit = audit.clone();
-        let write = move || {
+        crate::writes::hook_write(&writes, move || {
             if let Err(e) = audit.record(None, None, what, &details) {
                 tracing::warn!("audit: {e}");
             }
-        };
-        match tokio::runtime::Handle::try_current() {
-            Ok(h) => {
-                h.spawn_blocking(write);
-            }
-            Err(_) => write(),
-        }
+        });
         if let Ok(v) = serde_json::to_value(&n) {
             events.publish(Event::Notice { notice: Arc::new(v), admins_only: true, every_car: true });
         }
     });
-    let limited = rate_limit_hook(audit2, events2);
+    let limited = rate_limit_hook(audit2, events2, writes2);
     let sink = engine::TeslafiSink { engine: engine.clone(), on_account: Some(hook), on_rate_limit: Some(limited) };
     let svc = teslafi::Service::new(data, vault, Arc::new(sink), options(engine));
     // a re-dating done with no ask waiting for it (a restart or the end of a full rebuild carried it on): what
@@ -195,23 +190,22 @@ pub fn redate_follow_up(
 }
 
 /// What is done when TeslaFi starts limiting an account's requests (a 429 after none): an audit entry in the server's
-/// name and a notice for the admins' pages, as for the Tesla API (`tesla-rate-limited`).
-pub fn rate_limit_hook(audit: Arc<accounts::Audit>, events: Events) -> engine::tesla_in::TeslafiRateLimitHook {
+/// name (counted among the web side's writes, `writes`) and a notice for the admins' pages, as for the Tesla API
+/// (`tesla-rate-limited`).
+pub fn rate_limit_hook(
+    audit: Arc<accounts::Audit>,
+    events: Events,
+    writes: crate::WebWrites,
+) -> engine::tesla_in::TeslafiRateLimitHook {
     Arc::new(move |a: &Account, until_ms: u64| {
         let n = rate_notice(a, until_ms, None);
         let details = audit_details(Some(&target("teslafi", None, &a.id)), &n.message);
         let audit = audit.clone();
-        let write = move || {
+        crate::writes::hook_write(&writes, move || {
             if let Err(e) = audit.record(None, None, "teslafi-rate-limited", &details) {
                 tracing::warn!("audit: {e}");
             }
-        };
-        match tokio::runtime::Handle::try_current() {
-            Ok(h) => {
-                h.spawn_blocking(write);
-            }
-            Err(_) => write(),
-        }
+        });
         if let Ok(v) = serde_json::to_value(&n) {
             events.publish(Event::Notice { notice: Arc::new(v), admins_only: true, every_car: true });
         }

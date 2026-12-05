@@ -369,7 +369,11 @@ async fn teslafi_limiting_requests_is_told_by_a_notice_and_an_audit_entry() {
     let w = world().await;
     let mut admin = w.s.admin().await;
     let a = seed(&w);
-    let hook = web::resources::teslafi::rate_limit_hook(w.s.app.accounts.audit().clone(), w.s.app.events.clone());
+    let hook = web::resources::teslafi::rate_limit_hook(
+        w.s.app.accounts.audit().clone(),
+        w.s.app.events.clone(),
+        w.s.app.web_writes.clone(),
+    );
     let until = 1_800_021_930_000;
     let events = admin.events_for(1500);
     let fire = async {

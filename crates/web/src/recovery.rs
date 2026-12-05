@@ -37,7 +37,7 @@ async fn show(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> A
     confirm(&app, &v, &body).await?;
     let s = site(&app)?;
     let key = app
-        .blocking_reads(move |_| {
+        .blocking_writes(move |_| {
             moving::import::recovery_from_file(&s.recovery_file()).ok_or_else(|| {
                 ApiError::conflict(
                     "recovery_key_saved",
@@ -77,7 +77,7 @@ async fn new_key(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -
     confirm(&app, &v, &body).await?;
     let s = site(&app)?;
     let key = app
-        .blocking_reads(move |app| {
+        .blocking_writes(move |app| {
             moving::old::refuse_if_moved(&s.data, &app.vault).map_err(moving_error)?;
             if s.data.join(moving::pull::STAGING).exists() || s.data.join(moving::import::STAGING).exists() {
                 return Err(ApiError::conflict("setup_busy", "A move or an import runs here: wait until it is done."));
@@ -104,7 +104,7 @@ async fn new_key(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -
 async fn saved(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> ApiResult<Json<Value>> {
     body.only(&[])?;
     let s = site(&app)?;
-    app.blocking_reads(move |_| match std::fs::remove_file(s.recovery_file()) {
+    app.blocking_writes(move |_| match std::fs::remove_file(s.recovery_file()) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(ApiError::server(format!("the recovery key file: {e}"))),

@@ -178,15 +178,17 @@ pub fn options(e: &Engine) -> tesla::Options {
 /// The Tesla API input of a server over `engine`, keeping its accounts sealed with `vault` in `data/tesla`. Builds
 /// nothing that talks to the network; start its pollers with [`TeslaService::start`] (none without an account).
 /// When an account's state changes for the worse (a new sign-in is needed, Tesla refuses it), an audit entry is
-/// written in the server's name and the admins' pages get a notice.
+/// written in the server's name (counted among the web side's writes, `writes`: [`crate::writes`]) and the admins'
+/// pages get a notice.
 pub fn service(
     data: &std::path::Path,
     vault: Arc<vault::Vault>,
     engine: &Engine,
     audit: Arc<accounts::Audit>,
     events: Events,
+    writes: crate::WebWrites,
 ) -> TeslaService {
-    let (audit2, events2) = (audit.clone(), events.clone());
+    let (audit2, events2, writes2) = (audit.clone(), events.clone(), writes.clone());
     let hook: engine::tesla_in::AccountHook = Arc::new(move |a: &Account| {
         let Some(n) = notice(a) else { return };
         let (what, summary) = match a.state {
@@ -198,17 +200,11 @@ pub fn service(
         };
         let details = audit_details(Some(&target("tesla", None, &a.id)), &summary);
         let audit = audit.clone();
-        let write = move || {
+        crate::writes::hook_write(&writes, move || {
             if let Err(e) = audit.record(None, None, what, &details) {
                 tracing::warn!("audit: {e}");
             }
-        };
-        match tokio::runtime::Handle::try_current() {
-            Ok(h) => {
-                h.spawn_blocking(write);
-            }
-            Err(_) => write(),
-        }
+        });
         if let Ok(v) = serde_json::to_value(&n) {
             events.publish(Event::Notice { notice: Arc::new(v), admins_only: true, every_car: true });
         }
@@ -217,17 +213,11 @@ pub fn service(
         let n = rate_notice(a, until_ms, None);
         let details = audit_details(Some(&target("tesla", None, &a.id)), &n.message);
         let audit = audit2.clone();
-        let write = move || {
+        crate::writes::hook_write(&writes2, move || {
             if let Err(e) = audit.record(None, None, "tesla-rate-limited", &details) {
                 tracing::warn!("audit: {e}");
             }
-        };
-        match tokio::runtime::Handle::try_current() {
-            Ok(h) => {
-                h.spawn_blocking(write);
-            }
-            Err(_) => write(),
-        }
+        });
         if let Ok(v) = serde_json::to_value(&n) {
             events2.publish(Event::Notice { notice: Arc::new(v), admins_only: true, every_car: true });
         }

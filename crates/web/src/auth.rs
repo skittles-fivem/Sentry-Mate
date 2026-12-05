@@ -92,7 +92,7 @@ fn signed_in_answer(app: &AppState, ns: &NewSession, local: bool) -> ApiResult<R
 }
 
 async fn get_setup(State(app): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
-    app.blocking_reads(move |app| {
+    app.blocking_writes(move |app| {
         Ok(Json(match crate::moving::site(app) {
             Ok(s) => {
                 let holds = crate::moving::holds_claim_now(app, &s, &headers);
@@ -115,7 +115,7 @@ async fn post_setup(
         (body.req_str("code")?.to_string(), body.req_str("name")?.to_string(), body.req_str("password")?.to_string());
     let c = client(&conn, &headers);
     let local = c.local;
-    app.blocking_reads(move |app| {
+    app.blocking_writes(move |app| {
         // like `POST /setup/fresh`: no first admin while a move or a restore into this server is under way (its
         // switch would set the new account aside)
         // the code first (a wrong one is a wrong one, and counted, while a move or a restore runs too), then a
@@ -152,7 +152,7 @@ async fn sign_in(
     let (name, password) = (body.req_str("name")?.to_string(), body.req_str("password")?.to_string());
     let c = client(&conn, &headers);
     let local = c.local;
-    app.blocking_reads(move |app| match app.accounts.sign_in(&name, &password, &c)? {
+    app.blocking_writes(move |app| match app.accounts.sign_in(&name, &password, &c)? {
         SignIn::Done(ns) => signed_in_answer(app, &ns, local),
         SignIn::NeedCode { pending, expires_ms } => Ok(Json(json!({
             "status": "two_step_pending",
@@ -174,7 +174,7 @@ async fn two_step(
     let (pending, code) = (body.req_str("pending")?.to_string(), body.req_str("code")?.to_string());
     let c = client(&conn, &headers);
     let local = c.local;
-    app.blocking_reads(move |app| {
+    app.blocking_writes(move |app| {
         let ns = app.accounts.finish_sign_in(&pending, &code, &c)?;
         signed_in_answer(app, &ns, local)
     })
@@ -184,7 +184,7 @@ async fn two_step(
 async fn sign_out(State(app): State<AppState>, v: Viewer) -> ApiResult<Response> {
     let (token, c, id) = (zeroize::Zeroizing::new(v.token().to_string()), v.client().clone(), v.id());
     v.mark_audited();
-    app.blocking_reads(move |app| Ok(app.accounts.sign_out(&token, &c)?)).await?;
+    app.blocking_writes(move |app| Ok(app.accounts.sign_out(&token, &c)?)).await?;
     app.events.publish(Event::SessionsEnded { account: id });
     Ok(with_cookie(Json(json!({ "status": "signed_out" })).into_response(), &accounts::clear_cookie()))
 }
@@ -207,7 +207,7 @@ fn session_json(s: &accounts::SessionView, this: &str) -> Value {
 
 async fn sessions_of(app: &AppState, v: &Viewer) -> ApiResult<Vec<accounts::SessionView>> {
     let v2 = v.clone();
-    app.blocking_reads(move |app| Ok(app.accounts.sessions(v2.signed_in(), v2.id())?)).await
+    app.blocking_writes(move |app| Ok(app.accounts.sessions(v2.signed_in(), v2.id())?)).await
 }
 
 async fn my_sessions(State(app): State<AppState>, v: Viewer, q: crate::Params) -> ApiResult<Response> {
@@ -228,7 +228,7 @@ async fn my_session(State(app): State<AppState>, v: Viewer, Path(id): Path<Strin
 async fn end_other_sessions(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value>> {
     v.mark_audited();
     let v2 = v.clone();
-    let n = app.blocking_reads(move |app| Ok(app.accounts.revoke_sessions(v2.signed_in(), v2.id(), true)?)).await?;
+    let n = app.blocking_writes(move |app| Ok(app.accounts.revoke_sessions(v2.signed_in(), v2.id(), true)?)).await?;
     app.events.publish(Event::SessionsEnded { account: v.id() });
     Ok(Json(json!({ "ended": n })))
 }
@@ -237,7 +237,7 @@ async fn end_session(State(app): State<AppState>, v: Viewer, Path(id): Path<Stri
     v.mark_audited();
     let this = id == v.session_id();
     let (v2, id2) = (v.clone(), id.clone());
-    let ended = app.blocking_reads(move |app| Ok(app.accounts.revoke_session(v2.signed_in(), v2.id(), &id2)?)).await?;
+    let ended = app.blocking_writes(move |app| Ok(app.accounts.revoke_session(v2.signed_in(), v2.id(), &id2)?)).await?;
     if !ended {
         return Err(ApiError::not_found("no_such_session"));
     }
@@ -253,7 +253,7 @@ async fn change_password(State(app): State<AppState>, v: Viewer, body: JsonBody)
     v.mark_audited();
     let v2 = v.clone();
     let n = app
-        .blocking_reads(move |app| {
+        .blocking_writes(move |app| {
             app.accounts.set_password(v2.signed_in(), Confirm::new(&old, code.as_deref()), v2.id(), &new).map_err(|e| {
                 match e {
                     accounts::Error::WeakPassword(why) => ApiError::invalid("new_password", why),
@@ -270,7 +270,7 @@ async fn two_step_state(State(app): State<AppState>, v: Viewer) -> ApiResult<Jso
     let on = app.accounts.account(v.id()).is_some_and(|a| a.two_step);
     let v2 = v.clone();
     let left = if on {
-        Some(app.blocking_reads(move |app| Ok(app.accounts.recovery_codes_left(v2.signed_in())?)).await?)
+        Some(app.blocking_writes(move |app| Ok(app.accounts.recovery_codes_left(v2.signed_in())?)).await?)
     } else {
         None
     };
@@ -285,7 +285,7 @@ async fn two_step_state(State(app): State<AppState>, v: Viewer) -> ApiResult<Jso
 async fn two_step_start(State(app): State<AppState>, v: Viewer) -> ApiResult<Response> {
     v.mark_audited();
     let v2 = v.clone();
-    let setup = app.blocking_reads(move |app| Ok(app.accounts.start_two_step(v2.signed_in())?)).await?;
+    let setup = app.blocking_writes(move |app| Ok(app.accounts.start_two_step(v2.signed_in())?)).await?;
     let body = json!({ "secret": setup.secret.as_str(), "uri": setup.uri.as_str() });
     Ok((StatusCode::CREATED, Json(body)).into_response())
 }
@@ -296,7 +296,7 @@ async fn two_step_confirm(State(app): State<AppState>, v: Viewer, body: JsonBody
     v.mark_audited();
     let v2 = v.clone();
     let codes =
-        app.blocking_reads(move |app| Ok(app.accounts.confirm_two_step(v2.signed_in(), &password, &code)?)).await?;
+        app.blocking_writes(move |app| Ok(app.accounts.confirm_two_step(v2.signed_in(), &password, &code)?)).await?;
     Ok(Json(json!({ "enabled": true, "recovery_codes": codes.as_slice() })))
 }
 
@@ -306,7 +306,7 @@ async fn two_step_off(State(app): State<AppState>, v: Viewer, body: JsonBody) ->
     let code = body.str("code")?.map(str::to_string);
     v.mark_audited();
     let v2 = v.clone();
-    app.blocking_reads(move |app| {
+    app.blocking_writes(move |app| {
         Ok(app.accounts.disable_two_step(v2.signed_in(), Confirm::new(&password, code.as_deref()), v2.id())?)
     })
     .await?;
@@ -320,7 +320,7 @@ async fn new_recovery_codes(State(app): State<AppState>, v: Viewer, body: JsonBo
     v.mark_audited();
     let v2 = v.clone();
     let codes = app
-        .blocking_reads(move |app| {
+        .blocking_writes(move |app| {
             Ok(app.accounts.new_recovery_codes(v2.signed_in(), Confirm::new(&password, code.as_deref()))?)
         })
         .await?;

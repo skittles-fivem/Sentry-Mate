@@ -252,7 +252,7 @@ impl St {
         let token = zeroize::Zeroizing::new(self.v.token().to_string());
         let client = self.v.client().clone();
         let signed =
-            self.app.blocking_reads(move |app| Ok(app.accounts.authenticate(&token, &client).ok())).await.ok()??;
+            self.app.blocking_writes(move |app| Ok(app.accounts.authenticate(&token, &client).ok())).await.ok()??;
         if signed.two_step_setup_only {
             return None;
         }

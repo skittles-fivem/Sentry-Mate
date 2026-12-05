@@ -984,9 +984,19 @@ async fn serve(
                     tracing::info!("stopping");
                     return Ok(());
                 }
+                // (the web side's own writes a request under way had started: the next start opens the same accounts,
+                // audit log and web files)
+                let busy = web_writes_ended(side.web_writes.clone(), ctl).await;
+                if ctl.is_stopped() {
+                    tracing::info!("stopping");
+                    return Ok(());
+                }
                 drop(server);
                 if left > 0 {
                     return Err(restart_refused(left));
+                }
+                if busy > 0 {
+                    return Err(web_writes_refused(busy));
                 }
                 // (the upload port is gone: the next start's takes uploads again)
                 quiet.end(&gate);
@@ -1019,6 +1029,13 @@ async fn serve(
                 return Ok(());
             }
             continue;
+        }
+        // the web side's own writes a request under way had started (the accounts, the audit log, the web files): no
+        // switch under them
+        let busy = web_writes_ended(side.web_writes.clone(), ctl).await;
+        if busy > 0 && !ctl.is_stopped() {
+            stop(&mut housekeeping);
+            return Err(web_writes_refused(busy));
         }
         if ctl.is_stopped() {
             // (a stop signal while the engine stopped: no switch now; the next start switches to it)
@@ -1128,6 +1145,9 @@ struct Side {
     engine: Option<site::EngineRun>,
     /// The web port (pending forever when it isn't served).
     web: std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>,
+    /// The web side's own writes to the data folder ([`web::writes`]): closed when the web port stops, waited for
+    /// before the data folder may change ([`web_writes_ended`]).
+    web_writes: web::WebWrites,
     app: Option<web::AppState>,
     /// What only reads: the engine's changes and the live figures onto the event stream.
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -1244,6 +1264,10 @@ impl Side {
             im.stop_all();
         }
         self.web = Box::pin(std::future::pending());
+        // the web side's own writes to the data folder (a sign-in's session, an audit entry, a preference) that a
+        // request under way had started go on (their blocking part outlives the web port): none starts from now on
+        // (`503 restarting`), and a restart or an import's switch waits for those under way ([`web_writes_ended`])
+        self.web_writes.close();
         if let Some(t) = self.tesla.take() {
             t.stop();
         }
@@ -1281,6 +1305,48 @@ impl Side {
         };
         (left, lingering)
     }
+}
+
+/// After [`Side::stop`], before the data folder may change (a restart's next start opens the same journals, an
+/// import's switch replaces the folder): waits at most [`WEB_WRITES_STOP`] for the web side's own writes `w` still under
+/// way to end ([`web::writes`]: none starts meanwhile). How many still run then; a stop signal ends the wait. (It takes
+/// the side's [`Side::web_writes`] by value: a future holding `&Side` would not be `Send`.)
+async fn web_writes_ended(w: web::WebWrites, ctl: &Control) -> usize {
+    w.close();
+    let n = w.running();
+    if n == 0 {
+        return 0;
+    }
+    tracing::info!("waiting for {n} write(s) of the web side to the data folder under way to end");
+    let left = tokio::select! {
+        left = w.ended(WEB_WRITES_STOP) => left,
+        _ = ctl.stopped() => w.running(),
+    };
+    if left > 0 && !ctl.is_stopped() {
+        tracing::warn!(
+            "writes of the web side to the data folder still under way after {} s: {left}",
+            WEB_WRITES_STOP.as_secs()
+        );
+    }
+    left
+}
+
+/// How long a restart or an import's switch waits for the web side's own writes under way to end
+/// ([`web_writes_ended`]): each is one request's (a sign-in's hashing, an audit entry, an export file's job).
+const WEB_WRITES_STOP: Duration = Duration::from_secs(30);
+
+/// The error that ends the process rather than start again in it (or switch to an import) while `left` writes of the
+/// web side still run: the next start would open the same journals beside them, a switch replace the folder under
+/// them. Exiting ends them, as a kill would; the container starts the server again.
+fn web_writes_refused(left: usize) -> Box<dyn std::error::Error> {
+    format!(
+        "{left} write{} of the web side to the data folder still under way did not end in {} s; exiting rather than \
+         starting again beside {}: the next start carries on",
+        if left == 1 { "" } else { "s" },
+        WEB_WRITES_STOP.as_secs(),
+        if left == 1 { "it" } else { "them" }
+    )
+    .into()
 }
 
 /// How long a stop waits for the imports under way to end (each ends at its next read or batch of rows).
@@ -2153,6 +2219,7 @@ async fn start_web(
     Ok(Side {
         engine: Some(engine),
         web,
+        web_writes: app.web_writes.clone(),
         app: Some(app),
         tasks,
         writers,
@@ -2832,10 +2899,11 @@ impl Control {
         *self.stop.borrow()
     }
 
-    /// Tests: what started (its engine and its move side).
+    /// Tests: what started (its engine and its move side, its web side's own writes).
     fn started(&self, _side: &Side, _offer: &OfferAndUploads) {
         #[cfg(test)]
         if let Some(e) = &_side.engine {
+            self.test.webs.send_modify(|w| w.push(_side.web_writes.clone()));
             self.test.starts.send_modify(|s| s.push((e.engine.clone(), _offer.offer.clone())));
         }
     }
@@ -2855,6 +2923,8 @@ impl Control {
 struct TestHooks {
     /// Each start's engine and move side, in turn.
     starts: tokio::sync::watch::Sender<Vec<(engine::Engine, Arc<moving::old::Offer>)>>,
+    /// Each start's web side's own writes ([`web::writes`]), in turn.
+    webs: tokio::sync::watch::Sender<Vec<web::WebWrites>>,
     restart: tokio::sync::Notify,
 }
 
@@ -3265,6 +3335,133 @@ mod tests {
         ctl.stop.send_replace(true);
         let r = tokio::time::timeout(Duration::from_secs(10), &mut serving).await;
         let Ok(r) = r else { panic!("the server still ran 10 s after the stop signal") };
+        r.unwrap();
+    }
+
+    /// The first start's web side's own writes ([`web::writes`]), once it started.
+    async fn first_web(ctl: &Control) -> web::WebWrites {
+        first_start(ctl).await;
+        ctl.test.webs.borrow()[0].clone()
+    }
+
+    /// A write of the web side (a sign-in's session, an audit entry) held inside its blocking work until `release`
+    /// says so, as [`web::AppState::blocking_writes`] runs one.
+    fn web_write_held(w: &web::WebWrites, release: std::sync::mpsc::Receiver<()>) -> tokio::task::JoinHandle<()> {
+        let held = w.begin().unwrap();
+        tokio::task::spawn_blocking(move || {
+            let _held = held;
+            let _ = release.recv();
+        })
+    }
+
+    /// Once the stop closed the web side's writes: one that would start then is refused at once, never made to wait.
+    async fn refused_once_closed(w: &web::WebWrites) {
+        for _ in 0..600 {
+            if w.is_closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(w.is_closed(), "the stop did not close the web side's writes within 30 s");
+        let t = std::time::Instant::now();
+        let refused = w.begin().err().expect("a write of the web side started after it stopped");
+        assert_eq!((refused.status, refused.code), (503, "restarting"));
+        assert!(t.elapsed() < Duration::from_millis(200), "the refusal waited");
+    }
+
+    /// A write of the web side to the data folder (held here inside its blocking work) still runs when a restart stops
+    /// the web side: a write that would start then is refused at once, and the next start (which opens the same
+    /// accounts and audit journals) waits for the one under way to end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_restart_waits_for_a_write_of_the_web_side_under_way_and_refuses_new_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctl, d, k) = new_server(dir.path());
+        let net = Net { bind: "127.0.0.1".into(), upload: 0, web: 0 };
+        let env = MoveEnv::default();
+        let serving = serve(&d, &k, &net, &[], &env, accounts::Hashing::FAST_FOR_TESTS, &ctl);
+        tokio::pin!(serving);
+        let mut starts = ctl.test.starts.subscribe();
+        tokio::select! {
+            r = &mut serving => panic!("the server ended: {r:?}"),
+            _ = async {
+                let w = first_web(&ctl).await;
+                let (release, rx) = std::sync::mpsc::channel();
+                let work = web_write_held(&w, rx);
+                ctl.test.restart.notify_one();
+                refused_once_closed(&w).await;
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                assert_eq!(ctl.test.starts.borrow().len(), 1, "started again while a write of the web side still ran");
+                release.send(()).unwrap();
+                work.await.unwrap();
+                let again = tokio::time::timeout(Duration::from_secs(120), starts.wait_for(|s| s.len() == 2)).await;
+                assert!(again.is_ok(), "the server didn't start again once the write ended");
+            } => {}
+        }
+        ctl.stop.send_replace(true);
+        let r = tokio::time::timeout(Duration::from_secs(20), &mut serving).await;
+        let Ok(r) = r else { panic!("the server still ran 20 s after the stop signal") };
+        r.unwrap();
+    }
+
+    /// An import is ready to switch to while a write of the web side to the data folder (held here inside its blocking
+    /// work) still runs: the switch, which replaces the data folder, waits for it to end; a write that would start
+    /// meanwhile is refused at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_imports_switch_waits_for_a_write_of_the_web_side_under_way_and_refuses_new_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        // an export of another server's made-up data
+        let (od, ok) = (dir.path().join("old-data"), dir.path().join("old-keys"));
+        std::fs::create_dir_all(&od).unwrap();
+        let (ov, rk) = Vault::create(&od, &ok, Kdf::FAST_FOR_TESTS).unwrap();
+        let ov = Arc::new(ov);
+        Tokens::open(tokens_file(&od), ov.clone()).await.unwrap().create("Test car").await.unwrap();
+        let file = dir.path().join("x.smexport");
+        {
+            let g = gate::Gate::open(&od).unwrap();
+            let snap = moving::Snapshot::make(&od, &ov, &g, APP_VERSION, Duration::from_secs(5)).unwrap();
+            let mut out = Vec::new();
+            snap.write_to(&ov, &mut out).unwrap();
+            std::fs::write(&file, out).unwrap();
+        }
+        let (ctl, d, k) = new_server(&dir.path().join("new"));
+        let net = Net { bind: "127.0.0.1".into(), upload: 0, web: 0 };
+        let env = MoveEnv::default();
+        let serving = serve(&d, &k, &net, &[], &env, accounts::Hashing::FAST_FOR_TESTS, &ctl);
+        tokio::pin!(serving);
+        let mut starts = ctl.test.starts.subscribe();
+        tokio::select! {
+            r = &mut serving => panic!("the server ended: {r:?}"),
+            _ = async {
+                let w = first_web(&ctl).await;
+                let first_key = Vault::open(&d, &k).unwrap().key_id().to_owned();
+                assert_ne!(first_key, ov.key_id());
+                let (release, rx) = std::sync::mpsc::channel();
+                let work = web_write_held(&w, rx);
+                // `import` beside the running server: read and checked, ready to switch to
+                let (d2, k2, f2, rk2) = (d.clone(), k.clone(), file.clone(), rk.as_str().to_string());
+                tokio::task::spawn_blocking(move || {
+                    let mut opts = import_options();
+                    opts.min_free = 0;
+                    let ex = moving::import::open_file(&f2, APP_VERSION).unwrap();
+                    let mut imp = moving::import::begin(&d2, &k2, &ex, &rk2, &opts).unwrap();
+                    assert_eq!(imp.run(|_| std::ops::ControlFlow::Continue(())).unwrap(), moving::Outcome::Ready);
+                })
+                .await
+                .unwrap();
+                refused_once_closed(&w).await;
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                assert_eq!(ctl.test.starts.borrow().len(), 1, "switched and started while a write of the web side ran");
+                assert_eq!(Vault::open(&d, &k).unwrap().key_id(), first_key, "switched while a write of the web side ran");
+                release.send(()).unwrap();
+                work.await.unwrap();
+                let again = tokio::time::timeout(Duration::from_secs(120), starts.wait_for(|s| s.len() == 2)).await;
+                assert!(again.is_ok(), "the server didn't switch and start again once the write ended");
+                assert_eq!(Vault::open(&d, &k).unwrap().key_id(), ov.key_id(), "not switched to the import");
+            } => {}
+        }
+        ctl.stop.send_replace(true);
+        let r = tokio::time::timeout(Duration::from_secs(20), &mut serving).await;
+        let Ok(r) = r else { panic!("the server still ran 20 s after the stop signal") };
         r.unwrap();
     }
 
