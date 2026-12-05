@@ -2835,23 +2835,42 @@ fn log_now_within_a_second_while_long_work_holds_the_car_and_its_store() {
 /// A car with no cut points (it only charges, a few minutes a day, nothing between): each new log's window reaches
 /// back to the car's first data, days long. The car's lane no longer builds such a window whole under its hold, which
 /// nothing stops (a soak's lane held its car a minute so, the car's live data waiting): it leaves the window noted, and
-/// its next turns build it in slices, live work let in between them. The history is the one built whole.
+/// its next turns build it in slices, live work let in between them. The history is the one built whole; each new
+/// log's Now is stored within a second of its upload, and no hold of the car by its lane lasts much past a turn's
+/// budget (a piece of work started before the budget ran out ends it).
 #[test]
 fn a_new_log_s_long_window_is_built_in_slices_with_the_history_built_whole() {
-    let history = |whole: bool| -> (u64, serde_json::Value, serde_json::Value) {
+    /// A hold of the car by its lane: a turn's budget (`LOCK_BUDGET`, 250 ms) and a piece begun before it ran out.
+    const LANE_HOLD_MOST: Duration = Duration::from_millis(1_000);
+    let history = |whole: bool| -> (u64, serde_json::Value, serde_json::Value, Duration, (u64, String)) {
         rt().block_on(async {
             let k = kit();
             k.engine.noted_spans_whole_for_tests(whole);
             let before = k.engine.noted_spans_for_tests();
+            // (the first log makes the car)
+            send(&k, minute(0, Minute::Charging)).await;
+            k.engine.idle().await;
+            let car = the_car(&k);
+            let _ = k.engine.longest_hold_for_tests(car);
+            let mut slowest_now = Duration::ZERO;
             for day in 0..3u64 {
-                for m in 0..12u64 {
-                    send(&k, minute(day * 1_440 + m, Minute::Charging)).await;
+                for m in u64::from(day == 0)..12u64 {
+                    let i = day * 1_440 + m;
+                    let began = Instant::now();
+                    send(&k, minute(i, Minute::Charging)).await;
+                    let start = T0_MS + i * 60_000;
+                    while now_at(&k, car).is_none_or(|t| t < start) {
+                        assert!(began.elapsed() <= Duration::from_secs(10), "minute {i}'s Now never came");
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    slowest_now = slowest_now.max(began.elapsed());
                 }
             }
             k.engine.idle().await;
-            let car = the_car(&k);
             let e = k.engine.clone();
             let pieces = e.noted_spans_for_tests() - before;
+            let longest = e.longest_hold_for_tests(car).unwrap_or_default();
+            eprintln!("built whole: {whole}: slowest Now {slowest_now:?}, longest hold of the car {longest:?}");
             assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
             let q = db::Query::between(0, u64::MAX).oldest_first().limit(500);
             let charges = serde_json::to_value(k.db.list::<model::Charge>(car, &q).unwrap().items).unwrap();
@@ -2866,14 +2885,187 @@ fn a_new_log_s_long_window_is_built_in_slices_with_the_history_built_whole() {
                 }
                 v
             });
-            (pieces, charges, rows)
+            (pieces, charges, rows, slowest_now, longest)
         })
     };
-    let (pieces, charges_cut, rows_cut) = history(false);
-    let (whole, charges_whole, rows_whole) = history(true);
+    let (pieces, charges_cut, rows_cut, slowest_now, longest) = history(false);
+    let (whole, charges_whole, rows_whole, _, longest_whole) = history(true);
     assert_eq!(whole, 0, "built whole, the lane builds each window under its hold");
     assert!(pieces > 0, "the lane built every long window under its hold");
+    assert!(slowest_now <= Duration::from_secs(1), "a new log's Now took {slowest_now:?}");
+    assert!(
+        Duration::from_millis(longest.0) <= LANE_HOLD_MOST,
+        "the car held {longest:?} (built whole: {longest_whole:?})"
+    );
     assert!(charges_cut.as_array().is_some_and(|a| !a.is_empty()), "no charge: {charges_cut}");
     assert_eq!(charges_cut, charges_whole, "the charges built in slices differ from those built whole");
     assert_eq!(rows_cut, rows_whole, "the timeline built in slices differs from the one built whole");
+}
+
+/// The spans of stored API data noted and not built into the car's timeline yet.
+fn noted_api(k: &Kit, car: u32) -> usize {
+    let noted = k.db.kv().get("engine", &format!("car/{car}/api_dirty")).unwrap();
+    noted.map_or(0, |b| serde_json::from_slice::<Vec<(u64, u64)>>(&b).unwrap().len())
+}
+
+/// Days of local TeslaMate history stored before the CAN logs ([`first_log_after_a_restart_while_stored_history_is_built`]).
+const TML_DAYS: u64 = 30;
+const DAY_MS: u64 = 86_400_000;
+
+/// The local TeslaMate's samples and what it saw on the day from `day0` (made-up: parked at the made-up place, but
+/// for a 20-minute drive from 08:00), a sample a minute (every 10 s while it drives).
+fn tml_day(day0: u64) -> (Vec<model::Sample>, Vec<timeline::ApiSpan>) {
+    let drive = (day0 + 8 * 3_600_000, day0 + 8 * 3_600_000 + 20 * 60_000);
+    let mut samples = Vec::new();
+    let mut at = day0;
+    while at < day0 + DAY_MS {
+        let driving = at >= drive.0 && at < drive.1;
+        samples.push(model::Sample {
+            t_ms: at,
+            lat: Some(LAT + if driving { (at - drive.0) as f64 * 1e-8 } else { 0.0 }),
+            lon: Some(LON),
+            soc: Some(70.0),
+            speed_kmh: Some(if driving { 40.0 } else { 0.0 }),
+            ..model::Sample::default()
+        });
+        at += if driving { 10_000 } else { 60_000 };
+    }
+    let span = |start_ms, end_ms, state, data| timeline::ApiSpan {
+        start_ms,
+        end_ms,
+        state,
+        data,
+        inputs: model::Inputs::NONE,
+    };
+    let facts = vec![
+        span(day0, drive.0, timeline::ApiState::Asleep, false),
+        span(drive.0, drive.1, timeline::ApiState::Online, true),
+        span(drive.1, day0 + DAY_MS, timeline::ApiState::Asleep, false),
+    ];
+    (samples, facts)
+}
+
+/// The soak's stall (its car c2): a car with a long local TeslaMate history stored before its CAN logs, and the
+/// server restarted while that history's build into the timeline ran. The build starts again at once, and the car's
+/// first CAN log after the restart (local TeslaMate's live data coming every second) waited behind it: its Now, whose
+/// merge reads the API's newest fix from the store the build holds, with nothing kept yet, and its history. Its Now
+/// is stored, sent and read within a second; its history shows, and the build ends with no failure.
+#[test]
+fn first_log_after_a_restart_while_stored_history_is_built() {
+    const WITHIN: Duration = Duration::from_secs(1);
+    const HISTORY: Duration = Duration::from_secs(60);
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        for d in 0..TML_DAYS {
+            let (samples, facts) = tml_day(T0_MS - (TML_DAYS - d) * DAY_MS);
+            tokio::task::block_in_place(|| {
+                k.engine.api_store_for_tests(model::Input::TeslamateLocal, car, samples, facts).unwrap();
+            });
+        }
+        k.engine.idle().await;
+        assert!(noted_api(&k, car) > 0, "no stored history left to build");
+        // the restart: a new engine over the same data, its build of the stored history going at once
+        // (TeslaMate's live data has its build once a second rather than a minute: the test ends sooner)
+        let e = Engine::new(k.db.clone(), k.store.clone(), Options { workers: 2, api_rebuild_ms: 1_000, ..Options::default() });
+        let judge = Judge::new(k.store.clone()).on_judged(e.listener());
+        e.start().unwrap();
+        let mut rx = e.subscribe();
+        let restarted = Instant::now();
+        e.api_build_for_tests(car);
+        while !e.car_holder_for_tests(car).is_some_and(|h| h.contains("stored API data")) {
+            assert!(restarted.elapsed() <= Duration::from_secs(30), "the build never held the car");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // local TeslaMate's live data, every second, as its MQTT input feeds it
+        let feeding = Arc::new(AtomicBool::new(true));
+        let feeder = {
+            let (e, feeding) = (e.clone(), feeding.clone());
+            tokio::spawn(async move {
+                let mut i = 0u64;
+                while feeding.load(Ordering::SeqCst) {
+                    let at = T0_MS + N * 60_000 + i * 1_000;
+                    let s = model::Sample { t_ms: at, soc: Some(71.0), speed_kmh: Some(0.0), ..model::Sample::default() };
+                    let f = timeline::ApiSpan {
+                        start_ms: T0_MS + N * 60_000,
+                        end_ms: at + 1_000,
+                        state: timeline::ApiState::Online,
+                        data: false,
+                        inputs: model::Inputs::NONE,
+                    };
+                    e.feed_points(model::Input::TeslamateLocal, car, vec![s], vec![f]);
+                    i += 1;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            })
+        };
+        // the first CAN log after the restart, the build holding the car's store as it comes (a long read or write of
+        // its days, a table's first load): nothing of the car's store read for its Now is kept yet
+        let store_held = hold_store(&k, car);
+        let (name, bytes, side) = minute(N, Minute::Parked);
+        let began = Instant::now();
+        upload_with(&k, &judge, &name, &bytes).await;
+        upload_with(&k, &judge, &format!("{name}.json"), &side).await;
+        let start = T0_MS + N * 60_000;
+        // stored
+        while now_at(&k, car).is_none_or(|t| t < start) {
+            assert!(
+                began.elapsed() <= WITHIN,
+                "its Now was not stored within {WITHIN:?} (car held by {:?})",
+                e.car_holder_for_tests(car)
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let stored_in = began.elapsed();
+        // sent on the live stream
+        loop {
+            match rx.try_recv() {
+                Ok(engine::Event::Now { car: c, now, .. }) if c == car && now.at_ms.is_some_and(|t| t >= start) => break,
+                Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => {
+                    assert!(began.elapsed() <= WITHIN, "its Now was not sent within {WITHIN:?}");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+        let sent_in = began.elapsed();
+        // and read as a page reads it
+        let shown = tokio::task::block_in_place(|| query::now::shown_view_live(&e, car).unwrap());
+        let read_in = began.elapsed();
+        assert!(shown.at_ms.is_some_and(|t| t >= start), "its Now not on the page");
+        assert!(read_in <= WITHIN, "its Now took {read_in:?} to read (within {WITHIN:?})");
+        let build_on = e.car_holder_for_tests(car);
+        // (its merge left SMO's position step out rather than wait for the API's newest fix, and its Nows' reads of
+        // the store gave nothing rather than wait)
+        let s = e.live_stats();
+        assert!(s.fix_skipped > 0 && s.blank_reads > 0, "the store was never needed while held: {s:?}");
+        store_held.release();
+        // its history
+        while !shows(&e, car, &name, N) {
+            assert!(
+                began.elapsed() <= HISTORY,
+                "its history not there after {:?} (car held by {:?})",
+                began.elapsed(),
+                e.car_holder_for_tests(car)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let history_in = began.elapsed();
+        feeding.store(false, Ordering::SeqCst);
+        feeder.await.unwrap();
+        e.idle().await;
+        let built_in = restarted.elapsed();
+        eprintln!(
+            "{TML_DAYS} days of stored history, the build holding the car ({build_on:?} once the Now was read): the \
+             first log's Now stored {stored_in:?}, sent {sent_in:?}, read {read_in:?}, its history {history_in:?} after \
+             it came; the build done {built_in:?} after the restart; longest hold {:?}; {:?}",
+            e.longest_hold_for_tests(car),
+            e.live_stats()
+        );
+        assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+        assert_eq!(e.live_stats().failed, 0, "{:?}", e.live_stats());
+        assert!(shows(&e, car, &name, N));
+        assert_eq!(noted_api(&k, car), 0, "the stored history was not all built");
+    });
 }

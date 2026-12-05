@@ -152,18 +152,25 @@ impl Engine {
     }
 
     /// The car's Now with an API's position in place of SMO's ([`put_api_position`]); a Now whose position an API sent
-    /// stays as it is.
+    /// stays as it is. The API's newest fix is read before the car's Now lock is taken, never under it (long work may
+    /// hold the car's store, and the car's live Now waits for that lock).
     pub(crate) fn now_position_from_apis(&self, car: CarId) -> Result<()> {
         let db = self.db();
+        let smo_position =
+            |n: &model::Now, from: &BTreeMap<String, Input>| n.sample.lat.is_some() && !from.contains_key("lat");
+        match self.now_kept(car)? {
+            Some(n) if smo_position(&n, &records::now_from(db, car)?) => {}
+            _ => return Ok(()),
+        }
+        let api = newest_api_fix(self, car)?;
         let l = self.now_lock(car);
         let _now = crate::lock(&l);
         let Some(mut n) = self.now_kept(car)? else { return Ok(()) };
         let mut from = records::now_from(db, car)?;
-        if n.sample.lat.is_none() || from.contains_key("lat") {
+        if !smo_position(&n, &from) {
             return Ok(());
         }
         let mut at = records::now_at(db, car)?;
-        let api = newest_api_fix(self, car)?;
         put_api_position(&mut n.sample, &mut at, &mut from, api.as_ref());
         let places = self.places();
         n.place = n.sample.lat.zip(n.sample.lon).and_then(|(a, o)| places.place_at(a, o)).map(|p| p.id);

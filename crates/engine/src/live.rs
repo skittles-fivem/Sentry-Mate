@@ -22,7 +22,16 @@
 //! whose Now lock or store long work holds keeps only its own Now waiting, and a slow send never holds back a merge.
 //! A thread runs only while its car has something to do. And the Now sent ([`query::now::shown_view_live`]) never
 //! waits long for the car's store either: a read of it that long work keeps waiting past [`LIVE_STORE_WAIT`] gives
-//! what that read last gave ([`Engine::live_read`]), and the Now is sent again once the store answers.
+//! what that read last gave for the same question, or nothing ([`Engine::live_read`]), and the Now is sent again
+//! once the store may answer. The merge itself reads the car's store only before it takes the car's Now lock, never
+//! under it ([`Engine::note_now_from`]), and no other holder of that lock reads or writes the car's store under it:
+//! so long work that holds the store keeps no Now lock waiting.
+//!
+//! Threads: a car has at most two of the fast path's at once, one merging its data and one sending its Now, each
+//! started by the first piece of data (or send) of a burst and gone once the car has nothing more for it. So at most
+//! twice as many as the cars with live data at that moment (512 with 256 cars all sending at once, a few hundred KB
+//! each, nearly all of it never touched), and none while no car sends anything. One thread drains the logs told to
+//! their cars, and the Overview's tick ([`crate::live_tick`]) is one more.
 //!
 //! [`query::now::shown_view_live`]: crate::query::now::shown_view_live
 
@@ -32,33 +41,71 @@ use model::{CarId, Input, Sample};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 /// How long a read of a car's store for its Now on the live stream or a page waits for other work that holds the
-/// store (a long build writing or reading it): past it, what the read last gave is used ([`Engine::live_read`]).
-pub(crate) const LIVE_STORE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+/// store (a long build writing or reading it): past it, what the read last gave is used, or nothing
+/// ([`Engine::live_read`]), and the store counts as held for [`KEPT_SENT_AGAIN`].
+pub(crate) const LIVE_STORE_WAIT: Duration = Duration::from_millis(200);
+/// While a car's store counts as held (a read waited all of [`LIVE_STORE_WAIT`] for it a moment ago), a read for the
+/// car's Now waits this long at most: the few ms a log's write or a page's read holds it are waited out, long work
+/// is not. A miss with this wait never makes the store count as held any longer.
+const LIVE_STORE_TRY: Duration = Duration::from_millis(20);
+/// The Overview's live tick sends every car's Now in turn on one thread ([`crate::live_tick`]): its reads of a car's
+/// store wait this long at most (and not at all while the store counts as held), so a car whose store long work holds
+/// costs the other cars' Nows of the tick no more than this.
+const TICK_STORE_WAIT: Duration = Duration::from_millis(20);
 /// A Now sent with what reads of the car's store last gave (the store was held) is sent again this long after.
-const KEPT_SENT_AGAIN: std::time::Duration = std::time::Duration::from_secs(1);
+const KEPT_SENT_AGAIN: Duration = Duration::from_secs(1);
+/// A value kept from a read made for one moment stands in for a read made for another only this close to it (ms).
+const KEPT_AT_SLACK_MS: u64 = 5 * 60_000;
+
+/// Who makes a car's Now, as its reads of the car's store wait ([`live_reads`], [`Engine::live_read`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Maker {
+    /// The fast path (a merge, a send) or a page: waits up to [`LIVE_STORE_WAIT`] (up to [`LIVE_STORE_TRY`] while the
+    /// store counts as held).
+    Now,
+    /// The Overview's live tick: up to [`TICK_STORE_WAIT`] (not at all while the store counts as held).
+    Tick,
+}
+
+impl Maker {
+    /// The wait of a read: while the store does not count as held, and while it does.
+    fn waits(self) -> (Duration, Duration) {
+        match self {
+            Maker::Now => (LIVE_STORE_WAIT, LIVE_STORE_TRY),
+            Maker::Tick => (TICK_STORE_WAIT, Duration::ZERO),
+        }
+    }
+}
 
 thread_local! {
-    /// This thread makes a car's Now for the live stream or a page: its reads of the car's store wait no longer than
-    /// [`LIVE_STORE_WAIT`] ([`live_reads`]).
-    static LIVE_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// A read on this thread gave what it last gave, since [`live_reads`] began.
+    /// This thread makes a car's Now for the live stream or a page: its reads of the car's store wait only so long
+    /// ([`live_reads`]).
+    static LIVE_READS: std::cell::Cell<Option<Maker>> = const { std::cell::Cell::new(None) };
+    /// A read on this thread did not wait for the store and gave what it last gave, or nothing, since
+    /// [`live_reads`] began.
     static KEPT_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Runs `f` as the maker of a car's Now for the live stream or a page: its reads of a car's store go through
-/// [`Engine::live_read`] without waiting long. Returns what `f` returned and whether any read gave what it gave
-/// before (the store held by other work).
+/// [`Engine::live_read`] without waiting long. Returns what `f` returned and whether any read did not wait for the
+/// store (held by other work) and gave what it gave before, or nothing.
 pub(crate) fn live_reads<R>(f: impl FnOnce() -> R) -> (R, bool) {
-    struct Back(bool, bool);
+    live_reads_as(Maker::Now, f)
+}
+
+/// [`live_reads`] for `maker`.
+pub(crate) fn live_reads_as<R>(maker: Maker, f: impl FnOnce() -> R) -> (R, bool) {
+    struct Back(Option<Maker>, bool);
     impl Drop for Back {
         fn drop(&mut self) {
             LIVE_READS.set(self.0);
             KEPT_USED.set(self.1);
         }
     }
-    let back = Back(LIVE_READS.replace(true), KEPT_USED.replace(false));
+    let back = Back(LIVE_READS.replace(Some(maker)), KEPT_USED.replace(false));
     let r = f();
     let kept = KEPT_USED.get();
     // (an outer maker learns of it too)
@@ -66,6 +113,33 @@ pub(crate) fn live_reads<R>(f: impl FnOnce() -> R) -> (R, bool) {
     drop(back);
     KEPT_USED.set(outer || kept);
     (r, kept)
+}
+
+/// What a read of a car's store for its Now is made for besides the car ([`Engine::live_read`]): a value kept from a
+/// read made for something else never stands in for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ReadFor {
+    /// What must be the same (the charge going on).
+    pub(crate) same: Option<u64>,
+    /// The moment it is read for: within [`KEPT_AT_SLACK_MS`].
+    pub(crate) at_ms: Option<u64>,
+}
+
+impl ReadFor {
+    /// A read for the moment `at_ms`.
+    pub(crate) fn at(at_ms: u64) -> ReadFor {
+        ReadFor { same: None, at_ms: Some(at_ms) }
+    }
+
+    /// Whether a value kept from a read made for `self` answers one made for `other`.
+    fn answers(&self, other: &ReadFor) -> bool {
+        self.same == other.same
+            && match (self.at_ms, other.at_ms) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.abs_diff(b) <= KEPT_AT_SLACK_MS,
+                _ => false,
+            }
+    }
 }
 
 /// A log that starts this much before the car's Now is not read for it (a backlog arriving: the pipeline has it).
@@ -173,8 +247,16 @@ pub struct LiveStats {
     /// Pieces of data waiting now (logs and inputs' data, of every car).
     pub waiting: u64,
     /// Reads of a car's store for its Now that did not wait for the long work holding it and gave what they last
-    /// gave ([`Engine::live_read`]).
+    /// gave for the same question ([`Engine::live_read`]), and those that had nothing kept for it and gave nothing
+    /// (no spans, no drive or charge going on: the Now is sent again once the store may answer).
     pub kept_reads: u64,
+    pub blank_reads: u64,
+    /// Merges whose position step was left out: the API's newest fix could not be read, long work holding the car's
+    /// store (the Now keeps the position it had; [`Engine::note_now_from`]).
+    pub fix_skipped: u64,
+    /// The fast path's threads of the cars running now: merging a car's data, sending a car's Now (at most one of
+    /// each per car).
+    pub threads: u64,
 }
 
 /// The fast path's state ([`Inner::live`]).
@@ -196,10 +278,11 @@ pub(crate) struct Live {
     pub(crate) now_write_hook: Mutex<Option<NowWriteHook>>,
     /// Tests: told just before the fast path sends a car's Now (it may hold the send).
     pub(crate) send_hook: Mutex<Option<NowWriteHook>>,
-    /// Per car and read, what a read of the car's store for its Now last gave ([`Engine::live_read`]).
-    kept: Mutex<HashMap<(CarId, &'static str), Kept>>,
-    /// Per car, until when its store counts as held by long work (a read for its Now found it so): reads for its Now
-    /// only try it until then ([`Engine::live_read`]).
+    /// Per car and read, what a read of the car's store for its Now last gave, and what it was made for
+    /// ([`Engine::live_read`]).
+    kept: Mutex<KeptReads>,
+    /// Per car, until when its store counts as held by long work (a read for its Now waited all of
+    /// [`LIVE_STORE_WAIT`] for it): reads for its Now wait only [`LIVE_STORE_TRY`] until then ([`Engine::live_read`]).
     store_held: Mutex<HashMap<CarId, std::time::Instant>>,
 }
 
@@ -208,6 +291,9 @@ pub type NowWriteHook = Arc<dyn Fn(&Engine, CarId) + Send + Sync>;
 
 /// What a read of a car's store for its Now gave ([`Live::kept`]).
 type Kept = Arc<dyn std::any::Any + Send + Sync>;
+
+/// Per car and read, what the read was made for and what it gave ([`Live::kept`]).
+type KeptReads = HashMap<(CarId, &'static str), (ReadFor, Kept)>;
 
 /// What a car does now by its newest values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,6 +431,11 @@ impl Live {
         }
     }
 
+    /// A merge left its position step out ([`LiveStats::fix_skipped`]).
+    pub(crate) fn note_fix_skipped(&self) {
+        lock(&self.stats).fix_skipped += 1;
+    }
+
     fn note_arrived(&self, car: CarId, input: Input, at: u64) {
         let mut m = lock(&self.arrived);
         let t = m.entry((car, input)).or_default();
@@ -412,7 +503,7 @@ impl Engine {
 
     /// How quickly new data reached the live stream.
     pub fn live_stats(&self) -> LiveStats {
-        let (busy, waiting) = {
+        let (busy, waiting, threads) = {
             let q = lock(&self.inner.live.queue);
             let busy = q
                 .cars
@@ -424,48 +515,80 @@ impl Engine {
                 })
                 .min_by_key(|b| b.since_ms);
             let waiting = q.logs.len() + q.cars.values().map(|c| c.logs.len() + c.items.len()).sum::<usize>();
-            (busy, waiting as u64)
+            let threads = q.cars.values().map(|c| usize::from(c.merging) + usize::from(c.sending)).sum::<usize>();
+            (busy, waiting as u64, threads as u64)
         };
-        LiveStats { busy, waiting, ..lock(&self.inner.live.stats).clone() }
+        LiveStats { busy, waiting, threads, ..lock(&self.inner.live.stats).clone() }
     }
 
-    /// A read of the car's store for its Now (`what` names it, `f` makes it): on a thread that makes a Now for the
-    /// live stream or a page ([`live_reads`]), it waits no longer than [`LIVE_STORE_WAIT`] for other work that holds
-    /// the store, and past it gives what it gave last time (the Now is a moment behind in what its history says, never
-    /// in its values; the next one catches up). Read whole when it never gave anything yet. Elsewhere, `f` as it is.
-    pub(crate) fn live_read<T, E>(&self, car: CarId, what: &'static str, f: impl Fn() -> Result<T, E>) -> Result<T, E>
+    /// A read of the car's store for its Now (`what` names it, `read_for` says what it is made for besides the car,
+    /// `f` makes it): on a thread that makes a Now for the live stream or a page ([`live_reads`]), it waits no longer
+    /// than its maker's wait ([`Maker`]) for other work that holds the store. Past it, it gives what the same read made
+    /// for the same thing gave last ([`ReadFor::answers`]), else nothing (`T::default()`: no spans, no drive or charge
+    /// going on), and the Now is sent again a moment later: the Now is a moment behind in what its history says, never
+    /// in its values. Elsewhere, `f` as it is.
+    ///
+    /// The store counts as held for [`KEPT_SENT_AGAIN`] only once a read waited all of [`LIVE_STORE_WAIT`] for it;
+    /// meanwhile the car's reads wait [`LIVE_STORE_TRY`], and a miss with that wait does not make it count any longer.
+    /// So the few ms a log's write or a page's read holds the store never keep a car's Nows on what was kept.
+    pub(crate) fn live_read<T, E>(
+        &self,
+        car: CarId,
+        what: &'static str,
+        read_for: ReadFor,
+        f: impl Fn() -> Result<T, E>,
+    ) -> Result<T, E>
     where
-        T: Clone + Send + Sync + 'static,
+        T: Clone + Default + Send + Sync + 'static,
     {
-        if !LIVE_READS.get() {
-            return f();
-        }
+        let Some(maker) = LIVE_READS.get() else { return f() };
         let live = &self.inner.live;
-        // (once a read found the car's store held that long, the next ones of this Now, and of the car's Nows for a
-        // moment after, only try it: a Now waits once, and the next ones not at all while the hold lasts)
-        let now = std::time::Instant::now();
-        let held = KEPT_USED.get() || lock(&live.store_held).get(&car).is_some_and(|until| *until > now);
-        let (r, busy) = db::waiting_at_most(if held { std::time::Duration::ZERO } else { LIVE_STORE_WAIT }, &f);
+        // (a Now waits once: a read of it that did not wait for the store already, or of the car's Nows while its
+        // store counts as held, waits only a moment)
+        let held = KEPT_USED.get() || lock(&live.store_held).get(&car).is_some_and(|u| *u > std::time::Instant::now());
+        let (full, short) = maker.waits();
+        let (r, busy) = db::waiting_at_most(if held { short } else { full }, &f);
         if !busy {
             if let Ok(v) = &r {
-                lock(&live.kept).insert((car, what), Arc::new(v.clone()));
+                lock(&live.kept).insert((car, what), (read_for, Arc::new(v.clone())));
             }
             return r;
         }
-        lock(&live.store_held).insert(car, now + KEPT_SENT_AGAIN);
-        let kept = lock(&live.kept).get(&(car, what)).and_then(|v| v.downcast_ref::<T>().cloned());
+        if !held && maker == Maker::Now {
+            lock(&live.store_held).insert(car, std::time::Instant::now() + KEPT_SENT_AGAIN);
+        }
+        KEPT_USED.set(true);
+        let kept = lock(&live.kept)
+            .get(&(car, what))
+            .filter(|(made_for, _)| made_for.answers(&read_for))
+            .and_then(|(_, v)| v.downcast_ref::<T>().cloned());
+        let mut s = lock(&live.stats);
         match kept {
             Some(v) => {
-                KEPT_USED.set(true);
-                lock(&live.stats).kept_reads += 1;
+                s.kept_reads += 1;
                 Ok(v)
             }
             None => {
-                let r = f();
-                if let Ok(v) = &r {
-                    lock(&live.kept).insert((car, what), Arc::new(v.clone()));
+                s.blank_reads += 1;
+                Ok(T::default())
+            }
+        }
+    }
+
+    /// A read of the car's store the fast path's merge needs (`f`), made before the car's Now lock is taken: waiting
+    /// as a Now's reads do ([`Engine::live_read`], the store then counting as held as there), `None` when other work
+    /// holds the store past it. Nothing is kept: the merge leaves out what needs it rather than use an old answer.
+    pub(crate) fn live_try_read<T>(&self, car: CarId, f: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+        let live = &self.inner.live;
+        let held = lock(&live.store_held).get(&car).is_some_and(|u| *u > std::time::Instant::now());
+        let (full, short) = Maker::Now.waits();
+        match db::waiting_at_most(if held { short } else { full }, f) {
+            (r, false) => r.map(Some),
+            (_, true) => {
+                if !held {
+                    lock(&live.store_held).insert(car, std::time::Instant::now() + KEPT_SENT_AGAIN);
                 }
-                r
+                Ok(None)
             }
         }
     }
@@ -1146,11 +1269,190 @@ mod tests {
         e.live_points(Input::TeslaApi, b, &[reading(t, 2.0)]);
         assert!(within(second, || now_at(&e, a) == Some(t + 5_000)), "car A's Now waited for its send");
         assert!(within(second, || now_at(&e, b) == Some(t)), "car B's Now waited for car A's send");
-        drop(go);
+        // (every merge done, so every send it asked for asked, before A's first send is let go: one more, never two)
         assert!(drained(&e));
+        drop(go);
         assert!(within(second * 5, || !lock(&e.inner.live.queue).cars.contains_key(&a)), "car A's send never ended");
         // the sends A's data asked for while one was under way are one
         assert_eq!(sends.load(Ordering::SeqCst), 2);
         e.live_send_hook_set(None);
+    }
+
+    /// The car's store held by a thread of its own (as long work's write or read of it holds it) until the sender
+    /// returned goes; returns once it is held.
+    fn hold_store(e: &Engine, car: CarId) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (held, is_held) = std::sync::mpsc::channel::<()>();
+        let db = e.db().clone();
+        let thread = std::thread::spawn(move || {
+            db.with_car_store_held_for_tests(car, move || {
+                held.send(()).unwrap();
+                let _ = wait.recv();
+            });
+        });
+        is_held.recv().expect("the car's store was never held");
+        (go, thread)
+    }
+
+    /// `f` on a thread of its own, its result within `within` (`None`: not by then).
+    fn on_thread<R: Send + 'static>(within: Duration, f: impl FnOnce() -> R + Send + 'static) -> Option<R> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(within).ok()
+    }
+
+    fn fix(t_ms: u64, lat: f64, lon: f64) -> Sample {
+        Sample { t_ms, lat: Some(lat), lon: Some(lon), ..Sample::default() }
+    }
+
+    /// Background work that holds a car's Now lock (an input's data stored and merged into the Now, an API's position
+    /// put in place of SMO's, an input's version noted) reads and writes the car's store with that lock let go: while
+    /// long work holds the store, the car's live data is in its Now within a second, its position left as it was
+    /// where the API's newest fix is needed, and once the store is let go the background work ends as it did.
+    #[test]
+    fn work_waiting_for_the_car_s_store_keeps_no_now_lock_waiting() {
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() / 1_000 * 1_000 - 60_000;
+        let second = Duration::from_secs(1);
+        // (made-up places) an API's fix stored, so the merges read the newest one from the store, then SMO's position
+        // in the Now
+        e.api_store_for_tests(Input::TeslaApi, car, vec![fix(t - 30_000, 10.0, -30.0)], Vec::new()).unwrap();
+        e.note_now_live(car, &[fix(t, 10.0001, -30.0001)], Input::Smo).unwrap();
+        assert!(!records::now_from(e.db(), car).unwrap().contains_key("lat"), "the Now's position is not SMO's");
+        let (go, store) = hold_store(&e, car);
+        let background: Vec<std::thread::JoinHandle<Result<()>>> = vec![
+            {
+                let e = e.clone();
+                std::thread::spawn(move || e.note_now_from(car, &[reading(t + 1_000, 1.0)], Input::TeslaApi))
+            },
+            {
+                let e = e.clone();
+                std::thread::spawn(move || e.now_position_from_apis(car))
+            },
+            {
+                let e = e.clone();
+                let meta =
+                    tesla::ApiMeta { at_ms: t + 1_000, car_version: Some("2026.44.1".into()), ..Default::default() };
+                std::thread::spawn(move || e.work_api_meta(Input::TeslaApi, car, meta))
+            },
+        ];
+        // (each at its read or write of the store by now)
+        std::thread::sleep(Duration::from_millis(300));
+        // an API's data: in the Now at once
+        e.live_points(Input::TeslaApi, car, &[reading(t + 2_000, 2.0)]);
+        assert!(
+            within(second, || now_at(&e, car) == Some(t + 2_000)),
+            "the car's live Now waited for work that waits for its store"
+        );
+        // SMO's: its position needs the API's newest fix, which is not waited for: the position stays as it was
+        let smo = {
+            let e = e.clone();
+            on_thread(second, move || e.note_now_live(car, &[fix(t + 3_000, 11.0, -31.0)], Input::Smo))
+        };
+        assert!(smo.is_some_and(|r| r.is_ok()), "SMO's live merge waited for the car's store");
+        let n = e.db().entry(car).unwrap().and_then(|x| x.summary.now).unwrap();
+        assert_eq!((n.at_ms, n.sample.lat, n.sample.lon), (t + 3_000, Some(10.0001), Some(-30.0001)));
+        assert!(e.live_stats().fix_skipped >= 2, "{:?}", e.live_stats());
+        drop(go);
+        store.join().unwrap();
+        for b in background {
+            b.join().unwrap().unwrap();
+        }
+        // the background work done as before: the version the API named is the car's update, and noted
+        let rec = records::api_meta(e.db(), car, Input::TeslaApi).unwrap();
+        assert_eq!((rec.version.as_deref(), rec.meta.at_ms), (Some("2026.44.1"), t + 1_000));
+        let updates = e.db().list::<db::UpdateRow>(car, &db::Query::default().limit(5)).unwrap().items;
+        assert_eq!(updates.iter().map(|u| u.update.version.as_str()).collect::<Vec<_>>(), ["2026.44.1"]);
+        assert!(drained(&e));
+        assert_eq!(e.live_stats().failed, 0, "{:?}", e.live_stats());
+    }
+
+    /// A Now read while long work holds the car's store, nothing kept of its reads yet (the first after a start): it
+    /// answers at once, with no spans, no drive or charge, never waiting for the hold; the tick's waits less.
+    #[test]
+    fn a_now_read_with_nothing_kept_answers_at_once_while_the_store_is_held() {
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() / 1_000 * 1_000 - 5_000;
+        e.note_now_live(car, &[reading(t, 1.0)], Input::TeslaApi).unwrap();
+        let (go, store) = hold_store(&e, car);
+        for (maker, most) in [(Maker::Now, Duration::from_secs(1)), (Maker::Tick, Duration::from_millis(500))] {
+            let e = e.clone();
+            let began = std::time::Instant::now();
+            let read = on_thread(Duration::from_secs(5), move || {
+                live_reads_as(maker, || crate::query::now::shown_view(&e, car).map(|n| n.at_ms))
+            });
+            let took = began.elapsed();
+            let (at, kept) = read.unwrap_or_else(|| panic!("{maker:?}'s Now waited for the car's store"));
+            assert_eq!((at.unwrap(), kept), (Some(t), true), "{maker:?}");
+            assert!(took <= most, "{maker:?}'s Now took {took:?}");
+        }
+        let s = e.live_stats();
+        assert!(s.blank_reads > 0 && s.kept_reads == 0, "{s:?}");
+        drop(go);
+        store.join().unwrap();
+    }
+
+    /// A read for the car's Now made in a live maker: `v` from the store (a list of the car's updates read to get it).
+    fn read_v(e: &Engine, car: CarId, read_for: ReadFor, v: u64) -> (u64, bool) {
+        let (r, kept) = live_reads(|| {
+            e.live_read(car, "a test's read", read_for, || {
+                e.db().list::<db::UpdateRow>(car, &db::Query::default().limit(1)).map(|_| v)
+            })
+        });
+        (r.unwrap(), kept)
+    }
+
+    /// A few ms of another use of the store (a log's write) are waited out, and only a read that waited all of
+    /// [`LIVE_STORE_WAIT`] makes the store count as held: a read's short try that misses meanwhile never makes it
+    /// count any longer.
+    #[test]
+    fn only_a_long_hold_makes_the_store_count_as_held() {
+        let (_dir, e, car) = kit();
+        assert_eq!(read_v(&e, car, ReadFor::default(), 7), (7, false));
+        // a moment's hold: waited out
+        let (go, store) = hold_store(&e, car);
+        let let_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            drop(go);
+        });
+        assert_eq!(read_v(&e, car, ReadFor::default(), 8), (8, false), "a moment's hold was not waited out");
+        let_go.join().unwrap();
+        store.join().unwrap();
+        assert!(!lock(&e.inner.live.store_held).contains_key(&car));
+        // a long one: past the wait, what was kept, and the store counts as held for a while
+        let (go, store) = hold_store(&e, car);
+        assert_eq!(read_v(&e, car, ReadFor::default(), 9), (8, true));
+        let until = lock(&e.inner.live.store_held).get(&car).copied();
+        assert!(until.is_some());
+        // the next read only tries; its miss does not make the store count as held any longer
+        let began = std::time::Instant::now();
+        assert_eq!(read_v(&e, car, ReadFor::default(), 9), (8, true));
+        assert!(began.elapsed() < LIVE_STORE_WAIT, "a read waited long while the store counts as held");
+        assert_eq!(lock(&e.inner.live.store_held).get(&car).copied(), until);
+        drop(go);
+        store.join().unwrap();
+        assert_eq!(read_v(&e, car, ReadFor::default(), 10), (10, false));
+    }
+
+    /// A value kept answers only a read made for the same thing (the same charge, a moment close by), never another:
+    /// that gets nothing.
+    #[test]
+    fn a_value_kept_answers_only_the_same_question() {
+        let (_dir, e, car) = kit();
+        let t = 1_000_000_000;
+        let charge = |id: u64, at_ms: u64| ReadFor { same: Some(id), at_ms: Some(at_ms) };
+        assert_eq!(read_v(&e, car, charge(1, t), 7), (7, false));
+        let (go, store) = hold_store(&e, car);
+        assert_eq!(read_v(&e, car, charge(1, t), 8), (7, true));
+        assert_eq!(read_v(&e, car, charge(1, t + KEPT_AT_SLACK_MS), 8), (7, true));
+        assert_eq!(read_v(&e, car, charge(2, t), 8), (0, true), "a value kept for another charge");
+        assert_eq!(read_v(&e, car, charge(1, t + KEPT_AT_SLACK_MS + 1), 8), (0, true), "kept for another moment");
+        assert_eq!(read_v(&e, car, ReadFor { same: Some(1), at_ms: None }, 8), (0, true));
+        drop(go);
+        store.join().unwrap();
+        let s = e.live_stats();
+        assert_eq!((s.kept_reads, s.blank_reads), (2, 3), "{s:?}");
     }
 }

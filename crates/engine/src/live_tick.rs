@@ -231,7 +231,7 @@ impl Engine {
     /// tried again at the next tick, as nothing was remembered of it (a car gone is let go).
     fn live_tick_send(&self, car: CarId, send: Send, now: u64, arrived_ms: u64) {
         let t = &self.inner.live_tick;
-        match crate::query::now::shown_view_live(self, car) {
+        match crate::query::now::shown_view_tick(self, car) {
             Ok(n) => {
                 self.emit(crate::Event::Now { car, now: Box::new(n), shown_only: true });
                 self.live_tick_remember(car, send, now, arrived_ms);

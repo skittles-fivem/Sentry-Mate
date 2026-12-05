@@ -695,36 +695,39 @@ impl Engine {
     pub(crate) fn work_api_meta(&self, input: Input, car: CarId, meta: tesla::ApiMeta) -> Result<()> {
         let l = self.car_lock(car);
         let _held = self.lock_live_named(car, &l, &format!("{input:?}'s values"));
-        // (the fast path may keep the values meanwhile: the record is read, changed and written under the Now lock)
-        let nl = self.now_lock(car);
-        let _now = lock(&nl);
         let db = &self.inner.db;
         if db.car(car)?.is_none() {
             return Ok(());
         }
-        let mut rec = records::api_meta(db, car, input)?;
+        // (the fast path may keep the values meanwhile: the record is read, changed and written under the Now lock,
+        // and nothing of the car's store is read or written under it, which long work may hold while the car's live
+        // Now waits for that lock. The version and when it was seen are this work's alone, under the car's lock: the
+        // update rows they make are written first, with the Now lock let go, then the record)
+        let rec = {
+            let nl = self.now_lock(car);
+            let _now = lock(&nl);
+            records::api_meta(db, car, input)?
+        };
         if meta.at_ms < rec.meta.at_ms {
             return Ok(());
         }
-        if let Some(v) = meta.car_version.as_ref().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+        let version = meta.car_version.as_ref().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        if let Some(v) = &version {
             match rec.version.clone() {
-                Some(old) if old == v => {}
+                Some(old) if old == *v => {}
                 Some(_) => {
                     // installed after the last time the old one was named, by now
                     let start = rec.version_seen_ms.map_or(meta.at_ms, |t| t.saturating_add(1000)).min(meta.at_ms);
-                    self.put_api_update(input, car, start, Some(meta.at_ms), &v)?;
+                    self.put_api_update(input, car, start, Some(meta.at_ms), v)?;
                 }
                 None => {
                     // the first version the API names: the car's current one, unless the car already has updates
                     let any = db.list::<UpdateRow>(car, &db::Query::default().limit(1))?.items.into_iter().next();
                     if any.is_none() {
-                        self.put_api_update(input, car, meta.at_ms, Some(meta.at_ms), &v)?;
+                        self.put_api_update(input, car, meta.at_ms, Some(meta.at_ms), v)?;
                     }
                 }
             }
-            records::note_input_version(db, car, input, &v, meta.at_ms)?;
-            rec.version = Some(v);
-            rec.version_seen_ms = Some(meta.at_ms);
         }
         if let Some(name) = meta.display_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
             let _record = lock(&self.inner.car_record);
@@ -737,8 +740,22 @@ impl Engine {
                 self.emit(Event::Fleet { car, change: "renamed", name: Some(n) });
             }
         }
-        rec.meta = meta;
-        records::put_api_meta(db, car, input, &rec)?;
+        {
+            let nl = self.now_lock(car);
+            let _now = lock(&nl);
+            let mut rec = records::api_meta(db, car, input)?;
+            if let Some(v) = version {
+                records::note_input_version(db, car, input, &v, meta.at_ms)?;
+                rec.version = Some(v);
+                rec.version_seen_ms = Some(meta.at_ms);
+            }
+            // (values the fast path kept meanwhile that are newer stay)
+            if meta.at_ms >= rec.meta.at_ms {
+                rec.meta = meta;
+            }
+            records::put_api_meta(db, car, input, &rec)?;
+        }
+        // (the Now read with the car's Now lock let go)
         self.emit_now(car);
         Ok(())
     }
