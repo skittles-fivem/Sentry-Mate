@@ -15,6 +15,9 @@
 //! - and once more, with no `live` part, when its live view is let go or the car leaves the cars opted in (switch off,
 //!   stream off, sold), so a page open on it never keeps a stream it no longer shows.
 //!
+//! While nobody listens nothing is sent, but how each car's stream stands is remembered as if it were (a stale view
+//! never sent as stopped), so a page that opens later, shown the live state by `/now`, still gets the Now without it.
+//!
 //! A Now that could not be worked out is tried again at the next tick (unless the car is gone).
 //!
 //! A tick that panics is let go (the next one starts afresh); the thread ends with the engine.
@@ -107,6 +110,9 @@ fn due(
             (arrived > p.arrived_ms && new_slot).then_some(Send::Live)
         }
         (None, Some(Pushed { live: true, .. })) => Some(Send::Stopped),
+        // (a live view held but stale, never sent: a page shows it as stopped, so it is remembered as such, and its
+        // Now goes once more without live values when the view is let go or the car leaves the cars opted in)
+        (None, None) if view.is_some() => Some(Send::Stopped),
         (None, Some(Pushed { live: false, .. })) if view.is_none() => Some(Send::Clear),
         (None, _) => None,
     }
@@ -180,12 +186,14 @@ impl Engine {
     }
 
     /// One tick at `now` (the server's clock, ms): each car opted in whose Now is due sent, and each car sent with
-    /// live values that is no longer opted in sent once without them.
+    /// live values that is no longer opted in sent once without them. While nobody listens nothing is sent, but how
+    /// each car's stream stands is remembered all the same (as if sent), so a page that opens later and is shown the
+    /// live state by `/now` is sent the Now without it when the car leaves or its live view is let go.
     pub(crate) fn live_tick_once(&self, now: u64) {
         let t = &self.inner.live_tick;
         let cars = self.live_now_cars();
         let listening = self.listeners() > 0;
-        // (the cars sent with live values that left the cars opted in: nobody listening, nothing to take back)
+        // (the cars remembered that left the cars opted in: nobody listening, nothing to take back)
         let left: Vec<CarId> = {
             let mut p = lock(&t.pushed);
             if !listening {
@@ -193,9 +201,6 @@ impl Engine {
             }
             p.keys().filter(|car| !cars.contains(car)).copied().collect()
         };
-        if !listening {
-            return;
-        }
         for car in left {
             self.live_tick_send(car, Send::Clear, now, 0);
         }
@@ -204,8 +209,22 @@ impl Engine {
             let view = self.live_can_now(car).map(|v| (v.arrived_ms, v.age_ms));
             let last = lock(&t.pushed).get(&car).copied();
             let Some(send) = due(car, view, last, now, every, fresh) else { continue };
-            self.live_tick_send(car, send, now, view.map_or(0, |(a, _)| a));
+            let arrived = view.map_or(0, |(a, _)| a);
+            if listening {
+                self.live_tick_send(car, send, now, arrived);
+            } else {
+                self.live_tick_remember(car, send, now, arrived);
+            }
         }
+    }
+
+    /// Remembers that the car's Now went as `send` (or, nobody listening, would have).
+    fn live_tick_remember(&self, car: CarId, send: Send, now: u64, arrived_ms: u64) {
+        let mut p = lock(&self.inner.live_tick.pushed);
+        match send {
+            Send::Clear => p.remove(&car),
+            Send::Live | Send::Stopped => p.insert(car, Pushed { at_ms: now, arrived_ms, live: send == Send::Live }),
+        };
     }
 
     /// Sends the car's Overview Now as `send`, and remembers it once sent. One that could not be worked out is
@@ -215,14 +234,7 @@ impl Engine {
         match crate::query::now::shown_view(self, car) {
             Ok(n) => {
                 self.emit(crate::Event::Now { car, now: Box::new(n), shown_only: true });
-                let mut p = lock(&t.pushed);
-                match send {
-                    Send::Clear => p.remove(&car),
-                    Send::Live | Send::Stopped => {
-                        p.insert(car, Pushed { at_ms: now, arrived_ms, live: send == Send::Live })
-                    }
-                };
-                drop(p);
+                self.live_tick_remember(car, send, now, arrived_ms);
                 let mut st = lock(&t.stats);
                 match send {
                     Send::Live => st.pushed += 1,
@@ -439,12 +451,104 @@ mod due_tests {
     }
 
     #[test]
+    fn a_stale_live_view_never_sent_is_remembered_as_stopped() {
+        let car = 7;
+        let t0 = 1_000_000_000;
+        assert_eq!(due(car, Some((t0, FRESH + 1)), None, t0 + FRESH + 1, EVERY, FRESH), Some(Send::Stopped));
+        assert_eq!(due(car, None, None, t0, EVERY, FRESH), None);
+    }
+
+    #[test]
     fn the_cars_slots_are_spread_over_the_time_between_nows() {
         let offsets: Vec<u64> = (1..=256).map(|car| offset(car, EVERY)).collect();
         // (each second of the five gets some, none most)
         for s in 0..5 {
             let n = offsets.iter().filter(|o| **o / 1_000 == s).count();
             assert!((25..=80).contains(&n), "second {s}: {n} of 256");
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod unheard_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// An engine whose live stream is fresh for `fresh_ms`, and a car (no tick thread: the test ticks).
+    fn kit(fresh_ms: u64) -> (tempfile::TempDir, Engine, CarId) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+        let c = model::Car {
+            id: 0,
+            name: "Grey".into(),
+            vehicle_keys: Vec::new(),
+            preferred_key: None,
+            vin: None,
+            profile_setting: None,
+            time_zone: "UTC".into(),
+            time_zone_typed: Some(true),
+            efficiency_wh_km: None,
+            created_ms: 0,
+            inputs: Default::default(),
+        };
+        let car = db.create_car(c).unwrap().id;
+        let opts = crate::Options { live_now_fresh_ms: fresh_ms, ..crate::Options::default() };
+        let e = Engine::new(db, ingest::Store::new(data.join("can"), v), opts);
+        (dir, e, car)
+    }
+
+    fn frame(t_ms: u64) -> logfmt::Frame {
+        let raw = ((20.0f64 + 40.0) / 0.125) as u16;
+        let mut data = [0u8; 64];
+        data[..2].copy_from_slice(&[raw as u8, (raw >> 8) as u8 & 0x03]);
+        logfmt::Frame { time_us: t_ms * 1000, bus: 0, id: 0x321, extended: false, len: 8, data }
+    }
+
+    /// The car's Nows sent so far: the live state each says ("none": no live part).
+    fn nows(rx: &mut tokio::sync::broadcast::Receiver<crate::Event>) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let crate::Event::Now { now, shown_only: true, .. } = ev {
+                v.push(now.live.map_or("none", |l| l.state));
+            }
+        }
+        v
+    }
+
+    /// A stream that stopped while nobody listened, then a page that opens (`/now` shows it stopped): the car taken
+    /// off its Overview's live stream has its Now sent once without live values, whether a tick came between or not.
+    #[test]
+    fn a_stream_that_stopped_unheard_has_its_now_sent_once_without_live_values_when_the_car_leaves() {
+        for tick_between in [false, true] {
+            let (_dir, e, car) = kit(50);
+            *lock(&e.inner.live_tick.cars) = HashSet::from([car]);
+            assert!(e.live_can_open(car).is_some());
+            assert!(e.live_can_frames(car, &[frame(crate::now_ms())]));
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let t0 = crate::now_ms();
+            e.live_tick_once(t0);
+            // a page opens: its /now shows the stream stopped
+            let shown = crate::query::now::shown_view(&e, car).unwrap();
+            assert_eq!(shown.live.map(|l| l.state), Some("stopped"));
+            let mut rx = e.subscribe();
+            let mut got = Vec::new();
+            if tick_between {
+                e.live_tick_once(t0 + 1_000);
+                got.extend(nows(&mut rx));
+            }
+            // the switch off (or stream off, or sold): once without live values, then nothing
+            *lock(&e.inner.live_tick.cars) = HashSet::new();
+            for s in 2..5 {
+                e.live_tick_once(t0 + s * 1_000);
+            }
+            got.extend(nows(&mut rx));
+            // (remembered as stopped while nobody listened: the page's /now said so, nothing more goes until it leaves)
+            assert_eq!(got, ["none"], "a tick between: {tick_between}");
         }
     }
 }
