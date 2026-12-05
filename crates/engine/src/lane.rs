@@ -706,7 +706,7 @@ impl Engine {
         let mut meta = records::meta(db, car)?;
         let mut long = Vec::new();
         for (a, b) in join_spans(spans.to_vec()) {
-            if self.rebuild_span_if_short(car, &mut meta, a, b)?.is_none() {
+            if !self.rebuild_span_if_short(car, &mut meta, a, b)?.1 {
                 long.push((a, b));
             }
         }

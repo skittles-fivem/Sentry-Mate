@@ -754,6 +754,7 @@ impl Engine {
             let window = {
                 let l = self.car_lock(car);
                 let _held = lock(&l);
+                let _by = self.held_by(car, "a rebuild job taking up its mark again");
                 // (the mark as it is now: gone or another's, a full rebuild switched the car after the last part; its
                 // window grown over a damaged file, or its end's drive worked out again by the clearing)
                 let Some(mut mark) = records::rebuild_mark(db, car)?.filter(|m| m.started_ms == started_ms) else {
@@ -1009,22 +1010,44 @@ impl Engine {
         let newest = model::Input::apis().map(|i| meta.api_times(i).0).fold(meta.newest_ms, Option::max);
         if let (Some(a), Some(b)) = (first, newest) {
             let mut at = a;
+            // (windows longer than a slice noted for the car's lane)
+            let mut long = false;
             while at <= b {
                 if job.is_some_and(JobState::cancelled) {
-                    return Ok(());
+                    break;
                 }
                 // (the engine stopping ends it between two windows, the change still noted: the next start's look at
-                // the car builds every window again, the same from what is stored however often it is done)
+                // the car builds every window again, the same from what is stored however often it is done; and the
+                // windows noted, as every start builds those)
                 self.stop_point()?;
                 // (the car's lock per window: logs that arrive meanwhile wait one window at most)
                 self.let_live_in(car);
                 let l = self.car_lock(car);
                 let _held = lock(&l);
+                let _by = self.held_by(car, "the rebuild of its windows in a new order of its inputs");
                 let mut meta = records::meta(db, car)?;
                 // a UTC day at a time (its window reaches on to the settled points around it, as a log's does)
                 let end = (at / records::DAY_MS + 1) * records::DAY_MS;
-                let (_, to) = self.rebuild_span(car, &mut meta, at, end.min(b.saturating_add(1)))?;
+                let span = (at, end.min(b.saturating_add(1)));
+                // A window longer than a slice (no settled point or cut point near it: a car's whole history, as one
+                // with no cut points has) is never built whole under this hold, as the lane's are not: each day's
+                // window would reach back over all of it again. Noted, the car's lane builds it in slices, its new logs
+                // and live work let in between them; the days it reaches over are skipped here.
+                let ((_, to), built) = self.rebuild_span_if_short(car, &mut meta, span.0, span.1)?;
+                if !built {
+                    let mut dirty = records::dirty(db, car)?;
+                    dirty.push(span);
+                    records::put_dirty(db, car, &dirty)?;
+                    long = true;
+                }
                 at = to.max(end);
+            }
+            if long {
+                tracing::info!("car {car}: the long windows of its new order of inputs left to its lane's slices");
+                self.lane_dirty_soon(car);
+            }
+            if job.is_some_and(JobState::cancelled) {
+                return Ok(());
             }
         }
         self.job_clear_hook();
@@ -1035,6 +1058,7 @@ impl Engine {
     pub(crate) fn note_redo(&self, car: CarId, what: Redo) -> Result<()> {
         let l = self.car_lock(car);
         let _held = lock(&l);
+        let _by = self.held_by(car, "a narrow rebuild noted");
         records::bump_redo(&self.inner.db, car, what).map(|_| ())
     }
 
@@ -1043,6 +1067,7 @@ impl Engine {
     pub(crate) fn clear_redo_if(&self, car: CarId, what: Redo, generation: u64) -> Result<()> {
         let l = self.car_lock(car);
         let _held = lock(&l);
+        let _by = self.held_by(car, "a narrow rebuild's note taken away");
         records::clear_redo_if(&self.inner.db, car, what, generation)
     }
 

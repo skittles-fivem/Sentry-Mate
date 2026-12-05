@@ -489,6 +489,7 @@ impl Engine {
     pub fn api_rezone_followed_up(&self, input: Input, car: CarId) -> Result<()> {
         let l = self.car_lock(car);
         let _held = lock(&l);
+        let _by = self.held_by(car, "a re-dating's follow-up noted");
         let db = &self.inner.db;
         let mut noted = self.rezone_noted(car, input)?;
         if noted.done.iter().any(|d| !d.followed_up) {

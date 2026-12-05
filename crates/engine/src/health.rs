@@ -57,6 +57,7 @@ impl Engine {
     pub fn refresh_health_tests(&self, car: CarId, from_ms: u64, to_ms: u64) -> Result<()> {
         let l = self.car_lock(car);
         let _held = lock(&l);
+        let _by = self.held_by(car, "its battery health tests worked out again");
         let meta = records::meta(&self.inner.db, car)?;
         let samples = self.fused_points(car, from_ms, to_ms)?;
         self.health_tests_after(car, &meta, from_ms, to_ms, &samples)

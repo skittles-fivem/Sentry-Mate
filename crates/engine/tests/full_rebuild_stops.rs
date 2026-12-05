@@ -2393,12 +2393,19 @@ fn a_source_order_saved_between_two_slices_of_a_job_has_its_window_planned_again
         })));
         let pieces = e.noted_spans_for_tests();
         e.api_build_for_tests(car);
-        e.idle().await;
-        e.noted_piece_hook_for_tests(None);
+        // (the job's plans: those made until its note is built to its end. The inputs job comes after it, and leaves
+        // its long windows to the car's lane, which plans them in slices of its own)
+        let began = std::time::Instant::now();
+        while !(saved.load(Ordering::SeqCst) && api_noted(&k, car).is_empty() && api_going(&k, car).is_empty()) {
+            assert!(began.elapsed() < std::time::Duration::from_secs(120), "the job never ended");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         e.plan_stretch_hook_for_tests(None);
-        let built = e.noted_spans_for_tests() - pieces;
         let mut plans = plans.lock().unwrap().clone();
         plans.extend(e.window_plans_for_tests(car));
+        e.idle().await;
+        e.noted_piece_hook_for_tests(None);
+        let built = e.noted_spans_for_tests() - pieces;
         // (the inputs job, which built the car's windows again under the new order once the job was done)
         let id = job.load(Ordering::SeqCst);
         let began = std::time::Instant::now();

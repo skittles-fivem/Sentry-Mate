@@ -665,6 +665,7 @@ impl Engine {
     pub fn fw_note_values_for_tests(&self, car: CarId, name: &str, values: &[(&str, u64, u64, u64)]) -> Result<()> {
         let l = self.car_lock(car);
         let _held = lock(&l);
+        let _by = self.held_by(car, "a test's made-up fingerprints of a log");
         let f = LogFirmware {
             seen: values
                 .iter()
@@ -688,6 +689,7 @@ impl Engine {
     pub fn fw_store_ungrouped_for_tests(&self, car: CarId) -> Result<()> {
         let l = self.car_lock(car);
         let _held = lock(&l);
+        let _by = self.held_by(car, "a test's software updates stored as found the old way");
         let db = &self.inner.db;
         let mut h = history(db, car)?;
         let events = events_settled(car, &h.runs, &h.days, 0);
@@ -859,6 +861,7 @@ impl Engine {
     pub(crate) fn fw_set_name(&self, car: CarId, id: u64, version: Option<&str>) -> Result<bool> {
         let l = self.car_lock(car);
         let _held = lock(&l);
+        let _by = self.held_by(car, "an owner's name for one of its software updates");
         let db = &self.inner.db;
         let h = history(db, car)?;
         let Some(ev) = h.events.iter().find(|e| e.id == id) else { return Ok(false) };

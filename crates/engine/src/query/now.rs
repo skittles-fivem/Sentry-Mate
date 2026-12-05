@@ -611,9 +611,11 @@ fn limit_source_word(w: &str) -> Option<&'static str> {
 }
 
 /// The car's consumption over the last 30 days of drives before `at`, Wh/km (`None` under 10 km of drives with
-/// energy, or an implausible figure). As the Now reads the car's store ([`Engine::live_read`]).
+/// energy, or an implausible figure). As the Now reads the car's store ([`Engine::live_read`]): while long work holds
+/// it, the figure last read stands in for any moment, however long the hold (30 days' consumption barely moves in an
+/// hour, and the range estimate MQTT publishes from it must not go blank meanwhile).
 fn recent_wh_km(e: &Engine, car: CarId, at: u64) -> QResult<Option<f64>> {
-    e.live_read(car, "recent consumption", crate::live::ReadFor::at(at), || recent_wh_km_read(e, car, at))
+    e.live_read(car, "recent consumption", crate::live::ReadFor::default(), || recent_wh_km_read(e, car, at))
 }
 
 fn recent_wh_km_read(e: &Engine, car: CarId, at: u64) -> QResult<Option<f64>> {

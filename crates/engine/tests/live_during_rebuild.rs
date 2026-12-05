@@ -2891,16 +2891,14 @@ fn mqtt_publishing_never_waits_for_a_car_whose_store_long_work_holds() {
                     send(&k, minute_of(KEY_B, VIN_B, N, Minute::Parked)).await;
                 }
             }
-            // as MQTT takes a stored Now: that car published, then the next (the other car)
+            // as MQTT takes a stored Now: that car published, then the next (the other car; its store may be busy a
+            // moment with its own new log's write, so whether its reads counted it held is looked at once all is done)
             if let Some(c) = ev.stored_now_of() {
                 for (c, held) in [(c, c == car), (other, false)] {
-                    let (some, kept, took) = publish(c);
+                    let (some, _, took) = publish(c);
                     assert!(some, "car {c}: no stored Now");
                     assert!(took <= WITHIN, "car {c}'s stored Now took {took:?} to read for MQTT (store held: {held})");
                     slowest = slowest.max(took);
-                    if !held {
-                        assert!(!kept, "car {c}'s store was never held");
-                    }
                 }
             }
         }
@@ -2933,6 +2931,8 @@ fn mqtt_publishing_never_waits_for_a_car_whose_store_long_work_holds() {
         e.idle().await;
         let (_, kept, _) = publish(car);
         assert!(!kept, "the car's store, let go, still counted as held for MQTT's read");
+        let (_, kept, _) = publish(other);
+        assert!(!kept, "the other car's store counted as held for MQTT's read");
         assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
         assert_eq!(e.live_stats().failed, 0, "{:?}", e.live_stats());
     });
@@ -2949,11 +2949,12 @@ fn mqtt_publishing_never_waits_for_a_car_whose_store_long_work_holds() {
 /// apart.
 #[test]
 fn a_new_log_s_long_window_is_built_in_slices_with_the_history_built_whole() {
-    /// A hold of the car by its lane: a turn's budget (`LOCK_BUDGET`, 250 ms) and a piece begun before it ran out.
-    const LANE_HOLD_MOST: Duration = Duration::from_millis(1_000);
+    /// A hold of the car by its lane: a turn's budget (`LOCK_BUDGET`, 250 ms) and a piece begun before it ran out,
+    /// with room for a loaded machine (a slice's hold measured about 620 ms with a 200 ms pause a day).
+    const LANE_HOLD_MOST: Duration = Duration::from_millis(1_500);
     /// What a build of a window takes per whole day of data in it, the car held: a slice of about a day well within
-    /// [`LANE_HOLD_MOST`], the new log's window built whole (the days of history and more) well past it.
-    const DAY_PAUSE_MS: u64 = 200;
+    /// [`LANE_HOLD_MOST`], the new log's window built whole (the days of history and more, over 2 s) well past it.
+    const DAY_PAUSE_MS: u64 = 250;
     /// The days of local TeslaMate history stored between the car's first CAN logs and the new ones.
     const API_DAYS: u64 = 8;
     let history = |whole: bool| -> (u64, serde_json::Value, serde_json::Value, Duration, (u64, String)) {
@@ -2982,6 +2983,8 @@ fn a_new_log_s_long_window_is_built_in_slices_with_the_history_built_whole() {
                     }
                     k.engine.idle().await;
                     assert!(noted_api(&k, car) > 0, "no stored history left to build");
+                    // (the test's own holds of the car, storing the history, are not the lane's)
+                    let _ = k.engine.longest_hold_for_tests(car);
                 }
                 for m in u64::from(day == 0)..12u64 {
                     let i = day * 1_440 + m;

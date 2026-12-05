@@ -28,10 +28,18 @@
 //! so long work that holds the store keeps no Now lock waiting.
 //!
 //! Threads: a car has at most two of the fast path's at once, one merging its data and one sending its Now, each
-//! started by the first piece of data (or send) of a burst and gone once the car has nothing more for it. So at most
-//! twice as many as the cars with live data at that moment (512 with 256 cars all sending at once, a few hundred KB
-//! each, nearly all of it never touched), and none while no car sends anything. One thread drains the logs told to
-//! their cars, and the Overview's tick ([`crate::live_tick`]) is one more.
+//! started by the first piece of data (or send) of a burst. Once the car has nothing more for it, a thread waits
+//! [`LINGER`] for more (woken by it at once) before it goes, so a car whose data comes every second or so keeps the
+//! same two threads, never one started and ended per piece. So at most twice as many as the cars with live data in
+//! the last few seconds (512 with 256 cars sending, a few hundred KB each, nearly all of it never touched, all asleep
+//! between pieces), and none a few seconds after no car sends anything. A waiting thread holds neither the engine nor
+//! a place among its writers: a stop never waits for it, and it goes within [`LOOK_EVERY`] of one. One thread drains
+//! the logs told to their cars, and the Overview's tick ([`crate::live_tick`]) is one more.
+//!
+//! Background work that sends a car's Now itself (an input's values kept, a rebuild's end) makes it with the same
+//! reads that do not wait long ([`Engine::emit_now`]), and has the car's sending thread send it again once the store
+//! may answer: it never waits a long hold out on one of the few background threads, nor sends a Now made before the
+//! hold after the newer ones sent meanwhile.
 //!
 //! [`query::now::shown_view_live`]: crate::query::now::shown_view_live
 
@@ -39,9 +47,14 @@ use crate::records;
 use crate::{Engine, Inner, Result, lock};
 use model::{CarId, Input, Sample};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+/// How long a car's merging or sending thread waits for more once the car has nothing for it, before it goes.
+const LINGER: Duration = Duration::from_secs(3);
+/// A thread waiting for more looks this often whether the engine is stopping or gone.
+const LOOK_EVERY: Duration = Duration::from_millis(100);
 
 /// How long a read of a car's store for its Now on the live stream or a page waits for other work that holds the
 /// store (a long build writing or reading it): past it, what the read last gave is used, or nothing
@@ -96,6 +109,11 @@ pub(crate) fn live_reads<R>(f: impl FnOnce() -> R) -> (R, bool) {
     live_reads_as(Maker::Now, f)
 }
 
+/// Whether this thread makes a car's Now for the live stream or a page now ([`live_reads`]).
+pub(crate) fn in_live_reads() -> bool {
+    LIVE_READS.get().is_some()
+}
+
 /// [`live_reads`] for `maker`.
 pub(crate) fn live_reads_as<R>(maker: Maker, f: impl FnOnce() -> R) -> (R, bool) {
     struct Back(Option<Maker>, bool);
@@ -126,11 +144,6 @@ pub(crate) struct ReadFor {
 }
 
 impl ReadFor {
-    /// A read for the moment `at_ms`.
-    pub(crate) fn at(at_ms: u64) -> ReadFor {
-        ReadFor { same: None, at_ms: Some(at_ms) }
-    }
-
     /// Whether a value kept from a read made for `self` answers one made for `other`.
     fn answers(&self, other: &ReadFor) -> bool {
         self.same == other.same
@@ -198,6 +211,8 @@ struct CarQueue {
     /// The sends asked for so far ([`Engine::live_send`]): a send none was asked for since the last is the car's
     /// thread's own, of the same Now again ([`car_sends`]).
     asked: u64,
+    /// The car's threads wait on it for more (with the queue's lock); told of each piece of data and send.
+    wake: Arc<Condvar>,
 }
 
 impl CarQueue {
@@ -212,6 +227,19 @@ impl Queue {
         if self.cars.get(&car).is_some_and(CarQueue::idle) {
             self.cars.remove(&car);
         }
+    }
+
+    /// The car's data waiting let go, no thread merging it: how many pieces (to count done).
+    fn let_go_merging(&mut self, car: CarId) -> u64 {
+        let Some(c) = self.cars.get_mut(&car) else { return 0 };
+        c.merging = false;
+        c.merge_since = None;
+        let n = c.logs.len() + c.items.len();
+        self.items = self.items.saturating_sub(c.items.len());
+        c.logs.clear();
+        c.items.clear();
+        self.tidy(car);
+        n as u64
     }
 }
 
@@ -254,18 +282,27 @@ pub struct LiveStats {
     /// (no spans, no drive or charge going on: the Now is sent again once the store may answer).
     pub kept_reads: u64,
     pub blank_reads: u64,
-    /// Merges whose position step was left out: the API's newest fix could not be read, long work holding the car's
-    /// store (the Now keeps the position it had; [`Engine::note_now_from`]).
+    /// Merges that could not read the API's newest fix, long work holding the car's store: the newest one an API sent
+    /// as known here was used ([`Live::api_fix`]), else the Now's own where an API sent it, else the position step was
+    /// left out (the Now keeps the position it had; [`Engine::note_now_from`]).
     pub fix_skipped: u64,
     /// The fast path's threads of the cars running now: merging a car's data, sending a car's Now (at most one of
-    /// each per car).
+    /// each per car), working or waiting a moment for more ([`LINGER`]).
     pub threads: u64,
+    /// Those threads started since the server started (a car whose data keeps coming keeps its threads).
+    pub threads_started: u64,
 }
 
 /// The fast path's state ([`Inner::live`]).
 #[derive(Default)]
 pub(crate) struct Live {
-    queue: Mutex<Queue>,
+    /// (shared with the cars' threads, which hold only it and no engine while they wait for more)
+    queue: Arc<Mutex<Queue>>,
+    /// Tests: how long a car's thread waits for more before it goes, ms (`0`: [`LINGER`]).
+    linger_ms: AtomicU64,
+    /// Per car, the newest fix an API input sent as known here (read from the store, stored, or merged): what a merge
+    /// that cannot read the store's uses ([`Engine::note_now_from`]).
+    api_fix: Mutex<HashMap<CarId, (Sample, Input)>>,
     /// Per car and input, when its newest data arrived as the fast path saw it (the pipeline's records note it
     /// later): the Now's `received_ms` and its inputs' times.
     arrived: Mutex<HashMap<(CarId, Input), u64>>,
@@ -434,9 +471,33 @@ impl Live {
         }
     }
 
-    /// A merge left its position step out ([`LiveStats::fix_skipped`]).
+    /// A merge could not read the API's newest fix ([`LiveStats::fix_skipped`]).
     pub(crate) fn note_fix_skipped(&self) {
         lock(&self.stats).fix_skipped += 1;
+    }
+
+    /// The newest fix an API input sent for the car as known here ([`Live::api_fix`]).
+    pub(crate) fn api_fix(&self, car: CarId) -> Option<(Sample, Input)> {
+        lock(&self.api_fix).get(&car).cloned()
+    }
+
+    /// Notes an API input's fix of the car (read from the store as its newest, stored, or merged into its Now): kept
+    /// when it is newer than the one known.
+    pub(crate) fn note_api_fix(&self, car: CarId, fix: Option<(Sample, Input)>) {
+        let Some(fix) = fix else { return };
+        let mut m = lock(&self.api_fix);
+        if m.get(&car).is_none_or(|(s, _)| s.t_ms <= fix.0.t_ms) {
+            m.insert(car, fix);
+        }
+    }
+
+    /// Forgets what is kept of a car that is gone (its store's reads kept, its API fix, its activity).
+    fn forget_car(&self, car: CarId) {
+        lock(&self.kept).retain(|(c, _), _| *c != car);
+        lock(&self.store_held).remove(&car);
+        lock(&self.api_fix).remove(&car);
+        lock(&self.activity).remove(&car);
+        lock(&self.arrived).retain(|(c, _), _| *c != car);
     }
 
     fn note_arrived(&self, car: CarId, input: Input, at: u64) {
@@ -643,48 +704,50 @@ impl Engine {
         self.live_car_start(car);
     }
 
-    /// Starts the car's thread that merges its data waiting into its Now, unless one runs. It goes when none waits.
+    /// Starts the car's thread that merges its data waiting into its Now, unless one runs (it is woken: it may be
+    /// waiting for more). It goes a moment after none waits ([`LINGER`]).
     fn live_car_start(&self, car: CarId) {
         {
             let mut q = lock(&self.inner.live.queue);
             let c = q.cars.entry(car).or_default();
             if c.merging {
+                c.wake.notify_all();
                 return;
             }
             c.merging = true;
         }
-        // (it writes the car's Now: none starts once the engine is stopping, and a stop waits for one under way)
-        let Some(writer) = self.writer() else {
+        // (it writes the car's Now: none starts once the engine is stopping, and a stop waits for a piece under way,
+        // [`car_merges`])
+        if self.is_stopping() {
             self.live_car_let_go(car);
             return;
-        };
-        let weak = Arc::downgrade(&self.inner);
-        let spawned = std::thread::Builder::new().name("engine-live-car".into()).spawn(move || {
-            let _writer = writer;
-            car_merges(&weak, car);
-        });
+        }
+        let (weak, queue, stopping) =
+            (Arc::downgrade(&self.inner), self.inner.live.queue.clone(), self.inner.stopping.clone());
+        let linger = self.live_linger();
+        let spawned = std::thread::Builder::new()
+            .name("engine-live-car".into())
+            .spawn(move || car_merges(&weak, &queue, &stopping, car, linger));
         if spawned.is_err() {
             self.live_car_let_go(car);
+        } else {
+            lock(&self.inner.live.stats).threads_started += 1;
+        }
+    }
+
+    /// How long a car's thread waits for more before it goes ([`LINGER`]; tests may set another).
+    fn live_linger(&self) -> Duration {
+        match self.inner.live.linger_ms.load(Ordering::SeqCst) {
+            0 => LINGER,
+            ms => Duration::from_millis(ms),
         }
     }
 
     /// The car's data waiting let go (counted done), no thread merging it: the pipeline's pass brings its Now up to
     /// date as before.
     fn live_car_let_go(&self, car: CarId) {
-        let n = {
-            let mut g = lock(&self.inner.live.queue);
-            let q = &mut *g;
-            let Some(c) = q.cars.get_mut(&car) else { return };
-            c.merging = false;
-            c.merge_since = None;
-            let n = c.logs.len() + c.items.len();
-            q.items = q.items.saturating_sub(c.items.len());
-            c.logs.clear();
-            c.items.clear();
-            q.tidy(car);
-            n
-        };
-        self.inner.outstanding.fetch_sub(n as u64, Ordering::SeqCst);
+        let n = lock(&self.inner.live.queue).let_go_merging(car);
+        self.inner.outstanding.fetch_sub(n, Ordering::SeqCst);
     }
 
     /// A log told of a CAN key given to the key's car (by the thread draining the logs told): one waiting of the
@@ -744,7 +807,10 @@ impl Engine {
     fn live_log(&self, car: CarId, name: &str, arrived_ms: u64) -> Result<()> {
         let db = &self.inner.db;
         let skip = || lock(&self.inner.live.stats).logs_skipped += 1;
-        let Some(c) = db.car(car)? else { return Ok(()) };
+        let Some(c) = db.car(car)? else {
+            self.inner.live.forget_car(car);
+            return Ok(());
+        };
         if crate::query::fleet::is_sold(self, car) {
             skip();
             return Ok(());
@@ -786,6 +852,8 @@ impl Engine {
         let car = match item {
             Item::Points { input, car, samples } => {
                 if self.db().car(car)?.is_none() {
+                    // (a car removed: what is kept of it goes)
+                    self.inner.live.forget_car(car);
                     return Ok(());
                 }
                 let samples = crate::tesla_in::normalized(samples);
@@ -815,22 +883,34 @@ impl Engine {
         Ok(())
     }
 
-    /// The car's Now on the live stream at once, whatever rebuild runs: by the car's sending thread, started unless
-    /// one runs (a send asked for while one is under way is one more, however many are asked for).
+    /// The car's Now on the live stream at once, whatever rebuild runs, for a piece of the fast path's data
+    /// ([`Engine::live_send_ask`]).
     fn live_send(&self, car: CarId) {
         lock(&self.inner.live.stats).sent += 1;
+        self.live_send_ask(car);
+    }
+
+    /// The car's Now on the live stream at once: by the car's sending thread, started unless one runs (woken: it may
+    /// be waiting for more), its reads of the car's store not waiting long. A send asked for while one is under way is
+    /// one more, however many are asked for.
+    pub(crate) fn live_send_ask(&self, car: CarId) {
         {
             let mut q = lock(&self.inner.live.queue);
             let c = q.cars.entry(car).or_default();
             c.send = true;
             c.asked = c.asked.wrapping_add(1);
             if c.sending {
+                c.wake.notify_all();
                 return;
             }
             c.sending = true;
         }
-        let weak = Arc::downgrade(&self.inner);
-        let spawned = std::thread::Builder::new().name("engine-live-send".into()).spawn(move || car_sends(&weak, car));
+        let (weak, queue, stopping) =
+            (Arc::downgrade(&self.inner), self.inner.live.queue.clone(), self.inner.stopping.clone());
+        let linger = self.live_linger();
+        let spawned = std::thread::Builder::new()
+            .name("engine-live-send".into())
+            .spawn(move || car_sends(&weak, &queue, &stopping, car, linger));
         if spawned.is_err() {
             let mut q = lock(&self.inner.live.queue);
             if let Some(c) = q.cars.get_mut(&car) {
@@ -838,6 +918,8 @@ impl Engine {
                 c.sending = false;
             }
             q.tidy(car);
+        } else {
+            lock(&self.inner.live.stats).threads_started += 1;
         }
     }
 
@@ -887,55 +969,81 @@ fn run_piece(e: &Engine, f: impl FnOnce() -> Result<()>) {
     }
 }
 
+/// Waits on the car's threads' wake (the queue's lock `g` held) at most until `until`, looking at least every
+/// [`LOOK_EVERY`] (the engine stopping or gone).
+fn wait_for_more<'a>(
+    g: std::sync::MutexGuard<'a, Queue>,
+    wake: &Condvar,
+    until: Instant,
+) -> std::sync::MutexGuard<'a, Queue> {
+    let d = until.saturating_duration_since(Instant::now()).min(LOOK_EVERY);
+    wake.wait_timeout(g, d).unwrap_or_else(std::sync::PoisonError::into_inner).0
+}
+
 /// Merges one car's data waiting into its Now, one piece at a time in the order it came (its newest log of each key
-/// first), and asks for its Now to be sent after each. Goes when none waits.
-fn car_merges(weak: &Weak<Inner>, car: CarId) {
+/// first), and asks for its Now to be sent after each. Once none waits it waits [`LINGER`] for more, holding neither
+/// the engine nor a writer's place, then goes; the engine stopping, what waits is let go (counted done) and it goes.
+fn car_merges(weak: &Weak<Inner>, queue: &Mutex<Queue>, stopping: &AtomicBool, car: CarId, linger: Duration) {
     // (should the thread end by a panic all the same, the car's next piece of data starts another)
-    struct Merging<'a>(&'a Weak<Inner>, CarId);
+    struct Merging<'a>(&'a Mutex<Queue>, CarId);
     impl Drop for Merging<'_> {
         fn drop(&mut self) {
             if std::thread::panicking()
-                && let Some(inner) = self.0.upgrade()
-                && let Some(c) = lock(&inner.live.queue).cars.get_mut(&self.1)
+                && let Some(c) = lock(self.0).cars.get_mut(&self.1)
             {
                 c.merging = false;
                 c.merge_since = None;
             }
         }
     }
-    let _merging = Merging(weak, car);
+    let _merging = Merging(queue, car);
     loop {
+        let ((log, item), began) = {
+            let mut g = lock(queue);
+            let idle_until = Instant::now() + linger;
+            loop {
+                let q = &mut *g;
+                let Some(c) = q.cars.get_mut(&car) else { return };
+                if stopping.load(Ordering::SeqCst) || weak.strong_count() == 0 {
+                    let n = q.let_go_merging(car);
+                    drop(g);
+                    if let Some(inner) = weak.upgrade() {
+                        inner.outstanding.fetch_sub(n, Ordering::SeqCst);
+                    }
+                    return;
+                }
+                let next = if let Some(key) = c.logs.keys().next().cloned() {
+                    c.logs.remove(&key).map(|(name, at)| (Some((name, at)), None))
+                } else {
+                    c.items.pop_front().map(|item| (None, Some(item)))
+                };
+                if let Some(next) = next {
+                    let began = crate::now_ms();
+                    c.merge_since = Some(began);
+                    if next.1.is_some() {
+                        q.items = q.items.saturating_sub(1);
+                    }
+                    break (next, began);
+                }
+                if Instant::now() >= idle_until {
+                    // (let go under this one hold of the queue: a piece after it starts another thread)
+                    c.merging = false;
+                    c.merge_since = None;
+                    q.tidy(car);
+                    return;
+                }
+                let wake = c.wake.clone();
+                g = wait_for_more(g, &wake, idle_until);
+            }
+        };
         let Some(inner) = weak.upgrade() else { return };
         let e = Engine { inner, view_zone: None };
-        if e.is_stopping() {
+        // (it writes the car's Now: none once the engine is stopping, and a stop waits for the piece under way)
+        let Some(writer) = e.writer() else {
+            e.inner.outstanding.fetch_sub(1, Ordering::SeqCst);
             e.live_car_let_go(car);
             return;
-        }
-        let began = crate::now_ms();
-        let next = {
-            let mut g = lock(&e.inner.live.queue);
-            let q = &mut *g;
-            let Some(c) = q.cars.get_mut(&car) else { return };
-            let next = if let Some(key) = c.logs.keys().next().cloned() {
-                c.logs.remove(&key).map(|(name, at)| (Some((name, at)), None))
-            } else {
-                c.items.pop_front().map(|item| (None, Some(item)))
-            };
-            if next.is_some() {
-                c.merge_since = Some(began);
-            } else {
-                c.merging = false;
-                c.merge_since = None;
-            }
-            if next.as_ref().is_some_and(|n| n.1.is_some()) {
-                q.items = q.items.saturating_sub(1);
-            }
-            if next.is_none() {
-                q.tidy(car);
-            }
-            next
         };
-        let Some((log, item)) = next else { return };
         run_piece(&e, || {
             // (its reads of the car's store wait for long work only so long: [`Engine::live_read`])
             live_reads(|| match (log, item) {
@@ -950,24 +1058,25 @@ fn car_merges(weak: &Weak<Inner>, car: CarId) {
             let mut s = lock(&e.inner.live.stats);
             s.max_merge_ms = s.max_merge_ms.max(took);
         }
-        if let Some(c) = lock(&e.inner.live.queue).cars.get_mut(&car) {
+        if let Some(c) = lock(queue).cars.get_mut(&car) {
             c.merge_since = None;
         }
         e.inner.outstanding.fetch_sub(1, Ordering::SeqCst);
+        drop(writer);
     }
 }
 
 /// Sends one car's Now while a send is asked for (all asked for meanwhile are one), and once more a moment later
-/// when a read of its store gave what it gave before. Goes when none is asked for, or the engine is stopping.
-fn car_sends(weak: &Weak<Inner>, car: CarId) {
+/// when a read of its store gave what it gave before. Once none is asked for it waits [`LINGER`] for one, holding
+/// nothing of the engine, then goes; it goes at once when the engine is stopping.
+fn car_sends(weak: &Weak<Inner>, queue: &Mutex<Queue>, stopping: &AtomicBool, car: CarId, linger: Duration) {
     // (should the thread end by a panic all the same, the car's next send starts another; it lets go itself
     // otherwise, under the hold of the queue that saw nothing more to send)
-    struct Sending<'a>(&'a Weak<Inner>, CarId);
+    struct Sending<'a>(&'a Mutex<Queue>, CarId);
     impl Drop for Sending<'_> {
         fn drop(&mut self) {
             if std::thread::panicking()
-                && let Some(inner) = self.0.upgrade()
-                && let Some(c) = lock(&inner.live.queue).cars.get_mut(&self.1)
+                && let Some(c) = lock(self.0).cars.get_mut(&self.1)
             {
                 c.send = false;
                 c.sending = false;
@@ -975,28 +1084,44 @@ fn car_sends(weak: &Weak<Inner>, car: CarId) {
             }
         }
     }
-    let _sending = Sending(weak, car);
+    let _sending = Sending(queue, car);
     // (the sends asked for as of the last one made: none asked for since, the next is the same Now again)
     let mut asked = None;
+    // (the store was held at the last send: the same Now again then, unless a newer send comes first)
+    let mut again_at: Option<Instant> = None;
     loop {
+        let (again, began) = {
+            let mut g = lock(queue);
+            let idle_until = Instant::now() + linger;
+            loop {
+                let q = &mut *g;
+                let Some(c) = q.cars.get_mut(&car) else { return };
+                let now = Instant::now();
+                if again_at.is_some_and(|t| now >= t) {
+                    c.send = true;
+                }
+                let idle = !c.send && again_at.is_none() && now >= idle_until;
+                if idle || stopping.load(Ordering::SeqCst) || weak.strong_count() == 0 {
+                    // (let go under this one hold of the queue: a send asked for after it starts another thread)
+                    c.send = false;
+                    c.sending = false;
+                    c.send_since = None;
+                    q.tidy(car);
+                    return;
+                }
+                if c.send {
+                    again_at = None;
+                    c.send = false;
+                    let began = crate::now_ms();
+                    c.send_since = Some(began);
+                    break (asked.replace(c.asked) == Some(c.asked), began);
+                }
+                let wake = c.wake.clone();
+                g = wait_for_more(g, &wake, again_at.unwrap_or(idle_until));
+            }
+        };
         let Some(inner) = weak.upgrade() else { return };
         let e = Engine { inner, view_zone: None };
-        let began = crate::now_ms();
-        let again = {
-            let mut q = lock(&e.inner.live.queue);
-            let Some(c) = q.cars.get_mut(&car) else { return };
-            if !c.send || e.is_stopping() {
-                // (let go under this one hold of the queue: a send asked for after it starts another thread)
-                c.send = false;
-                c.sending = false;
-                c.send_since = None;
-                q.tidy(car);
-                return;
-            }
-            c.send = false;
-            c.send_since = Some(began);
-            asked.replace(c.asked) == Some(c.asked)
-        };
         let mut kept = false;
         run_piece(&e, || {
             let hook = lock(&e.inner.live.send_hook).clone();
@@ -1011,28 +1136,11 @@ fn car_sends(weak: &Weak<Inner>, car: CarId) {
             let mut s = lock(&e.inner.live.stats);
             s.max_send_ms = s.max_send_ms.max(took);
         }
-        if let Some(c) = lock(&e.inner.live.queue).cars.get_mut(&car) {
+        if let Some(c) = lock(queue).cars.get_mut(&car) {
             c.send_since = None;
         }
         if kept {
-            // (the store was held: the Now again once it may answer, unless a newer send comes first)
-            drop(e);
-            let until = std::time::Instant::now() + KEPT_SENT_AGAIN;
-            while std::time::Instant::now() < until {
-                let Some(inner) = weak.upgrade() else { return };
-                let mut q = lock(&inner.live.queue);
-                let Some(c) = q.cars.get_mut(&car) else { return };
-                if c.send || inner.stopping.load(Ordering::SeqCst) {
-                    break;
-                }
-                drop(q);
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            if let Some(inner) = weak.upgrade()
-                && let Some(c) = lock(&inner.live.queue).cars.get_mut(&car)
-            {
-                c.send = true;
-            }
+            again_at = Some(Instant::now() + KEPT_SENT_AGAIN);
         }
     }
 }
@@ -1142,6 +1250,8 @@ mod tests {
             .unwrap()
             .id;
         let e = Engine::new(db, ingest::Store::new(data.join("can"), v), crate::Options::default());
+        // (the car's threads go soon after their last piece: the tests see the car's queue let go)
+        e.inner.live.linger_ms.store(20, Ordering::SeqCst);
         (dir, e, car)
     }
 
@@ -1359,14 +1469,16 @@ mod tests {
             within(second, || now_at(&e, car) == Some(t + 2_000)),
             "the car's live Now waited for work that waits for its store"
         );
-        // SMO's: its position needs the API's newest fix, which is not waited for: the position stays as it was
+        // SMO's: its position needs the API's newest fix, which is not waited for: judged against the one known here
+        // (far from it, about the same time), it is left out and the API's put in its place, as a merge that read the
+        // store's would
         let smo = {
             let e = e.clone();
             on_thread(second, move || e.note_now_live(car, &[fix(t + 3_000, 11.0, -31.0)], Input::Smo))
         };
         assert!(smo.is_some_and(|r| r.is_ok()), "SMO's live merge waited for the car's store");
         let n = e.db().entry(car).unwrap().and_then(|x| x.summary.now).unwrap();
-        assert_eq!((n.at_ms, n.sample.lat, n.sample.lon), (t + 3_000, Some(10.0001), Some(-30.0001)));
+        assert_eq!((n.at_ms, n.sample.lat, n.sample.lon), (t + 3_000, Some(10.0), Some(-30.0)));
         assert!(e.live_stats().fix_skipped >= 2, "{:?}", e.live_stats());
         drop(go);
         store.join().unwrap();
@@ -1467,5 +1579,112 @@ mod tests {
         store.join().unwrap();
         let s = e.live_stats();
         assert_eq!((s.kept_reads, s.blank_reads), (2, 3), "{s:?}");
+    }
+
+    /// The car's Now sent by background work (an input's values kept, a rebuild's end) while long work holds the
+    /// car's store: it goes out at once with what the store's reads gave before, never waiting the hold out on a
+    /// background thread, and the car's sending thread sends it again a moment later while the store is held.
+    #[test]
+    fn a_now_sent_by_background_work_never_waits_for_the_held_store() {
+        let (_dir, e, car) = kit();
+        let mut rx = e.subscribe();
+        let t = crate::now_ms() / 1_000 * 1_000 - 5_000;
+        e.note_now_live(car, &[reading(t, 1.0)], Input::TeslaApi).unwrap();
+        // (a first Now, the store's reads kept)
+        e.emit_now(car);
+        while rx.try_recv().is_ok() {}
+        let (go, store) = hold_store(&e, car);
+        let sent = {
+            let e = e.clone();
+            on_thread(Duration::from_secs(1), move || e.emit_now(car))
+        };
+        assert!(sent.is_some(), "the Now waited for the car's store");
+        // (the Now sent, then again by the car's sending thread)
+        let mut nows = || {
+            let mut n = 0;
+            while let Ok(ev) = rx.try_recv() {
+                n += usize::from(matches!(ev, crate::Event::Now { car: c, .. } if c == car));
+            }
+            n
+        };
+        let mut seen = nows();
+        assert!(seen >= 1, "no Now sent");
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while seen < 2 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+            seen += nows();
+        }
+        assert!(seen >= 2, "the car's Now was not sent again while its store was held");
+        assert!(e.live_stats().kept_reads > 0, "{:?}", e.live_stats());
+        drop(go);
+        store.join().unwrap();
+    }
+
+    /// An SMO log's position while long work holds the car's store, the API's newest fix not read: judged against the
+    /// newest an API sent as known here, else the Now's own (an API's, as after a restart with the car's API history
+    /// stored before), it moves the Now's map at once; with neither, it is left out.
+    #[test]
+    fn an_smo_log_s_position_moves_the_now_while_the_store_is_held() {
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() / 1_000 * 1_000 - 60_000;
+        let second = Duration::from_secs(1);
+        // (made-up places) the API's fix stored: the Now's position is the API's
+        e.api_store_for_tests(Input::TeslaApi, car, vec![fix(t - 30_000, 10.0, -30.0)], Vec::new()).unwrap();
+        let position = |e: &Engine| {
+            let n = e.db().entry(car).unwrap().and_then(|x| x.summary.now).unwrap();
+            (n.sample.lat, n.sample.lon)
+        };
+        assert_eq!(position(&e), (Some(10.0), Some(-30.0)));
+        let smo = |e: &Engine, at: u64, lat: f64, lon: f64| {
+            let e = e.clone();
+            let r = on_thread(second, move || e.note_now_live(car, &[fix(at, lat, lon)], Input::Smo));
+            assert!(r.is_some_and(|r| r.is_ok()), "SMO's live merge waited for the car's store");
+        };
+        // as after a restart: no API fix known but the Now's own
+        lock(&e.inner.live.api_fix).clear();
+        let (go, store) = hold_store(&e, car);
+        smo(&e, t + 1_000, 10.0001, -30.0001);
+        assert_eq!(position(&e), (Some(10.0001), Some(-30.0001)), "SMO's position left out");
+        // the Now's position SMO's now, the API's newest fix known here
+        e.inner.live.note_api_fix(car, Some((fix(t - 20_000, 10.0, -30.0), Input::TeslaApi)));
+        smo(&e, t + 2_000, 10.0002, -30.0002);
+        assert_eq!(position(&e), (Some(10.0002), Some(-30.0002)), "SMO's position left out");
+        // none known: left out, the Now keeps its position
+        lock(&e.inner.live.api_fix).clear();
+        smo(&e, t + 3_000, 10.0003, -30.0003);
+        assert_eq!(position(&e), (Some(10.0002), Some(-30.0002)));
+        assert!(e.live_stats().fix_skipped >= 3, "{:?}", e.live_stats());
+        drop(go);
+        store.join().unwrap();
+    }
+
+    /// A car whose data keeps coming keeps its two threads: each waits a moment for more before it goes, woken at
+    /// once by the next piece. Once nothing comes they go, and a stop of the engine never waits for one waiting.
+    #[test]
+    fn a_car_s_threads_wait_a_moment_for_more_before_they_go() {
+        let (_dir, e, car) = kit();
+        e.inner.live.linger_ms.store(2_000, Ordering::SeqCst);
+        let _rx = e.subscribe();
+        let t = crate::now_ms() / 1_000 * 1_000 - 60_000;
+        let second = Duration::from_secs(1);
+        let started = e.live_stats().threads_started;
+        for i in 0..5 {
+            e.live_points(Input::TeslaApi, car, &[reading(t + i * 1_000, i as f64)]);
+            assert!(within(second, || now_at(&e, car) == Some(t + i * 1_000)), "piece {i} not merged at once");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let s = e.live_stats();
+        assert_eq!((s.threads_started - started, s.threads), (2, 2), "{s:?}");
+        // nothing more: both go
+        assert!(within(Duration::from_secs(10), || e.live_stats().threads == 0), "{:?}", e.live_stats());
+        assert!(!lock(&e.inner.live.queue).cars.contains_key(&car));
+        // data again, then a stop while its threads wait for more: not waited for, and they go
+        e.live_points(Input::TeslaApi, car, &[reading(t + 10_000, 10.0)]);
+        assert!(drained(&e));
+        assert!(within(second, || now_at(&e, car) == Some(t + 10_000)));
+        let stopping = std::time::Instant::now();
+        assert!(e.stop_writers(Duration::from_secs(5)));
+        assert!(stopping.elapsed() < Duration::from_millis(500), "the stop waited {:?}", stopping.elapsed());
+        assert!(within(second, || e.live_stats().threads == 0), "{:?}", e.live_stats());
     }
 }

@@ -105,6 +105,7 @@ pub fn set_service(e: &Engine, car: CarId, id: u64, pct: Option<f64>) -> QResult
     }
     let l = e.car_lock(car);
     let _held = lock(&l);
+    let _by = e.held_by(car, "an owner's edit of a battery health test");
     let test = records::health_tests(e.db(), car)?
         .into_iter()
         .find(|t| t.id == id)

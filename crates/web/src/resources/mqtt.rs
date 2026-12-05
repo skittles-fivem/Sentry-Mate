@@ -830,59 +830,101 @@ async fn network(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value
 
 // ---- publishing
 
+/// What a car's last published Now had from the car's store (its history), not from its newest values: published
+/// again as it was while long work holds the store and its reads give nothing ([`from_store_kept`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct FromStore {
+    range_estimated_km: Option<f64>,
+    since_ms: Option<u64>,
+}
+
+/// The car's Now to publish, `kept` saying whether a read of its store gave what it gave before, or nothing (long
+/// work held it): what it then lacks of what its history gives is what was last published (`last`), never cleared on
+/// the broker for the hold (Home Assistant would show it unknown until the store answers again). Returns what this
+/// Now has from the store, to publish again so.
+fn from_store_kept(now: &mut model::Now, kept: bool, last: Option<FromStore>) -> FromStore {
+    if kept && let Some(last) = last {
+        now.range_estimated_km = now.range_estimated_km.or(last.range_estimated_km);
+        now.since_ms = now.since_ms.or(last.since_ms);
+    }
+    FromStore { range_estimated_km: now.range_estimated_km, since_ms: now.since_ms }
+}
+
 /// Publishes one car's newest values (read off the async threads, never waiting long for its store:
-/// [`car_now_live`]); whether they are to be published again a moment later (the store was held).
-async fn publish_car(e: &Engine, m: &Arc<mqtt::Mqtt>, car: CarId, no_place: &Arc<str>) -> bool {
+/// [`car_now_live`]; what the store held could not give as `last` had it, [`from_store_kept`]); whether they are to
+/// be published again a moment later (the store was held), and what was published from the store.
+async fn publish_car(
+    e: &Engine,
+    m: &Arc<mqtt::Mqtt>,
+    car: CarId,
+    no_place: &Arc<str>,
+    last: Option<FromStore>,
+) -> (bool, Option<FromStore>) {
     let (e, m, no_place) = (e.clone(), m.clone(), no_place.clone());
-    let r = tokio::task::spawn_blocking(move || -> ApiResult<bool> {
+    let r = tokio::task::spawn_blocking(move || -> ApiResult<(bool, Option<FromStore>)> {
         let (now, kept) = car_now_live(&e, car)?;
-        let (Some(now), Some(info)) = (now, car_info(&e, car)?) else { return Ok(false) };
+        let (Some(mut now), Some(info)) = (now, car_info(&e, car)?) else { return Ok((false, None)) };
+        let from_store = from_store_kept(&mut now, kept, last);
         let place = place_name(&e, &now, &no_place);
         m.publish_now(&info, &model::Now { car, ..now }, place.as_deref());
-        Ok(kept)
+        Ok((kept, Some(from_store)))
     })
     .await;
     match r {
-        Ok(Ok(kept)) => kept,
+        Ok(Ok(r)) => r,
         Ok(Err(err)) => {
             tracing::debug!("MQTT: car {car} not published: {}", err.message);
-            false
+            (false, None)
         }
-        Err(_) => false,
+        Err(_) => (false, None),
     }
 }
 
 /// The cars to publish and when (each car once however many of its Nows came meanwhile, so one whose publishing
-/// waits never has its Nows pile up behind it).
+/// waits never has its Nows pile up behind it), and what each one's last publish had from its store.
 #[derive(Default)]
-struct Due(std::collections::BTreeMap<CarId, tokio::time::Instant>);
+struct Due {
+    at: std::collections::BTreeMap<CarId, tokio::time::Instant>,
+    from_store: std::collections::HashMap<CarId, FromStore>,
+}
 
 impl Due {
     /// `car` published at `at`, or sooner as it was due already.
     fn add(&mut self, car: CarId, at: tokio::time::Instant) {
-        let t = self.0.entry(car).or_insert(at);
+        let t = self.at.entry(car).or_insert(at);
         *t = (*t).min(at);
     }
 
     /// When the next car is due (far off while none is).
     fn next(&self) -> tokio::time::Instant {
-        self.0.values().min().copied().unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3_600))
+        self.at.values().min().copied().unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3_600))
     }
 
     /// The cars due by now, taken off.
     fn take_due(&mut self) -> Vec<CarId> {
         let now = tokio::time::Instant::now();
-        let due: Vec<CarId> = self.0.iter().filter(|(_, t)| **t <= now).map(|(c, _)| *c).collect();
+        let due: Vec<CarId> = self.at.iter().filter(|(_, t)| **t <= now).map(|(c, _)| *c).collect();
         for c in &due {
-            self.0.remove(c);
+            self.at.remove(c);
         }
         due
+    }
+
+    /// A car gone: nothing of it kept.
+    fn forget(&mut self, car: CarId) {
+        self.at.remove(&car);
+        self.from_store.remove(&car);
     }
 }
 
 /// Publishes `car`, again a moment later should its store have been held.
 async fn publish_car_due(e: &Engine, m: &Arc<mqtt::Mqtt>, car: CarId, no_place: &Arc<str>, due: &mut Due) {
-    if publish_car(e, m, car, no_place).await {
+    let last = due.from_store.get(&car).copied();
+    let (again, from_store) = publish_car(e, m, car, no_place, last).await;
+    if let Some(f) = from_store {
+        due.from_store.insert(car, f);
+    }
+    if again {
         due.add(car, tokio::time::Instant::now() + AGAIN);
     }
 }
@@ -1078,7 +1120,7 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
                             }
                         }
                     }
-                    () = tokio::time::sleep_until(due.next()), if running.is_some() && !due.0.is_empty() => {
+                    () = tokio::time::sleep_until(due.next()), if running.is_some() && !due.at.is_empty() => {
                         if let Some(m) = &running {
                             for car in due.take_due() {
                                 publish_car_due(&e, m, car, &no_place, &mut due).await;
@@ -1112,7 +1154,7 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
                             }
                             // (the engine sends no `removed` yet: no car can be deleted)
                             Ok(engine::Event::Fleet { car, change: "removed", .. }) => {
-                                due.0.remove(&car);
+                                due.forget(car);
                                 m.forget_car(car);
                             }
                             Ok(engine::Event::Fleet { car, .. }) => due.add(car, tokio::time::Instant::now()),
@@ -1152,4 +1194,31 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// While long work holds a car's store, what its history gives (the range estimate, since when its state holds)
+    /// is published as it last was, never cleared on the broker; once the store answers, what it gives goes out.
+    #[test]
+    fn what_the_store_gives_is_published_as_before_while_it_is_held() {
+        let last = FromStore { range_estimated_km: Some(321.0), since_ms: Some(1_800_000_000_000) };
+        let blank = || model::Now { car: 1, at_ms: 1_800_000_060_000, ..model::Now::default() };
+        // held: the reads gave nothing, the values last published stand
+        let mut n = blank();
+        assert_eq!(from_store_kept(&mut n, true, Some(last)), last);
+        assert_eq!((n.range_estimated_km, n.since_ms), (last.range_estimated_km, last.since_ms));
+        // held, a value read all the same: it wins
+        let mut n = model::Now { range_estimated_km: Some(300.0), ..blank() };
+        assert_eq!(from_store_kept(&mut n, true, Some(last)).range_estimated_km, Some(300.0));
+        // not held: what the store gives, nothing (a car with too few drives for an estimate) included
+        let mut n = blank();
+        assert_eq!(from_store_kept(&mut n, false, Some(last)), FromStore::default());
+        assert_eq!(n.range_estimated_km, None);
+        // held, nothing published before: nothing
+        let mut n = blank();
+        assert_eq!(from_store_kept(&mut n, true, None), FromStore::default());
+    }
 }

@@ -319,7 +319,9 @@ impl Engine {
             let Some(_writer) = self.writer() else { return Err(crate::Error::Other(crate::STOPPED_HERE.into())) };
             let l = self.car_lock(car);
             let held = lock(&l);
+            let by = self.held_by(car, "the repair of its drives table");
             let done = self.repair_drives_locked(car)?;
+            drop(by);
             drop(held);
             if let Some(r) = &done {
                 self.rebuild_because(
@@ -344,6 +346,7 @@ impl Engine {
     pub fn repair_drives_table_without_rebuild(&self, car: CarId) -> Result<Option<RepairReport>> {
         let l = self.car_lock(car);
         let _held = lock(&l);
+        let _by = self.held_by(car, "the repair of its drives table");
         self.repair_drives_locked(car)
     }
 

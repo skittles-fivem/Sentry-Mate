@@ -1253,8 +1253,22 @@ impl Engine {
 
     /// The car's Now as the Overview shows it ([`query::now::shown_view`]) to the live stream: the one way a Now is
     /// sent, so a Now sent for new stored data never takes the live values back off the page.
+    ///
+    /// Its reads of the car's store wait no longer than the fast path's ([`live::live_reads`]): background work that
+    /// sends it (an input's values kept, a rebuild's end, on one of the few background threads) never waits out long
+    /// work that holds the store, nor sends a Now it made before such a wait after the newer ones the car's sending
+    /// thread sent meanwhile. Where a read did not wait (what it gave before was used, or nothing), the car's sending
+    /// thread sends it again ([`Engine::live_send_ask`]), and again until the store answers.
     pub(crate) fn emit_now(&self, car: CarId) {
-        self.emit_now_with(car, || false);
+        if live::in_live_reads() {
+            // (made by a maker of a Now already: its reads wait as that one's do, and it sends again itself)
+            self.emit_now_with(car, || false);
+            return;
+        }
+        let ((), kept) = live::live_reads(|| self.emit_now_with(car, || false));
+        if kept {
+            self.live_send_ask(car);
+        }
     }
 
     /// [`Engine::emit_now`], `again()` saying once the Now is made whether it is the last one sent again with nothing

@@ -1088,13 +1088,18 @@ impl Engine {
     /// from where each value came written at once, even while a rebuild's day holds them. While a day holds the
     /// car's Now, the live values go on from that one and into it too ([`Engine::now_kept`]). The API's newest fix is
     /// read waiting only a moment for long work that holds the car's store ([`Engine::live_try_read`]); past it the
-    /// merge leaves the position as it is (neither SMO's put nor an API's), and the next data or the pipeline's pass
-    /// put it.
+    /// newest an API sent as known here stands in for it (else the Now's own position where an API sent it); with
+    /// none known, the merge leaves the position as it is (neither SMO's put nor an API's), and the next data or the
+    /// pipeline's pass put it.
     pub(crate) fn note_now_live(&self, car: CarId, samples: &[Sample], input: Input) -> Result<()> {
         self.note_now_with(car, samples, input, true)
     }
 
     fn note_now_with(&self, car: CarId, samples: &[Sample], input: Input, live: bool) -> Result<()> {
+        // (an API's fix merged: the newest known, should a merge not be able to read the store's)
+        if input != Input::Smo {
+            self.inner.live.note_api_fix(car, live_gps::newest_fix_in(samples, input));
+        }
         let mut fix = ApiFix::Unread;
         loop {
             {
@@ -1105,13 +1110,17 @@ impl Engine {
                 }
             }
             // (the merge asked for the API's newest fix: read with the Now lock let go, once)
-            fix = if live {
-                match self.live_try_read(car, || live_gps::newest_api_fix(self, car))? {
-                    Some(f) => ApiFix::Read(Box::new(f)),
-                    None => ApiFix::Busy,
-                }
+            let read = if live {
+                self.live_try_read(car, || live_gps::newest_api_fix(self, car))?
             } else {
-                ApiFix::Read(Box::new(live_gps::newest_api_fix(self, car)?))
+                Some(live_gps::newest_api_fix(self, car)?)
+            };
+            fix = match read {
+                Some(f) => {
+                    self.inner.live.note_api_fix(car, f.clone());
+                    ApiFix::Read(Box::new(f))
+                }
+                None => ApiFix::Busy,
             };
         }
     }
@@ -1133,9 +1142,26 @@ impl Engine {
         if kept.is_none() {
             from.clear();
         }
+        // (the API's newest fix not read, long work holding the car's store: the newest one an API sent as known here
+        // ([`crate::live::Live::api_fix`]), else the Now's own position where an API sent it, as after a restart with
+        // the car's API history stored before: SMO's position judged against it, the Now's map never left frozen for
+        // the hold)
+        let busy = matches!(fix, ApiFix::Busy);
+        let known;
+        let fix = match fix {
+            ApiFix::Busy => match self.inner.live.api_fix(car).or_else(|| now_api_fix(&merged, &at, &from)) {
+                Some(f) => {
+                    known = ApiFix::Read(Box::new(Some(f)));
+                    &known
+                }
+                None => fix,
+            },
+            _ => fix,
+        };
         // SMO's fixes out of step with an API's (a rebuild's word, else its newest fix against the APIs' newest): an
-        // API's position, never SMO's. `None`: not known, the API's newest fix not read (long work holds the car's
-        // store, [`ApiFix::Busy`]): SMO's position is left out and none put in its place, the Now keeps the one it has
+        // API's position, never SMO's. `None`: not known, no API fix known (the API's newest not read, long work holding
+        // the car's store, [`ApiFix::Busy`]): SMO's position is left out and none put in its place, the Now keeps the
+        // one it has
         let verdict = records::smo_gps(db, car)?;
         let smo_out = if verdict.is_some() {
             Some(live_gps::smo_out(verdict, None, None))
@@ -1168,7 +1194,7 @@ impl Engine {
                 ApiFix::Busy => {}
             }
         }
-        if matches!(fix, ApiFix::Busy) {
+        if busy {
             self.inner.live.note_fix_skipped();
         }
         let order = self.source_order(car);
@@ -1371,25 +1397,25 @@ impl Engine {
     }
 
     /// [`Engine::rebuild_span`] for a window no longer than a slice of the noted windows' builds (a log's minute
-    /// among the car's others): built, and returned. A longer one (no settled point before it but long ago, as a
-    /// first log after days of stored API data with no cut point) is not built here (`None`): the car's lane builds
-    /// it in slices from its note ([`Engine::rebuild_noted_by`]), letting live work in between them, never in one
-    /// hold that nothing stops.
+    /// among the car's others): built. A longer one (no settled point before it but long ago, as a first log after
+    /// days of stored API data with no cut point) is not built here: the car's lane builds it in slices from its note
+    /// ([`Engine::rebuild_noted_by`]), letting live work in between them, never in one hold that nothing stops.
+    /// Returns the window, and whether it was built.
     pub(crate) fn rebuild_span_if_short(
         &self,
         car: CarId,
         meta: &mut CarMeta,
         a: u64,
         b: u64,
-    ) -> Result<Option<(u64, u64)>> {
+    ) -> Result<((u64, u64), bool)> {
         let (from, to) = self.window_of(car, meta, a, b)?;
         let slice = if self.inner.noted_whole.load(Ordering::SeqCst) { 0 } else { self.inner.opts.noted_slice_ms };
         let guard = slice_guard_ms(&self.inner.opts.params);
         if slice != 0 && data_end(meta, from, to).saturating_sub(from) > slice.saturating_add(guard) {
-            return Ok(None);
+            return Ok(((from, to), false));
         }
         self.build_window(car, meta, from, to, None, None, &|| false)?;
-        Ok(Some((from, to)))
+        Ok(((from, to), true))
     }
 
     /// The window of `car`'s timeline that data in `[a, b]` changes: from the settled point (or idle cut point)
@@ -2402,6 +2428,7 @@ impl Engine {
                 }
                 let l = self.car_lock(car);
                 let _held = lock(&l);
+                let _by = self.held_by(car, "the end of the clearing its rebuild mark asked for");
                 // (the mark as it is now: the clearing may have grown its window over a damaged file)
                 if let Some(mut now) = records::rebuild_mark(db, car)?
                     && now.started_ms == m.started_ms
@@ -2861,6 +2888,7 @@ impl Engine {
         self.stop_point()?;
         let l = self.car_lock(car);
         let _held = lock(&l);
+        let _by = self.held_by(car, "the end of the clearing of what its rebuild makes again");
         if !ours()? {
             return Ok(false);
         }
@@ -3333,6 +3361,22 @@ enum ApiFix {
     Unread,
     Read(Box<Option<(Sample, Input)>>),
     Busy,
+}
+
+/// The Now's own position as an API's fix, where an API input sent it (`s` its values, `at` when each was recorded,
+/// `from` which input sent it): what a merge that cannot read the API's newest fix from the store judges SMO's against
+/// when none is known otherwise ([`Engine::note_now_from`]).
+fn now_api_fix(
+    s: &Sample,
+    at: &std::collections::BTreeMap<String, u64>,
+    from: &std::collections::BTreeMap<String, Input>,
+) -> Option<(Sample, Input)> {
+    let input = *from.get("lat")?;
+    if !Input::apis().any(|i| i == input) {
+        return None;
+    }
+    let fix = Sample { t_ms: *at.get("lat")?, lat: s.lat, lon: s.lon, ..Sample::default() };
+    live_gps::fix_of(&fix).map(|_| (fix, input))
 }
 
 /// How many times running a piece of a noted span is given up for live work waiting for its car before it is built

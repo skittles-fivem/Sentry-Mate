@@ -841,6 +841,8 @@ async fn live_stream(
                 r = now_rx.recv() => match r {
                     // (the Overview's live values alone: nothing stored changed, the deck reads the stream itself)
                     Ok(engine::Event::Now { shown_only: true, .. }) => (false, false),
+                    // (the same Now sent again while long work holds the car's store, once a second: nothing changed)
+                    Ok(engine::Event::Now { again: true, .. }) => (false, false),
                     Ok(engine::Event::Now { car: c, .. }) => (c == car, c == car),
                     Ok(_) => (false, false),
                     Err(RecvError::Lagged(_)) => (true, true),

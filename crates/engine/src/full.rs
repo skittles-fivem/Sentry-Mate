@@ -2025,6 +2025,7 @@ impl Engine {
         self.let_live_in(car);
         let l = self.car_lock(car);
         let _held = lock(&l);
+        let _by = self.held_by(car, "a test's hold");
         std::thread::sleep(d);
     }
 
@@ -2036,6 +2037,7 @@ impl Engine {
         self.let_live_in(car);
         let l = self.car_lock(car);
         let _held = lock(&l);
+        let _by = self.held_by(car, "a test's hold");
         f();
     }
 
@@ -2851,6 +2853,7 @@ impl Engine {
     fn full_catch_up_log(&self, car: CarId, se: &Engine, key: &str, name: &str) {
         let l = se.car_lock(car);
         let _held = lock(&l);
+        let _by = se.held_by(car, "its full rebuild taking in a log that came meanwhile");
         if let Err(err) = se.log_locked(car, key, name, false, false) {
             tracing::warn!("full rebuild: car {car}: the log {name} that came meanwhile: {err}");
             let msg = err.to_string();
@@ -3033,6 +3036,7 @@ impl Engine {
         {
             let l = se.car_lock(car);
             let _held = lock(&l);
+            let _by = se.held_by(car, "its full rebuild clearing its copy's history");
             se.clear_window(car, 0, u64::MAX)?;
         }
         self.full_edit(|r| {
@@ -3662,6 +3666,7 @@ impl Engine {
         {
             let l = self.car_lock(car);
             let _held = lock(&l);
+            let _by = self.held_by(car, "a test marking its history's decoding");
             let mut m = records::meta(&self.inner.db, car)?;
             m.version = Some(version.to_string());
             records::put_meta(&self.inner.db, car, &m)?;
