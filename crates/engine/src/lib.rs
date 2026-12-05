@@ -334,28 +334,27 @@ pub(crate) enum Work {
     Reconcile {
         car: Option<CarId>,
     },
-    /// Tesla API or TeslaFi API data to store ([`tesla_in`]): the first of the car's waiting in
-    /// [`Inner::api_told`] (`input`: the one it was sent for, to name the work).
+    /// Tesla API or TeslaFi API data to store ([`tesla_in`]): all of the car's waiting in [`Inner::api_told`], in the
+    /// order it came (`input`: the one it was sent for, to name the work). One queued per car at most.
     ApiData {
         input: model::Input,
         car: CarId,
     },
-    /// An API input's values beside its samples ([`tesla_in`]).
+    /// An API input's values beside its samples ([`tesla_in`]): the newest of the input's waiting for the car in
+    /// [`Inner::api_told`]. One queued per car and input at most.
     ApiMeta {
         input: model::Input,
         car: CarId,
-        meta: Box<tesla::ApiMeta>,
     },
     /// A car's stored Tesla API data to build into its timeline.
     ApiBuild {
         car: CarId,
     },
-    /// An input's values no CAN message carries (TeslaFi's polls, local TeslaMate's MQTT) ([`tesla_in`]).
+    /// An input's values no CAN message carries (TeslaFi's polls, local TeslaMate's MQTT) ([`tesla_in`]): the newest
+    /// of the input's waiting for the car in [`Inner::api_told`]. One queued per car and input at most.
     OffCan {
         input: model::Input,
         car: CarId,
-        at_ms: u64,
-        values: Box<model::OffCan>,
     },
     /// The places' prices from Supercharger invoices worked out again ([`invoice_prices::run`]).
     InvoicePrices,
@@ -435,11 +434,12 @@ pub(crate) struct Inner {
     pub(crate) lane_log_pause_ms: AtomicU64,
     /// Tests: how many more of a CAN import's bulk logs the lanes may take (`u64::MAX`: no limit).
     pub(crate) lane_bulk_permits: AtomicU64,
-    /// An API input's data waiting to be stored, per car, in the order it came: each [`Work::ApiData`] stores the
-    /// first of its car's once it holds the car's lock, so data sent twice for the same second (a stream's second
-    /// so far, then the whole second) is stored in that order whichever worker gets the lock first (the lock is not
-    /// fair), and the newer never goes under the older.
-    pub(crate) api_told: Mutex<HashMap<CarId, std::collections::VecDeque<tesla_in::ApiData>>>,
+    /// What the API inputs told of each car and the background has not taken yet ([`tesla_in::Told`]): their data,
+    /// in the order it came, taken all at once by the car's one queued [`Work::ApiData`] once it holds the car's lock,
+    /// so data sent twice for the same second (a stream's second so far, then the whole second) is stored in that
+    /// order and the newer never goes under the older; and their newest values beside it. However fast an input
+    /// sends under load, a car has at most one work item of each kind queued on the shared workers.
+    pub(crate) api_told: Mutex<HashMap<CarId, tesla_in::Told>>,
     /// Tests: a wait after each log a rebuild job (not a full rebuild's) works on (a decoding that takes a while).
     pub(crate) job_log_pause_ms: AtomicU64,
     /// The cars whose wheel setting's record is being looked back for (`query::vehicle`): one look-back per car at
@@ -1571,9 +1571,9 @@ impl Engine {
                     Work::Log { key, name, bulk } => e.work_log(&key, &name, bulk).map(|h| handed = h),
                     Work::Reconcile { car } => e.work_reconcile(car),
                     Work::ApiData { car, .. } => e.work_api_data(car),
-                    Work::ApiMeta { input, car, meta } => e.work_api_meta(input, car, *meta),
+                    Work::ApiMeta { input, car } => e.work_api_meta(input, car),
                     Work::ApiBuild { car } => e.work_api_build(car),
-                    Work::OffCan { input, car, at_ms, values } => e.work_off_can(input, car, at_ms, *values),
+                    Work::OffCan { input, car } => e.work_off_can(input, car),
                     Work::InvoicePrices => invoice_prices::run(&e),
                 });
                 if let Err(err) = r {

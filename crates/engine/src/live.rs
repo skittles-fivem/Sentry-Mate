@@ -1717,7 +1717,7 @@ mod tests {
                 let e = e.clone();
                 let meta =
                     tesla::ApiMeta { at_ms: t + 1_000, car_version: Some("2026.44.1".into()), ..Default::default() };
-                std::thread::spawn(move || e.work_api_meta(Input::TeslaApi, car, meta))
+                std::thread::spawn(move || e.work_api_meta_for_tests(Input::TeslaApi, car, meta))
             },
         ];
         // (each at its read or write of the store by now)
