@@ -631,6 +631,77 @@ fn a_page_after_a_left_out_friday_and_a_parked_weekend_does_not_count_fridays_km
     assert_eq!((row.distance_km, row.odometer_start_km), (Some(30.0), Some(10_110.0)), "{row:?}");
 }
 
+// A drive without an odometer just before a stretch of left-out readings: its day reads the km it logged by odometer
+// (each bound is the newest kept reading plus the km logged since), not 0, so the days add up to their weeks.
+
+#[test]
+fn a_day_whose_drive_has_no_odometer_before_a_left_out_stretch_counts_its_km() {
+    let k = kit();
+    let day = 24 * H;
+    // 30 km a day for two weeks from Thursday 1 January and 10,000 km; Friday's drive has no odometer, Saturday's and
+    // Sunday's read a wrong 60,000 km
+    let mut drives = Vec::new();
+    let mut o = 10_000.0;
+    for i in 0..14u64 {
+        let d = live_drive(&k, T0 + i * day + 8 * H, 60, 30.0, None);
+        drives.push(match i {
+            1 => with_odo(d, None, None),
+            2 | 3 => with_odo(d, Some(60_000.0 + 30.0 * i as f64), Some(60_030.0 + 30.0 * i as f64)),
+            _ => with_odo(d, Some(o), Some(o + 30.0)),
+        });
+        o += 30.0;
+    }
+    put_drives(&k, &drives);
+    let span = Period::new(Some(T0), Some(T0 + 14 * day));
+    let walk = |kind: &str, limit: usize| {
+        let (mut out, mut paging) = (Vec::new(), Paging::first(limit));
+        loop {
+            let s = query::reports::statistics(&k.engine, &[k.car], kind, &span, &paging).unwrap();
+            out.extend(s.items.iter().map(|r| (r.period_start_ms, r.distance_odometer_km, r.distance_logged_km)));
+            match s.next {
+                Some(c) => paging = Paging { limit: Some(limit), after: Some(c) },
+                None => break,
+            }
+        }
+        out.sort_by_key(|x| x.0);
+        out
+    };
+    let miles = |kind: &str, limit: usize| {
+        let (mut out, mut paging) = (Vec::new(), Paging::first(limit));
+        loop {
+            let m = query::reports::mileage(&k.engine, k.car, &span, Some(kind), &paging).unwrap().body;
+            out.extend(m.items.iter().map(|r| (r.period_start_ms, r.distance_km, r.logged_km)));
+            match m.next {
+                Some(c) => paging = Paging { limit: Some(limit), after: Some(c) },
+                None => break,
+            }
+        }
+        out.sort_by_key(|x| x.0);
+        out
+    };
+    let sum = |rows: &[(u64, Option<f64>, f64)], a: u64, b: u64| {
+        rows.iter().filter(|r| (a..b).contains(&r.0)).map(|r| r.1.unwrap_or(r.2)).sum::<f64>()
+    };
+    for (name, days, weeks) in
+        [("Statistics", walk("day", 50), walk("week", 50)), ("Mileage", miles("day", 50), miles("week", 50))]
+    {
+        assert_eq!(days.len(), 14, "{name}: {days:?}");
+        assert_eq!(days[1].1, Some(30.0), "{name}: Friday's drive without an odometer, {days:?}");
+        let null: Vec<u64> = days.iter().filter(|r| r.1.is_none()).map(|r| (r.0 - T0) / day).collect();
+        assert_eq!(null, vec![2, 3], "{name}: the weekend's readings were left out");
+        assert_eq!(weeks.len(), 3, "{name}: {weeks:?}");
+        let bounds: Vec<u64> = weeks.iter().map(|r| r.0).chain([T0 + 14 * day]).collect();
+        for (w, b) in weeks.iter().zip(bounds.windows(2)) {
+            assert!(w.1.is_some(), "{name}: {weeks:?}");
+            assert_eq!(w.1, Some(sum(&days, b[0], b[1])), "{name}: a week and its days, {days:?} {weeks:?}");
+        }
+        assert_eq!(sum(&days, T0, T0 + 14 * day), 420.0, "{name}: what the car drove, {days:?}");
+        assert_eq!(weeks.iter().filter_map(|r| r.1).sum::<f64>(), 420.0, "{name}: {weeks:?}");
+        let paged = if name == "Statistics" { walk("day", 1) } else { miles("day", 1) };
+        assert_eq!(paged, days, "{name}, a day a page");
+    }
+}
+
 // Two weeks with a stretch of left-out readings at the end of the first: every period is measured between the
 // odometer at its two bounds, so each week is the sum of its days (a null day counting what its drives logged) and
 // what the car drove that week, in Statistics and in Mileage, whatever the page.

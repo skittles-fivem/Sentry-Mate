@@ -104,17 +104,23 @@ pub(crate) fn drive_from(e: &Engine, car: CarId, t: u64, shown: &Shown) -> QResu
 /// the odometer says nothing of the period's distance (never 0 km): no data came in it (it starts once the data
 /// stopped), or it had no kept reading while it had readings and every one was left out, or it had drives while the
 /// newest reading at its start was left out (a stretch of left-out readings: what it shows is only what the drives
-/// logged, not a distance by odometer). The period after such a stretch starts at the kept reading before the
-/// stretch plus the km the stretch's drives logged, or at its own first kept reading if that is less, so the stretch
-/// is not counted twice and the km before its first kept reading are not lost.
+/// logged, not a distance by odometer), or it had drives that logged km and no kept reading while its two bounds read
+/// the same (the next kept reading caps them). Each bound is the newest kept reading by then plus the km the shown
+/// drives logged since, so a drive without an odometer counts in its own period, and the period after a stretch of
+/// left-out readings starts at the kept reading before the stretch plus the km the stretch's drives logged, or at its
+/// own first kept reading if that is less: the stretch is not counted twice and the km before its first kept reading
+/// are not lost.
 fn odometer_kept_over(odo: &Odometer, a: u64, b: u64, still: Option<u64>) -> (Option<f64>, Option<f64>) {
     let b = still.map_or(b, |t| b.min(t));
-    let unknown = odo.none_kept_in(a, b)
-        || (odo.first_in(a, b).is_none() && odo.left_out_at(a) && odo.logged_between(a, b) > 0.0);
-    if b <= a || unknown {
+    let none_kept_logged = odo.first_in(a, b).is_none() && odo.logged_between(a, b) > 0.0;
+    if b <= a || odo.none_kept_in(a, b) || (none_kept_logged && odo.left_out_at(a)) {
         return (None, None);
     }
-    (odo.odo_at(a), odo.odo_at(b))
+    let (start, end) = (odo.odo_at(a), odo.odo_at(b));
+    if none_kept_logged && start.zip(end).is_some_and(|(s, e)| e <= s) {
+        return (None, None);
+    }
+    (start, end)
 }
 
 /// One period of a report: its start and end (clipped to the asked span) and its label.
