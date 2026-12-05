@@ -707,6 +707,34 @@ async fn an_import_whose_last_batch_was_written_before_a_stop_is_saved_done() {
     assert_eq!(admin.get(&format!("/api/v1/imports/{id}")).await.json()["status"], "done");
 }
 
+/// The server killed after the last chunk was stored but before its job was saved: after the restart the file on
+/// disk is whole and the job a chunk behind. The chunk sent again is `409 wrong_offset` at the end (what is on disk
+/// counts), and the import goes on to its check and is ready, with no other restart to start the check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_last_chunk_stored_but_not_saved_in_its_job_is_checked_once_sent_again() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let r = admin.post("/api/v1/imports", json!({ "name": "teslamate.bck", "bytes_total": BACKUP.len() })).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    let half = BACKUP.len() / 2;
+    let r = chunk(&mut admin, &id, 0, &BACKUP[..half], None).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    k.imports.lose_next_chunk_save_for_tests();
+    let r = chunk(&mut admin, &id, half, &BACKUP[half..], None).await;
+    assert_eq!(r.status, 500, "{}", r.text());
+    // the restart: the job read again from the disk, still at half
+    k.imports.forget_jobs();
+    let j = admin.get(&format!("/api/v1/imports/{id}")).await.json();
+    assert_eq!((j["status"].as_str(), j["uploaded_bytes"].as_u64()), (Some("uploading"), Some(half as u64)), "{j}");
+    let r = chunk(&mut admin, &id, half, &BACKUP[half..], None).await;
+    assert_eq!((r.status, r.code()), (409, Some("wrong_offset".into())), "{}", r.text());
+    assert_eq!(r.json()["error"]["offset"], json!(BACKUP.len()));
+    let ready = wait_for(&mut admin, &id, "ready").await;
+    assert_eq!(ready["uploaded_bytes"], json!(BACKUP.len()), "{ready}");
+    assert!(ready["report"]["tables"]["drives"]["read"].as_u64().unwrap() > 0, "{ready}");
+}
+
 /// A backup named in capitals (`BACKUP.SQL.GZ`, as some systems name files) is said to be gzip from its name, as a
 /// lower-case one is.
 #[tokio::test(flavor = "multi_thread")]

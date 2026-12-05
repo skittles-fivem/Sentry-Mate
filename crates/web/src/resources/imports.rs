@@ -122,6 +122,8 @@ pub struct Imports {
     watch_every_ms: AtomicU64,
     /// For tests: while set, a CAN import's run can't start (as when its job can't be saved: a full disk).
     fail_starts: AtomicBool,
+    /// For tests: the next chunk stored is not saved in its job (the server killed between the two).
+    lose_chunk_save: AtomicBool,
 }
 
 #[derive(Default)]
@@ -268,6 +270,13 @@ impl Imports {
     #[doc(hidden)]
     pub fn fail_starts_for_tests(&self, on: bool) {
         self.fail_starts.store(on, Ordering::SeqCst);
+    }
+
+    /// For tests: the next chunk is stored in the upload's file but its job is not saved, the file closed and the
+    /// request failed, as when the server is killed between the two.
+    #[doc(hidden)]
+    pub fn lose_next_chunk_save_for_tests(&self) {
+        self.lose_chunk_save.store(true, Ordering::SeqCst);
     }
 
     fn watch_every(&self) -> std::time::Duration {
@@ -1016,15 +1025,26 @@ async fn chunk_of(app: AppState, v: crate::ctx::Viewer, id: String, k: usize, re
             Ok((j.clone(), done))
         };
         if rec.plain_len() != part.uploaded_bytes {
-            // what is on disk is what counts (a write the job's record missed)
+            // what is on disk is what counts (a write the job's record missed: killed between a chunk's append and
+            // its job's save). Whole so, the import goes on to its check as when its last chunk is stored
             let at = rec.plain_len();
-            put(at)?;
-            return Err(wrong(at));
+            if at == part.bytes_total {
+                *held = None;
+            }
+            let (j, done) = put(at)?;
+            if done {
+                spawn_check(app, &j.id)?;
+            }
+            return Ok((done.then(|| j.id.clone()), Err(wrong(at))));
         }
         if let Err(e) = rec.append(&bytes) {
             // opened again for the next chunk, which cuts off whatever this write left
             *held = None;
             return Err(ApiError::server(format!("storing the chunk: {e}")));
+        }
+        if all.lose_chunk_save.swap(false, Ordering::SeqCst) {
+            *held = None;
+            return Err(ApiError::server("killed after the chunk was stored, before its job was saved (a test)"));
         }
         let len = rec.plain_len();
         if len == part.bytes_total {
@@ -1039,7 +1059,7 @@ async fn chunk_of(app: AppState, v: crate::ctx::Viewer, id: String, k: usize, re
         if let Value::Object(m) = &mut out {
             m.insert("offset".into(), json!(len));
         }
-        Ok((done.then(|| j.id.clone()), out))
+        Ok((done.then(|| j.id.clone()), Ok(out)))
     })
     .await?;
     match done {
@@ -1053,9 +1073,10 @@ async fn chunk_of(app: AppState, v: crate::ctx::Viewer, id: String, k: usize, re
             .await?
         }
         // a chunk on its way: the upload's entries are `import-created` and, once whole, `import-uploaded`
-        None => v.mark_audited(),
+        None if out.is_ok() => v.mark_audited(),
+        None => {}
     }
-    Ok(Json(out))
+    Ok(Json(out?))
 }
 
 /// The uploaded file read back in order: from the sealed records it arrived in (a thread reads them; at most a few
