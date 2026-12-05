@@ -208,6 +208,42 @@ visibility → Public*. Then check that it pulls without a login:
 docker pull ghcr.io/skittles-fivem/sentry-mate:latest
 ```
 
+## The soak run
+
+`soak` runs the real `sentry-mate serve` for a long time and looks for whatever makes a car's Overview stop
+updating. It starts the server on a fresh data folder and free localhost ports, sets it up as an owner does (the first
+admin from the setup code, the cars from a made-up TeslaMate backup, each car's CAN Bridge given an upload token from
+its own page), then:
+
+- every car's made-up CAN Bridge (`synth`) uploads a log a minute over the upload port as its minute ends, and a
+  quarter of the cars (at most 8) also stream live frames (`/api/can/live`: load only, the live view feeds the
+  Stream Deck, not a car's Now);
+- the chaos fires every heavy action through the HTTP API at random and overlapping: full rebuilds (started, paused,
+  put off, resumed, cancelled), rebuilds of a period, the drives table repaired, GPS layouts set and fitted, spare CAN
+  keys assigned, moved and taken away, a key made preferred, the source order and the server's time zone changed,
+  years of made-up TeslaMate history and TeslaFi months imported into a car, Sentry Six Manager CAN exports imported,
+  the storage compacted, the heavy reads; and the server is restarted now and then (SIGTERM or SIGKILL);
+- it reads `/api/v1/events` as the Overview page does. A log is shown once a `now` of its car carries an `at_ms` at
+  its newest values; a car whose oldest unshown data is older than `--threshold-secs` (5 s) is a **stall**, and a
+  report of its own is written at once (`stalls/stall-NNNN-<car>.json`: `/system/health` with what holds each car
+  and the live stats, the car's REST Now and health, the full rebuild, the chaos running, the server's log), again
+  every minute while it lasts. Its `verdict` says whether the REST Now had the data (the live stream did not carry
+  it) or was behind too.
+
+It prints a summary a minute and writes `report.json`; it exits 1 when a car stalled outside a restart's grace
+(`--restart-grace-secs`), 0 when none did, 2 when the run failed. The same `--seed` makes the same cars, logs and
+chaos choices. Build both in release (the server's speed is what is measured) and run it in WSL with a memory cap:
+
+```bash
+cargo build --release -p sentry-mate -p soak
+TZ=UTC systemd-run --scope -p MemoryMax=10G -p MemorySwapMax=0   target/release/soak --cars 16 --minutes 120 --seed 1 --out /root/soak-runs/s1
+```
+
+`--cars 64` or `256` for a bigger fleet (the bridges share at most 16 upload connections: the upload port takes 32
+per address), `--no-chaos`, `--no-restarts`, `--restart-every-mins`, `--chaos-every-secs`, `--import-days` (730),
+`--teslafi-months` (24) and `--live-cars` change the load. Everything it makes is made up (cars in the open sea,
+`FAKE` VINs, keys from a public seed): use it on its own data folder only, as it makes one.
+
 ## Pure Rust
 
 The aim is pure Rust. Today only `ring` (used by rustls and rcgen for TLS) builds C code. Check that nothing else
@@ -274,6 +310,7 @@ layout shift is over 0.02, that resizes a block above the screen while it is scr
 | `web` | The web port: UI packs, sign-in, accounts, preferences, the live stream, the frame every `/api/v1` route shares | yes |
 | `mqtt` | Home Assistant | yes, through the engine and the web server |
 | `synth` | Made-up CAN Bridge logs (signed, chained, both formats) for tests | only the hidden `dev seed`, in a build with `--features dev-seed` (never the image) |
+| `soak` | The soak run: the real server under made-up cars and every heavy action at once, watching each car's Overview (see "The soak run") | no (a tool of its own) |
 | `sentry-mate` | The program: `serve` runs the upload port, the engine and the web port together (`src/site.rs`); the `/api/v1` reads over the engine are in `src/api.rs` | |
 
 ## Layout

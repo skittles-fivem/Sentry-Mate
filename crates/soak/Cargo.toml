@@ -1,0 +1,25 @@
+[package]
+name = "soak"
+description = "A long run of the real server under made-up cars and every heavy action at once, watching each car's Overview as the pages do and reporting any car whose newest data stops showing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "soak"
+path = "src/main.rs"
+
+[dependencies]
+import = { path = "../import" }
+synth = { path = "../synth" }
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "process", "signal", "sync", "io-util", "fs"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
