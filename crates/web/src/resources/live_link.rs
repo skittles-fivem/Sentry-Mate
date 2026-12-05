@@ -123,8 +123,11 @@ impl LiveStreams {
 
     fn save(&self, items: Vec<On>) -> ApiResult<()> {
         let set: std::collections::HashSet<String> = items.iter().map(|o| o.car.clone()).collect();
+        // (the set changes with the file under one lock, taken before the file's: two saves at once, or a first
+        // batch of frames beside a save, never leave it holding the older list)
+        let mut on = self.on.write().unwrap_or_else(|e| e.into_inner());
         self.stream_file.save(&self.vault, items)?;
-        *self.on.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(set));
+        *on = Some(Arc::new(set));
         Ok(())
     }
 
@@ -133,11 +136,15 @@ impl LiveStreams {
         if let Some(set) = self.on.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return set.contains(car);
         }
+        let mut on = self.on.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = on.as_ref() {
+            return set.contains(car);
+        }
         let Ok(streams) = self.streams() else { return false };
         let set: std::collections::HashSet<String> = streams.into_iter().map(|o| o.car).collect();
-        let on = set.contains(car);
-        *self.on.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(set));
-        on
+        let is_on = set.contains(car);
+        *on = Some(Arc::new(set));
+        is_on
     }
 }
 
