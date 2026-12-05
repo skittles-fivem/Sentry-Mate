@@ -378,11 +378,14 @@ async fn health_storage_and_the_servers_figures() {
             "cache_bytes",
             "cache_entries",
             "cache_limit_bytes",
+            "cache_limit_from",
             "cache_cap_bytes",
         ],
     );
     let cache = |k: &str| sh["db"][k].as_u64().unwrap_or_else(|| panic!("{k} is not a count: {sh}"));
     assert!(cache("cache_limit_bytes") <= cache("cache_cap_bytes"), "{sh}");
+    let from = sh["db"]["cache_limit_from"].as_str().unwrap_or_default();
+    assert!(["host", "container", "cap", "unknown"].contains(&from), "{sh}");
     assert_eq!(sh["db"]["cars"], json!(1));
     assert!(sh["timings_ms"]["decode_per_log"].as_f64().is_some(), "logs were decoded: {sh}");
     assert_eq!(code(&mut watch, "/api/v1/system/health").await, (403, Some("not_allowed".into())));

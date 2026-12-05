@@ -218,11 +218,13 @@ pub struct Stats {
     /// Tables read from disk since the db was opened.
     pub tables_read: u64,
     /// The days of the time series kept in memory as read last (the cache of unpacked day snapshots): their bytes,
-    /// how many, what the cache may hold now (a share of the memory free, at most the cap) and its cap
-    /// ([`Options::max_cached_bytes`]).
+    /// how many, what the cache may hold now (a share of the memory free, at most the cap), which bound set that
+    /// (`"host"`: the machine's available memory, `"container"`: the process's memory cgroup leaves less, `"cap"`,
+    /// `"unknown"`: the memory free can't be read) and its cap ([`Options::max_cached_bytes`]).
     pub cache_bytes: u64,
     pub cache_entries: usize,
     pub cache_limit_bytes: u64,
+    pub cache_limit_from: &'static str,
     pub cache_cap_bytes: u64,
 }
 
@@ -518,6 +520,7 @@ impl Db {
             cache_bytes: cache.bytes,
             cache_entries: cache.entries,
             cache_limit_bytes: cache.limit,
+            cache_limit_from: cache.limit_from.as_str(),
             cache_cap_bytes: cache.cap,
         }
     }
