@@ -263,6 +263,10 @@ impl Engine {
         }
         lock(&self.inner.repairing).insert(car);
         let r = (|| {
+            // (it writes the db by itself, on a thread the engine's stop does not end: none starts once the engine is
+            // stopping, and a stop waits for one under way, which ends before it moves anything, the table as it was:
+            // the repair is asked for again once the server runs)
+            let Some(_writer) = self.writer() else { return Err(crate::Error::Other(crate::STOPPED_HERE.into())) };
             let l = self.car_lock(car);
             let held = lock(&l);
             let done = self.repair_drives_locked(car)?;
@@ -378,6 +382,15 @@ impl Engine {
             reimported += 1;
         }
         report.reimported = reimported;
+        // (the last step before anything is moved: the engine stopping ends it here, the table as it was, the report
+        // saying so)
+        if let Err(e) = self.stop_point() {
+            report.failed =
+                Some("the server stopped before the table was written again: nothing was moved; ask again".into());
+            report.finished_ms = Some(now_ms());
+            records::put(db, NS, &report_key(car), &report)?;
+            return Err(e);
+        }
         // the files go aside and the table is written again in one step under the car's lock
         match db.replace_table::<Drive>(car, &report.damage.join("; "), &rows) {
             Ok(aside) => report.aside = aside,

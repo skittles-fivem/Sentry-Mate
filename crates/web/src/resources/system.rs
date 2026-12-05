@@ -474,6 +474,9 @@ async fn start_repair(
             "An import is running and writes the car's rows: repair the table once it is over.",
         ));
     }
+    // (it writes the db on a thread of its own the stop does not end: it holds a writer, so a stop waits for it, and
+    // none starts once the engine is stopping)
+    let Some(writer) = e.hold_writer() else { return Err(ApiError::stopping()) };
     // (the repair claims the car before this answers, so a second ask meets it)
     if !e.repair_begin(car) {
         return Err(ApiError::conflict("repair_running", "A repair of this car's drives table is under way."));
@@ -481,6 +484,7 @@ async fn start_repair(
     let name = app.car_name_now(car).await;
     let e2 = e.clone();
     drop(tokio::task::spawn_blocking(move || {
+        let _writer = writer;
         if let Err(err) = e2.repair_drives_table(car) {
             tracing::warn!("repairing the drives table of car {car}: {err}");
         }

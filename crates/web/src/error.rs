@@ -121,6 +121,17 @@ impl ApiError {
             .header(http::header::RETRY_AFTER, "5")
     }
 
+    /// `503 stopping` with `Retry-After`: the history is stopping (a stop, a restart, an import switched to, a move)
+    /// and nothing that may write the data folder starts now.
+    pub fn stopping() -> ApiError {
+        ApiError::new(
+            503,
+            "stopping",
+            "The server is stopping or starting again (a restart, an import, a move). Try again in a moment.",
+        )
+        .header(http::header::RETRY_AFTER, "30")
+    }
+
     /// `501 not_built`: an endpoint whose server side is still being written.
     pub fn not_built(what: &str) -> ApiError {
         ApiError::new(501, "not_built", format!("{what} is not built into this server yet."))

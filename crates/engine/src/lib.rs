@@ -777,8 +777,8 @@ impl Drop for Writer {
     }
 }
 
-/// A [`Writer`] held by a test ([`Engine::hold_writer`]).
-#[doc(hidden)]
+/// A place of work outside the engine that writes the db or the data folder (a web request's edit, a repair asked
+/// for, an input's write), held until dropped ([`Engine::hold_writer`]).
 pub struct HeldWriter {
     _writer: Writer,
 }
@@ -1407,9 +1407,11 @@ impl Engine {
         *n
     }
 
-    /// A place of a thread that writes the data folder by itself, held until dropped (tests: a stop waits for it);
-    /// `None` once the engine is stopping.
-    #[doc(hidden)]
+    /// A place of work outside the engine that writes the db or the data folder (a web request, a repair, an input's
+    /// write), held until dropped: a stop waits for it ([`Engine::stop_writers`]), before the data folder may change.
+    /// `None` once the engine is stopping: the work is refused then, not run. Hold it only for the work itself, never
+    /// while waiting for something the stop holds; the work ends soon (a request), or at its next step once the engine
+    /// is stopping ([`Engine::is_stopping`]).
     pub fn hold_writer(&self) -> Option<HeldWriter> {
         self.writer().map(|w| HeldWriter { _writer: w })
     }

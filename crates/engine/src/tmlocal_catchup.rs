@@ -56,12 +56,19 @@ impl Engine {
     /// Stores a local TeslaMate catch-up dump for the matched cars (`(TeslaMate car id, car here)`), as a TeslaMate
     /// import: what earlier catch-ups or backups took is passed over. Blocking (reads the file twice and writes the
     /// db): call it off the async threads. A car matched to no car here is not in `cars` and is left out.
+    ///
+    /// It writes the db by itself, on a thread the engine's stop does not end: none starts once the engine is stopping
+    /// (an error, [`crate::STOPPED_HERE`]), and a stop waits for one under way ([`Engine::stop_writers`]), which ends
+    /// before its next batch of rows. A catch-up cut there is done again from its cursor, which only moves once it
+    /// was stored, each row stored under its own id (none twice).
     pub fn teslamate_local_catch_up(&self, dump: &Path, cars: &[(i64, CarId)]) -> Result<Counts> {
-        let mut sink = Matched { inner: DbSink::new(self), counts: Counts::default() };
-        sink.inner.matches = cars.iter().map(|&(tm, car)| (tm, Match::Car(car))).collect::<HashMap<_, _>>();
         if cars.is_empty() {
             return Ok(Counts::default());
         }
+        let Some(_writer) = self.writer() else { return Err(Error::Other(crate::STOPPED_HERE.into())) };
+        let mut sink = Matched { inner: DbSink::new(self), counts: Counts::default() };
+        sink.inner.matches = cars.iter().map(|&(tm, car)| (tm, Match::Car(car))).collect::<HashMap<_, _>>();
+        sink.inner.stop = Some(self.inner.stopping.clone());
         let r = import::import_file(dump, &mut sink, &import::Options::default());
         sink.inner.finish();
         match r {
@@ -132,5 +139,45 @@ COPY public.positions (id, car_id, drive_id, date, latitude, longitude, odometer
         assert_eq!(before, after, "the unmatched car is left out, not made");
         assert_eq!(e.teslamate_local_catch_up(&path, &[(1, car)]).unwrap(), Counts::default(), "nothing new");
         assert_eq!(e.teslamate_local_catch_up(&path, &[]).unwrap(), Counts::default());
+    }
+    /// A catch-up asked for once the engine is stopping stores nothing (the data folder may change under it): it is
+    /// refused, and the next engine on the same folder stores all of it.
+    #[test]
+    fn a_catch_up_once_the_engine_is_stopping_stores_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = std::sync::Arc::new(v);
+        let store = ingest::Store::with_limits(data.join("can"), v.clone(), 0, 200_000, |_| u64::MAX);
+        let db = db::Db::open(&data, v, db::Options::default()).unwrap();
+        let e = Engine::new(db.clone(), store.clone(), crate::Options::default());
+        let car = e
+            .inner
+            .db
+            .create_car(model::Car {
+                id: 0,
+                name: "Made-up Car".into(),
+                vehicle_keys: Vec::new(),
+                preferred_key: None,
+                vin: None,
+                profile_setting: None,
+                time_zone: "UTC".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: 0,
+                inputs: Default::default(),
+            })
+            .unwrap()
+            .id;
+        let path = dir.path().join("catch-up.sql");
+        std::fs::File::create(&path).unwrap().write_all(DUMP.as_bytes()).unwrap();
+        e.stopping();
+        let r = e.teslamate_local_catch_up(&path, &[(1, car)]);
+        assert!(r.as_ref().is_err_and(Engine::stopped_here), "{r:?}");
+        assert_eq!(e.writers_running(), 0);
+        let again = Engine::new(db, store, crate::Options::default());
+        let n = again.teslamate_local_catch_up(&path, &[(1, car)]).unwrap();
+        assert_eq!(n, Counts { drives: 1, charges: 0, positions: 2 }, "rows were stored once the engine was stopping");
     }
 }
