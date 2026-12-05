@@ -104,15 +104,20 @@ pub struct LiveStreams {
     /// The cars whose stream is on, as the file says (read with it, set with each save): what a stream's frames are
     /// checked against, at every batch, without going through the file's list. Never held across the file's IO.
     on: std::sync::RwLock<Option<Arc<std::collections::HashSet<String>>>>,
-    /// Saves one at a time: held across the file's write, and the set swapped under it after, so an older save never
-    /// leaves the set (or the file) holding its list over a newer one. A stream's frames never take it.
+    /// Changes of the file one at a time ([`LiveStreams::update`]): held from the read of the switches, across the
+    /// change and the file's write, to the set swapped after, so no change is made to a list another is still
+    /// writing, and an older one never leaves the set (or the file) holding its list over a newer one. Taken before
+    /// the file's list and the set, each only briefly under it. A stream's frames never take it.
     saving: Mutex<()>,
     /// Sold cars whose Overview switch is still to be turned off in the file (it could not be read at the sale): done
-    /// at the file's next read, before anything reads the switches.
+    /// at the file's next change, before anything reads the switches.
     sold_clear: Mutex<std::collections::HashSet<String>>,
     /// (tests: run inside a save, before the file is written)
     #[cfg(test)]
     before_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// (tests: run just before a change of the file waits for the changes before it)
+    #[cfg(test)]
+    before_saving: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl LiveStreams {
@@ -125,54 +130,79 @@ impl LiveStreams {
             sold_clear: Mutex::new(Default::default()),
             #[cfg(test)]
             before_write: Mutex::new(None),
+            #[cfg(test)]
+            before_saving: Mutex::new(None),
         }
     }
 
     /// The cars whose live stream is on (a sold car's Overview switch that is still to go off turned off first, and
     /// saved). Blocking.
     fn streams(&self) -> ApiResult<Vec<On>> {
-        let mut l = self.stream_file.all(&self.vault)?;
-        self.clear_sold(&mut l)?;
-        Ok(l)
+        if self.sold_clear().is_empty() {
+            return self.stream_file.all(&self.vault);
+        }
+        self.update(|l| Ok(l.clone()))
     }
 
     fn sold_clear(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
         self.sold_clear.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Turns off, in `l` and its file, the Overview switch of the sold cars still to be cleared; answers the cars
-    /// whose switch was on. They are no longer to be cleared once saved (or found off).
-    fn clear_sold(&self, l: &mut [On]) -> ApiResult<Vec<String>> {
-        let pending: Vec<String> = self.sold_clear().iter().cloned().collect();
-        if pending.is_empty() {
-            return Ok(Vec::new());
+    /// A change of the switches: `f` changes the file's list as it is (a sold car's Overview switch still to go off
+    /// turned off first), and the list is saved when it changed, all one change at a time, so two admins, or a sale
+    /// and a switch, never lose one another's change. Answers what `f` does; nothing is saved when it fails.
+    /// Blocking.
+    fn update<R>(&self, f: impl FnOnce(&mut Vec<On>) -> ApiResult<R>) -> ApiResult<R> {
+        Ok(self.update_clearing(f)?.0)
+    }
+
+    /// [`LiveStreams::update`], and the sold cars whose Overview switch was on and went off with it. They are no
+    /// longer to be cleared once saved (or found off).
+    fn update_clearing<R>(&self, f: impl FnOnce(&mut Vec<On>) -> ApiResult<R>) -> ApiResult<(R, Vec<String>)> {
+        #[cfg(test)]
+        if let Some(f) = self.before_saving.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            f();
         }
+        let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        let read = self.stream_file.all(&self.vault)?;
+        let mut l = read.clone();
+        let pending: Vec<String> = self.sold_clear().iter().cloned().collect();
         let mut cleared = Vec::new();
         for o in l.iter_mut().filter(|o| o.overview && pending.contains(&o.car)) {
             o.overview = false;
             cleared.push(o.car.clone());
         }
-        if !cleared.is_empty() {
-            self.save(l.to_vec())?;
+        let r = f(&mut l)?;
+        if l != read {
+            self.save_locked(l)?;
         }
         let mut p = self.sold_clear();
         for car in &pending {
             p.remove(car);
         }
-        Ok(cleared)
+        Ok((r, cleared))
     }
 
-    /// A car was sold: its Overview switch off in the file, now, or at the file's next read when it can't be read now
-    /// (`Err`). Answers whether it was on.
+    /// A car was sold: its Overview switch off in the file, now, or at the file's next change when it can't be read
+    /// now (`Err`). Answers whether it was on.
     fn clear_on_sale(&self, car: &str) -> ApiResult<bool> {
         self.sold_clear().insert(car.to_string());
-        let mut l = self.stream_file.all(&self.vault)?;
-        Ok(self.clear_sold(&mut l)?.iter().any(|c| c == car))
+        let ((), cleared) = self.update_clearing(|_| Ok(()))?;
+        Ok(cleared.iter().any(|c| c == car))
     }
 
+    /// Saves the list, a whole list at a time (a test's).
+    #[cfg(test)]
     fn save(&self, items: Vec<On>) -> ApiResult<()> {
+        self.update(|l| {
+            *l = items;
+            Ok(())
+        })
+    }
+
+    /// Writes the list, then swaps the set (`saving` held: [`LiveStreams::update`]).
+    fn save_locked(&self, items: Vec<On>) -> ApiResult<()> {
         let set: std::collections::HashSet<String> = items.iter().map(|o| o.car.clone()).collect();
-        let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(test)]
         if let Some(f) = self.before_write.lock().unwrap_or_else(|e| e.into_inner()).take() {
             f();
@@ -199,19 +229,37 @@ impl LiveStreams {
 }
 
 /// Tells the engine which cars' Overview shows their live stream: those whose stream and Overview switch are on, that
-/// still exist and are not sold. At the start and after each change of a switch or of a car's sale. Blocking.
+/// still exist and are not sold. At the start and after each change of a switch or of a car's sale; one change of the
+/// file at a time, so the engine is told the newest switches last. Blocking.
 pub fn set_overview_cars(app: &AppState) -> ApiResult<()> {
     let Ok(e) = app.service::<Engine>() else { return Ok(()) };
-    let cars: Vec<CarId> = app
-        .live_streams
-        .streams()?
-        .into_iter()
-        .filter(|o| o.overview)
-        .filter_map(|o| ids::parse_car(&o.car))
-        .filter(|c| app.car_exists(*c) && !engine::query::fleet::is_sold(&e, *c))
-        .collect();
-    e.set_live_now_cars(cars);
-    Ok(())
+    app.live_streams.update(|l| {
+        let cars: Vec<CarId> = l
+            .iter()
+            .filter(|o| o.overview)
+            .filter_map(|o| ids::parse_car(&o.car))
+            .filter(|c| app.car_exists(*c) && !engine::query::fleet::is_sold(&e, *c))
+            .collect();
+        e.set_live_now_cars(cars);
+        Ok(())
+    })
+}
+
+/// [`set_overview_cars`] after a switch's change is saved: a failure is logged, not answered (the change is saved, and
+/// audited).
+fn tell_engine(app: &AppState) {
+    if let Err(err) = set_overview_cars(app) {
+        tracing::warn!("the cars' live streams on their Overview: {}", err.message);
+    }
+}
+
+fn stream_sold() -> ApiError {
+    ApiError::conflict("car_sold", "A sold car is not read, so its live stream stays off.")
+}
+
+/// Whether the car is sold (`false` with no engine).
+fn is_sold(app: &AppState, car: CarId) -> bool {
+    app.service::<Engine>().is_ok_and(|e| engine::query::fleet::is_sold(&e, car))
 }
 
 /// At the start: the engine told which cars' Overview shows their live stream ([`set_overview_cars`]). Blocking.
@@ -313,11 +361,8 @@ async fn switch(
     let on = body.bool("stream")?.ok_or_else(|| ApiError::bad_input("stream", "Required: true or false."))?;
     if on {
         // a sold car is not read (its stream would open nothing): it is not turned on, and the page says so
-        let sold = app
-            .blocking(move |app| Ok(app.service::<Engine>().is_ok_and(|e| engine::query::fleet::is_sold(&e, id))))
-            .await?;
-        if sold {
-            return Err(ApiError::conflict("car_sold", "A sold car is not read, so its live stream stays off."));
+        if app.blocking(move |app| Ok(is_sold(app, id))).await? {
+            return Err(stream_sold());
         }
         let password = crate::accounts_admin::confirm_password(Some(&body), &headers)?;
         let code = crate::accounts_admin::confirm_code(Some(&body), &headers)?;
@@ -328,18 +373,26 @@ async fn switch(
     // (the car's name, and whether its Overview switch was on and so went off with the stream)
     let changed = app
         .blocking(move |app| {
-            let mut streams = app.live_streams.streams()?;
-            let was = streams.iter().find(|o| o.car == item.car).map(|o| o.overview);
-            if was.is_some() == on {
-                return Ok(None);
+            // (read, changed and saved as one change: what is audited is what changed)
+            let overview_off = app.live_streams.update(|streams| {
+                let was = streams.iter().find(|o| o.car == item.car).map(|o| o.overview);
+                if was.is_some() == on {
+                    return Ok(None);
+                }
+                // (sold meanwhile: the sale's change of the file came first, or comes after and finds it on)
+                if on && is_sold(app, id) {
+                    return Err(stream_sold());
+                }
+                streams.retain(|o| o.car != item.car);
+                if on {
+                    streams.push(item);
+                }
+                Ok(Some(was == Some(true)))
+            })?;
+            if overview_off.is_some() {
+                tell_engine(app);
             }
-            streams.retain(|o| o.car != item.car);
-            if on {
-                streams.push(item);
-            }
-            app.live_streams.save(streams)?;
-            set_overview_cars(app)?;
-            Ok(Some((app.car_name(id), was == Some(true))))
+            Ok(overview_off.map(|off| (app.car_name(id), off)))
         })
         .await?;
     if let Some((name, overview_off)) = changed {
@@ -368,35 +421,35 @@ async fn switch(
 /// car_sold` to turn it on for a sold car.
 async fn overview(app: AppState, v: Viewer, id: CarId, body: &JsonBody) -> ApiResult<Json<Value>> {
     let on = body.bool("overview")?.ok_or_else(|| ApiError::bad_input("overview", "Required: true or false."))?;
-    if on {
-        let sold = app
-            .blocking(move |app| Ok(app.service::<Engine>().is_ok_and(|e| engine::query::fleet::is_sold(&e, id))))
-            .await?;
-        if sold {
-            return Err(ApiError::conflict(
-                "car_sold",
-                "A sold car is not read, so its Overview shows no live stream.",
-            ));
-        }
-    }
     let car = ids::car(id);
     let changed = app
         .blocking(move |app| {
-            let mut streams = app.live_streams.streams()?;
-            let Some(o) = streams.iter_mut().find(|o| o.car == car) else {
-                return if on {
-                    Err(ApiError::conflict("live_off", "Turn the car's live stream on first."))
-                } else {
-                    Ok(None)
+            // (read, changed and saved as one change, the sale checked in it: a sale's change of the file comes before
+            // it, and so is seen, or after it, and so turns it off again)
+            let changed = app.live_streams.update(|streams| {
+                if on && is_sold(app, id) {
+                    return Err(ApiError::conflict(
+                        "car_sold",
+                        "A sold car is not read, so its Overview shows no live stream.",
+                    ));
+                }
+                let Some(o) = streams.iter_mut().find(|o| o.car == car) else {
+                    return if on {
+                        Err(ApiError::conflict("live_off", "Turn the car's live stream on first."))
+                    } else {
+                        Ok(false)
+                    };
                 };
-            };
-            if o.overview == on {
-                return Ok(None);
+                if o.overview == on {
+                    return Ok(false);
+                }
+                o.overview = on;
+                Ok(true)
+            })?;
+            if changed {
+                tell_engine(app);
             }
-            o.overview = on;
-            app.live_streams.save(streams)?;
-            set_overview_cars(app)?;
-            Ok(Some(app.car_name(id)))
+            Ok(changed.then(|| app.car_name(id)))
         })
         .await?;
     if let Some(name) = changed {
@@ -497,5 +550,58 @@ mod save_tests {
             assert_eq!(got.ok(), Some((true, false)), "during the save (cold: {cold})");
             assert!(ls.stream_on("c2"), "after the save (cold: {cold})");
         }
+    }
+}
+
+#[cfg(all(test, feature = "testkit"))]
+#[allow(clippy::unwrap_used)]
+mod race_tests {
+    use super::*;
+    use crate::testkit::{ADMIN_PASSWORD, TestServer};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const BASE: &str = "/api/v1/integrations/live-links";
+
+    /// Blocks until `rx` is told, off the runtime's threads.
+    async fn told(rx: mpsc::Receiver<()>) {
+        tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(5)).unwrap()).await.unwrap();
+    }
+
+    /// Two admins switch at once: one turns c1's Overview on while the other turns c2's stream on, the second reading
+    /// the switches while the first is still writing them. Each change is read, made and written one after the
+    /// other, so neither is lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_admins_switching_at_once_lose_neither_change() {
+        let s = TestServer::start(&[1, 2]).await;
+        let mut admin = s.admin().await;
+        let r = admin.patch(&format!("{BASE}/c1"), json!({ "stream": true, "confirm_password": ADMIN_PASSWORD })).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        let ls = &s.app.live_streams;
+        // the first change held inside its write
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        *ls.before_write.lock().unwrap() = Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            let _ = go_rx.recv_timeout(Duration::from_secs(10));
+        }));
+        let mut a = admin.clone();
+        let first =
+            tokio::spawn(async move { a.patch(&format!("{BASE}/c1"), json!({ "overview": true })).await.status });
+        told(entered_rx).await;
+        // the second change, up to where it waits for the first's save
+        let (waits_tx, waits_rx) = mpsc::channel();
+        *ls.before_saving.lock().unwrap() = Some(Box::new(move || waits_tx.send(()).unwrap()));
+        let mut b = admin.clone();
+        let second = tokio::spawn(async move {
+            b.patch(&format!("{BASE}/c2"), json!({ "stream": true, "confirm_password": ADMIN_PASSWORD })).await.status
+        });
+        told(waits_rx).await;
+        go_tx.send(()).unwrap();
+        assert_eq!((first.await.unwrap(), second.await.unwrap()), (200, 200));
+        let v = admin.get(BASE).await.json();
+        let of = |car: &str| v["streams"].as_array().unwrap().iter().find(|x| x["car"]["id"] == car).cloned();
+        assert_eq!(of("c1").map(|x| x["overview"].clone()), Some(json!(true)), "c1's Overview switch: {v}");
+        assert!(of("c2").is_some(), "c2's stream: {v}");
     }
 }
