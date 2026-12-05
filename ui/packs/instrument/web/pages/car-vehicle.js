@@ -30,6 +30,7 @@ const COVER_ROW = {
   outside: ['summary.stat.outside_temp', 'overview.stat.outside_temp'],
   cabin: ['summary.stat.inside_temp', 'overview.stat.inside_temp'],
 };
+const UNSENT_WORD = { cabin: 'cabin', outside: 'outside' };
 const v4 = (v) => v.toFixed(4);
 
 // an item of a line as text: "stator 58", "pins 24 / 23 / 25 °C", "coolest 29.5 °C (sensor 3)", "2.90 bar", "LO"
@@ -133,7 +134,14 @@ export function vehicleView(n, o) {
     if (cv) el.dataset.cover = [].concat(cv).join(' ');
     return el;
   };
-  const list = h('div', { class: 'veh-list' }, listGroups(n, { tyre }).map((g) => h('section', { class: 'veh-grp' }, h('h3', { class: 'veh-grp-title' }, g.title), h('dl', null, g.rows.map(rowEl)))));
+  const groups = listGroups(n, { tyre });
+  const list = h('div', { class: 'veh-list' }, groups.map((g) => h('section', { class: 'veh-grp' }, h('h3', { class: 'veh-grp-title' }, g.title), h('dl', null, g.rows.map(rowEl)))));
+  // the cabin and outside temperatures the car has not sent: no row (never a dash), one line that says so and keeps
+  // their place on the page, as the charge figures' line does
+  const listed = new Set(groups.flatMap((g) => g.rows.map((r) => r.key)));
+  const unsent = Object.keys(COVER_ROW).filter((k) => !listed.has(k));
+  const unsentNote = unsent.length ? h('p', { class: 'note veh-unsent', cover: unsent.flatMap((k) => COVER_ROW[k]) },
+    `No ${unsent.map((k) => UNSENT_WORD[k]).join(' or ')} temperature yet: the car has not sent ${unsent.length > 1 ? 'them' : 'one'}.`) : null;
 
   /* ---------- what the colours mean */
   const lower = (b) => BAND_WORDS[b].toLowerCase();
@@ -159,6 +167,6 @@ export function vehicleView(n, o) {
     h('div', { class: 'veh-pins veh-pins--l' }, pn.left.map(pinEl)),
     drawing,
     h('div', { class: 'veh-pins veh-pins--r' }, pn.right.map(pinEl))),
-  list, tempNote, climateLine, legend, packNote, picNote,
+  list, unsentNote, tempNote, climateLine, legend, packNote, picNote,
   h('p', { class: 'note veh-brake' }, 'No brake temperature: the car does not send one.'));
 }
