@@ -572,7 +572,7 @@ fn car_answer(app: &AppState, car: CarId, c: stats::Choice, cached: bool) -> Api
     };
     if let Some(l) = &live {
         // (the charge's history only while the car charges: the figures are worked out again from the live values)
-        let charging = l.sample.charging == Some(true) || kept.view.state == "charging";
+        let charging = l.sample.charging.or(l.charging_held) == Some(true) || kept.view.state == "charging";
         if charging && kept.history.is_none() {
             let h = engine::query::now::charge_history(&e, car, &kept.view, now).map_err(super::now::failed)?;
             kept.history = Some(h);
