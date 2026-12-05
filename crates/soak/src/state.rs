@@ -147,10 +147,29 @@ impl Default for Rules {
 /// A watcher tick (200 ms) that took longer than this is a host freeze.
 pub const FREEZE_MS: u64 = 5_000;
 
+/// A host slows before its watcher tick first takes over [`FREEZE_MS`]: a span may begin this long before a freeze
+/// and still be its; freezes this close together are one freeze.
+pub const FREEZE_LEAD_MS: u64 = 30_000;
+
 /// Whether a span `[from, to]` (a stall from its due time, or a gap from its last log) is a host freeze's: it could
-/// not have been one before the freeze began, and it ended within the grace after it. The freeze's index.
+/// not have been one more than [`FREEZE_LEAD_MS`] before the freeze began, and it ended within the grace after it.
+/// Freezes less than [`FREEZE_LEAD_MS`] apart count as one, from the first one's start to the last one's end. The
+/// index of the run's first freeze.
 pub fn freeze_span(freezes: &[(u64, u64)], rules: &Rules, from: u64, allowed: u64, to: u64) -> Option<usize> {
-    freezes.iter().position(|&(a, b)| a <= to && from + allowed >= a && to <= b + rules.grace_ms)
+    let mut i = 0;
+    while i < freezes.len() {
+        let (a, mut b) = freezes[i];
+        let mut j = i + 1;
+        while j < freezes.len() && freezes[j].0 <= b + FREEZE_LEAD_MS {
+            b = b.max(freezes[j].1);
+            j += 1;
+        }
+        if a <= to && from + allowed + FREEZE_LEAD_MS >= a && to <= b + rules.grace_ms {
+            return Some(i);
+        }
+        i = j;
+    }
+    None
 }
 
 /// Whether a span `[from, to]` (a stall from its due time, or a gap from its last log) is a restart's: it could not
@@ -642,6 +661,31 @@ mod tests {
         assert_eq!(stall(50_000, Some(90_000)).excused(&r, &rules), None);
         // began after the grace
         assert_eq!(stall(230_000, Some(240_000)).excused(&r, &rules), None);
+    }
+
+    #[test]
+    fn a_stall_begun_as_the_host_slowed_is_the_freeze_run_that_followed() {
+        let rules = Rules::default();
+        // the 64-car run: a stall due 12 s before the first freeze, freezes a few s apart ending 609 s later
+        let f = vec![
+            (12_000, 25_500),
+            (30_000, 40_000),
+            (41_000, 52_000),
+            (52_000, 92_500),
+            (100_000, 121_500),
+            (121_500, 730_400),
+        ];
+        assert_eq!(freeze_span(&f, &rules, 0, 5_000, 750_000), Some(0));
+        // as is a short one ending within the first freeze
+        assert_eq!(freeze_span(&f, &rules, 0, 5_000, 20_000), Some(0));
+        // one that began well before the host slowed is not
+        assert_eq!(freeze_span(&[(100_000, 110_000)], &rules, 0, 5_000, 120_000), None);
+        // nor one that outlasted the run's end past the grace
+        assert_eq!(freeze_span(&f, &rules, 0, 5_000, 730_400 + rules.grace_ms + 1), None);
+        // freezes far apart stay apart
+        let g = vec![(0, 10_000), (200_000, 210_000)];
+        assert_eq!(freeze_span(&g, &rules, 180_000, 5_000, 215_000), Some(1));
+        assert_eq!(freeze_span(&g, &rules, 0, 5_000, 215_000), None);
     }
 
     #[test]
