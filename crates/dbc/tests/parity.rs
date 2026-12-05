@@ -35,7 +35,8 @@ fn expected(json: &str) -> BTreeMap<String, [f64; 6]> {
 
 /// Signals this decoder's override has and Sentry Six Manager's does not: 0x219's tyre temperatures on pages 0-3
 /// (Sentry's override.dbc gives 0x219 its pressures only, so its expected files never have them). Only allowed as
-/// extra: one of them missing is still a difference.
+/// extra: one of them missing is still a difference. Their values are checked by
+/// `tyre_temperatures_decode_from_0x219_pages_0_to_3` below.
 const OURS_ONLY: [&str; 4] =
     ["VCSEC_TPMSTemperature0", "VCSEC_TPMSTemperature1", "VCSEC_TPMSTemperature2", "VCSEC_TPMSTemperature3"];
 
@@ -107,4 +108,19 @@ fn a_real_log_decodes_as_sentry_manager_does_when_given() {
     let want = expected(&std::fs::read_to_string(exp).unwrap());
     compare(&got, &want);
     eprintln!("real log: {} series, {} values, all equal", want.len(), want.values().map(|v| v[0]).sum::<f64>());
+}
+
+/// 0x219's tyre temperatures: page `i` (byte 0) carries slot `i`'s temperature in byte 2, raw value minus 40.
+#[test]
+fn tyre_temperatures_decode_from_0x219_pages_0_to_3() {
+    let d = Profile::Tesla3Y.dbc();
+    let msg = &d.messages[&0x219];
+    for (page, raw) in [(0u8, 84u8), (1, 78), (2, 86), (3, 81)] {
+        let bytes = [page, 0, raw, 0, 0, 0, 0, 0];
+        let got = dbc::decode_frame(msg, &bytes);
+        let temp = got.iter().find(|(s, _)| s.name == format!("VCSEC_TPMSTemperature{page}")).map(|(_, v)| *v);
+        assert_eq!(temp, Some(f64::from(raw) - 40.0), "page {page}");
+        let temps = got.iter().filter(|(s, _)| s.name.starts_with("VCSEC_TPMSTemperature")).count();
+        assert_eq!(temps, 1, "page {page} carries only its own temperature");
+    }
 }
