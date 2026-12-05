@@ -62,6 +62,12 @@ pub fn cancelled() -> bool {
     CANCEL.with(|c| c.borrow().as_ref().is_some_and(Cancel::is_set))
 }
 
+/// Whether the query running on this thread was cancelled because the engine is stopping ([`with_cancel_or`]'s
+/// `also`), not only because its request went away: its client may still be waiting, and is told to come back.
+pub fn cancelled_by_stop() -> bool {
+    CANCEL.with(|c| c.borrow().as_ref().and_then(|k| k.also.as_ref()).is_some_and(|a| a.load(Ordering::Relaxed)))
+}
+
 /// The error a cancelled query ends with (nobody reads it: its request is gone).
 pub(crate) fn stopped() -> QueryError {
     QueryError::Engine(crate::Error::Store("the request was dropped".into()))

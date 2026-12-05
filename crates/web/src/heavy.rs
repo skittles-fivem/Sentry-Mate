@@ -240,4 +240,31 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(5));
         assert_eq!(e.writers_running(), 0, "its writer was not given back");
     }
+
+    /// A decode under a writer stopped by the history stopping answers `503 stopping` with `Retry-After` to the client
+    /// still waiting, not `408` as if its request went away; one whose request really went away stays `408`.
+    #[test]
+    fn a_decode_stopped_by_the_stop_answers_stopping_not_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let store = ingest::Store::new(data.join("can"), v.clone());
+        let e = engine::Engine::new(db::Db::open(&data, v, db::Options::default()).unwrap(), store, Default::default());
+        let gone = || engine::query::QueryError::Engine(engine::Error::Store("the request was dropped".into()));
+        let writer = e.hold_writer().unwrap();
+
+        // the request went away, the history runs on: 408
+        let dropped = writer.with_cancel(Arc::new(AtomicBool::new(true)), || crate::resources::now::failed(gone()));
+        assert_eq!(dropped.status, 408);
+
+        // the request is still there, the history is stopping: 503 stopping, come back later
+        e.stopping();
+        let stopped = writer.with_cancel(Arc::new(AtomicBool::new(false)), || crate::resources::now::failed(gone()));
+        assert_eq!(stopped.status, 503);
+        assert_eq!(stopped.code, "stopping");
+        assert!(stopped.headers.iter().any(|(k, _)| k == http::header::RETRY_AFTER), "no Retry-After");
+        drop(writer);
+    }
 }

@@ -34,6 +34,11 @@ pub fn routes() -> Router<AppState> {
 
 /// The contract's error answer of a query's failure.
 pub(crate) fn failed(e: QueryError) -> ApiError {
+    // a log-decoding query stopped because the history is stopping: its client may still be waiting, and is told to
+    // come back (`503 stopping` with `Retry-After`), not that its request was dropped
+    if q::decoding::cancelled_by_stop() {
+        return ApiError::stopping();
+    }
     // a log-decoding query whose request is gone: nobody reads the answer, and it is no server trouble to log
     if q::decoding::cancelled() {
         return ApiError::new(408, "timeout", "The request was dropped.");
