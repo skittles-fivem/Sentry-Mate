@@ -838,7 +838,7 @@ async fn serve(
     // the web pages' set-up claim, kept across the starts below (a restore's switch starts the web side again)
     let claim = web::moving::ClaimKeep::default();
     loop {
-        if !carry_on_import(data, keys, &mut refused, ctl).await {
+        if !carry_on_import(data, keys, &gate, &mut refused, ctl).await {
             tracing::info!("stopping");
             return Ok(());
         }
@@ -1983,25 +1983,65 @@ const SWITCH_AGAIN: Duration = Duration::from_secs(30);
 /// is finished before anything else: the server never starts on a data folder switched half way (files of the
 /// import beside the vault of the first start). If it can't be finished (a full disk, say), the server waits and
 /// tries again. `false`: the server was told to stop meanwhile.
-async fn carry_on_import(data: &Path, keys: &Path, refused: &mut Option<String>, ctl: &Control) -> bool {
+async fn carry_on_import(
+    data: &Path,
+    keys: &Path,
+    gate: &gate::Gate,
+    refused: &mut Option<String>,
+    ctl: &Control,
+) -> bool {
     loop {
         match pending_import(data, keys).await {
             moving::Pending::None => return true,
             moving::Pending::Ready { export_id } if refused.as_deref() == Some(export_id.as_str()) => return true,
             moving::Pending::Ready { .. } | moving::Pending::Switching => {
                 tracing::info!("import: switching to the imported data");
-                let (d, k) = (data.to_path_buf(), keys.to_path_buf());
-                match tokio::task::spawn_blocking(move || moving::import::switch(&d, &k)).await {
-                    Ok(done) => report_switch(data, keys, done, refused),
-                    Err(e) => tracing::error!("import: the switch didn't run: {e}"),
-                }
-                if pending_import(data, keys).await != moving::Pending::Switching {
+                // the writes through the data folder's gate paused and refused meanwhile: what of the last start still
+                // runs (an upload's judging when the import's switch was put off to here) or a command beside the
+                // server (`token new`) never writes the folder while it is replaced
+                let g = gate.clone();
+                let paused = match tokio::task::spawn_blocking(move || g.pause(GATE_WAIT)).await {
+                    Ok(Ok(p)) => Some(p),
+                    Ok(Err(e)) => {
+                        tracing::warn!("import: the writes didn't stop in time ({e})");
+                        None
+                    }
+                    Err(e) => {
+                        tracing::error!("import: the writes' pause didn't run: {e}");
+                        None
+                    }
+                };
+                if let Some(pause) = paused {
+                    let before = gate.closed();
+                    gate.close(gate::Closed {
+                        code: "moving",
+                        message: "This server is switching to imported data; try again in a minute.".into(),
+                        retry_after_s: ingest::api::MOVING_RETRY_S,
+                    });
+                    let (d, k) = (data.to_path_buf(), keys.to_path_buf());
+                    match tokio::task::spawn_blocking(move || moving::import::switch(&d, &k)).await {
+                        Ok(done) => report_switch(data, keys, done, refused),
+                        Err(e) => tracing::error!("import: the switch didn't run: {e}"),
+                    }
+                    drop(pause);
+                    match before {
+                        None => gate.reopen(),
+                        Some(c) => gate.close(c),
+                    }
+                    if pending_import(data, keys).await != moving::Pending::Switching {
+                        return true;
+                    }
+                    tracing::warn!(
+                        "import: the switch to the imported data began and didn't finish; this server doesn't start on a half-switched data folder. Trying again in {} s",
+                        SWITCH_AGAIN.as_secs()
+                    );
+                } else if pending_import(data, keys).await != moving::Pending::Switching {
+                    // (not begun: the server starts on its data as it is, and its look for an import ready to switch
+                    // to takes it up again, pausing the writes then)
                     return true;
+                } else {
+                    tracing::warn!("import: trying the switch again in {} s", SWITCH_AGAIN.as_secs());
                 }
-                tracing::warn!(
-                    "import: the switch to the imported data began and didn't finish; this server doesn't start on a half-switched data folder. Trying again in {} s",
-                    SWITCH_AGAIN.as_secs()
-                );
                 tokio::select! {
                     _ = tokio::time::sleep(SWITCH_AGAIN) => {}
                     _ = ctl.stopped() => return false,
@@ -3594,6 +3634,63 @@ mod tests {
                 assert_eq!(Vault::open(&d, &k).unwrap().key_id(), first_key, "switched while a write of the web side ran");
                 release.send(()).unwrap();
                 work.await.unwrap();
+                let again = tokio::time::timeout(Duration::from_secs(120), starts.wait_for(|s| s.len() == 2)).await;
+                assert!(again.is_ok(), "the server didn't switch and start again once the write ended");
+                assert_eq!(Vault::open(&d, &k).unwrap().key_id(), import_key, "not switched to the import");
+            } => {}
+        }
+        ctl.stop.send_replace(true);
+        let r = tokio::time::timeout(Duration::from_secs(20), &mut serving).await;
+        let Ok(r) = r else { panic!("the server still ran 20 s after the stop signal") };
+        r.unwrap();
+    }
+
+    /// An import is ready to switch to while the engine's own work that writes the data folder lingers past its stop
+    /// (held here) and a write through the data folder's gate (a command beside the server, `token new`, holding its
+    /// pass here) runs: once the engine's work ended, the switch put off to the next start's look still waits for the
+    /// gate's writes to pause; it never replaces the folder under that write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_imports_switch_put_off_by_the_engines_lingering_work_still_pauses_the_gates_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (import_key, rk, file) = made_up_export(dir.path()).await;
+        let (ctl, d, k) = new_server(&dir.path().join("new"));
+        let net = Net { bind: "127.0.0.1".into(), upload: 0, web: 0 };
+        let env = MoveEnv::default();
+        let serving = serve(&d, &k, &net, &[], &env, accounts::Hashing::FAST_FOR_TESTS, &ctl);
+        tokio::pin!(serving);
+        let mut starts = ctl.test.starts.subscribe();
+        tokio::select! {
+            r = &mut serving => panic!("the server ended: {r:?}"),
+            _ = async {
+                let (engine, _) = first_start(&ctl).await;
+                let w = ctl.test.webs.borrow()[0].clone();
+                let first_key = Vault::open(&d, &k).unwrap().key_id().to_owned();
+                assert_ne!(first_key, import_key);
+                writers_idle(&engine).await;
+                let held = engine.hold_writer().unwrap();
+                // a command beside the server, writing through the data folder's gate (its own handles, as another
+                // process's)
+                let other = gate::Gate::open(&d).unwrap();
+                let pass = other.enter(Duration::from_secs(5)).unwrap();
+                // `import` beside the running server: read and checked, ready to switch to
+                let (d2, k2) = (d.clone(), k.clone());
+                tokio::task::spawn_blocking(move || {
+                    let mut opts = import_options();
+                    opts.min_free = 0;
+                    let ex = moving::import::open_file(&file, APP_VERSION).unwrap();
+                    let mut imp = moving::import::begin(&d2, &k2, &ex, &rk, &opts).unwrap();
+                    assert_eq!(imp.run(|_| std::ops::ControlFlow::Continue(())).unwrap(), moving::Outcome::Ready);
+                })
+                .await
+                .unwrap();
+                refused_once_closed(&w).await;
+                // past the engine's stop: it lingers, waited for; then its work ends, the gate's write still runs
+                tokio::time::sleep(site::ENGINE_STOP + Duration::from_secs(3)).await;
+                drop(held);
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                assert_eq!(ctl.test.starts.borrow().len(), 1, "switched and started while a write through the gate ran");
+                assert_eq!(Vault::open(&d, &k).unwrap().key_id(), first_key, "switched while a write through the gate ran");
+                drop(pass);
                 let again = tokio::time::timeout(Duration::from_secs(120), starts.wait_for(|s| s.len() == 2)).await;
                 assert!(again.is_ok(), "the server didn't switch and start again once the write ended");
                 assert_eq!(Vault::open(&d, &k).unwrap().key_id(), import_key, "not switched to the import");
