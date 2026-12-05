@@ -375,7 +375,7 @@ def _now_object(app, car_id, t):
         # drive's with its own time for 5 minutes, then null, as the server gives them)
         **_can_extras(seg.source == "can", driving, vals, ts, since, legacy=legacy,
                       port_open=bool((flags["charge_port_open"] or {}).get("value")),
-                      charging=state == "charging"),
+                      charging=state == "charging", t=t),
         # the voltage of every brick of the pack, with the coolest and warmest sensor (CAN only: not the legacy S/X)
         "bricks": None if legacy or seg.source != "can" or soc is None
         else drop_stale_bricks(bricks_now(car, soc, vals.get("battery_c"), ts, count=pack_bricks(app, car)), ts),
@@ -421,7 +421,7 @@ def drop_stale_can(obj, newest):
     return obj
 
 
-def _can_extras(can, driving, vals, ts, since, legacy=False, port_open=False, charging=False):
+def _can_extras(can, driving, vals, ts, since, legacy=False, port_open=False, charging=False, t=0):
     """The Now's CAN-only values of the drive units, the 12 V system and the speeds (made-up, plausible figures).
     Parked, the set speed and the limit are the last drive's, from when it ended (`since`), while that is within 5
     minutes of the newest CAN data (`ts`); after that the server gives them as null (the chassis bus sleeps). A legacy
@@ -439,10 +439,15 @@ def _can_extras(can, driving, vals, ts, since, legacy=False, port_open=False, ch
     # the magnet and the inverter run a little under the stator while driving, close to it while parked
     modern = not legacy
     pins = (24.2, 23.4, 25.1) if charging else (19.6, 19.1, 20.0)
+    # the split of the power between the drive units moves a little each second of the virtual clock, as a car's torque
+    # split does, so a page that draws its live values once a second sees new drive unit figures at each draw while the
+    # car drives (the pack's power alone can move by 0.01 kW, which rounds to the same tenth, and the sample time the
+    # Now reads can go back and forth between two: ui/tools/overview-live.test.js)
+    split = 0.7 + 0.04 * ((t // 1000) % 5 - 2)
     return drop_stale_can({
         "powertrain_inlet_c": W(round(warm + (18.0 if driving else 2.0), 1), ts),
-        "rear_motor_kw": W(round(power * 0.7, 1) if driving else 0.0, ts),
-        "front_motor_kw": W(round(power * 0.3, 1) if driving else 0.0, ts),
+        "rear_motor_kw": W(round(power * split, 1) if driving else 0.0, ts),
+        "front_motor_kw": W(round(power * (1 - split), 1) if driving else 0.0, ts),
         "rear_motor_c": W(rear, ts),
         "front_motor_c": W(front, ts) if modern else None,
         "rear_magnet_c": W(rear - (8 if driving else 1), ts) if modern else None,
