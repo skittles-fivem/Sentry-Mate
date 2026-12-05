@@ -242,9 +242,9 @@ fn the_overviews_since_stays_when_the_stream_changed_what_the_car_does() {
     });
 }
 
-/// The stream comes again after a gap: what the car does, and since when, start at its first frames after it (the car
-/// may have driven or charged in the gap), not at what the stream said before; a gear held from before is no word on
-/// now.
+/// The stream comes again after a gap longer than the Overview's fresh window: what the car does, and since when, start
+/// at its first frames after it (the car may have driven or charged in the gap), not at what the stream said before; a
+/// gear held from before is no word on now. A shorter dropout (a tunnel) changes neither.
 #[test]
 fn the_overviews_since_starts_again_when_the_stream_comes_again_after_a_gap() {
     rt().block_on(async {
@@ -259,8 +259,15 @@ fn the_overviews_since_starts_again_when_the_stream_comes_again_after_a_gap() {
         assert!(k.engine.live_can_frames(car, &drive(t0)));
         assert!(k.engine.live_can_frames(car, &drive(t0 + 1_000)));
         assert_eq!(since(), Some(t0));
+        // 5 s with no frame (a tunnel: the Overview still showed the stream, fresh for 10 s), then a frame with no gear
+        // and no speed, then driving: still driving, since before the dropout
+        assert!(k.engine.live_can_frames(car, &[inlet(t0 + 6_000, 21.0)]));
+        assert_eq!(engine::query::now::shown_view(&k.engine, car).unwrap().state, "driving", "a 5 s dropout");
+        assert_eq!(since(), Some(t0), "a 5 s dropout");
+        assert!(k.engine.live_can_frames(car, &drive(t0 + 7_000)));
+        assert_eq!(since(), Some(t0), "a 5 s dropout");
         // 20 s with no frame, then driving again: since the first frame after the gap
-        let t1 = t0 + 21_000;
+        let t1 = t0 + 27_000;
         assert!(k.engine.live_can_frames(car, &drive(t1)));
         assert_eq!(since(), Some(t1), "not before the gap");
         // another gap, then frames that give no gear and no speed: not driving by the gear held from before

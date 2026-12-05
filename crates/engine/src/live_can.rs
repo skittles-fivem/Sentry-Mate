@@ -28,7 +28,10 @@ const CAR_BUSES: [u8; 2] = [0, 1];
 const AHEAD_MS: u64 = 5_000;
 /// Frames that come again after a pause this long (by their own times, ms) start what the stream "has carried" anew:
 /// the values held from before the pause ran out, and one not sent again yet is not one the stream stopped giving.
-/// (The bridge sends each message at least once a second.)
+/// (The bridge sends each message at least once a second.) What the car does, and since when, and the gear and
+/// charging held for it, start anew only after a pause longer than the Overview's fresh window
+/// ([`crate::Options::live_now_fresh_ms`]): through a shorter one (a tunnel) the Overview kept showing the stream, so
+/// its "Driving since" stays.
 const RESUME_GAP_MS: u64 = 3_000;
 
 /// One car's live values as they stand ([`Engine::live_can_now`]).
@@ -148,6 +151,7 @@ impl Engine {
     /// ran out: open it again).
     pub fn live_can_frames(&self, car: CarId, frames: &[logfmt::Frame]) -> bool {
         let now = crate::now_ms();
+        let fresh_ms = self.inner.opts.live_now_fresh_ms;
         let wake;
         let car_live = {
             let mut st = lock(&self.inner.live_can.state);
@@ -188,11 +192,16 @@ impl Engine {
             c.frames += read;
             c.arrived_ms = now;
             let sample = c.builder.sample_now(c.newest_us);
-            let resumed = before_us > 0 && c.newest_us.saturating_sub(before_us) > RESUME_GAP_MS.saturating_mul(1000);
+            let gap_us = if before_us > 0 { c.newest_us.saturating_sub(before_us) } else { 0 };
+            let resumed = gap_us > RESUME_GAP_MS.saturating_mul(1000);
             if resumed {
-                // (what the stream said before the pause is no word on now: the car may have driven or charged in it,
-                // so what it does, and since when, start at the first frames after it)
                 c.seen = 0;
+            }
+            if gap_us > fresh_ms.saturating_mul(1000) {
+                // (what the stream said before a pause the Overview showed as stopped is no word on now: the car may
+                // have driven or charged in it, so what it does, and since when, start at the first frames after it.
+                // The gear and charging held go with it, never apart: a held gear let go under a kept "since" would
+                // judge the first frames without a gear as parked and start the "since" again all the same)
                 c.gear_held = None;
                 c.charging_held = None;
                 c.doing = None;
