@@ -473,10 +473,10 @@ async fn a_sold_cars_overview_shows_no_live_stream() {
     let _ = req.await;
 }
 
-/// A sale while the file of the live streams can't be read: answered as saved, the engine stops showing the car's
-/// live stream, and that is audited; the switch in the file goes off once it reads again, even after a restart
-/// forgot the sale's clear, so marking the car not sold later never turns its Overview's live stream on again (and
-/// the switch going off is audited once, at the sale).
+/// A sale while the file of the live streams can't be read: answered as saved, and the engine stops showing the car's
+/// live stream; the switch in the file goes off once it reads again, even after a restart, when the car is marked not
+/// sold, so that never turns its Overview's live stream on again (and the switch going off in the file is audited
+/// once, then).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sale_the_streams_file_missed_turns_the_overview_off_for_good_once_the_file_reads_again() {
     let mut p = port().await;
@@ -498,7 +498,7 @@ async fn a_sale_the_streams_file_missed_turns_the_overview_off_for_good_once_the
     assert!(p.engine.live_now_cars().is_empty());
     let rows = audit_rows(&admin.get("/api/v1/audit?limit=50").await.json());
     let off = rows.iter().filter(|r| *r == &("live-overview-disabled".to_string(), "live-link:c1".to_string())).count();
-    assert_eq!(off, 1, "the engine's switch went off with the sale: {rows:?}");
+    assert_eq!(off, 0, "the file's switch did not go off yet: {rows:?}");
     // a restart again (what the sale left to clear, in memory, is gone), the file reads again (still saying on), and
     // the car is not sold any more: its Overview stays off
     let (ids, e2) = (p.cars.iter().copied().collect::<std::collections::HashSet<CarId>>(), p.engine.clone());
@@ -511,7 +511,7 @@ async fn a_sale_the_streams_file_missed_turns_the_overview_off_for_good_once_the
     assert_eq!(overview_of(&admin.get(BASE).await.json(), "c1"), Some(false));
     let rows = audit_rows(&admin.get("/api/v1/audit?limit=50").await.json());
     let off = rows.iter().filter(|r| *r == &("live-overview-disabled".to_string(), "live-link:c1".to_string())).count();
-    assert_eq!(off, 1, "audited at the sale, not again: {rows:?}");
+    assert_eq!(off, 1, "audited once, as it went off in the file: {rows:?}");
 }
 
 /// A sale while the file can't be read, after a start that could not read it either (the engine never showed the
@@ -585,4 +585,56 @@ async fn marking_a_sold_car_not_sold_is_refused_while_the_streams_file_cannot_be
     let r = admin.patch("/api/v1/cars/c1", json!({ "version": 2, "sold": false })).await;
     assert_eq!(r.status, 200, "{}", r.text());
     assert_eq!(admin.get("/api/v1/cars/c1").await.json()["sold"], json!(false));
+}
+
+/// Each change of a car's Overview switch is audited once, and nothing that changes no switch is: a sale that turns it
+/// off (one entry; marking the car not sold again then changes nothing); a sale the file missed (a restart, the file
+/// unreadable, the engine still showing the car's live stream) changes no switch in the file, nor does the un-sell it
+/// refuses, and once the file reads the un-sell turns the switch on from before the sale off (one entry), after which
+/// turning it on is one entry more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cars_overview_switch_is_audited_once_for_each_change_of_it() {
+    let mut p = port().await;
+    let mut admin = p.s.admin().await;
+    let on = format!("{BASE}/c1");
+    let counts = |v: &Value| {
+        let rows = audit_rows(v);
+        let n = |a: &str| rows.iter().filter(|r| r.0 == a && r.1 == "live-link:c1").count();
+        (n("live-overview-enabled"), n("live-overview-disabled"))
+    };
+    let r = admin.patch(&on, json!({ "stream": true, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(admin.patch(&on, json!({ "overview": true })).await.status, 200);
+    let r = admin.patch("/api/v1/cars/c1", json!({ "version": 1, "sold": true, "sold_date": "2026-03-14" })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(counts(&admin.get("/api/v1/audit?limit=100").await.json()), (1, 1), "the sale");
+    assert_eq!(overview_of(&admin.get(BASE).await.json(), "c1"), Some(false));
+    let r = admin.patch("/api/v1/cars/c1", json!({ "version": 2, "sold": false })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(counts(&admin.get("/api/v1/audit?limit=100").await.json()), (1, 1), "the un-sell changed no switch");
+    assert_eq!(admin.patch(&on, json!({ "overview": true })).await.status, 200);
+    assert_eq!(p.engine.live_now_cars(), vec![p.cars[0]]);
+    // a restart (the file not read since, the engine still showing the car's live stream), and the file can't be read
+    let (ids, e2) = (p.cars.iter().copied().collect::<std::collections::HashSet<CarId>>(), p.engine.clone());
+    p.s.restart(move |bl| bl.cars(Arc::new(web::FixedCars(ids))).service(Arc::new(e2))).await;
+    let file = p.s.dir.path().join("data/web/live-streams.sealed");
+    let good = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"not a sealed file").unwrap();
+    let mut admin = p.s.sign_in_admin().await;
+    let r = admin.patch("/api/v1/cars/c1", json!({ "version": 3, "sold": true, "sold_date": "2026-03-14" })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(p.engine.live_now_cars().is_empty());
+    assert_eq!(counts(&admin.get("/api/v1/audit?limit=100").await.json()), (2, 1), "no switch changed in the file");
+    let r = admin.patch("/api/v1/cars/c1", json!({ "version": 4, "sold": false })).await;
+    assert_eq!(counts(&admin.get("/api/v1/audit?limit=100").await.json()), (2, 1), "the refused un-sell");
+    assert_eq!((r.status, r.code().as_deref()), (503, Some("streams_unreadable")), "{}", r.text());
+    // the file reads again: the un-sell turns the switch on from before the sale off, once
+    std::fs::write(&file, good).unwrap();
+    let r = admin.patch("/api/v1/cars/c1", json!({ "version": 4, "sold": false })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(counts(&admin.get("/api/v1/audit?limit=100").await.json()), (2, 2), "the switch went off in the file");
+    assert_eq!(overview_of(&admin.get(BASE).await.json(), "c1"), Some(false));
+    assert_eq!(admin.patch(&on, json!({ "overview": true })).await.status, 200);
+    assert_eq!(counts(&admin.get("/api/v1/audit?limit=100").await.json()), (3, 2), "turned on again");
+    assert_eq!(p.engine.live_now_cars(), vec![p.cars[0]]);
 }

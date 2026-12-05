@@ -111,9 +111,6 @@ pub struct LiveStreams {
     /// writing, and an older one never leaves the set (or the file) holding its list over a newer one. Taken before
     /// the file's list and the set, each only briefly under it. A stream's frames never take it.
     saving: Mutex<()>,
-    /// Cars sold whose Overview switch is still to be turned off in the file (it could not be read then): done at the
-    /// file's next change, before anything reads the switches.
-    sold_clear: Mutex<std::collections::HashSet<String>>,
     /// (tests: run inside a save, before the file is written)
     #[cfg(test)]
     before_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -132,7 +129,6 @@ impl LiveStreams {
             stream_file: Sealed::new(dir.join(STREAMS_FILE), STREAMS_LABEL),
             on: std::sync::RwLock::new(None),
             saving: Mutex::new(()),
-            sold_clear: Mutex::new(Default::default()),
             #[cfg(test)]
             before_write: Mutex::new(None),
             #[cfg(test)]
@@ -150,16 +146,10 @@ impl LiveStreams {
         }
     }
 
-    fn sold_clear(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
-        self.sold_clear.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// A change of the switches: `f` changes the file's list as it is (a sold car's Overview switch still to go off
-    /// turned off first), and the list is saved when it changed, all one change at a time, so two admins, or a sale
-    /// and a switch, never lose one another's change. Answers what `f` does, and the cars still to be cleared whose
-    /// Overview switch was on and went off with it (they are no longer to be cleared once saved, or found off);
-    /// nothing is saved when `f` fails. Blocking.
-    fn update<R>(&self, f: impl FnOnce(&mut Vec<On>) -> ApiResult<R>) -> ApiResult<(R, Vec<String>)> {
+    /// A change of the switches: `f` changes the file's list as it is, and the list is saved when it changed, all one
+    /// change at a time, so two admins, or a sale and a switch, never lose one another's change. Answers what `f`
+    /// does; nothing is saved when `f` fails. Blocking.
+    fn update<R>(&self, f: impl FnOnce(&mut Vec<On>) -> ApiResult<R>) -> ApiResult<R> {
         // (the hook taken first: a change meanwhile does not wait for it)
         #[cfg(test)]
         if let Some(f) = { self.before_saving.lock().unwrap_or_else(|e| e.into_inner()).take() } {
@@ -168,29 +158,11 @@ impl LiveStreams {
         let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         let read = self.stream_file.all(&self.vault)?;
         let mut l = read.clone();
-        let pending: Vec<String> = self.sold_clear().iter().cloned().collect();
-        let mut cleared = Vec::new();
-        for o in l.iter_mut().filter(|o| o.overview && pending.contains(&o.car)) {
-            o.overview = false;
-            cleared.push(o.car.clone());
-        }
         let r = f(&mut l)?;
         if l != read {
             self.save_locked(l)?;
         }
-        let mut p = self.sold_clear();
-        for car in &pending {
-            p.remove(car);
-        }
-        Ok((r, cleared))
-    }
-
-    /// A car was sold: its Overview switch off in the file, now, or at the file's next change
-    /// when it can't be read now (`Err`). Answers the cars whose switch was on and went off (this one, and others
-    /// still to be cleared).
-    fn clear_overview(&self, car: &str) -> ApiResult<Vec<String>> {
-        self.sold_clear().insert(car.to_string());
-        Ok(self.update(|_| Ok(()))?.1)
+        Ok(r)
     }
 
     /// A sold car about to be marked not sold: its Overview switch turned off in the file while the car is still sold,
@@ -229,7 +201,6 @@ impl LiveStreams {
             *l = items;
             Ok(())
         })
-        .map(|_| ())
     }
 
     /// Writes the list, then swaps the set (`saving` held: [`LiveStreams::update`]).
@@ -260,23 +231,17 @@ impl LiveStreams {
     }
 }
 
-/// The cars whose live stream is on (a sold car's Overview switch that is still to go off turned off first, saved
-/// and audited). Blocking.
+/// The cars whose live stream is on, as the file says; a sold car's Overview switch found on in it (one a sale missed,
+/// the file not read then) is turned off first, saved and audited ([`set_overview_cars`]). Blocking.
 fn streams(app: &AppState) -> ApiResult<Vec<On>> {
-    if app.live_streams.sold_clear().is_empty() {
-        return app.live_streams.stream_file.all(&app.live_streams.vault);
+    let ls = &app.live_streams;
+    let l = ls.stream_file.all(&ls.vault)?;
+    let sold_on = |o: &On| o.overview && ids::parse_car(&o.car).is_some_and(|c| is_sold(app, c));
+    if !l.iter().any(sold_on) {
+        return Ok(l);
     }
-    change(app, |l| Ok(l.clone()))
-}
-
-/// [`LiveStreams::update`], and the Overview switches of sold cars that went off with it (still to be cleared since a
-/// sale the file missed) audited ([`audit_sold_off`]). Blocking.
-fn change<R>(app: &AppState, f: impl FnOnce(&mut Vec<On>) -> ApiResult<R>) -> ApiResult<R> {
-    let (r, cleared) = app.live_streams.update(f)?;
-    for car in cleared.iter().filter_map(|c| ids::parse_car(c)) {
-        audit_sold_off(app, car);
-    }
-    Ok(r)
+    set_overview_cars(app)?;
+    ls.stream_file.all(&ls.vault)
 }
 
 /// The words of an audit entry of a car's Overview switch turned off because the car was sold.
@@ -284,25 +249,10 @@ fn sold_off_words(name: &str) -> String {
     format!("Turned the live stream off on the Overview of {name}: the car was marked sold.")
 }
 
-/// Whether the audit log's newest entry of the car's Overview switch says it went off (looked for in its newest
-/// entries only; `false` when it can't be read): a switch in the file the engine already stopped showing, at a sale,
-/// is not audited as going off twice.
-fn off_audited(app: &AppState, car: CarId) -> bool {
-    let target = crate::ctx::audit_details(Some(&format!("{TARGET}:{}", ids::car(car))), "");
-    let Ok((entries, _)) = app.accounts.audit().list_at(accounts::audit::MAX_PAGE, None) else { return false };
-    entries
-        .iter()
-        .map(|(_, e)| e)
-        .find(|e| e.action.starts_with("live-overview-") && e.details.starts_with(&target))
-        .is_some_and(|e| e.action == "live-overview-disabled")
-}
-
-/// Audits a sold car's Overview switch turned off in the file with no request of an admin's to audit it (at the file's
-/// next read after a sale it missed, or found on for a sold car), unless already audited as off. Logged when it fails.
+/// Audits a sold car's Overview switch turned off in the file with no request of an admin's to audit it (found on for a
+/// sold car: a sale the file missed). Each such switch goes off in the file once, so it is audited once. Logged when
+/// it fails.
 fn audit_sold_off(app: &AppState, car: CarId) {
-    if off_audited(app, car) {
-        return;
-    }
     let details =
         crate::ctx::audit_details(Some(&format!("{TARGET}:{}", ids::car(car))), &sold_off_words(&app.car_name(car)));
     if let Err(err) = app.accounts.audit().record(None, None, "live-overview-disabled", &details) {
@@ -316,7 +266,7 @@ fn audit_sold_off(app: &AppState, car: CarId) {
 /// one change of the file at a time, so the engine is told the newest switches last. Blocking.
 pub fn set_overview_cars(app: &AppState) -> ApiResult<()> {
     let Ok(e) = app.service::<Engine>() else { return Ok(()) };
-    let sold_off = change(app, |l| {
+    let sold_off = app.live_streams.update(|l| {
         let mut sold_off = Vec::new();
         for o in l.iter_mut().filter(|o| o.overview) {
             if let Some(c) = ids::parse_car(&o.car).filter(|c| engine::query::fleet::is_sold(&e, *c)) {
@@ -401,7 +351,7 @@ pub fn car_unsold<R>(
     let name = app.car_name(car);
     Ok((
         r,
-        (cleared && !off_audited(app, car)).then(|| {
+        cleared.then(|| {
             format!(
                 "Turned the live stream off on the Overview of {name}: it was on from before the car was marked sold."
             )
@@ -410,9 +360,10 @@ pub fn car_unsold<R>(
 }
 
 /// A car was marked sold: its Overview switch is turned off (it is not read), and the engine told. Answers the words
-/// of the audit entry when its switch was on and is now off: in the engine, or in the file. When the file can't be
-/// read, the engine's is off all the same and the file's goes off at its next read, before anything reads it: logged,
-/// not answered. Blocking.
+/// of the audit entry when its switch was on in the file and is now off. When the file can't be read, the engine's is
+/// off all the same (a sold car's never shows) and the file's goes off, audited then, at its next read
+/// ([`set_overview_cars`], the switches' view) or when the car is marked not sold ([`car_unsold`], refused until it
+/// can): logged, not answered. Blocking.
 pub fn car_sold(app: &AppState, car: CarId) -> ApiResult<Option<String>> {
     let engine = app.service::<Engine>().ok();
     let sold = engine.as_ref().is_some_and(|e| engine::query::fleet::is_sold(e, car));
@@ -428,23 +379,26 @@ pub fn car_sold(app: &AppState, car: CarId) -> ApiResult<Option<String>> {
         return Ok(None);
     }
     let id = ids::car(car);
-    let cleared = match app.live_streams.clear_overview(&id) {
-        Ok(cleared) => {
-            // (other cars' still to be cleared: audited as a later read audits them)
-            for other in cleared.iter().filter(|c| **c != id).filter_map(|c| ids::parse_car(c)) {
-                audit_sold_off(app, other);
+    let cleared = app.live_streams.update(|l| {
+        Ok(match l.iter_mut().find(|o| o.car == id && o.overview) {
+            Some(o) => {
+                o.overview = false;
+                true
             }
-            cleared.contains(&id)
-        }
+            None => false,
+        })
+    });
+    let cleared = match cleared {
+        Ok(cleared) => cleared,
         Err(err) => {
             tracing::warn!("car {car} sold: its Overview's live stream switch, off at the next read: {}", err.message);
-            return Ok(dropped.then(|| sold_off_words(&app.car_name(car))));
+            return Ok(None);
         }
     };
-    if let Err(err) = set_overview_cars(app) {
-        tracing::warn!("car {car} sold: the cars' live streams on their Overview: {}", err.message);
+    if dropped || cleared {
+        tell_engine(app);
     }
-    Ok((dropped || cleared).then(|| sold_off_words(&app.car_name(car))))
+    Ok(cleared.then(|| sold_off_words(&app.car_name(car))))
 }
 
 pub fn routes() -> Router<AppState> {
@@ -515,7 +469,7 @@ async fn switch(
     let changed = app
         .blocking(move |app| {
             // (read, changed and saved as one change: what is audited is what changed)
-            let overview_off = change(app, |streams| {
+            let overview_off = app.live_streams.update(|streams| {
                 let was = streams.iter().find(|o| o.car == item.car).map(|o| o.overview);
                 if was.is_some() == on {
                     return Ok(None);
@@ -567,7 +521,7 @@ async fn overview(app: AppState, v: Viewer, id: CarId, body: &JsonBody) -> ApiRe
         .blocking(move |app| {
             // (read, changed and saved as one change, the sale checked in it: a sale's change of the file comes before
             // it, and so is seen, or after it, and so turns it off again)
-            let changed = change(app, |streams| {
+            let changed = app.live_streams.update(|streams| {
                 if on && is_sold(app, id) {
                     return Err(ApiError::conflict(
                         "car_sold",
