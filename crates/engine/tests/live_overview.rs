@@ -184,6 +184,41 @@ fn an_opted_in_cars_now_goes_at_once_then_every_few_seconds_then_once_when_its_s
     });
 }
 
+/// A car that leaves the cars opted in while it streams (its switch or stream off, or sold) has its Now sent at once
+/// without its live values, so a page open on it does not keep them.
+#[test]
+fn a_car_taken_off_the_overviews_live_stream_has_its_now_sent_at_once_without_live_values() {
+    rt().block_on(async {
+        let k = kit();
+        let car = api_car(&k, "XP7YGCEK0RF");
+        k.engine.idle().await;
+        k.engine.set_live_now_cars([car]);
+        assert!(k.engine.live_can_open(car).is_some());
+        let mut rx = k.engine.subscribe();
+        let began = std::time::Instant::now();
+        let mut got = Vec::new();
+        while !got.iter().any(|(_, s)| *s == "live") {
+            assert!(k.engine.live_can_frames(car, &[inlet(now_ms(), 21.0)]));
+            assert!(began.elapsed().as_millis() < 3_000, "no live Now: {got:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            pushes_of(&mut rx, car, began, &mut got);
+        }
+        // frames still coming: taken off, a Now with no live part within a tick or so, then nothing more
+        let off = began.elapsed().as_millis();
+        k.engine.set_live_now_cars([]);
+        let before = got.len();
+        while began.elapsed().as_millis() < off + 3_000 {
+            assert!(k.engine.live_can_frames(car, &[inlet(now_ms(), 21.0)]));
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            pushes_of(&mut rx, car, began, &mut got);
+        }
+        let after: Vec<_> = got[before..].to_vec();
+        assert_eq!(after.iter().map(|(_, s)| *s).collect::<Vec<_>>(), vec!["none"], "{got:?}");
+        assert!(after[0].0 - off <= 1_500, "{got:?}");
+        assert!(engine::query::now::shown_view(&k.engine, car).unwrap().live.is_none());
+    });
+}
+
 // ---- the live values are never stored: the same data with frames on and off, and a full rebuild, store the same ----
 
 use dbc::{Mux, Profile, Signal};

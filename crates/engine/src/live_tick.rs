@@ -11,7 +11,11 @@
 //! - then about every [`crate::Options::live_now_every_ms`] while new frames come, each car in its own slot of that
 //!   time (its id spread over it), so the cars' Nows do not all go in the same tick;
 //! - once more when no frame came for [`crate::Options::live_now_fresh_ms`] (`live.state` `stopped`: the stored values
-//!   again), with no timer: the thread remembers which cars it sent as live.
+//!   again), with no timer: the thread remembers which cars it sent as live;
+//! - and once more, with no `live` part, when its live view is let go or the car leaves the cars opted in (switch off,
+//!   stream off, sold), so a page open on it never keeps a stream it no longer shows.
+//!
+//! A Now that could not be worked out is tried again at the next tick (unless the car is gone).
 //!
 //! A tick that panics is let go (the next one starts afresh); the thread ends with the engine.
 
@@ -69,10 +73,21 @@ fn offset(car: CarId, every_ms: u64) -> u64 {
     (u64::from(car).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) % every_ms.max(1)
 }
 
+/// What a car's Now is sent as ([`due`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Send {
+    /// With the live values over it.
+    Live,
+    /// As the stream stopped (`live.state` `stopped`).
+    Stopped,
+    /// With no `live` part: the car's live view was let go, or it left the cars opted in. Nothing of it is kept after.
+    Clear,
+}
+
 /// Whether a car whose stream stands as given (`view`: the newest frame's arrival and age, none when its live view
-/// was let go) gets a Now at `now`, and whether it is sent as live: at once on the first frame after a gap, then at
-/// the first tick in each new slot of `every_ms` (the car's own, at least half that after the one before) while new
-/// frames came, and once when the stream stopped.
+/// was let go) gets a Now at `now`, and as what: at once on the first frame after a gap, then at the first tick in
+/// each new slot of `every_ms` (the car's own, at least half that after the one before) while new frames came, once
+/// when the stream stopped, and once more when its live view is let go.
 fn due(
     car: CarId,
     view: Option<(u64, u64)>,
@@ -80,18 +95,19 @@ fn due(
     now: u64,
     every_ms: u64,
     fresh_ms: u64,
-) -> Option<bool> {
+) -> Option<Send> {
     let fresh = view.filter(|(_, age)| *age <= fresh_ms);
     match (fresh, last) {
-        (Some(_), None | Some(Pushed { live: false, .. })) => Some(true),
+        (Some(_), None | Some(Pushed { live: false, .. })) => Some(Send::Live),
         (Some((arrived, _)), Some(p)) => {
             let every = every_ms.max(1);
             let off = offset(car, every);
             let slot = |t: u64| t.saturating_add(off) / every;
             let new_slot = slot(now) > slot(p.at_ms) && now.saturating_sub(p.at_ms) >= every / 2;
-            (arrived > p.arrived_ms && new_slot).then_some(true)
+            (arrived > p.arrived_ms && new_slot).then_some(Send::Live)
         }
-        (None, Some(Pushed { live: true, .. })) => Some(false),
+        (None, Some(Pushed { live: true, .. })) => Some(Send::Stopped),
+        (None, Some(Pushed { live: false, .. })) if view.is_none() => Some(Send::Clear),
         (None, _) => None,
     }
 }
@@ -163,37 +179,62 @@ impl Engine {
         }
     }
 
-    /// One tick at `now` (the server's clock, ms): each car opted in whose Now is due sent.
+    /// One tick at `now` (the server's clock, ms): each car opted in whose Now is due sent, and each car sent with
+    /// live values that is no longer opted in sent once without them.
     pub(crate) fn live_tick_once(&self, now: u64) {
         let t = &self.inner.live_tick;
         let cars = self.live_now_cars();
-        {
+        let listening = self.listeners() > 0;
+        // (the cars sent with live values that left the cars opted in: nobody listening, nothing to take back)
+        let left: Vec<CarId> = {
             let mut p = lock(&t.pushed);
-            p.retain(|car, _| cars.contains(car));
-        }
-        if cars.is_empty() || self.listeners() == 0 {
+            if !listening {
+                p.retain(|car, _| cars.contains(car));
+            }
+            p.keys().filter(|car| !cars.contains(car)).copied().collect()
+        };
+        if !listening {
             return;
+        }
+        for car in left {
+            self.live_tick_send(car, Send::Clear, now, 0);
         }
         let (every, fresh) = (self.inner.opts.live_now_every_ms, self.inner.opts.live_now_fresh_ms);
         for car in cars {
             let view = self.live_can_now(car).map(|v| (v.arrived_ms, v.age_ms));
             let last = lock(&t.pushed).get(&car).copied();
-            let Some(live) = due(car, view, last, now, every, fresh) else { continue };
-            let arrived_ms = view.map_or(0, |(a, _)| a);
-            lock(&t.pushed).insert(car, Pushed { at_ms: now, arrived_ms, live });
-            match crate::query::now::shown_view(self, car) {
-                Ok(n) => {
-                    self.emit(crate::Event::Now { car, now: Box::new(n), shown_only: true });
-                    let mut st = lock(&t.stats);
-                    if live {
-                        st.pushed += 1;
-                    } else {
-                        st.stopped += 1;
+            let Some(send) = due(car, view, last, now, every, fresh) else { continue };
+            self.live_tick_send(car, send, now, view.map_or(0, |(a, _)| a));
+        }
+    }
+
+    /// Sends the car's Overview Now as `send`, and remembers it once sent. One that could not be worked out is
+    /// tried again at the next tick, as nothing was remembered of it (a car gone is let go).
+    fn live_tick_send(&self, car: CarId, send: Send, now: u64, arrived_ms: u64) {
+        let t = &self.inner.live_tick;
+        match crate::query::now::shown_view(self, car) {
+            Ok(n) => {
+                self.emit(crate::Event::Now { car, now: Box::new(n), shown_only: true });
+                let mut p = lock(&t.pushed);
+                match send {
+                    Send::Clear => p.remove(&car),
+                    Send::Live | Send::Stopped => {
+                        p.insert(car, Pushed { at_ms: now, arrived_ms, live: send == Send::Live })
                     }
+                };
+                drop(p);
+                let mut st = lock(&t.stats);
+                match send {
+                    Send::Live => st.pushed += 1,
+                    Send::Stopped => st.stopped += 1,
+                    Send::Clear => {}
                 }
-                Err(err) => {
-                    tracing::debug!("the Overview's live feed: car {car}'s Now: {err}");
-                    lock(&t.stats).failed += 1;
+            }
+            Err(err) => {
+                tracing::debug!("the Overview's live feed: car {car}'s Now: {err}");
+                lock(&t.stats).failed += 1;
+                if self.inner.db.car(car).ok().flatten().is_none() {
+                    lock(&t.pushed).remove(&car);
                 }
             }
         }
@@ -357,15 +398,16 @@ mod due_tests {
     fn the_first_frame_after_a_gap_goes_at_once_then_each_slot_once_then_stopped_once() {
         let car = 7;
         let t0 = 1_000_000_000;
-        assert_eq!(due(car, Some((t0, 0)), None, t0, EVERY, FRESH), Some(true));
-        assert_eq!(due(car, Some((t0, 0)), pushed(t0 - 60_000, t0 - 60_000, false), t0, EVERY, FRESH), Some(true));
+        assert_eq!(due(car, Some((t0, 0)), None, t0, EVERY, FRESH), Some(Send::Live));
+        let stopped = pushed(t0 - 60_000, t0 - 60_000, false);
+        assert_eq!(due(car, Some((t0, 0)), stopped, t0, EVERY, FRESH), Some(Send::Live));
         // ticks every second with new frames: one Now per slot, none twice in a slot
         let mut last = pushed(t0, t0, true);
         let mut at = Vec::new();
         for s in 1..=30 {
             let now = t0 + s * 1_000;
-            if let Some(live) = due(car, Some((now, 0)), last, now, EVERY, FRESH) {
-                assert!(live);
+            if let Some(send) = due(car, Some((now, 0)), last, now, EVERY, FRESH) {
+                assert_eq!(send, Send::Live);
                 last = pushed(now, now, true);
                 at.push(now);
             }
@@ -377,11 +419,22 @@ mod due_tests {
         let p = last.unwrap();
         assert_eq!(due(car, Some((p.arrived_ms, 2_000)), last, p.at_ms + 2 * EVERY, EVERY, FRESH), None);
         // the stream stopped: once, then nothing
-        assert_eq!(due(car, Some((p.arrived_ms, FRESH + 1)), last, p.at_ms + FRESH + 1, EVERY, FRESH), Some(false));
-        assert_eq!(due(car, None, last, p.at_ms + FRESH + 1, EVERY, FRESH), Some(false));
+        let stop = Some(Send::Stopped);
+        assert_eq!(due(car, Some((p.arrived_ms, FRESH + 1)), last, p.at_ms + FRESH + 1, EVERY, FRESH), stop);
+        assert_eq!(due(car, None, last, p.at_ms + FRESH + 1, EVERY, FRESH), stop);
         let gone = pushed(p.at_ms + FRESH + 1, p.arrived_ms, false);
         assert_eq!(due(car, Some((p.arrived_ms, FRESH + 2_000)), gone, p.at_ms + FRESH + 2_000, EVERY, FRESH), None);
         assert_eq!(due(car, None, None, t0, EVERY, FRESH), None);
+    }
+
+    #[test]
+    fn a_stopped_cars_now_goes_once_more_without_live_values_when_its_live_view_is_let_go() {
+        let car = 7;
+        let t0 = 1_000_000_000;
+        let stopped = pushed(t0, t0 - FRESH - 1, false);
+        // the live view still held (stopped): nothing; let go: once, as clear
+        assert_eq!(due(car, Some((t0 - FRESH - 1, 60_000)), stopped, t0 + 60_000, EVERY, FRESH), None);
+        assert_eq!(due(car, None, stopped, t0 + 600_000, EVERY, FRESH), Some(Send::Clear));
     }
 
     #[test]
