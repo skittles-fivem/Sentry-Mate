@@ -196,7 +196,8 @@ fn an_sna_of_the_battery_inlet_clears_the_nows_reading() {
     assert!(now_view(&k.e, k.car).unwrap().battery_inlet_c.is_none());
     k.e.note_now_live(k.car, &[inlet_frame(t + 6_000, t + 6_100, Some(10.875))], Input::Smo).unwrap();
     let inlet = now_view(&k.e, k.car).unwrap().battery_inlet_c.unwrap();
-    assert_eq!((inlet.value, inlet.at_ms), (10.875, t + 6_100));
+    // (the Now shows every temperature to a tenth: 10.875 °C is 10.9)
+    assert_eq!((inlet.value, inlet.at_ms), (10.9, t + 6_100));
 }
 
 #[test]
