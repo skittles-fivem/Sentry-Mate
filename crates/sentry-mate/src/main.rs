@@ -1561,6 +1561,11 @@ impl MoveRun {
         if tokio::time::Instant::now() < self.not_before || !data.join(moving::pull::STAGING).exists() {
             return false;
         }
+        // a move being begun (`/setup/move-here`) claims first: its run starts on a later look, from the saved claim
+        let d = data.to_path_buf();
+        if tokio::task::spawn_blocking(move || moving::pull::claim_under_way(&d)).await.unwrap_or(true) {
+            return false;
+        }
         let (d, k) = (data.to_path_buf(), keys.to_path_buf());
         let Ok(p) = tokio::task::spawn_blocking(move || moving::pull::pending(&d, &k)).await else { return false };
         if let moving::pull::Pending::Moving { phase: moving::pull::Phase::Switching, .. } = &p {

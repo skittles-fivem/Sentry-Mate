@@ -409,6 +409,50 @@ async fn the_moves_first_line_is_saved_before_the_claim_is_tried() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_of_the_move_waits_for_the_claim_begin_is_making() {
+    // this address takes the connection and never answers: begin's claim waits until its time is up
+    let silent = bind(0).await;
+    let a = format!("127.0.0.1:{}", silent.local_addr().unwrap().port());
+    let held = tokio::spawn(async move {
+        let mut kept = Vec::new();
+        while let Ok((s, _)) = silent.accept().await {
+            kept.push(s);
+        }
+    });
+    let (_d, data, keys) = empty();
+    let c = moving::code::MoveCode::random().unwrap().text().to_string();
+    let (d, k, a2) = (data.clone(), keys.clone(), a.clone());
+    let begun = tokio::task::spawn_blocking(move || {
+        let mut o = opts();
+        o.timeout = Duration::from_secs(3);
+        let r = pull::begin(&d, &k, &a2, &c, &o);
+        (r, Instant::now())
+    });
+    let until = Instant::now() + Duration::from_secs(10);
+    while !pull::claim_under_way(&data) {
+        assert!(Instant::now() < until, "begin never staged the move");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // what the running server does on its tick: a run of the staged move (told to stop at its first step)
+    let (d, k) = (data.clone(), keys.clone());
+    let ran = tokio::task::spawn_blocking(move || {
+        let o = opts();
+        o.stop.store(true, Ordering::Relaxed);
+        let r = pull::run(&d, &k, &o);
+        (r, Instant::now())
+    });
+    let (b, begin_ended) = begun.await.unwrap();
+    assert!(b.unwrap_err().retry);
+    let (r, run_ended) = ran.await.unwrap();
+    assert_eq!(r.unwrap_err().code, "stopped");
+    assert!(run_ended >= begin_ended, "the run read the state while the claim was under way");
+    assert!(!pull::claim_under_way(&data));
+    let log: Vec<String> = pull::log(&data, &keys).into_iter().map(|l| l.text).collect();
+    assert_eq!(log.iter().filter(|l| l.starts_with("Moving here from")).count(), 1, "{log:#?}");
+    held.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ten_wrong_codes_from_one_address_must_wait() {
     let old = server();
     let o = run_server(&old.data, old.vault.clone(), 0).await;

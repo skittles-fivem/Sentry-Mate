@@ -47,6 +47,10 @@ const FORCED: &str = "forced";
 const CANCELLING: &str = "cancelling";
 /// Held (flock, shared) by [`run`] for as long as it runs: `move finish --recovery-key` sees a copy under way.
 const RUNNING: &str = "running";
+/// Held (flock, exclusive) by [`begin`] from staging the move until its claim is saved: [`run`] waits for it before
+/// it reads the state, so the two never hold copies of the state at once (the later saves of one would lose the
+/// other's lines, and both write the one `.tmp` file).
+const CLAIMING: &str = "claiming";
 const PARTS: &str = "part";
 /// The note a move leaves on the new server (`.move/moved-in.sealed`).
 pub const MOVED_IN: &str = "moved-in.sealed";
@@ -673,6 +677,11 @@ pub fn begin(data: &Path, keys: &Path, address: &str, code: &str, opts: &Options
     let k = code.keys();
     let mut claim = [0u8; 16];
     getrandom::fill(&mut claim).map_err(|e| Problem::new("disk", e.to_string(), false))?;
+    // held until this returns: the running server's own run of the move waits for this claim (and doesn't start)
+    let mut claiming = None;
+    if data.join(STAGING).exists() {
+        claiming = Some(hold_claiming(&data.join(STAGING)).map_err(Problem::io)?);
+    }
     match load(data, keys).map_err(|e| Problem::new("unreadable", e.to_string(), false))? {
         Some((key, mut st)) => {
             if st.code_id == k.id {
@@ -724,9 +733,10 @@ pub fn begin(data: &Path, keys: &Path, address: &str, code: &str, opts: &Options
                 .map_err(|e| Problem::new("not_empty", e.to_string(), false))?;
             // before the code is used: a disk that rounds file times could never finish a move
             exact_times(data)?;
-            stage(data, keys, &address, &k, &claim, &opts.first_start_also).map_err(Problem::from)?;
+            claiming = Some(stage(data, keys, &address, &k, &claim, &opts.first_start_also).map_err(Problem::from)?);
         }
     }
+    let _claiming = claiming;
     let pull = Pull::open(data, keys, opts).map_err(|e| Problem::new("unreadable", e.to_string(), false))?;
     match pull.claim_once() {
         Ok(()) => Ok(()),
@@ -786,7 +796,7 @@ fn stage(
     k: &crate::code::Keys,
     claim: &[u8; 16],
     also: &[String],
-) -> Result<(), Error> {
+) -> Result<File, Error> {
     let (made, made_keys) = (data.join(BEING_MADE), keys.join(BEING_MADE));
     crate::import::remove_all(&made)?;
     crate::import::remove_all(&made_keys)?;
@@ -833,11 +843,27 @@ fn stage(
     };
     write_in(&made, STATE, &seal_state(&key, &st)?)?;
     std::fs::File::create(made.join(LOCK))?;
+    // held before the folder is in place: a run that finds it waits for the claim
+    let claiming = hold_claiming(&made)?;
     std::fs::rename(&made_keys, keys.join(STAGING))?;
     std::fs::rename(&made, data.join(STAGING))?;
     crate::import::sync_dir(data);
     crate::import::sync_dir(keys);
-    Ok(())
+    Ok(claiming)
+}
+
+/// Takes `claiming` in the staging folder `dir` (waits while a run reads the state).
+fn hold_claiming(dir: &Path) -> io::Result<File> {
+    let f = File::create(dir.join(CLAIMING))?;
+    flock(&f, FlockOperation::LockExclusive).map_err(io::Error::from)?;
+    Ok(f)
+}
+
+/// Whether [`begin`] is claiming the move staged here now: the running server starts its own run of the move once
+/// the claim is saved, not meanwhile.
+pub fn claim_under_way(data: &Path) -> bool {
+    let Ok(f) = File::open(data.join(STAGING).join(CLAIMING)) else { return false };
+    flock(&f, FlockOperation::NonBlockingLockShared).is_err()
 }
 
 fn discard(data: &Path, keys: &Path) -> io::Result<()> {
@@ -942,7 +968,13 @@ fn copy_runs(data: &Path) -> bool {
 /// a restart of either server and a full disk; a problem only the owner can solve (a wrong, used or expired code,
 /// a cancel on the old server) ends it with that problem, saved in the state.
 pub fn run(data: &Path, keys: &Path, opts: &Options) -> Result<Done, Problem> {
+    // a claim `begin` is making is saved first: the state is read after it
+    let claiming = File::open(data.join(STAGING).join(CLAIMING)).ok();
+    if let Some(f) = &claiming {
+        flock(f, FlockOperation::LockShared).map_err(|e| Problem::io(e.into()))?;
+    }
     let pull = Pull::open(data, keys, opts).map_err(|e| Problem::new("unreadable", e.to_string(), false))?;
+    drop(claiming);
     // held until this returns (the staging folder may be gone by then: the handle stays good)
     let running = File::create(data.join(STAGING).join(RUNNING)).map_err(Problem::io)?;
     flock(&running, FlockOperation::LockShared).map_err(|e| Problem::io(e.into()))?;
