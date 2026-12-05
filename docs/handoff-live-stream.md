@@ -1,7 +1,8 @@
 # Handoff: Stream Deck live stream, test it locally
 
 Written 2026-12-01 at the end of a Claude Code cloud session, for a Claude Code session on the owner's own PC. The
-same file is in both repos (`SMO/HANDOFF-live-stream.md`, `Sentry-Mate/docs/handoff-live-stream.md`).
+same file was put in both repos (`SMO/HANDOFF-live-stream.md`, `Sentry-Mate/docs/handoff-live-stream.md`); only this
+copy says what the car's Overview shows of the stream.
 
 ## What was built
 

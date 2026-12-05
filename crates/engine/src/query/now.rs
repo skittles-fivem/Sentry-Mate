@@ -287,7 +287,7 @@ pub struct NowView {
     /// The values no CAN message carries, from the API inputs ([`off_can_now`]).
     pub off_can: OffCanView,
     /// The car's live stream as the Overview shows it ([`shown_view`]): null unless the car's Now is shown over it
-    /// (opted in) and it has sent frames since the server started.
+    /// (opted in) and it has sent a frame in the last 10 minutes.
     pub live: Option<LiveState>,
     /// What the charge figures were worked out from, so the live stream's values can be put over this Now by the same
     /// rules ([`with_live`]). Not part of the answer.
