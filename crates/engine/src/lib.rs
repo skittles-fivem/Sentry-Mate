@@ -340,8 +340,8 @@ pub(crate) enum Work {
         input: model::Input,
         car: CarId,
     },
-    /// An API input's values beside its samples ([`tesla_in`]): the newest of the input's waiting for the car in
-    /// [`Inner::api_told`]. One queued per car and input at most.
+    /// An API input's values beside its samples ([`tesla_in`]): those of the input's waiting for the car in
+    /// [`Inner::api_told`], oldest first. One queued per car and input at most.
     ApiMeta {
         input: model::Input,
         car: CarId,
@@ -350,8 +350,8 @@ pub(crate) enum Work {
     ApiBuild {
         car: CarId,
     },
-    /// An input's values no CAN message carries (TeslaFi's polls, local TeslaMate's MQTT) ([`tesla_in`]): the newest
-    /// of the input's waiting for the car in [`Inner::api_told`]. One queued per car and input at most.
+    /// An input's values no CAN message carries (TeslaFi's polls, local TeslaMate's MQTT) ([`tesla_in`]): those of
+    /// the input's waiting for the car in [`Inner::api_told`], oldest first. One queued per car and input at most.
     OffCan {
         input: model::Input,
         car: CarId,
