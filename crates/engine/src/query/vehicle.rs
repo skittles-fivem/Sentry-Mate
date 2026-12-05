@@ -147,6 +147,15 @@ pub(crate) fn can_build(e: &Engine, c: &Car) -> QResult<CanBuild> {
 }
 
 /// The wheel setting's record as kept: the record, and the look-back still to do for it.
+///
+/// It is history the server noted as it read the car's newest days, not a working value made from the logs alone (it
+/// remembers a change long after the days read moved past it, and the logs before it may be gone): a full rebuild
+/// keeps it as it is (`full::KEPT`, only the days' readings are made again), so the history after a rebuild is the
+/// one before it. Which change it holds does not depend on when the builds came while they come at least once in the
+/// days read ([`DAYS`] record days): a change away and back between two builds is seen in the days read
+/// ([`next_wheel_code`]), and the day a code began before them is looked back for ([`looked_back`], at most
+/// [`LOOK_BACK_DAYS`]). A car whose build is not asked for over longer than that (no page, no Overview, no MQTT
+/// publish) keeps the change it last saw until the next one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct KeptWheel {
     #[serde(flatten)]
@@ -323,12 +332,18 @@ fn next_wheel_code(kept: Option<WheelCode>, days: &[(u32, Option<u32>)]) -> Opti
     let mut before = None;
     for (d, c) in seen {
         if c != code {
-            before = Some(c);
+            before = Some((d, c));
             break;
         }
         first = d;
     }
+    let (other_day, before) = (before.map(|b| b.0), before.map(|b| b.1));
     match kept {
+        // the code kept, and another one among the days read after the day it was kept from: the car changed away
+        // and back between two builds (whenever they came, the days read show it)
+        Some(k) if k.code == code && other_day.is_some_and(|d| d >= k.first_seen_day) => {
+            Some(WheelCode { code, first_seen_day: first, previous_code: before })
+        }
         Some(k) if k.code == code => None,
         Some(k) => Some(WheelCode { code, first_seen_day: first, previous_code: before.or(Some(k.code)) }),
         None => Some(WheelCode { code, first_seen_day: first, previous_code: before }),
@@ -426,6 +441,16 @@ mod tests {
             next_wheel_code(kept, &[(20, Some(16))]),
             Some(WheelCode { code: 16, first_seen_day: 20, previous_code: Some(37) })
         );
+        // changed away and back between two builds, both within the days read: the change back is kept (as a
+        // build on each day would have kept it), and the next builds keep it as it is
+        let w = next_wheel_code(kept, &[(17, Some(37)), (16, Some(16)), (15, Some(37))]);
+        assert_eq!(w, Some(WheelCode { code: 37, first_seen_day: 17, previous_code: Some(16) }));
+        assert_eq!(walk(&[(10, 37), (11, 37), (12, 37), (15, 37), (16, 16), (17, 37)]), w);
+        assert_eq!(next_wheel_code(w, &[(18, Some(37)), (17, Some(37)), (16, Some(16))]), None);
+        assert_eq!(next_wheel_code(w, &[(19, Some(37)), (18, Some(37)), (17, Some(37))]), None);
+        // another code before the day the kept code was first seen is the change kept already
+        let kept = Some(WheelCode { code: 37, first_seen_day: 16, previous_code: Some(16) });
+        assert_eq!(next_wheel_code(kept, &[(17, Some(37)), (16, Some(37)), (15, Some(16))]), None);
         // a first record that already sees two codes in its days
         assert_eq!(
             next_wheel_code(None, &[(9, Some(37)), (8, Some(37)), (7, Some(16))]),
