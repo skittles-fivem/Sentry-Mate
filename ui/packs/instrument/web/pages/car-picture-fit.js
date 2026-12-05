@@ -9,7 +9,7 @@
 // outlined over it (the wheels, the axles, the motors, the pack's box, the charge port), and the person moves and zooms the picture
 // until the car in it lies under them: drag it, the mouse wheel or a pinch zooms at the pointer, the arrow keys move it, + and -
 // zoom, R turns it a quarter, 0 starts again. What is saved is the crop box (pages/car-picture-math.js): the part of the picture
-// the Vehicle view shows. Everything the dialog does is also a visible button.
+// the drawing shows. Everything the dialog does is also a visible button.
 
 import { h } from '../shared/dom.js';
 import { openDialog } from '../core/dialog.js';

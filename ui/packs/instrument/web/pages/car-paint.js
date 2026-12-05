@@ -1,4 +1,4 @@
-// The body colour of the Overview's drawn car (pages/car-vehicle.js): the colour an admin chose for the car
+// The body colour of the car's drawing (pages/car-picture.js, on Settings: Cars): the colour an admin chose for the car
 // (`config.paint_color`, `#rrggbb`), else the colour of the paint the car reports (`config.paint`, a name: the Tesla
 // API's `exterior_color` as `PearlWhite`, the car's own word as `Pearl White`, or what an admin typed), else silver.
 // Pure: no DOM, nothing stored. The hexes are approximate and made up here for a drawing: nothing of Tesla's artwork is

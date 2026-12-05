@@ -1,4 +1,4 @@
-// The body colour of the Overview's drawn car (ui/packs/instrument/web/pages/car-paint.js): an admin's colour first, else
+// The body colour of the car's drawing on Settings: Cars (ui/packs/instrument/web/pages/car-paint.js): an admin's colour first, else
 // the paint the car reports by name (the Tesla API's `PearlWhite`, the car's own `Pearl White`, a name an admin typed),
 // else silver; and the ink that reads on each colour. Needs no browser.
 // Run: node --test ui/tools/car_paint.test.js
@@ -75,7 +75,7 @@ test('a colour word decides when no name matches; nothing known is silver', asyn
 test('the words on the painted drawing are drawn at full strength, as the ink\'s contrast counts them', () => {
   const fs = require('fs');
   const pages = path.join(path.dirname(__dirname), 'packs', 'instrument', 'web', 'pages');
-  for (const [file, sel] of [['car.css', '.veh-car.is-painted .veh-end'], ['settings-cars.css', '.pic-thumb .veh-end']]) {
+  for (const [file, sel] of [['settings-cars.css', '.pic-thumb .veh-end']]) {
     const rule = fs.readFileSync(path.join(pages, file), 'utf8').split('\n').find((l) => l.startsWith(`${sel} {`));
     assert.ok(rule, `${file}: ${sel}`);
     assert.doesNotMatch(rule, /opacity/, `${file}: ${sel}`);

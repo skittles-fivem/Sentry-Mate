@@ -233,7 +233,7 @@ test('the map is current unless the Now is stale, the car is asleep, or the bric
   assert.equal(mvText(-0.4), '0 mV');
 });
 
-test('brickTones matches the old tile rules: the card and the Overview draw each brick the same way', async () => {
+test('brickTones matches the old tile rules: the card draws each brick by them', async () => {
   const { brickTones, brickStats, scaleOf, toneOf } = await import(MODULE);
   // about 3.9 V: brick 1 the lowest (12 mV under 3.9 V), brick 4 with no reading, brick 6 the highest (12 mV over), the rest between
   const v = [3.888, 3.9, 3.904, null, 3.9004, 3.912];

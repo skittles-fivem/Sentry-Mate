@@ -4,8 +4,8 @@
 // under the pointer, at 1440 and 390 px wide in the light and the dark theme, without a horizontal scroll and with tiles a
 // finger can tap; the LFP car (c2) has 106 bricks in modules of 25, 28, 28 and 25; --pack-bricks gives c1 110 (five
 // modules across the car), 108 and 92 (marked as guesses) or a count with no published layout (a plain numbered grid);
-// the two numbering choices (Brick 1 at, Modules numbered) renumber the map, are kept for the car in this browser and
-// are the same in the Overview's Vehicle view; an asleep car's map is dimmed and says Last known; a car that
+// the two numbering choices (Brick 1 at, Modules numbered) renumber the map and are kept for the car in this browser;
+// an asleep car's map is dimmed and says Last known; a car that
 // never sent bricks says so with no tiles; a brick with no reading is an empty tile, never 0 V; and with the clock
 // running, a brick's voltage changes on the open page with no reload; and the panel grid has no empty columns at any
 // width tier, the Pack card on the last row.
@@ -260,7 +260,7 @@ test('a pack with no published layout (64 bricks): the plain numbered grid and a
   } finally { await browser.close(); await server.stop(); }
 });
 
-test('the numbering choices: Brick 1 at and Modules numbered renumber the map, are kept for this car in this browser only, and the Overview follows', { skip, timeout: 240000 }, async () => {
+test('the numbering choices: Brick 1 at and Modules numbered renumber the map, are kept for this car in this browser only', { skip, timeout: 240000 }, async () => {
   const server = await devServer();
   const browser = await playwright.chromium.launch();
   const KEY = (id) => `sentrymate.pack-orient.${id}`;
@@ -300,11 +300,6 @@ test('the numbering choices: Brick 1 at and Modules numbered renumber the map, a
     assert.equal(await page.getByLabel('Brick 1 at').inputValue(), 'rear');
     assert.equal(await page.getByLabel('Modules numbered').inputValue(), 'rtl');
     assert.deepEqual((await page.evaluate(card)).strips.map((s) => s[0]), [96, 73, 48, 23]);
-    // the Overview's Vehicle view draws the same numbering (module 1 at the right, brick 1 at the rear)
-    await page.goto(`${server.origin}/cars/c1`);
-    await page.waitForFunction(() => document.documentElement.dataset.ready === 'car' && document.querySelector('.veh-module'), null, { timeout: 30000 });
-    const view = await page.evaluate(() => [...document.querySelectorAll('.veh .veh-module')].map((g) => [Number(g.dataset.module), Number(/\d+/.exec(g.querySelector('rect.veh-b title').textContent)[0])]));
-    assert.deepEqual(view, [[4, 96], [3, 73], [2, 48], [1, 23]]);
     // another car (c2) in the same browser is not changed
     await page.goto(`${server.origin}/cars/c2/battery`);
     await page.waitForFunction(() => document.documentElement.dataset.ready === 'battery', null, { timeout: 30000 });

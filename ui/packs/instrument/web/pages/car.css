@@ -49,11 +49,48 @@
 
 .now-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--gap); margin-bottom: var(--gap); }
 .now-row--2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-/* the Vehicle view has a row of its own, the whole width at every tier */
-.now-row--1 { grid-template-columns: minmax(0, 1fr); }
-.now-row--1 > .panel { grid-column: 1 / -1; }
+.temp-rows { display: flex; flex-direction: column; gap: round(0.75rem, var(--e)); margin-top: round(0.125rem, var(--e)); }
+.temp-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "label val" "scale scale"; align-items: baseline; row-gap: round(0.4375rem, var(--e)); }
+.temp-row .temp-label { grid-area: label; }
+.temp-row .temp-val { grid-area: val; font-size: 1.25rem; --LH: round(calc(1.1 * 1em), 2px); }
+.temp-row .temp-scale { grid-area: scale; }
+.temp-label { font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); }
+.temp-val { font-family: var(--font-display); font-size: 1.375rem; font-weight: 500; text-align: right; white-space: nowrap; }
+/* a plain reading scale, not a control: thin track, shaded normal range, a 2 px tick for the value */
+.temp-scale { position: relative; height: round(0.25rem, var(--e)); border-radius: 99px; background: rgba(150, 182, 240, 0.12); }
+.temp-band { position: absolute; top: round(-0.125rem, var(--e)); bottom: round(-0.125rem, var(--e)); left: round(var(--x), 1px); width: round(var(--w), 1px); border-radius: round(0.125rem, var(--e)); background: rgba(63, 224, 208, 0.2); }
+.temp-tick { position: absolute; top: round(-0.3125rem, var(--e)); bottom: round(-0.3125rem, var(--e)); left: round(calc(var(--x) - 1px), 1px); width: round(0.125rem, var(--e)); border-radius: 1px; background: var(--text); }
+.temp-axis { display: flex; justify-content: space-between; align-items: center; margin-top: round(0.625rem, var(--e)); font-size: max(0.6875rem, var(--fs-floor)); color: var(--text-3); }
+.temp-axis-key { display: inline-flex; align-items: center; gap: round(0.3125rem, var(--e)); }
+.temp-axis-key i { width: round(0.75rem, var(--e)); height: round(0.5rem, var(--e)); border-radius: round(0.125rem, var(--e)); background: rgba(63, 224, 208, 0.2); }
+.temp-axis { column-gap: round(0.75rem, var(--e)); }
+.temp-axis-keys { display: inline-flex; flex-wrap: wrap; justify-content: center; gap: round(0.25rem, var(--e)) round(0.75rem, var(--e)); }
+.temp-band--cold, .temp-axis-key--cold i { background: color-mix(in srgb, var(--snow) 45%, transparent); }
+.temp-band--super, .temp-axis-key--super i { background: color-mix(in srgb, var(--warm-ink) 28%, transparent); }
+/* the parts only the CAN bus gives (the drive units, the coolant, the charge port's pins), under the scales */
+.temp-parts { margin-top: round(0.875rem, var(--e)); padding-top: round(0.25rem, var(--e)); border-top: 1px solid var(--line); }
 
+.tires { display: grid; grid-template-columns: minmax(0, 1fr) round(3.25rem, var(--e)) minmax(0, 1fr); grid-template-rows: auto auto; align-items: start; gap: round(0.5rem, var(--e)) round(0.25rem, var(--e)); }
+.tire { display: flex; flex-direction: column; gap: 1px; }
+.tire--r { align-items: flex-end; text-align: right; }
+.tire-pos { font-size: max(0.71875rem, var(--fs-floor)); color: var(--text-3); font-weight: 500; }
+.tire-val { font-family: var(--font-display); font-size: 1.3125rem; white-space: nowrap; font-weight: 500; --LH: round(calc(1.1 * 1em), 2px); }
+.tire-val .unit { font-family: var(--font); font-size: max(0.75rem, var(--fs-floor)); color: var(--text-2); margin-left: round(0.1875rem, var(--e)); }
+.tire.is-low .tire-val { color: var(--warm-ink); }
+.tire-val .q-why { white-space: nowrap; }
+.temp-val .q-why { white-space: normal; }
+.tire-val .q.is-missing { display: inline-flex; flex-direction: column; align-items: inherit; gap: round(0.125rem, var(--e)); }
+.tire--r .tire-val .q.is-missing { align-items: flex-end; }
+.tire-val .q.is-missing > .q-why { margin-left: 0; }
+.tire-temp { font-size: max(0.75rem, var(--fs-floor)); color: var(--text-2); white-space: nowrap; }
+.tire-note { display: inline-flex; align-items: center; gap: round(0.25rem, var(--e)); white-space: nowrap; font-size: max(0.71875rem, var(--fs-floor)); color: var(--warm-ink); }
+.car-top { grid-column: 2; grid-row: 1 / span 2; width: round(3.25rem, var(--e)); height: round(6rem, var(--e)); }
 .sw-src { font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); font-weight: 400; }
+/* the Tyres card's small car, in the theme's tokens so it reads in both themes */
+.car-top .body { fill: var(--surface-sunken); stroke: var(--line-3); stroke-width: 1.4; }
+.car-top .glass { fill: var(--line-2); }
+.car-top .wheel { fill: var(--text-3); }
+.car-top .wheel.is-low { fill: var(--warm); }
 /* today's timeline (beside the map on large screens) */
 .today-tl { display: none; flex-direction: column; min-height: 0; padding: round(1.25rem, var(--e)) 0 round(0.5rem, var(--e)); }
 .today-tl .panel-head { padding: 0 round(1.375rem, var(--e)); margin-bottom: round(0.5rem, var(--e)); }
@@ -140,8 +177,7 @@
   .now-hero { grid-template-columns: minmax(round(24rem, var(--e)), 4.2fr) minmax(0, 7.6fr) minmax(round(24rem, var(--e)), 4.2fr); }
   .today-tl { display: flex; }
   .now-row { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .now-row--1 { grid-template-columns: minmax(0, 1fr); }
-  .now-row--2, .now-row--3 { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .now-row--3 { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .chart--batt { height: round(18rem, var(--e)); }
 }
 @container page (max-width: 36rem) {
@@ -238,93 +274,15 @@
 /* Vehicle info: "(from the wheel)" after the size; the Wheels picker's Other (a name and a size) */
 .vi-from { font-weight: 400; color: var(--text-3); }
 .vi-wheel-other[hidden] { display: none; }
-/* The Vehicle view's battery: the cold-battery snowflake at the end of the battery's label; the warmed pack's normal
-   range in words */
+/* Temperatures: the cold-battery snowflake at the end of the battery's label, right before its reading; a reading
+   above its normal range; the warmed pack's normal range in words */
+.temp-label--snow { display: flex; align-items: center; justify-content: space-between; gap: round(0.5rem, var(--e)); }
 .temp-snow { display: inline-flex; align-items: center; margin-right: round(0.25rem, var(--e)); color: var(--snow); }
 .temp-snow .ico { width: round(1rem, var(--e)); height: round(1rem, var(--e)); stroke-width: 1.7; }
+.temp-row.is-high .temp-val { color: var(--warm-ink); }
 .temp-note { margin: round(0.375rem, var(--e)) 0 0; font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); --LH: round(calc(1.4 * 1em), 2px); }
 
-/* a Vehicle value of several pieces (the speed with its set speed and limit, the drive units): wraps between the
+/* a value of several pieces (the speed with its set speed and limit, a drive unit's temperatures): wraps between the
    pieces, never inside one */
 .kv dd:has(.kv-pieces) { white-space: normal; min-width: 0; max-width: 100%; }
 .kv-pieces > span:not(.kv-sep) { white-space: nowrap; }
-
-/* The Vehicle view (pages/car-vehicle.js): a top-down drawing of the car with each part's reading beside it, coloured
-   cold, normal, warm or hot, and a list of the same readings. The colours are the theme's tokens (snow, ok, warm,
-   danger), so dark mode follows; a part's band is also in the title and aria-label of its swatch, never colour alone. */
-.veh { --b-cold: var(--snow); --b-normal: var(--ok); --b-warm: var(--warm); --b-hot: var(--danger); }
-.veh .b-cold { --bc: var(--b-cold); }
-.veh .b-normal { --bc: var(--b-normal); }
-.veh .b-warm { --bc: var(--b-warm); }
-.veh .b-hot { --bc: var(--b-hot); }
-.veh .b-none { --bc: var(--line-3); }
-.veh-side { display: inline-flex; flex-wrap: wrap; align-items: baseline; justify-content: flex-end; gap: round(0.25rem, var(--e)) round(1rem, var(--e)); }
-.veh-stage { display: grid; grid-template-columns: minmax(0, 1fr) min(round(18.75rem, var(--e)), 100%) minmax(0, 1fr); gap: var(--gap); align-items: center; margin-bottom: round(1rem, var(--e)); }
-.veh-pins { display: grid; gap: round(1.125rem, var(--e)); align-content: center; min-width: 0; }
-.veh-pin { display: flex; flex-direction: column; gap: 1px; min-width: 0; font-size: max(0.78125rem, var(--fs-floor)); --LH: round(calc(1.4 * 1em), 2px); color: var(--text-2); }
-.veh-pin--l { align-items: flex-end; text-align: right; }
-.veh-pin-name { display: inline-flex; align-items: center; gap: round(0.375rem, var(--e)); color: var(--text); }
-.veh-pin--l .veh-pin-name { flex-direction: row; }
-.veh-pin-main { font-family: var(--font-display); font-size: 1.1875rem; font-weight: 600; --LH: round(calc(1.2 * 1em), 2px); color: var(--text); }
-.veh-pin-main .aged-note { font-size: max(0.75rem, var(--fs-floor)); }
-.veh-pin-detail { overflow-wrap: anywhere; }
-.veh-pin.is-high .veh-pin-main, .veh-pin.is-low .veh-pin-main, .veh-row.is-low dd, .veh-under { color: var(--warm-ink); }
-.veh-sw { display: inline-block; flex: none; width: round(0.5625rem, var(--e)); height: round(0.5625rem, var(--e)); border-radius: round(0.125rem, var(--e)); background: var(--bc, var(--line-3)); }
-.veh-pin.is-old .veh-sw { opacity: 0.55; filter: saturate(0.35); }
-.veh-car { display: block; width: min(round(18.75rem, var(--e)), 100%); height: auto; justify-self: center; overflow: visible; }
-.veh-body { fill: var(--surface-sunken); stroke: var(--line-3); stroke-width: 1.6; }
-.veh-glass { fill: var(--line-2); }
-.veh-glass--roof { opacity: 0.4; }
-.veh-mirror { fill: var(--line-2); }
-.veh-axle { stroke: var(--line-3); stroke-width: 2; }
-.veh-end { fill: var(--text-3); font-size: 11px; font-weight: 600; letter-spacing: 1px; }
-.veh-num { fill: var(--text); font-size: 13px; font-weight: 600; }
-.veh-part { fill: color-mix(in srgb, var(--bc, var(--line-3)) 45%, transparent); stroke: var(--bc, var(--line-3)); stroke-width: 1.2; }
-.veh-part.b-none { fill: var(--glass-2); }
-.veh-part.veh-floor { fill: none; stroke-width: 3; }
-.veh-port { fill: var(--bc, var(--line-3)); stroke: var(--bg-1); stroke-width: 1.5; }
-.veh-part.is-old, .veh-pack.is-stale { opacity: 0.55; filter: saturate(0.35); }
-.veh-b { fill: var(--pk-fill); stroke: none; }
-.veh-mod { fill: none; stroke: var(--line-2); stroke-width: 0.8; }
-.veh-cells { pointer-events: none; }
-.veh-cell { fill: none; stroke: color-mix(in srgb, var(--text) 20%, transparent); stroke-width: 0.5; }
-.veh-packnote { margin: round(0.375rem, var(--e)) 0 0; }
-.veh-b.is-empty { fill: none; stroke: var(--line-2); stroke-width: 0.8; stroke-dasharray: 2 2; }
-.veh-out { fill: none; pointer-events: none; }
-.veh-out.is-min { stroke: var(--snow); }
-.veh-out.is-max { stroke: var(--danger); }
-.veh-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, round(15rem, var(--e))), 1fr)); gap: var(--gap) round(1.5rem, var(--e)); padding-top: round(0.875rem, var(--e)); border-top: 1px solid var(--line); }
-.veh-grp { min-width: 0; }
-.veh-grp-title { margin: 0 0 round(0.25rem, var(--e)); font-size: max(0.75rem, var(--fs-floor)); font-weight: 600; color: var(--text-2); }
-.veh-grp dl { margin: 0; }
-.veh-row { display: flex; justify-content: space-between; align-items: baseline; gap: round(0.75rem, var(--e)); min-width: 0; padding: round(0.25rem, var(--e)) 0; border-bottom: 1px solid var(--line); font-size: max(0.8125rem, var(--fs-floor)); }
-.veh-row dt { flex: none; color: var(--text); }
-.veh-row dd { margin: 0; min-width: 0; text-align: right; color: var(--text-2); overflow-wrap: anywhere; }
-.veh .temp-note, .veh .setpoints { margin-top: round(0.75rem, var(--e)); }
-.veh .setpoints { padding-top: 0; border-top: 0; }
-.veh-legend { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.375rem, var(--e)) round(1rem, var(--e)); margin-top: round(0.875rem, var(--e)); font-size: max(0.78125rem, var(--fs-floor)); color: var(--text-2); }
-.veh-key { display: inline-flex; flex-wrap: wrap; align-items: center; gap: round(0.375rem, var(--e)); }
-.veh-ramp { display: inline-block; width: round(5.5rem, var(--e)); height: round(0.5rem, var(--e)); border-radius: 99px; box-shadow: inset 0 0 0 1px var(--line);
-  background: linear-gradient(90deg, color-mix(in oklab, var(--snow) 55%, var(--glass-2)), var(--glass-2), color-mix(in oklab, var(--danger) 55%, var(--glass-2))); }
-.veh-brake, .veh-unsent { margin: round(0.375rem, var(--e)) 0 0; }
-/* The drawn car is painted in the car's colour (--veh-paint, with --veh-ink to read on it: pages/car-paint.js); the glass and
-   the mirrors are tints of the two, so they show on white paint and on black. */
-.veh-car.is-painted .veh-body { fill: var(--veh-paint, #b8bcc0); }
-.veh-car.is-painted .veh-mirror { fill: color-mix(in srgb, var(--veh-paint, #b8bcc0) 78%, var(--veh-ink, #16181b)); }
-.veh-car.is-painted .veh-glass { fill: color-mix(in srgb, var(--veh-ink, #16181b) 22%, var(--veh-paint, #b8bcc0)); }
-.veh-car.is-painted .veh-end { fill: var(--veh-ink, #16181b); }
-/* The car's own picture (pages/car-picture.js) fills the frame; the parts are drawn over it: the wheels as rings (the picture's
-   own wheels show through), the motors as solid pills so their figures read on any picture, the axles with a halo. */
-.veh-pic { overflow: hidden; }
-.veh-car.has-picture .veh-wheel { fill: none; stroke-width: 2.4; }
-.veh-car.has-picture .veh-motor, .veh-car.is-painted .veh-motor { fill: color-mix(in srgb, var(--bc, var(--line-3)) 45%, var(--bg-1)); }
-.veh-car.has-picture .veh-axle { stroke: var(--bg-1); filter: drop-shadow(0 0 1px var(--line-3)); }
-.veh-picnote { margin: round(0.375rem, var(--e)) 0 0; }
-/* phone: the drawing across the top, the left parts and the right parts side by side under it, all left aligned */
-@container page (max-width: 36rem) {
-  .veh-stage { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: round(1rem, var(--e)) round(1rem, var(--e)); }
-  .veh-car { grid-column: 1 / -1; grid-row: 1; }
-  .veh-pins--l { grid-column: 1; grid-row: 2; align-self: start; }
-  .veh-pins--r { grid-column: 2; grid-row: 2; align-self: start; }
-  .veh-pin--l { align-items: flex-start; text-align: left; }
-}

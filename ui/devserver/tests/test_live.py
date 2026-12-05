@@ -470,7 +470,7 @@ class CanExtras(unittest.TestCase):
         self.assertIsNone(o["battery_inlet_c"])
         self.assertEqual(o["rear_motor_c"]["value"], 40.0)
         self.assertEqual(o["battery_c"]["value"], 12.0, "not a CAN-only reading")
-        # the Vehicle view's readings follow the same rule
+        # the Temperatures card's drive unit readings follow the same rule
         self.assertIsNone(o["rear_magnet_c"])
         self.assertIsNone(o["setpoint_left_c"])
         self.assertEqual(o["charge_pin2_c"]["value"], 20.0)
@@ -631,7 +631,7 @@ class BrickScenes(unittest.TestCase):
 
 
 class VehicleScenes(unittest.TestCase):
-    """--now-scene: what each scene does to c1's readings of the Vehicle view."""
+    """--now-scene: what each scene does to c1's readings of the Overview's Temperatures and Tyres cards."""
 
     def now(self, scene):
         from .helpers import Running

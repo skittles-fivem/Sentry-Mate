@@ -29,7 +29,7 @@ import { dateTime, date, time, ago, agoEl, tzName, carMeta, statePill } from '..
 import { deviceText, deviceWords, renameKeyButton } from './can-key-name.js';
 import { deviceName } from '../shared/devices.js';
 import { askPassword } from './settings-server-move.js';
-import { carThumb, pictureUrl, forgetPicture } from './car-picture.js';
+import { carThumb, pictureUrl } from './car-picture.js';
 import { readPicture, openFit, PictureError, cropText } from './car-picture-fit.js';
 import { paintOf, paintWords } from './car-paint.js';
 
@@ -511,14 +511,14 @@ async function mountCar(ctx) {
       h('div', { class: 'row' }, h('button', { class: 'btn btn--sm', type: 'button', onclick: once(async () => { if (!late()) await patchCar({ sold: true, sold_date: day.input.value || null }, 'Sold', day); }) }, icon('flag', 'ico--sm'), 'Mark as sold')));
   }
 
-  /* ---- Picture and colour: the car's own top-down picture (shown by the Overview's Vehicle view in place of the drawn car) and the
-     drawn car's colour. A change of the picture is a change of the car (its version), so it goes through the same queue. */
+  /* ---- Picture and colour: the car's own top-down picture and the drawn car's colour, kept with the car (the Overview's Vehicle
+     view that showed them was taken off, so they show here only). A change of the picture is a change of the car (its version),
+     so it goes through the same queue. */
   function patchPicture(call, done) {
     return serial('car', async () => {
       try {
         S.car = await call(S.car.version);
         invalidate('cars');
-        forgetPicture(cid);
         if (ctx.car) Object.assign(ctx.car, { picture: S.car.picture, config: S.car.config });
         carChanged(S.car);
         flash(done);
@@ -557,7 +557,7 @@ async function mountCar(ctx) {
   }
 
   async function removePicture() {
-    if (!(await confirmDialog('The Vehicle view shows the drawn car again. The picture is deleted from the server.', { title: 'Remove the picture?', ok: 'Remove', danger: true }))) return;
+    if (!(await confirmDialog('The drawn car is shown here again. The picture is deleted from the server.', { title: 'Remove the picture?', ok: 'Remove', danger: true }))) return;
     const r = await patchPicture((version) => ctx.api.del(`cars/${enc(cid)}/picture`, { params: { version } }), 'Picture removed.');
     if (!r.ok) flash(`Could not remove the picture: ${r.words}`, { kind: 'error' });
   }
@@ -572,7 +572,7 @@ async function mountCar(ctx) {
     file.addEventListener('change', async () => { const f = file.files?.[0]; file.value = ''; if (f) await choosePicture(f); });
     return h('div', { class: 'pic-row' }, thumb,
       h('div', { class: 'pic-side' },
-        h('p', { class: 'pic-state' }, pic ? `A picture of ${pic.width} by ${pic.height} pixels, set ${ago(pic.updated_ms)}.` : 'No picture: the Vehicle view shows the drawn car, painted in the car’s colour.'),
+        h('p', { class: 'pic-state' }, pic ? `A picture of ${pic.width} by ${pic.height} pixels, set ${ago(pic.updated_ms)}.` : 'No picture: the drawn car is shown, painted in the car’s colour.'),
         h('div', { class: 'row pic-buttons' }, file,
           h('button', { class: 'btn btn--sm', type: 'button', onclick: () => file.click() }, icon('upload', 'ico--sm'), pic ? 'Choose another picture…' : 'Choose picture…'),
           pic ? h('button', { class: 'btn btn--sm', type: 'button', onclick: once(adjustPicture) }, 'Adjust fit…') : null,
@@ -592,8 +592,8 @@ async function mountCar(ctx) {
 
   function paintLook() {
     const c = car();
-    replace(slots.look, panel({ title: 'Picture and colour', icon: 'car', side: h('span', { class: 'faint' }, 'The Overview’s Vehicle view') },
-      setting('Top-down picture', 'Shown in the Vehicle view in place of the drawn car, with every reading drawn over it: the tyres, the motors, the battery’s bricks and the charge port.', pictureControl(c)),
+    replace(slots.look, panel({ title: 'Picture and colour', icon: 'car', side: h('span', { class: 'faint' }, 'Kept with the car') },
+      setting('Top-down picture', 'A picture of the car from above, fitted to the drawing’s outlines: the tyres, the motors, the pack and the charge port. The Overview no longer draws the car, so it shows here only.', pictureControl(c)),
       setting('Body colour', 'The colour of the drawn car, for a car with no picture. Until you choose one it follows the paint the car reports, else it is silver.', colourControl(c))));
   }
 

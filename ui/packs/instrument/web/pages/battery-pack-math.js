@@ -144,7 +144,7 @@ export function toneOf(dMv, scaleMv) {
 
 /**
  * What each brick of the pack `b` (the Now's `bricks`: `{ count, v }`) is drawn as, for every view of the pack (the
- * Battery page's Pack card, the Overview's Vehicle view): `{ stats, scale, tiles }` with `stats` as brickStats, `scale`
+ * Battery page's Pack card): `{ stats, scale, tiles }` with `stats` as brickStats, `scale`
  * as scaleOf and one tile per brick, brick 1 first: `{ n, x, dMv, side, k, min, max, empty }`. `x` is the voltage (null
  * for no reading: `empty`), `dMv` its distance from the average in mV, `side` and `k` its colour as toneOf gives it
  * (`side` null, `k` null for a brick at the average), `min` and `max` the lowest and the highest brick (only when the

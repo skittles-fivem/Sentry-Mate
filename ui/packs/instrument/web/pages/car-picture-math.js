@@ -1,15 +1,13 @@
 // The figures behind a car's top-down picture, with no page code in them: the crop box (which part of the picture the
-// Vehicle view's drawing shows), how a picture is fitted, zoomed and moved in it, and the sizes a picture may have.
+// car's 260 by 560 top-down drawing shows, the one Settings: Cars fits a picture to), how a picture is fitted, zoomed and moved in it, and the sizes a picture may have.
 // The rules are the server's (crates/engine/src/car_picture.rs) and the mock's (ui/devserver/mockapi/picture.py): a
 // box is judged the same everywhere.
 //
 // The model. The picture is `W` by `H` pixels, upright. The crop box `{ x, y, w, h }` is in fractions of it (x, y its
 // top left corner; w, h its size, 1 being the picture's own width or height) and has the drawing's shape, 13 wide to 28
-// high, in the picture's own pixels: `w * W / (h * H) = 13 / 28`. The drawing's viewBox is `0 0 260 560`, so the
-// Vehicle view puts the picture in a nested <svg> whose viewBox is the crop box in picture pixels: the box fills the
-// drawing exactly and every overlay (tyres, motors, pack, charge port) keeps its place over the picture.
-
-import { PACK_BOX } from './car-vehicle-math.js';
+// high, in the picture's own pixels: `w * W / (h * H) = 13 / 28`. The drawing's viewBox is `0 0 260 560`, so a
+// picture goes in a nested <svg> whose viewBox is the crop box in picture pixels: the box fills the drawing exactly and
+// every outline (tyres, motors, pack, charge port) keeps its place over the picture.
 
 /** The drawing's size (its viewBox is `0 0 W H`) and shape. */
 export const VIEW = Object.freeze({ w: 260, h: 560 });
@@ -31,10 +29,12 @@ export const BOUNDS = Object.freeze({ pos: 16, minSize: 0.02, maxSize: 16 });
 /** How far the page zooms, as a multiple of the whole picture in the drawing: out to half, in to eight times. */
 export const ZOOM = Object.freeze({ min: 0.5, max: 8 });
 
+/** Where the pack lies on the drawing (viewBox 0 0 260 560): under the glass roof, between the axles. */
+export const PACK_BOX = Object.freeze({ x: 60, y: 140, width: 140, height: 256 });
+
 /**
- * Where the drawing's own parts lie (viewBox 0 0 260 560), for the outline the picture is fitted against. These are
- * the figures of pages/car-vehicle.js (a test keeps them the same: the wheels, the pack's floor and the port rendered
- * there are these); the pack's box is car-vehicle-math.js's own.
+ * Where the drawing's own parts lie (viewBox 0 0 260 560), for the outline the picture is fitted against: the wheels,
+ * the axles, the motors, the pack and the charge port.
  */
 export const GEOM = Object.freeze({
   wheels: Object.freeze([

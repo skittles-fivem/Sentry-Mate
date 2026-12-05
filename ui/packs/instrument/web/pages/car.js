@@ -10,12 +10,12 @@
 import * as state from '../shared/state.js';
 import { tyreView, tyresTitle } from '../shared/tyres.js';
 import { h, svg, replace, redraw, cover, cssVar, quantity, steady } from '../shared/dom.js';
-import { format, getUnits, onUnitsChange, unitLabel, convert, rangeLabel } from '../shared/units.js';
+import { format, parts as unitParts, getUnits, onUnitsChange, unitLabel, convert, rangeLabel } from '../shared/units.js';
 import { formatTime, formatDate, formatDateTime, zoneName, buckets } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, panelLink, metric, kv, csvButton, pill } from '../core/page.js';
-import { statePill, stateLabel, ago, agoEl, when, dur, val } from '../core/fmt.js';
+import { statePill, stateLabel, ago, agoEl, when, dur, val, TYRES } from '../core/fmt.js';
 import { timelineRow } from './timeline.js';
 import { createMap, carMarker, addRoute, padClear, mapFallback } from '../core/map.js';
 import { SPOT_ZOOM } from '../shared/maptiles.js';
@@ -29,11 +29,8 @@ import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
 import { srcMark, srcText, inputsLine } from '../core/source.js';
 import { dataNote } from '../shared/teslafi-data.js';
 import { vehicleInfoPanel } from './vehicle-info.js';
-import { batteryRange, coldSpell, COLD, COLD_BUCKET_MS, COLD_LOOKBACK_MS } from './battery-temp.js';
-import { vehicleView } from './car-vehicle.js';
-import { pictureFor, pictureState, retryPicture } from './car-picture.js';
-import { paintOf } from './car-paint.js';
-import { setpointOf } from './car-vehicle-math.js';
+import { batteryRange, batteryHigh, coldSpell, snowVariant, COLD, COLD_BUCKET_MS, COLD_LOOKBACK_MS, BATTERY_RANGE, SUPERCHARGE_BAND } from './battery-temp.js';
+import { setpointOf, driveUnits, chargePins } from './car-temps-math.js';
 import { wallNowBlock } from './wall-connector-live.js';
 import { bannerWords } from './health-test-words.js';
 import { historyRows, trailDriveId } from './provisional.js';
@@ -215,10 +212,6 @@ export async function prefetch(ctx) {
 export async function mount(ctx) {
   const { car, tz } = ctx;
   const cid = car.id;
-  // a picture that failed to load when this page was last open is asked for again now, once; the one function
-  // below is what every draw passes while it loads, so a slow load leaves one redraw waiting and not one per draw
-  retryPicture(cid);
-  const pictureReady = () => { if (ctx.alive()) paintLive(); };
   const root = h('div', { class: 'car-page', cover: ['shots.web-interface', 'shots.overview'] });
   replace(ctx.view, root);
 
@@ -242,20 +235,18 @@ export async function mount(ctx) {
   const mapPanel = h('section', { class: 'panel map-panel', 'aria-label': 'Where the car is', cover: ['summary.map.position', 'summary.map.attribution', 'summary.map.zoom'] },
     mapEl, h('div', { class: 'map-overlay map-overlay--tl' }, placeCard), mapTools);
   const todaySlot = h('section', { class: 'panel today-tl', 'aria-label': "Today's timeline" });
-  const rowCar = h('div', { class: 'now-row now-row--1' });
-  const rowLive = h('div', { class: 'now-row now-row--2' });
+  const rowLive = h('div', { class: 'now-row' });
   const rowMore = h('div', { class: 'now-row now-row--3' });
   const windowSlot = h('div', { class: 'car-window' });
 
   replace(root, head, inputsSlot, liveSay, banner, htBanner,
     h('div', { class: 'now-hero' }, gaugeSlot, mapPanel, todaySlot),
-    h('div', { class: 'now-panels' }, rowCar, rowLive, rowMore),
+    h('div', { class: 'now-panels' }, rowLive, rowMore),
     windowSlot, vehicleInfoPanel(ctx));
   const wait = () => h('div', { class: 'skel skel--block', 'aria-hidden': 'true' });
   replace(head, h('div', { class: 'page-head now-head' }, h('div', { class: 'page-head-text' }, h('span', { class: 'eyebrow' }, 'Overview'), h('span', { class: 'skel skel--title', 'aria-hidden': 'true' }))));
   replace(gaugeSlot, wait());
   replace(todaySlot, wait());
-  replace(rowCar, h('section', { class: 'panel panel-pad' }, wait()));
   replace(rowLive, h('section', { class: 'panel panel-pad' }, wait()), h('section', { class: 'panel panel-pad' }, wait()));
   replace(windowSlot, h('div', { class: 'window-head' }, h('h2', { class: 'section-title' }, 'The period')), h('section', { class: 'panel panel-pad' }, wait()), h('section', { class: 'panel panel-pad' }, wait()));
 
@@ -570,8 +561,8 @@ export async function mount(ctx) {
   function paintLive() {
     const n = now, c = n.charge || {}, f = n.flags || {};
     const newest = n.at_ms;
-    // the Vehicle view's inputs (car-vehicle.js): the battery's range now (everyday, or the band it is warmed to for
-    // Supercharging) and its cold spell, the set points line that goes under the view, and the tyres as judged
+    // the Temperatures card's inputs: the battery's range now (everyday, or the band it is warmed to for
+    // Supercharging) and its cold spell, the set points line that goes under the card, and the tyres as judged
     const bc = val(n.battery_c);
     const cold = coldNow();
     const br = batteryRange({ preconditioning: val(f.battery_preconditioning) === true, dc: val(c.kind) === 'dc', batteryC: typeof bc === 'number' ? bc : null });
@@ -608,11 +599,82 @@ export async function mount(ctx) {
     const lvA = val(n.lv_battery_a);
     const lvState = lvA == null ? null : Math.abs(lvA) < 0.2 ? 'resting' : lvA > 0 ? 'charging' : 'discharging';
     const lvDcdc = val(n.lv_dcdc_a);
-    // the Vehicle view: the temperatures, the tyres and the drive units, drawn on the car (the drive units' power
-    // while driving, `live`, is beside each motor)
-    // (the car's own picture loads once, here, when this view is first drawn; each draw reads what has loaded)
-    const vehiclePanel = vehicleView(n, { car, cid, tz, newest, aged, live, cold, br, link: (page) => ctx.link(page), nowMs: ctx.api.now(), tyre: tv, tyreTitle: tyresTitle(n) || null, climateLine,
-      picture: pictureFor(car, pictureReady), pictureState: pictureState(car), paint: paintOf(car) });
+    // temperatures: one plain scale (0-60 °C, longer to fit a hotter reading), the normal ranges shaded (the battery's:
+    // cold in blue, everyday, and the band it is warmed to for Supercharging), then the parts only the car's CAN bus
+    // gives (each drive unit, the coolant, the charge port's pins: a row only where the car sent a reading), set points
+    const scale = (cv, bands) => {
+      const p = (x) => clamp(((x - 0) / br.max) * 100, 0, 100);
+      return h('span', { class: 'temp-scale', 'aria-hidden': 'true' },
+        ...(bands || []).map(([lo, hi, kind]) => h('i', { class: ['temp-band', kind && `temp-band--${kind}`], vars: { '--x': `${p(lo).toFixed(1)}%`, '--w': `${(p(hi) - p(lo)).toFixed(1)}%` } })),
+        cv != null ? h('i', { class: 'temp-tick', vars: { '--x': `${p(cv).toFixed(1)}%` } }) : null);
+    };
+    // the battery's bands (cold, everyday, Supercharging)
+    const batteryBands = [[0, COLD.on_c, 'cold'], BATTERY_RANGE.normal.band, [...SUPERCHARGE_BAND, 'super']];
+    // "24 / 23 / 25 °C": the unit once, after the last number
+    const degrees = (xs) => { const ps = xs.map((x) => unitParts(x, 'temperature', { digits: 0 })); const u = ps[ps.length - 1]; return `${ps.map((p) => p.number).join(' / ')}${u.sep ?? ' '}${u.unit}`; };
+    const units = driveUnits(n, live);
+    const pins = chargePins(n);
+    const pt = val(n.powertrain_inlet_c);
+    const temps = panel({ title: 'Temperatures', icon: 'thermo', side: h('span', { class: 'faint' }, agoEl(newest, tz)) },
+      h('div', { class: 'temp-rows' },
+        [['Outside', n.outside_c, null, ['summary.stat.outside_temp', 'overview.stat.outside_temp']],
+          ['Cabin', n.cabin_c, [[18, 24]], ['summary.stat.inside_temp', 'overview.stat.inside_temp']],
+          ['Battery', n.battery_c, batteryBands, null]].map(([l, pair, band, cv]) => {
+          const battery = l === 'Battery';
+          const high = battery && batteryHigh(val(pair), br);
+          // the snowflake while the battery is cold (only beside its temperature: never on the gauge)
+          const snow = battery && cold.cold && val(pair) != null ? h('span', { class: `temp-snow temp-snow--${snowVariant(cid, cold.startMs)}`, role: 'img',
+            title: cold.estimated ? 'Battery cold (estimated from its temperature): some energy and regen are limited until it warms' : 'Battery cold: some energy and regen are limited until it warms',
+            'aria-label': cold.estimated ? 'Battery cold (estimated)' : 'Battery cold' }, icon(`snow-${snowVariant(cid, cold.startMs)}`, 'ico--sm')) : null;
+          // (the snowflake ends the label's cell, so it sits right before the reading and never pushes it out)
+          const row = h('div', { class: ['temp-row', high && 'is-high'] }, h('span', { class: ['temp-label', snow && 'temp-label--snow'] }, l, snow),
+            h('span', { class: 'temp-val', title: high ? `Above the normal range${br.reason ? ` while ${br.reason}` : ''}` : null }, aged(pair, quantity(val(pair), 'temperature', { why: val(pair) == null ? (l === 'Cabin' ? 'Not sent by this car' : 'No reading') : null }), newest)), scale(val(pair), band));
+          if (cv) cover(row, cv);
+          return row;
+        })),
+      h('div', { class: 'temp-axis', 'aria-hidden': 'true' }, h('span', null, format(0, 'temperature', { digits: 0 })), h('span', { class: 'temp-axis-keys' }, h('span', { class: 'temp-axis-key temp-axis-key--cold' }, h('i'), 'cold'), h('span', { class: 'temp-axis-key' }, h('i'), 'normal'), h('span', { class: 'temp-axis-key temp-axis-key--super' }, h('i'), 'Supercharging')), h('span', null, format(br.max, 'temperature', { digits: 0 }))),
+      br.reason ? h('p', { class: 'temp-note' }, `While ${br.reason}, ${format(br.band[0], 'temperature', { digits: 0 })} to ${format(br.band[1], 'temperature', { digits: 0 })} is normal for the battery.`) : null,
+      units.length || pt != null || pins ? h('div', { class: 'temp-parts' }, kv([
+        // each drive unit: its stator, and its rotor magnet and inverter where the car sends them; its power while driving
+        ...units.map((u) => [u.label, aged(u.pair, h('span', { class: 'kv-pieces' }, h('span', null, format(u.stator, 'temperature', { digits: 0 })),
+          [['magnet', u.magnet], ['inverter', u.inverter]].filter(([, x]) => x != null).flatMap(([w, x]) => [h('span', { class: 'faint kv-sep' }, ' · '), h('span', { class: 'faint' }, `${w} ${format(x, 'temperature', { digits: 0 })}`)]),
+          u.kw != null ? [h('span', { class: 'faint kv-sep' }, ' · '), h('span', { class: 'faint' }, format(u.kw, 'power'))] : null), newest),
+        { title: 'The motor’s stator, rotor magnet and inverter, as the car sends them' }]),
+        pt == null ? null : ['Coolant', aged(n.powertrain_inlet_c, format(pt, 'temperature', { digits: 0 }), newest), { title: 'The coolant at the drive unit’s inlet' }],
+        // the charge port's pins: sent while the car charges or its port door is open
+        pins ? ['Charge port pins', aged(pins.pair, degrees(pins.values), newest), { title: 'The charge port’s pin temperatures, as the car sends them while it charges or its port door is open' }] : null,
+      ])) : null,
+      climateLine);
+
+    // tyres: all four at all times, with the recommended pressure (the car's, typed, or the door placard's).
+    // Flagged at 10 % under it, as the server judges: a cold morning takes a few percent off every tyre, a slow
+    // leak goes well past that (a TPMS warning starts at about 20 to 25 % under). Each tyre's temperature under its
+    // pressure where the car sends one. Until the sensors are known to sit on their wheels they are named by the car's
+    // own slots ("Sensor 1" to "Sensor 4") and no wheel of the drawing is marked
+    const tyres = tv.kpa;
+    const byWheel = tv.mapped || tyres.every((p) => p == null);
+    const tyre = ([, label], i, right) => {
+      const v = tyres[i];
+      const isLow = tv.low[i] === true;
+      const tc = val(n.tyres_c?.[i]);
+      return h('div', { class: ['tire', right && 'tire--r', isLow && 'is-low'] },
+        h('span', { class: 'tire-pos' }, byWheel ? label : `Sensor ${i + 1}`),
+        h('span', { class: 'tire-val' }, aged(n.tyres_kpa?.[i], quantity(v, 'pressure', { why: v == null ? 'No reading' : null }), newest)),
+        typeof tc === 'number' ? h('span', { class: 'tire-temp' }, aged(n.tyres_c[i], format(tc, 'temperature', { digits: 0 }), newest)) : null,
+        isLow ? h('span', { class: 'tire-note' }, `${format(tv.against[i] - v, 'pressure')} under`) : null);
+    };
+    const wheel = (i) => (byWheel && tv.low[i] === true ? 'wheel is-low' : 'wheel');
+    const tyrePanel = panel({ title: 'Tyres', icon: 'tire', cover: 'summary.flag.tire_pressure_warning', side: h('span', { class: 'faint' }, agoEl(at(n.tyres_kpa?.[0]) ?? newest, tz)) },
+      h('div', { class: 'tires', title: tyresTitle(n) || null },
+        tyre(TYRES[0], 0, false),
+        svg('svg', { class: 'car-top', viewBox: '0 0 64 118', 'aria-hidden': 'true', focusable: 'false' },
+          svg('rect', { class: wheel(0), x: 2, y: 17, width: 9, height: 22, rx: 3 }), svg('rect', { class: wheel(1), x: 53, y: 17, width: 9, height: 22, rx: 3 }),
+          svg('rect', { class: wheel(2), x: 2, y: 79, width: 9, height: 22, rx: 3 }), svg('rect', { class: wheel(3), x: 53, y: 79, width: 9, height: 22, rx: 3 }),
+          svg('rect', { class: 'body', x: 9, y: 3, width: 46, height: 112, rx: 19 }),
+          svg('path', { class: 'glass', d: 'M15.5 36 Q32 28 48.5 36 L45.5 52 Q32 48 18.5 52 Z' }),
+          svg('path', { class: 'glass', d: 'M18.5 86 Q32 90 45.5 86 L47.5 98 Q32 103 16.5 98 Z' })),
+        tyre(TYRES[1], 1, true), tyre(TYRES[2], 2, false), tyre(TYRES[3], 3, true)));
+
     const vehicle = panel({ title: 'Car status', icon: 'car', cover: 'nr.dash.panel.car-status' },
       kv([
         // (a value the car has never sent is left out: no bare dash)
@@ -766,8 +828,7 @@ export async function mount(ctx) {
     // the Wall Connector's live part only while this car is plugged in or charging (the server says the same)
     plugged || charging ? wallNowBlock(n.wall_connector) : null);
 
-    redraw(rowCar, vehiclePanel);
-    redraw(rowLive, vehicle, why);
+    redraw(rowLive, temps, tyrePanel, vehicle, why);
     redraw(rowMore, chargePanel, flags, offPanel);
   }
 

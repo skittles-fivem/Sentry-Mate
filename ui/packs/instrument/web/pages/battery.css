@@ -219,7 +219,7 @@
   background-color: var(--pk-fill); box-shadow: inset 0 0 0 1px var(--line); color: var(--text);
   font-size: max(0.6875rem, var(--fs-floor)); font-variant-numeric: tabular-nums; line-height: 1; user-select: none; cursor: default;
 }
-/* (--pk-fill of a lowest, highest or empty brick is in app.css, shared with the Overview's Vehicle view) */
+/* (--pk-fill of a lowest, highest or empty brick is in app.css) */
 /* a brick of round cells shows them as a light texture: one repeating gradient, not a node per cell (a prismatic LFP slab is plain) */
 .pk-pack[data-cells="round"] .pk-b {
   --pk-ring: color-mix(in srgb, var(--text) 17%, transparent);

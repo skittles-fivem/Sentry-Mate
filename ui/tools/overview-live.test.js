@@ -132,8 +132,8 @@ test('the Stream Deck route answers a waiting request as soon as the car has new
   }
 });
 
-// Before the page's own scripts: when each `now` event of car c1 came, and each change of the Vehicle view's rear motor
-// line (its stator, magnet and inverter, and its power while driving, which moves with every `now`).
+// Before the page's own scripts: when each `now` event of car c1 came, and each change of the Temperatures card's Rear
+// motor row (its stator, magnet and inverter, and its power while driving, which moves with every `now`).
 function instrumentVehicle() {
   window.__nows = [];
   window.__vehicle = [];
@@ -148,8 +148,8 @@ function instrumentVehicle() {
   };
   let last = null;
   const read = () => {
-    const el = document.querySelector('.veh .veh-pin[data-part="rear-motor"] .veh-pin-detail');
-    const text = el ? el.textContent : null;
+    const row = [...document.querySelectorAll('.temp-parts .kv-row')].find((r) => r.querySelector('dt')?.textContent.trim() === 'Rear motor');
+    const text = row ? row.querySelector('dd').textContent : null;
     if (text !== last) { last = text; window.__vehicle.push({ at: performance.now(), text }); }
     requestAnimationFrame(read);
   };
@@ -157,7 +157,7 @@ function instrumentVehicle() {
 }
 
 for (const [label, viewport] of [['desktop', { width: 1440, height: 900 }], ['phone', { width: 390, height: 844 }]]) {
-  test(`${label}: the Vehicle view follows a now delta within a second`, { skip: !playwright && 'Playwright is not installed', timeout: 120000 }, async () => {
+  test(`${label}: the Temperatures card's Rear motor row follows a now delta within a second`, { skip: !playwright && 'Playwright is not installed', timeout: 120000 }, async () => {
     const browser = await playwright.chromium.launch();
     const server = await devServer(['--sse-interval-ms', '500']);
     try {
@@ -170,7 +170,7 @@ for (const [label, viewport] of [['desktop', { width: 1440, height: 900 }], ['ph
       page.on('request', (r) => { if (r.resourceType() === 'document') documents++; });
       await page.goto(`${server.origin}/cars/c1`);
       await page.waitForFunction(() => !!document.documentElement.dataset.ready, null, { timeout: 30000 });
-      // the drive units' line changes as the car drives: four different lines on the page without a reload
+      // the Rear motor row changes as the car drives: four different lines on the page without a reload
       await page.waitForFunction(() => window.__vehicle.filter((x) => x.text).length >= 4, null, { timeout: 30000 });
       const r = await page.evaluate(() => {
         const nows = window.__nows;
@@ -180,7 +180,7 @@ for (const [label, viewport] of [['desktop', { width: 1440, height: 900 }], ['ph
           return before.length ? Math.round(x.at - before[before.length - 1]) : null;
         });
       });
-      console.log(`${label}: now event to the Vehicle view's drive unit line changed (ms): ${JSON.stringify(r)}`);
+      console.log(`${label}: now event to the Temperatures card's Rear motor row changed (ms): ${JSON.stringify(r)}`);
       assert.ok(r.length >= 3 && r.every((ms) => ms != null && ms <= 1100), `${label}: changed after a now (ms): ${JSON.stringify(r)}`);
       assert.equal(documents, 1, `${label}: never loaded again`);
       assert.deepEqual(errors, []);

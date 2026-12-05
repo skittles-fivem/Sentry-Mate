@@ -5,8 +5,8 @@ car-picture-math.js), the made-up placeholder picture the seeded car has, and th
 
 The placeholder is drawn here, pixel row by pixel row, with the standard library alone: a made-up blue car seen from
 above on a light background with a made-up phone's status bar over it. Nothing of any maker's artwork is in it. Its
-wheels, glass and body lie where the Vehicle view's drawing puts its own under the crop box the seeded car has, so the
-readings drawn over it line up.
+wheels, glass and body lie where the drawn car of Settings: Cars puts its own under the crop box the seeded car has, so
+the outlines of its fit dialog line up.
 """
 
 from __future__ import annotations
@@ -300,7 +300,7 @@ PLACEHOLDER_ETAG = "p" + hashlib.sha256(b"sentry-mate dev server placeholder pic
 _BG, _BAR, _INK = (233, 236, 239), (207, 212, 218), (80, 86, 94)
 _BODY, _EDGE, _GLASS, _ROOF = (59, 106, 168), (40, 78, 128), (168, 196, 228), (120, 156, 200)
 _WHEEL, _MIRROR, _LIGHT, _HOME = (28, 30, 34), (46, 86, 140), (240, 240, 200), (138, 144, 151)
-_WHEELS = ((26, 70), (212, 70), (26, 402), (212, 402))  # the Vehicle view's wheels: x, y; 22 wide, 58 high
+_WHEELS = ((26, 70), (212, 70), (26, 402), (212, 402))  # the drawing's wheels (car-picture-math.js GEOM): x, y; 22 wide, 58 high
 
 
 def _png_bytes(width, height, raw):

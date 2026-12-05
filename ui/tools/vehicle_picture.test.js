@@ -1,15 +1,11 @@
 // A car's top-down picture and body colour in Chromium on the dev API server:
-//   - the Overview's Vehicle view puts the picture in a nested <svg> whose viewBox is the crop box, under the wheels, the
-//     motors, the pack and the charge port (which keep the places the drawing gives them: a drift guard against the figures
-//     of pages/car-picture-math.js), and the drawn body is gone; a car with none keeps the drawn car painted in its reported
-//     paint, or the colour an admin chose; a picture that cannot be loaded leaves the drawn car and says so; the picture is
-//     asked for only once the Vehicle view is drawn (never on the fleet page);
+//   - the Overview draws no car (its Vehicle view was taken off) and asks for no picture, on the fleet page or for a car
+//     that has one;
 //   - Settings: Cars, "Picture and colour": an admin chooses a picture (re-saved in the browser, PUT with its crop), adjusts
 //     its fit by keyboard and buttons (PATCH), removes it (DELETE) and sets the body colour (PATCH config); a watch account
 //     sees the thumbnail and no controls;
 //   - the fit dialog on a 390 by 844 phone keeps its tools and status line in view, and a failed Save says why there; two
-//     presses of R on a server picture turn it twice;
-//   - no horizontal overflow at 390 and 1440 px, light and dark.
+//     presses of R on a server picture turn it twice.
 // SHOTS=<folder> also saves screenshots.
 // Run: node --test ui/tools/vehicle_picture.test.js. Skipped when Playwright is not installed.
 'use strict';
@@ -93,149 +89,23 @@ async function open(browser, origin, url, { viewport = { width: 1440, height: 90
 const ready = (page, id) => page.waitForFunction((x) => document.documentElement.dataset.ready === x, id, { timeout: 30000 });
 const shot = async (page, name) => { if (SHOTS) await page.screenshot({ path: path.join(SHOTS, `${name}.png`), animations: 'disabled', caret: 'hide' }); };
 
-// the drawing of the Overview's Vehicle view: what is in it, and where
-function drawing() {
-  const root = document.querySelector('.panel.veh svg.veh-car');
-  if (!root) return null;
-  const box = (el) => (el ? ['x', 'y', 'width', 'height'].map((k) => Number(el.getAttribute(k))) : null);
-  const rects = (sel) => [...root.querySelectorAll(sel)].map(box);
-  const pic = root.querySelector('svg.veh-pic');
-  const first = root.firstElementChild;
-  return {
-    classes: root.getAttribute('class'),
-    paint: root.style.getPropertyValue('--veh-paint'),
-    ink: root.style.getPropertyValue('--veh-ink'),
-    hasBody: !!root.querySelector('.veh-body'),
-    glass: root.querySelectorAll('.veh-glass').length,
-    ends: [...root.querySelectorAll('.veh-end')].map((t) => t.textContent),
-    pic: pic ? { viewBox: pic.getAttribute('viewBox'), par: pic.getAttribute('preserveAspectRatio'), box: box(pic), href: pic.querySelector('image')?.getAttribute('href'), image: box(pic.querySelector('image')), first: first === pic } : null,
-    wheels: [...root.querySelectorAll('.veh-wheel')].map((r) => [...box(r), r.parentElement === root]),
-    floor: box(root.querySelector('.veh-floor')),
-    port: root.querySelector('.veh-port') ? ['cx', 'cy', 'r'].map((k) => Number(root.querySelector('.veh-port').getAttribute(k))) : null,
-    motors: rects('.veh-motor'),
-    note: document.querySelector('.panel.veh .veh-picnote')?.textContent.replace(/\s+/g, ' ').trim() ?? null,
-    overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
-  };
-}
-
-test('the Vehicle view lays the picture under the parts, and the drawn car takes the car\'s colour', { skip, timeout: 240000 }, async () => {
+test('the Overview draws no car and asks for no picture, on the fleet page or a car with one', { skip, timeout: 180000 }, async () => {
   const browser = await playwright.chromium.launch();
   const server = await devServer();
   try {
-    // the fleet page never asks for a picture
     const fleet = await open(browser, server.origin, '/');
     await ready(fleet.page, 'fleet');
     await fleet.page.waitForTimeout(500);
     assert.deepEqual(fleet.seen.requests, [], 'no picture is loaded for a list of cars');
     await fleet.context.close();
-
-    // c2: the picture is in
+    // c2 has a picture: its Overview has the Temperatures and Tyres cards, no drawn car and no picture asked for
     const c2 = await open(browser, server.origin, '/cars/c2');
     await ready(c2.page, 'car');
-    await c2.page.waitForSelector('.panel.veh svg.veh-car.has-picture svg.veh-pic image', { timeout: 20000 });
-    const d = await c2.page.evaluate(drawing);
-    assert.equal(d.classes, 'veh-car has-picture');
-    assert.equal(d.hasBody, false, 'the drawn body is gone');
-    assert.equal(d.glass, 0);
-    assert.deepEqual(d.ends, []);
-    assert.ok(d.pic.first, 'the picture is the first thing in the drawing, under every part');
-    assert.deepEqual(d.pic.box, [0, 0, 260, 560]);
-    assert.equal(d.pic.par, 'none');
-    // the made-up picture is 390 by 844 with the whole picture as its crop box (the dev server's seeded one)
-    const [vx, vy, vw, vh] = d.pic.viewBox.split(' ').map(Number);
-    assert.ok(Math.abs(vw / vh - 260 / 560) < 0.001, d.pic.viewBox);
-    assert.ok(vx <= 0 && vx + vw >= 390 && Math.abs(vy) < 0.01 && Math.abs(vh - 844) < 0.01, d.pic.viewBox);
-    assert.deepEqual(d.pic.image, [0, 0, 390, 844]);
-    assert.match(d.pic.href, /^\/api\/v1\/cars\/c2\/picture\?v=p[0-9a-f]{16}$/);
-    // the parts keep the places the drawing gives them (the figures of car-picture-math.js's GEOM)
-    assert.deepEqual(d.wheels.map((w) => w.slice(0, 4)), [[26, 70, 22, 58], [212, 70, 22, 58], [26, 402, 22, 58], [212, 402, 22, 58]]);
-    assert.ok(d.wheels.every((w) => w[4]), 'the wheels are drawn over the picture, in the drawing itself');
-    assert.deepEqual(d.floor, [60, 140, 140, 256]);
-    assert.deepEqual(d.motors, [[100, 80, 60, 38], [92, 410, 76, 44]]);
-    assert.match(d.note, /^The car’s own picture, set on Settings: Cars/);
-    assert.equal(d.overflow, false);
-    // the image was asked for once, by its etag's address; the live redraws do not ask again
-    await c2.page.waitForTimeout(2500);
-    const asked = c2.seen.requests.filter((r) => r.startsWith('GET /api/v1/cars/c2/picture'));
-    assert.ok(asked.length >= 1 && asked.length <= 2, `a picture asked for ${asked.length} times: ${asked}`);
-    assert.ok(asked.every((r) => /\?v=p[0-9a-f]{16}$/.test(r)), asked.join());
-    assert.deepEqual(c2.seen.errors, []);
-    await shot(c2.page, 'vehicle-picture-desktop');
-    await c2.context.close();
-
-    // c1: no picture: the drawn car in its reported paint (Stealth Grey, the car's own word)
-    const c1 = await open(browser, server.origin, '/cars/c1');
-    await ready(c1.page, 'car');
-    await c1.page.waitForSelector('.panel.veh svg.veh-car', { timeout: 20000 });
-    const a = await c1.page.evaluate(drawing);
-    assert.equal(a.classes, 'veh-car is-painted');
-    assert.equal(a.hasBody, true);
-    assert.equal(a.glass, 3);
-    assert.equal(a.paint, '#4a4d52');
-    assert.equal(a.ink, '#f2f3f5');
-    assert.equal(a.pic, null);
-    assert.equal(a.note, null);
-    assert.deepEqual(c1.seen.requests, [], 'a car with no picture asks for none');
-    await shot(c1.page, 'vehicle-painted-desktop');
-    await c1.context.close();
-
-    // c3: an admin's colour wins over the paint the car reports (Midnight Silver)
-    const c3 = await open(browser, server.origin, '/cars/c3');
-    await ready(c3.page, 'car');
-    await c3.page.waitForSelector('.panel.veh svg.veh-car', { timeout: 20000 });
-    const b = await c3.page.evaluate(drawing);
-    assert.equal(b.paint, '#2e6b4f');
-    assert.equal(b.ink, '#f2f3f5');
-    assert.equal(b.classes, 'veh-car is-painted');
-    await c3.context.close();
-  } finally {
-    await browser.close();
-    await server.stop();
-  }
-});
-
-test('a picture that cannot be loaded leaves the drawn car and says so', { skip, timeout: 180000 }, async () => {
-  const browser = await playwright.chromium.launch();
-  // live values are pushed only every ten minutes, so the page is not drawn again by anything but the failure itself
-  const server = await devServer(['--car-pictures', 'broken', '--sse-interval-ms', '600000']);
-  try {
-    const c2 = await open(browser, server.origin, '/cars/c2');
-    await ready(c2.page, 'car');
-    await c2.page.waitForSelector('.panel.veh .veh-picnote', { timeout: 20000 });
-    const d = await c2.page.evaluate(drawing);
-    assert.equal(d.classes, 'veh-car is-painted');
-    assert.equal(d.hasBody, true);
-    assert.equal(d.pic, null);
-    assert.match(d.note, /^The car’s picture could not be loaded, so the drawn car is shown\./);
-    // asked for once and not again until its etag changes
-    await c2.page.waitForTimeout(2500);
-    assert.equal(c2.seen.requests.filter((r) => r.startsWith('GET')).length, 1, c2.seen.requests.join());
-    await shot(c2.page, 'vehicle-picture-failed');
-    // one failure is not for the session: leaving the page inside the app and coming back asks again
-    await c2.page.locator('a.link[title="Distance over time on Statistics"]').first().click();
-    await c2.page.waitForFunction(() => !document.querySelector('.panel.veh'), null, { timeout: 20000 });
-    await c2.page.goBack();
-    await c2.page.waitForSelector('.panel.veh .veh-picnote', { timeout: 20000 });
-    await c2.page.waitForFunction(() => document.querySelector('.panel.veh .veh-picnote')?.textContent.includes('could not be loaded'), null, { timeout: 20000 });
-    assert.equal(c2.seen.requests.filter((r) => r.startsWith('GET')).length, 2, c2.seen.requests.join());
-    await c2.context.close();
-  } finally {
-    await browser.close();
-    await server.stop();
-  }
-});
-
-test('--car-pictures none: no car has a picture or a chosen colour', { skip, timeout: 180000 }, async () => {
-  const browser = await playwright.chromium.launch();
-  const server = await devServer(['--car-pictures', 'none']);
-  try {
-    const c2 = await open(browser, server.origin, '/cars/c2');
-    await ready(c2.page, 'car');
-    await c2.page.waitForSelector('.panel.veh svg.veh-car', { timeout: 20000 });
-    const d = await c2.page.evaluate(drawing);
-    assert.equal(d.classes, 'veh-car is-painted');
-    assert.equal(d.paint, '#eceeed', 'Pearl White, as typed for Maple');
+    await c2.page.waitForSelector('.temp-rows', { timeout: 20000 });
+    await c2.page.waitForTimeout(1500);
+    assert.equal(await c2.page.locator('.veh, svg.veh-car, svg.veh-pic').count(), 0);
     assert.deepEqual(c2.seen.requests, []);
+    assert.deepEqual(c2.seen.errors, []);
     await c2.context.close();
   } finally {
     await browser.close();
@@ -243,31 +113,6 @@ test('--car-pictures none: no car has a picture or a chosen colour', { skip, tim
   }
 });
 
-for (const [width, scheme] of [[1440, 'light'], [390, 'light'], [1440, 'dark'], [390, 'dark']]) {
-  test(`${width} px, ${scheme}: the picture and the painted car fit the page`, { skip, timeout: 180000 }, async () => {
-    const browser = await playwright.chromium.launch();
-    const server = await devServer();
-    try {
-      for (const car of ['c2', 'c1']) {
-        const o = await open(browser, server.origin, `/cars/${car}`, { viewport: { width, height: width === 390 ? 844 : 900 }, colorScheme: scheme });
-        await ready(o.page, 'car');
-        await o.page.waitForSelector(car === 'c2' ? '.panel.veh svg.veh-car.has-picture svg.veh-pic image' : '.panel.veh svg.veh-car.is-painted', { timeout: 20000 });
-        const d = await o.page.evaluate(drawing);
-        assert.equal(d.overflow, false, `${car}: horizontal overflow`);
-        const r = await o.page.evaluate(() => { const b = document.querySelector('.panel.veh svg.veh-car').getBoundingClientRect(); return { w: b.width, h: b.height, r: b.right, vw: window.innerWidth }; });
-        assert.ok(r.w > 100 && r.r <= r.vw + 1, `${car}: ${JSON.stringify(r)}`);
-        near(r.w / r.h, 260 / 560, 0.01);
-        await shot(o.page, `vehicle-${car}-${width}-${scheme}`);
-        assert.deepEqual(o.seen.errors, []);
-        await o.context.close();
-      }
-    } finally {
-      await browser.close();
-      await server.stop();
-    }
-  });
-}
-function near(a, b, eps) { assert.ok(Math.abs(a - b) <= eps, `${a} is not near ${b}`); }
 
 test('Settings: an admin chooses, adjusts and removes a picture and sets the colour; a watch account sees no controls', { skip, timeout: 300000 }, async () => {
   const browser = await playwright.chromium.launch();

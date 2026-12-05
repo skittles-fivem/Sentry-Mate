@@ -130,7 +130,7 @@ export function packCard(ctx, nowP) {
   };
   const showReadout = () => { const t = readoutText(); if (read.textContent !== t) read.textContent = t; };
 
-  // (what each tile is drawn as comes from brickTones, which the Overview's Vehicle view draws from too)
+  // (what each tile is drawn as comes from brickTones)
   function paintTiles(tones) {
     for (const tile of tones.tiles) {
       const t = built.tiles[tile.n - 1], n = tile.n;

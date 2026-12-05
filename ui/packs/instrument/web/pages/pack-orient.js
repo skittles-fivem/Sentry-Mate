@@ -1,4 +1,4 @@
-// How one car's bricks are numbered on the maps (the Battery page's Pack card, the Overview's Vehicle view): which end of
+// How one car's bricks are numbered on the maps (the Battery page's Pack card): which end of
 // a module is brick 1 and which module is number 1. Tesla does not publish either, so each car keeps its own choice in
 // this browser only (localStorage, keyed by the car's id): nothing is sent to the server and nothing is kept of any
 // other car. Storage may be off or full (a private window): then the default is used and a choice lasts until the page

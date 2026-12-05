@@ -168,7 +168,7 @@ def parse_args(argv=None) -> Config:
                     help="the cars' top-down pictures and body colours: some (the default: car c2 has a made-up picture, "
                          "car c3 a body colour of its own over the paint it reports, car c1 neither, so its drawn car is "
                          "painted in its reported paint), none (no car has either) or broken (as some, but c2's picture "
-                         "cannot be read: the Vehicle view shows the drawn car and says so) or every (as some, with the same picture on every car there is)")
+                         "cannot be read: Settings: Cars shows the drawn car) or every (as some, with the same picture on every car there is)")
     a = ap.parse_args(argv)
     if a.cars < 0 or a.cars > 5_000_000:
         ap.error("--cars must be between 0 and 5000000")

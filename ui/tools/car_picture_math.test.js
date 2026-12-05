@@ -1,12 +1,11 @@
 // The figures behind a car's top-down picture (ui/packs/instrument/web/pages/car-picture-math.js): the crop box fitted to
 // the drawing's shape, zoomed and moved, judged by the server's own rules (crates/engine/src/car_picture.rs), and the
-// drawing's own parts (GEOM) kept the same as the ones pages/car-vehicle.js draws. Needs no browser.
+// drawing's own parts (GEOM) inside its frame. Needs no browser.
 // Run: node --test ui/tools/car_picture_math.test.js
 'use strict';
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
 
@@ -153,19 +152,20 @@ test('moving the picture keeps some of it in the frame, and every move is a box 
   assert.deepEqual(clampCrop({ x: 0.1, y: 0.1, w: 0.5, h: 0.5 }), { x: 0.1, y: 0.1, w: 0.5, h: 0.5 });
 });
 
-test('the drawing\'s parts are the ones the Vehicle view draws', async () => {
-  const { GEOM, VIEW } = await load();
-  const src = fs.readFileSync(path.join(PAGES, 'car-vehicle.js'), 'utf8');
-  assert.equal(VIEW.w, 260);
-  assert.equal(VIEW.h, 560);
-  assert.ok(src.includes("viewBox: '0 0 260 560'"), 'the drawing is 260 by 560');
-  const rect = (g) => `x: ${g.x}, y: ${g.y}, width: ${g.w ?? g.width}, height: ${g.h ?? g.height}`;
-  for (const w of GEOM.wheels) assert.ok(src.includes(`shape('rect', '${w.key}', { ${rect(w)}, rx: 7, class: 'veh-wheel' })`), `wheel ${w.key}`);
-  for (const m of GEOM.motors) assert.ok(src.includes(`shape('rect', '${m.key}', { ${rect(m)},`), `motor ${m.key}`);
-  for (const [x1, y1, x2, y2] of GEOM.axles) assert.ok(src.includes(`x1: ${x1}, y1: ${y1}, x2: ${x2}, y2: ${y2}`), `axle ${x1},${y1}`);
-  assert.ok(src.includes(`shape('rect', 'bat', { ${rect(GEOM.pack)},`), 'the pack\'s floor');
-  assert.ok(src.includes(`cx: ${GEOM.port.x}, cy: ${GEOM.port.y}, r: ${GEOM.port.r}`), 'the charge port');
-  // the picture's layer is the first thing in the drawing, under every part
-  const at = (s) => src.indexOf(s);
-  assert.ok(at('pictureLayer(pic)') > 0 && at('pictureLayer(pic)') < at("shape('rect', 'fl'"), 'the picture goes in under the wheels');
+test('the drawing\'s parts lie inside its 260 by 560 frame, the pack between the axles', async () => {
+  const { GEOM, VIEW, PACK_BOX } = await load();
+  assert.deepEqual([VIEW.w, VIEW.h], [260, 560]);
+  const inside = (g, what) => {
+    const w = g.w ?? g.width, h = g.h ?? g.height;
+    assert.ok(g.x >= 0 && g.y >= 0 && g.x + w <= VIEW.w && g.y + h <= VIEW.h, `${what}: ${JSON.stringify(g)}`);
+  };
+  for (const w of GEOM.wheels) inside(w, `wheel ${w.key}`);
+  for (const m of GEOM.motors) inside(m, `motor ${m.key}`);
+  inside(GEOM.pack, 'the pack');
+  assert.equal(GEOM.pack, PACK_BOX);
+  assert.deepEqual({ ...PACK_BOX }, { x: 60, y: 140, width: 140, height: 256 });
+  const [front, rear] = [GEOM.axles[0][1], GEOM.axles[2][1]];
+  assert.ok(front < PACK_BOX.y && PACK_BOX.y + PACK_BOX.height < rear, 'the pack lies between the axles');
+  for (const [x1, y1, x2, y2] of GEOM.axles) assert.ok([x1, x2].every((x) => x >= 0 && x <= VIEW.w) && [y1, y2].every((y) => y >= 0 && y <= VIEW.h), `axle ${x1},${y1}`);
+  assert.ok(GEOM.port.x - GEOM.port.r >= 0 && GEOM.port.y + GEOM.port.r <= VIEW.h, 'the charge port');
 });
