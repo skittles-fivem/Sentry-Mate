@@ -69,7 +69,7 @@ fn under_way(k: &Kit, driving: bool, start: u64, at: u64) {
     // each second as it came, the car's Now then being that second (seconds more than `OLD_LOG_MS` older than the
     // Now they come with say nothing new: a charge longer than that told in one go would start late)
     for s in &samples {
-        k.e.inner.live.note_activity(k.car, Input::Smo, std::slice::from_ref(s), s.t_ms);
+        k.e.inner.live.note_activity(k.car, Input::Smo, std::slice::from_ref(s), s.t_ms, None, None);
     }
 }
 

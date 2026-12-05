@@ -1785,6 +1785,26 @@ fn an_old_park_or_charge_holds_against_a_newer_speed_of_one_mph() {
             assert_ne!(state, "driving", "{why}");
             if let Some(m) = mqtt_state {
                 assert_eq!(state, m, "{why}");
+                // the charge under way is on the Now and the charges list, and another 1 mph a minute on neither
+                // drops it nor moves its start
+                let under_way = || {
+                    let view = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+                    let list = tokio::task::block_in_place(|| {
+                        query::charges::car_charges(&k.engine, car, &Default::default(), &Paging::default())
+                    })
+                    .unwrap()
+                    .items;
+                    let first = list.first().unwrap_or_else(|| panic!("no charge in the list: {why}"));
+                    assert!(first.flags.in_progress, "{why}: {first:?}");
+                    assert_eq!(view.since_ms, Some(first.start_ms), "{why}: {first:?}");
+                    first.start_ms
+                };
+                let start = under_way();
+                let again = Sample { t_ms: t0 + 240_000, speed_kmh: Some(1.609_344), ..Sample::default() };
+                k.engine.feed_points(Input::TeslafiApi, car, vec![again], Vec::new());
+                k.engine.idle().await;
+                assert_eq!(doing_everywhere(&k, car).0, "charging", "{why}");
+                assert_eq!(under_way(), start, "{why}");
             }
         }
     });

@@ -126,16 +126,21 @@ pub(crate) fn drives(gear: Option<model::Gear>, speed_kmh: Option<f64>, charging
     }
 }
 
-/// What a second shows the car doing: driving ([`drives`]), charging, neither, or nothing said.
-fn doing_of(s: &Sample) -> Option<Option<Doing>> {
-    // (a speed tells only with no gear and no charge said: in P, or charging, the car stands still)
-    let moving = if s.charging == Some(true) { None } else { s.speed_kmh.map(|v| v.abs() > 1.0) };
-    let geared = s.gear.map(|g| matches!(g, model::Gear::D | model::Gear::R | model::Gear::N));
-    match (geared.or(moving), s.charging) {
-        (Some(true), _) => Some(Some(Doing::Driving)),
-        (_, Some(true)) => Some(Some(Doing::Charging)),
-        (Some(false), _) | (_, Some(false)) => Some(None),
-        (None, None) => None,
+/// What a second shows the car doing: driving ([`drives`]), charging, neither, or nothing said (no gear, speed or
+/// charge). A gear or charge the second does not say is the car's (`gear`, `charging`: its Now's, past a P or a
+/// charge a speed overruled), so an input's speed of a km/h or two alone does not make a car charging (or in P) a
+/// driving one.
+fn doing_of(s: &Sample, gear: Option<model::Gear>, charging: Option<bool>) -> Option<Option<Doing>> {
+    if s.gear.is_none() && s.speed_kmh.is_none() && s.charging.is_none() {
+        return None;
+    }
+    let (gear, charging) = (s.gear.or(gear), s.charging.or(charging));
+    if drives(gear, s.speed_kmh, charging) {
+        Some(Some(Doing::Driving))
+    } else if charging == Some(true) {
+        Some(Some(Doing::Charging))
+    } else {
+        Some(None)
     }
 }
 
@@ -173,13 +178,22 @@ impl Live {
     }
 
     /// Follows what the car does from its newest seconds (`samples` of `input`, oldest first; those before what was
-    /// seen, or more than [`OLD_LOG_MS`] before the car's Now `at_ms`, say nothing new).
-    pub(crate) fn note_activity(&self, car: CarId, input: Input, samples: &[Sample], at_ms: u64) {
+    /// seen, or more than [`OLD_LOG_MS`] before the car's Now `at_ms`, say nothing new), with the gear and charge of
+    /// the car's Now (`gear`, `charging`, as [`drives`] judges it) where a second says none.
+    pub(crate) fn note_activity(
+        &self,
+        car: CarId,
+        input: Input,
+        samples: &[Sample],
+        at_ms: u64,
+        gear: Option<model::Gear>,
+        charging: Option<bool>,
+    ) {
         let mut m = lock(&self.activity);
         let mut a = m.remove(&car);
         let seen = a.as_ref().map_or(0, |a| a.last_ms);
         for s in samples.iter().filter(|s| s.t_ms > seen && s.t_ms.saturating_add(OLD_LOG_MS) >= at_ms) {
-            let Some(doing) = doing_of(s) else {
+            let Some(doing) = doing_of(s, gear, charging) else {
                 if let Some(a) = a.as_mut() {
                     a.start_odometer_km = a.start_odometer_km.or(s.odometer_km);
                 }
@@ -509,10 +523,14 @@ mod tests {
         assert!(!drives(None, None, None));
         // a second's doing the same way: charging, not driving
         let s = |gear, speed_kmh, charging| Sample { gear, speed_kmh, charging, ..Sample::default() };
-        assert_eq!(doing_of(&s(Some(P), Some(1.6), Some(true))), Some(Some(Doing::Charging)));
-        assert_eq!(doing_of(&s(None, Some(1.6), Some(true))), Some(Some(Doing::Charging)));
-        assert_eq!(doing_of(&s(None, Some(1.6), None)), Some(Some(Doing::Driving)));
-        assert_eq!(doing_of(&s(Some(D), None, Some(true))), Some(Some(Doing::Driving)));
+        assert_eq!(doing_of(&s(Some(P), Some(1.6), Some(true)), None, None), Some(Some(Doing::Charging)));
+        assert_eq!(doing_of(&s(None, Some(1.6), Some(true)), None, None), Some(Some(Doing::Charging)));
+        assert_eq!(doing_of(&s(None, Some(1.6), None), None, None), Some(Some(Doing::Driving)));
+        assert_eq!(doing_of(&s(Some(D), None, Some(true)), None, None), Some(Some(Doing::Driving)));
+        // a speed alone, of a car whose Now says charging or P: the car's
+        assert_eq!(doing_of(&s(None, Some(1.6), None), None, Some(true)), Some(Some(Doing::Charging)));
+        assert_eq!(doing_of(&s(None, Some(1.6), None), Some(P), None), Some(None));
+        assert_eq!(doing_of(&s(None, None, None), Some(D), Some(true)), None);
     }
 
     fn kit() -> (tempfile::TempDir, Engine, CarId) {

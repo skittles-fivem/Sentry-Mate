@@ -64,7 +64,7 @@ fn under_way(k: &Kit, driving: bool, start: u64, at: u64) {
     let samples: Vec<Sample> = (start..=at).step_by(MIN as usize).chain([at]).map(second).collect();
     let now = Now { car: k.car, at_ms: at, state: Some(State::Online), driving, sample: second(at), ..Now::default() };
     k.e.db().set_now(now).unwrap();
-    k.e.inner.live.note_activity(k.car, Input::Smo, &samples, at);
+    k.e.inner.live.note_activity(k.car, Input::Smo, &samples, at, None, None);
 }
 
 fn drive(car: CarId, start: u64, end: u64, inputs: Inputs) -> Drive {
