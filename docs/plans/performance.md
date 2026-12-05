@@ -1349,9 +1349,11 @@ every full rebuild (and a restart carries the rebuild on into the same step). Tw
 
 - **The days' plaintext cache** (`db/src/plain.rs`) holds what it reads up to a quarter of the memory free, at most
   4 GB, looked at every 3 s. It is what kept 968 MB after a first start on the long history (above, "Start-up and the
-  idle server"). Under a container limit it reads the cgroup v2 limit (`/sys/fs/cgroup/memory.max`) and fits a
-  quarter of what is left under it, so it shrinks with the limit. On a cgroup v1 host it does not see a container's
-  limit (only the machine's free memory); TrueNAS SCALE 24.10 and later is cgroup v2.
+  idle server"). Under a memory cgroup (a container's `--memory`, a systemd unit's `MemoryMax`; v2 or v1) it reads
+  the limit and use of the process's group and of each parent (`memory.max` and `memory.current`, or v1's
+  `memory.limit_in_bytes` and `memory.usage_in_bytes`, less the file pages the kernel could drop, `inactive_file`)
+  and takes the tightest room left when it is less than the machine's, so it shrinks with the limit. Never less than
+  16 MiB (unless the cap is less). The files are read without the cache's lock held.
 - **The first start after the history was made** (662 MB for 5 s here, on the engine's threads): what the pages
   show worked out ahead once. A restart after it peaked at 228 MB.
 - **The judge's book of a car's records** is copied whole for a status call or a rebuild's reconcile (about 15 MB

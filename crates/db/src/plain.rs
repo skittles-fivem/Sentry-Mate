@@ -67,25 +67,13 @@ struct Map {
     /// What the cache may hold now, which bound set it, and when that was worked out.
     max: u64,
     from: LimitFrom,
+    /// When the memory free was last looked at (set when a look starts, so one look runs at a time).
     looked: Option<std::time::Instant>,
-    /// The memory cgroups the process is in, found the first time the memory free is looked at.
-    groups: Option<Groups>,
 }
 
 impl Map {
-    /// Works out the size allowed now if it was not worked out in the last [`LOOK_EVERY`]; lets nothing go.
-    fn look(&mut self, cap: u64, root: &Path) {
-        if self.looked.is_some_and(|t| t.elapsed() < LOOK_EVERY) {
-            return;
-        }
-        self.looked = Some(std::time::Instant::now());
-        let groups = self.groups.get_or_insert_with(|| Groups::find(root));
-        (self.max, self.from) = budget(free_memory(root, groups), self.bytes, cap);
-    }
-
-    /// The size allowed now (worked out again every [`LOOK_EVERY`]); lets the least recently used go down to it.
-    fn fit(&mut self, cap: u64, root: &Path) {
-        self.look(cap, root);
+    /// Lets the least recently used go down to the size allowed now.
+    fn fit(&mut self) {
         while self.bytes > self.max {
             let Some(oldest) = self.files.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| k.clone()) else { break };
             if let Some(e) = self.files.remove(&oldest) {
@@ -101,6 +89,8 @@ pub(crate) struct PlainCache {
     /// Where `/proc` and `/sys` are read from: `/`, or a made-up tree in tests.
     root: PathBuf,
     map: Mutex<Map>,
+    /// The memory cgroups the process is in, found the first time the memory free is looked at.
+    groups: std::sync::OnceLock<Groups>,
 }
 
 /// Which bound set what the cache may hold now.
@@ -209,9 +199,12 @@ impl Groups {
     }
 }
 
-/// The folder of the group at `path` under the hierarchy mounted at `mount`, then each parent's up to `mount`.
+/// The folder of the group at `path` under the hierarchy mounted at `mount`, then each parent's up to `mount`. Only
+/// the path's plain parts are followed: a process outside its cgroup namespace's root sees `/../x`, and `..` would
+/// lead out of the mount.
 fn chain(mount: &Path, path: &str) -> Vec<PathBuf> {
-    let mut rel = Path::new(path.trim_start_matches('/'));
+    let rel: PathBuf = Path::new(path).components().filter(|c| matches!(c, std::path::Component::Normal(_))).collect();
+    let mut rel = rel.as_path();
     let mut out = Vec::new();
     loop {
         let dir = if rel.as_os_str().is_empty() { mount.to_path_buf() } else { mount.join(rel) };
@@ -269,23 +262,46 @@ impl PlainCache {
 
     /// A cache that reads `/proc` and `/sys` under `root`.
     pub(crate) fn with_root(cap: u64, root: &Path) -> PlainCache {
-        PlainCache { cap, root: root.to_path_buf(), map: Mutex::new(Map::default()) }
+        PlainCache {
+            cap,
+            root: root.to_path_buf(),
+            map: Mutex::new(Map::default()),
+            groups: std::sync::OnceLock::new(),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Map> {
         self.map.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// The map, locked, with the size allowed worked out again if it was not in the last [`LOOK_EVERY`]; lets
+    /// nothing go. The memory files (`memory.stat` makes the kernel flush its counters, which can take a while) are
+    /// read without the lock held: the other callers meanwhile use the size worked out before. Only the very first
+    /// look, with nothing worked out before, holds the lock while it reads.
+    fn looked(&self) -> std::sync::MutexGuard<'_, Map> {
+        let mut m = self.lock();
+        let first = match m.looked {
+            Some(t) if t.elapsed() < LOOK_EVERY => return m,
+            Some(_) => false,
+            None => true,
+        };
+        m.looked = Some(std::time::Instant::now());
+        let kept = first.then_some(m);
+        let free = free_memory(&self.root, self.groups.get_or_init(|| Groups::find(&self.root)));
+        let mut m = kept.unwrap_or_else(|| self.lock());
+        (m.max, m.from) = budget(free, m.bytes, self.cap);
+        m
+    }
+
     /// What it holds now, and may hold (worked out now if not in the last [`LOOK_EVERY`]; nothing let go for it).
     pub(crate) fn stats(&self) -> CacheStats {
-        let mut m = self.lock();
-        m.look(self.cap, &self.root);
+        let m = self.looked();
         CacheStats { bytes: m.bytes, entries: m.files.len(), limit: m.max, limit_from: m.from, cap: self.cap }
     }
 
     pub(crate) fn get(&self, file: &Path, stamp: Stamp) -> Option<Plain> {
-        let mut m = self.lock();
-        m.fit(self.cap, &self.root);
+        let mut m = self.looked();
+        m.fit();
         m.tick += 1;
         let tick = m.tick;
         let e = m.files.get_mut(file)?;
@@ -310,8 +326,8 @@ impl PlainCache {
 
     pub(crate) fn put(&self, file: &Path, stamp: Stamp, plain: Plain) {
         let size = plain.1.len() as u64;
-        let mut m = self.lock();
-        m.fit(self.cap, &self.root);
+        let mut m = self.looked();
+        m.fit();
         if size > m.max / 4 {
             return;
         }
@@ -321,7 +337,7 @@ impl PlainCache {
             m.bytes -= old.plain.1.len() as u64;
         }
         m.bytes += size;
-        m.fit(self.cap, &self.root);
+        m.fit();
     }
 }
 
@@ -460,6 +476,44 @@ mod tests {
             ("sys/fs/cgroup/memory/memory.usage_in_bytes", format!("{}\n", GB)),
         ]);
         assert_eq!(free(root.path()), Some((GB, LimitFrom::Container)));
+    }
+
+    #[test]
+    fn cgroup_path_outside_the_namespace_root_stays_under_the_mount() {
+        // a process outside its cgroup namespace's root sees `/../x`: `..` is not followed out of the mount
+        let root = tree(&[
+            meminfo(40 * GB),
+            ("proc/self/cgroup", "0::/../x\n".into()),
+            ("sys/fs/x/memory.max", format!("{}\n", GB)),
+            ("sys/fs/x/memory.current", format!("{}\n", GB / 2)),
+            ("sys/fs/memory.max", format!("{}\n", GB)),
+            ("sys/fs/memory.current", format!("{}\n", GB / 2)),
+            ("sys/fs/cgroup/x/memory.max", format!("{}\n", 2 * GB)),
+            ("sys/fs/cgroup/x/memory.current", format!("{}\n", GB)),
+        ]);
+        let mount = root.path().join("sys/fs/cgroup");
+        assert_eq!(chain(&mount, "/../x"), vec![mount.join("x"), mount.clone()]);
+        assert_eq!(chain(&mount, "/.."), vec![mount.clone()]);
+        assert_eq!(free(root.path()), Some((GB, LimitFrom::Container)));
+    }
+
+    #[test]
+    fn a_later_look_reads_the_memory_free_again() {
+        let root = tree(&[
+            meminfo(40 * GB),
+            ("proc/self/cgroup", "0::/box\n".into()),
+            ("sys/fs/cgroup/box/memory.max", format!("{}\n", 8 * GB)),
+            ("sys/fs/cgroup/box/memory.current", format!("{}\n", 4 * GB)),
+        ]);
+        let c = PlainCache::with_root(64 * GB, root.path());
+        assert_eq!(c.stats().limit, GB);
+        std::fs::write(root.path().join("sys/fs/cgroup/box/memory.current"), format!("{}\n", 6 * GB)).unwrap();
+        // not looked at again before LOOK_EVERY
+        assert_eq!(c.stats().limit, GB);
+        let Some(long_ago) = std::time::Instant::now().checked_sub(LOOK_EVERY * 2) else { return };
+        c.lock().looked = Some(long_ago);
+        let s = c.stats();
+        assert_eq!((s.limit, s.limit_from), (GB / 2, LimitFrom::Container), "{s:?}");
     }
 
     #[test]
