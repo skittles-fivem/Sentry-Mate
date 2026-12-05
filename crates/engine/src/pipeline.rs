@@ -2485,15 +2485,6 @@ impl Engine {
             // updates stored before an install's fingerprint changes were one update are found again
             self.fw_regroup(car)?;
         }
-        // keys taken from the car that a crash, a restart or an error stopped part way: carried on, and the windows
-        // that notes rebuilt; a failure there asks for another look a little later, as the lane's look does, so a look
-        // tried again that fails again asks for the next (the chain of [`Engine::reconcile_later`] goes on while the
-        // failure lasts, each wait twice the last, with no full rebuild running too): the keys' drives, charges and
-        // positions are never left shown until a restart
-        self.finish_dropped_keys(car, false)
-            .and_then(|()| self.rebuild_dirty(car))
-            .inspect_err(|_| self.reconcile_later(car))?;
-        self.look_retry_ok(car);
         let mut todo: Vec<(u64, String, String, ingest::judge::Record)> = Vec::new();
         for key in &c.vehicle_keys {
             let book = self.inner.judge.book_here(key);
@@ -2545,6 +2536,19 @@ impl Engine {
         let mut coming = self.lane_waiting_names(car);
         coming.extend(wanted.iter().map(|(_, n, _)| n.clone()));
         self.ids_prune(car, &coming)?;
+        // (the logs this look will work on wait while it runs: a row made before they are worked on, as in the windows
+        // a stop left noted, rebuilt just below, is noted against those that may move its start,
+        // [`crate::lane::IdsGivingWay`])
+        let _waits = self.look_waits(car, wanted.iter().map(|(_, n, _)| n));
+        // keys taken from the car that a crash, a restart or an error stopped part way: carried on, and the windows
+        // that notes rebuilt; a failure there asks for another look a little later, as the lane's look does, so a look
+        // tried again that fails again asks for the next (the chain of [`Engine::reconcile_later`] goes on while the
+        // failure lasts, each wait twice the last, with no full rebuild running too): the keys' drives, charges and
+        // positions are never left shown until a restart
+        self.finish_dropped_keys(car, false)
+            .and_then(|()| self.rebuild_dirty(car))
+            .inspect_err(|_| self.reconcile_later(car))?;
+        self.look_retry_ok(car);
         // logs judged before their length was kept: their size as stored (a job's bytes then add up to its logs')
         if job.is_some() {
             let unknown: Vec<String> = wanted.iter().filter(|w| w.2 == 0).map(|w| w.1.clone()).collect();

@@ -1619,6 +1619,103 @@ fn logs_that_come_while_the_lane_works_give_a_drive_the_id_of_its_start_after_a_
     });
 }
 
+/// Waits until the engine has decoded `n` logs.
+async fn decoded_at_least(k: &Kit, n: u64) {
+    for _ in 0..6000 {
+        if k.engine.stats().logs_decoded >= n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("{n} logs were not decoded");
+}
+
+/// The engine stops while the lane works on minute 2 (before that hold's windows are rebuilt: the stop leaves them
+/// noted), minute 1 not begun: the next start's look rebuilds those windows before it works on minute 1, and the piece
+/// of the drive they make waits for minute 1 as one the lane makes does.
+#[test]
+fn logs_that_come_while_the_lane_works_give_a_drive_the_id_of_its_start_across_a_stop_during_a_log() {
+    rt().block_on(async {
+        let k = kit();
+        let trip = Trip { a: 70, b: 250 };
+        let car = send_while_the_lane_works(&k, trip, &[1, 2]).await;
+        // (minute 2 worked on, the lane's pause after it under way)
+        decoded_at_least(&k, 2).await;
+        k.engine.stopping();
+        assert!(k.engine.stop_writers(std::time::Duration::from_secs(60)), "the lane ended");
+        assert_eq!(k.engine.stats().logs_decoded, 2, "minute 1 was not begun");
+        assert_eq!(k.engine.unsettled_for_tests(car).unwrap(), vec![], "minute 2's windows were not rebuilt");
+
+        let k = restarted(k);
+        k.engine.idle().await;
+        the_drive_as_a_whole_rebuild_makes_it(&k, car, trip).await;
+    });
+}
+
+/// SMO's log of the minute `m` minutes after T0 of a parked car that says it charges, `to_full_min` minutes to full,
+/// closed quiet (the car asleep after it while it charges).
+fn smo_says_charging(m: u64, to_full_min: f64) -> (String, Vec<u8>, Vec<u8>) {
+    let start = T0 + m * 60_000;
+    let mut log = String::from("# canbridge v1 app=test\n");
+    for k in 0..600u64 {
+        let t = start + 10 + k * 100;
+        log += &frame(t, &[("DI_gear", 1.0)]);
+        log += &frame(t + 1, &[("DI_vehicleSpeed", 0.0)]);
+        log += &frame(
+            t + 2,
+            &[("BattVoltage132", 400.0), ("SmoothBattCurrent132", -25.0), ("ChargeHoursRemaining132", to_full_min)],
+        );
+        log += &frame(t + 3, &[("BMS_uiChargeStatus", 3.0)]);
+        if k % 10 == 0 {
+            log += &frame(t + 5, &[("SOCUI292", 60.0)]);
+            log += &frame(t + 5, &[("UI_Range", 300.0)]);
+            log += &frame(t + 6, &[("GPSLatitude04F", LAT), ("GPSLongitude04F", LON), ("GPSAccuracy04F", 5.0)]);
+        }
+    }
+    let name = format!("{KEY}_20260101T{:02}{:02}00Z_{}.log.xz", m / 60, m % 60, m + 1);
+    let mut xz = Vec::new();
+    lzma_rs::xz_compress(&mut log.as_bytes(), &mut xz).unwrap();
+    let side = serde_json::json!({
+        "format": "canbridge-candump-xz/1",
+        "start_wall_ms": start,
+        "end_wall_ms": start + 60_000,
+        "closed_because": "quiet",
+    });
+    (name, xz, serde_json::to_vec(&side).unwrap())
+}
+
+/// Two logs of a charge two and a half hours apart (the car asleep between them, the first one's time to full
+/// reaching past the second) wait for the lane together: worked on newest first, a hold each, the later one's window
+/// builds a charge of its own, which the earlier one then stretches back two and a half hours. That charge waited for
+/// the earlier log (the nearest before it that waited): it gets the id one hold of both gives it, its start's.
+#[test]
+fn a_charge_an_older_waiting_log_moves_back_hours_gets_the_id_of_its_start() {
+    rt().block_on(async {
+        let k = kit();
+        // each log's work holds the car past the lane's budget: one log per hold
+        k.engine.lane_log_pause_for_tests(1500);
+        send_smo(&k, 0, Trip { a: 0, b: 0 }).await;
+        decoded_at_least(&k, 1).await;
+        for (m, to_full) in [(60, 300.0), (210, 150.0)] {
+            let (name, log, side) = smo_says_charging(m, to_full);
+            upload(&k, &name, &log).await;
+            upload(&k, &format!("{name}.json"), &side).await;
+        }
+        assert_eq!(k.engine.stats().logs_decoded, 1, "the charge's logs came while the lane worked on minute 0");
+        k.engine.idle().await;
+        k.engine.lane_log_pause_for_tests(0);
+        assert_eq!(k.engine.stats().logs_decoded, 3);
+        let car = k.db.car_for_key(KEY).unwrap().unwrap();
+        let cs = query::charges::car_charges(&k.engine, car, &Default::default(), &Paging::default()).unwrap().items;
+        assert_eq!(cs.len(), 1, "one charge across the quiet: {cs:#?}");
+        assert_eq!(k.engine.unsettled_for_tests(car).unwrap(), vec![], "no row waits for a log");
+        let live = history(&k, car);
+        let whole = k.engine.rebuild(engine::Scope::car(car)).unwrap();
+        assert_eq!(job_done(&k, whole.id).await.done, 3);
+        assert_eq!(history(&k, car), live, "a whole rebuild gives the same history, ids included");
+    });
+}
+
 /// The server started again on the kit's folders (nothing kept in memory from before).
 fn restarted(k: Kit) -> Kit {
     let Kit { _dir, store, judge, engine, db, vault } = k;
