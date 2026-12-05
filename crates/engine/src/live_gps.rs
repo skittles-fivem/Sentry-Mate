@@ -162,8 +162,9 @@ impl Engine {
             Some(n) if smo_position(&n, &records::now_from(db, car)?) => {}
             _ => return Ok(()),
         }
+        let mark = self.inner.live.api_fix_mark(car);
         let api = newest_api_fix(self, car)?;
-        self.inner.live.api_fix_read(car, api.clone());
+        self.inner.live.api_fix_read(car, api.clone(), mark);
         let l = self.now_lock(car);
         let _now = crate::lock(&l);
         let Some(mut n) = self.now_kept(car)? else { return Ok(()) };

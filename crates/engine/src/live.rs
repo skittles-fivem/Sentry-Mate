@@ -136,12 +136,15 @@ pub(crate) fn live_reads_as<R>(maker: Maker, f: impl FnOnce() -> R) -> (R, bool)
     let back = Back(LIVE_READS.replace(Some(maker)), KEPT_USED.replace(false), BLANKS.take());
     let r = f();
     let kept = KEPT_USED.get();
-    // (an outer maker learns of it too)
-    let outer = back.1;
+    // (an outer maker learns of it too; past the outermost nothing is left on the thread: a thread that lives long,
+    // as the Overview's tick's, never gathers the names of its blank reads)
+    let outer = (back.0.is_some(), back.1);
     let blanks = BLANKS.take();
     drop(back);
-    KEPT_USED.set(outer || kept);
-    BLANKS.with_borrow_mut(|b| b.extend(blanks));
+    if outer.0 {
+        KEPT_USED.set(outer.1 || kept);
+        BLANKS.with_borrow_mut(|b| b.extend(blanks));
+    }
     (r, kept)
 }
 
@@ -334,6 +337,10 @@ pub(crate) struct Live {
     /// Per car, the newest fix an API input sent as known here (read from the store, stored, or merged): what a merge
     /// that cannot read the store's uses ([`Engine::note_now_from`]).
     api_fix: Mutex<HashMap<CarId, ApiFixKnown>>,
+    /// Per car, how many times the API fix known here was changed by the store (a fix stored, a read of the store's
+    /// put in place, the input's data re-dated): a read of the store's made before a change never replaces what the
+    /// change left ([`Live::api_fix_read`]). Taken with [`Live::api_fix`]'s lock held.
+    api_fix_changes: Mutex<HashMap<CarId, u64>>,
     /// Per car and input, when its newest data arrived as the fast path saw it (the pipeline's records note it
     /// later): the Now's `received_ms` and its inputs' times.
     arrived: Mutex<HashMap<(CarId, Input), u64>>,
@@ -553,6 +560,10 @@ impl Live {
     pub(crate) fn note_api_fix(&self, car: CarId, fix: Option<(Sample, Input)>, stored: bool) {
         let Some(fix) = fix else { return };
         let mut m = lock(&self.api_fix);
+        // (a fix stored: a read of the store's made before it may not have it, and never replaces what is known now)
+        if stored {
+            self.api_fix_changed(car);
+        }
         // (the same fix merged and stored: stored)
         let t = fix.0.t_ms;
         if m.get(&car).is_none_or(|k| k.fix.0.t_ms < t || (k.fix.0.t_ms == t && (stored || !k.stored))) {
@@ -560,17 +571,36 @@ impl Live {
         }
     }
 
-    /// The API's newest fix as the car's store gave it just now (`None`: none stored): what is known here from then
-    /// on, whatever was known before, even a newer one (the store's data re-dated to another time zone, or rewritten,
-    /// since it was noted). Only a fix merged into the Now and not stored yet stays when it is newer: the store has
-    /// not got it.
-    pub(crate) fn api_fix_read(&self, car: CarId, fix: Option<(Sample, Input)>) {
+    /// Where the changes of the car's API fix known here stand: taken just before a read of the store's newest fix,
+    /// and given with it to [`Live::api_fix_read`].
+    pub(crate) fn api_fix_mark(&self, car: CarId) -> u64 {
+        let _m = lock(&self.api_fix);
+        lock(&self.api_fix_changes).get(&car).copied().unwrap_or(0)
+    }
+
+    /// Counts a change of the car's API fix known here by the store ([`Live::api_fix_changes`]); with
+    /// [`Live::api_fix`]'s lock held.
+    fn api_fix_changed(&self, car: CarId) {
+        *lock(&self.api_fix_changes).entry(car).or_default() += 1;
+    }
+
+    /// The API's newest fix as the car's store gave it just now (`None`: none stored), read after `mark`
+    /// ([`Live::api_fix_mark`]): what is known here from then on, whatever was known before, even a newer one (the
+    /// store's data re-dated to another time zone, or rewritten, since it was noted). Only a fix merged into the Now
+    /// and not stored yet stays when it is newer: the store has not got it. A read the store changed after (a fix
+    /// stored, another read put in place, the data re-dated, all since `mark`) is not put in place: it may be older
+    /// than what the change left.
+    pub(crate) fn api_fix_read(&self, car: CarId, fix: Option<(Sample, Input)>, mark: u64) {
         let mut m = lock(&self.api_fix);
+        if lock(&self.api_fix_changes).get(&car).copied().unwrap_or(0) != mark {
+            return;
+        }
         let merged_newer =
             m.get(&car).is_some_and(|k| !k.stored && fix.as_ref().is_none_or(|(s, _)| s.t_ms < k.fix.0.t_ms));
         if merged_newer {
             return;
         }
+        self.api_fix_changed(car);
         match fix {
             Some(fix) => m.insert(car, ApiFixKnown { fix, stored: true }),
             None => m.remove(&car),
@@ -607,7 +637,10 @@ impl Live {
 
     /// Forgets the API fix known of the car (its API data re-dated or rewritten): the next merge reads the store's.
     pub(crate) fn forget_api_fix(&self, car: CarId) {
-        lock(&self.api_fix).remove(&car);
+        let mut m = lock(&self.api_fix);
+        // (a read made before the data moved, half moved, is not put in place after)
+        self.api_fix_changed(car);
+        m.remove(&car);
     }
 
     /// Forgets what is kept of a car that is gone (its store's reads kept, its API fix, its activity).
@@ -615,7 +648,7 @@ impl Live {
         lock(&self.kept).retain(|(c, _), _| *c != car);
         lock(&self.store_held).remove(&car);
         lock(&self.tick_held).remove(&car);
-        lock(&self.api_fix).remove(&car);
+        self.forget_api_fix(car);
         lock(&self.activity).remove(&car);
         lock(&self.arrived).retain(|(c, _), _| *c != car);
     }
@@ -1838,13 +1871,44 @@ mod tests {
         let (_dir, e, car) = kit();
         let t = crate::now_ms() / 1_000 * 1_000 - 5_000;
         e.note_now_live(car, &[reading(t, 1.0)], Input::TeslaApi).unwrap();
-        // (made up: what the history said when it was last built)
+        // (made up: what the history said when it was last built, of the state the car is in now)
         let since = t - 3_600_000;
+        let word = state_word_now(&e, car);
+        let (view, published) = since_while_held(&e, car, since, word);
+        assert_eq!(view, Some(since), "the Now's since when went blank");
+        assert_eq!(published, (Some(since), true, false));
+        assert!(e.live_stats().blank_reads > 0, "{:?}", e.live_stats());
+    }
+
+    /// The same, but the car's small records say since when it was in another state (it was driving when its history
+    /// was last built, and parked since): that time is not the Now's, which says it does not know since when.
+    #[test]
+    fn since_when_kept_of_another_state_is_never_the_now_s_while_its_store_is_held_after_a_start() {
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() / 1_000 * 1_000 - 5_000;
+        e.note_now_live(car, &[reading(t, 1.0)], Input::TeslaApi).unwrap();
+        let other = if state_word_now(&e, car) == "driving" { "parked" } else { "driving" };
+        let (view, published) = since_while_held(&e, car, t - 3_600_000, other);
+        assert_eq!(view, None, "the Now took since when of another state");
+        assert_eq!(published, (None, true, true));
+    }
+
+    /// The car's state word as its Now says it with no history read (the store held, nothing kept).
+    fn state_word_now(e: &Engine, car: CarId) -> &'static str {
+        let now = e.db().entry(car).unwrap().and_then(|x| x.summary.now);
+        crate::query::now::state_word_with(now.as_ref(), &[])
+    }
+
+    /// Since when the car is in its state as its shown Now and its published Now say it (with whether the published
+    /// one used kept reads, and whether it says since when is unread), its small records saying `since` of `word`,
+    /// its store held by long work after a start (nothing kept of its reads).
+    fn since_while_held(e: &Engine, car: CarId, since: u64, word: &str) -> (Option<u64>, (Option<u64>, bool, bool)) {
         let mut meta = records::meta(e.db(), car).unwrap();
         meta.state_since_ms = Some(since);
+        meta.state_since_word = Some(word.to_string());
         records::put_meta(e.db(), car, &meta).unwrap();
-        let (go, store) = hold_store(&e, car);
-        let (view, published) = {
+        let (go, store) = hold_store(e, car);
+        let got = {
             let e = e.clone();
             on_thread(Duration::from_secs(5), move || {
                 let view = crate::query::now::shown_view_live(&e, car).unwrap();
@@ -1853,11 +1917,9 @@ mod tests {
             })
             .expect("a Now waited for the car's store")
         };
-        assert_eq!(view, Some(since), "the Now's since when went blank");
-        assert_eq!(published, (Some(since), true, false));
-        assert!(e.live_stats().blank_reads > 0, "{:?}", e.live_stats());
         drop(go);
         store.join().unwrap();
+        got
     }
 
     /// MQTT is told which figures the held store's reads could not give: the range estimate only where its read was
@@ -1969,5 +2031,91 @@ mod tests {
         assert!(e.stop_writers(Duration::from_secs(5)));
         assert!(stopping.elapsed() < Duration::from_millis(500), "the stop waited {:?}", stopping.elapsed());
         assert!(within(second, || e.live_stats().threads == 0), "{:?}", e.live_stats());
+    }
+
+    /// A car with no key, no token and no history of its own, while long work holds its store after a start (nothing
+    /// kept of the read of its import yet): not called silent on a guess (MQTT's `healthy`, the Overview's list), and
+    /// its Now waits only a moment. Once the store is let go, a car with nothing imported at all is silent again.
+    #[test]
+    fn a_car_with_no_key_is_not_called_silent_while_its_store_is_held_after_a_start() {
+        fn expected(e: &Engine, c: &model::Car, meta: &records::CarMeta) -> (bool, bool) {
+            live_reads(|| crate::query::system::no_upload_expected(e, c, meta).unwrap())
+        }
+        let (_dir, e, car) = kit();
+        let c = e.db().car(car).unwrap().unwrap();
+        let meta = records::CarMeta::default();
+        let (go, store) = hold_store(&e, car);
+        let held = {
+            let (e, c, meta) = (e.clone(), c.clone(), meta.clone());
+            on_thread(Duration::from_secs(5), move || expected(&e, &c, &meta)).expect("waited for the car's store")
+        };
+        assert_eq!(held, (true, true), "a car not known to have an import was called silent while its store was held");
+        drop(go);
+        store.join().unwrap();
+        assert_eq!(expected(&e, &c, &meta), (false, false), "a car with nothing at all is not silent");
+    }
+
+    /// The names of a thread's blank reads go up to the maker around them and no further: past the outermost nothing
+    /// is left on the thread, however many Nows a long-lived thread (the Overview's tick, MQTT's) makes.
+    #[test]
+    fn a_thread_keeps_no_names_of_blank_reads_past_its_outermost_maker() {
+        let (_dir, e, car) = kit();
+        let (go, store) = hold_store(&e, car);
+        let got = {
+            let e = e.clone();
+            on_thread(Duration::from_secs(10), move || {
+                let read = |e: &Engine| {
+                    let any = ReadFor::default();
+                    e.live_read_or_blank(car, "test read", any, || crate::query::system::imported_span(e, car)).unwrap()
+                };
+                let mut sizes = Vec::new();
+                for _ in 0..3 {
+                    let ((), _, blanks) = live_reads_blanks(|| assert_eq!(read(&e), None));
+                    sizes.push((blanks.len(), BLANKS.with_borrow(Vec::len), KEPT_USED.get()));
+                }
+                // (a maker inside another: its blank reads are the outer one's too)
+                let ((), _, blanks) = live_reads_blanks(|| {
+                    let (r, kept) = live_reads(|| read(&e));
+                    assert_eq!((r, kept), (None, true));
+                });
+                sizes.push((blanks.len(), BLANKS.with_borrow(Vec::len), KEPT_USED.get()));
+                sizes
+            })
+            .expect("waited for the car's store")
+        };
+        assert_eq!(got, vec![(1, 0, false); 4]);
+        drop(go);
+        store.join().unwrap();
+    }
+
+    /// A read of the store's newest API fix made before the fix known here was changed by the store (a newer fix
+    /// stored, another read put in place, the data re-dated) is not put in place after it: it may be older.
+    #[test]
+    fn a_read_of_the_api_fix_made_before_the_store_changed_it_never_steps_it_back() {
+        let (_dir, e, car) = kit();
+        let live = &e.inner.live;
+        let t = crate::now_ms() / 1_000 * 1_000 - 3_600_000;
+        let api = |at: u64| Some((fix(at, 10.0, -30.0), Input::TeslaApi));
+        let known = || live.api_fix(car).map(|(s, _)| s.t_ms);
+        // a newer fix stored while the read was made
+        let mark = live.api_fix_mark(car);
+        live.note_api_fix(car, api(t), true);
+        live.api_fix_read(car, api(t - 60_000), mark);
+        assert_eq!(known(), Some(t), "an older read stepped the fix known back");
+        // the input's data re-dated while it was made
+        let mark = live.api_fix_mark(car);
+        live.forget_api_fix(car);
+        live.api_fix_read(car, api(t - 60_000), mark);
+        assert_eq!(known(), None, "a read made before a re-dating was put in place after it");
+        // nothing between: put in place, older or not (the store's data moved)
+        live.note_api_fix(car, api(t), true);
+        let mark = live.api_fix_mark(car);
+        live.api_fix_read(car, api(t - 60_000), mark);
+        assert_eq!(known(), Some(t - 60_000));
+        // two reads at once: the one put in place first stays
+        let (a, b) = (live.api_fix_mark(car), live.api_fix_mark(car));
+        live.api_fix_read(car, api(t - 30_000), b);
+        live.api_fix_read(car, api(t - 90_000), a);
+        assert_eq!(known(), Some(t - 30_000));
     }
 }

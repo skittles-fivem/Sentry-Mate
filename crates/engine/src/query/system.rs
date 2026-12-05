@@ -1324,14 +1324,19 @@ pub fn log_checks(e: &Engine, keys: &[String]) -> QResult<ingest::judge::LogChec
 /// (so nothing can upload for it), and its history comes from elsewhere (an import, or an API this server reads).
 /// Such a car is not one whose uploads stopped: `upload_silence` is not said of it. A car with a key or a token that
 /// never uploaded, and a car with nothing at all, are still silent.
+///
+/// Whether its history has an import is read of the car's store as a Now reads it ([`Engine::live_read_or_blank`]):
+/// MQTT's, the pages' and the Overview's Now and list never wait long for long work that holds it. Not known (the
+/// store held after a start, nothing kept of the read yet): no upload counts as expected, as with an import: a car is
+/// not called silent on a guess (`healthy: false` published for the whole hold), and the next read that gets the
+/// store says it.
 pub(crate) fn no_upload_expected(e: &Engine, c: &model::Car, meta: &records::CarMeta) -> QResult<bool> {
     if meta.newest_ms.is_some() || meta.last_arrived_ms.is_some() || !c.vehicle_keys.is_empty() {
         return Ok(false);
     }
-    // (the imported span read as a Now reads the car's store, [`Engine::live_read`]: MQTT's and the pages' Now never
-    // wait for long work that holds it)
     let fed = !(meta.api_days.is_empty() && meta.teslafi_days.is_empty() && meta.tmlocal_days.is_empty())
-        || e.live_read(c.id, "imported span", crate::live::ReadFor::default(), || imported_span(e, c.id))?.is_some();
+        || e.live_read_or_blank(c.id, "imported span", crate::live::ReadFor::default(), || imported_span(e, c.id))?
+            .is_none_or(|span| span.is_some());
     Ok(fed && !super::keys::has_live_token(e, c.id)?)
 }
 

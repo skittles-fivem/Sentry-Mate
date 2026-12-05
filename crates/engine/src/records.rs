@@ -176,6 +176,10 @@ pub struct CarMeta {
     /// without opening the car.
     #[serde(default)]
     pub state_since_ms: Option<u64>,
+    /// The state `state_since_ms` is the start of, as the car's Now said it then (its state word: `parked`,
+    /// `driving`, ...): a Now that says another state since never takes that time as its own. None: kept before it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_since_word: Option<String>,
     /// Days (since 1970, UTC) with Tesla API state spans.
     #[serde(default)]
     pub api_days: BTreeSet<u32>,

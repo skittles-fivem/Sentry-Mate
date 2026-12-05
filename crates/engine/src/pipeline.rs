@@ -1116,6 +1116,7 @@ impl Engine {
                 }
             }
             // (the merge asked for the API's newest fix: read with the Now lock let go, once)
+            let mark = self.inner.live.api_fix_mark(car);
             let read = if live {
                 self.live_try_read(car, || live_gps::newest_api_fix(self, car))?
             } else {
@@ -1124,7 +1125,7 @@ impl Engine {
             fix = match read {
                 Some(f) => {
                     // (what the store gives now replaces what was known: stored fixes may have moved since)
-                    self.inner.live.api_fix_read(car, f.clone());
+                    self.inner.live.api_fix_read(car, f.clone(), mark);
                     ApiFix::Read(Box::new(f))
                 }
                 None => ApiFix::Busy,
@@ -1922,6 +1923,7 @@ impl Engine {
         let now = db.entry(car)?.and_then(|e| e.summary.now);
         if let Ok(s) = crate::query::now::state_now(self, car, now.as_ref()) {
             meta.state_since_ms = s.since_ms;
+            meta.state_since_word = Some(s.state.to_string());
         }
         self.inner.counters.window_parts[11].fetch_add(us(t_state), Ordering::Relaxed);
         records::put_meta(db, car, meta)?;

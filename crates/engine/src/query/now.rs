@@ -788,8 +788,15 @@ pub(crate) fn state_now(e: &Engine, car: CarId, n: Option<&Now>) -> QResult<Stat
     .or_else(|| want.and_then(|w| spans.iter().find(|s| s.state == w)).map(|s| s.start_ms))
     .or_else(|| spans.first().map(|s| s.start_ms))
     // (the store held and nothing kept of its reads yet, as after a restart: since when the car's history last said
-    // it is in its state, kept in its small records for the readers that open no store, never a blank)
-    .or_else(|| if blank { records::meta(db, car).ok().and_then(|m| m.state_since_ms) } else { None });
+    // it is in its state, kept in its small records for the readers that open no store, never a blank; only when it
+    // was said of the state the car is in now: a car that parked since, say, was not parked since its drive began)
+    .or_else(|| {
+        if !blank {
+            return None;
+        }
+        let m = records::meta(db, car).ok()?;
+        m.state_since_ms.filter(|_| m.state_since_word.as_deref() == Some(state))
+    });
     Ok(StateNow { state, spans, drive, charge, provisional, since_ms })
 }
 

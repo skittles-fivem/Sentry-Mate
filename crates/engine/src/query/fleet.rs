@@ -148,7 +148,9 @@ pub fn attention_of(e: &Engine, x: &FleetEntry, meta: &records::CarMeta, now: u6
     let silent = match last_seen {
         Some(t) => now.saturating_sub(t) > 24 * STALE_MS,
         // (a car that only has imported or API history, with no key and no token: no upload is expected of it)
-        None => !super::system::no_upload_expected(e, &x.car, meta)?,
+        // (whether it has an import is read of the car's store as a Now reads it, wherever this is asked: the list of
+        // cars never waits long for long work that holds the store, [`super::system::no_upload_expected`])
+        None => !crate::live::live_reads(|| super::system::no_upload_expected(e, &x.car, meta)).0?,
     };
     if silent {
         out.push(Noted {
@@ -577,8 +579,9 @@ fn put_owner(e: &Engine, car: CarId, o: &Owner) -> QResult<()> {
     Ok(records::put(e.db(), NS, &owner_key(car), o)?)
 }
 
-/// What the cars of one page add to their list item, from the db's small per-car records (no car store is opened):
-/// when their newest state began, when their newest log arrived, and their attention codes.
+/// What the cars of one page add to their list item, from the db's small per-car records (no car store is opened,
+/// but for a car with no key, no token and no history of its own, whose import is read waiting no longer than a Now's
+/// read, [`attention_of`]): when their newest state began, when their newest log arrived, and their attention codes.
 fn fill_page(e: &Engine, x: &FleetEntry, i: &mut CarItem, now: u64) -> QResult<()> {
     let meta = records::meta(e.db(), i.id.0)?;
     i.now.since_ms = meta.state_since_ms;
