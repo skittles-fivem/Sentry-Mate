@@ -1521,11 +1521,13 @@ impl Engine {
         };
         let db = &self.inner.db;
         let p = &self.inner.opts.params;
-        // (tests: a build that takes as long as its days of data, the car held)
+        // (tests: a build that takes as long as its days of data, the car held; and the data it held, counted for the
+        // hold it is built under: [`Engine::window_data_held_for_tests`])
+        let data = data_end(meta, from, to).saturating_sub(from);
+        crate::WINDOW_DATA_MS.with(|c| c.set(c.get().saturating_add(data)));
         let pause = self.inner.window_day_pause_ms.load(Ordering::SeqCst);
         if pause > 0 {
-            let days = data_end(meta, from, to).saturating_sub(from) / DAY_MS;
-            std::thread::sleep(std::time::Duration::from_millis(pause.saturating_mul(days)));
+            std::thread::sleep(std::time::Duration::from_millis(pause.saturating_mul(data / DAY_MS)));
         }
         let t_entries = Instant::now();
         let entries = records::entries_between(db, car, meta, from, to)?;

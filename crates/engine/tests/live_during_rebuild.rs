@@ -29,6 +29,10 @@ const N: u64 = 20;
 /// How soon a new log's Now must show, and its history.
 const NOW_WITHIN: Duration = Duration::from_secs(2);
 const HISTORY_WITHIN: Duration = Duration::from_secs(8);
+/// How soon a new log's Now must be stored, sent and read while the test holds the car's store (and its lock) until it
+/// has: a Now that waited for a hold would never come, so this only says how long "never" is, with room for a machine
+/// loaded by other tests' builds (unloaded, a Now comes in tens of ms; the soak's stall waited half a minute).
+const HELD_WITHIN: Duration = Duration::from_secs(5);
 
 fn signal(series: &str) -> &'static Signal {
     Profile::Tesla3Y
@@ -2762,7 +2766,7 @@ fn rows(e: &Engine, car: u32) -> Vec<(&'static str, u64, Option<u64>, Option<&'s
 /// are let go its history is the one a run with no holds makes.
 #[test]
 fn log_now_within_a_second_while_long_work_holds_the_car_and_its_store() {
-    const WITHIN: Duration = Duration::from_secs(1);
+    const WITHIN: Duration = HELD_WITHIN;
     const MORE: u64 = 3;
     rt().block_on(async {
         let k = kit();
@@ -2839,8 +2843,12 @@ fn log_now_within_a_second_while_long_work_holds_the_car_and_its_store() {
 /// waits for the hold. Once the store is let go the car's Now goes out as a stored one, read in full.
 #[test]
 fn mqtt_publishing_never_waits_for_a_car_whose_store_long_work_holds() {
-    const WITHIN: Duration = Duration::from_secs(1);
-    const WATCH: Duration = Duration::from_millis(4_500);
+    const WITHIN: Duration = HELD_WITHIN;
+    /// The held car's Now is watched until it was sent again this many times (about once a second), the other car's
+    /// new Now stored meanwhile, ...
+    const AGAIN: u32 = 3;
+    /// ... for this long at most.
+    const WATCH_MOST: Duration = Duration::from_secs(30);
     rt().block_on(async {
         let k = kit_with(Options { workers: 2, new_keys: NewKeys::NewCar, ..Options::default() });
         send_all(&k).await;
@@ -2870,7 +2878,13 @@ fn mqtt_publishing_never_waits_for_a_car_whose_store_long_work_holds() {
         let (mut stored_new, mut again) = (0u32, 0u32);
         let mut slowest = Duration::ZERO;
         let mut other_sent = false;
-        while watching.elapsed() < WATCH {
+        while again < AGAIN || stored_new == 0 || now_at(&k, other).is_none_or(|t| t < start) {
+            assert!(
+                watching.elapsed() < WATCH_MOST,
+                "in {WATCH_MOST:?} the held car's new Now went out {stored_new} times as a stored one, sent again \
+                 {again} times; the other car's new Now stored: {}",
+                now_at(&k, other).is_some_and(|t| t >= start)
+            );
             let ev = match rx.try_recv() {
                 Ok(ev) => ev,
                 Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
@@ -2904,14 +2918,12 @@ fn mqtt_publishing_never_waits_for_a_car_whose_store_long_work_holds() {
             }
         }
         eprintln!(
-            "store held {WATCH:?}: the car's new Now went out {stored_new} times as a stored one, sent again {again} \
-             times; the slowest read for MQTT {slowest:?}"
+            "store held {:?}: the car's new Now went out {stored_new} times as a stored one, sent again {again} \
+             times; the slowest read for MQTT {slowest:?}",
+            watching.elapsed()
         );
-        assert!(stored_new >= 1, "the held car's new Now never went out");
         // (sent again about once a second: none of them a stored Now)
-        assert!(again >= 2, "the held car's Now was sent again {again} times in {WATCH:?}");
         assert!(stored_new <= 2, "the held car's Now went out as a stored one {stored_new} times, {again} sent again");
-        assert!(now_at(&k, other).is_some_and(|t| t >= start), "the other car's new Now not stored");
         let (_, kept, took) = publish(car);
         assert!(kept, "the held car's store never counted as held for MQTT's read");
         assert!(took <= WITHIN, "the held car's stored Now took {took:?} to read for MQTT");
@@ -2950,21 +2962,26 @@ fn mqtt_publishing_never_waits_for_a_car_whose_store_long_work_holds() {
 /// apart.
 #[test]
 fn a_new_log_s_long_window_is_built_in_slices_with_the_history_built_whole() {
-    /// A hold of the car by its lane: a turn's budget (`LOCK_BUDGET`, 250 ms) and a piece begun before it ran out,
-    /// with room for a loaded machine (a slice's hold measured about 620 ms with a 200 ms pause a day).
-    const LANE_HOLD_MOST: Duration = Duration::from_millis(1_500);
-    /// What a build of a window takes per whole day of data in it, the car held: a slice of about a day well within
-    /// [`LANE_HOLD_MOST`], the new log's window built whole (the days of history and more, over 2 s) well past it.
+    /// The most data the windows built under one hold of the car may hold, whoever holds it: a turn of the lane over
+    /// a noted window, its budget (`LOCK_BUDGET`, 250 ms) ended by the first slice of a day or more (its pause, below),
+    /// that slice and what was under way with it (measured 3.4 days: the window's first slice, from a day before the
+    /// car's first data, and the next one). Counted in data, not time, so a loaded machine cannot fail it nor a fast
+    /// one pass a window built whole (the days of history and more: 9 days measured).
+    const HOLD_DATA_MOST_MS: u64 = 4 * DAY_MS;
+    /// What a build of a window takes per whole day of data in it, the car held: a slice of about a day ends its
+    /// lane's turn, the new log's window built whole holds the car over 2 s.
     const DAY_PAUSE_MS: u64 = 250;
     /// The days of local TeslaMate history stored between the car's first CAN logs and the new ones.
     const API_DAYS: u64 = 8;
-    let history = |whole: bool| -> (u64, serde_json::Value, serde_json::Value, Duration, (u64, String)) {
+    type Run = (u64, serde_json::Value, serde_json::Value, Duration, (u64, String), (u64, String));
+    let history = |whole: bool| -> Run {
         rt().block_on(async {
             // (the stored history's own build waits past the test: only the new logs' windows build it)
             let k = kit_with(Options { workers: 2, api_rebuild_ms: 3_600_000, ..Options::default() });
             k.engine.noted_spans_whole_for_tests(whole);
             k.engine.window_day_pause_for_tests(DAY_PAUSE_MS);
             k.engine.noted_windows_keep_for_tests(true);
+            k.engine.window_data_keep_for_tests(true);
             let before = k.engine.noted_spans_for_tests();
             // (the first log makes the car)
             send(&k, minute(0, Minute::Charging)).await;
@@ -3003,9 +3020,13 @@ fn a_new_log_s_long_window_is_built_in_slices_with_the_history_built_whole() {
             let e = k.engine.clone();
             let pieces = e.noted_spans_for_tests() - before;
             let longest = e.longest_hold_for_tests(car).unwrap_or_default();
+            // (the hold whose windows built held the most data)
+            let most_data = e.window_data_held_for_tests(car).into_iter().map(|(what, ms)| (ms, what)).max().unwrap_or_default();
             eprintln!(
-                "built whole: {whole}: slowest Now {slowest_now:?}, longest hold of the car {longest:?}, run {:?}, \
-                 pieces {:?}",
+                "built whole: {whole}: slowest Now {slowest_now:?}, longest hold of the car {longest:?}, most data built \
+                 under one hold {:.2} days by {}, run {:?}, pieces {:?}",
+                most_data.0 as f64 / DAY_MS as f64,
+                most_data.1,
                 ran.elapsed(),
                 e.noted_windows_for_tests()
             );
@@ -3023,26 +3044,195 @@ fn a_new_log_s_long_window_is_built_in_slices_with_the_history_built_whole() {
                 }
                 v
             });
-            (pieces, charges, rows, slowest_now, longest)
+            (pieces, charges, rows, slowest_now, longest, most_data)
         })
     };
-    let (pieces, charges_cut, rows_cut, slowest_now, longest) = history(false);
-    let (whole, charges_whole, rows_whole, _, longest_whole) = history(true);
+    let (pieces, charges_cut, rows_cut, slowest_now, longest, most_data) = history(false);
+    let (whole, charges_whole, rows_whole, _, longest_whole, most_data_whole) = history(true);
     assert_eq!(whole, 0, "built whole, the lane builds each window under its hold");
     assert!(pieces > 0, "the lane built every long window under its hold");
-    assert!(slowest_now <= Duration::from_secs(1), "a new log's Now took {slowest_now:?}");
+    // (the car's store is held a slice at a time at most: the Now waits for none of it, and within the file's bound
+    // for a new log's Now however loaded the machine)
+    assert!(slowest_now <= NOW_WITHIN, "a new log's Now took {slowest_now:?}");
     assert!(
-        Duration::from_millis(longest.0) <= LANE_HOLD_MOST,
-        "the car held {longest:?} (built whole: {longest_whole:?})"
+        most_data.0 <= HOLD_DATA_MOST_MS,
+        "{} held the car while windows of {:.2} days of data were built (longest hold {longest:?}; built whole: \
+         {most_data_whole:?}, longest hold {longest_whole:?})",
+        most_data.1,
+        most_data.0 as f64 / DAY_MS as f64
     );
-    // (the bound tells: built whole, the lane holds the car past it)
+    // (the bound tells: built whole, a hold builds the days of history and more)
     assert!(
-        Duration::from_millis(longest_whole.0) > LANE_HOLD_MOST,
-        "built whole, the car held only {longest_whole:?}: the windows are too short to tell slices from whole"
+        most_data_whole.0 > HOLD_DATA_MOST_MS.max(API_DAYS * DAY_MS),
+        "built whole, a hold built only {most_data_whole:?}: the windows are too short to tell slices from whole"
     );
     assert!(charges_cut.as_array().is_some_and(|a| !a.is_empty()), "no charge: {charges_cut}");
     assert_eq!(charges_cut, charges_whole, "the charges built in slices differ from those built whole");
     assert_eq!(rows_cut, rows_whole, "the timeline built in slices differs from the one built whole");
+}
+
+/// A job of a car's history that works on its windows again ([`job_leaves_long_windows_to_the_lane_s_slices`]).
+#[derive(Clone, Copy, Debug)]
+enum WindowsJob {
+    /// The rebuild of its windows in a new order of its inputs (its source order saved).
+    Inputs,
+    /// The rebuild of its positions after a GPS layout change, a log at a time, each log's window rebuilt right after
+    /// it is worked on again (`rebuild` true: [`Options::positions_by_day`] off).
+    Positions,
+}
+
+/// The inputs job of a car whose days of stored local TeslaMate history are not built yet, nothing after its first CAN
+/// logs: its windows reach over those days. The job never builds such a window whole under its hold of the car.
+#[test]
+fn an_inputs_job_leaves_a_long_window_to_the_lane_s_slices() {
+    job_leaves_long_windows_to_the_lane_s_slices(WindowsJob::Inputs);
+}
+
+/// The same for a log worked on again with its window rebuilt at once (the positions job, a log at a time).
+#[test]
+fn a_log_worked_on_again_leaves_its_long_window_to_the_lane_s_slices() {
+    job_leaves_long_windows_to_the_lane_s_slices(WindowsJob::Positions);
+}
+
+/// [`minute`] with its GPS frames on the Screenmate's internal bus (can3), as its sidecar says: a GPS layout change
+/// decodes it again.
+fn minute_internal_gps(i: u64, what: Minute) -> (String, Vec<u8>, Vec<u8>) {
+    let (name, xz, side) = minute(i, what);
+    let mut text = Vec::new();
+    lzma_rs::xz_decompress(&mut &xz[..], &mut text).unwrap();
+    let text = String::from_utf8(text).unwrap().replace(" can1 04F#", " can3 04F#");
+    let mut xz = Vec::new();
+    lzma_rs::xz_compress(&mut text.as_bytes(), &mut xz).unwrap();
+    let mut side: serde_json::Value = serde_json::from_slice(&side).unwrap();
+    side["bus"] = serde_json::json!({ "can0": "vehicle", "can1": "chassis", "can3": "screenmate-internal" });
+    (name, xz, serde_json::to_vec(&side).unwrap())
+}
+
+/// Saves the car's source order (as its settings page does).
+fn set_order(k: &Kit, car: u32, order: &[&str]) {
+    let now = serde_json::to_value(tokio::task::block_in_place(|| query::fleet::car_settings(&k.engine, car)).unwrap())
+        .unwrap();
+    let mut body = serde_json::Map::new();
+    body.insert("version".into(), now["version"].clone());
+    body.insert("source_order".into(), serde_json::json!(order));
+    tokio::task::block_in_place(|| query::fleet::patch_settings(&k.engine, car, &body)).unwrap();
+}
+
+/// A car's twelve minutes of CAN logs charging, then eight days of local TeslaMate history stored and not built
+/// (its own build waits past the test), then `job`: the windows it works on again reach from the CAN logs over all
+/// those days. Run with the noted windows built in slices, then whole (as before: the job builds them under its hold).
+/// Told by the data the windows built under each hold of the car held, not by time: no hold of the job builds more
+/// than a slice of a day and its guard, where built whole one holds the days of history and more. The job leaves the
+/// long windows noted, the car's lane builds them in slices (its new logs and the car's live work let in between),
+/// nothing is left noted, and the history is the one built whole.
+fn job_leaves_long_windows_to_the_lane_s_slices(job: WindowsJob) {
+    const API_DAYS: u64 = 8;
+    /// The most data the windows built under one hold of the job may hold: a slice of a day and its guard.
+    const HOLD_DATA_MOST_MS: u64 = 2 * DAY_MS;
+    let holder = match job {
+        WindowsJob::Inputs => "in a new order of its inputs",
+        WindowsJob::Positions => "the rebuild of its positions (a GPS layout change)",
+    };
+    let history = |whole: bool| -> (Vec<(String, u64)>, u64, serde_json::Value, serde_json::Value) {
+        rt().block_on(async {
+            let k = kit_with(Options {
+                workers: 2,
+                api_rebuild_ms: 3_600_000,
+                positions_by_day: false,
+                ..Options::default()
+            });
+            k.engine.noted_spans_whole_for_tests(whole);
+            for m in 0..12u64 {
+                send(&k, minute_internal_gps(m, Minute::Charging)).await;
+            }
+            k.engine.idle().await;
+            let car = the_car(&k);
+            for d in 1..=API_DAYS {
+                let (samples, facts) = tml_day(T0_MS + d * DAY_MS);
+                tokio::task::block_in_place(|| {
+                    k.engine.api_store_for_tests(model::Input::TeslamateLocal, car, samples, facts).unwrap();
+                });
+            }
+            k.engine.idle().await;
+            assert!(noted_api(&k, car) > 0, "no stored history left to build");
+            let e = k.engine.clone();
+            e.window_data_keep_for_tests(true);
+            let before = e.noted_spans_for_tests();
+            let id = match job {
+                WindowsJob::Inputs => {
+                    set_order(&k, car, &["teslamate_local", "smo", "tesla_api", "teslafi_api"]);
+                    let j = e.jobs().into_iter().find(|j| j.car == Some(car)).expect("the inputs job");
+                    assert_eq!(j.kind, "inputs");
+                    j.id
+                }
+                WindowsJob::Positions => {
+                    let layout: model::gps::GpsLayout =
+                        "lat 0|28@1- (1e-6,0); lon 28|28@1- (1e-6,16.777216)".parse().unwrap();
+                    tokio::task::block_in_place(|| e.set_gps_layout(car, Some(layout))).unwrap().expect("a job").id
+                }
+            };
+            let began = Instant::now();
+            loop {
+                e.idle().await;
+                let j = e.job(id).expect("the job");
+                if j.status != engine::JobStatus::Running {
+                    assert_eq!(j.status, engine::JobStatus::Done, "{j:?}");
+                    break;
+                }
+                assert!(began.elapsed() < Duration::from_secs(120), "the job never ended: {j:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // (the lane's slices of what the job left noted)
+            while e.rebuild_pending(car) {
+                assert!(began.elapsed() < Duration::from_secs(120), "windows left noted");
+                e.idle().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            e.idle().await;
+            assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+            let pieces = e.noted_spans_for_tests() - before;
+            let holds = e.window_data_held_for_tests(car);
+            let q = db::Query::between(0, u64::MAX).oldest_first().limit(500);
+            let charges = serde_json::to_value(k.db.list::<model::Charge>(car, &q).unwrap().items).unwrap();
+            let rows = tokio::task::block_in_place(|| {
+                let mut v = serde_json::to_value(
+                    query::timeline::timeline(&e, car, &Default::default(), &Paging::first(500)).unwrap().body.items,
+                )
+                .unwrap();
+                // (the row still going ends at now, which moves)
+                if let Some(a) = v.as_array_mut() {
+                    a.retain(|r| r["end_ms"].is_u64());
+                }
+                v
+            });
+            (holds, pieces, charges, rows)
+        })
+    };
+    let most = |holds: &[(String, u64)]| holds.iter().filter(|(w, _)| w.contains(holder)).map(|h| h.1).max();
+    let (holds, pieces, charges_cut, rows_cut) = history(false);
+    let (holds_whole, _, charges_whole, rows_whole) = history(true);
+    let days = |ms: Option<u64>| ms.map(|ms| format!("{:.2} days", ms as f64 / DAY_MS as f64));
+    eprintln!(
+        "{job:?}: most data built under one hold of the job {:?} in slices, {:?} whole; {pieces} noted pieces; the \
+         holds that built windows, in slices: {holds:?}",
+        days(most(&holds)),
+        days(most(&holds_whole))
+    );
+    assert!(
+        most(&holds).unwrap_or(0) <= HOLD_DATA_MOST_MS,
+        "{job:?}: a hold of the job built windows of {:?} of data",
+        days(most(&holds))
+    );
+    // (the bound tells: built whole, a hold of the job builds the days of history and more)
+    assert!(
+        most(&holds_whole).is_some_and(|ms| ms > API_DAYS * DAY_MS),
+        "{job:?}: built whole, the job's holds built only {:?}: too short to tell slices from whole ({holds_whole:?})",
+        days(most(&holds_whole))
+    );
+    assert!(pieces > 0, "{job:?}: the lane built no slice of what the job left noted");
+    assert!(charges_cut.as_array().is_some_and(|a| !a.is_empty()), "no charge: {charges_cut}");
+    assert_eq!(charges_cut, charges_whole, "{job:?}: the charges built in slices differ from those built whole");
+    assert_eq!(rows_cut, rows_whole, "{job:?}: the timeline built in slices differs from the one built whole");
 }
 
 /// The spans of stored API data noted and not built into the car's timeline yet.
@@ -3095,7 +3285,7 @@ fn tml_day(day0: u64) -> (Vec<model::Sample>, Vec<timeline::ApiSpan>) {
 /// is stored, sent and read within a second; its history shows, and the build ends with no failure.
 #[test]
 fn first_log_after_a_restart_while_stored_history_is_built() {
-    const WITHIN: Duration = Duration::from_secs(1);
+    const WITHIN: Duration = HELD_WITHIN;
     const HISTORY: Duration = Duration::from_secs(60);
     rt().block_on(async {
         let k = kit();
@@ -3280,13 +3470,18 @@ fn proc_status(key: &str) -> u64 {
 }
 
 /// Measured (run by hand, `--ignored`): a burst of 256 cars' logs at once, the fast path deciding its own decode limit
-/// (the machine's cores). Prints the fast path's threads at most, the most logs decoded at once, the decodes that
-/// waited, and the process's threads and peak memory; every car's Now has its log, the decodes never more at once than
-/// the cores and the threads never more than two a car (a merge's and a send's).
+/// (the machine's cores). Prints the fast path's threads at most, the most of the cars' logs decoded at once, the
+/// decodes that waited, and the process's threads and peak memory once every decode ended; every car's Now has its
+/// log, the cars' decodes overlap (two at once at least) and are never more at once than the cores, the threads never
+/// more than two a car (a merge's and a send's), and the burst adds no more than [`BURST_MEMORY_MOST_MB`] to the
+/// process's peak memory.
 #[test]
 #[ignore]
 fn a_burst_of_256_cars_logs_stays_within_its_threads_and_decodes() {
     const CARS: u64 = 256;
+    /// What the burst may add to the process's peak memory, MB (a debug build measured about 200 MB before its decodes
+    /// ended: a minute's frames and samples per car, a few MB each, with room for every car's at once).
+    const BURST_MEMORY_MOST_MB: u64 = 1_024;
     rt().block_on(async {
         let k = kit_with(Options { workers: 2, new_keys: NewKeys::NewCar, ..Options::default() });
         // (made-up loggers and VINs, a car each)
@@ -3342,6 +3537,8 @@ fn a_burst_of_256_cars_logs_stays_within_its_threads_and_decodes() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         drop(held);
+        // (from here the most decoded at once is the cars' own: the test's places, all let go, are not counted)
+        k.engine.live_max_decoding_reset_for_tests();
         let released = Instant::now();
         while !cars.iter().all(|&car| now_at(&k, car).is_some_and(|t| t >= start)) {
             assert!(released.elapsed() < Duration::from_secs(60), "the cars' Nows never came: {:?}", k.engine.live_stats());
@@ -3358,10 +3555,12 @@ fn a_burst_of_256_cars_logs_stays_within_its_threads_and_decodes() {
         done.store(true, std::sync::atomic::Ordering::SeqCst);
         let (threads, waiting, os_threads) = sampler.join().unwrap();
         let s = k.engine.live_stats();
+        // (the peak once every decode ended)
+        let rss_after = proc_status("VmHWM");
         eprintln!(
             "burst of {CARS} cars: sent in {sent_ms} ms, every Now {all_ms} ms and every decode {decoded_ms} ms after \
              the decodes were let go; \
-             fast-path threads at most {threads} (started {} in the burst), most decoded at once {} (cores {cores}), \
+             fast-path threads at most {threads} (started {} in the burst), most of the cars' decoded at once {} (cores              {cores}), \
              decode waits {}, decodes waiting at most \
              {waiting}; process threads {os_threads_before} before, at most {os_threads} during; peak memory {} MB before, \
              {} MB after",
@@ -3369,9 +3568,14 @@ fn a_burst_of_256_cars_logs_stays_within_its_threads_and_decodes() {
             s.max_decoding,
             s.decode_waits - before.decode_waits,
             rss_before / 1024,
-            proc_status("VmHWM") / 1024,
+            rss_after / 1024,
         );
-        assert!(s.max_decoding <= cores, "{s:?}");
+        assert!((2..=cores).contains(&s.max_decoding), "the cars' decodes at once: {s:?}");
+        assert!(
+            rss_after.saturating_sub(rss_before) / 1024 <= BURST_MEMORY_MOST_MB,
+            "the burst added {} MB to the peak memory",
+            rss_after.saturating_sub(rss_before) / 1024
+        );
         assert!(threads <= 2 * CARS, "{s:?}");
         assert_eq!(s.failed, 0, "{s:?}");
         k.engine.live_decodes_for_tests(0, 0);

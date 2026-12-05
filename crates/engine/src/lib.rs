@@ -552,6 +552,9 @@ pub(crate) struct Inner {
     /// Per car, the longest a holder that says so held its lock, and what it was (tests:
     /// [`Engine::longest_hold_for_tests`]).
     longest_holds: Mutex<HashMap<CarId, (u64, String)>>,
+    /// Tests: per hold of a car by a holder that says so, the data its builds of windows held, what held it and that
+    /// much data in ms ([`Engine::window_data_held_for_tests`]); `None`: not kept.
+    window_data_held: Mutex<Option<Vec<(CarId, String, u64)>>>,
     /// Tests: the noted spans rebuilt ([`Engine::rebuild_noted`]), and a wait after each, the car held.
     pub(crate) noted_spans: AtomicU64,
     pub(crate) noted_pause_ms: AtomicU64,
@@ -998,6 +1001,7 @@ impl Engine {
                 working: Mutex::new(HashMap::new()),
                 car_holder: Mutex::new(HashMap::new()),
                 longest_holds: Mutex::new(HashMap::new()),
+                window_data_held: Mutex::new(None),
                 noted_spans: AtomicU64::new(0),
                 noted_pause_ms: AtomicU64::new(0),
                 lane_budget_ms: AtomicU64::new(0),
@@ -1969,11 +1973,19 @@ impl Drop for Clearing<'_> {
     }
 }
 
+std::thread_local! {
+    /// The data (ms from a window's start to its end or the car's newest data) of every window built on this thread
+    /// so far ([`Engine::build_window`]): what one hold of a car built is told from it ([`HeldBy`]; tests).
+    pub(crate) static WINDOW_DATA_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Says what holds a car's lock while it lives ([`Engine::held_by`]).
 pub(crate) struct HeldBy {
     e: Engine,
     car: CarId,
     token: u64,
+    /// This thread's [`WINDOW_DATA_MS`] when the hold began.
+    data_from: u64,
 }
 
 impl Drop for HeldBy {
@@ -1982,8 +1994,15 @@ impl Drop for HeldBy {
             let mut h = lock(&self.e.inner.car_holder);
             if h.get(&self.car).is_some_and(|x| x.2 == self.token) { h.remove(&self.car) } else { None }
         };
-        // (the longest hold kept for tests: [`Engine::longest_hold_for_tests`])
+        // (the longest hold kept for tests: [`Engine::longest_hold_for_tests`]; and the data its builds of windows
+        // held: [`Engine::window_data_held_for_tests`])
         if let Some((what, since_ms, _)) = gone {
+            let data = WINDOW_DATA_MS.with(std::cell::Cell::get).saturating_sub(self.data_from);
+            if data > 0
+                && let Some(v) = lock(&self.e.inner.window_data_held).as_mut()
+            {
+                v.push((self.car, what.clone(), data));
+            }
             let held = now_ms().saturating_sub(since_ms);
             let mut l = lock(&self.e.inner.longest_holds);
             if l.get(&self.car).is_none_or(|(ms, _)| *ms < held) {
@@ -2007,7 +2026,27 @@ impl Engine {
     pub(crate) fn held_by(&self, car: CarId, what: &str) -> HeldBy {
         let token = self.inner.next_working.fetch_add(1, Ordering::SeqCst);
         lock(&self.inner.car_holder).insert(car, (what.to_string(), now_ms(), token));
-        HeldBy { e: self.clone(), car, token }
+        HeldBy { e: self.clone(), car, token, data_from: WINDOW_DATA_MS.with(std::cell::Cell::get) }
+    }
+
+    /// Keeps, for each hold of a car by a holder that says so ([`Engine::held_by`]) from now on, how much data the
+    /// windows it built held (`true`), or stops (tests: a hold that builds a long window whole, measured by the data it
+    /// builds, not by the time it takes on a loaded machine).
+    #[doc(hidden)]
+    pub fn window_data_keep_for_tests(&self, keep: bool) {
+        *lock(&self.inner.window_data_held) = keep.then(Vec::new);
+    }
+
+    /// The holds of `car` that built windows since the last call (kept from [`Engine::window_data_keep_for_tests`]):
+    /// what held the car, and the data the windows it built under that one hold held, ms (from each window's start
+    /// to its end or the car's newest data, summed) (tests).
+    #[doc(hidden)]
+    pub fn window_data_held_for_tests(&self, car: CarId) -> Vec<(String, u64)> {
+        let mut g = lock(&self.inner.window_data_held);
+        let Some(v) = g.as_mut() else { return Vec::new() };
+        let out = v.iter().filter(|x| x.0 == car).map(|x| (x.1.clone(), x.2)).collect();
+        v.retain(|x| x.0 != car);
+        out
     }
 
     /// Makes each noted span rebuilt take `ms` longer, the car held (tests: a long build of stored API data).
