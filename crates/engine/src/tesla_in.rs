@@ -363,20 +363,54 @@ pub(crate) struct ApiData {
 /// is coalesced while it waits, so an input that sends faster than the car's work runs (a stream under load, a car
 /// held by long work) never piles up work items on the shared workers: one [`Work::ApiData`] per car and one
 /// [`Work::ApiMeta`] and [`Work::OffCan`] per car and input are queued at most, each taking what waits once it holds
-/// the car's lock.
+/// the car's lock. What is stored is what each batch or value set would store as its own work item.
 #[derive(Default)]
 pub(crate) struct Told {
-    /// The data waiting, in the order it came: a batch of the same input as the last one waiting is appended to it
-    /// (its samples after the last one's, so a second sent again is stored as the newer: [`normalize`]).
+    /// The batches waiting, in the order they came, each stored as it was sent: never joined, as a batch's samples
+    /// are seen as the car online between them ([`seen`]), laid after its facts.
     data: std::collections::VecDeque<ApiData>,
     /// A [`Work::ApiData`] for the car is queued and has not taken `data` yet.
     data_queued: bool,
-    /// Per input, the newest values beside the samples waiting, a [`Work::ApiMeta`] queued for each: an older one
-    /// waiting is passed over as its work would pass it over once the newer is kept ([`Engine::work_api_meta`]).
-    meta: std::collections::HashMap<Input, tesla::ApiMeta>,
-    /// Per input, the newest readings no CAN message carries waiting (when, what), a [`Work::OffCan`] queued for each:
-    /// the newest reading wins as it does when kept ([`Engine::put_off_can`]).
-    off_can: std::collections::HashMap<Input, (u64, model::OffCan)>,
+    /// Per input, the values beside the samples waiting, oldest first, a [`Work::ApiMeta`] queued for each
+    /// ([`wait_values`]).
+    meta: std::collections::HashMap<Input, Vec<tesla::ApiMeta>>,
+    /// Per input, the readings no CAN message carries waiting (when, what), oldest first, a [`Work::OffCan`] queued
+    /// for each ([`wait_values`]).
+    off_can: std::collections::HashMap<Input, Vec<(u64, model::OffCan)>>,
+}
+
+/// A software version a value set names, as it is kept ([`records::note_input_version`]).
+fn named_version(v: Option<&str>) -> Option<&str> {
+    v.map(str::trim).filter(|v| !v.is_empty())
+}
+
+/// Adds an input's value set read at `at(&new)` to those waiting for the car's work (oldest first): whether its work
+/// is to be queued (none waited). Each set is all the input's values then, so a newer one replaces an older one,
+/// save for the version it names (`version`): when one was first and last seen is kept ([`Engine::work_api_meta`],
+/// [`records::note_input_version`]), so the first and the last set of a run naming the same version both wait, and
+/// a set naming no version waits only while it is the newest. One read before the newest waiting, sent late, is
+/// passed over as its work would pass it over once the newest is kept.
+fn wait_values<T>(waiting: &mut Vec<T>, new: T, at: impl Fn(&T) -> u64, version: impl Fn(&T) -> Option<&str>) -> bool {
+    let Some(last) = waiting.last() else {
+        waiting.push(new);
+        return true;
+    };
+    if at(&new) < at(last) {
+        return false;
+    }
+    if named_version(version(last)).is_none() {
+        waiting.pop();
+    }
+    waiting.push(new);
+    while let [.., a, b, c] = waiting.as_slice()
+        && let Some(v) = named_version(version(c))
+        && named_version(version(b)) == Some(v)
+        && named_version(version(a)) == Some(v)
+    {
+        let between = waiting.len() - 2;
+        waiting.remove(between);
+    }
+    false
 }
 
 impl Told {
@@ -401,18 +435,12 @@ impl Engine {
         }
         // the car's Now at once (the fast path), the history in the background
         self.live_points(input, car, &samples);
-        // (queued before the work goes out, in the order fed, and to the car's work queued that has not taken its data
+        // (queued before the work goes out, in the order fed, for the car's work queued that has not taken its data
         // yet when there is one: see `api_told`)
         let send = {
             let mut told = lock(&self.inner.api_told);
             let t = told.entry(car).or_default();
-            match t.data.back_mut() {
-                Some(last) if last.input == input => {
-                    last.samples.extend(samples);
-                    last.facts.extend(facts);
-                }
-                _ => t.data.push_back(ApiData { input, samples, facts }),
-            }
+            t.data.push_back(ApiData { input, samples, facts });
             !std::mem::replace(&mut t.data_queued, true)
         };
         if send {
@@ -436,21 +464,11 @@ impl Engine {
             return;
         }
         self.live_meta(input, car, &meta);
-        // (the newest waiting for the car's work queued, when there is one: see `api_told`)
+        // (waiting for the car's work queued, when there is one: see `api_told`)
         let send = {
             let mut told = lock(&self.inner.api_told);
-            match told.entry(car).or_default().meta.entry(input) {
-                std::collections::hash_map::Entry::Occupied(mut o) => {
-                    if meta.at_ms >= o.get().at_ms {
-                        o.insert(meta);
-                    }
-                    false
-                }
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert(meta);
-                    true
-                }
-            }
+            let waiting = told.entry(car).or_default().meta.entry(input).or_default();
+            wait_values(waiting, meta, |m| m.at_ms, |m| m.car_version.as_deref())
         };
         if send {
             self.send(Work::ApiMeta { input, car });
@@ -463,21 +481,11 @@ impl Engine {
             return;
         }
         self.live_off_can(input, car, at_ms, &values);
-        // (the newest waiting for the car's work queued, when there is one: see `api_told`)
+        // (waiting for the car's work queued, when there is one: see `api_told`)
         let send = {
             let mut told = lock(&self.inner.api_told);
-            match told.entry(car).or_default().off_can.entry(input) {
-                std::collections::hash_map::Entry::Occupied(mut o) => {
-                    if at_ms >= o.get().0 {
-                        o.insert((at_ms, values));
-                    }
-                    false
-                }
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert((at_ms, values));
-                    true
-                }
-            }
+            let waiting = told.entry(car).or_default().off_can.entry(input).or_default();
+            wait_values(waiting, (at_ms, values), |r| r.0, |r| r.1.version.as_deref())
         };
         if send {
             self.send(Work::OffCan { input, car });
@@ -496,27 +504,36 @@ impl Engine {
         got
     }
 
-    /// Tests: [`Engine::work_api_meta`] for `meta` as if it was the input's newest waiting for the car.
+    /// Tests: [`Engine::work_api_meta`] for `meta` as if it was all of the input's waiting for the car.
     #[cfg(test)]
     pub(crate) fn work_api_meta_for_tests(&self, input: Input, car: CarId, meta: tesla::ApiMeta) -> Result<()> {
-        lock(&self.inner.api_told).entry(car).or_default().meta.insert(input, meta);
+        lock(&self.inner.api_told).entry(car).or_default().meta.insert(input, vec![meta]);
         self.work_api_meta(input, car)
     }
 
-    /// Keeps an input's newest values no CAN message carries waiting for the car (its newest reading wins) and tells
-    /// the car's Now.
+    /// Keeps an input's values no CAN message carries waiting for the car, oldest first (its newest reading wins) and
+    /// tells the car's Now. A reading that fails to be kept leaves the others kept: the first error is returned.
     pub(crate) fn work_off_can(&self, input: Input, car: CarId) -> Result<()> {
-        let newer = {
+        let mut first_err = None;
+        let mut newer = false;
+        {
             let l = self.car_lock(car);
             let _held = self.lock_live_named(car, &l, &format!("{input:?}'s readings"));
-            let Some((at_ms, values)) = self.take_api_told(car, |t| t.off_can.remove(&input)) else { return Ok(()) };
-            self.put_off_can(input, car, at_ms, values)?
-        };
+            let waiting = self.take_api_told(car, |t| t.off_can.remove(&input)).unwrap_or_default();
+            for (at_ms, values) in waiting {
+                match self.put_off_can(input, car, at_ms, values) {
+                    Ok(kept) => newer |= kept,
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
+            }
+        }
         // (the fast path sent it already when it kept it first)
         if newer {
             self.emit_now(car);
         }
-        Ok(())
+        first_err.map_or(Ok(()), Err)
     }
 
     /// Keeps an input's values no CAN message carries, unless a newer reading is kept (or the very same one):
@@ -814,11 +831,22 @@ impl Engine {
 
     /// Keeps an API input's values beside its samples: a new software version is an update row (naming the input), a
     /// car still called "New car" takes the name it has in the Tesla app, and the rest is kept for the car's `config`
-    /// and Now. The input's newest values waiting for the car are the ones kept ([`Told::meta`]).
+    /// and Now. The input's values waiting for the car are kept oldest first ([`Told::meta`]); a set that fails to be
+    /// kept leaves the others kept: the first error is returned.
     pub(crate) fn work_api_meta(&self, input: Input, car: CarId) -> Result<()> {
         let l = self.car_lock(car);
         let _held = self.lock_live_named(car, &l, &format!("{input:?}'s values"));
-        let Some(meta) = self.take_api_told(car, |t| t.meta.remove(&input)) else { return Ok(()) };
+        let mut first_err = None;
+        for meta in self.take_api_told(car, |t| t.meta.remove(&input)).unwrap_or_default() {
+            if let Err(e) = self.keep_api_meta(input, car, meta) {
+                first_err.get_or_insert(e);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
+    /// [`Engine::work_api_meta`] for one value set, the car's lock held.
+    fn keep_api_meta(&self, input: Input, car: CarId, meta: tesla::ApiMeta) -> Result<()> {
         let db = &self.inner.db;
         if db.car(car)?.is_none() {
             return Ok(());
@@ -1178,8 +1206,9 @@ mod api_order_tests {
     }
 
     /// Many batches for one car sent while its work waits (a worker held, the car busy) are one work item on the shared
-    /// queue, not one each: it stores every point of all of them in the order they came (a second sent again is
-    /// stored as the newer), another input's batch between them in its place.
+    /// queue, not one each: it stores every point of all of them in the order they came, a batch at a time as each
+    /// would be stored at once (a second sent again is stored as the newer), another input's batch between them in its
+    /// place.
     #[test]
     fn many_batches_for_a_car_whose_work_waits_are_one_work_item_with_every_point_in_order() {
         let (_dir, e, car) = kit();
@@ -1192,7 +1221,7 @@ mod api_order_tests {
             }
         }
         assert_eq!(queued(&e), vec![("data", car, Input::TeslaApi)], "one work item for all the car's batches");
-        // (three runs of data waiting: the Tesla API's to the TeslaFi batch, that batch, the Tesla API's after it)
+        // (every batch waiting as it came, the TeslaFi one among them)
         let order = Arc::new(Mutex::new(Vec::new()));
         {
             let order = order.clone();
@@ -1203,7 +1232,7 @@ mod api_order_tests {
             }));
         }
         e.work_api_data(car).unwrap();
-        assert_eq!(lock(&order).len(), 3, "stored by the one work item, a run at a time");
+        assert_eq!(lock(&order).len() as u64, n + 1, "stored by the one work item, a batch at a time");
         assert_eq!(stored(&e, car, Input::TeslaApi, t, t + 2 * n * 1000), batches_stored(t, n));
         assert_eq!(stored(&e, car, Input::TeslafiApi, t, t + 1000), vec![(t, Some(7.0))]);
         assert!(lock(&e.inner.api_told).is_empty(), "nothing left waiting");
@@ -1212,6 +1241,146 @@ mod api_order_tests {
         assert_eq!(queued(&e), vec![("data", car, Input::TeslaApi)]);
         e.work_api_data(car).unwrap();
         assert_eq!(stored(&e, car, Input::TeslaApi, t, t + 2 * (n + 1) * 1000), batches_stored(t, n + 1));
+    }
+
+    /// TeslaFi's polls sent while the car's work waits are stored one at a time as they came, not joined: a poll with
+    /// values, asleep polls, then a poll with values leave the car asleep between them, as when each is stored at once
+    /// (joined, the two polls' values would be seen as one stretch online over the sleep).
+    #[test]
+    fn polls_whose_work_waits_keep_the_sleep_between_them() {
+        let (_dir, e, car) = kit();
+        let t = 1_800_000_000_000;
+        let asleep = ApiSpan {
+            start_ms: t + 60_000,
+            end_ms: t + 120_000,
+            state: ApiState::Asleep,
+            data: false,
+            inputs: Inputs::NONE,
+        };
+        e.feed_points(Input::TeslafiApi, car, vec![speed_at(t, 0.0)], Vec::new());
+        e.feed_points(Input::TeslafiApi, car, Vec::new(), vec![asleep]);
+        e.feed_points(Input::TeslafiApi, car, vec![speed_at(t + 140_000, 0.0)], Vec::new());
+        assert_eq!(queued(&e), vec![("data", car, Input::TeslafiApi)], "one work item for the car's polls");
+        e.work_api_data(car).unwrap();
+        let day = records::api_day(&e.inner.db, car, Input::TeslafiApi, records::day_of(t)).unwrap();
+        let of = |state: ApiState| -> Vec<(u64, u64)> {
+            day.iter().filter(|s| s.state == state).map(|s| (s.start_ms, s.end_ms)).collect()
+        };
+        assert_eq!(of(ApiState::Asleep), vec![(t + 60_000, t + 120_000)], "{day:?}");
+        assert_eq!(of(ApiState::Online), vec![(t, t + 1000), (t + 140_000, t + 141_000)], "{day:?}");
+        assert!(lock(&e.inner.api_told).is_empty(), "nothing left waiting");
+    }
+
+    /// How many of the Tesla API's value sets wait for the car.
+    fn waiting_values(e: &Engine, car: CarId) -> usize {
+        lock(&e.inner.api_told).get(&car).and_then(|t| t.meta.get(&Input::TeslaApi)).map_or(0, Vec::len)
+    }
+
+    fn api_values(at_ms: u64, version: &str, limit: f64) -> tesla::ApiMeta {
+        tesla::ApiMeta { at_ms, car_version: Some(version.into()), charge_limit_soc: Some(limit), ..Default::default() }
+    }
+
+    /// The versions `input` said the car ran, as `(version, first_ms, last_ms)`.
+    fn versions_seen(e: &Engine, car: CarId, input: Input) -> Vec<(String, u64, u64)> {
+        records::input_versions(&e.inner.db, car)
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.input == input)
+            .map(|s| (s.version, s.first_ms, s.last_ms))
+            .collect()
+    }
+
+    /// Values that name a new software version, then newer values sent while their work waits: the version is seen
+    /// first when it was read, not when the newer values were (its update row ends then), and a version between two
+    /// others sent in the same wait keeps its update row.
+    #[test]
+    fn values_waiting_keep_when_each_version_was_first_seen() {
+        let (_dir, e, car) = kit();
+        let t = 1_800_000_000_000;
+        let s = 1000;
+        e.api_meta(Input::TeslaApi, car, api_values(t, "2026.20.1", 80.0));
+        queued(&e);
+        e.work_api_meta(Input::TeslaApi, car).unwrap();
+        // (a new version read at 60 s, then the charge limit changed at 600 s, while the work waits)
+        for (at, v, limit) in [(60, "2026.32.5", 80.0), (120, "2026.32.5", 80.0), (600, "2026.32.5", 90.0)] {
+            e.api_meta(Input::TeslaApi, car, api_values(t + at * s, v, limit));
+        }
+        assert_eq!(queued(&e), vec![("meta", car, Input::TeslaApi)], "one work item for the car's values");
+        assert_eq!(waiting_values(&e, car), 2, "the first and the last of the version's waiting, not the one between");
+        e.work_api_meta(Input::TeslaApi, car).unwrap();
+        // (two versions more in one wait)
+        for (at, v) in [(1000, "2026.38.2"), (1100, "2026.38.2"), (1200, "2026.44.1"), (1300, "2026.44.1")] {
+            e.api_meta(Input::TeslaApi, car, api_values(t + at * s, v, 90.0));
+        }
+        e.work_api_meta(Input::TeslaApi, car).unwrap();
+        let db = &e.inner.db;
+        let mut rows: Vec<(String, u64, Option<u64>)> = db
+            .list::<UpdateRow>(car, &db::Query::default())
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|u| (u.update.version, u.update.start_ms, u.update.end_ms))
+            .collect();
+        rows.sort_by_key(|r| r.1);
+        assert_eq!(
+            rows,
+            vec![
+                ("2026.20.1".to_string(), t, Some(t)),
+                ("2026.32.5".to_string(), t + s, Some(t + 60 * s)),
+                ("2026.38.2".to_string(), t + 601 * s, Some(t + 1000 * s)),
+                ("2026.44.1".to_string(), t + 1101 * s, Some(t + 1200 * s)),
+            ]
+        );
+        assert_eq!(
+            versions_seen(&e, car, Input::TeslaApi),
+            vec![
+                ("2026.20.1".to_string(), t, t),
+                ("2026.32.5".to_string(), t + 60 * s, t + 600 * s),
+                ("2026.38.2".to_string(), t + 1000 * s, t + 1100 * s),
+                ("2026.44.1".to_string(), t + 1200 * s, t + 1300 * s),
+            ]
+        );
+        let api = records::api_meta(db, car, Input::TeslaApi).unwrap().meta;
+        assert_eq!((api.at_ms, api.charge_limit_soc), (t + 1300 * s, Some(90.0)), "the newest kept");
+        assert!(lock(&e.inner.api_told).is_empty(), "nothing left waiting");
+    }
+
+    /// Readings no CAN message carries sent while their work waits: each version is seen first when it was read, not
+    /// when a newer reading was, and a version between two others sent in the same wait is kept.
+    #[test]
+    fn readings_waiting_keep_when_each_version_was_first_seen() {
+        let (_dir, e, car) = kit();
+        let t = 1_800_000_000_000;
+        let s = 1000;
+        let read = |v: &str, locked: bool| model::OffCan {
+            version: Some(v.into()),
+            locked: Some(locked),
+            ..model::OffCan::default()
+        };
+        for (at, v, locked) in [
+            (0, "2026.20.1", false),
+            (60, "2026.32.5", false),
+            (120, "2026.32.5", true),
+            (180, "2026.32.5", false),
+            (200, "2026.38.2", false),
+            (300, "2026.44.1", true),
+        ] {
+            e.off_can(Input::TeslafiApi, car, t + at * s, read(v, locked));
+        }
+        assert_eq!(queued(&e), vec![("off_can", car, Input::TeslafiApi)], "one work item for the car's readings");
+        e.work_off_can(Input::TeslafiApi, car).unwrap();
+        assert_eq!(
+            versions_seen(&e, car, Input::TeslafiApi),
+            vec![
+                ("2026.20.1".to_string(), t, t),
+                ("2026.32.5".to_string(), t + 60 * s, t + 180 * s),
+                ("2026.38.2".to_string(), t + 200 * s, t + 200 * s),
+                ("2026.44.1".to_string(), t + 300 * s, t + 300 * s),
+            ]
+        );
+        let fi = records::off_can_of(&e.inner.db, car, Input::TeslafiApi).unwrap();
+        assert_eq!((fi.at_ms, fi.values.locked), (t + 300 * s, Some(true)), "the newest kept");
+        assert!(lock(&e.inner.api_told).is_empty(), "nothing left waiting");
     }
 
     /// An input's values beside its samples, and its readings no CAN message carries, sent many times while their
@@ -1236,6 +1405,7 @@ mod api_order_tests {
             tesla::ApiMeta { at_ms: t, charge_limit_soc: Some(50.0), ..Default::default() },
         );
         e.off_can(Input::TeslafiApi, car, t, model::OffCan { locked: Some(false), ..model::OffCan::default() });
+        assert_eq!(waiting_values(&e, car), 1, "values that name no version: the newest waits alone");
         // another input's and another car's are their own
         let tm = tesla::ApiMeta { at_ms: t, est_range_km: Some(250.0), ..Default::default() };
         e.api_meta(Input::TeslamateLocal, car, tm.clone());
