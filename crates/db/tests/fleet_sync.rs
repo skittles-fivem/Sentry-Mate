@@ -1,0 +1,236 @@
+//! The fleet's writes and reads under load: every change waiting is written with one sync (group commit), a read
+//! never waits for a sync and sees only what is on disk, a failed sync fails every change it carried and shows none
+//! of them, and a reopened db holds every change acknowledged, in the order it was made.
+//!
+//! A test hook ([`db::Db::fleet_sync_hook`]) runs before each write of the fleet's journal: it parks or slows the
+//! sync, or fails it, so these timings don't depend on the disk.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use common::*;
+use db::{Error, FleetQuery, Options, StateRow};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+fn now(car: model::CarId, at_ms: u64) -> model::Now {
+    model::Now { car, at_ms, ..Default::default() }
+}
+
+/// Every car's entry, by id.
+fn entries(db: &db::Db) -> Vec<db::FleetEntry> {
+    let mut out: Vec<db::FleetEntry> =
+        db.car_ids().unwrap().into_iter().map(|id| db.entry(id).unwrap().unwrap()).collect();
+    out.sort_by_key(|e| e.car.id);
+    out
+}
+
+#[test]
+fn reads_do_not_wait_for_a_fleet_sync() {
+    let t = test_db(Options::default());
+    let car = t.db.create_car(new_car("A", &["key-a"])).unwrap().id;
+    let other = t.db.create_car(new_car("B", &["key-b"])).unwrap().id;
+    t.db.set_now(now(car, DAY0)).unwrap();
+    // the next sync parks until it is let go
+    let (parked_tx, parked_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (parked_tx, go_rx) = (Mutex::new(parked_tx), Mutex::new(go_rx));
+    t.db.fleet_sync_hook(Some(Arc::new(move || {
+        parked_tx.lock().unwrap().send(()).unwrap();
+        go_rx.lock().unwrap().recv().unwrap();
+        Ok(())
+    })));
+    let db = t.db.clone();
+    let writer = std::thread::spawn(move || db.set_now(now(car, DAY0 + 1_000)));
+    parked_rx.recv_timeout(Duration::from_secs(10)).expect("the write reaches its sync");
+    // reads from another thread while the sync is parked
+    let db = t.db.clone();
+    let (read_tx, read_rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let start = Instant::now();
+        let key = db.car_for_key("key-a").unwrap();
+        let entry = db.entry(car).unwrap();
+        let rec = db.car(car).unwrap();
+        let ids = db.car_ids().unwrap();
+        let page = db.fleet(&FleetQuery::default()).unwrap();
+        // a car's table read for the first time (its summary checked against it)
+        let rows = db.count::<StateRow>(other).unwrap();
+        read_tx.send(start.elapsed()).unwrap();
+        (key, entry, rec, ids, page, rows)
+    });
+    let took = read_rx.recv_timeout(Duration::from_millis(50));
+    // (let the sync go whatever happened, so a failure here never hangs)
+    t.db.fleet_sync_hook(None);
+    go_tx.send(()).unwrap();
+    let (key, entry, rec, ids, page, rows) = reader.join().unwrap();
+    writer.join().unwrap().unwrap();
+    let took = took.expect("the reads returned within 50 ms while a fleet sync was parked");
+    eprintln!("reads while a sync is parked: {took:?}");
+    assert_eq!(key, Some(car));
+    assert!(rec.is_some());
+    assert_eq!(ids, vec![car, other]);
+    assert_eq!(page.cars.len(), 2);
+    assert_eq!(rows, 0);
+    // what was read is what was on disk then: not the Now still being written
+    assert_eq!(entry.unwrap().summary.now.map(|n| n.at_ms), Some(DAY0));
+    assert_eq!(t.db.entry(car).unwrap().unwrap().summary.now.map(|n| n.at_ms), Some(DAY0 + 1_000));
+}
+
+#[test]
+fn many_writers_share_a_few_syncs() {
+    let t = test_db(Options::default());
+    let cars: Vec<model::CarId> =
+        (0..256).map(|i| t.db.create_car(new_car(&format!("Car {i}"), &[&format!("key-{i}")])).unwrap().id).collect();
+    // each sync takes 5 ms more, as a slow disk's would
+    let syncs = Arc::new(AtomicU64::new(0));
+    let counted = syncs.clone();
+    t.db.fleet_sync_hook(Some(Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(5));
+        Ok(())
+    })));
+    let start_line = Arc::new(Barrier::new(cars.len() + 1));
+    let threads: Vec<_> = cars
+        .iter()
+        .map(|&car| {
+            let (db, start_line) = (t.db.clone(), start_line.clone());
+            std::thread::spawn(move || {
+                start_line.wait();
+                let start = Instant::now();
+                db.set_now(now(car, DAY0 + u64::from(car))).unwrap();
+                start.elapsed()
+            })
+        })
+        .collect();
+    start_line.wait();
+    let start = Instant::now();
+    let each: Vec<Duration> = threads.into_iter().map(|h| h.join().unwrap()).collect();
+    let all = start.elapsed();
+    t.db.fleet_sync_hook(None);
+    let syncs = syncs.load(Ordering::SeqCst);
+    let slowest = each.iter().max().copied().unwrap_or_default();
+    eprintln!("256 writers, 5 ms a sync: {syncs} syncs, all done in {all:?}, the slowest writer {slowest:?}");
+    for &car in &cars {
+        assert_eq!(t.db.entry(car).unwrap().unwrap().summary.now.map(|n| n.at_ms), Some(DAY0 + u64::from(car)));
+    }
+    assert!(syncs <= 32, "{syncs} syncs for 256 writes");
+    assert!(all <= Duration::from_secs(1), "256 writes took {all:?}");
+}
+
+#[test]
+fn a_reopened_fleet_has_every_change_in_order() {
+    // folded often, so a fold comes between batches too
+    let opts = Options { fold_min_bytes: 1, ..Options::default() };
+    let mut t = test_db(opts.clone());
+    let cars: Vec<model::CarId> =
+        (0..4).map(|i| t.db.create_car(new_car(&format!("Car {i}"), &[&format!("key-{i}")])).unwrap().id).collect();
+    t.db.fleet_sync_hook(Some(Arc::new(|| {
+        std::thread::sleep(Duration::from_millis(1));
+        Ok(())
+    })));
+    // many writers on the same few cars: each change replaces the car's whole entry, so the last one written wins
+    // only if the journal has them in the order they were made
+    let start_line = Arc::new(Barrier::new(32));
+    let threads: Vec<_> = (0..32u64)
+        .map(|i| {
+            let (db, start_line, cars) = (t.db.clone(), start_line.clone(), cars.clone());
+            std::thread::spawn(move || {
+                start_line.wait();
+                let mut rng = Rng::new(i + 1);
+                for n in 0..20u64 {
+                    let car = *rng.pick(&cars);
+                    let mut c = db.car(car).unwrap().unwrap();
+                    if n % 3 == 0 {
+                        c.name = format!("Car {car} by {i}.{n}");
+                        db.update_car(c).unwrap();
+                    } else {
+                        db.set_now(now(car, DAY0 + rng.u64() % 100_000)).unwrap();
+                    }
+                }
+            })
+        })
+        .collect();
+    for h in threads {
+        h.join().unwrap();
+    }
+    t.db.fleet_sync_hook(None);
+    let before = entries(&t.db);
+    t.reopen(opts);
+    assert_eq!(entries(&t.db), before);
+}
+
+// -- what the db's stats tell of it --
+
+#[test]
+fn a_failed_sync_fails_every_change_it_carried() {
+    let mut t = test_db(Options::default());
+    let cars: Vec<model::CarId> =
+        (0..9).map(|i| t.db.create_car(new_car(&format!("Car {i}"), &[&format!("key-{i}")])).unwrap().id).collect();
+    for &car in &cars {
+        t.db.set_now(now(car, DAY0)).unwrap();
+    }
+    // the first sync parks until the others are waiting behind it, the second fails
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let go_rx = Mutex::new(go_rx);
+    let calls = Arc::new(AtomicU64::new(0));
+    let counted = calls.clone();
+    t.db.fleet_sync_hook(Some(Arc::new(move || match counted.fetch_add(1, Ordering::SeqCst) {
+        0 => {
+            go_rx.lock().unwrap().recv().unwrap();
+            Ok(())
+        }
+        1 => Err(Error::Io(std::io::Error::other("the disk is gone"))),
+        _ => Ok(()),
+    })));
+    let base = t.db.stats();
+    let spawn = |car: model::CarId, at_ms: u64| {
+        let db = t.db.clone();
+        std::thread::spawn(move || db.set_now(now(car, at_ms)))
+    };
+    let first = spawn(cars[0], DAY0 + 1);
+    let wait_for = |commits: u64| {
+        let start = Instant::now();
+        while t.db.stats().fleet_commits < base.fleet_commits + commits {
+            assert!(start.elapsed() < Duration::from_secs(10), "the changes were never taken in");
+            std::thread::yield_now();
+        }
+    };
+    wait_for(1);
+    let rest: Vec<_> = cars[1..].iter().map(|&car| spawn(car, DAY0 + 2)).collect();
+    wait_for(9);
+    go_tx.send(()).unwrap();
+    first.join().unwrap().unwrap();
+    for h in rest {
+        let e = h.join().unwrap().expect_err("a change whose sync failed");
+        assert!(e.to_string().contains("the disk is gone"), "{e}");
+    }
+    let after = t.db.stats();
+    assert_eq!(after.fleet_commits - base.fleet_commits, 9);
+    assert_eq!(after.fleet_syncs - base.fleet_syncs, 2);
+    assert_eq!(after.fleet_max_batch, 8);
+    // none of the failed changes shows, and the next change works
+    assert_eq!(t.db.entry(cars[0]).unwrap().unwrap().summary.now.map(|n| n.at_ms), Some(DAY0 + 1));
+    for &car in &cars[1..] {
+        assert_eq!(t.db.entry(car).unwrap().unwrap().summary.now.map(|n| n.at_ms), Some(DAY0));
+    }
+    t.db.set_now(now(cars[1], DAY0 + 3)).unwrap();
+    assert_eq!(t.db.entry(cars[1]).unwrap().unwrap().summary.now.map(|n| n.at_ms), Some(DAY0 + 3));
+    t.db.fleet_sync_hook(None);
+    let before = entries(&t.db);
+    t.reopen(Options::default());
+    assert_eq!(entries(&t.db), before);
+}
+
+#[test]
+fn the_stats_count_the_fleet_commits_and_syncs() {
+    let t = test_db(Options::default());
+    let car = t.db.create_car(new_car("A", &["key-a"])).unwrap().id;
+    let base = t.db.stats();
+    t.db.set_now(now(car, DAY0)).unwrap();
+    // an older Now is no change: nothing written
+    t.db.set_now(now(car, DAY0 - 1)).unwrap();
+    let s = t.db.stats();
+    assert_eq!((s.fleet_commits - base.fleet_commits, s.fleet_syncs - base.fleet_syncs), (1, 1));
+    assert!(s.fleet_max_batch >= 1);
+}
