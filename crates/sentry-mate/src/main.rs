@@ -3017,6 +3017,7 @@ impl Control {
                 self.test.apps.send_modify(|s| s.push(a.downgrade()));
             }
             self.test.starts.send_modify(|s| s.push((e.engine.clone(), _offer.offer.clone())));
+            self.test.uploads.send_modify(|s| s.push(Arc::downgrade(&_offer.uploads)));
         }
     }
 
@@ -3041,6 +3042,8 @@ struct TestHooks {
     accounts: tokio::sync::watch::Sender<Vec<std::sync::Weak<accounts::Accounts>>>,
     /// Each start's web side's state, in turn (held weakly, as the accounts).
     apps: tokio::sync::watch::Sender<Vec<web::WeakAppState>>,
+    /// Each start's uploads (the upload port's state), in turn (held weakly).
+    uploads: tokio::sync::watch::Sender<Vec<std::sync::Weak<Uploads>>>,
     restart: tokio::sync::Notify,
 }
 
@@ -3741,6 +3744,48 @@ mod tests {
                 assert!(ctl.test.apps.borrow()[1].upgrade().is_some(), "the second start's web state is gone");
             } => {}
         }
+        ctl.stop.send_replace(true);
+        let r = tokio::time::timeout(Duration::from_secs(20), &mut serving).await;
+        let Ok(r) = r else { panic!("the server still ran 20 s after the stop signal") };
+        r.unwrap();
+    }
+
+    /// The server starts again into a start whose data moved away (which gives the uploads no live sink of its own):
+    /// the first start's web side's state and its engine are let go, though the first start's uploads
+    /// (the upload port's state, here held as a connection of it still open would) outlive the restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn after_a_restart_into_a_moved_away_start_the_first_starts_web_state_is_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctl, d, k) = new_server(dir.path());
+        let net = Net { bind: "127.0.0.1".into(), upload: 0, web: 0 };
+        let env = MoveEnv::default();
+        let serving = serve(&d, &k, &net, &[], &env, accounts::Hashing::FAST_FOR_TESTS, &ctl);
+        tokio::pin!(serving);
+        let mut starts = ctl.test.starts.subscribe();
+        let first_uploads = tokio::select! {
+            r = &mut serving => panic!("the server ended: {r:?}"),
+            up = async {
+                first_start(&ctl).await;
+                let up = ctl.test.uploads.borrow()[0].upgrade().unwrap();
+                // the data moved away, as a finished move leaves it on the disk: the next start is one whose data moved
+                let v = Vault::open(&d, &k).unwrap();
+                moving::old::mark_moved_for_tests(&d, &v, "192.0.2.30", true).unwrap();
+                ctl.test.restart.notify_one();
+                let again = tokio::time::timeout(Duration::from_secs(120), starts.wait_for(|s| s.len() == 2)).await;
+                assert!(again.is_ok(), "the server didn't start again");
+                assert!(ctl.test.starts.borrow()[1].1.is_moved(), "the second start is not one whose data moved away");
+                let app = ctl.test.apps.borrow()[0].clone();
+                for _ in 0..600 {
+                    if app.upgrade().is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert!(app.upgrade().is_none(), "the first start's web state is still held 30 s after the restart");
+                up
+            } => up,
+        };
+        drop(first_uploads);
         ctl.stop.send_replace(true);
         let r = tokio::time::timeout(Duration::from_secs(20), &mut serving).await;
         let Ok(r) = r else { panic!("the server still ran 20 s after the stop signal") };

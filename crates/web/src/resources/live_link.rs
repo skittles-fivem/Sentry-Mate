@@ -572,20 +572,24 @@ pub fn forget_old_links(app: &AppState) {
 }
 
 /// The live streams as the upload port's live stream reads them: a car's upload token opens its car's live view while
-/// the car's live stream is on.
+/// the car's live stream is on. It holds the web side's state weakly: the uploads it is given to outlive the start
+/// (the upload port's state, a connection of it still open), and a strong hold would keep that start's state and its
+/// engine (their open files) for good once the server started again (into a start whose data moved away, which gives
+/// the uploads no sink of its own). With the state gone, a stream is refused (its car's live stream as off).
 struct Sink {
-    app: AppState,
+    app: crate::WeakAppState,
 }
 
 impl LiveSink for Sink {
     fn open_upload(&self, token: &ingest::tokens::Token) -> Result<Opened, Refused> {
-        let e = self.app.service::<Engine>().map_err(|_| Refused::NoCar)?;
+        let app = self.app.upgrade().ok_or(Refused::Off)?;
+        let e = app.service::<Engine>().map_err(|_| Refused::NoCar)?;
         let car = engine::query::keys::car_of_token(&e, token).ok().flatten().ok_or(Refused::NoCar)?;
-        if !self.app.car_exists(car) {
+        if !app.car_exists(car) {
             return Err(Refused::NoCar);
         }
         let id = ids::car(car);
-        if !self.app.live_streams.stream_on(&id) {
+        if !app.live_streams.stream_on(&id) {
             return Err(Refused::Off);
         }
         let wanted = e.live_can_open(car).ok_or(Refused::NoCar)?;
@@ -593,19 +597,20 @@ impl LiveSink for Sink {
     }
 
     fn frames(&self, id: &str, frames: &[logfmt::Frame]) -> bool {
+        let Some(app) = self.app.upgrade() else { return false };
         let car: Option<CarId> = id.split(':').next().and_then(ids::parse_car);
         // (the car's live stream turned off: its stream is refused at its next frames)
-        let current = id.strip_suffix(UPLOAD_STREAM).is_some_and(|c| self.app.live_streams.stream_on(c));
+        let current = id.strip_suffix(UPLOAD_STREAM).is_some_and(|c| app.live_streams.stream_on(c));
         match (current, car) {
-            (true, Some(car)) => self.app.service::<Engine>().is_ok_and(|e| e.live_can_frames(car, frames)),
+            (true, Some(car)) => app.service::<Engine>().is_ok_and(|e| e.live_can_frames(car, frames)),
             _ => false,
         }
     }
 }
 
-/// The sink the upload port's live stream hands its frames to.
+/// The sink the upload port's live stream hands its frames to (it holds `app` weakly: [`Sink`]).
 pub fn sink(app: &AppState) -> Arc<dyn LiveSink> {
-    Arc::new(Sink { app: app.clone() })
+    Arc::new(Sink { app: app.downgrade() })
 }
 
 #[cfg(test)]

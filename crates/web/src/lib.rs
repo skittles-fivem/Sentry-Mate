@@ -184,7 +184,8 @@ impl std::ops::Deref for AppState {
     }
 }
 
-/// An [`AppState`] held without keeping it alive: for what the state's own parts hold (the engine's import replay),
+/// An [`AppState`] held without keeping it alive: for what the state's own parts hold (the engine's import replay, the
+/// uploads' live sink),
 /// so that a server started again in the same process lets the last start's state and engine go.
 #[derive(Clone)]
 pub struct WeakAppState(std::sync::Weak<Inner>);
