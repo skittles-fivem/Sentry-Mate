@@ -102,7 +102,8 @@ impl Heavy {
 /// Runs `f` (a log-decoding engine query) off the async threads in `turn`, with a cancel flag that is set once this
 /// future is dropped. `writer`: the history's ([`crate::AppState::history_writer`], taken once the turn is had, never
 /// while waiting for it), held while `f` runs: a stop of the history waits for it (a query may keep what it worked
-/// out), and once the history is stopping none starts (`503 stopping`).
+/// out), and once the history is stopping none starts (`503 stopping`), and one under way is cancelled as a dropped
+/// request's is: the web side answers on while the history stops (a move), and its request would hold the stop back.
 pub(crate) async fn blocking<R: Send + 'static>(
     writer: Option<engine::HeldWriter>,
     turn: Turn,
@@ -112,8 +113,12 @@ pub(crate) async fn blocking<R: Send + 'static>(
     let _cancel = CancelOnDrop(flag.clone());
     tokio::task::spawn_blocking(move || {
         let _turn = turn;
-        let _writer = writer;
-        engine::query::decoding::with_cancel(flag, f)
+        // (under a writer it stops once the history is stopping too: the stop waits for the writer, and the web side
+        // still answers while it stops, so a request still there would hold it back)
+        match &writer {
+            Some(w) => w.with_cancel(flag, f),
+            None => engine::query::decoding::with_cancel(flag, f),
+        }
     })
     .await
     .map_err(|e| ApiError::server(format!("a task failed: {e}")))?
@@ -202,5 +207,37 @@ mod tests {
         assert_eq!(seen, Ok(true), "the work saw it was cancelled");
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(h.turn(2).await.is_ok(), "free once the work ended");
+    }
+
+    /// A long decode under a writer of the history whose request is still there (the web side answers on while the
+    /// history stops for a move) is cancelled once the history is stopping: the stop waits for its writer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_decode_under_a_writer_stops_once_the_history_is_stopping() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let store = ingest::Store::new(data.join("can"), v.clone());
+        let e = engine::Engine::new(db::Db::open(&data, v, db::Options::default()).unwrap(), store, Default::default());
+        let h = Heavy::new(1, Duration::from_millis(50));
+        let turn = h.turn(1).await.unwrap();
+        let writer = e.hold_writer();
+        assert!(writer.is_some());
+        let req = tokio::spawn(blocking(writer, turn, move || {
+            // an all-time decode: it looks at the flag as it goes
+            let t = Instant::now();
+            while !cancelled() && t.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(cancelled())
+        }));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let t = Instant::now();
+        e.stopping();
+        let seen = tokio::time::timeout(Duration::from_secs(5), req).await;
+        assert!(matches!(seen, Ok(Ok(Ok(true)))), "the decode went on while the history stopped: {seen:?}");
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert_eq!(e.writers_running(), 0, "its writer was not given back");
     }
 }

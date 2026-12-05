@@ -783,6 +783,15 @@ pub struct HeldWriter {
     _writer: Writer,
 }
 
+impl HeldWriter {
+    /// Runs `f` (a query that decodes stored logs, on this thread: [`query::decoding::with_cancel`]) so that it stops
+    /// early once `flag` is set or once the engine is stopping: a stop waits for the writer, and a long decode under
+    /// it (an all-time read) must not hold the stop back while its request is still there.
+    pub fn with_cancel<R>(&self, flag: Arc<std::sync::atomic::AtomicBool>, f: impl FnOnce() -> R) -> R {
+        query::decoding::with_cancel_or(flag, self._writer.0.stopping.clone(), f)
+    }
+}
+
 /// A task that waits longer than this for one of the engine runtime's blocking threads is told of ([`pool_watch`]).
 const POOL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How often [`pool_watch`] looks.

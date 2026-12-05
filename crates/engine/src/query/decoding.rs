@@ -17,26 +17,49 @@ pub const MAX_DECODED_BYTES: u64 = 2 << 30;
 /// Lines between two looks at the cancel flag.
 const LOOK_EVERY: u32 = 4096;
 
+/// What cancels the query running on a thread: its own flag, and (a web request's query that holds a writer of the
+/// history) the engine stopping as well.
+#[derive(Clone)]
+pub(crate) struct Cancel {
+    flag: Arc<AtomicBool>,
+    also: Option<Arc<AtomicBool>>,
+}
+
+impl Cancel {
+    fn is_set(&self) -> bool {
+        self.flag.load(Ordering::Relaxed) || self.also.as_ref().is_some_and(|a| a.load(Ordering::Relaxed))
+    }
+}
+
 thread_local! {
-    static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    static CANCEL: RefCell<Option<Cancel>> = const { RefCell::new(None) };
 }
 
 /// Runs `f` (a query, on this thread) so that it stops early once `flag` is set.
 pub fn with_cancel<R>(flag: Arc<AtomicBool>, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<Arc<AtomicBool>>);
+    under(Cancel { flag, also: None }, f)
+}
+
+/// [`with_cancel`], stopping early once either `flag` or `also` is set.
+pub(crate) fn with_cancel_or<R>(flag: Arc<AtomicBool>, also: Arc<AtomicBool>, f: impl FnOnce() -> R) -> R {
+    under(Cancel { flag, also: Some(also) }, f)
+}
+
+fn under<R>(cancel: Cancel, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Cancel>);
     impl Drop for Restore {
         fn drop(&mut self) {
             let old = self.0.take();
             CANCEL.with(|c| *c.borrow_mut() = old);
         }
     }
-    let _restore = Restore(CANCEL.with(|c| c.borrow_mut().replace(flag)));
+    let _restore = Restore(CANCEL.with(|c| c.borrow_mut().replace(cancel)));
     f()
 }
 
 /// Whether the query running on this thread was cancelled.
 pub fn cancelled() -> bool {
-    CANCEL.with(|c| c.borrow().as_ref().is_some_and(|f| f.load(Ordering::Relaxed)))
+    CANCEL.with(|c| c.borrow().as_ref().is_some_and(Cancel::is_set))
 }
 
 /// The error a cancelled query ends with (nobody reads it: its request is gone).
@@ -51,14 +74,14 @@ pub(crate) fn go_on() -> Result<(), QueryError> {
 }
 
 /// The cancel flag of the query running on this thread, to hand to the threads it starts ([`carried`]).
-pub(crate) fn flag() -> Option<Arc<AtomicBool>> {
+pub(crate) fn flag() -> Option<Cancel> {
     CANCEL.with(|c| c.borrow().clone())
 }
 
 /// Runs `f` (part of a query, on a thread it started) under the query's cancel flag `flag` ([`flag`]).
-pub(crate) fn carried<R>(flag: Option<Arc<AtomicBool>>, f: impl FnOnce() -> R) -> R {
+pub(crate) fn carried<R>(flag: Option<Cancel>, f: impl FnOnce() -> R) -> R {
     match flag {
-        Some(flag) => with_cancel(flag, f),
+        Some(cancel) => under(cancel, f),
         None => f(),
     }
 }
