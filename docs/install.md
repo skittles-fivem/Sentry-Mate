@@ -319,6 +319,8 @@ container reaches its limit, so it doesn't need room of its own. Sentry Mate als
 a cache of its own of up to a quarter of the memory left under the limit (at most 4 GB): with a limit, it keeps
 less.
 
+A server built for Linux with glibc (not the image, whose binary uses musl) caps glibc's malloc at 4 arenas (unless `MALLOC_ARENA_MAX` is set) and gives freed memory back to the system every 30 s when much is kept; `/system/health` shows its figures (`malloc`).
+
 **Recommended TrueNAS limit: 4 GiB** for one car. Why:
 
 - Everything except the two short peaks above stays under 600 MB, so 1 GiB would do on most days.

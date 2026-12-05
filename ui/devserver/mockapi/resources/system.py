@@ -1478,7 +1478,7 @@ def system_health(req):
     out = _system_health(req)
     if req.account["cars"] != "all":
         # the data's counts, the engine's work, the timings and the caches are of every car
-        out["db"] = out["timings_ms"] = None
+        out["db"] = out["malloc"] = out["timings_ms"] = None
         out["ingest"]["cached_cars"] = None
         out["engine"] = {k: None for k in out["engine"]}
     return out
@@ -1500,6 +1500,9 @@ def _system_health(req):
                "cache_limit_bytes": int(2.6 * GB), "cache_limit_from": "host",
                "cache_cap_bytes": 4 * GB, "fleet_commits": 18_420, "fleet_syncs": 2_960,
                "fleet_max_batch": 31},
+        "malloc": {"allocator": "glibc", "in_use_bytes": 182 * 1024 ** 2, "held_bytes": 1_210 * 1024 ** 2,
+                   "free_bytes": 1_028 * 1024 ** 2, "resident_bytes": 236 * 1024 ** 2, "arenas_max": 4,
+                   "last_trim_ms": req.now - 41_000, "last_trim_released_bytes": 712 * 1024 ** 2, "trims": 18},
         "ingest": {"memory": {"used_bytes": 212 * 1024 ** 2, "limit_bytes": 1024 ** 3}, "cached_cars": len(ds.featured)},
         "engine": {"logs_decoded": 1840, "logs_left_out": 3, "windows_rebuilt": 412, "queued": 0, "failures": 0, "last_error": None},
         "geocoder": {"mode": req.store.server_settings["geocode"]["mode"], "cache_size": 1_842, "hits_pct": 97.4},

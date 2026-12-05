@@ -1304,10 +1304,10 @@ async fn system_health(State(app): State<AppState>, v: crate::Viewer, p: Params)
         move |_| Ok(super::settings::load(&e, &[]).ok().map(|s| s.geocode.mode.clone()))
     });
     let geocode = geocode.await?;
-    let (sh, cached) = app
+    let (sh, cached, mem) = app
         .blocking({
             let e = e.clone();
-            move |_| Ok((q::system::system_health(&e), e.store().cached_cars()))
+            move |_| Ok((q::system::system_health(&e), e.store().cached_cars(), heap::figures()))
         })
         .await?;
     let mut versions = sh.versions.clone();
@@ -1326,6 +1326,17 @@ async fn system_health(State(app): State<AppState>, v: crate::Viewer, p: Params)
         "uptime_ms": uptime,
         "versions": versions,
         "db": sh.db,
+        "malloc": {
+            "allocator": mem.allocator,
+            "in_use_bytes": mem.in_use_bytes,
+            "held_bytes": mem.held_bytes,
+            "free_bytes": mem.free_bytes,
+            "resident_bytes": mem.resident_bytes,
+            "arenas_max": mem.arenas_max,
+            "last_trim_ms": mem.last_trim_ms,
+            "last_trim_released_bytes": mem.last_trim_released_bytes,
+            "trims": mem.trims,
+        },
         "ingest": { "memory": { "used_bytes": null, "limit_bytes": null }, "cached_cars": cached },
         "engine": {
             "logs_decoded": sh.engine.logs_decoded,
@@ -1346,7 +1357,7 @@ async fn system_health(State(app): State<AppState>, v: crate::Viewer, p: Params)
     if !every {
         // the data's counts, the engine's work and the caches are of every car: an account that does not see every
         // car gets the versions, uptime and settings alone
-        for k in ["db", "timings_ms"] {
+        for k in ["db", "malloc", "timings_ms"] {
             v[k] = Value::Null;
         }
         v["ingest"]["cached_cars"] = Value::Null;

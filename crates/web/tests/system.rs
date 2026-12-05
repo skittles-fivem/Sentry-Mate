@@ -393,6 +393,31 @@ async fn health_storage_and_the_servers_figures() {
     // the fleet was written (the car, its summary), each change carried by a write of its journal
     assert!(cache("fleet_commits") >= 1 && cache("fleet_syncs") >= 1, "{sh}");
     assert!(cache("fleet_syncs") <= cache("fleet_commits") && cache("fleet_max_batch") >= 1, "{sh}");
+    // the allocator's figures (glibc's on Linux, `other` and nulls elsewhere)
+    let m = &sh["malloc"];
+    has(
+        m,
+        &[
+            "allocator",
+            "in_use_bytes",
+            "held_bytes",
+            "free_bytes",
+            "resident_bytes",
+            "arenas_max",
+            "last_trim_ms",
+            "last_trim_released_bytes",
+            "trims",
+        ],
+    );
+    if cfg!(all(target_os = "linux", target_env = "gnu")) {
+        assert_eq!(m["allocator"], json!("glibc"), "{m}");
+        assert!(m["in_use_bytes"].as_u64().is_some_and(|n| n > 0), "{m}");
+        assert!(m["held_bytes"].as_u64().is_some_and(|n| n > 0), "{m}");
+        assert!(m["free_bytes"].as_u64().is_some(), "{m}");
+    } else {
+        assert_eq!(m["allocator"], json!("other"), "{m}");
+        assert!(m["in_use_bytes"].is_null(), "{m}");
+    }
     assert!(sh["timings_ms"]["decode_per_log"].as_f64().is_some(), "logs were decoded: {sh}");
     assert_eq!(code(&mut watch, "/api/v1/system/health").await, (403, Some("not_allowed".into())));
 
