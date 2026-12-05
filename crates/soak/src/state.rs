@@ -150,9 +150,10 @@ pub fn excused_span(restarts: &[Restart], rules: &Rules, from: u64, allowed: u64
     if restarts.iter().any(|r| overlaps(r) && r.bad(rules.restart_max_ms)) {
         return None;
     }
+    // (a bad restart is never the one that excuses a span, even one that began after the server was back)
     restarts.iter().position(|r| {
         let back = r.at_ms + r.down_ms;
-        r.at_ms <= to && from + allowed >= r.at_ms && to <= back + rules.grace_ms
+        !r.bad(rules.restart_max_ms) && r.at_ms <= to && from + allowed >= r.at_ms && to <= back + rules.grace_ms
     })
 }
 
@@ -569,6 +570,24 @@ mod tests {
         assert_eq!(excused_span(&r, &rules, 90_000, 125_000, 200_000), Some(0));
         let late = [restart(3_700_000, 30_000)];
         assert_eq!(excused_span(&late, &rules, 100_000, 125_000, 3_750_000), None);
+    }
+
+    #[test]
+    fn a_bad_restart_excuses_no_stall_that_began_after_the_server_was_back() {
+        let rules = Rules { grace_ms: 90_000, threshold_ms: 5_000, restart_max_ms: 90_000 };
+        // a SIGTERM that hung 120 s and was killed: down from 100 s to 220 s, back at 220 s
+        let mut k = restart(100_000, 120_000);
+        k.needed_kill = true;
+        // a stall due 20 s after the server listens again, ending 60 s later: no restart is overlapped, yet it counts
+        assert_eq!(stall(240_000, Some(300_000)).excused(&[k.clone()], &rules), None);
+        // a boot that took 10 minutes, a stall due 20 s after it is back
+        let slow = restart(100_000, 600_000);
+        assert_eq!(stall(720_000, Some(780_000)).excused(&[slow], &rules), None);
+        // the same stall after a good restart is excused
+        assert_eq!(stall(150_000, Some(210_000)).excused(&[restart(100_000, 30_000)], &rules), Some(0));
+        // a later good restart still excuses what it began, beside the bad one
+        let both = [k, restart(400_000, 10_000)];
+        assert_eq!(stall(405_000, Some(450_000)).excused(&both, &rules), Some(1));
     }
 
     #[test]
