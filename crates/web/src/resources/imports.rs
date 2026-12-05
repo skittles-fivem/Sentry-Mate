@@ -193,6 +193,18 @@ impl Imports {
         self.held_runs.load(Ordering::SeqCst)
     }
 
+    /// For tests: a pass counted as running (`on`) whose thread has not ended yet (mid-batch, not seen its stop
+    /// yet), until it is `on` no more ([`Imports::running`]).
+    #[doc(hidden)]
+    pub fn running_for_tests(&self, id: &str, on: bool) {
+        let mut st = self.lock();
+        if on {
+            st.discarded.insert(id.to_string());
+        } else {
+            st.discarded.remove(id);
+        }
+    }
+
     fn held(&self) {
         if !self.hold_runs.load(Ordering::SeqCst) {
             return;

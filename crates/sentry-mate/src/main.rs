@@ -913,13 +913,14 @@ async fn serve(
                             h.abort();
                         }
                         // (a short wait here: the web side isn't served meanwhile; the rest is waited for below)
-                        let (stopped, lingering) = side.stop_for_move(site::ENGINE_STOP).await;
-                        if let Some(l) = lingering {
+                        let (stopped, lingering, left) = side.stop_for_move(site::ENGINE_STOP).await;
+                        let imports = side.imports().filter(|_| left > 0);
+                        if lingering.is_some() || imports.is_some() {
                             // (the data is about to be the new server's: nothing writes it here once the move is told
                             // it stopped; meanwhile the web side still answers, and a stop signal stops the server
                             // without telling the move, as the end of a server that stops then would)
                             let ended = tokio::select! {
-                                ended = lingered(l, "move", ctl) => ended,
+                                ended = move_writers_end(lingering, imports, ctl) => ended,
                                 r = &mut side.web => {
                                     stop(&mut housekeeping);
                                     incoming.stop().await;
@@ -1154,8 +1155,9 @@ impl Side {
     /// inputs, the imports under way (at their next read, writing nothing more), the MQTT publisher (its retained
     /// topics cleared), the upkeep, the scans and watches, the full rebuild and the GPS fit. What stopped, in words, and
     /// the engine's own threads that write the data folder when they still ran after `wait` (the move is told it
-    /// stopped only once they ended: [`site::Lingering::wait`]).
-    async fn stop_for_move(&mut self, wait: Duration) -> (String, Option<site::Lingering>) {
+    /// stopped only once they ended: [`site::Lingering::wait`]), and how many imports still ran after
+    /// [`MOVE_STOP_WAIT`] (the same: [`move_writers_end`]).
+    async fn stop_for_move(&mut self, wait: Duration) -> (String, Option<site::Lingering>, usize) {
         let mut stopped: Vec<String> = Vec::new();
         if let Some(t) = &self.tesla {
             let n = t.accounts().len();
@@ -1185,9 +1187,17 @@ impl Side {
                 stopped.push(format!("the Wall Connector{}", if n == 1 { "" } else { "s" }));
             }
         }
+        let mut left = 0;
         if let Some(im) = self.imports() {
             let n = im.stop_all();
-            imports_ended(&im, MOVE_STOP_WAIT).await;
+            left = imports_ended(&im, MOVE_STOP_WAIT).await;
+            if left > 0 {
+                tracing::warn!(
+                    "move: imports and checks still under way after {} s: {left} (told to stop, they write nothing \
+                     more); the move is told this server stopped once they ended",
+                    MOVE_STOP_WAIT.as_secs()
+                );
+            }
             if n > 0 {
                 stopped.push(format!("{n} import{} under way", if n == 1 { "" } else { "s" }));
             }
@@ -1214,7 +1224,7 @@ impl Side {
             None => None,
         };
         stopped.push("the history's own work (decoding, rebuilds, the GPS fit, compaction, the upkeep)".into());
-        (stopped.join(", "), lingering)
+        (stopped.join(", "), lingering, left)
     }
 
     /// The imports' service of the web side, if it runs.
@@ -1290,6 +1300,38 @@ async fn imports_ended(im: &web::resources::imports::Imports, wait: Duration) ->
             return n;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// After a move's stop: waits until the engine's own threads that write the data folder (`lingering`) and the imports
+/// still under way (`imports`: each ends at its next read or batch of rows, writing nothing more) ended, saying now
+/// and then that the move waits: the move is told this server stopped only then, as a restart refuses to start beside
+/// them. False: a stop signal came meanwhile (the move is not told; the server stops).
+async fn move_writers_end(
+    lingering: Option<site::Lingering>,
+    imports: Option<Arc<web::resources::imports::Imports>>,
+    ctl: &Control,
+) -> bool {
+    if let Some(l) = lingering
+        && !lingered(l, "move", ctl).await
+    {
+        return false;
+    }
+    let Some(im) = imports else { return true };
+    let mut said = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            left = imports_ended(&im, Duration::from_secs(1)) => {
+                if left == 0 {
+                    return true;
+                }
+                if said.elapsed() >= site::ENGINE_STOP_RESTART {
+                    said = tokio::time::Instant::now();
+                    tracing::warn!("move: waiting for {left} import(s) still under way to end before the move is told");
+                }
+            }
+            _ = ctl.stopped() => return false,
+        }
     }
 }
 
@@ -2820,6 +2862,31 @@ struct TestHooks {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+
+    /// A move's stop with an import still under way after its wait (mid-batch, not seen its stop yet): the move is
+    /// told this server stopped only once the import ended, never while it may still write; a stop signal meanwhile
+    /// ends the wait without telling it.
+    #[tokio::test]
+    async fn a_moves_stop_waits_for_an_import_still_under_way_before_the_move_is_told() {
+        let im = Arc::new(web::resources::imports::Imports::default());
+        im.running_for_tests("im1", true);
+        let ctl = Control::new();
+        let mut wait = Box::pin(move_writers_end(None, Some(im.clone()), &ctl));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1500), &mut wait).await.is_err(),
+            "the move was told while the import still ran"
+        );
+        im.running_for_tests("im1", false);
+        let ended = tokio::time::timeout(Duration::from_secs(5), &mut wait).await;
+        assert_eq!(ended.ok(), Some(true), "the wait did not end once the import ended");
+        drop(wait);
+
+        im.running_for_tests("im2", true);
+        let wait = move_writers_end(None, Some(im.clone()), &ctl);
+        ctl.stop.send_replace(true);
+        let ended = tokio::time::timeout(Duration::from_secs(5), wait).await;
+        assert_eq!(ended.ok(), Some(false), "a stop signal did not end the wait");
+    }
 
     #[tokio::test]
     async fn both_folders_are_named_when_both_are_wrong() {
