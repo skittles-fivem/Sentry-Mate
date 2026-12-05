@@ -958,12 +958,18 @@ async fn serve(
         incoming.stop().await;
         match next {
             Next::Stop => {
+                // (the uploads and the judging and storing through the gate first: none writes once the history
+                // stopped; the process ends with the gate closed)
+                let _quiet = quiet_writes(&gate, QUIET_STOP).await;
                 stop(&mut housekeeping);
                 side.stop(last_wait, IMPORTS_STOP).await;
                 tracing::info!("stopping");
                 return Ok(());
             }
             Next::Restart => {
+                // (the uploads and the judging and storing through the gate first, as an import's switch pauses
+                // them: the next start opens the same data folder, its own judge beside none of this one's writes)
+                let quiet = quiet_writes(&gate, QUIET_RESTART).await;
                 stop(&mut housekeeping);
                 // (the next start opens the same data folder: none of this engine's writes may come after. A short
                 // wait first, then the rest listening for a stop signal; one seen meanwhile stops the server rather
@@ -981,6 +987,8 @@ async fn serve(
                 if left > 0 {
                     return Err(restart_refused(left));
                 }
+                // (the upload port is gone: the next start's takes uploads again)
+                quiet.end(&gate);
                 continue;
             }
             Next::Import => {}
@@ -1039,6 +1047,60 @@ async fn serve(
         drop(pause);
         gate.reopen();
     }
+}
+
+/// How long a stop waits for the uploads, and the judging and storing that go through the data folder's gate, to end
+/// before the history stops ([`quiet_writes`]): a stop signal's whole time is short.
+const QUIET_STOP: Duration = Duration::from_secs(5);
+/// The same before a restart in this process (its next start opens the same data folder).
+const QUIET_RESTART: Duration = Duration::from_secs(30);
+
+/// The writes that go through the data folder's gate held off while the history stops ([`quiet_writes`]); given
+/// back with [`Quiet::end`].
+struct Quiet {
+    pause: Option<gate::Pause>,
+    /// The gate as it was before (closed for good on a server whose data moved away).
+    before: Option<gate::Closed>,
+}
+
+impl Quiet {
+    /// The writes go on again: the gate as it was before.
+    fn end(self, gate: &gate::Gate) {
+        drop(self.pause);
+        match self.before {
+            None => gate.reopen(),
+            Some(c) => gate.close(c),
+        }
+    }
+}
+
+/// Before the history stops (a stop, a restart): the uploads are refused from now on (`503 restarting`, with
+/// `Retry-After`: the bridge keeps its logs and sends them again), and the writes through the data folder's gate under
+/// way end first, waited for at most `wait`: an upload's chunk and its log's judging, the sweep of the waiting logs,
+/// the missing logs' scan, a CAN export's logs. A log judged after the history stopped (one that took longer) reports
+/// to it no more: the next start's look at the stored logs takes it in.
+async fn quiet_writes(gate: &gate::Gate, wait: Duration) -> Quiet {
+    let before = gate.closed();
+    if before.is_none() {
+        gate.close(gate::Closed {
+            code: "restarting",
+            message: "This server is stopping or starting again; try again in a minute.".into(),
+            retry_after_s: ingest::api::MOVING_RETRY_S,
+        });
+    }
+    let g = gate.clone();
+    let pause = match tokio::task::spawn_blocking(move || g.pause(wait)).await {
+        Ok(Ok(p)) => Some(p),
+        Ok(Err(e)) => {
+            tracing::warn!("the uploads and the judging under way did not end within {} s: {e:?}", wait.as_secs());
+            None
+        }
+        Err(e) => {
+            tracing::warn!("the uploads and the judging under way were not waited for: {e}");
+            None
+        }
+    };
+    Quiet { pause, before }
 }
 
 /// What ended a run of the server.
