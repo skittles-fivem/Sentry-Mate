@@ -544,6 +544,8 @@ async fn run(o: Opts) -> Res<u8> {
     let _ = stop_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(120), async { while tasks.join_next().await.is_some() {} }).await;
     tasks.abort_all();
+    // (a restart still under way was cut short with its task: it is recorded, as a failure of its own)
+    with(&s, |sh| sh.abandon_restart(now_ms()));
     let (stop_took, stop_needed_kill) = server.lock().await.stop(false).await;
     say(&format!(
         "server stopped in {:.1} s{}",

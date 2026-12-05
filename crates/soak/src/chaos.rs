@@ -9,7 +9,7 @@
 use crate::http::Web;
 use crate::server::Server;
 use crate::setup;
-use crate::state::{Restart, S, with};
+use crate::state::{OpenRestart, Restart, S, with};
 use crate::util::{Rng, Stop, nap, now_ms, stopped};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -498,6 +498,8 @@ pub async fn restarts(
         let at = now_ms();
         with(&s, |sh| sh.down_since = Some(at));
         let id = with(&s, |sh| sh.begin(if kill { "restart_kill" } else { "restart_graceful" }, why.to_string()));
+        // (kept until the server listens again: one still under way when the run ends is recorded then)
+        with(&s, |sh| sh.open_restart = Some(OpenRestart { kind, why, at_ms: at, id }));
         let mut srv = server.lock().await;
         let (took, needed_kill) = srv.stop(kill).await;
         let started = srv.start();
@@ -509,6 +511,7 @@ pub async fn restarts(
         let up = now_ms();
         with(&s, |sh| {
             sh.down_since = None;
+            sh.open_restart = None;
             sh.last_up_ms = up;
             let r = Restart {
                 kind,

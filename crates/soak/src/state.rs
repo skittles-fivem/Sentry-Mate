@@ -241,6 +241,17 @@ impl Restart {
     }
 }
 
+/// A restart under way (begun, the server not listening again yet): kept so one still under way when the run ends
+/// is recorded all the same ([`Shared::abandon_restart`]).
+#[derive(Debug, Clone)]
+pub struct OpenRestart {
+    pub kind: &'static str,
+    pub why: &'static str,
+    pub at_ms: u64,
+    /// Its running action.
+    pub id: u64,
+}
+
 /// The full rebuild as the run saw it (`GET /system/full-rebuild` every few seconds).
 #[derive(Debug, Default, Clone)]
 pub struct FullSeen {
@@ -271,6 +282,8 @@ pub struct Shared {
     pub rules: Rules,
     /// The server is being restarted since then.
     pub down_since: Option<u64>,
+    /// The restart under way, if any.
+    pub open_restart: Option<OpenRestart>,
     pub last_up_ms: u64,
     pub sse: SseStats,
     pub stalls: Vec<Stall>,
@@ -466,6 +479,32 @@ impl Shared {
             .collect()
     }
 
+    /// A restart that was still under way when the run ended (its task was stopped before the server listened
+    /// again, or a SIGTERM was still hanging): recorded as a failed restart of its own, so it is neither lost nor
+    /// excusing anything, and its action ends. Returns whether there was one.
+    pub fn abandon_restart(&mut self, now: u64) -> bool {
+        let Some(o) = self.open_restart.take() else { return false };
+        let took = now.saturating_sub(o.at_ms);
+        self.down_since = None;
+        self.note(format!(
+            "restart {} ({}): still under way when the run ended, after {:.1} s",
+            self.restarts.len() + 1,
+            o.kind,
+            took as f64 / 1000.0
+        ));
+        self.restarts.push(Restart {
+            kind: o.kind,
+            why: o.why,
+            at_ms: o.at_ms,
+            stop_ms: took,
+            down_ms: took,
+            needed_kill: false,
+            failed: true,
+        });
+        self.end(o.id, "failed:still restarting when the run ended");
+        true
+    }
+
     pub fn note(&mut self, s: String) {
         if self.notes.len() >= 200 {
             self.notes.pop_front();
@@ -570,6 +609,27 @@ mod tests {
         assert_eq!(excused_span(&r, &rules, 90_000, 125_000, 200_000), Some(0));
         let late = [restart(3_700_000, 30_000)];
         assert_eq!(excused_span(&late, &rules, 100_000, 125_000, 3_750_000), None);
+    }
+
+    #[test]
+    fn a_restart_still_under_way_at_the_end_is_recorded_as_failed() {
+        let rules = Rules { grace_ms: 90_000, threshold_ms: 5_000, restart_max_ms: 90_000 };
+        let mut sh = Shared::default();
+        assert!(!sh.abandon_restart(1_000));
+        let at = now_ms().saturating_sub(130_000);
+        sh.down_since = Some(at);
+        let id = sh.begin("restart_graceful", "chaos".into());
+        sh.open_restart = Some(OpenRestart { kind: "graceful", why: "chaos", at_ms: at, id });
+        assert!(sh.abandon_restart(at + 125_000));
+        assert!(sh.down_since.is_none() && sh.open_restart.is_none() && sh.running.is_empty());
+        assert_eq!(sh.restarts.len(), 1);
+        let r = &sh.restarts[0];
+        assert!(r.failed && r.bad(rules.restart_max_ms) && r.down_ms == 125_000);
+        assert_eq!(sh.actions["restart_graceful"].failed, 1);
+        // it excuses nothing, and is not recorded twice
+        assert_eq!(stall(at + 10_000, Some(at + 20_000)).excused(&sh.restarts, &rules), None);
+        assert!(!sh.abandon_restart(at + 130_000));
+        assert_eq!(sh.restarts.len(), 1);
     }
 
     #[test]
