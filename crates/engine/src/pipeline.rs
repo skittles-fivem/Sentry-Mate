@@ -1158,21 +1158,22 @@ impl Engine {
         let charging = merged.charging.filter(|_| !older("charging"));
         let driving = crate::live::drives(gear, merged.speed_kmh, charging);
         // a P or a charge the speed overruled goes from the stored sample too, so every reader of the Now
-        // ([`model::Now::drives`]) sees the car driving, not one in P or charging with no power; it keeps the time
-        // (and input) of the speed that overruled it, so an older value (a log come out of order) can't take its place
-        // and stick ([`newer`] takes any value of a field with no time)
+        // ([`model::Now::drives`]) sees the car driving, not one in P or charging with no power; it keeps the input of
+        // the speed that overruled it and the time [`STILL_HOLDS_MS`] before it, so an older value (a log come out of
+        // order) can't take its place and stick ([`newer`] takes any value of a field with no time), while one from
+        // inside that window takes and holds the car still as it would have in time order
         if driving {
             if gear.is_none() && merged.gear.is_some() {
                 merged.gear = None;
-                overruled("gear", "speed_kmh", &mut at, &mut from);
+                overruled("gear", "speed_kmh", STILL_HOLDS_MS, &mut at, &mut from);
             }
             if charging.is_none() && merged.charging == Some(true) {
                 merged.charging = None;
-                overruled("charging", "speed_kmh", &mut at, &mut from);
+                overruled("charging", "speed_kmh", STILL_HOLDS_MS, &mut at, &mut from);
             } else if merged.charging == Some(true) && at.get("gear").is_some_and(|g| at.get("charging") <= Some(g)) {
                 // (driving with a charge said: in D, R or N) a charge no newer than that gear is over
                 merged.charging = None;
-                overruled("charging", "gear", &mut at, &mut from);
+                overruled("charging", "gear", 0, &mut at, &mut from);
             }
         }
         // the newest word on charging: a value that old charge left must not look current
@@ -3252,16 +3253,19 @@ fn clear(s: &mut Sample, field: &str) {
 /// (shared with the Overview's live values: [`crate::rank`])
 pub(crate) use crate::rank::SOC_FALLBACK_AFTER_MS;
 
-/// A value overruled by `by` (cleared from the Now): its time and input become `by`'s, so only a value newer than
-/// `by`'s takes its place ([`newer`]).
+/// A value overruled by `by` (cleared from the Now): its input becomes `by`'s and its time `back_ms` before `by`'s,
+/// so only a value at least that new takes its place ([`newer`]). For a P or a charge a speed overruled that is the
+/// start of the [`STILL_HOLDS_MS`] a P or a charge holds against it: one from inside that window come late takes and
+/// holds the car still, as it would in time order, and an older one is overruled again.
 fn overruled(
     field: &str,
     by: &str,
+    back_ms: u64,
     at: &mut std::collections::BTreeMap<String, u64>,
     from: &mut std::collections::BTreeMap<String, Input>,
 ) {
     match at.get(by).copied() {
-        Some(t) => at.insert(field.to_string(), t),
+        Some(t) => at.insert(field.to_string(), t.saturating_sub(back_ms)),
         None => at.remove(field),
     };
     match from.get(by).copied() {

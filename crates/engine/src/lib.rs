@@ -2116,6 +2116,36 @@ mod now_again_tests {
         assert_eq!(query::now::now_view(&e, car).unwrap().state, "parked");
     }
 
+    /// SMO says P, TeslaFi says P a minute before its 30 km/h: the P holds the car still whichever of TeslaFi's two
+    /// comes first (the late P is from inside the two minutes a P holds against a speed, so it takes).
+    #[test]
+    fn a_late_park_from_inside_the_hold_reads_parked_like_in_order() {
+        let t0 = now_ms() / 1000 * 1000 - 10 * 60_000;
+        let s = |t_ms: u64, gear: Option<model::Gear>, speed: Option<f64>| model::Sample {
+            t_ms,
+            gear,
+            speed_kmh: speed,
+            ..model::Sample::default()
+        };
+        let p0 = s(t0, Some(model::Gear::P), Some(0.0));
+        let p = s(t0 + 120_000, Some(model::Gear::P), None);
+        let v = s(t0 + 180_000, None, Some(30.0));
+        let mut seen = Vec::new();
+        for late in [false, true] {
+            let (e, car, _rt, _dir) = engine();
+            e.note_now_from(car, std::slice::from_ref(&p0), model::Input::Smo).unwrap();
+            let order = if late { [&v, &p] } else { [&p, &v] };
+            for x in order {
+                e.note_now_from(car, std::slice::from_ref(x), model::Input::TeslafiApi).unwrap();
+            }
+            let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+            assert!(!n.driving && !n.drives(), "late {late}: {n:?}");
+            seen.push((n.sample.gear, query::now::now_view(&e, car).unwrap().state.to_string()));
+        }
+        assert_eq!(seen[0], seen[1]);
+        assert_eq!(seen[1], (Some(model::Gear::P), "parked".to_string()));
+    }
+
     /// SMO says D at 40 km/h; a Tesla API poll twenty seconds on with no gear or speed (taken as P) loses to SMO's
     /// gear for a minute: the car is driving on every reader, so the drive under way stays, and from when it began.
     #[test]
