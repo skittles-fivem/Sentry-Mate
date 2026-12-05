@@ -654,6 +654,9 @@ pub(crate) struct Inner {
     pub(crate) pending_jobs: Mutex<HashMap<Option<CarId>, Arc<jobs::JobState>>>,
     /// How the imports' kept uploads are read again, for repairing a damaged drives table ([`repair`]).
     pub(crate) replay: Mutex<Option<Arc<dyn repair::ImportReplay>>>,
+    /// A web side that gives [`Inner::replay`] is to come (the server's start): until it is there, a repair waits for
+    /// it rather than take the imports for none ([`Engine::expect_import_replay`]).
+    pub(crate) replay_expected: std::sync::atomic::AtomicBool,
     /// The cars whose drives table is being repaired, and those whose repair has no audit entry yet.
     pub(crate) repairing: Mutex<std::collections::HashSet<CarId>>,
     pub(crate) repair_audit: Mutex<repair::AuditList>,
@@ -1036,6 +1039,7 @@ impl Engine {
                 history: Mutex::new(()),
                 pending_jobs: Mutex::new(HashMap::new()),
                 replay: Mutex::new(None),
+                replay_expected: std::sync::atomic::AtomicBool::new(false),
                 repairing: Mutex::new(std::collections::HashSet::new()),
                 repair_audit: Mutex::new(repair::AuditList::default()),
                 opts,

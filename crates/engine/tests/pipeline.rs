@@ -2429,6 +2429,51 @@ fn a_repair_no_rebuild_follows_is_ended_and_says_so() {
     });
 }
 
+/// The server starting: the engine's work runs (a rebuild a restart cut off carries on and may meet a damaged drives
+/// table) before the web side that reads the imports' kept uploads is there. A repair asked for then waits for it and
+/// keeps the imported drives; one the engine's stop ends first writes nothing and says the server stopped.
+#[test]
+fn a_repair_asked_for_before_the_web_side_is_there_keeps_the_imported_drives() {
+    let rt = rt();
+    rt.block_on(async {
+        let starting = |fx: &Fx| {
+            let db = db::Db::open(&fx.dir.path().join("data"), fx.vault.clone(), db::Options::default()).unwrap();
+            let e = Engine::new(db, fx.store.clone(), Options { workers: 2, ..Options::default() });
+            e.expect_import_replay();
+            e.start().unwrap();
+            e
+        };
+        let fx = fixture(0).await;
+        cut_in_half(&fx.file("drives.snap"));
+        let e = starting(&fx);
+        let (e2, car) = (e.clone(), fx.car);
+        let repair = std::thread::spawn(move || e2.repair_drives_table_without_rebuild(car));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // the web side is there
+        e.set_import_replay(Arc::new(Kept { drives: fx.imported.clone(), gone: Vec::new() }));
+        let r = repair.join().unwrap().unwrap().expect("repaired");
+        assert_eq!(r.salvaged + r.reimported, IMPORTED, "{r:#?}");
+        assert!(r.reimported > 0 && !r.lost.iter().any(|l| l.what == "imported drives"), "{r:#?}");
+        let found = drive_rows(&e, car).iter().filter(|d| d.source == Source::Teslamate).count() as u64;
+        assert_eq!(found, IMPORTED, "imported drives dropped");
+
+        // the engine stopping before the web side is there: nothing written, said as a stop
+        let fx = fixture(0).await;
+        cut_in_half(&fx.file("drives.snap"));
+        let cut = std::fs::read(fx.file("drives.snap")).unwrap();
+        let e = starting(&fx);
+        let (e2, car) = (e.clone(), fx.car);
+        let repair = std::thread::spawn(move || e2.repair_drives_table_without_rebuild(car));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        e.stopping();
+        let r = repair.join().unwrap();
+        assert!(r.as_ref().is_err_and(|x| x.to_string().contains("stopping")), "{r:?}");
+        assert_eq!(std::fs::read(fx.file("drives.snap")).unwrap(), cut, "the table is not as it was");
+        let report = e.repair_report(car).unwrap().expect("a report");
+        assert!(report.failed.as_deref().is_some_and(|f| f.contains("ask again")) && report.lost.is_empty());
+    });
+}
+
 /// A damaged drives table and imports whose jobs can't be read (one job's file damaged), the server running: a repair
 /// asked for, and a rebuild that meets the damage, each fail and say which imports can't be read (in the report, the
 /// job's status and the engine's last error), never that the server stopped, and the table stays as it was.

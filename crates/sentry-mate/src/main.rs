@@ -2240,6 +2240,9 @@ async fn start_web(
         if !moved {
             drop(web::resources::imports::spawn_rehome(&app));
         }
+    } else {
+        // (no imports here: a repair takes them for none rather than wait for them)
+        engine.engine.forgo_import_replay();
     }
     // the cars' upload tokens open their live CAN view while their live stream is on, in memory only; the file of the
     // old live links is taken away (neither on a server whose data moved away)

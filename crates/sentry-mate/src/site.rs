@@ -51,6 +51,10 @@ impl EngineRun {
         }
         let workers = opts.workers;
         let engine = engine::Engine::new(db, store, opts);
+        // the web side gives the way to read the imports' kept uploads once it is there, after the engine's work
+        // started (a rebuild a restart cut off carries on): a repair before then waits for it, rather than take the
+        // imports for none and write a damaged drives table without their rows
+        engine.expect_import_replay();
         if let Some(t) = tokens {
             engine.set_tokens(t);
         }

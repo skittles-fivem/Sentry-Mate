@@ -26,6 +26,11 @@ use model::{CarId, Drive, Source};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+/// How long a repair waits for the web side that reads the imports' kept uploads, at the server's start
+/// ([`Engine::expect_import_replay`]).
+pub const REPLAY_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// What of a car's imports could be read again from the files kept for them.
 #[derive(Debug, Clone, Default)]
@@ -169,6 +174,42 @@ impl Engine {
     /// Gives the engine the way to read the imports' kept uploads again (the web server does, at its start).
     pub fn set_import_replay(&self, r: Arc<dyn ImportReplay>) {
         *lock(&self.inner.replay) = Some(r);
+    }
+
+    /// Says a web side will give the way to read the imports' kept uploads ([`Engine::set_import_replay`]): called
+    /// before [`Engine::start`] by a server that has one, since the engine's work starts (a rebuild a restart cut off
+    /// carries on) before the web side is there. Until it is, a repair waits for it ([`REPLAY_WAIT`] at most) rather
+    /// than write the table without the imported rows; past that, or once the engine is stopping, it writes nothing and
+    /// is left as a stop leaves it. An engine with no web side (tools, tests) never calls it: the imports are none.
+    pub fn expect_import_replay(&self) {
+        self.inner.replay_expected.store(true, Ordering::SeqCst);
+    }
+
+    /// The web side that was expected ([`Engine::expect_import_replay`]) has no imports to give (no imports' service):
+    /// a repair takes the imports for none, as with no web side.
+    pub fn forgo_import_replay(&self) {
+        self.inner.replay_expected.store(false, Ordering::SeqCst);
+    }
+
+    /// The way to read the imports' kept uploads, waited for while a web side is expected and not there yet (the
+    /// server starting), at most [`REPLAY_WAIT`]; `Ok(None)`: no web side is expected (the imports are none).
+    fn import_replay(&self) -> std::result::Result<Option<Arc<dyn ImportReplay>>, Unavailable> {
+        let until = std::time::Instant::now() + REPLAY_WAIT;
+        loop {
+            if let Some(r) = lock(&self.inner.replay).clone() {
+                return Ok(Some(r));
+            }
+            if !self.inner.replay_expected.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            if self.is_stopping() {
+                return Err(Unavailable::Stopping);
+            }
+            if std::time::Instant::now() >= until {
+                return Err(Unavailable::Starting);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 
     /// The report of the car's last repair of its drives table.
@@ -373,21 +414,29 @@ impl Engine {
         records::put(db, NS, &report_key(car), &report)?;
         lock(&self.inner.repair_audit).cars.insert(car);
         // the imports' own files, for the imported rows that did not read (only read, before anything is set aside)
-        let replay = lock(&self.inner.replay).clone();
-        let replayed = match replay.map(|r| r.drives(self, car)) {
-            None => Replayed::default(),
-            Some(Ok(r)) => r,
+        // (at the server's start the web side that reads them may not be there yet: waited for, never taken for none)
+        let replayed = self.import_replay().and_then(|r| r.map_or(Ok(Replayed::default()), |r| r.drives(self, car)));
+        let replayed = match replayed {
+            Ok(r) => r,
             // (the web side going, as at the server's stop before the engine is told: as a stop, the table as it was;
             // writing it without the imported rows would say them lost though their uploads are kept)
-            Some(Err(Unavailable::Stopping | Unavailable::Starting)) => {
-                return Err(Self::repair_stopped(db, car, &mut report));
+            Err(Unavailable::Stopping) => return Err(Self::repair_stopped(db, car, &mut report)),
+            // (not there yet past the wait, the server starting: left as a stop leaves it, not lost, no failure)
+            Err(Unavailable::Starting) => {
+                return Err(Self::repair_left(
+                    db,
+                    car,
+                    &mut report,
+                    "the server was still starting (the imports' kept uploads could not be read yet) before the \
+                     table was written again: nothing was moved; ask again",
+                ));
             }
             // (the imports can't be read while the server runs: the table as it was, and a failure that says why, in
             // the report, the job's status and the engine's last error; as a stop, it would be put off for good)
-            Some(Err(Unavailable::Unreadable { .. })) if self.is_stopping() => {
+            Err(Unavailable::Unreadable { .. }) if self.is_stopping() => {
                 return Err(Self::repair_stopped(db, car, &mut report));
             }
-            Some(Err(Unavailable::Unreadable { why })) => {
+            Err(Unavailable::Unreadable { why }) => {
                 let said = format!(
                     "the imports' kept uploads can't be read again ({why}): nothing was moved, the table is as it \
                      was; mend or discard what can't be read, then ask again"
@@ -499,8 +548,18 @@ impl Engine {
     /// The repair ends before anything is moved, the table as it was: the report says the server stopped (ask
     /// again), and the error is the engine's stop ([`Engine::stop_point`]).
     fn repair_stopped(db: &db::Db, car: CarId, report: &mut RepairReport) -> crate::Error {
-        report.failed =
-            Some("the server stopped before the table was written again: nothing was moved; ask again".into());
+        Self::repair_left(
+            db,
+            car,
+            report,
+            "the server stopped before the table was written again: nothing was moved; ask again",
+        )
+    }
+
+    /// [`Engine::repair_stopped`], the report saying `why`: the work is left as a stop leaves it (no failure; what a
+    /// rebuild did not do stays marked for the next start).
+    fn repair_left(db: &db::Db, car: CarId, report: &mut RepairReport, why: &str) -> crate::Error {
+        report.failed = Some(why.into());
         report.finished_ms = Some(now_ms());
         if let Err(e) = records::put(db, NS, &report_key(car), report) {
             return e;
