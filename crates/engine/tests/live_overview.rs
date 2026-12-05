@@ -129,6 +129,31 @@ fn pushes_of(
     }
 }
 
+/// The car's Nows of the live values alone, each stamped as it arrives (when, and the live state it says) by a task of
+/// its own: polled between the frames instead, a Now would be stamped up to a poll late, so two a tick apart could
+/// look closer than they went. A Now of another car is kept as "other car", one missed as "lagged".
+fn stamped_pushes(
+    mut rx: broadcast::Receiver<Event>,
+    car: CarId,
+    began: std::time::Instant,
+) -> Arc<std::sync::Mutex<Vec<(u128, &'static str)>>> {
+    let out = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let o = out.clone();
+    tokio::spawn(async move {
+        loop {
+            let seen = match rx.recv().await {
+                Ok(Event::Now { car: c, now, shown_only: true }) if c == car => now.live.map_or("none", |l| l.state),
+                Ok(Event::Now { shown_only: true, .. }) => "other car",
+                Ok(_) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => "lagged",
+                Err(broadcast::error::RecvError::Closed) => return,
+            };
+            o.lock().unwrap().push((began.elapsed().as_millis(), seen));
+        }
+    });
+    out
+}
+
 #[test]
 fn an_opted_in_cars_now_goes_at_once_then_every_few_seconds_then_once_when_its_stream_stops() {
     rt().block_on(async {
@@ -140,29 +165,29 @@ fn an_opted_in_cars_now_goes_at_once_then_every_few_seconds_then_once_when_its_s
         k.engine.idle().await;
         k.engine.set_live_now_cars([car]);
         assert!(k.engine.live_can_open(car).is_some() && k.engine.live_can_open(other).is_some());
-        let mut rx = k.engine.subscribe();
         let began = std::time::Instant::now();
-        let mut got = Vec::new();
+        let seen = stamped_pushes(k.engine.subscribe(), car, began);
         // 10 frames a second for 7 s, of both cars (only one opted in)
         for i in 0..70u64 {
             let t = now_ms();
             assert!(k.engine.live_can_frames(car, &[inlet(t, 20.0 + (i % 10) as f64 / 8.0)]));
             assert!(k.engine.live_can_frames(other, &[inlet(t, 20.0)]));
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            pushes_of(&mut rx, car, began, &mut got);
         }
-        assert!(got.iter().all(|(_, s)| *s == "live"), "{got:?}");
+        let got = seen.lock().unwrap().clone();
+        assert!(got.iter().all(|(_, s)| *s == "live"), "a car not opted in gets no Now of live values: {got:?}");
         assert!(got[0].0 <= 1_000, "the first at once: {got:?}");
-        // at most one a slot: none closer than half the time between them, and about every 2 s
-        assert!(got.windows(2).all(|w| w[1].0 - w[0].0 >= u128::from(every / 2)), "{got:?}");
+        // at most one a slot: none closer than half the time between them (the engine's own floor, less a little for
+        // the way from the tick to this task), and about every 2 s
+        assert!(got.windows(2).all(|w| w[1].0 - w[0].0 + 50 >= u128::from(every / 2)), "{got:?}");
         assert!((3..=5).contains(&got.len()), "{got:?}");
         // the stream stops: once, as stopped, within the fresh window and a tick
         let last_frame = began.elapsed().as_millis();
         let before = got.len();
         while began.elapsed().as_millis() < last_frame + u128::from(fresh) + 2_500 {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            pushes_of(&mut rx, car, began, &mut got);
         }
+        let got = seen.lock().unwrap().clone();
         let stopped: Vec<_> = got[before..].iter().filter(|(_, s)| *s == "stopped").collect();
         assert_eq!(stopped.len(), 1, "{got:?}");
         assert!(stopped[0].0 - last_frame <= u128::from(fresh) + 1_100, "{got:?}");
@@ -172,10 +197,10 @@ fn an_opted_in_cars_now_goes_at_once_then_every_few_seconds_then_once_when_its_s
         let back = began.elapsed().as_millis();
         let before = got.len();
         assert!(k.engine.live_can_frames(car, &[inlet(now_ms(), 22.0)]));
-        while got.len() == before && began.elapsed().as_millis() < back + 2_000 {
+        while seen.lock().unwrap().len() == before && began.elapsed().as_millis() < back + 2_000 {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            pushes_of(&mut rx, car, began, &mut got);
         }
+        let got = seen.lock().unwrap().clone();
         assert_eq!(got.get(before).map(|(_, s)| *s), Some("live"), "{got:?}");
         assert!(got[before].0 - back <= 1_000, "{got:?}");
         let st = k.engine.live_now_stats();
