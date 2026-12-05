@@ -489,6 +489,68 @@ async fn a_new_code_waits_while_a_run_of_the_move_tries_the_old_one() {
     assert_eq!(log.iter().filter(|l| l.starts_with("A new move code")).count(), 1, "{log:#?}");
 }
 
+/// A run started from an older read of the state (the running server's look, just before begin saved a refused
+/// code) doesn't claim again with the refused code: the old server counts wrong codes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_of_a_move_whose_code_was_refused_tries_it_no_more() {
+    let old = server();
+    fill(&old).await;
+    let o = run_server(&old.data, old.vault.clone(), 0).await;
+    let addr = address(&o);
+    let (_d, data, keys) = empty();
+    let (d, k, a, c) = (data.clone(), keys.clone(), addr.clone(), code_of(&old));
+    blocking(move || pull::begin(&d, &k, &a, &c, &opts())).await.unwrap();
+    // cancelled on the old server: the copy is kept here, for a new code from it
+    moving::old::cancel(&old.data, &old.vault).unwrap();
+    let (d, k) = (data.clone(), keys.clone());
+    assert_eq!(blocking(move || pull::run(&d, &k, &opts())).await.unwrap_err().code, "cancelled");
+    // a new code waits there, and a wrong one is given here: refused, and counted
+    code_of(&old);
+    let wrong = moving::code::MoveCode::random().unwrap().text().to_string();
+    let (d, k, a) = (data.clone(), keys.clone(), addr.clone());
+    let p = blocking(move || pull::begin(&d, &k, &a, &wrong, &opts())).await.unwrap_err();
+    assert_eq!(p.code, "wrong_code", "{p}");
+    assert!(data.join(pull::STAGING).exists(), "the copy is kept");
+    assert_eq!(moving::old::status(&old.data, &old.vault).unwrap().code.unwrap().wrong, 1);
+    let lines = || pull::log(&data, &keys).into_iter().filter(|l| l.text.starts_with("Stopped:")).count();
+    let stopped = lines();
+    // the run ends with the code's problem, and the old server sees no second try
+    let (d, k) = (data.clone(), keys.clone());
+    let p = blocking(move || pull::run(&d, &k, &opts())).await.unwrap_err();
+    assert_eq!(p.code, "wrong_code", "{p}");
+    assert_eq!(moving::old::status(&old.data, &old.vault).unwrap().code.unwrap().wrong, 1);
+    assert_eq!(lines(), stopped);
+    o.stop();
+}
+
+/// A run that waited for begin's claim finds the move gone when the claim failed with nothing copied: it ends as a
+/// move cancelled here, not with a state that can't be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_waited_for_a_claim_that_took_the_move_away_ends_quietly() {
+    let dead = bind(0).await;
+    let a = format!("127.0.0.1:{}", dead.local_addr().unwrap().port());
+    drop(dead);
+    let (_d, data, keys) = empty();
+    let c = moving::code::MoveCode::random().unwrap().text().to_string();
+    let (d, k) = (data.clone(), keys.clone());
+    assert!(blocking(move || pull::begin(&d, &k, &a, &c, &opts())).await.unwrap_err().retry);
+    // begin's claim lock, held as begin holds it
+    let claiming = std::fs::File::open(data.join(pull::STAGING).join("claiming")).unwrap();
+    rustix::fs::flock(&claiming, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let (d, k) = (data.clone(), keys.clone());
+    let run = tokio::task::spawn_blocking(move || pull::run(&d, &k, &opts()));
+    let until = Instant::now() + Duration::from_secs(10);
+    while !pull::copy_runs(&data) {
+        assert!(Instant::now() < until, "the run never started");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // the claim failed and nothing was copied: the move is removed (as begin does), then the lock let go
+    let (d, k) = (data.clone(), keys.clone());
+    assert!(blocking(move || pull::cancel(&d, &k)).await.unwrap());
+    drop(claiming);
+    assert_eq!(run.await.unwrap().unwrap_err().code, "cancelled_here");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ten_wrong_codes_from_one_address_must_wait() {
     let old = server();

@@ -980,19 +980,34 @@ pub fn copy_runs(data: &Path) -> bool {
 /// Carries on the move staged here until it is done and switched: the claim (if it wasn't taken yet), the copy
 /// rounds, the pause and the last round, the finish, the switch. It tries again by itself after network problems,
 /// a restart of either server and a full disk; a problem only the owner can solve (a wrong, used or expired code,
-/// a cancel on the old server) ends it with that problem, saved in the state.
+/// a cancel on the old server) ends it with that problem, saved in the state. A move that waits for the owner so
+/// already (that problem saved, or the cancel) isn't tried again: its problem is returned at once, unless the switch
+/// was asked for. A move that is gone (cancelled here, or given up by [`begin`]) ends it with `cancelled_here`.
 pub fn run(data: &Path, keys: &Path, opts: &Options) -> Result<Done, Problem> {
+    let staging = data.join(STAGING);
     // held until this returns (the staging folder may be gone by then: the handle stays good); taken before the state
     // is read: `begin` gives the move no new code meanwhile
-    let running = File::create(data.join(STAGING).join(RUNNING)).map_err(Problem::io)?;
+    let running = match File::create(staging.join(RUNNING)) {
+        Ok(f) => f,
+        Err(_) if !staging.is_dir() => return Err(Problem::cancelled_here()),
+        Err(e) => return Err(Problem::io(e)),
+    };
     flock(&running, FlockOperation::LockShared).map_err(|e| Problem::io(e.into()))?;
     // a claim `begin` is making is saved first: the state is read after it
-    let claiming = File::open(data.join(STAGING).join(CLAIMING)).ok();
+    let claiming = File::open(staging.join(CLAIMING)).ok();
     if let Some(f) = &claiming {
         flock(f, FlockOperation::LockShared).map_err(|e| Problem::io(e.into()))?;
     }
+    // a claim that failed and left nothing copied takes the move away
+    if !staging.is_dir() {
+        return Err(Problem::cancelled_here());
+    }
     let pull = Pull::open(data, keys, opts).map_err(|e| Problem::new("unreadable", e.to_string(), false))?;
     drop(claiming);
+    // read after any claim `begin` made: a code the old server refused isn't tried again (it counts wrong codes)
+    if let Some(p) = pull.waits_for_owner() {
+        return Err(p);
+    }
     let r = pull.run();
     match &r {
         Err(p) if p.code == "stopped" || p.code == SWITCH_NEXT => {
@@ -1180,6 +1195,26 @@ impl<'a> Pull<'a> {
         *last = Some(Instant::now());
         drop(last);
         self.note(&format!("Copying file {done} of {total} ({}).", crate::log::kind_of(path)));
+    }
+
+    /// The problem the move waits for the owner with (as the running server's look sees it), if it does: a problem
+    /// saved that only the owner can solve, or a cancel on the old server. Never once the switch is under way or was
+    /// asked for (`move finish --recovery-key`).
+    fn waits_for_owner(&self) -> Option<Problem> {
+        if self.staging().join(FORCED).exists() {
+            return None;
+        }
+        let st = lock(&self.st);
+        if st.phase == Phase::Switching {
+            return None;
+        }
+        match &st.problem {
+            Some(p) if !p.retry || st.cancelled => Some(p.clone()),
+            None if st.cancelled => {
+                Some(Problem::new("cancelled", "the move was cancelled on the old server: it needs a new code", false))
+            }
+            _ => None,
+        }
     }
 
     fn nothing_copied(&self) -> bool {
