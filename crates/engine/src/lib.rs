@@ -2226,4 +2226,118 @@ mod now_again_tests {
         e.emit_now(car);
         assert_eq!(states_within(&mut rx, 1500), vec!["charging", "asleep"]);
     }
+
+    /// A Live charge row from `start` to `end`, as the history keeps one that ended.
+    fn ended_charge(car: CarId, start: u64, end: u64) -> model::Charge {
+        model::Charge {
+            id: timeline::charge_id(car, start),
+            car,
+            start_ms: start,
+            end_ms: end,
+            position: None,
+            place: None,
+            address: None,
+            kind: Some(model::ChargeKind::Ac),
+            charger_phases_max: None,
+            charger_voltage_max_v: None,
+            energy_added_kwh: Some(7.0),
+            energy_used_kwh: None,
+            energy_spans: None,
+            start_soc: Some(40.0),
+            end_soc: Some(50.0),
+            start_range_km: None,
+            end_range_km: None,
+            power_max_kw: Some(7.0),
+            outside_temp_avg_c: None,
+            battery_temp_avg_c: None,
+            cost: None,
+            source: model::Source::Live,
+            inputs: model::Inputs::SMO,
+            rules_version: 0,
+        }
+    }
+
+    /// The car's MQTT topics (after the car's prefix) and payloads for its stored Now.
+    fn mqtt_topics(now: &model::Now) -> std::collections::BTreeMap<String, String> {
+        let layout = mqtt::render::Layout::new(&mqtt::Settings::default()).unwrap();
+        let pre = layout.topics.field(now.car, "");
+        mqtt::render::now_messages(&layout, now, None)
+            .into_iter()
+            .filter_map(|m| Some((m.topic.strip_prefix(&pre)?.to_string(), m.payload)))
+            .collect()
+    }
+
+    /// Whether the charges list shows a charge going on, or the charges' context has one.
+    fn a_charge_shows_going_on(e: &Engine, car: CarId) -> bool {
+        let page =
+            query::charges::car_charges(e, car, &query::charges::ChargesQuery::default(), &query::Paging::first(10))
+                .unwrap();
+        let c = e.inner.db.car(car).unwrap().unwrap();
+        page.items.iter().any(|r| r.flags.in_progress) || query::charges::ctx(e, &c).unwrap().live.is_some()
+    }
+
+    /// SMO says D at 40 km/h (its gear wins over an API's for a minute, with its log's time); TeslaMate twenty
+    /// seconds on says P and charging (its every value stamped with its own now): a car in D cannot charge, so the
+    /// car is driving on every reader and charging on none (not MQTT, not the charges list, not the Now page).
+    #[test]
+    fn a_car_in_drive_is_charging_on_no_reader_though_a_newer_api_sample_says_charging() {
+        let (e, car, _rt, _dir) = engine();
+        let t0 = now_ms() / 1000 * 1000 - 120_000;
+        e.inner.db.upsert(car, &[ended_charge(car, t0 - 40 * 60_000, t0 - 60_000)]).unwrap();
+        let d = |t_ms: u64| model::Sample {
+            t_ms,
+            gear: Some(model::Gear::D),
+            speed_kmh: Some(40.0),
+            ..model::Sample::default()
+        };
+        e.note_now_from(car, &[d(t0 - 20_000), d(t0)], model::Input::Smo).unwrap();
+        let tm = model::Sample {
+            t_ms: t0 + 20_000,
+            gear: Some(model::Gear::P),
+            charging: Some(true),
+            charge_power_kw: Some(7.0),
+            ..model::Sample::default()
+        };
+        e.note_now_from(car, &[tm], model::Input::TeslamateLocal).unwrap();
+        let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+        assert!(n.driving && n.drives(), "{n:?}");
+        assert_ne!(n.sample.charging, Some(true), "{n:?}");
+        let topics = mqtt_topics(&n);
+        assert_ne!(topics.get("charging").map(String::as_str), Some("true"), "{topics:?}");
+        assert!(!a_charge_shows_going_on(&e, car));
+        let v = query::now::now_view(&e, car).unwrap();
+        assert_eq!(v.state, "driving");
+        assert!(v.charge.charge_id.is_none(), "{:?}", v.charge);
+    }
+
+    /// The other way: SMO says P (its gear wins for a minute), an API twenty seconds on says P and charging: the car
+    /// is charging, not driving, on every reader.
+    #[test]
+    fn a_car_in_park_is_charging_not_driving_when_a_newer_api_sample_says_charging() {
+        let (e, car, _rt, _dir) = engine();
+        let t0 = now_ms() / 1000 * 1000 - 120_000;
+        let p = |t_ms: u64| model::Sample {
+            t_ms,
+            gear: Some(model::Gear::P),
+            speed_kmh: Some(0.0),
+            ..model::Sample::default()
+        };
+        e.note_now_from(car, &[p(t0 - 20_000), p(t0)], model::Input::Smo).unwrap();
+        let api = model::Sample {
+            t_ms: t0 + 20_000,
+            gear: Some(model::Gear::P),
+            charging: Some(true),
+            charge_power_kw: Some(7.0),
+            ..model::Sample::default()
+        };
+        e.note_now_from(car, &[api], model::Input::TeslaApi).unwrap();
+        let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+        assert!(!n.driving && !n.drives(), "{n:?}");
+        assert_eq!(n.sample.charging, Some(true), "{n:?}");
+        let topics = mqtt_topics(&n);
+        assert_eq!(topics.get("charging").map(String::as_str), Some("true"), "{topics:?}");
+        assert_eq!(query::now::now_view(&e, car).unwrap().state, "charging");
+        let a = e.inner.live.activity(car, n.at_ms);
+        assert!(a.as_ref().is_some_and(|a| a.doing == live::Doing::Charging), "{a:?}");
+    }
 }

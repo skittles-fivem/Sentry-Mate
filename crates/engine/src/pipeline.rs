@@ -1170,8 +1170,11 @@ impl Engine {
             if charging.is_none() && merged.charging == Some(true) {
                 merged.charging = None;
                 overruled("charging", "speed_kmh", STILL_HOLDS_MS, &mut at, &mut from);
-            } else if merged.charging == Some(true) && at.get("gear").is_some_and(|g| at.get("charging") <= Some(g)) {
-                // (driving with a charge said: in D, R or N) a charge no newer than that gear is over
+            } else if merged.charging == Some(true) && gear.is_some_and(|g| g != model::Gear::P) {
+                // (driving with a charge said: in D, R or N) a car in gear cannot charge, whichever was said last: the
+                // gear that won often keeps an older time than the charge (SMO's gear wins over an API's for a
+                // minute with its log's time, while TeslaMate stamps every value with its own now), and a charge
+                // left beside it would read as driving and charging at once (MQTT, the charges list, the Now page)
                 merged.charging = None;
                 overruled("charging", "gear", 0, &mut at, &mut from);
             }
