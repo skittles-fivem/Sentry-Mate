@@ -1162,8 +1162,10 @@ impl Engine {
             _ => false,
         };
         // (the car stands: it is in P, not with no gear known, where a speed of a km/h or two, TeslaFi's whole mph with
-        // a blank shift or TeslaMate's last speed carried, would read as driving on every reader of the Now)
-        let gear_ran_out = merged.gear.is_some_and(|g| g != model::Gear::P) && stale("gear");
+        // a blank shift or TeslaMate's last speed carried, would read as driving on every reader of the Now; that holds
+        // too for the gear a speed clearly moving cleared below, kept as none with its time: a gear never known has no
+        // time and never runs out)
+        let gear_ran_out = merged.gear != Some(model::Gear::P) && stale("gear");
         let gear = if gear_ran_out {
             Some(model::Gear::P)
         } else {

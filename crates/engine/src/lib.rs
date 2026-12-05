@@ -2542,6 +2542,41 @@ mod now_again_tests {
         assert!(!drives_everywhere(&e, car).0, "a late D");
         api_now(&e, car, model::Input::TeslafiApi, vec![fi(t0 + 460_000, 30.0)]);
         assert_eq!(drives_everywhere(&e, car), (true, true, "driving".into(), "driving".into()));
+        // the P that 30 km/h overruled went from the stored Now; the car stops again and TeslaFi sends its blank shift
+        // with a whole mph: past the two minutes the car is in P again, not driving by that mph for good
+        for t in [t0 + 600_000, t0 + 800_000] {
+            api_now(&e, car, model::Input::TeslafiApi, vec![fi(t, 1.6)]);
+            let d = drives_everywhere(&e, car);
+            assert_eq!((d.0, d.1, d.3.as_str()), (false, false, "parked"), "at {}: {d:?}", t - t0);
+            assert_ne!(d.2, "driving", "{d:?}");
+            let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+            assert_eq!(n.sample.gear, Some(model::Gear::P), "{n:?}");
+            let p = query::now::provisional_of(&e, car, crate::live::Doing::Driving).unwrap();
+            assert!(p.is_none(), "no drive under way: {p:?}");
+        }
+        // and a real drive after that P drops it at once
+        api_now(&e, car, model::Input::TeslafiApi, vec![fi(t0 + 820_000, 30.0)]);
+        assert_eq!(drives_everywhere(&e, car), (true, true, "driving".into(), "driving".into()));
+    }
+
+    /// A car TeslaFi alone reads (a blank shift, no charge) clearly moving minute after minute drives the whole way:
+    /// a gear that was never known never runs out into P.
+    #[test]
+    fn a_car_driving_on_teslafi_alone_with_no_gear_keeps_driving() {
+        let (e, car, _rt, _dir) = engine();
+        let t0 = now_ms() / 1000 * 1000 - 10 * 60_000;
+        for i in 0..8u64 {
+            let s = model::Sample {
+                t_ms: t0 + i * 60_000,
+                speed_kmh: Some(if i % 2 == 0 { 40.0 } else { 6.0 }),
+                charging: Some(false),
+                ..model::Sample::default()
+            };
+            api_now(&e, car, model::Input::TeslafiApi, vec![s]);
+            assert_eq!(drives_everywhere(&e, car), (true, true, "driving".into(), "driving".into()), "minute {i}");
+            let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+            assert_ne!(n.sample.gear, Some(model::Gear::P), "{n:?}");
+        }
     }
 
     /// The Stream Deck's view with the live CAN frames on it: P, 1.6 km/h and an 11.6 kW charge is charging with its
