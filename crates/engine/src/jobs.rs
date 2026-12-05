@@ -180,7 +180,7 @@ impl JobState {
                 let pause = std::time::Duration::from_millis(o.inner.full_log_pause_ms.load(Ordering::SeqCst));
                 let began = std::time::Instant::now();
                 while began.elapsed() < pause && o.inner.full_log_pause_ms.load(Ordering::SeqCst) > 0 {
-                    std::thread::sleep((pause - began.elapsed()).min(std::time::Duration::from_millis(5)));
+                    std::thread::sleep(pause.saturating_sub(began.elapsed()).min(std::time::Duration::from_millis(5)));
                 }
             }
         } else if done.is_multiple_of(50) || done == total {
