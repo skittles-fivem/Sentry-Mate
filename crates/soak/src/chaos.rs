@@ -66,9 +66,9 @@ const ACTIONS: &[(&str, u32)] = &[
     ("reads", 6),
 ];
 
-/// The import kinds: one runs at a time, so the one picked is the kind that ended (well or failed) the fewest times
-/// (then the one started the fewest), so each gets its turn however long another takes, and one that keeps failing
-/// does not take every turn.
+/// The import kinds: one runs at a time, so the one picked is the kind that ended (well or failed) or is under way
+/// or waiting its turn the fewest times (then the one started the fewest): each gets its turn however long another
+/// takes, one that keeps failing does not take every turn, and one that never ends does not queue up behind itself.
 const IMPORTS: &[&str] = &["import_teslamate", "import_teslafi", "import_can"];
 
 fn fewest_ok_import(s: &S) -> &'static str {
@@ -76,7 +76,10 @@ fn fewest_ok_import(s: &S) -> &'static str {
         IMPORTS
             .iter()
             .copied()
-            .min_by_key(|k| sh.actions.get(*k).map_or((0, 0), |a| (a.ok + a.failed, a.started)))
+            .min_by_key(|k| {
+                let now = sh.running.values().filter(|r| r.name == *k).count() as u64;
+                sh.actions.get(*k).map_or((now, 0), |a| (a.ok + a.failed + now, a.started))
+            })
             .unwrap_or("import_teslamate")
     })
 }
@@ -534,5 +537,34 @@ pub async fn restarts(
         if ready.is_err() || stopped(&stop) {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_import_kind_picked_is_the_one_ended_or_under_way_the_fewest_times() {
+        let s = crate::state::shared();
+        // none yet: the first
+        assert_eq!(fewest_ok_import(&s), "import_teslamate");
+        with(&s, |sh| {
+            for k in ["import_teslamate", "import_teslafi"] {
+                let id = sh.begin(k, String::new());
+                sh.end(id, "ok");
+            }
+            // a CAN import that never ends, under way
+            sh.begin("import_can", String::new());
+        });
+        // each has one (ended or under way): the one started the fewest... all once, so the first
+        assert_eq!(fewest_ok_import(&s), "import_teslamate");
+        with(&s, |sh| {
+            // one more waiting its turn behind it: the CAN kind is not picked again
+            sh.begin("import_can", String::new());
+            let id = sh.begin("import_teslamate", String::new());
+            sh.end(id, "failed:check");
+        });
+        assert_eq!(fewest_ok_import(&s), "import_teslafi");
     }
 }
