@@ -393,7 +393,7 @@ async fn run(o: Opts) -> Res<u8> {
             took as f64 / 1000.0
         ));
     }
-    settle(&capture_web, Duration::from_secs(o.settle_mins * 60)).await;
+    let settle = settle(&capture_web, Duration::from_secs(o.settle_mins * 60), o.cars).await;
 
     let live_from_ms = now_ms();
     live_from.store(live_from_ms, std::sync::atomic::Ordering::Relaxed);
@@ -535,6 +535,7 @@ async fn run(o: Opts) -> Res<u8> {
         chaos: !o.no_chaos,
         final_stop_ms: stop_took.as_millis() as u64,
         final_stop_needed_kill: stop_needed_kill,
+        settle,
     };
     let (report, code) = final_report(&s, &web, &o, &out, pin.fingerprint(), &cars, &run);
     let file = out.join("report.json");
@@ -545,31 +546,85 @@ async fn run(o: Opts) -> Res<u8> {
     Ok(code)
 }
 
-/// Waits (at most `limit`) for the server to have nothing queued twice in a row: the history digested.
-async fn settle(web: &http::Web, limit: Duration) {
+/// How the history settled before the run.
+#[derive(Debug, Clone, Default)]
+struct Settle {
+    settled: bool,
+    took_ms: u64,
+    /// The engine's queue at the last look.
+    queued: Value,
+    /// Logs the engine decoded while waiting, and how many a second.
+    decoded: u64,
+    decoded_per_s: f64,
+}
+
+/// The engine's queue in all (`engine.queued`, a number or one per kind).
+fn queued_total(v: &Value) -> u64 {
+    match v {
+        Value::Number(n) => n.as_u64().unwrap_or(0),
+        Value::Object(m) => m.values().filter_map(Value::as_u64).sum(),
+        _ => 0,
+    }
+}
+
+/// Waits (at most `limit`) for the server to have nothing queued twice in a row: the history digested. The cars
+/// send their logs as they come meanwhile, so a queue of a log per 16 cars is taken as nothing (their newest logs).
+async fn settle(web: &http::Web, limit: Duration, cars: u32) -> Settle {
     let t0 = tokio::time::Instant::now();
+    let idle_at = u64::from(cars / 16);
     let mut quiet = 0;
-    let mut last = Value::Null;
-    while t0.elapsed() < limit {
+    let mut out = Settle::default();
+    let mut first_decoded = None;
+    let mut said = tokio::time::Instant::now();
+    loop {
         if let Ok(r) = web.get("/api/v1/system/health").await
             && r.ok()
         {
             let j = r.json();
-            last = j["engine"]["queued"].clone();
-            let idle = match &last {
-                Value::Number(n) => n.as_u64() == Some(0),
-                Value::Object(m) => m.values().all(|v| v.as_u64().is_none_or(|n| n == 0)),
-                _ => true,
-            };
-            quiet = if idle { quiet + 1 } else { 0 };
-            if quiet >= 2 {
-                say(&format!("the server digested the history in {:.0} s more", t0.elapsed().as_secs_f64()));
-                return;
+            out.queued = j["engine"]["queued"].clone();
+            let decoded = j["engine"]["logs_decoded"].as_u64().unwrap_or(0);
+            let first = *first_decoded.get_or_insert(decoded);
+            out.decoded = decoded.saturating_sub(first);
+            out.decoded_per_s = out.decoded as f64 / t0.elapsed().as_secs_f64().max(1.0);
+            quiet = if queued_total(&out.queued) <= idle_at { quiet + 1 } else { 0 };
+            if said.elapsed() >= Duration::from_secs(60) {
+                said = tokio::time::Instant::now();
+                say(&format!(
+                    "settling: {} queued, {} logs decoded ({:.1} a second)",
+                    queued_total(&out.queued),
+                    out.decoded,
+                    out.decoded_per_s
+                ));
             }
+            if quiet >= 2 {
+                out.settled = true;
+                break;
+            }
+        }
+        if t0.elapsed() >= limit {
+            break;
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
-    say(&format!("the server still had work queued after {} s ({last}): starting all the same", limit.as_secs()));
+    out.took_ms = t0.elapsed().as_millis() as u64;
+    if out.settled {
+        say(&format!(
+            "the server digested the history in {:.0} s more ({} logs, {:.1} a second)",
+            out.took_ms as f64 / 1000.0,
+            out.decoded,
+            out.decoded_per_s
+        ));
+    } else {
+        say(&format!(
+            "the server still had {} queued after {} s ({} logs decoded meanwhile, {:.1} a second): starting all the \
+             same, and the run fails its checks",
+            queued_total(&out.queued),
+            limit.as_secs(),
+            out.decoded,
+            out.decoded_per_s
+        ));
+    }
+    out
 }
 
 fn minute_line(s: &S, web: &http::Web, minute: u64) -> String {
@@ -610,6 +665,7 @@ struct Run {
     /// The run's last stop of the server: how long, and whether SIGTERM needed the kill.
     final_stop_ms: u64,
     final_stop_needed_kill: bool,
+    settle: Settle,
 }
 
 /// The heavy action kinds that must each end well at least once (a full rebuild still running at the end counts).
@@ -666,6 +722,15 @@ fn final_report(
                     }
                 ));
             }
+        }
+        if !run.settle.settled {
+            failures.push(format!(
+                "the run began before the server digested the history: {} still queued after {:.0} s ({:.1} logs \
+                 decoded a second); its stalls may be the history's",
+                queued_total(&run.settle.queued),
+                run.settle.took_ms as f64 / 1000.0,
+                run.settle.decoded_per_s
+            ));
         }
         if run.final_stop_needed_kill {
             failures.push(format!(
@@ -774,6 +839,8 @@ fn final_report(
         let summary = json!({
             "cars": cars.len(), "minutes": o.minutes, "seed": o.seed, "threshold_ms": threshold,
             "exit_code": code,
+            "settle": { "settled": run.settle.settled, "took_ms": run.settle.took_ms, "queued": run.settle.queued,
+                        "logs_decoded": run.settle.decoded, "decoded_per_s": (run.settle.decoded_per_s * 10.0).round() / 10.0 },
             "logs_taken": sh.posted, "history_logs": sh.history_posted, "backlog_logs": sh.backlog_posted,
             "live_frames": sh.live_frames, "shown": all.len(),
             "latency_ms (due to shown)": { "p50": quantile(&mut all, 0.5), "p90": quantile(&mut all, 0.9), "p99": quantile(&mut all, 0.99), "max": all.iter().max() },
