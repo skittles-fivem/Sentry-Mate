@@ -60,8 +60,10 @@ pub struct HeldOut {
 
 /// Reads the imports' kept uploads again (the web side keeps them; the engine does not know where).
 pub trait ImportReplay: Send + Sync {
-    /// The imported drives of `car` the kept uploads give, and what they could not.
-    fn drives(&self, engine: &Engine, car: CarId) -> Replayed;
+    /// The imported drives of `car` the kept uploads give, and what they could not. `None`: the uploads can't be
+    /// looked at now (the web side is going, its server stopping): not that they hold nothing, so a repair writes
+    /// nothing and is asked for again.
+    fn drives(&self, engine: &Engine, car: CarId) -> Option<Replayed>;
 }
 
 /// Something a repair could not give back.
@@ -361,7 +363,13 @@ impl Engine {
         lock(&self.inner.repair_audit).cars.insert(car);
         // the imports' own files, for the imported rows that did not read (only read, before anything is set aside)
         let replay = lock(&self.inner.replay).clone();
-        let replayed = replay.map(|r| r.drives(self, car)).unwrap_or_default();
+        let replayed = match replay.map(|r| r.drives(self, car)) {
+            None => Replayed::default(),
+            Some(Some(r)) => r,
+            // (the web side going, as at the server's stop before the engine is told: as a stop, the table as it was;
+            // writing it without the imported rows would say them lost though their uploads are kept)
+            Some(None) => return Err(Self::repair_stopped(db, car, &mut report)),
+        };
         let others: Vec<CarId> =
             crate::rehome::car_ids(self).unwrap_or_default().into_iter().filter(|c| *c != car).collect();
         let lots = crate::rehome::held_drive_spans(db).unwrap_or_default();
@@ -384,12 +392,8 @@ impl Engine {
         report.reimported = reimported;
         // (the last step before anything is moved: the engine stopping ends it here, the table as it was, the report
         // saying so)
-        if let Err(e) = self.stop_point() {
-            report.failed =
-                Some("the server stopped before the table was written again: nothing was moved; ask again".into());
-            report.finished_ms = Some(now_ms());
-            records::put(db, NS, &report_key(car), &report)?;
-            return Err(e);
+        if self.stop_point().is_err() {
+            return Err(Self::repair_stopped(db, car, &mut report));
         }
         // the files go aside and the table is written again in one step under the car's lock
         match db.replace_table::<Drive>(car, &report.damage.join("; "), &rows) {
@@ -462,6 +466,18 @@ impl Engine {
         }
         records::put(db, NS, &report_key(car), &report)?;
         Ok(Some(report))
+    }
+
+    /// The repair ends before anything is moved, the table as it was: the report says the server stopped (ask
+    /// again), and the error is the engine's stop ([`Engine::stop_point`]).
+    fn repair_stopped(db: &db::Db, car: CarId, report: &mut RepairReport) -> crate::Error {
+        report.failed =
+            Some("the server stopped before the table was written again: nothing was moved; ask again".into());
+        report.finished_ms = Some(now_ms());
+        if let Err(e) = records::put(db, NS, &report_key(car), report) {
+            return e;
+        }
+        crate::Error::Other(crate::STOPPED_HERE.into())
     }
 
     /// A rebuild of `[from_ms, to_ms)` of the car, started at `started_ms`, is done: it ends a repair's report when it

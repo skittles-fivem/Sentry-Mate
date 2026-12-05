@@ -2235,7 +2235,8 @@ pub(crate) fn views_now(app: &AppState) -> Vec<(String, Value)> {
 /// How a damaged drives table gets its imported rows back: the kept uploads of the imports are read again, for one
 /// car, nothing stored (see [`engine::repair`]). Register it with [`Engine::set_import_replay`] at the server's start.
 /// It holds the state weakly: the state holds the engine (its cars), and the engine holds this, so a strong hold would
-/// keep both (and their open files) for good once the server started again; with the state gone it gives nothing.
+/// keep both (and their open files) for good once the server started again; with the state gone it can't look
+/// (`None`: a repair then writes nothing, as at a stop).
 pub fn replay(app: &AppState) -> Arc<dyn engine::repair::ImportReplay> {
     Arc::new(Replay { app: app.downgrade() })
 }
@@ -2277,14 +2278,13 @@ impl Replay {
 }
 
 impl engine::repair::ImportReplay for Replay {
-    fn drives(&self, e: &Engine, car: model::CarId) -> engine::repair::Replayed {
+    fn drives(&self, e: &Engine, car: model::CarId) -> Option<engine::repair::Replayed> {
         use engine::repair::{Gone, HeldOut};
         let mut out = engine::repair::Replayed::default();
-        let Some(app) = self.app.upgrade() else { return out };
-        let app = &app;
-        let Ok(all) = imports(app) else { return out };
+        let app = &self.app.upgrade()?;
+        let Ok(all) = imports(app) else { return Some(out) };
         if load(app, &all).is_err() {
-            return out;
+            return Some(out);
         }
         let mut jobs: Vec<Job> =
             all.lock().jobs.values().filter(|j| j.status == "done" && !j.is_can()).cloned().collect();
@@ -2346,7 +2346,7 @@ impl engine::repair::ImportReplay for Replay {
             sets.push(kept);
         }
         out.drives = newest_wins(sets);
-        out
+        Some(out)
     }
 }
 

@@ -422,7 +422,7 @@ async fn the_kept_upload_of_an_import_gives_its_drives_back_for_a_repair() {
     let replay = web::resources::imports::replay(&k.s.app);
     let read = |car: CarId| {
         let (r, e) = (replay.clone(), k.engine.clone());
-        async move { tokio::task::spawn_blocking(move || r.drives(&e, car)).await.unwrap() }
+        async move { tokio::task::spawn_blocking(move || r.drives(&e, car).unwrap()).await.unwrap() }
     };
     let sorted = |mut d: Vec<model::Drive>| {
         d.sort_by_key(|d| d.id);
@@ -450,4 +450,62 @@ async fn the_kept_upload_of_an_import_gives_its_drives_back_for_a_repair() {
     assert_eq!((g.name.as_str(), g.source), ("made-up-backup.sql", model::Source::Teslamate));
     assert!(g.why.contains("not kept"), "{}", g.why);
     assert!(g.from_ms.is_some() && g.to_ms >= g.from_ms, "{g:?}");
+}
+
+/// A repair of a damaged drives table that runs once the web side's state is gone, before the engine is told to stop
+/// (as at the server's stop): its kept uploads can't be looked at, so the table stays as it was and the report says
+/// the server stopped (ask again), never that the imported rows are lost though the upload that holds them is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repair_once_the_web_state_is_gone_writes_nothing_and_says_stopped_not_lost() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let id = upload(&mut admin, "made-up-backup.sql", &made_up_dump()).await;
+    wait_for(&mut admin, &id, "ready").await;
+    import(&mut admin, &id).await;
+    let car = engine::query::all_cars(&k.engine).unwrap()[0];
+    let mut q = db::Query::default().limit(db::MAX_PAGE);
+    q.source = Some(model::Source::Teslamate);
+    assert!(!k.engine.db().list::<model::Drive>(car, &q).unwrap().items.is_empty());
+    k.engine.db().settle(car, u64::MAX).unwrap();
+    let replay = web::resources::imports::replay(&k.s.app);
+    let gone = k.s.app.downgrade();
+    let data = k._dir.path().join("data");
+    let keys = k._dir.path().join("keys");
+    let upload_folder = k.folder(&id);
+    // the web side's state goes (its last strong hold let go), the uploads kept on the disk; the engine with it
+    let Kit { mut s, imports, engine, _dir } = k;
+    let kept_dir = std::mem::replace(&mut s.dir, tempfile::tempdir().unwrap());
+    drop((admin, s, imports, engine));
+    for _ in 0..600 {
+        if gone.upgrade().is_none() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(gone.upgrade().is_none(), "the web side's state is still held");
+    assert!(
+        upload_folder.join("backup").exists() || upload_folder.join("backup.pack").exists(),
+        "the import's upload is not kept"
+    );
+    // the table damaged: its snapshot cut in half
+    let snap = data.join("db/cars").join(car.to_string()).join("drives.snap");
+    let whole = std::fs::read(&snap).unwrap();
+    std::fs::write(&snap, &whole[..whole.len() / 2]).unwrap();
+    let cut = std::fs::read(&snap).unwrap();
+    // the engine on the folder again, not told to stop, with the replay whose state is gone
+    let v = Arc::new(vault::Vault::open(&data, &keys).unwrap());
+    let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+    let e = Engine::new(db, ingest::Store::new(data.join("can"), v), engine::Options::default());
+    e.set_import_replay(replay);
+    e.start().unwrap();
+    let e2 = e.clone();
+    let r = tokio::task::spawn_blocking(move || e2.repair_table(car, db::Table::Drives)).await.unwrap();
+    assert!(r.is_err(), "the repair wrote the table: {r:?}");
+    assert_eq!(std::fs::read(&snap).unwrap(), cut, "the table is not as it was");
+    let aside = data.join("db/cars").join(car.to_string()).join("aside");
+    assert!(!aside.exists() || std::fs::read_dir(&aside).unwrap().count() == 0, "files were put aside");
+    let report = e.repair_report(car).unwrap().expect("a report");
+    assert!(report.failed.as_deref().is_some_and(|f| f.contains("stopped") && f.contains("ask again")), "{report:?}");
+    assert!(report.lost.is_empty(), "rows said lost: {:?}", report.lost);
+    drop(kept_dir);
 }

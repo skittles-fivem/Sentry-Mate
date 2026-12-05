@@ -1931,8 +1931,8 @@ struct Kept {
 }
 
 impl engine::repair::ImportReplay for Kept {
-    fn drives(&self, _: &Engine, _: u32) -> engine::repair::Replayed {
-        engine::repair::Replayed { drives: self.drives.clone(), gone: self.gone.clone(), held_out: Vec::new() }
+    fn drives(&self, _: &Engine, _: u32) -> Option<engine::repair::Replayed> {
+        Some(engine::repair::Replayed { drives: self.drives.clone(), gone: self.gone.clone(), held_out: Vec::new() })
     }
 }
 
@@ -2281,9 +2281,9 @@ struct Watching {
 }
 
 impl engine::repair::ImportReplay for Watching {
-    fn drives(&self, _: &Engine, _: u32) -> engine::repair::Replayed {
+    fn drives(&self, _: &Engine, _: u32) -> Option<engine::repair::Replayed> {
         self.saw_it_in_place.store(self.table.exists(), std::sync::atomic::Ordering::SeqCst);
-        engine::repair::Replayed { drives: self.drives.clone(), ..Default::default() }
+        Some(engine::repair::Replayed { drives: self.drives.clone(), ..Default::default() })
     }
 }
 

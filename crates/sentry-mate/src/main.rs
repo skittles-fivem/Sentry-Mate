@@ -1341,17 +1341,22 @@ impl Side {
         for t in self.tasks.drain(..).chain(self.writers.drain(..)).chain(self.mqtt.take()) {
             t.abort();
         }
+        // (the state is held until the engine is stopping: a repair of a drives table under way reads the imports'
+        // kept uploads through it, and with it gone before the engine's stop it would find nothing to read)
+        let mut flushed = None;
         if let Some(app) = self.app.take() {
             if keep {
                 self.closing = Some(app);
             } else {
                 site::flush(&app).await;
+                flushed = Some(app);
             }
         }
         let lingering = match self.engine.take() {
             Some(mut e) => e.stop(wait).await,
             None => None,
         };
+        drop(flushed);
         let left = match imports {
             Some(im) => {
                 let left = imports_ended(&im, imports_wait).await;
