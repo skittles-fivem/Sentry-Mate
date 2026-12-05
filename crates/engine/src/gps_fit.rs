@@ -1621,13 +1621,18 @@ impl Engine {
         if tokio::runtime::Handle::try_current().is_err() && self.handle().is_err() {
             return Err(FitError::Other("the server is not running".into()));
         }
-        let status = {
+        // (it writes its run's record in the data folder, its number the first: none starts once the engine is
+        // stopping, nothing stored for it, and a stop waits for one under way, which ends at its next day or log,
+        // [`Engine::stop_writers`])
+        let writer = self.writer();
+        let (status, writer) = {
             let mut fits = lock(&self.inner.gps_fits);
             if let Some(s) = fits.jobs.get(&car)
                 && s.state == FitState::Running
             {
                 return Ok(s.clone());
             }
+            let Some(writer) = writer else { return Err(FitError::Other(STOPPED.to_string())) };
             let id = self.gps_fit_next_id().map_err(|x| FitError::Other(x.to_string()))?;
             let s = FitStatus {
                 id,
@@ -1650,19 +1655,10 @@ impl Engine {
                 waited_ms: 0,
             };
             fits.jobs.insert(car, s.clone());
-            s
+            (s, writer)
         };
         let e = self.clone();
         let id = status.id;
-        // (it writes its run's record in the data folder: none starts once the engine is stopping, and a stop waits for
-        // one under way, which ends at its next day or log, [`Engine::stop_writers`])
-        let Some(writer) = self.writer() else {
-            self.gps_fit_update(car, id, |s| {
-                (s.state, s.phase, s.finished_ms) = (FitState::Failed, None, Some(now_ms()));
-                s.error = Some(STOPPED.to_string());
-            });
-            return Ok(self.gps_fit_status(car).unwrap_or(status));
-        };
         let spawned = std::thread::Builder::new().name("gps-fit".into()).spawn(move || {
             // (given back last, once the run's record is written)
             let _writer = writer;
