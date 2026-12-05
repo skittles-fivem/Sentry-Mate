@@ -88,7 +88,22 @@ pub fn client() -> Res<(Tls, Arc<Pin>)> {
 }
 
 pub async fn connect(tls: &Tls, port: u16) -> Res<TlsStream<TcpStream>> {
-    let tcp = TcpStream::connect(("127.0.0.1", port)).await.map_err(|e| format!("connect to {port}: {e}"))?;
+    connect_from(tls, None, port).await
+}
+
+/// A connection to the server on 127.0.0.1 from `src` (another loopback address, `127.0.0.x`: the server counts
+/// its limits per client address, and a fleet's bridges come from many) or from 127.0.0.1.
+pub async fn connect_from(tls: &Tls, src: Option<std::net::Ipv4Addr>, port: u16) -> Res<TlsStream<TcpStream>> {
+    let to = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let tcp = match src {
+        None => TcpStream::connect(to).await,
+        Some(ip) => {
+            let sock = tokio::net::TcpSocket::new_v4().map_err(|e| format!("socket: {e}"))?;
+            sock.bind(std::net::SocketAddr::from((ip, 0))).map_err(|e| format!("bind {ip}: {e}"))?;
+            sock.connect(to).await
+        }
+    }
+    .map_err(|e| format!("connect to {port}: {e}"))?;
     let _ = tcp.set_nodelay(true);
     let name = ServerName::try_from("localhost").map_err(|e| e.to_string())?;
     tokio_rustls::TlsConnector::from(tls.clone()).connect(name, tcp).await.map_err(|e| format!("TLS to {port}: {e}"))
@@ -143,7 +158,22 @@ pub async fn request(
     body: &[u8],
     timeout: Duration,
 ) -> Res<Resp> {
-    match tokio::time::timeout(timeout, exchange(tls, port, method, path, headers, body)).await {
+    request_from(tls, None, port, method, path, headers, body, timeout).await
+}
+
+/// [`request`] from another loopback address ([`connect_from`]).
+#[allow(clippy::too_many_arguments)]
+pub async fn request_from(
+    tls: &Tls,
+    src: Option<std::net::Ipv4Addr>,
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, String)],
+    body: &[u8],
+    timeout: Duration,
+) -> Res<Resp> {
+    match tokio::time::timeout(timeout, exchange(tls, src, port, method, path, headers, body)).await {
         Ok(r) => r,
         Err(_) => Err(format!("{method} {path}: no answer in {} s", timeout.as_secs())),
     }
@@ -151,13 +181,14 @@ pub async fn request(
 
 async fn exchange(
     tls: &Tls,
+    src: Option<std::net::Ipv4Addr>,
     port: u16,
     method: &str,
     path: &str,
     headers: &[(&str, String)],
     body: &[u8],
 ) -> Res<Resp> {
-    let mut s = connect(tls, port).await?;
+    let mut s = connect_from(tls, src, port).await?;
     let mut head = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
         body.len()
@@ -355,6 +386,8 @@ pub struct Web {
     cookies: Mutex<BTreeMap<String, String>>,
     next_slot: tokio::sync::Mutex<tokio::time::Instant>,
     gap: Duration,
+    /// The loopback address its requests come from (None: 127.0.0.1).
+    src: Option<std::net::Ipv4Addr>,
     pub requests: AtomicU64,
     pub throttled: AtomicU64,
     pub signed_in_again: AtomicU64,
@@ -370,14 +403,26 @@ impl Web {
             cookies: Mutex::new(BTreeMap::new()),
             next_slot: tokio::sync::Mutex::new(tokio::time::Instant::now()),
             gap: Duration::from_secs_f64(1.0 / per_second.max(0.5)),
+            src: None,
             requests: AtomicU64::new(0),
             throttled: AtomicU64::new(0),
             signed_in_again: AtomicU64::new(0),
         }
     }
 
+    /// Its requests from another loopback address (the server's request rate is per address).
+    pub fn with_source(mut self, ip: std::net::Ipv4Addr) -> Web {
+        self.src = Some(ip);
+        self
+    }
+
     pub fn tls(&self) -> &Tls {
         &self.tls
+    }
+
+    /// The session cookies as name and value (handed to the browser watcher).
+    pub fn cookies(&self) -> Vec<(String, String)> {
+        lk(&self.cookies).iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 
     pub fn password(&self) -> &str {
@@ -435,7 +480,7 @@ impl Web {
         }
         h.extend(extra.iter().cloned());
         self.requests.fetch_add(1, Ordering::Relaxed);
-        let r = request(&self.tls, self.port, method, path, &h, body, timeout).await?;
+        let r = request_from(&self.tls, self.src, self.port, method, path, &h, body, timeout).await?;
         self.keep_cookies(&r);
         Ok(r)
     }
