@@ -1304,10 +1304,12 @@ async fn system_health(State(app): State<AppState>, v: crate::Viewer, p: Params)
         move |_| Ok(super::settings::load(&e, &[]).ok().map(|s| s.geocode.mode.clone()))
     });
     let geocode = geocode.await?;
+    // the allocator's figures lock each arena in turn while glibc walks its free chunks: read only for an account
+    // that is shown them
     let (sh, cached, mem) = app
         .blocking({
             let e = e.clone();
-            move |_| Ok((q::system::system_health(&e), e.store().cached_cars(), heap::figures()))
+            move |_| Ok((q::system::system_health(&e), e.store().cached_cars(), every.then(heap::figures)))
         })
         .await?;
     let mut versions = sh.versions.clone();
@@ -1326,7 +1328,7 @@ async fn system_health(State(app): State<AppState>, v: crate::Viewer, p: Params)
         "uptime_ms": uptime,
         "versions": versions,
         "db": sh.db,
-        "malloc": {
+        "malloc": mem.map(|mem| json!({
             "allocator": mem.allocator,
             "in_use_bytes": mem.in_use_bytes,
             "held_bytes": mem.held_bytes,
@@ -1338,7 +1340,7 @@ async fn system_health(State(app): State<AppState>, v: crate::Viewer, p: Params)
             "last_trim_took_ms": mem.last_trim_took_ms,
             "last_look_took_ms": mem.last_look_took_ms,
             "trims": mem.trims,
-        },
+        })),
         "ingest": { "memory": { "used_bytes": null, "limit_bytes": null }, "cached_cars": cached },
         "engine": {
             "logs_decoded": sh.engine.logs_decoded,

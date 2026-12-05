@@ -129,9 +129,9 @@ static SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// one, and no `glibc.malloc.arena_max` in `GLIBC_TUNABLES`), else `Some` of the number when it is a plain decimal one
 /// ([`plain_number`]; the tunable's when both are set, its last one) and `Some(None)` when it is anything else.
 /// glibc's reading of other values (hex, octal, signs, spaces, huge numbers) has changed between its versions, so
-/// those are left to glibc and not guessed at. So is a `GLIBC_TUNABLES` with any entry that is empty or has other
-/// than one `=`: glibc 2.38 and later ignore all of it then (and `MALLOC_ARENA_MAX` may stand), older ones read
-/// part of it.
+/// those are left to glibc and not guessed at. The tunable's number is reported only when every entry of
+/// `GLIBC_TUNABLES` is well formed (not empty, one `=`): glibc rejects some malformed strings outright (seen on 2.43,
+/// when a bad entry follows the tunable, and `MALLOC_ARENA_MAX` may then stand) and reads others in part.
 fn owners_arenas(malloc_arena_max: Option<&str>, tunables: Option<&str>) -> Option<Option<u32>> {
     const NAME: &str = "glibc.malloc.arena_max";
     if let Some(t) = tunables.filter(|t| t.contains(NAME)) {
@@ -547,7 +547,7 @@ mod tests {
             "glibc.malloc.arena_max=0x10",
             "glibc.malloc.arena_max",
             "glibc.malloc.arena_max=",
-            // (one malformed entry: glibc ignores the whole string)
+            // (a malformed entry: not reported; glibc 2.43 ignores these whole strings)
             "glibc.malloc.arena_max=3:junk",
             "glibc.malloc.arena_max=3::",
             "glibc.malloc.arena_max=3=4",

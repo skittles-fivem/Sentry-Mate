@@ -324,7 +324,7 @@ The published image does not do the following: its binary is static, built with 
 build yourself) caps glibc's malloc at 4 arenas and gives freed memory back to the system every 30 s when much is
 kept; `/system/health` shows its figures. If `MALLOC_ARENA_MAX`, or `glibc.malloc.arena_max` in `GLIBC_TUNABLES`, is
 set (and not empty), the server leaves the arenas to glibc whatever the value. The figures and the giving back need
-glibc 2.33 or newer (`mallinfo2`, looked up when the server starts): on an older glibc (2.28, 2.31) the server still
+glibc 2.33 or newer (`mallinfo2`, looked up at run time): on an older glibc (2.28, 2.31) the server still
 builds, runs and caps the arenas, but health says `"other"` and nothing is given back. When reading the figures is
 slow (over 50 ms, with gigabytes in use), the server looks less often, up to every 10 minutes.
 
