@@ -203,11 +203,12 @@ async fn patch_car(
     JsonBody(body): JsonBody,
 ) -> ApiResult<axum::Json<Value>> {
     let sale = body.get("sold").is_some();
-    let (r, what) = app
+    let (r, what, was_sold) = app
         .blocking(move |app| {
             let what = changed(&app.car_name(car), &body);
             let e = app.service::<Engine>()?;
-            Ok((q::fleet::patch_car(&e, car, &body).map_err(failed)?, what))
+            let was_sold = q::fleet::is_sold(&e, car);
+            Ok((q::fleet::patch_car(&e, car, &body).map_err(failed)?, what, was_sold))
         })
         .await?;
     let d = done(r)?;
@@ -216,9 +217,8 @@ async fn patch_car(
     // a sold car is not read: its Overview no longer shows its live stream (the sale is saved: a failure here is
     // logged, not answered)
     if sale {
-        match app.blocking(move |app| super::live_link::car_sold(app, car)).await {
-            Ok(Some(name)) => {
-                let summary = format!("Turned the live stream off on the Overview of {name}: the car was marked sold.");
+        match app.blocking(move |app| super::live_link::car_sold(app, car, was_sold)).await {
+            Ok(Some(summary)) => {
                 let t = format!("live-link:{}", crate::ids::car(car));
                 v.audit(&app, "live-overview-disabled", Some(&t), &summary).await?;
             }
