@@ -21,7 +21,7 @@ def chunk(data, offset, total, sha=None):
 class Imports(ServerCase):
     def test_1_seeded_import_matches_history(self):
         items = self.c.get("/api/v1/imports")["items"]
-        self.assertEqual([x["id"] for x in items], ["im1", "im6", "im5", "im4", "im3", "im2"])
+        self.assertEqual([x["id"] for x in items], ["im1", "im8", "im6", "im5", "im4", "im3", "im2"])
         im = self.c.get("/api/v1/imports/im1")
         self.assertEqual(im["status"], "done")
         tm = self.c.get("/api/v1/cars/c3/totals?source=teslamate")
@@ -103,7 +103,7 @@ class Imports(ServerCase):
         self.assertEqual([x["tm_car"] for x in rep["cars"]], [1])  # the left-out car is not in the report
         self.assertEqual([x["match"] for x in c.get(f"{url}/cars")["items"]], ["c3", "leave_out"])  # still matchable
         self.assertEqual([x["id"] for x in c.get("/api/v1/imports")["items"]],
-                         [jid, "im1", "im6", "im5", "im4", "im3", "im2"])
+                         [jid, "im1", "im8", "im6", "im5", "im4", "im3", "im2"])
         actions = [x["action"] for x in c.get("/api/v1/audit?limit=20")["items"]]
         for want in ("import-created", "import-uploaded", "import-cars", "import-started"):
             self.assertIn(want, actions)
@@ -485,7 +485,8 @@ class ImportHolds(ServerCase):
 
 class CanImportEnds(ServerCase):
     """The seeded CAN imports: one a restart cut off that went on by itself to the end, one the watchdog stopped as
-    stuck; neither holds the import slot, and a new CAN export is not taken as one imported before."""
+    stuck, one a restart cut off that could not start again; none holds the import slot, and a new CAN export is not
+    taken as one imported before."""
 
     def test_resumed_and_stalled(self):
         c = self.c
@@ -496,6 +497,10 @@ class CanImportEnds(ServerCase):
         stuck = c.get("/api/v1/imports/im6")
         self.assertEqual((stuck["status"], stuck["error"]["code"], stuck["resumes"]), ("failed", "stalled", 0))
         self.assertIn("20 minutes", stuck["error"]["message"])
+        # cut off by a restart and not started again: the try is counted in `resumes`, as the server counts it
+        gone = c.get("/api/v1/imports/im8")
+        self.assertEqual((gone["status"], gone["error"]["code"], gone["resumes"], gone["phase"]),
+                         ("failed", "resume_failed", 1, None))
         self.assertFalse(c.get("/api/v1/setup/status")["import_running"])
 
 
@@ -513,4 +518,12 @@ class CanImportRunning(ServerCase):
         self.assertEqual(j["progress_ms"], NOW - 40_000)
         self.server.app.clock.advance(60_000)
         self.assertEqual(c.get("/api/v1/imports/im7")["status"], "importing")  # it never ends
+        # the dev server's clock moved by a test (a page's own clock moved with it): the import still never ends, and
+        # its last move stays where it was
+        self.assertEqual(c.json("POST", "/__dev/advance-clock", {"ms": 6 * 60_000})["now_ms"], NOW + 60_000 + 6 * 60_000)
+        j = c.get("/api/v1/imports/im7")
+        self.assertEqual((j["status"], j["progress_ms"]), ("importing", NOW - 40_000))
+        for bad in ({"ms": 0}, {"ms": -5}, {"ms": 1.5}, {"ms": "60000"}, {}, {"ms": 86_400_001}):
+            c.error("POST", "/__dev/advance-clock", 422, "invalid", body=bad)
+        self.assertEqual(c.request("GET", "/__dev/advance-clock")[0], 405)
         c.error("POST", "/api/v1/imports", 409, "import_running", body={"name": "x.sql", "bytes_total": 10})

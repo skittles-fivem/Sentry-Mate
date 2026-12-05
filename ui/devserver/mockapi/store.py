@@ -168,7 +168,8 @@ class Store:
                 j["_holds"] = self.holds
             self.imports.update(jobs)
         if self.imports:
-            # two CAN exports imported before c3's TeslaMate backup: one resumed after a restart, one stopped as stuck
+            # three CAN exports imported before c3's TeslaMate backup: one resumed after a restart, one stopped as stuck, one
+            # the server could not start again after a restart
             self.imports.update(extras.can_imports(self.imports["im1"]["started_ms"]))
         if getattr(cfg, "can_import", "none") == "running":
             self.imports.update(extras.can_import_running(now))

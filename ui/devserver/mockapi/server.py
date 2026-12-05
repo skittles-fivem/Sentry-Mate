@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import http.server
+import json
 import mimetypes
 import os
 import re
@@ -261,6 +262,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 except ApiError as e:
                     return self.send_error_obj(e)
                 return self.send(200, json_bytes(out), "application/json; charset=utf-8", api=True)
+            if path == "/__dev/advance-clock":  # the dev server only: the virtual clock moves forward (README.md)
+                if method != "POST":
+                    return self.send(405, b"", None, {"Allow": "POST"}, api=True)
+                try:
+                    try:
+                        body = json.loads(self.read_body() or b"{}")
+                    except ValueError:
+                        body = None
+                    ms = body.get("ms") if isinstance(body, dict) else None
+                    if type(ms) is not int or not 0 < ms <= 86_400_000:
+                        raise ApiError(422, "invalid", "ms must be a whole number of milliseconds from 1 to one day.")
+                except ApiError as e:
+                    return self.send_error_obj(e)
+                self.app.clock.advance(ms)
+                return self.send(200, json_bytes({"now_ms": self.app.clock.now()}), "application/json; charset=utf-8",
+                                 api=True)
             if path.startswith("/api/"):
                 return self.api(method, path, parts.query)
             # a file under a build's address (/_v/<build>/core/app.js): the file of that path now, as the real

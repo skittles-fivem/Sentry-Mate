@@ -228,6 +228,9 @@ def imports(now, h=None):
 # the server's own words for a CAN import stopped by its watchdog (`crates/web/src/resources/imports.rs`)
 STALLED_MESSAGE = ("The import did not move on for over 20 minutes (it was waiting for engine), so it was stopped. The "
                    "logs it stored are kept: start a new import of the same file to import the rest.")
+# and for one it could not start again after a restart (`restart_failed`; the cause made up)
+RESUME_FAILED_MESSAGE = ("The server stopped during this import and could not start it again (No space left on device "
+                         "(os error 28)). What it stored is kept: start a new import of the same file.")
 
 
 def _can_job(jid, name, status, t0, took_ms, **more):
@@ -241,14 +244,17 @@ def _can_job(jid, name, status, t0, took_ms, **more):
 
 
 def can_imports(before_ms):
-    """Two CAN exports imported before `before_ms` (their reports are made on the first read): one that a restart cut
-    off and that went on by itself to the end (`resumes` 1), and one that the watchdog stopped as stuck while it waited
-    for the engine (`stalled`). Made-up names and figures."""
-    t1, t2 = before_ms - 6 * DAY, before_ms - 3 * DAY
+    """Three CAN exports imported before `before_ms` (their reports are made on the first read): one that a restart cut
+    off and that went on by itself to the end (`resumes` 1), one that the watchdog stopped as stuck while it waited
+    for the engine (`stalled`), and one a restart cut off that the server could not start again (`resume_failed`: the
+    server counts the try in `resumes` before it makes it). Made-up names and figures."""
+    t1, t2, t3 = before_ms - 6 * DAY, before_ms - 3 * DAY, before_ms - 1 * DAY
     return {
         "im5": _can_job("im5", "can-export-atlas-2026-08.zip", "done", t1, 95 * MIN, resumes=1),
         "im6": _can_job("im6", "can-export-atlas-2026-09.zip", "failed", t2, 64 * MIN,
                         error={"code": "stalled", "message": STALLED_MESSAGE}),
+        "im8": _can_job("im8", "can-export-atlas-2026-10.zip", "failed", t3, 41 * MIN, resumes=1,
+                        error={"code": "resume_failed", "message": RESUME_FAILED_MESSAGE}),
     }
 
 

@@ -3,9 +3,10 @@
 // stores nothing (every poll already imported), and the car's row says so: 0 to import and every poll skipped,
 // never "all imported, none skipped".
 // A CAN export's import says how it runs and ends: one under way (`--can-import running`) what it does now, the logs it
-// stored and that it went on after a restart; one done after a restart that it resumed; one the watchdog stopped
-// that it made no progress for 20 minutes; the list of imports says each in short; on a 390 px phone nothing runs off
-// the side.
+// stored and that it went on after a restart, and, left open while it makes no progress (no event comes: nothing in it
+// changes), that it made none once 5 minutes went by; one done after a restart that it resumed; one the watchdog
+// stopped that it made no progress for 20 minutes; one the server could not start again after a restart that it could
+// not, never that it resumed; the list of imports says each in short; on a 390 px phone nothing runs off the side.
 // Run: node --test ui/tools/import-report.test.js. Skipped when Playwright is not installed. Takes about 40 s: the
 // dev server's check and import take their seconds.
 'use strict';
@@ -145,13 +146,20 @@ for (const pack of BUILTIN_PACKS) {
       // the one under way, shown first: waiting for the engine, 812 logs stored, resumed once
       const now = await look(desk);
       for (const t of ['can-export-atlas-2026-11.zip', 'Waiting for the server', 'Logs stored', '812', 'Last moved on',
-        'Resumed after a restart.', 'skips the logs it stored before']) assert.ok(now.text.includes(t), `${pack}: under way: ${t}: ${now.text.slice(0, 2000)}`);
+        'Resumed after a restart.', 'skips the logs it stored before', 'It goes on by itself after up to 3 restarts; at the next one it stops.'])
+        assert.ok(now.text.includes(t), `${pack}: under way: ${t}: ${now.text.slice(0, 2000)}`);
       assert.ok(!now.text.includes('No progress for'), `${pack}: 40 s without a move is not called out`);
       const rowOf = (rows, name) => rows.find((r) => r.includes(name)) || '';
       assert.match(rowOf(now.rows, 'can-export-atlas-2026-09.zip'), /Failed\s*Stopped: no progress/, `${pack}: the list: ${now.rows.join(' | ')}`);
       assert.match(rowOf(now.rows, 'can-export-atlas-2026-08.zip'), /Done\s*Resumed once/, `${pack}: the list`);
       assert.match(rowOf(now.rows, 'can-export-atlas-2026-11.zip'), /Importing\s*Resumed once/, `${pack}: the list`);
+      assert.match(rowOf(now.rows, 'can-export-atlas-2026-10.zip'), /Failed\s*Could not go on/, `${pack}: the list`);
       assert.deepEqual(now.errors, []);
+      // the one the server could not start again after a restart: `resumes` counts the try, yet it did not resume
+      const gone = await look(desk, '?import=im8');
+      assert.ok(gone.text.includes('Could not go on after a restart'), `${pack}: could not go on: ${gone.text.slice(0, 2000)}`);
+      assert.ok(gone.progress && !gone.progress.includes('Resumed after') && !gone.progress.includes('went on by itself'), `${pack}: could not go on: not resumed: ${gone.progress}`);
+      assert.deepEqual(gone.errors, []);
       // the one the watchdog stopped
       const stuck = await look(desk, '?import=im6');
       assert.ok(stuck.text.includes('Stopped: no progress for 20 minutes'), `${pack}: stopped: ${stuck.text.slice(0, 2000)}`);
@@ -163,10 +171,30 @@ for (const pack of BUILTIN_PACKS) {
       assert.ok(resumed.text.includes('Resumed after a restart. It went on by itself and finished.'), `${pack}: resumed: ${resumed.text.slice(0, 2000)}`);
       assert.ok(resumed.progress && !resumed.progress.includes('Logs stored'), `${pack}: resumed: no run figures once done`);
       assert.deepEqual(resumed.errors, []);
+      // the one under way, left open while it makes no progress: the server sends no event (nothing in it changes),
+      // yet once 5 minutes went by, on the server and in the page alike, the page says so by itself
+      const watch = await desk.newPage();
+      const watchErrors = [];
+      watch.on('pageerror', (e) => watchErrors.push(e.message));
+      await watch.clock.install();
+      await watch.goto(`${server.origin}/settings/import`);
+      await watch.waitForFunction(() => document.documentElement.dataset.ready === 'import', null, { timeout: 30000 });
+      const progressOf = () => (document.querySelectorAll('.im-top > .im-col')[1]?.textContent || '').replace(/\s+/g, ' ');
+      assert.ok((await watch.evaluate(progressOf)).includes('Waiting for the server'), `${pack}: watched: under way`);
+      assert.ok(!(await watch.evaluate(progressOf)).includes('No progress for'), `${pack}: watched: not yet`);
+      const moved = await desk.request.post(`${server.origin}/__dev/advance-clock`, { data: { ms: 6 * 60_000 } });
+      assert.equal(moved.status(), 200, await moved.text());
+      await watch.clock.setSystemTime((await watch.evaluate(() => Date.now())) + 6 * 60_000);
+      // drawn again within a 2 s tick (well before the stream's watchdog would open it again and read the job)
+      await watch.waitForFunction(() => (document.querySelectorAll('.im-top > .im-col')[1]?.textContent || '').includes('No progress for'), null, { timeout: 5000 })
+        .catch(async () => assert.fail(`${pack}: watched: no warning after 6 quiet minutes: ${await watch.evaluate(progressOf)}`));
+      assert.match(await watch.evaluate(progressOf), /No progress for \d+ min.*The server stops an import after 20 minutes without any\./, `${pack}: watched: the warning`);
+      assert.deepEqual(watchErrors, []);
+      await watch.close();
       await desk.close();
       // on a phone (390 px)
       const phone = await browser.newContext({ ...playwright.devices['iPhone 13'] });
-      for (const q of ['', '?import=im6']) {
+      for (const q of ['', '?import=im6', '?import=im8']) {
         const ph = await look(phone, q);
         assert.deepEqual(ph.wide, [], `${pack}: phone ${q}: nothing runs off the side`);
         assert.deepEqual(ph.errors, []);

@@ -594,7 +594,8 @@ export async function mount(ctx) {
   function canRun(j) {
     if (!isCan(j)) return null;
     const running = j.status === 'importing' && j.phase != null;
-    const resumed = j.resumes > 0 && j.error?.code !== 'too_many_interruptions';
+    // not when it stopped for them, or when the server could not start it again (`resumes` counts the try)
+    const resumed = j.resumes > 0 && !['too_many_interruptions', 'resume_failed'].includes(j.error?.code);
     if (!running && !resumed) return null;
     const ph = PHASES[j.phase] || [String(j.phase).replace(/_/g, ' '), ''];
     const quiet = running && j.progress_ms != null ? ctx.api.now() - j.progress_ms : null;
@@ -608,7 +609,7 @@ export async function mount(ctx) {
       // the watchdog stops one that makes no progress for 20 minutes: said once it has been quiet for 5
       quiet != null && quiet >= 5 * 60_000 ? h('p', { class: 'setting-note warn' }, `No progress for ${dur(quiet)}. The server stops an import after 20 minutes without any.`) : null,
       resumed ? h('p', { class: 'note im-resumed' }, icon('reset', 'ico--sm'),
-        h('span', null, h('b', null, `${resumedText(j.resumes)}.`), running ? ' It went on by itself and skips the logs it stored before. After 3 restarts it stops.'
+        h('span', null, h('b', null, `${resumedText(j.resumes)}.`), running ? ' It went on by itself and skips the logs it stored before. It goes on by itself after up to 3 restarts; at the next one it stops.'
           : j.status === 'done' ? ' It went on by itself and finished.' : ' It went on by itself.')) : null);
   }
   const progressPanel = panel({ title: 'Progress', icon: 'pulse', side: h('span', { class: 'im-age' }) }, progBox);
@@ -1305,10 +1306,12 @@ export async function mount(ctx) {
     onValue: (j) => { if (ctx.alive() && j) takeJob(j); },
   });
   // the fallback, only while the live stream is down and a job moves on the server; nothing is read once it is
-  // ready, done or failed
+  // ready, done or failed. A CAN import under way is drawn again each time all the same: one that makes no progress
+  // sends no event (nothing in it changes), and "No progress for" and "Last moved on" go by the clock
   ctx.every(2000, () => {
     const j = S.job;
     tick++;
+    if (j && isCan(j) && j.status === 'importing') paintProgress();
     if (!j || up.active || jobLive.live) return;
     if (j.status === 'checking' || j.status === 'importing') refreshJob();
     else if (j.status === 'uploading' && tick % 5 === 0) refreshJob(); // perhaps uploading from another tab
