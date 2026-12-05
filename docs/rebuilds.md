@@ -194,18 +194,6 @@ minutes past its start when the log was worked on after newer data of the car (a
 logs), so the same logs stored a longer hole than a full rebuild, which works on them oldest first, stores. Holes
 stored before are made again. Proof: `a_backlog_worked_on_behind_new_logs_stores_what_a_full_rebuild_does`.
 
-<a id="decode-5"></a>
-### decode-5: a charge port pin of -55 °C is no reading
-
-The charge port's three pin temperatures (`CP_pinTemperature1` to `3`, 0x75D page 1) are one byte each, 0.803922 °C a
-step from -55 °C. A car sends raw 0, exactly -55 °C (-67 °F) on all three pins, when it has no reading of them, and
-that was stored and shown as the pins' temperature. Raw 0 is now no reading, as raw 255 already was (the same as the
-tyre temperatures' and the magnets' raw 0): it clears the pins the car sent before, and the Now shows none. The pins
-stored at -55 °C are made again as none by the full rebuild this version plans; until it has run, the Now never shows
-a pin at -55 °C. Proof: `charge_port_pins_of_raw_0_are_no_reading` (and `charge_pin_raw_0_and_255_are_no_reading` in
-`crates/timeline/src/signals.rs`, `a_charge_pin_stored_at_minus_55_is_no_reading_in_the_now` in
-`crates/engine/src/query/now_times_tests.rs`).
-
 <a id="rules-2"></a>
 ### rules-2: positions are worked out differently
 

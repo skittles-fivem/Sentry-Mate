@@ -403,7 +403,8 @@ fn new_can_readings_clear_on_sna_and_after_five_minutes() {
 fn a_charge_pin_stored_at_minus_55_is_no_reading_in_the_now() {
     let k = kit();
     let t = crate::now_ms() / 1_000 * 1_000 - 10_000;
-    // a Now stored before decode-5: the car's raw 0 on every pin, kept as -55 °C (-67 °F), beside a real pin
+    // a Now stored before the pins' raw 0 was no reading: the car's raw 0 on every pin, kept as -55 °C (-67 °F),
+    // beside a real pin
     let mut s = vehicle_frame(t, t + 500, true);
     s.extra.charge_pin1_c = Some(-55.0);
     s.extra.charge_pin2_c = Some(-55.0);

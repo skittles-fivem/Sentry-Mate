@@ -51,9 +51,7 @@ pub(crate) const NS: &str = "engine";
 /// 3: each log's firmware fingerprints are kept ([`crate::firmware`]): older logs are read again for them.
 /// 4: a left-out log's hole is its own span alone, held to its name's minute ([`crate::pipeline`]'s `side_span`),
 ///    never bounded by the car's newest data when it was worked on: holes stored before are made again.
-/// 5: a charge port pin of raw 0 (-55 °C) is no reading ([`timeline::CHARGE_PIN_MIN_C`]): the pins stored at -55 °C
-///    are made again as none.
-pub const DECODE_VERSION: u32 = 5;
+pub const DECODE_VERSION: u32 = 4;
 
 /// The version stamp an entry carries: this crate's decoding and the timeline's rules.
 pub(crate) fn rules() -> u32 {

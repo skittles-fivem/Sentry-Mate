@@ -626,7 +626,7 @@ fn charge_port_pins_when_sent() {
     assert_eq!(sent_at(&s[&2], "charge_pin1_c"), None, "never sent");
 }
 
-/// The stored samples of a log whose 0x75D page 1 says raw 0 for the pins (-55 °C, shown as -67 °F before decode-5)
+/// The samples of a log whose 0x75D page 1 says raw 0 for the pins (-55 °C, which was shown as -67 °F)
 /// carry no pin temperature: the car's word for no reading, which clears a pin it sent before, as raw 255 does. A
 /// pin of raw 1 (-54.2 °C) is still a reading.
 #[test]

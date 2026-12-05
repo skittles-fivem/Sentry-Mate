@@ -1233,8 +1233,8 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
         let at = t(f);
         vf(x.filter(|_| smo_last.is_none_or(|l| at.0.saturating_add(model::CAN_READING_STALE_MS) >= l)), d, at)
     };
-    // a charge port pin colder than any reads ([`timeline::CHARGE_PIN_MIN_C`]): the car's raw 0, kept by a Now or
-    // samples stored before decode-5 read it as no reading
+    // a charge port pin colder than any reads ([`timeline::CHARGE_PIN_MIN_C`]): the car's raw 0, which a Now stored
+    // before the pins' raw 0 was no reading may still hold, is dropped when it is read
     let pin = |c: Option<f64>| c.filter(|c| *c >= timeline::CHARGE_PIN_MIN_C);
     // each API input's newest values beside its samples, while they are the car's newest, in the order inputs win
     let fresh = |m: &tesla::ApiMeta| m.at_ms > 0 && m.at_ms + STALE_MS >= at;
@@ -1461,8 +1461,8 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
         front_magnet_c: can(s.extra.front_magnet_c, 1, "extra.front_magnet_c"),
         rear_inverter_c: can(s.extra.rear_inverter_c, 1, "extra.rear_inverter_c"),
         front_inverter_c: can(s.extra.front_inverter_c, 1, "extra.front_inverter_c"),
-        // (a pin stored at -55 °C before decode-5 is the car's raw 0, no reading: never shown, while the full
-        // rebuild the version plans has not made the history again yet)
+        // (a pin of -55 °C in a Now stored before is the car's raw 0, no reading: dropped here, never shown; the
+        // history keeps no pins, so the stored Now is the only place one was kept and no rebuild is needed)
         charge_pin1_c: can(pin(s.extra.charge_pin1_c), 1, "extra.charge_pin1_c"),
         charge_pin2_c: can(pin(s.extra.charge_pin2_c), 1, "extra.charge_pin2_c"),
         charge_pin3_c: can(pin(s.extra.charge_pin3_c), 1, "extra.charge_pin3_c"),

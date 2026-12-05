@@ -83,13 +83,6 @@ pub const BUMPS: &[Bump] = &[
         proof_file: "crates/engine/tests/live_during_rebuild.rs",
     },
     Bump {
-        part: Part::Decode,
-        version: 5,
-        what: "a charge port pin temperature of -55 °C, the car's word for no reading, is no longer stored as one",
-        proof: "charge_port_pins_of_raw_0_are_no_reading",
-        proof_file: "crates/timeline/tests/extra.rs",
-    },
-    Bump {
         part: Part::Rules,
         version: 2,
         what: "positions are worked out differently: fixes that cannot be real are left out",
@@ -350,12 +343,6 @@ mod tests {
         assert!(c[1].text.contains("CAN message definitions"), "{c:?}");
         assert!(causes_between(Some("decode-3.rules-3.dbc-aa"), "decode-3.rules-3.dbc-aa").is_empty());
         assert_eq!(causes_between(None, "decode-3.rules-3.dbc-aa").len(), 1);
-        // a history made before the charge port's raw 0 was no reading is made again, and the cause says why
-        let c = causes_between(Some("decode-4.rules-9.dbc-aa"), "decode-5.rules-9.dbc-aa");
-        assert_eq!(c.len(), 1, "{c:?}");
-        assert_eq!(c[0].code, "server_update");
-        assert!(c[0].text.starts_with("Server updated: a charge port pin temperature of -55 °C"), "{c:?}");
-        assert_eq!(c[0].link.as_deref(), Some("docs/rebuilds.md#decode-5"));
         assert_eq!(trust_cause(1).len(), 2);
         assert_eq!(trust_cause(2).len(), 1);
         assert!(trust_cause(trust::RULES_VERSION).is_empty());

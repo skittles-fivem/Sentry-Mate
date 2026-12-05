@@ -32,7 +32,7 @@ MIN = 60_000
 FULL_MS = 3 * MIN
 # the shares of a car's time: copying, decoding, days, switching
 SHARES = (("copying", 0.05), ("decoding", 0.80), ("days", 0.13), ("switching", 0.02))
-SERVER_VERSION = "decode-5.rules-9.dbc-614c9494"
+SERVER_VERSION = "decode-4.rules-9.dbc-614c9494"
 OLD_VERSION = "decode-3.rules-1.dbc-614c9494"
 DOCS = "https://github.com/skittles-fivem/Sentry-Mate/blob/main/docs/rebuilds.md"
 # a new version's grace before it starts by itself

@@ -721,7 +721,8 @@ fn charger_named(name: &str) -> f64 {
 pub(crate) const MAX_ODOMETER_KM: f64 = 2.0e6;
 
 /// The coldest a charge port pin reads (°C): just above the raw 0 of `CP_pinTemperature1` to `3` (-55 °C, which the
-/// car sends for no reading). Raw 1 is -54.196 °C. A pin stored at -55 °C before this rule (decode-5) is no reading.
+/// car sends for no reading). Raw 1 is -54.196 °C. A stored Now's pin of -55 °C from before this rule is dropped when
+/// the Now is read; the stored history keeps no pins, so no rebuild is needed.
 pub const CHARGE_PIN_MIN_C: f64 = -54.5;
 
 fn resolve(kind: Kind, sig: &dbc::Signal) -> Option<Cand> {
