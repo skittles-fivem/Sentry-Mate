@@ -2964,6 +2964,12 @@ impl Engine {
         })
     }
 
+    /// `err` as the worker's stop ([`STOPPING`]) when it is a step the engine's stop ended ([`Engine::stopped_here`]):
+    /// the run is then left as it stands for the next start ([`left_for_restart`]), not ended as failed.
+    fn full_left_if_stopping(&self, err: crate::Error) -> crate::Error {
+        if self.is_stopping() && Self::stopped_here(&err) { crate::Error::Other(STOPPING.into()) } else { err }
+    }
+
     /// Starts the car's shadow: its folder copied (without SMO's series), its kept keys copied in, then what was
     /// worked out from CAN logs cleared there.
     fn full_seed(&self, car: CarId) -> Result<Option<Db>> {
@@ -2977,7 +2983,9 @@ impl Engine {
             let l = self.car_lock(car);
             let Some(_held) = self.full_car_lock(car, &l, None, true)? else { return Ok(None) };
             if matches!(db.count::<model::Drive>(car), Err(ref e) if crate::repair::is_drives_damage(car, e)) {
-                self.repair_drives_locked(car)?;
+                // (one the engine's stop ends, as while it waits for the web side at the server's start: the run is
+                // left as it stands for the next start, never ended as failed)
+                self.repair_drives_locked(car).map_err(|e| self.full_left_if_stopping(e))?;
             }
             // the API data the inputs store from now on is noted for the switch, as it comes: what is absorbed into a
             // span noted before (a backfill, a batch sent again) would not show in what the history in use notes

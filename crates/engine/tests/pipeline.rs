@@ -2474,6 +2474,108 @@ fn a_repair_asked_for_before_the_web_side_is_there_keeps_the_imported_drives() {
     });
 }
 
+/// An engine over the fixture's data at the server's start: a web side that reads the imports' kept uploads is to
+/// come, and is not there yet.
+fn starting_before_the_web_side(fx: &Fx, exit: Option<engine::full::ExitHook>) -> Engine {
+    let db = db::Db::open(&fx.dir.path().join("data"), fx.vault.clone(), db::Options::default()).unwrap();
+    let e = Engine::new(db, fx.store.clone(), Options { workers: 2, ..Options::default() });
+    e.expect_import_replay();
+    if let Some(h) = exit {
+        e.full_rebuild_exit_hook(Some(h));
+    }
+    e.start().unwrap();
+    e
+}
+
+/// A full rebuild a restart cut off carries on at the server's start and meets a damaged drives table: its repair
+/// waits for the web side, and the server stops before that is there. The run is left as a stop leaves it (running,
+/// carried on at the next start), never ended as failed; the next start mends the table and finishes the run.
+#[test]
+fn a_full_rebuild_whose_drives_repair_waits_at_the_start_is_left_for_the_next_start_by_a_stop() {
+    let rt = rt();
+    rt.block_on(async {
+        let fx = fixture(0).await;
+        let car = fx.car;
+        // a full rebuild cut off before its car was copied
+        let e = restart(&fx, Some(Kept { drives: fx.imported.clone(), gone: Vec::new() }));
+        e.idle().await;
+        let (tx, rx) = std::sync::mpsc::channel();
+        e.full_rebuild_exit_hook(Some(Arc::new(move || {
+            let _ = tx.send(());
+        })));
+        e.full_rebuild_crash_at(Some(engine::full::Phase::Copying));
+        let asked = e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the full rebuild's worker ended its run");
+        let cut = e.full_rebuild_status().unwrap().unwrap();
+        assert!(cut.running() && cut.phase == engine::full::Phase::Copying, "{cut:#?}");
+        e.stopping();
+        drop(e);
+        cut_in_half(&fx.file("drives.snap"));
+
+        // the server starts again, the web side not there yet: the run's seed meets the damage and its repair waits
+        let (tx, rx) = std::sync::mpsc::channel();
+        let e = starting_before_the_web_side(
+            &fx,
+            Some(Arc::new(move || {
+                let _ = tx.send(());
+            })),
+        );
+        let mut looked = 0;
+        while !e.repair_report(car).unwrap().is_some_and(|r| r.running()) {
+            looked += 1;
+            assert!(looked < 3000, "no repair began: {:#?}", e.full_rebuild_status().unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(e.full_rebuild_status().unwrap().unwrap().running(), "the run ended while its repair waited");
+        // the server stops before the web side is there
+        e.stopping();
+        rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the full rebuild's worker ended its run");
+        // (the hook is called before the worker notes how its run ended)
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let left = e.full_rebuild_status().unwrap().unwrap();
+        assert!(
+            left.running() && left.id == asked.id,
+            "the run was ended rather than left for the next start: {left:#?}"
+        );
+        let report = e.repair_report(car).unwrap().expect("a report");
+        assert!(report.failed.as_deref().is_some_and(|f| f.contains("ask again")), "{report:#?}");
+        drop(e);
+
+        // the next start, the web side there: the same run carries on and ends done, the imported drives kept
+        let e = restart(&fx, Some(Kept { drives: fx.imported.clone(), gone: Vec::new() }));
+        let done = full_done(&e).await;
+        assert_eq!(done.status, engine::full::FullStatus::Done, "{done:#?}");
+        assert_eq!(done.id, asked.id, "not the same run carried on");
+        let found = drive_rows(&e, car).iter().filter(|d| d.source == Source::Teslamate).count() as u64;
+        assert_eq!(found, IMPORTED, "imported drives dropped");
+    });
+}
+
+/// The web side may be long in coming at the server's start: a repair waits for it however long that is (no wait
+/// that gives up and leaves the car's rebuild undone until the next start, as one of a minute did), and keeps the
+/// imported drives once it is there.
+#[test]
+fn a_repair_waits_for_a_web_side_slow_to_come_and_keeps_the_imported_drives() {
+    let rt = rt();
+    rt.block_on(async {
+        let fx = fixture(0).await;
+        cut_in_half(&fx.file("drives.snap"));
+        let e = starting_before_the_web_side(&fx, None);
+        let (e2, car) = (e.clone(), fx.car);
+        let repair = std::thread::spawn(move || e2.repair_drives_table_without_rebuild(car));
+        // longer than the minute a repair gave up after
+        std::thread::sleep(std::time::Duration::from_secs(65));
+        assert!(!repair.is_finished(), "the repair gave up waiting for the web side: {:?}", e.repair_report(car));
+        e.set_import_replay(Arc::new(Kept { drives: fx.imported.clone(), gone: Vec::new() }));
+        let r = repair.join().unwrap().unwrap().expect("repaired");
+        assert_eq!(r.salvaged + r.reimported, IMPORTED, "{r:#?}");
+        assert!(r.reimported > 0 && !r.lost.iter().any(|l| l.what == "imported drives"), "{r:#?}");
+        let found = drive_rows(&e, car).iter().filter(|d| d.source == Source::Teslamate).count() as u64;
+        assert_eq!(found, IMPORTED, "imported drives dropped");
+    });
+}
+
 /// A damaged drives table and imports whose jobs can't be read (one job's file damaged), the server running: a repair
 /// asked for, and a rebuild that meets the damage, each fail and say which imports can't be read (in the report, the
 /// job's status and the engine's last error), never that the server stopped, and the table stays as it was.

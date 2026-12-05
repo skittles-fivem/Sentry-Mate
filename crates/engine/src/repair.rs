@@ -28,10 +28,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-/// How long a repair waits for the web side that reads the imports' kept uploads, at the server's start
-/// ([`Engine::expect_import_replay`]).
-pub const REPLAY_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
-
 /// What of a car's imports could be read again from the files kept for them.
 #[derive(Debug, Clone, Default)]
 pub struct Replayed {
@@ -68,8 +64,6 @@ pub struct HeldOut {
 pub enum Unavailable {
     /// The web side is going (its server stopping): the repair is left as a stop leaves it, asked for again.
     Stopping,
-    /// The web side is not there yet (its server starting): left as a stop leaves it, not lost and no failure.
-    Starting,
     /// The imports can't be read (the imports' folder, a job's file): what their kept uploads hold is not known. A
     /// failure, said with `why`, until what can't be read is mended.
     Unreadable { why: String },
@@ -178,9 +172,15 @@ impl Engine {
 
     /// Says a web side will give the way to read the imports' kept uploads ([`Engine::set_import_replay`]): called
     /// before [`Engine::start`] by a server that has one, since the engine's work starts (a rebuild a restart cut off
-    /// carries on) before the web side is there. Until it is, a repair waits for it ([`REPLAY_WAIT`] at most) rather
-    /// than write the table without the imported rows; past that, or once the engine is stopping, it writes nothing and
-    /// is left as a stop leaves it. An engine with no web side (tools, tests) never calls it: the imports are none.
+    /// carries on) before the web side is there. Until it is, a repair waits for it, however long that takes, rather
+    /// than write the table without the imported rows (or give up and leave the car's rebuild undone until the next
+    /// start); once the engine is stopping, it writes nothing and is left as a stop leaves it. An engine with no web
+    /// side (tools, tests) never calls it: the imports are none.
+    ///
+    /// The wait has no end of its own: a server that calls this gives the way ([`Engine::set_import_replay`]), says
+    /// there is none ([`Engine::forgo_import_replay`]), or tells the engine it is stopping ([`Engine::stopping`], as
+    /// when its start fails or it stops and lets the engine go). A repair holds the car's lock while it waits: the web
+    /// side's start must never wait for that lock.
     pub fn expect_import_replay(&self) {
         self.inner.replay_expected.store(true, Ordering::SeqCst);
     }
@@ -192,9 +192,8 @@ impl Engine {
     }
 
     /// The way to read the imports' kept uploads, waited for while a web side is expected and not there yet (the
-    /// server starting), at most [`REPLAY_WAIT`]; `Ok(None)`: no web side is expected (the imports are none).
+    /// server starting) and the engine is not stopping; `Ok(None)`: no web side is expected (the imports are none).
     fn import_replay(&self) -> std::result::Result<Option<Arc<dyn ImportReplay>>, Unavailable> {
-        let until = std::time::Instant::now() + REPLAY_WAIT;
         loop {
             if let Some(r) = lock(&self.inner.replay).clone() {
                 return Ok(Some(r));
@@ -204,9 +203,6 @@ impl Engine {
             }
             if self.is_stopping() {
                 return Err(Unavailable::Stopping);
-            }
-            if std::time::Instant::now() >= until {
-                return Err(Unavailable::Starting);
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
@@ -421,16 +417,6 @@ impl Engine {
             // (the web side going, as at the server's stop before the engine is told: as a stop, the table as it was;
             // writing it without the imported rows would say them lost though their uploads are kept)
             Err(Unavailable::Stopping) => return Err(Self::repair_stopped(db, car, &mut report)),
-            // (not there yet past the wait, the server starting: left as a stop leaves it, not lost, no failure)
-            Err(Unavailable::Starting) => {
-                return Err(Self::repair_left(
-                    db,
-                    car,
-                    &mut report,
-                    "the server was still starting (the imports' kept uploads could not be read yet) before the \
-                     table was written again: nothing was moved; ask again",
-                ));
-            }
             // (the imports can't be read while the server runs: the table as it was, and a failure that says why, in
             // the report, the job's status and the engine's last error; as a stop, it would be put off for good)
             Err(Unavailable::Unreadable { .. }) if self.is_stopping() => {
