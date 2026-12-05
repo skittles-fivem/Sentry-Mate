@@ -255,6 +255,51 @@ fn a_look_back_cut_short_by_a_stop_is_done_by_the_next_engine_with_the_right_day
     });
 }
 
+/// The wheel setting's stored readings and record, key by key, as the data folder holds them.
+fn vehicle_kv(db: &db::Db) -> Vec<(String, Option<Vec<u8>>)> {
+    let kv = db.kv();
+    kv.keys("vehicle").unwrap().into_iter().map(|key| (key.clone(), kv.get("vehicle", &key).unwrap())).collect()
+}
+
+/// A stop while a look-back works through the car's older days waits for it as for the engine's other threads that
+/// write the data folder, and it ends before its next day: no day's reading and no record is written once the stop
+/// said those threads ended (a restart, an import switch or a move may go on then). The record keeps its look-back
+/// to do, and the next engine's build does it.
+#[test]
+fn a_stop_waits_for_a_look_back_under_way_and_nothing_is_written_after_it() {
+    runtime().block_on(async {
+        let k = kit();
+        k.engine.wheel_look_back_hold_for_tests(true);
+        // the days read (9-11) all send code 16: the look-back has days 8 to 0 to look at, each a while
+        k.days(0..12, one_then_16).await;
+        assert_eq!(k.changed(&k.engine), None, "the look-back is held");
+        k.engine.wheel_look_back_day_pause_for_tests(300);
+        k.engine.wheel_look_back_hold_for_tests(false);
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        assert!(k.engine.writers_running() >= 1, "the look-back under way is not counted as writing the data folder");
+        let e = k.engine.clone();
+        let t = std::time::Instant::now();
+        let ended =
+            tokio::task::spawn_blocking(move || e.stop_writers(std::time::Duration::from_secs(10))).await.unwrap();
+        assert!(ended, "the stop gave up on the look-back");
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "not ended at its next day: {:?}", t.elapsed());
+        assert_eq!(k.engine.writers_running(), 0);
+        let stopped = vehicle_kv(&k.db);
+        // (the days left would take the look-back about two seconds more)
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        assert_eq!(vehicle_kv(&k.db), stopped, "written after the stop said the engine's writers ended");
+        assert!(k.look_back_to_do());
+        // the next engine's build does it
+        let again = Engine::new(k.db.clone(), k.store.clone(), Options { workers: 2, ..Options::default() });
+        again.start().unwrap();
+        again.idle().await;
+        k.changed(&again);
+        again.idle().await;
+        assert!(!k.look_back_to_do());
+        assert_eq!(k.changed(&again), Some((20_455, 1, 16)));
+    });
+}
+
 #[test]
 fn a_look_back_that_cannot_read_an_older_log_is_tried_again_at_the_next_build() {
     runtime().block_on(async {

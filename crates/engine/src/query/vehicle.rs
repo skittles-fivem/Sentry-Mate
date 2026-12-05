@@ -94,6 +94,8 @@ fn day_build(e: &Engine, c: &Car, d: u32) -> QResult<Option<CanBuild>> {
             can.fill_from(b);
         }
     }
+    // (a query cancelled meanwhile, or the engine stopping under a look-back: nothing written)
+    decoding::go_on()?;
     records::put(e.db(), NS, &key, &BuildDay { stamp, can: can.clone() })?;
     Ok(Some(can))
 }
@@ -216,7 +218,16 @@ fn look_back_soon(e: &Engine, c: Car, k: KeptWheel) {
                             panic!("a test's panic in the wheel setting's look-back");
                         }
                     }
-                    looked_back(k.w, &lb.days, &lb.older, |d| Ok(day_build(&eng, &c, d)?.and_then(|b| b.wheel_type)))
+                    looked_back(k.w, &lb.days, &lb.older, |d| {
+                        // (tests: a day that takes a while)
+                        let pause = eng.inner.wheel_look_back_day_pause_ms.load(std::sync::atomic::Ordering::SeqCst);
+                        if pause > 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(pause));
+                        }
+                        // (the engine stopping: no further day, nothing written; the look-back stays to do)
+                        decoding::go_on()?;
+                        Ok(day_build(&eng, &c, d)?.and_then(|b| b.wheel_type))
+                    })
                 }));
                 Some(match run {
                     Ok(r) => r.map_err(|err| err.to_string()),
@@ -229,6 +240,8 @@ fn look_back_soon(e: &Engine, c: Car, k: KeptWheel) {
             let mut looking = lock(&eng.inner.wheel_look_back);
             mark.off(&mut looking);
             match kept_wheel(&eng, c.id) {
+                // (the engine stopping: nothing written once its stop may have ended; the look-back stays to do)
+                _ if eng.is_stopping() => (Ok(()), None),
                 Ok(Some(now)) if now == k => match &found {
                     Some(Ok(w)) => {
                         let done = KeptWheel { w: *w, look_back: None };
@@ -242,6 +255,8 @@ fn look_back_soon(e: &Engine, c: Car, k: KeptWheel) {
                 Err(err) => (Err(err.to_string()), None),
             }
         };
+        // (a look-back ended by the engine stopping is no trouble: the next start's build does it)
+        let found = found.filter(|_| !eng.is_stopping());
         for err in [found.and_then(Result::err), wrote.err()].into_iter().flatten() {
             tracing::warn!(car = c.id, "the wheel setting's look-back (tried again at the next build): {err}");
         }
@@ -270,13 +285,19 @@ pub(crate) fn start_look_back(e: &Engine, job: Box<dyn FnOnce() + Send>) {
             self.0.inner.outstanding_sub();
         }
     }
+    // (it writes the data folder by itself: none starts once the engine is stopping, the record keeping its look-back
+    // to do for the next start's build, and a stop waits for one under way, [`Engine::stop_writers`])
+    let Some(writer) = e.writer() else { return };
     e.inner.outstanding_add();
     let done = Done(e.clone());
+    let stopping = e.inner.stopping.clone();
     let spawned = std::thread::Builder::new().name("engine-wheel-look-back".into()).spawn(move || {
         let _done = done;
+        let _writer = writer;
         #[cfg(unix)]
         let _ = rustix::process::nice(crate::BACKGROUND_NICE);
-        job();
+        // (the engine stopping ends it before its next day, and stops a decoding under way)
+        decoding::with_cancel(stopping, job);
     });
     if let Err(err) = spawned {
         tracing::warn!("the wheel setting's look-back: no thread for it: {err}");

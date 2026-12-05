@@ -442,6 +442,8 @@ pub(crate) struct Inner {
     pub(crate) wheel_look_back_held: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
     /// Tests: the next wheel look-back panics, once.
     pub(crate) wheel_look_back_panic: std::sync::atomic::AtomicBool,
+    /// Tests: a wait before each older day a wheel look-back looks at (a look-back that takes a while).
+    pub(crate) wheel_look_back_day_pause_ms: AtomicU64,
     /// Making a car for a new key, one at a time.
     pub(crate) claim: Mutex<()>,
     /// A change to a car's record (read, changed, written back), one at a time: held only around that, never while
@@ -909,6 +911,7 @@ impl Engine {
                 wheel_look_back: Mutex::new(std::collections::HashSet::new()),
                 wheel_look_back_held: Mutex::new(None),
                 wheel_look_back_panic: std::sync::atomic::AtomicBool::new(false),
+                wheel_look_back_day_pause_ms: AtomicU64::new(0),
                 claim: Mutex::new(()),
                 car_record: Mutex::new(()),
                 places: RwLock::new(None),
@@ -1948,6 +1951,13 @@ impl Engine {
     #[doc(hidden)]
     pub fn wheel_look_back_panic_for_tests(&self) {
         self.inner.wheel_look_back_panic.store(true, Ordering::SeqCst);
+    }
+
+    /// Makes the wheel setting's look-backs wait `ms` before each older day they look at (tests: a look-back that
+    /// takes a while).
+    #[doc(hidden)]
+    pub fn wheel_look_back_day_pause_for_tests(&self, ms: u64) {
+        self.inner.wheel_look_back_day_pause_ms.store(ms, Ordering::SeqCst);
     }
 
     /// Has the car's lane rebuild the windows noted left to rebuild, as a look at its logs during a full rebuild
