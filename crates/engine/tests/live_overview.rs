@@ -481,3 +481,140 @@ fn the_live_values_are_never_stored_with_frames_on_or_off_and_through_a_full_reb
         assert!(on_before.0.contains("\"now\""));
     });
 }
+
+// ---- what the Overview's Now costs on a car with a long history ----
+
+/// The Tesla API's readings of one day ending `days_ago` days before `end`, every 30 s: parked, three drives of
+/// 40 min, and a charge in the evening (still under way on the last day).
+fn api_day(end: u64, days_ago: u64, odo: &mut f64, soc: &mut f64) -> Vec<model::Sample> {
+    let start = end - (days_ago + 1) * 86_400_000;
+    let mut v = Vec::new();
+    for n in 0..2_880u64 {
+        let t = start + n * 30_000;
+        let minute = n / 2;
+        let driving = [(7 * 60, 7 * 60 + 40), (12 * 60, 12 * 60 + 40), (17 * 60, 17 * 60 + 40)]
+            .iter()
+            .any(|(a, b)| (*a..*b).contains(&minute));
+        let charging = (19 * 60..23 * 60).contains(&minute) || (days_ago == 0 && minute >= 19 * 60);
+        if driving {
+            *odo += 0.5;
+            *soc = (*soc - 0.1).max(10.0);
+        }
+        if charging {
+            *soc = (*soc + 0.12).min(90.0);
+        }
+        v.push(model::Sample {
+            t_ms: t,
+            lat: Some(10.0 + (*odo % 7.0) / 100.0),
+            lon: Some(-30.0),
+            speed_kmh: driving.then_some(60.0),
+            gear: Some(if driving { model::Gear::D } else { model::Gear::P }),
+            odometer_km: Some(*odo),
+            soc: Some(*soc),
+            range_km: Some(*soc * 4.5),
+            battery_power_kw: Some(if driving {
+                15.0
+            } else if charging {
+                -11.0
+            } else {
+                0.2
+            }),
+            charging: Some(charging),
+            charge_kind: charging.then_some(model::ChargeKind::Ac),
+            charge_power_kw: charging.then_some(11.0),
+            inside_temp_c: Some(21.0),
+            outside_temp_c: Some(12.0),
+            ..model::Sample::default()
+        });
+    }
+    v
+}
+
+fn timed(n: usize, mut f: impl FnMut()) -> (f64, f64, f64) {
+    let mut us: Vec<f64> = (0..n)
+        .map(|_| {
+            let t = std::time::Instant::now();
+            f();
+            t.elapsed().as_secs_f64() * 1e6
+        })
+        .collect();
+    us.sort_by(f64::total_cmp);
+    (us.iter().sum::<f64>() / n as f64, us[n / 2], us[n - 1])
+}
+
+/// Not a check: prints what a Now as stored and as the Overview shows it cost per call on a car with 120 days of
+/// history (run it on its own, `--ignored --nocapture`; building the history takes about a quarter of an hour in a
+/// debug build), and what that is for 256 cars every 5 s on one thread.
+#[test]
+#[ignore]
+fn measure_the_overviews_now_on_a_long_history() {
+    rt().block_on(async {
+        let k = kit_with(Options { workers: 2, api_rebuild_ms: 0, rebuild_settle_ms: 0, ..Options::default() });
+        let car = api_car(&k, "XP7YGCEK0RF");
+        let end = now_ms() - 60_000;
+        let (mut odo, mut soc) = (10_000.0, 80.0);
+        let began = std::time::Instant::now();
+        for d in (0..120).rev() {
+            let s = api_day(end, d, &mut odo, &mut soc);
+            let (a, b) = (s[0].t_ms, s[s.len() - 1].t_ms + 30_000);
+            let span = timeline::ApiSpan {
+                start_ms: a,
+                end_ms: b,
+                state: timeline::ApiState::Online,
+                data: true,
+                inputs: model::Inputs::NONE,
+            };
+            k.engine.api_points(car, s, vec![span]);
+            if d % 10 == 0 {
+                k.engine.idle().await;
+            }
+        }
+        k.engine.idle().await;
+        assert_eq!(k.engine.stats().failures, 0, "{:?}", k.engine.stats().last_error);
+        let drives = k.db.count::<model::Drive>(car).unwrap();
+        let charges = k.db.count::<model::Charge>(car).unwrap();
+        let states = k.db.count::<db::StateRow>(car).unwrap();
+        eprintln!("history: {drives} drives, {charges} charges, {states} state spans, built in {:?}", began.elapsed());
+        let e = k.engine.clone();
+        let n = 200;
+        tokio::task::block_in_place(|| {
+            let stored = engine::query::now::now_view(&e, car).unwrap();
+            eprintln!("stored Now: state {}, at {:?}", stored.state, stored.at_ms);
+            let (mean, p50, max) = timed(n, || {
+                engine::query::now::now_view(&e, car).unwrap();
+            });
+            eprintln!("now_view: mean {mean:.0} µs, p50 {p50:.0} µs, max {max:.0} µs");
+            // opted in, its stream fresh and charging: the Overview's Now with the charge's history worked out again
+            e.set_live_now_cars([car]);
+            assert!(e.live_can_open(car).is_some());
+            let feed = |e: &Engine| {
+                let t = now_ms();
+                e.live_can_frames(
+                    car,
+                    &[
+                        live_frame(t, &[("SOCUI292", 60.0)]),
+                        live_frame(t, &[("BattVoltage132", 390.0), ("SmoothBattCurrent132", -28.0)]),
+                        inlet(t, 23.0),
+                    ],
+                );
+            };
+            feed(&e);
+            let shown = engine::query::now::shown_view(&e, car).unwrap();
+            eprintln!("shown Now: state {}, live {:?}", shown.state, shown.live.as_ref().map(|l| l.state));
+            let (mean, p50, max) = timed(n, || {
+                feed(&e);
+                engine::query::now::shown_view(&e, car).unwrap();
+            });
+            eprintln!("shown_view (live, charging): mean {mean:.0} µs, p50 {p50:.0} µs, max {max:.0} µs");
+            let (smean, _, _) = timed(n, || {
+                serde_json::to_value(&shown).unwrap();
+            });
+            eprintln!("its JSON (the site's forwarder, per Now): mean {smean:.0} µs");
+            let per_tick = 256.0 * mean / 1e6;
+            eprintln!(
+                "256 cars every 5 s on one thread: {per_tick:.2} s of work per 5 s ({:.0} % of the thread)",
+                per_tick / 5.0 * 100.0
+            );
+        });
+    });
+}
