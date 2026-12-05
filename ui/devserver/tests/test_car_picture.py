@@ -186,7 +186,7 @@ class Pictures(ServerCase):
         st, hd, raw = self.put("c1", v, tables + sof(1000, 2000) + scan + b"\xff\xd9")
         self.assertEqual(st, 200)
         # clean up: c1 has no picture again, as the other tests of this class expect
-        self.c.json("DELETE", f"/api/v1/cars/c1/picture?version={self.version('c1')}")
+        self.addCleanup(lambda: self.c.json("DELETE", f"/api/v1/cars/c1/picture?version={self.version('c1')}"))
 
     def test_over_one_mib_413(self):
         # (a body of 1 MiB and a byte is refused by its Content-Length alone, before any of it is read)
