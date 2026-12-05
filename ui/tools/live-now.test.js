@@ -96,6 +96,17 @@ const shown = (page) => page.evaluate(() => {
 
 const VIEWS = [['desktop', { width: 1440, height: 900 }], ['phone', { width: 390, height: 844 }]];
 
+test('a screen reader is told when the stream starts or stops, not each second the pill counts', async () => {
+  const { livePill } = await import(MODULE);
+  const live = (age, state = 'live') => ({ state, last_frame_ms: T - age, arrived_ms: T - age, age_s: Math.floor(age / 1000), every_s: 5 });
+  const at = (age, state) => livePill(live(age, state), T, INPUTS);
+  assert.notEqual(at(1000).text, at(4000).text);
+  assert.equal(at(1000).spoken, 'Live stream on');
+  assert.equal(at(4000).spoken, at(1000).spoken);
+  assert.equal(at(30_000, 'stopped').spoken, 'Live stream stopped · showing Tesla API / logs');
+  assert.equal(at(90_000, 'stopped').spoken, at(30_000, 'stopped').spoken);
+});
+
 test('a car whose Overview shows its live stream: the green pill, the values marked, the note replaced (desktop and phone)', { skip: !playwright && 'Playwright is not installed', timeout: 240000 }, async () => {
   const browser = await playwright.chromium.launch();
   const server = await devServer(['--live-now', 'live']);
@@ -115,6 +126,14 @@ test('a car whose Overview shows its live stream: the green pill, the values mar
       // the inputs line names the stream first
       const first = await page.$eval('.now-inputs .src .src-text', (n) => n.textContent.trim());
       assert.equal(first, 'Live stream', `${name}`);
+      // a screen reader: the pill is no live region (it counts each second); one that stays says the stream is on
+      const said = () => page.evaluate(() => ({ pill: document.querySelector('.now-live')?.getAttribute('role') ?? null,
+        status: document.querySelector('.now-live-say[role="status"]')?.textContent ?? null }));
+      assert.deepEqual(await said(), { pill: null, status: 'Live stream on' }, `${name}`);
+      await page.evaluate(() => { window.__say = document.querySelector('.now-live-say'); window.__sayChanged = 0;
+        new MutationObserver(() => { window.__sayChanged += 1; }).observe(window.__say, { childList: true, characterData: true, subtree: true }); });
+      await page.waitForTimeout(2500);
+      assert.deepEqual(await page.evaluate(() => [window.__sayChanged, document.querySelector('.now-live-say') === window.__say]), [0, true], `${name}`);
       if (SHOTS) {
         // (on the phone the server's notices fill the first screen: the Now's top is brought up, under the bar)
         if (name === 'phone') await page.$eval('.now-head', (n) => { n.scrollIntoView({ block: 'start' }); window.scrollBy(0, -64); });

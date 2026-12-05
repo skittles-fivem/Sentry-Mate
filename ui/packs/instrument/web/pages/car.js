@@ -227,6 +227,8 @@ export async function mount(ctx) {
 
   const head = h('div');
   const inputsSlot = h('div', { class: 'now-inputs' });
+  // what a screen reader is told of the live stream: only when it starts or stops (the pill counts each second)
+  const liveSay = h('span', { class: 'sr-only now-live-say', role: 'status' });
   const banner = h('div');
   const htBanner = h('div'); // while the car runs Tesla's Service mode battery health test
   const gaugeSlot = h('section', { class: 'panel gauge-panel', 'aria-label': 'Battery and range' });
@@ -241,7 +243,7 @@ export async function mount(ctx) {
   const rowMore = h('div', { class: 'now-row now-row--3' });
   const windowSlot = h('div', { class: 'car-window' });
 
-  replace(root, head, inputsSlot, banner, htBanner,
+  replace(root, head, inputsSlot, liveSay, banner, htBanner,
     h('div', { class: 'now-hero' }, gaugeSlot, mapPanel, todaySlot),
     h('div', { class: 'now-panels' }, rowCar, rowLive, rowMore),
     windowSlot, vehicleInfoPanel(ctx));
@@ -291,8 +293,9 @@ export async function mount(ctx) {
     const dn = dataNote(ins, now.state, ctx.api.now());
     // the car's live stream on its Overview: live, or stopped and what is shown instead (null: not shown here)
     const lp = livePill(now.live, ctx.api.now(), ins);
+    if (liveSay.textContent !== (lp?.spoken || '')) liveSay.textContent = lp?.spoken || '';
     redraw(inputsSlot,
-      lp ? h('span', { class: 'now-live', role: 'status', dataset: { state: lp.state }, title: lp.title }, pill(lp.text, { tone: lp.tone })) : null,
+      lp ? h('span', { class: 'now-live', dataset: { state: lp.state }, title: lp.title }, pill(lp.text, { tone: lp.tone })) : null,
       ins.length ? inputsLine(ins, ago) : h('span', { class: 'src-inputs' }, h('span', { class: 'src-inputs-label' }, 'Live inputs'), h('span', { class: 'faint' }, 'none: no SMO log and no Tesla API reading yet')),
       ctx.admin ? panelLink(`${state.buildUrl('settings-cars', { car: cid })}#data-sources`, 'Change order', { class: 'panel-link now-inputs-order', title: 'Which input wins when two cover the same time: Settings: Cars, Data sources' }) : null,
       api ? h('span', { class: 'now-inputs-key' }, 'A value marked ', h('span', { class: 'src-via' }, h('i', { class: 'src-m src-m--tesla_api' }), h('span', null, 'API')), ' came from the Tesla API; the rest from SMO.') : null,
