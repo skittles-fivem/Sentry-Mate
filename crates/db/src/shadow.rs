@@ -325,10 +325,8 @@ impl Db {
             }
             Ok(n)
         };
-        {
-            let _f = lock(&self.inner.fleet)?;
-            bytes += copy(SHARED[0])?;
-        }
+        // (the fleet with nothing being written or waiting to be)
+        bytes += self.inner.fleet.quiet(&self.inner.ctx, |_| copy(SHARED[0]))?;
         {
             let _p = lock(&self.inner.places)?;
             bytes += copy(SHARED[1])?;
@@ -498,7 +496,7 @@ impl Db {
         }
         let slot = self.inner.cars.get(car);
         let mut data = slot.lock();
-        if data.removed || !lock(&self.inner.fleet)?.state.contains(car) {
+        if data.removed || !self.inner.fleet.read()?.contains(car) {
             return Err(Error::NoSuchCar(car));
         }
         data.unload();
@@ -522,14 +520,12 @@ impl Db {
         remove_if_exists(&note_file(&self.inner.dir))?;
         sync_dir(&self.inner.dir);
         ctx.plain.forget_under(&real);
-        {
-            let mut f = lock(&self.inner.fleet)?;
-            if let Some(e) = f.state.get(car) {
-                let mut e = e.clone();
-                e.summary.tally = tally;
-                f.commit(ctx, FleetOp::Put(Box::new(e)))?;
-            }
-        }
+        self.inner.fleet.write(ctx, u64::from(car), |f| {
+            let Some(e) = f.get(car) else { return Ok((None, ())) };
+            let mut e = e.clone();
+            e.summary.tally = tally;
+            Ok((Some(FleetOp::Put(Box::new(e))), ()))
+        })?;
         sdata.removed = true;
         drop(sdata);
         drop(data);

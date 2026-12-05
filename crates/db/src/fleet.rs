@@ -73,7 +73,7 @@ pub struct FleetPage {
     pub next: Option<FleetCursor>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum FleetOp {
     Put(Box<FleetEntry>),
     Remove(CarId),
@@ -85,6 +85,7 @@ struct Snapshot {
     cars: Vec<FleetEntry>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Fleet {
     cars: BTreeMap<CarId, FleetEntry>,
     by_activity: BTreeSet<(Reverse<u64>, CarId)>,

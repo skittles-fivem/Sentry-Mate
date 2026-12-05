@@ -108,8 +108,8 @@ impl Db {
         // the fleet first, and the cars it lists at that moment: a car's files are then never older than its
         // summary (a summary ahead of its car would count rows of a table that isn't there, which reads as a lost
         // file); rows written while the backup runs are counted when the table is next read
-        let ids: Vec<model::CarId> = {
-            let f = crate::lock(&self.inner.fleet)?;
+        // (with nothing of the fleet being written or waiting to be, and its writes held off meanwhile)
+        let ids: Vec<model::CarId> = self.inner.fleet.quiet(ctx, |f| {
             for name in ["fleet.snap", "fleet.log"] {
                 a.add(&data, &self.inner.dir.join(name))?;
             }
@@ -123,8 +123,8 @@ impl Db {
                     None => break,
                 }
             }
-            ids
-        };
+            Ok(ids)
+        })?;
         // each car under its own lock
         for id in ids {
             let slot = self.inner.cars.get(id);

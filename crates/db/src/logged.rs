@@ -192,6 +192,30 @@ impl<S: Logged> LoggedFile<S> {
         Ok(())
     }
 
+    /// Takes the journal out, to add to it without this held ([`crate::group`]): it (`None`: none is open yet), and
+    /// where and for which generation to start one. Put back with [`LoggedFile::put_journal`] before anything else
+    /// is done with this.
+    pub(crate) fn take_journal(&mut self) -> (Option<Journal>, std::path::PathBuf, u64) {
+        (self.journal.take(), self.files.log.clone(), self.generation)
+    }
+
+    pub(crate) fn put_journal(&mut self, journal: Option<Journal>) {
+        self.journal = journal;
+    }
+
+    /// Folds the journal into a new snapshot if it is due (what [`LoggedFile::commit`] does after each change), for
+    /// changes added to the journal by [`crate::group`]. The state must be what the journal and snapshot hold.
+    pub(crate) fn fold_if_due(&mut self, ctx: &Ctx) -> Result<()> {
+        let due = self
+            .journal
+            .as_ref()
+            .is_some_and(|j| S::fold_due(ctx, j.bytes, j.entries, self.snap_bytes, self.snap_plain));
+        if due {
+            self.fold(ctx, S::FOLD)?;
+        }
+        Ok(())
+    }
+
     /// Writes the state as a new snapshot and drops the journal. A cold snapshot (a finished state's, which may be
     /// written another way than it was read: see [`Logged::encode_cold`]) is read back from the disk and compared
     /// with the state, value for value, before it takes the old one's place.

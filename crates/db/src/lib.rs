@@ -96,6 +96,7 @@ mod error;
 mod file;
 mod fleet;
 mod global;
+mod group;
 mod journal;
 mod kv;
 mod logged;
@@ -123,6 +124,7 @@ use cars::{CarData, OpenCars};
 use file::{Ctx, Which};
 use fleet::{Fleet, FleetOp};
 use global::{PlaceOp, Places, SettingOp, Settings};
+use group::GroupLog;
 use journal::Files;
 use logged::LoggedFile;
 use model::{Car, CarId, ChargePoint, Now, Place, PlaceId, Sample, Source, Stream};
@@ -132,6 +134,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use table::{Batch, TimeTable};
 use vault::Vault;
+
+/// What [`Db::fleet_sync_hook`] runs (tests only).
+#[doc(hidden)]
+pub type FleetSyncHook = group::SyncHook;
 
 /// Compresses bytes as the db does (for measurements).
 #[doc(hidden)]
@@ -226,6 +232,12 @@ pub struct Stats {
     pub cache_limit_bytes: u64,
     pub cache_limit_from: &'static str,
     pub cache_cap_bytes: u64,
+    /// Changes of the fleet (cars' records and summaries) since the db was opened, and the writes of its journal
+    /// that carried them (one sync each: the changes waiting while one is written go together in the next), and the
+    /// most changes one write carried.
+    pub fleet_commits: u64,
+    pub fleet_syncs: u64,
+    pub fleet_max_batch: u64,
 }
 
 /// Rows removed by [`Db::delete_window`].
@@ -320,7 +332,8 @@ struct Inner {
     versions: Versions,
     ctx: Arc<Ctx>,
     dir: PathBuf,
-    fleet: Mutex<LoggedFile<Fleet>>,
+    /// Written with group commit, read without waiting for a write (see [`group`]).
+    fleet: GroupLog<Fleet>,
     places: Mutex<Option<LoggedFile<Places>>>,
     settings: Mutex<Option<LoggedFile<Settings>>>,
     kv: Kv,
@@ -476,7 +489,7 @@ impl Db {
                 versions: Versions::default(),
                 ctx,
                 dir,
-                fleet: Mutex::new(fleet),
+                fleet: GroupLog::new(fleet),
                 places: Mutex::new(None),
                 settings: Mutex::new(None),
                 kv,
@@ -506,13 +519,24 @@ impl Db {
         self.inner.ctx.set_copy_pause(u64::try_from(per_file.as_millis()).unwrap_or(u64::MAX));
     }
 
+    /// Runs `hook` before each write of the fleet's journal, outside every lock, as part of the write (an error
+    /// fails it); `None` removes it (tests only: to park, slow or fail the fleet's syncs).
+    #[doc(hidden)]
+    pub fn fleet_sync_hook(&self, hook: Option<FleetSyncHook>) {
+        self.inner.fleet.set_hook(hook);
+    }
+
     pub fn stats(&self) -> Stats {
         let (open_cars, open_bytes, cars_opened) = self.inner.cars.stats();
-        let (cars, fleet_bytes) = self.inner.fleet.lock().map_or((0, 0), |f| (f.state.len(), f.weight()));
+        let cars = self.inner.fleet.read().map_or(0, |f| f.len());
+        let fleet = self.inner.fleet.stats();
         let cache = self.inner.ctx.plain.stats();
         Stats {
             cars,
-            fleet_bytes,
+            fleet_bytes: fleet.weight,
+            fleet_commits: fleet.commits,
+            fleet_syncs: fleet.syncs,
+            fleet_max_batch: fleet.max_batch,
             open_cars,
             open_bytes,
             cars_opened,
@@ -543,31 +567,32 @@ impl Db {
     /// Adds a car; its id is given here (never reused). Returns the car as kept.
     pub fn create_car(&self, mut car: Car) -> Result<Car> {
         check_storable(&car, "the car")?;
-        let mut f = lock(&self.inner.fleet)?;
-        car.id = f.state.next_id;
-        Db::check_keys(&f.state, &car)?;
-        // a new car's folder can't be there already: if it is, the fleet lost cars and the new one would get
-        // another car's history
-        let dir = self.car_dir(car.id);
-        if dir.exists() {
-            return Err(Error::Damaged {
-                file: self.inner.ctx.label(&dir),
-                why: "is there already for a new car (the fleet's files lost cars?)".into(),
-            });
-        }
-        let e = FleetEntry { car: car.clone(), summary: Summary::default() };
-        f.commit(&self.inner.ctx, FleetOp::Put(Box::new(e)))?;
-        Ok(car)
+        self.inner.fleet.write(&self.inner.ctx, 0, |f| {
+            car.id = f.next_id;
+            Db::check_keys(f, &car)?;
+            // a new car's folder can't be there already: if it is, the fleet lost cars and the new one would get
+            // another car's history
+            let dir = self.car_dir(car.id);
+            if dir.exists() {
+                return Err(Error::Damaged {
+                    file: self.inner.ctx.label(&dir),
+                    why: "is there already for a new car (the fleet's files lost cars?)".into(),
+                });
+            }
+            let e = FleetEntry { car: car.clone(), summary: Summary::default() };
+            Ok((Some(FleetOp::Put(Box::new(e))), car))
+        })
     }
 
     /// Changes a car's record (name, keys, settings); its summary stays.
     pub fn update_car(&self, car: Car) -> Result<()> {
         check_storable(&car, "the car")?;
-        let mut f = lock(&self.inner.fleet)?;
-        let summary = f.state.get(car.id).ok_or(Error::NoSuchCar(car.id))?.summary.clone();
-        Db::check_keys(&f.state, &car)?;
         let id = car.id;
-        f.commit(&self.inner.ctx, FleetOp::Put(Box::new(FleetEntry { car, summary })))?;
+        self.inner.fleet.write(&self.inner.ctx, u64::from(id), |f| {
+            let summary = f.get(car.id).ok_or(Error::NoSuchCar(car.id))?.summary.clone();
+            Db::check_keys(f, &car)?;
+            Ok((Some(FleetOp::Put(Box::new(FleetEntry { car, summary }))), ()))
+        })?;
         self.inner.versions.bump(id, true, true);
         Ok(())
     }
@@ -582,41 +607,43 @@ impl Db {
         m.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    // (reads of the fleet see what is on disk, and never wait for a write of it: see [`group`])
+
     pub fn car(&self, id: CarId) -> Result<Option<Car>> {
-        Ok(lock(&self.inner.fleet)?.state.get(id).map(|e| e.car.clone()))
+        Ok(self.inner.fleet.read()?.get(id).map(|e| e.car.clone()))
     }
 
-    /// The id of every car, by id, read under one lock of the fleet (a car whose activity changes meanwhile is not
-    /// missed, as it can be by paging [`Db::fleet`]).
+    /// The id of every car, by id, read at one moment (a car whose activity changes meanwhile is not missed, as it
+    /// can be by paging [`Db::fleet`]).
     pub fn car_ids(&self) -> Result<Vec<CarId>> {
-        Ok(lock(&self.inner.fleet)?.state.ids())
+        Ok(self.inner.fleet.read()?.ids())
     }
 
     /// A car and its summary.
     pub fn entry(&self, id: CarId) -> Result<Option<FleetEntry>> {
-        Ok(lock(&self.inner.fleet)?.state.get(id).cloned())
+        Ok(self.inner.fleet.read()?.get(id).cloned())
     }
 
     /// The car a CAN Bridge key belongs to.
     pub fn car_for_key(&self, key: &str) -> Result<Option<CarId>> {
-        Ok(lock(&self.inner.fleet)?.state.car_for_key(key))
+        Ok(self.inner.fleet.read()?.car_for_key(key))
     }
 
     /// Cars, most recently active first, searched and paged (see [`FleetQuery`]). Opens no car.
     pub fn fleet(&self, q: &FleetQuery) -> Result<FleetPage> {
-        Ok(lock(&self.inner.fleet)?.state.query(q))
+        Ok(self.inner.fleet.read()?.query(q))
     }
 
     /// Removes a car and everything kept for it.
     pub fn remove_car(&self, id: CarId) -> Result<bool> {
         let slot = self.inner.cars.get(id);
         let mut data = slot.lock();
-        {
-            let mut f = lock(&self.inner.fleet)?;
-            if !f.state.contains(id) {
-                return Ok(false);
-            }
-            f.commit(&self.inner.ctx, FleetOp::Remove(id))?;
+        let there = self.inner.fleet.write(&self.inner.ctx, u64::from(id), |f| match f.contains(id) {
+            true => Ok((Some(FleetOp::Remove(id)), true)),
+            false => Ok((None, false)),
+        })?;
+        if !there {
+            return Ok(false);
         }
         data.unload();
         data.removed = true;
@@ -639,36 +666,39 @@ impl Db {
     /// Keeps a car's newest values (older ones than those kept are ignored).
     pub fn set_now(&self, now: Now) -> Result<()> {
         check_storable(&now, "the car's Now")?;
-        let mut f = lock(&self.inner.fleet)?;
-        let mut e = f.state.get(now.car).ok_or(Error::NoSuchCar(now.car))?.clone();
-        if e.summary.now.as_ref().is_some_and(|n| n.at_ms > now.at_ms) {
-            return Ok(());
-        }
-        e.summary.last_activity_ms = e.summary.last_activity_ms.max(Some(now.at_ms));
-        e.summary.now = Some(now);
-        f.commit(&self.inner.ctx, FleetOp::Put(Box::new(e)))
+        self.inner.fleet.write(&self.inner.ctx, u64::from(now.car), |f| {
+            let old = f.get(now.car).ok_or(Error::NoSuchCar(now.car))?;
+            if old.summary.now.as_ref().is_some_and(|n| n.at_ms > now.at_ms) {
+                return Ok((None, ()));
+            }
+            let mut e = old.clone();
+            e.summary.last_activity_ms = e.summary.last_activity_ms.max(Some(now.at_ms));
+            e.summary.now = Some(now);
+            Ok((Some(FleetOp::Put(Box::new(e))), ()))
+        })
     }
 
     /// Adds `delta` to a car's summary and moves its last activity forward to `activity`.
     fn bump(&self, car: CarId, delta: &Tally, activity: Option<u64>) -> Result<()> {
         self.inner.ctx.crash_point(Crash::BeforeSummary)?;
-        let mut f = lock(&self.inner.fleet)?;
-        let Some(old) = f.state.get(car) else { return Err(Error::NoSuchCar(car)) };
-        let newer = activity.is_some_and(|a| old.summary.last_activity_ms.is_none_or(|l| a > l));
-        if delta.is_zero() && !newer {
-            return Ok(());
-        }
-        let mut e = old.clone();
-        e.summary.tally.add(delta, 1);
-        if newer {
-            e.summary.last_activity_ms = activity;
-        }
-        f.commit(&self.inner.ctx, FleetOp::Put(Box::new(e)))
+        self.inner.fleet.write(&self.inner.ctx, u64::from(car), |f| {
+            let Some(old) = f.get(car) else { return Err(Error::NoSuchCar(car)) };
+            let newer = activity.is_some_and(|a| old.summary.last_activity_ms.is_none_or(|l| a > l));
+            if delta.is_zero() && !newer {
+                return Ok((None, ()));
+            }
+            let mut e = old.clone();
+            e.summary.tally.add(delta, 1);
+            if newer {
+                e.summary.last_activity_ms = activity;
+            }
+            Ok((Some(FleetOp::Put(Box::new(e))), ()))
+        })
     }
 
     /// Holds the car's last activity from its points' writes ([`Db::write_points`]) in memory until the hold's
     /// [`BumpHold::write`] or its end, so a run of writes commits the fleet once rather than once each (the fleet's
-    /// lock is shared by every car). Anything else of the summary is written as before.
+    /// journal is shared by every car). Anything else of the summary is written as before.
     pub fn hold_bumps(&self, car: CarId) -> BumpHold {
         let mut m = self.inner.bumps_held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         m.entry(car).or_insert((0, None)).0 += 1;
@@ -685,8 +715,8 @@ impl Db {
     }
 
     /// Runs `f` on a car under its lock. A failed write forgets the car's memory, so the next use reads the disk.
-    /// Whether the car is there is looked up in the fleet once per opening of the car (not under the fleet's lock on
-    /// every use, which every car shares): a car removed is marked so in its slot ([`CarData::removed`]).
+    /// Whether the car is there is looked up in the fleet once per opening of the car (not on every use): a car
+    /// removed is marked so in its slot ([`CarData::removed`]).
     fn with_car<R>(&self, car: CarId, f: impl FnOnce(&Db, &mut CarData, &Path) -> Result<R>) -> Result<R> {
         let slot = self.inner.cars.get(car);
         let mut data = slot.lock();
@@ -694,7 +724,7 @@ impl Db {
             return Err(Error::NoSuchCar(car));
         }
         if !data.known {
-            if !lock(&self.inner.fleet)?.state.contains(car) {
+            if !self.inner.fleet.read()?.contains(car) {
                 return Err(Error::NoSuchCar(car));
             }
             data.known = true;
@@ -734,25 +764,27 @@ impl Db {
             // leaves its files). Reported, never mended to zero: that would hide the loss for good. (A car whose
             // whole folder is gone, as after a backup that caught it being removed, is left to be mended.)
             let lost = t.state.len() == 0 && !t.files.snap.exists() && !t.files.log.exists() && dir.exists();
-            let mut f = lock(&self.inner.fleet)?;
-            if let Some(e) = f.state.get(car) {
+            let snap = &t.files.snap;
+            self.inner.fleet.write(&self.inner.ctx, u64::from(car), |f| {
+                let Some(e) = f.get(car) else { return Ok((None, ())) };
                 let have = e.summary.tally.part(T::TABLE);
                 let counted = have.rows(T::TABLE);
                 if lost && counted > 0 {
                     return Err(Error::Damaged {
-                        file: self.inner.ctx.label(&t.files.snap),
+                        file: self.inner.ctx.label(snap),
                         why: format!("is missing, but the car's summary counts {counted} rows in it"),
                     });
                 }
                 let late = last.is_some_and(|l| e.summary.last_activity_ms.is_none_or(|a| l > a));
-                if have != part || late {
-                    let mut e = e.clone();
-                    e.summary.tally.add(&have, -1);
-                    e.summary.tally.add(&part, 1);
-                    e.summary.last_activity_ms = e.summary.last_activity_ms.max(last);
-                    f.commit(&self.inner.ctx, FleetOp::Put(Box::new(e)))?;
+                if have == part && !late {
+                    return Ok((None, ()));
                 }
-            }
+                let mut e = e.clone();
+                e.summary.tally.add(&have, -1);
+                e.summary.tally.add(&part, 1);
+                e.summary.last_activity_ms = e.summary.last_activity_ms.max(last);
+                Ok((Some(FleetOp::Put(Box::new(e))), ()))
+            })?;
         }
         Ok(t)
     }
@@ -942,19 +974,19 @@ impl Db {
 
     /// Takes a car's summary to count `part` as what `table` holds now (and its last activity to include `last`).
     fn mend_summary(&self, car: CarId, table: Table, part: &Tally, last: Option<u64>) -> Result<()> {
-        let mut f = lock(&self.inner.fleet)?;
-        if let Some(e) = f.state.get(car) {
+        self.inner.fleet.write(&self.inner.ctx, u64::from(car), |f| {
+            let Some(e) = f.get(car) else { return Ok((None, ())) };
             let have = e.summary.tally.part(table);
             let late = last.is_some_and(|l| e.summary.last_activity_ms.is_none_or(|a| l > a));
-            if have != *part || late {
-                let mut e = e.clone();
-                e.summary.tally.add(&have, -1);
-                e.summary.tally.add(part, 1);
-                e.summary.last_activity_ms = e.summary.last_activity_ms.max(last);
-                f.commit(&self.inner.ctx, FleetOp::Put(Box::new(e)))?;
+            if have == *part && !late {
+                return Ok((None, ()));
             }
-        }
-        Ok(())
+            let mut e = e.clone();
+            e.summary.tally.add(&have, -1);
+            e.summary.tally.add(part, 1);
+            e.summary.last_activity_ms = e.summary.last_activity_ms.max(last);
+            Ok((Some(FleetOp::Put(Box::new(e))), ()))
+        })
     }
 
     /// The cars' files that something found damaged since the db was opened and that are still there (one set

@@ -219,6 +219,18 @@ impl Journal {
         self.entries += 1;
         Ok(())
     }
+
+    /// Adds entries, in order, with one write and one sync for all of them (synced before this returns): what
+    /// [`Journal::append`] of each in turn would leave. Nothing is counted unless all of it is on disk; a write that
+    /// failed is cut off before the next one (see [`vault::Records::append_each`]).
+    pub(crate) fn append_all(&mut self, payloads: &[Vec<u8>]) -> Result<()> {
+        // each entry framed on its own, so its pieces line up with the vault's records as one append's would
+        let frames: Vec<Vec<u8>> = payloads.iter().map(|p| frame(p)).collect();
+        self.rec.append_each(&frames)?;
+        self.bytes += payloads.iter().map(|p| p.len() as u64).sum::<u64>();
+        self.entries += payloads.len() as u64;
+        Ok(())
+    }
 }
 
 /// What reading a journal as far as it can be read found ([`Journal::salvage`]).
