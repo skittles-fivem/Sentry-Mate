@@ -66,6 +66,7 @@ class Config:
     pack_bricks: int = 0
     provisional: bool = False
     car_pictures: str = "some"
+    live_now: str = "none"
 
 
 def parse_args(argv=None) -> Config:
@@ -144,6 +145,9 @@ def parse_args(argv=None) -> Config:
                     help="car c1's pack reports this many bricks instead of 96, to see the other pack layouts (106: a Model 3 "
                          "LFP, 108, 110: a Model S/X with five modules across the car, 92, or a number with no published "
                          "layout such as 64: the plain numbered grid); car c2 (LFP) always has 106; 0: as the data has it")
+    ap.add_argument("--live-now", choices=("none", "live", "stopped"), default="none",
+                    help="car c1's live stream on, shown on its Overview: frames coming now, the newest 1 to 4 s old "
+                         "(live), or the newest 70 s before the start (stopped); none: every stream off at the start")
     ap.add_argument("--provisional", action="store_true",
                     help="the history is behind: a drive or charge under way is served as the server serves one it has "
                          "no row of yet (flags.provisional, only its start, time and odometer distance; the Now's "
@@ -185,7 +189,7 @@ def parse_args(argv=None) -> Config:
                   release_check=a.release_check, teslamate_trouble=a.teslamate_trouble,
                   full_rebuild=a.full_rebuild, drives=a.drives, health_test=a.health_test,
                   now_scene=a.now_scene, pack_bricks=a.pack_bricks, provisional=a.provisional,
-                  car_pictures=a.car_pictures)
+                  car_pictures=a.car_pictures, live_now=a.live_now)
 
 
 class Clock:

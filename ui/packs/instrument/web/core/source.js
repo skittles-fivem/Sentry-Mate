@@ -1,7 +1,8 @@
 // Where data came from: SMO (the Screenmate CAN Bridge's signed logs), the Tesla API (the Tesla Owner API this
 // server reads), TeslaFi (its polls, read with the owner's TeslaFi token) or an import (TeslaMate's or TeslaFi's
 // history). Every row of the API carries `sources` (a list of
-// { kind: smo | tesla_api | teslafi_api | teslamate_local | import, site?, label }) and `source_label` (one line for all of them). Pages show
+// { kind: smo | tesla_api | teslafi_api | teslamate_local | import, site?, label }; a value on the Overview may also be
+// smo_live, the car's live stream, shown and never stored) and `source_label` (one line for all of them). Pages show
 // that line, never the old `source` word, which the server drops in a later release (read here only as a
 // fallback for an answer without `sources`).
 //
@@ -26,8 +27,8 @@ export function sourceOptions(v) {
   return [...SOURCE_FILTER, [v, site ? `Imported from ${SITE[site] || site}` : v]];
 }
 
-const SHORT = { smo: 'SMO', tesla_api: 'Tesla API', teslafi_api: 'TeslaFi', teslamate_local: 'Local TeslaMate', import: 'Imported' };
-const LABEL = { smo: 'Data from SMO', tesla_api: 'Data from the Tesla API', teslafi_api: 'Data from TeslaFi', teslamate_local: 'Data from local TeslaMate', import: 'Imported' };
+const SHORT = { smo: 'SMO', smo_live: 'Live stream', tesla_api: 'Tesla API', teslafi_api: 'TeslaFi', teslamate_local: 'Local TeslaMate', import: 'Imported' };
+const LABEL = { smo: 'Data from SMO', smo_live: 'Live stream from the car', tesla_api: 'Data from the Tesla API', teslafi_api: 'Data from TeslaFi', teslamate_local: 'Data from local TeslaMate', import: 'Imported' };
 const SITE = { teslamate: 'TeslaMate', teslafi: 'TeslaFi' };
 // the old single word, for an answer that has no sources yet
 const LEGACY = { can: [{ kind: 'smo', label: 'Data from SMO' }], teslamate: [{ kind: 'import', site: 'teslamate', label: 'Imported from TeslaMate' }],

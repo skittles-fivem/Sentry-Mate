@@ -3,7 +3,8 @@
 // keys waiting for a car, and how a car appears. With a car: its name, what it reports about itself,
 // its upload tokens and CAN Bridge keys (with the outcome of its uploads; an admin names a key, can-key-name.js), its
 // Live stream switch (#live-stream: while it is on, the car's CAN Bridge streams its values with the car's upload
-// token; off until an admin turns it on with their password; never for a sold car), its time zone, battery
+// token; off until an admin turns it on with their password; never for a sold car) and, under it, whether the car's
+// Overview shows the stream (#live-overview: only while the stream is on, off with it), its time zone, battery
 // chemistry, reference values, free Supercharging as dated ranges, and its data sources (#data-sources: the
 // live inputs' priority order, gap filling from an import, a link to the overlaps). Every change saves at once
 // (PATCH with the object's version) and a short note confirms it. The index also holds the time zone a new car
@@ -56,7 +57,7 @@ const CONFIG_ROWS = [
 ];
 // the four live inputs, highest priority first, as the server orders them when nothing is chosen
 const SOURCE_ORDER = ['smo', 'tesla_api', 'teslafi_api', 'teslamate_local'];
-const INPUT_LABEL = { smo: 'SMO', tesla_api: 'Tesla API', teslafi_api: 'TeslaFi', teslamate_local: 'local TeslaMate' };
+const INPUT_LABEL = { smo: 'SMO', smo_live: 'Live stream', tesla_api: 'Tesla API', teslafi_api: 'TeslaFi', teslamate_local: 'local TeslaMate' };
 const yesNo = (v) => (v === true ? 'Yes' : v === false ? 'No' : v);
 
 // a row: the label and its explanation on the left, the control on the right (the app's .setting)
@@ -752,10 +753,28 @@ async function mountCar(ctx) {
           h('label', { for: id }, on ? 'Enabled' : 'Disabled')),
         (liveStateEl = h('span', { class: 'll-state' }, liveState(on, s))));
     }
+    // the car's Overview shows the stream's values over its Now (about every 5 s), only while the stream is on
+    let overview = null;
+    if (S.live) {
+      const oid = `ll-overview-${cid}`;
+      const shown = !!s?.overview;
+      const ov = h('input', { type: 'checkbox', id: oid, role: 'switch', checked: shown, 'aria-label': `Show the live stream of ${car().name} on its Overview`,
+        onchange: () => setOverview(ov.checked, ov) });
+      // (a sold car's is off: selling the car turns it off, and the server refuses it)
+      if (!on || (sold && !shown)) ov.setAttribute('disabled', '');
+      overview = h('div', { class: 'sc-live-overview', id: 'live-overview' },
+        h('div', { class: 'sc-live-row' },
+          h('div', { class: 'switch-row si-switch' }, h('span', { class: 'switch' }, ov, h('i', { 'aria-hidden': 'true' })),
+            h('label', { for: oid }, 'Show on the Overview (updates about every 5 s)'))),
+        h('p', { class: 'setting-note' }, !on ? 'Turn the live stream on first.'
+          : sold ? 'A sold car is not read, so its Overview shows no live stream.'
+            : 'The car\'s Overview then shows the stream\'s values over the stored ones, about every 5 s, with a green Live pill. After 10 s without a frame it goes back to the Tesla API and the logs by itself, and says so. Shown, never stored: the charts and history still come from the logs. Every admin and watch account that sees this car sees it.'));
+    }
     replace(liveSlot, panel({ title: 'Live stream', icon: 'monitor', id: 'live-stream',
       side: S.live ? (on ? pill('On', { tone: 'live' }) : pill('Off')) : null },
     h('p', { class: 'note' }, 'While this car\'s live stream is enabled, its CAN Bridge streams its values here as each CAN frame is seen (battery volts and amps, power in and out, the coolant inlets, the motors, the 12 V system, speed and more) with this car\'s upload token, which it already has: nothing to paste. The Stream Deck keys then follow the car within a fraction of a second. Kept in memory only: never stored, never in the history (the logs still upload as before), and never a position. Disabled, the server refuses it; a stream running when it is disabled ends at once.'),
     control,
+    overview,
     sold ? h('p', { class: 'setting-note' }, icon('lock', 'ico--sm'), on
       ? ' This car is marked sold, and a sold car is not read: turn its live stream off here. It cannot be turned on again while the car is sold.'
       : ' This car is marked sold, and a sold car is not read: its live stream stays off.') : null));
@@ -789,6 +808,22 @@ async function mountCar(ctx) {
     keepFocus(liveSlot, paintLive);
     flash(on ? `The live stream of ${car().name} is enabled.` : `The live stream of ${car().name} is disabled.`);
     pollLive();
+  }
+
+  /* The Overview's switch: no password again (the stream's was asked when it was turned on); 409 live_off while the
+     stream is off, 409 car_sold for a sold car. */
+  async function setOverview(on, input) {
+    let got = null;
+    try { got = await ctx.api.patch(`integrations/live-links/${enc(cid)}`, { overview: on }); } catch (e) {
+      if (e?.name === 'AbortError') return;
+      flash(e?.code === 'live_off' ? 'Turn the car\'s live stream on first.'
+        : e?.code === 'car_sold' ? 'A sold car is not read, so its Overview shows no live stream.' : liveError(e), { kind: 'error' });
+    }
+    if (!ctx.alive()) return;
+    if (!got) { input.checked = !on; return; }
+    S.live = got;
+    keepFocus(liveSlot, paintLive);
+    flash(on ? `The Overview of ${car().name} shows its live stream.` : `The Overview of ${car().name} no longer shows its live stream.`);
   }
 
   /* The state follows the stream by itself: while the page is open (not while the tab is hidden) and the car's

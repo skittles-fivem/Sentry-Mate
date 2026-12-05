@@ -59,7 +59,7 @@ const STATUS = {
 };
 const STATUS_ORDER = ['published', 'api', 'device', 'logged', 'signal', 'none', 'never'];
 // the live inputs other than SMO, as a status word names them
-const INPUT_WORD = { tesla_api: 'Tesla API', teslafi_api: 'TeslaFi', teslamate_local: 'TeslaMate' };
+const INPUT_WORD = { smo_live: 'Live stream', tesla_api: 'Tesla API', teslafi_api: 'TeslaFi', teslamate_local: 'TeslaMate' };
 // the inputs an `api` row can come from (all of them so far)
 const API_INPUTS = ['tesla_api', 'teslafi_api'];
 // what the owner's own TeslaMate gives too (one flag for the windows, no window of its own, no sunroof)

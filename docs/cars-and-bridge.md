@@ -178,6 +178,12 @@ one gets `401 bad_token` and has to use the car's upload token.)
   moved away). Wrong tokens count with the uploads'.
 - Nothing of it is stored on the server: the values are held in memory for the Stream Deck, and a value no frame
   repeated for 5 s is gone, as from a log's second. The car's history comes from its logs as before.
+- Never stored; shown on the Overview when opted in: with the car's **Show on the Overview** switch on (an admin's,
+  only while the stream is on, off with it and when the car is sold), the car's Overview (`/now` and the `now`
+  events) shows the stream's values over its stored Now, about every 5 s, each car in its own slot of those 5 s. Each
+  value is ranked against the stored one by the Now's own rules (the source order, the 60 s rule of the fast values)
+  and labelled `smo_live` ("Live stream"). Ten seconds after the last frame the Overview shows the stored values
+  again, each with its own source and age (`live.state` `stopped`). MQTT keeps publishing the stored Now only.
 
 ## Did each log arrive intact
 

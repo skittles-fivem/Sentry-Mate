@@ -669,6 +669,8 @@ ul { margin: 0; padding: 0; list-style: none; }
 .src-marks { display: inline-flex; gap: round(0.125rem, var(--e)); flex: none; }
 .src-m { display: block; width: round(0.25rem, var(--e)); height: round(0.75rem, var(--e)); border-radius: 1px; background: var(--text-3); }
 .src-m--smo { background: var(--src-smo); }
+/* the car's live stream (shown on its Overview, never stored): SMO's colour, lit */
+.src-m--smo_live { background: var(--src-smo); box-shadow: 0 0 round(0.3125rem, var(--e)) var(--src-smo); }
 .src-m--tesla_api { background: var(--src-api); }
 .src-m--teslafi_api { background: var(--src-teslafi); }
 .src-m--teslamate_local { background: var(--src-teslamate); }

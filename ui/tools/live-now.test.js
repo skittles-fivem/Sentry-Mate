@@ -1,0 +1,223 @@
+// A car's live stream on its Overview (ui/packs/instrument/web/pages/live-now.js and car.js, the switch in
+// settings-cars.js), on the dev API server (made-up cars):
+//   - the words: green "Live · 4 s ago" while a frame came in the last 10 s by the server's clock, amber "Live stream
+//     stopped 1 min ago · showing Tesla API / logs" after (the car's other inputs), none when the Overview shows no
+//     stream; the note says the values are live instead of how long the logs take;
+//   - in Chromium, on a desktop (1440 x 900) and a phone (390 x 844): the pill on the Now, each value of the stream
+//     marked "Live stream", the note replaced, nothing wider than the screen; stopped, the amber pill and the logs'
+//     note again, no value marked; the Overview switch under the Live stream switch (disabled with a note while the
+//     stream is off, on at a click, off with the stream), and the Overview's pill once a frame came.
+// SHOTS=<folder> saves livenow-desktop.png, livenow-phone.png and livenow-setting.png there.
+// Run: node --test ui/tools/live-now.test.js. The page part is skipped when Playwright is not installed.
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('path');
+const { pathToFileURL } = require('url');
+const { spawn } = require('child_process');
+
+const UI_DIR = path.dirname(__dirname);
+const REPO_DIR = path.dirname(UI_DIR);
+const MODULE = pathToFileURL(path.join(UI_DIR, 'packs', 'instrument', 'web', 'pages', 'live-now.js')).href;
+let playwright = null;
+try { playwright = require('playwright'); } catch { /* not installed: skip */ }
+const SHOTS = process.env.SHOTS || null;
+const H = { 'X-Sentry-Mate': '1' };
+const PASSWORD = 'sentry-mate-dev';
+const T = 1_800_000_000_000;
+const INPUTS = [{ kind: 'tesla_api' }, { kind: 'smo' }];
+
+test('the pill says live while a frame is fresh by the server clock, stopped after, and nothing without a stream', async () => {
+  const { livePill, liveNote, isLive } = await import(MODULE);
+  const live = (age, state = 'live') => ({ state, last_frame_ms: T - age, arrived_ms: T - age, age_s: Math.floor(age / 1000), every_s: 5 });
+  assert.equal(livePill(null, T, INPUTS), null);
+  assert.equal(livePill(undefined, T, INPUTS), null);
+  assert.deepEqual([livePill(live(4000), T, INPUTS).tone, livePill(live(4000), T, INPUTS).text], ['live', 'Live · 4 s ago']);
+  // the boundary: 10 s is live, a millisecond more is not, even before the server's "stopped" Now came
+  assert.equal(isLive(live(10_000), T), true);
+  assert.equal(isLive(live(10_001), T), false);
+  assert.equal(livePill(live(10_001), T, INPUTS).state, 'stopped');
+  // stopped: amber, how long ago, and what is shown instead (the car's other inputs, in their order)
+  const s = livePill(live(65_000, 'stopped'), T, [{ kind: 'smo_live' }, ...INPUTS]);
+  assert.deepEqual([s.tone, s.text], ['warm', 'Live stream stopped 1 min ago · showing Tesla API / logs']);
+  assert.equal(livePill(live(30_000, 'stopped'), T, []).text, 'Live stream stopped 30 s ago · showing the stored values');
+  // a stream the server says stopped is not live however recent its frame
+  assert.equal(isLive(live(2000, 'stopped'), T), false);
+  // the server's clock, never the browser's: an arrival in "the future" is 0 s ago, not negative
+  assert.equal(livePill(live(-3000), T, INPUTS).text, 'Live · 0 s ago');
+  // the note replaces the logs' delay only while live
+  assert.match(liveNote(live(1000), T), /^Live from the car's stream about every 5 s;/);
+  assert.equal(liveNote(live(20_000, 'stopped'), T), null);
+  assert.equal(liveNote(null, T), null);
+});
+
+function devServer(extra = []) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('python3', [path.join(UI_DIR, 'devserver', 'serve.py'), '--pack', path.join(UI_DIR, 'packs', 'instrument'),
+      '--port', '0', '--freeze-clock', ...extra], { cwd: REPO_DIR, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`no dev server in 60 s: ${err}`)); }, 60000);
+    child.stderr.on('data', (d) => { err = (err + d).slice(-5000); });
+    child.stdout.on('data', (d) => {
+      out += d;
+      const m = /listening on (http:\/\/\S+?)\/?\s/.exec(out);
+      if (m) {
+        clearTimeout(timer);
+        resolve({ origin: m[1], stop: () => new Promise((r) => { child.once('exit', r); child.kill('SIGTERM'); }) });
+      }
+    });
+    child.once('exit', (code) => { clearTimeout(timer); reject(new Error(`the dev server stopped (${code}): ${err}`)); });
+  });
+}
+
+async function overview(context, origin) {
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto(`${origin}/cars/c1`);
+  await page.waitForFunction(() => document.documentElement.dataset.ready === 'car', null, { timeout: 30000 });
+  return { page, errors };
+}
+
+// what the Now shows of the live stream: the pill, the values marked "Live stream", the Vehicle panel's note
+const shown = (page) => page.evaluate(() => {
+  const p = document.querySelector('.now-live');
+  const note = [...document.querySelectorAll('.note')].find((n) => /Every signal/.test(n.textContent || ''));
+  return {
+    state: p?.dataset.state ?? null,
+    text: (p?.textContent || '').trim(),
+    marked: document.querySelectorAll('.src-via--live').length,
+    words: [...document.querySelectorAll('.src-via--live')].map((n) => n.textContent.trim()),
+    note: (note?.textContent || '').trim(),
+    wide: document.scrollingElement.scrollWidth > window.innerWidth + 1,
+  };
+});
+
+const VIEWS = [['desktop', { width: 1440, height: 900 }], ['phone', { width: 390, height: 844 }]];
+
+test('a car whose Overview shows its live stream: the green pill, the values marked, the note replaced (desktop and phone)', { skip: !playwright && 'Playwright is not installed', timeout: 240000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer(['--live-now', 'live']);
+  try {
+    for (const [name, viewport] of VIEWS) {
+      const context = await browser.newContext({ viewport, deviceScaleFactor: 1 });
+      const { page, errors } = await overview(context, server.origin);
+      await page.waitForSelector('.now-live[data-state="live"]', { timeout: 15000 });
+      const s = await shown(page);
+      assert.match(s.text, /^Live · [0-4] s ago$/, `${name}: ${JSON.stringify(s)}`);
+      assert.ok(s.marked >= 3, `${name}: the stream's values are marked: ${JSON.stringify(s)}`);
+      assert.ok(s.words.every((w) => w === 'Live stream'), `${name}: ${JSON.stringify(s.words)}`);
+      assert.match(s.note, /^Live from the car's stream about every 5 s;/, `${name}: ${s.note}`);
+      assert.ok(!/Logs arrive about/.test(s.note), `${name}: not the logs' note: ${s.note}`);
+      assert.ok(!/\bnull\b|undefined|NaN/.test(s.text + s.note), `${name}: ${JSON.stringify(s)}`);
+      assert.equal(s.wide, false, `${name}: nothing wider than the screen`);
+      // the inputs line names the stream first
+      const first = await page.$eval('.now-inputs .src .src-text', (n) => n.textContent.trim());
+      assert.equal(first, 'Live stream', `${name}`);
+      if (SHOTS) {
+        // (on the phone the server's notices fill the first screen: the Now's top is brought up, under the bar)
+        if (name === 'phone') await page.$eval('.now-head', (n) => { n.scrollIntoView({ block: 'start' }); window.scrollBy(0, -64); });
+        await page.screenshot({ path: path.join(SHOTS, `livenow-${name}.png`) });
+      }
+      assert.deepEqual(errors, [], `${name}`);
+      await context.close();
+    }
+  } finally {
+    await server.stop();
+    await browser.close();
+  }
+});
+
+test('a stream that stopped: the amber pill names what is shown instead, no value is marked, the logs\' note is back', { skip: !playwright && 'Playwright is not installed', timeout: 240000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer(['--live-now', 'stopped']);
+  try {
+    for (const [name, viewport] of VIEWS) {
+      const context = await browser.newContext({ viewport, deviceScaleFactor: 1 });
+      const { page, errors } = await overview(context, server.origin);
+      await page.waitForSelector('.now-live[data-state="stopped"]', { timeout: 15000 });
+      const s = await shown(page);
+      assert.match(s.text, /^Live stream stopped 1 min ago · showing (logs|Tesla API)( \/ (logs|Tesla API))?$/, `${name}: ${JSON.stringify(s)}`);
+      assert.equal(s.marked, 0, `${name}: no value of the stream once it stopped`);
+      assert.match(s.note, /^Logs arrive about/, `${name}: ${s.note}`);
+      assert.equal(s.wide, false, `${name}: the long pill wraps on the phone`);
+      assert.deepEqual(errors, [], `${name}`);
+      await context.close();
+    }
+  } finally {
+    await server.stop();
+    await browser.close();
+  }
+});
+
+test('the Overview switch: under the Live stream switch, disabled until the stream is on, on at a click, off with the stream', { skip: !playwright && 'Playwright is not installed', timeout: 240000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer();
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
+    const base = `${server.origin}/api/v1`;
+    // no stream on: the Overview has no pill
+    {
+      const { page } = await overview(context, server.origin);
+      assert.equal(await page.$('.now-live'), null, 'no pill without a stream');
+      await page.close();
+    }
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    await page.goto(`${server.origin}/settings/cars/c1#live-stream`);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-cars', null, { timeout: 30000 });
+    await page.waitForSelector('#ll-overview-c1');
+    const ov = () => page.evaluate(() => ({ checked: document.querySelector('#ll-overview-c1').checked, disabled: document.querySelector('#ll-overview-c1').disabled,
+      label: (document.querySelector('label[for="ll-overview-c1"]')?.textContent || '').trim(), note: (document.querySelector('#live-overview .setting-note')?.textContent || '').trim() }));
+    let o = await ov();
+    assert.deepEqual([o.checked, o.disabled, o.label, o.note], [false, true, 'Show on the Overview (updates about every 5 s)', 'Turn the live stream on first.'], JSON.stringify(o));
+    // the server refuses it too while the stream is off
+    const r = await context.request.patch(`${base}/integrations/live-links/c1`, { headers: H, data: { overview: true } });
+    assert.equal(r.status(), 409, await r.text());
+    assert.equal((await r.json()).error.code, 'live_off');
+    // the stream on (its password), then the Overview at a click: no password again
+    const on = await context.request.patch(`${base}/integrations/live-links/c1`, { headers: H, data: { stream: true, confirm_password: PASSWORD } });
+    assert.equal(on.status(), 200, await on.text());
+    await page.reload();
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-cars', null, { timeout: 30000 });
+    await page.waitForSelector('#ll-overview-c1:not([disabled])');
+    await page.click('label[for="ll-overview-c1"]');
+    await page.waitForFunction(() => document.querySelector('#ll-overview-c1')?.checked === true, null, { timeout: 10000 });
+    assert.equal(await page.$('dialog[open]'), null, 'no password asked');
+    o = await ov();
+    assert.match(o.note, /about every 5 s/, JSON.stringify(o));
+    const got = await (await context.request.get(`${base}/integrations/live-links`, { headers: H })).json();
+    assert.equal(got.streams.find((x) => x.car.id === 'c1').overview, true, JSON.stringify(got));
+    if (SHOTS) {
+      // (the note that confirmed the change closed first: the panel alone)
+      await page.$$eval('.flash-note', (l) => l.forEach((n) => n.remove()));
+      await (await page.$('#live-stream')).screenshot({ path: path.join(SHOTS, 'livenow-setting.png') });
+    }
+    // a frame arrives: the Overview shows it live
+    const f = await context.request.post(`${server.origin}/__dev/live-frame`, { data: { car: 'c1' } });
+    assert.equal(f.status(), 200, await f.text());
+    {
+      const { page: p, errors: e } = await overview(context, server.origin);
+      await p.waitForSelector('.now-live[data-state="live"]', { timeout: 15000 });
+      assert.deepEqual(e, []);
+      await p.close();
+    }
+    // the stream off: the Overview's switch goes off with it, and the Overview has no pill
+    const off = await context.request.patch(`${base}/integrations/live-links/c1`, { headers: H, data: { stream: false } });
+    assert.equal(off.status(), 200, await off.text());
+    const again = await context.request.patch(`${base}/integrations/live-links/c1`, { headers: H, data: { stream: true, confirm_password: PASSWORD } });
+    assert.equal((await again.json()).streams.find((x) => x.car.id === 'c1').overview, false);
+    {
+      const { page: p } = await overview(context, server.origin);
+      assert.equal(await p.$('.now-live'), null, 'no pill once the switch went off with the stream');
+      await p.close();
+    }
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally {
+    await server.stop();
+    await browser.close();
+  }
+});

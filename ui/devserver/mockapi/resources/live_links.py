@@ -7,21 +7,91 @@ two-step sign-in on); an admin of some cars sees and changes only their cars' st
 (`/api/can/live`) is on the real server's upload port only: the dev server has none, so no car has a newest frame here
 (`last_frame_ms` and `age_ms` null) until a test says one arrived: `POST /__dev/live-frame` `{ car, age_ms? }` (the dev
 server only; 409 `live_off` while the car's stream is off). The age is worked out here, by the server's clock.
+
+The car's Overview shows its stream (`overview`, `PATCH {overview}`: admin only, 409 `live_off` while the stream is
+off, 409 `car_sold` for a sold car, off with the stream, audited `live-overview-enabled` / `-disabled`): its /now and
+`now` events then carry `live` (`{ state: live | stopped, last_frame_ms, arrived_ms, age_s, every_s }`) and, while a
+frame came in the last 10 s, the values the stream carries stamped `smo_live` ("Live stream from the car"), the
+input `smo_live` first. `--live-now live` starts with car c1's stream and Overview switch on and frames coming
+(the newest 1 to 4 s old); `--live-now stopped` with its newest frame 70 s before the start.
 """
 
 from __future__ import annotations
 
+from .. import sources as S
 from ..errors import ApiError, bad_input
 from .tesla import _only, reconfirm
 
 BASE = "/api/v1/integrations/live-links"
 IDLE_MS = 600_000  # the real live view lets go of a car 10 minutes after its newest frame
+FRESH_MS = 10_000  # a frame this recent is live on the Overview (the server's live_now_fresh_ms)
+EVERY_S = 5  # the Overview gets the live values about this often
+# the values the live stream carries (the server's live CAN view): put over the Now while it is fresh
+LIVE_KEYS = ("speed_kph", "power_kw", "soc_pct", "usable_soc_pct", "soc_bms_pct", "range_km", "ideal_range_km",
+             "est_range_km", "energy_remaining_kwh", "battery_c", "battery_inlet_c", "powertrain_inlet_c",
+             "rear_motor_c", "front_motor_c", "rear_motor_kw", "front_motor_kw", "lv_v", "lv_battery_a", "lv_dcdc_a",
+             "lv_dcdc_v", "pack_v", "pack_a", "gear")
+LIVE_CHARGE_KEYS = ("power_kw", "limit_pct", "amps_a", "volts_v")
 
 
 def _streams(st):
     if not hasattr(st, "live_streams"):
         st.live_streams = {}
+        # --live-now: car c1's stream and its Overview switch on from the start
+        if getattr(st.cfg, "live_now", "none") != "none":
+            st.live_streams["c1"] = {"since_ms": st.cfg.now_ms - 86_400_000, "by": "alex", "overview": True}
     return st.live_streams
+
+
+def _sold(st, cid):
+    try:
+        return bool(st.car_meta(cid).get("sold"))
+    except Exception:  # noqa: BLE001 - a car that went
+        return False
+
+
+def _arrived(app, cid, t):
+    """When the car's newest frame arrived (ms), by the scene or the frames a test sent; None without one."""
+    scene = getattr(app.cfg, "live_now", "none")
+    if cid == "c1" and scene == "live":
+        return t - 1000 - ((t // 1000) % 4) * 1000
+    if cid == "c1" and scene == "stopped" and cid not in _frames(app.store):
+        return app.cfg.now_ms - 70_000
+    return _frames(app.store).get(cid)
+
+
+def overlay(app, cid, t, obj):
+    """The Now as the Overview shows it: `live` set while the car's Overview shows its stream and a frame came in the
+    last 10 minutes; the stream's values over the stored ones while one came in the last 10 s (else the stored
+    values, each with its own source and age)."""
+    obj["live"] = None
+    st = app.store
+    on = _streams(st).get(cid)
+    if not on or not on.get("overview") or _sold(st, cid):
+        return
+    at = _arrived(app, cid, t)
+    if at is None or t - at > IDLE_MS:
+        return
+    age = max(0, t - at)
+    fresh = age <= FRESH_MS
+    obj["live"] = {"state": "live" if fresh else "stopped", "last_frame_ms": at, "arrived_ms": at,
+                   "age_s": age // 1000, "every_s": EVERY_S}
+    if not fresh:
+        return
+    src = [S.ref("smo_live")]
+
+    def stamp(x):
+        if isinstance(x, dict) and "value" in x and x.get("value") is not None:
+            x["at_ms"] = at
+            x["sources"] = list(src)
+    for k in LIVE_KEYS:
+        stamp(obj.get(k))
+    for k in LIVE_CHARGE_KEYS:
+        stamp((obj.get("charge") or {}).get(k))
+    obj["inputs"] = [{**S.ref("smo_live"), "last_ms": at, "received_ms": at}] + \
+        [i for i in obj.get("inputs") or [] if i.get("kind") != "smo_live"]
+    obj["stale"] = False
+    obj["at_ms"] = max(obj.get("at_ms") or 0, at)
 
 
 def _name(st, cid):
@@ -42,10 +112,10 @@ def _frames(st):
     return st.live_frames
 
 
-def _last(st, cid, now):
+def _last(app, cid, now):
     """(last_frame_ms, age_ms) as the real server's live view gives them: the age is worked out here, by the server's own
     clock, and both are null once the car has sent nothing for 10 minutes."""
-    at = _frames(st).get(cid)
+    at = _arrived(app, cid, now)
     if at is None or now - at > IDLE_MS:
         return None, None
     return at, max(0, now - at)
@@ -57,9 +127,10 @@ def view(req):
     streams = []
     for cid, on in _order(_streams(st).items()):
         if seen(cid):
-            last, age = _last(st, cid, req.now)
+            last, age = _last(req.app, cid, req.now)
             streams.append({"car": {"id": cid, "name": _name(st, cid)}, "since_ms": on["since_ms"],
-                            "last_frame_ms": last, "age_ms": age})
+                            "last_frame_ms": last, "age_ms": age,
+                            "overview": bool(on.get("overview")) and not _sold(st, cid)})
     return {"streams": streams}
 
 
@@ -99,7 +170,11 @@ def _car(req):
 def patch(req):
     cid = _car(req)
     body = req.json()
-    _only(body, ("stream", "confirm_password", "code"))
+    _only(body, ("stream", "overview", "confirm_password", "code"))
+    if "overview" in body:
+        if "stream" in body:
+            raise bad_input({"overview": "One at a time: stream or overview."})
+        return _overview(req, cid, body.get("overview"))
     on = body.get("stream")
     if not isinstance(on, bool):
         raise bad_input({"stream": "Required: true or false."})
@@ -114,15 +189,44 @@ def patch(req):
             if on:
                 streams[cid] = {"since_ms": req.now, "by": req.account["name"]}
             else:
-                del streams[cid]
+                shown = streams.pop(cid).get("overview")
                 _frames(st).pop(cid, None)
             st.rev += 1
         name = _name(st, cid) or f"car {cid}"
+        if not on and shown:
+            st.record(req.account, "live-overview-disabled", f"live-link:{cid}",
+                      f"Turned the live stream off on the Overview of {name}, with its live stream.")
         if on:
             st.record(req.account, "live-stream-enabled", f"live-link:{cid}",
                       f"Turned the live stream of {name} on: its upload tokens stream its values.")
         else:
             st.record(req.account, "live-stream-disabled", f"live-link:{cid}", f"Turned the live stream of {name} off.")
+    return view(req)
+
+
+def _overview(req, cid, on):
+    """`PATCH {overview}`: the car's Overview shows its live stream or not (no password again: the stream's was)."""
+    if not isinstance(on, bool):
+        raise bad_input({"overview": "Required: true or false."})
+    st = req.store
+    if on and _sold(st, cid):
+        raise ApiError(409, "car_sold", "A sold car is not read, so its Overview shows no live stream.")
+    stream = _streams(st).get(cid)
+    if stream is None:
+        if on:
+            raise ApiError(409, "live_off", "Turn the car's live stream on first.")
+        return view(req)
+    if bool(stream.get("overview")) != on:
+        with st.lock:
+            stream["overview"] = on
+            st.rev += 1
+        name = _name(st, cid) or f"car {cid}"
+        if on:
+            st.record(req.account, "live-overview-enabled", f"live-link:{cid}",
+                      f"Turned the live stream on on the Overview of {name}: about every 5 s.")
+        else:
+            st.record(req.account, "live-overview-disabled", f"live-link:{cid}",
+                      f"Turned the live stream off on the Overview of {name}.")
     return view(req)
 
 

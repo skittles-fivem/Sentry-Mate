@@ -7,7 +7,9 @@ same file is in both repos (`SMO/HANDOFF-live-stream.md`, `Sentry-Mate/docs/hand
 
 The Stream Deck keys lagged about a minute behind the car, because they read Sentry Mate's Now, which is built from
 SMO's minute-long logs. Now the SMO streams the CAN frames those keys read, as it sees them, and Sentry Mate keeps
-them in **RAM only**. They are never stored, never in the Now or the history, and the logs upload as before.
+them in **RAM only**. They are never stored and never in the history, and the logs upload as before. The car's
+Overview shows them over its Now when an admin opts the car in (the **Show on the Overview** switch under the Live
+stream switch): shown, never stored, falling back to the stored values 10 s after the last frame.
 
 - **SMO** (`log/LiveFeed.kt`): every **Sentry Mate** upload server also gets the live stream, with its own address,
   certificate pin and upload token, whenever the car's Live stream switch is on in Sentry Mate (`404 live_off` while

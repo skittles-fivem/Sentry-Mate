@@ -19,9 +19,11 @@ from __future__ import annotations
 from .util import DAY, h01
 
 SITES = {"teslamate": "TeslaMate", "teslafi": "TeslaFi"}
-SHORT = {"smo": "SMO", "tesla_api": "the Tesla API", "teslafi_api": "TeslaFi", "teslamate_local": "local TeslaMate"}
+SHORT = {"smo": "SMO", "tesla_api": "the Tesla API", "teslafi_api": "TeslaFi", "teslamate_local": "local TeslaMate",
+         "smo_live": "the live stream"}
+# (`smo_live`: the car's live stream, on its Overview's Now only: shown, never stored, so never a row's source)
 LABEL = {"smo": "Data from SMO", "tesla_api": "Data from the Tesla API", "teslafi_api": "Data from TeslaFi",
-         "teslamate_local": "Data from local TeslaMate"}
+         "teslamate_local": "Data from local TeslaMate", "smo_live": "Live stream from the car"}
 
 # the live inputs, highest priority first unless a car chooses its own order (`source_order` in its settings): where
 # two inputs both give a value at a time, the first one's is kept, and lists of origins follow the order

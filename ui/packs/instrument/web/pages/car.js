@@ -1,6 +1,9 @@
 // Car overview (/cars/{car}): what the car is doing now, why it is awake, and the chosen period at a
 // glance (default the last 24 hours). Live values come from GET /cars/{car}/now and then from the live
-// event stream (`now` events, merged field by field); every value carries its own time. The period part
+// event stream (`now` events, merged field by field); every value carries its own time. A car whose Overview shows
+// its CAN Bridge's live stream (`now.live`, an admin's switch) has a pill on the Now: green "Live · 4 s ago" while
+// frames come, amber "Live stream stopped ... · showing Tesla API / logs" after (live-now.js), and each value the
+// stream sent says "Live stream". The period part
 // (figures, battery chart, charging chart, activity strip) reloads when a drive, charge or parked spell
 // starts or ends (`rows` events).
 
@@ -11,7 +14,7 @@ import { format, getUnits, onUnitsChange, unitLabel, convert, rangeLabel } from 
 import { formatTime, formatDate, formatDateTime, zoneName, buckets } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
-import { pageHead, panel, panelLink, metric, kv, csvButton } from '../core/page.js';
+import { pageHead, panel, panelLink, metric, kv, csvButton, pill } from '../core/page.js';
 import { statePill, stateLabel, ago, agoEl, when, dur, val } from '../core/fmt.js';
 import { timelineRow } from './timeline.js';
 import { createMap, carMarker, addRoute, padClear, mapFallback } from '../core/map.js';
@@ -34,6 +37,7 @@ import { setpointOf } from './car-vehicle-math.js';
 import { wallNowBlock } from './wall-connector-live.js';
 import { bannerWords } from './health-test-words.js';
 import { historyRows, trailDriveId } from './provisional.js';
+import { livePill, liveNote } from './live-now.js';
 
 export const id = 'car';
 export const css = true;
@@ -113,6 +117,10 @@ const at = (x) => (x && typeof x === 'object' && 'at_ms' in x ? x.at_ms : null);
 const SHOW_VIA = false;
 function via(pair) {
   const s = pair && typeof pair === 'object' ? pair.sources?.[0] : null;
+  // a value of the car's live stream always says so: it is shown, never stored, and goes back to the logs' value
+  if (s?.kind === 'smo_live') {
+    return h('span', { class: 'src-via src-via--live', title: s.label || 'Live stream from the car' }, h('i', { class: 'src-m src-m--smo_live', 'aria-hidden': 'true' }), h('span', null, 'Live stream'));
+  }
   if (!s || s.kind === 'smo' || !SHOW_VIA) return null;
   return h('span', { class: 'src-via', title: s.label || 'Data from the Tesla API' }, h('i', { class: `src-m src-m--${s.kind}`, 'aria-hidden': 'true' }), h('span', null, s.kind === 'tesla_api' ? 'API' : s.kind === 'teslafi_api' ? 'TeslaFi' : s.kind === 'teslamate_local' ? 'TeslaMate' : s.label || s.kind));
 }
@@ -281,7 +289,10 @@ export async function mount(ctx) {
     // TeslaFi's data is stamped with TeslaFi's own time: old while the connection works means TeslaFi has had nothing
     // new from the car (its problem) or its times are read in the wrong zone (the account's setting)
     const dn = dataNote(ins, now.state, ctx.api.now());
+    // the car's live stream on its Overview: live, or stopped and what is shown instead (null: not shown here)
+    const lp = livePill(now.live, ctx.api.now(), ins);
     redraw(inputsSlot,
+      lp ? h('span', { class: 'now-live', role: 'status', dataset: { state: lp.state }, title: lp.title }, pill(lp.text, { tone: lp.tone })) : null,
       ins.length ? inputsLine(ins, ago) : h('span', { class: 'src-inputs' }, h('span', { class: 'src-inputs-label' }, 'Live inputs'), h('span', { class: 'faint' }, 'none: no SMO log and no Tesla API reading yet')),
       ctx.admin ? panelLink(`${state.buildUrl('settings-cars', { car: cid })}#data-sources`, 'Change order', { class: 'panel-link now-inputs-order', title: 'Which input wins when two cover the same time: Settings: Cars, Data sources' }) : null,
       api ? h('span', { class: 'now-inputs-key' }, 'A value marked ', h('span', { class: 'src-via' }, h('i', { class: 'src-m src-m--tesla_api' }), h('span', null, 'API')), ' came from the Tesla API; the rest from SMO.') : null,
@@ -575,6 +586,8 @@ export async function mount(ctx) {
       ? [srcShort, sw.version_since_ms ? `since ${formatDate(sw.version_since_ms, tz, { weekday: false })}` : null].filter(Boolean).join(', ')
       : 'not on the CAN bus; TeslaMate, TeslaFi, the Tesla API, an import or you can give it (Software)';
     const speedV = val(n.speed_kph), powerV = val(n.power_kw);
+    // while the car's live stream is over the Now: the note says so instead of how long the logs take
+    const liveNow = liveNote(n.live, ctx.api.now());
     // while driving: the cruise / Autopilot set speed and the speed limit the car knows, beside the speed. These and
     // the drive units' power show only while driving and only as their own reading from about SMO's newest value
     // (within LIVE_MS, as the Stream Deck's): the Now keeps the last drive's when the car stops sending them (SNA or
@@ -608,10 +621,10 @@ export async function mount(ctx) {
           h('a', { class: 'link', href: `${ctx.link('software')}#firmware-history`, title: 'Every fingerprint each module has had, with the version it came with, over time' }, 'History')), { icon: 'chip' }],
         sw.changed_since_ms ? ['Software changed', h('span', { class: 'warn' }, `since ${when(sw.changed_since_ms, tz)}`), { icon: 'info', cover: 'summary.flag.software_update', title: "The car's module builds changed; the version text is not known yet." }]
           : ['Software changed', h('span', { class: 'faint' }, 'no change seen'), { icon: 'info', cover: 'summary.flag.software_update', title: "Shows when the car's module builds change after an update." }],
-        n.at_ms == null ? null : ['Newest value', agoEl(n.at_ms, tz), { icon: 'live', cover: ['nr.dash.last-update', 'summary.data.live_push'], title: `Recorded ${formatDateTime(n.at_ms, tz)}. Logs arrive about ${n.delay_s ? Math.round(n.delay_s / 60) || 1 : 1} min after the car records them; this page updates by itself.` }],
+        n.at_ms == null ? null : ['Newest value', agoEl(n.at_ms, tz), { icon: 'live', cover: ['nr.dash.last-update', 'summary.data.live_push'], title: `Recorded ${formatDateTime(n.at_ms, tz)}. ${liveNow ? `From the car's live stream, about every ${n.live.every_s || 5} s` : `Logs arrive about ${n.delay_s ? Math.round(n.delay_s / 60) || 1 : 1} min after the car records them`}; this page updates by itself.` }],
         n.received_ms == null ? null : ['Log received', agoEl(n.received_ms, tz), { icon: 'upload' }],
       ]),
-      h('p', { class: 'note' }, `Logs arrive about ${n.delay_s ? (n.delay_s < 120 ? `${Math.round(n.delay_s)} s` : dur(n.delay_s * 1000)) : '75 s'} after the car records them, and this page updates by itself; a value older than that shows its own age. `,
+      h('p', { class: 'note', dataset: { live: liveNow ? 'live' : null } }, liveNow || `Logs arrive about ${n.delay_s ? (n.delay_s < 120 ? `${Math.round(n.delay_s)} s` : dur(n.delay_s * 1000)) : '75 s'} after the car records them, and this page updates by itself; a value older than that shows its own age. `,
         h('a', { class: 'link', href: ctx.link('health'), cover: 'summary.data.prefs_snapshot' }, 'Every signal'), ` · values in your units (${unitLabel('distance')}, ${unitLabel('temperature')}, ${unitLabel('pressure')}); they change at once when you change your units.`));
 
     // why the car is awake
@@ -1035,5 +1048,8 @@ export async function mount(ctx) {
     rowsT = setTimeout(() => afterScroll(() => { rowsT = 0; if (ctx.alive()) { paintWindow().catch(() => {}); paintToday(); } }), 1500);
   });
   ctx.onCleanup(() => { clearTimeout(pend); clearTimeout(rowsT); });
+  // the live stream's pill counts its age each second, and turns amber by itself when frames stop (the server's
+  // "stopped" Now follows); only the inputs line is drawn again, and only while the Overview shows the stream
+  ctx.every(1000, () => { if (now?.live && !document.hidden) paintInputs(); });
   ctx.onCleanup(onUnitsChange(() => { paintGauge(); paintPlace(); paintLive(); paintWindow().catch(() => {}); }));
 }

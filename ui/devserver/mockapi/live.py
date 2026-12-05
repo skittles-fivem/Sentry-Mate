@@ -232,6 +232,9 @@ def now_object(app, car_id, t):
     # in the car's input order (`source_order`), highest priority first
     inputs.sort(key=S.rank(S.order_of(app.store, car_id)))
     obj["inputs"] = inputs
+    # the car's live stream over it while its Overview shows it (`live`: null otherwise), as the server's shown_view
+    from .resources import live_links
+    live_links.overlay(app, car_id, t, obj)
     obj["off_can"] = offcan.off_can(app, car_id, t, obj)
     # the Wall Connector this car charges at now (the connector's own reading), else null
     from .resources import wall_connector

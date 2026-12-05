@@ -34,7 +34,7 @@ import { healthTestCard } from './battery-health-test.js';
 import { packCard } from './battery-pack.js';
 const CL_IDLE = 'Point at the chart for the values at a time.';
 const LIFE_KINDS = ['smo', 'tesla_api', 'teslafi_api', 'teslamate_local', 'import'];
-const LIFE_WORDS = { smo: 'SMO', tesla_api: 'the Tesla API', teslafi_api: 'TeslaFi', teslamate_local: 'local TeslaMate', import: 'imported history' };
+const LIFE_WORDS = { smo: 'SMO', smo_live: 'the live stream', tesla_api: 'the Tesla API', teslafi_api: 'TeslaFi', teslamate_local: 'local TeslaMate', import: 'imported history' };
 
 export const id = 'battery';
 export const css = true;
