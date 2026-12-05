@@ -185,6 +185,8 @@ class Pictures(ServerCase):
         self.assertEqual(self.version("c1"), v, "nothing was kept")
         st, hd, raw = self.put("c1", v, tables + sof(1000, 2000) + scan + b"\xff\xd9")
         self.assertEqual(st, 200)
+        # clean up: c1 has no picture again, as the other tests of this class expect
+        self.c.json("DELETE", f"/api/v1/cars/c1/picture?version={self.version('c1')}")
 
     def test_over_one_mib_413(self):
         # (a body of 1 MiB and a byte is refused by its Content-Length alone, before any of it is read)
@@ -231,8 +233,9 @@ class Pictures(ServerCase):
         kind, w, h, out = P.clean(b"\xff\xd8" + seg(0xE0, jfif) + seg(0xEE, adobe) + body)
         self.assertEqual((kind, w, h), ("jpeg", 390, 844))
         self.assertNotIn(b"made-up", out)
-        self.assertEqual(out[2:22], b"\xff\xe0\x00\x10JFIF\0\x01\x02\x01\0\x48\0\x48\0\0")
-        self.assertEqual(out[22:38], b"\xff\xee\x00\x0eAdobe\0\x64\0\0\0\0\x01")
+        # (the kept JFIF segment is 18 bytes: its marker, length 16 and the fixed 14 with no thumbnail)
+        self.assertEqual(out[2:20], b"\xff\xe0\x00\x10JFIF\0\x01\x02\x01\0\x48\0\x48\0\0")
+        self.assertEqual(out[20:36], b"\xff\xee\x00\x0eAdobe\0\x64\0\0\0\0\x01")
         self.assertEqual(P.clean(out)[3], out, "cleaning a clean file changes nothing")
         # a JFIF segment too short for its fixed part, and an Adobe one too short for its twelve, are dropped
         kind, w, h, out = P.clean(b"\xff\xd8" + seg(0xE0, jfif[:12]) + seg(0xEE, adobe[:8]) + body)
