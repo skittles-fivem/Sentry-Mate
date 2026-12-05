@@ -189,6 +189,9 @@ pub struct Running {
     pub started_ms: u64,
 }
 
+/// What a waiting action's detail ends with (see [`Shared::waiting`]).
+pub const WAITING: &str = " (waiting its turn)";
+
 #[derive(Debug, Default, Clone)]
 pub struct ActionStats {
     pub started: u64,
@@ -448,6 +451,25 @@ impl Shared {
         id
     }
 
+    /// The action waits its turn (an import behind the one running): it is listed as waiting, not as running.
+    pub fn waiting(&mut self, id: u64) {
+        if let Some(r) = self.running.get_mut(&id)
+            && !r.detail.ends_with(WAITING)
+        {
+            r.detail.push_str(WAITING);
+        }
+    }
+
+    /// The action got its turn: no longer waiting, and its time counts from now (not from when it was picked).
+    pub fn began(&mut self, id: u64) {
+        if let Some(r) = self.running.get_mut(&id) {
+            if let Some(d) = r.detail.strip_suffix(WAITING) {
+                r.detail = d.to_string();
+            }
+            r.started_ms = now_ms();
+        }
+    }
+
     /// An action ended: `ok`, `refused:<code>` (the server said no, as it may) or `stopped` (the run ended first), or
     /// anything else (a failure).
     pub fn end(&mut self, id: u64, outcome: &str) {
@@ -609,6 +631,25 @@ mod tests {
         assert_eq!(excused_span(&r, &rules, 90_000, 125_000, 200_000), Some(0));
         let late = [restart(3_700_000, 30_000)];
         assert_eq!(excused_span(&late, &rules, 100_000, 125_000, 3_750_000), None);
+    }
+
+    #[test]
+    fn an_action_waiting_its_turn_is_listed_as_waiting_and_timed_from_when_it_began() {
+        let mut sh = Shared::default();
+        let id = sh.begin("import_can", "c1".into());
+        sh.running.get_mut(&id).unwrap().started_ms = 1_000;
+        sh.waiting(id);
+        sh.waiting(id);
+        assert!(sh.running_names()[0].contains("c1 (waiting its turn) ("), "{:?}", sh.running_names());
+        assert_eq!(sh.running_names()[0].matches("waiting").count(), 1);
+        sh.began(id);
+        let r = &sh.running[&id];
+        assert_eq!(r.detail, "c1");
+        assert!(r.started_ms > 1_000);
+        assert!(!sh.running_names()[0].contains("waiting"));
+        // its duration is the time it ran, not the time it waited
+        sh.end(id, "ok");
+        assert!(sh.actions["import_can"].max_ms < 60_000, "{}", sh.actions["import_can"].max_ms);
     }
 
     #[test]

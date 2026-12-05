@@ -125,7 +125,7 @@ async fn act(c: Arc<Chaos>, name: &'static str, arg: u64, stop: Stop) {
     let id = with(&c.s, |sh| sh.begin(name, car.clone()));
     let outcome = match tokio::time::timeout(
         c.follow_limit.max(Duration::from_secs(3600)) + Duration::from_secs(600),
-        one(&c, name, &car, &mut rng, stop),
+        one(&c, id, name, &car, &mut rng, stop),
     )
     .await
     {
@@ -145,7 +145,7 @@ fn outcome(r: &crate::http::Resp) -> String {
     }
 }
 
-async fn one(c: &Chaos, name: &str, car: &str, rng: &mut Rng, mut stop: Stop) -> Result<String, String> {
+async fn one(c: &Chaos, id: u64, name: &str, car: &str, rng: &mut Rng, mut stop: Stop) -> Result<String, String> {
     let w = &*c.web;
     let pw = w.password().to_string();
     let net = |e: String| format!("unreachable: {}", e.chars().take(80).collect::<String>());
@@ -231,7 +231,9 @@ async fn one(c: &Chaos, name: &str, car: &str, rng: &mut Rng, mut stop: Stop) ->
             patch_versioned(w, "/api/v1/settings", json!({ "default_time_zone": z })).await.map_err(net)?
         }
         "import_teslamate" | "import_teslafi" | "import_can" => {
-            // (waits its turn: one import at a time; refused only after half an hour of waiting)
+            // (waits its turn: one import at a time; refused only after half an hour of waiting. Listed as waiting
+            // meanwhile, and timed from when it began)
+            with(&c.s, |sh| sh.waiting(id));
             let _one = tokio::select! {
                 g = tokio::time::timeout(Duration::from_secs(1800), c.import_busy.lock()) => match g {
                     Ok(g) => g,
@@ -239,6 +241,7 @@ async fn one(c: &Chaos, name: &str, car: &str, rng: &mut Rng, mut stop: Stop) ->
                 },
                 _ = stop.changed() => return Ok("stopped:waiting for its turn".into()),
             };
+            with(&c.s, |sh| sh.began(id));
             import(c, name, car, rng, &mut stop).await?
         }
         "storage_compact" => outcome(&w.send("POST", "/api/v1/system/storage/compact", json!({})).await.map_err(net)?),
