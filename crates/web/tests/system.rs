@@ -406,6 +406,7 @@ async fn health_storage_and_the_servers_figures() {
             "arenas_max",
             "last_trim_ms",
             "last_trim_released_bytes",
+            "last_trim_took_ms",
             "trims",
         ],
     );

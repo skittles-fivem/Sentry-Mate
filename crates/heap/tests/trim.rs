@@ -48,7 +48,7 @@ fn a_trim_pass_gives_back_memory_freed_on_many_threads() {
     assert!(released >= 150 * MB, "most of the 200 MB given back: {released} bytes; {before:?} -> {after:?}");
     assert!(after.resident_bytes.unwrap() + 150 * MB <= resident, "{before:?} -> {after:?}");
     assert_eq!(after.last_trim_released_bytes, Some(released));
-    assert!(after.last_trim_ms.is_some() && after.trims == 1);
+    assert!(after.last_trim_ms.is_some() && after.last_trim_took_ms.is_some() && after.trims == Some(1));
     // and the next look leaves it alone: the freed pages are not in RAM any more
     assert_eq!(heap::trim_pass(false), None, "{after:?}");
     drop(pins);
