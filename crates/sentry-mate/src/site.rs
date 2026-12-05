@@ -109,13 +109,15 @@ impl EngineRun {
     /// wait is in short steps, so a stop left part way (a stop signal meanwhile) holds nothing for longer than one.
     pub async fn stop(&mut self, wait: Duration) -> Option<Lingering> {
         let until = tokio::time::Instant::now() + wait;
-        // a compaction pass ends at its next unit (a few seconds at most), before the data folder may change
-        let e = self.engine.clone();
-        let _ = tokio::task::spawn_blocking(move || e.compact_stop()).await;
+        // a compaction pass is told to end at its next unit, and not waited for here: it may be waiting for the write
+        // gate, which the server's own stop paused. Its thread holds one of the engine's writers, so it is waited for
+        // below with the others, within `wait`, and one still running then is said to linger like them (it still
+        // writes the data folder: nothing may switch that folder under it)
+        self.engine.compact_stop_soon();
         // a full rebuild's worker outlives the runtime: told first, so it leaves its run for the next start rather
         // than go on with a runtime that no longer answers it; the threads that write the data folder by themselves
-        // (the full rebuild's worker, the pack's day readings, the long periods worked out ahead) outlive it too:
-        // they end at their next step, waited for before the data folder may change
+        // (the full rebuild's worker, the pack's day readings, the long periods worked out ahead, a compaction pass)
+        // outlive it too: they end at their next step, waited for before the data folder may change
         self.engine.stopping();
         let mut ended = writers_end(&self.engine, until).await;
         // the runtime's own work under way ends on a thread of its own (a wait given up holds nothing): waited for as

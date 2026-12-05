@@ -3418,6 +3418,90 @@ mod tests {
         drop(held);
     }
 
+    /// A compaction step that packs a unit after another until its turn says stop, and says when it began and how it
+    /// ended.
+    struct Endless {
+        dir: PathBuf,
+        began: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+        ended: std::sync::Mutex<std::sync::mpsc::Sender<bool>>,
+    }
+
+    impl engine::compact::Step for Endless {
+        fn name(&self) -> &'static str {
+            "endless"
+        }
+
+        fn dir(&self) -> PathBuf {
+            self.dir.clone()
+        }
+
+        fn pending(&self) -> u64 {
+            1_000_000
+        }
+
+        fn run(&self, next: &dyn Fn() -> bool, done: &dyn Fn()) -> engine::compact::StepDone {
+            let _ = self.began.lock().unwrap().send(());
+            let mut units = 0;
+            loop {
+                std::thread::sleep(Duration::from_millis(20));
+                units += 1;
+                done();
+                if next() {
+                    let _ = self.ended.lock().unwrap().send(true);
+                    return engine::compact::StepDone { units, stopped: true, problems: Vec::new() };
+                }
+            }
+        }
+    }
+
+    /// A stop signal while a compaction pass runs: the stop pauses the data folder's write gate before it stops the
+    /// history, and the pass waiting for that gate at its next unit ends at once, so the server says it stops within
+    /// the engine's stop wait (not after the pass's whole wait for the gate), with none of the engine's threads left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_signal_during_a_compaction_pass_stops_within_the_engines_stop_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctl, d, k) = new_server(dir.path());
+        let theirs = d.join("web").join("endless");
+        std::fs::create_dir_all(&theirs).unwrap();
+        let net = Net { bind: "127.0.0.1".into(), upload: 0, web: 0 };
+        let env = MoveEnv::default();
+        let serving = serve(&d, &k, &net, &[], &env, accounts::Hashing::FAST_FOR_TESTS, &ctl);
+        tokio::pin!(serving);
+        let (began_tx, began) = std::sync::mpsc::channel();
+        let (ended_tx, ended) = std::sync::mpsc::channel();
+        let engine = tokio::select! {
+            r = &mut serving => panic!("the server ended: {r:?}"),
+            engine = async {
+                let (engine, _) = first_start(&ctl).await;
+                writers_idle(&engine).await;
+                engine.compact_step(Arc::new(Endless {
+                    dir: theirs.clone(),
+                    began: std::sync::Mutex::new(began_tx),
+                    ended: std::sync::Mutex::new(ended_tx),
+                }));
+                engine.compact_start(false).unwrap();
+                for _ in 0..1200 {
+                    if began.try_recv().is_ok() {
+                        // a few of its units, each taking the gate again
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        return engine;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                panic!("the compaction step never began");
+            } => engine,
+        };
+        let t = std::time::Instant::now();
+        ctl.stop.send_replace(true);
+        let r = tokio::time::timeout(Duration::from_secs(60), &mut serving).await;
+        let Ok(r) = r else { panic!("the server still ran 60 s after the stop signal") };
+        r.unwrap();
+        let took = t.elapsed();
+        assert!(took < site::ENGINE_STOP + Duration::from_secs(1), "the server stopped {took:?} after the signal");
+        assert_eq!(ended.try_recv(), Ok(true), "the compaction step was not told to stop");
+        assert_eq!(engine.writers_running(), 0, "the engine's background threads still ran after the stop");
+    }
+
     /// The data moves away while the engine's own work that writes the data folder (a full rebuild's worker, held here)
     /// still runs: the web port goes on answering while the move waits for it, the move is told this server stopped
     /// only once it ended, and a stop signal then ends the server within seconds.

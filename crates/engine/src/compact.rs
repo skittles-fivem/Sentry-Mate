@@ -36,6 +36,9 @@ pub const AUTO_RETRY: Duration = Duration::from_secs(10 * 60);
 const DAYS_A_TURN: usize = 16;
 /// How long a unit waits for the write gate (an export's snapshot holds it for a moment).
 const GATE_WAIT: Duration = Duration::from_secs(30);
+/// The wait for the write gate goes in steps this long, a stop looked at after each: a stop that paused the gate
+/// itself (the server's, a restart's) ends the pass at once rather than after [`GATE_WAIT`].
+const GATE_STEP: Duration = Duration::from_millis(100);
 /// A pass that finished no unit for this long says it is stalled (a unit is seconds; the gate waits 30 s at most).
 pub const STALL_AFTER: Duration = Duration::from_secs(120);
 /// The steps of a pass, in order.
@@ -219,10 +222,15 @@ struct Turns<'a> {
 }
 
 impl Turns<'_> {
+    /// Whether a stop was asked for (the caller's, [`Engine::compact_stop`], or the engine stopping).
+    fn stop_asked(&self) -> bool {
+        (self.stop)() || self.e.inner.compact_stop.load(Ordering::SeqCst) || self.e.is_stopping()
+    }
+
     /// Whether to stop. Otherwise the gate is held again when this returns.
     fn next(&self) -> bool {
         *self.pass.borrow_mut() = None;
-        if (self.stop)() || self.e.inner.compact_stop.load(Ordering::SeqCst) || self.e.is_stopping() {
+        if self.stop_asked() {
             return true;
         }
         if self.polite {
@@ -234,16 +242,21 @@ impl Turns<'_> {
             std::thread::sleep((worked * 2).min(Duration::from_secs(2)));
         }
         *self.worked_since.borrow_mut() = Instant::now();
-        match &self.gate {
-            Some(g) => match g.enter(GATE_WAIT) {
+        let Some(g) = &self.gate else { return false };
+        // in short steps, a stop looked at after each: the server's stop pauses the gate before it stops the pass
+        let until = Instant::now() + GATE_WAIT;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match g.enter(left.min(GATE_STEP)) {
                 Ok(p) => {
                     *self.pass.borrow_mut() = Some(p);
-                    false
+                    return false;
                 }
-                // a pause that lasts, or the folder is closed to writes: another time
-                Err(gate::Refused::Busy | gate::Refused::Closed(_) | gate::Refused::Io(_)) => true,
-            },
-            None => false,
+                // a pause still on: looked at again, until it lasted the whole wait
+                Err(gate::Refused::Busy) if !left.is_zero() && !self.stop_asked() => {}
+                // a pause that lasts, a stop, or the folder is closed to writes: another time
+                Err(gate::Refused::Busy | gate::Refused::Closed(_) | gate::Refused::Io(_)) => return true,
+            }
         }
     }
 }
@@ -587,10 +600,16 @@ impl Engine {
         });
     }
 
+    /// Tells a pass under way to stop at its next unit, without waiting for it: its thread holds a writer, so a stop
+    /// that waits for the engine's writers ([`Engine::stop_writers`]) waits for it, and says when it still ran.
+    pub fn compact_stop_soon(&self) {
+        self.inner.compact_stop.store(true, Ordering::SeqCst);
+    }
+
     /// Stops a pass under way (at its next unit) and waits for it: before the data folder is switched or the server
     /// stops.
     pub fn compact_stop(&self) {
-        self.inner.compact_stop.store(true, Ordering::SeqCst);
+        self.compact_stop_soon();
         let t = lock(&self.inner.compaction).thread.take();
         if let Some(t) = t {
             let _ = t.join();
@@ -939,6 +958,86 @@ mod tests {
         assert_eq!(c.status, Status::Failed);
         assert_eq!(c.error.as_deref(), Some("web/imports/im1/backup.pack: block 3 doesn't open"));
         assert_eq!(c.last_saved_bytes, Some(0));
+    }
+
+    /// A step of another part of the server that parks in its first unit until let go, then asks for its next turn
+    /// and says what the turn answered.
+    struct Parked {
+        dir: std::path::PathBuf,
+        parked: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+        go: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        answered: std::sync::Mutex<std::sync::mpsc::Sender<bool>>,
+    }
+
+    impl Step for Parked {
+        fn name(&self) -> &'static str {
+            "parked"
+        }
+
+        fn dir(&self) -> std::path::PathBuf {
+            self.dir.clone()
+        }
+
+        fn pending(&self) -> u64 {
+            1
+        }
+
+        fn run(&self, next: &dyn Fn() -> bool, done: &dyn Fn()) -> StepDone {
+            self.parked.lock().unwrap().send(()).unwrap();
+            let _ = self.go.lock().unwrap().recv();
+            done();
+            let stop = next();
+            let _ = self.answered.lock().unwrap().send(stop);
+            StepDone { units: 1, stopped: stop, problems: Vec::new() }
+        }
+    }
+
+    /// The server's stop pauses the data folder's write gate, then stops the pass: a pass waiting for the gate at its
+    /// next unit sees the stop within a step of its wait, rather than once the whole wait for the gate is over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_ends_a_pass_waiting_for_a_write_gate_the_stop_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        let theirs = data.join("web").join("parked");
+        std::fs::create_dir_all(&theirs).unwrap();
+        let (v, _) = vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let e = open(&data, &Arc::new(v));
+        let (parked_tx, parked) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel();
+        let (answered_tx, answered) = std::sync::mpsc::channel();
+        e.compact_step(Arc::new(Parked {
+            dir: theirs,
+            parked: std::sync::Mutex::new(parked_tx),
+            go: std::sync::Mutex::new(go_rx),
+            answered: std::sync::Mutex::new(answered_tx),
+        }));
+        e.start().unwrap();
+        e.compact_start(false).unwrap();
+        parked.recv_timeout(Duration::from_secs(60)).expect("the step never ran");
+        // the gate paused with handles of its own, as the server's stop does: it waits for the step's unit to let go
+        let (paused_tx, paused) = std::sync::mpsc::channel();
+        let (unpause, unpause_rx) = std::sync::mpsc::channel::<()>();
+        let d = data.clone();
+        let pauser = std::thread::spawn(move || {
+            let pause = gate::Gate::open(&d).unwrap().pause(Duration::from_secs(10)).unwrap();
+            paused_tx.send(()).unwrap();
+            let _ = unpause_rx.recv();
+            drop(pause);
+        });
+        go.send(()).unwrap();
+        paused.recv_timeout(Duration::from_secs(10)).expect("the gate never paused");
+        // the step's next turn now waits for the paused gate
+        std::thread::sleep(Duration::from_millis(300));
+        let t = Instant::now();
+        let e2 = e.clone();
+        tokio::task::spawn_blocking(move || e2.compact_stop()).await.unwrap();
+        let took = t.elapsed();
+        unpause.send(()).unwrap();
+        pauser.join().unwrap();
+        assert!(took < Duration::from_secs(2), "the stop waited {took:?} for the pass");
+        assert_eq!(answered.recv_timeout(Duration::from_secs(1)), Ok(true), "the turn didn't say stop");
+        assert_ne!(e.compaction().status, Status::Running);
+        assert!(lock(&e.inner.compaction).gave_way, "the pass didn't say it stopped");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
