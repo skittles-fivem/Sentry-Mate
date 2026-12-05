@@ -32,6 +32,9 @@ pub struct Mark {
     /// The log's name.
     pub what: String,
     pub stall: Option<usize>,
+    /// When the live stream showed it (page marks only): a page stall is counted from here, so a log the stream
+    /// was late with is the data stall's, not the page's too.
+    pub streamed_ms: Option<u64>,
 }
 
 /// A car's upload under way: the log, since when, the tries and the last answer.
@@ -245,7 +248,7 @@ impl Shared {
     pub fn mark(&mut self, car: &str, target_ms: u64, due_ms: u64, what: String) {
         let Some(t) = self.cars.get_mut(car) else { return };
         t.due += 1;
-        let m = Mark { target_ms, due_ms, accepted_ms: None, what, stall: None };
+        let m = Mark { target_ms, due_ms, accepted_ms: None, what, stall: None, streamed_ms: None };
         if t.page {
             if t.page_marks.len() >= MARKS_KEEP {
                 t.page_marks.pop_front();
@@ -298,6 +301,9 @@ impl Shared {
             return;
         }
         t.smo_at_ms = smo_at;
+        for m in t.page_marks.iter_mut().filter(|m| m.target_ms <= smo_at && m.streamed_ms.is_none()) {
+            m.streamed_ms = Some(now);
+        }
         let mut ended_stall = None;
         while t.marks.front().is_some_and(|m| m.target_ms <= smo_at) {
             let Some(m) = t.marks.pop_front() else { break };

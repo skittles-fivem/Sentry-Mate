@@ -111,6 +111,7 @@ impl Uploader {
             if stopped(stop) {
                 return Err("stopped".into());
             }
+            seen(SENT);
             let r = self.put(token, name, bytes, offset, &sha).await;
             let wait = match r {
                 Ok(r) if r.ok() => {
@@ -164,6 +165,9 @@ impl Uploader {
         }
     }
 }
+
+/// What `seen` is told as a try is sent (its answer follows).
+pub const SENT: &str = "sent, no answer yet";
 
 fn count(s: &S, what: &str) {
     with(s, |sh| *sh.upload_errors.entry(what.to_string()).or_default() += 1);
@@ -345,7 +349,9 @@ pub async fn run(mut b: Bridge, s: S, mut stop: Stop, live_from_ms: u64) {
             }
             with(&s2, |sh| {
                 if let Some(u) = sh.cars.get_mut(&car).and_then(|t| t.uploading.as_mut()) {
-                    u.tries += 1;
+                    if what == SENT {
+                        u.tries += 1;
+                    }
                     u.last = what.to_string();
                 }
             });

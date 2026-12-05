@@ -190,7 +190,7 @@ pub async fn stalls(c: Arc<Capture>, mut stop: Stop) {
                 if let Some(m) = t.page_marks.front_mut()
                     && m.stall.is_none()
                     && now.saturating_sub(m.due_ms) > threshold + PAGE_SLACK_MS
-                    && t.smo_at_ms >= m.target_ms
+                    && m.streamed_ms.is_some_and(|at| now.saturating_sub(at) > threshold + PAGE_SLACK_MS)
                 {
                     new.push((id.clone(), "page", m.what.clone(), m.target_ms, m.due_ms, m.accepted_ms));
                     m.stall = Some(usize::MAX);
