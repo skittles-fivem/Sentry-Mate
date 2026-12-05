@@ -1843,50 +1843,49 @@ impl Engine {
         // a drive or charge that was already there (seen first by one input, then by the other, or by a late log)
         // keeps its id, so what points at it (purpose, notes, costs) stays with it
         let in_window = |s: u64| s >= from && s < to;
-        // (except one made while live logs that may move its start waited, one of which was worked on since, its window
-        // not rebuilt before this: the ids come out as one hold over all those logs gives them,
-        // [`crate::lane::IdsGivingWay`])
+        // (except one made while live logs that may move its start waited, one of which was worked on since and may
+        // have moved it, its window not rebuilt before this: the ids come out as one hold over all those logs gives
+        // them, [`crate::lane::IdsGivingWay`])
         let giving_way = self.ids_giving_way(car)?;
         let stored_drives: Vec<(u64, u64, u64)> = all_rows::<Drive>(db, car, from, to, Some(Source::Live))?
             .into_iter()
             .filter(|d| in_window(d.start_ms))
             .map(|d| (d.id, d.start_ms, d.end_ms))
             .collect();
-        let old_drives: Vec<(u64, u64, u64)> =
-            stored_drives.iter().copied().filter(|d| !giving_way.drives.contains(&d.0)).collect();
         let spans: Vec<(u64, u64)> = t.drives.iter().map(|d| (d.start_ms, d.end_ms)).collect();
         let ids: Vec<u64> = t.drives.iter().map(|d| d.id).collect();
-        for (d, id) in t.drives.iter_mut().zip(carry_ids(&old_drives, &ids, &spans)) {
-            d.id = id;
+        let drives_carried = crate::lane::carry_unsettled(&stored_drives, &giving_way.drives, &ids, &spans);
+        for (d, id) in t.drives.iter_mut().zip(&drives_carried.ids) {
+            d.id = *id;
         }
         let stored_charges: Vec<(u64, u64, u64)> = all_rows::<Charge>(db, car, from, to, Some(Source::Live))?
             .into_iter()
             .filter(|c| in_window(c.start_ms))
             .map(|c| (c.id, c.start_ms, c.end_ms))
             .collect();
-        let old_charges: Vec<(u64, u64, u64)> =
-            stored_charges.iter().copied().filter(|c| !giving_way.charges.contains(&c.0)).collect();
         let spans: Vec<(u64, u64)> = t.charges.iter().map(|c| (c.start_ms, c.end_ms)).collect();
         let new_ids: Vec<u64> = t.charges.iter().map(|c| c.id).collect();
-        let carried = carry_ids(&old_charges, &new_ids, &spans);
-        for (c, id) in t.charges.iter_mut().zip(&carried) {
+        let charges_carried = crate::lane::carry_unsettled(&stored_charges, &giving_way.charges, &new_ids, &spans);
+        for (c, id) in t.charges.iter_mut().zip(&charges_carried.ids) {
             c.id = *id;
         }
         for (cid, _) in &mut t.charge_points {
             if let Some(i) = new_ids.iter().position(|x| x == cid) {
-                *cid = carried[i];
+                *cid = charges_carried.ids[i];
             }
         }
         // (the rows made now noted, once written, against the live logs still waiting that may move their start, those
         // taken out no longer: [`crate::lane::WindowRows`])
         let drive_rows = crate::lane::WindowRows {
+            charges: false,
             stored: &stored_drives,
-            kept_from: &old_drives,
+            carried: drives_carried,
             now: t.drives.iter().map(|d| (d.id, d.start_ms, d.end_ms)).collect(),
         };
         let charge_rows = crate::lane::WindowRows {
+            charges: true,
             stored: &stored_charges,
-            kept_from: &old_charges,
+            carried: charges_carried,
             now: t.charges.iter().map(|c| (c.id, c.start_ms, c.end_ms)).collect(),
         };
         let mut drives: Vec<Drive> = t.drives;

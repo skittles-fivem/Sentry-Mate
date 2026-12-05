@@ -179,10 +179,13 @@ pub(crate) struct Lanes {
 /// carried) while logs that may move its start wait ([`Engine::ids_waits_for`]: live ones for the lane, and those a
 /// look will work on), whatever their order of coming, is noted with their names; once one of them is worked on
 /// ([`Engine::ids_log_worked`]), wherever (the lane, the look of a later start, a hold after a failed rebuild), its
-/// window is noted against the row, and while that window is noted dirty a window rebuilt keeps no id of the row: a
-/// run of holds of one log each gives the ids one hold of them all gives (crates/engine/tests/tesla_input.rs,
-/// `logs_worked_newest_first_*`, `logs_that_come_*`, `a_charge_an_older_waiting_log_*`). A log that comes once the row
-/// is made (late) leaves the row its id, as does a row noted for no log.
+/// window is noted against the row, and while that window is noted dirty a window rebuilt keeps no id of the row
+/// whose start now lies at or before that window's end (the log may have moved it; one whose start lies after it
+/// keeps its id: the log did not, [`carry_unsettled`]): a run of holds of one log each gives the ids one hold of them
+/// all gives (crates/engine/tests/tesla_input.rs, `logs_worked_newest_first_*`, `logs_that_come_*`,
+/// `a_charge_an_older_waiting_log_*`). A log that comes once the row is made (late) leaves the row its id, as does a
+/// row noted for no log, also when it is worked on beside a log the row waited for that does not move it
+/// (`a_late_log_worked_beside_an_older_waiting_one_*`).
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 struct Unsettled {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -225,19 +228,56 @@ fn overlaps((a, b): (u64, u64), (x, y): (u64, u64)) -> bool {
     a < y.max(x + 1) && x < b.max(a + 1)
 }
 
-/// The drive and charge ids a window rebuilt now keeps for no row ([`Unsettled`]).
+/// The drive and charge ids a window rebuilt may keep for no row ([`Unsettled`]): each with the latest end of the
+/// spans of the logs it waited for that were worked on and are still noted dirty ([`carry_unsettled`]).
 #[derive(Debug, Default)]
 pub(crate) struct IdsGivingWay {
-    pub(crate) drives: HashSet<u64>,
-    pub(crate) charges: HashSet<u64>,
+    pub(crate) drives: HashMap<u64, u64>,
+    pub(crate) charges: HashMap<u64, u64>,
+}
+
+/// The ids of a window's new rows (`new_ids`, over `new`), carried from the rows `stored` in it
+/// ([`crate::pipeline::carry_ids`]), except a row giving way (`way`, [`IdsGivingWay`]) where the new row it carries to
+/// starts at or before the end of the logs it gave way for: those logs may have moved its start, and it gets the id
+/// one hold of them all gives. One that starts after it keeps its id: those logs lie before its reach (a log of the
+/// day before the row waited for, worked on beside a late log of its start), and it waits again for the logs still
+/// waiting ([`Engine::ids_written`]).
+pub(crate) fn carry_unsettled(
+    stored: &[(u64, u64, u64)],
+    way: &HashMap<u64, u64>,
+    new_ids: &[u64],
+    new: &[(u64, u64)],
+) -> Carried {
+    let all = crate::pipeline::carry_ids(stored, new_ids, new);
+    let mut waits_again: HashSet<u64> =
+        all.iter().zip(new).filter(|(id, (a, _))| way.get(id).is_some_and(|end| a > end)).map(|(id, _)| *id).collect();
+    let kept_from: Vec<(u64, u64, u64)> =
+        stored.iter().copied().filter(|r| !way.contains_key(&r.0) || waits_again.contains(&r.0)).collect();
+    let ids = crate::pipeline::carry_ids(&kept_from, new_ids, new);
+    waits_again.retain(|id| ids.contains(id));
+    Carried { ids, kept_from, waits_again }
+}
+
+/// What [`carry_unsettled`] gives.
+#[derive(Debug)]
+pub(crate) struct Carried {
+    /// The new rows' ids.
+    pub(crate) ids: Vec<u64>,
+    /// The stored rows they could keep ids from.
+    pub(crate) kept_from: Vec<(u64, u64, u64)>,
+    /// Those of them that kept theirs though giving way.
+    pub(crate) waits_again: HashSet<u64>,
 }
 
 /// The rows of one kind (drives or charges) of a window just built ([`Engine::ids_written`]): `(id, start, end)`.
 pub(crate) struct WindowRows<'a> {
+    /// Charges (a charge may be carried back hours, [`Engine::ids_waits_for`]).
+    pub(crate) charges: bool,
     /// Those stored in the window before it.
     pub(crate) stored: &'a [(u64, u64, u64)],
-    /// Those of them whose id the new rows could keep (the stored ones less those giving way).
-    pub(crate) kept_from: &'a [(u64, u64, u64)],
+    /// How the new rows' ids were carried from them ([`carry_unsettled`]): those that kept their id though giving way
+    /// are noted again.
+    pub(crate) carried: Carried,
     /// The new rows, their ids as written.
     pub(crate) now: Vec<(u64, u64, u64)>,
 }
@@ -826,13 +866,15 @@ impl Engine {
 
     /// The names of the logs waiting that may move the start of a row of the car from `start` to `end` ([`Unsettled`]):
     /// the live ones for the car's lane (the rest of its run under way included) and those a look at the car will work
-    /// on ([`Engine::look_waits`]) that begin before its end, and from the nearest before its start or from
-    /// [`Engine::ids_reach_ms`] before its start, whichever is earlier. A sign of charging carries a charge across a
-    /// quiet gap of hours (as long as the car's time to full says), so no fixed reach covers every log that may move a
-    /// charge's start; one older than the nearest moves it only across that one, and the row is noted against it in
-    /// turn: made again once the nearest is worked on (it gives way then), or, the older one worked on first, still
-    /// waiting for the nearest.
-    pub(crate) fn ids_waits_for(&self, car: CarId, start: u64, end: u64) -> Vec<String> {
+    /// on ([`Engine::look_waits`]) that begin before its end, and from [`Engine::ids_reach_ms`] before its start (a
+    /// drive takes in only what comes within the parking gap before it). For a charge (`charge`), from the nearest
+    /// before its start when that is earlier: a sign of charging carries a charge across a quiet gap of hours (as long
+    /// as the car's time to full says), so no fixed reach covers every log that may move a charge's start; one older
+    /// than the nearest moves it only across that one, and the row is noted against it in turn: made again once the
+    /// nearest is worked on and moved it (it gives way then), or else waiting again ([`carry_unsettled`]), or, the
+    /// older one worked on first, still waiting for the nearest. A log the charge waited for that does not move it
+    /// (one of the day before, the car parked since) leaves it its id ([`carry_unsettled`]).
+    pub(crate) fn ids_waits_for(&self, car: CarId, charge: bool, start: u64, end: u64) -> Vec<String> {
         let end = end.max(start + 1);
         let m = lock(&self.inner.lanes.map);
         let looks = lock(&self.inner.lanes.looks);
@@ -843,8 +885,9 @@ impl Engine {
         let sets: Vec<&LookLogs> = looks.values().filter(|(c, _)| *c == car).map(|(_, s)| s).collect();
         let before = |set: &LookLogs| set.range(..(start, String::new())).next_back().map(|x| x.0);
         let nearest =
-            lane.iter().map(|x| x.0).filter(|&s| s < start).chain(sets.iter().filter_map(|s| before(s))).max();
-        let from = nearest.unwrap_or(start).min(start.saturating_sub(self.ids_reach_ms()));
+            || lane.iter().map(|x| x.0).filter(|&s| s < start).chain(sets.iter().filter_map(|s| before(s))).max();
+        let reach = start.saturating_sub(self.ids_reach_ms());
+        let from = if charge { nearest().map_or(reach, |n| n.min(reach)) } else { reach };
         let mut waits: Vec<String> =
             lane.iter().filter(|(s, _)| (from..end).contains(s)).map(|(_, n)| (*n).clone()).collect();
         for set in sets {
@@ -871,9 +914,9 @@ impl Engine {
         names
     }
 
-    /// How long before a row's start a waiting log may begin and be noted for it whatever lies between
-    /// ([`Engine::ids_waits_for`]): a log is about a minute long, and a drive or charge takes in what comes within the
-    /// parking or charging gap before it ([`crate::pipeline::TAIL_MARGIN_MS`]).
+    /// How long before a row's start a waiting log may begin and be noted for it ([`Engine::ids_waits_for`]): a log is
+    /// about a minute long, and a drive or charge takes in what comes within the parking or charging gap before it
+    /// ([`crate::pipeline::TAIL_MARGIN_MS`]; a charge also the nearest log before it, wherever that is).
     pub(crate) fn ids_reach_ms(&self) -> u64 {
         let p = &self.inner.opts.params;
         crate::pipeline::TAIL_MARGIN_MS.max(p.park_ms).max(p.charge_gap_ms)
@@ -964,8 +1007,9 @@ impl Engine {
         })
     }
 
-    /// The drive and charge ids a window of the car rebuilt now keeps for no row: those of rows a log they waited
-    /// for was worked on for, its span still noted dirty ([`Unsettled`]).
+    /// The drive and charge ids a window of the car rebuilt may keep for no row: those of rows a log they waited
+    /// for was worked on for, its span still noted dirty, each with the latest end of those spans ([`Unsettled`],
+    /// [`carry_unsettled`]).
     pub(crate) fn ids_giving_way(&self, car: CarId) -> Result<IdsGivingWay> {
         let db = &self.inner.db;
         let Some(u) = records::kept::<Unsettled>(db, records::NS, &Self::unsettled_key(car))? else {
@@ -975,10 +1019,12 @@ impl Engine {
             return Ok(IdsGivingWay::default());
         }
         let dirty = records::dirty(db, car)?;
-        let due = |m: &BTreeMap<u64, IdNote>| -> HashSet<u64> {
+        let due = |m: &BTreeMap<u64, IdNote>| -> HashMap<u64, u64> {
             m.iter()
-                .filter(|(_, n)| n.due.iter().any(|&s| dirty.iter().any(|&d| overlaps(s, d))))
-                .map(|(id, _)| *id)
+                .filter_map(|(id, n)| {
+                    let noted = n.due.iter().filter(|&&s| dirty.iter().any(|&d| overlaps(s, d)));
+                    Some((*id, noted.map(|s| s.1).max()?))
+                })
                 .collect()
         };
         Ok(IdsGivingWay { drives: due(&u.drives), charges: due(&u.charges) })
@@ -986,7 +1032,8 @@ impl Engine {
 
     /// A window of the car was built and its rows are about to be written ([`Unsettled`]): the notes of the rows it
     /// takes out go, and a row it makes (its id kept from no stored row) is noted against the logs waiting that may
-    /// move its start ([`Engine::ids_waits_for`]), or noted for none.
+    /// move its start ([`Engine::ids_waits_for`]), or noted for none. A row that kept its id though giving way
+    /// ([`carry_unsettled`]) waits for those too.
     pub(crate) fn ids_written(&self, car: CarId, drives: WindowRows<'_>, charges: WindowRows<'_>) -> Result<()> {
         let note = |m: &mut BTreeMap<u64, IdNote>, rows: &WindowRows<'_>| {
             let now: HashSet<u64> = rows.now.iter().map(|r| r.0).collect();
@@ -996,10 +1043,18 @@ impl Engine {
                 }
             }
             for &(id, start, end) in &rows.now {
-                if rows.kept_from.iter().any(|o| o.0 == id) {
+                if rows.carried.kept_from.iter().any(|o| o.0 == id) {
+                    if rows.carried.waits_again.contains(&id) {
+                        let n = m.entry(id).or_default();
+                        for w in self.ids_waits_for(car, rows.charges, start, end) {
+                            if !n.waits.contains(&w) {
+                                n.waits.push(w);
+                            }
+                        }
+                    }
                     continue;
                 }
-                let waits = self.ids_waits_for(car, start, end);
+                let waits = self.ids_waits_for(car, rows.charges, start, end);
                 if waits.is_empty() {
                     m.remove(&id);
                 } else {
@@ -1107,7 +1162,8 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::{FRESH_WITHIN_MS, LIVE_RUN, LOOK_RETRY_MAX, Lane, Lanes, RETRY_AFTER, Run, Told};
+    use super::{FRESH_WITHIN_MS, LIVE_RUN, LOOK_RETRY_MAX, Lane, Lanes, RETRY_AFTER, Run, Told, carry_unsettled};
+    use std::collections::{HashMap, HashSet};
     use std::time::Duration;
 
     fn told(start: u64) -> Told {
@@ -1184,5 +1240,24 @@ mod tests {
         assert_eq!(l.look_retry_of(7), None);
         assert_eq!(l.look_retry_ask(7), Some(RETRY_AFTER));
         assert_eq!(l.look_retry_of(8), Some((true, RETRY_AFTER * 2)));
+    }
+
+    /// A row giving way gets the id of its start where it starts at or before the end of the logs it gave way for,
+    /// and keeps its own where it starts after it (those logs did not move it); one not giving way keeps its own.
+    #[test]
+    fn a_row_gives_way_only_to_logs_that_reach_its_start() {
+        let h = 3_600_000;
+        let stored = [(11, 10 * h, 11 * h), (22, 20 * h, 21 * h)];
+        let made = [9 * h, 19 * h];
+        let spans = [(9 * h, 11 * h), (19 * h, 21 * h)];
+        // nothing giving way: both carried
+        let c = carry_unsettled(&stored, &HashMap::new(), &made, &spans);
+        assert_eq!((c.ids, c.kept_from.len(), c.waits_again.len()), (vec![11, 22], 2, 0));
+        // 11 gave way for a log ending after its start now: the id of its start; 22 for one hours before it: its own
+        let way = HashMap::from([(11, 9 * h + 60_000), (22, h)]);
+        let c = carry_unsettled(&stored, &way, &made, &spans);
+        assert_eq!(c.ids, vec![9 * h, 22]);
+        assert_eq!(c.kept_from, vec![(22, 20 * h, 21 * h)]);
+        assert_eq!(c.waits_again, HashSet::from([22]));
     }
 }

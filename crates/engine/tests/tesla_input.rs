@@ -1716,6 +1716,128 @@ fn a_charge_an_older_waiting_log_moves_back_hours_gets_the_id_of_its_start() {
     });
 }
 
+/// A log of SMO: its name, the log, its side file.
+type Log = (String, Vec<u8>, Vec<u8>);
+
+async fn send_log(k: &Kit, (name, log, side): &Log) {
+    upload(k, name, log).await;
+    upload(k, &format!("{name}.json"), side).await;
+}
+
+/// Waits until the log `name` was handed to its car's lane ([`Engine::lane_order_keep_for_tests`] on).
+async fn handed_to_the_lane(k: &Kit, name: &str) {
+    for _ in 0..6000 {
+        if k.engine.lane_order_for_tests().iter().any(|n| n == name) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("{name} was not handed to the lane");
+}
+
+/// SMO's log of a few seconds of the car parked, not charging, the day before T0.
+fn smo_parked_the_day_before() -> Log {
+    let start = T0 - 86_400_000;
+    let mut log = String::from("# canbridge v1 app=test\n");
+    for k in 0..50u64 {
+        let t = start + 10 + k * 100;
+        log += &frame(t, &[("DI_gear", 1.0)]);
+        log += &frame(t + 1, &[("DI_vehicleSpeed", 0.0)]);
+        log += &frame(t + 2, &[("BattVoltage132", 400.0), ("SmoothBattCurrent132", 0.5)]);
+        log += &frame(t + 3, &[("BMS_uiChargeStatus", 0.0)]);
+        if k % 10 == 0 {
+            log += &frame(t + 5, &[("SOCUI292", 70.0)]);
+            log += &frame(t + 6, &[("GPSLatitude04F", LAT), ("GPSLongitude04F", LON), ("GPSAccuracy04F", 5.0)]);
+        }
+    }
+    let name = format!("{KEY}_20251231T000000Z_900.log.xz");
+    let mut xz = Vec::new();
+    lzma_rs::xz_compress(&mut log.as_bytes(), &mut xz).unwrap();
+    let side = serde_json::json!({
+        "format": "canbridge-candump-xz/1",
+        "start_wall_ms": start,
+        "end_wall_ms": start + 5_000,
+        "closed_because": "rotate",
+    });
+    (name, xz, serde_json::to_vec(&side).unwrap())
+}
+
+/// Sends minute 0, then, while the lane works on it, `piece`: the lane's next run, a hold of its own, makes a drive
+/// or charge of it. With `older`, a log of the day before comes while `piece` is worked on and waits (older than
+/// `piece`, not fresh): the row is made while it waits. Once `piece`'s hold rebuilt its windows, before the lane takes
+/// its next run, `late` (the row's start, come once the row was made) comes, and the lane works on it (in one hold
+/// with the day before's). The car.
+async fn a_late_log_after_a_piece(k: &Kit, piece: &Log, late: &Log, older: bool) -> u32 {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    k.engine.lane_order_keep_for_tests(true);
+    let (at_second, go) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (at, gone) = (at_second.clone(), go.clone());
+    // (the car held after `piece`'s hold until `late` is in the lane: the next run takes it)
+    k.engine.lane_hold_hook_for_tests(Some(on_second_hold(move || {
+        at.store(true, Ordering::SeqCst);
+        for _ in 0..6000 {
+            if gone.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    })));
+    k.engine.lane_log_pause_for_tests(1500);
+    send_smo(k, 0, Trip { a: 0, b: 0 }).await;
+    decoded_at_least(k, 1).await;
+    send_log(k, piece).await;
+    decoded_at_least(k, 2).await;
+    if older {
+        let older = smo_parked_the_day_before();
+        send_log(k, &older).await;
+        handed_to_the_lane(k, &older.0).await;
+        assert_eq!(k.engine.stats().logs_decoded, 2, "the day before's log came while the lane worked on the piece");
+    }
+    for _ in 0..6000 {
+        if at_second.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(at_second.load(Ordering::SeqCst), "the piece's hold ended");
+    k.engine.lane_log_pause_for_tests(0);
+    send_log(k, late).await;
+    handed_to_the_lane(k, &late.0).await;
+    go.store(true, Ordering::SeqCst);
+    k.engine.idle().await;
+    k.engine.lane_hold_hook_for_tests(None);
+    assert_eq!(k.engine.stats().logs_decoded, if older { 4 } else { 3 });
+    let car = k.db.car_for_key(KEY).unwrap().unwrap();
+    assert_eq!(k.engine.unsettled_for_tests(car).unwrap(), vec![], "no row waits for a log");
+    car
+}
+
+/// The drive of minutes 3 and 2 when minute 3 makes it and minute 2 comes late ([`a_late_log_after_a_piece`]): the
+/// car and the drive's id.
+async fn a_drive_and_a_late_log(older: bool) -> (u32, String) {
+    let k = kit();
+    let trip = Trip { a: 70, b: 250 };
+    let car = a_late_log_after_a_piece(&k, &smo_minute(3, trip), &smo_minute(2, trip), older).await;
+    let ds = drives(&k, car);
+    assert_eq!(ds.len(), 1, "one drive: {ds:?}");
+    assert!(ds[0].start_ms < T0 + 180_000, "minute 2 is in it: {ds:?}");
+    (car, ds[0].id.clone())
+}
+
+/// A drive made from minute 3 while a log of the day before waits, then minute 2 (its start) late: worked on in one
+/// hold with the day before's log, which cannot move the drive, it leaves the drive the id it had (its first piece's),
+/// as with no older log waiting.
+#[test]
+fn a_late_log_worked_beside_an_older_waiting_one_leaves_a_drive_the_id_it_had() {
+    rt().block_on(async {
+        let (car, beside) = a_drive_and_a_late_log(true).await;
+        let (_, alone) = a_drive_and_a_late_log(false).await;
+        assert_eq!(beside, alone, "the id the drive has with no older log waiting");
+        let piece = Trip { a: 181, b: 250 };
+        assert_eq!(beside, start_id(car, piece), "minute 3's piece's id, made first");
+    });
+}
+
 /// The server started again on the kit's folders (nothing kept in memory from before).
 fn restarted(k: Kit) -> Kit {
     let Kit { _dir, store, judge, engine, db, vault } = k;
