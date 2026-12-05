@@ -10,6 +10,7 @@ use import::zip::ManagerZip;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use std::time::Duration;
 use web::testkit::{Client, TestServer};
 
 const KEY: &str = "abcdef012345";
@@ -21,6 +22,8 @@ struct Kit {
     imports: Arc<web::resources::imports::Imports>,
     engine: Engine,
     store: ingest::Store,
+    /// The data folder's write gate the imports store through (a test pauses it to hold a run where it is).
+    gate: gate::Gate,
     _dir: tempfile::TempDir,
 }
 
@@ -36,10 +39,11 @@ async fn kit() -> Kit {
     engine.start().unwrap();
     let e2 = engine.clone();
     let imports = Arc::new(web::resources::imports::Imports::new());
-    imports.set_gate(gate::Gate::memory());
+    let gate = gate::Gate::memory();
+    imports.set_gate(gate.clone());
     let i2 = imports.clone();
     let s = TestServer::start_with(move |b| b.service(Arc::new(e2)).service(i2)).await;
-    Kit { s, imports, engine, store, _dir: dir }
+    Kit { s, imports, engine, store, gate, _dir: dir }
 }
 
 /// `n` one-minute logs (a few made-up frames each), signed in order; the one at `tamper` changed after signing.
@@ -246,4 +250,186 @@ async fn an_entry_name_with_a_wide_character_is_no_log_and_blocks_nothing() {
     assert_eq!(d.status, 200, "{}", d.text());
     let r = admin.post("/api/v1/imports", json!({ "name": "next.zip", "bytes_total": 10 })).await;
     assert_eq!(r.status, 201, "{}", r.text());
+}
+
+/// Polls the import until `f` holds for it (`what` says what it waits for).
+async fn wait_until(c: &mut Client, id: &str, what: &str, f: impl Fn(&Value) -> bool) -> Value {
+    let mut j = Value::Null;
+    for _ in 0..600 {
+        j = c.get(&format!("/api/v1/imports/{id}")).await.json();
+        if f(&j) {
+            return j;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("{id} never {what}: {j}");
+}
+
+/// The run waits at the paused write gate (it moves on no further).
+async fn at_the_gate(c: &mut Client, id: &str) -> Value {
+    wait_until(c, id, "waited at the gate", |j| j["phase"] == "waiting_for_gate").await
+}
+
+/// A restart as the server does one: every pass told to stop and its thread ended, then the jobs forgotten (the next
+/// request reads them from the disk, as a new server does).
+async fn restart(k: &Kit) {
+    k.imports.stop_all();
+    for _ in 0..400 {
+        if k.imports.running() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(k.imports.running(), 0, "a pass did not end at its stop");
+    k.imports.forget_jobs();
+}
+
+/// The soak's stuck import: a restart cut the run off and left the job `ready` (interrupted) for good, holding the one
+/// import slot. Now it starts again by itself after the restart (skipping what it stored) and ends `done`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_can_import_cut_by_a_restart_starts_again_by_itself_and_ends_done() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let (zip, names) = export(3, None);
+    let id = upload(&mut admin, "can-made-up.zip", &zip, 1 << 20).await;
+    wait_for(&mut admin, &id, "ready").await;
+    // (the writes paused: the run waits before its first log, where a restart cuts it)
+    let pause = k.gate.pause(Duration::from_secs(5)).unwrap();
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let j = at_the_gate(&mut admin, &id).await;
+    assert!(j["progress_ms"].as_u64().is_some(), "{j}");
+    assert_eq!(j["resumes"], 0);
+    restart(&k).await;
+    let j = admin.get(&format!("/api/v1/imports/{id}")).await.json();
+    assert_eq!(j["status"], "importing", "started again by itself: {j}");
+    assert_eq!(j["resumes"], 1, "{j}");
+    assert_eq!(j["error"], Value::Null, "{j}");
+    at_the_gate(&mut admin, &id).await;
+    drop(pause);
+    let done = wait_for(&mut admin, &id, "done").await;
+    assert_eq!(done["report"]["logs"]["imported"], 3, "{done}");
+    assert_eq!(done["report"]["logs"]["pending"], 0, "{done}");
+    assert!(names.iter().all(|n| k.store.exists(n)));
+    // done stays done
+    restart(&k).await;
+    assert_eq!(admin.get(&format!("/api/v1/imports/{id}")).await.json()["status"], "done");
+    let r = admin.post("/api/v1/imports", json!({ "name": "next.zip", "bytes_total": 10 })).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+}
+
+/// Cut off by restarts again and again, a CAN import starts again by itself at most MAX_RESUMES times; cut once more,
+/// it fails (`too_many_interruptions`) and the next import may start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_can_import_cut_again_and_again_fails_and_gives_its_place_back() {
+    use web::resources::imports::MAX_RESUMES;
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let (zip, _) = export(2, None);
+    let id = upload(&mut admin, "can-made-up.zip", &zip, 1 << 20).await;
+    wait_for(&mut admin, &id, "ready").await;
+    let pause = k.gate.pause(Duration::from_secs(5)).unwrap();
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    for n in 1..=MAX_RESUMES {
+        at_the_gate(&mut admin, &id).await;
+        restart(&k).await;
+        let j = admin.get(&format!("/api/v1/imports/{id}")).await.json();
+        assert_eq!(j["status"], "importing", "{j}");
+        assert_eq!(j["resumes"], n, "{j}");
+        let r = admin.post("/api/v1/imports", json!({ "name": "next.zip", "bytes_total": 10 })).await;
+        assert_eq!(r.status, 409, "still running: {}", r.text());
+    }
+    at_the_gate(&mut admin, &id).await;
+    restart(&k).await;
+    let j = admin.get(&format!("/api/v1/imports/{id}")).await.json();
+    assert_eq!(j["status"], "failed", "{j}");
+    assert_eq!(j["error"]["code"], "too_many_interruptions", "{j}");
+    assert_eq!(k.imports.running(), 0, "not started again");
+    let r = admin.post("/api/v1/imports", json!({ "name": "next.zip", "bytes_total": 10 })).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    drop(pause);
+}
+
+/// A run that moves on no further (here: the writes paused for good) is stopped by the watchdog once nothing moved for
+/// STALL_MS by the server's clock, fails (`stalled`) and gives the import slot back. The clock is the test's, moved on
+/// by hand: no real wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_can_import_that_does_not_move_on_is_stopped_as_stalled() {
+    use web::resources::imports::STALL_MS;
+    let k = kit().await;
+    k.imports.watch_every_for_tests(Duration::from_millis(10));
+    let mut admin = k.s.admin().await;
+    let (zip, _) = export(2, None);
+    let id = upload(&mut admin, "can-made-up.zip", &zip, 1 << 20).await;
+    wait_for(&mut admin, &id, "ready").await;
+    let pause = k.gate.pause(Duration::from_secs(5)).unwrap();
+    admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    at_the_gate(&mut admin, &id).await;
+    // a minute short of the limit: still importing
+    k.s.advance(STALL_MS - 60_000);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let j = admin.get(&format!("/api/v1/imports/{id}")).await.json();
+    assert_eq!(j["status"], "importing", "{j}");
+    k.s.advance(2 * 60_000);
+    let f = wait_for(&mut admin, &id, "failed").await;
+    assert_eq!(f["error"]["code"], "stalled", "{f}");
+    assert!(f["error"]["message"].as_str().unwrap().contains("waiting for gate"), "{f}");
+    let r = admin.post("/api/v1/imports", json!({ "name": "next.zip", "bytes_total": 10 })).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    // its thread ends at its stop, and the job stays failed
+    for _ in 0..400 {
+        if k.imports.running() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(k.imports.running(), 0);
+    assert_eq!(admin.get(&format!("/api/v1/imports/{id}")).await.json()["status"], "failed");
+    drop(pause);
+}
+
+/// An import left `uploading` or `ready` for ABANDONED_MS gives its place to a new one (it fails, `abandoned`);
+/// before that, the new one is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_left_uploading_or_ready_gives_its_place_to_a_new_one_after_a_while() {
+    use web::resources::imports::ABANDONED_MS;
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let first = admin.post("/api/v1/imports", json!({ "name": "left.zip", "bytes_total": 10 })).await;
+    assert_eq!(first.status, 201);
+    let first = first.json()["id"].as_str().unwrap().to_string();
+    let next = json!({ "name": "next.zip", "bytes_total": 10 });
+    assert_eq!(admin.post("/api/v1/imports", next.clone()).await.status, 409);
+    k.s.advance(ABANDONED_MS - 1_000);
+    assert_eq!(admin.post("/api/v1/imports", next.clone()).await.status, 409);
+    k.s.advance(1_000);
+    let r = admin.post("/api/v1/imports", next.clone()).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let second = r.json()["id"].as_str().unwrap().to_string();
+    let j = admin.get(&format!("/api/v1/imports/{first}")).await.json();
+    assert_eq!(j["status"], "failed", "{j}");
+    assert_eq!(j["error"]["code"], "abandoned", "{j}");
+    // it takes no more chunks
+    let sha = hex::encode(Sha256::digest(b"0123456789"));
+    let r = admin
+        .request(
+            "PATCH",
+            &format!("/api/v1/imports/{first}"),
+            Some(&b"0123456789"[..]),
+            &[("Upload-Offset", "0"), ("Upload-Length", "10"), ("Upload-SHA256", &sha)],
+        )
+        .await;
+    assert_eq!(r.status, 409, "{}", r.text());
+    // one left ready (checked, never started) too
+    assert_eq!(admin.delete(&format!("/api/v1/imports/{second}"), json!({})).await.status, 200);
+    let (zip, _) = export(1, None);
+    let ready = upload(&mut admin, "can-made-up.zip", &zip, 1 << 20).await;
+    wait_for(&mut admin, &ready, "ready").await;
+    k.s.advance(ABANDONED_MS - 1_000);
+    assert_eq!(admin.post("/api/v1/imports", next.clone()).await.status, 409);
+    k.s.advance(1_000);
+    assert_eq!(admin.post("/api/v1/imports", next).await.status, 201);
+    let j = admin.get(&format!("/api/v1/imports/{ready}")).await.json();
+    assert_eq!(j["error"]["code"], "abandoned", "{j}");
 }

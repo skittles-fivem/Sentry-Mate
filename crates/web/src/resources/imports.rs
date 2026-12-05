@@ -22,9 +22,14 @@
 //!    `distance_unit` (`mi`, `km`) and `temperature_unit` (`c`, `f`) for its base columns when what the check
 //!    worked out from the file is wrong. Then `done` with the report, or `failed`.
 //!
-//! A job is kept sealed (`web/imports/<id>/job`); a restart picks up a check again, and an import cut off by one
-//! goes back to `ready` with the reason in `error` (running it again replaces what it stored, never doubles it).
-//! `DELETE` discards a job at any step (a running pass stops at its next read); history already imported stays.
+//! A job is kept sealed (`web/imports/<id>/job`); a restart picks up a check again, a CAN import cut off by one
+//! starts again by itself (it skips the logs it stored; [`MAX_RESUMES`] times, then it fails), and another import cut
+//! off by one goes back to `ready` with the reason in `error` (running it again replaces what it stored, never doubles
+//! it). `DELETE` discards a job at any step (a running pass stops at its next read); history already imported stays.
+//!
+//! One import at a time, and nothing holds that slot for good: a running CAN import is watched (its progress, by the
+//! server's clock) and fails `stalled` when it does not move on for [`STALL_MS`]; an import left `uploading` or
+//! `ready` for [`ABANDONED_MS`] gives its place to the next `POST /imports` (it fails, `abandoned`).
 //!
 //! The uploaded file is kept until the import is discarded. Once the import is over (`done` or `failed`),
 //! compaction packs it ([`Imports::kept_step`], the `kept` crate): `backup` becomes `backup.pack`, a few percent of
@@ -59,6 +64,17 @@ pub const KIND_TESLAMATE: &str = "teslamate";
 pub const KIND_CAN: &str = can::KIND;
 pub const KIND_TESLAFI: &str = import::teslafi::KIND;
 const UNFINISHED: [&str; 4] = ["uploading", "checking", "ready", "importing"];
+/// Times a CAN import cut off by a restart starts again by itself; cut off once more, it fails
+/// (`too_many_interruptions`) and gives the one import slot back.
+pub const MAX_RESUMES: u32 = 3;
+/// A running CAN import that has not moved on for this long (no entry read, no log stored, none of its logs taken by
+/// the engine) is stopped and fails (`stalled`), giving the slot back.
+pub const STALL_MS: u64 = 20 * 60_000;
+/// An import left `uploading` (no chunk) or `ready` (not started) for this long is abandoned: a new import replaces
+/// it (it fails, `abandoned`; its upload stays until it is discarded).
+pub const ABANDONED_MS: u64 = 2 * 3_600_000;
+/// How often the watchdog looks at a running CAN import.
+const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -96,6 +112,8 @@ pub struct Imports {
     /// `held_runs`), so a stop or a discard can land right after its last batch.
     hold_runs: AtomicBool,
     held_runs: AtomicU64,
+    /// For tests: how often the watchdog looks (ms; 0: [`WATCH_EVERY`]).
+    watch_every_ms: AtomicU64,
 }
 
 #[derive(Default)]
@@ -133,11 +151,31 @@ struct Live {
     read: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     reads: u64,
+    /// A CAN import's run: how far it is (its phase, and a count that grows as it moves on).
+    progress: Option<Arc<can::Progress>>,
+    /// When the pass last moved on as the watchdog saw it (the server's clock), and what it saw then (`moves`, bytes
+    /// read).
+    progress_ms: Arc<AtomicU64>,
+    seen: Arc<Mutex<(u64, u64)>>,
 }
 
 impl Live {
     fn new(reads: u64) -> Live {
-        Live { read: Arc::new(AtomicU64::new(0)), stop: Arc::new(AtomicBool::new(false)), reads: reads.max(1) }
+        Live {
+            read: Arc::new(AtomicU64::new(0)),
+            stop: Arc::new(AtomicBool::new(false)),
+            reads: reads.max(1),
+            progress: None,
+            progress_ms: Arc::new(AtomicU64::new(0)),
+            seen: Arc::default(),
+        }
+    }
+
+    /// A CAN import's run, watched from `now` on.
+    fn watched(now: u64) -> Live {
+        let l = Live { progress: Some(Arc::default()), ..Live::new(1) };
+        l.progress_ms.store(now, Ordering::Relaxed);
+        l
     }
 }
 
@@ -208,6 +246,20 @@ impl Imports {
         }
     }
 
+    /// For tests: the watchdog of the CAN imports started from now on looks every `every` (with the server's clock,
+    /// which a test moves on, deciding what is stalled).
+    #[doc(hidden)]
+    pub fn watch_every_for_tests(&self, every: std::time::Duration) {
+        self.watch_every_ms.store(every.as_millis().max(1) as u64, Ordering::SeqCst);
+    }
+
+    fn watch_every(&self) -> std::time::Duration {
+        match self.watch_every_ms.load(Ordering::SeqCst) {
+            0 => WATCH_EVERY,
+            ms => std::time::Duration::from_millis(ms),
+        }
+    }
+
     fn held(&self) {
         if !self.hold_runs.load(Ordering::SeqCst) {
             return;
@@ -234,9 +286,9 @@ impl Imports {
     }
 
     /// The server stops, restarts or its data moved to another server: every check and import under way stops at its
-    /// next read or batch of rows and writes nothing more. Its job stays as it was saved: the next start puts a cut
-    /// import back to `ready` (interrupted; after `move undo`, and on the new server too) and checks a cut check
-    /// again. How many were under way.
+    /// next read or batch of rows and writes nothing more. Its job stays as it was saved: the next start starts a cut
+    /// CAN import again, puts another cut import back to `ready` (interrupted; after `move undo`, and on the new
+    /// server too) and checks a cut check again. How many were under way.
     pub fn stop_all(&self) -> usize {
         let st = self.lock();
         for l in st.live.values() {
@@ -347,6 +399,13 @@ struct Job {
     /// run cut part way and started again puts their rows on the same car rather than make another. Not in the view.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     made: BTreeMap<i64, model::CarId>,
+    /// Times a restart cut this import off and it started again by itself (since it was last started by hand).
+    #[serde(default)]
+    resumes: u32,
+    /// The last time an admin or a restart did something with it (a chunk, a match, a cut): with `started_ms` and
+    /// `checked_ms`, what tells an abandoned import ([`ABANDONED_MS`]).
+    #[serde(default)]
+    active_ms: u64,
 }
 
 /// The version of TeslaFi's matching (whole VINs; rows without a VIN only where they plainly carry on): a done import
@@ -413,11 +472,31 @@ impl Job {
             })).collect::<Vec<_>>(),
             "moves": self.moves,
             "needs_car": self.holds,
+            "resumes": self.resumes,
+            "phase": live.and_then(|l| l.progress.as_ref()).map(|p| p.phase().as_str()),
+            "progress_ms": live.filter(|l| l.progress.is_some()).map(|l| l.progress_ms.load(Ordering::Relaxed)),
+            "logs_stored": live.and_then(|l| l.progress.as_ref()).map(|p| p.stored()),
+            "logs_pending": live
+                .and_then(|l| l.progress.as_ref())
+                .filter(|p| p.phase() == can::Phase::Settling)
+                .map(|p| p.pending()),
         })
     }
 
     fn unfinished(&self) -> bool {
         UNFINISHED.contains(&self.status.as_str())
+    }
+
+    /// Left as it is (`uploading` with no chunk, `ready` not started) for [`ABANDONED_MS`] at `now`.
+    fn abandoned(&self, now: u64) -> bool {
+        let last = self.started_ms.max(self.checked_ms.unwrap_or(0)).max(self.active_ms);
+        matches!(self.status.as_str(), "uploading" | "ready") && now.saturating_sub(last) >= ABANDONED_MS
+    }
+
+    fn fail(&mut self, now: u64, code: &str, message: String) {
+        self.status = "failed".into();
+        self.finished_ms = Some(now);
+        self.error = Some(JobError { code: code.into(), message });
     }
 }
 
@@ -449,6 +528,13 @@ fn imports(app: &AppState) -> ApiResult<Arc<Imports>> {
 /// left out of the list and noted ([`Jobs::unreadable`]): its import's kept upload can't be looked at.
 fn load(app: &AppState, all: &Imports) -> ApiResult<()> {
     let mut again = Vec::new();
+    let mut resume = Vec::new();
+    // (a cut CAN import starts again here, on a runtime; not on a server whose data moved away, which writes nothing)
+    let engine = app
+        .service::<Engine>()
+        .ok()
+        .filter(|_| tokio::runtime::Handle::try_current().is_ok() && !crate::moving::data_moved(app));
+    let now = app.now();
     {
         let mut st = all.lock();
         if st.loaded {
@@ -493,7 +579,30 @@ fn load(app: &AppState, all: &Imports) -> ApiResult<()> {
             };
             match j.status.as_str() {
                 "checking" => again.push(j.id.clone()),
+                // a CAN import starts again by itself (it skips the logs it stored), a few times at most
+                "importing" if j.is_can() && engine.is_some() => {
+                    j.resumes += 1;
+                    j.active_ms = now;
+                    if j.resumes > MAX_RESUMES {
+                        tracing::warn!("import {id}: cut off by a restart {} times, failed", j.resumes);
+                        j.fail(
+                            now,
+                            "too_many_interruptions",
+                            format!(
+                                "The server stopped during this import {} times (it started again by itself after \
+                                 each). The logs it stored are kept: start a new import of the same file to import \
+                                 the rest.",
+                                j.resumes
+                            ),
+                        );
+                    } else {
+                        tracing::info!("import {id}: cut off by a restart, resumes ({} of {MAX_RESUMES})", j.resumes);
+                        resume.push(j.id.clone());
+                    }
+                    save(app, &j)?;
+                }
                 "importing" => {
+                    j.active_ms = now;
                     j.status = "ready".into();
                     j.pass = 1;
                     let message = if j.is_can() {
@@ -514,6 +623,12 @@ fn load(app: &AppState, all: &Imports) -> ApiResult<()> {
     }
     for id in again {
         spawn_check(app, &id)?;
+    }
+    if let Some(e) = engine {
+        for id in resume {
+            let Some(j) = all.lock().jobs.get(&id).cloned() else { continue };
+            start_can(app, all, e.clone(), j)?;
+        }
     }
     Ok(())
 }
@@ -649,6 +764,21 @@ async fn create(
     let (n2, c2) = (name.clone(), compression.clone());
     let made = with_jobs(&app, move |app, all| {
         let mut st = all.lock();
+        // an import left uploading or ready for long gives its place to this one (it fails, kept until discarded)
+        for j in st.jobs.values_mut().filter(|j| j.abandoned(now)) {
+            tracing::info!("import {}: left {} since long, abandoned for a new import", j.id, j.status);
+            let was = std::mem::take(&mut j.status);
+            j.fail(
+                now,
+                "abandoned",
+                format!(
+                    "This import was left {was} for over {} hours, so a new import took its place. Its upload is kept \
+                     until it is discarded.",
+                    ABANDONED_MS / 3_600_000
+                ),
+            );
+            save(app, j)?;
+        }
         if st.jobs.values().any(Job::unfinished) {
             return Err(ApiError::conflict(
                 "import_running",
@@ -678,6 +808,8 @@ async fn create(
             rehomed: REHOME_VERSION,
             went: BTreeMap::new(),
             made: BTreeMap::new(),
+            resumes: 0,
+            active_ms: now,
         };
         save(app, &j)?;
         st.jobs.insert(j.id.clone(), j.clone());
@@ -813,6 +945,14 @@ async fn chunk_of(app: AppState, v: crate::ctx::Viewer, id: String, k: usize, re
         let put = |len: u64| -> ApiResult<(Job, bool)> {
             let mut st = all.lock();
             let j = st.jobs.get_mut(&id).ok_or_else(|| ApiError::not_found("no_such_import"))?;
+            // (abandoned meanwhile: a new import took its place)
+            if j.status != "uploading" {
+                return Err(ApiError::conflict(
+                    "not_uploading",
+                    format!("This import is {}; it takes no chunks.", j.status),
+                ));
+            }
+            j.active_ms = app.now();
             if j.files.is_empty() {
                 j.uploaded_bytes = len;
             } else if let Some(p) = j.files.get_mut(k) {
@@ -1502,6 +1642,7 @@ async fn match_cars(
                 ),
             ));
         }
+        j.active_ms = app.now();
         save(app, &j)?;
         all.lock().jobs.insert(j.id.clone(), j.clone());
         Ok(json!({ "import": j.id, "items": car_rows(&j), "next": null }))
@@ -1564,6 +1705,9 @@ async fn start(
             return Err(ApiError::invalid(field, "Only for a TeslaFi import."));
         }
         if j.is_can() {
+            // (started by hand: the restarts it may take by itself are counted from here)
+            j.resumes = 0;
+            j.active_ms = app.now();
             return start_can(app, all, e, j);
         }
         if j.cars.iter().any(|c| c.matched.is_none()) {
@@ -1726,13 +1870,15 @@ fn start_can(app: &AppState, all: &Imports, e: Arc<Engine>, mut j: Job) -> ApiRe
     j.error = None;
     j.bytes_read = 0;
     save(app, &j)?;
-    let live = Live::new(1);
+    let live = Live::watched(app.now());
     {
         let mut st = all.lock();
         st.jobs.insert(j.id.clone(), j.clone());
         st.live.insert(j.id.clone(), live.clone());
     }
+    tracing::info!("import {}: CAN import started (resumed {} times)", j.id, j.resumes);
     let (app2, id2, all2) = (app.clone(), j.id.clone(), imports(app)?);
+    spawn_watchdog(app, &all2, &j.id);
     tokio::task::spawn_blocking(move || {
         let gate = all2.gate.get().cloned();
         let pass = can::Pass {
@@ -1740,6 +1886,7 @@ fn start_can(app: &AppState, all: &Imports, e: Arc<Engine>, mut j: Job) -> ApiRe
             spool: spool_of(&app2, &id2),
             gate: gate.as_ref(),
             stop: live.stop.clone(),
+            progress: live.progress.clone().unwrap_or_default(),
             ..can::Pass::default()
         };
         let mut open = im::counted(opener(&app2, &id2), live.read.clone(), live.stop.clone());
@@ -1747,9 +1894,12 @@ fn start_can(app: &AppState, all: &Imports, e: Arc<Engine>, mut j: Job) -> ApiRe
         all2.held();
         let _ = std::fs::remove_dir_all(spool_of(&app2, &id2));
         // stopped, or cut by the server stopping (its engine no longer stores nor decodes): the job stays `importing`,
-        // which the next start makes `ready` (interrupted), never `failed`. A run that ended before the stop came is
-        // saved `done` as any, unless it was discarded
+        // which the next start starts again (or, once too often, fails). Stopped by the watchdog, it is `failed`
+        // (`stalled`) already. A run that ended before the stop came is saved `done` as any, unless it was discarded
         let stopped = live.stop.load(Ordering::Relaxed) || e.is_stopping();
+        if let Err(x) = &r {
+            tracing::info!("import {id2}: CAN import stopped: {x}");
+        }
         if stopped && (r.is_err() || !all2.lock().jobs.contains_key(&id2)) {
             // discarded: its folder went with it (unless the spool came back meanwhile: then it goes now)
             if !all2.lock().jobs.contains_key(&id2) {
@@ -1776,6 +1926,63 @@ fn start_can(app: &AppState, all: &Imports, e: Arc<Engine>, mut j: Job) -> ApiRe
     });
     let view = view_of(all, &j);
     Ok((view, j.name))
+}
+
+/// Looks at a running CAN import every [`Imports::watch_every`] until it no longer runs ([`watch_once`]).
+fn spawn_watchdog(app: &AppState, all: &Arc<Imports>, id: &str) {
+    let (app, all, id) = (app.clone(), all.clone(), id.to_string());
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(all.watch_every()).await;
+            let (app, all, id) = (app.clone(), all.clone(), id.clone());
+            let on = tokio::task::spawn_blocking(move || watch_once(&app, &all, &id)).await;
+            if !matches!(on, Ok(true)) {
+                return;
+            }
+        }
+    });
+}
+
+/// One look of the watchdog at the running CAN import `id` (the server's clock): moved on since the last look (an
+/// entry read, a log stored, one of its logs taken by the engine), noted (`progress_ms`); not for [`STALL_MS`], it
+/// is told to stop and fails (`stalled`), which gives the import slot back at once (its thread ends at its next
+/// step). `false` once it no longer runs.
+fn watch_once(app: &AppState, all: &Imports, id: &str) -> bool {
+    let now = app.now();
+    let mut st = all.lock();
+    let Some(l) = st.live.get(id).cloned() else { return false };
+    let Some(p) = l.progress.clone() else { return false };
+    let saw = (p.moves(), l.read.load(Ordering::Relaxed));
+    {
+        let mut seen = l.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if *seen != saw {
+            *seen = saw;
+            l.progress_ms.store(now, Ordering::Relaxed);
+            return true;
+        }
+    }
+    let since = l.progress_ms.load(Ordering::Relaxed);
+    if now.saturating_sub(since) < STALL_MS {
+        return true;
+    }
+    let Some(j) = st.jobs.get_mut(id).filter(|j| j.status == "importing") else { return false };
+    let phase = p.phase().as_str();
+    tracing::warn!("import {id}: no progress for {} s ({phase}), stopped as stalled", (now - since) / 1000);
+    l.stop.store(true, Ordering::Relaxed);
+    j.fail(
+        now,
+        "stalled",
+        format!(
+            "The import did not move on for over {} minutes (it was {}), so it was stopped. The logs it stored are \
+             kept: start a new import of the same file to import the rest.",
+            STALL_MS / 60_000,
+            phase.replace('_', " ")
+        ),
+    );
+    if let Err(e) = save(app, j) {
+        tracing::warn!("import {id}: {}", e.message);
+    }
+    false
 }
 
 /// Whether an admin may know of a lot: it came off and went to no car the admin does not see (an admin limited to some
