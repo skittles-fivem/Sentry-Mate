@@ -17,7 +17,8 @@ const LAT_KEEP: usize = 2_000_000;
 const MARKS_KEEP: usize = 2_000;
 /// The chaos actions kept in the "recently done" ring.
 const DONE_KEEP: usize = 300;
-/// The page draws its live values at most once a second; a page mark gets this much more than the threshold.
+/// The page draws its live values at most once a second: a log the live stream showed must be drawn this long after
+/// (its pace and a margin), and a page mark gets this much more than the threshold from its due time.
 pub const PAGE_SLACK_MS: u64 = 2_000;
 
 /// A log a car's Overview must show: shown once a `now` of the car carries a value read from the car (`sources`

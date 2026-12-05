@@ -183,11 +183,13 @@ pub async fn stalls(c: Arc<Capture>, mut stop: Stop) {
                         new.push((id.clone(), "data", m.what.clone(), m.target_ms, m.due_ms, m.accepted_ms));
                     }
                 }
-                // the page: only a log the live stream showed and the page did not draw
+                // the page: a log the live stream showed and the page did not draw within its pace (a second, and a
+                // margin), once it is late from its due time (a stream that was late and a page that adds to it are a
+                // page stall; a log the stream has not shown yet is the data stall's)
                 if let Some(m) = t.page_marks.front_mut()
                     && m.stall.is_none()
                     && now.saturating_sub(m.due_ms) > threshold + PAGE_SLACK_MS
-                    && m.streamed_ms.is_some_and(|at| now.saturating_sub(at) > threshold + PAGE_SLACK_MS)
+                    && m.streamed_ms.is_some_and(|at| now.saturating_sub(at) > PAGE_SLACK_MS)
                 {
                     new.push((id.clone(), "page", m.what.clone(), m.target_ms, m.due_ms, m.accepted_ms));
                     m.stall = Some(usize::MAX);
@@ -471,7 +473,8 @@ pub async fn full_rebuild(web: Arc<Web>, s: S, mut stop: Stop) {
             if j["cancelling"] == true {
                 f.hold = "cancelling".into();
             }
-            let working = f.state == "running" && f.hold.is_empty();
+            // (queued, it waits for its turn and does nothing heavy: not working)
+            let working = f.state == "running" && f.hold.is_empty() && f.phase != "queued";
             if !working {
                 f.this_working_ms = 0;
             }
