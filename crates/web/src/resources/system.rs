@@ -113,6 +113,23 @@ pub fn missing_scan() -> MissingScan {
     *MISSING_SCAN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Runs `work` (a key's judging, whose blocking part writes the judge's records) as a task of its own that owns `held`
+/// (the gate's pass and the history's writer) until `work` ended: the look that waits for it may be aborted (a stop,
+/// an import switched to, a move), and that ends neither the judging under way (its blocking part goes on) nor what it
+/// holds, so the stop and the gate's pause wait for the judging, not only for the look. `None`: the work panicked.
+async fn held_until_done<H, T>(held: H, work: impl std::future::Future<Output = T> + Send + 'static) -> Option<T>
+where
+    H: Send + 'static,
+    T: Send + 'static,
+{
+    tokio::spawn(async move {
+        let _held = held;
+        work.await
+    })
+    .await
+    .ok()
+}
+
 async fn scan_keys(app: &AppState, gate: &gate::Gate, e: &Arc<Engine>, keys: Vec<String>) -> usize {
     let mut found = 0;
     for key in keys {
@@ -123,9 +140,15 @@ async fn scan_keys(app: &AppState, gate: &gate::Gate, e: &Arc<Engine>, keys: Vec
         let Some(pass) = through_gate(gate).await else { continue };
         // (none once the history is stopping: the rest is looked at by the next start's scan)
         let Ok(writer) = app.history_writer() else { break };
-        let uploading = e.store().uploading(&key).await;
-        let r = e.judge().scan_missing(&key, uploading).await;
-        drop((pass, writer));
+        let (e2, k2) = (e.clone(), key.clone());
+        let Some(r) = held_until_done((pass, writer), async move {
+            let uploading = e2.store().uploading(&k2).await;
+            e2.judge().scan_missing(&k2, uploading).await
+        })
+        .await
+        else {
+            continue;
+        };
         let scan = match r {
             Ok(s) => s,
             // not the key: the server's log is kept in the clear
@@ -199,8 +222,10 @@ pub async fn rejudge_old_logs(app: &AppState, gate: &gate::Gate) -> u64 {
         let Some(pass) = through_gate(gate).await else { continue };
         // (none once the history is stopping: a key not judged again yet is at the next start)
         let Ok(writer) = app.history_writer() else { break };
-        let r = e.judge().rejudge_old(&key).await;
-        drop((pass, writer));
+        let (e2, k2) = (e.clone(), key.clone());
+        let Some(r) = held_until_done((pass, writer), async move { e2.judge().rejudge_old(&k2).await }).await else {
+            continue;
+        };
         let done = match r {
             Ok(Some(d)) if d.judged > 0 => d,
             Ok(_) => continue,
@@ -1332,4 +1357,41 @@ async fn system_health(State(app): State<AppState>, v: crate::Viewer, p: Params)
         }
     }
     Ok(axum::response::IntoResponse::into_response(Json(v)))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    /// The look for missing logs (or the judging again of old ones) aborted by a stop while a key's judging runs:
+    /// the writer it took is held until that judging ended, so the stop waits for it, not only for the look.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_aborted_look_holds_its_writer_until_the_keys_judging_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let store = ingest::Store::new(data.join("can"), v.clone());
+        let e = Engine::new(db::Db::open(&data, v, db::Options::default()).unwrap(), store, engine::Options::default());
+        let (go_on, judging) = tokio::sync::oneshot::channel::<()>();
+        let writer = e.hold_writer().unwrap();
+        let look = tokio::spawn(held_until_done(writer, async move {
+            // (a key's judging that takes a while)
+            let _ = judging.await;
+        }));
+        // (the judging under way)
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        look.abort();
+        let _ = look.await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(e.writers_running(), 1, "the abort gave back the writer while the judging still ran");
+        go_on.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while e.writers_running() > 0 {
+            assert!(Instant::now() < until, "the writer was not given back once the judging ended");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 }
