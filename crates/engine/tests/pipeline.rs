@@ -2525,3 +2525,88 @@ fn the_window_s_state_is_written_into_the_now_under_the_now_lock() {
         assert_eq!(unlocked.load(std::sync::atomic::Ordering::SeqCst), 0, "written without the Now lock");
     });
 }
+
+/// What a car's history reads as through `e`, for comparing it with a full rebuild's: drives, charges, states, and
+/// each log's outcome and samples.
+type Picture = ((Rows, Rows), Vec<(&'static str, u64)>, Vec<(String, &'static str, Option<u32>)>);
+
+fn picture(e: &Engine, car: u32) -> Picture {
+    let states = query::timeline::states(e, car, &Period::all(), &Paging::first(500))
+        .unwrap()
+        .body
+        .items
+        .into_iter()
+        .map(|s| (s.state, s.start_ms))
+        .collect();
+    let logs = logs_of(e, car).into_iter().map(|l| (l.name, l.decoded, l.samples)).collect();
+    (rows_of(e, car), states, logs)
+}
+
+/// A stop while the car's lane works through a backlog of logs waits for the lane as for the engine's other threads
+/// that write the data folder: the lane ends before its next log, giving the rest back, and nothing is written once
+/// the stop said those threads ended (a restart, an import switch or a move may go on then). The next engine on the
+/// same folder works the backlog off, and the history it makes is the one a full rebuild makes of the same logs.
+#[test]
+fn a_stop_during_a_lanes_backlog_waits_for_the_lane_and_the_next_start_finishes_it_as_a_full_rebuild_would() {
+    const BACKLOG: u64 = 30;
+    let what = |i: u64| match i {
+        0 | 12 => Minute::Drive,
+        5 | 6 => Minute::Charging,
+        _ => Minute::Parked,
+    };
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        let (name, log, side) = minute(0, what(0));
+        upload(&k, &name, &log).await;
+        upload(&k, &format!("{name}.json"), &side).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        // a logger's backlog, each log taking the lane a while
+        k.engine.lane_log_pause_for_tests(150);
+        for i in 1..=BACKLOG {
+            let (name, log, side) = minute(i, what(i));
+            upload(&k, &name, &log).await;
+            upload(&k, &format!("{name}.json"), &side).await;
+        }
+        let decoded = |e: &Engine| logs_of(e, car).iter().filter(|l| l.decoded != "not_yet").count();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while decoded(&k.engine) < 5 {
+            assert!(std::time::Instant::now() < until, "the lane never got going");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(k.engine.writers_running() >= 1, "the lane under way is not counted as writing the data folder");
+        let e = k.engine.clone();
+        let t = std::time::Instant::now();
+        let ended =
+            tokio::task::spawn_blocking(move || e.stop_writers(std::time::Duration::from_secs(20))).await.unwrap();
+        assert!(ended, "the stop gave up on the lane");
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "the lane did not end at its next log: {:?}",
+            t.elapsed()
+        );
+        assert_eq!(k.engine.writers_running(), 0);
+        assert!(!k.engine.lane_busy_for_tests(car), "the lane still has logs after the stop");
+        let stopped = picture(&k.engine, car);
+        let done = stopped.2.iter().filter(|l| l.1 != "not_yet").count();
+        assert!(done < BACKLOG as usize, "the backlog was done before the stop: the test proves nothing");
+        // (the backlog left would take the lane over a second more)
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert_eq!(picture(&k.engine, car), stopped, "written after the stop said the engine's writers ended");
+
+        // the next engine on the same folder works the backlog off
+        let again = Engine::new(k.db.clone(), k.store.clone(), Options { workers: 2, ..Options::default() });
+        again.start().unwrap();
+        again.idle().await;
+        assert_eq!(again.stats().failures, 0, "{:?}", again.stats().last_error);
+        assert_eq!(decoded(&again), BACKLOG as usize + 1, "{:#?}", logs_of(&again, car));
+        let worked_off = picture(&again, car);
+        assert!(!worked_off.0.0.is_empty() && !worked_off.0.1.is_empty(), "{:?}", worked_off.0);
+        // and it is what a full rebuild makes of the same logs
+        again.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        let r = full_done(&again).await;
+        assert_eq!(r.status, engine::full::FullStatus::Done, "{r:#?}");
+        assert_eq!(picture(&again, car), worked_off);
+    });
+}

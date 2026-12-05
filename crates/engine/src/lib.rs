@@ -1432,14 +1432,23 @@ impl Engine {
         let permits = Arc::new(tokio::sync::Semaphore::new(self.inner.opts.workers.max(1)));
         while let Some(w) = rx.recv().await {
             let Ok(permit) = permits.clone().acquire_owned().await else { break };
+            // (the work may write the data folder by itself: none starts once the engine is stopping, and a stop waits
+            // for one under way, [`Engine::stop_writers`]; what is let go so is the next start's, whose look at every
+            // car and key does it again)
+            let Some(writer) = self.writer() else {
+                self.let_go(&w);
+                continue;
+            };
             let e = self.clone();
             self.inner.counters.queued.fetch_add(1, Ordering::Relaxed);
             let rt = tokio::runtime::Handle::current();
             Engine::background(&rt, "engine-work", move || {
+                let _writer = writer;
                 let _working = WorkingGuard::new(&e, &w);
                 // (a log handed to its car's lane is counted done by the lane)
                 let mut handed = false;
-                let r = match w {
+                // (the engine stopping stops a decoding of a stored log under way)
+                let r = query::decoding::with_cancel(e.inner.stopping.clone(), || match w {
                     Work::Log { key, name, bulk } => e.work_log(&key, &name, bulk).map(|h| handed = h),
                     Work::Reconcile { car } => e.work_reconcile(car),
                     Work::ApiData { car, .. } => e.work_api_data(car),
@@ -1447,7 +1456,7 @@ impl Engine {
                     Work::ApiBuild { car } => e.work_api_build(car),
                     Work::OffCan { input, car, at_ms, values } => e.work_off_can(input, car, at_ms, *values),
                     Work::InvoicePrices => invoice_prices::run(&e),
-                };
+                });
                 if let Err(err) = r {
                     e.failed(&err);
                 }
@@ -1458,6 +1467,19 @@ impl Engine {
                 drop(permit);
             });
         }
+    }
+
+    /// Work sent and not started because the engine is stopping, let go (counted done). A log of a key no car claimed
+    /// lets go the key's logs that waited behind it too ([`Inner::key_wait`]): all are in the store and the judge's
+    /// book, and the next start's look at every key and car ([`Work::Reconcile`]) works on them.
+    fn let_go(&self, w: &Work) {
+        let mut n = 1;
+        if let Work::Log { key, .. } = w
+            && let Some(rest) = lock(&self.inner.key_wait).remove(key)
+        {
+            n += rest.len() as u64;
+        }
+        self.inner.outstanding.fetch_sub(n, Ordering::SeqCst);
     }
 
     pub(crate) fn failed(&self, err: &Error) {

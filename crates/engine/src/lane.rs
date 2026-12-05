@@ -242,12 +242,34 @@ impl Engine {
         if !start {
             return;
         }
+        // (the lane writes the data folder by itself: none starts once the engine is stopping, and a stop waits for
+        // one under way, [`Engine::stop_writers`])
+        let Some(writer) = self.writer() else {
+            self.lane_let_go(car);
+            return;
+        };
         let e = self.clone();
+        // the engine stopping ends the lane before its next log, and stops a decoding of a stored log under way
+        let run = move || {
+            let _writer = writer;
+            crate::query::decoding::with_cancel(e.inner.stopping.clone(), || e.lane_run(car));
+        };
         match self.handle() {
-            Ok(rt) => Engine::background(&rt, "engine-lane", move || e.lane_run(car)),
+            Ok(rt) => Engine::background(&rt, "engine-lane", run),
             // (no runtime: the engine is not started; worked on here)
-            Err(_) => e.lane_run(car),
+            Err(_) => run(),
         }
+    }
+
+    /// The engine is stopping: the car's lane, and the logs waiting in it, are let go (counted done) and its thread,
+    /// if one runs, ends. Those logs are in the store and the judge's book with no record in the car's history yet
+    /// (a log is recorded only once worked on to its end), and the windows noted left to rebuild stay noted: the next
+    /// start's look at every car ([`Engine::reconcile`], [`Engine::lane_look`]) hands them all to the lane again.
+    fn lane_let_go(&self, car: CarId) {
+        let Some(lane) = lock(&self.inner.lanes.map).remove(&car) else { return };
+        let logs = (lane.live.len() + lane.bulk.len()) as u64;
+        self.inner.counters.queued.fetch_sub(logs, Ordering::Relaxed);
+        self.inner.outstanding.fetch_sub(logs + u64::from(lane.dirty), Ordering::SeqCst);
     }
 
     /// Has the car's lane rebuild the windows noted left to rebuild, once it has no live log waiting (in turn with a
@@ -381,6 +403,11 @@ impl Engine {
         // (the last run rebuilt noted windows: a run of bulk logs, when some wait, goes before the next)
         let mut after_dirty = false;
         loop {
+            // (the engine stopping: the logs left, given back to the lane, are the next start's)
+            if self.is_stopping() {
+                self.lane_let_go(car);
+                return;
+            }
             let (batch, run) = {
                 let mut m = lock(&self.inner.lanes.map);
                 let Some(lane) = m.get_mut(&car) else { return };
@@ -516,15 +543,16 @@ impl Engine {
         let mut retry = false;
         while i < batch.len() {
             // (tests: no more bulk logs let through for now; waited for with the car let go)
-            while bulk && self.inner.lane_bulk_permits.load(Ordering::SeqCst) == 0 {
+            while bulk && self.inner.lane_bulk_permits.load(Ordering::SeqCst) == 0 && !self.is_stopping() {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            // (a live log came meanwhile: before the rest of these bulk ones; a fresh one: before the rest of these)
+            // (a live log came meanwhile: before the rest of these bulk ones; a fresh one: before the rest of these;
+            // the engine stopping: the rest given back, for the next start)
             let yields = match run {
                 Run::Bulk => self.lane_has_live(car),
                 Run::Live | Run::Later => self.lane_has_fresh(car),
             };
-            if i > 0 && yields {
+            if self.is_stopping() || (i > 0 && yields) {
                 self.lane_unshift(car, batch[i..].to_vec(), run);
                 break;
             }
@@ -539,6 +567,11 @@ impl Engine {
             let since = std::time::Instant::now();
             let mut spans = Vec::new();
             while let Some(t) = batch.get(i) {
+                // (the engine stopping: no further log begun, the one under way worked on to its end; one not begun has
+                // no record in the car's history, and the next start's look hands it to the lane again)
+                if self.is_stopping() {
+                    break;
+                }
                 // (tests: a bulk log not let through yet: the car let go while the lane waits for it)
                 if bulk && !self.lane_bulk_permit() {
                     break;
@@ -595,7 +628,9 @@ impl Engine {
                     break;
                 }
             }
+            // (the engine stopping: their windows stay noted left to rebuild, the next start's look rebuilds them)
             if !spans.is_empty()
+                && !self.is_stopping()
                 && let Err(err) = self.lane_rebuild(car, &spans)
             {
                 // (their windows stay noted dirty: the lane rebuilds them a little later)
