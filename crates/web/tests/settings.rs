@@ -1236,3 +1236,24 @@ async fn release_check_against_a_fake_github() {
         (json!("off"), Value::Null, Value::Null)
     );
 }
+
+/// Once the history is stopping (a restart, an import switched to, a move), a request whose work may write its data
+/// folder is refused (`503 stopping`, with `Retry-After`) rather than run beside the data folder changing, while
+/// signing in and what only reads to answer (the connections' overview) still answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn once_the_history_is_stopping_a_request_that_may_write_is_refused_and_reads_still_answer() {
+    let t = bare().await;
+    let mut admin = t.s.admin().await;
+    let v1 = ok(&mut admin, "/api/v1/settings").await["version"].as_u64().unwrap();
+    t._engine.stopping();
+    for r in [
+        admin.get("/api/v1/settings").await,
+        admin.patch("/api/v1/settings", json!({ "version": v1, "range": "ideal" })).await,
+    ] {
+        assert_eq!((r.status, r.code().as_deref()), (503, Some("stopping")), "{}", r.text());
+        assert!(r.header("retry-after").is_some(), "no Retry-After");
+    }
+    assert_eq!(t._engine.writers_running(), 0, "a refused request holds a writer");
+    let mut again = t.s.sign_in_admin().await;
+    ok(&mut again, "/api/v1/integrations/overview").await;
+}

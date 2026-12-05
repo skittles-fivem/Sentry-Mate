@@ -91,7 +91,7 @@ pub fn routes() -> Router<AppState> {
 
 async fn overview(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<Json<Value>> {
     let day = Today::of(&app, &v);
-    app.blocking(move |app| Ok(Json(shown_to(&v, build_for(app, &day))))).await
+    app.blocking_reads(move |app| Ok(Json(shown_to(&v, build_for(app, &day))))).await
 }
 
 /// `POST /integrations/overview/{connection}/clear` (no body): the counters of one connection start again from now (the
@@ -147,7 +147,7 @@ async fn clear(
         &format!("Cleared the counters of {label}: its tries, errors and hourly counts start again from now."),
     )
     .await?;
-    app.blocking(move |app| Ok(Json(shown_to(&v, build_for(app, &day))))).await
+    app.blocking_reads(move |app| Ok(Json(shown_to(&v, build_for(app, &day))))).await
 }
 
 /// The overview as `v` may see it. An admin who sees every car: all of it. An admin of some cars: the CAN Bridge

@@ -100,8 +100,11 @@ impl Heavy {
 }
 
 /// Runs `f` (a log-decoding engine query) off the async threads in `turn`, with a cancel flag that is set once this
-/// future is dropped.
+/// future is dropped. `writer`: the history's ([`crate::AppState::history_writer`], taken once the turn is had, never
+/// while waiting for it), held while `f` runs: a stop of the history waits for it (a query may keep what it worked
+/// out), and once the history is stopping none starts (`503 stopping`).
 pub(crate) async fn blocking<R: Send + 'static>(
+    writer: Option<engine::HeldWriter>,
     turn: Turn,
     f: impl FnOnce() -> ApiResult<R> + Send + 'static,
 ) -> ApiResult<R> {
@@ -109,6 +112,7 @@ pub(crate) async fn blocking<R: Send + 'static>(
     let _cancel = CancelOnDrop(flag.clone());
     tokio::task::spawn_blocking(move || {
         let _turn = turn;
+        let _writer = writer;
         engine::query::decoding::with_cancel(flag, f)
     })
     .await
@@ -178,7 +182,7 @@ mod tests {
         let h = Heavy::new(1, Duration::from_millis(50));
         let turn = h.turn(1).await.unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let req = tokio::spawn(blocking(turn, move || {
+        let req = tokio::spawn(blocking(None, turn, move || {
             // a long decode: it looks at the flag as it goes
             let t = Instant::now();
             while !cancelled() && t.elapsed() < Duration::from_secs(10) {

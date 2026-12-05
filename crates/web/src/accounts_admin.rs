@@ -173,7 +173,7 @@ async fn list(State(app): State<AppState>, Admin(v): Admin, q: Params) -> ApiRes
     // a CSV answer is every account, not one page
     let (limit, after) = if q.wants_csv()? { (usize::MAX - 1, None) } else { (paging.limit, after) };
     let q2 = q.clone();
-    app.blocking(move |app| {
+    app.blocking_reads(move |app| {
         // pages over the accounts `v` is told of alone: a page of an admin of some cars is read on until it is full,
         // and its cursor names the last account it gives (never one they are not told of, nor a hint that one is
         // there)
@@ -215,7 +215,7 @@ async fn list(State(app): State<AppState>, Admin(v): Admin, q: Params) -> ApiRes
 
 async fn one(State(app): State<AppState>, Admin(v): Admin, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let id = account_id(&id)?;
-    app.blocking(move |app| {
+    app.blocking_reads(move |app| {
         seen_account(app, &v, id)?;
         let (a, cars) = load(app, id)?;
         Ok(Json(account_json(app, &a, &cars)))
@@ -281,7 +281,7 @@ async fn create(
     v.mark_audited();
     let v2 = v.clone();
     let out = app
-        .blocking(move |app| {
+        .blocking_reads(move |app| {
             let new = NewAccount { name: &name, password: &password, role, cars };
             let a = app.accounts.create_account(v2.signed_in(), Confirm::new(&confirm, code.as_deref()), new).map_err(
                 |e| match e {
@@ -320,7 +320,7 @@ async fn patch(
     });
     {
         let v2 = v.clone();
-        app.blocking(move |app| seen_account(app, &v2, id)).await?;
+        app.blocking_reads(move |app| seen_account(app, &v2, id)).await?;
     }
     let cars = body_cars(&app, &v, &body, false, &mut f)?;
     let password = body.str("password")?.filter(|p| !p.is_empty()).map(|p| Zeroizing::new(p.to_string()));
@@ -339,7 +339,7 @@ async fn patch(
     v.mark_audited();
     let v2 = v.clone();
     let (out, cars_changed, password_changed) = app
-        .blocking(move |app| {
+        .blocking_reads(move |app| {
             // one change at a time: the version is compared and the change made under one lock, so of two changes
             // sent with the same version one wins and the other gets 409
             let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
@@ -423,13 +423,13 @@ async fn remove(
     body.only(&["confirm_password", "code", "version"])?;
     {
         let v2 = v.clone();
-        app.blocking(move |app| seen_account(app, &v2, id)).await?;
+        app.blocking_reads(move |app| seen_account(app, &v2, id)).await?;
     }
     let confirm = confirm_password(Some(&body), &headers)?;
     let code = confirm_code(Some(&body), &headers)?;
     v.mark_audited();
     let v2 = v.clone();
-    app.blocking(move |app| {
+    app.blocking_reads(move |app| {
         app.accounts.remove_account(v2.signed_in(), Confirm::new(&confirm, code.as_deref()), id)?;
         app.prefs.remove(id)
     })
@@ -449,14 +449,14 @@ async fn two_step_off(
     body.only(&["confirm_password", "code"])?;
     {
         let v2 = v.clone();
-        app.blocking(move |app| seen_account(app, &v2, id)).await?;
+        app.blocking_reads(move |app| seen_account(app, &v2, id)).await?;
     }
     let confirm = confirm_password(Some(&body), &headers)?;
     let code = confirm_code(Some(&body), &headers)?;
     v.mark_audited();
     let v2 = v.clone();
     let out = app
-        .blocking(move |app| {
+        .blocking_reads(move |app| {
             app.accounts.disable_two_step(v2.signed_in(), Confirm::new(&confirm, code.as_deref()), id)?;
             let (a, cars) = load(app, id)?;
             Ok(Json(account_json(app, &a, &cars)))
@@ -488,7 +488,7 @@ async fn put_policy(
     let code = confirm_code(Some(&body), &headers)?;
     v.mark_audited();
     let v2 = v.clone();
-    app.blocking(move |app| {
+    app.blocking_reads(move |app| {
         Ok(app.accounts.set_two_step_policy(v2.signed_in(), Confirm::new(&confirm, code.as_deref()), policy)?)
     })
     .await?;
@@ -521,7 +521,7 @@ async fn audit(State(app): State<AppState>, Admin(v): Admin, q: Params) -> ApiRe
     }
     let filter = AuditFilter::of(&q)?;
     let q2 = q.clone();
-    app.blocking(move |app| {
+    app.blocking_reads(move |app| {
         let audit = app.accounts.audit();
         // (an admin of some cars: the accounts they are told of, by name and as an entry's target)
         let seen = (!v.sees_every_car()).then(|| {

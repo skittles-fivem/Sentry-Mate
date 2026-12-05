@@ -204,7 +204,7 @@ async fn job_shown(app: &AppState, access: &CarAccess) -> Option<Value> {
     let access = access.clone();
     let now = app.now();
     let status = app
-        .blocking(move |_| {
+        .blocking_reads(move |_| {
             crate::resources::full_rebuild::status_seen(&e, &|c| access.allows(c), now)
                 .map_err(|x| crate::ApiError::server(x.to_string()))
         })
@@ -251,7 +251,8 @@ impl St {
     async fn recheck(&mut self) -> Option<CarAccess> {
         let token = zeroize::Zeroizing::new(self.v.token().to_string());
         let client = self.v.client().clone();
-        let signed = self.app.blocking(move |app| Ok(app.accounts.authenticate(&token, &client).ok())).await.ok()??;
+        let signed =
+            self.app.blocking_reads(move |app| Ok(app.accounts.authenticate(&token, &client).ok())).await.ok()??;
         if signed.two_step_setup_only {
             return None;
         }

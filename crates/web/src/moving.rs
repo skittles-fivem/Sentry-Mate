@@ -503,7 +503,7 @@ pub(crate) async fn confirm(app: &AppState, v: &crate::Viewer, body: &JsonBody) 
     let password = body.req_str("password")?.to_string();
     let code = body.str("two_step")?.map(str::to_string);
     let v = v.clone();
-    app.blocking(move |app| match app.accounts.confirm(v.signed_in(), &password, code.as_deref()) {
+    app.blocking_reads(move |app| match app.accounts.confirm(v.signed_in(), &password, code.as_deref()) {
         Ok(()) => Ok(()),
         Err(accounts::Error::WrongPassword | accounts::Error::WrongCredentials) => {
             Err(ApiError::new(403, "wrong_password", "That password is not right.")
@@ -565,7 +565,7 @@ fn paused(app: &AppState) -> bool {
 
 async fn system_move(State(app): State<AppState>, Admin(_): Admin) -> ApiResult<Json<Value>> {
     let s = site(&app)?;
-    app.blocking(move |app| old_view(&s, app).map(Json)).await
+    app.blocking_reads(move |app| old_view(&s, app).map(Json)).await
 }
 
 /// `POST /system/move` `{ password, two_step?, anywhere?, replace? }`: a move code, shown this once.
@@ -575,7 +575,7 @@ async fn make_code(State(app): State<AppState>, Admin(v): Admin, body: JsonBody)
     confirm(&app, &v, &body).await?;
     let s = site(&app)?;
     let (mut out, id) = app
-        .blocking(move |app| {
+        .blocking_reads(move |app| {
             let made = moving::old::make_code(&s.data, &app.vault, anywhere, replace).map_err(moving_error)?;
             let mut out = old_view(&s, app)?;
             if let Value::Object(m) = &mut out {
@@ -596,7 +596,7 @@ async fn make_code(State(app): State<AppState>, Admin(v): Admin, body: JsonBody)
 async fn cancel_move(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<Json<Value>> {
     let s = site(&app)?;
     let (out, what) = app
-        .blocking(move |app| {
+        .blocking_reads(move |app| {
             let c = moving::old::cancel(&s.data, &app.vault).map_err(moving_error)?;
             let (what, id) = match c {
                 moving::old::Cancelled::Nothing => ("nothing", String::new()),
@@ -629,7 +629,7 @@ async fn undo_move(State(app): State<AppState>, Admin(v): Admin, body: JsonBody)
     confirm(&app, &v, &body).await?;
     let s = site(&app)?;
     let out = app
-        .blocking(move |app| {
+        .blocking_reads(move |app| {
             let Some(moved) = moving::old::undo(&s.data, &app.vault).map_err(moving_error)? else {
                 return Err(ApiError::conflict("not_moved", "This server has not moved."));
             };
@@ -1145,7 +1145,7 @@ enum Taken {
 async fn retry_pending(s: &Arc<MoveSite>, app: &AppState) -> ApiResult<()> {
     if s.has_pending() {
         let s = s.clone();
-        app.blocking(move |app| {
+        app.blocking_reads(move |app| {
             s.retry_pending(app);
             Ok(())
         })
@@ -1587,7 +1587,7 @@ async fn claim(State(app): State<AppState>, Extension(conn): Extension<Conn>, bo
     let typed = normal_code(body.req_str("setup_code")?);
     let s = site(&app)?;
     let file = app.setup_code_file.clone().unwrap_or_else(|| app.dir.join("SETUP-CODE.txt"));
-    app.blocking(move |app| {
+    app.blocking_reads(move |app| {
         if !app.accounts.needs_setup() {
             return Err(ApiError::conflict("setup_done", "This server is set up: sign in."));
         }
@@ -1633,7 +1633,7 @@ async fn fresh(
     let zone = body.str("time_zone")?.map(str::to_string);
     let s = site(&app)?;
     let recovery_file = s.recovery_file();
-    app.blocking(move |app| {
+    app.blocking_reads(move |app| {
         let _gate = s.setup_gate();
         let code = claimed(app, &s, &headers)?;
         refuse_if_busy(&s)?;
@@ -1809,7 +1809,7 @@ async fn move_here(
         return Err(ApiError::bad_input("code", &e.to_string()));
     }
     let s = site(&app)?;
-    app.blocking(move |app| {
+    app.blocking_reads(move |app| {
         // held until the move's files are on disk: no first admin is made in between
         let gate = s.setup_gate();
         claimed(app, &s, &headers)?;
@@ -1865,7 +1865,7 @@ async fn move_finish(
     }
     let key = Zeroizing::new(body.req_str("recovery_key")?.trim().to_string());
     let s = site(&app)?;
-    app.blocking(move |app| {
+    app.blocking_reads(move |app| {
         claimed(app, &s, &headers)?;
         let Some(st) = moving::pull::status(&s.data, &s.keys).map_err(moving_error)? else {
             return Err(ApiError::new(404, "no_such_job", "No move into this server is under way."));
@@ -1925,7 +1925,7 @@ pub(crate) fn job_target(job: &Value) -> String {
 
 async fn setup_job(State(app): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let s = site(&app)?;
-    app.blocking(move |app| {
+    app.blocking_reads(move |app| {
         // once set up, still for the browser that holds the claim: the page shows the restore's `done` and `result`
         if app.accounts.needs_setup() || holds_claim(app, &s, &headers).is_none() {
             claimed(app, &s, &headers)?;
@@ -1941,7 +1941,7 @@ async fn give_up_job(
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     let s = site(&app)?;
-    app.blocking(move |app| {
+    app.blocking_reads(move |app| {
         claimed(app, &s, &headers)?;
         let job = job_view(app, &s)?.ok_or_else(|| ApiError::not_found("no_such_job"))?;
         if job["kind"] == "restore" {

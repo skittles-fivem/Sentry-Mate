@@ -1032,7 +1032,7 @@ async fn reconfirm(app: &AppState, v: &Viewer, body: Option<&JsonBody>, headers:
     let password = confirm_password(body, headers)?;
     let code = confirm_code(body, headers)?;
     let v2 = v.clone();
-    app.blocking(move |app| Ok(app.accounts.confirm(v2.signed_in(), &password, code.as_deref())?)).await
+    app.blocking_reads(move |app| Ok(app.accounts.confirm(v2.signed_in(), &password, code.as_deref())?)).await
 }
 
 async fn upload(State(app): State<AppState>, Admin(v): Admin, req: Request) -> ApiResult<Response> {
@@ -1041,7 +1041,7 @@ async fn upload(State(app): State<AppState>, Admin(v): Admin, req: Request) -> A
     let zip_bytes = crate::ctx::read_body_within(req, MAX_ZIP_BYTES, UPLOAD_TIMEOUT).await?;
     let now = app.now();
     let meta = app
-        .blocking(move |app| {
+        .blocking_reads(move |app| {
             let checked = check_zip(&zip_bytes)?;
             app.packs.install(checked, now)
         })
@@ -1066,7 +1066,7 @@ async fn choose(
     }
     reconfirm(&app, &v, Some(&body), &headers).await?;
     let id2 = id.clone();
-    app.blocking(move |app| app.packs.choose(&id2)).await?;
+    app.blocking_reads(move |app| app.packs.choose(&id2)).await?;
     let (name, sha) = app.packs.meta(&id).map(|m| (m.name, m.sha256)).unwrap_or_else(|| (id.clone(), String::new()));
     let summary = format!("Chose the {name} design for everyone (SHA-256 {sha}).");
     v.audit(&app, "ui-pack-chosen", Some(&format!("ui-pack:{id}")), &summary).await?;
@@ -1091,7 +1091,7 @@ async fn remove(
     }
     reconfirm(&app, &v, Some(&body), &headers).await?;
     let id2 = id.clone();
-    let meta = app.blocking(move |app| app.packs.remove(&id2)).await?;
+    let meta = app.blocking_reads(move |app| app.packs.remove(&id2)).await?;
     let summary = format!("Removed the {} design, version {} (zip SHA-256 {}).", meta.name, meta.version, meta.sha256);
     v.audit(&app, "ui-pack-removed", Some(&format!("ui-pack:{id}")), &summary).await?;
     Ok(Json(json!({ "deleted": true, "id": id })))
@@ -1110,7 +1110,7 @@ async fn remove_reserved(
 async fn download(State(app): State<AppState>, _v: Viewer, Path(id): Path<String>) -> ApiResult<Response> {
     // one zip per loaded pack, built once and shared by every download of it
     let (id, body) = app
-        .blocking(move |app| {
+        .blocking_reads(move |app| {
             let pack = app.packs.get(&id)?;
             let zip = pack.zip();
             // a pack whose zip was just built now holds more: the cache counts it
@@ -1199,7 +1199,7 @@ pub async fn fallback(State(app): State<AppState>, req: Request) -> Response {
     let (ip, device) = (conn.map(|c| c.ip), crate::policy::device(&headers));
     // signing in and loading an uploaded pack both read files: off the async threads
     let pack = app
-        .blocking(move |app| {
+        .blocking_reads(move |app| {
             let own = match (token, ip) {
                 (Some(token), Some(ip)) => {
                     let client = accounts::Client::new(ip, &device);

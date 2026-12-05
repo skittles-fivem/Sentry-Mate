@@ -231,7 +231,7 @@ pub async fn guard(State(app): State<AppState>, req: Request, next: Next) -> Res
         let client = accounts::Client::new(conn.ip, &device(&parts.headers));
         let t = Zeroizing::new(token);
         let t2 = t.clone();
-        match app.blocking(move |app| Ok(app.accounts.authenticate(&t2, &client))).await {
+        match app.blocking_reads(move |app| Ok(app.accounts.authenticate(&t2, &client))).await {
             Ok(Ok(signed)) => {
                 if let Some(slot) = parts.extensions.get::<crate::server::ConnSlot>() {
                     slot.signed_in();

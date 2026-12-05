@@ -76,7 +76,7 @@ async fn run_as<T: Serialize + Send + 'static>(
     match heavy {
         Some(v) => {
             let turn = app.heavy.turn(v.id()).await?;
-            crate::heavy::blocking(turn, work).await
+            crate::heavy::blocking(app.history_writer()?, turn, work).await
         }
         None => app.blocking(move |_| work()).await,
     }
@@ -254,7 +254,7 @@ async fn list_answer_as<T: Serialize + Send + 'static>(
     let items = match heavy {
         Some(v) => {
             let turn = app.heavy.turn(v.id()).await?;
-            crate::heavy::blocking(turn, all_pages).await?
+            crate::heavy::blocking(app.history_writer()?, turn, all_pages).await?
         }
         None => app.blocking(move |_| all_pages()).await?,
     };
@@ -287,16 +287,21 @@ fn list(p: &Params, name: &str, max: usize) -> ApiResult<Vec<String>> {
 }
 
 async fn now(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
-    let app2 = app.clone();
-    answer(&app, &p, "now", move |e| {
-        // (the stored Now, with the car's live stream over it while its Overview shows it)
-        let view = q::now::shown_view(e, car)?;
-        // what the Wall Connector charging the car shows now (`null` when none does): its live amps, volts and
-        // phases, and the session's energy from the wall, labelled as its own
-        let wall_connector = super::wall_connector::live_of_car(&app2, e, car, &view);
-        Ok(WithWall { view, wall_connector })
-    })
-    .await
+    p.wants_csv()?;
+    let e = app.service::<Engine>()?;
+    // (the live Now only reads: it holds no writer of the history, never waits for one, and answers while the history
+    // stops, [`AppState::blocking_reads`])
+    let value = app
+        .blocking_reads(move |app| {
+            // (the stored Now, with the car's live stream over it while its Overview shows it)
+            let view = q::now::shown_view(&e, car).map_err(failed)?;
+            // what the Wall Connector charging the car shows now (`null` when none does): its live amps, volts and
+            // phases, and the session's energy from the wall, labelled as its own
+            let wall_connector = super::wall_connector::live_of_car(app, &e, car, &view);
+            serde_json::to_value(WithWall { view, wall_connector }).map_err(ApiError::server)
+        })
+        .await?;
+    crate::csv::answer(&p, "now", value)
 }
 
 /// `/now` with the Wall Connector's live part.

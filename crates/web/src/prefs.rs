@@ -222,7 +222,7 @@ pub fn account_zone(app: &AppState, id: AccountId) -> Option<String> {
 /// [`view`] off the async threads.
 pub async fn view_for(app: &AppState, id: AccountId, access: &CarAccess) -> ApiResult<Value> {
     let access = access.clone();
-    app.blocking(move |app| view(app, id, &access)).await
+    app.blocking_reads(move |app| view(app, id, &access)).await
 }
 
 async fn get_prefs(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value>> {
@@ -404,7 +404,7 @@ async fn patch_prefs(
     let changed: Vec<String> = body.0.keys().cloned().collect();
     let viewer = v.clone();
     let prefs = app
-        .blocking(move |app| {
+        .blocking_reads(move |app| {
             let id = viewer.id();
             app.prefs.update(id, |own| {
                 for (k, val) in body.0 {

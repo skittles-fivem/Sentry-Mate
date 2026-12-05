@@ -364,7 +364,7 @@ impl AppState {
 
     /// [`AppState::car_name`] from an async handler.
     pub async fn car_name_now(&self, car: CarId) -> String {
-        self.blocking(move |app| Ok(app.car_name(car))).await.unwrap_or_else(|_| format!("car {}", ids::car(car)))
+        self.blocking_reads(move |app| Ok(app.car_name(car))).await.unwrap_or_else(|_| format!("car {}", ids::car(car)))
     }
 
     /// Whether a car exists (not whether someone may see it: [`Viewer::sees`]).
@@ -377,8 +377,35 @@ impl AppState {
         self.cars.all()
     }
 
-    /// Runs account work (password hashing takes a few hundred ms on purpose) off the async threads.
+    /// Runs work off the async threads: an engine query, an edit, a setting saved. When the history runs (the engine
+    /// is a service), the work holds one of its writers while it runs ([`engine::Engine::hold_writer`]): it may write
+    /// the db or the data folder (an edit, a read that keeps what it worked out), and a stop of the history waits for
+    /// it before the data folder may change (a restart, an import switched to, a move). Once the history is stopping
+    /// it is not run: `503 stopping` with `Retry-After`. The writer is taken as the work starts and given back as it
+    /// ends: nothing waits for it, and it is never held while waiting for a lock the stop holds (the stop holds none
+    /// while it waits).
+    ///
+    /// Work that writes nothing of the history's and must answer while the history stops ([`AppState::blocking_reads`]):
+    /// the live Now and the event stream, signing in and the accounts, the move's own pages.
     pub async fn blocking<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&AppState) -> ApiResult<R> + Send + 'static,
+    ) -> ApiResult<R> {
+        let writer = self.history_writer()?;
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || {
+            // (given back once the work ended, however it ended)
+            let _writer = writer;
+            f(&me)
+        })
+        .await
+        .map_err(|e| ApiError::server(format!("a task failed: {e}")))?
+    }
+
+    /// [`AppState::blocking`] for work that never writes the db or the data folder of the history (account work:
+    /// password hashing takes a few hundred ms on purpose; the live Now; the event stream; the move's pages): it holds
+    /// no writer, a stop of the history does not wait for it, and it runs while the history stops.
+    pub async fn blocking_reads<R: Send + 'static>(
         &self,
         f: impl FnOnce(&AppState) -> ApiResult<R> + Send + 'static,
     ) -> ApiResult<R> {
@@ -386,6 +413,15 @@ impl AppState {
         tokio::task::spawn_blocking(move || f(&me))
             .await
             .map_err(|e| ApiError::server(format!("a task failed: {e}")))?
+    }
+
+    /// A writer of the history for work about to start ([`AppState::blocking`]): `None` when no history runs here;
+    /// `503 stopping` once it is stopping.
+    pub(crate) fn history_writer(&self) -> ApiResult<Option<engine::HeldWriter>> {
+        match self.service::<engine::Engine>() {
+            Ok(e) => e.hold_writer().map(Some).ok_or_else(ApiError::stopping),
+            Err(_) => Ok(None),
+        }
     }
 
     /// The cursor `after` of a list request, as the key of the last row it was given (`None`: the first page). A
