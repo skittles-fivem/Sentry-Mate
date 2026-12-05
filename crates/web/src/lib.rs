@@ -481,10 +481,16 @@ impl AppState {
     }
 
     /// A writer of the history for work about to start ([`AppState::blocking`]): `None` when no history runs here;
-    /// `503 stopping` once it is stopping.
+    /// `503 stopping` once it is stopping. On a server whose data moved away the history stopped for good with the
+    /// move and every change is refused before it gets here (`409 moved`): what is left are reads, which run without a
+    /// writer (`None`), so the web UI there still shows the data, read only, as the move's page says.
     pub fn history_writer(&self) -> ApiResult<Option<engine::HeldWriter>> {
         match self.service::<engine::Engine>() {
-            Ok(e) => e.hold_writer().map(Some).ok_or_else(ApiError::stopping),
+            Ok(e) => match e.hold_writer() {
+                Some(w) => Ok(Some(w)),
+                None if moving::data_moved(self) => Ok(None),
+                None => Err(ApiError::stopping()),
+            },
             Err(_) => Ok(None),
         }
     }
