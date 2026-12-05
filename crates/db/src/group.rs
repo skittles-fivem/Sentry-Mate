@@ -55,6 +55,8 @@ struct Writer<S: Logged> {
     newest: HashMap<u64, Arc<Outcome>>,
     /// The newest change taken in (maybe finished): what a caller whose decision was an error waits for.
     last: Option<Arc<Outcome>>,
+    /// Callers of [`GroupLog::quiet`] holding new changes off until they are done.
+    holding: usize,
     /// A thread panicked with the lock held or while leading: nothing is written any more.
     broken: bool,
 }
@@ -171,6 +173,7 @@ where
                 writing: false,
                 newest: HashMap::new(),
                 last: None,
+                holding: 0,
                 broken: false,
             }),
             turn: Condvar::new(),
@@ -226,6 +229,10 @@ where
     /// (it may stand on any of them); if one's write failed, that write's error is returned instead.
     pub(crate) fn write<R>(&self, ctx: &Ctx, key: u64, f: impl FnOnce(&S) -> Result<(Option<S::Op>, R)>) -> Result<R> {
         let mut w = self.lock();
+        // (a backup or a shadow copy waiting for the queue to empty: nothing new is taken in until it is done)
+        while w.holding > 0 && !w.broken {
+            w = self.sleep(w);
+        }
         if w.broken {
             return Err(poisoned());
         }
@@ -321,9 +328,13 @@ where
             }
         }
         let written = written.map_err(Arc::new);
-        for o in &lead.outcomes {
-            let _ = o.set(written.clone());
+        if written.is_ok() {
+            for o in &lead.outcomes {
+                let _ = o.set(Ok(()));
+            }
         }
+        // (a failed write's changes are failed below, with the lock held and the pending state put back: a caller
+        // that finds one failed never decides from a state still holding them)
         let mut folded = Ok(());
         if fold && written.is_ok() && lead.tail.as_ref().is_some_and(|t| t.fold_due::<S>(ctx)) {
             // the callers of what was written go on meanwhile; changes taken in wait for the new journal
@@ -343,10 +354,13 @@ where
         w.writing = false;
         self.turn.notify_all();
         if let Err(e) = &written {
+            w.lf.state = self.durable.read().unwrap_or_else(PoisonError::into_inner).clone();
+            for o in &lead.outcomes {
+                let _ = o.set(Err(e.clone()));
+            }
             for q in w.queue.drain(..) {
                 let _ = q.done.set(Err(e.clone()));
             }
-            w.lf.state = self.durable.read().unwrap_or_else(PoisonError::into_inner).clone();
         }
         w.tidy();
         self.weight.store(w.lf.weight(), Ordering::Relaxed);
@@ -356,10 +370,19 @@ where
     /// Runs `f` once nothing is being written or waits to be, with every write held off until it returns: the
     /// files then hold the pending state, which is the durable one (to copy them whole). Never folds: a copy needs
     /// no fold, so a fold that can't be written (a full disk) never fails one.
+    /// New changes are held off from the start (see [`Holding`]), so the queue empties within a write or two
+    /// however busy the fleet is.
     pub(crate) fn quiet<R>(&self, ctx: &Ctx, f: impl FnOnce(&LoggedFile<S>) -> Result<R>) -> Result<R> {
         let mut w = self.lock();
+        if w.broken {
+            return Err(poisoned());
+        }
+        w.holding += 1;
+        let mut hold = Holding { log: self, w: Some(w) };
         loop {
+            let Some(mut w) = hold.w.take() else { return Err(poisoned()) }; // (never: put back each turn)
             if w.broken {
+                hold.w = Some(w);
                 return Err(poisoned());
             }
             if w.writing {
@@ -367,8 +390,35 @@ where
             } else if !w.queue.is_empty() {
                 w = self.lead(ctx, w, false).0;
             } else {
-                return f(&w.lf);
+                let r = f(&w.lf);
+                hold.w = Some(w);
+                return r;
             }
+            hold.w = Some(w);
         }
+    }
+}
+
+/// A [`GroupLog::quiet`] holding new changes off (with the writer's lock, or between turns without it). Dropped,
+/// returned or panicked, it lets them go on.
+struct Holding<'a, S: Logged + Clone>
+where
+    S::Op: Clone,
+{
+    log: &'a GroupLog<S>,
+    w: Option<MutexGuard<'a, Writer<S>>>,
+}
+
+impl<S: Logged + Clone> Drop for Holding<'_, S>
+where
+    S::Op: Clone,
+{
+    fn drop(&mut self) {
+        let mut w = match self.w.take() {
+            Some(w) => w,
+            None => self.log.lock(),
+        };
+        w.holding -= 1;
+        self.log.turn.notify_all();
     }
 }

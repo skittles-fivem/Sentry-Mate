@@ -10,7 +10,7 @@ mod common;
 
 use common::*;
 use db::{Error, FleetQuery, Options, StateRow};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -320,6 +320,60 @@ fn a_failed_sync_fails_every_change_it_carried() {
     let before = entries(&t.db);
     t.reopen(Options::default());
     assert_eq!(entries(&t.db), before);
+}
+
+#[test]
+fn a_backup_is_not_held_off_by_writes_that_keep_coming() {
+    let t = test_db(Options::default());
+    let cars: Vec<model::CarId> =
+        (0..8).map(|i| t.db.create_car(new_car(&format!("Car {i}"), &[&format!("key-{i}")])).unwrap().id).collect();
+    // each sync takes 5 ms, so the writers whose changes were just written take in new ones meanwhile
+    let syncs = Arc::new(AtomicU64::new(0));
+    let counted = syncs.clone();
+    t.db.fleet_sync_hook(Some(Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(5));
+        Ok(())
+    })));
+    let stop = Arc::new(AtomicBool::new(false));
+    let writers: Vec<_> = cars
+        .iter()
+        .map(|&car| {
+            let (db, stop) = (t.db.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut at = DAY0;
+                while !stop.load(Ordering::SeqCst) {
+                    at += 1;
+                    db.set_now(now(car, at)).unwrap();
+                }
+                at
+            })
+        })
+        .collect();
+    let start = Instant::now();
+    while syncs.load(Ordering::SeqCst) < 4 {
+        assert!(start.elapsed() < Duration::from_secs(10), "the writes never started");
+        std::thread::yield_now();
+    }
+    let db = t.db.clone();
+    let (done_tx, done_rx) = mpsc::channel();
+    let backup = std::thread::spawn(move || {
+        let start = Instant::now();
+        let r = db.backup(std::io::sink()).map(|_| ());
+        done_tx.send(start.elapsed()).unwrap();
+        r
+    });
+    let took = done_rx.recv_timeout(Duration::from_secs(10));
+    // (stop the writers whatever happened, so a failure here never hangs)
+    stop.store(true, Ordering::SeqCst);
+    let last: Vec<u64> = writers.into_iter().map(|h| h.join().unwrap()).collect();
+    backup.join().unwrap().unwrap();
+    t.db.fleet_sync_hook(None);
+    let took = took.expect("the backup finished while the writes kept coming");
+    eprintln!("a backup while 8 writers keep writing (5 ms a sync): {took:?}");
+    for (&car, &at) in cars.iter().zip(&last) {
+        assert_eq!(t.db.entry(car).unwrap().unwrap().summary.now.map(|n| n.at_ms), Some(at));
+    }
 }
 
 #[test]
