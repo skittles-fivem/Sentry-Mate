@@ -16,8 +16,9 @@
 //!
 //! **Saved** at most every [`SAVE_EVERY_MS`] (and only when something changed) by a task of its own that goes
 //! through the data folder's write gate like an upload does (a server whose data moved away writes nothing), then
-//! writes the file off the async threads. Read back when the tokens are opened, so a restart keeps the last contact
-//! (all but the last minute's). The upload server and the engine share one [`Contacts`]
+//! writes the file off the async threads, and once more by a clean stop of the server ([`Contacts::save`]). Read back
+//! when the tokens are opened, so a restart keeps the last contact (a kill loses up to the last minute's). The upload
+//! server and the engine share one [`Contacts`]
 //! ([`crate::Tokens::with_contacts`]); another instance over the same folder only reads the file, again whenever it
 //! changed.
 

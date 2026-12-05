@@ -468,8 +468,20 @@ pub fn spawn_missing_scan(app: web::AppState, gate: gate::Gate) -> tokio::task::
     })
 }
 
-/// Writes what the accounts and the connections overview gathered (on a stop; nothing on a server whose data moved
-/// away).
+/// The CAN Bridges' last contacts and log arrivals written now (blocking). While the server runs they are saved at
+/// most every [`ingest::contacts::SAVE_EVERY_MS`]: without this a stop would lose up to that much of them, and the
+/// connections page would show each car's bridge that far behind until its next upload.
+fn save_contacts(app: &web::AppState) {
+    let Ok(e) = app.service::<engine::Engine>() else { return };
+    if let Some(c) = e.contacts()
+        && let Err(err) = c.save()
+    {
+        tracing::warn!("CAN Bridge contacts: not saved: {err}");
+    }
+}
+
+/// Writes what the accounts, the connections overview and the CAN Bridges' last contacts gathered (on a stop;
+/// nothing on a server whose data moved away).
 pub async fn flush(app: &web::AppState) {
     flush_then(app, false).await;
 }
@@ -490,6 +502,7 @@ async fn flush_then(app: &web::AppState, retire: bool) {
         }
         let r = a.accounts.maintain();
         web::resources::overview::flush(&a);
+        save_contacts(&a);
         if retire { r.and(a.accounts.retire(true)) } else { r }
     })
     .await;
@@ -657,6 +670,43 @@ mod tests {
         let _ = tx.send(());
         tokio::time::timeout(Duration::from_secs(30), lingering.wait("test")).await.unwrap();
         assert_eq!(run.engine.writers_running(), 0);
+    }
+
+    /// A stop writes the CAN Bridges' last contacts the server had not saved yet (while it runs they are saved at most
+    /// once a minute): the file read back has a bridge's newest request and its newest log's arrival.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_saves_the_bridges_last_contacts_not_saved_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let tokens = Arc::new(ingest::Tokens::open(data.join("tokens.json"), v.clone()).await.unwrap());
+        let store = ingest::Store::new(data.join("can"), v.clone());
+        let run = EngineRun::open(&data, v.clone(), store, Some(tokens.clone()), false).unwrap();
+        let app = web_state(
+            &data,
+            &keys,
+            v.clone(),
+            &run.engine,
+            accounts::Hashing::FAST_FOR_TESTS,
+            None,
+            web::moving::ClaimKeep::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        // a made-up bridge's upload and its log, recorded just now (the next save a minute away)
+        let key = "k00000000000000c7";
+        let at = ingest::store::now_ms();
+        let c = tokens.contacts();
+        c.seen_at("made-up-token", Some(key), ingest::Call::Upload, at);
+        c.log_arrived_at(key, at + 5);
+        flush(&app).await;
+        let file = data.join("tokens").join(ingest::contacts::FILE);
+        let back = ingest::Contacts::open(file, format!("tokens/{}", ingest::contacts::FILE), v.clone());
+        assert_eq!(back.key(key).map(|c| (c.at_ms, c.call)), Some((at, ingest::Call::Upload)));
+        assert_eq!(back.newest_log(key), Some(at + 5));
     }
 
     /// A compaction step whose one unit runs until `release` says so (or 30 s), saying when it began.
