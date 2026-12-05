@@ -3,8 +3,9 @@
 //! the bridge sends them.
 //!
 //! Before the run each car's bridge sends its history at once, as one back from days away does: days of logs of the
-//! same car and key (its chain unbroken into the live logs). In the run a log is a mark from the moment it is due,
-//! before it is delivered: its Overview must show the log's newest sample. The bridges come from several loopback
+//! same car and key (its chain unbroken into the live logs), then goes on with its logs as they come. In the run a
+//! log is a mark from the moment it is due, made on the clock whatever the sender is doing (see [`run`]): its Overview
+//! must show the log's newest sample. The bridges come from several loopback
 //! addresses (the server counts its limits per client address, and a fleet's bridges are each on their own
 //! network), at most 8 cars to an address.
 
@@ -14,6 +15,7 @@ use crate::util::{Res, Stop, nap, now_ms, stopped};
 use sha2::{Digest, Sha256};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
@@ -195,8 +197,8 @@ pub struct Bridge {
     /// A log made already and not sent (the first after the history).
     pub first: Option<synth::LogFile>,
     pub up: Arc<Uploader>,
-    /// Its CAN logger stops for good at this time (the car's API data goes on).
-    pub stops_at_ms: Option<u64>,
+    /// Its CAN logger stops for good this long into the measured run (the car's API data goes on).
+    pub stops_after_ms: Option<u64>,
 }
 
 /// The car's scenario: awake all along (a log every minute) from `start_ms`, at the light rates or the car's own
@@ -287,9 +289,36 @@ pub async fn history(b: &mut Bridge, until_ms: u64, s: &S, stop: &mut Stop) -> R
     Ok(n)
 }
 
-/// Uploads the car's logs as their minutes end, until the run stops (or its logger stops). Logs due before
-/// `live_from_ms` are the backlog (sent at once, not measured).
-pub async fn run(mut b: Bridge, s: S, mut stop: Stop, live_from_ms: u64) {
+/// A log due, made ahead of time: queued for the sender at its due time (its mark made then when it is measured).
+struct Due {
+    log: synth::LogFile,
+    due_ms: u64,
+    measured: bool,
+}
+
+/// The measured run has not begun yet (`live_from`).
+pub const NOT_YET: u64 = u64::MAX;
+
+/// The car's bridge from the end of its history until the run stops (or its logger stops): a producer on the clock
+/// makes each log ahead of time and, at its due time, makes its mark (once the measured run has begun: `live_from`,
+/// [`NOT_YET`] before) and queues it; a sender delivers the queued logs in order, each log then its sidecar. A log's
+/// mark never waits for the one before to be delivered, so a server that keeps a sidecar in retries (or refuses it)
+/// is a stall of the next log as soon as it is due long enough. Logs due before the measured run (its backlog, and
+/// those due while the server digests the history) are sent as they come and not measured.
+pub async fn run(b: Bridge, s: S, stop: Stop, live_from: Arc<AtomicU64>) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let sender = tokio::spawn(send(b.car.clone(), b.token.clone(), b.up.clone(), rx, s.clone(), stop.clone()));
+    produce(b, tx, &s, stop, &live_from).await;
+    let _ = sender.await;
+}
+
+async fn produce(
+    mut b: Bridge,
+    tx: tokio::sync::mpsc::UnboundedSender<Due>,
+    s: &S,
+    mut stop: Stop,
+    live_from: &AtomicU64,
+) {
     let mut logs = b.logs.take();
     let mut first = b.first.take();
     loop {
@@ -309,7 +338,7 @@ pub async fn run(mut b: Bridge, s: S, mut stop: Stop, live_from_ms: u64) {
                 let Some((it, next)) = next_log(it, true).await else { return };
                 logs = Some(it);
                 let Some(l) = next else {
-                    with(&s, |sh| sh.note(format!("{}: its scenario ran out of days", b.car)));
+                    with(s, |sh| sh.note(format!("{}: its scenario ran out of days", b.car)));
                     return;
                 };
                 l
@@ -320,10 +349,12 @@ pub async fn run(mut b: Bridge, s: S, mut stop: Stop, live_from_ms: u64) {
         if due > now && nap(&mut stop, Duration::from_millis(due - now)).await {
             return;
         }
-        if let Some(at) = b.stops_at_ms
-            && due >= at
+        let from = live_from.load(Ordering::Relaxed);
+        if let Some(after) = b.stops_after_ms
+            && from != NOT_YET
+            && due >= from + after
         {
-            with(&s, |sh| {
+            with(s, |sh| {
                 if let Some(t) = sh.cars.get_mut(&b.car) {
                     t.logger_stopped_ms = Some(now_ms());
                 }
@@ -331,51 +362,86 @@ pub async fn run(mut b: Bridge, s: S, mut stop: Stop, live_from_ms: u64) {
             });
             return;
         }
-        let measured = due >= live_from_ms;
-        if measured {
-            let target = target.unwrap_or(log.end_ms.saturating_sub(5_000));
-            with(&s, |sh| {
+        let measured = from != NOT_YET && due >= from;
+        with(s, |sh| {
+            if measured {
+                let target = target.unwrap_or(log.end_ms.saturating_sub(5_000));
                 sh.mark(&b.car, target, due, log.name.clone());
-                if let Some(t) = sh.cars.get_mut(&b.car) {
-                    t.uploading =
-                        Some(Uploading { what: log.name.clone(), due_ms: due, tries: 0, last: String::new() });
-                }
-            });
-        }
-        let (car, s2) = (b.car.clone(), s.clone());
-        let seen = move |what: &str| {
-            if !measured {
-                return;
             }
+            if let Some(t) = sh.cars.get_mut(&b.car) {
+                t.to_send += 1;
+            }
+        });
+        if tx.send(Due { log, due_ms: due, measured }).is_err() {
+            return;
+        }
+    }
+}
+
+/// Delivers a car's due logs in order: the log, then its sidecar.
+async fn send(
+    car: String,
+    token: String,
+    up: Arc<Uploader>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<Due>,
+    s: S,
+    mut stop: Stop,
+) {
+    // (what the sender is on, its tries and last answer: a stall's capture says so)
+    let on = |name: &str, due: u64| {
+        with(&s, |sh| {
+            if let Some(t) = sh.cars.get_mut(&car) {
+                t.uploading = Some(Uploading { what: name.to_string(), due_ms: due, tries: 0, last: String::new() });
+            }
+        });
+        let (car2, s2) = (car.clone(), s.clone());
+        move |what: &str| {
             with(&s2, |sh| {
-                if let Some(u) = sh.cars.get_mut(&car).and_then(|t| t.uploading.as_mut()) {
+                if let Some(u) = sh.cars.get_mut(&car2).and_then(|t| t.uploading.as_mut()) {
                     if what == SENT {
                         u.tries += 1;
                     }
                     u.last = what.to_string();
                 }
             });
-        };
-        if let Err(e) = b.up.deliver(&b.token, &log.name, &log.bytes, &s, &mut stop, seen).await {
-            if stopped(&stop) {
-                return;
+        }
+    };
+    while let Some(Due { log, due_ms: due, measured }) = rx.recv().await {
+        if stopped(&stop) {
+            return;
+        }
+        let seen = on(&log.name, due);
+        let r = up.deliver(&token, &log.name, &log.bytes, &s, &mut stop, seen).await;
+        if r.is_err() && stopped(&stop) {
+            return;
+        }
+        with(&s, |sh| {
+            if let Some(t) = sh.cars.get_mut(&car) {
+                t.to_send = t.to_send.saturating_sub(1);
             }
-            // (its mark stays: a log refused for good is never shown, and that is a stall)
-            with(&s, |sh| sh.note(format!("{}: log {} refused: {e}", b.car, log.name)));
+            match &r {
+                // (its mark stays: a log refused for good is never shown, and that is a stall)
+                Err(e) => sh.note(format!("{car}: log {} refused: {e}", log.name)),
+                Ok(_) if measured => sh.accepted(&car, &log.name, due),
+                Ok(_) => sh.backlog_posted += 1,
+            }
+        });
+        if r.is_err() {
             continue;
         }
-        if measured {
-            with(&s, |sh| sh.accepted(&b.car, &log.name, due));
-        } else {
-            with(&s, |sh| sh.backlog_posted += 1);
-        }
-        let side = log.sidecar_bytes();
-        if let Err(e) = b.up.deliver(&b.token, &log.sidecar_name(), &side, &s, &mut stop, |_| {}).await {
+        let (side, side_name) = (log.sidecar_bytes(), log.sidecar_name());
+        let seen = on(&side_name, due);
+        if let Err(e) = up.deliver(&token, &side_name, &side, &s, &mut stop, seen).await {
             if stopped(&stop) {
                 return;
             }
-            with(&s, |sh| sh.note(format!("{}: sidecar of {} refused: {e}", b.car, log.name)));
+            with(&s, |sh| sh.note(format!("{car}: sidecar of {} refused: {e}", log.name)));
         }
+        with(&s, |sh| {
+            if let Some(t) = sh.cars.get_mut(&car) {
+                t.uploading = None;
+            }
+        });
     }
 }
 

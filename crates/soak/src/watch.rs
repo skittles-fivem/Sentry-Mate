@@ -333,10 +333,12 @@ async fn capture(c: &Capture, i: usize) -> Res<()> {
         .unwrap_or(Value::Null);
     let rest_smo = Some(smo_at(&rest_now)).filter(|t| *t > 0);
     let held = held_by(&health, &car);
-    let (track, sse, running, done, restarts, upload, accepted) = with(&c.s, |sh| {
+    let (track, sse, running, done, restarts, upload, accepted, to_send) = with(&c.s, |sh| {
         let t = sh.cars.get(&car);
+        let to_send = t.map_or(0, |t| t.to_send);
         let track = t.map(|t| {
             json!({
+                "to_send": t.to_send,
                 "sse_at_ms": t.sse_at_ms, "smo_at_ms": t.smo_at_ms, "sse_seen_ms": t.sse_seen_ms,
                 "last_ack_ms": t.last_ack_ms, "waiting_marks": t.marks.len(), "page_at_ms": t.page_at_ms,
                 "oldest_waiting": t.marks.front().map(|m| json!({ "what": m.what, "target_ms": m.target_ms, "due_ms": m.due_ms, "accepted_ms": m.accepted_ms })),
@@ -358,17 +360,26 @@ async fn capture(c: &Capture, i: usize) -> Res<()> {
             .take(5)
             .map(|r| json!({ "kind": r.kind, "why": r.why, "at_ms": r.at_ms, "down_ms": r.down_ms }))
             .collect();
-        (track, sse, sh.running_names(), done, restarts, upload, accepted)
+        (track, sse, sh.running_names(), done, restarts, upload, accepted, to_send)
     });
     let verdict = if st.kind == "page" {
         "page: the live stream carried the log's values, the browser's Overview did not draw them".to_string()
     } else if accepted.is_none() {
-        let u = upload.as_ref().filter(|u| u.what == st.what);
-        format!(
-            "upload: the server has not accepted the log ({} tries, last answer: {})",
-            u.map_or(0, |u| u.tries),
-            u.map_or("none yet", |u| u.last.as_str())
-        )
+        match upload.as_ref() {
+            Some(u) if u.what == st.what => format!(
+                "upload: the server has not accepted the log ({} tries, last answer: {}; {to_send} logs due not sent)",
+                u.tries,
+                if u.last.is_empty() { "none yet" } else { u.last.as_str() }
+            ),
+            Some(u) => format!(
+                "upload: the log waits behind {} the bridge is still sending ({} tries, last answer: {}; {to_send} logs \
+                 due not sent)",
+                u.what,
+                u.tries,
+                if u.last.is_empty() { "none yet" } else { u.last.as_str() }
+            ),
+            None => format!("upload: the server has not accepted the log ({to_send} logs due not sent)"),
+        }
     } else {
         match rest_smo {
             Some(a) if a >= st.target_ms => {

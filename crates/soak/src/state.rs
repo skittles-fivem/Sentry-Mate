@@ -75,7 +75,10 @@ pub struct CarTrack {
     /// The longest time without an accepted log (from the measured run's start, to its end), and when it ended.
     pub max_gap_ms: u64,
     pub max_gap_end_ms: u64,
+    /// What the car's sender is delivering now (a log or a sidecar), its tries and last answer.
     pub uploading: Option<Uploading>,
+    /// Logs due and not yet delivered (queued for the sender, or being sent).
+    pub to_send: u64,
     /// The car's CAN logger stopped for good at this time (its API data goes on).
     pub logger_stopped_ms: Option<u64>,
     /// The Overview's connections row (`smo:<car>`): its `last_ok_ms` at the last look.
@@ -333,7 +336,6 @@ impl Shared {
             t.max_gap_end_ms = now;
         }
         t.last_ack_ms = now;
-        t.uploading = None;
         let up = ms32(now.saturating_sub(due_ms));
         keep(&mut t.upload_lat, up);
         if self.upload_lat_all.len() < LAT_KEEP {

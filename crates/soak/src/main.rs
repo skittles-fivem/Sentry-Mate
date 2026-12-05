@@ -315,7 +315,8 @@ async fn run(o: Opts) -> Res<u8> {
             api_car_history_start = Some(start);
         }
         let stops_after = o.logger_stops_after_mins.unwrap_or(o.minutes / 3);
-        if i == 2 && stops_after > 0 {
+        let stops_after_ms = (i == 2 && stops_after > 0).then_some(stops_after * 60_000);
+        if stops_after_ms.is_some() {
             role.push("CAN logger stops");
         }
         with(&s, |sh| {
@@ -331,9 +332,10 @@ async fn run(o: Opts) -> Res<u8> {
             logs: Some(logs),
             first: None,
             up: pool.for_car(i),
-            stops_at_ms: None,
+            stops_after_ms,
         });
     }
+    let tokens: Vec<String> = bridges.iter().map(|b| b.token.clone()).collect();
     say(&format!(
         "upload tokens made on each car's page; {n_live} cars also stream live, {n_full} at the car's own rates"
     ));
@@ -361,7 +363,9 @@ async fn run(o: Opts) -> Res<u8> {
             (b, r)
         });
     }
-    let mut bridges = Vec::new();
+    // (a car whose history is sent goes on at once with its logs as they come: no backlog waits for the run, and none
+    // is measured until the run begins)
+    let live_from = Arc::new(std::sync::atomic::AtomicU64::new(feed::NOT_YET));
     let mut tick = tokio::time::interval(Duration::from_secs(30));
     tick.tick().await;
     while !sending.is_empty() {
@@ -370,7 +374,7 @@ async fn run(o: Opts) -> Res<u8> {
                 let Some(r) = r else { break };
                 let (b, sent) = r.map_err(|e| e.to_string())?;
                 sent.map_err(|e| format!("{}: its history: {e}", b.car))?;
-                bridges.push(b);
+                tasks.spawn(feed::run(b, s.clone(), stop.clone(), live_from.clone()));
             }
             _ = tick.tick() => {
                 let n = with(&s, |sh| sh.history_posted);
@@ -390,10 +394,9 @@ async fn run(o: Opts) -> Res<u8> {
         ));
     }
     settle(&capture_web, Duration::from_secs(o.settle_mins * 60)).await;
-    bridges.sort_by_key(|b| cars.iter().position(|c| *c == b.car));
 
     let live_from_ms = now_ms();
-    let stops_after = o.logger_stops_after_mins.unwrap_or(o.minutes / 3);
+    live_from.store(live_from_ms, std::sync::atomic::Ordering::Relaxed);
     tasks.spawn(watch::events(web.clone(), s.clone(), stop.clone()));
     tasks.spawn(watch::overview(web.clone(), s.clone(), stop.clone()));
     tasks.spawn(watch::full_rebuild(web.clone(), s.clone(), stop.clone()));
@@ -404,25 +407,19 @@ async fn run(o: Opts) -> Res<u8> {
         let watched: Vec<String> = cars.iter().take(o.browser_cars as usize).cloned().collect();
         tasks.spawn(browser::run(web.clone(), web_port, watched, out.clone(), s.clone(), stop.clone()));
     }
-    for (i, mut b) in bridges.into_iter().enumerate() {
-        if i < n_live {
-            let r = web
-                .send(
-                    "PATCH",
-                    &format!("/api/v1/integrations/live-links/{}", b.car),
-                    json!({ "stream": true, "confirm_password": web.password() }),
-                )
-                .await?;
-            if !r.ok() {
-                say(&format!("{}: live stream not turned on: {} {}", b.car, r.status, r.short()));
-            } else {
-                tasks.spawn(live::run(b.token.clone(), tls.clone(), up_port, s.clone(), stop.clone()));
-            }
+    for (car, token) in cars.iter().zip(&tokens).take(n_live) {
+        let r = web
+            .send(
+                "PATCH",
+                &format!("/api/v1/integrations/live-links/{car}"),
+                json!({ "stream": true, "confirm_password": web.password() }),
+            )
+            .await?;
+        if !r.ok() {
+            say(&format!("{car}: live stream not turned on: {} {}", r.status, r.short()));
+        } else {
+            tasks.spawn(live::run(token.clone(), tls.clone(), up_port, s.clone(), stop.clone()));
         }
-        if i == 2 && stops_after > 0 {
-            b.stops_at_ms = Some(live_from_ms + stops_after * 60_000);
-        }
-        tasks.spawn(feed::run(b, s.clone(), stop.clone(), live_from_ms));
     }
 
     // spare bridges: tokens for a new car, a few hours of yesterday's logs; their keys wait for a car
