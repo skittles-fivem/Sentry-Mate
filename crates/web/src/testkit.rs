@@ -364,13 +364,18 @@ impl Client {
         }
         req.push_str("\r\n");
         tls.write_all(req.as_bytes()).await.unwrap_or_else(|e| panic!("write: {e}"));
-        tls.write_all(body).await.unwrap_or_else(|e| panic!("write: {e}"));
+        // a server may answer before it read the whole body (`413` for one over the limit) and close the connection:
+        // the rest of the body then can't be written, and the answer it sent is read all the same, as a browser does
+        let unsent = tls.write_all(body).await.err();
         let mut raw = Vec::new();
         let _ = tls.read_to_end(&mut raw).await;
         let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(raw.len());
         let head = String::from_utf8_lossy(&raw[..split]).into_owned();
         let mut lines = head.split("\r\n");
         let status = lines.next().and_then(|l| l.split(' ').nth(1)).and_then(|s| s.parse().ok()).unwrap_or(0);
+        if let Some(e) = unsent.filter(|_| status == 0) {
+            panic!("write: {e}");
+        }
         let headers: Vec<(String, String)> = lines
             .filter_map(|l| l.split_once(':'))
             .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
