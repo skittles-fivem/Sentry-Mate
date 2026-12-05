@@ -113,16 +113,20 @@ for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
         return window.__seen.map((e) => (e.getAttribute('aria-label') || e.textContent).trim().replace(/\s+/g, ' '));
       }, LIVE_PARTS);
       for (const want of ['Switch car', 'Timeline', 'Full screen', ...(pack === 'instrument' ? ['Change order'] : [])]) assert.ok(names.includes(want), `the page has "${want}" (${names.join(' | ')})`);
-      // each is focused for longer than a live update and a list change take, and must still have the focus
+      // each is focused for longer than a live update and a list change take, and must still have the focus. A
+      // control is known by its tag, its link and its label with the figures masked: a live value's link (the
+      // odometer's) is the same control when its figure moves on (11,887 km to 11,888 km)
       for (const name of [...new Set(names)]) {
         const ok = await page.evaluate(async ({ sel, name }) => {
           const label = (e) => (e.getAttribute('aria-label') || e.textContent).trim().replace(/\s+/g, ' ');
+          const same = (e) => `${e.tagName}|${e.getAttribute('href') || ''}|${label(e).replace(/\d[\d.,]*/g, '#')}`;
           const el = [...document.querySelectorAll(sel)].flatMap((p) => [...p.querySelectorAll('a[href], button')]).find((e) => e.getBoundingClientRect().width > 0 && label(e) === name);
           if (!el) return 'gone before it was focused';
+          const want = same(el);
           el.focus({ preventScroll: true });
           await new Promise((r) => setTimeout(r, 5200));
           const a = document.activeElement;
-          return a && a !== document.body && label(a) === name ? true : `the focus is on ${a === document.body ? '<body>' : `${a.tagName} "${label(a)}"`}`;
+          return a && a !== document.body && same(a) === want ? true : `the focus is on ${a === document.body ? '<body>' : `${a.tagName} "${label(a)}"`}`;
         }, { sel: LIVE_PARTS, name });
         assert.equal(ok, true, `"${name}" focused through live updates`);
       }
