@@ -190,7 +190,12 @@ impl Engine {
             let sample = c.builder.sample_now(c.newest_us);
             let resumed = before_us > 0 && c.newest_us.saturating_sub(before_us) > RESUME_GAP_MS.saturating_mul(1000);
             if resumed {
+                // (what the stream said before the pause is no word on now: the car may have driven or charged in it,
+                // so what it does, and since when, start at the first frames after it)
                 c.seen = 0;
+                c.gear_held = None;
+                c.charging_held = None;
+                c.doing = None;
             }
             // (the Overview's first Now of a stream that starts or comes again goes at once: crate::live_tick)
             wake = before_us == 0 || resumed;

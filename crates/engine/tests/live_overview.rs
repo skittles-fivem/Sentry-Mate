@@ -242,6 +242,36 @@ fn the_overviews_since_stays_when_the_stream_changed_what_the_car_does() {
     });
 }
 
+/// The stream comes again after a gap: what the car does, and since when, start at its first frames after it (the car
+/// may have driven or charged in the gap), not at what the stream said before; a gear held from before is no word on
+/// now.
+#[test]
+fn the_overviews_since_starts_again_when_the_stream_comes_again_after_a_gap() {
+    rt().block_on(async {
+        let k = kit();
+        let car = api_car(&k, "XP7YGCEK0RH");
+        k.engine.idle().await;
+        k.engine.set_live_now_cars([car]);
+        assert!(k.engine.live_can_open(car).is_some());
+        let drive = |t: u64| [live_frame(t, &[("DI_gear", 4.0)]), live_frame(t, &[("DI_vehicleSpeed", 30.0)])];
+        let since = || k.engine.live_can_now(car).unwrap().doing_since_ms;
+        let t0 = now_ms() - 60_000;
+        assert!(k.engine.live_can_frames(car, &drive(t0)));
+        assert!(k.engine.live_can_frames(car, &drive(t0 + 1_000)));
+        assert_eq!(since(), Some(t0));
+        // 20 s with no frame, then driving again: since the first frame after the gap
+        let t1 = t0 + 21_000;
+        assert!(k.engine.live_can_frames(car, &drive(t1)));
+        assert_eq!(since(), Some(t1), "not before the gap");
+        // another gap, then frames that give no gear and no speed: not driving by the gear held from before
+        let t2 = t1 + 20_000;
+        assert!(k.engine.live_can_frames(car, &[inlet(t2, 21.0)]));
+        let n = engine::query::now::shown_view(&k.engine, car).unwrap();
+        assert_eq!(n.live.map(|l| l.state), Some("live"));
+        assert_ne!(n.state, "driving", "by a gear from before the gap");
+    });
+}
+
 // ---- the live values are never stored: the same data with frames on and off, and a full rebuild, store the same ----
 
 use dbc::{Mux, Profile, Signal};
