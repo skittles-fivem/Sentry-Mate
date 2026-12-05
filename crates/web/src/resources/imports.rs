@@ -27,8 +27,9 @@
 //! off by one goes back to `ready` with the reason in `error` (running it again replaces what it stored, never doubles
 //! it). `DELETE` discards a job at any step (a running pass stops at its next read); history already imported stays.
 //!
-//! One import at a time, and nothing holds that slot for good: a running CAN import is watched (its progress, by the
-//! server's clock) and fails `stalled` when it does not move on for [`STALL_MS`]; an import left `uploading` or
+//! One import at a time, and nothing holds that slot for good: a running CAN import is watched (its progress) and
+//! fails `stalled` when it does not move on for [`STALL_MS`] (by the server's clock and by the watchdog's own looks,
+//! so a jump of the clock alone never fails it); an import left `uploading` or
 //! `ready` for [`ABANDONED_MS`] gives its place to the next `POST /imports` (it fails, `abandoned`).
 //!
 //! The uploaded file is kept until the import is discarded. Once the import is over (`done` or `failed`),
@@ -75,6 +76,9 @@ pub const STALL_MS: u64 = 20 * 60_000;
 pub const ABANDONED_MS: u64 = 2 * 3_600_000;
 /// How often the watchdog looks at a running CAN import.
 const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+/// The watchdog's looks without a move that a stall takes besides [`STALL_MS`] by the server's clock: [`STALL_MS`]
+/// of them at [`WATCH_EVERY`].
+const STALL_LOOKS: u64 = STALL_MS / WATCH_EVERY.as_millis() as u64;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -157,6 +161,8 @@ struct Live {
     /// read).
     progress_ms: Arc<AtomicU64>,
     seen: Arc<Mutex<(u64, u64)>>,
+    /// The watchdog's looks since it last saw it move on (each [`WATCH_EVERY`] apart on the monotonic clock).
+    quiet_looks: Arc<AtomicU64>,
 }
 
 impl Live {
@@ -168,6 +174,7 @@ impl Live {
             progress: None,
             progress_ms: Arc::new(AtomicU64::new(0)),
             seen: Arc::default(),
+            quiet_looks: Arc::default(),
         }
     }
 
@@ -246,7 +253,8 @@ impl Imports {
         }
     }
 
-    /// For tests: the watchdog of the CAN imports started from now on looks every `every` (with the server's clock,
+    /// For tests: the watchdog of the CAN imports started from now on looks every `every` (a stall takes [`STALL_LOOKS`]
+    /// looks and [`STALL_MS`] by the server's clock,
     /// which a test moves on, deciding what is stalled).
     #[doc(hidden)]
     pub fn watch_every_for_tests(&self, every: std::time::Duration) {
@@ -1943,10 +1951,13 @@ fn spawn_watchdog(app: &AppState, all: &Arc<Imports>, id: &str) {
     });
 }
 
-/// One look of the watchdog at the running CAN import `id` (the server's clock): moved on since the last look (an
-/// entry read, a log stored, one of its logs taken by the engine), noted (`progress_ms`); not for [`STALL_MS`], it
-/// is told to stop and fails (`stalled`), which gives the import slot back at once (its thread ends at its next
-/// step). `false` once it no longer runs.
+/// One look of the watchdog at the running CAN import `id`: moved on since the last look (an entry read, a log
+/// stored, one of its logs taken by the engine), noted (`progress_ms`, the server's clock, shown); not for
+/// [`STALL_MS`], it is told to stop and fails (`stalled`), which gives the import slot back at once (its thread ends
+/// at its next step). Not for [`STALL_MS`] means both by the server's clock and by the looks since it last moved
+/// ([`STALL_LOOKS`], each a [`WATCH_EVERY`] apart on the monotonic clock): the wall clock jumps (WSL2 sets it right
+/// in steps after the host slept), and a jump alone must never fail a run in a quiet wait. `false` once it no longer
+/// runs.
 fn watch_once(app: &AppState, all: &Imports, id: &str) -> bool {
     let now = app.now();
     let mut st = all.lock();
@@ -1958,11 +1969,13 @@ fn watch_once(app: &AppState, all: &Imports, id: &str) -> bool {
         if *seen != saw {
             *seen = saw;
             l.progress_ms.store(now, Ordering::Relaxed);
+            l.quiet_looks.store(0, Ordering::Relaxed);
             return true;
         }
     }
+    let looks = l.quiet_looks.fetch_add(1, Ordering::Relaxed) + 1;
     let since = l.progress_ms.load(Ordering::Relaxed);
-    if now.saturating_sub(since) < STALL_MS {
+    if now.saturating_sub(since) < STALL_MS || looks < STALL_LOOKS {
         return true;
     }
     let Some(j) = st.jobs.get_mut(id).filter(|j| j.status == "importing") else { return false };

@@ -48,6 +48,10 @@ const MAX_QUEUED: u64 = 256;
 pub const SETTLE: Duration = Duration::from_secs(60);
 /// The longest the wait at the end of a run goes on, however its logs move.
 const SETTLE_MAX: Duration = Duration::from_secs(30 * 60);
+/// How often the wait at the end looks at the logs the engine has not taken yet. Each look holds the engine's
+/// `told` lock (which every live upload takes) while it scans the import's keys' queues: seldom, so a long queue
+/// never slows the live uploads; `idle` is far longer, so nothing is missed.
+const SETTLE_POLL: Duration = Duration::from_millis(300);
 /// The longest a run waits for the engine (more than [`MAX_QUEUED`] waiting) or for the data folder's write gate
 /// before it gives up with an error saying so (the default of [`Pass::wait_limit`]).
 pub const WAIT_LIMIT: Duration = Duration::from_secs(15 * 60);
@@ -69,7 +73,7 @@ pub enum CanImportError {
     #[error("{0}")]
     Stopped(String),
     /// A wait that went on past [`Pass::wait_limit`] (`engine_busy`, `writes_paused`): the run gave up there; what it
-    /// stored stays, and a run started again skips it.
+    /// stored stays, and a new import of the same file skips it.
     #[error("{1}")]
     GaveUp(&'static str, String),
     /// A fault in the import itself (it stopped: nothing stored by it is lost).
@@ -886,7 +890,7 @@ impl<R: Read> Walk<'_, '_, R> {
                     "writes_paused",
                     format!(
                         "the data folder's writes stayed paused (compaction, a backup or a move) for over {} minutes, \
-                         so the import gave up. What it stored stays: start it again to import the rest",
+                         so the import gave up. What it stored stays: start a new import of the same file: it skips what is stored",
                         self.pass.wait_limit.as_secs().div_ceil(60)
                     ),
                 ));
@@ -919,7 +923,7 @@ fn wait_for_engine(e: &Engine, stop: &AtomicBool, limit: Duration) -> Result<(),
                 "engine_busy",
                 format!(
                     "the server had more than {MAX_QUEUED} pieces of work waiting for over {} minutes, so the import \
-                     gave up. What it stored stays: start it again to import the rest",
+                     gave up. What it stored stays: start a new import of the same file: it skips what is stored",
                     limit.as_secs().div_ceil(60)
                 ),
             ));
@@ -936,7 +940,8 @@ fn left_of(e: &Engine, own: &BTreeMap<String, HashSet<&str>>) -> BTreeMap<String
     let told = crate::lock(&e.inner.told);
     own.iter()
         .filter_map(|(key, names)| {
-            let n = told.get(key)?.iter().filter(|n| names.contains(n.as_str())).count() as u64;
+            let queue = told.get(key).filter(|q| !q.is_empty())?;
+            let n = queue.iter().filter(|n| names.contains(n.as_str())).count() as u64;
             (n > 0).then(|| (key.clone(), n))
         })
         .collect()
@@ -973,7 +978,7 @@ fn settle(
         if moved.elapsed() >= idle || start.elapsed() >= SETTLE_MAX {
             return Ok(left);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(SETTLE_POLL.min(idle));
     }
 }
 
@@ -1236,7 +1241,7 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(5));
         let Err(err) = r else { panic!("no error") };
         assert_eq!(error_of(&err).0, "engine_busy");
-        assert!(err.to_string().contains("start it again"), "{err}");
+        assert!(err.to_string().contains("start a new import of the same file"), "{err}");
     }
 
     /// `names` of `key` told to the engine and not taken yet; answers them as a run's own.
@@ -1263,7 +1268,9 @@ mod tests {
     /// waited for, nothing told is no wait, and logs of its that stand still end it after `idle`, counted.
     #[test]
     fn the_settle_at_the_end_waits_for_its_own_logs_only() {
-        let quick = Duration::from_secs(5);
+        // generous: a loaded machine (a soak running) may be slow, and these bound only a wait that should not be
+        let quick = Duration::from_secs(20);
+        const IDLE: Duration = Duration::from_secs(60);
         // other work never done, nothing of its own: no wait
         let (e, _dir) = engine_with_queued(3);
         let t = Instant::now();
@@ -1284,14 +1291,21 @@ mod tests {
         assert!(t.elapsed() >= Duration::from_millis(200) && t.elapsed() < quick);
         assert_eq!(left, BTreeMap::from([("k1".to_string(), 2)]));
         assert_eq!(p.pending(), 2);
-        // one taken while it waits: a move, so it waits on (`idle` from then), and ends once the other is taken
-        let (e2, own2) = (e.clone(), own.clone());
-        let waiting = std::thread::spawn(move || {
-            settle(&e2, &AtomicBool::new(false), &own2, Duration::from_millis(600), &Progress::default())
-        });
-        std::thread::sleep(Duration::from_millis(400));
+        // one taken while it waits: a move, so it waits on (`idle` from then), and ends once the other is taken. Each
+        // step waits for the wait's own look (its `pending`), not for a time, so a loaded machine can't race it.
+        let (e2, own2, p) = (e.clone(), own.clone(), Arc::new(Progress::default()));
+        let p2 = p.clone();
+        let waiting = std::thread::spawn(move || settle(&e2, &AtomicBool::new(false), &own2, IDLE, &p2));
+        let until = |want: u64| {
+            let t = Instant::now();
+            while p.pending() != want {
+                assert!(t.elapsed() < quick, "pending {} not {want}", p.pending());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until(2);
         e.take_told("k1", "a");
-        std::thread::sleep(Duration::from_millis(400));
+        until(1);
         assert!(!waiting.is_finished(), "a log taken is a move: the wait goes on");
         e.take_told("k1", "b");
         let left = waiting.join().unwrap().unwrap();
