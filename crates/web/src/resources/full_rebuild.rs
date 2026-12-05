@@ -789,6 +789,30 @@ fn why_of(causes: &[Cause]) -> String {
     causes.iter().map(|c| c.text.trim_end_matches('.')).collect::<Vec<_>>().join("; ")
 }
 
+/// The most characters a planned run's audit entry is given: the audit log keeps 2000 of an entry, and room is left
+/// for the car it is on (`[car:c12] `).
+const PLANNED_WORDS_MAX: usize = 1_900;
+
+/// [`why_of`] in at most `room` characters: the causes that fit, in their order, then how many more there are (the
+/// run's status and its notice list every one, with its link). An entry cut at the audit log's length would lose
+/// what comes after the causes: when the run starts.
+fn why_within(causes: &[Cause], room: usize) -> String {
+    let all: Vec<&str> = causes.iter().map(|c| c.text.trim_end_matches('.')).collect();
+    for shown in (0..=all.len()).rev() {
+        let mut why = all[..shown].join("; ");
+        let more = all.len() - shown;
+        if shown == 0 {
+            why = format!("{more} cause{}", if more == 1 { "" } else { "s" });
+        } else if more > 0 {
+            why.push_str(&format!("; and {more} more"));
+        }
+        if why.chars().count() <= room {
+            return why;
+        }
+    }
+    format!("{} causes", all.len())
+}
+
 /// The audit entry of a full rebuild planned for a new version: `of` what (a car's name, "every car"), `r` the run
 /// (of that car alone, [`engine::full_view::seen_by`], for its entry on the car, whose causes then name no one: who
 /// asked is an account its admins may not be told of), and when it starts as `r` waits at `now`.
@@ -806,7 +830,9 @@ fn planned_words(of: &str, r: &FullRecord, now: u64, unnamed: bool) -> String {
         ),
         None => "it started at once".to_string(),
     };
-    format!("Planned a full rebuild of {of} ({}): {when}.", why_of(&causes))
+    let (head, tail) = (format!("Planned a full rebuild of {of} ("), format!("): {when}."));
+    let room = PLANNED_WORDS_MAX.saturating_sub(head.chars().count() + tail.chars().count());
+    format!("{head}{}{tail}", why_within(&causes, room))
 }
 
 /// One look: the ends of a full rebuild into the audit log, and the one a new version calls for started.
@@ -1594,6 +1620,23 @@ mod tests {
             "Planned a full rebuild of Nova (Server updated: made up): it starts in 10 min unless an admin chooses \
              otherwise."
         );
+    }
+
+    /// A plan with many long causes (a server update that changes many rules) says the causes that fit and how many
+    /// more, so its audit entry still ends with when the run starts rather than being cut in the middle of a cause.
+    #[test]
+    fn a_planned_runs_causes_leave_room_for_when_it_starts() {
+        let long = "made up ".repeat(30);
+        let causes: Vec<Cause> =
+            (0..20).map(|i| Cause::new("server_update", format!("Server updated: change {i}, {long}."))).collect();
+        let why = why_within(&causes, 1_000);
+        assert!(why.chars().count() <= 1_000, "{why}");
+        assert!(why.starts_with("Server updated: change 0, made up"), "{why}");
+        let shown = why.matches("Server updated: ").count();
+        assert!(shown > 0 && why.ends_with(&format!("; and {} more", 20 - shown)), "{why}");
+        // all of them when they fit, one too long for the room as a count alone
+        assert_eq!(why_within(&causes[..2], 5_000), why_of(&causes[..2]));
+        assert_eq!(why_within(&causes[..1], 10), "1 cause");
     }
 
     /// An admin's ask names no one to an admin of some cars, in the run and its history.
