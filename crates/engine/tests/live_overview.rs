@@ -308,6 +308,52 @@ fn the_overviews_since_starts_again_when_the_stream_comes_again_after_a_gap() {
     });
 }
 
+/// The live feed reads what the car does by the one rule (`live::drives`): CAN frames in P at 1.6 km/h with an
+/// 11.6 kW charge show the car charging on the Overview, with that power and the energy still to add, since the frames
+/// began to say so; P at 1.6 km/h with no charge going on is parked, never driving.
+#[test]
+fn the_overviews_live_frames_in_park_with_a_km_h_or_two_are_charging_or_parked() {
+    rt().block_on(async {
+        let k = kit();
+        let car = api_car(&k, "XP7YGCEK0RJ");
+        k.engine.idle().await;
+        k.engine.set_live_now_cars([car]);
+        assert!(k.engine.live_can_open(car).is_some());
+        let t0 = now_ms() - 6_000;
+        let frames = |t: u64, status: f64, amps: f64| {
+            [
+                live_frame(t, &[("DI_gear", 1.0)]),
+                live_frame(t, &[("DI_vehicleSpeed", 1.6)]),
+                live_frame(t, &[("BMS_uiChargeStatus", status)]),
+                live_frame(t, &[("BattVoltage132", 400.0), ("SmoothBattCurrent132", amps)]),
+                live_frame(t, &[("BMS_energyToChargeComplete", 20.0)]),
+            ]
+        };
+        // charging (BMS_CHARGING), 400 V at -29 A into the pack
+        assert!(k.engine.live_can_frames(car, &frames(t0, 3.0, -29.0)));
+        assert!(k.engine.live_can_frames(car, &frames(t0 + 1_000, 3.0, -29.0)));
+        let v = k.engine.live_can_now(car).unwrap();
+        assert_eq!((v.sample.gear, v.sample.charging), (Some(model::Gear::P), Some(true)), "{:?}", v.sample);
+        assert!(v.sample.speed_kmh.is_some_and(|s| s > 1.0), "{:?}", v.sample.speed_kmh);
+        assert_eq!(v.doing_since_ms, Some(t0));
+        let n = engine::query::now::shown_view(&k.engine, car).unwrap();
+        assert_eq!((n.state, n.driving, n.live.map(|l| l.state)), ("charging", false, Some("live")));
+        assert_eq!(n.since_ms, Some(t0));
+        let power = n.charge.power_kw.map(|p| (p.value, p.origin)).unwrap();
+        assert!((power.0 - 11.6).abs() < 0.05 && power.1 == Origin::SmoLive, "{power:?}");
+        assert!(n.charge.to_full_kwh.is_some(), "{:?}", n.charge);
+        // the charge stops (BMS_CHARGE_COMPLETE); still P at 1.6 km/h: parked
+        let t1 = t0 + 2_000;
+        assert!(k.engine.live_can_frames(car, &frames(t1, 4.0, 0.5)));
+        let v = k.engine.live_can_now(car).unwrap();
+        assert_eq!(v.sample.charging, Some(false), "{:?}", v.sample);
+        assert_eq!(v.doing_since_ms, Some(t1));
+        let n = engine::query::now::shown_view(&k.engine, car).unwrap();
+        assert_eq!((n.state, n.driving), ("parked", false));
+        assert!(n.charge.to_full_kwh.is_none(), "{:?}", n.charge);
+    });
+}
+
 // ---- the live values are never stored: the same data with frames on and off, and a full rebuild, store the same ----
 
 use dbc::{Mux, Profile, Signal};

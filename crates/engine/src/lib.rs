@@ -2629,4 +2629,65 @@ mod now_again_tests {
             assert_eq!((v.state, v.driving), ("parked", false), "{gear:?} {speed}");
         }
     }
+
+    /// The Overview's live feed (the live stream's values over the Now, as `/now` and each pushed Now carry them) takes
+    /// the same rule: live frames in P at 1.6 km/h with an 11.6 kW charge are charging, with the charge's power and
+    /// energy still to add; P at a km/h or two with no charge is parked, not driving.
+    #[test]
+    fn the_overviews_live_frames_in_park_with_a_km_h_or_two_are_charging_or_parked() {
+        let (e, car, _rt, _dir) = engine();
+        let now = now_ms();
+        let t0 = now / 1000 * 1000 - 60_000;
+        let p = model::Sample {
+            t_ms: t0,
+            gear: Some(model::Gear::P),
+            charging: Some(true),
+            charge_power_kw: Some(11.6),
+            soc: Some(60.0),
+            extra: model::SampleExtra { energy_to_charge_kwh: Some(20.0), ..model::SampleExtra::default() },
+            ..model::Sample::default()
+        };
+        api_now(&e, car, model::Input::TeslafiApi, vec![p]);
+        let stored = query::now::now_view(&e, car).unwrap();
+        assert_eq!(stored.state, "charging");
+        let h = query::now::charge_history(&e, car, &stored, now).unwrap();
+        let o = &e.inner.opts;
+        let live = |t_ms: u64, gear: Option<model::Gear>, speed: f64, charging: bool| live_can::LiveCanNow {
+            sample: model::Sample {
+                t_ms,
+                gear,
+                speed_kmh: Some(speed),
+                charging: Some(charging),
+                charge_power_kw: charging.then_some(11.6),
+                extra: model::SampleExtra {
+                    energy_to_charge_kwh: charging.then_some(19.5),
+                    ..model::SampleExtra::default()
+                },
+                ..model::Sample::default()
+            },
+            arrived_ms: now,
+            age_ms: 0,
+            frames: 10,
+            seen: 0,
+            gear_held: Some(model::Gear::P),
+            charging_held: Some(charging),
+            time_to_full_since_ms: None,
+            doing_since_ms: Some(t_ms),
+        };
+        let shown = |view: &live_can::LiveCanNow, h: Option<&query::now::ChargeHistory>| {
+            let mut n = stored.clone();
+            query::now::shown_over(&mut n, view, h, now, e.source_order(car), o.live_now_fresh_ms, o.live_now_every_ms);
+            n
+        };
+        let n = shown(&live(t0 + 20_000, Some(model::Gear::P), 1.6, true), Some(&h));
+        assert_eq!((n.state, n.driving, n.live.as_ref().map(|l| l.state)), ("charging", false, Some("live")));
+        assert_eq!(n.charge.power_kw.map(|p| (p.value, p.origin)), Some((11.6, model::Origin::SmoLive)));
+        assert!(n.charge.to_full_kwh.is_some(), "{:?}", n.charge);
+        // the charge stops; the car stays in P with a km/h or two, its gear in the newest frame or only held
+        for (gear, speed) in [(Some(model::Gear::P), 1.6), (Some(model::Gear::P), 2.0), (None, 1.0)] {
+            let n = shown(&live(t0 + 30_000, gear, speed, false), None);
+            assert_eq!((n.state, n.driving), ("parked", false), "{gear:?} {speed}");
+            assert!(n.charge.to_full_kwh.is_none(), "{:?}", n.charge);
+        }
+    }
 }

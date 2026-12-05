@@ -1462,9 +1462,9 @@ pub fn live_seen(s: &Sample) -> u64 {
 ///   stream has carried (`seen`, [`live_seen`]) and no longer gives is none: not available, or its frames stopped.
 /// - The gear and the charge status word, the same way.
 /// - What the car does, by the stream's last gear and charging word (held when the newest values have none, as the
-///   Now keeps its last value): driving in D, R or N or moving; else charging while the car says it charges; else
-///   parked when it was driving and is in P, was charging and says it no longer charges, or was asleep (its frames
-///   come).
+///   Now keeps its last value): driving in D, R or N, or with no gear moving while not charging ([`live_doing`]);
+///   else charging while the car says it charges; else parked when it was driving and is in P, was charging and says
+///   it no longer charges, or was asleep (its frames come).
 /// - While it charges, the charge's figures (energy added, still to add, time to full, done at) are worked out again
 ///   from the live values with `history` ([`charge_history`]) as the Now works them out; while it does not, they
 ///   are none, as on the Now. Without `history` the Now's figures stay. The car's own minutes to full count down from
@@ -1474,14 +1474,15 @@ pub fn with_live(n: &mut NowView, view: &crate::live_can::LiveCanNow, history: O
     with_live_as(n, view, history, now, LiveMode::Deck);
 }
 
-/// What a live view's values say the car does: 1 driving (in D, R or N, or moving), 2 charging, 0 neither (`gear`,
-/// `charging`: the last the stream gave, when the newest values have none).
+/// What a live view's values say the car does: 1 driving ([`crate::live::drives`]: in D, R or N; with no gear, moving
+/// while not charging), 2 charging, 0 neither (`gear`, `charging`: the last the stream gave, when the newest values
+/// have none). A car in P, or charging with no gear out of P, is not driving by a speed of a km/h or two.
 pub(crate) fn live_doing(live: &Sample, gear: Option<Gear>, charging: Option<bool>) -> u8 {
     let gear = live.gear.or(gear);
-    let moving = live.speed_kmh.is_some_and(|v| v.abs() > 1.0);
-    if moving || gear.is_some_and(|g| matches!(g, Gear::D | Gear::R | Gear::N)) {
+    let charging = live.charging.or(charging);
+    if crate::live::drives(gear, live.speed_kmh, charging) {
         1
-    } else if live.charging.or(charging) == Some(true) {
+    } else if charging == Some(true) {
         2
     } else {
         0
@@ -1674,7 +1675,7 @@ pub fn shown_view(e: &Engine, car: CarId) -> QResult<NowView> {
     let now = now_ms();
     // (the charge's history only while the car charges: its figures are worked out again from the live values)
     let fresh = view.age_ms <= o.live_now_fresh_ms;
-    let charging = view.sample.charging == Some(true) || n.state == "charging";
+    let charging = view.sample.charging.or(view.charging_held) == Some(true) || n.state == "charging";
     let history = if fresh && charging { Some(charge_history(e, car, &n, now)?) } else { None };
     shown_over(&mut n, &view, history.as_ref(), now, e.source_order(car), o.live_now_fresh_ms, o.live_now_every_ms);
     Ok(n)
