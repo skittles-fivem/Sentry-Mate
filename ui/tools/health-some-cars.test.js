@@ -3,7 +3,9 @@
 // timings: null), so the panel leaves Cars open, Open stores take, Cars kept in memory, the day cache, the car list's
 // saves, the server's memory and the work holding cars out, never "0 of 0" or 0 and never another car's name; the admin
 // of every car still has them, on a computer and on a 390 px phone without the page running off the side. On a build
-// whose allocator gives no figures (`--allocator other`) the memory says so in one line.
+// whose allocator gives no figures (`--allocator other`) the memory says so in one line. A day cache whose limit the
+// server could not size from free memory (`cache_limit_from: "unknown"`, rewritten in the browser) says its fixed size,
+// the cap in brackets, then why.
 // Run: node --test ui/tools/health-some-cars.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -23,6 +25,7 @@ const ROWS = ['Cars open', 'Open stores take', 'Cars kept in memory'];
 const EVERY_CAR = ['Day cache', '1.4 GB of 2.8 GB', '2,310 days', 'the machine’s free memory', 'at most 4.3 GB',
   'Car list saves', '18,420 in 2,960 writes', 'Saves per write', '6.2 on average, 31 at most',
   'Server memory', 'In use', 'Held from the system', 'Freed, kept for reuse', 'In RAM', 'Given back',
+  'Held and Freed are address space the allocator took and freed, not RAM: they stay the same when memory is given back. In RAM is what the server really uses.',
   'Work now', 'Cars held', 'Work running', 'Live values', 'Busy with Comet: merging',
   'Maple: held by the rebuild of its windows in a new order of its inputs', 'its live values wait',
   'The log 2026-11-30_08-14-02.log.xz · running'];
@@ -113,7 +116,14 @@ for (const pack of BUILTIN_PACKS) {
     const server = await devServer(pack, ['--allocator', 'other']);
     try {
       const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      await ctx.route('**/api/v1/system/health*', async (route) => {
+        const r = await route.fetch();
+        const body = await r.json();
+        if (body.db) Object.assign(body.db, { cache_limit_from: 'unknown', cache_limit_bytes: 256 * 1024 ** 2 });
+        await route.fulfill({ response: r, json: body });
+      });
       const got = await serverHealth(ctx, server.origin);
+      assert.match(got.text, /Its limit is a fixed [\d.,]+ MB \(at most 4\.3 GB\), as the server can’t read how much memory is free\./, `${pack}: unknown limit: ${got.text.slice(0, 1600)}`);
       assert.ok(got.text.includes('Server memory') && got.text.includes('Memory figures') && got.text.includes('Not available on this build'), `${pack}: ${got.text.slice(0, 1600)}`);
       for (const r of ['Held from the system', 'In RAM', 'Given back']) assert.ok(!got.text.includes(r), `${pack}: no ${r}`);
       assert.ok(got.text.includes('Day cache'), `${pack}: the rest is there`);

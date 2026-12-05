@@ -158,7 +158,7 @@ const CACHE_FROM = {
   host: 'about a quarter of the machine’s free memory',
   container: 'about a quarter of what the container’s memory limit leaves free',
   cap: 'its own cap',
-  unknown: 'a fixed size: the server can’t read how much memory is free',
+  unknown: 'a fixed size',
 };
 
 const COORD = new Set(['gps_latitude', 'gps_longitude']);
@@ -994,7 +994,10 @@ async function mountSystem(ctx) {
   function cacheText(db) {
     const from = CACHE_FROM[db.cache_limit_from] || 'the memory free now';
     const cap = db.cache_cap_bytes != null ? bytes(db.cache_cap_bytes) : null;
-    const limit = db.cache_limit_from === 'cap' ? `${from} of ${cap}` : `${from}${cap ? `, at most ${cap}` : ''}`;
+    // unknown: the size it fell back to, then why (the cap bounds the size, not the reason)
+    const limit = db.cache_limit_from === 'cap' ? `${from} of ${cap}`
+      : db.cache_limit_from === 'unknown' ? `${db.cache_limit_bytes != null ? `a fixed ${bytes(db.cache_limit_bytes)}` : from}${cap ? ` (at most ${cap})` : ''}, as the server can’t read how much memory is free`
+        : `${from}${cap ? `, at most ${cap}` : ''}`;
     return `${formatNumber(db.cache_entries ?? 0)} ${db.cache_entries === 1 ? 'day' : 'days'} of the cars’ values kept in memory, so charts open fast. Its limit is ${limit}.`;
   }
   // the memory the server holds and uses (the C allocator's figures): null for an account that does not see every
@@ -1008,12 +1011,15 @@ async function mountSystem(ctx) {
     }
     return [head, kv([
       m.in_use_bytes == null ? null : kvRow('In use', bytes(m.in_use_bytes), 'chip', { title: 'The memory the server uses now.' }),
-      kvRow('Held from the system', bytes(m.held_bytes), 'server', { title: 'The memory the server took from the system. What it freed stays held, for reuse, until it is given back.' }),
-      m.free_bytes == null ? null : kvRow('Freed, kept for reuse', bytes(m.free_bytes), 'server'),
-      m.resident_bytes == null ? null : kvRow('In RAM', bytes(m.resident_bytes), 'chip', { title: 'The server’s own memory in RAM now.' }),
+      kvRow('Held from the system', bytes(m.held_bytes), 'server', { title: 'Address space the server’s allocator took from the system, not RAM: it stays the same when freed memory is given back. What the server really uses is In RAM.' }),
+      m.free_bytes == null ? null : kvRow('Freed, kept for reuse', bytes(m.free_bytes), 'server', { title: 'Address space the allocator freed and keeps for reuse, not RAM: it stays the same when freed memory is given back.' }),
+      m.resident_bytes == null ? null : kvRow('In RAM', bytes(m.resident_bytes), 'chip', { title: 'The memory the server really uses now: its own memory in RAM.' }),
       kvRow('Given back', m.last_trim_ms != null ? h('span', null, bytes(m.last_trim_released_bytes), ' · ', agoEl(m.last_trim_ms, tz)) : h('span', { class: 'faint' }, 'not yet'), 'reset',
         { title: `Freed memory still in RAM is given back to the system once there is over 256 MB of it and more than twice what is in use: ${formatNumber(m.trims ?? 0)} ${m.trims === 1 ? 'time' : 'times'} since the server started.` }),
-    ])];
+    ]),
+    // held and freed count address space, and giving memory back does not lower them: say so where it is read
+    h('p', { class: 'setting-note hl-mem-note' }, 'Held and Freed are address space the allocator took and freed, not RAM: they stay the same when memory is given back.',
+      m.resident_bytes == null ? null : ' In RAM is what the server really uses.')];
   }
   // what holds each car's store now and the work running (of every car: null for an account that does not see every
   // car, and then left out)
