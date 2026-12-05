@@ -2562,12 +2562,20 @@ fn a_stop_during_a_lanes_backlog_waits_for_the_lane_and_the_next_start_finishes_
         upload(&k, &format!("{name}.json"), &side).await;
         k.engine.idle().await;
         let car = the_car(&k);
-        // a logger's backlog, each log taking the lane a while
-        k.engine.lane_log_pause_for_tests(150);
+        // a logger's backlog, stored and judged, then told to the engine all at once (as an upload of its history
+        // is), each log taking the lane a while
+        let silent = Judge::new(k.store.clone());
+        let mut told = Vec::new();
         for i in 1..=BACKLOG {
             let (name, log, side) = minute(i, what(i));
-            upload(&k, &name, &log).await;
-            upload(&k, &format!("{name}.json"), &side).await;
+            upload_with(&k.store, &silent, &name, &log, &side).await;
+            let record = silent.record(KEY, &name).await.expect("the log's record");
+            told.push(ingest::Judged { key: KEY.into(), name, record });
+        }
+        k.engine.lane_log_pause_for_tests(150);
+        let tell = k.engine.listener();
+        for j in &told {
+            tell(j);
         }
         let decoded = |e: &Engine| logs_of(e, car).iter().filter(|l| l.decoded != "not_yet").count();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
