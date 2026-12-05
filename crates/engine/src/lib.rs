@@ -2451,10 +2451,147 @@ mod now_again_tests {
         api_now(&e, car, model::Input::TeslafiApi, vec![still(t0 + 200_000)]);
         let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
         assert!(!n.driving && !n.drives(), "{n:?}");
-        assert_eq!(n.sample.gear, None, "{n:?}");
+        assert_eq!(n.sample.gear, Some(model::Gear::P), "{n:?}");
         assert_ne!(query::now::now_view(&e, car).unwrap().state, "driving");
         smo_drive(&e, car, t0 + 10_000);
         let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
         assert!(!n.driving && !n.drives(), "a late D: {n:?}");
+    }
+
+    /// The stored Now as every reader takes it: driving or not on the stored Now, MQTT and the Now page.
+    fn drives_everywhere(e: &Engine, car: CarId) -> (bool, bool, String, String) {
+        let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+        let topics = mqtt_topics(&n);
+        let state = topics.get("state").cloned().unwrap_or_default();
+        (n.driving, n.drives(), state, query::now::now_view(e, car).unwrap().state.to_string())
+    }
+
+    /// Local TeslaMate's sample made between two messages: its new speed of 40 km/h beside the charge its old state
+    /// said, and no gear. The car moves, so it is not taken as in P (a Tesla charging is in P only standing still),
+    /// and the next sample, 40 km/h and no charge, drives at once, not held still for two minutes by that P.
+    #[test]
+    fn a_charging_api_sample_clearly_moving_is_not_taken_as_in_park() {
+        let (e, car, _rt, _dir) = engine();
+        let t = now_ms() / 1000 * 1000 - 10 * 60_000;
+        let s = |t_ms: u64, charging: bool| model::Sample {
+            t_ms,
+            speed_kmh: Some(40.0),
+            charging: Some(charging),
+            ..model::Sample::default()
+        };
+        assert_eq!(tesla_in::normalized(vec![s(t, true)])[0].gear, None);
+        api_now(&e, car, model::Input::TeslamateLocal, vec![s(t, true)]);
+        api_now(&e, car, model::Input::TeslamateLocal, vec![s(t + 15_000, false)]);
+        assert_eq!(drives_everywhere(&e, car), (true, true, "driving".into(), "driving".into()));
+        let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+        assert_ne!(n.sample.gear, Some(model::Gear::P), "{n:?}");
+    }
+
+    /// The same through local TeslaMate's mapping: the car charged long ago (its state charging), the speed comes
+    /// before the new state, then the state says driving.
+    #[test]
+    fn a_teslamate_speed_come_before_its_new_state_does_not_park_a_car_driving_off() {
+        let (e, car, _rt, _dir) = engine();
+        let t = now_ms() / 1000 * 1000 - 10 * 60_000;
+        let mut c = tmlocal::map::Car::default();
+        c.apply("state", "charging", t - 600_000);
+        c.apply("charger_power", "7", t - 600_000);
+        c.apply("odometer", "12345.6", t - 600_000);
+        let s = c.take(t - 600_000 + 500, 1_000).unwrap();
+        api_now(&e, car, model::Input::TeslamateLocal, vec![s]);
+        c.apply("speed", "40", t);
+        let s = c.take(t + 500, 1_000).unwrap();
+        assert_eq!((s.gear, s.speed_kmh, s.charging), (None, Some(40.0), Some(true)));
+        api_now(&e, car, model::Input::TeslamateLocal, vec![s]);
+        c.apply("state", "driving", t + 15_000);
+        let s = c.take(t + 15_500, 1_000).unwrap();
+        assert_eq!((s.gear, s.speed_kmh, s.charging), (None, Some(40.0), Some(false)));
+        api_now(&e, car, model::Input::TeslamateLocal, vec![s]);
+        assert_eq!(drives_everywhere(&e, car), (true, true, "driving".into(), "driving".into()));
+    }
+
+    /// SMO's last log said D; the car parks, not charging (its charge done, or unplugged). TeslaFi sends a blank shift
+    /// with its whole mph (1.6 km/h) and no charge: past the two minutes the D holds, the car is in P and parked on
+    /// every reader, not driving by that mph, and a late SMO D from before does not bring it back; TeslaFi's 30 km/h
+    /// then drives at once.
+    #[test]
+    fn a_drive_that_ran_out_leaves_a_car_in_park_not_driving_by_a_whole_mph() {
+        let (e, car, _rt, _dir) = engine();
+        let t0 = now_ms() / 1000 * 1000 - 10 * 60_000;
+        smo_drive(&e, car, t0);
+        let fi = |t_ms: u64, v: f64| model::Sample {
+            t_ms,
+            speed_kmh: Some(v),
+            charging: Some(false),
+            ..model::Sample::default()
+        };
+        api_now(&e, car, model::Input::TeslafiApi, vec![fi(t0 + 90_000, 1.6)]);
+        assert!(drives_everywhere(&e, car).0, "within the hold");
+        for t in [t0 + 200_000, t0 + 400_000] {
+            api_now(&e, car, model::Input::TeslafiApi, vec![fi(t, 1.6)]);
+            let d = drives_everywhere(&e, car);
+            assert_eq!((d.0, d.1, d.3.as_str()), (false, false, "parked"), "at {}: {d:?}", t - t0);
+            assert_ne!(d.2, "driving", "{d:?}");
+            let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+            assert_eq!(n.sample.gear, Some(model::Gear::P), "{n:?}");
+            let v = query::now::now_view(&e, car).unwrap();
+            assert_eq!(v.gear.map(|g| g.value), Some("P"));
+            assert!(!v.driving);
+        }
+        smo_drive(&e, car, t0 + 10_000);
+        assert!(!drives_everywhere(&e, car).0, "a late D");
+        api_now(&e, car, model::Input::TeslafiApi, vec![fi(t0 + 460_000, 30.0)]);
+        assert_eq!(drives_everywhere(&e, car), (true, true, "driving".into(), "driving".into()));
+    }
+
+    /// The Stream Deck's view with the live CAN frames on it: P, 1.6 km/h and an 11.6 kW charge is charging with its
+    /// energy still to add kept; P with a km/h or two and no charge is parked, not driving.
+    #[test]
+    fn the_stream_decks_live_frames_in_park_with_a_km_h_or_two_are_charging_or_parked() {
+        let (e, car, _rt, _dir) = engine();
+        let now = now_ms();
+        let t0 = now / 1000 * 1000 - 60_000;
+        let p = model::Sample {
+            t_ms: t0,
+            gear: Some(model::Gear::P),
+            charging: Some(true),
+            charge_power_kw: Some(11.6),
+            soc: Some(60.0),
+            extra: model::SampleExtra { energy_to_charge_kwh: Some(20.0), ..model::SampleExtra::default() },
+            ..model::Sample::default()
+        };
+        api_now(&e, car, model::Input::TeslafiApi, vec![p]);
+        let mut v = query::now::now_view(&e, car).unwrap();
+        assert_eq!(v.state, "charging");
+        assert!(v.charge.to_full_kwh.is_some(), "{:?}", v.charge);
+        let h = query::now::charge_history(&e, car, &v, now).unwrap();
+        let live = |t_ms: u64, gear: Option<model::Gear>, speed: f64, charging: bool| live_can::LiveCanNow {
+            sample: model::Sample {
+                t_ms,
+                gear,
+                speed_kmh: Some(speed),
+                charging: Some(charging),
+                charge_power_kw: charging.then_some(11.6),
+                ..model::Sample::default()
+            },
+            arrived_ms: now,
+            age_ms: 0,
+            frames: 10,
+            seen: 0,
+            gear_held: Some(model::Gear::P),
+            charging_held: Some(charging),
+            time_to_full_since_ms: None,
+            doing_since_ms: None,
+        };
+        query::now::with_live(&mut v, &live(t0 + 20_000, Some(model::Gear::P), 1.6, true), Some(&h), now);
+        assert_eq!((v.state, v.driving), ("charging", false));
+        assert!(v.charge.to_full_kwh.is_some(), "{:?}", v.charge);
+        // the charge stops; the car stays in P with a km/h or two, its gear in the newest frame or only held
+        for (i, (gear, speed)) in
+            [(Some(model::Gear::P), 1.6), (Some(model::Gear::P), 2.0), (None, 1.0)].into_iter().enumerate()
+        {
+            query::now::with_live(&mut v, &live(t0 + 30_000 + i as u64 * 1000, gear, speed, false), Some(&h), now);
+            assert_eq!((v.state, v.driving), ("parked", false), "{gear:?} {speed}");
+        }
     }
 }

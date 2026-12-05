@@ -23,7 +23,7 @@
 //! prefix), or a new one ([`Engine::api_new_car`]). Restart-safe: what is stored and not built yet is built on the
 //! next start.
 
-use crate::pipeline::{NEW_CAR_NAME, merge_points, name_from_vin};
+use crate::pipeline::{MOVING_KMH, NEW_CAR_NAME, merge_points, name_from_vin};
 use crate::records;
 use crate::{Engine, Event, Result, Work, lock, now_ms};
 use db::UpdateRow;
@@ -58,7 +58,8 @@ pub fn span_of(f: &tesla::ApiFact) -> ApiSpan {
 }
 
 /// The API's samples as the timeline takes them: on whole seconds, one per second, and parked when the car answered
-/// with no gear and no speed (the API sends no gear while parked), or with no gear while charging.
+/// with no gear and no speed (the API sends no gear while parked), or with no gear while charging and not clearly
+/// moving.
 /// [`normalize`] for the live fast path.
 pub(crate) fn normalized(samples: Vec<Sample>) -> Vec<Sample> {
     normalize(samples)
@@ -67,10 +68,12 @@ pub(crate) fn normalized(samples: Vec<Sample>) -> Vec<Sample> {
 fn normalize(mut samples: Vec<Sample>) -> Vec<Sample> {
     for s in &mut samples {
         s.t_ms -= s.t_ms % 1000;
-        // (a Tesla can't leave P while it charges: a charging sample with no gear is in P whatever speed it shows,
-        // a TeslaFi blank shift with a whole mph, or TeslaMate's empty shift beside its last speed carried)
+        // (a Tesla can't leave P while it charges: a charging sample with no gear is in P when its speed says the car
+        // is not clearly moving, a TeslaFi blank shift with a whole mph, or TeslaMate's empty shift beside its last
+        // speed carried; one clearly moving is a sample made between two messages, a new speed beside the old charge)
         let still = s.speed_kmh.is_none() && (s.lat.is_some() || s.odometer_km.is_some());
-        if s.gear.is_none() && (still || s.charging == Some(true)) {
+        let parked_charging = s.charging == Some(true) && s.speed_kmh.is_none_or(|v| v.abs() <= MOVING_KMH);
+        if s.gear.is_none() && (still || parked_charging) {
             s.gear = Some(Gear::P);
         }
     }

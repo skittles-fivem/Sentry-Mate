@@ -1156,18 +1156,26 @@ impl Engine {
         };
         // and the other way: a D, R or N older than the speed by more than [`STILL_HOLDS_MS`] doesn't keep a car whose
         // speed says it is not clearly moving driving (SMO's last log said D and SMO went quiet, the API inputs send
-        // no gear, only their 0 km/h, and nothing ever says P)
+        // no gear, only their 0 km/h, and nothing ever says P): the car is in P
         let stale = |f: &str| match (at.get(f), at.get("speed_kmh")) {
             (Some(&t), Some(&v)) => !moving && t.saturating_add(STILL_HOLDS_MS) < v,
             _ => false,
         };
-        let gear = merged.gear.filter(|g| if *g == model::Gear::P { !older("gear") } else { !stale("gear") });
+        // (the car stands: it is in P, not with no gear known, where a speed of a km/h or two, TeslaFi's whole mph with
+        // a blank shift or TeslaMate's last speed carried, would read as driving on every reader of the Now)
+        let gear_ran_out = merged.gear.is_some_and(|g| g != model::Gear::P) && stale("gear");
+        let gear = if gear_ran_out {
+            Some(model::Gear::P)
+        } else {
+            merged.gear.filter(|g| *g != model::Gear::P || !older("gear"))
+        };
         let charging = merged.charging.filter(|_| !older("charging"));
         let driving = crate::live::drives(gear, merged.speed_kmh, charging);
-        if gear.is_none() && merged.gear.is_some_and(|g| g != model::Gear::P) {
-            // (as a P a speed overruled: from the stored sample too, with the speed's input and the time
-            // [`STILL_HOLDS_MS`] before it, so a late D from before then can't take its place)
-            merged.gear = None;
+        if gear_ran_out {
+            // (stored as the P a speed overruled is gone: with the speed's input and the time [`STILL_HOLDS_MS`]
+            // before it, so a late D from before then can't take its place, and a speed clearly moving drops it at
+            // once)
+            merged.gear = Some(model::Gear::P);
             overruled("gear", "speed_kmh", STILL_HOLDS_MS, &mut at, &mut from);
         }
         // a P or a charge the speed overruled goes from the stored sample too, so every reader of the Now
@@ -3239,7 +3247,7 @@ const STILL_HOLDS_MS: u64 = 120_000;
 
 /// The speed over which a car is clearly moving, so a P or a charge older than [`STILL_HOLDS_MS`] no longer holds it
 /// still (km/h): above a whole mph or two an input carries.
-const MOVING_KMH: f64 = 5.0;
+pub(crate) const MOVING_KMH: f64 = 5.0;
 
 /// The values of a charge, cleared from the Now once the car is not charging (the charger's volts and amps stay:
 /// they read 0 then, at their own time).
