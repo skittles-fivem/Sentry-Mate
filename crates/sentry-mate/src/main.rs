@@ -3867,11 +3867,11 @@ mod tests {
             first = async {
                 let w = first_web(&ctl).await;
                 let first = ctl.test.accounts.borrow()[0].upgrade().unwrap();
-                // a made-up owner, signed in at home
+                // a made-up owner (two-step sign-in is off, so the address needs no home network)
                 let a = first.clone();
                 let token = tokio::task::spawn_blocking(move || {
                     let code = a.start_setup(&code_file).unwrap();
-                    let at = accounts::Client::new("192.168.1.10".parse().unwrap(), "Test browser");
+                    let at = accounts::Client::new("192.0.2.10".parse().unwrap(), "Test browser");
                     a.setup(&code.code, "owner", "a long enough made-up password", &at).unwrap().token
                 })
                 .await
@@ -3883,7 +3883,7 @@ mod tests {
                 let work = tokio::task::spawn_blocking(move || {
                     let _held = held;
                     let _ = rx.recv();
-                    let at = accounts::Client::new("192.168.1.20".parse().unwrap(), "Test browser");
+                    let at = accounts::Client::new("192.0.2.20".parse().unwrap(), "Test browser");
                     a.authenticate(&token, &at).unwrap();
                 });
                 ctl.test.restart.notify_one();
@@ -3945,7 +3945,7 @@ mod tests {
                 let a2 = a.clone();
                 tokio::task::spawn_blocking(move || {
                     let code = a2.start_setup(&code_file).unwrap();
-                    let at = accounts::Client::new("192.168.1.10".parse().unwrap(), "Test browser");
+                    let at = accounts::Client::new("192.0.2.10".parse().unwrap(), "Test browser");
                     a2.setup(&code.code, "owner", "a long enough made-up password", &at).unwrap();
                 })
                 .await
@@ -3958,7 +3958,7 @@ mod tests {
                 let work = tokio::task::spawn_blocking(move || {
                     let _counted = counted;
                     let _ = rx.recv();
-                    let at = accounts::Client::new("192.168.1.20".parse().unwrap(), "Test browser");
+                    let at = accounts::Client::new("192.0.2.20".parse().unwrap(), "Test browser");
                     a.sign_in("owner", "a long enough made-up password", &at).map(|_| ())
                 });
                 ctl.test.restart.notify_one();
