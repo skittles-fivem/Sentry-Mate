@@ -38,7 +38,7 @@ function instrument() {
   const read = () => {
     const ds = document.documentElement && document.documentElement.dataset;
     const d = ds && ds.liveDrawn;
-    if (d && d !== seen) { seen = d; window.__soak.draws.push([Date.now(), Number(ds.liveSmoAt) || 0]); }
+    if (d && d !== seen) { seen = d; window.__soak.draws.push([performance.timeOrigin + Number(d), Number(ds.liveSmoAt) || 0]); }
     requestAnimationFrame(read);
   };
   requestAnimationFrame(read);

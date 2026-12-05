@@ -144,6 +144,15 @@ impl Default for Rules {
     }
 }
 
+/// A watcher tick (200 ms) that took longer than this is a host freeze.
+pub const FREEZE_MS: u64 = 5_000;
+
+/// Whether a span `[from, to]` (a stall from its due time, or a gap from its last log) is a host freeze's: it could
+/// not have been one before the freeze began, and it ended within the grace after it. The freeze's index.
+pub fn freeze_span(freezes: &[(u64, u64)], rules: &Rules, from: u64, allowed: u64, to: u64) -> Option<usize> {
+    freezes.iter().position(|&(a, b)| a <= to && from + allowed >= a && to <= b + rules.grace_ms)
+}
+
 /// Whether a span `[from, to]` (a stall from its due time, or a gap from its last log) is a restart's: it could not
 /// have been a stall (or a gap) before the restart began (`from + allowed >= at`, `allowed` the threshold or the gap
 /// allowed), it ended within the grace after the server listened again, and no restart it overlapped was too long.
@@ -170,14 +179,28 @@ impl Stall {
         excused_span(restarts, rules, self.due_ms, allowed, end)
     }
 
-    pub fn json(&self, restarts: &[Restart], rules: &Rules) -> Value {
+    /// Excused by a host freeze, as by a restart.
+    pub fn freeze_excused(&self, freezes: &[(u64, u64)], rules: &Rules) -> Option<usize> {
+        let end = self.ended_ms?;
+        let allowed = rules.threshold_ms + if self.kind == "page" { PAGE_SLACK_MS } else { 0 };
+        freeze_span(freezes, rules, self.due_ms, allowed, end)
+    }
+
+    /// Counted: excused by neither a restart nor a host freeze.
+    pub fn counted(&self, restarts: &[Restart], freezes: &[(u64, u64)], rules: &Rules) -> bool {
+        self.excused(restarts, rules).is_none() && self.freeze_excused(freezes, rules).is_none()
+    }
+
+    pub fn json(&self, restarts: &[Restart], freezes: &[(u64, u64)], rules: &Rules) -> Value {
         let excused = self.excused(restarts, rules);
+        let frozen = self.freeze_excused(freezes, rules);
         json!({
             "n": self.n, "car": self.car, "kind": self.kind, "what": self.what, "target_ms": self.target_ms,
             "due_ms": self.due_ms, "accepted_ms": self.accepted_ms, "detected_ms": self.detected_ms,
             "ended_ms": self.ended_ms,
             "lasted_ms": self.ended_ms.unwrap_or_else(now_ms).saturating_sub(self.due_ms),
-            "excused_by_restart": excused.map(|i| i + 1), "counted": excused.is_none(),
+            "excused_by_restart": excused.map(|i| i + 1), "excused_by_freeze": frozen.map(|i| i + 1),
+            "counted": excused.is_none() && frozen.is_none(),
             "chaos_running": self.chaos_running, "full_rebuild": self.full_rebuild,
             "verdict": self.verdict, "held_by": self.held_by, "capture_delay_ms": self.capture_delay_ms,
             "report": self.report, "captures": self.captures,
@@ -295,6 +318,9 @@ pub struct Shared {
     pub last_up_ms: u64,
     pub sse: SseStats,
     pub stalls: Vec<Stall>,
+    /// Host freezes: spans (from, to) over which the watcher's 200 ms tick took more than [`FREEZE_MS`] (the machine
+    /// itself stood still: memory pressure, a paused VM); a stall overlapping one is excused as a restart's is.
+    pub freezes: Vec<(u64, u64)>,
     pub lat_all: Vec<u32>,
     pub lat_minute: Vec<u32>,
     pub upload_lat_all: Vec<u32>,
@@ -616,6 +642,20 @@ mod tests {
         assert_eq!(stall(50_000, Some(90_000)).excused(&r, &rules), None);
         // began after the grace
         assert_eq!(stall(230_000, Some(240_000)).excused(&r, &rules), None);
+    }
+
+    #[test]
+    fn a_host_freeze_excuses_the_stalls_it_made_as_a_restart_does() {
+        // the watcher stood still from 100 s to 400 s; a grace of 90 s: excused until 490 s; a threshold of 5 s
+        let rules = Rules { grace_ms: 90_000, threshold_ms: 5_000, restart_max_ms: 90_000 };
+        let f = [(100_000, 400_000)];
+        assert_eq!(stall(110_000, Some(420_000)).freeze_excused(&f, &rules), Some(0));
+        assert!(!stall(110_000, Some(420_000)).counted(&[], &f, &rules));
+        // already a stall when the freeze began, lasted past the grace, still open, or after it: counted
+        assert_eq!(stall(50_000, Some(420_000)).freeze_excused(&f, &rules), None);
+        assert_eq!(stall(110_000, Some(600_000)).freeze_excused(&f, &rules), None);
+        assert_eq!(stall(110_000, None).freeze_excused(&f, &rules), None);
+        assert!(stall(500_000, Some(510_000)).counted(&[], &f, &rules));
     }
 
     #[test]

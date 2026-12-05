@@ -122,11 +122,13 @@ pub async fn wait_import(
     restart: Option<&Value>,
 ) -> Res<Value> {
     let t0 = Instant::now();
+    let mut last = Value::Null;
     loop {
         if let Ok(r) = web.get(&format!("/api/v1/imports/{id}")).await
             && r.ok()
         {
             let j = r.json();
+            last = j.clone();
             let st = j["status"].as_str().unwrap_or("");
             if want.contains(&st) {
                 return Ok(j);
@@ -142,7 +144,19 @@ pub async fn wait_import(
             }
         }
         if t0.elapsed() > limit {
-            return Err(format!("import {id}: not {want:?} after {} s", limit.as_secs()));
+            // given up: the job is deleted (an interrupted one left at ready would hold the import slot for ever),
+            // and its last status kept in the failure
+            let del = match web.call("DELETE", &format!("/api/v1/imports/{id}"), None, Duration::from_secs(60)).await {
+                Ok(r) => r.status.to_string(),
+                Err(e) => e.chars().take(60).collect(),
+            };
+            return Err(format!(
+                "import {id}: not {want:?} after {} s (last status {}, bytes_read {}, error {}; deleted: {del})",
+                limit.as_secs(),
+                last["status"],
+                last["bytes_read"],
+                last["error"]
+            ));
         }
         if nap(stop, Duration::from_secs(2)).await {
             return Err("stopped".into());

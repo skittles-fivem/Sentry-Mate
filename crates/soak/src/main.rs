@@ -731,7 +731,7 @@ fn minute_line(s: &S, web: &http::Web, minute: u64) -> String {
         let mut m = std::mem::take(&mut sh.lat_minute);
         let posted = std::mem::take(&mut sh.posted_minute);
         let open = sh.stalls.iter().filter(|x| x.ended_ms.is_none()).count();
-        let counted = sh.stalls.iter().filter(|x| x.excused(&sh.restarts, &sh.rules).is_none()).count();
+        let counted = sh.stalls.iter().filter(|x| x.counted(&sh.restarts, &sh.freezes, &sh.rules)).count();
         let waiting: usize = sh.cars.values().map(|t| t.marks.len()).sum();
         let ok: u64 = sh.actions.values().map(|a| a.ok).sum();
         let failed: u64 = sh.actions.values().map(|a| a.failed).sum();
@@ -791,13 +791,15 @@ fn final_report(
         let mut all = sh.lat_all.clone();
         let mut up_all = sh.upload_lat_all.clone();
         let mut page_all = sh.page_lat_all.clone();
-        let stalls: Vec<Value> = sh.stalls.iter().map(|x| x.json(&sh.restarts, &rules)).collect();
-        let counted = sh.stalls.iter().filter(|x| x.excused(&sh.restarts, &rules).is_none()).count();
+        let stalls: Vec<Value> = sh.stalls.iter().map(|x| x.json(&sh.restarts, &sh.freezes, &rules)).collect();
+        let counted = sh.stalls.iter().filter(|x| x.counted(&sh.restarts, &sh.freezes, &rules)).count();
         let mut failures: Vec<String> = Vec::new();
         // a gap is excused as a stall is: it was not a gap yet when a restart began, and ended within the grace after
         // the server listened again
-        let excused_gap =
-            |from: u64, to: u64| state::excused_span(&sh.restarts, &rules, from, 120_000 + threshold, to).is_some();
+        let excused_gap = |from: u64, to: u64| {
+            state::excused_span(&sh.restarts, &rules, from, 120_000 + threshold, to).is_some()
+                || state::freeze_span(&sh.freezes, &rules, from, 120_000 + threshold, to).is_some()
+        };
         for (i, r) in sh.restarts.iter().enumerate() {
             if r.bad(rules.restart_max_ms) {
                 failures.push(format!(
@@ -950,6 +952,7 @@ fn final_report(
             "upload_ms (due to taken)": { "p50": quantile(&mut up_all, 0.5), "p99": quantile(&mut up_all, 0.99), "max": up_all.iter().max() },
             "page_ms (due to drawn)": { "n": page_all.len(), "p50": quantile(&mut page_all, 0.5), "p99": quantile(&mut page_all, 0.99), "max": page_all.iter().max() },
             "stalls": sh.stalls.len(), "stalls_counted": counted,
+            "host_freezes": sh.freezes.iter().map(|&(a, b)| json!({ "from_ms": a, "to_ms": b, "ms": b - a })).collect::<Vec<_>>(),
             "stalls_still_open": sh.stalls.iter().filter(|x| x.ended_ms.is_none()).count(),
             "restarts": sh.restarts.len(), "stream_drops": sh.sse.drops, "stream_silent_drops": sh.sse.silent_drops,
             "overview_rows_behind": sh.overview_behind,

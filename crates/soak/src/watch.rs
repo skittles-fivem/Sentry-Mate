@@ -167,8 +167,21 @@ pub async fn stalls(c: Arc<Capture>, mut stop: Stop) {
     let slots = Arc::new(tokio::sync::Semaphore::new(CAPTURES_AT_ONCE));
     let mut work = tokio::task::JoinSet::new();
     let threshold = STALL_MS.load(Ordering::Relaxed);
+    let mut last_tick = now_ms();
     while !nap(&mut stop, Duration::from_millis(200)).await {
         let now = now_ms();
+        // a tick that took far over its 200 ms: the host stood still (a freeze), noted so its stalls are excused
+        if now.saturating_sub(last_tick) > crate::state::FREEZE_MS {
+            let (from, load, free) = (last_tick, host_load(), host_free_mb());
+            with(&c.s, |sh| {
+                sh.freezes.push((from, now));
+                sh.note(format!(
+                    "host freeze: the watcher's 200 ms tick took {} ms (load {load}, free {free} MB)",
+                    now - from
+                ));
+            });
+        }
+        last_tick = now;
         let mut todo = Vec::new();
         with(&c.s, |sh| {
             let running = sh.running_names();
@@ -252,6 +265,25 @@ pub async fn stalls(c: Arc<Capture>, mut stop: Stop) {
     }
     let _ = tokio::time::timeout(Duration::from_secs(60), async { while work.join_next().await.is_some() {} }).await;
     work.abort_all();
+}
+
+/// The host's load averages (1, 5, 15 min), as /proc/loadavg says.
+fn host_load() -> String {
+    std::fs::read_to_string("/proc/loadavg")
+        .map(|s| s.split(' ').take(3).collect::<Vec<_>>().join(" "))
+        .unwrap_or_default()
+}
+
+/// The host's available memory, MB (/proc/meminfo `MemAvailable`; 0: unknown).
+fn host_free_mb() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("MemAvailable:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+        })
+        .map_or(0, |kb| kb / 1024)
 }
 
 async fn read(web: &Web, path: &str) -> Value {
@@ -402,9 +434,11 @@ async fn capture(c: &Capture, i: usize) -> Res<()> {
         "sse": sse, "chaos_running": running, "chaos_recent": done, "restarts": restarts,
         "system_health": health, "car_health": car_health, "full_rebuild": full, "overview_row": row,
         "server_log_tail": log.lines().collect::<Vec<_>>(),
+        "host": { "load": host_load(), "mem_available_mb": host_free_mb() },
     });
     let file = c.dir.join(format!("stall-{:04}-{car}.json", i + 1));
-    let doc_stall = with(&c.s, |sh| sh.stalls.get(i).map(|s| s.json(&sh.restarts, &sh.rules))).unwrap_or(Value::Null);
+    let doc_stall =
+        with(&c.s, |sh| sh.stalls.get(i).map(|s| s.json(&sh.restarts, &sh.freezes, &sh.rules))).unwrap_or(Value::Null);
     let mut doc: Value = std::fs::read(&file)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
