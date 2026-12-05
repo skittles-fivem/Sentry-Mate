@@ -8,8 +8,10 @@
 // stopped that it made no progress for 20 minutes; one the server could not start again after a restart that it could
 // not, never that it resumed; the list of imports says each in short; on a 390 px phone nothing runs off the side.
 // None of these endings blames the file: the page says to import the same file again, never to "upload a good file",
-// and for a TeslaMate import left unfinished (its job rewritten in the browser) never that nothing was stored. One
-// finishing (also rewritten) keeps its two counts apart.
+// and for a TeslaMate import left unfinished (its job rewritten in the browser) never that nothing was stored. Also
+// rewritten: a checked TeslaMate import the server could not store (`store_failed`) says what it stored stays and to
+// import the same file again; a CAN export whose check failed (`unreadable`) says nothing was stored, never that its
+// logs stay. One finishing (also rewritten) keeps its two counts apart.
 // Run: node --test ui/tools/import-report.test.js. Skipped when Playwright is not installed. Takes about 40 s: the
 // dev server's check and import take their seconds.
 'use strict';
@@ -183,7 +185,8 @@ for (const pack of BUILTIN_PACKS) {
       assert.ok(resumed.progress && !resumed.progress.includes('Logs stored'), `${pack}: resumed: no run figures once done`);
       assert.deepEqual(resumed.errors, []);
       // jobs rewritten in the browser: im6 a TeslaMate backup left `ready` after a restart cut it off, then abandoned 2
-      // hours later (it may have stored rows); im7 finishing, with logs still to be taken in
+      // hours later (it may have stored rows); im7 finishing, with logs still to be taken in; im5 a checked TeslaMate
+      // backup whose import filled the disk; im8 a CAN export whose check found it damaged
       const odd = await browser.newContext({ viewport: { width: 1440, height: 900 } });
       const rewrite = (j) => {
         if (j?.id === 'im6') {
@@ -191,6 +194,15 @@ for (const pack of BUILTIN_PACKS) {
             error: { code: 'abandoned', message: 'Left unfinished for 2 hours; a new import took its place.' } });
         }
         if (j?.id === 'im7') Object.assign(j, { phase: 'settling', logs_stored: 12812, logs_pending: 1204 });
+        if (j?.id === 'im5') {
+          Object.assign(j, { kind: 'teslamate', name: 'teslamate-backup-full.sql.xz', compression: 'xz', resumes: 0, report: null,
+            status: 'failed', checked_ms: j.checked_ms || j.created_ms || 1764500000000,
+            error: { code: 'store_failed', message: 'No space left on device' } });
+        }
+        if (j?.id === 'im8') {
+          Object.assign(j, { status: 'failed', checked_ms: null, resumes: 0, report: null,
+            error: { code: 'unreadable', message: 'The zip cannot be read' } });
+        }
         return j;
       };
       await odd.route((u) => /^\/api\/v1\/imports(\/im\d+)?$/.test(u.pathname), async (route) => {
@@ -202,10 +214,22 @@ for (const pack of BUILTIN_PACKS) {
       });
       const left = await look(odd, '?import=im6');
       assert.ok(left.text.includes('Left unfinished') && left.text.includes('teslamate-backup-left.sql.xz'), `${pack}: left: ${left.text.slice(0, 2000)}`);
-      for (const t of ['Nothing is wrong with the file.', 'Anything it stored before stays', 'Upload the same file again to start a new import.'])
+      for (const t of ['This was not caused by the file.', 'Anything it stored before stays', 'Upload the same file again to start a new import'])
         assert.ok(left.text.includes(t), `${pack}: left: ${t}: ${left.text.slice(0, 2000)}`);
+      assert.ok(left.text.includes('once the import that took its place has finished'), `${pack}: left: the slot`);
       sameFile(left, 'left');
       assert.deepEqual(left.errors, []);
+      const full = await look(odd, '?import=im5');
+      for (const t of ['teslamate-backup-full.sql.xz', 'The import stopped. Anything it stored before stays', 'This was not caused by the file.',
+        'Upload the same file again to start a new import.'])
+        assert.ok(full.text.includes(t), `${pack}: disk full: ${t}: ${full.text.slice(0, 2000)}`);
+      sameFile(full, 'disk full');
+      assert.deepEqual(full.errors, []);
+      const bad = await look(odd, '?import=im8');
+      assert.ok(bad.text.includes('The check found a problem') && bad.text.includes('Nothing from this file was stored'), `${pack}: damaged zip: ${bad.text.slice(0, 2000)}`);
+      assert.ok(!bad.text.includes('Logs stored before it stopped stay'), `${pack}: damaged zip: no logs stay: ${bad.text.slice(0, 2000)}`);
+      assert.ok(bad.text.includes('upload a good file'), `${pack}: damaged zip: a good file`);
+      assert.deepEqual(bad.errors, []);
       const ending = await look(odd);
       assert.ok(ending.progress.includes('Finishing') && ending.progress.includes('12,812 (1,204 not yet taken in)'), `${pack}: finishing: ${ending.progress}`);
       assert.deepEqual(ending.errors, []);

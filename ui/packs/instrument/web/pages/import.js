@@ -71,10 +71,16 @@ const CAN_STATUS = {
   done: 'The logs are in, as the car\'s own CAN data. Drives, charges and the timeline are built from them as from any upload.',
   failed: 'The import stopped. Logs stored before it stopped stay (they are checked and signed); running the zip again skips them.',
 };
-// an import (not a check) that ended for a reason other than the file may have stored rows: not "nothing stored"
-const statusText = (j) => (isCan(j) && CAN_STATUS[j.status])
-  || (j.status === 'failed' && j.checked_ms && NOT_THE_FILE.has(j.error?.code) ? 'The import stopped. Anything it stored before stays.' : null)
-  || STATUS[j.status]?.text || '';
+// what a checked import that failed may have left: pass 2 stores in batches and keeps them whatever ends it
+const STORED_STAYS = 'Anything it stored before stays (running the same file again replaces it, not doubles it).';
+// a failed check (no `checked_ms`, a CAN export's too) stored nothing; a failed import may have stored rows, for any code
+function statusText(j) {
+  if (j.status === 'failed') {
+    if (!j.checked_ms) return STATUS.failed.text;
+    return isCan(j) ? CAN_STATUS.failed : `The import stopped. ${STORED_STAYS}`;
+  }
+  return (isCan(j) && CAN_STATUS[j.status]) || STATUS[j.status]?.text || '';
+}
 
 // why a log of a CAN export was refused, in words
 const CAN_REASONS = {
@@ -158,7 +164,7 @@ const FAILURES = {
   not_a_can_export: 'This zip is not a Sentry Six Manager CAN export. In Sentry Six Manager, download the CAN export bundle (Nerd panel, Logs + ids.csv, the car\'s key, From before its first log to now) and upload that .zip as it is. A TeslaMate backup is uploaded as the .sql file itself (or .sql.gz, .sql.xz), not zipped.',
   unreadable: 'The file cannot be read as a zip (it is damaged, cut short, encrypted or packed with a method other than deflate). Download it again and upload it as it is.',
   read_failed: 'The server could not read the uploaded file back. Upload it again.',
-  store_failed: 'The server could not store a log (for example the disk is full). Logs stored before it stay; free some space and start again.',
+  store_failed: 'The server could not store what it read (for example the disk is full). What it stored before stays; free some space and start again.',
   not_a_teslafi_export: 'No TeslaFi data is in this upload. In TeslaFi, Settings, Account, Advanced, "Download TeslaFi Data" gives one CSV per month: upload one, or several in a .zip.',
   teslafi_summary: 'This is TeslaFi\'s list of drives or charges (one row per drive, no positions), which cannot rebuild the history. Upload the monthly data download instead (Settings, Account, Advanced, "Download TeslaFi Data").',
   stopped: 'The import was stopped. Logs stored before it stopped stay; start it again to import the rest.',
@@ -183,20 +189,22 @@ function endHead(j) {
     default: return null;
   }
 }
-// ends where nothing is wrong with the file (the server stopped, gave way, was restarted or the import was left):
-// the same file is imported again, never "upload a good file"
+// ends the file did not cause (the server stopped, gave way, was restarted, the import was left, or the server could
+// not read, store or finish its own work): the same file is imported again, never "upload a good file"
 const NOT_THE_FILE = new Set(['stalled', 'too_many_interruptions', 'engine_busy', 'writes_paused', 'resume_failed', 'abandoned']);
-// the last line of the box that says why an import failed: what was stored and what to do now
+const SAME_FILE = new Set([...NOT_THE_FILE, 'read_failed', 'store_failed', 'internal_error']);
+// the last line of the box that says why an import failed: what was stored (by `checked_ms`: a check stores nothing,
+// an import may have stored rows whatever its code) and what to do now (by the code)
 function failTail(j) {
   const code = j.error?.code;
   if (isCan(j) && j.checked_ms) return 'Logs stored before it stopped stay, checked and signed. Start a new import of the same zip to bring the rest: what is here is skipped.';
-  if (NOT_THE_FILE.has(code)) {
-    // a check stores nothing; an import (or one left `ready` after a restart cut it off) may have stored rows
-    const kept = !j.checked_ms ? 'Nothing from it was stored.'
-      : 'Anything it stored before stays (running the same file again recognises it, so nothing is stored twice).';
-    return `Nothing is wrong with the file. ${kept} Upload the same file again to start a new import.`;
+  const kept = j.checked_ms ? STORED_STAYS : 'Nothing from this file was stored.';
+  if (SAME_FILE.has(code)) {
+    // abandoned: a new import took the slot, and the server takes one import at a time
+    const when = code === 'abandoned' ? ', once the import that took its place has finished' : '';
+    return `This was not caused by the file. ${kept} Upload the same file again to start a new import${when}.`;
   }
-  return 'Nothing from this file was stored. Discard it, then upload a good file.';
+  return `${kept} Discard it, then upload a good file.`;
 }
 // the same, short, for the list of imports
 const END_SHORT = { stalled: 'Stopped: no progress', too_many_interruptions: 'Stopped: restarts', engine_busy: 'Gave way', writes_paused: 'Gave way', resume_failed: 'Could not go on', abandoned: 'Left unfinished' };
@@ -555,7 +563,7 @@ export async function mount(ctx) {
       : j.status === 'ready' ? (isTf(j) && !unmatched ? 'Checked and matched: confirm the time zone and units below, then start.' : isCan(j) ? 'Checked: ready to start. Each log goes to the car of its car key.' : unmatched ? `Match ${unmatched === 1 ? 'the last imported car' : `${unmatched} imported cars`} below first.` : 'Checked and matched: ready to start.')
         : j.status === 'uploading' || j.status === 'checking' ? 'Possible once the whole file is uploaded and checked.'
           : j.status === 'importing' ? 'Running now.' : j.status === 'done' ? 'This import is done. Upload a file to import again.'
-            : NOT_THE_FILE.has(j.error?.code) || (isCan(j) && j.checked_ms) ? 'This import ended early; upload the same file again to start a new one.'
+            : SAME_FILE.has(j.error?.code) || (isCan(j) && j.checked_ms) ? 'This import ended early; upload the same file again to start a new one.'
               : 'This import failed; discard it and upload a good file.');
     discardBtn.disabled = !j;
     replace(discardBtn, icon('x', 'ico--sm'), j && !UNFINISHED.includes(j.status) ? 'Remove from list' : 'Discard');
