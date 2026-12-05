@@ -121,9 +121,11 @@ async fn scan_keys(app: &AppState, gate: &gate::Gate, e: &Arc<Engine>, keys: Vec
         tokio::task::yield_now().await;
         let _count = KeyDone;
         let Some(pass) = through_gate(gate).await else { continue };
+        // (none once the history is stopping: the rest is looked at by the next start's scan)
+        let Ok(writer) = app.history_writer() else { break };
         let uploading = e.store().uploading(&key).await;
         let r = e.judge().scan_missing(&key, uploading).await;
-        drop(pass);
+        drop((pass, writer));
         let scan = match r {
             Ok(s) => s,
             // not the key: the server's log is kept in the clear
@@ -195,8 +197,10 @@ pub async fn rejudge_old_logs(app: &AppState, gate: &gate::Gate) -> u64 {
     for key in keys {
         tokio::task::yield_now().await;
         let Some(pass) = through_gate(gate).await else { continue };
+        // (none once the history is stopping: a key not judged again yet is at the next start)
+        let Ok(writer) = app.history_writer() else { break };
         let r = e.judge().rejudge_old(&key).await;
-        drop(pass);
+        drop((pass, writer));
         let done = match r {
             Ok(Some(d)) if d.judged > 0 => d,
             Ok(_) => continue,

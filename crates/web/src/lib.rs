@@ -417,7 +417,7 @@ impl AppState {
 
     /// A writer of the history for work about to start ([`AppState::blocking`]): `None` when no history runs here;
     /// `503 stopping` once it is stopping.
-    pub(crate) fn history_writer(&self) -> ApiResult<Option<engine::HeldWriter>> {
+    pub fn history_writer(&self) -> ApiResult<Option<engine::HeldWriter>> {
         match self.service::<engine::Engine>() {
             Ok(e) => e.hold_writer().map(Some).ok_or_else(ApiError::stopping),
             Err(_) => Ok(None),

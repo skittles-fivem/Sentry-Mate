@@ -898,8 +898,15 @@ pub fn spawn_watch(app: AppState) -> tokio::task::JoinHandle<()> {
             if crate::moving::data_moved(&app) {
                 return;
             }
+            // (a look writes the full rebuild's record and the audit log: it holds a writer of the history, given
+            // back as the look ends, so a stop waits for it even once this task is aborted; none once it is stopping)
+            let Ok(writer) = app.history_writer() else {
+                tokio::time::sleep(WATCH_EVERY).await;
+                continue;
+            };
             let a = app.clone();
             if let Ok(s) = tokio::task::spawn_blocking(move || {
+                let _writer = writer;
                 watch_once(&a);
                 announce_notices(&a, &mut shown);
                 shown

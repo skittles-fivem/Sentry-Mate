@@ -208,6 +208,9 @@ impl Engine {
     /// Keeps sessions an input read: new ones added, changed ones replaced (what this server knows of the PDF kept),
     /// the same ones left. Sessions with a bad key or no time are left out.
     pub fn invoice_upsert(&self, sessions: &[Session]) -> Result<Upserted> {
+        // (it writes the db, from an input's poller or a page: none once the engine is stopping, and a stop waits for
+        // one under way, [`Engine::hold_writer`])
+        let Some(_writer) = self.writer() else { return Err(crate::Error::Other(crate::STOPPED_HERE.into())) };
         let _one = lock(&self.inner.invoice_write);
         let mut all = read_all(self)?;
         let mut out = Upserted::default();
@@ -268,6 +271,9 @@ impl Engine {
         if !is_pdf(bytes) || bytes.len() > MAX_PDF {
             return Ok(false);
         }
+        // (it writes the db, from an input's poller or a page: none once the engine is stopping, and a stop waits for
+        // one under way, [`Engine::hold_writer`])
+        let Some(_writer) = self.writer() else { return Err(crate::Error::Other(crate::STOPPED_HERE.into())) };
         let _one = lock(&self.inner.invoice_write);
         let mut all = read_all(self)?;
         let Some(s) = all.get_mut(key) else { return Ok(false) };

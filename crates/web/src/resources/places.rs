@@ -553,8 +553,16 @@ pub fn audit_invoice_prices(app: &AppState) -> usize {
 pub fn spawn_invoice_audit(app: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            let a = app.clone();
-            let _ = tokio::task::spawn_blocking(move || audit_invoice_prices(&a)).await;
+            // (taking the price changes writes the history's db: a writer held as it runs, so a stop waits for it even
+            // once this task is aborted; none once the history is stopping)
+            if let Ok(writer) = app.history_writer() {
+                let a = app.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _writer = writer;
+                    audit_invoice_prices(&a)
+                })
+                .await;
+            }
             tokio::time::sleep(INVOICE_AUDIT_EVERY).await;
         }
     })

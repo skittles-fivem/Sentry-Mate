@@ -364,8 +364,15 @@ pub fn spawn_upkeep(app: web::AppState, announced: bool) -> tokio::task::JoinHan
             tick.tick().await;
             let now = app.now();
             let due = announced_ms.is_none_or(|at| now.saturating_sub(at) >= accounts::SETUP_CODE_MS);
+            // (it writes the overview's and the Wall Connectors' records: a writer of the history held as it runs, so a
+            // stop waits for it even once this task is aborted; none once the history is stopping)
+            let Ok(writer) = app.history_writer() else { continue };
             let a = app.clone();
-            let r = tokio::task::spawn_blocking(move || upkeep_once(&a, due)).await;
+            let r = tokio::task::spawn_blocking(move || {
+                let _writer = writer;
+                upkeep_once(&a, due)
+            })
+            .await;
             if matches!(r, Ok(true)) {
                 announced_ms = Some(now);
             }

@@ -498,6 +498,9 @@ impl Engine {
 
     /// [`Self::api_new_car`] for a car an API `input` (the Tesla API or TeslaFi's) reads.
     pub fn api_new_car_for(&self, new: &tesla::NewCar, input: Input) -> Result<CarId> {
+        // (it writes the db, from an input's poller or a page: none once the engine is stopping, and a stop waits for
+        // one under way, [`Engine::hold_writer`])
+        let Some(_writer) = self.writer() else { return Err(crate::Error::Other(crate::STOPPED_HERE.into())) };
         let _one = lock(&self.inner.claim);
         let vin = new.vin_prefix.as_ref().filter(|p| !p.is_empty()).map(|p| VinInfo {
             vin_prefix: p.clone(),
