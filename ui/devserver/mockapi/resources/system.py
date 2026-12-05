@@ -1492,7 +1492,7 @@ def _system_health(req):
     every = req.account["cars"] == "all"
     return {
         "read_ms": round(1.2 + h01("read", req.now // 10_000), 2), "uptime_ms": up,
-        "versions": {"server": DEV_VERSION, "api": API_VERSION, "db_format": 3, "timeline_rules": 7,
+        "versions": {"server": DEV_VERSION, "api": API_VERSION, "db_format": 3, "timeline_rules": 9,
                      "import_mapping": 2},
         "db": {"cars": ds.total_cars(), "fleet_bytes": 18_000 + 120 * ds.total_cars(),
                "open_cars": min(3, len(ds.featured)), "open_bytes": int(1.9 * GB) * min(3, len(ds.featured)) // 3,
