@@ -1117,3 +1117,20 @@ async fn frames_that_come_again_after_a_pause_blank_nothing_not_sent_again_yet()
     assert!(red.frames(&[inlet_frame(now_us(), 1023.0 * 0.125 - 40.0)]));
     assert_eq!(read().await["batteryInletTemp"]["text"], "—");
 }
+
+/// The deck's Now only reads, as the live Now does: while the history stops (a restart, an import switched to, a
+/// move, after which it never runs again here) it still answers, holding no writer, never `503 stopping`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_decks_now_answers_while_the_history_stops() {
+    let d = deck().await;
+    let mut admin = d.s.admin().await;
+    let token = make(&mut admin, &["c1"]).await["token"].as_str().unwrap().to_string();
+    let at = d.read(READ, &token).await.json()["at_ms"].as_u64().unwrap();
+    d.engine.stopping();
+    for path in [READ.to_string(), format!("{READ}/battery"), format!("{READ}?after_ms={}&wait=1", at - 1)] {
+        let r = d.read(&path, &token).await;
+        assert_eq!(r.status, 200, "{path}: {}", r.text());
+    }
+    assert_eq!(d.read(READ, &token).await.json()["at_ms"].as_u64(), Some(at));
+    assert_eq!(d.engine.writers_running(), 0, "the deck's Now held a writer");
+}

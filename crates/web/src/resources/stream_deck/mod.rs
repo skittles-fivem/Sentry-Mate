@@ -690,11 +690,13 @@ fn at_of(v: &Value) -> u64 {
 async fn answer_when_newer(app: &AppState, ip: IpAddr, token: Option<String>, p: Params) -> ApiResult<Value> {
     let began = tokio::time::Instant::now();
     let Some((after, secs)) = wait_of(&p) else {
-        return app.blocking(move |app| now_answer(app, ip, token, &p)).await;
+        return app.blocking_reads(move |app| now_answer(app, ip, token, &p)).await;
     };
     let mut rx = app.service::<Engine>().ok().map(|e| e.subscribe());
     let (t, q) = (token.clone(), p.clone());
-    let v = app.blocking(move |app| answer_counted(app, ip, t, &q, Budget::Watch, false)).await?;
+    // (the deck's Now only reads, as the live Now does: it holds no writer and answers while the history stops,
+    // [`AppState::blocking_reads`])
+    let v = app.blocking_reads(move |app| answer_counted(app, ip, t, &q, Budget::Watch, false)).await?;
     let Some(rx) = rx.as_mut() else { return Ok(v) };
     let Some(car) = v["car"]["id"].as_str().and_then(ids::parse_car) else { return Ok(v) };
     let until = began + std::time::Duration::from_secs(secs);
@@ -727,7 +729,7 @@ async fn answer_when_newer(app: &AppState, ip: IpAddr, token: Option<String>, p:
 
 /// The car's answer as its values are now, not the kept one: the token checked again, not counted again.
 async fn fresh(app: &AppState, ip: IpAddr, token: Option<String>, p: Params, car: CarId) -> ApiResult<Value> {
-    app.blocking(move |app| {
+    app.blocking_reads(move |app| {
         forget(app, car);
         answer_counted(app, ip, token, &p, Budget::Not, false)
     })
@@ -810,7 +812,7 @@ async fn live_stream(
     // (subscribed before the first answer: a change while it is worked out is not missed)
     let (mut live_rx, mut now_rx) = (e.live_can_subscribe(), e.subscribe());
     let (t, q) = (token.clone(), p.clone());
-    let first = app.blocking(move |app| now_answer(app, conn.ip, t, &q)).await?;
+    let first = app.blocking_reads(move |app| now_answer(app, conn.ip, t, &q)).await?;
     let car = first["car"]["id"].as_str().and_then(ids::parse_car).ok_or_else(ApiError::no_such_car)?;
     let (tx, out) = tokio::sync::mpsc::channel::<axum::body::Bytes>(8);
     tokio::spawn(async move {
@@ -866,7 +868,7 @@ async fn live_stream(
             tokio::time::sleep_until(looked + Duration::from_millis(LIVE_GAP_MS)).await;
             let (t, q) = (token.clone(), p.clone());
             let a = app
-                .blocking(move |app| {
+                .blocking_reads(move |app| {
                     if newer {
                         forget(app, car);
                     }
@@ -909,7 +911,7 @@ async fn now_one(
     let stat = stat.strip_suffix(".txt").unwrap_or(&stat).to_string();
     let token = token_of(&headers, &p);
     let text = app
-        .blocking(move |app| {
+        .blocking_reads(move |app| {
             let v = now_answer(app, conn.ip, token, &p)?;
             if !stats::known(&stat) {
                 return Err(ApiError::new(

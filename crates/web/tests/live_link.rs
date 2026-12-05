@@ -190,6 +190,21 @@ async fn a_cars_upload_token_streams_live_only_while_its_cars_live_stream_is_on(
     assert!(!file.exists(), "no stream on: no file");
 }
 
+/// The live streams' page only reads: while the history stops (a move, after which it never runs again here) it still
+/// answers, holding no writer, never `503 stopping`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_live_streams_page_answers_while_the_history_stops() {
+    let p = port().await;
+    let mut admin = p.s.admin().await;
+    let r = admin.patch(&format!("{BASE}/c1"), json!({ "stream": true, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    p.engine.stopping();
+    let r = admin.get(BASE).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(streams(&r.json()), vec!["c1"]);
+    assert_eq!(p.engine.writers_running(), 0, "the page held a writer");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_admin_of_some_cars_sees_and_switches_only_their_cars_live_streams() {
     let p = port().await;

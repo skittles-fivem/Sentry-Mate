@@ -432,7 +432,8 @@ fn answer(app: &AppState, v: &Viewer) -> ApiResult<Value> {
 
 /// `GET /integrations/live-links`.
 async fn view(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<Json<Value>> {
-    app.blocking(move |app| Ok(Json(answer(app, &v)?))).await
+    // (it only reads: answered while the history stops, [`AppState::blocking_reads`])
+    app.blocking_reads(move |app| Ok(Json(answer(app, &v)?))).await
 }
 
 /// `PATCH /integrations/live-links/{car}` `{ stream, confirm_password?, code? }`: the car's live stream on (the
@@ -560,7 +561,7 @@ async fn overview(app: AppState, v: Viewer, id: CarId, body: &JsonBody) -> ApiRe
         };
         v.audit(&app, code, Some(&format!("{TARGET}:{}", ids::car(id))), &summary).await?;
     }
-    let out = app.blocking(move |app| answer(app, &v)).await?;
+    let out = app.blocking_reads(move |app| answer(app, &v)).await?;
     Ok(Json(out))
 }
 
