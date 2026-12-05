@@ -994,9 +994,10 @@ async function mountSystem(ctx) {
   function cacheText(db) {
     const from = CACHE_FROM[db.cache_limit_from] || 'the memory free now';
     const cap = db.cache_cap_bytes != null ? bytes(db.cache_cap_bytes) : null;
-    // unknown: the size it fell back to, then why (the cap bounds the size, not the reason)
+    // unknown: the size it fell back to, then why; no cap (the server says unknown only when the cap is at least that
+    // size, and a smaller cap is "cap"), so the cap never bounds it
     const limit = db.cache_limit_from === 'cap' ? `${from} of ${cap}`
-      : db.cache_limit_from === 'unknown' ? `${db.cache_limit_bytes != null ? `a fixed ${bytes(db.cache_limit_bytes)}` : from}${cap ? ` (at most ${cap})` : ''}, as the server can’t read how much memory is free`
+      : db.cache_limit_from === 'unknown' ? `${db.cache_limit_bytes != null ? `a fixed ${bytes(db.cache_limit_bytes)}` : from}, as the server can’t read how much memory is free`
         : `${from}${cap ? `, at most ${cap}` : ''}`;
     return `${formatNumber(db.cache_entries ?? 0)} ${db.cache_entries === 1 ? 'day' : 'days'} of the cars’ values kept in memory, so charts open fast. Its limit is ${limit}.`;
   }
@@ -1010,16 +1011,19 @@ async function mountSystem(ctx) {
         { title: 'This build of the server has no way to read them (the published image’s, for one).' })])];
     }
     return [head, kv([
-      m.in_use_bytes == null ? null : kvRow('In use', bytes(m.in_use_bytes), 'chip', { title: 'The memory the server uses now.' }),
-      kvRow('Held from the system', bytes(m.held_bytes), 'server', { title: 'Address space the server’s allocator took from the system, not RAM: it stays the same when freed memory is given back. What the server really uses is In RAM.' }),
+      m.in_use_bytes == null ? null : kvRow('In use', bytes(m.in_use_bytes), 'chip', { title: 'What the server has allocated now.' }),
+      kvRow('Held from the system', bytes(m.held_bytes), 'server', { title: 'Address space the server’s allocator took from the system, not RAM: it stays the same when freed memory is given back. The RAM it takes is In RAM.' }),
       m.free_bytes == null ? null : kvRow('Freed, kept for reuse', bytes(m.free_bytes), 'server', { title: 'Address space the allocator freed and keeps for reuse, not RAM: it stays the same when freed memory is given back.' }),
-      m.resident_bytes == null ? null : kvRow('In RAM', bytes(m.resident_bytes), 'chip', { title: 'The memory the server really uses now: its own memory in RAM.' }),
+      m.resident_bytes == null ? null : kvRow('In RAM', bytes(m.resident_bytes), 'chip', { title: 'The RAM the server’s own memory takes now, freed memory not yet given back included.' }),
       kvRow('Given back', m.last_trim_ms != null ? h('span', null, bytes(m.last_trim_released_bytes), ' · ', agoEl(m.last_trim_ms, tz)) : h('span', { class: 'faint' }, 'not yet'), 'reset',
         { title: `Freed memory still in RAM is given back to the system once there is over 256 MB of it and more than twice what is in use: ${formatNumber(m.trims ?? 0)} ${m.trims === 1 ? 'time' : 'times'} since the server started.` }),
     ]),
-    // held and freed count address space, and giving memory back does not lower them: say so where it is read
-    h('p', { class: 'setting-note hl-mem-note' }, 'Held and Freed are address space the allocator took and freed, not RAM: they stay the same when memory is given back.',
-      m.resident_bytes == null ? null : ' In RAM is what the server really uses.')];
+    // held and freed count address space, and giving memory back does not lower them: say so where it is read (Freed
+    // only where its row is shown)
+    h('p', { class: 'setting-note hl-mem-note' }, m.free_bytes == null
+      ? 'Held is address space the allocator took, not RAM: it stays the same when memory is given back.'
+      : 'Held and Freed are address space the allocator took and freed, not RAM: they stay the same when memory is given back.',
+    m.resident_bytes == null ? null : ' In RAM is the RAM the server’s own memory takes, freed memory not yet given back included.')];
   }
   // what holds each car's store now and the work running (of every car: null for an account that does not see every
   // car, and then left out)
