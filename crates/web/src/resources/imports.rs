@@ -1298,6 +1298,12 @@ fn made_elsewhere(app: &AppState, j: &Job) -> Option<(i64, String, String)> {
     })
 }
 
+/// Whether a message to `v` may name the car here `id` (as text, `c7`): only when the account sees it (an account
+/// never learns the id of a car it can't see, such as one a cut run made for another admin).
+fn names(v: &crate::ctx::Viewer, id: &str) -> bool {
+    crate::ids::parse_car(id).is_some_and(|c| v.sees(c))
+}
+
 fn car_rows(j: &Job) -> Vec<Value> {
     j.cars
         .iter()
@@ -1389,6 +1395,7 @@ async fn match_cars(
         "Matched imported cars: {}.",
         wanted.iter().map(|(t, m)| format!("{t} -> {m}")).collect::<Vec<_>>().join(", ")
     );
+    let seer = v.clone();
     let out = with_jobs(&app, move |app, all| {
         let mut j = job(all, &id)?;
         checked(&j)?;
@@ -1420,17 +1427,22 @@ async fn match_cars(
         // one car here takes at most one imported car (rows that need a car may go to one that has another's)
         if let Some((m, other, tm)) = twice_matched(app, &j) {
             let i = wanted.iter().position(|(t, _)| *t == tm || *t == other).unwrap_or(0);
-            return Err(ApiError::invalid(
-                &format!("items.{i}.match"),
-                &format!("Car {m} is already matched to imported car {other}."),
-            ));
+            let words = if names(&seer, &m) {
+                format!("Car {m} is already matched to imported car {other}.")
+            } else {
+                format!("Imported cars {other} and {tm} would go on one car: match each to a car of its own.")
+            };
+            return Err(ApiError::invalid(&format!("items.{i}.match"), &words));
         }
         // an imported car whose cut run made its car goes on that car again (or is left out), never on a second one
         if let Some((tm, made, _)) = made_elsewhere(app, &j) {
             let i = wanted.iter().position(|(t, _)| *t == tm).unwrap_or(0);
+            let made = if names(&seer, &made) { format!("car {made}") } else { "a car".to_string() };
             return Err(ApiError::invalid(
                 &format!("items.{i}.match"),
-                &format!("Imported car {tm} already has rows on car {made}, made by a stopped run: match it new or leave it out."),
+                &format!(
+                    "Imported car {tm} already has rows on {made}, made by a stopped run: match it new or leave it out."
+                ),
             ));
         }
         save(app, &j)?;
@@ -1475,6 +1487,7 @@ async fn start(
     };
     let tf = TeslafiSettings { distance_unit, temperature_unit, time_zone };
     let e = app.service::<Engine>()?;
+    let seer = v.clone();
     let (out, name) = with_jobs(&app, move |app, all| {
         let mut j = job(all, &id)?;
         if j.status != "ready" {
@@ -1505,18 +1518,26 @@ async fn start(
         // one car here takes at most one imported car (as PUT /cars checks: a job matched before, or by an older
         // server's suggestion, is checked again here)
         if let Some((m, other, tm)) = twice_matched(app, &j) {
+            let m = if names(&seer, &m) { format!("Car {m}") } else { "One car".to_string() };
             return Err(ApiError::conflict(
                 "cars_unmatched",
-                format!("Car {m} is matched to imported cars {other} and {tm}: match each to a car of its own."),
+                format!("{m} is matched to imported cars {other} and {tm}: match each to a car of its own."),
             ));
         }
         if let Some((tm, made, to)) = made_elsewhere(app, &j) {
-            let to = if to == NEEDS_CAR { "set to wait for a car".to_string() } else { format!("matched to car {to}") };
+            let to = if to == NEEDS_CAR {
+                "set to wait for a car".to_string()
+            } else if names(&seer, &to) {
+                format!("matched to car {to}")
+            } else {
+                "matched to another car".to_string()
+            };
+            let made = if names(&seer, &made) { format!("car {made}") } else { "a car".to_string() };
             return Err(ApiError::conflict(
                 "cars_unmatched",
                 format!(
-                    "Imported car {tm} is {to} but already has rows on car {made}, made by a stopped run: match it \
-                     new or leave it out."
+                    "Imported car {tm} is {to} but already has rows on {made}, made by a stopped run: match it new or \
+                     leave it out."
                 ),
             ));
         }

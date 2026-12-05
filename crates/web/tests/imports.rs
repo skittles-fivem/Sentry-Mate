@@ -721,3 +721,26 @@ async fn a_name_in_capitals_says_its_compression() {
         admin.request("DELETE", &format!("/api/v1/imports/{id}"), None, &[]).await;
     }
 }
+
+/// An admin of some cars who matches the backup's car a cut run made a car for (by another admin: a car this admin
+/// can't see) to one of their own cars is told no without the made car's id: an account never learns the id of a car
+/// it can't see. The admin of every car is told which car it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_car_a_cut_run_made_is_not_named_to_an_admin_who_cannot_see_it() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let id = ready_to_start(&mut admin).await;
+    let here = format!("c{}", k.car);
+    let (three, new) = here_and_new(&k, &mut admin, &id).await;
+    let made = cut_once_made(&k, &mut admin, &id).await;
+    let mut some = k.s.admin_of(&mut admin, &[k.car]).await;
+    let items = json!({ "items": [{ "tm_car": three, "match": "leave_out" }, { "tm_car": new, "match": here }] });
+    let path = format!("/api/v1/imports/{id}/cars");
+    let r = some.put(&path, items.clone()).await;
+    assert_eq!((r.status, r.code()), (422, Some("invalid".into())), "{}", r.text());
+    assert!(!r.text().contains(&format!("c{made}")), "the id of a car the admin can't see: {}", r.text());
+    assert!(r.text().contains("made by a stopped run"), "{}", r.text());
+    let r = admin.put(&path, items).await;
+    assert_eq!((r.status, r.code()), (422, Some("invalid".into())), "{}", r.text());
+    assert!(r.text().contains(&format!("car c{made}")), "{}", r.text());
+}
