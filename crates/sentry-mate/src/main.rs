@@ -1010,6 +1010,9 @@ async fn serve(
         // the history and the web side first: they write to the data folder without the gate (a short wait first,
         // then the rest listening for a stop signal)
         let (left, lingering) = side.stop(site::ENGINE_STOP, IMPORTS_STOP_RESTART).await;
+        // the web side's own writes a request under way had started (the accounts, the audit log, the web files): no
+        // switch under them, here or at the next start's (after the engine's background work below)
+        let busy = web_writes_ended(side.web_writes.clone(), ctl).await;
         if left > 0 {
             if let Some(l) = lingering {
                 // (a stop signal meanwhile ends the wait: the process exits either way)
@@ -1018,24 +1021,24 @@ async fn serve(
             stop(&mut housekeeping);
             return Err(restart_refused(left));
         }
+        if busy > 0 && !ctl.is_stopped() {
+            if let Some(l) = lingering {
+                lingered(l, "import", ctl).await;
+            }
+            stop(&mut housekeeping);
+            return Err(web_writes_refused(busy));
+        }
         if let Some(l) = lingering {
             // the engine's own background work still writes the data folder: no switch under it; tried again once it
             // ended, as when the writes don't pause in time
             tracing::warn!("import: the history's background work didn't stop in time; trying again once it has");
             let ended = lingered(l, "import", ctl).await;
             stop(&mut housekeeping);
-            if !ended {
+            if !ended || ctl.is_stopped() {
                 tracing::info!("stopping");
                 return Ok(());
             }
             continue;
-        }
-        // the web side's own writes a request under way had started (the accounts, the audit log, the web files): no
-        // switch under them
-        let busy = web_writes_ended(side.web_writes.clone(), ctl).await;
-        if busy > 0 && !ctl.is_stopped() {
-            stop(&mut housekeeping);
-            return Err(web_writes_refused(busy));
         }
         if ctl.is_stopped() {
             // (a stop signal while the engine stopped: no switch now; the next start switches to it)
@@ -3457,6 +3460,78 @@ mod tests {
                 let again = tokio::time::timeout(Duration::from_secs(120), starts.wait_for(|s| s.len() == 2)).await;
                 assert!(again.is_ok(), "the server didn't switch and start again once the write ended");
                 assert_eq!(Vault::open(&d, &k).unwrap().key_id(), ov.key_id(), "not switched to the import");
+            } => {}
+        }
+        ctl.stop.send_replace(true);
+        let r = tokio::time::timeout(Duration::from_secs(20), &mut serving).await;
+        let Ok(r) = r else { panic!("the server still ran 20 s after the stop signal") };
+        r.unwrap();
+    }
+
+    /// An export of another server's made-up data under `dir`: its vault's key id, its recovery key and the file.
+    async fn made_up_export(dir: &Path) -> (String, String, PathBuf) {
+        let (od, ok) = (dir.join("old-data"), dir.join("old-keys"));
+        std::fs::create_dir_all(&od).unwrap();
+        let (ov, rk) = Vault::create(&od, &ok, Kdf::FAST_FOR_TESTS).unwrap();
+        let ov = Arc::new(ov);
+        Tokens::open(tokens_file(&od), ov.clone()).await.unwrap().create("Test car").await.unwrap();
+        let file = dir.join("x.smexport");
+        let g = gate::Gate::open(&od).unwrap();
+        let snap = moving::Snapshot::make(&od, &ov, &g, APP_VERSION, Duration::from_secs(5)).unwrap();
+        let mut out = Vec::new();
+        snap.write_to(&ov, &mut out).unwrap();
+        std::fs::write(&file, out).unwrap();
+        (ov.key_id().to_owned(), rk.as_str().to_string(), file)
+    }
+
+    /// An import is ready to switch to while the engine's own work that writes the data folder (a full rebuild's
+    /// worker, held here past the engine's stop) and a write of the web side (held inside its blocking work) both
+    /// still run: the engine's work ending first doesn't let the switch, which replaces the data folder, go on under
+    /// the web side's write; it waits for that too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_imports_switch_after_the_engines_work_lingered_still_waits_for_a_write_of_the_web_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let (import_key, rk, file) = made_up_export(dir.path()).await;
+        let (ctl, d, k) = new_server(&dir.path().join("new"));
+        let net = Net { bind: "127.0.0.1".into(), upload: 0, web: 0 };
+        let env = MoveEnv::default();
+        let serving = serve(&d, &k, &net, &[], &env, accounts::Hashing::FAST_FOR_TESTS, &ctl);
+        tokio::pin!(serving);
+        let mut starts = ctl.test.starts.subscribe();
+        tokio::select! {
+            r = &mut serving => panic!("the server ended: {r:?}"),
+            _ = async {
+                let (engine, _) = first_start(&ctl).await;
+                let w = ctl.test.webs.borrow()[0].clone();
+                let first_key = Vault::open(&d, &k).unwrap().key_id().to_owned();
+                assert_ne!(first_key, import_key);
+                writers_idle(&engine).await;
+                let held = engine.hold_writer().unwrap();
+                let (release, rx) = std::sync::mpsc::channel();
+                let work = web_write_held(&w, rx);
+                // `import` beside the running server: read and checked, ready to switch to
+                let (d2, k2) = (d.clone(), k.clone());
+                tokio::task::spawn_blocking(move || {
+                    let mut opts = import_options();
+                    opts.min_free = 0;
+                    let ex = moving::import::open_file(&file, APP_VERSION).unwrap();
+                    let mut imp = moving::import::begin(&d2, &k2, &ex, &rk, &opts).unwrap();
+                    assert_eq!(imp.run(|_| std::ops::ControlFlow::Continue(())).unwrap(), moving::Outcome::Ready);
+                })
+                .await
+                .unwrap();
+                refused_once_closed(&w).await;
+                // past the engine's stop: it lingers, waited for; then its work ends, the web side's write still runs
+                tokio::time::sleep(site::ENGINE_STOP + Duration::from_secs(3)).await;
+                drop(held);
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                assert_eq!(ctl.test.starts.borrow().len(), 1, "switched and started while a write of the web side ran");
+                assert_eq!(Vault::open(&d, &k).unwrap().key_id(), first_key, "switched while a write of the web side ran");
+                release.send(()).unwrap();
+                work.await.unwrap();
+                let again = tokio::time::timeout(Duration::from_secs(120), starts.wait_for(|s| s.len() == 2)).await;
+                assert!(again.is_ok(), "the server didn't switch and start again once the write ended");
+                assert_eq!(Vault::open(&d, &k).unwrap().key_id(), import_key, "not switched to the import");
             } => {}
         }
         ctl.stop.send_replace(true);
