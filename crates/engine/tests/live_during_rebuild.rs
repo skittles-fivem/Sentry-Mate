@@ -2724,3 +2724,185 @@ fn a_backlog_worked_on_behind_new_logs_stores_what_a_full_rebuild_does() {
         }
     });
 }
+
+/// Repro (not for main): a car with long stored local-TeslaMate history noted before its CAN logs, its build into
+/// the timeline asked for, a new log (and local TeslaMate's live data) meanwhile: how long its Now and its history
+/// wait, and what held the car.
+#[test]
+#[ignore = "repro, long: REPRO_DAYS=90 cargo test --release -p engine --test live_during_rebuild zz_repro -- --ignored --nocapture"]
+fn zz_repro_log_waits_behind_long_api_build() {
+    let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let days = env("REPRO_DAYS", 730);
+    let step = env("REPRO_STEP_S", 60) * 1000;
+    let live_tml = env("REPRO_LIVE_TML", 1) == 1;
+    let wait_before_log_ms = env("REPRO_WAIT_MS", 3000);
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        const DAY: u64 = 86_400_000;
+        let t = Instant::now();
+        let mut n = 0u64;
+        for d in 0..days {
+            let day0 = T0_MS - (days - d) * DAY;
+            let drive = (day0 + 8 * 3_600_000, day0 + 8 * 3_600_000 + 20 * 60_000);
+            let mut samples = Vec::new();
+            let mut at = day0;
+            while at < day0 + DAY {
+                let driving = at >= drive.0 && at < drive.1;
+                samples.push(model::Sample {
+                    t_ms: at,
+                    lat: Some(LAT + if driving { (at - drive.0) as f64 * 1e-8 } else { 0.0 }),
+                    lon: Some(LON),
+                    soc: Some(70.0),
+                    speed_kmh: Some(if driving { 40.0 } else { 0.0 }),
+                    ..model::Sample::default()
+                });
+                at += if driving { 10_000 } else { step };
+            }
+            n += samples.len() as u64;
+            let facts = vec![
+                timeline::ApiSpan {
+                    start_ms: day0,
+                    end_ms: drive.0,
+                    state: timeline::ApiState::Asleep,
+                    data: false,
+                    inputs: model::Inputs::NONE,
+                },
+                timeline::ApiSpan {
+                    start_ms: drive.0,
+                    end_ms: drive.1,
+                    state: timeline::ApiState::Online,
+                    data: true,
+                    inputs: model::Inputs::NONE,
+                },
+                timeline::ApiSpan {
+                    start_ms: drive.1,
+                    end_ms: day0 + DAY,
+                    state: timeline::ApiState::Asleep,
+                    data: false,
+                    inputs: model::Inputs::NONE,
+                },
+            ];
+            tokio::task::block_in_place(|| {
+                e.api_store_for_tests(model::Input::TeslamateLocal, car, samples, facts).unwrap();
+            });
+        }
+        let dirty = k.db.kv().get("engine", &format!("car/{car}/api_dirty")).unwrap();
+        let dirty: Vec<(u64, u64)> = dirty.map(|b| serde_json::from_slice(&b).unwrap()).unwrap_or_default();
+        eprintln!("REPRO stored {n} samples over {days} days in {:?}; api_dirty spans {}", t.elapsed(), dirty.len());
+        // holders sampled every 10 ms from here on
+        let stop = Arc::new(AtomicBool::new(false));
+        let began = Instant::now();
+        let watcher = {
+            let (e, stop) = (e.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut last: Option<String> = None;
+                let mut since = Duration::ZERO;
+                let mut longest: Vec<(Duration, String)> = Vec::new();
+                while !stop.load(Ordering::SeqCst) {
+                    let h = e.car_holder_for_tests(car).map(|h| {
+                        // the window's days dropped: one holder
+                        h.split(", ").next().unwrap_or("").to_string()
+                    });
+                    if h != last {
+                        let now = began.elapsed();
+                        if let Some(l) = &last {
+                            longest.push((now - since, l.clone()));
+                        }
+                        if std::env::var("REPRO_VERBOSE").is_ok() {
+                            eprintln!("REPRO {:>8.3}s holder -> {:?}", now.as_secs_f64(), h);
+                        }
+                        last = h;
+                        since = now;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let mut by: std::collections::BTreeMap<String, (u32, Duration, Duration)> = Default::default();
+                for (d, h) in &longest {
+                    let x = by.entry(h.clone()).or_default();
+                    x.0 += 1;
+                    x.1 += *d;
+                    x.2 = x.2.max(*d);
+                }
+                for (h, (n, tot, max)) in by {
+                    eprintln!("REPRO holder {h:?}: {n} holds, {tot:?} in all, longest {max:?}");
+                }
+                longest.sort_by(|a, b| b.0.cmp(&a.0));
+                longest.truncate(5);
+                longest
+            })
+        };
+        let before = (e.noted_spans_for_tests(), e.noted_live_given_up_for_tests());
+        e.api_build_for_tests(car);
+        tokio::time::sleep(Duration::from_millis(wait_before_log_ms)).await;
+        // local TeslaMate's live data, every second, as its MQTT input feeds it
+        let feeding = Arc::new(AtomicBool::new(live_tml));
+        let feeder = {
+            let (e, feeding) = (e.clone(), feeding.clone());
+            tokio::spawn(async move {
+                let mut i = 0u64;
+                while feeding.load(Ordering::SeqCst) {
+                    let at = T0_MS + N * 60_000 + i * 1_000;
+                    let s = model::Sample { t_ms: at, soc: Some(71.0), speed_kmh: Some(0.0), ..model::Sample::default() };
+                    let f = timeline::ApiSpan {
+                        start_ms: T0_MS + N * 60_000,
+                        end_ms: at + 1_000,
+                        state: timeline::ApiState::Online,
+                        data: false,
+                        inputs: model::Inputs::NONE,
+                    };
+                    e.feed_points(model::Input::TeslamateLocal, car, vec![s], vec![f]);
+                    i += 1;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            })
+        };
+        let sent_at = began.elapsed();
+        eprintln!("REPRO {:>8.3}s new log sent", sent_at.as_secs_f64());
+        let name = send(&k, minute(N, Minute::Parked)).await;
+        let sent = Instant::now();
+        let start = T0_MS + N * 60_000;
+        let (mut now_took, mut hist_took) = (None, None);
+        while now_took.is_none() || hist_took.is_none() {
+            if now_took.is_none() && now_at(&k, car).is_some_and(|t| t >= start) {
+                now_took = Some(sent.elapsed());
+                eprintln!("REPRO Now after {:?}", sent.elapsed());
+            }
+            if hist_took.is_none() && shows(&e, car, &name, N) {
+                hist_took = Some(sent.elapsed());
+                eprintln!("REPRO history after {:?}", sent.elapsed());
+            }
+            if sent.elapsed() > Duration::from_secs(600) {
+                eprintln!("REPRO gave up after 600 s");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        feeding.store(false, Ordering::SeqCst);
+        let _ = feeder.await;
+        let idle_from = Instant::now();
+        e.idle().await;
+        let total = began.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        let longest = watcher.join().unwrap();
+        let after = (e.noted_spans_for_tests(), e.noted_live_given_up_for_tests());
+        let st = e.stats();
+        eprintln!(
+            "REPRO summary: days {days} step {}s live_tml {live_tml}: Now {now_took:?}, history {hist_took:?}, build \
+             total {total:?} (idle wait {:?}), pieces {}, given up for live {}, windows {} rebuild_ms {}, gps \
+             plans {:?}",
+            step / 1000,
+            idle_from.elapsed(),
+            after.0 - before.0,
+            after.1 - before.1,
+            st.windows_rebuilt,
+            st.rebuild_ms_total,
+            e.live_stats(),
+        );
+        for (d, h) in longest {
+            eprintln!("REPRO longest hold {:>8.3}s {h}", d.as_secs_f64());
+        }
+    });
+}
