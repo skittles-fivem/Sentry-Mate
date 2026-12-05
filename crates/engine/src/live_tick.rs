@@ -124,6 +124,17 @@ impl Engine {
         v
     }
 
+    /// The car's stored Now's notes: when each value was recorded, and which API input sent it (tests: that the live
+    /// stream never reaches them).
+    #[doc(hidden)]
+    pub fn now_notes_for_tests(
+        &self,
+        car: CarId,
+    ) -> (std::collections::BTreeMap<String, u64>, std::collections::BTreeMap<String, model::Input>) {
+        let db = &self.inner.db;
+        (crate::records::now_at(db, car).unwrap_or_default(), crate::records::now_from(db, car).unwrap_or_default())
+    }
+
     /// How the Overview's live feed is doing.
     pub fn live_now_stats(&self) -> LiveNowStats {
         lock(&self.inner.live_tick.stats).clone()

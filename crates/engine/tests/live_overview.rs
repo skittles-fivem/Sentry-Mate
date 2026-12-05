@@ -12,6 +12,9 @@ use tokio::sync::broadcast;
 struct Kit {
     _dir: tempfile::TempDir,
     engine: Engine,
+    store: Store,
+    judge: ingest::Judge,
+    db: db::Db,
 }
 
 fn kit_with(opts: Options) -> Kit {
@@ -22,9 +25,10 @@ fn kit_with(opts: Options) -> Kit {
     let v = Arc::new(v);
     let store = Store::with_limits(data.join("can"), v.clone(), 0, 200_000, |_| u64::MAX);
     let db = db::Db::open(&data, v, db::Options::default()).unwrap();
-    let engine = Engine::new(db, store, opts);
+    let engine = Engine::new(db.clone(), store.clone(), opts);
+    let judge = ingest::Judge::new(store.clone()).on_judged(engine.listener());
     engine.start().unwrap();
-    Kit { _dir: dir, engine }
+    Kit { _dir: dir, engine, store, judge, db }
 }
 
 fn kit() -> Kit {
@@ -177,5 +181,303 @@ fn an_opted_in_cars_now_goes_at_once_then_every_few_seconds_then_once_when_its_s
         let st = k.engine.live_now_stats();
         assert_eq!((st.cars, st.stopped, st.failed), (1, 1, 0), "{st:?}");
         assert!(st.tick_last_ms.is_some());
+    });
+}
+
+// ---- the live values are never stored: the same data with frames on and off, and a full rebuild, store the same ----
+
+use dbc::{Mux, Profile, Signal};
+use sha2::{Digest, Sha256};
+
+const KEY: &str = "c0ffeec0ffef";
+/// 2026-01-01T00:00:00Z.
+const T0: u64 = 1_767_225_600_000;
+
+fn signal(series: &str) -> &'static Signal {
+    Profile::Tesla3Y.dbc().messages.values().flat_map(|m| m.signals.iter()).find(|s| s.series == series).unwrap()
+}
+
+fn put(bytes: &mut [u8], sig: &Signal, value: f64) {
+    let mut raw = ((value - sig.offset) / sig.factor).round() as i64;
+    if raw < 0 {
+        raw += 1i64 << sig.length;
+    }
+    let mut set = |bit: u32, on: bool| {
+        if on {
+            bytes[(bit >> 3) as usize] |= 1 << (bit & 7);
+        }
+    };
+    if sig.little {
+        for i in 0..sig.length {
+            set(sig.start + i, (raw >> i) & 1 == 1);
+        }
+    } else {
+        let mut bit = sig.start;
+        for i in (0..sig.length).rev() {
+            set(bit, (raw >> i) & 1 == 1);
+            bit = if bit & 7 == 0 { bit + 15 } else { bit - 1 };
+        }
+    }
+}
+
+/// One message with these signals: its id, bus (0 vehicle, 1 chassis) and bytes.
+fn message(values: &[(&str, f64)]) -> (u32, u8, Vec<u8>) {
+    let first = signal(values[0].0);
+    let msg = &Profile::Tesla3Y.dbc().messages[&first.message_id];
+    let mut bytes = vec![0u8; msg.size as usize];
+    for &(series, v) in values {
+        let sig = signal(series);
+        if let (Mux::Value(m), Some(i)) = (sig.mux, msg.mux) {
+            put(&mut bytes, &msg.signals[i], m as f64);
+        }
+        put(&mut bytes, sig, v);
+    }
+    (msg.id, u8::from(msg.bus != "VehicleBus"), bytes)
+}
+
+fn log_line(t_ms: u64, values: &[(&str, f64)]) -> String {
+    let (id, bus, bytes) = message(values);
+    let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+    format!("({}.{:06}) can{bus} {id:03X}#{hex}\n", t_ms / 1000, (t_ms % 1000) * 1000)
+}
+
+fn live_frame(t_ms: u64, values: &[(&str, f64)]) -> logfmt::Frame {
+    let (id, bus, bytes) = message(values);
+    let mut data = [0u8; 64];
+    data[..bytes.len()].copy_from_slice(&bytes);
+    logfmt::Frame { time_us: t_ms * 1000, bus, id, extended: false, len: bytes.len() as u8, data }
+}
+
+/// SMO's log of minute `i`: driving at 36 km/h in minutes 2 to 4, parked around them.
+fn smo_minute(i: u64) -> (String, Vec<u8>, Vec<u8>) {
+    let start = T0 + i * 60_000;
+    let moving = (2..5).contains(&i);
+    let mut log = String::from("# canbridge v1 app=test\n");
+    for k in 0..600u64 {
+        let t = start + 10 + k * 100;
+        log += &log_line(t, &[("DI_gear", if moving { 4.0 } else { 1.0 })]);
+        log += &log_line(t + 1, &[("DI_vehicleSpeed", if moving { 36.0 } else { 0.0 })]);
+        log +=
+            &log_line(t + 2, &[("BattVoltage132", 400.0), ("SmoothBattCurrent132", if moving { 25.0 } else { 0.5 })]);
+        if k % 10 == 0 {
+            log += &log_line(t + 4, &[("UI_odometer", 12_345.0 + i as f64)]);
+            log += &log_line(t + 5, &[("SOCUI292", 70.0 - i as f64 / 10.0)]);
+        }
+    }
+    let name = format!("{KEY}_20260101T00{i:02}00Z_{}.log.xz", i + 1);
+    let mut xz = Vec::new();
+    lzma_rs::xz_compress(&mut log.as_bytes(), &mut xz).unwrap();
+    let side = serde_json::json!({
+        "format": "canbridge-candump-xz/1",
+        "start_wall_ms": start,
+        "end_wall_ms": start + 60_000,
+        "closed_because": "rotate",
+    });
+    (name, xz, serde_json::to_vec(&side).unwrap())
+}
+
+async fn upload(k: &Kit, name: &str, bytes: &[u8]) {
+    let sha = hex::encode(Sha256::digest(bytes));
+    let r = k.store.receive(name, bytes.to_vec().into(), 0, bytes.len() as u64, &sha).await.unwrap();
+    assert!(r.complete);
+    k.judge.arrived(name).await.unwrap();
+}
+
+async fn send_smo(k: &Kit, i: u64) {
+    let (name, log, side) = smo_minute(i);
+    upload(k, &name, &log).await;
+    upload(k, &format!("{name}.json"), &side).await;
+}
+
+/// The Tesla API's readings of minutes `i` to `i + 1`, every 10 s.
+fn api_readings(i: u64) -> Vec<model::Sample> {
+    (0..6)
+        .map(|n| {
+            let t = T0 + i * 60_000 + n * 10_000 + 5_000;
+            let moving = (2..5).contains(&i);
+            model::Sample {
+                t_ms: t,
+                speed_kmh: moving.then_some(36.0),
+                gear: moving.then_some(model::Gear::D),
+                soc: Some(70.0),
+                range_km: Some(200.0),
+                inside_temp_c: Some(21.5),
+                outside_temp_c: Some(12.0),
+                ..model::Sample::default()
+            }
+        })
+        .collect()
+}
+
+/// Everything stored of the car: its Now, the Now's notes, its rows, and every record of the store, namespace by
+/// namespace and key by key, as bytes.
+fn stored(k: &Kit, car: CarId) -> (String, Vec<(String, String, Vec<u8>)>) {
+    let all = db::Query { limit: db::MAX_PAGE, ..db::Query::default() };
+    let now = k.db.entry(car).unwrap().and_then(|x| x.summary.now);
+    let notes = k.engine.now_notes_for_tests(car);
+    let rows = serde_json::json!({
+        "now": now,
+        "now_at": notes.0,
+        "now_from": notes.1,
+        "drives": k.db.list::<model::Drive>(car, &all).unwrap().items,
+        "charges": k.db.list::<model::Charge>(car, &all).unwrap().items,
+        "states": k.db.list::<db::StateRow>(car, &all).unwrap().items,
+        "updates": k.db.list::<db::UpdateRow>(car, &all).unwrap().items,
+    });
+    let kv = k.db.kv();
+    let mut records = Vec::new();
+    for ns in kv.usage().unwrap() {
+        for key in kv.keys(&ns.namespace).unwrap() {
+            if let Some(v) = kv.get(&ns.namespace, &key).unwrap() {
+                records.push((ns.namespace.clone(), key, v));
+            }
+        }
+    }
+    records.sort();
+    (serde_json::to_string_pretty(&rows).unwrap(), records)
+}
+
+async fn full_done(e: &Engine) {
+    for _ in 0..12_000 {
+        let r = e.full_rebuild_status().unwrap().unwrap();
+        if !r.running() {
+            e.idle().await;
+            assert_eq!(r.status, engine::full::FullStatus::Done, "{r:#?}");
+            return;
+        }
+        e.full_rebuild_tick();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("the full rebuild did not end");
+}
+
+/// The same logs and API data, with the car's live stream on its Overview (`frames`) or not: what is stored after
+/// it, and after a full rebuild; and how many Nows with the live values over them were sent.
+async fn run(
+    frames: bool,
+) -> ((String, Vec<(String, String, Vec<u8>)>), (String, Vec<(String, String, Vec<u8>)>), u64) {
+    let k = kit_with(Options {
+        workers: 2,
+        api_rebuild_ms: 0,
+        rebuild_settle_ms: 200,
+        live_now_every_ms: 1_000,
+        ..Options::default()
+    });
+    send_smo(&k, 0).await;
+    k.engine.idle().await;
+    let car = k.db.car_for_key(KEY).unwrap().unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut rx = k.engine.subscribe();
+    let streaming = frames.then(|| {
+        k.engine.set_live_now_cars([car]);
+        assert!(k.engine.live_can_open(car).is_some());
+        let (e, stop) = (k.engine.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut i = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let t = now_ms();
+                let f = [
+                    live_frame(t, &[("DI_vehicleSpeed", 50.0 + (i % 7) as f64)]),
+                    live_frame(t, &[("DI_gear", 4.0)]),
+                    live_frame(t, &[("BattVoltage132", 390.0), ("SmoothBattCurrent132", 40.0)]),
+                    live_frame(t, &[("SOCUI292", 55.0)]),
+                    inlet(t, 23.0),
+                ];
+                e.live_can_frames(car, &f);
+                i += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        })
+    });
+    for i in 1..7 {
+        send_smo(&k, i).await;
+        k.engine.api_points(car, api_readings(i), Vec::new());
+        k.engine.api_meta(
+            Input::TeslaApi,
+            car,
+            tesla::ApiMeta { at_ms: T0 + i * 60_000 + 30_000, charge_limit_soc: Some(80.0), ..Default::default() },
+        );
+        k.engine.idle().await;
+        if frames {
+            // (the Overview's Nows go meanwhile)
+            tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+        }
+    }
+    k.engine.idle().await;
+    assert_eq!(k.engine.stats().failures, 0, "{:?}", k.engine.stats().last_error);
+    let before = stored(&k, car);
+    k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+    full_done(&k.engine).await;
+    let after = stored(&k, car);
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(h) = streaming {
+        h.join().unwrap();
+    }
+    let mut live = 0;
+    while let Ok(ev) = rx.try_recv() {
+        if let Event::Now { car: c, now, .. } = ev
+            && c == car
+            && now.speed_kph.is_some_and(|v| v.origin == Origin::SmoLive)
+        {
+            live += 1;
+        }
+    }
+    (before, after, live)
+}
+
+/// A record as data: a JSON record with the server's own clock taken out (when it worked on or received something,
+/// how long that took, a key made of those: the data's own times are all from the first minutes of 2026, the run's
+/// are now), else its bytes.
+fn data_of(bytes: &[u8]) -> serde_json::Value {
+    fn strip(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(m) => {
+                // (a "stamp" is a key of what a kept reading was worked out from, the server's times of it among it)
+                m.retain(|k, _| !k.contains("took") && k != "stamp");
+                m.values_mut().for_each(strip);
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(strip),
+            serde_json::Value::Number(n) if n.as_u64().is_some_and(|t| t > T0 + 30 * 86_400_000) => {
+                *v = serde_json::Value::String("the server's clock".into());
+            }
+            _ => {}
+        }
+    }
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(mut v) => {
+            strip(&mut v);
+            v
+        }
+        Err(_) => serde_json::Value::String(hex::encode(bytes)),
+    }
+}
+
+#[test]
+fn the_live_values_are_never_stored_with_frames_on_or_off_and_through_a_full_rebuild() {
+    rt().block_on(async {
+        let (on_before, on_after, live) = run(true).await;
+        let (off_before, off_after, none) = run(false).await;
+        assert!(live >= 5, "the Overview got the live values: {live}");
+        assert_eq!(none, 0);
+        for (what, on, off) in
+            [("after the data", &on_before, &off_before), ("after a full rebuild", &on_after, &off_after)]
+        {
+            assert_eq!(on.0, off.0, "the Now, its notes and the rows {what}");
+            let keys =
+                |x: &Vec<(String, String, Vec<u8>)>| x.iter().map(|(n, k, _)| format!("{n}/{k}")).collect::<Vec<_>>();
+            assert_eq!(keys(&on.1), keys(&off.1), "the records {what}");
+            let differ: Vec<String> =
+                on.1.iter()
+                    .zip(off.1.iter())
+                    .filter(|((_, _, a), (_, _, b))| data_of(a) != data_of(b))
+                    .map(|((n, k, a), (_, _, b))| {
+                        format!("{n}/{k}: {} vs {}", String::from_utf8_lossy(a), String::from_utf8_lossy(b))
+                    })
+                    .collect();
+            assert!(differ.is_empty(), "records {what}:\n{}", differ.join("\n"));
+            assert!(!on.0.contains("smo_live"));
+            assert!(on.1.iter().all(|(_, _, v)| !v.windows(8).any(|w| w == b"smo_live")));
+        }
+        assert!(on_before.0.contains("\"now\""));
     });
 }
