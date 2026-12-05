@@ -57,6 +57,7 @@ pub use fuse::{
 };
 pub use read::{LogRead, MAX_LOG_SAMPLES, read_log, read_log_with};
 pub use sample::{SampleBuilder, SampleParams, live_message_ids};
+pub use signals::CHARGE_PIN_MIN_C;
 pub use states::{MAX_CHARGE_CARRY_MS, MIN_ASLEEP_MS, charge_carry_ms, is_settled};
 pub use timeline::{Input, Loss, Params, RULES_VERSION, Timeline, build, charge_id, drive_id};
 pub use vin::{VinCollector, decode_vin};

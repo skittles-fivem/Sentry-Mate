@@ -869,7 +869,7 @@ pub struct SampleExtra {
     /// The front inverter's IGBT junction temperature, °C (`DIF_IGBTJunctTemp`, 0x556).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub front_inverter_c: Option<f64>,
-    /// The charge port's three pin temperatures, °C (`CP_pinTemperature1` to `3`, 0x75D page 1; raw 255 is no reading).
+    /// The charge port's three pin temperatures, °C (`CP_pinTemperature1` to `3`, 0x75D page 1; raw 0 and 255 are no reading).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub charge_pin1_c: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]

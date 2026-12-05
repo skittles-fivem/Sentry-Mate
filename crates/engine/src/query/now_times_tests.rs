@@ -399,6 +399,24 @@ fn new_can_readings_clear_on_sna_and_after_five_minutes() {
     assert_eq!(n.sample.extra.charge_pin1_c, None, "the stored Now has none either");
 }
 
+#[test]
+fn a_charge_pin_stored_at_minus_55_is_no_reading_in_the_now() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 10_000;
+    // a Now stored before decode-5: the car's raw 0 on every pin, kept as -55 °C (-67 °F), beside a real pin
+    let mut s = vehicle_frame(t, t + 500, true);
+    s.extra.charge_pin1_c = Some(-55.0);
+    s.extra.charge_pin2_c = Some(-55.0);
+    s.extra.charge_pin3_c = Some(-54.196_078);
+    k.e.note_now_live(k.car, &[s], Input::Smo).unwrap();
+    let v = now_view(&k.e, k.car).unwrap();
+    assert!(v.charge_pin1_c.is_none() && v.charge_pin2_c.is_none(), "{:?} {:?}", v.charge_pin1_c, v.charge_pin2_c);
+    // raw 1 is a reading (shown to a tenth)
+    assert_eq!(v.charge_pin3_c.map(|p| (p.value, p.at_ms)), Some((-54.2, t + 500)));
+    // the other readings of the frame are untouched
+    assert_eq!(v.rear_magnet_c.map(|p| p.value), Some(88.0));
+}
+
 /// A CAN sample at `t_ms` with the four tyres' pressures and temperatures in wheel order.
 fn tyre_frame(t_ms: u64, temps: [Option<f64>; 4]) -> Sample {
     let mut s = pack_frame(t_ms);

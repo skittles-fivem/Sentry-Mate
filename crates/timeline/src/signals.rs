@@ -361,10 +361,12 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     (F::RearInverterTemp, "DI_IGBTJunctTemp", Number(Q::Temperature, -40.0, 200.0)),
     (F::FrontInverterTemp, "DIF_IGBTJunctTemp", Number(Q::Temperature, -40.0, 200.0)),
     // the charge port's three pin temperatures (0x75D page 1, sent while charging or with the port door open); raw
-    // 255 (150 °C) is no reading
-    (F::ChargePin1, "CP_pinTemperature1", Number(Q::Temperature, -55.0, 149.9)),
-    (F::ChargePin2, "CP_pinTemperature2", Number(Q::Temperature, -55.0, 149.9)),
-    (F::ChargePin3, "CP_pinTemperature3", Number(Q::Temperature, -55.0, 149.9)),
+    // 255 (150 °C) is no reading, and so is raw 0 (-55 °C, the DBC's floor: no pin is that cold, and a car sends all
+    // three at exactly that when it has no reading of them), so the range starts above it ([`CHARGE_PIN_MIN_C`]; raw 1
+    // is -54.2 °C)
+    (F::ChargePin1, "CP_pinTemperature1", Number(Q::Temperature, CHARGE_PIN_MIN_C, 149.9)),
+    (F::ChargePin2, "CP_pinTemperature2", Number(Q::Temperature, CHARGE_PIN_MIN_C, 149.9)),
+    (F::ChargePin3, "CP_pinTemperature3", Number(Q::Temperature, CHARGE_PIN_MIN_C, 149.9)),
     // the climate set points (0x2F3): raw 0 is 15 °C ("LO") and raw 26 is 28 °C ("HI"); a raw value past it is no
     // reading
     (F::SetpointLeft, "UI_hvacReqTempSetpointLeft", Number(Q::Temperature, 15.0, 28.0)),
@@ -718,6 +720,10 @@ fn charger_named(name: &str) -> f64 {
 /// No car's odometer reads more (km).
 pub(crate) const MAX_ODOMETER_KM: f64 = 2.0e6;
 
+/// The coldest a charge port pin reads (°C): just above the raw 0 of `CP_pinTemperature1` to `3` (-55 °C, which the
+/// car sends for no reading). Raw 1 is -54.196 °C. A pin stored at -55 °C before this rule (decode-5) is no reading.
+pub const CHARGE_PIN_MIN_C: f64 = -54.5;
+
 fn resolve(kind: Kind, sig: &dbc::Signal) -> Option<Cand> {
     let conv = match kind {
         Number(q, _, _) => conversion(q, &sig.unit)?,
@@ -973,10 +979,15 @@ mod tests {
     }
 
     #[test]
-    fn charge_pin_raw_255_is_no_reading() {
+    fn charge_pin_raw_0_and_255_are_no_reading() {
         let t = table(dbc::Profile::Tesla3Y);
         for name in ["CP_pinTemperature1", "CP_pinTemperature2", "CP_pinTemperature3"] {
             let c = t.cand(name);
+            // raw 0 is -55 °C, the DBC's floor: what the car sends for no reading (shown as -67 °F before)
+            assert_eq!(c.read(-55.0), None, "{name}: raw 0, no reading");
+            let raw_1 = c.read(0.803_922 - 55.0).unwrap();
+            assert!((raw_1 + 54.196).abs() < 1e-3, "{name}: raw 1 is a reading: {raw_1}");
+            assert!(raw_1 > CHARGE_PIN_MIN_C, "the floor lies between raw 0 and raw 1");
             // raw 255 is 255 * 0.803922 - 55 = 150.0001 °C
             assert_eq!(c.read(255.0 * 0.803_922 - 55.0), None, "{name}: raw 255, SNA");
             let raw_254 = c.read(254.0 * 0.803_922 - 55.0).unwrap();

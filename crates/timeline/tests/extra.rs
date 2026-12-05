@@ -626,6 +626,33 @@ fn charge_port_pins_when_sent() {
     assert_eq!(sent_at(&s[&2], "charge_pin1_c"), None, "never sent");
 }
 
+/// The stored samples of a log whose 0x75D page 1 says raw 0 for the pins (-55 °C, shown as -67 °F before decode-5)
+/// carry no pin temperature: the car's word for no reading, which clears a pin it sent before, as raw 255 does. A
+/// pin of raw 1 (-54.2 °C) is still a reading.
+#[test]
+fn charge_port_pins_of_raw_0_are_no_reading() {
+    let mut b = Bench::new();
+    for s in 0..8 {
+        let t = f64::from(s) + 0.5;
+        match s {
+            // two seconds of real pins, then the port's raw 0 on all three, then raw 1 on the first pin alone
+            0 | 1 => raw(&mut b, t, 0, 0x75D, [1, 99, 100, 101, 0, 0, 0, 0]),
+            2..=5 => raw(&mut b, t, 0, 0x75D, [1, 0, 0, 0, 0, 0, 0, 0]),
+            _ => raw(&mut b, t, 0, 0x75D, [1, 1, 0, 0, 0, 0, 0, 0]),
+        }
+    }
+    let s = b.finish();
+    assert!((s[&1].extra.charge_pin1_c.unwrap() - pin_c(99)).abs() < 1e-9);
+    for k in [3, 4, 5] {
+        let x = &s[&k].extra;
+        assert_eq!((x.charge_pin1_c, x.charge_pin2_c, x.charge_pin3_c), (None, None, None), "second {k}: raw 0");
+        assert_eq!(sent_at(&s[&k], "charge_pin1_c"), Some(common::T0 + k * 1_000 + 500), "sent, saying no reading");
+    }
+    let x = &s[&7].extra;
+    assert!((x.charge_pin1_c.unwrap() - pin_c(1)).abs() < 1e-9, "raw 1: {:?}", x.charge_pin1_c);
+    assert_eq!((x.charge_pin2_c, x.charge_pin3_c), (None, None));
+}
+
 #[test]
 fn setpoints_keep_lo_and_hi_ends() {
     let mut b = Bench::new();

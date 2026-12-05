@@ -1233,6 +1233,9 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
         let at = t(f);
         vf(x.filter(|_| smo_last.is_none_or(|l| at.0.saturating_add(model::CAN_READING_STALE_MS) >= l)), d, at)
     };
+    // a charge port pin colder than any reads ([`timeline::CHARGE_PIN_MIN_C`]): the car's raw 0, kept by a Now or
+    // samples stored before decode-5 read it as no reading
+    let pin = |c: Option<f64>| c.filter(|c| *c >= timeline::CHARGE_PIN_MIN_C);
     // each API input's newest values beside its samples, while they are the car's newest, in the order inputs win
     let fresh = |m: &tesla::ApiMeta| m.at_ms > 0 && m.at_ms + STALE_MS >= at;
     let mut beside: Vec<(At, tesla::ApiMeta)> = Vec::new();
@@ -1458,9 +1461,11 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
         front_magnet_c: can(s.extra.front_magnet_c, 1, "extra.front_magnet_c"),
         rear_inverter_c: can(s.extra.rear_inverter_c, 1, "extra.rear_inverter_c"),
         front_inverter_c: can(s.extra.front_inverter_c, 1, "extra.front_inverter_c"),
-        charge_pin1_c: can(s.extra.charge_pin1_c, 1, "extra.charge_pin1_c"),
-        charge_pin2_c: can(s.extra.charge_pin2_c, 1, "extra.charge_pin2_c"),
-        charge_pin3_c: can(s.extra.charge_pin3_c, 1, "extra.charge_pin3_c"),
+        // (a pin stored at -55 °C before decode-5 is the car's raw 0, no reading: never shown, while the full
+        // rebuild the version plans has not made the history again yet)
+        charge_pin1_c: can(pin(s.extra.charge_pin1_c), 1, "extra.charge_pin1_c"),
+        charge_pin2_c: can(pin(s.extra.charge_pin2_c), 1, "extra.charge_pin2_c"),
+        charge_pin3_c: can(pin(s.extra.charge_pin3_c), 1, "extra.charge_pin3_c"),
         lv_dcdc_a: can(s.extra.lv_dcdc_a, 1, "extra.lv_dcdc_a"),
         // (to the hundredth as lv_v, and the 12 V battery's current to its 5 mA step: its state turns on 0.2 A, so a
         // tenth would read 0.15 A as 0.2)
