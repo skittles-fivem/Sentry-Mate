@@ -976,16 +976,24 @@ async fn serve(
                 // wait first, then the rest listening for a stop signal; one seen meanwhile stops the server rather
                 // than start it again)
                 let (left, lingering) = side.stop_keeping(site::ENGINE_STOP, IMPORTS_STOP_RESTART).await;
-                // (the web side's own writes a request under way had started: the next start opens the same accounts,
-                // audit log and web files; the web side's final flush comes after them, and nothing of this start's
-                // writes the accounts' sessions from then on)
-                let busy = web_writes_ended(side.web_writes.clone(), ctl).await;
-                side.retire().await;
                 let ended = match lingering {
                     Some(l) => lingered(l, "restart", ctl).await,
                     None => true,
                 };
                 if !ended || ctl.is_stopped() {
+                    side.retire_if_idle().await;
+                    tracing::info!("stopping");
+                    return Ok(());
+                }
+                // (the web side's own writes a request under way had started: the next start opens the same accounts,
+                // audit log and web files. Waited for after the engine's lingering work, so that a write ending during
+                // it counts as ended; the web side's final flush comes after them, and nothing of this start's writes
+                // the accounts' sessions from then on. Not while one still runs: it would fail on the retired sessions)
+                let busy = web_writes_ended(side.web_writes.clone(), ctl).await;
+                if busy == 0 {
+                    side.retire().await;
+                }
+                if ctl.is_stopped() {
                     tracing::info!("stopping");
                     return Ok(());
                 }
@@ -1008,33 +1016,44 @@ async fn serve(
         // the history and the web side first: they write to the data folder without the gate (a short wait first,
         // then the rest listening for a stop signal)
         let (left, lingering) = side.stop_keeping(site::ENGINE_STOP, IMPORTS_STOP_RESTART).await;
-        // the web side's own writes a request under way had started (the accounts, the audit log, the web files): no
-        // switch under them, here or at the next start's (after the engine's background work below); the web side's
-        // final flush comes after them, and nothing of this start's writes the accounts' sessions from then on
-        let busy = web_writes_ended(side.web_writes.clone(), ctl).await;
-        side.retire().await;
+        // the engine's own background work still writes the data folder: no switch under it; tried again once it ended
+        // (below), as when the writes don't pause in time
+        let lingered_on = lingering.is_some();
+        if lingered_on && left == 0 {
+            tracing::warn!("import: the history's background work didn't stop in time; trying again once it has");
+        }
+        let ended = match lingering {
+            // (a stop signal meanwhile ends the wait)
+            Some(l) => lingered(l, "import", ctl).await,
+            None => true,
+        };
         if left > 0 {
-            if let Some(l) = lingering {
-                // (a stop signal meanwhile ends the wait: the process exits either way)
-                lingered(l, "import", ctl).await;
-            }
+            // (the process exits either way)
+            side.retire_if_idle().await;
             stop(&mut housekeeping);
             return Err(restart_refused(left));
         }
+        if !ended || ctl.is_stopped() {
+            side.retire_if_idle().await;
+            stop(&mut housekeeping);
+            tracing::info!("stopping");
+            return Ok(());
+        }
+        // the web side's own writes a request under way had started (the accounts, the audit log, the web files): no
+        // switch under them, here or at the next start's. Waited for after the engine's lingering work, so that a
+        // write ending during it counts as ended; the web side's final flush comes after them, and nothing of this
+        // start's writes the accounts' sessions from then on (not while one still runs: it would fail on them retired)
+        let busy = web_writes_ended(side.web_writes.clone(), ctl).await;
+        if busy == 0 {
+            side.retire().await;
+        }
         if busy > 0 && !ctl.is_stopped() {
-            if let Some(l) = lingering {
-                lingered(l, "import", ctl).await;
-            }
             stop(&mut housekeeping);
             return Err(web_writes_refused(busy));
         }
-        if let Some(l) = lingering {
-            // the engine's own background work still writes the data folder: no switch under it; tried again once it
-            // ended, as when the writes don't pause in time
-            tracing::warn!("import: the history's background work didn't stop in time; trying again once it has");
-            let ended = lingered(l, "import", ctl).await;
+        if lingered_on {
             stop(&mut housekeeping);
-            if !ended || ctl.is_stopped() {
+            if ctl.is_stopped() {
                 tracing::info!("stopping");
                 return Ok(());
             }
@@ -1280,6 +1299,14 @@ impl Side {
     async fn retire(&mut self) {
         if let Some(app) = self.closing.take() {
             site::retire(&app).await;
+        }
+    }
+
+    /// [`Side::retire`] on the way out of the process (a stop signal, a refusal), unless a write of the web side still
+    /// runs: retired under it, it would fail (the next start carries on from what it wrote).
+    async fn retire_if_idle(&mut self) {
+        if self.web_writes.running() == 0 {
+            self.retire().await;
         }
     }
 
@@ -3647,6 +3674,65 @@ mod tests {
             opened.len() > at_touch.len(),
             "the session's use after the stop was not flushed before the next start"
         );
+        ctl.stop.send_replace(true);
+        let r = tokio::time::timeout(Duration::from_secs(20), &mut serving).await;
+        let Ok(r) = r else { panic!("the server still ran 20 s after the stop signal") };
+        r.unwrap();
+    }
+
+    /// A restart while the engine's own work that writes the data folder (held here) lingers past its stop for longer
+    /// than the wait for the web side's writes, and a write of the web side (held here: a sign-in) ends during that
+    /// linger: the sign-in still works (the sessions are retired only once no write runs), and once the engine's work
+    /// ended the server starts again rather than exit as if the write still ran.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_restart_after_a_long_linger_takes_a_write_of_the_web_side_that_ended_during_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctl, d, k) = new_server(dir.path());
+        let net = Net { bind: "127.0.0.1".into(), upload: 0, web: 0 };
+        let env = MoveEnv::default();
+        let serving = serve(&d, &k, &net, &[], &env, accounts::Hashing::FAST_FOR_TESTS, &ctl);
+        tokio::pin!(serving);
+        let mut starts = ctl.test.starts.subscribe();
+        let code_file = dir.path().join("setup-code.txt");
+        tokio::select! {
+            r = &mut serving => panic!("the server ended: {r:?}"),
+            _ = async {
+                let (engine, _) = first_start(&ctl).await;
+                let w = ctl.test.webs.borrow()[0].clone();
+                let a = ctl.test.accounts.borrow()[0].upgrade().unwrap();
+                // a made-up owner
+                let a2 = a.clone();
+                tokio::task::spawn_blocking(move || {
+                    let code = a2.start_setup(&code_file).unwrap();
+                    let at = accounts::Client::new("192.168.1.10".parse().unwrap(), "Test browser");
+                    a2.setup(&code.code, "owner", "a long enough made-up password", &at).unwrap();
+                })
+                .await
+                .unwrap();
+                writers_idle(&engine).await;
+                let held = engine.hold_writer().unwrap();
+                // a sign-in under way (counted), its session written once let go
+                let counted = w.begin().unwrap();
+                let (go, rx) = std::sync::mpsc::channel::<()>();
+                let work = tokio::task::spawn_blocking(move || {
+                    let _counted = counted;
+                    let _ = rx.recv();
+                    let at = accounts::Client::new("192.168.1.20".parse().unwrap(), "Test browser");
+                    a.sign_in("owner", "a long enough made-up password", &at).map(|_| ())
+                });
+                ctl.test.restart.notify_one();
+                refused_once_closed(&w).await;
+                // past the engine's stop and then the whole wait for the web side's writes: the engine still lingers
+                tokio::time::sleep(site::ENGINE_STOP + WEB_WRITES_STOP + Duration::from_secs(3)).await;
+                go.send(()).unwrap();
+                let signed_in = work.await.unwrap();
+                assert!(signed_in.is_ok(), "a sign-in ending during the linger failed: {signed_in:?}");
+                assert_eq!(ctl.test.starts.borrow().len(), 1, "started again while the engine's work still ran");
+                drop(held);
+                let again = tokio::time::timeout(Duration::from_secs(120), starts.wait_for(|s| s.len() == 2)).await;
+                assert!(again.is_ok(), "the server didn't start again once the engine's work ended");
+            } => {}
+        }
         ctl.stop.send_replace(true);
         let r = tokio::time::timeout(Duration::from_secs(20), &mut serving).await;
         let Ok(r) = r else { panic!("the server still ran 20 s after the stop signal") };
