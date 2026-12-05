@@ -36,7 +36,8 @@ export function isLive(live, nowMs) {
  * The pill: { tone: 'live' | 'warm', state, text, title, spoken }, or null when the Overview shows no live stream.
  * Live: green "Live · 4 s ago". Stopped (the server said so, or no fresh frame by its clock since): amber "Live stream
  * stopped 1 min ago · showing Tesla API / logs", naming the car's other inputs from /now `inputs`. `spoken`: what a
- * screen reader is told, which changes only when the stream starts or stops (the pill's text counts each second).
+ * screen reader is told, one text per state, so it changes only when the stream starts or stops (the pill's text
+ * counts each second, and what it says is shown instead changes with the car's inputs).
  */
 export function livePill(live, nowMs, inputs) {
   if (!live || typeof live !== 'object') return null;
@@ -49,7 +50,7 @@ export function livePill(live, nowMs, inputs) {
   const others = [...new Set((inputs || []).map((i) => OTHER[i?.kind]).filter(Boolean))];
   const showing = others.length ? others.join(' / ') : 'the stored values';
   return { tone: 'warm', state: 'stopped', text: `Live stream stopped ${agoWords(age)} · showing ${showing}`,
-    spoken: `Live stream stopped · showing ${showing}`,
+    spoken: 'Live stream stopped',
     title: `No frame from the car's live stream for over ${LIVE_FRESH_MS / 1000} s: each value comes from the next input again, with its own age.` };
 }
 

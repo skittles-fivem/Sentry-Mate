@@ -103,8 +103,13 @@ test('a screen reader is told when the stream starts or stops, not each second t
   assert.notEqual(at(1000).text, at(4000).text);
   assert.equal(at(1000).spoken, 'Live stream on');
   assert.equal(at(4000).spoken, at(1000).spoken);
-  assert.equal(at(30_000, 'stopped').spoken, 'Live stream stopped · showing Tesla API / logs');
+  assert.equal(at(30_000, 'stopped').spoken, 'Live stream stopped');
   assert.equal(at(90_000, 'stopped').spoken, at(30_000, 'stopped').spoken);
+  // one text per state: what is shown instead (the car's inputs) changes the pill, never what is said
+  const stopped = (inputs) => livePill(live(30_000, 'stopped'), T, inputs);
+  assert.notEqual(stopped([{ kind: 'smo' }]).text, stopped(INPUTS).text);
+  assert.equal(stopped([{ kind: 'smo' }]).spoken, stopped(INPUTS).spoken);
+  assert.equal(stopped([]).spoken, stopped(INPUTS).spoken);
 });
 
 test('a car whose Overview shows its live stream: the green pill, the values marked, the note replaced (desktop and phone)', { skip: !playwright && 'Playwright is not installed', timeout: 240000 }, async () => {
