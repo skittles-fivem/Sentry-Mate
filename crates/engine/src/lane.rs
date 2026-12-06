@@ -28,7 +28,10 @@
 //! failed) and what a restart lost of it (the lanes are in memory) comes back to the lane, also while a full rebuild of
 //! the car runs, whose switch would otherwise be the first to take it, hours later: a look at the car's logs
 //! ([`Engine::lane_look`]) hands it the logs the history in use has no record of and has it rebuild the windows noted
-//! left to rebuild, and a rebuild that failed is tried again by the lane a little later.
+//! left to rebuild, and a rebuild that failed is tried again by the lane a little later. A start first hands every
+//! car's lane the new logs a stop took out of it ([`Engine::lane_hand_fresh`]: begun in the last few minutes, no
+//! record yet), at once and with no car's lock, and only then looks at the cars one at a time: a car's new log never
+//! waits minutes for the look to come to its car.
 
 use crate::pipeline::{NotedBy, join_spans};
 use crate::{Engine, Error, Result, lock, records};
@@ -406,7 +409,8 @@ impl Engine {
     /// The engine is stopping: the car's lane, and the logs waiting in it, are let go (counted done) and its thread,
     /// if one runs, ends. Those logs are in the store and the judge's book with no record in the car's history yet
     /// (a log is recorded only once worked on to its end), and the windows noted left to rebuild stay noted: the next
-    /// start's look at every car ([`Engine::reconcile`], [`Engine::lane_look`]) hands them all to the lane again.
+    /// start hands the new ones (begun within [`FRESH_WITHIN_MS`]) to the lane again at once
+    /// ([`Engine::lane_hand_fresh`]), and its look at every car ([`Engine::reconcile`], [`Engine::lane_look`]) the rest.
     fn lane_let_go(&self, car: CarId) {
         let Some(lane) = lock(&self.inner.lanes.map).remove(&car) else { return };
         let logs = (lane.live.len() + lane.bulk.len()) as u64;
@@ -540,6 +544,91 @@ impl Engine {
             self.lane_dirty_soon(car);
         }
         Ok(())
+    }
+
+    /// The quick hand-off at start, before the look at every car ([`Engine::work_reconcile`], which takes seconds a
+    /// car, the cars one at a time): the logs a stop or a crash took out of the cars' lanes (they are in memory) that
+    /// began within [`FRESH_WITHIN_MS`] go back to their car's lane as live logs, so a car's new log uploaded and acked
+    /// just before the stop shows within a turn of its lane after the start, not once the look comes to its car
+    /// (minutes into the start with many cars) nor at the car's next upload. Handed: the logs of the car's keys the
+    /// judge holds (not waiting for their sidecar), not waiting in the lane now, with no record in their day's history
+    /// (one read of the day's records a car, two across midnight).
+    ///
+    /// Older logs a stop left wait for the look at their car, as do a CAN key's taking out from the car that a stop
+    /// cut short and the windows noted left to rebuild ([`Engine::reconcile_car`], [`Engine::lane_look`]): those take
+    /// the car's lock and seconds, this takes neither. A log handed here that the look finds too is worked on once:
+    /// each works on it under the car's lock and passes over a log recorded the same way already
+    /// ([`Engine::log_read_noted`]). The lane does with these what it does with a log just uploaded, a car held for a
+    /// full rebuild or with a rebuild under way alike: it gives way to the full rebuild's copy and switch and to live
+    /// work, and takes no lock here.
+    ///
+    /// Then each car's stored Now goes to the live stream once ([`Engine::send_now`]): a Now the stop kept from going
+    /// out reaches the pages that are open by then.
+    pub(crate) fn lane_hand_fresh(&self, cars: &[CarId]) {
+        let since = crate::now_ms().saturating_sub(FRESH_WITHIN_MS);
+        let mut handed = 0;
+        for &car in cars {
+            // (the engine stopping: the next start hands them)
+            if self.is_stopping() {
+                return;
+            }
+            match self.lane_fresh_of(car, since) {
+                Ok(n) => handed += n,
+                Err(err) => self.failed(&err),
+            }
+        }
+        if handed > 0 {
+            tracing::info!("{handed} new logs a stop left in the cars' lanes, back to their lanes");
+        }
+        for &car in cars {
+            if self.is_stopping() {
+                return;
+            }
+            self.send_now(car);
+        }
+    }
+
+    /// [`Engine::lane_hand_fresh`] for one car: its logs that began at or after `since` it hands to the car's lane,
+    /// and how many.
+    fn lane_fresh_of(&self, car: CarId, since: u64) -> Result<usize> {
+        let db = &self.inner.db;
+        let Some(c) = db.car(car)? else { return Ok(0) };
+        // (those waiting in the lane now are not handed to it twice)
+        let waiting: HashSet<String> = lock(&self.inner.lanes.map)
+            .get(&car)
+            .map(|l| l.live.iter().chain(l.bulk.iter()).map(|t| t.name.clone()).collect())
+            .unwrap_or_default();
+        let mut todo: Vec<(u64, String, String)> = Vec::new();
+        for key in &c.vehicle_keys {
+            // (a log judged before it began is none: those judged since are all that can have begun since)
+            for (name, r) in self.inner.judge.judged_since_here(key, since) {
+                if r.status == ingest::judge::Status::Waiting || waiting.contains(&name) {
+                    continue;
+                }
+                let Some(start) = records::name_start_ms(&name).filter(|&s| s >= since) else { continue };
+                todo.push((start, key.clone(), name));
+            }
+        }
+        todo.sort();
+        let mut day: Option<(u32, std::sync::Arc<records::DayRec>)> = None;
+        let mut handed = 0;
+        for (start, key, name) in todo {
+            let d = records::day_of(start);
+            if day.as_ref().is_none_or(|(x, _)| *x != d) {
+                day = Some((d, records::day_shared(db, car, d)?));
+            }
+            if day.as_ref().is_some_and(|(_, rec)| rec.logs.contains_key(&name)) {
+                continue;
+            }
+            if lock(&self.inner.lanes.panicked).get(&name).is_some_and(|&n| n >= PANICS_MAX) {
+                continue;
+            }
+            // (counted as work sent, as a log told is)
+            self.inner.outstanding.fetch_add(1, Ordering::SeqCst);
+            self.lane_push(car, key, name, false);
+            handed += 1;
+        }
+        Ok(handed)
     }
 
     /// The lane's thread: takes the car's waiting logs (live first) until none is left, the windows noted left to

@@ -96,7 +96,12 @@ enum Minute {
 
 /// The log of minute `i` (from [`T0_MS`]) of the logger `key` in the car `vin`: its name, packed log and sidecar.
 fn minute_of(key: &str, vin: &[u8; 17], i: u64, what: Minute) -> (String, Vec<u8>, Vec<u8>) {
-    let start = T0_MS + i * 60_000;
+    minute_at(key, vin, T0_MS + i * 60_000, i, what)
+}
+
+/// [`minute_of`] begun at `start` (ms) rather than minute `i` from [`T0_MS`] (`i` still numbers it and moves its
+/// odometer).
+fn minute_at(key: &str, vin: &[u8; 17], start: u64, i: u64, what: Minute) -> (String, Vec<u8>, Vec<u8>) {
     let mut log = String::from("# canbridge v1 app=test\n");
     if i == 0 || what == Minute::Drive {
         let mut pages = [[0u8; 8]; 3];
@@ -244,7 +249,11 @@ fn now_at(k: &Kit, car: u32) -> Option<u64> {
 
 /// The timeline row over the middle of minute `i`: its kind and its gap's word.
 fn row_over(e: &Engine, car: u32, i: u64) -> Option<(&'static str, Option<&'static str>)> {
-    let t = T0_MS + i * 60_000 + 30_000;
+    row_at(e, car, T0_MS + i * 60_000 + 30_000)
+}
+
+/// The timeline row over the time `t` (ms): its kind and its gap's word.
+fn row_at(e: &Engine, car: u32, t: u64) -> Option<(&'static str, Option<&'static str>)> {
     let rows = tokio::task::block_in_place(|| {
         query::timeline::timeline(e, car, &Default::default(), &Paging::first(500)).unwrap().body.items
     });
@@ -1106,6 +1115,77 @@ fn logs_a_restart_left_show_during_full_rebuild() {
         }
         assert!(e.car_lock_held_for_tests(car), "the stopped server's car let go: its lane may have taken them");
         drop(held);
+    });
+}
+
+/// A car's new log uploaded and acked just before a stop, waiting in its lane and not worked on yet, shows within a
+/// turn of its lane after the next start: before the look at every car comes to its car (held here), which takes
+/// seconds a car. An older log the stop left too waits for that look; each is in the history once.
+#[test]
+fn new_log_a_stop_left_in_its_lane_shows_before_the_look_at_every_car() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        // (the car held: its lane takes neither of the logs that come now, and the stop then takes them out of it)
+        let held = hold_car(&e, car);
+        let old = send(&k, minute(N, Minute::Parked)).await;
+        let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let start = clock / 60_000 * 60_000 - 60_000;
+        let new = send(&k, minute_at(KEY, VIN, start, N + 1, Minute::Parked)).await;
+        e.stop_writers_quietly(Duration::ZERO);
+        drop(held);
+        let again = Engine::new(k.db.clone(), k.store.clone(), Options { workers: 2, ..Options::default() });
+        again.look_pass_hold_for_tests(true);
+        again.start().unwrap();
+        let began = Instant::now();
+        while !(decoded_names(&again, car).contains(&new)
+            && row_at(&again, car, start + 30_000).is_some_and(|(_, why)| why != Some("no_log")))
+        {
+            assert!(
+                began.elapsed() <= HISTORY_WITHIN,
+                "the new log not in the history {:?} after the start (row: {:?})",
+                began.elapsed(),
+                row_at(&again, car, start + 30_000)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!decoded_names(&again, car).contains(&old), "the older log is the held look's");
+        again.look_pass_hold_for_tests(false);
+        again.idle().await;
+        let names = decoded_names(&again, car);
+        for n in [&new, &old] {
+            assert_eq!(names.iter().filter(|x| *x == n).count(), 1, "{n} in the history once: {names:?}");
+        }
+    });
+}
+
+/// The start sends each car's stored Now to the live stream once, before the look at every car comes to it (held
+/// here): a Now a stop kept from going out reaches the pages open by then, not only with the car's next one.
+#[test]
+fn start_sends_each_cars_stored_now_once() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        k.engine.stop_writers_quietly(Duration::ZERO);
+        let again = Engine::new(k.db.clone(), k.store.clone(), Options { workers: 2, ..Options::default() });
+        again.look_pass_hold_for_tests(true);
+        let mut rx = again.subscribe();
+        again.start().unwrap();
+        let began = Instant::now();
+        let mut sent = 0;
+        while began.elapsed() < Duration::from_secs(2) {
+            match rx.try_recv() {
+                Ok(engine::Event::Now { car: c, shown_only: false, .. }) if c == car => sent += 1,
+                Ok(_) => {}
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+        assert_eq!(sent, 1, "the car's stored Now sent {sent} times after the start");
+        again.look_pass_hold_for_tests(false);
+        again.idle().await;
     });
 }
 
@@ -3334,7 +3414,8 @@ fn first_log_after_a_restart_while_stored_history_is_built() {
             })
         };
         // the first CAN log after the restart, the build holding the car's store as it comes (a long read or write of
-        // its days, a table's first load): nothing of the car's store read for its Now is kept yet
+        // its days, a table's first load): little or nothing of the car's store read for its Now is kept yet (only what
+        // the start's sending of its stored Now read, should the stream have been listened to by then)
         let store_held = hold_store(&k, car);
         let (name, bytes, side) = minute(N, Minute::Parked);
         let began = Instant::now();
@@ -3373,9 +3454,10 @@ fn first_log_after_a_restart_while_stored_history_is_built() {
         assert!(read_in <= WITHIN, "its Now took {read_in:?} to read (within {WITHIN:?})");
         let build_on = e.car_holder_for_tests(car);
         // (its merge left SMO's position step out rather than wait for the API's newest fix, and its Nows' reads of
-        // the store gave nothing rather than wait)
+        // the store gave nothing, or what the start's sending of the car's Now kept once the stream was listened to,
+        // rather than wait)
         let s = e.live_stats();
-        assert!(s.fix_skipped > 0 && s.blank_reads > 0, "the store was never needed while held: {s:?}");
+        assert!(s.fix_skipped > 0 && s.blank_reads + s.kept_reads > 0, "the store was never needed while held: {s:?}");
         store_held.release();
         // its history
         while !shows(&e, car, &name, N) {

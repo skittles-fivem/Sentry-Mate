@@ -438,6 +438,8 @@ pub(crate) struct Inner {
     pub(crate) lane_hold_hook: Mutex<Option<CarHook>>,
     /// Tests: the next rebuild of a lane's hold's windows fails.
     pub(crate) lane_rebuild_fail: std::sync::atomic::AtomicBool,
+    /// Tests: the look at every car ([`Work::Reconcile`] of no car) waits after its quick hand-off while this is set.
+    pub(crate) look_pass_held: std::sync::atomic::AtomicBool,
     /// What the API inputs told of each car and the background has not taken yet ([`tesla_in::Told`]): their data,
     /// in the order it came, taken all at once by the car's one queued [`Work::ApiData`] once it holds the car's lock,
     /// so data sent twice for the same second (a stream's second so far, then the whole second) is stored in that
@@ -948,6 +950,7 @@ impl Engine {
                 lane_bulk_permits: AtomicU64::new(u64::MAX),
                 lane_hold_hook: Mutex::new(None),
                 lane_rebuild_fail: std::sync::atomic::AtomicBool::new(false),
+                look_pass_held: std::sync::atomic::AtomicBool::new(false),
                 api_told: Mutex::new(HashMap::new()),
                 job_log_pause_ms: AtomicU64::new(0),
                 wheel_look_back: Mutex::new(std::collections::HashSet::new()),
@@ -2188,6 +2191,13 @@ impl Engine {
     #[doc(hidden)]
     pub fn lane_bulk_permits_for_tests(&self, permits: Option<u64>) {
         self.inner.lane_bulk_permits.store(permits.unwrap_or(u64::MAX), Ordering::SeqCst);
+    }
+
+    /// Holds the look at every car (the start's, [`Engine::reconcile`] of no car) after its quick hand-off of the
+    /// cars' new logs, until called with `false` (tests: what shows before that look comes to a car).
+    #[doc(hidden)]
+    pub fn look_pass_hold_for_tests(&self, held: bool) {
+        self.inner.look_pass_held.store(held, Ordering::SeqCst);
     }
 
     /// Makes each rebuild job (not a full rebuild's) wait `ms` after each log it works on (tests: a decoding that takes

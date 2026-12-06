@@ -2161,6 +2161,13 @@ impl Engine {
                         None => break,
                     }
                 }
+                // first the new logs a stop left in the cars' lanes, and the cars' stored Now, over every car at once
+                // (no car's lock, no rebuild): the look at each car below takes seconds a car
+                self.lane_hand_fresh(&out);
+                // (tests: the look at every car held here)
+                while self.inner.look_pass_held.load(Ordering::SeqCst) && !self.is_stopping() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
                 out
             }
         };
