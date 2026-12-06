@@ -485,6 +485,16 @@ impl Shared {
         }
     }
 
+    /// The log data stall `i` waits on now, its name and target: the car's oldest waiting mark, which the stall goes
+    /// on with while it is late too ([`Shared::shown`]), not the mark it opened on (`None`: the stall has ended, or
+    /// is a page stall).
+    pub fn waits_on(&self, i: usize) -> Option<(String, u64)> {
+        let st = self.stalls.get(i).filter(|s| s.kind == "data" && s.ended_ms.is_none())?;
+        let t = self.cars.get(&st.car).filter(|t| t.open_stall == Some(i))?;
+        // (the front carries the stall, or does from the next look once an older mark was dropped)
+        t.marks.front().map(|m| (m.what.clone(), m.target_ms))
+    }
+
     /// The browser's page of `car` drew its live values at `drawn_ms`, its newest SMO time then `smo_at`.
     pub fn page_drawn(&mut self, car: &str, smo_at: u64, drawn_ms: u64) {
         let Some(t) = self.cars.get_mut(car) else { return };
@@ -793,6 +803,32 @@ mod tests {
         // its duration is the time it ran, not the time it waited
         sh.end(id, "ok");
         assert!(sh.actions["import_can"].max_ms < 60_000, "{}", sh.actions["import_can"].max_ms);
+    }
+
+    #[test]
+    fn a_stall_waits_on_the_next_late_log_once_its_first_is_shown() {
+        let mut sh = Shared::default();
+        sh.cars.insert("c7".into(), CarTrack::default());
+        // two logs long late, and one not due yet
+        sh.mark("c7", 1_000, 0, "a".into());
+        sh.mark("c7", 2_000, 0, "b".into());
+        sh.mark("c7", 3_000, now_ms() + 600_000, "c".into());
+        sh.stalls.push(Stall { car: "c7".into(), ..stall(0, None) });
+        let t = sh.cars.get_mut("c7").unwrap();
+        t.open_stall = Some(0);
+        t.marks[0].stall = Some(0);
+        assert_eq!(sh.waits_on(0), Some(("a".into(), 1_000)));
+        // the first shown: the stall goes on with the second, and waits on it (not on the target it opened on)
+        sh.shown("c7", 1_500, None);
+        assert!(sh.stalls[0].ended_ms.is_none());
+        assert_eq!(sh.waits_on(0), Some(("b".into(), 2_000)));
+        // the second shown, the next not late: the stall has ended
+        sh.shown("c7", 2_500, None);
+        assert!(sh.stalls[0].ended_ms.is_some());
+        assert_eq!(sh.waits_on(0), None);
+        // a page stall is the page's marks', never waited on here
+        sh.stalls.push(Stall { car: "c7".into(), kind: "page", ..stall(0, None) });
+        assert_eq!(sh.waits_on(1), None);
     }
 
     #[test]

@@ -344,26 +344,30 @@ fn held_by(health: &Value, car: &str) -> String {
 }
 
 /// The newest SMO time the live stream had shown of a stalled car before a capture's REST reads and after them, and
-/// the time the stalled log's values must reach.
+/// the time the values of the log the stall waited on as the capture began must reach (a later log than it opened
+/// on, once that one was shown and the next was late too; [`crate::state::Shared::waits_on`]); `ended`: the stall
+/// had ended before the capture began.
 #[derive(Debug, Clone, Copy)]
 struct Stream {
     at_t0: u64,
     after: u64,
     target: u64,
+    ended: bool,
 }
 
 impl Stream {
     fn caught_up_during(self) -> bool {
-        self.at_t0 < self.target && self.after >= self.target
+        !self.ended && self.at_t0 < self.target && self.after >= self.target
     }
 }
 
 /// A stall's verdict once the server accepted its log: whether `GET /cars/{car}/now` (its newest SMO time `rest_smo`)
 /// had the data the live stream had not carried. A stream that caught up while the REST reads were out leaves the
-/// order of the two unknown, and says so: the REST Now may have been read after the stream's delta was sent.
+/// order of the two unknown, and says so: the REST Now may have been read after the stream's delta was sent. Only a
+/// stall the run had seen end is `ended`: a stream past the log the stall opened on is not, while the next is late.
 fn data_verdict(rest_smo: Option<u64>, stream: Stream, held: &str) -> String {
-    if stream.at_t0 >= stream.target {
-        return "ended: the live stream had carried the log before the capture began".to_string();
+    if stream.ended {
+        return "ended: the live stream had carried the stall's logs before the capture began".to_string();
     }
     let during = stream.caught_up_during();
     match rest_smo {
@@ -385,12 +389,19 @@ fn data_verdict(rest_smo: Option<u64>, stream: Stream, held: &str) -> String {
 }
 
 async fn capture(c: &Capture, i: usize) -> Res<()> {
-    let Some(st) = with(&c.s, |sh| sh.stalls.get(i).cloned()) else { return Ok(()) };
+    // (what the live stream had shown of the car before the REST reads: read only after them, a stream that caught up
+    // meanwhile would make a REST Now read before it look ahead of the stream; and the log the stall waited on then)
+    let Some((st, stream_t0, waits_on)) = with(&c.s, |sh| {
+        let st = sh.stalls.get(i).cloned()?;
+        let stream_t0 = sh.cars.get(&st.car).map_or(0, |t| t.smo_at_ms);
+        Some((st, stream_t0, sh.waits_on(i)))
+    }) else {
+        return Ok(());
+    };
     let car = st.car.clone();
     let t0 = now_ms();
-    // (what the live stream had shown of the car before the REST reads: read only after them, a stream that caught up
-    // meanwhile would make a REST Now read before it look ahead of the stream)
-    let stream_t0 = with(&c.s, |sh| sh.cars.get(&car).map_or(0, |t| t.smo_at_ms));
+    let ended = st.kind == "data" && waits_on.is_none();
+    let (what, target) = waits_on.clone().unwrap_or_else(|| (st.what.clone(), st.target_ms));
     // (the log's tail first: it is the server's state now, whatever answers)
     let log = log_tail(&c.log, 400);
     let (now_path, health_path) = (format!("/api/v1/cars/{car}/now"), format!("/api/v1/cars/{car}/health"));
@@ -425,9 +436,9 @@ async fn capture(c: &Capture, i: usize) -> Res<()> {
             })
         });
         let upload = t.and_then(|t| t.uploading.clone());
-        // (the stalled log accepted by now?)
+        // (the log the stall waits on accepted by now?)
         let accepted = t
-            .and_then(|t| t.marks.iter().chain(t.page_marks.iter()).find(|m| m.what == st.what))
+            .and_then(|t| t.marks.iter().chain(t.page_marks.iter()).find(|m| m.what == what))
             .map_or(Some(t0), |m| m.accepted_ms);
         let sse = json!({ "connected": sh.sse.connected, "connects": sh.sse.connects, "drops": sh.sse.drops,
                           "last_byte_ms": sh.sse.last_byte_ms, "events": sh.sse.events, "last_error": sh.sse.last_error });
@@ -441,12 +452,12 @@ async fn capture(c: &Capture, i: usize) -> Res<()> {
             .collect();
         (track, sse, sh.running_names(), done, restarts, upload, accepted, to_send, stream_after)
     });
-    let stream = Stream { at_t0: stream_t0, after: stream_after, target: st.target_ms };
+    let stream = Stream { at_t0: stream_t0, after: stream_after, target, ended };
     let verdict = if st.kind == "page" {
         "page: the live stream carried the log's values, the browser's Overview did not draw them".to_string()
     } else if accepted.is_none() {
         match upload.as_ref() {
-            Some(u) if u.what == st.what => format!(
+            Some(u) if u.what == what => format!(
                 "upload: the server has not accepted the log ({} tries, last answer: {}; {to_send} logs due not sent)",
                 u.tries,
                 if u.last.is_empty() { "none yet" } else { u.last.as_str() }
@@ -467,6 +478,7 @@ async fn capture(c: &Capture, i: usize) -> Res<()> {
         "at_ms": t0, "at": utc(t0), "took_ms": answered.saturating_sub(t0),
         "stream_smo_at_ms": { "before_rest": stream.at_t0, "after_rest": stream.after,
                               "caught_up_during_capture": stream.caught_up_during() },
+        "waits_on": waits_on.map(|(what, target_ms)| json!({ "what": what, "target_ms": target_ms })),
         "found_to_capture_ms": t0.saturating_sub(st.detected_ms),
         "verdict": verdict, "held_by": held, "rest_now_smo_at_ms": rest_smo, "rest_now_at_ms": rest_now["at_ms"],
         "rest_now_received_ms": rest_now["received_ms"], "rest_now_state": rest_now["state"],
@@ -603,15 +615,16 @@ mod tests {
 
     #[test]
     fn a_stream_that_caught_up_during_the_capture_is_named_in_its_verdict() {
-        let s = |at_t0, after| Stream { at_t0, after, target: 100 };
+        let s = |at_t0, after| Stream { at_t0, after, target: 100, ended: false };
         // the stream behind before and after the REST reads: the REST Now decides
         assert!(data_verdict(Some(100), s(50, 60), "h").starts_with("stream: "));
         assert!(data_verdict(Some(90), s(50, 60), "h").starts_with("data: "));
         // it caught up while the REST reads were out: the order is not known, and the verdict says so
         assert!(data_verdict(Some(100), s(50, 100), "h").starts_with("stream (caught up during the capture)"));
         assert!(data_verdict(Some(90), s(50, 120), "h").starts_with("data (the stream caught up during the capture)"));
-        // already there before the capture began: the stall had ended
-        assert!(data_verdict(Some(100), s(100, 100), "h").starts_with("ended: "));
+        // the stall had ended before the capture began
+        let ended = Stream { ended: true, ..s(100, 100) };
+        assert!(data_verdict(Some(100), ended, "h").starts_with("ended: ") && !ended.caught_up_during());
         assert!(data_verdict(None, s(50, 60), "h").starts_with("unknown: "));
         assert!(s(50, 100).caught_up_during() && !s(50, 99).caught_up_during() && !s(100, 120).caught_up_during());
     }
