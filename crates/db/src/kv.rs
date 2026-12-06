@@ -410,7 +410,8 @@ impl Kv {
     /// stored and a write that must be one, or writes of the same record by two callers that must not cross. The store
     /// itself never takes it (its reads and writes go on while it is held). Records share [`STRIPES`] locks, each
     /// record's the stripe its writes take too: two records that share one share the other, so they wait for each
-    /// other once, not twice. A store's locks are its own (another store's records never share them).
+    /// other once, not twice. A store's locks are its own (another store's records never share them). A caller never
+    /// holds two at once: two records may share one, and it is not taken twice by one thread.
     pub fn lock_record(&self, ns: &str, key: &str) -> Result<std::sync::MutexGuard<'_, ()>> {
         let (_, _, stripe) = self.file(ns, key)?;
         Ok(self.records[stripe].lock().unwrap_or_else(std::sync::PoisonError::into_inner))

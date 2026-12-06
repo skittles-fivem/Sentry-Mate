@@ -1075,8 +1075,9 @@ pub(crate) struct Through {
 /// the db at once (a hold dropped unwritten, a rebuild stopped, never loses it), and the held copy, when the car's
 /// records are held, replaced too (so the hold's own write later writes this, never an older one). The db is written
 /// only when what it stores is not this already ([`stored`], held or not). Under the car's Now lock, as every other
-/// write of these records ([`put_now_at`], [`put_now_from`]: a rebuild's, held or not) is: no hold's copy of them is
-/// put between this one's look at the hold and its write.
+/// write of these records ([`put_now_at`], [`put_now_from`]: a rebuild's, held or not) is but a hold's own write,
+/// which takes the record's lock instead: no hold's copy of them is put between this one's look at the hold and its
+/// write.
 pub(crate) fn put_now_at_through(db: &Db, car: CarId, m: &BTreeMap<String, u64>) -> Result<Through> {
     let key = format!("car/{car}/now_at");
     let (_through, mut waited) = through_timed(db, &key)?;
