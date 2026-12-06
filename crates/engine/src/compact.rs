@@ -40,6 +40,20 @@ const DAYS_A_TURN: usize = 16;
 /// packed whole is one piece and may go past it): the car's other uses, its new data stored among them, wait for
 /// one hold at most.
 const TURN_TIME: Duration = Duration::from_millis(200);
+#[cfg(test)]
+thread_local! {
+    /// Tests: the hold of a car's tables settled, on this thread, when not [`TURN_TIME`] (none: a table a turn).
+    static SETTLE_TURN: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// How long a hold of a car's store settling its tables lasts ([`TURN_TIME`]).
+fn settle_turn() -> Duration {
+    #[cfg(test)]
+    if let Some(t) = SETTLE_TURN.with(std::cell::Cell::get) {
+        return t;
+    }
+    TURN_TIME
+}
 /// After each hold, uses of the car that waited for it have it first, for this long at most: the store's lock is
 /// not fair, so the pass taking it again at once could keep them waiting turn after turn.
 const GIVE_WAY: Duration = Duration::from_millis(250);
@@ -437,14 +451,20 @@ impl Engine {
                         break 'cars;
                     }
                     if !done.more {
-                        // its days are done: the tables' journals folded into their snapshots
+                        // its days are done: the tables' journals folded into their snapshots (and days written
+                        // meanwhile, an import into old days: a turn at a time, as the days above)
                         loop {
-                            let settled = self.db().settle_for(car, before_ms, Some(TURN_TIME));
+                            let settled = self.db().settle_for(car, before_ms, Some(settle_turn()));
                             self.give_way(car);
                             match settled {
                                 Ok(s) if s.more => {}
                                 Ok(_) | Err(db::Error::NoSuchCar(_)) => break,
                                 Err(e) => return Err(e.into()),
+                            }
+                            if turns.next() {
+                                out.stopped = true;
+                                out.after_bytes += dir.as_deref().map_or(0, tree_disk);
+                                break 'cars;
                             }
                         }
                         break;
@@ -861,6 +881,74 @@ mod tests {
         // every month packed together by the pass: a second one has nothing left of the series
         let again = e.compact(&|| false, false).unwrap();
         assert_eq!(again.days, 0, "{again:?}");
+    }
+
+    /// A car's tables settled in several turns (here a table a turn): a stop asked between two turns ends the pass
+    /// there, as between two turns of its days (an import writing old days meanwhile would keep the step going);
+    /// the next pass settles the rest.
+    #[test]
+    fn a_stop_asked_between_two_turns_of_settling_a_car_ends_the_pass_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let e = open(&data, &Arc::new(v));
+        let car = e
+            .db()
+            .create_car(model::Car {
+                id: 0,
+                name: "Made-up Car".into(),
+                vehicle_keys: Vec::new(),
+                preferred_key: None,
+                vin: None,
+                profile_setting: None,
+                time_zone: "UTC".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: 0,
+                inputs: Default::default(),
+            })
+            .unwrap()
+            .id;
+        let day0 = (now_ms() / DAY - 100) * DAY;
+        // two of its tables with a journal each
+        let span = model::StateSpan {
+            car,
+            state: model::State::Asleep,
+            start_ms: day0,
+            end_ms: day0 + 3_600_000,
+            buses: vec!["can0".into()],
+            source: Source::Live,
+            inputs: model::Inputs::NONE,
+        };
+        e.db().upsert(car, &[db::StateRow { id: 1, span }]).unwrap();
+        let update = model::Update {
+            car,
+            start_ms: day0,
+            end_ms: None,
+            version: "2026.1.1".into(),
+            source: Source::Live,
+            inputs: model::Inputs::NONE,
+        };
+        e.db().upsert(car, &[db::UpdateRow { id: 2, update }]).unwrap();
+        let car_dir = data.join("db").join("cars").join(car.to_string());
+        let journals = || ["states.log", "updates.log"].map(|f| car_dir.join(f).exists());
+        assert_eq!(journals(), [true, true]);
+        SETTLE_TURN.with(|t| t.set(Some(Duration::ZERO)));
+        // stopped at the series step's second turn: the first follows its days, the second its tables' first turn
+        let series_turns = Cell::new(0u32);
+        let stop = || {
+            let in_series = lock(&e.inner.compaction).step == Some("series");
+            in_series && series_turns.replace(series_turns.get() + 1) >= 1
+        };
+        let first = e.compact(&stop, false).unwrap();
+        assert!(first.stopped, "{first:?}");
+        assert_eq!(series_turns.get(), 2);
+        assert_eq!(journals(), [false, true], "one table settled, then the stop");
+        SETTLE_TURN.with(|t| t.set(None));
+        let rest = e.compact(&|| false, false).unwrap();
+        assert!(!rest.stopped, "{rest:?}");
+        assert_eq!(journals(), [false, false]);
     }
 
     #[test]
