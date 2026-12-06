@@ -1,5 +1,6 @@
 //! Working on one log: its car, its decoding, the window of the timeline it changes, the car's Now.
 
+use crate::live::Spend;
 use crate::records::{self, CarMeta, DAY_MS, LogEntry, Outcome};
 use crate::{Engine, Error, Event, NewKeys, Result, Work, live_gps, lock, now_ms};
 use db::{Query, StateRow};
@@ -1133,7 +1134,11 @@ impl Engine {
         loop {
             {
                 let l = self.now_lock(car);
+                let waited = Instant::now();
                 let _now = lock(&l);
+                if live {
+                    self.inner.live.note_spent(Spend::LockWait, waited);
+                }
                 if let Some(stored) = self.note_now_locked(car, samples, input, live, &fix)? {
                     return Ok(stored);
                 }
@@ -1342,7 +1347,9 @@ impl Engine {
         if live {
             // (the fast path holds no lock of the car's: never only into a hold of its records, which a rebuild that
             // stops drops unwritten)
+            let t = Instant::now();
             records::put_now_times_through(db, car, &at, &from)?;
+            self.inner.live.note_spent(Spend::NowTimes, t);
             if newer {
                 self.now_held_follows(&now);
             }
@@ -1359,7 +1366,11 @@ impl Engine {
             }
         }
         let at_ms = now.at_ms;
+        let t = Instant::now();
         db.set_now(now)?;
+        if live {
+            self.inner.live.note_spent(Spend::SetNow, t);
+        }
         // the drive or charge going on, for the Now until the history has it
         self.inner.live.note_activity(car, input, samples, at_ms, now_gear, now_charging, now_doing);
         Ok(Some(true))

@@ -331,6 +331,54 @@ pub struct LiveStats {
     /// Reads of a car's store by the Overview's tick that did not wait at all, a read of the tick having waited for
     /// the store a moment before ([`TICK_HELD`]).
     pub tick_unwaited: u64,
+    /// Where the time of the fast path's merges into the cars' Nows went since the server started.
+    pub merge: MergeSpent,
+}
+
+/// Where the time of the fast path's merges into the cars' Nows went ([`LiveStats::merge`]), each part counted on its
+/// own: what keeps a car's live values from moving when the merges fall behind.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct MergeSpent {
+    /// Waiting for the car's Now lock, each time a merge took it (another merge, a window's rebuild setting the car's
+    /// state, an input's values kept hold it).
+    pub lock_wait: Spent,
+    /// Writing when and from where the Now's values came (the car's lock not held: written to the store at once),
+    /// under the Now lock.
+    pub now_times: Spent,
+    /// Storing the Now (a commit of the fleet's journal, which every car shares), under the Now lock.
+    pub set_now: Spent,
+    /// Keeping an input's values no CAN message carries, under the Now lock (the fast path's and the pipeline's).
+    pub off_can: Spent,
+}
+
+/// How many times something was done, and the time it took in all and at most (µs).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Spent {
+    pub n: u64,
+    pub total_us: u64,
+    pub max_us: u64,
+}
+
+impl Spent {
+    fn add(&mut self, us: u64) {
+        self.n += 1;
+        self.total_us = self.total_us.saturating_add(us);
+        self.max_us = self.max_us.max(us);
+    }
+}
+
+/// A part of a merge's time ([`MergeSpent`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Spend {
+    LockWait,
+    NowTimes,
+    SetNow,
+    OffCan,
+}
+
+/// The µs since `t`.
+pub(crate) fn us_since(t: Instant) -> u64 {
+    u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 /// The fast path's state ([`Inner::live`]).
@@ -595,6 +643,19 @@ impl Live {
 
     pub(crate) fn note_sent_by_log(&self) {
         lock(&self.stats).sent_by_log += 1;
+    }
+
+    /// A part of a merge took `us` µs since `t` ([`LiveStats::merge`]).
+    pub(crate) fn note_spent(&self, what: Spend, t: Instant) {
+        let us = us_since(t);
+        let mut s = lock(&self.stats);
+        let m = &mut s.merge;
+        match what {
+            Spend::LockWait => m.lock_wait.add(us),
+            Spend::NowTimes => m.now_times.add(us),
+            Spend::SetNow => m.set_now.add(us),
+            Spend::OffCan => m.off_can.add(us),
+        }
     }
 
     /// The newest fix an API input sent for the car as known here ([`Live::api_fix`]).
@@ -1602,6 +1663,28 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         true
+    }
+
+    /// Each part of a fast path's merge is counted with its time: the Now lock's wait, the Now's times written, the
+    /// Now stored; and an input's off-CAN values kept under that lock. The pipeline's own merges are not counted.
+    #[test]
+    fn the_fast_path_s_merges_count_where_their_time_went() {
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() / 1_000 * 1_000 - 5_000;
+        e.note_now_from(car, &[reading(t - 1_000, 1.0)], Input::TeslaApi).unwrap();
+        assert_eq!(e.live_stats().merge, MergeSpent::default());
+        e.note_now_live(car, &[reading(t, 1.0)], Input::TeslaApi).unwrap();
+        e.note_now_live(car, &[reading(t + 1_000, 2.0)], Input::TeslaApi).unwrap();
+        let m = e.live_stats().merge;
+        assert_eq!((m.lock_wait.n, m.now_times.n, m.set_now.n, m.off_can.n), (2, 2, 2, 0), "{m:?}");
+        for s in [m.lock_wait, m.now_times, m.set_now] {
+            assert!(s.max_us <= s.total_us, "{m:?}");
+        }
+        let off = model::OffCan { locked: Some(true), ..model::OffCan::default() };
+        assert!(e.put_off_can(Input::TeslafiApi, car, t, off.clone()).unwrap());
+        // (the very same reading again: not kept, its time under the lock counted all the same)
+        assert!(!e.put_off_can(Input::TeslafiApi, car, t, off).unwrap());
+        assert_eq!(e.live_stats().merge.off_can.n, 2);
     }
 
     #[test]

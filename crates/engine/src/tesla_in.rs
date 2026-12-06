@@ -541,6 +541,14 @@ impl Engine {
     pub(crate) fn put_off_can(&self, input: Input, car: CarId, at_ms: u64, values: model::OffCan) -> Result<bool> {
         let l = self.now_lock(car);
         let _now = lock(&l);
+        // (the time it holds the Now lock, which the car's live merges wait for)
+        let t = std::time::Instant::now();
+        let r = self.put_off_can_locked(input, car, at_ms, values);
+        self.inner.live.note_spent(crate::live::Spend::OffCan, t);
+        r
+    }
+
+    fn put_off_can_locked(&self, input: Input, car: CarId, at_ms: u64, values: model::OffCan) -> Result<bool> {
         let db = &self.inner.db;
         if db.car(car)?.is_none() {
             return Ok(false);
