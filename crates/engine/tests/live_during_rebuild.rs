@@ -3509,17 +3509,25 @@ fn a_burst_of_many_cars_logs_is_decoded_a_few_at_a_time() {
         let cars: Vec<u32> = loggers.iter().map(|(key, _)| k.db.car_for_key(key).unwrap().expect("a car")).collect();
         // every car's next log at once: each car's decode waits while the one place is taken (here by the test)
         k.engine.live_decodes_for_tests(1, 100);
-        let waits = k.engine.live_stats().decode_waits;
+        let (waits, reused) = (k.engine.live_stats().decode_waits, k.engine.live_stats().logs_reused);
         let start = T0_MS + 3 * 60_000;
         let held = k.engine.live_decode_held_for_tests();
         for (key, vin) in &loggers {
             send(&k, minute_of(key, vin, 3, Minute::Parked)).await;
         }
+        // (a car whose lane decoded its log before the car's thread looked merges what the lane read and waits for no
+        // decode, as in the burst of 256 below)
         let began = Instant::now();
-        while k.engine.live_stats().decodes_waiting < CARS {
-            assert!(began.elapsed() < Duration::from_secs(30), "the decodes did not wait: {:?}", k.engine.live_stats());
+        let unwaited = loop {
+            let s = k.engine.live_stats();
+            if s.decodes_waiting + (s.logs_reused - reused) >= CARS {
+                break s.logs_reused - reused;
+            }
+            assert!(began.elapsed() < Duration::from_secs(30), "the decodes did not wait: {s:?}");
             tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        };
+        // (if every car took its lane's read, nothing here tested the decodes taking turns)
+        assert!(unwaited < CARS, "every car took its lane's read, no decode waited: {unwaited} of {CARS}");
         // let go: one at a time
         drop(held);
         let began = Instant::now();
@@ -3533,7 +3541,7 @@ fn a_burst_of_many_cars_logs_is_decoded_a_few_at_a_time() {
         }
         // (every car's decode done)
         let began = Instant::now();
-        while k.engine.live_stats().decode_waits < waits + CARS {
+        while k.engine.live_stats().decode_waits + unwaited < waits + CARS {
             assert!(began.elapsed() < Duration::from_secs(30), "{:?}", k.engine.live_stats());
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -3559,7 +3567,8 @@ fn proc_status(key: &str) -> u64 {
 /// decodes that waited, and the process's threads and peak memory once every decode ended; every car's Now has its
 /// log, the cars' decodes overlap (two at once at least) and are never more at once than the cores, the threads never
 /// more than two a car (a merge's and a send's), and the burst adds no more than [`BURST_MEMORY_MOST_MB`] to the
-/// process's peak memory.
+/// process's peak memory. A car whose lane decoded its log before the car's thread looked merges what the lane read,
+/// with no decode of its own to wait for.
 #[test]
 #[ignore]
 fn a_burst_of_256_cars_logs_stays_within_its_threads_and_decodes() {
@@ -3617,10 +3626,21 @@ fn a_burst_of_256_cars_logs_stays_within_its_threads_and_decodes() {
             s.await.unwrap();
         }
         let sent_ms = began.elapsed().as_millis();
-        while k.engine.live_stats().decodes_waiting < CARS {
-            assert!(began.elapsed() < Duration::from_secs(120), "the decodes did not wait: {:?}", k.engine.live_stats());
+        // (a car whose lane decoded its log before the car's thread looked merges what the lane read and waits for no
+        // decode, `Engine::live_keep_lane_read`: the lanes take no place among these decodes, and in a release build
+        // they may decode a car's log or two of the burst before its thread looks; the decodes waiting are those of
+        // every other car)
+        let unwaited = loop {
+            let s = k.engine.live_stats();
+            let reused = s.logs_reused - before.logs_reused;
+            // (no car takes the lane's read without a wait past here: each car has the one log, and those that wait
+            // look for the lane's read again only once they have a place)
+            if s.decodes_waiting + reused >= CARS {
+                break reused;
+            }
+            assert!(began.elapsed() < Duration::from_secs(120), "the decodes did not wait: {s:?}");
             tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        };
         drop(held);
         // (from here the most decoded at once is the cars' own: the test's places, all let go, are not counted)
         k.engine.live_max_decoding_reset_for_tests();
@@ -3630,8 +3650,10 @@ fn a_burst_of_256_cars_logs_stays_within_its_threads_and_decodes() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let all_ms = released.elapsed().as_millis();
-        // (every car's decode done: a Now may come before its log's decode)
-        while k.engine.live_stats().decode_waits < before.decode_waits + CARS || k.engine.live_stats().decodes_waiting > 0 {
+        // (every car's decode done, but those that took the lane's read unwaited: a Now may come before its log's decode)
+        while k.engine.live_stats().decode_waits + unwaited < before.decode_waits + CARS
+            || k.engine.live_stats().decodes_waiting > 0
+        {
             assert!(released.elapsed() < Duration::from_secs(60), "the decodes never ended: {:?}", k.engine.live_stats());
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -3647,11 +3669,12 @@ fn a_burst_of_256_cars_logs_stays_within_its_threads_and_decodes() {
              the decodes were let go; \
              fast-path threads at most {threads} (started {} in the burst), most of the cars' decoded at once {} (cores              {cores}), \
              decode waits {}, decodes waiting at most \
-             {waiting}; process threads {os_threads_before} before, at most {os_threads} during; peak memory {} MB before, \
+             {waiting}, logs the lanes read first merged {} ({unwaited} with no wait); process threads {os_threads_before} before, at most {os_threads} during; peak memory {} MB before, \
              {} MB after",
             s.threads_started - before.threads_started,
             s.max_decoding,
             s.decode_waits - before.decode_waits,
+            s.logs_reused - before.logs_reused,
             rss_before / 1024,
             rss_after / 1024,
         );
