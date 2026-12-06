@@ -3340,7 +3340,10 @@ fn first_log_after_a_restart_while_stored_history_is_built() {
         let began = Instant::now();
         upload_with(&k, &judge, &name, &bytes).await;
         upload_with(&k, &judge, &format!("{name}.json"), &side).await;
-        let start = T0_MS + N * 60_000;
+        // (the log's own Now, its newest values past the minute's middle: TeslaMate's live data is dated from the
+        // minute's start too, a second apart, so a Now at or past the start alone may be the feeder's, stored and sent
+        // while the log's merge still waits for the held store, its skip of the API's fix not counted yet)
+        let start = T0_MS + N * 60_000 + 30_000;
         // stored
         while now_at(&k, car).is_none_or(|t| t < start) {
             assert!(
