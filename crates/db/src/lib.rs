@@ -12,8 +12,9 @@
 //! - **A lock per car**: different cars are read and written at the same time; one car's writes are one at a time.
 //! - **Nothing is rewritten whole as it grows**: every table is a sealed snapshot plus an append-only journal of
 //!   changes, folded into a new snapshot once the journal is about as big as the state, so a write costs a small
-//!   constant factor of its own size however long the history (a day of a series also once its journal has 256
-//!   entries, so a read of the day replays that many at most).
+//!   constant factor of its own size however long the history. A day of a series is also folded once its journal
+//!   has 256 entries, so a read of the day replays that many at most: a few points written to a big day then also
+//!   cost a 256th of writing the day again.
 //! - **The fleet without opening cars**: the car list and a small summary per car (name, CAN keys, latest Now, last
 //!   activity, counts and totals of distance, energy and charge added) are kept up to date as rows change, in one
 //!   global table, so listing, searching (name or key, any part) and paging (newest activity first, by cursor)
@@ -150,7 +151,7 @@ thread_local! {
 /// A use of a car that holds it this long is logged, with what it was (a long hold keeps every other use waiting).
 const LONG_HOLD: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// What a step of compaction says it is when it holds a car long ([`Db::compact_series_until`]).
+/// What a step of compaction says it is when it holds a car long ([`Db::compact_series_for`]).
 const COMPACTION_HOLD: &str = "a step of storage compaction";
 
 #[cfg(test)]
@@ -300,6 +301,8 @@ pub struct Deleted {
 pub struct Settled {
     pub tables: usize,
     pub days: usize,
+    /// [`Db::settle_for`] stopped at its time with work left: call again.
+    pub more: bool,
 }
 
 /// What a step of [`Db::compact_series`] did.
@@ -826,10 +829,11 @@ impl Db {
         r
     }
 
-    /// How many uses of the car's store wait for it now: long work that takes it again and again (compaction) lets
-    /// them in between its turns, as the store's lock is not fair.
-    pub fn car_store_waiting(&self, car: CarId) -> usize {
-        self.inner.cars.waiting(car)
+    /// Whether a use of the car's store waits for it now, or holds it: long work that takes it again and again
+    /// (compaction) lets them in between its turns, as the store's lock is not fair, and lets a use that holds it go
+    /// on to its next (a sample stored makes a few, one after the other).
+    pub fn car_store_wanted(&self, car: CarId) -> bool {
+        self.inner.cars.wanted(car)
     }
 
     /// Holds the car's store (as a use of it does) while `f` runs (tests: a long write or read of the car).
@@ -1257,16 +1261,35 @@ impl Db {
     /// upload, an import into old days). The days stay files of their own: [`Db::compact_series`] also packs the
     /// months.
     pub fn settle(&self, car: CarId, before_ms: u64) -> Result<Settled> {
+        self.settle_for(car, before_ms, None)
+    }
+
+    /// [`Db::settle`] that ends its step once it has held the car for `turn`, after the day or table it is on, if it
+    /// has done something; then with `more`.
+    pub fn settle_for(&self, car: CarId, before_ms: u64, turn: Option<std::time::Duration>) -> Result<Settled> {
         let what = || format!("{COMPACTION_HOLD} (its days and tables settled)");
         self.with_car_as(car, what, |db, data, dir| {
-            let mut out = Settled {
-                days: db.compact_days(data, dir, before_ms, usize::MAX, false, None)?.days_folded,
-                tables: 0,
-            };
-            out.tables += db.fold_table::<model::Drive>(data, car, dir)?;
-            out.tables += db.fold_table::<model::Charge>(data, car, dir)?;
-            out.tables += db.fold_table::<StateRow>(data, car, dir)?;
-            out.tables += db.fold_table::<UpdateRow>(data, car, dir)?;
+            // (the time counted from when the step has the car)
+            let deadline = turn.map(|t| std::time::Instant::now() + t);
+            let late = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
+            let (days, _) = db.compact_days(data, dir, before_ms, usize::MAX, false, deadline)?;
+            let mut out = Settled { days: days.days_folded, tables: 0, more: days.more };
+            if out.more {
+                return Ok(out);
+            }
+            // each table folded is one piece of work
+            for table in 0..4 {
+                if out.days + out.tables > 0 && late() {
+                    out.more = true;
+                    break;
+                }
+                out.tables += match table {
+                    0 => db.fold_table::<model::Drive>(data, car, dir)?,
+                    1 => db.fold_table::<model::Charge>(data, car, dir)?,
+                    2 => db.fold_table::<StateRow>(data, car, dir)?,
+                    _ => db.fold_table::<UpdateRow>(data, car, dir)?,
+                };
+            }
             Ok(out)
         })
     }
@@ -1281,14 +1304,14 @@ impl Db {
         max_days: usize,
         packing: bool,
         deadline: Option<std::time::Instant>,
-    ) -> Result<SeriesCompacted> {
+    ) -> Result<(SeriesCompacted, Option<segment::Group>)> {
         let ctx = &self.inner.ctx;
         let before = before_ms / DAY_MS * DAY_MS;
         // (a folder that got the small form later: its days are looked at once more)
         let small = ctx.opts.small_columns;
         let meta = data.meta(ctx, dir)?;
         let known = if small { meta.small_before_ms } else { meta.settled_before_ms };
-        let c = segment::compact(ctx, dir, known, before, max_days, packing, deadline)?;
+        let mut c = segment::compact(ctx, dir, known, before, max_days, packing, deadline)?;
         if c.known_cold_before != known {
             let meta = data.meta(ctx, dir)?;
             meta.settled_before_ms = meta.settled_before_ms.max(c.known_cold_before);
@@ -1297,7 +1320,11 @@ impl Db {
             }
             data.save_meta(ctx, dir)?;
         }
-        Ok(SeriesCompacted { days_folded: c.folded, days_packed: c.packed, days_recoded: c.recoded, more: c.more })
+        let group = c.group.take();
+        Ok((
+            SeriesCompacted { days_folded: c.folded, days_packed: c.packed, days_recoded: c.recoded, more: c.more },
+            group,
+        ))
     }
 
     /// A step of compacting a car's time series, losslessly (run it again, with pauses, while it says `more`): at
@@ -1307,22 +1334,34 @@ impl Db {
     /// [`segment`]; a month is packed whole, so a step may go a month past `max_days`). Days of a month not over
     /// stay files of their own. A crash at any point leaves every day readable; the next step carries on.
     pub fn compact_series(&self, car: CarId, before_ms: u64, max_days: usize) -> Result<SeriesCompacted> {
-        self.compact_series_until(car, before_ms, max_days, None)
+        self.compact_series_for(car, before_ms, max_days, None)
     }
 
-    /// [`Db::compact_series`] that also ends its step once `deadline` has passed, after the day (or month's pack, or
-    /// month's days written again) it is on: the car's other uses wait for one step, and a step that has done
-    /// something stops there with `more`. A month packed whole, or packed together ([`segment::pack`]), may still
-    /// go past it.
-    pub fn compact_series_until(
+    /// [`Db::compact_series`] that also ends its step once it has held the car for `turn`, after the day (or month's
+    /// pack, or month's days written again) it is on: the car's other uses wait for one step, and a step that has
+    /// done something stops there with `more`. A month packed whole is one piece of work, and may go past it. A
+    /// month's days packed together are compressed with the car let go (seconds of work): only taking them from
+    /// the pack and writing the pack again hold it.
+    pub fn compact_series_for(
         &self,
         car: CarId,
         before_ms: u64,
         max_days: usize,
-        deadline: Option<std::time::Instant>,
+        turn: Option<std::time::Duration>,
     ) -> Result<SeriesCompacted> {
         let what = || format!("{COMPACTION_HOLD} (at most {max_days} days of its series)");
-        self.with_car_as(car, what, |db, data, dir| db.compact_days(data, dir, before_ms, max_days, true, deadline))
+        let (mut out, group) = self.with_car_as(car, what, |db, data, dir| {
+            // (the time counted from when the step has the car)
+            let deadline = turn.map(|t| std::time::Instant::now() + t);
+            db.compact_days(data, dir, before_ms, max_days, true, deadline)
+        })?;
+        if let Some(mut group) = group {
+            // the car's other uses go on meanwhile; a pack written meanwhile is taken again by the next step
+            group.compress(&self.inner.ctx)?;
+            let what = || format!("{COMPACTION_HOLD} (a month's days packed together written)");
+            out.days_recoded += self.with_car_as(car, what, |db, _, _| group.write(&db.inner.ctx))?;
+        }
+        Ok(out)
     }
 
     /// How many days [`Db::compact_series`] would still fold or pack for a car (0: nothing to do). Cheap: listings
@@ -1472,7 +1511,7 @@ impl Db {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     /// The messages of the events logged on this thread ([`tracing::subscriber::with_default`]).
     struct Caught(Arc<Mutex<Vec<String>>>);
@@ -1538,7 +1577,7 @@ mod tests {
         tracing::subscriber::with_default(Caught(caught.clone()), || {
             let before = day0 + 2 * DAY_MS;
             db.series_pending(car, before).unwrap();
-            db.compact_series_until(car, before, 16, Some(Instant::now())).unwrap();
+            db.compact_series_for(car, before, 16, Some(Duration::ZERO)).unwrap();
             db.settle(car, before).unwrap();
             db.days::<Sample>(car, Source::Live).unwrap();
         });

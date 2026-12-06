@@ -16,7 +16,7 @@
 //!
 //! **Days packed together** (version 2; a pack without any is written as version 1, as ever). A day's columns
 //! compressed by themselves start from nothing each day; a month's days compressed as one stream are a quarter to a
-//! half smaller (measured, docs/plans/storage.md). So [`group_month`] puts runs of neighbouring days together:
+//! half smaller (measured, docs/plans/storage.md). So [`plan_group`] puts runs of neighbouring days together:
 //!
 //! ```text
 //! level 3   the first day of a run: its body is the run's stream, the columns of this day and of the days after it
@@ -28,7 +28,7 @@
 //! A run holds about [`crate::Options::group_bytes`] of columns (2 MiB) at most, so reading one day unpacks at most
 //! that much (a few milliseconds), and the run's other days are kept unpacked with it, since a page reads them next
 //! ([`Opened::unpack`]). A run that loses a day (the day was written again, or emptied) is taken apart by
-//! [`pack_month`]: its other days stand by themselves again until [`group_month`] next passes.
+//! [`pack_month`]: its other days stand by themselves again until the days are next packed together.
 //!
 //! **A day's own snapshot always wins over the pack's entry for it**: a day written again after it was packed gets a
 //! journal (of the generation the pack keeps for it), which folds into a snapshot file of the next generation; the
@@ -801,9 +801,9 @@ pub(crate) fn below(ctx: &Ctx, dir: &Path, month: Month, level: u8) -> Result<us
     Ok(index(ctx, dir, month)?.map_or(0, |i| i.entries.iter().filter(|e| e.level < level).count()))
 }
 
-/// Unpacked bytes of days written again per call of [`recode_month`] or [`group_month`], about (they hold the
-/// car's lock): a second or two of work. A call always finishes the run of days it began, so it may go one run
-/// ([`crate::Options::group_bytes`]) past this.
+/// Unpacked bytes of days written again per call of [`recode_month`] or [`plan_group`], about: a second or two of
+/// work (held under the car's lock by [`recode_month`]; [`Grouping::compress`] holds nothing). A call always
+/// finishes the run of days it began, so it may go one run ([`crate::Options::group_bytes`]) past this.
 const RECODE_PLAIN_MAX: usize = 1 << 20;
 
 /// A pack written again in place of `file`, by the rule of the module docs: sealed to `tmp` and synced, read back
@@ -850,7 +850,7 @@ fn kept_as_it_was(new: &Opened, e: &Entry, old: &Opened, was: &Entry) -> bool {
 
 /// Writes the days of a month's pack that are not yet in the small form again, each by itself (see the module
 /// docs), oldest first, at most `max_days` of them and about [`RECODE_PLAIN_MAX`] bytes, none begun after `deadline`
-/// once one is done. `for_now`: the days are packed together afterwards ([`group_month`]), so they are compressed
+/// once one is done. `for_now`: the days are packed together afterwards ([`plan_group`]), so they are compressed
 /// lightly here. Returns how many it wrote again and whether more are left. Under the car's lock. A pack or a day in
 /// it that doesn't read is reported with the pack's name, and the pack stays as it is.
 pub(crate) fn recode_month<P: Point>(
@@ -929,16 +929,33 @@ struct Grouped<P> {
     points: Option<Vec<P>>,
 }
 
-/// Packs the days of a month's pack that stand by themselves together with their neighbours (see the module docs),
-/// oldest first: runs of days next to each other in the pack, each of about [`crate::Options::group_bytes`] of
-/// columns at most; a day not yet in the small form is encoded small on the way. About [`RECODE_PLAIN_MAX`] bytes a
-/// call. Returns how many days it packed together and whether more are left. Under the car's lock. A pack or a
-/// day in it that doesn't read is reported with the pack's name, and the pack stays as it is.
-pub(crate) fn group_month<P: Point>(ctx: &Ctx, dir: &Path, month: Month) -> Result<(usize, bool)> {
+/// A month's days to be packed together with their neighbours (see the module docs), in three parts so that the
+/// slow one holds nothing: [`plan_group`] takes the runs from the pack, under the car's lock;
+/// [`Grouping::compress`] compresses each run as one stream (hard: seconds for a run in all, by far the most of
+/// the work), with no lock; [`Grouping::write`] writes the pack again with them, under the car's lock again, if
+/// the pack is still what the runs were taken from.
+pub(crate) struct Grouping<P> {
+    file: PathBuf,
+    label: String,
+    month: Month,
+    old: Opened,
+    /// Days of the pack not yet packed together, when the runs were taken.
+    stale: usize,
+    runs: Vec<Vec<Grouped<P>>>,
+    /// Each run's stream, once compressed.
+    streams: Vec<Vec<u8>>,
+}
+
+/// The days of a month's pack that stand by themselves to be packed together with their neighbours, oldest first:
+/// runs of days next to each other in the pack, each of about [`crate::Options::group_bytes`] of columns at most; a
+/// day not yet in the small form is encoded small on the way. About [`RECODE_PLAIN_MAX`] bytes a call. `None`:
+/// nothing to pack together. Under the car's lock (the days are unpacked here, which is quick). A pack or a day
+/// in it that doesn't read is reported with the pack's name.
+pub(crate) fn plan_group<P: Point>(ctx: &Ctx, dir: &Path, month: Month) -> Result<Option<Grouping<P>>> {
     let file = month.file(dir);
     let label = ctx.label(&file);
     remove_if_exists(&with_suffix(&file, ".tmp"))?;
-    let Some(plain) = ctx.read(&file)? else { return Ok((0, false)) };
+    let Some(plain) = ctx.read(&file)? else { return Ok(None) };
     let old = Opened::parse(plain, month, &label)?;
     let entries = &old.index.entries;
     let stale = entries.iter().filter(|e| e.level < LEVEL_GROUP).count();
@@ -982,67 +999,100 @@ pub(crate) fn group_month<P: Point>(ctx: &Ctx, dir: &Path, month: Month) -> Resu
         runs.push(open);
     }
     if runs.is_empty() {
-        return Ok((0, false));
+        return Ok(None);
     }
-    let streams = runs
-        .iter()
+    Ok(Some(Grouping { file, label, month, old, stale, runs, streams: Vec::new() }))
+}
+
+/// Each run's days' columns compressed as one stream.
+fn compress_runs<P>(ctx: &Ctx, runs: &[Vec<Grouped<P>>]) -> Result<Vec<Vec<u8>>> {
+    runs.iter()
         .map(|run| {
             let all: Vec<u8> = run.iter().flat_map(|d| d.plain.iter().copied()).collect();
             codec::compress(&all, ctx.opts.small)
         })
-        .collect::<Result<Vec<_>>>()?;
-    // where each entry of the old pack goes: (run, place in it)
-    let place =
-        |at: usize| runs.iter().enumerate().find_map(|(r, run)| run.iter().position(|d| d.at == at).map(|i| (r, i)));
-    let mut parts: Vec<Part<'_>> = Vec::with_capacity(entries.len());
-    for (at, e) in entries.iter().enumerate() {
-        parts.push(match place(at) {
-            Some((r, 0)) => Part::alone(e.day, e.generation, LEVEL_GROUP, &streams[r]),
-            Some((r, i)) => {
-                let plain = &runs[r][i].plain;
-                Part::member(e.day, e.generation, plain.len() as u64, content_hash(plain))
-            }
-            None if e.level == LEVEL_MEMBER => Part::kept(e, &[]),
-            None => Part::kept(e, old.body(e)?),
-        });
-    }
-    replace_checked(ctx, &file, &label, month, &parts, &|new: &Opened| {
-        let wrong = |day: u64| {
-            let why =
-                format!("{} packed with its neighbours does not read back as it was; the pack was kept", day_name(day));
-            damaged(&label, why)
-        };
-        if new.index.entries.len() != entries.len() {
-            return Err(damaged(&label, "written again, its days are not the ones it had; the pack was kept"));
-        }
-        for (at, (e, was)) in new.index.entries.iter().zip(entries).enumerate() {
-            let ok = match place(at) {
-                // a run is looked at whole at its first day: every day's columns as they went in, and the points
-                // of the days encoded anew, bit for bit
-                Some((r, 0)) => {
-                    let read = new.unpack(e).map_err(|_| wrong(was.day))?;
-                    read.len() == runs[r].len()
-                        && read.iter().zip(&runs[r]).all(|((d, plain), day)| {
-                            let (old_day, points) = (&entries[day.at], &day.points);
-                            (d.day, d.generation) == (old_day.day, old_day.generation)
-                                && *plain == day.plain
-                                && points.as_ref().is_none_or(|points| {
-                                    DayLog::<P>::decode_state(plain)
-                                        .is_ok_and(|read| super::columns::same_points(&read.points, points))
-                                })
-                        })
-                }
-                Some(_) => (e.day, e.generation, e.level) == (was.day, was.generation, LEVEL_MEMBER),
-                None => kept_as_it_was(new, e, &old, was),
-            };
-            if !ok {
-                return Err(wrong(was.day));
-            }
-        }
+        .collect()
+}
+
+impl<P: Point> Grouping<P> {
+    /// Compresses each run as one stream. Needs no lock: it works on what [`plan_group`] took only.
+    pub(crate) fn compress(&mut self, ctx: &Ctx) -> Result<()> {
+        self.streams = compress_runs(ctx, &self.runs)?;
         Ok(())
-    })?;
-    let done: usize = runs.iter().map(Vec::len).sum();
-    Ok((done, done < stale))
+    }
+
+    /// Writes the pack again with the runs packed together (compressed here if [`Grouping::compress`] was not
+    /// called), by the rule of the module docs. Returns how many days it packed together and whether more are left;
+    /// `None` when the pack is no longer what the runs were taken from (written meanwhile): nothing is written, and
+    /// a later pass takes them again. Under the car's lock. A pack that doesn't read back as it was stays as it is.
+    pub(crate) fn write(self, ctx: &Ctx) -> Result<Option<(usize, bool)>> {
+        let Grouping { file, label, month, old, stale, runs, mut streams } = self;
+        if streams.len() != runs.len() {
+            streams = compress_runs(ctx, &runs)?;
+        }
+        remove_if_exists(&with_suffix(&file, ".tmp"))?;
+        // the pack as it is now, which the lock keeps as it is from here on
+        match ctx.read(&file)? {
+            Some(now) if *now == *old.plain => {}
+            _ => return Ok(None),
+        }
+        let entries = &old.index.entries;
+        // where each entry of the old pack goes: (run, place in it)
+        let place = |at: usize| {
+            runs.iter().enumerate().find_map(|(r, run)| run.iter().position(|d| d.at == at).map(|i| (r, i)))
+        };
+        let mut parts: Vec<Part<'_>> = Vec::with_capacity(entries.len());
+        for (at, e) in entries.iter().enumerate() {
+            parts.push(match place(at) {
+                Some((r, 0)) => Part::alone(e.day, e.generation, LEVEL_GROUP, &streams[r]),
+                Some((r, i)) => {
+                    let plain = &runs[r][i].plain;
+                    Part::member(e.day, e.generation, plain.len() as u64, content_hash(plain))
+                }
+                None if e.level == LEVEL_MEMBER => Part::kept(e, &[]),
+                None => Part::kept(e, old.body(e)?),
+            });
+        }
+        replace_checked(ctx, &file, &label, month, &parts, &|new: &Opened| {
+            let wrong = |day: u64| {
+                let why = format!(
+                    "{} packed with its neighbours does not read back as it was; the pack was kept",
+                    day_name(day)
+                );
+                damaged(&label, why)
+            };
+            if new.index.entries.len() != entries.len() {
+                return Err(damaged(&label, "written again, its days are not the ones it had; the pack was kept"));
+            }
+            for (at, (e, was)) in new.index.entries.iter().zip(entries).enumerate() {
+                let ok = match place(at) {
+                    // a run is looked at whole at its first day: every day's columns as they went in, and the
+                    // points of the days encoded anew, bit for bit
+                    Some((r, 0)) => {
+                        let read = new.unpack(e).map_err(|_| wrong(was.day))?;
+                        read.len() == runs[r].len()
+                            && read.iter().zip(&runs[r]).all(|((d, plain), day)| {
+                                let (old_day, points) = (&entries[day.at], &day.points);
+                                (d.day, d.generation) == (old_day.day, old_day.generation)
+                                    && *plain == day.plain
+                                    && points.as_ref().is_none_or(|points| {
+                                        DayLog::<P>::decode_state(plain)
+                                            .is_ok_and(|read| super::columns::same_points(&read.points, points))
+                                    })
+                            })
+                    }
+                    Some(_) => (e.day, e.generation, e.level) == (was.day, was.generation, LEVEL_MEMBER),
+                    None => kept_as_it_was(new, e, &old, was),
+                };
+                if !ok {
+                    return Err(wrong(was.day));
+                }
+            }
+            Ok(())
+        })?;
+        let done: usize = runs.iter().map(Vec::len).sum();
+        Ok(Some((done, done < stale)))
+    }
 }
 
 #[cfg(test)]

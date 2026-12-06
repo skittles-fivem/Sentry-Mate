@@ -107,7 +107,7 @@ pub(crate) struct CarSlot {
     data: Mutex<CarData>,
     weight: AtomicU64,
     /// Uses waiting for the car's lock now: long work that takes it turn after turn (compaction) lets them in
-    /// between its turns ([`crate::Db::car_store_waiting`]), as the lock is not fair.
+    /// between its turns ([`crate::Db::car_store_wanted`]), as the lock is not fair.
     waiting: AtomicUsize,
 }
 
@@ -248,9 +248,12 @@ impl OpenCars {
         self.evict(&mut l, CarId::MAX);
     }
 
-    /// How many uses wait for the car's lock now (0 for a car not open: nobody uses it), without opening it.
-    pub(crate) fn waiting(&self, id: CarId) -> usize {
-        self.lru().map.get(&id).map_or(0, |(s, _)| s.waiting.load(Ordering::SeqCst))
+    /// Whether a use waits for the car's lock now, or holds it (neither for a car not open: nobody uses it),
+    /// without opening it.
+    pub(crate) fn wanted(&self, id: CarId) -> bool {
+        let Some(s) = self.lru().map.get(&id).map(|(s, _)| s.clone()) else { return false };
+        // (a lock taken here is let go at once)
+        s.waiting.load(Ordering::SeqCst) > 0 || matches!(s.data.try_lock(), Err(std::sync::TryLockError::WouldBlock))
     }
 
     pub(crate) fn forget(&self, id: CarId) {

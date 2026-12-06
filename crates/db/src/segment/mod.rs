@@ -821,16 +821,46 @@ pub(crate) struct Compacted {
     pub more: bool,
     /// Every day before this is now known to have nothing in its journal and a cold snapshot (or to be in a pack).
     pub known_cold_before: u64,
+    /// A month's days to pack together, taken from its pack and not yet compressed or written (then `more`): the
+    /// caller compresses them with the car's lock let go and writes them under it again ([`Group`]).
+    pub group: Option<Group>,
+}
+
+/// A month's days to pack together ([`pack::Grouping`]), of either series.
+pub(crate) enum Group {
+    Samples(pack::Grouping<Sample>),
+    Charge(pack::Grouping<ChargePoint>),
+}
+
+impl Group {
+    /// [`pack::Grouping::compress`]: the slow part, needing no lock.
+    pub(crate) fn compress(&mut self, ctx: &Ctx) -> Result<()> {
+        match self {
+            Group::Samples(g) => g.compress(ctx),
+            Group::Charge(g) => g.compress(ctx),
+        }
+    }
+
+    /// [`pack::Grouping::write`], under the car's lock: how many days were packed together (none when the pack was
+    /// written meanwhile).
+    pub(crate) fn write(self, ctx: &Ctx) -> Result<usize> {
+        let done = match self {
+            Group::Samples(g) => g.write(ctx)?,
+            Group::Charge(g) => g.write(ctx)?,
+        };
+        Ok(done.map_or(0, |(n, _)| n))
+    }
 }
 
 /// One pass over every series of a car, at most about `max_days` of work (and, when `packing`, about a second or two
-/// of it: [`FOLD_PLAIN_MAX`], [`pack::group_month`]), oldest first: settles the days that ended
+/// of it: [`FOLD_PLAIN_MAX`], [`pack::recode_month`]), oldest first: settles the days that ended
 /// before `before` (see [`todo`]), then, when `packing` and with all of them settled, packs the months that ended
 /// before it ([`pack::pack_month`]; whole months, so the last one may go past `max_days`), and last writes the
-/// packs' days again that are not yet as small as they go: together with their neighbours ([`pack::group_month`]),
-/// or each in the small form ([`pack::recode_month`], when days are not packed together). Under the car's lock.
-/// Once `deadline` has passed it stops after the day, month's pack or month's days written again it is on, if it
-/// has done something (a month packed, or packed together, is one piece of work, and may go past it).
+/// packs' days again that are not yet as small as they go: each in the small form ([`pack::recode_month`]), and
+/// then together with their neighbours, which it only takes from the pack ([`pack::plan_group`]) and hands back to
+/// be compressed with the lock let go ([`Compacted::group`]). Under the car's lock. Once `deadline` has passed it
+/// stops after the day, month's pack or month's days written again it is on, if it has done something (a month
+/// packed is one piece of work, and may go past it).
 pub(crate) fn compact(
     ctx: &Ctx,
     car_dir: &Path,
@@ -840,7 +870,7 @@ pub(crate) fn compact(
     packing: bool,
     deadline: Option<Instant>,
 ) -> Result<Compacted> {
-    let mut out = Compacted { folded: 0, packed: 0, recoded: 0, more: false, known_cold_before };
+    let mut out = Compacted { folded: 0, packed: 0, recoded: 0, more: false, known_cold_before, group: None };
     // a step always gets somewhere
     let max_days = max_days.max(1);
     let late = || deadline.is_some_and(|d| Instant::now() >= d);
@@ -901,18 +931,26 @@ pub(crate) fn compact(
                 return Ok(out);
             }
             // days not yet in the small form are first written again a few at a time, each by itself (the slow
-            // part: every column tried several ways); packing a month's days together is then one pass over them
+            // part: every column tried several ways); packing a month's days together is then one pass over them,
+            // compressed hard, which the caller does with the lock let go
             let alone = !grouping || pack::below(ctx, &dir, month, LEVEL_SMALL)? > 0;
-            let left = max_days - done;
-            let (recoded, mut more) = match (series.0, alone) {
-                (Series::Samples, true) => pack::recode_month::<Sample>(ctx, &dir, month, left, grouping, deadline)?,
-                (Series::Charge, true) => {
-                    pack::recode_month::<ChargePoint>(ctx, &dir, month, left, grouping, deadline)?
+            if !alone {
+                out.group = match series.0 {
+                    Series::Samples => pack::plan_group::<Sample>(ctx, &dir, month)?.map(Group::Samples),
+                    Series::Charge => pack::plan_group::<ChargePoint>(ctx, &dir, month)?.map(Group::Charge),
+                };
+                if out.group.is_some() {
+                    out.more = true;
+                    return Ok(out);
                 }
-                (Series::Samples, false) => pack::group_month::<Sample>(ctx, &dir, month)?,
-                (Series::Charge, false) => pack::group_month::<ChargePoint>(ctx, &dir, month)?,
+                continue;
+            }
+            let left = max_days - done;
+            let (recoded, mut more) = match series.0 {
+                Series::Samples => pack::recode_month::<Sample>(ctx, &dir, month, left, grouping, deadline)?,
+                Series::Charge => pack::recode_month::<ChargePoint>(ctx, &dir, month, left, grouping, deadline)?,
             };
-            more |= alone && grouping;
+            more |= grouping;
             out.recoded += recoded;
             if more {
                 out.more = true;
