@@ -422,6 +422,9 @@ jobs:
 
   publish:
     needs: [names, tests, clippy, build]
+    # The one branch kept for running the tests by hand (ci-test) publishes
+    # nothing: its runs are checks of a change before it reaches main.
+    if: github.ref != 'refs/heads/ci-test'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # One publish at a time per ref, none cancelled once it runs: the tag step
