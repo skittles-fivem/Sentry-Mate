@@ -32,6 +32,8 @@ pub(crate) struct Journal {
     rec: vault::Records,
     /// Payload bytes of the entries (not the header).
     pub bytes: u64,
+    /// The entries after the header. Opened to add to only ([`Journal::open_for_append`]): its records after the
+    /// header's, which is the same but for an entry longer than a record (counted once per record).
     pub entries: u64,
 }
 
@@ -190,8 +192,12 @@ impl Journal {
         check_tail(path, &label)?;
         let mut rec = ctx.vault.records(path, &label).map_err(|e| Error::from(e).in_file(&label))?;
         let (generation, entries) = parse(rec.as_reader(), &label, header_only)?;
-        let bytes = if header_only { rec.plain_len() } else { entries.iter().map(|e| e.len() as u64).sum() };
-        let journal = Journal { rec, bytes, entries: entries.len() as u64 };
+        // (only the header read: the whole records after it, one per entry but for an entry longer than a record)
+        let (bytes, count) = match header_only {
+            true => (rec.plain_len(), rec.as_reader().count().saturating_sub(1)),
+            false => (entries.iter().map(|e| e.len() as u64).sum(), entries.len() as u64),
+        };
+        let journal = Journal { rec, bytes, entries: count };
         Ok(Some(Opened { journal, generation, entries }))
     }
 

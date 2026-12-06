@@ -109,7 +109,11 @@ waits to be decoded and no rebuild runs: on a thread of its own at the lowest pr
 system's disk scheduler follows), a small unit at a time with a pause twice as long as the unit took, giving way as
 soon as logs arrive. Each unit holds a pass of the data folder's write gate, so an export or a move sees one
 moment. It stops before the server stops or switches its data folder. **Compact now** (Settings: Server and
-access, admins) runs the same pass without the pauses. On the long history a first pass took 62 s at full speed;
+access, admins) runs the same pass without the pauses. Either way the series step holds a car's store about 200 ms
+at most (it stops after the day it is on; a month packed whole, or its days packed together, is one piece and may
+take longer), and after each hold the car's other uses that waited for it (new data stored, a page read) go first,
+for up to 50 ms: the store's lock is not fair, so without that a pass taking it back at once kept them waiting
+seconds. On the long history a first pass took 62 s at full speed;
 a pass with nothing to do takes well under a second.
 
 **The API:** `GET /api/v1/system/storage/detail` (categories, totals, free space, compaction as it is) and

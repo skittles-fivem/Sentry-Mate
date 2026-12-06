@@ -9,7 +9,8 @@
 //!
 //! A write replaces every point of a window. A window that covers whole days writes those days' snapshots
 //! directly; a part of a day is appended to its journal without reading the day (cheap enough to do every minute
-//! for every car), and the journal is folded into the day's snapshot once it is about as big as the snapshot.
+//! for every car), and the journal is folded into the day's snapshot once it is about as big as the snapshot, or
+//! has [`FOLD_ENTRIES`] entries.
 //! Folding while writing uses the warm level and the quick columns; [`crate::Db::settle`] writes finished days in
 //! their smallest form (the small columns of [`columns`], compressed hardest), each read back and compared with the
 //! day bit for bit before it takes the old snapshot's place.
@@ -44,6 +45,7 @@ use pack::{Month, Packs};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 pub const DAY_MS: u64 = 86_400_000;
 
@@ -159,6 +161,10 @@ pub(crate) struct Replace<P> {
     pub points: Vec<P>,
 }
 
+/// A day's journal with this many entries is folded into its snapshot, whatever their size: a live car's day gets
+/// one a minute, and each read of the day replays them all.
+pub(crate) const FOLD_ENTRIES: u64 = 256;
+
 fn check_sorted<P: Point>(points: &[P]) -> Result<()> {
     match points.windows(2).all(|w| w[0].t_ms() < w[1].t_ms()) {
         true => Ok(()),
@@ -225,9 +231,11 @@ impl<P: Point> Logged for DayLog<P> {
         Ok(columns::same_points(&self.points, &other.points))
     }
 
-    fn fold_due(ctx: &Ctx, journal_bytes: u64, _entries: u64, snap_bytes: u64, _snap_plain: u64) -> bool {
-        // the journal is compressed like the snapshot, so compare packed sizes
-        journal_bytes >= snap_bytes.max(ctx.opts.fold_min_bytes)
+    fn fold_due(ctx: &Ctx, journal_bytes: u64, entries: u64, snap_bytes: u64, _snap_plain: u64) -> bool {
+        // the journal is compressed like the snapshot, so compare packed sizes; and a day written by the minute next
+        // to a big snapshot (a whole day imported) is folded by its count of entries, as every read of the day opens
+        // each of them under the car's lock ([`journaled_plain`])
+        journal_bytes >= snap_bytes.max(ctx.opts.fold_min_bytes) || entries >= FOLD_ENTRIES
     }
 }
 
@@ -821,6 +829,8 @@ pub(crate) struct Compacted {
 /// before it ([`pack::pack_month`]; whole months, so the last one may go past `max_days`), and last writes the
 /// packs' days again that are not yet as small as they go: together with their neighbours ([`pack::group_month`]),
 /// or each in the small form ([`pack::recode_month`], when days are not packed together). Under the car's lock.
+/// Once `deadline` has passed it stops after the day, month's pack or month's days written again it is on, if it
+/// has done something (a month packed, or packed together, is one piece of work, and may go past it).
 pub(crate) fn compact(
     ctx: &Ctx,
     car_dir: &Path,
@@ -828,10 +838,12 @@ pub(crate) fn compact(
     before: u64,
     max_days: usize,
     packing: bool,
+    deadline: Option<Instant>,
 ) -> Result<Compacted> {
     let mut out = Compacted { folded: 0, packed: 0, recoded: 0, more: false, known_cold_before };
     // a step always gets somewhere
     let max_days = max_days.max(1);
+    let late = || deadline.is_some_and(|d| Instant::now() >= d);
     let mut fold: Vec<(u64, SeriesOf, Stream)> = Vec::new();
     for (series, stream) in every_series() {
         let t = todo(&dir_of(car_dir, series.0, stream), known_cold_before, before)?;
@@ -841,7 +853,8 @@ pub(crate) fn compact(
     // looking at a snapshot's head is little work next to folding a day, but not none
     let mut folded_bytes = 0;
     for (looked, (day, series, stream)) in fold.into_iter().enumerate() {
-        let long = packing && folded_bytes >= FOLD_PLAIN_MAX;
+        // (a day folded first: a step that only looked would look again next time)
+        let long = (packing && folded_bytes >= FOLD_PLAIN_MAX) || (out.folded > 0 && late());
         if out.folded >= max_days || looked >= max_days.saturating_mul(64) || long {
             out.more = true;
             out.known_cold_before = known_cold_before.max(day * DAY_MS);
@@ -862,7 +875,7 @@ pub(crate) fn compact(
     for (series, stream) in every_series() {
         let dir = dir_of(car_dir, series.0, stream);
         for (month, _) in todo(&dir, out.known_cold_before, before)?.pack {
-            if out.folded + out.packed >= max_days {
+            if out.folded + out.packed >= max_days || (out.folded + out.packed > 0 && late()) {
                 out.more = true;
                 return Ok(out);
             }
@@ -883,17 +896,18 @@ pub(crate) fn compact(
                 continue;
             }
             let done = out.folded + out.packed + out.recoded;
-            if done >= max_days {
+            if done >= max_days || (done > 0 && late()) {
                 out.more = true;
                 return Ok(out);
             }
             // days not yet in the small form are first written again a few at a time, each by itself (the slow
             // part: every column tried several ways); packing a month's days together is then one pass over them
             let alone = !grouping || pack::below(ctx, &dir, month, LEVEL_SMALL)? > 0;
+            let left = max_days - done;
             let (recoded, mut more) = match (series.0, alone) {
-                (Series::Samples, true) => pack::recode_month::<Sample>(ctx, &dir, month, max_days - done, grouping)?,
+                (Series::Samples, true) => pack::recode_month::<Sample>(ctx, &dir, month, left, grouping, deadline)?,
                 (Series::Charge, true) => {
-                    pack::recode_month::<ChargePoint>(ctx, &dir, month, max_days - done, grouping)?
+                    pack::recode_month::<ChargePoint>(ctx, &dir, month, left, grouping, deadline)?
                 }
                 (Series::Samples, false) => pack::group_month::<Sample>(ctx, &dir, month)?,
                 (Series::Charge, false) => pack::group_month::<ChargePoint>(ctx, &dir, month)?,

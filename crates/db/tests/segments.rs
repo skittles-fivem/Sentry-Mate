@@ -128,6 +128,38 @@ fn settling_packs_finished_days_cold_and_keeps_every_point() {
     assert_eq!(t.db.read_points::<Sample>(car, Source::Live, 0, u64::MAX).unwrap(), want);
 }
 
+/// A day written a minute at a time next to a big snapshot (an hour imported whole) never gets near the snapshot's
+/// size in its journal: it is folded by its count of entries, so a read of the day replays 256 of them at most.
+#[test]
+fn a_journal_of_256_entries_is_folded_whatever_its_size() {
+    let mut t = test_db(Options { fold_min_bytes: 1 << 30, ..Options::default() });
+    let car = t.db.create_car(new_car("Model Y", &[])).unwrap().id;
+    let mut want = samples(DAY0, 3600);
+    t.db.write_points(car, Source::Live, DAY0, DAY0 + DAY_MS, &want).unwrap();
+    let dir = t.data.join("db/cars").join(car.to_string()).join("seg/samples.can");
+    let log = dir.join("2026-11-16.log");
+    for k in 0..256u64 {
+        let at = DAY0 + 2 * 3_600_000 + k * 60_000;
+        let minute = samples(at, 1);
+        t.db.write_points(car, Source::Live, at, at + 60_000, &minute).unwrap();
+        want.extend(minute);
+        if k < 255 {
+            assert!(log.exists(), "{} entries are kept in the journal", k + 1);
+        }
+    }
+    assert!(!log.exists(), "the 256th entry folded the journal into the snapshot");
+    assert!(dir.join("2026-11-16.snap").exists());
+    assert_eq!(t.db.read_points::<Sample>(car, Source::Live, 0, u64::MAX).unwrap(), want);
+    // the next minute starts a new journal, kept
+    let at = DAY0 + 20 * 3_600_000;
+    let minute = samples(at, 1);
+    t.db.write_points(car, Source::Live, at, at + 60_000, &minute).unwrap();
+    want.extend(minute);
+    assert!(log.exists());
+    t.reopen(Options::default());
+    assert_eq!(t.db.read_points::<Sample>(car, Source::Live, 0, u64::MAX).unwrap(), want);
+}
+
 #[test]
 fn a_long_range_reads_only_days_that_exist() {
     let t = test_db(Options::default());

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// A car's own small settings on disk (`db/cars/<id>/meta`).
@@ -106,11 +106,31 @@ impl CarData {
 pub(crate) struct CarSlot {
     data: Mutex<CarData>,
     weight: AtomicU64,
+    /// Uses waiting for the car's lock now: long work that takes it turn after turn (compaction) lets them in
+    /// between its turns ([`crate::Db::car_store_waiting`]), as the lock is not fair.
+    waiting: AtomicUsize,
+}
+
+/// Counts a use as waiting for the car's lock while it lives.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl<'a> Waiting<'a> {
+    fn new(n: &'a AtomicUsize) -> Waiting<'a> {
+        n.fetch_add(1, Ordering::SeqCst);
+        Waiting(n)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl CarSlot {
     /// The car's lock. A lock left by a thread that panicked is taken back with the car's memory forgotten.
     pub(crate) fn lock(&self) -> MutexGuard<'_, CarData> {
+        let _waiting = Waiting::new(&self.waiting);
         match self.data.lock() {
             Ok(g) => g,
             Err(p) => {
@@ -123,6 +143,7 @@ impl CarSlot {
 
     /// [`CarSlot::lock`] tried until `until` at most: `None` while another use still holds the car then.
     pub(crate) fn lock_until(&self, until: std::time::Instant) -> Option<MutexGuard<'_, CarData>> {
+        let _waiting = Waiting::new(&self.waiting);
         loop {
             match self.data.try_lock() {
                 Ok(g) => return Some(g),
@@ -184,7 +205,11 @@ impl OpenCars {
                 s.clone()
             }
             None => {
-                let s = Arc::new(CarSlot { data: Mutex::new(CarData::default()), weight: AtomicU64::new(0) });
+                let s = Arc::new(CarSlot {
+                    data: Mutex::new(CarData::default()),
+                    weight: AtomicU64::new(0),
+                    waiting: AtomicUsize::new(0),
+                });
                 l.map.insert(id, (s.clone(), tick));
                 self.opened.fetch_add(1, Ordering::Relaxed);
                 s
@@ -221,6 +246,11 @@ impl OpenCars {
     pub(crate) fn trim(&self) {
         let mut l = self.lru();
         self.evict(&mut l, CarId::MAX);
+    }
+
+    /// How many uses wait for the car's lock now (0 for a car not open: nobody uses it), without opening it.
+    pub(crate) fn waiting(&self, id: CarId) -> usize {
+        self.lru().map.get(&id).map_or(0, |(s, _)| s.waiting.load(Ordering::SeqCst))
     }
 
     pub(crate) fn forget(&self, id: CarId) {

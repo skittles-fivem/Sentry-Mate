@@ -16,7 +16,8 @@
 //! It runs by itself when the server is idle ([`Engine::compact_automatically`]): on a thread of its own at the
 //! lowest priority, one small unit at a time with a pause after each, giving way as soon as logs wait to be decoded.
 //! "Compact now" ([`Engine::compact_start`]) runs the same pass without the pauses. Every unit holds a pass of the
-//! data folder's write gate, so an export's snapshot or a move sees one moment.
+//! data folder's write gate, so an export's snapshot or a move sees one moment. Either way a hold of a car's store
+//! lasts about [`TURN_TIME`] at most, and the car's other uses that waited for it go first after each.
 
 use crate::{Engine, Result, lock, now_ms, records};
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,13 @@ pub const AUTO_EVERY: Duration = Duration::from_secs(6 * 3600);
 pub const AUTO_RETRY: Duration = Duration::from_secs(10 * 60);
 /// Days of a car's series worked on per hold of its lock.
 const DAYS_A_TURN: usize = 16;
+/// A hold of a car's store by the series step ends after the day it is on once it has lasted this long (a month
+/// packed whole, or its days packed together, is one piece and may go past it): the car's other uses, its new data
+/// stored among them, wait for one hold at most.
+const TURN_TIME: Duration = Duration::from_millis(200);
+/// After each hold, uses of the car that waited for it have it first, for this long at most: the store's lock is
+/// not fair, so the pass taking it again at once could keep them waiting turn after turn.
+const GIVE_WAY: Duration = Duration::from_millis(50);
 /// How long a unit waits for the write gate (an export's snapshot holds it for a moment).
 const GATE_WAIT: Duration = Duration::from_secs(30);
 /// The wait for the write gate goes in steps this long, a stop looked at after each: a stop that paused the gate
@@ -409,7 +417,9 @@ impl Engine {
                 let car_before = dir.as_deref().map_or(0, tree_disk);
                 out.before_bytes += car_before;
                 loop {
-                    let done = self.db().compact_series(car, before_ms, DAYS_A_TURN);
+                    let until = Instant::now() + TURN_TIME;
+                    let done = self.db().compact_series_until(car, before_ms, DAYS_A_TURN, Some(until));
+                    self.give_way(car);
                     let done = match done {
                         Ok(d) => d,
                         // a car removed meanwhile
@@ -425,7 +435,9 @@ impl Engine {
                     }
                     if !done.more {
                         // its days are done: the tables' journals folded into their snapshots
-                        match self.db().settle(car, before_ms) {
+                        let settled = self.db().settle(car, before_ms);
+                        self.give_way(car);
+                        match settled {
                             Ok(_) | Err(db::Error::NoSuchCar(_)) => {}
                             Err(e) => return Err(e.into()),
                         }
@@ -478,6 +490,14 @@ impl Engine {
             out.problems.extend(done.problems);
         }
         Ok(out)
+    }
+
+    /// After a hold of a car's store: while other uses of it wait, lets them have it first ([`GIVE_WAY`] at most).
+    fn give_way(&self, car: model::CarId) {
+        let until = Instant::now() + GIVE_WAY;
+        while self.db().car_store_waiting(car) > 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// Adds a step of another part of the server to every pass from now on (the web side's kept uploads).
@@ -776,6 +796,44 @@ mod tests {
         drop(e);
         let e = open(&data, &v);
         assert_eq!(read(&e, car), want2);
+    }
+
+    /// "Compact now" on a car whose store other work uses a little at a time meanwhile (its new data stored, a page
+    /// read): no use waits longer than about one hold of the pass, which lets the waiting uses in after each.
+    #[test]
+    fn a_pass_lets_short_uses_of_the_car_in_between_its_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        // (a month's days packed together are one piece of work, which may go past a hold's time: half a second for
+        // these days, in a test build; packed each by itself here)
+        let opts = db::Options { group_bytes: 0, ..db::Options::default() };
+        let store = ingest::Store::new(data.join("can"), v.clone());
+        let e = Engine::new(db::Db::open(&data, v, opts).unwrap(), store, crate::Options::default());
+        let car = made_up(&e);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (worst, uses) = std::thread::scope(|s| {
+            let pass = s.spawn(|| {
+                let r = e.compact(&|| false, false);
+                done.store(true, Ordering::SeqCst);
+                r
+            });
+            let (mut worst, mut uses) = (Duration::ZERO, 0u32);
+            while !done.load(Ordering::SeqCst) {
+                let t = Instant::now();
+                e.db().days::<Sample>(car, Source::Live).unwrap();
+                worst = worst.max(t.elapsed());
+                uses += 1;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let c = pass.join().unwrap().unwrap();
+            assert!(c.days > 0 && !c.stopped, "{c:?}");
+            (worst, uses)
+        });
+        assert!(uses >= 10, "the pass was over before the uses began: {uses}");
+        assert!(worst < Duration::from_millis(300), "a use of the car waited {worst:?} for the pass");
     }
 
     #[test]

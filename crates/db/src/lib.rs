@@ -12,7 +12,8 @@
 //! - **A lock per car**: different cars are read and written at the same time; one car's writes are one at a time.
 //! - **Nothing is rewritten whole as it grows**: every table is a sealed snapshot plus an append-only journal of
 //!   changes, folded into a new snapshot once the journal is about as big as the state, so a write costs a small
-//!   constant factor of its own size however long the history.
+//!   constant factor of its own size however long the history (a day of a series also once its journal has 256
+//!   entries, so a read of the day replays that many at most).
 //! - **The fleet without opening cars**: the car list and a small summary per car (name, CAN keys, latest Now, last
 //!   activity, counts and totals of distance, energy and charge added) are kept up to date as rows change, in one
 //!   global table, so listing, searching (name or key, any part) and paging (newest activity first, by cursor)
@@ -149,6 +150,23 @@ thread_local! {
 /// A use of a car that holds it this long is logged, with what it was (a long hold keeps every other use waiting).
 const LONG_HOLD: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// What a step of compaction says it is when it holds a car long ([`Db::compact_series_until`]).
+const COMPACTION_HOLD: &str = "a step of storage compaction";
+
+#[cfg(test)]
+thread_local! {
+    /// [`LONG_HOLD`] on this thread (tests: every use logged).
+    static LONG_HOLD_HERE: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
+}
+
+fn long_hold() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(d) = LONG_HOLD_HERE.get() {
+        return d;
+    }
+    LONG_HOLD
+}
+
 /// Runs `f`, every use of a car's store it makes on this thread waiting until `wait` has passed at most for another
 /// use of that car to end: past it the use is refused ([`Error::Busy`]), not waited for. Returns what `f` returned and
 /// whether any use was refused (then `f`'s result says less than a read with no limit would have, whatever it is).
@@ -205,7 +223,7 @@ pub struct Options {
     /// a quarter of the memory free for them, up to this (`db/src/plain.rs`); 0 keeps none.
     pub max_cached_bytes: u64,
     /// A journal is folded into its snapshot once it has at least this many bytes (and about as many as the
-    /// snapshot).
+    /// snapshot), a series day's also once it has 256 entries, whatever their bytes.
     pub fold_min_bytes: u64,
     /// Compression: journal entries, snapshots folded while writing, finished days.
     pub hot: Level,
@@ -801,11 +819,17 @@ impl Db {
         drop(data);
         drop(slot);
         let held = began.elapsed();
-        if held >= LONG_HOLD {
+        if held >= long_hold() {
             tracing::warn!("car {car}: {} held its store for {} ms", what(), held.as_millis());
         }
         self.inner.cars.trim();
         r
+    }
+
+    /// How many uses of the car's store wait for it now: long work that takes it again and again (compaction) lets
+    /// them in between its turns, as the store's lock is not fair.
+    pub fn car_store_waiting(&self, car: CarId) -> usize {
+        self.inner.cars.waiting(car)
     }
 
     /// Holds the car's store (as a use of it does) while `f` runs (tests: a long write or read of the car).
@@ -1233,9 +1257,12 @@ impl Db {
     /// upload, an import into old days). The days stay files of their own: [`Db::compact_series`] also packs the
     /// months.
     pub fn settle(&self, car: CarId, before_ms: u64) -> Result<Settled> {
-        self.with_car(car, |db, data, dir| {
-            let mut out =
-                Settled { days: db.compact_days(data, dir, before_ms, usize::MAX, false)?.days_folded, tables: 0 };
+        let what = || format!("{COMPACTION_HOLD} (its days and tables settled)");
+        self.with_car_as(car, what, |db, data, dir| {
+            let mut out = Settled {
+                days: db.compact_days(data, dir, before_ms, usize::MAX, false, None)?.days_folded,
+                tables: 0,
+            };
             out.tables += db.fold_table::<model::Drive>(data, car, dir)?;
             out.tables += db.fold_table::<model::Charge>(data, car, dir)?;
             out.tables += db.fold_table::<StateRow>(data, car, dir)?;
@@ -1253,6 +1280,7 @@ impl Db {
         before_ms: u64,
         max_days: usize,
         packing: bool,
+        deadline: Option<std::time::Instant>,
     ) -> Result<SeriesCompacted> {
         let ctx = &self.inner.ctx;
         let before = before_ms / DAY_MS * DAY_MS;
@@ -1260,7 +1288,7 @@ impl Db {
         let small = ctx.opts.small_columns;
         let meta = data.meta(ctx, dir)?;
         let known = if small { meta.small_before_ms } else { meta.settled_before_ms };
-        let c = segment::compact(ctx, dir, known, before, max_days, packing)?;
+        let c = segment::compact(ctx, dir, known, before, max_days, packing, deadline)?;
         if c.known_cold_before != known {
             let meta = data.meta(ctx, dir)?;
             meta.settled_before_ms = meta.settled_before_ms.max(c.known_cold_before);
@@ -1279,14 +1307,30 @@ impl Db {
     /// [`segment`]; a month is packed whole, so a step may go a month past `max_days`). Days of a month not over
     /// stay files of their own. A crash at any point leaves every day readable; the next step carries on.
     pub fn compact_series(&self, car: CarId, before_ms: u64, max_days: usize) -> Result<SeriesCompacted> {
-        self.with_car(car, |db, data, dir| db.compact_days(data, dir, before_ms, max_days, true))
+        self.compact_series_until(car, before_ms, max_days, None)
+    }
+
+    /// [`Db::compact_series`] that also ends its step once `deadline` has passed, after the day (or month's pack, or
+    /// month's days written again) it is on: the car's other uses wait for one step, and a step that has done
+    /// something stops there with `more`. A month packed whole, or packed together ([`segment::pack`]), may still
+    /// go past it.
+    pub fn compact_series_until(
+        &self,
+        car: CarId,
+        before_ms: u64,
+        max_days: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<SeriesCompacted> {
+        let what = || format!("{COMPACTION_HOLD} (at most {max_days} days of its series)");
+        self.with_car_as(car, what, |db, data, dir| db.compact_days(data, dir, before_ms, max_days, true, deadline))
     }
 
     /// How many days [`Db::compact_series`] would still fold or pack for a car (0: nothing to do). Cheap: listings
     /// of its series' folders only. A snapshot not yet known to be at the cold level counts, though the pass may
     /// find it is.
     pub fn series_pending(&self, car: CarId, before_ms: u64) -> Result<usize> {
-        self.with_car(car, |db, data, dir| {
+        let what = || format!("{COMPACTION_HOLD} (the days it has to do counted)");
+        self.with_car_as(car, what, |db, data, dir| {
             let ctx = &db.inner.ctx;
             let meta = data.meta(ctx, dir)?;
             let known = if ctx.opts.small_columns { meta.small_before_ms } else { meta.settled_before_ms };
@@ -1421,5 +1465,90 @@ impl Db {
     /// The key/value store for other parts.
     pub fn kv(&self) -> &Kv {
         &self.inner.kv
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// The messages of the events logged on this thread ([`tracing::subscriber::with_default`]).
+    struct Caught(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Caught {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            let mut m = Message(String::new());
+            event.record(&mut m);
+            self.0.lock().unwrap().push(m.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A long hold of a car by compaction says so in the log, where a plain use says only that it was a use.
+    #[test]
+    fn compaction_holding_a_car_long_says_it_is_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let db = Db::open(&data, Arc::new(v), Options::default()).unwrap();
+        let car = db
+            .create_car(Car {
+                id: 0,
+                name: "Made-up Car".into(),
+                vehicle_keys: Vec::new(),
+                preferred_key: None,
+                vin: None,
+                profile_setting: None,
+                time_zone: "UTC".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: 0,
+                inputs: Default::default(),
+            })
+            .unwrap()
+            .id;
+        // a finished day with a journal
+        let day0 = 20_000 * DAY_MS;
+        let pts: Vec<Sample> =
+            (0..60u64).map(|i| Sample { t_ms: day0 + i * 1000, soc: Some(50.0), ..Sample::default() }).collect();
+        db.write_points(car, Source::Live, day0, day0 + 60_000, &pts).unwrap();
+        let caught = Arc::new(Mutex::new(Vec::new()));
+        // every use counts as long here
+        LONG_HOLD_HERE.set(Some(Duration::ZERO));
+        tracing::subscriber::with_default(Caught(caught.clone()), || {
+            let before = day0 + 2 * DAY_MS;
+            db.series_pending(car, before).unwrap();
+            db.compact_series_until(car, before, 16, Some(Instant::now())).unwrap();
+            db.settle(car, before).unwrap();
+            db.days::<Sample>(car, Source::Live).unwrap();
+        });
+        LONG_HOLD_HERE.set(None);
+        let said = caught.lock().unwrap().clone();
+        let held: Vec<&String> = said.iter().filter(|m| m.contains("held its store")).collect();
+        assert_eq!(held.len(), 4, "{said:?}");
+        for m in &held[..3] {
+            assert!(m.starts_with(&format!("car {car}: a step of storage compaction (")), "{m}");
+        }
+        assert!(held[3].starts_with(&format!("car {car}: a use held its store")), "{}", held[3]);
     }
 }

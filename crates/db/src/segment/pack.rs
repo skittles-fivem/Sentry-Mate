@@ -849,16 +849,17 @@ fn kept_as_it_was(new: &Opened, e: &Entry, old: &Opened, was: &Entry) -> bool {
 }
 
 /// Writes the days of a month's pack that are not yet in the small form again, each by itself (see the module
-/// docs), oldest first, at most `max_days` of them and about [`RECODE_PLAIN_MAX`] bytes. `for_now`: the days are
-/// packed together afterwards ([`group_month`]), so they are compressed lightly here. Returns how many it wrote
-/// again and whether more are left. Under the car's lock. A pack or a day in it that doesn't read is reported with
-/// the pack's name, and the pack stays as it is.
+/// docs), oldest first, at most `max_days` of them and about [`RECODE_PLAIN_MAX`] bytes, none begun after `deadline`
+/// once one is done. `for_now`: the days are packed together afterwards ([`group_month`]), so they are compressed
+/// lightly here. Returns how many it wrote again and whether more are left. Under the car's lock. A pack or a day in
+/// it that doesn't read is reported with the pack's name, and the pack stays as it is.
 pub(crate) fn recode_month<P: Point>(
     ctx: &Ctx,
     dir: &Path,
     month: Month,
     max_days: usize,
     for_now: bool,
+    deadline: Option<std::time::Instant>,
 ) -> Result<(usize, bool)> {
     let file = month.file(dir);
     let label = ctx.label(&file);
@@ -870,7 +871,8 @@ pub(crate) fn recode_month<P: Point>(
     let mut again: Vec<(Entry, Vec<P>, Vec<u8>)> = Vec::new();
     let mut unpacked = 0;
     for e in old.index.entries.iter().filter(|e| e.level < LEVEL_SMALL) {
-        if again.len() >= max_days.max(1) || unpacked >= RECODE_PLAIN_MAX {
+        let late = !again.is_empty() && deadline.is_some_and(|d| std::time::Instant::now() >= d);
+        if again.len() >= max_days.max(1) || unpacked >= RECODE_PLAIN_MAX || late {
             break;
         }
         let body = old.body(e)?;
