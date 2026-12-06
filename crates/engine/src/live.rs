@@ -2192,7 +2192,10 @@ mod tests {
     #[test]
     fn the_api_fix_known_follows_the_store_once_its_data_moves() {
         let (_dir, e, car) = kit();
-        let t = crate::now_ms() / 1_000 * 1_000 - 3_600_000;
+        // (noon two days back, whenever the test runs: its day wholly before the cut of the re-dating below, which
+        // moves only what was stored before the moment less the zones' hours, so it moves these fixes at any hour of
+        // the day; an hour back, it moved nothing in the first hours after midnight, the fixes' day not before the cut)
+        let t = crate::now_ms() / 86_400_000 * 86_400_000 - 2 * 86_400_000 + 43_200_000;
         let known = |e: &Engine| e.inner.live.api_fix(car).map(|(s, _)| s.t_ms);
         // (made-up places)
         e.api_store_for_tests(Input::TeslaApi, car, vec![fix(t, 10.0, -30.0)], Vec::new()).unwrap();
