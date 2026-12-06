@@ -111,7 +111,9 @@ answers can come first the same way.
 | `refresh()` | Live data changed (a `rows` event): build the page again off screen, in an invisible box of the view's size, and swap it in whole once it is ready, drawn and its requests are done. The page on screen stays until then, so nothing goes away, shows a skeleton and comes back. While the page on screen is scrolled (and for half a second after) its snap and the swap wait: a new page puts its maps and charts on screen in one task, longer than a frame on a big screen. Asked before the first `ready()`, it waits for it. |
 | `#id` in a link | After the page mounts, the router scrolls to the element with that id in the view (below the top bar): `/cars/c1/charges?…#habits`. Give a section an `id` for links to land on it. |
 
-Live data: `ctx.events('now', (ev) => ...)` gets `now` deltas (`ev.data = { car, now }`, merge field by field);
+Live data: `ctx.events('now', (ev) => ...)` gets `now` deltas (`ev.data = { car, now }`, merge field by field); a
+stream sends a car's Now only with its next change, so a page that shows it reads `/cars/{car}/now` again each time
+the stream opens (`follow()` of `shared/live.js` with `type: 'now'`, as the Overview does);
 `ctx.events('rows', ...)` fires when a drive, charge, parked spell or gap starts or ends (reload the page's lists).
 
 Stillness (the owner's rule, checked by `node ui/tools/check.js --pack instrument --stable`): a page must not jump,

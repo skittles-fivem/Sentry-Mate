@@ -150,6 +150,45 @@ test('initial: the value the page has just read is the first one, not read again
   }
 });
 
+test('the Overview\'s Now: read only as the stream opens again, never while it is down, dropped when the car\'s now came first', async () => {
+  // as pages/car.js follows it: the page has read /now, the stream is open
+  const api = fakeApi('open');
+  const t = fakeTimers();
+  let loads = 0, finish = null;
+  const seen = [];
+  const f = follow(api, {
+    type: 'now', match: (d) => d?.car === 'c1' && !!d.now, timers: t, initial: { soc: 50 }, pollMs: () => null,
+    load: () => { loads++; return new Promise((r) => { finish = r; }); },
+    onValue: (v, how) => { if (how === 'load') seen.push(v.soc); },
+  });
+  await tick();
+  assert.equal(loads, 0, 'the page has just read it');
+  // a server restart: no read while the stream is down, however long
+  api.setState('reconnecting');
+  await t.advance(120000);
+  api.setState('connecting');
+  await t.advance(5000);
+  assert.equal(loads, 0, 'nothing read while the stream is down');
+  // open again: read once, and shown
+  api.setState('open');
+  assert.equal(loads, 1, 'read as the stream opens again');
+  api.fire('now', { car: 'c2', now: { soc: 1 } });
+  finish({ soc: 61 });
+  await tick();
+  assert.deepEqual(seen, [61], 'another car\'s now overtakes nothing');
+  await t.advance(60000);
+  assert.equal(loads, 1, 'never read while the stream is open');
+  // again, with the car's own now (its whole one, the first on a new stream) in before the read: the read is older
+  api.setState('reconnecting');
+  api.setState('open');
+  api.fire('now', { car: 'c1', now: { soc: 70 } });
+  finish({ soc: 65 });
+  await tick();
+  assert.equal(loads, 2);
+  assert.deepEqual(seen, [61], 'a read the car\'s now overtook is dropped');
+  f.stop();
+});
+
 test('status updates while still down keep the planned read', async () => {
   const api = fakeApi('connecting');
   const t = fakeTimers();

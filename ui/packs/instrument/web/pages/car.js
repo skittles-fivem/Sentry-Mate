@@ -1,6 +1,7 @@
 // Car overview (/cars/{car}): what the car is doing now, why it is awake, and the chosen period at a
 // glance (default the last 24 hours). Live values come from GET /cars/{car}/now and then from the live
-// event stream (`now` events, merged field by field); every value carries its own time. A car whose Overview shows
+// event stream (`now` events, merged field by field), with /now read again each time the stream opens (what changed
+// while it was down, a server restart say); every value carries its own time. A car whose Overview shows
 // its CAN Bridge's live stream (`now.live`, an admin's switch) has a pill on the Now: green "Live · 4 s ago" while
 // frames come, amber "Live stream stopped ... · showing Tesla API / logs" after (live-now.js), and each value the
 // stream sent says "Live stream". The period part
@@ -35,6 +36,7 @@ import { wallNowBlock } from './wall-connector-live.js';
 import { bannerWords } from './health-test-words.js';
 import { historyRows, trailDriveId } from './provisional.js';
 import { livePill, liveNote } from './live-now.js';
+import { follow } from '../shared/live.js';
 
 export const id = 'car';
 export const css = true;
@@ -1185,11 +1187,11 @@ export async function mount(ctx) {
   };
   let pend = 0;
   let drawn = 0;
-  ctx.events('now', (ev) => {
-    if (ev.data?.car !== cid || !ev.data.now) return;
+  // `apply` changes the Now held, then it is drawn as a `now` event is
+  const takeNow = (apply) => {
     const plugKey = () => `${val(now.charge?.plugged)}|${now.location?.place?.id ?? ''}|${now.state}`;
     const before = plugKey();
-    merge(now, ev.data.now);
+    apply();
     // plugged in, unplugged or moved: learn the usual start time for the place it is at now
     if (plugKey() !== before && !(scheduleHint && scheduleFor === now.location?.place?.id)) learnSchedule();
     if (pend) return;
@@ -1197,6 +1199,19 @@ export async function mount(ctx) {
     // (once drawn, <html> notes it: data-live-drawn, and data-live-smo-at the newest time of a value read from the
     // car in the Now it drew; a drawing that threw notes nothing)
     pend = setTimeout(() => afterScroll(() => { pend = 0; if (!ctx.alive()) return; drawn = performance.now(); paintHead(); paintInputs(); paintBanner(); paintHealthTest(); paintGauge(); paintPlace(); paintLive(); placeMarker(); learnCold(); const d = document.documentElement.dataset; d.liveSmoAt = String(newestSmoAt(now)); d.liveDrawn = String(Math.round(drawn)); }), Math.max(0, drawn + LIVE_DRAW_MS - performance.now()));
+  };
+  ctx.events('now', (ev) => {
+    if (ev.data?.car !== cid || !ev.data.now) return;
+    takeNow(() => merge(now, ev.data.now));
+  });
+  // a stream sends a car's Now only with its next change (its first one on a stream whole), so what changed while
+  // the stream was down (a server restart, a lost connection) or before it first opened is read from /now once each
+  // time it opens: the read is shown unless a `now` of the car came on the new stream while it was out (that one is
+  // newer). It is merged in as the stream's whole Now is (a copy: the answer read is shared and kept). Never read
+  // while the stream is open, nor every few seconds while it is down.
+  follow(ctx.api, {
+    type: 'now', match: (d) => d?.car === cid && !!d.now, load: () => nowRead(ctx), initial: now, pollMs: () => null,
+    onValue: (v, how) => { if (how === 'load' && v && ctx.alive()) takeNow(() => merge(now, JSON.parse(JSON.stringify(v)))); },
   });
   let rowsT = 0;
   ctx.events('rows', (ev) => {
