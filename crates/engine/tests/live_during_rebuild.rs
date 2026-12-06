@@ -3805,3 +3805,43 @@ fn a_late_log_noted_behind_a_taken_key_s_backlog_leaves_a_charge_the_id_it_had()
         assert_eq!(ds[0].id, had, "the id the charge had, its piece's, made first");
     });
 }
+
+/// A log the live fast path does not read (here it is off; at a busy server, its queue full) goes to the car's lane:
+/// once the lane's merge stored the car's Now, the Now is on the live stream at once, not only after the log's window
+/// is rebuilt (a rebuild of the car running holds that send back to one a second).
+#[test]
+fn a_now_the_lane_stored_is_sent_before_its_window_is_rebuilt() {
+    rt().block_on(async {
+        let k = kit_with(Options { workers: 2, live_now: false, ..Options::default() });
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let mut rx = e.subscribe();
+        // (each log's work in the lane ends 3 s after its merge, before its window's rebuild and that send)
+        e.lane_log_pause_for_tests(3_000);
+        let began = Instant::now();
+        send(&k, minute(N, Minute::Parked)).await;
+        let start = T0_MS + N * 60_000;
+        loop {
+            match rx.try_recv() {
+                Ok(engine::Event::Now { car: c, now, .. }) if c == car && now.at_ms.is_some_and(|t| t >= start) => {
+                    break;
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => {
+                    assert!(
+                        began.elapsed() < Duration::from_millis(2_500),
+                        "the log's Now was not sent before its window's rebuild (stored: {})",
+                        now_at(&k, car).is_some_and(|t| t >= start)
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+        eprintln!("the lane's Now sent {:?} after the log came", began.elapsed());
+        assert!(e.live_stats().sent_by_log >= 1, "{:?}", e.live_stats());
+        assert_eq!(e.live_stats().logs_read, 0, "the fast path read the log");
+        e.lane_log_pause_for_tests(0);
+        e.idle().await;
+    });
+}

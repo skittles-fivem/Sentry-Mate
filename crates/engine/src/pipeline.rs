@@ -891,7 +891,7 @@ impl Engine {
                             }
                             let n = u32::try_from(r.samples.len()).unwrap_or(u32::MAX);
                             let t = Instant::now();
-                            self.note_now_from(car, &r.samples, Input::Smo)?;
+                            self.note_now_from_log(car, &r.samples)?;
                             self.inner.counters.now_us.fetch_add(us(t), Ordering::Relaxed);
                             if !c.inputs.contains(Input::Smo) {
                                 let _record = lock(&self.inner.car_record);
@@ -1093,7 +1093,22 @@ impl Engine {
     /// one read of it a merge may need, the newest fix an API input stored (SMO's position against an API's), is made
     /// with the lock let go, and the merge made again from the start with it.
     pub(crate) fn note_now_from(&self, car: CarId, samples: &[Sample], input: Input) -> Result<()> {
-        self.note_now_with(car, samples, input, false)
+        self.note_now_with(car, samples, input, false).map(drop)
+    }
+
+    /// [`Self::note_now_from`] for a log's newest values (the car's lane, or a worker, working on it): once its merge
+    /// stored the car's Now (not only into a rebuild's day holding it, which a stop drops unwritten), the car's
+    /// sending thread sends it at once ([`Engine::live_send_ask`]), as the live fast path's merge does. Not only after
+    /// the log's window is rebuilt: a rebuild of the car running holds that send back to one a
+    /// [`crate::Options::rebuild_now_gap_ms`], and a log the fast path did not read (its queue full, the log left to
+    /// the pipeline) would reach the page seconds after its Now was stored. Nobody listening (a full rebuild's
+    /// shadow): nothing to send.
+    fn note_now_from_log(&self, car: CarId, samples: &[Sample]) -> Result<()> {
+        if self.note_now_with(car, samples, Input::Smo, false)? && self.inner.events.receiver_count() > 0 {
+            self.inner.live.note_sent_by_log();
+            self.live_send_ask(car);
+        }
+        Ok(())
     }
 
     /// [`Self::note_now_from`] for the live fast path ([`crate::live`]): straight into the stored Now, with when and
@@ -1104,10 +1119,12 @@ impl Engine {
     /// none known, the merge leaves the position as it is (neither SMO's put nor an API's), and the next data or the
     /// pipeline's pass put it.
     pub(crate) fn note_now_live(&self, car: CarId, samples: &[Sample], input: Input) -> Result<()> {
-        self.note_now_with(car, samples, input, true)
+        self.note_now_with(car, samples, input, true).map(drop)
     }
 
-    fn note_now_with(&self, car: CarId, samples: &[Sample], input: Input, live: bool) -> Result<()> {
+    /// The merge into the car's Now: whether it stored the Now ([`Db::set_now`]; `false`: nothing to merge, an older
+    /// log than the Now, or held by a rebuild's day).
+    fn note_now_with(&self, car: CarId, samples: &[Sample], input: Input, live: bool) -> Result<bool> {
         // (an API's fix merged: the newest known, should a merge not be able to read the store's)
         if input != Input::Smo {
             self.inner.live.note_api_fix(car, live_gps::newest_fix_in(samples, input), false);
@@ -1117,8 +1134,8 @@ impl Engine {
             {
                 let l = self.now_lock(car);
                 let _now = lock(&l);
-                if self.note_now_locked(car, samples, input, live, &fix)? {
-                    return Ok(());
+                if let Some(stored) = self.note_now_locked(car, samples, input, live, &fix)? {
+                    return Ok(stored);
                 }
             }
             // (the merge asked for the API's newest fix: read with the Now lock let go, once)
@@ -1139,16 +1156,23 @@ impl Engine {
         }
     }
 
-    /// The merge into the car's Now, under its Now lock: `false` (nothing written) when it needs the API's newest fix
-    /// and `fix` has not read it yet.
-    fn note_now_locked(&self, car: CarId, samples: &[Sample], input: Input, live: bool, fix: &ApiFix) -> Result<bool> {
-        let Some(last) = samples.last() else { return Ok(true) };
+    /// The merge into the car's Now, under its Now lock: `None` (nothing written) when it needs the API's newest fix
+    /// and `fix` has not read it yet, else whether the Now was stored ([`Self::note_now_with`]).
+    fn note_now_locked(
+        &self,
+        car: CarId,
+        samples: &[Sample],
+        input: Input,
+        live: bool,
+        fix: &ApiFix,
+    ) -> Result<Option<bool>> {
+        let Some(last) = samples.last() else { return Ok(Some(false)) };
         let db = &self.inner.db;
         let kept = self.now_kept(car)?;
         let mut from = records::now_from(db, car)?;
         if input == Input::Smo && from.is_empty() && kept.as_ref().is_some_and(|n| n.at_ms > last.t_ms) {
             // SMO alone, and an older log than what is kept
-            return Ok(true);
+            return Ok(Some(false));
         }
         // each value from the newest second that has it, starting from what was kept
         let mut merged = kept.as_ref().map(|n| n.sample.clone()).unwrap_or_default();
@@ -1193,7 +1217,7 @@ impl Engine {
                 (None, _) => Some(None),
                 (Some(_), Some(a)) => Some(Some(a)),
                 (Some(_), None) => match fix {
-                    ApiFix::Unread => return Ok(false),
+                    ApiFix::Unread => return Ok(None),
                     ApiFix::Read(f) => Some((**f).clone()),
                     ApiFix::Busy => None,
                 },
@@ -1202,7 +1226,7 @@ impl Engine {
         };
         if smo_out == Some(true) && !from.contains_key("lat") && merged.lat.is_some() {
             match fix {
-                ApiFix::Unread => return Ok(false),
+                ApiFix::Unread => return Ok(None),
                 ApiFix::Read(api) => live_gps::put_api_position(&mut merged, &mut at, &mut from, (**api).as_ref()),
                 // (never `put_api_position` with no fix: that would take the Now's position away)
                 ApiFix::Busy => {}
@@ -1331,14 +1355,14 @@ impl Engine {
                 if newer {
                     h.insert(car, now);
                 }
-                return Ok(true);
+                return Ok(Some(false));
             }
         }
         let at_ms = now.at_ms;
         db.set_now(now)?;
         // the drive or charge going on, for the Now until the history has it
         self.inner.live.note_activity(car, input, samples, at_ms, now_gear, now_charging, now_doing);
-        Ok(true)
+        Ok(Some(true))
     }
 
     /// Holds the cars' Now worked out from logs in memory (`on`) until [`Engine::now_write_held`] writes them;

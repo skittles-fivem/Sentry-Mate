@@ -285,6 +285,9 @@ pub struct LiveBusy {
 pub struct LiveStats {
     /// Pieces of data the fast path sent on (logs, API samples, values).
     pub sent: u64,
+    /// Logs whose merge into the car's Now the pipeline stored (the car's lane, or a worker) and had sent at once by
+    /// the car's sending thread, not only after the log's window was rebuilt ([`Engine::live_send_ask`]).
+    pub sent_by_log: u64,
     /// Logs read (decoded) by the fast path, and those it left to the pipeline (older than the car's Now, a newer
     /// one of the same key came first, the car unknown yet).
     pub logs_read: u64,
@@ -588,6 +591,10 @@ impl Live {
     /// A merge could not read the API's newest fix ([`LiveStats::fix_skipped`]).
     pub(crate) fn note_fix_skipped(&self) {
         lock(&self.stats).fix_skipped += 1;
+    }
+
+    pub(crate) fn note_sent_by_log(&self) {
+        lock(&self.stats).sent_by_log += 1;
     }
 
     /// The newest fix an API input sent for the car as known here ([`Live::api_fix`]).
