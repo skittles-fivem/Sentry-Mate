@@ -1024,6 +1024,15 @@ mod tests {
             let _ = unpause_rx.recv();
             drop(pause);
         });
+        // the step let go only once the pause keeps new writers out (as the server's stop's pause does before it
+        // waits for the unit): let go sooner, the step's next turn could take the gate before the pause began, and
+        // its turn rightly say go on (a writer of another handle, as the pause's own, waits once it is so)
+        let probe = gate::Gate::open(&data).unwrap();
+        let t = Instant::now();
+        while probe.try_enter().unwrap().is_some() {
+            assert!(t.elapsed() < Duration::from_secs(10), "the pause never kept new writers out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         go.send(()).unwrap();
         paused.recv_timeout(Duration::from_secs(10)).expect("the gate never paused");
         // the step's next turn now waits for the paused gate
