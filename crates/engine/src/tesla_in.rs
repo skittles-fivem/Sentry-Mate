@@ -371,6 +371,10 @@ pub(crate) struct Told {
     data: std::collections::VecDeque<ApiData>,
     /// A [`Work::ApiData`] for the car is queued and has not taken `data` yet.
     data_queued: bool,
+    /// The [`Work::ApiData`] that last took `data` (its own number, [`DATA_TAKERS`]; 0: none yet). One that let
+    /// live work in between two batches has them again only when no other took them meanwhile: else the other
+    /// stores them (or will, once it has the car back), and the two never hand the car back and forth.
+    data_taker: u64,
     /// Per input, the values beside the samples waiting, oldest first, a [`Work::ApiMeta`] queued for each
     /// ([`wait_values`]).
     meta: std::collections::HashMap<Input, Vec<tesla::ApiMeta>>,
@@ -418,7 +422,12 @@ pub(crate) fn wait_values<T>(
     false
 }
 
+/// Numbers the [`Work::ApiData`] items as they take a car's data ([`Told::data_taker`]).
+static DATA_TAKERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 impl Told {
+    /// (`data_taker` alone does not keep the entry: one gone while batches given back waited was taken from, so a
+    /// work item back from letting live work in that finds no entry ends, as when another took them)
     fn is_empty(&self) -> bool {
         self.data.is_empty() && !self.data_queued && self.meta.is_empty() && self.off_can.is_empty()
     }
@@ -672,19 +681,21 @@ impl Engine {
     /// ([`STOPPED_HERE`](crate::STOPPED_HERE)): a stop never waits for a held car's whole backlog. Between two
     /// batches, live work waiting for the car's lock has it first ([`Engine::let_live_in`]): the batches not stored
     /// yet go back in front of what came since, so whichever work has the car next stores them first. When another
-    /// of these work items for the car is queued then (data came since), it stores them and this one ends there: the
-    /// two never hand the car back and forth a batch at a time.
+    /// of these work items for the car is queued then (data came since), or took them while this one waited for the
+    /// car again, it stores them and this one ends there: the two never hand the car back and forth a batch at a
+    /// time.
     pub(crate) fn work_api_data(&self, car: CarId) -> Result<()> {
         let mut first_err = None;
         let mut stored = false;
         {
+            let me = DATA_TAKERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let l = self.car_lock(car);
             let mut held = self.lock_live(car, &l);
-            let take = |t: &mut Told| {
+            let mut waiting = self.take_api_told(car, |t| {
                 t.data_queued = false;
+                t.data_taker = me;
                 std::mem::take(&mut t.data)
-            };
-            let mut waiting = self.take_api_told(car, take);
+            });
             // batches stored, in all and since the car's lock was last taken
             let (mut i, mut this_hold) = (0, 0);
             while let Some(ApiData { input, samples, facts }) = waiting.pop_front() {
@@ -698,10 +709,13 @@ impl Engine {
                 // (one batch at least per hold, so live work waiting all along never keeps these from being stored)
                 if this_hold > 0 && self.live_waiting(car) {
                     waiting.push_front(ApiData { input, samples, facts });
+                    // (this one is still the last to have taken them: another takes only with the car's lock, and
+                    // the entry may have gone once this one took them all)
                     let next_takes_them = self.take_api_told(car, |t| {
                         while let Some(d) = waiting.pop_back() {
                             t.data.push_front(d);
                         }
+                        t.data_taker = me;
                         t.data_queued
                     });
                     drop(held);
@@ -710,7 +724,14 @@ impl Engine {
                     }
                     self.let_live_in(car);
                     held = self.lock_live(car, &l);
-                    waiting = self.take_api_told(car, take);
+                    // (the batches are this one's again only when no other work item took them meanwhile or is
+                    // queued to: `data_queued` stays as it is, true until that one has taken them)
+                    let Some(again) = self.take_api_told(car, |t| {
+                        (!t.data_queued && t.data_taker == me).then(|| std::mem::take(&mut t.data))
+                    }) else {
+                        break;
+                    };
+                    waiting = again;
                     this_hold = 0;
                     continue;
                 }
@@ -1393,6 +1414,71 @@ mod api_order_tests {
         let mut want = vec![std::thread::current().id()];
         want.extend(std::iter::repeat_n(other, n as usize));
         assert_eq!(*lock(&by), want, "one batch here, the rest by the next work item");
+        assert_eq!(stored(&e, car, Input::TeslaApi, t, t + 2 * (n + 1) * 1000), batches_stored(t, n + 1));
+        assert!(lock(&e.inner.api_told).is_empty(), "nothing left waiting");
+    }
+
+    /// Data that comes while the car's work lets live work in between two batches sends another work item, which
+    /// waits for the car beside the first one back from letting it in: whichever of the two has the car first, they
+    /// do not hand the backlog back and forth a batch at a time. The first stored one batch; the other stores the
+    /// rest, in the order they came.
+    #[test]
+    fn two_work_items_of_a_car_never_hand_its_backlog_back_and_forth() {
+        let (_dir, e, car) = kit();
+        let t = 1_800_000_000_000;
+        let n = 8;
+        for i in 0..n {
+            e.feed_points(Input::TeslaApi, car, batch(t, i), Vec::new());
+        }
+        let by = Arc::new(Mutex::new(Vec::<std::thread::ThreadId>::new()));
+        // (whether the live work came, and its thread, which gives the other work item's)
+        let live = Arc::new(Mutex::new((false, None)));
+        {
+            let (by, live) = (by.clone(), live.clone());
+            *lock(&e.inner.live.api_stored_hook) = Some(Arc::new(move |e: &Engine, car: CarId, put: bool| {
+                if !put {
+                    return;
+                }
+                lock(&by).push(std::thread::current().id());
+                let mut live = lock(&live);
+                if std::mem::replace(&mut live.0, true) {
+                    return;
+                }
+                // live work for the car, waiting for it from the first batch on: once it has the car, a batch more
+                // comes, and it lets the car go once the work item that batch sends waits for it beside the first
+                let e2 = e.clone();
+                live.1 = Some(std::thread::spawn(move || {
+                    let l = e2.car_lock(car);
+                    let held = e2.lock_live(car, &l);
+                    e2.feed_points(Input::TeslaApi, car, batch(t, n), Vec::new());
+                    let e3 = e2.clone();
+                    let other = std::thread::spawn(move || {
+                        e3.work_api_data(car).unwrap();
+                        std::thread::current().id()
+                    });
+                    let w = lock(&e2.inner.car_waiting).get(&car).cloned().unwrap();
+                    let t0 = std::time::Instant::now();
+                    while w.waiting.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                        assert!(t0.elapsed() < std::time::Duration::from_secs(10), "the two never both waited");
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    drop(held);
+                    other
+                }));
+                let t0 = std::time::Instant::now();
+                while !e.live_waiting(car) {
+                    assert!(t0.elapsed() < std::time::Duration::from_secs(10), "the live work never waited");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }));
+        }
+        e.work_api_data(car).unwrap();
+        // (the lock let go before the joins: the other work item's batches call the hook too)
+        let live = lock(&live).1.take().unwrap();
+        let other = live.join().unwrap().join().unwrap();
+        let mut want = vec![std::thread::current().id()];
+        want.extend(std::iter::repeat_n(other, n as usize));
+        assert_eq!(*lock(&by), want, "one batch here, the rest by the other work item");
         assert_eq!(stored(&e, car, Input::TeslaApi, t, t + 2 * (n + 1) * 1000), batches_stored(t, n + 1));
         assert!(lock(&e.inner.api_told).is_empty(), "nothing left waiting");
     }
