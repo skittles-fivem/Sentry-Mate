@@ -385,6 +385,76 @@ async fn when(c: &Chaos, name: &str, when: &str) {
     with(&c.s, |sh| sh.end(id, &o));
 }
 
+/// How long an import's call that got no answer (the server down: a restart the chaos made) is sent again.
+const IMPORT_DOWN_MAX: Duration = Duration::from_secs(180);
+
+/// An import's call sent until it gets an answer, within [`IMPORT_DOWN_MAX`] (or the run stopping).
+async fn answered(
+    w: &Web,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    stop: &mut Stop,
+) -> Result<crate::http::Resp, String> {
+    let t0 = std::time::Instant::now();
+    loop {
+        match w.call(method, path, body, Duration::from_secs(300)).await {
+            Ok(r) => return Ok(r),
+            Err(e) => {
+                if t0.elapsed() > IMPORT_DOWN_MAX || nap(stop, Duration::from_millis(500)).await {
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+/// A checked import's cars matched (TeslaMate, TeslaFi) and the import started. `Err`: a call that got no answer;
+/// `Ok(Err)`: an answer that ends the action (its outcome).
+async fn start_checked(
+    w: &Web,
+    name: &str,
+    id: &str,
+    car: &str,
+    start: &Value,
+    stop: &mut Stop,
+) -> Result<Result<(), String>, String> {
+    // every imported car into the car this action picked: its history merged under the live one
+    if name != "import_can" {
+        let cars = answered(w, "GET", &format!("/api/v1/imports/{id}/cars"), None, stop).await?;
+        if !cars.ok() {
+            return Ok(Err(outcome(&cars)));
+        }
+        let items: Vec<Value> = cars.json()["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(1)
+            .map(|x| json!({ "tm_car": x["tm_car"], "match": car }))
+            .collect();
+        let body = json!({ "items": items });
+        let r = answered(w, "PUT", &format!("/api/v1/imports/{id}/cars"), Some(&body), stop).await?;
+        if !r.ok() {
+            return Ok(Err(outcome(&r)));
+        }
+    }
+    let r = answered(w, "POST", &format!("/api/v1/imports/{id}/start"), Some(start), stop).await?;
+    if r.ok() {
+        return Ok(Ok(()));
+    }
+    // (a start sent again after a restart lost the first one's answer finds the import started)
+    let now = answered(w, "GET", &format!("/api/v1/imports/{id}"), None, stop).await?;
+    if now.ok() && matches!(now.json()["status"].as_str(), Some("importing" | "done")) {
+        return Ok(Ok(()));
+    }
+    Ok(Err(outcome(&r)))
+}
+
+/// An import this action gave up on deleted, so the server's one import slot is free for the next.
+async fn forget_import(w: &Web, id: &str, stop: &mut Stop) {
+    let _ = answered(w, "DELETE", &format!("/api/v1/imports/{id}"), None, stop).await;
+}
+
 async fn import(c: &Chaos, name: &str, car: &str, _rng: &mut Rng, stop: &mut Stop) -> Result<String, String> {
     let w = &*c.web;
     // a new seed every time, the data ending now (over the live day and the history the cars have)
@@ -444,28 +514,22 @@ async fn import(c: &Chaos, name: &str, car: &str, _rng: &mut Rng, stop: &mut Sto
     };
     let ready = setup::wait_import(w, &id, &["ready"], Duration::from_secs(1800), stop, None).await;
     if let Err(e) = ready {
-        let _ = w.call("DELETE", &format!("/api/v1/imports/{id}"), None, Duration::from_secs(60)).await;
+        forget_import(w, &id, stop).await;
         return Err(format!("failed:check {}", e.chars().take(120).collect::<String>()));
     }
-    // every imported car into the car this action picked: its history merged under the live one
-    if name != "import_can" {
-        let cars = w.get(&format!("/api/v1/imports/{id}/cars")).await?.json();
-        let items: Vec<Value> = cars["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .take(1)
-            .map(|x| json!({ "tm_car": x["tm_car"], "match": car }))
-            .collect();
-        let r = w.send("PUT", &format!("/api/v1/imports/{id}/cars"), json!({ "items": items })).await?;
-        if !r.ok() {
-            let _ = w.call("DELETE", &format!("/api/v1/imports/{id}"), None, Duration::from_secs(60)).await;
-            return Ok(outcome(&r));
+    // From here the server holds this import's one slot, so a failure deletes the job (a job left ready would hold
+    // the slot for 2 h and every later import would be refused), and a call that got no answer (a restart the chaos
+    // made) is sent again once the server is back.
+    match start_checked(w, name, &id, car, &start, stop).await {
+        Ok(Ok(())) => {}
+        Ok(Err(answered)) => {
+            forget_import(w, &id, stop).await;
+            return Ok(answered);
         }
-    }
-    let r = w.send("POST", &format!("/api/v1/imports/{id}/start"), start.clone()).await?;
-    if !r.ok() {
-        return Ok(outcome(&r));
+        Err(e) => {
+            forget_import(w, &id, stop).await;
+            return Err(format!("failed:no answer {}", e.chars().take(120).collect::<String>()));
+        }
     }
     let done = match setup::wait_import(w, &id, &["done"], Duration::from_secs(3000), stop, Some(&start)).await {
         Ok(_) => Ok("ok".into()),

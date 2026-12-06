@@ -46,7 +46,17 @@ pub async fn upload_import(web: &Web, files: &[(String, PathBuf)], stop: &Stop) 
         sizes.push(json!({ "name": name, "bytes_total": n }));
     }
     let body = if files.len() == 1 { sizes.first().cloned().unwrap_or(Value::Null) } else { json!({ "files": sizes }) };
-    let made = expect(&web.send("POST", "/api/v1/imports", body).await?, "making the import")?;
+    // (a refused connection sent nothing: the server is down for a restart, so it is asked again once it is back)
+    let t0 = std::time::Instant::now();
+    let mut sent = web.send("POST", "/api/v1/imports", body.clone()).await;
+    while let Err(e) = &sent
+        && e.contains("Connection refused")
+        && t0.elapsed() < Duration::from_secs(180)
+        && !crate::util::nap(&mut stop.clone(), Duration::from_millis(500)).await
+    {
+        sent = web.send("POST", "/api/v1/imports", body.clone()).await;
+    }
+    let made = expect(&sent?, "making the import")?;
     let id = made["id"].as_str().ok_or("the import has no id")?.to_string();
     let chunk = made["chunk_max_bytes"].as_u64().unwrap_or(900_000).clamp(64 * 1024, 4 << 20) as usize;
     for (i, (_, path)) in files.iter().enumerate() {
