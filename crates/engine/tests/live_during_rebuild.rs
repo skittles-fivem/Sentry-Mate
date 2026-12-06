@@ -3585,3 +3585,223 @@ fn a_burst_of_256_cars_logs_stays_within_its_threads_and_decodes() {
         k.engine.idle().await;
     });
 }
+
+/// A key taken from the car with days of logs (one drive a day for a week and more): their windows are noted and
+/// built a piece at a time (each taking a while, the car held), and after the first piece the car's other key sends a
+/// new log a couple of hours after the taken key's last (the backlog waiting there until the new log's hold is over,
+/// whatever the machine's pace). The new log's window starts in the taken key's last day, still noted,
+/// whose window starts in the day before's, and so on over the whole backlog: the lane's hold of the new log reaches
+/// over noted windows only as far as a slice (a day and its guard) and builds that, never the backlog in one go, nor
+/// a window grown over all of it left to the backlog's slices (the new log's history waiting for the whole backlog),
+/// and the new log's Now comes at once. Told by the data the windows built under the lane's hold of the new log held,
+/// not by time.
+#[test]
+fn a_new_log_beside_a_taken_key_s_backlog_of_days_builds_no_more_than_a_slice_under_its_hold() {
+    /// The days of logs of the key taken.
+    const KEY_DAYS: u64 = 8;
+    /// The most data the windows built under the lane's hold of the new log may hold: a slice of a day and its guard.
+    const HOLD_DATA_MOST_MS: u64 = 2 * DAY_MS;
+    /// How long each noted piece of the backlog takes, the car held.
+    const PIECE_MS: u64 = 300;
+    rt().block_on(async {
+        let k = kit();
+        // (the taken key's days: a drive a day, then parked)
+        for d in 1..=KEY_DAYS {
+            for (m, what) in [(0, Minute::Drive), (1, Minute::Drive), (2, Minute::Parked)] {
+                send(&k, minute(d * 1_440 + m, what)).await;
+            }
+        }
+        k.engine.idle().await;
+        let car = the_car(&k);
+        // (the other key's first log, before all of them)
+        second_key(&k, car, &[0]).await;
+        let e = k.engine.clone();
+        e.window_data_keep_for_tests(true);
+        e.noted_spans_pause_for_tests(PIECE_MS);
+        // (the backlog's first piece built, the car let go: the backlog waits there until the new log's hold is over,
+        // so the hold meets it between two pieces whatever the machine's pace, its last days still noted)
+        let (at_piece, go) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        e.noted_piece_hook_for_tests(Some(Arc::new({
+            let (at_piece, go) = (at_piece.clone(), go.clone());
+            move |_| {
+                if !at_piece.swap(true, Ordering::SeqCst) {
+                    let waited = Instant::now();
+                    while !go.load(Ordering::SeqCst) && waited.elapsed() < Duration::from_secs(60) {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
+        })));
+        let held = Arc::new(AtomicBool::new(false));
+        e.lane_hold_hook_for_tests(Some(Arc::new({
+            let held = held.clone();
+            move |_| held.store(true, Ordering::SeqCst)
+        })));
+        let taking = tokio::task::spawn_blocking({
+            let e = e.clone();
+            move || e.unassign_key(KEY)
+        });
+        let began = Instant::now();
+        while !at_piece.load(Ordering::SeqCst) {
+            assert!(began.elapsed() < Duration::from_secs(60), "the taken key's windows were never built");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!noted_left(&k, car).0.is_empty(), "the backlog was built before the new log came");
+        let i = KEY_DAYS * 1_440 + 120;
+        let sent = Instant::now();
+        let name = send(&k, minute_of(KEY_B, VIN, i, Minute::Parked)).await;
+        let start = T0_MS + i * 60_000;
+        while now_at(&k, car).is_none_or(|t| t < start) {
+            assert!(sent.elapsed() <= Duration::from_secs(10), "the new log's Now never came");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let now_took = sent.elapsed();
+        while !decoded_names(&e, car).contains(&name) || !held.load(Ordering::SeqCst) {
+            assert!(sent.elapsed() < Duration::from_secs(60), "the new log was never worked on");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let backlog_left = !noted_left(&k, car).0.is_empty();
+        e.lane_hold_hook_for_tests(None);
+        e.noted_piece_hook_for_tests(None);
+        go.store(true, Ordering::SeqCst);
+        taking.await.unwrap().unwrap();
+        e.noted_spans_pause_for_tests(0);
+        e.idle().await;
+        while e.rebuild_pending(car) {
+            assert!(began.elapsed() < Duration::from_secs(120), "windows left noted");
+            e.idle().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+        let holds = e.window_data_held_for_tests(car);
+        let new_log = holds.iter().filter(|(w, _)| w.contains("its new logs")).map(|h| h.1).max();
+        eprintln!(
+            "the new log's Now after {now_took:?}; backlog left when it was worked on: {backlog_left}; most data built \
+             under the lane's hold of the new log: {:?} days; the holds that built windows: {holds:?}",
+            new_log.map(|ms| ms as f64 / DAY_MS as f64)
+        );
+        assert!(backlog_left, "the backlog was done before the new log was worked on: nothing told");
+        assert!(now_took <= NOW_WITHIN, "the new log's Now took {now_took:?}");
+        let new_log = new_log.expect("the lane's hold of the new log built no window");
+        assert!(
+            new_log <= HOLD_DATA_MOST_MS,
+            "the lane's hold of the new log built windows of {:.2} days of data",
+            new_log as f64 / DAY_MS as f64
+        );
+        let (dirty, dropped, keys) = noted_left(&k, car);
+        assert!(dirty.is_empty() && !dropped && !keys, "left to do: {dirty:?}, samples {dropped}, keys {keys}");
+        assert_eq!(drives_and_charges(&k, car).0, 0, "the taken key's drives are still in the history");
+    });
+}
+
+/// The car's charges (stored), in order.
+fn stored_charges(k: &Kit, car: u32) -> Vec<model::Charge> {
+    let q = db::Query::between(0, u64::MAX).limit(500);
+    let mut ds = k.db.list::<model::Charge>(car, &q).unwrap().items;
+    ds.sort_by_key(|d| d.start_ms);
+    ds
+}
+
+/// Whether the car's windows noted to rebuild hold the time `t` (ms).
+fn noted_at(k: &Kit, car: u32, t: u64) -> bool {
+    noted_left(k, car).0.iter().any(|&(x, y)| x <= t && t <= y)
+}
+
+/// A charge made from its second and third minutes (01:30 of the ninth day after T0's, made up); then a key taken from
+/// the car with a backlog of days (parked at noon each day, the last on the eighth), its windows noted and built a
+/// piece at a time (each taking a while, the car held), and meanwhile the charge's first minute (01:29) comes late,
+/// its hold's rebuild failing, so its window stays noted; then a log of 18:30 the eighth day, worked on in a hold of
+/// its own. Its window runs from the end of the taken key's last day (noon) to the charge's stored start, and holds
+/// the late log's data: built alone, it would cut the charge there, and the late log's window would join the pieces
+/// under the new piece's id. The taken key's last day is noted ahead of the late log, its window reaching back a day
+/// (too long for the hold): passed over, never keeping the late log out, the late log's window is built with it, and
+/// the charge keeps the id it had.
+#[test]
+fn a_late_log_noted_behind_a_taken_key_s_backlog_leaves_a_charge_the_id_it_had() {
+    /// A day, in minutes from [`T0_MS`].
+    const DAY_MIN: u64 = 1_440;
+    /// The days of the key taken, each a parked log at noon.
+    const KEY_DAYS: u64 = 8;
+    /// How long each noted piece of the backlog takes, the car held.
+    const PIECE_MS: u64 = 1_500;
+    rt().block_on(async {
+        let k = kit();
+        send(&k, minute(0, Minute::Parked)).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let days: Vec<u64> = (1..=KEY_DAYS).map(|d| d * DAY_MIN + 720).collect();
+        second_key(&k, car, &days).await;
+        // (the car's own key: parked at 18:29 and 19:04 the last day)
+        for i in [KEY_DAYS * DAY_MIN + 1_109, KEY_DAYS * DAY_MIN + 1_144] {
+            send(&k, minute(i, Minute::Parked)).await;
+        }
+        k.engine.idle().await;
+        // (the charge's piece: its second and third minutes)
+        let second = (KEY_DAYS + 1) * DAY_MIN + 90;
+        for i in [second, second + 1] {
+            send(&k, minute(i, Minute::Charging)).await;
+            k.engine.idle().await;
+        }
+        let ds = stored_charges(&k, car);
+        assert_eq!(ds.len(), 1, "the charge's piece: {ds:?}");
+        let had = ds[0].id;
+
+        let e = k.engine.clone();
+        e.noted_spans_pause_for_tests(PIECE_MS);
+        let before = e.noted_spans_for_tests();
+        let taking = tokio::task::spawn_blocking({
+            let e = e.clone();
+            move || e.unassign_key(KEY_B)
+        });
+        let began = Instant::now();
+        while e.noted_spans_for_tests() == before {
+            assert!(began.elapsed() < Duration::from_secs(60), "the taken key's windows were never built");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let last_day = T0_MS + days[days.len() - 1] * 60_000 + 30_000;
+        assert!(noted_at(&k, car, last_day), "the taken key's last day was built before the late log came");
+        // (the charge's first minute, late: its hold's rebuild fails, its window left noted)
+        let failures = e.stats().failures;
+        e.lane_rebuild_fail_once_for_tests();
+        send(&k, minute(second - 1, Minute::Charging)).await;
+        while e.stats().failures == failures {
+            assert!(began.elapsed() < Duration::from_secs(60), "the late log's hold never failed");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // (the hold of the log of 18:30: what is noted as it ends, its windows rebuilt)
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hook: engine::CarHook = {
+            let (seen, db) = (seen.clone(), k.db.clone());
+            Arc::new(move |c: u32| {
+                let kv = db.kv();
+                let dirty = kv.get("engine", &format!("car/{c}/dirty")).unwrap();
+                let dirty: Vec<(u64, u64)> = dirty.map(|b| serde_json::from_slice(&b).unwrap()).unwrap_or_default();
+                seen.lock().unwrap().push(dirty.iter().any(|&(x, y)| x <= last_day && last_day <= y));
+            })
+        };
+        e.lane_hold_hook_for_tests(Some(hook));
+        let name = send(&k, minute(KEY_DAYS * DAY_MIN + 1_110, Minute::Parked)).await;
+        while seen.lock().unwrap().is_empty() {
+            assert!(began.elapsed() < Duration::from_secs(60), "the log of 18:30 was never worked on");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        e.lane_hold_hook_for_tests(None);
+        assert!(decoded_names(&e, car).contains(&name), "the hold was the log of 18:30's");
+        assert!(seen.lock().unwrap()[0], "the taken key's last day was built before the log of 18:30's hold");
+        taking.await.unwrap().unwrap();
+        e.noted_spans_pause_for_tests(0);
+        e.idle().await;
+        while e.rebuild_pending(car) {
+            assert!(began.elapsed() < Duration::from_secs(120), "windows left noted");
+            e.idle().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(e.stats().failures, failures + 1, "{:?}", e.stats().last_error);
+        let (dirty, dropped, keys) = noted_left(&k, car);
+        assert!(dirty.is_empty() && !dropped && !keys, "left to do: {dirty:?}, samples {dropped}, keys {keys}");
+        let ds = stored_charges(&k, car);
+        assert_eq!(ds.len(), 1, "one charge: {ds:?}");
+        assert!(ds[0].start_ms < T0_MS + second * 60_000, "the late minute is in it: {ds:?}");
+        assert_eq!(ds[0].id, had, "the id the charge had, its piece's, made first");
+    });
+}

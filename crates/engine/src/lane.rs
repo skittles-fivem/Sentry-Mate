@@ -6,7 +6,7 @@
 //! own logs waiting, and every other car's go on. One thread per car with logs waiting drains them: once it has the
 //! car's lock (taken as live work: a long job of the car steps aside for it, [`crate::CarHold::should_yield`]) it
 //! works on all the car's queued logs it can within [`crate::LOCK_BUDGET`], in the order they came, then rebuilds
-//! the windows they change once ([`Engine::rebuild_span_if_short`], joined where they meet) and the pages hear of it
+//! the windows they change once ([`Engine::rebuild_spans`], joined where they meet) and the pages hear of it
 //! (`Event::Rows`). A log the live fast path read is not decoded again ([`crate::live::Live::take_reading`]).
 //!
 //! Logs a CAN import stores (`bulk`) wait behind the car's live ones: the lane takes its live logs first, and bulk
@@ -1081,10 +1081,12 @@ impl Engine {
         }
     }
 
-    /// The windows the lane's logs (`spans`, as each noted it dirty) change, rebuilt once, joined where they meet;
-    /// then the logs' notes crossed off. A window longer than a slice ([`Engine::rebuild_span_if_short`]) keeps its
-    /// logs' notes: the lane's next turns build it in slices, its new logs and the car's live work let in between
-    /// them, never held up for all of it under this hold.
+    /// The windows the lane's logs (`spans`, as each noted it dirty) change, all worked out first and those that
+    /// overlap built as one, each reaching over the windows of other logs noted dirty whose data lies in it as far as
+    /// it stays short ([`Engine::rebuild_spans`]); then the logs' notes crossed off. A window longer than a slice, or
+    /// one that a noted span reaching on past its end would make longer, keeps its logs' notes: the lane's next turns
+    /// build it in slices (with that span), its new logs and the car's live work let in between them, never held up
+    /// for all of it under this hold, nor built alone and cut where that span's data reaches on.
     fn lane_rebuild(&self, car: CarId, spans: &[(u64, u64)]) -> Result<()> {
         let db = &self.inner.db;
         // (tests: a rebuild that fails once, as a damaged record would)
@@ -1092,12 +1094,7 @@ impl Engine {
             return Err(Error::Other(format!("a test's failure rebuilding the windows of car {car}'s lane")));
         }
         let mut meta = records::meta(db, car)?;
-        let mut long = Vec::new();
-        for (a, b) in join_spans(spans.to_vec()) {
-            if !self.rebuild_span_if_short(car, &mut meta, a, b)?.1 {
-                long.push((a, b));
-            }
-        }
+        let long = self.rebuild_spans(car, &mut meta, &join_spans(spans.to_vec()))?;
         let mut dirty = records::dirty(db, car)?;
         for s in spans {
             if long.iter().any(|&(a, b)| a <= s.0 && s.1 <= b) {

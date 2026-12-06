@@ -1774,8 +1774,29 @@ fn smo_parked_the_day_before() -> Log {
 /// with the day before's); how that hold ends is `ends`'s. The kit (started again for [`HoldEnds::Stopped`]) and the
 /// car.
 async fn a_late_log_after_a_piece(kit: Kit, piece: &Log, late: &Log, older: bool, ends: HoldEnds) -> (Kit, u32) {
+    let older = older.then(smo_parked_the_day_before);
+    let (kit, car, _) = a_late_log_after_a_piece_with(kit, &[], piece, late, older.as_ref(), ends).await;
+    (kit, car)
+}
+
+/// [`a_late_log_after_a_piece`], the logs `before` worked on first, and `older` the log that waits while `piece` is
+/// worked on. Also how many pieces of noted windows ([`Engine::noted_spans_for_tests`]: windows left to the lane's
+/// slices) were built once `late` came (none counted after a stop).
+async fn a_late_log_after_a_piece_with(
+    kit: Kit,
+    before: &[Log],
+    piece: &Log,
+    late: &Log,
+    older: Option<&Log>,
+    ends: HoldEnds,
+) -> (Kit, u32, u64) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let k = &kit;
+    for log in before {
+        send_log(k, log).await;
+    }
+    k.engine.idle().await;
+    let base = k.engine.stats().logs_decoded;
     k.engine.lane_order_keep_for_tests(true);
     let (at_second, go) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
     let (at, gone) = (at_second.clone(), go.clone());
@@ -1791,14 +1812,13 @@ async fn a_late_log_after_a_piece(kit: Kit, piece: &Log, late: &Log, older: bool
     })));
     k.engine.lane_log_pause_for_tests(1500);
     send_smo(k, 0, Trip { a: 0, b: 0 }).await;
-    decoded_at_least(k, 1).await;
+    decoded_at_least(k, base + 1).await;
     send_log(k, piece).await;
-    decoded_at_least(k, 2).await;
-    if older {
-        let older = smo_parked_the_day_before();
-        send_log(k, &older).await;
+    decoded_at_least(k, base + 2).await;
+    if let Some(older) = older {
+        send_log(k, older).await;
         handed_to_the_lane(k, &older.0).await;
-        assert_eq!(k.engine.stats().logs_decoded, 2, "the day before's log came while the lane worked on the piece");
+        assert_eq!(k.engine.stats().logs_decoded, base + 2, "the older log came while the lane worked on the piece");
     }
     for _ in 0..6000 {
         if at_second.load(Ordering::SeqCst) {
@@ -1815,10 +1835,11 @@ async fn a_late_log_after_a_piece(kit: Kit, piece: &Log, late: &Log, older: bool
     if ends == HoldEnds::Failed {
         k.engine.lane_rebuild_fail_once_for_tests();
     }
+    let pieces = k.engine.noted_spans_for_tests();
     go.store(true, Ordering::SeqCst);
-    let decoded = if older { 4 } else { 3 };
+    let decoded = base + if older.is_some() { 4 } else { 3 };
     let car = k.db.car_for_key(KEY).unwrap().unwrap();
-    let kit = if ends == HoldEnds::Stopped {
+    let (kit, pieces) = if ends == HoldEnds::Stopped {
         decoded_at_least(k, decoded).await;
         k.engine.lane_hold_hook_for_tests(None);
         k.engine.stopping();
@@ -1826,15 +1847,16 @@ async fn a_late_log_after_a_piece(kit: Kit, piece: &Log, late: &Log, older: bool
         let kit = restarted(kit);
         kit.engine.idle().await;
         assert!(kit.engine.noted_spans_for_tests() > 0, "the stop left the hold's windows to the next start's look");
-        kit
+        (kit, 0)
     } else {
         k.engine.idle().await;
         k.engine.lane_hold_hook_for_tests(None);
         assert_eq!(k.engine.stats().logs_decoded, decoded);
-        kit
+        let pieces = k.engine.noted_spans_for_tests() - pieces;
+        (kit, pieces)
     };
     assert_eq!(kit.engine.unsettled_for_tests(car).unwrap(), vec![], "no row waits for a log");
-    (kit, car)
+    (kit, car, pieces)
 }
 
 /// How the hold that works on the late log ends ([`a_late_log_after_a_piece`]).
@@ -1921,6 +1943,92 @@ fn a_late_log_worked_beside_an_older_waiting_one_leaves_a_charge_the_id_it_had_a
         let (car, id) = a_charge_and_a_late_log(true, HoldEnds::Stopped).await;
         let piece = (u64::from(car) << 32) | ((T0 + 65 * 60_000) / 1000 + 1);
         assert_eq!(id, piece.to_string(), "the 01:05 piece's id, made first");
+    });
+}
+
+/// SMO's log of the minute from `start` (ms), the car parked, charging (`to_full_min` minutes to full) or not, closed
+/// as `closed` says; named by its time.
+fn smo_minute_at(start: u64, to_full_min: Option<f64>, closed: &str) -> Log {
+    let mut log = String::from("# canbridge v1 app=test\n");
+    for k in 0..600u64 {
+        let t = start + 10 + k * 100;
+        log += &frame(t, &[("DI_gear", 1.0)]);
+        log += &frame(t + 1, &[("DI_vehicleSpeed", 0.0)]);
+        match to_full_min {
+            Some(m) => {
+                log += &frame(
+                    t + 2,
+                    &[("BattVoltage132", 400.0), ("SmoothBattCurrent132", -25.0), ("ChargeHoursRemaining132", m)],
+                );
+            }
+            None => log += &frame(t + 2, &[("BattVoltage132", 400.0), ("SmoothBattCurrent132", 0.5)]),
+        }
+        log += &frame(t + 3, &[("BMS_uiChargeStatus", if to_full_min.is_some() { 3.0 } else { 0.0 })]);
+        if k % 10 == 0 {
+            log += &frame(t + 5, &[("SOCUI292", 60.0)]);
+            log += &frame(t + 5, &[("UI_Range", 300.0)]);
+            log += &frame(t + 6, &[("GPSLatitude04F", LAT), ("GPSLongitude04F", LON), ("GPSAccuracy04F", 5.0)]);
+        }
+    }
+    let at = chrono::DateTime::from_timestamp_millis(start as i64).unwrap();
+    let name = format!("{KEY}_{}Z_{}.log.xz", at.format("%Y%m%dT%H%M%S"), (start - T0) / 60_000 + 1_000);
+    let mut xz = Vec::new();
+    lzma_rs::xz_compress(&mut log.as_bytes(), &mut xz).unwrap();
+    let side = serde_json::json!({
+        "format": "canbridge-candump-xz/1",
+        "start_wall_ms": start,
+        "end_wall_ms": start + 60_000,
+        "closed_because": closed,
+    });
+    (name, xz, serde_json::to_vec(&side).unwrap())
+}
+
+/// The time `h`:`m` of the day `d` after T0's (ms).
+fn at_hm(d: u64, h: u64, m: u64) -> u64 {
+    T0 + d * 86_400_000 + (h * 60 + m) * 60_000
+}
+
+/// A charge at a night's end (made up): the car parked at 09:00 and 18:29 the first day (its log of 18:30 waiting
+/// while the charge is made), again at 19:04, then a night with no log until the charge's log of 01:30, which makes a
+/// piece of it while the log of 18:30 waits; the log of 01:29, the charge's start, comes late and is worked on in one
+/// hold with the one of 18:30 ([`a_late_log_after_a_piece_with`]). The window of 18:30 runs from 09:01 to the
+/// charge's stored start, and holds the late log; with `later`, a log at 16:00 the next day, so the late log's window
+/// runs on to it, and the two windows together hold more than a slice and its guard (31 h): the hold leaves them to
+/// the lane's slices. The car, the charge's id, and how many noted pieces were built once the late log came.
+async fn a_charge_at_a_nights_end_and_a_late_log(later: bool) -> (u32, String, u64) {
+    let mut before = vec![
+        smo_minute_at(at_hm(0, 9, 0), None, "rotate"),
+        smo_minute_at(at_hm(0, 18, 29), None, "rotate"),
+        smo_minute_at(at_hm(0, 19, 4), None, "rotate"),
+    ];
+    if later {
+        before.push(smo_minute_at(at_hm(1, 16, 0), None, "rotate"));
+    }
+    let older = smo_minute_at(at_hm(0, 18, 30), None, "rotate");
+    let piece = smo_minute_at(at_hm(1, 1, 30), Some(300.0), "rotate");
+    let late = smo_minute_at(at_hm(1, 1, 29), Some(300.0), "rotate");
+    let (k, car, pieces) =
+        a_late_log_after_a_piece_with(kit(), &before, &piece, &late, Some(&older), HoldEnds::Rebuilt).await;
+    let cs = query::charges::car_charges(&k.engine, car, &Default::default(), &Paging::default()).unwrap().items;
+    assert_eq!(cs.len(), 1, "one charge: {cs:#?}");
+    assert!(cs[0].start_ms < at_hm(1, 1, 30), "the log of 01:29 is in it: {cs:#?}");
+    (car, cs[0].id.to_string(), pieces)
+}
+
+/// [`a_charge_at_a_nights_end_and_a_late_log`]: with data on to 16:00 the next day, the window of the log of 18:30 and
+/// the late log's together are longer than a slice, built by the lane's slices as one, never the window of 18:30 alone
+/// (which ends at the charge's stored start and would cut the charge there, the late log's window then joining the
+/// pieces under the new piece's id): the charge keeps the id it had, as with less data around (the two windows short
+/// together, built under the hold).
+#[test]
+fn a_late_log_whose_window_and_an_older_one_s_are_long_together_leaves_a_charge_the_id_it_had() {
+    rt().block_on(async {
+        let (car, long, pieces) = a_charge_at_a_nights_end_and_a_late_log(true).await;
+        assert!(pieces > 0, "the hold left the long window to the lane's slices");
+        let (_, short, _) = a_charge_at_a_nights_end_and_a_late_log(false).await;
+        assert_eq!(long, short, "the id the charge has with less data around");
+        let piece = (u64::from(car) << 32) | (at_hm(1, 1, 30) / 1000 + 1);
+        assert_eq!(long, piece.to_string(), "the 01:30 piece's id, made first");
     });
 }
 
