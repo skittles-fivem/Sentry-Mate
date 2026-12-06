@@ -1108,15 +1108,16 @@ impl Engine {
     }
 
     /// [`Self::note_now_from`] for a log's newest values (the car's lane, or a worker, working on it): once its merge
-    /// stored the car's Now (not only into a rebuild's day holding it, which a stop drops unwritten) and moved it on
-    /// to the log, the car's newest, the car's sending thread sends it at once ([`Engine::live_send_ask`]), as the
-    /// live fast path's merge does. Not only after the log's window is rebuilt: a rebuild of the car running holds
-    /// that send back to one a [`crate::Options::rebuild_now_gap_ms`], and a log the fast path did not read (its queue
-    /// full, the log left to the pipeline) would reach the page seconds after its Now was stored. A log no newer than
-    /// the Now (a backlog's, or one the fast path merged and sent already) that still filled a value in leaves that
-    /// to its window's send, held back as ever while a rebuild runs: a backlog worked through never sends a Now a
-    /// log, and a log the fast path sent is not sent twice. Nobody listening (a full rebuild's shadow): nothing to
-    /// send.
+    /// stored the car's Now (not only into a rebuild's day holding it, which a stop drops unwritten) and the log is
+    /// newer than every value SMO's logs put in the Now before (SMO's newest; not the Now's own second, which an API
+    /// input's newer values move on past each log), the car's sending thread sends it at once
+    /// ([`Engine::live_send_ask`]), as the live fast path's merge does. Not only after the log's window is rebuilt: a
+    /// rebuild of the car running holds that send back to one a [`crate::Options::rebuild_now_gap_ms`], and a log the
+    /// fast path did not read (its queue full, the log left to the pipeline) would reach the page seconds after its
+    /// Now was stored. A log no newer than SMO's newest in the Now (a backlog's older than a log merged already, or
+    /// one the fast path merged and sent already) that still filled a value in leaves that to its window's send, held
+    /// back as ever while a rebuild runs: a log the fast path sent is not sent twice. Nobody listening (a full
+    /// rebuild's shadow): nothing to send.
     pub(crate) fn note_now_from_log(&self, car: CarId, samples: &[Sample]) -> Result<()> {
         let merged = self.note_now_with(car, samples, Input::Smo, false)?;
         if merged.changed && merged.newest && self.inner.events.receiver_count() > 0 {
@@ -1198,6 +1199,16 @@ impl Engine {
         if kept.is_none() {
             from.clear();
         }
+        // (the newest second SMO's logs put a value of the Now in, before this merge: the values no API input sent
+        // ([`overlay`] notes only theirs); with none noted and SMO alone, the Now's own second. Not the Now's: an API
+        // input (TeslaMate local stamping each value with its own now, the Tesla API polled every half minute) moves
+        // that on past each SMO log as it comes, which would never be newer)
+        let smo_newest = at
+            .iter()
+            .filter(|(f, _)| !from.contains_key(*f))
+            .map(|(_, &t)| t)
+            .max()
+            .or_else(|| kept.as_ref().filter(|_| from.is_empty()).map(|n| n.at_ms));
         // (the API's newest fix not read, long work holding the car's store: the newest one an API sent as known here
         // ([`crate::live::Live::api_fix`]), else the Now's own position where an API sent it, as after a restart with
         // the car's API history stored before: SMO's position judged against it, the Now's map never left frozen for
@@ -1262,8 +1273,8 @@ impl Engine {
             }
         }
         let at_ms = kept.as_ref().map_or(last.t_ms, |n| n.at_ms.max(last.t_ms));
-        // (the Now moved on to these samples: the car's newest)
-        let newest = kept.as_ref().is_none_or(|n| n.at_ms < last.t_ms);
+        // (these samples are newer than all SMO's logs put in the Now before: SMO's newest)
+        let newest = smo_newest.is_none_or(|t| t < last.t_ms);
         merged.t_ms = at_ms;
         // driving by the gear; by the speed only with no gear known and no charge going on (a car in P, or plugged in
         // and charging, that shows a km/h or two stands still). A P or a charge older than the speed by more than
@@ -3673,7 +3684,9 @@ struct NowMerged {
     /// What is stored of the Now changed (the Now, [`Db::set_now`], or when and from where its values came); `false`:
     /// nothing to merge, nothing changed, or held by a rebuild's day.
     changed: bool,
-    /// The Now moved on to the merged samples: their newest second is newer than the Now's (or there was none).
+    /// The merged samples are SMO's newest: their newest second is newer than every value SMO's logs put in the Now
+    /// before (with none noted and SMO alone, than the Now's second; or there was no Now). Not the Now's own second,
+    /// which an API input's newer values move on.
     newest: bool,
 }
 

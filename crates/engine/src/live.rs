@@ -367,7 +367,7 @@ pub struct LiveStats {
     /// Pieces of data the fast path sent on (logs, API samples, values).
     pub sent: u64,
     /// Logs whose merge into the car's Now by the pipeline (the car's lane, or a worker) changed what is stored and
-    /// moved the Now on to them, sent at once by the car's sending thread, not only after the log's window was rebuilt
+    /// that are newer than every value SMO's logs put in the Now before, sent at once by the car's sending thread, not only after the log's window was rebuilt
     /// ([`Engine::live_send_ask`]).
     pub sent_by_log: u64,
     /// Logs read (decoded) by the fast path, and those it left to the pipeline (older than the car's Now, a newer

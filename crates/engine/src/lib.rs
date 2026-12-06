@@ -2644,9 +2644,10 @@ mod now_again_tests {
         assert_eq!(query::now::now_view(&e, car).unwrap().state, "parked");
     }
 
-    /// A log the car's lane merges has the car's sending thread send the Now at once only when the Now moves on to
-    /// it: an older log (a backlog's) or one of the same second (the fast path merged it first) that still fills a
-    /// value in leaves its Now to its window's send, which a rebuild of the car holds to one a second.
+    /// A log the car's lane merges has the car's sending thread send the Now at once only when it is newer than all
+    /// SMO's logs put in the Now: an older log (a backlog's) or one of the same second (the fast path merged it first)
+    /// that still fills a value in leaves its Now to its window's send, which a rebuild of the car holds to one a
+    /// second. An API input's newer values (TeslaMate local stamping its own now) don't hold a newer log back.
     #[test]
     fn the_lanes_send_at_once_is_only_for_a_log_newer_than_the_now() {
         let (e, car, _rt, _dir) = engine();
@@ -2674,6 +2675,17 @@ mod now_again_tests {
         // the next log: at once
         e.note_now_from_log(car, &[still(t0 + 60_000)]).unwrap();
         assert_eq!(sent(), 2, "a newer log's Now goes at once");
+        // an API's value newer than the next log (the Now's second past it): the log, SMO's newest, still goes at once
+        let api = model::Sample { t_ms: t0 + 100_000, outside_temp_c: Some(13.0), ..model::Sample::default() };
+        e.note_now_from(car, &[api], model::Input::TeslaApi).unwrap();
+        e.note_now_from_log(car, &[still(t0 + 90_000)]).unwrap();
+        let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+        assert_eq!(n.at_ms, t0 + 100_000, "{n:?}");
+        assert_eq!(sent(), 3, "a log newer than SMO's in the Now goes at once, an API's newer value or not");
+        // and the same log again (the fast path merged it first): not sent twice
+        let same = model::Sample { t_ms: t0 + 90_000, odometer_km: Some(12_346.0), ..model::Sample::default() };
+        e.note_now_from_log(car, &[same]).unwrap();
+        assert_eq!(sent(), 3, "a log of SMO's newest second waits for its window's send");
     }
 
     /// SMO says P, TeslaFi says P a minute before its 30 km/h: the P holds the car still whichever of TeslaFi's two
