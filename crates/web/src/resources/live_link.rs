@@ -19,9 +19,10 @@
 //!
 //! What a car streams is kept in memory only ([`engine::live_can`]): never stored. The Stream Deck reads it while the
 //! car's stream is on, and the car's Overview shows it over the stored Now while its switch is on
-//! ([`engine::query::now::shown_view`]). A stream that ends and may not come again (turned off, its upload token
-//! revoked, the car gone or sold) lets the car's view go at once ([`engine::Engine::live_can_close`]); one the bridge
-//! opens again (its time ran out, the connection dropped) keeps it.
+//! ([`engine::query::now::shown_view`]). A stream that ends because the car's stream is turned off lets the car's view
+//! go at once ([`engine::Engine::live_can_close`]). One that ends otherwise keeps it, and the view's freshness decides:
+//! the bridge opens the next (its time ran out, the connection dropped), or its upload token or car reads as revoked or
+//! gone, as they also read when a token file or the db could not be read for a moment.
 
 use crate::ctx::{Admin, Viewer};
 use crate::{ApiError, ApiResult, AppState, JsonBody, ids};
@@ -622,10 +623,10 @@ impl LiveSink for Sink {
     }
 
     fn ended(&self, id: &str, why: &str) {
-        // (a stream that may not come again, turned off, its token revoked or its car gone, lets the car's live view go
-        // now, so the Stream Deck is not LIVE for its last frames; one the bridge opens again keeps it, and the view's
-        // freshness decides)
-        if !ingest::live::ended_for_good(why) {
+        // (a stream turned off lets the car's live view go now, so the Stream Deck is not LIVE for its last frames; one
+        // that ended otherwise keeps it, and the view's freshness decides: a revoked token or a car gone reads the same
+        // as a token file or the db not read for a moment, which must not drop the car's view and its held state)
+        if !ingest::live::turned_off(why) {
             return;
         }
         let Some(app) = self.app.upgrade() else { return };

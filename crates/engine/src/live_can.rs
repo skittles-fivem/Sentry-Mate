@@ -4,8 +4,8 @@
 //!
 //! Kept in memory only, never written anywhere: no sample, no Now, no log, no record is made of it (the car's logs,
 //! uploaded as before, are its history). A server restart forgets it, and a value no frame repeated for
-//! [`timeline::SampleParams::hold_ms`] is gone from it, as from a log's second. A car whose stream ended and may not
-//! come again (turned off, its upload token revoked, the car gone) is let go at once ([`Engine::live_can_close`]).
+//! [`timeline::SampleParams::hold_ms`] is gone from it, as from a log's second. A car whose live stream is turned off
+//! is let go at once ([`Engine::live_can_close`]).
 //!
 //! The values are made by the same table and rules a log's samples are ([`timeline::SampleBuilder`]); the bridge is
 //! asked only for the messages the live values are read from ([`timeline::live_message_ids`]: none carries a
@@ -250,7 +250,7 @@ impl Engine {
         })
     }
 
-    /// A car's live stream ended and may not come again (turned off, its upload token revoked, the car gone or sold):
+    /// A car's live stream was turned off:
     /// its live view is let go now, not once its newest frame is old, and the view's listeners are told the car, so
     /// the Stream Deck shows the Now again at once. Its frames are not read until a stream opens it again
     /// ([`Engine::live_can_open`]). Memory only; quick.

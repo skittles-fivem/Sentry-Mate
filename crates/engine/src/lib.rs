@@ -205,8 +205,8 @@ pub struct Options {
     /// The Stream Deck shows a car's live values over its Now while a frame arrived in the last this long (ms): the
     /// feed goes quiet for seconds at a time while it still streams (the bridge opens its stream again every few
     /// minutes, mobile data stalls, a value is sent only when it changes, the car wakes or falls asleep), and a
-    /// shorter window had the deck's LIVE come and go. A feed that may not come again (turned off, its token revoked,
-    /// the car gone) is let go at once ([`Engine::live_can_close`]), not after this.
+    /// shorter window had the deck's LIVE come and go. A feed turned off is let go at once
+    /// ([`Engine::live_can_close`]), not after this.
     pub live_deck_fresh_ms: u64,
 }
 

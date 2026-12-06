@@ -176,7 +176,7 @@ async fn an_upload_tokens_stream_ends_at_its_next_frames_once_its_cars_stream_is
     assert_eq!(fake.frames.lock().unwrap().len(), 1, "nothing after it was turned off");
     assert_eq!(t.up.live_streams(), 0);
     assert_eq!(fake.told_ended(), ended_for("live_off"), "the sink told: it may not come again");
-    assert!(ingest::live::ended_for_good("live_off"));
+    assert!(ingest::live::turned_off("live_off"));
 }
 
 #[tokio::test]
@@ -217,7 +217,7 @@ async fn its_frames_reach_the_sink_as_they_come_and_nothing_is_stored() {
     assert_eq!(files(&t2.data), before, "a live stream stores nothing");
     // (the bridge's own end: it opens the next)
     assert_eq!(fake.told_ended(), ended_for("done"));
-    assert!(!ingest::live::ended_for_good("done"));
+    assert!(!ingest::live::turned_off("done"));
 }
 
 #[tokio::test]
@@ -248,5 +248,6 @@ async fn an_upload_tokens_stream_ends_once_the_token_is_revoked_while_its_car_st
     assert_eq!(fake.frames.lock().unwrap().len(), 1, "nothing after it was revoked");
     assert_eq!(t.up.live_streams(), 0);
     assert_eq!(fake.told_ended(), ended_for("bad_token"));
-    assert!(ingest::live::ended_for_good("bad_token"));
+    // (not as turned off: a token file not read for a moment ends a stream so too)
+    assert!(!ingest::live::turned_off("bad_token") && !ingest::live::turned_off("no_car"));
 }

@@ -25,7 +25,7 @@
 //! While a car's live feed streams ([`super::live_link`]), its values are put over the Now by the Now's own rules
 //! ([`engine::query::now::with_live`], for [`engine::Options::live_deck_fresh_ms`] after its newest frame, 15 s: the
 //! feed goes quiet for seconds while it still streams, [`live_of`]), and the answer says `live: true`. A feed turned
-//! off (or whose upload token is revoked, or whose car is gone) is not live from then on, at once. A live stream of
+//! off is not live from then on, at once (one whose upload token is revoked, or whose car is gone, after the window). A live stream of
 //! answers looks again every [`LIVE_RECHECK_MS`] while its last answer was live, so the keys go back to the Now's
 //! values once the car's stream stops, and every [`LIVE_AGE_MS`] while it was not, so a value that stops coming ages
 //! on the keys (dimmed after 2 minutes, not LIVE, its foot) with no frame to carry its age.

@@ -32,7 +32,7 @@ stream switch): shown, never stored, falling back to the stored values 10 s afte
   - `GET /api/v1/deck/live` pushes the deck's answer each time a stat's text changes or what a key shows of its age
     does (its foot, a stat older than 2 minutes, `stale`), at most every 50 ms, and goes back to the Now within about
     16 s of the stream stopping (15 s without a frame: the feed goes quiet for seconds while it still streams, and a
-    5 s window had LIVE come and go), at once when the car's live stream is turned off or its upload token revoked.
+    5 s window had LIVE come and go), at once when the car's live stream is turned off.
     While the answer is not live it looks again every 5 s, so a value that stops coming dims on its key.
 - **Stream Deck plugin 1.3.1.0**: one `deck/live` stream for all car keys, a key redrawn only when its picture
   changes, and polling against an older server. It keeps its connections, asks again after 0.5 to 5 s (or the
@@ -158,7 +158,9 @@ card on the Status tab has the Live line (streaming, frames and data sent, off i
   - Back in P: Parked, and the driving-only keys blank.
   - Plug in: Charging, charge power, time to full, still to add.
   - Charge complete: Parked, the charge figures blank.
-- Turn the car's live stream off (Settings → Cars → the car → Live stream, or stop the server): within about 6 s the keys show the Now's values again.
+- Turn the car's live stream off (Settings → Cars → the car → Live stream): the keys show the Now's values again at once
+  (within a second), LIVE gone. Stopping the server is another case: the keys then show an error (the server out of
+  reach), not the Now.
 - Data use: the `live :` line shows bytes sent. If too much on mobile data, raise "Fastest per value" or tick "Live
   stream only on Wi-Fi".
 

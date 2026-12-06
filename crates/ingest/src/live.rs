@@ -53,16 +53,17 @@ pub trait LiveSink: Send + Sync {
     fn open_upload(&self, token: &crate::tokens::Token) -> Result<Opened, Refused>;
     /// Frames of an opened stream (its `id`): quick, memory only. `false`: open it again.
     fn frames(&self, id: &str, frames: &[logfmt::Frame]) -> bool;
-    /// An opened stream (its `id`) ended, and why (its answer's `ended`: [`ended_for_good`] says whether the bridge may
-    /// stream again). Not called for one a newer stream of its car replaced. Quick, memory only.
+    /// An opened stream (its `id`) ended, and why (its answer's `ended`; [`turned_off`]: its car's live stream was turned
+    /// off). Not called for one a newer stream of its car replaced. Quick, memory only.
     fn ended(&self, _id: &str, _why: &str) {}
 }
 
-/// Whether a stream that ended for `why` (its answer's `ended`) may not come again until something changes: its car's
-/// live stream turned off (`live_off`), its upload token revoked (`bad_token`), its car gone or sold (`no_car`). The
-/// others (`again`, `idle`, `done`, `cut`, `replaced`) end a stream the bridge opens again on its own.
-pub fn ended_for_good(why: &str) -> bool {
-    matches!(why, "live_off" | "bad_token" | "no_car")
+/// Whether a stream that ended for `why` (its answer's `ended`) ended because its car's live stream is off (`live_off`).
+/// Not `bad_token` or `no_car`: a token file or the db that could not be read for a moment (too many open files) ends a
+/// stream as a revoked token or a car gone does, and the bridge's next stream goes on. The others (`again`, `idle`,
+/// `done`, `cut`, `replaced`) end a stream the bridge opens again on its own.
+pub fn turned_off(why: &str) -> bool {
+    why == "live_off"
 }
 
 /// The path of the live stream.

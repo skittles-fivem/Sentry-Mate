@@ -1105,6 +1105,28 @@ fn the_decks_live_window_holds_a_10_s_gap_and_not_16_s() {
     assert!(live_of(live_view(16_000), fresh, || panic!("asked")).is_none());
 }
 
+/// The same through the deck's answer with the server's own window: a frame, 10 s without another, still live; 16 s,
+/// the Now's values.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_decks_answer_is_live_10_s_after_a_frame_and_not_16_s_after() {
+    let d = deck().await;
+    let mut admin = d.s.admin().await;
+    let token = make(&mut admin, &["c2"]).await["token"].as_str().unwrap().to_string();
+    let red = live_feed_of(&d, &mut admin, "c2").await;
+    let read = || async { d.read(&format!("{READ}?car=c2"), &token).await.json() };
+    let sent = std::time::Instant::now();
+    assert!(red.frames(&[inlet_frame(now_us(), 30.0)]));
+    assert_eq!(read().await["live"], true);
+    tokio::time::sleep(std::time::Duration::from_millis(10_000).saturating_sub(sent.elapsed())).await;
+    let a = read().await;
+    let at = sent.elapsed().as_millis();
+    assert!(at < 15_000, "read {at} ms after the frame: too late to tell");
+    assert_eq!((a["live"].clone(), a["stats"]["batteryInletTemp"]["text"].clone()), (json!(true), json!("30.0 °C")));
+    tokio::time::sleep(std::time::Duration::from_millis(16_000).saturating_sub(sent.elapsed())).await;
+    let a = read().await;
+    assert_eq!((a["live"].clone(), a["stats"]["batteryInletTemp"]["text"].clone()), (json!(false), json!("19.4 °C")));
+}
+
 /// The deck's live window in the tests below (ms): short, so they wait seconds, not the server's 15 s.
 const FRESH_MS: u64 = 2_000;
 
@@ -1123,6 +1145,7 @@ async fn when_the_cars_stream_stops_the_live_stream_goes_back_to_the_now_by_itse
     assert!(first.contains("\"live\":true"), "{first}");
     // a pause shorter than the window, over a recheck: still live all through it
     tokio::time::sleep(std::time::Duration::from_millis(FRESH_MS * 3 / 5)).await;
+    let sent = std::time::Instant::now();
     assert!(red.frames(&[inlet_frame(now_us(), 31.0)]));
     let quiet = web::testkit::read_until(&mut st, "31.0 \u{b0}C", 5_000).await;
     assert!(quiet.contains("31.0 \u{b0}C") && !quiet.contains("\"live\":false"), "{quiet}");
@@ -1131,13 +1154,17 @@ async fn when_the_cars_stream_stops_the_live_stream_goes_back_to_the_now_by_itse
     let back = web::testkit::read_until(&mut st, "\"live\":false", 10_000).await;
     assert!(back.contains("\"live\":false"), "{back}");
     assert!(back.contains("19.4 \u{b0}C"), "the Now's battery inlet again: {back}");
-    let took = began.elapsed().as_millis() as u64;
-    assert!(took + 200 >= FRESH_MS && took <= FRESH_MS + 2 * LIVE_RECHECK_MS, "{took} ms");
+    // (not before the window is over, counted from the frame's arrival; at most a recheck or two after it, counted from
+    // when the deck had it, so neither bound hangs on how long the deck took to send it)
+    let (after_frame, took) = (sent.elapsed().as_millis() as u64, began.elapsed().as_millis() as u64);
+    assert!(after_frame + 20 >= FRESH_MS, "{after_frame} ms after the frame");
+    assert!(took <= FRESH_MS + 2 * LIVE_RECHECK_MS, "{took} ms");
 }
 
 /// A stream that ends for the bridge to open the next (its time ran out, the connection dropped) keeps the deck live:
-/// the view's freshness decides. Its live stream turned off, or its upload token revoked, it is not live at once,
-/// the deck's live stream woken for it, long before the window is over.
+/// the view's freshness decides; so does one whose upload token or car reads as revoked or gone (a token file or the db
+/// not read for a moment reads so too). Its live stream turned off, it is not live at once, the deck's live stream
+/// woken for it, long before the window is over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_feed_turned_off_is_not_live_at_once_and_one_the_bridge_opens_again_stays_live() {
     use web::resources::stream_deck::LIVE_RECHECK_MS;
@@ -1153,9 +1180,9 @@ async fn a_feed_turned_off_is_not_live_at_once_and_one_the_bridge_opens_again_st
     assert!(first.contains("\"live\":true"), "{first}");
     let read = || async { d.read(&format!("{READ}?car=c2"), &token).await.json() };
 
-    // the bridge's stream ends to open the next: the view kept, still live
+    // the bridge's stream ends to open the next, or its token or car could not be read: the view kept, still live
     let sink = web::resources::live_link::sink(&d.s.app);
-    for why in ["again", "idle", "done", "cut", "replaced"] {
+    for why in ["again", "idle", "done", "cut", "replaced", "bad_token", "no_car"] {
         sink.ended("c2:upload", why);
         assert!(d.engine.live_can_now(red.car).is_some(), "{why}: the view kept");
     }
@@ -1163,9 +1190,11 @@ async fn a_feed_turned_off_is_not_live_at_once_and_one_the_bridge_opens_again_st
     let kept = web::testkit::read_until(&mut st, "\"live\":false", 1_500).await;
     assert!(!kept.contains("\"live\":false"), "{kept}");
 
-    // the car's live stream turned off: not live at once
+    // the car's live stream turned off: not live at once, the view's listeners told by the switch itself
+    let mut rx = d.engine.live_can_subscribe();
     let r = admin.patch("/api/v1/integrations/live-links/c2", json!({ "stream": false })).await;
     assert_eq!(r.status, 200, "{}", r.text());
+    assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|c| c == red.car), "the view's listeners told");
     let began = std::time::Instant::now();
     let off = web::testkit::read_until(&mut st, "\"live\":false", 5_000).await;
     assert!(off.contains("\"live\":false") && off.contains("19.4 \u{b0}C"), "{off}");
@@ -1174,13 +1203,14 @@ async fn a_feed_turned_off_is_not_live_at_once_and_one_the_bridge_opens_again_st
     assert!(d.engine.live_can_now(red.car).is_none(), "the view let go");
     assert!(!red.frames(&[inlet_frame(now_us(), 33.0)]), "its frames not read until a stream opens it again");
 
-    // on again, streaming, and then its upload token revoked: the stream's end lets the view go, the deck told
+    // on again, streaming, and then its stream ended as turned off (as the port ends it at the frames after the switch
+    // went off): the sink lets the view go, the deck told
     let red = live_feed_of(&d, &mut admin, "c2").await;
     assert!(red.frames(&[inlet_frame(now_us(), 34.0)]));
     let back = web::testkit::read_until(&mut st, "34.0 \u{b0}C", 5_000).await;
     assert!(back.contains("\"live\":true"), "{back}");
     let mut rx = d.engine.live_can_subscribe();
-    sink.ended("c2:upload", "bad_token");
+    sink.ended("c2:upload", "live_off");
     assert_eq!(rx.try_recv().ok(), Some(red.car), "the view's listeners told");
     assert!(d.engine.live_can_now(red.car).is_none());
     let gone = web::testkit::read_until(&mut st, "\"live\":false", 5_000).await;

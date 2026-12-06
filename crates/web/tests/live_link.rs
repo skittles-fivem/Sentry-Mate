@@ -192,6 +192,60 @@ async fn a_cars_upload_token_streams_live_only_while_its_cars_live_stream_is_on(
     assert!(!file.exists(), "no stream on: no file");
 }
 
+/// The car's live view once it has `n` frames (within 5 s).
+async fn view_with(p: &Port, car: CarId, n: u64) -> engine::live_can::LiveCanNow {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(v) = p.engine.live_can_now(car).filter(|v| v.frames >= n) {
+            return v;
+        }
+        assert!(std::time::Instant::now() < until, "the frames did not reach the live view");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// A stream that ends for the bridge to open the next (its body over: `done`) keeps the car's live view, and so does one
+/// whose upload token reads as revoked (`bad_token`, as a token file not read for a moment reads too): the view's
+/// freshness decides when the Stream Deck stops showing it. Only the car's stream turned off lets it go at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_that_ends_but_not_turned_off_keeps_the_cars_live_view() {
+    let p = Arc::new(port().await);
+    let mut admin = p.s.admin().await;
+    let blue = p.tokens[0].clone();
+    let r = admin.patch(&format!("{BASE}/c1"), json!({ "stream": true, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let now_s = || (accounts::system_clock())() as f64 / 1000.0;
+    let open = || {
+        let (tx, rx) = http_body_util::channel::Channel::<axum::body::Bytes, axum::Error>::new(8);
+        let (p2, b2) = (p.clone(), blue.clone());
+        (tx, tokio::spawn(async move { call(&p2, "POST", &b2, axum::body::Body::new(rx)).await }))
+    };
+
+    // the body over: `done`, the view kept as it was
+    let (mut tx, req) = open();
+    tx.send_data(format!("({:.6}) can0 321#6C01000000000000\n", now_s()).into()).await.unwrap();
+    let first = view_with(&p, p.cars[0], 1).await;
+    drop(tx);
+    let (s, b) = req.await.unwrap();
+    assert_eq!((s, b["ended"].as_str()), (200, Some("done")), "{b}");
+    let kept = p.engine.live_can_now(p.cars[0]).expect("the view kept");
+    assert_eq!((kept.frames, kept.arrived_ms), (first.frames, first.arrived_ms));
+
+    // the next stream goes on in the same view; its token revoked, it ends `bad_token`, and the view is kept
+    let (mut tx, req) = open();
+    tx.send_data(format!("({:.6}) can0 321#7001000000000000\n", now_s()).into()).await.unwrap();
+    let second = view_with(&p, p.cars[0], first.frames + 1).await;
+    let id = p.up.tokens.find(&blue).await.unwrap().id;
+    assert!(p.up.tokens.revoke(&id).await.unwrap());
+    tokio::time::sleep(ingest::live::TOKEN_RECHECK + std::time::Duration::from_millis(200)).await;
+    tx.send_data(format!("({:.6}) can0 321#7401000000000000\n", now_s()).into()).await.unwrap();
+    let (s, b) = req.await.unwrap();
+    assert_eq!((s, b["ended"].as_str()), (200, Some("bad_token")), "{b}");
+    let kept = p.engine.live_can_now(p.cars[0]).expect("the view kept");
+    assert_eq!(kept.frames, second.frames, "nothing read after it");
+    assert!(p.engine.live_can_now(p.cars[1]).is_none(), "Red's view untouched");
+}
+
 /// The live streams' page only reads: while the history stops (a move, after which it never runs again here) it still
 /// answers, holding no writer, never `503 stopping`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
