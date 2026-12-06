@@ -277,7 +277,9 @@ async fn run(o: Opts) -> Res<u8> {
     let mut stop_setup = stop.clone();
     setup::first_admin(&web, &keys_dir).await?;
     say("first admin set up with the setup code");
-    // the stall captures' own client: unpaced, from its own address (its own request budget), its own session
+    // the stall captures' own client: unpaced, from its own address (its own request budget), its own session; each
+    // capture slot's reads use that session from an address of the slot's own (127.0.0.10 on: the server allows 32
+    // connections per address)
     let capture_web =
         Arc::new(http::Web::new(tls.clone(), web_port, name, password, 1000.0).with_source([127, 0, 0, 2].into()));
     capture_web.sign_in().await?;

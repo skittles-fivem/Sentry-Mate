@@ -68,8 +68,12 @@ pub struct CarTrack {
     /// The newest `now.at_ms` the live stream carried for the car (any input), and when it came.
     pub sse_at_ms: u64,
     pub sse_seen_ms: u64,
-    /// The newest time of a value read from the car (SMO) in that Now: what a mark is shown by.
+    /// The newest time of a value read from the car (SMO) in any `now` seen of the car (for the report: a mark is
+    /// shown by each `now`'s own SMO time, [`Shared::shown`]).
     pub smo_at_ms: u64,
+    /// The SMO time of the latest `now` of the car (on the stream, or read as it opened): what the stream shows now,
+    /// which a stall capture judges it by (a `now` can carry an older SMO time than one before it).
+    pub smo_last_ms: u64,
     /// Logs due in the measured run, and accepted by the server.
     pub due: u64,
     pub posted: u64,
@@ -520,7 +524,9 @@ impl Shared {
     }
 
     /// A `now` of `car` on the live stream; `smo_at` the newest time of a value read from the car in its Now as it
-    /// stands, `at_ms` its own top-level time.
+    /// stands, `at_ms` its own top-level time. Each `now` shows the marks its own SMO time reaches, even one older
+    /// than a `now` before it carried: a mark made after that one (its log due later, its values older) is shown by
+    /// the next `now` that reaches it.
     pub fn shown(&mut self, car: &str, smo_at: u64, at_ms: Option<u64>) {
         let now = now_ms();
         let Some(t) = self.cars.get_mut(car) else { return };
@@ -528,10 +534,8 @@ impl Shared {
         if let Some(a) = at_ms {
             t.sse_at_ms = t.sse_at_ms.max(a);
         }
-        if smo_at <= t.smo_at_ms {
-            return;
-        }
-        t.smo_at_ms = smo_at;
+        t.smo_at_ms = t.smo_at_ms.max(smo_at);
+        t.smo_last_ms = smo_at;
         for m in t.page_marks.iter_mut().filter(|m| m.target_ms <= smo_at && m.streamed_ms.is_none()) {
             m.streamed_ms = Some(now);
         }
@@ -1099,6 +1103,27 @@ mod tests {
         assert_eq!(split.after_back, vec![vec![1_200, 300], vec![2_000]]);
         // no restart: everything outside
         assert_eq!(upload_split(&uploads, &[]).outside.len(), uploads.len());
+    }
+
+    #[test]
+    fn a_now_with_an_older_smo_time_than_one_before_still_shows_the_marks_it_reaches() {
+        let mut sh = Shared::default();
+        sh.cars.insert("c1".into(), CarTrack { id: "c1".into(), page: true, ..Default::default() });
+        sh.shown("c1", 40_000, None);
+        // a log due after that `now`, its values older than it, long late: a stall waits on it
+        sh.mark("c1", 38_000, now_ms() - 61_000, "log-a".into());
+        sh.stalls.push(Stall { car: "c1".into(), ..stall(0, None) });
+        let t = sh.cars.get_mut("c1").unwrap();
+        t.open_stall = Some(0);
+        t.marks[0].stall = Some(0);
+        // the next `now` reaches it, though its SMO time is older than the one before
+        sh.shown("c1", 39_151, None);
+        let t = &sh.cars["c1"];
+        assert!(t.marks.is_empty() && t.shown == 1);
+        assert!(t.page_marks[0].streamed_ms.is_some());
+        assert!(sh.stalls[0].ended_ms.is_some() && t.open_stall.is_none());
+        // the report keeps the newest SMO time seen, the stream shows the latest
+        assert_eq!((t.smo_at_ms, t.smo_last_ms), (40_000, 39_151));
     }
 
     #[test]

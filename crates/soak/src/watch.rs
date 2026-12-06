@@ -5,24 +5,42 @@
 //! A log is shown once the car's Now has a value read from the car (`sources` SMO: once API inputs feed the Now its
 //! top-level `at_ms` moves with any of them) at the log's newest sample. A car whose oldest waiting log was due longer
 //! ago than the threshold is a stall: what the server was doing is captured at once into a report of its own (by a
-//! client of its own, unpaced and from its own address, never waiting for the run's hold on the server), and again
-//! every minute while it lasts: one capture of a car at a time, none while the server is being restarted, and none
-//! of a stall that ended before its capture could begin.
+//! client of its own, unpaced, each capture slot's reads from a loopback address of its own, never waiting for the
+//! run's hold on the server), and again every minute while it lasts: one capture of a car at a time, none while the
+//! server is being restarted, and none of a stall that ended before its capture could begin. A stall's report gets
+//! its end once the run saw it end.
 
 use crate::http::{Item, Web, sse};
 use crate::state::{PAGE_SLACK_MS, S, STALL_MS, with};
-use crate::util::{Res, Stop, nap, now_ms, stopped, utc};
+use crate::util::{Res, Stop, lk, nap, now_ms, stopped, utc};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// A stream that sent nothing (not even its 15 s keep-alive) for this long is taken as dead and opened again.
 const SILENT: Duration = Duration::from_secs(40);
 /// Captures at once at most (at most one of each car: [`Queue`]).
 const CAPTURES_AT_ONCE: usize = 16;
+/// The reads a capture has out at once (`/system/health`, the car's Now and health, the full rebuild).
+const READS_PER_CAPTURE: usize = 4;
+/// The server's connections from one client address at most (`web::server::MAX_PER_ADDRESS`; the soak does not build
+/// the web crate: a test reads it from the server's source). It drops a connection beyond without a word.
+const SERVER_MAX_PER_ADDRESS: usize = 32;
+/// Capture slot `n`'s reads come from 127.0.0.<this + n> (the server is on loopback): 16 captures of 4 reads each
+/// from one address were over the server's limit, and the reads beyond it were reset, not answered.
+const CAPTURE_SRC_BASE: u8 = 10;
+const _: () = assert!(READS_PER_CAPTURE <= SERVER_MAX_PER_ADDRESS);
+const _: () = assert!(CAPTURE_SRC_BASE as usize + CAPTURES_AT_ONCE <= 255);
+/// A read reset or closed this soon after it went out, with no answer, was refused (the server dropped the
+/// connection as it came, its limit per address say), not a server that took it and did not answer.
+const REFUSED_MS: u64 = 50;
+/// A REST Now with the log's values from the car whose own `at_ms` is this much older than the log was read while
+/// the engine was writing it (a half-written Now): its values say nothing of whether the stream carried them.
+const MID_MERGE_MS: u64 = 30_000;
 /// A capture that waited longer than this for its slot is late: a repeat is left out (the stall's next minute's
 /// comes), a stall's first is taken all the same and named late (`report.json`'s `captures`).
 const LATE_MS: u64 = 30_000;
@@ -204,7 +222,8 @@ pub fn rest_now_shown(sh: &mut crate::state::Shared, car: &str, now: &Value) {
 
 /// What a stall capture needs.
 pub struct Capture {
-    /// Its own client: unpaced, from its own address, signed in on its own.
+    /// Its own client, signed in on its own from its own address; each capture slot's reads use its session from the
+    /// slot's own address ([`slot_source`]).
     pub web: Arc<Web>,
     pub s: S,
     /// The server's log (read directly: a restart holding the server does not hold a capture).
@@ -250,6 +269,48 @@ impl Queue {
     }
 }
 
+/// The loopback address capture slot `n`'s reads come from.
+fn slot_source(n: u8) -> Ipv4Addr {
+    Ipv4Addr::new(127, 0, 0, CAPTURE_SRC_BASE + n)
+}
+
+/// The capture slots: [`CAPTURES_AT_ONCE`], each with its own address ([`slot_source`]), so no address has more than
+/// [`READS_PER_CAPTURE`] connections of the captures at once.
+struct Slots {
+    permits: tokio::sync::Semaphore,
+    free: Mutex<Vec<u8>>,
+}
+
+/// A capture slot held: given back as it is dropped.
+struct Slot<'a> {
+    n: u8,
+    slots: &'a Slots,
+    _permit: tokio::sync::SemaphorePermit<'a>,
+}
+
+impl Slots {
+    fn new() -> Slots {
+        Slots {
+            permits: tokio::sync::Semaphore::new(CAPTURES_AT_ONCE),
+            free: Mutex::new((0..CAPTURES_AT_ONCE as u8).rev().collect()),
+        }
+    }
+
+    /// A free slot, once there is one (`None`: closed).
+    async fn take(&self) -> Option<Slot<'_>> {
+        let permit = self.permits.acquire().await.ok()?;
+        // (a permit held is a slot free)
+        let n = lk(&self.free).pop()?;
+        Some(Slot { n, slots: self, _permit: permit })
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        lk(&self.slots.free).push(self.n);
+    }
+}
+
 /// Why a capture is left out as it gets its slot: its stall had ended (nothing of it is left to see), or it is a
 /// repeat (`repeat`) that waited over [`LATE_MS`] for the slot (`late`; the stall's next minute's comes). A stall's
 /// first capture, late or not, is taken while the stall lasts.
@@ -263,12 +324,18 @@ fn left_out(ended: bool, repeat: bool, late: bool) -> Option<&'static str> {
     }
 }
 
-/// What a capture's read did when the server was not there to answer it (`{ "error": ... }`: refused, reset or
+/// What a capture's read did when the server was not there to answer it (`{ "error", "took_ms" }`: refused, reset or
 /// closed). A read that got no answer in time (`timed_out`) is not one: the server took it (a capture starts only
 /// once the server listens) and did not answer, which no restart explains. An HTTP answer, even an error, is an
 /// answer.
 fn no_answer(v: &Value) -> bool {
-    v.as_object().is_some_and(|m| m.len() == 1 && m.contains_key("error"))
+    v.as_object().is_some_and(|m| m.contains_key("error") && m.keys().all(|k| k == "error" || k == "took_ms"))
+}
+
+/// How soon a read the server was not there to answer ([`no_answer`]) was reset or closed, when within
+/// [`REFUSED_MS`]: the server refused it.
+fn refused(v: &Value) -> Option<u64> {
+    v["took_ms"].as_u64().filter(|&ms| no_answer(v) && ms < REFUSED_MS)
 }
 
 /// The restart (its number, 1 on) the server was down for while a capture's reads were out (`from` to `to`), for a
@@ -288,7 +355,9 @@ pub fn down_for(restarts: &[crate::state::Restart], open: Option<u64>, from: u64
 /// one of each car at a time ([`Queue`]); none starts while the server is being restarted (its captures wait until
 /// it listens again), and one the server did not answer while it was down for a restart is taken again after.
 pub async fn stalls(c: Arc<Capture>, mut stop: Stop) {
-    let slots = Arc::new(tokio::sync::Semaphore::new(CAPTURES_AT_ONCE));
+    let slots = Arc::new(Slots::new());
+    // (the stalls whose report has its end)
+    let mut ends_written = BTreeSet::new();
     // (each capture gives back its car, and its stall when it is to be taken again)
     let mut work: tokio::task::JoinSet<(String, Option<usize>)> = tokio::task::JoinSet::new();
     let mut queue = Queue::default();
@@ -399,8 +468,8 @@ pub async fn stalls(c: Arc<Capture>, mut stop: Stop) {
         for (i, car) in start {
             let (c2, slots, queued) = (c.clone(), slots.clone(), now_ms());
             work.spawn(async move {
-                let Ok(_slot) = slots.acquire().await else { return (car, None) };
-                match capture(&c2, i, queued).await {
+                let Some(slot) = slots.take().await else { return (car, None) };
+                match capture(&c2, i, queued, slot_source(slot.n)).await {
                     Ok(again) => (car, again),
                     Err(e) => {
                         with(&c2.s, |sh| sh.note(format!("stall {i}: capture failed: {e}")));
@@ -409,9 +478,43 @@ pub async fn stalls(c: Arc<Capture>, mut stop: Stop) {
                 }
             });
         }
+        // a stall that ended: its report gets its end, once no capture of its car is under way (that one writes it)
+        let ended: Vec<(usize, PathBuf, Value)> = with(&c.s, |sh| {
+            sh.stalls
+                .iter()
+                .filter(|st| st.ended_ms.is_some() && !st.report.is_empty() && !ends_written.contains(&st.n))
+                .filter(|st| !queue.busy.contains(&st.car))
+                .map(|st| (st.n, PathBuf::from(&st.report), st.json(&sh.restarts, &sh.freezes, &sh.rules)))
+                .collect()
+        });
+        for (n, file, stall) in ended {
+            if let Err(e) = rewrite_stall(&file, stall) {
+                with(&c.s, |sh| sh.note(format!("stall {n}: its end not written to its report: {e}")));
+            }
+            ends_written.insert(n);
+        }
     }
     let _ = tokio::time::timeout(Duration::from_secs(60), async { while work.join_next().await.is_some() {} }).await;
     work.abort_all();
+    // each report's stall as the run ends (its end, and what excuses it, known now)
+    let last: Vec<(PathBuf, Value)> = with(&c.s, |sh| {
+        sh.stalls
+            .iter()
+            .filter(|st| !st.report.is_empty())
+            .map(|st| (PathBuf::from(&st.report), st.json(&sh.restarts, &sh.freezes, &sh.rules)))
+            .collect()
+    });
+    for (file, stall) in last {
+        let _ = rewrite_stall(&file, stall);
+    }
+}
+
+/// A stall report (`file`, written by its captures) with its `stall` as it is now.
+fn rewrite_stall(file: &Path, stall: Value) -> Res<()> {
+    let b = std::fs::read(file).map_err(|e| e.to_string())?;
+    let mut doc: Value = serde_json::from_slice(&b).map_err(|e| e.to_string())?;
+    doc["stall"] = stall;
+    std::fs::write(file, serde_json::to_vec_pretty(&doc).unwrap_or_default()).map_err(|e| e.to_string())
 }
 
 /// The host's load averages (1, 5, 15 min), as /proc/loadavg says.
@@ -433,25 +536,30 @@ fn host_free_mb() -> u64 {
         .map_or(0, |kb| kb / 1024)
 }
 
-async fn read(web: &Web, path: &str) -> Value {
-    read_within(web, path, Duration::from_secs(30)).await
-}
-
-/// A capture's read: its answer, an HTTP error's status and code, `{ "error" }` when the server was not there to
-/// answer it ([`no_answer`]), or `{ "error", "timed_out": true }` when it got no answer within `wait`.
-async fn read_within(web: &Web, path: &str, wait: Duration) -> Value {
-    match tokio::time::timeout(wait, web.call("GET", path, None, wait)).await {
+/// A capture's read: its answer, an HTTP error's status and code, `{ "error", "took_ms" }` when the server was not
+/// there to answer it ([`no_answer`]), or `{ "error", "timed_out": true, "took_ms" }` when it got no answer within
+/// `wait`. From `src`, the capture slot's own address.
+async fn read_within(web: &Web, src: Ipv4Addr, path: &str, wait: Duration) -> Value {
+    let t0 = std::time::Instant::now();
+    let r = tokio::time::timeout(wait, web.call_from(src, "GET", path, None, wait)).await;
+    let took = t0.elapsed();
+    match r {
         Ok(Ok(r)) if r.ok() => r.json(),
         Ok(Ok(r)) => json!({ "status": r.status, "code": r.code(), "body": r.short() }),
-        Ok(Err(e)) => read_error(e),
-        Err(_) => read_error(format!("GET {path}: no answer in {} s", wait.as_secs())),
+        Ok(Err(e)) => read_error(e, took),
+        Err(_) => read_error(format!("GET {path}: no answer in {} s", wait.as_secs()), took),
     }
 }
 
-/// A read's error as a capture keeps it: one that got no answer in time (the client's `no answer in N s`) is
-/// `timed_out`, never [`no_answer`].
-fn read_error(e: String) -> Value {
-    if e.contains(": no answer in ") { json!({ "error": e, "timed_out": true }) } else { json!({ "error": e }) }
+/// A read's error as a capture keeps it, with how long after it went out (`took`): one that got no answer in time
+/// (the client's `no answer in N s`) is `timed_out`, never [`no_answer`].
+fn read_error(e: String, took: Duration) -> Value {
+    let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+    if e.contains(": no answer in ") {
+        json!({ "error": e, "timed_out": true, "took_ms": ms })
+    } else {
+        json!({ "error": e, "took_ms": ms })
+    }
 }
 
 /// The last `lines` lines of a log file.
@@ -495,6 +603,9 @@ fn held_by(health: &Value, car: &str) -> String {
         )
     }));
     if out.is_empty() {
+        if let Some(ms) = refused(health) {
+            return format!("unknown (/system/health refused: reset or closed {ms} ms after it went out)");
+        }
         if health.get("engine").is_none() {
             return "unknown (no /system/health answer)".into();
         }
@@ -521,16 +632,38 @@ impl Stream {
     }
 }
 
-/// A stall's verdict once the server accepted its log: whether `GET /cars/{car}/now` (its newest SMO time `rest_smo`)
-/// had the data the live stream had not carried. A stream that caught up while the REST reads were out leaves the
-/// order of the two unknown, and says so: the REST Now may have been read after the stream's delta was sent. Only a
-/// stall the run had seen end is `ended`: a stream past the log the stall opened on is not, while the next is late.
-fn data_verdict(rest_smo: Option<u64>, stream: Stream, held: &str) -> String {
+/// What a capture's `GET /cars/{car}/now` said: its newest SMO time ([`smo_at`]; `None`: no value from the car, or
+/// no answer), its own top-level `at_ms`, and how soon it was refused ([`refused`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct RestNow {
+    smo: Option<u64>,
+    at: Option<u64>,
+    refused_ms: Option<u64>,
+}
+
+impl RestNow {
+    fn of(now: &Value) -> RestNow {
+        RestNow { smo: Some(smo_at(now)).filter(|t| *t > 0), at: now["at_ms"].as_u64(), refused_ms: refused(now) }
+    }
+}
+
+/// A stall's verdict once the server accepted its log: whether `GET /cars/{car}/now` had the data the live stream
+/// had not carried. A stream that caught up while the REST reads were out leaves the order of the two unknown, and
+/// says so: the REST Now may have been read after the stream's delta was sent. A REST Now with the log's values from
+/// the car but its own `at_ms` over [`MID_MERGE_MS`] older than the log was read half-written: it says nothing of the
+/// stream. Only a stall the run had seen end is `ended`: a stream past the log the stall opened on is not, while the
+/// next is late. A REST read reset or closed within [`REFUSED_MS`] is `refused`, not `unknown`.
+fn data_verdict(rest: RestNow, stream: Stream, held: &str) -> String {
     if stream.ended {
         return "ended: the live stream had carried the stall's logs before the capture began".to_string();
     }
     let during = stream.caught_up_during();
-    match rest_smo {
+    match rest.smo {
+        Some(a) if a >= stream.target && rest.at.is_some_and(|at| at + MID_MERGE_MS < stream.target) => format!(
+            "data: /now read mid-merge: GET /cars/{{car}}/now has the log's values from the car, but its at_ms is {} s \
+             older than the log (a half-written Now; whether the stream carried them is not known); {held}",
+            stream.target.saturating_sub(rest.at.unwrap_or(0)) / 1000
+        ),
         Some(a) if a >= stream.target && during => {
             "stream (caught up during the capture): GET /cars/{car}/now has the data, the live stream carried it while \
              the REST reads were out (which came first is not known)"
@@ -544,7 +677,13 @@ fn data_verdict(rest_smo: Option<u64>, stream: Stream, held: &str) -> String {
              engine had not made the Now yet); {held}"
         ),
         Some(_) => format!("data: GET /cars/{{car}}/now is behind too (the engine has not made the Now yet); {held}"),
-        None => "unknown: GET /cars/{car}/now did not answer".to_string(),
+        None => match rest.refused_ms {
+            Some(ms) => format!(
+                "refused: GET /cars/{{car}}/now was reset or closed {ms} ms after it went out, unanswered (the server \
+                 refused the connection)"
+            ),
+            None => "unknown: GET /cars/{car}/now did not answer".to_string(),
+        },
     }
 }
 
@@ -583,14 +722,16 @@ fn begin_capture(sh: &mut crate::state::Shared, i: usize, ended: bool, waited: u
     why
 }
 
-/// Captures stall `i` (its capture queued at `queued_ms`). Returns the stall again when the server did not answer
-/// because it was down for a restart: it is captured again once the server is back.
-async fn capture(c: &Capture, i: usize, queued_ms: u64) -> Res<Option<usize>> {
-    // (what the live stream had shown of the car before the REST reads: read only after them, a stream that caught up
-    // meanwhile would make a REST Now read before it look ahead of the stream; and the log the stall waited on then)
+/// Captures stall `i` (its capture queued at `queued_ms`), its reads from `src` (its slot's address). Returns the
+/// stall again when the server did not answer because it was down for a restart: it is captured again once the
+/// server is back.
+async fn capture(c: &Capture, i: usize, queued_ms: u64, src: Ipv4Addr) -> Res<Option<usize>> {
+    // (what the live stream showed of the car before the REST reads, by its latest `now`: read only after them, a
+    // stream that caught up meanwhile would make a REST Now read before it look ahead of the stream; and the log the
+    // stall waited on then)
     let Some((st, stream_t0, waits_on)) = with(&c.s, |sh| {
         let st = sh.stalls.get(i).cloned()?;
-        let stream_t0 = sh.cars.get(&st.car).map_or(0, |t| t.smo_at_ms);
+        let stream_t0 = sh.cars.get(&st.car).map_or(0, |t| t.smo_last_ms);
         Some((st, stream_t0, sh.waits_on(i)))
     }) else {
         return Ok(None);
@@ -608,16 +749,23 @@ async fn capture(c: &Capture, i: usize, queued_ms: u64) -> Res<Option<usize>> {
     let log = log_tail(&c.log, 400);
     let (now_path, health_path) = (format!("/api/v1/cars/{car}/now"), format!("/api/v1/cars/{car}/health"));
     // written once `/system/health` and the car's Now answered, with what the other two said by then; the
-    // connections page's row is the 15 s look's (the whole page is no read of a capture's)
+    // connections page's row is the 15 s look's (the whole page is no read of a capture's); [`READS_PER_CAPTURE`]
+    let wait = Duration::from_secs(30);
     let (health, rest_now, car_health, full) = tokio::join!(
-        read(&c.web, "/api/v1/system/health"),
-        read(&c.web, &now_path),
-        read_within(&c.web, &health_path, EXTRA_WAIT),
-        read_within(&c.web, "/api/v1/system/full-rebuild", EXTRA_WAIT),
+        read_within(&c.web, src, "/api/v1/system/health", wait),
+        read_within(&c.web, src, &now_path, wait),
+        read_within(&c.web, src, &health_path, EXTRA_WAIT),
+        read_within(&c.web, src, "/api/v1/system/full-rebuild", EXTRA_WAIT),
     );
     let answered = now_ms();
-    let (row, row_read_ms) =
-        with(&c.s, |sh| sh.cars.get(&car).map_or((Value::Null, 0), |t| (t.overview_row.clone(), t.overview_read_ms)));
+    // the car's Now as the stream had built it (its first `now` whole, each delta merged in), and when its last `now`
+    // came: the car's live values (its CAN Bridge's live stream) have no read for a signed-in client, only a Stream
+    // Deck link's token reads them (`/api/v1/deck/now`), so a capture has none of them
+    let (row, row_read_ms, stream_now, stream_now_ms) = with(&c.s, |sh| {
+        sh.cars.get(&car).map_or((Value::Null, 0, Value::Null, 0), |t| {
+            (t.overview_row.clone(), t.overview_read_ms, t.now_doc.clone(), t.sse_seen_ms)
+        })
+    });
     // refused, reset or closed while the server was down for a restart: the restart's, never `unknown`; taken again
     // once it is back (a read that timed out was taken by a server that listened, and is not the restart's)
     let down = if no_answer(&rest_now) || no_answer(&health) {
@@ -625,16 +773,17 @@ async fn capture(c: &Capture, i: usize, queued_ms: u64) -> Res<Option<usize>> {
     } else {
         None
     };
-    let rest_smo = Some(smo_at(&rest_now)).filter(|t| *t > 0);
+    let rest = RestNow::of(&rest_now);
     let held = held_by(&health, &car);
     let (track, sse, running, done, restarts, upload, accepted, to_send, stream_after) = with(&c.s, |sh| {
         let t = sh.cars.get(&car);
         let to_send = t.map_or(0, |t| t.to_send);
-        let stream_after = t.map_or(0, |t| t.smo_at_ms);
+        let stream_after = t.map_or(0, |t| t.smo_last_ms);
         let track = t.map(|t| {
             json!({
                 "to_send": t.to_send,
-                "sse_at_ms": t.sse_at_ms, "smo_at_ms": t.smo_at_ms, "sse_seen_ms": t.sse_seen_ms,
+                "sse_at_ms": t.sse_at_ms, "smo_at_ms": t.smo_at_ms, "smo_last_ms": t.smo_last_ms,
+                "sse_seen_ms": t.sse_seen_ms,
                 "last_ack_ms": t.last_ack_ms, "waiting_marks": t.marks.len(), "page_at_ms": t.page_at_ms,
                 "oldest_waiting": t.marks.front().map(|m| json!({ "what": m.what, "target_ms": m.target_ms, "due_ms": m.due_ms, "accepted_ms": m.accepted_ms })),
                 "newest_waiting": t.marks.back().map(|m| json!({ "what": m.what, "target_ms": m.target_ms, "due_ms": m.due_ms, "accepted_ms": m.accepted_ms })),
@@ -684,7 +833,7 @@ async fn capture(c: &Capture, i: usize, queued_ms: u64) -> Res<Option<usize>> {
             None => format!("upload: the server has not accepted the log ({to_send} logs due not sent)"),
         }
     } else {
-        data_verdict(rest_smo, stream, &held)
+        data_verdict(rest, stream, &held)
     };
     let shot = json!({
         "at_ms": t0, "at": utc(t0), "took_ms": answered.saturating_sub(t0),
@@ -693,12 +842,13 @@ async fn capture(c: &Capture, i: usize, queued_ms: u64) -> Res<Option<usize>> {
         "waits_on": waits_on.map(|(what, target_ms)| json!({ "what": what, "target_ms": target_ms })),
         "found_to_capture_ms": t0.saturating_sub(st.detected_ms),
         "waited_for_slot_ms": waited, "late": late,
-        "verdict": verdict, "held_by": held, "rest_now_smo_at_ms": rest_smo, "rest_now_at_ms": rest_now["at_ms"],
+        "verdict": verdict, "held_by": held, "source_address": src.to_string(),
+        "rest_now_smo_at_ms": rest.smo, "rest_now_at_ms": rest_now["at_ms"],
         "rest_now_received_ms": rest_now["received_ms"], "rest_now_state": rest_now["state"],
         "rest_now_inputs": rest_now["inputs"], "car": track, "upload": upload.map(|u| json!({ "what": u.what, "due_ms": u.due_ms, "tries": u.tries, "last": u.last })),
         "sse": sse, "chaos_running": running, "chaos_recent": done, "restarts": restarts,
         "system_health": health, "car_health": car_health, "full_rebuild": full, "overview_row": row,
-        "overview_row_read_ms": row_read_ms,
+        "overview_row_read_ms": row_read_ms, "stream_now": stream_now, "stream_now_seen_ms": stream_now_ms,
         "server_log_tail": log.lines().collect::<Vec<_>>(),
         "host": { "load": host_load(), "mem_available_mb": host_free_mb() },
     });
@@ -862,17 +1012,107 @@ mod tests {
     #[test]
     fn a_stream_that_caught_up_during_the_capture_is_named_in_its_verdict() {
         let s = |at_t0, after| Stream { at_t0, after, target: 100, ended: false };
+        let r = |smo: Option<u64>| RestNow { smo, ..RestNow::default() };
         // the stream behind before and after the REST reads: the REST Now decides
-        assert!(data_verdict(Some(100), s(50, 60), "h").starts_with("stream: "));
-        assert!(data_verdict(Some(90), s(50, 60), "h").starts_with("data: "));
+        assert!(data_verdict(r(Some(100)), s(50, 60), "h").starts_with("stream: "));
+        assert!(data_verdict(r(Some(90)), s(50, 60), "h").starts_with("data: "));
         // it caught up while the REST reads were out: the order is not known, and the verdict says so
-        assert!(data_verdict(Some(100), s(50, 100), "h").starts_with("stream (caught up during the capture)"));
-        assert!(data_verdict(Some(90), s(50, 120), "h").starts_with("data (the stream caught up during the capture)"));
+        assert!(data_verdict(r(Some(100)), s(50, 100), "h").starts_with("stream (caught up during the capture)"));
+        let got = data_verdict(r(Some(90)), s(50, 120), "h");
+        assert!(got.starts_with("data (the stream caught up during the capture)"), "{got}");
         // the stall had ended before the capture began
         let ended = Stream { ended: true, ..s(100, 100) };
-        assert!(data_verdict(Some(100), ended, "h").starts_with("ended: ") && !ended.caught_up_during());
-        assert!(data_verdict(None, s(50, 60), "h").starts_with("unknown: "));
+        assert!(data_verdict(r(Some(100)), ended, "h").starts_with("ended: ") && !ended.caught_up_during());
+        assert!(data_verdict(r(None), s(50, 60), "h").starts_with("unknown: "));
         assert!(s(50, 100).caught_up_during() && !s(50, 99).caught_up_during() && !s(100, 120).caught_up_during());
+    }
+
+    #[test]
+    fn a_rest_now_refused_at_once_or_read_mid_merge_is_named_so() {
+        let s = Stream { at_t0: 50_000, after: 50_000, target: 100_000, ended: false };
+        // reset 3 ms after it went out (the server dropped the connection as it came): refused, not unknown
+        let quick = read_error("GET /api/v1/cars/c1/now: no HTTP answer".into(), Duration::from_millis(3));
+        assert_eq!(refused(&quick), Some(3));
+        let got = data_verdict(RestNow::of(&quick), s, "h");
+        assert!(got.starts_with("refused: ") && got.contains("3 ms"), "{got}");
+        // closed after a while, or no answer in time: not refused
+        let slow = read_error("GET /api/v1/cars/c1/now: no HTTP answer".into(), Duration::from_millis(900));
+        assert_eq!(refused(&slow), None);
+        assert!(data_verdict(RestNow::of(&slow), s, "h").starts_with("unknown: "));
+        let timed = read_error("GET /api/v1/cars/c1/now: no answer in 30 s".into(), Duration::from_millis(1));
+        assert_eq!(refused(&timed), None);
+        assert_eq!(refused(&json!({ "status": 503, "code": "starting", "body": "", "took_ms": 1 })), None);
+        // /system/health refused: what held the car is not known, and says why
+        assert!(held_by(&quick, "c1").starts_with("unknown (/system/health refused: "), "{}", held_by(&quick, "c1"));
+        assert_eq!(held_by(&json!({}), "c1"), "unknown (no /system/health answer)");
+        // the log's values from the car in a Now whose own time is a minute older: read half-written
+        let half = json!({ "at_ms": 40_000, "pack_v": v(100_500, "smo") });
+        let got = data_verdict(RestNow::of(&half), s, "h");
+        assert!(got.starts_with("data: /now read mid-merge"), "{got}");
+        assert!(got.contains("60 s older") && got.ends_with("; h"), "{got}");
+        // a whole one is the stream's
+        let whole = json!({ "at_ms": 101_000, "pack_v": v(100_500, "smo") });
+        assert!(data_verdict(RestNow::of(&whole), s, "h").starts_with("stream: "));
+        // one behind is behind, whatever its own time
+        let behind = json!({ "at_ms": 40_000, "pack_v": v(40_000, "smo") });
+        assert!(data_verdict(RestNow::of(&behind), s, "h").starts_with("data: GET "));
+    }
+
+    #[test]
+    fn each_capture_slot_reads_from_its_own_address_under_the_servers_limit() {
+        // the server's limit, read from its source (the soak does not build the web crate)
+        let server = include_str!("../../web/src/server.rs");
+        let limit: usize = server
+            .lines()
+            .find_map(|l| l.strip_prefix("pub const MAX_PER_ADDRESS: usize = "))
+            .and_then(|v| v.trim_end_matches(';').trim().parse().ok())
+            .expect("the server's MAX_PER_ADDRESS");
+        assert_eq!(limit, SERVER_MAX_PER_ADDRESS);
+        // a capture's reads at once are its slot's connections
+        let src = include_str!("watch.rs");
+        let body = &src[src.find("async fn capture(").unwrap()..src.find("fn down_verdict(").unwrap()];
+        assert_eq!(body.matches(concat!("read_within", "(&c.web, src,")).count(), READS_PER_CAPTURE);
+        assert!(READS_PER_CAPTURE <= limit);
+        // (from one address, as before, the captures were over it)
+        assert!(CAPTURES_AT_ONCE * READS_PER_CAPTURE > limit);
+        // each slot its own address, none of them the run's own (127.0.0.1, .2) or a bridge's (127.1.x.x)
+        let addrs: BTreeSet<Ipv4Addr> = (0..CAPTURES_AT_ONCE as u8).map(slot_source).collect();
+        assert_eq!(addrs.len(), CAPTURES_AT_ONCE);
+        assert!(addrs.iter().all(|a| a.octets()[..3] == [127, 0, 0] && a.octets()[3] >= 10), "{addrs:?}");
+    }
+
+    #[tokio::test]
+    async fn a_capture_slot_is_given_back_for_the_next() {
+        let slots = Slots::new();
+        let mut held = Vec::new();
+        for _ in 0..CAPTURES_AT_ONCE {
+            held.push(slots.take().await.unwrap());
+        }
+        let mut ns: Vec<u8> = held.iter().map(|s| s.n).collect();
+        ns.sort_unstable();
+        assert_eq!(ns, (0..CAPTURES_AT_ONCE as u8).collect::<Vec<_>>());
+        assert!(tokio::time::timeout(Duration::from_millis(20), slots.take()).await.is_err(), "all taken");
+        let n = held.swap_remove(3).n;
+        assert_eq!(slots.take().await.map(|s| s.n), Some(n));
+    }
+
+    #[test]
+    fn a_stall_report_gets_its_end() {
+        let dir = std::env::temp_dir().join(format!("soak-report-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("stall-0001-c1.json");
+        let shot = json!({ "verdict": "data: x" });
+        let doc = json!({ "stall": { "ended_ms": null }, "captures": [shot.clone()] });
+        std::fs::write(&file, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let mut st = stall(0, "c1");
+        st.ended_ms = Some(9_000);
+        let rules = crate::state::Rules::default();
+        rewrite_stall(&file, st.json(&[], &[], &rules)).unwrap();
+        let doc: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!((doc["stall"]["ended_ms"].clone(), doc["stall"]["lasted_ms"].clone()), (json!(9_000), json!(8_000)));
+        assert_eq!(doc["captures"], json!([shot]), "its captures kept");
+        assert!(rewrite_stall(&dir.join("none.json"), Value::Null).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -932,15 +1172,16 @@ mod tests {
     #[test]
     fn a_capture_the_server_was_down_for_is_the_restarts_never_unknown() {
         // refused, reset or closed: the server was not there; an HTTP error is an answer
-        let refused = read_error("GET /api/v1/cars/c1/now: connection refused".into());
+        let ms = Duration::from_millis(2_000);
+        let refused = read_error("GET /api/v1/cars/c1/now: connection refused".into(), ms);
         assert!(no_answer(&refused) && refused.get("timed_out").is_none());
-        assert!(no_answer(&read_error("GET /api/v1/cars/c1/now: connection reset by peer".into())));
+        assert!(no_answer(&read_error("GET /api/v1/cars/c1/now: connection reset by peer".into(), ms)));
         assert!(!no_answer(&json!({ "status": 503, "code": "starting", "body": "" })));
         assert!(!no_answer(&json!({ "at_ms": 5, "error": "a field of the answer" })));
         // no answer in time (the client's own timeout, or the capture's): a server that took the read and did not
         // answer it, never a restart's
         for e in ["GET /api/v1/cars/c1/now: no answer in 30 s", "POST /api/v1/session: no answer in 30 s"] {
-            let t = read_error(e.into());
+            let t = read_error(e.into(), ms);
             assert!(!no_answer(&t) && t["timed_out"] == true, "{t}");
         }
         // restarts down from 100 s to 130 s and from 300 s to 310 s

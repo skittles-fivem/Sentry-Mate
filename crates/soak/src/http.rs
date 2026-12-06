@@ -471,6 +471,21 @@ impl Web {
         paced: bool,
         timeout: Duration,
     ) -> Res<Resp> {
+        self.raw_from(self.src, method, path, body, extra, paced, timeout).await
+    }
+
+    /// [`Web::raw`] from the loopback address `src` (None: 127.0.0.1).
+    #[allow(clippy::too_many_arguments)]
+    async fn raw_from(
+        &self,
+        src: Option<std::net::Ipv4Addr>,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        extra: &[(&str, String)],
+        paced: bool,
+        timeout: Duration,
+    ) -> Res<Resp> {
         if paced {
             self.pace().await;
         }
@@ -480,19 +495,45 @@ impl Web {
         }
         h.extend(extra.iter().cloned());
         self.requests.fetch_add(1, Ordering::Relaxed);
-        let r = request_from(&self.tls, self.src, self.port, method, path, &h, body, timeout).await?;
+        let r = request_from(&self.tls, src, self.port, method, path, &h, body, timeout).await?;
         self.keep_cookies(&r);
         Ok(r)
     }
 
     /// A JSON request: waits out `429 throttled`, signs in again on `401`.
     pub async fn call(&self, method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Res<Resp> {
+        self.call_with(self.src, true, method, path, body, timeout).await
+    }
+
+    /// [`Web::call`] unpaced, from the loopback address `src` with this client's session (a stall capture slot's
+    /// reads: the server counts its connections per client address). A sign-in again still comes from the client's
+    /// own address.
+    pub async fn call_from(
+        &self,
+        src: std::net::Ipv4Addr,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        timeout: Duration,
+    ) -> Res<Resp> {
+        self.call_with(Some(src), false, method, path, body, timeout).await
+    }
+
+    async fn call_with(
+        &self,
+        src: Option<std::net::Ipv4Addr>,
+        paced: bool,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        timeout: Duration,
+    ) -> Res<Resp> {
         let bytes = body.map(|b| serde_json::to_vec(b).unwrap_or_default()).unwrap_or_default();
         let ct: Vec<(&str, String)> =
             if body.is_some() { vec![("Content-Type", "application/json".into())] } else { Vec::new() };
         let mut last = None;
         for _ in 0..4 {
-            let r = self.raw(method, path, &bytes, &ct, true, timeout).await?;
+            let r = self.raw_from(src, method, path, &bytes, &ct, paced, timeout).await?;
             if r.status == 429 {
                 self.throttled.fetch_add(1, Ordering::Relaxed);
                 tokio::time::sleep(r.retry_after().unwrap_or(Duration::from_secs(2)).min(Duration::from_secs(30)))

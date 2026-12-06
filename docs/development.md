@@ -235,17 +235,24 @@ its own page), then:
 - it reads `/api/v1/events` as the Overview page does, and as the page does each time that stream opens (again,
   after a restart say) it reads every car's `GET /api/v1/cars/{car}/now` once, 8 at a time (the stream sends a car's
   Now only with the car's next change; `report.json`'s `stream.rest_nows`). A log is shown once a `now` of its car, on
-  the stream or from that read, carries an `at_ms` at its newest values; a car whose oldest unshown data is older than `--threshold-secs` (5 s) is a **stall**, and a
+  the stream or from that read, carries an `at_ms` at its newest values (each `now` by its own values, even one older
+  than a `now` before it); a car whose oldest unshown data is older than `--threshold-secs` (5 s) is a **stall**, and a
   report of its own is written at once (`stalls/stall-NNNN-<car>.json`: `/system/health` with what holds each car
-  and the live stats, the car's REST Now and health, the full rebuild, the chaos running, the server's log), again
-  every minute while it lasts. Its `verdict` says whether the REST Now had the data (the live stream did not carry
-  it) or was behind too; the stream's state is read before the REST reads and after them, and a stream that caught
-  up while they were out is named in the verdict (which came first is then not known). Both are judged against the
-  log the stall waits on as the capture begins (`waits_on`): a stall goes on with the car's next log while that one
+  and the live stats, the car's REST Now and health, the full rebuild, the chaos running, the server's log, the car's
+  Now as the stream built it, `stream_now`), again every minute while it lasts, and its `stall` gets its `ended_ms`
+  once the run saw it end (and is written once more as the run ends). The car's live values (its bridge's live
+  stream) are not in it: only a Stream Deck link's token reads them. Its `verdict` says whether the REST Now had the
+  data (the live stream did not carry it) or was behind too; the stream's state (its latest `now` of the car) is read
+  before the REST reads and after them, and a stream that caught up while they were out is named in the verdict
+  (which came first is then not known). A REST Now with the log's values from the car whose own `at_ms` is over 30 s
+  older than the log was read half-written (`data: /now read mid-merge`), and a REST read reset or closed within 50 ms
+  of going out was `refused` (not `unknown`). The REST Now and the stream are judged against the log the stall waits on as the capture begins (`waits_on`): a stall goes on with the car's next log while that one
   is late too, and is `ended` only once the run saw it end. With `--browser`, a line of the browser watcher it
   cannot read is kept as a watch error of its car and fails the run, as a page exception does.
 - the captures take 16 slots at most, and one car's at a time (a car's next waits its turn; a stall wanted again
-  while its capture waits is still one capture). A capture is written once `/system/health` and the car's REST Now
+  while its capture waits is still one capture). Each slot's 4 reads come from a loopback address of its own
+  (127.0.0.10 on, `source_address` in the capture): the server takes 32 connections from one address and drops the
+  rest unanswered, which 16 captures from one address went over. A capture is written once `/system/health` and the car's REST Now
   answered; the car's health and the full rebuild get 5 s, and the connections row it shows (`overview_row`, with
   `overview_row_read_ms`) is the one the 15 s look at `/integrations/overview` read, never a read of the whole page
   of its own. None starts while the server is being restarted. One whose read the server was not there to answer
