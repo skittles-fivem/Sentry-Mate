@@ -398,8 +398,13 @@ pub(crate) fn kept<T: DeserializeOwned>(db: &Db, ns: &str, key: &str) -> Result<
 }
 
 pub(crate) fn put<T: Serialize>(db: &Db, ns: &str, key: &str, v: &T) -> Result<()> {
+    put_waited(db, ns, key, v).map(drop)
+}
+
+/// [`put`], and how long it waited for the store's own locks ([`db::Kv::put_waited`]).
+fn put_waited<T: Serialize>(db: &Db, ns: &str, key: &str, v: &T) -> Result<std::time::Duration> {
     let b = serde_json::to_vec(v).map_err(|e| crate::Error::Damaged(format!("{key}: {e}")))?;
-    Ok(db.kv().put(ns, key, &b)?)
+    Ok(db.kv().put_waited(ns, key, &b)?)
 }
 
 fn car_key(car: CarId) -> String {
@@ -580,7 +585,7 @@ impl Holdable for NowAt {
 impl Holdable for NowFrom {
     const RANK: u8 = 0;
     fn write(db: &Db, key: &str, v: Option<&Self>) -> Result<()> {
-        write_now_from(db, key, v.map_or(&BTreeMap::new(), |m| &m.0))
+        write_now_from(db, key, v.map_or(&BTreeMap::new(), |m| &m.0)).map(drop)
     }
 }
 
@@ -758,7 +763,7 @@ impl Hold {
                     write(&self.db, key, v.as_ref())?;
                     continue;
                 }
-                let _through = through(self.kv, key);
+                let _through = through(&self.db, key)?;
                 if self.still_held(key, v.as_ref()) {
                     write(&self.db, key, v.as_ref())?;
                 }
@@ -801,33 +806,21 @@ impl Hold {
 /// Taken around the live fast path's write of a car's newest values' times and sources ([`put_now_at_through`],
 /// [`put_now_from_through`]) and around a hold's write of the same records ([`Hold::write`]): the two never cross,
 /// so the hold never writes the copy it took over the newer one the live path wrote meanwhile, and the live path's
-/// look at what is stored and its write are one. One lock per record (a db's key), not one for all: what it keeps
-/// apart is the writes of one record, and every car's merge writes its own (one lock for all had each car's merge
-/// wait for every other car's syncs). Records share [`THROUGH_STRIPES`] locks by a hash of their db and key
-/// ([`through`]). One is held at a time, never two (a merge's two records are written one after the other, a hold's
-/// one by one), so they need no order among them. Taken before [`HELD`], never while it is held.
-static THROUGH: [std::sync::Mutex<()>; THROUGH_STRIPES] = [const { std::sync::Mutex::new(()) }; THROUGH_STRIPES];
-
-const THROUGH_STRIPES: usize = 64;
-
-/// The lock of `key` of the db whose key/value store is at `kv` ([`THROUGH`]).
-fn through(kv: usize, key: &str) -> std::sync::MutexGuard<'static, ()> {
-    THROUGH[through_stripe(kv, key)].lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn through_stripe(kv: usize, key: &str) -> usize {
-    use std::hash::{Hash, Hasher};
-    // (the same keys every time: one record, one lock, as long as the process runs)
-    let mut h = std::hash::DefaultHasher::new();
-    (kv, key).hash(&mut h);
-    usize::try_from(h.finish() % THROUGH_STRIPES as u64).unwrap_or(0)
+/// look at what is stored and its write are one. One lock per record (the store's [`db::Kv::lock_record`]), not one
+/// for all: what it keeps apart is the writes of one record, and every car's merge writes its own (one lock for all
+/// had each car's merge wait for every other car's syncs). Records share the store's 64 stripes, a record's the one
+/// its writes take too (two records that share one wait for each other once, not twice), and another store's records
+/// never share them. One is held at a time, never two (a merge's two records are written one after the other, a
+/// hold's one by one), so they need no order among them. Taken before [`HELD`], never while it is held.
+fn through<'a>(db: &'a Db, key: &str) -> Result<std::sync::MutexGuard<'a, ()>> {
+    Ok(db.kv().lock_record(NS, key)?)
 }
 
 /// [`through`], and how long it was waited for.
-fn through_timed(kv: usize, key: &str) -> (std::sync::MutexGuard<'static, ()>, std::time::Duration) {
+fn through_timed<'a>(db: &'a Db, key: &str) -> Result<(std::sync::MutexGuard<'a, ()>, std::time::Duration)> {
     let t = std::time::Instant::now();
-    let g = through(kv, key);
-    (g, t.elapsed())
+    let g = through(db, key)?;
+    Ok((g, t.elapsed()))
 }
 
 /// Whether the live fast path writes `key` straight to the db, held or not.
@@ -1071,35 +1064,39 @@ pub(crate) fn put_now_at(db: &Db, car: CarId, m: &BTreeMap<String, u64>) -> Resu
 pub(crate) struct Through {
     /// Held or written (`false`: no hold, and stored as it is already: [`stored`]).
     pub written: bool,
-    /// The wait for the records' locks ([`THROUGH`]: a hold's write of the same record, or another car's write
-    /// whose record shares the lock), the rest of the time being the look at what is stored and the write.
+    /// The waits for locks: the records' own ([`through`]: a hold's write of the same record, or another car's
+    /// write whose record shares the lock) and the store's around its write ([`db::Kv::put_waited`]: a compaction
+    /// taking records into a bundle, a write of a key that shares its stripe). The rest of the time is the look at
+    /// what is stored and the write.
     pub waited: std::time::Duration,
 }
 
 /// [`put_now_at`] for the live fast path, which never takes the car's lock and so is no part of a hold: written to
 /// the db at once (a hold dropped unwritten, a rebuild stopped, never loses it), and the held copy, when the car's
 /// records are held, replaced too (so the hold's own write later writes this, never an older one). The db is written
-/// only when what it stores is not this already ([`stored`], held or not).
+/// only when what it stores is not this already ([`stored`], held or not). Under the car's Now lock, as every other
+/// write of these records ([`put_now_at`], [`put_now_from`]: a rebuild's, held or not) is: no hold's copy of them is
+/// put between this one's look at the hold and its write.
 pub(crate) fn put_now_at_through(db: &Db, car: CarId, m: &BTreeMap<String, u64>) -> Result<Through> {
     let key = format!("car/{car}/now_at");
-    let (_through, waited) = through_timed(kv_of(db), &key);
+    let (_through, mut waited) = through_timed(db, &key)?;
     let held = held_put(db, &key, Some(std::sync::Arc::new(NowAt(m.clone()))));
     if stored(db, &key, Some(m)) {
         return Ok(Through { written: held, waited });
     }
-    put(db, NS, &key, m)?;
+    waited += put_waited(db, NS, &key, m)?;
     Ok(Through { written: true, waited })
 }
 
 /// [`put_now_from`] for the live fast path, as [`put_now_at_through`].
 pub(crate) fn put_now_from_through(db: &Db, car: CarId, m: &BTreeMap<String, model::Input>) -> Result<Through> {
     let key = format!("car/{car}/now_from");
-    let (_through, waited) = through_timed(kv_of(db), &key);
+    let (_through, mut waited) = through_timed(db, &key)?;
     let held = held_put(db, &key, (!m.is_empty()).then(|| std::sync::Arc::new(NowFrom(m.clone()))));
     if stored(db, &key, (!m.is_empty()).then_some(m)) {
         return Ok(Through { written: held, waited });
     }
-    write_now_from(db, &key, m)?;
+    waited += write_now_from(db, &key, m)?;
     Ok(Through { written: true, waited })
 }
 
@@ -1325,13 +1322,12 @@ pub(crate) fn put_now_from(db: &Db, car: CarId, m: &BTreeMap<String, model::Inpu
     Ok(true)
 }
 
-fn write_now_from(db: &Db, key: &str, m: &BTreeMap<String, model::Input>) -> Result<()> {
-    let key = key.to_string();
+/// How long it waited for the store's own locks ([`put_waited`]).
+fn write_now_from(db: &Db, key: &str, m: &BTreeMap<String, model::Input>) -> Result<std::time::Duration> {
     if m.is_empty() {
-        db.kv().delete(NS, &key)?;
-        return Ok(());
+        return Ok(db.kv().delete_waited(NS, key)?.1);
     }
-    put(db, NS, &key, m)
+    put_waited(db, NS, key, m)
 }
 
 fn api_key(car: CarId, input: model::Input, d: u32) -> String {
@@ -1704,14 +1700,6 @@ mod tests {
         }
     }
 
-    /// Taken by the tests that slow their db's writes ([`Db::pause_writes`]) and time them: the records' locks
-    /// ([`THROUGH`]) are the process's, so one such test holding a lock through a slow write would slow another's car
-    /// whose record shares it.
-    fn slow_disk() -> std::sync::MutexGuard<'static, ()> {
-        static SLOW_DISK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        SLOW_DISK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     fn test_db() -> (Db, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let data = dir.path().join("data");
@@ -1959,7 +1947,6 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn a_now_s_times_as_stored_already_are_not_written_again() {
-        let _slow = slow_disk();
         let (db, _dir) = test_db();
         let car: CarId = 5;
         let at = |ms: u64| BTreeMap::from([("speed".to_string(), ms)]);
@@ -1997,9 +1984,10 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn many_cars_now_times_are_written_through_at_once() {
-        let _slow = slow_disk();
         let (db, _dir) = test_db();
         const CARS: CarId = 64;
+        // (the store's names key, written at its first use: once a store, before its disk is slowed)
+        assert!(get::<BTreeMap<String, u64>>(&db, NS, "car/0/now_at").unwrap().is_none());
         let slow = std::time::Duration::from_millis(100);
         db.pause_writes(slow);
         let at = |car: CarId| BTreeMap::from([("speed".to_string(), 1_000 + u64::from(car))]);
@@ -2020,7 +2008,7 @@ mod tests {
         });
         let took = t.elapsed();
         // one after the other: CARS × slow at least (6.4 s); at once, a few writes' time (cars whose records share a
-        // lock of their own or of the store's wait for each other)
+        // lock wait for each other)
         assert!(took < slow * CARS / 3, "{took:?} for {CARS} cars, {slow:?} each; waited {waited:?}");
         // (most cars' records have a lock of their own: they waited for none)
         assert!(waited.iter().filter(|w| **w < slow / 2).count() > CARS as usize / 4, "{waited:?}");
@@ -2034,14 +2022,14 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn a_holds_write_and_a_live_write_of_the_same_record_never_cross() {
-        let _slow = slow_disk();
         let (db, _dir) = test_db();
         let car: CarId = 9;
         let key = format!("car/{car}/now_at");
         let at = |ms: u64| BTreeMap::from([("speed".to_string(), ms)]);
         let hold = Hold::of(&db, Some(car));
-        // (a rebuild's log, its Now held)
+        // (a rebuild's log, its Now held; the store's names key written at its first use, before its disk is slowed)
         put_now_at(&db, car, &at(1_000)).unwrap();
+        assert!(get::<BTreeMap<String, u64>>(&db, NS, &key).unwrap().is_none());
         let slow = std::time::Duration::from_secs(1);
         db.pause_writes(slow);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2053,9 +2041,9 @@ mod tests {
             hold
         });
         rx.recv().unwrap();
-        // (the hold has the record's lock: it writes it, slowly)
+        // (the hold has the record's lock: it writes it, slowly. The db's own lock: no other test's record shares it)
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while THROUGH[through_stripe(kv_of(&db), &key)].try_lock().is_ok() {
+        while !db.kv().record_locked(NS, &key).unwrap() {
             assert!(std::time::Instant::now() < until, "the hold never took the record's lock");
             std::thread::yield_now();
         }

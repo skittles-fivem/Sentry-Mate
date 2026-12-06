@@ -1891,18 +1891,21 @@ for every other car's syncs, one after the other.
 
 **What changed.**
 
-- That lock is one per record: 64 locks, a record's chosen by a hash of its store and its key. What it keeps is as
-  before, per record: the live path's look at what is stored and its write are one, and a hold's write of a record
-  and the live path's write of it never cross (the hold writes only what it still holds, under the record's lock).
-  Nothing ever held two of these locks at once (a merge writes its two records one after the other, a hold its
-  records one by one), so they need no order.
+- That lock is one per record: the key/value store's own (`Kv::lock_record`), 64 locks a store, a record's the
+  stripe its writes take too (two records that share one share the other, and wait for each other once, not twice;
+  another store's records never share them). What it keeps is as before, per record: the live path's look at what is
+  stored and its write are one, and a hold's write of a record and the live path's write of it never cross (the
+  hold writes only what it still holds, under the record's lock). Nothing ever held two of these locks at once (a
+  merge writes its two records one after the other, a hold its records one by one), so they need no order.
 - The live path's write of a record the store has as it is already is left out while a hold of the car's records is
   on too: the held copy is replaced as before, nothing is written (the hold writes it later as it holds it).
-- `engine.live.merge.through_wait` counts, of `now_times`, the wait for those locks: what is left is the look at
-  what is stored and the writes.
+- `engine.live.merge.through_wait` counts, of `now_times`, the waits for locks: those records' own, and the store's
+  around their writes (`Kv::put_waited`: a compaction taking records into a bundle, a write of a key that shares the
+  stripe). What is left is the look at what is stored and the writes.
 
 **Proven** (`crates/engine`): `many_cars_now_times_are_written_through_at_once` (64 cars' writes on a disk slowed to
 100 ms a write take under a third of the 6.4 s they would one after the other),
+`many_cars_fast_path_merges_on_a_slow_disk_run_at_once` (the same through the engine's whole merge, 32 cars),
 `a_holds_write_and_a_live_write_of_the_same_record_never_cross`,
 `a_now_s_times_as_stored_already_are_not_written_again`,
 `a_holds_write_never_puts_an_older_now_over_the_live_one`,

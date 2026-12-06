@@ -111,6 +111,8 @@ pub struct Kv {
     init: Mutex<()>,
     /// Writes of the same key one at a time (their temporary file is the same).
     stripes: Vec<Mutex<()>>,
+    /// The callers' own locks of records ([`Kv::lock_record`]), striped as `stripes`.
+    records: Vec<Mutex<()>>,
     /// Writers share it; a bundle taking records in holds it alone, so no record changes between being read and
     /// its own file being removed.
     gate: RwLock<()>,
@@ -182,6 +184,7 @@ impl Kv {
             names: OnceLock::new(),
             init: Mutex::new(()),
             stripes: (0..STRIPES).map(|_| Mutex::new(())).collect(),
+            records: (0..STRIPES).map(|_| Mutex::new(())).collect(),
             gate: RwLock::new(()),
             compacting: Mutex::new(()),
             bundles: Mutex::default(),
@@ -380,6 +383,12 @@ impl Kv {
     }
 
     pub fn put(&self, ns: &str, key: &str, value: &[u8]) -> Result<()> {
+        self.put_waited(ns, key, value).map(drop)
+    }
+
+    /// [`Kv::put`], and how long it waited for the store's own locks (a compaction taking records into a bundle, a
+    /// write of a key that shares its stripe), the rest of its time being the write.
+    pub fn put_waited(&self, ns: &str, key: &str, value: &[u8]) -> Result<std::time::Duration> {
         if value.len() > MAX_VALUE {
             return Err(Error::invalid(format!("a value can be at most {MAX_VALUE} bytes")));
         }
@@ -389,9 +398,29 @@ impl Kv {
         let mut packed = codec::compress(value, self.ctx.level(Which::Hot))?;
         b.extend_from_slice(&packed);
         packed.zeroize();
+        let t = std::time::Instant::now();
         let _shared = self.gate.read().map_err(|_| Error::invalid("kv lock"))?;
         let _one = self.stripes[stripe].lock().map_err(|_| Error::invalid("kv lock"))?;
-        self.ctx.write_atomic(&file, &b)
+        let waited = t.elapsed();
+        self.ctx.write_atomic(&file, &b)?;
+        Ok(waited)
+    }
+
+    /// A lock of the record `key` of `ns` for the caller's own use, held by one caller at a time: a look at what is
+    /// stored and a write that must be one, or writes of the same record by two callers that must not cross. The store
+    /// itself never takes it (its reads and writes go on while it is held). Records share [`STRIPES`] locks, each
+    /// record's the stripe its writes take too: two records that share one share the other, so they wait for each
+    /// other once, not twice. A store's locks are its own (another store's records never share them).
+    pub fn lock_record(&self, ns: &str, key: &str) -> Result<std::sync::MutexGuard<'_, ()>> {
+        let (_, _, stripe) = self.file(ns, key)?;
+        Ok(self.records[stripe].lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    /// Whether some caller holds the lock of the record ([`Kv::lock_record`]) now (tests only).
+    #[doc(hidden)]
+    pub fn record_locked(&self, ns: &str, key: &str) -> Result<bool> {
+        let (_, _, stripe) = self.file(ns, key)?;
+        Ok(matches!(self.records[stripe].try_lock(), Err(std::sync::TryLockError::WouldBlock)))
     }
 
     /// Writes a record the way it was written before values were compressed (for tests of old data).
@@ -409,9 +438,16 @@ impl Kv {
 
     /// Whether there was such a key.
     pub fn delete(&self, ns: &str, key: &str) -> Result<bool> {
+        self.delete_waited(ns, key).map(|(was, _)| was)
+    }
+
+    /// [`Kv::delete`], and how long it waited for the store's own locks (as [`Kv::put_waited`]).
+    pub fn delete_waited(&self, ns: &str, key: &str) -> Result<(bool, std::time::Duration)> {
         let (file, hash, stripe) = self.file(ns, key)?;
+        let t = std::time::Instant::now();
         let _shared = self.gate.read().map_err(|_| Error::invalid("kv lock"))?;
         let _one = self.stripes[stripe].lock().map_err(|_| Error::invalid("kv lock"))?;
+        let waited = t.elapsed();
         let own = self.loose(&file, ns, key)?;
         let bundled = self.bundled(file.parent().unwrap_or(&self.dir), &hash, ns, key)?.is_some();
         if bundled {
@@ -424,11 +460,12 @@ impl Kv {
         } else {
             remove_if_exists(&file)?;
         }
-        Ok(match own {
+        let was = match own {
             Some(Loose::Value(_)) => true,
             Some(Loose::Deleted) => false,
             None => bundled,
-        })
+        };
+        Ok((was, waited))
     }
 
     /// The namespace's bundle files of the split in use.

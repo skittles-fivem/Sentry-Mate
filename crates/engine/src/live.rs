@@ -433,8 +433,9 @@ pub struct MergeSpent {
     /// Writing when and from where the Now's values came (the car's lock not held: written to the store at once),
     /// under the Now lock.
     pub now_times: Spent,
-    /// Of `now_times`, the wait for those records' locks (a full rebuild's write of the same record, or a write of
-    /// another car's record that shares the lock): the rest is the look at what is stored and the write.
+    /// Of `now_times`, the waits for locks: those records' own (a full rebuild's write of the same record, or a write
+    /// of another car's record that shares the lock) and the store's around their writes (a compaction taking records
+    /// into a bundle, a write of a key that shares its stripe). The rest is the look at what is stored and the writes.
     pub through_wait: Spent,
     /// Storing the Now (a commit of the fleet's journal, which every car shares), under the Now lock.
     pub set_now: Spent,
@@ -1867,6 +1868,40 @@ mod tests {
         // (the very same reading again: not kept, its time under the lock counted all the same)
         assert!(!e.put_off_can(Input::TeslafiApi, car, t, off).unwrap());
         assert_eq!(e.live_stats().merge.off_can.n, 2);
+    }
+
+    /// Many cars' fast-path merges at once on a slow disk: each car's merge writes its Now's times waiting for no other
+    /// car's write (one lock for all had each merge wait for every other car's syncs, the merges falling behind with
+    /// every car added).
+    #[test]
+    fn many_cars_fast_path_merges_on_a_slow_disk_run_at_once() {
+        const CARS: u32 = 32;
+        let (_dir, e, first) = kit();
+        let mut cars = vec![first];
+        while cars.len() < CARS as usize {
+            cars.push(other_car(&e, first));
+        }
+        let t = crate::now_ms() / 1_000 * 1_000 - 5_000;
+        let slow = Duration::from_millis(100);
+        e.db().pause_writes(slow);
+        let start = Instant::now();
+        std::thread::scope(|s| {
+            for &car in &cars {
+                let e = &e;
+                s.spawn(move || e.note_now_live(car, &[reading(t, 1.0)], Input::TeslaApi).unwrap());
+            }
+        });
+        let took = start.elapsed();
+        e.db().pause_writes(Duration::ZERO);
+        let m = e.live_stats().merge;
+        assert_eq!(m.now_times.n, u64::from(CARS), "{m:?}");
+        // each merge writes its car's times (one write at least): one after the other, CARS × slow at least (3.2 s);
+        // at once, a few writes' time (cars whose records share a lock wait for each other)
+        assert!(took < slow * CARS / 3, "{took:?} for {CARS} cars, {slow:?} a write: {m:?}");
+        assert!(m.now_times.max_us < u64::try_from((slow * CARS / 3).as_micros()).unwrap(), "{m:?}");
+        for &car in &cars {
+            assert_eq!(now_at(&e, car), Some(t));
+        }
     }
 
     fn off(input: Input, car: CarId, at_ms: u64, version: Option<&str>, locked: bool) -> Item {
