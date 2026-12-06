@@ -2644,6 +2644,38 @@ mod now_again_tests {
         assert_eq!(query::now::now_view(&e, car).unwrap().state, "parked");
     }
 
+    /// A log the car's lane merges has the car's sending thread send the Now at once only when the Now moves on to
+    /// it: an older log (a backlog's) or one of the same second (the fast path merged it first) that still fills a
+    /// value in leaves its Now to its window's send, which a rebuild of the car holds to one a second.
+    #[test]
+    fn the_lanes_send_at_once_is_only_for_a_log_newer_than_the_now() {
+        let (e, car, _rt, _dir) = engine();
+        let _rx = e.subscribe();
+        let t0 = now_ms() / 1000 * 1000 - 10 * 60_000;
+        let still = |t_ms: u64| model::Sample { t_ms, speed_kmh: Some(0.0), ..model::Sample::default() };
+        let sent = || e.live_stats().sent_by_log;
+        // (an API's value in the Now first: an older SMO log is then merged value by value, not passed over whole)
+        let api = model::Sample { t_ms: t0 - 120_000, outside_temp_c: Some(12.0), ..model::Sample::default() };
+        e.note_now_from(car, &[api], model::Input::TeslaApi).unwrap();
+        e.note_now_from_log(car, &[still(t0)]).unwrap();
+        assert_eq!(sent(), 1, "a log newer than the Now");
+        // a backlog's log from a minute before, with a value the Now has none of: merged, not sent at once
+        let older = model::Sample { t_ms: t0 - 60_000, soc: Some(70.0), ..model::Sample::default() };
+        e.note_now_from_log(car, &[older]).unwrap();
+        let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+        assert_eq!((n.at_ms, n.sample.soc), (t0, Some(70.0)), "{n:?}");
+        assert_eq!(sent(), 1, "an older log's Now waits for its window's send");
+        // the same second again with a value it lacked: merged, not sent at once either
+        let same = model::Sample { t_ms: t0, odometer_km: Some(12_345.0), ..model::Sample::default() };
+        e.note_now_from_log(car, &[same]).unwrap();
+        let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
+        assert_eq!(n.sample.odometer_km, Some(12_345.0), "{n:?}");
+        assert_eq!(sent(), 1, "a log of the Now's own second waits for its window's send");
+        // the next log: at once
+        e.note_now_from_log(car, &[still(t0 + 60_000)]).unwrap();
+        assert_eq!(sent(), 2, "a newer log's Now goes at once");
+    }
+
     /// SMO says P, TeslaFi says P a minute before its 30 km/h: the P holds the car still whichever of TeslaFi's two
     /// comes first (the late P is from inside the two minutes a P holds against a speed, so it takes).
     #[test]

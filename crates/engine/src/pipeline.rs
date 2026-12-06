@@ -1108,14 +1108,18 @@ impl Engine {
     }
 
     /// [`Self::note_now_from`] for a log's newest values (the car's lane, or a worker, working on it): once its merge
-    /// changed what is stored of the car's Now (not only held by a rebuild's day, which a stop drops unwritten; the
-    /// fast path's merge of the same log, made first, leaves nothing new), the car's sending thread sends it at once
-    /// ([`Engine::live_send_ask`]), as the live fast path's merge does. Not only after the log's window is rebuilt: a
-    /// rebuild of the car running holds that send back to one a [`crate::Options::rebuild_now_gap_ms`], and a log the
-    /// fast path did not read (its queue full, the log left to the pipeline) would reach the page seconds after its
-    /// Now was stored. Nobody listening (a full rebuild's shadow): nothing to send.
-    fn note_now_from_log(&self, car: CarId, samples: &[Sample]) -> Result<()> {
-        if self.note_now_with(car, samples, Input::Smo, false)? && self.inner.events.receiver_count() > 0 {
+    /// stored the car's Now (not only into a rebuild's day holding it, which a stop drops unwritten) and moved it on
+    /// to the log, the car's newest, the car's sending thread sends it at once ([`Engine::live_send_ask`]), as the
+    /// live fast path's merge does. Not only after the log's window is rebuilt: a rebuild of the car running holds
+    /// that send back to one a [`crate::Options::rebuild_now_gap_ms`], and a log the fast path did not read (its queue
+    /// full, the log left to the pipeline) would reach the page seconds after its Now was stored. A log no newer than
+    /// the Now (a backlog's, or one the fast path merged and sent already) that still filled a value in leaves that
+    /// to its window's send, held back as ever while a rebuild runs: a backlog worked through never sends a Now a
+    /// log, and a log the fast path sent is not sent twice. Nobody listening (a full rebuild's shadow): nothing to
+    /// send.
+    pub(crate) fn note_now_from_log(&self, car: CarId, samples: &[Sample]) -> Result<()> {
+        let merged = self.note_now_with(car, samples, Input::Smo, false)?;
+        if merged.changed && merged.newest && self.inner.events.receiver_count() > 0 {
             self.inner.live.note_sent_by_log();
             self.live_send_ask(car);
         }
@@ -1133,9 +1137,8 @@ impl Engine {
         self.note_now_with(car, samples, input, true).map(drop)
     }
 
-    /// The merge into the car's Now: whether it changed what is stored of it (the Now, [`Db::set_now`], or when and
-    /// from where its values came; `false`: nothing to merge, nothing changed, or held by a rebuild's day).
-    fn note_now_with(&self, car: CarId, samples: &[Sample], input: Input, live: bool) -> Result<bool> {
+    /// The merge into the car's Now: what it did ([`NowMerged`]).
+    fn note_now_with(&self, car: CarId, samples: &[Sample], input: Input, live: bool) -> Result<NowMerged> {
         // (an API's fix merged: the newest known, should a merge not be able to read the store's)
         if input != Input::Smo {
             self.inner.live.note_api_fix(car, live_gps::newest_fix_in(samples, input), false);
@@ -1172,8 +1175,7 @@ impl Engine {
     }
 
     /// The merge into the car's Now, under its Now lock: `None` (nothing written) when it needs the API's newest fix
-    /// and `fix` has not read it yet, else whether what is stored of the Now changed
-    /// ([`Self::note_now_with`]).
+    /// and `fix` has not read it yet, else what it did ([`Self::note_now_with`]).
     fn note_now_locked(
         &self,
         car: CarId,
@@ -1181,14 +1183,14 @@ impl Engine {
         input: Input,
         live: bool,
         fix: &ApiFix,
-    ) -> Result<Option<bool>> {
-        let Some(last) = samples.last() else { return Ok(Some(false)) };
+    ) -> Result<Option<NowMerged>> {
+        let Some(last) = samples.last() else { return Ok(Some(NowMerged::NOTHING)) };
         let db = &self.inner.db;
         let kept = self.now_kept(car)?;
         let mut from = records::now_from(db, car)?;
         if input == Input::Smo && from.is_empty() && kept.as_ref().is_some_and(|n| n.at_ms > last.t_ms) {
             // SMO alone, and an older log than what is kept
-            return Ok(Some(false));
+            return Ok(Some(NowMerged::NOTHING));
         }
         // each value from the newest second that has it, starting from what was kept
         let mut merged = kept.as_ref().map(|n| n.sample.clone()).unwrap_or_default();
@@ -1260,6 +1262,8 @@ impl Engine {
             }
         }
         let at_ms = kept.as_ref().map_or(last.t_ms, |n| n.at_ms.max(last.t_ms));
+        // (the Now moved on to these samples: the car's newest)
+        let newest = kept.as_ref().is_none_or(|n| n.at_ms < last.t_ms);
         merged.t_ms = at_ms;
         // driving by the gear; by the speed only with no gear known and no charge going on (a car in P, or plugged in
         // and charging, that shows a km/h or two stands still). A P or a charge older than the speed by more than
@@ -1375,7 +1379,7 @@ impl Engine {
                 if newer {
                     h.insert(car, now);
                 }
-                return Ok(Some(false));
+                return Ok(Some(NowMerged::NOTHING));
             }
         }
         let at_ms = now.at_ms;
@@ -1387,7 +1391,7 @@ impl Engine {
         }
         // the drive or charge going on, for the Now until the history has it
         self.inner.live.note_activity(car, input, samples, at_ms, now_gear, now_charging, now_doing);
-        Ok(Some(now_moved || times_moved))
+        Ok(Some(NowMerged { changed: now_moved || times_moved, newest }))
     }
 
     /// Holds the cars' Now worked out from logs in memory (`on`) until [`Engine::now_write_held`] writes them;
@@ -3661,6 +3665,20 @@ enum ApiFix {
     Unread,
     Read(Box<Option<(Sample, Input)>>),
     Busy,
+}
+
+/// What a merge into a car's Now did ([`Engine::note_now_with`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NowMerged {
+    /// What is stored of the Now changed (the Now, [`Db::set_now`], or when and from where its values came); `false`:
+    /// nothing to merge, nothing changed, or held by a rebuild's day.
+    changed: bool,
+    /// The Now moved on to the merged samples: their newest second is newer than the Now's (or there was none).
+    newest: bool,
+}
+
+impl NowMerged {
+    const NOTHING: Self = Self { changed: false, newest: false };
 }
 
 /// The Now's own position as an API's fix, where an API input sent it (`s` its values, `at` when each was recorded,

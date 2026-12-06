@@ -1895,10 +1895,14 @@ fn a_rebuild_sends_the_newest_values_once_a_second_and_the_last_at_its_end() {
         // (the clock stood still: logs told outside a rebuild are not held back)
         let live = nows(&mut rx);
         // (each live log's newest values go out twice: as soon as it arrives, from the live fast path, and once its
-        // window is rebuilt)
+        // window is rebuilt. The car's lane sends a log's Now at once only where its merge moved the Now on: a log the
+        // fast path did not read (the first, its car not known yet), or one the lane merged a moment before the fast
+        // path did, which sends it too; at most one more a log, every event one of these)
+        let s = k.engine.live_stats();
+        assert!(s.sent <= 40 && s.sent_by_log <= 40, "{s:?}");
         assert!(
-            live.len() as u64 >= windows && live.len() as u64 <= windows + 40,
-            "a newest-values event for every window of the live logs and every log: {} for {windows}",
+            live.len() as u64 >= windows && live.len() as u64 <= windows + s.sent + s.sent_by_log,
+            "a newest-values event for every window of the live logs and every log: {} for {windows}, {s:?}",
             live.len()
         );
 
