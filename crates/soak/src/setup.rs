@@ -38,32 +38,153 @@ fn expect(r: &Resp, what: &str) -> Res<Value> {
     if r.ok() { Ok(r.json()) } else { Err(format!("{what}: {} {} {}", r.status, r.code(), r.short())) }
 }
 
-/// Uploads files as one import (one file, or TeslaFi's several), as the Import page does: its id.
+/// How long an import's call that gets no answer (the server down for a restart: a graceful stop may wait 120 s for
+/// SIGTERM before the kill, then the server starts again) or a `503` (stopping, starting) is sent again before it is
+/// given up.
+pub const IMPORT_DOWN_MAX: Duration = Duration::from_secs(180);
+
+/// How long the upload waits before a chunk that got no answer is sent again.
+const DOWN_RETRY: Duration = if cfg!(test) { Duration::from_millis(20) } else { Duration::from_secs(2) };
+
+/// The longest wait a `Retry-After` gets here (then the call is sent again).
+const RETRY_AFTER_MAX: Duration = Duration::from_secs(10);
+
+/// The statuses of an import that holds the server's one import slot (the server's `UNFINISHED`).
+pub const UNFINISHED: [&str; 4] = ["uploading", "checking", "ready", "importing"];
+
+/// An import made on the server (`POST /imports`), its files not sent yet. From here it holds the server's one import
+/// slot until it is done, fails or is deleted ([`forget_import`]).
+pub struct Created {
+    pub id: String,
+    chunk: usize,
+}
+
+/// Uploads files as one import (one file, or TeslaFi's several), as the Import page does: its id. An upload that
+/// fails once the import is made deletes it ([`forget_import`]), so it does not hold the import slot.
 pub async fn upload_import(web: &Web, files: &[(String, PathBuf)], stop: &Stop) -> Res<String> {
+    let made = create_import(web, files, stop).await?;
+    if let Err(e) = send_files(web, &made, files, stop).await {
+        let gone = forget_import(web, &made.id).await;
+        return Err(format!("{e} (import {}: {gone})", made.id));
+    }
+    Ok(made.id)
+}
+
+/// The import made for `files` (`POST /imports`), not sent yet ([`send_files`]).
+pub async fn create_import(web: &Web, files: &[(String, PathBuf)], stop: &Stop) -> Res<Created> {
     let mut sizes = Vec::new();
     for (name, path) in files {
         let n = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len();
         sizes.push(json!({ "name": name, "bytes_total": n }));
     }
     let body = if files.len() == 1 { sizes.first().cloned().unwrap_or(Value::Null) } else { json!({ "files": sizes }) };
-    // (a refused connection sent nothing: the server is down for a restart, so it is asked again once it is back)
-    let t0 = std::time::Instant::now();
-    let mut sent = web.send("POST", "/api/v1/imports", body.clone()).await;
-    while let Err(e) = &sent
-        && e.contains("Connection refused")
-        && t0.elapsed() < Duration::from_secs(180)
-        && !crate::util::nap(&mut stop.clone(), Duration::from_millis(500)).await
-    {
-        sent = web.send("POST", "/api/v1/imports", body.clone()).await;
+    // (a refused connection sent nothing, nor did a 503 make anything: the server is down for a restart, or stopping
+    // or starting, so it is asked again once it is back)
+    let t0 = Instant::now();
+    let mut stop = stop.clone();
+    loop {
+        let sent = web.send("POST", "/api/v1/imports", body.clone()).await;
+        let wait = match &sent {
+            Err(e) if e.contains("Connection refused") => ANSWER_RETRY,
+            Ok(r) if r.status == 503 => r.retry_after().unwrap_or(DOWN_RETRY).min(RETRY_AFTER_MAX),
+            _ => Duration::ZERO,
+        };
+        if wait.is_zero() || t0.elapsed() > IMPORT_DOWN_MAX || nap(&mut stop, wait).await {
+            let made = expect(&sent?, "making the import")?;
+            let id = made["id"].as_str().ok_or("the import has no id")?.to_string();
+            let chunk = made["chunk_max_bytes"].as_u64().unwrap_or(900_000).clamp(64 * 1024, 4 << 20) as usize;
+            return Ok(Created { id, chunk });
+        }
     }
-    let made = expect(&sent?, "making the import")?;
-    let id = made["id"].as_str().ok_or("the import has no id")?.to_string();
-    let chunk = made["chunk_max_bytes"].as_u64().unwrap_or(900_000).clamp(64 * 1024, 4 << 20) as usize;
+}
+
+/// The files of an import made by [`create_import`] sent (`stopped` when the run stops first). The job is left as it
+/// is on an error.
+pub async fn send_files(web: &Web, made: &Created, files: &[(String, PathBuf)], stop: &Stop) -> Res<()> {
     for (i, (_, path)) in files.iter().enumerate() {
         let index = (files.len() > 1).then_some(i);
-        upload_file(web, &id, index, path, chunk, stop).await?;
+        upload_file(web, &made.id, index, path, made.chunk, stop).await?;
     }
-    Ok(id)
+    Ok(())
+}
+
+/// An import's call sent until it gets an answer that is not `503` (the server stopping or starting: its
+/// `Retry-After` waited, at most [`RETRY_AFTER_MAX`]), within [`IMPORT_DOWN_MAX`] (or the run stopping): the answer
+/// (the last `503` or error once the time is up or the run stops).
+pub async fn answered(w: &Web, method: &str, path: &str, body: Option<&Value>, stop: &mut Stop) -> Res<Resp> {
+    let t0 = Instant::now();
+    loop {
+        let (wait, last) = match w.call(method, path, body, Duration::from_secs(300)).await {
+            Ok(r) if r.status != 503 => return Ok(r),
+            Ok(r) => (r.retry_after().unwrap_or(DOWN_RETRY).clamp(ANSWER_RETRY, RETRY_AFTER_MAX), Ok(r)),
+            Err(e) => (ANSWER_RETRY, Err(e)),
+        };
+        if t0.elapsed() > IMPORT_DOWN_MAX || nap(stop, wait).await {
+            return last;
+        }
+    }
+}
+
+/// How long [`answered`] waits before a call that got no answer is sent again (and the least a `503` is waited).
+const ANSWER_RETRY: Duration = if cfg!(test) { Duration::from_millis(20) } else { Duration::from_millis(500) };
+
+/// An import given up on deleted, so the server's one import slot is free for the next: what was done. One that holds
+/// no slot is left as it is (`failed` or `done`: kept as evidence), and one already gone is fine. Its calls are sent
+/// again through a restart (within [`IMPORT_DOWN_MAX`]), the run stopping or not: a job left behind holds the slot for
+/// 2 h.
+pub async fn forget_import(w: &Web, id: &str) -> String {
+    // (its own stop signal, never given: the run's may have been)
+    let (_keep, mut never) = tokio::sync::watch::channel(false);
+    let path = format!("/api/v1/imports/{id}");
+    let st = match answered(w, "GET", &path, None, &mut never).await {
+        Ok(r) if r.status == 404 => return "gone already".into(),
+        Ok(r) if r.ok() => r.json()["status"].as_str().unwrap_or("").to_string(),
+        // (not read: deleted all the same)
+        Ok(_) | Err(_) => String::new(),
+    };
+    if matches!(st.as_str(), "failed" | "done") {
+        return format!("kept ({st}: it holds no slot)");
+    }
+    match answered(w, "DELETE", &path, None, &mut never).await {
+        Ok(r) if r.ok() || r.status == 404 => "deleted".into(),
+        Ok(r) => format!("not deleted: {} {}", r.status, r.code()),
+        Err(e) => format!("not deleted: {}", e.chars().take(80).collect::<String>()),
+    }
+}
+
+/// The imports on the server that hold its import slot (one of [`UNFINISHED`]), newest first.
+pub async fn unfinished_imports(w: &Web) -> Res<Vec<Value>> {
+    let (_keep, mut never) = tokio::sync::watch::channel(false);
+    let r = answered(w, "GET", "/api/v1/imports?limit=200", None, &mut never).await?;
+    let j = expect(&r, "the imports")?;
+    Ok(j["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|x| x["status"].as_str().is_some_and(|s| UNFINISHED.contains(&s)))
+        .cloned()
+        .collect())
+}
+
+/// Every import that holds the server's import slot deleted ([`forget_import`]): each named (id, status, file) with
+/// what deleting it did.
+pub async fn clear_unfinished(w: &Web) -> Res<Vec<String>> {
+    let mut out = Vec::new();
+    for j in unfinished_imports(w).await? {
+        let id = j["id"].as_str().unwrap_or("").to_string();
+        let gone = if id.is_empty() { "no id".to_string() } else { forget_import(w, &id).await };
+        out.push(format!(
+            "{id} ({}, {}): {gone}",
+            j["status"].as_str().unwrap_or("?"),
+            j["name"].as_str().unwrap_or("?")
+        ));
+    }
+    Ok(out)
+}
+
+/// What an import that failed says: `import <id> failed: <its error>`.
+pub fn failed_words(id: &str, j: &Value) -> String {
+    format!("import {id} failed: {}", j["error"])
 }
 
 /// How many times one file's upload goes back to where the server has it (`409 wrong_offset`: a restart dropped a
@@ -76,8 +197,8 @@ const RESYNCS_MAX: u32 = 30;
 /// `Upload-Offset` header, else the import's `uploaded_bytes`). On `409 not_uploading` (and a `wrong_offset` that
 /// names no offset, once the import has moved on) the file is done when the server has it whole and the import has
 /// gone on to be checked (the stored last chunk moved it on, its answer lost to a restart), else it is an error. A
-/// read of the import with no answer (a restart) or busy (`503`, `429`) is waited out and the chunk sent again,
-/// whose 409 has the import read again, within the same caps.
+/// chunk or a read of the import with no answer (a restart) or busy (`503`, `429`) is waited out and the chunk sent
+/// again, whose 409 has the import read again: given up once nothing went in for [`IMPORT_DOWN_MAX`].
 async fn upload_file(web: &Web, id: &str, index: Option<usize>, path: &Path, chunk: usize, stop: &Stop) -> Res<()> {
     let url = match index {
         None => format!("/api/v1/imports/{id}"),
@@ -87,7 +208,10 @@ async fn upload_file(web: &Web, id: &str, index: Option<usize>, path: &Path, chu
     let total = f.metadata().map_err(|e| e.to_string())?.len();
     let mut off = 0u64;
     let mut buf = vec![0u8; chunk];
-    let (mut tries, mut resyncs) = (0u32, 0u32);
+    let mut resyncs = 0u32;
+    // since when nothing went in and no offset was learned (a restart, the server busy): given up after
+    // IMPORT_DOWN_MAX of that
+    let mut stuck: Option<Instant> = None;
     while off < total {
         if crate::util::stopped(stop) {
             return Err("stopped".into());
@@ -112,13 +236,16 @@ async fn upload_file(web: &Web, id: &str, index: Option<usize>, path: &Path, chu
                 // where the server has it now (else the bytes just sent on from here)
                 let sent = off + n as u64;
                 off = r.json()["offset"].as_u64().filter(|&at| at > off && at <= total).unwrap_or(sent);
-                tries = 0;
-                continue;
+                stuck = None;
             }
             Ok(r) if r.status == 429 || r.status == 503 => {
-                tokio::time::sleep(r.retry_after().unwrap_or(Duration::from_secs(2))).await;
+                stuck_too_long(&mut stuck, off, &format!("{} {}", r.status, r.code()))?;
+                tokio::time::sleep(r.retry_after().unwrap_or(DOWN_RETRY).min(RETRY_AFTER_MAX)).await;
             }
-            Ok(r) if r.status == 401 => web.sign_in().await?,
+            Ok(r) if r.status == 401 => {
+                stuck_too_long(&mut stuck, off, "401 after signing in again")?;
+                web.sign_in().await?;
+            }
             Ok(r) if r.status == 409 && (r.code() == "wrong_offset" || r.code() == "not_uploading") => {
                 resyncs += 1;
                 if resyncs > RESYNCS_MAX {
@@ -132,11 +259,8 @@ async fn upload_file(web: &Web, id: &str, index: Option<usize>, path: &Path, chu
                         // whole, and the import gone on (a restart dropped the last chunk's answer): done
                         Ok(Have::Whole) => return Ok(()),
                         Ok(Have::Later(wait)) => {
-                            tokio::time::sleep(wait).await;
-                            tries += 1;
-                            if tries > 60 {
-                                return Err(format!("import chunk at {off}: gave up reading the import"));
-                            }
+                            stuck_too_long(&mut stuck, off, "the import not read")?;
+                            tokio::time::sleep(wait.min(RETRY_AFTER_MAX)).await;
                             continue;
                         }
                         Err(e) => {
@@ -148,18 +272,24 @@ async fn upload_file(web: &Web, id: &str, index: Option<usize>, path: &Path, chu
                     return Err(format!("import chunk at {off}: the server is at byte {at} of {total}"));
                 }
                 off = at;
-                tries = 0;
-                continue;
+                stuck = None;
             }
             Ok(r) => return Err(format!("import chunk at {off}: {} {} {}", r.status, r.code(), r.short())),
             // (the server restarting: the chunk is sent again, and a 409 says where the server is if it was stored)
-            Err(_) if tries < 30 => tokio::time::sleep(Duration::from_secs(2)).await,
-            Err(e) => return Err(e),
+            Err(e) => {
+                stuck_too_long(&mut stuck, off, &format!("no answer ({})", e.chars().take(80).collect::<String>()))?;
+                tokio::time::sleep(DOWN_RETRY).await;
+            }
         }
-        tries += 1;
-        if tries > 60 {
-            return Err(format!("import chunk at {off}: gave up"));
-        }
+    }
+    Ok(())
+}
+
+/// An upload that has been stuck (`since`: set now if not yet) for over [`IMPORT_DOWN_MAX`] is an error.
+fn stuck_too_long(since: &mut Option<Instant>, off: u64, what: &str) -> Res<()> {
+    let t = *since.get_or_insert_with(Instant::now);
+    if t.elapsed() > IMPORT_DOWN_MAX {
+        return Err(format!("import chunk at {off}: {what}, nothing went in for {} s", t.elapsed().as_secs()));
     }
     Ok(())
 }
@@ -250,7 +380,7 @@ pub async fn wait_import(
                 return Ok(j);
             }
             if st == "failed" {
-                return Err(format!("import {id} failed: {}", j["error"]));
+                return Err(failed_words(id, &j));
             }
             if st == "ready"
                 && j["error"]["code"] == "interrupted"
@@ -260,12 +390,9 @@ pub async fn wait_import(
             }
         }
         if t0.elapsed() > limit {
-            // given up: the job is deleted (an interrupted one left at ready would hold the import slot for ever),
-            // and its last status kept in the failure
-            let del = match web.call("DELETE", &format!("/api/v1/imports/{id}"), None, Duration::from_secs(60)).await {
-                Ok(r) => r.status.to_string(),
-                Err(e) => e.chars().take(60).collect(),
-            };
+            // given up: the job is deleted, through a restart too (one left at ready would hold the import slot for
+            // 2 h), and its last status kept in the failure
+            let del = forget_import(web, id).await;
             return Err(format!(
                 "import {id}: not {want:?} after {} s (last status {}, bytes_read {}, error {}; deleted: {del})",
                 limit.as_secs(),
@@ -551,7 +678,7 @@ pub async fn import_into(web: &Web, files: &[(String, PathBuf)], car: &str, star
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -572,15 +699,16 @@ mod tests {
 
     /// Where the stub tells a client the upload's offset on `409 wrong_offset`.
     #[derive(Clone, Copy)]
-    enum Told {
+    pub(crate) enum Told {
         Body,
         Header,
         /// Neither: only `GET` of the import has it.
         Nowhere,
     }
 
-    /// A stub of the server's resumable upload of one file: what it has, and the PATCHes it was sent.
-    struct Stub {
+    /// A stub of the server's import `i1`: the resumable upload of one file (what it has, and the PATCHes it was
+    /// sent), its cars, its start, its deletion and the list of imports.
+    pub(crate) struct Stub {
         stored: Vec<u8>,
         /// Each PATCH's `Upload-Offset` and its answer's status (0: none, the connection dropped).
         patches: Vec<(u64, u16)>,
@@ -588,32 +716,67 @@ mod tests {
         drop_answer: Vec<usize>,
         /// After this PATCH's answer the server has only this many bytes (a restart lost the rest).
         lose_after: Option<(usize, usize)>,
+        /// PATCHes (by number) from the first, this many, whose connection is dropped unstored (the server down).
+        down: Option<(usize, usize)>,
+        /// PATCHes (by number) answered with this status, unstored.
+        chunk_fails: Vec<(usize, u16)>,
         told: Told,
-        gets: u32,
+        pub(crate) gets: u32,
         /// The answers to the first GETs (by number): 0 drops the connection (a restart), else that status.
-        get_fails: Vec<u16>,
+        pub(crate) get_fails: Vec<u16>,
         /// The import's status: `uploading` until the file is whole, then `whole` (as the server's last chunk
-        /// moves it on to `checking`); a chunk sent once it is not `uploading` is `409 not_uploading`.
-        status: &'static str,
+        /// moves it on to `checking`); a chunk sent once it is not `uploading` is `409 not_uploading`. `gone` once
+        /// deleted (then `404`).
+        pub(crate) status: &'static str,
         whole: &'static str,
+        /// Its `error.code` when it is `failed`.
+        pub(crate) error_code: &'static str,
         /// The file's length (from the PATCHes' `Upload-Length`).
         total: u64,
+        /// Every request, as `METHOD path`.
+        pub(crate) calls: Vec<String>,
+        /// The DELETEs of the import sent, and the answers to the first (0 drops the connection, else that status).
+        pub(crate) deletes: u32,
+        pub(crate) delete_fails: Vec<u16>,
+        /// The answers to the `POST /start`s (by number; then `200`): its status (0: the connection dropped) and the
+        /// import's status after it.
+        pub(crate) starts: Vec<(u16, &'static str)>,
+        /// The other imports the list has.
+        others: Vec<Value>,
     }
 
     impl Stub {
-        fn new(told: Told) -> Stub {
+        pub(crate) fn new(told: Told) -> Stub {
             Stub {
                 stored: Vec::new(),
                 patches: Vec::new(),
                 drop_answer: Vec::new(),
                 lose_after: None,
+                down: None,
+                chunk_fails: Vec::new(),
                 told,
                 gets: 0,
                 get_fails: Vec::new(),
                 status: "uploading",
                 whole: "checking",
+                error_code: "made_up_error",
                 total: 0,
+                calls: Vec::new(),
+                deletes: 0,
+                delete_fails: Vec::new(),
+                starts: Vec::new(),
+                others: Vec::new(),
             }
+        }
+
+        fn view(&self) -> Value {
+            let error = if self.status == "failed" {
+                json!({ "code": self.error_code, "message": "Made up." })
+            } else {
+                Value::Null
+            };
+            json!({ "id": "i1", "name": "made-up.sql", "status": self.status, "uploaded_bytes": self.stored.len(),
+                    "bytes_total": self.total, "error": error })
         }
     }
 
@@ -634,10 +797,19 @@ mod tests {
         body: &[u8],
     ) -> Option<String> {
         let mut st = lk(stub);
+        st.calls.push(format!("{method} {path}"));
         let h = |k: &str| headers.iter().find(|(n, _)| n == k).map_or("", |(_, v)| v.as_str()).to_string();
+        let gone = json!({ "error": { "code": "not_found" } });
         match (method, path) {
             ("POST", "/api/v1/imports") => {
                 reply(201, "", &json!({ "id": "i1", "status": "uploading", "chunk_max_bytes": CHUNK }))
+            }
+            ("GET", "/api/v1/imports?limit=200") => {
+                let mut items = st.others.clone();
+                if st.status != "gone" {
+                    items.insert(0, st.view());
+                }
+                reply(200, "", &json!({ "items": items, "next": null }))
             }
             ("GET", "/api/v1/imports/i1") => {
                 let n = st.gets as usize;
@@ -650,15 +822,54 @@ mod tests {
                     }
                     None => {}
                 }
-                let j = json!({
-                    "id": "i1", "status": st.status, "uploaded_bytes": st.stored.len(), "bytes_total": st.total,
-                });
-                reply(200, "", &j)
+                if st.status == "gone" {
+                    return reply(404, "", &gone);
+                }
+                reply(200, "", &st.view())
+            }
+            ("DELETE", "/api/v1/imports/i1") => {
+                let n = st.deletes as usize;
+                st.deletes += 1;
+                match st.delete_fails.get(n) {
+                    Some(0) => return None,
+                    Some(&s) => {
+                        let e = json!({ "error": { "code": "stopping", "message": "Try again soon." } });
+                        return reply(s, "Retry-After: 0\r\n", &e);
+                    }
+                    None => {}
+                }
+                if st.status == "gone" {
+                    return reply(404, "", &gone);
+                }
+                st.status = "gone";
+                reply(200, "", &json!({ "id": "i1", "deleted": true }))
+            }
+            ("GET", "/api/v1/imports/i1/cars") => {
+                reply(200, "", &json!({ "import": "i1", "items": [{ "tm_car": 1, "match": "new" }], "next": null }))
+            }
+            ("PUT", "/api/v1/imports/i1/cars") => reply(200, "", &json!({ "import": "i1", "items": [] })),
+            ("POST", "/api/v1/imports/i1/start") => {
+                let n = st.calls.iter().filter(|c| c.as_str() == "POST /api/v1/imports/i1/start").count() - 1;
+                let (status, after) = st.starts.get(n).copied().unwrap_or((200, "importing"));
+                st.status = after;
+                match status {
+                    0 => None,
+                    200 => reply(200, "", &st.view()),
+                    s => reply(s, "", &json!({ "error": { "code": "not_ready", "message": "Made up." } })),
+                }
             }
             ("PATCH", "/api/v1/imports/i1") => {
                 let n = st.patches.len();
                 let off: u64 = h("upload-offset").parse().unwrap_or(u64::MAX);
                 st.total = h("upload-length").parse().unwrap_or(0);
+                if st.down.is_some_and(|(from, k)| (from..from + k).contains(&n)) {
+                    st.patches.push((off, 0));
+                    return None;
+                }
+                if let Some(&(_, s)) = st.chunk_fails.iter().find(|(k, _)| *k == n) {
+                    st.patches.push((off, s));
+                    return reply(s, "", &json!({ "error": { "code": "made_up", "message": "Made up." } }));
+                }
                 let have = st.stored.len() as u64;
                 // (the status before the offset, as the server checks them)
                 if st.status != "uploading" {
@@ -771,12 +982,23 @@ mod tests {
         port
     }
 
-    /// A made-up file of `len` bytes uploaded to the stub: the upload's result, the stub after it, the file's bytes.
-    async fn upload_to(stub: Stub, name: &str, len: usize) -> (Res<String>, Stub, Vec<u8>) {
+    /// The stub served, and a client of it.
+    pub(crate) async fn stub_web(stub: Stub) -> (Arc<Mutex<Stub>>, Web) {
         let stub = Arc::new(Mutex::new(stub));
         let port = serve(stub.clone()).await;
         let (tls, _pin) = crate::http::client().unwrap();
-        let web = Web::new(tls, port, "made-up-admin", "made-up-password", 1000.0);
+        (stub, Web::new(tls, port, "made-up-admin", "made-up-password", 1000.0))
+    }
+
+    /// The DELETEs the stub was sent, and the import's status.
+    pub(crate) fn deletes(stub: &Mutex<Stub>) -> (u32, &'static str) {
+        let st = lk(stub);
+        (st.deletes, st.status)
+    }
+
+    /// A made-up file of `len` bytes uploaded to the stub: the upload's result, the stub after it, the file's bytes.
+    async fn upload_to(stub: Stub, name: &str, len: usize) -> (Res<String>, Stub, Vec<u8>) {
+        let (stub, web) = stub_web(stub).await;
         let bytes: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) ^ (i >> 9)) as u8).collect();
         let path = std::env::temp_dir().join(format!("soak-upload-{}-{name}.bin", std::process::id()));
         std::fs::write(&path, &bytes).unwrap();
@@ -868,5 +1090,94 @@ mod tests {
         assert!(e.contains("not_uploading") && e.contains("failed"), "{e}");
         let c = CHUNK as u64;
         assert_eq!(st.patches, vec![(0, 200), (c, 0), (c, 409)]);
+        // (a failed import holds no slot: kept as it is, not deleted)
+        assert!(e.contains("kept (failed"), "{e}");
+        assert_eq!(st.deletes, 0);
+    }
+
+    #[tokio::test]
+    async fn an_upload_through_a_long_restart_goes_on_once_the_server_is_back() {
+        // the server down for 40 sends of the second chunk (more than the 30 tries an upload once had): sent again
+        // until it is back (given up only after IMPORT_DOWN_MAX of that), and the upload goes on
+        let mut stub = Stub::new(Told::Body);
+        stub.down = Some((1, 40));
+        let (got, st, bytes) = upload_to(stub, "down", 3 * CHUNK).await;
+        assert_eq!(got.as_deref(), Ok("i1"));
+        assert!(st.stored == bytes, "the server has the file's bytes, in order");
+        let c = CHUNK as u64;
+        let mut want = vec![(0, 200)];
+        want.extend(std::iter::repeat_n((c, 0), 40));
+        want.extend([(c, 200), (2 * c, 200)]);
+        assert_eq!(st.patches, want);
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_fails_once_the_import_is_made_deletes_it() {
+        // the second chunk answered 500: the upload is an error, and the import (uploading: it holds the server's
+        // one import slot) is deleted, not left for 2 h
+        let mut stub = Stub::new(Told::Body);
+        stub.chunk_fails = vec![(1, 500)];
+        let (got, st, _) = upload_to(stub, "fails", 3 * CHUNK).await;
+        let e = got.expect_err("a chunk answered 500 is an error");
+        assert!(e.contains("500") && e.contains("import i1: deleted"), "{e}");
+        assert_eq!((st.deletes, st.status), (1, "gone"));
+    }
+
+    #[tokio::test]
+    async fn a_call_with_no_answer_or_503_is_sent_again_until_it_is_answered() {
+        // no answer (a restart), then twice 503 (the server stopping, then starting): sent again each time
+        let mut stub = Stub::new(Told::Body);
+        stub.status = "ready";
+        stub.get_fails = vec![0, 503, 503];
+        let (stub, web) = stub_web(stub).await;
+        let (_tx, mut stop) = tokio::sync::watch::channel(false);
+        let r = answered(&web, "GET", "/api/v1/imports/i1", None, &mut stop).await.expect("an answer");
+        assert_eq!((r.status, r.json()["status"].as_str()), (200, Some("ready")));
+        assert_eq!(lk(&stub).gets, 4);
+    }
+
+    #[tokio::test]
+    async fn an_import_forgotten_is_deleted_through_a_restart_and_a_failed_one_kept() {
+        // ready (it holds the slot): its DELETE gets no answer, then a 503, then it is deleted
+        let mut stub = Stub::new(Told::Body);
+        stub.status = "ready";
+        stub.delete_fails = vec![0, 503];
+        let (stub, web) = stub_web(stub).await;
+        assert_eq!(forget_import(&web, "i1").await, "deleted");
+        assert_eq!(deletes(&stub), (3, "gone"));
+        // once more: gone already
+        assert_eq!(forget_import(&web, "i1").await, "gone already");
+        assert_eq!(lk(&stub).deletes, 3);
+        // failed (it holds no slot): kept as evidence
+        let mut stub = Stub::new(Told::Body);
+        stub.status = "failed";
+        let (stub, web) = stub_web(stub).await;
+        assert!(forget_import(&web, "i1").await.starts_with("kept (failed"));
+        assert_eq!(deletes(&stub), (0, "failed"));
+    }
+
+    #[tokio::test]
+    async fn an_import_waited_for_and_given_up_is_deleted() {
+        let mut stub = Stub::new(Told::Body);
+        stub.status = "ready";
+        let (stub, web) = stub_web(stub).await;
+        let (_tx, mut stop) = tokio::sync::watch::channel(false);
+        let e = wait_import(&web, "i1", &["done"], Duration::ZERO, &mut stop, None).await.expect_err("given up");
+        assert!(e.contains("deleted: deleted") && e.contains("\"ready\""), "{e}");
+        assert_eq!(deletes(&stub), (1, "gone"));
+    }
+
+    #[tokio::test]
+    async fn the_imports_holding_the_slot_are_listed_and_deleted() {
+        let mut stub = Stub::new(Told::Body);
+        stub.status = "importing";
+        stub.others = vec![json!({ "id": "i0", "name": "made-up-old.sql", "status": "done" })];
+        let (stub, web) = stub_web(stub).await;
+        let held = unfinished_imports(&web).await.expect("the list");
+        assert_eq!(held.iter().map(|j| j["id"].as_str().unwrap_or("")).collect::<Vec<_>>(), vec!["i1"]);
+        let cleared = clear_unfinished(&web).await.expect("cleared");
+        assert_eq!(cleared, vec!["i1 (importing, made-up.sql): deleted".to_string()]);
+        assert_eq!(lk(&stub).status, "gone");
+        assert!(clear_unfinished(&web).await.expect("cleared").is_empty());
     }
 }

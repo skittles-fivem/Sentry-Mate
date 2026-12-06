@@ -946,6 +946,9 @@ fn final_report(
                 }
             }
         }
+        // an import refused as another held the server's one import slot: one left behind (the chaos runs one at a
+        // time), whatever else ended well
+        failures.extend(sh.leaked_imports());
         if sh.overview_behind > 0 {
             failures.push(format!("the connections page was behind a car's uploads {} times", sh.overview_behind));
         }

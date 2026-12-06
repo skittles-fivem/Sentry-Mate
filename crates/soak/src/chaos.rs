@@ -9,8 +9,8 @@
 use crate::http::Web;
 use crate::server::Server;
 use crate::setup;
-use crate::state::{OpenRestart, Restart, S, with};
-use crate::util::{Rng, Stop, nap, now_ms, stopped};
+use crate::state::{LEAKED_IMPORT, OpenRestart, Restart, S, with};
+use crate::util::{Rng, Stop, lk, nap, now_ms, stopped};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -119,21 +119,92 @@ pub async fn run(c: Arc<Chaos>, mut rng: Rng, mut stop: Stop) {
     tasks.abort_all();
 }
 
-async fn act(c: Arc<Chaos>, name: &'static str, arg: u64, stop: Stop) {
+async fn act(c: Arc<Chaos>, name: &'static str, arg: u64, mut stop: Stop) {
     let mut rng = Rng::new(arg);
     let car = rng.pick(&c.cars).cloned().unwrap_or_default();
     let id = with(&c.s, |sh| sh.begin(name, car.clone()));
+    // An import first waits its turn (one at a time; refused only after half an hour of waiting), outside the
+    // action's time limit. Listed as waiting meanwhile, and timed from when it began.
+    let _turn = if IMPORTS.contains(&name) {
+        with(&c.s, |sh| sh.waiting(id));
+        let turn = tokio::select! {
+            g = tokio::time::timeout(Duration::from_secs(1800), c.import_busy.lock()) => g.ok(),
+            _ = stop.changed() => {
+                with(&c.s, |sh| sh.end(id, "stopped:waiting for its turn"));
+                return;
+            }
+        };
+        let Some(turn) = turn else {
+            with(&c.s, |sh| sh.end(id, "refused:import_running(here, 30 min)"));
+            return;
+        };
+        with(&c.s, |sh| sh.began(id));
+        Some(turn)
+    } else {
+        None
+    };
+    let held = Held { web: c.web.clone(), id: std::sync::Mutex::new(None) };
     let outcome = match tokio::time::timeout(
         c.follow_limit.max(Duration::from_secs(3600)) + Duration::from_secs(600),
-        one(&c, id, name, &car, &mut rng, stop),
+        one(&c, name, &car, &mut rng, &held, stop),
     )
     .await
     {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => e,
-        Err(_) => "timed out after an hour".into(),
+        Ok(Ok(o) | Err(o)) => o,
+        // (an import cut off here gives the server's import slot back before the next import takes its turn)
+        Err(_) => match held.forget().await {
+            Some(gone) => format!("timed out after an hour (its import: {gone})"),
+            None => "timed out after an hour".into(),
+        },
     };
     with(&c.s, |sh| sh.end(id, &outcome));
+}
+
+/// The import job an action made, as long as it may hold the server's one import slot (until it is done or failed,
+/// or deleted here). Dropped while it still may (the action aborted as the run ended, or a panic), it is deleted then,
+/// in a task of its own.
+struct Held {
+    web: Arc<Web>,
+    id: std::sync::Mutex<Option<String>>,
+}
+
+impl Held {
+    fn hold(&self, id: &str) {
+        *lk(&self.id) = Some(id.to_string());
+    }
+
+    /// The job holds the slot no more (done or failed): nothing to delete.
+    fn release(&self) {
+        lk(&self.id).take();
+    }
+
+    /// The job deleted now ([`setup::forget_import`]): what was done, or None when none was held.
+    async fn forget(&self) -> Option<String> {
+        let id = lk(&self.id).take()?;
+        Some(setup::forget_import(&self.web, &id).await)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let Some(id) = lk(&self.id).take() else { return };
+        let web = self.web.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move { setup::forget_import(&web, &id).await });
+        }
+    }
+}
+
+/// The made-up files an import sends, removed however it ends (each import's files are its own: not kept).
+#[derive(Default)]
+struct Scratch(Vec<PathBuf>);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 /// What an answer means for the tally: `ok`, `refused:<code>` (a 409/422/423 the server may give), or a failure.
@@ -145,7 +216,7 @@ fn outcome(r: &crate::http::Resp) -> String {
     }
 }
 
-async fn one(c: &Chaos, id: u64, name: &str, car: &str, rng: &mut Rng, mut stop: Stop) -> Result<String, String> {
+async fn one(c: &Chaos, name: &str, car: &str, rng: &mut Rng, held: &Held, mut stop: Stop) -> Result<String, String> {
     let w = &*c.web;
     let pw = w.password().to_string();
     let net = |e: String| format!("unreachable: {}", e.chars().take(80).collect::<String>());
@@ -230,20 +301,8 @@ async fn one(c: &Chaos, id: u64, name: &str, car: &str, rng: &mut Rng, mut stop:
                 .unwrap_or(&"UTC");
             patch_versioned(w, "/api/v1/settings", json!({ "default_time_zone": z })).await.map_err(net)?
         }
-        "import_teslamate" | "import_teslafi" | "import_can" => {
-            // (waits its turn: one import at a time; refused only after half an hour of waiting. Listed as waiting
-            // meanwhile, and timed from when it began)
-            with(&c.s, |sh| sh.waiting(id));
-            let _one = tokio::select! {
-                g = tokio::time::timeout(Duration::from_secs(1800), c.import_busy.lock()) => match g {
-                    Ok(g) => g,
-                    Err(_) => return Ok("refused:import_running(here, 30 min)".into()),
-                },
-                _ = stop.changed() => return Ok("stopped:waiting for its turn".into()),
-            };
-            with(&c.s, |sh| sh.began(id));
-            import(c, name, car, rng, &mut stop).await?
-        }
+        // (its turn taken in `act`)
+        "import_teslamate" | "import_teslafi" | "import_can" => import(c, name, car, held, &mut stop).await?,
         "storage_compact" => outcome(&w.send("POST", "/api/v1/system/storage/compact", json!({})).await.map_err(net)?),
         _ => {
             // the heavy reads pages make: each car's health, firmware, storage, timeline; the system's
@@ -385,32 +444,20 @@ async fn when(c: &Chaos, name: &str, when: &str) {
     with(&c.s, |sh| sh.end(id, &o));
 }
 
-/// How long an import's call that got no answer (the server down: a restart the chaos made) is sent again.
-const IMPORT_DOWN_MAX: Duration = Duration::from_secs(180);
-
-/// An import's call sent until it gets an answer, within [`IMPORT_DOWN_MAX`] (or the run stopping).
-async fn answered(
-    w: &Web,
-    method: &str,
-    path: &str,
-    body: Option<&Value>,
-    stop: &mut Stop,
-) -> Result<crate::http::Resp, String> {
-    let t0 = std::time::Instant::now();
-    loop {
-        match w.call(method, path, body, Duration::from_secs(300)).await {
-            Ok(r) => return Ok(r),
-            Err(e) => {
-                if t0.elapsed() > IMPORT_DOWN_MAX || nap(stop, Duration::from_millis(500)).await {
-                    return Err(e);
-                }
-            }
-        }
-    }
+/// How a checked import's start went ([`start_checked`]).
+#[derive(Debug, PartialEq)]
+enum Started {
+    Yes,
+    /// An answer that ends the action (its outcome): the job still holds the import slot.
+    Answered(String),
+    /// The import failed (its outcome): it holds the slot no more, and is kept as evidence.
+    Failed(String),
+    /// The run stopped first: not started.
+    Stopped,
 }
 
-/// A checked import's cars matched (TeslaMate, TeslaFi) and the import started. `Err`: a call that got no answer;
-/// `Ok(Err)`: an answer that ends the action (its outcome).
+/// A checked import's cars matched (TeslaMate, TeslaFi) and the import started, its calls sent again through a
+/// restart or a `503` ([`setup::answered`]). `Err`: a call that got no answer. Nothing more is sent once the run stops.
 async fn start_checked(
     w: &Web,
     name: &str,
@@ -418,12 +465,12 @@ async fn start_checked(
     car: &str,
     start: &Value,
     stop: &mut Stop,
-) -> Result<Result<(), String>, String> {
+) -> Result<Started, String> {
     // every imported car into the car this action picked: its history merged under the live one
     if name != "import_can" {
-        let cars = answered(w, "GET", &format!("/api/v1/imports/{id}/cars"), None, stop).await?;
+        let cars = setup::answered(w, "GET", &format!("/api/v1/imports/{id}/cars"), None, stop).await?;
         if !cars.ok() {
-            return Ok(Err(outcome(&cars)));
+            return Ok(Started::Answered(outcome(&cars)));
         }
         let items: Vec<Value> = cars.json()["items"]
             .as_array()
@@ -432,31 +479,59 @@ async fn start_checked(
             .take(1)
             .map(|x| json!({ "tm_car": x["tm_car"], "match": car }))
             .collect();
+        if stopped(stop) {
+            return Ok(Started::Stopped);
+        }
         let body = json!({ "items": items });
-        let r = answered(w, "PUT", &format!("/api/v1/imports/{id}/cars"), Some(&body), stop).await?;
+        let r = setup::answered(w, "PUT", &format!("/api/v1/imports/{id}/cars"), Some(&body), stop).await?;
         if !r.ok() {
-            return Ok(Err(outcome(&r)));
+            return Ok(Started::Answered(outcome(&r)));
         }
     }
-    let r = answered(w, "POST", &format!("/api/v1/imports/{id}/start"), Some(start), stop).await?;
+    if stopped(stop) {
+        return Ok(Started::Stopped);
+    }
+    let r = setup::answered(w, "POST", &format!("/api/v1/imports/{id}/start"), Some(start), stop).await?;
     if r.ok() {
-        return Ok(Ok(()));
+        return Ok(Started::Yes);
     }
-    // (a start sent again after a restart lost the first one's answer finds the import started)
-    let now = answered(w, "GET", &format!("/api/v1/imports/{id}"), None, stop).await?;
-    if now.ok() && matches!(now.json()["status"].as_str(), Some("importing" | "done")) {
-        return Ok(Ok(()));
+    // (a start sent again after a restart lost the first one's answer finds the import started; or it failed)
+    let now = setup::answered(w, "GET", &format!("/api/v1/imports/{id}"), None, stop).await?;
+    if now.ok() {
+        let j = now.json();
+        match j["status"].as_str() {
+            Some("importing" | "done") => return Ok(Started::Yes),
+            Some("failed") => return Ok(Started::Failed(failed(&setup::failed_words(id, &j), 160))),
+            _ => {}
+        }
     }
-    Ok(Err(outcome(&r)))
+    Ok(Started::Answered(outcome(&r)))
 }
 
-/// An import this action gave up on deleted, so the server's one import slot is free for the next.
-async fn forget_import(w: &Web, id: &str, stop: &mut Stop) {
-    let _ = answered(w, "DELETE", &format!("/api/v1/imports/{id}"), None, stop).await;
+/// `failed:` and the start of `e`.
+fn failed(e: &str, chars: usize) -> String {
+    format!("failed:{}", e.chars().take(chars).collect::<String>())
 }
 
-async fn import(c: &Chaos, name: &str, car: &str, _rng: &mut Rng, stop: &mut Stop) -> Result<String, String> {
+/// The server refused a new import as another holds its one import slot (`409 import_running`): with the chaos
+/// running one import at a time, that one was left behind (a leak). The imports holding the slot are named and
+/// deleted (so the next import may run), and the failure noted: its outcome.
+async fn leaked(c: &Chaos, name: &str) -> String {
+    let what = match setup::clear_unfinished(&c.web).await {
+        Ok(v) if v.is_empty() => "none held it when looked at after".to_string(),
+        Ok(v) => format!("left behind: {}", v.join("; ")),
+        Err(e) => format!("the imports not read: {}", e.chars().take(80).collect::<String>()),
+    };
+    with(&c.s, |sh| sh.note(format!("{name}: refused, another import held the server's import slot ({what})")));
+    format!("{LEAKED_IMPORT} ({what})")
+}
+
+/// One import, as the Import page does it: made-up files made (removed however it ends), uploaded, checked, its cars
+/// matched and started, and waited for. Once the server made the job, the job holds its one import slot: an import
+/// given up on deletes it ([`Held`]), and the run stopping ends it as `stopped`.
+async fn import(c: &Chaos, name: &str, car: &str, held: &Held, stop: &mut Stop) -> Result<String, String> {
     let w = &*c.web;
+    let mut scratch = Scratch::default();
     // a new seed every time, the data ending now (over the live day and the history the cars have)
     let n = c.import_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let seed = c.seed.wrapping_mul(1000).wrapping_add(100 + n);
@@ -464,10 +539,12 @@ async fn import(c: &Chaos, name: &str, car: &str, _rng: &mut Rng, stop: &mut Sto
     let (files, start): (Vec<(String, PathBuf)>, Value) = match name {
         "import_teslamate" => {
             let p = setup::teslamate_dump_ending(&c.dir, seed, 1, c.import_days, now).await?;
+            scratch.0.push(p.clone());
             (vec![("made-up-teslamate.sql".into(), p)], json!({ "currency": "EUR" }))
         }
         "import_teslafi" => {
             let f = setup::teslafi_months_ending(&c.dir, seed, c.teslafi_months, now).await?;
+            scratch.0.extend(f.iter().map(|(_, p)| p.clone()));
             (f, json!({ "time_zone": "UTC" }))
         }
         _ => {
@@ -479,6 +556,7 @@ async fn import(c: &Chaos, name: &str, car: &str, _rng: &mut Rng, stop: &mut Sto
             let start = now.saturating_sub(c.can_hours * 3_600_000);
             let (p, key, first) =
                 setup::can_export(&c.dir, seed, 20_000 + n, start - start % 60_000, c.can_hours).await?;
+            scratch.0.push(p.clone());
             let i = c.cars.iter().position(|x| x == car).unwrap_or(0);
             if let (Some(log), Some(up)) = (first, c.uploaders.get(i)) {
                 let tied = async {
@@ -487,7 +565,6 @@ async fn import(c: &Chaos, name: &str, car: &str, _rng: &mut Rng, stop: &mut Sto
                     up.deliver(&token, &log.sidecar_name(), &log.sidecar_bytes(), &c.s, stop, |_| {}).await
                 };
                 if let Err(e) = tied.await {
-                    let _ = std::fs::remove_file(&p);
                     return Err(format!("failed:tying the key to {car}: {e}"));
                 }
             }
@@ -501,46 +578,90 @@ async fn import(c: &Chaos, name: &str, car: &str, _rng: &mut Rng, stop: &mut Sto
                 r = w.send("PATCH", &format!("/api/v1/can-keys/{key}"), json!({ "car": car })).await?;
             }
             if !r.ok() {
-                let _ = std::fs::remove_file(&p);
                 return Err(format!("failed:assigning the key to {car}: {} {}", r.status, r.code()));
             }
             (vec![("made-up-can-export.zip".into(), p)], json!({}))
         }
     };
-    let id = match setup::upload_import(w, &files, stop).await {
-        Ok(id) => id,
-        Err(e) if e.contains("import_running") => return Ok("refused:import_running".into()),
-        Err(e) => return Err(format!("failed:upload {}", e.chars().take(120).collect::<String>())),
-    };
-    let ready = setup::wait_import(w, &id, &["ready"], Duration::from_secs(1800), stop, None).await;
-    if let Err(e) = ready {
-        forget_import(w, &id, stop).await;
-        return Err(format!("failed:check {}", e.chars().take(120).collect::<String>()));
+    if stopped(stop) {
+        return Ok("stopped".into());
     }
-    // From here the server holds this import's one slot, so a failure deletes the job (a job left ready would hold
-    // the slot for 2 h and every later import would be refused), and a call that got no answer (a restart the chaos
-    // made) is sent again once the server is back.
+    let made = match setup::create_import(w, &files, stop).await {
+        Ok(m) => m,
+        Err(_) if stopped(stop) => return Ok("stopped".into()),
+        Err(e) if e.contains("import_running") => return Err(leaked(c, name).await),
+        Err(e) => {
+            // (the server may have made the import though its answer was lost to a restart: this action holds the
+            // turn, so one holding the slot now is that one, deleted)
+            let left = match setup::clear_unfinished(w).await {
+                Ok(v) if v.is_empty() => String::new(),
+                Ok(v) => format!(" (made all the same: {})", v.join("; ")),
+                Err(_) => String::new(),
+            };
+            return Err(format!("{}{left}", failed(&format!("upload {e}"), 120)));
+        }
+    };
+    // From here the server holds this import's one slot until it is done or failed, so one given up on is deleted
+    // (a job left uploading or ready holds the slot for 2 h and every later import is refused), and a call that got
+    // no answer (a restart the chaos made) is sent again once the server is back.
+    held.hold(&made.id);
+    let id = made.id.clone();
+    if let Err(e) = setup::send_files(w, &made, &files, stop).await {
+        let gone = held.forget().await.unwrap_or_default();
+        if e == "stopped" || stopped(stop) {
+            return Ok("stopped".into());
+        }
+        return Err(format!("{} (import {id}: {gone})", failed(&format!("upload {e}"), 120)));
+    }
+    match setup::wait_import(w, &id, &["ready"], Duration::from_secs(1800), stop, None).await {
+        Ok(_) => {}
+        Err(e) => {
+            // (a failed check is kept as it is: it holds no slot)
+            held.forget().await;
+            if e == "stopped" {
+                return Ok("stopped".into());
+            }
+            return Err(failed(&format!("check {e}"), 120));
+        }
+    }
     match start_checked(w, name, &id, car, &start, stop).await {
-        Ok(Ok(())) => {}
-        Ok(Err(answered)) => {
-            forget_import(w, &id, stop).await;
-            return Ok(answered);
+        Ok(Started::Yes) => {}
+        Ok(Started::Answered(o)) => {
+            held.forget().await;
+            return Ok(o);
+        }
+        Ok(Started::Failed(o)) => {
+            held.release();
+            return Err(o);
+        }
+        Ok(Started::Stopped) => {
+            held.forget().await;
+            return Ok("stopped".into());
         }
         Err(e) => {
-            forget_import(w, &id, stop).await;
-            return Err(format!("failed:no answer {}", e.chars().take(120).collect::<String>()));
+            held.forget().await;
+            if stopped(stop) {
+                return Ok("stopped".into());
+            }
+            return Err(failed(&format!("no answer {e}"), 120));
         }
     }
-    let done = match setup::wait_import(w, &id, &["done"], Duration::from_secs(3000), stop, Some(&start)).await {
-        Ok(_) => Ok("ok".into()),
-        Err(e) if e == "stopped" => Ok("stopped".into()),
-        Err(e) => Err(format!("failed:{}", e.chars().take(160).collect::<String>())),
-    };
-    // (each import's files are its own: not kept)
-    for (_, p) in &files {
-        let _ = std::fs::remove_file(p);
+    match setup::wait_import(w, &id, &["done"], Duration::from_secs(3000), stop, Some(&start)).await {
+        Ok(_) => {
+            held.release();
+            Ok("ok".into())
+        }
+        // (still importing as the run ends: left to the run's last stop, as an admin's would be)
+        Err(e) if e == "stopped" => {
+            held.release();
+            Ok("stopped".into())
+        }
+        // (failed: it holds no slot; or given up: deleted by the wait)
+        Err(e) => {
+            held.release();
+            Err(failed(&e, 160))
+        }
     }
-    done
 }
 
 /// Restarts the server every so often (a mean of `mean`, or never with `None`), and when a full rebuild asks for
@@ -636,5 +757,86 @@ mod tests {
             sh.end(id, "failed:check");
         });
         assert_eq!(fewest_ok_import(&s), "import_teslafi");
+    }
+
+    use crate::setup::tests::{Stub, Told, deletes, stub_web};
+
+    fn ready() -> Stub {
+        let mut stub = Stub::new(Told::Body);
+        stub.status = "ready";
+        stub
+    }
+
+    #[tokio::test]
+    async fn a_start_whose_answer_was_lost_finds_the_import_started() {
+        // the first start stored but its answer lost to a restart: sent again, the server answers 409 (it is
+        // importing already), and the import is read: started
+        let mut stub = ready();
+        stub.starts = vec![(0, "importing"), (409, "importing")];
+        let (stub, web) = stub_web(stub).await;
+        let (_tx, mut stop) = tokio::sync::watch::channel(false);
+        let got = start_checked(&web, "import_teslamate", "i1", "c1", &json!({}), &mut stop).await;
+        assert_eq!(got, Ok(Started::Yes));
+        let starts = crate::util::lk(&stub).calls.iter().filter(|c| c.ends_with("/start")).count();
+        assert_eq!(starts, 2);
+    }
+
+    #[tokio::test]
+    async fn a_start_whose_import_failed_is_a_failure_and_the_job_kept() {
+        // the start answered 409 and the import read failed: a failure with its error, not a refusal
+        let mut stub = ready();
+        stub.starts = vec![(409, "failed")];
+        let (stub, web) = stub_web(stub).await;
+        let (_tx, mut stop) = tokio::sync::watch::channel(false);
+        let got = start_checked(&web, "import_teslafi", "i1", "c1", &json!({}), &mut stop).await;
+        let Ok(Started::Failed(o)) = got else { panic!("{got:?}") };
+        assert!(o.starts_with("failed:import i1 failed: ") && o.contains("made_up_error"), "{o}");
+        // (nothing deleted: start_checked deletes nothing, and the import keeps a failed job)
+        assert_eq!(deletes(&stub), (0, "failed"));
+    }
+
+    #[tokio::test]
+    async fn no_import_is_started_once_the_run_stops() {
+        let (stub, web) = stub_web(ready()).await;
+        let (tx, mut stop) = tokio::sync::watch::channel(false);
+        tx.send(true).unwrap();
+        let got = start_checked(&web, "import_teslamate", "i1", "c1", &json!({}), &mut stop).await;
+        assert_eq!(got, Ok(Started::Stopped));
+        let calls = crate::util::lk(&stub).calls.clone();
+        assert!(calls.iter().all(|c| c.starts_with("GET ")), "{calls:?}");
+        // a CAN import (no cars to match): not even read
+        let got = start_checked(&web, "import_can", "i1", "c1", &json!({}), &mut stop).await;
+        assert_eq!(got, Ok(Started::Stopped));
+        assert_eq!(crate::util::lk(&stub).calls.len(), calls.len());
+    }
+
+    #[tokio::test]
+    async fn an_import_held_is_deleted_when_dropped_and_not_once_released() {
+        let (stub, web) = stub_web(ready()).await;
+        let web = Arc::new(web);
+        // released (done or failed): nothing deleted
+        let held = Held { web: web.clone(), id: std::sync::Mutex::new(None) };
+        held.hold("i1");
+        held.release();
+        drop(held);
+        // dropped while held (the action cut off): deleted in a task of its own
+        let held = Held { web: web.clone(), id: std::sync::Mutex::new(None) };
+        held.hold("i1");
+        drop(held);
+        for _ in 0..200 {
+            if deletes(&stub).1 == "gone" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(deletes(&stub), (1, "gone"));
+    }
+
+    #[test]
+    fn the_made_up_files_are_removed_however_the_import_ends() {
+        let p = std::env::temp_dir().join(format!("soak-scratch-{}.sql", std::process::id()));
+        std::fs::write(&p, b"made up").unwrap();
+        drop(Scratch(vec![p.clone()]));
+        assert!(!p.exists());
     }
 }

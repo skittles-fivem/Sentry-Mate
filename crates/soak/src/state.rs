@@ -326,6 +326,10 @@ pub struct Running {
 /// What a waiting action's detail ends with (see [`Shared::waiting`]).
 pub const WAITING: &str = " (waiting its turn)";
 
+/// How an import's outcome begins when the server refused it as another import held its one import slot (`409
+/// import_running`): a failure, as the chaos runs one import at a time (see [`Shared::leaked_imports`]).
+pub const LEAKED_IMPORT: &str = "failed:import_running";
+
 #[derive(Debug, Default, Clone)]
 pub struct ActionStats {
     pub started: u64,
@@ -748,6 +752,23 @@ impl Shared {
         true
     }
 
+    /// The imports refused because another import held the server's one import slot ([`LEAKED_IMPORT`]), one line
+    /// per kind: failures of the run (the chaos runs one import at a time, so that one was left behind).
+    pub fn leaked_imports(&self) -> Vec<String> {
+        self.actions
+            .iter()
+            .filter_map(|(name, a)| {
+                let n: u64 = a.outcomes.iter().filter(|(k, _)| k.starts_with(LEAKED_IMPORT)).map(|(_, v)| v).sum();
+                (n > 0).then(|| {
+                    format!(
+                        "{name}: refused {n} times as an import left behind held the server's one import slot (the \
+                         notes name it)"
+                    )
+                })
+            })
+            .collect()
+    }
+
     pub fn note(&mut self, s: String) {
         if self.notes.len() >= 200 {
             self.notes.pop_front();
@@ -809,6 +830,25 @@ mod tests {
 
     fn restart(at_ms: u64, down_ms: u64) -> Restart {
         Restart { kind: "kill", why: "chaos", at_ms, stop_ms: 10, down_ms, needed_kill: false, failed: false }
+    }
+
+    #[test]
+    fn an_import_refused_as_one_left_behind_held_the_slot_is_a_failure_of_the_run() {
+        let mut sh = Shared::default();
+        for (name, outcome) in [
+            ("import_teslamate", "ok"),
+            ("import_teslafi", "refused:import_running(here, 30 min)"),
+            ("import_can", &*format!("{LEAKED_IMPORT} (a made-up job left behind)")),
+            ("import_can", "stopped"),
+        ] {
+            let id = sh.begin(name, String::new());
+            sh.end(id, outcome);
+        }
+        // a failure in the tally, not a refusal
+        assert_eq!((sh.actions["import_can"].failed, sh.actions["import_can"].refused), (1, 1));
+        let leaks = sh.leaked_imports();
+        assert_eq!(leaks.len(), 1, "{leaks:?}");
+        assert!(leaks[0].starts_with("import_can: refused 1 times"), "{leaks:?}");
     }
 
     #[test]
