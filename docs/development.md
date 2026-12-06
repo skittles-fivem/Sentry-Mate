@@ -239,10 +239,15 @@ its own page), then:
   while its capture waits is still one capture). A capture is written once `/system/health` and the car's REST Now
   answered; the car's health and the full rebuild get 5 s, and the connections row it shows (`overview_row`, with
   `overview_row_read_ms`) is the one the 15 s look at `/integrations/overview` read, never a read of the whole page
-  of its own. None starts while the server is being restarted. One the server did not answer at all (refused, or no
-  answer in time) while it was down for a restart is that restart's (`down: ...` verdict, never `unknown`) and is
-  taken again once it is back; no answer outside a restart is still `unknown`. A capture whose stall ended before it
-  began is left out (the stall's verdict, if it had none yet, is `ended ... (none taken)`), and one that waited over
+  of its own. None starts while the server is being restarted. One whose read the server was not there to answer
+  (refused, reset or closed) while it was down for a restart (its window and 2 s, or the one under way), when the
+  restart began within 5 s of the reads going out, is that restart's (`down: ...` verdict, never `unknown`; its
+  `held_by` is `/system/health`'s when that answered) and is taken again once it is back. A read that got no answer
+  in time (`timed_out` in the capture) is never a restart's: captures start only once the server listens, so it is a
+  server that took the read and did not answer, and a read out longer than 5 s when a restart began had got no answer
+  before it; both stay `unknown`, as does no answer outside a restart. A capture whose stall ended before it began is
+  left out (the stall's verdict, if it had none yet, is `ended ... (none taken)`; one that had only a `down: ...`
+  verdict gets `ended ... before it could be captured again (... restart n; none taken)`), and one that waited over
   30 s for its slot is late: a repeat is left out (the next minute's comes), a stall's first is taken all the same,
   marked `late` with `waited_for_slot_ms`. `report.json`'s `summary.captures` counts them (`late`, `late_left_out`,
   `ended_left_out`, `server_down`), and each minute's line the late ones.

@@ -29,8 +29,11 @@ const LATE_MS: u64 = 30_000;
 /// How long a capture waits for its reads beside `/now` and `/system/health` (the car's health, the full rebuild):
 /// it is written once those two answered, with what the others said by then.
 const EXTRA_WAIT: Duration = Duration::from_secs(5);
-/// A read that got no answer this soon after a restart's server listened again is still that restart's.
+/// A read refused (or reset, or closed) this soon after a restart's server listened again is still that restart's.
 const DOWN_SLACK_MS: u64 = 2_000;
+/// A read out longer than this when a restart began had got no answer already: the server not answering it was not
+/// the restart's, even when the restart's stop then cut it off.
+const DOWN_LEAD_MS: u64 = 5_000;
 
 /// Merges a `now` delta into the car's Now as the page does: a key set to null is gone, an object merged key by key,
 /// but a value read from the car (`{ value, at_ms, sources }`) and anything else replaced whole.
@@ -260,20 +263,25 @@ fn left_out(ended: bool, repeat: bool, late: bool) -> Option<&'static str> {
     }
 }
 
-/// What a capture's reads did when they got no answer at all (`{ "error": ... }`: refused, closed, or no answer in
-/// time; an HTTP answer, even an error, is an answer).
+/// What a capture's read did when the server was not there to answer it (`{ "error": ... }`: refused, reset or
+/// closed). A read that got no answer in time (`timed_out`) is not one: the server took it (a capture starts only
+/// once the server listens) and did not answer, which no restart explains. An HTTP answer, even an error, is an
+/// answer.
 fn no_answer(v: &Value) -> bool {
     v.as_object().is_some_and(|m| m.len() == 1 && m.contains_key("error"))
 }
 
-/// The restart (its number, 1 on) the server was down for while a capture's reads were out (`from` to `to`): a recorded
-/// one whose down window (until it listened again, and [`DOWN_SLACK_MS`]) overlaps them, else the one under way
-/// (`open`: begun then) when it began before they ended. None: the server was not known to be down.
+/// The restart (its number, 1 on) the server was down for while a capture's reads were out (`from` to `to`), for a
+/// read the server was not there to answer ([`no_answer`]): a recorded one whose down window (until it listened again,
+/// and [`DOWN_SLACK_MS`]) overlaps them, else the one under way (`open`: begun then) when it began before they ended;
+/// either only when it began within [`DOWN_LEAD_MS`] of the reads going out (reads out longer had got no answer
+/// before it). None: the server was not known to be down.
 pub fn down_for(restarts: &[crate::state::Restart], open: Option<u64>, from: u64, to: u64) -> Option<usize> {
-    if let Some(i) = restarts.iter().rposition(|r| r.at_ms <= to && from <= r.back_ms() + DOWN_SLACK_MS) {
+    let began_in_time = |at: u64| at <= to && at <= from + DOWN_LEAD_MS;
+    if let Some(i) = restarts.iter().rposition(|r| began_in_time(r.at_ms) && from <= r.back_ms() + DOWN_SLACK_MS) {
         return Some(i + 1);
     }
-    open.filter(|&at| at <= to).map(|_| restarts.len() + 1)
+    open.filter(|&at| began_in_time(at)).map(|_| restarts.len() + 1)
 }
 
 /// Looks for stalls 5 times a second; captures each (and again every minute while it lasts, up to 5 times), at most
@@ -429,15 +437,21 @@ async fn read(web: &Web, path: &str) -> Value {
     read_within(web, path, Duration::from_secs(30)).await
 }
 
-/// A capture's read: its answer, an HTTP error's status and code, or `{ "error" }` when there was no answer within
-/// `wait` ([`no_answer`]).
+/// A capture's read: its answer, an HTTP error's status and code, `{ "error" }` when the server was not there to
+/// answer it ([`no_answer`]), or `{ "error", "timed_out": true }` when it got no answer within `wait`.
 async fn read_within(web: &Web, path: &str, wait: Duration) -> Value {
     match tokio::time::timeout(wait, web.call("GET", path, None, wait)).await {
         Ok(Ok(r)) if r.ok() => r.json(),
         Ok(Ok(r)) => json!({ "status": r.status, "code": r.code(), "body": r.short() }),
-        Ok(Err(e)) => json!({ "error": e }),
-        Err(_) => json!({ "error": format!("GET {path}: no answer in {} s", wait.as_secs()) }),
+        Ok(Err(e)) => read_error(e),
+        Err(_) => read_error(format!("GET {path}: no answer in {} s", wait.as_secs())),
     }
+}
+
+/// A read's error as a capture keeps it: one that got no answer in time (the client's `no answer in N s`) is
+/// `timed_out`, never [`no_answer`].
+fn read_error(e: String) -> Value {
+    if e.contains(": no answer in ") { json!({ "error": e, "timed_out": true }) } else { json!({ "error": e }) }
 }
 
 /// The last `lines` lines of a log file.
@@ -536,16 +550,28 @@ fn data_verdict(rest_smo: Option<u64>, stream: Stream, held: &str) -> String {
 
 /// A capture of stall `i` gets its slot after `waited` ms (`ended`: the log it waited on was shown already): counted
 /// late when that was over [`LATE_MS`], and left out ([`left_out`], why returned) when its stall ended (a stall with
-/// no verdict yet then gets `ended`) or it is a late repeat.
+/// no verdict yet, or only a [`DOWN`] one, then gets `ended`: one the server was down for is not taken again, and no
+/// capture of it got an answer) or it is a late repeat.
 fn begin_capture(sh: &mut crate::state::Shared, i: usize, ended: bool, waited: u64) -> Option<&'static str> {
     let st = sh.stalls.get_mut(i)?;
     let late = waited > LATE_MS;
     let why = left_out(ended || st.ended_ms.is_some(), st.captures > 0, late);
-    if why == Some("ended") && st.verdict.is_empty() {
-        st.verdict = format!(
-            "ended: {} before its capture began (none taken)",
-            if st.kind == "page" { "the page drew the log" } else { "the live stream had carried the stall's logs" }
-        );
+    if why == Some("ended") && (st.verdict.is_empty() || st.verdict.starts_with(DOWN)) {
+        let what =
+            if st.kind == "page" { "the page drew the log" } else { "the live stream had carried the stall's logs" };
+        if st.verdict.is_empty() {
+            st.verdict = format!("ended: {what} before its capture began (none taken)");
+        } else {
+            // (its capture met a restart, and the stall ended before it could be taken again: nothing of it was seen)
+            let n = down_restart(&st.verdict).unwrap_or("?").to_string();
+            st.verdict = format!(
+                "ended: {what} before it could be captured again (its capture got no answer while the server was \
+                 down for restart {n}; none taken)"
+            );
+            if st.held_by.starts_with(DOWN_HELD) {
+                st.held_by = "unknown (no capture got an answer)".into();
+            }
+        }
     }
     let cs = &mut sh.capture_stats;
     cs.late += u64::from(late);
@@ -592,7 +618,8 @@ async fn capture(c: &Capture, i: usize, queued_ms: u64) -> Res<Option<usize>> {
     let answered = now_ms();
     let (row, row_read_ms) =
         with(&c.s, |sh| sh.cars.get(&car).map_or((Value::Null, 0), |t| (t.overview_row.clone(), t.overview_read_ms)));
-    // no answer while the server was down for a restart: the restart's, never `unknown`; taken again once it is back
+    // refused, reset or closed while the server was down for a restart: the restart's, never `unknown`; taken again
+    // once it is back (a read that timed out was taken by a server that listened, and is not the restart's)
     let down = if no_answer(&rest_now) || no_answer(&health) {
         with(&c.s, |sh| down_for(&sh.restarts, sh.open_restart.as_ref().map(|o| o.at_ms), t0, answered))
     } else {
@@ -631,9 +658,10 @@ async fn capture(c: &Capture, i: usize, queued_ms: u64) -> Res<Option<usize>> {
         (track, sse, sh.running_names(), done, restarts, upload, accepted, to_send, stream_after)
     });
     let stream = Stream { at_t0: stream_t0, after: stream_after, target, ended };
+    // (what `/system/health` said when it answered, though the car's Now did not)
     let held = match down {
-        Some(n) => format!("nothing: the server was down for restart {n}"),
-        None => held,
+        Some(n) if no_answer(&health) => format!("{DOWN_HELD}{n}"),
+        _ => held,
     };
     let verdict = if let Some(n) = down {
         down_verdict(n)
@@ -689,8 +717,9 @@ async fn capture(c: &Capture, i: usize, queued_ms: u64) -> Res<Option<usize>> {
     with(&c.s, |sh| {
         sh.capture_stats.server_down += u64::from(down.is_some());
         if let Some(s) = sh.stalls.get_mut(i) {
-            // (a capture the server was down for names the stall's verdict only until one it answered)
-            if s.verdict.is_empty() || (down.is_none() && s.verdict.starts_with(DOWN)) {
+            // (a capture the server was down for names the stall's verdict only until the next: one it answered, or
+            // one a later restart met)
+            if s.verdict.is_empty() || s.verdict.starts_with(DOWN) {
                 s.verdict = verdict.clone();
                 s.held_by = held.clone();
             }
@@ -711,8 +740,19 @@ const DOWN: &str = "down: ";
 /// The verdict of a capture the server did not answer while it was down for restart `n` (1 on): the restart's, and
 /// the stall is captured again once the server is back.
 fn down_verdict(n: usize) -> String {
-    format!("{DOWN}no answer while the server was down for restart {n} (captured again once it was back)")
+    format!("{DOWN}{DOWN_FOR}{n} (captured again once it was back)")
 }
+
+const DOWN_FOR: &str = "no answer while the server was down for restart ";
+
+/// The restart a [`down_verdict`] names.
+fn down_restart(verdict: &str) -> Option<&str> {
+    verdict.strip_prefix(DOWN)?.strip_prefix(DOWN_FOR)?.split(' ').next()
+}
+
+/// How a capture's `held_by` begins when `/system/health` did not answer either while the server was down for a
+/// restart (its number follows).
+const DOWN_HELD: &str = "nothing: the server was down for restart ";
 
 /// Reads the Overview's connections every 15 s: a car's CAN Bridge row whose `last_ok_ms` is far behind its last
 /// accepted upload is counted (the connections page is behind, not the car's Overview), unless a kill since that
@@ -891,22 +931,59 @@ mod tests {
 
     #[test]
     fn a_capture_the_server_was_down_for_is_the_restarts_never_unknown() {
-        // refused, closed, or no answer in time: no answer; an HTTP error is an answer
-        assert!(no_answer(&json!({ "error": "GET /api/v1/cars/c1/now: connection refused" })));
+        // refused, reset or closed: the server was not there; an HTTP error is an answer
+        let refused = read_error("GET /api/v1/cars/c1/now: connection refused".into());
+        assert!(no_answer(&refused) && refused.get("timed_out").is_none());
+        assert!(no_answer(&read_error("GET /api/v1/cars/c1/now: connection reset by peer".into())));
         assert!(!no_answer(&json!({ "status": 503, "code": "starting", "body": "" })));
         assert!(!no_answer(&json!({ "at_ms": 5, "error": "a field of the answer" })));
+        // no answer in time (the client's own timeout, or the capture's): a server that took the read and did not
+        // answer it, never a restart's
+        for e in ["GET /api/v1/cars/c1/now: no answer in 30 s", "POST /api/v1/session: no answer in 30 s"] {
+            let t = read_error(e.into());
+            assert!(!no_answer(&t) && t["timed_out"] == true, "{t}");
+        }
         // restarts down from 100 s to 130 s and from 300 s to 310 s
         let r = [restart(100_000, 30_000), restart(300_000, 10_000)];
         assert_eq!(down_for(&r, None, 120_000, 150_000), Some(1), "reads out while it was down");
-        assert_eq!(down_for(&r, None, 90_000, 101_000), Some(1), "it went down while they were out");
+        assert_eq!(down_for(&r, None, 97_000, 101_000), Some(1), "it went down while they were out");
         assert_eq!(down_for(&r, None, 131_000, 135_000), Some(1), "refused just as it came back");
         assert_eq!(down_for(&r, None, 305_000, 340_000), Some(2), "the later restart");
         assert_eq!(down_for(&r, None, 140_000, 170_000), None, "the server was up: unknown, as before");
+        // reads out long before the restart began (a /now that hung, then cut off by the stop) are not its
+        assert_eq!(down_for(&r, None, 75_000, 101_000), None, "out 25 s when it began");
+        assert_eq!(down_for(&r, None, 95_000, 101_000), Some(1), "out 5 s when it began");
+        assert_eq!(down_for(&r, None, 94_999, 101_000), None);
         // the restart under way, not recorded yet
         assert_eq!(down_for(&r, Some(400_000), 401_000, 431_000), Some(3));
         assert_eq!(down_for(&r, Some(500_000), 401_000, 431_000), None, "begun after the reads ended");
+        assert_eq!(down_for(&r, Some(420_000), 401_000, 431_000), None, "begun 19 s into the reads");
         let v = down_verdict(2);
         assert!(v.starts_with(DOWN) && v.contains("restart 2") && !v.contains("unknown"), "{v}");
+        assert_eq!(
+            (down_restart(&v), down_restart(&down_verdict(14)), down_restart("data: x")),
+            (Some("2"), Some("14"), None)
+        );
+    }
+
+    #[test]
+    fn a_stall_whose_capture_met_a_restart_and_that_ended_before_the_retake_says_so() {
+        let mut sh = crate::state::Shared { stalls: vec![stall(0, "c3"), stall(1, "c4")], ..Default::default() };
+        // stall 0's capture got no answer from the server down for restart 4; stall 1's /system/health answered
+        for st in sh.stalls.iter_mut() {
+            st.verdict = down_verdict(4);
+        }
+        sh.stalls[0].held_by = format!("{DOWN_HELD}4");
+        sh.stalls[1].held_by = "lock: rebuild for 70 s".into();
+        // the restart cleared them: the retakes get their slots once the logs were shown
+        assert_eq!(begin_capture(&mut sh, 0, true, 1_000), Some("ended"));
+        assert_eq!(begin_capture(&mut sh, 1, true, 1_000), Some("ended"));
+        let v = &sh.stalls[0].verdict;
+        assert!(v.starts_with("ended: ") && v.contains("restart 4") && v.contains("none taken"), "{v}");
+        assert!(!v.contains("captured again once it was back") && !v.starts_with(DOWN), "{v}");
+        assert_eq!(sh.stalls[0].held_by, "unknown (no capture got an answer)");
+        assert_eq!(sh.stalls[1].held_by, "lock: rebuild for 70 s", "what /system/health said is kept");
+        assert_eq!(sh.capture_stats.ended_left_out, 2);
     }
 
     #[test]
