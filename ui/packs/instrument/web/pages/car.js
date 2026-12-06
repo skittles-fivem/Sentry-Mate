@@ -907,7 +907,7 @@ export async function mount(ctx) {
         h('span', { class: 'faint' }, 'Updates by itself when a drive, charge or parked spell starts or ends.')),
       panel({ title: 'Summary', icon: 'stats' }, summary),
       panel({ title: 'Battery', icon: 'battery', cover: ['overview.chart.charge_level', 'overview.control.shared_crosshair', 'overview.chart.legend_toggle'],
-        side: h('span', { class: 'row' }, srcMark(series, { short: true }), csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'battery', p.preset), series.t_ms.map((t, i) => ({ t, soc: series.values.soc_pct?.[i], range: series.values[rk]?.[i], volts: series.values.pack_v?.[i], voltsLo: series.values['pack_v.min']?.[i], voltsHi: series.values['pack_v.max']?.[i], amps: series.values.pack_a?.[i], ampsLo: series.values['pack_a.min']?.[i], ampsHi: series.values['pack_a.max']?.[i], state: series.state?.[i] })), [timeColumn('Time', 't', tz), column('Battery', 'soc', 'percent'), column(rangeLabel(), 'range', 'range'), column('Battery voltage (mean)', 'volts', 'voltage'), column('Battery voltage lowest', 'voltsLo', 'voltage'), column('Battery voltage highest', 'voltsHi', 'voltage'), column('Battery current into the pack (mean)', 'amps', 'current'), column('Battery current lowest', 'ampsLo', 'current'), column('Battery current highest', 'ampsHi', 'current'), column('State', 'state')]) }),
+        side: h('span', { class: 'row' }, srcMark(series, { short: true }), csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'battery', p.preset), series.t_ms.map((t, i) => ({ t, soc: series.values.soc_pct?.[i], range: series.values[rk]?.[i], volts: series.values.pack_v?.[i], voltsLo: bucketEnd(series, 'pack_v', 'min', i), voltsHi: bucketEnd(series, 'pack_v', 'max', i), amps: series.values.pack_a?.[i], ampsLo: bucketEnd(series, 'pack_a', 'min', i), ampsHi: bucketEnd(series, 'pack_a', 'max', i), state: series.state?.[i] })), [timeColumn('Time', 't', tz), column('Battery', 'soc', 'percent'), column(rangeLabel(), 'range', 'range'), column('Battery voltage (mean)', 'volts', 'voltage'), column('Battery voltage lowest', 'voltsLo', 'voltage'), column('Battery voltage highest', 'voltsHi', 'voltage'), column('Battery current into the pack (mean)', 'amps', 'current'), column('Battery current lowest', 'ampsLo', 'current'), column('Battery current highest', 'ampsHi', 'current'), column('State', 'state')]) }),
           h('a', { class: 'panel-link', href: ctx.link('battery'), cover: 'overview.link.charge_level' }, 'Battery', icon('chev-r', 'ico--sm'))) },
       battLegend, battEl, packEl, h('p', { class: 'note' }, 'Shaded blue: asleep (the battery holds). Grey: unknown, no log; the lines break there. ', hasPack(series)
         ? 'Battery voltage and current are the pack’s own, from the car’s logs (its battery management system): the current is positive into the pack (charging, regenerating) and negative out of it (driving), and none is sent while the car sleeps. Each line is the mean of its stretch of time; the band behind it reaches from that stretch’s lowest to its highest, and the chips give the period’s lowest and highest.'
@@ -978,6 +978,9 @@ export async function mount(ctx) {
   let chgRows = [];
   // the pack's voltage or current anywhere in the series (only the car's own logs have them)
   const hasPack = (series) => ['pack_v', 'pack_a'].some((f) => (series.values?.[f] || []).some((v) => v != null));
+  // a bucket's lowest or highest of field `f` (`end` is 'min' or 'max'); a bucket of 1 s or less (any period of
+  // 720 s or less) has no `.min` or `.max`, and its one value is its lowest and highest, so its mean stands in
+  const bucketEnd = (series, f, end, i) => series.values[`${f}.${end}`]?.[i] ?? series.values[f]?.[i] ?? null;
   // the battery's level and range above, the pack's own voltage and current under them on the same time axis
   function batteryChart(el, packEl, legendHost, series, rk, from, to) {
     const xs = series.t_ms.map((t) => t / 1000);
@@ -994,8 +997,8 @@ export async function mount(ctx) {
     // the line is each bucket's mean; a bucket's lowest and highest (`.min`, `.max`, sent for any bucket over 1 s) are
     // what the chips, the scales and the shaded band behind each line use: the current swings by hundreds of amps
     // within a bucket (a pull away, regen, a short charge), which the mean hides
-    const lo = (f) => xs.map((_, i) => series.values[`${f}.min`]?.[i] ?? series.values[f]?.[i] ?? null);
-    const hi = (f) => xs.map((_, i) => series.values[`${f}.max`]?.[i] ?? series.values[f]?.[i] ?? null);
+    const lo = (f) => xs.map((_, i) => bucketEnd(series, f, 'min', i));
+    const hi = (f) => xs.map((_, i) => bucketEnd(series, f, 'max', i));
     const vLo = lo('pack_v'), vHi = hi('pack_v'), aLo = lo('pack_a'), aHi = hi('pack_a');
     const mm = (a) => { const f = a.filter((v) => v != null); return f.length ? [Math.min(...f), Math.max(...f)] : [null, null]; };
     const [s0, s1] = mm(soc), [r0, r1] = mm(range);

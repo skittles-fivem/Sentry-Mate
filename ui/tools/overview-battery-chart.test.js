@@ -1,7 +1,8 @@
 // Car overview, The period: the Battery chart draws the battery % and the range, and under them, on the same time axis,
 // the pack's own voltage and current (the current positive into the pack); no Usable line. The legend's chips say each
 // one's lowest and highest (from the buckets' `.min` and `.max`, not their means), the hover says the values there, the
-// Download CSV has the new columns (mean, lowest, highest) and no Usable, and the panel fits a 390 px phone; with no
+// Download CSV has the new columns (mean, lowest, highest) and no Usable, and the panel fits a 390 px phone; with 1 s
+// buckets (no `.min` or `.max`) the CSV's lowest and highest are the mean and the chips the means' own; with no
 // pack readings in the period (a Tesla API only car) the pack's plot and chips are left out and the note says why.
 // Browser test in Chromium on the dev server with made-up data.
 // Run: node --test ui/tools/overview-battery-chart.test.js. Skipped when Playwright is not installed.
@@ -158,6 +159,45 @@ for (const [name, viewport] of SIZES) {
     } finally { await context.close(); }
   });
 }
+
+test('Overview battery chart: buckets of 1 s (a period of 720 s or less) have no .min or .max, and the CSV\'s lowest and highest are the mean', { skip: SKIP, timeout: 120000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'en-US', timezoneId: 'America/Los_Angeles', acceptDownloads: true, serviceWorkers: 'block' });
+  const page = await context.newPage();
+  const faults = [];
+  page.on('pageerror', (e) => faults.push(e.message));
+  // the server sends `.min` and `.max` only for buckets over 1 s: a short period's series has the plain columns alone
+  const got = await editSeries(page, (body) => { for (const k of Object.keys(body.values)) if (/^pack_[va]\.(min|max)$/.test(k)) delete body.values[k]; });
+  try {
+    await page.goto(`${server.origin}/cars/c1`);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'car', null, { timeout: 30000 });
+    const legend = page.locator('[aria-label="Battery chart series"]');
+    await legend.locator('.legend-chip').first().waitFor({ timeout: 20000 });
+    assert.ok(!Object.keys(got.after.values).some((k) => /^pack_[va]\./.test(k)), `no .min or .max sent: ${Object.keys(got.after.values).join(', ')}`);
+    // the chips fall back to the means' lowest and highest
+    const raw = got.after.values;
+    const idleA = await txt(legend.locator('[data-series="pack_a"] .legend-val:not(.steady-size)'));
+    const mA = /^([-−]?[\d,.]+) A – ([-−]?[\d,.]+) A$/.exec(idleA);
+    assert.ok(mA, `current chip: ${idleA}`);
+    assert.ok(Math.abs(signed(mA[1]) - Math.min(...nn(raw.pack_a))) <= 1 && Math.abs(signed(mA[2]) - Math.max(...nn(raw.pack_a))) <= 1, `current chip from the means: ${idleA}`);
+
+    const panel = page.locator('section:has(.chart--pack)');
+    const [dl] = await Promise.all([page.waitForEvent('download', { timeout: 15000 }), panel.locator('.csv-btn').click()]);
+    const text = fs.readFileSync(await dl.path(), 'utf8').replace(/^﻿/, '');
+    const lines = text.split(/\r?\n/).filter(Boolean);
+    const cols = lines[0].split(',').map((c) => c.replace(/^"|"$/g, ''));
+    const col = (re) => { const k = cols.findIndex((c) => re.test(c)); assert.ok(k >= 0, `a column ${re}: ${lines[0]}`); return k; };
+    const vi = col(/^Battery voltage \(mean\)/), vlo = col(/^Battery voltage lowest/), vhi = col(/^Battery voltage highest/);
+    const ai = col(/^Battery current into the pack \(mean\)/), alo = col(/^Battery current lowest/), ahi = col(/^Battery current highest/);
+    const rows = lines.slice(1).map((r) => r.split(','));
+    const withV = rows.filter((r) => r[vi]), withA = rows.filter((r) => r[ai]);
+    assert.ok(withV.length && withA.length, 'the CSV has voltages and currents');
+    // every row with a mean has its lowest and highest, the same as the mean; a row without one has neither
+    for (const r of withV) assert.ok(r[vlo] === r[vi] && r[vhi] === r[vi], `voltage lowest and highest are the mean: ${r.join(',')}`);
+    for (const r of withA) assert.ok(r[alo] === r[ai] && r[ahi] === r[ai], `current lowest and highest are the mean: ${r.join(',')}`);
+    for (const r of rows.filter((x) => !x[ai])) assert.ok(!r[alo] && !r[ahi], `no current, no lowest or highest: ${r.join(',')}`);
+    assert.deepEqual(faults, []);
+  } finally { await context.close(); }
+});
 
 test('Overview battery chart: no pack readings in the period (Tesla API only) leaves the plot and chips out and says why', { skip: SKIP, timeout: 120000 }, async () => {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'en-US', timezoneId: 'America/Los_Angeles', serviceWorkers: 'block' });
