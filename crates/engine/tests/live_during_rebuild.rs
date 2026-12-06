@@ -3845,3 +3845,35 @@ fn a_now_the_lane_stored_is_sent_before_its_window_is_rebuilt() {
         e.idle().await;
     });
 }
+
+/// The live fast path behind (its decodes slow), the car's lane decodes a new log first: the fast path merges what the
+/// lane read rather than decode the log again, and the Now has the log.
+#[test]
+fn the_fast_path_behind_the_lane_merges_what_the_lane_read() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let read_before = e.live_stats().logs_read;
+        // (each of the fast path's decodes waits 1.5 s for its turn's end first: the lane gets there before it)
+        e.live_decodes_for_tests(0, 1_500);
+        let began = Instant::now();
+        let name = send(&k, minute(N, Minute::Parked)).await;
+        while e.live_stats().logs_reused == 0 {
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "the fast path did not use the lane's reading: {:?}",
+                e.live_stats()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        e.live_decodes_for_tests(0, 0);
+        e.idle().await;
+        let s = e.live_stats();
+        assert_eq!(s.logs_read, read_before, "the fast path decoded the log again: {s:?}");
+        assert!(decoded_names(&e, car).contains(&name));
+        assert!(now_at(&k, car).is_some_and(|t| t >= T0_MS + N * 60_000));
+        assert_eq!(s.failed, 0, "{s:?}");
+    });
+}

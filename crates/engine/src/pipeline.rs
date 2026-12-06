@@ -858,15 +858,25 @@ impl Engine {
                     let profile = dbc::Profile::from_name(c.profile().dbc_name());
                     let gps = self.gps_layout(car)?;
                     let t = Instant::now();
+                    // (the GPS layout of a log decoded here, read by no one before: the live fast path, behind, may
+                    // not have read it yet)
+                    let mut here = None;
                     let decoded =
                         match ahead.as_mut().and_then(|a| a.decoded_with(c.profile().dbc_name(), gps.as_ref())) {
                             Some(d) => {
                                 self.inner.counters.read_ahead.fetch_add(1, Ordering::Relaxed);
                                 d
                             }
-                            None => timeline::read_log_with(&bytes, &side, profile, self.inner.opts.sample, gps),
+                            None => {
+                                here = Some(gps);
+                                timeline::read_log_with(&bytes, &side, profile, self.inner.opts.sample, gps)
+                            }
                         };
                     self.inner.counters.read_us.fetch_add(us(t), Ordering::Relaxed);
+                    if let (Some(gps), Ok(r)) = (here, &decoded) {
+                        // (it merges what was read here rather than decode the log again)
+                        self.live_keep_lane_read(car, name, c.profile().dbc_name(), gps, r)?;
+                    }
                     match decoded {
                         Ok(r) if other_vin(&c, r.vin.as_ref()) => {
                             tracing::warn!(

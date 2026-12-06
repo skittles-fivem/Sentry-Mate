@@ -1868,11 +1868,15 @@ running holds that send back to one a second.
   times are noted. An input's samples are never passed over: their merge keeps the newest value of each field it
   has, and an input that sends one value at a time (local TeslaMate) has each value in one piece only, and what the
   Now does (driving, charging) is worked out after each merge.
+- A log the car's lane decoded before the fast path read it (the fast path behind) is not decoded again by the fast
+  path: the lane keeps what it read (the samples, at most 32 logs'), and the fast path merges that
+  (`engine.live.logs_reused`), as before into the stored Now even while a rebuild's day holds the car's.
 - Nothing is held in memory to be written later: a merge's Now and its times are on disk when it returns, as before.
 
 **Proven** (`crates/engine`): `the_fast_path_s_merges_count_where_their_time_went`,
 `a_now_s_times_as_stored_already_are_not_written_again`, `a_merge_that_changes_nothing_writes_nothing`,
 `a_now_the_lane_stored_is_sent_before_its_window_is_rebuilt`,
-`a_value_set_a_newer_one_waiting_stands_for_is_passed_over`, `value_sets_passed_over_store_what_merging_each_would`;
+`a_value_set_a_newer_one_waiting_stands_for_is_passed_over`, `value_sets_passed_over_store_what_merging_each_would`,
+`the_fast_path_behind_the_lane_merges_what_the_lane_read`;
 `crates/db`:
 `the_stats_count_the_fleet_commits_and_syncs`.

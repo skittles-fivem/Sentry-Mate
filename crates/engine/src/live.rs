@@ -187,6 +187,18 @@ impl ReadFor {
 pub(crate) const OLD_LOG_MS: u64 = 10 * 60_000;
 /// Readings kept for the pipeline at most (a minute's log is about a megabyte packed).
 const READINGS_KEPT: usize = 4;
+/// Logs a lane decoded kept for the fast path at most: their samples alone (a minute's are tens of KB).
+const LANE_READS_KEPT: usize = 32;
+
+/// What the car's lane decoded of a log, for the fast path behind it ([`Engine::live_keep_lane_read`]).
+struct LaneRead {
+    name: String,
+    /// The DBC set and GPS layout it was decoded with.
+    profile: String,
+    gps: Option<model::gps::GpsLayout>,
+    vin: Option<model::VinInfo>,
+    samples: Vec<Sample>,
+}
 /// An API input's newest samples looked at at most: the Now wants the newest values only.
 const API_SAMPLES: usize = 600;
 /// The inputs' pieces of data waiting at most: past it the oldest is left to the pipeline (it brings the Now only
@@ -361,6 +373,9 @@ pub struct LiveStats {
     /// one of the same key came first, the car unknown yet).
     pub logs_read: u64,
     pub logs_skipped: u64,
+    /// Logs the car's lane decoded before the fast path read them: what the lane read was merged, the log not decoded
+    /// again ([`Engine::live_keep_lane_read`]).
+    pub logs_reused: u64,
     /// Inputs' pieces of data left to the pipeline because the queue was full ([`ITEMS_KEPT`]).
     pub items_dropped: u64,
     /// Inputs' value sets passed over in the queue: a newer set of the same input waiting made their merge no
@@ -472,6 +487,8 @@ pub(crate) struct Live {
     arrived: Mutex<HashMap<(CarId, Input), u64>>,
     /// Logs read here, for the pipeline ([`Live::take_reading`]).
     readings: Mutex<VecDeque<(String, crate::ahead::Read)>>,
+    /// Logs the cars' lanes decoded before the fast path read them, for it ([`Engine::live_keep_lane_read`]).
+    lane_reads: Mutex<VecDeque<LaneRead>>,
     stats: Mutex<LiveStats>,
     /// Per car, the drive or charge its newest values show going on ([`Live::activity`]).
     activity: Mutex<HashMap<CarId, Activity>>,
@@ -597,6 +614,14 @@ fn doing_of(s: &Sample, gear: Option<model::Gear>, charging: Option<bool>) -> Op
 
 impl Live {
     /// The reading of a log the fast path made, when it has one (taken: the pipeline uses it once).
+    /// What the car's lane decoded of the log, when it was decoded with this DBC set and GPS layout
+    /// ([`Engine::live_keep_lane_read`]).
+    fn take_lane_read(&self, name: &str, profile: &str, gps: Option<&model::gps::GpsLayout>) -> Option<LaneRead> {
+        let mut kept = lock(&self.lane_reads);
+        let i = kept.iter().position(|k| k.name == name)?;
+        kept.remove(i).filter(|k| k.profile == profile && k.gps.as_ref() == gps)
+    }
+
     pub(crate) fn take_reading(&self, name: &str) -> Option<crate::ahead::Read> {
         let mut r = lock(&self.readings);
         let i = r.iter().position(|(n, _)| n == name)?;
@@ -1216,36 +1241,100 @@ impl Engine {
         }
         let profile = c.profile().dbc_name().to_string();
         let gps = self.gps_layout(car)?;
+        // (the car's lane decoded it already, the fast path behind: what it read is merged, the log not decoded again,
+        // before a turn to decode is waited for and once it came)
+        let lane_read = || self.inner.live.take_lane_read(name, &profile, gps.as_ref());
+        let mut reused = lane_read();
         // (the log read and decoded taking turns with the other cars' at most the machine's cores at once)
-        let (stored, decoded) = {
+        let mut read = None;
+        if reused.is_none() {
             let _slot = self.inner.live.decode_slot();
             let pause = self.inner.live.decode_pause_ms.load(Ordering::SeqCst);
             if pause > 0 {
                 std::thread::sleep(Duration::from_millis(pause));
             }
-            let stored = self.read_stored(name)?;
-            let Some((bytes, side)) = &stored else { return Ok(()) };
-            let decoded =
-                timeline::read_log_with(bytes, side, dbc::Profile::from_name(&profile), self.inner.opts.sample, gps);
-            (stored, decoded)
-        };
+            reused = lane_read();
+            if reused.is_none() {
+                let stored = self.read_stored(name)?;
+                let Some((bytes, side)) = &stored else { return Ok(()) };
+                let decoded = timeline::read_log_with(
+                    bytes,
+                    side,
+                    dbc::Profile::from_name(&profile),
+                    self.inner.opts.sample,
+                    gps,
+                );
+                read = Some((stored, decoded));
+            }
+        }
+        if let Some(r) = reused {
+            lock(&self.inner.live.stats).logs_reused += 1;
+            if !crate::pipeline::other_vin(&c, r.vin.as_ref()) && !r.samples.is_empty() {
+                self.live_log_merge(car, &r.samples, arrived_ms)?;
+            }
+            // (the lane is done with the log: nothing kept for it)
+            return Ok(());
+        }
+        let Some((stored, decoded)) = read else { return Ok(()) };
         lock(&self.inner.live.stats).logs_read += 1;
         let usable = match &decoded {
             Ok(r) => !crate::pipeline::other_vin(&c, r.vin.as_ref()) && !r.samples.is_empty(),
             Err(_) => false,
         };
         if usable && let Ok(r) = &decoded {
-            self.note_now_live(car, &r.samples, Input::Smo)?;
-            self.inner.live.note_arrived(car, Input::Smo, arrived_ms);
-            self.live_send(car);
-            let took = crate::now_ms().saturating_sub(arrived_ms);
-            let mut s = lock(&self.inner.live.stats);
-            s.last_log_ms = Some(took);
-            s.max_log_ms = s.max_log_ms.max(took);
+            self.live_log_merge(car, &r.samples, arrived_ms)?;
         }
         self.inner
             .live
             .keep_reading(name, crate::ahead::Read { stored: Ok(stored), profile, gps, decoded: Some(decoded) });
+        Ok(())
+    }
+
+    /// A log's samples into the car's Now, and the Now on the live stream.
+    fn live_log_merge(&self, car: CarId, samples: &[Sample], arrived_ms: u64) -> Result<()> {
+        self.note_now_live(car, samples, Input::Smo)?;
+        self.inner.live.note_arrived(car, Input::Smo, arrived_ms);
+        self.live_send(car);
+        let took = crate::now_ms().saturating_sub(arrived_ms);
+        let mut s = lock(&self.inner.live.stats);
+        s.last_log_ms = Some(took);
+        s.max_log_ms = s.max_log_ms.max(took);
+        Ok(())
+    }
+
+    /// What the car's lane decoded of a log the fast path had not read yet (it was behind), kept for it so it does
+    /// not decode the log again ([`Engine::live_log`]): only for a log it would read (newer than [`OLD_LOG_MS`]
+    /// before the car's Now), and only with the fast path on.
+    pub(crate) fn live_keep_lane_read(
+        &self,
+        car: CarId,
+        name: &str,
+        profile: &str,
+        gps: Option<model::gps::GpsLayout>,
+        read: &timeline::LogRead,
+    ) -> Result<()> {
+        // (an engine never started, a full rebuild's shadow: no fast path reads its logs)
+        if !self.inner.opts.live_now || lock(&self.inner.rx).is_some() {
+            return Ok(());
+        }
+        let start = records::name_start_ms(name).unwrap_or(0);
+        let kept_at = self.inner.db.entry(car)?.and_then(|x| x.summary.now).map(|n| n.at_ms);
+        if kept_at.is_some_and(|k| start.saturating_add(OLD_LOG_MS) < k) {
+            return Ok(());
+        }
+        let r = LaneRead {
+            name: name.to_string(),
+            profile: profile.to_string(),
+            gps,
+            vin: read.vin.clone(),
+            samples: read.samples.clone(),
+        };
+        let mut kept = lock(&self.inner.live.lane_reads);
+        kept.retain(|k| k.name != name);
+        kept.push_back(r);
+        while kept.len() > LANE_READS_KEPT {
+            kept.pop_front();
+        }
         Ok(())
     }
 
