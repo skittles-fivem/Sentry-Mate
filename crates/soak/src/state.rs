@@ -65,14 +65,19 @@ pub struct CarTrack {
     pub logs: Vec<(u64, Option<u64>)>,
     /// The car's Now as the live stream built it (its first `now` whole, then each delta merged in).
     pub now_doc: Value,
-    /// The newest `now.at_ms` the live stream carried for the car (any input), and when it came.
+    /// The car's Now as the stream before this one built it (a stream opened again starts its own afresh): what a
+    /// `now` or a REST Now is new against until this stream sends the car's.
+    pub prev_doc: Value,
+    /// The newest `now.at_ms` the live stream carried for the car (any input), and when its latest `now` came (the
+    /// stream's only: not a REST read's).
     pub sse_at_ms: u64,
     pub sse_seen_ms: u64,
     /// The newest time of a value read from the car (SMO) in any `now` seen of the car (for the report: a mark is
     /// shown by each `now`'s own SMO time, [`Shared::shown`]).
     pub smo_at_ms: u64,
-    /// The SMO time of the latest `now` of the car (on the stream, or read as it opened): what the stream shows now,
-    /// which a stall capture judges it by (a `now` can carry an older SMO time than one before it).
+    /// The SMO time of the latest `now` on the stream that brought values from the car (`crate::watch::fresh_smo`):
+    /// what the stream shows now, which a stall capture judges it by (a `now` can carry an older SMO time than one
+    /// before it). Not a REST read's.
     pub smo_last_ms: u64,
     /// Logs due in the measured run, and accepted by the server.
     pub due: u64,
@@ -523,19 +528,18 @@ impl Shared {
         }
     }
 
-    /// A `now` of `car` on the live stream; `smo_at` the newest time of a value read from the car in its Now as it
-    /// stands, `at_ms` its own top-level time. Each `now` shows the marks its own SMO time reaches, even one older
-    /// than a `now` before it carried: a mark made after that one (its log due later, its values older) is shown by
-    /// the next `now` that reaches it.
+    /// A `now` of `car` (on the live stream, or read over REST as it opened); `smo_at` the newest time of a value read
+    /// from the car that it brought (the values new against the Now the stream had: `crate::watch::fresh_smo`, never
+    /// the Now's whole, whose newest time can be a log's before), `at_ms` its own top-level time (the stream's only).
+    /// Each `now` shows the marks its own SMO time reaches, even one older than a `now` before it carried: a mark made
+    /// after that one (its log due later, its values older) is shown by the next `now` that brings them.
     pub fn shown(&mut self, car: &str, smo_at: u64, at_ms: Option<u64>) {
         let now = now_ms();
         let Some(t) = self.cars.get_mut(car) else { return };
-        t.sse_seen_ms = now;
         if let Some(a) = at_ms {
             t.sse_at_ms = t.sse_at_ms.max(a);
         }
         t.smo_at_ms = t.smo_at_ms.max(smo_at);
-        t.smo_last_ms = smo_at;
         for m in t.page_marks.iter_mut().filter(|m| m.target_ms <= smo_at && m.streamed_ms.is_none()) {
             m.streamed_ms = Some(now);
         }
@@ -623,16 +627,20 @@ impl Shared {
         out
     }
 
-    /// The browser's page of `car` drew its live values at `drawn_ms`, its newest SMO time then `smo_at`.
+    /// The browser's page of `car` drew its live values at `drawn_ms`, its newest SMO time then `smo_at` (its whole
+    /// Now's: the page says no more). Each draw shows the marks that time reaches, even one older than a draw before:
+    /// by a time newer than any drawn before (new values), or once the log was taken by the server by the draw, or
+    /// carried by the stream (a draw before either is of the Now before the log, whose newest time can be past it: a
+    /// log due later whose values are older).
     pub fn page_drawn(&mut self, car: &str, smo_at: u64, drawn_ms: u64) {
         let Some(t) = self.cars.get_mut(car) else { return };
         t.page_draws += 1;
-        if smo_at <= t.page_at_ms {
-            return;
-        }
-        t.page_at_ms = smo_at;
+        let new = smo_at > t.page_at_ms;
+        t.page_at_ms = t.page_at_ms.max(smo_at);
         let mut ended = None;
-        while t.page_marks.front().is_some_and(|m| m.target_ms <= smo_at) {
+        while t.page_marks.front().is_some_and(|m| {
+            m.target_ms <= smo_at && (new || m.accepted_ms.is_some_and(|a| a <= drawn_ms) || m.streamed_ms.is_some())
+        }) {
             let Some(m) = t.page_marks.pop_front() else { break };
             let lat = ms32(drawn_ms.saturating_sub(m.due_ms));
             keep(&mut t.page_lat, lat);
@@ -1122,8 +1130,29 @@ mod tests {
         assert!(t.marks.is_empty() && t.shown == 1);
         assert!(t.page_marks[0].streamed_ms.is_some());
         assert!(sh.stalls[0].ended_ms.is_some() && t.open_stall.is_none());
-        // the report keeps the newest SMO time seen, the stream shows the latest
-        assert_eq!((t.smo_at_ms, t.smo_last_ms), (40_000, 39_151));
+        // the report keeps the newest SMO time seen
+        assert_eq!(t.smo_at_ms, 40_000);
+    }
+
+    #[test]
+    fn a_draw_with_an_older_smo_time_than_one_before_draws_a_log_it_reaches_once_the_log_is_in() {
+        let mut sh = Shared::default();
+        sh.cars.insert("c1".into(), CarTrack { id: "c1".into(), page: true, ..Default::default() });
+        sh.page_drawn("c1", 40_000, 1_000);
+        let due = now_ms() - 61_000;
+        sh.mark("c1", 38_000, due, "log-a".into());
+        // a draw of the Now before the log (its newest time past the log's): not the log
+        sh.page_drawn("c1", 40_000, 2_000);
+        assert_eq!(sh.cars["c1"].page_marks.len(), 1);
+        // the server took it; a draw after that reaches it, though older than the newest drawn
+        sh.accepted("c1", "log-a", due);
+        sh.page_drawn("c1", 39_151, now_ms());
+        let t = &sh.cars["c1"];
+        assert!(t.page_marks.is_empty() && t.page_lat.len() == 1 && t.page_at_ms == 40_000);
+        // a newer time than any drawn before reaches a log at once
+        sh.mark("c1", 41_000, now_ms(), "log-b".into());
+        sh.page_drawn("c1", 41_000, now_ms());
+        assert!(sh.cars["c1"].page_marks.is_empty());
     }
 
     #[test]
