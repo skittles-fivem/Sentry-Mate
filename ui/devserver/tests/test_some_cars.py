@@ -736,11 +736,11 @@ class SomeCarsPaused(ServerCase):
         sys = "/api/v1/system/full-rebuild"
         per = fr.FULL_MS
 
-        histories = {}
+        histories = {}  # id of a run: (the run, its history), the run kept so no later run is given its id
 
         def seen(job, at):
             saved = (st.full_rebuild, getattr(st, "full_history", []))
-            st.full_rebuild, st.full_history = job, histories.setdefault(id(job), [])
+            st.full_rebuild, st.full_history = job, histories.setdefault(id(job), (job, []))[1]
             try:
                 req = Req(app, "GET", sys, {}, {}, b"", {}, {"account": acc})
                 req.now = at
